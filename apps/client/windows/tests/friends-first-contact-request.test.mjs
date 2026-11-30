@@ -94,6 +94,7 @@ function transport(setup, native = false) {
   const packets = [];
   let hasPreKey = false;
   let lostAck = false;
+  let temporaryPause = false;
   let revoked = false;
   let rosterMismatch = false;
   let rosterAdvanced = false;
@@ -252,6 +253,7 @@ function transport(setup, native = false) {
             assert.equal(args.friendCode, intent.friendCode);
             assert.equal(args.expiresAtMs, intent.admissionExpiresAtMs);
             packets.push(Buffer.from(args.ciphertext));
+            if (temporaryPause) throw Object.assign(new Error('fixture Relay ingress paused'), { code: 'DM_RELAY_MAILBOX_BUSY' });
             if (lostAck) throw new Error('fixture lost Relay acknowledgment');
             return { expiresAtMs: args.expiresAtMs };
           },
@@ -261,6 +263,7 @@ function transport(setup, native = false) {
     });
   }
   return { worker, counts, packets, trace, publish: () => { hasPreKey = true; },
+    pause: () => { temporaryPause = true; }, resumeIngress: () => { temporaryPause = false; },
     loseAck: () => { lostAck = true; }, restoreAck: () => { lostAck = false; },
     revoke: () => { revoked = true; }, resumeRoute: () => { revoked = false; },
     mismatchRoster: () => { rosterMismatch = true; }, advanceRoster: () => { rosterAdvanced = true; },
@@ -274,7 +277,7 @@ function transport(setup, native = false) {
     setTime(value) { time = value; } };
 }
 
-test('persisted waiting can resume and retries a lost Relay ACK with the exact saved ciphertext', async () => {
+test('persisted waiting can resume after a temporary hold and lost Relay ACK with the exact saved ciphertext', async () => {
   const setup = example();
   const { intent } = setup;
   const requestId = intent.proof.requestId;
@@ -296,6 +299,10 @@ test('persisted waiting can resume and retries a lost Relay ACK with the exact s
     storage = openStorage(intent.localProfileId, path);
 
     relay.publish();
+    relay.pause();
+    assert.deepEqual(await relay.worker(storage).resume({ requestId }), { status: 'retry', requestId });
+    assert.equal((await listFirstContactIntents({ storage, localProfileId: intent.localProfileId })).length, 1);
+    relay.resumeIngress();
     relay.loseAck();
     await assert.rejects(relay.worker(storage).resume({ requestId }), /lost Relay acknowledgment/);
     const locator = await loadFirstContactReturn({ storage, ...locatorScope });
@@ -315,8 +322,8 @@ test('persisted waiting can resume and retries a lost Relay ACK with the exact s
     assert.deepEqual(await relay.worker(storage).resume({ requestId }), {
       status: 'relay-accepted', requestId, expiresAtMs: intent.admissionExpiresAtMs,
     });
-    assert.deepEqual(relay.packets, [Buffer.from('exact fixture ciphertext'), Buffer.from('exact fixture ciphertext')]);
-    assert.deepEqual(relay.counts, { claim: 2, seal: 1, submit: 2, close: 3, release: 3 });
+    assert.deepEqual(relay.packets, Array.from({ length: 3 }, () => Buffer.from('exact fixture ciphertext')));
+    assert.deepEqual(relay.counts, { claim: 2, seal: 1, submit: 3, close: 4, release: 4 });
     assert.deepEqual(await listFirstContactIntents({ storage, localProfileId: intent.localProfileId }), []);
     assert.deepEqual(await loadFirstContactReturn({ storage, ...locatorScope }), locator);
   } finally {

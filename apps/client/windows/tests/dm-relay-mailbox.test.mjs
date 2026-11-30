@@ -68,6 +68,7 @@ const signature = Buffer.alloc(64, 2).toString('base64url');
 const token = 'ptrel1.' + Buffer.alloc(32, 7).toString('base64url');
 const denied = { code: 'DM_RELAY_MAILBOX_DENIED' };
 const protocol = { code: 'DM_RELAY_MAILBOX_PROTOCOL' };
+const busy = { code: 'DM_RELAY_MAILBOX_BUSY' };
 const closed = { code: 'DM_RELAY_MAILBOX_CLOSED' };
 const invalid = { code: 'DM_RELAY_MAILBOX_INVALID' };
 
@@ -2716,6 +2717,7 @@ test('ordinary DM submission reuses the staged bytes and fences the network hand
       envelopeId: outgoing.envelopeId, expiresAtMs, ciphertext: bytes.toString('base64') });
     assert.equal((await pairs.readPair(local.profileId, peer.profileId)).pair.blocked, false);
     if (++submissions === 1) response.destroy();
+    else if (submissions === 2) reply(response, 503, { error: 'unavailable' });
     else reply(response, 200, { sequence: '18' });
     return true;
   }, undefined, { scopes: 6, profileId: local.profileId, deviceId: local.deviceId }, true, true);
@@ -2803,11 +2805,14 @@ test('ordinary DM submission reuses the staged bytes and fences the network hand
   assert.deepEqual(await deliveryStatuses(sent.messageId), { status: 'ready', items: [{ messageId: sent.messageId, deliveryStatus: 'queued' }] });
   const reconnected = await relay.open({ origin: route.origin });
   assert.deepEqual(await processRelayOutboxPage({ ...batch, resolveRoute: resolveRoute(reconnected) }),
+    { accepted: 0, delivered: 0, deferred: 2, failed: 0, nextCursor: null });
+  assert.deepEqual(await deliveryStatuses(sent.messageId), { status: 'ready', items: [{ messageId: sent.messageId, deliveryStatus: 'queued' }] });
+  assert.deepEqual(await processRelayOutboxPage({ ...batch, resolveRoute: resolveRoute(reconnected) }),
     { accepted: 1, delivered: 0, deferred: 1, failed: 0, nextCursor: null });
   assert.equal(await activity(), 3);
   assert.deepEqual(await deliveryStatuses(sent.messageId), { status: 'ready', items: [{ messageId: sent.messageId, deliveryStatus: 'relay-accepted' }] });
-  assert.deepEqual(observed.sort(), [outgoing.envelopeId, outgoing.envelopeId, otherOutgoing.envelopeId,
-    otherOutgoing.envelopeId].sort());
+  assert.deepEqual(observed.sort(), [outgoing.envelopeId, outgoing.envelopeId, outgoing.envelopeId, otherOutgoing.envelopeId,
+    otherOutgoing.envelopeId, otherOutgoing.envelopeId].sort());
   let active = true;
   await assert.rejects(processRelayOutboxPage({ ...batch, mayProceed: () => active, resolveRoute() {
     active = false;
@@ -2834,9 +2839,9 @@ test('ordinary DM submission reuses the staged bytes and fences the network hand
     return callback();
   }), { status: 'authority-expired' });
   assert.equal(inspections, 2);
-  assert.deepEqual(protectedHandoffs, [true, true]);
+  assert.deepEqual(protectedHandoffs, [true, true, true]);
   assert.equal(encrypted, 2);
-  assert.equal(submissions, 2);
+  assert.equal(submissions, 3);
 });
 
 test('interactive Relay retries exact staged bytes through the protected write and records only acceptance', async t => {
@@ -3357,6 +3362,32 @@ test('a friend request acceptance cannot extend expiry or alter the strict respo
     await assert.rejects(mailbox.submitFriendRequest(friendRequest), protocol);
     await assert.rejects(mailbox.fetchFriendRequest(friendReference), closed);
     assert.deepEqual(relay.seen.map(({ op }) => op), ['begin', 'finish', 'submitFriend']);
+  }
+});
+
+test('only an in-scope submit accepts the canonical temporary response on pinned TLS', async t => {
+  for (const [scopes, op, responseBody, expectedError] of [
+    [1, 'submitDeviceFriend', { error: 'unavailable' }, busy],
+    [8, 'submit', { error: 'unavailable' }, protocol],
+    [4, 'submit', { error: 'unavailable', extra: true }, protocol],
+  ]) {
+    const relay = await fixture(t, (input, response, reply) => {
+      assert.equal(input.op, op);
+      reply(response, 503, responseBody);
+      return true;
+    }, undefined, { scopes });
+    const mailbox = await relay.open();
+    const { profileId, deviceId, rosterHead } = relay.expected;
+    const input = { ...friendRequest, senderProof: signalProof(profileId, deviceId, rosterHead),
+      recipientDeviceId: destination.recipientDeviceId };
+    const submit = () => op === 'submit' ? mailbox.submit(destination) : mailbox.submitDeviceFriendRequest(input);
+    await assert.rejects(submit(), expectedError);
+    if (expectedError === busy) {
+      await assert.rejects(submit(), busy);
+      assert.equal(relay.counts().connects, 1);
+      assert.deepEqual(relay.seen.slice(2), [relay.seen[2], relay.seen[2]]);
+    } else await assert.rejects(submit(), closed);
+    mailbox.close();
   }
 });
 

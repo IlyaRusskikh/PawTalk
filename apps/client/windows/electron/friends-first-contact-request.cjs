@@ -233,9 +233,15 @@ function createFirstContactRequestWorker({ api, local, storage, rosters, acquire
       const senderProof = await readSenderSignalProof({ local: sender, rosterHead: localRosterHead, signal });
       if (!senderProof || senderProof.profileId !== sender.profileId || senderProof.deviceId !== sender.deviceId ||
           senderProof.rosterHead !== localRosterHead) return { status: 'sender-proof-unavailable' };
-      const result = await mailbox.submitDeviceFriendRequest({ recipientId: peerProfileId,
-        recipientDeviceId: peerDeviceId, requestId, senderProof,
-        friendCode: intent.friendCode, expiresAtMs: packet.expiresAtMs, ciphertext: packet.ciphertext }, { withSend: beforeSend, signal });
+      let result;
+      try {
+        result = await mailbox.submitDeviceFriendRequest({ recipientId: peerProfileId,
+          recipientDeviceId: peerDeviceId, requestId, senderProof,
+          friendCode: intent.friendCode, expiresAtMs: packet.expiresAtMs, ciphertext: packet.ciphertext }, { withSend: beforeSend, signal });
+      } catch (error) {
+        if (error?.code !== 'DM_RELAY_MAILBOX_BUSY') throw error;
+        return live(Math.min(deadline, packet.expiresAtMs)) ? { status: 'retry', requestId } : { status: 'authority-expired' };
+      }
       await clearFirstContactIntent({ storage, intent });
       return { status: 'relay-accepted', requestId, expiresAtMs: result.expiresAtMs };
     } catch (error) {

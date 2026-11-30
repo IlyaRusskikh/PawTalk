@@ -76,7 +76,7 @@ async function submitStagedRelayDMText({ storage, mailbox, address, withCurrent,
     if (error instanceof OutgoingAuthorityLost || error?.code === 'DM_RELAY_MAILBOX_DENIED') {
       return { status: 'authority-expired' };
     }
-    if (error?.code === 'DM_RELAY_MAILBOX_CLOSED' && !signal?.aborted) return { status: 'retry' };
+    if (['DM_RELAY_MAILBOX_CLOSED', 'DM_RELAY_MAILBOX_BUSY'].includes(error?.code) && !signal?.aborted) return { status: 'retry' };
     throw error;
   }
 }

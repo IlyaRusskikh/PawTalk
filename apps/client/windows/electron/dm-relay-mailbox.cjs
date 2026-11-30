@@ -688,6 +688,11 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
     if (authorize) headers.Authorization = 'Bearer ' + credential;
     const finishUpload = payload.op === 'finishAttachmentUpload';
     const attachmentControl = finishUpload || payload.op === 'attachmentUploadOffset';
+    const submission = authorize && (
+      (payload.op === 'submit' && (selected.scopes & directScopes.send) !== 0) ||
+      (payload.op === 'submitDeviceFriend' && (selected.scopes & friendRequestScopes.submit) !== 0)
+    );
+    const allowBusy = attachmentControl || submission;
     try {
       const reply = await new Promise((resolve, reject) => {
         const signals = [lifetime.signal, AbortSignal.timeout(finishUpload ? transferTimeoutMs : requestTimeoutMs)];
@@ -738,7 +743,7 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
             const references = response.headersDistinct['pawtalk-attachment-references'];
             supportsAttachmentReferences = supportsAttachments && references?.length === 1 && references[0] === '1';
           }
-          readMailboxResponse(response, socket, maxBytes, resolve, reject, attachmentControl);
+          readMailboxResponse(response, socket, maxBytes, resolve, reject, allowBusy);
         });
         request.once('socket', actual => {
           if (actual !== socket) request.destroy(mailboxError('CLOSED'));
@@ -751,7 +756,7 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
       });
       return parse(reply);
     } catch (error) {
-      if (error?.code !== 'DM_RELAY_MAILBOX_DENIED' && !(attachmentControl && error?.code === 'DM_RELAY_MAILBOX_BUSY')) close();
+      if (error?.code !== 'DM_RELAY_MAILBOX_DENIED' && !(allowBusy && error?.code === 'DM_RELAY_MAILBOX_BUSY')) close();
       throw typeof error?.code === 'string' && error.code.startsWith('DM_RELAY_MAILBOX_') ? error : mailboxError('PROTOCOL');
     }
   }
