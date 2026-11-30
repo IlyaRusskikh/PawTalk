@@ -51,6 +51,15 @@ func TestRelayFriendsHistoryElectronNativeHTTPS(t *testing.T) {
 	testRelayMailboxClientHTTPSWithConsent(t, true, "", nativeRelayElectron(t), true, "", "live")
 }
 
+func TestRelayFriendsProfileElectronNativeHTTPS(t *testing.T) {
+	electron := nativeRelayElectron(t)
+	for _, mode := range []string{"profile", "profile-incomplete"} {
+		t.Run(mode, func(t *testing.T) {
+			testRelayMailboxClientHTTPSWithConsent(t, true, "", electron, true, "", mode)
+		})
+	}
+}
+
 func TestRelayFriendsHistoryRecoveryElectronNativeHTTPS(t *testing.T) {
 	testRelayMailboxClientHTTPSWithConsent(t, true, "", nativeRelayElectron(t), true, "", "recover")
 }

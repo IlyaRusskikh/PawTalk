@@ -73,6 +73,10 @@ func testRelayMailboxClientHTTPSWithConsent(t *testing.T, friendRequest bool, fa
 	recoverAfterExpiry := nativeHistoryMode == "attachments-recovery"
 	historyFiles := nativeHistoryMode == "attachments" || recoverAfterExpiry
 	historyInteractive := nativeHistoryMode == "interactive"
+	var historyProfile string
+	if nativeHistoryMode == "profile" || nativeHistoryMode == "profile-incomplete" {
+		historyProfile = nativeHistoryMode
+	}
 	fanoutInteractive := nativeHistoryMode == "fanout-interactive"
 	fanoutReadReceipts := nativeHistoryMode == "fanout-read-receipts"
 	fanoutRecoverReceipt := nativeHistoryMode == "fanout-recover-receipt"
@@ -94,6 +98,9 @@ func testRelayMailboxClientHTTPSWithConsent(t *testing.T, friendRequest bool, fa
 	}
 	if historyFiles || historyInteractive || historyFanout {
 		timeout = 55 * time.Second
+	}
+	if historyProfile != "" {
+		timeout = 100 * time.Second
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), timeout)
 	defer cancel()
@@ -117,7 +124,11 @@ func testRelayMailboxClientHTTPSWithConsent(t *testing.T, friendRequest bool, fa
 	scope := fixture.scope
 	sender, recipient, sibling := newTestMemberSigner(61), newTestMemberSigner(62), newTestMemberSigner(63).device
 	senderProof := signTestRelayRoster(t, sender.root, sender.device, verifiedRelayRoster{}, now)
-	recipientProof := signTestRelayRoster(t, recipient.root, recipient.device, verifiedRelayRoster{}, now, sibling)
+	recipientDevices := []ed25519.PrivateKey{sibling}
+	if historyProfile == "profile" {
+		recipientDevices = nil
+	}
+	recipientProof := signTestRelayRoster(t, recipient.root, recipient.device, verifiedRelayRoster{}, now, recipientDevices...)
 	senderRoster, recipientRoster := verifiedTestRelayRoster(t, senderProof), verifiedTestRelayRoster(t, recipientProof)
 	const senderGrantID, recipientGrantID, foreignGrantID = "https-sender-grant", "https-recipient-grant", "https-foreign-grant"
 	foreign := newTestMemberSigner(64)
@@ -350,7 +361,8 @@ func testRelayMailboxClientHTTPSWithConsent(t *testing.T, friendRequest bool, fa
 	if friendRequest && electron != "" {
 		lostFirstContact = &relayFirstContactLostReply{next: handler, bilateralConsent: bilateralConsent, revokeConsent: revokeConsent,
 			selectionRevocation: revocationMode == "selection", historyDirect: historyDirect, historyRecovery: historyRecovery,
-			historyFiles: historyFiles, recoverAfterExpiry: recoverAfterExpiry, historyInteractive: historyInteractive, directory: directory}
+			historyFiles: historyFiles, recoverAfterExpiry: recoverAfterExpiry, historyInteractive: historyInteractive,
+			historyProfile: historyProfile, directory: directory}
 		handler = lostFirstContact
 	}
 	testServer := httptest.NewUnstartedServer(handler)
@@ -404,6 +416,7 @@ func testRelayMailboxClientHTTPSWithConsent(t *testing.T, friendRequest bool, fa
 			"historyFiles":        historyFiles,
 			"recoverAfterExpiry":  recoverAfterExpiry,
 			"historyInteractive":  historyInteractive,
+			"historyProfile":      historyProfile,
 			"clockAdvanceMs":      clockAdvance.Milliseconds(),
 		})
 		wantTransitions, wantRoutes := 10, 0

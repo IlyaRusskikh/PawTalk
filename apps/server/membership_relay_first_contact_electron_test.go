@@ -45,6 +45,7 @@ type relayFirstContactLostReply struct {
 	historyFiles         bool
 	recoverAfterExpiry   bool
 	historyInteractive   bool
+	historyProfile       string
 	directory            string
 	mu                   sync.Mutex
 	attempts             []relayNativeFirstContactAttempt
@@ -613,13 +614,22 @@ func runRelayFirstContactElectronNativeHTTPS(t *testing.T, ctx context.Context, 
 		}
 		t.Log("native Paw requested an expired original once, received the renewed copy, and saved the exact file using Signal, SQLite and HTTPS")
 	} else if lost.historyDirect {
-		wantPackets += 2
+		wantSubmits := 2
+		if lost.historyProfile == "profile" {
+			wantSubmits++
+		}
+		wantPackets += wantSubmits
 		sender := fixture["sender"].(relayMailboxHTTPClientDevice).Expected
 		recipient := fixture["recipient"].(relayMailboxHTTPClientDevice).Expected
-		if len(consentReplies) < 2 || consentReplies[0] || !consentReplies[len(consentReplies)-1] || len(directSubmits) != 2 ||
-			directSubmits[0] != http.StatusOK || directSubmits[1] != http.StatusOK || len(historyPackets) != 2 {
+		if len(consentReplies) < 2 || consentReplies[0] || !consentReplies[len(consentReplies)-1] ||
+			len(directSubmits) != wantSubmits || len(historyPackets) != wantSubmits {
 			t.Fatalf("expected two-sided history traffic after consent: confirmations=%v, submits=%v, packets=%d",
 				consentReplies, directSubmits, len(historyPackets))
+		}
+		for _, status := range directSubmits {
+			if status != http.StatusOK {
+				t.Fatalf("protected history submission returned %d", status)
+			}
 		}
 		message, receipt := historyPackets[0], historyPackets[1]
 		if !validHexID(message.envelopeID, 64) || receipt.envelopeID != message.envelopeID || message.digest == receipt.digest ||
@@ -627,6 +637,18 @@ func runRelayFirstContactElectronNativeHTTPS(t *testing.T, ctx context.Context, 
 			receipt.recipientID != sender.ProfileID || receipt.recipientDeviceID != sender.DeviceID ||
 			countRelayPacketDigest(packets, message.digest) != 1 || countRelayPacketDigest(packets, receipt.digest) != 1 {
 			t.Fatal("history message or authenticated receipt did not match the exact addressed broker packet")
+		}
+		if lost.historyProfile == "profile" {
+			profile := historyPackets[2]
+			if !validHexID(profile.envelopeID, 64) || profile.envelopeID == message.envelopeID || profile.routeRevision != 1 ||
+				profile.recipientID != recipient.ProfileID || profile.recipientDeviceID != recipient.DeviceID ||
+				countRelayPacketDigest(packets, profile.digest) != 1 {
+				t.Fatal("expected one addressed profile packet under the established consent")
+			}
+			t.Log("native Paw exchanged the exact protected profile without altering recipient history or unread state")
+		}
+		if lost.historyProfile == "profile-incomplete" {
+			t.Log("native Paw did not publish a profile while a current roster device lacked consent")
 		}
 		if lost.historyRecovery && (message.routeRevision != 1 || receipt.routeRevision != 1) {
 			t.Fatalf("restored message and receipt did not carry the first confirmed route revision: message=%d, receipt=%d",

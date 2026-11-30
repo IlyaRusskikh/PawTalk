@@ -147,7 +147,7 @@ async function directNativeExchange({ api, sender, recipient, route, signal, ope
   }
 }
 
-function openNativeHistory(party, messaging, attachmentFiles, readRelayDiagnostics) {
+function openNativeHistory(party, messaging, attachmentFiles, readRelayDiagnostics, readOwnProfileDetails) {
   return createFriendsHistoryService({
     readIdentity: () => party.identity.get(),
     openStore: async profileId => {
@@ -159,6 +159,7 @@ function openNativeHistory(party, messaging, attachmentFiles, readRelayDiagnosti
     messaging,
     attachmentFiles,
     readRelayDiagnostics,
+    readOwnProfileDetails,
   });
 }
 
@@ -435,8 +436,34 @@ async function readInteractiveReceipts(authored) {
   return receipts.sort((left, right) => left.envelopeId.localeCompare(right.envelopeId));
 }
 
+async function verifySharedProfile({ sender, recipient, senderHistory, recipientHistory, signal, details, complete }) {
+  const to = { peerId: recipient.local.profileId };
+  const from = { peerId: sender.local.profileId };
+  assert.equal((await senderHistory.conversation(to)).profileExchange, true);
+  const before = await recipientHistory.conversation(from);
+  assert.equal(before.profileExchange, true);
+  assert.deepEqual(await recipientHistory.getPeerProfile(from, requireCurrent), { status: 'unavailable' });
+  assert.deepEqual(await senderHistory.shareProfile(to, requireCurrent), { status: complete ? 'queued' : 'unavailable' });
+  if (complete) {
+    for (;;) {
+      const reply = await recipientHistory.getPeerProfile(from, requireCurrent);
+      if (reply.status === 'ready') {
+        assert.deepEqual(reply.details, details);
+        break;
+      }
+      await delay(70, undefined, { signal });
+    }
+    while ((await senderHistory.getProfilePublication(to, requireCurrent)).status !== 'submitted') {
+      await delay(70, undefined, { signal });
+    }
+  }
+  const after = await recipientHistory.conversation(from);
+  assert.deepEqual(after.items, before.items);
+  assert.equal(after.unreadFrom, before.unreadFrom);
+}
+
 async function acceptNativeRequest({ api, sender, recipient, route, requestId, signal, openTLS, bilateralConsent, revokeConsent,
-  selectionRevocation, historyDirect, historyRecovery, historyFiles, recoverAfterExpiry, historyInteractive, clockAdvanceMs }) {
+  selectionRevocation, historyDirect, historyRecovery, historyFiles, recoverAfterExpiry, historyInteractive, historyProfile, clockAdvanceMs }) {
   const createActions = party => createNativeFriendsRequestActions({ identity: party.identity, devices: party.devices,
     rosters: party.rosters, api, policy, maximumRequests, clock, openTLS, requireSelectedConsentRoute: bilateralConsent });
   let allowRecipientConsent = false;
@@ -445,6 +472,7 @@ async function acceptNativeRequest({ api, sender, recipient, route, requestId, s
   let revocationError = '';
   const observations = new Map();
   const authoredInteractive = new Map();
+  const profileDetails = { nickname: 'Paw QA Profile', bio: 'Native HTTPS', customStatus: 'Hello', avatar: null };
   const attachment = historyFiles ? historyAttachments(sender, recipient, route, observations, recoverAfterExpiry) : undefined;
   const createConsent = party => {
     const provider = createFriendsNativeConsentProvider({ credentials: party.credentials, friendsIdentity: party.identity,
@@ -479,7 +507,17 @@ async function acceptNativeRequest({ api, sender, recipient, route, requestId, s
         permission.peerDeviceId === peer.local.deviceId && permission.route.relayId === route.relayId &&
         permission.route.generationId === route.generationId;
     } } : undefined;
-    const messaging = createNativeFriendsDirectMessaging({ api, devices: party.devices, consent, interactive,
+    const profileExchange = historyProfile ? { ttlMs: 15_000, pageLimit: 8, maxPendingEnvelopes: 16, maxPayloadBytes: 16384,
+      supportsPeer(permission) {
+        const peer = party === sender ? recipient : sender;
+        return permission.localProfileId === party.local.profileId && permission.localDeviceId === party.local.deviceId &&
+          permission.peerProfileId === peer.local.profileId && permission.peerDeviceId === peer.local.deviceId &&
+          permission.route.relayId === route.relayId && permission.route.generationId === route.generationId;
+      },
+    } : undefined;
+    const readOwnProfileDetails = historyProfile
+      ? async () => ({ ...profileDetails, presence: 'invisible', shareLastActivity: false }) : undefined;
+    const messaging = createNativeFriendsDirectMessaging({ api, devices: party.devices, consent, interactive, profileExchange,
       textTTL: historyRecovery || recoverAfterExpiry ? 30_000 : 15_000, ...(attachment && { attachments: attachment.transport(party) }), clock });
     const acceptedConsent = { ...messaging.acceptedConsent, async onActiveSnapshot(input) {
       await messaging.acceptedConsent.onActiveSnapshot(input);
@@ -492,7 +530,7 @@ async function acceptNativeRequest({ api, sender, recipient, route, requestId, s
       return selected;
     } };
     return openNativeHistory(party, { requestActions, ...messaging, acceptedConsent,
-      ...(interactiveOutbox && { interactiveOutbox }) }, attachment?.files);
+      ...(interactiveOutbox && { interactiveOutbox }) }, attachment?.files, undefined, readOwnProfileDetails);
   }
   const senderActions = createActions(sender);
   let received;
@@ -675,6 +713,8 @@ async function acceptNativeRequest({ api, sender, recipient, route, requestId, s
         } else {
           historyMessage = attachment ? await sendAttachmentThroughHistory({ sender, recipient, senderHistory, recipientHistory,
             signal, attachment }) : await sendThroughHistory({ sender, recipient, senderHistory, recipientHistory, signal, restoreOnline });
+          if (historyProfile) await verifySharedProfile({ sender, recipient, senderHistory, recipientHistory,
+            signal, details: profileDetails, complete: historyProfile === 'profile' });
         }
       } else {
         directDigest = await directNativeExchange({ api, sender, recipient, route, signal, openTLS, revoke, activate });
@@ -739,8 +779,8 @@ async function acceptNativeRequest({ api, sender, recipient, route, requestId, s
 }
 
 async function exercise(fixture, api, native) {
-  const signal = AbortSignal.timeout((fixture.historyFiles || fixture.historyInteractive || fixture.historyFanout)
-    ? 45_000 : fixture.historyRecovery ? 30_000 : 20_000);
+  const signal = AbortSignal.timeout(fixture.historyProfile ? 85_000
+    : (fixture.historyFiles || fixture.historyInteractive || fixture.historyFanout) ? 45_000 : fixture.historyRecovery ? 30_000 : 20_000);
   const parties = [];
   let mailbox;
   let receiver;
@@ -859,7 +899,7 @@ async function exercise(fixture, api, native) {
       bilateralConsent: fixture.bilateralConsent, revokeConsent: fixture.revokeConsent, historyDirect: fixture.historyDirect,
       selectionRevocation: fixture.selectionRevocation, historyRecovery: fixture.historyRecovery, historyFiles: fixture.historyFiles,
       recoverAfterExpiry: fixture.recoverAfterExpiry,
-      historyInteractive: fixture.historyInteractive, clockAdvanceMs: fixture.clockAdvanceMs });
+      historyInteractive: fixture.historyInteractive, historyProfile: fixture.historyProfile, clockAdvanceMs: fixture.clockAdvanceMs });
     return { requestId, receiptDigest: receipt.digest, ...exchange };
   } finally {
     mailbox?.close();
