@@ -40,6 +40,8 @@ type windowsRelayVerifiedLaunchPlan struct {
 	brokerRoom                 string // exact room of an explicitly selected embedded broker policy
 	checkpointLimits           windowsRelayCheckpointLimits
 	terminal                   *windowsRelayTerminalCapture
+	releaseStartup             func() error
+	releaseCapabilities        func()
 }
 
 func windowsRelayLaunchHex(value string, size int) bool {
@@ -238,6 +240,11 @@ func runWindowsRelayVerifiedLaunch(ctx context.Context, plan windowsRelayVerifie
 	enrollment.close()
 	if err := duplicateWindowsRelayParkFence(plan.parked.fence, child.process.Process); err != nil {
 		return err
+	}
+	if plan.releaseStartup != nil {
+		if err := plan.releaseStartup(); err != nil {
+			return err
+		}
 	}
 	return serveWindowsRelayChildWithTerminal(ctx, child, plan.binding, scope, live, func() (*windowsRelayHostPipe, error) {
 		return newWindowsRelayHostPipe(root, child.process.Process)

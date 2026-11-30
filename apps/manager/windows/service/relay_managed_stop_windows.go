@@ -33,7 +33,7 @@ type windowsRelayManagedLaunch struct {
 }
 
 // The resident owner must keep this lease for the exact run until its outcome
-// is reconciled. There is no installed start or broker activation here.
+// is reconciled. The caller must qualify the installed artifact and policy.
 func startWindowsRelayManagedLaunch(ctx context.Context, plan windowsRelayVerifiedLaunchPlan) (*windowsRelayManagedLaunch, error) {
 	if !plan.validInputs() || plan.parked != nil || ctx.Err() != nil ||
 		(plan.checkpoint != nil && !plan.checkpointLimits.valid()) {
@@ -43,8 +43,17 @@ func startWindowsRelayManagedLaunch(ctx context.Context, plan windowsRelayVerifi
 		plan.terminal = &windowsRelayTerminalCapture{launch: plan.checkpoint, stateBinding: plan.stateBinding,
 			limits: plan.checkpointLimits, requests: make(chan windowsRelayCheckpointRequest), status: make(chan windowsRelayRuntimeStatusRequest)}
 	}
-	launch := superviseWindowsRelayManagedLaunch(ctx, func(ctx context.Context) error {
-		if plan.checkpoint != nil {
+	launch := superviseWindowsRelayManagedLaunch(ctx, func(ctx context.Context) (result error) {
+		if plan.releaseStartup != nil {
+			defer func() {
+				if err := plan.releaseStartup(); err != nil {
+					result = errors.Join(result, err)
+				}
+			}()
+		}
+		if plan.releaseCapabilities != nil {
+			defer plan.releaseCapabilities()
+		} else if plan.checkpoint != nil {
 			defer plan.checkpoint.close()
 		}
 		return runWindowsRelayVerifiedLaunch(ctx, plan)

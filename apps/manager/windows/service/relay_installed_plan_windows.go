@@ -42,7 +42,7 @@ type windowsRelayQualifiedInstalledPlan struct {
 	root, serverImage, workDir, liveKitImage, dataDir string
 	imageSHA256, liveKitSHA256                        [sha256.Size]byte
 	binding                                           windowsRelayWorkerBinding
-	genesis, stateBinding                             string
+	genesis, stateBinding, archiveSHA256              string
 }
 
 func (owner *windowsRelayResidentOwner) inspectInstalledPlan(ctx context.Context) (windowsRelayQualifiedInstalledPlan, error) {

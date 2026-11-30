@@ -11,7 +11,7 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-func fixtureWindowsRelayInstalledStart(t *testing.T, complete, marker bool) (*windowsRelayResidentOwner, windowsRelayInstalledStartAccess) {
+func fixtureWindowsRelayInstalledStart(t *testing.T, complete, marker bool, serverImage ...[]byte) (*windowsRelayResidentOwner, windowsRelayInstalledStartAccess) {
 	t.Helper()
 	publisher := fixtureWindowsRelayEnrollmentPublisher(t)
 	root := publisher.root
@@ -40,6 +40,9 @@ func fixtureWindowsRelayInstalledStart(t *testing.T, complete, marker bool) (*wi
 
 	fields := fixtureWindowsRelayInstalledPlanFields(windowsRelayInstalledPlanRequest{Root: root})
 	server, liveKit := []byte("fixture Server"), []byte("fixture LiveKit")
+	if len(serverImage) > 0 {
+		server = serverImage[0]
+	}
 	fields["serverSHA256"] = fixtureWindowsRelayPlanDigest(server)
 	fields["livekitSHA256"] = fixtureWindowsRelayPlanDigest(liveKit)
 	raw := fixtureWindowsRelayPlanJSON(t, map[string]any{

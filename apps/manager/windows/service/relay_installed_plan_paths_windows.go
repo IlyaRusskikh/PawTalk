@@ -41,7 +41,7 @@ func qualifyWindowsRelayInstalledPlan(root string, reply windowsRelayInstalledPl
 		binding: windowsRelayWorkerBinding{
 			Project: reply.Project, RelayID: reply.RelayID, Generation: reply.Generation, RuntimeID: reply.RuntimeID,
 		},
-		genesis: reply.Genesis, stateBinding: reply.InstalledSHA256,
+		genesis: reply.Genesis, stateBinding: reply.InstalledSHA256, archiveSHA256: reply.ArchiveSHA256,
 	}
 	if err := verifyWindowsRelayPlanImage(result.serverImage, reply.ServerSHA256, &result.imageSHA256, readOnly); err != nil {
 		return denied, err

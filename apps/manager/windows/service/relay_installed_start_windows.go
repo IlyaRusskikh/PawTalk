@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"golang.org/x/sys/windows"
 )
@@ -22,6 +23,9 @@ type windowsRelayInstalledStartAccess struct {
 	serviceSIDs  func(string) (*windows.SID, *windows.SID, error)
 	readOnly     func(windows.Handle) bool
 	volumeOwner  func(windows.Handle) bool
+	policy       *windowsRelayInstalledLaunchPolicy
+	capabilities func(windowsRelayQualifiedInstalledPlan, *windows.SID, *windows.SID) (windows.Handle, *windowsRelayCheckpointLaunch, error)
+	launch       func(context.Context, windowsRelayVerifiedLaunchPlan) (*windowsRelayManagedLaunch, error)
 }
 
 // Only the resident trusted owner can request preparation from its local
@@ -33,7 +37,9 @@ func (owner *windowsRelayResidentOwner) startInstalled(ctx context.Context) erro
 			return pinWindowsRelayEnrollmentJournal(root, false)
 		},
 		serviceSIDs: windowsRelayEnrollmentSIDs, readOnly: windowsRelayRegistrationAnchorSecurity,
-		volumeOwner: windowsRelayPlanDataOwnerSecurity,
+		volumeOwner:  windowsRelayPlanDataOwnerSecurity,
+		capabilities: openWindowsRelayInstalledLaunchCapabilities, launch: startWindowsRelayManagedLaunch,
+		// Stock artifacts do not have an approved installed Relay entry.
 	})
 }
 
@@ -61,9 +67,24 @@ func (owner *windowsRelayResidentOwner) startInstalledWith(ctx context.Context, 
 	if err != nil {
 		return err
 	}
+	var enrollment windows.Handle
+	var pins *windowsRelayInstalledStartPins
+	releaseStartup := sync.OnceValue(func() error {
+		if pins != nil {
+			pins.close()
+		}
+		var err error
+		if enrollment != 0 {
+			err = windows.CloseHandle(enrollment)
+		}
+		return errors.Join(err, registration.close())
+	})
+	handedOff := false
 	defer func() {
-		if err := registration.close(); err != nil {
-			result = errors.Join(result, err)
+		if !handedOff {
+			if err := releaseStartup(); err != nil {
+				result = errors.Join(result, err)
+			}
 		}
 	}()
 	if err := owner.requireInstalledStartAvailable(ctx); err != nil {
@@ -81,30 +102,83 @@ func (owner *windowsRelayResidentOwner) startInstalledWith(ctx context.Context, 
 	if err != nil {
 		return err
 	}
-	enrollment, err := openWindowsRelayEnrollmentLease(owner.root, system, service)
+	enrollment, err = openWindowsRelayEnrollmentLease(owner.root, system, service)
 	if err != nil {
 		return err
 	}
-	defer windows.CloseHandle(enrollment)
-	pins, err := pinWindowsRelayInstalledStart(plan, access.readOnly, access.volumeOwner)
+	pins, err = pinWindowsRelayInstalledStart(plan, access.readOnly, access.volumeOwner)
 	if err != nil {
 		return err
 	}
-	defer pins.close()
 	if err := owner.requireInstalledStartAvailable(ctx); err != nil {
 		return err
 	}
-	// Preparing these handles cannot select the Server entry point, configure
-	// a broker, or authorize writing protected Relay state.
-	return errWindowsRelayInstalledLaunchPolicyUnavailable
+	verified, err := access.policy.qualify(plan)
+	if err != nil {
+		return err
+	}
+	if access.capabilities == nil || access.launch == nil {
+		return errWindowsRelayInstalledLaunchPolicyUnavailable
+	}
+	payload, checkpoint, err := access.capabilities(plan, system, service)
+	if err != nil {
+		return err
+	}
+	// The application maps LiveKit after its own startup. Keep that image
+	// pinned after the registration and installation leases are released.
+	liveKit := pins.liveKit
+	pins.liveKit = nil
+	verified.releaseCapabilities = sync.OnceFunc(func() {
+		_ = liveKit.Close()
+		if payload != 0 && payload != windows.InvalidHandle {
+			_ = windows.CloseHandle(payload)
+		}
+		if checkpoint != nil {
+			checkpoint.close()
+		}
+	})
+	defer func() {
+		if !handedOff {
+			verified.releaseCapabilities()
+		}
+	}()
+	if payload == 0 || payload == windows.InvalidHandle || checkpoint == nil {
+		return errWindowsRelayLaunchPlan
+	}
+	verified.payload, verified.checkpoint = payload, checkpoint
+	verified.releaseStartup = releaseStartup
+
+	// startWindowsRelayManagedLaunch only creates the cancellable owner and
+	// starts its goroutine. Claim it before Stop can lose the exact run.
+	owner.mu.Lock()
+	defer owner.mu.Unlock()
+	if err := owner.requireInstalledStartAvailableLocked(ctx); err != nil {
+		return err
+	}
+	launch, err := access.launch(owner.life, verified)
+	if err != nil {
+		return err
+	}
+	if launch == nil {
+		return errWindowsRelayLaunchPlan
+	}
+	var id [windowsRelayResidentID]byte
+	_, _ = hex.Decode(id[:], []byte(plan.binding.RuntimeID))
+	owner.run = &windowsRelayResidentRun{id: id, launch: launch}
+	handedOff = true
+	return nil
 }
 
 func (owner *windowsRelayResidentOwner) requireInstalledStartAvailable(ctx context.Context) error {
+	owner.mu.Lock()
+	defer owner.mu.Unlock()
+	return owner.requireInstalledStartAvailableLocked(ctx)
+}
+
+func (owner *windowsRelayResidentOwner) requireInstalledStartAvailableLocked(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	owner.mu.Lock()
-	defer owner.mu.Unlock()
 	if owner.closing || owner.life.Err() != nil || (owner.run != nil && owner.run.state() != windowsRelayResidentDrained) {
 		return errWindowsRelayResidentOccupied
 	}
@@ -115,7 +189,7 @@ func validWindowsRelayInstalledStartSnapshot(root string, plan windowsRelayQuali
 	version := filepath.Base(plan.workDir)
 	volume := filepath.Base(plan.dataDir)
 	return filepath.IsAbs(root) && strings.EqualFold(root, plan.root) &&
-		windowsRelayLaunchHex(plan.stateBinding, 2*sha256.Size) &&
+		windowsRelayLaunchHex(plan.stateBinding, 2*sha256.Size) && windowsRelayLaunchHex(plan.archiveSHA256, 2*sha256.Size) &&
 		strings.HasPrefix(plan.binding.Project, "pawtalk-") &&
 		windowsRelayLaunchHex(strings.TrimPrefix(plan.binding.Project, "pawtalk-"), 12) &&
 		windowsRelayLaunchHex(plan.binding.RelayID, 64) && windowsRelayLaunchHex(plan.binding.Generation, 64) &&
