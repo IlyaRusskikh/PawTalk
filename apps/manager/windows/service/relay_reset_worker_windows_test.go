@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
-	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -19,6 +18,7 @@ import (
 	"syscall"
 	"testing"
 	"time"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
@@ -38,6 +38,28 @@ type windowsResetFixtureBootstrap struct {
 	Key                string                    `json:"key"`
 	RestoreOperation   string                    `json:"restoreOperation,omitempty"`
 	RetirementDigest   string                    `json:"retirementDigest"`
+}
+
+type windowsResetFixtureConsent struct {
+	Project            string                  `json:"project"`
+	Volume             string                  `json:"volume"`
+	PreviousRelayID    string                  `json:"previousRelayId"`
+	PreviousGeneration string                  `json:"previousGeneration"`
+	RelayID            string                  `json:"relayId"`
+	Generation         string                  `json:"generation"`
+	RestoreOperation   string                  `json:"restoreOperation"`
+	Head               windowsResetFixtureHead `json:"head"`
+	WindowsConsent     struct {
+		Proposal string `json:"proposal"`
+		Witness  struct {
+			Installed string `json:"installed"`
+			Server    string `json:"server"`
+			Room      struct {
+				VolumeSerial string `json:"volumeSerial"`
+				FileIndex    string `json:"fileIndex"`
+			} `json:"room"`
+		} `json:"witness"`
+	} `json:"windowsConsent"`
 }
 
 func TestWindowsRelayResetWorkerRunsStoppedTransactionAndExactRetry(t *testing.T) {
@@ -60,9 +82,8 @@ func TestWindowsRelayResetWorkerRunsStoppedTransactionAndExactRetry(t *testing.T
 func checkWindowsRelayResetWorkerFixture(t *testing.T, python, manager, server, script string, detached bool) {
 	t.Helper()
 	root := windowsRelayQualifiedTestDirectory(t)
-	control, room, installed, floor := fixtureWindowsRelayResetPlan(t, root, detached)
+	control, room, _, floor := fixtureWindowsRelayResetPlan(t, root, detached)
 	fixtureWindowsRelayPlanWrite(t, filepath.Join(root, "windows-reset-worker-fixture-only"), []byte("disposable"))
-	project := floor["project"].(string)
 	work := filepath.Join(root, "opt", "pawtalk-server", "1.2.3")
 	binary, err := os.ReadFile(server)
 	if err != nil {
@@ -98,12 +119,18 @@ func checkWindowsRelayResetWorkerFixture(t *testing.T, python, manager, server, 
 
 	fencePath := windowsRelayParkFencePath(root)
 	acquire := func() windows.Handle {
-		fence, err := windows.CreateFile(wide(fencePath), windows.GENERIC_READ|windows.GENERIC_WRITE, 0,
-			nil, windows.OPEN_ALWAYS, windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
-		if err != nil {
-			t.Fatal(err)
+		deadline := time.Now().Add(4 * time.Second)
+		for {
+			fence, err := windows.CreateFile(wide(fencePath), windows.GENERIC_READ|windows.GENERIC_WRITE, 0,
+				nil, windows.OPEN_ALWAYS, windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+			if err == nil {
+				return fence
+			}
+			if !errors.Is(err, windows.ERROR_SHARING_VIOLATION) || time.Now().After(deadline) {
+				t.Fatal(err)
+			}
+			time.Sleep(25 * time.Millisecond)
 		}
-		return fence
 	}
 	acl := func(windows.Handle) bool { return true }
 	hostCommand := func(ctx context.Context, mode string, fence windows.Handle) *exec.Cmd {
@@ -140,147 +167,62 @@ func checkWindowsRelayResetWorkerFixture(t *testing.T, python, manager, server, 
 	if approved.Mode != "new" {
 		t.Fatal("expected a fresh approved reset")
 	}
-	directories, err := pinWindowsRelayLaunchDirectories(room)
-	if err != nil {
-		t.Fatal(err)
+	previousGeneration := strings.Repeat("b", 64)
+	relayID := strings.Repeat("a", 64)
+	oldAttachment := filepath.Join(room, "relay-payload-"+relayID+"-"+previousGeneration, "ciphertext")
+	oldBroker := filepath.Join(control, windowsRelayBrokerLeaf(relayID, previousGeneration, filepath.Base(room)), "messages")
+	fixtureWindowsRelayPlanWrite(t, oldAttachment, []byte("old attachment"))
+	fixtureWindowsRelayPlanWrite(t, oldBroker, []byte("old broker payload"))
+	journalPath := filepath.Join(control, "relay-reset-operation.json")
+	run := func(proposal, cut string, decision map[string]any) string {
+		t.Helper()
+		return runWindowsResetFixtureManagerProcess(t, root, room, python, manager, server, script, proposal, cut, decision)
 	}
-	pin := directories[len(directories)-1]
-	identity, err := windowsRelayRetirementObject(pin, true)
-	directories.close()
-	if err != nil {
-		t.Fatal(err)
+	if marker := run(approved.Proposal, "consent", map[string]any{"generation": strings.Repeat("8", 64), "head": heads[1]}); marker != "cut:consent" {
+		t.Fatalf("after consent: %s", marker)
 	}
-	scope := windowsRelayRetirementScope{Project: project, Volume: filepath.Base(room), Room: identity, Proposal: approved.Proposal,
-		Operation: heads[1].Operation, PreviousRelayID: strings.Repeat("a", 64), PreviousGeneration: approved.PreviousGeneration,
-		RelayID: strings.Repeat("a", 64), Generation: strings.Repeat("8", 64)}
-	if detached {
-		scope.RestoreOperation = strings.Repeat("1", 64)
+	original, err := os.ReadFile(journalPath)
+	if err != nil || !bytes.Contains(original, []byte(approved.Proposal)) {
+		t.Fatal("original stopped confirmation was not durable")
 	}
-	access := windowsRelayRetirementFixtureAccess(t)
-	var retirement string
-	run := func(proposal windowsRelayResetProposal, loseFinalize bool) ([]string, error) {
-		fence := acquire()
-		defer windows.CloseHandle(fence)
-		inherited, err := duplicateWindowsRelayRecoveryFence(fence)
-		if err != nil {
-			return nil, err
-		}
-		defer windows.CloseHandle(inherited)
-		request, err := newWindowsRelayInstalledPlanRequest(root)
-		if err != nil {
-			return nil, err
-		}
-		ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
-		defer cancel()
-		host := hostCommand(ctx, "reset-generation-fixture", inherited)
-		hostIn, hostOut, err := startWindowsResetFixtureChild(host)
-		if err != nil {
-			return nil, err
-		}
-		defer stopWindowsResetFixtureChild(host, hostIn)
-		if err := writeWindowsResetFixtureFrame(hostIn, request); err != nil {
-			return nil, err
-		}
-		offerBody, err := readWindowsRelayWorkerFrame(hostOut)
-		if err != nil {
-			return nil, err
-		}
-		var offer windowsRelayResetOffer
-		if err := json.Unmarshal(offerBody, &offer); err != nil || offer.windowsRelayResetProposal != proposal ||
-			offer.RestoreOperation != scope.RestoreOperation {
-			return nil, errWindowsRelayResetPlan
-		}
-		if err := qualifyWindowsRelayResetOffer(request, offer, acl, acl); err != nil {
-			return nil, err
-		}
-		lease, err := openWindowsRelayPayloadRetirement(root, fence, scope, func() error {
-			body, err := os.ReadFile(filepath.Join(control, "installed.json"))
-			if err != nil || !bytes.Equal(body, installed) {
-				return errWindowsRelayRetirement
-			}
-			return nil
-		}, access)
-		if err != nil {
-			return nil, fmt.Errorf("pin exact retirement scope: %w", err)
-		}
-		defer lease.close()
-		volume, err := duplicateWindowsRelayRecoveryFence(lease.room)
-		if err != nil {
-			return nil, err
-		}
-		defer windows.CloseHandle(volume)
-		if proposal.Mode == "new" {
-			fixtureWindowsRelayPlanWrite(t, filepath.Join(room, lease.slots[0].old, "ciphertext"), []byte("old attachment"))
-			fixtureWindowsRelayPlanWrite(t, filepath.Join(control, lease.slots[1].old, "messages"), []byte("old broker payload"))
-			retirement, err = lease.retire(ctx)
-		} else {
-			var reopened string
-			reopened, err = lease.verify(ctx)
-			if reopened != retirement {
-				return nil, fmt.Errorf("reopened retirement differs: %w", err)
-			}
-		}
-		if err != nil {
-			return nil, fmt.Errorf("retire native payload namespaces: %w", err)
-		}
-		randomProof := func() string {
-			var value [32]byte
-			rand.Read(value[:])
-			return hex.EncodeToString(value[:])
-		}
-		bootstrap := windowsResetFixtureBootstrap{
-			Binding:         windowsRelayWorkerBinding{Project: project, RelayID: scope.RelayID, Generation: scope.Generation, RuntimeID: request.RuntimeID},
-			PreviousRelayID: scope.PreviousRelayID, PreviousGeneration: scope.PreviousGeneration, Head: heads[1],
-			Nonce: randomProof(), Key: randomProof(), RetirementDigest: retirement, RestoreOperation: scope.RestoreOperation,
-		}
-		if err := writeWindowsResetFixtureFrame(hostIn, map[string]any{"bootstrap": bootstrap, "proposal": proposal.Proposal}); err != nil {
-			return nil, err
-		}
-		verify := func() (string, error) { return lease.verify(ctx) }
-		if raw, err := readWindowsResetFixtureVerifiedHost(hostIn, hostOut, verify); err != nil || !bytes.Equal(raw, []byte(`{"operation":"prepared"}`)) {
-			return nil, fmt.Errorf("prepare stopped exact worker: %s: %w", raw, err)
-		}
-		image, err := openWindowsRelayVerifiedImage(server, sha256.Sum256(binary))
-		if err != nil {
-			return nil, fmt.Errorf("pin exact fixture Server executable: %w", err)
-		}
-		defer image.Close()
-		serverCommand := exec.CommandContext(ctx, server, "-test.run=^TestWindowsRelayResetWorkerFixture$", "--", "run", root, room,
-			strconv.FormatUint(uint64(volume), 10), fixtureWindowsRelayPlanDigest(installed))
-		serverCommand.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, AdditionalInheritedHandles: []syscall.Handle{syscall.Handle(volume)}}
-		serverCommand.Stderr = os.Stderr
-		serverIn, serverOut, err := startWindowsResetFixtureChild(serverCommand)
-		if err != nil {
-			return nil, err
-		}
-		defer stopWindowsResetFixtureChild(serverCommand, serverIn)
-		wire, err := json.Marshal(bootstrap)
-		if err != nil {
-			return nil, err
-		}
-		if _, err := serverIn.Write(append(wire, '\n')); err != nil {
-			return nil, err
-		}
-		operations, err := bridgeWindowsResetFixture(hostIn, hostOut, serverIn, serverOut, verify, loseFinalize)
-		if err != nil {
-			return operations, err
-		}
-		return operations, errors.Join(serverCommand.Wait(), host.Wait())
+	assertWindowsRelayRetirementPath(t, oldAttachment, true)
+	assertWindowsRelayRetirementPath(t, oldBroker, true)
+	firstResume := inspect()
+	if firstResume.Mode != "resume" || firstResume.Proposal == approved.Proposal {
+		t.Fatalf("unexpected resume proposal after the first Manager death: %+v", firstResume)
 	}
-
-	if operations, err := run(approved, true); !errors.Is(err, errWindowsFixtureLostResetFinalization) ||
-		strings.Join(operations, ",") != "isolated,reset,reset" {
-		t.Fatalf("expected the first run to lose its committed response: %v, %v", operations, err)
+	if marker := run(approved.Proposal, "", nil); marker != "denied" {
+		t.Fatalf("replayed fresh approval: %s", marker)
+	}
+	if marker := run(firstResume.Proposal, "", map[string]any{"generation": strings.Repeat("7", 64), "head": heads[1]}); marker != "denied" {
+		t.Fatalf("resume accepted replacement scope: %s", marker)
+	}
+	if marker := run(firstResume.Proposal, "", map[string]any{"head": windowsResetFixtureHead{Revision: 1, Operation: strings.Repeat("7", 64), Digest: heads[1].Digest}}); marker != "denied" {
+		t.Fatalf("resume accepted replacement operation: %s", marker)
+	}
+	if marker := run(firstResume.Proposal, "retired", nil); marker != "cut:retired" {
+		t.Fatalf("after retirement: %s", marker)
+	}
+	assertWindowsRelayRetirementPath(t, oldAttachment, false)
+	assertWindowsRelayRetirementPath(t, oldBroker, false)
+	if saved, err := os.ReadFile(journalPath); err != nil || !bytes.Equal(saved, original) {
+		t.Fatal("recovering after consent rewrote its original scope")
+	}
+	if marker := run(inspect().Proposal, "finalize", nil); marker != "cut:finalize" {
+		t.Fatalf("after Host finalization: %s", marker)
+	}
+	if saved, err := os.ReadFile(journalPath); err != nil || !bytes.Equal(saved, original) {
+		t.Fatal("recovering after retirement rewrote its original scope")
 	}
 	retry := inspect()
-	if retry.Mode != "resume" || retry.Proposal == approved.Proposal {
-		t.Fatalf("expected independent exact retry proposal: %+v", retry)
+	if retry.Mode != "resume" || retry.Proposal == firstResume.Proposal {
+		t.Fatalf("expected changed Host head in retry proposal: %+v", retry)
 	}
-	if operations, err := run(approved, false); !errors.Is(err, errWindowsRelayResetPlan) || len(operations) != 0 {
-		t.Fatalf("previous approval accepted under changed Host state: %v, %v", operations, err)
+	if marker := run(firstResume.Proposal, "", nil); marker != "denied" {
+		t.Fatalf("replayed previous resume confirmation: %s", marker)
 	}
-	if operations, err := run(retry, false); err != nil || strings.Join(operations, ",") != "isolated,observe,complete" {
-		t.Fatalf("exact late retry attempted to reset again: %v, %v", operations, err)
+	if marker := run(retry.Proposal, "", nil); marker != "complete:isolated,observe,complete" {
+		t.Fatalf("exact late retry attempted to reset again: %s", marker)
 	}
 	if output, err := exec.CommandContext(t.Context(), server, "-test.run=^TestWindowsRelayResetWorkerFixture$", "--", "verify", root, room).CombinedOutput(); err != nil {
 		t.Fatalf("prior authority denial: %v\n%s", err, output)
@@ -298,7 +240,240 @@ func checkWindowsRelayResetWorkerFixture(t *testing.T, python, manager, server, 
 
 var errWindowsFixtureLostResetFinalization = errors.New("fixture intentionally lost the final reset acknowledgment")
 
-func startWindowsResetFixtureChild(command *exec.Cmd) (io.WriteCloser, io.ReadCloser, error) {
+func runWindowsResetFixtureManagerProcess(t *testing.T, root, room, python, manager, server, script, proposal, cut string, decision map[string]any) string {
+	t.Helper()
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if decision == nil {
+		decision = make(map[string]any, 1)
+	}
+	decision["proposal"] = proposal
+	body, err := json.Marshal(decision)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
+	defer cancel()
+	command := exec.CommandContext(ctx, self, "-test.run=^TestWindowsResetFixtureManagerChild$", "--",
+		root, room, python, manager, server, script, cut)
+	command.Stderr = os.Stderr
+	command.Stdin = bytes.NewReader(body)
+	out, err := command.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := command.Start(); err != nil {
+		t.Fatal(err)
+	}
+	reader := bufio.NewReaderSize(out, 4096)
+	line, err := reader.ReadString('\n')
+	if strings.HasPrefix(line, "cut:") {
+		if err := command.Process.Kill(); err != nil {
+			t.Fatal("interrupt disposable Manager process:", err)
+		}
+		if err := command.Wait(); err == nil {
+			t.Fatal("Manager did not terminate abruptly")
+		}
+		return strings.TrimSpace(line)
+	}
+	residue, readErr := io.ReadAll(reader)
+	waitErr := command.Wait()
+	if err != nil || readErr != nil || waitErr != nil {
+		t.Fatalf("disposable Manager run: %q, %q, %v", line, residue, errors.Join(err, readErr, waitErr))
+	}
+	return strings.TrimSpace(line)
+}
+
+func TestWindowsResetFixtureManagerChild(t *testing.T) {
+	args := os.Args
+	if len(args) != 10 || args[2] != "--" {
+		t.Skip("private Windows Manager reset process")
+	}
+	root, room, python, manager, server, script, cut := args[3], args[4], args[5], args[6], args[7], args[8], args[9]
+	if _, err := os.Stat(filepath.Join(root, "windows-reset-worker-fixture-only")); err != nil {
+		t.Fatal("disposable reset fixture marker required")
+	}
+	raw, err := io.ReadAll(io.LimitReader(os.Stdin, 4097))
+	if err != nil || len(raw) > 4096 {
+		t.Fatal("invalid fixture confirmation")
+	}
+	operations, err := runWindowsResetFixtureManager(t, root, room, python, manager, server, script, cut, raw)
+	if errors.Is(err, errWindowsRelayResetPlan) {
+		fmt.Println("denied")
+		os.Exit(0)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	fmt.Println("complete:" + strings.Join(operations, ","))
+	os.Exit(0)
+}
+
+func runWindowsResetFixtureManager(t *testing.T, root, room, python, manager, server, script, cut string, decision []byte) ([]string, error) {
+	t.Helper()
+	control := filepath.Join(root, "var", "lib", "pawtalk-manager")
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	fence, err := windows.CreateFile(wide(windowsRelayParkFencePath(root)), windows.GENERIC_READ|windows.GENERIC_WRITE, 0,
+		nil, windows.OPEN_EXISTING, windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer windows.CloseHandle(fence)
+	job, err := windows.CreateJobObject(nil, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer windows.CloseHandle(job)
+	limits := windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION{}
+	limits.BasicLimitInformation.LimitFlags = windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+	if _, err := windows.SetInformationJobObject(job, windows.JobObjectExtendedLimitInformation, uintptr(unsafe.Pointer(&limits)), uint32(unsafe.Sizeof(limits))); err != nil {
+		return nil, err
+	}
+	inherited, err := duplicateWindowsRelayRecoveryFence(fence)
+	if err != nil {
+		return nil, err
+	}
+	defer windows.CloseHandle(inherited)
+	request, err := newWindowsRelayInstalledPlanRequest(root)
+	if err != nil {
+		return nil, err
+	}
+	host := exec.CommandContext(ctx, python, "-B", "-I", script, "reset-generation-fixture", root, strconv.FormatUint(uint64(inherited), 10))
+	host.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, AdditionalInheritedHandles: []syscall.Handle{syscall.Handle(inherited)}}
+	host.Env = append(os.Environ(), "PAWTALK_MANAGER_HOST="+manager, "PYTHONUTF8=1")
+	host.Stderr = os.Stderr
+	hostIn, hostOut, err := startWindowsResetFixtureChild(host, job)
+	if err != nil {
+		return nil, err
+	}
+	defer stopWindowsResetFixtureChild(host, hostIn)
+	if err := writeWindowsResetFixtureFrame(hostIn, request); err != nil {
+		return nil, err
+	}
+	offerBody, err := readWindowsRelayWorkerFrame(hostOut)
+	if err != nil {
+		return nil, err
+	}
+	var offer windowsRelayResetOffer
+	if err := json.Unmarshal(offerBody, &offer); err != nil {
+		return nil, err
+	}
+	acl := func(windows.Handle) bool { return true }
+	if err := qualifyWindowsRelayResetOffer(request, offer, acl, acl); err != nil {
+		return nil, err
+	}
+	if err := writeWindowsRelayWorkerFrame(hostIn, decision); err != nil {
+		return nil, err
+	}
+	proof, err := readWindowsRelayWorkerFrame(hostOut)
+	if err == nil && bytes.Equal(proof, []byte(`{"operation":"denied"}`)) {
+		if err := host.Wait(); err != nil {
+			return nil, err
+		}
+		return nil, errWindowsRelayResetPlan
+	}
+	var consent windowsResetFixtureConsent
+	if err != nil || json.Unmarshal(proof, &consent) != nil {
+		return nil, fmt.Errorf("read durable reset consent: %w", err)
+	}
+	if cut == "consent" {
+		waitForFixtureManagerDeath(ctx, cut)
+	}
+	durable := consent.WindowsConsent
+	volumeSerial, volumeErr := strconv.ParseUint(durable.Witness.Room.VolumeSerial, 16, 32)
+	roomFile, roomErr := strconv.ParseUint(durable.Witness.Room.FileIndex, 16, 64)
+	if volumeErr != nil || roomErr != nil || durable.Witness.Room != offer.Room || consent.Volume != filepath.Base(room) ||
+		consent.RestoreOperation != offer.RestoreOperation {
+		return nil, errWindowsRelayResetPlan
+	}
+	scope := windowsRelayRetirementScope{Project: consent.Project, Volume: consent.Volume, Proposal: durable.Proposal,
+		Room: windowsRelayRetirementIdentity{Volume: uint32(volumeSerial), File: roomFile}, Operation: consent.Head.Operation,
+		PreviousRelayID: consent.PreviousRelayID, PreviousGeneration: consent.PreviousGeneration, RelayID: consent.RelayID,
+		Generation: consent.Generation, RestoreOperation: consent.RestoreOperation}
+	lease, err := openWindowsRelayPayloadRetirement(root, fence, scope, func() error {
+		body, err := os.ReadFile(filepath.Join(control, "installed.json"))
+		if err != nil || fixtureWindowsRelayPlanDigest(body) != durable.Witness.Installed {
+			return errWindowsRelayRetirement
+		}
+		return nil
+	}, windowsRelayRetirementFixtureAccess(t))
+	if err != nil {
+		return nil, fmt.Errorf("pin exact retirement scope: %w", err)
+	}
+	defer lease.close()
+	retirement, err := lease.retire(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("retire native payload namespaces: %w", err)
+	}
+	if cut == "retired" {
+		waitForFixtureManagerDeath(ctx, cut)
+	}
+	volume, err := duplicateWindowsRelayRecoveryFence(lease.room)
+	if err != nil {
+		return nil, err
+	}
+	defer windows.CloseHandle(volume)
+	randomProof := func() string {
+		var value [32]byte
+		rand.Read(value[:])
+		return hex.EncodeToString(value[:])
+	}
+	bootstrap := windowsResetFixtureBootstrap{
+		Binding:         windowsRelayWorkerBinding{Project: scope.Project, RelayID: scope.RelayID, Generation: scope.Generation, RuntimeID: request.RuntimeID},
+		PreviousRelayID: scope.PreviousRelayID, PreviousGeneration: scope.PreviousGeneration, Head: consent.Head,
+		Nonce: randomProof(), Key: randomProof(), RetirementDigest: retirement, RestoreOperation: scope.RestoreOperation,
+	}
+	if err := writeWindowsResetFixtureFrame(hostIn, bootstrap); err != nil {
+		return nil, err
+	}
+	verify := func() (string, error) { return lease.verify(ctx) }
+	if raw, err := readWindowsResetFixtureVerifiedHost(hostIn, hostOut, verify); err != nil || !bytes.Equal(raw, []byte(`{"operation":"prepared"}`)) {
+		return nil, fmt.Errorf("prepare stopped exact worker: %s: %w", raw, err)
+	}
+	var serverDigest [32]byte
+	if count, err := hex.Decode(serverDigest[:], []byte(durable.Witness.Server)); err != nil || count != len(serverDigest) {
+		return nil, errWindowsRelayResetPlan
+	}
+	image, err := openWindowsRelayVerifiedImage(server, serverDigest)
+	if err != nil {
+		return nil, fmt.Errorf("pin exact fixture Server executable: %w", err)
+	}
+	defer image.Close()
+	child := exec.CommandContext(ctx, server, "-test.run=^TestWindowsRelayResetWorkerFixture$", "--", "run", root, room,
+		strconv.FormatUint(uint64(volume), 10), durable.Witness.Installed)
+	child.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, AdditionalInheritedHandles: []syscall.Handle{syscall.Handle(volume)}}
+	child.Stderr = os.Stderr
+	serverIn, serverOut, err := startWindowsResetFixtureChild(child, job)
+	if err != nil {
+		return nil, err
+	}
+	defer stopWindowsResetFixtureChild(child, serverIn)
+	wire, err := json.Marshal(bootstrap)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := serverIn.Write(append(wire, '\n')); err != nil {
+		return nil, err
+	}
+	operations, err := bridgeWindowsResetFixture(hostIn, hostOut, serverIn, serverOut, verify, cut == "finalize")
+	if cut == "finalize" && errors.Is(err, errWindowsFixtureLostResetFinalization) && strings.Join(operations, ",") == "isolated,reset,reset" {
+		waitForFixtureManagerDeath(ctx, cut)
+	}
+	if err != nil {
+		return operations, err
+	}
+	return operations, errors.Join(child.Wait(), host.Wait())
+}
+
+func waitForFixtureManagerDeath(ctx context.Context, cut string) {
+	fmt.Println("cut:" + cut)
+	<-ctx.Done()
+}
+
+func startWindowsResetFixtureChild(command *exec.Cmd, job windows.Handle) (io.WriteCloser, io.ReadCloser, error) {
 	in, err := command.StdinPipe()
 	if err != nil {
 		return nil, nil, err
@@ -306,6 +481,18 @@ func startWindowsResetFixtureChild(command *exec.Cmd) (io.WriteCloser, io.ReadCl
 	out, err := command.StdoutPipe()
 	if err == nil {
 		err = command.Start()
+	}
+	if err == nil {
+		process, openErr := windows.OpenProcess(windows.PROCESS_SET_QUOTA|windows.PROCESS_TERMINATE, false, uint32(command.Process.Pid))
+		err = openErr
+		if err == nil {
+			err = windows.AssignProcessToJobObject(job, process)
+			windows.CloseHandle(process)
+		}
+		if err != nil {
+			_ = command.Process.Kill()
+			_ = command.Wait()
+		}
 	}
 	if err != nil {
 		_ = in.Close()

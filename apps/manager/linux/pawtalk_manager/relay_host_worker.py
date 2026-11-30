@@ -203,7 +203,7 @@ def _inspect_reset_plan(root_arg, fence, incoming, outgoing):
     controller.relay_recovery._require_admin()
     with (_inherited_recovery_fence(controller.directory, fence) as stopped,
           lock(controller.relay_recovery.lock_file, timeout=0),
-          _windows_reset_offer_locked(controller, stopped, request) as offer):
+          _windows_reset_offer_locked(controller, stopped, request) as (offer, _)):
         _write_windows_plan(outgoing, offer)
         if _read_frame(incoming) != b'qualified' or incoming.read(1):
             raise ValueError('Native Windows Relay reset plan qualification failed')
@@ -229,7 +229,7 @@ def _windows_reset_offer_locked(controller, stopped, request):
         plan = _windows_installed_plan_locked(controller, request, state, authority)
         witness = {'fence': fence_identity, 'room': identity, 'installed': plan['installedSHA256'], 'server': plan['serverSHA256']}
         proposal, _ = controller._relay_reset_proposal_locked(lambda: witness, windows=True)
-        yield {**proposal, 'plan': plan, 'room': identity, 'restoreOperation': restore}
+        yield {**proposal, 'plan': plan, 'room': identity, 'restoreOperation': restore}, witness
 
 
 def main(args):

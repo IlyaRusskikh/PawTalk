@@ -6,6 +6,7 @@ import (
 	"crypto/ed25519"
 	"crypto/x509"
 	"encoding/base64"
+	"encoding/json"
 	"encoding/pem"
 	"fmt"
 	"os"
@@ -118,6 +119,38 @@ func TestWindowsRelayResetProposalPinsStoppedCurrentAndDetachedRooms(t *testing.
 				journal["restoreOperation"] = strings.Repeat("1", 64)
 			}
 			journalPath := filepath.Join(control, "relay-reset-operation.json")
+			fixtureWindowsRelayPlanWrite(t, journalPath, fixtureWindowsRelayPlanJSON(t, journal))
+			if denied, err := inspect(nil, fence); err == nil || denied.Proposal != "" {
+				t.Fatal("resumed an operation that had no saved original Windows consent")
+			}
+			var plan struct {
+				InstalledSHA256 string `json:"installedSHA256"`
+				ServerSHA256    string `json:"serverSHA256"`
+			}
+			if err := json.Unmarshal(captured.Plan, &plan); err != nil {
+				t.Fatal(err)
+			}
+			handle, err := windows.CreateFile(wide(filepath.Join(control, fence)), windows.GENERIC_READ, 0,
+				nil, windows.OPEN_EXISTING, windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			fenceIdentity, err := windowsRelayRetirementObject(handle, false)
+			windows.CloseHandle(handle)
+			if err != nil {
+				t.Fatal(err)
+			}
+			witness := map[string]any{
+				"fence": map[string]string{"volumeSerial": fmt.Sprintf("%08x", fenceIdentity.Volume), "fileIndex": fmt.Sprintf("%016x", fenceIdentity.File)},
+				"room":  captured.Room, "installed": plan.InstalledSHA256, "server": plan.ServerSHA256,
+			}
+			journal["windowsConsent"] = map[string]any{"proposal": initial.Proposal, "witness": witness}
+			witness["server"] = strings.Repeat("6", 64)
+			fixtureWindowsRelayPlanWrite(t, journalPath, fixtureWindowsRelayPlanJSON(t, journal))
+			if denied, err := inspect(nil, fence); err == nil || denied.Proposal != "" {
+				t.Fatal("resumed an operation approved against different installed Server bytes")
+			}
+			witness["server"] = plan.ServerSHA256
 			journalBytes := fixtureWindowsRelayPlanJSON(t, journal)
 			fixtureWindowsRelayPlanWrite(t, journalPath, journalBytes)
 			resumed, err := inspect(nil, fence)

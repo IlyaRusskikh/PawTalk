@@ -1122,9 +1122,12 @@ class Controller:
         else:
             scope = tuple(operation.get(key) for key in ('previousRelayId', 'previousGeneration', 'relayId', 'generation'))
         state, _, receipt = self._validate_relay_reset_locked(*scope, operation, windows=windows)
+        supervisor = stopped_supervisor()
+        if windows and operation is not None and operation['windowsConsent']['witness'] != supervisor:
+            raise ValueError('Windows Relay reset consent belongs to a different stopped installation')
         evidence = {
             'installed': state, 'floor': read_relay_recovery_floor(self.directory), 'receipt': receipt,
-            'operation': operation, 'supervisor': stopped_supervisor(),
+            'operation': operation, 'supervisor': supervisor,
         }
         fingerprint = hashlib.sha256(json.dumps(evidence, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
         return {'proposal': fingerprint, 'mode': 'resume' if operation is not None else 'new', 'previousGeneration': scope[1]}, scope
@@ -1231,10 +1234,16 @@ class Controller:
         if receipt is not None:
             scope['restoreOperation'] = receipt['restoreOperation']
         if operation is not None:
-            if (operation.keys() != scope.keys() | {'head', 'resume'}
+            fields = {'head', 'resume', 'windowsConsent'} if windows else {'head', 'resume'}
+            if (operation.keys() != scope.keys() | fields
                     or type(operation['schema']) is not int or type(operation['resume']) is not bool
                     or any(operation[key] != value for key, value in scope.items())):
                 raise ValueError('Relay reset operation belongs to a different managed room or scope')
+            if windows:
+                consent = operation['windowsConsent']
+                if (operation['resume'] is not False or type(consent) is not dict or consent.keys() != {'proposal', 'witness'}
+                        or not _relay_observation_matches(consent['proposal'], r'[a-f0-9]{64}')):
+                    raise ValueError('Invalid original Windows Relay reset consent')
             head = _relay_reset_head(operation['head'])
 
         recovery = self.relay_recovery
@@ -1254,6 +1263,28 @@ class Controller:
 
     def _read_relay_reset_operation(self):
         return _read_relay_record(self.relay_reset_journal, _RELAY_HOST_SOCKET_LIMIT, 'Relay reset operation')
+
+    def _confirm_windows_relay_reset_locked(self, offer, witness, decision):
+        """Persist the exact checked stopped operation before any payload mutation."""
+        self.relay_recovery._require_admin()
+        if type(decision) is not dict or decision.get('proposal') != offer['proposal']:
+            raise RelayResetProposalChanged('Windows Relay reset approval no longer matches the stopped room')
+        operation = self._read_relay_reset_operation()
+        if operation is not None:
+            if decision.keys() != {'proposal'} or offer['mode'] != 'resume' or operation['windowsConsent']['witness'] != witness:
+                raise RelayResetProposalChanged('Windows Relay reset retry differs from the durable operation')
+            return operation
+        if (decision.keys() != {'proposal', 'generation', 'head'} or offer['mode'] != 'new'
+                or not _relay_observation_matches(decision['generation'], r'[a-f0-9]{64}')):
+            raise RelayResetProposalChanged('New Windows Relay reset needs an exact stopped approval and plan')
+        relay_id = offer['plan']['relayId']
+        head = _relay_reset_head(decision['head'])
+        _, scope, _ = self._validate_relay_reset_locked(relay_id, offer['previousGeneration'], relay_id,
+                                                       decision['generation'], None, windows=True)
+        operation = {**scope, 'head': head, 'resume': False,
+                     'windowsConsent': {'proposal': offer['proposal'], 'witness': witness}}
+        save(self.relay_reset_journal, operation)
+        return operation
 
     @staticmethod
     def _new_relay_generation():

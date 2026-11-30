@@ -122,25 +122,39 @@ def reset_generation_fixture(root_arg, fence):
         relay_host_worker._write_frame(outgoing, json.dumps(value, separators=(',', ':')).encode())
 
     with _inherited_recovery_fence(instance.directory, fence) as stopped, recovery.reset_runtime_lease():
-        with config.lock(recovery.lock_file, timeout=0), relay_host_worker._windows_reset_offer_locked(instance, stopped, request) as offer:
+        with (config.lock(recovery.lock_file, timeout=0),
+              relay_host_worker._windows_reset_offer_locked(instance, stopped, request) as (offer, witness)):
             write(offer)
-            decision = read()
-            bootstrap = decision['bootstrap']
+            try:
+                operation = instance._confirm_windows_relay_reset_locked(offer, witness, read())
+            except controller.RelayResetProposalChanged:
+                write({'operation': 'denied'})
+                return
+            try:
+                recovery._read(operation['project'], operation['previousGeneration'], require_artifact=True,
+                               relay_id=operation['previousRelayId'])
+            except ValueError:
+                pass
+            else:
+                raise ValueError('Previous authority remained available during the reset')
+            write(operation)
+        with config.lock(recovery.lock_file, timeout=5):
+            bootstrap = read()
             binding = bootstrap['binding']
             prior = (bootstrap['previousRelayId'], bootstrap['previousGeneration'])
             target = (binding['relayId'], binding['generation'])
             head = controller._relay_reset_head(bootstrap['head'])
             retirement = bootstrap['retirementDigest']
-            if (decision['proposal'] != offer['proposal'] or not controller._relay_observation_matches(retirement, r'[a-f0-9]{64}')
-                    or binding['project'] != offer['plan']['project']
+            if (operation != instance._read_relay_reset_operation()
+                    or not controller._relay_observation_matches(retirement, r'[a-f0-9]{64}')
+                    or binding['project'] != operation['project']
                     or binding['runtimeId'] != offer['plan']['runtimeId']
-                    or prior[1] != offer['previousGeneration']
-                    or bootstrap.get('restoreOperation', '') != offer['restoreOperation']):
+                    or prior != (operation['previousRelayId'], operation['previousGeneration'])
+                    or target != (operation['relayId'], operation['generation'])
+                    or head != operation['head']
+                    or bootstrap.get('restoreOperation') != operation.get('restoreOperation')):
                 raise ValueError('Windows reset approval no longer matches the stopped room')
-            operation = instance._read_relay_reset_operation()
-            _, scope, _ = instance._validate_relay_reset_locked(*prior, *target, operation, windows=True)
-            if operation is not None and operation['head'] != head:
-                raise ValueError('Windows reset retry differs from the durable operation')
+            instance._validate_relay_reset_locked(*prior, *target, operation, windows=True)
 
             def verify_retirement():
                 write({'operation': 'verify-retirement'})
@@ -148,8 +162,6 @@ def reset_generation_fixture(root_arg, fence):
                     raise ValueError('Exact Windows payload retirement was not verified')
 
             verify_retirement()
-            if operation is None:
-                config.save(instance.relay_reset_journal, {**scope, 'head': head, 'resume': False})
         write({'operation': 'prepared'})
         recovery.drive_reset_worker(binding, *prior, head, bytes.fromhex(bootstrap['key']), bootstrap['nonce'], read, write,
                                     restore_operation=bootstrap.get('restoreOperation'),
