@@ -333,6 +333,45 @@ test('at most two routes do work concurrently and another route can start after 
   }
 });
 
+test('completed pages reuse idle slots without accumulating sockets across the Relay sweep', async t => {
+  const seen = new Set();
+  let peak = 0;
+  const routes = Array.from({ length: 5 }, (_, index) => route(index + 1, () => {
+    peak = Math.max(peak, routes.flatMap(entry => entry.attempts).filter(attempt => !attempt.closes).length);
+  }));
+  const worker = fixture(t, async ({ inbox }) => {
+    seen.add(routes.find(entry => entry.attempts.some(attempt => attempt.inbox === inbox)));
+    return finished;
+  });
+  worker.replaceRoutes(routes.map(entry => entry.config));
+  await until('a verified cold route did not get a turn', () => seen.size === routes.length);
+  assert.equal(peak, 2);
+  await worker.stop();
+  assert.ok(routes.flatMap(entry => entry.attempts).every(attempt => attempt.closes === 1));
+});
+
+test('busy cursors get a continuation on their own sockets and yield to a waiting Relay after the sweep lease', async t => {
+  const routes = [route(1), route(2), route(3)];
+  const pages = [[], []];
+  let offset = 0;
+  const start = performance.now();
+  const worker = fixture(t, async ({ inbox, cursor: before }) => {
+    const index = routes.findIndex(entry => entry.attempts.some(attempt => attempt.inbox === inbox));
+    if (index === 2) return finished;
+    pages[index].push(before);
+    return { nextCursor: cursor };
+  }, { nowMs: () => Math.floor(performance.now() - start) + offset, pageDelayMs: 10 });
+  worker.replaceRoutes(routes.map(entry => ({ ...entry.config, expiresAtMs: 120_000 })));
+  await until('current cursors did not get continuation turns', () => pages.every(list => list.length >= 2));
+  assert.deepEqual(pages.map(list => list.slice(0, 2)), [[null, cursor], [null, cursor]]);
+  assert.equal(routes[2].attempts.length, 0);
+  assert.ok(routes.slice(0, 2).every(entry => entry.attempts.length === 1));
+  offset += 31_000;
+  worker.wake();
+  await until('a continuing cursor monopolized a socket after its bounded lease', () => routes[2].attempts.length > 0);
+  assert.ok(routes.slice(0, 2).some(entry => entry.attempts[0].closes === 1));
+});
+
 test('an oversized route snapshot revokes existing connections rather than accepting part of the list', async t => {
   const routes = Array.from({ length: snapshotLimit + 1 }, (_, index) => route(index + 1));
   const first = routes[0];

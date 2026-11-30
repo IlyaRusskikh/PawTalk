@@ -8,6 +8,7 @@ const { processRelayInboxPage } = require('./dm-relay-delivery.cjs');
 const maxActive = 2;
 const maxRoutes = 16;
 const attemptLimitMs = 10_000;
+const sweepLeaseMs = 30_000;
 const maxRetryDelayMs = 30_000;
 const hexID = /^[a-f0-9]{64}$/;
 
@@ -36,6 +37,7 @@ function createRelayInboxWorker({ local, resolvePeer, processPage = processRelay
   const receivingDevice = Object.freeze({ profileId: local.profileId, deviceId: local.deviceId });
   const work = createDMRelayWork({ maxActive, maxTracked: maxRoutes + maxActive, nowMs });
   const running = new Map();
+  const connections = new Set();
   let routes = new Map();
   let serial = 0;
   let timer;
@@ -46,7 +48,26 @@ function createRelayInboxWorker({ local, resolvePeer, processPage = processRelay
     const inbox = route.inbox;
     route.inbox = null;
     route.cursor = null;
+    route.sweepUntilMs = null;
     inbox?.close();
+    // An open in progress retains its slot until the connector settles and
+    // closes any handle it returned after cancellation.
+    if (!route.opening) connections.delete(route);
+  }
+
+  function reserveConnection(route, now) {
+    if (connections.delete(route)) {
+      connections.add(route);
+      return true;
+    }
+    if (connections.size === maxActive) {
+      const idle = [...connections].find(entry => !entry.active && entry.cursor === null)
+        ?? [...connections].find(entry => !entry.active && entry.sweepUntilMs <= now);
+      if (!idle) return false;
+      disconnect(idle);
+    }
+    connections.add(route);
+    return true;
   }
 
   function revoke(route) {
@@ -60,6 +81,10 @@ function createRelayInboxWorker({ local, resolvePeer, processPage = processRelay
     return route.selected && !route.mustSweep && route.failures === 0 ? route.selectedAtMs : Infinity;
   }
 
+  function nextDue(route, wallAt) {
+    return Math.max(route.connectionRetryAtMs, Math.min(route.dueAtMs, selectionDue(route, wallAt)));
+  }
+
   function schedule() {
     clearTimeout(timer);
     if (stopped || !mayRead()) return;
@@ -71,7 +96,7 @@ function createRelayInboxWorker({ local, resolvePeer, processPage = processRelay
       if (route.active && !route.active.controller.signal.aborted) {
         wakeAt = Math.min(wakeAt, route.active.deadline);
       } else if (!route.active && running.size < maxActive) {
-        wakeAt = Math.min(wakeAt, route.dueAtMs, selectionDue(route, wallAt));
+        wakeAt = Math.min(wakeAt, nextDue(route, wallAt));
       }
     }
     if (wakeAt !== Infinity) {
@@ -95,7 +120,8 @@ function createRelayInboxWorker({ local, resolvePeer, processPage = processRelay
       const route = previous?.open === open && previous.expiresAtMs > now &&
         previous.relayId === relayId && previous.generationId === generationId
         ? previous
-        : { key: String(++serial), open, relayId, generationId, inbox: null, cursor: null, dueAtMs: now, failures: 0 };
+        : { key: String(++serial), open, relayId, generationId, inbox: null, cursor: null, dueAtMs: now, failures: 0,
+          sweepUntilMs: null, opening: false, connectionRetryAtMs: 0 };
       route.expiresAtMs = expiresAtMs;
       admitted.set(id, route);
     }
@@ -166,7 +192,7 @@ function createRelayInboxWorker({ local, resolvePeer, processPage = processRelay
         route.active.controller.abort();
         disconnect(route);
       }
-      snapshot.push({ id: route.key, dueAtMs: Math.min(route.dueAtMs, selectionDue(route, wallAt)), expiresAtMs: route.expiresAtMs });
+      snapshot.push({ id: route.key, dueAtMs: nextDue(route, wallAt), expiresAtMs: route.expiresAtMs });
       byKey.set(route.key, route);
     }
     invalidate(work.replaceSnapshot(snapshot).invalidated);
@@ -175,12 +201,18 @@ function createRelayInboxWorker({ local, resolvePeer, processPage = processRelay
       invalidate(invalidated);
       if (!lease) break;
       const route = byKey.get(lease.relayId);
+      if (!reserveConnection(route, now)) {
+        route.connectionRetryAtMs = now + Math.max(250, pageDelayMs);
+        work.release(lease);
+        continue;
+      }
+      route.connectionRetryAtMs = 0;
       const selected = selectionDue(route, wallAt) <= now ? route.selected : null;
       // Allow an ordinary page before another selected attempt on this route.
       route.mustSweep = !!selected;
       if (selected) route.selected = null;
       const run = {
-        route, lease, selected, controller: new AbortController(),
+        route, lease, selected, controller: new AbortController(), startedAtMs: now,
         deadline: Math.min(lease.expiresAtMs, now + attemptLimitMs, selected ? now + (selected.expiresAtMs - wallAt) : Infinity),
       };
       running.set(lease, run);
@@ -190,14 +222,17 @@ function createRelayInboxWorker({ local, resolvePeer, processPage = processRelay
     schedule();
   }
 
-  async function runPage({ route, lease, selected, controller, deadline }) {
+  async function runPage({ route, lease, selected, controller, deadline, startedAtMs }) {
     const { signal } = controller;
     const mayProceed = () => !signal.aborted && mayRead() && work.isCurrent(lease) &&
       nowMs() < Math.min(deadline, route.expiresAtMs) && (!selected || wallTimeMs() < selected.expiresAtMs);
     try {
       if (!mayProceed()) throw new Error('Relay inbox lease expired');
       if (!route.inbox) {
-        const inbox = await route.open(signal);
+        let inbox;
+        route.opening = true;
+        try { inbox = await route.open(signal); }
+        finally { route.opening = false; }
         if (!mayProceed()) {
           inbox.close();
           throw new Error('Relay inbox lease expired');
@@ -212,6 +247,9 @@ function createRelayInboxWorker({ local, resolvePeer, processPage = processRelay
       }
       if (mayProceed()) {
         route.cursor = page.nextCursor;
+        // A cursor belongs to this connection. Under contention, let a scan
+        // make progress for a bounded window before giving its slot away.
+        route.sweepUntilMs = route.cursor === null ? null : route.sweepUntilMs ?? startedAtMs + sweepLeaseMs;
         route.failures = 0;
         const wait = route.cursor === null && !route.wakeAfterSweep ? idleDelayMs : pageDelayMs;
         if (route.cursor === null) route.wakeAfterSweep = false;

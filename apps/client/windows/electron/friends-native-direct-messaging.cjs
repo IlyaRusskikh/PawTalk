@@ -42,7 +42,10 @@ class SiblingIntentAuthorityLost extends Error {}
 // online operation independently reauthorizes the exact offer and device pair.
 function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, attachments, interactive, profileExchange, textMutations, sharedPins,
   requireCompleteTextRoster = false, enablePendingText = false, enableSiblingBootstrap = false,
-  enableSiblingReceiptRecovery = false, enableReadReceipts = false, clock = Date.now }) {
+  enableSiblingReceiptRecovery = false, enableReadReceipts = false, clock = Date.now, inboxRotationMs = 60_000 }) {
+  if (!Number.isSafeInteger(inboxRotationMs) || inboxRotationMs < 1 || inboxRotationMs > 60_000) {
+    throw new RangeError('Invalid Friends Relay polling interval');
+  }
   const entries = new Map();
   const preferred = new Map();
   const subscribers = new Set();
@@ -161,7 +164,7 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
     return subscriber.profileId === localProfileId && subscriber.deviceId === localDeviceId && isCurrent(entry);
   }
 
-  function refresh(subscriber) {
+  function refresh(subscriber, rotate = false) {
     if (subscriber.signal.aborted) return;
     const groups = new Map();
     for (const entry of entries.values()) {
@@ -172,8 +175,26 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
       groups.set(key, { relayId: route.relayId, generationId: route.generationId,
         expiresAtMs: Math.max(existing?.expiresAtMs ?? 0, entry.expiresAtTick) });
     }
+    let candidates = [...groups];
+    if (candidates.length > maxInboxRoutes) {
+      if (rotate) subscriber.after = subscriber.lastRoute;
+      candidates.sort(([left], [right]) => left === right ? 0 : left < right ? -1 : 1);
+      const start = subscriber.after ? candidates.findIndex(([id]) => id > subscriber.after) : 0;
+      const first = Math.max(start, 0);
+      candidates = [...candidates.slice(first, first + maxInboxRoutes),
+        ...candidates.slice(0, Math.max(0, first + maxInboxRoutes - candidates.length))];
+      subscriber.lastRoute = candidates.at(-1)[0];
+      subscriber.rotation ??= setTimeout(() => {
+        subscriber.rotation = undefined;
+        refresh(subscriber, true);
+      }, inboxRotationMs).unref();
+    } else {
+      clearTimeout(subscriber.rotation);
+      subscriber.rotation = undefined;
+      subscriber.after = undefined;
+    }
     const routes = new Map();
-    for (const [id, scope] of [...groups].slice(0, maxInboxRoutes)) {
+    for (const [id, scope] of candidates) {
       const open = subscriber.routes.get(id)?.open ?? (async signal => {
         for (const entry of entries.values()) {
           if (!eligible(subscriber, entry) || routeKey(entry.snapshot.context.route) !== id) continue;
@@ -200,6 +221,7 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
     const subscriber = { profileId, deviceId, signal, replaceRoutes, routes: new Map() };
     function unsubscribe() {
       subscribers.delete(subscriber);
+      clearTimeout(subscriber.rotation);
       signal.removeEventListener('abort', unsubscribe);
     }
     if (signal.aborted) return unsubscribe;
