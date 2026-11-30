@@ -132,6 +132,7 @@ export function ServerApp() {
   const [voiceDropChannel, setVoiceDropChannel] = useState<string>();
   const [servers, setServers] = useState<ServerRecord[]>([]), [states, setStates] = useState<Record<string, ServerState>>({}), [selected, setSelected] = useState(''), [chatIDs, setChatIDs] = useState<Record<string, string>>(()=>storedJSON('pawtalk.v2.channels',{}));
   const [friendsPage, setFriendsPage] = useState<FriendsPage>('friends');
+  const returnFromRelayNodes = useRef<FriendsPage>('friends');
   const [friendsRailSearchHost, setFriendsRailSearchHost] = useState<HTMLDivElement | null>(null);
   const { access: friendsSystemAccess, retry: retryFriendsAccess } = useFriendsSystemAccess();
   const friendsAvailable = friendsSystemAccess === 'available';
@@ -170,6 +171,7 @@ export function ServerApp() {
       friendsHeading.current?.focus();
       return;
     }
+    if (page === 'relay-nodes') returnFromRelayNodes.current = friendsPage;
     focusFriendsHeading.current = true;
     setFriendsPage(page);
   }
@@ -1584,6 +1586,10 @@ export function ServerApp() {
           aria-current={friendsPage === 'add-contact' ? 'page' : undefined} onClick={() => openFriendsPage('add-contact')}>
           <Icon name="invite"/><span>{t('Добавить контакт')}</span>
         </button>}
+        {showFriends.relayNodes && <button type="button" className="member-channel friends-nav-relay-nodes"
+          aria-current={friendsPage === 'relay-nodes' ? 'page' : undefined} onClick={() => openFriendsPage('relay-nodes')}>
+          <Icon name="signal"/><span>{t('Узлы')}</span>
+        </button>}
         {showFriends.blocked && <button type="button" className="member-channel friends-nav-blocked"
           aria-current={friendsPage === 'blocked' ? 'page' : undefined} onClick={() => openFriendsPage('blocked')}>
           <Icon name="lock"/><span>{t('Заблокированные')}</span>
@@ -1699,7 +1705,8 @@ export function ServerApp() {
       </> : <p>{t('Ожидаем соединения с сервером…')}</p>}
     </div> : showFriends ? <div className="friends-workspace">
       <FriendsProfile {...showFriends} page={friendsPage} headingRef={friendsHeading} railSearchHost={friendsRailSearchHost}
-        onCreated={() => setFriendsPage('profile')} onOpenFriends={() => openFriendsPage('friends')}/>
+        onCreated={() => setFriendsPage('profile')} onOpenFriends={() => openFriendsPage('friends')}
+        onOpenRelayNodes={() => openFriendsPage('relay-nodes')} onLeaveRelayNodes={() => openFriendsPage(returnFromRelayNodes.current)}/>
     </div> : pawRestricted ? <div className="member-welcome friends-access-gate">
       <Icon name="lock" size={48}/>
       <h1 ref={restrictedPawHeading} tabIndex={-1} aria-live="polite">{t(friendsSystemAccess === 'locked' ? 'Личное пространство заблокировано' :

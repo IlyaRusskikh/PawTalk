@@ -215,10 +215,11 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
   readUpdates, readRelayDiagnostics, onActivity, search, actOnInteractiveMessage, createInteractiveMessage,
   removeMessage, clearHistory, copyText, saveAttachment, previewAttachment, downloadAttachment, queueAttachment, retryAttachment, setBookmark, listBookmarks,
   notifications, relationship, initialize, onClear, contacts,
-  runConversationOperation, railSearchHost, acceptedPeer }: FriendsHistoryAccess & {
+  runConversationOperation, railSearchHost, acceptedPeer, openRelayNodes }: FriendsHistoryAccess & {
   contacts?: FriendsDirectoryAccess;
   railSearchHost?: HTMLElement | null;
   acceptedPeer?: string;
+  openRelayNodes?(): void;
   runConversationOperation<Result>(operation: () => Promise<Result>): Promise<Result>;
 }) {
   const [view, setView] = useState<View | null>(null);
@@ -2020,6 +2021,10 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
             deliveryRouteMissing={view.deliveryRouteMissing === true}
             deliveryDiagnostics={readRelayDiagnostics && view.status === 'ready' && view.deliveryRouteMissing === true
               ? { open: openRelayDiagnostics, disabled: writingConversation || searching } : undefined}
+            openRelayNodes={openRelayNodes && view.deliveryRouteMissing === true && view.status === 'ready' ? () => {
+              if (pending.current || writeInFlight.current || searchInFlight.current || document.hidden || !document.hasFocus()) return;
+              openRelayNodes();
+            } : undefined}
             queueAttachment={queueAttachment && open && queueCurrentAttachment} attachmentToken={view.attachmentToken}
             createInteractive={canCreateInteractive ? openInteractiveEditor : undefined}
             reply={replyScope && replyItem ? { target: replyScope.target, text: replyItem.attachment?.name ?? replyItem.text,

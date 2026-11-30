@@ -30,6 +30,7 @@ contextBridge.exposeInMainWorld('desktop', {
   issueFriendsOwnInvite: routeToken => ipcRenderer.invoke('friends-own-invite-issue', routeToken),
   revokeFriendsOwnInvite: token => ipcRenderer.invoke('friends-own-invite-revoke', token),
   previewFriendsRelayChoices: text => ipcRenderer.invoke('friends-relay-choice-preview', text),
+  listFriendsRelaySelections: (cursor = null) => ipcRenderer.invoke('friends-relay-selections-list', cursor),
   previewFriendsRelayRevocation: peerId => ipcRenderer.invoke('friends-relay-revoke-preview', peerId),
   applyFriendsRelayChoice: token => ipcRenderer.invoke('friends-relay-choice-apply', token),
   friendsRelayEnrollmentPreview: peerId => ipcRenderer.invoke('friends-relay-enrollment-preview', peerId),

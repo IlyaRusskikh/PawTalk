@@ -239,6 +239,7 @@ async function run() {
     root.render(createElement(FriendsProfile, {
       ...getFriendsProfileAccess(), page, railSearchHost: document.getElementById('paw-search-rail'),
       onOpenFriends: () => showPage('friends'),
+      onOpenRelayNodes: () => showPage('relay-nodes'), onLeaveRelayNodes: () => showPage('friends'),
       onCreated() { throw new Error('Unexpected profile creation'); },
     }));
   }
@@ -2199,6 +2200,62 @@ async function run() {
   check(!diagnosticDialog() && !shown('late private diagnostic response') && !shown(diagnosticDraft) && !shown(noDeliveryRoute) &&
     draftSaves.length === diagnosticDraftSaves, 'Late diagnostics response leaked after the protected conversation locked');
   delete window.desktop.readFriendsRelayDiagnostics;
+
+  const relayLists = [], relayPreviews = [], relayChanges = [];
+  const route = { origin:'https://selected.example', relayId:'a'.repeat(64), generationId:'b'.repeat(64), tlsFingerprint:'c'.repeat(64) };
+  const node = { peerProfileId:peerId, alias:'Confirmed contact', route };
+  const relayMethods = Object.fromEntries(['listFriendsRelaySelections','inspectFriendsContactCard','previewFriendsRelayChoices',
+    'previewFriendsRelayRevocation','applyFriendsRelayChoice'].map(key => [key, window.desktop[key]]));
+  window.desktop.listFriendsRelaySelections = (...args) => deferred(relayLists, args);
+  window.desktop.inspectFriendsContactCard = () => Promise.resolve({ status:'invalid-card' });
+  window.desktop.previewFriendsRelayChoices = () => Promise.resolve({ status:'none' });
+  window.desktop.previewFriendsRelayRevocation = (...args) => deferred(relayPreviews, args);
+  window.desktop.applyFriendsRelayChoice = (...args) => deferred(relayChanges, args);
+  await enterFriends([{ peerId }]);
+  const relayOpen = opens.length;
+  await click(peerId);
+  const preservedRelayDraft = 'Draft preserved through Relays';
+  const relayConversation = { ...firstMessage, peerId, draft:preservedRelayDraft, draftToken:'relay-draft', sendToken:'relay-send', deliveryRouteMissing:true };
+  (await request(opens, relayOpen, [peerId, null])).resolve(relayConversation);
+  await click('Открыть узлы');
+  (await request(relayLists, 0, [null])).resolve({ status:'ready', items:[], nextCursor:'bounded-choices-page' });
+  await click('Показать ещё');
+  (await request(relayLists, 1, ['bounded-choices-page'])).resolve({ status:'ready', items:[node], nextCursor:null });
+  await until(() => profile()?.querySelector('.friends-relay-nodes tbody')?.textContent.includes(node.route.origin), 'Selected node did not appear after an empty page');
+  check(shown(node.alias) && !profile().querySelector('.friends-relay-nodes a') && !draftEditor(),
+    'Node list opened remote content or kept the conversation mounted');
+  await click('Добавить узел из карточки');
+  await until(() => document.querySelector('dialog[open][aria-label="Проверить карточку контакта"]'), 'Node add bypassed the signed-card form');
+  const cardDialog = document.querySelector('dialog[open][aria-label="Проверить карточку контакта"]');
+  cardDialog.dispatchEvent(new Event('cancel', { bubbles:true, cancelable:true }));
+  (await request(relayLists, 2, [null])).resolve({ status:'ready', items:[node], nextCursor:null });
+  await until(() => document.activeElement === button('Добавить узел из карточки'), 'Closing the card form failed to restore focus');
+  await click('Отключить для контакта');
+  (await request(relayPreviews, 0, [peerId])).resolve({ status:'ready', peerProfileId:peerId,
+    choices:[{ token:'changed-selection', route:{ ...route, generationId:'d'.repeat(64) } }] });
+  (await request(relayLists, 3, [null])).resolve({ status:'ready', items:[node], nextCursor:null });
+  await until(() => shown('Не удалось обновить список узлов. Проверьте его ещё раз.'), 'Changed route was not treated as stale');
+  check(relayChanges.length === 0, 'The changed route reached native confirmation');
+  await click('Отключить для контакта');
+  (await request(relayPreviews, 1, [peerId])).resolve({ status:'ready', peerProfileId:peerId,
+    choices:[{ token:'exact-selection', route }] });
+  (await request(relayChanges, 0, ['exact-selection'])).resolve({ status:'revoked' });
+  (await request(relayLists, 4, [null])).resolve({ status:'ready', items:[], nextCursor:null });
+  await until(() => shown('Для подтверждённых контактов пока не выбраны узлы.') && !shown(node.route.origin), 'Confirmed revoke did not refresh the list');
+  const relayResume = resumes.length;
+  await click('Назад');
+  (await request(resumes, relayResume, [])).resolve(relayConversation);
+  await until(() => exactDraft(preservedRelayDraft), 'Returning from Relays did not restore the saved draft');
+  await click('Открыть узлы');
+  const lateRelayList = await request(relayLists, 5, [null]);
+  for (const listener of listeners) listener();
+  lateRelayList.resolve({ status:'ready', items:[node], nextCursor:null });
+  await delay(30);
+  check(!shown(node.route.origin) && !shown(node.alias), 'Node list exposed a result after privacy clear');
+  for (const [key, previous] of Object.entries(relayMethods)) {
+    if (previous === undefined) delete window.desktop[key];
+    else window.desktop[key] = previous;
+  }
 
   await enterFriends([{ peerId }]);
   const mixedOpen = opens.length;

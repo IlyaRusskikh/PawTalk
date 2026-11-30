@@ -5,6 +5,7 @@ import { FriendsDirectory } from './FriendsDirectory';
 import { FriendsContactCardVerifier, FriendsOwnContactCard, type FriendsFirstContactAccess, type FriendsOwnInvitationAccess, type FriendsRelayChoiceAccess } from './FriendsContactCardDialog';
 import { FriendsRailHistorySearch } from './FriendsHistorySearch';
 import { FriendsNotificationDialog } from './FriendsNotificationDialog';
+import { FriendsRelayNodes } from './FriendsRelayNodes';
 import { FriendsRelationshipDialog, type FriendsRelationshipAccess } from './FriendsRelationshipDialog';
 import { t } from './i18n';
 import { Button } from './ui/Button';
@@ -44,6 +45,7 @@ type FriendsProfileAccess = {
   ownInvites?: FriendsOwnInvitationAccess;
   inspectContactCard?(text: string): Promise<FriendsContactCardPreview>;
   relayChoices?: FriendsRelayChoiceAccess;
+  relayNodes?: NonNullable<NonNullable<Window['desktop']>['listFriendsRelaySelections']>;
   firstContact?: FriendsFirstContactAccess;
   onPrivacyClear?(callback: () => void): () => void;
 };
@@ -54,7 +56,7 @@ export function getFriendsProfileAccess(): FriendsProfileAccess | null {
     showFriendsContactCard, copyShownFriendsContactCard,
     listFriendsOwnInviteRoutes, listFriendsOwnInvites, issueFriendsOwnInvite, revokeFriendsOwnInvite,
     previewFriendsFirstContact, queueFriendsFirstContact,
-    previewFriendsRelayChoices, previewFriendsRelayRevocation, applyFriendsRelayChoice,
+    previewFriendsRelayChoices, previewFriendsRelayRevocation, applyFriendsRelayChoice, listFriendsRelaySelections,
     friendsRelayEnrollmentPreview, friendsRelayEnrollmentApply,
     copyFriendsMessageText, saveFriendsAttachment, previewFriendsAttachment, queueFriendsAttachment, retryFriendsAttachment,
     requestFriendsAttachmentDownload,
@@ -90,6 +92,7 @@ export function getFriendsProfileAccess(): FriendsProfileAccess | null {
         ? { preview: previewFriendsRelayChoices, revoke: previewFriendsRelayRevocation, apply: applyFriendsRelayChoice,
           enrollment: friendsRelayEnrollmentPreview && friendsRelayEnrollmentApply
             ? { preview: friendsRelayEnrollmentPreview, apply: friendsRelayEnrollmentApply } : undefined } : undefined,
+      relayNodes: onFriendsHistoryCleared ? listFriendsRelaySelections : undefined,
       onPrivacyClear: onFriendsHistoryCleared,
       directory: listFriendsContacts && listFriendsRequests && onFriendsHistoryCleared
         ? { contacts: listFriendsContacts, requests: listFriendsRequests, resolveRequest: resolveFriendsRequest, onClear: onFriendsHistoryCleared,
@@ -129,15 +132,17 @@ export function getFriendsProfileAccess(): FriendsProfileAccess | null {
 type CopyTarget = 'id' | 'card';
 type CopyStatus = { status: 'idle' | 'copied' } | { status: 'copying' | 'error'; target: CopyTarget };
 
-export type FriendsPage = 'friends' | 'requests' | 'add-contact' | 'blocked' | 'profile';
+export type FriendsPage = 'friends' | 'requests' | 'add-contact' | 'blocked' | 'profile' | 'relay-nodes';
 
-export function FriendsProfile({ load, create, copy, copyContactCard, inspectContactCard, showContactCard, copyShownContactCard, ownInvites, onPrivacyClear, relayChoices, firstContact, firstDevice,
-  history, directory, blocked, page, headingRef, onCreated, onOpenFriends, railSearchHost }: FriendsProfileAccess & {
+export function FriendsProfile({ load, create, copy, copyContactCard, inspectContactCard, showContactCard, copyShownContactCard, ownInvites, onPrivacyClear, relayChoices, relayNodes, firstContact, firstDevice,
+  history, directory, blocked, page, headingRef, onCreated, onOpenFriends, onOpenRelayNodes, onLeaveRelayNodes, railSearchHost }: FriendsProfileAccess & {
   page: FriendsPage;
   headingRef?: Ref<HTMLHeadingElement>;
   railSearchHost?: HTMLElement | null;
   onCreated(): void;
   onOpenFriends?(): void;
+  onOpenRelayNodes?(): void;
+  onLeaveRelayNodes?(): void;
 }) {
   const [state, setState] = useState<ProfileState>({ status: 'loading' });
   const [attempt, setAttempt] = useState(0);
@@ -281,7 +286,7 @@ export function FriendsProfile({ load, create, copy, copyContactCard, inspectCon
   }
 
   const title = page === 'profile' ? 'Личный профиль PawTalk' : page === 'requests' ? 'Запросы' :
-    page === 'add-contact' ? 'Добавить контакт' : page === 'blocked' ? 'Заблокированные' : 'Друзья';
+    page === 'add-contact' ? 'Добавить контакт' : page === 'blocked' ? 'Заблокированные' : page === 'relay-nodes' ? 'Узлы' : 'Друзья';
   const waitForConversation = ((page === 'requests' || page === 'blocked') && conversationOperation !== 'idle') ||
     (page === 'friends' && conversationOperation === 'awaiting-navigation');
 
@@ -368,6 +373,9 @@ export function FriendsProfile({ load, create, copy, copyContactCard, inspectCon
     </div>
     {state.status === 'ready' && page === 'add-contact' && inspectContactCard &&
       <FriendsContactCardVerifier key={state.profileId} inspect={inspectContactCard} relayChoices={relayChoices} firstContact={firstContact} onClear={onPrivacyClear}/>}
+    {state.status === 'ready' && page === 'relay-nodes' && relayNodes && onPrivacyClear &&
+      <FriendsRelayNodes key={state.profileId} list={relayNodes} inspect={inspectContactCard} choices={relayChoices}
+        onClear={onPrivacyClear} onBack={onLeaveRelayNodes}/>}
     {state.status === 'ready' && page !== 'friends' && railSearchHost && history?.search &&
       <FriendsRailHistorySearch key={state.profileId + ':' + page} host={railSearchHost} search={history.search} onClear={history.onClear}/>}
     {state.status === 'ready' && waitForConversation && <p role="status">{t('Загружаем список…')}</p>}
@@ -385,6 +393,7 @@ export function FriendsProfile({ load, create, copy, copyContactCard, inspectCon
     {state.status === 'ready' && !waitForConversation && page === 'friends' && (history
       ? <FriendsConversations key={state.profileId} {...history} markRead={persistReadMark ? markRead : undefined}
         acceptedPeer={acceptedPeer}
+        openRelayNodes={relayNodes ? onOpenRelayNodes : undefined}
         setFavorite={persistFavorite ? setFavorite : undefined} setHidden={persistHidden ? setHidden : undefined}
         railSearchHost={railSearchHost}
         search={searchHistory ? search : undefined}

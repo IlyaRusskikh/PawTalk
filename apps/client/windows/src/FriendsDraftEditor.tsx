@@ -10,7 +10,7 @@ import { Button } from './ui/Button';
 const draftLimit = 4096;
 export type FriendsReplyTarget = { messageId: string; direction: 'incoming' | 'outgoing' };
 
-export function FriendsDraftEditor({ peerId, token, initialText, save, send, sendToken, deliveryRouteMissing, deliveryDiagnostics, queueAttachment, attachmentToken,
+export function FriendsDraftEditor({ peerId, token, initialText, save, send, sendToken, deliveryRouteMissing, deliveryDiagnostics, openRelayNodes, queueAttachment, attachmentToken,
   createInteractive, reply, onCancelReply, onClear, onUnavailable, openAlternateDevices, alternateSend }: {
   peerId: string;
   token: string;
@@ -20,6 +20,7 @@ export function FriendsDraftEditor({ peerId, token, initialText, save, send, sen
   sendToken?: string;
   deliveryRouteMissing?: boolean;
   deliveryDiagnostics?: { open(trigger: HTMLButtonElement): void; disabled: boolean };
+  openRelayNodes?(): void;
   queueAttachment?: NonNullable<Window['desktop']>['queueFriendsAttachment'];
   attachmentToken?: string;
   createInteractive?(kind: 'poll' | 'checklist'): void;
@@ -276,10 +277,11 @@ export function FriendsDraftEditor({ peerId, token, initialText, save, send, sen
           }}>{t('Отправить на другое устройство')}</Button>}
       </div>}
     {deliveryHint && <p id={id}>{deliveryHint}</p>}
-    {deliveryDiagnostics && <div>
-      <Button type="button" className="friends-relay-diagnostics-open" aria-haspopup="dialog"
+    {(deliveryDiagnostics || openRelayNodes) && <div className="friends-draft-send-actions">
+      {openRelayNodes && <Button type="button" onClick={openRelayNodes}>{t('Открыть узлы')}</Button>}
+      {deliveryDiagnostics && <Button type="button" className="friends-relay-diagnostics-open" aria-haspopup="dialog"
         aria-disabled={deliveryDiagnostics.disabled || undefined}
-        onClick={event => deliveryDiagnostics.open(event.currentTarget)}>{t('Диагностика доставки')}</Button>
+        onClick={event => deliveryDiagnostics.open(event.currentTarget)}>{t('Диагностика доставки')}</Button>}
     </div>}
     {sendStatus === 'sending' && <p role="status">{t('Сохраняем сообщение в очереди…')}</p>}
     {sendStatus === 'queued' && <p role="status">{t('Сообщение добавлено в очередь.')}</p>}

@@ -18,6 +18,8 @@ type FriendsOwnInviteIssue = { status: 'issued'; friendCode: string; cardText: s
 type FriendsRelayChoicePreview = { status: 'ready'; peerProfileId: string; choices: FriendsRelayChoice[] }
   | { status: 'none' | 'unavailable' | 'invalid-card' | 'card-expired' };
 type FriendsRelayChoiceResult = { status: 'selected' | 'revoked' | 'unchanged' | 'cancelled' | 'unavailable' };
+type FriendsRelaySelectionRow = { peerProfileId: string; alias?: string; route: FriendsRelayChoice['route'] };
+type FriendsRelaySelectionPage = { status: 'ready'; items: FriendsRelaySelectionRow[]; nextCursor: string | null } | { status: 'unavailable' };
 type FriendsRelayEnrollmentPreview = ({ status: 'ready' } & FriendsRelayChoice) | { status: 'none' | 'unavailable' };
 type FriendsRelayEnrollmentResult = { status: 'admitted' | 'roster-pending' | 'already-admitted' | 'cancelled' | 'unavailable' };
 type FriendsReplyTarget = { messageId: string; direction: 'incoming' | 'outgoing' };
@@ -209,6 +211,7 @@ interface Window {
       { status: 'unavailable' | 'selection-required' | 'invalid-card' | 'card-expired' | 'invalid-code' | 'none' }>;
     queueFriendsFirstContact?(token: string): Promise<{ status: 'queued' | 'cancelled' | 'locked' | 'unavailable' | 'expired' }>;
     previewFriendsRelayChoices?(text: string): Promise<FriendsRelayChoicePreview>;
+    listFriendsRelaySelections?(cursor?: string | null): Promise<FriendsRelaySelectionPage>;
     previewFriendsRelayRevocation?(peerId: string): Promise<FriendsRelayChoicePreview>;
     applyFriendsRelayChoice?(token: string): Promise<FriendsRelayChoiceResult>;
     friendsRelayEnrollmentPreview?(peerProfileId: string): Promise<FriendsRelayEnrollmentPreview>;

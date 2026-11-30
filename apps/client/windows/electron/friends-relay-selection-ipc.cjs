@@ -4,9 +4,11 @@ const { randomBytes } = require('node:crypto');
 const { readVerifiedContactCard } = require('./friends-contact-exchange.cjs');
 const { parseAutomaticRelayOrigin } = require('./dm-relay-address.cjs');
 const { FriendsPairStore } = require('./friends-pair-store.cjs');
-const { FriendsRelaySelections } = require('./friends-relay-selections.cjs');
+const { FriendsRelaySelections, readFriendsRelaySelectionFromTransaction } = require('./friends-relay-selections.cjs');
 
 const isId = value => typeof value === 'string' && value.length === 64 && !/[^a-f0-9]/.test(value);
+const isToken = value => typeof value === 'string' && value.length === 32 && !/[^a-f0-9]/.test(value);
+const selectionPageSize = 20;
 
 function selectedChoices(scope, clock) {
   return new FriendsRelaySelections({ storage: scope.storage, localProfileId: scope.profileId, clock });
@@ -22,8 +24,58 @@ async function canChoose(scope, peerProfileId, peerRoot, tx) {
 function registerFriendsRelaySelectionIPC({ ipcMain, authorized, captureForeground, captureDocument,
   withSelectionAccess, confirmChoice, onChanged, now = Date.now }) {
   const staged = new Map();
+  const listCursors = new Map();
   let turn = 0;
   let applying = false;
+
+  ipcMain.handle('friends-relay-selections-list', async (event, cursor, ...extra) => {
+    authorized(event);
+    if (extra.length || (cursor !== null && !isToken(cursor))) return { status: 'unavailable' };
+    const previous = cursor === null ? null : listCursors.get(cursor);
+    if (cursor !== null && !previous) return { status: 'unavailable' };
+    try {
+      const foreground = captureForeground();
+      const document = captureDocument(event);
+      previous?.foreground();
+      previous?.document();
+      const page = await withSelectionAccess(async scope => {
+        const { profileId, localDeviceId, storage, requireCurrent } = scope;
+        if (!requireCurrent() || (previous && (previous.profileId !== profileId || previous.localDeviceId !== localDeviceId))) return null;
+        const pairs = new FriendsPairStore({ storage, localProfileId: profileId });
+        return storage.transaction(async tx => {
+          const at = now();
+          if (!requireCurrent() || !Number.isSafeInteger(at) || at <= 0) return null;
+          const peers = await tx.listFriendsPairPeers(profileId, previous?.before ?? '', selectionPageSize + 1);
+          const items = [];
+          for (const peerProfileId of peers.slice(0, selectionPageSize)) {
+            const { pair } = await pairs.readPairFromTransaction(tx, profileId, peerProfileId) ?? {};
+            if (!pair?.friendSinceMs || pair.blocked || pair.changedAtMs > at) continue;
+            const { route } = await readFriendsRelaySelectionFromTransaction(tx, { localProfileId: profileId, localDeviceId, peerProfileId });
+            if (!route) continue;
+            const alias = await pairs.readAliasFromTransaction(tx, profileId, peerProfileId);
+            items.push({ peerProfileId, route, ...(alias !== null && { alias }) });
+          }
+          if (!requireCurrent()) return null;
+          const before = peers.length > selectionPageSize ? peers[selectionPageSize - 1] : null;
+          return { items, before, profileId, localDeviceId };
+        });
+      });
+      authorized(event);
+      foreground();
+      document();
+      if (!page || (previous && listCursors.get(cursor) !== previous)) return { status: 'unavailable' };
+      const nextCursor = page.before === null ? null : randomBytes(16).toString('hex');
+      if (nextCursor) {
+        const { before, profileId, localDeviceId } = page;
+        listCursors.set(nextCursor, { before, profileId, localDeviceId, foreground, document });
+        if (listCursors.size > 64) listCursors.delete(listCursors.keys().next().value);
+      }
+      return { status: 'ready', items: page.items, nextCursor };
+    } catch {
+      authorized(event);
+      return { status: 'unavailable' };
+    }
+  });
 
   async function prepare(event, load) {
     if (applying) return { status: 'unavailable' };
@@ -86,7 +138,7 @@ function registerFriendsRelaySelectionIPC({ ipcMain, authorized, captureForegrou
 
   ipcMain.handle('friends-relay-choice-apply', async (event, token, ...extra) => {
     authorized(event);
-    if (applying || extra.length || typeof token !== 'string' || !/^[a-f0-9]{32}$/.test(token)) return { status: 'unavailable' };
+    if (applying || extra.length || !isToken(token)) return { status: 'unavailable' };
     const choice = staged.get(token);
     if (!choice) return { status: 'unavailable' };
     applying = true;
@@ -118,6 +170,7 @@ function registerFriendsRelaySelectionIPC({ ipcMain, authorized, captureForegrou
       confirm();
       const status = result?.status;
       if (status === 'selected' || status === 'revoked') {
+        listCursors.clear();
         try { onChanged?.(status); } catch { /* The protected choice already committed. */ }
       }
       return { status: ['selected', 'revoked', 'unchanged'].includes(status) ? status : 'unavailable' };

@@ -48,6 +48,11 @@ function fixture(t) {
     get(key) { return working.has(key) ? Buffer.from(working.get(key)) : null; },
     put(key, value) { working.set(key, Buffer.from(value)); },
     remove(key) { working.delete(key); },
+    listFriendsPairPeers(owner, before, limit) {
+      const prefix = 'state.friends-pair.' + owner + '.';
+      return [...working.keys()].filter(key => key.startsWith(prefix)).map(key => key.slice(prefix.length))
+        .filter(peer => !before || peer < before).sort().reverse().slice(0, limit);
+    },
     close() {},
   }, localProfileId);
   t.after(() => storage.close());
@@ -83,9 +88,19 @@ function fixture(t) {
   });
   return { issuer, show, event, scope, choices, storage, withSelectionAccess, changes: () => changes,
     preview: (...args) => handlers.get('friends-relay-choice-preview')(event, ...args),
+    list: (...args) => handlers.get('friends-relay-selections-list')(event, ...args),
     reviewRevoke: (...args) => handlers.get('friends-relay-revoke-preview')(event, ...args),
     apply: (...args) => handlers.get('friends-relay-choice-apply')(event, ...args),
     confirmWith(value) { confirm = value; },
+    async accept(contact = issuer, alias) {
+      const peer = contact.profileId;
+      assert.equal(await pairStore.compareAndSetPair(localProfileId, peer, null, {
+        peerRoot: contact.root, peerTrust: 'tofu', pair: { localProfileId, peerProfileId: peer, blocked: false, revision: 1,
+          changedAtMs: at, closedThroughMs: 0, friendSinceMs: at, requests: [{ requestId: id('7'), requestDigest: id('8'),
+            issuedAtMs: at - 1, expiresAtMs: at + 1, senderProfileId: localProfileId, recipientProfileId: peer, status: 'accepted' }] },
+      }), true);
+      if (alias) await storage.transaction(tx => pairStore.writeAliasFromTransaction(tx, localProfileId, peer, alias));
+    },
     blockIssuer() {
       return pairStore.compareAndSetPair(localProfileId, issuer.profileId, null, {
         peerRoot: issuer.root, peerTrust: 'tofu', pair: {
@@ -98,6 +113,37 @@ function fixture(t) {
     changeProfile() { currentProfile = id('e'); }, blur() { windowRevision++; }, navigate() { epoch++; },
   };
 }
+
+test('Relay list returns only protected selections for confirmed contacts and fences continuation', async t => {
+  const f = fixture(t);
+  const empty = { status: 'ready', items: [], nextCursor: null };
+  const unavailable = { status: 'unavailable' };
+  const offered = await f.preview(card(f.issuer, [firstRoute]));
+  assert.equal((await f.apply(offered.choices[0].token)).status, 'selected');
+  assert.deepEqual(await f.list(null), empty, 'an unconfirmed contact is not a listed choice');
+  await f.accept(f.issuer, 'Expected contact');
+  const selected = { peerProfileId: f.issuer.profileId, route: firstRoute, alias: 'Expected contact' };
+  assert.deepEqual(await f.list(null), { ...empty, items: [selected] });
+  for (let i = 0; i < 21; i++) {
+    const root = generateKeyPairSync('ed25519').publicKey.export({ format: 'jwk' }).x;
+    await f.accept({ root, profileId: friendsProfileIdForRoot(root) });
+  }
+  const page = await f.list(null);
+  assert.match(page.nextCursor, /^[a-f0-9]{32}$/);
+  const tail = await f.list(page.nextCursor);
+  assert.deepEqual([...page.items, ...tail.items], [selected]);
+  assert.equal(tail.nextCursor, null);
+  assert.deepEqual(await f.list(null, { profileId: localProfileId }), unavailable);
+  assert.deepEqual(await f.list(f.issuer.profileId), unavailable);
+  assert.equal(f.show.mock.callCount(), 1, 'the only prompt was for the explicit signed-card selection');
+  f.navigate();
+  assert.deepEqual(await f.list(page.nextCursor), unavailable);
+  const fresh = await f.list(null);
+  f.changeDevice();
+  assert.deepEqual(await f.list(fresh.nextCursor), unavailable);
+  f.event.authorized = false;
+  await assert.rejects(f.list(null), /Unauthorized IPC/);
+});
 
 test('signed DNS routes are proposals until the exact selected candidate is explicitly confirmed', async t => {
   const f = fixture(t);

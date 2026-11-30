@@ -35,7 +35,7 @@ const firstContactMessages = {
   queued: 'Запрос в друзья добавлен в очередь.',
 } as const;
 
-function sameRelayRoute(left: FriendsRelayChoice['route'], right: FriendsRelayChoice['route']) {
+export function sameRelayRoute(left: FriendsRelayChoice['route'], right: FriendsRelayChoice['route']) {
   return left.origin === right.origin && left.relayId === right.relayId && left.generationId === right.generationId &&
     left.tlsFingerprint === right.tlsFingerprint;
 }
