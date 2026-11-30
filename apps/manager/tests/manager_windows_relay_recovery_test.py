@@ -5,6 +5,7 @@ from dataclasses import replace
 import hashlib
 import io
 import json
+import os
 import sys
 import tarfile
 import time
@@ -12,7 +13,7 @@ import unittest
 from unittest.mock import patch
 
 import manager_windows_relay_candidate_test as volume_fixture
-from pawtalk_manager import controller as host_manager, release, windows_relay_archive_handles, windows_relay_recovery
+from pawtalk_manager import controller as host_manager, release, relay_host_worker, windows_relay_archive_handles, windows_relay_recovery
 from pawtalk_manager.config import save, write_config
 from pawtalk_manager.relay_checkpoint import RelayCheckpointComponent
 from pawtalk_manager.relay_checkpoint_archive import _archive_component_name, _archive_entry, _archive_metadata, _encode_recovery_pair
@@ -140,7 +141,7 @@ class WindowsRelayRecoveryTests(unittest.TestCase):
         return windows_relay_recovery.select_windows_relay_recovery_community(
             self.manager, self.operation, stopped_window=stopped, verify_candidate=verify, **self.options)
 
-    def initialize_selection(self):
+    def initialize_selection(self, *, import_room=True):
         self.stopped = False
         self.runtime_path = self.control / 'runtime.json'
         self.manager.etc.mkdir(parents=True, exist_ok=True)
@@ -148,7 +149,8 @@ class WindowsRelayRecoveryTests(unittest.TestCase):
         save(self.runtime_path, {'state': self.state, 'config': self.manager.config()})
         self.files.original_selection = self.runtime_path.read_bytes()
         self.enterContext(patch.object(self.files.runtime, 'relay_launch_files'))
-        return self.prepare()
+        if import_room:
+            return self.prepare()
 
     def test_selection_requires_verifier_and_exact_runtime(self):
         self.initialize_selection()
@@ -198,3 +200,53 @@ class WindowsRelayRecoveryTests(unittest.TestCase):
         self.assertEqual(verified, [receipt['restoreOperation']] * 3)
         self.assertEqual((self.files.current / 'state.json').read_bytes(), b'current room data')
         self.files.host.assert_not_called()
+
+    def test_native_worker_holds_real_fence_and_waits_for_verifier_before_switch(self):
+        from _winapi import CreateFile
+
+        self.initialize_selection(import_room=False)
+        trust = self.manager.etc / 'trust.json'
+        save(trust, {})
+        self.files.runtime.relay_launch_files.return_value = {'pawtalk-server.exe': 'c' * 64, 'livekit-server.exe': 'd' * 64}
+        request = {'schema': relay_host_worker._PLAN_SCHEMA, 'root': str(self.files.root), 'nonce': 'b' * 32,
+                   'runtimeId': 'c' * 32}
+        fence_path = self.control / 'relay-windows-launch.lock'
+        fence_path.write_bytes(b'fixture fence')
+        stage = self.control / ('relay-select-' + request['nonce'] + '.sqlite')
+        outcomes = []
+
+        class Output(io.BytesIO):
+            def flush(inner):
+                inner.seek(0)
+                proof = json.loads(relay_host_worker._read_frame(inner))
+                receipt = json.loads(self.candidate_record.read_bytes())
+                self.assertEqual(proof['volume'], receipt['volume'])
+                self.assertEqual(proof['token'], receipt['restoreOperation'])
+                self.assertEqual(proof['sqliteDigest'], hashlib.sha256(stage.read_bytes()).hexdigest())
+                self.assertEqual(self.manager.state_file.read_bytes(), self.original)
+                with self.assertRaises(OSError):
+                    CreateFile(str(fence_path), 0x80000000, 1, 0, 3, 0, 0)
+                outcomes.append(proof['plan']['installedSHA256'])
+                inner.seek(0, io.SEEK_END)
+
+        with (patch.object(relay_host_worker, 'Controller', return_value=self.manager),
+              patch.object(relay_host_worker, 'verify_snapshot') as verify_signature,
+              patch.object(relay_host_worker, 'secure')):
+            for ack in (b'denied', b'verified'):
+                fence = CreateFile(str(fence_path), 0x80000000, 0, 0, 3, 0, 0)
+                os.set_handle_inheritable(fence, True)
+                incoming = io.BytesIO()
+                relay_host_worker._write_frame(incoming, json.dumps(request).encode())
+                relay_host_worker._write_frame(incoming, ack)
+                incoming.seek(0)
+                if ack == b'denied':
+                    with self.assertRaisesRegex(ValueError, 'candidate verification failed'):
+                        relay_host_worker._select_recovered_room(str(self.files.root), self.operation, str(fence), incoming, Output())
+                    self.assert_selection_unchanged()
+                else:
+                    relay_host_worker._select_recovered_room(str(self.files.root), self.operation, str(fence), incoming, Output())
+                self.assertFalse(stage.exists())
+            self.assertEqual(verify_signature.call_count, 2)
+        self.assertEqual(outcomes, [hashlib.sha256(self.original).hexdigest()] * 4)
+        receipt = json.loads(self.candidate_record.read_bytes())
+        self.assertEqual(self.manager.state()['volume'], receipt['volume'])

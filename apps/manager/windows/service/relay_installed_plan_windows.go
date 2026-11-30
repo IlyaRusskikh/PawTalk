@@ -91,42 +91,50 @@ func newWindowsRelayInstalledPlanRequest(root string) (windowsRelayInstalledPlan
 }
 
 func inspectWindowsRelayPlanWorker(ctx context.Context, install string, request windowsRelayInstalledPlanRequest) (windowsRelayInstalledPlanResponse, error) {
-	denied := windowsRelayInstalledPlanResponse{}
+	var reply windowsRelayInstalledPlanResponse
+	err := withShippedWindowsRelayWorker(install, func(script string, env []string) error {
+		command := python(ctx, script, "--inspect-plan")
+		command.Dir, command.Env = install, env
+		var err error
+		reply, err = exchangeWindowsRelayInstalledPlan(command, request)
+		return err
+	})
+	return reply, err
+}
+
+func withShippedWindowsRelayWorker(install string, run func(string, []string) error) error {
 	programData, err := windows.KnownFolderPath(windows.FOLDERID_ProgramData, 0)
 	if err != nil || !strings.EqualFold(install, filepath.Join(programData, "PawTalk Server Manager")) {
-		return denied, errors.Join(errWindowsRelayInstalledPlan, err)
+		return errors.Join(errWindowsRelayInstalledPlan, err)
 	}
 	script, err := shippedWindowsRelayWorker(install)
 	if err != nil {
-		return denied, err
+		return err
 	}
 	installMarker := filepath.Join(install, ".pawtalk-manager-install")
 	marker, err := readWindowsRelayPlanFile(installMarker, 64, windowsRelayPlanInstallerSecurity)
 	if err != nil || string(marker) != "pawtalk-manager-install-v1" {
-		return denied, errors.Join(errWindowsRelayInstalledPlan, err)
+		return errors.Join(errWindowsRelayInstalledPlan, err)
 	}
 	// Hold the executable/script files and their local directories through the
 	// one-shot response. The installer protects both these trees recursively.
 	for _, path := range []string{script, filepath.Join(install, "runtime", "python.exe"), filepath.Join(install, "pawtalkctl.exe")} {
 		file, parents, err := pinWindowsRelayPlanFile(path, windowsRelayPlanInstallerSecurity)
 		if err != nil {
-			return denied, err
+			return err
 		}
 		defer parents.close()
 		defer file.Close()
 		if !windowsRelayPlanInstallerParents(install, parents) {
-			return denied, errWindowsRelayInstalledPlan
+			return errWindowsRelayInstalledPlan
 		}
 	}
 	systemRoot, err := windows.GetWindowsDirectory()
 	if err != nil {
-		return denied, err
+		return err
 	}
-	command := python(ctx, script, "--inspect-plan")
-	command.Dir = install
-	command.Env = []string{"SystemRoot=" + systemRoot, "WINDIR=" + systemRoot,
-		"PAWTALK_MANAGER_HOST=" + filepath.Join(install, "pawtalkctl.exe"), "PYTHONUTF8=1", "PYTHONDONTWRITEBYTECODE=1"}
-	return exchangeWindowsRelayInstalledPlan(command, request)
+	return run(script, []string{"SystemRoot=" + systemRoot, "WINDIR=" + systemRoot,
+		"PAWTALK_MANAGER_HOST=" + filepath.Join(install, "pawtalkctl.exe"), "PYTHONUTF8=1", "PYTHONDONTWRITEBYTECODE=1"})
 }
 
 type windowsRelayPlanOutput struct{ data bytes.Buffer }

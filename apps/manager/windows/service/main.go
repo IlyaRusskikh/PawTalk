@@ -709,6 +709,8 @@ func main() {
 		err = publishDesktopStatus(args[1], os.Stdin)
 	} else if len(args) == 2 && args[0] == "start-recovered-community" {
 		err = startWindowsRelayRecoveredCommunity(args[1])
+	} else if len(args) == 3 && args[0] == "select-recovered-community" {
+		err = selectWindowsRelayRecoveredCommunity(args[1], args[2])
 	} else if len(args) == 3 && args[0] == "--console-service" && (args[1] == "server" || args[1] == "manager") {
 		requests := make(chan svc.ChangeRequest, 1)
 		status := make(chan svc.Status, 8)
