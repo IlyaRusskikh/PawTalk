@@ -882,6 +882,8 @@
   "Заблокирован на этом устройстве": "Blocked on this device",
   "Заблокированные Relay": "Blocked relays",
   "Заблокировать Relay": "Block relay",
+  "Автоматически выбирать Relay при принятии запроса": "Automatically select a relay when accepting a friend request",
+  "Не удалось сохранить настройку выбора Relay.": "Could not save the relay selection preference.",
   "Подготовить жалобу": "Prepare report",
   "Жалоба оператору Relay": "Report to a relay operator",
   "Скопируйте жалобу и передайте её оператору этого Relay самостоятельно.": "Copy the report and share it directly with this relay's operator.",

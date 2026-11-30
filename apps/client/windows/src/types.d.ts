@@ -278,9 +278,10 @@ interface Window {
     queueFriendsFirstContact?(token: string): Promise<{ status: 'queued' | 'cancelled' | 'locked' | 'unavailable' | 'expired' }>;
     previewFriendsRelayChoices?(text: string): Promise<FriendsRelayChoicePreview>;
     listFriendsRelaySelections?(cursor?: string | null): Promise<FriendsRelaySelectionPage>;
-    readFriendsRelayDenylist?(): Promise<{ status: 'ready'; relayIds: string[] } | { status: 'unavailable' }>;
+    readFriendsRelayDenylist?(): Promise<{ status: 'ready'; relayIds: string[]; autoAdd?: boolean } | { status: 'unavailable' }>;
     changeFriendsRelayDenylist?(input: { relayId: string } & ({ denied: true; peerProfileId: string } | { denied: false })):
       Promise<{ status: 'updated' | 'unchanged' | 'unavailable' }>;
+    setFriendsRelayAutoAdd?(enabled: boolean): Promise<{ status: 'updated' | 'unchanged' | 'unavailable' }>;
     copyFriendsRelayReport?(input: { peerProfileId: string; route: FriendsRelaySelectionRow['route'];
       includePeerProfileId: boolean; details: string }): Promise<{ status: 'copied' | 'unavailable' }>;
     probeFriendsRelaySelection?(peerId: string, route: FriendsRelaySelectionRow['route']): Promise<FriendsRelaySelectionProbeResult>;

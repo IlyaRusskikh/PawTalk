@@ -3,7 +3,7 @@
 const { createHash, randomBytes } = require('node:crypto');
 const { firstContactReturnBinding, readFirstContactReturnFromTransaction } = require('./friends-first-contact-return.cjs');
 const { FriendsPairStore } = require('./friends-pair-store.cjs');
-const { readFriendsRelaySelectionFromTransaction } = require('./friends-relay-selections.cjs');
+const { readFriendsRelaySelectionFromTransaction, selectFirstAcceptedRelayFromTransaction } = require('./friends-relay-selections.cjs');
 const { listFriendsDirectRoutesFromTransaction } = require('./friends-consent-revocations.cjs');
 const { namespace, maxRecordBytes, siblingKind, readDirectConsentRoute, readSiblingScope, readSiblingJobs,
   readSiblingOffer, saveSiblingJobs, matchesSiblingConsent } = require('./friends-sibling-consent-intent-store.cjs');
@@ -55,10 +55,9 @@ async function readJobs(tx, localProfileId) {
   }
 }
 
-// Call only inside the authenticated acceptance transaction. A return locator
-// records a usable path, and the trusted opt-in must independently select it.
+// Call only inside the authenticated acceptance transaction.
 async function stageAcceptedConsentFromTransaction(tx, {
-  selectedRoute, requireSelectedConsentRoute = false, locator, proof, pair, nowMs, expiresAtMs,
+  selectedRoute, requireSelectedConsentRoute = false, allowInitialReturnSelection = false, locator, proof, pair, nowMs, expiresAtMs,
 }) {
   if (!locator ||
       proof.kind !== 'accept' || proof.requestId !== locator.requestId || proof.requestDigest !== locator.requestDigest ||
@@ -71,13 +70,14 @@ async function stageAcceptedConsentFromTransaction(tx, {
   const deadline = Math.min(expiresAtMs, locator.expiresAtMs, accepted.expiresAtMs);
   if (!isTime(nowMs) || !isTime(deadline) || nowMs < pair.friendSinceMs || nowMs >= deadline) return;
   const selection = requireSelectedConsentRoute ? await readFriendsRelaySelectionFromTransaction(tx, locator) : null;
-  const route = requireSelectedConsentRoute ? selection?.route : selectedRoute;
+  const first = allowInitialReturnSelection === true && locator.direction === 'incoming' && selection?.revision === 0;
+  const route = first ? locator.route : requireSelectedConsentRoute ? selection?.route : selectedRoute;
   if (!route || route.relayId !== locator.route.relayId || route.generationId !== locator.route.generationId ||
       route.origin !== locator.route.origin || route.tlsFingerprint !== locator.route.tlsFingerprint ||
-      (requireSelectedConsentRoute && !isTime(selection.revision))) return;
+      (requireSelectedConsentRoute && !first && !isTime(selection.revision))) return;
   const job = readJob({ ...locator, acceptanceDigest: createHash('sha256').update(JSON.stringify(proof)).digest('hex'),
     returnBinding: firstContactReturnBinding(locator), pairRevision: pair.revision, friendSinceMs: pair.friendSinceMs,
-    expiresAtMs: deadline, ...(selection && { selectionRevision: selection.revision }) }, locator.localProfileId);
+    expiresAtMs: deadline, ...(selection && { selectionRevision: first ? 1 : selection.revision }) }, locator.localProfileId);
   const jobs = (await readJobs(tx, locator.localProfileId)).filter(previous => previous.expiresAtMs > nowMs);
   const existing = jobs.findIndex(previous => previous.peerProfileId === job.peerProfileId);
   if (existing !== -1) {
@@ -91,6 +91,7 @@ async function stageAcceptedConsentFromTransaction(tx, {
   const raw = encode(jobs);
   try {
     if (raw.length > maxRecordBytes) return;
+    if (first && !await selectFirstAcceptedRelayFromTransaction(tx, { ...locator, nowMs })) return;
     await tx.putState(namespace, locator.localProfileId, raw);
   } finally {
     raw.fill(0);

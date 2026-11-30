@@ -19,7 +19,7 @@ function scopedRequest(input) {
 // Main supplies a verified local device and a current reverse route lease. The
 // protected return record only selects that route. It cannot authorize use.
 function createFriendsRequestActions({ api, getLocalIdentity, issueResolution, acquireRoute, policy, maximumRequests,
-  requireSelectedConsentRoute = false, now = Date.now }) {
+  requireSelectedConsentRoute = false, allowInitialReturnSelection = false, now = Date.now }) {
   if (!api || ![getLocalIdentity, issueResolution, acquireRoute, now].every(callback => typeof callback === 'function')) {
     throw new TypeError('Invalid Friends request action provider');
   }
@@ -85,7 +85,7 @@ function createFriendsRequestActions({ api, getLocalIdentity, issueResolution, a
     if ((!isTime(expectedPairRevision)) || (kind !== 'accept' && kind !== 'decline')) return { status: 'invalid-request' };
     return run(input, 'send', async ({ locator, withCurrent, ...context }) => {
       const staged = await withCurrent(locator, () =>
-        stageFirstContactResolution({ ...context, expectedPairRevision, kind, issueResolution }));
+        stageFirstContactResolution({ ...context, expectedPairRevision, kind, issueResolution, allowInitialReturnSelection }));
       if (staged?.status === 'staged' || staged?.status === 'already-staged') return { status: 'queued' };
       if (staged?.status === 'storage-conflict' || staged?.status === 'request-unavailable') return { status: 'none' };
       return { status: 'unavailable' };

@@ -1,6 +1,7 @@
 'use strict';
 
 const namespace = 'friends-relay-local-policy';
+const autoAddNamespace = 'friends-relay-auto-add';
 const maxBytes = 256 * 1024;
 const pending = new Map();
 const identifier = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
@@ -49,6 +50,26 @@ async function friendsRelayDeniedFromTransaction(tx, profileId, relayId) {
   return (await readFriendsRelayPolicyFromTransaction(tx, profileId)).deniedRelayIds.includes(relayId);
 }
 
+async function readFriendsRelayAutoAddFromTransaction(tx, profileId) {
+  if (!identifier(profileId)) throw invalid();
+  const raw = await tx.getState(autoAddNamespace, profileId);
+  if (raw === null) return true;
+  try {
+    return Buffer.isBuffer(raw) && raw.length === 2 && raw[0] === 1 && raw[1] <= 1 ? raw[1] === 1 : null;
+  } finally { if (Buffer.isBuffer(raw)) raw.fill(0); }
+}
+
+async function setFriendsRelayAutoAddFromTransaction(tx, profileId, enabled) {
+  if (typeof enabled !== 'boolean') throw invalid();
+  const current = await readFriendsRelayAutoAddFromTransaction(tx, profileId);
+  if (current === null) return 'unavailable';
+  if (current === enabled) return 'unchanged';
+  const raw = Buffer.from([1, Number(enabled)]);
+  try { await tx.putState(autoAddNamespace, profileId, raw); }
+  finally { raw.fill(0); }
+  return 'updated';
+}
+
 class PolicyRevoked extends Error {}
 
 async function changeFriendsRelayDenylist({ storage, profileId, relayId, denied, requireCurrent, authorizeInTransaction }) {
@@ -87,4 +108,5 @@ async function changeFriendsRelayDenylist({ storage, profileId, relayId, denied,
   }
 }
 
-module.exports = { captureFriendsRelayPolicy, readFriendsRelayPolicyFromTransaction, friendsRelayDeniedFromTransaction, changeFriendsRelayDenylist };
+module.exports = { captureFriendsRelayPolicy, readFriendsRelayPolicyFromTransaction, friendsRelayDeniedFromTransaction,
+  readFriendsRelayAutoAddFromTransaction, setFriendsRelayAutoAddFromTransaction, changeFriendsRelayDenylist };

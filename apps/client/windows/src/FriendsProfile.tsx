@@ -70,7 +70,7 @@ export function getFriendsProfileAccess(): FriendsProfileAccess | null {
     listFriendsOwnInviteRoutes, listFriendsOwnInvites, issueFriendsOwnInvite, revokeFriendsOwnInvite,
     previewFriendsFirstContact, queueFriendsFirstContact,
     previewFriendsRelayChoices, previewFriendsRelayRevocation, applyFriendsRelayChoice, listFriendsRelaySelections, probeFriendsRelaySelection,
-    readFriendsRelayDenylist, changeFriendsRelayDenylist, copyFriendsRelayReport,
+    readFriendsRelayDenylist, changeFriendsRelayDenylist, setFriendsRelayAutoAdd, copyFriendsRelayReport,
     friendsRelayEnrollmentPreview, friendsRelayEnrollmentApply,
     copyFriendsMessageText, saveFriendsAttachment, previewFriendsAttachment, queueFriendsAttachment, retryFriendsAttachment,
     requestFriendsAttachmentDownload,
@@ -120,7 +120,7 @@ export function getFriendsProfileAccess(): FriendsProfileAccess | null {
       relayNodes: onFriendsHistoryCleared ? listFriendsRelaySelections : undefined,
       probeRelayNode: onFriendsHistoryCleared ? probeFriendsRelaySelection : undefined,
       relayDenylist: readFriendsRelayDenylist && changeFriendsRelayDenylist && onFriendsHistoryCleared
-        ? { read: readFriendsRelayDenylist, change: changeFriendsRelayDenylist } : undefined,
+        ? { read: readFriendsRelayDenylist, change: changeFriendsRelayDenylist, setAutoAdd: setFriendsRelayAutoAdd } : undefined,
       copyRelayReport: onFriendsHistoryCleared ? copyFriendsRelayReport : undefined,
       onPrivacyClear: onFriendsHistoryCleared,
       directory: listFriendsContacts && listFriendsRequests && onFriendsHistoryCleared

@@ -7,6 +7,8 @@ import responseSend from '../electron/friends-first-contact-resolution-send.cjs'
 import returnState from '../electron/friends-first-contact-return.cjs';
 import pairStore from '../electron/friends-pair-store.cjs';
 import relaySelections from '../electron/friends-relay-selections.cjs';
+import { FriendsRelayAdmissions } from '../electron/friends-relay-admissions.cjs';
+import { changeFriendsRelayDenylist, setFriendsRelayAutoAddFromTransaction } from '../electron/friends-relay-policy.cjs';
 import requestProtocol from '../electron/friends-request-proof.cjs';
 import identity from '../electron/friends-root-public.cjs';
 import transactional from '../electron/dm-transactional-state.cjs';
@@ -245,6 +247,82 @@ test('local acceptance snapshots the exact selection at staging or skips consent
       assert.deepEqual(jobs.map(job => job.selectionRevision), expected);
     });
   }
+});
+
+test('authenticated first acceptance binds only an admitted exact return Relay and never backfills on replay', async t => {
+  for (const mode of ['initial', 'opted-out', 'removed', 'different-choice', 'denied', 'wrong-pin', 'expired-admission', 'missing-admission']) {
+    await t.test(mode, async subtest => {
+      const f = await fixture(subtest);
+      const { localProfileId, localDeviceId, peerProfileId, route } = f.locator;
+      const scope = { localDeviceId, peerProfileId };
+      const requireCurrent = () => true;
+      const selections = new FriendsRelaySelections({ storage: f.storage, localProfileId });
+      const admissions = new FriendsRelayAdmissions({ storage: f.storage, profileId: localProfileId, clock: () => now - 1 });
+      if (mode !== 'missing-admission') {
+        assert.equal((await admissions.save({ expectedRevision: 0, requireCurrent, result: { origin: route.origin,
+          relayId: route.relayId, generationId: route.generationId, fingerprint: mode === 'wrong-pin' ? id(900) : route.tlsFingerprint,
+          profileId: localProfileId, deviceId: localDeviceId, grantId: 'fixture-admission',
+          expiresAtMs: mode === 'expired-admission' ? now : now + 60_000 } })).status, 'saved');
+      }
+      if (mode === 'opted-out') {
+        assert.equal(await f.storage.transaction(tx => setFriendsRelayAutoAddFromTransaction(tx, localProfileId, false)), 'updated');
+      }
+      const different = { ...route, relayId: id(901) };
+      if (mode === 'different-choice' || mode === 'removed') {
+        assert.equal((await selections.select({ ...scope, route: different, expectedRevision: 0, requireCurrent })).status, 'selected');
+      }
+      if (mode === 'removed') {
+        assert.equal((await selections.revoke({ ...scope, expectedRevision: 1, requireCurrent })).status, 'revoked');
+      }
+      if (mode === 'denied') {
+        assert.equal(await changeFriendsRelayDenylist({ storage: f.storage, profileId: localProfileId,
+          relayId: route.relayId, denied: true, requireCurrent }), 'updated');
+      }
+      const args = { ...f.args, kind: 'accept', requireSelectedConsentRoute: true, allowInitialReturnSelection: true };
+      assert.deepEqual(await stageFirstContactResolution(args), { status: 'staged', envelopeId: f.locator.requestId });
+      const expectedRoute = mode === 'initial' ? route : mode === 'different-choice' ? different : null;
+      const expectedRevision = mode === 'initial' || mode === 'different-choice' ? 1 : mode === 'removed' ? 2 : 0;
+      const expected = { localProfileId, ...scope, route: expectedRoute, revision: expectedRevision };
+      assert.deepEqual(await selections.read(scope), expected);
+      assert.equal((await f.readPair()).pair.friendSinceMs, now);
+      const jobs = await f.storage.transaction(tx => listPendingAcceptedConsentsFromTransaction(tx, {
+        storage: f.storage, localProfileId, nowMs: now }));
+      assert.deepEqual(jobs.map(job => job.selectionRevision), mode === 'initial' ? [1] : []);
+      if (mode === 'opted-out') {
+        await f.storage.transaction(tx => setFriendsRelayAutoAddFromTransaction(tx, localProfileId, true));
+      }
+      assert.equal((await stageFirstContactResolution(args)).status, 'storage-conflict');
+      assert.deepEqual((await readStagedFirstContactResolution({ storage: f.storage, ...f.selection, now: () => now })).ciphertext, f.ciphertext);
+      assert.deepEqual(f.counts(), { signCount: 1, encryptCount: 1 });
+      assert.deepEqual(await selections.read(scope), expected);
+    });
+  }
+});
+
+test('a consent intent write failure rolls back the automatic selection and authenticated acceptance together', async t => {
+  const f = await fixture(t);
+  const { localProfileId, localDeviceId, peerProfileId, route } = f.locator;
+  const scope = { localDeviceId, peerProfileId };
+  const requireCurrent = () => true;
+  const selections = new FriendsRelaySelections({ storage: f.storage, localProfileId });
+  const admissions = new FriendsRelayAdmissions({ storage: f.storage, profileId: localProfileId, clock: () => now });
+  assert.equal((await admissions.save({ expectedRevision: 0, requireCurrent, result: { origin: route.origin,
+    relayId: route.relayId, generationId: route.generationId, fingerprint: route.tlsFingerprint,
+    profileId: localProfileId, deviceId: localDeviceId, grantId: 'fixture-admission', expiresAtMs: now + 60_000 } })).status, 'saved');
+  const args = { ...f.args, kind: 'accept', requireSelectedConsentRoute: true, allowInitialReturnSelection: true };
+  const failingStore = { transaction: (work, beforeCommit) => f.storage.transaction(tx => work({ ...tx,
+    putState(namespace, key, value) {
+      if (namespace === 'friends-accepted-consent') throw new Error('test consent write failed');
+      return tx.putState(namespace, key, value);
+    },
+  }), beforeCommit) };
+  await assert.rejects(stageFirstContactResolution({ ...args, storage: failingStore }), /test consent write failed/);
+  assert.deepEqual(await selections.read(scope), { localProfileId, ...scope, route: null, revision: 0 });
+  assert.deepEqual(await f.readPair(), f.snapshot);
+  assert.deepEqual(await f.readSession(), Buffer.of(0));
+  assert.equal(await readStagedFirstContactResolution({ storage: f.storage, ...f.selection, now: () => now }), null);
+  assert.equal((await stageFirstContactResolution(args)).status, 'staged');
+  assert.equal((await selections.read(scope)).revision, 1);
 });
 
 test('pending consent is bounded per profile and expired jobs leave space for a new acceptance', async t => {

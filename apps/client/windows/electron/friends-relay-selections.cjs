@@ -2,7 +2,9 @@
 
 const { readPrivateContactCardRoutes } = require('./friends-contact-card.cjs');
 const { queueFriendsConsentRevocationsFromTransaction } = require('./friends-consent-revocations.cjs');
-const { captureFriendsRelayPolicy, friendsRelayDeniedFromTransaction } = require('./friends-relay-policy.cjs');
+const { captureFriendsRelayPolicy, friendsRelayDeniedFromTransaction,
+  readFriendsRelayAutoAddFromTransaction } = require('./friends-relay-policy.cjs');
+const { hasCurrentFriendsRelayAdmissionFromTransaction } = require('./friends-relay-admissions.cjs');
 
 const namespace = 'friends-relay-selection';
 const maxRecordBytes = 1024;
@@ -72,9 +74,22 @@ function readFriendsRelaySelectionFromTransaction(tx, { localProfileId, localDev
   return readSelection(tx, scopeFor(localProfileId, { localDeviceId, peerProfileId }));
 }
 
-// This is a user preference, kept in the protected profile. Neither a signed
-// contact card nor a discovered/available Relay may create it. Main calls select
-// only for a current explicit selection independently of any card import.
+// The only automatic writer runs inside the first authenticated local accept
+// and its consent intent. An existing row includes the explicit removal fence.
+async function selectFirstAcceptedRelayFromTransaction(tx, { localProfileId, localDeviceId, peerProfileId, route, nowMs }) {
+  const scope = scopeFor(localProfileId, { localDeviceId, peerProfileId });
+  const exact = normalizeRoute(route);
+  if (!exact || (await readSelection(tx, scope)).revision !== 0 ||
+      await readFriendsRelayAutoAddFromTransaction(tx, localProfileId) !== true ||
+      await friendsRelayDeniedFromTransaction(tx, localProfileId, exact.relayId) ||
+      !await hasCurrentFriendsRelayAdmissionFromTransaction(tx, { profileId: localProfileId, deviceId: localDeviceId, route: exact, nowMs })) return false;
+  const raw = encode(Object.freeze({ ...scope, revision: 1, route: exact }));
+  try { await tx.insertState(namespace, keyFor(scope), raw); }
+  finally { raw.fill(0); }
+  return true;
+}
+
+// Main calls select for an explicit choice independently of any card import.
 // Main supplies the protected storage capability already bound to localProfileId.
 class FriendsRelaySelections {
   #storage;
@@ -180,4 +195,4 @@ class FriendsRelaySelections {
   }
 }
 
-module.exports = { FriendsRelaySelections, readFriendsRelaySelectionFromTransaction };
+module.exports = { FriendsRelaySelections, readFriendsRelaySelectionFromTransaction, selectFirstAcceptedRelayFromTransaction };

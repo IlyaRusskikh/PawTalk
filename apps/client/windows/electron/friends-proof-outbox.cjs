@@ -85,7 +85,8 @@ function packetDeadline(record, snapshot, scope, nowMs) {
 // lookup finish during planning. The sealer may only use local work and the
 // supplied transaction for any crypto state writes. Transport runs separately.
 async function stageOutgoingFriendProof({ storage, input, envelopeId, expectedPairRevision, authorityExpiresAtMs,
-  sealPacket, requireCurrent, routeBinding, directConsentRoute, requireSelectedConsentRoute = false, localDeviceId, now = Date.now }) {
+  sealPacket, requireCurrent, routeBinding, directConsentRoute, requireSelectedConsentRoute = false,
+  allowInitialReturnSelection = false, localDeviceId, now = Date.now }) {
   const proof = exactProof(input.type, input.proof);
   const scope = Object.freeze({ localProfileId: input.localProfileId, peerProfileId: input.peerProfileId,
     type: input.type, requestId: proof.requestId });
@@ -158,8 +159,8 @@ async function stageOutgoingFriendProof({ storage, input, envelopeId, expectedPa
       const nowMs = now();
       const locator = await readFirstContactReturnFromTransaction(tx, { ...scope, direction: 'incoming', localDeviceId }, nowMs);
       if (locator && firstContactReturnBinding(locator) === routeBinding) {
-        await stageAcceptedConsentFromTransaction(tx, { selectedRoute: selectedConsentRoute, requireSelectedConsentRoute, locator, proof,
-          pair: transition.next.pair, nowMs, expiresAtMs });
+        await stageAcceptedConsentFromTransaction(tx, { selectedRoute: selectedConsentRoute, requireSelectedConsentRoute,
+          allowInitialReturnSelection, locator, proof, pair: transition.next.pair, nowMs, expiresAtMs });
       }
     }
     if (!live(commitDeadline)) throw new Error('Friends authority expired before staging completed');

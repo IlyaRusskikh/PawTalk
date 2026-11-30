@@ -2490,21 +2490,23 @@ async function run() {
   delete window.desktop.readFriendsRelayDiagnostics;
 
   const relayLists = [], relayPreviews = [], relayChanges = [], relayProbes = [];
-  const denyChanges = [], relayReports = [];
+  const denyChanges = [], relayReports = [], autoAddChanges = [];
   let deniedRelays = [];
+  let autoAdd = true;
   const route = { origin:'https://selected.example', relayId:'a'.repeat(64), generationId:'b'.repeat(64), tlsFingerprint:'c'.repeat(64) };
   const node = { peerProfileId:peerId, alias:'Confirmed contact', route };
   const relayMethods = Object.fromEntries(['listFriendsRelaySelections','probeFriendsRelaySelection','inspectFriendsContactCard','previewFriendsRelayChoices',
     'previewFriendsRelayRevocation','applyFriendsRelayChoice','readFriendsRelayDenylist','changeFriendsRelayDenylist',
-    'copyFriendsRelayReport'].map(key => [key, window.desktop[key]]));
+    'copyFriendsRelayReport','setFriendsRelayAutoAdd'].map(key => [key, window.desktop[key]]));
   window.desktop.listFriendsRelaySelections = (...args) => deferred(relayLists, args);
   window.desktop.probeFriendsRelaySelection = (...args) => deferred(relayProbes, args);
   window.desktop.inspectFriendsContactCard = () => Promise.resolve({ status:'invalid-card' });
   window.desktop.previewFriendsRelayChoices = () => Promise.resolve({ status:'none' });
   window.desktop.previewFriendsRelayRevocation = (...args) => deferred(relayPreviews, args);
   window.desktop.applyFriendsRelayChoice = (...args) => deferred(relayChanges, args);
-  window.desktop.readFriendsRelayDenylist = async () => ({ status:'ready', relayIds:deniedRelays });
+  window.desktop.readFriendsRelayDenylist = async () => ({ status:'ready', relayIds:deniedRelays, autoAdd });
   window.desktop.changeFriendsRelayDenylist = (...args) => deferred(denyChanges, args);
+  window.desktop.setFriendsRelayAutoAdd = (...args) => deferred(autoAddChanges, args);
   window.desktop.copyFriendsRelayReport = (...args) => deferred(relayReports, args);
   await enterFriends([{ peerId }]);
   const relayOpen = opens.length;
@@ -2526,6 +2528,16 @@ async function run() {
     .find(row => [...row.cells].some(cell => cell.textContent === alias));
   const checkConnection = alias => [...nodeRow(alias).querySelectorAll('button')].find(control => control.textContent.trim() === 'Проверить связь');
   const nodeCount = () => profile().querySelector('.friends-relay-count');
+  const autoChoice = await until(() => [...profile().querySelectorAll('label.toggle-row')]
+    .find(label => label.textContent.includes('Автоматически выбирать Relay при принятии запроса'))?.querySelector('input'),
+  'The automatic Relay selection preference did not load');
+  check(autoChoice.checked, 'The automatic Relay selection preference was not enabled');
+  autoChoice.click();
+  const disableAutoChoice = await request(autoAddChanges, 0, [false]);
+  autoAdd = false;
+  disableAutoChoice.resolve({ status:'updated' });
+  await until(() => !autoChoice.checked && !autoChoice.disabled, 'Opting out did not update the relay setting');
+  check(shown(node.alias) && relayProbes.length === 0, 'Opting out replaced the current selection or probed another Relay');
   check(relayProbes.length === 0 && nodeRow(node.alias).textContent.includes('Не проверен'), 'Listing Relay selections probed the network');
   check(nodeCount().textContent.trim() === '0/1', 'A shared node was counted twice or credited as reachable before a check');
   const nodeCheck = checkConnection(node.alias);

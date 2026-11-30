@@ -92,6 +92,7 @@ function fixture(t) {
     preview: (...args) => handlers.get('friends-relay-choice-preview')(event, ...args),
     list: (...args) => handlers.get('friends-relay-selections-list')(event, ...args),
     denylist: (...args) => handlers.get('friends-relay-denylist-read')(event, ...args),
+    setAutoAdd: (...args) => handlers.get('friends-relay-auto-add-set')(event, ...args),
     copyReport: (...args) => handlers.get('friends-relay-report-copy')(event, ...args),
     setDenied: (...args) => handlers.get('friends-relay-denylist-change')(event, ...args),
     reviewRevoke: (...args) => handlers.get('friends-relay-revoke-preview')(event, ...args),
@@ -128,17 +129,30 @@ test('a local Relay ID block suppresses signed choices, survives local route rem
   const block = { denied: true, relayId: firstRoute.relayId, peerProfileId: f.issuer.profileId };
   assert.deepEqual(await f.setDenied({ ...block, relayId: secondRoute.relayId }), { status: 'unavailable' });
   assert.deepEqual(await f.setDenied(block), { status: 'updated' });
-  assert.deepEqual(await f.denylist(), { status: 'ready', relayIds: [firstRoute.relayId] });
+  assert.deepEqual(await f.denylist(), { status: 'ready', relayIds: [firstRoute.relayId], autoAdd: true });
   const listed = await f.list(null);
   assert.deepEqual(listed.items, [{ peerProfileId: f.issuer.profileId, alias: 'Paw relay friend', blocked: true, route: firstRoute }]);
   assert.deepEqual((await f.preview(signed)).choices.map(choice => choice.route), [secondRoute]);
   const revoke = await f.reviewRevoke(f.issuer.profileId);
   assert.equal((await f.apply(revoke.choices[0].token)).status, 'revoked');
   assert.deepEqual(await f.list(null), { status: 'ready', items: [], nextCursor: null });
-  assert.deepEqual(await f.denylist(), { status: 'ready', relayIds: [firstRoute.relayId] });
+  assert.deepEqual(await f.denylist(), { status: 'ready', relayIds: [firstRoute.relayId], autoAdd: true });
   assert.deepEqual(await f.setDenied({ relayId: firstRoute.relayId, denied: false }), { status: 'updated' });
   assert.deepEqual((await f.preview(signed)).choices.map(choice => choice.route), [firstRoute, secondRoute]);
   assert.equal((await f.choices.read(f.scope)).route, null);
+});
+
+test('protected automatic selection preference changes independently and survives a late renderer request', async t => {
+  const f = fixture(t);
+  assert.deepEqual(await f.denylist(), { status: 'ready', relayIds: [], autoAdd: true });
+  assert.deepEqual(await f.setAutoAdd({ enabled: false }), { status: 'unavailable' });
+  assert.deepEqual(await f.setAutoAdd(false), { status: 'updated' });
+  assert.deepEqual(await f.setAutoAdd(false), { status: 'unchanged' });
+  assert.deepEqual(await f.denylist(), { status: 'ready', relayIds: [], autoAdd: false });
+  const stale = f.setAutoAdd(true);
+  f.navigate();
+  assert.deepEqual(await stale, { status: 'unavailable' });
+  assert.deepEqual(await f.denylist(), { status: 'ready', relayIds: [], autoAdd: false });
 });
 
 test('a report copies only deliberate data for the exact Relay, including after a local Relay block', async t => {

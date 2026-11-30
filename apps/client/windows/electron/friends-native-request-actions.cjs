@@ -84,7 +84,10 @@ function createNativeFriendsRequestActions({ identity, devices, rosters, api, po
   }
 
   function actions(input) {
-    return createFriendsRequestActions({ api, policy, maximumRequests, requireSelectedConsentRoute, now: clock,
+    // The local accept holds both verified device rosters and the exact
+    // authenticated return mailbox lease while staging the first selection.
+    return createFriendsRequestActions({ api, policy, maximumRequests, requireSelectedConsentRoute,
+      allowInitialReturnSelection: requireSelectedConsentRoute, now: clock,
       getLocalIdentity: () => readLocal(input),
       issueResolution: request => identity.issuePrivateFriendResolution(request),
       acquireRoute: (locator, signal, operation) => acquire(input, locator, signal, operation),

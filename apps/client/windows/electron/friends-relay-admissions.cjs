@@ -137,6 +137,14 @@ async function readAdmission(tx, key, profileId) {
   }
 }
 
+async function hasCurrentFriendsRelayAdmissionFromTransaction(tx, { profileId, deviceId, route, nowMs }) {
+  if (!isTime(nowMs)) return false;
+  const { relayId, origin, generationId, tlsFingerprint } = route;
+  const { result, retired } = await readAdmission(tx, recordKey({ profileId, deviceId, relayId }), profileId);
+  return Boolean(result && !retired && result.expiresAtMs > nowMs && result.origin === origin &&
+    result.generationId === generationId && result.fingerprint === tlsFingerprint);
+}
+
 function withAdmissionGate(key, work) {
   const previous = runningByScope.get(key) ?? Promise.resolve();
   const running = previous.catch(() => {}).then(work);
@@ -334,4 +342,4 @@ class FriendsRelayAdmissions {
   }
 }
 
-module.exports = { FriendsRelayAdmissions };
+module.exports = { FriendsRelayAdmissions, hasCurrentFriendsRelayAdmissionFromTransaction };

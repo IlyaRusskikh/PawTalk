@@ -6,7 +6,8 @@ const { readPrivateContactCardRoutes } = require('./friends-contact-card.cjs');
 const { parseAutomaticRelayOrigin } = require('./dm-relay-address.cjs');
 const { FriendsPairStore } = require('./friends-pair-store.cjs');
 const { FriendsRelaySelections, readFriendsRelaySelectionFromTransaction } = require('./friends-relay-selections.cjs');
-const { readFriendsRelayPolicyFromTransaction, changeFriendsRelayDenylist } = require('./friends-relay-policy.cjs');
+const { readFriendsRelayPolicyFromTransaction, readFriendsRelayAutoAddFromTransaction,
+  setFriendsRelayAutoAddFromTransaction, changeFriendsRelayDenylist } = require('./friends-relay-policy.cjs');
 
 const isId = value => typeof value === 'string' && value.length === 64 && !/[^a-f0-9]/.test(value);
 const isToken = value => typeof value === 'string' && value.length === 32 && !/[^a-f0-9]/.test(value);
@@ -89,13 +90,41 @@ function registerFriendsRelaySelectionIPC({ ipcMain, authorized, captureForegrou
       const document = captureDocument(event);
       const policy = await withSelectionAccess(async scope => {
         if (!scope.requireCurrent()) return null;
-        const snapshot = await scope.storage.transaction(tx => readFriendsRelayPolicyFromTransaction(tx, scope.profileId));
+        const snapshot = await scope.storage.transaction(async tx => ({
+          ...await readFriendsRelayPolicyFromTransaction(tx, scope.profileId),
+          autoAdd: await readFriendsRelayAutoAddFromTransaction(tx, scope.profileId),
+        }));
         return scope.requireCurrent() ? snapshot : null;
       });
       authorized(event);
       foreground();
       document();
-      return policy ? { status: 'ready', relayIds: policy.deniedRelayIds } : { status: 'unavailable' };
+      return policy ? { status: 'ready', relayIds: policy.deniedRelayIds,
+        ...(policy.autoAdd !== null && { autoAdd: policy.autoAdd }) } : { status: 'unavailable' };
+    } catch { authorized(event); return { status: 'unavailable' }; }
+  });
+
+  ipcMain.handle('friends-relay-auto-add-set', async (event, enabled, ...extra) => {
+    authorized(event);
+    if (extra.length || typeof enabled !== 'boolean') return { status: 'unavailable' };
+    try {
+      const foreground = captureForeground();
+      const document = captureDocument(event);
+      const result = await withSelectionAccess(async ({ profileId, requireCurrent, storage }) => {
+        function requireLive() {
+          foreground();
+          document();
+          if (!requireCurrent()) throw new Error('Friends Relay preference unavailable');
+        }
+        return storage.transaction(tx => {
+          requireLive();
+          return setFriendsRelayAutoAddFromTransaction(tx, profileId, enabled);
+        }, requireLive);
+      });
+      authorized(event);
+      foreground();
+      document();
+      return { status: ['updated', 'unchanged'].includes(result) ? result : 'unavailable' };
     } catch { authorized(event); return { status: 'unavailable' }; }
   });
 

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { FriendsContactCardVerifier, sameRelayRoute, type FriendsRelayChoiceAccess } from './FriendsContactCardDialog';
+import { Toggle } from './Controls';
 import { t } from './i18n';
 import { Modal } from './Modal';
 import { Button } from './ui/Button';
@@ -9,7 +10,7 @@ type ProbeRoute = NonNullable<NonNullable<Window['desktop']>['probeFriendsRelayS
 type Desktop = NonNullable<Window['desktop']>;
 type CopyReport = NonNullable<Desktop['copyFriendsRelayReport']>;
 export type FriendsRelayDenylistAccess = { read: NonNullable<Desktop['readFriendsRelayDenylist']>;
-  change: NonNullable<Desktop['changeFriendsRelayDenylist']> };
+  change: NonNullable<Desktop['changeFriendsRelayDenylist']>; setAutoAdd?: Desktop['setFriendsRelayAutoAdd'] };
 type Ready = Extract<FriendsRelaySelectionPage, { status: 'ready' }>;
 type Probe = { row: FriendsRelaySelectionRow; result: FriendsRelaySelectionProbeResult; expiresAt: number };
 const probeFreshnessMs = 60_000;
@@ -46,6 +47,8 @@ export function FriendsRelayNodes({ list, inspect, choices, probe, denylist, cop
   const [observations, setObservations] = useState(() => new Map<string, Probe>());
   const [checking, setChecking] = useState<string>();
   const [deniedRelayIds, setDeniedRelayIds] = useState<string[]>();
+  const [autoAdd, setAutoAdd] = useState<boolean>();
+  const [autoAddFailed, setAutoAddFailed] = useState(false);
   const access = useRef<symbol | null>(null);
   const active = useRef<symbol | null>(null);
   const add = useRef<HTMLButtonElement>(null);
@@ -79,6 +82,7 @@ export function FriendsRelayNodes({ list, inspect, choices, probe, denylist, cop
     if (result.status !== 'ready') {
       setPage(null);
       setDeniedRelayIds(undefined);
+      setAutoAdd(undefined);
       setObservations(new Map());
       throw new Error('Relay selections unavailable');
     }
@@ -93,6 +97,7 @@ export function FriendsRelayNodes({ list, inspect, choices, probe, denylist, cop
       const policy = await readDenylist().catch(() => ({ status: 'unavailable' as const }));
       if (!mayDisplay()) return;
       setDeniedRelayIds(policy.status === 'ready' ? policy.relayIds : undefined);
+      setAutoAdd(policy.status === 'ready' ? policy.autoAdd : undefined);
       if (policy.status !== 'ready') throw new Error('Relay denylist unavailable');
     }
   }, [list, readDenylist]);
@@ -110,6 +115,8 @@ export function FriendsRelayNodes({ list, inspect, choices, probe, denylist, cop
       setObservations(new Map());
       setChecking(undefined);
       setDeniedRelayIds(undefined);
+      setAutoAdd(undefined);
+      setAutoAddFailed(false);
       restoreAddFocus.current = false;
       restoreReportFocus.current = null;
     }
@@ -201,6 +208,18 @@ export function FriendsRelayNodes({ list, inspect, choices, probe, denylist, cop
     });
   }
 
+  function updateAutoAdd(enabled: boolean) {
+    const write = denylist?.setAutoAdd;
+    if (!write) return;
+    void operate(async mayDisplay => {
+      setAutoAddFailed(false);
+      const result = await write(enabled).catch(() => ({ status: 'unavailable' as const }));
+      if (!mayDisplay()) return;
+      if (result.status === 'unavailable') setAutoAddFailed(true);
+      else setAutoAdd(enabled);
+    });
+  }
+
   const next = page?.nextCursor;
   const rows = page?.items ?? [];
   const now = performance.now();
@@ -223,6 +242,9 @@ export function FriendsRelayNodes({ list, inspect, choices, probe, denylist, cop
       </output>}
       {next && <small>{t('Показана часть выбранных маршрутов.')}</small>}
     </div>
+    {denylist?.setAutoAdd && autoAdd !== undefined && <Toggle label={t('Автоматически выбирать Relay при принятии запроса')}
+      checked={autoAdd} onChange={updateAutoAdd} disabled={working}/>}
+    {autoAddFailed && <p role="alert" className="text-error">{t('Не удалось сохранить настройку выбора Relay.')}</p>}
     <div className="modal-actions">
       {onBack && <Button type="button" onClick={onBack}>{t('Назад')}</Button>}
       <Button type="button" disabled={working || !access.current} onClick={() => void refresh()}>{t('Обновить')}</Button>

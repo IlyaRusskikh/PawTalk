@@ -32,6 +32,7 @@ const { createNativeFriendsTargetLookup } = require('../electron/friends-native-
 const { FriendsPairStore } = require('../electron/friends-pair-store.cjs');
 const { FriendsRelayAdmissions } = require('../electron/friends-relay-admissions.cjs');
 const { FriendsRelaySelections } = require('../electron/friends-relay-selections.cjs');
+const { setFriendsRelayAutoAddFromTransaction } = require('../electron/friends-relay-policy.cjs');
 const { saveReceivedFriendsFile, previewReceivedFriendsFile, thumbnailReceivedFriendsFile } = require('../electron/friends-received-file-store.cjs');
 const { ensureFriendsSignalIdentity } = require('../electron/friends-signal-local-setup.cjs');
 const { fixtureTLS } = require('./dm-relay-roster-publication-client.cjs');
@@ -464,9 +465,11 @@ async function verifySharedProfile({ sender, recipient, senderHistory, recipient
 }
 
 async function acceptNativeRequest({ api, sender, recipient, route, requestId, signal, openTLS, bilateralConsent, revokeConsent,
-  selectionRevocation, historyDirect, historyRecovery, historyFiles, recoverAfterExpiry, historyInteractive, historyProfile, clockAdvanceMs }) {
+  selectionRevocation, historyDirect, historyRecovery, historyFiles, recoverAfterExpiry, historyInteractive, historyProfile,
+  clockAdvanceMs, returnSelectionMode }) {
   const createActions = party => createNativeFriendsRequestActions({ identity: party.identity, devices: party.devices,
-    rosters: party.rosters, api, policy, maximumRequests, clock, openTLS, requireSelectedConsentRoute: bilateralConsent });
+    rosters: party.rosters, api, policy, maximumRequests, clock, openTLS,
+    requireSelectedConsentRoute: bilateralConsent || !!returnSelectionMode });
   let allowRecipientConsent = false;
   let revocations = 0;
   let revocationSettled = false;
@@ -560,6 +563,13 @@ async function acceptNativeRequest({ api, sender, recipient, route, requestId, s
     assert.ok(row?.actionToken, 'pending inbound request must offer a scoped accept action');
     assert.deepEqual(await recipientHistory.resolveRequest({ peerId: row.peerId, token: row.actionToken, kind: 'accept' }),
       { status: 'queued' });
+    if (bilateralConsent || returnSelectionMode) {
+      const { profileId: localProfileId, deviceId: localDeviceId } = recipient.local;
+      const slot = { localDeviceId, peerProfileId: sender.local.profileId };
+      const selected = await new FriendsRelaySelections({ storage: recipient.storage, localProfileId }).read(slot);
+      assert.deepEqual(selected, { localProfileId, ...slot,
+        route: bilateralConsent ? route : null, revision: bilateralConsent ? 1 : returnSelectionMode === 'removed' ? 2 : 0 });
+    }
     assert.equal((await senderHistory.requests({ cursor: null })).status, 'ready');
     while (!received) await delay(50, undefined, { signal });
     assert.equal(received.status, 'committed');
@@ -828,14 +838,9 @@ async function exercise(fixture, api, native) {
     assert.equal(card.status, 'issued-card');
     const scope = () => ({ profileId: sender.local.profileId, localDeviceId: sender.local.deviceId,
       storage: sender.storage, signal, requireCurrent });
-    const selections = [[sender, recipient]];
-    if (fixture.bilateralConsent) selections.push([recipient, sender]);
-    for (const [party, peer] of selections) {
-      const select = new FriendsRelaySelections({ storage: party.storage, localProfileId: party.local.profileId });
-      const selected = await select.select({ localDeviceId: party.local.deviceId, peerProfileId: peer.local.profileId,
-        route, expectedRevision: 0, requireCurrent });
-      assert.equal(selected.status, 'selected');
-    }
+    const selection = new FriendsRelaySelections({ storage: sender.storage, localProfileId: sender.local.profileId });
+    assert.equal((await selection.select({ localDeviceId: sender.local.deviceId, peerProfileId: recipient.local.profileId,
+      route, expectedRevision: 0, requireCurrent })).status, 'selected');
     const dependencies = { identity: sender.identity, devices: sender.devices, rosters: sender.rosters, clock, openTLS };
     const dispatch = createFriendsFirstContactDispatch({ identity: sender.identity,
       resolveAdmission: createNativeFriendsTargetLookup(dependencies), readOwnDevice: profileId => sender.devices.get(profileId), now: clock });
@@ -900,11 +905,25 @@ async function exercise(fixture, api, native) {
     receiver = undefined;
     mailbox.close();
     mailbox = undefined;
+    const returnSelectionMode = process.env.PAWTALK_TEST_FIRST_ACCEPTED_RELAY_MODE;
+    if (fixture.bilateralConsent || returnSelectionMode) {
+      const { profileId: localProfileId, deviceId: localDeviceId } = recipient.local;
+      const slot = { localDeviceId, peerProfileId: sender.local.profileId };
+      const recipientChoices = new FriendsRelaySelections({ storage: recipient.storage, localProfileId });
+      assert.deepEqual(await recipientChoices.read(slot), { localProfileId, ...slot, revision: 0, route: null });
+      if (returnSelectionMode === 'opt-out') {
+        assert.equal(await recipient.storage.transaction(tx => setFriendsRelayAutoAddFromTransaction(tx, localProfileId, false)), 'updated');
+      } else if (returnSelectionMode === 'removed') {
+        assert.equal((await recipientChoices.select({ ...slot, route, expectedRevision: 0, requireCurrent })).status, 'selected');
+        assert.equal((await recipientChoices.revoke({ ...slot, expectedRevision: 1, requireCurrent })).status, 'revoked');
+      } else assert.equal(returnSelectionMode, undefined);
+    }
     const exchange = await acceptNativeRequest({ api, sender, recipient, route, requestId, signal, openTLS,
       bilateralConsent: fixture.bilateralConsent, revokeConsent: fixture.revokeConsent, historyDirect: fixture.historyDirect,
       selectionRevocation: fixture.selectionRevocation, historyRecovery: fixture.historyRecovery, historyFiles: fixture.historyFiles,
       recoverAfterExpiry: fixture.recoverAfterExpiry,
-      historyInteractive: fixture.historyInteractive, historyProfile: fixture.historyProfile, clockAdvanceMs: fixture.clockAdvanceMs });
+      historyInteractive: fixture.historyInteractive, historyProfile: fixture.historyProfile, clockAdvanceMs: fixture.clockAdvanceMs,
+      returnSelectionMode });
     return { requestId, receiptDigest: receipt.digest, ...exchange };
   } finally {
     mailbox?.close();

@@ -39,6 +39,16 @@ func TestRelayBilateralConsentElectronNativeHTTPS(t *testing.T) {
 	testRelayMailboxClientHTTPSWithConsent(t, true, "", nativeRelayElectron(t), true, "", "")
 }
 
+func TestRelayFirstAcceptedSelectionRestrictionsElectronNativeHTTPS(t *testing.T) {
+	electron := nativeRelayElectron(t)
+	for _, mode := range []string{"opt-out", "removed"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Setenv("PAWTALK_TEST_FIRST_ACCEPTED_RELAY_MODE", mode)
+			testRelayMailboxClientHTTPS(t, true, "", electron)
+		})
+	}
+}
+
 func TestRelayConsentRevocationElectronNativeHTTPS(t *testing.T) {
 	testRelayMailboxClientHTTPSWithConsent(t, true, "", nativeRelayElectron(t), true, "relationship", "")
 }
