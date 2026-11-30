@@ -35,6 +35,10 @@ async function setup(t, initial = true) {
   let document = 0;
   let approve;
   let mayPublish = true;
+  let isWriter = true;
+  let reuseGrant = false;
+  let mayReadOwnRoster = true;
+  let changeHeadInReply = false;
   let changeDuringPolicy = false;
   let communityCurrent = true;
   let changeDuringEnrollment = false;
@@ -60,7 +64,7 @@ async function setup(t, initial = true) {
     identity: { async get() { return { profileId, profileKey: 'fixture-profile-key' }; } },
     devices: {},
     rosters: {
-      async readStoredProof() { return { approval: { writerDevice: localDeviceId } }; },
+      async readStoredProof() { return { approval: { writerDevice: isWriter ? localDeviceId : id('e') } }; },
       async readCurrentDevice() { return { rosterHead }; },
     },
     membership: {
@@ -96,7 +100,7 @@ async function setup(t, initial = true) {
       if (changeDuringEnrollment) communityCurrent = false;
       return input.withCurrentRoute(() => input.withCurrentCommunity(() => {
         operation.push('enroll');
-        return { reused: false };
+        return { grantId: 'test-exact-grant', reused: reuseGrant };
       }));
     },
     async publish(input) {
@@ -104,6 +108,15 @@ async function setup(t, initial = true) {
         operation.push('publish');
         if (!mayPublish) throw Error('fixture Relay offline after grant');
         return { decision: 'accepted', rosterHead };
+      }));
+    },
+    async readOwnRoster(input) {
+      assert.equal(input.localDeviceId, localDeviceId);
+      assert.deepEqual(input.confirmation, { grantId: 'test-exact-grant', rosterHead });
+      return input.withCurrentRoute(() => input.withCurrentCommunity(() => {
+        operation.push('read-own-roster');
+        if (!mayReadOwnRoster) return null;
+        return { status: 'unchanged', rosterHead: changeHeadInReply ? id('8') : rosterHead };
       }));
     },
     onChanged(status) { operation.push(status); },
@@ -117,6 +130,12 @@ async function setup(t, initial = true) {
     revoke: () => choices.revoke({ ...scope, expectedRevision: 1 }),
     failPublication() { mayPublish = false; }, revokeDuringPolicy() { changeDuringPolicy = true; },
     leaveDuringEnrollment() { changeDuringEnrollment = true; },
+    linkedDevice({ reuse = false, read = true, wrongHead = false } = {}) {
+      isWriter = false;
+      reuseGrant = reuse;
+      mayReadOwnRoster = read;
+      changeHeadInReply = wrongHead;
+    },
   };
 }
 
@@ -166,4 +185,31 @@ test('a saved grant with failed roster publication remains visibly pending', asy
   f.failPublication();
   assert.deepEqual(await f.apply((await f.preview()).token), { status: 'roster-pending' });
   assert.deepEqual(f.operation, ['confirm', 'session', 'policy', 'enroll', 'publish', 'roster-pending']);
+});
+
+test('a linked non-writer confirms its exact admitted roster without publishing', async t => {
+  const f = await setup(t);
+  f.linkedDevice();
+  f.failPublication();
+  assert.deepEqual(await f.apply((await f.preview()).token), { status: 'admitted' });
+  assert.deepEqual(f.operation, ['confirm', 'session', 'policy', 'enroll', 'read-own-roster', 'admitted']);
+
+  const reused = await setup(t);
+  reused.linkedDevice({ reuse: true });
+  assert.deepEqual(await reused.apply((await reused.preview()).token), { status: 'already-admitted' });
+  assert.deepEqual(reused.operation, ['confirm', 'session', 'policy', 'enroll', 'read-own-roster', 'already-admitted']);
+});
+
+test('non-writer enrollment remains pending without a current, exact roster confirmation', async t => {
+  for (const mode of [{ read: false }, { wrongHead: true }]) {
+    const f = await setup(t);
+    f.linkedDevice(mode);
+    assert.deepEqual(await f.apply((await f.preview()).token), { status: 'roster-pending' });
+    assert.deepEqual(f.operation, ['confirm', 'session', 'policy', 'enroll', 'read-own-roster', 'roster-pending']);
+  }
+  const changed = await setup(t);
+  const preview = await changed.preview();
+  changed.linkedDevice();
+  assert.deepEqual(await changed.apply(preview.token), { status: 'unavailable' });
+  assert.deepEqual(changed.operation, []);
 });

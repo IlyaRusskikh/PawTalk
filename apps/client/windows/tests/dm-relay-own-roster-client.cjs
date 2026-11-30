@@ -82,8 +82,20 @@ async function main() {
       assert.deepEqual((await admissions.read({ relayId, deviceId })).result, saved);
     }
     const controller = new AbortController();
+    const confirmingEnrollment = input.mode.startsWith('enrollment-');
+    let communityCurrent = true;
     const status = await refreshCurrentFriendsOwnRoster({ ...target, admissions, profileId, localDeviceId: deviceId,
       route, requireCurrent, clock, signal: controller.signal, openTLS: fixtureTLS(input, origin, fingerprint),
+      ...(confirmingEnrollment && {
+        confirmation: { grantId: input.mode === 'enrollment-wrong-grant' ? 'different-grant' : grantId, rosterHead: input.beforeHead },
+        withCurrentCommunity: work => communityCurrent ? work() : null,
+      }),
+      ...(input.mode === 'enrollment-wrong-grant' && { read() { assert.fail('a different admission grant reached the wire'); } }),
+      ...(input.mode === 'enrollment-community-changed' && { async read(input) {
+        const reply = await readRelayOwnRoster(input);
+        communityCurrent = false;
+        return reply;
+      } }),
       ...(input.mode === 'lock-after-response' && { async read(input) {
         const reply = await readRelayOwnRoster(input);
         assert.equal(reply.chain.length, 2);
@@ -96,7 +108,8 @@ async function main() {
     switch (input.mode) {
       case 'updated':
       case 'unchanged':
-        assert.deepEqual(status, { status: input.mode, rosterHead: input.afterHead });
+      case 'enrollment-confirmed':
+        assert.deepEqual(status, { status: input.mode === 'enrollment-confirmed' ? 'unchanged' : input.mode, rosterHead: input.afterHead });
         assert.equal(checkpoint.head.digest, input.afterHead);
         break;
       default:

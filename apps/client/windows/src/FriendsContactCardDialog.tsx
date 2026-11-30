@@ -42,7 +42,7 @@ export function sameRelayRoute(left: FriendsRelayChoice['route'], right: Friends
 
 const enrollmentMessages = {
   admitted: 'Допуск к Relay получен.',
-  'roster-pending': 'Допуск к Relay получен. Реестр устройств ещё не опубликован.',
+  'roster-pending': 'Допуск к Relay получен. Актуальность реестра устройств пока не подтверждена.',
   'already-admitted': 'Допуск к Relay уже есть.',
   cancelled: 'Запрос допуска отменён.',
   unavailable: 'Не удалось получить допуск к Relay.',

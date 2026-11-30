@@ -76,7 +76,7 @@ func (gate *relayAuthorityGate) enrollProtectedCommunityRelay(ctx context.Contex
 			if gate.clock().UnixMilli() >= deadline || !ed25519.Verify(deviceKey, frame, signature) {
 				return errRelayEnrollmentDenied
 			}
-			return verifyRelayEnrollmentRosterContinuity(ctx, tx, scope, verified)
+			return verifyRelayEnrollmentRosterContinuity(ctx, tx, scope, verified, intent.FriendsDeviceID)
 		}
 		authority, _, err := store.prepareRelayEnrollment(ctx, tx, intent, communityToken, communitySignature, authorize, verifyFriends)
 		if err != nil {
@@ -180,7 +180,7 @@ func readProtectedRelayEnrollmentGrant(ctx context.Context, tx *sql.Tx, intent r
 }
 
 func verifyRelayEnrollmentRosterContinuity(ctx context.Context, tx *sql.Tx, scope relaypolicy.FriendCodeScope,
-	proof verifiedRelayRoster) error {
+	proof verifiedRelayRoster, deviceID string) error {
 	current, err := loadRelayRoster(ctx, tx, scope, proof.profileID)
 	if err == nil {
 		if current.quarantined || current.head != proof.head || current.proof.Root != proof.proof.Root {
@@ -191,7 +191,9 @@ func verifyRelayEnrollmentRosterContinuity(ctx context.Context, tx *sql.Tx, scop
 	if !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
-	if proof.proof.Record.Revision != 1 {
+	// An independent device can confirm a membership only after the roster
+	// writer has published its exact authority to this Relay generation.
+	if proof.proof.Record.Revision != 1 || proof.proof.Approval.WriterDevice != deviceID {
 		return errRelayEnrollmentDenied
 	}
 	// Some compatible databases predate optional roster history. With a

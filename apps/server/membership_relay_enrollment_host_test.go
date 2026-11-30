@@ -148,7 +148,9 @@ func TestProtectedHostRelayEnrollmentChecksRosterAndLiveCommunityAuthority(t *te
 	communityKey, member, scope := fixture.communityKey, fixture.member, fixture.scope
 	policy := testRelayAdmissionPolicy(relaypolicy.Capacity{TotalProfiles: 4, ReservedMembers: 2})
 	friends := newTestMemberSigner(65)
-	genesis := signTestRelayRoster(t, friends.root, friends.device, verifiedRelayRoster{}, fixture.clock)
+	sibling := newTestMemberSigner(68).device
+	siblingID := publicKeyID(sibling.Public().(ed25519.PublicKey))
+	genesis := signTestRelayRoster(t, friends.root, friends.device, verifiedRelayRoster{}, fixture.clock, sibling)
 	first := verifiedTestRelayRoster(t, genesis)
 	makeIntent := func(proof relayRosterProof, nonce string) relayEnrollmentIntent {
 		t.Helper()
@@ -182,6 +184,9 @@ func TestProtectedHostRelayEnrollmentChecksRosterAndLiveCommunityAuthority(t *te
 	}
 	intent := makeIntent(genesis, "1")
 	deny(intent, intent, member.Token, genesis, newTestMemberSigner(67).device, errRelayEnrollmentDenied)
+	unpublishedSibling := makeIntent(genesis, "e")
+	unpublishedSibling.FriendsDeviceID = siblingID
+	deny(unpublishedSibling, unpublishedSibling, member.Token, genesis, sibling, errRelayEnrollmentDenied)
 	unissued := intent
 	unissued.Nonce = strings.Repeat("2", 64)
 	deny(unissued, intent, member.Token, genesis, friends.device, errRelayEnrollmentDenied)
@@ -193,7 +198,7 @@ func TestProtectedHostRelayEnrollmentChecksRosterAndLiveCommunityAuthority(t *te
 	deny(wrongRelay, wrongRelay, member.Token, genesis, friends.device, errRelayEnrollmentDenied)
 	otherSession := fixture.openCommunitySession()
 	deny(intent, intent, otherSession.Token, genesis, friends.device, errRelayEnrollmentDenied)
-	successor := signTestRelayRoster(t, friends.root, friends.device, first, fixture.clock)
+	successor := signTestRelayRoster(t, friends.root, friends.device, first, fixture.clock, sibling)
 	newIntent := makeIntent(successor, "3")
 	deny(newIntent, newIntent, member.Token, successor, friends.device, errRelayEnrollmentDenied)
 	if fixture.transitions != 0 {
@@ -254,6 +259,16 @@ func TestProtectedHostRelayEnrollmentChecksRosterAndLiveCommunityAuthority(t *te
 	if current, err := enroll(newIntent, newIntent, member.Token, successor, friends.device); err != nil || current != wantRecovered {
 		t.Fatalf("exact current persisted head rejected: %+v, %v", current, err)
 	}
+	stale.FriendsDeviceID = siblingID
+	deny(stale, stale, member.Token, genesis, sibling, errRelayEnrollmentDenied)
+	currentSibling := makeIntent(successor, "e")
+	currentSibling.FriendsDeviceID = siblingID
+	deny(currentSibling, currentSibling, member.Token, successor, friends.device, errRelayEnrollmentDenied)
+	transitions := fixture.transitions
+	if current, err := enroll(currentSibling, currentSibling, member.Token, successor, sibling); err != nil ||
+		current != wantRecovered || fixture.transitions != transitions {
+		t.Fatalf("current linked device did not reuse the exact membership grant: %+v, %v", current, err)
+	}
 	if err := gate.authorityTransaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		if _, err := tx.ExecContext(ctx, `PRAGMA defer_foreign_keys=ON`); err != nil {
 			return err
@@ -262,13 +277,26 @@ func TestProtectedHostRelayEnrollmentChecksRosterAndLiveCommunityAuthority(t *te
 			scope.RelayID, scope.GenerationID, first.profileID); err != nil {
 			return err
 		}
-		return verifyRelayEnrollmentRosterContinuity(ctx, tx, scope, first)
+		return verifyRelayEnrollmentRosterContinuity(ctx, tx, scope, first, intent.FriendsDeviceID)
 	}); !errors.Is(err, errRelayEnrollmentDenied) {
 		t.Fatalf("older signed genesis was admitted with surviving history and a missing current head: %v", err)
 	}
 	revokedAt := fixture.clock
 	if _, err := gate.change(ctx, strings.Repeat("c", 64), func(ctx context.Context, tx *sql.Tx) error {
 		return relaypolicy.Revoke(ctx, tx, revokedAt, relaypolicy.Revocation{GrantID: grant.GrantID})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	currentSibling = makeIntent(successor, "f")
+	currentSibling.FriendsDeviceID = siblingID
+	transitions = fixture.transitions
+	siblingGrant, err := enroll(currentSibling, currentSibling, member.Token, successor, sibling)
+	if err != nil || siblingGrant.GrantID != "member-enrollment-"+currentSibling.Nonce ||
+		siblingGrant.ExpiresAtMS != currentSibling.GrantExpiresAt || siblingGrant.Reused || fixture.transitions != transitions+2 {
+		t.Fatalf("linked device failed fresh admission against published head: %+v, %v", siblingGrant, err)
+	}
+	if _, err := gate.change(ctx, strings.Repeat("f", 64), func(ctx context.Context, tx *sql.Tx) error {
+		return relaypolicy.Revoke(ctx, tx, revokedAt, relaypolicy.Revocation{GrantID: siblingGrant.GrantID})
 	}); err != nil {
 		t.Fatal(err)
 	}

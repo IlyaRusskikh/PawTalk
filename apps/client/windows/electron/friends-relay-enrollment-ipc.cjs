@@ -5,12 +5,13 @@ const { FriendsRelaySelections } = require('./friends-relay-selections.cjs');
 const { FriendsRelayAdmissions } = require('./friends-relay-admissions.cjs');
 const { enrollCurrentFriendsDevice } = require('./friends-native-enrollment.cjs');
 const { publishCurrentFriendsRoster } = require('./friends-native-roster-publication.cjs');
+const { refreshCurrentFriendsOwnRoster } = require('./friends-native-own-roster-read.cjs');
 
 const unavailable = () => ({ status: 'unavailable' });
 const isId = value => typeof value === 'string' && value.length === 64 && !/[^a-f0-9]/.test(value);
 
 function sameSnapshot(left, right) {
-  return right && left.profileId === right.profileId && left.deviceId === right.deviceId &&
+  return right && left.profileId === right.profileId && left.deviceId === right.deviceId && left.isWriter === right.isWriter &&
     left.selection.revision === right.selection.revision && left.rosterHead === right.rosterHead &&
     left.serverId === right.serverId && left.cutoverDigest === right.cutoverDigest && left.anchorDigest === right.anchorDigest &&
     ['origin', 'relayId', 'generationId', 'tlsFingerprint'].every(field => left.selection.route[field] === right.selection.route[field]);
@@ -18,7 +19,7 @@ function sameSnapshot(left, right) {
 
 function registerFriendsRelayEnrollmentIPC({ ipcMain, authorized, captureForeground, captureDocument, withSelectionAccess,
   identity, devices, rosters, membership, confirmEnrollment, onChanged, clock = Date.now,
-  enroll = enrollCurrentFriendsDevice, publish = publishCurrentFriendsRoster }) {
+  enroll = enrollCurrentFriendsDevice, publish = publishCurrentFriendsRoster, readOwnRoster = refreshCurrentFriendsOwnRoster }) {
   let pending;
   let revision = 0;
   let applying = false;
@@ -35,10 +36,11 @@ function registerFriendsRelayEnrollmentIPC({ ipcMain, authorized, captureForegro
     const proofScope = { localProfileId: profileId, pinnedRoot: root.profileKey, deviceId };
     const nowMs = clock();
     const proof = await rosters.readStoredProof({ ...proofScope, nowMs });
-    if (!proof || proof.approval.writerDevice !== deviceId || !requireCurrent()) return null;
+    if (!proof || !requireCurrent()) return null;
     const current = await rosters.readCurrentDevice({ ...proofScope, proof, nowMs });
     if (!current || !requireCurrent()) return null;
-    return { selections, selection, profileId, deviceId, serverId: community.serverId, rosterHead: current.rosterHead,
+    return { selections, selection, profileId, deviceId, isWriter: proof.approval.writerDevice === deviceId,
+      serverId: community.serverId, rosterHead: current.rosterHead,
       cutoverDigest: community.trust.cutoverDigest, anchorDigest: community.trust.anchorDigest };
   }
 
@@ -112,6 +114,14 @@ function registerFriendsRelayEnrollmentIPC({ ipcMain, authorized, captureForegro
         const grant = await enroll({ ...common, ...policy, membership, connection });
         if (!grant) return unavailable();
         try {
+          if (!current.isWriter) {
+            const roster = await readOwnRoster({ ...common, localDeviceId: current.deviceId,
+              confirmation: { grantId: grant.grantId, rosterHead } });
+            if (roster?.status !== 'unchanged' || roster.rosterHead !== rosterHead || !requireCurrent()) {
+              return { status: 'roster-pending' };
+            }
+            return { status: grant.reused ? 'already-admitted' : 'admitted' };
+          }
           const publication = await publish(common);
           if (publication?.rosterHead !== rosterHead ||
               !['accepted', 'unchanged'].includes(publication.decision)) return { status: 'roster-pending' };

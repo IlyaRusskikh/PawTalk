@@ -3638,7 +3638,7 @@ async function runNavigationBadges() {
     await until(() => shown('Запрашиваем допуск к Relay…') && !button('Запросить допуск к Relay'),
       'Pending enrollment left the action enabled');
     attemptedEnrollment.resolve({ status:'roster-pending', grantId:'fixture-private-grant', credential:'fixture-private-token' });
-    await until(() => shown('Допуск к Relay получен. Реестр устройств ещё не опубликован.'), 'A pending roster looked fully published');
+    await until(() => shown('Допуск к Relay получен. Актуальность реестра устройств пока не подтверждена.'), 'A pending roster looked fully confirmed');
     check(!shown('fixture-private-grant') && !shown('fixture-private-token') && !button('Запросить допуск к Relay'),
       'The renderer exposed internal enrollment data or retained the used token');
     [...profile().querySelectorAll('summary')].find(control => control.textContent === 'Управление выбранным Relay').click();

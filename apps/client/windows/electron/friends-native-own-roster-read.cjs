@@ -6,7 +6,8 @@ const { readSignedRosterDevice } = require('./dm-roster-reader.cjs');
 // An expired local proof can anchor continuity. A live terminal proof and
 // the same protected device key are required before changing the checkpoint.
 async function refreshCurrentFriendsOwnRoster({ identity, devices, rosters, admissions, profileId, localDeviceId,
-  route, requireCurrent, withCurrentRoute = work => work(), clock = Date.now, signal, openTLS,
+  route, requireCurrent, withCurrentRoute = work => work(), withCurrentCommunity = work => work(), confirmation,
+  clock = Date.now, signal, openTLS,
   read = readRelayOwnRoster }) {
   if (typeof requireCurrent !== 'function' || typeof withCurrentRoute !== 'function') {
     throw new TypeError('Current Friends Relay admission is required');
@@ -18,7 +19,7 @@ async function refreshCurrentFriendsOwnRoster({ identity, devices, rosters, admi
   const local = await devices.get(profileId);
   if (root?.profileId !== profileId || !local || local.deviceId !== localDeviceId || !live()) return null;
   const { result } = await admissions.read({ relayId, deviceId: localDeviceId });
-  if (!result || !live()) return null;
+  if (!result || (confirmation && result.grantId !== confirmation.grantId) || !live()) return null;
   const grant = Object.freeze({ origin, relayId, generationId, fingerprint, grantId: result.grantId,
     profileId, deviceId: localDeviceId });
   const admission = await admissions.acquire({ scope: grant, requireCurrent: live, signal });
@@ -28,7 +29,7 @@ async function refreshCurrentFriendsOwnRoster({ identity, devices, rosters, admi
   const startedAt = clock();
   const proof = await rosters.readStoredProof({ ...scope, nowMs: startedAt, allowExpired: true });
   const anchor = readSignedRosterDevice({ ...scope, proof, nowMs: startedAt }, true);
-  if (!anchor || anchor.deviceKey !== local.deviceKey || !live()) return null;
+  if (!anchor || anchor.deviceKey !== local.deviceKey || (confirmation && anchor.rosterHead !== confirmation.rosterHead) || !live()) return null;
   const expected = Object.freeze({ ...grant, knownHead: anchor.rosterHead, knownRevision: anchor.revision });
   let reply;
   try {
@@ -37,9 +38,9 @@ async function refreshCurrentFriendsOwnRoster({ identity, devices, rosters, admi
       withSend: send => withCurrentRoute(() => admission.withCurrentGrant(grant, requireGrant => {
         const nowMs = clock();
         if (!requireGrant() || !Number.isSafeInteger(nowMs) || nowMs < startedAt) return null;
-        return rosters.useCurrentDevice({ ...scope, proof, nowMs, allowExpired: true }, current => {
+        return rosters.useCurrentDevice({ ...scope, proof, nowMs, allowExpired: true }, current => withCurrentCommunity(() => {
           if (current.rosterHead === anchor.rosterHead && current.deviceKey === local.deviceKey && requireGrant()) send();
-        });
+        }));
       })),
     });
   } catch (error) {
@@ -52,11 +53,16 @@ async function refreshCurrentFriendsOwnRoster({ identity, devices, rosters, admi
     const nowMs = clock();
     if (!requireGrant() || !Number.isSafeInteger(nowMs) || nowMs < startedAt) return null;
     const terminal = readSignedRosterDevice({ ...scope, proof: reply.roster, nowMs });
-    if (!terminal || terminal.deviceKey !== local.deviceKey || terminal.revision - anchor.revision !== reply.chain.length) return null;
+    if (!terminal || terminal.deviceKey !== local.deviceKey || terminal.revision - anchor.revision !== reply.chain.length ||
+        (confirmation && (terminal.rosterHead !== confirmation.rosterHead || reply.chain.length !== 0))) return null;
     if (reply.chain.length === 0) {
       if (terminal.rosterHead !== anchor.rosterHead) return null;
-      return rosters.useCurrentDevice({ ...scope, proof: reply.roster, nowMs }, current =>
-        current.rosterHead === anchor.rosterHead && requireGrant() ? { status: 'unchanged', rosterHead: current.rosterHead } : null);
+      return rosters.useCurrentDevice({ ...scope, proof: reply.roster, nowMs }, current => withCurrentCommunity(() => {
+        const confirmedAt = clock();
+        if (!Number.isSafeInteger(confirmedAt) || confirmedAt < nowMs || confirmedAt >= current.expiresAtMs ||
+            current.rosterHead !== anchor.rosterHead || !requireGrant()) return null;
+        return { status: 'unchanged', rosterHead: current.rosterHead };
+      }));
     }
 
     // A transport response must be one contiguous path from the exact anchor.

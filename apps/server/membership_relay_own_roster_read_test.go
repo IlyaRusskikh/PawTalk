@@ -252,10 +252,14 @@ func TestRelayOwnRosterReadFromProtectedNodeDevice(t *testing.T) {
 	transitions := host.transitions
 	assertRead("older-relay")
 	enabled.Store(true)
+	assertRead("enrollment-head-advanced")
 	assertRead("lock-after-response")
 	assertRead("updated")
 	input["beforeHead"] = input["afterHead"]
 	assertRead("unchanged")
+	assertRead("enrollment-wrong-grant")
+	assertRead("enrollment-community-changed")
+	assertRead("enrollment-confirmed")
 	if host.transitions != transitions {
 		t.Fatal("read-only refresh mutated Host authority")
 	}

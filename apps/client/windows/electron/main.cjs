@@ -539,7 +539,7 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
     onChanged(status) {
       if (status !== 'unavailable') void history.resumeOutbox();
       if (enrollmentForeground === foregroundRevision || !mayRead()) return;
-      const message = status === 'roster-pending' ? 'Допуск к Relay получен. Реестр устройств ещё не опубликован.'
+      const message = status === 'roster-pending' ? 'Допуск к Relay получен. Актуальность реестра устройств пока не подтверждена.'
         : status === 'already-admitted' ? 'Допуск к Relay уже есть.'
         : status === 'admitted' ? 'Допуск к Relay получен.' : 'Не удалось получить допуск к Relay.';
       void dialog.showMessageBox(win, { type: 'info', message: t(message) }).catch(() => {});

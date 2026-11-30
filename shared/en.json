@@ -916,7 +916,7 @@
   "ID Community": "Community ID",
   "Запрашиваем допуск к Relay…": "Requesting Relay access…",
   "Допуск к Relay получен.": "Relay access granted.",
-  "Допуск к Relay получен. Реестр устройств ещё не опубликован.": "Relay access granted. The device roster has yet to be published.",
+  "Допуск к Relay получен. Актуальность реестра устройств пока не подтверждена.": "Relay access granted. The current device roster still needs confirmation.",
   "Допуск к Relay уже есть.": "Relay access already granted.",
   "Запрос допуска отменён.": "Relay access request cancelled.",
   "Не удалось получить допуск к Relay.": "Could not obtain Relay access.",
