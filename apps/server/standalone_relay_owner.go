@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"path/filepath"
 	"time"
 
 	"pawtalk/server/internal/relaypolicy"
@@ -30,6 +31,7 @@ type standaloneRelayPolicy struct {
 	ownRosterRead       bool
 	enrollment          *relayEnrollmentHTTPPolicy
 	pausedIngress       *relayIngressPausePolicy
+	resourcePressure    *relayPressurePolicy
 }
 
 type standaloneRelayDirectConsentPolicy struct {
@@ -141,6 +143,13 @@ func prepareStandaloneRelay(ctx context.Context, store *membershipStore, binding
 		}
 		policy.pausedIngress = &pause
 	}
+	if policy.resourcePressure != nil {
+		pressure := *policy.resourcePressure
+		if !pressure.valid() {
+			return nil, nil, errRelayHostObservationDenied
+		}
+		policy.resourcePressure = &pressure
+	}
 	if policy.embeddedBroker {
 		if policy.broker != nil || policy.openEmbeddedPayload == nil || policy.queue.DeviceBrokerBudget == nil ||
 			(policy.checkpoint != nil && policy.attachments == nil) ||
@@ -182,8 +191,10 @@ func prepareStandaloneRelay(ctx context.Context, store *membershipStore, binding
 		return nil, nil, err
 	}
 	var closePayload func()
+	stopPressure := func() {}
 	stop := func() {
 		sessions.stop()
+		stopPressure()
 		if closePayload != nil {
 			closePayload()
 		}
@@ -229,6 +240,7 @@ func prepareStandaloneRelay(ctx context.Context, store *membershipStore, binding
 	}
 	mailbox.ownRosterRead = policy.ownRosterRead
 	var embeddedFiles relayAttachmentStore
+	var brokerPath string
 	if policy.embeddedBroker {
 		broker, payload, err := prepareStandaloneEmbeddedBroker(ctx, gate, policy)
 		if err != nil {
@@ -236,6 +248,7 @@ func prepareStandaloneRelay(ctx context.Context, store *membershipStore, binding
 		}
 		mailbox.broker = broker
 		embeddedFiles = payload.files
+		brokerPath = payload.brokerDir
 		closePayload = func() {
 			broker.Close()
 			payload.close()
@@ -256,6 +269,33 @@ func prepareStandaloneRelay(ctx context.Context, store *membershipStore, binding
 			return nil, nil, fmt.Errorf("open Relay attachment storage: %w", err)
 		}
 	}
+	if pressure := policy.resourcePressure; pressure != nil && pressure.sample == nil {
+		var databasePath string
+		err := store.db.QueryRowContext(ctx, `SELECT file FROM pragma_database_list WHERE name='main'`).Scan(&databasePath)
+		if err != nil || !filepath.IsAbs(databasePath) {
+			return nil, nil, errRelayHostObservationDenied
+		}
+		paths := []string{filepath.Dir(databasePath)}
+		if brokerPath != "" && brokerPath != paths[0] {
+			paths = append(paths, brokerPath)
+		}
+		var attachmentFree func() (uint64, error)
+		if mailbox.attachments != nil {
+			pressureSource, ok := mailbox.attachments.files.(relayAttachmentPressureSource)
+			if !ok {
+				return nil, nil, errRelayHostObservationDenied
+			}
+			attachmentFree, err = pressureSource.attachmentPressureProbe()
+			if err != nil {
+				return nil, nil, err
+			}
+		}
+		pressure.sample, err = newRelayLocalPressureSampler(paths, attachmentFree)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	gate.resourcePressure, stopPressure = startRelayPressureMonitor(ctx, policy.resourcePressure)
 	stopCheckpoint, err := startStandaloneRelayCheckpoint(ctx, mailbox, policy.checkpoint)
 	if err != nil {
 		return nil, nil, err

@@ -158,6 +158,8 @@ func (handler *protectedRelayEnrollmentHTTP) serve(w http.ResponseWriter, r *htt
 		memberFail(w, failure)
 	case errors.Is(err, errRelayEnrollmentCapacity):
 		memberFail(w, memberError(http.StatusTooManyRequests, "RELAY_ENROLLMENT_CAPACITY"))
+	case errors.Is(err, errRelayResourcePressure):
+		memberFail(w, memberError(http.StatusServiceUnavailable, "RELAY_UNAVAILABLE"))
 	default:
 		memberFail(w, memberError(http.StatusForbidden, "RELAY_ENROLLMENT_DENIED"))
 	}
@@ -300,6 +302,9 @@ func (handler *protectedRelayEnrollmentHTTP) commit(ctx context.Context, bearer 
 		return nil, memberError(http.StatusBadRequest, "INVALID_JSON")
 	}
 	grant, err := handler.gate.enrollProtectedCommunityRelay(ctx, intent, bearer, communitySignature, friendsSignature, proof, handler.authorizeIssued)
+	if errors.Is(err, errRelayResourcePressure) {
+		return nil, err
+	}
 	if err != nil {
 		return nil, errRelayEnrollmentDenied
 	}

@@ -13,6 +13,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -91,7 +92,30 @@ func TestStandaloneRelayPausedIngressDrainsAcceptedPackets(t *testing.T) {
 	if _, _, err := prepareStandaloneRelay(ctx, fixture.store, binding, "", secret, host, invalid); !errors.Is(err, errRelayHostObservationDenied) || host.observations != 0 {
 		t.Fatalf("invalid pause reached the host: %v", err)
 	}
-	active, stopActive := selected(policy)
+	pressurePolicy := testRelayPressurePolicy()
+	var pressureHigh atomic.Bool
+	pressurePolicy.sample = func() (relayPressureSample, error) {
+		cpu := uint8(40)
+		if pressureHigh.Load() {
+			cpu = 92
+		}
+		return relayPressureSample{cpuUsedPercent: cpu, memoryUsedPercent: 50, diskFreeBytes: 500}, nil
+	}
+	withPressure := policy
+	withPressure.resourcePressure = &pressurePolicy
+	active, stopActive := selected(withPressure)
+	waitPressure := func(want bool) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			if active.mailbox.gate.resourcePressure.constrained(time.Now()) == want {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatalf("Relay pressure sampler did not reach constrained=%t", want)
+	}
+	waitPressure(false)
 	activeDial := startRelayAttachmentHTTPTestServer(t, active)
 	open := func(dial func(context.Context) *relayAttachmentHTTPTestPeer, index int) *relayAttachmentHTTPTestPeer {
 		actor := actors[index]
@@ -125,6 +149,34 @@ func TestStandaloneRelayPausedIngressDrainsAcceptedPackets(t *testing.T) {
 	original["op"], original["attachmentIds"] = "submitWithAttachments", []string{attached.ObjectID}
 	var accepted map[string]string
 	readRelayAttachmentHTTPTestResponse(t, sender.post(t, ctx, original), http.StatusOK, &accepted)
+	pressureHigh.Store(true)
+	waitPressure(true)
+	overflowSender := open(activeDial, 0)
+	readRelayAttachmentHTTPTestResponse(t, overflowSender.request(t, ctx, http.MethodPut, "application/octet-stream", pendingUpload.ObjectID, attachmentBytes),
+		http.StatusServiceUnavailable, nil)
+	active.mailbox.gate.runtime.discardCredential(overflowSender.credential)
+	receiverWhileConstrained := open(activeDial, 1)
+	var received relayMailboxCiphertextReply
+	readRelayAttachmentHTTPTestResponse(t, receiverWhileConstrained.post(t, ctx, map[string]any{
+		"op": "fetch", "senderId": actors[0].Device.ProfileID, "senderDeviceId": actors[0].Device.DeviceID, "envelopeId": envelopeID,
+	}), http.StatusOK, &received)
+	if len(received.Ciphertext) != 96 || received.ExpiresAtMS != expiry {
+		t.Fatal("resource pressure changed the existing queued envelope")
+	}
+	downloadWhileConstrained := receiverWhileConstrained.post(t, ctx, map[string]any{
+		"op": "fetchAttachment", "senderId": actors[0].Device.ProfileID, "senderDeviceId": actors[0].Device.DeviceID,
+		"envelopeId": envelopeID, "objectId": attached.ObjectID, "offset": 0,
+	})
+	bytesWhileConstrained, err := io.ReadAll(io.LimitReader(downloadWhileConstrained.Body, int64(len(attachmentBytes)+1)))
+	downloadWhileConstrained.Body.Close()
+	if err != nil || downloadWhileConstrained.StatusCode != http.StatusOK || !bytes.Equal(bytesWhileConstrained, attachmentBytes) {
+		t.Fatalf("resource pressure affected the existing attachment download: status=%d err=%v",
+			downloadWhileConstrained.StatusCode, err)
+	}
+	pressureHigh.Store(false)
+	waitPressure(false)
+	readRelayAttachmentHTTPTestResponse(t, sender.request(t, ctx, http.MethodPut, "application/octet-stream", attached.ObjectID, attachmentBytes),
+		http.StatusOK, nil)
 	unpublishedID := strings.Repeat("d", 64)
 	unpublished := relaypolicy.DeviceEnvelope{DeviceEnvelopeAddress: relaypolicy.DeviceEnvelopeAddress{
 		DeviceEnvelopeKey: relaypolicy.DeviceEnvelopeKey{SenderID: actors[0].Device.ProfileID,

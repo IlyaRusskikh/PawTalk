@@ -65,6 +65,8 @@ func (gate *relayAuthorityGate) enrollProtectedCommunityRelay(ctx context.Contex
 	// SQLite and Manager hash the issue timestamp. Keep the staged write
 	// deterministic while checking every deadline against the current clock.
 	issuedAt := gate.clock()
+	// The same decision applies when staging and replaying the Host mutation.
+	constrained := gate.resourcePressure.constrained(issuedAt)
 	deadline := min(intent.ExpiresAt, intent.GrantExpiresAt, proof.Record.ExpiresMS)
 	var grant relayProtectedEnrollmentGrant
 	store := gate.runtime.store
@@ -92,6 +94,9 @@ func (gate *relayAuthorityGate) enrollProtectedCommunityRelay(ctx context.Contex
 		}
 		if !errors.Is(err, sql.ErrNoRows) {
 			return err
+		}
+		if constrained {
+			return errRelayResourcePressure
 		}
 		grantID, err := issueRelayEnrollmentGrant(ctx, tx, intent, authority.Policy, issuedAt)
 		if err != nil {

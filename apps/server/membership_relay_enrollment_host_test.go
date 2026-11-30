@@ -204,6 +204,14 @@ func TestProtectedHostRelayEnrollmentChecksRosterAndLiveCommunityAuthority(t *te
 	if fixture.transitions != 0 {
 		t.Fatal("denied enrollment reached Manager prepare")
 	}
+	pressure := &relayPressureState{maxSampleAge: time.Minute}
+	gate.resourcePressure = pressure
+	deny(intent, intent, member.Token, genesis, friends.device, errRelayResourcePressure)
+	if fixture.transitions != 0 || gate.runtime.authorityUncertain {
+		t.Fatal("resource pressure changed Host authority")
+	}
+	now := fixture.clock
+	pressure.lastAllowed.Store(&now)
 	grant, err := enroll(intent, intent, member.Token, genesis, friends.device)
 	if err != nil || grant.GrantID != "member-enrollment-"+intent.Nonce || grant.ExpiresAtMS != intent.GrantExpiresAt || grant.Reused || fixture.transitions != 2 {
 		t.Fatalf("accepted genesis enrollment: grant=%+v transitions=%d error=%v", grant, fixture.transitions, err)
@@ -213,9 +221,11 @@ func TestProtectedHostRelayEnrollmentChecksRosterAndLiveCommunityAuthority(t *te
 	}
 	wantRecovered := grant
 	wantRecovered.Reused = true
+	pressure.lastAllowed.Store(nil)
 	if recovered, err := enroll(intent, intent, member.Token, genesis, friends.device); recovered != wantRecovered || err != nil || fixture.transitions != 2 {
 		t.Fatalf("exact retry did not recover the committed grant: %+v, %v", recovered, err)
 	}
+	gate.resourcePressure = nil
 	fixture.clock = time.UnixMilli(intent.ExpiresAt)
 	deny(intent, intent, member.Token, genesis, friends.device, errRelayEnrollmentDenied)
 	fresh := makeIntent(genesis, "9")

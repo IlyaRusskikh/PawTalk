@@ -59,6 +59,13 @@ func (handler *relayMailboxHTTPHandler) acquireAttachmentTransfer() (func(), boo
 	}
 }
 
+func (handler *relayMailboxHTTPHandler) acquireAttachmentUpload() (func(), bool) {
+	if handler.mailbox.gate.resourcePressure.constrained(time.Now()) {
+		return nil, false
+	}
+	return handler.acquireAttachmentTransfer()
+}
+
 func attachmentHTTPReply(record relaypolicy.AttachmentReservation) (relayAttachmentHTTPReply, error) {
 	status := ""
 	switch record.State {
@@ -214,7 +221,7 @@ func (handler *relayMailboxHTTPHandler) serveAttachmentUploadHTTP(w http.Respons
 	}
 	// This transfer is identifiable from the request headers. Check the bulk
 	// budget first so rejecting it cannot consume a slot reserved for short work.
-	release, available := handler.acquireAttachmentTransfer()
+	release, available := handler.acquireAttachmentUpload()
 	if !available {
 		deny(http.StatusServiceUnavailable, "unavailable")
 		return
@@ -280,7 +287,7 @@ func (handler *relayMailboxHTTPHandler) serveAttachmentUploadStatusHTTP(w http.R
 	}
 	var state relayAttachmentUploadState
 	if request.op == "finishAttachmentUpload" {
-		release, available := handler.acquireAttachmentTransfer()
+		release, available := handler.acquireAttachmentUpload()
 		if !available {
 			*written = true
 			return writeRelayMailboxHTTP(w, http.StatusServiceUnavailable, map[string]string{"error": "unavailable"})

@@ -89,14 +89,15 @@ func queryRelayHostTransition(ctx context.Context, binding relayHostBinding, act
 // checked SQLite operations. The host must fence competing runtime instances.
 // Callbacks may only do bounded database work and must not reenter the gate or stop the runtime.
 type relayAuthorityGate struct {
-	authority     relayAuthorityDatabase
-	runtime       *relaySessionRuntime
-	project       string
-	secret        [32]byte
-	clock         func() time.Time
-	observe       exchangeRelayHostObservation
-	transition    exchangeRelayHostTransition
-	pausedIngress *relayIngressPausePolicy // selected by the qualified owner before this runtime starts serving
+	authority        relayAuthorityDatabase
+	runtime          *relaySessionRuntime
+	project          string
+	secret           [32]byte
+	clock            func() time.Time
+	observe          exchangeRelayHostObservation
+	transition       exchangeRelayHostTransition
+	pausedIngress    *relayIngressPausePolicy // selected by the qualified owner before this runtime starts serving
+	resourcePressure *relayPressureState
 }
 
 func (gate *relayAuthorityGate) observeCurrent(ctx context.Context) (relayHostAuthorityHead, verifiedRelayHostObservation, error) {

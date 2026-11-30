@@ -1,0 +1,165 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"math"
+	"path/filepath"
+	"slices"
+	"sync/atomic"
+	"time"
+)
+
+var errRelayResourcePressure = errors.New("Relay ingress temporarily constrained")
+
+type relayPressureSample struct {
+	cpuUsedPercent    uint8
+	memoryUsedPercent uint8
+	diskFreeBytes     uint64
+}
+
+// Only the qualified launch owner supplies this policy and its local source.
+// The low watermarks must all hold before new work is readmitted.
+type relayPressurePolicy struct {
+	cpuHigh, cpuLow       uint8
+	memoryHigh, memoryLow uint8
+	diskLow, diskHigh     uint64
+	interval              time.Duration
+	sample                func() (relayPressureSample, error)
+}
+
+func (policy relayPressurePolicy) valid() bool {
+	return policy.interval >= time.Second && policy.interval <= 30*time.Second &&
+		policy.cpuHigh <= 100 && policy.cpuLow < policy.cpuHigh &&
+		policy.memoryHigh <= 100 && policy.memoryLow < policy.memoryHigh &&
+		policy.diskLow > 0 && policy.diskLow < policy.diskHigh
+}
+
+type relayPressureState struct {
+	lastAllowed  atomic.Pointer[time.Time]
+	lastObserved time.Time // accessed only by the sampler
+	lowSamples   int       // accessed only by the sampler
+	maxSampleAge time.Duration
+}
+
+func (state *relayPressureState) constrained(now time.Time) bool {
+	if state == nil {
+		return false
+	}
+	last := state.lastAllowed.Load()
+	return last == nil || now.Before(*last) || now.Sub(*last) > state.maxSampleAge
+}
+
+func (state *relayPressureState) observe(now time.Time, policy relayPressurePolicy, sample relayPressureSample, err error) {
+	if !state.lastObserved.IsZero() && (now.Before(state.lastObserved) || now.Sub(state.lastObserved) > state.maxSampleAge) {
+		state.lastAllowed.Store(nil)
+		state.lowSamples = 0
+	}
+	state.lastObserved = now
+	if err != nil || sample.cpuUsedPercent > 100 || sample.memoryUsedPercent > 100 ||
+		sample.cpuUsedPercent >= policy.cpuHigh || sample.memoryUsedPercent >= policy.memoryHigh ||
+		sample.diskFreeBytes <= policy.diskLow {
+		state.lastAllowed.Store(nil)
+		state.lowSamples = 0
+		return
+	}
+	if state.constrained(now) {
+		if sample.cpuUsedPercent > policy.cpuLow || sample.memoryUsedPercent > policy.memoryLow ||
+			sample.diskFreeBytes < policy.diskHigh {
+			state.lowSamples = 0
+			return
+		}
+		state.lowSamples++
+		if state.lowSamples < 3 {
+			return
+		}
+	}
+	state.lowSamples = 0
+	state.lastAllowed.Store(&now)
+}
+
+type relayPressureCounters struct {
+	cpuTotal, cpuIdle       uint64
+	memoryTotal, memoryFree uint64
+	diskFree                uint64
+}
+
+type relayAttachmentPressureSource interface {
+	attachmentPressureProbe() (func() (uint64, error), error)
+}
+
+func newRelayLocalPressureSampler(paths []string, attachmentFree func() (uint64, error)) (func() (relayPressureSample, error), error) {
+	if len(paths) == 0 || len(paths) > 4 {
+		return nil, errRelayHostObservationDenied
+	}
+	paths = slices.Clone(paths)
+	for _, path := range paths {
+		if !filepath.IsAbs(path) {
+			return nil, errRelayHostObservationDenied
+		}
+	}
+	var prior relayPressureCounters
+	return func() (relayPressureSample, error) {
+		current, err := readRelayPressureCounters(paths)
+		if err != nil {
+			prior = relayPressureCounters{}
+			return relayPressureSample{}, err
+		}
+		if attachmentFree != nil {
+			free, err := attachmentFree()
+			if err != nil {
+				prior = relayPressureCounters{}
+				return relayPressureSample{}, err
+			}
+			current.diskFree = min(current.diskFree, free)
+		}
+		previous := prior
+		prior = current
+		if previous.cpuTotal == 0 || current.cpuTotal <= previous.cpuTotal || current.cpuIdle < previous.cpuIdle ||
+			current.memoryTotal == 0 || current.memoryFree > current.memoryTotal {
+			return relayPressureSample{}, errRelayResourcePressure
+		}
+		total, idle := current.cpuTotal-previous.cpuTotal, current.cpuIdle-previous.cpuIdle
+		if idle > total {
+			return relayPressureSample{}, errRelayResourcePressure
+		}
+		percent := func(used, available uint64) uint8 {
+			return uint8(math.Ceil(100 * (float64(used) / float64(available))))
+		}
+		return relayPressureSample{
+			cpuUsedPercent:    percent(total-idle, total),
+			memoryUsedPercent: percent(current.memoryTotal-current.memoryFree, current.memoryTotal),
+			diskFreeBytes:     current.diskFree,
+		}, nil
+	}, nil
+}
+
+func startRelayPressureMonitor(ctx context.Context, policy *relayPressurePolicy) (*relayPressureState, func()) {
+	if policy == nil {
+		return nil, func() {}
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	state := &relayPressureState{maxSampleAge: 3 * policy.interval}
+	go func() {
+		ticker := time.NewTicker(policy.interval)
+		defer ticker.Stop()
+		for ctx.Err() == nil {
+			started := time.Now()
+			sample, err := policy.sample()
+			if ctx.Err() != nil {
+				return
+			}
+			if time.Since(started) > policy.interval {
+				err = errRelayResourcePressure
+			}
+			state.observe(started, *policy, sample, err)
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+			}
+		}
+	}()
+	// A stalled OS sample has no write access and cannot block Relay shutdown.
+	return state, cancel
+}
