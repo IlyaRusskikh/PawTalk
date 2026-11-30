@@ -545,7 +545,7 @@ function projectConversations(page) {
 }
 
 function createFriendsHistoryService({ readIdentity, openStore, initializeStore, mayRead, now = Date.now, onBadgeChanged, onTimelineChanged,
-  readRelayDiagnostics, readRelaySelectionMissing,
+  readRelayDiagnostics, readRelaySelectionMissing, readOwnProfileDetails,
   messaging, attachmentFiles }) {
   const interactiveHistoryLimits = messaging?.interactiveHistoryLimits === undefined ? undefined
     : Object.freeze(validateFriendsInteractiveJournalLimits(messaging.interactiveHistoryLimits));
@@ -879,6 +879,12 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
             retry: events.retry.bind(events),
             ...(events.receipts === true && { receipts: true }),
           }) : undefined;
+          const metadata = peer.profile;
+          const profile = metadata && typeof metadata.stage === 'function' && typeof metadata.retry === 'function' &&
+            typeof metadata.isEstablishedPacket === 'function' ? Object.freeze({
+              stage: metadata.stage.bind(metadata), retry: metadata.retry.bind(metadata),
+              isEstablishedPacket: metadata.isEstablishedPacket.bind(metadata),
+            }) : undefined;
           const recoveryAuthorization = file?.recoveryOriginAuthorization;
           const fileRecovery = attachment && profilePattern.test(recoveryAuthorization ?? '') && attachmentWorkerEnabled() ? {
             async apply(request, verifyPacket) {
@@ -901,6 +907,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
             ...(typeof peer.release === 'function' && { release: peer.release.bind(peer) }),
             ...(attachment && { attachment }),
             ...(interactive && { interactive }),
+            ...(profile && { profile }),
             ...(fileRecovery && { fileRecovery }),
             withCurrent: work => withPeer(() => lookup.transaction(async () => {
               await checkPeer();
@@ -2568,6 +2575,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       if (hidden) reply.hidden = true;
       if (draft !== null) reply.draft = draft;
       if (snapshot) reply.unreadFrom = snapshot.unreadFrom;
+      if (!seek && messaging?.profileExchange && typeof readOwnProfileDetails === 'function') reply.profileExchange = true;
       if (!seek && typeof messaging?.stage === 'function' && typeof readRelaySelectionMissing === 'function') {
         try {
           if (await readRelaySelectionMissing(tx, { profileId, peerId, requireCurrent: () => allowed(epoch) }) === true) {
@@ -3227,6 +3235,47 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     }
   }
 
+  async function peerProfileAction({ peerId }, documentCurrent, action = 'read') {
+    const exchange = messaging?.profileExchange;
+    const slot = sendSlot;
+    const lease = current;
+    const epoch = revision;
+    if (!exchange || !slot || !lease || slot.profileId !== lease.profileId || slot.peerId !== peerId ||
+        (action === 'share' && typeof readOwnProfileDetails !== 'function')) return { status: 'unavailable' };
+    const live = () => current === lease && sendSlot === slot && allowed(epoch) && documentCurrent();
+    if (!live()) return { status: 'locked' };
+    try {
+      return await runOutsideWriter(() => runRequestJob(lease, epoch, async ({ store, profileId, requireCurrent, signal }) => {
+        const usable = () => requireCurrent() && live();
+        if (!usable()) return { status: 'locked' };
+        const input = { storage: store, profileId, peerId, pairRevision: slot.pairRevision,
+          friendSinceMs: slot.friendSinceMs, signal, requireCurrent: usable };
+        if (action === 'read') {
+          const details = await exchange.read(input);
+          return !usable() ? { status: 'locked' } : details ? { status: 'ready', details } : { status: 'unavailable' };
+        }
+        const prior = await exchange.readProgress(input);
+        if (!usable()) return { status: 'locked' };
+        if (prior?.status !== 'ready') return { status: 'unavailable' };
+        if (action === 'progress') return { status: prior.delivery === 'relay-accepted' ? 'submitted'
+          : prior.delivery === 'queued' ? 'queued' : 'unavailable' };
+        const details = await readOwnProfileDetails(profileId);
+        if (!usable()) return { status: 'locked' };
+        if (!details) return { status: 'unavailable' };
+        const { nickname, bio, customStatus, avatar } = details;
+        const staged = await exchange.stage({ ...input, operationId: randomBytes(16).toString('hex'),
+          expectedRevision: prior.revision, details: { nickname, bio, customStatus, avatar } });
+        if (staged?.status === 'staged' || staged?.status === 'already-staged') {
+          lease.acceptedConsent?.wake();
+          return usable() ? { status: staged.delivery === 'relay-accepted' ? 'submitted' : 'queued' } : { status: 'locked' };
+        }
+        return { status: usable() ? 'unavailable' : 'locked' };
+      }, action === 'share'));
+    } catch {
+      return { status: live() ? 'unavailable' : 'locked' };
+    }
+  }
+
   async function alternateInvitationAction(request, documentCurrent, accept = false) {
     const slot = sendSlot;
     const lease = current;
@@ -3422,6 +3471,9 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       ? read(input, 'send', confirm) : Promise.resolve({ status: 'locked' }),
     relayDiagnostics,
     probeRelaySelection,
+    getPeerProfile: (input, confirm) => peerProfileAction(input, confirm),
+    shareProfile: (input, confirm) => peerProfileAction(input, confirm, 'share'),
+    getProfilePublication: (input, confirm) => peerProfileAction(input, confirm, 'progress'),
     guardReply() {
       const epoch = revision;
       return () => allowed(epoch);
@@ -3498,6 +3550,23 @@ function registerFriendsHistoryIPC({ ipcMain, authorized, history, clipboard, ca
       try { scope = captureAttachmentDocument(event); } catch { return { status: 'locked' }; }
       if (!scope.confirm()) return { status: 'locked' };
       const result = await history[method]({ peerId: input.peerId, token: input.token, ...(sendsText && { text: input.text }) }, scope.confirm);
+      authorized(event);
+      return scope.confirm() ? result : { status: 'locked' };
+    });
+  }
+  for (const [channel, method] of [
+    ['friends-peer-profile-get', 'getPeerProfile'], ['friends-peer-profile-share', 'shareProfile'],
+    ['friends-peer-profile-publication', 'getProfilePublication'],
+  ]) {
+    ipcMain.handle(channel, async (event, ...args) => {
+      authorized(event);
+      const [peerId] = args;
+      if (args.length !== 1 || typeof peerId !== 'string' || !profilePattern.test(peerId) ||
+          !captureAttachmentDocument || typeof history[method] !== 'function') return { status: 'unavailable' };
+      let scope;
+      try { scope = captureAttachmentDocument(event); } catch { return { status: 'locked' }; }
+      if (!scope.confirm()) return { status: 'locked' };
+      const result = await history[method]({ peerId }, scope.confirm);
       authorized(event);
       return scope.confirm() ? result : { status: 'locked' };
     });

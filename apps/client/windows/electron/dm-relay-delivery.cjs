@@ -320,7 +320,8 @@ async function readRelayInboxPage(inbox, profileId, deviceId, cursor, selected, 
         receiver: createDMReadReceiptReceiver({ requireCurrent() { verifyPacket(); return true; } }),
       } : undefined;
       const result = await acceptDiscoveredDMEnvelope({ address: target, ciphertext, storage, attachment, requireExistingAttachment: exact,
-        interactive: peer.interactive, recovery, readReceipt, signal, requireCurrent: verifyPacket,
+        interactive: peer.interactive, recovery, readReceipt, profile: exact ? undefined : peer.profile,
+        signal, requireCurrent: verifyPacket,
         ...(peer.readReceiptFriendSinceMs > 0 && peer.readReceiptFriendSinceMs < reference.expiresAtMs && {
           readReceiptContext: { friendSinceMs: peer.readReceiptFriendSinceMs, expiresAtMs: reference.expiresAtMs },
         }) });

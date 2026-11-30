@@ -53,6 +53,11 @@ function readStoredDetails(value, profileId) {
   return readDetails(record.details);
 }
 
+async function loadFriendsProfileDetails(credentials, profileId) {
+  if (typeof profileId !== 'string' || !profilePattern.test(profileId)) return undefined;
+  return readStoredDetails(await credentials.load('pawtalk:friends:profile-details:v1:' + profileId, { required: true }), profileId);
+}
+
 function registerFriendsProfileDetailsIPC({ ipcMain, authorized, captureDocument, captureForeground, identity, credentials }) {
   let pendingWrite;
   function handle(channel, save) {
@@ -79,7 +84,7 @@ function registerFriendsProfileDetailsIPC({ ipcMain, authorized, captureDocument
           if (!current()) return locked;
           if (local?.profileId !== profileId) return unavailable;
           const key = 'pawtalk:friends:profile-details:v1:' + profileId;
-          const stored = readStoredDetails(await credentials.load(key, { required: true }), profileId);
+          const stored = await loadFriendsProfileDetails(credentials, profileId);
           if (!current()) return locked;
           if (!stored) return unavailable;
           if (!save) return { status: 'ready', details: stored };
@@ -104,4 +109,4 @@ function registerFriendsProfileDetailsIPC({ ipcMain, authorized, captureDocument
   handle('friends-profile-details-set', true);
 }
 
-module.exports = { registerFriendsProfileDetailsIPC };
+module.exports = { registerFriendsProfileDetailsIPC, loadFriendsProfileDetails };

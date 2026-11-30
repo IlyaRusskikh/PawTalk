@@ -55,7 +55,7 @@ type FriendsProfileAccess = {
 
 export function getFriendsProfileAccess(): FriendsProfileAccess | null {
   const { getFriendsIdentity, createFriendsIdentity, copyChatText, copyFriendsProfileId, copyFriendsContactCard, inspectFriendsContactCard,
-    getFriendsProfileDetails, setFriendsProfileDetails,
+    getFriendsProfileDetails, setFriendsProfileDetails, getFriendsPeerProfile, shareFriendsProfile, getFriendsProfilePublication,
     friendsFirstDeviceSetupPreview, friendsFirstDeviceSetupApply,
     showFriendsContactCard, copyShownFriendsContactCard,
     listFriendsOwnInviteRoutes, listFriendsOwnInvites, issueFriendsOwnInvite, revokeFriendsOwnInvite,
@@ -118,6 +118,8 @@ export function getFriendsProfileAccess(): FriendsProfileAccess | null {
           alternateSend: listFriendsAlternateSendTarget && sendFriendsAlternateText
             ? { list: listFriendsAlternateSendTarget, send: sendFriendsAlternateText } : undefined,
           readRelayDiagnostics: readFriendsRelayDiagnostics,
+          peerProfile: getFriendsPeerProfile && shareFriendsProfile
+            ? { get: getFriendsPeerProfile, share: shareFriendsProfile, getPublication: getFriendsProfilePublication } : undefined,
           readUpdates: readFriendsConversationUpdates, onActivity: onFriendsDirectoryChanged,
           search: searchFriendsHistory, removeMessage: removeFriendsHistoryMessage, clearHistory: clearFriendsHistory,
           copyText: copyFriendsMessageText, saveAttachment: saveFriendsAttachment, queueAttachment: queueFriendsAttachment,

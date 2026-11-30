@@ -14,6 +14,10 @@ interface FriendsLocalProfileDetails {
 }
 type FriendsProfileDetailsResult = { status: 'ready'; details: FriendsLocalProfileDetails }
   | { status: 'locked' | 'invalid' | 'unavailable' };
+type FriendsPeerProfileDetails = Pick<FriendsLocalProfileDetails, 'nickname' | 'avatar' | 'bio' | 'customStatus'>;
+type FriendsPeerProfileResult = { status: 'ready'; details: FriendsPeerProfileDetails }
+  | { status: 'locked' | 'unavailable' };
+type FriendsPeerProfileShareResult = { status: 'queued' | 'submitted' | 'locked' | 'unavailable' };
 type FriendsFirstDeviceSetupStatus = 'ready' | 'roster-expired' | 'recovery-required' | 'policy-required' | 'locked' | 'unavailable';
 type FriendsFirstDeviceSetupPreview = { status: 'setup-required'; token: string } | { status: FriendsFirstDeviceSetupStatus };
 type FriendsFirstDeviceSetupResult = { status: FriendsFirstDeviceSetupStatus | 'cancelled' };
@@ -126,6 +130,7 @@ type FriendsOpenConversationPage = (Extract<FriendsHistoryPage, { status: 'ready
   canReply?: true;
   canInteract?: true;
   canCreateInteractive?: true;
+  profileExchange?: true;
   deliveryToken?: string;
   updateCursor?: string;
 })
@@ -197,6 +202,9 @@ interface Window {
     getFriendsIdentity?(): Promise<PublicFriendsIdentity | null>;
     copyFriendsProfileId?(profileId: string): Promise<void>;
     getFriendsProfileDetails?(profileId: string): Promise<FriendsProfileDetailsResult>;
+    getFriendsPeerProfile?(peerId: string): Promise<FriendsPeerProfileResult>;
+    shareFriendsProfile?(peerId: string): Promise<FriendsPeerProfileShareResult>;
+    getFriendsProfilePublication?(peerId: string): Promise<FriendsPeerProfileShareResult>;
     setFriendsProfileDetails?(profileId: string, details: FriendsLocalProfileDetails): Promise<FriendsProfileDetailsResult>;
     copyFriendsMessageText?(text: string): Promise<void>;
     saveFriendsAttachment?(input: { peerId: string; messageId: string }): Promise<FriendsAttachmentSaveResult>;

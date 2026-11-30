@@ -13,6 +13,7 @@ import { FriendsHistorySearch, FriendsRailSearchButton, type FriendsHistorySearc
 import { FriendsInteractiveCard, type FriendsInteractiveAction, type FriendsInteractiveCreation } from './FriendsInteractiveCard';
 import { FriendsDeliveryButton, FriendsDeliveryDialog, FriendsRelayDiagnosticsDialog } from './FriendsMessageDelivery';
 import { FriendsNotificationDialog, type FriendsNotificationsAccess } from './FriendsNotificationDialog';
+import { FriendsPeerProfileDialog, type FriendsPeerProfileAccess } from './FriendsPeerProfileDialog';
 import { FriendsRelationshipDialog, type FriendsRelationshipAccess, type RelationshipAction } from './FriendsRelationshipDialog';
 import { t } from './i18n';
 import { MessageText } from './MessageText';
@@ -55,6 +56,7 @@ export type FriendsHistoryAccess = {
   setBookmark?: NonNullable<NonNullable<Window['desktop']>['setFriendsMessageBookmark']>;
   listBookmarks?: NonNullable<NonNullable<Window['desktop']>['listFriendsMessageBookmarks']>;
   notifications?: FriendsNotificationsAccess;
+  peerProfile?: FriendsPeerProfileAccess;
   relationship?: FriendsRelationshipAccess;
   initialize?(): Promise<FriendsStorageInitialization>;
   onClear(callback: () => void): () => void;
@@ -76,6 +78,7 @@ type HistoryView = Page & {
   canReply?: true;
   canInteract?: true;
   canCreateInteractive?: true;
+  profileExchange?: true;
   acceptanceQueued?: true;
   deliveryToken?: string;
   updateCursor?: string;
@@ -190,6 +193,7 @@ function updatedHistory(previous: HistoryView, page: Extract<FriendsHistoryPage,
     canReply: firstPage ? confirmed?.canReply : previous.canReply,
     canInteract: firstPage ? confirmed?.canInteract : previous.canInteract,
     canCreateInteractive: firstPage ? confirmed?.canCreateInteractive : previous.canCreateInteractive,
+    profileExchange: firstPage ? confirmed?.profileExchange : previous.profileExchange,
     deliveryToken: firstPage ? confirmed?.deliveryToken : previous.deliveryToken,
     updateCursor: firstPage ? confirmed?.updateCursor : previous.updateCursor,
     awaitingTimeline: firstPage ? undefined : previous.awaitingTimeline,
@@ -210,11 +214,12 @@ type RelayDiagnosticsScope = {
   trigger: HTMLButtonElement;
   reading: boolean;
 };
+type PeerProfileScope = { peerId: string; epoch: number; trigger: HTMLButtonElement };
 
 export function FriendsConversations({ list, read, open, resume, markRead, setAlias, setFavorite, setHidden, saveDraft, send, alternateDevices, alternateInvitations, alternateSend, readDelivery,
   readUpdates, readRelayDiagnostics, onActivity, search, actOnInteractiveMessage, createInteractiveMessage,
   removeMessage, clearHistory, copyText, saveAttachment, previewAttachment, downloadAttachment, queueAttachment, retryAttachment, setBookmark, listBookmarks,
-  notifications, relationship, initialize, onClear, contacts,
+  notifications, peerProfile, relationship, initialize, onClear, contacts,
   runConversationOperation, railSearchHost, acceptedPeer, openRelayNodes }: FriendsHistoryAccess & {
   contacts?: FriendsDirectoryAccess;
   railSearchHost?: HTMLElement | null;
@@ -261,6 +266,9 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
   const [relayDiagnostics, setRelayDiagnostics] = useState<{ scope: RelayDiagnosticsScope; result?: FriendsRelayDiagnosticsResult }>();
   const relayDiagnosticsScope = useRef<RelayDiagnosticsScope | undefined>(undefined);
   const restoreDiagnosticsFocus = useRef<HTMLButtonElement | null>(null);
+  const [peerProfileDialog, setPeerProfileDialog] = useState<PeerProfileScope>();
+  const peerProfileScope = useRef<PeerProfileScope | undefined>(undefined);
+  const restorePeerProfileFocus = useRef<HTMLButtonElement | null>(null);
   const [relationshipAction, setRelationshipAction] = useState<RelationshipAction | null>(null);
   const [bookmarkError, setBookmarkError] = useState(false);
   const [searching, setSearching] = useState(false);
@@ -443,6 +451,9 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
       relayDiagnosticsScope.current = undefined;
       restoreDiagnosticsFocus.current = null;
       setRelayDiagnostics(undefined);
+      peerProfileScope.current = undefined;
+      restorePeerProfileFocus.current = null;
+      setPeerProfileDialog(undefined);
       setDeliveryId(null);
       setRelationshipAction(null);
       setBookmarkError(false);
@@ -469,7 +480,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
               ...(peerId && { acceptanceQueued: true }),
               draftToken: page.draftToken, draft: page.draftToken ? page.draft : undefined,
               sendToken: page.sendToken, deliveryRouteMissing: page.deliveryRouteMissing, attachmentToken: page.attachmentToken,
-              canReply: page.canReply, deliveryToken: page.deliveryToken,
+              canReply: page.canReply, deliveryToken: page.deliveryToken, profileExchange: page.profileExchange,
               updateCursor: page.updateCursor, outgoingHistory: page.outgoingHistory,
               unreadFrom: page.unreadFrom, readToken: page.readToken,
               items: page.items, cursor: page.nextCursor, status: 'ready' });
@@ -683,6 +694,9 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
     relayDiagnosticsScope.current = undefined;
     restoreDiagnosticsFocus.current = null;
     setRelayDiagnostics(undefined);
+    peerProfileScope.current = undefined;
+    restorePeerProfileFocus.current = null;
+    setPeerProfileDialog(undefined);
     deliveryTrigger.current = null;
     setDeliveryId(null);
     setRelationshipAction(null);
@@ -1612,6 +1626,45 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
     }
   }, [relayDiagnostics, showRelayDiagnostics]);
 
+  const peerProfileCurrent = useCallback((scope: PeerProfileScope, current: View | null) => {
+    return peerProfileScope.current === scope && scope.epoch === request.current &&
+      current?.kind === 'conversation' && current.status === 'ready' && current.peerId === scope.peerId &&
+      current.profileExchange === true;
+  }, []);
+
+  const isPeerProfileCurrent = useCallback(() => !!(peerProfileDialog && mounted.current &&
+    peerProfileCurrent(peerProfileDialog, liveView.current) && !document.hidden && document.hasFocus()),
+  [peerProfileDialog, peerProfileCurrent]);
+
+  function openPeerProfile(trigger: HTMLButtonElement) {
+    if (!peerProfile || peerProfileScope.current || view?.kind !== 'conversation' ||
+        view.status !== 'ready' || view.profileExchange !== true ||
+        pending.current || writeInFlight.current || searchInFlight.current ||
+        document.hidden || !document.hasFocus()) return;
+    const scope = { peerId: view.peerId, epoch: request.current, trigger };
+    peerProfileScope.current = scope;
+    setPeerProfileDialog(scope);
+  }
+
+  function dismissPeerProfile(scope: PeerProfileScope) {
+    if (!peerProfileCurrent(scope, liveView.current)) return;
+    if (!document.hidden && document.hasFocus()) restorePeerProfileFocus.current = scope.trigger;
+    peerProfileScope.current = undefined;
+    setPeerProfileDialog(undefined);
+  }
+
+  const showPeerProfile = !!(peerProfile && peerProfileDialog && peerProfileCurrent(peerProfileDialog, view));
+  useEffect(() => {
+    if (peerProfileDialog && !showPeerProfile) {
+      peerProfileScope.current = undefined;
+      setPeerProfileDialog(undefined);
+    }
+    if (!peerProfileDialog && restorePeerProfileFocus.current) {
+      restorePeerProfileFocus.current.focus();
+      restorePeerProfileFocus.current = null;
+    }
+  }, [peerProfileDialog, showPeerProfile]);
+
   function openRelationship(action: RelationshipAction, trigger: HTMLButtonElement) {
     if (pending.current || writeInFlight.current || searchInFlight.current || document.hidden || !document.hasFocus()) return;
     relationshipTrigger.current = trigger;
@@ -1770,6 +1823,10 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
           {view.kind === 'history' && <Button type="button" aria-disabled={view.status === 'loading' || undefined}
             onClick={showList}>{t('Назад к диалогам')}</Button>}
           <Button type="button" onClick={close}>{t(view.kind === 'conversation' && contacts ? 'Друзья' : 'Закрыть')}</Button>
+          {view.kind === 'conversation' && view.status === 'ready' && view.profileExchange === true && peerProfile &&
+            <Button type="button" className="friends-peer-profile-open" aria-haspopup="dialog"
+              aria-disabled={writingConversation || searching || undefined}
+              onClick={event => openPeerProfile(event.currentTarget)}>{t('Профиль друга')}</Button>}
           {view.kind !== 'list' && view.status === 'ready' && search &&
             <Button type="button" aria-haspopup="dialog" aria-disabled={writingConversation || searching || undefined}
               onClick={event => openSearch(event.currentTarget, view.peerId)}>{t('Поиск в диалоге')}</Button>}
@@ -2089,6 +2146,10 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
       {showRelayDiagnostics && relayDiagnostics && <FriendsRelayDiagnosticsDialog result={relayDiagnostics.result}
         onClose={() => dismissRelayDiagnostics(relayDiagnostics.scope)}
         onRefresh={() => void refreshRelayDiagnostics(relayDiagnostics.scope)}/>}
+      {showPeerProfile && peerProfile && peerProfileDialog && <FriendsPeerProfileDialog
+        peerId={peerProfileDialog.peerId} {...peerProfile}
+        isCurrent={isPeerProfileCurrent}
+        onLocked={close} onClose={() => dismissPeerProfile(peerProfileDialog)}/>}
       {showAlternatePicker && <FriendsAlternateDevicesDialog key={alternatePicker.mode}
         peerId={alternatePicker.peerId} sendToken={alternatePicker.sendToken} {...alternateAccess}
         isCurrent={isAlternatePickerCurrent} onLocked={close}

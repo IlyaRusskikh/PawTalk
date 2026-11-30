@@ -45,7 +45,8 @@ const { validateFriendsInteractiveJournalLimits } = require('./friends-interacti
 const { saveReceivedFriendsFile, previewReceivedFriendsFile, thumbnailReceivedFriendsFile } = require('./friends-received-file-store.cjs');
 const { queueFriendsFileIntent } = require('./dm-outgoing-file-intent.cjs');
 const { createFriendsSystemAccess, registerFriendsSystemAccessIPC } = require('./friends-system-access.cjs');
-const { registerFriendsProfileDetailsIPC } = require('./friends-profile-details.cjs');
+const { registerFriendsProfileDetailsIPC, loadFriendsProfileDetails } = require('./friends-profile-details.cjs');
+const { dmProfilePayloadCeiling } = require('./dm-profile-envelope.cjs');
 const { DMStorageKeyProvider } = require('./dm-storage-keys.cjs');
 const { openDMTransactionalState } = require('./dm-transactional-state.cjs');
 const { Updater } = require('./updater.cjs');
@@ -131,6 +132,7 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
   const nativeSignal = firstContact?.nativeSignal;
   const nativeAttachments = messaging?.fileOutbox ? undefined : nativeSignal?.attachments;
   const nativeInteractive = nativeSignal?.interactive;
+  const profileExchange = nativeSignal?.profileExchange;
   const attachmentDirectory = profileId => path.join(messengerRoot, profileId, 'media');
   const nativeContext = { ...nativeSignal, identity, devices: relayDevice, rosters: rosterReader };
   const consent = nativeSignal && createFriendsNativeConsentProvider({ credentials, friendsIdentity: identity, trackRevocations: true });
@@ -143,6 +145,7 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
     enableReadReceipts: true,
     ...(nativeAttachments && { attachments: { ...nativeAttachments, directory: attachmentDirectory, deferOriginals: true } }),
     ...(nativeInteractive && { interactive: nativeInteractive }),
+    ...(profileExchange && { profileExchange }),
   });
   const openAlternateConsentReceiver = () =>
     createFriendsAlternateConsentReceiver({ api: nativeSignal.api, identity, devices: relayDevice, rosters: rosterReader, consent });
@@ -221,6 +224,7 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
     onBadgeChanged: badges.refresh,
     onTimelineChanged: publishFriendsActivity,
     messaging: protectedMessaging,
+    readOwnProfileDetails: profileId => loadFriendsProfileDetails(credentials, profileId),
     readRelayDiagnostics: createFriendsRelayDiagnostics({ devices: relayDevice, consent: consent ?? protectedMessaging?.acceptedConsent }),
     readRelaySelectionMissing: (tx, scope) => isFriendsRelaySelectionMissing(tx, { ...scope, devices: relayDevice }),
     attachmentFiles: {
@@ -683,6 +687,7 @@ module.exports = Object.freeze({
     const requireCompleteTextRoster = nativeSignal?.requireCompleteTextRoster;
     const attachments = nativeSignal?.attachments;
     const interactive = nativeSignal?.interactive;
+    const profileExchange = nativeSignal?.profileExchange;
     let nativeInteractive;
     if (interactive !== undefined) {
       const { ttl, pageLimit, limits, supportsPeer } = interactive ?? {};
@@ -697,6 +702,18 @@ module.exports = Object.freeze({
         maxPayloadBytes, maxEnvelopeRecords, maxAdmissionBytes, maxPendingEnvelopes,
         journal: Object.freeze(validateFriendsInteractiveJournalLimits(journal)),
       }) });
+    }
+    let nativeProfileExchange;
+    if (profileExchange !== undefined) {
+      const { supportsPeer, ttlMs, pageLimit, maxPendingEnvelopes, maxPayloadBytes } = profileExchange ?? {};
+      if (requireCompleteTextRoster !== true || inbox !== undefined || typeof supportsPeer !== 'function' ||
+          ![ttlMs, pageLimit, maxPendingEnvelopes, maxPayloadBytes].every(value => Number.isSafeInteger(value) && value > 0) ||
+          ttlMs > 30 * 24 * 60 * 60 * 1000 || pageLimit > maxPendingEnvelopes || maxPendingEnvelopes > 256 ||
+          maxPayloadBytes > dmProfilePayloadCeiling) {
+        throw new Error('Development Friends profile exchange cannot be configured');
+      }
+      nativeProfileExchange = Object.freeze({ supportsPeer: supportsPeer.bind(profileExchange),
+        ttlMs, pageLimit, maxPendingEnvelopes, maxPayloadBytes });
     }
     const openFirstContactWorker = firstContactRequests?.openWorker;
     const openFirstContactReceiver = firstContactRequests?.openReceiver;
@@ -777,6 +794,7 @@ module.exports = Object.freeze({
           verifyPending: nativeSignal.verifyPending?.bind(nativeSignal),
           authorizePending: nativeSignal.authorizePending?.bind(nativeSignal),
           interactive: nativeInteractive,
+          profileExchange: nativeProfileExchange,
           attachments: attachments && Object.freeze({ fileTTL: attachments.fileTTL,
             supportsPeer: attachments.supportsPeer.bind(attachments), acceptRecoveryRequests: attachments.acceptRecoveryRequests === true,
             ...(attachments.supportsRecoveryPeer && { supportsRecoveryPeer: attachments.supportsRecoveryPeer.bind(attachments) }) }),

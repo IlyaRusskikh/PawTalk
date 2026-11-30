@@ -40,6 +40,9 @@ const alternateAcceptChannel = 'friends-alternate-accept';
 const alternateSendTargetChannel = 'friends-alternate-send-target';
 const alternateSendChannel = 'friends-alternate-send';
 const relayDiagnosticsChannel = 'friends-relay-diagnostics';
+const peerProfileGetChannel = 'friends-peer-profile-get';
+const profileShareChannel = 'friends-peer-profile-share';
+const profilePublicationChannel = 'friends-peer-profile-publication';
 const relaySelectionProbeChannel = 'friends-relay-selection-probe';
 const copyTextChannel = 'friends-message-text-copy';
 const saveAttachmentChannel = 'friends-attachment-save';
@@ -98,6 +101,9 @@ function fixture(read = async () => page, mayReply = () => true,
       listAlternateSendTarget: attachment.alternateSendTarget,
       sendAlternateText: attachment.alternateSend,
       relayDiagnostics: attachment.relayDiagnostics,
+      getPeerProfile: attachment.getPeerProfile,
+      shareProfile: attachment.shareProfile,
+      getProfilePublication: attachment.getProfilePublication,
       probeRelaySelection: attachment.probeRelaySelection,
       saveAttachment: attachment.save,
       requestAttachmentDownload: attachment.requestDownload,
@@ -230,7 +236,8 @@ function fixture(read = async () => page, mayReply = () => true,
     contactsChannel, aliasChannel, favoriteChannel, hiddenChannel,
     requestsChannel, resolveRequestChannel, blockedChannel, relationshipGetChannel, relationshipChangeChannel,
     initializeChannel, alternateDevicesChannel, alternateRequestChannel, alternateInvitationsChannel, alternateAcceptChannel,
-    alternateSendTargetChannel, alternateSendChannel, relayDiagnosticsChannel, relaySelectionProbeChannel, copyTextChannel, saveAttachmentChannel, requestDownloadChannel,
+    alternateSendTargetChannel, alternateSendChannel, relayDiagnosticsChannel, peerProfileGetChannel, profileShareChannel, profilePublicationChannel,
+    relaySelectionProbeChannel, copyTextChannel, saveAttachmentChannel, requestDownloadChannel,
     queueAttachmentChannel, retryAttachmentChannel, previewAttachmentChannel]);
   const handler = handlers.get(channel);
   return {
@@ -245,6 +252,9 @@ function fixture(read = async () => page, mayReply = () => true,
     alternateSendTarget: (...args) => handlers.get(alternateSendTargetChannel)(event, ...args),
     alternateSend: (...args) => handlers.get(alternateSendChannel)(event, ...args),
     relayDiagnostics: (...args) => handlers.get(relayDiagnosticsChannel)(event, ...args),
+    getPeerProfile: (...args) => handlers.get(peerProfileGetChannel)(event, ...args),
+    shareProfile: (...args) => handlers.get(profileShareChannel)(event, ...args),
+    profilePublication: (...args) => handlers.get(profilePublicationChannel)(event, ...args),
     probeRelaySelection: (...args) => handlers.get(relaySelectionProbeChannel)(event, ...args),
     copyText: (...args) => handlers.get(copyTextChannel)(event, ...args),
     saveAttachment: (...args) => handlers.get(saveAttachmentChannel)(event, ...args),
@@ -943,4 +953,26 @@ test('Relay selection probe IPC validates the exact public route and withholds r
   assert.equal(probeRelaySelection.mock.callCount(), 0);
   assert.deepEqual(await api.probeRelaySelection(payload), { status: 'locked' });
   assert.equal(probeRelaySelection.mock.callCount(), 1);
+});
+
+test('peer profile IPC accepts one peer ID and discards a reply after the document loses access', async () => {
+  let active = true;
+  const received = [];
+  const f = fixture(undefined, undefined, undefined, {
+    capture: () => ({ confirm: () => active }),
+    async getPeerProfile(input) {
+      received.push(['get', input]);
+      return { status: 'ready', details: { nickname: 'Peer' } };
+    },
+    async shareProfile(input) {
+      received.push(['share', input]);
+      active = false;
+      return { status: 'queued' };
+    },
+  });
+  assert.deepEqual(await f.getPeerProfile(request.peerId, 'extra'), { status: 'unavailable' });
+  assert.deepEqual(await f.shareProfile({ peerId: request.peerId }), { status: 'unavailable' });
+  assert.deepEqual(await f.getPeerProfile(request.peerId), { status: 'ready', details: { nickname: 'Peer' } });
+  assert.deepEqual(await f.shareProfile(request.peerId), { status: 'locked' });
+  assert.deepEqual(received, [['get', { peerId: request.peerId }], ['share', { peerId: request.peerId }]]);
 });

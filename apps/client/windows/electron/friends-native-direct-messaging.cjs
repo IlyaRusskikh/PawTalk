@@ -7,6 +7,9 @@ const { createNativeFriendsDirectInbox } = require('./friends-native-direct-inbo
 const { createNativeFriendsDirectOutbox } = require('./friends-native-direct-outbox.cjs');
 const { createNativeFriendsDirectFiles } = require('./friends-native-direct-files.cjs');
 const { createNativeFriendsInteractiveOutbox } = require('./friends-native-interactive-outbox.cjs');
+const { createNativeFriendsProfileOutbox } = require('./friends-native-profile-outbox.cjs');
+const { createDMProfileReceiver } = require('./dm-profile-receive.cjs');
+const { nativeInteractiveScope } = require('./friends-native-interactive-scope.cjs');
 const { reconcileSiblingConsentIntentsFromTransaction, readPendingSiblingConsentIntentsFromTransaction } = require('./friends-accepted-consent.cjs');
 const { matchesSiblingConsent, readSiblingJobs } = require('./friends-sibling-consent-intent-store.cjs');
 const { createFriendsSiblingConsentRequestWorker } = require('./friends-sibling-consent-request.cjs');
@@ -37,7 +40,7 @@ class SiblingIntentAuthorityLost extends Error {}
 
 // A protected observation can stage text without a Relay connection. An
 // online operation independently reauthorizes the exact offer and device pair.
-function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, attachments, interactive,
+function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, attachments, interactive, profileExchange,
   requireCompleteTextRoster = false, enablePendingText = false, enableSiblingBootstrap = false,
   enableSiblingReceiptRecovery = false, enableReadReceipts = false, clock = Date.now }) {
   const entries = new Map();
@@ -45,6 +48,8 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
   const subscribers = new Set();
   const boundSignals = new WeakSet();
   const recovery = new WeakMap();
+  const profileOutbox = profileExchange && createNativeFriendsProfileOutbox({ api, devices, acquireRoute, clock,
+    ...profileExchange, withRecipients: (input, work) => withTextRecipients({ ...input, reconcileMissing: false }, work) });
   const requestSiblingConsent = requireCompleteTextRoster && typeof consent.withTextRoster === 'function'
     ? createFriendsSiblingConsentRequestWorker({ consent, clock, confirmTransport: consent.trackRevocations === true }) : null;
   const withSiblingBundle = enableSiblingBootstrap && requestSiblingConsent && consent.trackRevocations === true
@@ -298,7 +303,8 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
       const requireCurrent = () => open && roster.requireCurrent() && candidates.every(isCurrent);
       if (!requireCurrent()) return null;
       try {
-        return await work(Object.freeze({ localDeviceId: roster.localDeviceId, rosterHead: roster.rosterHead, route: roster.route, targets, requireCurrent,
+        return await work(Object.freeze({ localDeviceId: roster.localDeviceId, rosterHead: roster.rosterHead, route: roster.route,
+          selectionRevision: roster.selectionRevision, targets, requireCurrent,
           async verifyTargets(tx) {
             if (!requireCurrent() || !await roster.verifyPair(tx)) return false;
             for (const [index, entry] of candidates.entries()) {
@@ -559,10 +565,16 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
     const receipts = enableSiblingReceiptRecovery && live()
       ? await refreshSiblingReceipts({ storage, leaseSignal, signal, requireCurrent: live }, state, receiptRoutes) : null;
     const readCheck = enableReadReceipts && live() ? await pumpReadReceiptRoutes({ storage, records: receiptRoutes, state, signal, live }) : undefined;
+    const profilePage = profileOutbox && live()
+      ? await profileOutbox.processPage({ storage, profileId, signal, requireCurrent: live, after: state.profileAfter ?? null })
+        .catch(() => ({ retry: true, nextAfter: null }))
+      : null;
+    if (profilePage) state.profileAfter = profilePage.nextAfter;
     const checkpoints = [refresh.nextRosterCheckAtMs, readCheck].filter(Number.isSafeInteger);
     return { activeSnapshots, nextRosterCheckAtMs: checkpoints.length ? Math.min(...checkpoints) : undefined,
       ...(receipts?.recovered && { receiptsRecovered: receipts.recovered }),
-      retry: refresh.retry || retrySibling || receipts?.retry === true || remaining.some(record => !state.verified.has(record.digest)) };
+      retry: refresh.retry || retrySibling || receipts?.retry === true ||
+        Boolean(profilePage && (profilePage.retry || profilePage.nextAfter)) || remaining.some(record => !state.verified.has(record.digest)) };
   }
 
   async function pumpReadReceiptRoutes({ storage, records, state, signal, live }) {
@@ -616,6 +628,29 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
       ...(requireCompleteTextRoster && { withRecipients: (input, work) => typeof consent.withTextRoster === 'function'
         ? withTextRecipients({ ...input, reconcileMissing: false }, work) : null }) });
   const alternateDevices = typeof consent.authorizeAlternate === 'function' ? createFriendsAlternateDeviceRequests({ api, consent, clock }) : null;
+  async function readPeerProfile(input) {
+    const { storage, profileId, peerId, pairRevision, friendSinceMs, requireCurrent } = input;
+    return withTextRecipients({ ...input, expectedPairRevision: pairRevision, reconcileMissing: false }, roster => storage.transaction(async tx => {
+      if (!requireCurrent() || !await roster.verifyTargets(tx)) return null;
+      let details;
+      for (const target of roster.targets) {
+        const deviceId = roster.localDeviceId;
+        const peerDeviceId = target.peerDeviceId;
+        const scope = nativeInteractiveScope({ routeBinding: target.routeBinding,
+          context: { localProfileId: profileId, localDeviceId: deviceId, peerProfileId: peerId, peerDeviceId, route: roster.route } }, false);
+        if (!scope || profileExchange.supportsPeer(scope.permission) !== true) continue;
+        const current = () => requireCurrent() && roster.requireCurrent() && profileExchange.supportsPeer(scope.permission) === true;
+        const reader = createDMProfileReceiver({ profileId, deviceId, storage, maxPayloadBytes: profileExchange.maxPayloadBytes,
+          requireCurrent: current, authorizePeer: () => ({ friendshipEpoch: friendSinceMs,
+            originAuthorization: scope.originAuthorization, recipientAuthorization: scope.recipientAuthorization }) });
+        const snapshot = await reader.readFromTransaction(tx, { profileId, deviceId, peerId, peerDeviceId });
+        if (!snapshot) continue;
+        if (details && JSON.stringify(details) !== JSON.stringify(snapshot.details)) return null;
+        details = snapshot.details;
+      }
+      return requireCurrent() && roster.requireCurrent() ? details ?? null : null;
+    }));
+  }
   return Object.freeze({ ...(alternateDevices && { alternateDevices: Object.freeze({
     list: alternateDevices.list, request: alternateDevices.request, advance: alternateDevices.advance, listSendTarget: alternateDevices.listSendTarget,
   }) }), acceptedConsent: Object.freeze({ ...consent, onActiveSnapshot, refreshActiveRoutes,
@@ -630,8 +665,9 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
       ...(typeof consent.withTextRoster === 'function' && { withTextRecipients }) }),
     ...(files && { fileOutbox: files.fileOutbox }),
     ...(interactiveOutbox && { interactiveOutbox, interactiveHistoryLimits: interactive.limits.journal }),
+    ...(profileOutbox && { profileExchange: Object.freeze({ ...profileOutbox, read: readPeerProfile }) }),
     inbox: createNativeFriendsDirectInbox({ api, devices, acquireRoute, subscribeRoutes, clock,
-      attachments: files?.incoming, interactive }) });
+      attachments: files?.incoming, interactive, profileExchange }) });
 }
 
 module.exports = { createNativeFriendsDirectMessaging };

@@ -114,7 +114,7 @@ export function FriendsProfileDetails({ profileId, get, set, onClear }: FriendsP
 
   return <section className="friends-profile-details form-fields" aria-labelledby={heading}>
     <h2 id={heading}>{t('Сведения и приватность Paw')}</h2>
-    <p>{t('Эти настройки хранятся в защищённом хранилище на этом устройстве. Другие пользователи их не видят.')}</p>
+    <p>{t('Эти настройки хранятся в защищённом хранилище на этом устройстве. Сохранение само по себе не отправляет сведения друзьям.')}</p>
     <input hidden type="file" ref={picker} accept="image/png,image/jpeg,image/webp" onChange={event => {
       pickAvatar(event.target.files?.[0]);
       event.target.value = '';

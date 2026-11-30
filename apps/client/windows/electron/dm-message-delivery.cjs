@@ -206,7 +206,7 @@ async function acceptDMReceipt({ address, ciphertext, storage }) {
 // Discovery supplies a physical address but no trusted message type. A
 // pair-bound decrypt authenticates that direction once, in the same transaction
 // that records the text or the receipt for the reverse outgoing address.
-async function acceptDiscoveredDMEnvelope({ address, ciphertext, storage, attachment, interactive, recovery, readReceipt, readReceiptContext,
+async function acceptDiscoveredDMEnvelope({ address, ciphertext, storage, attachment, interactive, recovery, readReceipt, readReceiptContext, profile,
   signal, requireExistingAttachment = false,
   requireCurrent = () => signal?.throwIfAborted() }) {
   const target = copyAddress(address);
@@ -222,6 +222,7 @@ async function acceptDiscoveredDMEnvelope({ address, ciphertext, storage, attach
     let interactiveRecord;
     let recoveryRecord;
     let readReceiptRecord;
+    let profileRecord;
     try {
       file = await tx.getIncomingFile?.(target) ?? null;
       interactiveRecord = await tx.getIncomingInteractive?.(target) ?? null;
@@ -229,8 +230,16 @@ async function acceptDiscoveredDMEnvelope({ address, ciphertext, storage, attach
       // address. Its packet may never be reclassified under another lane.
       recoveryRecord = await require('./dm-file-recovery-control.cjs').readDMFileRecoveryRecord(tx, target);
       readReceiptRecord = await require('./dm-read-receipt.cjs').readDMReadReceiptRecord(tx, target);
-      if (requireExistingAttachment && (file === null || interactiveRecord !== null || recoveryRecord !== null || readReceiptRecord !== null)) {
+      profileRecord = await require('./dm-profile-receive.cjs').readDMProfileEnvelopeRecord(tx, target);
+      if (requireExistingAttachment && (file === null || interactiveRecord || recoveryRecord || readReceiptRecord || profileRecord)) {
         throw new Error('No matching incoming DM file reservation');
+      }
+      if (profileRecord !== null) {
+        if (previous || pending || file || interactiveRecord || recoveryRecord || readReceiptRecord ||
+            !profile?.isEstablishedPacket(packet)) throw new Error('Conflicting or unavailable incoming DM profile');
+        const result = await profile.retry(tx, target, profileRecord, packetDigest);
+        requireCurrent();
+        return result;
       }
       if (readReceiptRecord !== null) {
         if (previous || pending || file || interactiveRecord || recoveryRecord || !readReceipt?.isEstablishedPacket(packet)) {
@@ -262,6 +271,7 @@ async function acceptDiscoveredDMEnvelope({ address, ciphertext, storage, attach
       interactiveRecord?.fill(0);
       recoveryRecord?.fill(0);
       readReceiptRecord?.fill(0);
+      profileRecord?.fill(0);
     }
     if (previous !== null) {
       if (previous.digest !== packetDigest || (pending && pending.receiptDigest !== null)) {
@@ -305,6 +315,11 @@ async function acceptDiscoveredDMEnvelope({ address, ciphertext, storage, attach
       }
       if (kind === 'friends-read-receipt' && pending === null && readReceipt?.isEstablishedPacket(packet)) {
         const result = await readReceipt.receiver.accept(tx, target, plaintext, packetDigest);
+        requireCurrent();
+        return result;
+      }
+      if (kind === 'friends-profile' && pending === null && profile?.isEstablishedPacket(packet)) {
+        const result = await profile.stage(tx, target, plaintext, packetDigest);
         requireCurrent();
         return result;
       }

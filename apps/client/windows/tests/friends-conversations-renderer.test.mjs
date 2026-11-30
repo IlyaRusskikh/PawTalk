@@ -4060,8 +4060,108 @@ async function runOwnInvitationActions() {
   check(clears.size === 0, 'Own invitation UI leaked its privacy subscription');
 }
 
+async function runPeerProfileActions() {
+  const host = document.body.appendChild(document.createElement('div'));
+  const renderer = createRoot(host);
+  const previousDesktop = window.desktop;
+  const previousHasFocus = document.hasFocus;
+  const clears = new Set(), reads = [], shares = [], publications = [], resumed = [];
+  const profileAction = () => host.querySelector('.friends-peer-profile-open');
+  const dialog = () => host.querySelector('dialog.friends-peer-profile[open]');
+  const shareAction = () => [...(dialog()?.querySelectorAll('button') ?? [])]
+    .find(button => button.textContent === 'Поделиться своим профилем');
+  document.hasFocus = () => true;
+  window.desktop = {
+    getFriendsIdentity:async () => ({ profileId }), createFriendsIdentity:async () => ({ profileId }),
+    onFriendsHistoryCleared(callback) { clears.add(callback); return () => clears.delete(callback); },
+    listFriendsConversations:async () => ({ status:'ready', peers:[], nextCursor:null }),
+    readFriendsHistory:async () => ({ status:'unavailable' }),
+    openFriendsConversation:async () => ({ status:'unavailable' }),
+    resumeFriendsConversation:(...args) => deferred(resumed, args),
+    getFriendsPeerProfile:(...args) => deferred(reads, args),
+    shareFriendsProfile:(...args) => deferred(shares, args),
+    getFriendsProfilePublication:(...args) => deferred(publications, args),
+  };
+  function render(key) {
+    flushSync(() => renderer.render(createElement(FriendsProfile, { ...getFriendsProfileAccess(), key, page:'friends', onCreated() {} })));
+  }
+  const page = { status:'ready', peerId, alias:'Profile exchange contact', items:[], nextCursor:null };
+  const ready = {
+    status:'ready', details:{ nickname:'Verified profile name', bio:'Verified biography', customStatus:'Verified custom status',
+      avatar:'https://external.example/avatar', presence:'Do not show presence' },
+  };
+  try {
+    render('unsupported');
+    (await request(resumed, 0, [])).resolve(page);
+    await until(() => host.textContent.includes(page.alias), 'Unqualified conversation did not resume');
+    check(!profileAction() && reads.length === 0, 'Unqualified conversation offered profile exchange');
+    render('qualified');
+    (await request(resumed, 1, [])).resolve({ ...page, profileExchange:true });
+    const open = await until(profileAction, 'Qualified conversation lacked a profile action');
+    check(reads.length === 0 && shares.length === 0 && publications.length === 0, 'Resuming a conversation touched profiles');
+    open.click();
+    const readProfile = await request(reads, 0, [peerId]);
+    await until(dialog, 'Peer profile dialog did not open');
+    check(shareAction().disabled, 'Profile share was enabled while loading');
+    readProfile.resolve(ready);
+    await until(() => dialog()?.textContent.includes('Verified custom status'), 'Verified details were not displayed');
+    check(dialog().textContent.includes('Verified profile name') && dialog().textContent.includes('Verified biography') &&
+      !dialog().textContent.includes('Do not show presence') && !dialog().querySelector('img') &&
+      shares.length === 0 && publications.length === 0,
+    'Peer profile exposed non-profile data or shared without consent');
+    shareAction().click();
+    shareAction().click();
+    (await request(shares, 0, [peerId])).resolve({ status:'queued' });
+    await until(() => dialog()?.textContent.includes('Профиль добавлен в очередь.'), 'Queued profile was not identified');
+    check(shares.length === 1 && shareAction().disabled && !dialog().textContent.includes('Профиль принят узлом доставки.'),
+      'Queue was mistaken for relay acceptance or allowed a duplicate share');
+    (await request(publications, 0, [peerId])).resolve({ status:'queued' });
+    (await request(publications, 1, [peerId])).resolve({ status:'submitted' });
+    await until(() => dialog()?.textContent.includes('Профиль принят узлом доставки.'), 'Relay acceptance was not identified');
+    dialog().querySelector('[aria-label="Закрыть"]').click();
+    await until(() => !dialog() && document.activeElement === open, 'Closing profile did not return focus');
+
+    open.click();
+    const lateRead = await request(reads, 1, [peerId]);
+    await until(dialog, 'Second profile dialog did not open');
+    for (const clear of [...clears]) clear();
+    lateRead.resolve(ready);
+    await until(() => !dialog() && !profileAction(), 'Privacy clear did not close peer profile');
+    check(!host.textContent.includes('Verified profile name'), 'A late profile read survived privacy clear');
+
+    render('reopened');
+    (await request(resumed, 2, [])).resolve({ ...page, peerId:secondPeer, profileExchange:true });
+    (await until(profileAction, 'Second peer lacked a profile action')).click();
+    (await request(reads, 2, [secondPeer])).resolve({ status:'unavailable' });
+    await until(() => dialog()?.textContent.includes('Профиль друга пока недоступен.'), 'No safe state for unknown peer profile');
+    shareAction().click();
+    (await request(shares, 1, [secondPeer])).resolve({ status:'queued' });
+    const latePublication = await request(publications, 2, [secondPeer]);
+    dialog().querySelector('[aria-label="Закрыть"]').click();
+    await until(() => !dialog(), 'Queued profile dialog did not close');
+    profileAction().click();
+    (await request(reads, 3, [secondPeer])).resolve({ status:'unavailable' });
+    latePublication.resolve({ status:'submitted' });
+    await until(() => dialog()?.textContent.includes('Профиль друга пока недоступен.'), 'Reopened dialog did not read peer profile');
+    check(!dialog().textContent.includes('Профиль принят узлом доставки.') && publications.length === 3,
+      'A late publication result survived closing the dialog');
+    shareAction().click();
+    const lateShare = await request(shares, 2, [secondPeer]);
+    window.dispatchEvent(new Event('blur'));
+    lateShare.resolve({ status:'submitted' });
+    await until(() => !dialog() && !profileAction(), 'Foreground clear did not close peer profile');
+    check(!host.textContent.includes('Профиль принят узлом доставки.'), 'A late share result survived foreground clear');
+  } finally {
+    flushSync(() => renderer.unmount());
+    host.remove();
+    window.desktop = previousDesktop;
+    document.hasFocus = previousHasFocus;
+  }
+  check(clears.size === 0, 'Peer profile leaked its privacy subscription');
+}
+
 const result = document.getElementById('test-result');
-run().then(runInteractiveCardActions).then(runInteractiveCreationForms).then(runFirstContactActions).then(runOwnInvitationActions).then(() => {
+run().then(runInteractiveCardActions).then(runInteractiveCreationForms).then(runFirstContactActions).then(runOwnInvitationActions).then(runPeerProfileActions).then(() => {
   result.textContent = 'FRIENDS_RENDERER_PASS';
 }, error => {
   result.textContent = 'FRIENDS_RENDERER_FAIL: ' + error.message;
@@ -4107,7 +4207,7 @@ test('Friends renderer only shows current list and addressed history while open'
         '--headless=new', '--disable-gpu', '--disable-background-networking', '--disable-sync',
         '--no-first-run', '--no-default-browser-check', '--disable-extensions', '--no-proxy-server',
         '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1',
-        `--user-data-dir=${path.join(directory, 'browser-profile')}`, '--dump-dom', '--virtual-time-budget=25000',
+        `--user-data-dir=${path.join(directory, 'browser-profile')}`, '--dump-dom', '--virtual-time-budget=32000',
         `http://127.0.0.1:${port}${fixturePath}`,
       ], { cwd: appDirectory, windowsHide: true, stdio: ['ignore', outputFile, errorFile] });
     } finally {

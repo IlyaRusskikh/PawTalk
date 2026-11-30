@@ -6,6 +6,7 @@ const { DMSignalPacketRejected, createDMSignalBinding } = require('./dm-signal-b
 const { readPrivateContactCardRoutes } = require('./friends-contact-card.cjs');
 const { readFriendsSignalIdentity } = require('./friends-signal-local-setup.cjs');
 const { createDMInteractiveReceiver } = require('./dm-interactive-receive.cjs');
+const { createDMProfileReceiver } = require('./dm-profile-receive.cjs');
 const { nativeInteractiveScope } = require('./friends-native-interactive-scope.cjs');
 const { validateFriendsInteractiveJournalLimits } = require('./friends-interactive-journal.cjs');
 const { siblingBootstrapEnvelopeId } = require('./friends-sibling-bootstrap-id.cjs');
@@ -121,10 +122,11 @@ function bindInteractive(policy, lease, address, storage, current) {
 
 // Main provides the previously authenticated exact peer pin and current route
 // gates. Mailbox data alone never grants a device access to protected delivery.
-function createNativeFriendsDirectInbox({ api, devices, acquireRoute, subscribeRoutes, attachments, interactive, clock = Date.now }) {
+function createNativeFriendsDirectInbox({ api, devices, acquireRoute, subscribeRoutes, attachments, interactive, profileExchange, clock = Date.now }) {
   if (typeof api?.PublicKey?.deserialize !== 'function' || !Number.isSafeInteger(api.CiphertextMessageType?.Whisper) ||
       typeof devices?.get !== 'function' || typeof acquireRoute !== 'function' ||
-      typeof subscribeRoutes !== 'function' || (attachments !== undefined && typeof attachments !== 'function') || typeof clock !== 'function') {
+      typeof subscribeRoutes !== 'function' || (attachments !== undefined && typeof attachments !== 'function') ||
+      (profileExchange !== undefined && typeof profileExchange?.supportsPeer !== 'function') || typeof clock !== 'function') {
     throw new TypeError('Trusted Friends direct inbox configuration is required');
   }
   const interactivePolicy = readInteractivePolicy(interactive);
@@ -211,13 +213,31 @@ function createNativeFriendsDirectInbox({ api, devices, acquireRoute, subscribeR
       const attachment = !bootstrap && attachments?.({ lease, profileId, peerId: peerProfileId, deviceId, peerDeviceId, signal,
         requireCurrent: current });
       const events = bootstrap ? null : bindInteractive(interactivePolicy, lease, { ...address, envelopeId }, storage, current);
-      const peerCurrent = () => current() && (events?.requireCurrent() ?? true);
+      const metadataScope = !bootstrap && profileExchange && nativeInteractiveScope(lease, false);
+      let usedProfile = false;
+      const profileAllowed = () => current() && profileExchange.supportsPeer(metadataScope.permission) === true;
+      const receiver = metadataScope && isTime(context.friendSinceMs) && typeof lease.verifyPair === 'function'
+        ? createDMProfileReceiver({ profileId, deviceId, storage, maxPayloadBytes: profileExchange.maxPayloadBytes,
+          requireCurrent: scope => profileAllowed() && scope.peerId === peerProfileId && scope.peerDeviceId === peerDeviceId,
+          async authorizePeer({ tx, address: claimed }) {
+            if (!claimed || claimed.envelopeId !== envelopeId || !profileAllowed() || await lease.verifyPair(tx) !== true) return null;
+            return { originAuthorization: metadataScope.originAuthorization, recipientAuthorization: metadataScope.recipientAuthorization,
+              friendshipEpoch: context.friendSinceMs };
+          },
+        }) : null;
+      const profile = receiver && Object.freeze({
+        isEstablishedPacket: packet => Buffer.isBuffer(packet) && packet[0] === types.Whisper,
+        stage(...args) { usedProfile = true; return receiver.stage(...args); },
+        retry(...args) { usedProfile = true; return receiver.retry(...args); },
+      });
+      const peerCurrent = () => current() && (events?.requireCurrent() ?? true) && (!usedProfile || profileAllowed());
       transferred = true;
       return Object.freeze({ storage, receiptRoute: mailbox, receiptRouteRevision: lease.routeBinding?.sendRevision,
         tracksIncomingTextRead: true,
         ...(!bootstrap && { isEstablishedPacket: packet => Buffer.isBuffer(packet) && packet[0] === types.Whisper }),
         ...(attachment && { attachment }),
         ...(events && { interactive: events.interactive }),
+        ...(profile && { profile }),
         requireCurrent: peerCurrent, withCurrent, release,
         beforeCommit() { if (!peerCurrent()) throw stale(); } });
     } finally {
