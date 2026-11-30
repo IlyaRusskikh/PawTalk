@@ -94,6 +94,47 @@ func TestRecoveredWindowsRelayRoomVerifiesPinnedNTFSInventory(t *testing.T) {
 			}
 		}
 	})
+	t.Run("database pins exclude writers and linked checkpoints", func(t *testing.T) {
+		pins, err := pinWindowsRelayRecoveryDatabases(restored, archived)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { pins.close() }()
+		for _, path := range []string{restored, archived} {
+			writer, err := os.OpenFile(path, os.O_WRONLY, 0)
+			if err == nil {
+				writer.Close()
+				t.Fatalf("write handle opened for pinned database %s", path)
+			}
+			if !errors.Is(err, windows.ERROR_SHARING_VIOLATION) {
+				t.Fatal(err)
+			}
+		}
+		// A live writer denies verification even if it has made no changes.
+		pins.close()
+		pins = nil
+		writer, err := os.OpenFile(restored, os.O_WRONLY, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer writer.Close()
+		if unexpected, err := pinWindowsRelayRecoveryDatabases(restored, archived); err == nil {
+			unexpected.close()
+			t.Fatal("pinned database with an open writer")
+		}
+		if err := writer.Close(); err != nil {
+			t.Fatal(err)
+		}
+		link := filepath.Join(filepath.Dir(archived), "linked.sqlite")
+		if err := os.Link(archived, link); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Remove(link) })
+		if unexpected, err := pinWindowsRelayRecoveryDatabases(restored, link); err == nil {
+			unexpected.close()
+			t.Fatal("pinned a multiply linked checkpoint")
+		}
+	})
 	t.Run("empty manifest cannot omit a published ledger row", func(t *testing.T) {
 		handle := openRecoveredWindowsPayloadForTest(t, makePayload(t, leaf))
 		if err := verify(t, handle, fixture.scope, []byte("[]")); !errors.Is(err, errRelayAttachmentCheckpointInvalid) {

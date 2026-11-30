@@ -118,6 +118,19 @@ func pinWindowsRelayInstalledSnapshot(root, roomDir, project string, authorize f
 
 func (snapshot *windowsRelayInstalledSnapshot) open(path string, directory, data bool,
 	authorize func(windows.Handle, bool) bool) (*os.File, error) {
+	file, err := openWindowsRelayPinnedObject(path, directory)
+	if err != nil {
+		return nil, err
+	}
+	if !authorize(windows.Handle(file.Fd()), data) {
+		_ = file.Close()
+		return nil, errRelayHostObservationDenied
+	}
+	snapshot.handles = append(snapshot.handles, file)
+	return file, nil
+}
+
+func openWindowsRelayPinnedObject(path string, directory bool) (*os.File, error) {
 	name, err := windows.UTF16PtrFromString(path)
 	if err != nil {
 		return nil, errRelayHostObservationDenied
@@ -143,14 +156,12 @@ func (snapshot *windowsRelayInstalledSnapshot) open(path string, directory, data
 		(info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0) == directory &&
 		(directory || info.NumberOfLinks == 1) &&
 		windows.GetVolumeInformationByHandle(handle, nil, 0, nil, nil, nil, &filesystem[0], uint32(len(filesystem))) == nil &&
-		windows.UTF16ToString(filesystem[:]) == "NTFS" && authorize(handle, data)
+		windows.UTF16ToString(filesystem[:]) == "NTFS"
 	if !valid {
 		_ = windows.CloseHandle(handle)
 		return nil, errRelayHostObservationDenied
 	}
-	file := os.NewFile(uintptr(handle), path)
-	snapshot.handles = append(snapshot.handles, file)
-	return file, nil
+	return os.NewFile(uintptr(handle), path), nil
 }
 
 func decodeWindowsRelayInstalledVolume(body []byte, project string) (string, error) {

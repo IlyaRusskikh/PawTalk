@@ -13,16 +13,15 @@ import (
 )
 
 // The trusted Windows owner holds the stopped-writer authority, exclusive
-// enumeration of the borrowed payload object, and the pins for both database
-// paths through return. SQLite opens the pinned names in immutable mode. No
+// enumeration of the borrowed payload object through return. The verifier
+// pins both database paths before SQLite opens them in immutable mode. No
 // payload path is opened, and this check does not change recovery authority.
 func verifyRecoveredWindowsRelayRoom(ctx context.Context, dataDir, checkpoint string, payload windows.Handle,
 	scope relaypolicy.FriendCodeScope, head relayHostAuthorityHead, checkpointDigest string, manifest io.Reader) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if !filepath.IsAbs(dataDir) || filepath.Clean(dataDir) != dataDir ||
-		!filepath.IsAbs(checkpoint) || filepath.Clean(checkpoint) != checkpoint ||
+	if !windowsRelayRecoveryLocalPath(dataDir) || !windowsRelayRecoveryLocalPath(checkpoint) ||
 		!validHexID(scope.RelayID, 64) || !validHexID(scope.GenerationID, 64) ||
 		!windowsRecoveredRelayPayload(payload, scope) {
 		return errWindowsRelayAttachmentUnavailable
@@ -34,11 +33,73 @@ func verifyRecoveredWindowsRelayRoom(ctx context.Context, dataDir, checkpoint st
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := verifyRecoveredRelayRoomMembership(ctx, filepath.Join(dataDir, membershipDatabaseFile), checkpoint,
+	restored := filepath.Join(dataDir, membershipDatabaseFile)
+	pins, err := pinWindowsRelayRecoveryDatabases(restored, checkpoint)
+	if err != nil {
+		return err
+	}
+	defer pins.close()
+	if err := verifyRecoveredRelayRoomMembership(ctx, restored, checkpoint,
 		scope, head, checkpointDigest, entries); err != nil {
 		return err
 	}
 	return verifyRecoveredWindowsRelayAttachmentEntries(ctx, payload, scope, entries)
+}
+
+func windowsRelayRecoveryLocalPath(path string) bool {
+	volume := filepath.VolumeName(path)
+	if !filepath.IsAbs(path) || filepath.Clean(path) != path || len(volume) != 2 || volume[1] != ':' ||
+		strings.Contains(path[len(volume):], ":") {
+		return false
+	}
+	root, err := windows.UTF16PtrFromString(volume + `\`)
+	return err == nil && windows.GetDriveType(root) == windows.DRIVE_FIXED
+}
+
+type windowsRelayRecoveryPins []*os.File
+
+func (pins windowsRelayRecoveryPins) close() {
+	for index := len(pins) - 1; index >= 0; index-- {
+		_ = pins[index].Close()
+	}
+}
+
+func pinWindowsRelayRecoveryDatabases(restored, checkpoint string) (windowsRelayRecoveryPins, error) {
+	if !windowsRelayRecoveryLocalPath(restored) || !windowsRelayRecoveryLocalPath(checkpoint) ||
+		strings.EqualFold(restored, checkpoint) {
+		return nil, errRelayRecoveredMembershipMismatch
+	}
+	var pins windowsRelayRecoveryPins
+	seen := make(map[string]bool)
+	for _, path := range []string{restored, checkpoint} {
+		var components []string
+		for dir := filepath.Dir(path); ; dir = filepath.Dir(dir) {
+			components = append(components, dir)
+			if filepath.Dir(dir) == dir {
+				break
+			}
+		}
+		for index := len(components) - 1; index >= 0; index-- {
+			dir := components[index]
+			if seen[dir] {
+				continue
+			}
+			file, err := openWindowsRelayPinnedObject(dir, true)
+			if err != nil {
+				pins.close()
+				return nil, errors.Join(errRelayRecoveredMembershipMismatch, err)
+			}
+			pins = append(pins, file)
+			seen[dir] = true
+		}
+		file, err := openWindowsRelayPinnedObject(path, false)
+		if err != nil {
+			pins.close()
+			return nil, errors.Join(errRelayRecoveredMembershipMismatch, err)
+		}
+		pins = append(pins, file)
+	}
+	return pins, nil
 }
 
 func windowsRecoveredRelayPayload(payload windows.Handle, scope relaypolicy.FriendCodeScope) bool {
