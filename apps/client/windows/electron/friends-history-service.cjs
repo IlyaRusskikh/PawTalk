@@ -248,9 +248,10 @@ function readSearchRequest(request) {
   const query = normalizeSearchQuery(request.query);
   const filters = hasFilters ? normalizeSearchFilters(request.filters) : { fromMs: null, toMs: null, linksOnly: false, incomingOnly: false };
   if (query === null || !filters || (filters.incomingOnly && peerId === null) ||
-      (!query && peerId === null && !filters.senderId && filters.fromMs === null && filters.toMs === null && !filters.linksOnly)) return null;
+      (!query && peerId === null && !filters.senderId && !filters.attachmentKind &&
+        filters.fromMs === null && filters.toMs === null && !filters.linksOnly)) return null;
   const searchKey = JSON.stringify([query, filters.fromMs, filters.toMs, filters.linksOnly, filters.incomingOnly,
-    ...(filters.senderId ? [filters.senderId] : [])]);
+    filters.senderId ?? null, filters.attachmentKind ?? null]);
   return { peerId, query, filters, cursor, searchKey };
 }
 

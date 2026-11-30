@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import storage from '../electron/dm-transactional-state.cjs';
+import history from '../electron/friends-history-service.cjs';
 
 const { DMTransactionalState } = storage;
 const order = (left, right) => (right > left) - (right < left);
@@ -124,6 +125,32 @@ test('friends media journal is exact, FIFO and monotonic across reopening', t =>
 const nativePath = process.env.PAWTALK_TEST_DM_STORAGE_NATIVE;
 test('native SQLCipher persists file deletion descriptors and FIFO across reopening', { skip: !nativePath },
   t => fifoAcrossReopen(t, createRequire(import.meta.url)(path.resolve(nativePath))));
+
+test('native Friends search filters protected attachment metadata across reopening', { skip: !nativePath }, async t => {
+  const f = await fixture(t, createRequire(import.meta.url)(path.resolve(nativePath)));
+  const outgoingImage = { ...scope, messageId: id('d'), sentAtMs: 125,
+    metadata: { name: 'fixture.png', bytes: 7, mediaType: 'image/png', kind: 'image' } };
+  await f.transaction(async tx => {
+    await registerBoth(tx);
+    await tx.saveOutgoingFileHistory(outgoingImage);
+  });
+  await f.reopen();
+  const service = history.createFriendsHistoryService({ readIdentity: async () => ({ profileId }),
+    openStore: async () => ({ transaction: f.transaction, close() {} }), mayRead: () => true, now: () => 200 });
+  t.after(() => service.close());
+  const find = (attachmentKind, senderId, peerId = scope.peerId) => service.search({ peerId, query: '', cursor: null,
+    filters: { fromMs: null, toMs: null, linksOnly: false, attachmentKind, senderId } });
+  const image = await find('image', profileId);
+  assert.deepEqual(image.items, [{ peerId, messageId: outgoingImage.messageId, text: 'fixture.png',
+    sequence: null, direction: 'outgoing', sentAtMs: 125 }]);
+  const incomingFile = await find('file', peerId, null);
+  assert.equal(incomingFile.items.length, 1);
+  assert.equal(incomingFile.items[0].text, metadata.name);
+  assert.equal(Object.hasOwn(incomingFile.items[0], 'attachment'), false);
+  assert.deepEqual((await find('image', peerId)).items, []);
+  assert.equal(await f.transaction(tx => tx.removeOutgoingHistory(outgoingImage)), true);
+  assert.deepEqual((await find('image', profileId)).items, []);
+});
 
 test('mixed Clear journals document-owned files atomically and leaves legacy paths unknown', async t => {
   const f = await fixture(t);

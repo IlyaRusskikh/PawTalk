@@ -8,6 +8,7 @@ const maxPeerPages = 4;
 const maximumDateMs = 8_640_000_000_000_000;
 const profilePattern = /^[a-f0-9]{64}$/;
 const httpLink = /(?<![\p{L}\p{N}_/\\])https?:\/\/(?![/\\])[^\s<>"'\x60\p{Cc}\p{Cf}\\]+/giu;
+const attachmentKinds = new Set(['image', 'video', 'file']);
 
 function normalizeSearchQuery(query) {
   if (typeof query !== 'string' || query.length > maxQueryUnits ||
@@ -24,14 +25,18 @@ function normalizeSearchFilters(filters) {
       !['fromMs', 'toMs', 'linksOnly'].every(key => Object.hasOwn(filters, key))) return null;
   const hasLegacySender = Object.hasOwn(filters, 'incomingOnly');
   const hasSender = Object.hasOwn(filters, 'senderId');
-  if ((hasLegacySender && hasSender) || Reflect.ownKeys(filters).length !== (hasLegacySender || hasSender ? 4 : 3)) return null;
+  const hasAttachmentKind = Object.hasOwn(filters, 'attachmentKind');
+  const expectedKeys = 3 + Number(hasLegacySender || hasSender) + Number(hasAttachmentKind);
+  if ((hasLegacySender && hasSender) || Reflect.ownKeys(filters).length !== expectedKeys ||
+      (hasAttachmentKind && !attachmentKinds.has(filters.attachmentKind))) return null;
   const { fromMs, toMs, linksOnly } = filters;
   const incomingOnly = hasLegacySender ? filters.incomingOnly : false;
   if ((fromMs !== null && !validReceivedAt(fromMs)) || (toMs !== null && !validReceivedAt(toMs)) ||
       (fromMs !== null && toMs !== null && fromMs >= toMs) || typeof linksOnly !== 'boolean' ||
       typeof incomingOnly !== 'boolean' || (hasSender && (typeof filters.senderId !== 'string' ||
         !profilePattern.test(filters.senderId)))) return null;
-  return { fromMs, toMs, linksOnly, incomingOnly, ...(hasSender && { senderId: filters.senderId }) };
+  return { fromMs, toMs, linksOnly, incomingOnly, ...(hasSender && { senderId: filters.senderId }),
+    ...(hasAttachmentKind && { attachmentKind: filters.attachmentKind }) };
 }
 
 function firstHttpLink(text) {
@@ -121,9 +126,10 @@ async function scanHistory({ localProfileId, peerId, query, filters, cursor, may
     const page = await readHistory(position.peerId, position.historyCursor, remaining, incomingOnly);
     if (!mayRead()) return null;
     if (page.payload.items.length > remaining) throw new Error('Invalid Friends search history page');
-    for (const { messageId, sequence, text, receivedAtMs, direction, sentAtMs } of page.payload.items) {
+    for (const { messageId, sequence, text, receivedAtMs, direction, sentAtMs, attachment } of page.payload.items) {
       const outgoing = direction === 'outgoing';
       if ((incomingOnly && outgoing) || (outgoingOnly && !outgoing)) continue;
+      if (filters.attachmentKind && attachment?.kind !== filters.attachmentKind) continue;
       const timestamp = outgoing ? sentAtMs : receivedAtMs;
       if ((filters.fromMs !== null && (timestamp === undefined || timestamp < filters.fromMs)) ||
           (filters.toMs !== null && (timestamp === undefined || timestamp >= filters.toMs))) continue;

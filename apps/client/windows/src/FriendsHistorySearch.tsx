@@ -9,6 +9,11 @@ type SearchHistory = NonNullable<NonNullable<Window['desktop']>['searchFriendsHi
 type SearchResults = Extract<Awaited<ReturnType<SearchHistory>>, { status: 'ready' }>;
 export type FriendsHistorySearchTarget = FriendsReplyTarget & { peerId: string };
 const queryLimit = 160;
+const attachmentKinds = [
+  { value: 'image', label: 'Изображение' },
+  { value: 'video', label: 'Видео' },
+  { value: 'file', label: 'Файл' },
+] as const;
 
 function localDateStart(value: string, nextDay = false): number | null {
   if (!value) return null;
@@ -77,6 +82,7 @@ export function FriendsHistorySearch({ peerId, search, onClear, onClose, onUnava
   const [from, setFrom] = useState('');
   const [to, setTo] = useState('');
   const [linksOnly, setLinksOnly] = useState(false);
+  const [attachmentKind, setAttachmentKind] = useState<FriendsHistorySearchFilters['attachmentKind']>();
   const [results, setResults] = useState<SearchResults | null>(null);
   const [searching, setSearching] = useState(false);
   const [failed, setFailed] = useState(false);
@@ -94,7 +100,7 @@ export function FriendsHistorySearch({ peerId, search, onClear, onClose, onUnava
   const invalidDates = (fromMs !== null && (!Number.isSafeInteger(fromMs) || fromMs <= 0)) ||
     (toMs !== null && (!Number.isSafeInteger(toMs) || toMs <= 0));
   const invalidRange = fromMs !== null && toMs !== null && fromMs >= toMs;
-  const filtered = fromMs !== null || toMs !== null || linksOnly || !!senderId;
+  const filtered = fromMs !== null || toMs !== null || linksOnly || !!senderId || attachmentKind !== undefined;
   const canSearch = !!(normalizedQuery || peerId || filtered) && query.length <= queryLimit &&
     !invalidSender && !invalidDates && !invalidRange;
   const dateError = invalidDates ? t('Введите допустимые даты сообщений.') :
@@ -143,7 +149,9 @@ export function FriendsHistorySearch({ peerId, search, onClear, onClose, onUnava
     try {
       const cursor = previous?.nextCursor ?? null;
       const page = filtered
-        ? await search(peerId, normalizedQuery, cursor, { fromMs, toMs, linksOnly, ...(senderId && { senderId }) })
+        ? await search(peerId, normalizedQuery, cursor, {
+          fromMs, toMs, linksOnly, ...(senderId && { senderId }), ...(attachmentKind && { attachmentKind }),
+        })
         : await search(peerId, normalizedQuery, cursor);
       if (!mayDisplay()) return;
       if (page.status === 'locked' || page.status === 'identity-required') {
@@ -201,6 +209,16 @@ export function FriendsHistorySearch({ peerId, search, onClear, onClose, onUnava
         </div>
         {dateError ? <p id={errorId + '-date'} className="text-error" role="alert">{dateError}</p> :
           <p id={errorId + '-timezone'}>{t('Даты сообщений указаны по местному времени.')}</p>}
+        <label>{t('Тип вложения')}
+          <select value={attachmentKind ?? ''} onChange={event => {
+            const value = event.currentTarget.value;
+            setAttachmentKind(attachmentKinds.find(kind => kind.value === value)?.value);
+            resetResults();
+          }}>
+            <option value="">{t('Любой тип')}</option>
+            {attachmentKinds.map(kind => <option key={kind.value} value={kind.value}>{t(kind.label)}</option>)}
+          </select>
+        </label>
         <label className="friends-history-search-links">
           <input type="checkbox" checked={linksOnly} onChange={event => {
             setLinksOnly(event.target.checked);

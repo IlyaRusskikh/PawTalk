@@ -910,6 +910,12 @@ async function run() {
   const fromField = () => searchField('Дата сообщения с');
   const toField = () => searchField('Дата сообщения по');
   const linksField = () => searchField('Только сообщения со ссылками');
+  const attachmentField = () => searchDialog()?.querySelector('select');
+  function changeAttachmentKind(value) {
+    const field = attachmentField();
+    field.value = value;
+    field.dispatchEvent(new Event('change', { bubbles:true }));
+  }
   function changeFilter(field, value) {
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(field, value);
     field.dispatchEvent(new Event('input', { bubbles:true }));
@@ -975,6 +981,38 @@ async function run() {
     'Outgoing search result did not retain its direction or sent timestamp');
   check(!searchDialog().querySelector('.friends-history-search-results img, .friends-history-search-results a, .friends-history-search-results video'),
     'Local search opened rich or remote content from a received snippet');
+  check(attachmentField()?.labels[0].firstChild.textContent.trim() === 'Тип вложения' &&
+    [...attachmentField().options].map(option => option.value + '=' + option.textContent).join(',') ===
+      '=Любой тип,image=Изображение,video=Видео,file=Файл',
+    'Attachment filter is missing its accessible label or displays internal keys');
+  changeFilter(senderField(), secondPeer);
+  changeFilter(fromField(), '2026-01-31');
+  changeFilter(toField(), '2026-01-31');
+  changeAttachmentKind('image');
+  const imageFilters = { ...localDay, attachmentKind:'image' };
+  const imageCursor = 'image-filter-continuation';
+  (await applyFilteredSearch(null, imageFilters)).resolve(searchPage([
+    searchHit(secondPeer, 'a', 'Synthetic image result'),
+  ], imageCursor));
+  await until(() => searchShows('Synthetic image result'), 'Media filter did not combine with dates, sender, and links');
+  const previousKind = await applyFilteredSearch(null, imageFilters, imageCursor);
+  changeAttachmentKind('video');
+  await until(() => !searchShows('Synthetic image result'), 'Changing the media kind kept the old page');
+  previousKind.resolve(searchPage([searchHit(secondPeer, 'b', 'Synthetic stale media result')]));
+  await delay(60);
+  check(!searchShows('Synthetic stale media result'), 'Changing the media kind admitted a late previous page');
+  (await applyFilteredSearch(null, { ...localDay, attachmentKind:'video' })).resolve(searchPage([]));
+  await until(() => searchShows(noSearchMatches), 'Video filter did not restart from the first page');
+  changeAttachmentKind('');
+  (await applyFilteredSearch(null, localDay)).resolve(searchPage([]));
+  await until(() => searchShows(noSearchMatches), 'Any type was sent instead of omitting the media filter');
+  changeFilter(senderField(), '');
+  changeFilter(fromField(), '');
+  changeFilter(toField(), '');
+  linksField().click();
+  changeAttachmentKind('file');
+  (await applyFilteredSearch(null, { fromMs:null, toMs:null, linksOnly:false, attachmentKind:'file' })).resolve(searchPage([]));
+  await until(() => searchShows(noSearchMatches), 'File-only search did not permit a blank query');
   await closeSearch(filterOpener);
 
   await showSearch(archiveSearchLabel);

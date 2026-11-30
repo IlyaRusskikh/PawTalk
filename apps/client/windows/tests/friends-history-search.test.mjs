@@ -73,3 +73,30 @@ test('sender selection belongs to the opaque cursor and rejects mixed legacy fil
   assert.deepEqual(await service.search({ ...firstRequest, filters: { ...firstRequest.filters, incomingOnly: true } }),
     { status: 'invalid-request' });
 });
+
+test('attachment filters compose with local text, dates and exact sender, and bind the cursor', async t => {
+  const photo = { ...incoming, text: 'Beach.png', attachment: { name: 'Beach.png', bytes: 10, mediaType: 'image/png', kind: 'image' } };
+  const video = { ...outgoing, text: 'Beach.mp4', attachment: { name: 'Beach.mp4', bytes: 12, mediaType: 'video/mp4', kind: 'video' } };
+  const file = { ...outgoing, messageId: id('3'), text: 'Beach.zip',
+    attachment: { name: 'Beach.zip', bytes: 14, mediaType: 'application/zip', kind: 'file' } };
+  const plain = { ...outgoing, messageId: id('4'), text: 'Beach.png' };
+  const photos = Array.from({ length: 21 }, (_, index) => ({ ...photo, sequence: index + 1,
+    messageId: (100 + index).toString(16).padStart(64, '0') }));
+  const { service } = setup(t, new Map([[peer, [video, file, plain]], [otherPeer, photos]]));
+  const search = (attachmentKind, options = {}) => service.search({ peerId: null, query: '', cursor: null,
+    ...options, filters: { ...defaultFilters, attachmentKind, ...options.filters } });
+  assert.deepEqual((await search('video', { query: 'beach', filters: { senderId: profileId, fromMs: 129 } })).items,
+    [{ peerId: peer, direction: 'outgoing', sequence: null, messageId: video.messageId, text: video.text, sentAtMs: 130 }]);
+  assert.deepEqual((await search('file')).items.map(item => item.messageId), [file.messageId]);
+  assert.deepEqual((await search('video', { filters: { senderId: peer } })).items, []);
+  assert.deepEqual((await search('video', { filters: { linksOnly: true } })).items, []);
+  const first = await search('image');
+  assert.equal(first.items.length, 20);
+  assert.ok(first.items.every(item => item.peerId === otherPeer && !Object.hasOwn(item, 'attachment')));
+  assert.deepEqual(await search('video', { cursor: first.nextCursor }), { status: 'invalid-request' });
+  assert.deepEqual((await search('image', { cursor: first.nextCursor })).items.map(item => item.messageId), [photos.at(-1).messageId]);
+  for (const invalid of ['Image', 'voice', '', null, undefined, ['image']]) {
+    assert.deepEqual(await search(invalid), { status: 'invalid-request' });
+  }
+  assert.deepEqual(await search('image', { filters: { mediaType: 'image/png' } }), { status: 'invalid-request' });
+});
