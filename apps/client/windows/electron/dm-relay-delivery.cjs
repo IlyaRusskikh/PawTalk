@@ -303,7 +303,7 @@ async function readRelayInboxPage(inbox, profileId, deviceId, cursor, resolvePee
       if (result.kind === 'attachment') {
         const { receipt, duplicate, pending } = await attachment.finish(packetDigest);
         if (pending) {
-          if (!duplicate) onTextCommitted?.('friends-file-announced');
+          if (!duplicate || !result.duplicate) onTextCommitted?.('friends-file-announced');
           summary.deferred++;
           continue;
         }

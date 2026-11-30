@@ -157,17 +157,21 @@ function createDMIncomingFileReceiver({ storage, address: input, originAuthoriza
         const { messageId } = manifest.file;
         const fileDigest = manifestDigest(manifest);
         const history = { messageId, manifestDigest: fileDigest, metadata: projectFileManifest(manifest) };
+        const requestScope = { address: copyDMAddress(address), messageId, manifestDigest: fileDigest, expiresAtMs };
+        async function checkRequested(tx) {
+          if (shouldDownload && !saved.receipt && await shouldDownload(tx, requestScope) !== true) throw invalid();
+          ensureCurrent();
+        }
         if (shouldDownload && !saved.receipt) {
           const pending = await storage.transaction(async tx => {
             const current = await read(tx);
             try {
               if (!current.equals(original) || await tx.isIncomingFileDeleted(address, messageId)) throw invalid();
-              const requested = await shouldDownload(tx, { address: copyDMAddress(address), messageId,
-                manifestDigest: fileDigest, expiresAtMs });
+              const requested = await shouldDownload(tx, requestScope);
               ensureCurrent();
               if (requested === true) return null;
               if (requested !== false) throw invalid();
-              const created = await tx.publishIncomingFileHistory(address, { ...history, pending: true });
+              const created = await tx.publishIncomingFileHistory(address, { ...history, pending: true, expiresAtMs });
               ensureCurrent();
               return { pending: true, duplicate: !created };
             } finally {
@@ -181,7 +185,7 @@ function createDMIncomingFileReceiver({ storage, address: input, originAuthoriza
         const confirmVisible = () => storage.transaction(async tx => {
           ensureCurrent();
           if (await tx.isIncomingFileDeleted(address, messageId)) throw invalid();
-          ensureCurrent();
+          await checkRequested(tx);
         });
         const finalize = publication => storage.transaction(async tx => {
           const current = await read(tx);
@@ -190,6 +194,7 @@ function createDMIncomingFileReceiver({ storage, address: input, originAuthoriza
           try {
             parsed = parseRecord(current, packetDigest);
             ensureCurrent();
+            if (!parsed.receipt) await checkRequested(tx);
             await tx.publishIncomingFileHistory(address, history);
             if (await tx.rememberFriendsMedia({ profileId: address.recipientProfileId, peerId: address.senderProfileId,
               messageId, direction: 'incoming', ...receivedFriendsMediaDescriptor(address, manifest) }) !== true) throw invalid();

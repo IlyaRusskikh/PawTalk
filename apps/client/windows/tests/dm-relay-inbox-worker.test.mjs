@@ -79,6 +79,30 @@ test('retains a serial cursor on the same authenticated connection across equiva
   assert.equal(relay.attempts[0].closes, 0);
 });
 
+test('an explicit attachment request advances the next sweep without interrupting a live cursor', async t => {
+  const relay = route(1);
+  const release = Promise.withResolvers();
+  const positions = [];
+  const worker = fixture(t, async input => {
+    positions.push(input.cursor);
+    if (positions.length === 1) {
+      await release.promise;
+      return { nextCursor: cursor };
+    }
+    return finished;
+  }, { idleDelayMs: 60_000 });
+  worker.replaceRoutes([relay.config]);
+  try {
+    await until('first sweep did not start', () => positions.length === 1);
+    worker.wake();
+  } finally {
+    release.resolve();
+  }
+  await until('the request waited for the periodic poll', () => positions.length >= 3);
+  assert.deepEqual(positions.slice(0, 3), [null, cursor, null]);
+  assert.equal(relay.attempts.length, 1);
+});
+
 test('removal aborts a pending open, closes a late handle once, and never restarts the removed route', async t => {
   const release = Promise.withResolvers();
   const relay = route(1, () => release.promise);

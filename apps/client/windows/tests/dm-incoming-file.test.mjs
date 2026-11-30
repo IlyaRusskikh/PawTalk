@@ -167,7 +167,8 @@ async function deferFileBytes(t, native) {
   const projectedAttachment = { name: context.originalName, bytes: context.plaintextBytes, mediaType: context.mediaType, kind: context.kind };
   const historyItems = [{ messageId: context.messageId, sequence: 1, text: context.originalName, attachment: projectedAttachment }];
   const readMetadata = () => f.tx(async tx => {
-    if (native) assert.deepEqual((await tx.readConversationTimeline({ ...query, nowMs: 100 })).items, historyItems);
+    if (native) assert.deepEqual((await tx.readConversationTimeline({ ...query, nowMs: 100 })).items,
+      [{ ...historyItems[0], attachmentDownload: 'remote', attachmentExpiresAtMs: reference.expiresAtMs }]);
     const locator = await tx.readIncomingFileLocator(query);
     assert.deepEqual(locator?.metadata, projectedAttachment);
     const record = await tx.getIncomingFile(address);
@@ -226,6 +227,85 @@ test('deleting an announced attachment before download keeps later replays from 
   await assert.rejects(repeated.finish(), { code: 'DM_INCOMING_FILE_INVALID' });
   assert.deepEqual(f.counts(), { decryptions: 1, receipts: 0, persists: 0 });
   assert.deepEqual((await f.tx(tx => tx.readIncomingHistory(query))).items, []);
+});
+
+async function requestDeferredFile(t, native) {
+  const f = await fixture(t, native);
+  const alternate = { ...address, envelopeId: id('8') };
+  const manifestDigest = digest(Buffer.from(JSON.stringify(manifest)));
+  const metadata = { name: context.originalName, bytes: context.plaintextBytes, mediaType: context.mediaType, kind: context.kind };
+  const approve = nowMs => f.tx(tx => tx.requestIncomingFileDownload({ ...query, nowMs, pairRevision: 4, friendSinceMs: 90 }));
+  const requested = (nowMs, overrides) => f.tx(tx => tx.isIncomingFileDownloadRequested({ address, messageId: query.messageId,
+    manifestDigest, pairRevision: 4, friendSinceMs: 90, nowMs, ...overrides }));
+  const announce = (target, expiresAtMs) => f.tx(tx => tx.publishIncomingFileHistory(target, { pending: true,
+    messageId: query.messageId, manifestDigest, metadata, ...(expiresAtMs !== undefined && { expiresAtMs }) }));
+  const readFile = (nowMs, downloadPair) => f.tx(tx => tx.readIncomingFileDownloadHistoryItem({ ...query, nowMs, downloadPair }));
+
+  assert.equal(await approve(100), 'none');
+  await f.operations().accept();
+  assert.equal(await announce(address), true, 'existing pending rows can lack expiry');
+  assert.equal((await readFile(100)).attachmentDownload, 'remote');
+  assert.equal((await readFile(100)).attachmentExpiresAtMs, undefined);
+  assert.equal(await approve(100), 'unavailable');
+  assert.equal(await announce(address, reference.expiresAtMs), false);
+  assert.equal(await approve(100), 'queued');
+  assert.equal(await approve(100), 'queued');
+  await f.reopen();
+  assert.equal(await requested(101), true);
+  const currentPair = { pairRevision: 4, friendSinceMs: 90 };
+  const replacedPair = { ...currentPair, pairRevision: 5 };
+  assert.equal((await readFile(101, currentPair)).attachmentDownload, 'queued');
+  assert.equal((await readFile(101, replacedPair)).attachmentDownload, 'remote');
+  assert.equal(await requested(101, { pairRevision: 5 }), false);
+  assert.equal(await requested(101, { friendSinceMs: 91 }), false);
+  assert.equal(await requested(101, { manifestDigest: id('0') }), false);
+  assert.equal(await requested(101, { address: alternate }), false);
+  assert.equal(await approve(reference.expiresAtMs), 'expired');
+  if (native) {
+    const queued = await f.tx(tx => tx.readIncomingHistory({ ...query, nowMs: 101, downloadPair: currentPair }));
+    assert.equal(queued.items[0].attachmentDownload, 'queued');
+    assert.equal(queued.items[0].attachmentExpiresAtMs, reference.expiresAtMs);
+    assert.equal((await f.tx(tx => tx.readConversationTimeline({ ...query, nowMs: reference.expiresAtMs })))
+      .items[0].attachmentDownload, 'expired');
+    assert.equal((await f.tx(tx => tx.readConversationTimelineUpdates({ ...query, after: 0, nowMs: 101, downloadPair: replacedPair })))
+      .items[0].attachmentDownload, 'remote');
+  }
+
+  const extendedExpiry = reference.expiresAtMs + 100;
+  await f.operations(alternate, manifest, Buffer.of(8), { ...reference, expiresAtMs: extendedExpiry }).accept();
+  assert.equal(await announce(alternate, extendedExpiry), false);
+  assert.equal(await announce(address, reference.expiresAtMs), false, 'replaying a shorter reference cannot shrink the maximum');
+  assert.equal((await readFile(102, currentPair)).attachmentExpiresAtMs, extendedExpiry);
+  assert.equal((await readFile(102, currentPair)).attachmentRequestExpiresAtMs, reference.expiresAtMs);
+  assert.equal((await readFile(102, replacedPair)).attachmentExpiresAtMs, extendedExpiry);
+  assert.equal(await requested(102, { address: alternate }), true, 'an existing exact selection can use a live alternate');
+  assert.equal(await requested(reference.expiresAtMs, { address: alternate }), false, 'extending availability does not revive the old selection');
+  assert.equal((await readFile(reference.expiresAtMs)).attachmentDownload, 'remote');
+  assert.equal(await approve(reference.expiresAtMs), 'queued');
+  assert.equal(await requested(reference.expiresAtMs, { address: alternate }), true);
+  assert.equal(await f.tx(tx => tx.removeIncomingHistory(query)), true);
+  assert.equal(await readFile(reference.expiresAtMs), null);
+  assert.equal(await approve(reference.expiresAtMs), 'none');
+  assert.equal(await requested(reference.expiresAtMs, { address: alternate }), false);
+  await assert.rejects(announce(alternate, extendedExpiry), /Incoming DM file unavailable/);
+}
+
+test('attachment selection is bound to manifest, friendship and known expiry across reopen', t => requestDeferredFile(t));
+test('native SQLCipher projects protected attachment selection in both histories and clears it on deletion', { skip: !nativePath }, t =>
+  requestDeferredFile(t, createRequire(import.meta.url)(path.resolve(nativePath))));
+
+test('a download selection must remain valid when the verified bytes are committed', async t => {
+  const f = await fixture(t);
+  let requested = false;
+  f.setDownloadPolicy(() => requested);
+  const receive = f.operations();
+  await receive.accept();
+  assert.deepEqual(await receive.finish(), { pending: true, duplicate: false });
+  requested = true;
+  f.setBeforePersist(() => { requested = false; });
+  await assert.rejects(receive.finish(), { code: 'DM_INCOMING_FILE_INVALID' });
+  assert.equal(f.counts().receipts, 0);
+  assert.equal(await f.tx(tx => readStoredDMIncomingFile(tx, query)), null);
 });
 
 test('native SQLCipher promotes a pending logical attachment to its first completed physical copy', { skip: !nativePath }, async t => {

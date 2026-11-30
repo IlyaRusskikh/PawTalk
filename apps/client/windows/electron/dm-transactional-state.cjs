@@ -70,6 +70,18 @@ function logicalMessageKey(address, messageId) {
   return 'message.' + [address.senderProfileId, address.recipientProfileId, messageId].map(identifier).join('.');
 }
 
+function incomingFileDownloadKeys(logical) {
+  return { awaiting: 'file-pending.' + logical, expiry: 'file-pending-expiry.' + logical, request: 'file-download.' + logical };
+}
+
+function validHistoryTime(value) {
+  return Number.isSafeInteger(value) && value > 0 && value <= maxDateMs;
+}
+
+function validDownloadPair(pair) {
+  return Number.isSafeInteger(pair?.pairRevision) && pair.pairRevision > 0 && validHistoryTime(pair.friendSinceMs);
+}
+
 function replyKey(address, messageId) {
   return stateKey('dm-text-reply', logicalMessageKey(address, messageId));
 }
@@ -339,7 +351,7 @@ function openTransaction(connection, profileId) {
     return { head, inboxHead, cleared, base };
   }
 
-  async function projectTimelineRows(rows, timeline, owner, peerId, { base, inboxHead, nowMs, includeReceivedAt, localOnly }) {
+  async function projectTimelineRows(rows, timeline, owner, peerId, { base, inboxHead, nowMs, includeReceivedAt, localOnly, downloadPair }) {
     const items = [];
     const coverage = [];
     const incomingAddress = { senderProfileId: peerId, recipientProfileId: owner };
@@ -360,6 +372,7 @@ function openTransaction(connection, profileId) {
       if (content === null) throw new Error('Missing incoming DM timeline reference');
       const item = await projectBookmark(timeline.incoming, messageId, { messageId, ...historyBody(content), sequence });
       if (includeReceivedAt) await readHistoryReceivedAt(timeline.incoming, messageId, item);
+      if (!localOnly) await projectIncomingFileDownload(timeline.incoming, item, nowMs, downloadPair);
       items.push(await projectReply(timeline, owner, peerId, item));
     }
     return { items, coverage };
@@ -534,6 +547,46 @@ function openTransaction(connection, profileId) {
     return record === null ? 0 : sequenceNumber(record.readBigUInt64BE());
   }
 
+  async function readIncomingFileDownload(keys) {
+    const marker = await read(keys.awaiting, 1, 1);
+    if (marker === null) return null;
+    if (!marker.equals(bookmarkMarker)) throw new Error('Invalid pending DM file marker');
+    const expiresAtMs = await readSequence(keys.expiry);
+    if (expiresAtMs > maxDateMs) throw new Error('Invalid pending DM file expiry');
+    return { expiresAtMs };
+  }
+
+  async function readIncomingFileRequest(key) {
+    const record = await read(key, 56, 56);
+    if (record === null) return null;
+    const pairRevision = sequenceNumber(record.readBigUInt64BE(32));
+    const friendSinceMs = sequenceNumber(record.readBigUInt64BE(40));
+    const expiresAtMs = sequenceNumber(record.readBigUInt64BE(48));
+    if (!validHistoryTime(friendSinceMs) || !validHistoryTime(expiresAtMs)) throw new Error('Invalid DM file download request');
+    return { manifestDigest: record.toString('hex', 0, 32), pairRevision, friendSinceMs, expiresAtMs };
+  }
+
+  async function projectIncomingFileDownload(history, item, nowMs, downloadPair) {
+    if (!item.attachment) return;
+    const keys = incomingFileDownloadKeys(history.legacy + item.messageId);
+    const pending = await readIncomingFileDownload(keys);
+    if (!pending) return;
+    const { expiresAtMs } = pending;
+    const request = expiresAtMs > nowMs ? await readIncomingFileRequest(keys.request) : null;
+    const queued = request?.expiresAtMs > nowMs && request.expiresAtMs <= expiresAtMs && (!downloadPair ||
+      (request.pairRevision === downloadPair.pairRevision && request.friendSinceMs === downloadPair.friendSinceMs));
+    if (expiresAtMs > 0) item.attachmentExpiresAtMs = expiresAtMs;
+    if (queued) item.attachmentRequestExpiresAtMs = request.expiresAtMs;
+    item.attachmentDownload = expiresAtMs > 0 && expiresAtMs <= nowMs ? 'expired' : queued ? 'queued' : 'remote';
+  }
+
+  async function clearIncomingFileDownload(keys) {
+    if (!await readIncomingFileDownload(keys)) return;
+    await connection.remove(keys.awaiting);
+    await connection.remove(keys.expiry);
+    await connection.remove(keys.request);
+  }
+
   function requireMediaProfile(owner) {
     if (media === null || identifier(owner) !== profileId) throw new Error('Wrong Friends media profile');
   }
@@ -650,6 +703,7 @@ function openTransaction(connection, profileId) {
     if (attachment) {
       await queueMediaDeletion(history.media + messageId, attachment.bytes);
       await connection.remove('file-source.' + history.legacy + messageId);
+      await clearIncomingFileDownload(incomingFileDownloadKeys(history.legacy + messageId));
       await connection.remove('file-pending.' + history.legacy + messageId);
     }
     await connection.remove(history.legacy + messageId);
@@ -781,17 +835,25 @@ function openTransaction(connection, profileId) {
       const key = inboxKeys(address).deleted + identifier(messageId);
       return run(async () => (await read(key, 32, 32)) !== null);
     },
-    publishIncomingFileHistory(address, { messageId, metadata, manifestDigest, pending = false }) {
+    publishIncomingFileHistory(address, { messageId, metadata, manifestDigest, pending = false, expiresAtMs }) {
       if (profileId !== null && address.recipientProfileId !== profileId) throw new Error('Wrong DM inbox profile');
-      if (typeof pending !== 'boolean') throw new Error('Invalid DM file publication phase');
+      if (typeof pending !== 'boolean' || (expiresAtMs !== undefined && (!pending || !validHistoryTime(expiresAtMs)))) {
+        throw new Error('Invalid DM file publication phase');
+      }
       const logical = logicalMessageKey(address, messageId);
       const physical = addressKey(address);
       const locator = 'file-source.' + logical;
-      const awaiting = 'file-pending.' + logical;
+      const keys = incomingFileDownloadKeys(logical);
       const history = inboxKeys(address);
       const interactive = interactiveEnvelopeKey(address);
       const manifest = Buffer.from(identifier(manifestDigest), 'hex');
       const content = Buffer.from(JSON.stringify({ attachment: projectHistoryAttachment(metadata) }));
+      async function extendExpiry(previousExpiry) {
+        if (!(expiresAtMs > previousExpiry)) return;
+        const record = Buffer.alloc(8);
+        record.writeBigUInt64BE(BigInt(expiresAtMs));
+        await connection.put(keys.expiry, record, false);
+      }
       return run(async () => {
         if (!(await read('file.' + logical, 32, 32))?.equals(manifest) || !await hasIncomingFile(physical) ||
             await hasInteractiveEnvelope(interactive) ||
@@ -801,20 +863,90 @@ function openTransaction(connection, profileId) {
           if (!previous.equals(content) || await read(locator, 324, 324) === null) {
             throw new Error('Conflicting incoming DM file history');
           }
-          const marker = await read(awaiting, 1, 1);
-          if (marker !== null && !marker.equals(bookmarkMarker)) throw new Error('Invalid pending DM file marker');
+          const awaiting = await readIncomingFileDownload(keys);
           // Preserve the first completed source, including legacy records
           // without a media journal entry. Only an announced row can move.
-          if (!pending && marker !== null) {
+          if (awaiting && pending) await extendExpiry(awaiting.expiresAtMs);
+          if (awaiting && !pending) {
             await connection.put(locator, Buffer.from(physical, 'ascii'), false);
-            await connection.remove(awaiting);
+            await clearIncomingFileDownload(keys);
           }
           return false;
         }
         await insertIncomingBody(address, messageId, content);
         await connection.put(locator, Buffer.from(physical, 'ascii'), true);
-        if (pending) await connection.put(awaiting, Buffer.from(bookmarkMarker), true);
+        if (pending) {
+          await connection.put(keys.awaiting, Buffer.from(bookmarkMarker), true);
+          await extendExpiry(0);
+        }
         return true;
+      });
+    },
+    requestIncomingFileDownload({ profileId: owner, peerId, messageId, pairRevision, friendSinceMs, nowMs }) {
+      const history = unreadKeys(owner, peerId);
+      const logical = history.legacy + identifier(messageId);
+      const keys = incomingFileDownloadKeys(logical);
+      if (!validDownloadPair({ pairRevision, friendSinceMs }) || !validHistoryTime(nowMs)) {
+        throw new Error('Invalid DM file download request');
+      }
+      return run(async () => {
+        if (await read(history.deleted + messageId, 32, 32) !== null) return 'none';
+        const pending = await readIncomingFileDownload(keys);
+        if (!pending) return 'none';
+        if (pending.expiresAtMs === 0) return 'unavailable';
+        if (pending.expiresAtMs <= nowMs) return 'expired';
+        const content = await read(logical, maxTextBytes);
+        const digest = await read('file.' + logical, 32, 32);
+        if (!content || !historyBody(content).attachment || !digest || !await read('file-source.' + logical, 324, 324)) {
+          throw new Error('Invalid pending DM file');
+        }
+        const saved = await readIncomingFileRequest(keys.request);
+        if (saved?.manifestDigest === digest.toString('hex') && saved.pairRevision === pairRevision &&
+            saved.friendSinceMs === friendSinceMs && saved.expiresAtMs > nowMs) return 'queued';
+        const record = Buffer.alloc(56);
+        digest.copy(record);
+        record.writeBigUInt64BE(BigInt(pairRevision), 32);
+        record.writeBigUInt64BE(BigInt(friendSinceMs), 40);
+        record.writeBigUInt64BE(BigInt(pending.expiresAtMs), 48);
+        await connection.put(keys.request, record, false);
+        return 'queued';
+      });
+    },
+    isIncomingFileDownloadRequested({ address, messageId, manifestDigest, pairRevision, friendSinceMs, nowMs }) {
+      const history = unreadKeys(address.recipientProfileId, address.senderProfileId);
+      const logical = logicalMessageKey(address, messageId);
+      const keys = incomingFileDownloadKeys(logical);
+      const physical = addressKey(address);
+      const digest = identifier(manifestDigest);
+      if (!validDownloadPair({ pairRevision, friendSinceMs }) || !validHistoryTime(nowMs)) {
+        throw new Error('Invalid DM file download request');
+      }
+      return run(async () => {
+        if (await read(history.deleted + messageId, 32, 32) !== null) return false;
+        const pending = await readIncomingFileDownload(keys);
+        if (!pending || pending.expiresAtMs <= nowMs) return false;
+        const saved = await readIncomingFileRequest(keys.request);
+        if (!saved || saved.expiresAtMs <= nowMs || saved.expiresAtMs > pending.expiresAtMs || saved.manifestDigest !== digest ||
+            saved.pairRevision !== pairRevision || saved.friendSinceMs !== friendSinceMs) return false;
+        return (await read('file.' + logical, 32, 32))?.toString('hex') === digest && await hasIncomingFile(physical);
+      });
+    },
+    readIncomingFileDownloadHistoryItem({ profileId: owner, peerId, messageId, nowMs, downloadPair }) {
+      const history = unreadKeys(owner, peerId);
+      const logical = history.legacy + identifier(messageId);
+      if (!validHistoryTime(nowMs) || (downloadPair !== undefined && !validDownloadPair(downloadPair))) {
+        throw new Error('Invalid DM file history options');
+      }
+      return run(async () => {
+        if (await read(history.deleted + messageId, 32, 32) !== null) return null;
+        const content = await read(logical, maxTextBytes);
+        if (!content) return null;
+        const body = historyBody(content);
+        if (!body.attachment) return null;
+        const sequence = await readSequence(history.order + messageId);
+        const item = await projectBookmark(history, messageId, { messageId, ...body, sequence: sequence || null });
+        await projectIncomingFileDownload(history, item, nowMs, downloadPair);
+        return item;
       });
     },
     readIncomingFileLocator({ profileId: owner, peerId, messageId }) {
@@ -952,9 +1084,10 @@ function openTransaction(connection, profileId) {
       });
     },
     readConversationTimeline({ profileId: owner, peerId, cursor = null, limit = 25, nowMs, includeReceivedAt = false,
-      localOnly = false }) {
+      localOnly = false, downloadPair }) {
       if (!Number.isInteger(limit) || limit < 1 || limit > historyPageLimit ||
-          !Number.isSafeInteger(nowMs) || nowMs <= 0 || typeof includeReceivedAt !== 'boolean') {
+          !Number.isSafeInteger(nowMs) || nowMs <= 0 || typeof includeReceivedAt !== 'boolean' ||
+          (downloadPair !== undefined && !validDownloadPair(downloadPair))) {
         throw new Error('Invalid DM timeline options');
       }
       const timeline = timelineKeys(owner, peerId);
@@ -974,7 +1107,7 @@ function openTransaction(connection, profileId) {
         const count = Math.min(limit + 1, highest - cleared);
         const rows = count > 0 ? await listTimelineRows(owner, peerId, before, highest, count) : [];
         const { items, coverage } = await projectTimelineRows(rows.slice(0, limit), timeline, owner, peerId,
-          { base, inboxHead, nowMs, includeReceivedAt, localOnly });
+          { base, inboxHead, nowMs, includeReceivedAt, localOnly, downloadPair });
         const nextCursor = rows.length > limit ? { phase: 'timeline', before: rows[limit - 1][0] }
           : cleared > 0 ? null : base === 0 ? { phase: 'legacy', before: '' }
           : { phase: 'recent', before: sequenceSuffix(sequenceNumber(base + 1)) };
@@ -1005,9 +1138,10 @@ function openTransaction(connection, profileId) {
         return { head, inboxHead };
       });
     },
-    readConversationTimelineUpdates({ profileId: owner, peerId, after, limit = 25, nowMs }) {
+    readConversationTimelineUpdates({ profileId: owner, peerId, after, limit = 25, nowMs, downloadPair }) {
       if (!Number.isSafeInteger(after) || after < 0 || !Number.isInteger(limit) || limit < 1 ||
-          limit > historyPageLimit || !Number.isSafeInteger(nowMs) || nowMs <= 0) {
+          limit > historyPageLimit || !Number.isSafeInteger(nowMs) || nowMs <= 0 ||
+          (downloadPair !== undefined && !validDownloadPair(downloadPair))) {
         throw new Error('Invalid DM timeline update options');
       }
       const timeline = timelineKeys(owner, peerId);
@@ -1022,7 +1156,7 @@ function openTransaction(connection, profileId) {
         // finite only when a later index exists, including near MAX_SAFE_INTEGER.
         const before = through === head ? '' : sequenceSuffix(through + 1);
         const rows = await listTimelineRows(owner, peerId, before, through, count);
-        const { items, coverage } = await projectTimelineRows(rows, timeline, owner, peerId, { base, inboxHead, nowMs });
+        const { items, coverage } = await projectTimelineRows(rows, timeline, owner, peerId, { base, inboxHead, nowMs, downloadPair });
         return { items, coverage, through, inboxHead, hasMore: through < head };
       });
     },
@@ -1294,12 +1428,15 @@ function openTransaction(connection, profileId) {
       });
     },
     readIncomingHistory({
-      profileId: owner, peerId, cursor = null, limit = 25, includeReceivedAt = false, includeCoverage = false,
+      profileId: owner, peerId, cursor = null, limit = 25, includeReceivedAt = false, includeCoverage = false, nowMs = Date.now(), downloadPair,
     }) {
       if (!hasInboxHistory || identifier(owner) !== profileId) throw new Error('DM inbox history unavailable');
       if (!Number.isInteger(limit) || limit < 1 || limit > historyPageLimit) throw new Error('Invalid DM history page size');
       if (typeof includeReceivedAt !== 'boolean') throw new TypeError('Invalid DM history date option');
       if (typeof includeCoverage !== 'boolean') throw new TypeError('Invalid DM history coverage option');
+      if (!validHistoryTime(nowMs) || (downloadPair !== undefined && !validDownloadPair(downloadPair))) {
+        throw new Error('Invalid DM file history options');
+      }
       const scope = { senderProfileId: identifier(peerId), recipientProfileId: owner };
       const history = inboxKeys(scope);
       const { phase, before } = historyCursor(cursor);
@@ -1322,6 +1459,7 @@ function openTransaction(connection, profileId) {
             if (content === null) throw new Error('Invalid DM history reference');
             const item = { messageId, ...historyBody(content), sequence };
             if (includeReceivedAt) await readHistoryReceivedAt(history, messageId, item);
+            await projectIncomingFileDownload(history, item, nowMs, downloadPair);
             items.push(await projectReply(null, owner, peerId, await projectBookmark(history, messageId, item)));
           }
           if (recent.length > limit) {
@@ -1337,6 +1475,7 @@ function openTransaction(connection, profileId) {
           const order = await read(history.order + messageId, 8, 8);
           if (order === null) {
             const item = await projectBookmark(history, messageId, { messageId, ...historyBody(content), sequence: null });
+            await projectIncomingFileDownload(history, item, nowMs, downloadPair);
             items.push(await projectReply(null, owner, peerId, item));
           } else {
             const sequence = sequenceNumber(order.readBigUInt64BE());
@@ -1634,12 +1773,12 @@ class DMTransactionalState {
   }
 
   readIncomingHistory(query) {
-    const { profileId, peerId, cursor, limit, includeReceivedAt } = query;
+    const { profileId, peerId, cursor, limit, includeReceivedAt, nowMs, downloadPair } = query;
     if (this.#profileId === null || profileId !== this.#profileId) {
       return Promise.reject(new Error('DM inbox history unavailable'));
     }
     const boundCursor = cursor == null ? cursor : { phase: cursor.phase, before: cursor.before };
-    return this.transaction(tx => tx.readIncomingHistory({ profileId, peerId, cursor: boundCursor, limit, includeReceivedAt }));
+    return this.transaction(tx => tx.readIncomingHistory({ profileId, peerId, cursor: boundCursor, limit, includeReceivedAt, nowMs, downloadPair }));
   }
 
   listIncomingConversations({ profileId, cursor, limit }) {

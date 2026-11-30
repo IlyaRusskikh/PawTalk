@@ -35,6 +35,7 @@ const copyTextChannel = 'friends-message-text-copy';
 const saveAttachmentChannel = 'friends-attachment-save';
 const queueAttachmentChannel = 'friends-attachment-queue';
 const retryAttachmentChannel = 'friends-attachment-retry';
+const requestDownloadChannel = 'friends-attachment-request-download';
 const previewAttachmentChannel = 'friends-attachment-preview';
 const listPage = { status: 'ready', peers: ['a'.repeat(64)], nextCursor: null };
 const request = Object.freeze({ peerId: 'a'.repeat(64), cursor: null });
@@ -81,6 +82,7 @@ function fixture(read = async () => page, mayReply = () => true,
     history: {
       guardReply: () => mayReply,
       saveAttachment: attachment.save,
+      requestAttachmentDownload: attachment.requestDownload,
       queueAttachment: attachment.queue,
       retryAttachment: attachment.retry,
       previewAttachment: attachment.preview,
@@ -203,7 +205,7 @@ function fixture(read = async () => page, mayReply = () => true,
     resumeChannel, markChannel, draftChannel, sendChannel, interactiveChannel, createInteractiveChannel, deliveryChannel, updatesChannel,
     contactsChannel, aliasChannel, favoriteChannel, hiddenChannel,
     requestsChannel, resolveRequestChannel, blockedChannel, relationshipGetChannel, relationshipChangeChannel,
-    initializeChannel, copyTextChannel, saveAttachmentChannel, queueAttachmentChannel, retryAttachmentChannel, previewAttachmentChannel]);
+    initializeChannel, copyTextChannel, saveAttachmentChannel, requestDownloadChannel, queueAttachmentChannel, retryAttachmentChannel, previewAttachmentChannel]);
   const handler = handlers.get(channel);
   return {
     event, reads, searches, removals, clears, bookmarks, lists, starts, checks, denied, directories, conversations,
@@ -212,6 +214,7 @@ function fixture(read = async () => page, mayReply = () => true,
     createInteractive: (...args) => handlers.get(createInteractiveChannel)(event, ...args),
     copyText: (...args) => handlers.get(copyTextChannel)(event, ...args),
     saveAttachment: (...args) => handlers.get(saveAttachmentChannel)(event, ...args),
+    requestDownload: (...args) => handlers.get(requestDownloadChannel)(event, ...args),
     queueAttachment: (...args) => handlers.get(queueAttachmentChannel)(event, ...args),
     retryAttachment: (...args) => handlers.get(retryAttachmentChannel)(event, ...args),
     previewAttachment: (...args) => handlers.get(previewAttachmentChannel)(event, ...args),
@@ -319,6 +322,28 @@ test('outgoing attachment IPC uses only current peer and token and exposes only 
   setup.event.allowed = false;
   await assert.rejects(setup.queueAttachment(target), setup.denied);
   assert.deepEqual(calls, [target, target]);
+});
+
+test('attachment download IPC accepts only current document and exact history IDs', async () => {
+  const target = { peerId: 'e'.repeat(64), messageId: 'd'.repeat(64) };
+  let current = true;
+  let calls = 0;
+  const setup = fixture(undefined, undefined, undefined, {
+    capture: () => ({ confirm: () => current, notify: () => assert.fail('download selection uses inline status') }),
+    async requestDownload(input, confirm) {
+      assert.deepEqual(input, target);
+      assert.equal(confirm(), true);
+      if (++calls === 2) current = false;
+      return { status: 'expired', reference: 'protected-only' };
+    },
+  });
+  assert.deepEqual(await setup.requestDownload({ ...target, route: 'renderer-supplied' }), { status: 'unavailable' });
+  assert.deepEqual(await setup.requestDownload(target, null), { status: 'unavailable' });
+  assert.deepEqual(await setup.requestDownload(target), { status: 'expired' });
+  assert.deepEqual(await setup.requestDownload(target), { status: 'locked' });
+  setup.event.allowed = false;
+  await assert.rejects(setup.requestDownload(target), setup.denied);
+  assert.equal(calls, 2);
 });
 
 test('attachment retry IPC accepts the exact peer, message and token and keeps feedback in the live renderer', async () => {

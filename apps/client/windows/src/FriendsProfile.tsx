@@ -57,6 +57,7 @@ export function getFriendsProfileAccess(): FriendsProfileAccess | null {
     previewFriendsRelayChoices, previewFriendsRelayRevocation, applyFriendsRelayChoice,
     friendsRelayEnrollmentPreview, friendsRelayEnrollmentApply,
     copyFriendsMessageText, saveFriendsAttachment, previewFriendsAttachment, queueFriendsAttachment, retryFriendsAttachment,
+    requestFriendsAttachmentDownload,
     actOnFriendsInteractiveMessage, createFriendsInteractiveMessage,
     getFriendsSystemAccess, onFriendsSystemAccessChanged,
     openFriendsConversation, resumeFriendsConversation, markFriendsConversationRead, setFriendsContactAlias,
@@ -103,6 +104,7 @@ export function getFriendsProfileAccess(): FriendsProfileAccess | null {
           actOnInteractiveMessage: actOnFriendsInteractiveMessage,
           createInteractiveMessage: createFriendsInteractiveMessage,
           retryAttachment: retryFriendsAttachment, previewAttachment: previewFriendsAttachment,
+          downloadAttachment: requestFriendsAttachmentDownload,
           setBookmark: setFriendsMessageBookmark, listBookmarks: listFriendsMessageBookmarks,
           notifications: getFriendsNotificationPreferences && setFriendsNotificationPreferences
             ? { get: getFriendsNotificationPreferences, set: setFriendsNotificationPreferences } : undefined,

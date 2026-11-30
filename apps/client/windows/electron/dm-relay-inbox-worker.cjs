@@ -33,6 +33,7 @@ function createRelayInboxWorker({ local, resolvePeer, processPage = processRelay
   let serial = 0;
   let timer;
   let stopped = false;
+  let nextRequestedWake = 0;
 
   function disconnect(route) {
     const inbox = route.inbox;
@@ -89,6 +90,19 @@ function createRelayInboxWorker({ local, resolvePeer, processPage = processRelay
     routes = new Map([...admitted].filter(([, route]) => route));
     schedule();
     return bounded;
+  }
+
+  function wake() {
+    if (stopped || !mayRead()) return;
+    const now = nowMs();
+    if (now < nextRequestedWake) return;
+    nextRequestedWake = now + Math.min(1000, idleDelayMs);
+    for (const route of routes.values()) {
+      if (route.failures > 0) continue;
+      if (route.active || route.cursor !== null) route.wakeAfterSweep = true;
+      else route.dueAtMs = Math.min(route.dueAtMs, now);
+    }
+    schedule();
   }
 
   function invalidate(leases) {
@@ -149,7 +163,9 @@ function createRelayInboxWorker({ local, resolvePeer, processPage = processRelay
       if (mayProceed()) {
         route.cursor = page.nextCursor;
         route.failures = 0;
-        route.dueAtMs = nowMs() + (route.cursor === null ? idleDelayMs : pageDelayMs);
+        const wait = route.cursor === null && !route.wakeAfterSweep ? idleDelayMs : pageDelayMs;
+        if (route.cursor === null) route.wakeAfterSweep = false;
+        route.dueAtMs = nowMs() + wait;
       } else {
         disconnect(route);
         route.dueAtMs = nowMs() + idleDelayMs;
@@ -186,7 +202,7 @@ function createRelayInboxWorker({ local, resolvePeer, processPage = processRelay
     await Promise.allSettled([...running.values()].map(run => run.done));
   }
 
-  return Object.freeze({ replaceRoutes, stop });
+  return Object.freeze({ replaceRoutes, wake, stop });
 }
 
 module.exports = { createRelayInboxWorker };

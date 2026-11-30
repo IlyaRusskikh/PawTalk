@@ -230,12 +230,22 @@ function readDeliveryStatusRequest(request) {
 }
 
 function readConversationUpdateRequest(input) {
-  if (!input || typeof input !== 'object' || Reflect.ownKeys(input).length !== 3 ||
+  if (!input || typeof input !== 'object' || Array.isArray(input) ||
       !['peerId', 'token', 'cursor'].every(field => Object.hasOwn(input, field))) return null;
+  const withAttachments = Object.hasOwn(input, 'attachmentMessageIds');
+  if (Reflect.ownKeys(input).length !== (withAttachments ? 4 : 3)) return null;
   const { peerId, token, cursor } = input;
   if (typeof peerId !== 'string' || !profilePattern.test(peerId) || typeof token !== 'string' ||
       !cursorPattern.test(token) || typeof cursor !== 'string' || !cursorPattern.test(cursor)) return null;
-  return { peerId, token, updateCursor: cursor, cursor: null };
+  let attachmentMessageIds;
+  if (withAttachments) {
+    if (!Array.isArray(input.attachmentMessageIds) || !input.attachmentMessageIds.length ||
+        input.attachmentMessageIds.length > maxDeliveryStatusIds) return null;
+    attachmentMessageIds = [...input.attachmentMessageIds];
+    if (attachmentMessageIds.some(id => typeof id !== 'string' || !profilePattern.test(id)) ||
+        new Set(attachmentMessageIds).size !== attachmentMessageIds.length) return null;
+  }
+  return { peerId, token, updateCursor: cursor, cursor: null, attachmentMessageIds };
 }
 
 function readSearchRequest(request) {
@@ -361,6 +371,23 @@ function projectPage(page, includeReceivedAt = false, outgoingMode = false) {
     if (item.attachment !== undefined) {
       projection.attachment = projectHistoryAttachment(item.attachment);
       if (projection.text !== projection.attachment.name) throw new Error('Invalid Friends attachment text');
+    }
+    if (item.attachmentDownload !== undefined || item.attachmentExpiresAtMs !== undefined ||
+        item.attachmentRequestExpiresAtMs !== undefined) {
+      if (!projection.attachment || item.direction === 'outgoing' ||
+          !['remote', 'queued', 'expired'].includes(item.attachmentDownload) ||
+          (item.attachmentExpiresAtMs !== undefined && !validReceivedAt(item.attachmentExpiresAtMs))) {
+        throw new Error('Invalid Friends attachment availability');
+      }
+      projection.attachmentDownload = item.attachmentDownload;
+      if (item.attachmentExpiresAtMs !== undefined) projection.attachmentExpiresAtMs = item.attachmentExpiresAtMs;
+      if (item.attachmentRequestExpiresAtMs !== undefined) {
+        if (item.attachmentDownload !== 'queued' || !validReceivedAt(item.attachmentRequestExpiresAtMs) ||
+            !validReceivedAt(item.attachmentExpiresAtMs) || item.attachmentRequestExpiresAtMs > item.attachmentExpiresAtMs) {
+          throw new Error('Invalid Friends attachment request deadline');
+        }
+        projection.attachmentRequestExpiresAtMs = item.attachmentRequestExpiresAtMs;
+      }
     }
     if (outgoingMode && item.replyTo !== undefined) {
       const reply = item.replyTo;
@@ -786,7 +813,11 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
             originAuthorization: file.originAuthorization,
             recipientAuthorization: file.recipientAuthorization,
             routeRevision: file.routeRevision,
-            ...(typeof file.shouldDownload === 'function' && { shouldDownload: file.shouldDownload.bind(file) }),
+            ...(file.deferOriginals === true ? { async shouldDownload(tx, input) {
+              return typeof tx.isIncomingFileDownloadRequested === 'function' && await tx.isIncomingFileDownloadRequested({
+                ...input, pairRevision: pair.revision, friendSinceMs: pair.friendSinceMs, nowMs: now(),
+              }) === true;
+            } } : typeof file.shouldDownload === 'function' && { shouldDownload: file.shouldDownload.bind(file) }),
             mayReceive: () => requireCurrent() && file.mayReceive() === true,
           }) : undefined;
           const events = peer.interactive;
@@ -930,6 +961,41 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
   function saveAttachment(input, confirmDocument) {
     return runAttachmentAction(readAttachmentSelection(input, ['messageId']), confirmDocument,
       Boolean(attachmentFiles), saveAttachmentFromHistory);
+  }
+
+  function requestAttachmentDownload(input, confirmDocument) {
+    return runAttachmentAction(readAttachmentSelection(input, ['messageId']), confirmDocument,
+      Boolean(messaging?.inbox), async ({ peerId, messageId }, documentIsCurrent) => {
+        const epoch = revision;
+        const scope = deliverySlot;
+        let lease;
+        const live = () => allowed(epoch) && documentIsCurrent() && deliverySlot === scope && (!lease || lease === current);
+        try {
+          if (!live()) return { status: 'locked' };
+          if (scope?.peerId !== peerId) return { status: 'none' };
+          lease = await acquireAttachmentStore(epoch, scope.profileId);
+          if (!live()) return { status: 'locked' };
+          const { profileId, store } = lease;
+          const pairs = new FriendsPairStore({ storage: store, localProfileId: profileId });
+          const status = await store.transaction(async tx => {
+            const pair = await readCurrentFriend(tx, pairs, profileId, peerId);
+            if (!pair || pair.revision !== scope.pairRevision || pair.friendSinceMs !== scope.friendSinceMs) return 'none';
+            if (!live()) throw new AttachmentActionStopped('locked');
+            if (typeof tx.requestIncomingFileDownload !== 'function') return 'unavailable';
+            const result = await tx.requestIncomingFileDownload({ profileId, peerId, messageId, pairRevision: pair.revision,
+              friendSinceMs: pair.friendSinceMs, nowMs: now() });
+            await verifyBeforeCommit(profileId, epoch);
+            if (!live()) throw new AttachmentActionStopped('locked');
+            return result;
+          }, () => { if (!live()) throw new AttachmentActionStopped('locked'); });
+          if (!live()) return { status: 'locked' };
+          if (status === 'queued') lease.inbox?.worker?.wake();
+          return { status };
+        } catch (error) {
+          if (error instanceof AttachmentActionStopped) return { status: error.status };
+          return { status: live() ? 'unavailable' : 'locked' };
+        }
+      });
   }
 
   function withStoredAttachment(lease, selection, requireCurrent, use = record => record) {
@@ -2037,8 +2103,9 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       const pair = await readCurrentFriend(tx, pairs, profileId, peerId);
       if (!pair || pair.friendSinceMs !== friendSinceMs || pair.revision !== scope.pairRevision) return { status: 'none' };
       if (typeof tx.readConversationTimelineUpdates !== 'function') return { status: 'unavailable' };
+      const downloadPair = { pairRevision: pair.revision, friendSinceMs: pair.friendSinceMs };
       const delta = await tx.readConversationTimelineUpdates({ profileId, peerId, after: position.after,
-        limit: pageSize, nowMs: now() });
+        limit: pageSize, nowMs: now(), downloadPair });
       const { head, readThrough, firstUnread = head > readThrough ? readThrough + 1 : null } =
         await tx.readIncomingUnread({ profileId, peerId });
       if (!Number.isSafeInteger(delta?.through) || delta.through < position.after ||
@@ -2063,6 +2130,17 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         changedItems = changed.payload.items;
         interactiveAfter = changes.through;
         interactiveHasMore = changes.hasMore;
+      }
+      if (request.attachmentMessageIds && typeof tx.readIncomingFileDownloadHistoryItem === 'function') {
+        const attachmentUpdates = [];
+        const nowMs = now();
+        for (const messageId of request.attachmentMessageIds) {
+          if (!allowed(epoch) || deliverySlot !== scope) return { status: 'locked' };
+          const item = await tx.readIncomingFileDownloadHistoryItem({ profileId, peerId, messageId, nowMs, downloadPair });
+          if (item) attachmentUpdates.push(item);
+        }
+        const { payload: attachments } = projectPage({ items: attachmentUpdates, nextCursor: null });
+        changedItems = [...(changedItems ?? []), ...attachments.items];
       }
       if (!Array.isArray(delta.coverage)) throw new Error('Missing Friends conversation update coverage');
       const coverage = conversationCoverage(delta, payload.items);
@@ -2202,10 +2280,11 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       }
       if (!allowed(epoch)) return { status: 'locked' };
       const useTimeline = options.cursor === null || options.cursor.phase === 'timeline';
+      const downloadPair = { pairRevision: pair.revision, friendSinceMs };
       const timeline = useTimeline && typeof tx.readConversationTimeline === 'function'
-        ? await tx.readConversationTimeline({ ...options, peerId, nowMs: now() }) : null;
+        ? await tx.readConversationTimeline({ ...options, peerId, nowMs: now(), downloadPair }) : null;
       if (options.cursor?.phase === 'timeline' && !timeline) throw new Error('Friends conversation timeline is unavailable');
-      const page = timeline ?? await tx.readIncomingHistory({ ...options, peerId, includeCoverage: true });
+      const page = timeline ?? await tx.readIncomingHistory({ ...options, peerId, nowMs: now(), downloadPair, includeCoverage: true });
       const projected = projectPage(page, false, timeline === null ? false : 'delivery');
       const { payload, cursor } = await includeInteractiveHistory(tx, { profileId, peerId, epoch }, projected);
       if (!allowed(epoch)) return { status: 'locked' };
@@ -2814,6 +2893,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     initialize: () => read(undefined, 'initialize'),
     readBadgeSnapshot,
     saveAttachment,
+    requestAttachmentDownload,
     previewAttachment,
     queueAttachment,
     retryAttachment,
@@ -2888,6 +2968,7 @@ function registerFriendsHistoryIPC({ ipcMain, authorized, history, clipboard, ca
   });
   for (const [channel, fields, method, success, modal] of [
     ['friends-attachment-save', ['messageId'], 'saveAttachment', 'saved', true],
+    ['friends-attachment-request-download', ['messageId'], 'requestAttachmentDownload', 'queued', false],
     ['friends-attachment-queue', ['token'], 'queueAttachment', 'queued', true],
     ['friends-attachment-retry', ['messageId', 'token'], 'retryAttachment', 'queued', false],
   ]) {
@@ -2901,7 +2982,8 @@ function registerFriendsHistoryIPC({ ipcMain, authorized, history, clipboard, ca
       const result = await history[method](selection, confirm);
       authorized(event);
       if (!confirm()) return { status: 'locked' };
-      const accepted = [success, 'none', 'locked', ...(modal ? ['cancelled'] : [])];
+      const accepted = [success, 'none', 'locked', ...(modal ? ['cancelled'] : []),
+        ...(method === 'requestAttachmentDownload' ? ['expired'] : [])];
       const status = accepted.includes(result?.status) ? result.status : 'unavailable';
       if (modal && (status === success || status === 'unavailable')) {
         try { notify?.(status, method); } catch { /* The native window can close before feedback. */ }

@@ -29,9 +29,13 @@ type FriendsAttachmentPreviewResult = {
 } | { status: 'none' | 'unavailable' | 'locked' };
 type FriendsAttachmentQueueResult = { status: 'queued' | 'cancelled' | 'none' | 'locked' | 'unavailable' };
 type FriendsAttachmentRetryResult = { status: 'queued' | 'none' | 'locked' | 'unavailable' };
+type FriendsAttachmentDownloadResult = { status: 'queued' | 'expired' | 'none' | 'locked' | 'unavailable' };
 type FriendsHistoryContent = {
   text: string;
   attachment?: FriendsAttachment;
+  attachmentDownload?: 'remote' | 'queued' | 'expired';
+  attachmentExpiresAtMs?: number;
+  attachmentRequestExpiresAtMs?: number;
   interactive?: import('./FriendsInteractiveCard').FriendsInteractiveSnapshot;
 };
 type FriendsOutgoingMessage = {
@@ -151,6 +155,7 @@ interface Window {
     copyFriendsMessageText?(text: string): Promise<void>;
     saveFriendsAttachment?(input: { peerId: string; messageId: string }): Promise<FriendsAttachmentSaveResult>;
     previewFriendsAttachment?(input: { peerId: string; messageId: string; direction?: 'outgoing'; thumbnail?: true }): Promise<FriendsAttachmentPreviewResult>;
+    requestFriendsAttachmentDownload?(input: { peerId: string; messageId: string }): Promise<FriendsAttachmentDownloadResult>;
     queueFriendsAttachment?(input: { peerId: string; token: string }): Promise<FriendsAttachmentQueueResult>;
     actOnFriendsInteractiveMessage?(input: { peerId: string; token: string; messageId: string; direction: 'incoming' | 'outgoing';
       action: import('./FriendsInteractiveCard').FriendsInteractiveAction }): Promise<{ status: 'queued' } | Exclude<FriendsHistoryPage, { status: 'ready' }>>;
@@ -201,7 +206,7 @@ interface Window {
     setFriendsContactHidden?(peerId: string, hidden: boolean): Promise<FriendsContactHiddenResult>;
     saveFriendsDraft?(peerId: string, text: string, token: string): Promise<FriendsDraftSaveResult>;
     sendFriendsConversation?(peerId: string, text: string, token: string, replyTo?: FriendsReplyTarget): Promise<FriendsConversationSendResult>;
-    readFriendsConversationUpdates?(peerId: string, token: string, cursor: string): Promise<FriendsConversationUpdatesResult>;
+    readFriendsConversationUpdates?(peerId: string, token: string, cursor: string, attachmentMessageIds?: string[]): Promise<FriendsConversationUpdatesResult>;
     readFriendsDeliveryStatuses?(peerId: string, token: string, messageIds: string[]): Promise<FriendsConversationDeliveryResult>;
     listFriendsConversations?(cursor?: string | null): Promise<FriendsConversationPage>;
     listFriendsContacts?(cursor?: string | null, hiddenOnly?: true): Promise<FriendsDirectoryPage>;

@@ -36,6 +36,7 @@ contextBridge.exposeInMainWorld('desktop', {
   friendsRelayEnrollmentApply: token => ipcRenderer.invoke('friends-relay-enrollment-apply', token),
   readFriendsHistory: (peerId, cursor = null) => ipcRenderer.invoke('friends-history-read', { peerId, cursor }),
   saveFriendsAttachment: input => ipcRenderer.invoke('friends-attachment-save', input),
+  requestFriendsAttachmentDownload: input => ipcRenderer.invoke('friends-attachment-request-download', input),
   previewFriendsAttachment: input => ipcRenderer.invoke('friends-attachment-preview', input),
   queueFriendsAttachment: input => ipcRenderer.invoke('friends-attachment-queue', input),
   actOnFriendsInteractiveMessage: input => ipcRenderer.invoke('friends-interactive-act', input),
@@ -65,8 +66,9 @@ contextBridge.exposeInMainWorld('desktop', {
   saveFriendsDraft: (peerId, text, token) => ipcRenderer.invoke('friends-conversation-draft-save', { peerId, text, token }),
   sendFriendsConversation: (peerId, text, token, replyTo) => ipcRenderer.invoke('friends-conversation-send',
     { peerId, text, token, ...(replyTo === undefined ? {} : { replyTo }) }),
-  readFriendsConversationUpdates: (peerId, token, cursor) =>
-    ipcRenderer.invoke('friends-conversation-updates', { peerId, token, cursor }),
+  readFriendsConversationUpdates: (peerId, token, cursor, attachmentMessageIds) =>
+    ipcRenderer.invoke('friends-conversation-updates', { peerId, token, cursor,
+      ...(attachmentMessageIds === undefined ? {} : { attachmentMessageIds }) }),
   readFriendsDeliveryStatuses: (peerId, token, messageIds) =>
     ipcRenderer.invoke('friends-conversation-delivery-status', { peerId, token, messageIds }),
   listFriendsConversations: (cursor = null) => ipcRenderer.invoke('friends-conversations-list', { cursor }),

@@ -41,10 +41,11 @@ function peerSignalKey(api, encoded) {
 // The file policy is supplied only by trusted main. A Relay capability
 // attests its own transport, so it cannot substitute for exact peer support.
 function createNativeFriendsDirectFiles({ api, devices, acquireRoute, attachments, clock = Date.now }) {
-  const { fileTTL, directory, supportsPeer, shouldDownload } = attachments ?? {};
+  const { fileTTL, directory, supportsPeer, shouldDownload, deferOriginals = false } = attachments ?? {};
   if (typeof api?.PublicKey?.deserialize !== 'function' || typeof devices?.get !== 'function' ||
       typeof acquireRoute !== 'function' || !isTime(fileTTL) || typeof directory !== 'function' ||
-      typeof supportsPeer !== 'function' || (shouldDownload !== undefined && typeof shouldDownload !== 'function') ||
+      typeof supportsPeer !== 'function' || typeof deferOriginals !== 'boolean' ||
+      (shouldDownload !== undefined && (typeof shouldDownload !== 'function' || deferOriginals)) ||
       typeof clock !== 'function') {
     throw new TypeError('Trusted Friends file support is required');
   }
@@ -141,7 +142,7 @@ function createNativeFriendsDirectFiles({ api, devices, acquireRoute, attachment
     if (typeof media !== 'string' || !path.isAbsolute(media) || !scope.requireCurrent()) return null;
     return Object.freeze({ directory: media, originAuthorization: scope.originAuthorization,
       recipientAuthorization: scope.recipientAuthorization, routeRevision: scope.routeRevision, mayReceive: scope.requireCurrent,
-      ...(shouldDownload && { shouldDownload }) });
+      ...(shouldDownload && { shouldDownload }), ...(deferOriginals && { deferOriginals }) });
   }
 
   const fileOutbox = Object.freeze({ authorizeLocal, resolveTargets, async getDeviceId({ profileId, signal }) {
