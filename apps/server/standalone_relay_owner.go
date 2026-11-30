@@ -130,7 +130,7 @@ func prepareStandaloneRelay(ctx context.Context, store *membershipStore, binding
 	}
 	directRoute := policy.directRoute
 	if consent != nil {
-		directRoute = authorizeStoredRelayDirectRoute
+		directRoute = authorizeConsentManagedRelayDirectRoute(consent.limits.policy)
 	}
 	if directRoute == nil {
 		return nil, nil, errRelayHostObservationDenied
