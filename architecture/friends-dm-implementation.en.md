@@ -474,6 +474,8 @@ The Windows verifier uses the same manifest and SQLite checks. It reads the exac
 
 Windows Manager has a private verification call for a separate restore candidate. It pins the selected installed Server executable against its verified digest, and passes a read-only handle for the candidate's generation directory to a one-shot Server process. The process verifies content and reports completion over its dedicated output. Native tests exercised handle inheritance and required both a successful process exit and the exact reply. The installed restore still needs to invoke this call as part of its stopped checkpoint transaction and select the candidate only after broker recovery and verification.
 
+The Windows native runtime can stage a private, already verified Community archive in a fresh candidate directory. It rejects volumes selected by either Manager or the service, reparse points in the destination path, linked archive entries and names that alias on Windows. It creates files exclusively and publishes the ownership marker after all file writes have been flushed. The staging path leaves service configuration and volume selection alone. Native filesystem tests used mocked ACL and service operations. Obtaining a final checkpoint from the installed Windows service and using this candidate in a full restore remain open.
+
 ### Linux Manager DM Relay overview
 
 The Linux TUI adds a DM Relay section with separate Community status and host recovery evidence, refresh, guidance and technical diagnostics. The host view uses the independent Manager record under the operation lock. Relay mode, intake and delivery stay unconfirmed until there is a verified live status source. A quarantined host record is shown separately from the running room's health.

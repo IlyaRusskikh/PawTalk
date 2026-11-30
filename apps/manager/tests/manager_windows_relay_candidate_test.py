@@ -1,0 +1,187 @@
+"""Restore a verified Windows Relay candidate without selecting or starting it."""
+import io
+import json
+import sys
+import tarfile
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'apps/manager/linux'))
+
+from pawtalk_manager.native import NativeRuntime
+
+
+class WindowsRelayCandidateTests(unittest.TestCase):
+    project = 'pawtalk-012345abcdef'
+    operation = 'a' * 64
+    room_files = {'state.json': b'{"name":"restored room"}', 'membership-v2.sqlite': b'archived membership data'}
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        self.runtime = NativeRuntime(self.root)
+        self.candidate = {'project': self.project, 'volume': self.project + '-restore-abcdef012345'}
+        self.data = self.runtime.data(self.candidate)
+        self.owner = self.data.with_name(self.data.name + '.owner')
+        self.current = self.data.with_name(self.project)
+        self.current.mkdir(parents=True)
+        (self.current / 'state.json').write_bytes(b'current room data')
+        self.runtime.control.mkdir()
+        self.selection = self.runtime.control / 'runtime.json'
+        self.original_selection = b'{"state":{"volume":"pawtalk-012345abcdef"}}'
+        self.selection.write_bytes(self.original_selection)
+        self.enterContext(patch('pawtalk_manager.native.admin', return_value=True))
+        for module in ('native', 'config'):
+            self.enterContext(patch(f'pawtalk_manager.{module}.secure'))
+        self.host = self.enterContext(patch('pawtalk_manager.native.host', side_effect=AssertionError('unexpected SCM request')))
+
+    def archive(self, *, files=None, members=(), mode='w'):
+        stream = io.BytesIO()
+        with tarfile.open(fileobj=stream, mode=mode, format=tarfile.USTAR_FORMAT) as archive:
+            for name, body in (self.room_files if files is None else files).items():
+                entry = tarfile.TarInfo(name)
+                entry.size = len(body)
+                archive.addfile(entry, io.BytesIO(body))
+            for entry, body in members:
+                archive.addfile(entry, io.BytesIO(body))
+        stream.seek(0)
+        return stream
+
+    def stage(self, source, *, state=None, operation=None, deadline=None):
+        return self.runtime.import_backup(self.candidate if state is None else state, source,
+                                          restore_operation=self.operation if operation is None else operation,
+                                          deadline=time.monotonic() + 20 if deadline is None else deadline)
+
+    def assert_room_unchanged(self):
+        self.assertEqual((self.current / 'state.json').read_bytes(), b'current room data')
+        self.assertEqual(self.selection.read_bytes(), self.original_selection)
+        self.host.assert_not_called()
+
+    def test_installs_files_in_a_separate_candidate_without_selecting_it(self):
+        directory = tarfile.TarInfo('attachments')
+        directory.type = tarfile.DIRTYPE
+        payload = b'ciphertext fixture'
+        cipher = tarfile.TarInfo('attachments/' + 'f' * 64)
+        cipher.size = len(payload)
+        with self.archive(members=((directory, b''), (cipher, payload))) as source:
+            self.stage(source)
+        self.assertEqual(self.owner.read_text(), self.project)
+        self.assertEqual((self.data / cipher.name).read_bytes(), payload)
+        for name, body in self.room_files.items():
+            self.assertEqual((self.data / name).read_bytes(), body)
+        self.assert_room_unchanged()
+
+    def test_rejects_case_conflicts_and_noncanonical_windows_member_names(self):
+        rejected = ('STATE.JSON', 'loose/CON.txt', 'loose/name:metadata', 'loose\\item', 'loose/name.', 'loose/name ')
+        for name in rejected:
+            with self.subTest(name=name), self.archive(files={**self.room_files, name: b'fixture'}) as source:
+                with self.assertRaises(ValueError):
+                    self.stage(source)
+                self.assertFalse(self.data.exists())
+                self.assertFalse(self.owner.exists())
+        with self.archive(files={**self.room_files, 'folder/a': b'a', 'FOLDER/b': b'b'}) as source:
+            with self.assertRaises(ValueError):
+                self.stage(source)
+            self.assertFalse(self.data.exists())
+            self.assertFalse(self.owner.exists())
+        self.assert_room_unchanged()
+
+    def test_rejects_link_entries_and_requires_both_room_files(self):
+        for link_type in (tarfile.SYMTYPE, tarfile.LNKTYPE):
+            link = tarfile.TarInfo('linked-copy')
+            link.type = link_type
+            link.linkname = 'state.json'
+            with self.subTest(link_type=link_type), self.archive(members=((link, b''),)) as source:
+                with self.assertRaises(ValueError):
+                    self.stage(source)
+                self.assertFalse(self.owner.exists())
+        for absent in self.room_files:
+            with self.subTest(absent=absent), self.archive(files={name: body for name, body in self.room_files.items()
+                                                                 if name != absent}) as source:
+                with self.assertRaises(ValueError):
+                    self.stage(source)
+                self.assertFalse(self.owner.exists())
+        self.assertFalse(self.data.exists())
+        self.assert_room_unchanged()
+
+    def test_rejects_compressed_archive_and_expired_or_unqualified_operation(self):
+        with (self.archive(mode='w:gz') as compressed,
+              self.assertRaises((ValueError, tarfile.ReadError))):
+            self.stage(compressed)
+        with self.archive() as source:
+            for operation in ('', 'A' * 64, 'a' * 63):
+                with self.subTest(operation=operation), self.assertRaises(ValueError):
+                    self.stage(source, operation=operation)
+            with self.assertRaises((ValueError, TimeoutError)):
+                self.stage(source, deadline=time.monotonic() - 1)
+            with patch('pawtalk_manager.native.admin', return_value=False), self.assertRaises((ValueError, PermissionError)):
+                self.stage(source)
+        self.assertFalse(self.data.exists())
+        self.assertFalse(self.owner.exists())
+        self.assert_room_unchanged()
+
+    def test_refuses_to_reuse_an_existing_candidate_or_marker(self):
+        self.owner.write_bytes(b'existing marker')
+        with self.archive() as source, self.assertRaises((ValueError, FileExistsError)):
+            self.stage(source)
+        self.assertEqual(self.owner.read_bytes(), b'existing marker')
+        self.assertFalse(self.data.exists())
+        self.owner.unlink()
+        self.data.mkdir()
+        existing = self.data / 'existing'
+        existing.write_bytes(b'candidate from another operation')
+        with self.archive() as source, self.assertRaises((ValueError, FileExistsError)):
+            self.stage(source)
+        self.assertEqual(existing.read_bytes(), b'candidate from another operation')
+        self.assertFalse(self.owner.exists())
+        self.assert_room_unchanged()
+
+    def test_refuses_live_or_another_project_volume(self):
+        for volume in (self.project, 'pawtalk-abcdef012345-restore-abcdef012345'):
+            with self.subTest(volume=volume), self.archive() as source, self.assertRaises(ValueError):
+                self.stage(source, state={**self.candidate, 'volume': volume})
+        self.assertEqual(list(self.current.parent.iterdir()), [self.current])
+        self.assert_room_unchanged()
+
+    def test_refuses_to_recreate_a_selected_volume_missing_from_disk(self):
+        known_volume = {'volume': self.candidate['volume']}
+        records = {'installed.json': known_volume, 'runtime.json': {'state': known_volume}}
+        for name, record in records.items():
+            selected = self.runtime.control / name
+            data = json.dumps(record).encode('utf-8')
+            selected.write_bytes(data)
+            with self.subTest(name=name), self.archive() as source, self.assertRaises(ValueError):
+                self.stage(source)
+            self.assertEqual(selected.read_bytes(), data)
+            self.assertFalse(self.data.exists())
+            self.assertFalse(self.owner.exists())
+            if selected == self.selection:
+                selected.write_bytes(self.original_selection)
+            else:
+                selected.unlink()
+        self.assert_room_unchanged()
+
+    def test_interrupted_file_sync_does_not_publish_an_owner_or_select_the_candidate(self):
+        with (self.archive() as source,
+              patch('pawtalk_manager.native.os.fsync', side_effect=OSError('interrupted file sync')),
+              self.assertRaisesRegex(OSError, 'interrupted file sync')):
+            self.stage(source)
+        self.assertFalse(self.owner.exists())
+        self.assert_room_unchanged()
+
+    def test_existing_community_restore_still_accepts_ordinary_archive(self):
+        path = self.root / 'ordinary.tar'
+        with self.archive(files={'state.json': b'legacy room data'}) as source:
+            path.write_bytes(source.read())
+        self.runtime.import_backup(self.candidate, path)
+        self.assertEqual(self.owner.read_text(), self.project)
+        self.assertEqual((self.data / 'state.json').read_bytes(), b'legacy room data')
+        self.assert_room_unchanged()
+
+
+if __name__ == '__main__':
+    unittest.main()

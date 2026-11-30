@@ -14,7 +14,7 @@ from pathlib import Path
 from .config import atomic, save, source_file
 from .platforms import host, admin, protect, secure
 from .release import (
-    REPO, _read_relay_file, _read_relay_record, fetch,
+    REPO, _read_relay_file, _read_relay_record, fetch, read_relay_installation,
     require_compatible_relay_server, require_relay_recovery_artifact,
 )
 
@@ -464,11 +464,83 @@ class NativeRuntime:
         with open(destination,'r+b') as stream:
             os.fsync(stream.fileno())
 
-    def import_backup(self,state,source):
+    def import_backup(self,state,source,*,restore_operation=None,deadline=None):
+        if restore_operation is not None:
+            self._import_relay_candidate(state, source, restore_operation, deadline)
+            return
         self.create_volume(state)
         with tarfile.open(source) as archive:
             archive.extractall(self.data(state),filter='data')
         secure(self.data(state))
+
+    def _import_relay_candidate(self, state, source, operation, deadline):
+        from .controller import _remaining_relay_host_window
+        from .relay_checkpoint_archive import _valid_archive_deadline, _verify_room_archive_members
+
+        directory = self.data(state)
+        if (not admin() or not directory.is_absolute() or type(operation) is not str
+                or not re.fullmatch(r'[a-f0-9]{64}', operation) or not _valid_archive_deadline(deadline)
+                or not directory.name.startswith(state['project'] + '-restore-')):
+            raise ValueError('Invalid Windows Relay restore candidate scope')
+        for parent in (*reversed(directory.parents), self.control):
+            info = parent.lstat()
+            if (not stat.S_ISDIR(info.st_mode)
+                    or getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                raise ValueError('Unqualified Windows Relay restore parent directory')
+        installed = read_relay_installation(self.control)
+        runtime = _read_relay_record(self.control/'runtime.json', 4 * 1024 * 1024, 'Windows Server runtime selection')
+        selections = (installed, runtime.get('state') if runtime is not None else None)
+        if runtime is not None and selections[1] is None:
+            raise ValueError('Missing Windows Server runtime selection')
+        for selected in selections:
+            if selected is None:
+                continue
+            if (not isinstance(selected, dict) or not isinstance(selected.get('volume'), str)
+                    or selected['volume'].casefold() == directory.name.casefold()):
+                raise ValueError('Windows Relay restore candidate conflicts with selected volume')
+        # The stopped restore owner supplies the same private, verified stream
+        # through validation and extraction, under the Manager operation lock.
+        _verify_room_archive_members(source, deadline, windows=True)
+        marker = directory.with_name(directory.name + '.owner')
+        try:
+            marker.lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            raise ValueError('Windows Relay restore candidate owner already exists')
+        _remaining_relay_host_window(deadline, 'Windows Relay candidate import')
+        try:
+            directory.mkdir()
+        except FileExistsError as error:
+            raise ValueError('Windows Relay restore candidate already exists') from error
+        secure(directory)
+        created = {directory}
+
+        def add_member(entry, content=None):
+            path = directory.joinpath(*entry.name.split('/'))
+            parent = path if entry.isdir() else path.parent
+            pending = []
+            while parent not in created:
+                pending.append(parent)
+                parent = parent.parent
+            for part in reversed(pending):
+                part.mkdir()
+                created.add(part)
+            if content is None:
+                return
+            with path.open('xb') as destination:
+                while chunk := content.read(64 * 1024):
+                    _remaining_relay_host_window(deadline, 'Windows Relay candidate import')
+                    if destination.write(chunk) != len(chunk):
+                        raise OSError('Incomplete Windows Relay candidate write')
+                destination.flush()
+                os.fsync(destination.fileno())
+
+        _verify_room_archive_members(source, deadline, addfile=add_member, windows=True)
+        _remaining_relay_host_window(deadline, 'Windows Relay candidate import')
+        # The operation lock and exclusive volume creation reserve the marker.
+        # Publication uses the same protected atomic write as other volumes.
+        atomic(marker, state['project'].encode('ascii'))
 
     def compose(self,state,config,*args):
         if args == ('restart','server'):

@@ -6,6 +6,7 @@ import hashlib
 from io import BufferedReader, BytesIO, RawIOBase
 import json
 import math
+import ntpath
 import os
 import secrets
 import stat
@@ -528,13 +529,14 @@ def _read_recovery_pair(stream, operation_id, room_byte_limit):
     return receipt
 
 
-def _verify_room_archive_members(stream, deadline, *, output=None):
+def _verify_room_archive_members(stream, deadline, *, addfile=None, windows=False):
     """Check the inventory and optionally copy regular entries to a new archive."""
     stream.seek(0)
     members = set()
     files = set()
     parents = set()
     required = {'state.json', 'membership-v2.sqlite'}
+    windows_paths = {}
     end = 0
     with tarfile.open(fileobj=stream, mode='r:') as archive:
         for member in archive:
@@ -548,6 +550,13 @@ def _verify_room_archive_members(stream, deadline, *, output=None):
                     or '\0' in name or member.size < 0 or (member.isdir() and member.size != 0)):
                 raise ValueError('Unsafe paired Community archive member')
             members.add(name)
+            if windows and name:
+                if any('\\' in part or ntpath.isreserved(part) for part in parts):
+                    raise ValueError('Unsafe Windows paired Community archive name')
+                for index in range(1, len(parts) + 1):
+                    path = '/'.join(parts[:index])
+                    if windows_paths.setdefault(path.casefold(), path) != path:
+                        raise ValueError('Conflicting Windows paired Community archive names')
             for index in range(1, len(parts)):
                 parent = '/'.join(parts[:index])
                 if parent in files:
@@ -558,7 +567,7 @@ def _verify_room_archive_members(stream, deadline, *, output=None):
                     raise ValueError('Conflicting paired Community archive paths')
                 files.add(name)
                 required.discard(name)
-            if output is not None and name:
+            if addfile is not None and name:
                 # Only the normalized path, type, file data and ordinary mode
                 # reach the extractor. Drop all upstream archive metadata.
                 entry = tarfile.TarInfo(name)
@@ -567,9 +576,9 @@ def _verify_room_archive_members(stream, deadline, *, output=None):
                 entry.size = member.size
                 if member.isfile():
                     with archive.extractfile(member) as content:
-                        output.addfile(entry, content)
+                        addfile(entry, content)
                 else:
-                    output.addfile(entry)
+                    addfile(entry)
             end = member.offset_data + (member.size + tarfile.BLOCKSIZE - 1) // tarfile.BLOCKSIZE * tarfile.BLOCKSIZE
     if required:
         raise ValueError('Paired Community archive lacks room identity or membership data')
@@ -671,7 +680,7 @@ def stage_relay_recovery_room(controller, operation_id, *, deadline, attachment_
             limit = 3 * os.fstat(room.fileno()).st_size + tarfile.RECORDSIZE
             output = _BoundedRoomArchiveOutput(normalized, limit, deadline)
             with tarfile.open(fileobj=output, mode='w|', format=tarfile.GNU_FORMAT, copybufsize=64 * 1024) as archive:
-                _verify_room_archive_members(room, deadline, output=archive)
+                _verify_room_archive_members(room, deadline, addfile=archive.addfile)
             normalized.seek(0)
             state = controller.state()
             volume = state['project'] + '-restore-' + secrets.token_hex(6)
