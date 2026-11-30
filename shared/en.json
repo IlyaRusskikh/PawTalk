@@ -1259,6 +1259,7 @@
   "Статус сообщения": "Message status",
   "В очереди": "Queued",
   "Сообщение сохранено на этом устройстве и ждёт отправки.": "The message is stored on this device and waiting to be sent.",
+  "Зашифрованное сообщение сохранено на этом устройстве и ждёт отправки.": "The encrypted message is stored on this device and waiting to be sent.",
   "Принято узлом": "Accepted by relay",
   "Узел подтвердил приём. Теперь ждём квитанцию устройства получателя.": "The relay confirmed receipt. The recipient’s device has yet to confirm delivery.",
   "Доставлено": "Delivered",
