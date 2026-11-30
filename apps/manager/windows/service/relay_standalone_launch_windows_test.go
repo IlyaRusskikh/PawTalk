@@ -627,6 +627,15 @@ func checkpointWindowsRelayFixture(t *testing.T, ctx context.Context, root, user
 	} else if err == nil || sample != "" {
 		t.Fatal("an unsupported installed Server supplied a runtime observation")
 	}
+	operationsQualified := runtimeBrokerLimit > 0 && os.Getenv("PAWTALK_TEST_RELAY_OPERATIONS_STATUS") == "1"
+	if operationsQualified {
+		result, err := call(windowsRelayObserveOperations, "")
+		verifyWindowsRelayOperationsFixture(t, result, err, runtimeBrokerLimit)
+	} else if runtimeBrokerLimit == 0 || os.Getenv("PAWTALK_TEST_RELAY_V1_RUNTIME_STATUS") == "1" {
+		if observed, err := call(windowsRelayObserveOperations, ""); observed != "" || err == nil {
+			t.Fatal("an unsupported writer supplied an operations observation")
+		}
+	}
 	operation, err := call(windowsRelayCaptureRoom, "")
 	if !errors.Is(err, errWindowsRelayCheckpointPair) || !windowsRelayLaunchHex(operation, 32) {
 		select {
@@ -643,6 +652,11 @@ func checkpointWindowsRelayFixture(t *testing.T, ctx context.Context, root, user
 	if observed, err := call(windowsRelayObserveRuntime, ""); observed != "" || err == nil {
 		t.Fatal("a retired writer supplied a runtime observation")
 	}
+	if operationsQualified {
+		if observed, err := call(windowsRelayObserveOperations, ""); observed != "" || err == nil {
+			t.Fatal("a retired writer supplied an operations observation")
+		}
+	}
 	if os.Getenv("PAWTALK_TEST_RELAY_V1_RUNTIME_STATUS") == "1" {
 		return
 	}
@@ -655,6 +669,46 @@ func checkpointWindowsRelayFixture(t *testing.T, ctx context.Context, root, user
 			t.Fatalf("publish retired checkpoint: %q, %v", retry, err)
 		}
 	}
+}
+
+func verifyWindowsRelayOperationsFixture(t *testing.T, attestation string, err error, runtimeBrokerLimit int64) {
+	t.Helper()
+	var result struct {
+		Sample struct {
+			Version           int
+			ObservedAt        int64 `json:"observedAtMs"`
+			CoverageStartedAt int64 `json:"coverageStartedAtMs"`
+			Windows           []struct {
+				Start   int64 `json:"startMs"`
+				Partial bool
+				Counts  map[string]int64
+			}
+			Metrics map[string]struct {
+				Value int64
+				Limit *int64
+			}
+		}
+	}
+	if err != nil || json.Unmarshal([]byte(attestation), &result) != nil {
+		t.Fatalf("installed worker did not authenticate the optional operations offer: %v", err)
+	}
+	sample := result.Sample
+	windows := sample.Windows
+	if sample.Version != 1 || sample.CoverageStartedAt < 1 || sample.ObservedAt < sample.CoverageStartedAt ||
+		len(windows) < 1 || len(windows) > 2 || !windows[len(windows)-1].Partial ||
+		windows[len(windows)-1].Start != sample.ObservedAt-sample.ObservedAt%60000 {
+		t.Fatalf("incorrect measured operations windows: %+v", sample)
+	}
+	var starts int64
+	for _, window := range windows {
+		starts += window.Counts["started"]
+	}
+	queue := sample.Metrics["queueBytes"]
+	if starts != 1 || queue.Limit == nil || *queue.Limit != runtimeBrokerLimit || queue.Value <= 0 ||
+		sample.Metrics["profiles"].Value != 2 {
+		t.Fatalf("operations do not describe the verified fixture run: %+v", sample)
+	}
+	t.Logf("authenticated operations: %d window(s), %d start, %d admitted profiles", len(windows), starts, sample.Metrics["profiles"].Value)
 }
 
 func copyWindowsRelayFixtureExecutable(t *testing.T, source, destination string) {

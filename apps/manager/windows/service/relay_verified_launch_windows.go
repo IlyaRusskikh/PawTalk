@@ -529,7 +529,7 @@ func serveWindowsRelayChildWithTerminal(ctx context.Context, child *windowsRelay
 			if sourceLive() && worker.context.Err() == nil && ctx.Err() == nil {
 				call, cancel := context.WithTimeout(request.ctx, windowsRelayRuntimeStatusTimeout)
 				cancelOnStop := context.AfterFunc(ctx, cancel)
-				reply = observeWindowsRelayChildRuntime(call, host, binding, terminal.stateBinding, secret)
+				reply = observeWindowsRelayChildRuntime(call, host, binding, terminal.stateBinding, secret, request.observation)
 				cancelOnStop()
 				cancel()
 				if !sourceLive() || worker.context.Err() != nil || ctx.Err() != nil {

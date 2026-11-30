@@ -18,16 +18,24 @@ import (
 const windowsRelayRuntimeStatusLimit = 4096
 const windowsRelayRuntimeStatusTimeout = 2 * time.Second
 
+type windowsRelayObservation byte
+
+const (
+	windowsRelayStatusObservation windowsRelayObservation = iota + 1
+	windowsRelayOperationsObservation
+)
+
 type windowsRelayRuntimeStatusRequest struct {
-	ctx   context.Context
-	reply chan []byte
+	ctx         context.Context
+	observation windowsRelayObservation
+	reply       chan []byte
 }
 
-func (launch *windowsRelayManagedLaunch) observeRuntime(ctx context.Context) []byte {
+func (launch *windowsRelayManagedLaunch) observeRuntime(ctx context.Context, observation windowsRelayObservation) []byte {
 	if launch.status == nil || ctx.Err() != nil {
 		return nil
 	}
-	request := windowsRelayRuntimeStatusRequest{ctx: ctx, reply: make(chan []byte, 1)}
+	request := windowsRelayRuntimeStatusRequest{ctx: ctx, observation: observation, reply: make(chan []byte, 1)}
 	select {
 	case launch.status <- request:
 	case <-launch.done:
@@ -45,7 +53,7 @@ func (launch *windowsRelayManagedLaunch) observeRuntime(ctx context.Context) []b
 	}
 }
 
-func (owner *windowsRelayResidentOwner) observeRuntime(ctx context.Context) []byte {
+func (owner *windowsRelayResidentOwner) observeRuntime(ctx context.Context, observation windowsRelayObservation) []byte {
 	owner.mu.Lock()
 	run := owner.run
 	owned := !owner.closing && run != nil && run.state() == windowsRelayResidentOwned
@@ -53,7 +61,7 @@ func (owner *windowsRelayResidentOwner) observeRuntime(ctx context.Context) []by
 	if !owned {
 		return nil
 	}
-	result := run.launch.observeRuntime(ctx)
+	result := run.launch.observeRuntime(ctx, observation)
 	owner.mu.Lock()
 	defer owner.mu.Unlock()
 	if owner.closing || owner.run != run || run.state() != windowsRelayResidentOwned || ctx.Err() != nil {
@@ -63,14 +71,24 @@ func (owner *windowsRelayResidentOwner) observeRuntime(ctx context.Context) []by
 }
 
 func observeWindowsRelayChildRuntime(ctx context.Context, host *windowsRelayHostPipe, binding windowsRelayWorkerBinding,
-	stateBinding string, secret [32]byte) []byte {
+	stateBinding string, secret [32]byte, observation windowsRelayObservation) []byte {
+	const statusDomain = "pawtalk-relay-runtime-status-reply-v1"
 	var extended [33]byte
-	extended[0] = 2 // Private offer marker for the optional disk resource snapshot.
+	domain := statusDomain
+	switch observation {
+	case windowsRelayStatusObservation:
+		extended[0] = 2 // Optional disk resource snapshot.
+	case windowsRelayOperationsObservation:
+		extended[0] = 3
+		domain = "pawtalk-relay-operations-reply-v1"
+	default:
+		return nil
+	}
 	if _, err := rand.Read(extended[1:]); err != nil {
 		return nil
 	}
-	result, cleanClose := observeWindowsRelayChildRuntimeOffer(ctx, host, binding, stateBinding, secret, extended[:])
-	if !cleanClose {
+	result, cleanClose := observeWindowsRelayChildRuntimeOffer(ctx, host, binding, stateBinding, secret, extended[:], domain)
+	if !cleanClose || observation != windowsRelayStatusObservation {
 		return result
 	}
 	// Only a previously authenticated peer closing before its first reply
@@ -79,12 +97,12 @@ func observeWindowsRelayChildRuntime(ctx context.Context, host *windowsRelayHost
 	if _, err := rand.Read(legacy[:]); err != nil {
 		return nil
 	}
-	result, _ = observeWindowsRelayChildRuntimeOffer(ctx, host, binding, stateBinding, secret, legacy[:])
+	result, _ = observeWindowsRelayChildRuntimeOffer(ctx, host, binding, stateBinding, secret, legacy[:], statusDomain)
 	return result
 }
 
 func observeWindowsRelayChildRuntimeOffer(ctx context.Context, host *windowsRelayHostPipe, binding windowsRelayWorkerBinding,
-	stateBinding string, secret [32]byte, nonce []byte) ([]byte, bool) {
+	stateBinding string, secret [32]byte, nonce []byte, domain string) ([]byte, bool) {
 	if ctx.Err() != nil || !windowsRelayProcessAlive(host.process) || !windowsRelayLaunchHex(stateBinding, 64) {
 		return nil, false
 	}
@@ -131,7 +149,7 @@ func observeWindowsRelayChildRuntimeOffer(ctx context.Context, host *windowsRela
 	payload := response[104:count]
 	digestPayload := sha256.Sum256(payload)
 	mac := hmac.New(sha256.New, secret[:])
-	for _, value := range []string{"pawtalk-relay-runtime-status-reply-v1", binding.Project, binding.RelayID,
+	for _, value := range []string{domain, binding.Project, binding.RelayID,
 		binding.Generation, binding.RuntimeID, strconv.FormatUint(revision, 10), operation, digest,
 		hex.EncodeToString(nonce), hex.EncodeToString(digestPayload[:])} {
 		var size [4]byte
