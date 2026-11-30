@@ -3,7 +3,8 @@
 const { randomBytes } = require('node:crypto');
 const { isDeepStrictEqual } = require('node:util');
 const { listFriendsConsentRefreshAnchorsFromTransaction, readFriendsConsentRefreshAnchorFromTransaction,
-  noteFriendsDirectRouteFromTransaction, readFriendsTrackedConsentFromTransaction, siblingConsentBinding, trackFriendsConsentFromTransaction } =
+  noteFriendsDirectRouteFromTransaction, readFriendsDirectRouteFromTransaction, readFriendsTrackedConsentFromTransaction,
+  siblingConsentBinding, trackFriendsConsentFromTransaction } =
   require('./friends-consent-revocations.cjs');
 const { createFriendsSignalPreKeyBundle } = require('./friends-signal-prekey-bundle.cjs');
 const { verifyFriendsSignalIdentityProof } = require('./friends-signal-identity.cjs');
@@ -378,7 +379,63 @@ function createFriendsAlternateDeviceRequests({ consent, api, clock = Date.now }
     }
   }
 
-  return Object.freeze({ list, request, advance });
+  async function withSendTarget({ storage, profileId, peerId, friendSinceMs, pairRevision, signal, requireCurrent, target }, work) {
+    if (![profileId, peerId].every(isDigest) || profileId === peerId || !isTime(friendSinceMs) || !isTime(pairRevision) ||
+        !signal || typeof requireCurrent !== 'function' || typeof consent.authorize !== 'function') return null;
+    const key = profileId + '.' + peerId;
+    const live = () => !signal.aborted && requireCurrent() === true;
+    const read = (tx, digest) => readFriendsDirectRouteFromTransaction(tx, { localProfileId: profileId, digest, nowMs: clock() });
+    try {
+      if (!live()) return null;
+      const { attempt, record } = await storage.transaction(async tx => {
+        const attempt = await readAttempt(tx, key, null, clock());
+        return { attempt, record: attempt?.promoted && attempt.offer ? await read(tx, attempt.offer.digest) : null };
+      });
+      if (!attempt?.promoted || !record?.active || !live()) return null;
+      const { offer, targetDeviceId, grantId, grantRevision, localRosterHead, peerRosterHead } = attempt;
+      const { context, binding, pin, authority: savedAuthority, bootstrapRole } = record.direct;
+      const expectedAuthority = { grantId, grantRevision, localRosterHead, peerRosterHead };
+      if (record.refreshOf || bootstrapRole !== 'initiator' || context.kind !== 'sibling' || context.localProfileId !== profileId ||
+          context.peerProfileId !== peerId || context.peerDeviceId !== targetDeviceId || context.requestId !== attempt.attemptId ||
+          context.friendSinceMs !== friendSinceMs || context.pairRevision !== pairRevision || context.expiresAtMs !== offer.routeExpiresAtMs ||
+          record.routeExpiresAtMs !== offer.routeExpiresAtMs || record.active.sendRevision !== 1 || record.active.receiveRevision !== 1 ||
+          !isDeepStrictEqual(context, offer.context) || !isDeepStrictEqual(savedAuthority, expectedAuthority) ||
+          binding !== siblingConsentBinding(context, 'initiator')) return null;
+      const authority = await consent.authorize({ operation: 'lookup', context, binding, storage, signal,
+        requireCurrent: live, expectedAuthority, localOnly: true });
+      if (!authority || authority.binding !== binding || !isDeepStrictEqual(authority.authority, expectedAuthority) ||
+          authority.peerDevice?.deviceId !== targetDeviceId || authority.peerDevice.peerProfileId !== peerId ||
+          authority.peerDevice.rosterHead !== peerRosterHead || !isTime(authority.expiresAtMs)) return null;
+      const expiresAtMs = Math.min(attempt.expiresAtMs, record.active.expiresAtMs, authority.expiresAtMs);
+      const current = () => live() && clock() < expiresAtMs;
+      const selection = Object.freeze({ deviceId: targetDeviceId, digest: record.digest, expiresAtMs });
+      if (!current() || (target !== undefined && !isDeepStrictEqual(target, selection))) return null;
+      const checked = () => current() && authority.requireCurrent();
+      return await authority.withCurrent(() => work(Object.freeze({
+        selection, localDeviceId: context.localDeviceId, rosterHead: peerRosterHead, route: context.route, requireCurrent: checked,
+        targets: Object.freeze([Object.freeze({ peerDeviceId: targetDeviceId, pin, bootstrapRole, expiresAtMs,
+          routeBinding: Object.freeze({ digest: record.digest, sendRevision: 1, receiveRevision: 1 }) })]),
+        async verifyTargets(tx) {
+          if (!checked() || !await authority.verifyPair(tx) ||
+              !isDeepStrictEqual(await readAttempt(tx, key, null, clock()), attempt)) return false;
+          const latest = await read(tx, record.digest);
+          return latest?.active?.sendRevision === 1 && latest.active.receiveRevision === 1 &&
+            latest.active.expiresAtMs === record.active.expiresAtMs && !latest.refreshOf &&
+            isDeepStrictEqual(latest.direct, record.direct) && checked();
+        },
+      })));
+    } catch (error) {
+      if (!live() || error instanceof AlternateAuthorityLost) return null;
+      throw error;
+    }
+  }
+
+  function listSendTarget(input) {
+    return withSendTarget(input, scope => input.storage.transaction(async tx =>
+      await scope.verifyTargets(tx) ? scope.selection : null));
+  }
+
+  return Object.freeze({ list, request, advance, listSendTarget, withSendTarget });
 }
 
 module.exports = { createFriendsAlternateDeviceRequests };

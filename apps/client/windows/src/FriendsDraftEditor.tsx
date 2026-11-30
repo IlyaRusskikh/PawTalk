@@ -3,6 +3,7 @@ import { messagePreview } from '../../../../shared/chat-format.mjs';
 import { Icon } from './Controls';
 import { FormattingTextarea } from './FormattingTextarea';
 import { MessageText } from './MessageText';
+import { Modal } from './Modal';
 import { t } from './i18n';
 import { Button } from './ui/Button';
 
@@ -10,7 +11,7 @@ const draftLimit = 4096;
 export type FriendsReplyTarget = { messageId: string; direction: 'incoming' | 'outgoing' };
 
 export function FriendsDraftEditor({ peerId, token, initialText, save, send, sendToken, queueAttachment, attachmentToken,
-  createInteractive, reply, onCancelReply, onClear, onUnavailable, openAlternateDevices }: {
+  createInteractive, reply, onCancelReply, onClear, onUnavailable, openAlternateDevices, alternateSend }: {
   peerId: string;
   token: string;
   initialText: string;
@@ -21,6 +22,11 @@ export function FriendsDraftEditor({ peerId, token, initialText, save, send, sen
   attachmentToken?: string;
   createInteractive?(kind: 'poll' | 'checklist'): void;
   openAlternateDevices?(trigger: HTMLButtonElement): void;
+  alternateSend?: {
+    target: FriendsAlternateSendTarget;
+    send(peerId: string, text: string, token: string, target: FriendsAlternateSendTarget): Promise<FriendsConversationSendResult>;
+    onDraftCleared(peerId: string, token: string, target: FriendsAlternateSendTarget): void;
+  };
   reply?: { target: FriendsReplyTarget; text: string; attachment?: true };
   onCancelReply?(): void;
   onClear(callback: () => void): () => void;
@@ -33,6 +39,9 @@ export function FriendsDraftEditor({ peerId, token, initialText, save, send, sen
   >('idle');
   const [attachmentStatus, setAttachmentStatus] = useState<'idle' | 'selecting' | 'queued' | 'error'>('idle');
   const [showPreview, setShowPreview] = useState(false);
+  const [alternateChoice, setAlternateChoice] = useState<FriendsAlternateSendTarget>();
+  const alternateButton = useRef<HTMLButtonElement>(null);
+  const restoreAlternateFocus = useRef<'trigger' | 'composer' | undefined>(undefined);
   const input = useRef<HTMLTextAreaElement>(null);
   const previewButton = useRef<HTMLButtonElement>(null);
   const restoreInputFocus = useRef(false);
@@ -48,6 +57,18 @@ export function FriendsDraftEditor({ peerId, token, initialText, save, send, sen
   const id = useId();
   const canSend = Boolean(send && sendToken);
   const canAttach = Boolean(queueAttachment && attachmentToken);
+  const canSendAlternate = canSend && !!alternateSend && !reply;
+  const showAlternateConfirm = canSendAlternate && alternateChoice && alternateChoice === alternateSend?.target;
+
+  useLayoutEffect(() => {
+    if (alternateChoice && !showAlternateConfirm) setAlternateChoice(undefined);
+    if (showAlternateConfirm || !restoreAlternateFocus.current) return;
+    const restore = restoreAlternateFocus.current;
+    restoreAlternateFocus.current = undefined;
+    if (restore === 'trigger' && alternateButton.current?.isConnected) alternateButton.current.focus();
+    else if (showPreview) previewButton.current?.focus();
+    else input.current?.focus();
+  }, [alternateChoice, showAlternateConfirm, showPreview]);
 
   useLayoutEffect(() => {
     const changed = previousReply.current !== reply?.target;
@@ -93,8 +114,8 @@ export function FriendsDraftEditor({ peerId, token, initialText, save, send, sen
     else setStatus(text ? 'saved' : 'idle');
   }, [initialText, text, token]);
 
-  async function persist(next: string) {
-    if (!active.current || document.hidden || !document.hasFocus() || next.length > draftLimit) return;
+  async function persist(next: string): Promise<boolean> {
+    if (!active.current || document.hidden || !document.hasFocus() || next.length > draftLimit) return false;
     const current = ++generation.current;
     const mayDisplay = () => active.current && current === generation.current && !document.hidden && document.hasFocus();
     if (next !== draft.current.text) draft.current = { text: next, revision: draft.current.revision + 1 };
@@ -102,17 +123,20 @@ export function FriendsDraftEditor({ peerId, token, initialText, save, send, sen
     setStatus('saving');
     try {
       const result = await save(peerId, next, token);
-      if (!mayDisplay()) return;
+      if (!mayDisplay()) return false;
       if (result.status === 'none' || result.status === 'locked' || result.status === 'identity-required') onUnavailable();
       else setStatus(result.status === 'saved' ? 'saved' : 'error');
+      return result.status === 'saved';
     } catch {
       if (mayDisplay()) setStatus('error');
+      return false;
     }
   }
 
-  async function submit() {
+  async function submit(alternate?: FriendsAlternateSendTarget) {
     const submitted = draft.current;
     if (!send || !sendToken || sendPending.current || attachmentPending.current || !submitted.text.trim() ||
+        (alternate ? !canSendAlternate || alternate !== alternateSend?.target : !!showAlternateConfirm) ||
         !active.current || document.hidden || !document.hasFocus()) return;
     const current = scope.current;
     const mayDisplay = () => active.current && current === scope.current && !document.hidden && document.hasFocus();
@@ -121,11 +145,16 @@ export function FriendsDraftEditor({ peerId, token, initialText, save, send, sen
     if (showPreview) previewButton.current?.focus();
     else input.current?.focus();
     try {
-      const result = reply ? await send(peerId, submitted.text, sendToken, reply.target) : await send(peerId, submitted.text, sendToken);
+      const result = alternate && alternateSend
+        ? await alternateSend.send(peerId, submitted.text, sendToken, alternate)
+        : await (reply ? send(peerId, submitted.text, sendToken, reply.target) : send(peerId, submitted.text, sendToken));
       if (!mayDisplay()) return;
       if (result.status === 'queued') {
         setSendStatus('queued');
-        if (draft.current.revision === submitted.revision) void persist('');
+        if (draft.current.revision === submitted.revision) {
+          if (!alternate) void persist('');
+          else if (await persist('') && mayDisplay()) alternateSend?.onDraftCleared(peerId, sendToken, alternate);
+        }
       } else if (result.status === 'recovered' || result.status === 'retry-ready' || result.status === 'signal-recovery-required') {
         setSendStatus(result.status);
       }
@@ -169,7 +198,12 @@ export function FriendsDraftEditor({ peerId, token, initialText, save, send, sen
     setShowPreview(false);
   }
 
-  return <form className="form-fields friends-draft-editor" aria-busy={sendStatus === 'sending' || attachmentStatus === 'selecting' || undefined}
+  function closeAlternate(restore: 'trigger' | 'composer') {
+    restoreAlternateFocus.current = restore;
+    setAlternateChoice(undefined);
+  }
+
+  return <><form className="form-fields friends-draft-editor" aria-busy={sendStatus === 'sending' || attachmentStatus === 'selecting' || undefined}
     onSubmit={event => { event.preventDefault(); void submit(); }}>
     {canSend && reply && <div className="member-compose-context chat-reply-draft">
       <Icon name="reply" size={16}/>
@@ -227,7 +261,17 @@ export function FriendsDraftEditor({ peerId, token, initialText, save, send, sen
       <Button type="button" onClick={() => createInteractive('poll')}>{t('Создать опрос')}</Button>
     </div>}
     {canSend
-      ? <div><Button type="submit" variant="primary" disabled={!text.trim() || sendStatus === 'sending' || attachmentStatus === 'selecting'}>{t('Отправить')}</Button></div>
+      ? <div className="friends-draft-send-actions">
+        <Button type="submit" variant="primary" disabled={!text.trim() || sendStatus === 'sending' || attachmentStatus === 'selecting'}>{t('Отправить')}</Button>
+        {canSendAlternate && <Button type="button" className="friends-alternate-send"
+          aria-haspopup="dialog" disabled={!text.trim() || sendStatus === 'sending' || attachmentStatus === 'selecting'}
+          onClick={event => {
+            if (active.current && !document.hidden && document.hasFocus() && !sendPending.current && !attachmentPending.current) {
+              alternateButton.current = event.currentTarget;
+              setAlternateChoice(alternateSend?.target);
+            }
+          }}>{t('Отправить на другое устройство')}</Button>}
+      </div>
       : <p id={id}>{t('Отправка пока недоступна. Черновик сохраняется на этом устройстве.')}</p>}
     {sendStatus === 'sending' && <p role="status">{t('Сохраняем сообщение в очереди…')}</p>}
     {sendStatus === 'queued' && <p role="status">{t('Сообщение добавлено в очередь.')}</p>}
@@ -256,5 +300,17 @@ export function FriendsDraftEditor({ peerId, token, initialText, save, send, sen
         void persist(text);
       }}>{t('Повторить')}</Button></div>
     </>}
-  </form>;
+  </form>
+    {showAlternateConfirm && <Modal title={t('Отправить на другое устройство')} onClose={() => closeAlternate('trigger')}>
+      <p>{t('Отправить текущий текст только на это устройство?')}</p>
+      <p dir="auto">{alternateChoice.label}</p>
+      <div className="modal-actions">
+        <Button type="button" onClick={() => closeAlternate('trigger')}>{t('Отмена')}</Button>
+        <Button type="button" variant="primary" onClick={() => {
+          closeAlternate('composer');
+          void submit(alternateChoice);
+        }}>{t('Отправить')}</Button>
+      </div>
+    </Modal>}
+  </>;
 }

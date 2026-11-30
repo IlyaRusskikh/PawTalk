@@ -1078,6 +1078,8 @@
   "Запросить подключение": "Request connection",
   "Подождать": "Wait",
   "Запросы на подключение": "Connection requests",
+  "Отправить на другое устройство": "Send to another device",
+  "Отправить текущий текст только на это устройство?": "Send the current text only to this device?",
   "Проверяем запросы…": "Checking requests…",
   "Не удалось загрузить запросы на подключение.": "Could not load connection requests.",
   "Нет запросов на подключение.": "There are no connection requests.",

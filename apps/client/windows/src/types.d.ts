@@ -128,6 +128,8 @@ type FriendsAlternateDeviceRequestResult = { status: 'requested' | 'unavailable'
 type FriendsAlternateInvitation = FriendsAlternateDevice & { authorized?: true };
 type FriendsAlternateInvitationsResult = { status: 'ready'; items: FriendsAlternateInvitation[] } | { status: 'unavailable' | 'locked' };
 type FriendsAlternateInvitationAcceptResult = { status: 'accepted' | 'unavailable' | 'locked' };
+type FriendsAlternateSendTarget = { status: 'ready'; token: string; label: string };
+type FriendsAlternateSendTargetResult = FriendsAlternateSendTarget | { status: 'unavailable' | 'locked' };
 type FriendsConversationUpdatesResult = {
   status: 'ready';
   items: Extract<FriendsHistoryPage, { status: 'ready' }>['items'];
@@ -218,6 +220,8 @@ interface Window {
     requestFriendsAlternateDevice?(peerId: string, token: string): Promise<FriendsAlternateDeviceRequestResult>;
     listFriendsAlternateInvitations?(peerId: string, token: string): Promise<FriendsAlternateInvitationsResult>;
     acceptFriendsAlternateInvitation?(peerId: string, token: string): Promise<FriendsAlternateInvitationAcceptResult>;
+    listFriendsAlternateSendTarget?(peerId: string, token: string): Promise<FriendsAlternateSendTargetResult>;
+    sendFriendsAlternateText?(peerId: string, text: string, token: string): Promise<FriendsConversationSendResult>;
     readFriendsConversationUpdates?(peerId: string, token: string, cursor: string, attachmentMessageIds?: string[]): Promise<FriendsConversationUpdatesResult>;
     readFriendsDeliveryStatuses?(peerId: string, token: string, messageIds: string[]): Promise<FriendsConversationDeliveryResult>;
     listFriendsConversations?(cursor?: string | null): Promise<FriendsConversationPage>;

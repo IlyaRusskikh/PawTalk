@@ -71,8 +71,14 @@ async function firstContactParty(fixture, name, api, native) {
   assert.equal(root.profileId, profileId);
   assert.equal(root.profileKey, authority.roster.root);
   assert.equal((await devices.get(profileId)).deviceId, deviceId);
+  const initialRoster = name === 'sibling' ? fixture.siblingInitialRoster : undefined;
+  if (initialRoster) {
+    const initial = await rosters.observe({ localProfileId: profileId, pinnedRoot: root.profileKey,
+      proof: initialRoster, nowMs: clock() });
+    assert.equal(initial.decision, 'accepted');
+  }
   const observed = await rosters.observe({ localProfileId: profileId, pinnedRoot: root.profileKey,
-    proof: authority.roster, nowMs: clock() });
+    proof: authority.roster, ...(initialRoster && { headProof: initialRoster }), nowMs: clock() });
   assert.equal(observed.decision, 'accepted');
   assert.equal(observed.head.digest, rosterHead);
   const database = path.join(temporary, `${name}.db`);

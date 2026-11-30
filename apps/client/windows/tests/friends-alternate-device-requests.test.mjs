@@ -10,9 +10,12 @@ import consentIndex from '../electron/friends-consent-revocations.cjs';
 import transactional from '../electron/dm-transactional-state.cjs';
 import identityApi from '../electron/friends-signal-identity.cjs';
 import prekeyApi from '../electron/friends-signal-prekey.cjs';
-import signalBindingApi from '../electron/dm-signal-binding.cjs';
 import signalLocalApi from '../electron/friends-signal-local-setup.cjs';
-import bootstrapApi from '../electron/friends-sibling-bootstrap-state.cjs';
+import directMessagingApi from '../electron/friends-native-direct-messaging.cjs';
+import outgoing from '../electron/dm-outgoing-text.cjs';
+import pendingText from '../electron/friends-pending-text.cjs';
+import friendsRoots from '../electron/friends-root-public.cjs';
+import friendsPairs from '../electron/friends-pair-store.cjs';
 
 const id = digit => digit.repeat(64);
 const namespace = 'friends-alt-device-requests';
@@ -22,7 +25,8 @@ const { DMTransactionalState } = transactional;
 
 async function verifyRequestRecovery(t, native, scenario, signalApi) {
   const profileId = id('1');
-  const peerId = id('2');
+  const peerRoot = Buffer.alloc(32, 2).toString('base64url');
+  const peerId = friendsRoots.friendsProfileIdForRoot(peerRoot);
   const anchorDigest = id('3');
   const { privateKey: devicePrivateKey, publicKey: devicePublicKey } = generateKeyPairSync('ed25519');
   const deviceKey = devicePublicKey.export({ format: 'jwk' }).x;
@@ -250,20 +254,56 @@ async function verifyRequestRecovery(t, native, scenario, signalApi) {
     });
     if (signalApi) {
       const local = { profileId, deviceId: job.localDeviceId };
-      const registered = await signalLocalApi.ensureFriendsSignalIdentity({ api, storage, ...local, requireCurrent: input.requireCurrent, allowCreate: true });
-      local.registrationId = registered.registrationId;
-      const send = signalBindingApi.createDMSignalBinding({ api, local, peer: { profileId: peerId, deviceId: newDevice,
-        publicKey: api.PublicKey.deserialize(Buffer.from(signalPublicKey, 'base64url')) } });
-      const address = { senderProfileId: profileId, senderDeviceId: job.localDeviceId,
-        recipientProfileId: peerId, recipientDeviceId: newDevice, envelopeId: id('0') };
-      const wire = await storage.transaction(async tx => {
-        const bootstrap = await bootstrapApi.readSiblingBootstrap(tx, { api, profileId, digest: newDigest, route: job.route,
-          peerProfileId: peerId, peerDeviceId: newDevice, peerRosterHead, pin: signalPublicKey, nowMs });
-        assert.ok(bootstrap?.bundle);
-        await send(tx).prepareSession(bootstrap.bundle);
-        return send(tx).encryptMessage(address, Buffer.from('Alternate device Signal test'));
+      const pairs = new friendsPairs.FriendsPairStore({ storage, localProfileId: profileId });
+      assert(await pairs.compareAndSetPair(profileId, peerId, null, { peerRoot, peerTrust: 'tofu',
+        pair: { localProfileId: profileId, peerProfileId: peerId, blocked: false, closedThroughMs: 0, revision: job.pairRevision,
+          changedAtMs: job.friendSinceMs, friendSinceMs: job.friendSinceMs,
+          requests: [{ requestId: job.requestId, requestDigest: job.requestDigest, senderProfileId: profileId, recipientProfileId: peerId,
+            issuedAtMs: job.friendSinceMs - 1, expiresAtMs, status: 'accepted' }] } }));
+      await signalLocalApi.ensureFriendsSignalIdentity({ api, storage, ...local, requireCurrent: input.requireCurrent, allowCreate: true });
+      const roster = { authority: currentAuthority, localDeviceId: local.deviceId, rosterHead: peerRosterHead,
+        route: job.route, selectionRevision: job.selectionRevision, pairRevision: job.pairRevision, friendSinceMs: job.friendSinceMs,
+        expiresAtMs, deviceIds: [job.peerDeviceId, newDevice], requireCurrent: () => pairCurrent,
+        verifyPair: () => pairCurrent };
+      const messaging = directMessagingApi.createNativeFriendsDirectMessaging({ api, devices: { get: () => local },
+        consent: { ...consent, resolveTextRoster: () => roster, withTextRoster: (_input, work) => work(roster) },
+        requireCompleteTextRoster: true, textTTL: 5000, clock: () => nowMs });
+      const fresh = await storage.transaction(tx =>
+        consentIndex.readFriendsDirectRouteFromTransaction(tx, { localProfileId: profileId, digest: newDigest, nowMs }));
+      await messaging.acceptedConsent.onActiveSnapshot({
+        snapshot: { digest: fresh.digest, context: fresh.direct.context, binding: fresh.direct.binding },
+        storage, leaseSignal: input.signal, requireCurrent: input.requireCurrent,
       });
-      assert.equal(wire[0], api.CiphertextMessageType.PreKey);
+      const target = await messaging.alternateDevices.listSendTarget(input);
+      assert.deepEqual(target, { deviceId: newDevice, digest: newDigest, expiresAtMs });
+      const send = { store: storage, profileId, peerId, friendSinceMs: job.friendSinceMs, expectedPairRevision: job.pairRevision,
+        signal: input.signal, requireCurrent: input.requireCurrent, messageId: id('0'), text: 'Alternate device Signal test' };
+      const queue = () => outgoing.listStagedOutgoingDMText({ storage, senderProfileId: profileId, senderDeviceId: local.deviceId, nowMs });
+      assert.deepEqual(await messaging.stage(send), { status: 'unavailable' }, 'the former signed device is still in the strict roster');
+      assert.deepEqual((await queue()).items, []);
+      for (const changed of [{ deviceId: job.peerDeviceId }, { digest: anchorDigest }, { expiresAtMs: target.expiresAtMs - 1 }]) {
+        assert.deepEqual(await messaging.stageAlternate({ ...send, target: { ...target, ...changed } }), { status: 'unavailable' });
+      }
+      assert.deepEqual(await messaging.stageAlternate({ ...send, target }), { status: 'staged' });
+      const { items } = await queue();
+      assert.equal(items.length, 1);
+      assert.equal(items[0].messageId, send.messageId);
+      assert.equal(items[0].address.recipientDeviceId, newDevice);
+      const read = () => storage.transaction(tx =>
+        outgoing.readStagedOutgoingDMTextFromTransaction(tx, { storage, address: items[0].address, nowMs }));
+      const packet = await read();
+      assert.equal(packet.ciphertext[0], api.CiphertextMessageType.PreKey);
+      assert.deepEqual(await messaging.stageAlternate({ ...send, target }), { status: 'already-staged' });
+      assert.deepEqual(await read(), packet);
+      assert.deepEqual(await messaging.stageAlternate({ ...send, target, messageId: id('f') }), { status: 'unavailable' },
+        'another fresh message waits until the independent initial packet is acknowledged');
+      assert.deepEqual(await storage.transaction(tx => pendingText.listPendingFriendsTextFromTransaction(tx, {
+        localProfileId: profileId,
+      })), []);
+      pairCurrent = false;
+      assert.equal(await messaging.alternateDevices.listSendTarget(input), null);
+      assert.deepEqual(await messaging.stageAlternate({ ...send, target }), { status: 'unavailable' });
+      assert.deepEqual((await queue()).items, items);
     }
     return;
   }
@@ -301,6 +341,6 @@ test('native SQLCipher reopens the exact alternate invitation attempt', { skip: 
 for (const scenario of ['lost-confirmation', 'expired-unconfirmed', 'revoked', 'renewed-half']) {
   test('alternate initiator advancement checks ' + scenario, t => verifyRequestRecovery(t, undefined, scenario));
 }
-test('alternate confirmation recovery constructs its own libsignal PreKey session from native storage', {
+test('native alternate send uses a distinct libsignal PreKey packet while the old device remains in the roster', {
   skip: !signalPath || !nativePath,
 }, t => verifyRequestRecovery(t, createRequire(import.meta.url)(nativePath), 'lost-confirmation', createRequire(import.meta.url)(signalPath)));

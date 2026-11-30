@@ -40,6 +40,16 @@ func TestRelayFriendsFanoutRecoverReceiptElectronNativeHTTPS(t *testing.T) {
 	testRelayMailboxClientHTTPSWithConsent(t, false, "", nativeRelayElectron(t), true, "", "fanout-recover-receipt")
 }
 
+func TestRelayFriendsAlternateElectronNativeHTTPS(t *testing.T) {
+	electron := nativeRelayElectron(t)
+	t.Run("signed-withdrawal", func(t *testing.T) {
+		testRelayMailboxClientHTTPSWithConsent(t, false, "", electron, true, "", "fanout-alternate")
+	})
+	t.Run("retained-offline", func(t *testing.T) {
+		testRelayMailboxClientHTTPSWithConsent(t, false, "", electron, true, "", "fanout-alternate-retained")
+	})
+}
+
 type relayFanoutRoster struct {
 	signer testMemberSigner
 	proof  relayRosterProof
@@ -109,7 +119,7 @@ func seedRelayFanoutConsent(t *testing.T, ctx context.Context, publisher relayDi
 
 func runRelayFriendsFanoutFixture(t *testing.T, ctx context.Context, electron string, fixture *relaySessionTestFixture,
 	mailbox relayDeviceMailbox, broker relaySignalQualificationBroker, sender, recipient relayFanoutRoster, sibling ed25519.PrivateKey,
-	collectSibling, recoverReceipt, interactive bool,
+	collectSibling, recoverReceipt, interactive, alternate, alternateRetained bool,
 ) {
 	t.Helper()
 	publisher := relayDirectConsentPublisher{gate: mailbox.gate, limits: mailbox.directConsent.limits}
@@ -128,6 +138,36 @@ func runRelayFriendsFanoutFixture(t *testing.T, ctx context.Context, electron st
 		policy.consentReceipt = recoverReceipt
 		mailbox.directConsent = &policy
 		mailbox.signalPreKeys = &relaySignalPreKeyPolicy{maxTotal: 4, maxPerDevice: 2}
+	}
+	var alternateDeadline int64
+	siblingRoster := recipient
+	if alternate {
+		mailbox.authorize = authorizeConsentManagedRelayDirectRoute(publisher.limits.policy)
+		previous := verifiedTestRelayRoster(t, recipient.proof)
+		var retainedDevices []ed25519.PrivateKey
+		if alternateRetained {
+			retainedDevices = append(retainedDevices, recipient.signer.device)
+		}
+		proof := signTestRelayRoster(t, recipient.signer.root, sibling, previous, fixture.now, retainedDevices...)
+		siblingRoster.proof = proof
+		siblingDevice = siblingRoster.participant(t, sibling)
+		if _, err := publisher.gate.change(ctx, strings.Repeat("e", 64), func(ctx context.Context, tx *sql.Tx) error {
+			old, err := loadRelayDirectConsentOfferByDigest(ctx, tx, fixture.scope, consents[0].Digest)
+			if err != nil {
+				return err
+			}
+			alternateDeadline = old.Terms.route.ExpiresAtMS
+			decision, err := observeRelayRoster(ctx, tx, fixture.scope, receiving.Device.ProfileID, fixture.now, 15*time.Minute, 4, proof,
+				func(context.Context, membershipIdentityQuery, relaypolicy.FriendCodeScope, string, time.Time) error {
+					return nil
+				})
+			if err == nil && decision != relayRosterAccepted {
+				return errRelayRosterDenied
+			}
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
 	}
 	observed := &relayFirstContactLostReply{next: newRelayMailboxHTTPHandler(mailbox, 8), bilateralConsent: true, historyDirect: true}
 	if recoverReceipt {
@@ -169,7 +209,8 @@ func runRelayFriendsFanoutFixture(t *testing.T, ctx context.Context, electron st
 		return relayFriendCodeClientAuthority{GrantID: roster.grant, GrantExpiresAtMS: fixture.now.Add(time.Hour).UnixMilli(),
 			Roster: roster.proof, RootKey: der}
 	}
-	primaryAuthority, peerAuthority := authority(sender), authority(recipient)
+	primaryAuthority, peerAuthority, siblingAuthority := authority(sender), authority(recipient), authority(siblingRoster)
+	defer clear(siblingAuthority.RootKey)
 	defer clear(primaryAuthority.RootKey)
 	defer clear(peerAuthority.RootKey)
 	senderDTO, receiverDTO, siblingDTO := device(sending, sender.signer.device), device(receiving, recipient.signer.device), device(siblingDevice, sibling)
@@ -182,7 +223,13 @@ func runRelayFriendsFanoutFixture(t *testing.T, ctx context.Context, electron st
 		"fanoutInteractive":    interactive,
 		"certPem":              string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certificate.Certificate[0]})),
 		"sender":               senderDTO, "recipient": receiverDTO, "sibling": siblingDTO,
-		"senderAuthority": primaryAuthority, "recipientAuthority": peerAuthority, "siblingAuthority": peerAuthority,
+		"senderAuthority": primaryAuthority, "recipientAuthority": peerAuthority, "siblingAuthority": siblingAuthority,
+	}
+	if alternate {
+		input["fanoutAlternate"] = true
+		input["fanoutAlternateRetained"] = alternateRetained
+		input["siblingInitialRoster"] = recipient.proof
+		input["originalRouteExpiresAtMs"] = alternateDeadline
 	}
 	for _, field := range []string{"senderStorageKey", "recipientStorageKey", "siblingStorageKey"} {
 		var key [32]byte
@@ -194,6 +241,10 @@ func runRelayFriendsFanoutFixture(t *testing.T, ctx context.Context, electron st
 	}
 	var result relayFanoutNativeResult
 	runRelayFanoutElectron(t, ctx, electron, input, &result)
+	if alternate {
+		verifyRelayAlternateFanout(t, ctx, fixture, sending.Device, receiving.Device, siblingDevice.Device, observed, broker, result)
+		return
+	}
 	if interactive {
 		verifyRelayInteractiveFanout(t, ctx, sending.Device, receiving.Device, siblingDevice.Device, observed, broker, result)
 		return
@@ -285,6 +336,58 @@ func runRelayFanoutElectron(t *testing.T, ctx context.Context, electron string, 
 	}
 	if err := json.Unmarshal(output, result); err != nil || !validHexID(result.MessageID, 64) {
 		t.Fatal("native Relay fanout did not report one logical message")
+	}
+}
+
+func verifyRelayAlternateFanout(t *testing.T, ctx context.Context, fixture *relaySessionTestFixture,
+	sender, removed, target relayDirectRoutePairDevice, observed *relayFirstContactLostReply,
+	broker relaySignalQualificationBroker, result relayFanoutNativeResult,
+) {
+	t.Helper()
+	if len(result.Receipts) != 1 || len(result.InteractiveReceipts) != 0 {
+		t.Fatal("native alternate route did not report exactly one device receipt")
+	}
+	receipt := result.Receipts[0]
+	if receipt.RecipientDeviceID != target.DeviceID || receipt.RecipientDeviceID == removed.DeviceID {
+		t.Fatal("native alternate route used the retired device address")
+	}
+	var digest string
+	if err := fixture.store.db.QueryRowContext(ctx, `SELECT terms_digest FROM main.relay_direct_route_consent
+		WHERE relay_id=? AND generation_id=? AND confirmations=3 AND (first_device=? OR second_device=?)`,
+		fixture.scope.RelayID, fixture.scope.GenerationID, target.DeviceID, target.DeviceID).Scan(&digest); err != nil {
+		t.Fatal(err)
+	}
+	expectedID := fanoutPhysicalEnvelopeID("pawtalk-friends-sibling-bootstrap-envelope-v1\x00",
+		digest+fixture.scope.GenerationID+sender.ProfileID+sender.DeviceID+target.ProfileID+target.DeviceID)
+	if receipt.EnvelopeID != expectedID || receipt.EnvelopeID == result.MessageID {
+		t.Fatal("native alternate route did not bind ciphertext to its own consent and device address")
+	}
+	observed.mu.Lock()
+	history := append([]relayNativeHistoryPacket(nil), observed.historyPackets...)
+	observed.mu.Unlock()
+	want := map[relayNativeHistoryPacket]bool{
+		{receipt.EnvelopeID, target.ProfileID, target.DeviceID, receipt.CiphertextDigest, 1}: true,
+		{receipt.EnvelopeID, sender.ProfileID, sender.DeviceID, receipt.ReceiptDigest, 1}:    true,
+	}
+	if len(history) != len(want) {
+		t.Fatalf("expected two addressed packets, found %d", len(history))
+	}
+	for _, row := range history {
+		if !want[row] {
+			t.Fatal("native alternate route changed ciphertext or used a foreign endpoint")
+		}
+		delete(want, row)
+	}
+	packets, err := broker.verifiedPackets(ctx)
+	if err != nil || len(packets) != 2 {
+		t.Fatalf("unexpected retained ciphertexts: count=%d, err=%v", len(packets), err)
+	}
+	seen := make(map[string]bool, 2)
+	for _, packet := range packets {
+		seen[packet] = true
+	}
+	if len(seen) != 2 || !seen[receipt.CiphertextDigest] || !seen[receipt.ReceiptDigest] {
+		t.Fatal("retained broker bytes differ from protected client receipts")
 	}
 }
 

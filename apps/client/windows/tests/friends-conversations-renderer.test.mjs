@@ -1917,6 +1917,101 @@ async function run() {
   check(!invitationDialog() && !shown('Запрос принят. Ожидаем подтверждения подключения.') && !shown('Late approval fixture'),
     'Late alternate approval leaked through the lock');
 
+  const addressedTargets = [];
+  const addressedSends = [];
+  window.desktop.listFriendsAlternateSendTarget = (...args) => deferred(addressedTargets, args);
+  window.desktop.sendFriendsAlternateText = (...args) => deferred(addressedSends, args);
+  const addressedTitle = 'Отправить на другое устройство';
+  const addressedButton = () => profile()?.querySelector('.friends-alternate-send');
+  const addressedDialog = () => document.querySelector('dialog[open][aria-label="' + addressedTitle + '"]');
+  const addressedAction = label => [...(addressedDialog()?.querySelectorAll('button') ?? [])]
+    .find(node => node.textContent.trim() === label);
+  const chooseAddressed = async () => {
+    (await until(() => addressedButton() && !addressedButton().disabled && addressedButton(), 'Missing addressed send action')).click();
+    await until(addressedDialog, 'Addressed send did not ask for confirmation');
+  };
+  const fixtureSend = 'ordinary-recovery-stays-valid';
+  const fixtureDraft = 'addressed-draft-token';
+  const addressDraft = 'Новое личное сообщение';
+  const addressReplacement = 'Оставить новый черновик';
+  const firstAddress = { status:'ready', label:'Устройство 8C21 <img src=x>', token:'private-addressed-one-shot' };
+  const secondAddress = { ...firstAddress, token:'private-addressed-next' };
+
+  await enterFriends([{ peerId }]);
+  const addressedOpen = opens.length;
+  await click(peerId);
+  (await request(opens, addressedOpen, [peerId, null])).resolve({
+    ...firstMessage, peerId, canReply:true, draft:addressDraft, draftToken:fixtureDraft, sendToken:fixtureSend,
+  });
+  (await request(addressedTargets, 0, [peerId, fixtureSend])).resolve({ status:'unavailable' });
+  await until(() => exactDraft(addressDraft) && button('Отправить'), 'Ordinary send disappeared before alternate target became ready');
+  check(!addressedButton() && addressedSends.length === 0, 'An unresolved or unavailable target enabled addressed sending');
+  publishDirectoryChange();
+  (await request(addressedTargets, 1, [peerId, fixtureSend])).resolve(firstAddress);
+  await chooseAddressed();
+  check(addressedSends.length === 0 && addressedDialog().textContent.includes(firstAddress.label) &&
+    !addressedDialog().querySelector('img') && !document.body.innerHTML.includes(firstAddress.token),
+    'Device confirmation sent prematurely or exposed nonpublic target data');
+  (await until(() => addressedAction('Отмена'), 'Missing addressed send cancel')).click();
+  await until(() => !addressedDialog() && document.activeElement === addressedButton(), 'Cancel did not restore addressed button focus');
+  check(exactDraft(addressDraft) && addressedSends.length === 0, 'Cancelling addressed send changed or queued draft');
+  messages().querySelector('[aria-label="Ответить"]').click();
+  const cancelAddressedQuote = await until(() => profile()?.querySelector('button[aria-label="Отменить ответ"]'), 'Reply did not attach');
+  check(!addressedButton(), 'Addressed action was available for a quoted reply');
+  cancelAddressedQuote.click();
+  await until(addressedButton, 'Cancelling a quote did not restore the addressed action');
+
+  const ordinarySendIndex = conversationSends.length;
+  check(sendEnter(), 'Ordinary Enter was lost while an alternate target was available');
+  (await request(conversationSends, ordinarySendIndex, [peerId, addressDraft, fixtureSend])).resolve({
+    status:'recovered', messageId:'a'.repeat(64), sendToken:fixtureSend,
+  });
+  await until(() => shown('Предыдущий ответ уже в очереди. Текущий текст остался в редакторе.'), 'Ordinary recovery was changed');
+  check(exactDraft(addressDraft) && addressedSends.length === 0, 'Ordinary recovery auto-sent or erased draft');
+
+  await chooseAddressed();
+  addressedAction('Отправить').click();
+  (await request(addressedSends, 0, [peerId, addressDraft, firstAddress.token])).resolve({ status:'unavailable' });
+  await until(() => shown(queueRejection), 'Addressed failure did not reuse safe send feedback');
+  check(exactDraft(addressDraft) && conversationSends.length === ordinarySendIndex + 1, 'Addressed failure fell back or erased draft');
+
+  await chooseAddressed();
+  addressedAction('Отправить').click();
+  const acceptedAddressed = await request(addressedSends, 1, [peerId, addressDraft, firstAddress.token]);
+  (await saveDraft(addressReplacement, fixtureDraft)).resolve({ status:'saved' });
+  acceptedAddressed.resolve({ status:'queued', messageId:'b'.repeat(64), sendToken:fixtureSend });
+  await until(() => shown(queuedNotice) && exactDraft(addressReplacement), 'Addressed receipt erased newer editor input');
+  check(addressedTargets.length === 2, 'Addressed send renewed its choice while a newer draft remained');
+  await chooseAddressed();
+  addressedAction('Отправить').click();
+  const queuedAddressed = await request(addressedSends, 2, [peerId, addressReplacement, firstAddress.token]);
+  const clearedAddress = draftSaves.length;
+  queuedAddressed.resolve({ status:'queued', messageId:'c'.repeat(64), sendToken:fixtureSend });
+  const pendingDraftClear = await request(draftSaves, clearedAddress, [peerId, '', fixtureDraft]);
+  await delay(30);
+  check(addressedTargets.length === 2, 'Addressed send renewed its choice before the empty draft was durable');
+  pendingDraftClear.resolve({ status:'saved' });
+  await until(() => shown(queuedNotice) && exactDraft(''), 'Addressed success did not clear the submitted draft');
+  (await request(addressedTargets, 2, [peerId, fixtureSend])).resolve(secondAddress);
+  const lockedDraft = 'Адресный черновик перед блокировкой';
+  (await saveDraft(lockedDraft, fixtureDraft)).resolve({ status:'saved' });
+  await chooseAddressed();
+  addressedAction('Отправить').click();
+  const lateAddressedSend = await request(addressedSends, 3, [peerId, lockedDraft, secondAddress.token]);
+  publishDirectoryChange();
+  const lateAddressedRead = await request(addressedTargets, 3, [peerId, fixtureSend]);
+  const beforePrivacyClear = draftSaves.length;
+  for (const listener of listeners) listener();
+  await until(() => !draftEditor() && !addressedButton(), 'Privacy clear left the addressed composer visible');
+  lateAddressedSend.resolve({ status:'queued', messageId:'d'.repeat(64), sendToken:fixtureSend });
+  lateAddressedRead.resolve({ ...firstAddress, label:'Late addressed target must stay private' });
+  await delay(35);
+  check(!addressedDialog() && !shown('Late addressed target must stay private') && !shown(lockedDraft) &&
+    addressedSends.length === 4 && draftSaves.length === beforePrivacyClear &&
+    conversationSends.length === ordinarySendIndex + 1, 'Late lookup or send result modified a protected draft after lock');
+  delete window.desktop.listFriendsAlternateSendTarget;
+  delete window.desktop.sendFriendsAlternateText;
+
   await enterFriends([{ peerId }]);
   const mixedOpen = opens.length;
   await click(peerId);

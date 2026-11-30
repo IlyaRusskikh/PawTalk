@@ -11,7 +11,8 @@ const { createNativeFriendsDirectMessaging } = require('../electron/friends-nati
 const { readPendingSiblingConsentIntentsFromTransaction } = require('../electron/friends-accepted-consent.cjs');
 const { listPendingFriendsTextFromTransaction } = require('../electron/friends-pending-text.cjs');
 const { createFriendsSiblingConsentRequestWorker } = require('../electron/friends-sibling-consent-request.cjs');
-const { createFriendsSiblingConsentReceiver } = require('../electron/friends-sibling-consent-receiver.cjs');
+const { createFriendsAlternateConsentReceiver, createFriendsSiblingConsentReceiver } = require('../electron/friends-sibling-consent-receiver.cjs');
+const { createFriendsAlternateDeviceRequests } = require('../electron/friends-alternate-device-requests.cjs');
 const { createFriendsSiblingSignalClaim } = require('../electron/friends-sibling-signal-claim.cjs');
 const { acceptedConsentBinding, listFriendsDirectRoutes, noteFriendsDirectRouteFromTransaction,
   queueFriendsConsentRevocationsFromTransaction, trackFriendsConsentFromTransaction } =
@@ -119,10 +120,10 @@ function lookupFixtureConsent(mailbox, commitment, signal) {
   } });
 }
 
-async function seedConsent({ party, peer, peerPin, mailbox, consent, friendSinceMs, route, clock, signal }) {
+async function seedConsent({ party, peer, peerPin, mailbox, consent, friendSinceMs, route, clock, signal, observed }) {
   const { profileId: localProfileId, deviceId: localDeviceId } = party.local;
   const { profileId: peerProfileId, deviceId: peerDeviceId } = peer.local;
-  const reply = await lookupFixtureConsent(mailbox, consent.digest, signal);
+  const reply = observed ?? await lookupFixtureConsent(mailbox, consent.digest, signal);
   assert.equal(reply.active, true);
   assert.ok(reply.sendRevision > 0 && reply.receiveRevision > 0 && reply.expiresAtMs > clock());
   const admissions = new FriendsRelayAdmissions({ storage: party.storage, profileId: localProfileId, clock });
@@ -487,8 +488,163 @@ async function runNativeTextFanout({ api, fixture, sender, recipients, route: in
     }
   }
 
+  async function runNativeAlternate() {
+    const [previous, target] = recipients;
+    const [old] = fixture.fanoutConsents;
+    const retained = fixture.fanoutAlternateRetained;
+    assert.equal(fixture.siblingAuthority.roster.record.devices.some(device => device.deviceId === previous.local.deviceId), retained);
+    const friendSinceMs = clock() - 10;
+    const oldSignal = previous.signal.signalPublicKey;
+    assert.notEqual(target.signal.signalPublicKey, oldSignal);
+    await seedPair({ party: sender, peer: previous, requestId: old.requestId, friendSinceMs, route, clock });
+    await seedPair({ party: target, peer: sender, requestId: old.requestId, friendSinceMs, route, clock });
+    const observe = (party, peer, proof) => party.rosters.observe({ localProfileId: party.local.profileId,
+      pinnedRoot: peer.root.profileKey, nowMs: clock(), proof });
+    assert.equal((await observe(sender, previous, fixture.recipientAuthority.roster)).decision, 'accepted');
+    assert.equal((await observe(target, sender, fixture.senderAuthority.roster)).decision, 'accepted');
+
+    function proofFor(party, name) {
+      const raw = Buffer.from(fixture[name].deviceKey, 'base64');
+      try {
+        return signFriendsSignalIdentityProof({ ...party.local, rosterHead: party.expected.rosterHead,
+          signalPublicKey: party.signal.signalPublicKey, devicePrivateKey: createPrivateKey({ key: raw, type: 'pkcs8', format: 'der' }) });
+      } finally { raw.fill(0); }
+    }
+    const oldPin = await fixturePin(api, sender, previous, proofFor(previous, 'recipient'), clock);
+    // Seed the protected observation from before the already committed signed
+    // roster update. No old device session or Signal state is imported.
+    await seedConsent({ party: sender, peer: previous, peerPin: oldPin, consent: old, friendSinceMs, route, clock, signal,
+      observed: { active: true, sendRevision: 1, receiveRevision: 1, expiresAtMs: fixture.originalRouteExpiresAtMs } });
+    for (const [party, name] of [[sender, 'sender'], [target, 'sibling']]) {
+      const mailbox = await openRelayMailbox({ origin: route.origin, expected: party.expected, signal, openTLS,
+        signChallenge: challenge => party.devices.signRelayChallenge({ ...challenge, clock }) });
+      setupMailboxes.push(mailbox);
+      await mailbox.publishSignalIdentity(proofFor(party, name));
+    }
+    assert.deepEqual(await lookupFixtureConsent(setupMailboxes[0], old.digest, signal), { active: false });
+    await assert.rejects(() => lookupFixtureConsent(setupMailboxes[1], old.digest, signal), { code: 'DM_RELAY_MAILBOX_DENIED' });
+
+    const makeConsent = party => createFriendsNativeConsentProvider({ credentials: party.credentials, friendsIdentity: party.identity,
+      now: clock, openTLS, trackRevocations: true });
+    const outgoing = createFriendsAlternateDeviceRequests({ consent: makeConsent(sender), api, clock });
+    const incoming = createFriendsAlternateConsentReceiver({ consent: makeConsent(target), api, clock, openTLS,
+      identity: target.identity, devices: target.devices, rosters: target.rosters });
+    const send = { storage: sender.storage, profileId: sender.local.profileId, peerId: target.local.profileId,
+      friendSinceMs, pairRevision, anchorDigest: old.digest, signal, requireCurrent };
+    const receive = { storage: target.storage, profileId: target.local.profileId, peerId: sender.local.profileId, signal, requireCurrent };
+    try {
+      const offered = await outgoing.list(send);
+      assert.deepEqual(offered?.deviceIds, [target.local.deviceId]);
+      assert.equal(offered.authority.peerRosterHead, target.expected.rosterHead);
+      assert.equal(await outgoing.request(send, { ...offered, deviceId: target.local.deviceId }), true);
+      const listed = await incoming.list(receive);
+      assert.equal(listed.status, 'ready');
+      assert.equal(listed.items.length, 1);
+      assert.deepEqual(await incoming.advance(receive), { committed: 0 });
+      const accepted = await incoming.accept({ ...receive, token: listed.items[0].token });
+      assert.equal(accepted.status, 'ready');
+      assert.notEqual(accepted.digest, old.digest);
+      assert.equal(accepted.localRosterHead, target.expected.rosterHead);
+      assert.deepEqual(await lookupFixtureConsent(setupMailboxes[0], accepted.digest, signal), { active: false });
+      assert.deepEqual(await incoming.advance(receive), { committed: 0 });
+      assert.deepEqual(await lookupFixtureConsent(setupMailboxes[0], accepted.digest, signal), { active: false });
+      assert.deepEqual(await outgoing.advance(send), { committed: 0 }, 'the ordinary pool is initially empty');
+      assert.equal((await lookupFixtureConsent(setupMailboxes[0], accepted.digest, signal)).active, true);
+      assert.deepEqual(await incoming.advance(receive), { committed: 1 });
+      await publishSiblingPreKey(target);
+      assert.deepEqual(await outgoing.advance(send), { committed: 1 });
+      const senderRoutes = await listFriendsDirectRoutes({ storage: sender.storage, localProfileId: sender.local.profileId, nowMs: clock() });
+      const current = senderRoutes.find(item => item.digest === accepted.digest);
+      assert.equal(current.peerDeviceId, target.local.deviceId);
+      assert.equal(current.direct.pin, target.signal.signalPublicKey);
+      assert.notEqual(current.direct.pin, oldPin);
+    } finally {
+      incoming.invalidate();
+    }
+    for (const mailbox of setupMailboxes.splice(0)) mailbox.close();
+
+    let history = await startHistory(sender, false);
+    const { peerId } = send;
+    const before = await history.conversation({ peerId });
+    assert.equal(before.status, 'ready');
+    let ordinaryId;
+    let queued;
+    if (retained) {
+      const ordinary = await history.sendConversation({ peerId, token: before.sendToken, text: 'Wait for the original device' });
+      assert.equal(ordinary.status, 'queued');
+      ordinaryId = ordinary.messageId;
+      const current = await history.conversation({ peerId });
+      assert.deepEqual(await history.saveConversationDraft({ peerId, token: current.draftToken, text }), { status: 'saved' });
+      const targetChoice = await history.listAlternateSendTarget({ peerId, token: current.sendToken }, () => true);
+      assert.equal(targetChoice.status, 'ready');
+      queued = await history.sendAlternateText({ peerId, token: targetChoice.token, text }, () => true);
+      assert.notEqual(queued.messageId, ordinaryId);
+    } else {
+      queued = await history.sendConversation({ peerId, token: before.sendToken, text });
+    }
+    assert.equal(queued.status, 'queued');
+    messageId = queued.messageId;
+    let packet;
+    const stageTimeout = Date.now() + 10_000;
+    while (!packet) {
+      const page = await listStagedOutgoingDMText({ storage: sender.storage, senderProfileId: sender.local.profileId,
+        senderDeviceId: sender.local.deviceId, nowMs: clock() });
+      packet = page.items.find(item => item.messageId === messageId);
+      if (!packet) {
+        assert.ok(Date.now() < stageTimeout, 'explicit new route should stage while retired device is offline');
+        await delay(35, undefined, { signal });
+      }
+    }
+    assert.equal(packet.address.recipientDeviceId, target.local.deviceId);
+    const staged = await readOutgoing(packet.address);
+    assert.equal(staged.ciphertext[0], api.CiphertextMessageType.PreKey);
+    assert.equal(staged.receiptDigest, null);
+
+    await stopHistory(sender);
+    sender.storage = sender.open('open');
+    assert.deepEqual(await readOutgoing(packet.address), staged);
+    history = await startHistory(sender, false);
+    if (retained) {
+      const reopened = await history.conversation({ peerId });
+      assert.equal(reopened.draft, text, 'a lost UI acknowledgement leaves its original draft');
+      const ordinaryRetry = await history.sendConversation({ peerId, token: reopened.sendToken, text });
+      assert.equal(ordinaryRetry.status, 'recovered');
+      assert.equal(ordinaryRetry.messageId, messageId, 'ordinary Send cannot duplicate the addressed copy');
+      const targetChoice = await history.listAlternateSendTarget({ peerId, token: reopened.sendToken }, () => true);
+      assert.equal(targetChoice.status, 'ready');
+      const again = await history.sendAlternateText({ peerId, token: targetChoice.token, text }, () => true);
+      assert.equal(again.status, 'queued');
+      assert.equal(again.messageId, messageId, 'the cold retry must not prepare another message');
+      assert.deepEqual(await history.saveConversationDraft({ peerId, token: reopened.draftToken, text: '' }), { status: 'saved' });
+      assert.deepEqual(await readOutgoing(packet.address), staged);
+    }
+    const targetHistory = await startHistory(target, false);
+    const settled = await waitForReceipt(target, packet.address, targetHistory);
+    assert.deepEqual(settled.ciphertext, staged.ciphertext);
+    assert.equal((await history.conversation({ peerId })).items[0].deliveryStatus, 'device-delivered');
+    await Promise.all([stopHistory(sender), stopHistory(target)]);
+    sender.storage = sender.open('open');
+    target.storage = target.open('open');
+    const saved = await readReceived(target, packet.address);
+    assert.equal(await readReceived(previous, { ...packet.address, recipientDeviceId: previous.local.deviceId }), null);
+    assert.deepEqual(await readOutgoing(packet.address), settled);
+    assert.equal(digest(saved.receipt), settled.receiptDigest);
+    if (ordinaryId) {
+      const pending = await sender.storage.transaction(tx => listPendingFriendsTextFromTransaction(tx, {
+        localProfileId: sender.local.profileId, localDeviceId: sender.local.deviceId,
+      }));
+      assert.ok(pending.some(item => item.messageId === ordinaryId), 'the ordinary send remains pending after delivery to B2');
+      const page = await listStagedOutgoingDMText({ storage: sender.storage, senderProfileId: sender.local.profileId,
+        senderDeviceId: sender.local.deviceId, nowMs: clock() });
+      assert.ok(!page.items.some(item => item.messageId === ordinaryId), 'the ordinary intent never enters the alternate route');
+    }
+    return { fanoutMessageId: messageId, fanoutReceipts: [{ recipientDeviceId: target.local.deviceId,
+      envelopeId: packet.address.envelopeId, ciphertextDigest: saved.digest, receiptDigest: settled.receiptDigest }] };
+  }
+
   let messageId;
   try {
+    if (fixture.fanoutAlternate) return await runNativeAlternate();
     for (const [index, party] of parties.entries()) {
       const source = fixture[names[index]];
       const raw = Buffer.from(source.deviceKey, 'base64');

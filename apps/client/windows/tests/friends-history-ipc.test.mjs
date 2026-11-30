@@ -35,6 +35,8 @@ const alternateDevicesChannel = 'friends-alternate-devices';
 const alternateRequestChannel = 'friends-alternate-request';
 const alternateInvitationsChannel = 'friends-alternate-invitations';
 const alternateAcceptChannel = 'friends-alternate-accept';
+const alternateSendTargetChannel = 'friends-alternate-send-target';
+const alternateSendChannel = 'friends-alternate-send';
 const copyTextChannel = 'friends-message-text-copy';
 const saveAttachmentChannel = 'friends-attachment-save';
 const queueAttachmentChannel = 'friends-attachment-queue';
@@ -89,6 +91,8 @@ function fixture(read = async () => page, mayReply = () => true,
       requestAlternateDevice: attachment.alternateRequest,
       listAlternateInvitations: attachment.alternateInvitations,
       acceptAlternateInvitation: attachment.alternateAccept,
+      listAlternateSendTarget: attachment.alternateSendTarget,
+      sendAlternateText: attachment.alternateSend,
       saveAttachment: attachment.save,
       requestAttachmentDownload: attachment.requestDownload,
       queueAttachment: attachment.queue,
@@ -214,7 +218,8 @@ function fixture(read = async () => page, mayReply = () => true,
     contactsChannel, aliasChannel, favoriteChannel, hiddenChannel,
     requestsChannel, resolveRequestChannel, blockedChannel, relationshipGetChannel, relationshipChangeChannel,
     initializeChannel, alternateDevicesChannel, alternateRequestChannel, alternateInvitationsChannel, alternateAcceptChannel,
-    copyTextChannel, saveAttachmentChannel, requestDownloadChannel, queueAttachmentChannel, retryAttachmentChannel, previewAttachmentChannel]);
+    alternateSendTargetChannel, alternateSendChannel, copyTextChannel, saveAttachmentChannel, requestDownloadChannel,
+    queueAttachmentChannel, retryAttachmentChannel, previewAttachmentChannel]);
   const handler = handlers.get(channel);
   return {
     event, reads, searches, removals, clears, bookmarks, lists, starts, checks, denied, directories, conversations,
@@ -225,6 +230,8 @@ function fixture(read = async () => page, mayReply = () => true,
     alternateRequest: (...args) => handlers.get(alternateRequestChannel)(event, ...args),
     alternateInvitations: (...args) => handlers.get(alternateInvitationsChannel)(event, ...args),
     alternateAccept: (...args) => handlers.get(alternateAcceptChannel)(event, ...args),
+    alternateSendTarget: (...args) => handlers.get(alternateSendTargetChannel)(event, ...args),
+    alternateSend: (...args) => handlers.get(alternateSendChannel)(event, ...args),
     copyText: (...args) => handlers.get(copyTextChannel)(event, ...args),
     saveAttachment: (...args) => handlers.get(saveAttachmentChannel)(event, ...args),
     requestDownload: (...args) => handlers.get(requestDownloadChannel)(event, ...args),
@@ -838,4 +845,34 @@ test('alternate invitations IPC keeps acceptance separate and does not reply aft
   assert.deepEqual(await api.alternateAccept({ peerId: request.peerId, token: invitation }), { status: 'locked' });
   assert.deepEqual(await api.alternateInvitations({ peerId: request.peerId, token }), { status: 'locked' });
   assert.equal(alternateAccept.mock.callCount(), 1);
+});
+
+test('addressed text IPC exposes an opaque capability and keeps quotes and raw device locators outside it', async t => {
+  const token = 'e'.repeat(32);
+  const choice = 'f'.repeat(32);
+  const peerId = request.peerId;
+  let current = true;
+  const selected = { status: 'ready', label: '••• 12345678', token: choice };
+  const alternateSendTarget = t.mock.fn(async (input, confirm) => {
+    assert.deepEqual(input, { peerId, token });
+    assert.equal(confirm(), true);
+    return selected;
+  });
+  const alternateSend = t.mock.fn(async (input, confirm) => {
+    assert.deepEqual(input, { peerId, token: choice, text: 'fresh' });
+    assert.equal(confirm(), true);
+    current = false;
+    return { status: 'queued', messageId: 'd'.repeat(64), sendToken: token };
+  });
+  const api = fixture(undefined, undefined, undefined,
+    { capture: () => ({ confirm: () => current }), alternateSendTarget, alternateSend });
+  assert.deepEqual(await api.alternateSendTarget({ peerId, token }), selected);
+  assert.equal(alternateSend.mock.callCount(), 0);
+  const send = { peerId, token: choice, text: 'fresh' };
+  assert.deepEqual(await api.alternateSend({ ...send, deviceId: 'a'.repeat(64) }), { status: 'unavailable' });
+  assert.deepEqual(await api.alternateSend({ ...send, replyTo: { messageId: 'd'.repeat(64), direction: 'outgoing' } }),
+    { status: 'unavailable' });
+  assert.deepEqual(await api.alternateSend(send), { status: 'locked' });
+  assert.deepEqual(await api.alternateSendTarget({ peerId, token }), { status: 'locked' });
+  assert.equal(alternateSend.mock.callCount(), 1);
 });

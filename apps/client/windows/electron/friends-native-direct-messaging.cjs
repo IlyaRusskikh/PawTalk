@@ -564,12 +564,15 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
       ...(requireCompleteTextRoster && { withRecipients: (input, work) => typeof consent.withTextRoster === 'function'
         ? withTextRecipients({ ...input, reconcileMissing: false }, work) : null }) });
   const alternateDevices = typeof consent.authorizeAlternate === 'function' ? createFriendsAlternateDeviceRequests({ api, consent, clock }) : null;
-  return Object.freeze({ ...(alternateDevices && { alternateDevices }), acceptedConsent: Object.freeze({ ...consent, onActiveSnapshot, refreshActiveRoutes,
+  return Object.freeze({ ...(alternateDevices && { alternateDevices: Object.freeze({
+    list: alternateDevices.list, request: alternateDevices.request, advance: alternateDevices.advance, listSendTarget: alternateDevices.listSendTarget,
+  }) }), acceptedConsent: Object.freeze({ ...consent, onActiveSnapshot, refreshActiveRoutes,
     ...(requestSiblingConsent && { trackSiblingConsentRequests: true }),
     ...(enableSiblingReceiptRecovery && { recoverSiblingReceipts: true }) }),
     ...createNativeFriendsDirectOutbox({ api, devices, acquireRoute, textTTL, clock, requireCompleteTextRoster,
       ...(typeof attachments?.supportsRecoveryPeer === 'function' && { supportsFileRecovery: attachments.supportsRecoveryPeer }),
       ...(enablePendingText && { withPendingTextRoster: consent.withTextRoster }),
+      ...(alternateDevices && { withAlternateSendTarget: alternateDevices.withSendTarget }),
       ...(typeof consent.resolveTextRoster === 'function' && { resolveTextRecipients }),
       ...(typeof consent.withTextRoster === 'function' && { withTextRecipients }) }),
     ...(files && { fileOutbox: files.fileOutbox }),

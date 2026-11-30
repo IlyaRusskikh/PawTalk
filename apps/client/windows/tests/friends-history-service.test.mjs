@@ -4305,3 +4305,132 @@ test('alternate confirmation worker advances both durable roles and drains on lo
   assert.deepEqual(events, ['recipient checked', 'initiator checked', 'recipient closed', 'store closed']);
   assert.equal(timeline.mock.callCount(), 0);
 });
+
+test('addressed send uses a fresh exact intent and preserves the ordinary conversation send token', async t => {
+  const setup = conversationFixture(t);
+  const friend = setup.peer();
+  const other = setup.peer();
+  await setup.setFriend(friend, 40);
+  await setup.setFriend(other, 41);
+  const target = { deviceId: id('7'), digest: id('8'), expiresAtMs: 101000 };
+  const scope = t.mock.fn(async input => {
+    assert.equal(input.peerId, friend.id);
+    assert.equal(input.requireCurrent(), true);
+    return target;
+  });
+  const ordinary = t.mock.fn(async () => ({ status: 'signal-recovery-required' }));
+  let loseReply = true;
+  let originalDocument = true;
+  const addressed = t.mock.fn(async input => {
+    assert.deepEqual(input.target, target);
+    assert.equal(input.peerId, friend.id);
+    assert.equal(input.text, 'fresh draft');
+    assert.equal(input.requireCurrent(), true);
+    await input.store.transaction(() => assert.equal(input.requireCurrent(), true));
+    if (loseReply) throw new Error('staging response lost');
+    return { status: 'staged' };
+  });
+  const service = setup.start({ stage: ordinary, stageAlternate: addressed, alternateDevices: { listSendTarget: scope } });
+  const peerId = friend.id;
+  const opened = await service.conversation({ peerId });
+  const request = { peerId, token: opened.sendToken, text: 'fresh draft' };
+  await service.saveConversationDraft({ peerId, token: opened.draftToken, text: request.text });
+  assert.deepEqual(await service.sendConversation(request), { status: 'signal-recovery-required' });
+  const ordinaryMessageId = ordinary.mock.calls[0].arguments[0].messageId;
+  const choice = await service.listAlternateSendTarget({ peerId, token: opened.sendToken }, () => originalDocument);
+  assert.deepEqual(choice, { status: 'ready', label: '••• 77777777', token: choice.token });
+  assert.notEqual(choice.token, opened.sendToken);
+  assert.deepEqual(await service.listAlternateSendTarget({ peerId, token: opened.sendToken }, () => originalDocument), choice);
+  assert.equal(addressed.mock.callCount(), 0);
+  assert.deepEqual(await service.sendAlternateText(request, () => true), { status: 'invalid-request' });
+  const explicit = { ...request, token: choice.token };
+  assert.deepEqual(await service.sendConversation(explicit), { status: 'invalid-request' });
+  assert.deepEqual(await service.sendAlternateText({ ...explicit, peerId: other.id }, () => true), { status: 'invalid-request' });
+  assert.deepEqual(await service.sendAlternateText(explicit, () => false), { status: 'locked' });
+  assert.deepEqual(await service.sendAlternateText(explicit, () => true), { status: 'unavailable' });
+  assert.notEqual(addressed.mock.calls[0].arguments[0].messageId, ordinaryMessageId);
+
+  originalDocument = false;
+  assert.deepEqual(await service.sendAlternateText(explicit, () => true), { status: 'unavailable' });
+  const reopened = await service.conversation({ peerId });
+  assert.equal(reopened.draft, request.text);
+  const next = await service.listAlternateSendTarget({ peerId, token: reopened.sendToken }, () => true);
+  assert.notEqual(next.token, choice.token);
+  loseReply = false;
+  const queued = await service.sendAlternateText({ ...explicit, token: next.token }, () => true);
+  assert.deepEqual(queued, { status: 'queued', messageId: addressed.mock.calls[0].arguments[0].messageId,
+    sendToken: reopened.sendToken });
+  assert.equal(addressed.mock.calls[1].arguments[0].messageId, queued.messageId);
+  assert.deepEqual(await service.sendAlternateText({ ...explicit, token: next.token }, () => true), queued);
+  await service.saveConversationDraft({ peerId, token: reopened.draftToken, text: '' });
+  assert.deepEqual(await service.sendAlternateText({ ...explicit, token: next.token }, () => true), { status: 'invalid-request' });
+  assert.equal(addressed.mock.callCount(), 2);
+  assert.equal(ordinary.mock.callCount(), 1);
+});
+
+test('cold addressed retry recovers the exact committed message and empty draft acknowledges it', async t => {
+  const committed = new Set();
+  const setup = conversationFixture(t, undefined, undefined, {
+    hasCommittedOutgoingIntent: async ({ messageId }) => committed.has(messageId),
+  });
+  const friend = setup.peer();
+  const peerId = friend.id;
+  await setup.setFriend(friend, 40);
+  const target = { deviceId: id('3'), digest: id('5'), expiresAtMs: 102000 };
+  const stageAlternate = t.mock.fn(async ({ messageId }) => {
+    committed.add(messageId);
+    return { status: 'staged' };
+  });
+  const stage = t.mock.fn(async () => ({ status: 'unavailable' }));
+  const messaging = { stage, stageAlternate,
+    alternateDevices: { listSendTarget: async () => target } };
+  async function sendDraft(service) {
+    const view = await service.conversation({ peerId });
+    const choice = await service.listAlternateSendTarget({ peerId, token: view.sendToken }, () => true);
+    return { view, result: await service.sendAlternateText({ peerId, token: choice.token, text: 'same text' }, () => true) };
+  }
+  const first = setup.start(messaging);
+  const opened = await first.conversation({ peerId });
+  await first.saveConversationDraft({ peerId, token: opened.draftToken, text: 'same text' });
+  const sent = await sendDraft(first);
+  assert.equal(sent.result.status, 'queued');
+  await first.close();
+
+  const second = setup.start(messaging);
+  const beforeRetry = await second.conversation({ peerId });
+  assert.deepEqual(await second.sendConversation({ peerId, token: beforeRetry.sendToken, text: 'same text' }),
+    { status: 'recovered', sendToken: beforeRetry.sendToken, messageId: sent.result.messageId });
+  assert.equal(stage.mock.callCount(), 0, 'ordinary Send must not duplicate the addressed copy');
+  const recovered = await sendDraft(second);
+  assert.equal(recovered.view.draft, 'same text');
+  assert.equal(recovered.result.messageId, sent.result.messageId);
+  assert.equal(stageAlternate.mock.callCount(), 1);
+  await second.saveConversationDraft({ peerId, token: recovered.view.draftToken, text: '' });
+  const next = await sendDraft(second);
+  assert.equal(next.result.status, 'queued');
+  assert.notEqual(next.result.messageId, sent.result.messageId);
+  assert.equal(stageAlternate.mock.callCount(), 2);
+});
+
+test('addressed send recovers the exact earlier ordinary queue before preparing a new copy', async t => {
+  const committed = new Set();
+  const setup = conversationFixture(t, undefined, undefined, {
+    hasCommittedOutgoingIntent: async ({ messageId }) => committed.has(messageId),
+  });
+  const friend = setup.peer();
+  const peerId = friend.id;
+  await setup.setFriend(friend, 40);
+  const stageAlternate = t.mock.fn(async () => ({ status: 'staged' }));
+  const ordinary = t.mock.fn(async () => { throw new Error('ordinary queue result is unknown'); });
+  const service = setup.start({ stage: ordinary, stageAlternate,
+    alternateDevices: { listSendTarget: async () => ({ deviceId: id('3'), digest: id('5'), expiresAtMs: 102000 }) } });
+  const view = await service.conversation({ peerId });
+  const request = { peerId, token: view.sendToken, text: 'same text' };
+  assert.deepEqual(await service.sendConversation(request), { status: 'unavailable' });
+  const oldId = ordinary.mock.calls[0].arguments[0].messageId;
+  committed.add(oldId);
+  const choice = await service.listAlternateSendTarget({ peerId, token: view.sendToken }, () => true);
+  assert.deepEqual(await service.sendAlternateText({ ...request, token: choice.token }, () => true),
+    { status: 'recovered', sendToken: view.sendToken, messageId: oldId });
+  assert.equal(stageAlternate.mock.callCount(), 0);
+});

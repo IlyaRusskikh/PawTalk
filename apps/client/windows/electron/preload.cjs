@@ -70,6 +70,8 @@ contextBridge.exposeInMainWorld('desktop', {
   requestFriendsAlternateDevice: (peerId, token) => ipcRenderer.invoke('friends-alternate-request', { peerId, token }),
   listFriendsAlternateInvitations: (peerId, token) => ipcRenderer.invoke('friends-alternate-invitations', { peerId, token }),
   acceptFriendsAlternateInvitation: (peerId, token) => ipcRenderer.invoke('friends-alternate-accept', { peerId, token }),
+  listFriendsAlternateSendTarget: (peerId, token) => ipcRenderer.invoke('friends-alternate-send-target', { peerId, token }),
+  sendFriendsAlternateText: (peerId, text, token) => ipcRenderer.invoke('friends-alternate-send', { peerId, text, token }),
   readFriendsConversationUpdates: (peerId, token, cursor, attachmentMessageIds) =>
     ipcRenderer.invoke('friends-conversation-updates', { peerId, token, cursor,
       ...(attachmentMessageIds === undefined ? {} : { attachmentMessageIds }) }),

@@ -12,6 +12,7 @@ const { listFriendsConsentRevocations, queueFriendsConsentRevocationsFromTransac
   require('./friends-consent-revocations.cjs');
 const { drainFriendResolutions } = require('./friends-resolution-outbox-worker.cjs');
 const { listFirstContactIntents } = require('./friends-first-contact-intent.cjs');
+const { listPendingFriendsTextFromTransaction } = require('./friends-pending-text.cjs');
 
 const { createHash, randomBytes, randomInt } = require('node:crypto');
 const { readStoredDMIncomingFile, readPendingDMIncomingFileTransfer, readExpiredDMIncomingFileRecoverySource } = require('./dm-incoming-file.cjs');
@@ -50,6 +51,7 @@ const attachmentPreviewMedia = ['image/png', 'image/jpeg', 'image/webp'];
 const thumbnailSuperseded = Symbol('thumbnail superseded');
 const maxDirectoryPreviewPoints = 160;
 const lastConversationNamespace = 'friends-last-conversation';
+const alternateTextIntentNamespace = 'friends-alt-text-intent';
 const lastConversationVersion = 1;
 const friendSinceOffset = 1 + 32;
 const lastConversationSize = friendSinceOffset + 8;
@@ -216,6 +218,39 @@ function readSendRequest(request) {
   if (typeof messageId !== 'string' || !profilePattern.test(messageId) ||
       (direction !== 'incoming' && direction !== 'outgoing')) return null;
   return { ...base, replyTo: Object.freeze({ messageId, author: direction === 'outgoing' ? 'sender' : 'recipient' }) };
+}
+
+function readAlternateIPCRequest(request) {
+  if (!request || typeof request !== 'object' || Array.isArray(request) || Reflect.ownKeys(request).length !== 2 ||
+      !Object.hasOwn(request, 'peerId') || !Object.hasOwn(request, 'token') || typeof request.peerId !== 'string' ||
+      !profilePattern.test(request.peerId) || typeof request.token !== 'string' || !cursorPattern.test(request.token)) return null;
+  return { peerId: request.peerId, token: request.token };
+}
+
+async function readAlternateTextIntent(tx, slot) {
+  const raw = await tx.getState(alternateTextIntentNamespace, slot.key);
+  if (raw === null) return null;
+  try {
+    if (!Buffer.isBuffer(raw) || raw.length > 512) throw new Error('Invalid addressed draft intent');
+    const value = JSON.parse(raw.toString('utf8'));
+    const { targetDigest, messageId, contentDigest, textDigest, friendSinceMs, pairRevision } = value ?? {};
+    if (!Object.values({ targetDigest, messageId, contentDigest, textDigest }).every(field =>
+      typeof field === 'string' && profilePattern.test(field)) ||
+        ![friendSinceMs, pairRevision].every(field => Number.isSafeInteger(field) && field > 0)) {
+      throw new Error('Invalid addressed draft intent');
+    }
+    return friendSinceMs === slot.friendSinceMs && pairRevision === slot.pairRevision
+      ? { targetDigest, messageId, contentDigest, textDigest: Buffer.from(textDigest, 'hex'),
+        friendSinceMs, pairRevision, peerId: slot.peerId } : null;
+  } finally {
+    if (Buffer.isBuffer(raw)) raw.fill(0);
+  }
+}
+
+async function writeAlternateTextIntent(tx, slot, targetDigest, intent) {
+  const raw = Buffer.from(JSON.stringify({ targetDigest, messageId: intent.messageId, contentDigest: intent.contentDigest,
+    textDigest: intent.textDigest.toString('hex'), friendSinceMs: slot.friendSinceMs, pairRevision: slot.pairRevision }));
+  try { await tx.putState(alternateTextIntentNamespace, slot.key, raw); } finally { raw.fill(0); }
 }
 
 function readDeliveryStatusRequest(request) {
@@ -1975,20 +2010,27 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
 
   async function sendConversation(store, profileId, request, epoch) {
     const slot = sendSlot;
-    if (typeof messaging?.stage !== 'function') return { status: 'unavailable' };
-    if (!slot || request.token !== slot.token || request.peerId !== slot.peerId || profileId !== slot.profileId) {
+    const addressed = request.addressedDocumentCurrent !== undefined;
+    const choice = addressed ? slot?.alternateSend : slot;
+    const stage = addressed ? messaging?.stageAlternate : messaging?.stage;
+    if (typeof stage !== 'function') return { status: 'unavailable' };
+    if (!slot || !choice || request.token !== choice.token || request.peerId !== slot.peerId || profileId !== slot.profileId) {
       return { status: 'invalid-request' };
     }
+    const choiceCurrent = () => !addressed || (slot.alternateSend === choice && now() < choice.target.expiresAtMs && choice.documentCurrent());
+    if (!choiceCurrent()) return { status: 'unavailable' };
     const { replyTo } = request;
     const controller = new AbortController();
     sending = controller;
-    const sendCurrent = () => allowed(epoch) && sendSlot === slot && sending === controller && !controller.signal.aborted;
+    const sendCurrent = () => allowed(epoch) && sendSlot === slot && sending === controller && !controller.signal.aborted &&
+      (!addressed || request.addressedDocumentCurrent());
     let replyIsCurrent;
-    const requireCurrent = () => sendCurrent() && (!replyTo || replyIsCurrent?.() === true);
+    const requireCurrent = () => sendCurrent() && choiceCurrent() && (!replyTo || replyIsCurrent?.() === true);
     const pairs = new FriendsPairStore({ storage: store, localProfileId: profileId });
     async function checkIdentity() {
       const identity = await readIdentity();
       if (!sendCurrent() || identity?.profileId !== profileId) throw new ConversationSendRevoked('locked');
+      if (!choiceCurrent()) throw new ConversationSendRevoked('unavailable');
     }
     async function withinCurrentPair(tx, callback, checkCommit) {
       if (!sendCurrent()) throw new ConversationSendRevoked('locked');
@@ -2017,12 +2059,13 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         if (!sendCurrent()) throw new ConversationSendRevoked('locked');
         const requireCommit = () => {
           if (!sendCurrent()) throw new ConversationSendRevoked('locked');
+          if (!choiceCurrent()) throw new ConversationSendRevoked('unavailable');
           checkReplyAuthority();
           beforeCommit?.();
         };
         return source.transaction(tx => withinCurrentPair(tx, async () => {
           checkReplyAuthority();
-          if (replyTo) await checkReplyTarget(tx, slot.intent.messageId);
+          if (replyTo) await checkReplyTarget(tx, choice.intent.messageId);
           if (!sendCurrent()) throw new ConversationSendRevoked('locked');
           checkReplyAuthority();
           return callback(tx);
@@ -2040,21 +2083,62 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       intent.recovered = recovered;
       if (current?.store === store) current.outbox?.worker?.wake();
     }
-    function observeIntent(intent) {
-      return store.transaction(tx => withinCurrentPair(tx, () => tx.hasCommittedOutgoingIntent?.({
-        profileId, peerId: slot.peerId, messageId: intent.messageId,
-        textDigest: intent.textDigest, replyTo: intent.replyTo,
-      }) ?? null));
+    function observeIntent(intent, includeWaiting = false) {
+      return store.transaction(tx => withinCurrentPair(tx, async () => {
+        const committed = await tx.hasCommittedOutgoingIntent?.({
+          profileId, peerId: slot.peerId, messageId: intent.messageId,
+          textDigest: intent.textDigest, replyTo: intent.replyTo,
+        }) ?? null;
+        if (!includeWaiting || committed !== false) return committed;
+        const waiting = (await listPendingFriendsTextFromTransaction(tx, { localProfileId: profileId }))
+          .find(item => item.messageId === intent.messageId);
+        if (!waiting) return false;
+        return waiting.peerProfileId === slot.peerId &&
+          createHash('sha256').update(JSON.stringify(waiting.text)).digest().equals(intent.textDigest) ? true : null;
+      }));
     }
     function forgetIntent(intent) {
       intent.contentDigest = undefined;
       intent.textDigest = undefined;
       intent.replyTo = undefined;
-      sendIntents.delete(slot.key);
+      sendIntents.delete(choice.key);
     }
     try {
       const contentDigest = createHash('sha256').update(JSON.stringify([request.text, replyTo ?? null])).digest('hex');
-      let intent = slot.intent;
+      const saved = !replyTo && typeof messaging?.stageAlternate === 'function'
+        ? await scopedStore.transaction(tx => readAlternateTextIntent(tx, slot)) : null;
+      if (!addressed && saved?.contentDigest === contentDigest) {
+        const committed = await observeIntent(saved);
+        if (committed === true) {
+          markQueued(saved, true);
+          return { status: 'recovered', messageId: saved.messageId, sendToken: slot.token };
+        }
+        if (committed !== false) return { status: 'unavailable' };
+      }
+      if (addressed) {
+        const ordinary = [slot.intent, sendIntents.get(slot.key)].find(intent =>
+          intent?.contentDigest === contentDigest && intent.friendSinceMs === slot.friendSinceMs && intent.pairRevision === slot.pairRevision);
+        if (ordinary) {
+          const queued = ordinary.queued === true || await observeIntent(ordinary, true);
+          if (queued === true) {
+            markQueued(ordinary, true);
+            current?.pendingTextReceiver?.wake();
+            return { status: 'recovered', messageId: ordinary.messageId, sendToken: slot.token };
+          }
+          if (queued !== false) return { status: 'unavailable' };
+        }
+        if (saved?.targetDigest === choice.target.digest) {
+          if (choice.intent.messageId !== saved.messageId) choice.intent = saved;
+        } else if (saved) {
+          const committed = await observeIntent(saved);
+          if (committed === null) return { status: 'unavailable' };
+          if (committed === true && saved.contentDigest === contentDigest) {
+            markQueued(saved, true);
+            return { status: 'recovered', messageId: saved.messageId, sendToken: slot.token };
+          }
+        }
+      }
+      let intent = choice.intent;
       const changed = intent.contentDigest !== undefined && intent.contentDigest !== contentDigest;
       if (intent.contentDigest !== undefined && !intent.queued) {
         const committed = await observeIntent(intent);
@@ -2062,13 +2146,17 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         else if (changed) {
           if (committed !== false) return { status: 'invalid-request' };
           forgetIntent(intent);
-          return { status: 'retry-ready', sendToken: issueSendToken(profileId, slot.peerId, slot.friendSinceMs,
-            slot.pairRevision, true) };
+          if (addressed) {
+            await scopedStore.transaction(tx => tx.removeState(alternateTextIntentNamespace, slot.key));
+            choice.intent = newSendIntent(slot.peerId, slot.friendSinceMs, slot.pairRevision);
+          }
+          return { status: 'retry-ready', sendToken: addressed ? slot.token :
+            issueSendToken(profileId, slot.peerId, slot.friendSinceMs, slot.pairRevision, true) };
         }
       }
       const recoveringEarlierSend = changed && intent.recovered === true;
       if (changed && !recoveringEarlierSend) {
-        slot.intent = intent = newSendIntent(slot.peerId, slot.friendSinceMs, slot.pairRevision);
+        choice.intent = intent = newSendIntent(slot.peerId, slot.friendSinceMs, slot.pairRevision);
       }
       if (!intent.queued) {
         if (replyTo && typeof messaging.authorizeReply !== 'function') return { status: 'unavailable' };
@@ -2089,18 +2177,21 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         intent.contentDigest = contentDigest;
         intent.textDigest = createHash('sha256').update(JSON.stringify(request.text)).digest();
         intent.replyTo = replyTo;
-        sendIntents.delete(slot.key);
-        sendIntents.set(slot.key, intent);
+        sendIntents.delete(choice.key);
+        sendIntents.set(choice.key, intent);
         if (sendIntents.size > maxSendIntents) sendIntents.delete(sendIntents.keys().next().value);
+        if (addressed) await scopedStore.transaction(tx => writeAlternateTextIntent(tx, slot, choice.target.digest, intent));
         let result;
         let alternateAnchorDigest;
         try {
-          result = await messaging.stage({
+          result = await stage({
             store: scopedStore, profileId, peerId: slot.peerId, friendSinceMs: slot.friendSinceMs,
             expectedPairRevision: slot.pairRevision, messageId: intent.messageId, text: request.text,
             ...(replyTo && { replyTo, allowReplyV2: true }),
             signal: controller.signal, requireCurrent,
-            onAlternateAnchor(digest) { if (profilePattern.test(digest)) alternateAnchorDigest = digest; },
+            ...(addressed ? { target: choice.target } : {
+              onAlternateAnchor(digest) { if (profilePattern.test(digest)) alternateAnchorDigest = digest; },
+            }),
           });
         } catch (error) {
           if (!sendCurrent() || error instanceof ConversationSendRevoked) throw error;
@@ -2108,7 +2199,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
           markQueued(intent, true);
         }
         if (result?.status === 'staged' || result?.status === 'already-staged') markQueued(intent);
-        if (result?.status === 'waiting-for-devices') {
+        if (!addressed && result?.status === 'waiting-for-devices') {
           markQueued(intent);
           current?.acceptedConsent?.wake();
           current?.pendingTextReceiver?.wake();
@@ -2118,7 +2209,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
           const committed = await observeIntent(intent);
           if (committed === true) markQueued(intent, true);
           else {
-            if (result?.status === 'signal-recovery-required') {
+            if (!addressed && result?.status === 'signal-recovery-required') {
               if (alternateAnchorDigest) slot.alternateAnchorDigest = alternateAnchorDigest;
               forgetIntent(intent);
               return { status: 'signal-recovery-required' };
@@ -2126,7 +2217,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
             if (result?.status === 'unavailable' && acceptedConsentProvider()?.trackSiblingConsentRequests === true) {
               current?.acceptedConsent?.wake();
             }
-            if (result?.status === 'unavailable' && previousDigest === undefined) forgetIntent(intent);
+            if (!addressed && result?.status === 'unavailable' && previousDigest === undefined) forgetIntent(intent);
             return { status: 'unavailable' };
           }
         }
@@ -2143,10 +2234,15 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         // An already committed queue entry remains valid if its timeline projection is unavailable.
       }
       await checkIdentity();
+      if (addressed && recoveringEarlierSend) {
+        await scopedStore.transaction(tx => tx.removeState(alternateTextIntentNamespace, slot.key));
+        sendIntents.delete(choice.key);
+        slot.alternateSend = undefined;
+      }
       return {
         status: recoveringEarlierSend ? 'recovered' : 'queued', messageId: intent.messageId,
         ...(item && { item }),
-        sendToken: issueSendToken(profileId, slot.peerId, slot.friendSinceMs, slot.pairRevision, true),
+        sendToken: addressed ? slot.token : issueSendToken(profileId, slot.peerId, slot.friendSinceMs, slot.pairRevision, true),
       };
     } catch (error) {
       if (!sendCurrent()) return { status: 'locked' };
@@ -2657,8 +2753,22 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         page = await updateFriend(current.store, profileId, draft.peerId, epoch, async (tx, pairs, pair) => {
           if (pair.friendSinceMs !== draft.friendSinceMs) return { status: 'none' };
           await pairs.writeDraftFromTransaction(tx, profileId, draft.peerId, draft.friendSinceMs, request.text);
+          if (request.text === '' && typeof messaging?.stageAlternate === 'function') {
+            await tx.removeState(alternateTextIntentNamespace, profileId + '.' + draft.peerId);
+          }
           return { status: 'saved' };
         });
+        if (page.status === 'saved' && request.text === '' && typeof messaging?.stageAlternate === 'function' && allowed(epoch)) {
+          const key = profileId + '.' + draft.peerId;
+          for (const [intentKey, intent] of sendIntents) {
+            if ((intentKey === key || intentKey.startsWith(key + '.alternate.')) &&
+                intent.queued && intent.friendSinceMs === draft.friendSinceMs) sendIntents.delete(intentKey);
+          }
+          if (sendSlot?.key === key && sendSlot.friendSinceMs === draft.friendSinceMs) {
+            if (sendSlot.intent.queued) sendSlot.intent = newSendIntent(sendSlot.peerId, sendSlot.friendSinceMs, sendSlot.pairRevision);
+            if (sendSlot.alternateSend?.intent.queued) sendSlot.alternateSend = undefined;
+          }
+        }
       } else if (mark) {
         page = await updateFriend(current.store, profileId, mark.peerId, epoch, async (tx, pairs, pair) => {
           if (pair.friendSinceMs !== mark.friendSinceMs) return { status: 'none' };
@@ -2820,7 +2930,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     }
   }
 
-  function read(input, operation) {
+  function read(input, operation, addressedDocumentCurrent) {
     let request;
     if (operation === 'initialize' || operation === 'resume') request = { peerId: null, cursor: null };
     else if (operation === 'badge-store') request = { cursor: null, canRead: input };
@@ -2830,8 +2940,9 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     else if (operation === 'conversation-updates') request = readConversationUpdateRequest(input);
     else if (operation === 'request-resolve') request = readRequestAction(input);
     else if (operation === 'send') {
-      request = readSendRequest(input);
+      request = addressedDocumentCurrent ? readDraftRequest(input) : readSendRequest(input);
       if (!request?.text.trim()) return Promise.resolve({ status: 'invalid-request' });
+      if (addressedDocumentCurrent) request.addressedDocumentCurrent = addressedDocumentCurrent;
     }
     else if (operation === 'search') request = readSearchRequest(input);
     else if (operation === 'remove') request = readRemoveRequest(input);
@@ -2915,6 +3026,47 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
           return { token, label: '••• ' + deviceId.slice(0, 8).toUpperCase() };
         });
         return { status: 'ready', devices };
+      }));
+    } catch {
+      return { status: live() ? 'unavailable' : 'locked' };
+    }
+  }
+
+  async function listAlternateSendTarget(request, documentCurrent) {
+    const slot = sendSlot;
+    const lease = current;
+    const epoch = revision;
+    const provider = messaging?.alternateDevices;
+    if (typeof provider?.listSendTarget !== 'function' || typeof messaging.stageAlternate !== 'function' ||
+        !slot || !lease || lease.profileId !== slot.profileId || request.peerId !== slot.peerId ||
+        request.token !== slot.token) return { status: 'unavailable' };
+    const live = () => current === lease && sendSlot === slot && allowed(epoch) && documentCurrent();
+    if (!live()) return { status: 'locked' };
+    try {
+      return await runOutsideWriter(() => runRequestJob(lease, epoch, async ({ store, profileId, signal, requireCurrent }) => {
+        const usable = () => requireCurrent() && live();
+        if (!usable()) return { status: 'locked' };
+        const target = await provider.listSendTarget({ storage: store, profileId, peerId: slot.peerId, friendSinceMs: slot.friendSinceMs,
+          pairRevision: slot.pairRevision, signal, requireCurrent: usable });
+        if (!usable()) return { status: 'locked' };
+        if (typeof target?.digest !== 'string' || typeof target.deviceId !== 'string' ||
+            !profilePattern.test(target.digest) || !profilePattern.test(target.deviceId) ||
+            !Number.isSafeInteger(target.expiresAtMs) || now() >= target.expiresAtMs) return { status: 'unavailable' };
+        const previous = slot.alternateSend;
+        if (previous?.documentCurrent() && previous.target.digest === target.digest && previous.target.deviceId === target.deviceId &&
+            previous.target.expiresAtMs === target.expiresAtMs) {
+          return { status: 'ready', token: previous.token, label: '••• ' + target.deviceId.slice(0, 8).toUpperCase() };
+        }
+        if (sending) return { status: 'unavailable' };
+        const token = randomBytes(16).toString('hex');
+        const key = slot.key + '.alternate.' + target.digest;
+        const saved = sendIntents.get(key);
+        const intent = saved?.friendSinceMs === slot.friendSinceMs && saved.pairRevision === slot.pairRevision
+          ? saved : newSendIntent(slot.peerId, slot.friendSinceMs, slot.pairRevision);
+        slot.alternateSend = { token, documentCurrent, target: Object.freeze({
+          digest: target.digest, deviceId: target.deviceId, expiresAtMs: target.expiresAtMs,
+        }), key, intent };
+        return { status: 'ready', token, label: '••• ' + target.deviceId.slice(0, 8).toUpperCase() };
       }));
     } catch {
       return { status: live() ? 'unavailable' : 'locked' };
@@ -3109,6 +3261,9 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     requestAlternateDevice: (input, confirm) => alternateDeviceAction(input, confirm, true),
     listAlternateInvitations: (input, confirm) => alternateInvitationAction(input, confirm),
     acceptAlternateInvitation: (input, confirm) => alternateInvitationAction(input, confirm, true),
+    listAlternateSendTarget,
+    sendAlternateText: (input, confirm) => typeof confirm === 'function' && confirm()
+      ? read(input, 'send', confirm) : Promise.resolve({ status: 'locked' }),
     guardReply() {
       const epoch = revision;
       return () => allowed(epoch);
@@ -3166,22 +3321,22 @@ function registerFriendsHistoryIPC({ ipcMain, authorized, history, clipboard, ca
       return result;
     });
   }
-  for (const [channel, method] of [
+  for (const [channel, method, sendsText] of [
     ['friends-alternate-devices', 'listAlternateDevices'],
     ['friends-alternate-request', 'requestAlternateDevice'],
     ['friends-alternate-invitations', 'listAlternateInvitations'],
     ['friends-alternate-accept', 'acceptAlternateInvitation'],
+    ['friends-alternate-send-target', 'listAlternateSendTarget'],
+    ['friends-alternate-send', 'sendAlternateText', true],
   ]) {
     ipcMain.handle(channel, async (event, ...args) => {
       authorized(event);
-      const [input] = args;
-      if (args.length !== 1 || !input || Object.keys(input).length !== 2 || typeof input.peerId !== 'string' ||
-          !profilePattern.test(input.peerId) || typeof input.token !== 'string' || !cursorPattern.test(input.token) ||
-          !captureAttachmentDocument || typeof history[method] !== 'function') return { status: 'unavailable' };
+      const input = args.length === 1 ? (sendsText ? readDraftRequest(args[0]) : readAlternateIPCRequest(args[0])) : null;
+      if (!input || !captureAttachmentDocument || typeof history[method] !== 'function') return { status: 'unavailable' };
       let scope;
       try { scope = captureAttachmentDocument(event); } catch { return { status: 'locked' }; }
       if (!scope.confirm()) return { status: 'locked' };
-      const result = await history[method]({ peerId: input.peerId, token: input.token }, scope.confirm);
+      const result = await history[method]({ peerId: input.peerId, token: input.token, ...(sendsText && { text: input.text }) }, scope.confirm);
       authorized(event);
       return scope.confirm() ? result : { status: 'locked' };
     });
