@@ -25,6 +25,7 @@ const (
 )
 
 var relayOptionalMailboxTables = []string{
+	relaypolicy.GrantActivityTable,
 	relaypolicy.DeviceAttachmentTable,
 	relaypolicy.AttachmentUploadTable,
 	relaypolicy.AttachmentTable,
@@ -54,6 +55,7 @@ var relayOptionalMailboxTables = []string{
 }
 
 var relayResetTables = []string{
+	relaypolicy.GrantActivityTable,
 	relaypolicy.DeviceAttachmentTable,
 	relaypolicy.AttachmentUploadTable,
 	relaypolicy.AttachmentTable,
@@ -96,6 +98,7 @@ var relayResetTables = []string{
 }
 
 var relayScopedResetTables = []string{
+	relaypolicy.GrantActivityTable,
 	relaypolicy.DeviceAttachmentTable,
 	relaypolicy.AttachmentUploadTable,
 	relaypolicy.AttachmentTable,

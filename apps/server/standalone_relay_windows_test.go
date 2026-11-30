@@ -231,6 +231,7 @@ func serveWindowsRelayTerminalFixture(t *testing.T, ctx context.Context, runtime
 		}
 		scope := relaypolicy.FriendCodeScope{RelayID: binding.RelayID, GenerationID: binding.Generation}
 		policy, exchangeDevices = enhancedManagedRelayExchangePolicy(t, policy, scope)
+		policy.trackGrantActivity = true
 		policy.resourcePressure = &relayPressurePolicy{
 			cpuHigh: 100, cpuLow: 99, memoryHigh: 100, memoryLow: 99,
 			diskLow: 64 << 20, diskHigh: 128 << 20, interval: time.Second,
@@ -295,6 +296,14 @@ func serveWindowsRelayTerminalFixture(t *testing.T, ctx context.Context, runtime
 			time.Sleep(50 * time.Millisecond)
 		}
 		verifyManagedStandaloneRelayExchange(t, ctx, listener.Addr().String(), certificate, mailbox, exchangeDevices)
+		if err := mailbox.gate.flushGrantActivity(ctx); err != nil {
+			t.Fatalf("persist activity with the current exact Manager fence: %v", err)
+		}
+		var count int
+		if err := mailbox.gate.authority.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM main.relay_grant_activity
+			WHERE relay_id=? AND generation_id=? AND connected_ms>0`, binding.RelayID, binding.Generation).Scan(&count); err != nil || count != len(exchangeDevices) {
+			t.Fatalf("expected the two exact connected grants in the protected room: %d, %v", count, err)
+		}
 		broker, ok := mailbox.broker.(*embeddedRelayBroker)
 		if !ok {
 			t.Fatal("expected qualified embedded broker")

@@ -99,6 +99,7 @@ type relayAuthorityGate struct {
 	pausedIngress    *relayIngressPausePolicy // selected by the qualified owner before this runtime starts serving
 	resourcePressure *relayPressureState
 	operations       *relayOperations
+	grantActivity    *relayGrantActivityBuffer
 }
 
 func (gate *relayAuthorityGate) observeCurrent(ctx context.Context) (relayHostAuthorityHead, verifiedRelayHostObservation, error) {
@@ -165,6 +166,12 @@ func (gate *relayAuthorityGate) holdCurrentFenced(ctx context.Context, unlock fu
 }
 
 func (gate *relayAuthorityGate) withCurrent(ctx context.Context, work relayAuthorityMutation) error {
+	return gate.withCurrentCommitted(ctx, work, nil)
+}
+
+// committed may record a local observation after successful durable work,
+// while the same room fence still excludes revocation and sampling.
+func (gate *relayAuthorityGate) withCurrentCommitted(ctx context.Context, work relayAuthorityMutation, committed func()) error {
 	if work == nil || gate.runtime == nil {
 		return errRelayHostObservationDenied
 	}
@@ -175,7 +182,7 @@ func (gate *relayAuthorityGate) withCurrent(ctx context.Context, work relayAutho
 	if err != nil {
 		return err
 	}
-	return gate.authorityTransaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
+	err = gate.authorityTransaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		if err := gate.authority.verifyHost(ctx, tx, gate.runtime, gate.project, observation); err != nil {
 			return err
 		}
@@ -185,6 +192,10 @@ func (gate *relayAuthorityGate) withCurrent(ctx context.Context, work relayAutho
 		// Roll back if the callback modified authority or the proof expired.
 		return gate.authority.verifyHost(ctx, tx, gate.runtime, gate.project, observation)
 	})
+	if err == nil && committed != nil {
+		committed()
+	}
+	return err
 }
 
 func (gate *relayAuthorityGate) change(ctx context.Context, operation string, mutate relayAuthorityMutation) (relayHostAuthorityHead, error) {

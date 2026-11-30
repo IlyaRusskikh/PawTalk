@@ -139,6 +139,7 @@ func (mailbox relayDeviceMailbox) submit(ctx context.Context, binding [32]byte, 
 	var envelope relaypolicy.DeviceEnvelope
 	var publishUntil time.Time
 	var acknowledgedSequence uint64
+	var acceptedMS int64
 	err = gate.authorityTransaction(held, func(ctx context.Context, tx *sql.Tx) error {
 		if err := gate.authority.verifyHost(ctx, tx, gate.runtime, gate.project, observation); err != nil {
 			return err
@@ -205,6 +206,9 @@ func (mailbox relayDeviceMailbox) submit(ctx context.Context, binding [32]byte, 
 			}
 			acknowledgedSequence = record.Sequence
 		}
+		if fresh {
+			acceptedMS = now.UnixMilli()
+		}
 		return gate.authority.verifyHost(ctx, tx, gate.runtime, gate.project, observation)
 	})
 	if err != nil {
@@ -215,7 +219,11 @@ func (mailbox relayDeviceMailbox) submit(ctx context.Context, binding [32]byte, 
 	}
 	publish, cancel := context.WithTimeout(held, publishUntil.Sub(gate.clock()))
 	defer cancel()
-	return relaypolicy.PublishDeviceEnvelope(publish, gate.authority.db, mailbox.broker, gate.authority.scope, gate.clock, envelope)
+	sequence, err := relaypolicy.PublishDeviceEnvelope(publish, gate.authority.db, mailbox.broker, gate.authority.scope, gate.clock, envelope)
+	if err == nil && sequence != 0 && acceptedMS != 0 {
+		gate.recordGrantActivity(envelope.SenderID, envelope.SenderGrantID, relaypolicy.GrantActivity{SentMS: acceptedMS})
+	}
+	return sequence, err
 }
 
 // reconcile is a host maintenance operation. The HTTP mailbox only records
@@ -321,7 +329,10 @@ func (mailbox relayDeviceMailbox) acknowledge(ctx context.Context, binding [32]b
 	if binding == [32]byte{} || mailbox.gate == nil || mailbox.authorize == nil {
 		return errRelayDirectRouteDenied
 	}
-	return mailbox.gate.withCurrent(ctx, func(ctx context.Context, tx *sql.Tx) error {
+	gate := mailbox.gate
+	var profile, grant string
+	var acceptedMS int64
+	return gate.withCurrentCommitted(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		record, expires, _, err := mailbox.checkReceive(ctx, tx, binding, credential, key)
 		if err != nil {
 			return err
@@ -330,6 +341,15 @@ func (mailbox relayDeviceMailbox) acknowledge(ctx context.Context, binding [32]b
 		if !deadline.After(mailbox.gate.clock()) {
 			return relaypolicy.ErrDeviceEnvelopeUnavailable
 		}
+		if gate.grantActivity != nil {
+			already, err := relaypolicy.DeviceEnvelopeAcknowledged(ctx, tx, gate.authority.scope, key)
+			if err != nil {
+				return err
+			}
+			if !already {
+				profile, grant, acceptedMS = record.RecipientID, record.RecipientGrantID, gate.clock().UnixMilli()
+			}
+		}
 		if err := relaypolicy.AcknowledgeDeviceEnvelope(ctx, tx, mailbox.gate.authority.scope, record, digest); err != nil {
 			return err
 		}
@@ -337,6 +357,10 @@ func (mailbox relayDeviceMailbox) acknowledge(ctx context.Context, binding [32]b
 			return relaypolicy.ErrDeviceEnvelopeUnavailable
 		}
 		return nil
+	}, func() {
+		if acceptedMS != 0 {
+			gate.recordGrantActivity(profile, grant, relaypolicy.GrantActivity{ReceivedMS: acceptedMS})
+		}
 	})
 }
 

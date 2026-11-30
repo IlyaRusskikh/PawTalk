@@ -19,6 +19,9 @@ const (
 // with the runtime and advances even when a single record cannot be removed.
 func startStandaloneRelayMaintenance(ctx context.Context, mailbox relayDeviceMailbox, interval time.Duration) func() {
 	var jobs []func(context.Context) error
+	if mailbox.gate != nil && mailbox.gate.grantActivity != nil {
+		jobs = append(jobs, mailbox.gate.flushGrantActivity)
+	}
 	if mailbox.attachments != nil {
 		var cursor relaypolicy.AttachmentCleanupCursor
 		var through time.Time

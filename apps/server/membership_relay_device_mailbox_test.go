@@ -153,6 +153,13 @@ func TestRelayDeviceMailboxAuthenticatesExactAddress(t *testing.T) {
 			}
 			return validRelayHostTestResponse(t, secret, request), nil
 		}}
+	gate.grantActivity = &relayGrantActivityBuffer{limit: authority.maxRows,
+		pending: make(map[relayGrantActivityKey]relaypolicy.GrantActivity)}
+	activity := func(profile, grant string) relaypolicy.GrantActivity {
+		gate.grantActivity.mu.Lock()
+		defer gate.grantActivity.mu.Unlock()
+		return gate.grantActivity.pending[relayGrantActivityKey{profile, grant}]
+	}
 	broker := &relayDeviceMailboxTestBroker{}
 	allowed := true
 	routeExpiry := now.Add(time.Minute)
@@ -205,9 +212,17 @@ func TestRelayDeviceMailboxAuthenticatesExactAddress(t *testing.T) {
 		}
 		claim := relaySessionClaim{ProfileID: roster.profileID, RosterHead: roster.head,
 			DeviceID: publicKeyID(key.Public().(ed25519.PublicKey)), Scopes: access}
+		grantID := "sender-grant"
+		if roster.profileID == recipientRoster.profileID {
+			grantID = "recipient-grant"
+		}
+		prior := activity(roster.profileID, grantID)
 		wire, err := gate.beginDeviceSession(ctx, serverBinding, claim)
 		if err != nil {
 			t.Fatal(err)
+		}
+		if activity(roster.profileID, grantID) != prior {
+			t.Fatal("unsigned authentication challenge renewed an admission grant")
 		}
 		challenge := relaySessionChallenge{Scope: relaypolicy.FriendCodeScope{RelayID: wire.RelayID, GenerationID: wire.GenerationID},
 			RuntimeID: wire.RuntimeID, Claim: claim, Nonce: wire.Nonce, IssuedMS: wire.IssuedMS, ExpiresMS: wire.ExpiresMS, binding: binding}
@@ -241,6 +256,10 @@ func TestRelayDeviceMailboxAuthenticatesExactAddress(t *testing.T) {
 	recipientServer, recipientClient, recipientToken := startSession(recipientRoster, recipient.device, relayDirectReceive)
 	siblingServer, _, siblingToken := startSession(recipientRoster, sibling, relayDirectReceive)
 	requestServer, _, requestToken := startSession(senderRoster, sender.device, relayRequestSubmit)
+	if activity(senderRoster.profileID, "sender-grant").ConnectedMS != now.UnixMilli() ||
+		activity(recipientRoster.profileID, "recipient-grant").ConnectedMS != now.UnixMilli() {
+		t.Fatal("successful signed authentication did not record the exact issued grant")
+	}
 	key := relaypolicy.DeviceEnvelopeKey{SenderID: senderRoster.profileID, SenderDeviceID: senderID, EnvelopeID: strings.Repeat("e", 64)}
 	packet := relayDeviceSubmission{RecipientID: recipientRoster.profileID, RecipientDeviceID: recipientID,
 		EnvelopeID: key.EnvelopeID, ExpiresAt: now.Add(time.Minute), Ciphertext: []byte("opaque queued packet")}
@@ -261,6 +280,10 @@ func TestRelayDeviceMailboxAuthenticatesExactAddress(t *testing.T) {
 		if sequence, err := mailbox.submit(ctx, senderBinding, senderToken, packet); err != nil || sequence != 41 {
 			t.Fatalf("canonical send or retry: sequence %d, error %v", sequence, err)
 		}
+	}
+	if activity(senderRoster.profileID, "sender-grant").SentMS != now.UnixMilli() ||
+		activity(recipientRoster.profileID, "recipient-grant").ReceivedMS != 0 {
+		t.Fatal("accepted send renewed the recipient or missed the exact sender grant")
 	}
 	if _, err := mailbox.submit(ctx, senderBinding, senderToken, future); !errors.Is(err, errRelayDirectRouteDenied) {
 		t.Fatalf("wrong expected revision admitted an existing packet: %v", err)
@@ -313,6 +336,9 @@ func TestRelayDeviceMailboxAuthenticatesExactAddress(t *testing.T) {
 	if _, err := io.ReadFull(recipientClient, received); err != nil || !bytes.Equal(received, packet.Ciphertext) {
 		t.Fatalf("recipient TLS did not receive the exact opaque bytes: %v", err)
 	}
+	if activity(recipientRoster.profileID, "recipient-grant").ReceivedMS != 0 {
+		t.Fatal("delivery attempt renewed the recipient before an authenticated ACK")
+	}
 	digest := sha256.Sum256(packet.Ciphertext)
 	if err := mailbox.acknowledge(ctx, bindingFor(siblingServer), siblingToken, key, digest); err == nil {
 		t.Fatal("another device acknowledged the packet")
@@ -340,11 +366,20 @@ func TestRelayDeviceMailboxAuthenticatesExactAddress(t *testing.T) {
 		t.Fatalf("settled packet reached the write after broker lookup: %v", err)
 	}
 	broker.before = nil
+	if activity(recipientRoster.profileID, "recipient-grant").ReceivedMS != now.UnixMilli() {
+		t.Fatal("the recipient's exact authenticated ACK was not recorded")
+	}
+	elapsed = time.Millisecond
+	fixture.now = now.Add(elapsed)
 	if err := mailbox.acknowledge(ctx, bindingFor(recipientServer), recipientToken, key, digest); err != nil {
 		t.Fatalf("duplicate acknowledgement did not converge: %v", err)
 	}
 	if sequence, err := mailbox.submit(ctx, senderBinding, senderToken, packet); err != nil || sequence != 41 {
 		t.Fatalf("exact retry after settlement: %d, %v", sequence, err)
+	}
+	if activity(recipientRoster.profileID, "recipient-grant").ReceivedMS != now.UnixMilli() ||
+		activity(senderRoster.profileID, "sender-grant").SentMS != now.UnixMilli() {
+		t.Fatal("an exact retry advanced activity without a new mailbox operation")
 	}
 	var settled int
 	if err := fixture.store.db.QueryRowContext(ctx, "SELECT count(*) FROM relay_device_mailbox_ack").Scan(&settled); err != nil || settled != 1 {

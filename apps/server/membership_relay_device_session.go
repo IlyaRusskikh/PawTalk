@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"database/sql"
+
+	"pawtalk/server/internal/relaypolicy"
 )
 
 // The wire payload deliberately has no TLS exporter. The device must derive
@@ -66,10 +68,13 @@ func (gate *relayAuthorityGate) finishDeviceSession(ctx context.Context, binding
 		return "", err
 	}
 	var credential string
-	err = gate.withCurrent(ctx, func(ctx context.Context, tx *sql.Tx) error {
+	var entry relaySessionEntry
+	err = gate.withCurrentCommitted(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		var err error
-		credential, err = gate.runtime.finishProof(ctx, tx, nonce, proof, binding)
+		credential, entry, err = gate.runtime.finishProof(ctx, tx, nonce, proof, binding)
 		return err
+	}, func() {
+		gate.recordGrantActivity(entry.Claim.ProfileID, entry.GrantID, relaypolicy.GrantActivity{ConnectedMS: entry.IssuedMS})
 	})
 	if err != nil {
 		if credential != "" {

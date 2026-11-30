@@ -306,35 +306,36 @@ func (runtime *relaySessionRuntime) finish(ctx context.Context, tx *sql.Tx, nonc
 	if err != nil {
 		return "", err
 	}
-	return runtime.finishProof(ctx, tx, nonce, signature, binding)
+	credential, _, err := runtime.finishProof(ctx, tx, nonce, signature, binding)
+	return credential, err
 }
 
 func (runtime *relaySessionRuntime) finishProof(ctx context.Context, tx *sql.Tx, nonce string, signature []byte,
-	binding [32]byte) (string, error) {
+	binding [32]byte) (string, relaySessionEntry, error) {
 	if tx == nil || binding == [32]byte{} {
-		return "", errRelaySessionDenied
+		return "", relaySessionEntry{}, errRelaySessionDenied
 	}
 	runtime.mu.Lock()
 	challenge, found := runtime.pending[nonce]
 	now := runtime.nowLocked()
 	runtime.mu.Unlock()
 	if !found || challenge.binding != binding || now.UnixMilli() < challenge.IssuedMS || now.UnixMilli() >= challenge.ExpiresMS {
-		return "", errRelaySessionDenied
+		return "", relaySessionEntry{}, errRelaySessionDenied
 	}
 	authority, err := runtime.checkAuthority(ctx, tx, challenge.Claim, challenge.Claim.Scopes, relaySessionGrantSelection{}, now)
 	if err != nil {
-		return "", err
+		return "", relaySessionEntry{}, err
 	}
 	if challenge.admissionGrantID != "" && authority.GrantID != challenge.admissionGrantID {
-		return "", errRelaySessionDenied
+		return "", relaySessionEntry{}, errRelaySessionDenied
 	}
 	frame, err := challenge.frame()
 	if err != nil || !ed25519.Verify(authority.DeviceKey[:], frame, signature) {
-		return "", errRelaySessionDenied
+		return "", relaySessionEntry{}, errRelaySessionDenied
 	}
 	token, secret, err := randomToken()
 	if err != nil {
-		return "", err
+		return "", relaySessionEntry{}, err
 	}
 	digest := sha256.Sum256(secret)
 	clear(secret)
@@ -345,7 +346,7 @@ func (runtime *relaySessionRuntime) finishProof(ctx context.Context, tx *sql.Tx,
 	nowMS := now.UnixMilli()
 	if runtime.closed || runtime.pending[nonce] != challenge || nowMS < challenge.IssuedMS ||
 		nowMS >= challenge.ExpiresMS || nowMS >= authority.ExpiresMS || ctx.Err() != nil {
-		return "", errRelaySessionDenied
+		return "", relaySessionEntry{}, errRelaySessionDenied
 	}
 	for key, entry := range runtime.active {
 		if entry.ExpiresMS <= nowMS {
@@ -353,12 +354,13 @@ func (runtime *relaySessionRuntime) finishProof(ctx context.Context, tx *sql.Tx,
 		}
 	}
 	if _, exists := runtime.active[digest]; exists || len(runtime.active) >= runtime.limits.MaxActive {
-		return "", errRelaySessionCapacity
+		return "", relaySessionEntry{}, errRelaySessionCapacity
 	}
 	delete(runtime.pending, nonce)
-	runtime.active[digest] = relaySessionEntry{Claim: challenge.Claim, GrantID: authority.GrantID, Binding: binding, DeviceKey: authority.DeviceKey,
+	entry := relaySessionEntry{Claim: challenge.Claim, GrantID: authority.GrantID, Binding: binding, DeviceKey: authority.DeviceKey,
 		IssuedMS: nowMS, ExpiresMS: min(authority.ExpiresMS, now.Add(runtime.limits.SessionTTL).UnixMilli())}
-	return relaySessionTokenPrefix + token, nil
+	runtime.active[digest] = entry
+	return relaySessionTokenPrefix + token, entry, nil
 }
 
 func (runtime *relaySessionRuntime) discardChallenge(nonce string) {

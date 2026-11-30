@@ -32,6 +32,7 @@ type standaloneRelayPolicy struct {
 	enrollment          *relayEnrollmentHTTPPolicy
 	pausedIngress       *relayIngressPausePolicy
 	resourcePressure    *relayPressurePolicy
+	trackGrantActivity  bool // selected only by a qualified embedded owner
 }
 
 type standaloneRelayDirectConsentPolicy struct {
@@ -162,7 +163,7 @@ func prepareStandaloneRelay(ctx context.Context, store *membershipStore, binding
 			friend := *policy.friendRequest
 			policy.friendRequest = &friend
 		}
-	} else if policy.broker == nil || policy.openEmbeddedPayload != nil {
+	} else if policy.broker == nil || policy.openEmbeddedPayload != nil || policy.trackGrantActivity {
 		return nil, nil, errRelayHostObservationDenied
 	}
 	if policy.rosterPublication != nil && !policy.rosterPublication.valid(relayStartupMaxAuthorityRows) {
@@ -227,6 +228,13 @@ func prepareStandaloneRelay(ctx context.Context, store *membershipStore, binding
 	}
 	if err := gate.ensureRelayProfileBanSchema(ctx); err != nil {
 		return nil, nil, fmt.Errorf("open Relay profile ban ledger: %w", err)
+	}
+	if policy.trackGrantActivity {
+		if err := gate.ensureGrantActivitySchema(ctx); err != nil {
+			return nil, nil, fmt.Errorf("open Relay grant activity ledger: %w", err)
+		}
+		gate.grantActivity = &relayGrantActivityBuffer{limit: gate.authority.maxRows,
+			pending: make(map[relayGrantActivityKey]relaypolicy.GrantActivity)}
 	}
 	if consent != nil && consent.sibling != nil {
 		if err := gate.withCurrent(ctx, requireStandaloneSiblingBootstrapSchema); err != nil {

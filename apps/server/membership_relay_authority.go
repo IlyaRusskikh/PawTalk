@@ -140,6 +140,9 @@ var relayOptionalAuthorityProjection = []struct {
 	{relaypolicy.ProfileBanTable, relayAuthorityRows{"relay-profile-bans", `
 		SELECT json_array(profile_id,banned,revision,changed_at_ms)
 		FROM main.relay_admission_profile_bans ORDER BY profile_id`, false}},
+	{relaypolicy.GrantActivityTable, relayAuthorityRows{"relay-grant-activity", `
+		SELECT json_array(grant_id,connected_ms,sent_ms,received_ms)
+		FROM main.relay_grant_activity WHERE relay_id=? AND generation_id=? ORDER BY grant_id`, true}},
 }
 
 func relayOptionalAuthorityTables(ctx context.Context, tx *sql.Tx) (map[string]bool, error) {
