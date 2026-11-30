@@ -3176,6 +3176,7 @@ async function runNavigationBadges() {
   const relayApplies = [];
   const enrollmentPreviews = [];
   const enrollmentApplies = [];
+  const settingsNodesReads = [];
   const windowActiveListeners = new Set();
   const noSubscription = () => () => {};
   const community = { serverId:'fixture-community', address:'https://fixture.invalid',
@@ -3194,6 +3195,7 @@ async function runNavigationBadges() {
     ...window.desktop,
     listFriendsContacts: async () => ({ status:'ready', rows:[], nextCursor:null }),
     listFriendsRequests: async () => ({ status:'ready', rows:[], nextCursor:null }),
+    listFriendsRelaySelections: (...args) => deferred(settingsNodesReads, args),
     inspectFriendsContactCard: (...args) => deferred(cardChecks, args),
     previewFriendsRelayChoices: (...args) => deferred(relayChoices, args),
     previewFriendsRelayRevocation: (...args) => deferred(relayRevocations, args),
@@ -3324,9 +3326,73 @@ async function runNavigationBadges() {
     publishSystemAccess('available');
     await delay(60);
     check(communityButton.getAttribute('aria-current') === 'page', 'Restored Windows access interrupted Community');
+
+    const settingsDialog = () => document.querySelector('dialog.settings-modal[open]');
+    const nodesDialog = () => document.querySelector('dialog[open][aria-label="Узлы"]');
+    const nodesButton = () => [...(settingsDialog()?.querySelectorAll('#settings-anchor-general button') ?? [])]
+      .find(button => button.textContent.trim() === 'Открыть узлы');
+    const openGeneral = async () => {
+      document.querySelector('.member-rail-settings').click();
+      (await until(() => settingsDialog()?.querySelector('#settings-tab-general'), 'System settings are missing')).click();
+      return until(nodesButton, 'Settings did not expose the authorized Relay entry');
+    };
+    const selectedCommunity = () => communityButton.getAttribute('aria-current') === 'page' &&
+      document.getElementById('server-channels')?.textContent.includes('Fixture text');
+    const communityComposer = () => document.querySelector('.room-chat .member-composer textarea');
+    const draftComposer = await until(communityComposer, 'Community composer was unavailable before opening Settings');
+    const setComposerText = value => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(draftComposer, value);
+      draftComposer.dispatchEvent(new Event('input', { bubbles:true }));
+    };
+    setComposerText('Draft before opening Relay settings');
+    const relayEntry = await openGeneral();
+    const outerSettings = settingsDialog();
+    check(!nodesDialog() && settingsNodesReads.length === 0, 'Opening Settings implicitly loaded protected Relay routes');
+    relayEntry.click();
+    await until(nodesDialog, 'Settings Relay entry did not open the child dialog');
+    const settingsRoute = { origin:'https://settings-relay.example', relayId:'1'.repeat(64),
+      generationId:'2'.repeat(64), tlsFingerprint:'3'.repeat(64) };
+    const relayRows = { status:'ready', items:[{ peerProfileId:peerId, alias:'Settings Relay contact', route:settingsRoute }],
+      nextCursor:null };
+    (await request(settingsNodesReads, 0, [null])).resolve(relayRows);
+    await until(() => nodesDialog()?.textContent.includes('Settings Relay contact'), 'Settings did not show authorized Relay data');
+    outerSettings.querySelector('#settings-tab-general').focus();
+    check(nodesDialog().contains(document.activeElement), 'The outer Settings dialog could take focus while Relay was open');
+    [...nodesDialog().querySelectorAll('button')].find(button => button.textContent.trim() === 'Назад').click();
+    await until(() => !nodesDialog() && document.activeElement === relayEntry, 'Relay Back did not restore focus to its Settings entry');
+    check(settingsDialog() === outerSettings && selectedCommunity(), 'Relay Back changed settings or the selected Community');
+    relayEntry.click();
+    (await until(nodesDialog, 'Settings Relay did not reopen')).dispatchEvent(new Event('cancel', { bubbles:true, cancelable:true }));
+    await until(() => !nodesDialog() && document.activeElement === relayEntry, 'Relay Escape dismissed outer Settings or lost focus');
+
+    const delayedReadIndex = settingsNodesReads.length;
+    relayEntry.click();
+    const delayedSettingsNodes = await request(settingsNodesReads, delayedReadIndex, [null]);
+    publishSystemAccess('locked');
+    await until(() => !nodesDialog() && !nodesButton(), 'Windows lock left the Settings Relay dialog or entry exposed');
+    delayedSettingsNodes.resolve(relayRows);
+    await delay(60);
+    check(settingsDialog() === outerSettings && selectedCommunity() && !document.body.textContent.includes('Settings Relay contact'),
+      'Lock changed Settings or Community, or a delayed Relay response exposed private data');
+    publishSystemAccess('available');
+    const readsBeforeUnlock = settingsNodesReads.length;
+    await until(nodesButton, 'Settings Relay entry did not return after Windows unlock');
+    check(!nodesDialog() && settingsNodesReads.length === readsBeforeUnlock, 'Unlock reopened private Relay data without a user action');
+    outerSettings.querySelector('.modal-heading > button').click();
+    await until(() => !settingsDialog() && selectedCommunity(), 'Closing Settings changed the selected Community');
+    check(communityComposer() === draftComposer && draftComposer.value === 'Draft before opening Relay settings',
+      'Relay settings discarded the draft or remounted the Community composer');
+    setComposerText('');
+
     paw().click();
     await until(() => requestsTab()?.getAttribute('aria-current') === 'page' && noBadges(),
       'Returning to Paw did not restore Requests or displayed a stale private count');
+    (await openGeneral()).click();
+    (await until(nodesDialog, 'Settings Relay did not open from Paw')).querySelector('.modal-heading > button').click();
+    await until(() => !nodesDialog() && settingsDialog(), 'Relay Close did not return to Settings in Paw');
+    settingsDialog().querySelector('.modal-heading > button').click();
+    await until(() => !settingsDialog() && requestsTab()?.getAttribute('aria-current') === 'page',
+      'Closing Relay Settings did not preserve the selected Requests page');
     publishSystemAccess('locked');
     await until(() => !requestsTab(), 'Paw stayed open after a second Windows lock');
     (await until(returnToServer, 'Paw did not offer to return to the previously selected Community')).click();

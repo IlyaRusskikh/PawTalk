@@ -1923,6 +1923,10 @@ export function ServerApp() {
     {error && <div className="member-error" role="alert"><span>{error}</span><button className="icon-button" aria-label={t('Закрыть')} onClick={() => setError('')}>×</button></div>}
     {menu && <ContextMenu {...menu} onClose={() => setMenu(undefined)}/>}
     {modal === 'settings' && <MemberSettings wizard={onboarding} settings={settings} setSettings={setSettings} state={onboarding?undefined:state}
+      relayNodes={!onboarding && friendsAvailable && friendsAccess?.relayNodes && friendsAccess.onPrivacyClear ? {
+        list: friendsAccess.relayNodes, onClear: friendsAccess.onPrivacyClear,
+        inspect: friendsAccess.inspectContactCard, choices: friendsAccess.relayChoices,
+      } : undefined}
       onOpenProfileDevices={onboarding ? undefined : openProfileDevices} protectedProfile={!onboarding && protectedState ? {
       serverId:selected, profileId:protectedState.profileId, canEdit:!!protectedState.canEditOwnNickname,
       name:ownProtectedProfile?.name, avatar:ownAvatar, avatarSupported:protectedState.profileAvatarSupported,

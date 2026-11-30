@@ -1,5 +1,5 @@
 import { Button } from './ui/Button';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type ComponentProps } from 'react';
 import { Microphone } from './audio';
 import { AppearanceSettings } from './AppearanceSettings';
 import { Avatar } from './Avatar';
@@ -7,6 +7,7 @@ import { AvatarEditor } from './AvatarEditor';
 import { avatarStorageKey,validAvatar } from './avatarImage';
 import { ChatSettings, loadChatWindow } from './ChatSettings';
 import { Toggle } from './Controls';
+import { FriendsRelayNodes } from './FriendsRelayNodes';
 import { changeLanguage, t, useLanguage } from './i18n';
 import { Modal } from './Modal';
 import { SettingsShell, settingsPage, type SettingsSection } from './SettingsShell';
@@ -17,15 +18,35 @@ import { VoiceSettings } from './VoiceSettings';
 import type { Snapshot } from './session';
 import { membership, profileFor, type ServerState } from './membership';
 
-export function MemberSettings({ settings, setSettings, state, protectedProfile, onOpenProfileDevices, nickname, onNickname, onClose, onRefresh, native, keyError, active, voiceMic,voiceSnapshot, wizard=false }: {
+export function MemberSettings({ settings, setSettings, state, protectedProfile, onOpenProfileDevices, relayNodes, nickname, onNickname, onClose, onRefresh, native, keyError, active, voiceMic,voiceSnapshot, wizard=false }: {
   settings: Settings; setSettings(value: Settings): void; state?: ServerState; nickname: string; onNickname(value: string): void; onClose(): void; onRefresh(): void; native: boolean; keyError: string; active: boolean;voiceMic?:Microphone;voiceSnapshot:Snapshot;wizard?:boolean;
   onOpenProfileDevices?: () => void;
+  relayNodes?: Omit<ComponentProps<typeof FriendsRelayNodes>, 'onBack'>;
   protectedProfile?: { serverId: string; profileId: string; canEdit: boolean; name?: string; avatar?: string;
     avatarSupported?: boolean; avatarRevision?: number };
 }) {
   const language = useLanguage(), [section, setSection] = useState<SettingsSection>('profile'), [theme, setTheme] = useState(loadTheme), [chatWindow, setChatWindow] = useState(loadChatWindow);
   const own = state && profileFor(state, state.self.effectiveProfileId);
   const [step,setStep]=useState(0);
+  const [showRelayNodes, setShowRelayNodes] = useState(false);
+  const relayTrigger = useRef<HTMLButtonElement>(null);
+  const generalHeading = useRef<HTMLHeadingElement>(null);
+  const restoreRelayFocus = useRef(false);
+  const canOpenRelayNodes = !wizard && !!relayNodes;
+  const relayOpen = canOpenRelayNodes && showRelayNodes;
+  function closeRelayNodes() {
+    restoreRelayFocus.current = true;
+    setShowRelayNodes(false);
+  }
+  useLayoutEffect(() => {
+    if (relayOpen) return;
+    if (showRelayNodes) setShowRelayNodes(false);
+    if ((showRelayNodes || restoreRelayFocus.current) && !document.hidden && document.hasFocus()) {
+      if (canOpenRelayNodes) relayTrigger.current?.focus();
+      else generalHeading.current?.focus();
+    }
+    restoreRelayFocus.current = false;
+  }, [canOpenRelayNodes, relayOpen, showRelayNodes]);
   const [name, setName] = useState(own?.nickname || protectedProfile?.name || nickname);
   const [avatar, setAvatar] = useState<string|null|undefined>(()=>{const value=localStorage.getItem(avatarStorageKey)||'';return own?.avatar||(state||protectedProfile?.avatarSupported?undefined:validAvatar(value)?value:undefined);});
   const displayedAvatar = avatar === undefined ? protectedProfile?.avatar : avatar ?? undefined;
@@ -110,7 +131,13 @@ export function MemberSettings({ settings, setSettings, state, protectedProfile,
     {error && <p className="text-error" role="alert">{error}</p>}
     {section === 'profile' && <section className="settings-card settings-page"><h1>{state || protectedProfile ? t('Профиль на сервере') : t('Обо мне')}</h1><div className="form-fields">{(!wizard||step===1)&&<><div className="member-profile-preview"><Avatar name={name} image={displayedAvatar}/><button onClick={() => picker.current?.click()}>{t('Изменить аватар')}</button>{displayedAvatar && <button onClick={() => { setAvatar(null); setSaved(false); }}>{t('Удалить аватар')}</button>}</div><input hidden type="file" ref={picker} accept="image/png,image/jpeg,image/webp" onChange={event => { setFile(event.target.files?.[0]); event.target.value = ''; }}/></>}{(!wizard||step===0)&&<>{wizard&&<label>{t('Язык приложения')}<select value={language} onChange={event=>void changeLanguage(event.target.value as 'ru'|'en').catch(error=>setError(error.message))}><option value="ru">Русский</option><option value="en">English</option></select></label>}<label>{t('Имя пользователя')}<input maxLength={32} value={name} disabled={!!protectedProfile && !serverNickname} onChange={event => { setName(event.target.value); setSaved(false); }}/></label></>}{(state || protectedProfile) && <label>{t('ID профиля')}<input readOnly value={state?.self.effectiveProfileId ?? protectedProfile?.profileId} onFocus={event => event.target.select()}/></label>}{onOpenProfileDevices && <div><Button type="button" onClick={onOpenProfileDevices}>{t('Профиль и устройства')}</Button></div>}</div>{!wizard&&<div className="modal-actions">{saved && <span role="status">{t('Профиль сохранён')}</span>}<button className="primary" disabled={busy || (!protectedProfile || serverNickname) && !name.trim()} onClick={() => void save()}>{t('Сохранить')}</button></div>}</section>}
     {['audio', 'system'].includes(settingsPage(section)) && <>
-      {settingsPage(section) === 'system' && <section id="settings-anchor-general" className="settings-section settings-card settings-page"><h1>{t('Основные')}</h1><Toggle label={t('Запускать вместе с Windows')} checked={!!autoStart} disabled={!autoAvailable} onChange={value => void window.desktop?.setAutoStart?.(value).then(setAutoStart).catch(error => setError(error.message))}/><Toggle label={t('Запускать в трее')} checked={tray} onChange={value => void window.desktop?.setStartInTray?.(value).then(setTray).catch(error => setError(error.message))}/></section>}
+      {settingsPage(section) === 'system' && <section id="settings-anchor-general" className="settings-section settings-card settings-page"><h1 ref={generalHeading} tabIndex={-1}>{t('Основные')}</h1><Toggle label={t('Запускать вместе с Windows')} checked={!!autoStart} disabled={!autoAvailable} onChange={value => void window.desktop?.setAutoStart?.(value).then(setAutoStart).catch(error => setError(error.message))}/><Toggle label={t('Запускать в трее')} checked={tray} onChange={value => void window.desktop?.setStartInTray?.(value).then(setTray).catch(error => setError(error.message))}/>
+        {canOpenRelayNodes && <div><Button type="button" aria-haspopup="dialog" onClick={event => {
+          if (document.hidden || !document.hasFocus()) return;
+          relayTrigger.current = event.currentTarget;
+          setShowRelayNodes(true);
+        }}>{t('Открыть узлы')}</Button></div>}
+      </section>}
       <VoiceSettings section={settingsPage(section) === 'audio' ? 'audio' : 'shortcuts'} settings={settings} update={update} devices={devices} keys={keys} {...(active?{db:voiceSnapshot.db,speaking:voiceSnapshot.speaking,threshold:voiceSnapshot.threshold??settings.threshold}:meter)} active={active} busy={false} testing={testing} testBusy={busy} ready={active?voiceSnapshot.state==='connected'&&!!voiceMic:ready} native={native} keyError={keyError} onTest={() => {
         if (testing) { mic.current?.stopMonitor(); setTesting(false); return; }
         setBusy(true); void mic.current?.startMonitor().then(() => setTesting(true)).catch(error => setError(error.message)).finally(() => setBusy(false));
@@ -121,5 +148,9 @@ export function MemberSettings({ settings, setSettings, state, protectedProfile,
     {section === 'appearance' && <AppearanceSettings theme={theme} onChange={setTheme}/>}
     {section === 'chat' && <ChatSettings value={chatWindow} onChange={setChatWindow}/>}
     {section === 'language' && <section className="settings-card settings-page"><h1>{t('Язык')}</h1><label>{t('Язык приложения')}<select value={language} onChange={event => void changeLanguage(event.target.value as 'ru'|'en')}><option value="ru">Русский</option><option value="en">English</option></select></label></section>}
-  </SettingsShell>{wizard&&<div className="modal-actions onboarding-actions"><button disabled={busy} className="quiet" onClick={()=>void finish()}>{t('Настроить позже')}</button>{step>0&&<button disabled={busy} onClick={()=>{setStep(step-1);setSection('profile');}}>{t('Назад')}</button>}<button disabled={busy||!name.trim()} className="primary" onClick={()=>void nextStep()}>{step===2?t('Готово'):t('Далее')}</button></div>}{file && <AvatarEditor file={file} onClose={() => setFile(undefined)} onSave={value => { setAvatar(value); setSaved(false); setFile(undefined); return true; }}/>}</Modal>;
+  </SettingsShell>{wizard&&<div className="modal-actions onboarding-actions"><button disabled={busy} className="quiet" onClick={()=>void finish()}>{t('Настроить позже')}</button>{step>0&&<button disabled={busy} onClick={()=>{setStep(step-1);setSection('profile');}}>{t('Назад')}</button>}<button disabled={busy||!name.trim()} className="primary" onClick={()=>void nextStep()}>{step===2?t('Готово'):t('Далее')}</button></div>}{file && <AvatarEditor file={file} onClose={() => setFile(undefined)} onSave={value => { setAvatar(value); setSaved(false); setFile(undefined); return true; }}/>}
+    {relayOpen && relayNodes && <Modal title={t('Узлы')} onClose={closeRelayNodes}>
+      <FriendsRelayNodes {...relayNodes} onBack={closeRelayNodes}/>
+    </Modal>}
+  </Modal>;
 }
