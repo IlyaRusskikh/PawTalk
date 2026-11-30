@@ -26,6 +26,8 @@ function route(index, beforeOpen) {
     attempts,
     config: {
       id: index.toString(16).padStart(64, '0'),
+      relayId: index.toString(16).padStart(64, '0'),
+      generationId: 'd'.repeat(64),
       expiresAtMs: 10_000,
       async open(signal) {
         const attempt = {
@@ -39,6 +41,11 @@ function route(index, beforeOpen) {
       },
     },
   };
+}
+
+function selection({ relayId, generationId }, overrides = {}) {
+  return { relayId, generationId, senderId: 'e'.repeat(64), senderDeviceId: 'f'.repeat(64),
+    envelopeId: '1'.repeat(64), expiresAtMs: 20_000, packetDigest: '2'.repeat(64), ...overrides };
 }
 
 async function until(description, check) {
@@ -101,6 +108,125 @@ test('an explicit attachment request advances the next sweep without interruptin
   await until('the request waited for the periodic poll', () => positions.length >= 3);
   assert.deepEqual(positions.slice(0, 3), [null, cursor, null]);
   assert.equal(relay.attempts.length, 1);
+});
+
+test('an exact attachment gets one turn on its matched Relay, with ordinary cursor work between selections', async t => {
+  const relay = route(1);
+  const other = route(2);
+  const releaseSweep = Promise.withResolvers();
+  const releaseSelected = Promise.withResolvers();
+  const pages = [];
+  const worker = fixture(t, async input => {
+    if (input.inbox !== relay.attempts[0]?.inbox) {
+      assert.equal(input.selected, undefined);
+      return finished;
+    }
+    pages.push(input);
+    if (pages.length === 1) {
+      await releaseSweep.promise;
+      return { nextCursor: cursor };
+    }
+    if (pages.length === 2) await releaseSelected.promise;
+    return finished;
+  }, { wallTimeMs: () => 10_000, idleDelayMs: 60_000 });
+  worker.replaceRoutes([relay.config, other.config]);
+  try {
+    await until('ordinary sweep did not start', () => pages.length === 1);
+    const first = selection(relay.config);
+    worker.wake(first);
+    worker.wake({ ...first });
+    releaseSweep.resolve();
+    await until('exact selection did not run before the next page', () => pages.length >= 2);
+    assert.deepEqual(pages[1].selected, first);
+    assert.equal(pages[1].cursor, cursor);
+    worker.wake(first);
+    const next = selection(relay.config, { envelopeId: '3'.repeat(64) });
+    worker.wake(next);
+    releaseSelected.resolve();
+    await until('two selections displaced or reset the ordinary sweep', () => pages.length >= 4);
+    assert.equal(pages[2].selected, undefined);
+    assert.equal(pages[2].cursor, cursor);
+    assert.deepEqual(pages[3].selected, next);
+    assert.equal(relay.attempts.length, 1);
+  } finally {
+    releaseSweep.resolve();
+    releaseSelected.resolve();
+  }
+});
+
+test('an exact selection expiring during an ordinary page is left to ordinary sweep fallback', async t => {
+  const relay = route(1);
+  const release = Promise.withResolvers();
+  const pages = [];
+  let wallAt = 10_000;
+  const worker = fixture(t, async input => {
+    pages.push(input);
+    if (pages.length === 1) await release.promise;
+    return finished;
+  }, { wallTimeMs: () => wallAt, idleDelayMs: 60_000 });
+  worker.replaceRoutes([relay.config]);
+  try {
+    await until('the original route did not open', () => pages.length === 1);
+    worker.wake(selection(relay.config, { expiresAtMs: 10_001 }));
+    wallAt++;
+  } finally {
+    release.resolve();
+  }
+  await until('ordinary wake did not run after the selection expired', () => pages.length >= 2);
+  assert.equal(pages[1].selected, undefined);
+  assert.equal(relay.attempts.length, 1);
+});
+
+test('changing the enrolled generation drops a queued selection before opening an exact request', async t => {
+  const relay = route(1);
+  const release = Promise.withResolvers();
+  const pages = [];
+  const worker = fixture(t, async input => {
+    pages.push(input);
+    if (pages.length === 1) await release.promise;
+    return finished;
+  }, { wallTimeMs: () => 10_000, idleDelayMs: 60_000 });
+  worker.replaceRoutes([relay.config]);
+  try {
+    await until('the original route did not open', () => pages.length === 1);
+    worker.wake(selection(relay.config));
+    worker.replaceRoutes([{ ...relay.config, generationId: '4'.repeat(64) }]);
+    assert.equal(pages[0].signal.aborted, true);
+  } finally {
+    release.resolve();
+  }
+  await until('ordinary work on the replaced route did not start', () => pages.length >= 2);
+  assert.equal(pages[1].selected, undefined);
+  assert.equal(pages[1].cursor, null);
+  assert.equal(relay.attempts[0].closes, 1);
+});
+
+test('a selected failure skips its retry and drops the cursor of its closed connection', async t => {
+  const relay = route(1);
+  const release = Promise.withResolvers();
+  const pages = [];
+  const worker = fixture(t, async input => {
+    pages.push(input);
+    if (pages.length === 1) {
+      await release.promise;
+      return { nextCursor: cursor };
+    }
+    if (input.selected) throw new Error('synthetic exact lookup failure');
+    return finished;
+  }, { wallTimeMs: () => 10_000, idleDelayMs: 60_000 });
+  worker.replaceRoutes([relay.config]);
+  try {
+    await until('ordinary sweep was not active', () => pages.length === 1);
+    worker.wake(selection(relay.config));
+  } finally {
+    release.resolve();
+  }
+  await until('ordinary sweep did not proceed after exact failure', () => pages.length >= 3);
+  assert.ok(pages[1].selected);
+  assert.equal(pages[2].selected, undefined);
+  assert.equal(pages[2].cursor, null);
+  assert.notEqual(pages[2].inbox, pages[1].inbox);
+  assert.equal(relay.attempts[0].closes, 1);
 });
 
 test('removal aborts a pending open, closes a late handle once, and never restarts the removed route', async t => {

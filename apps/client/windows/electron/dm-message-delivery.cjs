@@ -205,7 +205,7 @@ async function acceptDMReceipt({ address, ciphertext, storage }) {
 // Discovery supplies a physical address but no trusted message type. A
 // pair-bound decrypt authenticates that direction once, in the same transaction
 // that records the text or the receipt for the reverse outgoing address.
-async function acceptDiscoveredDMEnvelope({ address, ciphertext, storage, attachment, interactive, signal,
+async function acceptDiscoveredDMEnvelope({ address, ciphertext, storage, attachment, interactive, signal, requireExistingAttachment = false,
   requireCurrent = () => signal?.throwIfAborted() }) {
   const target = copyAddress(address);
   const original = reverseAddress(target);
@@ -221,6 +221,9 @@ async function acceptDiscoveredDMEnvelope({ address, ciphertext, storage, attach
     try {
       file = await tx.getIncomingFile?.(target) ?? null;
       interactiveRecord = await tx.getIncomingInteractive?.(target) ?? null;
+      if (requireExistingAttachment && (file === null || interactiveRecord !== null)) {
+        throw new Error('No matching incoming DM file reservation');
+      }
       if (interactiveRecord !== null) {
         if (previous || pending || file || !interactive) throw new Error('Conflicting or unavailable incoming DM interactive envelope');
         const result = await interactive.retry(tx, target, interactiveRecord, packetDigest);

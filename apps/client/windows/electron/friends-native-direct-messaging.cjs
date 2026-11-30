@@ -155,12 +155,14 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
     const groups = new Map();
     for (const entry of entries.values()) {
       if (!eligible(subscriber, entry)) continue;
-      const key = routeKey(entry.snapshot.context.route);
+      const route = entry.snapshot.context.route;
+      const key = routeKey(route);
       const existing = groups.get(key);
-      groups.set(key, Math.max(existing ?? 0, entry.expiresAtTick));
+      groups.set(key, { relayId: route.relayId, generationId: route.generationId,
+        expiresAtMs: Math.max(existing?.expiresAtMs ?? 0, entry.expiresAtTick) });
     }
     const routes = new Map();
-    for (const [id, expiresAtMs] of [...groups].slice(0, maxInboxRoutes)) {
+    for (const [id, scope] of [...groups].slice(0, maxInboxRoutes)) {
       const open = subscriber.routes.get(id)?.open ?? (async signal => {
         for (const entry of entries.values()) {
           if (!eligible(subscriber, entry) || routeKey(entry.snapshot.context.route) !== id) continue;
@@ -177,7 +179,7 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
         }
         throw new Error('Friends inbox route unavailable');
       });
-      routes.set(id, { id, expiresAtMs, open });
+      routes.set(id, { id, ...scope, open });
     }
     subscriber.routes = routes;
     subscriber.replaceRoutes([...routes.values()]);

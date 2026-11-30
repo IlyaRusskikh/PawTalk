@@ -76,6 +76,8 @@ type relayFirstContactLostReply struct {
 	attachmentUploads    int
 	attachmentDownloads  int
 	attachmentPremature  int
+	attachmentSender     relaySessionClientExpectation
+	attachmentEnvelope   string
 	invalidations        []relayNativeFirstContactAttempt
 	invalidateStatus     []int
 }
@@ -122,6 +124,11 @@ func (fixture *relayFirstContactLostReply) ServeHTTP(w http.ResponseWriter, r *h
 		fixture.mu.Unlock()
 	}
 	switch request.op {
+	case "pending":
+		if fixture.historyFiles && fixture.markerExists("attachment-requested") {
+			fixture.hideSelectedAttachmentFromSweep(w, r)
+			return
+		}
 	case "issueDirectConsent", "lookupDirectConsent":
 		if fixture.historyRecovery && fixture.markerExists("advance-clock") {
 			fixture.observeConsentTraffic(w, r, request)
@@ -146,6 +153,7 @@ func (fixture *relayFirstContactLostReply) ServeHTTP(w http.ResponseWriter, r *h
 				fixture.mu.Lock()
 				fixture.reservation = result
 				fixture.attachmentBytes = request.ciphertextBytes
+				fixture.attachmentEnvelope = request.envelopeID
 				fixture.mu.Unlock()
 			}
 			return
@@ -220,6 +228,51 @@ func (fixture *relayFirstContactLostReply) ServeHTTP(w http.ResponseWriter, r *h
 	if reply.discard {
 		panic(http.ErrAbortHandler)
 	}
+}
+
+func (fixture *relayFirstContactLostReply) hideSelectedAttachmentFromSweep(w http.ResponseWriter, r *http.Request) {
+	// Let the real handler check authorization and produce the cursor. Hide
+	// only the original from listing so this fixture requires the exact fetch.
+	reply := &relayFirstContactBufferedPage{relayFirstContactFixtureResponse{ResponseWriter: w, drop: true}}
+	fixture.next.ServeHTTP(reply, r)
+	if !reply.discard {
+		return
+	}
+	var page struct {
+		Items []struct {
+			SenderID     string `json:"senderId"`
+			SenderDevice string `json:"senderDeviceId"`
+			EnvelopeID   string `json:"envelopeId"`
+			ExpiresAtMS  int64  `json:"expiresAtMs"`
+		} `json:"items"`
+		NextCursor *string `json:"nextCursor"`
+	}
+	if json.Unmarshal(reply.body.Bytes(), &page) != nil || page.Items == nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+	fixture.mu.Lock()
+	sender, envelope := fixture.attachmentSender, fixture.attachmentEnvelope
+	fixture.mu.Unlock()
+	items := page.Items[:0]
+	for _, item := range page.Items {
+		if item.SenderID != sender.ProfileID || item.SenderDevice != sender.DeviceID || item.EnvelopeID != envelope {
+			items = append(items, item)
+		}
+	}
+	page.Items = items
+	_ = writeRelayMailboxHTTP(w, http.StatusOK, page)
+}
+
+type relayFirstContactBufferedPage struct {
+	relayFirstContactFixtureResponse
+}
+
+func (reply *relayFirstContactBufferedPage) FlushError() error {
+	if reply.discard {
+		return nil
+	}
+	return http.NewResponseController(reply.ResponseWriter).Flush()
 }
 
 func (fixture *relayFirstContactLostReply) markerExists(name string) bool {
@@ -401,6 +454,9 @@ func runRelayFirstContactElectronNativeHTTPS(t *testing.T, ctx context.Context, 
 			lost.interactiveSender = fixture["sender"].(relayMailboxHTTPClientDevice).Expected
 			lost.interactiveReader = fixture["recipient"].(relayMailboxHTTPClientDevice).Expected
 		}
+		if lost.historyFiles {
+			lost.attachmentSender = fixture["sender"].(relayMailboxHTTPClientDevice).Expected
+		}
 		lost.mu.Unlock()
 	}
 	command.Env = append(os.Environ(), "PAWTALK_TEST_SIGNAL_RELAY_DIRECTORY="+directory)
@@ -441,6 +497,7 @@ func runRelayFirstContactElectronNativeHTTPS(t *testing.T, ctx context.Context, 
 	replayCount, earlyRetry, earlyACK := lost.replayedReceiptCount, lost.prematureRetry, lost.prematureACK
 	firstACKs := lost.firstInteractiveACKs
 	reservation, attachmentBytes := lost.reservation, lost.attachmentBytes
+	attachmentEnvelope := lost.attachmentEnvelope
 	uploads, downloads := lost.attachmentUploads, lost.attachmentDownloads
 	prematureAttachment := lost.attachmentPremature
 	invalidations := append([]relayNativeFirstContactAttempt(nil), lost.invalidations...)
@@ -548,13 +605,13 @@ func runRelayFirstContactElectronNativeHTTPS(t *testing.T, ctx context.Context, 
 			if prematureAttachment != 0 || !lost.markerExists("attachment-requested") {
 				t.Fatalf("attachment transferred or acknowledged before explicit request: %d", prematureAttachment)
 			}
-			if result.AttachmentBytes <= 1024*1024 || attachmentBytes != result.AttachmentBytes+16 ||
+			if attachmentEnvelope != message.envelopeID || result.AttachmentBytes <= 1024*1024 || attachmentBytes != result.AttachmentBytes+16 ||
 				reservation.RouteRevision != 1 || reservation.State != "reserved" || !validHexID(reservation.ObjectID, 64) ||
 				uploads < 2 || downloads == 0 || receipt.routeRevision != 1 {
 				t.Fatalf("attachment did not exercise the fenced large transfer and receipt: plaintext=%d ciphertext=%d revision=%d uploads=%d downloads=%d receipt revision=%d",
 					result.AttachmentBytes, attachmentBytes, reservation.RouteRevision, uploads, downloads, receipt.routeRevision)
 			}
-			t.Log("native Friends announced an attachment, deferred its download and receipt until the request, then saved identical bytes, reopened both protected histories, and verified delivery")
+			t.Log("native Friends deferred the attachment until explicitly requested, fetched it by address without a fresh listing, saved identical bytes, reopened both histories and verified delivery")
 		} else {
 			t.Log("native Friends conversation sent text, recipient history saved it, and sender history verified the device-delivered receipt")
 		}

@@ -14,7 +14,7 @@ const { drainFriendResolutions } = require('./friends-resolution-outbox-worker.c
 const { listFirstContactIntents } = require('./friends-first-contact-intent.cjs');
 
 const { createHash, randomBytes, randomInt } = require('node:crypto');
-const { readStoredDMIncomingFile } = require('./dm-incoming-file.cjs');
+const { readStoredDMIncomingFile, readPendingDMIncomingFileTransfer } = require('./dm-incoming-file.cjs');
 const { readStoredDMOutgoingFile, retryFriendsFileIntent } = require('./dm-outgoing-file-intent.cjs');
 const { DMTransactionalState } = require('./dm-transactional-state.cjs');
 const { projectHistoryAttachment } = require('./dm-history-attachment.cjs');
@@ -729,6 +729,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       const deviceId = await provider.getDeviceId({ profileId, signal });
       await requireIdentity();
       if (typeof deviceId !== 'string' || !profilePattern.test(deviceId)) throw new Error('Friends inbox device unavailable');
+      lifecycle.deviceId = deviceId;
       lifecycle.worker = createRelayInboxWorker({ local: { profileId, deviceId }, mayRead,
         onTextCommitted(kind) {
           if (mayRead() && acceptedConsentProvider()?.recoverSiblingReceipts === true) lease.acceptedConsent?.wake();
@@ -977,19 +978,23 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
           if (!live()) return { status: 'locked' };
           const { profileId, store } = lease;
           const pairs = new FriendsPairStore({ storage: store, localProfileId: profileId });
-          const status = await store.transaction(async tx => {
+          const { status, selected } = await store.transaction(async tx => {
             const pair = await readCurrentFriend(tx, pairs, profileId, peerId);
-            if (!pair || pair.revision !== scope.pairRevision || pair.friendSinceMs !== scope.friendSinceMs) return 'none';
+            if (!pair || pair.revision !== scope.pairRevision || pair.friendSinceMs !== scope.friendSinceMs) return { status: 'none' };
             if (!live()) throw new AttachmentActionStopped('locked');
-            if (typeof tx.requestIncomingFileDownload !== 'function') return 'unavailable';
-            const result = await tx.requestIncomingFileDownload({ profileId, peerId, messageId, pairRevision: pair.revision,
+            if (typeof tx.requestIncomingFileDownload !== 'function') return { status: 'unavailable' };
+            const status = await tx.requestIncomingFileDownload({ profileId, peerId, messageId, pairRevision: pair.revision,
               friendSinceMs: pair.friendSinceMs, nowMs: now() });
+            const deviceId = lease.inbox?.deviceId;
+            const selected = status === 'queued' && deviceId && typeof tx.readIncomingFileLocator === 'function' &&
+              typeof tx.getIncomingFile === 'function'
+              ? await readPendingDMIncomingFileTransfer(tx, { profileId, peerId, messageId, deviceId }) : undefined;
             await verifyBeforeCommit(profileId, epoch);
             if (!live()) throw new AttachmentActionStopped('locked');
-            return result;
+            return { status, selected };
           }, () => { if (!live()) throw new AttachmentActionStopped('locked'); });
           if (!live()) return { status: 'locked' };
-          if (status === 'queued') lease.inbox?.worker?.wake();
+          if (status === 'queued') lease.inbox?.worker?.wake(selected);
           return { status };
         } catch (error) {
           if (error instanceof AttachmentActionStopped) return { status: error.status };

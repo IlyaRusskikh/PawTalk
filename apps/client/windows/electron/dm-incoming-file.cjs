@@ -32,7 +32,7 @@ function manifestDigest(manifest) {
   try { return digest(canonical); } finally { canonical.fill(0); }
 }
 
-async function readStoredDMIncomingFile(tx, { profileId, peerId, messageId }) {
+async function readStoredDMIncomingFileRecord(tx, { profileId, peerId, messageId }) {
   const locator = await tx.readIncomingFileLocator({ profileId, peerId, messageId });
   if (!locator) return null;
   const { address, metadata, manifestDigest: expected } = locator;
@@ -51,17 +51,31 @@ async function readStoredDMIncomingFile(tx, { profileId, peerId, messageId }) {
     // The locator is only created after independent Relay validation. An
     // announced file still needs a committed local copy before offline access.
     const saved = JSON.parse(envelope.toString('utf8'));
-    const { manifest } = decodeDMFileEnvelope(address, envelope, { originAuthorization: saved.manifest?.file?.originAuthorization,
+    const { manifest, reference } = decodeDMFileEnvelope(address, envelope, { originAuthorization: saved.manifest?.file?.originAuthorization,
       recipientAuthorization: saved.recipientAuthorization, reference: saved.reference });
     if (manifest.file.messageId !== messageId || manifestDigest(manifest) !== expected ||
         JSON.stringify(projectFileManifest(manifest)) !== JSON.stringify(metadata)) throw invalid();
-    return receipt ? { address: copyDMAddress(address), manifest } : null;
+    return { address: copyDMAddress(address), manifest, reference, packetDigest: value.packetDigest, complete: receipt !== undefined };
   } finally {
     record.fill(0);
     envelope?.fill(0);
     receipt?.fill(0);
     canonical?.fill(0);
   }
+}
+
+async function readStoredDMIncomingFile(tx, selection) {
+  const record = await readStoredDMIncomingFileRecord(tx, selection);
+  return record?.complete ? { address: record.address, manifest: record.manifest } : null;
+}
+
+async function readPendingDMIncomingFileTransfer(tx, selection) {
+  if (typeof selection.deviceId !== 'string' || !id.test(selection.deviceId)) return null;
+  const record = await readStoredDMIncomingFileRecord(tx, selection);
+  if (!record || record.complete || record.address.recipientDeviceId !== selection.deviceId) return null;
+  const { address, reference, packetDigest } = record;
+  return { relayId: reference.relayId, generationId: reference.generationId, senderId: address.senderProfileId,
+    senderDeviceId: address.senderDeviceId, envelopeId: address.envelopeId, expiresAtMs: reference.expiresAtMs, packetDigest };
 }
 
 // Instantiated by trusted main for the exact addressed packet and TLS route.
@@ -236,4 +250,4 @@ function createDMIncomingFileReceiver({ storage, address: input, originAuthoriza
   });
 }
 
-module.exports = { createDMIncomingFileReceiver, readStoredDMIncomingFile };
+module.exports = { createDMIncomingFileReceiver, readStoredDMIncomingFile, readPendingDMIncomingFileTransfer };

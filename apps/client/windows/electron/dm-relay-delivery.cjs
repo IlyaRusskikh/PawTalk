@@ -9,6 +9,7 @@ const { createDMIncomingFileReceiver } = require('./dm-incoming-file.cjs');
 const { persistReceivedFriendsFile } = require('./friends-received-file-store.cjs');
 
 const activeInboxPages = new WeakSet();
+const hexID = /^[a-f0-9]{64}$/;
 
 class OutgoingAuthorityLost extends Error {}
 class OutgoingAlreadyDelivered extends Error {}
@@ -188,7 +189,7 @@ async function receiveRelayDMReceipt({ address, expiresAtMs, storage, inbox }) {
 
 // Main supplies a freshly authorized pair owner. Null means the sender is
 // unknown or currently untrusted, so its ciphertext is never fetched.
-async function processRelayInboxPage({ inbox, local, cursor = null, resolvePeer, signal, mayProceed, onTextCommitted }) {
+async function processRelayInboxPage({ inbox, local, cursor = null, selected, resolvePeer, signal, mayProceed, onTextCommitted }) {
   const { profileId, deviceId } = local;
   requireDirectMailbox(inbox, profileId, deviceId, 'receive');
   if (typeof resolvePeer !== 'function') throw new TypeError('Trusted DM peer resolver is required');
@@ -202,15 +203,27 @@ async function processRelayInboxPage({ inbox, local, cursor = null, resolvePeer,
   }
   activeInboxPages.add(inbox);
   try {
-    return await readRelayInboxPage(inbox, profileId, deviceId, cursor, resolvePeer, signal, requireCurrent, onTextCommitted);
+    return await readRelayInboxPage(inbox, profileId, deviceId, cursor, selected, resolvePeer, signal, requireCurrent, onTextCommitted);
   } finally {
     activeInboxPages.delete(inbox);
   }
 }
 
-async function readRelayInboxPage(inbox, profileId, deviceId, cursor, resolvePeer, signal, requireCurrent, onTextCommitted) {
+function selectInboxAttachment(input, route) {
+  const { relayId, generationId, senderId, senderDeviceId, envelopeId, expiresAtMs, packetDigest } = input ?? {};
+  if (relayId !== route.relayId || generationId !== route.generationId ||
+      ![senderId, senderDeviceId, envelopeId, packetDigest].every(value => typeof value === 'string' && hexID.test(value)) ||
+      !Number.isSafeInteger(expiresAtMs) || expiresAtMs <= Date.now()) return [];
+  return [{ senderId, senderDeviceId, envelopeId, expiresAtMs, packetDigest }];
+}
+
+async function readRelayInboxPage(inbox, profileId, deviceId, cursor, selected, resolvePeer, signal, requireCurrent, onTextCommitted) {
   const route = readAuthenticatedDirectMailboxRoute(inbox, profileId, deviceId, 'receive');
-  const page = await inbox.pending(cursor, { signal, beforeSend: requireCurrent });
+  // Main derives this selection from the authenticated protected file record.
+  // The ordinary mailbox sweep remains available for unselected copies.
+  const exact = selected !== undefined;
+  const page = exact ? { items: selectInboxAttachment(selected, route), nextCursor: null }
+    : await inbox.pending(cursor, { signal, beforeSend: requireCurrent });
   function guardDeadline(deadline, requirePeer, withPeer) {
     function check() {
       requireCurrent();
@@ -251,7 +264,7 @@ async function readRelayInboxPage(inbox, profileId, deviceId, cursor, resolvePee
         return proof;
       }, route, target.envelopeId);
       requireCurrent();
-      if (!peer) {
+      if (!peer || (exact && (!inbox.supportsAttachmentReferences || typeof peer.attachment?.shouldDownload !== 'function'))) {
         summary.skipped++;
         continue;
       }
@@ -260,6 +273,8 @@ async function readRelayInboxPage(inbox, profileId, deviceId, cursor, resolvePee
       const guard = guardDeadline(reference.expiresAtMs, requirePeerCurrent, withPeerCurrent);
       const ciphertext = await fetchExact(inbox, referenceAddress, reference.expiresAtMs, guard);
       requireCurrent();
+      const packetDigest = createHash('sha256').update(ciphertext).digest('hex');
+      if (exact && packetDigest !== reference.packetDigest) throw new Error('Selected Friends file ciphertext changed');
       let attachment;
       let attachmentGuard;
       // The trusted peer owner opts in only with current authorization for
@@ -286,14 +301,13 @@ async function readRelayInboxPage(inbox, profileId, deviceId, cursor, resolvePee
       }
       // The protected peer resolver can opt in with verified roster and
       // object authority. Relay discovery itself grants no interactive access.
-      const result = await acceptDiscoveredDMEnvelope({ address: target, ciphertext, storage, attachment,
+      const result = await acceptDiscoveredDMEnvelope({ address: target, ciphertext, storage, attachment, requireExistingAttachment: exact,
         interactive: peer.interactive, signal, requireCurrent() {
           requireCurrent();
           requireLiveExpiry(reference.expiresAtMs);
         } });
       committed = true;
       requireCurrent();
-      const packetDigest = createHash('sha256').update(ciphertext).digest('hex');
 
       if (result.kind === 'text') {
         if (!result.duplicate) onTextCommitted?.();

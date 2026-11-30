@@ -13,7 +13,7 @@ import fileCrypto from '../electron/friends-file-crypto.cjs';
 import receivedStore from '../electron/friends-received-file-store.cjs';
 import state from '../electron/dm-transactional-state.cjs';
 
-const { createDMIncomingFileReceiver, readStoredDMIncomingFile } = incomingFile;
+const { createDMIncomingFileReceiver, readStoredDMIncomingFile, readPendingDMIncomingFileTransfer } = incomingFile;
 const { acceptDiscoveredDMEnvelope, encodeDMReceipt, encodeDMText } = delivery;
 const { encodeDMFileEnvelope } = outboxEnvelope;
 const { buildFriendsFileManifest, friendsFileAAD } = fileManifest;
@@ -251,6 +251,12 @@ async function requestDeferredFile(t, native) {
   assert.equal(await approve(100), 'queued');
   assert.equal(await approve(100), 'queued');
   await f.reopen();
+  assert.deepEqual(await f.tx(tx => readPendingDMIncomingFileTransfer(tx, { ...query, deviceId: address.recipientDeviceId })), {
+    relayId: reference.relayId, generationId: reference.generationId,
+    senderId: address.senderProfileId, senderDeviceId: address.senderDeviceId, envelopeId: address.envelopeId,
+    expiresAtMs: reference.expiresAtMs, packetDigest: digest(packet),
+  });
+  assert.equal(await f.tx(tx => readPendingDMIncomingFileTransfer(tx, { ...query, deviceId: id('9') })), null);
   assert.equal(await requested(101), true);
   const currentPair = { pairRevision: 4, friendSinceMs: 90 };
   const replacedPair = { ...currentPair, pairRevision: 5 };

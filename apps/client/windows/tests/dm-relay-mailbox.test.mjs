@@ -2012,6 +2012,21 @@ test('inbox verifies an independent attachment reference and saves the file befo
     return true;
   }, undefined, { profileId: recipient.profileId, deviceId: recipient.deviceId, scopes: 4, relayId: hexId('9') });
   const inbox = await server.open();
+  const selected = { ...wireAddress, expiresAtMs, relayId: reference.relayId, generationId: reference.generationId, packetDigest: digest };
+  const selectedAttachment = { directory: incomingDirectory, originAuthorization, recipientAuthorization,
+    mayReceive: () => true, shouldDownload: () => true };
+  for (const [selection, attempted] of [
+    [{ ...selected, generationId: hexId('9') }, false],
+    [{ ...selected, packetDigest: hexId('9') }, true],
+    [selected, true],
+  ]) {
+    const before = server.seen.length;
+    assert.deepEqual(await processRelayInboxPage({ inbox, local: recipient, selected: selection,
+      resolvePeer: () => ({ storage: delivery(), attachment: selectedAttachment }),
+    }), { processed: 0, deferred: 0, failed: attempted ? 1 : 0, skipped: 0, nextCursor: null });
+    assert.deepEqual(server.seen.slice(before), attempted ? [{ op: 'fetch', ...wireAddress }] : []);
+    assert.equal(decrypted, 0);
+  }
   for (let attempt = 0; attempt < 4; attempt++) {
     if (attempt === 1) {
       await raw.close();
@@ -2027,11 +2042,26 @@ test('inbox verifies an independent attachment reference and saves the file befo
     }
     const receiptRoute = await reverse.open();
     try {
+      if (attempt === 2) {
+        const before = server.seen.length;
+        const withheld = await processRelayInboxPage({ inbox, local: recipient, selected,
+          resolvePeer: () => ({ storage: delivery(), receiptRoute,
+            attachment: { ...selectedAttachment, shouldDownload: () => false } }) });
+        assert.deepEqual(withheld, { processed: 0, deferred: 1, failed: 0, skipped: 0, nextCursor: null });
+        assert.deepEqual(server.seen.slice(before).map(({ op }) => op), ['fetch', 'fetchAttachmentReference']);
+        assert.equal(receipts, 0);
+      }
+      const before = server.seen.length;
+      const prioritized = attempt >= 2;
       const outcome = await processRelayInboxPage({ inbox, local: recipient,
+        ...(prioritized && { selected }),
         resolvePeer: () => ({ storage: delivery(), receiptRoute: receiptRoute,
-          attachment: { directory: incomingDirectory, originAuthorization, recipientAuthorization, mayReceive: () => true } }) });
+          attachment: prioritized ? selectedAttachment
+            : { directory: incomingDirectory, originAuthorization, recipientAuthorization, mayReceive: () => true } }) });
       assert.deepEqual(outcome, { processed: attempt === 3 ? 1 : 0, deferred: attempt === 3 ? 0 : 1,
         failed: 0, skipped: 0, nextCursor: null });
+      if (prioritized) assert.deepEqual(server.seen.slice(before).map(({ op }) => op),
+        ['fetch', 'fetchAttachmentReference', 'fetchAttachment', ...(attempt === 3 ? ['acknowledge'] : [])]);
     } finally {
       receiptRoute.close();
     }
@@ -2041,7 +2071,7 @@ test('inbox verifies an independent attachment reference and saves the file befo
     if (attempt < 2) assert.deepEqual(await fs.readdir(incomingDirectory), []);
   }
   inbox.close();
-  assert.equal(referenceReads, 4);
+  assert.equal(referenceReads, 5);
   assert.equal(downloads, 3);
   assert.equal(receipts, 2);
   await raw.transaction(tx => tx.removeIncomingHistory({ profileId: recipient.profileId, peerId: sender.profileId,

@@ -15,14 +15,21 @@ function validTick(tick) {
   return Number.isSafeInteger(tick) && tick >= 0;
 }
 
+function readSelection(value, now) {
+  const { relayId, generationId, senderId, senderDeviceId, envelopeId, expiresAtMs, packetDigest } = value ?? {};
+  if (![relayId, generationId, senderId, senderDeviceId, envelopeId, packetDigest].every(id => typeof id === 'string' && hexID.test(id)) ||
+      !validTick(now) || !validTick(expiresAtMs) || expiresAtMs <= now) return null;
+  return Object.freeze({ relayId, generationId, senderId, senderDeviceId, envelopeId, expiresAtMs, packetDigest });
+}
+
 // Main supplies verified routes and replaces the snapshot on revocation,
 // profile change or loss of foreground authority. Reuse a route ID and open
 // callback only for the same pin, roster and authorization generation. Open
 // and peer resolution must honor cancellation and settle before teardown.
 function createRelayInboxWorker({ local, resolvePeer, processPage = processRelayInboxPage, mayRead = () => true, onTextCommitted,
-  nowMs = () => Math.floor(performance.now()), idleDelayMs = 5000, pageDelayMs = 100 }) {
+  nowMs = () => Math.floor(performance.now()), wallTimeMs = Date.now, idleDelayMs = 5000, pageDelayMs = 100 }) {
   if (![local?.profileId, local?.deviceId].every(id => typeof id === 'string' && hexID.test(id)) ||
-      typeof mayRead !== 'function' || typeof resolvePeer !== 'function' || typeof processPage !== 'function' ||
+      typeof mayRead !== 'function' || typeof resolvePeer !== 'function' || typeof processPage !== 'function' || typeof wallTimeMs !== 'function' ||
       ![idleDelayMs, pageDelayMs].every(delay => Number.isSafeInteger(delay) && delay > 0)) {
     throw new TypeError('Invalid Relay inbox worker profile or timing');
   }
@@ -44,20 +51,27 @@ function createRelayInboxWorker({ local, resolvePeer, processPage = processRelay
 
   function revoke(route) {
     route.active?.controller.abort();
+    route.selected = null;
     disconnect(route);
+  }
+
+  function selectionDue(route, wallAt) {
+    if (route.selected && (!validTick(wallAt) || route.selected.expiresAtMs <= wallAt)) route.selected = null;
+    return route.selected && !route.mustSweep && route.failures === 0 ? route.selectedAtMs : Infinity;
   }
 
   function schedule() {
     clearTimeout(timer);
     if (stopped || !mayRead()) return;
     const now = nowMs();
+    const wallAt = wallTimeMs();
     let wakeAt = Infinity;
     for (const route of routes.values()) {
       wakeAt = Math.min(wakeAt, route.expiresAtMs);
       if (route.active && !route.active.controller.signal.aborted) {
         wakeAt = Math.min(wakeAt, route.active.deadline);
       } else if (!route.active && running.size < maxActive) {
-        wakeAt = Math.min(wakeAt, route.dueAtMs);
+        wakeAt = Math.min(wakeAt, route.dueAtMs, selectionDue(route, wallAt));
       }
     }
     if (wakeAt !== Infinity) {
@@ -71,16 +85,17 @@ function createRelayInboxWorker({ local, resolvePeer, processPage = processRelay
     const now = nowMs();
     const bounded = Array.isArray(snapshot) && snapshot.length <= maxRoutes;
     for (const value of bounded ? snapshot : []) {
-      const { id, expiresAtMs, open } = value ?? {};
+      const { id, expiresAtMs, open, relayId, generationId } = value ?? {};
       if (typeof id !== 'string' || id.length === 0 || id.length > 160) continue;
       if (admitted.has(id) || !validTick(expiresAtMs) || expiresAtMs <= now || typeof open !== 'function') {
         admitted.set(id, null);
         continue;
       }
       const previous = routes.get(id);
-      const route = previous?.open === open && previous.expiresAtMs > now
+      const route = previous?.open === open && previous.expiresAtMs > now &&
+        previous.relayId === relayId && previous.generationId === generationId
         ? previous
-        : { key: String(++serial), open, inbox: null, cursor: null, dueAtMs: now, failures: 0 };
+        : { key: String(++serial), open, relayId, generationId, inbox: null, cursor: null, dueAtMs: now, failures: 0 };
       route.expiresAtMs = expiresAtMs;
       admitted.set(id, route);
     }
@@ -92,15 +107,38 @@ function createRelayInboxWorker({ local, resolvePeer, processPage = processRelay
     return bounded;
   }
 
-  function wake() {
+  function wake(value) {
     if (stopped || !mayRead()) return;
     const now = nowMs();
-    if (now < nextRequestedWake) return;
-    nextRequestedWake = now + Math.min(1000, idleDelayMs);
-    for (const route of routes.values()) {
-      if (route.failures > 0) continue;
-      if (route.active || route.cursor !== null) route.wakeAfterSweep = true;
-      else route.dueAtMs = Math.min(route.dueAtMs, now);
+    const wallAt = wallTimeMs();
+    const selected = readSelection(value, wallAt);
+    let queued = false;
+    if (selected) {
+      const matches = [...routes.values()].filter(route => route.expiresAtMs > now &&
+        route.relayId === selected.relayId && route.generationId === selected.generationId);
+      if (matches.length === 1) {
+        const [route] = matches;
+        selectionDue(route, wallAt);
+        const key = `${selected.senderId}.${selected.senderDeviceId}.${selected.envelopeId}.${selected.packetDigest}.${selected.expiresAtMs}`;
+        if (!route.selected && key !== route.lastSelectionKey) {
+          // One slot per live route. Ordinary sweeps still handle other
+          // pending selections and alternate copies on other relays.
+          route.selected = selected;
+          route.selectedAtMs = now;
+          route.lastSelectionKey = key;
+          queued = true;
+        }
+      }
+    }
+    if (now >= nextRequestedWake) {
+      nextRequestedWake = now + Math.min(1000, idleDelayMs);
+      for (const route of routes.values()) {
+        if (route.failures > 0) continue;
+        if (route.active || route.cursor !== null) route.wakeAfterSweep = true;
+        else route.dueAtMs = Math.min(route.dueAtMs, now);
+      }
+    } else if (!queued) {
+      return;
     }
     schedule();
   }
@@ -115,6 +153,7 @@ function createRelayInboxWorker({ local, resolvePeer, processPage = processRelay
   function pump() {
     if (stopped || !mayRead()) return;
     const now = nowMs();
+    const wallAt = wallTimeMs();
     const snapshot = [];
     const byKey = new Map();
     for (const [id, route] of routes) {
@@ -123,8 +162,11 @@ function createRelayInboxWorker({ local, resolvePeer, processPage = processRelay
         routes.delete(id);
         continue;
       }
-      if (route.active?.deadline <= now) revoke(route);
-      snapshot.push({ id: route.key, dueAtMs: route.dueAtMs, expiresAtMs: route.expiresAtMs });
+      if (route.active?.deadline <= now) {
+        route.active.controller.abort();
+        disconnect(route);
+      }
+      snapshot.push({ id: route.key, dueAtMs: Math.min(route.dueAtMs, selectionDue(route, wallAt)), expiresAtMs: route.expiresAtMs });
       byKey.set(route.key, route);
     }
     invalidate(work.replaceSnapshot(snapshot).invalidated);
@@ -133,9 +175,13 @@ function createRelayInboxWorker({ local, resolvePeer, processPage = processRelay
       invalidate(invalidated);
       if (!lease) break;
       const route = byKey.get(lease.relayId);
+      const selected = selectionDue(route, wallAt) <= now ? route.selected : null;
+      // Allow an ordinary page before another selected attempt on this route.
+      route.mustSweep = !!selected;
+      if (selected) route.selected = null;
       const run = {
-        route, lease, controller: new AbortController(),
-        deadline: Math.min(lease.expiresAtMs, nowMs() + attemptLimitMs),
+        route, lease, selected, controller: new AbortController(),
+        deadline: Math.min(lease.expiresAtMs, now + attemptLimitMs, selected ? now + (selected.expiresAtMs - wallAt) : Infinity),
       };
       running.set(lease, run);
       route.active = run;
@@ -144,10 +190,10 @@ function createRelayInboxWorker({ local, resolvePeer, processPage = processRelay
     schedule();
   }
 
-  async function runPage({ route, lease, controller, deadline }) {
+  async function runPage({ route, lease, selected, controller, deadline }) {
     const { signal } = controller;
     const mayProceed = () => !signal.aborted && mayRead() && work.isCurrent(lease) &&
-      nowMs() < Math.min(deadline, route.expiresAtMs);
+      nowMs() < Math.min(deadline, route.expiresAtMs) && (!selected || wallTimeMs() < selected.expiresAtMs);
     try {
       if (!mayProceed()) throw new Error('Relay inbox lease expired');
       if (!route.inbox) {
@@ -159,7 +205,11 @@ function createRelayInboxWorker({ local, resolvePeer, processPage = processRelay
         route.inbox = inbox;
       }
       const page = await processPage({ inbox: route.inbox, local: receivingDevice,
-        cursor: route.cursor, resolvePeer, signal, mayProceed, onTextCommitted });
+        cursor: route.cursor, resolvePeer, signal, mayProceed, onTextCommitted, ...(selected && { selected }) });
+      if (selected) {
+        if (!mayProceed()) disconnect(route);
+        return;
+      }
       if (mayProceed()) {
         route.cursor = page.nextCursor;
         route.failures = 0;
@@ -171,6 +221,10 @@ function createRelayInboxWorker({ local, resolvePeer, processPage = processRelay
         route.dueAtMs = nowMs() + idleDelayMs;
       }
     } catch {
+      if (selected) {
+        disconnect(route);
+        return;
+      }
       disconnect(route);
       const now = nowMs();
       const retry = planDMRetry({ failedAttemptIndex: route.failures, maxAttempts: 5,
@@ -185,6 +239,9 @@ function createRelayInboxWorker({ local, resolvePeer, processPage = processRelay
         route.dueAtMs = now + maxRetryDelayMs;
       }
     } finally {
+      // The shared scheduler consumes the claimed due time. Keep the pending
+      // sweep eligible even if both jobs were due at the same instant.
+      if (selected) route.dueAtMs = Math.max(route.dueAtMs, nowMs() + pageDelayMs);
       route.active = null;
       work.release(lease);
       running.delete(lease);
