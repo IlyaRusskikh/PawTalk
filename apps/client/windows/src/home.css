@@ -71,6 +71,7 @@
 .home-friends-profile .ui-button { align-self: flex-start; }
 .home-friends-profile .ui-button[aria-disabled=true] { opacity: .55; cursor: wait; }
 .home-friends-profile input { min-width: 0; font-family: monospace; }
+.friends-device-roster code { overflow-wrap: anywhere; }
 .friends-profile-details input { font-family: inherit; }
 .friends-profile-details textarea {
   width: 100%; padding: 12px 14px; resize: vertical; font: inherit;

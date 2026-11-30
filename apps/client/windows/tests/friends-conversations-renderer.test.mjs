@@ -275,6 +275,27 @@ async function run() {
 
   showPage('profile');
   await until(() => shown('Личный профиль PawTalk'), 'Profile navigation did not leave Friends');
+  const ownDeviceReads = [];
+  window.desktop.listFriendsOwnDevices = (...args) => deferred(ownDeviceReads, args);
+  showPage('profile');
+  await click('Мои устройства Paw');
+  const rosterDialog = await until(() => document.querySelector('dialog.friends-device-roster'), 'Own-device list did not open');
+  const selfDevice = '1'.repeat(64);
+  const linkedDevice = '2'.repeat(64);
+  const deviceRoster = { status:'ready', expiresAtMs: Date.now() + 30000,
+    devices:[{ deviceId:selfDevice, current:true }, { deviceId:linkedDevice, current:false }] };
+  (await request(ownDeviceReads, 0, [profileId])).resolve(deviceRoster);
+  await until(() => rosterDialog.textContent.includes(linkedDevice), 'Checked linked device was missing');
+  check(rosterDialog.textContent.includes(selfDevice) && rosterDialog.textContent.includes('Это устройство'), 'Local device is not recognizable');
+  rosterDialog.dispatchEvent(new Event('cancel', { cancelable:true }));
+  await until(() => !document.querySelector('dialog.friends-device-roster') && document.activeElement === button('Мои устройства Paw'),
+    'Closing the device list did not restore focus');
+  await click('Мои устройства Paw');
+  const lateRoster = await request(ownDeviceReads, 1, [profileId]);
+  window.dispatchEvent(new Event('blur'));
+  lateRoster.resolve(deviceRoster);
+  await until(() => !document.querySelector('dialog.friends-device-roster') && !shown(linkedDevice), 'Privacy loss left the device roster visible');
+  delete window.desktop.listFriendsOwnDevices;
   const detailReads = [], detailWrites = [];
   const defaultDetails = { nickname:'', avatar:null, bio:'', customStatus:'', presence:'available',
     shareLastActivity:true, showSharedCommunity:true };

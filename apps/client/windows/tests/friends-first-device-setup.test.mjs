@@ -6,6 +6,7 @@ import identityModule from '../electron/friends-identity.cjs';
 import deviceModule from '../electron/friends-device-identity.cjs';
 import readerModule from '../electron/dm-roster-reader.cjs';
 import checkpointModule from '../electron/dm-roster-checkpoint-store.cjs';
+import rosterIPC from '../electron/friends-device-roster-ipc.cjs';
 
 const { createFriendsFirstDeviceSetup } = setupModule;
 const { FriendsIdentity } = identityModule;
@@ -36,6 +37,7 @@ function open({ records = new Map(), failCheckpoint = false, start = at, initial
   const requireCurrent = () => live;
   const documentCurrent = () => document;
   return { identity, devices, rosters, records,
+    now: () => clock,
     preview: (profileId, extra) => setup.preview({ profileId, requireCurrent, documentCurrent, ...extra }),
     apply: (profileId, token, extra) => setup.apply({ profileId, token, requireCurrent, ...extra }),
     expire() { clock = at + 30_000; }, lock() { live = false; }, navigate() { document = false; },
@@ -66,6 +68,45 @@ test('the preview is read-only and explicit first-device setup leaves a ready pu
   reopened.expire();
   assert.deepEqual(await reopened.preview(profileId), { status: 'roster-expired' });
   assert.deepEqual([...f.records], stable, 'expiry must not renew the roster');
+});
+
+test('the protected roster view projects a signed current device and withholds keys, expiry and late data', async () => {
+  const f = open();
+  const { profileId } = await f.identity.create();
+  const choice = await f.preview(profileId);
+  assert.equal((await f.apply(profileId, choice.token)).status, 'ready');
+  const local = await f.devices.get(profileId);
+  const event = {};
+  const channels = new Map();
+  let focus = 0;
+  let document = 0;
+  const capture = read => {
+    const expected = read();
+    return () => { if (read() !== expected) throw new Error('Retired context'); };
+  };
+  const readProof = f.rosters.readStoredProof.bind(f.rosters);
+  let revoke = false;
+  rosterIPC.registerFriendsDeviceRosterIPC({ ipcMain: { handle: (name, handler) => channels.set(name, handler) },
+    authorized: source => assert.equal(source, event), captureDocument: () => capture(() => document),
+    captureForeground: () => capture(() => focus), identity: f.identity, devices: f.devices, clock: f.now,
+    rosters: { useCurrentDevice: f.rosters.useCurrentDevice.bind(f.rosters), async readStoredProof(input) {
+      const proof = await readProof(input);
+      if (revoke) { document++; focus++; }
+      return proof;
+    } },
+  });
+  const list = id => channels.get('friends-device-roster-list')(event, id);
+  assert.deepEqual(await list('c'.repeat(64)), { status: 'unavailable' });
+  assert.deepEqual(await list(profileId + '\n'), { status: 'unavailable' });
+  const stable = [...f.records];
+  assert.deepEqual(await list(profileId), { status: 'ready', expiresAtMs: choice.expiresAtMs,
+    devices: [{ deviceId: local.deviceId, current: true }] });
+  revoke = true;
+  assert.deepEqual(await list(profileId), { status: 'locked' });
+  revoke = false;
+  f.expire();
+  assert.deepEqual(await list(profileId), { status: 'roster-expired' });
+  assert.deepEqual([...f.records], stable);
 });
 
 test('first-device setup withholds writes on no policy, policy replacement, expiry, lock, abort or document change', async t => {

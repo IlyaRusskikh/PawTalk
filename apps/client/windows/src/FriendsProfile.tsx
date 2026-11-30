@@ -6,6 +6,7 @@ import { FriendsContactCardVerifier, FriendsOwnContactCard, type FriendsFirstCon
 import { FriendsRailHistorySearch } from './FriendsHistorySearch';
 import { FriendsNotificationDialog } from './FriendsNotificationDialog';
 import { FriendsProfileDetails, type FriendsProfileDetailsAccess } from './FriendsProfileDetails';
+import { FriendsDeviceRoster, type FriendsDeviceRosterAccess } from './FriendsDeviceRoster';
 import { FriendsRelayNodes } from './FriendsRelayNodes';
 import { FriendsRelationshipDialog, type FriendsRelationshipAccess } from './FriendsRelationshipDialog';
 import { t } from './i18n';
@@ -23,6 +24,7 @@ function storageUnavailable(error: unknown) {
 type FriendsProfileAccess = {
   load(): Promise<PublicFriendsIdentity | null>;
   details?: FriendsProfileDetailsAccess;
+  deviceRoster?: FriendsDeviceRosterAccess;
   firstDevice?: {
     preview(profileId: string): Promise<FriendsFirstDeviceSetupPreview>;
     apply(token: string): Promise<FriendsFirstDeviceSetupResult>;
@@ -56,7 +58,7 @@ type FriendsProfileAccess = {
 export function getFriendsProfileAccess(): FriendsProfileAccess | null {
   const { getFriendsIdentity, createFriendsIdentity, copyChatText, copyFriendsProfileId, copyFriendsContactCard, inspectFriendsContactCard,
     getFriendsProfileDetails, setFriendsProfileDetails, getFriendsPeerProfile, shareFriendsProfile, getFriendsProfilePublication,
-    friendsFirstDeviceSetupPreview, friendsFirstDeviceSetupApply,
+    friendsFirstDeviceSetupPreview, friendsFirstDeviceSetupApply, listFriendsOwnDevices,
     showFriendsContactCard, copyShownFriendsContactCard,
     listFriendsOwnInviteRoutes, listFriendsOwnInvites, issueFriendsOwnInvite, revokeFriendsOwnInvite,
     previewFriendsFirstContact, queueFriendsFirstContact,
@@ -86,6 +88,8 @@ export function getFriendsProfileAccess(): FriendsProfileAccess | null {
         ? { get: getFriendsProfileDetails, set: setFriendsProfileDetails, onClear: onFriendsHistoryCleared } : undefined,
       firstDevice: friendsFirstDeviceSetupPreview && friendsFirstDeviceSetupApply
         ? { preview: friendsFirstDeviceSetupPreview, apply: friendsFirstDeviceSetupApply } : undefined,
+      deviceRoster: listFriendsOwnDevices && onFriendsHistoryCleared
+        ? { list: listFriendsOwnDevices, onClear: onFriendsHistoryCleared } : undefined,
       copy: copyFriendsProfileId ?? (!getFriendsSystemAccess && !onFriendsSystemAccessChanged ? copyChatText : undefined),
       copyContactCard: copyFriendsContactCard, inspectContactCard: inspectFriendsContactCard,
       showContactCard: showFriendsContactCard, copyShownContactCard: copyShownFriendsContactCard,
@@ -144,7 +148,7 @@ type CopyStatus = { status: 'idle' | 'copied' } | { status: 'copying' | 'error';
 export type FriendsPage = 'friends' | 'requests' | 'add-contact' | 'blocked' | 'profile' | 'relay-nodes';
 
 export function FriendsProfile({ load, create, copy, copyContactCard, inspectContactCard, showContactCard, copyShownContactCard, ownInvites, onPrivacyClear, relayChoices, relayNodes, firstContact, firstDevice,
-  probeRelayNode, details, history, directory, blocked, page, headingRef, onCreated, onOpenFriends, onOpenRelayNodes, onLeaveRelayNodes, railSearchHost }: FriendsProfileAccess & {
+  probeRelayNode, details, deviceRoster, history, directory, blocked, page, headingRef, onCreated, onOpenFriends, onOpenRelayNodes, onLeaveRelayNodes, railSearchHost }: FriendsProfileAccess & {
   page: FriendsPage;
   headingRef?: Ref<HTMLHeadingElement>;
   railSearchHost?: HTMLElement | null;
@@ -323,6 +327,7 @@ export function FriendsProfile({ load, create, copy, copyContactCard, inspectCon
         </label>
         {firstDevice && <FriendsFirstDeviceControl key={state.profileId} profileId={state.profileId}
           {...firstDevice} onClear={onPrivacyClear}/>}
+        {deviceRoster && <FriendsDeviceRoster key={state.profileId} profileId={state.profileId} {...deviceRoster}/>}
         {copy && <Button type="button" aria-disabled={copyStatus.status === 'copying' || undefined}
           onClick={() => void copyProfile(state.profileId, 'id')}>
           {t('Скопировать ID профиля')}

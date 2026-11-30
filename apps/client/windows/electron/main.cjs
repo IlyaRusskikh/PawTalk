@@ -24,6 +24,7 @@ const { registerFriendsRelaySelectionIPC } = require('./friends-relay-selection-
 const { registerFriendsRelayEnrollmentIPC } = require('./friends-relay-enrollment-ipc.cjs');
 const { createFriendsFirstDeviceSetup } = require('./friends-first-device-setup.cjs');
 const { registerFriendsFirstDeviceSetupIPC } = require('./friends-first-device-setup-ipc.cjs');
+const { registerFriendsDeviceRosterIPC } = require('./friends-device-roster-ipc.cjs');
 const { createFriendsFirstContactDispatch } = require('./friends-first-contact-dispatch.cjs');
 const { registerFriendsFirstContactIPC } = require('./friends-first-contact-ipc.cjs');
 const { createNativeFriendsTargetLookup } = require('./friends-native-target-lookup.cjs');
@@ -292,6 +293,8 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
     canQueueFirstContact: Boolean(firstContact), ownInviteCodes });
   registerFriendsProfileDetailsIPC({ ipcMain, authorized, captureDocument: captureCurrentDocument,
     captureForeground, identity, credentials });
+  registerFriendsDeviceRosterIPC({ ipcMain, authorized, captureDocument: captureCurrentDocument,
+    captureForeground, identity, devices: relayDevice, rosters: rosterReader });
   registerFriendsBadgeIPC({ ipcMain, authorized, badges });
   let relayPromptForeground;
   function captureCurrentDocument(event) {

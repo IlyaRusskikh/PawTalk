@@ -21,6 +21,8 @@ type FriendsPeerProfileShareResult = { status: 'queued' | 'submitted' | 'locked'
 type FriendsFirstDeviceSetupStatus = 'ready' | 'roster-expired' | 'recovery-required' | 'policy-required' | 'locked' | 'unavailable';
 type FriendsFirstDeviceSetupPreview = { status: 'setup-required'; token: string } | { status: FriendsFirstDeviceSetupStatus };
 type FriendsFirstDeviceSetupResult = { status: FriendsFirstDeviceSetupStatus | 'cancelled' };
+type FriendsDeviceRosterResult = { status: 'ready'; expiresAtMs: number; devices: Array<{ deviceId: string; current: boolean }> }
+  | { status: 'roster-expired' | 'locked' | 'unavailable' };
 type FriendsContactCardPreview = { status: 'verified-card'; profileId: string; canQueueFirstContact?: true }
   | { status: 'invalid-card' | 'card-expired' };
 type FriendsRelayChoice = { token: string; route: { origin: string; relayId: string; generationId: string; tlsFingerprint: string } };
@@ -221,6 +223,7 @@ interface Window {
     listFriendsBlocked?(cursor?: string | null): Promise<FriendsDirectoryPage>;
     createFriendsIdentity?(): Promise<PublicFriendsIdentity>;
     friendsFirstDeviceSetupPreview?(profileId: string): Promise<FriendsFirstDeviceSetupPreview>;
+    listFriendsOwnDevices?(profileId: string): Promise<FriendsDeviceRosterResult>;
     friendsFirstDeviceSetupApply?(token: string): Promise<FriendsFirstDeviceSetupResult>;
     copyFriendsContactCard?(profileId: string): Promise<void>;
     showFriendsContactCard?(profileId: string): Promise<{ text: string; expiresAtMs: number; inviteCodesAvailable?: true }>;

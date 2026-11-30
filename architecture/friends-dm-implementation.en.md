@@ -460,6 +460,8 @@ On an authorized native test profile, Paw can share the saved name, avatar, biog
 
 The own-device synchronization test uses a separate Relay permission for one direction between two distinct devices in the current signed roster of a single Friends identity. An exact grant and permission revision are checked throughout delivery. Separate session scopes and message IDs keep this traffic outside ordinary Friends conversations. The Windows native test synchronized two revisions of a nickname using Signal, SQLCipher and embedded JetStream over HTTPS. After lost replies and storage reopen, both devices reused the exact queued packet or acknowledgement. A late acknowledgement left the newer revision intact. This test path stores the nickname in a separate protected projection. The normal profile editor and other synchronized state still need integration.
 
+My Paw devices displays the device IDs from the locally verified signed roster and marks the current device. The profile shows the signed expiry. A missing or expired roster suppresses the device list. Leaving the protected view clears the list and drops late replies. Displayed membership reflects the last locally verified roster. Device activity and revocation controls require separate integration.
+
 Each saved choice can be checked manually from the Nodes page. The Client uses the current authorized route for that contact and reports availability and response time when the Relay responds. Results apply to the exact saved choice and are cleared on refresh or Windows lock. Opening the list does not start network checks.
 
 ### Private Relay checkpoint exchange
