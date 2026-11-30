@@ -28,6 +28,7 @@ _SOCKET = 'checkpoint-operator.sock'
 _REQUEST = b'pawtalk-terminal-checkpoint-v1'
 _STATUS = b'pawtalk-terminal-checkpoint-status-v1'
 _RUNTIME_STATUS = b'pawtalk-runtime-observation-v1'
+_OPERATIONS = b'pawtalk-relay-operations-v1'
 _MAX_RESPONSE = 256
 _MAX_RUNTIME_STATUS = 4096
 _RUNTIME_STATUS_TIMEOUT = 2
@@ -91,12 +92,20 @@ def observe_relay_runtime_status(runtime_root, supervisor_pid):
         return None
 
 
-def _observe_current_runtime(listener_factory, process, binding, secret, read_head, cancellation):
+def collect_relay_runtime_operations(runtime_root, supervisor_pid):
+    with _operator_channel(runtime_root, supervisor_pid) as channel:
+        channel.settimeout(_RUNTIME_STATUS_TIMEOUT + 2)
+        channel.sendall(_OPERATIONS)
+        return channel.recv(3) == b'OK'
+
+
+def _observe_current_runtime(listener_factory, process, binding, secret, read_head, cancellation, *, operations=False):
     deadline = time.monotonic() + _RUNTIME_STATUS_TIMEOUT
     requested_at = time.time_ns() // 1_000_000
     process.require_live()
     head = read_head(deadline)
-    for extension in (b'\x02', b''):
+    offers = (b'\x03',) if operations else (b'\x02', b'')
+    for extension in offers:
         nonce = secrets.token_bytes(32)
         with listener_factory() as listener, accept_relay_checkpoint_peer(listener, process, deadline) as channel:
             _send_frame(channel, nonce, deadline)
@@ -104,7 +113,7 @@ def _observe_current_runtime(listener_factory, process, binding, secret, read_he
                 # V1 consumes exactly one unexpected byte before closing.
                 channel.sendall(extension)
             channel.shutdown(socket.SHUT_WR)
-            if extension:
+            if extension and not operations:
                 # The older peer closes without writing a response to an
                 # unsupported offer. A partial response is never retried.
                 channel.settimeout(_remaining_relay_host_window(deadline, 'runtime status'))
@@ -118,13 +127,21 @@ def _observe_current_runtime(listener_factory, process, binding, secret, read_he
     mac, raw = frame[:32], frame[32:]
     scope = _relay_host_binding_scope(binding, 'runtime status')
     fields = (*scope, str(head['revision']), head['operation'], head['digest'], (extension + nonce).hex(), hashlib.sha256(raw).hexdigest())
-    expected = _relay_host_mac(secret, 'pawtalk-relay-runtime-status-reply-v1', fields)
+    purpose = 'pawtalk-relay-operations-reply-v1' if operations else 'pawtalk-relay-runtime-status-reply-v1'
+    expected = _relay_host_mac(secret, purpose, fields)
     if not hmac.compare_digest(mac.hex(), expected):
         raise ValueError('Relay runtime status did not authenticate this request')
-    projection = decode_verified_runtime_projection(raw)
+    now_ms = time.time_ns() // 1_000_000
+    if operations:
+        from .relay_operations import decode_relay_operations
+        projection = decode_relay_operations(raw, now_ms=now_ms)
+    else:
+        projection = decode_verified_runtime_projection(raw)
     if cancellation.is_set() or read_head(deadline) != head or projection['observedAtMs'] < requested_at:
         raise ValueError('Relay runtime authority changed during observation')
     process.require_live()
+    if operations:
+        return raw
     return validate_runtime_projection(projection, now_ms=time.time_ns() // 1_000_000)
 
 
@@ -216,10 +233,14 @@ class RelayCheckpointOperator:
                 listener.listen(1)
                 listener.settimeout(0.25)
                 self.ready.set()
+                next_collection = time.monotonic() + 60
                 while not cancellation.is_set():
                     try:
                         channel, _ = listener.accept()
                     except TimeoutError:
+                        if status_listener is not None and time.monotonic() >= next_collection:
+                            next_collection = time.monotonic() + 60
+                            self._collect_operations(status_listener, process, binding, secret, state_binding, cancellation)
                         continue
                     with channel:
                         channel.settimeout(1)
@@ -238,6 +259,13 @@ class RelayCheckpointOperator:
                                 if status_listener is not None and not cancellation.is_set():
                                     observation = self._observe(status_listener, process, binding, secret, state_binding, cancellation)
                                 channel.sendall(json.dumps(observation, separators=(',', ':')).encode('ascii'))
+                                continue
+                            if request == _OPERATIONS:
+                                collected = status_listener is not None and self._collect_operations(
+                                    status_listener, process, binding, secret, state_binding, cancellation)
+                                if collected:
+                                    next_collection = time.monotonic() + 60
+                                channel.sendall(b'OK' if collected else b'NO')
                                 continue
                             if request != _REQUEST:
                                 action, _, runtime_id = request.partition(b':')
@@ -263,7 +291,7 @@ class RelayCheckpointOperator:
             finally:
                 os.unlink(_SOCKET, dir_fd=descriptor)
 
-    def _observe(self, listener_factory, process, binding, secret, state_binding, cancellation):
+    def _observe(self, listener_factory, process, binding, secret, state_binding, cancellation, *, operations=False):
         controller = self.controller
 
         def exact_head(deadline):
@@ -280,9 +308,23 @@ class RelayCheckpointOperator:
                 return _relay_authority_head(authority['committed'])
 
         try:
-            return _observe_current_runtime(listener_factory, process, binding, secret, exact_head, cancellation)
-        except (OSError, ValueError, RuntimeError, RecursionError):
+            return _observe_current_runtime(listener_factory, process, binding, secret, exact_head, cancellation, operations=operations)
+        except (ImportError, OSError, ValueError, RuntimeError, RecursionError):
             return None
+
+    def _collect_operations(self, listener_factory, process, binding, secret, state_binding, cancellation):
+        if cancellation.is_set():
+            return False
+        try:
+            from .relay_operations import record_relay_operations
+            raw = self._observe(listener_factory, process, binding, secret, state_binding, cancellation, operations=True)
+            if raw is None or cancellation.is_set():
+                return False
+            scope = _relay_host_binding_scope(binding, 'operations')
+            record_relay_operations(self.controller.directory, scope, raw, now_ms=time.time_ns() // 1_000_000)
+        except (ImportError, OSError, RuntimeError, ValueError, RecursionError):
+            return False
+        return True
 
     def _capture(self, checkpoint_listener, process, binding, secret, state_binding, cancellation):
         controller = self.controller

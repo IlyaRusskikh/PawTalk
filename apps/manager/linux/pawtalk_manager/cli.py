@@ -151,6 +151,24 @@ MESSAGES = {
  'tui_relay_pressure_over-limit':('лимит превышен','over limit'),
  'tui_relay_control_unavailable':('Управление службой Relay здесь недоступно.','Relay service controls are unavailable here.'),
  'tui_relay_pause_unavailable':('В Manager нельзя приостановить приём.','Manager cannot pause intake.'),
+ 'tui_relay_journal':('Журнал Relay','Relay journal'),
+ 'tui_relay_journal_empty':('Нет сохранённых наблюдений.','No stored observations.'),
+ 'tui_relay_journal_unavailable':('Текущее наблюдение недоступно.','The current observation is unavailable.'),
+ 'tui_relay_journal_partial':('неполное окно','partial window'),
+ 'tui_relay_journal_gap':('есть пробел в наблюдениях','observation gap'),
+ 'tui_relay_journal_no_events':('событий не зафиксировано','no events recorded'),
+ 'tui_relay_op_started':('запуски','starts'),
+ 'tui_relay_op_maintenanceFailure':('сбои обслуживания','maintenance failures'),
+ 'tui_relay_op_authorityUncertain':('неподтверждённые полномочия','unverified authority'),
+ 'tui_relay_op_quotaDenied':('отказы по квоте','quota refusals'),
+ 'tui_relay_op_authDenied':('отказы авторизации','authorization refusals'),
+ 'tui_relay_op_authRateDenied':('ограничения попыток входа','authentication rate limits'),
+ 'tui_relay_op_requestRateDenied':('ограничения запросов','request rate limits'),
+ 'tui_relay_op_busy':('занятые обработчики','busy handlers'),
+ 'tui_relay_op_grantIssued':('новые допуски','grants issued'),
+ 'tui_relay_op_grantRevoked':('отозванные допуски','grants revoked'),
+ 'tui_relay_op_ingressConstrained':('ограничения приёма','intake restrictions'),
+ 'tui_relay_op_ingressRecovered':('восстановления приёма','intake recoveries'),
  'tui_relay_metrics':('Счётчики Relay на {time}','Relay counters at {time}'),
  'tui_relay_metrics_unavailable':('Текущие счётчики Relay недоступны','Current Relay counters are unavailable'),
  'tui_relay_at_limit':('Достигнут лимит','At limit'),
@@ -809,6 +827,30 @@ def _tui_relay_runtime_state(observation, lang):
     return (modes, *((condition,) if condition else ()), text('tui_relay_delivery_unconfirmed', lang))
 
 
+def _tui_relay_operations(execute, lang):
+    unavailable = text('tui_relay_journal_unavailable', lang)
+    code, output = execute('relay-operations')
+    if code:
+        return unavailable
+    try:
+        report = json.loads(output)
+        windows = report['windows']
+        lines = [] if report['currentObservation'] == 'collected' else [unavailable]
+        for window in reversed(windows):
+            at = time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime(window['startMs'] // 1000))
+            marks = [text('tui_relay_journal_' + label, lang) for field, label in (
+                ('partial', 'partial'), ('gapBefore', 'gap')) if window[field]]
+            counts = [f"{text('tui_relay_op_' + event, lang)} {count}" for event, count in window['counts'].items()]
+            if not counts:
+                counts = [text('tui_relay_journal_no_events', lang)]
+            lines.extend((at + ''.join(' · ' + mark for mark in marks), '  ' + ', '.join(counts)))
+        if not windows:
+            lines.append(text('tui_relay_journal_empty', lang))
+        return '\n'.join(lines)
+    except (KeyError, OSError, TypeError, ValueError, OverflowError):
+        return unavailable
+
+
 def _tui_relay_capacity_reference(observation, lang):
     presets = (
         ('home', 50, 25, 2, 128, 14),
@@ -943,6 +985,7 @@ def tui_relay_overview(execute, ui):
     lang = ui.lang
     guide_label = text('tui_relay_guide',lang)
     diagnostics = text('tui_relay_diagnostics',lang)
+    journal = text('tui_relay_journal',lang)
     progress = text('tui_relay_progress',lang)
     capacity = text('tui_relay_capacity_reference',lang)
     selected = 0
@@ -994,7 +1037,10 @@ def tui_relay_overview(execute, ui):
                 guide = text('tui_relay_reset_windows' if state == 'quarantined' else 'tui_relay_guide_windows',lang)
             else:
                 guide = text('tui_relay_guide_register' if 'register' in actions else f'tui_relay_guide_{suffix}',lang)
-            while ui.choose(guide_label,[diagnostics],status=(guide,)) is not None:
+            while (action := ui.choose(guide_label,[diagnostics, journal],status=(guide,))) is not None:
+                if action == 1:
+                    ui.show(journal, _tui_relay_operations(execute, lang))
+                    continue
                 body = text('tui_relay_diagnostic_code',lang).format(state=state)
                 status = '\n'.join(_tui_relay_runtime_state(observation, lang))
                 ui.show(diagnostics,f'{body}\n{host}\n{supervisor}\n\n{status}')
@@ -1581,6 +1627,28 @@ def _relay_authority_status(controller):
     return result
 
 
+def relay_operations_command(controller):
+    try:
+        from .relay_operations import read_relay_operations
+    except ImportError:
+        raise ValueError('This Manager bundle does not provide Relay diagnostics') from None
+
+    collected = False
+    if WINDOWS:
+        collected = _windows_relay_runtime_overview(controller, operations=True).get('operationsCollected') is True
+    else:
+        _require_relay_host_manager(controller)
+        try:
+            if _registered_relay_unit(controller, required=False) and _relay_supervisor_state() == 'active':
+                from .relay_checkpoint_operator import collect_relay_runtime_operations
+                collected = collect_relay_runtime_operations(_RELAY_SUPERVISOR_RUNTIME, _relay_supervisor_main_pid())
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+            pass
+    windows = read_relay_operations(controller.directory, now_ms=time.time_ns() // 1_000_000)
+    print(json.dumps({'currentObservation': 'collected' if collected else 'unavailable', 'windows': windows}))
+    return 0
+
+
 def relay_authority_command(controller, args):
     """Dispatch one explicit operation against the installed local Manager."""
     if WINDOWS and args.action == 'provision':
@@ -1762,6 +1830,7 @@ def arguments(argv):
     migration.add_argument('action',choices=['prepare','status','activate','rollback'])
     migration.add_argument('--yes',action='store_true')
     migration.add_argument('--approval',type=Path)
+    sub.add_parser('relay-operations', help='Read recent local Relay diagnostics')
     relay_authority = sub.add_parser('relay-authority')
     relay_action = relay_authority.add_subparsers(dest='action', required=True)
     relay_provision = relay_action.add_parser('provision')
@@ -1901,17 +1970,18 @@ def publish_desktop_status(controller):
         raise ValueError('Unable to publish Manager status')
 
 
-def _windows_relay_runtime_overview(controller):
+def _windows_relay_runtime_overview(controller, *, operations=False):
     def observe():
         try:
-            response = host('relay-runtime-status', controller.root, timeout=4)
+            verb = 'relay-operations-status' if operations else 'relay-runtime-status'
+            response = host(verb, controller.root, timeout=4)
             if response.returncode == 0 and 0 < len(response.stdout) <= 4097:
                 return json.loads(response.stdout)
         except (OSError, ValueError, RecursionError, subprocess.SubprocessError):
             pass
         return None
 
-    return read_windows_relay_overview(controller.directory, observe if WINDOWS else None)
+    return read_windows_relay_overview(controller.directory, observe if WINDOWS else None, operations=operations)
 
 
 def desktop_execute(controller,action,request):
@@ -2059,6 +2129,8 @@ def main(argv=None):
         if WINDOWS:
             protect(args.root)
         controller = Controller(args.root)
+        if args.command == 'relay-operations':
+            return relay_operations_command(controller)
         if args.command == 'relay-authority':
             return relay_authority_command(controller, args)
         if args.command == 'tui':

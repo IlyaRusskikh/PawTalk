@@ -103,6 +103,31 @@ def project_runtime_status_fixture(root):
         raise ValueError('Unable to project the exact runtime attestation')
 
 
+def project_operations_fixture(root):
+    from pawtalk_manager.relay_operations import read_relay_operations
+
+    checkpoint_fixture_setup()
+    directory = controller.Controller(Path(root)).directory
+    attestation = json.load(sys.stdin)
+    previous = None
+    # Replay the same response, including its original authenticated timestamps.
+    for _ in range(2 if attestation is not None else 1):
+        overview = controller.read_windows_relay_overview(directory, lambda: attestation, operations=True)
+        if (overview.get('operationsCollected') is True) != (attestation is not None):
+            raise ValueError('Unexpected Relay operations collection result')
+        windows = read_relay_operations(directory, now_ms=time.time_ns() // 1_000_000)
+        if any(set(window) != {'startMs', 'partial', 'counts', 'gapBefore'} for window in windows):
+            raise ValueError('Unexpected private data in the bounded operations export')
+        if attestation is not None:
+            exported = [{key: window[key] for key in ('startMs', 'partial', 'counts')} for window in windows]
+            if exported != attestation['sample']['windows']:
+                raise ValueError('Operations export differs from the authenticated Windows sample')
+        if previous is not None and previous != windows:
+            raise ValueError('Repeated observation changed the bounded operations export')
+        previous = windows
+    print(json.dumps(previous, sort_keys=True, separators=(',', ':')))
+
+
 def reset_generation_fixture(root_arg, fence, supervisor, supervisor_image):
     checkpoint_fixture_setup()
     if not (Path(root_arg) / 'windows-reset-worker-fixture-only').is_file():
@@ -189,6 +214,8 @@ if __name__ == '__main__':
         raise SystemExit(publish_retired_fixture(*sys.argv[2:]))
     if sys.argv[1] == 'runtime-projection-fixture':
         raise SystemExit(project_runtime_status_fixture(*sys.argv[2:]))
+    if sys.argv[1] == 'operations-projection-fixture':
+        raise SystemExit(project_operations_fixture(*sys.argv[2:]))
     if sys.argv[1] == 'reset-proposal-fixture':
         checkpoint_fixture_setup()
         try:

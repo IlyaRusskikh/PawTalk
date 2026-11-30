@@ -235,6 +235,24 @@ raise SystemExit(fullscreen_tui('en',execute))
         self.assertNotIn('\x1b',rendered)
         self.assertNotIn('\x9b',rendered)
 
+    def test_relay_journal_preserves_offline_history_and_localizes_coverage(self):
+        observations = {'currentObservation': 'unavailable', 'windows': [
+            {'startMs': 1_800_000_000_000, 'partial': True, 'gapBefore': True,
+             'counts': {'started': 1, 'quotaDenied': 3}},
+        ]}
+        for language in ('ru', 'en'):
+            with self.subTest(language=language):
+                def execute(*command):
+                    self.assertEqual(command, ('relay-operations',))
+                    return 0, json.dumps(observations)
+
+                report = cli._tui_relay_operations(execute, language)
+                self.assertIn(cli.text('tui_relay_journal_unavailable', language), report)
+                self.assertIn(cli.text('tui_relay_journal_partial', language), report)
+                self.assertIn(cli.text('tui_relay_journal_gap', language), report)
+                self.assertIn(cli.text('tui_relay_op_started', language) + ' 1', report)
+                self.assertIn(cli.text('tui_relay_op_quotaDenied', language) + ' 3', report)
+
     def test_relay_overview_refresh_and_guidance_are_read_only_in_both_languages(self):
         for lang in ('ru', 'en'):
             with self.subTest(lang=lang):

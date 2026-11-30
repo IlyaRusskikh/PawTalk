@@ -31,7 +31,8 @@ class RelayRuntimeStatusTests(unittest.TestCase):
         self.cancel = threading.Event()
 
     def run_observation(self, *, changed_scope=False, changed_head=False, wrong_peer=False, stale=False,
-                        responder=True, legacy=False, partial=False, stale_disk=False, invalid_disk=False):
+                        responder=True, legacy=False, partial=False, stale_disk=False, invalid_disk=False,
+                        operations=False, unsupported=False, wrong_purpose=False):
         directory = Path(tempfile.mkdtemp(dir=self.tmp.name))
         listening = Queue()
         self.offers = []
@@ -62,7 +63,7 @@ class RelayRuntimeStatusTests(unittest.TestCase):
                         nonce = _read_frame(peer, 32, deadline)
                         marker = peer.recv(1)
                         self.offers.append(marker)
-                        if legacy and attempt == 0:
+                        if unsupported or (legacy and attempt == 0):
                             continue
                         if partial:
                             peer.sendall(b'\x00')
@@ -73,14 +74,20 @@ class RelayRuntimeStatusTests(unittest.TestCase):
                             'desiredMode': 'running', 'appliedMode': None, 'health': 'unknown', 'pressure': 'unknown',
                             'metrics': {'profiles': {'value': 2}, 'connections': {'value': 1, 'limit': 3}},
                         }
-                        if marker:
+                        if operations:
+                            start = now - now % 60000
+                            document = {'version': 1, 'observedAtMs': now, 'coverageStartedAtMs': now,
+                                        'earlierWindowsUnavailable': False, 'metrics': {},
+                                        'windows': [{'startMs': start, 'partial': True, 'counts': {'started': 1}}]}
+                        elif marker:
                             document['disk'] = {'observedAtMs': now - 20, 'expiresAtMs': now if stale_disk else now + 2500,
                                                 'freeBytes': False if invalid_disk else 0, 'minimum': 20, 'recovery': 40}
                         raw = json.dumps(document).encode()
                         scope = dict(self.binding, runtimeId='8' * 32) if changed_scope else self.binding
                         fields = (*scope.values(), str(self.head['revision']), self.head['operation'], self.head['digest'],
                                   (marker + nonce).hex(), hashlib.sha256(raw).hexdigest())
-                        mac = _relay_host_mac(self.secret, 'pawtalk-relay-runtime-status-reply-v1', fields)
+                        purpose = 'pawtalk-relay-operations-reply-v1' if operations and not wrong_purpose else 'pawtalk-relay-runtime-status-reply-v1'
+                        mac = _relay_host_mac(self.secret, purpose, fields)
                         _send_frame(peer, bytes.fromhex(mac) + raw, deadline)
                     except (OSError, ValueError):
                         if not wrong_peer:
@@ -96,7 +103,8 @@ class RelayRuntimeStatusTests(unittest.TestCase):
                 thread.start()
                 cleanup.callback(thread.join, 2)
             with patch.object(operator, '_RUNTIME_STATUS_TIMEOUT', .25):
-                return operator._observe_current_runtime(listen, process, self.binding, self.secret, exact_head, self.cancel)
+                return operator._observe_current_runtime(listen, process, self.binding, self.secret, exact_head, self.cancel,
+                                                         operations=operations)
 
     def test_private_status_round_trip_projects_mode_separately_from_counters(self):
         status = self.run_observation()
@@ -106,6 +114,17 @@ class RelayRuntimeStatusTests(unittest.TestCase):
         self.assertEqual(status['metrics'], {'profiles': {'value': 2}, 'connections': {'value': 1, 'limit': 3}})
         self.assertEqual({key: status['disk'][key] for key in ('freeBytes', 'minimum', 'recovery')},
                          {'freeBytes': 0, 'minimum': 20, 'recovery': 40})
+
+    def test_operations_uses_its_own_authenticated_purpose_without_fallback(self):
+        observations = json.loads(self.run_observation(operations=True))
+        self.assertEqual(observations['windows'][0]['counts'], {'started': 1})
+        self.assertEqual(self.offers, [b'\x03'])
+        with self.assertRaisesRegex(ValueError, 'authenticate this request'):
+            self.run_observation(operations=True, wrong_purpose=True)
+        self.assertEqual(self.offers, [b'\x03'])
+        with self.assertRaises(ValueError):
+            self.run_observation(operations=True, unsupported=True)
+        self.assertEqual(self.offers, [b'\x03'])
 
     def test_only_clean_pre_response_close_falls_back_to_legacy(self):
         observed = self.run_observation(legacy=True)

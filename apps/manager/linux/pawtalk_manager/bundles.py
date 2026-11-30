@@ -23,7 +23,8 @@ LINUX_RELAY_MODULES = {
     'relay_checkpoint', 'relay_checkpoint_archive', 'relay_checkpoint_operator', 'relay_checkpoint_storage',
     'relay_checkpoint_wire', 'relay_final_checkpoint', 'relay_host_worker', 'relay_room_selection', 'relay_status',
 }
-LINUX_RELAY_FILES = FILES | {'manager/pawtalk_manager/'+name+'.py' for name in LINUX_RELAY_MODULES}
+LINUX_RELAY_LEGACY_FILES = FILES | {'manager/pawtalk_manager/'+name+'.py' for name in LINUX_RELAY_MODULES}
+LINUX_RELAY_FILES = LINUX_RELAY_LEGACY_FILES | {'manager/pawtalk_manager/relay_operations.py'}
 
 
 def has_linux_relay_modules(package=None):
@@ -65,7 +66,8 @@ def unpack(file,destination):
             secure(output.parent)
             with contents.extractfile(item) as source:
                 atomic(output,source.read(),0o700 if item.name in ('manager/launcher','manager/pawtalkctl') else 0o600)
-    if seen != FILES and seen != allowed:
+    layouts = (FILES,) if WINDOWS else (FILES, LINUX_RELAY_LEGACY_FILES, LINUX_RELAY_FILES)
+    if seen not in layouts:
         raise ValueError('Incomplete Manager bundle')
 
 

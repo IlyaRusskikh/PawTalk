@@ -374,14 +374,16 @@ func testWindowsRelayManagedStandalone(t *testing.T, scoped bool, changedState s
 				t.Fatal("missing fixture stream limit", err)
 			}
 		}
-		projectRuntimeStatus := func(attestation string) {
-			cmd := exec.CommandContext(ctx, python, "-B", "-I", fixture, "runtime-projection-fixture", root)
+		projectObservation := func(action, attestation string) string {
+			cmd := exec.CommandContext(ctx, python, "-B", "-I", fixture, action, root)
 			cmd.Stdin = strings.NewReader(attestation)
-			if output, err := cmd.CombinedOutput(); err != nil {
-				t.Fatalf("installed Manager did not project the exact runtime sample: %v\n%s", err, output)
+			output, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("installed Manager did not project %s: %v\n%s", action, err, output)
 			}
+			return strings.TrimSpace(string(output))
 		}
-		checkpointWindowsRelayFixture(t, ctx, root, user, launch, child, runtimeBrokerLimit, projectRuntimeStatus, func(ctx context.Context, operation string) error {
+		checkpointWindowsRelayFixture(t, ctx, root, user, launch, child, runtimeBrokerLimit, projectObservation, func(ctx context.Context, operation string) error {
 			cmd := exec.CommandContext(ctx, python, "-B", "-I", fixture, "publish-retired-fixture", root, operation)
 			if output, err := cmd.CombinedOutput(); err != nil {
 				return fmt.Errorf("publish, verify and import captured room pair: %w\n%s", err, output)
@@ -511,7 +513,8 @@ func testWindowsRelayManagedStandalone(t *testing.T, scoped bool, changedState s
 }
 
 func checkpointWindowsRelayFixture(t *testing.T, ctx context.Context, root, user string, launch *windowsRelayManagedLaunch,
-	child *windowsRelaySuspendedChild, runtimeBrokerLimit int64, projectRuntimeStatus func(string), publish func(context.Context, string) error) {
+	child *windowsRelaySuspendedChild, runtimeBrokerLimit int64, projectObservation func(string, string) string,
+	publish func(context.Context, string) error) {
 	t.Helper()
 	sid, err := windows.StringToSid(user)
 	if err != nil {
@@ -618,7 +621,7 @@ func checkpointWindowsRelayFixture(t *testing.T, ctx context.Context, root, user
 		} else if result.Sample.Disk != nil {
 			t.Fatal("legacy worker supplied disk evidence")
 		}
-		projectRuntimeStatus(sample)
+		projectObservation("runtime-projection-fixture", sample)
 		if legacy {
 			// This optional run qualifies the older peer's status protocol.
 			// The current-peer run below covers terminal archive publication.
@@ -628,12 +631,19 @@ func checkpointWindowsRelayFixture(t *testing.T, ctx context.Context, root, user
 		t.Fatal("an unsupported installed Server supplied a runtime observation")
 	}
 	operationsQualified := runtimeBrokerLimit > 0 && os.Getenv("PAWTALK_TEST_RELAY_OPERATIONS_STATUS") == "1"
+	operationsUnsupported := runtimeBrokerLimit == 0 || os.Getenv("PAWTALK_TEST_RELAY_V1_RUNTIME_STATUS") == "1"
+	var retainedOperations string
 	if operationsQualified {
 		result, err := call(windowsRelayObserveOperations, "")
 		verifyWindowsRelayOperationsFixture(t, result, err, runtimeBrokerLimit)
-	} else if runtimeBrokerLimit == 0 || os.Getenv("PAWTALK_TEST_RELAY_V1_RUNTIME_STATUS") == "1" {
+		retainedOperations = projectObservation("operations-projection-fixture", result)
+		t.Log("Manager persisted and exported the exact operations counts after duplicate observation")
+	} else if operationsUnsupported {
 		if observed, err := call(windowsRelayObserveOperations, ""); observed != "" || err == nil {
 			t.Fatal("an unsupported writer supplied an operations observation")
+		}
+		if got := projectObservation("operations-projection-fixture", "null"); got != "[]" {
+			t.Fatalf("unsupported writer changed the local operations export: %s", got)
 		}
 	}
 	operation, err := call(windowsRelayCaptureRoom, "")
@@ -652,10 +662,18 @@ func checkpointWindowsRelayFixture(t *testing.T, ctx context.Context, root, user
 	if observed, err := call(windowsRelayObserveRuntime, ""); observed != "" || err == nil {
 		t.Fatal("a retired writer supplied a runtime observation")
 	}
-	if operationsQualified {
+	if operationsQualified || operationsUnsupported {
 		if observed, err := call(windowsRelayObserveOperations, ""); observed != "" || err == nil {
 			t.Fatal("a retired writer supplied an operations observation")
 		}
+		expected := "[]"
+		if operationsQualified {
+			expected = retainedOperations
+		}
+		if got := projectObservation("operations-projection-fixture", "null"); got != expected {
+			t.Fatalf("retirement changed the local operations export: %s", got)
+		}
+		t.Log("retired writer supplied no observation and Manager kept only its verified operations history")
 	}
 	if os.Getenv("PAWTALK_TEST_RELAY_V1_RUNTIME_STATUS") == "1" {
 		return

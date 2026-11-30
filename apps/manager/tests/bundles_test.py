@@ -79,7 +79,9 @@ class BundleTests(unittest.TestCase):
             root = Path(directory)
             for label, members in (
                 ('legacy', bundles.FILES),
+                ('legacy-relay', bundles.LINUX_RELAY_LEGACY_FILES),
                 ('expanded', bundles.LINUX_RELAY_FILES),
+                ('journal-only', bundles.FILES | (bundles.LINUX_RELAY_FILES - bundles.LINUX_RELAY_LEGACY_FILES)),
                 ('partial', bundles.FILES | {min(extension)}),
                 ('foreign', bundles.LINUX_RELAY_FILES | {'manager/pawtalk_manager/extra.py'}),
             ):
@@ -92,14 +94,14 @@ class BundleTests(unittest.TestCase):
                             item = tarfile.TarInfo(name)
                             item.size = len(data)
                             output.addfile(item, io.BytesIO(data))
-                    if label in ('partial', 'foreign'):
+                    if label in ('partial', 'foreign', 'journal-only'):
                         with self.assertRaises(ValueError):
                             bundles.unpack(archive, destination)
                     else:
                         bundles.unpack(archive, destination)
                         bundles.self_test(destination)
                         package = destination/'manager/pawtalk_manager'
-                        self.assertEqual(bundles.has_linux_relay_modules(package), label == 'expanded')
+                        self.assertEqual(bundles.has_linux_relay_modules(package), label in ('expanded', 'legacy-relay'))
                         if label == 'expanded':
                             save(destination/'verified.json', {'linuxRelay': True})
                             for name in extension:
