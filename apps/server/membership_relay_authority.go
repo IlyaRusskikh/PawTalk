@@ -317,6 +317,18 @@ func (authority relayAuthorityDatabase) authorityDigest(ctx context.Context, tx 
 			return "", err
 		}
 	}
+	present, err = relayStrictRouteTablePresent(ctx, tx, relaypolicy.FirstContactBrokerBudgetTable)
+	if err != nil {
+		return "", err
+	}
+	if present {
+		projection := relayAuthorityRows{"first-contact-broker-budget", `
+			SELECT json_array(max_envelope_bytes,max_reserved_bytes,max_reservations,max_retained_reservations,resolutions)
+			FROM main.relay_first_contact_broker_budget WHERE relay_id=? AND generation_id=?`, true}
+		if err := project(projection, true); err != nil {
+			return "", err
+		}
+	}
 	return hex.EncodeToString(digest.Sum(nil)), nil
 }
 

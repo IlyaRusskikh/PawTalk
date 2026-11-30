@@ -168,6 +168,17 @@ CREATE INDEX IF NOT EXISTS relay_friend_resolution_cleanup
     ON relay_friend_resolutions(relay_id, generation_id, acknowledged, expires_at_ms)
     WHERE released = 0;
 
+CREATE TABLE IF NOT EXISTS relay_first_contact_broker_budget (
+    relay_id TEXT NOT NULL,
+    generation_id TEXT NOT NULL,
+    max_envelope_bytes INTEGER NOT NULL CHECK (max_envelope_bytes > 0),
+    max_reserved_bytes INTEGER NOT NULL CHECK (max_reserved_bytes >= max_envelope_bytes),
+    max_reservations INTEGER NOT NULL CHECK (max_reservations > 0),
+    max_retained_reservations INTEGER NOT NULL CHECK (max_retained_reservations >= 0),
+    resolutions INTEGER NOT NULL CHECK (resolutions IN (0, 1)),
+    PRIMARY KEY (relay_id, generation_id)
+) STRICT;
+
 CREATE TABLE IF NOT EXISTS relay_session_rosters (
     relay_id TEXT NOT NULL,
     generation_id TEXT NOT NULL,

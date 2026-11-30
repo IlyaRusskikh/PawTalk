@@ -46,6 +46,7 @@ var relayOptionalMailboxTables = []string{
 	relaypolicy.ConsentSignalPreKeyClaimTable,
 	relaypolicy.SignalPreKeyPublicationTable,
 	relayDeviceMailboxSlotsTable, relayDeviceMailboxBudgetTable,
+	relaypolicy.FirstContactBrokerBudgetTable,
 	relayDeviceMailboxReleasedTable, relayDeviceMailboxAckTable, relayDeviceMailboxTable,
 }
 
@@ -73,6 +74,7 @@ var relayResetTables = []string{
 	relaypolicy.SignalPreKeyPublicationTable,
 	relayDeviceMailboxSlotsTable,
 	relayDeviceMailboxBudgetTable,
+	relaypolicy.FirstContactBrokerBudgetTable,
 	relayDeviceMailboxReleasedTable,
 	relayDeviceMailboxAckTable,
 	relayDeviceMailboxTable,
@@ -111,6 +113,7 @@ var relayScopedResetTables = []string{
 	relaypolicy.SignalPreKeyPublicationTable,
 	relayDeviceMailboxSlotsTable,
 	relayDeviceMailboxBudgetTable,
+	relaypolicy.FirstContactBrokerBudgetTable,
 	relayDeviceMailboxReleasedTable,
 	relayDeviceMailboxAckTable,
 	relayDeviceMailboxTable,

@@ -84,6 +84,28 @@ func TestRelayCheckpointWireComposeKeepsUnqualifiedLaunchDisabled(t *testing.T) 
 	}
 }
 
+func TestRelayCheckpointWireComposeQualifiesBeforeProvisioning(t *testing.T) {
+	installed := strings.Repeat("a", 64)
+	t.Setenv(relayComposeCheckpointBinding, installed)
+	policy := relayCheckpointWirePolicy{maxAttachments: 2, maxBrokerBytes: 1 << 20, retainUntilRelease: true,
+		requirePaused: func(relayHostBinding) error { return nil }}
+	qualified, err := qualifyRelayComposeCheckpointPolicy(t.Context(), policy, 2)
+	if err != nil || qualified.stateBinding != installed || policy.stateBinding != "" {
+		t.Fatalf("qualified policy did not copy the exact installed binding: %v", err)
+	}
+	if _, err := qualifyRelayComposeCheckpointPolicy(t.Context(), policy, 3); !errors.Is(err, errRelayCheckpointWireDenied) {
+		t.Fatalf("checkpoint accepted an attachment budget beyond its receipt bound: %v", err)
+	}
+	qualified.stateBinding = strings.Repeat("b", 64)
+	if _, err := qualifyRelayComposeCheckpointPolicy(t.Context(), qualified, 2); !errors.Is(err, errRelayCheckpointWireDenied) {
+		t.Fatalf("checkpoint accepted a different installed binding: %v", err)
+	}
+	policy.terminalOnly = true
+	if _, err := qualifyRelayComposeCheckpointPolicy(t.Context(), policy, 2); !errors.Is(err, errRelayCheckpointWireDenied) {
+		t.Fatalf("Compose accepted the Windows-only retirement command: %v", err)
+	}
+}
+
 func TestRelayCheckpointWireComposeRejectsChangedOfferBeforeSending(t *testing.T) {
 	if os.Geteuid() != 0 {
 		t.Skip("requires a fixture socket with host-root ownership")

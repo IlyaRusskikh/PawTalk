@@ -47,7 +47,7 @@ func (policy standaloneRelayPolicy) consentMailboxPolicy() (*relayDirectConsentH
 	}
 	friend, signal := policy.friendRequest, policy.signalPreKeys
 	_, cleanup := policy.broker.(relaypolicy.DeviceMailboxCleanupBroker)
-	if policy.directRoute != nil || !cleanup || friend == nil || !friend.resolutions || friend.issuance == nil || signal == nil ||
+	if policy.directRoute != nil || (!cleanup && !policy.embeddedBroker) || friend == nil || !friend.resolutions || friend.issuance == nil || signal == nil ||
 		!consent.limits.valid(relayStartupMaxAuthorityRows) || consent.maxOffers < 1 || consent.maxOffers > relayStartupMaxAuthorityRows ||
 		consent.limits.challengeTTL.Milliseconds() >= consent.limits.maxLease.Milliseconds() ||
 		consent.limits.challengeTTL.Milliseconds() >= min(friend.maxTTL, relaypolicy.MaxFriendRequestLifetime).Milliseconds() ||
@@ -132,15 +132,17 @@ func prepareStandaloneRelay(ctx context.Context, store *membershipStore, binding
 		return nil, nil, errRelayHostObservationDenied
 	}
 	if policy.embeddedBroker {
-		// First-contact publishes use separate ledgers that do not reserve
-		// embedded stream capacity. Terminal backup also has its own contract.
 		if policy.broker != nil || policy.openEmbeddedPayload == nil || policy.queue.DeviceBrokerBudget == nil ||
-			policy.friendRequest != nil || policy.directConsent != nil || policy.checkpoint != nil ||
+			(policy.checkpoint != nil && policy.attachments == nil) ||
 			(policy.attachments != nil && (policy.attachments.files != nil || policy.attachments.openFiles != nil)) {
 			return nil, nil, errRelayHostObservationDenied
 		}
 		budget := *policy.queue.DeviceBrokerBudget
 		policy.queue.DeviceBrokerBudget = &budget
+		if policy.friendRequest != nil {
+			friend := *policy.friendRequest
+			policy.friendRequest = &friend
+		}
 	} else if policy.broker == nil || policy.openEmbeddedPayload != nil {
 		return nil, nil, errRelayHostObservationDenied
 	}
@@ -266,10 +268,23 @@ func prepareStandaloneEmbeddedBroker(ctx context.Context, gate *relayAuthorityGa
 		budget.StreamID = name
 		*policy.queue.DeviceBrokerBudget = budget
 	}
+	var firstContact *relaypolicy.FirstContactBrokerBudget
+	if friend := policy.friendRequest; friend != nil {
+		firstContact = &relaypolicy.FirstContactBrokerBudget{MaxEnvelopeBytes: friend.limits.MaxEnvelopeBytes,
+			MaxReservedBytes: friend.limits.MaxReservedBytes, MaxReservations: friend.limits.MaxReservations,
+			MaxRetainedReservations: friend.limits.MaxRetainedReservations, Resolutions: friend.resolutions}
+	}
 	var pinned bool
 	inspect := func(ctx context.Context, tx *sql.Tx) error {
 		var err error
 		pinned, err = relaypolicy.InspectDeviceMailboxBrokerBudget(ctx, tx, scope, budget)
+		if err != nil || firstContact == nil {
+			return err
+		}
+		firstPinned, err := relaypolicy.InspectFirstContactBrokerBudget(ctx, tx, scope, *firstContact)
+		if err == nil && firstPinned != pinned {
+			return errRelayHostObservationDenied
+		}
 		return err
 	}
 	if err := gate.withCurrent(ctx, inspect); err != nil {
@@ -285,7 +300,7 @@ func prepareStandaloneEmbeddedBroker(ctx context.Context, gate *relayAuthorityGa
 		}
 		return nil, empty, err
 	}
-	broker, err := openEmbeddedRelayBroker(ctx, payload.brokerDir, scope, budget, policy.queue.MaxEnvelopeBytes, !pinned)
+	broker, err := openEmbeddedRelayBrokerForOwner(ctx, payload.brokerDir, scope, budget, policy.queue.MaxEnvelopeBytes, firstContact, !pinned)
 	if err != nil {
 		payload.close()
 		return nil, empty, err
@@ -299,6 +314,11 @@ func prepareStandaloneEmbeddedBroker(ctx context.Context, gate *relayAuthorityGa
 		var operation string
 		if operation, err = randomHex(32); err == nil {
 			_, err = gate.change(ctx, operation, func(ctx context.Context, tx *sql.Tx) error {
+				if firstContact != nil {
+					if err := relaypolicy.ProvisionFirstContactBrokerBudget(ctx, tx, scope, *firstContact); err != nil {
+						return err
+					}
+				}
 				return relaypolicy.ProvisionDeviceMailboxBrokerBudget(ctx, tx, scope, budget)
 			})
 		}

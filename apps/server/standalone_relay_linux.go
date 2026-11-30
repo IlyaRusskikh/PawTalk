@@ -42,6 +42,25 @@ func prepareStandaloneLinuxRelay(ctx context.Context, store *membershipStore, bi
 	if policy.openEmbeddedPayload != nil {
 		return nil, nil, errRelayHostObservationDenied
 	}
+	if policy.embeddedBroker && policy.checkpoint != nil {
+		if policy.attachments == nil {
+			return nil, nil, errRelayCheckpointWireDenied
+		}
+		// Refuse a malformed or unmounted checkpoint launch before startup
+		// can durably pin a new generation's broker budget.
+		qualified, err := qualifyRelayComposeCheckpointPolicy(ctx, *policy.checkpoint, policy.attachments.limits.MaxReservations)
+		if err != nil {
+			return nil, nil, err
+		}
+		stage, err := openRelayComposeCheckpointStage()
+		if err != nil {
+			return nil, nil, err
+		}
+		if err := stage.Close(); err != nil {
+			return nil, nil, err
+		}
+		policy.checkpoint = &qualified
+	}
 	openPayload := func(scope relaypolicy.FriendCodeScope) (standaloneRelayEmbeddedPayload, error) {
 		return openLinuxStandaloneRelayPayload(roomDir, scope)
 	}

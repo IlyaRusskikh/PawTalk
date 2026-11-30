@@ -153,6 +153,7 @@ func TestStandaloneRelayEmbeddedBrokerPinsBudgetBeforeOpeningMailbox(t *testing.
 	host.confirmed = head
 	unsupported := policy
 	unsupported.friendRequest = standaloneConsentFixturePolicy().friendRequest
+	unsupported.friendRequest.limits.MaxEnvelopeBytes = unsupported.friendRequest.limits.MaxReservedBytes + 1
 	requireDenied(unsupported, 0)
 	unsupported = policy
 	unsupported.checkpoint = &relayCheckpointWirePolicy{}
@@ -190,6 +191,9 @@ func TestStandaloneRelayEmbeddedBrokerPinsBudgetBeforeOpeningMailbox(t *testing.
 	changed := policy
 	changed.queue.DeviceBrokerBudget = &changedBudget
 	requireDenied(changed, 2)
+	changed = policy
+	changed.friendRequest = standaloneConsentFixturePolicy().friendRequest
+	requireDenied(changed, 2) // a device-only generation cannot be retrofitted
 	directory = t.TempDir()
 	requireDenied(policy, 3) // pinned policy cannot recreate a missing stream
 	if _, err := fixture.store.db.ExecContext(ctx, "DELETE FROM relay_device_mailbox_broker_budget"); err != nil {

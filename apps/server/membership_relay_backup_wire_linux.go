@@ -25,26 +25,34 @@ type relayComposeCheckpointOffer struct {
 	changed       syscall.Timespec
 }
 
+func qualifyRelayComposeCheckpointPolicy(ctx context.Context, configured relayCheckpointWirePolicy,
+	attachmentReservations int64) (relayCheckpointWirePolicy, error) {
+	installed := os.Getenv(relayComposeCheckpointBinding)
+	_, bounded := relayCheckpointReplyLimit(configured.maxAttachments)
+	if !validHexID(installed, 64) || (configured.stateBinding != "" && configured.stateBinding != installed) ||
+		!bounded || attachmentReservations <= 0 || attachmentReservations > configured.maxAttachments ||
+		!configured.retainUntilRelease || configured.terminalOnly || configured.requirePaused == nil ||
+		configured.maxBrokerBytes <= 0 || configured.maxBrokerBytes > relayHostSafeInteger || ctx.Err() != nil {
+		return relayCheckpointWirePolicy{}, errRelayCheckpointWireDenied
+	}
+	configured.stateBinding = installed
+	return configured, nil
+}
+
 // A qualified Compose owner checks staging and the broker before watching
 // for a new private checkpoint socket. Nothing starts for the stock owner.
 func startStandaloneRelayCheckpoint(ctx context.Context, mailbox relayDeviceMailbox, configured *relayCheckpointWirePolicy) (func(), error) {
 	if configured == nil {
 		return func() {}, nil
 	}
-	policy := *configured
-	installed := os.Getenv(relayComposeCheckpointBinding)
-	if !validHexID(installed, 64) || (policy.stateBinding != "" && policy.stateBinding != installed) {
-		return nil, errRelayCheckpointWireDenied
-	}
-	policy.stateBinding = installed
 	_, staged := mailbox.broker.(relayBrokerCheckpointProvider)
 	_, retained := mailbox.broker.(relayFinalBrokerCheckpointProvider)
-	_, bounded := relayCheckpointReplyLimit(policy.maxAttachments)
-	if !staged || !retained || !bounded || mailbox.gate == nil || mailbox.gate.secret == [32]byte{} ||
-		mailbox.attachments == nil || mailbox.attachments.limits.MaxReservations > policy.maxAttachments ||
-		!policy.retainUntilRelease || policy.requirePaused == nil ||
-		policy.maxBrokerBytes <= 0 || policy.maxBrokerBytes > relayHostSafeInteger || ctx.Err() != nil {
+	if !staged || !retained || mailbox.gate == nil || mailbox.gate.secret == [32]byte{} || mailbox.attachments == nil {
 		return nil, errRelayCheckpointWireDenied
+	}
+	policy, err := qualifyRelayComposeCheckpointPolicy(ctx, *configured, mailbox.attachments.limits.MaxReservations)
+	if err != nil {
+		return nil, err
 	}
 	dir, err := openRelayComposeHostDirectory(relayComposeAuthorityDirectory)
 	if err != nil {
@@ -130,6 +138,19 @@ func serveRelayComposeCheckpointOffer(ctx context.Context, transport relayHostUn
 	}
 	if err := checkRelaySQLiteCheckpointDirectory(staging); err != nil {
 		return err
+	}
+	requirePaused := policy.requirePaused
+	invalidated := false
+	policy.requirePaused = func(binding relayHostBinding) error {
+		if invalidated {
+			return errRelayCheckpointWireDenied
+		}
+		current, valid := inspectRelayComposeCheckpointOffer(transport.path)
+		if !valid || current != offer || requirePaused(binding) != nil {
+			invalidated = true
+			return errRelayCheckpointWireDenied
+		}
+		return nil
 	}
 	return serveRelayCheckpointCapture(ctx, connection, mailbox, staging, policy)
 }

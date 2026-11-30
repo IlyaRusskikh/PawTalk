@@ -263,7 +263,7 @@ func (lease *embeddedRelaySnapshotLease) verifySnapshot(ctx context.Context, led
 		return err
 	}
 	defer func() { result = errors.Join(result, os.RemoveAll(directory)) }()
-	broker, err := startEmbeddedRelayBroker(ctx, directory, lease.broker.backupBudget.MaxBytes)
+	broker, err := startEmbeddedRelayBroker(ctx, directory, lease.broker.backupMaxStoreBytes)
 	if err != nil {
 		return err
 	}
@@ -280,17 +280,36 @@ func (lease *embeddedRelaySnapshotLease) verifySnapshot(ctx context.Context, led
 	if err != nil || !relayJetStreamSnapshotStateMatches(info.State, lease.descriptor.Stream.State) {
 		return fmt.Errorf("compare restored embedded stream state: %w", errors.Join(errRelayAggregateCheckpointInvalid, err))
 	}
-	count, err := relaypolicy.VerifyDeviceMailboxBrokerCheckpoint(ctx, ledger, lease.scope, lease.broker.backupBudget,
-		broker.maxBytes, func(ctx context.Context, key string) (*relaypolicy.BrokerFriendRequest, bool, error) {
-			raw, err := broker.lookup(ctx, key)
-			if err != nil || raw == nil {
-				return nil, false, err
+	lookup := func(ctx context.Context, key string) (*relaypolicy.BrokerFriendRequest, bool, error) {
+		raw, err := broker.lookup(ctx, key)
+		if err != nil || raw == nil {
+			return nil, false, err
+		}
+		metadata, terminal, err := broker.metadata(raw)
+		if err != nil {
+			return nil, false, err
+		}
+		if terminal && metadata.Sequence != 0 {
+			if _, err := broker.stream.GetMsg(ctx, metadata.Sequence); !errors.Is(err, jetstream.ErrMsgNotFound) {
+				return nil, false, errors.Join(errRelayAggregateCheckpointInvalid, err)
 			}
-			metadata, terminal, err := broker.metadata(raw)
-			return &metadata, terminal, err
-		})
-	if err != nil || count != info.State.Msgs {
+		}
+		return &metadata, terminal, nil
+	}
+	count, err := relaypolicy.VerifyDeviceMailboxBrokerCheckpoint(ctx, ledger, lease.scope, lease.broker.backupBudget,
+		lease.broker.backupDeviceMaxBytes, lookup)
+	if err != nil || count > info.State.Msgs {
 		return fmt.Errorf("reconcile restored embedded stream with SQLite: %w", errors.Join(errRelayAggregateCheckpointInvalid, err))
+	}
+	if policy := lease.broker.backupFirstContact; policy != nil {
+		firstContactCount, err := relaypolicy.VerifyFirstContactBrokerCheckpoint(ctx, ledger, lease.scope, *policy, lookup)
+		if err != nil || firstContactCount > info.State.Msgs-count {
+			return fmt.Errorf("reconcile restored first-contact stream with SQLite: %w", errors.Join(errRelayAggregateCheckpointInvalid, err))
+		}
+		count += firstContactCount
+	}
+	if count != info.State.Msgs {
+		return errRelayAggregateCheckpointInvalid
 	}
 	return lease.requireCurrent(ctx)
 }

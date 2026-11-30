@@ -36,15 +36,18 @@ const (
 var errEmbeddedRelayBroker = errors.New("embedded Relay broker unavailable or misconfigured")
 
 type embeddedRelayBroker struct {
-	mu           sync.RWMutex
-	server       *natsserver.Server
-	connection   *nats.Conn
-	jetstream    jetstream.JetStream
-	stream       jetstream.Stream
-	streamID     string
-	maxBytes     int64
-	backupStore  string
-	backupBudget relaypolicy.DeviceMailboxBrokerBudget
+	mu                   sync.RWMutex
+	server               *natsserver.Server
+	connection           *nats.Conn
+	jetstream            jetstream.JetStream
+	stream               jetstream.Stream
+	streamID             string
+	maxBytes             int64
+	backupStore          string
+	backupBudget         relaypolicy.DeviceMailboxBrokerBudget
+	backupDeviceMaxBytes int64
+	backupMaxStoreBytes  int64
+	backupFirstContact   *relaypolicy.FirstContactBrokerBudget
 }
 
 var (
@@ -58,6 +61,12 @@ var (
 // The owner must keep the generation lease until Close returns.
 func openEmbeddedRelayBroker(ctx context.Context, generationStore string, scope relaypolicy.FriendCodeScope,
 	budget relaypolicy.DeviceMailboxBrokerBudget, maxEnvelopeBytes int64, allowCreate bool) (*embeddedRelayBroker, error) {
+	return openEmbeddedRelayBrokerForOwner(ctx, generationStore, scope, budget, maxEnvelopeBytes, nil, allowCreate)
+}
+
+func openEmbeddedRelayBrokerForOwner(ctx context.Context, generationStore string, scope relaypolicy.FriendCodeScope,
+	budget relaypolicy.DeviceMailboxBrokerBudget, maxEnvelopeBytes int64, firstContact *relaypolicy.FirstContactBrokerBudget,
+	allowCreate bool) (*embeddedRelayBroker, error) {
 	name, err := relaypolicy.DeviceMailboxBrokerStreamID(scope)
 	if err != nil || !validHexID(scope.RelayID, 64) || !validHexID(scope.GenerationID, 64) || name != budget.StreamID ||
 		!filepath.IsAbs(generationStore) || budget.MaxRecords <= 0 || budget.MaxBytes < relayBrokerMinMarkerCharge ||
@@ -65,6 +74,19 @@ func openEmbeddedRelayBroker(ctx context.Context, generationStore string, scope 
 		budget.MarkerBytes > budget.MaxBytes || maxEnvelopeBytes <= 0 || maxEnvelopeBytes > relayBrokerEnvelopeCeiling ||
 		maxEnvelopeBytes > budget.MaxBytes-budget.PayloadOverheadBytes {
 		return nil, errEmbeddedRelayBroker
+	}
+	maxRecords, maxStoreBytes, maxPayloadBytes := budget.MaxRecords, budget.MaxBytes, maxEnvelopeBytes
+	if firstContact != nil {
+		policy := *firstContact
+		records, bytes, err := policy.Capacity(budget.PayloadOverheadBytes, budget.MarkerBytes)
+		if err != nil || policy.MaxEnvelopeBytes > relayBrokerEnvelopeCeiling || records > math.MaxInt64-maxRecords ||
+			bytes > math.MaxInt64-maxStoreBytes {
+			return nil, errors.Join(errEmbeddedRelayBroker, err)
+		}
+		maxRecords += records
+		maxStoreBytes += bytes
+		maxPayloadBytes = max(maxPayloadBytes, policy.MaxEnvelopeBytes)
+		firstContact = &policy
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -75,16 +97,17 @@ func openEmbeddedRelayBroker(ctx context.Context, generationStore string, scope 
 	}
 	ctx, cancel := context.WithTimeout(ctx, relayBrokerOperationTimeout)
 	defer cancel()
-	broker, err := startEmbeddedRelayBroker(ctx, generationStore, budget.MaxBytes)
+	broker, err := startEmbeddedRelayBroker(ctx, generationStore, maxStoreBytes)
 	if err != nil {
 		return nil, err
 	}
-	broker.streamID, broker.maxBytes = name, maxEnvelopeBytes
+	broker.streamID, broker.maxBytes = name, maxPayloadBytes
 	broker.backupStore, broker.backupBudget = generationStore, budget
+	broker.backupDeviceMaxBytes, broker.backupMaxStoreBytes, broker.backupFirstContact = maxEnvelopeBytes, maxStoreBytes, firstContact
 	config := jetstream.StreamConfig{
 		Name: name, Subjects: []string{relayBrokerSubject + "*"}, Storage: jetstream.FileStorage, Retention: jetstream.LimitsPolicy,
-		Discard: jetstream.DiscardNew, MaxMsgs: budget.MaxRecords, MaxBytes: budget.MaxBytes, MaxMsgsPerSubject: 1,
-		MaxMsgSize: int32(maxEnvelopeBytes + relayBrokerMinPayloadCharge), Replicas: 1, MaxConsumers: 1,
+		Discard: jetstream.DiscardNew, MaxMsgs: maxRecords, MaxBytes: maxStoreBytes, MaxMsgsPerSubject: 1,
+		MaxMsgSize: int32(maxPayloadBytes + relayBrokerMinPayloadCharge), Replicas: 1, MaxConsumers: 1,
 		DenyDelete: true, DenyPurge: true, PersistMode: jetstream.DefaultPersistMode,
 	}
 	if err := broker.openStream(ctx, config, allowCreate); err != nil {
