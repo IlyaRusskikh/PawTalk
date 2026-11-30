@@ -1371,7 +1371,7 @@ class Controller:
 
                 # Compose initially qualifies authority.sock and runtime.key
                 # only. Publish this endpoint once the exact process is pinned.
-                from .relay_checkpoint_wire import relay_compose_checkpoint_listener
+                from .relay_checkpoint_wire import relay_compose_checkpoint_listener, relay_compose_runtime_status_listener
 
                 with ThreadPoolExecutor(max_workers=1, thread_name_prefix='pawtalk-relay-checkpoint') as worker:
                     cancellation = Event()
@@ -1385,7 +1385,8 @@ class Controller:
                             if operator_checkpoint:
                                 listener_ready.set()
                                 checkpoint_job(lambda: relay_compose_checkpoint_listener(run_directory),
-                                               process, dict(binding), secret, state_binding, cancellation)
+                                               process, dict(binding), secret, state_binding, cancellation,
+                                               status_listener=lambda: relay_compose_runtime_status_listener(run_directory))
                                 return
                             with relay_compose_checkpoint_listener(run_directory) as checkpoint_listener:
                                 listener_ready.set()

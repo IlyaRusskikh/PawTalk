@@ -126,6 +126,14 @@ MESSAGES = {
  'tui_relay_guide_windows':('В этом терминале доступны запись хоста и журнал восстановления. Проверьте локальные сведения или передайте код диагностики оператору.',
                           'This terminal can read the host record and recovery history. Check the local evidence or share the diagnostic code with the operator.'),
  'tui_relay_live':('Режим, приём и доставка Relay не подтверждены.','Relay mode, intake and delivery are unconfirmed.'),
+ 'tui_relay_metrics':('Счётчики Relay на {time} · {values}','Relay counters at {time} · {values}'),
+ 'tui_relay_metrics_unavailable':('Текущие счётчики Relay недоступны','Current Relay counters are unavailable'),
+ 'tui_relay_metric_profiles':('допущенные профили','admitted profiles'),
+ 'tui_relay_metric_externalProfiles':('внешние профили','external profiles'),
+ 'tui_relay_metric_grantRecords':('записи допусков','grant records'),
+ 'tui_relay_metric_connections':('подключения','connections'),
+ 'tui_relay_metric_queueBytes':('байты в брокере','broker bytes'),
+ 'tui_relay_metric_attachmentBytes':('байты резервов вложений','reserved attachment bytes'),
  'tui_relay_guide':('Что делать','What to do'),
  'tui_relay_diagnostics':('Техническая диагностика','Technical diagnostics'),
  'tui_relay_not_installed':('Сервер не установлен','Server is not installed'),
@@ -671,16 +679,20 @@ def tui_relay_host_state(execute):
 
 
 def tui_relay_supervisor_snapshot(execute):
+    return _tui_relay_supervisor_read(execute)[0]
+
+
+def _tui_relay_supervisor_read(execute):
     if WINDOWS:
-        return tui_relay_host_state(execute), 'unsupported', False, False
+        return (tui_relay_host_state(execute), 'unsupported', False, False), None
     if sys.platform != 'linux':
-        return 'unavailable', 'unsupported', False, False
+        return ('unavailable', 'unsupported', False, False), None
     code, output = execute('relay-authority', 'status')
     if code == 0:
         try:
             result = json.loads(output)
             fields = {'hostState', 'supervisorState', 'startAllowed', 'mailboxReadiness'}
-            if (isinstance(result, dict) and set(result) in (fields, fields | {'registerAllowed'})
+            if (isinstance(result, dict) and fields <= result.keys() <= fields | {'registerAllowed', 'runtimeObservation'}
                     and isinstance(result['hostState'], str) and result['hostState'] in TUI_RELAY_STATES
                     and isinstance(result['supervisorState'], str)
                     and (result['supervisorState'] in RELAY_SUPERVISOR_STATES or result['supervisorState'] == 'unregistered')
@@ -688,10 +700,28 @@ def tui_relay_supervisor_snapshot(execute):
                 register_allowed = result.get('registerAllowed', False)
                 if (type(register_allowed) is bool and
                         (not register_allowed or (result['supervisorState'] == 'unregistered' and not result['startAllowed']))):
-                    return result['hostState'], result['supervisorState'], result['startAllowed'], register_allowed
+                    observation = None
+                    if 'runtimeObservation' in result and result['hostState'] == 'checkpoint' and result['supervisorState'] == 'active':
+                        try:
+                            from .relay_status import validate_runtime_projection
+                            observation = validate_runtime_projection(result['runtimeObservation'], now_ms=time.time_ns() // 1_000_000)
+                        except (ImportError, ValueError):
+                            pass
+                    return (result['hostState'], result['supervisorState'], result['startAllowed'], register_allowed), observation
         except (ValueError, RecursionError):
             pass
-    return tui_relay_host_state(execute), 'unavailable', False, False
+    return (tui_relay_host_state(execute), 'unavailable', False, False), None
+
+
+def _tui_relay_metrics(observation, lang):
+    observed_at = time.strftime('%H:%M:%S UTC', time.gmtime(observation['observedAtMs'] // 1000))
+    values = []
+    for name, metric in observation['metrics'].items():
+        value = str(metric['value'])
+        if metric.get('limit') is not None:
+            value += ' / ' + str(metric['limit'])
+        values.append(text('tui_relay_metric_' + name, lang) + ' ' + value)
+    return text('tui_relay_metrics', lang).format(time=observed_at, values=', '.join(values))
 
 
 def tui_relay_supervisor_actions(snapshot):
@@ -795,7 +825,7 @@ def tui_relay_overview(execute, ui):
     refresh = True
     while True:
         if refresh:
-            snapshot = tui_relay_supervisor_snapshot(execute)
+            snapshot, observation = _tui_relay_supervisor_read(execute)
             state, service, _, _ = snapshot
             suffix = state.replace('-', '_')
             host = text('tui_relay_host',lang).format(status=text(f'tui_relay_{suffix}',lang))
@@ -810,7 +840,12 @@ def tui_relay_overview(execute, ui):
         base_items = len(items)
         available = (*actions, *archive_actions)
         items.extend(text(f'tui_relay_{action}',lang) for action in available)
-        choice = ui.choose(text('tui_relay',lang),items,status=(community,host,supervisor,live),selected=selected)
+        details = (community, host, supervisor, live)
+        if observation is not None and 0 <= time.time_ns() // 1_000_000 - observation['observedAtMs'] < 5000:
+            details += (_tui_relay_metrics(observation, lang),)
+        elif not WINDOWS and state == 'checkpoint' and service == 'active':
+            details += (text('tui_relay_metrics_unavailable', lang),)
+        choice = ui.choose(text('tui_relay',lang),items,status=details,selected=selected)
         if choice is None:
             return
         selected = choice
@@ -1355,13 +1390,25 @@ def _relay_authority_status(controller):
         else:
             register_allowed = registered is None
             start_allowed = registered is not None
-    return {
+    result = {
         **read_relay_overview(controller.directory),
         'supervisorState': supervisor,
         'startAllowed': start_allowed,
         'registerAllowed': register_allowed,
         'mailboxReadiness': 'unverified',
     }
+    if (bundles.has_linux_relay_modules() and registered is not None and supervisor == 'active' and
+            result['hostState'] == 'checkpoint'):
+        try:
+            from .relay_checkpoint_operator import observe_relay_runtime_status
+            pid = _relay_supervisor_main_pid()
+            observation = observe_relay_runtime_status(_RELAY_SUPERVISOR_RUNTIME, pid)
+            if (observation is not None and _relay_supervisor_main_pid() == pid and
+                    read_relay_overview(controller.directory)['hostState'] == 'checkpoint'):
+                result['runtimeObservation'] = observation
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+            pass
+    return result
 
 
 def relay_authority_command(controller, args):

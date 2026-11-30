@@ -31,9 +31,18 @@ _COMPOSE_CHECKPOINT_SOCKET = 'checkpoint.sock'
 _COMPOSE_SERVER_GID = 65532
 
 
-@contextmanager
 def relay_compose_checkpoint_listener(run_directory):
     """Own the private endpoint after Compose has verified its initial runtime files."""
+    return _relay_compose_owned_listener(run_directory, _COMPOSE_CHECKPOINT_SOCKET)
+
+
+def relay_compose_runtime_status_listener(run_directory):
+    """Offer one authenticated read without creating a checkpoint endpoint."""
+    return _relay_compose_owned_listener(run_directory, 'runtime-status.sock')
+
+
+@contextmanager
+def _relay_compose_owned_listener(run_directory, name):
     directory = Path(run_directory)
     if (sys.platform != 'linux' or os.geteuid() != 0 or not directory.is_absolute()
             or not directory.name.startswith('authority-') or not _hex(directory.name[10:], 32)):
@@ -51,9 +60,9 @@ def relay_compose_checkpoint_listener(run_directory):
         if info.st_uid != 0 or info.st_gid != _COMPOSE_SERVER_GID or stat.S_IMODE(info.st_mode) != 0o750:
             raise ValueError('Invalid Relay checkpoint runtime owner')
         listener = cleanup.enter_context(socket.socket(socket.AF_UNIX, socket.SOCK_STREAM))
-        listener.bind(f'/proc/self/fd/{run}/{_COMPOSE_CHECKPOINT_SOCKET}')
-        cleanup.callback(os.unlink, _COMPOSE_CHECKPOINT_SOCKET, dir_fd=run)
-        endpoint = os.open(_COMPOSE_CHECKPOINT_SOCKET, os.O_PATH | os.O_NOFOLLOW, dir_fd=run)
+        listener.bind(f'/proc/self/fd/{run}/{name}')
+        cleanup.callback(os.unlink, name, dir_fd=run)
+        endpoint = os.open(name, os.O_PATH | os.O_NOFOLLOW, dir_fd=run)
         cleanup.callback(os.close, endpoint)
         if not stat.S_ISSOCK(os.fstat(endpoint).st_mode):
             raise ValueError('Invalid Relay checkpoint socket entry')

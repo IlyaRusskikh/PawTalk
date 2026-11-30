@@ -245,6 +245,7 @@ func prepareStandaloneRelay(ctx context.Context, store *membershipStore, binding
 	if err != nil {
 		return nil, nil, err
 	}
+	stopRuntimeStatus := startStandaloneRelayRuntimeStatus(ctx, mailbox, policy.checkpoint)
 	stopMaintenance := startStandaloneRelayMaintenance(ctx, mailbox, relayMaintenanceInterval)
 	handler := newRelayMailboxHTTPHandler(mailbox, policy.maxInFlight).(*relayMailboxHTTPHandler)
 	if policy.enrollment != nil {
@@ -253,6 +254,7 @@ func prepareStandaloneRelay(ctx context.Context, store *membershipStore, binding
 	}
 	ready = true
 	return handler, func() {
+		stopRuntimeStatus()
 		stopCheckpoint()
 		stopMaintenance()
 		stop()

@@ -588,7 +588,7 @@ The private NTFS importer uses an extended path for validated nested writes so g
 
 ### Linux Manager DM Relay overview
 
-The Linux TUI adds a DM Relay section with separate Community status and host recovery evidence, refresh, guidance and technical diagnostics. The host view uses the independent Manager record under the operation lock. Relay mode, intake and delivery stay unconfirmed until there is a verified live status source. A quarantined host record is shown separately from the running room's health.
+The Linux TUI shows Community status, host recovery evidence and separately sampled Relay counters. The protected Linux supervisor and embedded Server exchange a bounded local challenge tied to the exact runtime and current Host head. The interface displays time-stamped aggregate counts and measured quotas when this check succeeds. A missing, unsupported or stale observation leaves the counters unavailable. Delivery readiness has its own check. A quarantined Host record is shown separately from the running room's health.
 
 The section follows the v2.3 handoff for layout and navigation. Recovery follows the approved operator-confirmed generation reset. Supervisor controls use the local Manager service. Automatic reset and mailbox controls from the mockup still require their own contracts.
 

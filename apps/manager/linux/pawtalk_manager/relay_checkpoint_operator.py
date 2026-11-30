@@ -1,8 +1,11 @@
 """Root-only operator command for the exact supervised Linux Relay."""
 
 import json
+import hashlib
+import hmac
 import os
 import shutil
+import secrets
 import socket
 import stat
 import struct
@@ -12,15 +15,22 @@ from pathlib import Path
 from threading import Event
 
 from .config import lock, valid_checkpoint_id
+from .controller import (_read_relay_file, _relay_authority_head, _relay_host_binding_scope,
+                         _relay_host_mac, _remaining_relay_host_window)
 from .relay_checkpoint_archive import (
     RelayCheckpointExportRetirementUnknown, RelayCheckpointRoomExportFailed, export_relay_process_recovery_pair,
 )
+from .relay_checkpoint_wire import accept_relay_checkpoint_peer, _read_frame, _send_frame
+from .relay_status import decode_verified_runtime_projection, validate_runtime_projection
 
 
 _SOCKET = 'checkpoint-operator.sock'
 _REQUEST = b'pawtalk-terminal-checkpoint-v1'
 _STATUS = b'pawtalk-terminal-checkpoint-status-v1'
+_RUNTIME_STATUS = b'pawtalk-runtime-observation-v1'
 _MAX_RESPONSE = 256
+_MAX_RUNTIME_STATUS = 4096
+_RUNTIME_STATUS_TIMEOUT = 2
 _ARCHIVE_LIMIT = 64 * 1024**3
 _TIMEOUT = 300
 _SERVER_UID = 65532
@@ -65,6 +75,46 @@ def observe_relay_checkpoint_operator(runtime_root, supervisor_pid):
     if not valid_checkpoint_id(reply):
         raise ValueError('Relay checkpoint operator did not confirm its runtime')
     return reply
+
+
+def observe_relay_runtime_status(runtime_root, supervisor_pid):
+    """Return sanitized metrics from the same exact supervisor, or no observation."""
+    try:
+        with _operator_channel(runtime_root, supervisor_pid) as channel:
+            channel.settimeout(_RUNTIME_STATUS_TIMEOUT + 1)
+            channel.sendall(_RUNTIME_STATUS)
+            data, _, flags, _ = channel.recvmsg(_MAX_RUNTIME_STATUS)
+        if not data or flags & socket.MSG_TRUNC:
+            return None
+        return validate_runtime_projection(json.loads(data), now_ms=time.time_ns() // 1_000_000)
+    except (OSError, ValueError, RecursionError):
+        return None
+
+
+def _observe_current_runtime(listener_factory, process, binding, secret, read_head, cancellation):
+    deadline = time.monotonic() + _RUNTIME_STATUS_TIMEOUT
+    requested_at = time.time_ns() // 1_000_000
+    process.require_live()
+    head = read_head(deadline)
+    nonce = secrets.token_bytes(32)
+    with listener_factory() as listener, accept_relay_checkpoint_peer(listener, process, deadline) as channel:
+        _send_frame(channel, nonce, deadline)
+        channel.shutdown(socket.SHUT_WR)
+        frame = _read_frame(channel, _MAX_RUNTIME_STATUS, deadline)
+        channel.settimeout(_remaining_relay_host_window(deadline, 'runtime status'))
+        if channel.recv(1) or len(frame) <= 32:
+            raise ValueError('Invalid Relay runtime status reply')
+    mac, raw = frame[:32], frame[32:]
+    scope = _relay_host_binding_scope(binding, 'runtime status')
+    fields = (*scope, str(head['revision']), head['operation'], head['digest'], nonce.hex(), hashlib.sha256(raw).hexdigest())
+    expected = _relay_host_mac(secret, 'pawtalk-relay-runtime-status-reply-v1', fields)
+    if not hmac.compare_digest(mac.hex(), expected):
+        raise ValueError('Relay runtime status did not authenticate this request')
+    projection = decode_verified_runtime_projection(raw)
+    if cancellation.is_set() or read_head(deadline) != head or projection['observedAtMs'] < requested_at:
+        raise ValueError('Relay runtime authority changed during observation')
+    process.require_live()
+    return validate_runtime_projection(projection, now_ms=time.time_ns() // 1_000_000)
 
 
 def request_relay_checkpoint(runtime_root, supervisor_pid, *, expected_runtime=None):
@@ -136,7 +186,7 @@ class RelayCheckpointOperator:
         if self.retired and self.stage is not None:
             shutil.rmtree(self.stage)
 
-    def serve(self, checkpoint_listener, process, binding, secret, state_binding, cancellation):
+    def serve(self, checkpoint_listener, process, binding, secret, state_binding, cancellation, *, status_listener=None):
         # Only this supervisor can bind while it holds relay-supervisor.lock.
         with (_private_runtime(self.runtime_root) as (descriptor, path),
               socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as listener):
@@ -172,6 +222,12 @@ class RelayCheckpointOperator:
                                     process.require_live()
                                     channel.sendall(current)
                                 continue
+                            if request == _RUNTIME_STATUS:
+                                observation = None
+                                if status_listener is not None and not cancellation.is_set():
+                                    observation = self._observe(status_listener, process, binding, secret, state_binding, cancellation)
+                                channel.sendall(json.dumps(observation, separators=(',', ':')).encode('ascii'))
+                                continue
                             if request != _REQUEST:
                                 action, _, runtime_id = request.partition(b':')
                                 if action != _REQUEST or not valid_checkpoint_id(runtime_id.decode('ascii')):
@@ -195,6 +251,27 @@ class RelayCheckpointOperator:
                         return
             finally:
                 os.unlink(_SOCKET, dir_fd=descriptor)
+
+    def _observe(self, listener_factory, process, binding, secret, state_binding, cancellation):
+        controller = self.controller
+
+        def exact_head(deadline):
+            with lock(controller.relay_recovery.lock_file, timeout=_remaining_relay_host_window(deadline, 'runtime status')):
+                process.require_live()
+                state, authority = controller._qualified_relay_authority_locked(relay_id=binding['relayId'])
+                installed = _read_relay_file(controller.state_file, 4 * 1024 * 1024, 'installed Server state')
+                if (state['project'] != binding['project'] or authority['generation'] != binding['generation']
+                        or authority.get('relayId') != binding['relayId'] or authority['pending'] is not None
+                        or authority.get('genesisAvailable') is True or authority.get('quarantined') is True
+                        or authority.get('reset') is not None or installed is None
+                        or hashlib.sha256(installed).hexdigest() != state_binding):
+                    raise ValueError('Relay runtime status authority is unavailable')
+                return _relay_authority_head(authority['committed'])
+
+        try:
+            return _observe_current_runtime(listener_factory, process, binding, secret, exact_head, cancellation)
+        except (OSError, ValueError, RuntimeError, RecursionError):
+            return None
 
     def _capture(self, checkpoint_listener, process, binding, secret, state_binding, cancellation):
         controller = self.controller

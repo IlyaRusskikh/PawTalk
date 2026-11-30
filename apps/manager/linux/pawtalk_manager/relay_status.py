@@ -140,7 +140,8 @@ def _decode_snapshot(value, expected_server_id):
     server_id = value['serverId']
     observed_at_ms = value['observedAtMs']
     if (not isinstance(server_id, str) or not re.fullmatch(r'[a-f0-9]{32}', server_id)
-            or server_id != expected_server_id or not _bounded_integer(observed_at_ms, minimum=1)):
+            or (expected_server_id is not None and server_id != expected_server_id)
+            or not _bounded_integer(observed_at_ms, minimum=1)):
         raise ValueError('Invalid relay observation')
 
     desired_mode = RelayMode(value['desiredMode'])
@@ -177,6 +178,12 @@ def decode_relay_status(raw: bytes | None, *, expected_server_id: str) -> RelayS
     None indicates that the host adapter has no projection. An empty or
     corrupted response is distinct from an absent projection.
     """
+    if not isinstance(expected_server_id, str):
+        return RelayStatus(RelayStatusState.UNAVAILABLE)
+    return _decode_status(raw, expected_server_id)
+
+
+def _decode_status(raw, expected_server_id):
     if raw is None:
         return RelayStatus(RelayStatusState.UNSUPPORTED)
     if not isinstance(raw, bytes) or len(raw) > _MAX_DOCUMENT_BYTES:
@@ -191,3 +198,21 @@ def decode_relay_status(raw: bytes | None, *, expected_server_id: str) -> RelayS
         return RelayStatus(RelayStatusState.AVAILABLE, _decode_snapshot(value, expected_server_id))
     except (ValueError, RecursionError):
         return RelayStatus(RelayStatusState.UNAVAILABLE)
+
+
+def decode_verified_runtime_projection(raw):
+    """Project metrics after the caller has bound the bytes to the exact runtime and authority."""
+    status = _decode_status(raw, None)
+    if status.state != RelayStatusState.AVAILABLE or not status.snapshot.metrics:
+        raise ValueError('Verified Relay response did not contain runtime observations')
+    return {'observedAtMs': status.snapshot.observed_at_ms,
+            'metrics': {metric.name.value: {'value': metric.value, **({} if metric.limit is None else {'limit': metric.limit})}
+                        for metric in status.snapshot.metrics}}
+
+
+def validate_runtime_projection(value, *, now_ms):
+    if (not isinstance(value, dict) or set(value) != {'observedAtMs', 'metrics'}
+            or not _bounded_integer(value['observedAtMs'], minimum=1)
+            or not 0 <= now_ms - value['observedAtMs'] < 5000 or not _decode_metrics(value['metrics'])):
+        raise ValueError('Relay runtime observation is unavailable or stale')
+    return value
