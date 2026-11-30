@@ -128,7 +128,7 @@ def relay_process_checkpoint_capture(listener, process, request, *, secret, max_
 @contextmanager
 def with_relay_process_checkpoint(controller, listener, process, *, binding, head, state_binding, secret,
                                   attachment_limit, total_limit, broker_limit, deadline, require_paused,
-                                  open_component, require_durable_components):
+                                  open_component=None, require_durable_components=None, staging_fd=None):
     """Publish, use and release one exact checkpoint on a pinned Linux stream.
 
     The caller supplies its already-held pause and keeps the host authority
@@ -138,6 +138,17 @@ def with_relay_process_checkpoint(controller, listener, process, *, binding, hea
     from .relay_final_checkpoint import _RelayFinalCheckpointPublisher
 
     with ExitStack() as resources:
+        retained = None
+        if staging_fd is None and open_component is None and require_durable_components is None:
+            staging_fd = process.checkpoint_staging_fd()
+        if staging_fd is not None:
+            if open_component is not None or require_durable_components is not None:
+                raise ValueError('Relay checkpoint has conflicting retention providers')
+            from .relay_checkpoint_storage import retain_relay_checkpoint
+
+            retained = resources.enter_context(retain_relay_checkpoint(controller, staging_fd))
+            open_component = retained.open_component
+            require_durable_components = retained.require_durable_components
         capture = None
 
         class Supervisor:
@@ -150,7 +161,7 @@ def with_relay_process_checkpoint(controller, listener, process, *, binding, hea
                     listener, process, request, secret=secret, max_attachments=attachment_limit,
                     max_broker_bytes=broker_limit, deadline=capture_deadline, require_paused=require_paused,
                     open_component=open_component, require_durable_components=require_durable_components,
-                    _retained=(controller, resources)))
+                    _retained=(controller, resources, retained)))
                 yield capture
 
             @contextmanager
@@ -240,7 +251,7 @@ class _RelayProcessCheckpointCapture:
                 with channel_scope as channel:
                     receipt = capture_relay_checkpoint_receipt(channel, request.wire(), **options)
             else:
-                controller, resources = self._retained
+                controller, resources, _ = self._retained
                 channel = resources.enter_context(channel_scope)
                 self._retained_receipt = capture_retained_relay_checkpoint_receipt(
                     channel, request.wire(), controller=controller, **options)
@@ -252,6 +263,11 @@ class _RelayProcessCheckpointCapture:
             raise
         self._received = True
         return receipt
+
+    def protect_publication(self, request):
+        self.require_current(request)
+        if self._retained is not None and self._retained[2] is not None:
+            self._retained[2].protect_publication(request)
 
     def bind_final_checkpoint(self, request, record, deadline):
         if self._retained is not None:

@@ -1,6 +1,6 @@
 """Managed compatibility boundaries for the local Relay floor."""
 
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from copy import deepcopy
 from io import BytesIO
 from pathlib import Path
@@ -330,6 +330,84 @@ class RecoveryFloorTests(unittest.TestCase):
         with (patch.object(recovery, 'RELAY_RECOVERY_ARTIFACTS', {'compose': {self.digest: 2}, 'windows': {}}),
               authority.runtime_socket(runtime_root, 65532) as (run_directory, _listener, secret)):
             yield compose, run_directory, binding, secret
+
+    def checkpoint_stage_fixture(self, runtime_id):
+        parent = self.root / 'checkpoint-stage-host'
+        parent.mkdir(mode=0o700)
+        stage = parent / ('checkpoint-stage-' + runtime_id)
+        stage.mkdir(mode=0o700)
+        os.chown(stage, 65532, 65532)
+        return stage
+
+    def checkpoint_mount_fixture(self, snapshot, binding, stage):
+        snapshot['Config']['Env'] = ['PAWTALK_RELAY_HOST_BINDING=' + json.dumps(binding)]
+        snapshot['Mounts'].append({'Type': 'bind', 'Source': str(stage), 'Destination': runtime.RELAY_CHECKPOINT_STAGE_MOUNT,
+                                  'RW': True})
+        return snapshot
+
+    @requires_linux_root
+    def test_relay_checkpoint_launch_mounts_only_new_stage_writable(self):
+        with self.relay_launch_fixture() as (compose, authority, binding, _secret):
+            stage = self.checkpoint_stage_fixture(binding['runtimeId'])
+            info = self.checkpoint_mount_fixture({'Config': {}, 'Mounts': [
+                {'Type': 'bind', 'Source': str(authority), 'Destination': runtime.RELAY_RUNTIME_MOUNT, 'RW': False},
+            ]}, binding, stage)
+            with (patch.object(compose, 'relay_reset_daemon', side_effect=nullcontext),
+                  patch.object(compose, '_check_managed_start'), patch.object(compose, 'compose') as launch,
+                  patch.object(compose, 'container', return_value=info)):
+                self.assertIs(compose.start_relay(self.state, {}, authority, binding, checkpoint_directory=stage), info)
+            override = json.loads(launch.call_args.kwargs['_override'])['services']['server']
+            self.assertEqual(override['volumes'], [
+                {'type': 'bind', 'source': str(authority), 'target': runtime.RELAY_RUNTIME_MOUNT,
+                 'read_only': True, 'bind': {'create_host_path': True}},
+                {'type': 'bind', 'source': str(stage), 'target': runtime.RELAY_CHECKPOINT_STAGE_MOUNT,
+                 'read_only': False, 'bind': {'create_host_path': False}},
+            ])
+            self.assertEqual(set(override['environment']), {'PAWTALK_RELAY_HOST_BINDING'})
+            self.assertEqual({entry.name for entry in authority.iterdir()}, {'authority.sock', 'runtime.key'})
+            info['Mounts'][0]['RW'] = True
+            with (patch.object(compose, 'relay_reset_daemon', side_effect=nullcontext),
+                  patch.object(compose, '_check_managed_start'), patch.object(compose, 'compose'),
+                  patch.object(compose, 'container', return_value=info)):
+                with self.assertRaisesRegex(ValueError, 'read-only authority mount'):
+                    compose.start_relay(self.state, {}, authority, binding, checkpoint_directory=stage)
+
+            def replace_stage(*_args, **_options):
+                stage.rename(stage.with_name('previous-stage'))
+                stage.mkdir(mode=0o700)
+                os.chown(stage, 65532, 65532)
+
+            info['Mounts'][0]['RW'] = False
+            with (patch.object(compose, 'relay_reset_daemon', side_effect=nullcontext),
+                  patch.object(compose, '_check_managed_start'), patch.object(compose, 'compose', side_effect=replace_stage),
+                  patch.object(compose, 'container', return_value=info)):
+                with self.assertRaisesRegex(ValueError, 'staging identity'):
+                    compose.start_relay(self.state, {}, authority, binding, checkpoint_directory=stage)
+
+    @requires_linux_root
+    def test_relay_checkpoint_launch_rejects_aliased_unowned_and_reused_stage(self):
+        with self.relay_launch_fixture() as (compose, authority, binding, _secret):
+            stage = self.checkpoint_stage_fixture(binding['runtimeId'])
+            alias_root = self.root / 'checkpoint-stage-alias'
+            alias_root.symlink_to(stage.parent, target_is_directory=True)
+            with (patch.object(compose, 'relay_reset_daemon') as daemon, patch.object(compose, 'compose') as launch):
+                for candidate in (stage.parent / ('checkpoint-stage-' + 'e' * 32), alias_root / stage.name,
+                                  authority.parent / stage.name, str(stage) + '/missing'):
+                    with self.subTest(candidate=candidate), self.assertRaises((ValueError, OSError)):
+                        compose.start_relay(self.state, {}, authority, binding, checkpoint_directory=candidate)
+                stage.chmod(0o770)
+                with self.assertRaisesRegex(ValueError, 'identity or permissions'):
+                    compose.start_relay(self.state, {}, authority, binding, checkpoint_directory=stage)
+                stage.chmod(0o700)
+                os.chown(stage, 0, 0)
+                with self.assertRaisesRegex(ValueError, 'identity or permissions'):
+                    compose.start_relay(self.state, {}, authority, binding, checkpoint_directory=stage)
+                os.chown(stage, 65532, 65532)
+                (stage / 'previous-contents').write_bytes(b'reused')
+                with self.assertRaisesRegex(ValueError, 'empty staging directory'):
+                    compose.start_relay(self.state, {}, authority, binding, checkpoint_directory=stage)
+                launch.assert_not_called()
+                daemon.assert_not_called()
 
     @requires_linux_root
     def test_relay_start_attaches_one_readonly_stdin_override_and_resolves_owned_server(self):
@@ -859,6 +937,70 @@ print('{"operation":"complete","mac":"fixture"}', flush=True)
             verify_proc = stack.enter_context(patch.object(runtime, '_require_relay_compose_process'))
             proc.return_value.peer = (4242, 65532, 65532)
             yield compose, container, inspect, proc, verify_proc
+
+    @requires_linux_root
+    def test_relay_checkpoint_process_requires_opt_in_and_exact_staging_epoch(self):
+        directory, image_id, snapshot = self.relay_process_fixture()
+        binding = {'project': self.project, 'relayId': '1' * 64, 'generation': '2' * 64, 'runtimeId': '3' * 32}
+        stage = self.checkpoint_stage_fixture(binding['runtimeId'])
+        self.checkpoint_mount_fixture(snapshot, binding, stage)
+        with self.mock_relay_process(image_id, [snapshot]) as (compose, _, _, proc, _):
+            with self.assertRaisesRegex(ValueError, 'Unexpected Relay checkpoint staging mount'):
+                with compose.relay_process(self.state, {}, directory):
+                    self.fail('ordinary launch accepted checkpoint storage')
+            proc.assert_not_called()
+        with self.mock_relay_process(image_id, [snapshot, deepcopy(snapshot)]) as (compose, _, _, proc, _):
+            with compose.relay_process(self.state, {}, directory, checkpoint_directory=stage) as pinned:
+                self.assertIs(pinned, proc.return_value)
+                descriptor, _ = pinned._bind_checkpoint_staging.call_args.args
+                self.assertTrue(os.path.samestat(os.fstat(descriptor), stage.stat()))
+            proc.return_value.close.assert_called_once()
+            with self.assertRaises(OSError):
+                os.fstat(descriptor)
+
+        for field, value in [('RW', False), ('Source', str(stage.parent)), ('Type', 'volume')]:
+            changed = deepcopy(snapshot)
+            changed['Mounts'][1][field] = value
+            with self.subTest(field=field), self.mock_relay_process(image_id, [snapshot, changed]) as (compose, _, _, proc, _):
+                with self.assertRaisesRegex(ValueError, 'checkpoint staging mount'):
+                    with compose.relay_process(self.state, {}, directory, checkpoint_directory=stage):
+                        self.fail('changed staging mount was accepted')
+                proc.return_value.close.assert_called_once()
+
+        changed = deepcopy(snapshot)
+        changed['Config']['Env'] = ['PAWTALK_RELAY_HOST_BINDING=' + json.dumps(dict(binding, runtimeId='4' * 32))]
+        with self.mock_relay_process(image_id, [changed]) as (compose, _, _, proc, _):
+            with self.assertRaisesRegex(ValueError, 'match this Compose launch'):
+                with compose.relay_process(self.state, {}, directory, checkpoint_directory=stage):
+                    self.fail('other launch runtime was accepted')
+            proc.assert_not_called()
+
+    @requires_linux_root
+    @unittest.skipUnless(hasattr(os, 'pidfd_open'), 'Linux pidfd is required')
+    def test_relay_checkpoint_stage_fd_is_borrowed_for_the_pinned_process(self):
+        runtime_id = '3' * 32
+        directory, _, _ = self.relay_process_fixture()
+        stage = self.checkpoint_stage_fixture(runtime_id)
+        child = subprocess.Popen([sys.executable, '-B', '-c', 'import sys; sys.stdin.read(1)'], stdin=subprocess.PIPE)
+        try:
+            process = runtime.RelayRuntimeProcess(child.pid)
+            try:
+                with self.assertRaisesRegex(ValueError, 'no pinned checkpoint staging'):
+                    process.checkpoint_staging_fd()
+                with runtime._pin_relay_checkpoint_directory(stage, directory, runtime_id=runtime_id) as (_, descriptor, check):
+                    process._bind_checkpoint_staging(descriptor, check)
+                    self.assertEqual(process.checkpoint_staging_fd(), descriptor)
+                    process.close()
+                    with self.assertRaisesRegex(ValueError, 'no pinned checkpoint staging'):
+                        process.checkpoint_staging_fd()
+                    self.assertTrue(os.path.samestat(os.fstat(descriptor), stage.stat()))
+                with self.assertRaises(OSError):
+                    os.fstat(descriptor)
+            finally:
+                process.close()
+        finally:
+            child.stdin.close()
+            child.wait(timeout=5)
 
     @unittest.skipUnless(sys.platform == 'linux', 'Linux process identity is required')
     def test_relay_process_pins_exact_container_and_releases_on_exit(self):

@@ -8,9 +8,46 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
+
+func TestRelayCheckpointWireComposeRequiresDedicatedWritableMount(t *testing.T) {
+	const authority = "72 51 0:3 /run /run/pawtalk/relay-authority ro,nosuid - tmpfs tmpfs rw"
+	const stage = "73 51 0:4 /stage " + relayComposeCheckpointStage + " rw,nosuid - tmpfs tmpfs rw"
+	for _, test := range []struct {
+		listing string
+		want    bool
+	}{
+		{authority + "\n" + stage, true},
+		{authority, false},
+		{authority + "\n" + strings.Replace(stage, " rw,nosuid", " ro,nosuid", 1), false},
+		{authority + "\n" + strings.Replace(stage, relayComposeCheckpointStage, relayComposeCheckpointStage+"-other", 1), false},
+		{authority + "\n" + stage + "\n" + stage, false},
+	} {
+		if got := relayComposeHasCheckpointStage(strings.NewReader(test.listing)); got != test.want {
+			t.Fatalf("checkpoint mount admission=%t, want %t for %q", got, test.want, test.listing)
+		}
+	}
+}
+
+func TestRelayCheckpointWireComposeOpensQualifiedLiveMount(t *testing.T) {
+	if os.Getenv("PAWTALK_TEST_RELAY_CHECKPOINT_MOUNT") != "1" {
+		t.Skip("requires an isolated test mount and the Relay Server UID")
+	}
+	root, err := openRelayComposeCheckpointStage()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	if err := root.Mkdir("mount-fixture", 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := root.Remove("mount-fixture"); err != nil {
+		t.Fatal(err)
+	}
+}
 
 func TestRelayCheckpointWireUnixPinsPeerBeforeSendingChallenge(t *testing.T) {
 	fixture, mailbox, _, expected, staging := testRelayAggregateCheckpoint(t)

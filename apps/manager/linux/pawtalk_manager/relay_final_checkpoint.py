@@ -124,9 +124,13 @@ def _checkpoint_transaction(path, deadline, *, create=False):
         database.commit()
 
 
-def _manifest_digest(files):
+def _manifest_bytes(files):
     value = [[list(file.path), file.size, file.digest] for file in files]
-    return hashlib.sha256(json.dumps(value, separators=(',', ':')).encode('ascii')).hexdigest()
+    return json.dumps(value, separators=(',', ':')).encode('ascii')
+
+
+def _manifest_digest(files):
+    return hashlib.sha256(_manifest_bytes(files)).hexdigest()
 
 
 def _read_durable_checkpoint_record(controller, deadline):
@@ -207,6 +211,9 @@ class _RelayFinalCheckpointPublisher:
                     result = _CheckpointRecord(1 if created else prior.revision + 1, 'final', request,
                                                proof.receipt_mac, _manifest_digest(proof.files))
                     _check_owner(require, deadline)
+                    protect = getattr(capture, 'protect_publication', None)
+                    if protect is not None:
+                        protect(request)
                     _write_record(database, prior, result)
                 try:
                     _check_owner(require, deadline)

@@ -20,6 +20,7 @@ from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import manager_relay_checkpoint_receiver_test as fixture
+from manager_relay_checkpoint_storage_test import stage_checkpoint
 from pawtalk_manager import controller, release
 from pawtalk_manager.config import lock, save
 from pawtalk_manager.relay_checkpoint_wire import (
@@ -340,23 +341,26 @@ class ProcessBoundCheckpointCaptureTests(unittest.TestCase):
                     capture.require_current(self.request)
             self.assertEqual(self.scope.opened, [])
 
-    def retained_scope(self, listener, process, deadline):
+    def retained_scope(self, listener, process, deadline, staging_fd=None):
         expected = self.request.wire()
+        storage = (dict(open_component=self.scope.open_component, require_durable_components=lambda *_: None)
+                   if staging_fd is None else dict(staging_fd=staging_fd))
         return with_relay_process_checkpoint(
             self.scope.manager, listener, process, binding=expected['Binding'], head=expected['Head'],
             state_binding=expected['StateBinding'], secret=self.scope.secret, attachment_limit=2,
             total_limit=2**24, broker_limit=1024, deadline=deadline,
-            require_paused=lambda request: self.assertEqual(request.wire(), expected),
-            open_component=self.scope.open_component, require_durable_components=lambda *_: None)
+            require_paused=lambda request: self.assertEqual(request.wire(), expected), **storage)
 
     def test_retained_process_scope_publishes_and_acknowledges_resume_on_same_socket(self):
-        with self.peer('retained') as (listener, process, child), patch(
+        with stage_checkpoint(self.scope.files) as (_stage, staging_fd), self.peer('retained') as (listener, process, child), patch(
                 'pawtalk_manager.relay_final_checkpoint.secrets.token_hex', return_value=self.request.wire()['OperationID']):
             deadline = time.monotonic()+4
-            with self.retained_scope(listener, process, deadline) as (checkpoint, require_current):
+            with self.retained_scope(listener, process, deadline, staging_fd) as (checkpoint, require_current):
                 require_current()
                 self.assertEqual(checkpoint.phase, 'final')
                 self.assertEqual(child.stdout.read(1), b'R')
+                manifest = self.scope.manager.directory / 'relay-checkpoints' / self.scope.stage / 'manifest.json'
+                self.assertEqual(hashlib.sha256(manifest.read_bytes()).hexdigest(), checkpoint.manifest_digest)
                 # The authority responder uses this lock independently while
                 # the original checkpoint stream is held open.
                 with lock(self.scope.manager.relay_recovery.lock_file, timeout=.1):

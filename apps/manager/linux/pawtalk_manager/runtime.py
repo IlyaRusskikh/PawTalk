@@ -11,7 +11,7 @@ import time
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from pathlib import Path
-from .release import (DIGEST, IMAGE, read_relay_installation, read_relay_recovery_floor, require_compatible_relay_server,
+from .release import (DIGEST, IMAGE, loads, read_relay_installation, read_relay_recovery_floor, require_compatible_relay_server,
                       require_relay_recovery_artifact)
 
 
@@ -34,6 +34,8 @@ def protected_host_identity(protected, command):
 
 
 RELAY_RUNTIME_MOUNT = '/run/pawtalk/relay-authority'
+RELAY_CHECKPOINT_STAGE_MOUNT = '/run/pawtalk/relay-checkpoint-stage'
+_RELAY_CHECKPOINT_STAGE = 'checkpoint-stage-'
 _RELAY_SERVER_ID = 65532
 _RELAY_BINDING_PATTERNS = {
     'project': r'pawtalk-[a-f0-9]{12}', 'relayId': r'[a-f0-9]{64}',
@@ -205,6 +207,58 @@ def _relay_runtime_directory(run_directory):
     return path
 
 
+@contextmanager
+def _pin_relay_checkpoint_directory(checkpoint_directory, run_directory, *, runtime_id=None, fresh=False):
+    if checkpoint_directory is None:
+        yield None, None, lambda: None
+        return
+    path, authority = Path(checkpoint_directory), Path(run_directory)
+    prefix = _RELAY_CHECKPOINT_STAGE
+    if (path.anchor != '/' or '..' in path.parts or '$' in str(path)
+            or not re.fullmatch(prefix + r'[a-f0-9]{32}', path.name) or path.name == prefix + '0' * 32
+            or (runtime_id is not None and path.name != prefix + runtime_id)
+            or path.parent == authority.parent or path.is_relative_to(authority) or authority.is_relative_to(path)):
+        raise ValueError('Invalid Relay checkpoint staging directory')
+
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    parent_fd = os.open('/', flags)
+    try:
+        for name in path.parent.parts[1:]:
+            child = os.open(name, flags, dir_fd=parent_fd)
+            os.close(parent_fd)
+            parent_fd = child
+            ancestor = os.fstat(parent_fd)
+            if ancestor.st_uid != 0 or (ancestor.st_mode & 0o022 and not ancestor.st_mode & stat.S_ISVTX):
+                raise ValueError('Relay checkpoint staging ancestry is not protected')
+        parent = os.fstat(parent_fd)
+        authority_parent = os.stat(authority.parent, follow_symlinks=False)
+        if ((parent.st_uid, parent.st_gid, stat.S_IMODE(parent.st_mode)) != (0, 0, 0o700)
+                or os.path.samestat(parent, authority_parent)):
+            raise ValueError('Relay checkpoint staging parent must be independently private to root')
+        stage_fd = os.open(path.name, flags, dir_fd=parent_fd)
+        try:
+            stage = os.fstat(stage_fd)
+
+            def require_pinned():
+                current_parent = os.stat(path.parent, follow_symlinks=False)
+                observed = os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
+                if (not os.path.samestat(parent, current_parent)
+                        or (current_parent.st_uid, current_parent.st_gid, stat.S_IMODE(current_parent.st_mode)) != (0, 0, 0o700)
+                        or not os.path.samestat(stage, observed)
+                        or (observed.st_uid, observed.st_gid, stat.S_IMODE(observed.st_mode)) != (_RELAY_SERVER_ID, _RELAY_SERVER_ID, 0o700)
+                        or not stat.S_ISDIR(observed.st_mode)):
+                    raise ValueError('Relay checkpoint staging identity or permissions changed')
+
+            require_pinned()
+            if fresh and os.listdir(stage_fd):
+                raise ValueError('Relay checkpoint launch requires an empty staging directory')
+            yield path, stage_fd, require_pinned
+        finally:
+            os.close(stage_fd)
+    finally:
+        os.close(parent_fd)
+
+
 class RelayRuntimeProcess:
     """Kernel reference to one Server launch. Only the owning host loop closes it."""
 
@@ -215,6 +269,7 @@ class RelayRuntimeProcess:
             raise ValueError('Kernel process fencing is unavailable for Relay')
         self._fd = os.pidfd_open(pid)
         self._peer = (pid, _RELAY_SERVER_ID, _RELAY_SERVER_ID)
+        self._checkpoint_staging = None
 
     @property
     def peer(self):
@@ -231,21 +286,67 @@ class RelayRuntimeProcess:
         if poller.poll(0):
             raise ValueError('Relay Server process exited')
 
+    def _bind_checkpoint_staging(self, descriptor, require_pinned):
+        if self._checkpoint_staging is not None:
+            raise ValueError('Relay Server checkpoint staging is already pinned')
+        self.require_live()
+        self._checkpoint_staging = descriptor, require_pinned
+
+    def checkpoint_staging_fd(self):
+        """Borrow the exact stage descriptor until this runtime attachment exits."""
+        if self._checkpoint_staging is None:
+            raise ValueError('Relay Server has no pinned checkpoint staging')
+        descriptor, require_pinned = self._checkpoint_staging
+        self.require_live()
+        require_pinned()
+        self.require_live()
+        return descriptor
+
     def close(self):
+        self._checkpoint_staging = None
         fd = self._fd
         if fd is not None:
             self._fd = None
             os.close(fd)
 
 
-def _relay_compose_epoch(info, image_id, run_directory):
+def _require_relay_checkpoint_mount(info, checkpoint_directory):
+    target = RELAY_CHECKPOINT_STAGE_MOUNT
+    mounts = [entry for entry in info.get('Mounts') or [] if isinstance(entry.get('Destination'), str)
+              and (entry['Destination'] == target or entry['Destination'].startswith(target + '/'))]
+    if checkpoint_directory is None:
+        if mounts:
+            raise ValueError('Unexpected Relay checkpoint staging mount')
+        return
+    if (len(mounts) != 1 or mounts[0].get('Destination') != target or mounts[0].get('Type') != 'bind'
+            or mounts[0].get('RW') is not True or mounts[0].get('Source') != str(checkpoint_directory)):
+        raise ValueError('Relay Server does not match the checkpoint staging mount')
+    prefix = 'PAWTALK_RELAY_HOST_BINDING='
+    environment = (info.get('Config') or {}).get('Env') or []
+    if type(environment) is not list:
+        raise ValueError('Invalid Relay checkpoint launch environment')
+    bindings = [entry[len(prefix):] for entry in environment if isinstance(entry, str) and entry.startswith(prefix)]
+    binding = loads(bindings[0]) if len(bindings) == 1 else None
+    if (type(binding) is not dict or binding.keys() != _RELAY_BINDING_PATTERNS.keys()
+            or any(not isinstance(binding[field], str) or not re.fullmatch(pattern, binding[field])
+                   for field, pattern in _RELAY_BINDING_PATTERNS.items())
+            or checkpoint_directory.name != _RELAY_CHECKPOINT_STAGE + binding['runtimeId']):
+        raise ValueError('Relay checkpoint staging does not match this Compose launch')
+
+
+def _relay_authority_mount_matches(info, run_directory):
+    mounts = [entry for entry in info.get('Mounts') or [] if entry.get('Destination') == RELAY_RUNTIME_MOUNT]
+    return (len(mounts) == 1 and mounts[0].get('Type') == 'bind'
+            and mounts[0].get('RW') is False and mounts[0].get('Source') == str(run_directory))
+
+
+def _relay_compose_epoch(info, image_id, run_directory, checkpoint_directory=None):
     state = info.get('State') or {}
     config = info.get('Config') or {}
     host = info.get('HostConfig') or {}
     container_id = info.get('Id')
     pid = state.get('Pid')
     started_at = state.get('StartedAt')
-    mounts = [entry for entry in info.get('Mounts') or [] if entry.get('Destination') == RELAY_RUNTIME_MOUNT]
     if (not isinstance(container_id, str) or not re.fullmatch(r'[a-f0-9]{64}', container_id)
             or info.get('Image') != image_id or info.get('Path') != '/pawtalk' or info.get('Args') != ['serve']
             or config.get('User') != f'{_RELAY_SERVER_ID}:{_RELAY_SERVER_ID}'
@@ -255,9 +356,9 @@ def _relay_compose_epoch(info, image_id, run_directory):
             or state.get('Restarting') is not False or state.get('Paused') is not False
             or type(pid) is not int or not 1 < pid < 2**31
             or not isinstance(started_at, str) or not started_at or started_at.startswith('0001-')
-            or len(mounts) != 1 or mounts[0].get('Type') != 'bind'
-            or mounts[0].get('RW') is not False or mounts[0].get('Source') != str(run_directory)):
+            or not _relay_authority_mount_matches(info, run_directory)):
         raise ValueError('Relay Server does not match the managed Compose launch')
+    _require_relay_checkpoint_mount(info, checkpoint_directory)
     return (container_id, pid, started_at)
 
 
@@ -634,26 +735,30 @@ class Runtime:
         return info
 
     @contextmanager
-    def relay_process(self, state, config, run_directory):
+    def relay_process(self, state, config, run_directory, *, checkpoint_directory=None):
         """Hold a qualified one-launch Compose process reference for Relay."""
         if sys.platform != 'linux' or os.geteuid() != 0 or self.control is None:
             raise ValueError('Relay process binding requires the local host Manager')
         run_directory = Path(run_directory)
         if not run_directory.is_absolute() or not require_compatible_relay_server(self.control, state, windows=False):
             raise ValueError('Missing verified Relay Compose launch')
-        with self.relay_reset_daemon():
+        with (_pin_relay_checkpoint_directory(checkpoint_directory, run_directory) as (stage, stage_fd, require_stage),
+              self.relay_reset_daemon()):
             image = self.pinned_image(state)
             image_id = _docker_run('image', 'inspect', '--format', '{{.Id}}', image).decode().strip()
             if not DIGEST.fullmatch(image_id):
                 raise ValueError('Unverified Relay Server image')
-            epoch = _relay_compose_epoch(self.container(state, config), image_id, run_directory)
+            epoch = _relay_compose_epoch(self.container(state, config), image_id, run_directory, stage)
             container_id, pid, _ = epoch
             process = RelayRuntimeProcess(pid)
             try:
                 process.require_live()
                 _require_relay_compose_process(pid, container_id)
-                if _relay_compose_epoch(self.container(state, config), image_id, run_directory) != epoch:
+                if _relay_compose_epoch(self.container(state, config), image_id, run_directory, stage) != epoch:
                     raise ValueError('Relay Server process changed during attachment')
+                require_stage()
+                if stage_fd is not None:
+                    process._bind_checkpoint_staging(stage_fd, require_stage)
                 process.require_live()
                 yield process
             finally:
@@ -726,8 +831,8 @@ class Runtime:
         self._check_managed_start(state, config)
         self.compose(state,config,'up','-d','--no-deps','server')
 
-    def start_relay(self, state, config, run_directory, binding, *, genesis_operation=None):
-        """Recreate the managed Server with one host-owned Relay runtime mount."""
+    def start_relay(self, state, config, run_directory, binding, *, genesis_operation=None, checkpoint_directory=None):
+        """Recreate the Server with read-only Relay authority and optional isolated staging."""
         if sys.platform != 'linux' or os.geteuid() != 0 or self.control is None:
             raise ValueError('Relay Compose launch requires the local host Manager')
         self.pinned_image(state)
@@ -761,16 +866,24 @@ class Runtime:
         # The trusted supervisor has already validated the fresh directory.
         # On subsequent Docker restarts the bind source may be recreated empty
         # after /run is cleared. Server can then start Community without Relay.
-        override = {'services': {'server': {
-            'environment': environment,
-            'volumes': [{'type': 'bind', 'source': str(path), 'target': RELAY_RUNTIME_MOUNT,
-                         'read_only': True, 'bind': {'create_host_path': True}}],
-        }}}
-        with self.relay_reset_daemon():
+        mounts = [{'type': 'bind', 'source': str(path), 'target': RELAY_RUNTIME_MOUNT,
+                   'read_only': True, 'bind': {'create_host_path': True}}]
+        with (_pin_relay_checkpoint_directory(checkpoint_directory, path, runtime_id=binding['runtimeId'],
+                                              fresh=True) as (stage, _, require_stage), self.relay_reset_daemon()):
+            if stage is not None:
+                mounts.append({'type': 'bind', 'source': str(stage), 'target': RELAY_CHECKPOINT_STAGE_MOUNT,
+                               'read_only': False, 'bind': {'create_host_path': False}})
+            override = {'services': {'server': {'environment': environment, 'volumes': mounts}}}
             self._check_managed_start(state, config)
+            require_stage()
             self.compose(state, config, 'up', '-d', '--no-deps', '--force-recreate', 'server',
                          _override=json.dumps(override, separators=(',', ':')).encode('utf-8'))
-            return self.container(state, config)
+            info = self.container(state, config)
+            require_stage()
+            if stage is not None and not _relay_authority_mount_matches(info, path):
+                raise ValueError('Relay checkpoint launch requires the exact read-only authority mount')
+            _require_relay_checkpoint_mount(info, stage)
+            return info
 
     def project_exists(self,state,config):
         if not re.fullmatch(r'pawtalk-[a-f0-9]{12}',state['project']):
