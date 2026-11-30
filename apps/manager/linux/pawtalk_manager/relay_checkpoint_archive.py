@@ -664,7 +664,7 @@ def stage_relay_recovery_room(controller, operation_id, *, deadline, attachment_
     installed configuration or active recovery receipt is applied here.
     """
     with verify_relay_process_recovery_pair(controller, operation_id, deadline=deadline, attachment_limit=attachment_limit,
-                                           byte_limit=byte_limit, room_byte_limit=room_byte_limit) as (_, room):
+                                           byte_limit=byte_limit, room_byte_limit=room_byte_limit) as (relay, room):
         with tempfile.TemporaryFile(dir=controller.directory) as normalized:
             # A USTAR prefix may expand to a GNU long-name record. Account for
             # that expansion and the final block of archive padding.
@@ -679,4 +679,18 @@ def stage_relay_recovery_room(controller, operation_id, *, deadline, attachment_
             candidate = {**state, 'volume': volume}
             _remaining_relay_host_window(deadline, 'Community candidate import')
             controller.runtime.import_backup(candidate, normalized, restore_operation=restore_operation, deadline=deadline)
+            request = relay.checkpoint.request
+            operation = request.operation_id
+            path = ('checkpoint-' + operation, operation, 'membership.sqlite')
+            component = next(item for item in relay.components if item.path == path)
+            with tempfile.TemporaryDirectory(dir=controller.directory) as directory, relay.open_component(path) as source:
+                snapshot = os.path.join(directory, 'membership.sqlite')
+                with open(snapshot, 'xb') as destination:
+                    while chunk := source.read(64 * 1024):
+                        _remaining_relay_host_window(deadline, 'Community membership verification')
+                        if destination.write(chunk) != len(chunk):
+                            raise OSError('Incomplete Community membership verification snapshot')
+                os.chmod(snapshot, 0o444)
+                controller.runtime.verify_recovered_relay_membership(candidate, snapshot, restore_operation=restore_operation,
+                                                                    request=request, digest=component.digest, deadline=deadline)
             return volume, restore_operation

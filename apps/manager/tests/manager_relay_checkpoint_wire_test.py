@@ -601,12 +601,23 @@ class ProcessBoundCheckpointCaptureTests(unittest.TestCase):
                     with archive.extractfile(item) as content:
                         self.assertEqual(content.read(), payloads[item.name])
 
+        def verify_membership(candidate, snapshot, *, restore_operation, request, digest, deadline):
+            self.assertEqual(candidate, imported.call_args.args[0])
+            self.assertEqual(restore_operation, imported.call_args.kwargs['restore_operation'])
+            self.assertEqual(request.wire(), self.request.wire())
+            expected = self.scope.files[self.scope.sqlite]
+            self.assertEqual(Path(snapshot).read_bytes(), expected)
+            self.assertEqual(digest, hashlib.sha256(expected).hexdigest())
+
         with (patch.object(manager.runtime, 'import_backup', side_effect=import_backup) as imported,
+              patch.object(manager.runtime, 'verify_recovered_relay_membership', side_effect=verify_membership) as verified,
               patch.object(manager.runtime, 'start') as start):
             volume, token = stage_relay_recovery_room(manager, operation, deadline=deadline,
                                                      attachment_limit=2, byte_limit=2**24, room_byte_limit=64*1024)
             self.assertEqual((volume, token), (imported.call_args.args[0]['volume'], imported.call_args.kwargs['restore_operation']))
             imported.assert_called_once()
+            verified.assert_called_once()
+            self.assertFalse(Path(verified.call_args.args[1]).exists())
             start.assert_not_called()
         self.assertEqual(manager.state_file.read_bytes(), state)
         self.assertFalse(manager.relay_restore_receipt.exists())

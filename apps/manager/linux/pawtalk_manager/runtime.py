@@ -1219,3 +1219,22 @@ class Runtime:
             # Reserve a short independent cleanup interval for this exact ID.
             flags = [] if complete else ['--force']
             _docker_run('rm', *flags, identity, timeout=5)
+
+    def verify_recovered_relay_membership(self, state, snapshot, *, restore_operation, request, digest, deadline):
+        """Compare the new volume and archived SQLite on the pinned Server image."""
+        project, relay_id, generation, _ = request.binding
+        revision, operation, head_digest = request.head
+        if (project != state['project'] or ',' in snapshot or not os.path.isabs(snapshot)
+                or not _relay_reset_hex(restore_operation) or not _relay_reset_hex(digest)):
+            raise ValueError('Invalid recovered Relay membership check scope')
+        image = self.pinned_image(state)
+        with self.relay_reset_daemon(deadline=deadline):
+            self._require_relay_reset_volume_offline(state, restore_operation, require_detached=True, deadline=deadline)
+            _docker_run('run', '--rm', '--pull=never', '--network', 'none', '--read-only', '--user', '65532:65532',
+                        '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges:true',
+                        '--tmpfs', '/tmp:uid=65532,gid=65532,mode=0700,size=67108864', '--mount',
+                        'type=volume,source='+state['volume']+',target=/data,readonly,volume-nocopy', '--mount',
+                        'type=bind,source='+snapshot+',target=/run/pawtalk/recovery/membership.sqlite,readonly',
+                        '--entrypoint', '/pawtalk', image, 'serve', 'relay-recovery-membership-check', relay_id, generation, str(revision),
+                        operation, head_digest, digest, timeout=_restore_timeout(deadline, 60))
+            self._require_relay_reset_volume_offline(state, restore_operation, require_detached=True, deadline=deadline)

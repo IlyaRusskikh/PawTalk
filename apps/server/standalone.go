@@ -219,6 +219,20 @@ func standaloneWithRelayOwner(args []string, relayOwner standaloneRelayOwner) er
 	if len(args) == 1 && args[0] == "relay-reset-worker" {
 		return runStandaloneRelayResetWorker()
 	}
+	if len(args) > 0 && args[0] == "relay-recovery-membership-check" {
+		if len(args) != 7 {
+			return errRelayRecoveredMembershipMismatch
+		}
+		revision, err := strconv.ParseInt(args[3], 10, 64)
+		if err != nil {
+			return errRelayRecoveredMembershipMismatch
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancel()
+		return verifyRecoveredRelayMembership(ctx, filepath.Join(stateDir(), membershipDatabaseFile),
+			"/run/pawtalk/recovery/membership.sqlite", relaypolicy.FriendCodeScope{RelayID: args[1], GenerationID: args[2]},
+			relayHostAuthorityHead{Revision: revision, Operation: args[4], Digest: args[5]}, args[6])
+	}
 	if len(args) > 0 && args[0] == "relay-genesis-plan" {
 		if len(args) != 4 {
 			return errRelayServerAuthorityMismatch

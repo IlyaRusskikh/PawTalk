@@ -928,6 +928,23 @@ print('{"operation":"complete","mac":"fixture"}', flush=True)
                 flags = [] if failure is None else ['--force']
                 self.assertEqual(remove.args[0], [*LOCAL_DOCKER, 'rm', *flags, identity])
 
+    def test_recovered_membership_helper_runs_pinned_image_with_readonly_inputs(self):
+        compose = runtime.Runtime(self.root / 'compose.server.yaml', self.control)
+        snapshot = str(self.root / 'membership.sqlite')
+        request = SimpleNamespace(binding=(self.project, '1' * 64, '2' * 64, '3' * 32), head=(4, '5' * 64, '6' * 64))
+        with (patch.object(runtime, 'run', side_effect=[LOCAL_CONTEXT, b'']) as run,
+              patch.object(compose, '_require_relay_reset_volume_offline') as offline):
+            compose.verify_recovered_relay_membership(self.state, snapshot, restore_operation='7' * 64,
+                                                     request=request, digest='8' * 64, deadline=time.monotonic()+5)
+        self.assertEqual(offline.call_count, 2)
+        args = run.call_args.args[0]
+        self.assertEqual(args[:4], [*LOCAL_DOCKER, 'run'])
+        self.assertIn('type=volume,source='+self.state['volume']+',target=/data,readonly,volume-nocopy', args)
+        self.assertIn('type=bind,source='+snapshot+',target=/run/pawtalk/recovery/membership.sqlite,readonly', args)
+        self.assertEqual(args[-11:], ['--entrypoint', '/pawtalk', self.state['image'], 'serve',
+                                     'relay-recovery-membership-check', '1' * 64, '2' * 64, '4',
+                                     '5' * 64, '6' * 64, '8' * 64])
+
     def test_stock_import_still_accepts_existing_owned_volume_without_restore_token(self):
         compose = runtime.Runtime(self.root / 'compose.server.yaml', self.control)
         owned = json.dumps([{'Labels': {'io.pawtalk.project': self.project}}]).encode()
