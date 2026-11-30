@@ -9,12 +9,16 @@ import incomingFile from '../electron/dm-incoming-file.cjs';
 import delivery from '../electron/dm-message-delivery.cjs';
 import outboxEnvelope from '../electron/dm-file-envelope.cjs';
 import fileManifest from '../electron/friends-file-manifest.cjs';
+import fileCrypto from '../electron/friends-file-crypto.cjs';
+import receivedStore from '../electron/friends-received-file-store.cjs';
 import state from '../electron/dm-transactional-state.cjs';
 
 const { createDMIncomingFileReceiver, readStoredDMIncomingFile } = incomingFile;
 const { acceptDiscoveredDMEnvelope, encodeDMReceipt, encodeDMText } = delivery;
 const { encodeDMFileEnvelope } = outboxEnvelope;
-const { buildFriendsFileManifest } = fileManifest;
+const { buildFriendsFileManifest, friendsFileAAD } = fileManifest;
+const { sealFriendsFile } = fileCrypto;
+const { persistReceivedFriendsFile, saveReceivedFriendsFile } = receivedStore;
 const { DMTransactionalState } = state;
 const id = digit => digit.repeat(64);
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -37,6 +41,9 @@ async function fixture(t, native) {
   let committed = new Map();
   let pending;
   let beforePersist;
+  let shouldDownload;
+  let resolvedReference;
+  let persistMedia;
   let decryptions = 0;
   let receipts = 0;
   let persists = 0;
@@ -75,12 +82,14 @@ async function fixture(t, native) {
     const attachment = createDMIncomingFileReceiver({ storage, address: target, originAuthorization: context.originAuthorization,
       recipientAuthorization: binding.recipientAuthorization, relayId: ref.relayId, generationId: ref.generationId,
       expiresAtMs: ref.expiresAtMs, routeRevision, requireCurrent: () => true, now: () => 100,
-      resolveReference: objectId => { assert.equal(objectId, ref.objectId); return ref; },
+      resolveReference: objectId => { assert.equal(objectId, ref.objectId); return resolvedReference ?? ref; },
+      ...(shouldDownload && { shouldDownload }),
       async persist(selected) {
         assert.equal(selected.requireCurrent(), true);
         assert.deepEqual(selected.manifest, file);
         await beforePersist?.();
         await store.transaction(tx => tx.putState('test-local-file', target.envelopeId, Buffer.of(1)));
+        await persistMedia?.(selected);
         persists++;
       },
     });
@@ -88,7 +97,11 @@ async function fixture(t, native) {
       finish: () => attachment.finish(digest(bytes)) };
   }
   return { operations, tx: work => store.transaction(work), counts: () => ({ decryptions, receipts, persists }),
-    setBeforePersist(fn) { beforePersist = fn; }, async reopen() { await store.close(); store = open(); } };
+    setBeforePersist(fn) { beforePersist = fn; },
+    setDownloadPolicy(fn) { shouldDownload = fn; },
+    setResolvedReference(ref) { resolvedReference = ref; },
+    setMediaPersistence(fn) { persistMedia = fn; },
+    async reopen() { await store.close(); store = open(); } };
 }
 
 async function pendingAndReopen(t, native) {
@@ -138,6 +151,142 @@ test('a pending attachment survives reopening and yields a receipt only after pe
 const nativePath = process.env.PAWTALK_TEST_DM_STORAGE_NATIVE;
 test('native SQLCipher reopens the attachment and exact receipt without re-decrypting', { skip: !nativePath }, t =>
   pendingAndReopen(t, createRequire(import.meta.url)(path.resolve(nativePath))));
+
+async function deferFileBytes(t, native) {
+  const f = await fixture(t, native);
+  let policyCalls = 0;
+  f.setDownloadPolicy(async (tx, expected) => {
+    policyCalls++;
+    assert.deepEqual(expected, { address, messageId: context.messageId,
+      manifestDigest: digest(Buffer.from(JSON.stringify(manifest))), expiresAtMs: reference.expiresAtMs });
+    assert.ok(await tx.getIncomingFile(address));
+    return false;
+  });
+  const first = f.operations();
+  assert.deepEqual(await first.accept(), { kind: 'attachment', duplicate: false });
+  const projectedAttachment = { name: context.originalName, bytes: context.plaintextBytes, mediaType: context.mediaType, kind: context.kind };
+  const historyItems = [{ messageId: context.messageId, sequence: 1, text: context.originalName, attachment: projectedAttachment }];
+  const readMetadata = () => f.tx(async tx => {
+    if (native) assert.deepEqual((await tx.readConversationTimeline({ ...query, nowMs: 100 })).items, historyItems);
+    const locator = await tx.readIncomingFileLocator(query);
+    assert.deepEqual(locator?.metadata, projectedAttachment);
+    const record = await tx.getIncomingFile(address);
+    assert.equal(JSON.parse(record).receipt, null);
+    assert.equal(await readStoredDMIncomingFile(tx, query), null);
+  });
+  const mismatch = { ...reference, generationId: id('7') };
+  f.setResolvedReference(mismatch);
+  await assert.rejects(first.finish(), { code: 'DM_FILE_ENVELOPE_INVALID' });
+  assert.equal(policyCalls, 0, 'a mismatched Relay reference must fail before the download policy is consulted');
+  assert.equal(await f.tx(tx => tx.readIncomingFileLocator(query)), null);
+  f.setResolvedReference(undefined);
+  assert.deepEqual(await first.finish(), { pending: true, duplicate: false });
+  await readMetadata();
+  await f.reopen();
+
+  const resumed = f.operations();
+  assert.deepEqual(await resumed.accept(), { kind: 'attachment', duplicate: true });
+  assert.deepEqual(await resumed.finish(), { pending: true, duplicate: true });
+  assert.equal(policyCalls, 2);
+  await readMetadata();
+  assert.deepEqual(f.counts(), { decryptions: 1, receipts: 0, persists: 0 });
+
+  f.setDownloadPolicy(() => true);
+  const approved = f.operations();
+  const intermittentlyUnavailable = new Error('deferred fixture bytes unavailable');
+  f.setBeforePersist(() => { throw intermittentlyUnavailable; });
+  await assert.rejects(approved.finish(), intermittentlyUnavailable);
+  await readMetadata();
+  assert.deepEqual(f.counts(), { decryptions: 1, receipts: 0, persists: 0 });
+  f.setBeforePersist(undefined);
+  assert.deepEqual(await approved.finish(), { receipt, duplicate: false });
+  await f.reopen();
+  assert.deepEqual(await f.tx(tx => readStoredDMIncomingFile(tx, query)), { address, manifest });
+  if (native) assert.deepEqual((await f.tx(tx => tx.readConversationTimeline({ ...query, nowMs: 100 }))).items, historyItems);
+  assert.deepEqual(f.counts(), { decryptions: 1, receipts: 1, persists: 1 });
+  f.setDownloadPolicy(() => assert.fail('the completed attachment has an exact durable receipt'));
+  assert.deepEqual(await f.operations().finish(), { receipt, duplicate: true });
+  assert.deepEqual(f.counts(), { decryptions: 1, receipts: 1, persists: 2 });
+}
+
+test('metadata can commit without bytes and exact replay preserves one logical attachment', t => deferFileBytes(t));
+test('native SQLCipher retains deferred metadata and permits later receipt only after storing bytes', { skip: !nativePath }, t =>
+  deferFileBytes(t, createRequire(import.meta.url)(path.resolve(nativePath))));
+
+test('deleting an announced attachment before download keeps later replays from restoring it', { skip: !nativePath }, async t => {
+  const f = await fixture(t, createRequire(import.meta.url)(path.resolve(nativePath)));
+  f.setDownloadPolicy(() => false);
+  const first = f.operations();
+  await first.accept();
+  assert.deepEqual(await first.finish(), { pending: true, duplicate: false });
+  assert.equal(await f.tx(tx => tx.removeIncomingHistory(query)), true);
+  await f.reopen();
+  f.setDownloadPolicy(() => true);
+  const repeated = f.operations();
+  await assert.rejects(repeated.finish(), { code: 'DM_INCOMING_FILE_INVALID' });
+  assert.deepEqual(f.counts(), { decryptions: 1, receipts: 0, persists: 0 });
+  assert.deepEqual((await f.tx(tx => tx.readIncomingHistory(query))).items, []);
+});
+
+test('native SQLCipher promotes a pending logical attachment to its first completed physical copy', { skip: !nativePath }, async t => {
+  const f = await fixture(t, createRequire(import.meta.url)(path.resolve(nativePath)));
+  const root = await fs.mkdtemp(path.join(tmpdir(), 'pawtalk-incoming-media-'));
+  const directory = path.join(root, 'media');
+  t.after(() => fs.rm(root, { recursive: true }));
+  await fs.mkdir(directory);
+  const bytes = Buffer.from('abc');
+  const source = path.join(root, 'source');
+  const stage = path.join(root, 'stage');
+  await fs.writeFile(source, bytes);
+  const input = await fs.open(source, 'r');
+  const output = await fs.open(stage, 'wx');
+  let sealedFile;
+  try {
+    sealedFile = await sealFriendsFile(input, output, { plaintextBytes: bytes.length, aad: friendsFileAAD(context) });
+  } finally {
+    await output.close();
+    await input.close();
+  }
+  const file = buildFriendsFileManifest(context, sealedFile);
+  const packetBytes = await fs.readFile(stage);
+  const downloads = [];
+  f.setMediaPersistence(selected => persistReceivedFriendsFile({ ...selected, directory,
+    async download({ consume }) {
+      downloads.push(selected.address.envelopeId);
+      await consume(packetBytes);
+    },
+  }));
+
+  f.setDownloadPolicy(() => false);
+  const first = f.operations(address, file);
+  await first.accept();
+  assert.deepEqual(await first.finish(), { pending: true, duplicate: false });
+  assert.deepEqual(downloads, []);
+  assert.deepEqual(await f.tx(tx => tx.readIncomingFileLocator(query)).then(locator => locator.address), address);
+  assert.equal(await f.tx(tx => readStoredDMIncomingFile(tx, query)), null);
+
+  f.setDownloadPolicy(() => true);
+  const alternate = { ...address, envelopeId: id('7') };
+  const completion = f.operations(alternate, file, Buffer.of(7), { ...reference, objectId: id('8') });
+  await completion.accept();
+  assert.deepEqual(await completion.finish(), { receipt, duplicate: false });
+  await f.reopen();
+  const readPhysical = () => f.tx(tx => readStoredDMIncomingFile(tx, query));
+  assert.deepEqual(await readPhysical(), { address: alternate, manifest: file });
+  assert.deepEqual(downloads, [alternate.envelopeId]);
+  const destination = path.join(root, 'offline-export');
+  await saveReceivedFriendsFile({ ...await readPhysical(), directory, destination, requireCurrent: () => true,
+    withCurrent: work => work() });
+  assert.deepEqual(await fs.readFile(destination), bytes);
+
+  const third = { ...address, envelopeId: id('9') };
+  const duplicate = f.operations(third, file, Buffer.of(9), { ...reference, objectId: id('0') });
+  await duplicate.accept();
+  assert.deepEqual(await duplicate.finish(), { receipt, duplicate: false });
+  assert.deepEqual(await readPhysical(), { address: alternate, manifest: file });
+  assert.deepEqual(downloads, [alternate.envelopeId], 'a later copy reused the completed encrypted file without redirecting the locator');
+  assert.equal((await f.tx(tx => tx.readConversationTimeline({ ...query, nowMs: 100 }))).items.length, 1);
+});
 
 test('the incoming attachment and text or reverse receipt cannot claim the same physical envelope', async t => {
   const f = await fixture(t);

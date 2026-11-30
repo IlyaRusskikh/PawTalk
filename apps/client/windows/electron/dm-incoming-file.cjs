@@ -46,16 +46,16 @@ async function readStoredDMIncomingFile(tx, { profileId, peerId, messageId }) {
     if (value?.version !== 1 || !id.test(value.packetDigest)) throw invalid();
     canonical = encodeRecord(value.packetDigest, value.envelope, value.receipt);
     if (!record.equals(canonical)) throw invalid();
-    receipt = readBytes(value.receipt, maxReceiptBytes);
+    if (value.receipt !== null) receipt = readBytes(value.receipt, maxReceiptBytes);
     envelope = readBytes(value.envelope, maxPacketBytes);
-    // This locator is created only in the completed file transaction, after
-    // independent Relay validation. Offline reading requires no live route.
+    // The locator is only created after independent Relay validation. An
+    // announced file still needs a committed local copy before offline access.
     const saved = JSON.parse(envelope.toString('utf8'));
     const { manifest } = decodeDMFileEnvelope(address, envelope, { originAuthorization: saved.manifest?.file?.originAuthorization,
       recipientAuthorization: saved.recipientAuthorization, reference: saved.reference });
     if (manifest.file.messageId !== messageId || manifestDigest(manifest) !== expected ||
         JSON.stringify(projectFileManifest(manifest)) !== JSON.stringify(metadata)) throw invalid();
-    return { address: copyDMAddress(address), manifest };
+    return receipt ? { address: copyDMAddress(address), manifest } : null;
   } finally {
     record.fill(0);
     envelope?.fill(0);
@@ -68,11 +68,12 @@ async function readStoredDMIncomingFile(tx, { profileId, peerId, messageId }) {
 // Session decrypt and candidate storage share a transaction. Transport and
 // file publication run after commit, outside the shared ratchet writer.
 function createDMIncomingFileReceiver({ storage, address: input, originAuthorization, recipientAuthorization,
-  relayId, generationId, expiresAtMs, routeRevision, requireCurrent, resolveReference, persist, now = Date.now, signal }) {
+  relayId, generationId, expiresAtMs, routeRevision, requireCurrent, resolveReference, persist, shouldDownload, now = Date.now, signal }) {
   const address = copyDMAddress(input);
   if (![originAuthorization, recipientAuthorization, relayId, generationId].every(value => typeof value === 'string' && id.test(value)) ||
       !Number.isSafeInteger(expiresAtMs) || expiresAtMs <= 0 || address.senderProfileId === address.recipientProfileId ||
       (routeRevision !== undefined && (!Number.isSafeInteger(routeRevision) || routeRevision <= 0)) ||
+      (shouldDownload !== undefined && typeof shouldDownload !== 'function') ||
       [requireCurrent, resolveReference, persist, now].some(fn => typeof fn !== 'function')) throw invalid();
   const scope = Object.freeze({ originAuthorization, recipientAuthorization, relayId, generationId, expiresAtMs, routeRevision });
   const addressJSON = JSON.stringify(address);
@@ -154,6 +155,27 @@ function createDMIncomingFileReceiver({ storage, address: input, originAuthoriza
         ensureCurrent();
         const { manifest } = decodeDMFileEnvelope(address, saved.envelope, { originAuthorization, recipientAuthorization, reference });
         const { messageId } = manifest.file;
+        const fileDigest = manifestDigest(manifest);
+        const history = { messageId, manifestDigest: fileDigest, metadata: projectFileManifest(manifest) };
+        if (shouldDownload && !saved.receipt) {
+          const pending = await storage.transaction(async tx => {
+            const current = await read(tx);
+            try {
+              if (!current.equals(original) || await tx.isIncomingFileDeleted(address, messageId)) throw invalid();
+              const requested = await shouldDownload(tx, { address: copyDMAddress(address), messageId,
+                manifestDigest: fileDigest, expiresAtMs });
+              ensureCurrent();
+              if (requested === true) return null;
+              if (requested !== false) throw invalid();
+              const created = await tx.publishIncomingFileHistory(address, { ...history, pending: true });
+              ensureCurrent();
+              return { pending: true, duplicate: !created };
+            } finally {
+              current.fill(0);
+            }
+          });
+          if (pending) return pending;
+        }
         // Media writers call this again under their directory lock before
         // publishing. A history deletion wins over a stale download retry.
         const confirmVisible = () => storage.transaction(async tx => {
@@ -168,8 +190,7 @@ function createDMIncomingFileReceiver({ storage, address: input, originAuthoriza
           try {
             parsed = parseRecord(current, packetDigest);
             ensureCurrent();
-            await tx.publishIncomingFileHistory(address, { messageId: manifest.file.messageId,
-              manifestDigest: manifestDigest(manifest), metadata: projectFileManifest(manifest) });
+            await tx.publishIncomingFileHistory(address, history);
             if (await tx.rememberFriendsMedia({ profileId: address.recipientProfileId, peerId: address.senderProfileId,
               messageId, direction: 'incoming', ...receivedFriendsMediaDescriptor(address, manifest) }) !== true) throw invalid();
             if (publication) await commitFriendsMediaPublication(tx, address.recipientProfileId, publication);

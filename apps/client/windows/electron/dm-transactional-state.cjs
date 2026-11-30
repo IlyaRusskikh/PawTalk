@@ -650,6 +650,7 @@ function openTransaction(connection, profileId) {
     if (attachment) {
       await queueMediaDeletion(history.media + messageId, attachment.bytes);
       await connection.remove('file-source.' + history.legacy + messageId);
+      await connection.remove('file-pending.' + history.legacy + messageId);
     }
     await connection.remove(history.legacy + messageId);
     await connection.remove(history.receivedAt + messageId);
@@ -780,26 +781,40 @@ function openTransaction(connection, profileId) {
       const key = inboxKeys(address).deleted + identifier(messageId);
       return run(async () => (await read(key, 32, 32)) !== null);
     },
-    publishIncomingFileHistory(address, { messageId, metadata, manifestDigest }) {
+    publishIncomingFileHistory(address, { messageId, metadata, manifestDigest, pending = false }) {
       if (profileId !== null && address.recipientProfileId !== profileId) throw new Error('Wrong DM inbox profile');
+      if (typeof pending !== 'boolean') throw new Error('Invalid DM file publication phase');
       const logical = logicalMessageKey(address, messageId);
       const physical = addressKey(address);
+      const locator = 'file-source.' + logical;
+      const awaiting = 'file-pending.' + logical;
+      const history = inboxKeys(address);
       const interactive = interactiveEnvelopeKey(address);
       const manifest = Buffer.from(identifier(manifestDigest), 'hex');
       const content = Buffer.from(JSON.stringify({ attachment: projectHistoryAttachment(metadata) }));
       return run(async () => {
         if (!(await read('file.' + logical, 32, 32))?.equals(manifest) || !await hasIncomingFile(physical) ||
             await hasInteractiveEnvelope(interactive) ||
-            await read(inboxKeys(address).deleted + messageId, 32, 32) !== null) throw new Error('Incoming DM file unavailable');
+            await read(history.deleted + messageId, 32, 32) !== null) throw new Error('Incoming DM file unavailable');
         const previous = await read(logical, maxTextBytes);
         if (previous !== null) {
-          if (!previous.equals(content) || await read('file-source.' + logical, 324, 324) === null) {
+          if (!previous.equals(content) || await read(locator, 324, 324) === null) {
             throw new Error('Conflicting incoming DM file history');
           }
-          return;
+          const marker = await read(awaiting, 1, 1);
+          if (marker !== null && !marker.equals(bookmarkMarker)) throw new Error('Invalid pending DM file marker');
+          // Preserve the first completed source, including legacy records
+          // without a media journal entry. Only an announced row can move.
+          if (!pending && marker !== null) {
+            await connection.put(locator, Buffer.from(physical, 'ascii'), false);
+            await connection.remove(awaiting);
+          }
+          return false;
         }
         await insertIncomingBody(address, messageId, content);
-        await connection.put('file-source.' + logical, Buffer.from(physical, 'ascii'), true);
+        await connection.put(locator, Buffer.from(physical, 'ascii'), true);
+        if (pending) await connection.put(awaiting, Buffer.from(bookmarkMarker), true);
+        return true;
       });
     },
     readIncomingFileLocator({ profileId: owner, peerId, messageId }) {

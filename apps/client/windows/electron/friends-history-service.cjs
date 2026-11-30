@@ -705,7 +705,8 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       lifecycle.worker = createRelayInboxWorker({ local: { profileId, deviceId }, mayRead,
         onTextCommitted(kind) {
           if (mayRead() && acceptedConsentProvider()?.recoverSiblingReceipts === true) lease.acceptedConsent?.wake();
-          if (kind === 'friends-interactive' && mayRead() && onTimelineChanged) void Promise.resolve().then(() => {
+          if ((kind === 'friends-interactive' || kind === 'friends-file-announced' || kind === 'friends-file-stored') &&
+              mayRead() && onTimelineChanged) void Promise.resolve().then(() => {
             if (mayRead()) return onTimelineChanged();
           }).catch(() => {});
           if (mayRead() && onBadgeChanged) void Promise.resolve().then(() => {
@@ -785,6 +786,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
             originAuthorization: file.originAuthorization,
             recipientAuthorization: file.recipientAuthorization,
             routeRevision: file.routeRevision,
+            ...(typeof file.shouldDownload === 'function' && { shouldDownload: file.shouldDownload.bind(file) }),
             mayReceive: () => requireCurrent() && file.mayReceive() === true,
           }) : undefined;
           const events = peer.interactive;

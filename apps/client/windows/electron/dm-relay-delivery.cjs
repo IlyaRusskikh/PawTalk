@@ -265,7 +265,7 @@ async function readRelayInboxPage(inbox, profileId, deviceId, cursor, resolvePee
       // The trusted peer owner opts in only with current authorization for
       // both devices and an already protected local media directory.
       if (peer.attachment && inbox.supportsAttachmentReferences) {
-        const { directory, originAuthorization, recipientAuthorization, routeRevision, mayReceive } = peer.attachment;
+        const { directory, originAuthorization, recipientAuthorization, routeRevision, mayReceive, shouldDownload } = peer.attachment;
         const { relayId, generationId } = readAuthenticatedDirectMailboxRoute(inbox, profileId, deviceId, 'receive');
         attachmentGuard = guardDeadline(reference.expiresAtMs, async () => {
           if (mayReceive() !== true) throw new Error('Friends file authorization expired');
@@ -276,7 +276,7 @@ async function readRelayInboxPage(inbox, profileId, deviceId, cursor, resolvePee
           start();
         })));
         attachment = createDMIncomingFileReceiver({ storage, address: target, originAuthorization, recipientAuthorization,
-          relayId, generationId, expiresAtMs: reference.expiresAtMs, routeRevision, signal,
+          relayId, generationId, expiresAtMs: reference.expiresAtMs, routeRevision, shouldDownload, signal,
           requireCurrent: () => { requireCurrent(); return mayReceive() === true; },
           resolveReference: objectId => inbox.fetchAttachmentReference({ ...referenceAddress, objectId }, attachmentGuard),
           persist: context => persistReceivedFriendsFile({ directory, ...context,
@@ -301,8 +301,16 @@ async function readRelayInboxPage(inbox, profileId, deviceId, cursor, resolvePee
         await publish(target, result.receipt);
       }
       if (result.kind === 'attachment') {
-        const { receipt, duplicate } = await attachment.finish(packetDigest);
-        if (!duplicate) onTextCommitted?.();
+        const { receipt, duplicate, pending } = await attachment.finish(packetDigest);
+        if (pending) {
+          if (!duplicate) onTextCommitted?.('friends-file-announced');
+          summary.deferred++;
+          continue;
+        }
+        if (!duplicate) {
+          if (peer.attachment.shouldDownload) onTextCommitted?.('friends-file-stored');
+          else onTextCommitted?.();
+        }
         const publish = receiptPublisher(receiptRoute, target, reference.expiresAtMs, attachmentGuard, receiptRouteRevision);
         await publish(target, receipt);
       }

@@ -75,6 +75,7 @@ type relayFirstContactLostReply struct {
 	attachmentBytes      int64
 	attachmentUploads    int
 	attachmentDownloads  int
+	attachmentPremature  int
 	invalidations        []relayNativeFirstContactAttempt
 	invalidateStatus     []int
 }
@@ -113,6 +114,12 @@ func (fixture *relayFirstContactLostReply) ServeHTTP(w http.ResponseWriter, r *h
 	if err != nil {
 		fixture.next.ServeHTTP(w, r)
 		return
+	}
+	if fixture.historyFiles && (request.op == "fetchAttachment" || request.op == "submit" || request.op == "acknowledge") &&
+		!fixture.markerExists("attachment-requested") {
+		fixture.mu.Lock()
+		fixture.attachmentPremature++
+		fixture.mu.Unlock()
 	}
 	switch request.op {
 	case "issueDirectConsent", "lookupDirectConsent":
@@ -435,6 +442,7 @@ func runRelayFirstContactElectronNativeHTTPS(t *testing.T, ctx context.Context, 
 	firstACKs := lost.firstInteractiveACKs
 	reservation, attachmentBytes := lost.reservation, lost.attachmentBytes
 	uploads, downloads := lost.attachmentUploads, lost.attachmentDownloads
+	prematureAttachment := lost.attachmentPremature
 	invalidations := append([]relayNativeFirstContactAttempt(nil), lost.invalidations...)
 	invalidateStatus := append([]int(nil), lost.invalidateStatus...)
 	confirmedDigest := lost.confirmedDigest
@@ -537,13 +545,16 @@ func runRelayFirstContactElectronNativeHTTPS(t *testing.T, ctx context.Context, 
 				message.routeRevision, receipt.routeRevision)
 		}
 		if lost.historyFiles {
+			if prematureAttachment != 0 || !lost.markerExists("attachment-requested") {
+				t.Fatalf("attachment transferred or acknowledged before explicit request: %d", prematureAttachment)
+			}
 			if result.AttachmentBytes <= 1024*1024 || attachmentBytes != result.AttachmentBytes+16 ||
 				reservation.RouteRevision != 1 || reservation.State != "reserved" || !validHexID(reservation.ObjectID, 64) ||
 				uploads < 2 || downloads == 0 || receipt.routeRevision != 1 {
 				t.Fatalf("attachment did not exercise the fenced large transfer and receipt: plaintext=%d ciphertext=%d revision=%d uploads=%d downloads=%d receipt revision=%d",
 					result.AttachmentBytes, attachmentBytes, reservation.RouteRevision, uploads, downloads, receipt.routeRevision)
 			}
-			t.Log("native Friends queued and transferred an attachment over 1 MiB, saved identical bytes, reopened both protected histories, and verified delivery")
+			t.Log("native Friends announced an attachment, deferred its download and receipt until the request, then saved identical bytes, reopened both protected histories, and verified delivery")
 		} else {
 			t.Log("native Friends conversation sent text, recipient history saved it, and sender history verified the device-delivered receipt")
 		}

@@ -228,6 +228,10 @@ function historyAttachments(sender, recipient, route, observations) {
   const metadata = { name: path.basename(source), bytes: bytes.length, mediaType: 'image/png', kind: 'image' };
   return {
     metadata,
+    async requestOriginal(messageId) {
+      writeFileSync(path.join(temporary, 'attachment-requested'), '1', { flag: 'wx' });
+      await recipient.storage.transaction(tx => tx.putState('fixture-requested-original', messageId, Buffer.of(1)));
+    },
     onFileRead() {
       const saved = readFileSync(destination);
       assert.equal(saved.equals(bytes), true, 'Save As must return the exact bytes selected in the original file');
@@ -262,6 +266,9 @@ function historyAttachments(sender, recipient, route, observations) {
     transport(party) {
       const peer = party === sender ? recipient : sender;
       return { fileTTL: 30_000, directory,
+        ...(party === recipient && { async shouldDownload(tx, { messageId }) {
+          return (await tx.getState('fixture-requested-original', messageId))?.equals(Buffer.of(1)) === true;
+        } }),
         supportsPeer({ localProfileId, localDeviceId, peerProfileId, peerDeviceId, route: actual, consentDigest }) {
           const snapshot = observations.get(party);
           return !!snapshot && snapshot.digest === consentDigest && localProfileId === party.local.profileId &&
@@ -295,6 +302,7 @@ async function sendAttachmentThroughHistory({ sender, recipient, senderHistory, 
   const query = { ...to, token: after.deliveryToken, messageIds: [messageId] };
   let delivered;
   let incoming;
+  let requested = false;
   try {
     while (delivered !== 'device-delivered' || !incoming) {
       const result = await senderHistory.deliveryStatuses(query);
@@ -305,12 +313,20 @@ async function sendAttachmentThroughHistory({ sender, recipient, senderHistory, 
       const page = await recipientHistory.conversation(from);
       assert.equal(page.status, 'ready');
       incoming = page.items.find(item => item.messageId === messageId);
+      if (incoming && !requested) {
+        assert.notEqual(delivered, 'device-delivered');
+        assert.deepEqual(incoming.attachment, attachment.metadata);
+        assert.deepEqual(await recipientHistory.previewAttachment({ ...from, messageId }, requireCurrent), { status: 'none' });
+        await attachment.requestOriginal(messageId);
+        requested = true;
+      }
       if (delivered !== 'device-delivered' || !incoming) await delay(100, undefined, { signal });
     }
   } catch (error) {
     throw new Error(`Native attachment did not settle (delivery=${delivered}, incoming=${!!incoming})`, { cause: error });
   }
   assert.equal(incoming.direction, undefined);
+  assert.equal(requested, true);
   assert.deepEqual(incoming.attachment, attachment.metadata);
   await attachment.checkPreviews({ senderHistory, recipientHistory, to, from, messageId });
   assert.deepEqual(await recipientHistory.saveAttachment({ ...from, messageId }, requireCurrent), { status: 'saved' });
