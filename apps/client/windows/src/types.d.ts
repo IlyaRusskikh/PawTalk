@@ -2,7 +2,10 @@ interface UpdateState { status: 'idle' | 'checking' | 'check-failed' | 'availabl
 // Chromium supports AudioContext.setSinkId; TypeScript's DOM declarations lag it.
 interface AudioContext { setSinkId(sinkId: string): Promise<void>; }
 interface HostStatus { running: boolean; serverId?: string; apiProtocolVersion?: 2 | 3; e2ee?: boolean; name?: string; port?: number; mapped?: boolean; internet?: boolean; localAddress?: string; invitations?: string[]; message?: string; }
-interface PublicFriendsIdentity { profileId: string; }
+interface PublicFriendsIdentity { profileId: string; recoveryRequired?: true; }
+type FriendsIdentityRecoveryRequest = ['show', string] | ['restore'];
+type FriendsIdentityRecoveryResult = { status: 'recovered'; profileId: string }
+  | { status: 'shown' | 'invalid-code' | 'cancelled' | 'locked' | 'unavailable' };
 interface FriendsLocalProfileDetails {
   nickname: string;
   avatar: string | null;
@@ -210,6 +213,7 @@ interface Window {
   desktop?: {
     membership?(action:string,input?:Record<string,unknown>):Promise<{value?:unknown;error?:{code:string;recoveryProfiles?:string[];retryAfter?:number}}>;
     getFriendsIdentity?(): Promise<PublicFriendsIdentity | null>;
+    friendsIdentityRecovery?(...request: FriendsIdentityRecoveryRequest): Promise<FriendsIdentityRecoveryResult>;
     copyFriendsProfileId?(profileId: string): Promise<void>;
     getFriendsProfileDetails?(profileId: string): Promise<FriendsProfileDetailsResult>;
     getFriendsPeerProfile?(peerId: string): Promise<FriendsPeerProfileResult>;

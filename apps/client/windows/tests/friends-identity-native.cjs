@@ -19,7 +19,7 @@ try {
   if (phase === 'initialize') {
     if (readdirSync(workspace).length) throw new Error('Use a fresh Friends identity fixture directory');
     writeFileSync(ownership, marker, { flag: 'wx' });
-  } else if (phase !== 'reopen' || readFileSync(ownership, 'utf8') !== marker) {
+  } else if (!['reopen', 'recover', 'reopen-recovered'].includes(phase) || readFileSync(ownership, 'utf8') !== marker) {
     throw new Error('Use the directory created by the Friends identity fixture');
   }
   app.setPath('userData', workspace);
@@ -34,12 +34,40 @@ const communityMarker = 'synthetic-unchanged-community-credential';
 
 async function test() {
   assert.equal(await safeStorage.isAsyncEncryptionAvailable(), true);
-  const credentials = new CredentialStore(path.join(workspace, 'credentials'), {
+  const encryption = {
     isEncryptionAvailable: () => safeStorage.isAsyncEncryptionAvailable(),
     encryptString: value => safeStorage.encryptStringAsync(value),
     decryptString: async value => (await safeStorage.decryptStringAsync(value)).result,
-  });
+  };
+  const credentials = new CredentialStore(path.join(workspace, 'credentials'), encryption);
   const identity = new FriendsIdentity(credentials);
+  if (phase === 'recover' || phase === 'reopen-recovered') {
+    const targetCredentials = new CredentialStore(path.join(workspace, 'recovered', 'credentials'), encryption);
+    const target = new FriendsIdentity(targetCredentials);
+    const expected = await identity.get();
+    const requireCurrent = () => true;
+    if (phase === 'recover') {
+      const code = await identity.exportRecoveryCode({ profileId: expected.profileId, requireCurrent });
+      assert.equal(typeof code, 'string');
+      assert.equal(await target.get(), null);
+      await targetCredentials.save(communitySlot, communityMarker);
+      assert.deepEqual(await target.previewRecovery({ code, requireCurrent }), expected);
+      assert.deepEqual(await target.recoverIdentity({ code, expectedProfileId: expected.profileId, requireCurrent }), expected);
+      const encrypted = await fs.readFile(targetCredentials.file(rootSlot));
+      assert.equal(encrypted.includes(Buffer.from(code.split('.')[1])), false);
+    }
+    assert.deepEqual(await target.get(), { ...expected, recoveryRequired: true });
+    assert.deepEqual(await target.create(), { ...expected, recoveryRequired: true });
+    assert.equal(await target.getMessagingIdentity(), null);
+    assert.equal(await target.readLocalDeviceIdentity(), null);
+    assert.deepEqual(await target.readLocalRosterSetup(expected.profileId), {
+      status: 'recovery-required', profileId: expected.profileId,
+    });
+    assert.equal(await targetCredentials.load(communitySlot, { required: true }), communityMarker);
+    assert.equal((await fs.readdir(targetCredentials.directory)).length, 2);
+    console.log('PASS native Friends identity ' + phase);
+    return;
+  }
   if (phase === 'initialize') {
     assert.equal(await identity.get(), null);
     await credentials.save(communitySlot, communityMarker);

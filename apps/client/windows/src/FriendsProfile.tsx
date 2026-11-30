@@ -16,7 +16,7 @@ import { Button } from './ui/Button';
 type ProfileState =
   | { status: 'loading' | 'missing' | 'creating' }
   | { status: 'load-error' | 'create-error'; storageUnavailable: boolean }
-  | { status: 'ready'; profileId: string; focusId: boolean };
+  | { status: 'ready' | 'recovered'; profileId: string; focusId: boolean };
 
 function storageUnavailable(error: unknown) {
   return error instanceof Error && error.message.includes('SECURE_STORAGE_UNAVAILABLE');
@@ -27,6 +27,7 @@ type FriendsProfileAccess = {
   details?: FriendsProfileDetailsAccess;
   deviceRoster?: FriendsDeviceRosterAccess;
   linkDevice?: FriendsDeviceLinkAccess;
+  recovery?: NonNullable<NonNullable<Window['desktop']>['friendsIdentityRecovery']>;
   firstDevice?: {
     preview(profileId: string): Promise<FriendsFirstDeviceSetupPreview>;
     apply(token: string): Promise<FriendsFirstDeviceSetupResult>;
@@ -58,7 +59,7 @@ type FriendsProfileAccess = {
 };
 
 export function getFriendsProfileAccess(): FriendsProfileAccess | null {
-  const { getFriendsIdentity, createFriendsIdentity, copyChatText, copyFriendsProfileId, copyFriendsContactCard, inspectFriendsContactCard,
+  const { getFriendsIdentity, createFriendsIdentity, friendsIdentityRecovery, copyChatText, copyFriendsProfileId, copyFriendsContactCard, inspectFriendsContactCard,
     getFriendsProfileDetails, setFriendsProfileDetails, getFriendsPeerProfile, shareFriendsProfile, getFriendsProfilePublication,
     friendsFirstDeviceSetupPreview, friendsFirstDeviceSetupApply, listFriendsOwnDevices, revokeFriendsOwnDevice,
     publishFriendsOwnRoster, linkFriendsDevice,
@@ -95,6 +96,7 @@ export function getFriendsProfileAccess(): FriendsProfileAccess | null {
         ? { list: listFriendsOwnDevices, revoke: revokeFriendsOwnDevice, publish: publishFriendsOwnRoster,
           onClear: onFriendsHistoryCleared } : undefined,
       linkDevice: linkFriendsDevice,
+      recovery: friendsIdentityRecovery,
       copy: copyFriendsProfileId ?? (!getFriendsSystemAccess && !onFriendsSystemAccessChanged ? copyChatText : undefined),
       copyContactCard: copyFriendsContactCard, inspectContactCard: inspectFriendsContactCard,
       showContactCard: showFriendsContactCard, copyShownContactCard: copyShownFriendsContactCard,
@@ -152,7 +154,7 @@ type CopyStatus = { status: 'idle' | 'copied' } | { status: 'copying' | 'error';
 
 export type FriendsPage = 'friends' | 'requests' | 'add-contact' | 'blocked' | 'profile' | 'relay-nodes';
 
-export function FriendsProfile({ load, create, copy, copyContactCard, inspectContactCard, showContactCard, copyShownContactCard, ownInvites, onPrivacyClear, relayChoices, relayNodes, firstContact, firstDevice,
+export function FriendsProfile({ load, create, recovery, copy, copyContactCard, inspectContactCard, showContactCard, copyShownContactCard, ownInvites, onPrivacyClear, relayChoices, relayNodes, firstContact, firstDevice,
   probeRelayNode, details, deviceRoster, linkDevice, history, directory, blocked, page, headingRef, onCreated, onOpenFriends, onOpenRelayNodes, onLeaveRelayNodes, railSearchHost }: FriendsProfileAccess & {
   page: FriendsPage;
   headingRef?: Ref<HTMLHeadingElement>;
@@ -172,6 +174,8 @@ export function FriendsProfile({ load, create, copy, copyContactCard, inspectCon
   const [notificationsOpen, setNotificationsOpen] = useState(false);
   const [conversationOperation, setConversationOperation] = useState<'idle' | 'in-conversation' | 'awaiting-navigation'>('idle');
   const createPending = useRef(false);
+  const recoveryPending = useRef(false);
+  const [recoveryError, setRecoveryError] = useState<string>();
   const copyPending = useRef(false);
   const profileInput = useRef<HTMLInputElement>(null);
   const inspectButton = useRef<HTMLButtonElement>(null);
@@ -270,7 +274,7 @@ export function FriendsProfile({ load, create, copy, copyContactCard, inspectCon
     void load().then(identity => {
       if (!active) return;
       setState(identity
-        ? { status: 'ready', profileId: identity.profileId, focusId: false }
+        ? { status: identity.recoveryRequired ? 'recovered' : 'ready', profileId: identity.profileId, focusId: false }
         : { status: 'missing' });
     }, error => {
       if (active) setState({ status: 'load-error', storageUnavailable: storageUnavailable(error) });
@@ -279,7 +283,7 @@ export function FriendsProfile({ load, create, copy, copyContactCard, inspectCon
   }, [load, attempt]);
 
   useLayoutEffect(() => {
-    if (state.status === 'ready' && state.focusId) {
+    if ((state.status === 'ready' || state.status === 'recovered') && state.focusId) {
       profileInput.current?.focus();
       profileInput.current?.select();
     }
@@ -290,14 +294,31 @@ export function FriendsProfile({ load, create, copy, copyContactCard, inspectCon
     createPending.current = true;
     setState({ status: 'creating' });
     try {
-      const { profileId } = await create();
+      const { profileId, recoveryRequired } = await create();
       const focusId = document.activeElement === button;
-      setState({ status: 'ready', profileId, focusId });
+      setState({ status: recoveryRequired ? 'recovered' : 'ready', profileId, focusId });
       if (focusId) onCreated();
     } catch (error) {
       setState({ status: 'create-error', storageUnavailable: storageUnavailable(error) });
     } finally {
       createPending.current = false;
+    }
+  }
+
+  async function useRecovery(...request: FriendsIdentityRecoveryRequest) {
+    if (!recovery || recoveryPending.current) return;
+    recoveryPending.current = true;
+    setRecoveryError(undefined);
+    try {
+      const result = await recovery(...request);
+      if (result.status === 'recovered') setState({ status: 'recovered', profileId: result.profileId, focusId: true });
+      else if (result.status === 'invalid-code') setRecoveryError('Скопируйте свой код восстановления Paw и повторите попытку.');
+      else if (result.status === 'unavailable') setRecoveryError(request[0] === 'show'
+        ? 'Код доступен на устройстве, где хранится корневой ключ профиля.' : 'Не удалось восстановить профиль Paw.');
+    } catch {
+      setRecoveryError('Защищённое хранилище недоступно.');
+    } finally {
+      recoveryPending.current = false;
     }
   }
 
@@ -347,6 +368,18 @@ export function FriendsProfile({ load, create, copy, copyContactCard, inspectCon
       {state.status === 'missing' && linkDevice && <Button type="button" aria-haspopup="dialog" onClick={event => openDeviceLink(event.currentTarget)}>
         {t('Подключить профиль Paw')}
       </Button>}
+      {state.status === 'missing' && recovery && <Button type="button" aria-haspopup="dialog" onClick={() => void useRecovery('restore')}>
+        {t('Восстановить Paw по коду из буфера обмена')}
+      </Button>}
+      {state.status === 'recovered' && <>
+        <label>{t('ID профиля')}<input ref={profileInput} value={state.profileId} readOnly onFocus={event => event.currentTarget.select()}/></label>
+        <p role="status">{t('Профиль Paw восстановлен. Для переписки потребуется авторизовать это устройство отдельно.')}</p>
+      </>}
+      {recovery && (state.status === 'recovered' || (state.status === 'ready' && page === 'profile')) &&
+        <Button type="button" aria-haspopup="dialog" onClick={() => void useRecovery('show', state.profileId)}>
+          {t('Показать код восстановления Paw')}
+        </Button>}
+      {recoveryError && <p className="text-error" role="alert">{t(recoveryError)}</p>}
       {state.status === 'ready' && page === 'profile' && <>
         <label>
           {t('ID профиля')}

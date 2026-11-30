@@ -37,6 +37,40 @@ function encodeRootCredential(encoded, genesis) {
   return JSON.stringify({ version: 2, privateKey: encoded, genesis });
 }
 
+function encodeRecoveredCredential(encoded) {
+  return JSON.stringify({ version: 4, privateKey: encoded });
+}
+
+function recoveryCode(key) {
+  const der = key.export({ format: 'der', type: 'pkcs8' });
+  try {
+    const { profileId } = rootPublicIdentity(key);
+    return `pawtalk-recovery-v1.${der.toString('base64url')}.${profileId.slice(0, 16)}`;
+  } finally {
+    der.fill(0);
+  }
+}
+
+function readRecoveryCode(input) {
+  if (typeof input !== 'string' || input.length > 128) return null;
+  const code = input.trim();
+  const fields = /^pawtalk-recovery-v1\.([A-Za-z0-9_-]{64})\.[a-f0-9]{16}$/.exec(code);
+  if (!fields) return null;
+  try {
+    const key = storedRootKey(fields[1]);
+    if (recoveryCode(key) !== code) return null;
+    return { privateKey: fields[1], identity: rootPublicIdentity(key) };
+  } catch {
+    return null;
+  }
+}
+
+function publicRootCredential({ linked, privateKey, recovered }) {
+  if (linked) return linked.identity;
+  const identity = rootPublicIdentity(privateKey);
+  return recovered ? Object.freeze({ ...identity, recoveryRequired: true }) : identity;
+}
+
 function readRootCredential(saved) {
   if (typeof saved !== 'string' || !saved.startsWith('{')) return { privateKey: storedRootKey(saved), legacy: true };
   const invalid = () => Object.assign(new Error('Invalid stored Friends root'), { code: 'FRIENDS_ROOT_INVALID' });
@@ -47,6 +81,10 @@ function readRootCredential(saved) {
     const linked = readLinkedFriendsRoot(saved, parsed);
     if (!linked) throw invalid();
     return { linked };
+  }
+  if (parsed?.version === 4) {
+    if (encodeRecoveredCredential(parsed.privateKey) !== saved) throw invalid();
+    return { privateKey: storedRootKey(parsed.privateKey), recovered: true, legacy: true };
   }
   if (parsed?.version !== 2 || encodeRootCredential(parsed.privateKey, parsed.genesis) !== saved ||
       (parsed.genesis !== null && (!parsed.genesis || parsed.genesis.record?.revision !== 1))) throw invalid();
@@ -76,9 +114,12 @@ class FriendsIdentity {
     if (this.#creating) return this.#creating;
     const saved = await this.#credentials.load(rootCredential, { required: true });
     if (saved === null) return null;
-    const { linked, privateKey } = readRootCredential(saved);
-    if (!linked) return rootPublicIdentity(privateKey);
-    return linked.identity;
+    return publicRootCredential(readRootCredential(saved));
+  }
+
+  async getMessagingIdentity() {
+    const identity = await this.get();
+    return identity?.recoveryRequired ? null : identity;
   }
 
   // Device keys already stored for a linked profile must match its original
@@ -87,7 +128,8 @@ class FriendsIdentity {
     if (this.#creating) await this.#creating;
     const saved = await this.#credentials.load(rootCredential, { required: true });
     if (saved === null) return null;
-    const { linked, privateKey } = readRootCredential(saved);
+    const { linked, privateKey, recovered } = readRootCredential(saved);
+    if (recovered) return null;
     return linked ? Object.freeze({ profileId: linked.identity.profileId, ...linked.device }) : rootPublicIdentity(privateKey);
   }
 
@@ -96,12 +138,38 @@ class FriendsIdentity {
   cancelPreparedDeviceLink(input) { return this.#link.cancel(input); }
   adoptDeviceLink(input) { return this.#link.adopt(input); }
 
+  async exportRecoveryCode({ profileId, requireCurrent }) {
+    if (typeof requireCurrent !== 'function' || !requireCurrent()) return null;
+    const root = await this.#loadBoundRoot(profileId);
+    if (!requireCurrent() || !root.privateKey) return null;
+    return recoveryCode(root.privateKey);
+  }
+
+  async previewRecovery({ code, requireCurrent }) {
+    if (typeof requireCurrent !== 'function' || !requireCurrent()) return null;
+    if (await this.#credentials.load(rootCredential, { required: true }) !== null || await this.#link.hasAttempt()) return null;
+    return requireCurrent() ? readRecoveryCode(code)?.identity ?? null : null;
+  }
+
+  async recoverIdentity({ code, expectedProfileId, requireCurrent }) {
+    if (typeof requireCurrent !== 'function' || !requireCurrent()) return null;
+    const recovered = readRecoveryCode(code);
+    if (!recovered || recovered.identity.profileId !== expectedProfileId) return null;
+    return this.#link.run(async () => {
+      if (await this.#credentials.load(rootCredential, { required: true }) !== null || await this.#link.hasAttempt() ||
+          !requireCurrent()) return null;
+      await this.#credentials.save(rootCredential, encodeRecoveredCredential(recovered.privateKey), { requireCurrent });
+      return requireCurrent() ? recovered.identity : null;
+    });
+  }
+
   // Main-only classification for the explicit first-device setup. This must
   // never attempt to initialize a key or repair a missing checkpoint.
   async readLocalRosterSetup(expectedProfileId) {
     const root = await this.#loadBoundRoot(expectedProfileId);
     if (root.status) return { status: root.status };
     if (root.linked) return { status: 'linked', profileId: root.profileId, profileKey: root.profileKey };
+    if (root.recovered) return { status: 'recovery-required', profileId: root.profileId };
     const { profileId, profileKey, legacy, genesis } = root;
     if (legacy) return { status: 'existing-profile', profileId, profileKey };
     return genesis ? { status: 'genesis', profileId, profileKey, genesis } : { status: 'fresh', profileId, profileKey };
@@ -134,7 +202,7 @@ class FriendsIdentity {
     const root = await this.#loadBoundRoot(expectedProfileId);
     if (!live()) return { status: 'locked' };
     if (root.status) return root;
-    if (root.linked) return { status: 'root-authority-required' };
+    if (root.linked || root.recovered) return { status: 'root-authority-required' };
     if (root.legacy) return { status: 'existing-profile' };
     const at = clock();
     if (!Number.isSafeInteger(at) || at <= 0) return { status: 'invalid-roster-window' };
@@ -193,7 +261,7 @@ class FriendsIdentity {
     if (routes === null) return { status: 'invalid-card-routes' };
     const root = await this.#loadBoundRoot(expectedProfileId);
     if (root.status) return root;
-    if (root.linked) return { status: 'root-authority-required' };
+    if (root.linked || root.recovered) return { status: 'root-authority-required' };
     const { privateKey, profileId, profileKey } = root;
     const result = preparePrivateContactCard({
       profileId, profileRoot: profileKey, purpose, routes, expiresAtMs, maxLifetimeMs, clock, readRouteDisclosure,
@@ -206,7 +274,7 @@ class FriendsIdentity {
   async issuePrivateFriendRequest({ expectedProfileId, recipientProfileId, requestId, issuedAtMs, expiresAtMs }) {
     const root = await this.#loadBoundRoot(expectedProfileId);
     if (root.status) return root;
-    if (root.linked) return { status: 'root-authority-required' };
+    if (root.linked || root.recovered) return { status: 'root-authority-required' };
     const prepared = preparePrivateFriendRequest({
       requestId, senderProfileId: root.profileId, senderRoot: root.profileKey, recipientProfileId, issuedAtMs, expiresAtMs,
     });
@@ -218,7 +286,7 @@ class FriendsIdentity {
   async issuePrivateFriendResolution({ expectedProfileId, request, kind, issuedAtMs }) {
     const root = await this.#loadBoundRoot(expectedProfileId);
     if (root.status) return root;
-    if (root.linked) return { status: 'root-authority-required' };
+    if (root.linked || root.recovered) return { status: 'root-authority-required' };
     const prepared = preparePrivateFriendResolution({
       request, kind, actorProfileId: root.profileId, actorRoot: root.profileKey, issuedAtMs,
     });
@@ -241,8 +309,7 @@ class FriendsIdentity {
   async #loadOrCreate() {
     const saved = await this.#credentials.load(rootCredential, { required: true });
     if (saved !== null) {
-      const { linked, privateKey } = readRootCredential(saved);
-      return linked?.identity ?? rootPublicIdentity(privateKey);
+      return publicRootCredential(readRootCredential(saved));
     }
     if (await this.#link.hasAttempt()) {
       throw Object.assign(new Error('Friends device link is pending'), { code: 'FRIENDS_LINK_PENDING' });

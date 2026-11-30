@@ -4229,8 +4229,50 @@ async function runPeerProfileActions() {
   check(clears.size === 0, 'Peer profile leaked its privacy subscription');
 }
 
+async function runIdentityRecovery() {
+  const host = document.createElement('div');
+  document.body.append(host);
+  const renderer = createRoot(host);
+  const previousDesktop = window.desktop;
+  const calls = [];
+  let known = null;
+  window.desktop = {
+    async getFriendsIdentity() { return known; },
+    async createFriendsIdentity() { throw new Error('Recovery must not create a new profile'); },
+    friendsIdentityRecovery: (...args) => deferred(calls, args),
+    async listFriendsOwnDevices() { throw new Error('Recovered profile exposed the device roster'); },
+    onFriendsHistoryCleared() { return () => {}; },
+  };
+  function render(key) {
+    renderer.render(createElement(FriendsProfile, {
+      ...getFriendsProfileAccess(), key, page:'profile', onCreated() { throw new Error('Unexpected new profile'); },
+    }));
+  }
+  try {
+    render('initial');
+    await click('Восстановить Paw по коду из буфера обмена');
+    (await request(calls, 0, ['restore'])).resolve({ status:'invalid-code' });
+    await until(() => shown('Скопируйте свой код восстановления Paw и повторите попытку.'), 'A malformed code had no status');
+    await click('Восстановить Paw по коду из буфера обмена');
+    (await request(calls, 1, ['restore'])).resolve({ status:'recovered', profileId });
+    const message = 'Профиль Paw восстановлен. Для переписки потребуется авторизовать это устройство отдельно.';
+    await until(() => shown(message) && host.querySelector('input[readonly]')?.value === profileId, 'The recovered profile was not shown');
+    check(!button('Мои устройства Paw') && !button('Создать личный профиль'), 'Recovery exposed ordinary profile actions');
+    known = { profileId, recoveryRequired:true };
+    render('restart');
+    await until(() => shown(message), 'A restarted renderer lost the recovery requirement');
+    await click('Показать код восстановления Paw');
+    (await request(calls, 2, ['show', profileId])).resolve({ status:'shown' });
+    check(!host.querySelector('textarea'), 'A secret recovery code field appeared in the renderer');
+  } finally {
+    flushSync(() => renderer.unmount());
+    host.remove();
+    window.desktop = previousDesktop;
+  }
+}
+
 const result = document.getElementById('test-result');
-run().then(runInteractiveCardActions).then(runInteractiveCreationForms).then(runFirstContactActions).then(runOwnInvitationActions).then(runPeerProfileActions).then(() => {
+run().then(runInteractiveCardActions).then(runInteractiveCreationForms).then(runFirstContactActions).then(runOwnInvitationActions).then(runPeerProfileActions).then(runIdentityRecovery).then(() => {
   result.textContent = 'FRIENDS_RENDERER_PASS';
 }, error => {
   result.textContent = 'FRIENDS_RENDERER_FAIL: ' + error.message;

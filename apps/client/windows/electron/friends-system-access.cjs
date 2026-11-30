@@ -127,7 +127,8 @@ function registerFriendsSystemAccessIPC({ ipcMain, authorized, access, identity,
       }
       authorized(event);
       confirm();
-      return profile === null ? null : { profileId: profile.profileId };
+      return profile === null ? null : { profileId: profile.profileId,
+        ...(profile.recoveryRequired === true && { recoveryRequired: true }) };
     });
   }
 

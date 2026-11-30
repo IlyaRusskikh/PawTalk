@@ -82,7 +82,7 @@ function registerFriendsProfileDetailsIPC({ ipcMain, authorized, captureDocument
           if (!current()) return locked;
           const local = await identity.get();
           if (!current()) return locked;
-          if (local?.profileId !== profileId) return unavailable;
+          if (local?.profileId !== profileId || local.recoveryRequired) return unavailable;
           const key = 'pawtalk:friends:profile-details:v1:' + profileId;
           const stored = await loadFriendsProfileDetails(credentials, profileId);
           if (!current()) return locked;

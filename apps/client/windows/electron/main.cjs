@@ -28,6 +28,7 @@ const { createFriendsFirstDeviceSetup } = require('./friends-first-device-setup.
 const { registerFriendsFirstDeviceSetupIPC } = require('./friends-first-device-setup-ipc.cjs');
 const { registerFriendsDeviceRosterIPC } = require('./friends-device-roster-ipc.cjs');
 const { registerFriendsDeviceLinkIPC } = require('./friends-device-link-ipc.cjs');
+const { registerFriendsRecoveryIPC } = require('./friends-recovery-ipc.cjs');
 const { createFriendsFirstContactDispatch } = require('./friends-first-contact-dispatch.cjs');
 const { registerFriendsFirstContactIPC } = require('./friends-first-contact-ipc.cjs');
 const { createNativeFriendsTargetLookup } = require('./friends-native-target-lookup.cjs');
@@ -221,7 +222,7 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
     onActivityChanged: publishFriendsActivity,
   });
   const history = createFriendsHistoryService({
-    readIdentity: () => identity.get(),
+    readIdentity: () => identity.getMessagingIdentity(),
     openStore: profileId => openStore(profileId, false),
     initializeStore: profileId => openStore(profileId, true),
     mayRead,
@@ -341,6 +342,31 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
       void history.resumeOutbox();
       publishFriendsActivity();
     },
+  });
+  registerFriendsRecoveryIPC({ ipcMain, authorized, captureDocument: captureCurrentDocument,
+    captureForeground, identity, readRecoveryClipboard: () => clipboard.readText(),
+    async showRecoveryCode({ code, profileId, requireDocument }) {
+      const title = t('Код восстановления Paw');
+      const result = await dialog.showMessageBox(win, { type: 'info', title, message: title,
+        detail: [t('Храните этот код отдельно. Он даёт право восстановить профиль Paw.'), '', code, '',
+          t('ID профиля'), profileId, '', t('При копировании код может остаться в истории буфера обмена.')].join('\n'),
+        buttons: [t('Закрыть'), t('Скопировать код восстановления')], cancelId: 0, defaultId: 0, noLink: true });
+      if (result.response !== 1) return;
+      await new Promise(resolve => setImmediate(resolve));
+      requireDocument();
+      captureForeground();
+      clipboard.writeText(code);
+    },
+    async confirmRecovery(profileId) {
+      const title = t('Восстановить профиль Paw');
+      const result = await dialog.showMessageBox(win, { type: 'question', title, message: title,
+        detail: [t('ID профиля'), profileId, '',
+          t('Код восстановит профиль. Для переписки потребуется авторизовать это устройство отдельно.')].join('\n'),
+        buttons: [t('Отмена'), t('Восстановить профиль')], cancelId: 0, defaultId: 0, noLink: true });
+      await new Promise(resolve => setImmediate(resolve));
+      return result.response === 1;
+    },
+    onRecovered() { publishFriendsActivity(); },
   });
   registerFriendsBadgeIPC({ ipcMain, authorized, badges });
   let relayPromptForeground;

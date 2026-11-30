@@ -4,6 +4,7 @@ import { createRequire } from 'node:module';
 import test from 'node:test';
 
 const { FriendsIdentity } = createRequire(import.meta.url)('../electron/friends-identity.cjs');
+const { registerFriendsRecoveryIPC } = createRequire(import.meta.url)('../electron/friends-recovery-ipc.cjs');
 const slot = 'pawtalk:friends:root:v1';
 const pendingLink = 'pawtalk:friends:link-device:v1';
 const community = 'pawtalk:identity:v2';
@@ -55,6 +56,95 @@ test('concurrent onboarding shares one durable root', async () => {
   assert.deepEqual(first, second);
   assert.deepEqual(first, read);
   assert.deepEqual(credentials.writes, [slot]);
+});
+
+test('a recovery code restores only the exact public profile and fences older device authority', async () => {
+  const source = new FriendsIdentity(credentialFixture());
+  const profile = await source.create();
+  const requireCurrent = () => true;
+  const code = await source.exportRecoveryCode({ ...profile, requireCurrent });
+  assert.match(code, /^pawtalk-recovery-v1\.[A-Za-z0-9_-]{64}\.[a-f0-9]{16}$/);
+  const credentials = credentialFixture(new Map([[community, 'preserved Community credential']]));
+  const target = new FriendsIdentity(credentials);
+  const before = [...credentials.records];
+  assert.equal(await target.previewRecovery({ code: code + '0', requireCurrent }), null);
+  assert.equal(await target.previewRecovery({ code, requireCurrent: () => false }), null);
+  assert.deepEqual(await target.previewRecovery({ code: '\n' + code + ' ', requireCurrent }), profile);
+  assert.deepEqual([...credentials.records], before);
+  assert.equal(await target.recoverIdentity({ code, expectedProfileId: 'a'.repeat(64), requireCurrent }), null);
+  assert.deepEqual(await target.recoverIdentity({ code, expectedProfileId: profile.profileId, requireCurrent }), profile);
+  const reopened = new FriendsIdentity(credentials);
+  assert.deepEqual(await reopened.get(), { ...profile, recoveryRequired: true });
+  assert.equal(await reopened.getMessagingIdentity(), null);
+  assert.equal(await reopened.readLocalDeviceIdentity(), null);
+  assert.deepEqual(await reopened.readLocalRosterSetup(profile.profileId), {
+    status: 'recovery-required', profileId: profile.profileId,
+  });
+  assert.deepEqual(await reopened.issuePrivateContactCard({ expectedProfileId: profile.profileId, selectedRoutes: [] }),
+    { status: 'root-authority-required' });
+  assert.equal(await reopened.recoverIdentity({ code, expectedProfileId: profile.profileId, requireCurrent }), null);
+  assert.deepEqual(credentials.writes, [slot]);
+  assert.equal(credentials.records.get(community), 'preserved Community credential');
+  assert.equal(await reopened.exportRecoveryCode({ ...profile, requireCurrent }), code);
+});
+
+test('an existing root or staged device-link blocks recovery from publishing another root', async () => {
+  const source = new FriendsIdentity(credentialFixture());
+  const profile = await source.create();
+  const requireCurrent = () => true;
+  const code = await source.exportRecoveryCode({ ...profile, requireCurrent });
+  const credentials = credentialFixture(new Map([[pendingLink, 'pending device linking']]));
+  const target = new FriendsIdentity(credentials);
+  assert.equal(await target.previewRecovery({ code, requireCurrent }), null);
+  assert.equal(await target.recoverIdentity({ code, expectedProfileId: profile.profileId, requireCurrent }), null);
+  assert.deepEqual(credentials.writes, []);
+  credentials.records.delete(pendingLink);
+  const existing = await target.create();
+  assert.notEqual(existing.profileId, profile.profileId);
+  assert.equal(await target.recoverIdentity({ code, expectedProfileId: profile.profileId, requireCurrent }), null);
+  assert.deepEqual(await target.get(), existing);
+});
+
+test('recovery IPC keeps the code in trusted native consumers and rejects a replaced document', async () => {
+  const source = new FriendsIdentity(credentialFixture());
+  const { profileId } = await source.create();
+  let displayed;
+  function bridge(identity, confirmRecovery) {
+    const event = {};
+    let call;
+    let document = 0;
+    let focal = 0;
+    const capture = read => {
+      const saved = read();
+      return () => assert.equal(read(), saved);
+    };
+    registerFriendsRecoveryIPC({ ipcMain: { handle(name, callback) {
+      assert.equal(name, 'friends-identity-recovery');
+      call = callback;
+    } }, authorized: sender => assert.equal(sender, event), captureDocument: () => capture(() => document),
+    captureForeground: () => capture(() => focal), identity, readRecoveryClipboard: () => displayed,
+    showRecoveryCode({ code, profileId: expected }) {
+      assert.equal(expected, profileId);
+      displayed = code;
+      focal++;
+    },
+    confirmRecovery(expected) {
+      assert.equal(expected, profileId);
+      focal++;
+      return confirmRecovery(() => document++);
+    } });
+    return (...args) => call(event, ...args);
+  }
+  const show = bridge(source);
+  assert.deepEqual(await show('show', profileId), { status: 'shown' });
+  assert.equal(typeof displayed, 'string');
+  const target = new FriendsIdentity(credentialFixture());
+  const restore = bridge(target, replace => { replace(); return true; });
+  assert.deepEqual(await restore('restore', displayed), { status: 'unavailable' });
+  assert.deepEqual(await restore('restore'), { status: 'locked' });
+  assert.equal(await target.get(), null);
+  assert.deepEqual(await bridge(target, () => false)('restore'), { status: 'cancelled' });
+  assert.deepEqual(await bridge(target, () => true)('restore'), { status: 'recovered', profileId });
 });
 
 test('missing protected storage never creates or replaces a root', async () => {

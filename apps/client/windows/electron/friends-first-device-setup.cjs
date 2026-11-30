@@ -52,6 +52,7 @@ function createFriendsFirstDeviceSetup({ identity, devices, rosters, readPolicy,
     const root = await identity.readLocalRosterSetup(profileId);
     if (!scope.live()) return { status: 'locked' };
     if (root.profileId !== profileId) return { status: 'unavailable' };
+    if (root.status === 'recovery-required') return { status: 'recovery-required' };
     const rosterScope = { localProfileId: profileId, pinnedRoot: root.profileKey };
     const checkpoint = await rosters.readCheckpoint(rosterScope);
     if (!scope.live()) return { status: 'locked' };
