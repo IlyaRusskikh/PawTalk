@@ -179,13 +179,19 @@ test('native target resolution retains exact sibling consent and rejects stale r
   assert.equal((await inspect()).status, 'unavailable');
 });
 
-test('native route refresh resumes a saved half after restart and installs only the positive successor', async t => {
+test('native route refresh resumes the protected proposal after restart', async t => {
+  await t.test('unchanged successor heads', subtest => exerciseRefreshRestart(subtest, false));
+  await t.test('another roster update after lost completion', subtest => exerciseRefreshRestart(subtest, true));
+});
+
+async function exerciseRefreshRestart(t, anotherChange) {
   const localProfileId = id('a');
   const localDeviceId = id('b');
   const peerProfileId = id('c');
   const peerDeviceId = id('d');
   const original = id('1');
   const successor = id('f');
+  const newest = id('7');
   const now = 10_000;
   const route = { relayId: id('6'), generationId: id('7'), origin: 'https://relay.pawtalk.net', tlsFingerprint: id('8') };
   const job = { peerProfileId, localDeviceId, peerDeviceId, requestId: id('2'), requestDigest: id('3'),
@@ -194,6 +200,7 @@ test('native route refresh resumes a saved half after restart and installs only 
   const binding = acceptedConsentBinding(localProfileId, job);
   const oldAuthority = { grantId: 'test-grant', grantRevision: 1, localRosterHead: id('1'), peerRosterHead: id('9') };
   const authority = { ...oldAuthority, peerRosterHead: id('0') };
+  const latestAuthority = { ...authority, peerRosterHead: id('a') };
   const memory = new Map();
   const storage = { transaction: async (work, beforeCommit) => {
     const tx = {
@@ -231,24 +238,31 @@ test('native route refresh resumes a saved half after restart and installs only 
   let wrongOfferHeads = false;
   let discovered = 0;
   let issues = 0;
+  let historyLookups = 0;
+  let advancedAgain = false;
+  let openedAfterRestart = false;
+  let expectNewest = false;
   const mailbox = {
     supportsDirectConsentRefresh: true,
     async issueDirectConsentRefresh(input, { withSend }) {
-      assert.deepEqual(input, { digest: original });
+      assert.deepEqual(input, { digest: expectNewest ? successor : original });
       await withSend(() => { issues++; });
-      return { digest: successor, peerProfileId, peerDeviceId, challengeExpiresAtMs: 13_000, routeExpiresAtMs: 19_000,
-        localRosterHead: authority.localRosterHead, peerRosterHead: wrongOfferHeads ? oldAuthority.peerRosterHead : authority.peerRosterHead };
+      const candidate = expectNewest ? latestAuthority : authority;
+      return { digest: expectNewest ? newest : successor, peerProfileId, peerDeviceId,
+        challengeExpiresAtMs: 13_000, routeExpiresAtMs: expectNewest ? 18_000 : 19_000,
+        localRosterHead: candidate.localRosterHead, peerRosterHead: wrongOfferHeads ? oldAuthority.peerRosterHead : candidate.peerRosterHead };
     },
     async confirmDirectConsentRefresh(input, { withSend }) {
-      assert.deepEqual(input, { digest: successor, anchorDigest: original });
+      assert.deepEqual(input, expectNewest ? { digest: newest, anchorDigest: successor } : { digest: successor, anchorDigest: original });
       await withSend(() => { confirms++; });
-      return { committed: false };
+      return { committed: expectNewest };
     },
     async lookupDirectConsent(input, { withSend }) {
-      assert.deepEqual(input, { digest: successor });
+      assert.deepEqual(input, { digest: expectNewest ? newest : successor });
       let handedOff = false;
       await withSend(() => { handedOff = true; });
       assert.equal(handedOff, true);
+      if (expectNewest && confirms > 1) return { active: true, sendRevision: 3, receiveRevision: 4, expiresAtMs: 18_000 };
       return bilateral ? { active: true, sendRevision: 2, receiveRevision: 3, expiresAtMs: 19_000 } : { active: false };
     },
   };
@@ -256,14 +270,23 @@ test('native route refresh resumes a saved half after restart and installs only 
     authorize: async () => null,
     refreshRevision: () => refreshRevision,
     async authorizeRosterDiscovery(input) {
-      assert.deepEqual(input.previousAuthority, oldAuthority);
+      assert.deepEqual(input.previousAuthority, expectNewest ? authority : oldAuthority);
       return {
         binding, requireCurrent: () => true, verifyPair: () => friendship, withCurrent: work => work(),
-        mailbox: { supportsDirectConsentRefreshRoster: true, async getDirectConsentRefreshRoster(request, { withSend }) {
+        mailbox: { supportsDirectConsentRefreshRoster: !openedAfterRestart, supportsDirectConsentRefreshCompletion: true,
+          async getDirectConsentRefreshRoster(request, { withSend }) {
           assert.deepEqual(request, { digest: original, knownHead: oldAuthority.peerRosterHead, knownRevision: 2 });
           await withSend(() => { discovered++; });
-          return { roster: { current: true }, chain: [{ prior: true }] };
-        } },
+            return { roster: { current: true }, chain: [{ prior: true }] };
+          },
+          async getDirectConsentRefreshCompletion(request, { withSend }) {
+            assert.deepEqual(request, { digest: successor, anchorDigest: original });
+            await withSend(() => { historyLookups++; });
+            if (!advancedAgain) throw Object.assign(new Error('B remains active'), { code: 'DM_RELAY_MAILBOX_DENIED' });
+            return { sendRevision: 2, receiveRevision: 3, routeExpiresAtMs: 19_000,
+              localRosterHead: authority.localRosterHead, peerRosterHead: authority.peerRosterHead };
+          },
+        },
         rosterDiscovery: { knownRevision: 2, knownHead: oldAuthority.peerRosterHead,
           observe(roster, chain) {
             assert.deepEqual(roster, { current: true });
@@ -274,14 +297,14 @@ test('native route refresh resumes a saved half after restart and installs only 
     },
     async authorizeRefresh(input) {
       if (input.context.peerDeviceId !== peerDeviceId) return null;
-      assert.deepEqual(input.previousAuthority, oldAuthority);
-      assert.equal(input.context.expiresAtMs, 20_000);
-      return { mailbox, authority, binding, requireCurrent: () => true, withCurrent: work => work(), verifyPair: () => friendship };
+      assert.deepEqual(input.previousAuthority, expectNewest ? authority : oldAuthority);
+      assert.equal(input.context.expiresAtMs, expectNewest ? 19_000 : 20_000);
+      return { mailbox, authority: expectNewest ? latestAuthority : authority, binding, requireCurrent: () => true, withCurrent: work => work(), verifyPair: () => friendship };
     },
   };
   const open = () => createNativeFriendsDirectMessaging({
     api: { PublicKey: { deserialize() {} }, CiphertextMessageType: { Whisper: 2 } },
-    devices: { get() {} }, consent: { ...consent, authorizeRosterDiscovery: undefined }, textTTL: 10_000, clock: () => now,
+    devices: { get() {} }, consent: { ...consent, authorizeRosterDiscovery: openedAfterRestart ? consent.authorizeRosterDiscovery : undefined }, textTTL: 10_000, clock: () => now,
   });
   const lease = new AbortController();
   const resumedLease = new AbortController();
@@ -316,14 +339,35 @@ test('native route refresh resumes a saved half after restart and installs only 
     localProfileId, digest: successor, nowMs: now,
   })), null);
   lease.abort();
+  openedAfterRestart = true;
 
+  if (anotherChange) {
+    advancedAgain = true;
+    const reopened = open();
+    const restored = await run(reopened, resumedLease.signal);
+    assert.equal(historyLookups, 1);
+    assert.equal(restored.retry, true);
+    assert.deepEqual(restored.activeSnapshots, [], 'historical completion granted data access');
+    assert.equal(issues, 2, 'the obsolete anchor must not issue again');
+    assert.equal(await storage.transaction(tx => revocations.readFriendsDirectRouteFromTransaction(tx, {
+      localProfileId, digest: successor, nowMs: now,
+    })), null);
+    expectNewest = true;
+    const completed = await run(reopened, resumedLease.signal);
+    assert.deepEqual(completed.activeSnapshots.map(({ digest, sendRevision, receiveRevision }) =>
+      ({ digest, sendRevision, receiveRevision })), [{ digest: newest, sendRevision: 3, receiveRevision: 4 }]);
+    assert.equal(issues, 3);
+    assert.equal(confirms, 2);
+    return;
+  }
   bilateral = true;
   const resumed = await run(open(), resumedLease.signal);
   assert.deepEqual(resumed.activeSnapshots.map(({ digest, sendRevision, receiveRevision }) =>
     ({ digest, sendRevision, receiveRevision })), [{ digest: successor, sendRevision: 2, receiveRevision: 3 }]);
   assert.equal(issues, 3);
+  assert.equal(historyLookups, 1);
   assert.equal(confirms, 1);
   assert.equal(await storage.transaction(tx => revocations.readFriendsDirectRouteFromTransaction(tx, {
     localProfileId, digest: original, nowMs: now,
   })), null);
-});
+}

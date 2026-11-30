@@ -3,11 +3,14 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/base64"
+	"encoding/json"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -20,7 +23,8 @@ func TestRelayDirectConsentRefreshHTTPBilateralSignedTLS(t *testing.T) {
 	publisher, anchor, host, fixture := newDirectConsentSessionTestFixture(t)
 	original := testDirectConsentOffer(t, publisher, anchor)
 	changeTestDirectConsentOffer(t, publisher, fixture, original, strings.Repeat("c", 64))
-	mailbox := relayDeviceMailbox{gate: publisher.gate, broker: &relayDeviceMailboxTestBroker{},
+	broker := &relaySignalElectronTestBroker{slots: make(map[string]*relayFriendRequestTestBroker)}
+	mailbox := relayDeviceMailbox{gate: publisher.gate, broker: broker,
 		authorize: authorizeConsentManagedRelayDirectRoute(publisher.limits.policy), maxTTL: time.Minute,
 		limits: relaypolicy.FriendRequestQueueLimits{MaxEnvelopeBytes: 128, MaxReservedBytes: 256, MaxReservations: 2}}
 	mailbox.directConsent = &relayDirectConsentHTTPPolicy{limits: publisher.limits, issued: func(
@@ -30,7 +34,15 @@ func TestRelayDirectConsentRefreshHTTPBilateralSignedTLS(t *testing.T) {
 	}}
 	legacy := startRelayAttachmentHTTPTestServer(t, newRelayMailboxHTTPHandler(mailbox, 4))
 	mailbox.directConsent = &relayDirectConsentHTTPPolicy{limits: publisher.limits, maxOffers: 4}
-	dial := startRelayAttachmentHTTPTestServer(t, newRelayMailboxHTTPHandler(mailbox, 4))
+	mailboxHandler := newRelayMailboxHTTPHandler(mailbox, 4)
+	dial := startRelayAttachmentHTTPTestServer(t, mailboxHandler)
+	var dropArmed, dropped atomic.Bool
+	lossDial := startRelayAttachmentHTTPTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if dropArmed.Load() {
+			w = &dropAttachmentAcknowledgement{ResponseWriter: w, dropped: &dropped}
+		}
+		mailboxHandler.ServeHTTP(w, r)
+	}))
 	open := func(dial func(context.Context) *relayAttachmentHTTPTestPeer, device relayDirectRoutePairDevice,
 		scopes relayRequestScope, wantCapability string,
 	) *relayAttachmentHTTPTestPeer {
@@ -44,6 +56,9 @@ func TestRelayDirectConsentRefreshHTTPBilateralSignedTLS(t *testing.T) {
 		}
 		if got := headers.Get("PawTalk-Direct-Consent-Refresh-Roster"); got != wantCapability {
 			t.Fatalf("refresh roster capability = %q, want %q", got, wantCapability)
+		}
+		if got := headers.Get("PawTalk-Direct-Consent-Refresh-Completion"); got != wantCapability {
+			t.Fatalf("refresh completion capability = %q, want %q", got, wantCapability)
 		}
 		return peer
 	}
@@ -140,7 +155,7 @@ func TestRelayDirectConsentRefreshHTTPBilateralSignedTLS(t *testing.T) {
 		t.Fatalf("original route remained active after roster change: %+v", oldStatus)
 	}
 	send(other, packet, http.StatusForbidden, nil)
-	fresh := open(dial, changed, relayDirectConsentSessionScopes, "1")
+	fresh := open(lossDial, changed, relayDirectConsentSessionScopes, "1")
 	sibling := open(dial, relayDirectRoutePairDevice{ProfileID: changed.ProfileID, DeviceID: fixture.sibling},
 		relayDirectConsentSessionScopes, "1")
 	send(sibling, issue, http.StatusForbidden, nil)
@@ -174,16 +189,21 @@ func TestRelayDirectConsentRefreshHTTPBilateralSignedTLS(t *testing.T) {
 		left.RouteExpiresAtMS <= left.ChallengeExpiresAtMS || left.RouteExpiresAtMS > anchor.route.ExpiresAtMS {
 		t.Fatalf("unexpected offered refresh: left=%+v, right=%+v", left, right)
 	}
-	lookup := map[string]any{"op": "lookupDirectConsent", "digest": left.Digest}
-	checkRoute := func(active bool) {
+	checkRoute := func(digest string, revision int64) {
 		t.Helper()
 		var status relayDirectConsentHTTPStatus
-		send(fresh, lookup, http.StatusOK, &status)
-		if status.Active != active || active && (status.SendRevision != 2 || status.ReceiveRevision != 2) {
-			t.Fatalf("route result = %+v, want active=%t on revision 2", status, active)
+		send(other, map[string]any{"op": "lookupDirectConsent", "digest": digest}, http.StatusOK, &status)
+		if status.Active != (revision != 0) ||
+			status.Active && (status.SendRevision != revision || status.ReceiveRevision != revision) {
+			t.Fatalf("route result = %+v, want revision %d", status, revision)
 		}
 	}
-	checkRoute(false)
+	checkRoute(left.Digest, 0)
+	completion := func(digest, anchorDigest string) map[string]any {
+		return map[string]any{"op": "getDirectConsentRefreshCompletion", "digest": digest, "anchorDigest": anchorDigest}
+	}
+	sleeping := completion(left.Digest, original.Digest)
+	send(other, sleeping, http.StatusForbidden, nil)
 	send(other, map[string]any{"op": "confirmDirectConsent", "digest": left.Digest}, http.StatusForbidden, nil)
 	send(other, map[string]any{"op": "confirmDirectConsentRefresh", "digest": left.Digest,
 		"anchorDigest": strings.Repeat("f", 64)}, http.StatusForbidden, nil)
@@ -194,20 +214,101 @@ func TestRelayDirectConsentRefreshHTTPBilateralSignedTLS(t *testing.T) {
 	publisher.gate.runtime.discardCredential(malformed.credential)
 	expectConfirm(other, confirm, false)
 	expectConfirm(other, confirm, false)
-	checkRoute(false)
+	send(other, sleeping, http.StatusForbidden, nil)
+	checkRoute(left.Digest, 0)
 	send(other, packet, http.StatusForbidden, nil)
-	expectConfirm(fresh, confirm, true)
-	expectConfirm(fresh, confirm, true)
-	checkRoute(true)
-	send(other, packet, http.StatusOK, nil)
 
+	body, err := json.Marshal(confirm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lost, err := http.NewRequestWithContext(ctx, http.MethodPost, fresh.endpoint, bytes.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lost.Header.Set("Content-Type", "application/json")
+	lost.Header.Set("Authorization", "Bearer "+fresh.credential)
+	dropArmed.Store(true)
+	if err := lost.Write(fresh.connection); err != nil {
+		t.Fatal(err)
+	}
+	if response, err := http.ReadResponse(fresh.reader, lost); err == nil {
+		response.Body.Close()
+		t.Fatal("final confirmation unexpectedly reached the TLS caller")
+	}
+	if !dropped.Load() {
+		t.Fatal("fixture did not drop the committed confirmation response")
+	}
+	publisher.gate.runtime.discardCredential(fresh.credential)
+	checkRoute(left.Digest, 2)
+	send(other, sleeping, http.StatusForbidden, nil)
+	send(other, packet, http.StatusOK, nil)
 	renewedDiscovery := discover(left.Digest, terminal.proof.Record.Revision, terminal.head)
 	checkDiscovery(other, renewedDiscovery, terminal.head)
-	revoke := map[string]any{"op": "invalidateDirectConsent", "digest": left.Digest, "requestId": strings.Repeat("8", 64)}
-	send(fresh, revoke, http.StatusOK, nil)
-	checkRoute(false)
+
+	advanced := publishRoster(strings.Repeat("2", 64), terminal)
+	publisher.gate.runtime.discardCredential(sibling.credential)
+	fresher := open(dial, changed, relayDirectConsentSessionScopes, "1")
+	sibling = open(dial, relayDirectRoutePairDevice{ProfileID: changed.ProfileID, DeviceID: fixture.sibling},
+		relayDirectConsentSessionScopes, "1")
+	checkRoute(left.Digest, 0)
 	send(other, packet, http.StatusForbidden, nil)
-	send(other, confirm, http.StatusForbidden, nil)
+	fence.Lock()
+	before = host.transitions
+	fence.Unlock()
+	checkCompletion := func(peer *relayAttachmentHTTPTestPeer, localHead, peerHead string) {
+		t.Helper()
+		var historical relayDirectConsentRefreshCompletionReply
+		send(peer, sleeping, http.StatusOK, &historical)
+		want := relayDirectConsentRefreshCompletionReply{SendRevision: 2, ReceiveRevision: 2,
+			RouteExpiresAtMS: left.RouteExpiresAtMS, LocalRosterHead: localHead, PeerRosterHead: peerHead}
+		if historical != want {
+			t.Fatalf("historical completion = %+v, want %+v", historical, want)
+		}
+	}
+	checkCompletion(other, otherRoster.head, terminal.head)
+	checkCompletion(fresher, terminal.head, otherRoster.head)
+	send(sibling, sleeping, http.StatusForbidden, nil)
+	send(other, completion(left.Digest, strings.Repeat("f", 64)), http.StatusForbidden, nil)
+	send(other, completion(original.Digest, left.Digest), http.StatusForbidden, nil)
+	checkRoute(left.Digest, 0)
+	send(other, packet, http.StatusForbidden, nil)
+	fence.Lock()
+	after = host.transitions
+	fence.Unlock()
+	if after != before {
+		t.Fatalf("historical completion changed Host authority: %d -> %d", before, after)
+	}
+
+	var next relayDirectConsentRefreshIssueReply
+	send(fresher, map[string]any{"op": "issueDirectConsentRefresh", "digest": left.Digest}, http.StatusOK, &next)
+	if next.Digest == left.Digest || next.Digest == original.Digest || next.LocalRosterHead != advanced.head ||
+		next.PeerRosterHead != otherRoster.head || next.RouteExpiresAtMS > left.RouteExpiresAtMS {
+		t.Fatalf("second refresh did not bind the latest pair heads: %+v", next)
+	}
+	confirmNext := map[string]any{"op": "confirmDirectConsentRefresh", "digest": next.Digest, "anchorDigest": left.Digest}
+	expectConfirm(other, confirmNext, false)
+	checkRoute(next.Digest, 0)
+	send(other, packet, http.StatusForbidden, nil)
+	expectConfirm(fresher, confirmNext, true)
+	expectConfirm(fresher, confirmNext, true)
+	checkRoute(next.Digest, 3)
+	send(other, packet, http.StatusForbidden, nil) // The old data envelope stays fenced.
+	packet["envelopeId"] = strings.Repeat("9", 64)
+	send(other, packet, http.StatusOK, nil)
+	send(other, sleeping, http.StatusForbidden, nil)
+	nextCompletion := completion(next.Digest, left.Digest)
+	send(other, nextCompletion, http.StatusForbidden, nil)
+	latestDiscovery := discover(next.Digest, advanced.proof.Record.Revision, advanced.head)
+	checkDiscovery(other, latestDiscovery, advanced.head)
+
+	revoke := map[string]any{"op": "invalidateDirectConsent", "digest": next.Digest, "requestId": strings.Repeat("8", 64)}
+	send(fresher, revoke, http.StatusOK, nil)
+	checkRoute(next.Digest, 0)
+	send(other, packet, http.StatusForbidden, nil)
+	send(other, confirmNext, http.StatusForbidden, nil)
 	send(other, issue, http.StatusForbidden, nil)
-	send(other, renewedDiscovery, http.StatusForbidden, nil)
+	send(other, latestDiscovery, http.StatusForbidden, nil)
+	send(other, sleeping, http.StatusForbidden, nil)
+	send(other, nextCompletion, http.StatusForbidden, nil)
 }

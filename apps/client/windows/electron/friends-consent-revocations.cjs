@@ -297,11 +297,19 @@ async function readFriendsConsentRefreshAnchorFromTransaction(tx, { localProfile
   return canRefreshAnchor(entry, nowMs) ? directItem(entry, nowMs, true) : null;
 }
 
-function findRefreshProposal(entries, anchor, digest, nowMs) {
+function findRefreshProposal(entries, anchor, nowMs, digest) {
   if (!canRefreshAnchor(anchor, nowMs)) return null;
-  const entry = entries.find(item => item.digest === digest);
-  return hasDirectContext(entry, nowMs) && entry.refreshOf === anchor.digest && !entry.active &&
-    !entry.superseded && sameRefreshBinding(entry, anchor) ? entry : null;
+  return entries.find(entry => (digest === undefined || entry.digest === digest) && entry.refreshOf === anchor.digest &&
+    !entry.active && !entry.superseded && hasDirectContext(entry, nowMs) && sameRefreshBinding(entry, anchor)) ?? null;
+}
+
+async function findFriendsConsentRefreshProposalFromTransaction(tx, { localProfileId, anchorDigest, nowMs }) {
+  checkScope(localProfileId, nowMs);
+  if (!isId(anchorDigest)) throw new TypeError('Invalid Friends consent refresh anchor');
+  const entries = await readEntries(tx, localProfileId);
+  const anchor = entries.find(item => item.digest === anchorDigest);
+  const proposal = findRefreshProposal(entries, anchor, nowMs);
+  return proposal ? directItem(proposal, nowMs) : null;
 }
 
 async function readFriendsConsentRefreshProposalFromTransaction(tx, { localProfileId, anchorDigest, digest, nowMs }) {
@@ -309,7 +317,7 @@ async function readFriendsConsentRefreshProposalFromTransaction(tx, { localProfi
   if (!isId(digest) || !isId(anchorDigest) || digest === anchorDigest) throw new TypeError('Invalid Friends consent refresh proposal');
   const entries = await readEntries(tx, localProfileId);
   const anchor = entries.find(item => item.digest === anchorDigest);
-  const proposal = findRefreshProposal(entries, anchor, digest, nowMs);
+  const proposal = findRefreshProposal(entries, anchor, nowMs, digest);
   return proposal ? directItem(proposal, nowMs) : null;
 }
 
@@ -347,26 +355,45 @@ async function stageFriendsConsentRefreshFromTransaction(tx, {
   return true;
 }
 
-async function activateFriendsConsentRefreshFromTransaction(tx, {
+async function completeFriendsConsentRefreshFromTransaction(tx, {
   localProfileId, anchorDigest, digest, sendRevision, receiveRevision, expiresAtMs, nowMs,
-}) {
+}, historical) {
   checkScope(localProfileId, nowMs);
   if (!isId(digest) || !isId(anchorDigest) || digest === anchorDigest) throw new TypeError('Invalid Friends consent refresh activation');
   const entries = await readEntries(tx, localProfileId);
   const existing = entries.find(item => item.digest === digest);
-  if (existing?.active) return canReadDirect(existing, nowMs) && existing.refreshOf === anchorDigest &&
-    existing.active.sendRevision === sendRevision && existing.active.receiveRevision === receiveRevision &&
-    existing.active.expiresAtMs === expiresAtMs && expiresAtMs > nowMs;
+  if (existing?.active) {
+    const matchesState = historical ? canRefreshAnchor(existing, nowMs) && existing.retired &&
+      existing.routeExpiresAtMs === expiresAtMs : canReadDirect(existing, nowMs);
+    return matchesState && existing.refreshOf === anchorDigest && existing.active.sendRevision === sendRevision &&
+      existing.active.receiveRevision === receiveRevision && existing.active.expiresAtMs === expiresAtMs && expiresAtMs > nowMs;
+  }
   const anchor = entries.find(item => item.digest === anchorDigest);
-  const proposal = findRefreshProposal(entries, anchor, digest, nowMs);
-  if (!proposal || sendRevision !== anchor.active.sendRevision + 1 || receiveRevision !== anchor.active.receiveRevision + 1) return false;
+  const proposal = findRefreshProposal(entries, anchor, nowMs, digest);
+  if (!proposal || (historical && proposal.routeExpiresAtMs !== expiresAtMs) ||
+      sendRevision !== anchor.active.sendRevision + 1 || receiveRevision !== anchor.active.receiveRevision + 1) return false;
   const active = normalizeActive(proposal, { sendRevision, receiveRevision, expiresAtMs, observedAtMs: nowMs });
   if (!active) return false;
   anchor.retired = true;
   anchor.superseded = true;
   proposal.active = active;
+  if (historical) proposal.retired = true;
   await writeEntries(tx, localProfileId, entries);
   return true;
+}
+
+function activateFriendsConsentRefreshFromTransaction(tx, input) {
+  return completeFriendsConsentRefreshFromTransaction(tx, input, false);
+}
+
+// An authenticated completion may have been missed before another roster
+// change. Keep its revisions as the next anchor with delivery still retired.
+function rememberHistoricalFriendsConsentRefreshFromTransaction(tx, {
+  localProfileId, anchorDigest, digest, sendRevision, receiveRevision, routeExpiresAtMs, nowMs,
+}) {
+  return completeFriendsConsentRefreshFromTransaction(tx, {
+    localProfileId, anchorDigest, digest, sendRevision, receiveRevision, expiresAtMs: routeExpiresAtMs, nowMs,
+  }, true);
 }
 
 async function readFriendsConsentReceiptOriginFromTransaction(tx, { localProfileId, digest, nowMs }) {
@@ -437,4 +464,5 @@ module.exports = { acceptedConsentBinding, siblingConsentBinding, trackFriendsCo
   retireFriendsDirectRouteFromTransaction, listFriendsConsentRefreshAnchorsFromTransaction,
   readFriendsConsentRefreshAnchorFromTransaction, readFriendsConsentRefreshProposalFromTransaction,
   stageFriendsConsentRefreshFromTransaction, activateFriendsConsentRefreshFromTransaction,
+  findFriendsConsentRefreshProposalFromTransaction, rememberHistoricalFriendsConsentRefreshFromTransaction,
   readFriendsConsentReceiptOriginFromTransaction };

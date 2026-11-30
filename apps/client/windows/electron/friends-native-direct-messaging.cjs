@@ -14,7 +14,7 @@ const { createFriendsSiblingSignalClaim } = require('./friends-sibling-signal-cl
 const { saveSiblingBootstrap } = require('./friends-sibling-bootstrap-state.cjs');
 const { publishSavedSiblingReceipt } = require('./friends-sibling-receipt-publication.cjs');
 const { recoverSavedSiblingReceipt } = require('./friends-sibling-receipt-recovery.cjs');
-const { discoverFriendsConsentRoster, refreshFriendsConsent } = require('./friends-consent-refresh-worker.cjs');
+const { discoverFriendsConsentRoster, recoverHistoricalFriendsConsentRefresh, refreshFriendsConsent } = require('./friends-consent-refresh-worker.cjs');
 
 const maxInboxRoutes = 16;
 const rosterDiscoveryIntervalMs = 60_000;
@@ -434,6 +434,18 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
       state.refreshVisited.add(record.digest);
       try {
         const attempt = { ...input, record, consent, clock, requireCurrent: live };
+        if (await recoverHistoricalFriendsConsentRefresh(attempt)) {
+          retry = true;
+          state.verified.delete(record.digest);
+          probes.delete(record.digest);
+          const key = entryKey(record.direct.context);
+          const entry = entries.get(key);
+          if (entry?.record.digest === record.digest) {
+            forget(key, entry);
+            for (const subscriber of subscribers) refresh(subscriber);
+          }
+          continue;
+        }
         const at = clock();
         if (discover && (probes.get(record.digest) ?? 0) <= at) {
           probes.set(record.digest, at + rosterDiscoveryIntervalMs);

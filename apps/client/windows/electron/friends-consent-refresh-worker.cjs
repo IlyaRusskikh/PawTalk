@@ -2,6 +2,7 @@
 
 const { activateFriendsConsentRefreshFromTransaction, readFriendsConsentRefreshAnchorFromTransaction,
   readFriendsConsentRefreshProposalFromTransaction, readFriendsDirectRouteFromTransaction,
+  findFriendsConsentRefreshProposalFromTransaction, rememberHistoricalFriendsConsentRefreshFromTransaction,
   stageFriendsConsentRefreshFromTransaction } = require('./friends-consent-revocations.cjs');
 
 class RefreshAuthorityLost extends Error {}
@@ -44,6 +45,62 @@ async function discoverFriendsConsentRoster({ record, consent, storage, signal, 
     // Observation can advance the peer checkpoint. Acquire it outside the
     // guarded handoff, which holds the old checkpoint through network start.
     return live() && authority.requireCurrent() && chain.length > 0 ? observe(roster, chain, verifyAnchor) : false;
+  } catch (error) {
+    if (!live() || error instanceof RefreshAuthorityLost || error?.code === 'DM_RELAY_MAILBOX_DENIED' ||
+        error?.code === 'DM_RELAY_MAILBOX_PROTOCOL') return false;
+    throw error;
+  }
+}
+
+async function recoverHistoricalFriendsConsentRefresh({ record, consent, storage, signal, leaseSignal, requireCurrent, clock = Date.now }) {
+  const { localProfileId, digest: anchorDigest, direct } = record;
+  const live = () => !signal.aborted && !leaseSignal.aborted && requireCurrent() === true;
+  if (!live() || typeof consent.authorizeRosterDiscovery !== 'function') return false;
+  const proposal = await storage.transaction(tx => findFriendsConsentRefreshProposalFromTransaction(tx, {
+    localProfileId, anchorDigest, nowMs: clock(),
+  }));
+  if (!proposal || !live()) return false;
+  const authority = await consent.authorizeRosterDiscovery({
+    context: refreshContext(record), binding: direct.binding, previousAuthority: direct.authority,
+    storage, signal: leaseSignal, requireCurrent: live,
+  });
+  if (!authority?.mailbox?.supportsDirectConsentRefreshCompletion || authority.binding !== direct.binding || !live()) return false;
+
+  const { digest, routeExpiresAtMs } = proposal;
+  const expected = { localProfileId, anchorDigest, digest };
+  let latest = 0;
+  function check() {
+    const nowMs = clock();
+    if (!Number.isSafeInteger(nowMs) || nowMs < latest || nowMs >= routeExpiresAtMs || !live() || !authority.requireCurrent()) {
+      throw new RefreshAuthorityLost();
+    }
+    latest = nowMs;
+    return nowMs;
+  }
+  function withWriter(work) {
+    return authority.withCurrent(() => storage.transaction(async tx => {
+      if (!await authority.verifyPair(tx)) throw new RefreshAuthorityLost();
+      const current = await readFriendsConsentRefreshProposalFromTransaction(tx, { ...expected, nowMs: check() });
+      if (current?.direct.binding !== direct.binding || current.direct.pin !== direct.pin ||
+          !sameAuthority(current.direct.authority, proposal.direct.authority) || current.routeExpiresAtMs !== routeExpiresAtMs) {
+        throw new RefreshAuthorityLost();
+      }
+      const result = await work(tx);
+      check();
+      return result;
+    }, () => check()));
+  }
+  try {
+    const completion = await authority.mailbox.getDirectConsentRefreshCompletion({ digest, anchorDigest }, {
+      signal, withSend: start => withWriter(() => { check(); start(); }),
+    });
+    if (completion.localRosterHead !== proposal.direct.authority.localRosterHead ||
+        completion.peerRosterHead !== proposal.direct.authority.peerRosterHead || completion.routeExpiresAtMs !== routeExpiresAtMs) {
+      return false;
+    }
+    return (await withWriter(tx => rememberHistoricalFriendsConsentRefreshFromTransaction(tx, {
+      ...expected, sendRevision: completion.sendRevision, receiveRevision: completion.receiveRevision, routeExpiresAtMs, nowMs: check(),
+    }))) === true;
   } catch (error) {
     if (!live() || error instanceof RefreshAuthorityLost || error?.code === 'DM_RELAY_MAILBOX_DENIED' ||
         error?.code === 'DM_RELAY_MAILBOX_PROTOCOL') return false;
@@ -135,4 +192,4 @@ async function refreshFriendsConsent({ record, consent, storage, signal, leaseSi
   }
 }
 
-module.exports = { discoverFriendsConsentRoster, refreshFriendsConsent };
+module.exports = { discoverFriendsConsentRoster, recoverHistoricalFriendsConsentRefresh, refreshFriendsConsent };

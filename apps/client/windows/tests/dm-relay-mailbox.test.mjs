@@ -95,7 +95,7 @@ async function fixture(t, onOperation = () => false, mutateChallenge = value => 
   friendResolution = false, attachmentHeader, onUpload, resumeHeader, referenceHeader, directConsentHeader, directConsentIssueHeader,
   verifyFinish, siblingConsentHeader, consentIdentityHeader, consentPreKeyHeader, consentReceiptHeader) {
   const { key, cert, fingerprint } = fixtureCertificate();
-  const { friendTargetHeader, directConsentRefreshHeader, directConsentRefreshRosterHeader,
+  const { friendTargetHeader, directConsentRefreshHeader, directConsentRefreshRosterHeader, directConsentRefreshCompletionHeader,
     refreshedConsentReceiptHeader, ...claimFields } = claims;
   const expected = { fingerprint, relayId: hexId('1'), generationId: hexId('2'), profileId: hexId('3'),
     deviceId: hexId('4'), rosterHead: hexId('5'), scopes: 12, ...claimFields };
@@ -159,6 +159,7 @@ async function fixture(t, onOperation = () => false, mutateChallenge = value => 
             ...(directConsentIssueHeader !== undefined && { 'PawTalk-Direct-Consent-Issue': directConsentIssueHeader }),
             ...(directConsentRefreshHeader !== undefined && { 'PawTalk-Direct-Consent-Refresh': directConsentRefreshHeader }),
             ...(directConsentRefreshRosterHeader !== undefined && { 'PawTalk-Direct-Consent-Refresh-Roster': directConsentRefreshRosterHeader }),
+            ...(directConsentRefreshCompletionHeader !== undefined && { 'PawTalk-Direct-Consent-Refresh-Completion': directConsentRefreshCompletionHeader }),
             ...(siblingConsentHeader !== undefined && { 'PawTalk-Sibling-Consent': siblingConsentHeader }),
             ...(consentIdentityHeader !== undefined && { 'PawTalk-Consent-Signal-Identity': consentIdentityHeader }),
             ...(consentPreKeyHeader !== undefined && { 'PawTalk-Consent-PreKey': consentPreKeyHeader }),
@@ -1474,6 +1475,33 @@ test('direct consent refresh uses independently guarded anchor and successor req
   assert.deepEqual(await mailbox.confirmDirectConsentRefresh(confirm, guard), { committed: true });
   await assert.rejects(mailbox.confirmDirectConsentRefresh(confirm, guard), protocol);
   await assert.rejects(mailbox.confirmDirectConsentRefresh(confirm, guard), { code: 'DM_RELAY_MAILBOX_CLOSED' });
+});
+
+test('historical consent completion requires its dedicated capability and carries no active route status', async t => {
+  const request = { digest: hexId('b'), anchorDigest: hexId('a') };
+  const result = { sendRevision: 2, receiveRevision: 3, routeExpiresAtMs: 1_800_000_006_000,
+    localRosterHead: hexId('d'), peerRosterHead: hexId('e') };
+  let corrupt = false;
+  const relay = await fixture(t, (input, response, reply) => {
+    assert.deepEqual(input, { op: 'getDirectConsentRefreshCompletion', ...request });
+    reply(response, 200, corrupt ? { ...result, active: true } : result);
+    return true;
+  }, undefined, { directConsentRefreshHeader: '1', directConsentRefreshCompletionHeader: '1' },
+  true, false, undefined, undefined, undefined, undefined, '1', '1');
+  const mailbox = await relay.open();
+  const guard = { withSend: start => start() };
+  assert.equal(mailbox.supportsDirectConsentRefreshCompletion, true);
+  await assert.rejects(mailbox.getDirectConsentRefreshCompletion(request), invalid);
+  await assert.rejects(mailbox.getDirectConsentRefreshCompletion({ ...request, digest: request.anchorDigest }, guard), invalid);
+  assert.deepEqual(await mailbox.getDirectConsentRefreshCompletion(request, guard), result);
+  corrupt = true;
+  await assert.rejects(mailbox.getDirectConsentRefreshCompletion(request, guard), protocol);
+
+  const fixed = await fixture(t, () => assert.fail('unadvertised completion must stay local'), undefined,
+    { directConsentRefreshHeader: '1' }, true, false, undefined, undefined, undefined, undefined, '1', '1');
+  const older = await fixed.open();
+  assert.equal(older.supportsDirectConsentRefreshCompletion, false);
+  await assert.rejects(older.getDirectConsentRefreshCompletion(request, guard), denied);
 });
 
 test('direct consent refresh is opt-in and needs both direct scopes', async t => {

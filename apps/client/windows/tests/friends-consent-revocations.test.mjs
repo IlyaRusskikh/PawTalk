@@ -19,6 +19,7 @@ const { trackFriendsConsentFromTransaction, queueFriendsConsentRevocationsFromTr
   retireFriendsDirectRouteFromTransaction, listFriendsConsentRefreshAnchorsFromTransaction,
   readFriendsConsentRefreshAnchorFromTransaction, readFriendsConsentRefreshProposalFromTransaction,
   stageFriendsConsentRefreshFromTransaction, activateFriendsConsentRefreshFromTransaction,
+  findFriendsConsentRefreshProposalFromTransaction, rememberHistoricalFriendsConsentRefreshFromTransaction,
   readFriendsConsentReceiptOriginFromTransaction } = revocations;
 const { DMTransactionalState } = transactional;
 const { readPendingSiblingConsentIntentsFromTransaction, reconcileSiblingConsentIntentsFromTransaction } = acceptedConsent;
@@ -654,4 +655,91 @@ test('a rotated challenge leaves an expired proposal revocable and rejects its d
   const revocable = await list(storage, { nowMs: nowMs + 50 });
   assert.deepEqual(revocable.map(entry => entry.digest), [original.digest, first.digest, replacement.digest]);
   assert.ok(revocable.every(entry => !Object.hasOwn(entry, 'superseded') && !Object.hasOwn(entry, 'receiptOriginDigest')));
+});
+
+test('a completed historical refresh is durable only as an anchor and keeps the first receipt origin', async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'pawtalk-consent-historical-refresh-'));
+  const path = join(directory, 'refresh.sqlite');
+  let storage = openSQLite(path);
+  t.after(async () => { await storage.close(); rmSync(directory, { recursive: true }); });
+  const original = directOffer(67);
+  const missed = refreshTerms(original, id(68));
+  const stage = input => storage.transaction(tx => stageFriendsConsentRefreshFromTransaction(tx, input));
+  const activate = input => storage.transaction(tx => activateFriendsConsentRefreshFromTransaction(tx, input));
+  const remember = input => storage.transaction(tx => rememberHistoricalFriendsConsentRefreshFromTransaction(tx, input));
+  const find = (anchorDigest, now) => storage.transaction(tx =>
+    findFriendsConsentRefreshProposalFromTransaction(tx, { localProfileId, anchorDigest, nowMs: now }));
+  const anchors = now => storage.transaction(tx => listFriendsConsentRefreshAnchorsFromTransaction(tx, { localProfileId, nowMs: now }));
+  const origin = (digest, now) => storage.transaction(tx =>
+    readFriendsConsentReceiptOriginFromTransaction(tx, { localProfileId, digest, nowMs: now }));
+  const historical = { localProfileId, anchorDigest: missed.anchorDigest, digest: missed.digest, nowMs: nowMs + 30,
+    sendRevision: 12, receiveRevision: 14, routeExpiresAtMs: missed.routeExpiresAtMs };
+
+  assert.equal(await track(storage, original), true);
+  assert.equal(await observe(storage, original), true);
+  assert.equal(await retire(storage, original), true);
+  assert.equal(await find(original.digest, nowMs + 30), null);
+  assert.equal(await remember(historical), false);
+  assert.equal(await stage(missed), true);
+  assert.equal((await find(original.digest, nowMs + 30)).digest, missed.digest, 'expired challenge still permits authenticated lookup');
+  assert.equal(await find(original.digest, missed.routeExpiresAtMs), null);
+  assert.equal(await remember({ ...historical, routeExpiresAtMs: missed.routeExpiresAtMs - 1 }), false);
+  assert.equal(await remember({ ...historical, routeExpiresAtMs: missed.routeExpiresAtMs + 1 }), false);
+  assert.equal(await remember({ ...historical, receiveRevision: historical.receiveRevision + 1 }), false);
+  assert.equal(await remember({ ...historical, anchorDigest: id(99) }), false);
+  assert.equal(await remember({ ...historical, nowMs: missed.routeExpiresAtMs }), false);
+  await assert.rejects(storage.transaction(async tx => {
+    assert.equal(await rememberHistoricalFriendsConsentRefreshFromTransaction(tx, historical), true);
+    throw new Error('fixture historical commit aborted');
+  }), /historical commit aborted/);
+  assert.equal((await find(original.digest, nowMs + 30)).digest, missed.digest);
+  assert.deepEqual((await anchors(nowMs + 30)).map(entry => entry.digest), [original.digest]);
+
+  assert.equal(await remember(historical), true);
+  await storage.close();
+  storage = openSQLite(path);
+  assert.equal(await remember(historical), true);
+  assert.equal(await remember({ ...historical, routeExpiresAtMs: missed.routeExpiresAtMs - 1 }), false);
+  assert.equal(await find(original.digest, nowMs + 40), null);
+  assert.equal(await activate(refreshActivation(missed, { nowMs: nowMs + 40 })), false, 'historical completion cannot install delivery');
+  assert.equal(await directRoute(storage, missed, nowMs + 40), null);
+  assert.deepEqual(await directRoutes(storage, nowMs + 40), []);
+  assert.equal(await origin(missed.digest, nowMs + 40), null);
+  const [anchor] = await anchors(nowMs + 40);
+  assert.equal(anchor.digest, missed.digest);
+  assert.equal(anchor.refreshOf, original.digest);
+  assert.equal(anchor.active.sendRevision, historical.sendRevision);
+  assert.equal(anchor.active.receiveRevision, historical.receiveRevision);
+
+  const next = refreshTerms(anchor, id(69), { nowMs: nowMs + 40, challengeExpiresAtMs: nowMs + 100,
+    routeExpiresAtMs: nowMs + 700, authority: { ...anchor.direct.authority, localRosterHead: id(73) } });
+  assert.equal(await stage(next), true);
+  assert.equal(await activate(refreshActivation(next, { nowMs: nowMs + 50, sendRevision: 13, receiveRevision: 15 })), true);
+  assert.equal((await origin(next.digest, nowMs + 50)).digest, original.digest);
+  assert.equal(await remember({ ...historical, nowMs: nowMs + 50 }), false, 'superseded history cannot become the current anchor');
+});
+
+test('historical lookup and completion reject a superseded proposal or pending revocation', async t => {
+  const storage = openSQLite();
+  t.after(() => storage.close());
+  const original = directOffer(74);
+  const old = refreshTerms(original, id(75));
+  const latest = refreshTerms(original, id(76), { nowMs: nowMs + 40, challengeExpiresAtMs: nowMs + 50 });
+  const stage = input => storage.transaction(tx => stageFriendsConsentRefreshFromTransaction(tx, input));
+  const find = () => storage.transaction(tx =>
+    findFriendsConsentRefreshProposalFromTransaction(tx, { localProfileId, anchorDigest: original.digest, nowMs: nowMs + 45 }));
+  const remember = proposal => storage.transaction(tx => rememberHistoricalFriendsConsentRefreshFromTransaction(tx, {
+    localProfileId, anchorDigest: proposal.anchorDigest, digest: proposal.digest, nowMs: nowMs + 45,
+    sendRevision: 12, receiveRevision: 14, routeExpiresAtMs: proposal.routeExpiresAtMs,
+  }));
+
+  assert.equal(await track(storage, original), true);
+  assert.equal(await observe(storage, original), true);
+  assert.equal(await stage(old), true);
+  assert.equal(await stage(latest), true);
+  assert.equal((await find()).digest, latest.digest);
+  assert.equal(await remember(old), false);
+  assert.equal(await queue(storage, { nowMs: nowMs + 45 }), 3);
+  assert.equal(await find(), null);
+  assert.equal(await remember(latest), false);
 });
