@@ -155,6 +155,10 @@
 .friends-checklist-resolve { display: flex; flex-wrap: wrap; gap: 8px; padding-inline-start: 30px; }
 .friends-checklist-resolve .poll-close { margin-top: 8px; }
 .friends-interactive-card .checklist-item input:indeterminate::after { content: ''; width: 8px; border-top: 2px solid var(--text); }
+.friends-relay-diagnostics { display: grid; gap: 12px; margin: 0; }
+.friends-relay-diagnostics > div { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.friends-relay-diagnostics dt { color: var(--muted); }
+.friends-relay-diagnostics dd { margin: 0; overflow-wrap: anywhere; }
 .friends-delivery-indicator { justify-self: end; color: var(--muted); }
 .friends-delivery-meta { overflow-wrap: anywhere; color: var(--muted); }
 .friends-delivery-steps { display: grid; gap: 4px; list-style: none; padding: 0; }

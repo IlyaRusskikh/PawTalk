@@ -541,7 +541,7 @@ function projectConversations(page) {
   return { payload: { peers }, cursor };
 }
 
-function createFriendsHistoryService({ readIdentity, openStore, initializeStore, mayRead, now = Date.now, onBadgeChanged, onTimelineChanged,
+function createFriendsHistoryService({ readIdentity, openStore, initializeStore, mayRead, now = Date.now, onBadgeChanged, onTimelineChanged, readRelayDiagnostics,
   messaging, attachmentFiles }) {
   const interactiveHistoryLimits = messaging?.interactiveHistoryLimits === undefined ? undefined
     : Object.freeze(validateFriendsInteractiveJournalLimits(messaging.interactiveHistoryLimits));
@@ -554,6 +554,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
   const requestTokens = new Map();
   const sendIntents = new Map();
   const alternateDeviceTokens = new Map();
+  let relayDiagnosticsSlot;
   let revision = 0;
   let current;
   let active;
@@ -925,6 +926,11 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     controller?.abort();
   }
 
+  function clearRelayDiagnostics() {
+    relayDiagnosticsSlot?.controller?.abort();
+    relayDiagnosticsSlot = undefined;
+  }
+
   function revoke() {
     revision++;
     cursors.clear();
@@ -936,6 +942,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     requestTokens.clear();
     discardPendingDraft();
     revokeSend();
+    clearRelayDiagnostics();
     attachmentSlot = undefined;
     attachmentTransfer?.abort();
     thumbnailTransfer?.abort();
@@ -1427,6 +1434,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
   }
 
   function invalidateRelationship(peerId) {
+    if (relayDiagnosticsSlot?.peerId === peerId) clearRelayDiagnostics();
     for (const [token, binding] of cursors) {
       if (binding.peerId === peerId || ['friends', 'requests', 'blocked'].includes(binding.operation)) cursors.delete(token);
     }
@@ -2613,6 +2621,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         bookmarkCursors.clear();
         readTokens.clear();
         draftTokens.clear();
+        clearRelayDiagnostics();
         relationshipTokens.clear();
         requestTokens.clear();
         sendIntents.clear();
@@ -2779,6 +2788,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         if (!seek) {
           deliverySlot = undefined;
           attachmentSlot = undefined;
+          clearRelayDiagnostics();
           if (!resume && attachmentAudience?.peerId !== request.peerId) clearAttachmentAudience();
         }
         if (interactiveHistoryLimits && typeof interactiveOutboxProvider()?.resolveActionTargets === 'function') {
@@ -2807,6 +2817,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
           projectPreview: operation === 'friends' ? projectDirectoryPreview : undefined,
         });
       } else if (operation === 'list') {
+        if (!request.cursor) clearRelayDiagnostics();
         const store = current.store;
         page = await store.transaction?.(tx => readArchiveList(tx, options, epoch)) ??
           projectConversations(await store.listIncomingConversations(options));
@@ -2887,6 +2898,8 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         draftTokens.set(token, { profileId, peerId: payload.peerId, friendSinceMs: projection.friendSinceMs });
         if (draftTokens.size > maxDraftTokens) draftTokens.delete(draftTokens.keys().next().value);
         payload.draftToken = token;
+        relayDiagnosticsSlot = { token, profileId, peerId: payload.peerId,
+          friendSinceMs: projection.friendSinceMs, pairRevision: projection.pairRevision };
         const sendToken = issueSendToken(profileId, payload.peerId, projection.friendSinceMs, projection.pairRevision);
         if (sendToken !== undefined) {
           payload.sendToken = sendToken;
@@ -3070,6 +3083,39 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       }));
     } catch {
       return { status: live() ? 'unavailable' : 'locked' };
+    }
+  }
+
+  async function relayDiagnostics(request, documentCurrent) {
+    const slot = relayDiagnosticsSlot;
+    const lease = current;
+    const epoch = revision;
+    if (typeof readRelayDiagnostics !== 'function' || !slot || !lease || lease.profileId !== slot.profileId ||
+        request.peerId !== slot.peerId || request.token !== slot.token || slot.busy) return { status: 'unavailable' };
+    const live = () => relayDiagnosticsSlot === slot && current === lease && allowed(epoch) && documentCurrent();
+    if (!live()) return { status: 'locked' };
+    slot.busy = true;
+    const controller = new AbortController();
+    slot.controller = controller;
+    try {
+      return await runOutsideWriter(() => runRequestJob(lease, epoch, async ({ store, profileId, requireCurrent, signal }) => {
+        const usable = () => requireCurrent() && live();
+        if (!usable()) return { status: 'locked' };
+        const { peerId, friendSinceMs, pairRevision } = slot;
+        const result = await readRelayDiagnostics({ storage: store, profileId, peerId, friendSinceMs, pairRevision,
+          signal: AbortSignal.any([signal, controller.signal]), requireCurrent: usable });
+        if (!usable()) return { status: 'locked' };
+        if (!result) return { status: 'unavailable' };
+        const { currentRoute, backupRoute, availability, roundTripMs, pendingTexts, preparedPackets, issue } = result;
+        return { status: 'ready', currentRoute, backupRoute, availability, roundTripMs, pendingTexts, preparedPackets,
+          ...(issue && { issue }) };
+      }));
+    } catch {
+      return { status: live() ? 'unavailable' : 'locked' };
+    } finally {
+      controller.abort();
+      slot.controller = undefined;
+      slot.busy = false;
     }
   }
 
@@ -3264,6 +3310,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     listAlternateSendTarget,
     sendAlternateText: (input, confirm) => typeof confirm === 'function' && confirm()
       ? read(input, 'send', confirm) : Promise.resolve({ status: 'locked' }),
+    relayDiagnostics,
     guardReply() {
       const epoch = revision;
       return () => allowed(epoch);
@@ -3328,6 +3375,7 @@ function registerFriendsHistoryIPC({ ipcMain, authorized, history, clipboard, ca
     ['friends-alternate-accept', 'acceptAlternateInvitation'],
     ['friends-alternate-send-target', 'listAlternateSendTarget'],
     ['friends-alternate-send', 'sendAlternateText', true],
+    ['friends-relay-diagnostics', 'relayDiagnostics'],
   ]) {
     ipcMain.handle(channel, async (event, ...args) => {
       authorized(event);

@@ -793,7 +793,7 @@ function conversationFixture(t, onBadgeChanged, readOutgoingHistoryDelivery, mix
     async close() {},
   };
   const openStore = t.mock.fn(async () => store);
-  function start(messaging, attachmentFiles, onTimelineChanged) {
+  function start(messaging, attachmentFiles, onTimelineChanged, readRelayDiagnostics) {
     const service = createFriendsHistoryService({
       async readIdentity() { return { profileId: owner }; },
       openStore,
@@ -803,6 +803,7 @@ function conversationFixture(t, onBadgeChanged, readOutgoingHistoryDelivery, mix
       onTimelineChanged,
       messaging,
       attachmentFiles,
+      readRelayDiagnostics,
     });
     t.after(() => service.close());
     return service;
@@ -4433,4 +4434,45 @@ test('addressed send recovers the exact earlier ordinary queue before preparing 
   assert.deepEqual(await service.sendAlternateText({ ...request, token: choice.token }, () => true),
     { status: 'recovered', sendToken: view.sendToken, messageId: oldId });
   assert.equal(stageAlternate.mock.callCount(), 0);
+});
+
+test('Relay diagnostics use the current draft capability without starting an ordinary send', { timeout: 5000 }, async t => {
+  const setup = conversationFixture(t);
+  setup.store.listIncomingConversations = async () => ({ peers: [], nextCursor: null });
+  const friend = setup.peer();
+  const other = setup.peer();
+  await setup.setFriend(friend, 40);
+  await setup.setFriend(other, 41);
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  t.after(() => release.resolve());
+  const view = { status: 'ready', currentRoute: 'https://relay.pawtalk.net', backupRoute: null,
+    availability: 'reachable', roundTripMs: 18, pendingTexts: 2, preparedPackets: 1 };
+  let calls = 0;
+  const inspect = t.mock.fn(async scope => {
+    assert.equal(scope.peerId, friend.id);
+    assert.equal(scope.friendSinceMs, 40);
+    assert.equal(scope.requireCurrent(), true);
+    if (++calls === 2) {
+      entered.resolve(scope);
+      await release.promise;
+    }
+    return { ...view, internal: 'private internal data' };
+  });
+  const service = setup.start(undefined, undefined, undefined, inspect);
+  const opened = await service.conversation({ peerId: friend.id });
+  const request = { peerId: friend.id, token: opened.draftToken };
+  assert.equal(opened.sendToken, undefined);
+  assert.equal(inspect.mock.callCount(), 0);
+  assert.deepEqual(await service.relayDiagnostics({ ...request, peerId: other.id }, () => true), { status: 'unavailable' });
+  assert.deepEqual(await service.relayDiagnostics(request, () => true), view);
+  const reading = service.relayDiagnostics(request, () => true);
+  const running = await entered.promise;
+  assert.deepEqual(await service.relayDiagnostics(request, () => true), { status: 'unavailable' });
+  assert.equal((await service.list({})).status, 'ready');
+  assert.equal(running.requireCurrent(), false);
+  assert.equal(running.signal.aborted, true);
+  release.resolve();
+  assert.deepEqual(await reading, { status: 'locked' });
+  assert.deepEqual(await service.relayDiagnostics(request, () => true), { status: 'unavailable' });
 });

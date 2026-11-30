@@ -2012,6 +2012,116 @@ async function run() {
   delete window.desktop.listFriendsAlternateSendTarget;
   delete window.desktop.sendFriendsAlternateText;
 
+  const diagnosticReads = [];
+  window.desktop.readFriendsRelayDiagnostics = (...args) => deferred(diagnosticReads, args);
+  const diagnosticTitle = 'Диагностика доставки';
+  const diagnosticButton = () => profile()?.querySelector('.friends-relay-diagnostics-open');
+  const diagnosticDialog = () => document.querySelector('dialog[open][aria-label="' + diagnosticTitle + '"], dialog[open][aria-label="Delivery diagnostics"]');
+  const diagnosticAction = label => [...(diagnosticDialog()?.querySelectorAll('.modal-actions button') ?? [])]
+    .find(node => node.textContent.trim() === label && !node.disabled);
+  const diagnosticValue = label => [...(diagnosticDialog()?.querySelectorAll('dl > div') ?? [])]
+    .find(node => node.querySelector('dt')?.textContent === label)?.querySelector('dd')?.textContent;
+  const diagnosticDraftToken = 'diagnostics-history-only-token';
+  const diagnosticOrdinarySend = conversationSends.length;
+  const diagnosticDraftSaves = draftSaves.length;
+
+  await enterFriends([{ peerId }]);
+  const diagnosticOpen = opens.length;
+  await click(peerId);
+  (await request(opens, diagnosticOpen, [peerId, null])).resolve({
+    ...firstMessage, peerId, draft:'Черновик диагностики', draftToken:diagnosticDraftToken,
+  });
+  const openDiagnostic = await until(diagnosticButton, 'Diagnostics was unavailable in a ready history-only conversation');
+  publishDirectoryChange();
+  await delay(25);
+  check(diagnosticReads.length === 0 && !button('Отправить'), 'Opening Friends or a directory event probed the Relay');
+  openDiagnostic.click();
+  const firstDiagnostic = await request(diagnosticReads, 0, [peerId, diagnosticDraftToken]);
+  await until(() => diagnosticDialog()?.textContent.includes('Проверяем маршрут доставки…'), 'Diagnostic did not announce the active probe');
+  check(!diagnosticAction('Обновить'), 'Diagnostic allowed overlapping network operations');
+  firstDiagnostic.resolve({
+    status:'ready', currentRoute:'https://verified.example <img src=x>', backupRoute:null, availability:'unverified', roundTripMs:null,
+    pendingTexts:2, preparedPackets:7, issue:'consent-missing',
+  });
+  await until(() => diagnosticValue('Доступность Relay') === 'Не проверен', 'Unverified Relay status was absent');
+  check(diagnosticValue('Резервный маршрут') === 'Не настроен' && diagnosticValue('Время ответа Relay') === 'Не измерено' &&
+    diagnosticValue('Тексты в ожидании') === '2' && diagnosticValue('Подготовленные пакеты для устройств') === '7' &&
+    diagnosticValue('Текущий маршрут') === 'https://verified.example <img src=x>' &&
+    diagnosticDialog().textContent.includes('Для доставки нужно согласие устройств.') &&
+    !diagnosticDialog().querySelector('a,img') && !diagnosticDialog().outerHTML.includes(diagnosticDraftToken),
+    'Diagnostic conflated queue counts, fabricated a measurement, or exposed route markup or a token');
+  publishDirectoryChange();
+  await delay(25);
+  check(diagnosticReads.length === 1, 'An open diagnostics dialog probed on unrelated activity');
+
+  diagnosticAction('Обновить').click();
+  (await request(diagnosticReads, 1, [peerId, diagnosticDraftToken])).resolve({
+    status:'ready', currentRoute:'https://verified.example', backupRoute:'https://backup.example', availability:'reachable',
+    roundTripMs:18, pendingTexts:0, preparedPackets:1,
+  });
+  await until(() => diagnosticValue('Время ответа Relay') === '18 мс', 'Measured authenticated response time was not displayed');
+  check(diagnosticValue('Доступность Relay') === 'Доступен' && diagnosticValue('Резервный маршрут') === 'https://backup.example' &&
+    diagnosticValue('Тексты в ожидании') === '0' && diagnosticValue('Подготовленные пакеты для устройств') === '1',
+    'Diagnostic refresh failed to replace its snapshot');
+  const originalDiagnosticLanguage = window.desktop.getLanguage;
+  window.desktop.getLanguage = async () => 'en';
+  await initializeLanguage();
+  await until(() => diagnosticDialog()?.getAttribute('aria-label') === 'Delivery diagnostics' &&
+    diagnosticValue('Relay response time') === '18 ms', 'Diagnostic enum or measurement was not localized into English');
+  check(diagnosticValue('Relay availability') === 'Reachable' && diagnosticValue('Prepared device packets') === '1',
+    'English diagnostics omitted meaningful labels');
+  window.desktop.getLanguage = originalDiagnosticLanguage;
+  await initializeLanguage();
+  await until(() => diagnosticValue('Время ответа Relay') === '18 мс', 'Diagnostics did not return to Russian');
+  const diagnosticActions = [...diagnosticDialog().querySelectorAll('.modal-actions button')].map(node => node.getBoundingClientRect());
+  check(diagnosticActions.every(rect => rect.height >= 42) && Math.abs(
+    diagnosticActions[0].top + diagnosticActions[0].height / 2 - diagnosticActions[1].top - diagnosticActions[1].height / 2) < 1,
+    'Diagnostics footer diverged from shared action geometry');
+  diagnosticAction('Обновить').click();
+  const lateClosedDiagnostic = await request(diagnosticReads, 2, [peerId, diagnosticDraftToken]);
+  diagnosticAction('Закрыть').click();
+  await until(() => !diagnosticDialog() && document.activeElement === openDiagnostic, 'Dismissed diagnostic did not restore its toolbar focus');
+  lateClosedDiagnostic.resolve({
+    status:'ready', currentRoute:'closed diagnostic response', backupRoute:null, availability:'reachable', roundTripMs:22,
+    pendingTexts:8, preparedPackets:1,
+  });
+  await delay(30);
+  check(!diagnosticDialog() && !shown('closed diagnostic response') && conversationSends.length === diagnosticOrdinarySend &&
+    draftSaves.length === diagnosticDraftSaves, 'Closing diagnostics leaked a late response or changed the queue/draft');
+
+  showPage('profile');
+  await enterFriends([{ peerId }]);
+  const diagnosticSendOpen = opens.length;
+  await click(peerId);
+  const diagnosticDraft = 'Обычная отправка после диагностики';
+  const diagnosticSendToken = 'diagnostic-test-ordinary-send';
+  const newestDiagnosticDraftToken = 'diagnostic-newest-draft-token';
+  (await request(opens, diagnosticSendOpen, [peerId, null])).resolve({
+    ...firstMessage, peerId, draft:diagnosticDraft, draftToken:newestDiagnosticDraftToken, sendToken:diagnosticSendToken,
+  });
+  (await until(diagnosticButton, 'Diagnostics was missing beside normal send')).click();
+  (await request(diagnosticReads, 3, [peerId, newestDiagnosticDraftToken])).resolve({ status:'unavailable' });
+  await until(() => diagnosticDialog()?.textContent.includes('Не удалось проверить доставку.'), 'Unavailable probe status was missing');
+  diagnosticAction('Закрыть').click();
+  await until(() => !diagnosticDialog() && exactDraft(diagnosticDraft), 'Closing diagnostics changed the ordinary send draft');
+  check(sendEnter(), 'Ordinary Enter was changed by diagnostics');
+  (await request(conversationSends, diagnosticOrdinarySend, [peerId, diagnosticDraft, diagnosticSendToken])).resolve({
+    status:'retry-ready', sendToken:diagnosticSendToken,
+  });
+  await until(() => shown('Текущий текст остался в редакторе. Для отправки нажмите «Отправить» ещё раз.'), 'Ordinary send result was lost');
+  diagnosticButton().click();
+  const lateLockedDiagnostic = await request(diagnosticReads, 4, [peerId, newestDiagnosticDraftToken]);
+  for (const listener of listeners) listener();
+  await until(() => !diagnosticDialog() && !draftEditor(), 'Privacy clear left diagnostics visible');
+  lateLockedDiagnostic.resolve({
+    status:'ready', currentRoute:'late private diagnostic response', backupRoute:null, availability:'reachable', roundTripMs:30,
+    pendingTexts:3, preparedPackets:4,
+  });
+  await delay(30);
+  check(!diagnosticDialog() && !shown('late private diagnostic response') && !shown(diagnosticDraft) &&
+    draftSaves.length === diagnosticDraftSaves, 'Late diagnostics response leaked after the protected conversation locked');
+  delete window.desktop.readFriendsRelayDiagnostics;
+
   await enterFriends([{ peerId }]);
   const mixedOpen = opens.length;
   await click(peerId);

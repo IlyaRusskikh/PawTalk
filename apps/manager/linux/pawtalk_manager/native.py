@@ -1,6 +1,7 @@
 """Windows service/filesystem adapter for the shared durable Controller."""
 import hashlib
 import json
+import ntpath
 import os
 import re
 import shutil
@@ -482,6 +483,18 @@ class NativeRuntime:
                 or not re.fullmatch(r'[a-f0-9]{64}', operation) or not _valid_archive_deadline(deadline)
                 or not directory.name.startswith(state['project'] + '-restore-')):
             raise ValueError('Invalid Windows Relay restore candidate scope')
+        if os.name == 'nt':
+            from ctypes import create_unicode_buffer, windll
+
+            filesystem = create_unicode_buffer(32)
+            if (not re.fullmatch(r'[A-Za-z]:', directory.drive) or ':' in str(directory)[2:]
+                    or directory != Path(os.path.normpath(directory))
+                    or any(ntpath.isreserved(part) for part in directory.parts[1:])
+                    or windll.kernel32.GetDriveTypeW(directory.anchor) != 3
+                    or not windll.kernel32.GetVolumeInformationW(directory.anchor, None, 0, None, None, None,
+                                                                filesystem, len(filesystem))
+                    or filesystem.value != 'NTFS'):
+                raise ValueError('Windows Relay candidate requires an ordinary local NTFS path')
         for parent in (*reversed(directory.parents), self.control):
             info = parent.lstat()
             if (not stat.S_ISDIR(info.st_mode)
@@ -514,10 +527,13 @@ class NativeRuntime:
         except FileExistsError as error:
             raise ValueError('Windows Relay restore candidate already exists') from error
         secure(directory)
-        created = {directory}
+        # The qualified generation directory and ciphertext name together can
+        # exceed MAX_PATH on hosts using the default Windows path policy.
+        write_root = Path('\\\\?\\' + str(directory)) if os.name == 'nt' else directory
+        created = {write_root}
 
         def add_member(entry, content=None):
-            path = directory.joinpath(*entry.name.split('/'))
+            path = write_root.joinpath(*entry.name.split('/'))
             parent = path if entry.isdir() else path.parent
             pending = []
             while parent not in created:

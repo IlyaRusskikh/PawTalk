@@ -173,6 +173,27 @@ class WindowsRelayCandidateTests(unittest.TestCase):
         self.assertFalse(self.owner.exists())
         self.assert_room_unchanged()
 
+    @unittest.skipUnless(sys.platform == 'win32', 'Windows path namespaces')
+    def test_rejects_non_dos_restore_roots_before_opening_them(self):
+        for root in ('\\\\unreachable.invalid\\share\\pawtalk', '\\\\?\\' + str(self.root), str(self.root) + ':stream'):
+            with self.subTest(root=root), self.archive() as source:
+                with self.assertRaisesRegex(ValueError, 'ordinary local NTFS path'):
+                    NativeRuntime(root).import_backup(self.candidate, source, restore_operation=self.operation,
+                                                      deadline=time.monotonic() + 20)
+        self.assertFalse(self.data.exists())
+        self.assert_room_unchanged()
+
+    @unittest.skipUnless(sys.platform == 'win32', 'Windows ordinary path aliases')
+    def test_rejects_roots_that_change_meaning_in_extended_paths(self):
+        for root in (self.root.with_name(self.root.name + '.'), self.root.with_name(self.root.name + ' '),
+                     self.root / 'CON.txt' / 'room', self.root / 'LPT1' / 'room'):
+            with self.subTest(root=root), self.archive() as source:
+                with self.assertRaisesRegex(ValueError, 'ordinary local NTFS path'):
+                    NativeRuntime(root).import_backup(self.candidate, source, restore_operation=self.operation,
+                                                      deadline=time.monotonic() + 20)
+        self.assertFalse(self.data.exists())
+        self.assert_room_unchanged()
+
     def test_existing_community_restore_still_accepts_ordinary_archive(self):
         path = self.root / 'ordinary.tar'
         with self.archive(files={'state.json': b'legacy room data'}) as source:
@@ -183,5 +204,37 @@ class WindowsRelayCandidateTests(unittest.TestCase):
         self.assert_room_unchanged()
 
 
+def import_server_fixture(root, room):
+    """Stage the actual Server test database using the private import path."""
+    root = Path(root).resolve(strict=True)
+    room = Path(room).resolve(strict=True)
+    if root.name != 'recovery-installation' or room.name != 'room':
+        raise ValueError('Invalid isolated recovery test paths')
+    room = Path('\\\\?\\' + str(room))
+    runtime = NativeRuntime(root)
+    project = WindowsRelayCandidateTests.project
+    candidate = {'project': project, 'volume': project + '-restore-abcdef012345'}
+    current = runtime.data({'project': project, 'volume': project})
+    current.mkdir(parents=True)
+    runtime.control.mkdir()
+    current.joinpath('state.json').write_bytes(b'{"name":"current"}')
+    runtime.control.joinpath('runtime.json').write_text(json.dumps({'state': {'volume': project}}), encoding='utf-8')
+    # This disposable current-user fixture exercises the NTFS importer without
+    # requesting elevation or installing a service. ACL qualification is separate.
+    with (tempfile.TemporaryFile(dir=root) as stream,
+          patch('pawtalk_manager.native.admin', return_value=True),
+          patch('pawtalk_manager.native.secure'), patch('pawtalk_manager.config.secure'),
+          patch('pawtalk_manager.native.host', side_effect=AssertionError('unexpected SCM request'))):
+        with tarfile.open(fileobj=stream, mode='w', format=tarfile.GNU_FORMAT) as archive:
+            for path in sorted(room.rglob('*')):
+                archive.add(path, arcname=path.relative_to(room).as_posix(), recursive=False)
+        stream.seek(0)
+        runtime.import_backup(candidate, stream, restore_operation=WindowsRelayCandidateTests.operation,
+                              deadline=time.monotonic() + 20)
+
+
 if __name__ == '__main__':
-    unittest.main()
+    if len(sys.argv) == 4 and sys.argv[1] == 'import-server-fixture':
+        import_server_fixture(*sys.argv[2:])
+    else:
+        unittest.main()

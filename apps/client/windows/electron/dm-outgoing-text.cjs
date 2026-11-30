@@ -240,6 +240,20 @@ async function listStagedOutgoingDMText({ storage, senderProfileId, senderDevice
   });
 }
 
+async function countPendingOutgoingDMTextFromTransaction(tx, { storage, senderProfileId, senderDeviceId, recipientProfileId, nowMs }) {
+  if (![senderProfileId, senderDeviceId, recipientProfileId].every(isHexId) ||
+      recipientProfileId === senderProfileId || !isPositiveInteger(nowMs)) throw invalidQueue();
+  const owner = { senderProfileId, senderDeviceId };
+  let count = 0;
+  for (const entry of await readQueue(tx, owner)) {
+    if (!entry.startsWith(recipientProfileId)) continue;
+    const { address, key } = addressScope(queueAddress(owner, entry));
+    const prepared = await readPrepared(tx, storage, address, key, nowMs);
+    if (prepared && !prepared.staged.fileRecovery && prepared.packet.receiptDigest === null) count++;
+  }
+  return count;
+}
+
 // This is historical evidence. It does not authorize sending an expired
 // ciphertext or advancing its ratchet.
 async function readOutgoingDMTextEvidenceFromTransaction(tx, input) {
@@ -252,4 +266,4 @@ async function readOutgoingDMTextEvidenceFromTransaction(tx, input) {
 }
 
 module.exports = { stageOutgoingDMText, stageOutgoingDMFileRecovery, readStagedOutgoingDMTextFromTransaction, listStagedOutgoingDMText,
-  readOutgoingDMTextEvidenceFromTransaction };
+  countPendingOutgoingDMTextFromTransaction, readOutgoingDMTextEvidenceFromTransaction };

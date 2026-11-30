@@ -130,6 +130,17 @@ type FriendsAlternateInvitationsResult = { status: 'ready'; items: FriendsAltern
 type FriendsAlternateInvitationAcceptResult = { status: 'accepted' | 'unavailable' | 'locked' };
 type FriendsAlternateSendTarget = { status: 'ready'; token: string; label: string };
 type FriendsAlternateSendTargetResult = FriendsAlternateSendTarget | { status: 'unavailable' | 'locked' };
+type FriendsRelayDiagnostics = {
+  status: 'ready';
+  currentRoute: string | null;
+  backupRoute: string | null;
+  availability: 'not-configured' | 'unverified' | 'reachable' | 'unavailable';
+  roundTripMs: number | null;
+  pendingTexts: number;
+  preparedPackets: number;
+  issue?: 'consent-missing' | 'route-inactive' | 'relay-denied' | 'relay-unavailable';
+};
+type FriendsRelayDiagnosticsResult = FriendsRelayDiagnostics | { status: 'unavailable' | 'locked' };
 type FriendsConversationUpdatesResult = {
   status: 'ready';
   items: Extract<FriendsHistoryPage, { status: 'ready' }>['items'];
@@ -222,6 +233,7 @@ interface Window {
     acceptFriendsAlternateInvitation?(peerId: string, token: string): Promise<FriendsAlternateInvitationAcceptResult>;
     listFriendsAlternateSendTarget?(peerId: string, token: string): Promise<FriendsAlternateSendTargetResult>;
     sendFriendsAlternateText?(peerId: string, text: string, token: string): Promise<FriendsConversationSendResult>;
+    readFriendsRelayDiagnostics?(peerId: string, token: string): Promise<FriendsRelayDiagnosticsResult>;
     readFriendsConversationUpdates?(peerId: string, token: string, cursor: string, attachmentMessageIds?: string[]): Promise<FriendsConversationUpdatesResult>;
     readFriendsDeliveryStatuses?(peerId: string, token: string, messageIds: string[]): Promise<FriendsConversationDeliveryResult>;
     listFriendsConversations?(cursor?: string | null): Promise<FriendsConversationPage>;

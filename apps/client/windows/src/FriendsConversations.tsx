@@ -11,7 +11,7 @@ import { FriendsDirectory, type FriendsDirectoryAccess } from './FriendsDirector
 import { FriendsDraftEditor, type FriendsReplyTarget } from './FriendsDraftEditor';
 import { FriendsHistorySearch, FriendsRailSearchButton, type FriendsHistorySearchTarget } from './FriendsHistorySearch';
 import { FriendsInteractiveCard, type FriendsInteractiveAction, type FriendsInteractiveCreation } from './FriendsInteractiveCard';
-import { FriendsDeliveryButton, FriendsDeliveryDialog } from './FriendsMessageDelivery';
+import { FriendsDeliveryButton, FriendsDeliveryDialog, FriendsRelayDiagnosticsDialog } from './FriendsMessageDelivery';
 import { FriendsNotificationDialog, type FriendsNotificationsAccess } from './FriendsNotificationDialog';
 import { FriendsRelationshipDialog, type FriendsRelationshipAccess, type RelationshipAction } from './FriendsRelationshipDialog';
 import { t } from './i18n';
@@ -40,6 +40,7 @@ export type FriendsHistoryAccess = {
   actOnInteractiveMessage?: NonNullable<NonNullable<Window['desktop']>['actOnFriendsInteractiveMessage']>;
   createInteractiveMessage?: NonNullable<NonNullable<Window['desktop']>['createFriendsInteractiveMessage']>;
   readDelivery?: NonNullable<NonNullable<Window['desktop']>['readFriendsDeliveryStatuses']>;
+  readRelayDiagnostics?: NonNullable<NonNullable<Window['desktop']>['readFriendsRelayDiagnostics']>;
   readUpdates?: NonNullable<NonNullable<Window['desktop']>['readFriendsConversationUpdates']>;
   onActivity?(callback: () => void): () => void;
   search?: NonNullable<NonNullable<Window['desktop']>['searchFriendsHistory']>;
@@ -189,8 +190,16 @@ function updatedHistory(previous: HistoryView, page: Extract<FriendsHistoryPage,
   };
 }
 
+type RelayDiagnosticsScope = {
+  peerId: string;
+  draftToken: string;
+  epoch: number;
+  trigger: HTMLButtonElement;
+  reading: boolean;
+};
+
 export function FriendsConversations({ list, read, open, resume, markRead, setAlias, setFavorite, setHidden, saveDraft, send, alternateDevices, alternateInvitations, alternateSend, readDelivery,
-  readUpdates, onActivity, search, actOnInteractiveMessage, createInteractiveMessage,
+  readUpdates, readRelayDiagnostics, onActivity, search, actOnInteractiveMessage, createInteractiveMessage,
   removeMessage, clearHistory, copyText, saveAttachment, previewAttachment, downloadAttachment, queueAttachment, retryAttachment, setBookmark, listBookmarks,
   notifications, relationship, initialize, onClear, contacts,
   runConversationOperation, railSearchHost, acceptedPeer }: FriendsHistoryAccess & {
@@ -234,6 +243,9 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
     task: Promise<FriendsAlternateInvitationsResult> } | undefined>(undefined);
   const restoreAlternateFocus = useRef<HTMLButtonElement | null>(null);
   const [deliveryId, setDeliveryId] = useState<string | null>(null);
+  const [relayDiagnostics, setRelayDiagnostics] = useState<{ scope: RelayDiagnosticsScope; result?: FriendsRelayDiagnosticsResult }>();
+  const relayDiagnosticsScope = useRef<RelayDiagnosticsScope | undefined>(undefined);
+  const restoreDiagnosticsFocus = useRef<HTMLButtonElement | null>(null);
   const [relationshipAction, setRelationshipAction] = useState<RelationshipAction | null>(null);
   const [bookmarkError, setBookmarkError] = useState(false);
   const [searching, setSearching] = useState(false);
@@ -413,6 +425,9 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
       setAlternateNotice(undefined);
       setAddressedTarget(undefined);
       restoreAlternateFocus.current = null;
+      relayDiagnosticsScope.current = undefined;
+      restoreDiagnosticsFocus.current = null;
+      setRelayDiagnostics(undefined);
       setDeliveryId(null);
       setRelationshipAction(null);
       setBookmarkError(false);
@@ -648,6 +663,9 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
     setAlternateNotice(undefined);
     setAddressedTarget(undefined);
     restoreAlternateFocus.current = null;
+    relayDiagnosticsScope.current = undefined;
+    restoreDiagnosticsFocus.current = null;
+    setRelayDiagnostics(undefined);
     deliveryTrigger.current = null;
     setDeliveryId(null);
     setRelationshipAction(null);
@@ -1518,6 +1536,60 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
     }
   }, [alternatePicker, showAlternatePicker]);
 
+  function diagnosticsCurrent(scope: RelayDiagnosticsScope, current: View | null) {
+    return relayDiagnosticsScope.current === scope && scope.epoch === request.current &&
+      current?.kind === 'conversation' && current.status === 'ready' && current.peerId === scope.peerId &&
+      current.draftToken === scope.draftToken;
+  }
+
+  async function refreshRelayDiagnostics(scope: RelayDiagnosticsScope) {
+    const mayRead = () => mounted.current && diagnosticsCurrent(scope, liveView.current) &&
+      !document.hidden && document.hasFocus();
+    if (!readRelayDiagnostics || !mayRead() || scope.reading) return;
+    scope.reading = true;
+    setRelayDiagnostics({ scope });
+    try {
+      const result = await readRelayDiagnostics(scope.peerId, scope.draftToken);
+      if (!mayRead()) return;
+      if (result.status === 'locked') close();
+      else setRelayDiagnostics({ scope, result });
+    } catch {
+      if (mayRead()) setRelayDiagnostics({ scope, result: { status: 'unavailable' } });
+    } finally {
+      scope.reading = false;
+    }
+  }
+
+  function openRelayDiagnostics(trigger: HTMLButtonElement) {
+    if (!readRelayDiagnostics || relayDiagnosticsScope.current ||
+        view?.kind !== 'conversation' || view.status !== 'ready' || !view.draftToken ||
+        pending.current || writeInFlight.current || searchInFlight.current ||
+        document.hidden || !document.hasFocus()) return;
+    const scope: RelayDiagnosticsScope = { peerId: view.peerId, draftToken: view.draftToken,
+      epoch: request.current, trigger, reading: false };
+    relayDiagnosticsScope.current = scope;
+    void refreshRelayDiagnostics(scope);
+  }
+
+  function dismissRelayDiagnostics(scope: RelayDiagnosticsScope) {
+    if (!diagnosticsCurrent(scope, liveView.current)) return;
+    if (!document.hidden && document.hasFocus()) restoreDiagnosticsFocus.current = scope.trigger;
+    relayDiagnosticsScope.current = undefined;
+    setRelayDiagnostics(undefined);
+  }
+
+  const showRelayDiagnostics = !!(readRelayDiagnostics && relayDiagnostics && diagnosticsCurrent(relayDiagnostics.scope, view));
+  useLayoutEffect(() => {
+    if (relayDiagnostics && !showRelayDiagnostics) {
+      relayDiagnosticsScope.current = undefined;
+      setRelayDiagnostics(undefined);
+    }
+    if (!relayDiagnostics && restoreDiagnosticsFocus.current) {
+      restoreDiagnosticsFocus.current.focus();
+      restoreDiagnosticsFocus.current = null;
+    }
+  }, [relayDiagnostics, showRelayDiagnostics]);
+
   function openRelationship(action: RelationshipAction, trigger: HTMLButtonElement) {
     if (pending.current || writeInFlight.current || searchInFlight.current || document.hidden || !document.hasFocus()) return;
     relationshipTrigger.current = trigger;
@@ -1683,6 +1755,10 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
             <Button type="button" className="friends-bookmarks-open" aria-haspopup="dialog"
               aria-disabled={writingConversation || searching || undefined}
               onClick={event => openBookmarks(event.currentTarget)}>{t('Закладки сообщений')}</Button>}
+          {view.kind === 'conversation' && view.status === 'ready' && view.draftToken && readRelayDiagnostics &&
+            <Button type="button" className="friends-relay-diagnostics-open" aria-haspopup="dialog"
+              aria-disabled={writingConversation || searching || undefined}
+              onClick={event => openRelayDiagnostics(event.currentTarget)}>{t('Диагностика доставки')}</Button>}
           {view.kind === 'conversation' && view.status === 'ready' && view.sendToken && alternateDevices &&
             <Button type="button" aria-haspopup="dialog" aria-disabled={writingConversation || searching || undefined}
               onClick={event => openAlternatePicker('outgoing', event.currentTarget)}>{t('Другое устройство')}</Button>}
@@ -1980,6 +2056,9 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
           setRelationshipAction(null);
         }}
         onSuccess={close}/>}
+      {showRelayDiagnostics && relayDiagnostics && <FriendsRelayDiagnosticsDialog result={relayDiagnostics.result}
+        onClose={() => dismissRelayDiagnostics(relayDiagnostics.scope)}
+        onRefresh={() => void refreshRelayDiagnostics(relayDiagnostics.scope)}/>}
       {showAlternatePicker && <FriendsAlternateDevicesDialog key={alternatePicker.mode}
         peerId={alternatePicker.peerId} sendToken={alternatePicker.sendToken} {...alternateAccess}
         isCurrent={isAlternatePickerCurrent} onLocked={close}

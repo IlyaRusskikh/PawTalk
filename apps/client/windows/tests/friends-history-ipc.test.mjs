@@ -37,6 +37,7 @@ const alternateInvitationsChannel = 'friends-alternate-invitations';
 const alternateAcceptChannel = 'friends-alternate-accept';
 const alternateSendTargetChannel = 'friends-alternate-send-target';
 const alternateSendChannel = 'friends-alternate-send';
+const relayDiagnosticsChannel = 'friends-relay-diagnostics';
 const copyTextChannel = 'friends-message-text-copy';
 const saveAttachmentChannel = 'friends-attachment-save';
 const queueAttachmentChannel = 'friends-attachment-queue';
@@ -93,6 +94,7 @@ function fixture(read = async () => page, mayReply = () => true,
       acceptAlternateInvitation: attachment.alternateAccept,
       listAlternateSendTarget: attachment.alternateSendTarget,
       sendAlternateText: attachment.alternateSend,
+      relayDiagnostics: attachment.relayDiagnostics,
       saveAttachment: attachment.save,
       requestAttachmentDownload: attachment.requestDownload,
       queueAttachment: attachment.queue,
@@ -218,7 +220,7 @@ function fixture(read = async () => page, mayReply = () => true,
     contactsChannel, aliasChannel, favoriteChannel, hiddenChannel,
     requestsChannel, resolveRequestChannel, blockedChannel, relationshipGetChannel, relationshipChangeChannel,
     initializeChannel, alternateDevicesChannel, alternateRequestChannel, alternateInvitationsChannel, alternateAcceptChannel,
-    alternateSendTargetChannel, alternateSendChannel, copyTextChannel, saveAttachmentChannel, requestDownloadChannel,
+    alternateSendTargetChannel, alternateSendChannel, relayDiagnosticsChannel, copyTextChannel, saveAttachmentChannel, requestDownloadChannel,
     queueAttachmentChannel, retryAttachmentChannel, previewAttachmentChannel]);
   const handler = handlers.get(channel);
   return {
@@ -232,6 +234,7 @@ function fixture(read = async () => page, mayReply = () => true,
     alternateAccept: (...args) => handlers.get(alternateAcceptChannel)(event, ...args),
     alternateSendTarget: (...args) => handlers.get(alternateSendTargetChannel)(event, ...args),
     alternateSend: (...args) => handlers.get(alternateSendChannel)(event, ...args),
+    relayDiagnostics: (...args) => handlers.get(relayDiagnosticsChannel)(event, ...args),
     copyText: (...args) => handlers.get(copyTextChannel)(event, ...args),
     saveAttachment: (...args) => handlers.get(saveAttachmentChannel)(event, ...args),
     requestDownload: (...args) => handlers.get(requestDownloadChannel)(event, ...args),
@@ -875,4 +878,23 @@ test('addressed text IPC exposes an opaque capability and keeps quotes and raw d
   assert.deepEqual(await api.alternateSend(send), { status: 'locked' });
   assert.deepEqual(await api.alternateSendTarget({ peerId, token }), { status: 'locked' });
   assert.equal(alternateSend.mock.callCount(), 1);
+});
+
+test('Relay diagnostics IPC accepts only the conversation capability and hides a late result', async t => {
+  let current = true;
+  const token = 'f'.repeat(32);
+  const payload = { peerId: request.peerId, token };
+  const relayDiagnostics = t.mock.fn(async (input, confirm) => {
+    assert.deepEqual(input, payload);
+    assert.equal(confirm(), true);
+    current = false;
+    return { status: 'ready', currentRoute: 'https://relay.pawtalk.net' };
+  });
+  const api = fixture(undefined, undefined, undefined,
+    { capture: () => ({ confirm: () => current }), relayDiagnostics });
+  assert.deepEqual(await api.relayDiagnostics({ ...payload, origin: 'https://external.invalid' }), { status: 'unavailable' });
+  assert.deepEqual(await api.relayDiagnostics(payload, 'extra'), { status: 'unavailable' });
+  assert.equal(relayDiagnostics.mock.callCount(), 0);
+  assert.deepEqual(await api.relayDiagnostics(payload), { status: 'locked' });
+  assert.equal(relayDiagnostics.mock.callCount(), 1);
 });

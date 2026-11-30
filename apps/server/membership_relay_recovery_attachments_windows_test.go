@@ -252,3 +252,61 @@ func TestRecoveredWindowsRelayVerifierWorkerProcess(t *testing.T) {
 	}
 	t.Skip("worker subprocess fixture")
 }
+
+// This subprocess creates the stopped source material for the native Manager
+// restore fixture. It does not run the verification command under test.
+func TestWindowsRelayRecoveryCandidateFixture(t *testing.T) {
+	if len(os.Args) != 4 || os.Args[2] != "--" {
+		return
+	}
+	root := os.Args[3]
+	if !filepath.IsAbs(root) || filepath.Base(root) != "recovery-source" {
+		t.Fatal("invalid isolated recovery source directory")
+	}
+	fixture, mailbox, request, staging, _ := testRelayAttachmentCheckpoint(t)
+	body := []byte("synthetic retired checkpoint ciphertext")
+	reserved := reserveTestCheckpointAttachment(t, fixture, mailbox, body)
+	if _, err := mailbox.upload(t.Context(), fixture.binding, fixture.senderToken, reserved.ID, int64(len(body)),
+		attachmentTestBody(bytes.NewReader(body))); err != nil {
+		t.Fatal(err)
+	}
+	checkpoint, err := mailbox.gate.produceSQLiteCheckpoint(t.Context(), staging, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := staging.ReadFile(filepath.Join(request.OperationID, relaySQLiteCheckpointFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "retired.sqlite"), snapshot, 0600); err != nil {
+		t.Fatal(err)
+	}
+	room := filepath.Join(root, "room")
+	payload := filepath.Join(room, "relay-payload-"+fixture.scope.RelayID+"-"+fixture.scope.GenerationID)
+	if err := os.MkdirAll(payload, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mailbox.gate.authority.db.ExecContext(t.Context(), "VACUUM INTO ?", filepath.Join(room, membershipDatabaseFile)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(room, "state.json"), []byte("{}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	id := hex.EncodeToString(reserved.ID[:])
+	if err := os.WriteFile(filepath.Join(payload, id), body, 0600); err != nil {
+		t.Fatal(err)
+	}
+	digest := sha256.Sum256(body)
+	proof, err := json.Marshal(struct {
+		RelayID, GenerationID, SQLiteSHA256 string
+		Head                                relayHostAuthorityHead
+		Attachments                         []relayAttachmentCheckpointEntry
+	}{fixture.scope.RelayID, fixture.scope.GenerationID, checkpoint.SHA256, request.Head,
+		[]relayAttachmentCheckpointEntry{{ID: id, Size: int64(len(body)), SHA256: hex.EncodeToString(digest[:])}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "expected.json"), proof, 0600); err != nil {
+		t.Fatal(err)
+	}
+}

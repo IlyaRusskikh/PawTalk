@@ -7,6 +7,7 @@ const { openRelayMailbox } = require('../electron/dm-relay-mailbox.cjs');
 const { createDMSignalBinding, provisionDMSignalPreKeys } = require('../electron/dm-signal-binding.cjs');
 const { listStagedOutgoingDMText } = require('../electron/dm-outgoing-text.cjs');
 const { createFriendsNativeConsentProvider } = require('../electron/friends-native-consent-provider.cjs');
+const { createFriendsRelayDiagnostics } = require('../electron/friends-relay-diagnostics.cjs');
 const { createNativeFriendsDirectMessaging } = require('../electron/friends-native-direct-messaging.cjs');
 const { readPendingSiblingConsentIntentsFromTransaction } = require('../electron/friends-accepted-consent.cjs');
 const { listPendingFriendsTextFromTransaction } = require('../electron/friends-pending-text.cjs');
@@ -195,7 +196,7 @@ async function runNativeTextFanout({ api, fixture, sender, recipients, route: in
         if (selected) interactiveAddresses.set(address.envelopeId, address);
         return selected;
       } },
-    } : messaging);
+    } : messaging, undefined, createFriendsRelayDiagnostics({ devices: party.devices, consent, clock: operationClock }));
     runtimes.set(party, { lease, history });
     const peer = party === sender ? recipients[0] : sender;
     assert.equal((await history.getRelationship({ peerId: peer.local.profileId })).relationship, 'friends');
@@ -574,6 +575,14 @@ async function runNativeTextFanout({ api, fixture, sender, recipients, route: in
       assert.equal(ordinary.status, 'queued');
       ordinaryId = ordinary.messageId;
       const current = await history.conversation({ peerId });
+      const beforeAddressed = await history.relayDiagnostics({ peerId, token: current.draftToken }, () => true);
+      assert.equal(beforeAddressed.status, 'ready');
+      assert.equal(beforeAddressed.currentRoute, route.origin);
+      assert.equal(beforeAddressed.backupRoute, null);
+      assert.equal(beforeAddressed.availability, 'reachable');
+      assert.ok(Number.isSafeInteger(beforeAddressed.roundTripMs) && beforeAddressed.roundTripMs >= 0);
+      assert.equal(beforeAddressed.pendingTexts, 1);
+      assert.equal(beforeAddressed.preparedPackets, 0);
       assert.deepEqual(await history.saveConversationDraft({ peerId, token: current.draftToken, text }), { status: 'saved' });
       const targetChoice = await history.listAlternateSendTarget({ peerId, token: current.sendToken }, () => true);
       assert.equal(targetChoice.status, 'ready');
@@ -617,6 +626,9 @@ async function runNativeTextFanout({ api, fixture, sender, recipients, route: in
       assert.equal(again.messageId, messageId, 'the cold retry must not prepare another message');
       assert.deepEqual(await history.saveConversationDraft({ peerId, token: reopened.draftToken, text: '' }), { status: 'saved' });
       assert.deepEqual(await readOutgoing(packet.address), staged);
+      const duringAddressed = await history.relayDiagnostics({ peerId, token: reopened.draftToken }, () => true);
+      assert.equal(duringAddressed.pendingTexts, 1);
+      assert.equal(duringAddressed.preparedPackets, 1);
     }
     const targetHistory = await startHistory(target, false);
     const settled = await waitForReceipt(target, packet.address, targetHistory);
