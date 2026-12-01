@@ -853,6 +853,11 @@ class Runtime:
         if self.control is not None and args[0] in ('up', 'start', 'restart'):
             fenced = require_compatible_relay_server(self.control, state, windows=False)
             if fenced:
+                floor = read_relay_recovery_floor(self.control)
+                if floor is not None and floor['schema'] == 2 and 'wipe' in floor['authority']:
+                    from .relay_checkpoint_storage import read_wipe
+                    if read_wipe(floor['authority'])['phase'] == 'cleaning':
+                        raise ValueError('Complete the confirmed Relay wipe before restarting this room')
                 if not _RELAY_DOCKER_SCOPE.get():
                     with self.relay_reset_daemon():
                         return self.compose(state, config, *args, _override=_override)
@@ -1086,6 +1091,8 @@ class Runtime:
             raise ValueError('Missing matching Relay recovery authority')
         require_relay_recovery_artifact(floor, state, windows=False)
         authority = floor['authority']
+        if 'wipe' in authority:
+            raise ValueError('Relay is disabled by the confirmed Host wipe')
         if 'relayId' in authority and authority['relayId'] != binding['relayId']:
             raise ValueError('Relay Compose identity does not match the registered authority')
         if genesis_operation is not None:

@@ -218,6 +218,14 @@ MESSAGES = {
  'tui_relay_quarantined':('Карантин включён','Quarantine is in effect'),
  'tui_relay_transition':('Переход не завершён','Transition incomplete'),
  'tui_relay_checkpoint':('Есть контрольная точка','Checkpoint recorded'),
+ 'tui_relay_wiping':('Очистка Relay не завершена','Relay wipe incomplete'),
+ 'tui_relay_disabled':('Relay отключён после очистки','Relay disabled after wipe'),
+ 'tui_relay_wipe':('Очистить и отключить Relay','Wipe and disable Relay'),
+ 'tui_relay_wipe_resume':('Продолжить очистку Relay','Resume Relay wipe'),
+ 'tui_relay_wipe_confirm':('Очередь, вложения и допуски поколения {generation} будут удалены из этой комнаты. Операцию нельзя отменить. Relay останется отключён, резервные копии и локальная история сохранятся.',
+                           'Queue data, attachments and grants for generation {generation} will be deleted from this room. This action cannot be undone. Relay will remain disabled. Backups and local message history will be kept.'),
+ 'tui_relay_wipe_resume_confirm':('Продолжить ранее подтверждённую очистку поколения {generation}? Relay останется отключён.',
+                                  'Resume the previously confirmed wipe for generation {generation}? Relay will remain disabled.'),
  'tui_relay_guide_not_installed':('Установка комнаты доступна в обзоре Manager.','Room setup is available in Manager Overview.'),
  'tui_relay_guide_not_configured':('Если Relay планировалось использовать, уточните его настройку у администратора хоста.','If Relay was expected, check its setup with the host administrator.'),
  'tui_relay_guide_unavailable':('Обновите обзор. Если запись по-прежнему недоступна, передайте диагностический код администратору хоста.','Refresh the overview. If the record remains unavailable, share the diagnostic code with the host administrator.'),
@@ -441,7 +449,7 @@ TUI_SECTIONS = (
 )
 TUI_CONFIRMATIONS = {'tui_stop':'stop','tui_backup':'tui_backup_confirm'}
 TUI_RELAY_STATES = frozenset(('not-installed', 'not-configured', 'unavailable',
-                              'quarantined', 'transition', 'checkpoint'))
+                              'quarantined', 'transition', 'checkpoint', 'wiping', 'disabled'))
 RELAY_SUPERVISOR_STATES = frozenset(('active', 'inactive', 'failed', 'activating', 'deactivating',
                                     'reloading', 'maintenance', 'refreshing'))
 
@@ -777,15 +785,15 @@ def tui_relay_supervisor_snapshot(execute):
 def _tui_relay_supervisor_read(execute):
     if WINDOWS:
         state, observation = _tui_relay_host_observation(execute)
-        return (state, 'unsupported', False, False), observation
+        return (state, 'unsupported', False, False), observation, None
     if sys.platform != 'linux':
-        return ('unavailable', 'unsupported', False, False), None
+        return ('unavailable', 'unsupported', False, False), None, None
     code, output = execute('relay-authority', 'status')
     if code == 0:
         try:
             result = json.loads(output)
             fields = {'hostState', 'supervisorState', 'startAllowed', 'mailboxReadiness'}
-            if (isinstance(result, dict) and fields <= result.keys() <= fields | {'registerAllowed', 'runtimeObservation'}
+            if (isinstance(result, dict) and fields <= result.keys() <= fields | {'registerAllowed', 'runtimeObservation', 'wipeReview'}
                     and isinstance(result['hostState'], str) and result['hostState'] in TUI_RELAY_STATES
                     and isinstance(result['supervisorState'], str)
                     and (result['supervisorState'] in RELAY_SUPERVISOR_STATES or result['supervisorState'] == 'unregistered')
@@ -800,10 +808,11 @@ def _tui_relay_supervisor_read(execute):
                             observation = validate_runtime_projection(result['runtimeObservation'], now_ms=time.time_ns() // 1_000_000)
                         except (ImportError, ValueError):
                             pass
-                    return (result['hostState'], result['supervisorState'], result['startAllowed'], register_allowed), observation
+                    return ((result['hostState'], result['supervisorState'], result['startAllowed'], register_allowed),
+                            observation, result.get('wipeReview'))
         except (ValueError, RecursionError):
             pass
-    return (tui_relay_host_state(execute), 'unavailable', False, False), None
+    return (tui_relay_host_state(execute), 'unavailable', False, False), None, None
 
 
 def _tui_relay_metrics(observation, lang):
@@ -1056,6 +1065,17 @@ def _tui_relay_intake_action(execute):
     return ('resume' if result['mode'] == 'paused-ingress' else 'pause'), result['runtimeId']
 
 
+def _tui_relay_wipe_action(result, state, service):
+    if WINDOWS or sys.platform != 'linux' or state not in ('checkpoint', 'quarantined', 'wiping') or service not in ('inactive', 'failed'):
+        return None
+    if (not isinstance(result, dict) or result.keys() != {'proposal', 'mode', 'generation'}
+            or result['mode'] != ('resume' if state == 'wiping' else 'new')
+            or any(not isinstance(result[key], str) or not re.fullmatch(r'[a-f0-9]{64}', result[key])
+                   for key in ('proposal', 'generation'))):
+        return None
+    return ('wipe_resume' if result['mode'] == 'resume' else 'wipe'), result['proposal'], result['generation']
+
+
 def tui_relay_overview(execute, ui):
     lang = ui.lang
     guide_label = text('tui_relay_guide',lang)
@@ -1067,7 +1087,7 @@ def tui_relay_overview(execute, ui):
     refresh = True
     while True:
         if refresh:
-            snapshot, observation = _tui_relay_supervisor_read(execute)
+            snapshot, observation, wipe_review = _tui_relay_supervisor_read(execute)
             state, service, _, _ = snapshot
             suffix = state.replace('-', '_')
             host = text('tui_relay_host',lang).format(status=text(f'tui_relay_{suffix}',lang))
@@ -1081,19 +1101,22 @@ def tui_relay_overview(execute, ui):
                                in ('running', 'paused-ingress'))
             intake = (_tui_relay_intake_action(execute) if observes_intake and state == 'checkpoint'
                       and (WINDOWS or service == 'active') else None)
+            wipe = _tui_relay_wipe_action(wipe_review, state, service)
         items = [text('tui_refresh',lang), guide_label]
         if WINDOWS or service != 'unsupported':
             items.append(progress)
         base_items = len(items)
         available = (*actions, *archive_actions, *((reset[0],) if reset is not None else ()),
-                     *(('intake_' + intake[0],) if intake is not None else ()))
+                     *(('intake_' + intake[0],) if intake is not None else ()), *((wipe[0],) if wipe is not None else ()))
         items.extend(text(f'tui_relay_{action}',lang) for action in available)
         capacity_index = len(items)
         items.append(capacity)
-        details = (community, host, supervisor, *_tui_relay_runtime_state(observation, lang))
-        if not actions and intake is None:
+        details = (community, host, supervisor)
+        if state not in ('wiping', 'disabled'):
+            details += _tui_relay_runtime_state(observation, lang)
+        if not actions and intake is None and wipe is None and state != 'disabled':
             details += (text('tui_relay_control_unavailable', lang),)
-        elif intake is None:
+        elif intake is None and state not in ('wiping', 'disabled'):
             details += (text('tui_relay_pause_unavailable', lang),)
         if _tui_relay_observation_fresh(observation):
             if observation['metrics'] or 'disk' in observation:
@@ -1138,6 +1161,13 @@ def tui_relay_overview(execute, ui):
         else:
             action = available[choice-base_items]
             label = items[choice]
+            if wipe is not None and action == wipe[0]:
+                _, proposal, generation = wipe
+                if ui.approve(label, text(f'tui_relay_{action}_confirm', lang).format(generation=generation[:12])):
+                    ui.run(label, ('relay-authority', 'wipe-confirmed', '--proposal', proposal, '--yes'))
+                    selected = 0
+                    refresh = True
+                continue
             if intake is not None and action == 'intake_' + intake[0]:
                 if ui.approve(label, text(f'tui_relay_{action}_confirm', lang)):
                     code, _ = execute('relay-intake', intake[0], '--runtime', intake[1])
@@ -1707,6 +1737,13 @@ def _relay_authority_status(controller):
         'registerAllowed': register_allowed,
         'mailboxReadiness': 'unverified',
     }
+    if (registered is not None and supervisor in ('inactive', 'failed') and result['hostState'] in ('checkpoint', 'quarantined', 'wiping')
+            and bundles.has_linux_relay_modules()):
+        try:
+            from .relay_checkpoint_storage import preview_linux_wipe
+            result['wipeReview'] = preview_linux_wipe(controller, lambda: _relay_stopped_supervisor(controller))
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+            pass
     if (bundles.has_linux_relay_modules() and registered is not None and supervisor == 'active' and
             result['hostState'] == 'checkpoint'):
         try:
@@ -1867,6 +1904,17 @@ def relay_authority_command(controller, args):
     if args.action == 'reset':
         controller.reset_relay_authority(args.previous_relay_id, args.previous_generation,
                                          args.relay_id, args.generation)
+        return 0
+    if args.action in ('wipe-proposal', 'wipe-confirmed'):
+        _require_relay_systemd(args)
+        from .relay_checkpoint_storage import confirm_linux_wipe, preview_linux_wipe
+
+        def stopped_supervisor():
+            return _relay_stopped_supervisor(controller)
+
+        result = (preview_linux_wipe(controller, stopped_supervisor) if args.action == 'wipe-proposal'
+                  else confirm_linux_wipe(controller, args.proposal, stopped_supervisor))
+        print(json.dumps(result, separators=(',', ':')))
         return 0
     if args.action in ('reset-proposal', 'reset-confirmed'):
         _require_relay_systemd(args)
@@ -2075,6 +2123,10 @@ def arguments(argv):
     room_candidate.add_argument('--room-byte-limit', type=int, default=64 * 1024**3)
     for name in ('register', 'start', 'stop', 'restart', 'status', 'supervise'):
         relay_action.add_parser(name)
+    relay_action.add_parser('wipe-proposal', help='Review an exact stopped Relay generation before deleting its data')
+    wipe = relay_action.add_parser('wipe-confirmed', help='Delete data of the confirmed stopped Relay generation and disable it')
+    wipe.add_argument('--proposal', required=True)
+    wipe.add_argument('--yes', action='store_true', required=True)
     uninstall = sub.add_parser('uninstall')
     uninstall.add_argument('--keep-data',action='store_true',required=True)
     uninstall.add_argument('--yes',action='store_true')

@@ -334,6 +334,9 @@ def _read_relay_overview_locked(directory, *, windows=False):
     require_relay_recovery_artifact(floor, installed, windows=windows)
 
     authority = floor['authority']
+    if not windows and sys.platform == 'linux' and 'wipe' in authority:
+        from .relay_checkpoint_storage import read_wipe
+        return ('wiping' if read_wipe(authority)['phase'] == 'cleaning' else 'disabled'), None
     required = {'relayId', 'generation', 'committed', 'pending'}
     if (not required <= authority.keys() <= required | {'genesisAvailable', 'quarantined', 'reset'}
             or any(not _relay_observation_matches(authority[key], r'[a-f0-9]{64}')
@@ -1706,6 +1709,13 @@ class Controller:
             # that may itself need operation.lock for authenticated IPC.
             with self.relay_recovery.reset_runtime_lease():
                 self.require_no_stranded_relay_reset()
+                if sys.platform == 'linux' and not WINDOWS and 'wipe' in floor['authority']:
+                    from .relay_checkpoint_storage import read_wipe
+                    if read_wipe(floor['authority'])['phase'] != 'disabled':
+                        raise ValueError('Complete the confirmed Relay wipe before restoring Community')
+                    # The prior disabled scope and its evidence stay on the
+                    # host. Import Community without issuing Relay authority.
+                    return self._import_snapshot(meta, archive, resume=resume)
                 self.relay_recovery._quarantine_restore_locked()
                 authority = floor['authority']
                 if sys.platform == 'linux' and not WINDOWS and 'relayId' in authority:
@@ -2050,6 +2060,11 @@ class Controller:
         shutil.rmtree(target)
 
     def update_server(self,manifest,local=False):
+        if sys.platform == 'linux' and not WINDOWS:
+            floor = read_relay_recovery_floor(self.directory)
+            if floor is not None and floor['schema'] == 2 and 'wipe' in floor['authority']:
+                from .relay_checkpoint_storage import require_no_pending_wipe
+                require_no_pending_wipe(self.directory)
         self.recover()
         state,config = self.state(),self.config()
         if local and (not WINDOWS or manifest.get('_local') is not True): raise ValueError('Local packages require explicit Windows approval')

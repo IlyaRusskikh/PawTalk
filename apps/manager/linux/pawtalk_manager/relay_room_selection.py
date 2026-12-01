@@ -141,6 +141,8 @@ def select_relay_recovery_community(controller, operation, *, deadline, expected
             or expected_candidate is not None and not _hex(expected_candidate, 64)):
         raise ValueError('Invalid Relay room selection arguments')
     with lock(controller.relay_recovery.lock_file, timeout=0), _selection_leases(controller):
+        from .relay_checkpoint_storage import require_no_pending_wipe
+        require_no_pending_wipe(controller.directory)
         entry = _selection_journal(controller)
         if entry is not None:
             if entry['candidate']['checkpointOperation'] != operation:

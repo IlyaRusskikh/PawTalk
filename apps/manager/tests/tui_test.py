@@ -46,7 +46,7 @@ class TerminalMenuTests(unittest.TestCase):
                            'state': {'desiredMode': 'running', 'appliedMode': 'running', 'health': 'unknown', 'pressure': 'unknown'}}
             ui = SimpleNamespace(lang=lang, choose=choose, approve=lambda *_: True,
                                  show=lambda title, body: messages.append((title, body)))
-            with (patch.object(cli, '_tui_relay_supervisor_read', return_value=(('checkpoint', 'active', False, False), observation)),
+            with (patch.object(cli, '_tui_relay_supervisor_read', return_value=(('checkpoint', 'active', False, False), observation, None)),
                   patch.object(cli, 'tui_status', return_value='community'),
                   patch.object(cli, 'tui_relay_archive_actions', return_value={}),
                   patch.object(cli, 'tui_relay_reset_action', return_value=None)):
