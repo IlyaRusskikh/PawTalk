@@ -7,6 +7,9 @@ const { createProtectedRelayOperatorActions } = require('../electron/protected-r
 const { createPinnedFixtureFetch } = require('../scripts/protected-fixture-fetch.cjs');
 
 const data = JSON.parse(readFileSync(0, 'utf8'));
+// The Go fixture moves across an audit window without waiting on wall time.
+assert.ok(Number.isSafeInteger(data.clockMs) && data.clockMs > 0);
+Date.now = () => data.clockMs;
 const electron = process.versions.electron ? require('electron') : undefined;
 if (electron) {
   electron.app.setPath('userData', join(data.fixtureDirectory, data.mode));

@@ -68,6 +68,7 @@ func TestProtectedRelayOperatorMembershipClientHTTPS(t *testing.T) {
 	invoke := func(mode string) {
 		t.Helper()
 		input["mode"] = mode
+		input["clockMs"] = fixture.clock.UnixMilli()
 		payload, err := json.Marshal(input)
 		if err != nil {
 			t.Fatal(err)
