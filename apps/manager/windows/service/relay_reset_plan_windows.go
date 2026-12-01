@@ -35,25 +35,32 @@ type windowsRelayResetOffer struct {
 	} `json:"room"`
 }
 
+type windowsRelayRecoveryDiagnostics struct {
+	windowsRelayResetProposal
+	WipePreflight windowsRelayWipePreflight `json:"wipePreflight"`
+}
+
 func (owner *windowsRelayResidentOwner) inspectResetProposal(ctx context.Context) []byte {
 	if owner.requireInstalledStartAvailable(ctx) != nil {
 		return nil
 	}
-	var proposal windowsRelayResetProposal
-	err := withInstalledWindowsRelayResetChild(ctx, owner.root, false, func(root string, _ windows.Handle, command *exec.Cmd) error {
+	var diagnostics windowsRelayRecoveryDiagnostics
+	err := withInstalledWindowsRelayResetChild(ctx, owner.root, false, func(root string, fence windows.Handle, command *exec.Cmd) error {
 		request, err := newWindowsRelayInstalledPlanRequest(root)
 		if err != nil {
 			return err
 		}
-		proposal, err = exchangeWindowsRelayResetProposal(command, request, func(offer windowsRelayResetOffer) error {
-			return qualifyWindowsRelayResetOffer(request, offer, windowsRelayRegistrationAnchorSecurity, windowsRelayPlanDataOwnerSecurity)
+		diagnostics.windowsRelayResetProposal, err = exchangeWindowsRelayResetProposal(command, request, func(offer windowsRelayResetOffer) error {
+			diagnostics.WipePreflight, err = qualifyWindowsRelayRecoveryDiagnostics(ctx, fence, request, offer,
+				windowsRelayRegistrationAnchorSecurity, windowsRelayPlanDataOwnerSecurity)
+			return err
 		})
 		return err
 	})
 	if err != nil || ctx.Err() != nil || owner.requireInstalledStartAvailable(ctx) != nil {
 		return nil
 	}
-	encoded, err := json.Marshal(proposal)
+	encoded, err := json.Marshal(diagnostics)
 	if err != nil {
 		return nil
 	}

@@ -37,6 +37,7 @@ func TestWindowsRelayResetProposalPinsStoppedCurrentAndDetachedRooms(t *testing.
 			control, room, state, floor := fixtureWindowsRelayResetPlan(t, root, detached)
 			fixtureACL := func(windows.Handle) bool { return true }
 			var captured windowsRelayResetOffer
+			var wipe windowsRelayWipePreflight
 			inspect := func(recheck func(windowsRelayInstalledPlanRequest, windowsRelayResetOffer) error, fenceName string) (windowsRelayResetProposal, error) {
 				t.Helper()
 				fence, err := windows.CreateFile(wide(filepath.Join(control, fenceName)), windows.GENERIC_READ|windows.GENERIC_WRITE, 0,
@@ -66,7 +67,8 @@ func TestWindowsRelayResetProposalPinsStoppedCurrentAndDetachedRooms(t *testing.
 				command.Env = append(os.Environ(), "PAWTALK_MANAGER_HOST="+manager, "PYTHONUTF8=1")
 				command.Stderr = os.Stderr
 				return exchangeWindowsRelayResetProposal(command, request, func(offer windowsRelayResetOffer) error {
-					if err := qualifyWindowsRelayResetOffer(request, offer, fixtureACL, fixtureACL); err != nil {
+					wipe, err = qualifyWindowsRelayRecoveryDiagnostics(ctx, fence, request, offer, fixtureACL, fixtureACL)
+					if err != nil {
 						return err
 					}
 					if captured.Plan != nil && qualifyWindowsRelayResetOffer(request, captured, fixtureACL, fixtureACL) == nil {
@@ -82,12 +84,19 @@ func TestWindowsRelayResetProposalPinsStoppedCurrentAndDetachedRooms(t *testing.
 			fence := "relay-windows-launch.lock"
 			previous := strings.Repeat("b", 64)
 			initial, err := inspect(nil, fence)
-			if err != nil || initial.Mode != "new" || initial.PreviousGeneration != previous {
+			if err != nil || initial.Mode != "new" || initial.PreviousGeneration != previous ||
+				wipe != (windowsRelayWipePreflight{Status: "unavailable"}) {
 				t.Fatalf("qualified reset proposal failed: %+v, %v", initial, err)
 			}
+			database := filepath.Join(room, "membership-v2.sqlite")
+			fixtureWindowsRelayPlanWrite(t, database, []byte("read-only SQLite identity fixture"))
 			repeated, err := inspect(nil, fence)
-			if err != nil || repeated != initial {
+			if err != nil || repeated != initial || wipe != (windowsRelayWipePreflight{Status: "stopped-scope-verified"}) {
 				t.Fatalf("exact retry changed the read-only proposal: %+v, %v", repeated, err)
+			}
+			wire, err := json.Marshal(windowsRelayRecoveryDiagnostics{windowsRelayResetProposal: initial, WipePreflight: wipe})
+			if err != nil || !bytes.Contains(wire, []byte(`"wipePreflight":{"status":"stopped-scope-verified","executionAvailable":false}`)) {
+				t.Fatalf("incorrect diagnostic projection: %s (%v)", wire, err)
 			}
 			if denied, err := inspect(nil, "wrong-launch.lock"); err == nil || denied.Proposal != "" {
 				t.Fatal("a foreign stopped-room lease produced a proposal")
@@ -98,6 +107,12 @@ func TestWindowsRelayResetProposalPinsStoppedCurrentAndDetachedRooms(t *testing.
 			}, fence); err == nil || denied.Proposal != "" {
 				t.Fatal("a foreign native qualification returned a proposal")
 			}
+			if denied, err := inspect(func(request windowsRelayInstalledPlanRequest, offer windowsRelayResetOffer) error {
+				offer.RestoreOperation = strings.Repeat("0", 64)
+				return qualifyWindowsRelayResetOffer(request, offer, fixtureACL, fixtureACL)
+			}, fence); err == nil || denied.Proposal != "" {
+				t.Fatal("a foreign restore operation returned a proposal")
+			}
 			if installed, err := os.ReadFile(filepath.Join(control, "installed.json")); err != nil || !bytes.Equal(installed, state) {
 				t.Fatal("preview changed the installed room")
 			}
@@ -107,8 +122,11 @@ func TestWindowsRelayResetProposalPinsStoppedCurrentAndDetachedRooms(t *testing.
 			if _, err := os.Lstat(filepath.Join(control, "relay-reset-operation.json")); !os.IsNotExist(err) {
 				t.Fatal("preview created a mutating operation journal")
 			}
-			if entries, err := os.ReadDir(room); err != nil || len(entries) != 0 {
+			if entries, err := os.ReadDir(room); err != nil || len(entries) != 1 || entries[0].Name() != filepath.Base(database) {
 				t.Fatal("preview changed the selected room")
+			}
+			if data, err := os.ReadFile(database); err != nil || !bytes.Equal(data, []byte("read-only SQLite identity fixture")) {
+				t.Fatal("preview changed the verified SQLite file")
 			}
 			project := floor["project"].(string)
 			journal := map[string]any{"schema": 1, "project": project, "volume": filepath.Base(room), "resume": false,
@@ -154,7 +172,8 @@ func TestWindowsRelayResetProposalPinsStoppedCurrentAndDetachedRooms(t *testing.
 			journalBytes := fixtureWindowsRelayPlanJSON(t, journal)
 			fixtureWindowsRelayPlanWrite(t, journalPath, journalBytes)
 			resumed, err := inspect(nil, fence)
-			if err != nil || resumed.Mode != "resume" || resumed.PreviousGeneration != previous || resumed.Proposal == initial.Proposal {
+			if err != nil || resumed.Mode != "resume" || resumed.PreviousGeneration != previous || resumed.Proposal == initial.Proposal ||
+				wipe != (windowsRelayWipePreflight{Status: "unavailable"}) {
 				t.Fatalf("exact pending reset was not independently identified: %+v, %v", resumed, err)
 			}
 			if saved, err := os.ReadFile(journalPath); err != nil || !bytes.Equal(saved, journalBytes) {
