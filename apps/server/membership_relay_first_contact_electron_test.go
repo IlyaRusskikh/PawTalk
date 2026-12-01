@@ -46,6 +46,7 @@ type relayFirstContactLostReply struct {
 	selectionRevocation  bool
 	historyDirect        bool
 	historyRecovery      bool
+	standbyOutage        bool
 	historyFiles         bool
 	recoverAfterExpiry   bool
 	historyInteractive   bool
@@ -92,7 +93,7 @@ type relayFirstContactLostReply struct {
 }
 
 func (fixture *relayFirstContactLostReply) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if fixture.historyRecovery && fixture.markerExists("relay-offline") {
+	if (fixture.historyRecovery || fixture.standbyOutage) && fixture.markerExists("relay-offline") {
 		fixture.mu.Lock()
 		fixture.offlineRequests++
 		if fixture.offlineRequests == 1 {
@@ -722,7 +723,11 @@ func runRelayFirstContactElectronNativeHTTPS(t *testing.T, ctx context.Context, 
 				countRelayPacketDigest(packets, proposal.digest) != 1 {
 				t.Fatal("expected the signed candidate to cross A as one opaque addressed Signal ciphertext")
 			}
+			if offlineRequests == 0 {
+				t.Fatal("fixture did not refuse A traffic during standby delivery")
+			}
 			t.Log("native Paw confirmed B on both exact devices and kept A selected")
+			t.Log("native Paw durably saved B-bound text and its reverse device receipt while A returned service unavailable; A kept its existing ciphertext and receipt")
 		}
 		if lost.historyRecovery && (message.routeRevision != 1 || receipt.routeRevision != 1) {
 			t.Fatalf("restored message and receipt did not carry the first confirmed route revision: message=%d, receipt=%d",

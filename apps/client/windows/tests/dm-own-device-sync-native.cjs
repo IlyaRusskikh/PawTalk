@@ -32,6 +32,7 @@ const { newSharedPinChange } = require('../electron/dm-shared-pin.cjs');
 const { readSharedPinWinner, settleSharedPin, stageOwnSharedPin } = require('../electron/dm-shared-pin-state.cjs');
 const { createAdmittedOwnDeviceSyncPermissionReader } = require('../electron/friends-native-own-device-permission.cjs');
 const { FriendsDeviceIdentity } = require('../electron/friends-device-identity.cjs');
+const { FriendsIdentity } = require('../electron/friends-identity.cjs');
 const { friendsProfileIdForRoot } = require('../electron/friends-root-public.cjs');
 const { signFriendsSignalIdentityProof } = require('../electron/friends-signal-identity.cjs');
 const { signFriendsSignalPreKeyProof } = require('../electron/friends-signal-prekey.cjs');
@@ -112,7 +113,7 @@ async function initializeParty({ name, native, api, device, profile, proof, cloc
     const signal = await ensureFriendsSignalIdentity({ api, storage, ...local, allowCreate: true, requireCurrent: () => true });
     assert.equal(signal.status, 'ready');
     local.registrationId = signal.registrationId;
-    return { local, storage, rosterHead, rosters, devices, open, key, db, proof: signFriendsSignalIdentityProof({
+    return { local, storage, rosterHead, rosters, devices, open, key, db, credentials, proof: signFriendsSignalIdentityProof({
       ...local, rosterHead, signalPublicKey: signal.signalPublicKey, devicePrivateKey: device.privateKey,
     }) };
   } catch (error) {
@@ -690,6 +691,135 @@ async function exercise() {
       }
     } : undefined;
     await establish({ api, writer, replica, clock, exchangePreKey, bootstrap });
+    if (process.argv.includes('--presence-publisher-handoff')) {
+      assert.equal(input, null, 'the publisher handoff uses isolated own-device mailbox transport');
+      const rootKey = root.privateKey.export({ format: 'der', type: 'pkcs8' });
+      try { await writer.credentials.save('pawtalk:friends:root:v1', rootKey.toString('base64url')); } finally { rootKey.fill(0); }
+      await replica.credentials.save('pawtalk:friends:root:v1', JSON.stringify({
+        version: 3, profileKey: profile.profileKey, deviceId: ownDevice.deviceId, deviceKey: ownDevice.deviceKey,
+        rosterHead: context.rosterHead, pairingFingerprint: id(),
+      }));
+      const source = new FriendsIdentity(writer.credentials);
+      const linked = new FriendsIdentity(replica.credentials);
+      let now = clock();
+      const time = () => now;
+      const current = () => active;
+      const inputFor = (party, targetDeviceId = mainDevice.deviceId) => ({
+        profileId: context.profileId, targetDeviceId, expectedRosterHead: context.rosterHead, assignmentTTL: 1000,
+        storage: party.storage, devices: party.devices, rosters: party.rosters, requireCurrent: current, clock: time,
+      });
+      const makeProvider = (party, identity) => createFriendsOwnPresenceProvider({ identity, devices: party.devices, rosters: party.rosters,
+        withAccess: work => work({ storage: party.storage, profileId: context.profileId, signal, requireCurrent: current,
+          localDeviceId: party.local.deviceId }), publisherHandoff: true,
+        readPublisherProof: fields => identity.readPresencePublisher({ ...fields, clock: time }), clock: time, requestTTL: 1000 });
+      const publisher = makeProvider(writer, source), subscriber = makeProvider(replica, linked);
+      const savePolicy = (provider, mode) => provider.profilePolicy({ profileId: context.profileId, save: true, current,
+        details: { mode, shareLastActivity: false } });
+      const contact = (party, provider) => provider.openContactPublication({ storage: party.storage, profileId: context.profileId,
+        deviceId: party.local.deviceId, signal, requireCurrent: current });
+      assert.equal(await linked.canIssuePresencePublisher(inputFor(replica)), false);
+      assert.equal(await linked.previewPresencePublisherAssignment(inputFor(replica)), null);
+      const initial = await source.previewPresencePublisherAssignment(inputFor(writer));
+      assert.ok(initial?.expectedOffer);
+      await writer.storage.close();
+      writer.storage = writer.open('open');
+      assert.deepEqual(await source.applyPresencePublisherAssignment({ ...inputFor(writer), expectedOffer: initial.expectedOffer }), { status: 'assigned' });
+      assert.deepEqual(await savePolicy(publisher, 'available'), { status: 'confirmed' });
+      const oldPublication = await contact(writer, publisher);
+      assert.ok(oldPublication);
+      const successor = await source.previewPresencePublisherAssignment(inputFor(writer, ownDevice.deviceId));
+      const superseded = await source.previewPresencePublisherAssignment(inputFor(writer));
+      assert.equal(successor.startsAtMs, initial.expiresAtMs, 'the next publisher waits for the full previous lease');
+      assert.deepEqual(await source.applyPresencePublisherAssignment({ ...inputFor(writer, ownDevice.deviceId),
+        expectedOffer: successor.expectedOffer }), { status: 'assigned' });
+      assert.deepEqual(await source.applyPresencePublisherAssignment({ ...inputFor(writer), expectedOffer: superseded.expectedOffer }),
+        { status: 'unavailable' });
+      const read = (identity, party) => identity.readPresencePublisher({ profileId: context.profileId, deviceId: party.local.deviceId,
+        storage: party.storage, rosterHead: context.rosterHead, clock: time, current });
+      assert.equal((await read(source, writer)).length, 1, 'scheduled assignment is not current yet');
+      now = successor.startsAtMs + 1;
+      assert.equal((await read(source, writer))?.at(-1)?.epoch, 2);
+      assert.equal(await read(linked, replica), null);
+      const engine = async (party, authority, role) => createDMOwnDeviceSync({ api, storage: party.storage,
+        capability: await acquire(authority, role), clock: time, presenceChange: { kind: 'publisher', requireCurrent: current,
+          profileKey: profile.profileKey, roster: proof } });
+      const reverse = { ...context, senderDeviceId: context.recipientDeviceId, recipientDeviceId: context.senderDeviceId,
+        routeRevision: context.routeRevision + 1 };
+      const reverseMailbox = localMailbox(reverse);
+      const progress = new Map(parties.map(party => [party, {}]));
+      async function poll(party, provider) {
+        const isWriter = party === writer;
+        const forward = await acquire(isWriter ? mainAuthority : replicaAuthority, isWriter ? 'sender' : 'recipient');
+        const backward = await acquire(resolver(party, isWriter ? mainDevice : ownDevice, isWriter ? replica : writer, reverse),
+          isWriter ? 'recipient' : 'sender');
+        await dispatchFriendsOwnPresence({ api, storage: party.storage, provider, forward, reverse: backward, signal, requireCurrent: current,
+          progress: progress.get(party), clock: time, async openTransport(capability) {
+            const selected = capability.context.routeRevision === context.routeRevision ? mailbox : reverseMailbox;
+            return capability.role === 'sender' ? selected.forSender : selected.forRecipient;
+          } });
+      }
+      let sender = await engine(writer, mainAuthority, 'sender');
+      let receiver = await engine(replica, replicaAuthority, 'recipient');
+      const expiresAtMs = successor.expiresAtMs;
+      const first = await sender.planPublisherHandoff();
+      assert.equal(first.page, 1);
+      await poll(writer, publisher);
+      assert.equal(mailbox.submits.length, 1);
+      await writer.storage.close();
+      writer.storage = writer.open('open');
+      sender = await engine(writer, mainAuthority, 'sender');
+      assert.deepEqual(await sender.stagePublisherHandoff(first), { status: 'already-staged', revision: 1 });
+      assert.deepEqual(await sender.sendPending({ transport: mailbox.forSender, signal }), { status: 'relay-accepted', revision: 1 });
+      assert.deepEqual(mailbox.submits[0], mailbox.submits[1]);
+      assert.equal(mailbox.submits[0].includes(Buffer.from(mainDevice.deviceId)), false);
+      mailbox.acceptAck();
+      const old = mailbox.reference();
+      await poll(replica, subscriber);
+      assert.deepEqual(mailbox.counts(), [1, 1]);
+      assert.equal(await read(linked, replica), null, 'partial ancestry cannot appoint an author');
+      await replica.storage.close();
+      replica.storage = replica.open('open');
+      receiver = await engine(replica, replicaAuthority, 'recipient');
+      const second = await sender.planPublisherHandoff();
+      assert.equal(second.page, 2);
+      assert.deepEqual(await sender.stagePublisherHandoff(second), { status: 'staged', revision: 2 });
+      active = false;
+      assert.deepEqual(await sender.sendPending({ transport: mailbox.forSender, signal }), { status: 'unavailable' });
+      active = true;
+      await poll(writer, publisher);
+      await poll(replica, subscriber);
+      assert.deepEqual(mailbox.counts(), [2, 2]);
+      assert.deepEqual(await read(linked, replica), await read(source, writer));
+      assert.deepEqual(await receiver.receive({ reference: old, transport: mailbox.forRecipient, signal }),
+        { status: 'duplicate', acknowledged: true });
+      assert.equal((await read(linked, replica)).at(-1).writerDeviceId, ownDevice.deviceId);
+      assert.equal((await read(linked, replica)).at(-1).minimumRevision, 1);
+      assert.equal(await oldPublication.current(), false);
+      assert.deepEqual(await savePolicy(subscriber, 'away'), { status: 'confirmed' });
+      const publication = await contact(replica, subscriber);
+      assert.equal(publication.publisherProofs.length, 2);
+      assert.deepEqual(await replica.storage.transaction(tx => publication.readPolicy(tx, { requireCurrent: current })),
+        { revision: 2, mode: 'away', shareLastActivity: false });
+      assert.deepEqual(await savePolicy(subscriber, 'invisible'), { status: 'confirmed' });
+      assert.equal(await replica.storage.transaction(tx => publication.readPolicy(tx, { requireCurrent: current })), null);
+      const approvalFrame = friendsRosterWriterFrame(profile.profileKey, proof.approval);
+      const authorityId = createHash('sha256').update(approvalFrame).update(Buffer.from(proof.approval.signature, 'base64url')).digest('hex');
+      const updated = { revision: proof.record.revision + 1, predecessor: context.rosterHead, expiresAtMs: proof.record.expiresAtMs,
+        devices: [{ deviceId: mainDevice.deviceId, deviceKey: mainDevice.deviceKey }] };
+      updated.signature = signFrame(mainDevice.privateKey, friendsRosterRecordFrame(profile.profileKey, authorityId, updated));
+      const revoked = { ...proof, record: updated };
+      for (const party of parties) {
+        assert.equal((await party.rosters.observe({ localProfileId: profile.profileId, pinnedRoot: profile.profileKey,
+          proof: revoked, headProof: proof, nowMs: time() })).decision, 'accepted');
+      }
+      assert.equal(await source.previewPresencePublisherAssignment(inputFor(writer, ownDevice.deviceId)), null);
+      assert.equal(await contact(replica, subscriber), null);
+      assert.equal(await acquire(mainAuthority, 'sender'), null);
+      now = expiresAtMs;
+      assert.equal(await read(linked, replica), null);
+      console.log('PASS root-issued epoch 2 publisher assignment with protected reopen, stale preview and linked-device encrypted chain import');
+      return;
+    }
     if (process.argv.includes('--presence-dispatch')) {
       assert.equal(input, null, 'the dispatch presence variant uses isolated in-memory transport');
       const requestContext = { ...context, senderDeviceId: context.recipientDeviceId, recipientDeviceId: context.senderDeviceId,

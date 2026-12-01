@@ -148,7 +148,7 @@ async function ensureQueued(tx, storage, address, nowMs) {
 // The trusted caller holds its device/route authorization outside this writer.
 // requireCurrent only checks that held authorization and never opens a transaction.
 async function stageOutgoingDMText({ storage, address: input, messageId, text, replyTo, allowReplyV2, expiresAtMs, requireCurrent,
-  allowInitialPreKey = false, now = Date.now }) {
+  allowInitialPreKey = false, standbyDigest, now = Date.now }) {
   if (!isPositiveInteger(expiresAtMs) || typeof requireCurrent !== 'function' || typeof now !== 'function' ||
       typeof allowInitialPreKey !== 'boolean') {
     throw new Error('Invalid outgoing DM text authorization');
@@ -156,7 +156,7 @@ async function stageOutgoingDMText({ storage, address: input, messageId, text, r
   if (replyTo !== undefined && allowReplyV2 !== true) return { status: 'unavailable' };
   const { address, key } = addressScope(input);
   const reply = replyTo === undefined ? undefined : readDMReplyReference(replyTo, messageId);
-  const plaintext = encodeDMText(address, messageId, text, reply);
+  const plaintext = encodeDMText(address, messageId, text, reply, standbyDigest);
   return stageOutgoingDMPacket({ storage, address, key, messageId, plaintext, expiresAtMs, requireCurrent, allowInitialPreKey, now,
     history: { text, reply } });
 }

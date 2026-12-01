@@ -142,7 +142,7 @@ function createFriendsOwnPresencePolicy({ storage, profileId, deviceId, authoriz
       if (previous?.policy.revision === policy.revision && authorityOrder === 0 && samePolicy(previous.policy, policy)) {
         return { status: 'confirmed', policy: previous.policy };
       }
-      if ((previous?.policy.revision ?? 0) !== expectedRevision) return unavailable;
+      if ((previous?.policy.revision ?? authorization.minimumRevision) !== expectedRevision) return unavailable;
       await save(tx, previous, policy, now);
       return { status: 'confirmed', policy };
     });
@@ -194,7 +194,7 @@ function createFriendsOwnPresencePolicy({ storage, profileId, deviceId, authoriz
     const selected = Object.freeze({ profileId, deviceId, request, expiresAtMs });
     return transaction(() => requireCurrent(selected), (tx, previous, now) => now < expiresAtMs &&
       request.expectedRevision >= authorization.minimumRevision &&
-      request.expectedRevision === (previous?.policy.revision ?? 0)
+      request.expectedRevision === (previous?.policy.revision ?? authorization.minimumRevision)
       ? savePending(tx, deviceId, request, expiresAtMs, now) : unavailable, () => expiresAtMs);
   }
 
@@ -221,7 +221,8 @@ function createFriendsOwnPresencePolicy({ storage, profileId, deviceId, authoriz
       const { expectedRevision, mode, shareLastActivity } = row.request;
       const policy = readOwnPresencePolicy({ revision: expectedRevision + 1, mode, shareLastActivity });
       if (row.confirmed) return order === 0 && samePolicy(previous.policy, policy) ? { status: 'confirmed', policy } : unavailable;
-      if ((previous?.policy.revision ?? 0) !== expectedRevision || expectedRevision < authorization.minimumRevision) return stale;
+      if ((previous?.policy.revision ?? authorization.minimumRevision) !== expectedRevision ||
+          expectedRevision < authorization.minimumRevision) return stale;
       rows.set(requesterId, { ...row, confirmed: true });
       await storeRequests(tx, rows, now);
       await save(tx, previous, policy, now);
@@ -253,7 +254,7 @@ function createFriendsOwnPresencePolicy({ storage, profileId, deviceId, authoriz
     const now = assertRequestTransportCurrent(capability, 'recipient', requireCurrent, deadline);
     const order = compareAuthority(previous);
     if (order === null || order < 0 || previous?.quarantined || previous && now < previous.observedAtMs) throw new ScopeLost();
-    const confirmedRevision = previous?.policy.revision ?? 0;
+    const confirmedRevision = previous?.policy.revision ?? authorization.minimumRevision;
     if (request.expectedRevision < confirmedRevision) return stale;
     if (request.expectedRevision !== confirmedRevision) return unavailable;
     return savePending(tx, capability.context.senderDeviceId, request, deadline, now);
@@ -309,6 +310,15 @@ function createFriendsOwnPresencePolicy({ storage, profileId, deviceId, authoriz
       previous.policy.revision >= authorization.minimumRevision ? previous.policy : null;
   }
 
+  async function readContactPublicationFromTransaction(tx, { requireCurrent }) {
+    if (deviceId !== authorization.writerDeviceId) return null;
+    assertCurrent(requireCurrent);
+    const previous = await load(tx);
+    const now = assertCurrent(requireCurrent);
+    return previous && !previous.quarantined && now >= previous.observedAtMs && compareAuthority(previous) === 0 &&
+      previous.policy.revision >= authorization.minimumRevision ? previous.policy : null;
+  }
+
   // Use inside the authenticated own-device lane's existing Signal writer.
   // That outer writer must hold the exact roster and permission lease and
   // call this scope's guard again at commit with the same deadline.
@@ -333,6 +343,7 @@ function createFriendsOwnPresencePolicy({ storage, profileId, deviceId, authoriz
   }
 
   const service = Object.freeze({ authorization, assertTransportCurrent, confirm, readConfirmed, readRevision, readForSendFromTransaction,
+    readContactPublicationFromTransaction,
     stageReceivedFromTransaction, queueRequest, readPending, confirmPending, readRequestForSend, stageReceivedRequest,
     assertRequestTransportCurrent, readConfirmationForSend, stageReceivedConfirmation });
   policyServices.add(service);
@@ -340,4 +351,16 @@ function createFriendsOwnPresencePolicy({ storage, profileId, deviceId, authoriz
 }
 
 const isFriendsOwnPresencePolicy = service => policyServices.has(service);
-module.exports = { createFriendsOwnPresencePolicy, isFriendsOwnPresencePolicy };
+
+async function readProtectedPresenceRevision(tx, profileId, deviceId) {
+  const raw = await tx.getState(namespace, `${profileId}.${deviceId}`);
+  if (raw === null) return 0;
+  try {
+    if (!Buffer.isBuffer(raw) || !raw.length || raw.length > maxRecordBytes) throw invalid();
+    const stored = readRecord(JSON.parse(raw.toString('utf8')));
+    if (JSON.stringify(stored) !== raw.toString('utf8') || stored.quarantined) throw invalid();
+    return stored.policy.revision;
+  } finally { if (Buffer.isBuffer(raw)) raw.fill(0); }
+}
+
+module.exports = { createFriendsOwnPresencePolicy, isFriendsOwnPresencePolicy, readProtectedPresenceRevision };

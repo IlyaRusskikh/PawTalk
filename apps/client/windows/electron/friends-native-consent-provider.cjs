@@ -8,6 +8,7 @@ const { FriendsPairStore } = require('./friends-pair-store.cjs');
 const { FriendsRelayAdmissions } = require('./friends-relay-admissions.cjs');
 const { FriendsRelaySelections } = require('./friends-relay-selections.cjs');
 const { acquireNativeFriendsRequestRoute } = require('./friends-native-request-route.cjs');
+const { verifyPresencePublisherChain } = require('./presence/friends-presence-publisher.cjs');
 const { readFriendsConsentRevocationFromTransaction, settleFriendsConsentRevocationFromTransaction } =
   require('./friends-consent-revocations.cjs');
 
@@ -108,6 +109,10 @@ function createFriendsNativeConsentProvider({ credentials, friendsIdentity, trac
             return await work(Object.freeze({ rosterHead: roster.rosterHead, deviceIds, expiresAtMs, authority,
               route: selected.route, localDeviceId: local.deviceId, selectionRevision: selected.revision,
               pairRevision: pair.pair.revision, friendSinceMs: pair.pair.friendSinceMs, requireCurrent: current,
+              verifyContactPresencePublisher({ publisherProofs, peerId: publisherId, peerDeviceId, nowMs }) {
+                if (!current() || publisherId !== peerId || !deviceIds.includes(peerDeviceId)) return null;
+                return verifyPresencePublisherChain({ proofs: publisherProofs, profileKey: pair.peerRoot, roster: peerProof, nowMs });
+              },
               async verifyPair(tx) {
                 if (!current()) return false;
                 const latest = await pairs.readPairFromTransaction(tx, profileId, peerId);
@@ -124,7 +129,7 @@ function createFriendsNativeConsentProvider({ credentials, friendsIdentity, trac
   }
 
   function resolveTextRoster(input) {
-    return withTextRoster(input, ({ requireCurrent, verifyPair, ...roster }) => Object.freeze(roster));
+    return withTextRoster(input, ({ requireCurrent, verifyPair, verifyContactPresencePublisher, ...roster }) => Object.freeze(roster));
   }
 
   async function authorize({ context, binding, storage, signal, requireCurrent, expectedAuthority, localOnly = false }, previousAuthority, discover = false, alternate = false) {
@@ -230,8 +235,13 @@ function createFriendsNativeConsentProvider({ credentials, friendsIdentity, trac
 
     if (!current()) return null;
     const peerDevice = Object.freeze({ peerProfileId, deviceId: peerDeviceId, deviceKey: peerRoster.deviceKey,
-      rosterHead: peerRoster.rosterHead, expiresAtMs: peerRoster.expiresAtMs });
-    const scoped = { authority, binding, expiresAtMs, requireCurrent: current, withCurrent, ...(!alternate && { peerDevice }),
+      rosterHead: peerRoster.rosterHead, expiresAtMs: peerRoster.expiresAtMs,
+      verifyContactPresencePublisher({ publisherProofs, peerId, peerDeviceId: writerId, nowMs }) {
+        if (!current() || peerId !== peerProfileId || writerId !== peerDeviceId) return null;
+        return verifyPresencePublisherChain({ proofs: publisherProofs, profileKey: peer.peerRoot, roster: peerScope.proof, nowMs });
+      } });
+    const scoped = { authority, binding, expiresAtMs, requireCurrent: current, withCurrent,
+      ...(!alternate && { peerDevice, peerDeviceCount: proofs[1].record.devices.length }),
       async verifyPair(tx) {
         return pairCurrent(await pairs.readPairFromTransaction(tx, localProfileId, peerProfileId));
       },

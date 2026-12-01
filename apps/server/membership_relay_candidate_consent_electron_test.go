@@ -12,6 +12,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -80,7 +81,8 @@ func newNativeDisclosedCandidateRelay(t *testing.T, ctx context.Context, now tim
 	host := standaloneConsentFixtureHost{t: t, secret: secret, confirmed: head}
 	gate := &relayAuthorityGate{authority: authority, runtime: runtime, project: "pawtalk-abcdef012345",
 		secret: secret, clock: time.Now, observe: host.observe, transition: host.transition}
-	mailbox := relayDeviceMailbox{gate: gate, broker: &relayDeviceMailboxTestBroker{}, maxTTL: time.Minute,
+	broker := newRelaySignalQualificationBroker(t, ctx)
+	mailbox := relayDeviceMailbox{gate: gate, broker: broker, maxTTL: time.Minute,
 		authorize:       authorizeStoredRelayDirectRoute,
 		limits:          relaypolicy.FriendRequestQueueLimits{MaxEnvelopeBytes: 8192, MaxReservedBytes: 32768, MaxReservations: 4},
 		rosterPublisher: &relayRosterPublisher{gate: gate, policy: relayRosterPublicationPolicy{maxWindow: time.Minute, maxStoredProfiles: 4}},
@@ -95,13 +97,16 @@ func newNativeDisclosedCandidateRelay(t *testing.T, ctx context.Context, now tim
 	wire := newRelayMailboxHTTPHandler(mailbox, 4).(*relayMailboxHTTPHandler)
 	var capabilities atomic.Int32
 	var requests atomic.Int32
+	var mu sync.Mutex
+	var submissions []relayNativeResolutionTransfer
+	var dropped atomic.Bool
 	server, cert := newRelayAttachmentHTTPTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == relayCapabilityPath {
 			capabilities.Add(1)
 			wire.serveCapabilities(w, r)
 			return
 		}
-		if r.Method != http.MethodPost || requests.Add(1) > 24 {
+		if r.Method != http.MethodPost {
 			wire.ServeHTTP(w, r)
 			return
 		}
@@ -114,9 +119,21 @@ func newNativeDisclosedCandidateRelay(t *testing.T, ctx context.Context, now tim
 		_ = r.Body.Close()
 		r.Body = io.NopCloser(bytes.NewReader(raw))
 		request, _ := readRelayMailboxHTTPRequest(bytes.NewReader(raw))
-		response := &relayFirstContactFixtureResponse{ResponseWriter: w}
+		drop := request.op == "submit" && !dropped.Swap(true)
+		response := &relayFirstContactFixtureResponse{ResponseWriter: w, drop: drop}
 		wire.ServeHTTP(response, r)
-		t.Logf("Relay B operation %s returned HTTP %d", request.op, response.status)
+		if request.op == "submit" {
+			mu.Lock()
+			submissions = append(submissions, relayNativeResolutionTransfer{request: sha256.Sum256(raw),
+				response: sha256.Sum256(response.body.Bytes()), status: response.status})
+			mu.Unlock()
+		}
+		if requests.Add(1) <= 16 || request.op == "submit" {
+			t.Logf("Relay B operation %s returned HTTP %d", request.op, response.status)
+		}
+		if response.discard {
+			panic(http.ErrAbortHandler)
+		}
 	}))
 	t.Cleanup(func() {
 		if t.Failed() {
@@ -130,6 +147,17 @@ func newNativeDisclosedCandidateRelay(t *testing.T, ctx context.Context, now tim
 			(SELECT count(*) FROM relay_direct_route_permissions WHERE relay_id=? AND generation_id=? AND revoked=0)`, scope.RelayID, scope.GenerationID,
 			scope.RelayID, scope.GenerationID).Scan(&offers, &routes); err != nil || offers != 1 || routes != 2 || capabilities.Load() != 2 {
 			t.Errorf("B holds offers=%d, directions=%d and public probes=%d: %v", offers, routes, capabilities.Load(), err)
+		}
+		mu.Lock()
+		handoffs := append([]relayNativeResolutionTransfer(nil), submissions...)
+		mu.Unlock()
+		stored, err := broker.verifiedPackets(check)
+		if err != nil || len(stored) != 2 || len(handoffs) != 3 || !dropped.Load() {
+			t.Errorf("B holds %d ciphertexts after %d submits and one lost response: %v", len(stored), len(handoffs), err)
+			return
+		}
+		if handoffs[0] != handoffs[1] || handoffs[0].status != http.StatusOK || handoffs[2].status != http.StatusOK || handoffs[2] == handoffs[0] {
+			t.Error("B must receive an exact message retry and a distinct authenticated device receipt")
 		}
 	})
 	pin := sha256.Sum256(cert.Certificate[0])

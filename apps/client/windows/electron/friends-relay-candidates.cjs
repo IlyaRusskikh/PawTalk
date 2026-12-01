@@ -137,7 +137,8 @@ function createFriendsRelayCandidates({ acquireCarrier, probe, readSubmitted, su
           ...routeFields(proposal.route), candidateAdmission.result.grantId, String(candidateAdmission.revision),
           String(candidateAdmission.result.expiresAtMs),
         )).digest('hex');
-        return { proposal, expiresAtMs, authorization };
+        return { proposal, expiresAtMs, authorization, carrier: Object.freeze({ context: direct.context,
+          pin: direct.pin, peerDevice: lease.peerDevice, peerDeviceCount: lease.peerDeviceCount }) };
       }
 
       const withSnapshot = work => lease.withCurrent(() => storage.transaction(async tx => {
@@ -159,9 +160,11 @@ function createFriendsRelayCandidates({ acquireCarrier, probe, readSubmitted, su
       if (acquire) {
         if (!initial.authorization || !initial.proposal.rendezvous || !getObservation(initial)?.candidateConsent ||
             initial.proposal.revision !== input.revision || !sameProposalRoute(initial.proposal.route, input.route)) return null;
+        const sameAuthority = state => state?.authorization === initial.authorization && !!getObservation(state)?.candidateConsent;
         return Object.freeze({ binding: initial.authorization, proof: initial.proposal, expiresAtMs: initial.expiresAtMs,
+          carrier: initial.carrier, async verify(tx) { return sameAuthority(await snapshot(tx)) && live(); },
           signal: lifetime, withCurrent: work => withSnapshot((state, tx) =>
-            state.authorization === initial.authorization && getObservation(state)?.candidateConsent ? work(tx) : null) });
+            sameAuthority(state) ? work(tx) : null) });
       }
       if (!initial.authorization || !checkCompatibility || !probe) {
         return projection(initial.authorization ? 'pending-compatibility' : 'pending-admission', initial);

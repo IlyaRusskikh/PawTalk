@@ -82,7 +82,8 @@ function fixture(storage, selectedRoute = route) {
       const { originAuthorization, recipientAuthorization } = nativeInteractiveScope({ context: {
         localProfileId: profileId, localDeviceId: deviceId, peerProfileId: peerId, peerDeviceId, route: selectedRoute },
       routeBinding: leases.get(peerDeviceId).routeBinding }, true);
-      const body = decodeDMProfileEnvelope(address, plaintext, { originAuthorization, recipientAuthorization, maxPayloadBytes: 4096 });
+      const body = decodeDMProfileEnvelope(address, plaintext, { originAuthorization, recipientAuthorization, maxPayloadBytes: 4096 },
+        decoded.version === 2);
       state.calls.push({ body, address });
       await sessions.saveSession(remote, { serialize: () => Buffer.of(state.calls.length) });
       if (state.revokeAfterEncrypt === peerDeviceId) state.allowed = false;
@@ -90,9 +91,9 @@ function fixture(storage, selectedRoute = route) {
       return { type: () => state.rejection === peerDeviceId ? 3 : 2, serialize: () => packet };
     },
   };
-  const outboxFactory = () => createNativeFriendsProfileOutbox({
+  const outboxFactory = contactPresence => createNativeFriendsProfileOutbox({
     api, devices: { get: async () => ({ profileId, deviceId }) }, ttlMs: 200, pageLimit: 1, maxPendingEnvelopes: 2,
-    maxPayloadBytes: 4096, clock: () => state.time,
+    maxPayloadBytes: 4096, clock: () => state.time, contactPresence,
     supportsPeer: permission => permission.peerDeviceId !== state.unsupportedDevice,
     async withRecipients(input, work) {
       assert.equal(input.storage, currentStorage);
@@ -142,6 +143,44 @@ function fixture(storage, selectedRoute = route) {
   }
   return { outboxFactory, state, leases, scope, publication, prepare, packets, replaceStorage: next => { currentStorage = next; } };
 }
+
+test('a contact presence lane withholds invisible work and rechecks the approved privacy policy before opening transport', async t => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'pawtalk-contact-presence-outbox-'));
+  const file = path.join(directory, 'test.sqlite');
+  const storage = openStorage(file);
+  t.after(async () => { await storage.close(); await rm(file, { force: true }); await rmdir(directory); });
+  const f = fixture(storage);
+  await f.prepare();
+  let policy = { revision: 1, mode: 'available', shareLastActivity: true };
+  const signedPublisher = { version: 1, profileId, writerDeviceId: deviceId, rosterHead, epoch: 1, previous: null, minimumRevision: 1,
+    validFromMs: 90, validUntilMs: 390, signature: Buffer.alloc(64, 1).toString('base64url') };
+  const contact = f.outboxFactory({ open: ({ deviceId: actualWriter }) => {
+    assert.equal(actualWriter, deviceId);
+    return { current: () => true, publisherProofs: [signedPublisher], lastActivityAtMs: 95, readPolicy: () => policy };
+  } });
+  const stage = (operationId, expectedRevision) => contact.stage({ ...f.scope(), operationId: operationId.repeat(32), expectedRevision });
+  assert.deepEqual(await stage('1', 0), queued);
+  assert.equal(f.state.calls.length, 2);
+  assert.ok(f.state.calls.every(({ body }) => body.presence.lastActivityAtMs === 95 && !body.details));
+  assert.deepEqual(await f.outboxFactory().readProgress(f.scope()), { status: 'ready', revision: 0, delivery: 'none' });
+
+  policy = { revision: 2, mode: 'invisible', shareLastActivity: false };
+  assert.deepEqual(await stage('2', 1), unavailable);
+  assert.deepEqual(await contact.processPage(f.scope()), { retry: false, nextAfter: null });
+  assert.deepEqual(f.state.leaseReads, []);
+  assert.equal(f.state.calls.length, 2);
+
+  policy = { revision: 3, mode: 'away', shareLastActivity: false };
+  f.state.time++;
+  assert.deepEqual(await stage('3', 1), { ...queued, revision: 2 });
+  for (const { body } of f.state.calls.slice(2)) {
+    assert.equal(body.presence.lastActivityAtMs, null);
+    assert.equal(body.presence.shareLastActivity, false);
+  }
+  f.state.time++;
+  assert.deepEqual(await stage('3', 1), { status: 'already-staged', revision: 2, delivery: 'queued' });
+  assert.equal(f.state.calls.length, 4, 'exact retries do not encrypt again');
+});
 
 test('profile publication stages one revision atomically for all proven targets and reuses exact bytes after reopening', async t => {
   const directory = await mkdtemp(path.join(tmpdir(), 'pawtalk-profile-outbox-'));

@@ -18,6 +18,7 @@ const { siblingBootstrapEnvelopeId } = require('./friends-sibling-bootstrap-id.c
 const { readSiblingBootstrap, settleSiblingBootstrap, readSiblingBootstrapProgress } = require('./friends-sibling-bootstrap-state.cjs');
 const { listFriendsDirectRoutesFromTransaction } = require('./friends-consent-revocations.cjs');
 const { matchesSiblingConsent } = require('./friends-sibling-consent-intent-store.cjs');
+const { readStandbyPacketDigest, bindStandbyPacket, validStandbyDigest } = require('./dm-standby-packet.cjs');
 
 const isId = value => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
 const isTime = value => Number.isSafeInteger(value) && value > 0;
@@ -71,6 +72,10 @@ async function stageBoundPacket(tx, { address, routeBinding, recovery, mutation,
   if ((previous !== null || packet) && (!Buffer.isBuffer(previous) || !previous.equals(expected) || !packet)) {
     throw new DirectOutboxAuthorityLost();
   }
+  if (input.standbyDigest !== undefined && (input.standbyDigest !== routeBinding.digest ||
+      await readStandbyPacketDigest(tx, address) !== (previous === null ? null : input.standbyDigest))) {
+    throw new DirectOutboxAuthorityLost();
+  }
   const storage = { transaction: work => work(tx) };
   const result = sharedPin ? await stageOutgoingDMSharedPin({ ...input, address, storage, sharedPin, binding })
     : mutation ? await stageOutgoingDMTextMutation({ ...input, address, storage, mutation, binding })
@@ -78,12 +83,13 @@ async function stageBoundPacket(tx, { address, routeBinding, recovery, mutation,
       : await stageOutgoingDMText({ ...input, address, storage });
   if (result.status === 'unavailable') throw new DirectOutboxAuthorityLost();
   if (result.status === 'staged' && previous === null) await tx.insertState(bindingNamespace, key, expected);
+  if (result.status === 'staged' && input.standbyDigest !== undefined) await bindStandbyPacket(tx, address, input.standbyDigest);
   return result;
 }
 
 function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTextRecipients, withTextRecipients, textTTL, supportsFileRecovery,
   textMutations, sharedPins,
-  requireCompleteTextRoster = false, withPendingTextRoster, withAlternateSendTarget, clock = Date.now }) {
+  requireCompleteTextRoster = false, withPendingTextRoster, withAlternateSendTarget, enableStandbyText = false, clock = Date.now }) {
   if (typeof api?.PublicKey?.deserialize !== 'function' || typeof devices?.get !== 'function' ||
       typeof acquireRoute !== 'function' || !isTime(textTTL) || typeof clock !== 'function' ||
       typeof requireCompleteTextRoster !== 'boolean' || (supportsFileRecovery !== undefined && typeof supportsFileRecovery !== 'function') ||
@@ -142,7 +148,7 @@ function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTe
   }
 
   async function stageRecipientSet({ store, profileId, peerId, messageId, text, pending, friendSinceMs, onAlternateAnchor,
-    mutation, sharedPin, addressed = false, retryExpired = false }, scope) {
+    mutation, sharedPin, addressed = false, retryExpired = false, standbyDigest }, scope) {
     const { localDeviceId, rosterHead, requireCurrent: rosterCurrent, verifyTargets } = scope;
     if (!isId(localDeviceId) || !isId(rosterHead) || !Array.isArray(scope.targets) || !scope.targets.length ||
         scope.targets.length > maxRecipientDevices || typeof rosterCurrent !== 'function' ||
@@ -159,7 +165,8 @@ function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTe
 
     const key = [profileId, peerId, messageId].join('.');
     const setHash = createHash('sha256');
-    if (addressed) setHash.update('pawtalk-friends-alternate-text-v1\0');
+    if (standbyDigest !== undefined) setHash.update('pawtalk-friends-standby-text-v1\0');
+    else if (addressed) setHash.update('pawtalk-friends-alternate-text-v1\0');
     const setDigest = setHash.update(JSON.stringify([localDeviceId, rosterHead,
       targets.map(({ peerDeviceId, pin, routeBinding }) => [
         peerDeviceId, pin, routeBinding.digest,
@@ -314,7 +321,7 @@ function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTe
       commitBefore = expiresAtMs;
       for (const { address, routeBinding, bootstrap } of packets) {
         const staged = await stageBoundPacket(tx, { address, routeBinding, messageId, text: content, expiresAtMs, requireCurrent,
-          allowInitialPreKey: Boolean(bootstrap?.bundle), now: readClock });
+          allowInitialPreKey: Boolean(bootstrap?.bundle), standbyDigest, now: readClock });
         if (staged.status !== expectedStatus) throw new DirectOutboxAuthorityLost();
         if (bootstrap?.bundle) await settleSiblingBootstrap(tx, profileId, routeBinding.digest, messageId, expiresAtMs);
       }
@@ -573,6 +580,19 @@ function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTe
     }
   }
 
+  async function stageStandby({ store, profileId, peerId, friendSinceMs, messageId, text }, scope) {
+    const standbyDigest = scope?.targets?.[0]?.routeBinding?.digest;
+    if (!enableStandbyText || ![profileId, peerId, messageId].every(isId) || profileId === peerId || !isTime(friendSinceMs) ||
+        typeof text !== 'string' || !text.length || scope?.targets?.length !== 1 || !validStandbyDigest(standbyDigest) ||
+        typeof store?.transaction !== 'function' || typeof store.delivery !== 'function') return unavailable;
+    try {
+      return await stageRecipientSet({ store, profileId, peerId, messageId, text, friendSinceMs, addressed: true, standbyDigest }, scope);
+    } catch (error) {
+      if (error instanceof DirectOutboxAuthorityLost) return unavailable;
+      throw error;
+    }
+  }
+
   async function stageFileRecovery({ store, profileId, peerId, expectedPairRevision, friendSinceMs, source, signal, requireCurrent }) {
     if (![profileId, peerId, source?.messageId, source?.manifestDigest].every(isId) || profileId === peerId ||
         !isTime(expectedPairRevision) || !isTime(friendSinceMs) || typeof store?.delivery !== 'function' ||
@@ -660,6 +680,7 @@ function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTe
     },
   });
   return Object.freeze({ stage, outbox, ...(withAlternateSendTarget && { stageAlternate }),
+    ...(enableStandbyText && { stageStandby }),
     ...(requireCompleteTextRoster && withTextRecipients && { retryExpiredText }),
     ...(textMutations && { stageTextMutation }),
     ...(sharedPins && { stageSharedPin }),

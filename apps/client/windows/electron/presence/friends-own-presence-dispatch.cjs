@@ -6,10 +6,62 @@ const { createDMOwnDeviceSync } = require('../dm-own-device-sync.cjs');
 // the Signal decrypt and never acknowledges the other application message.
 const scanLimit = 8;
 
+function inboxScope(context, authorityId = null) {
+  const { route, routeRevision, rosterHead, expiresAtMs, senderDeviceId, recipientDeviceId } = context;
+  return JSON.stringify([route.origin, route.relayId, route.generationId, route.tlsFingerprint, routeRevision,
+    rosterHead, expiresAtMs, senderDeviceId, recipientDeviceId, authorityId]);
+}
+
+async function scan({ inbound, inbox, current, scope, progress, signal }) {
+  if (progress.scope !== scope) {
+    progress.scope = scope;
+    progress.cursor = null;
+    progress.references = [];
+  }
+  if (progress.references.length === 0) {
+    if (!current()) return;
+    const page = await inbound.pending(progress.cursor, { signal });
+    progress.references = [...page.items];
+    progress.cursor = page.nextCursor;
+  }
+  for (const reference of progress.references.splice(0, scanLimit)) {
+    if (!current()) break;
+    await inbox.receive({ reference, transport: inbound, signal });
+  }
+}
+
+async function dispatchPublisherExchange({ api, storage, provider, forward, reverse, signal, requireCurrent, openTransport, progress, clock }) {
+  const { profileId } = forward.context;
+  const current = () => !signal.aborted && requireCurrent();
+  const exchange = await provider.openPublisherExchange({ profileId, deviceId: forward.deviceId, signal, requireCurrent: current });
+  if (!exchange || !current() || exchange.rosterHead !== forward.context.rosterHead ||
+      exchange.rosterHead !== reverse.context.rosterHead) return;
+  const send = forward.role === 'sender' ? forward : reverse;
+  const receive = forward.role === 'recipient' ? forward : reverse;
+  const engine = capability => createDMOwnDeviceSync({ api, storage, capability, clock,
+    presenceChange: { kind: 'publisher', requireCurrent: current, profileKey: exchange.profileKey, roster: exchange.roster } });
+  const outbox = engine(send);
+  const page = await outbox.planPublisherHandoff();
+  if (page && current()) {
+    const transport = await openTransport(send);
+    if (transport && current()) {
+      const staged = await outbox.stagePublisherHandoff(page);
+      if (staged.status === 'staged' || staged.status === 'already-staged') await outbox.sendPending({ transport, signal });
+    }
+  }
+  if (!current()) return;
+  const inbound = await openTransport(receive);
+  if (inbound && current()) await scan({ inbound, inbox: engine(receive), current, scope: inboxScope(receive.context), progress, signal });
+}
+
 async function dispatchFriendsOwnPresence({ api, storage, provider, forward, reverse, signal, requireCurrent, openTransport, progress,
   clock = Date.now }) {
   const { profileId } = forward.context;
   const deviceId = forward.deviceId;
+  if (typeof provider.openPublisherExchange === 'function') {
+    await dispatchPublisherExchange({ api, storage, provider, forward, reverse, signal, requireCurrent, openTransport,
+      progress: progress.publisher ??= {}, clock });
+  }
   const opened = await provider.openPresence({ storage, profileId, deviceId, signal, requireCurrent });
   if (!opened?.current() || signal.aborted) return;
   const { policy } = opened;
@@ -46,24 +98,7 @@ async function dispatchFriendsOwnPresence({ api, storage, provider, forward, rev
   const inbox = engine(receive, actor ? 'request' : 'confirmation');
   // Keep the cursor between ready polls so unrelated opaque envelopes ahead
   // of a presence message cannot indefinitely block this bounded scan.
-  const { route, routeRevision, rosterHead, expiresAtMs } = receive.context;
-  const scope = JSON.stringify([route.origin, route.relayId, route.generationId, route.tlsFingerprint, routeRevision,
-    rosterHead, expiresAtMs, receive.context.senderDeviceId, receive.context.recipientDeviceId, policy.authorization.authorizationId]);
-  if (progress.scope !== scope) {
-    progress.scope = scope;
-    progress.cursor = null;
-    progress.references = [];
-  }
-  if (progress.references.length === 0) {
-    if (!current()) return;
-    const page = await inbound.pending(progress.cursor, { signal });
-    progress.references = [...page.items];
-    progress.cursor = page.nextCursor;
-  }
-  for (const reference of progress.references.splice(0, scanLimit)) {
-    if (!current()) break;
-    await inbox.receive({ reference, transport: inbound, signal });
-  }
+  await scan({ inbound, inbox, current, scope: inboxScope(receive.context, policy.authorization.authorizationId), progress, signal });
 }
 
 module.exports = { dispatchFriendsOwnPresence };

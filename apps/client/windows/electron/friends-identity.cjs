@@ -4,6 +4,7 @@ const { preparePrivateContactCard, readPrivateContactCardRoutes } = require('./f
 const { readSignedRosterDevice } = require('./dm-roster-reader.cjs');
 const { friendsRosterWriterFrame } = require('../../../../shared/friends-device-roster.mjs');
 const { createFriendsIdentityLink, readLinkedFriendsAnchor, readLinkedFriendsRoot } = require('./friends-identity-link.cjs');
+const presenceAssignment = require('./presence/friends-presence-assignment.cjs');
 
 const { preparePrivateFriendRequest, preparePrivateFriendResolution } = require('./friends-request-proof.cjs');
 
@@ -173,6 +174,26 @@ class FriendsIdentity {
     return devices.issueRosterWriterTransfer({ profileId, targetDeviceId, expectedRosterHead, rosters, requireCurrent, clock },
       (profileKey, approval) => profileKey === root.profileKey
         ? sign(null, friendsRosterWriterFrame(profileKey, approval), root.privateKey).toString('base64url') : null);
+  }
+
+  async canIssuePresencePublisher(input) {
+    try { return await presenceAssignment.canIssuePresencePublisher(await this.#loadBoundRoot(input.profileId), input); }
+    catch { return false; }
+  }
+
+  async previewPresencePublisherAssignment(input) {
+    try { return await presenceAssignment.previewPresencePublisherAssignment(await this.#loadBoundRoot(input.profileId), input); }
+    catch { return null; }
+  }
+
+  async applyPresencePublisherAssignment(input) {
+    try { return await presenceAssignment.applyPresencePublisherAssignment(await this.#loadBoundRoot(input.profileId), input); }
+    catch { return { status: 'unavailable' }; }
+  }
+
+  async readPresencePublisher(input) {
+    try { return await presenceAssignment.readPresencePublisher(await this.#loadBoundRoot(input.profileId), input); }
+    catch { return null; }
   }
 
   prepareDeviceLink(input) { return this.#link.prepare(input); }

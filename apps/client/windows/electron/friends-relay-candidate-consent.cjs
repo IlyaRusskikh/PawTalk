@@ -72,7 +72,7 @@ function createFriendsRelayCandidateConsent({ acquireCandidate, openMailbox, clo
     return at;
   }
 
-  async function run(request, mode) {
+  async function run(request, mode, use) {
     const { profileId, deviceId, peerId, peerDeviceId: expectedDevice, revision, requireCurrent, signal, storage, expected } = request ?? {};
     const route = readProposedRelayRoute(request?.route);
     if (![profileId, deviceId, peerId].every(id) || profileId === peerId || !route || !positive(revision) ||
@@ -81,7 +81,7 @@ function createFriendsRelayCandidateConsent({ acquireCandidate, openMailbox, clo
         (expected && (typeof expected.proof !== 'string' || expected.proof.length !== 86 || expected.revision !== revision ||
           !sameProposalRoute(expected.route, route)))) return unavailable;
     const input = { profileId, deviceId, peerId, peerDeviceId: expectedDevice, route, revision, requireCurrent, signal, storage, expected };
-    let mailbox, key, held = false;
+    let mailbox, key, held = false, leaseOpen = false;
     try {
       if (signal.aborted || requireCurrent() !== true || time() === null) return unavailable;
       const scope = await acquireCandidate(input);
@@ -129,6 +129,8 @@ function createFriendsRelayCandidateConsent({ acquireCandidate, openMailbox, clo
       });
       if (!state || state.retired || !current()) return unavailable;
       const wasActive = state.active !== null;
+      if (mode === 'transport' && (!wasActive || typeof scope.verify !== 'function' || !scope.carrier ||
+          clockFloor >= state.active.expiresAtMs || typeof use !== 'function')) return unavailable;
 
       const beforeSend = () => {
         if (!current()) throw new Error('Candidate confirmation no longer current');
@@ -174,22 +176,48 @@ function createFriendsRelayCandidateConsent({ acquireCandidate, openMailbox, clo
           }
           if (active?.active !== true || !positive(active.sendRevision) || !positive(active.receiveRevision) ||
               !positive(active.expiresAtMs) || active.expiresAtMs <= clockFloor || active.expiresAtMs > routeExpiresAtMs) return unavailable;
+          if (mode === 'transport' && (active.sendRevision !== state.active.sendRevision ||
+              active.receiveRevision !== state.active.receiveRevision)) return unavailable;
           const confirmed = { ...saved, observedAtMs: clockFloor,
             active: { sendRevision: active.sendRevision, receiveRevision: active.receiveRevision, expiresAtMs: active.expiresAtMs } };
           await writeState(tx, key, confirmed);
           return projection(confirmed);
         });
+        if (mode === 'transport' && result?.status === 'confirmed-standby' && current()) {
+          const routeBinding = Object.freeze({ digest, sendRevision: active.sendRevision, receiveRevision: active.receiveRevision });
+          const transportExpiresAtMs = result.expiresAtMs;
+          const live = () => leaseOpen && current() && clockFloor < transportExpiresAtMs;
+          const exact = saved => live() && !saved?.retired && saved?.offer?.digest === digest && !!saved.active &&
+            saved.active.sendRevision === routeBinding.sendRevision && saved.active.receiveRevision === routeBinding.receiveRevision &&
+            saved.active.expiresAtMs === active.expiresAtMs;
+          leaseOpen = true;
+          return await use(Object.freeze({ route, routeBinding, mailbox, carrier: scope.carrier, expiresAtMs: transportExpiresAtMs,
+            signal: lifetime, requireCurrent: live,
+            async verify(tx) {
+              if (!live() || !await scope.verify(tx)) return false;
+              const saved = await readState(tx, key);
+              return saved?.binding === binding && exact(saved);
+            },
+            async withCurrent(work) {
+              if (await withState((_tx, saved) => exact(saved)) !== true || !live()) return null;
+              return work();
+            },
+            withHandoff: start => withState((_tx, saved) => { if (exact(saved)) start(); }),
+          }));
+        }
         return result && current() ? result : unavailable;
       } catch {
         return wasActive ? unavailable : await readApproved();
       }
     } catch { return unavailable; }
     finally {
+      leaseOpen = false;
       try { mailbox?.close(); } finally { if (held) running.delete(key); }
     }
   }
 
-  return Object.freeze({ read: input => run(input, 'read'), approve: input => run(input, 'approve'), advance: input => run(input, 'advance') });
+  return Object.freeze({ read: input => run(input, 'read'), approve: input => run(input, 'approve'), advance: input => run(input, 'advance'),
+    withActiveMailbox: (input, use) => run(input, 'transport', use) });
 }
 
 module.exports = { createFriendsRelayCandidateConsent };

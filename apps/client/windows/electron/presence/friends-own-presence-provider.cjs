@@ -1,22 +1,24 @@
 'use strict';
 
 const { randomBytes } = require('node:crypto');
+const { maximumRosterChainProofs } = require('../../../../../shared/dm-roster-checkpoint.mjs');
 const { readSignedRosterDevice } = require('../dm-roster-reader.cjs');
 const { createFriendsOwnPresencePolicy } = require('./friends-own-presence-policy.cjs');
-const { observePresencePublisher, verifyPresencePublisher } = require('./friends-presence-publisher.cjs');
+const { observePresencePublisher, verifyPresencePublisher, verifyPresencePublisherChain } = require('./friends-presence-publisher.cjs');
 
 const unavailable = Object.freeze({ status: 'unavailable' });
 const pending = Object.freeze({ status: 'pending-confirmation' });
 const confirmed = Object.freeze({ status: 'confirmed' });
 const same = (left, right) => left?.mode === right?.mode && left?.shareLastActivity === right?.shareLastActivity;
 
-function createFriendsOwnPresenceProvider({ identity, devices, rosters, withAccess, readPublisherProof, requestTTL, onQueued, clock = Date.now }) {
+function createFriendsOwnPresenceProvider({ identity, devices, rosters, withAccess, readPublisherProof, requestTTL, onQueued,
+  publisherHandoff = false, clock = Date.now }) {
   if (typeof readPublisherProof !== 'function' || typeof withAccess !== 'function' ||
       !Number.isSafeInteger(requestTTL) || requestTTL <= 0) throw new TypeError('An approved presence publisher source is required');
   const heads = new WeakMap();
   class ScopeLost extends Error {}
 
-  async function open({ profileId, deviceId, storage, signal, requireCurrent, save }) {
+  async function readLocalRoster({ profileId, deviceId, signal, requireCurrent }) {
     const live = () => !signal?.aborted && requireCurrent() === true;
     if (!live()) return null;
     const root = await identity.get();
@@ -26,9 +28,20 @@ function createFriendsOwnPresenceProvider({ identity, devices, rosters, withAcce
     const scope = { localProfileId: profileId, pinnedRoot };
     const roster = await rosters.readStoredProof({ ...scope, nowMs: clock() });
     const device = readSignedRosterDevice({ pinnedRoot, proof: roster, deviceId, nowMs: clock() });
-    if (!live() || device?.deviceKey !== local.deviceKey) return null;
-    const claim = await readPublisherProof({ profileId, deviceId, rosterHead: device.rosterHead, signal, current: live });
-    const designation = verifyPresencePublisher({ proof: claim, profileKey: pinnedRoot, roster, nowMs: clock() });
+    return live() && device?.deviceKey === local.deviceKey ? { live, pinnedRoot, scope, roster, device, local } : null;
+  }
+
+  async function open({ profileId, deviceId, storage, signal, requireCurrent, save }) {
+    const verified = await readLocalRoster({ profileId, deviceId, signal, requireCurrent });
+    if (!verified) return null;
+    const { live, pinnedRoot, scope, roster, device, local } = verified;
+    const claim = await readPublisherProof({ storage, profileId, deviceId, rosterHead: device.rosterHead, signal, current: live });
+    if (Array.isArray(claim) && claim.length > maximumRosterChainProofs) return null;
+    const publisherChain = Array.isArray(claim) ? Object.freeze(claim.map(proof => Object.freeze({ ...proof }))) : null;
+    const publisherProof = publisherChain ? publisherChain.at(-1) : claim && Object.freeze({ ...claim });
+    const proofInput = { profileKey: pinnedRoot, roster, nowMs: clock() };
+    const designation = publisherChain ? verifyPresencePublisherChain({ ...proofInput, proofs: publisherChain })
+      : verifyPresencePublisher({ ...proofInput, proof: publisherProof });
     if (!live() || !designation || designation.authorization.rosterHead !== device.rosterHead) return null;
     const activeTime = () => {
       const now = clock();
@@ -45,7 +58,8 @@ function createFriendsOwnPresenceProvider({ identity, devices, rosters, withAcce
     const current = () => activeTime() && (!heads.has(storage) || heads.get(storage) === designation.digest);
     const policy = createFriendsOwnPresencePolicy({ storage, profileId, deviceId, authorization: designation.authorization,
       requireAuthorizationCurrent: current, clock });
-    return { policy, current };
+    const checkPublisher = tx => observePresencePublisher(tx, designation, false);
+    return { policy, current, publisherProof, publisherChain, checkPublisher };
   }
 
   async function withLocalPolicy({ profileId, save, current, expectedRosterHead, requesterId }, work) {
@@ -120,7 +134,27 @@ function createFriendsOwnPresenceProvider({ identity, devices, rosters, withAcce
     try { return await open({ ...scope, save: true }); } catch { return null; }
   }
 
-  return Object.freeze({ profilePolicy, openPresence, canReview, readRequest, confirmRequest });
+  async function openContactPublication(scope) {
+    const opened = await openPresence(scope);
+    if (!opened || opened.policy.authorization.writerDeviceId !== scope.deviceId) return null;
+    const { policy, current, publisherProof, publisherChain, checkPublisher } = opened;
+    return Object.freeze({ publisherProofs: publisherChain ?? Object.freeze([publisherProof]), current,
+      async readPolicy(tx, { requireCurrent }) {
+        const live = () => current() && requireCurrent() === true;
+        if (!live() || !await checkPublisher(tx) || !live()) return null;
+        const latest = await policy.readContactPublicationFromTransaction(tx, { requireCurrent: live });
+        return live() && latest?.mode !== 'invisible' ? latest : null;
+      },
+    });
+  }
+
+  async function openPublisherExchange(scope) {
+    const verified = await readLocalRoster(scope);
+    return verified && { profileKey: verified.pinnedRoot, roster: verified.roster, rosterHead: verified.device.rosterHead };
+  }
+
+  return Object.freeze({ profilePolicy, openPresence, openContactPublication, canReview, readRequest, confirmRequest,
+    ...(publisherHandoff === true && { openPublisherExchange }) });
 }
 
 module.exports = { createFriendsOwnPresenceProvider };

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { Avatar } from './Avatar';
-import { t } from './i18n';
+import { t, useLanguage } from './i18n';
 import { Modal } from './Modal';
 import { Button } from './ui/Button';
 
@@ -8,17 +8,25 @@ export type FriendsPeerProfileAccess = {
   get(peerId: string): Promise<FriendsPeerProfileResult>;
   share(peerId: string): Promise<FriendsPeerProfileShareResult>;
   getPublication?(peerId: string): Promise<FriendsPeerProfileShareResult>;
+  onChanged?(callback: () => void): () => void;
 };
 
 type ShareStatus = FriendsPeerProfileShareResult['status'] | 'sharing';
 const publicationPollDelayMs = 1000;
+const presenceLabels = { available: 'Готов общаться', away: 'Отошел', dnd: 'Не беспокоить' } as const;
+
+function currentPresence(value: FriendsVisiblePresence | undefined) {
+  const now = Date.now();
+  return value && Object.hasOwn(presenceLabels, value.mode) &&
+    Number.isSafeInteger(value.expiresAtMs) && value.expiresAtMs > now ? value : undefined;
+}
 
 function localAvatar(value: string | null) {
   return value && value.length <= 12000 && /^data:image\/webp;base64,[A-Za-z0-9+/]+={0,2}$/.test(value)
     ? value : undefined;
 }
 
-export function FriendsPeerProfileDialog({ peerId, get, share, getPublication, isCurrent, onClose, onLocked }: FriendsPeerProfileAccess & {
+export function FriendsPeerProfileDialog({ peerId, get, share, getPublication, onChanged, isCurrent, onClose, onLocked }: FriendsPeerProfileAccess & {
   peerId: string;
   isCurrent(): boolean;
   onClose(): void;
@@ -27,23 +35,38 @@ export function FriendsPeerProfileDialog({ peerId, get, share, getPublication, i
   const [profile, setProfile] = useState<FriendsPeerProfileResult>();
   const [shareStatus, setShareStatus] = useState<ShareStatus>();
   const sharing = useRef(false);
+  const language = useLanguage();
+  const presence = currentPresence(profile?.status === 'ready' ? profile.presence : undefined);
 
   useEffect(() => {
     let active = true;
-    if (isCurrent()) {
-      void (async () => {
-        try {
-          const result = await get(peerId);
-          if (!active || !isCurrent()) return;
-          if (result.status === 'locked') onLocked();
-          else setProfile(result);
-        } catch {
-          if (active && isCurrent()) setProfile({ status: 'unavailable' });
-        }
-      })();
+    let generation = 0;
+    async function read() {
+      if (!active || !isCurrent()) return;
+      const request = ++generation;
+      setProfile(previous => previous?.status === 'ready' && previous.presence
+        ? { ...previous, presence: undefined } : previous);
+      try {
+        const result = await get(peerId);
+        if (!active || request !== generation || !isCurrent()) return;
+        if (result.status === 'locked') onLocked();
+        else setProfile(result);
+      } catch {
+        if (active && request === generation && isCurrent()) setProfile({ status: 'unavailable' });
+      }
     }
-    return () => { active = false; };
-  }, [get, isCurrent, onLocked, peerId]);
+    void read();
+    const unsubscribe = onChanged?.(() => { void read(); });
+    return () => { active = false; unsubscribe?.(); };
+  }, [get, isCurrent, onChanged, onLocked, peerId]);
+
+  useEffect(() => {
+    if (!presence) return;
+    const timeout = window.setTimeout(() => setProfile(previous =>
+      previous?.status === 'ready' && previous.presence === presence ? { ...previous, presence: undefined } : previous),
+    Math.min(2_147_483_647, Math.max(0, presence.expiresAtMs - Date.now())));
+    return () => window.clearTimeout(timeout);
+  }, [presence]);
 
   useEffect(() => {
     if (shareStatus !== 'queued' || !getPublication) return;
@@ -87,6 +110,8 @@ export function FriendsPeerProfileDialog({ peerId, get, share, getPublication, i
   }
 
   const details = profile?.status === 'ready' ? profile.details : undefined;
+  const lastActive = presence?.lastActivityAtMs;
+  const showActivity = lastActive !== undefined && Number.isSafeInteger(lastActive) && lastActive > 0 && lastActive <= Date.now();
   const feedback = shareStatus === 'queued' ? t('Профиль добавлен в очередь.')
     : shareStatus === 'submitted' ? t('Профиль принят узлом доставки.') : undefined;
   return <Modal title={t('Профиль друга')} className="friends-peer-profile" onClose={onClose}
@@ -101,7 +126,12 @@ export function FriendsPeerProfileDialog({ peerId, get, share, getPublication, i
       </div>
       {details.bio && <div><strong>{t('О себе в Paw')}</strong><p><bdi dir="auto">{details.bio}</bdi></p></div>}
       {details.customStatus && <div><strong>{t('Текст статуса')}</strong><p><bdi dir="auto">{details.customStatus}</bdi></p></div>}
-    </div> : <p role="status">{t(profile ? 'Профиль друга пока недоступен.' : 'Загружаем профиль друга…')}</p>}
+    </div> : !presence && <p role="status">{t(profile ? 'Профиль друга пока недоступен.' : 'Загружаем профиль друга…')}</p>}
+    {presence && <div>
+      <p>{t(presenceLabels[presence.mode])}</p>
+      {showActivity && <p>{t('Последняя активность')} <time dateTime={new Date(lastActive).toISOString()}>
+        {new Date(lastActive).toLocaleString(language === 'ru' ? 'ru-RU' : 'en-US')}</time></p>}
+    </div>}
     <p>{t('Поделиться с другом именем, аватаром, описанием и текстом статуса из вашего профиля Paw.')}</p>
     {feedback && <p role="status">{feedback}</p>}
     {shareStatus === 'unavailable' && <p role="alert">{t('Не удалось поделиться профилем. Попробуйте ещё раз.')}</p>}

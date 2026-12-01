@@ -834,6 +834,12 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
             }
             return;
           }
+          if (kind === 'friends-contact-presence') {
+            if (mayRead() && onTimelineChanged) void Promise.resolve().then(() => {
+              if (mayRead()) return onTimelineChanged();
+            }).catch(() => {});
+            return;
+          }
           const readReceipt = kind === 'friends-read-receipt';
           if (!readReceipt && mayRead() && acceptedConsentProvider()?.recoverSiblingReceipts === true) lease.acceptedConsent?.wake();
           if ((readReceipt || kind === 'friends-interactive' || kind === 'friends-file-announced' || kind === 'friends-file-stored' ||
@@ -2173,7 +2179,8 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         pending = false;
         nextRosterCheckAtMs = undefined;
         running = runOutsideWriter(() => runRequestJob(lease, epoch, run,
-          provider.recoverSiblingReceipts === true || provider.sendReadReceipts === true))
+          provider.recoverSiblingReceipts === true || provider.sendReadReceipts === true ||
+            typeof messaging?.profileExchange?.stagePresence === 'function'))
           .catch(error => !(error instanceof RequestActionRevoked))
           .then(retry => {
             running = undefined;
@@ -3696,7 +3703,18 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
           friendSinceMs: slot.friendSinceMs, signal, requireCurrent: usable };
         if (action === 'read') {
           const details = await exchange.read(input);
-          return !usable() ? { status: 'locked' } : details ? { status: 'ready', details } : { status: 'unavailable' };
+          if (!usable()) return { status: 'locked' };
+          const observation = await exchange.readPresence?.(input);
+          if (!usable()) return { status: 'locked' };
+          const at = now();
+          const presence = observation && ['available', 'away', 'dnd'].includes(observation.mode) &&
+            Number.isSafeInteger(observation.expiresAtMs) && observation.expiresAtMs > at
+            ? { mode: observation.mode, expiresAtMs: observation.expiresAtMs,
+              ...(Number.isSafeInteger(observation.lastActivityAtMs) && observation.lastActivityAtMs > 0 &&
+                observation.lastActivityAtMs <= at && { lastActivityAtMs: observation.lastActivityAtMs }) }
+            : null;
+          return details || presence ? { status: 'ready', ...(details && { details }), ...(presence && { presence }) }
+            : { status: 'unavailable' };
         }
         const prior = await exchange.readProgress(input);
         if (!usable()) return { status: 'locked' };

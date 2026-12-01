@@ -16,10 +16,14 @@ export type FriendsDeviceRosterAccess = {
   listRelays?(profileId: string, peerDeviceId: string, rosterHead: string, cursor: string | null): Promise<FriendsOwnDeviceRelayPage>;
   applyRelay?(token: string): Promise<FriendsOwnDeviceRelayResult>;
   presenceReview?: FriendsOwnPresenceReviewAccess;
+  presenceAssignment?: {
+    available: NonNullable<NonNullable<Window['desktop']>['friendsPresenceAssignmentAvailable']>;
+    apply: NonNullable<NonNullable<Window['desktop']>['assignFriendsPresencePublisher']>;
+  };
   onClear(callback: () => void): () => void;
 };
 
-export function FriendsDeviceRoster({ profileId, list, rename, revoke, publish, refreshRoster, issueTransfer, acceptTransfer, listRelays, applyRelay, presenceReview, onClear }:
+export function FriendsDeviceRoster({ profileId, list, rename, revoke, publish, refreshRoster, issueTransfer, acceptTransfer, listRelays, applyRelay, presenceReview, presenceAssignment, onClear }:
   FriendsDeviceRosterAccess & { profileId: string }) {
   const [open, setOpen] = useState(false);
   const [roster, setRoster] = useState<FriendsDeviceRosterResult>();
@@ -40,6 +44,9 @@ export function FriendsDeviceRoster({ profileId, list, rename, revoke, publish, 
   const [relayDevice, setRelayDevice] = useState<string>();
   const [presenceDevice, setPresenceDevice] = useState<string>();
   const [canReviewPresence, setCanReviewPresence] = useState(false);
+  const [canAssignPresence, setCanAssignPresence] = useState(false);
+  const [assigningPresence, setAssigningPresence] = useState(false);
+  const [assignmentNotice, setAssignmentNotice] = useState<'assigned' | 'unavailable'>();
   const session = useRef<object | null>(null);
   const confirmation = useRef<object | null>(null);
   const trigger = useRef<HTMLButtonElement | null>(null);
@@ -67,6 +74,8 @@ export function FriendsDeviceRoster({ profileId, list, rename, revoke, publish, 
       setRelayDevice(undefined);
       setPresenceDevice(undefined);
       setCanReviewPresence(false);
+      setCanAssignPresence(false);
+      setAssignmentNotice(undefined);
       setTransferCode(undefined);
       setTransferEntry('');
       setOpen(false);
@@ -88,6 +97,8 @@ export function FriendsDeviceRoster({ profileId, list, rename, revoke, publish, 
         setRelayDevice(undefined);
         setPresenceDevice(undefined);
         setCanReviewPresence(false);
+        setCanAssignPresence(false);
+        setAssignmentNotice(undefined);
         setTransferCode(undefined);
         setTransferEntry('');
       }
@@ -106,6 +117,13 @@ export function FriendsDeviceRoster({ profileId, list, rename, revoke, publish, 
         setRoster(result);
         if (result.status === 'ready') {
           checkExpiry(result.expiresAtMs);
+          if (presenceAssignment) {
+            void presenceAssignment.available(profileId).then(available => {
+              if (active && !document.hidden && document.hasFocus() && Date.now() < result.expiresAtMs) {
+                setCanAssignPresence(available === true);
+              }
+            }).catch(() => { if (active) setCanAssignPresence(false); });
+          }
           if (presenceReview) {
             try {
               const available = await presenceReview.available(profileId);
@@ -128,7 +146,7 @@ export function FriendsDeviceRoster({ profileId, list, rename, revoke, publish, 
       window.removeEventListener('blur', foregroundLost);
       document.removeEventListener('visibilitychange', visibilityChanged);
     };
-  }, [list, onClear, open, profileId, refresh, presenceReview?.available]);
+  }, [list, onClear, open, profileId, refresh, presenceReview?.available, presenceAssignment?.available]);
 
   async function chooseDeviceRelay(token: string): Promise<FriendsOwnDeviceRelayResult> {
     const scope = session.current;
@@ -139,6 +157,26 @@ export function FriendsDeviceRoster({ profileId, list, rename, revoke, publish, 
       return session.current === scope && !document.hidden && document.hasFocus() ? outcome : { status: 'locked' };
     } finally {
       if (confirmation.current === scope) confirmation.current = null;
+    }
+  }
+
+  async function assignPresence(deviceId: string) {
+    const scope = session.current;
+    if (!scope || !presenceAssignment || !canAssignPresence || roster?.status !== 'ready' ||
+        Date.now() >= roster.expiresAtMs || pending || savingName || publishing || checking || transferring || confirmation.current) return;
+    confirmation.current = scope;
+    setAssignmentNotice(undefined);
+    setAssigningPresence(true);
+    try {
+      const result = await presenceAssignment.apply(profileId, deviceId, roster.rosterHead);
+      if (session.current !== scope || document.hidden || !document.hasFocus()) return;
+      if (result.status === 'locked') { setOpen(false); return; }
+      if (result.status !== 'cancelled') setAssignmentNotice(result.status);
+    } catch {
+      if (session.current === scope && !document.hidden && document.hasFocus()) setAssignmentNotice('unavailable');
+    } finally {
+      if (confirmation.current === scope) confirmation.current = null;
+      setAssigningPresence(false);
     }
   }
 
@@ -312,6 +350,8 @@ export function FriendsDeviceRoster({ profileId, list, rename, revoke, publish, 
       setRelayDevice(undefined);
       setPresenceDevice(undefined);
       setCanReviewPresence(false);
+      setCanAssignPresence(false);
+      setAssignmentNotice(undefined);
       setTransferEntry('');
       setTransferCode(undefined);
       setTransferNotice(undefined);
@@ -325,6 +365,8 @@ export function FriendsDeviceRoster({ profileId, list, rename, revoke, publish, 
       setRelayDevice(undefined);
       setPresenceDevice(undefined);
       setCanReviewPresence(false);
+      setCanAssignPresence(false);
+      setAssignmentNotice(undefined);
       setTransferEntry('');
       setTransferCode(undefined);
       setOpen(false);
@@ -333,6 +375,8 @@ export function FriendsDeviceRoster({ profileId, list, rename, revoke, publish, 
         ? 'Устройство отозвано в локальном реестре Paw.' : 'Не удалось отозвать устройство.')}</p>}
       {transferNotice && <p role="status">{t(transferNotice === 'accepted' ? 'Это устройство теперь может обновлять реестр Paw.'
         : 'Не удалось передать право обновлять реестр. Проверьте код и текущую ревизию.')}</p>}
+      {assignmentNotice && <p role="status">{t(assignmentNotice === 'assigned'
+        ? 'Назначение устройства для статуса сохранено.' : 'Не удалось назначить устройство для статуса.')}</p>}
       {nameNotice && <p role="status">{t(nameNotice === 'invalid' ? 'Проверьте имя устройства.' : 'Имя устройства не удалось сохранить.')}</p>}
       {transferring ? <p role="status">{t('Ожидаем подтверждения передачи…')}</p>
         : pending ? <p role="status">{t('Ожидаем подтверждения отзыва…')}</p> : roster?.status === 'ready' ? <>
@@ -345,6 +389,10 @@ export function FriendsDeviceRoster({ profileId, list, rename, revoke, publish, 
             {name && current && <> · {t('Это устройство')}</>}<br/>
             <code>{deviceId}</code>
             {activity && <div>{t(current && activity === 'foreground-local' ? 'Paw открыт на этом устройстве' : 'Активность неизвестна')}</div>}
+            {canAssignPresence && presenceAssignment && <Button type="button" variant="quiet"
+              aria-label={t('Назначить устройство для статуса') + ' ' + deviceId}
+              disabled={pending || publishing || checking || transferring || savingName || assigningPresence}
+              onClick={() => void assignPresence(deviceId)}>{t('Назначить устройство для статуса')}</Button>}
             {!current && listRelays && applyRelay && <Button type="button" variant="quiet"
               aria-expanded={relayDevice === deviceId} aria-label={`${t('Relay для синхронизации устройства')} ${deviceId}`}
               disabled={pending || savingName || publishing || checking || transferring}

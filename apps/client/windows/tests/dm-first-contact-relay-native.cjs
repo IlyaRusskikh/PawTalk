@@ -480,12 +480,14 @@ async function acceptNativeRequest({ api, sender, recipient, route, requestId, s
   const qualifyRouteProposal = historyProfile === 'profile' && (candidateRelay || process.env.PAWTALK_TEST_RELAY_ROUTE_PROPOSAL === '1');
   const proposalPorts = new Map();
   const candidatePorts = new Map();
+  const standbyPorts = new Map();
   const candidate = candidateRelay?.route ?? { origin: 'https://proposed-relay.pawtalk.net', relayId: '4'.repeat(64), generationId: '5'.repeat(64),
     tlsFingerprint: '6'.repeat(64) };
   const candidateTLS = candidateRelay && fixtureTLS(candidateRelay, candidate.origin, candidate.tlsFingerprint, { pinOnly: true });
   const candidateConsentTTL = candidateRelay ? 30_000 : 12_000;
   let candidateAuthenticatedOpens = 0;
   let discloseCandidate = false;
+  let standbyHistoryMessage;
   let candidateProbeHandoffs = 0;
   const authoredInteractive = new Map();
   const profileDetails = { nickname: 'Paw QA Profile', bio: 'Native HTTPS', customStatus: 'Hello', avatar: null };
@@ -556,9 +558,16 @@ async function acceptNativeRequest({ api, sender, recipient, route, requestId, s
         await withSend(() => { candidateProbeHandoffs++; });
         return { route: candidate, version: 1, features: friendsRelayCapabilityFeatures };
       } }),
+      ...(candidateRelay && { standbyText: { supportsPeer(permission) {
+        const peer = party === sender ? recipient : sender;
+        return permission.localProfileId === party.local.profileId && permission.localDeviceId === party.local.deviceId &&
+          permission.peerProfileId === peer.local.profileId && permission.peerDeviceId === peer.local.deviceId &&
+          permission.route.relayId === candidate.relayId && permission.route.generationId === candidate.generationId;
+      } } }),
       textTTL: historyRecovery || recoverAfterExpiry ? 30_000 : 15_000, ...(attachment && { attachments: attachment.transport(party) }), clock });
     if (messaging.routeProposals) proposalPorts.set(party, messaging.routeProposals);
     if (messaging.relayCandidates) candidatePorts.set(party, messaging.relayCandidates);
+    if (messaging.standbyText) standbyPorts.set(party, messaging.standbyText);
     const acceptedConsent = { ...messaging.acceptedConsent, async onActiveSnapshot(input) {
       await messaging.acceptedConsent.onActiveSnapshot(input);
       consent.onActiveSnapshot(input);
@@ -855,7 +864,13 @@ async function acceptNativeRequest({ api, sender, recipient, route, requestId, s
               assert.equal(candidateAuthenticatedOpens, 0, 'Public compatibility was the only pre-confirmation B network');
               const approvals = [await first.approval(), await second.approval()];
               assert.equal(approvals[0].expected.proof, approvals[1].expected.proof);
+              const standbySender = standbyPorts.get(sender), standbyRecipient = standbyPorts.get(recipient);
+              const standbyMessage = { messageId: randomBytes(32).toString('hex'), text: 'Fresh protected message on standby Relay B' };
+              const standbySend = { ...approvals[0], ...standbyMessage };
+              assert.deepEqual(await standbySender.send(standbySend), { status: 'unavailable' });
+              assert.equal(candidateAuthenticatedOpens, 0, 'Unapproved text attempts must not authenticate to B');
               assert.equal((await first.port.approve(approvals[0])).status, 'awaiting-peer-confirmation');
+              assert.deepEqual(await standbySender.send(standbySend), { status: 'unavailable' });
               const stillUnapproved = (await second.port.list(second.input))[0].candidate;
               assert.equal(stillUnapproved.status, 'ready-to-confirm');
               assert.equal(stillUnapproved.canConfirm, true);
@@ -877,6 +892,40 @@ async function acceptNativeRequest({ api, sender, recipient, route, requestId, s
                 const selection = await new FriendsRelaySelections({ storage, localProfileId }).read({ localDeviceId, peerProfileId });
                 assert.deepEqual(selection.route, route, 'B consent must not replace selected A');
               }
+              const addressFor = messageId => ({ envelopeId: messageId, senderProfileId: sender.local.profileId,
+                senderDeviceId: sender.local.deviceId, recipientProfileId: recipient.local.profileId,
+                recipientDeviceId: recipient.local.deviceId });
+              const packet = messageId => sender.storage.transaction(tx => tx.getOutgoing(addressFor(messageId)));
+              const original = await packet(historyMessage.messageId);
+              assert.match(original.receiptDigest, /^[a-f0-9]{64}$/);
+              const outage = path.join(temporary, 'relay-offline');
+              writeFileSync(outage, 'A is unavailable during B delivery');
+              await assert.rejects(() => openRelayMailbox({ origin: route.origin, expected: { ...sender.expected, scopes: 4 | 8 }, signal,
+                openTLS, signChallenge: challenge => sender.devices.signRelayChallenge({ ...challenge, clock }) }));
+              assert.equal(existsSync(path.join(temporary, 'offline-hit')), true, 'Selected A refused an actual authentication attempt');
+              assert.deepEqual(await standbySender.send({ ...approvals[0], ...historyMessage }), { status: 'unavailable' },
+                'An already delivered A message cannot be staged on B');
+              assert.deepEqual(await packet(historyMessage.messageId), original);
+              assert.deepEqual(await standbySender.send(standbySend), { status: 'staged' }, 'Fixture dropped the first B submit reply');
+              const prepared = await packet(standbyMessage.messageId);
+              assert.equal(prepared.receiptDigest, null);
+              assert.deepEqual(await standbySender.send(standbySend), { status: 'relay-accepted' });
+              assert.deepEqual(await packet(standbyMessage.messageId), prepared, 'Retry must use the exact B-bound ciphertext');
+              const received = await standbyRecipient.receive(approvals[1]);
+              assert.equal(received.status, 'processed');
+              assert.equal(received.processed, 1, JSON.stringify(received));
+              const reverse = await standbySender.receive(approvals[0]);
+              assert.equal(reverse.status, 'processed');
+              assert.equal(reverse.processed, 1, JSON.stringify(reverse));
+              const delivered = await packet(standbyMessage.messageId);
+              assert.match(delivered.receiptDigest, /^[a-f0-9]{64}$/);
+              assert.deepEqual(delivered.ciphertext, prepared.ciphertext);
+              assert.deepEqual(await packet(historyMessage.messageId), original, 'B receipt must not modify the earlier A result');
+              assert.equal(existsSync(outage), true);
+              unlinkSync(outage);
+              const page = await recipientHistory.conversation({ peerId: sender.local.profileId });
+              assert.equal(page.items.filter(item => item.messageId === standbyMessage.messageId && item.text === standbyMessage.text).length, 1);
+              standbyHistoryMessage = standbyMessage;
             }
           }
         }
@@ -911,10 +960,15 @@ async function acceptNativeRequest({ api, sender, recipient, route, requestId, s
       try {
         const page = await history.conversation({ peerId: peer.local.profileId });
         assert.equal(page.status, 'ready');
-        assert.equal(page.items.length, 1);
-        assert.deepEqual({ messageId: page.items[0].messageId, text: page.items[0].text }, historyMessage);
-        if (attachment) assert.deepEqual(page.items[0].attachment, attachment.metadata);
-        if (party === sender) assert.equal(page.items[0].deliveryStatus, 'device-delivered');
+        const messages = standbyHistoryMessage ? [historyMessage, standbyHistoryMessage] : [historyMessage];
+        assert.equal(page.items.length, messages.length);
+        for (const message of messages) {
+          const item = page.items.find(row => row.messageId === message.messageId);
+          assert.ok(item);
+          assert.equal(item.text, message.text);
+          if (attachment) assert.deepEqual(item.attachment, attachment.metadata);
+          if (party === sender) assert.equal(item.deliveryStatus, 'device-delivered');
+        }
       } finally {
         await history.close();
       }

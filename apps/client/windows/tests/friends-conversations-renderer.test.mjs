@@ -4512,7 +4512,7 @@ async function runPeerProfileActions() {
   const renderer = createRoot(host);
   const previousDesktop = window.desktop;
   const previousHasFocus = document.hasFocus;
-  const clears = new Set(), reads = [], shares = [], publications = [], resumed = [];
+  const clears = new Set(), updates = new Set(), reads = [], shares = [], publications = [], resumed = [];
   const profileAction = () => host.querySelector('.friends-peer-profile-open');
   const dialog = () => host.querySelector('dialog.friends-peer-profile[open]');
   const shareAction = () => [...(dialog()?.querySelectorAll('button') ?? [])]
@@ -4525,6 +4525,7 @@ async function runPeerProfileActions() {
     readFriendsHistory:async () => ({ status:'unavailable' }),
     openFriendsConversation:async () => ({ status:'unavailable' }),
     resumeFriendsConversation:(...args) => deferred(resumed, args),
+    onFriendsDirectoryChanged(callback) { updates.add(callback); return () => updates.delete(callback); },
     getFriendsPeerProfile:(...args) => deferred(reads, args),
     shareFriendsProfile:(...args) => deferred(shares, args),
     getFriendsProfilePublication:(...args) => deferred(publications, args),
@@ -4598,13 +4599,29 @@ async function runPeerProfileActions() {
     lateShare.resolve({ status:'submitted' });
     await until(() => !dialog() && !profileAction(), 'Foreground clear did not close peer profile');
     check(!host.textContent.includes('Профиль принят узлом доставки.'), 'A late share result survived foreground clear');
+
+    render('visible-presence');
+    (await request(resumed, 3, [])).resolve({ ...page, profileExchange:true });
+    (await until(profileAction, 'Peer presence card did not open')).click();
+    (await request(reads, 4, [peerId])).resolve({ status:'ready', presence:{
+      mode:'available', lastActivityAtMs:Date.now()-1_000, expiresAtMs:Date.now()+10_000,
+    } });
+    await until(() => dialog()?.textContent.includes('Готов общаться') && dialog()?.querySelector('time'), 'Fresh verified presence was hidden');
+    check(!dialog().textContent.includes('Профиль друга пока недоступен.'), 'Presence-only card was mistaken for a missing profile');
+    for (const update of updates) update();
+    const policyChange = await request(reads, 5, [peerId]);
+    await until(() => !dialog()?.querySelector('time'), 'A changed presence policy kept cached activity during refresh');
+    policyChange.resolve({ status:'ready', presence:{mode:'away', expiresAtMs:Date.now()+150} });
+    await until(() => dialog()?.textContent.includes('Отошел'), 'Current visible mode was not shown');
+    check(!dialog().querySelector('time') && !dialog().textContent.includes('Последняя активность'), 'Opt-out still showed activity');
+    await until(() => !dialog()?.textContent.includes('Отошел'), 'Expired presence stayed visible');
   } finally {
     flushSync(() => renderer.unmount());
     host.remove();
     window.desktop = previousDesktop;
     document.hasFocus = previousHasFocus;
   }
-  check(clears.size === 0, 'Peer profile leaked its privacy subscription');
+  check(clears.size === 0 && updates.size === 0, 'Peer profile leaked its privacy or activity subscription');
 }
 
 async function runFirstDeviceUnavailable() {

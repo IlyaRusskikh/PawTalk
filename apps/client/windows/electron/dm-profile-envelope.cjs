@@ -1,6 +1,7 @@
 'use strict';
 
 const { copyDMAddress } = require('./dm-message-delivery.cjs');
+const { decodeContactPresence } = require('./presence/dm-contact-presence-envelope.cjs');
 
 const dmProfileKind = 'friends-profile';
 const dmProfilePayloadCeiling = 16 * 1024;
@@ -93,11 +94,12 @@ function encodeDMProfileEnvelope(inputAddress, input, binding) {
   throw invalid();
 }
 
-function decodeDMProfileEnvelope(address, bytes, binding) {
+function decodeDMProfileEnvelope(address, bytes, binding, allowContactPresence = false) {
   if (!Buffer.isBuffer(bytes) || bytes.length === 0 || bytes.length > dmProfilePayloadCeiling ||
       bytes.length > binding?.maxPayloadBytes) throw invalid();
   let parsed;
   try { parsed = JSON.parse(bytes.toString('utf8')); } catch { throw invalid(); }
+  if (allowContactPresence && parsed?.version === 2) return decodeContactPresence(address, bytes, binding, parsed);
   const body = { revision: parsed?.revision, details: parsed?.details };
   const canonical = encodeDMProfileEnvelope(address, body, binding);
   try {

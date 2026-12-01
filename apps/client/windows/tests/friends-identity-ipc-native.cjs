@@ -36,6 +36,11 @@ let approveSetup = false;
 const setupPrompts = [];
 dialog.showMessageBox = async (_parent, options) => {
   setupPrompts.push(options);
+  if (process.argv.includes('--with-presence-assignment') && approveSetup &&
+      options.title === 'Назначить устройство для статуса') {
+    _parent.emit('blur');
+    _parent.emit('focus');
+  }
   return { response: approveSetup ? 1 : 0 };
 };
 delete process.env.PAWTALK_DEV_URL;
@@ -53,11 +58,12 @@ const client = new Promise(resolve => {
   });
 });
 const main = require('../electron/main.cjs');
-const withSetupPolicy = process.argv.includes('--with-first-device-policy');
+const withPresenceAssignment = process.argv.includes('--with-presence-assignment');
+const withSetupPolicy = withPresenceAssignment || process.argv.includes('--with-first-device-policy');
 const withOwnInvites = process.argv.includes('--with-own-invites');
 const withNativeAttachments = process.argv.includes('--with-native-attachments');
 const withNativeInteractive = process.argv.includes('--with-native-interactive');
-const withNativeWorker = withNativeAttachments || withNativeInteractive || process.argv.includes('--with-native-first-contact');
+const withNativeWorker = withPresenceAssignment || withNativeAttachments || withNativeInteractive || process.argv.includes('--with-native-first-contact');
 const withNativeTarget = withNativeWorker || process.argv.includes('--with-native-target');
 if (withSetupPolicy || withOwnInvites || withNativeTarget) main.configureDevelopmentFriendsMessaging({
   ...(withSetupPolicy && { readFirstDeviceRosterPolicy: () => ({ rosterLifetimeMs: 60_000, writerLifetimeMs: 120_000 }) }),
@@ -65,6 +71,8 @@ if (withSetupPolicy || withOwnInvites || withNativeTarget) main.configureDevelop
   ...(withNativeTarget && { firstContactRequests: withNativeWorker ? { nativeSignal: {
     api: require(path.resolve(process.env.PAWTALK_TEST_LIBSIGNAL_PACKAGE)), policy: 'community-members', maximumRequests: 8,
     directTextTTL: 15_000,
+    ...(withPresenceAssignment && { ownDeviceSync: { packetTTL: 15_000, preKeyTTL: 30_000,
+      presence: { requestTTL: 7500, assignmentTTL: 30_000 } } }),
     ...(withNativeAttachments && { attachments: { fileTTL: 60_000, supportsPeer: () => false } }),
     ...(withNativeInteractive && { interactive: { ttl: 30_000, pageLimit: 8, supportsPeer: () => false,
       limits: { maxPayloadBytes: 8192, maxPendingEnvelopes: 16, maxEnvelopeRecords: 32, maxAdmissionBytes: 64 * 1024,
@@ -100,7 +108,7 @@ client.then(async window => {
     for (const method of ['getFriendsSystemAccess', 'getFriendsIdentity', 'createFriendsIdentity', 'copyFriendsProfileId', 'copyFriendsMessageText',
       'copyFriendsContactCard', 'showFriendsContactCard', 'copyShownFriendsContactCard', 'inspectFriendsContactCard',
       'previewFriendsRelayChoices', 'previewFriendsRelayRevocation', 'applyFriendsRelayChoice',
-      'listFriendsOwnDeviceRelays', 'applyFriendsOwnDeviceRelay',
+      'listFriendsOwnDeviceRelays', 'applyFriendsOwnDeviceRelay', 'friendsPresenceAssignmentAvailable', 'assignFriendsPresencePublisher',
       'friendsRelayEnrollmentPreview', 'friendsRelayEnrollmentApply',
       'friendsFirstDeviceSetupPreview', 'friendsFirstDeviceSetupApply',
       'previewFriendsFirstContact', 'queueFriendsFirstContact',
@@ -229,6 +237,37 @@ client.then(async window => {
     assert.deepEqual(setup, { status: 'policy-required' });
     assert.equal(setupPrompts.length, 0);
   }
+  const assignmentAvailable = () => run(`window.desktop.friendsPresenceAssignmentAvailable('${created.profileId}')`);
+  if (withPresenceAssignment) {
+    assert.equal(await assignmentAvailable(), true);
+    const roster = await run(`window.desktop.listFriendsOwnDevices('${created.profileId}')`);
+    assert.equal(roster.status, 'ready');
+    const device = roster.devices.find(item => item.current).deviceId;
+    const assign = (target = device, head = roster.rosterHead) =>
+      run(`window.desktop.assignFriendsPresencePublisher('${created.profileId}', '${target}', '${head}')`);
+    const oldPromptCount = setupPrompts.length;
+    assert.deepEqual(await assign(otherId), { status: 'unavailable' });
+    assert.equal(setupPrompts.length, oldPromptCount);
+    approveSetup = false;
+    assert.deepEqual(await assign(), { status: 'cancelled' });
+    assert.equal(setupPrompts.length, oldPromptCount + 1);
+    approveSetup = true;
+    const assigned = await assign();
+    assert.equal(assigned.status, 'assigned');
+    assert.deepEqual(Object.keys(assigned).sort(), ['expiresAtMs', 'startsAtMs', 'status']);
+    assert.ok(assigned.expiresAtMs > assigned.startsAtMs && setupPrompts.at(-1).detail.includes(device));
+    const details = await run(`window.desktop.getFriendsProfileDetails('${created.profileId}')`);
+    assert.equal(details.status, 'ready');
+    const update = await run(`window.desktop.setFriendsProfileDetails('${created.profileId}', ${JSON.stringify({
+      ...details.details, presence: 'invisible', shareLastActivity: false,
+    })})`);
+    assert.deepEqual(update.presencePolicy, { status: 'confirmed' });
+    assert.equal(update.details.shareLastActivity, false);
+    assert.deepEqual((await run(`window.desktop.getFriendsProfileDetails('${created.profileId}')`)).presencePolicy,
+      { status: 'confirmed' });
+    console.log('PASS production Main/preload protected presence designation and local publisher setting');
+  } else assert.equal(await assignmentAvailable(), false);
+
   focused = false;
   window.emit('blur');
   assert.equal(await run(rejected(copy('synthetic blurred clipboard text'), 'FRIENDS_MESSAGE_COPY_UNAVAILABLE')), true);
@@ -245,6 +284,7 @@ client.then(async window => {
   assert.equal(copiedCard, message, 'denied calls must leave the clipboard untouched');
   assert.deepEqual(await run(queueAttachment(queueTarget)), { status: 'locked' });
   assert.deepEqual(await previewSetup(), { status: 'locked' });
+  assert.equal(await assignmentAvailable(), false);
   assert.equal(attachmentDialogOpened, false, 'denied attachment requests do not open Save As');
   assert.equal(attachmentChooserOpened, false, 'denied outgoing attachment requests do not open the native chooser');
 

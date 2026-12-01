@@ -19,7 +19,8 @@ type FriendsPresencePolicyProjection = { status: 'pending-confirmation' | 'confi
 type FriendsProfileDetailsResult = { status: 'ready'; details: FriendsLocalProfileDetails; presencePolicy?: FriendsPresencePolicyProjection }
   | { status: 'locked' | 'invalid' | 'unavailable' };
 type FriendsPeerProfileDetails = Pick<FriendsLocalProfileDetails, 'nickname' | 'avatar' | 'bio' | 'customStatus'>;
-type FriendsPeerProfileResult = { status: 'ready'; details: FriendsPeerProfileDetails }
+type FriendsVisiblePresence = { mode: 'available' | 'away' | 'dnd'; expiresAtMs: number; lastActivityAtMs?: number };
+type FriendsPeerProfileResult = { status: 'ready'; details?: FriendsPeerProfileDetails; presence?: FriendsVisiblePresence }
   | { status: 'locked' | 'unavailable' };
 type FriendsPeerProfileShareResult = { status: 'queued' | 'submitted' | 'locked' | 'unavailable' };
 type FriendsFirstDeviceSetupStatus = 'ready' | 'roster-expired' | 'recovery-required' | 'policy-required' | 'locked' | 'unavailable';
@@ -265,6 +266,9 @@ interface Window {
     createFriendsIdentity?(): Promise<PublicFriendsIdentity>;
     friendsFirstDeviceSetupPreview?(profileId: string): Promise<FriendsFirstDeviceSetupPreview>;
     listFriendsOwnDevices?(profileId: string): Promise<FriendsDeviceRosterResult>;
+    friendsPresenceAssignmentAvailable?(profileId: string): Promise<boolean>;
+    assignFriendsPresencePublisher?(profileId: string, targetDeviceId: string, rosterHead: string): Promise<
+      {status:'assigned'; startsAtMs:number; expiresAtMs:number} | {status:'unavailable' | 'locked' | 'cancelled'}>;
     friendsOwnPresenceReviewAvailable?(profileId: string): Promise<boolean>;
     previewFriendsOwnPresenceRequest?(profileId: string, requesterId: string, rosterHead: string): Promise<
       {status: 'ready'; token: string; expiresAtMs: number; mode: 'available' | 'away' | 'dnd' | 'invisible'; shareLastActivity: boolean} |

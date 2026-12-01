@@ -9,10 +9,13 @@ const { readAuthenticatedDirectMailboxRoute } = require('./dm-relay-mailbox.cjs'
 const { readPrivateContactCardRoutes } = require('./friends-contact-card.cjs');
 const { nativeInteractiveScope } = require('./friends-native-interactive-scope.cjs');
 const { FriendsPairStore } = require('./friends-pair-store.cjs');
+const { contactPresenceMaxAgeMs, encodeContactPresence, readContactPresence } = require('./presence/dm-contact-presence-envelope.cjs');
+const { readOwnPresencePolicy } = require('./presence/dm-own-presence-policy-envelope.cjs');
 
-const publications = 'dm-friends-profile-outbox';
-const payloads = 'dm-friends-profile-ciphertext';
-const indices = 'dm-friends-profile-pending';
+const profileLane = Object.freeze({ publications: 'dm-friends-profile-outbox',
+  payloads: 'dm-friends-profile-ciphertext', indices: 'dm-friends-profile-pending' });
+const presenceLane = Object.freeze({ publications: 'dm-contact-presence-outbox',
+  payloads: 'dm-contact-presence-ciphertext', indices: 'dm-contact-presence-pending' });
 const acceptances = 'dm-outgoing-relay-accepted';
 const unavailable = Object.freeze({ status: 'unavailable' });
 const id = value => typeof value === 'string' && value.length === 64 && !/[^a-f0-9]/.test(value);
@@ -44,7 +47,7 @@ function sameRoute(left, right) {
 }
 
 function samePublication(left, right) {
-  return right && sameRoute(left.route, right.route) &&
+  return right && left.policyBinding === right.policyBinding && sameRoute(left.route, right.route) &&
     publicationFields.every(key => key === 'route' || key === 'targets' || left[key] === right[key]);
 }
 
@@ -76,14 +79,16 @@ function addressFor({ profileId, deviceId }, peerId, target) {
     recipientDeviceId: target.deviceId, envelopeId: target.envelopeId };
 }
 
-async function readPublication(tx, owner, peerId) {
-  const raw = await tx.getState(publications, publicationKey(owner, peerId));
+async function readPublication(tx, lane, owner, peerId) {
+  const raw = await tx.getState(lane.publications, publicationKey(owner, peerId));
   if (raw === null) return null;
   if (!Buffer.isBuffer(raw)) throw corrupted();
   try {
     if (raw.length > 12 * 1024) throw corrupted();
     const row = JSON.parse(raw.toString('utf8'));
-    if (!exact(row, publicationFields) || row.version !== 1 || !operation(row.operationId) ||
+    const presence = lane === presenceLane;
+    if (!exact(row, presence ? [...publicationFields, 'policyBinding'] : publicationFields) ||
+        row.version !== (presence ? 2 : 1) || (presence && !id(row.policyBinding)) || !operation(row.operationId) ||
         ![row.revision, row.pairRevision, row.friendSinceMs, row.selectionRevision, row.expiresAtMs].every(positive) ||
         !id(row.detailsDigest) || !id(row.rosterHead) || !readRoute(row.route) ||
         !Array.isArray(row.targets) || row.targets.length < 1 || row.targets.length > maxTargets) throw corrupted();
@@ -102,8 +107,8 @@ async function readPublication(tx, owner, peerId) {
   }
 }
 
-async function readPendingPeers(tx, owner, maximum) {
-  const row = await tx.getState(indices, ownerKey(owner));
+async function readPendingPeers(tx, lane, owner, maximum) {
+  const row = await tx.getState(lane.indices, ownerKey(owner));
   if (row === null) return [];
   if (!Buffer.isBuffer(row)) throw corrupted();
   try {
@@ -148,12 +153,35 @@ function validateScope({ storage, profileId, peerId, pairRevision, friendSinceMs
 }
 
 function createNativeFriendsProfileOutbox({ api, devices, withRecipients, acquireRoute, ttlMs, pageLimit,
-  maxPendingEnvelopes, maxPayloadBytes, supportsPeer, clock = Date.now }) {
+  maxPendingEnvelopes, maxPayloadBytes, supportsPeer, contactPresence, clock = Date.now }) {
   if (typeof api?.PublicKey?.deserialize !== 'function' || typeof devices?.get !== 'function' ||
       [withRecipients, acquireRoute, supportsPeer, clock].some(method => typeof method !== 'function') ||
       ![ttlMs, pageLimit, maxPendingEnvelopes, maxPayloadBytes].every(positive) ||
-      pageLimit > maxPendingEnvelopes || maxPendingEnvelopes > 128 || maxPayloadBytes > dmProfilePayloadCeiling) {
+      pageLimit > maxPendingEnvelopes || maxPendingEnvelopes > 128 || maxPayloadBytes > dmProfilePayloadCeiling ||
+      (contactPresence !== undefined && (typeof contactPresence?.open !== 'function' || ttlMs > contactPresenceMaxAgeMs))) {
     throw new TypeError('Trusted Friends profile outbox configuration is required');
+  }
+  const lane = contactPresence ? presenceLane : profileLane;
+
+  async function openContact(input, owner, live) {
+    const source = await contactPresence.open({ ...input, deviceId: owner.deviceId, requireCurrent: live });
+    const claim = source?.publisherProofs?.at?.(-1);
+    if (claim?.profileId !== owner.profileId || claim.writerDeviceId !== owner.deviceId ||
+        !positive(claim.validUntilMs) || typeof source.current !== 'function' || typeof source.readPolicy !== 'function' || !source.current()) return null;
+    return { source, claim };
+  }
+
+  async function currentContactPolicy(tx, opened, live) {
+    const { source, claim } = opened;
+    const requireCurrent = () => live() && source.current() === true;
+    if (!requireCurrent()) return null;
+    const raw = await source.readPolicy(tx, { requireCurrent });
+    if (!raw || !requireCurrent()) return null;
+    const policy = readOwnPresencePolicy(raw);
+    // Do not queue a special privacy packet: an existing observation expires.
+    if (policy.mode === 'invisible' || policy.revision < claim.minimumRevision) return null;
+    const binding = digest(JSON.stringify([claim.signature, policy.revision, policy.mode, policy.shareLastActivity]));
+    return { policy, binding };
   }
 
   async function getOwner(profileId, live) {
@@ -183,7 +211,7 @@ function createNativeFriendsProfileOutbox({ api, devices, withRecipients, acquir
     try {
       return await storage.transaction(async tx => {
         if (!await pairCurrent(tx, storage, input, time())) return unavailable;
-        const row = await readPublication(tx, owner, peerId);
+        const row = await readPublication(tx, lane, owner, peerId);
         if (!row || row.pairRevision !== pairRevision || row.friendSinceMs !== friendSinceMs) {
           time();
           return { status: 'ready', revision: row?.revision ?? 0, delivery: 'none' };
@@ -204,12 +232,15 @@ function createNativeFriendsProfileOutbox({ api, devices, withRecipients, acquir
         input.expectedRevision < 0 || typeof input.storage?.delivery !== 'function') return unavailable;
     const { storage, profileId, peerId, pairRevision, friendSinceMs, signal, requireCurrent, operationId, expectedRevision } = input;
     let details;
-    try { details = normalizeDMProfileDetails(input.details); } catch { return unavailable; }
-    const detailsDigest = digest(JSON.stringify(details));
+    if (!contactPresence) {
+      try { details = normalizeDMProfileDetails(input.details); } catch { return unavailable; }
+    }
     const live = () => !signal.aborted && requireCurrent() === true;
     const owner = await getOwner(profileId, live);
     if (!owner) return unavailable;
     try {
+      const publisher = contactPresence && await openContact(input, owner, live);
+      if (contactPresence && !publisher) return unavailable;
       return await withRecipients({ storage, profileId, peerId, expectedPairRevision: pairRevision,
         friendSinceMs, signal, requireCurrent: live, reconcileMissing: false }, async set => {
         const { localDeviceId, selectionRevision, rosterHead, targets, verifyTargets } = set;
@@ -229,11 +260,12 @@ function createNativeFriendsProfileOutbox({ api, devices, withRecipients, acquir
               receiveRevision: routeBinding.receiveRevision } });
         }
         const devicesToSend = [...chosen.keys()].sort();
-        const current = () => live() && set.requireCurrent() === true &&
+        const current = () => live() && (!publisher || publisher.source.current() === true) && set.requireCurrent() === true &&
           [...chosen.values()].every(({ scope }) => supportsPeer(scope.permission) === true);
         const time = timeGuard(current);
-        const routeDeadline = Math.min(...[...chosen.values()].map(target => target.expiresAtMs));
-        const expiresAtMs = Math.min(routeDeadline, time(routeDeadline) + ttlMs);
+        const routeDeadline = Math.min(publisher?.claim.validUntilMs ?? Infinity, ...[...chosen.values()].map(target => target.expiresAtMs));
+        const observedAtMs = time(routeDeadline);
+        const expiresAtMs = Math.min(routeDeadline, observedAtMs + ttlMs);
         const delivery = storage.delivery(tx => {
           let registration;
           return { async encryptMessage(address, plaintext) {
@@ -247,11 +279,20 @@ function createNativeFriendsProfileOutbox({ api, devices, withRecipients, acquir
         });
         return delivery.transaction(async tx => {
           if (!await pairCurrent(tx, storage, input, time(expiresAtMs)) || !await verifyTargets(tx)) throw new PublicationRevoked();
-          const existing = await readPublication(tx, owner, peerId);
+          const publication = publisher && await currentContactPolicy(tx, publisher, current);
+          if (publisher && !publication) return unavailable;
+          const presence = publication && readContactPresence({ publisherProofs: publisher.source.publisherProofs,
+            policyRevision: publication.policy.revision, mode: publication.policy.mode, shareLastActivity: publication.policy.shareLastActivity,
+            lastActivityAtMs: publication.policy.shareLastActivity && positive(publisher.source.lastActivityAtMs) &&
+              publisher.source.lastActivityAtMs <= observedAtMs ? publisher.source.lastActivityAtMs : null, observedAtMs, expiresAtMs });
+          const detailsDigest = digest(JSON.stringify(presence || details));
+          const existing = await readPublication(tx, lane, owner, peerId);
           const revision = expectedRevision + 1;
           if (!positive(revision)) return unavailable;
           if (existing?.operationId === operationId) {
-            if (existing.revision !== revision || existing.detailsDigest !== detailsDigest || existing.pairRevision !== pairRevision ||
+            if (existing.revision !== revision ||
+                (publication ? existing.policyBinding !== publication.binding : existing.detailsDigest !== detailsDigest) ||
+                existing.pairRevision !== pairRevision ||
                 existing.friendSinceMs !== friendSinceMs || existing.selectionRevision !== selectionRevision ||
                 existing.rosterHead !== rosterHead || !sameRoute(existing.route, route) || existing.expiresAtMs > routeDeadline ||
                 existing.targets.length !== devicesToSend.length || existing.targets.some((target, index) =>
@@ -266,9 +307,9 @@ function createNativeFriendsProfileOutbox({ api, devices, withRecipients, acquir
           if ((existing?.revision ?? 0) !== expectedRevision) return unavailable;
           const peers = [];
           let pendingCount = 0;
-          for (const peer of await readPendingPeers(tx, owner, maxPendingEnvelopes)) {
+          for (const peer of await readPendingPeers(tx, lane, owner, maxPendingEnvelopes)) {
             if (peer === peerId) continue;
-            const row = await readPublication(tx, owner, peer);
+            const row = await readPublication(tx, lane, owner, peer);
             if (!row) throw corrupted();
             const at = time(expiresAtMs);
             if (row.expiresAtMs <= at || !await pairCurrent(tx, storage, {
@@ -288,12 +329,13 @@ function createNativeFriendsProfileOutbox({ api, devices, withRecipients, acquir
             const address = addressFor(owner, peerId, { deviceId, envelopeId });
             const key = outgoingAcceptanceKey(address);
             const { originAuthorization, recipientAuthorization } = recipient.scope;
-            const plaintext = encodeDMProfileEnvelope(address, { revision, details },
-              { originAuthorization, recipientAuthorization, maxPayloadBytes });
+            const binding = { originAuthorization, recipientAuthorization, maxPayloadBytes };
+            const plaintext = presence ? encodeContactPresence(address, { revision, presence }, binding)
+              : encodeDMProfileEnvelope(address, { revision, details }, binding);
             try {
               const packet = await tx.encryptMessage(address, plaintext);
               if (!Buffer.isBuffer(packet) || !packet.length || packet.length > maxCiphertextBytes) throw corrupted();
-              await tx.insertState(payloads, key, packet);
+              await tx.insertState(lane.payloads, key, packet);
               addressed.push({ ...recipient.binding, envelopeId, packetDigest: digest(packet) });
             } finally {
               plaintext.fill(0);
@@ -302,39 +344,44 @@ function createNativeFriendsProfileOutbox({ api, devices, withRecipients, acquir
           if (existing) {
             for (const target of existing.targets) {
               const key = outgoingAcceptanceKey(addressFor(owner, peerId, target));
-              await tx.removeState(payloads, key);
+              await tx.removeState(lane.payloads, key);
               await tx.removeState(acceptances, key);
             }
           }
-          const row = { version: 1, operationId, revision, pairRevision, friendSinceMs, selectionRevision,
-            rosterHead, route, detailsDigest, expiresAtMs, targets: addressed };
-          await tx.putState(publications, publicationKey(owner, peerId), Buffer.from(JSON.stringify(row)));
-          await tx.putState(indices, ownerKey(owner), Buffer.from([...peers, peerId].sort().join(''), 'hex'));
+          const row = { version: presence ? 2 : 1, operationId, revision, pairRevision, friendSinceMs, selectionRevision,
+            rosterHead, route, detailsDigest, expiresAtMs, targets: addressed, ...(presence && { policyBinding: publication.binding }) };
+          await tx.putState(lane.publications, publicationKey(owner, peerId), Buffer.from(JSON.stringify(row)));
+          await tx.putState(lane.indices, ownerKey(owner), Buffer.from([...peers, peerId].sort().join(''), 'hex'));
           time(expiresAtMs);
           return { status: 'staged', revision, delivery: 'queued' };
         }, () => time(expiresAtMs));
       }) ?? unavailable;
     } catch (error) {
-      if (error instanceof PublicationRevoked || error?.code === 'DM_PROFILE_ENVELOPE_INVALID') return unavailable;
+      if (error instanceof PublicationRevoked || ['DM_PROFILE_ENVELOPE_INVALID', 'DM_CONTACT_PRESENCE_INVALID',
+        'DM_OWN_PRESENCE_POLICY_SCOPE_LOST'].includes(error?.code)) return unavailable;
       throw error;
     }
   }
 
   async function readCiphertext(tx, address, target) {
-    const bytes = await tx.getState(payloads, outgoingAcceptanceKey(address));
+    const bytes = await tx.getState(lane.payloads, outgoingAcceptanceKey(address));
     if (!Buffer.isBuffer(bytes) || !bytes.length || bytes.length > maxCiphertextBytes || digest(bytes) !== target.packetDigest) throw corrupted();
     return bytes;
   }
 
   async function submit(storage, owner, peerId, row, target, signal, live, time) {
     const address = addressFor(owner, peerId, target);
+    const publisher = contactPresence && await openContact({ storage, profileId: owner.profileId, peerId, signal }, owner, live);
+    if (contactPresence && (!publisher || !await storage.transaction(async tx =>
+      (await currentContactPolicy(tx, publisher, live))?.binding === row.policyBinding))) return true;
     const lease = await acquireRoute({ profileId: owner.profileId, peerId, peerDeviceId: target.deviceId,
       route: row.route, storage, signal, requireCurrent: live });
     if (!lease) return false;
     try {
       const scope = nativeInteractiveScope(lease, true);
       const { context, routeBinding } = lease;
-      const current = () => live() && lease.requireCurrent() === true && supportsPeer(scope.permission) === true &&
+      const current = () => live() && (!publisher || publisher.source.current() === true) &&
+        lease.requireCurrent() === true && supportsPeer(scope.permission) === true &&
         sameRoute(row.route, readAuthenticatedDirectMailboxRoute(lease.mailbox, owner.profileId, owner.deviceId, 'send'));
       if (!scope || context.localProfileId !== owner.profileId || context.localDeviceId !== owner.deviceId ||
           context.peerProfileId !== peerId || context.peerDeviceId !== target.deviceId ||
@@ -349,13 +396,14 @@ function createNativeFriendsProfileOutbox({ api, devices, withRecipients, acquir
         routeRevision: target.sendRevision, requireCurrent: current, withCurrent: work => lease.withCurrent(work),
         async readPrepared(tx, supplied) {
           if (!current() || Object.keys(address).some(key => supplied[key] !== address[key])) return null;
-          const latest = await readPublication(tx, owner, peerId);
+          const latest = await readPublication(tx, lane, owner, peerId);
           const boundTarget = latest?.targets.find(value => value.deviceId === target.deviceId);
           // The row may be replaced while the authenticated upload is pending.
           if (!samePublication(row, latest) || targetFields.some(key => boundTarget?.[key] !== target[key]) ||
               !await pairCurrent(tx, storage, { profileId: owner.profileId, peerId,
                 pairRevision: row.pairRevision, friendSinceMs: row.friendSinceMs }, time(row.expiresAtMs)) ||
-              await readAcceptance(tx, address) || !current()) return null;
+              await readAcceptance(tx, address) ||
+              (publisher && (await currentContactPolicy(tx, publisher, current))?.binding !== row.policyBinding) || !current()) return null;
           const ciphertext = await readCiphertext(tx, address, target);
           return { ciphertext, expiresAtMs: row.expiresAtMs, receiptDigest: null };
         },
@@ -377,10 +425,10 @@ function createNativeFriendsProfileOutbox({ api, devices, withRecipients, acquir
     const time = timeGuard(live);
     const descriptors = await storage.transaction(async tx => {
       time();
-      const ids = (await readPendingPeers(tx, owner, maxPendingEnvelopes)).filter(peerId => after === null || peerId > after);
+      const ids = (await readPendingPeers(tx, lane, owner, maxPendingEnvelopes)).filter(peerId => after === null || peerId > after);
       const rows = [];
       for (const peerId of ids.slice(0, pageLimit)) {
-        const row = await readPublication(tx, owner, peerId);
+        const row = await readPublication(tx, lane, owner, peerId);
         if (!row) throw corrupted();
         if (row.expiresAtMs > time() && await pairCurrent(tx, storage, { profileId, peerId,
           pairRevision: row.pairRevision, friendSinceMs: row.friendSinceMs }, time())) {

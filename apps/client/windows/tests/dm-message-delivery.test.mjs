@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import test from 'node:test';
 import delivery from '../electron/dm-message-delivery.cjs';
 import transactional from '../electron/dm-transactional-state.cjs';
+import { bindStandbyPacket } from '../electron/dm-standby-packet.cjs';
 
 const { encodeDMText, encodeDMReceipt, receiveDMText, acceptDMReceipt, retryDMReceipt, acceptDiscoveredDMEnvelope } = delivery;
 const { DMTransactionalState } = transactional;
@@ -35,6 +36,7 @@ function createFixture({ discovered = false, hasOutgoing = true, incoming = null
   const options = {};
   let durable = {
     incoming,
+    markers: new Map(),
     outgoing: hasOutgoing ? { ciphertext: messageCiphertext, receiptDigest: outgoingReceiptDigest } : null,
     messageRatchetSteps: 0,
     receiptRatchetSteps: 0
@@ -50,9 +52,19 @@ function createFixture({ discovered = false, hasOutgoing = true, incoming = null
       events.push('begin');
       const staged = {
         ...durable,
+        markers: new Map(durable.markers),
         outgoing: durable.outgoing && { ...durable.outgoing }
       };
       const tx = {
+        async getState(namespace, key) {
+          const value = staged.markers.get(namespace + '/' + key);
+          return value ? Buffer.from(value) : null;
+        },
+        async insertState(namespace, key, value) {
+          const scoped = namespace + '/' + key;
+          assert.ok(!staged.markers.has(scoped));
+          staged.markers.set(scoped, Buffer.from(value));
+        },
         async getIncoming(target) {
           recordCall('read incoming', target);
           if (staged.incoming === null) return null;
@@ -127,12 +139,47 @@ function createFixture({ discovered = false, hasOutgoing = true, incoming = null
     attemptedReceipts,
     options,
     durable: () => durable,
+    storage,
     receive: (ciphertext = messageCiphertext) => receiveDMText({ address, ciphertext, storage, relay }),
     accept: (ciphertext = receiptCiphertext) => acceptDMReceipt({ address, ciphertext, storage }),
     discover: (ciphertext = messageCiphertext, signal) => acceptDiscoveredDMEnvelope({ address, ciphertext, storage, signal }),
     retryReceipt: () => retryDMReceipt({ address, storage, relay })
   };
 }
+
+test('standby text and receipt must keep their exact authenticated Relay binding', async () => {
+  const consent = '1'.repeat(64), another = '2'.repeat(64);
+  const lane = digest => ({ digest, verify: () => true });
+  const recipient = createFixture({ discovered: true, hasOutgoing: false });
+  const receive = (digest, verify) => {
+    recipient.options.discoveredPlaintext = encodeDMText(address, messageId, messageText, undefined, consent);
+    return acceptDiscoveredDMEnvelope({ address, ciphertext: messageCiphertext, storage: recipient.storage,
+      standby: digest && { ...lane(digest), ...(verify && { verify }) } });
+  };
+  await assert.rejects(receive(undefined), /format mismatch/);
+  await assert.rejects(receive(another), /format mismatch/);
+  await assert.rejects(receive(consent, () => false), /authority expired/);
+  assert.equal(recipient.durable().messageRatchetSteps, 0);
+  assert.equal((await receive(consent)).kind, 'text');
+  await assert.rejects(receive(undefined), /another Relay/);
+  await assert.rejects(receive(another), /another Relay/);
+  assert.equal((await receive(consent)).duplicate, true);
+  assert.equal(recipient.durable().messageRatchetSteps, 2);
+
+  const sender = createFixture({ discovered: true });
+  const ack = digest => acceptDiscoveredDMEnvelope({ address, ciphertext: receiptCiphertext, storage: sender.storage,
+    standby: digest && lane(digest) });
+  sender.options.discoveredCiphertext = receiptCiphertext;
+  sender.options.discoveredPlaintext = encodeDMReceipt(reverseAddress, messageDigest);
+  await assert.rejects(ack(consent), /another Relay/);
+  assert.equal(sender.durable().outgoing.receiptDigest, null);
+  await sender.storage.transaction(tx => bindStandbyPacket(tx, reverseAddress, consent));
+  await assert.rejects(ack(undefined), /another Relay/);
+  await assert.rejects(ack(another), /another Relay/);
+  assert.equal(sender.durable().outgoing.receiptDigest, null);
+  assert.equal((await ack(consent)).kind, 'receipt');
+  assert.equal(sender.durable().outgoing.receiptDigest, receiptDigest);
+});
 
 test('delivery stages plaintext, ratchets and a receipt atomically, then publishes before ACK', async () => {
   const fixture = createFixture();

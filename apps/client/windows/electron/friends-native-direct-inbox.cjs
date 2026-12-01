@@ -1,5 +1,7 @@
 'use strict';
 
+const { createContactPresenceState } = require('./presence/dm-contact-presence-state.cjs');
+
 const { createHash } = require('node:crypto');
 const { readAuthenticatedDirectMailboxRoute } = require('./dm-relay-mailbox.cjs');
 const { DMSignalPacketRejected, createDMSignalBinding } = require('./dm-signal-binding.cjs');
@@ -219,10 +221,22 @@ function createNativeFriendsDirectInbox({ api, devices, acquireRoute, subscribeR
       const events = bootstrap ? null : bindInteractive(interactivePolicy, lease, { ...address, envelopeId }, storage, current);
       const metadataScope = !bootstrap && profileExchange && nativeInteractiveScope(lease, false);
       let usedProfile = false;
+      let usedContactPresence = false;
       const profileAllowed = () => current() && profileExchange.supportsPeer(metadataScope.permission) === true;
+      const contactPresenceAllowed = () => profileAllowed() && profileExchange.contactPresence?.supportsPeer(metadataScope.permission) === true;
+      const contactPresence = metadataScope && contactPresenceAllowed() && typeof lease.peerDevice?.verifyContactPresencePublisher === 'function'
+        ? createContactPresenceState({ verifyPublisher: lease.peerDevice.verifyContactPresencePublisher, clock }) : null;
       const receiver = metadataScope && isTime(context.friendSinceMs) && typeof lease.verifyPair === 'function'
         ? createDMProfileReceiver({ profileId, deviceId, storage, maxPayloadBytes: profileExchange.maxPayloadBytes,
           requireCurrent: scope => profileAllowed() && scope.peerId === peerProfileId && scope.peerDeviceId === peerDeviceId,
+          ...(contactPresence && { contactPresence: {
+            apply(...args) {
+              if (!contactPresenceAllowed()) throw stale();
+              usedContactPresence = true;
+              return contactPresence.apply(...args);
+            },
+            read: contactPresence.read,
+          } }),
           async authorizePeer({ tx, address: claimed }) {
             if (!claimed || claimed.envelopeId !== envelopeId || !profileAllowed() || await lease.verifyPair(tx) !== true) return null;
             return { originAuthorization: metadataScope.originAuthorization, recipientAuthorization: metadataScope.recipientAuthorization,
@@ -271,9 +285,11 @@ function createNativeFriendsDirectInbox({ api, devices, acquireRoute, subscribeR
           },
         }) : null;
       const peerCurrent = () => current() && (events?.requireCurrent() ?? true) && (!usedProfile || profileAllowed()) &&
+        (!usedContactPresence || contactPresenceAllowed()) &&
         (!usedMutation || mutationAllowed()) && (!usedPin || pinAllowed()) && (!usedProposal || proposalAllowed());
       transferred = true;
       return Object.freeze({ storage, receiptRoute: mailbox, receiptRouteRevision: lease.routeBinding?.sendRevision,
+        ...(lease.standby && { standby: lease.standby, withHandoff: lease.withHandoff }),
         tracksIncomingTextRead: true,
         ...(!bootstrap && { isEstablishedPacket: packet => Buffer.isBuffer(packet) && packet[0] === types.Whisper }),
         ...(attachment && { attachment }),

@@ -124,10 +124,11 @@ function matchingRetry(record, address, binding, packetDigest) {
 // Signal decrypt. Authorization supplies the current directional consent and
 // local friendship epoch. Nothing here trusts a route from the plaintext.
 function createDMProfileReceiver({ profileId, deviceId, storage, maxPayloadBytes = dmProfilePayloadCeiling,
-  requireCurrent, authorizePeer }) {
+  requireCurrent, authorizePeer, contactPresence }) {
   if (!isId(profileId) || !isId(deviceId) || typeof storage?.transaction !== 'function' ||
       !positive(maxPayloadBytes) || maxPayloadBytes > dmProfilePayloadCeiling ||
-      typeof requireCurrent !== 'function' || typeof authorizePeer !== 'function') throw invalid();
+      typeof requireCurrent !== 'function' || typeof authorizePeer !== 'function' ||
+      (contactPresence !== undefined && (typeof contactPresence.apply !== 'function' || typeof contactPresence.read !== 'function'))) throw invalid();
 
   function check(scope) {
     if (scope.profileId !== profileId || scope.deviceId !== deviceId || requireCurrent(scope) !== true) throw invalid();
@@ -158,10 +159,11 @@ function createDMProfileReceiver({ profileId, deviceId, storage, maxPayloadBytes
       check(scope);
       const existing = findReservation(recent, address.envelopeId);
       if (existing !== null) return matchingRetry(existing, address, binding, packetDigest);
-      const status = await apply(tx, address, scope, binding, plaintext);
+      const applied = await apply(tx, address, scope, binding, plaintext);
+      const status = typeof applied === 'string' ? applied : applied.status;
       await reserve(tx, scope, recent, address.envelopeId, binding, packetDigest);
       check(scope);
-      return reply(status, status === 'duplicate');
+      return { ...reply(status, status === 'duplicate'), ...(applied.contactPresenceChanged === true && { contactPresenceChanged: true }) };
     } finally {
       recent.fill(0);
     }
@@ -169,7 +171,12 @@ function createDMProfileReceiver({ profileId, deviceId, storage, maxPayloadBytes
 
   async function apply(tx, address, scope, binding, plaintext) {
     const { originAuthorization, recipientAuthorization } = binding;
-    const { revision, details } = decodeDMProfileEnvelope(address, plaintext, { originAuthorization, recipientAuthorization, maxPayloadBytes });
+    const { revision, details, presence } = decodeDMProfileEnvelope(address, plaintext,
+      { originAuthorization, recipientAuthorization, maxPayloadBytes }, Boolean(contactPresence));
+    if (presence) {
+      const status = await contactPresence.apply(tx, { ...scope, ...binding, requireCurrent: () => { check(scope); return true; } }, presence);
+      return { status, contactPresenceChanged: status === 'applied' || status === 'suppressed' };
+    }
     const prior = await readHead(tx, scope);
     check(scope);
     // A later friendship may use a new consent, but must not reactivate the old
@@ -203,8 +210,16 @@ function createDMProfileReceiver({ profileId, deviceId, storage, maxPayloadBytes
       ? { revision: head.revision, details: head.details } : null;
   }
 
+  async function readPresenceFromTransaction(tx, input) {
+    if (!contactPresence) return null;
+    const scope = copyScope(input);
+    const binding = await authorize(tx, scope, null);
+    return binding && contactPresence.read(tx, { ...scope, ...binding, requireCurrent: () => { check(scope); return true; } });
+  }
+
   return Object.freeze({ stage, retry, readFromTransaction,
-    read: input => storage.transaction(tx => readFromTransaction(tx, input)) });
+    read: input => storage.transaction(tx => readFromTransaction(tx, input)),
+    ...(contactPresence && { readPresenceFromTransaction }) });
 }
 
 async function reserve(tx, scope, recent, envelopeId, binding, packetDigest) {

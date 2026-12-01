@@ -70,6 +70,7 @@ export function getFriendsProfileAccess(): FriendsProfileAccess | null {
     friendsFirstDeviceSetupPreview, friendsFirstDeviceSetupApply, listFriendsOwnDevices, renameFriendsOwnDevice, revokeFriendsOwnDevice,
     listFriendsOwnDeviceRelays, applyFriendsOwnDeviceRelay,
     friendsOwnPresenceReviewAvailable, previewFriendsOwnPresenceRequest, confirmFriendsOwnPresenceRequest, cancelFriendsOwnPresenceRequest,
+    friendsPresenceAssignmentAvailable, assignFriendsPresencePublisher,
     publishFriendsOwnRoster, refreshFriendsOwnRoster, issueFriendsRosterTransfer, acceptFriendsRosterTransfer, linkFriendsDevice,
     showFriendsContactCard, copyShownFriendsContactCard,
     listFriendsOwnInviteRoutes, listFriendsOwnInvites, issueFriendsOwnInvite, revokeFriendsOwnInvite,
@@ -108,6 +109,8 @@ export function getFriendsProfileAccess(): FriendsProfileAccess | null {
           publish: publishFriendsOwnRoster, refreshRoster: refreshFriendsOwnRoster,
           issueTransfer: issueFriendsRosterTransfer, acceptTransfer: acceptFriendsRosterTransfer,
           listRelays: listFriendsOwnDeviceRelays, applyRelay: applyFriendsOwnDeviceRelay,
+          presenceAssignment: friendsPresenceAssignmentAvailable && assignFriendsPresencePublisher
+            ? { available: friendsPresenceAssignmentAvailable, apply: assignFriendsPresencePublisher } : undefined,
           presenceReview: friendsOwnPresenceReviewAvailable && previewFriendsOwnPresenceRequest &&
               confirmFriendsOwnPresenceRequest && cancelFriendsOwnPresenceRequest
             ? { available: friendsOwnPresenceReviewAvailable, preview: previewFriendsOwnPresenceRequest,
@@ -157,7 +160,8 @@ export function getFriendsProfileAccess(): FriendsProfileAccess | null {
             ? { list: listFriendsAlternateSendTarget, send: sendFriendsAlternateText } : undefined,
           readRelayDiagnostics: readFriendsRelayDiagnostics,
           peerProfile: getFriendsPeerProfile && shareFriendsProfile
-            ? { get: getFriendsPeerProfile, share: shareFriendsProfile, getPublication: getFriendsProfilePublication } : undefined,
+            ? { get: getFriendsPeerProfile, share: shareFriendsProfile, getPublication: getFriendsProfilePublication,
+              onChanged: onFriendsDirectoryChanged } : undefined,
           readUpdates: readFriendsConversationUpdates, onActivity: onFriendsDirectoryChanged,
           search: searchFriendsHistory, removeMessage: removeFriendsHistoryMessage, clearHistory: clearFriendsHistory,
           copyText: copyFriendsMessageText, saveAttachment: saveFriendsAttachment, queueAttachment: queueFriendsAttachment,

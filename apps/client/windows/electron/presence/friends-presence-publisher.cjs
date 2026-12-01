@@ -4,9 +4,12 @@ const { createHash } = require('node:crypto');
 const { signatureFrame } = require('../../../../../shared/framing.mjs');
 const { friendsProfileIdForRoot, verifyFriendsRootSignature } = require('../friends-root-public.cjs');
 const { readSignedRosterDevice } = require('../dm-roster-reader.cjs');
+const { maximumRosterChainProofs } = require('../../../../../shared/dm-roster-checkpoint.mjs');
 
 const namespace = 'own-presence-publisher';
+const chainNamespace = 'own-presence-publisher-chain';
 const verifiedDesignations = new WeakSet();
+const verifiedChains = new WeakMap();
 const fields = ['version', 'profileId', 'writerDeviceId', 'rosterHead', 'epoch', 'previous', 'minimumRevision', 'validFromMs', 'validUntilMs'];
 const id = value => typeof value === 'string' && value.length === 64 && !/[^0-9a-f]/.test(value);
 const positive = value => Number.isSafeInteger(value) && value > 0;
@@ -22,22 +25,65 @@ function presencePublisherFrame(proof) {
     previous ?? '', String(minimumRevision), String(validFromMs), String(validUntilMs));
 }
 
-function verifyPresencePublisher({ proof, profileKey, roster, nowMs }) {
-  if (!exact(proof, [...fields, 'signature']) || !positive(nowMs) ||
-      proof.profileId !== friendsProfileIdForRoot(profileKey) || nowMs < proof.validFromMs || nowMs >= proof.validUntilMs) return null;
-  const writer = readSignedRosterDevice({ pinnedRoot: profileKey, proof: roster, deviceId: proof.writerDeviceId, nowMs });
-  if (!writer || writer.rosterHead !== proof.rosterHead || proof.validUntilMs > writer.expiresAtMs ||
+function readSignedPresencePublisher(proof, profileKey) {
+  if (!exact(proof, [...fields, 'signature']) || proof.profileId !== friendsProfileIdForRoot(profileKey) ||
       typeof proof.signature !== 'string' || proof.signature.length !== 86) return null;
   const frame = presencePublisherFrame(proof);
   const signature = Buffer.from(proof.signature, 'base64url');
   if (!frame || signature.toString('base64url') !== proof.signature || !verifyFriendsRootSignature(profileKey, frame, signature)) return null;
   const digest = createHash('sha256').update(frame).update(signature).digest('hex');
+  return { proof: Object.freeze(Object.fromEntries([...fields, 'signature'].map(field => [field, proof[field]]))), digest };
+}
+
+function verifyPresencePublisher({ proof, profileKey, roster, nowMs }) {
+  const signed = readSignedPresencePublisher(proof, profileKey);
+  if (!signed || !positive(nowMs) || nowMs < proof.validFromMs || nowMs >= proof.validUntilMs) return null;
+  const writer = readSignedRosterDevice({ pinnedRoot: profileKey, proof: roster, deviceId: proof.writerDeviceId, nowMs });
+  if (!writer || writer.rosterHead !== proof.rosterHead || proof.validUntilMs > writer.expiresAtMs) return null;
+  const { digest } = signed;
   const designation = Object.freeze({ digest, epoch: proof.epoch, previous: proof.previous, validFromMs: proof.validFromMs, authorization: Object.freeze({
     profileId: proof.profileId, writerDeviceId: proof.writerDeviceId, rosterHead: proof.rosterHead,
     authorizationId: digest, authorizationRevision: proof.epoch, minimumRevision: proof.minimumRevision, validUntilMs: proof.validUntilMs,
   }) });
   verifiedDesignations.add(designation);
   return designation;
+}
+
+function readPresencePublisherChain(proofs, profileKey) {
+  if (!Array.isArray(proofs) || !proofs.length || proofs.length > maximumRosterChainProofs) return null;
+  const result = [];
+  for (const proof of proofs) {
+    const signed = readSignedPresencePublisher(proof, profileKey);
+    const prior = result.at(-1);
+    if (!signed || proof.epoch !== result.length + 1 || (prior &&
+        (proof.previous !== prior.digest || proof.validFromMs < prior.proof.validUntilMs ||
+         proof.minimumRevision < prior.proof.minimumRevision))) return null;
+    result.push(signed);
+  }
+  return result;
+}
+
+function verifyPresencePublisherChain({ proofs, profileKey, roster, nowMs }) {
+  const chain = readPresencePublisherChain(proofs, profileKey);
+  const designation = chain && verifyPresencePublisher({ proof: chain.at(-1).proof, profileKey, roster, nowMs });
+  if (designation) verifiedChains.set(designation, chain);
+  return designation;
+}
+
+async function loadPresencePublisherChain(tx, profileId, profileKey) {
+  const bytes = await tx.getState(chainNamespace, profileId);
+  if (bytes === null) return [];
+  try {
+    if (!Buffer.isBuffer(bytes) || !bytes.length || bytes.length > maximumRosterChainProofs * 1024) throw Error('Invalid publisher chain');
+    const result = readPresencePublisherChain(JSON.parse(bytes.toString('utf8')), profileKey);
+    if (!result || JSON.stringify(result.map(item => item.proof)) !== bytes.toString('utf8')) throw Error('Invalid publisher chain');
+    return result;
+  } finally { if (Buffer.isBuffer(bytes)) bytes.fill(0); }
+}
+
+async function storePresencePublisherChain(tx, profileId, chain) {
+  const bytes = Buffer.from(JSON.stringify(chain.map(item => item.proof)));
+  try { await tx.putState(chainNamespace, profileId, bytes); } finally { bytes.fill(0); }
 }
 
 function readHead(bytes) {
@@ -55,22 +101,33 @@ function readHead(bytes) {
   } finally { if (Buffer.isBuffer(bytes)) bytes.fill(0); }
 }
 
+async function matchesStoredPresencePublisherChain(tx, profileId, chain) {
+  const head = readHead(await tx.getState(namespace, profileId));
+  return head === null || (!head.quarantined && chain[head.epoch - 1]?.digest === head.digest);
+}
+
 async function observePresencePublisher(tx, designation, save) {
   if (!verifiedDesignations.has(designation)) return false;
   const { authorization, digest, epoch, previous, validFromMs } = designation;
   const key = authorization.profileId;
   const head = readHead(await tx.getState(namespace, key));
+  const chain = verifiedChains.get(designation);
   if (head?.quarantined || (head && head.epoch > epoch)) return false;
   if (head?.epoch === epoch) {
     if (head.digest === digest) return true;
     if (save) await tx.putState(namespace, key, Buffer.from(JSON.stringify({ ...head, quarantined: true })));
     return false;
   }
-  if (!save || (head ? epoch !== head.epoch + 1 || previous !== head.digest || validFromMs < head.validUntilMs ||
-      authorization.minimumRevision < head.minimumRevision : epoch !== 1)) return false;
+  if (!save) return false;
+  if (chain) {
+    if (head && chain[head.epoch - 1]?.digest !== head.digest) return false;
+  } else if (head ? epoch !== head.epoch + 1 || previous !== head.digest || validFromMs < head.validUntilMs ||
+      authorization.minimumRevision < head.minimumRevision : epoch !== 1) return false;
   await tx.putState(namespace, key, Buffer.from(JSON.stringify({ epoch, digest, validUntilMs: authorization.validUntilMs,
     minimumRevision: authorization.minimumRevision, quarantined: false })));
   return true;
 }
 
-module.exports = { observePresencePublisher, presencePublisherFrame, verifyPresencePublisher };
+module.exports = { observePresencePublisher, presencePublisherFrame, verifyPresencePublisher, readSignedPresencePublisher,
+  readPresencePublisherChain, verifyPresencePublisherChain, loadPresencePublisherChain, storePresencePublisherChain,
+  matchesStoredPresencePublisherChain };

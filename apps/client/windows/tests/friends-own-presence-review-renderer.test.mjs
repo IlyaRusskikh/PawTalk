@@ -20,7 +20,7 @@ initializeLanguage('ru');
 const profileId = 'a'.repeat(64), localId = 'b'.repeat(64), peer = 'c'.repeat(64), rosterHead = 'd'.repeat(64);
 const devices = [{deviceId:localId,current:true}, {deviceId:peer,current:false}];
 const root = createRoot(document.querySelector('#root'));
-const readers = [], cancelled = [], approvals = [], privacy = new Set();
+const readers = [], cancelled = [], approvals = [], assignments = [], privacy = new Set();
 let available = false;
 const choose = title => [...document.querySelectorAll('button')].find(item => item.textContent.trim() === title);
 const visible = text => document.body.textContent.includes(text);
@@ -41,6 +41,10 @@ flushSync(() => root.render(createElement(FriendsDeviceRoster, {
   profileId,
   list: async () => ({status:'ready',rosterHead,expiresAtMs:Date.now()+60_000,devices,canRevoke:false}),
   onClear: clear => { privacy.add(clear); return () => privacy.delete(clear); },
+  presenceAssignment: {
+    available: async id => { check(id === profileId, 'Wrong assignment authority scope'); return available; },
+    apply: (...args) => new Promise(resolve => assignments.push({args,resolve})),
+  },
   presenceReview: {
     available: async id => { check(id === profileId, 'Wrong availability scope'); return available; },
     preview: (...args) => new Promise(resolve => readers.push({args,resolve})),
@@ -52,11 +56,25 @@ async function exercise() {
   await click('Мои устройства Paw');
   await wait(() => visible(peer), 'Roster did not load');
   check(!choose('Проверить запрос статуса'), 'Non-author or stock-off review was shown');
+  check(!choose('Назначить устройство для статуса'), 'Stock-off assignment was shown');
   lock();
   await wait(() => !visible(peer), 'Locked roster stayed visible');
   available = true;
   await click('Мои устройства Paw');
   await wait(() => choose('Проверить запрос статуса'), 'Author review missing');
+  const designate = id => wait(() => [...document.querySelectorAll('button')].find(
+    item => item.getAttribute('aria-label') === 'Назначить устройство для статуса ' + id), 'Assignment action missing');
+  (await designate(peer)).click();
+  const assignment = await wait(() => assignments[0], 'No focused assignment');
+  check(JSON.stringify(assignment.args) === JSON.stringify([profileId,peer,rosterHead]), 'Assignment used another device or roster');
+  assignment.resolve({status:'cancelled'});
+  await wait(() => !(document.querySelector('[aria-label="Назначить устройство для статуса ' + localId + '"]')?.disabled), 'Assignment stayed busy');
+  check(!visible('Назначение устройства для статуса сохранено.'), 'Cancelled assignment appeared saved');
+  (await designate(localId)).click();
+  const accepted = await wait(() => assignments[1], 'No local device assignment');
+  check(JSON.stringify(accepted.args) === JSON.stringify([profileId,localId,rosterHead]), 'Wrong local-device assignment');
+  accepted.resolve({status:'assigned',startsAtMs:Date.now(),expiresAtMs:Date.now()+10_000});
+  await wait(() => visible('Назначение устройства для статуса сохранено.'), 'Assignment result missing');
   check(document.querySelectorAll('[aria-label^="Проверить запрос статуса"]').length === 1, 'Review opened for the local device');
   check(readers.length === 0 && !visible('Невидимый'), 'Status was disclosed before selecting a device');
   await click('Проверить запрос статуса');

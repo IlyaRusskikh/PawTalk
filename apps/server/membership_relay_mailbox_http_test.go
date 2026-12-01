@@ -388,7 +388,7 @@ func testRelayMailboxClientHTTPSWithConsent(t *testing.T, friendRequest bool, fa
 	if friendRequest && electron != "" {
 		lostFirstContact = &relayFirstContactLostReply{next: handler, bilateralConsent: bilateralConsent, revokeConsent: revokeConsent,
 			selectionRevocation: revocationMode == "selection", historyDirect: historyDirect, historyRecovery: historyRecovery,
-			historyFiles: historyFiles, recoverAfterExpiry: recoverAfterExpiry, historyInteractive: historyInteractive,
+			standbyOutage: candidateRelay != nil, historyFiles: historyFiles, recoverAfterExpiry: recoverAfterExpiry, historyInteractive: historyInteractive,
 			historyProfile: historyProfile, directory: directory}
 		lostFirstContact.retryResolution = embeddedLive
 		handler = lostFirstContact

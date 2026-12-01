@@ -10,6 +10,7 @@ const { permitsEstablishedOwnDeviceSync } = require('./dm-own-device-bootstrap.c
 const { createOwnSharedPinTransfer } = require('./dm-own-shared-pin.cjs');
 const { encodeOwnPresenceRequestEnvelope, encodeOwnPresenceConfirmation, ownPresenceAuthorizationDigest } = require('./presence/dm-own-presence-policy-envelope.cjs');
 const { isFriendsOwnPresencePolicy } = require('./presence/friends-own-presence-policy.cjs');
+const { createPresencePublisherHandoff } = require('./presence/friends-presence-publisher-handoff.cjs');
 const { captureArchivedFriendsAttachment, readArchivedFriendsAttachment, decodeArchiveChunk, chunkLength } =
   require('./friends-history-attachment-transfer.cjs');
 
@@ -76,10 +77,12 @@ function packetBytes(encoded) {
   return result;
 }
 
-function readSent(row) {
-  if (!exact(row, ['version', 'binding', 'operationId', 'envelopeId', 'expiresAtMs', 'revision', 'bodyDigest', 'ciphertext', 'accepted']) ||
+function readSent(row, publisher) {
+  if (!exact(row, ['version', 'binding', 'operationId', 'envelopeId', 'expiresAtMs', 'revision', 'bodyDigest', 'ciphertext', 'accepted',
+    ...(publisher ? ['page', 'chainDigest'] : [])]) ||
       row.version !== 1 || ![row.binding, row.envelopeId, row.bodyDigest].every(isId) || !isOperation(row.operationId) ||
-      !positive(row.expiresAtMs) || !positive(row.revision) || typeof row.accepted !== 'boolean') throw invalid();
+      !positive(row.expiresAtMs) || !positive(row.revision) || (publisher && (!positive(row.page) || !isId(row.chainDigest))) ||
+      typeof row.accepted !== 'boolean') throw invalid();
   packetBytes(row.ciphertext);
   return row;
 }
@@ -144,10 +147,12 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
   const { profileId, senderDeviceId, recipientDeviceId } = context;
   const presence = presenceChange !== undefined;
   const presenceRequest = presenceChange?.kind === 'request';
+  const publisher = presenceChange?.kind === 'publisher';
   const presencePolicy = presenceChange?.policy;
-  if (presence && (!exact(presenceChange, ['kind', 'policy', 'requireCurrent']) ||
-      !['request', 'confirmation'].includes(presenceChange.kind) ||
-      !isFriendsOwnPresencePolicy(presencePolicy) || typeof presenceChange.requireCurrent !== 'function')) throw invalid();
+  if (presence && (!exact(presenceChange, ['kind', 'requireCurrent', ...(publisher ? ['profileKey', 'roster'] : ['policy'])]) ||
+      typeof presenceChange.requireCurrent !== 'function' || (!publisher &&
+        (!['request', 'confirmation'].includes(presenceChange.kind) || !isFriendsOwnPresencePolicy(presencePolicy))))) throw invalid();
+  const handoff = publisher && createPresencePublisherHandoff({ context, profileKey: presenceChange.profileKey, roster: presenceChange.roster, clock });
   const presenceGuard = presenceRequest ? presencePolicy?.assertRequestTransportCurrent : presencePolicy?.assertTransportCurrent;
   const pin = sharedPin !== undefined && createOwnSharedPinTransfer({ storage, context, role, deviceId, options: sharedPin });
   if (history !== undefined && (!exact(history, ['peerId', 'transferId', 'requireCurrent', ...(history?.attachment ? ['attachment'] : [])]) ||
@@ -172,14 +177,16 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
     : pin ? 'own-device-pin-inbox' : attachmentScope ? 'own-device-history-file-inbox' : historyScope ? 'own-device-history-inbox' : received;
   const receivedRow = row => readReceived(row, historyScope, pin, presence);
   const binding = presence ? digest(signatureFrame('pawtalk-friends-own-presence-queue-v1', contextDigest(context),
-    presenceChange.kind, ownPresenceAuthorizationDigest(presencePolicy.authorization))) : contextDigest(context);
+    presenceChange.kind, publisher ? '' : ownPresenceAuthorizationDigest(presencePolicy.authorization))) : contextDigest(context);
+  const sentRow = row => readSent(row, publisher);
   let last = 0;
 
   function current(deadline = context.expiresAtMs) {
     const time = clock();
     if (!positive(time) || time < last || time >= deadline || authority.current() !== true ||
         (historyScope && verifyHistory(historyScope) !== true) || (pin && !pin.current())) throw new ScopeLost();
-    if (presence) {
+    if (publisher && presenceChange.requireCurrent() !== true) throw new ScopeLost();
+    if (presence && !publisher) {
       try {
         presenceGuard(capability, role, presenceChange.requireCurrent, deadline);
       } catch (error) {
@@ -354,7 +361,7 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
         !positive(expiresAtMs) || expiresAtMs > context.expiresAtMs) return unavailable;
     try {
       return await writer(delivery, expiresAtMs, async tx => {
-        const previous = await readState(tx, outbox, key, readSent);
+        const previous = await readState(tx, outbox, key, sentRow);
         const retrying = previous?.operationId === operationId && (!presence || previous.expiresAtMs > current(expiresAtMs));
         const revisionFloor = presence
           ? retrying ? previous.revision - 1 : previous?.revision ?? 0 : expectedRevision;
@@ -373,7 +380,8 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
         if (historyScope && expectedRevision === snap.pages.length) return { status: 'complete', revision: expectedRevision };
         const envelopeId = randomBytes(32).toString('hex');
         const revision = revisionFloor + 1;
-        const plaintext = presence ? (presenceRequest ? encodeOwnPresenceRequestEnvelope : encodeOwnPresenceConfirmation)(
+        const plaintext = publisher ? Buffer.from(JSON.stringify(handoff.body(binding, envelopeId, expiresAtMs, snap)))
+          : presence ? (presenceRequest ? encodeOwnPresenceRequestEnvelope : encodeOwnPresenceConfirmation)(
           context, presencePolicy.authorization, referenceFor({ envelopeId, expiresAtMs }), snap)
           : Buffer.from(JSON.stringify(pin ? pin.body(binding, envelopeId, expiresAtMs, snap)
           : historyScope ? historyPacket(envelopeId, expiresAtMs, revision, snap.pages.length,
@@ -388,7 +396,7 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
             throw invalid();
           }
           await writeState(tx, outbox, key, { version: 1, binding, operationId, envelopeId, expiresAtMs, revision, bodyDigest,
-            ciphertext: packet.toString('base64'), accepted: false });
+            ciphertext: packet.toString('base64'), accepted: false, ...(publisher && { page: snap.page, chainDigest: snap.chainDigest }) });
           return { status: 'staged', revision };
         } finally {
           plaintext.fill(0);
@@ -420,6 +428,31 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
 
   async function stagePresenceChange({ operationId, expiresAtMs } = {}) {
     return stage(operationId, undefined, expiresAtMs, tx => readPresenceForSend(tx, operationId, expiresAtMs));
+  }
+
+  async function stagePublisherHandoff({ operationId, expiresAtMs, page } = {}) {
+    return stage(operationId, undefined, expiresAtMs, tx => handoff.capture(tx, page));
+  }
+
+  async function planPublisherHandoff() {
+    if (role !== 'sender') return null;
+    try {
+      return await writer(storage, context.expiresAtMs, async tx => {
+        const chain = await handoff.currentChain(tx);
+        if (!chain) return null;
+        const expiresAtMs = Math.min(context.expiresAtMs, chain.expiresAtMs);
+        const previous = await readState(tx, outbox, key, sentRow);
+        const same = previous?.binding === binding && previous.chainDigest === chain.chainDigest && previous.expiresAtMs === expiresAtMs;
+        const page = same ? previous.page + Number(previous.accepted) : 1;
+        if (page > chain.proofs.length) return null;
+        const operationId = same && !previous.accepted ? previous.operationId :
+          digest(signatureFrame('pawtalk-friends-own-publisher-send-v1', binding, chain.chainDigest, String(page), String(expiresAtMs))).slice(0, 32);
+        return { operationId, expiresAtMs, page };
+      });
+    } catch (error) {
+      if (error instanceof ScopeLost) return null;
+      throw error;
+    }
   }
 
   function transportCurrent(transport, method) {
@@ -459,18 +492,18 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
   async function sendPending({ transport, signal } = {}) {
     if (role !== 'sender' || !transportCurrent(transport, 'submit')) return unavailable;
     try {
-      const row = await writer(storage, context.expiresAtMs, tx => readState(tx, outbox, key, readSent));
+      const row = await writer(storage, context.expiresAtMs, tx => readState(tx, outbox, key, sentRow));
       if (!row || row.binding !== binding || row.accepted || row.expiresAtMs <= current()) return unavailable;
       const reference = referenceFor(row);
       const ciphertext = packetBytes(row.ciphertext);
       async function exactQueued(tx) {
-        const live = await readState(tx, outbox, key, readSent);
+        const live = await readState(tx, outbox, key, sentRow);
         return live && !live.accepted && Object.keys(row).every(field => live[field] === row[field]);
       }
       const accepted = await transfer(transport, 'submit', { ...reference, ciphertext }, signal, row.expiresAtMs, async tx => {
         if (!await exactQueued(tx)) return false;
         if (presence) {
-          const currentBody = await readPresenceForSend(tx, row.operationId, row.expiresAtMs);
+          const currentBody = publisher ? await handoff.capture(tx, row.page) : await readPresenceForSend(tx, row.operationId, row.expiresAtMs);
           return currentBody !== null && digest(JSON.stringify(currentBody)) === row.bodyDigest;
         }
         if (pin) return (await pin.capture(tx))?.eventId === row.bodyDigest;
@@ -525,13 +558,14 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
           const plaintext = await tx.decryptMessage(reference.address, packet.ciphertext);
           try {
             if (presence) {
-              const apply = presenceRequest ? presencePolicy.stageReceivedRequest : presencePolicy.stageReceivedConfirmation;
-              const result = await apply(tx, { capability, reference, plaintext, requireCurrent: presenceChange.requireCurrent });
-              if (!['pending', 'confirmed', 'stale', 'duplicate', 'quarantined'].includes(result.status)) throw invalid();
+              const status = publisher ? await handoff.apply(tx, plaintext, binding, envelopeId, expiresAtMs)
+                : (await (presenceRequest ? presencePolicy.stageReceivedRequest : presencePolicy.stageReceivedConfirmation)(
+                    tx, { capability, reference, plaintext, requireCurrent: presenceChange.requireCurrent })).status;
+              if (!['pending', 'confirmed', 'stale', 'duplicate', 'quarantined', 'staged', 'applied'].includes(status)) throw invalid();
               const item = { binding, envelopeId, expiresAtMs, digest: packetDigest };
               await writeState(tx, inbox, key, { version: 4, revision: 1, binding, presenceDigest: packetDigest, seen: [...recent, item] });
               signal?.throwIfAborted();
-              return { saved: item, status: result.status };
+              return { saved: item, status };
             }
             if (pin && (!Buffer.isBuffer(plaintext) || !plaintext.length || plaintext.length > maxPacketBytes)) throw invalid();
             const body = pin ? pin.decode(plaintext, binding, envelopeId, expiresAtMs)
@@ -618,6 +652,7 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
     } catch (error) { if (error instanceof ScopeLost) return unavailable; throw error; }
   }
 
+  if (publisher) return Object.freeze({ stagePublisherHandoff, planPublisherHandoff, sendPending, receive });
   if (presence) return Object.freeze({ stagePresenceChange, sendPending, receive });
   if (pin) return Object.freeze({ stageSharedPin, sendPending, receive, checkSharedPin, readSharedPinSubmission });
   return historyScope ? Object.freeze({ [attachmentScope ? 'stageHistoryAttachment' : 'stageHistoryText']: stageHistory,

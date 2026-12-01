@@ -11,6 +11,7 @@ const { createDMIncomingFileReceiver } = require('./dm-incoming-file.cjs');
 const { createDMFileRecoveryReceiver } = require('./dm-file-recovery-control.cjs');
 const { createDMSharedPinReceiver } = require('./dm-shared-pin-receive.cjs');
 const { persistReceivedFriendsFile } = require('./friends-received-file-store.cjs');
+const { readStandbyPacketDigest, validStandbyDigest } = require('./dm-standby-packet.cjs');
 
 const activeInboxPages = new WeakSet();
 const hexID = /^[a-f0-9]{64}$/;
@@ -21,9 +22,10 @@ class OutgoingAlreadyDelivered extends Error {}
 // Main obtains a current route lease first. The protected store owns the
 // relationship check, including at the synchronous HTTPS handoff.
 async function submitStagedRelayDMText({ storage, mailbox, address, withCurrent, requireCurrent, checkRouteBinding, routeRevision,
-  signal, now = Date.now }) {
+  standbyDigest, signal, now = Date.now }) {
   const target = copyDMAddress(address);
-  if (typeof withCurrent !== 'function' || typeof requireCurrent !== 'function' || typeof now !== 'function') {
+  if (typeof withCurrent !== 'function' || typeof requireCurrent !== 'function' || typeof now !== 'function' ||
+      (standbyDigest !== undefined && (!validStandbyDigest(standbyDigest) || typeof checkRouteBinding !== 'function'))) {
     throw new TypeError('Trusted DM send authority is required');
   }
   let lastObserved = 0;
@@ -37,6 +39,7 @@ async function submitStagedRelayDMText({ storage, mailbox, address, withCurrent,
     return at;
   }
   async function readPrepared(tx) {
+    if (await readStandbyPacketDigest(tx, target) !== (standbyDigest ?? null)) return null;
     if (checkRouteBinding && !await checkRouteBinding(tx)) return null;
     return readStagedOutgoingDMTextFromTransaction(tx, { storage, address: target, nowMs: liveTime() });
   }
@@ -205,7 +208,7 @@ async function receiveRelayDMReceipt({ address, expiresAtMs, storage, inbox }) {
 
 // Main supplies a freshly authorized pair owner. Null means the sender is
 // unknown or currently untrusted, so its ciphertext is never fetched.
-async function processRelayInboxPage({ inbox, local, cursor = null, selected, resolvePeer, signal, mayProceed, onTextCommitted }) {
+async function processRelayInboxPage({ inbox, local, cursor = null, selected, resolvePeer, signal, mayProceed, onTextCommitted, withHandoff }) {
   const { profileId, deviceId } = local;
   requireDirectMailbox(inbox, profileId, deviceId, 'receive');
   if (typeof resolvePeer !== 'function') throw new TypeError('Trusted DM peer resolver is required');
@@ -219,7 +222,7 @@ async function processRelayInboxPage({ inbox, local, cursor = null, selected, re
   }
   activeInboxPages.add(inbox);
   try {
-    return await readRelayInboxPage(inbox, profileId, deviceId, cursor, selected, resolvePeer, signal, requireCurrent, onTextCommitted);
+    return await readRelayInboxPage(inbox, profileId, deviceId, cursor, selected, resolvePeer, signal, requireCurrent, onTextCommitted, withHandoff);
   } finally {
     activeInboxPages.delete(inbox);
   }
@@ -233,13 +236,15 @@ function selectInboxAttachment(input, route) {
   return [{ senderId, senderDeviceId, envelopeId, expiresAtMs, packetDigest }];
 }
 
-async function readRelayInboxPage(inbox, profileId, deviceId, cursor, selected, resolvePeer, signal, requireCurrent, onTextCommitted) {
+async function readRelayInboxPage(inbox, profileId, deviceId, cursor, selected, resolvePeer, signal, requireCurrent, onTextCommitted, withHandoff) {
   const route = readAuthenticatedDirectMailboxRoute(inbox, profileId, deviceId, 'receive');
   // Main derives this selection from the authenticated protected file record.
   // The ordinary mailbox sweep remains available for unselected copies.
   const exact = selected !== undefined;
+  const inboxGuard = withHandoff ? { signal, withSend: start => withHandoff(() => { requireCurrent(); start(); }) }
+    : { signal, beforeSend: requireCurrent };
   const page = exact ? { items: selectInboxAttachment(selected, route), nextCursor: null }
-    : await inbox.pending(cursor, { signal, beforeSend: requireCurrent });
+    : await inbox.pending(cursor, inboxGuard);
   function guardDeadline(deadline, requirePeer, withPeer) {
     function check() {
       requireCurrent();
@@ -288,9 +293,10 @@ async function readRelayInboxPage(inbox, profileId, deviceId, cursor, selected, 
       if (typeof storage?.transaction !== 'function') throw new Error('Protected DM peer storage unavailable');
       function verifyPacket() {
         requireCurrent();
+        if (peer.standby && requirePeerCurrent?.() !== true) throw new Error('Standby text authority expired');
         requireLiveExpiry(reference.expiresAtMs);
       }
-      const guard = guardDeadline(reference.expiresAtMs, requirePeerCurrent, withPeerCurrent);
+      const guard = guardDeadline(reference.expiresAtMs, requirePeerCurrent, peer.withHandoff ?? withPeerCurrent);
       const ciphertext = await fetchExact(inbox, referenceAddress, reference.expiresAtMs, guard);
       requireCurrent();
       const packetDigest = createHash('sha256').update(ciphertext).digest('hex');
@@ -354,7 +360,7 @@ async function readRelayInboxPage(inbox, profileId, deviceId, cursor, selected, 
       };
       const result = await acceptDiscoveredDMEnvelope({ address: target, ciphertext, storage, attachment, requireExistingAttachment: exact,
         interactive: peer.interactive, recovery, readReceipt, profile: exact ? undefined : peer.profile,
-        textMutation, sharedPin, routeProposal, signal, requireCurrent: verifyPacket, reportNewText: true,
+        textMutation, sharedPin, routeProposal, standby: peer.standby, signal, requireCurrent: verifyPacket, reportNewText: true,
         ...(peer.readReceiptFriendSinceMs > 0 && peer.readReceiptFriendSinceMs < reference.expiresAtMs && {
           readReceiptContext: { friendSinceMs: peer.readReceiptFriendSinceMs, expiresAtMs: reference.expiresAtMs },
         }) });
@@ -397,6 +403,7 @@ async function readRelayInboxPage(inbox, profileId, deviceId, cursor, selected, 
         }
       }
       if (result.kind === 'friends-read-receipt' && !result.duplicate) onTextCommitted?.(result.kind);
+      if (result.kind === 'friends-profile' && result.contactPresenceChanged === true) onTextCommitted?.('friends-contact-presence');
       if (result.kind === 'friends-relay-route-proposal' && !result.duplicate) {
         onTextCommitted?.(result.kind, { peerId: target.senderProfileId, peerDeviceId: target.senderDeviceId });
       }
