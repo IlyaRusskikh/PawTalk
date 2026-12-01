@@ -51,6 +51,7 @@ const { createFriendsBadgeMonitor, registerFriendsBadgeIPC } = require('./friend
 const { createFriendsWindowsNotifications } = require('./friends-windows-notifications.cjs');
 const { createFriendsHistoryService, registerFriendsHistoryIPC } = require('./friends-history-service.cjs');
 const { createFriendsRelayDiagnostics, isFriendsRelaySelectionMissing } = require('./friends-relay-diagnostics.cjs');
+const { probeFriendsRelayCapabilities } = require('./friends-relay-capabilities.cjs');
 const { validateFriendsInteractiveJournalLimits } = require('./friends-interactive-journal.cjs');
 const { saveReceivedFriendsFile, previewReceivedFriendsFile, thumbnailReceivedFriendsFile } = require('./friends-received-file-store.cjs');
 const { queueFriendsFileIntent } = require('./dm-outgoing-file-intent.cjs');
@@ -156,6 +157,7 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
     enableSiblingBootstrap: nativeSignal.requireCompleteTextRoster === true,
     enableSiblingReceiptRecovery: nativeSignal.requireCompleteTextRoster === true,
     enableReadReceipts: true,
+    probeRelayCandidate: probeFriendsRelayCapabilities,
     ...(nativeAttachments && { attachments: { ...nativeAttachments, directory: attachmentDirectory, deferOriginals: true } }),
     ...(nativeInteractive && { interactive: nativeInteractive }),
     ...(textMutations && { textMutations }),

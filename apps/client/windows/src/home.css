@@ -197,6 +197,7 @@
 .friends-relay-availability[data-availability="unavailable"]::before { background: var(--warning); }
 .friends-relay-warning { margin: 0; color: var(--warning); }
 .friends-relay-node-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.friends-relay-candidate-dialog .modal-body > p { overflow-wrap: anywhere; }
 .friends-relay-report-dialog dl { margin-block: 0 1rem; }
 .friends-relay-report-dialog dd { margin: 0 0 .4rem; overflow-wrap: anywhere; }
 .friends-relay-report-dialog .relay-report-include { display: flex; align-items: center; gap: .5rem; }

@@ -54,6 +54,8 @@ contextBridge.exposeInMainWorld('desktop', {
   setFriendsRelayAutoAdd: enabled => ipcRenderer.invoke('friends-relay-auto-add-set', enabled),
   copyFriendsRelayReport: input => ipcRenderer.invoke('friends-relay-report-copy', input),
   probeFriendsRelaySelection: (peerId, route) => ipcRenderer.invoke('friends-relay-selection-probe', { peerId, route }),
+  listFriendsRelayCandidates: peerId => ipcRenderer.invoke('friends-relay-candidates-list', { peerId }),
+  checkFriendsRelayCandidate: (peerId, token) => ipcRenderer.invoke('friends-relay-candidate-check', { peerId, token }),
   previewFriendsRelayRevocation: peerId => ipcRenderer.invoke('friends-relay-revoke-preview', peerId),
   applyFriendsRelayChoice: token => ipcRenderer.invoke('friends-relay-choice-apply', token),
   friendsRelayEnrollmentPreview: peerId => ipcRenderer.invoke('friends-relay-enrollment-preview', peerId),

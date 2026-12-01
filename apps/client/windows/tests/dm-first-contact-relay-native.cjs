@@ -32,6 +32,7 @@ const { createNativeFriendsTargetLookup } = require('../electron/friends-native-
 const { FriendsPairStore } = require('../electron/friends-pair-store.cjs');
 const { FriendsRelayAdmissions } = require('../electron/friends-relay-admissions.cjs');
 const { FriendsRelaySelections } = require('../electron/friends-relay-selections.cjs');
+const { friendsRelayCapabilityFeatures } = require('../electron/friends-relay-capabilities.cjs');
 const { setFriendsRelayAutoAddFromTransaction } = require('../electron/friends-relay-policy.cjs');
 const { saveReceivedFriendsFile, previewReceivedFriendsFile, thumbnailReceivedFriendsFile } = require('../electron/friends-received-file-store.cjs');
 const { ensureFriendsSignalIdentity } = require('../electron/friends-signal-local-setup.cjs');
@@ -480,6 +481,7 @@ async function acceptNativeRequest({ api, sender, recipient, route, requestId, s
   const candidate = { origin: 'https://proposed-relay.pawtalk.net', relayId: '4'.repeat(64), generationId: '5'.repeat(64),
     tlsFingerprint: '6'.repeat(64) };
   let discloseCandidate = false;
+  let candidateProbeHandoffs = 0;
   const authoredInteractive = new Map();
   const profileDetails = { nickname: 'Paw QA Profile', bio: 'Native HTTPS', customStatus: 'Hello', avatar: null };
   const attachment = historyFiles ? historyAttachments(sender, recipient, route, observations, recoverAfterExpiry) : undefined;
@@ -532,6 +534,12 @@ async function acceptNativeRequest({ api, sender, recipient, route, requestId, s
           permission.peerDeviceId === (party === sender ? recipient : sender).local.deviceId &&
           permission.route.relayId === route.relayId,
         mayDisclose: (_permission, proposed) => party === sender && discloseCandidate && proposed.relayId === candidate.relayId,
+      }, async probeRelayCandidate({ route: requested, requireCurrent, withSend }) {
+        assert.equal(party, recipient);
+        assert.deepEqual(requested, candidate);
+        assert.equal(requireCurrent(), true);
+        await withSend(() => { candidateProbeHandoffs++; });
+        return { route: candidate, version: 1, features: friendsRelayCapabilityFeatures };
       } }),
       textTTL: historyRecovery || recoverAfterExpiry ? 30_000 : 15_000, ...(attachment && { attachments: attachment.transport(party) }), clock });
     if (messaging.routeProposals) proposalPorts.set(party, messaging.routeProposals);
@@ -773,11 +781,38 @@ async function acceptNativeRequest({ api, sender, recipient, route, requestId, s
             assert.deepEqual((await selectedRoute()).route, route);
             assert.equal((await new FriendsRelayAdmissions({ storage: recipient.storage, profileId: recipient.local.profileId, clock })
               .read({ relayId: candidate.relayId, deviceId: recipient.local.deviceId })).result, null);
+            const scope = { peerId: sender.local.profileId };
+            const listCandidates = () => recipientHistory.listRelayCandidates(scope, requireCurrent);
+            const checkCandidate = token => recipientHistory.checkRelayCandidate({ ...scope, token }, requireCurrent);
+            const pending = await listCandidates();
+            assert.equal(pending.status, 'ready');
+            assert.equal(pending.items.length, 1);
+            assert.equal(pending.items[0].status, 'pending-admission');
+            assert.deepEqual(pending.items[0].route, candidate);
+            assert.deepEqual(await checkCandidate(pending.items[0].token), { status: 'unavailable' });
+            assert.equal(candidateProbeHandoffs, 0);
             await recipientHistory.close();
             recipient.storage = recipient.open('open');
             assert.deepEqual(await incoming.read(io(recipient, sender)), verified);
             assert.deepEqual((await selectedRoute()).route, route);
             recipientHistory = createHistory(recipient, createActions(recipient));
+            const opened = await recipientHistory.conversation(scope);
+            assert.equal(opened.status, 'ready');
+            let afterReopen;
+            while (!(afterReopen = (await listCandidates()).items?.[0])) await delay(50, undefined, { signal });
+            assert.equal(afterReopen.status, 'pending-admission');
+            const admitted = { ...grant, profileId: recipient.local.profileId, deviceId: recipient.local.deviceId };
+            const ownAdmissions = new FriendsRelayAdmissions({ storage: recipient.storage, profileId: admitted.profileId, clock });
+            assert.equal((await ownAdmissions.save({ result: admitted, expectedRevision: 0, requireCurrent })).status, 'saved');
+            const ready = await listCandidates();
+            assert.equal(ready.items[0].status, 'pending-compatibility');
+            assert.equal(candidateProbeHandoffs, 0);
+            const checked = await checkCandidate(ready.items[0].token);
+            assert.equal(checked.status, 'ready');
+            assert.equal(checked.candidate.status, 'ready-to-confirm');
+            assert.equal(candidateProbeHandoffs, 1);
+            assert.deepEqual(await checkCandidate(ready.items[0].token), { status: 'unavailable' });
+            assert.deepEqual((await selectedRoute()).route, route);
           }
         }
       } else {

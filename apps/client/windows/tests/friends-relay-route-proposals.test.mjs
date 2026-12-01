@@ -168,7 +168,12 @@ test('a candidate requires local admission and explicit checked compatibility wi
   assert.equal((await f.admit(candidate, 'candidate-grant')).status, 'saved');
   assert.deepEqual(await service.read(f.input()), { ...expected, status: 'pending-compatibility' });
   assert.equal(probe.mock.callCount(), 0);
-  assert.deepEqual(await service.check(f.input()), { ...expected, status: 'ready-to-confirm' });
+  const bound = await service.readBound(f.input());
+  assert.deepEqual(bound.candidate, { ...expected, status: 'pending-compatibility' });
+  assert.equal(await service.check({ ...f.input(), expected: { ...bound.candidate, proof: 'other-proof' } }), null);
+  assert.equal(probe.mock.callCount(), 0);
+  assert.deepEqual(await service.check({ ...f.input(), expected: { ...bound.candidate, proof: bound.proof } }),
+    { ...expected, status: 'ready-to-confirm' });
   assert.equal(start.mock.callCount(), 1);
   await f.reopen();
   assert.deepEqual(await service.read(f.input()), { ...expected, status: 'pending-compatibility' });

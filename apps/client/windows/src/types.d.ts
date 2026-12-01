@@ -62,6 +62,12 @@ type FriendsRelayAdmissionInvitationPreview = { status: 'ready'; token: string;
 type FriendsRelayAdmissionInvitationOutcome = 'admitted' | 'already-admitted' | 'roster-pending' | 'cancelled' | 'unavailable';
 
 type FriendsRelaySelectionPage = { status: 'ready'; items: FriendsRelaySelectionRow[]; nextCursor: string | null } | { status: 'unavailable' };
+type FriendsRelayCandidate = { route: FriendsRelayChoice['route']; revision: number; expiresAtMs: number;
+  status: 'pending-admission' | 'pending-compatibility' | 'ready-to-confirm' };
+type FriendsRelayCandidateError = { status: 'locked' | 'unavailable' | 'invalid-request' };
+type FriendsRelayCandidateList = { status: 'ready'; items: (FriendsRelayCandidate & { token: string;
+  status: 'pending-admission' | 'pending-compatibility' })[] } | FriendsRelayCandidateError;
+type FriendsRelayCandidateCheck = { status: 'ready'; candidate: FriendsRelayCandidate } | FriendsRelayCandidateError;
 type FriendsRelayEnrollmentPreview = ({ status: 'ready' } & FriendsRelayChoice) | { status: 'none' | 'unavailable' };
 type FriendsRelayEnrollmentResult = { status: 'admitted' | 'roster-pending' | 'already-admitted' | 'cancelled' | 'unavailable' };
 type FriendsReplyTarget = { messageId: string; direction: 'incoming' | 'outgoing' };
@@ -282,6 +288,8 @@ interface Window {
     queueFriendsFirstContact?(token: string): Promise<{ status: 'queued' | 'cancelled' | 'locked' | 'unavailable' | 'expired' }>;
     previewFriendsRelayChoices?(text: string): Promise<FriendsRelayChoicePreview>;
     listFriendsRelaySelections?(cursor?: string | null): Promise<FriendsRelaySelectionPage>;
+    listFriendsRelayCandidates?(peerId: string): Promise<FriendsRelayCandidateList>;
+    checkFriendsRelayCandidate?(peerId: string, token: string): Promise<FriendsRelayCandidateCheck>;
     friendsRelayInvitationPreview?(code: string): Promise<FriendsRelayAdmissionInvitationPreview>;
     friendsRelayInvitationApply?(token: string): Promise<{ status: FriendsRelayAdmissionInvitationOutcome }>;
     readFriendsRelayDenylist?(): Promise<{ status: 'ready'; relayIds: string[]; autoAdd?: boolean } | { status: 'unavailable' }>;

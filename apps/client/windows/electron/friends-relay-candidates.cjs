@@ -41,8 +41,8 @@ function createFriendsRelayCandidates({ acquireCarrier, probe, clock = Date.now 
       (probe !== undefined && typeof probe !== 'function')) throw new TypeError('Trusted Relay candidate inputs required');
   const running = new Set();
 
-  async function operation(input, checkCompatibility) {
-    const { storage, profileId, deviceId, peerId, peerDeviceId, requireCurrent, signal } = input;
+  async function operation(input, checkCompatibility, includeProof = false) {
+    const { storage, profileId, deviceId, peerId, peerDeviceId, requireCurrent, signal, expected } = input;
     if (![profileId, deviceId, peerId, peerDeviceId].every(validId) || profileId === peerId ||
         typeof requireCurrent !== 'function' || !(signal instanceof AbortSignal) || typeof storage?.transaction !== 'function') return null;
     const policy = captureFriendsRelayCandidatePolicy(profileId);
@@ -63,7 +63,9 @@ function createFriendsRelayCandidates({ acquireCarrier, probe, clock = Date.now 
     try {
       const first = await storage.transaction(async tx => {
         const proposal = await readCurrentFriendsRelayProposalFromTransaction(tx, { ...input, requireCurrent: current, clock: readTime });
-        if (!proposal || !current() || await readFriendsRelayAutoAddFromTransaction(tx, profileId) !== true) return null;
+        if (!proposal || (expected && (expected.proof !== proposal.signature || expected.revision !== proposal.revision ||
+            !sameProposalRoute(expected.route, proposal.route))) ||
+            !current() || await readFriendsRelayAutoAddFromTransaction(tx, profileId) !== true) return null;
         const selection = await readFriendsRelaySelectionFromTransaction(tx, address);
         const { deniedRelayIds } = await readFriendsRelayPolicyFromTransaction(tx, profileId);
         if (!selection.route || sameProposalRoute(selection.route, proposal.route) ||
@@ -129,8 +131,11 @@ function createFriendsRelayCandidates({ acquireCarrier, probe, clock = Date.now 
       }, () => { if (!live()) throw unavailable(); }));
       const initial = await withSnapshot(state => state);
       if (!initial || !live()) return null;
-      if (!initial.authorization) return publicCandidate('pending-admission', initial);
-      if (!checkCompatibility || !probe) return publicCandidate('pending-compatibility', initial);
+      if (!initial.authorization || !checkCompatibility || !probe) {
+        const status = initial.authorization ? 'pending-compatibility' : 'pending-admission';
+        const candidate = publicCandidate(status, initial);
+        return includeProof ? Object.freeze({ candidate, proof: initial.proposal.signature }) : candidate;
+      }
 
       let handoff = false;
       let checking = true;
@@ -158,7 +163,8 @@ function createFriendsRelayCandidates({ acquireCarrier, probe, clock = Date.now 
     }
   }
 
-  return Object.freeze({ read: input => operation(input, false), check: input => operation(input, true) });
+  return Object.freeze({ read: input => operation(input, false), readBound: input => operation(input, false, true),
+    check: input => operation(input, true) });
 }
 
 module.exports = { createFriendsRelayCandidates };
