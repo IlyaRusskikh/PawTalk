@@ -43,7 +43,11 @@ The supplied Manager and Paw HTML handoffs specify their layouts and interaction
 
 The Windows x64 QA package built from `a38c17df` was extracted and opened with its packaged Electron entry point. Paw read a synthetic archived message from a DPAPI-protected SQLCipher store. A copied profile missing Chromium Local State was withheld and its database bytes were preserved. Private test resources were present in the package. Fresh profiles still require a qualified provider for setup and Relay enrollment.
 
+Two windows of the same extracted package joined a local API 2 Community as owner and member. They received encrypted text and edits over WebSocket and synchronized Shift-delete. The separate test Server used the same archived source with loopback-only binding.
+
 On `870bb337`, the qualified development build ran the two Paw windows against independently pinned local Relay endpoints with a bounded test broker. After the primary expired and became unavailable, the sender chose the reserve through the visible confirmation. Retry preserved the Signal ciphertext, the recipient opened the new text, and the sender showed the authenticated device receipt after reopening. The setup fixture prepared the signed offer and both device approvals.
+
+On `8d936294`, the Paw sender verified a signed contact card, selected a pinned Relay and supplied a separate contact code. The fixture chose Cancel and verified that it left no request or Relay lookup. It then chose Confirm and verified one authenticated lookup and one durable request. After reopening the same database, the qualified transport exchanged acceptance and a later text through the real embedded broker. The fixture enrolled the test devices beforehand and performed recipient acceptance through the native backend.
 
 The isolated Windows Manager passed the checkpoint and generation reset for both the current and detached volumes. Signed Linux Compose passed the managed API 3 restore and reset with actual JetStream. The current Manager also checks Windows archive names on Ubuntu 24.04 with Python 3.12. Community API 2→3, Shift-delete, voice and screen sharing were exercised on the same baseline in separate fixtures. The video viewer passed separately on the same baseline after two earlier poster-pixel failures.
 
@@ -65,5 +69,11 @@ Run the remaining scenarios on a disposable installed candidate with the approve
 | EAR-05 | Mutable per-profile vote, designated closing device, deterministic conflict state and author-controlled checklist structure. Validate the installed flow and multi-device state. |
 | EAR-06 | Whole-file AES-256-GCM with authenticated complete verification and identical ciphertext retry. Finish installed delivery and large file behavior. |
 | EAR-07 | Verified existing pair may refresh consent. A new pair requires separate confirmation. Verify stock receipt recovery on renewal, replacing a device and revoked authority. |
+
+The exact libsignal v0.108.7 Rust source produced two byte-identical copies of a deterministic synthetic Signal v4 exchange. The archived Windows x64 binding replayed those bytes through the PawTalk transaction adapter in Electron 45.2.1 and SQLCipher. The run covered the first prekey message, a reverse reply, an injected transaction rollback, ordinary EC and PQ key consumption, delivery out of order across a database reopen, and rejection of an unexpected identity, tampered ciphertext, and replays. The corpus was generated from the same upstream implementation as the binding. The official vectors requirement and shipped dependency approval remain open.
+
+After the synthetic Windows profile had saved its DPAPI protection, forcibly stopping Electron before commit preserved both one-time keys and left the prekey message retryable. Stopping it after commit preserved the session and both spent markers. A separate fresh-profile test stopped Electron before it wrote Chromium Local State. The following process denied access and retained the encrypted database and key container byte for byte. First-setup recovery and system power-loss durability still require qualification.
+
+An isolated prototype using current-user Windows DPAPI directly reopened the same Friends root and SQLCipher store after both forced exits, including the first exit before Chromium saved its key. The prototype also rejected use in a different profile context and corruption of the protected container. The native integration and compatibility with legacy containers still require qualification.
 
 Independent own-device grant issuance still requires an approved rule. Production dependencies, PR, merge, tags and publication each retain their existing approval boundary. Test artifacts and raw logs stay in local work records.
