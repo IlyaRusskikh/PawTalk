@@ -309,6 +309,7 @@ interface Window {
     setFriendsMessageBookmark?(peerId: string, messageId: string, bookmarked: boolean): Promise<FriendsMessageBookmarkResult>;
     listFriendsMessageBookmarks?(peerId: string, cursor?: string | null): Promise<FriendsHistoryPage>;
     getFriendsNotificationPreferences?(peerId: string | null): Promise<FriendsNotificationPreferencesResult<'ready'>>;
+    getFriendsWindowsNotificationCapabilities?(): Promise<{ available: boolean; markRead: boolean }>;
     getFriendsReadReceiptPreferences?(peerId: string | null): Promise<FriendsReadReceiptPreferencesResult<'ready'>>;
     setFriendsReadReceiptPreferences?(peerId: string | null, mode: FriendsReadReceiptMode): Promise<FriendsReadReceiptPreferencesResult<'updated'>>;
     setFriendsNotificationPreferences?(peerId: string | null, mode: FriendsNotificationPreferences['mode'],

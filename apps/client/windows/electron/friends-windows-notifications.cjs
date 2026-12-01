@@ -3,7 +3,7 @@
 const profileId = /^[a-f0-9]{64}$/;
 const maxActive = 12;
 
-function createFriendsWindowsNotifications({ Notification, platform, mayShow, focusForClick, readTarget, openConversation, title, body }) {
+function createFriendsWindowsNotifications({ Notification, platform, mayShow, focusForClick, readTarget, openConversation, markRead, title, body, markReadLabel }) {
   const active = new Map();
   let refreshing = false;
   let refreshRequested = false;
@@ -15,13 +15,24 @@ function createFriendsWindowsNotifications({ Notification, platform, mayShow, fo
     try { entry.notification.close(); } catch { /* OS history may already have removed it. */ }
   }
 
-  async function activate(entry) {
+  function capabilities() {
+    let available = false;
+    try { available = platform === 'win32' && Notification?.isSupported() === true; } catch { /* Runtime can decline notification support. */ }
+    return { available, markRead: available && typeof markRead === 'function' && typeof markReadLabel === 'function' &&
+      'actions' in (Notification.prototype ?? {}) };
+  }
+
+  async function activate(entry, marking = false) {
     if (entry.activating || active.get(entry.key) !== entry) return;
     entry.activating = true;
+    const current = () => active.get(entry.key) === entry && mayShow();
     try {
-      if (!await focusForClick() || active.get(entry.key) !== entry || !mayShow()) return;
-      if (!await readTarget(entry.target) || active.get(entry.key) !== entry || !mayShow()) return;
-      openConversation(entry.target);
+      if (marking) {
+        if (entry.canMarkRead && current()) await markRead(entry.target, current);
+      } else {
+        if (!await focusForClick() || !current() || !await readTarget(entry.target) || !current()) return;
+        openConversation(entry.target);
+      }
     } finally {
       close(entry);
     }
@@ -32,7 +43,8 @@ function createFriendsWindowsNotifications({ Notification, platform, mayShow, fo
         ![target?.profileId, target?.peerId, target?.messageId].every(value => typeof value === 'string' && profileId.test(value)) ||
         target.profileId === target.peerId) return false;
     try {
-      if (Notification?.isSupported() !== true) return false;
+      const support = capabilities();
+      if (!support.available) return false;
       const observed = stateRevision;
       const policy = await readTarget(target);
       if (observed !== stateRevision || !mayShow() || typeof policy?.silent !== 'boolean') return false;
@@ -41,11 +53,15 @@ function createFriendsWindowsNotifications({ Notification, platform, mayShow, fo
       if (previous?.target.messageId === target.messageId) return false;
       if (previous) close(previous);
       if (active.size >= maxActive) close(active.values().next().value);
-      // These are static app strings. User names, text, avatars, identifiers
-      // and reply actions never cross the Windows notification boundary.
-      const notification = new Notification({ title: title(), body: body(), silent: policy.silent });
-      const entry = { key, notification, target: { ...target }, silent: policy.silent, activating: false };
+      // Only app strings and the generic action label cross into Windows.
+      const canMarkRead = support.markRead && policy.canMarkRead === true;
+      const notification = new Notification({ title: title(), body: body(), silent: policy.silent,
+        ...(canMarkRead && { actions: [{ type: 'button', text: markReadLabel() }] }) });
+      const entry = { key, notification, target: { ...target }, silent: policy.silent, canMarkRead, activating: false };
       notification.once('click', () => { void activate(entry).catch(() => {}); });
+      if (canMarkRead) notification.on('action', details => {
+        if (details?.actionIndex === 0 && details.selectionIndex === -1) void activate(entry, true).catch(() => {});
+      });
       notification.once('failed', () => close(entry));
       notification.once('show', () => {
         if (active.get(key) === entry) return;
@@ -74,7 +90,7 @@ function createFriendsWindowsNotifications({ Notification, platform, mayShow, fo
           if (!mayShow()) return;
           const policy = await readTarget(entry.target).catch(() => null);
           if (!mayShow()) return;
-          if (!policy || policy.silent !== entry.silent) close(entry);
+          if (!policy || policy.silent !== entry.silent || (entry.canMarkRead && policy.canMarkRead !== true)) close(entry);
         }
       }
     } finally { refreshing = false; }
@@ -85,7 +101,7 @@ function createFriendsWindowsNotifications({ Notification, platform, mayShow, fo
     for (const entry of [...active.values()]) close(entry);
   }
 
-  return Object.freeze({ offer, refresh, clear });
+  return Object.freeze({ offer, refresh, clear, capabilities });
 }
 
 module.exports = { createFriendsWindowsNotifications };

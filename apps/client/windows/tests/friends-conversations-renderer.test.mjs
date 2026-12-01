@@ -21,6 +21,7 @@ import { FriendsContactCardVerifier } from '/src/FriendsContactCardDialog.tsx';
 import { PollDialog } from '/src/PollDialog.tsx';
 import { ChecklistDialog } from '/src/Checklist.tsx';
 import { FriendsProfile, getFriendsProfileAccess } from '/src/FriendsProfile.tsx';
+import { FriendsNotificationDialog } from '/src/FriendsNotificationDialog.tsx';
 import { initializeLanguage } from '/src/i18n.ts';
 import { applyTheme, defaultTheme } from '/src/theme.ts';
 import '/src/home.css';
@@ -4744,6 +4745,38 @@ async function runAuthenticatedTextMutationActions() {
   }
 }
 
+async function runWindowsNotificationAvailability() {
+  const host = document.createElement('div');
+  document.body.append(host);
+  const renderer = createRoot(host);
+  const previous = window.desktop.onFriendsNotificationOpen;
+  const previousCapabilities = window.desktop.getFriendsWindowsNotificationCapabilities;
+  window.desktop.onFriendsNotificationOpen = () => () => {};
+  function render(key, capabilities) {
+    window.desktop.getFriendsWindowsNotificationCapabilities = async () => capabilities;
+    renderer.render(createElement(FriendsNotificationDialog, { key, peerId: null,
+      get: async () => ({ status:'ready', preferences:{ mode:'all', preview:'full', muteUntilMs:null } }),
+      set: () => { throw new Error('Viewing capabilities must not write preferences'); }, onClear: () => () => {},
+      onClose() {}, onPrivacyDismiss() {} }));
+  }
+  try {
+    render('available', { available:true, markRead:true });
+    await until(() => host.textContent.includes('первое непрочитанное сообщение можно пометить прочитанным'), 'Native action availability was not shown');
+    check(!host.textContent.includes('Только имя') && host.textContent.includes('ответить можно в диалоге.'),
+      'Windows notification settings allowed a private preview or implied quick reply');
+    render('unavailable', { available:false, markRead:false });
+    await until(() => host.textContent.includes('Системные уведомления Windows недоступны на этом устройстве.'), 'The disabled native runtime looked available');
+    check(!host.textContent.includes('пометить прочитанным') && !host.textContent.includes('Только имя'), 'A disabled native runtime exposed actions or preview controls');
+  } finally {
+    if (previous === undefined) delete window.desktop.onFriendsNotificationOpen;
+    else window.desktop.onFriendsNotificationOpen = previous;
+    if (previousCapabilities === undefined) delete window.desktop.getFriendsWindowsNotificationCapabilities;
+    else window.desktop.getFriendsWindowsNotificationCapabilities = previousCapabilities;
+    flushSync(() => renderer.unmount());
+    host.remove();
+  }
+}
+
 async function runFriendsTypingLifecycle() {
   const host = document.createElement('div');
   document.body.append(host);
@@ -4931,7 +4964,7 @@ async function runSharedPinsActions() {
 }
 
 const result = document.getElementById('test-result');
-run().then(runInteractiveCardActions).then(runInteractiveCreationForms).then(runFirstContactActions).then(runOwnInvitationActions).then(runPeerProfileActions).then(runFirstDeviceUnavailable).then(runIdentityRecovery).then(runNotificationTargetNavigation).then(runAuthenticatedTextMutationActions).then(runFriendsTypingLifecycle).then(runSharedPinsActions).then(() => {
+run().then(runInteractiveCardActions).then(runInteractiveCreationForms).then(runFirstContactActions).then(runOwnInvitationActions).then(runPeerProfileActions).then(runFirstDeviceUnavailable).then(runIdentityRecovery).then(runNotificationTargetNavigation).then(runWindowsNotificationAvailability).then(runAuthenticatedTextMutationActions).then(runFriendsTypingLifecycle).then(runSharedPinsActions).then(() => {
   result.textContent = 'FRIENDS_RENDERER_PASS';
 }, error => {
   result.textContent = 'FRIENDS_RENDERER_FAIL: ' + error.message;

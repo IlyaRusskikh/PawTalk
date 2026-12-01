@@ -310,6 +310,30 @@ test('read authorization stays tied to the marked physical copy, friendship and 
     address.recipientProfileId));
 });
 
+test('marking the exact toast text advances one unread sequence or rolls back', async t => {
+  const store = new DMTransactionalState({ ...memoryConnection(), listInbox: async () => [] }, address.recipientProfileId);
+  t.after(() => store.close());
+  const scope = { profileId: address.recipientProfileId, peerId: address.senderProfileId };
+  const first = hex('a');
+  const next = hex('b');
+  for (const [envelopeId, messageId] of [[address.envelopeId, first], [hex('e'), next]]) {
+    await store.transaction(tx => tx.saveIncoming({ ...address, envelopeId }, { messageId, text: 'Synthetic text', digest: digest(packet), receipt }));
+  }
+  const unread = (messageId, firstOnly = false) => store.transaction(tx => tx.hasUnreadIncomingText({ ...scope, messageId, firstOnly }));
+  const mark = (messageId, beforeCommit) => store.transaction(tx => tx.markIncomingNotificationRead({ ...scope, messageId,
+    readReceiptFriendSinceMs: 1000 }), beforeCommit);
+  assert.equal(await unread(first, true), true);
+  assert.equal(await unread(next), true);
+  assert.equal(await unread(next, true), false);
+  assert.equal(await mark(next), false);
+  await assert.rejects(mark(first, () => { throw new Error('Revoked before commit'); }), /Revoked before commit/);
+  assert.equal(await unread(first, true), true);
+  assert.equal(await mark(first), true);
+  assert.equal(await mark(first), false);
+  assert.equal(await unread(first), false);
+  assert.equal(await unread(next, true), true);
+});
+
 const readReceiptNative = process.env.PAWTALK_TEST_DM_STORAGE_NATIVE;
 test('native SQLCipher preserves exact read authorization across reopen without reviving previously disabled copies',
   { skip: !readReceiptNative }, async t => {

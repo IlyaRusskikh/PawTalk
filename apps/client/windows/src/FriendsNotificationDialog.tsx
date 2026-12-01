@@ -33,6 +33,7 @@ export function FriendsNotificationDialog({ peerId, get, set, readReceipts, onCl
   const [activity, setActivity] = useState<'loading' | 'saving' | null>('loading');
   const [error, setError] = useState<'load' | 'save' | null>(null);
   const [expiredMuteDeadline, setExpiredMuteDeadline] = useState<number>();
+  const [windowsCapabilities, setWindowsCapabilities] = useState<{ available: boolean; markRead: boolean }>();
   const [receiptPreferences, setReceiptPreferences] = useState<{ mode: FriendsReadReceiptMode; effective: boolean }>();
   const [receiptActivity, setReceiptActivity] = useState<'loading' | 'saving' | null>(null);
   const [receiptError, setReceiptError] = useState<'load' | 'save' | null>(null);
@@ -43,6 +44,7 @@ export function FriendsNotificationDialog({ peerId, get, set, readReceipts, onCl
   const changed = stored && (mode !== stored.mode || preview !== stored.preview || mute !== 'keep');
   const peerScope = peerId !== null;
   const windowsNotices = Boolean(window.desktop?.onFriendsNotificationOpen);
+  const getWindowsCapabilities = window.desktop?.getFriendsWindowsNotificationCapabilities;
   const saving = activity === 'saving' || receiptActivity === 'saving';
   const receiptModes: FriendsReadReceiptMode[] = peerScope ? ['inherit', 'on', 'off'] : ['on', 'off'];
   const rawModes: Array<keyof typeof modeLabels> = peerScope ? ['inherit', 'all', 'silent', 'off'] : ['all', 'silent', 'off'];
@@ -176,6 +178,15 @@ export function FriendsNotificationDialog({ peerId, get, set, readReceipts, onCl
     return () => { entered = false; };
   }, []);
 
+  useEffect(() => {
+    if (!getWindowsCapabilities) return;
+    let entered = true;
+    void getWindowsCapabilities().then(result => {
+      if (entered && active.current) setWindowsCapabilities(result);
+    }).catch(() => {});
+    return () => { entered = false; };
+  }, [getWindowsCapabilities]);
+
   return <Modal className="friends-notification-preferences" title={t(peerScope ? 'Уведомления диалога' : 'Личные уведомления')}
     onClose={() => { if (!saving) onClose(); }}
     error={error === 'load' ? t('Не удалось загрузить настройки уведомлений.') :
@@ -204,7 +215,10 @@ export function FriendsNotificationDialog({ peerId, get, set, readReceipts, onCl
           {mutedUntil && !Number.isNaN(mutedUntil.getTime()) &&
             <p>{t('Уведомления отключены до {0}', mutedUntil.toLocaleString(language))}</p>}
           {peerScope && <p>{t('Общие ограничения действуют во всех диалогах.')}</p>}
-          {windowsNotices && <p>{t('Windows может показать уведомление о сообщении, полученном при активном окне Paw. Прочитать сообщение или ответить можно в диалоге.')}</p>}
+          {windowsNotices && (windowsCapabilities?.available === false ?
+            <p>{t('Системные уведомления Windows недоступны на этом устройстве.')}</p> :
+            <p>{t('Windows может показать уведомление о сообщении, полученном при активном окне Paw. Прочитать сообщение или ответить можно в диалоге.')}</p>)}
+          {windowsNotices && windowsCapabilities?.markRead && <p>{t('Пока Paw разблокирован и активен, первое непрочитанное сообщение можно пометить прочитанным прямо из уведомления.')}</p>}
         </>}
         {receiptPreferences && <label>{t('Квитанции прочтения')}
           <select className="friends-read-receipt-mode" value={receiptPreferences.mode} disabled={saving}

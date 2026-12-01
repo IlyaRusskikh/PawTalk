@@ -3403,6 +3403,15 @@ test('notification defaults are protected and peer overrides respect the effecti
   });
 });
 
+test('marking a native toast does not open or initialize protected history', async t => {
+  const { service, openStore, initializeStore } = fixture(t);
+  t.after(() => service.close());
+  const target = { profileId, peerId, messageId, pairRevision: 1, friendSinceMs: 1000 };
+  assert.equal(await service.markNotificationRead(target, () => true), false);
+  assert.equal(openStore.mock.callCount(), 0);
+  assert.equal(initializeStore.mock.callCount(), 0);
+});
+
 test('notification requests require exact scopes and valid choices and cannot initialize a store', async t => {
   const setup = fixture(t, {
     async openStore() { throw storageError('DM_STORAGE_UNINITIALIZED'); },

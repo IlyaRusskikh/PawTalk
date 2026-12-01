@@ -318,6 +318,8 @@
   "Новое сообщение": "New message",
   "Упоминание": "Mention",
   "Пометить как прочитанное": "Mark as read",
+  "Пока Paw разблокирован и активен, первое непрочитанное сообщение можно пометить прочитанным прямо из уведомления.": "While Paw is unlocked and active, you can mark the first unread message as read from its notification.",
+  "Системные уведомления Windows недоступны на этом устройстве.": "Windows notifications are unavailable on this device.",
   "Для своей высшей роли можно изменить название, цвет и значок.": "You can change the name, color, and icon of your highest role.",
   "Для изменения оформления своей высшей роли обновите сервер.": "Update the server to change the appearance of your highest role.",
   "Для явного добавления администраторов в список доступа обновите сервер.": "Update the server to explicitly add administrators to the access list.",

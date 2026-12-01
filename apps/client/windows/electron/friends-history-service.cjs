@@ -2724,34 +2724,70 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     });
   }
 
-  async function readNotificationTargetFromLease(lease, target, canRead) {
+  async function readNotificationPolicy(tx, profileId, pairs, target, canRead) {
+    if (!canRead()) return null;
+    const { peerId, messageId, friendSinceMs, pairRevision } = target;
+    const pair = await readCurrentFriend(tx, pairs, profileId, peerId);
+    if (!pair || pair.friendSinceMs !== friendSinceMs || pair.revision !== pairRevision ||
+        await tx.hasUnreadIncomingText?.({ profileId, peerId, messageId }) !== true) return null;
+    const nowMs = now();
+    const global = await readNotificationPreferences(tx, { profileId, peerId: null, nowMs });
+    const peer = await readNotificationPreferences(tx, { profileId, peerId, nowMs });
+    const effective = resolveFriendsNotificationPreferences(global, peer, nowMs);
+    return effective.mode === 'off' || effective.muteUntilMs !== null ? null : { silent: effective.mode === 'silent' };
+  }
+
+  async function readNotificationTargetFromLease(lease, target, canRead, includeMarkRead = false) {
     if (lease?.profileId !== target.profileId || !canRead() || (await readIdentity())?.profileId !== target.profileId) return null;
     const { store, profileId } = lease;
-    const { peerId, messageId, friendSinceMs, pairRevision } = target;
     const pairs = new FriendsPairStore({ storage: store, localProfileId: profileId });
     const policy = await store.transaction(async tx => {
-      if (!canRead()) return null;
-      const pair = await readCurrentFriend(tx, pairs, profileId, peerId);
-      if (!pair || pair.friendSinceMs !== friendSinceMs || pair.revision !== pairRevision ||
-          await tx.hasUnreadIncomingText?.({ profileId, peerId, messageId }) !== true) return null;
-      const nowMs = now();
-      const global = await readNotificationPreferences(tx, { profileId, peerId: null, nowMs });
-      const peer = await readNotificationPreferences(tx, { profileId, peerId, nowMs });
-      const effective = resolveFriendsNotificationPreferences(global, peer, nowMs);
-      return effective.mode === 'off' || effective.muteUntilMs !== null ? null : { silent: effective.mode === 'silent' };
+      const currentPolicy = await readNotificationPolicy(tx, profileId, pairs, target, canRead);
+      if (!currentPolicy || !includeMarkRead) return currentPolicy;
+      const { peerId, messageId } = target;
+      const canMarkRead = typeof tx.markIncomingNotificationRead === 'function' &&
+        await tx.hasUnreadIncomingText({ profileId, peerId, messageId, firstOnly: true }) === true;
+      return { ...currentPolicy, canMarkRead };
     });
     return policy && canRead() && (await readIdentity())?.profileId === profileId && canRead() ? policy : null;
   }
 
-  async function readNotificationTarget(target) {
-    if (!target || ![target.profileId, target.peerId, target.messageId].every(value =>
-      typeof value === 'string' && profilePattern.test(value)) || target.peerId === target.profileId ||
-      ![target.friendSinceMs, target.pairRevision].every(value => Number.isSafeInteger(value) && value > 0)) return null;
+  function validNotificationTarget(target) {
+    return target && [target.profileId, target.peerId, target.messageId].every(value =>
+      typeof value === 'string' && profilePattern.test(value)) && target.peerId !== target.profileId &&
+      [target.friendSinceMs, target.pairRevision].every(value => Number.isSafeInteger(value) && value > 0);
+  }
+
+  async function readNotificationTarget(target, includeMarkRead = false) {
+    if (!validNotificationTarget(target)) return null;
     const epoch = revision;
     try {
       const lease = current?.profileId === target.profileId ? current : await acquireAttachmentStore(epoch, target.profileId);
-      return await readNotificationTargetFromLease(lease, target, () => allowed(epoch) && current === lease);
+      return await readNotificationTargetFromLease(lease, target, () => allowed(epoch) && current === lease, includeMarkRead);
     } catch { return null; }
+  }
+
+  async function markNotificationRead(target, stillCurrent) {
+    const epoch = revision;
+    const lease = current;
+    if (!validNotificationTarget(target) || typeof stillCurrent !== 'function' || lease?.profileId !== target.profileId) return false;
+    const { profileId, peerId, messageId, friendSinceMs } = target;
+    const canRead = () => current === lease && allowed(epoch) && stillCurrent() === true;
+    const requireCurrent = () => { if (!canRead()) throw new Error('Friends notification action revoked'); };
+    try {
+      if (!canRead() || (await readIdentity())?.profileId !== profileId) return false;
+      const pairs = new FriendsPairStore({ storage: lease.store, localProfileId: profileId });
+      const marked = await lease.store.transaction(async tx => {
+        if (!await readNotificationPolicy(tx, profileId, pairs, target, canRead) || !canRead() ||
+            !await tx.markIncomingNotificationRead?.({ profileId, peerId, messageId, readReceiptFriendSinceMs: friendSinceMs })) return false;
+        await verifyBeforeCommit(profileId, epoch);
+        return true;
+      }, requireCurrent);
+      if (!marked) return false;
+      if (canRead() && acceptedConsentProvider()?.sendReadReceipts === true) lease.acceptedConsent?.wake();
+      if (onBadgeChanged) void Promise.resolve().then(() => onBadgeChanged()).catch(() => {});
+      return true;
+    } catch { return false; }
   }
 
   function readReceiptPreferences(store, profileId, request, epoch, setting) {
@@ -3802,6 +3838,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     initialize: () => read(undefined, 'initialize'),
     readBadgeSnapshot,
     readNotificationTarget,
+    markNotificationRead,
     saveAttachment,
     requestAttachmentDownload,
     previewAttachment,

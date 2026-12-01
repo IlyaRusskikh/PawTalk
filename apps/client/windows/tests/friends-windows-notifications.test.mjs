@@ -6,14 +6,16 @@ import notifications from '../electron/friends-windows-notifications.cjs';
 
 const target = { profileId: 'a'.repeat(64), peerId: 'b'.repeat(64), messageId: 'c'.repeat(64) };
 
-function fixture(platform = 'win32') {
+function fixture(platform = 'win32', enableMarkRead = false) {
   const native = [];
   const opened = [];
+  const marked = [];
   let allowed = true;
   let policy = { silent: true };
   let supported = true;
   let focus = async () => true;
   let lookup = async () => policy;
+  let mark = async (target, current) => { if (current()) marked.push(target); };
   class Notification extends EventEmitter {
     static isSupported() { return supported; }
     constructor(options) {
@@ -23,12 +25,14 @@ function fixture(platform = 'win32') {
       native.push(this);
     }
     show() { this.shown = true; }
+    get actions() { return this.options.actions ?? []; }
     close() { this.closed++; this.emit('close', { reason: 'applicationHidden' }); }
   }
   const service = notifications.createFriendsWindowsNotifications({ Notification, platform, mayShow: () => allowed,
     focusForClick: () => focus(), readTarget: input => lookup(input), openConversation: input => opened.push(input),
+    ...(enableMarkRead && { markRead: (target, current) => mark(target, current), markReadLabel: () => 'Mark as read' }),
     title: () => 'PawTalk', body: () => 'New direct message' });
-  return { service, native, opened, lock: () => { allowed = false; }, changePolicy: value => { policy = value; },
+  return { service, native, opened, marked, setMark: next => { mark = next; }, lock: () => { allowed = false; }, changePolicy: value => { policy = value; },
     setFocus: callback => { focus = callback; }, setLookup: callback => { lookup = callback; }, disable: () => { supported = false; } };
 }
 
@@ -54,6 +58,62 @@ test('native notification contains only generic text, retires previous events an
   assert.equal(second.closed, 2, 'a delayed native show is removed after the read');
   second.emit('click');
   await setImmediate();
+  assert.deepEqual(f.opened, []);
+});
+
+test('Windows read action is generic and one-use, and it never opens or focuses a conversation', async () => {
+  const f = fixture('win32', true);
+  f.setFocus(async () => { assert.fail('Marking read must not focus Paw'); });
+  assert.deepEqual(f.service.capabilities(), { available: true, markRead: true });
+  f.changePolicy({ silent: false, canMarkRead: true });
+  assert.equal(await f.service.offer(target), true);
+  const [notice] = f.native;
+  assert.deepEqual(notice.options, { title: 'PawTalk', body: 'New direct message', silent: false,
+    actions: [{ type: 'button', text: 'Mark as read' }] });
+  notice.emit('action', { actionIndex: 2, selectionIndex: -1 });
+  notice.emit('action', { actionIndex: 0, selectionIndex: 0 });
+  await setImmediate();
+  assert.deepEqual(f.marked, []);
+  notice.emit('action', { actionIndex: 0, selectionIndex: -1 });
+  notice.emit('action', { actionIndex: 0, selectionIndex: -1 });
+  await setImmediate();
+  assert.deepEqual(f.marked, [target]);
+  assert.deepEqual(f.opened, []);
+  assert.equal(notice.closed, 1);
+
+  f.changePolicy({ silent: true, canMarkRead: false });
+  assert.equal(await f.service.offer({ ...target, messageId: '4'.repeat(64) }), true);
+  assert.deepEqual(f.native[1].actions, []);
+  f.disable();
+  assert.deepEqual(f.service.capabilities(), { available: false, markRead: false });
+});
+
+test('a replaced or locked native toast cannot mark a protected message across an await', async () => {
+  const f = fixture('win32', true);
+  f.changePolicy({ silent: true, canMarkRead: true });
+  let resume;
+  let allowedAfterAwait;
+  f.setMark(async (expected, current) => {
+    assert.deepEqual(expected, target);
+    await new Promise(resolve => { resume = resolve; });
+    allowedAfterAwait = current();
+  });
+  assert.equal(await f.service.offer(target), true);
+  f.native[0].emit('action', { actionIndex: 0, selectionIndex: -1 });
+  await setImmediate();
+  const newer = { ...target, messageId: 'e'.repeat(64) };
+  assert.equal(await f.service.offer(newer), true);
+  resume();
+  await setImmediate();
+  assert.equal(allowedAfterAwait, false);
+  assert.equal(f.native[0].closed, 1);
+  assert.equal(f.native[1].closed, 0);
+  let deniedCalls = 0;
+  f.setMark(async () => { deniedCalls++; });
+  f.lock();
+  f.native[1].emit('action', { actionIndex: 0, selectionIndex: -1 });
+  await setImmediate();
+  assert.equal(deniedCalls, 0);
   assert.deepEqual(f.opened, []);
 });
 

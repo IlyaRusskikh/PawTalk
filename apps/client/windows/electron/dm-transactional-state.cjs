@@ -842,6 +842,20 @@ function openTransaction(connection, profileId) {
     return { head, readThrough };
   }
 
+  async function readUnreadTextProgress(history, address, messageId) {
+    if (!hasInboxHistory) return null;
+    const order = await readSequence(history.order + messageId);
+    const { head, readThrough } = await readInboxProgress(history);
+    if (!order || order <= readThrough || order > head) return null;
+    const indexed = await read(history.recent + sequenceSuffix(order), 32, 32);
+    const { senderProfileId: peerId, recipientProfileId: owner } = address;
+    if (indexed?.toString('hex') !== messageId || await read(history.deleted + messageId, 32, 32) !== null ||
+        await read('file.' + logicalMessageKey(address, messageId), 32, 32) !== null ||
+        await hasInteractiveHistory(interactiveHistoryKey(owner, peerId, 'incoming', messageId)) ||
+        await read(logicalMessageKey(address, messageId), maxTextBytes) === null) return null;
+    return { order, readThrough };
+  }
+
   async function writeReadThrough(history, through) {
     const record = Buffer.alloc(8);
     record.writeBigUInt64BE(BigInt(through));
@@ -1610,21 +1624,13 @@ function openTransaction(connection, profileId) {
         return { status: 'changed' };
       });
     },
-    hasUnreadIncomingText({ profileId: owner, peerId, messageId }) {
-      timelineKeys(owner, peerId);
+    hasUnreadIncomingText({ profileId: owner, peerId, messageId, firstOnly = false }) {
+      const history = unreadKeys(owner, peerId);
       identifier(messageId);
       const address = { senderProfileId: peerId, recipientProfileId: owner };
-      const history = inboxKeys(address);
       return run(async () => {
-        if (!hasInboxHistory) return false;
-        const order = await readSequence(history.order + messageId);
-        const { head, readThrough } = await readInboxProgress(history);
-        if (!order || order <= readThrough || order > head) return false;
-        const indexed = await read(history.recent + sequenceSuffix(order), 32, 32);
-        if (indexed?.toString('hex') !== messageId || await read(history.deleted + messageId, 32, 32) !== null ||
-            await read('file.' + logicalMessageKey(address, messageId), 32, 32) !== null ||
-            await hasInteractiveHistory(interactiveHistoryKey(owner, peerId, 'incoming', messageId))) return false;
-        return await read(logicalMessageKey(address, messageId), maxTextBytes) !== null;
+        const progress = await readUnreadTextProgress(history, address, messageId);
+        return progress !== null && (!firstOnly || progress.order === progress.readThrough + 1);
       });
     },
     readConversationTimeline({ profileId: owner, peerId, cursor = null, limit = 25, nowMs, includeReceivedAt = false,
@@ -2470,6 +2476,18 @@ function openTransaction(connection, profileId) {
           await authorizeReadReceiptWindow(history, owner, peerId, readReceiptFriendSinceMs, readThrough, through);
         }
         await writeReadThrough(history, through);
+      });
+    },
+    markIncomingNotificationRead({ profileId: owner, peerId, messageId, readReceiptFriendSinceMs }) {
+      const history = unreadKeys(owner, peerId);
+      identifier(messageId);
+      if (!validHistoryTime(readReceiptFriendSinceMs)) throw new Error('Invalid DM notification read time');
+      return run(async () => {
+        const progress = await readUnreadTextProgress(history, { senderProfileId: peerId, recipientProfileId: owner }, messageId);
+        if (!progress || progress.order !== progress.readThrough + 1) return false;
+        await authorizeReadReceiptWindow(history, owner, peerId, readReceiptFriendSinceMs, progress.readThrough, progress.order);
+        await writeReadThrough(history, progress.order);
+        return true;
       });
     },
     readIncomingTextReadEvidence({ address: input, messageId, friendSinceMs, nowMs, privacyEpoch }) {

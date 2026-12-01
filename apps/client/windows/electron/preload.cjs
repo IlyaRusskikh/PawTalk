@@ -79,6 +79,7 @@ contextBridge.exposeInMainWorld('desktop', {
     ipcRenderer.invoke('friends-history-bookmark-set', { peerId, messageId, bookmarked }),
   listFriendsMessageBookmarks: (peerId, cursor = null) => ipcRenderer.invoke('friends-history-bookmark-list', { peerId, cursor }),
   getFriendsNotificationPreferences: (peerId) => ipcRenderer.invoke('friends-notification-preferences-get', { peerId }),
+  getFriendsWindowsNotificationCapabilities: () => ipcRenderer.invoke('friends-windows-notification-capabilities'),
   getFriendsReadReceiptPreferences: (peerId) => ipcRenderer.invoke('friends-read-receipt-preferences-get', { peerId }),
   setFriendsReadReceiptPreferences: (peerId, mode) => ipcRenderer.invoke('friends-read-receipt-preferences-set', { peerId, mode }),
   setFriendsNotificationPreferences: (peerId, mode, preview, mute) =>

@@ -238,7 +238,9 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
   }
   const toasts = createFriendsWindowsNotifications({ Notification, platform: process.platform, mayShow: mayRead,
     title: () => 'PawTalk', body: () => t('Новое личное сообщение'),
-    readTarget: target => history.readNotificationTarget(target),
+    markReadLabel: () => t('Пометить как прочитанное'),
+    readTarget: target => history.readNotificationTarget(target, toasts.capabilities().markRead),
+    markRead: (target, current) => history.markNotificationRead(target, current),
     async focusForClick() {
       if (!isBound() || access.status() !== 'available') return false;
       const target = win;
@@ -260,6 +262,7 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
       if (mayRead()) contents.send('friends-notification-open', { peerId, messageId });
     },
   });
+  ipcMain.handle('friends-windows-notification-capabilities', event => { authorized(event); return toasts.capabilities(); });
   const badges = createFriendsBadgeMonitor({
     mayRead,
     readSnapshot: canRead => history.readBadgeSnapshot(canRead),

@@ -803,10 +803,14 @@ async function runNativeTextFanout({ api, fixture, sender, recipients, route: in
         friendSinceMs, pairRevision: notificationPairRevision };
       assert.deepEqual(notificationOffers, [{ target, policy: { silent: true } }]);
       assert.deepEqual(await firstHistory.readNotificationTarget(target), { silent: true });
+      assert.deepEqual(await firstHistory.readNotificationTarget(target, true), { silent: true, canMarkRead: true });
       assert.equal(await firstHistory.readNotificationTarget({ ...target, profileId: sender.local.profileId }), null);
       assert.equal(await firstHistory.readNotificationTarget({ ...target, pairRevision: notificationPairRevision + 1 }), null);
-      const page = await firstHistory.conversation({ peerId: sender.local.profileId });
-      assert.deepEqual(await firstHistory.markConversationRead(page.readToken), { status: 'marked' });
+      assert.equal(await firstHistory.markNotificationRead({ ...target, pairRevision: notificationPairRevision + 1 }, requireCurrent), false);
+      assert.equal(await firstHistory.markNotificationRead(target, () => false), false);
+      assert.deepEqual(await firstHistory.readNotificationTarget(target, true), { silent: true, canMarkRead: true });
+      assert.equal(await firstHistory.markNotificationRead(target, requireCurrent), true);
+      assert.equal(await firstHistory.markNotificationRead(target, requireCurrent), false);
       assert.equal(await firstHistory.readNotificationTarget(target), null);
     }
 
