@@ -1,4 +1,5 @@
 import {Fragment, useEffect, useRef, useState} from 'react';
+import {RelayWarningSettings, relayWarningValues, type RelayWarningValues} from './RelayWarningSettings';
 
 type Checkpoint = {id: string; generation: string};
 type ConfirmedCheckpoint = Checkpoint & {recordedAtMs: number};
@@ -25,6 +26,7 @@ type RuntimeState = {
   appliedMode: RelayMode | null;
   health: keyof typeof healthLabels | 'unknown';
   pressure: keyof typeof pressureLabels | 'unknown';
+  reason?: string;
 };
 type DiskObservation = {observedAtMs: number; expiresAtMs: number; freeBytes: number; minimum: number; recovery: number};
 type RuntimeObservation = {
@@ -42,6 +44,7 @@ type RelayOverview = {
   hostState: 'not-installed' | 'not-configured' | 'unavailable' | 'quarantined' | 'transition' | 'checkpoint';
   recovery: {available: boolean; current: Checkpoint | null; lastConfirmed: ConfirmedCheckpoint | null};
   runtimeObservation?: RuntimeObservation;
+  warningSettings?: RelayWarningValues | null;
 };
 
 type Props = {
@@ -61,6 +64,10 @@ const hostStatusKeys = {
   checkpoint: 'relayCheckpointRecorded',
 };
 
+function nearWarningThreshold(value: number, limit: number | undefined, percent: number) {
+  return percent > 0 && limit !== undefined && value < limit && BigInt(value) * 100n >= BigInt(limit) * BigInt(percent);
+}
+
 export function RelayOverviewPage({communityStatus, blocked, language, t, openDiagnostics}: Props) {
   const [snapshot, setSnapshot] = useState<RelayOverview | null>(null);
   const [lastConfirmed, setLastConfirmed] = useState<ConfirmedCheckpoint | null>(null);
@@ -68,12 +75,15 @@ export function RelayOverviewPage({communityStatus, blocked, language, t, openDi
   const [request, setRequest] = useState<'idle' | 'reading' | 'ready' | 'failed'>('idle');
   const [expiresAt, setExpiresAt] = useState<number | null>(null);
   const [diskExpiresAt, setDiskExpiresAt] = useState<number | null>(null);
+  const [warningSettingsRead, setWarningSettingsRead] = useState(0);
+  const [warningSaved, setWarningSaved] = useState(false);
   const requestId = useRef(0);
 
   async function refresh() {
     const id = ++requestId.current;
     setAttemptedAt(new Date());
     setRequest('reading');
+    setWarningSaved(false);
     try {
       const result: RelayOverview = await window.manager.perform('relay-overview');
       if (!Object.hasOwn(hostStatusKeys, result?.hostState) || typeof result?.recovery?.available !== 'boolean') {
@@ -81,6 +91,7 @@ export function RelayOverviewPage({communityStatus, blocked, language, t, openDi
       }
       if (id !== requestId.current) return;
       setSnapshot(result);
+      setWarningSettingsRead(id);
       if (result.hostState !== 'unavailable' && result.recovery.available) {
         setLastConfirmed(result.recovery.lastConfirmed);
       }
@@ -140,6 +151,25 @@ export function RelayOverviewPage({communityStatus, blocked, language, t, openDi
   const applied = desired ? runtimeLabel(modeLabels, runtime?.appliedMode) : undefined;
   const health = desired ? runtimeLabel(healthLabels, runtime?.health) : undefined;
   const pressure = desired ? runtimeLabel(pressureLabels, runtime?.pressure) : undefined;
+  const offeredWarningSettings = snapshot !== null && Object.hasOwn(snapshot, 'warningSettings');
+  const warningSettings = relayWarningValues(snapshot?.warningSettings);
+  const warningKeys: string[] = [];
+  if (runtime?.health === 'degraded' && runtime.reason === 'broker') warningKeys.push('relayWarningBroker');
+  if (runtime?.pressure === 'constrained') warningKeys.push('relayWarningPressure');
+  if (fresh && warningSettings) {
+    if (metrics.some(({name, value, limit}) => (name === 'profiles' || name === 'externalProfiles') &&
+        nearWarningThreshold(value, limit, warningSettings.profilePercent))) {
+      warningKeys.push('relayWarningProfiles');
+    }
+    if (metrics.some(({name, value, limit}) => ['connections', 'queueBytes', 'attachmentBytes'].includes(name) &&
+        nearWarningThreshold(value, limit, warningSettings.loadPercent))) {
+      warningKeys.push('relayWarningLoad');
+    }
+    if (currentDisk && currentDisk.minimum < currentDisk.freeBytes &&
+        currentDisk.freeBytes <= warningSettings.diskFreeMiB * 2 ** 20) {
+      warningKeys.push('relayWarningDisk');
+    }
+  }
   const hostStatus = request === 'idle' ? 'relayWaiting' : request === 'reading' ? 'relayReading' :
     record ? hostStatusKeys[record.hostState] : 'relayRecordUnavailable';
   const current = record?.recovery.available ? record.recovery.current : null;
@@ -161,6 +191,9 @@ export function RelayOverviewPage({communityStatus, blocked, language, t, openDi
           {pressure && <><dt>{t('relayRuntimePressure')}</dt><dd>{t(pressure)}</dd></>}
           <dt>{t('relayDelivery')}</dt><dd>{t('relayDeliveryUnconfirmed')}</dd>
         </dl>
+        {warningKeys.length > 0 && <p className="relay-warning-summary" role="status">
+          <strong>{t('relayWarningSummary')}</strong> {warningKeys.map(t).join(' · ')}
+        </p>}
         <p>{t('relayControlsUnavailable')}</p>
         {record?.hostState === 'checkpoint' && (fresh && (metrics.length || currentDisk) ? <>
           <h3>{t('relayRuntimeCounters')}</h3>
@@ -215,6 +248,16 @@ export function RelayOverviewPage({communityStatus, blocked, language, t, openDi
           {!metrics.some(metric => metric.name === 'connections') && <p>{t('relayConnectionsUnavailable')}</p>}
           {!currentDisk && <p>{t('relayDiskUnavailable')}</p>}
         </details>
+        {offeredWarningSettings && <details className="relay-capacity-reference relay-warning-preferences">
+          <summary>{t('relayWarningSettings')}</summary>
+          <p>{t('relayWarningSettingsScope')}</p>
+          {warningSettings && request !== 'failed' ? <RelayWarningSettings key={warningSettingsRead}
+            values={warningSettings} blocked={blocked || request !== 'ready'} t={t} onSaved={values => {
+              setSnapshot(currentSnapshot => currentSnapshot && {...currentSnapshot, warningSettings: values});
+              setWarningSaved(true);
+            }} /> : <p>{t('relayWarningSettingsUnavailable')}</p>}
+          {warningSaved && <p role="status">{t('relayWarningSettingsSaved')}</p>}
+        </details>}
       </section>
       <section className="card" aria-labelledby="relay-host-heading">
         <h2 id="relay-host-heading">{t('relayHostRecord')}</h2>

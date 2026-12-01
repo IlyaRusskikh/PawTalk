@@ -21,6 +21,12 @@ contextBridge.exposeInMainWorld('manager',{
    if(failure){const code=failure;failure='';throw Error(code);}
    if(action==='snapshot'){if(startupBusy-->0)throw Error('busy');return snapshot();}
    if(action==='relay-overview')return relayOverview??{hostState:setupRequired?'not-installed':'not-configured',recovery:{available:true,current:null,lastConfirmed:null}};
+   if(action==='relay-warning-settings'){
+    const current=relayOverview?.warningSettings;
+    if(!current||!Object.keys(current).every(key=>current[key]===payload.expected?.[key]))throw Error('conflict');
+    relayOverview={...relayOverview,warningSettings:payload.values};
+    return {warningSettings:payload.values};
+   }
    if(action==='setup-server'){setupRequired=false;view.state='running';values={...values,...payload.values};return snapshot();}
    if(action==='apply'){values={...values,...payload.values};return snapshot();}
    if(action==='start'||action==='stop'){view.state=action==='start'?'running':'stopped';return true;}

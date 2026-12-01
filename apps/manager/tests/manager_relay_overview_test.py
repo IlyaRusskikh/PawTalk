@@ -1,5 +1,6 @@
 import hashlib
 from contextlib import ExitStack
+import io
 import json
 import os
 import sys
@@ -131,7 +132,8 @@ class RelayOverviewTest(unittest.TestCase):
             expected = empty | {'lastConfirmed': {'id': outcome['operationId'], 'generation': outcome['generation'],
                                                    'recordedAtMs': outcome['recordedAtMs']}}
             self.assertEqual(cli.desktop_execute(controller, 'relay-overview', {}),
-                             {'hostState': 'quarantined', 'recovery': expected})
+                             {'hostState': 'quarantined', 'recovery': expected,
+                              'warningSettings': {'profilePercent': 0, 'loadPercent': 0, 'diskFreeMiB': 0}})
             def check_terminal(lang, execute, warning_preferences):
                 self.assertEqual(lang, 'en')
                 self.assertEqual(cli.tui_relay_supervisor_snapshot(execute), ('quarantined', 'unsupported', False, False))
@@ -157,6 +159,40 @@ class RelayOverviewTest(unittest.TestCase):
                              {'hostState': 'quarantined', 'recovery': empty | {'available': False}})
             self.write('installed.json', windows_installed | {'localPackage': checksum})
             self.assertEqual(read_windows_relay_overview(self.directory), unavailable)
+
+    def test_desktop_relay_warning_preferences_share_tui_state_and_refuse_changed_values(self):
+        controller = SimpleNamespace(directory=self.directory, state_file=self.directory / 'installed.json')
+        initial = {'profilePercent': 0, 'loadPercent': 0, 'diskFreeMiB': 0}
+        desktop = {'profilePercent': 80, 'loadPercent': 90, 'diskFreeMiB': 512}
+        terminal = desktop | {'diskFreeMiB': 256}
+        request = json.dumps({'values': desktop, 'expected': initial}).encode()
+
+        def action(name, raw, *, authorized=True):
+            output = io.StringIO()
+            with (patch.object(cli, 'WINDOWS', True), patch.object(cli, 'admin', return_value=authorized),
+                  patch.object(cli, 'protect') as protect, patch.object(cli, 'Controller', return_value=controller),
+                  patch.object(cli.sys, 'stdin', SimpleNamespace(buffer=io.BytesIO(raw))), patch.object(cli.sys, 'stdout', output)):
+                code = cli.desktop_main(self.directory.parent, name)
+                if not authorized:
+                    protect.assert_not_called()
+                return code, json.loads(output.getvalue())
+
+        self.assertEqual(action('relay-warning-settings', request, authorized=False), (1, {'error': 'permission'}))
+        self.assertFalse((self.directory / 'relay-warning-settings.json').exists())
+        self.assertEqual(action('relay-warning-settings', request), (0, {'value': {'warningSettings': desktop}}))
+        self.assertEqual(cli._relay_warning_preferences(self.directory), desktop)
+        cli._relay_warning_preferences(self.directory, terminal, desktop)
+        self.assertEqual(action('relay-warning-settings', request), (1, {'error': 'conflict'}))
+        for invalid in (
+                b'{"values":{},"values":{},"expected":{}}',
+                json.dumps({'values': desktop | {'profilePercent': True}, 'expected': terminal}).encode(),
+                json.dumps({'values': desktop, 'expected': terminal, 'path': 'foreign'}).encode()):
+            self.assertEqual(action('relay-warning-settings', invalid), (1, {'error': 'failed'}))
+            self.assertEqual(cli._relay_warning_preferences(self.directory), terminal)
+        self.assertEqual(action('relay-overview', b'{}')[1]['value']['warningSettings'], terminal)
+        (self.directory / 'relay-warning-settings.json').write_text('{}', encoding='utf-8')
+        self.assertIsNone(action('relay-overview', b'{}')[1]['value']['warningSettings'])
+        self.assertEqual(action('relay-warning-settings', request), (1, {'error': 'failed'}))
 
     def test_windows_runtime_observation_checks_installed_scope_and_redacts_attestation(self):
         checksum = 'b' * 64

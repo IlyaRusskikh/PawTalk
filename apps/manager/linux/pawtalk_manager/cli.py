@@ -882,7 +882,7 @@ def _relay_warning_preferences(directory, values=None, expected=None):
     _relay_warning_values(values)
     with lock(directory / 'relay-warning-settings.lock', timeout=0):
         if read() != expected:
-            raise ValueError('Relay warning thresholds changed')
+            raise ValueError('Relay warning thresholds changed elsewhere')
         save(path, values)
     return values
 
@@ -2180,7 +2180,7 @@ def arguments(argv):
     settings = sub.add_parser('settings')
     settings.add_argument('--apply',action='store_true')
     desktop = sub.add_parser('desktop')
-    desktop.add_argument('action',choices=['snapshot','relay-overview','apply','initial-admin','backup-create','backup-restore','backup-delete','diagnostics','logs','check-updates','check-server-updates','install-manager-update','install-server-update','inspect-server-package','install-server-package','setup-server'])
+    desktop.add_argument('action',choices=['snapshot','relay-overview','relay-warning-settings','apply','initial-admin','backup-create','backup-restore','backup-delete','diagnostics','logs','check-updates','check-server-updates','install-manager-update','install-server-update','inspect-server-package','install-server-package','setup-server'])
     sub.add_parser('manager-install')
     config = sub.add_parser('configure')
     config.add_argument('values',nargs='+',help='PAWTALK_FIELD=value')
@@ -2380,7 +2380,18 @@ def desktop_execute(controller,action,request):
     if action == 'relay-overview':
         if request:
             raise ValueError('Invalid Relay overview request')
-        return _windows_relay_runtime_overview(controller)
+        overview = _windows_relay_runtime_overview(controller)
+        try:
+            warnings = _relay_warning_preferences(controller.directory)
+        except (OSError, ValueError):
+            warnings = None
+        return {**overview, 'warningSettings': warnings}
+    if action == 'relay-warning-settings':
+        if request.keys() != {'values', 'expected'}:
+            raise ValueError('Invalid Relay warning settings request')
+        expected = _relay_warning_values(request['expected'])
+        values = _relay_warning_values(request['values'])
+        return {'warningSettings': _relay_warning_preferences(controller.directory, values, expected)}
     if action == 'snapshot':
         publish_desktop_status(controller)
         if WINDOWS and (not controller.state_file.exists() or (controller.directory/'setup.json').exists()):
@@ -2459,10 +2470,14 @@ def desktop_main(root,action):
     try:
         raw=sys.stdin.buffer.read(65537)
         if len(raw)>65536: raise ValueError('Request too large')
-        request=json.loads(raw or b'{}')
+        request=release.loads(raw or b'{}') if action == 'relay-warning-settings' else json.loads(raw or b'{}')
         if not isinstance(request,dict): raise ValueError('Invalid request')
         protect(root)
         controller=Controller(root)
+        if action == 'relay-warning-settings':
+            # Presentation-only preferences have their own compare-and-set lock.
+            value=desktop_execute(controller,action,request)
+            print(json.dumps(dict(value=value),ensure_ascii=False)); return 0
         if (not controller.state_file.exists() or (controller.directory/'setup.json').exists()) and action not in ('snapshot','relay-overview','apply','setup-server','inspect-server-package','logs','diagnostics'): raise ValueError('No installed room')
         if action in ('snapshot','relay-overview','logs','diagnostics'):
             # Atomic documents and read-only diagnostics do not need to wait for
