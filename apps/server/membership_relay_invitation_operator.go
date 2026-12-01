@@ -196,8 +196,12 @@ func (request relayOperatorInvitationRequest) frame(create bool) ([]byte, error)
 
 func (gate *relayAuthorityGate) makeInvitation(ctx context.Context, tx *sql.Tx, record relayInvitationRecord) error {
 	now := gate.clock().UnixMilli()
+	lifetime, err := gate.grantLifetimePolicy(ctx, tx)
+	if err != nil {
+		return err
+	}
 	if now >= record.ExpiresMS || record.ExpiresMS-now > gate.invitePolicy.maxLifetime.Milliseconds() ||
-		record.GrantExpiresMS-now > gate.operatorAccess.Grants.MaxLifetime.Milliseconds() {
+		record.GrantExpiresMS-now > lifetime.EffectiveMaxMS {
 		return errRelayInvitationDenied
 	}
 	ban, err := relaypolicy.ReadProfileBan(ctx, tx, record.ProfileID)

@@ -49,7 +49,8 @@ func relayOperatorHTTPPath(value string) bool {
 	switch value {
 	case relayOperatorAccessPath, relayOperatorListPath, relayOperatorExpiryPath, relayOperatorIssuePath,
 		relayOperatorRevokePath, relayOperatorBanPath, relayOperatorStatusPath, relayOperatorHealthPath, relayOperatorAuditPath,
-		relayInvitationListPath, relayInvitationMakePath, relayInvitationDropPath, relayModerationOfferPath, relayOperatorDetailsPath:
+		relayInvitationListPath, relayInvitationMakePath, relayInvitationDropPath, relayModerationOfferPath, relayOperatorDetailsPath,
+		relayOperatorLifetimePath, relayOperatorLifetimeSetPath:
 		return true
 	default:
 		return false
@@ -75,7 +76,7 @@ func (handler *protectedRelayOperatorHTTP) ServeHTTP(w http.ResponseWriter, r *h
 	}
 	method := http.MethodGet
 	switch r.URL.Path {
-	case relayOperatorAccessPath, relayOperatorHealthPath, relayOperatorAuditPath:
+	case relayOperatorAccessPath, relayOperatorHealthPath, relayOperatorAuditPath, relayOperatorLifetimePath:
 	default:
 		method = http.MethodPost
 	}
@@ -133,6 +134,8 @@ func (handler *protectedRelayOperatorHTTP) ServeHTTP(w http.ResponseWriter, r *h
 		required = relayOperatorMutationScopes
 	case relayInvitationListPath, relayInvitationMakePath, relayInvitationDropPath:
 		required = relayInvitationScopes
+	case relayOperatorLifetimePath, relayOperatorLifetimeSetPath:
+		required = relayOperatorLifetimeScopes
 	}
 	if err := handler.gate.authorityTransaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		_, _, err := handler.gate.RequireRelayOperator(ctx, tx, memberBearer(r), required)
@@ -316,6 +319,10 @@ func (handler *protectedRelayOperatorHTTP) serve(w http.ResponseWriter, r *http.
 		result, err = handler.profileStatus(r)
 	case relayOperatorDetailsPath:
 		result, err = handler.profileDetails(r)
+	case relayOperatorLifetimePath:
+		result, err = handler.lifetimePolicy(r)
+	case relayOperatorLifetimeSetPath:
+		result, err = handler.setLifetimePolicy(r)
 	case relayModerationOfferPath:
 		result, err = handler.resolveModerationOffer(r)
 	case relayInvitationListPath:
@@ -330,6 +337,7 @@ func (handler *protectedRelayOperatorHTTP) serve(w http.ResponseWriter, r *http.
 		if r.URL.Path == relayOperatorAccessPath {
 			w.Header().Set("PawTalk-Relay-Operator-Actions", "issue,revoke,ban")
 			w.Header().Set("PawTalk-Relay-Operator-Profile-Details", "v1")
+			w.Header().Set("PawTalk-Relay-Operator-Policy", "grant-lifetime-v1")
 			if handler.gate.invitePolicy != nil {
 				w.Header().Set("PawTalk-Relay-Operator-Invitations", "v1")
 			}

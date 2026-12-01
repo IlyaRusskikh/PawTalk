@@ -25,6 +25,7 @@ const (
 )
 
 var relayOptionalMailboxTables = []string{
+	relayOperatorLifetimeTable,
 	relayInactivityCoverageTable,
 	relayInactiveRevocationTable,
 	relayIntakeModeTable,
@@ -60,6 +61,7 @@ var relayOptionalMailboxTables = []string{
 }
 
 var relayResetTables = []string{
+	relayOperatorLifetimeTable,
 	relayInactivityCoverageTable,
 	relayInactiveRevocationTable,
 	relayIntakeModeTable,
@@ -108,6 +110,7 @@ var relayResetTables = []string{
 }
 
 var relayScopedResetTables = []string{
+	relayOperatorLifetimeTable,
 	relayInactivityCoverageTable,
 	relayInactiveRevocationTable,
 	relayIntakeModeTable,

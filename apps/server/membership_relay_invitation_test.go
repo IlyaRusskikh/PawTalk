@@ -213,6 +213,15 @@ func TestQualifiedRelayInvitationTLSAndGeneration(t *testing.T) {
 	gate.pausedIngress = nil
 	gate.runtime.store.relayEffectFence().Unlock()
 	requireOperator(relayInvitationMakePath, signed(true, "7", "c", other.profileID, third), http.StatusOK, &head)
+	// An existing invitation keeps its confirmed terms after a cap change.
+	// A new invitation with the same lifetime is refused at creation.
+	head, err = gate.change(ctx, strings.Repeat("d", 64), func(ctx context.Context, tx *sql.Tx) error {
+		return gate.writeGrantLifetimePolicy(ctx, tx, (10 * time.Minute).Milliseconds())
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireOperator(relayInvitationMakePath, signed(true, "e", "d", target.profileID, [32]byte{54}), http.StatusForbidden, nil)
 	first := redeem(pinned, "a", token, target, targetKey.device, binding, http.StatusOK)
 	secondPeer := openPinned(ctx)
 	secondPeer.endpoint = strings.TrimSuffix(secondPeer.endpoint, relayMailboxHTTPPath) + relayInvitationUsePath
@@ -274,5 +283,8 @@ func TestQualifiedRelayInvitationTLSAndGeneration(t *testing.T) {
 	var retained int
 	if err := reset.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM main.relay_admission_invitations`).Scan(&retained); err != nil || retained != 0 {
 		t.Fatalf("reset kept invitation authority: %d %v", retained, err)
+	}
+	if err := reset.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM main.relay_grant_lifetime_policy`).Scan(&retained); err != nil || retained != 0 {
+		t.Fatalf("reset kept the prior generation room policy: %d %v", retained, err)
 	}
 }

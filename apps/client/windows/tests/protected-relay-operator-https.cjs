@@ -30,6 +30,7 @@ async function run() {
     await assert.rejects(call('list'), { code: 'RELAY_OPERATOR_DENIED' });
   } else if (data.mode === 'observe-view') {
     assert.deepEqual(await call('access'), { canList: false, canViewHealth: true });
+    await assert.rejects(call('grantPolicy.read'), { code: 'RELAY_OPERATOR_DENIED' });
     const health = await call('health');
     assert.deepEqual(health.metrics.profiles, { value: 1, limit: 4 });
     assert.deepEqual(health.metrics.externalProfiles, { value: 1, limit: 4 });
@@ -52,12 +53,27 @@ async function run() {
     assert.ok(!JSON.stringify(audit).includes(data.grantId));
     await assert.rejects(call('list'), { code: 'RELAY_OPERATOR_DENIED' });
   } else if (data.mode === 'profile-unmeasured') {
+    await assert.rejects(call('grantPolicy.read'), { code: 'RELAY_OPERATOR_DENIED' });
     const page = await call('list');
     assert.equal(page.canReadProfileDetails, true);
     const actual = await call('profileDetails', { pageId: page.pageId, profileId: data.profileId });
     assert.deepEqual(Object.keys(actual).sort(), ['connections', 'observedAtMs', 'profileId']);
     assert.equal(actual.connections, 0);
     assert.equal(actual.profileId, data.profileId);
+  } else if (data.mode === 'grant-policy') {
+    assert.deepEqual(await call('access'), { canList: false, canManageGrantPolicy: true, canViewHealth: true });
+    await assert.rejects(call('list'), { code: 'RELAY_OPERATOR_DENIED' });
+    const policy = await call('grantPolicy.read');
+    assert.deepEqual(Object.keys(policy).sort(), ['configuredMaxGrantLifetimeMs', 'effectiveMaxGrantLifetimeMs', 'hostMaxGrantLifetimeMs', 'viewId']);
+    assert.equal(policy.configuredMaxGrantLifetimeMs, 0);
+    assert.equal(policy.effectiveMaxGrantLifetimeMs, policy.hostMaxGrantLifetimeMs);
+    const preview = await call('grantPolicy.preview', { viewId: policy.viewId, maxGrantLifetimeMs: data.maxGrantLifetimeMs });
+    assert.deepEqual(Object.keys(preview).sort(), ['configuredMaxGrantLifetimeMs', 'maxGrantLifetimeMs', 'previewId']);
+    await call('grantPolicy.commit', { previewId: preview.previewId });
+    await assert.rejects(call('grantPolicy.commit', { previewId: preview.previewId }), { code: 'RELAY_PREVIEW_EXPIRED' });
+    const current = await call('grantPolicy.read');
+    assert.equal(current.configuredMaxGrantLifetimeMs, data.maxGrantLifetimeMs);
+    assert.equal(current.effectiveMaxGrantLifetimeMs, data.maxGrantLifetimeMs);
   } else {
     assert.deepEqual(await call('access'), { canList: true, canViewHealth: true });
     const page = await call('list');

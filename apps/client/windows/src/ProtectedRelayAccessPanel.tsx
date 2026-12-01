@@ -4,8 +4,9 @@ import { membership } from './membership';
 import { Button } from './ui/Button';
 import { ProtectedRelayObservations } from './ProtectedRelayObservations';
 import { ProtectedRelayInvitations } from './ProtectedRelayInvitations';
+import { ProtectedRelayGrantPolicy } from './ProtectedRelayGrantPolicy';
 
-type RelayView = { canList: boolean; canViewHealth?: boolean; canViewAudit?: boolean; canManageInvites?: boolean };
+type RelayView = { canList: boolean; canViewHealth?: boolean; canViewAudit?: boolean; canManageInvites?: boolean; canManageGrantPolicy?: boolean };
 type Grant = { profileId: string; grantId: string; source: 1 | 2 | 3; issuedAtMs: number; expiresAtMs: number };
 type GrantPage = { pageId: string; entries: Grant[]; hasMore: boolean; canEdit: boolean; canReadProfileStatus?: boolean; canReadProfileDetails?: boolean; canMutate?: boolean };
 type Mutation = 'expiry' | 'issue' | 'revoke' | 'ban' | 'lift';
@@ -52,7 +53,7 @@ export function useProtectedRelayAccess(serverId: string, profileId: string | un
   return enabled && result?.serverId === serverId && result.profileId === profileId && result.revision === revision ? result.view : undefined;
 }
 
-const sections = { grants: 'Допуски Relay', health: 'Состояние Relay', audit: 'Аудит Relay', invites: 'Приглашения Relay' };
+const sections = { grants: 'Допуски Relay', health: 'Состояние Relay', audit: 'Аудит Relay', invites: 'Приглашения Relay', policy: 'Политика Relay' };
 type RelaySection = keyof typeof sections;
 
 export function ProtectedRelayAccessPanel({ serverId, access }: { serverId: string; access: RelayView }) {
@@ -62,6 +63,7 @@ export function ProtectedRelayAccessPanel({ serverId, access }: { serverId: stri
   if (access.canViewHealth) available.push('health');
   if (access.canViewAudit) available.push('audit');
   if (access.canManageInvites) available.push('invites');
+  if (access.canManageGrantPolicy) available.push('policy');
   if (!available.length) return <p>{t('У вас есть доступ к разделу Relay. Для просмотра списка допусков требуется отдельное разрешение.')}</p>;
   const active = selection && available.includes(selection) ? selection : available[0];
   return <div className="form-fields">
@@ -70,6 +72,7 @@ export function ProtectedRelayAccessPanel({ serverId, access }: { serverId: stri
     </div>}
     {active === 'grants' && <RelayGrants serverId={serverId}/>}
     {active === 'invites' && <ProtectedRelayInvitations serverId={serverId}/>}
+    {active === 'policy' && <ProtectedRelayGrantPolicy key={serverId} serverId={serverId}/>}
     {(active === 'health' || active === 'audit') && <ProtectedRelayObservations key={active} serverId={serverId} kind={active}/>}
   </div>;
 }

@@ -3,6 +3,7 @@ const { signatureFrame } = require('../../../../shared/membership.cjs');
 const relayOperatorView = 1;
 const relayOperatorUsersView = 2;
 const relayOperatorUsersManage = 4;
+const relayOperatorPolicyScopes = relayOperatorView | 16;
 const relayOperatorAuditView = 32;
 const relayOperatorMaxScopes = 63;
 const relayOperatorIntentMs = 45_000;
@@ -57,7 +58,7 @@ function operatorMutationBody(access, operationId, profileId, validUntilMs) {
     serverId: access.serverId, cutoverDigest: access.cutoverDigest, relayId: access.relayId, generationId: access.generationId,
     originalProfileId: access.originalProfileId, effectiveProfileId: access.effectiveProfileId, deviceId: access.deviceId,
     headRevision: access.head.revision, headOperation: access.head.operation, headDigest: access.head.digest,
-    operationId, profileId, validUntilMs,
+    operationId, ...(profileId !== undefined && { profileId }), validUntilMs,
   };
 }
 
@@ -81,6 +82,23 @@ function readRelayOperatorProfileStatus(value, profileId) {
       !hex(profileId, 64) || value.profileId !== profileId || !Number.isSafeInteger(value.banRevision) || value.banRevision < 0 ||
       typeof value.banned !== 'boolean' || value.banned && value.banRevision === 0) return null;
   return value;
+}
+
+function readRelayOperatorGrantPolicy(value) {
+  if (!exact(value, ['head', 'hostMaxGrantLifetimeMs', 'configuredMaxGrantLifetimeMs', 'effectiveMaxGrantLifetimeMs']) ||
+      !validHead(value.head) || !time(value.hostMaxGrantLifetimeMs) || !Number.isSafeInteger(value.configuredMaxGrantLifetimeMs) ||
+      value.configuredMaxGrantLifetimeMs < 0 || !time(value.effectiveMaxGrantLifetimeMs) || value.effectiveMaxGrantLifetimeMs !==
+        Math.min(value.configuredMaxGrantLifetimeMs || value.hostMaxGrantLifetimeMs, value.hostMaxGrantLifetimeMs)) return null;
+  return value;
+}
+
+function prepareRelayOperatorGrantPolicy(access, { maxGrantLifetimeMs, validUntilMs }, operationId) {
+  if (!Number.isSafeInteger(maxGrantLifetimeMs) || maxGrantLifetimeMs < 0 || !time(validUntilMs) || !hex(operationId, 64)) return null;
+  const body = { ...operatorMutationBody(access, operationId, undefined, validUntilMs), maxGrantLifetimeMs };
+  const frame = signatureFrame('pawtalk-protected-relay-grant-lifetime-policy-v1', body.serverId, body.cutoverDigest,
+    body.relayId, body.generationId, body.originalProfileId, body.effectiveProfileId, body.deviceId, body.headOperation,
+    body.headDigest, String(body.headRevision), body.operationId, String(maxGrantLifetimeMs), String(validUntilMs));
+  return { body, frame };
 }
 
 function prepareRelayOperatorAction(access, review, operationId) {
@@ -169,6 +187,6 @@ function readRelayOperatorAudit(value) {
   return { head: value.head, observation: { observedAtMs, coverageStartedAtMs, earlierWindowsUnavailable, windows } };
 }
 
-module.exports = { relayOperatorView, relayOperatorUsersView, relayOperatorUsersManage, relayOperatorAuditView, relayOperatorIntentMs, hasScope,
+module.exports = { relayOperatorView, relayOperatorUsersView, relayOperatorUsersManage, relayOperatorPolicyScopes, relayOperatorAuditView, relayOperatorIntentMs, hasScope,
   sameHead, sameRelayOperator, validCursor, validHead, readRelayOperatorAccess, readRelayOperatorPage, readRelayOperatorProfileStatus, prepareRelayOperatorAction,
-  readRelayOperatorHealth, readRelayOperatorAudit, readRelayOperatorProfileDetails };
+  readRelayOperatorHealth, readRelayOperatorAudit, readRelayOperatorProfileDetails, readRelayOperatorGrantPolicy, prepareRelayOperatorGrantPolicy };

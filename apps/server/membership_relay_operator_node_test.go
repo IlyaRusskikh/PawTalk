@@ -48,12 +48,16 @@ func TestProtectedRelayOperatorMembershipClientHTTPS(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	mailbox := newRelayMailboxHTTPHandler(relayDeviceMailbox{gate: gate, admissionCapacity: &admission.Capacity}, 2).(*relayMailboxHTTPHandler)
-	server, certificate := newRelayAttachmentHTTPTestServer(t, protectedStandaloneHTTPHandler(runtime, config{}, nil, mailbox))
-	fingerprint := sha256.Sum256(certificate.Certificate[0])
-	cert := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certificate.Certificate[0]})
+	newEndpoint := func() (string, string, string) {
+		mailbox := newRelayMailboxHTTPHandler(relayDeviceMailbox{gate: gate, admissionCapacity: &admission.Capacity}, 2).(*relayMailboxHTTPHandler)
+		server, certificate := newRelayAttachmentHTTPTestServer(t, protectedStandaloneHTTPHandler(runtime, config{}, nil, mailbox))
+		fingerprint := sha256.Sum256(certificate.Certificate[0])
+		cert := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certificate.Certificate[0]})
+		return server.URL, string(cert), hex.EncodeToString(fingerprint[:])
+	}
+	base, certificate, fingerprint := newEndpoint()
 	input := map[string]any{
-		"base": server.URL, "certificate": string(cert), "fingerprint": hex.EncodeToString(fingerprint[:]),
+		"base": base, "certificate": certificate, "fingerprint": fingerprint,
 		"serverId": runtime.serverID, "cutoverDigest": runtime.cutoverDigest, "profileId": grant.ProfileID, "grantId": grant.ID,
 		"beforeMs": grant.ExpiresAt.UnixMilli(), "afterMs": grant.ExpiresAt.Add(-time.Minute).UnixMilli(),
 		"fixtureDirectory": t.TempDir(), "credentials": map[string]string{
@@ -144,4 +148,18 @@ func TestProtectedRelayOperatorMembershipClientHTTPS(t *testing.T) {
 	// the partial current window without sleeping or making fake event counts.
 	fixture.clock = fixture.clock.Truncate(time.Minute).Add(time.Minute)
 	invoke("observe-audit")
+	assign("7", 3, relaypolicy.RelayOperatorView|relaypolicy.RelayOperatorPolicyManage)
+	// Retain the same authenticated runtime and SQLite while giving this phase
+	// its own endpoint rate budget after the other synthetic loopback actors.
+	input["base"], input["certificate"], input["fingerprint"] = newEndpoint()
+	input["maxGrantLifetimeMs"] = (30 * time.Minute).Milliseconds()
+	before = fixture.transitions
+	invoke("grant-policy")
+	if fixture.transitions != before+2 {
+		t.Fatalf("wanted one Host prepare/finalize for the Client lifetime policy, transitions %d→%d", before, fixture.transitions)
+	}
+	if err := runtime.store.db.QueryRowContext(ctx, `SELECT max_lifetime_ms FROM relay_grant_lifetime_policy WHERE relay_id=? AND generation_id=?`,
+		fixture.scope.RelayID, fixture.scope.GenerationID).Scan(&actual); err != nil || actual != input["maxGrantLifetimeMs"] {
+		t.Fatalf("signed requested lifetime policy did not persist: %d %v", actual, err)
+	}
 }

@@ -110,6 +110,13 @@ func (gate *relayAuthorityGate) applyRelayOperatorMutation(ctx context.Context, 
 		if intent.expiresMS <= now || intent.expiresMS > relayHostSafeInteger {
 			return nil, relaypolicy.ErrInvalidGrant
 		}
+		lifetime, err := gate.grantLifetimePolicy(ctx, tx)
+		if err != nil {
+			return nil, err
+		}
+		if intent.expiresMS-stamp.UnixMilli() > lifetime.EffectiveMaxMS {
+			return nil, relaypolicy.ErrGrantLifetime
+		}
 		return nil, relaypolicy.IssueGrant(ctx, tx, stamp, *gate.operatorAccess, relaypolicy.GrantRequest{
 			ID: intent.grant, ProfileID: intent.profile, Source: relaypolicy.OperatorGrant, ExpiresAt: time.UnixMilli(intent.expiresMS),
 		})

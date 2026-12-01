@@ -37,13 +37,33 @@ app.whenReady().then(async () => {
       const expiry = now + 86_400_000;
       let banned = false;
       let staged;
+      let policyLimit = 0;
+      let policyReview;
       window.relayCalls = [];
       window.desktop.membership = async (action, input) => {
         if (!action.startsWith('relay.operator.')) return saved(action, input);
         window.relayCalls.push({ action, input });
         if (action.endsWith('.access')) return { value: role === 'community' ? null : {
-          canList: !['view', 'observe', 'invites'].includes(role), ...(role === 'invites' && { canManageInvites: true }), ...(role === 'observe' && { canViewHealth: true, canViewAudit: true }),
+          canList: !['view', 'observe', 'invites', 'policy'].includes(role), ...(role === 'invites' && { canManageInvites: true }),
+          ...(role === 'observe' && { canViewHealth: true, canViewAudit: true }), ...(role === 'policy' && { canManageGrantPolicy: true, canViewHealth: true }),
         } };
+        if (action.startsWith('relay.operator.grantPolicy.')) {
+          if (action.endsWith('.read')) return { value: { viewId: '4'.repeat(32), hostMaxGrantLifetimeMs: 7_200_000,
+            configuredMaxGrantLifetimeMs: policyLimit, effectiveMaxGrantLifetimeMs: policyLimit || 7_200_000 } };
+          if (action.endsWith('.preview')) {
+            policyReview = { previewId: '5'.repeat(32), configuredMaxGrantLifetimeMs: policyLimit, maxGrantLifetimeMs: input.maxGrantLifetimeMs };
+            return { value: policyReview };
+          }
+          if (action.endsWith('.commit')) {
+            if (window.stalePolicy) {
+              policyLimit = 5_400_000;
+              window.stalePolicy = false;
+              return { error: { code: 'RELAY_OPERATOR_HEAD_CHANGED' } };
+            }
+            policyLimit = policyReview.maxGrantLifetimeMs;
+          }
+          return { value: undefined };
+        }
         if (action.startsWith('relay.operator.invites.')) {
           window.invitationRows ??= [{ inviteId: '4'.repeat(64), profileId: profile, expiresAtMs: now - 1000, grantExpiresAtMs: expiry, state: 0 }];
           if (action.endsWith('.list')) return { value: { pageId: 'a'.repeat(32), entries: window.invitationRows, hasMore: false } };
@@ -270,6 +290,48 @@ app.whenReady().then(async () => {
       assert.equal(await run(`!!${button('Relay', nav)}`), false);
       await run('window.completeRenewedAccess({ value: null })');
       assert.equal(await run(`!!${button('Relay', nav)}`), false);
+
+      await openFixture(language, 'policy');
+      await until(`!!${button('Relay', nav)}`, 'Policy-only operator can reach Relay without Community admin');
+      assert.equal(await run(`!!${button(word('Роли', 'Roles'), nav)}`), false);
+      await click('Relay', nav);
+      const policyTab = word('Политика Relay', 'Relay policy');
+      await until(`!!${button(policyTab)}`, 'Negotiated policy control is visible');
+      await click(policyTab);
+      const inherit = `${content} input[type=checkbox]`;
+      const amount = `${content} input[type=number]`;
+      const previewPolicy = word('Проверить изменение политики Relay', 'Review Relay policy change');
+      const confirmPolicy = word('Подтвердить изменение политики Relay', 'Confirm Relay policy change');
+      const savedPolicy = word('Политика Relay сохранена.', 'Relay policy saved.');
+      await until(`document.querySelector(${JSON.stringify(inherit)})?.checked`, 'First policy view inherits Host ceiling');
+      assert.ok(await run(`${output}.includes(${JSON.stringify(word('продлении допусков Relay', 'extending grants'))})`));
+      await run(`document.querySelector(${JSON.stringify(inherit)}).click()`);
+      const duration = async value => run(`(() => {
+        const field = document.querySelector(${JSON.stringify(amount)});
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(field, ${JSON.stringify(value)});
+        field.dispatchEvent(new Event('input', { bubbles: true }));
+      })()`);
+      await duration('3');
+      assert.ok(await run(`${button(previewPolicy)}.disabled`));
+      await duration('1');
+      await click(previewPolicy);
+      await until(`!!${button(confirmPolicy)}`, 'Exact tightening requires explicit confirmation');
+      assert.equal(await run("window.relayCalls.some(call => call.action === 'relay.operator.grantPolicy.commit')"), false);
+      await click(confirmPolicy);
+      await until(`${output}.includes(${JSON.stringify(savedPolicy)})`, 'Confirmed policy change renders success');
+      assert.equal(await run("window.relayCalls.find(call => call.action === 'relay.operator.grantPolicy.preview').input.maxGrantLifetimeMs"), 3_600_000);
+      assert.deepEqual(await run("Object.keys(window.relayCalls.find(call => call.action === 'relay.operator.grantPolicy.commit').input).sort()"), ['previewId', 'serverId']);
+      await until(`!document.querySelector(${JSON.stringify(inherit)})?.checked`, 'Saved tighter policy is shown');
+      await run('window.stalePolicy = true');
+      await run(`document.querySelector(${JSON.stringify(inherit)}).click()`);
+      await click(previewPolicy);
+      await until(`!!${button(confirmPolicy)}`, 'Returning to Host cap is a separate confirmation');
+      await click(confirmPolicy);
+      const stalePolicy = word('Политика Relay изменилась. Проверьте обновлённый срок.', 'Relay policy changed. Review the current lifetime limit.');
+      await until(`${output}.includes(${JSON.stringify(stalePolicy)})`, 'Stale head reloads the current policy');
+      assert.equal(await run(`${output}.includes(${JSON.stringify(savedPolicy)})`), false);
+      assert.equal(await run("window.relayCalls.some(call => call.action === 'relay.operator.list')"), false);
+
       await openFixture(language, 'invites');
       await until(`!!${button('Relay', nav)}`, 'InvitesManage alone can reach Relay on a Community member');
       await click('Relay', nav);

@@ -1,7 +1,7 @@
 const { randomBytes } = require('node:crypto');
 const { createInvitationOperatorActions } = require('./protected-relay-invitation-ipc.cjs');
 const { invitationScopes } = require('./relay-admission-invitation-wire.cjs');
-const { relayOperatorView, relayOperatorUsersView, relayOperatorUsersManage, relayOperatorAuditView, relayOperatorIntentMs,
+const { relayOperatorView, relayOperatorUsersView, relayOperatorUsersManage, relayOperatorPolicyScopes, relayOperatorAuditView, relayOperatorIntentMs,
   hasScope, sameHead, sameRelayOperator } = require('./protected-relay-operator.cjs');
 
 const readScope = relayOperatorView | relayOperatorUsersView;
@@ -15,6 +15,7 @@ function fail(code) { throw Object.assign(Error(code), { code, local: true }); }
 
 function createProtectedRelayOperatorActions({ client, getConnection, authorize, copyInvite, clock = Date.now }) {
   const sessions = new WeakMap();
+  const policyViews = new WeakMap();
   function selectPage(connection, input) {
     const selected = sessions.get(connection);
     if (typeof input.pageId !== 'string' || !idPattern.test(input.pageId) || selected?.pageId !== input.pageId) fail('INVALID_INPUT');
@@ -92,18 +93,93 @@ function createProtectedRelayOperatorActions({ client, getConnection, authorize,
     if (typeof input.previewId === 'string' && selected?.review?.previewId === input.previewId) delete selected.review;
   }
 
+  async function readPolicy(connection, input, current) {
+    if (policyViews.get(connection)?.committing) fail('RELAY_PREVIEW_EXPIRED');
+    const selected = {};
+    policyViews.set(connection, selected);
+    const live = () => current() && policyViews.get(connection) === selected;
+    try {
+      const { access, policy } = await client.readProtectedRelayGrantPolicy(connection, live);
+      if (!live()) fail('NOT_CONNECTED');
+      const viewId = makeId();
+      const { head, ...projection } = policy;
+      Object.assign(selected, { access, viewId, projection });
+      return { viewId, ...projection };
+    } catch (error) {
+      if (policyViews.get(connection) === selected) policyViews.delete(connection);
+      throw error;
+    }
+  }
+
+  async function previewPolicy(connection, input, current) {
+    const selected = policyViews.get(connection);
+    if (typeof input.viewId !== 'string' || !idPattern.test(input.viewId) || selected?.viewId !== input.viewId || selected.committing) {
+      fail('RELAY_PREVIEW_EXPIRED');
+    }
+    const { maxGrantLifetimeMs } = input;
+    if (!Number.isSafeInteger(maxGrantLifetimeMs) || maxGrantLifetimeMs < 0 ||
+        maxGrantLifetimeMs > selected.projection.hostMaxGrantLifetimeMs || maxGrantLifetimeMs === selected.projection.configuredMaxGrantLifetimeMs) {
+      fail('INVALID_INPUT');
+    }
+    delete selected.review;
+    const intent = {};
+    selected.intent = intent;
+    const startedAt = clock();
+    const live = () => current() && policyViews.get(connection) === selected && selected.intent === intent;
+    const { access, policy } = await client.readProtectedRelayGrantPolicy(connection, live);
+    if (!live()) fail('NOT_CONNECTED');
+    const { hostMaxGrantLifetimeMs, configuredMaxGrantLifetimeMs } = policy;
+    if (!sameRelayOperator(access, selected.access) || !sameHead(access.head, selected.access.head) ||
+        hostMaxGrantLifetimeMs !== selected.projection.hostMaxGrantLifetimeMs ||
+        configuredMaxGrantLifetimeMs !== selected.projection.configuredMaxGrantLifetimeMs) fail('RELAY_OPERATOR_HEAD_CHANGED');
+    const openedAt = clock();
+    const validUntilMs = Math.min(connection.expiresAt, openedAt + relayOperatorIntentMs);
+    if (openedAt < startedAt || validUntilMs <= openedAt) fail('RELAY_PREVIEW_EXPIRED');
+    const previewId = makeId();
+    selected.review = { previewId, access, openedAt, validUntilMs, hostMaxGrantLifetimeMs, configuredMaxGrantLifetimeMs, maxGrantLifetimeMs };
+    return { previewId, configuredMaxGrantLifetimeMs, maxGrantLifetimeMs };
+  }
+
+  async function commitPolicy(connection, input, current) {
+    const selected = policyViews.get(connection);
+    const review = selected?.review;
+    if (typeof input.previewId !== 'string' || !idPattern.test(input.previewId) || review?.previewId !== input.previewId) fail('RELAY_PREVIEW_EXPIRED');
+    delete selected.review;
+    const now = clock();
+    if (now < review.openedAt || now >= review.validUntilMs) fail('RELAY_PREVIEW_EXPIRED');
+    selected.committing = true;
+    const live = () => current() && policyViews.get(connection) === selected;
+    try {
+      await client.changeProtectedRelayGrantPolicy(connection, review, live);
+      if (!live()) fail('NOT_CONNECTED');
+    } finally {
+      if (policyViews.get(connection) === selected) policyViews.delete(connection);
+    }
+  }
+
   const actions = {
     ...createInvitationOperatorActions({ client, copyInvite, clock }),
     async 'relay.operator.access'(connection, input, current) {
       const access = await client.readProtectedRelayOperator(connection, current);
       if (!current()) fail('NOT_CONNECTED');
       return access ? { canList: hasScope(access, readScope),
+        ...(access.grantPolicy && hasScope(access, relayOperatorPolicyScopes) && { canManageGrantPolicy: true }),
         ...(access.invitations === true && hasScope(access, invitationScopes) && { canManageInvites: true }),
         ...(access.observations.includes('health') && { canViewHealth: true }),
         ...(hasScope(access, relayOperatorAuditView) && access.observations.includes('audit') && { canViewAudit: true }) } : null;
     },
     'relay.operator.health': (connection, input, current) => client.readProtectedRelayObservation(connection, 'health', current),
     'relay.operator.audit': (connection, input, current) => client.readProtectedRelayObservation(connection, 'audit', current),
+    'relay.operator.grantPolicy.read': readPolicy,
+    'relay.operator.grantPolicy.preview': previewPolicy,
+    'relay.operator.grantPolicy.commit': commitPolicy,
+    async 'relay.operator.grantPolicy.cancel'(connection, input) {
+      const selected = policyViews.get(connection);
+      if (typeof input.previewId === 'string' && selected?.review?.previewId === input.previewId) delete selected.review;
+    },
+    async 'relay.operator.grantPolicy.clear'(connection, input) {
+      if (typeof input.viewId === 'string' && policyViews.get(connection)?.viewId === input.viewId) policyViews.delete(connection);
+    },
     async 'relay.operator.list'(connection, input, current) {
       const previous = sessions.get(connection);
       const more = input.pageId !== undefined;

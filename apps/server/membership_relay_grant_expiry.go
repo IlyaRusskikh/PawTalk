@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"time"
 
 	"pawtalk/server/internal/relaypolicy"
 )
@@ -51,7 +52,15 @@ func (gate *relayAuthorityGate) changeRelayGrantExpiry(ctx context.Context, inte
 		if _, err := relaypolicy.ActiveGrantExpiry(ctx, tx, now.UnixMilli(), intent.ProfileID, intent.Change.GrantID); err != nil {
 			return err
 		}
-		changed, err := relaypolicy.ChangeGrantExpiry(ctx, tx, now, limits, intent.Change)
+		effectiveLimits := limits
+		if gate.operatorAccess != nil && intent.Change.ExpiresAt.After(intent.Change.ExpectedExpiresAt) {
+			lifetime, err := gate.grantLifetimePolicy(ctx, tx)
+			if err != nil {
+				return err
+			}
+			effectiveLimits.MaxLifetime = min(limits.MaxLifetime, time.Duration(lifetime.EffectiveMaxMS)*time.Millisecond)
+		}
+		changed, err := relaypolicy.ChangeGrantExpiry(ctx, tx, now, effectiveLimits, intent.Change)
 		if err == nil && !changed {
 			return errRelayGrantExpiryUnchanged
 		}

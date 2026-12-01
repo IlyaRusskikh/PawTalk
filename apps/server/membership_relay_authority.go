@@ -159,6 +159,8 @@ var relayOptionalAuthorityProjection = []struct {
 		SELECT json_array(invite_id,token_digest,profile_id,expires_ms,grant_expires_ms,issuer_cutover,issuer_original,
 			issuer_effective,issuer_device,issuer_revision,state,redeemed_device)
 		FROM main.relay_admission_invitations WHERE relay_id=? AND generation_id=? ORDER BY invite_id`, true}},
+	{relayOperatorLifetimeTable, relayAuthorityRows{"relay-grant-lifetime-policy", `
+		SELECT json_array(max_lifetime_ms) FROM main.relay_grant_lifetime_policy WHERE relay_id=? AND generation_id=?`, true}},
 }
 
 func relayOptionalAuthorityTables(ctx context.Context, tx *sql.Tx) (map[string]bool, error) {
@@ -269,7 +271,7 @@ func (authority relayAuthorityDatabase) authorityDigest(ctx context.Context, tx 
 			budget = &invitationRemaining
 		case relayInactiveRevocationTable:
 			budget = &inactivityRemaining
-		case relayIntakeModeTable, relayInactivityCoverageTable:
+		case relayIntakeModeTable, relayInactivityCoverageTable, relayOperatorLifetimeTable:
 			budget = &lifecycleRemaining
 		}
 		if err := project(projection.rows, true, budget); err != nil {

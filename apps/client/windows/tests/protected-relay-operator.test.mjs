@@ -17,6 +17,11 @@ const head = { revision: 3, operation: '5'.repeat(64), digest: '6'.repeat(64) };
 const target = { profileId: '8'.repeat(64), grantId: 'grant-1', source: 1, issuedAtMs: now - 60_000, expiresAtMs: now + 60_000 };
 const legacy = { ...target, profileId: 'older_Profile', grantId: 'old_grant', source: 2 };
 const expiry = target.expiresAtMs + 600_000;
+const grantPolicyHeader = { 'PawTalk-Relay-Operator-Policy': 'grant-lifetime-v1' };
+const hostMaxGrantLifetimeMs = 7_200_000;
+const grantPolicyResponse = {
+  head, hostMaxGrantLifetimeMs, configuredMaxGrantLifetimeMs: 0, effectiveMaxGrantLifetimeMs: hostMaxGrantLifetimeMs,
+};
 
 async function fixture() {
   const requests = [];
@@ -38,7 +43,7 @@ async function fixture() {
       if (path === '/api/v3/session/open') return Response.json({ token, profileId: effectiveProfileId, deviceId: local.deviceId,
         sessionId: 'd'.repeat(32), expiresAt: now + 180_000 });
       assert.equal(options.headers.Authorization, 'Bearer ' + token);
-      assert.equal(options.method, /\/(access|health|audit)$/.test(path) ? 'GET' : 'POST');
+      assert.equal(options.method, /\/(access|health|audit|grant-lifetime)$/.test(path) ? 'GET' : 'POST');
       const body = options.body === undefined ? undefined : JSON.parse(options.body);
       const request = { path: path.replace('/api/v3/relay/operator', ''), body };
       if (body !== undefined) assert.equal(options.headers['Content-Type'], 'application/json');
@@ -54,14 +59,16 @@ async function fixture() {
   const connection = await client.openProtectedRuntimeSession(serverId, cutoverDigest);
   let current = connection;
   let authorized = true;
-  const actions = ipc.createProtectedRelayOperatorActions({ client, getConnection: () => current, authorize: () => {
+  let shiftedByMs = 0;
+  const actions = ipc.createProtectedRelayOperatorActions({ client, getConnection: () => current, clock: () => Date.now() + shiftedByMs, authorize: () => {
     if (!authorized) throw new Error('Unbound document');
   } });
   const call = (action, input = {}) => actions['relay.operator.' + action]({ serverId, ...input }, {});
   const start = () => call('list');
   const preview = (page, grant = target) => call('previewExpiry', { pageId: page.pageId, profileId: grant.profileId, grantId: grant.grantId, expiresAtMs: expiry });
   const replaceVisit = handler => { const previous = visit; visit = request => handler(request, previous); };
-  return { call, local, view, requests, start, preview, replaceVisit, renew: () => { current = { ...connection }; }, blur: () => { authorized = false; } };
+  return { call, local, view, requests, start, preview, replaceVisit, renew: () => { current = { ...connection }; }, blur: () => { authorized = false; },
+    shiftClock: value => { shiftedByMs = value; } };
 }
 
 test('current linked Community device signs exact Relay expiry and only the Main preview target can commit', async () => {
@@ -94,6 +101,79 @@ test('current linked Community device signs exact Relay expiry and only the Main
   assert.equal(verify(null, frame, createPublicKey(local.device), Buffer.from(body.signature, 'base64url')), true);
   await assert.rejects(call('commitExpiry', { previewId: confirmation.previewId }), { code: 'RELAY_PREVIEW_EXPIRED' });
   assert.equal(requests.filter(request => request.path === '/grants/expiry').length, 1);
+});
+
+test('Relay policy-only actor signs one exact duration with short-lived Main confirmation', async () => {
+  const { call, local, view, requests, replaceVisit } = await fixture();
+  replaceVisit((request, previous) => {
+    if (request.path === '/access') return Response.json({ ...view, scopes: 17 }, { headers: grantPolicyHeader });
+    if (request.path === '/policy/grant-lifetime') return Response.json(grantPolicyResponse);
+    if (request.path === '/policy/grant-lifetime/set') return Response.json({ revision: 4, operation: request.body.operationId, digest: '9'.repeat(64) });
+    return previous(request);
+  });
+  assert.deepEqual(await call('access'), { canList: false, canManageGrantPolicy: true });
+  await assert.rejects(call('list'), { code: 'RELAY_OPERATOR_DENIED' });
+  const { viewId, ...projection } = await call('grantPolicy.read');
+  assert.deepEqual(projection, { hostMaxGrantLifetimeMs, configuredMaxGrantLifetimeMs: 0, effectiveMaxGrantLifetimeMs: hostMaxGrantLifetimeMs });
+  const preview = maxGrantLifetimeMs => call('grantPolicy.preview', { viewId, maxGrantLifetimeMs });
+  for (const invalid of [-1, 0, 0.1, '3600000', hostMaxGrantLifetimeMs + 1]) {
+    await assert.rejects(preview(invalid), { code: 'INVALID_INPUT' });
+  }
+  const cancelled = await preview(3_600_000);
+  await call('grantPolicy.cancel', { previewId: cancelled.previewId });
+  await assert.rejects(call('grantPolicy.commit', { previewId: cancelled.previewId }), { code: 'RELAY_PREVIEW_EXPIRED' });
+  const reviewed = await preview(3_600_000);
+  assert.deepEqual(Object.keys(reviewed).sort(), ['configuredMaxGrantLifetimeMs', 'maxGrantLifetimeMs', 'previewId']);
+  await call('grantPolicy.commit', { previewId: reviewed.previewId, maxGrantLifetimeMs: hostMaxGrantLifetimeMs });
+  await assert.rejects(call('grantPolicy.commit', { previewId: reviewed.previewId }), { code: 'RELAY_PREVIEW_EXPIRED' });
+  const sets = requests.filter(request => request.path === '/policy/grant-lifetime/set');
+  assert.equal(sets.length, 1);
+  const { body } = sets[0];
+  assert.equal(body.maxGrantLifetimeMs, 3_600_000);
+  assert.equal(Object.hasOwn(body, 'profileId'), false);
+  const frame = shared.signatureFrame('pawtalk-protected-relay-grant-lifetime-policy-v1', serverId, cutoverDigest, view.relayId,
+    view.generationId, local.profileId, effectiveProfileId, local.deviceId, head.operation, head.digest, String(head.revision),
+    body.operationId, '3600000', String(body.validUntilMs));
+  assert.ok(verify(null, frame, createPublicKey(local.device), Buffer.from(body.signature, 'base64url')));
+});
+
+test('Relay lifetime policy refuses legacy capability, inherited rights, malformed readings and stale approval', async () => {
+  const { call, view, requests, replaceVisit, renew, shiftClock } = await fixture();
+  let scopes = 17;
+  let headers = {};
+  let observed = grantPolicyResponse;
+  let accessHead = head;
+  replaceVisit((request, previous) => {
+    if (request.path === '/access') return Response.json({ ...view, scopes, head: accessHead }, { headers });
+    if (request.path === '/policy/grant-lifetime') return Response.json(observed);
+    return previous(request);
+  });
+  assert.deepEqual(await call('access'), { canList: false });
+  await assert.rejects(call('grantPolicy.read'), { code: 'RELAY_OPERATOR_DENIED' });
+  headers = grantPolicyHeader;
+  scopes = 7;
+  assert.deepEqual(await call('access'), { canList: true });
+  await assert.rejects(call('grantPolicy.read'), { code: 'RELAY_OPERATOR_DENIED' });
+  assert.equal(requests.some(({ path }) => path === '/policy/grant-lifetime'), false);
+  scopes = 17;
+  observed = { ...grantPolicyResponse, effectiveMaxGrantLifetimeMs: 1 };
+  await assert.rejects(call('grantPolicy.read'), { code: 'INVALID_API_RESPONSE' });
+  observed = { ...grantPolicyResponse, configuredMaxGrantLifetimeMs: 10_800_000 };
+  const { viewId } = await call('grantPolicy.read');
+  const preview = await call('grantPolicy.preview', { viewId, maxGrantLifetimeMs: 0 });
+  accessHead = { ...head, revision: 4, operation: 'a'.repeat(64) };
+  observed = { ...observed, head: accessHead };
+  await assert.rejects(call('grantPolicy.commit', { previewId: preview.previewId }), { code: 'RELAY_OPERATOR_HEAD_CHANGED' });
+  const newer = await call('grantPolicy.read');
+  const expired = await call('grantPolicy.preview', { viewId: newer.viewId, maxGrantLifetimeMs: 0 });
+  shiftClock(46_000);
+  await assert.rejects(call('grantPolicy.commit', { previewId: expired.previewId }), { code: 'RELAY_PREVIEW_EXPIRED' });
+  shiftClock(0);
+  await assert.rejects(call('grantPolicy.commit', { previewId: expired.previewId }), { code: 'RELAY_PREVIEW_EXPIRED' });
+  const cancelled = await call('grantPolicy.preview', { viewId: newer.viewId, maxGrantLifetimeMs: 0 });
+  renew();
+  await assert.rejects(call('grantPolicy.commit', { previewId: cancelled.previewId }), { code: 'RELAY_PREVIEW_EXPIRED' });
+  assert.equal(requests.some(({ path }) => path.endsWith('/set')), false);
 });
 
 test('absent old wire, isolated view right and malformed projections fail closed', async () => {

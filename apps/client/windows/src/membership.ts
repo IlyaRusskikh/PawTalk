@@ -130,6 +130,7 @@ const errors: Record<string, () => string> = {
   RELAY_GRANT_CAPACITY: () => t('Лимит допусков Relay исчерпан.'),
   RELAY_UNAVAILABLE: () => t('Relay сейчас недоступен. Обновите список и повторите проверку.'),
   RELAY_GRANT_EXPIRY_INVALID: () => t('Relay отклонил новый срок допуска. Проверьте дату и ограничения.'),
+  RELAY_GRANT_LIFETIME_INVALID: () => t('Укажите целое число в пределах лимита хоста.'),
   RELAY_PREVIEW_EXPIRED: () => t('Срок подтверждения истёк. Проверьте допуск ещё раз.'),
   NOT_CONNECTED: () => t('Нет соединения с сервером.'), CONNECTION_FAILED: () => t('Не удалось связаться с сервером.'),
   INVALID_SERVER_IDENTITY: () => t('Не удалось подтвердить подлинность сервера.'), SERVER_KEY_CHANGED: () => t('Ключ сервера изменился. Подключение остановлено.'),

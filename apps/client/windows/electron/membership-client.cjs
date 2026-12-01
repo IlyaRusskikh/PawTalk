@@ -12,10 +12,11 @@ const { invitationScopes, validAfter: validRelayInvitationAfter, readRelayInvita
   prepareRelayInvitationAction, encodeRelayInvitation } = require('./relay-admission-invitation-wire.cjs');
 const { parseAutomaticRelayOrigin } = require('./dm-relay-address.cjs');
 const { validRelayPublicationGrant } = require('./dm-relay-session.cjs');
-const { relayOperatorView, relayOperatorUsersView, relayOperatorUsersManage, relayOperatorAuditView, hasScope: hasRelayOperatorScope,
+const { relayOperatorView, relayOperatorUsersView, relayOperatorUsersManage, relayOperatorPolicyScopes, relayOperatorAuditView, hasScope: hasRelayOperatorScope,
   sameHead: sameRelayHostHead, sameRelayOperator, validCursor: validRelayOperatorCursor, validHead: validRelayHostHead,
   readRelayOperatorAccess, readRelayOperatorPage, readRelayOperatorProfileStatus, prepareRelayOperatorAction,
-  readRelayOperatorHealth, readRelayOperatorAudit, readRelayOperatorProfileDetails } = require('./protected-relay-operator.cjs');
+  readRelayOperatorHealth, readRelayOperatorAudit, readRelayOperatorProfileDetails, readRelayOperatorGrantPolicy,
+  prepareRelayOperatorGrantPolicy } = require('./protected-relay-operator.cjs');
 const { rosterPublicationWire, readSignedRosterDevice } = require('./dm-roster-reader.cjs');
 const { friendsProfileIdForRoot } = require('./friends-root-public.cjs');
 const { mediaEndpoint } = require('./media-endpoint.cjs');
@@ -510,7 +511,8 @@ class MembershipClient {
       return { result, mutations: response.headers?.get?.('PawTalk-Relay-Operator-Actions') === 'issue,revoke,ban',
         observations: response.headers?.get?.('PawTalk-Relay-Operator-Observations'),
         invitations: response.headers?.get?.('PawTalk-Relay-Operator-Invitations') === 'v1',
-        profileDetails: response.headers?.get?.('PawTalk-Relay-Operator-Profile-Details') === 'v1' };
+        profileDetails: response.headers?.get?.('PawTalk-Relay-Operator-Profile-Details') === 'v1',
+        grantPolicy: response.headers?.get?.('PawTalk-Relay-Operator-Policy') === 'grant-lifetime-v1' };
     }
     if (path === '/api/v3/moderation/member/ban' && headers['PawTalk-Relay-Moderation-Offer'] === 'v1') {
       const offer = response.headers?.get?.('PawTalk-Relay-Moderation-Offer');
@@ -2492,7 +2494,43 @@ class MembershipClient {
     const access = readRelayOperatorAccess(result?.result, connection);
     if (!access) throw failure('INVALID_API_RESPONSE');
     return { ...access, mutations: result.mutations, profileDetails: result.profileDetails, ...(result.invitations && { invitations: true }),
+      ...(result.grantPolicy && { grantPolicy: true }),
       observations: ['health', 'audit', 'health,audit'].includes(result.observations) ? result.observations.split(',') : [] };
+  }
+
+  async readProtectedRelayGrantPolicy(connection, requireCurrent) {
+    const access = await this.readProtectedRelayOperator(connection, requireCurrent);
+    if (!access?.grantPolicy || !hasRelayOperatorScope(access, relayOperatorPolicyScopes)) throw failure('RELAY_OPERATOR_DENIED');
+    const result = await this.#relayOperatorRequest(connection, 'policy/grant-lifetime', undefined, requireCurrent);
+    const policy = readRelayOperatorGrantPolicy(result);
+    if (!policy) throw failure('INVALID_API_RESPONSE');
+    if (!sameRelayHostHead(policy.head, access.head)) throw failure('RELAY_OPERATOR_HEAD_CHANGED');
+    return { access, policy };
+  }
+
+  async changeProtectedRelayGrantPolicy(connection, review, requireCurrent) {
+    const { access, policy } = await this.readProtectedRelayGrantPolicy(connection, requireCurrent);
+    if (!sameRelayOperator(access, review.access) || !sameRelayHostHead(access.head, review.access.head) ||
+        policy.hostMaxGrantLifetimeMs !== review.hostMaxGrantLifetimeMs ||
+        policy.configuredMaxGrantLifetimeMs !== review.configuredMaxGrantLifetimeMs) throw failure('RELAY_OPERATOR_HEAD_CHANGED');
+    if (review.maxGrantLifetimeMs > policy.hostMaxGrantLifetimeMs) throw failure('INVALID_INPUT');
+    const session = this.#relayOperatorSession(connection);
+    const saved = await this.credentials.load('pawtalk:identity:v2', { required: true });
+    if (!saved) throw failure('NOT_CONNECTED');
+    const local = readMembershipIdentity(saved);
+    const now = Date.now();
+    if (!requireCurrent() || this.#relayOperatorSession(connection) !== session || local.deviceId !== access.deviceId ||
+        local.profileId !== access.originalProfileId || now < review.openedAt || now >= review.validUntilMs ||
+        session.expiresAt < review.validUntilMs) throw failure('RELAY_PREVIEW_EXPIRED');
+    const operationId = randomBytes(32).toString('hex');
+    const operation = prepareRelayOperatorGrantPolicy(access, review, operationId);
+    if (!operation) throw failure('INVALID_INPUT');
+    const receipt = await this.#relayOperatorRequest(connection, 'policy/grant-lifetime/set', {
+      ...operation.body, signature: sign(null, operation.frame, local.device).toString('base64url'),
+    }, requireCurrent);
+    if (!validRelayHostHead(receipt) || receipt.revision !== access.head.revision + 1 || receipt.operation !== operationId) {
+      throw failure('INVALID_API_RESPONSE');
+    }
   }
 
   async readProtectedRelayObservation(connection, kind, requireCurrent) {
