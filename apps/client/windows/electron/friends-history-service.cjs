@@ -20,6 +20,7 @@ const { readStoredDMOutgoingFile, retryFriendsFileIntent, queueFriendsFileRecove
 const { DMTransactionalState } = require('./dm-transactional-state.cjs');
 const { projectHistoryAttachment } = require('./dm-history-attachment.cjs');
 const { maxFriendsThumbnailBytes } = require('./friends-received-file-store.cjs');
+const { isFriendsVoiceMedia, maxVoiceBytes } = require('./friends-voice-file.cjs');
 const { readFriendsInteractiveHistorySnapshot } = require('./friends-interactive-history.cjs');
 const { validateFriendsInteractiveJournalLimits } = require('./friends-interactive-journal.cjs');
 const { FriendsPairStore, normalizeContactAlias, normalizeFriendsDirectoryQuery, validDraftText } = require('./friends-pair-store.cjs');
@@ -399,7 +400,22 @@ function readAttachmentPreviewSelection(input) {
   return readAttachmentSelection(input, fields);
 }
 
+function readVoiceAttachmentSelection(input) {
+  if (!input || typeof input !== 'object' || Array.isArray(input) ||
+      Reflect.ownKeys(input).length !== 4 || !['peerId', 'token', 'mediaType', 'bytes'].every(key => Object.hasOwn(input, key))) return null;
+  const { peerId, token, mediaType, bytes } = input;
+  const selection = readAttachmentSelection({ peerId, token }, ['token']);
+  if (!selection || !isFriendsVoiceMedia(mediaType) || !(bytes instanceof Uint8Array) ||
+      !(bytes.buffer instanceof ArrayBuffer) || bytes.byteOffset !== 0 || bytes.buffer.byteLength !== bytes.byteLength ||
+      bytes.byteLength === 0 || bytes.byteLength > maxVoiceBytes) return null;
+  return { ...selection, voice: { mediaType, bytes } };
+}
+
 function validAttachmentPreview(preview, thumbnail) {
+  if (preview?.kind === 'voice') {
+    return !thumbnail && isFriendsVoiceMedia(preview.mediaType) && preview.bytes instanceof ArrayBuffer &&
+      preview.bytes.byteLength > 0 && preview.bytes.byteLength <= maxVoiceBytes;
+  }
   const validType = thumbnail ? preview?.mediaType === 'image/png' : attachmentPreviewMedia.includes(preview?.mediaType);
   return validType && preview.bytes instanceof ArrayBuffer && preview.bytes.byteLength > 0 &&
     preview.bytes.byteLength <= (thumbnail ? maxFriendsThumbnailBytes : maxAttachmentPreviewBytes);
@@ -1321,7 +1337,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       });
       if (!requireCurrent()) return { status: 'locked' };
       handedOff = true;
-      return { status: 'ready', mediaType: preview.mediaType, bytes: preview.bytes };
+      return { status: 'ready', mediaType: preview.mediaType, bytes: preview.bytes, ...(preview.kind === 'voice' && { kind: 'voice' }) };
     } catch (error) {
       if (controller?.signal.reason === thumbnailSuperseded) return { status: 'unavailable' };
       if (error instanceof AttachmentActionStopped) return { status: error.status };
@@ -1413,6 +1429,11 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
   function queueAttachment(input, confirmDocument) {
     return runAttachmentAction(readAttachmentSelection(input, ['token']), confirmDocument,
       attachmentQueueEnabled(), queueOutgoingAttachment);
+  }
+
+  function queueVoiceAttachment(input, confirmDocument) {
+    return runAttachmentAction(readVoiceAttachmentSelection(input), confirmDocument,
+      attachmentQueueEnabled() && typeof attachmentFiles.queueVoice === 'function', queueOutgoingAttachment);
   }
 
   function retryAttachment(input, confirmDocument) {
@@ -1583,7 +1604,9 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     if (!attachment || attachment.peerId !== selection.peerId || slot.token !== selection.token) return { status: 'unavailable' };
     const { profileId, peerId, friendSinceMs, pairRevision } = attachment;
     const retry = selection.messageId !== undefined;
-    const audienceIsCurrent = () => documentIsCurrent() && attachmentAudience === attachment && (!retry || attachmentSlot === slot);
+    const voice = selection.voice;
+    const audienceIsCurrent = () => documentIsCurrent() && attachmentAudience === attachment &&
+      ((!retry && !voice) || attachmentSlot === slot);
     let controller;
     let local;
     async function withinPair(lease, mayProceed, use) {
@@ -1616,6 +1639,8 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       let source;
       if (retry) {
         source = { messageId: selection.messageId };
+      } else if (voice) {
+        source = { voice };
       } else {
         await precheck();
         if (!audienceIsCurrent() || !foreground()) return { status: 'locked' };
@@ -1639,7 +1664,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       if (!local || ![local.deviceId, local.originAuthorization].every(id => typeof id === 'string' && profilePattern.test(id)) ||
           typeof local.requireCurrent !== 'function' || local.requireCurrent() !== true) return { status: 'unavailable' };
       const requireCurrent = () => mayProceed() && local.requireCurrent() === true;
-      const work = retry ? attachmentFiles.retry ?? retryFriendsFileIntent : attachmentFiles.queue;
+      const work = retry ? attachmentFiles.retry ?? retryFriendsFileIntent : voice ? attachmentFiles.queueVoice : attachmentFiles.queue;
       const result = await work({
         storage: { transaction: work => {
           const write = () => withinPair(lease, requireCurrent, work);
@@ -3987,6 +4012,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     requestAttachmentDownload,
     previewAttachment,
     queueAttachment,
+    queueVoiceAttachment,
     retryAttachment,
     retryText,
     mutateText,
@@ -4242,6 +4268,22 @@ function registerFriendsHistoryIPC({ ipcMain, authorized, history, clipboard, ca
       return { status };
     });
   }
+  ipcMain.handle('friends-voice-queue', async (event, ...args) => {
+    authorized(event);
+    const selection = args.length === 1 ? readVoiceAttachmentSelection(args[0]) : null;
+    if (!selection || !captureAttachmentDocument) return { status: 'unavailable' };
+    let confirm;
+    try {
+      try { ({ confirm } = captureAttachmentDocument(event)); } catch { return { status: 'locked' }; }
+      const mayReply = history.guardReply();
+      const live = () => confirm() && mayReply();
+      if (!live()) return { status: 'locked' };
+      const result = await history.queueVoiceAttachment(args[0], live);
+      authorized(event);
+      if (!live()) return { status: 'locked' };
+      return { status: ['queued', 'none', 'locked'].includes(result?.status) ? result.status : 'unavailable' };
+    } finally { selection.voice.bytes.fill(0); }
+  });
   ipcMain.handle('friends-attachment-preview', async (event, ...args) => {
     authorized(event);
     const selection = args.length === 1 ? readAttachmentPreviewSelection(args[0]) : null;
@@ -4257,7 +4299,7 @@ function registerFriendsHistoryIPC({ ipcMain, authorized, history, clipboard, ca
       if (!confirm() || !mayReply()) return { status: 'locked' };
       if (result?.status === 'ready' && validAttachmentPreview(result, selection.thumbnail)) {
         handedOff = true;
-        return { status: 'ready', mediaType: result.mediaType, bytes: result.bytes };
+        return { status: 'ready', mediaType: result.mediaType, bytes: result.bytes, ...(result.kind === 'voice' && { kind: 'voice' }) };
       }
       return { status: ['none', 'locked'].includes(result?.status) ? result.status : 'unavailable' };
     } finally {

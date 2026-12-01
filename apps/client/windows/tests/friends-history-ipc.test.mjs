@@ -49,6 +49,7 @@ const relaySelectionProbeChannel = 'friends-relay-selection-probe';
 const copyTextChannel = 'friends-message-text-copy';
 const saveAttachmentChannel = 'friends-attachment-save';
 const queueAttachmentChannel = 'friends-attachment-queue';
+const queueVoiceChannel = 'friends-voice-queue';
 const retryAttachmentChannel = 'friends-attachment-retry';
 const requestDownloadChannel = 'friends-attachment-request-download';
 const previewAttachmentChannel = 'friends-attachment-preview';
@@ -118,6 +119,7 @@ function fixture(read = async () => page, mayReply = () => true,
       saveAttachment: attachment.save,
       requestAttachmentDownload: attachment.requestDownload,
       queueAttachment: attachment.queue,
+      queueVoiceAttachment: attachment.queueVoice,
       retryAttachment: attachment.retry,
       previewAttachment: attachment.preview,
       async initialize(...args) {
@@ -251,7 +253,7 @@ function fixture(read = async () => page, mayReply = () => true,
     alternateDevicesChannel, alternateRequestChannel, alternateInvitationsChannel, alternateAcceptChannel,
     alternateSendTargetChannel, alternateSendChannel, standbyTargetChannel, standbySendChannel, relayDiagnosticsChannel, peerProfileGetChannel, profileShareChannel, profilePublicationChannel,
     relaySelectionProbeChannel, copyTextChannel, saveAttachmentChannel, requestDownloadChannel,
-    queueAttachmentChannel, retryAttachmentChannel, previewAttachmentChannel]);
+    queueAttachmentChannel, retryAttachmentChannel, queueVoiceChannel, previewAttachmentChannel]);
   const handler = handlers.get(channel);
   return {
     event, reads, searches, removals, clears, bookmarks, lists, starts, checks, denied, directories, conversations,
@@ -279,6 +281,7 @@ function fixture(read = async () => page, mayReply = () => true,
     saveAttachment: (...args) => handlers.get(saveAttachmentChannel)(event, ...args),
     requestDownload: (...args) => handlers.get(requestDownloadChannel)(event, ...args),
     queueAttachment: (...args) => handlers.get(queueAttachmentChannel)(event, ...args),
+    queueVoice: (...args) => handlers.get(queueVoiceChannel)(event, ...args),
     retryAttachment: (...args) => handlers.get(retryAttachmentChannel)(event, ...args),
     previewAttachment: (...args) => handlers.get(previewAttachmentChannel)(event, ...args),
     search: (...args) => Promise.resolve().then(() => handlers.get(searchChannel)(event, ...args)),
@@ -709,6 +712,28 @@ test('bookmark IPC separates exact set and list requests and fences replies afte
   allowed = false;
   assert.deepEqual(await listBookmarks(request), { status: 'locked' });
   assert.deepEqual(bookmarks, [['set', update], ['list', request], ['list', request]]);
+});
+
+test('voice queue IPC rejects paths and oversize inputs, and revokes late responses', async () => {
+  let live = true;
+  let calls = 0;
+  const setup = fixture(async () => page, () => live, undefined, {
+    capture: () => ({ confirm: () => live }),
+    async queueVoice(input, confirm) {
+      calls++;
+      assert.equal(confirm(), true);
+      assert.deepEqual(input.bytes, Uint8Array.of(9));
+      live = false;
+      return { status: 'queued' };
+    },
+  });
+  const input = { peerId: request.peerId, token: 'b'.repeat(32), mediaType: 'audio/webm', bytes: Uint8Array.of(9) };
+  assert.deepEqual(await setup.queueVoice({ ...input, path: 'example' }), { status: 'unavailable' });
+  assert.deepEqual(await setup.queueVoice({ ...input, bytes: new Uint8Array(1_900_001) }), { status: 'unavailable' });
+  assert.deepEqual(await setup.queueVoice({ ...input, bytes: new Uint8Array(1_900_001).subarray(1, 2) }), { status: 'unavailable' });
+  assert.deepEqual(await setup.queueVoice(input), { status: 'locked' });
+  assert.equal(calls, 1);
+  assert.deepEqual(input.bytes, Uint8Array.of(0));
 });
 
 test('notification preference IPC accepts one request and fences both get and set replies', async () => {

@@ -61,7 +61,7 @@ const { createFriendsRelayDiagnostics, isFriendsRelaySelectionMissing } = requir
 const { probeFriendsRelayCapabilities } = require('./friends-relay-capabilities.cjs');
 const { validateFriendsInteractiveJournalLimits } = require('./friends-interactive-journal.cjs');
 const { saveReceivedFriendsFile, previewReceivedFriendsFile, thumbnailReceivedFriendsFile } = require('./friends-received-file-store.cjs');
-const { queueFriendsFileIntent } = require('./dm-outgoing-file-intent.cjs');
+const { queueFriendsFileIntent, queueFriendsVoiceIntent } = require('./dm-outgoing-file-intent.cjs');
 const { createFriendsSystemAccess, registerFriendsSystemAccessIPC } = require('./friends-system-access.cjs');
 const { registerFriendsProfileDetailsIPC, loadFriendsProfileDetails } = require('./friends-profile-details.cjs');
 const { dmProfilePayloadCeiling } = require('./dm-profile-envelope.cjs');
@@ -348,6 +348,7 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
       preview: previewReceivedFriendsFile,
       thumbnail: input => thumbnailReceivedFriendsFile(input, nativeImage),
       queue: queueFriendsFileIntent,
+      queueVoice: queueFriendsVoiceIntent,
     },
   });
   let clearFirstContactPreview;

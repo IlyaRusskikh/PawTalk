@@ -8,7 +8,7 @@ import test from 'node:test';
 import { DMTransactionalState } from '../electron/dm-transactional-state.cjs';
 import { FriendsPairStore } from '../electron/friends-pair-store.cjs';
 import { friendsProfileIdForRoot } from '../electron/friends-root-public.cjs';
-import { queueFriendsFileIntent, retryFriendsFileIntent, queueFriendsFileRecovery, listFriendsFileIntents, readStoredDMOutgoingFile } from '../electron/dm-outgoing-file-intent.cjs';
+import { queueFriendsFileIntent, queueFriendsVoiceIntent, retryFriendsFileIntent, queueFriendsFileRecovery, listFriendsFileIntents, readStoredDMOutgoingFile } from '../electron/dm-outgoing-file-intent.cjs';
 import { stageOutgoingDMFile } from '../electron/dm-outgoing-file.cjs';
 import { processFriendsFileOutboxPage } from '../electron/dm-relay-file-intent-worker.cjs';
 import { processFriendsMediaDeletions } from '../electron/friends-media-cleanup.cjs';
@@ -73,6 +73,8 @@ async function fixture(t, native) {
   return { directory, sourcePath, getPage, tx: use => storage.transaction(use),
     cleanup: () => processFriendsMediaDeletions({ storage, directory, profileId, requireCurrent: () => true }),
     queue: opts => queueFriendsFileIntent({ storage, directory, sourcePath, ...local, peerId, now,
+      originAuthorization: id('5'), expectedPairRevision: 1, requireCurrent: () => true, ...opts }),
+    queueVoice: opts => queueFriendsVoiceIntent({ storage, directory, ...local, peerId, now,
       originAuthorization: id('5'), expectedPairRevision: 1, requireCurrent: () => true, ...opts }),
     retry: opts => retryFriendsFileIntent({ storage, directory, ...local, peerId, now,
       originAuthorization: id('5'), expectedPairRevision: 1, requireCurrent: () => true, ...opts }),
@@ -140,6 +142,46 @@ async function queueAndDeliver(t, native) {
 test('outgoing files survive offline queueing and reopen, keeping exact per-device attempts until receipt', t => queueAndDeliver(t));
 test('native SQLCipher preserves offline file history and durable per-device attempts', { skip: !nativePath }, t =>
   queueAndDeliver(t, createRequire(import.meta.url)(path.resolve(nativePath))));
+
+async function queueVoice(t, native) {
+  const f = await fixture(t, native);
+  // A bounded WebM header fixture. A native MediaRecorder sample separately
+  // checks that the current Chromium recorder produces an accepted stream.
+  const audio = Buffer.from('1a45dfa3874282847765626d18538067ff1654ae6b8dae8b8381028686415f4f505553', 'hex');
+  const video = Buffer.from(audio);
+  video[25] = 1;
+  for (const voice of [
+    { bytes: video, mediaType: 'audio/webm' },
+    { bytes: audio, mediaType: 'audio/ogg' },
+    { bytes: new Uint8Array(1_900_001), mediaType: 'audio/webm' },
+  ]) await assert.rejects(f.queueVoice({ voice }), { code: 'DM_FILE_QUEUE_UNAVAILABLE' });
+  assert.equal((await f.getPage()).items.length, 0);
+  await assert.rejects(f.queueVoice({ voice: { bytes: audio, mediaType: 'audio/webm' }, requireCurrent: () => false }),
+    { code: 'DM_FILE_QUEUE_UNAVAILABLE' });
+  const result = await f.queueVoice({ voice: { bytes: audio, mediaType: 'audio/webm' } });
+  assert.equal(result.status, 'queued');
+  await f.reopen();
+  const { manifest } = await f.tx(tx => readStoredDMOutgoingFile(tx, { profileId, peerId, ...result, nowMs: now() }));
+  assert.equal(manifest.file.kind, 'voice');
+  const [filename] = await fs.readdir(f.directory);
+  assert.match(filename, /^[a-f0-9]{64}\.sealed$/);
+  const sealed = await fs.readFile(path.join(f.directory, filename));
+  assert.equal(sealed.length, audio.length + 16);
+  assert.ok(!sealed.includes(audio));
+  const resultPreview = await previewReceivedFriendsFile({ directory: f.directory, manifest,
+    direction: 'outgoing', requireCurrent: () => true });
+  assert.equal(resultPreview.kind, 'voice');
+  assert.equal(resultPreview.mediaType, 'audio/webm');
+  assert.deepEqual(Buffer.from(resultPreview.bytes), audio);
+  sealed[0] ^= 1;
+  await fs.writeFile(path.join(f.directory, filename), sealed);
+  await assert.rejects(previewReceivedFriendsFile({ directory: f.directory, manifest,
+    direction: 'outgoing', requireCurrent: () => true }), /INTEGRITY/i);
+}
+
+test('voice bytes use the existing protected file queue and authenticated preview without a plaintext file', t => queueVoice(t));
+test('native SQLCipher reopens the queued voice manifest and verifies signed bytes', { skip: !nativePath }, t =>
+  queueVoice(t, createRequire(import.meta.url)(path.resolve(nativePath))));
 
 async function previewOutgoing(t, native) {
   const f = await fixture(t, native);

@@ -6,6 +6,7 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const { inspectImage } = require('../../../../shared/image.mjs');
 const { readVerifiedFriendsFile } = require('./friends-file-crypto.cjs');
+const { isFriendsVoiceFile, maxVoiceBytes } = require('./friends-voice-file.cjs');
 const { friendsFileReadOptions, readFriendsFileManifest } = require('./friends-file-manifest.cjs');
 const { outgoingFriendsMediaDescriptor, receivedFriendsMediaDescriptor } = require('./friends-media-descriptor.cjs');
 const { withFriendsMediaDirectory } = require('./friends-media-quota.cjs');
@@ -290,7 +291,8 @@ async function previewReceivedFriendsFile({ directory, address, manifest: rawMan
     direction === 'outgoing' ? outgoingFriendsMediaDescriptor(manifest) : receivedFriendsMediaDescriptor(address, manifest);
   const check = () => checkCurrent(requireCurrent, signal);
   check();
-  if (manifest.file.plaintextBytes > maxPreviewBytes) return null;
+  const voice = manifest.file.kind === 'voice';
+  if (manifest.file.plaintextBytes > (voice ? maxVoiceBytes : maxPreviewBytes)) return null;
   if (descriptor && !(await fs.lstat(directory)).isDirectory()) throw integrityError();
   const bytes = new ArrayBuffer(manifest.file.plaintextBytes);
   const content = Buffer.from(bytes);
@@ -301,6 +303,11 @@ async function previewReceivedFriendsFile({ directory, address, manifest: rawMan
     else if (!await useExistingFile(path.join(directory, descriptor.name),
       handle => verifyFile(handle, manifest, requireCurrent, signal, consume))) throw integrityError();
     check();
+    if (voice) {
+      if (!isFriendsVoiceFile(content, manifest.file.mediaType)) return null;
+      ready = true;
+      return { kind: 'voice', mediaType: manifest.file.mediaType, bytes };
+    }
     const image = inspectImage(content);
     if (!image) return null;
     ready = true;

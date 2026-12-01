@@ -6,6 +6,7 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const { inspectImage } = require('../../../../shared/image.mjs');
 const { maxFileBytes } = require('./friends-file-crypto.cjs');
+const { hasWebMDocType, isFriendsVoiceFile, maxVoiceBytes } = require('./friends-voice-file.cjs');
 const { persistFriendsSealedFile, readFriendsSealedManifestFromTransaction, verifyFriendsSealedFile } = require('./friends-sealed-file-store.cjs');
 const { projectFileManifest } = require('./dm-history-attachment.cjs');
 const { outgoingFriendsMediaDescriptor } = require('./friends-media-descriptor.cjs');
@@ -36,44 +37,6 @@ function hasMP4Brand(prefix) {
     if (prefix.toString('latin1', offset, offset + 3) === 'mp4') return true;
   }
   return false;
-}
-
-function ebmlWidth(firstByte) {
-  return firstByte ? Math.clz32(firstByte) - 23 : 0;
-}
-
-function readEbmlBounds(prefix, offset, limit) {
-  const width = ebmlWidth(prefix[offset]);
-  if (width === 0 || offset + width > limit) return null;
-  const data = offset + width;
-  const marker = 1 << (8 - width);
-  let size = prefix[offset] - marker;
-  let unknown = size === marker - 1;
-  for (let cursor = offset + 1; cursor < data; cursor++) {
-    size = size * 256 + prefix[cursor];
-    if (size > limit - data) return null;
-    unknown &&= prefix[cursor] === 255;
-  }
-  return !unknown && size <= limit - data ? { data, end: data + size } : null;
-}
-
-function hasWebMDocType(prefix) {
-  if (prefix.length < 12 || prefix.readUInt32BE(0) !== 0x1a45dfa3) return false;
-  const header = readEbmlBounds(prefix, 4, prefix.length);
-  if (!header) return false;
-  let matched = false;
-  for (let offset = header.data; offset < header.end;) {
-    const idWidth = ebmlWidth(prefix[offset]);
-    if (idWidth === 0 || idWidth > 4 || offset + idWidth >= header.end) return false;
-    const element = readEbmlBounds(prefix, offset + idWidth, header.end);
-    if (!element) return false;
-    if (idWidth === 2 && prefix.readUInt16BE(offset) === 0x4282) {
-      if (matched || element.end - element.data !== 4 || prefix.toString('latin1', element.data, element.end) !== 'webm') return false;
-      matched = true;
-    }
-    offset = element.end;
-  }
-  return matched;
 }
 
 // Container signatures categorize the history entry. Playback and preview
@@ -203,10 +166,72 @@ async function findLegacyFileId(storage, directory, scope, check) {
 
 // A path originates only in the native app file picker. Open that exact
 // regular file, check its identity and make all subsequent reads by handle.
-async function queueFriendsFileIntent({ storage, directory, sourcePath, profileId, peerId, deviceId, originAuthorization,
-  expectedPairRevision, requireCurrent, signal, now = Date.now }) {
+async function queueFriendsFileIntent({ sourcePath, ...options }) {
+  if (typeof sourcePath !== 'string' || !path.isAbsolute(sourcePath)) throw unavailable();
+  return queueFileIntent(options, check => withSelectedFile(sourcePath, check));
+}
+
+async function queueFriendsVoiceIntent({ voice, ...options }) {
+  if (!(voice?.bytes instanceof Uint8Array) || voice.bytes.byteLength === 0 || voice.bytes.byteLength > maxVoiceBytes) throw unavailable();
+  const bytes = Buffer.from(voice.bytes);
+  try {
+    if (!isFriendsVoiceFile(bytes, voice.mediaType)) throw unavailable();
+    const stat = { size: bytes.length, isFile: () => true };
+    const source = {
+      stat: () => stat,
+      read(target, offset, length, position) {
+        return { bytesRead: bytes.copy(target, offset, position, position + length) };
+      },
+    };
+    return await queueFileIntent(options, () => ({
+      source, plaintextBytes: bytes.length, mediaType: voice.mediaType, kind: 'voice',
+      originalName: voice.mediaType === 'audio/webm' ? 'voice.webm' : 'voice.ogg',
+      verify: () => {}, close: () => {},
+    }));
+  } finally { bytes.fill(0); }
+}
+
+async function withSelectedFile(sourcePath, check) {
+  const named = await fs.lstat(sourcePath, { bigint: true });
+  if (!named.isFile() || named.size > BigInt(maxFileBytes)) throw unavailable();
+  const source = await fs.open(sourcePath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
+  let prefix;
+  async function close() {
+    prefix?.fill(0);
+    await source.close();
+  }
+  try {
+    const selected = await source.stat({ bigint: true });
+    if (!selected.isFile() || selected.dev !== named.dev || selected.ino !== named.ino ||
+        selected.size !== named.size || selected.mtimeNs !== named.mtimeNs || selected.ctimeNs !== named.ctimeNs) throw unavailable();
+    prefix = Buffer.alloc(Math.min(Number(selected.size), mediaPrefixBytes));
+    await readSelectedPrefix(source, prefix, check);
+    const originalName = path.basename(sourcePath);
+    // Encrypt exactly the bytes used for classification from the opened file.
+    return {
+      source: {
+        stat: options => source.stat(options),
+        read(target, offset, length, position) {
+          if (position >= prefix.length) return source.read(target, offset, length, position);
+          return { bytesRead: prefix.copy(target, offset, position, position + length) };
+        },
+      },
+      plaintextBytes: Number(selected.size), ...classifySelectedFile(prefix, originalName), originalName, close,
+      async verify() {
+        const current = await source.stat({ bigint: true });
+        if (current.size !== selected.size || current.mtimeNs !== selected.mtimeNs || current.ctimeNs !== selected.ctimeNs) throw unavailable();
+      },
+    };
+  } catch (error) {
+    await close();
+    throw error;
+  }
+}
+
+async function queueFileIntent({ storage, directory, profileId, peerId, deviceId, originAuthorization,
+  expectedPairRevision, requireCurrent, signal, now = Date.now }, openSource) {
   if (![profileId, peerId, deviceId, originAuthorization].every(isId) || profileId === peerId ||
-      !positive(expectedPairRevision) || !path.isAbsolute(directory) || !path.isAbsolute(sourcePath) ||
+      !positive(expectedPairRevision) || !path.isAbsolute(directory) ||
       typeof requireCurrent !== 'function' || typeof now !== 'function') throw unavailable();
   let observedAt = 0;
   function check() {
@@ -225,37 +250,19 @@ async function queueFriendsFileIntent({ storage, directory, sourcePath, profileI
   }
   await storage.transaction(getFittingIndex);
   check();
-  const named = await fs.lstat(sourcePath, { bigint: true });
-  if (!named.isFile() || named.size > BigInt(maxFileBytes)) throw unavailable();
-  const source = await fs.open(sourcePath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
-  let prefix;
+  const selected = await openSource(check);
+  const { source, plaintextBytes, mediaType, kind, originalName } = selected;
   try {
-    const selected = await source.stat({ bigint: true });
-    if (!selected.isFile() || selected.dev !== named.dev || selected.ino !== named.ino ||
-        selected.size !== named.size || selected.mtimeNs !== named.mtimeNs || selected.ctimeNs !== named.ctimeNs) throw unavailable();
-    prefix = Buffer.alloc(Math.min(Number(selected.size), mediaPrefixBytes));
-    await readSelectedPrefix(source, prefix, check);
-    const originalName = path.basename(sourcePath);
-    const media = classifySelectedFile(prefix, originalName);
-    // Encrypt exactly the bytes used for classification from the opened file.
-    const selectedSource = {
-      stat: options => source.stat(options),
-      read(target, offset, length, position) {
-        if (position >= prefix.length) return source.read(target, offset, length, position);
-        return { bytesRead: prefix.copy(target, offset, position, position + length) };
-      },
-    };
     // The trusted storage opener owns this profile directory and its ancestors.
     await fs.mkdir(directory, { mode: 0o700 }).catch(error => { if (error.code !== 'EEXIST') throw error; });
     const fileId = newId();
     const messageId = newId();
-    await persistFriendsSealedFile({ directory, storage, ownerProfileId: profileId, source: selectedSource, requireCurrent: () => !!check(), signal,
+    await persistFriendsSealedFile({ directory, storage, ownerProfileId: profileId, source, requireCurrent: () => !!check(), signal,
       context: { fileId, messageId, originProfileId: profileId, originDeviceId: deviceId, originAuthorization,
-        peerProfileId: peerId, plaintextBytes: Number(selected.size), ...media, originalName },
+        peerProfileId: peerId, plaintextBytes, mediaType, kind, originalName },
       async commit(tx, manifest) {
         const index = await getFittingIndex(tx);
-        const current = await source.stat({ bigint: true });
-        if (current.size !== selected.size || current.mtimeNs !== selected.mtimeNs || current.ctimeNs !== selected.ctimeNs) throw unavailable();
+        await selected.verify();
         const intent = { deviceId, originAuthorization, peerId, pairRevision: expectedPairRevision, messageId, sentAtMs, attempts: [] };
         await tx.insertState(namespace, intentKey(profileId, fileId), Buffer.from(JSON.stringify(intent)));
         await tx.insertState(locatorNamespace, locatorKey(profileId, intent), Buffer.from(fileId, 'hex'));
@@ -267,8 +274,7 @@ async function queueFriendsFileIntent({ storage, directory, sourcePath, profileI
     });
     return { status: 'queued', messageId };
   } finally {
-    prefix?.fill(0);
-    await source.close();
+    await selected.close();
   }
 }
 
@@ -490,5 +496,5 @@ async function retireFriendsFileIntent(storage, profileId, fileId, cycleId, chec
   });
 }
 
-module.exports = { queueFriendsFileIntent, retryFriendsFileIntent, queueFriendsFileRecovery, listFriendsFileIntents, reserveFriendsFileAttempt, retireFriendsFileIntent,
+module.exports = { queueFriendsFileIntent, queueFriendsVoiceIntent, retryFriendsFileIntent, queueFriendsFileRecovery, listFriendsFileIntents, reserveFriendsFileAttempt, retireFriendsFileIntent,
   hasActiveFriendsFileCycle, readFileIntentPairState, readStoredDMOutgoingFile };

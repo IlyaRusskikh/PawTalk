@@ -8,7 +8,7 @@ import { FriendsAttachmentThumbnail, useFriendsAttachmentThumbnails } from './Fr
 import { FriendsAlternateDevicesDialog, type FriendsAlternateDeviceAccess, type FriendsAlternateInvitationAccess } from './FriendsAlternateDevicesDialog';
 import { FriendsConversationBookmarks } from './FriendsConversationBookmarks';
 import { FriendsDirectory, type FriendsDirectoryAccess } from './FriendsDirectory';
-import { FriendsDraftEditor, type FriendsAddressedSendTarget, type FriendsReplyTarget } from './FriendsDraftEditor';
+import { FriendsDraftEditor, friendsVoiceLimit, type FriendsAddressedSendTarget, type FriendsReplyTarget } from './FriendsDraftEditor';
 import { FriendsHistorySearch, FriendsRailSearchButton, type FriendsHistorySearchTarget } from './FriendsHistorySearch';
 import { FriendsInteractiveCard, type FriendsInteractiveAction, type FriendsInteractiveCreation } from './FriendsInteractiveCard';
 import { FriendsDeliveryButton, FriendsDeliveryDialog, FriendsRelayDiagnosticsDialog } from './FriendsMessageDelivery';
@@ -22,6 +22,7 @@ import { MessageText } from './MessageText';
 import { Modal } from './Modal';
 import { PollDialog } from './PollDialog';
 import { Button } from './ui/Button';
+import { VoicePlayer } from './VoicePlayer';
 
 export type FriendsHistoryAccess = {
   list(cursor: string | null): Promise<FriendsConversationPage>;
@@ -140,8 +141,76 @@ function historyKey({ messageId, direction = 'incoming' }: { messageId: string; 
 
 function canPreviewAttachment(item: HistoryItem | undefined) {
   const file = item?.attachment;
-  return !!file && item.attachmentDownload === undefined && file.bytes > 0 && file.bytes <= previewImageLimit &&
+  return !!file && file.kind !== 'voice' && item.attachmentDownload === undefined && file.bytes > 0 && file.bytes <= previewImageLimit &&
     (previewImageTypes.has(file.mediaType) || /\.(?:png|jpe?g|webp)$/i.test(file.name));
+}
+
+function voiceAttachmentType(item: HistoryItem | undefined): FriendsVoiceMediaType | undefined {
+  const file = item?.attachment;
+  if (!file || file.kind !== 'voice' || item.attachmentDownload !== undefined ||
+      !Number.isSafeInteger(file.bytes) || file.bytes < 1 || file.bytes > friendsVoiceLimit) return;
+  if (file.mediaType === 'audio/webm' && /\.webm$/i.test(file.name)) return 'audio/webm';
+  if (file.mediaType === 'audio/ogg' && /\.ogg$/i.test(file.name)) return 'audio/ogg';
+}
+
+function FriendsVoiceAttachment({ mediaType, byteCount, loadPreview, onClear, disabled }: {
+  mediaType: FriendsVoiceMediaType;
+  byteCount: number;
+  loadPreview(): Promise<FriendsAttachmentPreviewResult | { status: 'busy' }>;
+  onClear: FriendsHistoryAccess['onClear'];
+  disabled: boolean;
+}) {
+  const container = useRef<HTMLDivElement>(null);
+  const objectUrl = useRef<string>(undefined);
+  const active = useRef(false);
+  useLayoutEffect(() => {
+    active.current = true;
+    const node = container.current;
+    function retire() {
+      active.current = false;
+      const audio = node?.querySelector('audio');
+      if (audio?.hasAttribute('src')) {
+        audio.pause();
+        audio.removeAttribute('src');
+        audio.load();
+      }
+      if (objectUrl.current) {
+        URL.revokeObjectURL(objectUrl.current);
+        objectUrl.current = undefined;
+      }
+    }
+    function visibilityChanged() { if (document.hidden) retire(); }
+    const unsubscribe = onClear(retire);
+    window.addEventListener('blur', retire);
+    document.addEventListener('visibilitychange', visibilityChanged);
+    return () => {
+      retire();
+      unsubscribe();
+      window.removeEventListener('blur', retire);
+      document.removeEventListener('visibilitychange', visibilityChanged);
+    };
+  }, [onClear]);
+
+  async function load() {
+    const current = () => active.current && !document.hidden && document.hasFocus();
+    const failure = () => Error(t('Не удалось воспроизвести запись.'));
+    if (!current()) throw failure();
+    const result = await loadPreview();
+    if (result.status !== 'ready' || !(result.bytes instanceof ArrayBuffer)) throw failure();
+    const bytes = new Uint8Array(result.bytes);
+    try {
+      if (!current() || !('kind' in result) || result.kind !== 'voice' || result.mediaType !== mediaType ||
+          bytes.byteLength !== byteCount || bytes.byteLength < 1 || bytes.byteLength > friendsVoiceLimit) throw failure();
+      const src = URL.createObjectURL(new Blob([result.bytes], { type: result.mediaType }));
+      if (objectUrl.current) URL.revokeObjectURL(objectUrl.current);
+      objectUrl.current = src;
+      return src;
+    } finally {
+      bytes.fill(0);
+    }
+  }
+
+  return <div ref={container} className="chat-voice"><VoicePlayer load={load} disabled={disabled}/></div>;
 }
 
 function attachmentAvailability(item: HistoryItem | undefined, time: number) {
@@ -1435,6 +1504,28 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
     return { status: result.status === 'busy' ? 'unavailable' : result.status };
   }
 
+  const queueVoice = window.desktop?.queueFriendsVoice;
+  async function queueCurrentVoice(input: Parameters<NonNullable<typeof queueVoice>>[0]): Promise<FriendsAttachmentQueueResult> {
+    if (!queueVoice || !open || view?.kind !== 'conversation' || view.status !== 'ready' ||
+        view.peerId !== input.peerId || view.attachmentToken !== input.token) return { status: 'unavailable' };
+    const result = await queueAttachmentAndRefresh(view, input.token, () => queueVoice(input));
+    return { status: result.status === 'busy' ? 'unavailable' : result.status };
+  }
+
+  async function loadCurrentVoice(peerId: string, target: FriendsReplyTarget, mediaType: FriendsVoiceMediaType) {
+    if (!previewAttachment || !view || view.kind === 'list' || view.status !== 'ready' || view.peerId !== peerId ||
+        voiceAttachmentType(timelineItems?.get(historyKey(target))) !== mediaType) return { status: 'unavailable' as const };
+    let raw: ArrayBuffer | undefined;
+    const result = await runHistoryOperation(async () => {
+      const response = await previewAttachment({ peerId, messageId: target.messageId,
+        ...(target.direction === 'outgoing' && { direction: 'outgoing' as const }) });
+      if (response.status === 'ready' && response.bytes instanceof ArrayBuffer) raw = response.bytes;
+      return response;
+    });
+    if (result.status !== 'ready' && raw) new Uint8Array(raw).fill(0);
+    return result;
+  }
+
   function queueAttachmentAndRefresh(selected: HistoryView, token: string, queue: () => Promise<FriendsAttachmentQueueResult>,
     onSettled?: (result: 'queued' | 'failed') => void) {
     const { peerId } = selected;
@@ -2186,11 +2277,17 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
                 ? attachmentPreview : null;
               const previewExpanded = preview !== null && preview.status !== 'failed';
               const previewId = `${rowId}-attachment-preview`;
+              const voiceType = previewAttachment && view.status === 'ready' ? voiceAttachmentType(item) : undefined;
               const smallKey = thumbnailPeerId ? thumbnailKey(thumbnailPeerId, item) : null;
               const thumbnail = showThumbnails && !previewExpanded && smallKey ? thumbnails.get(smallKey) : null;
               const body = item.attachment ? <div className="chat-file friends-attachment">
                 <div className="member-message-text"><bdi>{item.attachment.name}</bdi>{' · '}
                   <small>{Math.ceil(item.attachment.bytes / 1024)} {t('КБ')}</small></div>
+                {voiceType && <FriendsVoiceAttachment
+                  key={JSON.stringify([view.peerId, view.deliveryToken, key, item.attachment.name, item.attachment.bytes, voiceType])}
+                  mediaType={voiceType} byteCount={item.attachment.bytes} onClear={onClear}
+                  disabled={writingConversation || searching}
+                  loadPreview={() => loadCurrentVoice(view.peerId, { messageId: item.messageId, direction: item.direction ?? 'incoming' }, voiceType)}/>}
                 {thumbnail && <FriendsAttachmentThumbnail thumbnail={thumbnail} bindImage={bindThumbnail}/>}
                 {(canDownload || canRecoverAttachment || canSaveAttachment || canPreview) && <div className="friends-attachment-actions">
                   {canDownload && <Button type="button" aria-disabled={writingConversation || searching || undefined}
@@ -2334,6 +2431,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
               openRelayNodes();
             } : undefined}
             queueAttachment={queueAttachment && open && queueCurrentAttachment} attachmentToken={view.attachmentToken}
+            queueVoice={queueVoice && open && view.status === 'ready' ? queueCurrentVoice : undefined}
             createInteractive={canCreateInteractive ? openInteractiveEditor : undefined}
             reply={replyScope && replyItem ? { target: replyScope.target, text: replyItem.attachment?.name ?? replyItem.text,
               ...(replyItem.attachment && { attachment: true }) } : undefined}

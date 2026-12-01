@@ -6,12 +6,14 @@ import { MessageText } from './MessageText';
 import { Modal } from './Modal';
 import { t } from './i18n';
 import { Button } from './ui/Button';
+import { VoiceComposer, type VoiceDraft } from './VoiceComposer';
 
 const draftLimit = 4096;
+export const friendsVoiceLimit = 1_900_000;
 export type FriendsReplyTarget = { messageId: string; direction: 'incoming' | 'outgoing' };
 export type FriendsAddressedSendTarget = FriendsAlternateSendTarget & { kind: 'device' | 'standby' };
 
-export function FriendsDraftEditor({ peerId, token, initialText, save, send, sendToken, deliveryRouteMissing, deliveryDiagnostics, openRelayNodes, queueAttachment, attachmentToken,
+export function FriendsDraftEditor({ peerId, token, initialText, save, send, sendToken, deliveryRouteMissing, deliveryDiagnostics, openRelayNodes, queueAttachment, queueVoice, attachmentToken,
   createInteractive, reply, onCancelReply, onClear, onUnavailable, openAlternateDevices, alternateSend, onTypingInput }: {
   peerId: string;
   token: string;
@@ -23,6 +25,7 @@ export function FriendsDraftEditor({ peerId, token, initialText, save, send, sen
   deliveryDiagnostics?: { open(trigger: HTMLButtonElement): void; disabled: boolean };
   openRelayNodes?(): void;
   queueAttachment?: NonNullable<Window['desktop']>['queueFriendsAttachment'];
+  queueVoice?: NonNullable<Window['desktop']>['queueFriendsVoice'];
   attachmentToken?: string;
   createInteractive?(kind: 'poll' | 'checklist'): void;
   openAlternateDevices?(trigger: HTMLButtonElement): void;
@@ -43,6 +46,9 @@ export function FriendsDraftEditor({ peerId, token, initialText, save, send, sen
     'idle' | 'sending' | 'queued' | 'recovered' | 'retry-ready' | 'signal-recovery-required' | 'error'
   >('idle');
   const [attachmentStatus, setAttachmentStatus] = useState<'idle' | 'selecting' | 'queued' | 'error'>('idle');
+  const [voice, setVoice] = useState<{ peerId: string; attachmentToken: string }>();
+  const voiceScope = useRef<typeof voice>(undefined);
+  const [voiceStatus, setVoiceStatus] = useState<'idle' | 'queuing' | 'queued' | 'error'>('idle');
   const [showPreview, setShowPreview] = useState(false);
   const [alternateChoice, setAlternateChoice] = useState<FriendsAddressedSendTarget>();
   const alternateButton = useRef<HTMLButtonElement>(null);
@@ -64,6 +70,8 @@ export function FriendsDraftEditor({ peerId, token, initialText, save, send, sen
   const deliveryHint = deliveryRouteMissing ? t('Для этого контакта не выбран узел доставки. Черновик сохраняется на этом устройстве.') :
     canSend ? null : t('Отправка пока недоступна. Черновик сохраняется на этом устройстве.');
   const canAttach = Boolean(queueAttachment && attachmentToken);
+  const canRecord = Boolean(queueVoice && attachmentToken);
+  const recording = canRecord && !!voice && voice.peerId === peerId && voice.attachmentToken === attachmentToken;
   const canSendAlternate = canSend && !!alternateSend && !reply;
   const showAlternateConfirm = canSendAlternate && alternateChoice !== undefined && alternateSend?.targets.includes(alternateChoice);
 
@@ -96,20 +104,34 @@ export function FriendsDraftEditor({ peerId, token, initialText, save, send, sen
       generation.current++;
       scope.current++;
       attachmentScope.current++;
+      voiceScope.current = undefined;
+    }
+    function clear() {
+      invalidate();
+      setVoice(undefined);
+      setVoiceStatus('idle');
     }
     function visibilityChanged() {
-      if (document.hidden) invalidate();
+      if (document.hidden) clear();
     }
-    const unsubscribe = onClear(invalidate);
-    window.addEventListener('blur', invalidate);
+    const unsubscribe = onClear(clear);
+    window.addEventListener('blur', clear);
     document.addEventListener('visibilitychange', visibilityChanged);
     return () => {
       invalidate();
       unsubscribe();
-      window.removeEventListener('blur', invalidate);
+      window.removeEventListener('blur', clear);
       document.removeEventListener('visibilitychange', visibilityChanged);
     };
   }, [onClear]);
+
+  useLayoutEffect(() => {
+    if (voiceScope.current && !recording) {
+      voiceScope.current = undefined;
+      setVoice(undefined);
+      setVoiceStatus('idle');
+    }
+  }, [recording]);
 
   useLayoutEffect(() => {
     if (previousToken.current === token) return;
@@ -142,7 +164,7 @@ export function FriendsDraftEditor({ peerId, token, initialText, save, send, sen
 
   async function submit(alternate?: FriendsAddressedSendTarget) {
     const submitted = draft.current;
-    if (!send || !sendToken || sendPending.current || attachmentPending.current || !submitted.text.trim() ||
+    if (!send || !sendToken || sendPending.current || attachmentPending.current || voiceScope.current || !submitted.text.trim() ||
         (alternate ? !canSendAlternate || !alternateSend?.targets.includes(alternate) : !!showAlternateConfirm) ||
         !active.current || document.hidden || !document.hasFocus()) return;
     const current = scope.current;
@@ -176,7 +198,7 @@ export function FriendsDraftEditor({ peerId, token, initialText, save, send, sen
   }
 
   async function pickAttachment() {
-    if (!queueAttachment || !attachmentToken || attachmentPending.current || sendPending.current ||
+    if (!queueAttachment || !attachmentToken || attachmentPending.current || sendPending.current || voiceScope.current ||
         !active.current || document.hidden || !document.hasFocus()) return;
     const current = attachmentScope.current;
     const mayDisplay = () => active.current && current === attachmentScope.current && !document.hidden && document.hasFocus();
@@ -190,6 +212,63 @@ export function FriendsDraftEditor({ peerId, token, initialText, save, send, sen
     } catch {
       if (mayDisplay()) setAttachmentStatus('error');
     } finally {
+      attachmentPending.current = false;
+    }
+  }
+
+  function startVoice() {
+    if (!queueVoice || !attachmentToken || voiceScope.current || attachmentPending.current || sendPending.current ||
+        !active.current || document.hidden || !document.hasFocus()) return;
+    const current = { peerId, attachmentToken };
+    voiceScope.current = current;
+    setVoice(current);
+    setVoiceStatus('idle');
+    onTypingInput?.(false);
+  }
+
+  function cancelVoice() {
+    if (attachmentPending.current) return;
+    voiceScope.current = undefined;
+    setVoice(undefined);
+    setVoiceStatus('idle');
+    if (showPreview) previewButton.current?.focus();
+    else input.current?.focus();
+  }
+
+  async function queueRecordedVoice({ file }: VoiceDraft) {
+    const current = voiceScope.current;
+    if (!queueVoice || !current || current !== voice || current.peerId !== peerId || current.attachmentToken !== attachmentToken ||
+        attachmentPending.current || sendPending.current || !active.current || document.hidden || !document.hasFocus()) return;
+    const mediaType = file.type;
+    if ((mediaType !== 'audio/webm' && mediaType !== 'audio/ogg') || file.size < 1 || file.size > friendsVoiceLimit) {
+      setVoiceStatus('error');
+      return;
+    }
+    const mayUseRecording = () => active.current && voiceScope.current === current && !document.hidden && document.hasFocus();
+    attachmentPending.current = true;
+    setVoiceStatus('queuing');
+    let bytes: Uint8Array | undefined;
+    try {
+      bytes = new Uint8Array(await file.arrayBuffer());
+      if (!mayUseRecording()) return;
+      if (bytes.byteLength !== file.size || bytes.byteLength > friendsVoiceLimit) {
+        setVoiceStatus('error');
+        return;
+      }
+      const result = await queueVoice({ peerId, token: current.attachmentToken, mediaType, bytes });
+      if (!mayUseRecording()) return;
+      if (result.status === 'locked') onUnavailable();
+      else if (result.status === 'queued') {
+        voiceScope.current = undefined;
+        setVoice(undefined);
+        setVoiceStatus('queued');
+        if (showPreview) previewButton.current?.focus();
+        else input.current?.focus();
+      } else setVoiceStatus('error');
+    } catch {
+      if (mayUseRecording()) setVoiceStatus('error');
+    } finally {
+      bytes?.fill(0);
       attachmentPending.current = false;
     }
   }
@@ -211,7 +290,8 @@ export function FriendsDraftEditor({ peerId, token, initialText, save, send, sen
     setAlternateChoice(undefined);
   }
 
-  return <><form className="form-fields friends-draft-editor" aria-busy={sendStatus === 'sending' || attachmentStatus === 'selecting' || undefined}
+  return <><form className="form-fields friends-draft-editor"
+    aria-busy={sendStatus === 'sending' || attachmentStatus === 'selecting' || voiceStatus === 'queuing' || undefined}
     onSubmit={event => { event.preventDefault(); void submit(); }}>
     {canSend && reply && <div className="member-compose-context chat-reply-draft">
       <Icon name="reply" size={16}/>
@@ -232,7 +312,7 @@ export function FriendsDraftEditor({ peerId, token, initialText, save, send, sen
       }}>
         {canAttach && <div className="chat-attachment-control">
           <button type="button" className="chat-attach" aria-label={t('Прикрепить файл')} title={t('Прикрепить файл')}
-            aria-disabled={attachmentStatus === 'selecting' || sendStatus === 'sending' || undefined}
+            aria-disabled={attachmentStatus === 'selecting' || sendStatus === 'sending' || recording || undefined}
             onClick={() => void pickAttachment()}><Icon name="plus" size={22}/></button>
         </div>}
         <button ref={previewButton} type="button" className="chat-preview-toggle icon-button"
@@ -249,7 +329,9 @@ export function FriendsDraftEditor({ peerId, token, initialText, save, send, sen
             const next = event.target.value;
             if (!sendPending.current) {
               setSendStatus('idle');
-              if (active.current && next !== draft.current.text && next.length <= draftLimit) onTypingInput?.(Boolean(next.trim()));
+              if (!voiceScope.current && active.current && next !== draft.current.text && next.length <= draftLimit) {
+                onTypingInput?.(Boolean(next.trim()));
+              }
             }
             void persist(next);
           }}
@@ -272,8 +354,12 @@ export function FriendsDraftEditor({ peerId, token, initialText, save, send, sen
       <Button type="button" onClick={() => createInteractive('checklist')}>{t('Интерактивный список')}</Button>
       <Button type="button" onClick={() => createInteractive('poll')}>{t('Создать опрос')}</Button>
     </div>}
-    {canSend && <div className="friends-draft-send-actions">
-        <Button type="submit" variant="primary" disabled={!text.trim() || sendStatus === 'sending' || attachmentStatus === 'selecting'}>{t('Отправить')}</Button>
+    {recording && <VoiceComposer busy={voiceStatus === 'queuing'} onCancel={cancelVoice}
+      onSend={value => void queueRecordedVoice(value)}/>}
+    {!recording && (canSend || canRecord) && <div className="friends-draft-send-actions">
+        {canSend && <Button type="submit" variant="primary" disabled={!text.trim() || sendStatus === 'sending' || attachmentStatus === 'selecting'}>{t('Отправить')}</Button>}
+        {canRecord && <Button type="button" disabled={attachmentStatus === 'selecting' || sendStatus === 'sending'}
+          onClick={startVoice}><Icon name="mic" size={18}/>{t('Записать голосовое')}</Button>}
         {canSendAlternate && alternateSend?.targets.map(target => <Button key={target.kind} type="button" className="friends-alternate-send"
           aria-haspopup="dialog" disabled={!text.trim() || sendStatus === 'sending' || attachmentStatus === 'selecting'}
           onClick={event => {
@@ -307,6 +393,8 @@ export function FriendsDraftEditor({ peerId, token, initialText, save, send, sen
     {sendStatus === 'error' && <p className="text-error" role="alert">{t('Не удалось добавить сообщение в очередь.')}</p>}
     {attachmentStatus === 'queued' && <p role="status">{t('Файл добавлен в очередь.')}</p>}
     {attachmentStatus === 'error' && <p className="text-error" role="alert">{t('Не удалось добавить файл в очередь.')}</p>}
+    {voiceStatus === 'queued' && <p role="status">{t('Сообщение добавлено в очередь.')}</p>}
+    {voiceStatus === 'error' && <p className="text-error" role="alert">{t('Не удалось добавить сообщение в очередь.')}</p>}
     {status === 'saving' && <p role="status">{t('Сохраняем…')}</p>}
     {status === 'saved' && <p role="status">{t('Черновик сохранён.')}</p>}
     {status === 'error' && <>

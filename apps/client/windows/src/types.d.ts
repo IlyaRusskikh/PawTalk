@@ -78,8 +78,11 @@ type FriendsReplyTarget = { messageId: string; direction: 'incoming' | 'outgoing
 type FriendsReplyPreview = FriendsReplyTarget & ({ status: 'available'; preview: string; attachment?: true } | { status: 'unavailable' });
 type FriendsAttachment = { name: string; bytes: number; mediaType: string; kind: 'file' | 'image' | 'video' | 'voice' };
 type FriendsAttachmentSaveResult = { status: 'saved' | 'cancelled' | 'none' | 'locked' | 'unavailable' };
+type FriendsVoiceMediaType = 'audio/webm' | 'audio/ogg';
 type FriendsAttachmentPreviewResult = {
   status: 'ready'; mediaType: 'image/png' | 'image/jpeg' | 'image/webp'; bytes: ArrayBuffer;
+} | {
+  status: 'ready'; kind: 'voice'; mediaType: FriendsVoiceMediaType; bytes: ArrayBuffer;
 } | { status: 'none' | 'unavailable' | 'locked' };
 type FriendsAttachmentQueueResult = { status: 'queued' | 'cancelled' | 'none' | 'locked' | 'unavailable' };
 type FriendsAttachmentRetryResult = { status: 'queued' | 'none' | 'locked' | 'unavailable' };
@@ -259,6 +262,7 @@ interface Window {
     previewFriendsAttachment?(input: { peerId: string; messageId: string; direction?: 'outgoing'; thumbnail?: true }): Promise<FriendsAttachmentPreviewResult>;
     requestFriendsAttachmentDownload?(input: { peerId: string; messageId: string; recover?: true }): Promise<FriendsAttachmentDownloadResult>;
     queueFriendsAttachment?(input: { peerId: string; token: string }): Promise<FriendsAttachmentQueueResult>;
+    queueFriendsVoice?(input: { peerId: string; token: string; mediaType: FriendsVoiceMediaType; bytes: Uint8Array }): Promise<FriendsAttachmentQueueResult>;
     actOnFriendsInteractiveMessage?(input: { peerId: string; token: string; messageId: string; direction: 'incoming' | 'outgoing';
       action: import('./FriendsInteractiveCard').FriendsInteractiveAction }): Promise<{ status: 'queued' } | Exclude<FriendsHistoryPage, { status: 'ready' }>>;
     createFriendsInteractiveMessage?(input: { peerId: string; token: string; operationId: string;

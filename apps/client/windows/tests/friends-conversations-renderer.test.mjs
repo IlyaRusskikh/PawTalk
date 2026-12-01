@@ -21,6 +21,7 @@ import { FriendsContactCardVerifier } from '/src/FriendsContactCardDialog.tsx';
 import { PollDialog } from '/src/PollDialog.tsx';
 import { ChecklistDialog } from '/src/Checklist.tsx';
 import { FriendsProfile, getFriendsProfileAccess } from '/src/FriendsProfile.tsx';
+import { FriendsConversations } from '/src/FriendsConversations.tsx';
 import { FriendsNotificationDialog } from '/src/FriendsNotificationDialog.tsx';
 import { initializeLanguage } from '/src/i18n.ts';
 import { applyTheme, defaultTheme } from '/src/theme.ts';
@@ -5146,8 +5147,158 @@ async function runSharedPinsActions() {
   }
 }
 
+async function runFriendsVoiceActions() {
+  const host = document.createElement('div');
+  document.body.append(host);
+  const renderer = createRoot(host);
+  const oldDesktop = window.desktop;
+  const restores = [];
+  function override(target, name, value) {
+    const original = Object.getOwnPropertyDescriptor(target, name);
+    Object.defineProperty(target, name, { configurable:true, value });
+    restores.push(() => original ? Object.defineProperty(target, name, original) : delete target[name]);
+  }
+  const opens = [], reads = [], queues = [], clears = new Set(), urls = [], revoked = [];
+  const recorded = [0x1a, 0x45, 0xdf, 0xa3];
+  const attachmentToken = '2'.repeat(32);
+  const messageId = 'c'.repeat(64);
+  const draft = 'A text draft beside the voice message';
+  let trackCount = 0, stopped = 0, recordingBytes = new Uint8Array(recorded), openedByClick = 0;
+  override(navigator.mediaDevices, 'getUserMedia', async options => {
+    check(options.audio === true, 'Voice recording requested media beyond its audio contract');
+    trackCount++;
+    return { getTracks: () => [{ stop() { stopped++; } }] };
+  });
+  override(window, 'MediaRecorder', class {
+    static isTypeSupported(type) { return type.startsWith('audio/webm'); }
+    state = 'inactive';
+    start() { this.state = 'recording'; }
+    stop() {
+      if (this.state !== 'recording') return;
+      this.state = 'inactive';
+      queueMicrotask(() => {
+        this.ondataavailable({ data:new Blob([recordingBytes]) });
+        this.onstop();
+      });
+    }
+  });
+  override(window, 'AudioContext', class {
+    state = 'running';
+    async resume() {}
+    async close() { this.state = 'closed'; }
+    createAnalyser() { return { fftSize:0, getByteTimeDomainData: data => data.fill(128) }; }
+    createMediaStreamSource() { return { connect() {} }; }
+    createMediaElementSource() { return { connect() {}, disconnect() {} }; }
+    createGain() { return { gain:{ value:0 }, connect() {}, disconnect() {} }; }
+  });
+  override(HTMLMediaElement.prototype, 'play', async function() { openedByClick++; });
+  const realCreate = URL.createObjectURL.bind(URL);
+  const realRevoke = URL.revokeObjectURL.bind(URL);
+  override(URL, 'createObjectURL', blob => {
+    const url = realCreate(blob);
+    urls.push({ type:blob.type, url });
+    return url;
+  });
+  override(URL, 'revokeObjectURL', url => { revoked.push(url); realRevoke(url); });
+  window.desktop = { ...oldDesktop, queueFriendsVoice: input => {
+    const { bytes, ...scope } = input;
+    return deferred(queues, [{ ...scope, bytes:[...bytes] }]);
+  } };
+  const onClear = callback => { clears.add(callback); return () => clears.delete(callback); };
+  const props = {
+    list: () => { throw Error('Unexpected voice list'); },
+    read: () => { throw Error('Unexpected voice history read'); },
+    open: (...args) => deferred(opens, args),
+    previewAttachment: (...args) => deferred(reads, args),
+    async saveDraft() { throw Error('Voice queue touched the text draft'); },
+    runConversationOperation: operation => operation(),
+    onClear,
+  };
+  const voice = { name:'voice.webm', mediaType:'audio/webm', bytes:recorded.length, kind:'voice' };
+  const page = { status:'ready', peerId, attachmentToken, draftToken:'3'.repeat(32), draft, nextCursor:null,
+    items:[
+      { messageId, text:voice.name, sequence:1, attachment:voice },
+      { messageId:'d'.repeat(64), text:'voice.mp4', sequence:2, attachment:{ ...voice, name:'voice.mp4' } },
+      { messageId:'e'.repeat(64), text:'other.webm', sequence:3, attachment:{ ...voice, name:'other.webm', kind:'file' } },
+    ],
+  };
+  const rec = () => [...host.querySelectorAll('button')].find(button => button.textContent.trim() === 'Записать голосовое');
+  const mic = () => host.querySelector('.voice-composer .voice-stop:not([disabled])');
+  const send = () => host.querySelector('.voice-composer .voice-send:not([disabled])');
+  const draftText = () => host.querySelector('.friends-draft-editor textarea')?.value;
+  const render = notificationTarget => renderer.render(createElement(FriendsConversations, { ...props, notificationTarget }));
+  try {
+    render({ peerId, messageId });
+    const opening = await request(opens, 0, [peerId, null]);
+    render();
+    opening.resolve(page);
+    await until(rec, 'Verified attachment token did not offer recording');
+    check(trackCount === 0 && reads.length === 0 && host.querySelectorAll('.friends-attachment .voice-player').length === 1,
+      'Voice recording/playback started early or an incompatible MIME/suffix/kind got a player');
+    rec().click();
+    await until(mic, 'Explicit recording did not start the audio recorder');
+    send().click();
+    const queued = await request(queues, 0, [{ peerId, token:attachmentToken, mediaType:'audio/webm', bytes:recorded }]);
+    check(draftText() === draft, 'Recording or queueing cleared the text draft');
+    queued.resolve({ status:'queued' });
+    (await request(opens, 1, [peerId, null])).resolve(page);
+    await until(() => rec() && !host.querySelector('.voice-composer'), 'Successful queue retained the recording');
+    check(draftText() === draft && stopped > 0, 'Queued voice overwrote the parked draft or retained a microphone');
+
+    recordingBytes = new Uint8Array(1900001);
+    rec().click();
+    await until(mic, 'Second explicit recording did not start');
+    send().click();
+    await until(() => host.querySelector('.friends-draft-editor [role=alert]')?.textContent.includes('Не удалось добавить'),
+      'The oversized recording did not fail before the attachment queue');
+    check(queues.length === 1, 'An oversized voice recording entered the queue');
+    host.querySelector('.voice-composer [aria-label="Удалить запись"]').click();
+
+    const play = () => host.querySelector('.friends-attachment .voice-play:not([disabled])');
+    (await until(play, 'Missing explicit audio play control')).click();
+    const malformed = new Uint8Array(recorded);
+    (await request(reads, 0, [{ peerId, messageId }])).resolve({ status:'ready', mediaType:'audio/webm', bytes:malformed.buffer });
+    await until(() => host.querySelector('.friends-attachment .voice-player [role=alert]'), 'Audio with missing voice kind was accepted');
+    check(openedByClick === 0 && malformed.every(byte => byte === 0), 'Unsupported audio played or kept its buffer');
+    (await until(play, 'Missing retry after rejected audio')).click();
+    const good = new Uint8Array(recorded);
+    (await request(reads, 1, [{ peerId, messageId }])).resolve({ status:'ready', kind:'voice', mediaType:'audio/webm', bytes:good.buffer });
+    await until(() => openedByClick === 1, 'Explicit authenticated audio preview did not reach VoicePlayer');
+    const audioUrl = urls.at(-1).url;
+    check(good.every(byte => byte === 0) && !revoked.includes(audioUrl), 'Playback did not relinquish the preview buffer');
+
+    const beforeBlur = stopped;
+    recordingBytes = new Uint8Array(recorded);
+    rec().click();
+    await until(mic, 'Pending microphone did not start for blur check');
+    window.dispatchEvent(new Event('blur'));
+    await until(() => stopped > beforeBlur && !host.querySelector('.voice-composer') && revoked.includes(audioUrl),
+      'Blur retained a microphone or plaintext playback URL');
+    check(queues.length === 1 && reads.length === 2, 'Blur performed a new media operation');
+
+    render({ peerId:secondPeer, messageId });
+    const switched = await request(opens, 2, [secondPeer, null]);
+    render();
+    switched.resolve({ ...page, peerId:secondPeer });
+    (await until(play, 'Switched peer did not offer authorized playback')).click();
+    const late = await request(reads, 2, [{ peerId:secondPeer, messageId }]);
+    const lateBytes = new Uint8Array(recorded);
+    const beforeLock = urls.length;
+    for (const clear of [...clears]) clear();
+    late.resolve({ status:'ready', kind:'voice', mediaType:'audio/webm', bytes:lateBytes.buffer });
+    await until(() => !host.querySelector('.friends-attachment') && lateBytes.every(byte => byte === 0),
+      'Lock retained or failed to clear an in-flight voice preview');
+    check(urls.length === beforeLock && openedByClick === 1, 'A late preview created a playback URL after lock');
+  } finally {
+    flushSync(() => renderer.unmount());
+    window.desktop = oldDesktop;
+    for (const restore of restores.reverse()) restore();
+    host.remove();
+  }
+}
+
 const result = document.getElementById('test-result');
-run().then(runInteractiveCardActions).then(runInteractiveCreationForms).then(runFirstContactActions).then(runOwnInvitationActions).then(runPeerProfileActions).then(runFirstDeviceUnavailable).then(runIdentityRecovery).then(runNotificationTargetNavigation).then(runWindowsNotificationAvailability).then(runAuthenticatedTextMutationActions).then(runFriendsTypingLifecycle).then(runSharedPinsActions).then(() => {
+run().then(runInteractiveCardActions).then(runInteractiveCreationForms).then(runFirstContactActions).then(runOwnInvitationActions).then(runPeerProfileActions).then(runFirstDeviceUnavailable).then(runIdentityRecovery).then(runNotificationTargetNavigation).then(runWindowsNotificationAvailability).then(runAuthenticatedTextMutationActions).then(runFriendsTypingLifecycle).then(runSharedPinsActions).then(runFriendsVoiceActions).then(() => {
   result.textContent = 'FRIENDS_RENDERER_PASS';
 }, error => {
   result.textContent = 'FRIENDS_RENDERER_FAIL: ' + error.message;

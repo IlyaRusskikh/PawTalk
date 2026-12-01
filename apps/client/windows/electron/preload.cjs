@@ -77,6 +77,18 @@ contextBridge.exposeInMainWorld('desktop', {
   requestFriendsAttachmentDownload: input => ipcRenderer.invoke('friends-attachment-request-download', input),
   previewFriendsAttachment: input => ipcRenderer.invoke('friends-attachment-preview', input),
   queueFriendsAttachment: input => ipcRenderer.invoke('friends-attachment-queue', input),
+  queueFriendsVoice: async input => {
+    const { peerId, token, mediaType, bytes } = input ?? {};
+    if (typeof peerId !== 'string' || !/^[a-f0-9]{64}$/.test(peerId) ||
+        typeof token !== 'string' || !/^[a-f0-9]{32}$/.test(token) ||
+        !['audio/webm', 'audio/ogg'].includes(mediaType) || !(bytes instanceof Uint8Array) ||
+        !(bytes.buffer instanceof ArrayBuffer) || bytes.byteLength === 0 || bytes.byteLength > 1_900_000) {
+      return { status: 'unavailable' };
+    }
+    const owned = new Uint8Array(bytes);
+    try { return await ipcRenderer.invoke('friends-voice-queue', { peerId, token, mediaType, bytes: owned }); }
+    finally { owned.fill(0); }
+  },
   actOnFriendsInteractiveMessage: input => ipcRenderer.invoke('friends-interactive-act', input),
   createFriendsInteractiveMessage: input => ipcRenderer.invoke('friends-interactive-create', input),
   retryFriendsAttachment: input => ipcRenderer.invoke('friends-attachment-retry', input),

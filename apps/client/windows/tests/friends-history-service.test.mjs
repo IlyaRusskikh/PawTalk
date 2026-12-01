@@ -1705,6 +1705,43 @@ test('an attachment token queues the native file after modal refocus without tou
   assert.equal(stage.mock.callCount(), 0);
 });
 
+test('voice queue uses the exact foreground attachment lease and keeps text drafts', async t => {
+  const setup = conversationFixture(t);
+  const contact = setup.peer();
+  const other = setup.peer();
+  await setup.setFriend(contact, 40);
+  await setup.setFriend(other, 50);
+  let live = true;
+  const queueVoice = t.mock.fn(async options => {
+    assert.equal(options.peerId, contact.id);
+    assert.equal(options.requireCurrent(), true);
+    assert.equal(options.sourcePath, undefined);
+    assert.deepEqual(options.voice, { mediaType: 'audio/webm', bytes: Uint8Array.of(9) });
+    return options.storage.transaction(() => ({ status: 'queued', messageId: id('b') }));
+  });
+  const service = setup.start({ fileOutbox: { authorizeLocal: async () => ({
+    deviceId: id('8'), originAuthorization: id('f'), requireCurrent: () => true,
+  }) } }, {
+    directory: () => 'media',
+    pickSource: async () => assert.fail('Voice recording must not open a file picker'),
+    queue: async () => assert.fail('Voice recording must not enter the path-based queue'),
+    queueVoice,
+  });
+  const open = await service.conversation({ peerId: contact.id });
+  assert.deepEqual(await service.saveConversationDraft({ peerId: contact.id, token: open.draftToken, text: 'keep draft' }),
+    { status: 'saved' });
+  const input = { peerId: contact.id, token: open.attachmentToken, mediaType: 'audio/webm', bytes: Uint8Array.of(9) };
+  assert.deepEqual(await service.queueVoiceAttachment(input, () => live), { status: 'queued' });
+  const reopened = await service.conversation({ peerId: contact.id });
+  assert.equal(reopened.draft, 'keep draft');
+  assert.deepEqual(await service.queueVoiceAttachment(input, () => live), { status: 'unavailable' });
+  live = false;
+  assert.deepEqual(await service.queueVoiceAttachment({ ...input, token: reopened.attachmentToken }, () => live),
+    { status: 'locked' });
+  await service.conversation({ peerId: other.id });
+  assert.equal(queueVoice.mock.callCount(), 1);
+});
+
 test('attachment selection fails closed after a profile, document, audience or pair change', async t => {
   for (const [scenario, status, picked] of [
     ['cancelled', 'cancelled', true], ['profile', 'locked', true], ['document', 'locked', true], ['other conversation', 'locked', true],
