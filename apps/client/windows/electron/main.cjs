@@ -22,6 +22,7 @@ const { FriendsIdentity } = require('./friends-identity.cjs');
 const { FriendsDeviceIdentity } = require('./friends-device-identity.cjs');
 const { registerFriendsRelaySelectionIPC } = require('./friends-relay-selection-ipc.cjs');
 const { registerFriendsRelayEnrollmentIPC } = require('./friends-relay-enrollment-ipc.cjs');
+const { registerFriendsRelayInvitationIPC } = require('./friends-relay-invitation-ipc.cjs');
 const { FriendsRelayAdmissions } = require('./friends-relay-admissions.cjs');
 const { publishFriendsRosterToAdmittedRelays } = require('./friends-roster-dissemination.cjs');
 const { refreshCurrentFriendsOwnRoster } = require('./friends-native-own-roster-read.cjs');
@@ -313,11 +314,13 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
   let clearFirstContactPreview;
   let clearOwnInvitePreview;
   let clearOwnDeviceRelayPreview;
+  let clearRelayInvitationPreview;
   function revokeHistory() {
     foregroundRevision++;
     clearFirstContactPreview?.();
     clearOwnInvitePreview?.();
     clearOwnDeviceRelayPreview?.();
+    clearRelayInvitationPreview?.();
     void ownDeviceRelay?.stop();
     badges.clear();
     void history.invalidate();
@@ -615,6 +618,34 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
     },
   });
   let enrollmentForeground;
+  let relayInvitationForeground;
+  clearRelayInvitationPreview = registerFriendsRelayInvitationIPC({
+    ipcMain, authorized, captureForeground, captureDocument: captureCurrentDocument, withSelectionAccess: withRelaySelection,
+    identity, devices: relayDevice, rosters: rosterReader,
+    async confirmInvitation({ route, profileId }) {
+      relayInvitationForeground = foregroundRevision;
+      const action = t('Принять приглашение Relay');
+      const result = await dialog.showMessageBox(win, { type: 'question', title: action,
+        message: t('Сверьте отпечаток TLS с оператором Relay перед подключением.'),
+        detail: [t('ID профиля') + ' ' + profileId, t('Адрес Relay') + ' ' + route.origin,
+          t('ID Relay') + ' ' + route.relayId, t('Поколение Relay') + ' ' + route.generationId,
+          t('Отпечаток TLS') + ' ' + route.tlsFingerprint].join('\n'),
+        buttons: [t('Отмена'), action], cancelId: 0, defaultId: 0, noLink: true });
+      await new Promise(resolve => setImmediate(resolve));
+      return result.response === 1;
+    },
+    onChanged(status) {
+      if (status !== 'unavailable') {
+        void history.resumeOutbox();
+        ownDeviceRelay?.wake();
+      }
+      if (relayInvitationForeground === foregroundRevision || !mayRead()) return;
+      const message = status === 'roster-pending' ? 'Допуск к Relay получен. Актуальность реестра устройств пока не подтверждена.'
+        : status === 'already-admitted' ? 'Допуск к Relay уже есть.'
+        : status === 'admitted' ? 'Допуск к Relay получен.' : 'Не удалось получить допуск к Relay.';
+      void dialog.showMessageBox(win, { type: 'info', message: t(message) }).catch(() => {});
+    },
+  });
   registerFriendsRelayEnrollmentIPC({
     ipcMain, authorized, captureForeground, captureDocument: captureCurrentDocument, withSelectionAccess: withRelaySelection,
     identity, devices: relayDevice, rosters: rosterReader, membership: membershipClient,

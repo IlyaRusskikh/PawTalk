@@ -2054,7 +2054,8 @@ function registerMembershipIPC({ ipcMain, authorized, client, links, clipboard, 
       });
     },
   };
-  const relayOperatorActions = createProtectedRelayOperatorActions({ client, getConnection: serverId => protectedConnections.get(serverId), authorize: authorized });
+  const relayOperatorActions = createProtectedRelayOperatorActions({ client, getConnection: serverId => protectedConnections.get(serverId),
+    authorize: authorized, copyInvite: code => clipboard.writeText(code) });
   ipcMain.handle('membership', async (event, action, input = {}) => {
     authorized(event);
     try {

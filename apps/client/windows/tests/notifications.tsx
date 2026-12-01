@@ -900,6 +900,34 @@ AudioBufferSourceNode.prototype.start = function (...args: Parameters<typeof sta
 test.playSound = (event: 'join' | 'leave' | 'message', overrides = {}) => playSound(event, { ...defaults, ...overrides });
 
 Object.defineProperty(test,'notifications',{get:()=>test.audioPlays.length});
+if (new URLSearchParams(location.search).has('paw-relay-invitation')) {
+  serverRecords.splice(0, serverRecords.length);
+  Object.defineProperty(document, 'hidden', { configurable: true, get: () => false });
+  document.hasFocus = () => true;
+  const clearCallbacks = new Set<() => void>();
+  test.relayInvitationCalls = [];
+  test.clearRelayInvitationPrivacy = () => clearCallbacks.forEach(callback => callback());
+  Object.assign(test.desktop, {
+    getFriendsIdentity: async () => ({ profileId: me }),
+    createFriendsIdentity: async () => ({ profileId: me }),
+    onFriendsHistoryCleared: (callback: () => void) => {
+      clearCallbacks.add(callback);
+      return () => clearCallbacks.delete(callback);
+    },
+    listFriendsRelaySelections: async () => ({ status: 'ready', items: [], nextCursor: null }),
+    friendsRelayInvitationPreview: async (code: string) => {
+      test.relayInvitationCalls.push({ kind: 'preview', code });
+      return new Promise(resolve => {
+        test.finishRelayInvitationPreview = () => resolve({ status: 'ready', token: 'opaque-preview-handle', expiresAtMs: Date.now() + 60_000,
+          route: { origin: 'https://relay.example.test', relayId: '4'.repeat(64), generationId: '5'.repeat(64), tlsFingerprint: '6'.repeat(64) } });
+      });
+    },
+    friendsRelayInvitationApply: async (token: string) => {
+      test.relayInvitationCalls.push({ kind: 'apply', token });
+      return { status: 'roster-pending' };
+    },
+  });
+}
 const root=createRoot(document.getElementById('root')!);root.render(<ServerApp/>);test.ready=true;
 test.populatePeople=()=>{state.voice=Array.from({length:12},(_,i)=>({profileId:friend,deviceId:String(i).padStart(64,'0'),channelId:'voice0',identity:String(i).padStart(32,'0')})) as any;refresh();};
 test.emitDeparture=(kind:string,expiresAt?:number|null)=>{

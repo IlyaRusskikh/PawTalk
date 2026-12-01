@@ -5,7 +5,7 @@ const { friendsRosterRecordFrame, friendsRosterWriterFrame } = require('../../..
 const { friendsDeviceLinkLifetimeMs, prepareFriendsDeviceLinkInvitation, readFriendsDeviceLinkPair,
   prepareFriendsDeviceLinkResult } = require('./friends-device-link-proof.cjs');
 const { signRelayDeviceChallenge, signRelayOwnDeviceChallenge, signRelayRosterPublication,
-  signRelayOwnRosterRead } = require('./dm-relay-session.cjs');
+  signRelayOwnRosterRead, signRelayInvitationRedemption } = require('./dm-relay-session.cjs');
 const { readSignedRosterDevice, rosterPublicationWire } = require('./dm-roster-reader.cjs');
 const { prepareCommunityRelayEnrollment } = require('./dm-community-enrollment.cjs');
 const { signFriendsSignalIdentityProof } = require('./friends-signal-identity.cjs');
@@ -353,6 +353,28 @@ class FriendsDeviceIdentity {
         if (current.rosterHead !== selected.knownHead || current.deviceKey !== local.deviceKey ||
             !live() || !Number.isSafeInteger(at) || at < checkedAt) return null;
         return signRelayOwnRosterRead({ socket, expected: selected, deviceKey: key });
+      });
+    });
+  }
+
+  async signRelayInvitation({ socket, expected, proof, rosters, requireCurrent, clock = Date.now, signal }) {
+    const selected = Object.freeze({ ...expected });
+    const anchor = rosterPublicationWire(proof);
+    if (!anchor || typeof requireCurrent !== 'function') return null;
+    const live = () => !signal?.aborted && requireCurrent() === true;
+    if (!live()) return null;
+    return this.#use(selected.profileId, async (_slot, key) => {
+      const root = await this.#friendsIdentity.get();
+      if (!key || root?.profileId !== selected.profileId || root.profileKey !== anchor.root || !live()) return null;
+      const local = publicIdentity(selected.profileId, key);
+      if (local.deviceId !== selected.deviceId) return null;
+      const checkedAt = clock();
+      return rosters.useCurrentDevice({ localProfileId: selected.profileId, pinnedRoot: root.profileKey,
+        proof: anchor, deviceId: local.deviceId, nowMs: checkedAt }, current => {
+        const now = clock();
+        if (!live() || now < checkedAt || now >= selected.validUntilMs || now >= current.expiresAtMs ||
+            current.rosterHead !== selected.rosterHead || current.deviceKey !== local.deviceKey) return null;
+        return signRelayInvitationRedemption({ socket, expected: selected, deviceKey: key });
       });
     });
   }

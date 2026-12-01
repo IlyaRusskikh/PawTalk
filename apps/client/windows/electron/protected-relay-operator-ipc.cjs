@@ -1,4 +1,6 @@
 const { randomBytes } = require('node:crypto');
+const { createInvitationOperatorActions } = require('./protected-relay-invitation-ipc.cjs');
+const { invitationScopes } = require('./relay-admission-invitation-wire.cjs');
 const { relayOperatorView, relayOperatorUsersView, relayOperatorUsersManage, relayOperatorAuditView, relayOperatorIntentMs,
   hasScope, sameHead, sameRelayOperator } = require('./protected-relay-operator.cjs');
 
@@ -11,7 +13,7 @@ const validProfile = value => typeof value === 'string' && profilePattern.test(v
 const makeId = () => randomBytes(16).toString('hex');
 function fail(code) { throw Object.assign(Error(code), { code, local: true }); }
 
-function createProtectedRelayOperatorActions({ client, getConnection, authorize, clock = Date.now }) {
+function createProtectedRelayOperatorActions({ client, getConnection, authorize, copyInvite, clock = Date.now }) {
   const sessions = new WeakMap();
   function selectPage(connection, input) {
     const selected = sessions.get(connection);
@@ -91,10 +93,12 @@ function createProtectedRelayOperatorActions({ client, getConnection, authorize,
   }
 
   const actions = {
+    ...createInvitationOperatorActions({ client, copyInvite, clock }),
     async 'relay.operator.access'(connection, input, current) {
       const access = await client.readProtectedRelayOperator(connection, current);
       if (!current()) fail('NOT_CONNECTED');
       return access ? { canList: hasScope(access, readScope),
+        ...(access.invitations === true && hasScope(access, invitationScopes) && { canManageInvites: true }),
         ...(access.observations.includes('health') && { canViewHealth: true }),
         ...(hasScope(access, relayOperatorAuditView) && access.observations.includes('audit') && { canViewAudit: true }) } : null;
     },

@@ -3,8 +3,9 @@ import { t, useLanguage } from './i18n';
 import { membership } from './membership';
 import { Button } from './ui/Button';
 import { ProtectedRelayObservations } from './ProtectedRelayObservations';
+import { ProtectedRelayInvitations } from './ProtectedRelayInvitations';
 
-type RelayView = { canList: boolean; canViewHealth?: boolean; canViewAudit?: boolean };
+type RelayView = { canList: boolean; canViewHealth?: boolean; canViewAudit?: boolean; canManageInvites?: boolean };
 type Grant = { profileId: string; grantId: string; source: 1 | 2 | 3; issuedAtMs: number; expiresAtMs: number };
 type GrantPage = { pageId: string; entries: Grant[]; hasMore: boolean; canEdit: boolean; canReadProfileStatus?: boolean; canMutate?: boolean };
 type Mutation = 'expiry' | 'issue' | 'revoke' | 'ban' | 'lift';
@@ -50,7 +51,7 @@ export function useProtectedRelayAccess(serverId: string, profileId: string | un
   return enabled && result?.serverId === serverId && result.profileId === profileId && result.revision === revision ? result.view : undefined;
 }
 
-const sections = { grants: 'Допуски Relay', health: 'Состояние Relay', audit: 'Аудит Relay' };
+const sections = { grants: 'Допуски Relay', health: 'Состояние Relay', audit: 'Аудит Relay', invites: 'Приглашения Relay' };
 type RelaySection = keyof typeof sections;
 
 export function ProtectedRelayAccessPanel({ serverId, access }: { serverId: string; access: RelayView }) {
@@ -59,14 +60,16 @@ export function ProtectedRelayAccessPanel({ serverId, access }: { serverId: stri
   if (access.canList) available.push('grants');
   if (access.canViewHealth) available.push('health');
   if (access.canViewAudit) available.push('audit');
+  if (access.canManageInvites) available.push('invites');
   if (!available.length) return <p>{t('У вас есть доступ к разделу Relay. Для просмотра списка допусков требуется отдельное разрешение.')}</p>;
   const active = selection && available.includes(selection) ? selection : available[0];
   return <div className="form-fields">
     {available.length > 1 && <div className="modal-actions" role="group" aria-label={t('Разделы Relay')}>
       {available.map(view => <Button key={view} aria-pressed={active === view} onClick={() => setSelection(view)}>{t(sections[view])}</Button>)}
     </div>}
-    {active === 'grants' ? <RelayGrants serverId={serverId}/>
-      : <ProtectedRelayObservations key={active} serverId={serverId} kind={active}/>}
+    {active === 'grants' && <RelayGrants serverId={serverId}/>}
+    {active === 'invites' && <ProtectedRelayInvitations serverId={serverId}/>}
+    {(active === 'health' || active === 'audit') && <ProtectedRelayObservations key={active} serverId={serverId} kind={active}/>}
   </div>;
 }
 

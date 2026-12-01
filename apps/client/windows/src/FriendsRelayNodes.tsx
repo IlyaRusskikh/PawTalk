@@ -4,6 +4,7 @@ import { Toggle } from './Controls';
 import { t } from './i18n';
 import { Modal } from './Modal';
 import { Button } from './ui/Button';
+import { FriendsRelayInvitationDialog, type FriendsRelayInvitationAccess } from './FriendsRelayInvitationDialog';
 
 type ListRoutes = NonNullable<NonNullable<Window['desktop']>['listFriendsRelaySelections']>;
 type ProbeRoute = NonNullable<NonNullable<Window['desktop']>['probeFriendsRelaySelection']>;
@@ -29,13 +30,14 @@ function retainedProbes(previous: Map<string, Probe>, page: Ready, replace: bool
   return updated;
 }
 
-export function FriendsRelayNodes({ list, inspect, choices, probe, denylist, copyReport, onClear, onBack }: {
+export function FriendsRelayNodes({ list, inspect, choices, probe, denylist, copyReport, invitation, onClear, onBack }: {
   list: ListRoutes;
   inspect?: NonNullable<NonNullable<Window['desktop']>['inspectFriendsContactCard']>;
   choices?: FriendsRelayChoiceAccess;
   probe?: ProbeRoute;
   denylist?: FriendsRelayDenylistAccess;
   copyReport?: CopyReport;
+  invitation?: FriendsRelayInvitationAccess;
   onClear(callback: () => void): () => void;
   onBack?(): void;
 }) {
@@ -43,6 +45,7 @@ export function FriendsRelayNodes({ list, inspect, choices, probe, denylist, cop
   const [working, setWorking] = useState(false);
   const [failed, setFailed] = useState(false);
   const [showCard, setShowCard] = useState(false);
+  const [showInvitation, setShowInvitation] = useState(false);
   const [report, setReport] = useState<{ row: FriendsRelaySelectionRow; trigger: HTMLButtonElement }>();
   const [observations, setObservations] = useState(() => new Map<string, Probe>());
   const [checking, setChecking] = useState<string>();
@@ -52,6 +55,8 @@ export function FriendsRelayNodes({ list, inspect, choices, probe, denylist, cop
   const access = useRef<symbol | null>(null);
   const active = useRef<symbol | null>(null);
   const add = useRef<HTMLButtonElement>(null);
+  const inviteTrigger = useRef<HTMLButtonElement>(null);
+  const restoreInviteFocus = useRef(false);
   const restoreAddFocus = useRef(false);
   const restoreReportFocus = useRef<HTMLButtonElement>(null);
   const readDenylist = denylist?.read;
@@ -111,6 +116,8 @@ export function FriendsRelayNodes({ list, inspect, choices, probe, denylist, cop
       setWorking(false);
       setFailed(false);
       setShowCard(false);
+      setShowInvitation(false);
+      restoreInviteFocus.current = false;
       setReport(undefined);
       setObservations(new Map());
       setChecking(undefined);
@@ -162,6 +169,12 @@ export function FriendsRelayNodes({ list, inspect, choices, probe, denylist, cop
     restoreReportFocus.current.focus();
     restoreReportFocus.current = null;
   }, [report]);
+
+  useLayoutEffect(() => {
+    if (showInvitation || !restoreInviteFocus.current) return;
+    restoreInviteFocus.current = false;
+    if (!document.hidden && document.hasFocus()) inviteTrigger.current?.focus();
+  }, [showInvitation]);
 
   function revoke(row: FriendsRelaySelectionRow) {
     if (!choices) return;
@@ -250,6 +263,8 @@ export function FriendsRelayNodes({ list, inspect, choices, probe, denylist, cop
       <Button type="button" disabled={working || !access.current} onClick={() => void refresh()}>{t('Обновить')}</Button>
       {inspect && choices && <Button type="button" aria-haspopup="dialog" disabled={working || !access.current}
         onClick={event => { add.current = event.currentTarget; setShowCard(true); }}>{t('Добавить узел из карточки')}</Button>}
+      {invitation && <Button type="button" aria-haspopup="dialog" disabled={working || !access.current}
+        onClick={event => { inviteTrigger.current = event.currentTarget; setShowInvitation(true); }}>{t('Ввести приглашение Relay')}</Button>}
     </div>
     {working && !page && <p role="status">{t('Загружаем список…')}</p>}
     {failed && <p role="alert" className="text-error">{t('Не удалось обновить список узлов. Проверьте его ещё раз.')}</p>}
@@ -290,6 +305,8 @@ export function FriendsRelayNodes({ list, inspect, choices, probe, denylist, cop
     </section>}
     {showCard && inspect && choices && <FriendsContactCardVerifier inspect={inspect} relayChoices={choices} onClear={onClear}
       onClose={() => { restoreAddFocus.current = true; setShowCard(false); void refresh(); }}/>}
+    {showInvitation && invitation && <FriendsRelayInvitationDialog access={invitation} onClear={onClear}
+      onClose={() => { restoreInviteFocus.current = true; setShowInvitation(false); }}/>}
     {report && copyReport && <RelayReportDialog row={report.row} copy={copyReport} onClose={() => {
       restoreReportFocus.current = report.trigger;
       setReport(undefined);

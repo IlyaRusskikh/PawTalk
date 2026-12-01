@@ -57,6 +57,10 @@ type FriendsRelayChoicePreview = { status: 'ready'; peerProfileId: string; choic
   | { status: 'none' | 'unavailable' | 'invalid-card' | 'card-expired' };
 type FriendsRelayChoiceResult = { status: 'selected' | 'revoked' | 'unchanged' | 'cancelled' | 'unavailable' };
 type FriendsRelaySelectionRow = { peerProfileId: string; alias?: string; blocked?: true; route: FriendsRelayChoice['route'] };
+type FriendsRelayAdmissionInvitationPreview = { status: 'ready'; token: string;
+  route: { origin: string; relayId: string; generationId: string; tlsFingerprint: string }; expiresAtMs: number } | { status: 'unavailable' };
+type FriendsRelayAdmissionInvitationOutcome = 'admitted' | 'already-admitted' | 'roster-pending' | 'cancelled' | 'unavailable';
+
 type FriendsRelaySelectionPage = { status: 'ready'; items: FriendsRelaySelectionRow[]; nextCursor: string | null } | { status: 'unavailable' };
 type FriendsRelayEnrollmentPreview = ({ status: 'ready' } & FriendsRelayChoice) | { status: 'none' | 'unavailable' };
 type FriendsRelayEnrollmentResult = { status: 'admitted' | 'roster-pending' | 'already-admitted' | 'cancelled' | 'unavailable' };
@@ -278,6 +282,8 @@ interface Window {
     queueFriendsFirstContact?(token: string): Promise<{ status: 'queued' | 'cancelled' | 'locked' | 'unavailable' | 'expired' }>;
     previewFriendsRelayChoices?(text: string): Promise<FriendsRelayChoicePreview>;
     listFriendsRelaySelections?(cursor?: string | null): Promise<FriendsRelaySelectionPage>;
+    friendsRelayInvitationPreview?(code: string): Promise<FriendsRelayAdmissionInvitationPreview>;
+    friendsRelayInvitationApply?(token: string): Promise<{ status: FriendsRelayAdmissionInvitationOutcome }>;
     readFriendsRelayDenylist?(): Promise<{ status: 'ready'; relayIds: string[]; autoAdd?: boolean } | { status: 'unavailable' }>;
     changeFriendsRelayDenylist?(input: { relayId: string } & ({ denied: true; peerProfileId: string } | { denied: false })):
       Promise<{ status: 'updated' | 'unchanged' | 'unavailable' }>;

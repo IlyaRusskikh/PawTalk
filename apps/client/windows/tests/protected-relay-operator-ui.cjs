@@ -42,8 +42,30 @@ app.whenReady().then(async () => {
         if (!action.startsWith('relay.operator.')) return saved(action, input);
         window.relayCalls.push({ action, input });
         if (action.endsWith('.access')) return { value: role === 'community' ? null : {
-          canList: !['view', 'observe'].includes(role), ...(role === 'observe' && { canViewHealth: true, canViewAudit: true }),
+          canList: !['view', 'observe', 'invites'].includes(role), ...(role === 'invites' && { canManageInvites: true }), ...(role === 'observe' && { canViewHealth: true, canViewAudit: true }),
         } };
+        if (action.startsWith('relay.operator.invites.')) {
+          window.invitationRows ??= [{ inviteId: '4'.repeat(64), profileId: profile, expiresAtMs: now - 1000, grantExpiresAtMs: expiry, state: 0 }];
+          if (action.endsWith('.list')) return { value: { pageId: 'a'.repeat(32), entries: window.invitationRows, hasMore: false } };
+          if (action.endsWith('.preview')) {
+            window.invitationCandidate = input.kind === 'create'
+              ? { ...input, inviteId: (window.inviteCopyFailure ? '6' : '5').repeat(64), state: 0 }
+              : { ...window.invitationRows.find(row => row.inviteId === input.inviteId), kind: 'revoke' };
+            return { value: { ...window.invitationCandidate, previewId: 'e'.repeat(32), validUntilMs: now + 45_000 } };
+          }
+          if (action.endsWith('.cancel')) { window.invitationCandidate = undefined; return { value: undefined }; }
+          if (action.endsWith('.commit')) {
+            const candidate = window.invitationCandidate;
+            if (candidate.kind === 'revoke') {
+              window.invitationRows = window.invitationRows.map(row => row.inviteId === candidate.inviteId ? { ...row, state: 2 } : row);
+            } else {
+              window.invitationRows.push(candidate);
+              if (window.inviteCopyFailure) return { error: { code: 'RELAY_INVITATION_COPY_FAILED' } };
+              window.invitationCopyCount = (window.invitationCopyCount ?? 0) + 1;
+            }
+            return { value: { kind: candidate.kind } };
+          }
+        }
         if (action.endsWith('.health')) {
           const health = { observedAtMs: now, desiredMode: 'running', appliedMode: null, health: 'unknown', pressure: 'constrained',
             diskPressure: 'low', brokerObservation: 'failed', metrics: { profiles: { value: 0, limit: 3 } } };
@@ -239,6 +261,98 @@ app.whenReady().then(async () => {
       assert.equal(await run(`!!${button('Relay', nav)}`), false);
       await run('window.completeRenewedAccess({ value: null })');
       assert.equal(await run(`!!${button('Relay', nav)}`), false);
+      await openFixture(language, 'invites');
+      await until(`!!${button('Relay', nav)}`, 'InvitesManage alone can reach Relay on a Community member');
+      await click('Relay', nav);
+      const inviteCreate = word('Создать приглашение Relay', 'Create Relay invitation');
+      const inviteReview = word('Проверить приглашение', 'Review invitation');
+      const createAndCopy = word('Создать и скопировать', 'Create and copy');
+      const inviteRevoke = word('Отозвать приглашение Relay', 'Revoke Relay invitation');
+      const confirmRevoke = word('Подтвердить отзыв приглашения', 'Confirm invitation revocation');
+      await until(`!!${button(inviteCreate)}`, 'Independent invitation inventory loads');
+      assert.equal(await run("window.relayCalls.some(call => call.action === 'relay.operator.list')"), false);
+      assert.ok(await run(`${output}.includes(${JSON.stringify(word('Срок приглашения истёк', 'Invitation expired'))})`));
+      assert.equal(await run(`!!${button(inviteRevoke)}`), false);
+      const grantTime = new Date(Date.now() + 192 * 60 * 60 * 1000);
+      const localGrantTime = new Date(grantTime.getTime() - grantTime.getTimezoneOffset() * 60_000).toISOString().slice(0, 16);
+      async function reviewInvitation() {
+        await click(inviteCreate);
+        await run(`(() => {
+          const form = document.querySelector(${JSON.stringify(content)} + ' form');
+          const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+          [ '8'.repeat(64), ${JSON.stringify(localTime)}, ${JSON.stringify(localGrantTime)} ].forEach((value, index) => {
+            set.call(form.querySelectorAll('input')[index], value);
+            form.querySelectorAll('input')[index].dispatchEvent(new Event('input', { bubbles: true }));
+          });
+        })()`);
+        await click(inviteReview);
+        await until(`!!${button(createAndCopy)}`, 'Invitation confirmation shows exact bound recipient and expiry');
+        assert.ok(await run(`${output}.includes('8'.repeat(64))`));
+      }
+      await reviewInvitation();
+      assert.equal(await run("window.relayCalls.filter(call => call.action.endsWith('invites.commit')).length"), 0);
+      await click(createAndCopy);
+      const copied = word('Приглашение Relay создано и скопировано.', 'Relay invitation created and copied.');
+      await until(`${output}.includes(${JSON.stringify(copied)})`, 'Explicit create copies only after a successful receipt');
+      assert.equal(await run('window.invitationCopyCount'), 1);
+      assert.deepEqual(await run("Object.keys(window.relayCalls.find(call => call.action.endsWith('invites.commit')).input).sort()"), ['previewId', 'serverId']);
+      await until(`!!${button(inviteRevoke)}`, 'Confirmed unused invitation can be revoked');
+      await click(inviteRevoke);
+      await until(`!!${button(confirmRevoke)}`, 'Revocation requires separate confirmation');
+      await click(word('Отмена', 'Cancel'));
+      await until("window.relayCalls.some(call => call.action.endsWith('invites.cancel'))", 'Cancelled revocation discards Main preview');
+      assert.equal(await run("window.relayCalls.filter(call => call.action.endsWith('invites.commit')).length"), 1);
+      await click(inviteRevoke);
+      await until(`!!${button(confirmRevoke)}`, 'Revocation can be reviewed again');
+      await click(confirmRevoke);
+      await until(`${output}.includes(${JSON.stringify(word('Приглашение Relay отозвано.', 'Relay invitation revoked.'))})`, 'Signed revocation receipt shown');
+      await until(`!!${button(inviteCreate)}`, 'List becomes available again');
+      await run('window.inviteCopyFailure = true');
+      await reviewInvitation();
+      await click(createAndCopy);
+      const copyFailed = word('Приглашение Relay создано, но скопировать его не удалось.', 'The Relay invitation was created, but copying failed.');
+      await until(`${output}.includes(${JSON.stringify(copyFailed)})`, 'Durable creation survives a clipboard failure and offers revocation');
+      assert.equal(await run('window.invitationCopyCount'), 1);
+      await win.loadURL(`${process.env.PAWTALK_UI_TEST_URL}/tests/notifications.html?language=${language}&paw-relay-invitation`);
+      await until("!!document.querySelector('.member-rail-settings')", 'Paw settings available with no Community membership');
+      assert.equal(await run("document.querySelectorAll('.member-server-list button').length"), 0);
+      await run("document.querySelector('.member-rail-settings').click()");
+      const pawSettings = 'dialog.settings-modal .settings-nav button';
+      await until(`!!${button(word('Основные', 'General'), pawSettings)}`, 'Paw general settings tab appears');
+      await click(word('Основные', 'General'), pawSettings);
+      await click(word('Открыть узлы', 'Open Relays'), 'dialog.settings-modal button');
+      const entry = word('Ввести приглашение Relay', 'Enter Relay invitation');
+      const inviteModal = `dialog[aria-label=${JSON.stringify(word('Подключение по приглашению Relay', 'Connect using a Relay invitation'))}]`;
+      const enterCode = async () => {
+        await until(`!!${button(entry, 'dialog button')}`, 'Paw invitation entry appears');
+        await click(entry, 'dialog button');
+        await until(`!!document.querySelector(${JSON.stringify(inviteModal + ' textarea')})`, 'Recipient can paste the opaque invitation');
+        await run(`document.querySelector(${JSON.stringify(inviteModal + ' textarea')}).value = 'synthetic-private-invite'`);
+        assert.equal(await run("window.relayInvitationCalls.filter(call => call.kind === 'apply').length"), 0);
+        await click(inviteReview, inviteModal + ' button');
+        await until("typeof window.finishRelayInvitationPreview === 'function'", 'Preview is requested explicitly');
+        assert.equal(await run(`document.querySelector(${JSON.stringify(inviteModal + ' textarea')}).value`), '');
+      };
+      await enterCode();
+      await run('window.finishRelayInvitationPreview()');
+      const dial = word('Подключить Relay', 'Connect Relay');
+      await until(`!!${button(dial, inviteModal + ' button')}`, 'Verified display awaits explicit approval');
+      const previewText = await run(`document.querySelector(${JSON.stringify(inviteModal)}).textContent`);
+      assert.ok(previewText.includes('https://relay.example.test') && previewText.includes('6'.repeat(64)));
+      assert.ok(!previewText.includes('synthetic-private-invite') && !previewText.includes('opaque-preview-handle'));
+      assert.equal(await run("window.relayInvitationCalls.filter(call => call.kind === 'apply').length"), 0);
+      await click(dial, inviteModal + ' button');
+      const pendingRoster = word('Актуальность реестра устройств пока не подтверждена.', 'The current device roster still needs confirmation.');
+      await until(`document.querySelector(${JSON.stringify(inviteModal)}).textContent.includes(${JSON.stringify(pendingRoster)})`, 'Roster-pending is distinct from active delivery');
+      assert.deepEqual(await run("window.relayInvitationCalls.filter(call => call.kind === 'apply')"), [{ kind: 'apply', token: 'opaque-preview-handle' }]);
+      await click(word('Закрыть', 'Close'), inviteModal + ' button');
+      await until(`!document.querySelector(${JSON.stringify(inviteModal)})`, 'Recipient closes the status');
+      await run('window.relayInvitationCalls = []; window.finishRelayInvitationPreview = undefined');
+      await enterCode();
+      await run('window.clearRelayInvitationPrivacy(); window.finishRelayInvitationPreview()');
+      await until(`!document.querySelector(${JSON.stringify(inviteModal)})`, 'Privacy clear destroys prompt before delayed preview arrives');
+      assert.ok(!(await run('document.body.textContent')).includes('https://relay.example.test'));
+      assert.equal(await run("window.relayInvitationCalls.filter(call => call.kind === 'apply').length"), 0);
       console.log(`PASS Relay operator settings (${language})`);
     }
   } finally { win.destroy(); }

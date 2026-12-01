@@ -8,6 +8,8 @@ const { serverURL, invitation } = require('./address.cjs');
 const { readBoundedResponse, readProtectedProofResponse } = require('./protected-proof-response.cjs');
 const { prepareCommunityRelayEnrollment } = require('./dm-community-enrollment.cjs');
 const { fetchCheckedFriendsRelayEnrollment } = require('./friends-relay-enrollment-fetch.cjs');
+const { invitationScopes, validAfter: validRelayInvitationAfter, readRelayInvitationPage,
+  prepareRelayInvitationAction, encodeRelayInvitation } = require('./relay-admission-invitation-wire.cjs');
 const { parseAutomaticRelayOrigin } = require('./dm-relay-address.cjs');
 const { validRelayPublicationGrant } = require('./dm-relay-session.cjs');
 const { relayOperatorView, relayOperatorUsersView, relayOperatorUsersManage, relayOperatorAuditView, hasScope: hasRelayOperatorScope,
@@ -506,7 +508,8 @@ class MembershipClient {
     }
     if (path === '/api/v3/relay/operator/access') {
       return { result, mutations: response.headers?.get?.('PawTalk-Relay-Operator-Actions') === 'issue,revoke,ban',
-        observations: response.headers?.get?.('PawTalk-Relay-Operator-Observations') };
+        observations: response.headers?.get?.('PawTalk-Relay-Operator-Observations'),
+        invitations: response.headers?.get?.('PawTalk-Relay-Operator-Invitations') === 'v1' };
     }
     return result;
   }
@@ -2483,7 +2486,7 @@ class MembershipClient {
     }
     const access = readRelayOperatorAccess(result?.result, connection);
     if (!access) throw failure('INVALID_API_RESPONSE');
-    return { ...access, mutations: result.mutations,
+    return { ...access, mutations: result.mutations, ...(result.invitations && { invitations: true }),
       observations: ['health', 'audit', 'health,audit'].includes(result.observations) ? result.observations.split(',') : [] };
   }
 
@@ -2498,6 +2501,52 @@ class MembershipClient {
     if (!parsed) throw failure('INVALID_API_RESPONSE');
     if (!sameRelayHostHead(parsed.head, access.head)) throw failure('RELAY_OPERATOR_HEAD_CHANGED');
     return parsed.observation;
+  }
+
+  async listProtectedRelayInvitations(connection, access, after, requireCurrent) {
+    if (!access.invitations || !hasRelayOperatorScope(access, invitationScopes) || !validRelayInvitationAfter(after)) {
+      throw failure('RELAY_OPERATOR_DENIED');
+    }
+    const result = await this.#relayOperatorRequest(connection, 'invites/list', { after }, requireCurrent);
+    const page = readRelayInvitationPage(result, after);
+    if (!page) throw failure('INVALID_API_RESPONSE');
+    if (!sameRelayHostHead(page.head, access.head)) throw failure('RELAY_OPERATOR_HEAD_CHANGED');
+    return page;
+  }
+
+  async changeProtectedRelayInvitation(connection, review, requireCurrent) {
+    const fresh = await this.readProtectedRelayOperator(connection, requireCurrent);
+    if (!fresh?.invitations || !hasRelayOperatorScope(fresh, invitationScopes)) throw failure('RELAY_OPERATOR_DENIED');
+    if (!sameRelayOperator(fresh, review.access) || !sameRelayHostHead(fresh.head, review.access.head)) throw failure('RELAY_OPERATOR_HEAD_CHANGED');
+    const page = await this.listProtectedRelayInvitations(connection, fresh, '', requireCurrent);
+    if (page.assignmentRevision !== review.assignmentRevision) throw failure('RELAY_INVITATION_CHANGED');
+    const session = this.#relayOperatorSession(connection);
+    const stored = await this.credentials.load('pawtalk:identity:v2', { required: true });
+    if (!stored) throw failure('NOT_CONNECTED');
+    const local = readMembershipIdentity(stored);
+    const now = Date.now();
+    if (!requireCurrent() || this.#relayOperatorSession(connection) !== session || local.deviceId !== fresh.deviceId ||
+        local.profileId !== fresh.originalProfileId || now < review.openedAt || now >= review.validUntilMs ||
+        now >= review.expiresAtMs || session.expiresAt < review.validUntilMs) throw failure('RELAY_PREVIEW_EXPIRED');
+    const operationId = randomBytes(32).toString('hex');
+    const secret = review.kind === 'create' ? randomBytes(32) : null;
+    try {
+      const operation = prepareRelayInvitationAction(fresh, review, operationId,
+        secret && createHash('sha256').update(secret).digest('hex'));
+      const code = secret && encodeRelayInvitation({ origin: new URL(session.base).origin, relayId: fresh.relayId,
+        generationId: fresh.generationId, tlsFingerprint: session.fingerprint, inviteId: review.inviteId,
+        profileId: review.profileId, expiresAtMs: review.expiresAtMs, grantExpiresAtMs: review.grantExpiresAtMs, token: secret.toString('base64url') });
+      if (!operation || (secret && !code)) throw failure('INVALID_INPUT');
+      const receipt = await this.#relayOperatorRequest(connection, 'invites/' + review.kind, {
+        ...operation.body, signature: sign(null, operation.frame, local.device).toString('base64url'),
+      }, requireCurrent);
+      if (!validRelayHostHead(receipt) || receipt.revision !== fresh.head.revision + 1 || receipt.operation !== operationId) {
+        throw failure('INVALID_API_RESPONSE');
+      }
+      return code;
+    } finally {
+      secret?.fill(0);
+    }
   }
 
   async listProtectedRelayGrants(connection, access, cursor, requireCurrent) {
