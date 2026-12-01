@@ -149,6 +149,10 @@ var relayOptionalAuthorityProjection = []struct {
 		SELECT json_array(cutover_digest,original_profile_id,effective_profile_id,device_id,revision,scopes,retired)
 		FROM main.relay_operator_scopes WHERE relay_id=? AND generation_id=?
 		ORDER BY cutover_digest,original_profile_id,effective_profile_id,device_id`, true}},
+	{relayInvitationTable, relayAuthorityRows{"relay-admission-invitations", `
+		SELECT json_array(invite_id,token_digest,profile_id,expires_ms,grant_expires_ms,issuer_cutover,issuer_original,
+			issuer_effective,issuer_device,issuer_revision,state,redeemed_device)
+		FROM main.relay_admission_invitations WHERE relay_id=? AND generation_id=? ORDER BY invite_id`, true}},
 }
 
 func relayOptionalAuthorityTables(ctx context.Context, tx *sql.Tx) (map[string]bool, error) {
@@ -244,6 +248,7 @@ func (authority relayAuthorityDatabase) authorityDigest(ctx context.Context, tx 
 	// A full ordinary ledger cannot prevent the first revocation of a profile.
 	// The separate moderation ledger is bounded by the same configured ceiling.
 	banRemaining := authority.maxRows
+	invitationRemaining := authority.maxRows
 	for _, projection := range relayOptionalAuthorityProjection {
 		if !present[projection.table] {
 			continue
@@ -253,6 +258,8 @@ func (authority relayAuthorityDatabase) authorityDigest(ctx context.Context, tx 
 		switch projection.table {
 		case relaypolicy.ProfileBanTable:
 			budget = &banRemaining
+		case relayInvitationTable:
+			budget = &invitationRemaining
 		case relayIntakeModeTable:
 			budget = &lifecycleRemaining
 		}

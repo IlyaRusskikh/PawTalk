@@ -31,6 +31,7 @@ type standaloneRelayPolicy struct {
 	ownRosterRead       bool
 	enrollment          *relayEnrollmentHTTPPolicy
 	operatorAccess      *relaypolicy.AdmissionPolicy
+	invitePolicy        *relayInvitationPolicy
 	pausedIngress       *relayIngressPausePolicy
 	intakeControl       *relayIngressPausePolicy
 	resourcePressure    *relayPressurePolicy
@@ -195,6 +196,14 @@ func prepareStandaloneRelay(ctx context.Context, store *membershipStore, binding
 		}
 		policy.operatorAccess = &operatorAccess
 	}
+	if policy.invitePolicy != nil {
+		invitePolicy := *policy.invitePolicy
+		if policy.operatorAccess == nil || policy.operatorAccess.Capacity.TotalProfiles <= policy.operatorAccess.Capacity.ReservedMembers ||
+			!invitePolicy.valid(relayStartupMaxAuthorityRows) {
+			return nil, nil, errRelayHostObservationDenied
+		}
+		policy.invitePolicy = &invitePolicy
+	}
 	consent, err := policy.consentMailboxPolicy()
 	if err != nil {
 		return nil, nil, fmt.Errorf("validate Relay consent policy: %w", err)
@@ -228,7 +237,7 @@ func prepareStandaloneRelay(ctx context.Context, store *membershipStore, binding
 	gate := &relayAuthorityGate{
 		authority: startupRelayAuthority(store, binding), runtime: sessions, project: binding.Project,
 		secret: secret, clock: time.Now, observe: transport.observe, transition: transport.transition, pausedIngress: policy.pausedIngress,
-		intakeControl: policy.intakeControl, operatorAccess: policy.operatorAccess,
+		intakeControl: policy.intakeControl, operatorAccess: policy.operatorAccess, invitePolicy: policy.invitePolicy,
 	}
 	mailbox := relayDeviceMailbox{
 		gate: gate, broker: policy.broker, limits: policy.queue, maxTTL: policy.maxTTL, authorize: directRoute,

@@ -101,6 +101,7 @@ type relayAuthorityGate struct {
 	pausedIngress    *relayIngressPausePolicy     // read and changed only under the room effect fence
 	intakeControl    *relayIngressPausePolicy     // immutable bound selected by the qualified launch owner
 	operatorAccess   *relaypolicy.AdmissionPolicy // immutable policy selected by the qualified launch owner
+	invitePolicy     *relayInvitationPolicy       // explicit policy for qualified standalone owners
 	resourcePressure *relayPressureState
 	operations       *relayOperations
 	grantActivity    *relayGrantActivityBuffer

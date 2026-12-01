@@ -150,13 +150,23 @@ func protectedStandaloneHTTPHandler(runtime *protectedRuntime, cfg config, targe
 	}
 	gate := relay.mailbox.gate
 	operator := newProtectedRelayOperatorHTTP(runtime, gate)
+	var invitation *relayInvitationRedeemer
 	if operator != nil {
 		operator.mailbox = &relay.mailbox
+		invitation = newRelayInvitationRedeemer(gate)
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Pass the request unchanged before the Community mux can clean the path.
 		if r.URL.Path == relayMailboxHTTPPath {
 			relay.ServeHTTP(w, r)
+			return
+		}
+		if r.URL.Path == relayInvitationUsePath {
+			if invitation == nil {
+				http.NotFound(w, r)
+			} else {
+				invitation.ServeHTTP(w, r)
+			}
 			return
 		}
 		if relayEnrollmentHTTPNamespace(r.URL.Path) {

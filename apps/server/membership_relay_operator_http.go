@@ -46,7 +46,8 @@ func newProtectedRelayOperatorHTTP(runtime *protectedRuntime, gate *relayAuthori
 func relayOperatorHTTPPath(value string) bool {
 	switch value {
 	case relayOperatorAccessPath, relayOperatorListPath, relayOperatorExpiryPath, relayOperatorIssuePath,
-		relayOperatorRevokePath, relayOperatorBanPath, relayOperatorStatusPath, relayOperatorHealthPath, relayOperatorAuditPath:
+		relayOperatorRevokePath, relayOperatorBanPath, relayOperatorStatusPath, relayOperatorHealthPath, relayOperatorAuditPath,
+		relayInvitationListPath, relayInvitationMakePath, relayInvitationDropPath:
 		return true
 	default:
 		return false
@@ -65,7 +66,8 @@ func (handler *protectedRelayOperatorHTTP) ServeHTTP(w http.ResponseWriter, r *h
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	if (r.URL.Path == relayOperatorHealthPath && handler.mailbox == nil) ||
-		(r.URL.Path == relayOperatorAuditPath && handler.gate.operations == nil) {
+		(r.URL.Path == relayOperatorAuditPath && handler.gate.operations == nil) ||
+		(relayOperatorInvitationPath(r.URL.Path) && handler.gate.invitePolicy == nil) {
 		http.NotFound(w, r)
 		return
 	}
@@ -127,6 +129,8 @@ func (handler *protectedRelayOperatorHTTP) ServeHTTP(w http.ResponseWriter, r *h
 		required |= relaypolicy.RelayOperatorUsersManage
 	case relayOperatorIssuePath, relayOperatorRevokePath, relayOperatorBanPath:
 		required = relayOperatorMutationScopes
+	case relayInvitationListPath, relayInvitationMakePath, relayInvitationDropPath:
+		required = relayInvitationScopes
 	}
 	if err := handler.gate.authorityTransaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		_, _, err := handler.gate.RequireRelayOperator(ctx, tx, memberBearer(r), required)
@@ -308,10 +312,20 @@ func (handler *protectedRelayOperatorHTTP) serve(w http.ResponseWriter, r *http.
 		result, err = handler.mutate(r, relayOperatorSetBan)
 	case relayOperatorStatusPath:
 		result, err = handler.profileStatus(r)
+	case relayInvitationListPath:
+		result, err = handler.invitationList(r)
+	case relayInvitationMakePath, relayInvitationDropPath:
+		result, err = handler.mutateInvitation(r, r.URL.Path == relayInvitationMakePath)
+	}
+	if relayOperatorInvitationPath(r.URL.Path) {
+		err = classifyRelayInvitationHTTPError(err)
 	}
 	if err == nil {
 		if r.URL.Path == relayOperatorAccessPath {
 			w.Header().Set("PawTalk-Relay-Operator-Actions", "issue,revoke,ban")
+			if handler.gate.invitePolicy != nil {
+				w.Header().Set("PawTalk-Relay-Operator-Invitations", "v1")
+			}
 			var observations []string
 			if handler.mailbox != nil {
 				observations = append(observations, "health")
