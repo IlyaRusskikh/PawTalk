@@ -145,7 +145,7 @@ def reset_generation_fixture(root_arg, fence, supervisor, supervisor_image):
     if not (Path(root_arg) / 'windows-reset-worker-fixture-only').is_file():
         raise ValueError('Windows reset generation requires a disposable fixture')
     kernel = relay_host_worker._windows_kernel()
-    live = relay_host_worker._reset_supervisor_liveness(kernel, supervisor, supervisor_image)
+    live = relay_host_worker._inherited_supervisor_liveness(kernel, supervisor, supervisor_image)
     relay_host_worker._drive_reset_worker(root_arg, fence, sys.stdin.buffer, sys.stdout.buffer, live)
 
 

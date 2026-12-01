@@ -13,6 +13,7 @@ const { createNativeFriendsRouteProposal } = require('./friends-native-route-pro
 const { createFriendsRelayCandidates } = require('./friends-relay-candidates.cjs');
 const { createFriendsRelayCandidateConsent } = require('./friends-relay-candidate-consent.cjs');
 const { createFriendsRelayStandbyText } = require('./friends-relay-standby-text.cjs');
+const { acquireFriendsRelayStandby } = require('./friends-relay-standby-scope.cjs');
 const { createDMProfileReceiver } = require('./dm-profile-receive.cjs');
 const { nativeInteractiveScope } = require('./friends-native-interactive-scope.cjs');
 const { reconcileSiblingConsentIntentsFromTransaction, readPendingSiblingConsentIntentsFromTransaction } = require('./friends-accepted-consent.cjs');
@@ -66,7 +67,9 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
     probe: probeRelayCandidate, readSubmitted: routeProposals?.readSubmitted,
     supportsRendezvous: permission => routeDisclosure?.candidateConsent?.supportsPeer(permission) === true, clock });
   const candidateConsent = candidates && routeDisclosure?.candidateConsent && typeof consent.openCandidateMailbox === 'function'
-    ? createFriendsRelayCandidateConsent({ acquireCandidate: candidates.acquireConsent, openMailbox: consent.openCandidateMailbox, clock })
+    ? createFriendsRelayCandidateConsent({ acquireCandidate: candidates.acquireConsent, openMailbox: consent.openCandidateMailbox, clock,
+      ...(typeof consent.acquireStandbyIdentity === 'function' && { acquireDurable: input =>
+        acquireFriendsRelayStandby(input, { acquireIdentity: consent.acquireStandbyIdentity, clock }) }) })
     : null;
   const standby = candidateConsent && standbyText && createFriendsRelayStandbyText({ candidateConsent, api, devices, textTTL,
     supportsPeer: standbyText.supportsPeer, clock });

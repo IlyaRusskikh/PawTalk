@@ -13,7 +13,8 @@ import { createDMProfileReceiver, readDMProfileEnvelopeRecord } from '../electro
 import { encodeDMProfileEnvelope, decodeDMProfileEnvelope } from '../electron/dm-profile-envelope.cjs';
 import { encodeContactPresence, readContactPresence } from '../electron/presence/dm-contact-presence-envelope.cjs';
 import { createContactPresenceState } from '../electron/presence/dm-contact-presence-state.cjs';
-import { presencePublisherFrame, verifyPresencePublisherChain } from '../electron/presence/friends-presence-publisher.cjs';
+import { encodePresencePublisherPredecessors, presencePublisherFrame, readSignedPresencePublisher,
+  verifyPresencePublisherChain } from '../electron/presence/friends-presence-publisher.cjs';
 
 const id = value => value.toString(16).padStart(64, '0');
 const start = 1_800_000_000_000;
@@ -133,6 +134,22 @@ async function proveContactPresence(open) {
     storage = new DMTransactionalState(open('open'), id(3));
     at--;
     assert.equal(await read(), null, 'observed expiry remains closed after reopen and clock rollback');
+    const history = [readSignedPresencePublisher(canonicalProof, publisher.profileKey)];
+    for (let epoch = 2; epoch <= 16; epoch++) {
+      const prior = history.at(-1);
+      const validFromMs = prior.proof.validUntilMs;
+      const next = publisher.signed({ epoch, previous: prior.digest, validFromMs, validUntilMs: validFromMs + 100 });
+      history.push(readSignedPresencePublisher(next, publisher.profileKey));
+    }
+    at = history.at(-1).proof.validUntilMs;
+    const compact = publisher.signed({ version: 2, epoch: 17, previous: history.at(-1).digest,
+      validFromMs: at, validUntilMs: at + 1500, priorDigests: encodePresencePublisherPredecessors(history) });
+    const renewed = pulse({ publisherProofs: [compact], mode: 'away', shareLastActivity: false,
+      lastActivityAtMs: null, observedAtMs: at, expiresAtMs: at + 1000 });
+    assert.equal((await send(13, renewed)).status, 'stale', 'a signed successor cannot lower the observed policy revision');
+    assert.equal(await read(), null);
+    assert.equal((await send(14, { ...renewed, policyRevision: 3 })).contactPresenceChanged, true);
+    assert.deepEqual(await read(), { mode: 'away', lastActivityAtMs: null, expiresAtMs: at + 1000 });
     live = false;
     await assert.rejects(read(), { code: 'DM_PROFILE_RECEIVE_INVALID' });
   } finally { await storage.close(); }

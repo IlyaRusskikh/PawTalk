@@ -156,7 +156,8 @@ test('a contact presence lane withholds invisible work and rechecks the approved
     validFromMs: 90, validUntilMs: 390, signature: Buffer.alloc(64, 1).toString('base64url') };
   const contact = f.outboxFactory({ open: ({ deviceId: actualWriter }) => {
     assert.equal(actualWriter, deviceId);
-    return { current: () => true, publisherProofs: [signedPublisher], lastActivityAtMs: 95, readPolicy: () => policy };
+    return { current: () => true, publisherProofs: [signedPublisher], readPolicy: () => policy,
+      readLastActivity(confirmed) { assert.deepEqual(confirmed, policy); return 95; } };
   } });
   const stage = (operationId, expectedRevision) => contact.stage({ ...f.scope(), operationId: operationId.repeat(32), expectedRevision });
   assert.deepEqual(await stage('1', 0), queued);

@@ -338,6 +338,9 @@ func testRelayMailboxClientHTTPSWithConsent(t *testing.T, friendRequest bool, fa
 		mailbox.directConsent = &relayDirectConsentHTTPPolicy{maxOffers: 2, limits: relayDirectConsentLimits{
 			maxPairs: 2, challengeTTL: 15 * time.Second, maxLease: time.Minute, policy: strings.Repeat("a", 64),
 		}}
+		if candidateRelay != nil {
+			mailbox.directConsent.limits.maxLease = 42 * time.Second
+		}
 	}
 	initialTransitions := len(transitions)
 	if embeddedLive {

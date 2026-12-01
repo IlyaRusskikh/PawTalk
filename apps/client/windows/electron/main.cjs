@@ -32,6 +32,7 @@ const { registerFriendsDeviceRosterIPC } = require('./friends-device-roster-ipc.
 const { registerFriendsOwnDeviceRelayIPC } = require('./friends-own-device-relay-ipc.cjs');
 const { createFriendsOwnDeviceRelayRuntime } = require('./friends-own-device-relay-runtime.cjs');
 const { createFriendsOwnPresenceProvider } = require('./presence/friends-own-presence-provider.cjs');
+const { createFriendsPresenceActivity } = require('./presence/friends-presence-activity.cjs');
 const { contactPresenceMaxAgeMs } = require('./presence/dm-contact-presence-envelope.cjs');
 const { registerFriendsOwnPresenceReviewIPC } = require('./friends-own-presence-review-ipc.cjs');
 const { registerFriendsPresenceAssignmentIPC } = require('./friends-presence-assignment-ipc.cjs');
@@ -154,6 +155,9 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
   const routeDisclosure = nativeSignal?.routeDisclosure;
   const attachmentDirectory = profileId => path.join(messengerRoot, reauthorizedDirectories.get(profileId) ?? profileId, 'media');
   let presence;
+  const presenceActivity = profileExchange?.contactPresence && createFriendsPresenceActivity({
+    openPublication: input => presence?.openContactPublication(input),
+  });
   const nativeContext = { ...nativeSignal, identity, devices: relayDevice, rosters: rosterReader };
   const consent = nativeSignal && createFriendsNativeConsentProvider({ credentials, friendsIdentity: identity, trackRevocations: true });
   const direct = nativeSignal?.directTextTTL && createNativeFriendsDirectMessaging({
@@ -170,7 +174,7 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
     ...(sharedPins && { sharedPins }),
     ...(profileExchange && { profileExchange: { ...profileExchange,
       ...(profileExchange.contactPresence && { contactPresence: {
-        ...profileExchange.contactPresence, open: input => presence?.openContactPublication(input),
+        ...profileExchange.contactPresence, open: presenceActivity.open,
       } }),
     } }),
     ...(routeDisclosure && { routeDisclosure: { ...routeDisclosure, identity } }),
@@ -728,6 +732,11 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
     },
   });
   registerFriendsHistoryIPC({ ipcMain, authorized, history, clipboard,
+    onPawActivity() {
+      if (!presenceActivity) return;
+      const activityAtMs = Date.now();
+      void withRelaySelection(scope => presenceActivity.record({ ...scope, deviceId: scope.localDeviceId }, activityAtMs)).catch(() => {});
+    },
     async confirmRelayCandidate({ peerId, route }) {
       const action = t('Подтвердить резервный Relay');
       const result = await dialog.showMessageBox(win, { type: 'question', title: action, message: action,

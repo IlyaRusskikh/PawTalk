@@ -2,6 +2,7 @@
 
 const { readAuthenticatedDirectMailboxRoute } = require('./dm-relay-mailbox.cjs');
 const { readProposedRelayRoute, readSignedRelayRouteProposal, sameProposalRoute } = require('./dm-relay-route-proposal.cjs');
+const { readStandbyAnchor } = require('./friends-relay-standby-anchor.cjs');
 
 const namespace = 'friends-relay-candidate-consent';
 const id = value => typeof value === 'string' && /^[a-f0-9]{64}(?![\s\S])/.test(value);
@@ -13,11 +14,11 @@ function verifyMailbox(mailbox, { profileId, deviceId, route }) {
     sameProposalRoute(readAuthenticatedDirectMailboxRoute(mailbox, profileId, deviceId, operation), route));
 }
 
-function validateScope(scope, input, now) {
+function validateScope(scope, input, now, durable) {
   const proof = readSignedRelayRouteProposal(scope?.proof);
   const a = proof?.address;
   if (!proof?.rendezvous || !id(scope.binding) || !positive(scope.expiresAtMs) ||
-      now >= Math.min(scope.expiresAtMs, proof.rendezvous.expiresAtMs) || now < proof.issuedAtMs ||
+      now >= Math.min(scope.expiresAtMs, durable ? proof.expiresAtMs : proof.rendezvous.expiresAtMs) || now < proof.issuedAtMs ||
       proof.revision !== input.revision || !sameProposalRoute(proof.route, input.route) ||
       typeof scope.withCurrent !== 'function') return null;
   const peerDeviceId = a.senderProfileId === input.profileId && a.senderDeviceId === input.deviceId &&
@@ -32,9 +33,11 @@ async function readState(tx, key) {
   if (raw === null) return null;
   let canonical;
   try {
-    if (!Buffer.isBuffer(raw) || raw.length > 1024) throw new Error('Invalid candidate confirmation state');
-    const { binding, observedAtMs, offer, active, retired } = JSON.parse(raw.toString('utf8'));
+    if (!Buffer.isBuffer(raw) || raw.length > 4096) throw new Error('Invalid candidate confirmation state');
+    const { binding, observedAtMs, offer, active, retired, anchor: savedAnchor } = JSON.parse(raw.toString('utf8'));
+    const anchor = savedAnchor === undefined ? undefined : readStandbyAnchor(savedAnchor);
     if (!id(binding) || !positive(observedAtMs) || typeof retired !== 'boolean' || (retired && (active || !offer)) ||
+        (savedAnchor !== undefined && (!anchor || (!retired && !active))) ||
         (offer !== null && (!id(offer?.digest) || !positive(offer.challengeExpiresAtMs) ||
           !positive(offer.routeExpiresAtMs) || offer.routeExpiresAtMs <= offer.challengeExpiresAtMs)) ||
         (active !== null && (!offer || !positive(active?.sendRevision) || !positive(active.receiveRevision) ||
@@ -43,7 +46,8 @@ async function readState(tx, key) {
     }
     const state = { binding, observedAtMs,
       offer: offer && { digest: offer.digest, challengeExpiresAtMs: offer.challengeExpiresAtMs, routeExpiresAtMs: offer.routeExpiresAtMs },
-      active: active && { sendRevision: active.sendRevision, receiveRevision: active.receiveRevision, expiresAtMs: active.expiresAtMs }, retired };
+      active: active && { sendRevision: active.sendRevision, receiveRevision: active.receiveRevision, expiresAtMs: active.expiresAtMs },
+      retired, ...(anchor && { anchor }) };
     canonical = Buffer.from(JSON.stringify(state));
     if (!raw.equals(canonical)) throw new Error('Invalid candidate confirmation state');
     return state;
@@ -59,8 +63,9 @@ async function writeState(tx, key, state) {
 // acquireCandidate verifies the canonical proof and B compatibility under the
 // current A selection, friendship, grants and rosters. withCurrent repeats that
 // check in the same protected transaction used for approval and send handoff.
-function createFriendsRelayCandidateConsent({ acquireCandidate, openMailbox, clock = Date.now, authenticateMailbox = verifyMailbox }) {
-  if ([acquireCandidate, openMailbox, clock, authenticateMailbox].some(fn => typeof fn !== 'function')) {
+function createFriendsRelayCandidateConsent({ acquireCandidate, acquireDurable, openMailbox, clock = Date.now, authenticateMailbox = verifyMailbox }) {
+  if ([acquireCandidate, openMailbox, clock, authenticateMailbox].some(fn => typeof fn !== 'function') ||
+      (acquireDurable !== undefined && typeof acquireDurable !== 'function')) {
     throw new TypeError('Trusted Relay candidate confirmation inputs required');
   }
   const running = new Set();
@@ -72,37 +77,57 @@ function createFriendsRelayCandidateConsent({ acquireCandidate, openMailbox, clo
     return at;
   }
 
-  async function run(request, mode, use) {
-    const { profileId, deviceId, peerId, peerDeviceId: expectedDevice, revision, requireCurrent, signal, storage, expected } = request ?? {};
-    const route = readProposedRelayRoute(request?.route);
-    if (![profileId, deviceId, peerId].every(id) || profileId === peerId || !route || !positive(revision) ||
+  async function run(request, mode, use, mayUse = () => true) {
+    const { profileId, deviceId, peerId, peerDeviceId: expectedDevice, requireCurrent, signal, storage, expected } = request ?? {};
+    let revision = request?.revision;
+    let route = readProposedRelayRoute(request?.route);
+    if (![profileId, deviceId, peerId].every(id) || profileId === peerId ||
+        (request?.route !== undefined && !route) || (revision !== undefined && !positive(revision)) ||
         typeof requireCurrent !== 'function' || !(signal instanceof AbortSignal) ||
-        (expectedDevice !== undefined && !id(expectedDevice)) || (mode === 'approve' && !expected) ||
-        (expected && (typeof expected.proof !== 'string' || expected.proof.length !== 86 || expected.revision !== revision ||
-          !sameProposalRoute(expected.route, route)))) return unavailable;
-    const input = { profileId, deviceId, peerId, peerDeviceId: expectedDevice, route, revision, requireCurrent, signal, storage, expected };
+        (expectedDevice !== undefined && !id(expectedDevice)) || (mode === 'approve' && !expected)) return unavailable;
     let mailbox, key, held = false, leaseOpen = false;
+    let transportAllowed = () => true;
     try {
       if (signal.aborted || requireCurrent() !== true || time() === null) return unavailable;
-      const scope = await acquireCandidate(input);
+      const loadDurable = mode !== 'approve' && acquireDurable && expectedDevice && typeof storage?.transaction === 'function';
+      const durableKey = loadDurable && [profileId, deviceId, peerId, expectedDevice].join('.');
+      const saved = durableKey && await storage.transaction(tx => readState(tx, durableKey));
+      // A newer verified disclosure may be presented for separate approval.
+      // It cannot use the previously approved B as its transport authority.
+      const anotherDisclosure = mode === 'read' && expected && expected.proof !== saved?.anchor?.proof.signature;
+      const durable = !!saved?.anchor && !anotherDisclosure;
+      if (durable) {
+        const { proof } = saved.anchor;
+        if (saved.retired || !saved.active || (route && !sameProposalRoute(proof.route, route)) ||
+            (revision !== undefined && revision !== proof.revision) || clockFloor < saved.observedAtMs ||
+            clockFloor >= saved.active.expiresAtMs) return unavailable;
+        route ??= proof.route;
+        revision ??= proof.revision;
+      }
+      if (!route || !positive(revision) || (expected && (typeof expected.proof !== 'string' ||
+          expected.proof.length !== 86 || expected.revision !== revision || !sameProposalRoute(expected.route, route))) ||
+          signal.aborted || requireCurrent() !== true) return unavailable;
+      const input = { profileId, deviceId, peerId, peerDeviceId: expectedDevice, route, revision, requireCurrent, signal, storage, expected };
+      const scope = durable ? await acquireDurable({ ...input, binding: saved.binding, anchor: saved.anchor }) : await acquireCandidate(input);
       const at = time();
-      const verified = at !== null && validateScope(scope, input, at);
+      const verified = at !== null && validateScope(scope, input, at, durable);
       if (!verified || (scope.signal !== undefined && !(scope.signal instanceof AbortSignal))) return unavailable;
       const { proof, peerDeviceId } = verified;
       if ((expectedDevice !== undefined && expectedDevice !== peerDeviceId) || (expected && expected.proof !== proof.signature)) return unavailable;
       const { binding } = scope;
-      const expiresAtMs = Math.min(scope.expiresAtMs, proof.rendezvous.expiresAtMs);
+      const expiresAtMs = Math.min(scope.expiresAtMs, durable ? saved.active.expiresAtMs : proof.rendezvous.expiresAtMs);
       const lifetime = scope.signal ? AbortSignal.any([signal, scope.signal]) : signal;
       key = [profileId, deviceId, peerId, peerDeviceId].join('.');
       const current = () => {
         const now = time();
-        return now !== null && now < expiresAtMs && !lifetime.aborted && requireCurrent() === true;
+        return now !== null && now < expiresAtMs && !lifetime.aborted && requireCurrent() === true && transportAllowed();
       };
       const withState = async fn => {
         if (!current()) return null;
         return scope.withCurrent(async tx => {
           const saved = await readState(tx, key);
           if (!current() || (saved && clockFloor < saved.observedAtMs)) return null;
+          if (durable && saved?.anchor?.proof.signature !== proof.signature) return null;
           return fn(tx, saved?.binding === binding ? saved : null);
         });
       };
@@ -129,8 +154,14 @@ function createFriendsRelayCandidateConsent({ acquireCandidate, openMailbox, clo
       });
       if (!state || state.retired || !current()) return unavailable;
       const wasActive = state.active !== null;
-      if (mode === 'transport' && (!wasActive || typeof scope.verify !== 'function' || !scope.carrier ||
-          clockFloor >= state.active.expiresAtMs || typeof use !== 'function')) return unavailable;
+      if (mode === 'transport') {
+        if (!wasActive || typeof scope.verify !== 'function' || !scope.carrier || clockFloor >= state.active.expiresAtMs ||
+            typeof use !== 'function' || typeof mayUse !== 'function') return unavailable;
+        const permission = Object.freeze({ localProfileId: profileId, localDeviceId: deviceId, peerProfileId: peerId,
+          peerDeviceId, route, consentDigest: state.offer.digest });
+        transportAllowed = () => mayUse(permission, scope.carrier) === true;
+        if (!current()) return unavailable;
+      }
 
       const beforeSend = () => {
         if (!current()) throw new Error('Candidate confirmation no longer current');
@@ -176,10 +207,11 @@ function createFriendsRelayCandidateConsent({ acquireCandidate, openMailbox, clo
           }
           if (active?.active !== true || !positive(active.sendRevision) || !positive(active.receiveRevision) ||
               !positive(active.expiresAtMs) || active.expiresAtMs <= clockFloor || active.expiresAtMs > routeExpiresAtMs) return unavailable;
-          if (mode === 'transport' && (active.sendRevision !== state.active.sendRevision ||
+          if ((mode === 'transport' || durable) && (active.sendRevision !== state.active.sendRevision ||
               active.receiveRevision !== state.active.receiveRevision)) return unavailable;
           const confirmed = { ...saved, observedAtMs: clockFloor,
-            active: { sendRevision: active.sendRevision, receiveRevision: active.receiveRevision, expiresAtMs: active.expiresAtMs } };
+            active: { sendRevision: active.sendRevision, receiveRevision: active.receiveRevision, expiresAtMs: active.expiresAtMs },
+            ...(scope.anchor && { anchor: scope.anchor }) };
           await writeState(tx, key, confirmed);
           return projection(confirmed);
         });
@@ -193,6 +225,7 @@ function createFriendsRelayCandidateConsent({ acquireCandidate, openMailbox, clo
           leaseOpen = true;
           return await use(Object.freeze({ route, routeBinding, mailbox, carrier: scope.carrier, expiresAtMs: transportExpiresAtMs,
             signal: lifetime, requireCurrent: live,
+            withAuthority: work => scope.withAuthority ? scope.withAuthority(() => live() ? work() : null) : live() ? work() : null,
             async verify(tx) {
               if (!live() || !await scope.verify(tx)) return false;
               const saved = await readState(tx, key);
@@ -217,7 +250,7 @@ function createFriendsRelayCandidateConsent({ acquireCandidate, openMailbox, clo
   }
 
   return Object.freeze({ read: input => run(input, 'read'), approve: input => run(input, 'approve'), advance: input => run(input, 'advance'),
-    withActiveMailbox: (input, use) => run(input, 'transport', use) });
+    withActiveMailbox: (input, use, mayUse) => run(input, 'transport', use, mayUse) });
 }
 
 module.exports = { createFriendsRelayCandidateConsent };

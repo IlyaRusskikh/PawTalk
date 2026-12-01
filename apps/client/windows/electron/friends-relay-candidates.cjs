@@ -11,6 +11,7 @@ const { captureFriendsRelayCandidatePolicy, readFriendsRelayPolicyFromTransactio
 const { readCurrentFriendsRelayProposalFromTransaction } = require('./friends-relay-route-proposals.cjs');
 const { sameProposalRoute } = require('./dm-relay-route-proposal.cjs');
 const { friendsRelayCapabilityFeatures } = require('./friends-relay-capabilities.cjs');
+const { readStandbyAnchor } = require('./friends-relay-standby-anchor.cjs');
 
 const automaticIntervalMs = 5_000;
 const observationTTL = 30_000;
@@ -137,7 +138,13 @@ function createFriendsRelayCandidates({ acquireCarrier, probe, readSubmitted, su
           ...routeFields(proposal.route), candidateAdmission.result.grantId, String(candidateAdmission.revision),
           String(candidateAdmission.result.expiresAtMs),
         )).digest('hex');
-        return { proposal, expiresAtMs, authorization, carrier: Object.freeze({ context: direct.context,
+        const anchor = acquire && candidateAdmission && proposal.rendezvous && readStandbyAnchor({ proof: proposal,
+          primary: selection.route, primaryRevision: selection.revision, pin: direct.pin,
+          pairRevision: direct.context.pairRevision, friendSinceMs: direct.context.friendSinceMs,
+          localRosterHead: direct.authority.localRosterHead, peerRosterHead: direct.authority.peerRosterHead,
+          policyRevision: localPolicy.revision, grantId: candidateAdmission.result.grantId,
+          grantRevision: candidateAdmission.revision, grantExpiresAtMs: candidateAdmission.result.expiresAtMs });
+        return { proposal, expiresAtMs, authorization, anchor, carrier: Object.freeze({ context: direct.context,
           pin: direct.pin, peerDevice: lease.peerDevice, peerDeviceCount: lease.peerDeviceCount }) };
       }
 
@@ -162,7 +169,7 @@ function createFriendsRelayCandidates({ acquireCarrier, probe, readSubmitted, su
             initial.proposal.revision !== input.revision || !sameProposalRoute(initial.proposal.route, input.route)) return null;
         const sameAuthority = state => state?.authorization === initial.authorization && !!getObservation(state)?.candidateConsent;
         return Object.freeze({ binding: initial.authorization, proof: initial.proposal, expiresAtMs: initial.expiresAtMs,
-          carrier: initial.carrier, async verify(tx) { return sameAuthority(await snapshot(tx)) && live(); },
+          carrier: initial.carrier, anchor: initial.anchor, async verify(tx) { return sameAuthority(await snapshot(tx)) && live(); },
           signal: lifetime, withCurrent: work => withSnapshot((state, tx) =>
             sameAuthority(state) ? work(tx) : null) });
       }

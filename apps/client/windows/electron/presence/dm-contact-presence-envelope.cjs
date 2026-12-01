@@ -1,14 +1,12 @@
 'use strict';
 
 const { copyDMAddress } = require('../dm-message-delivery.cjs');
-const { presencePublisherFrame } = require('./friends-presence-publisher.cjs');
+const { presencePublisherFrame, presencePublisherProofFields } = require('./friends-presence-publisher.cjs');
 const { maximumRosterChainProofs } = require('../../../../../shared/dm-roster-checkpoint.mjs');
 
 const contactPresencePayloadCeiling = 16 * 1024;
 const contactPresenceMaxAgeMs = 60_000;
 const visibleModes = new Set(['available', 'away', 'dnd']);
-const proofFields = ['version', 'profileId', 'writerDeviceId', 'rosterHead', 'epoch', 'previous', 'minimumRevision',
-  'validFromMs', 'validUntilMs', 'signature'];
 const fields = ['publisherProofs', 'policyRevision', 'mode', 'shareLastActivity', 'lastActivityAtMs', 'observedAtMs', 'expiresAtMs'];
 const bindingFields = ['originAuthorization', 'recipientAuthorization', 'maxPayloadBytes'];
 const id = value => typeof value === 'string' && value.length === 64 && !/[^0-9a-f]/.test(value);
@@ -26,6 +24,7 @@ function readContactPresence(input) {
       expiresAtMs - observedAtMs > contactPresenceMaxAgeMs ||
       (lastActivityAtMs !== null && (!shareLastActivity || !positive(lastActivityAtMs) || lastActivityAtMs > observedAtMs))) throw invalid();
   const proofs = Array.from(publisherProofs, proof => {
+    const proofFields = presencePublisherProofFields(proof);
     if (!exact(proof, proofFields) || !presencePublisherFrame(proof) ||
         typeof proof.signature !== 'string' || proof.signature.length !== 86) throw invalid();
     const signature = Buffer.from(proof.signature, 'base64url');

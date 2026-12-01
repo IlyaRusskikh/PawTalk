@@ -88,7 +88,7 @@ func newNativeDisclosedCandidateRelay(t *testing.T, ctx context.Context, now tim
 		rosterPublisher: &relayRosterPublisher{gate: gate, policy: relayRosterPublicationPolicy{maxWindow: time.Minute, maxStoredProfiles: 4}},
 		signalPreKeys:   &relaySignalPreKeyPolicy{maxTotal: 4, maxPerDevice: 2},
 		directConsent: &relayDirectConsentHTTPPolicy{maxOffers: 2,
-			limits:         relayDirectConsentLimits{maxPairs: 2, challengeTTL: 15 * time.Second, maxLease: time.Minute, policy: strings.Repeat("b", 64)},
+			limits:         relayDirectConsentLimits{maxPairs: 2, challengeTTL: 15 * time.Second, maxLease: 2 * time.Minute, policy: strings.Repeat("b", 64)},
 			sibling:        &relaySiblingConsentHTTPPolicy{maxCollections: 2, collectionTTL: 10 * time.Second},
 			candidate:      &relayCandidateConsentPolicy{maxPending: 2, maxPendingPerProfile: 1, maxOffers: 1, ttl: time.Minute},
 			signalIdentity: true, consentPreKey: true, consentReceipt: true,

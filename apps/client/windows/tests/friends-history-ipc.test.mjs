@@ -93,6 +93,7 @@ function fixture(read = async () => page, mayReply = () => true,
     clipboard: { writeText: text => clipboardWrites.push(text) },
     captureAttachmentDocument: attachment.capture,
     confirmRelayCandidate: attachment.showCandidatePrompt,
+    onPawActivity: attachment.onPawActivity,
     history: {
       guardReply: () => mayReply,
       listAlternateDevices: attachment.alternateList,
@@ -897,6 +898,18 @@ test('send IPC guards its invoker and does not reveal a staged identifier after 
   allowed = false;
   assert.deepEqual(await send(input), { status: 'locked' });
   assert.deepEqual(conversations, [['send', input], ['send', input]]);
+});
+
+test('only an accepted user mutation reports Paw activity to the protected Main source', async () => {
+  let allowed = true, activity = 0;
+  const setup = fixture(undefined, () => allowed, undefined, { onPawActivity() { activity++; } });
+  assert.equal((await setup.invoke(request)).status, 'ready');
+  assert.equal(activity, 0);
+  assert.equal((await setup.createInteractive({})).status, 'queued');
+  assert.equal(activity, 1);
+  allowed = false;
+  assert.equal((await setup.createInteractive({})).status, 'locked');
+  assert.equal(activity, 1);
 });
 
 test('send IPC fences both settled-original and retry-ready responses after revocation', async () => {

@@ -691,7 +691,8 @@ async function exercise() {
       }
     } : undefined;
     await establish({ api, writer, replica, clock, exchangePreKey, bootstrap });
-    if (process.argv.includes('--presence-publisher-handoff')) {
+    const publisherCheckpoint = process.argv.includes('--presence-publisher-checkpoint');
+    if (publisherCheckpoint || process.argv.includes('--presence-publisher-handoff')) {
       assert.equal(input, null, 'the publisher handoff uses isolated own-device mailbox transport');
       const rootKey = root.privateKey.export({ format: 'der', type: 'pkcs8' });
       try { await writer.credentials.save('pawtalk:friends:root:v1', rootKey.toString('base64url')); } finally { rootKey.fill(0); }
@@ -715,8 +716,9 @@ async function exercise() {
       const publisher = makeProvider(writer, source), subscriber = makeProvider(replica, linked);
       const savePolicy = (provider, mode) => provider.profilePolicy({ profileId: context.profileId, save: true, current,
         details: { mode, shareLastActivity: false } });
-      const contact = (party, provider) => provider.openContactPublication({ storage: party.storage, profileId: context.profileId,
+      const publisherScope = party => ({ storage: party.storage, profileId: context.profileId,
         deviceId: party.local.deviceId, signal, requireCurrent: current });
+      const contact = (party, provider) => provider.openContactPublication(publisherScope(party));
       assert.equal(await linked.canIssuePresencePublisher(inputFor(replica)), false);
       assert.equal(await linked.previewPresencePublisherAssignment(inputFor(replica)), null);
       const initial = await source.previewPresencePublisherAssignment(inputFor(writer));
@@ -757,6 +759,54 @@ async function exercise() {
             const selected = capability.context.routeRevision === context.routeRevision ? mailbox : reverseMailbox;
             return capability.role === 'sender' ? selected.forSender : selected.forRecipient;
           } });
+      }
+      if (publisherCheckpoint) {
+        let currentOffer = successor;
+        for (let epoch = 3; epoch <= 33; epoch++) {
+          assert.ok(await publisher.openPresence(publisherScope(writer)), 'confirm the exact currently active ancestry before pruning');
+          if (epoch === 17 || epoch === 33) {
+            assert.deepEqual(await savePolicy(publisher, epoch === 17 ? 'dnd' : 'away'), { status: 'confirmed' });
+          }
+          const target = epoch === 33 ? ownDevice.deviceId : mainDevice.deviceId;
+          const fields = inputFor(writer, target);
+          const offer = await source.previewPresencePublisherAssignment(fields);
+          assert.equal(offer.startsAtMs, currentOffer.expiresAtMs, 'reviewed renewals do not overlap');
+          assert.deepEqual(await source.applyPresencePublisherAssignment({ ...fields, expectedOffer: offer.expectedOffer }), { status: 'assigned' });
+          if (epoch === 17 || epoch === 33) {
+            await writer.storage.close();
+            writer.storage = writer.open('open');
+            assert.equal((await read(source, writer)).at(-1).epoch, epoch - 1, 'scheduled checkpoint preserves the current publisher across reopen');
+          }
+          now = offer.startsAtMs + 1;
+          currentOffer = offer;
+          const chain = await read(source, writer);
+          assert.equal(chain.at(-1).epoch, epoch);
+          if (epoch === 17 || epoch === 33) assert.equal(chain.length, 1, 'checkpoint compacts the active transfer');
+        }
+        assert.equal(await read(linked, replica), null);
+        assert.equal(await replica.storage.transaction(tx => tx.getState('own-presence-publisher', context.profileId)), null);
+        await poll(writer, publisher);
+        mailbox.acceptAck();
+        await poll(replica, subscriber);
+        assert.deepEqual(mailbox.counts(), [1, 1]);
+        const received = await read(linked, replica);
+        assert.equal(received.length, 1);
+        assert.equal(received[0].version, 2);
+        assert.equal(received[0].epoch, 33);
+        assert.equal(received[0].minimumRevision, 3);
+        assert.equal(received[0].writerDeviceId, ownDevice.deviceId);
+        assert.deepEqual(await savePolicy(subscriber, 'dnd'), { status: 'confirmed' });
+        const publication = await contact(replica, subscriber);
+        assert.deepEqual(await replica.storage.transaction(tx => publication.readPolicy(tx, { requireCurrent: current })),
+          { revision: 4, mode: 'dnd', shareLastActivity: false });
+        assert.equal((await read(source, writer))[0].priorDigests, received[0].priorDigests);
+        now = currentOffer.startsAtMs - 1;
+        assert.equal(await read(source, writer), null, 'the durable epoch 33 closes a rolled-back clock on the issuer');
+        assert.equal(await (await engine(writer, mainAuthority, 'sender')).planPublisherHandoff(), null);
+        now = currentOffer.expiresAtMs;
+        assert.equal(await read(linked, replica), null);
+        console.log('PASS two publisher checkpoints compacted epoch 33 to one native Signal page, preserved confirmed floor, and bootstrapped a clean linked device');
+        return;
       }
       let sender = await engine(writer, mainAuthority, 'sender');
       let receiver = await engine(replica, replicaAuthority, 'recipient');

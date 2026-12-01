@@ -114,6 +114,10 @@ function createFriendsOwnPresencePolicy({ storage, profileId, deviceId, authoriz
     return Math.sign(authorization.authorizationRevision - previous.authorizationRevision);
   }
 
+  function revisionFloor(previous) {
+    return Math.max(previous?.policy.revision ?? 0, authorization.minimumRevision);
+  }
+
   async function transaction(requireCurrent, work, deadline = () => authorization.validUntilMs) {
     try {
       return await storage.transaction(async tx => {
@@ -142,7 +146,7 @@ function createFriendsOwnPresencePolicy({ storage, profileId, deviceId, authoriz
       if (previous?.policy.revision === policy.revision && authorityOrder === 0 && samePolicy(previous.policy, policy)) {
         return { status: 'confirmed', policy: previous.policy };
       }
-      if ((previous?.policy.revision ?? authorization.minimumRevision) !== expectedRevision) return unavailable;
+      if (revisionFloor(previous) !== expectedRevision) return unavailable;
       await save(tx, previous, policy, now);
       return { status: 'confirmed', policy };
     });
@@ -155,7 +159,7 @@ function createFriendsOwnPresencePolicy({ storage, profileId, deviceId, authoriz
   }
 
   function readRevision({ requireCurrent }) {
-    return transaction(requireCurrent, (_tx, previous) => Math.max(previous?.policy.revision ?? 0, authorization.minimumRevision));
+    return transaction(requireCurrent, (_tx, previous) => revisionFloor(previous));
   }
 
   function liveRequest(row, now) {
@@ -193,8 +197,7 @@ function createFriendsOwnPresencePolicy({ storage, profileId, deviceId, authoriz
     const request = readOwnPresenceRequest(input);
     const selected = Object.freeze({ profileId, deviceId, request, expiresAtMs });
     return transaction(() => requireCurrent(selected), (tx, previous, now) => now < expiresAtMs &&
-      request.expectedRevision >= authorization.minimumRevision &&
-      request.expectedRevision === (previous?.policy.revision ?? authorization.minimumRevision)
+      request.expectedRevision === revisionFloor(previous)
       ? savePending(tx, deviceId, request, expiresAtMs, now) : unavailable, () => expiresAtMs);
   }
 
@@ -221,8 +224,7 @@ function createFriendsOwnPresencePolicy({ storage, profileId, deviceId, authoriz
       const { expectedRevision, mode, shareLastActivity } = row.request;
       const policy = readOwnPresencePolicy({ revision: expectedRevision + 1, mode, shareLastActivity });
       if (row.confirmed) return order === 0 && samePolicy(previous.policy, policy) ? { status: 'confirmed', policy } : unavailable;
-      if ((previous?.policy.revision ?? authorization.minimumRevision) !== expectedRevision ||
-          expectedRevision < authorization.minimumRevision) return stale;
+      if (revisionFloor(previous) !== expectedRevision) return stale;
       rows.set(requesterId, { ...row, confirmed: true });
       await storeRequests(tx, rows, now);
       await save(tx, previous, policy, now);
@@ -254,7 +256,7 @@ function createFriendsOwnPresencePolicy({ storage, profileId, deviceId, authoriz
     const now = assertRequestTransportCurrent(capability, 'recipient', requireCurrent, deadline);
     const order = compareAuthority(previous);
     if (order === null || order < 0 || previous?.quarantined || previous && now < previous.observedAtMs) throw new ScopeLost();
-    const confirmedRevision = previous?.policy.revision ?? authorization.minimumRevision;
+    const confirmedRevision = revisionFloor(previous);
     if (request.expectedRevision < confirmedRevision) return stale;
     if (request.expectedRevision !== confirmedRevision) return unavailable;
     return savePending(tx, capability.context.senderDeviceId, request, deadline, now);
@@ -310,11 +312,12 @@ function createFriendsOwnPresencePolicy({ storage, profileId, deviceId, authoriz
       previous.policy.revision >= authorization.minimumRevision ? previous.policy : null;
   }
 
-  async function readContactPublicationFromTransaction(tx, { requireCurrent }) {
+  async function readContactPublicationFromTransaction(tx, { requireCurrent, activityAtMs }) {
     if (deviceId !== authorization.writerDeviceId) return null;
     assertCurrent(requireCurrent);
     const previous = await load(tx);
     const now = assertCurrent(requireCurrent);
+    if (activityAtMs !== undefined && (!positive(activityAtMs) || activityAtMs <= (previous?.observedAtMs ?? 0))) return null;
     return previous && !previous.quarantined && now >= previous.observedAtMs && compareAuthority(previous) === 0 &&
       previous.policy.revision >= authorization.minimumRevision ? previous.policy : null;
   }

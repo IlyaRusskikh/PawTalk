@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/http/httptrace"
@@ -842,12 +843,16 @@ func windowsRelayFixtureClient(t *testing.T, ctx context.Context, process window
 
 func reserveWindowsRelayFixturePort(t *testing.T) int {
 	t.Helper()
+	var lastError error
 	for range 64 {
-		base, err := net.Listen("tcp4", "127.0.0.1:0")
+		// Sample across the test range so Windows does not choose consecutive
+		// ephemeral ports from the same unavailable neighborhood.
+		port := 20000 + rand.IntN(28000)
+		base, err := net.Listen("tcp4", fmt.Sprintf("127.0.0.1:%d", port))
 		if err != nil {
-			t.Fatal(err)
+			lastError = err
+			continue
 		}
-		port := base.Addr().(*net.TCPAddr).Port
 		rtc, rtcErr := net.Listen("tcp4", fmt.Sprintf("127.0.0.1:%d", port+1))
 		udp, udpErr := net.ListenPacket("udp4", fmt.Sprintf("0.0.0.0:%d", port+2))
 		media, mediaErr := net.Listen("tcp4", fmt.Sprintf("127.0.0.1:%d", port+3))
@@ -864,7 +869,8 @@ func reserveWindowsRelayFixturePort(t *testing.T) int {
 		if rtcErr == nil && udpErr == nil && mediaErr == nil {
 			return port
 		}
+		lastError = errors.Join(rtcErr, udpErr, mediaErr)
 	}
-	t.Fatal("no available loopback fixture port group")
+	t.Fatalf("no available loopback fixture port group: %v", lastError)
 	return 0
 }

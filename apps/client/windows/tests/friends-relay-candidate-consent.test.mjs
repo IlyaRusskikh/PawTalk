@@ -10,7 +10,7 @@ const route = { relayId: id(1), generationId: id(2), origin: 'https://candidate.
 const time = 1_700_000_000_000;
 const digest = id(4);
 
-function fixture() {
+function fixture({ durable = false } = {}) {
   const { publicKey, privateKey } = generateKeyPairSync('ed25519');
   const root = publicKey.export({ format: 'jwk' }).x;
   const address = { senderProfileId: friendsProfileIdForRoot(root), senderDeviceId: id(7),
@@ -21,24 +21,33 @@ function fixture() {
   const joined = new Set(), confirmed = new Set();
   const operations = [];
   let at = time;
-  const options = { beforeJoin: null, wrongMailbox: false, malformedLookup: false, loseConfirm: false, lostLookup: false, inactive: false };
+  const options = { beforeJoin: null, wrongMailbox: false, malformedLookup: false, loseConfirm: false,
+    lostLookup: false, inactive: false, primaryUnavailable: false, durableDenied: false };
+  const anchor = { proof, primary: { ...route, origin: 'https://primary.pawtalk.net', relayId: id(50) },
+    primaryRevision: 1, pin: Buffer.concat([Buffer.of(5), Buffer.alloc(32, 1)]).toString('base64url'), pairRevision: 1,
+    friendSinceMs: time - 200, localRosterHead: id(51), peerRosterHead: id(52), policyRevision: 'initial',
+    grantId: 'fixture-durable-grant', grantRevision: 1, grantExpiresAtMs: time + 10_000 };
 
   function side(profileId, deviceId, peerId, peerDeviceId) {
     const records = new Map();
     let active = true;
     let binding = id(14);
+    const tx = { getState: (namespace, key) => records.has(`${namespace}/${key}`) ? Buffer.from(records.get(`${namespace}/${key}`)) : null,
+      putState: (namespace, key, value) => records.set(`${namespace}/${key}`, Buffer.from(value)) };
+    const storage = { transaction: work => work(tx) };
     const request = { profileId, deviceId, peerId, peerDeviceId, route, revision: 1, signal: new AbortController().signal,
+      storage,
       expected: { proof: proof.signature, route, revision: 1 },
       requireCurrent: () => active };
-    const acquireCandidate = async () => {
+    function scope(expiresAtMs) {
       const acquired = binding;
-      return { proof, binding: acquired, expiresAtMs: time + 5_000,
+      const current = () => active && acquired === binding;
+      return { proof, binding: acquired, expiresAtMs, ...(durable && { anchor, carrier: {}, verify: current }),
         async withCurrent(work) {
-          if (!active || acquired !== binding) return null;
-          return work({ getState: (namespace, key) => records.has(`${namespace}/${key}`) ? Buffer.from(records.get(`${namespace}/${key}`)) : null,
-            putState: (namespace, key, value) => records.set(`${namespace}/${key}`, Buffer.from(value)) });
+          return current() ? work(tx) : null;
         } };
-    };
+    }
+    const acquireCandidate = async () => options.primaryUnavailable ? null : scope(time + 5_000);
     async function handoff(guard, work) {
       guard.beforeSend?.();
       let output, sent = false;
@@ -48,6 +57,7 @@ function fixture() {
     }
     function open() {
       return createFriendsRelayCandidateConsent({ acquireCandidate, clock: () => at,
+        ...(durable && { acquireDurable: input => input.binding === binding && !options.durableDenied ? scope(time + 9_000) : null }),
         authenticateMailbox: mailbox => mailbox.valid,
         async openMailbox(input) {
           assert.deepEqual(input.route, route);
@@ -84,7 +94,7 @@ function fixture() {
                 if (options.lostLookup) throw new Error('Lookup reply lost');
                 return options.malformedLookup ? { active: true, expiresAtMs: time + 9_001, sendRevision: 1, receiveRevision: 1 }
                   : options.inactive || confirmed.size < 2 ? { active: false }
-                    : { active: true, expiresAtMs: time + 8_000, sendRevision: 1, receiveRevision: 1 };
+                    : { active: true, expiresAtMs: time + (durable ? 8_500 : 8_000), sendRevision: 1, receiveRevision: 1 };
               });
             }, close() {},
           };
@@ -137,6 +147,24 @@ test('a confirmed B must look up live permission, and retired approval cannot co
   assert.equal((await sender.open().advance(sender.request)).status, 'unavailable');
   assert.equal(operations.length, afterRetirement);
   assert.equal(operations.filter(([, operation]) => operation === 'confirm').length, confirmations);
+});
+
+test('durable B resolves an exact device pair after A and the rendezvous expire, without rejoining', async () => {
+  const { operations, options, sender, recipient, clock } = fixture({ durable: true });
+  await sender.open().approve(sender.request);
+  await recipient.open().approve(recipient.request);
+  assert.equal((await sender.open().advance(sender.request)).status, 'confirmed-standby');
+  assert.equal((await recipient.open().advance(recipient.request)).status, 'confirmed-standby');
+  options.primaryUnavailable = true;
+  clock(time + 8_100);
+  const { route: _route, revision: _revision, expected: _expected, ...exactPair } = recipient.request;
+  const startsAt = operations.length;
+  const result = await recipient.open().withActiveMailbox(exactPair, lease => ({ route: lease.route, digest: lease.routeBinding.digest }));
+  assert.deepEqual(result, { route, digest });
+  assert.deepEqual(operations.slice(startsAt).map(([, op]) => op), ['open', 'lookup']);
+  options.durableDenied = true;
+  assert.equal((await recipient.open().withActiveMailbox(exactPair, () => assert.fail('denied lease'))).status, 'unavailable');
+  assert.equal(operations.length, startsAt + 2);
 });
 
 test('rebound authority cannot reuse approval, and revocation during wire yield prevents join', async () => {

@@ -369,6 +369,39 @@ function createFriendsNativeConsentProvider({ credentials, friendsIdentity, trac
     } finally { lease.release(); }
   }
 
+  async function acquireStandbyIdentity({ profileId, deviceId, peerId, peerDeviceId, peerRoot, anchor, requireCurrent }) {
+    const root = await friendsIdentity.get();
+    const local = await devices.get(profileId);
+    const { senderProfileId } = anchor.proof.address;
+    if (!requireCurrent() || root?.profileId !== profileId || local?.profileId !== profileId || local.deviceId !== deviceId ||
+        anchor.proof.root !== (senderProfileId === profileId ? root.profileKey : peerRoot)) return null;
+    const scopes = [{ localProfileId: profileId, pinnedRoot: root.profileKey, deviceId },
+      { localProfileId: profileId, pinnedRoot: peerRoot, deviceId: peerDeviceId }];
+    const at = now();
+    const proofs = await Promise.all(scopes.map(scope => rosters.readStoredProof({ ...scope, nowMs: at })));
+    if (!requireCurrent() || proofs.some(proof => !proof)) return null;
+    const inputs = scopes.map((scope, index) => ({ ...scope, proof: proofs[index] }));
+    const [left, right] = await Promise.all(inputs.map(scope => rosters.readCurrentDevice({ ...scope, nowMs: at })));
+    if (!requireCurrent() || left?.rosterHead !== anchor.localRosterHead || right?.rosterHead !== anchor.peerRosterHead ||
+        left.deviceKey !== local.deviceKey) return null;
+    const expiresAtMs = Math.min(left.expiresAtMs, right.expiresAtMs);
+    function withCurrent(work) {
+      const observedAt = now();
+      const live = () => requireCurrent() && now() >= observedAt && now() < expiresAtMs;
+      if (!live()) return null;
+      return rosters.useCurrentDevice({ ...inputs[0], nowMs: observedAt }, currentLocal => {
+        if (currentLocal.rosterHead !== left.rosterHead || currentLocal.deviceKey !== left.deviceKey || !live()) return null;
+        return rosters.useCurrentDevice({ ...inputs[1], nowMs: observedAt }, currentPeer => {
+          if (currentPeer.rosterHead !== right.rosterHead || currentPeer.deviceKey !== right.deviceKey || !live()) return null;
+          return work();
+        });
+      });
+    }
+    const peerDevice = Object.freeze({ peerProfileId: peerId, deviceId: peerDeviceId, deviceKey: right.deviceKey,
+      rosterHead: right.rosterHead, expiresAtMs: right.expiresAtMs });
+    return Object.freeze({ expiresAtMs, peerDevice, peerDeviceCount: proofs[1].record.devices.length, withCurrent });
+  }
+
   function authorizeRefresh(input) {
     if (!input.previousAuthority) return null;
     return authorize(input, input.previousAuthority);
@@ -394,7 +427,8 @@ function createFriendsNativeConsentProvider({ credentials, friendsIdentity, trac
     return unsubscribe;
   }
 
-  return Object.freeze({ authorize, authorizeRefresh, authorizeRosterDiscovery, authorizeAlternate, resolveTextRoster, withTextRoster, subscribeChanges, openCandidateMailbox,
+  return Object.freeze({ authorize, authorizeRefresh, authorizeRosterDiscovery, authorizeAlternate, resolveTextRoster, withTextRoster, subscribeChanges,
+    openCandidateMailbox, acquireStandbyIdentity,
     refreshRevision: profileId => refreshRevisions.get(profileId), ...(trackRevocations && { revoke, trackRevocations: true }) });
 }
 

@@ -196,7 +196,8 @@ func waitWindowsRelayManagedJobFixture(t *testing.T, ctx context.Context, marker
 			}
 			return parent, child
 		}
-		if !errors.Is(err, os.ErrNotExist) {
+		// NTFS can expose the marker while its atomic rename still holds it open.
+		if !errors.Is(err, os.ErrNotExist) && !errors.Is(err, windows.ERROR_SHARING_VIOLATION) {
 			t.Fatal(err)
 		}
 		select {

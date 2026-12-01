@@ -3,7 +3,8 @@ import { createHash, generateKeyPairSync, sign } from 'node:crypto';
 import test from 'node:test';
 import { decodeOwnPresencePolicyEnvelope, encodeOwnPresencePolicyEnvelope, encodeOwnPresenceRequestEnvelope } from '../electron/presence/dm-own-presence-policy-envelope.cjs';
 import { createFriendsOwnPresencePolicy } from '../electron/presence/friends-own-presence-policy.cjs';
-import { observePresencePublisher, presencePublisherFrame, verifyPresencePublisher } from '../electron/presence/friends-presence-publisher.cjs';
+import { encodePresencePublisherPredecessors, observePresencePublisher, presencePublisherFrame, readSignedPresencePublisher,
+  verifyPresencePublisher, verifyPresencePublisherChain } from '../electron/presence/friends-presence-publisher.cjs';
 import { createFriendsOwnDeviceSyncAuthority, readOwnDeviceSyncAuthority } from '../electron/friends-own-device-sync-authority.cjs';
 import { friendsProfileIdForRoot } from '../electron/friends-root-public.cjs';
 import { signFriendsSignalIdentityProof } from '../electron/friends-signal-identity.cjs';
@@ -155,6 +156,56 @@ test('a root-signed publisher lease has exact roster and non-overlapping monoton
   const fork = verify(signed({ ...secondFields, writerDeviceId: writer.deviceId }), secondFields.validFromMs);
   assert.equal(await observe(fork), false);
   assert.equal(await observe(second), false, 'a signed fork permanently closes the local checkpoint');
+});
+
+test('root-signed compact publisher history requires exact known ancestry and preserves its observed floor', async () => {
+  const { root, proof, writer, reader, context } = await fixture();
+  const fields = { profileId: context.profileId, rosterHead: context.rosterHead, writerDeviceId: writer.deviceId };
+  const signed = (claim, key = root.privateKey) => {
+    const body = { ...fields, ...claim };
+    return { ...body, signature: sign(null, presencePublisherFrame(body), key).toString('base64url') };
+  };
+  const verify = proofs => verifyPresencePublisherChain({ proofs, profileKey: root.deviceKey, roster: proof, nowMs: proofs.at(-1).validFromMs });
+  let segment = [];
+  let initial;
+  let last;
+  let checkpoint;
+  for (let epoch = 1; epoch <= 33; epoch++) {
+    const compact = segment.length === 16;
+    const validFromMs = start + (epoch - 1) * 50;
+    const item = signed({ version: compact ? 2 : 1, epoch, previous: segment.at(-1)?.digest ?? null,
+      minimumRevision: 7, validFromMs, validUntilMs: validFromMs + 50,
+      ...(compact && { priorDigests: encodePresencePublisherPredecessors(segment) }) });
+    const canonical = readSignedPresencePublisher(item, root.deviceKey);
+    if (compact) segment = [];
+    segment.push(canonical);
+    const verified = verify(segment.map(value => value.proof));
+    if (epoch === 1) initial = verified;
+    if (epoch === 32) last = verified;
+    if (epoch === 33) checkpoint = item;
+  }
+  const latest = verify([checkpoint]);
+  assert.ok(latest && initial && last);
+  const observeAt = () => {
+    const store = createFixtureStorage();
+    return claim => store.transaction(tx => observePresencePublisher(tx, claim, true));
+  };
+  const clean = observeAt();
+  const based = observeAt();
+  const outdated = observeAt();
+  assert.equal(await clean(latest), true);
+  assert.equal(await based(last), true);
+  assert.equal(await outdated(initial), true);
+  assert.equal(await outdated(latest), false, 'a stale nonempty peer cannot skip an unknown earlier segment');
+  const { signature: _signature, ...unsigned } = checkpoint;
+  assert.equal(verify([signed(unsigned, writer.privateKey)]), null);
+  assert.equal(verify([{ ...checkpoint, priorDigests: checkpoint.priorDigests.replace(/^./, c => c === 'A' ? 'B' : 'A') }]), null);
+  assert.equal(await based(verify([signed({ ...unsigned, minimumRevision: 6 })])), false);
+  assert.equal(await based(verify([signed({ ...unsigned, validFromMs: checkpoint.validFromMs - 1 })])), false);
+  assert.equal(await based(latest), true, 'the checkpoint includes the exact known predecessor digest');
+  const fork = verify([signed({ ...unsigned, writerDeviceId: reader.deviceId })]);
+  assert.equal(await based(fork), false);
+  assert.equal(await based(latest), false, 'a comparable root-signed fork closes the stored head');
 });
 
 test('private policy codec binds exact authenticated own devices and route without contact presence fields', async () => {

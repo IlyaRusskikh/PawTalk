@@ -3960,7 +3960,8 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
   });
 }
 
-function registerFriendsHistoryIPC({ ipcMain, authorized, history, clipboard, captureAttachmentDocument, confirmRelayCandidate }) {
+function registerFriendsHistoryIPC({ ipcMain, authorized, history, clipboard, captureAttachmentDocument, confirmRelayCandidate, onPawActivity }) {
+  const pawActivityMethods = new Set(['sendConversation', 'createInteractiveMessage', 'actOnInteractiveMessage']);
   for (const [channel, method, arity] of [
     ['friends-history-read', 'read', 1],
     ['friends-history-search', 'search', 1],
@@ -4002,6 +4003,9 @@ function registerFriendsHistoryIPC({ ipcMain, authorized, history, clipboard, ca
       if (['ready', 'initialized', 'none', 'updated', 'marked', 'saved', 'superseded', 'removed', 'cleared', 'queued', 'recovered', 'retry-ready']
         .includes(result.status) && !mayReply()) {
         return { status: 'locked' };
+      }
+      if (result.status === 'queued' && pawActivityMethods.has(method) && onPawActivity) {
+        void Promise.resolve().then(() => { if (mayReply()) return onPawActivity(); }).catch(() => {});
       }
       return result;
     });

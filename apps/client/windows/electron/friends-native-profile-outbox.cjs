@@ -281,10 +281,14 @@ function createNativeFriendsProfileOutbox({ api, devices, withRecipients, acquir
           if (!await pairCurrent(tx, storage, input, time(expiresAtMs)) || !await verifyTargets(tx)) throw new PublicationRevoked();
           const publication = publisher && await currentContactPolicy(tx, publisher, current);
           if (publisher && !publication) return unavailable;
+          let lastActivityAtMs = null;
+          if (publication?.policy.shareLastActivity) {
+            lastActivityAtMs = typeof publisher.source.readLastActivity === 'function'
+              ? publisher.source.readLastActivity(publication.policy) : publisher.source.lastActivityAtMs;
+          }
           const presence = publication && readContactPresence({ publisherProofs: publisher.source.publisherProofs,
             policyRevision: publication.policy.revision, mode: publication.policy.mode, shareLastActivity: publication.policy.shareLastActivity,
-            lastActivityAtMs: publication.policy.shareLastActivity && positive(publisher.source.lastActivityAtMs) &&
-              publisher.source.lastActivityAtMs <= observedAtMs ? publisher.source.lastActivityAtMs : null, observedAtMs, expiresAtMs });
+            lastActivityAtMs: positive(lastActivityAtMs) && lastActivityAtMs <= observedAtMs ? lastActivityAtMs : null, observedAtMs, expiresAtMs });
           const detailsDigest = digest(JSON.stringify(presence || details));
           const existing = await readPublication(tx, lane, owner, peerId);
           const revision = expectedRevision + 1;

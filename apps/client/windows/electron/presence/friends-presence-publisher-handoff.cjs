@@ -5,9 +5,11 @@ const { maximumRosterChainProofs } = require('../../../../../shared/dm-roster-ch
 const { friendsProfileIdForRoot } = require('../friends-root-public.cjs');
 const { readSignedRosterDevice } = require('../dm-roster-reader.cjs');
 const { loadPresencePublisherChain, storePresencePublisherChain, readSignedPresencePublisher, readPresencePublisherChain,
-  verifyPresencePublisherChain, observePresencePublisher } = require('./friends-presence-publisher.cjs');
+  verifyPresencePublisherChain, observePresencePublisher, activePresencePublisherChain,
+  chainProvesPublisher, matchesStoredPresencePublisherChain } = require('./friends-presence-publisher.cjs');
 
 const namespace = 'own-presence-publisher-incoming';
+const maxPageBytes = 1792;
 const id = value => typeof value === 'string' && value.length === 64 && !/[^0-9a-f]/.test(value);
 const pageIndex = value => Number.isSafeInteger(value) && value >= 1 && value <= maximumRosterChainProofs;
 const exact = (value, names) => value && typeof value === 'object' && Reflect.ownKeys(value).length === names.length &&
@@ -25,10 +27,10 @@ function createPresencePublisherHandoff({ context, profileKey, roster, clock }) 
   async function currentChain(tx) {
     const saved = await loadPresencePublisherChain(tx, profileId, profileKey);
     const now = clock();
-    const active = saved.findIndex(({ proof }) => proof.validFromMs <= now && now < proof.validUntilMs);
-    if (active < 0) return null;
-    const proofs = saved.slice(0, active + 1).map(item => item.proof);
-    if (!verifyPresencePublisherChain({ proofs, profileKey, roster, nowMs: now })) return null;
+    const active = activePresencePublisherChain(saved, now);
+    const proofs = active.map(item => item.proof);
+    if (!verifyPresencePublisherChain({ proofs, profileKey, roster, nowMs: now }) ||
+        !await matchesStoredPresencePublisherChain(tx, profileId, active)) return null;
     return { proofs, chainDigest: digest(proofs), expiresAtMs: proofs.at(-1).validUntilMs };
   }
 
@@ -47,7 +49,7 @@ function createPresencePublisherHandoff({ context, profileKey, roster, clock }) 
     const bytes = await tx.getState(namespace, key);
     if (bytes === null) return null;
     try {
-      if (!Buffer.isBuffer(bytes) || !bytes.length || bytes.length > maximumRosterChainProofs * 1024) throw invalid();
+      if (!Buffer.isBuffer(bytes) || !bytes.length || bytes.length > maximumRosterChainProofs * maxPageBytes) throw invalid();
       const current = JSON.parse(bytes.toString('utf8'));
       if (!exact(current, ['binding', 'expiresAtMs', 'chainDigest', 'count', 'proofs']) || !id(current.binding) ||
           !Number.isSafeInteger(current.expiresAtMs) || !id(current.chainDigest) || !pageIndex(current.count) ||
@@ -58,11 +60,11 @@ function createPresencePublisherHandoff({ context, profileKey, roster, clock }) 
   }
 
   async function apply(tx, plaintext, binding, envelopeId, expiresAtMs) {
-    if (!Buffer.isBuffer(plaintext) || !plaintext.length || plaintext.length > 1024) throw invalid();
+    if (!Buffer.isBuffer(plaintext) || !plaintext.length || plaintext.length > maxPageBytes) throw invalid();
     const input = JSON.parse(plaintext.toString('utf8'));
     const { page, count, chainDigest } = input;
     const claim = readSignedPresencePublisher(input.proof, profileKey);
-    if (!pageIndex(page) || !pageIndex(count) || count < page || !id(chainDigest) || !claim || claim.proof.epoch !== page ||
+    if (!pageIndex(page) || !pageIndex(count) || count < page || !id(chainDigest) || !claim ||
         JSON.stringify(body(binding, envelopeId, expiresAtMs, { page, count, chainDigest, proof: claim.proof })) !== plaintext.toString('utf8')) throw invalid();
     const previous = await readAssembly(tx);
     const same = previous?.binding === binding && previous.chainDigest === chainDigest && previous.count === count &&
@@ -79,9 +81,8 @@ function createPresencePublisherHandoff({ context, profileKey, roster, clock }) 
       if (digest(proofs) !== chainDigest) throw invalid();
       const designation = verifyPresencePublisherChain({ proofs, profileKey, roster, nowMs: clock() });
       if (!designation) throw invalid();
-      const installed = await loadPresencePublisherChain(tx, profileId, profileKey);
-      if (installed.length > chain.length) return 'stale';
-      if (installed.length && chain[installed.length - 1]?.digest !== installed.at(-1).digest) return 'stale';
+      const installed = (await loadPresencePublisherChain(tx, profileId, profileKey)).at(-1);
+      if (installed && !chainProvesPublisher(chain, installed.proof.epoch, installed.digest)) return 'stale';
       if (!await observePresencePublisher(tx, designation, true)) return 'stale';
       await storePresencePublisherChain(tx, profileId, chain);
     }

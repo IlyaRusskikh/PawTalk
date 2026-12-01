@@ -727,7 +727,8 @@ func runRelayFirstContactElectronNativeHTTPS(t *testing.T, ctx context.Context, 
 				t.Fatal("fixture did not refuse A traffic during standby delivery")
 			}
 			t.Log("native Paw confirmed B on both exact devices and kept A selected")
-			t.Log("native Paw durably saved B-bound text and its reverse device receipt while A returned service unavailable; A kept its existing ciphertext and receipt")
+			t.Log("native Paw reopened both protected stores after the primary leases and invitation expired, then sent and acknowledged on B while A remained unavailable")
+			t.Log("A kept its existing ciphertext and receipt; local B access removal and opt-out refused credential exchange")
 		}
 		if lost.historyRecovery && (message.routeRevision != 1 || receipt.routeRevision != 1) {
 			t.Fatalf("restored message and receipt did not carry the first confirmed route revision: message=%d, receipt=%d",

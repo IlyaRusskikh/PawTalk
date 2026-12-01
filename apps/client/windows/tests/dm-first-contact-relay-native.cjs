@@ -487,6 +487,7 @@ async function acceptNativeRequest({ api, sender, recipient, route, requestId, s
   const candidateConsentTTL = candidateRelay ? 30_000 : 12_000;
   let candidateAuthenticatedOpens = 0;
   let discloseCandidate = false;
+  let standbyFeatureAllowed = true;
   let standbyHistoryMessage;
   let candidateProbeHandoffs = 0;
   const authoredInteractive = new Map();
@@ -560,7 +561,7 @@ async function acceptNativeRequest({ api, sender, recipient, route, requestId, s
       } }),
       ...(candidateRelay && { standbyText: { supportsPeer(permission) {
         const peer = party === sender ? recipient : sender;
-        return permission.localProfileId === party.local.profileId && permission.localDeviceId === party.local.deviceId &&
+        return standbyFeatureAllowed && permission.localProfileId === party.local.profileId && permission.localDeviceId === party.local.deviceId &&
           permission.peerProfileId === peer.local.profileId && permission.peerDeviceId === peer.local.deviceId &&
           permission.route.relayId === candidate.relayId && permission.route.generationId === candidate.generationId;
       } } }),
@@ -808,7 +809,9 @@ async function acceptNativeRequest({ api, sender, recipient, route, requestId, s
             const privateOffer = await readPrivateOffer();
             assert.match(privateOffer.rendezvous.id, /^[0-9a-f]{64}$/);
             assert.notEqual(privateOffer.rendezvous.id, privateOffer.address.envelopeId);
-            assert.equal(privateOffer.rendezvous.expiresAtMs - privateOffer.issuedAtMs, candidateConsentTTL);
+            if (candidateRelay) {
+              assert.ok(privateOffer.rendezvous.expiresAtMs - privateOffer.issuedAtMs <= candidateConsentTTL);
+            } else assert.equal(privateOffer.rendezvous.expiresAtMs - privateOffer.issuedAtMs, candidateConsentTTL);
             const selectedRoute = async () => new FriendsRelaySelections({ storage: recipient.storage,
               localProfileId: recipient.local.profileId }).read({ localDeviceId: recipient.local.deviceId, peerProfileId: sender.local.profileId });
             assert.deepEqual((await selectedRoute()).route, route);
@@ -864,7 +867,7 @@ async function acceptNativeRequest({ api, sender, recipient, route, requestId, s
               assert.equal(candidateAuthenticatedOpens, 0, 'Public compatibility was the only pre-confirmation B network');
               const approvals = [await first.approval(), await second.approval()];
               assert.equal(approvals[0].expected.proof, approvals[1].expected.proof);
-              const standbySender = standbyPorts.get(sender), standbyRecipient = standbyPorts.get(recipient);
+              let standbySender = standbyPorts.get(sender), standbyRecipient = standbyPorts.get(recipient);
               const standbyMessage = { messageId: randomBytes(32).toString('hex'), text: 'Fresh protected message on standby Relay B' };
               const standbySend = { ...approvals[0], ...standbyMessage };
               assert.deepEqual(await standbySender.send(standbySend), { status: 'unavailable' });
@@ -903,24 +906,60 @@ async function acceptNativeRequest({ api, sender, recipient, route, requestId, s
               await assert.rejects(() => openRelayMailbox({ origin: route.origin, expected: { ...sender.expected, scopes: 4 | 8 }, signal,
                 openTLS, signChallenge: challenge => sender.devices.signRelayChallenge({ ...challenge, clock }) }));
               assert.equal(existsSync(path.join(temporary, 'offline-hit')), true, 'Selected A refused an actual authentication attempt');
-              assert.deepEqual(await standbySender.send({ ...approvals[0], ...historyMessage }), { status: 'unavailable' },
+              const primaryExpiry = Math.max(observations.get(sender)?.expiresAtMs, observations.get(recipient)?.expiresAtMs);
+              assert.ok(Number.isSafeInteger(primaryExpiry) && primaryExpiry - clock() < 42_000);
+              const reserveStart = Math.max(primaryExpiry, privateOffer.rendezvous.expiresAtMs) + 10;
+              await Promise.all([senderHistory.close(), recipientHistory.close()]);
+              if (reserveStart > clock()) await delay(reserveStart - clock(), undefined, { signal });
+              assert.ok(clock() > primaryExpiry && clock() > privateOffer.rendezvous.expiresAtMs,
+                'Both original A leases and the B invitation must have actually expired');
+              sender.storage = sender.open('open');
+              recipient.storage = recipient.open('open');
+              senderHistory = createHistory(sender, createActions(sender));
+              recipientHistory = createHistory(recipient, createActions(recipient));
+              standbySender = standbyPorts.get(sender);
+              standbyRecipient = standbyPorts.get(recipient);
+              const senderScope = { ...io(sender, recipient), deviceId: sender.local.deviceId };
+              const recipientScope = { ...io(recipient, sender), deviceId: recipient.local.deviceId };
+              assert.deepEqual(await candidatePorts.get(sender).list(senderScope), [], 'Reopened client has no live A candidate');
+              assert.deepEqual(await candidatePorts.get(recipient).list(recipientScope), []);
+              assert.deepEqual(await standbySender.send({ ...senderScope, route: candidate, ...historyMessage }), { status: 'unavailable' },
                 'An already delivered A message cannot be staged on B');
               assert.deepEqual(await packet(historyMessage.messageId), original);
-              assert.deepEqual(await standbySender.send(standbySend), { status: 'staged' }, 'Fixture dropped the first B submit reply');
+              const reopenedSend = { ...senderScope, route: candidate, ...standbyMessage };
+              assert.deepEqual(await standbySender.send(reopenedSend), { status: 'staged' }, 'Fixture dropped the first B submit reply');
               const prepared = await packet(standbyMessage.messageId);
               assert.equal(prepared.receiptDigest, null);
-              assert.deepEqual(await standbySender.send(standbySend), { status: 'relay-accepted' });
+              assert.deepEqual(await standbySender.send(reopenedSend), { status: 'relay-accepted' });
               assert.deepEqual(await packet(standbyMessage.messageId), prepared, 'Retry must use the exact B-bound ciphertext');
-              const received = await standbyRecipient.receive(approvals[1]);
+              const received = await standbyRecipient.receive(recipientScope);
               assert.equal(received.status, 'processed');
               assert.equal(received.processed, 1, JSON.stringify(received));
-              const reverse = await standbySender.receive(approvals[0]);
+              const reverse = await standbySender.receive(senderScope);
               assert.equal(reverse.status, 'processed');
               assert.equal(reverse.processed, 1, JSON.stringify(reverse));
               const delivered = await packet(standbyMessage.messageId);
               assert.match(delivered.receiptDigest, /^[a-f0-9]{64}$/);
               assert.deepEqual(delivered.ciphertext, prepared.ciphertext);
               assert.deepEqual(await packet(historyMessage.messageId), original, 'B receipt must not modify the earlier A result');
+              const priorOpens = candidateAuthenticatedOpens;
+              standbyFeatureAllowed = false;
+              assert.deepEqual(await standbySender.send(reopenedSend), { status: 'unavailable' });
+              assert.deepEqual(await standbyRecipient.receive(recipientScope), { status: 'unavailable' });
+              standbyFeatureAllowed = true;
+              assert.deepEqual(await standbySender.send({ ...reopenedSend, route }), { status: 'unavailable' });
+              for (const enabled of [false, true]) {
+                assert.equal(await recipient.storage.transaction(tx => setFriendsRelayAutoAddFromTransaction(tx, recipient.local.profileId, enabled)),
+                  'updated');
+                assert.deepEqual(await standbyRecipient.receive(recipientScope), { status: 'unavailable' },
+                  'An opt-out permanently fences the saved approval even after opt-in');
+              }
+              const senderAdmission = new FriendsRelayAdmissions({ storage: sender.storage, profileId: sender.local.profileId, clock });
+              const candidateGrant = await senderAdmission.read({ relayId: candidate.relayId, deviceId: sender.local.deviceId });
+              assert.equal((await senderAdmission.retire({ result: candidateGrant.result, expectedRevision: candidateGrant.revision,
+                requireCurrent })).status, 'retired');
+              assert.deepEqual(await standbySender.send(reopenedSend), { status: 'unavailable' }, 'A retired B grant cannot retain routing');
+              assert.equal(candidateAuthenticatedOpens, priorOpens, 'A stale scope may not hand any credentials to B');
               assert.equal(existsSync(outage), true);
               unlinkSync(outage);
               const page = await recipientHistory.conversation({ peerId: sender.local.profileId });

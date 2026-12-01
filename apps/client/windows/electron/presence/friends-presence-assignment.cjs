@@ -5,13 +5,19 @@ const { maximumRosterChainProofs } = require('../../../../../shared/dm-roster-ch
 const { readSignedRosterDevice } = require('../dm-roster-reader.cjs');
 const { readProtectedPresenceRevision } = require('./friends-own-presence-policy.cjs');
 const { loadPresencePublisherChain, storePresencePublisherChain, readSignedPresencePublisher,
-  presencePublisherFrame, matchesStoredPresencePublisherChain } = require('./friends-presence-publisher.cjs');
+  presencePublisherFrame, matchesStoredPresencePublisherChain, encodePresencePublisherPredecessors,
+  activePresencePublisherChain } = require('./friends-presence-publisher.cjs');
 
 const unavailable = Object.freeze({ status: 'unavailable' });
 const id = value => typeof value === 'string' && value.length === 64 && !/[^0-9a-f]/.test(value);
 const positive = value => Number.isSafeInteger(value) && value > 0;
 const offers = new WeakMap();
 const reviewWindowMs = 30_000;
+
+function currentSegment(chain, nowMs) {
+  const checkpoint = chain.findLastIndex(({ proof }) => proof.version === 2 && proof.validFromMs <= nowMs);
+  return chain.slice(Math.max(0, checkpoint));
+}
 
 async function withAssignment({ root, input, reviewedAtMs, work }) {
   const { profileId, targetDeviceId, expectedRosterHead, devices, rosters, storage, assignmentTTL, requireCurrent, clock = Date.now } = input;
@@ -35,15 +41,20 @@ async function withAssignment({ root, input, reviewedAtMs, work }) {
     const verify = () => current() && clock() < rosterExpiresAtMs;
     return storage.transaction(async tx => {
       if (!verify()) return null;
-      const chain = await loadPresencePublisherChain(tx, profileId, root.profileKey);
-      if (chain.length >= maximumRosterChainProofs || !await matchesStoredPresencePublisherChain(tx, profileId, chain)) return null;
+      const chain = currentSegment(await loadPresencePublisherChain(tx, profileId, root.profileKey), clock());
+      if (chain.length > maximumRosterChainProofs || !await matchesStoredPresencePublisherChain(tx, profileId, chain)) return null;
       const prior = chain.at(-1);
+      const checkpoint = chain.length === maximumRosterChainProofs;
       const floor = Math.max(await readProtectedPresenceRevision(tx, profileId, local.deviceId), prior?.proof.minimumRevision ?? 0);
       const startsAtMs = Math.max(reviewedAtMs, prior?.proof.validUntilMs ?? 0);
       const expiresAtMs = Math.min(startsAtMs + assignmentTTL, rosterExpiresAtMs);
       if (!verify() || !positive(expiresAtMs) || startsAtMs >= expiresAtMs || clock() >= expiresAtMs) return null;
-      const fields = { version: 1, profileId, writerDeviceId: targetDeviceId, rosterHead: expectedRosterHead, epoch: chain.length + 1,
-        previous: prior?.digest ?? null, minimumRevision: floor, validFromMs: startsAtMs, validUntilMs: expiresAtMs };
+      const epoch = (prior?.proof.epoch ?? 0) + 1;
+      if (!positive(epoch)) return null;
+      const fields = { version: checkpoint ? 2 : 1, profileId, writerDeviceId: targetDeviceId, rosterHead: expectedRosterHead, epoch,
+        previous: prior?.digest ?? null, minimumRevision: floor, validFromMs: startsAtMs, validUntilMs: expiresAtMs,
+        ...(checkpoint && { priorDigests: encodePresencePublisherPredecessors(chain) }) };
+      if (checkpoint && !await matchesStoredPresencePublisherChain(tx, profileId, [{ proof: fields }])) return null;
       return work(tx, chain, fields, local.deviceId);
     }, () => {
       if (!verify()) throw Error('Presence publisher assignment is no longer current');
@@ -80,8 +91,8 @@ async function canIssuePresencePublisher(root, { profileId, storage, requireCurr
   if (!root.privateKey || root.recovered || root.profileId !== profileId || typeof requireCurrent !== 'function' ||
       !requireCurrent() || typeof storage?.transaction !== 'function') return false;
   return storage.transaction(async tx => {
-    const chain = await loadPresencePublisherChain(tx, profileId, root.profileKey);
-    return chain.length < maximumRosterChainProofs && await matchesStoredPresencePublisherChain(tx, profileId, chain) && requireCurrent();
+    const chain = currentSegment(await loadPresencePublisherChain(tx, profileId, root.profileKey), Date.now());
+    return chain.length <= maximumRosterChainProofs && await matchesStoredPresencePublisherChain(tx, profileId, chain) && requireCurrent();
   });
 }
 
@@ -92,9 +103,10 @@ async function readPresencePublisher(root, { profileId, deviceId, rosterHead, st
     const chain = await loadPresencePublisherChain(tx, profileId, root.profileKey);
     const now = clock();
     if (!current() || !positive(now)) return null;
-    const index = chain.findIndex(({ proof }) => proof.validFromMs <= now && now < proof.validUntilMs);
-    return index >= 0 && chain[index].proof.rosterHead === rosterHead
-      ? Object.freeze(chain.slice(0, index + 1).map(item => item.proof)) : null;
+    const active = activePresencePublisherChain(chain, now);
+    return active.at(-1)?.proof.rosterHead === rosterHead &&
+      await matchesStoredPresencePublisherChain(tx, profileId, active) && current()
+      ? Object.freeze(active.map(item => item.proof)) : null;
   });
 }
 

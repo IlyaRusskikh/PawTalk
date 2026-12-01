@@ -139,10 +139,10 @@ function createFriendsOwnPresenceProvider({ identity, devices, rosters, withAcce
     if (!opened || opened.policy.authorization.writerDeviceId !== scope.deviceId) return null;
     const { policy, current, publisherProof, publisherChain, checkPublisher } = opened;
     return Object.freeze({ publisherProofs: publisherChain ?? Object.freeze([publisherProof]), current,
-      async readPolicy(tx, { requireCurrent }) {
+      async readPolicy(tx, { requireCurrent, activityAtMs }) {
         const live = () => current() && requireCurrent() === true;
         if (!live() || !await checkPublisher(tx) || !live()) return null;
-        const latest = await policy.readContactPublicationFromTransaction(tx, { requireCurrent: live });
+        const latest = await policy.readContactPublicationFromTransaction(tx, { requireCurrent: live, activityAtMs });
         return live() && latest?.mode !== 'invisible' ? latest : null;
       },
     });
