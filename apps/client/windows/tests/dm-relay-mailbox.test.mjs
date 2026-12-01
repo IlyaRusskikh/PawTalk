@@ -18,6 +18,7 @@ import { signatureFrame } from '../../../../shared/framing.mjs';
 const require = createRequire(import.meta.url);
 const { openRelayMailbox, readAuthenticatedDirectMailboxRoute, readAuthenticatedFriendRequestRoute, readAuthenticatedFriendResolutionRoute } =
   require('../electron/dm-relay-mailbox.cjs');
+const { probeFriendsRelayCapabilities } = require('../electron/friends-relay-capabilities.cjs');
 const { acceptDMReceipt, acceptDiscoveredDMEnvelope, encodeDMReceipt, encodeDMText } = require('../electron/dm-message-delivery.cjs');
 const { submitStagedRelayDMText, processRelayOutboxPage, receiveRelayDMText, receiveRelayDMReceipt, retryRelayDMReceipt, processRelayInboxPage } =
   require('../electron/dm-relay-delivery.cjs');
@@ -93,6 +94,112 @@ function fixtureCertificate() {
   return { key: privateKey.export({ type: 'pkcs8', format: 'pem' }), cert: '-----BEGIN CERTIFICATE-----\n' + lines
     + '\n-----END CERTIFICATE-----\n', fingerprint: createHash('sha256').update(certificate).digest('hex') };
 }
+
+const routeFeatures = ['mailbox', 'direct-consent-issue', 'consent-signal-identity', 'consent-prekey', 'consent-receipt'];
+
+async function relayCapabilitiesFixture(t, version = 'TLSv1.3') {
+  const { key, cert, fingerprint } = fixtureCertificate();
+  const route = { origin: 'https://relay.pawtalk.net', relayId: '4'.repeat(64), generationId: '5'.repeat(64), tlsFingerprint: fingerprint };
+  const response = { version: 1, relayId: route.relayId, generationId: route.generationId, features: routeFeatures };
+  const requests = [];
+  let configure = value => value;
+  let dials = 0;
+  const server = https.createServer({ key, cert, minVersion: version, maxVersion: version }, async (request, reply) => {
+    const body = [];
+    for await (const chunk of request) body.push(chunk);
+    requests.push({ method: request.method, url: request.url, headers: request.headers, body: Buffer.concat(body).toString() });
+    const payload = JSON.stringify(response);
+    const configured = configure({ status: 200, body: payload, headers: { 'Content-Type': 'application/json' } });
+    reply.writeHead(configured.status, { 'Content-Length': Buffer.byteLength(configured.body), ...configured.headers });
+    reply.end(configured.body);
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  async function openTLS(origin, _fingerprint, { signal }) {
+    dials++;
+    const socket = tls.connect({ host: '127.0.0.1', port: server.address().port, rejectUnauthorized: false,
+      minVersion: version, maxVersion: version, signal });
+    try { await once(socket, 'secureConnect'); return { socket, origin }; }
+    catch (error) { socket.destroy(); throw error; }
+  }
+  return { route, response, requests, openTLS, dials: () => dials, configure: next => { configure = next; },
+    probe: overrides => probeFriendsRelayCapabilities({ route, signal: AbortSignal.timeout(6000), requireCurrent: () => true,
+      openTLS, ...overrides }) };
+}
+
+test('precredential Relay capability probe sends one fixed GET over the pinned TLS socket', async t => {
+  const fixture = await relayCapabilitiesFixture(t);
+  fixture.configure(value => ({ ...value, headers: { ...value.headers, 'Set-Cookie': 'relay_test=unused' } }));
+  const expected = { route: fixture.route, version: 1, features: routeFeatures };
+  let protectedSends = 0;
+  assert.deepEqual(await fixture.probe({ withSend(start) { protectedSends++; start(); } }), expected);
+  assert.equal(protectedSends, 1);
+  assert.deepEqual(await fixture.probe(), expected);
+  assert.equal(fixture.dials(), 2);
+  for (const request of fixture.requests) {
+    assert.deepEqual(request, { method: 'GET', url: '/api/dm/v1/capabilities', body: '', headers: {
+      accept: 'application/json', connection: 'close', host: 'relay.pawtalk.net',
+    } });
+  }
+  assert.equal(fixture.requests.length, 2);
+});
+
+test('precredential Relay capability probe rejects unknown or stale compatibility and never follows redirects', async t => {
+  const fixture = await relayCapabilitiesFixture(t);
+  const { response } = fixture;
+  for (const invalid of [
+    { ...response, version: 2 }, { ...response, relayId: '6'.repeat(64) }, { ...response, generationId: '6'.repeat(64) },
+    { ...response, features: routeFeatures.slice(0, -1) }, { ...response, features: [...routeFeatures.slice(0, -1), 'mailbox'] },
+    { ...response, features: [...routeFeatures].reverse() }, { ...response, features: [...routeFeatures, 'extra'] },
+    { ...response, serverMetadata: true },
+  ]) {
+    fixture.configure(value => ({ ...value, body: JSON.stringify(invalid) }));
+    assert.equal(await fixture.probe(), null);
+  }
+  fixture.configure(value => ({ ...value, body: '{"version":1,' + value.body.slice(1) }));
+  assert.equal(await fixture.probe(), null);
+  fixture.configure(value => ({ ...value, body: 'x'.repeat(513) }));
+  assert.equal(await fixture.probe(), null);
+  fixture.configure(value => ({ ...value, headers: { 'Content-Type': ['application/json', 'text/html'] } }));
+  assert.equal(await fixture.probe(), null);
+  fixture.configure(value => ({ ...value, status: 404 }));
+  assert.equal(await fixture.probe(), null);
+  const prior = fixture.requests.length;
+  fixture.configure(value => ({ ...value, status: 307, headers: { ...value.headers, Location: '/unexpected' } }));
+  assert.equal(await fixture.probe(), null);
+  assert.equal(fixture.requests.length, prior + 1);
+  assert.ok(fixture.requests.every(request => request.url === '/api/dm/v1/capabilities'));
+});
+
+test('precredential Relay capability probe suppresses HTTP before pin, scope and cancellation checks', async t => {
+  const fixture = await relayCapabilitiesFixture(t);
+  const signal = AbortSignal.abort();
+  assert.equal(await fixture.probe({ signal }), null);
+  assert.equal(await fixture.probe({ requireCurrent: () => false }), null);
+  for (const origin of ['https://127.0.0.1', 'https://169.254.169.254', 'https://relay.pawtalk.net/?x=y']) {
+    assert.equal(await fixture.probe({ route: { ...fixture.route, origin } }), null);
+  }
+  assert.equal(fixture.dials(), 0);
+  assert.equal(await fixture.probe({ route: { ...fixture.route, tlsFingerprint: '7'.repeat(64) } }), null);
+  assert.equal(await fixture.probe({ withSend() {} }), null);
+  let current = true;
+  assert.equal(await fixture.probe({ requireCurrent: () => current, async openTLS(...args) {
+    const opened = await fixture.openTLS(...args);
+    current = false;
+    return opened;
+  } }), null);
+  assert.equal(fixture.requests.length, 0);
+  current = true;
+  fixture.configure(value => { current = false; return value; });
+  assert.equal(await fixture.probe({ requireCurrent: () => current }), null);
+  assert.equal(fixture.requests.length, 1);
+
+  const legacy = await relayCapabilitiesFixture(t, 'TLSv1.2');
+  assert.equal(await legacy.probe(), null);
+  assert.equal(legacy.dials(), 1);
+  assert.equal(legacy.requests.length, 0);
+});
 
 async function fixture(t, onOperation = () => false, mutateChallenge = value => value, claims = {}, rosterChain = true,
   friendResolution = false, attachmentHeader, onUpload, resumeHeader, referenceHeader, directConsentHeader, directConsentIssueHeader,

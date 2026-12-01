@@ -157,6 +157,10 @@ func protectedStandaloneHTTPHandler(runtime *protectedRuntime, cfg config, targe
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Pass the request unchanged before the Community mux can clean the path.
+		if relayCapabilityHTTPNamespace(r.URL.Path) {
+			relay.serveCapabilities(w, r)
+			return
+		}
 		if r.URL.Path == relayMailboxHTTPPath {
 			relay.ServeHTTP(w, r)
 			return
