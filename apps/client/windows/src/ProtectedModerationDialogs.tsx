@@ -6,7 +6,7 @@ import { Button } from './ui/Button';
 
 type Action = 'kick' | 'ban';
 type CleanupPreview = { id: string; count: number };
-type CleanupResult = { cleanup: 'done'; removed: number } | { cleanup: 'failed' };
+type ModerationResult = { cleanup?: 'done' | 'failed'; removed?: number; relayReview?: { previewId: string } };
 type Ban = { profileId: string; reason: string; expiresAt: number };
 type BanPage = { bans: Ban[]; next?: string };
 
@@ -19,7 +19,8 @@ export function ProtectedMemberModeration({ serverId, profileId, name, action, o
   const [busy, setBusy] = useState(false);
   const [window, setWindow] = useState('none');
   const [preview, setPreview] = useState<CleanupPreview>();
-  const [result, setResult] = useState<CleanupResult>();
+  const [result, setResult] = useState<ModerationResult>();
+  const [relayResult, setRelayResult] = useState<'done' | 'failed'>();
   const title = action === 'kick' ? t('Исключить с сервера') : t('Заблокировать');
   const trimmed = reason.trim();
   const validReason = !!trimmed && [...trimmed].length <= 200 && !/[\p{Cc}\p{Cs}]/u.test(trimmed);
@@ -41,8 +42,9 @@ export function ProtectedMemberModeration({ serverId, profileId, name, action, o
     setError('');
     try {
       const expiresAt = action === 'ban' && Number(duration) > 0 ? Date.now() + Number(duration) : 0;
-      const outcome = await membership<true | CleanupResult>('moderation.protected.member.change', {
+      const outcome = await membership<true | ModerationResult>('moderation.protected.member.change', {
         serverId, profileId, action, reason: trimmed, expiresAt, ...(preview && { cleanupId: preview.id }),
+        ...(action === 'ban' && { offerRelay: true }),
       });
       if (outcome === true) onClose();
       else setResult(outcome);
@@ -52,10 +54,36 @@ export function ProtectedMemberModeration({ serverId, profileId, name, action, o
       setBusy(false);
     }
   }
-  if (result) return <Modal title={title} onClose={onClose}>
+  async function confirmRelay(previewId: string) {
+    setBusy(true);
+    try {
+      await membership('moderation.protected.relay.confirm', { serverId, previewId });
+      setRelayResult('done');
+    } catch {
+      setRelayResult('failed');
+    } finally {
+      setBusy(false);
+    }
+  }
+  function closeResult() {
+    if (busy) return;
+    if (result?.relayReview && !relayResult) {
+      void membership('moderation.protected.relay.discard', { serverId, previewId: result.relayReview.previewId }).catch(() => {});
+    }
+    onClose();
+  }
+  const relayReview = !relayResult ? result?.relayReview : undefined;
+  if (result) return <Modal title={title} onClose={closeResult}>
     <p>{action === 'ban' ? t('Участник заблокирован.') : t('Участник исключён с сервера.')}</p>
-    <p role="status">{result.cleanup === 'done' ? `${t('Удалено сообщений')} · ${result.removed}` : t('Не удалось подтвердить очистку сообщений.')}</p>
-    <div className="modal-actions"><Button onClick={onClose}>{t('Готово')}</Button></div>
+    {result.cleanup && <p role="status">{result.cleanup === 'done' ? `${t('Удалено сообщений')} · ${result.removed}` : t('Не удалось подтвердить очистку сообщений.')}</p>}
+    {relayReview && <p>{t('Заблокировать связанный Friends-профиль в Relay? Это отзовёт его независимые допуски.')}</p>}
+    {relayResult === 'done' && <p role="status">{t('Профиль заблокирован в Relay.')}</p>}
+    {relayResult === 'failed' && <p role="alert">{t('Не удалось подтвердить блокировку в Relay.')}</p>}
+    <div className="modal-actions">
+      <Button disabled={busy} onClick={closeResult}>{t(relayReview ? 'Пропустить' : 'Готово')}</Button>
+      {relayReview && <Button disabled={busy} variant="danger"
+        onClick={() => void confirmRelay(relayReview.previewId)}>{t('Заблокировать в Relay')}</Button>}
+    </div>
   </Modal>;
   return <Modal title={title} error={error} onClose={() => { if (!busy) onClose(); }}>
     <form className="form-fields" onSubmit={event => { event.preventDefault(); void apply(); }}>

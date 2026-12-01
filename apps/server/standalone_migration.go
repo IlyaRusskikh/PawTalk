@@ -188,7 +188,7 @@ func protectedStandaloneHTTPHandler(runtime *protectedRuntime, cfg config, targe
 		if r.Method == http.MethodPost {
 			switch r.URL.Path {
 			case "/api/v3/member/leave", "/api/v3/moderation/member/kick", "/api/v3/moderation/member/ban":
-				r = r.WithContext(context.WithValue(r.Context(), protectedDepartureRelayKey{}, gate))
+				r = r.WithContext(context.WithValue(r.Context(), protectedDepartureRelayKey{}, protectedDepartureRelay{gate, operator}))
 			}
 		}
 		community.ServeHTTP(w, r)

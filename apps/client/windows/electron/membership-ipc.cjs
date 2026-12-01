@@ -1,5 +1,6 @@
 const { randomBytes, createHash } = require('node:crypto');
 const { createProtectedRelayOperatorActions } = require('./protected-relay-operator-ipc.cjs');
+const { createProtectedRelayModeration } = require('./protected-relay-moderation.cjs');
 const { t } = require('../../../../shared/i18n.cjs');
 const { messagePreview } = require('../../../../shared/chat-format.mjs');
 const { permissionFitsACL } = require('../../../../shared/protected-access.mjs');
@@ -255,6 +256,12 @@ function registerMembershipIPC({ ipcMain, authorized, client, links, clipboard, 
   const alreadyRead=(key,batch)=>{const read=notificationReads.get(key)||0;return read>0&&(!batch.last||read>=batch.last||batch.previewId>0&&read>=batch.previewId);};
   const snapshots=new Map(),versions=new Map(),activities=new Map(),linkChecks=new Map();
   const protectedConnections = new Map();
+  const relayModeration = createProtectedRelayModeration(client);
+  const moderationCurrent = (event, serverId, connection) => {
+    if (protectedConnections.get(serverId) !== connection) return false;
+    try { authorized(event); } catch { return false; }
+    return true;
+  };
   const protectedPendingConnections = new Map();
   const protectedMentionInboxes = new WeakMap();
   const protectedNotificationPrefs = new WeakMap();
@@ -1392,16 +1399,32 @@ function registerMembershipIPC({ ipcMain, authorized, client, links, clipboard, 
       if (!connection) fail('NOT_CONNECTED');
       return client.previewProtectedCleanup(connection, string(input.action, 5), id(input.profileId, 64), string(input.window, 4));
     },
-    async 'moderation.protected.member.change'(input) {
+    async 'moderation.protected.member.change'(input, event) {
       const serverId = id(input.serverId), profileId = id(input.profileId, 64);
       const connection = protectedConnections.get(serverId);
       if (!connection) fail('NOT_CONNECTED');
       const action = string(input.action, 5);
       const reason = string(input.reason ?? '', 400).trim();
       const cleanupId = input.cleanupId === undefined ? undefined : id(input.cleanupId);
-      const result = await client.changeProtectedMembership(connection, action, profileId, { reason, expiresAt: input.expiresAt ?? 0, cleanupId });
+      const result = await client.changeProtectedMembership(connection, action, profileId, {
+        reason, expiresAt: input.expiresAt ?? 0, cleanupId, offerRelay: action === 'ban' && input.offerRelay === true,
+      });
+      const relayReview = result?.relayOffer ? await relayModeration.prepare(connection, result.relayOffer,
+        () => moderationCurrent(event, serverId, connection)) : undefined;
       send('membership-changed', { serverId });
-      return result;
+      if (!result?.relayOffer) return result;
+      if (result.cleanup) return { cleanup: result.cleanup, ...(result.cleanup === 'done' && { removed: result.removed }), relayReview };
+      return relayReview ? { relayReview } : true;
+    },
+    'moderation.protected.relay.confirm'(input, event) {
+      const serverId = id(input.serverId);
+      const connection = protectedConnections.get(serverId);
+      if (!connection) fail('NOT_CONNECTED');
+      return relayModeration.confirm(connection, id(input.previewId), () => moderationCurrent(event, serverId, connection));
+    },
+    'moderation.protected.relay.discard'(input) {
+      const connection = protectedConnections.get(id(input.serverId));
+      if (connection) relayModeration.discard(connection, id(input.previewId));
     },
     async 'moderation.protected.bans'(input) {
       const connection = protectedConnections.get(id(input.serverId));
@@ -2062,7 +2085,9 @@ function registerMembershipIPC({ ipcMain, authorized, client, links, clipboard, 
       if (typeof action !== 'string' || !input || typeof input !== 'object' || Array.isArray(input)) fail('INVALID_ACTION');
       const relayOperatorAction = Object.hasOwn(relayOperatorActions, action);
       if (!relayOperatorAction && !Object.hasOwn(actions, action)) fail('INVALID_ACTION');
-      const run = relayOperatorAction ? () => relayOperatorActions[action](input, event) : () => actions[action](input);
+      const needsEvent = action === 'moderation.protected.member.change' || action === 'moderation.protected.relay.confirm';
+      const run = relayOperatorAction ? () => relayOperatorActions[action](input, event) :
+        () => needsEvent ? actions[action](input, event) : actions[action](input);
       return { value: await (client.diagnostics ? client.diagnostics.action(action, run) : run()) };
     } catch (failure) {
       if(typeof input?.serverId==='string')await reportDeparture(input.serverId,failure);

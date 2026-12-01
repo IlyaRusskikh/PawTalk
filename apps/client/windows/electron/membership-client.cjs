@@ -511,6 +511,10 @@ class MembershipClient {
         observations: response.headers?.get?.('PawTalk-Relay-Operator-Observations'),
         invitations: response.headers?.get?.('PawTalk-Relay-Operator-Invitations') === 'v1' };
     }
+    if (path === '/api/v3/moderation/member/ban' && headers['PawTalk-Relay-Moderation-Offer'] === 'v1') {
+      const offer = response.headers?.get?.('PawTalk-Relay-Moderation-Offer');
+      return { result, ...(hexID(offer, 64) && { relayOffer: offer }) };
+    }
     return result;
   }
   async discoverMembership(address, expectedServerId, expectedFingerprint, { trustAddress = true, operationSignal, enrollment, canonicalOrigin } = {}) {
@@ -2569,6 +2573,18 @@ class MembershipClient {
     return { profileId, banned: status.banned, revision: status.banRevision };
   }
 
+  async readProtectedRelayModerationOffer(connection, offer, requireCurrent) {
+    if (!hexID(offer, 64)) throw failure('INVALID_INPUT');
+    const access = await this.readProtectedRelayOperator(connection, requireCurrent);
+    if (!access?.mutations || !hasRelayOperatorScope(access, relayOperatorView | relayOperatorUsersView | relayOperatorUsersManage)) {
+      throw failure('RELAY_OPERATOR_DENIED');
+    }
+    const result = await this.#relayOperatorRequest(connection, 'profiles/moderation-offer', { offer }, requireCurrent);
+    const profile = readRelayOperatorProfileStatus(result, result?.profileId);
+    if (!profile || profile.banned || !sameRelayHostHead(profile.head, access.head)) throw failure('RELAY_OPERATOR_HEAD_CHANGED');
+    return { access, profile };
+  }
+
   async changeProtectedRelayGrantExpiry(connection, review, requireCurrent) {
     await this.changeProtectedRelayOperator(connection, { ...review, kind: 'expiry' }, requireCurrent);
     return { expiresAtMs: review.expiresAtMs };
@@ -3032,12 +3048,12 @@ class MembershipClient {
     if (!hexID(preview?.id, 32) || !Number.isSafeInteger(preview.count) || preview.count < 0) throw failure('INVALID_API_RESPONSE');
     return { id: preview.id, count: preview.count };
   }
-  async changeProtectedMembership(connection, action, target, { reason = '', expiresAt = 0, cleanupId } = {}) {
+  async changeProtectedMembership(connection, action, target, { reason = '', expiresAt = 0, cleanupId, offerRelay = false } = {}) {
     if (!['kick', 'ban', 'unban'].includes(action) || !hexID(target, 64) || !hexID(connection?.cutoverDigest, 64) ||
         !hexID(connection.profileId, 64) || !hexID(connection.fingerprint, 64) ||
         typeof reason !== 'string' || reason !== reason.trim() || [...reason].length > 200 || /[\p{Cc}\p{Cs}]/u.test(reason) ||
         (action !== 'unban' && !reason) || !Number.isSafeInteger(expiresAt) || expiresAt < 0 || expiresAt > 8_640_000_000_000_000 ||
-        (action !== 'ban' && expiresAt !== 0) ||
+        (action !== 'ban' && expiresAt !== 0) || typeof offerRelay !== 'boolean' || (offerRelay && action !== 'ban') ||
         (cleanupId !== undefined && (action === 'unban' || !hexID(cleanupId, 32)))) throw failure('INVALID_INPUT');
     const { device, deviceId } = await this.identity();
     if (deviceId !== connection.deviceId) throw failure('INVALID_PROTECTED_SESSION');
@@ -3050,18 +3066,21 @@ class MembershipClient {
     const body = { profileId: connection.profileId, deviceId, operationId, policyHead, target, reason, expiresAt,
       signature: sign(null, frame, device).toString('base64url') };
     const response = await this.fetchJSON(connection.base, `/api/v3/moderation/member/${action}`, {
-      method: 'POST', fingerprint: connection.fingerprint, headers, body: JSON.stringify(body),
+      method: 'POST', fingerprint: connection.fingerprint, body: JSON.stringify(body),
+      headers: offerRelay ? { ...headers, 'PawTalk-Relay-Moderation-Offer': 'v1' } : headers,
     });
-    if (response?.operationId !== operationId) throw failure('INVALID_API_RESPONSE');
-    if (cleanupId === undefined) return true;
+    const committed = offerRelay ? response?.result : response;
+    if (committed?.operationId !== operationId) throw failure('INVALID_API_RESPONSE');
+    const offer = offerRelay && response?.relayOffer ? { relayOffer: response.relayOffer } : {};
+    if (cleanupId === undefined) return offer.relayOffer ? offer : true;
     try {
       const result = await this.fetchJSON(connection.base, '/api/v3/moderation/cleanup/apply', {
         method: 'POST', fingerprint: connection.fingerprint, headers, body: JSON.stringify({ id: cleanupId, operationId }),
       });
       if (!Number.isSafeInteger(result?.removed) || result.removed < 0) throw failure('INVALID_API_RESPONSE');
-      return { cleanup: 'done', removed: result.removed };
+      return { cleanup: 'done', removed: result.removed, ...offer };
     } catch {
-      return { cleanup: 'failed' };
+      return { cleanup: 'failed', ...offer };
     }
   }
   async listProtectedBans(connection, after) {

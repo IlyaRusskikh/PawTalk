@@ -206,7 +206,7 @@ func (s *Store) CommitMemberDeparture(ctx context.Context, actor Principal, inte
 		return PolicyProof{}, err
 	}
 	defer tx.Rollback()
-	proof, err := s.CommitMemberDepartureInTransaction(ctx, tx, s.now(), actor, intent, resolve, inherited, verifyIntent, sign, verify)
+	proof, err := s.CommitMemberDepartureInTransaction(ctx, tx, s.now(), actor, intent, resolve, inherited, verifyIntent, sign, verify, nil)
 	if err != nil {
 		return PolicyProof{}, err
 	}
@@ -220,7 +220,8 @@ func (s *Store) CommitMemberDeparture(ctx context.Context, actor Principal, inte
 // with the Relay authority checkpoint. The caller owns commit and rollback.
 func (s *Store) CommitMemberDepartureInTransaction(ctx context.Context, tx *sql.Tx, stamp time.Time,
 	actor Principal, intent PolicyDraft, resolve ResolveSession, inherited HasInheritedBan,
-	verifyIntent VerifyPolicyDraft, sign SignServerPolicyDraft, verify VerifyPolicyDraft) (PolicyProof, error) {
+	verifyIntent VerifyPolicyDraft, sign SignServerPolicyDraft, verify VerifyPolicyDraft,
+	beforeRelayRevocation func(context.Context, *sql.Tx, []string)) (PolicyProof, error) {
 	if !IsMemberDepartureAction(intent.Action) || intent.ResourceChange == nil || intent.ResourceChange.Departure == nil ||
 		intent.ResourceChange.Departure.LiftInherited ||
 		!isDigest(intent.PreviousDigest) || !validRotationID(intent.OperationID) {
@@ -320,6 +321,9 @@ func (s *Store) CommitMemberDepartureInTransaction(ctx context.Context, tx *sql.
 		}
 	}
 	if len(relayProfiles) != 0 {
+		if beforeRelayRevocation != nil {
+			beforeRelayRevocation(ctx, tx, relayProfiles)
+		}
 		if err := relaypolicy.RevokeCommunityMemberships(ctx, tx, stamp, 3, relayProfiles); err != nil {
 			return PolicyProof{}, err
 		}

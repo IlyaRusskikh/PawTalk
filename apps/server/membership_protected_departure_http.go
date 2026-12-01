@@ -118,7 +118,12 @@ func (p *protectedRuntime) changeMemberMembershipHTTP(w http.ResponseWriter, r *
 			Reason: input.Reason, ExpiresAt: input.ExpiresAt,
 		}}}
 	actor := access.Principal{ProfileID: input.ProfileID, DeviceID: input.DeviceID}
-	err := p.commitProtectedDeparture(r.Context(), actor, intent, resolve)
+	var offerBearer string
+	if versions := r.Header.Values(relayModerationOfferHeader); len(versions) == 1 && versions[0] == "v1" &&
+		action == access.BanPolicyMember && relayMailboxTLSRequest(r) && r.TLS.HandshakeComplete && directRelayEnrollmentHeaders(r.Header) {
+		offerBearer = memberBearer(r)
+	}
+	offer, err := p.commitProtectedDeparture(r.Context(), actor, intent, resolve, offerBearer)
 	if errors.Is(err, access.ErrOwnerDeparture) {
 		memberFail(w, memberError(http.StatusConflict, "PROTECTED_OWNER_LEAVE"))
 		return
@@ -130,6 +135,10 @@ func (p *protectedRuntime) changeMemberMembershipHTTP(w http.ResponseWriter, r *
 	if err != nil {
 		protectedPolicyFail(w, err)
 		return
+	}
+	if offer != "" {
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set(relayModerationOfferHeader, offer)
 	}
 	respond(w, http.StatusOK, map[string]string{"operationId": input.OperationID})
 }

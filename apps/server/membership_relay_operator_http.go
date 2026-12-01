@@ -26,11 +26,12 @@ const (
 )
 
 type protectedRelayOperatorHTTP struct {
-	community *protectedRuntime
-	gate      *relayAuthorityGate
-	mailbox   *relayDeviceMailbox
-	rate      *relayRequestRate
-	slots     chan struct{}
+	community        *protectedRuntime
+	gate             *relayAuthorityGate
+	mailbox          *relayDeviceMailbox
+	rate             *relayRequestRate
+	slots            chan struct{}
+	moderationOffers relayModerationOffers
 }
 
 func newProtectedRelayOperatorHTTP(runtime *protectedRuntime, gate *relayAuthorityGate) *protectedRelayOperatorHTTP {
@@ -47,7 +48,7 @@ func relayOperatorHTTPPath(value string) bool {
 	switch value {
 	case relayOperatorAccessPath, relayOperatorListPath, relayOperatorExpiryPath, relayOperatorIssuePath,
 		relayOperatorRevokePath, relayOperatorBanPath, relayOperatorStatusPath, relayOperatorHealthPath, relayOperatorAuditPath,
-		relayInvitationListPath, relayInvitationMakePath, relayInvitationDropPath:
+		relayInvitationListPath, relayInvitationMakePath, relayInvitationDropPath, relayModerationOfferPath:
 		return true
 	default:
 		return false
@@ -127,7 +128,7 @@ func (handler *protectedRelayOperatorHTTP) ServeHTTP(w http.ResponseWriter, r *h
 		required |= relaypolicy.RelayOperatorUsersView
 	case relayOperatorExpiryPath:
 		required |= relaypolicy.RelayOperatorUsersManage
-	case relayOperatorIssuePath, relayOperatorRevokePath, relayOperatorBanPath:
+	case relayOperatorIssuePath, relayOperatorRevokePath, relayOperatorBanPath, relayModerationOfferPath:
 		required = relayOperatorMutationScopes
 	case relayInvitationListPath, relayInvitationMakePath, relayInvitationDropPath:
 		required = relayInvitationScopes
@@ -312,6 +313,8 @@ func (handler *protectedRelayOperatorHTTP) serve(w http.ResponseWriter, r *http.
 		result, err = handler.mutate(r, relayOperatorSetBan)
 	case relayOperatorStatusPath:
 		result, err = handler.profileStatus(r)
+	case relayModerationOfferPath:
+		result, err = handler.resolveModerationOffer(r)
 	case relayInvitationListPath:
 		result, err = handler.invitationList(r)
 	case relayInvitationMakePath, relayInvitationDropPath:
