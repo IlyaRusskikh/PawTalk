@@ -61,6 +61,12 @@ On `9cb32933`, the ordinary Windows Paw window created a poll, displayed an auth
 
 The Windows Manager Desktop confirmation tests exercised Russian and English. The default Enter action cancelled restore and deletion of the selected backup, and Escape also cancelled deletion. The quarantined Relay offered read-only status and diagnostics. The fixture supplied Manager state and rejected any mutation request.
 
+On `d202a4f2`, two separate Windows Paw profiles completed first-contact confirmation in the ordinary interface. The recipient accepted the visible request and opened the conversation. Real Go TLS, embedded JetStream, Signal and SQLCipher completed the reverse acceptance, exact retry after a lost response and first text delivery. The sender used the protected history service for that text. A separate recipient process displayed the exact message once and the sender obtained an authenticated device receipt.
+
+On the same revision, an isolated Windows Manager run captured and published the managed Relay checkpoint, imported it, and selected the exact verified copy through a separate authenticated Win32 operator action. The recovered Community launched through the ordinary CLI with the previous TLS identity and API 3 state. Relay routes stayed unavailable and the external Host Anchor stayed quarantined. The run used current-account processes, a loopback listener and fixture authority for recovery. Installed SCM and LocalSystem admission are still open.
+
+Private local bookmarks now cover incoming and outgoing history. Bookmark identity includes message direction, and deleting the local message removes its marker within the same encrypted transaction. The native Windows tests exercised reopen, rollback, exact cleanup and reopening with the older addon, which still supports its existing incoming bookmarks. A Chromium run tested opening and unmarking same-ID rows without crossing directions.
+
 Run the remaining scenarios on a disposable installed candidate with the approved providers and service policies:
 
 1. Start two Windows profiles, connect the selected Relay and accept a friendship. Send a message and attachment while the peer is offline. Reopen Paw and verify the inbox, history, receipt and exact retry after a lost response.

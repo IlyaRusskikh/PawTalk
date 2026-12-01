@@ -48,6 +48,12 @@ It accepts distinct 64-character lowercase hex profile IDs, an empty or
 ownership and validates each direction and message reference. Older native
 addons can still open the database with their existing capability set.
 
+The active transaction also supports `listInboxBookmarks(profileId, peerId, before, limit)`
+and `listOutboxBookmarks(profileId, peerId, before, limit)`. Both use separate
+two-profile ranges with up to 41 marker rows and accept an empty or 64-digit
+lowercase hex cursor. Message bodies are read separately by Main. An older
+addon can reopen the database and continue to list incoming bookmarks.
+
 In an active transaction, `listInboxPeers(profileId, before, limit)` scans up to
 40 distinct sender ranges. The cursor is a sender ID or the empty string for
 the first page. The result contains descending sender IDs with an exact incoming

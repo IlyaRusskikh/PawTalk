@@ -8,8 +8,8 @@ type SetBookmark = NonNullable<NonNullable<Window['desktop']>['setFriendsMessage
 
 export function FriendsConversationBookmarks({ list, remove, onOpen, onClear, onClose }: {
   list(cursor: string | null): Promise<FriendsHistoryPage>;
-  remove?(messageId: string): ReturnType<SetBookmark>;
-  onOpen(messageId: string): void;
+  remove?(target: FriendsReplyTarget): ReturnType<SetBookmark>;
+  onOpen(target: FriendsReplyTarget): void;
   onClear(callback: () => void): () => void;
   onClose(): void;
 }) {
@@ -68,7 +68,7 @@ export function FriendsConversationBookmarks({ list, remove, onOpen, onClear, on
     }
   }
 
-  async function unbookmark(messageId: string) {
+  async function unbookmark(target: FriendsReplyTarget) {
     if (!remove || pending.current || !canUpdate(epoch.current)) return;
     const current = ++epoch.current;
     pending.current = true;
@@ -76,12 +76,13 @@ export function FriendsConversationBookmarks({ list, remove, onOpen, onClear, on
     setActivity('changing');
     setError(null);
     try {
-      const result = await remove(messageId);
+      const result = await remove(target);
       if (!canUpdate(current)) return;
       if (result.status === 'none' || result.status === 'updated' && !result.bookmarked) {
         reload = !!page?.nextCursor;
         setPage(previous => previous && { ...previous, nextCursor: null,
-          items: previous.items.filter(item => item.messageId !== messageId) });
+          items: previous.items.filter(item => item.messageId !== target.messageId ||
+            (item.direction ?? 'incoming') !== target.direction) });
         closeActions.current?.querySelector('button')?.focus();
       } else setError('remove');
     } catch {
@@ -107,17 +108,21 @@ export function FriendsConversationBookmarks({ list, remove, onOpen, onClear, on
     <p>{t('Закладки видны только вам на этом устройстве.')}</p>
     {activity === 'loading' && <p role="status">{t('Загружаем закладки…')}</p>}
     {page?.items.length ? <ol className="friends-bookmark-items">
-      {page.items.map(item => <li key={item.messageId}>
-        <p dir="auto">{item.text}</p>
-        <div className="friends-conversations-actions">
-          {item.direction !== 'outgoing' && <Button type="button" disabled={activity !== null}
-            onClick={() => { if (!pending.current && canUpdate(epoch.current)) onOpen(item.messageId); }}>
-            {t('Открыть сообщение в истории')}
-          </Button>}
-          {remove && <Button type="button" className="friends-bookmark-remove" disabled={activity !== null}
-            onClick={() => void unbookmark(item.messageId)}>{t('Удалить закладку')}</Button>}
-        </div>
-      </li>)}
+      {page.items.map(item => {
+        const target = { messageId: item.messageId, direction: item.direction ?? 'incoming' } as const;
+        return <li key={target.direction + '-' + target.messageId}>
+          {target.direction === 'outgoing' && <small>{t('Исходящее')}</small>}
+          <p dir="auto">{item.text}</p>
+          <div className="friends-conversations-actions">
+            <Button type="button" disabled={activity !== null}
+              onClick={() => { if (!pending.current && canUpdate(epoch.current)) onOpen(target); }}>
+              {t('Открыть сообщение в истории')}
+            </Button>
+            {remove && <Button type="button" className="friends-bookmark-remove" disabled={activity !== null}
+              onClick={() => void unbookmark(target)}>{t('Удалить закладку')}</Button>}
+          </div>
+        </li>;
+      })}
     </ol> : null}
     {page?.nextCursor === null && !page.items.length && !activity && !error &&
       <p role="status">{t('В этом диалоге пока нет закладок.')}</p>}

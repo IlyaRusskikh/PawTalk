@@ -103,6 +103,8 @@ type FriendsOutgoingMessage = {
   deliveryStatus: 'queued' | 'relay-accepted' | 'device-delivered' | 'read' | 'expired' | 'delivery-uncertain';
   canRetryText?: true;
   canMutateText?: true;
+  canBookmark?: true;
+  bookmarked?: true;
   replyTo?: FriendsReplyPreview;
 } & FriendsHistoryContent;
 type FriendsArchivedOutgoingMessage = Omit<FriendsOutgoingMessage, 'deliveryStatus' | 'canRetryText' | 'canMutateText'> & {
@@ -321,7 +323,7 @@ interface Window {
     readFriendsHistory?(peerId: string, cursor?: string | null): Promise<FriendsHistoryPage>;
     removeFriendsHistoryMessage?(peerId: string, messageId: string, direction?: 'outgoing'): Promise<FriendsHistoryRemoveResult>;
     clearFriendsHistory?(peerId: string, scope?: 'conversation'): Promise<FriendsHistoryClearResult>;
-    setFriendsMessageBookmark?(peerId: string, messageId: string, bookmarked: boolean): Promise<FriendsMessageBookmarkResult>;
+    setFriendsMessageBookmark?(peerId: string, messageId: string, bookmarked: boolean, direction?: 'incoming' | 'outgoing'): Promise<FriendsMessageBookmarkResult>;
     listFriendsMessageBookmarks?(peerId: string, cursor?: string | null): Promise<FriendsHistoryPage>;
     getFriendsNotificationPreferences?(peerId: string | null): Promise<FriendsNotificationPreferencesResult<'ready'>>;
     getFriendsWindowsNotificationCapabilities?(): Promise<{ available: boolean; markRead: boolean }>;

@@ -3962,6 +3962,35 @@ test('private bookmark pagination is peer-scoped and invalidates only that peer 
   assert.deepEqual(await list(second.id, unaffected.nextCursor), { status: 'invalid-request' });
 });
 
+test('outgoing bookmarks keep their direction through the guarded history service', async t => {
+  const localStore = {
+    transaction: callback => callback({
+      setIncomingBookmark(input) {
+        assert.deepEqual(input, { profileId, peerId, messageId, bookmarked: true, outgoing: true });
+        return true;
+      },
+      listIncomingBookmarks(input) {
+        assert.equal(input.peerId, peerId);
+        if (input.cursor === null) return { items: [{ ...item, bookmarked: true }], nextCursor: 'outgoing:' };
+        assert.equal(input.cursor, 'outgoing:');
+        return { items: [{ ...item, sequence: null, direction: 'outgoing', sentAtMs: 42, bookmarked: true }], nextCursor: null };
+      },
+    }),
+    async close() {},
+  };
+  const { service } = fixture(t, { openStore: async () => localStore });
+  const update = { peerId, messageId, bookmarked: true };
+  assert.deepEqual(await service.setBookmark({ ...update, direction: 'both' }), { status: 'invalid-request' });
+  assert.deepEqual(await service.setBookmark({ ...update, direction: 'outgoing' }), { status: 'updated', bookmarked: true });
+  const first = await service.bookmarks({ peerId, cursor: null });
+  assert.equal(first.items[0].direction, undefined);
+  assert.match(first.nextCursor, /^[a-f0-9]{32}$/);
+  assert.deepEqual(await service.bookmarks({ peerId: otherPeerId, cursor: first.nextCursor }), { status: 'invalid-request' });
+  const second = await service.bookmarks({ peerId, cursor: first.nextCursor });
+  assert.deepEqual(second, { status: 'ready',
+    items: [{ ...item, sequence: null, direction: 'outgoing', sentAtMs: 42, bookmarked: true }], nextCursor: null });
+});
+
 for (const revoke of [false, true]) {
   test(`archive navigation waits for clear and ${revoke ? 'rejects its revoked epoch' : 'observes the cleared state'}`,
     { timeout: 3000 }, async t => {

@@ -359,10 +359,13 @@ function readBookmarkRequest(request, list) {
         (request.cursor !== null && (typeof request.cursor !== 'string' || !cursorPattern.test(request.cursor)))) return null;
     return { peerId: request.peerId, cursor: request.cursor };
   }
-  if (Reflect.ownKeys(request).length !== 3 || !Object.hasOwn(request, 'messageId') ||
+  const hasDirection = Object.hasOwn(request, 'direction');
+  if (Reflect.ownKeys(request).length !== (hasDirection ? 4 : 3) || !Object.hasOwn(request, 'messageId') ||
       typeof request.messageId !== 'string' || !profilePattern.test(request.messageId) ||
-      !Object.hasOwn(request, 'bookmarked') || typeof request.bookmarked !== 'boolean') return null;
-  return { peerId: request.peerId, messageId: request.messageId, bookmarked: request.bookmarked, cursor: null };
+      !Object.hasOwn(request, 'bookmarked') || typeof request.bookmarked !== 'boolean' ||
+      (hasDirection && !['incoming', 'outgoing'].includes(request.direction))) return null;
+  return { peerId: request.peerId, messageId: request.messageId, bookmarked: request.bookmarked, cursor: null,
+    ...(hasDirection && { outgoing: request.direction === 'outgoing' }) };
 }
 
 function readAttachmentSelection(input, fields) {
@@ -481,20 +484,22 @@ function projectPage(page, includeReceivedAt = false, outgoingMode = false, canR
         ...(reply.status === 'available' && { preview: reply.preview }),
         ...(reply.attachment === true && { attachment: true }) };
     }
+    if (bookmarked) projection.bookmarked = true;
     if (outgoingMode && item.direction === 'outgoing') {
       const { sentAtMs, deliveryStatus, canRetryText } = item;
       const imported = item.historyImported === true;
-      if (sequence !== null || bookmarked !== undefined || !validReceivedAt(sentAtMs) ||
+      if (sequence !== null || !validReceivedAt(sentAtMs) ||
           (imported ? deliveryStatus !== undefined : outgoingMode === 'delivery' &&
             !['queued', 'relay-accepted', 'device-delivered', 'read', 'expired', 'delivery-uncertain'].includes(deliveryStatus)) ||
           (canRetryText !== undefined && (canRetryText !== true || deliveryStatus !== 'expired' || item.attachment || imported))) {
         throw new Error('Invalid outgoing Friends history item');
       }
-      return { ...projection, direction: 'outgoing', sentAtMs, ...(outgoingMode === 'delivery' && !imported && {
-        deliveryStatus, ...(canRetryText && { canRetryText }), ...(item.canMutateText === true && !item.attachment && { canMutateText: true }),
-      }) };
+      return { ...projection, direction: 'outgoing', sentAtMs, ...(item.canBookmark === true && { canBookmark: true }),
+        ...(outgoingMode === 'delivery' && !imported && {
+          deliveryStatus, ...(canRetryText && { canRetryText }),
+          ...(item.canMutateText === true && !item.attachment && { canMutateText: true }),
+        }) };
     }
-    if (bookmarked) projection.bookmarked = true;
     if (includeReceivedAt && receivedAtMs !== undefined) {
       if (!validReceivedAt(receivedAtMs)) throw new Error('Invalid Friends receive time');
       projection.receivedAtMs = receivedAtMs;
@@ -513,9 +518,10 @@ function projectPage(page, includeReceivedAt = false, outgoingMode = false, canR
 }
 
 function projectBookmarkPage(page) {
-  const { payload } = projectPage({ items: page?.items, nextCursor: null });
+  const { payload } = projectPage({ items: page?.items, nextCursor: null }, false, true);
   if (payload.items.some(item => item.bookmarked !== true) ||
-      (page.nextCursor !== null && (typeof page.nextCursor !== 'string' || !profilePattern.test(page.nextCursor)))) {
+      (page.nextCursor !== null && (typeof page.nextCursor !== 'string' ||
+        !/^(?:[a-f0-9]{64}|outgoing:(?:[a-f0-9]{64})?)$/.test(page.nextCursor)))) {
     throw new Error('Invalid Friends bookmark page');
   }
   return { payload, cursor: page.nextCursor };
@@ -2697,7 +2703,8 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       let result;
       if (operation === 'bookmark') {
         const { bookmarked } = request;
-        const updated = await tx.setIncomingBookmark({ profileId, peerId, messageId, bookmarked });
+        const updated = await tx.setIncomingBookmark({ profileId, peerId, messageId, bookmarked,
+          ...(request.outgoing && { outgoing: true }) });
         result = updated ? { status: 'updated', bookmarked } : { status: 'none' };
       } else if (operation === 'clear') {
         const options = { profileId, peerId, mayContinue: () => allowed(epoch) };

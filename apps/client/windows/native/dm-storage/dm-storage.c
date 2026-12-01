@@ -469,7 +469,7 @@ static napi_value list_conversation_timeline(napi_env env, napi_callback_info ca
     return list_inbox_range(env, receiver, prefix, sizeof(prefix), before, before_length, (int) limit, conversation_timeline);
 }
 
-static napi_value list_inbox_bookmarks(napi_env env, napi_callback_info callback) {
+static napi_value list_bookmarks(napi_env env, napi_callback_info callback, const char *name) {
     napi_value values[5], receiver;
     char owner[inbox_profile_length + 1], peer[inbox_profile_length + 1], before[inbox_profile_length + 1];
     size_t length, before_length;
@@ -484,12 +484,20 @@ static napi_value list_inbox_bookmarks(napi_env env, napi_callback_info callback
 
     char prefix[bookmark_prefix_length];
     const int peer_offset = bookmark_namespace_length + inbox_profile_length + 1;
-    memcpy(prefix, "bookmark.", bookmark_namespace_length);
+    memcpy(prefix, name, bookmark_namespace_length);
     memcpy(prefix + bookmark_namespace_length, owner, inbox_profile_length);
     prefix[peer_offset - 1] = '.';
     memcpy(prefix + peer_offset, peer, inbox_profile_length);
     prefix[bookmark_prefix_length - 1] = '.';
     return list_inbox_range(env, receiver, prefix, sizeof(prefix), before, before_length, (int) limit, inbox_bookmark);
+}
+
+static napi_value list_inbox_bookmarks(napi_env env, napi_callback_info callback) {
+    return list_bookmarks(env, callback, "bookmark.");
+}
+
+static napi_value list_outbox_bookmarks(napi_env env, napi_callback_info callback) {
+    return list_bookmarks(env, callback, "outmarks.");
 }
 
 static napi_value count_incoming_unread(napi_env env, napi_callback_info callback) {
@@ -822,6 +830,7 @@ static napi_value open_storage(napi_env env, napi_callback_info callback) {
         { .utf8name = "listInbox", .method = list_inbox },
         { .utf8name = "listConversationTimeline", .method = list_conversation_timeline },
         { .utf8name = "listInboxBookmarks", .method = list_inbox_bookmarks },
+        { .utf8name = "listOutboxBookmarks", .method = list_outbox_bookmarks },
         { .utf8name = "countIncomingUnread", .method = count_incoming_unread },
         { .utf8name = "listInboxPeers", .method = list_inbox_peers },
         { .utf8name = "listFriendsPairPeers", .method = list_friends_pair_peers },

@@ -232,6 +232,7 @@ function openTransaction(connection, profileId) {
     return { incoming, head: 'timeline-head.' + pair, base: 'timeline-base.' + pair,
       inboxHead: 'timeline-inbox-head.' + pair, cleared: 'timeline-cleared.' + pair,
       outgoingDeleted: 'outgoing-history-deleted.' + pair + '.',
+      outgoingBookmark: 'outmarks.' + pair + '.',
       outgoingFileExpired: 'outgoing-file-expired.' + pair + '.',
       outgoingFileRetried: 'outgoing-file-retried.' + pair + '.',
       outgoingMedia: 'friends-media-locator.' + pair + '.outgoing.',
@@ -388,7 +389,8 @@ function openTransaction(connection, profileId) {
       item.replyTo = parent ? { ...record.replyTo, status: 'available', preview: Array.from(parent.text.slice(0, 480)).slice(0, 240).join(''),
         ...(parent.attachment && { attachment: true }) } : { ...record.replyTo, status: 'unavailable' };
     }
-    return item;
+    return direction === 'outgoing' ? projectOutgoingBookmark(timeline, messageId, item)
+      : projectBookmark(timeline.incoming.bookmark, messageId, item);
   }
 
   async function deleteImportedBody(timeline, direction, messageId) {
@@ -398,6 +400,7 @@ function openTransaction(connection, profileId) {
     await connection.remove(keys.imported);
     await connection.remove(keys.attachment);
     await connection.remove(keys.attachmentMetadata);
+    await connection.remove((direction === 'outgoing' ? timeline.outgoingBookmark : timeline.incoming.bookmark) + messageId);
     return true;
   }
 
@@ -636,7 +639,7 @@ function openTransaction(connection, profileId) {
       if (await read(timeline.incoming.deleted + messageId, 32, 32)) continue;
       const content = await read(logicalMessageKey(incomingAddress, messageId), maxTextBytes);
       if (content === null) throw new Error('Missing incoming DM timeline reference');
-      const item = await projectBookmark(timeline.incoming, messageId, { messageId, ...historyBody(content), sequence });
+      const item = await projectBookmark(timeline.incoming.bookmark, messageId, { messageId, ...historyBody(content), sequence });
       if (await readTextMutationFact(textMutationKey(owner, peerId, 'incoming', messageId))) item.edited = true;
       if (includeReceivedAt) await readHistoryReceivedAt(timeline.incoming, messageId, item);
       if (!localOnly) await projectIncomingFileDownload(timeline.incoming, item, nowMs, downloadPair);
@@ -667,7 +670,7 @@ function openTransaction(connection, profileId) {
     const body = historyBody(content);
     if (body.attachment) throw new Error('Invalid incoming interactive history');
     const sequence = await readSequence(timeline.incoming.order + messageId);
-    const item = await projectBookmark(timeline.incoming, messageId, { messageId, ...body, sequence: sequence || null });
+    const item = await projectBookmark(timeline.incoming.bookmark, messageId, { messageId, ...body, sequence: sequence || null });
     return projectReply(timeline, owner, peerId, item);
   }
 
@@ -720,6 +723,7 @@ function openTransaction(connection, profileId) {
       await connection.remove(timeline.outgoingFileRetried + messageId);
     }
     await connection.remove(key);
+    await connection.remove(timeline.outgoingBookmark + messageId);
     return true;
   }
 
@@ -805,11 +809,12 @@ function openTransaction(connection, profileId) {
     const record = await read(timeline.outgoing + messageId, maxOutgoingHistoryRecordBytes);
     if (record === null) return null;
     const outgoing = readOutgoingHistoryRecord(record, owner, peerId, includeText);
-    const textItem = { messageId, text: outgoing.text, sequence: null, direction: 'outgoing', sentAtMs: outgoing.sentAtMs,
+    let textItem = { messageId, text: outgoing.text, sequence: null, direction: 'outgoing', sentAtMs: outgoing.sentAtMs,
       ...(outgoing.attachment && { attachment: outgoing.attachment }) };
     if (!outgoing.attachment && !outgoing.isAttachment && await readTextMutationFact(textMutationKey(owner, peerId, 'outgoing', messageId))) {
       textItem.edited = true;
     }
+    if (includeText) textItem = await projectOutgoingBookmark(timeline, messageId, textItem);
     if (localOnly) return projectReply(timeline, owner, peerId, textItem);
     const file = outgoing.attachment || outgoing.isAttachment ? await readOutgoingFileControl(timeline, messageId) : null;
     const legacyInteractive = !file && await hasInteractiveHistory(interactiveHistoryKey(owner, peerId, 'outgoing', messageId));
@@ -1144,11 +1149,16 @@ function openTransaction(connection, profileId) {
     return { removed: true, indexed: order > 0 };
   }
 
-  async function projectBookmark(history, messageId, item) {
-    const marker = await read(history.bookmark + messageId, 1, 1);
+  async function projectBookmark(prefix, messageId, item) {
+    const marker = await read(prefix + messageId, 1, 1);
     if (marker === null) return item;
     if (!marker.equals(bookmarkMarker)) throw new Error('Invalid DM bookmark');
     return { ...item, bookmarked: true };
+  }
+
+  function projectOutgoingBookmark(timeline, messageId, item) {
+    if (typeof connection.listOutboxBookmarks !== 'function') return item;
+    return projectBookmark(timeline.outgoingBookmark, messageId, { ...item, canBookmark: true });
   }
 
   function requireBookmarkListing() {
@@ -1438,7 +1448,7 @@ function openTransaction(connection, profileId) {
         const body = historyBody(content);
         if (!body.attachment) return null;
         const sequence = await readSequence(history.order + messageId);
-        const item = await projectBookmark(history, messageId, { messageId, ...body, sequence: sequence || null });
+        const item = await projectBookmark(history.bookmark, messageId, { messageId, ...body, sequence: sequence || null });
         if (includeReceivedAt) await readHistoryReceivedAt(history, messageId, item);
         await projectIncomingFileDownload(history, item, nowMs, downloadPair);
         return item;
@@ -1877,7 +1887,7 @@ function openTransaction(connection, profileId) {
             if (content === null) removed.push({ direction, messageId });
             else {
               const sequence = await readSequence(timeline.incoming.order + messageId);
-              const item = await projectBookmark(timeline.incoming, messageId, { messageId, ...historyBody(content), sequence, edited: true });
+              const item = await projectBookmark(timeline.incoming.bookmark, messageId, { messageId, ...historyBody(content), sequence, edited: true });
               items.push(await projectReply(timeline, owner, peerId, item));
             }
           }
@@ -2337,7 +2347,7 @@ function openTransaction(connection, profileId) {
             if (await readTextMutationFact(textMutationKey(owner, peerId, 'incoming', messageId))) item.edited = true;
             if (includeReceivedAt) await readHistoryReceivedAt(history, messageId, item);
             await projectIncomingFileDownload(history, item, nowMs, downloadPair);
-            items.push(await projectReply(null, owner, peerId, await projectBookmark(history, messageId, item)));
+            items.push(await projectReply(null, owner, peerId, await projectBookmark(history.bookmark, messageId, item)));
           }
           if (recent.length > limit) {
             page.nextCursor = { phase: 'recent', before: recent[limit - 1][0] };
@@ -2351,7 +2361,7 @@ function openTransaction(connection, profileId) {
           if (await read(history.deleted + messageId, 32, 32)) continue;
           const order = await read(history.order + messageId, 8, 8);
           if (order === null) {
-            const item = await projectBookmark(history, messageId, { messageId, ...historyBody(content), sequence: null });
+            const item = await projectBookmark(history.bookmark, messageId, { messageId, ...historyBody(content), sequence: null });
             await projectIncomingFileDownload(history, item, nowMs, downloadPair);
             items.push(await projectReply(null, owner, peerId, item));
           } else {
@@ -2366,29 +2376,47 @@ function openTransaction(connection, profileId) {
         return page;
       });
     },
-    setIncomingBookmark({ profileId: owner, peerId, messageId, bookmarked }) {
-      const history = unreadKeys(owner, peerId);
+    setIncomingBookmark({ profileId: owner, peerId, messageId, bookmarked, outgoing = false }) {
+      const timeline = timelineKeys(owner, peerId);
+      const history = timeline.incoming;
       identifier(messageId);
-      if (typeof bookmarked !== 'boolean') throw new TypeError('Invalid DM bookmark action');
+      if (typeof bookmarked !== 'boolean' || typeof outgoing !== 'boolean') throw new TypeError('Invalid DM bookmark action');
       requireBookmarkListing();
       return run(async () => {
-        if (await read(history.deleted + messageId, 32, 32) !== null ||
-            await read(history.legacy + messageId, maxTextBytes) === null) return false;
-        const key = history.bookmark + messageId;
+        const direction = outgoing ? 'outgoing' : 'incoming';
+        if (outgoing && typeof connection.listOutboxBookmarks !== 'function') {
+          throw Object.assign(new Error('DM bookmarks unavailable'), { code: 'DM_BOOKMARKS_UNAVAILABLE' });
+        }
+        const keys = importedHistoryKeys(timeline, direction, messageId);
+        if (await read(keys.localDeleted, 32, 32) !== null ||
+            (await read(keys.local, outgoing ? maxOutgoingHistoryRecordBytes : maxTextBytes) === null &&
+              !await readVisibleImportedHistory(timeline, direction, messageId))) return false;
+        const key = (outgoing ? timeline.outgoingBookmark : history.bookmark) + messageId;
         if (bookmarked) await connection.put(key, Buffer.from(bookmarkMarker), false);
         else await connection.remove(key);
         return true;
       });
     },
     listIncomingBookmarks({ profileId: owner, peerId, cursor = null, limit = 25 }) {
-      const history = unreadKeys(owner, peerId);
+      const timeline = timelineKeys(owner, peerId);
+      const history = timeline.incoming;
       if (!Number.isInteger(limit) || limit < 1 || limit > historyPageLimit) throw new Error('Invalid DM bookmark page size');
-      const before = cursor === null ? '' : identifier(cursor);
+      let outgoing = typeof cursor === 'string' && cursor.startsWith('outgoing:');
+      const markerCursor = outgoing ? cursor.slice('outgoing:'.length) : cursor;
+      const before = markerCursor === null || (outgoing && markerCursor === '') ? '' : identifier(markerCursor);
       requireBookmarkListing();
       return run(async () => {
-        const rows = await connection.listInboxBookmarks(owner, peerId, before, limit + 1);
-        if (!Array.isArray(rows) || rows.length > limit + 1) throw new Error('Invalid DM bookmark page');
+        const listOutgoing = typeof connection.listOutboxBookmarks === 'function';
+        if (outgoing && !listOutgoing) return { items: [], nextCursor: null };
         let previous = before;
+        let rows = outgoing ? await connection.listOutboxBookmarks(owner, peerId, before, limit + 1)
+          : await connection.listInboxBookmarks(owner, peerId, before, limit + 1);
+        if (Array.isArray(rows) && rows.length === 0 && !outgoing && listOutgoing) {
+          outgoing = true;
+          previous = '';
+          rows = await connection.listOutboxBookmarks(owner, peerId, '', limit + 1);
+        }
+        if (!Array.isArray(rows) || rows.length > limit + 1) throw new Error('Invalid DM bookmark page');
         for (const row of rows) {
           if (!Array.isArray(row) || row.length !== 2) throw new Error('Invalid DM bookmark row');
           const [messageId, marker] = row;
@@ -2400,9 +2428,21 @@ function openTransaction(connection, profileId) {
         }
         const items = [];
         for (const [messageId] of rows.slice(0, limit)) {
+          if (outgoing) {
+            const item = await readOutgoingTimelineItem(timeline, owner, peerId, messageId, 0, true, true) ??
+              (await readVisibleImportedHistory(timeline, 'outgoing', messageId) ?
+                await projectImportedHistory(timeline, owner, peerId, 'outgoing', messageId) : null);
+            if (item) items.push(item);
+            continue;
+          }
           if (await read(history.deleted + messageId, 32, 32)) continue;
           const content = await read(history.legacy + messageId, maxTextBytes);
-          if (content === null) continue;
+          if (content === null) {
+            if (await readVisibleImportedHistory(timeline, 'incoming', messageId)) {
+              items.push(await projectImportedHistory(timeline, owner, peerId, 'incoming', messageId));
+            }
+            continue;
+          }
           const order = await readSequence(history.order + messageId);
           if (order > 0) {
             const indexed = await read(history.recent + sequenceSuffix(order), 32, 32);
@@ -2410,7 +2450,9 @@ function openTransaction(connection, profileId) {
           }
           items.push({ messageId, ...historyBody(content), sequence: order || null, bookmarked: true });
         }
-        return { items, nextCursor: rows.length > limit ? rows[limit - 1][0] : null };
+        if (rows.length > limit) return { items, nextCursor: (outgoing ? 'outgoing:' : '') + rows[limit - 1][0] };
+        const nextPhase = !outgoing && listOutgoing && (await connection.listOutboxBookmarks(owner, peerId, '', 1)).length > 0;
+        return { items, nextCursor: nextPhase ? 'outgoing:' : null };
       });
     },
     removeIncomingHistory({ profileId: owner, peerId, messageId }) {

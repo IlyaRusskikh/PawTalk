@@ -85,8 +85,8 @@ contextBridge.exposeInMainWorld('desktop', {
     direction === undefined ? { peerId, messageId } : { peerId, messageId, direction }),
   clearFriendsHistory: (peerId, scope) => ipcRenderer.invoke('friends-history-clear',
     scope === undefined ? { peerId } : { peerId, scope }),
-  setFriendsMessageBookmark: (peerId, messageId, bookmarked) =>
-    ipcRenderer.invoke('friends-history-bookmark-set', { peerId, messageId, bookmarked }),
+  setFriendsMessageBookmark: (peerId, messageId, bookmarked, direction) =>
+    ipcRenderer.invoke('friends-history-bookmark-set', { peerId, messageId, bookmarked, ...(direction !== undefined && { direction }) }),
   listFriendsMessageBookmarks: (peerId, cursor = null) => ipcRenderer.invoke('friends-history-bookmark-list', { peerId, cursor }),
   getFriendsNotificationPreferences: (peerId) => ipcRenderer.invoke('friends-notification-preferences-get', { peerId }),
   getFriendsWindowsNotificationCapabilities: () => ipcRenderer.invoke('friends-windows-notification-capabilities'),

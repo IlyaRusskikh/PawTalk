@@ -318,6 +318,55 @@ test('outgoing file appears offline, then links exact packet and projects existi
   assert.equal((await read(expiresAtMs)).deliveryStatus, 'device-delivered');
 });
 
+test('private bookmarks distinguish both directions even when message identifiers coincide', async t => {
+  const { raw, reopen } = await fixture(t, { history: true, bookmarks: true });
+  const secondId = id('8');
+  const secondAddress = { ...address, envelopeId: id('9') };
+  await raw.transaction(async tx => {
+    await tx.saveIncoming(incoming(id('3')), {
+      messageId, text: 'incoming body', digest: id('a'), receipt: Buffer.of(1),
+    });
+    await tx.saveOutgoing(address, ciphertext);
+    await tx.saveOutgoingHistory(address, { messageId, text: 'outgoing body', sentAtMs: now, expiresAtMs });
+    await tx.saveOutgoing(secondAddress, ciphertext);
+    await tx.saveOutgoingHistory(secondAddress, { messageId: secondId, text: 'second outgoing', sentAtMs: now, expiresAtMs });
+    for (const [id, outgoing] of [[messageId, false], [messageId, true], [secondId, true]]) {
+      assert.equal(await tx.setIncomingBookmark({ ...historyScope, messageId: id, outgoing, bookmarked: true }), true);
+    }
+    assert.equal(await tx.setIncomingBookmark({ ...historyScope, peerId: id('4'), messageId, outgoing: true, bookmarked: true }), false);
+  });
+  const older = await reopen(true);
+  const oldTimeline = await older.transaction(tx => tx.readConversationTimeline({ ...historyScope, nowMs: now }));
+  assert.ok(oldTimeline.items.filter(item => item.direction === 'outgoing').every(item => !item.canBookmark && !item.bookmarked));
+  assert.equal((await older.transaction(tx => tx.listIncomingBookmarks(historyScope))).items.length, 1);
+  await assert.rejects(older.transaction(tx => tx.setIncomingBookmark({
+    ...historyScope, messageId, outgoing: true, bookmarked: false,
+  })), { code: 'DM_BOOKMARKS_UNAVAILABLE' });
+  await older.close();
+  const reopened = await reopen();
+  const timeline = await reopened.transaction(tx => tx.readConversationTimeline({ ...historyScope, nowMs: now }));
+  assert.equal(timeline.items.filter(item => item.bookmarked).length, 3);
+  const list = (cursor = null) => reopened.transaction(tx => tx.listIncomingBookmarks({ ...historyScope, cursor, limit: 1 }));
+  const first = await list();
+  const second = await list(first.nextCursor);
+  const third = await list(second.nextCursor);
+  assert.deepEqual([first.items[0].text, second.items[0].text, third.items[0].text],
+    ['incoming body', 'outgoing body', 'second outgoing']);
+  assert.equal(second.items[0].direction, 'outgoing');
+  assert.equal(third.nextCursor, null);
+
+  await assert.rejects(reopened.transaction(async tx => {
+    assert.equal(await tx.removeOutgoingHistory({ ...historyScope, messageId }), true);
+    throw new Error('injected rollback');
+  }), /injected rollback/);
+  assert.equal((await list(first.nextCursor)).items[0].text, 'outgoing body');
+  await reopened.transaction(tx => tx.removeOutgoingHistory({ ...historyScope, messageId }));
+  assert.equal((await list()).items[0].text, 'incoming body');
+  assert.equal((await list(first.nextCursor)).items[0].text, 'second outgoing');
+  await reopened.transaction(tx => tx.clearConversationHistory({ ...historyScope, mayContinue: () => true }));
+  assert.deepEqual(await list(), { items: [], nextCursor: null });
+});
+
 test('outgoing file metadata and delete tombstones cannot be replaced by text or late links', async t => {
   const f = await fixture(t, { history: true });
   const attachment = { name: 'same as text', bytes: 8, mediaType: 'application/octet-stream', kind: 'file' };
@@ -469,13 +518,13 @@ function list(storage, changes) {
     senderDeviceId: address.senderDeviceId, nowMs: now, ...changes });
 }
 
-async function fixture(t, { mayEncrypt, history = false, onRemove } = {}) {
+async function fixture(t, { mayEncrypt, history = false, bookmarks = false, onRemove } = {}) {
   let pending;
   let saved = new Map();
   const order = (prefix, before, limit) => [...pending].filter(([key]) => key.startsWith(prefix) && (!before || key < prefix + before))
     .sort(([left], [right]) => (right > left) - (right < left)).slice(0, limit)
     .map(([key, value]) => [key.slice(prefix.length), Buffer.from(value)]);
-  const open = () => new DMTransactionalState({
+  const open = (oldAddon = false) => new DMTransactionalState({
     begin() { pending = new Map(saved); },
     commit() { saved = pending; pending = undefined; },
     rollback() { pending = undefined; },
@@ -488,6 +537,10 @@ async function fixture(t, { mayEncrypt, history = false, onRemove } = {}) {
     close() {},
     ...(history && { listInbox: order,
       listConversationTimeline: (owner, peer, before, limit) => order(`timeline.${owner}.${peer}.`, before, limit),
+      ...(bookmarks && {
+        listInboxBookmarks: (owner, peer, before, limit) => order(`bookmark.${owner}.${peer}.`, before, limit),
+        ...(!oldAddon && { listOutboxBookmarks: (owner, peer, before, limit) => order(`outmarks.${owner}.${peer}.`, before, limit) }),
+      }),
       countIncomingUnread(owner, peer, after) {
         const prefix = `history.${owner}.${peer}.`;
         const visible = [...pending].filter(([key, value]) => key.startsWith(prefix) && Number(key.slice(prefix.length)) > after &&
@@ -527,9 +580,9 @@ async function fixture(t, { mayEncrypt, history = false, onRemove } = {}) {
     requireCurrent: () => accepted, now: () => now };
   return {
     raw, options,
-    async reopen() {
+    async reopen(oldAddon = false) {
       await raw.close();
-      const reopened = open();
+      const reopened = open(oldAddon);
       t.after(() => reopened.close());
       return reopened;
     },

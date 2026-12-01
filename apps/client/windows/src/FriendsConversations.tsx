@@ -1884,11 +1884,10 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
     return runHistoryOperation(() => listBookmarks(view.peerId, cursor));
   }
 
-  function openBookmarkedMessage(messageId: string) {
+  function openBookmarkedMessage(target: FriendsReplyTarget) {
     if (!bookmarksOpen || !view || view.kind === 'list' || view.status !== 'ready' ||
         pending.current || writeInFlight.current || searchInFlight.current || document.hidden || !document.hasFocus()) return;
     const selected = view;
-    const target: FriendsReplyTarget = { direction: 'incoming', messageId };
     const targetKey = historyKey(target);
     const epoch = liveEpoch.current;
     type ReadPage = { page: Extract<FriendsHistoryPage, { status: 'ready' }>; confirmed?: ConfirmedHistoryPage };
@@ -1935,15 +1934,16 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
     });
   }
 
-  function changeBookmark(messageId: string, bookmarked: boolean, inDialog = false) {
+  function changeBookmark(target: FriendsReplyTarget, bookmarked: boolean, inDialog = false) {
     if (!setBookmark || !view || view.kind === 'list') return Promise.resolve({ status: 'unavailable' as const });
     if (!inDialog) setBookmarkError(false);
-    return runHistoryOperation(() => setBookmark(view.peerId, messageId, bookmarked), result => {
+    return runHistoryOperation(() => target.direction === 'outgoing'
+      ? setBookmark(view.peerId, target.messageId, bookmarked, 'outgoing')
+      : setBookmark(view.peerId, target.messageId, bookmarked), result => {
       if (result.status === 'updated' || result.status === 'none') {
         const marker = result.status === 'updated' && result.bookmarked ? true : undefined;
         setView(previous => previous && previous.kind !== 'list' && previous.peerId === view.peerId ?
-          { ...previous, items: previous.items.map(item => item.direction !== 'outgoing' && item.messageId === messageId
-            ? { ...item, bookmarked: marker } : item) } : previous);
+          { ...previous, items: previous.items.map(item => historyKey(item) === historyKey(target) ? { ...item, bookmarked: marker } : item) } : previous);
       } else if (!inDialog) setBookmarkError(true);
     });
   }
@@ -2238,11 +2238,24 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
               </> :
                 <div className="member-message-text" dir="auto"><MessageText text={item.text} allowRemotePreview={false}/>
                   {item.edited && <small>{t('Изменено')}</small>}</div>;
+              const bookmarkAction = setBookmark && view.status === 'ready' && (item.direction !== 'outgoing' || item.canBookmark) &&
+                <button type="button" className={`icon-button friends-message-bookmark${item.bookmarked ? ' is-bookmarked' : ''}`}
+                  aria-label={t(item.bookmarked ? 'Удалить закладку' : 'Добавить в закладки')}
+                  aria-disabled={writingConversation || searching || undefined}
+                  onClick={() => {
+                    if (!writingConversation && !searching) {
+                      void changeBookmark({ messageId: item.messageId, direction: item.direction ?? 'incoming' }, !item.bookmarked);
+                    }
+                  }}>
+                  <Icon name="bookmark" size={16}/>
+                </button>;
               if (item.direction === 'outgoing') return <li key={key} id={rowId} {...contextHandlers} className="friends-outgoing-message">
                 {view.kind === 'history' && <small>{t('Исходящее')}</small>}
                 {sharedPin}{quote}
                 {body}
+                {view.kind === 'history' && bookmarkAction}
                 {view.kind === 'conversation' && <div className="friends-outgoing-actions">
+                  {bookmarkAction}
                   {replyAction}
                   {item.deliveryStatus && <FriendsDeliveryButton status={item.deliveryStatus} onClick={button => {
                     deliveryTrigger.current = button;
@@ -2282,13 +2295,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
                 {sharedPin}{quote}
                 {body}
                 {replyAction}
-                {setBookmark && view.status === 'ready' && <button type="button"
-                  className={`icon-button friends-message-bookmark${item.bookmarked ? ' is-bookmarked' : ''}`}
-                  aria-label={t(item.bookmarked ? 'Удалить закладку' : 'Добавить в закладки')}
-                  aria-disabled={writingConversation || searching || undefined}
-                  onClick={() => { if (!writingConversation && !searching) void changeBookmark(item.messageId, !item.bookmarked); }}>
-                  <Icon name="bookmark" size={16}/>
-                </button>}
+                {bookmarkAction}
                 {canRemoveMessage(view, item) && <button type="button" className="icon-button friends-message-remove"
                   aria-label={t('Удалить сообщение')} title={t('Удалить сообщение')} aria-haspopup="dialog"
                   aria-disabled={writingConversation || searching || undefined}
@@ -2376,7 +2383,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
       {searchDialog && <FriendsHistorySearch peerId={searchDialog.peerId} search={searchHistory}
         onClear={onClear} onClose={closeSearch} onUnavailable={close} onOpenResult={openSearchResult}/>}
       {bookmarksOpen && <FriendsConversationBookmarks list={readCurrentBookmarks}
-        remove={setBookmark && (messageId => changeBookmark(messageId, false, true))}
+        remove={setBookmark && (target => changeBookmark(target, false, true))}
         onOpen={openBookmarkedMessage} onClear={onClear} onClose={closeBookmarks}/>}
       {listSharedPins && pinListOpen && <FriendsSharedPinList key={pinListOpen.token} onClear={onClear}
         list={cursor => listSharedPins({ peerId: pinListOpen.peerId, token: pinListOpen.token, cursor })}

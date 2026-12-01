@@ -1736,7 +1736,7 @@ async function run() {
   const bookmarkDialogControl = label => [...(bookmarkDialog()?.querySelectorAll('button') ?? [])]
     .find(control => control.textContent.trim() === label && !control.disabled);
   const bookmarkToggle = label => [...(profile()?.querySelectorAll('button[aria-label]') ?? [])]
-    .find(control => control.getAttribute('aria-label') === label);
+    .find(control => control.getAttribute('aria-label') === label && !control.closest('.friends-outgoing-message'));
   const addBookmarkLabel = 'Добавить в закладки';
   const removeBookmarkLabel = 'Удалить закладку';
   const bookmarksLabel = 'Закладки сообщений';
@@ -1744,7 +1744,7 @@ async function run() {
   const savedBookmark = { ...history('a', 'Synthetic message to bookmark').items[0], bookmarked:true };
   const olderBookmark = { ...history('c', 'Second synthetic bookmark').items[0], bookmarked:true };
   const sameIdOutgoing = { messageId:olderBookmark.messageId, text:'Same ID in the other direction',
-    direction:'outgoing', sequence:null, sentAtMs:500, deliveryStatus:'device-delivered' };
+    direction:'outgoing', sequence:null, sentAtMs:500, deliveryStatus:'device-delivered', canBookmark:true };
 
   await enterFriends([{ peerId }]);
   const bookmarkOpen = opens.length;
@@ -1795,6 +1795,30 @@ async function run() {
   check(!bookmarkDialog() && exactDraft('Retained bookmark fixture draft') && shown(savedBookmark.text) && shown(sameIdOutgoing.text),
     'Bookmark navigation reset the draft or replaced loaded history');
   check(marks.length === marksBeforeBookmark, 'Bookmark pagination attempted to acknowledge unread coverage');
+
+  const outRow = () => [...profile().querySelectorAll('li.friends-outgoing-message')].find(row => row.textContent.includes(sameIdOutgoing.text));
+  const outWrite = bookmarkWrites.length;
+  (await until(() => outRow()?.querySelector('button[aria-label="' + addBookmarkLabel + '"]'), 'Missing outgoing bookmark action')).click();
+  (await request(bookmarkWrites, outWrite, [peerId, sameIdOutgoing.messageId, true, 'outgoing']))
+    .resolve({ status:'updated', bookmarked:true });
+  await until(() => outRow()?.querySelector('button[aria-label="' + removeBookmarkLabel + '"]'), 'Outgoing bookmark did not update only its row');
+  const outgoingList = bookmarkLists.length;
+  bookmarkOpener.click();
+  const mixedBookmarks = { status:'ready', items:[olderBookmark, { ...sameIdOutgoing, bookmarked:true }], nextCursor:null };
+  (await request(bookmarkLists, outgoingList, [peerId, null])).resolve(mixedBookmarks);
+  const outgoingBookmarkRow = () => [...(bookmarkDialog()?.querySelectorAll('ol li') ?? [])]
+    .find(row => row.textContent.includes(sameIdOutgoing.text) && row.textContent.includes('Исходящее'));
+  (await until(() => outgoingBookmarkRow()?.querySelector('button'), 'Outgoing bookmark was not identified in the mixed list')).click();
+  await until(() => !bookmarkDialog() && document.activeElement === outRow(), 'Outgoing bookmark jumped to a same-ID incoming row');
+  bookmarkOpener.click();
+  (await request(bookmarkLists, outgoingList + 1, [peerId, null])).resolve(mixedBookmarks);
+  (await until(() => outgoingBookmarkRow()?.querySelector('.friends-bookmark-remove'), 'Missing outgoing bookmark removal')).click();
+  (await request(bookmarkWrites, outWrite + 1, [peerId, sameIdOutgoing.messageId, false, 'outgoing']))
+    .resolve({ status:'updated', bookmarked:false });
+  await until(() => !outgoingBookmarkRow() && bookmarkDialog()?.textContent.includes(olderBookmark.text),
+    'Removing an outgoing bookmark affected an incoming bookmark with the same ID');
+  (await until(() => bookmarkDialogControl('Закрыть'), 'Missing private bookmark close after outgoing removal')).click();
+  await until(() => !bookmarkDialog() && document.activeElement === bookmarkOpener, 'Bookmark dialog did not restore focus');
 
   const distantBookmark = { ...history('f', 'Synthetic distant bookmark').items[0], bookmarked:true };
   const distantList = bookmarkLists.length;
