@@ -25,18 +25,30 @@ function createRelayOutboxWorker({ storage, local, resolveRoute, mayProceed, now
   const key = ({ recipientProfileId, recipientDeviceId, envelopeId }) => recipientProfileId + recipientDeviceId + envelopeId;
   let running;
   let timer;
+  let retryTimer = false;
   let wakePending = false;
+  let resumePending = false;
+  let nextResumeMs = 0;
   let cursor = null;
   let retry = false;
   let failures = 0;
 
-  function schedule(delay) {
+  function schedule(delay, waitingForRetry = false) {
     if (!live() || timer !== undefined) return;
+    retryTimer = waitingForRetry;
     timer = setTimeout(() => {
       timer = undefined;
+      retryTimer = false;
       if (!live()) return;
       running = Promise.resolve().then(runPage);
     }, delay);
+  }
+
+  function allowEarlyRetry() {
+    const time = performance.now();
+    if (time < nextResumeMs) return false;
+    nextResumeMs = time + retryDelayMs;
+    return true;
   }
 
   function onAccepted(address, expiresAtMs) {
@@ -46,6 +58,7 @@ function createRelayOutboxWorker({ storage, local, resolveRoute, mayProceed, now
 
   async function runPage() {
     let delay = null;
+    let waitingForRetry = false;
     if (cursor === null) wakePending = false;
     try {
       const time = now();
@@ -68,15 +81,17 @@ function createRelayOutboxWorker({ storage, local, resolveRoute, mayProceed, now
         const plan = planDMRetry({ failedAttemptIndex: failures, maxAttempts: 5,
           baseDelayMs: retryDelayMs, maxDelayMs, nowMs: 0, expiresAtMs: maxDelayMs + 1,
           random: randomInt(1_000_000) / 1_000_000, retryable: true });
-        delay = plan.state === 'scheduled' ? plan.delayMs : maxDelayMs;
+        waitingForRetry = !resumePending || !allowEarlyRetry();
+        delay = waitingForRetry ? (plan.state === 'scheduled' ? plan.delayMs : maxDelayMs) : 0;
         failures = Math.min(4, failures + 1);
       } else {
         failures = 0;
         if (wakePending) delay = pageDelayMs;
       }
       retry = false;
+      resumePending = false;
     }
-    if (delay !== null) schedule(delay);
+    if (delay !== null) schedule(delay, waitingForRetry);
   }
 
   function wake() {
@@ -89,6 +104,18 @@ function createRelayOutboxWorker({ storage, local, resolveRoute, mayProceed, now
     schedule(0);
   }
 
+  function resume() {
+    if (!live()) return;
+    if (running) resumePending = true;
+    if (timer !== undefined && retryTimer && allowEarlyRetry()) {
+      clearTimeout(timer);
+      timer = undefined;
+      schedule(0);
+      return;
+    }
+    wake();
+  }
+
   async function stop() {
     controller.abort();
     clearTimeout(timer);
@@ -98,7 +125,7 @@ function createRelayOutboxWorker({ storage, local, resolveRoute, mayProceed, now
   }
 
   wake();
-  return Object.freeze({ wake, stop });
+  return Object.freeze({ wake, resume, stop });
 }
 
 module.exports = { createRelayOutboxWorker };

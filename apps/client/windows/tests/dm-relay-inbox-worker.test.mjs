@@ -389,6 +389,38 @@ test('busy cursors get a continuation on their own sockets and yield to a waitin
   assert.ok(routes.slice(0, 2).some(entry => entry.attempts[0].closes === 1));
 });
 
+test('a short-lived cold Relay gets a turn while one busy connection retains its deep cursor', async t => {
+  const routes = [route(1), route(2), route(3), route(4)];
+  const start = performance.now();
+  const ordinary = [];
+  const shallow = new Set([routes[2], routes[3]]);
+  let peak = 0;
+  const worker = fixture(t, async ({ inbox, cursor: before, resolvePeer: peerResolver }) => {
+    assert.equal(peerResolver, resolvePeer);
+    const route = routes.find(entry => entry.attempts.some(attempt => attempt.inbox === inbox));
+    peak = Math.max(peak, routes.flatMap(entry => entry.attempts).filter(attempt => !attempt.closes).length);
+    ordinary.push({ route, before, inbox });
+    if (shallow.has(route)) return finished;
+    return { nextCursor: cursor };
+  }, { nowMs: () => Math.floor(performance.now() - start), idleDelayMs: 120_000, pageDelayMs: 12 });
+  worker.replaceRoutes(routes.map((entry, index) => ({ ...entry.config, expiresAtMs: index < 2 ? 120_000 : 1500 })));
+  await until('two initial active connections did not advance their own cursor',
+    () => routes.slice(0, 2).every(entry => ordinary.filter(page => page.route === entry).length >= 2));
+  assert.ok(routes.slice(2).every(entry => entry.attempts.length === 0));
+  await until('a promptly expiring Relay never took its scheduled turn',
+    () => routes.slice(2).every(entry => ordinary.some(page => page.route === entry)));
+  await until('the retained cursor did not progress beyond the short rotation quantum',
+    () => ordinary.filter(page => page.inbox === routes[0].attempts[0].inbox).length >= 12);
+  const retained = ordinary.filter(page => page.route === routes[0]);
+  assert.equal(peak, 2);
+  assert.equal(routes[0].attempts.length, 1);
+  assert.equal(routes[0].attempts[0].closes, 0);
+  assert.equal(routes[1].attempts[0].closes, 1);
+  assert.equal(retained[0].before, null);
+  assert.ok(retained.slice(1).every(page => page.before === cursor));
+  assert.ok(ordinary.filter(page => shallow.has(page.route)).every(page => page.before === null));
+});
+
 test('an oversized route snapshot revokes existing connections rather than accepting part of the list', async t => {
   const routes = Array.from({ length: snapshotLimit + 1 }, (_, index) => route(index + 1));
   const first = routes[0];

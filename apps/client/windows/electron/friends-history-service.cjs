@@ -3038,6 +3038,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       startConsentRevocations(current, epoch);
       if (operation === 'outbox-resume') {
         wakeMediaCleanup(current, epoch);
+        current.outbox?.worker?.resume();
         current.fileOutbox?.worker?.wake();
         current.interactiveOutbox?.worker?.wake();
         current.firstContactOutbox?.wake();

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { setTimeout as delay } from 'node:timers/promises';
+import { setImmediate as flush, setTimeout as delay } from 'node:timers/promises';
 import outboxWorker from '../electron/dm-relay-outbox-worker.cjs';
 
 const { createRelayOutboxWorker } = outboxWorker;
@@ -62,6 +62,38 @@ test('backs off blocked work and leaves an accepted packet to the receipt path w
   await delay(24);
   assert.equal(calls, 3);
   assert.equal(submissions, 2);
+});
+
+test('a trusted resume advances one blocked retry and retains the backoff for repeated wakeups', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let attempts = 0;
+  let recovered = false;
+  const worker = fixture(t, async ({ shouldAttempt, onAccepted }) => {
+    if (!shouldAttempt(target)) return finished;
+    attempts++;
+    if (!recovered) return { ...finished, deferred: 1 };
+    onAccepted(target, 4000);
+    return finished;
+  }, { retryDelayMs: 2000, maxDelayMs: 4000 });
+  t.mock.timers.tick(1);
+  await flush();
+  assert.equal(attempts, 1);
+  worker.resume();
+  t.mock.timers.tick(1);
+  await flush();
+  assert.equal(attempts, 2);
+  for (let index = 0; index < 3; index++) worker.resume();
+  t.mock.timers.tick(20);
+  await flush();
+  assert.equal(attempts, 2);
+  recovered = true;
+  t.mock.timers.tick(4000);
+  await flush();
+  assert.equal(attempts, 3);
+  worker.resume();
+  t.mock.timers.tick(1);
+  await flush();
+  assert.equal(attempts, 3);
 });
 
 test('revocation aborts the active run and ignores its late cursor', async t => {

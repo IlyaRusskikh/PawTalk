@@ -98,9 +98,10 @@ async function processRelayOutboxPage({ storage, local, cursor = null, resolveRo
   checkCurrent();
   const summary = { accepted: 0, delivered: 0, deferred: 0, failed: 0, nextCursor };
   for (const { address, expiresAtMs } of items) {
+    let route;
     try {
       if (!shouldAttempt(address)) continue;
-      const route = await resolveRoute({ ...address }, signal);
+      route = await resolveRoute({ ...address }, signal);
       checkCurrent();
       if (!route) {
         summary.deferred++;
@@ -120,6 +121,8 @@ async function processRelayOutboxPage({ storage, local, cursor = null, resolveRo
     } catch {
       checkCurrent();
       summary.failed++;
+    } finally {
+      await route?.release?.();
     }
   }
   return summary;
