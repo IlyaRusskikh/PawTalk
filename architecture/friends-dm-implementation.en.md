@@ -494,6 +494,8 @@ Nodes can block a Relay by its stable ID across generations. The Client keeps th
 
 The trusted Client can probe a newly disclosed Relay before sending admission credentials. It uses the checked destination and pinned TLS connection for a single credential-free `GET /api/dm/v1/capabilities`. The exact Relay identity, generation and required DM features must match. The reply describes configured protocol support. Admission, availability and bilateral device consent are verified separately before use.
 
+The candidate check holds the current friendship and the existing route's device authorization while it verifies the newly disclosed Relay. It requires local admission before the compatibility probe and discards results if the proposal, admission revision or local auto-add policy changes. The selected route stays usable. The candidate check still needs Client wiring and a separate consent flow for the new route.
+
 A local Relay policy change cancels pending Friends code work and invalidates the previous enrollment confirmation. The user can reopen enrollment to check the route again. If the HTTP connection closes before an enrollment response, the Client ends the current attempt and lets the user retry.
 
 Nodes offers a report for the exact Relay selected for a confirmed contact, including a locally blocked Relay. The Client rechecks the route when the user explicitly copies the report. The report contains the Relay address, ID and generation, the entered description, and the contact ID when selected. The user shares the copied report with that Relay's operator. Chat history stays in the protected store.

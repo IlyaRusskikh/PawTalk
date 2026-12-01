@@ -137,12 +137,17 @@ async function readAdmission(tx, key, profileId) {
   }
 }
 
-async function readCurrentFriendsRelayAdmissionFromTransaction(tx, { profileId, deviceId, route, nowMs }) {
+async function readCurrentFriendsRelayAdmissionRecordFromTransaction(tx, { profileId, deviceId, route, nowMs }) {
   if (!isTime(nowMs)) return null;
   const { relayId, origin, generationId, tlsFingerprint } = route;
-  const { result, retired } = await readAdmission(tx, recordKey({ profileId, deviceId, relayId }), profileId);
+  const record = await readAdmission(tx, recordKey({ profileId, deviceId, relayId }), profileId);
+  const { result, retired } = record;
   return result && !retired && result.expiresAtMs > nowMs && result.origin === origin &&
-    result.generationId === generationId && result.fingerprint === tlsFingerprint ? result : null;
+    result.generationId === generationId && result.fingerprint === tlsFingerprint ? record : null;
+}
+
+async function readCurrentFriendsRelayAdmissionFromTransaction(tx, input) {
+  return (await readCurrentFriendsRelayAdmissionRecordFromTransaction(tx, input))?.result ?? null;
 }
 
 function withAdmissionGate(key, work) {
@@ -342,4 +347,5 @@ class FriendsRelayAdmissions {
   }
 }
 
-module.exports = { FriendsRelayAdmissions, readCurrentFriendsRelayAdmissionFromTransaction };
+module.exports = { FriendsRelayAdmissions, readCurrentFriendsRelayAdmissionFromTransaction,
+  readCurrentFriendsRelayAdmissionRecordFromTransaction };

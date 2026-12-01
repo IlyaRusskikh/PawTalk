@@ -99,26 +99,35 @@ function createFriendsRelayProposalReceiver({ storage, address: input, carrier, 
   return { stage, retry };
 }
 
-async function readCurrentFriendsRelayProposal({ storage, profileId, deviceId, peerId, peerDeviceId, requireCurrent, clock = Date.now }) {
+async function readCurrentFriendsRelayProposalFromTransaction(tx, { storage, profileId, deviceId, peerId, peerDeviceId,
+  requireCurrent, clock = Date.now }) {
   if (![profileId, deviceId, peerId, peerDeviceId].every(isId) || profileId === peerId || requireCurrent() !== true) return null;
-  return storage.transaction(async tx => {
-    const address = { senderProfileId: peerId, senderDeviceId: peerDeviceId, recipientProfileId: profileId, recipientDeviceId: deviceId };
-    const at = clock();
-    const record = await readRecord(tx, address);
-    const pair = record && await currentFriendsRouteProposalEpisode(tx, storage, profileId, peerId, at);
-    const now = clock();
-    if (!pair || !validTime(at) || !validTime(now) || now < at || now < record.observedAtMs ||
-        record.proposal.root !== pair.root || record.proposal.episodeId !== pair.episodeId ||
-        requireCurrent() !== true) return null;
-    if (now >= record.proposal.expiresAtMs) {
-      if (record.observedAtMs < record.proposal.expiresAtMs) {
-        await writeRecord(tx, address, { ...record, observedAtMs: now });
-      }
-      return null;
+  const address = { senderProfileId: peerId, senderDeviceId: peerDeviceId, recipientProfileId: profileId, recipientDeviceId: deviceId };
+  const at = clock();
+  const record = await readRecord(tx, address);
+  const pair = record && await currentFriendsRouteProposalEpisode(tx, storage, profileId, peerId, at);
+  const now = clock();
+  if (!pair || !validTime(at) || !validTime(now) || now < at || now < record.observedAtMs ||
+      record.proposal.root !== pair.root || record.proposal.episodeId !== pair.episodeId ||
+      requireCurrent() !== true) return null;
+  if (now >= record.proposal.expiresAtMs) {
+    if (record.observedAtMs < record.proposal.expiresAtMs) {
+      await writeRecord(tx, address, { ...record, observedAtMs: now });
     }
-    return Object.freeze({ route: record.proposal.route, revision: record.proposal.revision, expiresAtMs: record.proposal.expiresAtMs });
-  }, () => { if (requireCurrent() !== true) throw invalid(); });
+    return null;
+  }
+  return record.proposal;
+}
+
+async function readCurrentFriendsRelayProposal(input) {
+  const { profileId, deviceId, peerId, peerDeviceId, requireCurrent } = input;
+  if (![profileId, deviceId, peerId, peerDeviceId].every(isId) || profileId === peerId || requireCurrent() !== true) return null;
+  return input.storage.transaction(async tx => {
+    const proposal = await readCurrentFriendsRelayProposalFromTransaction(tx, input);
+    if (!proposal) return null;
+    return Object.freeze({ route: proposal.route, revision: proposal.revision, expiresAtMs: proposal.expiresAtMs });
+  }, () => { if (input.requireCurrent() !== true) throw invalid(); });
 }
 
 module.exports = { createFriendsRelayProposalReceiver, currentFriendsRouteProposalEpisode,
-  readRelayRouteProposalReceipt, readCurrentFriendsRelayProposal };
+  readRelayRouteProposalReceipt, readCurrentFriendsRelayProposal, readCurrentFriendsRelayProposalFromTransaction };

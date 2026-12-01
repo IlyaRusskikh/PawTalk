@@ -6,6 +6,13 @@ import { acceptedFriendsEpisode } from '../electron/friends-accepted-episode.cjs
 import { DMTransactionalState } from '../electron/dm-transactional-state.cjs';
 import { FriendsPairStore } from '../electron/friends-pair-store.cjs';
 import { FriendsRelayAdmissions } from '../electron/friends-relay-admissions.cjs';
+import { FriendsRelaySelections } from '../electron/friends-relay-selections.cjs';
+import { createFriendsRelayCandidates } from '../electron/friends-relay-candidates.cjs';
+import { friendsRelayCapabilityFeatures } from '../electron/friends-relay-capabilities.cjs';
+import { captureFriendsRelayPolicy, changeFriendsRelayDenylist, setFriendsRelayAutoAddFromTransaction }
+  from '../electron/friends-relay-policy.cjs';
+import { acceptedConsentBinding, noteFriendsDirectRouteFromTransaction, trackFriendsConsentFromTransaction }
+  from '../electron/friends-consent-revocations.cjs';
 import { createNativeFriendsRouteProposal } from '../electron/friends-native-route-proposal.cjs';
 import { nativeInteractiveScope } from '../electron/friends-native-interactive-scope.cjs';
 import { friendsProfileIdForRoot } from '../electron/friends-root-public.cjs';
@@ -93,6 +100,139 @@ async function fixture(t) {
     },
   };
 }
+
+async function candidateFixture(t) {
+  const f = await fixture(t);
+  const { senderProfileId: peerId, senderDeviceId: peerDeviceId, recipientProfileId: profileId,
+    recipientDeviceId: deviceId } = f.address;
+  const selection = { localDeviceId: deviceId, peerProfileId: peerId };
+  const requireCurrent = () => true;
+  const signal = new AbortController().signal;
+  const input = () => ({ storage: f.storage(), profileId, deviceId, peerId, peerDeviceId, requireCurrent, signal });
+  const choices = () => new FriendsRelaySelections({ storage: f.storage(), localProfileId: profileId, clock: f.clock });
+  const expiry = now + 8000;
+  const job = { peerProfileId: peerId, localDeviceId: deviceId, peerDeviceId, requestId: id(9), requestDigest: id(10),
+    acceptanceDigest: id(76), returnBinding: id(77), pairRevision: 1, friendSinceMs: now - 50, expiresAtMs: expiry,
+    direction: 'incoming', route: carrierRoute, selectionRevision: 1 };
+  const context = { localProfileId: profileId, ...job };
+  const pin = Buffer.concat([Buffer.of(5), Buffer.alloc(32, 7)]).toString('base64url');
+  const authority = { grantId: 'carrier-grant', grantRevision: 1, localRosterHead: id(78), peerRosterHead: id(79) };
+  const lease = { context, pin, peerDevice: { deviceId: peerDeviceId, peerProfileId: peerId, rosterHead: authority.peerRosterHead },
+    routeBinding: { digest: id(80), sendRevision: 2, receiveRevision: 3 }, expiresAtMs: expiry,
+    requireCurrent, verifyPair: () => true, withCurrent: work => work() };
+  assert.equal((await choices().select({ ...selection, route: carrierRoute, expectedRevision: 0, requireCurrent })).status, 'selected');
+  const admit = (route, grantId, expectedRevision = 0) => {
+    const { tlsFingerprint: fingerprint, ...scope } = route;
+    return new FriendsRelayAdmissions({ storage: f.storage(), profileId, clock: f.clock }).save({ expectedRevision, requireCurrent,
+      result: { ...scope, fingerprint, profileId, deviceId, grantId, expiresAtMs: expiry } });
+  };
+  assert.equal((await admit(carrierRoute, authority.grantId)).status, 'saved');
+  const binding = acceptedConsentBinding(profileId, job);
+  assert.equal(await f.transaction(tx => trackFriendsConsentFromTransaction(tx, { localProfileId: profileId, job,
+    digest: lease.routeBinding.digest, routeExpiresAtMs: expiry, nowMs: now, direct: { context, binding, pin, authority } })), true);
+  assert.equal(await f.transaction(tx => noteFriendsDirectRouteFromTransaction(tx, { localProfileId: profileId,
+    ...lease.routeBinding, binding, observedAtMs: now, expiresAtMs: expiry })), true);
+  const signedCarrier = nativeInteractiveScope(lease, false).recipientAuthorization;
+  const stage = extra => {
+    const proof = f.signed({ carrier: signedCarrier, ...extra });
+    return f.stage(proof, proof.address, { carrier: signedCarrier });
+  };
+  assert.equal((await stage()).duplicate, false);
+  const acquireCarrier = t.mock.fn(async args => {
+    assert.equal(args.localOnly, true);
+    assert.deepEqual(args.route, carrierRoute);
+    return lease;
+  });
+  const build = probe => createFriendsRelayCandidates({ acquireCarrier, probe, clock: f.clock });
+  return { ...f, input, build, stage, admit, lease, selection: () => choices().read(selection),
+    toggle: enabled => f.transaction(tx => setFriendsRelayAutoAddFromTransaction(tx, profileId, enabled)),
+    deny: denied => changeFriendsRelayDenylist({ storage: f.storage(), profileId, relayId: candidate.relayId, denied, requireCurrent }),
+    profileId };
+}
+
+test('a candidate requires local admission and explicit checked compatibility without changing the saved route', async t => {
+  const f = await candidateFixture(t);
+  const start = t.mock.fn();
+  const probe = t.mock.fn(async offer => {
+    assert.deepEqual(Object.keys(offer).sort(), ['requireCurrent', 'route', 'signal', 'withSend']);
+    assert.deepEqual(offer.route, candidate);
+    assert.equal(offer.requireCurrent(), true);
+    await offer.withSend(start);
+    await offer.withSend(() => assert.fail('second handoff'));
+    return { route: candidate, version: 1, features: friendsRelayCapabilityFeatures };
+  });
+  const service = f.build(probe);
+  const expected = { route: candidate, revision: 1, expiresAtMs: now + 6000 };
+  assert.deepEqual(await service.check(f.input()), { ...expected, status: 'pending-admission' });
+  assert.equal(probe.mock.callCount(), 0);
+  assert.equal((await f.admit(candidate, 'candidate-grant')).status, 'saved');
+  assert.deepEqual(await service.read(f.input()), { ...expected, status: 'pending-compatibility' });
+  assert.equal(probe.mock.callCount(), 0);
+  assert.deepEqual(await service.check(f.input()), { ...expected, status: 'ready-to-confirm' });
+  assert.equal(start.mock.callCount(), 1);
+  await f.reopen();
+  assert.deepEqual(await service.read(f.input()), { ...expected, status: 'pending-compatibility' });
+  assert.deepEqual(await f.selection(), { route: carrierRoute, revision: 1, localProfileId: f.profileId,
+    localDeviceId: f.address.recipientDeviceId, peerProfileId: f.address.senderProfileId });
+  f.limit(now + 6000);
+  assert.equal(await service.read(f.input()), null);
+  await f.reopen();
+  f.limit(now + 1);
+  assert.equal(await service.read(f.input()), null);
+  assert.equal(probe.mock.callCount(), 1);
+});
+
+test('candidate handoff is denied by changed proof, device authority, and opt-out followed by opt-in', async t => {
+  const f = await candidateFixture(t);
+  assert.equal((await f.admit(candidate, 'candidate-grant')).status, 'saved');
+  const start = t.mock.fn();
+  const normalA = captureFriendsRelayPolicy(f.profileId);
+  const legacy = f.build(async () => ({ route: candidate, version: 1, features: friendsRelayCapabilityFeatures }));
+  assert.equal((await legacy.check(f.input())).status, 'pending-compatibility');
+  const wrongGeneration = f.build(async ({ withSend }) => {
+    await withSend(start);
+    return { route: { ...candidate, generationId: id(99) }, version: 1, features: friendsRelayCapabilityFeatures };
+  });
+  assert.equal((await wrongGeneration.check(f.input())).status, 'pending-compatibility');
+  start.mock.resetCalls();
+  const cancelled = f.build(async ({ signal, requireCurrent, withSend }) => {
+    assert.equal(await f.toggle(false), 'updated');
+    assert.equal(await f.toggle(true), 'updated');
+    assert.equal(signal.aborted, true);
+    assert.equal(requireCurrent(), false);
+    assert.equal(normalA.current(), true);
+    await withSend(start);
+    return { route: candidate, version: 1, features: friendsRelayCapabilityFeatures };
+  });
+  assert.equal(await cancelled.check(f.input()), null);
+  assert.equal(start.mock.callCount(), 0);
+  assert.equal((await cancelled.read(f.input())).status, 'pending-compatibility');
+  const newer = f.build(async ({ withSend }) => {
+    assert.equal((await f.stage({ revision: 2, address: { ...f.address, envelopeId: id(92) } })).duplicate, false);
+    await withSend(start);
+    return { route: candidate, version: 1, features: friendsRelayCapabilityFeatures };
+  });
+  assert.equal(await newer.check(f.input()), null);
+  assert.equal(start.mock.callCount(), 0);
+  assert.equal((await newer.read(f.input())).revision, 2);
+  const replaced = f.build(async ({ withSend }) => {
+    assert.equal((await f.admit(candidate, 'replacement-grant', 1)).status, 'saved');
+    assert.equal((await f.admit(candidate, 'candidate-grant', 2)).status, 'saved');
+    await withSend(start);
+    return { route: candidate, version: 1, features: friendsRelayCapabilityFeatures };
+  });
+  assert.equal(await replaced.check(f.input()), null);
+  assert.equal(start.mock.callCount(), 0);
+  const probe = t.mock.fn();
+  const local = f.build(probe);
+  f.lease.routeBinding.receiveRevision++;
+  assert.equal(await local.check(f.input()), null);
+  f.lease.routeBinding.receiveRevision--;
+  assert.equal(await f.deny(true), 'updated');
+  assert.equal(await local.check(f.input()), null);
+  assert.equal(probe.mock.callCount(), 0);
+  assert.deepEqual((await f.selection()).route, carrierRoute);
+});
 
 test('a purpose-bound signed proposal rejects unsafe routes, altered proof, and noncanonical packets', async t => {
   const f = await fixture(t);

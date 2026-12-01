@@ -11,7 +11,7 @@ function epoch(profileId) {
   if (!identifier(profileId)) throw invalid();
   let state = pending.get(profileId);
   if (!state) {
-    state = { controller: new AbortController(), writes: 0 };
+    state = { controller: new AbortController(), candidateController: new AbortController(), writes: 0 };
     pending.set(profileId, state);
   }
   return state;
@@ -20,6 +20,12 @@ function epoch(profileId) {
 function captureFriendsRelayPolicy(profileId) {
   const state = epoch(profileId);
   const { signal } = state.controller;
+  return Object.freeze({ signal, current: () => !signal.aborted && state.writes === 0 });
+}
+
+function captureFriendsRelayCandidatePolicy(profileId) {
+  const state = epoch(profileId);
+  const signal = AbortSignal.any([state.controller.signal, state.candidateController.signal]);
   return Object.freeze({ signal, current: () => !signal.aborted && state.writes === 0 });
 }
 
@@ -64,6 +70,10 @@ async function setFriendsRelayAutoAddFromTransaction(tx, profileId, enabled) {
   const current = await readFriendsRelayAutoAddFromTransaction(tx, profileId);
   if (current === null) return 'unavailable';
   if (current === enabled) return 'unchanged';
+  const state = epoch(profileId);
+  const previous = state.candidateController;
+  state.candidateController = new AbortController();
+  previous.abort();
   const raw = Buffer.from([1, Number(enabled)]);
   try { await tx.putState(autoAddNamespace, profileId, raw); }
   finally { raw.fill(0); }
@@ -108,5 +118,5 @@ async function changeFriendsRelayDenylist({ storage, profileId, relayId, denied,
   }
 }
 
-module.exports = { captureFriendsRelayPolicy, readFriendsRelayPolicyFromTransaction, friendsRelayDeniedFromTransaction,
+module.exports = { captureFriendsRelayPolicy, captureFriendsRelayCandidatePolicy, readFriendsRelayPolicyFromTransaction, friendsRelayDeniedFromTransaction,
   readFriendsRelayAutoAddFromTransaction, setFriendsRelayAutoAddFromTransaction, changeFriendsRelayDenylist };

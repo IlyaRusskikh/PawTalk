@@ -1,0 +1,164 @@
+'use strict';
+
+const { createHash } = require('node:crypto');
+const { signatureFrame } = require('../../../../shared/framing.mjs');
+const { nativeInteractiveScope } = require('./friends-native-interactive-scope.cjs');
+const { readFriendsRelaySelectionFromTransaction } = require('./friends-relay-selections.cjs');
+const { readCurrentFriendsRelayAdmissionRecordFromTransaction } = require('./friends-relay-admissions.cjs');
+const { readFriendsDirectRouteFromTransaction } = require('./friends-consent-revocations.cjs');
+const { captureFriendsRelayCandidatePolicy, readFriendsRelayPolicyFromTransaction,
+  readFriendsRelayAutoAddFromTransaction } = require('./friends-relay-policy.cjs');
+const { readCurrentFriendsRelayProposalFromTransaction } = require('./friends-relay-route-proposals.cjs');
+const { sameProposalRoute } = require('./dm-relay-route-proposal.cjs');
+const { friendsRelayCapabilityFeatures } = require('./friends-relay-capabilities.cjs');
+
+const validId = value => typeof value === 'string' && value.length === 64 && !/[^0-9a-f]/.test(value);
+const validTime = value => Number.isSafeInteger(value) && value > 0;
+const unavailable = () => new Error('Current Friends Relay candidate authority unavailable');
+const routeFields = route => [route.origin, route.relayId, route.generationId, route.tlsFingerprint];
+
+function matchesDevicePair(scope, profileId, deviceId, peerId, peerDeviceId) {
+  return scope?.localProfileId === profileId && scope.localDeviceId === deviceId &&
+    scope.peerProfileId === peerId && scope.peerDeviceId === peerDeviceId;
+}
+
+function compatibleResult(result, route) {
+  return result?.version === 1 && sameProposalRoute(result.route, route) &&
+    Array.isArray(result.features) && result.features.length === friendsRelayCapabilityFeatures.length &&
+    friendsRelayCapabilityFeatures.every((feature, index) => result.features[index] === feature);
+}
+
+function publicCandidate(status, snapshot) {
+  return Object.freeze({ status, route: snapshot.proposal.route, revision: snapshot.proposal.revision, expiresAtMs: snapshot.expiresAtMs });
+}
+
+// An explicit check can prepare a candidate for later confirmation. The
+// caller supplies the existing local-only carrier lease and the pre-auth
+// compatibility probe. Neither path authorizes a session on the candidate,
+// writes a selection, or creates a new consent.
+function createFriendsRelayCandidates({ acquireCarrier, probe, clock = Date.now }) {
+  if (typeof acquireCarrier !== 'function' || typeof clock !== 'function' ||
+      (probe !== undefined && typeof probe !== 'function')) throw new TypeError('Trusted Relay candidate inputs required');
+  const running = new Set();
+
+  async function operation(input, checkCompatibility) {
+    const { storage, profileId, deviceId, peerId, peerDeviceId, requireCurrent, signal } = input;
+    if (![profileId, deviceId, peerId, peerDeviceId].every(validId) || profileId === peerId ||
+        typeof requireCurrent !== 'function' || !(signal instanceof AbortSignal) || typeof storage?.transaction !== 'function') return null;
+    const policy = captureFriendsRelayCandidatePolicy(profileId);
+    const lifetime = AbortSignal.any([signal, policy.signal]);
+    const current = () => !lifetime.aborted && policy.current() && requireCurrent() === true;
+    if (!current()) return null;
+    let observedAt = 0;
+    function readTime() {
+      const time = clock();
+      if (!validTime(time) || time < observedAt) return null;
+      observedAt = time;
+      return time;
+    }
+    const address = { localProfileId: profileId, localDeviceId: deviceId, peerProfileId: peerId };
+    const scope = [profileId, deviceId, peerId, peerDeviceId].join('.');
+    if (checkCompatibility && running.has(scope)) return null;
+    if (checkCompatibility) running.add(scope);
+    try {
+      const first = await storage.transaction(async tx => {
+        const proposal = await readCurrentFriendsRelayProposalFromTransaction(tx, { ...input, requireCurrent: current, clock: readTime });
+        if (!proposal || !current() || await readFriendsRelayAutoAddFromTransaction(tx, profileId) !== true) return null;
+        const selection = await readFriendsRelaySelectionFromTransaction(tx, address);
+        const { deniedRelayIds } = await readFriendsRelayPolicyFromTransaction(tx, profileId);
+        if (!selection.route || sameProposalRoute(selection.route, proposal.route) ||
+            deniedRelayIds.includes(proposal.route.relayId) || deniedRelayIds.includes(selection.route.relayId) || !current()) return null;
+        return { proposal, selection };
+      }, () => { if (!current()) throw unavailable(); });
+      if (!first || !current()) return null;
+      const { selection } = first;
+      const lease = await acquireCarrier({ profileId, peerId, peerDeviceId, route: selection.route,
+        signal: lifetime, requireCurrent: current, localOnly: true });
+      const inbound = nativeInteractiveScope(lease, false);
+      if (!inbound || !matchesDevicePair(inbound.permission, profileId, deviceId, peerId, peerDeviceId) ||
+          !sameProposalRoute(inbound.permission.route, selection.route) || typeof lease.requireCurrent !== 'function' ||
+          typeof lease.verifyPair !== 'function' || typeof lease.withCurrent !== 'function' || !validTime(lease.expiresAtMs)) return null;
+      const live = () => {
+        const now = readTime();
+        return now !== null && now < lease.expiresAtMs && current() && lease.requireCurrent() === true;
+      };
+      if (!live() || inbound.recipientAuthorization !== first.proposal.carrier) return null;
+
+      async function snapshot(tx) {
+        if (!live() || await lease.verifyPair(tx) !== true || await readFriendsRelayAutoAddFromTransaction(tx, profileId) !== true) return null;
+        const activeSelection = await readFriendsRelaySelectionFromTransaction(tx, address);
+        const { deniedRelayIds } = await readFriendsRelayPolicyFromTransaction(tx, profileId);
+        if (activeSelection.revision !== selection.revision || !sameProposalRoute(activeSelection.route, selection.route) ||
+            deniedRelayIds.includes(selection.route.relayId) || !live()) return null;
+        const proposal = await readCurrentFriendsRelayProposalFromTransaction(tx, { ...input, requireCurrent: live, clock: readTime });
+        if (!proposal || proposal.signature !== first.proposal.signature || proposal.carrier !== inbound.recipientAuthorization ||
+            deniedRelayIds.includes(proposal.route.relayId) || !live()) return null;
+        const now = readTime();
+        if (now === null) return null;
+        const carrier = await readFriendsDirectRouteFromTransaction(tx, { localProfileId: profileId,
+          digest: inbound.permission.consentDigest, nowMs: now });
+        const { direct, active } = carrier ?? {};
+        if (!direct || !active || !matchesDevicePair(direct.context, profileId, deviceId, peerId, peerDeviceId) ||
+            direct.context.selectionRevision !== selection.revision || !sameProposalRoute(direct.context.route, selection.route) ||
+            active.sendRevision !== lease.routeBinding.sendRevision || active.receiveRevision !== lease.routeBinding.receiveRevision ||
+            direct.pin !== lease.pin || direct.authority.peerRosterHead !== lease.peerDevice?.rosterHead ||
+            lease.peerDevice?.deviceId !== peerDeviceId || lease.peerDevice.peerProfileId !== peerId || !live()) return null;
+        const carrierAdmission = await readCurrentFriendsRelayAdmissionRecordFromTransaction(tx, {
+          profileId, deviceId, route: selection.route, nowMs: now,
+        });
+        if (carrierAdmission?.result.grantId !== direct.authority.grantId || carrierAdmission.revision !== direct.authority.grantRevision) return null;
+        const candidateAdmission = await readCurrentFriendsRelayAdmissionRecordFromTransaction(tx, {
+          profileId, deviceId, route: proposal.route, nowMs: now,
+        });
+        const expiresAtMs = Math.min(proposal.expiresAtMs, lease.expiresAtMs, active.expiresAtMs, carrierAdmission.result.expiresAtMs,
+          candidateAdmission?.result.expiresAtMs ?? Infinity);
+        if (!live() || observedAt >= expiresAtMs) return null;
+        const authorization = candidateAdmission && createHash('sha256').update(signatureFrame(
+          'pawtalk-friends-relay-candidate-authority-v1', proposal.signature, String(selection.revision), ...routeFields(selection.route),
+          inbound.permission.consentDigest, direct.binding, direct.pin, direct.authority.grantId, String(direct.authority.grantRevision),
+          direct.authority.localRosterHead, direct.authority.peerRosterHead, String(active.sendRevision), String(active.receiveRevision),
+          ...routeFields(proposal.route), candidateAdmission.result.grantId, String(candidateAdmission.revision),
+          String(candidateAdmission.result.expiresAtMs),
+        )).digest('hex');
+        return { proposal, expiresAtMs, authorization };
+      }
+
+      const withSnapshot = work => lease.withCurrent(() => storage.transaction(async tx => {
+        const state = await snapshot(tx);
+        return state && live() ? work(state) : null;
+      }, () => { if (!live()) throw unavailable(); }));
+      const initial = await withSnapshot(state => state);
+      if (!initial || !live()) return null;
+      if (!initial.authorization) return publicCandidate('pending-admission', initial);
+      if (!checkCompatibility || !probe) return publicCandidate('pending-compatibility', initial);
+
+      let handoff = false;
+      let checking = true;
+      const probeCurrent = () => live() && observedAt < initial.expiresAtMs;
+      let result;
+      try {
+        result = await probe({ route: initial.proposal.route, signal: lifetime, requireCurrent: probeCurrent,
+          withSend: start => withSnapshot(state => {
+            if (!checking || handoff || typeof start !== 'function' || !probeCurrent() ||
+                state.authorization !== initial.authorization || state.expiresAtMs !== initial.expiresAtMs) return;
+            handoff = true;
+            start();
+          }) });
+      } finally { checking = false; }
+      if (!probeCurrent()) return null;
+      const finished = await withSnapshot(state => (
+        state.authorization === initial.authorization && state.expiresAtMs === initial.expiresAtMs ? state : null
+      ));
+      if (!finished || !probeCurrent()) return null;
+      return publicCandidate(handoff && compatibleResult(result, initial.proposal.route) ? 'ready-to-confirm' : 'pending-compatibility', finished);
+    } catch {
+      return null;
+    } finally {
+      if (checkCompatibility) running.delete(scope);
+    }
+  }
+
+  return Object.freeze({ read: input => operation(input, false), check: input => operation(input, true) });
+}
+
+module.exports = { createFriendsRelayCandidates };
