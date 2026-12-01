@@ -1,0 +1,230 @@
+//go:build linux || windows
+
+package main
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	"pawtalk/server/internal/relaypolicy"
+)
+
+func installTestRelayInactivity(t *testing.T, gate *relayAuthorityGate, policy relayGrantInactivityPolicy) {
+	t.Helper()
+	if err := gate.ensureGrantActivitySchema(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	gate.grantActivity = &relayGrantActivityBuffer{limit: gate.authority.maxRows,
+		pending: make(map[relayGrantActivityKey]relaypolicy.GrantActivity)}
+	if err := gate.openGrantInactivity(t.Context(), &policy); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestQualifiedRelayInactivityRetiresExactLineageAfterDrainWithoutFalseAck(t *testing.T) {
+	fixture := newProtectedRelayEnrollmentTestFixture(t)
+	ctx, gate := t.Context(), fixture.gate
+	fixture.advance = 0
+	start := fixture.clock
+	day := 24 * time.Hour
+	inactivity := relayGrantInactivityPolicy{idle: 2 * day, drain: time.Hour}
+	installTestRelayInactivity(t, gate, inactivity)
+	root, child := strings.Repeat("a", 64), strings.Repeat("b", 64)
+	expire := start.Add(8 * day)
+	admission := testRelayAdmissionPolicy(relaypolicy.Capacity{TotalProfiles: 4, ReservedMembers: 2})
+	admission.Grants.MaxLifetime = 10 * day
+	admission.Grants.ActivePerProfile = 2
+	if _, err := gate.change(ctx, strings.Repeat("1", 64), func(ctx context.Context, tx *sql.Tx) error {
+		for _, grant := range []relaypolicy.GrantRequest{
+			{ID: "a-inactive", ProfileID: root, Source: relaypolicy.OperatorGrant, ExpiresAt: expire, DelegationDepth: 1},
+			{ID: "b-dependent", ProfileID: child, Source: relaypolicy.DelegatedGrant, ExpiresAt: expire,
+				ParentID: "a-inactive", IssuerProfileID: root},
+			{ID: "b-independent", ProfileID: child, Source: relaypolicy.OperatorGrant, ExpiresAt: expire},
+		} {
+			if err := relaypolicy.IssueGrant(ctx, tx, start, admission, grant); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	fixture.clock = start.Add(2 * day)
+	gate.runtime.mu.Lock()
+	gate.runtime.pending["dependent"] = relaySessionChallenge{Claim: relaySessionClaim{ProfileID: child}, admissionGrantID: "b-dependent"}
+	gate.runtime.active[[32]byte{1}] = relaySessionEntry{Claim: relaySessionClaim{ProfileID: root}, GrantID: "a-inactive"}
+	gate.runtime.active[[32]byte{2}] = relaySessionEntry{Claim: relaySessionClaim{ProfileID: child}, GrantID: "b-dependent"}
+	gate.runtime.active[[32]byte{3}] = relaySessionEntry{Claim: relaySessionClaim{ProfileID: child}, GrantID: "b-independent"}
+	gate.runtime.mu.Unlock()
+	// This is an accepted inbound packet from an active participant. Merely
+	// accepting that packet proves nothing about the recipient's activity.
+	packet := relaypolicy.DeviceEnvelope{DeviceEnvelopeAddress: relaypolicy.DeviceEnvelopeAddress{
+		DeviceEnvelopeKey: relaypolicy.DeviceEnvelopeKey{SenderID: child, SenderDeviceID: "sender-device", EnvelopeID: "during-drain"},
+		RecipientID:       root, RecipientDeviceID: "recipient-device"},
+		SenderGrantID: "b-independent", RecipientGrantID: "a-inactive", ExpiresAt: fixture.clock.Add(2 * time.Hour), Ciphertext: []byte("fixture")}
+	if err := gate.withCurrent(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		_, err := relaypolicy.ReserveDeviceEnvelope(ctx, tx, fixture.scope, fixture.clock, relaypolicy.FriendRequestQueueLimits{
+			MaxEnvelopeBytes: 32, MaxReservedBytes: 64, MaxReservations: 4}, packet)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	broker := &relayDeviceMailboxTestBroker{}
+	sequence, err := relaypolicy.PublishDeviceEnvelope(ctx, gate.authority.db, broker, fixture.scope, gate.clock, packet)
+	if err != nil || sequence == 0 {
+		t.Fatalf("failed to publish accepted fixture packet: %d %v", sequence, err)
+	}
+	gate.recordGrantActivity(child, "b-independent", relaypolicy.GrantActivity{ReceivedMS: fixture.clock.UnixMilli()})
+	gate.recordGrantActivity(child, "b-dependent", relaypolicy.GrantActivity{ConnectedMS: fixture.clock.UnixMilli()})
+	before := fixture.transitions
+	if err := gate.retireInactiveGrants(ctx); err != nil || fixture.transitions != before {
+		t.Fatalf("inactivity changed prior to full drain interval: %v", err)
+	}
+	if err := gate.withCurrent(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		_, err := relaypolicy.ActiveGrantExpiry(ctx, tx, gate.clock().UnixMilli(), root, "a-inactive")
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	fixture.clock = start.Add(inactivity.retirementAge())
+	if err := gate.retireInactiveGrants(ctx); err != nil || fixture.transitions != before {
+		t.Fatalf("unflushed activity was ignored: %v", err)
+	}
+	if err := gate.flushGrantActivity(ctx); err != nil {
+		t.Fatal(err)
+	}
+	before = fixture.transitions
+	if err := gate.retireInactiveGrants(ctx); err != nil || fixture.transitions != before+2 {
+		t.Fatalf("expected one verified retirement transition: %v, %d → %d", err, before, fixture.transitions)
+	}
+	gate.runtime.mu.Lock()
+	_, rootLive := gate.runtime.active[[32]byte{1}]
+	_, childLive := gate.runtime.active[[32]byte{2}]
+	_, independentLive := gate.runtime.active[[32]byte{3}]
+	_, childPending := gate.runtime.pending["dependent"]
+	gate.runtime.mu.Unlock()
+	if rootLive || childLive || !independentLive || childPending {
+		t.Fatal("retirement did not invalidate only the exact revoked lineage")
+	}
+	if err := gate.withCurrent(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		if _, err := relaypolicy.ActiveGrantExpiry(ctx, tx, gate.clock().UnixMilli(), root, "a-inactive"); !errors.Is(err, relaypolicy.ErrGrantNotFound) {
+			t.Fatalf("inactive root remained live: %v", err)
+		}
+		if _, err := relaypolicy.ActiveGrantExpiry(ctx, tx, gate.clock().UnixMilli(), child, "b-dependent"); !errors.Is(err, relaypolicy.ErrGrantNotFound) {
+			t.Fatalf("dependent basis remained live: %v", err)
+		}
+		if _, err := relaypolicy.ActiveGrantExpiry(ctx, tx, gate.clock().UnixMilli(), child, "b-independent"); err != nil {
+			t.Fatalf("retirement evicted a live independent basis: %v", err)
+		}
+		acked, err := relaypolicy.DeviceEnvelopeAcknowledged(ctx, tx, fixture.scope, packet.DeviceEnvelopeKey)
+		if err != nil || acked || broker.deletes != 0 || broker.record == nil || broker.record.Sequence != sequence {
+			t.Fatalf("retirement acknowledged/deleted accepted packet: %v %v", acked, err)
+		}
+		var reason string
+		var at int64
+		if err := tx.QueryRowContext(ctx, `SELECT grant_id,retired_ms FROM main.relay_inactivity_revocations`).Scan(&reason, &at); err != nil ||
+			reason != "a-inactive" || at != gate.clock().UnixMilli() {
+			t.Fatalf("wrong inactivity audit row: %s %d %v", reason, at, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := gate.retireInactiveGrants(ctx); err != nil || fixture.transitions != before+2 {
+		t.Fatalf("completed retirement was not idempotent: %v", err)
+	}
+	reset := gate.authority
+	reset.scope.GenerationID = strings.Repeat("e", 64)
+	genesis, err := planRelayGenesis(ctx, reset.scope, strings.Repeat("f", 64))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reset.resetGeneration(ctx, fixture.scope, genesis); err != nil {
+		t.Fatal(err)
+	}
+	var retained int
+	if err := reset.db.QueryRowContext(ctx, `SELECT (SELECT COUNT(*) FROM main.relay_inactivity_coverage) +
+		(SELECT COUNT(*) FROM main.relay_inactivity_revocations)`).Scan(&retained); err != nil || retained != 0 {
+		t.Fatalf("reset kept previous-generation inactivity authority: %d %v", retained, err)
+	}
+}
+
+func TestQualifiedRelayInactivityCoverageAcrossCleanStopAndCrash(t *testing.T) {
+	fixture := newProtectedRelayEnrollmentTestFixture(t)
+	ctx, gate := t.Context(), fixture.gate
+	fixture.advance = 0
+	start := fixture.clock
+	day := 24 * time.Hour
+	policy := relayGrantInactivityPolicy{drain: time.Hour}
+	installTestRelayInactivity(t, gate, policy)
+	profile := strings.Repeat("a", 64)
+	admission := testRelayAdmissionPolicy(relaypolicy.Capacity{TotalProfiles: 4})
+	admission.Grants.MaxLifetime = 180 * day
+	if _, err := gate.change(ctx, strings.Repeat("2", 64), func(ctx context.Context, tx *sql.Tx) error {
+		return relaypolicy.IssueGrant(ctx, tx, start, admission, relaypolicy.GrantRequest{ID: "idle-root", ProfileID: profile,
+			Source: relaypolicy.OperatorGrant, ExpiresAt: start.Add(160 * day)})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	fixture.clock = start.Add(60 * day)
+	gate.recordGrantActivity(profile, "idle-root", relaypolicy.GrantActivity{ConnectedMS: start.UnixMilli()})
+	if err := gate.closeGrantInactivity(ctx); err != nil || !gate.runtime.closed {
+		t.Fatalf("clean shutdown did not seal pending observations and close the runtime: %v", err)
+	}
+	restart := func(runtimeID string) {
+		t.Helper()
+		binding := gate.runtime.hostBinding(gate.project)
+		binding.RuntimeID = strings.Repeat(runtimeID, 32)
+		runtime, err := newManagedRelaySessionRuntime(fixture.runtime.store, binding, gate.runtime.limits,
+			gate.clock, gate.runtime.authorize)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(runtime.stop)
+		gate.runtime = runtime
+		gate.grantInactivity = nil
+	}
+	fixture.clock = start.Add(61 * day)
+	restart("a")
+	installTestRelayInactivity(t, gate, policy)
+	if coverage := gate.grantInactivity.coverage; coverage.sinceMS != start.UnixMilli() || coverage.clean {
+		t.Fatalf("a verified normal restart lost coverage: %+v", coverage)
+	}
+	fixture.clock = start.Add(relaypolicy.DefaultGrantInactivity).Add(time.Hour - time.Millisecond)
+	before := fixture.transitions
+	if err := gate.retireInactiveGrants(ctx); err != nil || fixture.transitions != before {
+		t.Fatalf("default 90-day limit was not respected: %v", err)
+	}
+	// A loss of the in-memory tail means a reopen cannot infer silence from
+	// the otherwise valid old rows. The new runtime must restart coverage.
+	gate.recordGrantActivity(profile, "idle-root", relaypolicy.GrantActivity{ConnectedMS: fixture.clock.UnixMilli()})
+	gate.runtime.stop()
+	fixture.clock = start.Add(91 * day)
+	restart("b")
+	installTestRelayInactivity(t, gate, policy)
+	if coverage := gate.grantInactivity.coverage; coverage.sinceMS != fixture.clock.UnixMilli() || coverage.clean {
+		t.Fatalf("dirty restart accepted obsolete coverage: %+v", coverage)
+	}
+	before = fixture.transitions
+	if err := gate.retireInactiveGrants(ctx); err != nil || fixture.transitions != before {
+		t.Fatalf("uncertain crash-tail activity did not protect the old grant: %v", err)
+	}
+	if err := gate.closeGrantInactivity(ctx); err != nil {
+		t.Fatal(err)
+	}
+	restart("c")
+	if err := gate.openGrantInactivity(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	fixture.clock = fixture.clock.Add(day)
+	gate.runtime.stop()
+	restart("d")
+	installTestRelayInactivity(t, gate, policy)
+	if coverage := gate.grantInactivity.coverage; coverage.sinceMS != fixture.clock.UnixMilli() {
+		t.Fatalf("an untracked launch did not break coverage continuity: %+v", coverage)
+	}
+}

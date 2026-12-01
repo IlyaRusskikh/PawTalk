@@ -276,6 +276,12 @@ func TestRelayDeviceMailboxAuthenticatesExactAddress(t *testing.T) {
 	if _, err := mailbox.submit(ctx, senderBinding, senderToken, tooLong); !errors.Is(err, relaypolicy.ErrDeviceEnvelopeUnavailable) || broker.record != nil {
 		t.Fatalf("packet bypassed the trusted queue lifetime: %v", err)
 	}
+	broker.beforePut = func() error { return errors.New("fixture delays first broker publication") }
+	if _, err := mailbox.submit(ctx, senderBinding, senderToken, packet); !errors.Is(err, relaypolicy.ErrDeviceEnvelopeBrokerPending) ||
+		activity(senderRoster.profileID, "sender-grant").SentMS != 0 {
+		t.Fatalf("a pending reservation was counted as accepted sender activity: %v", err)
+	}
+	broker.beforePut = nil
 	for range 2 {
 		if sequence, err := mailbox.submit(ctx, senderBinding, senderToken, packet); err != nil || sequence != 41 {
 			t.Fatalf("canonical send or retry: sequence %d, error %v", sequence, err)

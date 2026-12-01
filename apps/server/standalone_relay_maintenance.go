@@ -22,6 +22,9 @@ func startStandaloneRelayMaintenance(ctx context.Context, mailbox relayDeviceMai
 	if mailbox.gate != nil && mailbox.gate.grantActivity != nil {
 		jobs = append(jobs, mailbox.gate.flushGrantActivity)
 	}
+	if mailbox.gate != nil && mailbox.gate.grantInactivity != nil {
+		jobs = append(jobs, mailbox.gate.retireInactiveGrants)
+	}
 	if mailbox.attachments != nil {
 		var cursor relaypolicy.AttachmentCleanupCursor
 		var through time.Time

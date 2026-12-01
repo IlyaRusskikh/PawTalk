@@ -206,7 +206,9 @@ func (mailbox relayDeviceMailbox) submit(ctx context.Context, binding [32]byte, 
 			}
 			acknowledgedSequence = record.Sequence
 		}
-		if fresh {
+		if record.Sequence == 0 {
+			// A recovered reservation can reach its first broker acceptance
+			// on an exact retry. A published duplicate is not fresh activity.
 			acceptedMS = now.UnixMilli()
 		}
 		return gate.authority.verifyHost(ctx, tx, gate.runtime, gate.project, observation)

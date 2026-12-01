@@ -143,6 +143,12 @@ var relayOptionalAuthorityProjection = []struct {
 	{relaypolicy.GrantActivityTable, relayAuthorityRows{"relay-grant-activity", `
 		SELECT json_array(grant_id,connected_ms,sent_ms,received_ms)
 		FROM main.relay_grant_activity WHERE relay_id=? AND generation_id=? ORDER BY grant_id`, true}},
+	{relayInactivityCoverageTable, relayAuthorityRows{"relay-inactivity-coverage", `
+		SELECT json_array(runtime_id,since_ms,at_ms,clean)
+		FROM main.relay_inactivity_coverage WHERE relay_id=? AND generation_id=?`, true}},
+	{relayInactiveRevocationTable, relayAuthorityRows{"relay-inactivity-revocations", `
+		SELECT json_array(grant_id,retired_ms)
+		FROM main.relay_inactivity_revocations WHERE relay_id=? AND generation_id=? ORDER BY grant_id`, true}},
 	{relayIntakeModeTable, relayAuthorityRows{"relay-intake-mode", `
 		SELECT json_array(mode,operation) FROM main.relay_intake_mode WHERE relay_id=? AND generation_id=?`, true}},
 	{relaypolicy.RelayOperatorTable, relayAuthorityRows{"relay-operator-scopes", `
@@ -249,6 +255,7 @@ func (authority relayAuthorityDatabase) authorityDigest(ctx context.Context, tx 
 	// The separate moderation ledger is bounded by the same configured ceiling.
 	banRemaining := authority.maxRows
 	invitationRemaining := authority.maxRows
+	inactivityRemaining := authority.maxRows
 	for _, projection := range relayOptionalAuthorityProjection {
 		if !present[projection.table] {
 			continue
@@ -260,7 +267,9 @@ func (authority relayAuthorityDatabase) authorityDigest(ctx context.Context, tx 
 			budget = &banRemaining
 		case relayInvitationTable:
 			budget = &invitationRemaining
-		case relayIntakeModeTable:
+		case relayInactiveRevocationTable:
+			budget = &inactivityRemaining
+		case relayIntakeModeTable, relayInactivityCoverageTable:
 			budget = &lifecycleRemaining
 		}
 		if err := project(projection.rows, true, budget); err != nil {

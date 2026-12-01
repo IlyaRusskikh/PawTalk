@@ -36,6 +36,7 @@ type standaloneRelayPolicy struct {
 	intakeControl       *relayIngressPausePolicy
 	resourcePressure    *relayPressurePolicy
 	trackGrantActivity  bool // selected only by a qualified embedded owner
+	grantInactivity     *relayGrantInactivityPolicy
 }
 
 type standaloneRelayDirectConsentPolicy struct {
@@ -175,6 +176,13 @@ func prepareStandaloneRelay(ctx context.Context, store *membershipStore, binding
 	} else if policy.broker == nil || policy.openEmbeddedPayload != nil || policy.trackGrantActivity {
 		return nil, nil, errRelayHostObservationDenied
 	}
+	if policy.grantInactivity != nil {
+		inactivity := *policy.grantInactivity
+		if !policy.trackGrantActivity || inactivity.retirementAge() == 0 || inactivity.drain > policy.maxTTL {
+			return nil, nil, errRelayHostObservationDenied
+		}
+		policy.grantInactivity = &inactivity
+	}
 	if policy.rosterPublication != nil && !policy.rosterPublication.valid(relayStartupMaxAuthorityRows) {
 		return nil, nil, errRelayHostObservationDenied
 	}
@@ -268,6 +276,9 @@ func prepareStandaloneRelay(ctx context.Context, store *membershipStore, binding
 		gate.grantActivity = &relayGrantActivityBuffer{limit: gate.authority.maxRows,
 			pending: make(map[relayGrantActivityKey]relaypolicy.GrantActivity)}
 	}
+	if err := gate.openGrantInactivity(ctx, policy.grantInactivity); err != nil {
+		return nil, nil, fmt.Errorf("open Relay inactivity coverage: %w", err)
+	}
 	if consent != nil && consent.sibling != nil {
 		if err := gate.withCurrent(ctx, requireStandaloneSiblingBootstrapSchema); err != nil {
 			return nil, nil, err
@@ -356,6 +367,11 @@ func prepareStandaloneRelay(ctx context.Context, store *membershipStore, binding
 		stopRuntimeStatus()
 		stopCheckpoint()
 		stopMaintenance()
+		if gate.grantInactivity != nil {
+			closing, finish := context.WithTimeout(context.WithoutCancel(ctx), relayMaintenanceTimeout)
+			_ = gate.closeGrantInactivity(closing)
+			finish()
+		}
 		stop()
 	}, nil
 }
