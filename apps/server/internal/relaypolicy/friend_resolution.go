@@ -102,6 +102,12 @@ func ReadFriendResolutionRecord(ctx context.Context, tx *sql.Tx, scope FriendCod
 // Its retained slot is bounded by its unique retained original request row.
 func ReserveFriendResolution(ctx context.Context, tx *sql.Tx, scope FriendCodeScope, now time.Time,
 	key FriendRequestInboxKey, limits FriendRequestQueueLimits, expiresAt time.Time, ciphertext []byte) (FriendResolutionRecord, bool, error) {
+	return ReserveFriendResolutionChecked(ctx, tx, scope, now, key, limits, expiresAt, ciphertext, nil)
+}
+
+func ReserveFriendResolutionChecked(ctx context.Context, tx *sql.Tx, scope FriendCodeScope, now time.Time,
+	key FriendRequestInboxKey, limits FriendRequestQueueLimits, expiresAt time.Time, ciphertext []byte,
+	checkNew CheckNewGrantWork) (FriendResolutionRecord, bool, error) {
 	size := int64(len(ciphertext))
 	if size <= 0 || limits.MaxEnvelopeBytes <= 0 || limits.MaxReservations <= 0 || limits.MaxReservedBytes <= 0 {
 		return FriendResolutionRecord{}, false, ErrFriendResolutionUnavailable
@@ -127,6 +133,11 @@ func ReserveFriendResolution(ctx context.Context, tx *sql.Tx, scope FriendCodeSc
 	}
 	if !errors.Is(err, ErrFriendResolutionUnavailable) {
 		return FriendResolutionRecord{}, false, err
+	}
+	if checkNew != nil {
+		if err := checkNew(route.ResponderGrantID, route.RequesterGrantID); err != nil {
+			return FriendResolutionRecord{}, false, err
+		}
 	}
 	queue, err := friendRequestActiveQueueCTE(ctx, tx)
 	if err != nil {

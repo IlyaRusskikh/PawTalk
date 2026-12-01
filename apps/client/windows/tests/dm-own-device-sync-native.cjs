@@ -187,6 +187,11 @@ async function httpsMailbox(input, context, connect) {
     await assert.rejects(sender.submit(invalid), { code: 'DM_RELAY_MAILBOX_INVALID' });
     await assert.rejects(sender.submit({ ...invalid, address: { ...invalid.address, recipientDeviceId: id() } },
       { withSend() { assert.fail('an unselected sibling must never reach the wire handoff'); } }), { code: 'DM_RELAY_MAILBOX_INVALID' });
+    const draining = { ...invalid, address: { ...invalid.address, envelopeId: '8'.repeat(64) } };
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await assert.rejects(sender.submit(draining, { withSend: start => start() }), { code: 'DM_RELAY_MAILBOX_BUSY' });
+      assert.equal(sender.requireCurrent(), true);
+    }
     return { forSender, forRecipient, transport, submits, counts: () => [reads, settled.size], acceptAck() {},
       resetAndLoseNextAnswers() {
         submits.length = 0;

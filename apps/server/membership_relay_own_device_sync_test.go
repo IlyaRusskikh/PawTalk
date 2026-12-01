@@ -160,6 +160,11 @@ func TestRelayOwnDeviceSyncHTTPSAdmissionReplayAndIsolation(t *testing.T) {
 	defer cancel()
 	fixture := newOwnDeviceRelayTestFixture(t, ctx, 20)
 	permission, gate := fixture.permission, fixture.base.gate
+	if err := gate.ensureGrantActivitySchema(ctx); err != nil {
+		t.Fatal(err)
+	}
+	gate.grantActivity = &relayGrantActivityBuffer{limit: gate.authority.maxRows,
+		pending: make(map[relayGrantActivityKey]relaypolicy.GrantActivity)}
 	gate.runtime.ownDeviceSync = true
 	fixture.mailbox.signalPreKeys = &relaySignalPreKeyPolicy{maxTotal: 8, maxPerDevice: 4}
 	handler := newRelayMailboxHTTPHandler(fixture.mailbox, 8)
@@ -272,6 +277,19 @@ func TestRelayOwnDeviceSyncHTTPSAdmissionReplayAndIsolation(t *testing.T) {
 	claim(direct, permission.RecipientDevice, attempt, permission.Revision, http.StatusForbidden)
 	claim(sender, other, attempt, permission.Revision, http.StatusForbidden)
 	claim(sender, permission.RecipientDevice, attempt, permission.Revision+1, http.StatusForbidden)
+	fence := gate.runtime.store.relayEffectFence()
+	fence.Lock()
+	start := fixture.base.now
+	gate.grantInactivity = &relayGrantInactivity{
+		policy:   relayGrantInactivityPolicy{idle: time.Millisecond, drain: time.Minute},
+		coverage: relayInactivityCoverage{sinceMS: start.UnixMilli(), atMS: start.UnixMilli()},
+	}
+	fixture.base.now = start.Add(time.Millisecond)
+	fence.Unlock()
+	claim(sender, permission.RecipientDevice, attempt, permission.Revision, http.StatusServiceUnavailable)
+	// A signed connection by this profile itself clears the exact shared
+	// grant's soft drain, even before the activity has been flushed.
+	open(fixture.writer, permission.ProfileID, relayOwnDeviceSend, "1")
 	for i := 0; i < 2; i++ {
 		result := claim(sender, permission.RecipientDevice, attempt, permission.Revision, http.StatusOK)
 		if result == nil || *result != proof {
@@ -303,10 +321,22 @@ func TestRelayOwnDeviceSyncHTTPSAdmissionReplayAndIsolation(t *testing.T) {
 		t.Fatal("lost reply would reserve a second Relay message")
 	}
 	submit("submitOwnDeviceSync", permission.ProfileID, permission.RecipientDevice, body+"!", 1, sender, http.StatusForbidden)
+	open(fixture.peer, fixture.peerProfile, relayDirectReceive, "")
 	otherSequence := submit("submit", fixture.peerProfile, publicKeyID(fixture.peer.Public().(ed25519.PublicKey)), "direct only", 1, direct, http.StatusOK)
 	if otherSequence == "" || otherSequence == ownSequence {
 		t.Fatal("ordinary and own-device records collided on the same wire envelope")
 	}
+	fence.Lock()
+	fixture.base.now = start.Add(2 * time.Millisecond)
+	fence.Unlock()
+	claim(sender, permission.RecipientDevice, attempt, permission.Revision, http.StatusOK)
+	if replay := submit("submitOwnDeviceSync", permission.ProfileID, permission.RecipientDevice, body, 1, sender, http.StatusOK); replay != ownSequence {
+		t.Fatal("soft drain did not keep the exact preexisting own-device reservation")
+	}
+	previousID := id
+	id = strings.Repeat("6", 64)
+	submit("submitOwnDeviceSync", permission.ProfileID, permission.RecipientDevice, body, 1, sender, http.StatusServiceUnavailable)
+	id = previousID
 	var list struct {
 		Items []relayPendingEnvelope `json:"items"`
 	}
@@ -394,6 +424,7 @@ func TestRelayOwnDeviceSyncNativeElectronHTTPS(t *testing.T) {
 	fixture.mailbox.signalPreKeys = &relaySignalPreKeyPolicy{maxTotal: 8, maxPerDevice: 4}
 	handler := newRelayMailboxHTTPHandler(fixture.mailbox, 8)
 	var submitLost, ackLost atomic.Bool
+	var drainResponses atomic.Int32
 	server, certificate := newRelayAttachmentHTTPTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		raw, err := io.ReadAll(io.LimitReader(r.Body, 8192))
 		if err != nil {
@@ -401,12 +432,22 @@ func TestRelayOwnDeviceSyncNativeElectronHTTPS(t *testing.T) {
 			return
 		}
 		var body struct {
-			Op string `json:"op"`
+			Op         string `json:"op"`
+			EnvelopeID string `json:"envelopeId"`
 		}
 		r.Body = io.NopCloser(bytes.NewReader(raw))
 		if json.Unmarshal(raw, &body) == nil {
 			switch body.Op {
 			case "submitOwnDeviceSync":
+				if body.EnvelopeID == strings.Repeat("8", 64) {
+					if !strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ptrel1.") {
+						http.Error(w, "fixture", http.StatusBadRequest)
+						return
+					}
+					drainResponses.Add(1)
+					_ = writeRelayMailboxHTTP(w, http.StatusServiceUnavailable, map[string]string{"error": "unavailable"})
+					return
+				}
 				w = &ownDeviceDropResponse{ResponseWriter: w, once: &submitLost}
 			case "acknowledgeOwnDeviceSync":
 				w = &ownDeviceDropResponse{ResponseWriter: w, once: &ackLost}
@@ -434,9 +475,9 @@ func TestRelayOwnDeviceSyncNativeElectronHTTPS(t *testing.T) {
 	command := exec.CommandContext(ctx, electron, script, "--relay-https")
 	command.Stdin = bytes.NewReader(input)
 	output, err := command.CombinedOutput()
-	if err != nil || !submitLost.Load() || !ackLost.Load() {
-		t.Fatalf("native protected own-device lane: %v, submit response lost=%v, ACK response lost=%v\n%s",
-			err, submitLost.Load(), ackLost.Load(), output)
+	if err != nil || !submitLost.Load() || !ackLost.Load() || drainResponses.Load() != 2 {
+		t.Fatalf("native protected own-device lane: %v, submit response lost=%v, ACK response lost=%v, drain responses=%d\n%s",
+			err, submitLost.Load(), ackLost.Load(), drainResponses.Load(), output)
 	}
 	t.Log(string(output))
 }

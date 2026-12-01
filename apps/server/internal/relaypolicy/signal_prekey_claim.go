@@ -49,6 +49,11 @@ func (claim SignalPreKeyClaim) validTarget(optionalRecipientDevice bool) bool {
 // claim remains allocated. The caller must commit before returning a new pair.
 func ClaimSignalPreKey(ctx context.Context, tx *sql.Tx, scope FriendCodeScope, now time.Time,
 	claim SignalPreKeyClaim) (ClaimedSignalPreKey, error) {
+	return ClaimSignalPreKeyChecked(ctx, tx, scope, now, claim, nil)
+}
+
+func ClaimSignalPreKeyChecked(ctx context.Context, tx *sql.Tx, scope FriendCodeScope, now time.Time,
+	claim SignalPreKeyClaim, checkNew CheckNewGrantWork) (ClaimedSignalPreKey, error) {
 	nowMS := now.UnixMilli()
 	if tx == nil || !scope.valid() || nowMS <= 0 || !claim.valid() {
 		return ClaimedSignalPreKey{}, ErrSignalPreKeyDenied
@@ -95,6 +100,11 @@ func ClaimSignalPreKey(ctx context.Context, tx *sql.Tx, scope FriendCodeScope, n
 		return result, nil
 	case !errors.Is(err, sql.ErrNoRows):
 		return ClaimedSignalPreKey{}, err
+	}
+	if checkNew != nil {
+		if err := checkNew(claim.RequesterGrantID, code.GrantID); err != nil {
+			return ClaimedSignalPreKey{}, err
+		}
 	}
 	publication, err = selectUnclaimedSignalPreKey(ctx, tx, scope, nowMS, SignalPreKeyPublication{
 		ProfileID: claim.RecipientID, DeviceID: claim.RecipientDeviceID, RosterHead: claim.RecipientRosterHead, GrantID: code.GrantID,

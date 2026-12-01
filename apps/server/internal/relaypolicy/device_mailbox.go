@@ -70,6 +70,11 @@ type DeviceMailboxRecord struct {
 // deadline. Roll back on error and commit before sending ciphertext to the broker.
 func ReserveDeviceEnvelope(ctx context.Context, tx *sql.Tx, scope FriendCodeScope, now time.Time,
 	limits FriendRequestQueueLimits, envelope DeviceEnvelope) (DeviceMailboxRecord, error) {
+	return ReserveDeviceEnvelopeChecked(ctx, tx, scope, now, limits, envelope, nil)
+}
+
+func ReserveDeviceEnvelopeChecked(ctx context.Context, tx *sql.Tx, scope FriendCodeScope, now time.Time,
+	limits FriendRequestQueueLimits, envelope DeviceEnvelope, checkNew CheckNewGrantWork) (DeviceMailboxRecord, error) {
 	size := int64(len(envelope.Ciphertext))
 	maxRetained := limits.MaxRetainedReservations
 	if maxRetained == 0 {
@@ -113,6 +118,11 @@ func ReserveDeviceEnvelope(ctx context.Context, tx *sql.Tx, scope FriendCodeScop
 	}
 	if slot != 0 {
 		return DeviceMailboxRecord{}, ErrDeviceEnvelopeConflict
+	}
+	if checkNew != nil {
+		if err := checkNew(record.SenderGrantID, record.RecipientGrantID); err != nil {
+			return DeviceMailboxRecord{}, err
+		}
 	}
 
 	// Keep expired or unpublished reservations charged until a reconciler can

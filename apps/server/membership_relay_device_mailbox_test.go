@@ -155,6 +155,9 @@ func TestRelayDeviceMailboxAuthenticatesExactAddress(t *testing.T) {
 		}}
 	gate.grantActivity = &relayGrantActivityBuffer{limit: authority.maxRows,
 		pending: make(map[relayGrantActivityKey]relaypolicy.GrantActivity)}
+	if err := gate.ensureGrantActivitySchema(ctx); err != nil {
+		t.Fatal(err)
+	}
 	activity := func(profile, grant string) relaypolicy.GrantActivity {
 		gate.grantActivity.mu.Lock()
 		defer gate.grantActivity.mu.Unlock()
@@ -377,6 +380,15 @@ func TestRelayDeviceMailboxAuthenticatesExactAddress(t *testing.T) {
 	}
 	elapsed = time.Millisecond
 	fixture.now = now.Add(elapsed)
+	gate.grantInactivity = &relayGrantInactivity{
+		policy:   relayGrantInactivityPolicy{idle: time.Millisecond, drain: time.Minute},
+		coverage: relayInactivityCoverage{sinceMS: now.UnixMilli(), atMS: now.UnixMilli()},
+	}
+	freshInDrain := packet
+	freshInDrain.EnvelopeID = strings.Repeat("6", 64)
+	if _, err := mailbox.submit(ctx, senderBinding, senderToken, freshInDrain); !errors.Is(err, errRelayIngressPaused) {
+		t.Fatalf("new inbound message did not respect exact drain: %v", err)
+	}
 	if err := mailbox.acknowledge(ctx, bindingFor(recipientServer), recipientToken, key, digest); err != nil {
 		t.Fatalf("duplicate acknowledgement did not converge: %v", err)
 	}
@@ -395,6 +407,7 @@ func TestRelayDeviceMailboxAuthenticatesExactAddress(t *testing.T) {
 	if err := fixture.store.db.QueryRowContext(ctx, "SELECT count(*) FROM relay_device_mailbox").Scan(&queued); err != nil || queued != 1 {
 		t.Fatalf("settlement released the queued reservation before broker deletion: %d, %v", queued, err)
 	}
+	gate.grantInactivity = nil
 	hostAvailable = false
 	var sweep relaypolicy.DeviceMailboxCleanupSweep
 	if _, err := mailbox.reconcile(ctx, &sweep, 1); !errors.Is(err, errRelayHostObservationDenied) ||

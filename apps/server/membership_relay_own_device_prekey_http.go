@@ -70,6 +70,7 @@ func (mailbox relayDeviceMailbox) claimOwnDeviceSyncPreKey(ctx context.Context, 
 
 	var proof *relaySignalPreKeyProof
 	var deadline time.Time
+	started := gate.clock()
 	_, err = gate.changeObserved(held, observation, operation, func(ctx context.Context, tx *sql.Tx) error {
 		if err := gate.authority.verifyHost(ctx, tx, gate.runtime, gate.project, observation); err != nil {
 			return err
@@ -91,13 +92,13 @@ func (mailbox relayDeviceMailbox) claimOwnDeviceSyncPreKey(ctx context.Context, 
 		if err != nil {
 			return err
 		}
-		claim, err := relaypolicy.ClaimOwnDeviceSignalPreKey(ctx, tx, scope, now, relaypolicy.ConsentSignalPreKeyClaim{
+		claim, err := relaypolicy.ClaimOwnDeviceSignalPreKeyChecked(ctx, tx, scope, now, relaypolicy.ConsentSignalPreKeyClaim{
 			ConsentDigest: ownDeviceSignalPreKeyClaimDigest(permission), AttemptID: request.attemptID,
 			RequesterID: permission.ProfileID, RequesterDeviceID: permission.SenderDevice,
 			RequesterGrantID: permission.GrantID, RequesterRosterHead: permission.RosterHead,
 			RecipientID: permission.ProfileID, RecipientDeviceID: permission.RecipientDevice,
 			RecipientGrantID: permission.GrantID, RecipientRosterHead: permission.RosterHead, ConsentExpiresAtMS: permission.ExpiresMS,
-		})
+		}, gate.checkNewGrantWork(ctx, tx, started))
 		if err != nil {
 			return err
 		}

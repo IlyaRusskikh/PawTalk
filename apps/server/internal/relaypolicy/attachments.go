@@ -82,6 +82,11 @@ func (limits AttachmentLimits) Valid() bool {
 // supplies the same request, even if its new candidate ID differs.
 func ReserveAttachment(ctx context.Context, tx *sql.Tx, scope FriendCodeScope, now time.Time,
 	limits AttachmentLimits, candidateID [32]byte, request AttachmentRequest) (AttachmentReservation, error) {
+	return ReserveAttachmentChecked(ctx, tx, scope, now, limits, candidateID, request, nil)
+}
+
+func ReserveAttachmentChecked(ctx context.Context, tx *sql.Tx, scope FriendCodeScope, now time.Time,
+	limits AttachmentLimits, candidateID [32]byte, request AttachmentRequest, checkNew CheckNewGrantWork) (AttachmentReservation, error) {
 	nowMS := now.UnixMilli()
 	if candidateID == ([32]byte{}) || !request.valid() || nowMS <= 0 || !limits.Valid() {
 		return AttachmentReservation{}, ErrAttachmentUnavailable
@@ -114,6 +119,11 @@ func ReserveAttachment(ctx context.Context, tx *sql.Tx, scope FriendCodeScope, n
 	}
 	if err := checkAttachmentGrants(ctx, tx, nowMS, request); err != nil {
 		return AttachmentReservation{}, err
+	}
+	if checkNew != nil {
+		if err := checkNew(request.SenderGrantID, request.RecipientGrantID); err != nil {
+			return AttachmentReservation{}, err
+		}
 	}
 	if request.CiphertextBytes > limits.MaxAttachmentBytes || request.CiphertextBytes > limits.MaxSenderReservedBytes {
 		return AttachmentReservation{}, ErrAttachmentFull

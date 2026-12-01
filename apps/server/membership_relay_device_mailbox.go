@@ -183,7 +183,18 @@ func (mailbox relayDeviceMailbox) submit(ctx context.Context, binding [32]byte, 
 				return err
 			}
 		}
-		record, err := relaypolicy.ReserveDeviceEnvelope(ctx, tx, gate.authority.scope, now, mailbox.limits, envelope)
+		checkNew := gate.checkNewGrantWork(ctx, tx, now)
+		if checkNew != nil {
+			checkBasis := checkNew
+			checkNew = func(sender, recipient string) error {
+				err := checkBasis(sender, recipient)
+				if errors.Is(err, errRelayIngressPaused) {
+					return mailbox.checkBoundedIngressResponse(ctx, tx, now, envelope, route.ExpiresAt, input.AttachmentIDs, gate.intakeControl)
+				}
+				return err
+			}
+		}
+		record, err := relaypolicy.ReserveDeviceEnvelopeChecked(ctx, tx, gate.authority.scope, now, mailbox.limits, envelope, checkNew)
 		if err != nil {
 			return err
 		}

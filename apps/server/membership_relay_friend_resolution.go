@@ -88,6 +88,7 @@ func (mailbox relayDeviceMailbox) submitFriendResolution(ctx context.Context, bi
 	}
 	var accepted relaypolicy.FriendResolutionRecord
 	var deadline time.Time
+	started := gate.clock()
 	_, err = gate.changeObserved(held, observation, operation, func(ctx context.Context, tx *sql.Tx) error {
 		if err := gate.authority.verifyHost(ctx, tx, gate.runtime, gate.project, observation); err != nil {
 			return err
@@ -97,8 +98,9 @@ func (mailbox relayDeviceMailbox) submitFriendResolution(ctx context.Context, bi
 			return err
 		}
 		var duplicate bool
-		accepted, duplicate, err = relaypolicy.ReserveFriendResolution(ctx, tx, gate.authority.scope, gate.clock(), key,
-			mailbox.friendRequests.limits, earlierRelayDeadline(expiresAt, admission.requestExpires), ciphertext)
+		accepted, duplicate, err = relaypolicy.ReserveFriendResolutionChecked(ctx, tx, gate.authority.scope, gate.clock(), key,
+			mailbox.friendRequests.limits, earlierRelayDeadline(expiresAt, admission.requestExpires), ciphertext,
+			gate.checkNewGrantWork(ctx, tx, started))
 		if err != nil {
 			return err
 		}

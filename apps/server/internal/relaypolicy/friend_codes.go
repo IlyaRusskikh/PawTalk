@@ -206,6 +206,11 @@ type FriendRequestAdmission struct {
 // Duplicate only identifies a previously reserved request and must not create
 // another reservation or enqueue another copy.
 func admitFriendRequest(ctx context.Context, tx *sql.Tx, scope FriendCodeScope, now time.Time, bearer string, use FriendCodeUse) (FriendRequestAdmission, error) {
+	return admitFriendRequestChecked(ctx, tx, scope, now, bearer, use, nil)
+}
+
+func admitFriendRequestChecked(ctx context.Context, tx *sql.Tx, scope FriendCodeScope, now time.Time, bearer string,
+	use FriendCodeUse, checkNew CheckNewGrantWork) (FriendRequestAdmission, error) {
 	nowMS := now.UnixMilli()
 	queueExpiry := use.QueueExpiresAt.UnixMilli()
 	if queueExpiry <= nowMS ||
@@ -238,6 +243,11 @@ func admitFriendRequest(ctx context.Context, tx *sql.Tx, scope FriendCodeScope, 
 			return FriendRequestAdmission{}, ErrFriendCodeUnavailable
 		}
 		return FriendRequestAdmission{ExpiresAt: time.UnixMilli(priorExpiry), Duplicate: true}, nil
+	}
+	if checkNew != nil {
+		if err := checkNew(use.RequesterGrantID, code.GrantID); err != nil {
+			return FriendRequestAdmission{}, err
+		}
 	}
 
 	expiry := min(queueExpiry, code.GrantExpiresMS, now.Add(MaxFriendRequestLifetime).UnixMilli())

@@ -130,8 +130,8 @@ func (mailbox relayDeviceMailbox) submitFriendRequest(ctx context.Context, bindi
 			envelope.SenderRoster = senderRoster
 			envelope.SenderRosterVerifiedAtMS = started.UnixMilli()
 		}
-		admitted, err = relaypolicy.ReserveFriendRequest(ctx, tx, gate.authority.scope, now,
-			input.FriendCode, policy.limits, envelope)
+		admitted, err = relaypolicy.ReserveFriendRequestChecked(ctx, tx, gate.authority.scope, now,
+			input.FriendCode, policy.limits, envelope, gate.checkNewGrantWork(ctx, tx, started))
 		if gate.pausedIngress != nil && (err != nil || !admitted.Duplicate) {
 			return errRelayIngressPaused
 		}

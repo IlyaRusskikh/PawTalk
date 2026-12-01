@@ -18,11 +18,16 @@ type relayGrantInactivityPolicy struct {
 	drain time.Duration
 }
 
-func (policy relayGrantInactivityPolicy) retirementAge() time.Duration {
+func (policy relayGrantInactivityPolicy) idleAge() time.Duration {
 	idle := policy.idle
 	if idle == 0 {
 		idle = relaypolicy.DefaultGrantInactivity
 	}
+	return idle
+}
+
+func (policy relayGrantInactivityPolicy) retirementAge() time.Duration {
+	idle := policy.idleAge()
 	if idle < time.Millisecond || policy.drain < time.Millisecond || idle+policy.drain < idle {
 		return 0
 	}
@@ -162,6 +167,56 @@ func (gate *relayAuthorityGate) completeGrantActivity(nowMS int64) bool {
 		buffer.incomplete = true
 	}
 	return len(buffer.pending) == 0 && !buffer.incomplete
+}
+
+// A covered idle basis can finish existing work during the drain tail.
+// Evaluate the fence in the same writer snapshot as fresh allocations. An
+// authenticated observation pending a Host flush is already sufficient to
+// keep that exact live basis open, but cannot reopen a retired grant.
+func (gate *relayAuthorityGate) checkNewGrantWork(ctx context.Context, tx *sql.Tx, now time.Time) relaypolicy.CheckNewGrantWork {
+	inactivity := gate.grantInactivity
+	if inactivity == nil {
+		return nil
+	}
+	cutoff := now.Add(-inactivity.policy.idleAge()).UnixMilli()
+	since := inactivity.coverage.sinceMS
+	if cutoff < since || now.UnixMilli() < inactivity.coverage.atMS {
+		return nil
+	}
+	return func(first, second string) error {
+		buffer := gate.grantActivity
+		buffer.mu.Lock()
+		if buffer.incomplete {
+			buffer.mu.Unlock()
+			return nil
+		}
+		buffer.mu.Unlock()
+		for index, grant := range [...]string{first, second} {
+			if index == 1 && grant == first {
+				break
+			}
+			lineage, err := relaypolicy.ReadGrantLineageActivity(ctx, tx, gate.authority.scope, now.UnixMilli(), grant)
+			if err != nil {
+				return err
+			}
+			buffer.mu.Lock()
+			draining := false
+			if !buffer.incomplete {
+				for _, basis := range lineage {
+					pending := buffer.pending[relayGrantActivityKey{basis.ProfileID, basis.GrantID}].LatestMS()
+					if max(since, basis.IssuedMS, basis.LatestMS, pending) <= cutoff {
+						draining = true
+						break
+					}
+				}
+			}
+			buffer.mu.Unlock()
+			if draining {
+				return errRelayIngressPaused
+			}
+		}
+		return nil
+	}
 }
 
 // No process can report a clean exit with observations still in RAM. The

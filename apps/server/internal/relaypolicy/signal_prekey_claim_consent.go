@@ -60,7 +60,12 @@ func signalPreKeyClaimTablePresent(ctx context.Context, tx *sql.Tx, table string
 func ClaimConsentSignalPreKey(ctx context.Context, tx *sql.Tx, scope FriendCodeScope, now time.Time,
 	claim ConsentSignalPreKeyClaim,
 ) (ClaimedSignalPreKey, error) {
-	return claimAuthorizedSignalPreKey(ctx, tx, scope, now, claim, false)
+	return ClaimConsentSignalPreKeyChecked(ctx, tx, scope, now, claim, nil)
+}
+
+func ClaimConsentSignalPreKeyChecked(ctx context.Context, tx *sql.Tx, scope FriendCodeScope, now time.Time,
+	claim ConsentSignalPreKeyClaim, checkNew CheckNewGrantWork) (ClaimedSignalPreKey, error) {
+	return claimAuthorizedSignalPreKey(ctx, tx, scope, now, claim, false, checkNew)
 }
 
 // ClaimOwnDeviceSignalPreKey uses the same allocation pool as other ordinary
@@ -69,11 +74,16 @@ func ClaimConsentSignalPreKey(ctx context.Context, tx *sql.Tx, scope FriendCodeS
 func ClaimOwnDeviceSignalPreKey(ctx context.Context, tx *sql.Tx, scope FriendCodeScope, now time.Time,
 	claim ConsentSignalPreKeyClaim,
 ) (ClaimedSignalPreKey, error) {
-	return claimAuthorizedSignalPreKey(ctx, tx, scope, now, claim, true)
+	return ClaimOwnDeviceSignalPreKeyChecked(ctx, tx, scope, now, claim, nil)
+}
+
+func ClaimOwnDeviceSignalPreKeyChecked(ctx context.Context, tx *sql.Tx, scope FriendCodeScope, now time.Time,
+	claim ConsentSignalPreKeyClaim, checkNew CheckNewGrantWork) (ClaimedSignalPreKey, error) {
+	return claimAuthorizedSignalPreKey(ctx, tx, scope, now, claim, true, checkNew)
 }
 
 func claimAuthorizedSignalPreKey(ctx context.Context, tx *sql.Tx, scope FriendCodeScope, now time.Time,
-	claim ConsentSignalPreKeyClaim, ownDevice bool,
+	claim ConsentSignalPreKeyClaim, ownDevice bool, checkNew CheckNewGrantWork,
 ) (ClaimedSignalPreKey, error) {
 	var result ClaimedSignalPreKey
 	nowMS := now.UnixMilli()
@@ -144,6 +154,11 @@ func claimAuthorizedSignalPreKey(ctx context.Context, tx *sql.Tx, scope FriendCo
 	}
 	if competing {
 		return ClaimedSignalPreKey{}, ErrSignalPreKeyDenied
+	}
+	if checkNew != nil {
+		if err := checkNew(claim.RequesterGrantID, claim.RecipientGrantID); err != nil {
+			return ClaimedSignalPreKey{}, err
+		}
 	}
 	publication, err = selectUnclaimedSignalPreKey(ctx, tx, scope, nowMS, SignalPreKeyPublication{
 		ProfileID: claim.RecipientID, DeviceID: claim.RecipientDeviceID, RosterHead: claim.RecipientRosterHead, GrantID: claim.RecipientGrantID,

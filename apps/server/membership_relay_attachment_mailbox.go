@@ -129,10 +129,11 @@ func (mailbox *relayAttachmentMailbox) reserve(ctx context.Context, binding [32]
 		if mailbox.gate.pausedIngress != nil {
 			return errRelayIngressPaused
 		}
-		record, err = relaypolicy.ReserveAttachment(ctx, tx, mailbox.gate.authority.scope, now, mailbox.limits, candidate,
+		record, err = relaypolicy.ReserveAttachmentChecked(ctx, tx, mailbox.gate.authority.scope, now, mailbox.limits, candidate,
 			relaypolicy.AttachmentRequest{RequestID: input.RequestID, Address: address,
 				SenderGrantID: route.SenderGrantID, RecipientGrantID: route.RecipientGrantID, RouteRevision: route.Revision,
-				ExpiresAt: input.ExpiresAt, CiphertextBytes: input.CiphertextBytes, CiphertextDigest: input.CiphertextDigest})
+				ExpiresAt: input.ExpiresAt, CiphertextBytes: input.CiphertextBytes, CiphertextDigest: input.CiphertextDigest},
+			mailbox.gate.checkNewGrantWork(ctx, tx, now))
 		return err
 	})
 	if err != nil {

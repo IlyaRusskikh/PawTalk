@@ -45,6 +45,11 @@ type FriendRequestEnvelope struct {
 // acceptance nor delivery. A duplicate returns the existing reservation,
 // leaving the broker adapter to reconcile the original ID before any publish.
 func ReserveFriendRequest(ctx context.Context, tx *sql.Tx, scope FriendCodeScope, now time.Time, bearer string, limits FriendRequestQueueLimits, envelope FriendRequestEnvelope) (FriendRequestAdmission, error) {
+	return ReserveFriendRequestChecked(ctx, tx, scope, now, bearer, limits, envelope, nil)
+}
+
+func ReserveFriendRequestChecked(ctx context.Context, tx *sql.Tx, scope FriendCodeScope, now time.Time, bearer string,
+	limits FriendRequestQueueLimits, envelope FriendRequestEnvelope, checkNew CheckNewGrantWork) (FriendRequestAdmission, error) {
 	size := int64(len(envelope.Ciphertext))
 	if tx == nil || !scope.valid() || !validGrantID(envelope.RequesterID) || !validGrantID(envelope.RecipientID) ||
 		!validGrantID(envelope.RequestID) || envelope.RequesterID == envelope.RecipientID ||
@@ -75,14 +80,14 @@ func ReserveFriendRequest(ctx context.Context, tx *sql.Tx, scope FriendCodeScope
 		}
 	}
 
-	admission, err := admitFriendRequest(ctx, tx, scope, now, bearer, FriendCodeUse{
+	admission, err := admitFriendRequestChecked(ctx, tx, scope, now, bearer, FriendCodeUse{
 		RequesterID: envelope.RequesterID, RecipientID: envelope.RecipientID,
 		RequesterDeviceID: envelope.RequesterDeviceID, RequesterGrantID: envelope.RequesterGrantID,
 		RequirePreKeyClaim: envelope.RequirePreKeyClaim || addressed, RecipientRosterHead: envelope.RecipientRosterHead,
 		RecipientDeviceID: address.RecipientDeviceID,
 		RequestID:         envelope.RequestID, CiphertextDigest: sha256.Sum256(envelope.Ciphertext),
 		QueueExpiresAt: envelope.QueueExpiresAt,
-	})
+	}, checkNew)
 	if err != nil {
 		return FriendRequestAdmission{}, err
 	}

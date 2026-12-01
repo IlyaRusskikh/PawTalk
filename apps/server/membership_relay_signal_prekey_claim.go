@@ -65,11 +65,11 @@ func (mailbox relayDeviceMailbox) claimSignalPreKey(ctx context.Context, binding
 		if !present {
 			return errRelaySessionDenied
 		}
-		claim, err := relaypolicy.ClaimSignalPreKey(ctx, tx, scope, started, relaypolicy.SignalPreKeyClaim{
+		claim, err := relaypolicy.ClaimSignalPreKeyChecked(ctx, tx, scope, started, relaypolicy.SignalPreKeyClaim{
 			RequesterID: session.Claim.ProfileID, RequesterDeviceID: session.Claim.DeviceID, RequesterGrantID: session.GrantID,
 			RecipientID: input.RecipientID, RecipientDeviceID: input.RecipientDeviceID,
 			RecipientRosterHead: roster.head, RequestID: input.RequestID, FriendCode: input.FriendCode,
-		})
+		}, gate.checkNewGrantWork(ctx, tx, started))
 		if err != nil {
 			return err
 		}

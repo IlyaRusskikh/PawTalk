@@ -20,24 +20,29 @@ type relayIngressPausePolicy struct {
 func (mailbox relayDeviceMailbox) checkPausedIngress(ctx context.Context, tx *sql.Tx, now time.Time,
 	envelope relaypolicy.DeviceEnvelope, routeExpiry time.Time, attachments [][32]byte) error {
 	gate := mailbox.gate
-	scope := gate.authority.scope
 	// An accepted packet may be replayed under the existing exact digest,
 	// address, attachment-manifest, and grant checks without republishing it.
-	prior, err := relaypolicy.ReadDeviceEnvelope(ctx, tx, scope, now, envelope.DeviceEnvelopeAddress)
+	prior, err := relaypolicy.ReadDeviceEnvelope(ctx, tx, gate.authority.scope, now, envelope.DeviceEnvelopeAddress)
 	if err == nil && prior.Sequence != 0 {
 		return nil
 	}
 	if err != nil && !errors.Is(err, relaypolicy.ErrDeviceEnvelopeUnavailable) {
 		return err
 	}
+	return mailbox.checkBoundedIngressResponse(ctx, tx, now, envelope, routeExpiry, attachments, gate.pausedIngress)
+}
+
+func (mailbox relayDeviceMailbox) checkBoundedIngressResponse(ctx context.Context, tx *sql.Tx, now time.Time,
+	envelope relaypolicy.DeviceEnvelope, routeExpiry time.Time, attachments [][32]byte, policy *relayIngressPausePolicy) error {
 	// Allow one bounded reply to an accepted ordinary DM in this generation.
 	// A Relay cannot distinguish receipt contents from any other ciphertext.
 	// The exact reverse address and existing immutable envelope key enforce
 	// one logical packet; the receiving Client authenticates receipt contents.
-	if len(attachments) != 0 || mailbox.ownDeviceRevision != 0 || envelope.ExpiresAt.After(routeExpiry) ||
-		int64(len(envelope.Ciphertext)) > gate.pausedIngress.maxResponseBytes {
+	if policy == nil || len(attachments) != 0 || mailbox.ownDeviceRevision != 0 || envelope.ExpiresAt.After(routeExpiry) ||
+		int64(len(envelope.Ciphertext)) > policy.maxResponseBytes {
 		return errRelayIngressPaused
 	}
+	scope := mailbox.gate.authority.scope
 	reverse := relaypolicy.DeviceEnvelopeAddress{
 		DeviceEnvelopeKey: relaypolicy.DeviceEnvelopeKey{SenderID: envelope.RecipientID,
 			SenderDeviceID: envelope.RecipientDeviceID, EnvelopeID: envelope.EnvelopeID},

@@ -693,7 +693,10 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
     if (authorize) headers.Authorization = 'Bearer ' + credential;
     const finishUpload = payload.op === 'finishAttachmentUpload';
     const attachmentControl = finishUpload || payload.op === 'attachmentUploadOffset';
-    const submission = authorize && payload.op === 'submit' && (selected.scopes & directScopes.send) !== 0;
+    const submission = authorize && ((
+      ['submit', 'submitWithAttachments', 'reserveAttachment', 'reserveAttachmentV2'].includes(payload.op) &&
+      (selected.scopes & directScopes.send) !== 0
+    ) || (payload.op === 'submitFriendResolution' && (selected.scopes & friendRequestScopes.receive) !== 0));
     const allowBusy = attachmentControl || submission || mailboxRateLimitedOperation(payload.op);
     try {
       const reply = await new Promise((resolve, reject) => {

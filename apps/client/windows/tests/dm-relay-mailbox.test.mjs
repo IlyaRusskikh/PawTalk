@@ -3406,6 +3406,33 @@ test('only an in-scope submit accepts the canonical temporary response on pinned
   }
 });
 
+test('authenticated Relay reservations accept temporary drain responses without changing bytes or reopening TLS', async t => {
+  const attachment = { requestId: hexId('7'), recipientId: destination.recipientId,
+    recipientDeviceId: destination.recipientDeviceId, envelopeId: destination.envelopeId, expiresAtMs: destination.expiresAtMs,
+    ciphertextBytes: bytes.length, digest };
+  const resolution = { requesterId: destination.recipientId, requestId: friendRequest.requestId,
+    expiresAtMs: friendRequest.expiresAtMs, ciphertext: bytes };
+  const cases = [
+    { op: 'reserveAttachment', method: 'reserveAttachment', input: attachment, scopes: 4 },
+    { op: 'reserveAttachmentV2', method: 'reserveAttachmentV2', input: { ...attachment, routeRevision: 1 }, scopes: 4 },
+    { op: 'submitWithAttachments', method: 'submitWithAttachments', input: { ...destination, attachmentIds: [hexId('8')] }, scopes: 4 },
+    { op: 'submitFriendResolution', method: 'submitFriendResolution', input: resolution, scopes: 2 },
+  ];
+  for (const { op, method, input, scopes } of cases) {
+    const relay = await fixture(t, (wire, response, reply) => {
+      assert.equal(wire.op, op);
+      reply(response, 503, { error: 'unavailable' });
+      return true;
+    }, undefined, { scopes }, true, scopes === 2, '1', undefined, undefined, '1');
+    const mailbox = await relay.open();
+    await assert.rejects(mailbox[method](input), busy);
+    await assert.rejects(mailbox[method](input), busy);
+    assert.equal(relay.counts().connects, 1);
+    assert.deepEqual(relay.seen.slice(2), [relay.seen[2], relay.seen[2]]);
+    mailbox.close();
+  }
+});
+
 test('friend request cancellation during its asynchronous guard sends no bearer or packet', async t => {
   const relay = await fixture(t, (input, response, reply) => {
     if (input.op !== 'fetchFriend') return false;

@@ -35,6 +35,7 @@ func (mailbox relayDeviceMailbox) claimConsentPreKey(ctx context.Context, reques
 
 	var proof *relaySignalPreKeyProof
 	var deadline time.Time
+	started := gate.clock()
 	_, err = gate.changeObserved(held, observation, operation, func(ctx context.Context, tx *sql.Tx) error {
 		if err := gate.authority.verifyHost(ctx, tx, gate.runtime, gate.project, observation); err != nil {
 			return err
@@ -60,13 +61,13 @@ func (mailbox relayDeviceMailbox) claimConsentPreKey(ctx context.Context, reques
 		if err != nil || roster.head != peer.RosterHead {
 			return errRelayDirectRouteDenied
 		}
-		claim, err := relaypolicy.ClaimConsentSignalPreKey(ctx, tx, scope, now, relaypolicy.ConsentSignalPreKeyClaim{
+		claim, err := relaypolicy.ClaimConsentSignalPreKeyChecked(ctx, tx, scope, now, relaypolicy.ConsentSignalPreKeyClaim{
 			ConsentDigest: request.digest, AttemptID: request.attemptID, ConsentExpiresAtMS: status.ExpiresAtMS,
 			RequesterID: retained.Device.ProfileID, RequesterDeviceID: retained.Device.DeviceID,
 			RequesterGrantID: retained.GrantID, RequesterRosterHead: retained.RosterHead,
 			RecipientID: peer.Device.ProfileID, RecipientDeviceID: peer.Device.DeviceID,
 			RecipientGrantID: peer.GrantID, RecipientRosterHead: peer.RosterHead,
-		})
+		}, gate.checkNewGrantWork(ctx, tx, started))
 		if err != nil {
 			return err
 		}

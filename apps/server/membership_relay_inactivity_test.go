@@ -228,3 +228,76 @@ func TestQualifiedRelayInactivityCoverageAcrossCleanStopAndCrash(t *testing.T) {
 		t.Fatalf("an untracked launch did not break coverage continuity: %+v", coverage)
 	}
 }
+
+func TestQualifiedRelayInactivitySoftFenceUsesExactPendingAndDurableLineage(t *testing.T) {
+	fixture := newProtectedRelayEnrollmentTestFixture(t)
+	ctx, gate := t.Context(), fixture.gate
+	fixture.advance = 0
+	start := fixture.clock
+	policy := relayGrantInactivityPolicy{idle: time.Hour, drain: time.Minute}
+	installTestRelayInactivity(t, gate, policy)
+	root, child := strings.Repeat("a", 64), strings.Repeat("b", 64)
+	expire := start.Add(5 * time.Hour)
+	admission := testRelayAdmissionPolicy(relaypolicy.Capacity{TotalProfiles: 4})
+	admission.Grants.ActivePerProfile = 3
+	if _, err := gate.change(ctx, strings.Repeat("1", 64), func(ctx context.Context, tx *sql.Tx) error {
+		for _, grant := range []relaypolicy.GrantRequest{
+			{ID: "parent", ProfileID: root, Source: relaypolicy.OperatorGrant, ExpiresAt: expire, DelegationDepth: 1},
+			{ID: "sibling-basis", ProfileID: root, Source: relaypolicy.OperatorGrant, ExpiresAt: expire},
+			{ID: "child", ProfileID: child, Source: relaypolicy.DelegatedGrant, ExpiresAt: expire,
+				ParentID: "parent", IssuerProfileID: root},
+			{ID: "independent", ProfileID: child, Source: relaypolicy.OperatorGrant, ExpiresAt: expire},
+		} {
+			if err := relaypolicy.IssueGrant(ctx, tx, start, admission, grant); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	at := func(offset time.Duration) { fixture.clock = start.Add(offset) }
+	check := func(first, second string, want error) {
+		t.Helper()
+		if err := gate.withCurrent(ctx, func(ctx context.Context, tx *sql.Tx) error {
+			checkNew := gate.checkNewGrantWork(ctx, tx, gate.clock())
+			var err error
+			if checkNew != nil {
+				err = checkNew(first, second)
+			}
+			if !errors.Is(err, want) {
+				t.Fatalf("fresh work under %s/%s got %v; wanted %v", first, second, err, want)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	at(time.Hour - time.Millisecond)
+	check("parent", "child", nil)
+	at(time.Hour)
+	check("parent", "child", errRelayIngressPaused)
+	gate.recordGrantActivity(root, "sibling-basis", relaypolicy.GrantActivity{ConnectedMS: fixture.clock.UnixMilli()})
+	gate.recordGrantActivity(child, "child", relaypolicy.GrantActivity{ReceivedMS: fixture.clock.UnixMilli()})
+	gate.recordGrantActivity(child, "independent", relaypolicy.GrantActivity{ReceivedMS: fixture.clock.UnixMilli()})
+	check("child", "independent", errRelayIngressPaused)
+	check("independent", "sibling-basis", nil)
+	check("sibling-basis", "sibling-basis", nil) // Own-device direction shares one basis.
+	gate.recordGrantActivity(root, "parent", relaypolicy.GrantActivity{ConnectedMS: fixture.clock.UnixMilli()})
+	check("child", "parent", nil)
+	if err := gate.flushGrantActivity(ctx); err != nil {
+		t.Fatal(err)
+	}
+	check("child", "parent", nil)
+	at(2*time.Hour + time.Minute)
+	gate.recordGrantActivity(child, "independent", relaypolicy.GrantActivity{ReceivedMS: fixture.clock.UnixMilli()})
+	if err := gate.flushGrantActivity(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := gate.retireInactiveGrants(ctx); err != nil {
+		t.Fatal(err)
+	}
+	gate.recordGrantActivity(root, "parent", relaypolicy.GrantActivity{ConnectedMS: fixture.clock.UnixMilli()})
+	check("parent", "independent", relaypolicy.ErrGrantNotFound)
+	check("independent", "independent", nil)
+}
