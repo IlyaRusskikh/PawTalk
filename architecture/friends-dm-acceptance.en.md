@@ -57,6 +57,10 @@ The embedded JetStream adapter has a bounded memory mode with a fresh generation
 
 The isolated Windows Manager passed the checkpoint and generation reset for both the current and detached volumes. Signed Linux Compose passed the managed API 3 restore and reset with actual JetStream. The current Manager also checks Windows archive names on Ubuntu 24.04 with Python 3.12. Community API 2→3, Shift-delete, voice and screen sharing were exercised on the same baseline in separate fixtures. The video viewer passed separately on the same baseline after two earlier poster-pixel failures.
 
+On `9cb32933`, the ordinary Windows Paw window created a poll, displayed an authenticated incoming vote, and verified cancel and confirm for closing it. The recipient voted through the native history service. Both encrypted histories reopened with matching outcomes and authenticated receipts. In a separate window test, Paw kept the original attachment pending until the user asked for it. The Main save path wrote the exact original bytes to a destination supplied by the test picker. Both scenarios used local TLS and private test providers.
+
+The Windows Manager Desktop confirmation tests exercised Russian and English. The default Enter action cancelled restore and deletion of the selected backup, and Escape also cancelled deletion. The quarantined Relay offered read-only status and diagnostics. The fixture supplied Manager state and rejected any mutation request.
+
 Run the remaining scenarios on a disposable installed candidate with the approved providers and service policies:
 
 1. Start two Windows profiles, connect the selected Relay and accept a friendship. Send a message and attachment while the peer is offline. Reopen Paw and verify the inbox, history, receipt and exact retry after a lost response.
