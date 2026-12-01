@@ -239,7 +239,8 @@ function createNativeFriendsDirectInbox({ api, devices, acquireRoute, subscribeR
       const proposalAllowed = () => current() && routeDisclosure.supportsPeer(proposalScope.permission) === true;
       const proposalReceiver = proposalScope && isId(envelopeId) && typeof lease.verifyPair === 'function' && proposalAllowed()
         ? createFriendsRelayProposalReceiver({ storage, address: { ...address, envelopeId }, carrier: proposalScope.recipientAuthorization,
-          carrierRoute: route, requireCurrent: proposalAllowed, verifyPair: lease.verifyPair, clock })
+          carrierRoute: route, requireCurrent: proposalAllowed, verifyPair: lease.verifyPair,
+          supportsRendezvous: () => routeDisclosure.candidateConsent?.supportsPeer(proposalScope.permission) === true, clock })
         : null;
       const routeProposal = proposalReceiver && Object.freeze({
         stage(...args) { usedProposal = true; return proposalReceiver.stage(...args); },

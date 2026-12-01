@@ -64,7 +64,8 @@ type FriendsRelayAdmissionInvitationOutcome = 'admitted' | 'already-admitted' | 
 
 type FriendsRelaySelectionPage = { status: 'ready'; items: FriendsRelaySelectionRow[]; nextCursor: string | null } | { status: 'unavailable' };
 type FriendsRelayCandidate = { route: FriendsRelayChoice['route']; revision: number; expiresAtMs: number;
-  status: 'pending-admission' | 'pending-compatibility' | 'ready-to-confirm' };
+  status: 'pending-admission' | 'pending-compatibility' | 'ready-to-confirm' | 'awaiting-peer-confirmation' | 'confirmed-standby';
+  canConfirm?: true; confirmationToken?: string };
 type FriendsRelayCandidateError = { status: 'locked' | 'unavailable' | 'invalid-request' };
 type FriendsRelayCandidateList = { status: 'ready'; items: (FriendsRelayCandidate & { token?: string })[] } | FriendsRelayCandidateError;
 type FriendsRelayCandidateCheck = { status: 'ready'; candidate: FriendsRelayCandidate } | FriendsRelayCandidateError;
@@ -264,6 +265,12 @@ interface Window {
     createFriendsIdentity?(): Promise<PublicFriendsIdentity>;
     friendsFirstDeviceSetupPreview?(profileId: string): Promise<FriendsFirstDeviceSetupPreview>;
     listFriendsOwnDevices?(profileId: string): Promise<FriendsDeviceRosterResult>;
+    friendsOwnPresenceReviewAvailable?(profileId: string): Promise<boolean>;
+    previewFriendsOwnPresenceRequest?(profileId: string, requesterId: string, rosterHead: string): Promise<
+      {status: 'ready'; token: string; expiresAtMs: number; mode: 'available' | 'away' | 'dnd' | 'invisible'; shareLastActivity: boolean} |
+      {status: 'unavailable' | 'locked'}>;
+    confirmFriendsOwnPresenceRequest?(token: string): Promise<{status: 'confirmed' | 'unavailable' | 'locked'}>;
+    cancelFriendsOwnPresenceRequest?(token: string): Promise<void>;
     listFriendsOwnDeviceRelays?(profileId: string, peerDeviceId: string, rosterHead: string, cursor: string | null): Promise<FriendsOwnDeviceRelayPage>;
     applyFriendsOwnDeviceRelay?(token: string): Promise<FriendsOwnDeviceRelayResult>;
     renameFriendsOwnDevice?(profileId: string, deviceId: string, rosterHead: string, name: string): Promise<FriendsDeviceRenameResult>;
@@ -290,6 +297,7 @@ interface Window {
     listFriendsRelaySelections?(cursor?: string | null): Promise<FriendsRelaySelectionPage>;
     listFriendsRelayCandidates?(peerId: string): Promise<FriendsRelayCandidateList>;
     checkFriendsRelayCandidate?(peerId: string, token: string): Promise<FriendsRelayCandidateCheck>;
+    confirmFriendsRelayCandidate?(peerId: string, token: string): Promise<FriendsRelayCandidateCheck | { status: 'cancelled' }>;
     friendsRelayInvitationPreview?(code: string): Promise<FriendsRelayAdmissionInvitationPreview>;
     friendsRelayInvitationApply?(token: string): Promise<{ status: FriendsRelayAdmissionInvitationOutcome }>;
     readFriendsRelayDenylist?(): Promise<{ status: 'ready'; relayIds: string[]; autoAdd?: boolean } | { status: 'unavailable' }>;

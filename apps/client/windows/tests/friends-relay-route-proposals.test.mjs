@@ -143,12 +143,47 @@ async function candidateFixture(t) {
     assert.deepEqual(args.route, carrierRoute);
     return lease;
   });
-  const build = probe => createFriendsRelayCandidates({ acquireCarrier, probe, clock: f.clock });
+  const build = (probe, supportsRendezvous) => createFriendsRelayCandidates({ acquireCarrier, probe, supportsRendezvous, clock: f.clock });
   return { ...f, input, build, stage, admit, lease, selection: () => choices().read(selection),
     toggle: enabled => f.transaction(tx => setFriendsRelayAutoAddFromTransaction(tx, profileId, enabled)),
     deny: denied => changeFriendsRelayDenylist({ storage: f.storage(), profileId, relayId: candidate.relayId, denied, requireCurrent }),
     profileId };
 }
+
+test('candidate consent binds a verified v2 proposal to persistent local permission', async t => {
+  const f = await candidateFixture(t);
+  await f.admit(candidate, 'candidate-grant');
+  const rendezvous = { id: id(451), expiresAtMs: now + 3000 };
+  const proposal = { revision: 2, address: { ...f.address, envelopeId: id(452) }, rendezvous };
+  const result = await f.stage(proposal);
+  assert.equal(result.duplicate, false);
+  const probe = async ({ route, withSend }) => {
+    await withSend(() => {});
+    return { version: 1, route, candidateConsent: true, features: friendsRelayCapabilityFeatures };
+  };
+  let enabled = false;
+  const build = () => f.build(probe, () => enabled);
+  const input = { ...f.input(), route: candidate, revision: 2 };
+  assert.equal(await build().checkBound(input), null);
+  enabled = true;
+  const first = build();
+  assert.equal((await first.checkBound(input)).candidateConsent, true);
+  const before = await first.acquireConsent(input);
+  assert.deepEqual(before.proof.rendezvous, rendezvous);
+  enabled = false;
+  assert.equal(await before.withCurrent(() => assert.fail('the reserved operation outlived v2 policy')), null);
+  enabled = true;
+  assert.equal(await f.toggle(false), 'updated');
+  assert.equal(await f.toggle(true), 'updated');
+  await f.reopen();
+  const after = build();
+  const reopened = { ...input, storage: f.storage() };
+  assert.equal((await after.checkBound(reopened)).candidateConsent, true);
+  const replacement = await after.acquireConsent(reopened);
+  assert.notEqual(replacement.binding, before.binding);
+  assert.equal(replacement.proof.signature, before.proof.signature);
+  assert.equal((await f.selection()).route.relayId, carrierRoute.relayId);
+});
 
 test('a candidate requires local admission and explicit checked compatibility without changing the saved route', async t => {
   const f = await candidateFixture(t);

@@ -3,6 +3,7 @@ import { createHash, generateKeyPairSync, sign } from 'node:crypto';
 import test from 'node:test';
 import { decodeOwnPresencePolicyEnvelope, encodeOwnPresencePolicyEnvelope, encodeOwnPresenceRequestEnvelope } from '../electron/presence/dm-own-presence-policy-envelope.cjs';
 import { createFriendsOwnPresencePolicy } from '../electron/presence/friends-own-presence-policy.cjs';
+import { observePresencePublisher, presencePublisherFrame, verifyPresencePublisher } from '../electron/presence/friends-presence-publisher.cjs';
 import { createFriendsOwnDeviceSyncAuthority, readOwnDeviceSyncAuthority } from '../electron/friends-own-device-sync-authority.cjs';
 import { friendsProfileIdForRoot } from '../electron/friends-root-public.cjs';
 import { signFriendsSignalIdentityProof } from '../electron/friends-signal-identity.cjs';
@@ -73,8 +74,8 @@ async function fixture() {
   const credentialRecords = new Map();
   const rosters = new DMRosterReader(new DMRosterCheckpointStore({ load: slot => credentialRecords.get(slot) ?? null,
     save: (slot, value) => credentialRecords.set(slot, value) }));
-  const observed = await rosters.observe({ localProfileId: profileId, pinnedRoot: profileKey,
-    proof: { version: 2, root: profileKey, approval, record }, nowMs: now });
+  const proof = { version: 2, root: profileKey, approval, record };
+  const observed = await rosters.observe({ localProfileId: profileId, pinnedRoot: profileKey, proof, nowMs: now });
   const context = { profileId, senderDeviceId: writer.deviceId, recipientDeviceId: reader.deviceId,
     rosterHead: observed.head.digest, route: { origin: 'https://relay.pawtalk.net', relayId: id('1'), generationId: id('2'),
       tlsFingerprint: id('3') }, routeRevision: 1, expiresAtMs: start + 4000 };
@@ -119,9 +120,42 @@ async function fixture() {
       return await (transport ? transport.withCurrent(work) : work());
     } finally { plaintext.fill(0); }
   }
-  return { authorization, context, open, referenceFor, receive, acquire, writerCapability, readerCapability, writerStorage, readerStorage,
+  return { authorization, context, root, proof, writer, reader, open, referenceFor, receive, acquire,
+    writerCapability, readerCapability, writerStorage, readerStorage,
     setNow(value) { now = value; }, setLease(value) { lease = value; }, setAuthorization(value) { authorizationCurrent = value; } };
 }
+
+test('a root-signed publisher lease has exact roster and non-overlapping monotone epochs', async () => {
+  const { root, proof, writer, reader, context } = await fixture();
+  const initial = { version: 1, profileId: context.profileId, writerDeviceId: writer.deviceId, rosterHead: context.rosterHead,
+    epoch: 1, previous: null, minimumRevision: 0, validFromMs: start, validUntilMs: start + 2000 };
+  const signed = (fields, key = root.privateKey) => ({ ...fields, signature: sign(null, presencePublisherFrame(fields), key).toString('base64url') });
+  const verify = (claim, nowMs = start) => verifyPresencePublisher({ proof: claim, profileKey: root.deviceKey, roster: proof, nowMs });
+  assert.equal(verify(signed(initial, writer.privateKey)), null, 'the roster author has no implicit publisher assignment');
+  assert.equal(verify(signed({ ...initial, writerDeviceId: id('a') })), null);
+  assert.equal(verify(signed({ ...initial, rosterHead: id('a') })), null);
+  assert.equal(verify(signed({ ...initial, validUntilMs: start + 6000 })), null);
+  assert.equal(verify(signed(initial), initial.validUntilMs), null);
+  const first = verify(signed(initial));
+  assert.ok(first);
+  const secondFields = { ...initial, epoch: 2, previous: first.digest, writerDeviceId: reader.deviceId,
+    validFromMs: initial.validUntilMs, validUntilMs: start + 4000 };
+  const second = verify(signed(secondFields), secondFields.validFromMs);
+  const overlap = verify(signed({ ...secondFields, validFromMs: start + 1000 }), start + 1000);
+  assert.ok(second && overlap);
+  const storage = createFixtureStorage();
+  const observe = (claim, save = true) => storage.transaction(tx => observePresencePublisher(tx, claim, save));
+  assert.equal(await observe({ ...first }), false);
+  assert.equal(await observe(second), false, 'a newer epoch without a retained predecessor cannot become current');
+  assert.equal(await observe(first, false), false, 'a read-only profile projection does not install an assignment');
+  assert.equal(await observe(first), true);
+  assert.equal(await observe(overlap), false);
+  assert.equal(await observe(second), true);
+  assert.equal(await observe(first), false);
+  const fork = verify(signed({ ...secondFields, writerDeviceId: writer.deviceId }), secondFields.validFromMs);
+  assert.equal(await observe(fork), false);
+  assert.equal(await observe(second), false, 'a signed fork permanently closes the local checkpoint');
+});
 
 test('private policy codec binds exact authenticated own devices and route without contact presence fields', async () => {
   const { authorization, context, referenceFor } = await fixture();

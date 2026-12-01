@@ -92,6 +92,7 @@ function fixture(read = async () => page, mayReply = () => true,
     },
     clipboard: { writeText: text => clipboardWrites.push(text) },
     captureAttachmentDocument: attachment.capture,
+    confirmRelayCandidate: attachment.showCandidatePrompt,
     history: {
       guardReply: () => mayReply,
       listAlternateDevices: attachment.alternateList,
@@ -107,6 +108,7 @@ function fixture(read = async () => page, mayReply = () => true,
       probeRelaySelection: attachment.probeRelaySelection,
       listRelayCandidates: attachment.listRelayCandidates,
       checkRelayCandidate: attachment.checkRelayCandidate,
+      confirmRelayCandidate: attachment.confirmRelayCandidate,
       saveAttachment: attachment.save,
       requestAttachmentDownload: attachment.requestDownload,
       queueAttachment: attachment.queue,
@@ -237,7 +239,7 @@ function fixture(read = async () => page, mayReply = () => true,
     resumeChannel, markChannel, draftChannel, sendChannel, interactiveChannel, createInteractiveChannel, deliveryChannel, updatesChannel,
     contactsChannel, aliasChannel, favoriteChannel, hiddenChannel,
     requestsChannel, resolveRequestChannel, blockedChannel, relationshipGetChannel, relationshipChangeChannel,
-    initializeChannel, 'friends-relay-candidates-list', 'friends-relay-candidate-check',
+    initializeChannel, 'friends-relay-candidates-list', 'friends-relay-candidate-check', 'friends-relay-candidate-confirm',
     'friends-conversation-retry-text', 'friends-conversation-mutate-text',
     'friends-conversation-set-pin', 'friends-conversation-read-pins', 'friends-conversation-list-pins',
     alternateDevicesChannel, alternateRequestChannel, alternateInvitationsChannel, alternateAcceptChannel,
@@ -263,6 +265,7 @@ function fixture(read = async () => page, mayReply = () => true,
     probeRelaySelection: (...args) => handlers.get(relaySelectionProbeChannel)(event, ...args),
     listRelayCandidates: (...args) => handlers.get('friends-relay-candidates-list')(event, ...args),
     checkRelayCandidate: (...args) => handlers.get('friends-relay-candidate-check')(event, ...args),
+    confirmRelayCandidate: (...args) => handlers.get('friends-relay-candidate-confirm')(event, ...args),
     copyText: (...args) => handlers.get(copyTextChannel)(event, ...args),
     saveAttachment: (...args) => handlers.get(saveAttachmentChannel)(event, ...args),
     requestDownload: (...args) => handlers.get(requestDownloadChannel)(event, ...args),
@@ -583,6 +586,68 @@ test('Relay candidate IPC keeps listing offline and bounds explicit checks to a 
   assert.deepEqual(await inFlight, { status: 'locked' });
   setup.event.allowed = false;
   await assert.rejects(setup.listRelayCandidates({ peerId }), setup.denied);
+});
+
+test('Relay candidate approval retains its private exact binding across a native prompt', async t => {
+  const profileId = 'a'.repeat(64), peerId = 'b'.repeat(64);
+  const localDevice = 'c'.repeat(64), peerDeviceId = 'd'.repeat(64);
+  const at = 1_800_000_000_000;
+  const route = { origin: 'https://candidate.pawtalk.net', relayId: '4'.repeat(64),
+    generationId: '5'.repeat(64), tlsFingerprint: '6'.repeat(64) };
+  const candidate = { status: 'ready-to-confirm', route, revision: 1, expiresAtMs: at + 1000, canConfirm: true };
+  const proof = 'private fixture proof';
+  let document = 0;
+  let proceed;
+  const approve = t.mock.fn(async scope => {
+    assert.equal(scope.requireCurrent(), true);
+    assert.equal(scope.profileId, profileId);
+    assert.equal(scope.deviceId, localDevice);
+    assert.equal(scope.peerDeviceId, peerDeviceId);
+    assert.deepEqual(scope.expected, { ...candidate, proof });
+    return { status: 'awaiting-peer-confirmation', route, revision: 1, expiresAtMs: at + 1000, proof };
+  });
+  const service = createFriendsHistoryService({ readIdentity: async () => ({ profileId }),
+    mayRead: () => true, now: () => at, openStore: async () => ({ close() {} }),
+    messaging: { outbox: { getDeviceId: async () => localDevice },
+      relayCandidates: { list: async () => [{ candidate, proof, deviceId: localDevice, peerDeviceId }], check: async () => null,
+        prepareApproval: async () => ({ route, revision: 1, proof: currentProof, peerDeviceId }), approve } } });
+  let currentProof = proof;
+  t.after(() => service.close());
+  const setup = fixture(undefined, undefined, undefined, {
+    ...service, capture() {
+      const current = document;
+      return { confirm: () => document === current };
+    },
+    showCandidatePrompt: async displayed => {
+      assert.deepEqual(displayed, { peerId, route });
+      return proceed();
+    },
+  });
+  const next = async () => ({ peerId, token: (await setup.listRelayCandidates({ peerId })).items[0].token });
+  assert.deepEqual(await setup.confirmRelayCandidate(1), { status: 'invalid-request' });
+  assert.deepEqual(await setup.confirmRelayCandidate({ ...await next(), proof }), { status: 'invalid-request' });
+  proceed = () => false;
+  const cancelled = await next();
+  assert.deepEqual(await setup.confirmRelayCandidate(cancelled), { status: 'cancelled' });
+  assert.deepEqual(await setup.confirmRelayCandidate(cancelled), { status: 'unavailable' });
+  currentProof = 'substitute with the same displayed tuple';
+  assert.deepEqual(await setup.confirmRelayCandidate(await next()), { status: 'unavailable' });
+  currentProof = proof;
+  proceed = () => { document++; return true; };
+  assert.deepEqual(await setup.confirmRelayCandidate(await next()), { status: 'locked' });
+  assert.equal(approve.mock.callCount(), 0);
+
+  const dialog = Promise.withResolvers();
+  const entering = Promise.withResolvers();
+  proceed = () => { entering.resolve(); return dialog.promise; };
+  const selected = await next();
+  const result = setup.confirmRelayCandidate(selected);
+  await entering.promise;
+  assert.deepEqual(await setup.confirmRelayCandidate(selected), { status: 'unavailable' });
+  dialog.resolve(true);
+  assert.deepEqual(await result, { status: 'ready',
+    candidate: { status: 'awaiting-peer-confirmation', route, revision: 1, expiresAtMs: at + 1000 } });
+  assert.equal(approve.mock.callCount(), 1);
 });
 
 test('search IPC accepts one request and guards its ready snippet results', async () => {

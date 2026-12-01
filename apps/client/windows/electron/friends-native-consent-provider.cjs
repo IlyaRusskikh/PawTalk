@@ -341,6 +341,24 @@ function createFriendsNativeConsentProvider({ credentials, friendsIdentity, trac
     }
   }
 
+  async function openCandidateMailbox({ storage, profileId, deviceId, route, signal, beforeSend, withSend }) {
+    function current() {
+      if (signal.aborted) return false;
+      try { beforeSend(); return true; } catch { return false; }
+    }
+    const lease = await acquireNativeFriendsRequestRoute({ identity: friendsIdentity, devices, rosters, storage,
+      route, profileId, localDeviceId: deviceId, receive: true, requireCurrent: current, signal, clock: now });
+    if (!lease) return null;
+    try {
+      return await openRelayMailbox({ origin: route.origin,
+        signal: lease.policySignal ? AbortSignal.any([signal, lease.policySignal]) : signal,
+        ...(openTLS && { openTLS }), expected: { fingerprint: route.tlsFingerprint, relayId: route.relayId,
+          generationId: route.generationId, profileId, deviceId, rosterHead: lease.rosterHead, scopes: directScopes },
+        signChallenge: lease.signChallenge, withHandshakeSend: start => withSend(() => { if (lease.requireCurrent()) start(); }),
+      });
+    } finally { lease.release(); }
+  }
+
   function authorizeRefresh(input) {
     if (!input.previousAuthority) return null;
     return authorize(input, input.previousAuthority);
@@ -366,7 +384,7 @@ function createFriendsNativeConsentProvider({ credentials, friendsIdentity, trac
     return unsubscribe;
   }
 
-  return Object.freeze({ authorize, authorizeRefresh, authorizeRosterDiscovery, authorizeAlternate, resolveTextRoster, withTextRoster, subscribeChanges,
+  return Object.freeze({ authorize, authorizeRefresh, authorizeRosterDiscovery, authorizeAlternate, resolveTextRoster, withTextRoster, subscribeChanges, openCandidateMailbox,
     refreshRevision: profileId => refreshRevisions.get(profileId), ...(trackRevocations && { revoke, trackRevocations: true }) });
 }
 

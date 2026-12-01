@@ -69,12 +69,13 @@ export function getFriendsProfileAccess(): FriendsProfileAccess | null {
     getFriendsProfileDetails, setFriendsProfileDetails, getFriendsPeerProfile, shareFriendsProfile, getFriendsProfilePublication,
     friendsFirstDeviceSetupPreview, friendsFirstDeviceSetupApply, listFriendsOwnDevices, renameFriendsOwnDevice, revokeFriendsOwnDevice,
     listFriendsOwnDeviceRelays, applyFriendsOwnDeviceRelay,
+    friendsOwnPresenceReviewAvailable, previewFriendsOwnPresenceRequest, confirmFriendsOwnPresenceRequest, cancelFriendsOwnPresenceRequest,
     publishFriendsOwnRoster, refreshFriendsOwnRoster, issueFriendsRosterTransfer, acceptFriendsRosterTransfer, linkFriendsDevice,
     showFriendsContactCard, copyShownFriendsContactCard,
     listFriendsOwnInviteRoutes, listFriendsOwnInvites, issueFriendsOwnInvite, revokeFriendsOwnInvite,
     previewFriendsFirstContact, queueFriendsFirstContact,
     previewFriendsRelayChoices, previewFriendsRelayRevocation, applyFriendsRelayChoice, listFriendsRelaySelections, probeFriendsRelaySelection,
-    listFriendsRelayCandidates, checkFriendsRelayCandidate,
+    listFriendsRelayCandidates, checkFriendsRelayCandidate, confirmFriendsRelayCandidate,
     readFriendsRelayDenylist, changeFriendsRelayDenylist, setFriendsRelayAutoAdd, copyFriendsRelayReport,
     friendsRelayEnrollmentPreview, friendsRelayEnrollmentApply, friendsRelayInvitationPreview, friendsRelayInvitationApply,
     copyFriendsMessageText, saveFriendsAttachment, previewFriendsAttachment, queueFriendsAttachment, retryFriendsAttachment,
@@ -107,6 +108,10 @@ export function getFriendsProfileAccess(): FriendsProfileAccess | null {
           publish: publishFriendsOwnRoster, refreshRoster: refreshFriendsOwnRoster,
           issueTransfer: issueFriendsRosterTransfer, acceptTransfer: acceptFriendsRosterTransfer,
           listRelays: listFriendsOwnDeviceRelays, applyRelay: applyFriendsOwnDeviceRelay,
+          presenceReview: friendsOwnPresenceReviewAvailable && previewFriendsOwnPresenceRequest &&
+              confirmFriendsOwnPresenceRequest && cancelFriendsOwnPresenceRequest
+            ? { available: friendsOwnPresenceReviewAvailable, preview: previewFriendsOwnPresenceRequest,
+              confirm: confirmFriendsOwnPresenceRequest, cancel: cancelFriendsOwnPresenceRequest } : undefined,
           onClear: onFriendsHistoryCleared } : undefined,
       linkDevice: linkFriendsDevice,
       recovery: friendsIdentityRecovery,
@@ -130,7 +135,7 @@ export function getFriendsProfileAccess(): FriendsProfileAccess | null {
       relayInvitation: onFriendsHistoryCleared && friendsRelayInvitationPreview && friendsRelayInvitationApply
         ? { preview: friendsRelayInvitationPreview, apply: friendsRelayInvitationApply } : undefined,
       relayCandidates: onFriendsHistoryCleared && listFriendsRelayCandidates
-        ? { list: listFriendsRelayCandidates, check: checkFriendsRelayCandidate } : undefined,
+        ? { list: listFriendsRelayCandidates, check: checkFriendsRelayCandidate, confirm: confirmFriendsRelayCandidate } : undefined,
       onPrivacyClear: onFriendsHistoryCleared,
       directory: listFriendsContacts && listFriendsRequests && onFriendsHistoryCleared
         ? { contacts: listFriendsContacts, requests: listFriendsRequests, resolveRequest: resolveFriendsRequest, onClear: onFriendsHistoryCleared,

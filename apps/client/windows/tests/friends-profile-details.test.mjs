@@ -20,7 +20,7 @@ const input = {
 };
 const expected = { ...input, nickname: 'Личный ник', bio: 'Строка\nОписание' };
 
-function context(credentials, identity = { get: async () => ({ profileId }) }) {
+function context(credentials, identity = { get: async () => ({ profileId }) }, presencePolicy) {
   const handlers = new Map();
   let epoch = 0;
   let documentEpoch = 0;
@@ -34,7 +34,7 @@ function context(credentials, identity = { get: async () => ({ profileId }) }) {
     authorized: supplied => assert.equal(supplied, event),
     captureDocument: () => capture(() => documentEpoch),
     captureForeground: () => capture(() => epoch),
-    credentials, identity,
+    credentials, identity, presencePolicy,
   });
   return {
     get: (id = profileId) => handlers.get('friends-profile-details-get')(event, id),
@@ -147,4 +147,51 @@ test('a newly opened profile waits for an earlier explicit save to finish', asyn
   finishSave();
   assert.deepEqual(await update, { status: 'locked' });
   assert.deepEqual(await refreshed, { status: 'ready', details: expected });
+});
+
+test('presence projection uses saved intent and hides late or private provider results', async () => {
+  let stored = null;
+  let calls = 0;
+  let reply = { status: 'pending-confirmation', privateProof: 'never expose' };
+  let startRead;
+  let releaseRead;
+  const readStarted = new Promise(resolve => { startRead = resolve; });
+  const readWaiting = new Promise(resolve => { releaseRead = resolve; });
+  let waitForBlur = false;
+  const api = context({
+    load: async () => stored,
+    save: async (_key, value) => { stored = value; },
+  }, undefined, async request => {
+    calls++;
+    assert.equal(request.profileId, profileId);
+    assert.deepEqual(request.details, { mode: 'invisible', shareLastActivity: false });
+    assert.equal(JSON.parse(stored).details.presence, 'invisible');
+    assert.equal(request.current(), true);
+    if (waitForBlur) {
+      assert.equal(request.save, false);
+      startRead();
+      await readWaiting;
+      assert.equal(request.current(), false);
+    } else {
+      assert.equal(request.save, calls === 1);
+    }
+    return reply;
+  });
+
+  assert.deepEqual(await api.get('b'.repeat(64)), { status: 'unavailable' });
+  assert.equal(calls, 0);
+  assert.deepEqual(await api.set(input), { status: 'ready', details: expected,
+    presencePolicy: { status: 'pending-confirmation' } });
+  reply = { status: 'invalid' };
+  assert.deepEqual(await api.get(), { status: 'ready', details: expected,
+    presencePolicy: { status: 'unavailable' } });
+  reply = undefined;
+  assert.deepEqual(await api.get(), { status: 'ready', details: expected });
+  waitForBlur = true;
+  reply = { status: 'confirmed' };
+  const read = api.get();
+  await readStarted;
+  api.blur();
+  releaseRead();
+  assert.deepEqual(await read, { status: 'locked' });
 });

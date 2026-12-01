@@ -675,7 +675,11 @@ func runRelayFirstContactElectronNativeHTTPS(t *testing.T, ctx context.Context, 
 		t.Log("native Paw requested an expired original once, received the renewed copy, and saved the exact file using Signal, SQLite and HTTPS")
 	} else if lost.historyDirect {
 		wantSubmits := 2
+		candidateRelay, _ := fixture["candidateRelay"].(map[string]any)
 		if lost.historyProfile == "profile" {
+			wantSubmits++
+		}
+		if candidateRelay != nil {
 			wantSubmits++
 		}
 		wantPackets += wantSubmits
@@ -709,6 +713,16 @@ func runRelayFirstContactElectronNativeHTTPS(t *testing.T, ctx context.Context, 
 		}
 		if lost.historyProfile == "profile-incomplete" {
 			t.Log("native Paw did not publish a profile while a current roster device lacked consent")
+		}
+		if candidateRelay != nil {
+			proposal := historyPackets[3]
+			if !validHexID(proposal.envelopeID, 64) || proposal.envelopeID == message.envelopeID ||
+				proposal.envelopeID == historyPackets[2].envelopeID || proposal.routeRevision != 1 ||
+				proposal.recipientID != recipient.ProfileID || proposal.recipientDeviceID != recipient.DeviceID ||
+				countRelayPacketDigest(packets, proposal.digest) != 1 {
+				t.Fatal("expected the signed candidate to cross A as one opaque addressed Signal ciphertext")
+			}
+			t.Log("native Paw confirmed B on both exact devices and kept A selected")
 		}
 		if lost.historyRecovery && (message.routeRevision != 1 || receipt.routeRevision != 1) {
 			t.Fatalf("restored message and receipt did not carry the first confirmed route revision: message=%d, receipt=%d",

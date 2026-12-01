@@ -12,6 +12,9 @@ const { CredentialStore } = require('../electron/credentials.cjs');
 const { openOwnDeviceRelayMailbox } = require('../electron/dm-own-device-relay-mailbox.cjs');
 const { createDMOwnDeviceSync } = require('../electron/dm-own-device-sync.cjs');
 const { createFriendsOwnPresencePolicy } = require('../electron/presence/friends-own-presence-policy.cjs');
+const { createFriendsOwnPresenceProvider } = require('../electron/presence/friends-own-presence-provider.cjs');
+const { presencePublisherFrame } = require('../electron/presence/friends-presence-publisher.cjs');
+const { dispatchFriendsOwnPresence } = require('../electron/presence/friends-own-presence-dispatch.cjs');
 const { createDMOwnDeviceBootstrap } = require('../electron/dm-own-device-bootstrap.cjs');
 const { createNativeFriendsOwnDeviceBootstrapWorker } = require('../electron/friends-native-own-device-bootstrap.cjs');
 const { registerFriendsOwnDeviceRelayIPC } = require('../electron/friends-own-device-relay-ipc.cjs');
@@ -305,6 +308,10 @@ function localMailbox(context) {
       },
     }),
     forRecipient: Object.freeze({ role: 'recipient', deviceId: recipientDeviceId, context, requireCurrent: () => true,
+      async pending() {
+        return { items: [...packets.values()].map(({ address, expiresAtMs, routeRevision }) => ({ address, expiresAtMs, routeRevision })),
+          nextCursor: null };
+      },
       async fetch(reference, { withSend }) {
         const envelopeId = validate(reference);
         let saved;
@@ -683,6 +690,89 @@ async function exercise() {
       }
     } : undefined;
     await establish({ api, writer, replica, clock, exchangePreKey, bootstrap });
+    if (process.argv.includes('--presence-dispatch')) {
+      assert.equal(input, null, 'the dispatch presence variant uses isolated in-memory transport');
+      const requestContext = { ...context, senderDeviceId: context.recipientDeviceId, recipientDeviceId: context.senderDeviceId,
+        routeRevision: context.routeRevision + 1 };
+      const requestMailbox = localMailbox(requestContext);
+      const issuer = resolver(replica, ownDevice, writer, requestContext);
+      const receiveRequest = resolver(writer, mainDevice, replica, requestContext);
+      const fields = { version: 1, profileId: context.profileId, writerDeviceId: mainDevice.deviceId, rosterHead: context.rosterHead,
+        epoch: 1, previous: null, minimumRevision: 0, validFromMs: clock() - 1, validUntilMs: context.expiresAtMs };
+      const signed = key => ({ ...fields, signature: signFrame(key, presencePublisherFrame(fields)) });
+      let designation = signed(mainDevice.privateKey);
+      let queued = 0;
+      const makeProvider = party => createFriendsOwnPresenceProvider({ identity: { get: () => profile }, devices: party.devices,
+        rosters: party.rosters, withAccess: work => work({ profileId: context.profileId, localDeviceId: party.local.deviceId,
+          storage: party.storage, signal, requireCurrent: () => active }),
+        clock, readPublisherProof: () => designation, requestTTL: 40_000, onQueued: () => { queued++; } });
+      const author = makeProvider(writer);
+      const device = makeProvider(replica);
+      const changes = { profileId: context.profileId, details: { mode: 'invisible', shareLastActivity: false }, current: () => active };
+      const unknown = { status: 'unavailable' };
+      const waiting = { status: 'pending-confirmation' };
+      assert.deepEqual(await device.profilePolicy({ ...changes, save: true }), unknown, 'the roster author cannot self-appoint');
+      designation = signed(root.privateKey);
+      assert.deepEqual(await device.profilePolicy({ ...changes, save: false }), unknown);
+      assert.equal(await replica.storage.transaction(tx => tx.getState('own-presence-publisher', context.profileId)), null);
+      assert.deepEqual(await device.profilePolicy({ ...changes, save: true }), waiting);
+      assert.equal(queued, 1);
+      await replica.storage.close();
+      replica.storage = replica.open('open');
+      assert.deepEqual(await device.profilePolicy({ ...changes, save: false }), waiting);
+      const progress = new Map(parties.map(party => [party, {}]));
+      async function poll(party, provider) {
+        const isWriter = party === writer;
+        const forward = await acquire(isWriter ? mainAuthority : replicaAuthority, isWriter ? 'sender' : 'recipient');
+        const reverse = await acquire(isWriter ? receiveRequest : issuer, isWriter ? 'recipient' : 'sender');
+        await dispatchFriendsOwnPresence({ api, storage: party.storage, provider, forward, reverse, signal, requireCurrent: () => active,
+          progress: progress.get(party), clock, async openTransport(capability) {
+            const selected = capability.context.routeRevision === context.routeRevision ? mailbox : requestMailbox;
+            return capability.role === 'sender' ? selected.forSender : selected.forRecipient;
+          } });
+      }
+      const ordinary = createDMOwnDeviceSync({ api, storage: replica.storage, capability: await acquire(issuer, 'sender'), clock });
+      const nickname = { operationId: randomBytes(16).toString('hex'), expectedRevision: 0, nickname: 'Unrelated own-device item',
+        expiresAtMs: context.expiresAtMs - 1000 };
+      assert.deepEqual(await ordinary.stageNickname(nickname), { status: 'staged', revision: 1 });
+      assert.deepEqual(await ordinary.sendPending({ transport: requestMailbox.forSender, signal }), { status: 'retry' });
+      assert.deepEqual(await ordinary.sendPending({ transport: requestMailbox.forSender, signal }), { status: 'relay-accepted', revision: 1 });
+      requestMailbox.acceptAck();
+      const unrelated = requestMailbox.reference();
+      await poll(replica, device);
+      assert.equal(requestMailbox.submits.length, 3);
+      const review = { profileId: context.profileId, requesterId: ownDevice.deviceId, current: () => active };
+      await poll(writer, author);
+      assert.equal(requestMailbox.counts()[1], 1, 'presence did not acknowledge the unrelated item');
+      const ordinaryReader = createDMOwnDeviceSync({ api, storage: writer.storage, capability: await acquire(receiveRequest, 'recipient'), clock });
+      assert.deepEqual(await ordinaryReader.receive({ reference: unrelated, transport: requestMailbox.forRecipient, signal }),
+        { status: 'applied', acknowledged: true }, 'the other consumer still decrypts the skipped Signal key');
+      await writer.storage.close();
+      writer.storage = writer.open('open');
+      const request = await author.readRequest(review);
+      assert.equal(request.status, 'pending');
+      assert.deepEqual(await device.profilePolicy({ ...changes, save: false }), waiting);
+      assert.deepEqual(await author.confirmRequest({ ...review, requestId: request.request.requestId, current: () => false }), unknown);
+      assert.equal((await author.confirmRequest({ ...review, requestId: request.request.requestId })).status, 'confirmed');
+      await poll(writer, author);
+      assert.equal(mailbox.submits.length, 1, 'lost confirmation submit retained for retry');
+      await writer.storage.close();
+      writer.storage = writer.open('open');
+      await poll(writer, author);
+      assert.deepEqual(mailbox.submits[0], mailbox.submits[1]);
+      assert.equal(mailbox.submits[0].includes(Buffer.from('invisible')), false);
+      await poll(replica, device);
+      assert.deepEqual(await device.profilePolicy({ ...changes, save: false }), { status: 'confirmed' });
+      assert.deepEqual(mailbox.counts(), [1, 0], 'confirmation is durable before the acknowledgement');
+      await replica.storage.close();
+      replica.storage = replica.open('open');
+      mailbox.acceptAck();
+      await poll(replica, device);
+      assert.deepEqual(mailbox.counts(), [1, 1], 'confirmation acknowledgement resumes without another fetch after reopening');
+      assert.deepEqual(await device.profilePolicy({ ...changes, save: false, details: { ...changes.details, mode: 'away' } }), unknown);
+      console.log('PASS root-authorized presence dispatch, pending then confirmed across two native profiles and opaque unrelated delivery');
+      return;
+    }
     if (process.argv.includes('--presence-requests')) {
       assert.equal(input, null, 'the presence variant uses isolated in-memory transport');
       const requestContext = { ...context, senderDeviceId: context.recipientDeviceId, recipientDeviceId: context.senderDeviceId,

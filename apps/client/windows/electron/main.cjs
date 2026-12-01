@@ -31,6 +31,8 @@ const { registerFriendsFirstDeviceSetupIPC } = require('./friends-first-device-s
 const { registerFriendsDeviceRosterIPC } = require('./friends-device-roster-ipc.cjs');
 const { registerFriendsOwnDeviceRelayIPC } = require('./friends-own-device-relay-ipc.cjs');
 const { createFriendsOwnDeviceRelayRuntime } = require('./friends-own-device-relay-runtime.cjs');
+const { createFriendsOwnPresenceProvider } = require('./presence/friends-own-presence-provider.cjs');
+const { registerFriendsOwnPresenceReviewIPC } = require('./friends-own-presence-review-ipc.cjs');
 const { registerFriendsDeviceLinkIPC } = require('./friends-device-link-ipc.cjs');
 const { registerFriendsRecoveryIPC } = require('./friends-recovery-ipc.cjs');
 const { createFriendsFirstContactDispatch } = require('./friends-first-contact-dispatch.cjs');
@@ -147,6 +149,7 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
   const textMutations = nativeSignal?.textMutations;
   const sharedPins = nativeSignal?.sharedPins;
   const profileExchange = nativeSignal?.profileExchange;
+  const routeDisclosure = nativeSignal?.routeDisclosure;
   const attachmentDirectory = profileId => path.join(messengerRoot, reauthorizedDirectories.get(profileId) ?? profileId, 'media');
   const nativeContext = { ...nativeSignal, identity, devices: relayDevice, rosters: rosterReader };
   const consent = nativeSignal && createFriendsNativeConsentProvider({ credentials, friendsIdentity: identity, trackRevocations: true });
@@ -163,6 +166,7 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
     ...(textMutations && { textMutations }),
     ...(sharedPins && { sharedPins }),
     ...(profileExchange && { profileExchange }),
+    ...(routeDisclosure && { routeDisclosure: { ...routeDisclosure, identity } }),
   });
   const openAlternateConsentReceiver = () =>
     createFriendsAlternateConsentReceiver({ api: nativeSignal.api, identity, devices: relayDevice, rosters: rosterReader, consent });
@@ -319,12 +323,14 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
   let clearFirstContactPreview;
   let clearOwnInvitePreview;
   let clearOwnDeviceRelayPreview;
+  let clearOwnPresenceReview;
   let clearRelayInvitationPreview;
   function revokeHistory() {
     foregroundRevision++;
     clearFirstContactPreview?.();
     clearOwnInvitePreview?.();
     clearOwnDeviceRelayPreview?.();
+    clearOwnPresenceReview?.();
     clearRelayInvitationPreview?.();
     void ownDeviceRelay?.stop();
     badges.clear();
@@ -362,11 +368,19 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
   const ownInviteCodes = messaging?.enableOwnInvites === true;
   registerFriendsSystemAccessIPC({ ipcMain, authorized, access, identity, clipboard, captureForeground,
     canQueueFirstContact: Boolean(firstContact), ownInviteCodes });
-  registerFriendsProfileDetailsIPC({ ipcMain, authorized, captureDocument: captureCurrentDocument,
-    captureForeground, identity, credentials });
   const withRelaySelection = work => history.withRelaySelectionAccess(profileId => relayDevice.get(profileId), work);
+  const ownPresence = nativeSignal?.ownDeviceSync?.presence;
+  const presence = ownPresence && createFriendsOwnPresenceProvider({
+    identity, devices: relayDevice, rosters: rosterReader, withAccess: withRelaySelection,
+    readPublisherProof: ownPresence.readPublisherProof, requestTTL: ownPresence.requestTTL,
+    onQueued: () => { ownDeviceRelay?.wake(); },
+  });
+  registerFriendsProfileDetailsIPC({ ipcMain, authorized, captureDocument: captureCurrentDocument,
+    captureForeground, identity, credentials, presencePolicy: presence?.profilePolicy });
   if (nativeSignal?.ownDeviceSync) ownDeviceRelay = createFriendsOwnDeviceRelayRuntime({ withAccess: withRelaySelection,
-    identity, devices: relayDevice, rosters: rosterReader, api: nativeSignal.api, policy: nativeSignal.ownDeviceSync, mayRun: mayRead });
+    identity, devices: relayDevice, rosters: rosterReader, api: nativeSignal.api, policy: nativeSignal.ownDeviceSync, presence, mayRun: mayRead });
+  clearOwnPresenceReview = registerFriendsOwnPresenceReviewIPC({ ipcMain, authorized, captureDocument: captureCurrentDocument,
+    captureForeground, captureAccess: access.capture, identity, devices: relayDevice, rosters: rosterReader, provider: presence });
   clearOwnDeviceRelayPreview = registerFriendsOwnDeviceRelayIPC({ ipcMain, authorized, captureDocument: captureCurrentDocument,
     captureForeground, captureAccess: access.capture, withSelectionAccess: withRelaySelection, identity, devices: relayDevice, rosters: rosterReader,
     readStatus: ownDeviceRelay?.status,
@@ -676,6 +690,16 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
     },
   });
   registerFriendsHistoryIPC({ ipcMain, authorized, history, clipboard,
+    async confirmRelayCandidate({ peerId, route }) {
+      const action = t('Подтвердить резервный Relay');
+      const result = await dialog.showMessageBox(win, { type: 'question', title: action, message: action,
+        detail: [t('ID профиля') + ' ' + peerId, t('Адрес Relay') + ' ' + route.origin,
+          t('ID Relay') + ' ' + route.relayId, t('Поколение Relay') + ' ' + route.generationId,
+          t('Отпечаток TLS') + ' ' + route.tlsFingerprint].join('\n'),
+        buttons: [t('Отмена'), action], cancelId: 0, defaultId: 0, noLink: true });
+      await new Promise(resolve => setImmediate(resolve));
+      return result.response === 1;
+    },
     captureAttachmentDocument(event) {
       // System access tracks lock/suspend and document replacement, while
       // ordinary modal blur retires only the history foreground lease.
@@ -922,6 +946,13 @@ module.exports = Object.freeze({
     const ordinaryPreKeys = nativeSignal?.ordinaryPreKeys;
     const ownDeviceSync = nativeSignal?.ownDeviceSync;
     const ownSharedPins = ownDeviceSync?.sharedPins;
+    const ownPresence = ownDeviceSync?.presence;
+    const knownOwnPresence = ownPresence !== undefined && ownPresence !== null &&
+      typeof ownPresence.readPublisherProof === 'function' && Number.isSafeInteger(ownPresence.requestTTL) &&
+      ownPresence.requestTTL > 0 && ownPresence.requestTTL <= ownDeviceSync.packetTTL;
+    if (ownPresence !== undefined && !knownOwnPresence) {
+      throw new Error('Development Friends presence publisher cannot be configured');
+    }
     const directTextTTL = nativeSignal?.directTextTTL;
     const requireCompleteTextRoster = nativeSignal?.requireCompleteTextRoster;
     const attachments = nativeSignal?.attachments;
@@ -929,6 +960,15 @@ module.exports = Object.freeze({
     const textMutations = nativeSignal?.textMutations;
     const sharedPins = nativeSignal?.sharedPins;
     const profileExchange = nativeSignal?.profileExchange;
+    const routeDisclosure = nativeSignal?.routeDisclosure;
+    if (routeDisclosure !== undefined && (!directTextTTL || inbox !== undefined ||
+        typeof routeDisclosure?.supportsPeer !== 'function' || typeof routeDisclosure.mayDisclose !== 'function' ||
+        !Number.isSafeInteger(routeDisclosure.ttlMs) || routeDisclosure.ttlMs <= 0 ||
+        (routeDisclosure.candidateConsent !== undefined && (typeof routeDisclosure.candidateConsent?.supportsPeer !== 'function' ||
+          !Number.isSafeInteger(routeDisclosure.candidateConsent.ttlMs) || routeDisclosure.candidateConsent.ttlMs <= 0 ||
+          routeDisclosure.candidateConsent.ttlMs > routeDisclosure.ttlMs)))) {
+      throw new Error('Development Friends Relay proposal cannot be configured');
+    }
     let nativeInteractive;
     if (textMutations !== undefined && (requireCompleteTextRoster !== true || inbox !== undefined ||
         typeof textMutations?.supportsPeer !== 'function')) {
@@ -1052,11 +1092,17 @@ module.exports = Object.freeze({
           textMutations: textMutations && Object.freeze({ supportsPeer: textMutations.supportsPeer.bind(textMutations) }),
           sharedPins: sharedPins && Object.freeze({ supportsPeer: sharedPins.supportsPeer.bind(sharedPins) }),
           profileExchange: nativeProfileExchange,
+          routeDisclosure: routeDisclosure && Object.freeze({ ttlMs: routeDisclosure.ttlMs,
+            supportsPeer: routeDisclosure.supportsPeer.bind(routeDisclosure), mayDisclose: routeDisclosure.mayDisclose.bind(routeDisclosure),
+            ...(routeDisclosure.candidateConsent && { candidateConsent: Object.freeze({ ttlMs: routeDisclosure.candidateConsent.ttlMs,
+              supportsPeer: routeDisclosure.candidateConsent.supportsPeer.bind(routeDisclosure.candidateConsent) }) }) }),
           attachments: attachments && Object.freeze({ fileTTL: attachments.fileTTL,
             supportsPeer: attachments.supportsPeer.bind(attachments), acceptRecoveryRequests: attachments.acceptRecoveryRequests === true,
             ...(attachments.supportsRecoveryPeer && { supportsRecoveryPeer: attachments.supportsRecoveryPeer.bind(attachments) }) }),
           ordinaryPreKeys: ordinaryPreKeys && Object.freeze({ lifetimeMs: ordinaryPreKeys.lifetimeMs, pairsPerRelay: ordinaryPreKeys.pairsPerRelay }),
           ownDeviceSync: ownDeviceSync && Object.freeze({ packetTTL: ownDeviceSync.packetTTL, preKeyTTL: ownDeviceSync.preKeyTTL,
+            ...(knownOwnPresence && { presence: Object.freeze({ readPublisherProof: ownPresence.readPublisherProof.bind(ownPresence),
+              requestTTL: ownPresence.requestTTL }) }),
             ...(ownSharedPins && { sharedPins: Object.freeze({ readApproved: ownSharedPins.readApproved.bind(ownSharedPins),
               onResult: ownSharedPins.onResult?.bind(ownSharedPins) }) }) }) }) }
           : { openWorker: openFirstContactWorker.bind(firstContactRequests),

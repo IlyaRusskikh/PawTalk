@@ -12,6 +12,7 @@ const presenceChoices = new Set(['available', 'away', 'dnd', 'invisible']);
 const unavailable = Object.freeze({ status: 'unavailable' });
 const locked = Object.freeze({ status: 'locked' });
 const invalid = Object.freeze({ status: 'invalid' });
+const presenceStatuses = new Set(['pending-confirmation', 'confirmed', 'unavailable']);
 
 function text(value, maximum, multiline = false) {
   if (typeof value !== 'string' || value.length > maximum) return undefined;
@@ -58,7 +59,7 @@ async function loadFriendsProfileDetails(credentials, profileId) {
   return readStoredDetails(await credentials.load('pawtalk:friends:profile-details:v1:' + profileId, { required: true }), profileId);
 }
 
-function registerFriendsProfileDetailsIPC({ ipcMain, authorized, captureDocument, captureForeground, identity, credentials }) {
+function registerFriendsProfileDetailsIPC({ ipcMain, authorized, captureDocument, captureForeground, identity, credentials, presencePolicy }) {
   let pendingWrite;
   function handle(channel, save) {
     ipcMain.handle(channel, async (event, ...args) => {
@@ -87,11 +88,27 @@ function registerFriendsProfileDetailsIPC({ ipcMain, authorized, captureDocument
           const stored = await loadFriendsProfileDetails(credentials, profileId);
           if (!current()) return locked;
           if (!stored) return unavailable;
-          if (!save) return { status: 'ready', details: stored };
-          // The explicit save is committed as one encrypted credential.
-          // A revoked foreground can no longer receive its result.
-          await credentials.save(key, JSON.stringify({ version: 1, profileId, details }));
-          return current() ? { status: 'ready', details } : locked;
+          const savedDetails = save ? details : stored;
+          if (save) {
+            // Save intent before publishing or requesting authorization on another device.
+            await credentials.save(key, JSON.stringify({ version: 1, profileId, details: savedDetails }));
+            if (!current()) return locked;
+          }
+          const result = { status: 'ready', details: savedDetails };
+          if (typeof presencePolicy !== 'function') return result;
+          let policy;
+          try {
+            policy = await presencePolicy({ profileId, save, current,
+              details: { mode: savedDetails.presence, shareLastActivity: savedDetails.shareLastActivity } });
+          } catch {
+            policy = unavailable;
+          }
+          if (!current()) return locked;
+          if (policy !== undefined) {
+            const status = presenceStatuses.has(policy?.status) ? policy.status : 'unavailable';
+            result.presencePolicy = { status };
+          }
+          return result;
         } catch {
           return current() ? unavailable : locked;
         }

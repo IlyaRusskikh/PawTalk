@@ -27,6 +27,11 @@ contextBridge.exposeInMainWorld('desktop', {
   friendsFirstDeviceSetupPreview: profileId => ipcRenderer.invoke('friends-first-device-setup-preview', profileId),
   friendsFirstDeviceSetupApply: token => ipcRenderer.invoke('friends-first-device-setup-apply', token),
   listFriendsOwnDevices: profileId => ipcRenderer.invoke('friends-device-roster-list', profileId),
+  friendsOwnPresenceReviewAvailable: profileId => ipcRenderer.invoke('friends-own-presence-available', profileId),
+  previewFriendsOwnPresenceRequest: (profileId, requesterId, rosterHead) =>
+    ipcRenderer.invoke('friends-own-presence-review', profileId, requesterId, rosterHead),
+  confirmFriendsOwnPresenceRequest: token => ipcRenderer.invoke('friends-own-presence-confirm', token),
+  cancelFriendsOwnPresenceRequest: token => ipcRenderer.invoke('friends-own-presence-cancel', token),
   listFriendsOwnDeviceRelays: (profileId, peerDeviceId, rosterHead, cursor) =>
     ipcRenderer.invoke('friends-own-device-relay-list', profileId, peerDeviceId, rosterHead, cursor),
   applyFriendsOwnDeviceRelay: token => ipcRenderer.invoke('friends-own-device-relay-apply', token),
@@ -56,6 +61,7 @@ contextBridge.exposeInMainWorld('desktop', {
   probeFriendsRelaySelection: (peerId, route) => ipcRenderer.invoke('friends-relay-selection-probe', { peerId, route }),
   listFriendsRelayCandidates: peerId => ipcRenderer.invoke('friends-relay-candidates-list', { peerId }),
   checkFriendsRelayCandidate: (peerId, token) => ipcRenderer.invoke('friends-relay-candidate-check', { peerId, token }),
+  confirmFriendsRelayCandidate: (peerId, token) => ipcRenderer.invoke('friends-relay-candidate-confirm', { peerId, token }),
   previewFriendsRelayRevocation: peerId => ipcRenderer.invoke('friends-relay-revoke-preview', peerId),
   applyFriendsRelayChoice: token => ipcRenderer.invoke('friends-relay-choice-apply', token),
   friendsRelayEnrollmentPreview: peerId => ipcRenderer.invoke('friends-relay-enrollment-preview', peerId),

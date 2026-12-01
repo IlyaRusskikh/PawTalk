@@ -7,7 +7,7 @@ const { readFriendsRelaySelectionFromTransaction } = require('./friends-relay-se
 const { readCurrentFriendsRelayAdmissionRecordFromTransaction } = require('./friends-relay-admissions.cjs');
 const { readFriendsDirectRouteFromTransaction } = require('./friends-consent-revocations.cjs');
 const { captureFriendsRelayCandidatePolicy, readFriendsRelayPolicyFromTransaction,
-  readFriendsRelayAutoAddFromTransaction } = require('./friends-relay-policy.cjs');
+  readFriendsRelayAutoAddFromTransaction, readFriendsRelayCandidatePolicyFromTransaction } = require('./friends-relay-policy.cjs');
 const { readCurrentFriendsRelayProposalFromTransaction } = require('./friends-relay-route-proposals.cjs');
 const { sameProposalRoute } = require('./dm-relay-route-proposal.cjs');
 const { friendsRelayCapabilityFeatures } = require('./friends-relay-capabilities.cjs');
@@ -37,7 +37,7 @@ function publicCandidate(status, snapshot) {
 
 // The automatic probe and its short-lived result are limited to the exact
 // currently verified candidate. The selected route and consent are separate.
-function createFriendsRelayCandidates({ acquireCarrier, probe, clock = Date.now }) {
+function createFriendsRelayCandidates({ acquireCarrier, probe, readSubmitted, supportsRendezvous, clock = Date.now }) {
   if (typeof acquireCarrier !== 'function' || typeof clock !== 'function' ||
       (probe !== undefined && typeof probe !== 'function')) throw new TypeError('Trusted Relay candidate inputs required');
   const running = new Set();
@@ -45,7 +45,7 @@ function createFriendsRelayCandidates({ acquireCarrier, probe, clock = Date.now 
   let automaticRunning = false;
   let nextAutomaticAt = 0;
 
-  async function operation(input, checkCompatibility, includeProof = false, automatic = false) {
+  async function operation(input, checkCompatibility, includeProof = false, automatic = false, acquire = false) {
     const { storage, profileId, deviceId, peerId, peerDeviceId, requireCurrent, signal, expected } = input;
     if (![profileId, deviceId, peerId, peerDeviceId].every(validId) || profileId === peerId ||
         typeof requireCurrent !== 'function' || !(signal instanceof AbortSignal) || typeof storage?.transaction !== 'function') return null;
@@ -67,18 +67,13 @@ function createFriendsRelayCandidates({ acquireCarrier, probe, clock = Date.now 
     let ownsAutomatic = false;
     try {
       const first = await storage.transaction(async tx => {
-        const proposal = await readCurrentFriendsRelayProposalFromTransaction(tx, { ...input, requireCurrent: current, clock: readTime });
-        if (!proposal || (expected && (expected.proof !== proposal.signature || expected.revision !== proposal.revision ||
-            !sameProposalRoute(expected.route, proposal.route))) ||
-            !current() || await readFriendsRelayAutoAddFromTransaction(tx, profileId) !== true) return null;
         const selection = await readFriendsRelaySelectionFromTransaction(tx, address);
+        if (!selection.route || await readFriendsRelayAutoAddFromTransaction(tx, profileId) !== true || !current()) return null;
         const { deniedRelayIds } = await readFriendsRelayPolicyFromTransaction(tx, profileId);
-        if (!selection.route || sameProposalRoute(selection.route, proposal.route) ||
-            deniedRelayIds.includes(proposal.route.relayId) || deniedRelayIds.includes(selection.route.relayId) || !current()) return null;
-        return { proposal, selection };
+        return deniedRelayIds.includes(selection.route.relayId) ? null : selection;
       }, () => { if (!current()) throw unavailable(); });
       if (!first || !current()) return null;
-      const { selection } = first;
+      const selection = first;
       const lease = await acquireCarrier({ profileId, peerId, peerDeviceId, route: selection.route,
         signal: lifetime, requireCurrent: current, localOnly: true });
       const inbound = nativeInteractiveScope(lease, false);
@@ -89,17 +84,32 @@ function createFriendsRelayCandidates({ acquireCarrier, probe, clock = Date.now 
         const now = readTime();
         return now !== null && now < lease.expiresAtMs && current() && lease.requireCurrent() === true;
       };
-      if (!live() || inbound.recipientAuthorization !== first.proposal.carrier) return null;
+      if (!live()) return null;
+
+      async function pickProposal(tx) {
+        const inboundProof = await readCurrentFriendsRelayProposalFromTransaction(tx, { ...input, requireCurrent: live, clock: readTime });
+        const received = inboundProof?.carrier === inbound.recipientAuthorization &&
+          (!inboundProof.rendezvous || supportsRendezvous?.(inbound.permission) === true) ? inboundProof : null;
+        const submitted = await readSubmitted?.(tx, { storage, lease, requireCurrent: live, clock: readTime });
+        // Both views choose the same proposal if the two devices sent at once.
+        if (!received?.rendezvous) return submitted ?? received;
+        const order = proof => [proof.rendezvous.id, proof.rendezvous.expiresAtMs, proof.address.senderProfileId].join('.');
+        return submitted && order(submitted) < order(received) ? submitted : received;
+      }
 
       async function snapshot(tx) {
-        if (!live() || await lease.verifyPair(tx) !== true || await readFriendsRelayAutoAddFromTransaction(tx, profileId) !== true) return null;
+        if (!live() || await lease.verifyPair(tx) !== true) return null;
+        const localPolicy = await readFriendsRelayCandidatePolicyFromTransaction(tx, profileId);
+        if (!localPolicy.enabled) return null;
         const activeSelection = await readFriendsRelaySelectionFromTransaction(tx, address);
         const { deniedRelayIds } = await readFriendsRelayPolicyFromTransaction(tx, profileId);
         if (activeSelection.revision !== selection.revision || !sameProposalRoute(activeSelection.route, selection.route) ||
             deniedRelayIds.includes(selection.route.relayId) || !live()) return null;
-        const proposal = await readCurrentFriendsRelayProposalFromTransaction(tx, { ...input, requireCurrent: live, clock: readTime });
-        if (!proposal || proposal.signature !== first.proposal.signature || proposal.carrier !== inbound.recipientAuthorization ||
-            deniedRelayIds.includes(proposal.route.relayId) || !live()) return null;
+        const proposal = await pickProposal(tx);
+        if (!proposal || sameProposalRoute(selection.route, proposal.route) ||
+            deniedRelayIds.includes(proposal.route.relayId) || !live() ||
+            (expected && (expected.proof !== proposal.signature || expected.revision !== proposal.revision ||
+              !sameProposalRoute(expected.route, proposal.route)))) return null;
         const now = readTime();
         if (now === null) return null;
         const carrier = await readFriendsDirectRouteFromTransaction(tx, { localProfileId: profileId,
@@ -121,7 +131,7 @@ function createFriendsRelayCandidates({ acquireCarrier, probe, clock = Date.now 
           candidateAdmission?.result.expiresAtMs ?? Infinity);
         if (!live() || observedAt >= expiresAtMs) return null;
         const authorization = candidateAdmission && createHash('sha256').update(signatureFrame(
-          'pawtalk-friends-relay-candidate-authority-v1', proposal.signature, String(selection.revision), ...routeFields(selection.route),
+          'pawtalk-friends-relay-candidate-authority-v1', proposal.signature, localPolicy.revision, String(selection.revision), ...routeFields(selection.route),
           inbound.permission.consentDigest, direct.binding, direct.pin, direct.authority.grantId, String(direct.authority.grantRevision),
           direct.authority.localRosterHead, direct.authority.peerRosterHead, String(active.sendRevision), String(active.receiveRevision),
           ...routeFields(proposal.route), candidateAdmission.result.grantId, String(candidateAdmission.revision),
@@ -132,24 +142,36 @@ function createFriendsRelayCandidates({ acquireCarrier, probe, clock = Date.now 
 
       const withSnapshot = work => lease.withCurrent(() => storage.transaction(async tx => {
         const state = await snapshot(tx);
-        return state && live() ? work(state) : null;
+        return state && live() ? work(state, tx) : null;
       }, () => { if (!live()) throw unavailable(); }));
       const initial = await withSnapshot(state => state);
       if (!initial || !live()) return null;
-      const projection = (status, state) => {
-        const candidate = publicCandidate(status, state);
-        return includeProof ? Object.freeze({ candidate, proof: state.proposal.signature }) : candidate;
+      const getObservation = state => {
+        const saved = observations.get(state.authorization);
+        if (saved && !saved.policy.aborted && observedAt >= saved.checkedAt &&
+            observedAt < saved.expiresAtMs && performance.now() < saved.until) return saved;
       };
+      const projection = (status, state, candidateConsent = false) => {
+        const candidate = publicCandidate(status, state);
+        return includeProof ? Object.freeze({ candidate, proof: state.proposal.signature,
+          ...(candidateConsent && state.proposal.rendezvous && { candidateConsent: true }) }) : candidate;
+      };
+      if (acquire) {
+        if (!initial.authorization || !initial.proposal.rendezvous || !getObservation(initial)?.candidateConsent ||
+            initial.proposal.revision !== input.revision || !sameProposalRoute(initial.proposal.route, input.route)) return null;
+        return Object.freeze({ binding: initial.authorization, proof: initial.proposal, expiresAtMs: initial.expiresAtMs,
+          signal: lifetime, withCurrent: work => withSnapshot((state, tx) =>
+            state.authorization === initial.authorization && getObservation(state)?.candidateConsent ? work(tx) : null) });
+      }
       if (!initial.authorization || !checkCompatibility || !probe) {
         return projection(initial.authorization ? 'pending-compatibility' : 'pending-admission', initial);
       }
       if (automatic) {
         const at = performance.now();
-        const saved = observations.get(initial.authorization);
-        if (saved && !saved.policy.aborted && observedAt >= saved.checkedAt &&
-            observedAt < saved.expiresAtMs && at < saved.until) {
+        const saved = getObservation(initial);
+        if (saved) {
           return saved.status === 'ready-to-confirm'
-            ? projection(saved.status, { ...initial, expiresAtMs: Math.min(initial.expiresAtMs, saved.expiresAtMs) })
+            ? projection(saved.status, { ...initial, expiresAtMs: Math.min(initial.expiresAtMs, saved.expiresAtMs) }, saved.candidateConsent)
             : projection(saved.status, initial);
         }
         observations.delete(initial.authorization);
@@ -177,12 +199,13 @@ function createFriendsRelayCandidates({ acquireCarrier, probe, clock = Date.now 
       ));
       if (!finished || !probeCurrent()) return null;
       const status = handoff && compatibleResult(result, initial.proposal.route) ? 'ready-to-confirm' : 'pending-compatibility';
-      if (automatic && handoff) {
+      const candidateConsent = status === 'ready-to-confirm' && result.candidateConsent === true;
+      if (handoff && (automatic || candidateConsent)) {
         const expiresAtMs = Math.min(finished.expiresAtMs, observedAt + observationTTL);
-        observations.set(finished.authorization, { status, expiresAtMs, checkedAt: observedAt,
+        observations.set(finished.authorization, { status, candidateConsent, expiresAtMs, checkedAt: observedAt,
           until: performance.now() + observationTTL, policy: policy.signal });
         if (observations.size > observationLimit) observations.delete(observations.keys().next().value);
-        if (status === 'ready-to-confirm') return projection(status, { ...finished, expiresAtMs });
+        if (status === 'ready-to-confirm') return projection(status, { ...finished, expiresAtMs }, candidateConsent);
       }
       return projection(status, finished);
     } catch {
@@ -194,7 +217,8 @@ function createFriendsRelayCandidates({ acquireCarrier, probe, clock = Date.now 
   }
 
   return Object.freeze({ read: input => operation(input, false), readBound: input => operation(input, false, true),
-    check: input => operation(input, true), automatic: input => operation(input, true, true, true) });
+    check: input => operation(input, true), checkBound: input => operation(input, true, true), automatic: input => operation(input, true, true, true),
+    acquireConsent: input => operation(input, false, false, false, true) });
 }
 
 module.exports = { createFriendsRelayCandidates };

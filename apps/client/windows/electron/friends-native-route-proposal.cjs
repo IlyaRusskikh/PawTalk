@@ -239,6 +239,19 @@ function createNativeFriendsRouteProposal({ api, devices, acquireRoute, policy, 
     });
   }
 
+  async function readSubmitted(tx, { storage, lease, requireCurrent, clock: readTime }) {
+    const outbound = nativeInteractiveScope(lease, true);
+    if (!outbound || requireCurrent() !== true || !supportsRendezvous(outbound.permission)) return null;
+    const packet = await readPacket(tx, outbound.permission);
+    const at = readTime();
+    if (!packet?.accepted || !packet.proof.rendezvous || !positive(at) || at < packet.observedAtMs ||
+        at >= packet.expiresAtMs || at >= packet.proof.rendezvous.expiresAtMs ||
+        packet.proof.carrier !== outbound.recipientAuthorization || !authorized(outbound, packet.proof.route)) return null;
+    const { localProfileId, peerProfileId } = outbound.permission;
+    const episode = await currentFriendsRouteProposalEpisode(tx, storage, localProfileId, peerProfileId, at);
+    return requireCurrent() === true && episode?.episodeId === packet.proof.episodeId ? packet.proof : null;
+  }
+
   async function read(input) {
     const { profileId, requireCurrent } = input;
     if (!isId(profileId) || typeof requireCurrent !== 'function' || requireCurrent() !== true) return null;
@@ -246,7 +259,7 @@ function createNativeFriendsRouteProposal({ api, devices, acquireRoute, policy, 
     if (device?.profileId !== profileId || requireCurrent() !== true) return null;
     return readCurrentFriendsRelayProposal({ ...input, deviceId: device.deviceId, clock });
   }
-  return Object.freeze({ stage, submit, read });
+  return Object.freeze({ stage, submit, read, readSubmitted });
 }
 
 module.exports = { createNativeFriendsRouteProposal };

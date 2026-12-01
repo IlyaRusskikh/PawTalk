@@ -10,6 +10,7 @@ const { createNativeFriendsInteractiveOutbox } = require('./friends-native-inter
 const { createNativeFriendsProfileOutbox } = require('./friends-native-profile-outbox.cjs');
 const { createNativeFriendsRouteProposal } = require('./friends-native-route-proposal.cjs');
 const { createFriendsRelayCandidates } = require('./friends-relay-candidates.cjs');
+const { createFriendsRelayCandidateConsent } = require('./friends-relay-candidate-consent.cjs');
 const { createDMProfileReceiver } = require('./dm-profile-receive.cjs');
 const { nativeInteractiveScope } = require('./friends-native-interactive-scope.cjs');
 const { reconcileSiblingConsentIntentsFromTransaction, readPendingSiblingConsentIntentsFromTransaction } = require('./friends-accepted-consent.cjs');
@@ -53,7 +54,12 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
   const profileOutbox = profileExchange && createNativeFriendsProfileOutbox({ api, devices, acquireRoute, clock,
     ...profileExchange, withRecipients: (input, work) => withTextRecipients({ ...input, reconcileMissing: false }, work) });
   const routeProposals = routeDisclosure && createNativeFriendsRouteProposal({ api, devices, acquireRoute, clock, policy: routeDisclosure });
-  const candidates = probeRelayCandidate && createFriendsRelayCandidates({ acquireCarrier: acquireRoute, probe: probeRelayCandidate, clock });
+  const candidates = probeRelayCandidate && createFriendsRelayCandidates({ acquireCarrier: acquireRoute,
+    probe: probeRelayCandidate, readSubmitted: routeProposals?.readSubmitted,
+    supportsRendezvous: permission => routeDisclosure?.candidateConsent?.supportsPeer(permission) === true, clock });
+  const candidateConsent = candidates && routeDisclosure?.candidateConsent && typeof consent.openCandidateMailbox === 'function'
+    ? createFriendsRelayCandidateConsent({ acquireCandidate: candidates.acquireConsent, openMailbox: consent.openCandidateMailbox, clock })
+    : null;
   const requestSiblingConsent = requireCompleteTextRoster && typeof consent.withTextRoster === 'function'
     ? createFriendsSiblingConsentRequestWorker({ consent, clock, confirmTransport: consent.trackRevocations === true }) : null;
   const withSiblingBundle = enableSiblingBootstrap && requestSiblingConsent && consent.trackRevocations === true
@@ -265,6 +271,36 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
     return localProfileId === profileId && peerProfileId === peerId && isCurrent(entry);
   }
 
+  async function candidateStatus(observed, request) {
+    if (!candidateConsent || observed?.candidateConsent !== true) return observed;
+    const { candidate, proof } = observed;
+    const { route, revision } = candidate;
+    const scope = { ...request, route, revision, expected: { route, revision, proof } };
+    let status = await candidateConsent.read(scope);
+    if (status.status === 'awaiting-peer-confirmation' || status.status === 'confirmed-standby') {
+      status = await candidateConsent.advance(scope);
+    }
+    if (status.status === 'unavailable') return { candidate: { ...candidate, status: 'pending-compatibility' }, proof };
+    return { ...observed, candidate: { ...status, ...(status.status === 'ready-to-confirm' && { canConfirm: true }) } };
+  }
+
+  async function prepareCandidateApproval(input) {
+    const matches = [];
+    for (const entry of entries.values()) {
+      if (!candidateEntryMatches(entry, input) || entry.snapshot.context.localDeviceId !== input.deviceId ||
+          entry.snapshot.context.peerDeviceId !== input.peerDeviceId) continue;
+      const { peerDeviceId } = entry.snapshot.context;
+      const scope = { ...input, peerDeviceId };
+      const candidate = await candidates.acquireConsent(scope);
+      if (!candidate) continue;
+      const { signature: proof, route, revision } = candidate.proof;
+      const expected = { proof, route, revision };
+      const status = await candidateConsent.read({ ...scope, expected });
+      if (status.status === 'ready-to-confirm') matches.push({ ...expected, peerDeviceId });
+    }
+    return matches.length === 1 ? matches[0] : null;
+  }
+
   async function listRelayCandidates(input) {
     const active = [...entries.values()].filter(entry => candidateEntryMatches(entry, input))
       .sort((left, right) => left.snapshot.context.peerDeviceId.localeCompare(right.snapshot.context.peerDeviceId));
@@ -279,7 +315,7 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
       const key = routeKey(observed.candidate.route);
       if (knownRoutes.has(key)) continue;
       knownRoutes.add(key);
-      results.push({ deviceId, peerDeviceId, ...observed });
+      results.push({ deviceId, peerDeviceId, ...await candidateStatus(observed, request) });
     }
     return results;
   }
@@ -721,7 +757,12 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
     ...(interactiveOutbox && { interactiveOutbox, interactiveHistoryLimits: interactive.limits.journal }),
     ...(profileOutbox && { profileExchange: Object.freeze({ ...profileOutbox, read: readPeerProfile }) }),
     ...(routeProposals && { routeProposals }),
-    ...(candidates && { relayCandidates: Object.freeze({ list: listRelayCandidates, check: candidates.check,
+    ...(candidates && { relayCandidates: Object.freeze({ list: listRelayCandidates,
+      check: async input => {
+        const observed = await candidates.checkBound(input);
+        return (await candidateStatus(observed, input))?.candidate;
+      },
+      ...(candidateConsent && { approve: candidateConsent.approve, prepareApproval: prepareCandidateApproval }),
       proposalReceived: candidates.automatic }) }),
     inbox: createNativeFriendsDirectInbox({ api, devices, acquireRoute, subscribeRoutes, clock,
       attachments: files?.incoming, interactive, profileExchange, textMutations, sharedPins, routeDisclosure }) });

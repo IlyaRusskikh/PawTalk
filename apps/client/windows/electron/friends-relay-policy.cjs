@@ -1,7 +1,10 @@
 'use strict';
 
+const { randomBytes } = require('node:crypto');
+
 const namespace = 'friends-relay-local-policy';
 const autoAddNamespace = 'friends-relay-auto-add';
+const candidatePolicyNamespace = 'friends-relay-candidate-policy';
 const maxBytes = 256 * 1024;
 const pending = new Map();
 const identifier = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
@@ -65,6 +68,21 @@ async function readFriendsRelayAutoAddFromTransaction(tx, profileId) {
   } finally { if (Buffer.isBuffer(raw)) raw.fill(0); }
 }
 
+async function readFriendsRelayCandidatePolicyFromTransaction(tx, profileId) {
+  const enabled = await readFriendsRelayAutoAddFromTransaction(tx, profileId);
+  const bytes = await tx.getState(candidatePolicyNamespace, profileId);
+  try {
+    if (enabled === null || (bytes !== null && (!Buffer.isBuffer(bytes) || bytes.length !== 16))) throw invalid();
+    return { enabled, revision: bytes?.toString('hex') ?? 'initial' };
+  } finally { if (Buffer.isBuffer(bytes)) bytes.fill(0); }
+}
+
+async function changeCandidatePolicyRevision(tx, profileId) {
+  const bytes = randomBytes(16);
+  try { await tx.putState(candidatePolicyNamespace, profileId, bytes); }
+  finally { bytes.fill(0); }
+}
+
 async function setFriendsRelayAutoAddFromTransaction(tx, profileId, enabled) {
   if (typeof enabled !== 'boolean') throw invalid();
   const current = await readFriendsRelayAutoAddFromTransaction(tx, profileId);
@@ -75,7 +93,10 @@ async function setFriendsRelayAutoAddFromTransaction(tx, profileId, enabled) {
   state.candidateController = new AbortController();
   previous.abort();
   const raw = Buffer.from([1, Number(enabled)]);
-  try { await tx.putState(autoAddNamespace, profileId, raw); }
+  try {
+    await tx.putState(autoAddNamespace, profileId, raw);
+    await changeCandidatePolicyRevision(tx, profileId);
+  }
   finally { raw.fill(0); }
   return 'updated';
 }
@@ -107,6 +128,7 @@ async function changeFriendsRelayDenylist({ storage, profileId, relayId, denied,
         state.controller = new AbortController();
         retired.abort();
         await tx.putState(namespace, profileId, raw);
+        await changeCandidatePolicyRevision(tx, profileId);
         return 'updated';
       } finally { raw.fill(0); }
     }, requireLive);
@@ -119,4 +141,4 @@ async function changeFriendsRelayDenylist({ storage, profileId, relayId, denied,
 }
 
 module.exports = { captureFriendsRelayPolicy, captureFriendsRelayCandidatePolicy, readFriendsRelayPolicyFromTransaction, friendsRelayDeniedFromTransaction,
-  readFriendsRelayAutoAddFromTransaction, setFriendsRelayAutoAddFromTransaction, changeFriendsRelayDenylist };
+  readFriendsRelayAutoAddFromTransaction, readFriendsRelayCandidatePolicyFromTransaction, setFriendsRelayAutoAddFromTransaction, changeFriendsRelayDenylist };

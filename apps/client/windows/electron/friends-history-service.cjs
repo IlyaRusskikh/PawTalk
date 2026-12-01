@@ -24,7 +24,7 @@ const { readFriendsInteractiveHistorySnapshot } = require('./friends-interactive
 const { validateFriendsInteractiveJournalLimits } = require('./friends-interactive-journal.cjs');
 const { FriendsPairStore, normalizeContactAlias, normalizeFriendsDirectoryQuery, validDraftText } = require('./friends-pair-store.cjs');
 const { readPrivateContactCardRoutes } = require('./friends-contact-card.cjs');
-const { readProposedRelayRoute } = require('./dm-relay-route-proposal.cjs');
+const { readProposedRelayRoute, sameProposalRoute } = require('./dm-relay-route-proposal.cjs');
 const { readNotificationRequest, readNotificationPreferences, writeNotificationPreferences } =
   require('./friends-notification-preferences.cjs');
 const { resolveFriendsNotificationPreferences } = require('./friends-notification-policy.cjs');
@@ -250,9 +250,11 @@ function readRelayCandidateRequest(request, check) {
 function projectRelayCandidate(candidate, now, check) {
   const { status, revision, expiresAtMs } = candidate ?? {};
   const route = readProposedRelayRoute(candidate?.route);
-  if (!route || (status !== 'pending-admission' && status !== 'pending-compatibility' && !(check && status === 'ready-to-confirm')) ||
+  if (!route || (status !== 'pending-admission' && status !== 'pending-compatibility' &&
+      !(check && ['ready-to-confirm', 'awaiting-peer-confirmation', 'confirmed-standby'].includes(status))) ||
       !Number.isSafeInteger(revision) || revision <= 0 || !Number.isSafeInteger(expiresAtMs) || expiresAtMs <= now) return null;
-  return { status, route, revision, expiresAtMs };
+  return { status, route, revision, expiresAtMs,
+    ...(status === 'ready-to-confirm' && candidate.canConfirm === true && { canConfirm: true }) };
 }
 
 async function readAlternateTextIntent(tx, slot) {
@@ -599,6 +601,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
   let relayDiagnosticsSlot;
   let relaySelectionProbe;
   let relayCandidateOperation;
+  let relayCandidateConfirmation = false;
   let revision = 0;
   let current;
   let active;
@@ -3570,6 +3573,13 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     }
   }
 
+  function relayCandidateToken(binding) {
+    const token = randomBytes(16).toString('hex');
+    relayCandidateTokens.set(token, binding);
+    if (relayCandidateTokens.size > maxRelayCandidateTokens) relayCandidateTokens.delete(relayCandidateTokens.keys().next().value);
+    return token;
+  }
+
   async function relayCandidateAction({ peerId, token }, documentCurrent, check) {
     const port = messaging?.relayCandidates;
     if (typeof port?.list !== 'function' || typeof port.check !== 'function' || relayCandidateOperation) {
@@ -3578,7 +3588,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     const epoch = revision;
     if (!allowed(epoch) || !documentCurrent()) return { status: 'locked' };
     const binding = check ? relayCandidateTokens.get(token) : undefined;
-    if (check && (!binding || binding.peerId !== peerId || binding.epoch !== epoch || !binding.documentCurrent() ||
+    if (check && (binding?.purpose !== 'check' || binding.peerId !== peerId || binding.epoch !== epoch || !binding.documentCurrent() ||
         binding.expected.expiresAtMs <= now())) return { status: 'unavailable' };
     if (check) relayCandidateTokens.delete(token);
     else clearRelayCandidates(peerId);
@@ -3598,7 +3608,12 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
             expected: binding.expected });
           if (!usable() || (await readIdentity())?.profileId !== profileId || !usable()) return { status: 'locked' };
           const candidate = projectRelayCandidate(result, now(), true);
-          return candidate ? { status: 'ready', candidate } : { status: 'unavailable' };
+          if (!candidate) return { status: 'unavailable' };
+          if (candidate.canConfirm === true) {
+            candidate.confirmationToken = relayCandidateToken({ ...binding, purpose: 'confirm',
+              expected: { ...candidate, proof: binding.expected.proof } });
+          }
+          return { status: 'ready', candidate };
         }
         const results = await port.list(scoped);
         if (!usable() || (await readIdentity())?.profileId !== profileId || !usable()) return { status: 'locked' };
@@ -3607,13 +3622,11 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         for (const { candidate, proof, deviceId, peerDeviceId } of results) {
           const expected = projectRelayCandidate(candidate, at, true);
           if (!expected) continue;
-          const token = randomBytes(16).toString('hex');
-          // Pending admission is informational and cannot start a probe.
-          if (expected.status === 'pending-compatibility' && typeof proof === 'string') {
-            relayCandidateTokens.set(token, { peerId, deviceId, peerDeviceId, profileId, epoch, documentCurrent,
-              expected: { ...expected, proof } });
-            if (relayCandidateTokens.size > maxRelayCandidateTokens) relayCandidateTokens.delete(relayCandidateTokens.keys().next().value);
-          }
+          const purpose = expected.canConfirm === true ? 'confirm' : expected.status === 'pending-compatibility' ? 'check' : null;
+          const token = purpose && typeof proof === 'string'
+            ? relayCandidateToken({ purpose, peerId, deviceId, peerDeviceId, profileId, epoch, documentCurrent,
+              expected: { ...expected, proof } })
+            : randomBytes(16).toString('hex');
           items.push({ ...expected, token });
         }
         return { status: 'ready', items };
@@ -3624,6 +3637,46 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       operation.controller.abort();
       if (relayCandidateOperation === operation) relayCandidateOperation = undefined;
     }
+  }
+
+  async function confirmRelayCandidate({ peerId, token }, documentCurrent, confirm) {
+    const port = messaging?.relayCandidates;
+    if (relayCandidateConfirmation || typeof port?.prepareApproval !== 'function' || typeof port.approve !== 'function' ||
+        typeof messaging?.outbox?.getDeviceId !== 'function' || typeof confirm !== 'function') return { status: 'unavailable' };
+    const binding = relayCandidateTokens.get(token);
+    const liveDocument = () => documentCurrent() && binding.documentCurrent();
+    if (binding?.purpose !== 'confirm' || binding.peerId !== peerId || binding.epoch !== revision ||
+        !liveDocument() || binding.expected.expiresAtMs <= now()) return { status: 'unavailable' };
+    relayCandidateTokens.delete(token);
+    relayCandidateConfirmation = true;
+    const { expected, peerDeviceId } = binding;
+    const withAccess = work => withRelaySelectionAccess(async profileId => {
+      const deviceId = await messaging.outbox.getDeviceId({ profileId });
+      return { profileId, deviceId };
+    }, ({ storage, profileId, localDeviceId: deviceId, signal, requireCurrent }) => {
+      const current = () => liveDocument() && requireCurrent() && expected.expiresAtMs > now();
+      return current() && profileId === binding.profileId && deviceId === binding.deviceId
+        ? work({ peerId, route: expected.route, revision: expected.revision,
+          storage, profileId, deviceId, peerDeviceId, signal, expected, requireCurrent: current })
+        : null;
+    });
+    try {
+      const prepared = await withAccess(async scope => {
+        const current = await port.prepareApproval(scope);
+        return current?.proof === expected.proof && current?.peerDeviceId === peerDeviceId &&
+          current.revision === expected.revision && sameProposalRoute(current.route, expected.route) && scope.requireCurrent();
+      });
+      if (!documentCurrent()) return { status: 'locked' };
+      if (!prepared) return { status: 'unavailable' };
+      if (!await confirm({ peerId, route: expected.route })) return { status: 'cancelled' };
+      if (!documentCurrent()) return { status: 'locked' };
+      const authorized = await withAccess(port.approve);
+      if (!documentCurrent()) return { status: 'locked' };
+      const candidate = projectRelayCandidate(authorized, now(), true);
+      return candidate ? { status: 'ready', candidate } : { status: 'unavailable' };
+    } catch {
+      return { status: documentCurrent() ? 'unavailable' : 'locked' };
+    } finally { relayCandidateConfirmation = false; }
   }
 
   async function peerProfileAction({ peerId }, documentCurrent, action = 'read') {
@@ -3872,6 +3925,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     probeRelaySelection,
     listRelayCandidates: (input, scope) => relayCandidateAction(input, scope, false),
     checkRelayCandidate: (input, scope) => relayCandidateAction(input, scope, true),
+    confirmRelayCandidate,
     getPeerProfile: (input, confirm) => peerProfileAction(input, confirm),
     shareProfile: (input, confirm) => peerProfileAction(input, confirm, 'share'),
     getProfilePublication: (input, confirm) => peerProfileAction(input, confirm, 'progress'),
@@ -3888,7 +3942,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
   });
 }
 
-function registerFriendsHistoryIPC({ ipcMain, authorized, history, clipboard, captureAttachmentDocument }) {
+function registerFriendsHistoryIPC({ ipcMain, authorized, history, clipboard, captureAttachmentDocument, confirmRelayCandidate }) {
   for (const [channel, method, arity] of [
     ['friends-history-read', 'read', 1],
     ['friends-history-search', 'search', 1],
@@ -3951,6 +4005,19 @@ function registerFriendsHistoryIPC({ ipcMain, authorized, history, clipboard, ca
       return document.confirm() ? result : { status: 'locked' };
     });
   }
+  ipcMain.handle('friends-relay-candidate-confirm', async (event, ...args) => {
+    authorized(event);
+    const input = args.length === 1 ? readRelayCandidateRequest(args[0], true) : null;
+    if (!input) return { status: 'invalid-request' };
+    if (!captureAttachmentDocument || typeof history.confirmRelayCandidate !== 'function' ||
+        typeof confirmRelayCandidate !== 'function') return { status: 'unavailable' };
+    let document;
+    try { document = captureAttachmentDocument(event); } catch { return { status: 'locked' }; }
+    if (!document.confirm()) return { status: 'locked' };
+    const result = await history.confirmRelayCandidate(input, document.confirm, confirmRelayCandidate);
+    authorized(event);
+    return document.confirm() ? result : { status: 'locked' };
+  });
   ipcMain.handle('friends-conversation-retry-text', async (event, ...args) => {
     authorized(event);
     if (args.length !== 1) return { status: 'invalid-request' };

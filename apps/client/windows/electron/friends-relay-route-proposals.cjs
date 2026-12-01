@@ -61,7 +61,8 @@ async function readRelayRouteProposalReceipt(tx, address) {
   return record?.recent.find(entry => entry.envelopeId === address.envelopeId) ?? null;
 }
 
-function createFriendsRelayProposalReceiver({ storage, address: input, carrier, carrierRoute, requireCurrent, verifyPair, clock }) {
+function createFriendsRelayProposalReceiver({ storage, address: input, carrier, carrierRoute, requireCurrent, verifyPair,
+  supportsRendezvous = () => true, clock }) {
   const address = copyDMAddress(input);
   async function current(tx) {
     if (requireCurrent() !== true || await verifyPair(tx) !== true) throw invalid();
@@ -73,7 +74,7 @@ function createFriendsRelayProposalReceiver({ storage, address: input, carrier, 
   async function stage(tx, target, plaintext, digest, envelopeExpiresAtMs) {
     const state = await current(tx);
     const proof = decodeRelayRouteProposal(plaintext);
-    if (!proof || !validAddress(target, address) || !validAddress(proof.address, address) ||
+    if (!proof || (proof.rendezvous && supportsRendezvous() !== true) || !validAddress(target, address) || !validAddress(proof.address, address) ||
         proof.root !== state.root || proof.episodeId !== state.episodeId || proof.carrier !== carrier ||
         sameProposalRoute(proof.route, carrierRoute) || !validTime(envelopeExpiresAtMs) || envelopeExpiresAtMs <= state.now ||
         envelopeExpiresAtMs > proof.expiresAtMs || proof.issuedAtMs > state.now + 30_000 || !isId(digest)) throw invalid();

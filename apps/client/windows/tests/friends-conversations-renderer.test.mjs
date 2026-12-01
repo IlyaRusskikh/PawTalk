@@ -2535,7 +2535,7 @@ async function run() {
   delete window.desktop.readFriendsRelayDiagnostics;
 
   const relayLists = [], relayPreviews = [], relayChanges = [], relayProbes = [];
-  const candidateLists = [], candidateChecks = [];
+  const candidateLists = [], candidateChecks = [], candidateConfirmations = [];
   const denyChanges = [], relayReports = [], autoAddChanges = [];
   let deniedRelays = [];
   let autoAdd = true;
@@ -2543,10 +2543,12 @@ async function run() {
   const node = { peerProfileId:peerId, alias:'Confirmed contact', route };
   const relayMethods = Object.fromEntries(['listFriendsRelaySelections','probeFriendsRelaySelection','inspectFriendsContactCard','previewFriendsRelayChoices',
     'previewFriendsRelayRevocation','applyFriendsRelayChoice','readFriendsRelayDenylist','changeFriendsRelayDenylist',
-    'copyFriendsRelayReport','setFriendsRelayAutoAdd','listFriendsRelayCandidates','checkFriendsRelayCandidate'].map(key => [key, window.desktop[key]]));
+    'copyFriendsRelayReport','setFriendsRelayAutoAdd','listFriendsRelayCandidates','checkFriendsRelayCandidate',
+    'confirmFriendsRelayCandidate'].map(key => [key, window.desktop[key]]));
   window.desktop.listFriendsRelaySelections = (...args) => deferred(relayLists, args);
   window.desktop.listFriendsRelayCandidates = (...args) => deferred(candidateLists, args);
   window.desktop.checkFriendsRelayCandidate = (...args) => deferred(candidateChecks, args);
+  window.desktop.confirmFriendsRelayCandidate = (...args) => deferred(candidateConfirmations, args);
   window.desktop.probeFriendsRelaySelection = (...args) => deferred(relayProbes, args);
   window.desktop.inspectFriendsContactCard = () => Promise.resolve({ status:'invalid-card' });
   window.desktop.previewFriendsRelayChoices = () => Promise.resolve({ status:'none' });
@@ -2630,11 +2632,13 @@ async function run() {
   window.desktop.getLanguage = async () => 'en';
   await initializeLanguage();
   candidateTrigger.click();
-  (await request(candidateLists, 3, [peerId])).resolve({ status:'ready', items:[{ token:'english-check', ...candidate }] });
+  (await request(candidateLists, 3, [peerId])).resolve({ status:'ready', items:[{ token:'english-check', ...candidate },
+    { ...autoReady, canConfirm:true, token:'english-approval' }] });
   const englishSuggestions = await until(() => document.querySelector('dialog[open][aria-label="Relay suggestions"]'),
     'English suggestion title is missing');
   await until(() => englishSuggestions.textContent.includes('Compatibility unverified'), 'English compatibility state is missing');
-  check(englishSuggestions.textContent.includes('Primary route') && englishSuggestions.textContent.includes('Check compatibility'),
+  check(englishSuggestions.textContent.includes('Primary route') && englishSuggestions.textContent.includes('Check compatibility') &&
+    englishSuggestions.textContent.includes('Approve connection') && candidateConfirmations.length === 0,
     'English suggestion controls fell back to Russian');
   [...englishSuggestions.querySelectorAll('button')].find(item => item.textContent.trim() === 'Refresh suggestions').click();
   (await request(candidateLists, 4, [peerId])).resolve({ status:'locked' });
@@ -2644,6 +2648,35 @@ async function run() {
   await initializeLanguage();
   englishSuggestions.dispatchEvent(new Event('cancel', { bubbles:true, cancelable:true }));
   await until(() => !englishSuggestions.isConnected && document.activeElement === candidateTrigger, 'Closing translated suggestions lost focus');
+  candidateTrigger.click();
+  (await request(candidateLists, 5, [peerId])).resolve({ status:'ready', items:[{ ...autoReady, canConfirm:true, token:'first-approval' }] });
+  const authorizeCandidate = await until(() => suggestionButton('Подтвердить подключение'), 'Qualified explicit confirmation was missing');
+  authorizeCandidate.focus();
+  authorizeCandidate.click();
+  const declinedCandidate = await request(candidateConfirmations, 0, [peerId, 'first-approval']);
+  authorizeCandidate.click();
+  check(candidateConfirmations.length === 1, 'Confirmation triggered more than one approval');
+  declinedCandidate.resolve({ status:'cancelled' });
+  await until(() => !suggestionButton('Подтвердить подключение'), 'Cancelled action left a consumed token usable');
+  suggestionButton('Обновить предложения').click();
+  (await request(candidateLists, 6, [peerId])).resolve({ status:'ready', items:[{ ...autoReady, canConfirm:true, token:'second-approval' }] });
+  (await until(() => suggestionButton('Подтвердить подключение'), 'Refreshing did not give a new approval')).click();
+  (await request(candidateConfirmations, 1, [peerId, 'second-approval'])).resolve({ status:'ready',
+    candidate:{ ...autoReady, status:'awaiting-peer-confirmation' } });
+  await until(() => suggestionRow(autoReady.route.origin)?.textContent.includes('Ожидаем подтверждения на обоих устройствах'),
+    'First confirmation was shown as ready delivery');
+  check(!suggestionButton('Подтвердить подключение') && document.activeElement === suggestionButton('Обновить предложения'),
+    'Waiting on an existing approval offered another consent or stranded focus');
+  await delay(5_100);
+  check(candidateConfirmations.length === 2 && suggestions().textContent.includes('Ожидаем подтверждения на обоих устройствах'),
+    'Quiet status refresh requested a new approval or hid the pending route');
+  (await request(candidateLists, 7, [peerId])).resolve({ status:'ready', items:[{ ...autoReady, status:'confirmed-standby' }] });
+  await until(() => suggestionRow(autoReady.route.origin)?.textContent.includes('Подтверждён на обоих устройствах'),
+    'Bilateral confirmation was not displayed');
+  check(suggestions().textContent.includes('Основной маршрут ' + node.route.origin) && relayChanges.length === 0 &&
+    nodeCount().textContent.trim() === '0/1', 'Bilateral confirmation changed the selected route or available node count');
+  suggestions().dispatchEvent(new Event('cancel', { bubbles:true, cancelable:true }));
+  await until(() => !suggestions() && document.activeElement === candidateTrigger, 'Closing confirmed suggestions lost focus');
   const autoChoice = await until(() => [...profile().querySelectorAll('label.toggle-row')]
     .find(label => label.textContent.includes('Автоматически добавлять Relay для друзей'))?.querySelector('input'),
   'The automatic Relay selection preference did not load');

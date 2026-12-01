@@ -75,8 +75,12 @@ func testRelayMailboxClientHTTPSWithConsent(t *testing.T, friendRequest bool, fa
 	historyFiles := nativeHistoryMode == "attachments" || recoverAfterExpiry
 	historyInteractive := nativeHistoryMode == "interactive"
 	var historyProfile string
+	var candidateRelay map[string]any
 	if nativeHistoryMode == "profile" || nativeHistoryMode == "profile-incomplete" {
 		historyProfile = nativeHistoryMode
+	}
+	if nativeHistoryMode == "profile-candidate-consent" {
+		historyProfile = "profile"
 	}
 	fanoutInteractive := nativeHistoryMode == "fanout-interactive"
 	fanoutReadReceipts := nativeHistoryMode == "fanout-read-receipts"
@@ -130,6 +134,9 @@ func testRelayMailboxClientHTTPSWithConsent(t *testing.T, friendRequest bool, fa
 		recipientDevices = nil
 	}
 	recipientProof := signTestRelayRoster(t, recipient.root, recipient.device, verifiedRelayRoster{}, now, recipientDevices...)
+	if nativeHistoryMode == "profile-candidate-consent" {
+		candidateRelay = newNativeDisclosedCandidateRelay(t, ctx, now, senderProof, recipientProof)
+	}
 	senderRoster, recipientRoster := verifiedTestRelayRoster(t, senderProof), verifiedTestRelayRoster(t, recipientProof)
 	const senderGrantID, recipientGrantID, foreignGrantID = "https-sender-grant", "https-recipient-grant", "https-foreign-grant"
 	foreign := newTestMemberSigner(64)
@@ -438,6 +445,7 @@ func testRelayMailboxClientHTTPSWithConsent(t *testing.T, friendRequest bool, fa
 			"recoverAfterExpiry":  recoverAfterExpiry,
 			"historyInteractive":  historyInteractive,
 			"historyProfile":      historyProfile,
+			"candidateRelay":      candidateRelay,
 			"retryResolution":     embeddedLive,
 			"clockAdvanceMs":      clockAdvance.Milliseconds(),
 		})

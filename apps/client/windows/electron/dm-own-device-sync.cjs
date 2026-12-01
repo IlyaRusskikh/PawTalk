@@ -355,13 +355,14 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
     try {
       return await writer(delivery, expiresAtMs, async tx => {
         const previous = await readState(tx, outbox, key, readSent);
+        const retrying = previous?.operationId === operationId && (!presence || previous.expiresAtMs > current(expiresAtMs));
         const revisionFloor = presence
-          ? previous?.operationId === operationId ? previous.revision - 1 : previous?.revision ?? 0 : expectedRevision;
+          ? retrying ? previous.revision - 1 : previous?.revision ?? 0 : expectedRevision;
         if (!positive(revisionFloor + 1)) return unavailable;
         const snap = await prepare(tx);
         if (snap === null) return unavailable;
         const bodyDigest = presence ? digest(JSON.stringify(snap)) : pin ? snap.eventId : historyScope ? snap.snapshotDigest : digest(snap);
-        if (previous?.operationId === operationId) {
+        if (retrying) {
           return previous.revision === revisionFloor + 1 && previous.binding === binding && previous.expiresAtMs === expiresAtMs &&
             previous.bodyDigest === bodyDigest ? { status: 'already-staged', revision: previous.revision } : unavailable;
         }

@@ -11,7 +11,7 @@ const idleDelayMs = 30000;
 const maxPassesBeforeRotation = 2;
 
 function createFriendsOwnDeviceRelayRuntime({ withAccess, identity, devices, rosters, api, policy,
-  mayRun, clock = Date.now, openTLS, openWorker = createNativeFriendsOwnDeviceBootstrapWorker }) {
+  mayRun, presence, clock = Date.now, openTLS, openWorker = createNativeFriendsOwnDeviceBootstrapWorker }) {
   const statuses = new Map();
   let running;
   const keyFor = ({ profileId, localDeviceId, peerDeviceId }) => [profileId, localDeviceId, peerDeviceId].join('.');
@@ -30,6 +30,7 @@ function createFriendsOwnDeviceRelayRuntime({ withAccess, identity, devices, ros
     const { profileId, localDeviceId, storage } = scope;
     let active;
     let after;
+    const presenceProgress = new Map();
 
     async function closeWorker() {
       const previous = active;
@@ -79,6 +80,7 @@ function createFriendsOwnDeviceRelayRuntime({ withAccess, identity, devices, ros
       const previous = statuses.get(candidate.key);
       const failures = matches(previous, candidate) ? previous.failures ?? 0 : 0;
       let nextAt = Infinity;
+      if (presence && admission && status === 'ready') nextAt = clock() + idleDelayMs;
       if (admission && status !== 'ready') {
         const now = clock();
         if (Number.isSafeInteger(now) && now > 0) {
@@ -98,9 +100,11 @@ function createFriendsOwnDeviceRelayRuntime({ withAccess, identity, devices, ros
       const workerSignal = AbortSignal.any([signal, controller.signal, ...(policySignal ? [policySignal] : [])]);
       const current = () => live() && !workerSignal.aborted && clock() < roster.expiresAtMs &&
         clock() < candidate.admission.expiresAtMs;
+      if (presence && !presenceProgress.has(candidate.key)) presenceProgress.set(candidate.key, {});
       const worker = await openWorker({ identity, devices, rosters, api, storage, clock, openTLS,
         packetTTL: policy.packetTTL, preKeyTTL: policy.preKeyTTL, signal: workerSignal,
         ...(policy.sharedPins && { sharedPinPolicy: policy.sharedPins }),
+        ...(presence && { presencePolicy: presence, presenceProgress: presenceProgress.get(candidate.key) }),
         selection: { profileId, deviceId: localDeviceId, peerDeviceId, route: choice.route, requireCurrent: current,
           withCurrent: work => retainOwnDeviceRelayChoice({ ...scope, requireCurrent: current }, peerDeviceId, choice, async () => {
             const checked = await withOwnDeviceRelayRoster({ scope: { ...scope, requireCurrent: current }, rosters,
@@ -116,7 +120,9 @@ function createFriendsOwnDeviceRelayRuntime({ withAccess, identity, devices, ros
     }
 
     lifecycle.retire = peerDeviceId => {
-      statuses.delete(keyFor({ profileId, localDeviceId, peerDeviceId }));
+      const key = keyFor({ profileId, localDeviceId, peerDeviceId });
+      statuses.delete(key);
+      presenceProgress.delete(key);
       if (active?.candidate.peerDeviceId === peerDeviceId) active.controller.abort();
     };
     try {
@@ -126,13 +132,14 @@ function createFriendsOwnDeviceRelayRuntime({ withAccess, identity, devices, ros
         if (!live()) break;
         const visible = new Set(candidates.map(candidate => candidate.key));
         for (const key of statuses.keys()) if (!visible.has(key)) statuses.delete(key);
+        for (const key of presenceProgress.keys()) if (!visible.has(key)) presenceProgress.delete(key);
         const pending = candidates.filter(candidate => {
           const previous = statuses.get(candidate.key);
           if (!candidate.admission) {
             observe(candidate, 'unavailable');
             return false;
           }
-          return !matches(previous, candidate) || previous.status !== 'ready';
+          return presence || !matches(previous, candidate) || previous.status !== 'ready';
         });
         const now = clock();
         const due = pending.filter(candidate => {
@@ -175,6 +182,9 @@ function createFriendsOwnDeviceRelayRuntime({ withAccess, identity, devices, ros
   function wake(peerDeviceId) {
     if (!mayRun()) return;
     if (peerDeviceId && running) running.retire?.(peerDeviceId);
+    if (presence && !peerDeviceId) {
+      for (const state of statuses.values()) if (state.status === 'ready') state.nextAt = 0;
+    }
     if (running) {
       running.dirty = true;
       running.resume?.();

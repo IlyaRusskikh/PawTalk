@@ -11,6 +11,7 @@ const { createAdmittedOwnDeviceSyncPermissionReader } = require('./friends-nativ
 const { acquireNativeFriendsRequestRoute } = require('./friends-native-request-route.cjs');
 const { FriendsRelayAdmissions } = require('./friends-relay-admissions.cjs');
 const { prepareFriendsSignalPreKey, markFriendsSignalPreKeyPublished } = require('./friends-signal-prekey-pool.cjs');
+const { dispatchFriendsOwnPresence } = require('./presence/friends-own-presence-dispatch.cjs');
 
 const unavailable = Object.freeze({ status: 'unavailable' });
 const awaitingPermission = Object.freeze({ status: 'awaiting-permission' });
@@ -25,7 +26,8 @@ const deadlineAfter = (now, span) => now + Math.min(span, Number.MAX_SAFE_INTEGE
 // Main supplies the current independently selected route and both confirmed
 // device IDs. Nothing here derives a selection from a roster or an admission.
 async function createNativeFriendsOwnDeviceBootstrapWorker({ identity, devices, rosters, api, storage,
-  selection, packetTTL, preKeyTTL, sharedPinPolicy, signal: lifetime, clock = Date.now, openTLS } = {}) {
+  selection, packetTTL, preKeyTTL, sharedPinPolicy, presencePolicy, presenceProgress = {},
+  signal: lifetime, clock = Date.now, openTLS } = {}) {
   const { profileId, deviceId, peerDeviceId, requireCurrent, withCurrent } = selection ?? {};
   const route = readPrivateContactCardRoutes([selection?.route])?.[0];
   if (!route || ![profileId, deviceId, peerDeviceId, route.generationId].every(isId) || deviceId === peerDeviceId ||
@@ -106,19 +108,26 @@ async function createNativeFriendsOwnDeviceBootstrapWorker({ identity, devices, 
 
   async function finishReady(session) {
     try {
+      async function openTransport(capability) {
+        if (!live() || session !== active) return null;
+        const field = capability.role === 'sender' ? 'outbound' : 'inbound';
+        if (session[field]?.requireCurrent()) return session[field];
+        session[field]?.close();
+        session[field] = await openOwnDeviceRelayMailbox({ capability, devices, openTLS, signal, clock });
+        return live() && session === active ? session[field] : null;
+      }
+      if (presencePolicy && typeof presencePolicy.openPresence === 'function') {
+        try {
+          await dispatchFriendsOwnPresence({ api, storage, provider: presencePolicy, forward: session.forward, reverse: session.reverse,
+            signal, requireCurrent: () => live() && session === active, openTransport, progress: presenceProgress, clock });
+        } catch { /* Optional presence work must not restart own-device setup. */ }
+      }
       if (sharedPinPolicy && typeof sharedPinPolicy.readApproved === 'function') {
         for (const capability of [session.forward, session.reverse]) {
           if (!live() || session !== active) break;
           try {
             const result = await runApprovedOwnSharedPin({ api, storage, capability, signal, clock,
-              readApproved: sharedPinPolicy.readApproved, async openTransport() {
-                if (!live() || session !== active) return null;
-                const field = capability.role === 'sender' ? 'outbound' : 'inbound';
-                if (session[field]?.requireCurrent()) return session[field];
-                session[field]?.close();
-                session[field] = await openOwnDeviceRelayMailbox({ capability, devices, openTLS, signal, clock });
-                return live() && session === active ? session[field] : null;
-              } });
+              readApproved: sharedPinPolicy.readApproved, openTransport: () => openTransport(capability) });
             if (live() && session === active && result.status !== 'unavailable') {
               await sharedPinPolicy.onResult?.({ context: capability.context, role: capability.role, result });
             }

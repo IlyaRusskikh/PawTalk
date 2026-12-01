@@ -154,6 +154,10 @@ function createFriendsOwnPresencePolicy({ storage, profileId, deviceId, authoriz
         ? { status: 'confirmed', policy: previous.policy } : unavailable);
   }
 
+  function readRevision({ requireCurrent }) {
+    return transaction(requireCurrent, (_tx, previous) => Math.max(previous?.policy.revision ?? 0, authorization.minimumRevision));
+  }
+
   function liveRequest(row, now) {
     return row && row.authorizationDigest === authorizationDigest && now < row.expiresAtMs;
   }
@@ -237,7 +241,7 @@ function createFriendsOwnPresencePolicy({ storage, profileId, deviceId, authoriz
     assertRequestTransportCurrent(capability, 'sender', requireCurrent, expiresAtMs);
     const row = (await loadRequests(tx)).get(deviceId);
     const now = assertRequestTransportCurrent(capability, 'sender', requireCurrent, expiresAtMs);
-    return liveRequest(row, now) && !row.confirmed && row.request.requestId === operationId && row.expiresAtMs === expiresAtMs
+    return liveRequest(row, now) && !row.confirmed && row.request.requestId === operationId && expiresAtMs <= row.expiresAtMs
       ? row.request : null;
   }
 
@@ -328,7 +332,7 @@ function createFriendsOwnPresencePolicy({ storage, profileId, deviceId, authoriz
     return { status: 'applied' };
   }
 
-  const service = Object.freeze({ authorization, assertTransportCurrent, confirm, readConfirmed, readForSendFromTransaction,
+  const service = Object.freeze({ authorization, assertTransportCurrent, confirm, readConfirmed, readRevision, readForSendFromTransaction,
     stageReceivedFromTransaction, queueRequest, readPending, confirmPending, readRequestForSend, stageReceivedRequest,
     assertRequestTransportCurrent, readConfirmationForSend, stageReceivedConfirmation });
   policyServices.add(service);

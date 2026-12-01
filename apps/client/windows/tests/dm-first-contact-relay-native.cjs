@@ -32,7 +32,7 @@ const { createNativeFriendsTargetLookup } = require('../electron/friends-native-
 const { FriendsPairStore } = require('../electron/friends-pair-store.cjs');
 const { FriendsRelayAdmissions } = require('../electron/friends-relay-admissions.cjs');
 const { FriendsRelaySelections } = require('../electron/friends-relay-selections.cjs');
-const { friendsRelayCapabilityFeatures } = require('../electron/friends-relay-capabilities.cjs');
+const { friendsRelayCapabilityFeatures, probeFriendsRelayCapabilities } = require('../electron/friends-relay-capabilities.cjs');
 const { readCurrentFriendsRelayProposalFromTransaction } = require('../electron/friends-relay-route-proposals.cjs');
 const { setFriendsRelayAutoAddFromTransaction } = require('../electron/friends-relay-policy.cjs');
 const { saveReceivedFriendsFile, previewReceivedFriendsFile, thumbnailReceivedFriendsFile } = require('../electron/friends-received-file-store.cjs');
@@ -468,7 +468,7 @@ async function verifySharedProfile({ sender, recipient, senderHistory, recipient
 
 async function acceptNativeRequest({ api, sender, recipient, route, requestId, signal, openTLS, bilateralConsent, revokeConsent,
   selectionRevocation, historyDirect, historyRecovery, historyFiles, recoverAfterExpiry, historyInteractive, historyProfile,
-  clockAdvanceMs, returnSelectionMode }) {
+  clockAdvanceMs, returnSelectionMode, candidateRelay }) {
   const createActions = party => createNativeFriendsRequestActions({ identity: party.identity, devices: party.devices,
     rosters: party.rosters, api, policy, maximumRequests, clock, openTLS,
     requireSelectedConsentRoute: bilateralConsent || !!returnSelectionMode });
@@ -477,18 +477,29 @@ async function acceptNativeRequest({ api, sender, recipient, route, requestId, s
   let revocationSettled = false;
   let revocationError = '';
   const observations = new Map();
-  const qualifyRouteProposal = historyProfile === 'profile' && process.env.PAWTALK_TEST_RELAY_ROUTE_PROPOSAL === '1';
+  const qualifyRouteProposal = historyProfile === 'profile' && (candidateRelay || process.env.PAWTALK_TEST_RELAY_ROUTE_PROPOSAL === '1');
   const proposalPorts = new Map();
-  const candidate = { origin: 'https://proposed-relay.pawtalk.net', relayId: '4'.repeat(64), generationId: '5'.repeat(64),
+  const candidatePorts = new Map();
+  const candidate = candidateRelay?.route ?? { origin: 'https://proposed-relay.pawtalk.net', relayId: '4'.repeat(64), generationId: '5'.repeat(64),
     tlsFingerprint: '6'.repeat(64) };
+  const candidateTLS = candidateRelay && fixtureTLS(candidateRelay, candidate.origin, candidate.tlsFingerprint, { pinOnly: true });
+  const candidateConsentTTL = candidateRelay ? 30_000 : 12_000;
+  let candidateAuthenticatedOpens = 0;
   let discloseCandidate = false;
   let candidateProbeHandoffs = 0;
   const authoredInteractive = new Map();
   const profileDetails = { nickname: 'Paw QA Profile', bio: 'Native HTTPS', customStatus: 'Hello', avatar: null };
   const attachment = historyFiles ? historyAttachments(sender, recipient, route, observations, recoverAfterExpiry) : undefined;
   const createConsent = party => {
+    const qualifiedTLS = candidateTLS ? (origin, fingerprint, options) => {
+      if (origin === candidate.origin) {
+        candidateAuthenticatedOpens++;
+        return candidateTLS(origin, fingerprint, options);
+      }
+      return openTLS(origin, fingerprint, options);
+    } : openTLS;
     const provider = createFriendsNativeConsentProvider({ credentials: party.credentials, friendsIdentity: party.identity,
-      now: clock, openTLS, trackRevocations: revokeConsent || historyDirect });
+      now: clock, openTLS: qualifiedTLS, trackRevocations: revokeConsent || historyDirect });
     return {
       ...provider,
       authorize: input => party === sender || allowRecipientConsent ? provider.authorize(input) : null,
@@ -530,14 +541,15 @@ async function acceptNativeRequest({ api, sender, recipient, route, requestId, s
     const readOwnProfileDetails = historyProfile
       ? async () => ({ ...profileDetails, presence: 'invisible', shareLastActivity: false }) : undefined;
     const messaging = createNativeFriendsDirectMessaging({ api, devices: party.devices, consent, interactive, profileExchange,
-      ...(qualifyRouteProposal && { routeDisclosure: { identity: party.identity, ttlMs: 15_000,
-        candidateConsent: { ttlMs: 12_000, supportsPeer: permission => permission.peerProfileId ===
+      ...(qualifyRouteProposal && { routeDisclosure: { identity: party.identity, ttlMs: Math.max(15_000, candidateConsentTTL),
+        candidateConsent: { ttlMs: candidateConsentTTL, supportsPeer: permission => permission.peerProfileId ===
           (party === sender ? recipient : sender).local.profileId },
         supportsPeer: permission => permission.peerProfileId === (party === sender ? recipient : sender).local.profileId &&
           permission.peerDeviceId === (party === sender ? recipient : sender).local.deviceId &&
           permission.route.relayId === route.relayId,
         mayDisclose: (_permission, proposed) => party === sender && discloseCandidate && proposed.relayId === candidate.relayId,
-      }, async probeRelayCandidate({ route: requested, requireCurrent, withSend }) {
+      }, async probeRelayCandidate({ route: requested, requireCurrent, withSend, signal }) {
+        if (candidateTLS) return probeFriendsRelayCapabilities({ route: requested, requireCurrent, withSend, signal, openTLS: candidateTLS });
         assert.equal(party, recipient);
         assert.deepEqual(requested, candidate);
         assert.equal(requireCurrent(), true);
@@ -546,6 +558,7 @@ async function acceptNativeRequest({ api, sender, recipient, route, requestId, s
       } }),
       textTTL: historyRecovery || recoverAfterExpiry ? 30_000 : 15_000, ...(attachment && { attachments: attachment.transport(party) }), clock });
     if (messaging.routeProposals) proposalPorts.set(party, messaging.routeProposals);
+    if (messaging.relayCandidates) candidatePorts.set(party, messaging.relayCandidates);
     const acceptedConsent = { ...messaging.acceptedConsent, async onActiveSnapshot(input) {
       await messaging.acceptedConsent.onActiveSnapshot(input);
       consent.onActiveSnapshot(input);
@@ -758,7 +771,8 @@ async function acceptNativeRequest({ api, sender, recipient, route, requestId, s
             assert.equal(await incoming.read(io(recipient, sender)), null);
             const grant = { origin: candidate.origin, relayId: candidate.relayId, generationId: candidate.generationId,
               fingerprint: candidate.tlsFingerprint, profileId: sender.local.profileId, deviceId: sender.local.deviceId,
-              grantId: 'fixture-proposal-only', expiresAtMs: clock() + 120_000 };
+              grantId: candidateRelay?.grants[sender.local.profileId] ?? 'fixture-proposal-only',
+              expiresAtMs: candidateRelay?.expiresAtMs ?? clock() + 120_000 };
             const admissions = new FriendsRelayAdmissions({ storage: sender.storage, profileId: sender.local.profileId, clock });
             assert.equal((await admissions.save({ result: grant, expectedRevision: 0, requireCurrent })).status, 'saved');
             const proposed = { ...io(sender, recipient), route: candidate };
@@ -785,7 +799,7 @@ async function acceptNativeRequest({ api, sender, recipient, route, requestId, s
             const privateOffer = await readPrivateOffer();
             assert.match(privateOffer.rendezvous.id, /^[0-9a-f]{64}$/);
             assert.notEqual(privateOffer.rendezvous.id, privateOffer.address.envelopeId);
-            assert.equal(privateOffer.rendezvous.expiresAtMs - privateOffer.issuedAtMs, 12_000);
+            assert.equal(privateOffer.rendezvous.expiresAtMs - privateOffer.issuedAtMs, candidateConsentTTL);
             const selectedRoute = async () => new FriendsRelaySelections({ storage: recipient.storage,
               localProfileId: recipient.local.profileId }).read({ localDeviceId: recipient.local.deviceId, peerProfileId: sender.local.profileId });
             assert.deepEqual((await selectedRoute()).route, route);
@@ -812,16 +826,58 @@ async function acceptNativeRequest({ api, sender, recipient, route, requestId, s
             let afterReopen;
             while (!(afterReopen = (await listCandidates()).items?.[0])) await delay(50, undefined, { signal });
             assert.equal(afterReopen.status, 'pending-admission');
-            const admitted = { ...grant, profileId: recipient.local.profileId, deviceId: recipient.local.deviceId };
+            const admitted = { ...grant, profileId: recipient.local.profileId, deviceId: recipient.local.deviceId,
+              grantId: candidateRelay?.grants[recipient.local.profileId] ?? grant.grantId };
             const ownAdmissions = new FriendsRelayAdmissions({ storage: recipient.storage, profileId: admitted.profileId, clock });
             assert.equal((await ownAdmissions.save({ result: admitted, expectedRevision: 0, requireCurrent })).status, 'saved');
             const ready = await listCandidates();
             assert.equal(ready.items[0].status, 'ready-to-confirm');
-            assert.equal(candidateProbeHandoffs, 1);
+            assert.equal(candidateProbeHandoffs, candidateRelay ? 0 : 1);
             assert.deepEqual(await checkCandidate(ready.items[0].token), { status: 'unavailable' });
             assert.deepEqual((await listCandidates()).items.map(item => item.status), ['ready-to-confirm']);
-            assert.equal(candidateProbeHandoffs, 1);
+            assert.equal(candidateProbeHandoffs, candidateRelay ? 0 : 1);
             assert.deepEqual((await selectedRoute()).route, route);
+            if (candidateRelay) {
+              const actors = [[sender, recipient], [recipient, sender]].map(([party, peer]) => {
+                const port = candidatePorts.get(party);
+                const input = { ...io(party, peer), deviceId: party.local.deviceId, route: candidate, revision: 1 };
+                return { port, input, async approval() {
+                  const exact = await port.prepareApproval(input);
+                  assert.ok(exact, 'Explicit approval must have one exact current proposal');
+                  return { ...input, peerDeviceId: exact.peerDeviceId, expected: exact };
+                } };
+              });
+              const [first, second] = actors;
+              const listed = await first.port.list(first.input);
+              assert.equal(listed.length, 1);
+              assert.equal(listed[0].candidate.canConfirm, true, 'Sender must be able to confirm the proposal published to this peer');
+              assert.equal(ready.items[0].canConfirm, true);
+              assert.equal(candidateAuthenticatedOpens, 0, 'Public compatibility was the only pre-confirmation B network');
+              const approvals = [await first.approval(), await second.approval()];
+              assert.equal(approvals[0].expected.proof, approvals[1].expected.proof);
+              assert.equal((await first.port.approve(approvals[0])).status, 'awaiting-peer-confirmation');
+              const stillUnapproved = (await second.port.list(second.input))[0].candidate;
+              assert.equal(stillUnapproved.status, 'ready-to-confirm');
+              assert.equal(stillUnapproved.canConfirm, true);
+              assert.equal(candidateAuthenticatedOpens, 1, 'Only the first explicit approval may authenticate to B');
+              assert.equal((await second.port.approve(approvals[1])).status, 'awaiting-peer-confirmation');
+              for (const actor of actors) {
+                let observed;
+                const deadline = clock() + 4_000;
+                do {
+                  observed = (await actor.port.list(actor.input))[0]?.candidate;
+                  if (observed?.status === 'confirmed-standby') break;
+                  assert.ok(clock() < deadline,
+                    'B consent did not become active: ' + observed?.status + ' after ' + candidateAuthenticatedOpens + ' bound opens');
+                  await delay(200, undefined, { signal });
+                } while (true);
+                assert.deepEqual(observed.route, candidate);
+                assert.equal(observed.canConfirm, undefined);
+                const { storage, profileId: localProfileId, deviceId: localDeviceId, peerId: peerProfileId } = actor.input;
+                const selection = await new FriendsRelaySelections({ storage, localProfileId }).read({ localDeviceId, peerProfileId });
+                assert.deepEqual(selection.route, route, 'B consent must not replace selected A');
+              }
+            }
           }
         }
       } else {
@@ -1018,7 +1074,7 @@ async function exercise(fixture, api, native) {
       selectionRevocation: fixture.selectionRevocation, historyRecovery: fixture.historyRecovery, historyFiles: fixture.historyFiles,
       recoverAfterExpiry: fixture.recoverAfterExpiry,
       historyInteractive: fixture.historyInteractive, historyProfile: fixture.historyProfile, clockAdvanceMs: fixture.clockAdvanceMs,
-      returnSelectionMode });
+      returnSelectionMode, candidateRelay: fixture.candidateRelay });
     return { requestId, receiptDigest: receipt.digest, ...exchange };
   } finally {
     mailbox?.close();
