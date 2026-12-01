@@ -287,3 +287,47 @@ test('measured Relay health and audit require independent scope and never expose
   advertisement = 'health,unknown';
   assert.deepEqual(await call('access'), { canList: false });
 });
+
+test('Relay profile details require a current scoped page and preserve zero while redacting the authority head', async () => {
+  const state = await fixture();
+  const { call, replaceVisit, requests, view } = state;
+  const measured = { head, profileId: target.profileId, observedAtMs: now, deviceCount: 0, lastActivityAtMs: now - 60_000 };
+  let advertisement = 'v1';
+  view.scopes = 3;
+  replaceVisit(({ path, body }, fallback) => {
+    if (path === '/access') return Response.json(view, { headers: { 'PawTalk-Relay-Operator-Profile-Details': advertisement } });
+    if (path === '/profiles/details') {
+      assert.deepEqual(body, { profileId: target.profileId });
+      return Response.json(measured);
+    }
+    return fallback({ path, body });
+  });
+  const page = await state.start();
+  assert.equal(page.canReadProfileDetails, true);
+  assert.equal(page.canEdit, false);
+  const input = { pageId: page.pageId, profileId: target.profileId };
+  const details = await call('profileDetails', input);
+  assert.equal(details.deviceCount, 0);
+  assert.equal(Object.hasOwn(details, 'connections'), false);
+  assert.equal(Object.hasOwn(details, 'head'), false);
+  assert.equal(details.lastActivityAtMs, now - 60_000);
+  await assert.rejects(call('profileDetails', { ...input, pageId: '4'.repeat(32) }), { code: 'INVALID_INPUT' });
+  for (const [field, value] of [['addresses', ['private']], ['connections', -1], ['deviceCount', null], ['lastActivityAtMs', now + 1], ['profileId', '2'.repeat(64)]]) {
+    const prior = measured[field];
+    measured[field] = value;
+    await assert.rejects(call('profileDetails', input), { code: 'INVALID_API_RESPONSE' });
+    if (prior === undefined) delete measured[field];
+    else measured[field] = prior;
+  }
+  measured.head = { ...head, revision: 4 };
+  await assert.rejects(call('profileDetails', input), { code: 'RELAY_OPERATOR_HEAD_CHANGED' });
+  const reads = requests.filter(({ path }) => path === '/profiles/details').length;
+  advertisement = 'v1, v1';
+  await assert.rejects(call('profileDetails', input), { code: 'RELAY_OPERATOR_DENIED' });
+  assert.equal((await state.start()).canReadProfileDetails, undefined);
+  advertisement = 'v1';
+  const upgraded = await state.start();
+  view.scopes = 1;
+  await assert.rejects(call('profileDetails', { ...input, pageId: upgraded.pageId }), { code: 'RELAY_OPERATOR_DENIED' });
+  assert.equal(requests.filter(({ path }) => path === '/profiles/details').length, reads);
+});

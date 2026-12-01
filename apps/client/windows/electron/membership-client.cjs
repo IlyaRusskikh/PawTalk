@@ -15,7 +15,7 @@ const { validRelayPublicationGrant } = require('./dm-relay-session.cjs');
 const { relayOperatorView, relayOperatorUsersView, relayOperatorUsersManage, relayOperatorAuditView, hasScope: hasRelayOperatorScope,
   sameHead: sameRelayHostHead, sameRelayOperator, validCursor: validRelayOperatorCursor, validHead: validRelayHostHead,
   readRelayOperatorAccess, readRelayOperatorPage, readRelayOperatorProfileStatus, prepareRelayOperatorAction,
-  readRelayOperatorHealth, readRelayOperatorAudit } = require('./protected-relay-operator.cjs');
+  readRelayOperatorHealth, readRelayOperatorAudit, readRelayOperatorProfileDetails } = require('./protected-relay-operator.cjs');
 const { rosterPublicationWire, readSignedRosterDevice } = require('./dm-roster-reader.cjs');
 const { friendsProfileIdForRoot } = require('./friends-root-public.cjs');
 const { mediaEndpoint } = require('./media-endpoint.cjs');
@@ -509,7 +509,8 @@ class MembershipClient {
     if (path === '/api/v3/relay/operator/access') {
       return { result, mutations: response.headers?.get?.('PawTalk-Relay-Operator-Actions') === 'issue,revoke,ban',
         observations: response.headers?.get?.('PawTalk-Relay-Operator-Observations'),
-        invitations: response.headers?.get?.('PawTalk-Relay-Operator-Invitations') === 'v1' };
+        invitations: response.headers?.get?.('PawTalk-Relay-Operator-Invitations') === 'v1',
+        profileDetails: response.headers?.get?.('PawTalk-Relay-Operator-Profile-Details') === 'v1' };
     }
     if (path === '/api/v3/moderation/member/ban' && headers['PawTalk-Relay-Moderation-Offer'] === 'v1') {
       const offer = response.headers?.get?.('PawTalk-Relay-Moderation-Offer');
@@ -2490,7 +2491,7 @@ class MembershipClient {
     }
     const access = readRelayOperatorAccess(result?.result, connection);
     if (!access) throw failure('INVALID_API_RESPONSE');
-    return { ...access, mutations: result.mutations, ...(result.invitations && { invitations: true }),
+    return { ...access, mutations: result.mutations, profileDetails: result.profileDetails, ...(result.invitations && { invitations: true }),
       observations: ['health', 'audit', 'health,audit'].includes(result.observations) ? result.observations.split(',') : [] };
   }
 
@@ -2562,6 +2563,15 @@ class MembershipClient {
     if (!page) throw failure('INVALID_API_RESPONSE');
     if (!sameRelayHostHead(page.head, access.head)) throw failure('RELAY_GRANT_CHANGED');
     return page.grants;
+  }
+
+  async readProtectedRelayProfileDetails(connection, access, profileId, requireCurrent) {
+    if (!access.profileDetails || !hasRelayOperatorScope(access, relayOperatorView | relayOperatorUsersView)) throw failure('RELAY_OPERATOR_DENIED');
+    const result = await this.#relayOperatorRequest(connection, 'profiles/details', { profileId }, requireCurrent);
+    const parsed = readRelayOperatorProfileDetails(result, profileId);
+    if (!parsed) throw failure('INVALID_API_RESPONSE');
+    if (!sameRelayHostHead(parsed.head, access.head)) throw failure('RELAY_OPERATOR_HEAD_CHANGED');
+    return parsed.observation;
   }
 
   async readProtectedRelayProfileStatus(connection, access, profileId, requireCurrent) {

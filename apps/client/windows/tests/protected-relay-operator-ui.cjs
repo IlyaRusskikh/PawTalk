@@ -80,14 +80,23 @@ app.whenReady().then(async () => {
             windows: [{ startMs: start - 60_000, partial: false, counts: { grantIssued: 2 } }, { startMs: start, partial: true, counts: {} }] } };
         }
         if (action.endsWith('.list')) return { value: { pageId: 'a'.repeat(32), hasMore: !input.pageId, canEdit: role === 'manage' || role === 'mutate',
-          ...(role === 'mutate' && { canReadProfileStatus: true, canMutate: true }), entries: [
+          ...(role === 'mutate' && { canReadProfileStatus: true, canMutate: true }),
+          ...(role === 'details' && { canReadProfileStatus: true, canReadProfileDetails: true }), entries: [
           { profileId: profile, grantId: 'grant-1', source: 1, issuedAtMs: now, expiresAtMs: expiry },
           { profileId: 'old_profile', grantId: 'old_grant', source: 2, issuedAtMs: now, expiresAtMs: expiry },
         ] } };
         if (action.endsWith('.previewExpiry')) return { value: { previewId: 'b'.repeat(32), profileId: input.profileId, grantId: input.grantId,
           oldExpiresAtMs: expiry, expiresAtMs: input.expiresAtMs, validUntilMs: now + 45_000 } };
         if (action.endsWith('.commitExpiry')) return { error: { code: 'RELAY_GRANT_CHANGED' } };
-        if (action.endsWith('.profileStatus')) return { value: { profileId: input.profileId, banned } };
+        if (action.endsWith('.profileStatus')) {
+          if (role === 'details') return new Promise(resolve => {
+            window.finishProfileStatus = () => resolve({ value: { profileId: input.profileId, banned: false } });
+          });
+          return { value: { profileId: input.profileId, banned } };
+        }
+        if (action.endsWith('.profileDetails')) return { value: {
+          profileId: input.profileId, observedAtMs: now, deviceCount: 0, lastActivityAtMs: now - 60_000,
+        } };
         if (action.endsWith('.previewAction')) {
           staged = input;
           return { value: { previewId: 'c'.repeat(32), profileId: input.profileId, grantId: input.grantId || (input.kind === 'issue' ? 'd'.repeat(64) : undefined),
@@ -353,6 +362,30 @@ app.whenReady().then(async () => {
       await until(`!document.querySelector(${JSON.stringify(inviteModal)})`, 'Privacy clear destroys prompt before delayed preview arrives');
       assert.ok(!(await run('document.body.textContent')).includes('https://relay.example.test'));
       assert.equal(await run("window.relayInvitationCalls.filter(call => call.kind === 'apply').length"), 0);
+      await openFixture(language, 'details');
+      await until(`!!${button('Relay', nav)}`, 'Per-profile Relay details are available to the scoped reader');
+      await click('Relay', nav);
+      const detailsLabel = word('Сведения о профиле Relay', 'Relay profile details');
+      await until(`!!${button(detailsLabel)}`, 'Current grant row has detail action');
+      assert.equal(await run("window.relayCalls.some(call => call.action.endsWith('.profileDetails'))"), false);
+      assert.equal(await run(`!!${button(word('Изменить срок допуска', 'Change grant expiry'))}`), false);
+      await click(detailsLabel);
+      await until('typeof window.finishProfileStatus === "function"', 'Grant row starts existing ban-status check first');
+      assert.equal(await run("window.relayCalls.some(call => call.action.endsWith('.profileDetails'))"), false);
+      await run('window.finishProfileStatus()');
+      const detailBox = `${content} section[aria-label=${JSON.stringify(detailsLabel)}]`;
+      await until(`!!document.querySelector(${JSON.stringify(detailBox)})`, 'Details render after sequential checks');
+      const boxes = await run(`[...document.querySelectorAll(${JSON.stringify(detailBox + ' dd')})].map(node => node.textContent.trim())`);
+      assert.equal(boxes[0], '0');
+      assert.equal(boxes[1], word('Не измерено', 'Not measured'));
+      assert.ok(boxes[2] && boxes[2] !== word('Не измерено', 'Not measured'));
+      assert.deepEqual(await run("Object.keys(window.relayCalls.find(call => call.action.endsWith('.profileDetails')).input).sort()"), ['pageId', 'profileId', 'serverId']);
+      await run(`(() => {
+        const field = document.querySelector(${JSON.stringify(content)} + ' input');
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(field, '7'.repeat(64));
+        field.dispatchEvent(new Event('input', { bubbles: true }));
+      })()`);
+      assert.equal(await run(`!!document.querySelector(${JSON.stringify(detailBox)})`), false);
       console.log(`PASS Relay operator settings (${language})`);
     }
   } finally { win.destroy(); }

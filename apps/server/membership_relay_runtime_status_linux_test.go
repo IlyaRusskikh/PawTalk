@@ -276,7 +276,7 @@ func TestRelayRuntimeStatusCountsOnlyCurrentlyAuthorizedCredentials(t *testing.T
 		t.Helper()
 		tx := fixture.tx(t)
 		defer tx.Rollback()
-		metric, err := runtime.sampleAuthorizedSessions(ctx, tx)
+		metric, err := runtime.sampleAuthorizedSessions(ctx, tx, "")
 		if err != nil || metric.Value != want || metric.Limit == nil || *metric.Limit != int64(fixture.limits.MaxActive) {
 			t.Fatalf("authorized sessions = %+v, %v, want %d", metric, err, want)
 		}

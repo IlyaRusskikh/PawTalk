@@ -15,14 +15,15 @@ import (
 )
 
 const (
-	relayOperatorAccessPath = "/api/v3/relay/operator/access"
-	relayOperatorListPath   = "/api/v3/relay/operator/grants/list"
-	relayOperatorExpiryPath = "/api/v3/relay/operator/grants/expiry"
-	relayOperatorIssuePath  = "/api/v3/relay/operator/grants/issue"
-	relayOperatorRevokePath = "/api/v3/relay/operator/grants/revoke"
-	relayOperatorBanPath    = "/api/v3/relay/operator/profiles/ban"
-	relayOperatorStatusPath = "/api/v3/relay/operator/profiles/status"
-	relayOperatorIntentTTL  = time.Minute
+	relayOperatorAccessPath  = "/api/v3/relay/operator/access"
+	relayOperatorListPath    = "/api/v3/relay/operator/grants/list"
+	relayOperatorExpiryPath  = "/api/v3/relay/operator/grants/expiry"
+	relayOperatorIssuePath   = "/api/v3/relay/operator/grants/issue"
+	relayOperatorRevokePath  = "/api/v3/relay/operator/grants/revoke"
+	relayOperatorBanPath     = "/api/v3/relay/operator/profiles/ban"
+	relayOperatorStatusPath  = "/api/v3/relay/operator/profiles/status"
+	relayOperatorDetailsPath = "/api/v3/relay/operator/profiles/details"
+	relayOperatorIntentTTL   = time.Minute
 )
 
 type protectedRelayOperatorHTTP struct {
@@ -48,7 +49,7 @@ func relayOperatorHTTPPath(value string) bool {
 	switch value {
 	case relayOperatorAccessPath, relayOperatorListPath, relayOperatorExpiryPath, relayOperatorIssuePath,
 		relayOperatorRevokePath, relayOperatorBanPath, relayOperatorStatusPath, relayOperatorHealthPath, relayOperatorAuditPath,
-		relayInvitationListPath, relayInvitationMakePath, relayInvitationDropPath, relayModerationOfferPath:
+		relayInvitationListPath, relayInvitationMakePath, relayInvitationDropPath, relayModerationOfferPath, relayOperatorDetailsPath:
 		return true
 	default:
 		return false
@@ -124,7 +125,7 @@ func (handler *protectedRelayOperatorHTTP) ServeHTTP(w http.ResponseWriter, r *h
 	switch r.URL.Path {
 	case relayOperatorAuditPath:
 		required |= relaypolicy.RelayOperatorAuditView
-	case relayOperatorListPath, relayOperatorStatusPath:
+	case relayOperatorListPath, relayOperatorStatusPath, relayOperatorDetailsPath:
 		required |= relaypolicy.RelayOperatorUsersView
 	case relayOperatorExpiryPath:
 		required |= relaypolicy.RelayOperatorUsersManage
@@ -313,6 +314,8 @@ func (handler *protectedRelayOperatorHTTP) serve(w http.ResponseWriter, r *http.
 		result, err = handler.mutate(r, relayOperatorSetBan)
 	case relayOperatorStatusPath:
 		result, err = handler.profileStatus(r)
+	case relayOperatorDetailsPath:
+		result, err = handler.profileDetails(r)
 	case relayModerationOfferPath:
 		result, err = handler.resolveModerationOffer(r)
 	case relayInvitationListPath:
@@ -326,6 +329,7 @@ func (handler *protectedRelayOperatorHTTP) serve(w http.ResponseWriter, r *http.
 	if err == nil {
 		if r.URL.Path == relayOperatorAccessPath {
 			w.Header().Set("PawTalk-Relay-Operator-Actions", "issue,revoke,ban")
+			w.Header().Set("PawTalk-Relay-Operator-Profile-Details", "v1")
 			if handler.gate.invitePolicy != nil {
 				w.Header().Set("PawTalk-Relay-Operator-Invitations", "v1")
 			}

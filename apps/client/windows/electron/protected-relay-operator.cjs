@@ -123,6 +123,19 @@ const timestamp = value => time(value) && value <= 8_640_000_000_000_000;
 const object = value => value && typeof value === 'object' && !Array.isArray(value);
 const minute = value => value - value % 60_000;
 
+function readRelayOperatorProfileDetails(value, profileId) {
+  const required = ['head', 'profileId', 'observedAtMs'];
+  const optional = ['deviceCount', 'connections', 'lastActivityAtMs'];
+  if (!object(value) || !required.every(key => Object.hasOwn(value, key)) ||
+      Object.keys(value).some(key => !required.includes(key) && !optional.includes(key)) ||
+      !validHead(value.head) || !hex(profileId, 64) || value.profileId !== profileId || !timestamp(value.observedAtMs) ||
+      (Object.hasOwn(value, 'deviceCount') && !boundedNumber(value.deviceCount)) ||
+      (Object.hasOwn(value, 'connections') && !boundedNumber(value.connections)) ||
+      (Object.hasOwn(value, 'lastActivityAtMs') && (!timestamp(value.lastActivityAtMs) || value.lastActivityAtMs > value.observedAtMs))) return null;
+  const { head, ...observation } = value;
+  return { head, observation };
+}
+
 function readRelayOperatorHealth(value, serverId) {
   if (!exact(value, ['head', 'health', 'diskPressure', 'brokerObservation']) || !validHead(value.head) ||
       !['unknown', 'normal', 'low'].includes(value.diskPressure) || !['unknown', 'observed', 'failed'].includes(value.brokerObservation)) return null;
@@ -158,4 +171,4 @@ function readRelayOperatorAudit(value) {
 
 module.exports = { relayOperatorView, relayOperatorUsersView, relayOperatorUsersManage, relayOperatorAuditView, relayOperatorIntentMs, hasScope,
   sameHead, sameRelayOperator, validCursor, validHead, readRelayOperatorAccess, readRelayOperatorPage, readRelayOperatorProfileStatus, prepareRelayOperatorAction,
-  readRelayOperatorHealth, readRelayOperatorAudit };
+  readRelayOperatorHealth, readRelayOperatorAudit, readRelayOperatorProfileDetails };

@@ -122,11 +122,22 @@ function createProtectedRelayOperatorActions({ client, getConnection, authorize,
         const pageId = makeId();
         sessions.set(connection, { access, page, pageId });
         return { pageId, entries: page.entries, hasMore: page.next !== undefined, canEdit: hasScope(access, editScope),
-          ...(access.mutations && { canReadProfileStatus: true, canMutate: hasScope(access, editScope) }) };
+          ...(access.mutations && { canReadProfileStatus: true, canMutate: hasScope(access, editScope) }),
+          ...(access.profileDetails && { canReadProfileDetails: true }) };
       } catch (error) {
         if (sessions.get(connection) === pending) sessions.delete(connection);
         throw error;
       }
+    },
+    async 'relay.operator.profileDetails'(connection, input, current) {
+      const selected = selectPage(connection, input);
+      if (!validProfile(input.profileId)) fail('INVALID_INPUT');
+      if (!selected.access.profileDetails) fail('RELAY_OPERATOR_DENIED');
+      const live = () => current() && sessions.get(connection) === selected;
+      const access = await verifyAccess(connection, selected, live, readScope, false);
+      const details = await client.readProtectedRelayProfileDetails(connection, access, input.profileId, live);
+      if (!live()) fail('NOT_CONNECTED');
+      return details;
     },
     async 'relay.operator.profileStatus'(connection, input, current) {
       const selected = selectPage(connection, input);

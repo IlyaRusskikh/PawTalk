@@ -51,12 +51,24 @@ async function run() {
     assert.ok(!JSON.stringify(audit).includes(data.profileId));
     assert.ok(!JSON.stringify(audit).includes(data.grantId));
     await assert.rejects(call('list'), { code: 'RELAY_OPERATOR_DENIED' });
+  } else if (data.mode === 'profile-unmeasured') {
+    const page = await call('list');
+    assert.equal(page.canReadProfileDetails, true);
+    const actual = await call('profileDetails', { pageId: page.pageId, profileId: data.profileId });
+    assert.deepEqual(Object.keys(actual).sort(), ['connections', 'observedAtMs', 'profileId']);
+    assert.equal(actual.connections, 0);
+    assert.equal(actual.profileId, data.profileId);
   } else {
     assert.deepEqual(await call('access'), { canList: true, canViewHealth: true });
     const page = await call('list');
     assert.equal(page.canEdit, true);
     assert.equal(page.entries.length, 1);
     assert.equal(page.entries[0].expiresAtMs, data.beforeMs);
+    const observed = await call('profileDetails', { pageId: page.pageId, profileId: data.profileId });
+    assert.deepEqual(Object.keys(observed).sort(), ['connections', 'deviceCount', 'lastActivityAtMs', 'observedAtMs', 'profileId']);
+    assert.equal(observed.deviceCount, 1);
+    assert.equal(observed.connections, 0);
+    assert.equal(observed.lastActivityAtMs, data.activityAtMs);
     const target = { pageId: page.pageId, profileId: data.profileId, grantId: data.grantId, expiresAtMs: data.afterMs };
     const preview = await call('previewExpiry', target);
     await call('cancelExpiry', { previewId: preview.previewId });
@@ -64,9 +76,9 @@ async function run() {
     const confirmed = await call('previewExpiry', target);
     assert.deepEqual(await call('commitExpiry', { previewId: confirmed.previewId }), { expiresAtMs: data.afterMs });
     await assert.rejects(call('commitExpiry', { previewId: confirmed.previewId }), { code: 'RELAY_PREVIEW_EXPIRED' });
-    assert.equal((await call('list')).entries[0].expiresAtMs, data.afterMs);
-    const mutate = async (kind, fields = {}) => {
-      const current = await call('list');
+    const afterExpiry = await call('list');
+    assert.equal(afterExpiry.entries[0].expiresAtMs, data.afterMs);
+    const mutate = async (current, kind, fields = {}) => {
       assert.equal(current.canMutate, true);
       const review = await call('previewAction', { pageId: current.pageId, profileId: data.profileId, kind, ...fields });
       assert.equal(review.profileId, data.profileId);
@@ -75,23 +87,24 @@ async function run() {
       await assert.rejects(call('commitAction', { previewId: review.previewId }), { code: 'RELAY_PREVIEW_EXPIRED' });
       return review;
     };
-    const issued = await mutate('issue', { expiresAtMs: data.afterMs });
+    const issued = await mutate(afterExpiry, 'issue', { expiresAtMs: data.afterMs });
     assert.match(issued.grantId, /^[0-9a-f]{64}$/);
     assert.notEqual(issued.grantId, data.grantId);
     const beforeRevoke = await call('list');
     assert.deepEqual(new Set(beforeRevoke.entries.map(({ grantId }) => grantId)), new Set([issued.grantId, data.grantId]));
-    await mutate('revoke', { grantId: data.grantId });
+    await mutate(beforeRevoke, 'revoke', { grantId: data.grantId });
     const remaining = await call('list');
     assert.deepEqual(remaining.entries.map(({ grantId }) => grantId), [issued.grantId]);
-    await mutate('ban');
+    await mutate(remaining, 'ban');
     const banned = await call('list');
     assert.deepEqual(banned.entries, []);
     assert.deepEqual(await call('profileStatus', { pageId: banned.pageId, profileId: data.profileId }), { profileId: data.profileId, banned: true });
     await assert.rejects(call('previewAction', { pageId: banned.pageId, profileId: data.profileId, kind: 'issue', expiresAtMs: data.afterMs }),
       { code: 'RELAY_PROFILE_BANNED' });
-    await mutate('lift');
+    await mutate(banned, 'lift');
     const lifted = await call('list');
     assert.deepEqual(lifted.entries, []);
+    await assert.rejects(call('profileDetails', { pageId: lifted.pageId, profileId: data.profileId }), { code: 'RELAY_OPERATOR_DENIED' });
     assert.deepEqual(await call('profileStatus', { pageId: lifted.pageId, profileId: data.profileId }), { profileId: data.profileId, banned: false });
   }
   console.log(`PASS Relay operator protected HTTPS ${data.mode} (${electron ? 'Electron ' + process.versions.electron : 'Node ' + process.versions.node})`);

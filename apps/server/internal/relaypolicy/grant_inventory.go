@@ -56,3 +56,32 @@ func ReadGrantInventory(ctx context.Context, tx *sql.Tx, atMS int64, after Grant
 	}
 	return entries, firstExpiry, rows.Err()
 }
+
+// ReadGrantedProfileActivity reads the most recent committed observation
+// among a profile's currently authorized grant lineages. Zero means no
+// activity was measured. A retired or unknown profile returns the same error.
+func ReadGrantedProfileActivity(ctx context.Context, tx *sql.Tx, scope FriendCodeScope, atMS int64,
+	profileID string, withActivity bool) (int64, error) {
+	if tx == nil || !scope.valid() || atMS <= 0 || !validGrantID(profileID) {
+		return 0, ErrInvalidGrant
+	}
+	args := []any{sql.Named("now_ms", atMS), sql.Named("max_depth", MaxGrantDelegationDepth), sql.Named("profile", profileID)}
+	query := `SELECT COUNT(*), 0 FROM active_grants g WHERE g.profile_id=:profile`
+	if withActivity {
+		query = `SELECT COUNT(*), COALESCE(MAX(MAX(a.connected_ms,a.sent_ms,a.received_ms)),0)
+			FROM active_grants g LEFT JOIN main.relay_grant_activity a ON a.relay_id=:relay_id
+			AND a.generation_id=:generation_id AND a.grant_id=g.grant_id WHERE g.profile_id=:profile`
+		args = append(args, sql.Named("relay_id", scope.RelayID), sql.Named("generation_id", scope.GenerationID))
+	}
+	var grants, latest int64
+	if err := tx.QueryRowContext(ctx, activeGrants+"\n"+query, args...).Scan(&grants, &latest); err != nil {
+		return 0, err
+	}
+	if grants == 0 {
+		return 0, ErrGrantNotFound
+	}
+	if latest < 0 || latest > atMS {
+		return 0, ErrInvalidGrant
+	}
+	return latest, nil
+}

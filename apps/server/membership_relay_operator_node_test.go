@@ -36,12 +36,15 @@ func TestProtectedRelayOperatorMembershipClientHTTPS(t *testing.T) {
 	gate.operatorAccess = &admission
 	gate.operations = newRelayOperations(fixture.clock)
 	issuedAt := fixture.clock
-	grant := relaypolicy.GrantRequest{ID: "operator-fixture-grant", ProfileID: strings.Repeat("d", 64),
+	profileKey := newTestMemberSigner(33)
+	rosterProof := signTestRelayRoster(t, profileKey.root, profileKey.device, verifiedRelayRoster{}, issuedAt)
+	profileID := verifiedTestRelayRoster(t, rosterProof).profileID
+	grant := relaypolicy.GrantRequest{ID: "operator-fixture-grant", ProfileID: profileID,
 		Source: relaypolicy.OperatorGrant, ExpiresAt: issuedAt.Add(time.Hour)}
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	if _, err := gate.change(ctx, strings.Repeat("2", 64), func(ctx context.Context, tx *sql.Tx) error {
-		return relaypolicy.IssueGrant(ctx, tx, issuedAt, admission, grant)
+		return relaypolicy.IssueGrant(ctx, tx, issuedAt.Add(-time.Minute), admission, grant)
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -98,6 +101,26 @@ func TestProtectedRelayOperatorMembershipClientHTTPS(t *testing.T) {
 	invoke("observe-view")
 	gate.resourcePressure = nil
 	assign("4", 1, relaypolicy.RelayOperatorView|relaypolicy.RelayOperatorUsersView|relaypolicy.RelayOperatorUsersManage)
+	invoke("profile-unmeasured")
+	activityAt := issuedAt.Add(-time.Second).UnixMilli()
+	input["activityAtMs"] = activityAt
+	if _, err := gate.change(ctx, strings.Repeat("6", 64), func(ctx context.Context, tx *sql.Tx) error {
+		if err := relaypolicy.EnsureGrantActivitySchema(ctx, tx); err != nil {
+			return err
+		}
+		if _, err := relaypolicy.StoreGrantActivity(ctx, tx, fixture.scope, issuedAt, grant.ProfileID, grant.ID,
+			relaypolicy.GrantActivity{ConnectedMS: activityAt}); err != nil {
+			return err
+		}
+		_, err := observeRelayRoster(ctx, tx, fixture.scope, grant.ProfileID, issuedAt, 15*time.Minute, 4, rosterProof,
+			func(context.Context, membershipIdentityQuery, relaypolicy.FriendCodeScope, string, time.Time) error {
+				return nil
+			})
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	gate.grantActivity = &relayGrantActivityBuffer{}
 	before := fixture.transitions
 	invoke("manage")
 	if fixture.transitions != before+10 {

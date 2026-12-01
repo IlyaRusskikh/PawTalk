@@ -7,11 +7,12 @@ import { ProtectedRelayInvitations } from './ProtectedRelayInvitations';
 
 type RelayView = { canList: boolean; canViewHealth?: boolean; canViewAudit?: boolean; canManageInvites?: boolean };
 type Grant = { profileId: string; grantId: string; source: 1 | 2 | 3; issuedAtMs: number; expiresAtMs: number };
-type GrantPage = { pageId: string; entries: Grant[]; hasMore: boolean; canEdit: boolean; canReadProfileStatus?: boolean; canMutate?: boolean };
+type GrantPage = { pageId: string; entries: Grant[]; hasMore: boolean; canEdit: boolean; canReadProfileStatus?: boolean; canReadProfileDetails?: boolean; canMutate?: boolean };
 type Mutation = 'expiry' | 'issue' | 'revoke' | 'ban' | 'lift';
 type Draft = { kind: Mutation; profileId: string; grantId?: string };
 type Preview = { previewId: string; profileId: string; grantId?: string; oldExpiresAtMs?: number; expiresAtMs?: number; validUntilMs: number };
 type ProfileStatus = { profileId: string; banned: boolean };
+type ProfileDetails = { profileId: string; observedAtMs: number; deviceCount?: number; connections?: number; lastActivityAtMs?: number };
 const sources = { 1: 'Независимый допуск', 2: 'Участие в Community', 3: 'Делегированный допуск' } as const;
 const labels: Record<Mutation, string> = {
   expiry: 'Изменить срок допуска', issue: 'Выдать допуск Relay', revoke: 'Отозвать допуск Relay',
@@ -79,12 +80,14 @@ function RelayGrants({ serverId }: { serverId: string }) {
   const [target, setTarget] = useState<Draft>();
   const [profileInput, setProfileInput] = useState('');
   const [profile, setProfile] = useState<ProfileStatus>();
+  const [details, setDetails] = useState<ProfileDetails>();
   const [newDate, setNewDate] = useState('');
   const [preview, setPreview] = useState<Preview>();
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState('');
   const [error, setError] = useState('');
   const generation = useRef(0);
+  const checkingProfile = useRef(false);
   const pageRef = useRef<GrantPage | undefined>(undefined);
 
   const clear = useCallback((pageId: string) => {
@@ -96,6 +99,7 @@ function RelayGrants({ serverId }: { serverId: string }) {
     pageRef.current = undefined;
     setPage(undefined);
     setProfile(undefined);
+    setDetails(undefined);
     setTarget(undefined);
     setPreview(undefined);
     setError('');
@@ -147,22 +151,42 @@ function RelayGrants({ serverId }: { serverId: string }) {
     setError('');
   }
 
-  async function checkProfile() {
-    if (!page || busy || !validProfile(profileInput)) return;
+  async function checkProfile(profileId: string) {
+    if (!page || busy || checkingProfile.current || !validProfile(profileId)) return;
+    checkingProfile.current = true;
     cancelPreview();
+    setProfileInput(profileId);
     setTarget(undefined);
     const request = ++generation.current;
+    const current = () => generation.current === request;
     setBusy(true);
     setError('');
     setStatus('');
     setProfile(undefined);
+    setDetails(undefined);
+    const input = { serverId, pageId: page.pageId, profileId };
     try {
-      const checked = await membership<ProfileStatus>('relay.operator.profileStatus', { serverId, pageId: page.pageId, profileId: profileInput });
-      if (generation.current === request) setProfile(checked);
+      let banned = false;
+      if (page.canReadProfileStatus) {
+        const checked = await membership<ProfileStatus>('relay.operator.profileStatus', input);
+        if (!current()) return;
+        banned = checked.banned;
+        setProfile(checked);
+      }
+      if (page.canReadProfileDetails && !banned) {
+        const measured = await membership<ProfileDetails>('relay.operator.profileDetails', input).catch((failure: Error & { code?: string }) => {
+          if (failure.code === 'RELAY_OPERATOR_DENIED') throw new Error(t('Не удалось получить сведения о профиле Relay.'));
+          throw failure;
+        });
+        if (current()) setDetails(measured);
+      }
     } catch (failure) {
-      if (generation.current === request) setError((failure as Error).message);
+      if (current()) setError((failure as Error).message);
     } finally {
-      if (generation.current === request) setBusy(false);
+      if (current()) {
+        checkingProfile.current = false;
+        setBusy(false);
+      }
     }
   }
 
@@ -212,6 +236,7 @@ function RelayGrants({ serverId }: { serverId: string }) {
       pageRef.current = undefined;
       setPage(undefined);
       setProfile(undefined);
+      setDetails(undefined);
       setError((failure as Error).message);
       setBusy(false);
     }
@@ -243,20 +268,31 @@ function RelayGrants({ serverId }: { serverId: string }) {
         <span>{t('Профиль Friends · {0}', entry.profileId)}</span>
         <span>{t('Допуск · {0}', entry.grantId)}</span>
         <time>{t('До {0}', date(entry.expiresAtMs))}</time>
-        {page.canEdit && validProfile(entry.profileId) && <div className="modal-actions">
-          <Button disabled={busy} onClick={() => selectDraft({ kind: 'expiry', profileId: entry.profileId, grantId: entry.grantId })}>
-            {t(labels.expiry)}</Button>
+        {(page.canEdit || page.canReadProfileDetails) && validProfile(entry.profileId) && <div className="modal-actions">
+          {page.canReadProfileDetails && <Button disabled={busy} onClick={() => void checkProfile(entry.profileId)}>{t('Сведения о профиле Relay')}</Button>}
+          {page.canEdit && <Button disabled={busy} onClick={() => selectDraft({ kind: 'expiry', profileId: entry.profileId, grantId: entry.grantId })}>
+            {t(labels.expiry)}</Button>}
           {page.canMutate && <Button disabled={busy} onClick={() => selectDraft({ kind: 'revoke', profileId: entry.profileId, grantId: entry.grantId })}>
             {t(labels.revoke)}</Button>}
         </div>}
       </li>)}
     </ul>}
-    {page?.canReadProfileStatus && <div className="form-fields">
+    {(page?.canReadProfileStatus || page?.canReadProfileDetails) && <div className="form-fields">
       <label>{t('ID профиля Friends')}<input value={profileInput} disabled={busy} onChange={event => {
-        setProfileInput(event.target.value); setProfile(undefined); setTarget(undefined); cancelPreview();
+        setProfileInput(event.target.value); setProfile(undefined); setDetails(undefined); setTarget(undefined); cancelPreview();
       }} /></label>
-      <div className="modal-actions"><Button disabled={busy || !validProfile(profileInput)} onClick={() => void checkProfile()}>
+      <div className="modal-actions"><Button disabled={busy || !validProfile(profileInput)} onClick={() => void checkProfile(profileInput)}>
         {t('Проверить профиль Relay')}</Button></div>
+      {details && <section className="form-fields" aria-label={t('Сведения о профиле Relay')}>
+        <p>{t('Профиль Friends · {0}', details.profileId)}</p>
+        <p>{t('Измерено {0}', date(details.observedAtMs))}</p>
+        <dl className="form-fields">
+          <div><dt>{t('Устройства в проверенном реестре')}</dt><dd>{details.deviceCount?.toLocaleString(language) ?? t('Не измерено')}</dd></div>
+          <div><dt>{t('Авторизованные сеансы Relay')}</dt><dd>{details.connections?.toLocaleString(language) ?? t('Не измерено')}</dd></div>
+          <div><dt>{t('Последняя подтверждённая активность в Relay')}</dt>
+            <dd>{details.lastActivityAtMs === undefined ? t('Не измерено') : date(details.lastActivityAtMs)}</dd></div>
+        </dl>
+      </section>}
       {profile && <>
         <p>{t(profile.banned ? 'Профиль заблокирован в Relay.' : 'Профиль не заблокирован в Relay.')}</p>
         {page.canMutate && <div className="modal-actions">

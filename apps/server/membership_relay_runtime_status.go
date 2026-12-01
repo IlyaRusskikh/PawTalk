@@ -227,7 +227,7 @@ func collectRelayRuntimeStatusAuthorized(ctx context.Context, mailbox relayDevic
 	var sessionMetric relayRuntimeMetric
 	sessionErr := gate.authorityTransaction(sessionSample, func(ctx context.Context, tx *sql.Tx) error {
 		var err error
-		sessionMetric, err = gate.runtime.sampleAuthorizedSessions(ctx, tx)
+		sessionMetric, err = gate.runtime.sampleAuthorizedSessions(ctx, tx, "")
 		return err
 	})
 	cancelSessions()
@@ -265,7 +265,7 @@ func collectRelayRuntimeStatusAuthorized(ctx context.Context, mailbox relayDevic
 
 // Count credentials that can still authorize at least one of their scopes.
 // The room fence is held, but the session table mutex must not cover SQL.
-func (runtime *relaySessionRuntime) sampleAuthorizedSessions(ctx context.Context, tx *sql.Tx) (relayRuntimeMetric, error) {
+func (runtime *relaySessionRuntime) sampleAuthorizedSessions(ctx context.Context, tx *sql.Tx, profileID string) (relayRuntimeMetric, error) {
 	if !runtime.mu.TryLock() {
 		return relayRuntimeMetric{}, errRelaySessionDenied
 	}
@@ -279,7 +279,7 @@ func (runtime *relaySessionRuntime) sampleAuthorizedSessions(ctx context.Context
 	}
 	live := make(map[[sha256.Size]byte]relaySessionEntry, len(runtime.active))
 	for digest, entry := range runtime.active {
-		if nowMS >= entry.IssuedMS && nowMS < entry.ExpiresMS {
+		if (profileID == "" || entry.Claim.ProfileID == profileID) && nowMS >= entry.IssuedMS && nowMS < entry.ExpiresMS {
 			live[digest] = entry
 		}
 	}
