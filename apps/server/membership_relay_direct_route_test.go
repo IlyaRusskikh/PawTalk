@@ -18,9 +18,9 @@ type relayDirectRouteTestFixture struct {
 	sibling    string
 }
 
-func newRelayDirectRouteTestFixture(t *testing.T) *relayDirectRouteTestFixture {
+func newRelayDirectRouteTestFixture(t *testing.T, scopes ...relaypolicy.FriendCodeScope) *relayDirectRouteTestFixture {
 	t.Helper()
-	fixture := newRelayRosterTestFixture(t)
+	fixture := newRelayRosterTestFixture(t, scopes...)
 	sender, recipient, sibling := newTestMemberSigner(71), newTestMemberSigner(72), newTestMemberSigner(73)
 	senderProof := signTestRelayRoster(t, sender.root, sender.device, verifiedRelayRoster{}, fixture.now)
 	recipientProof := signTestRelayRoster(t, recipient.root, recipient.device, verifiedRelayRoster{}, fixture.now, sibling.device)

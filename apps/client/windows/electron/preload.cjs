@@ -63,6 +63,7 @@ contextBridge.exposeInMainWorld('desktop', {
   copyFriendsRelayReport: input => ipcRenderer.invoke('friends-relay-report-copy', input),
   probeFriendsRelaySelection: (peerId, route) => ipcRenderer.invoke('friends-relay-selection-probe', { peerId, route }),
   listFriendsRelayCandidates: peerId => ipcRenderer.invoke('friends-relay-candidates-list', { peerId }),
+  offerFriendsRelayCandidate: (peerId, token) => ipcRenderer.invoke('friends-relay-candidate-offer', { peerId, token }),
   checkFriendsRelayCandidate: (peerId, token) => ipcRenderer.invoke('friends-relay-candidate-check', { peerId, token }),
   confirmFriendsRelayCandidate: (peerId, token) => ipcRenderer.invoke('friends-relay-candidate-confirm', { peerId, token }),
   previewFriendsRelayRevocation: peerId => ipcRenderer.invoke('friends-relay-revoke-preview', peerId),
@@ -112,6 +113,8 @@ contextBridge.exposeInMainWorld('desktop', {
   acceptFriendsAlternateInvitation: (peerId, token) => ipcRenderer.invoke('friends-alternate-accept', { peerId, token }),
   listFriendsAlternateSendTarget: (peerId, token) => ipcRenderer.invoke('friends-alternate-send-target', { peerId, token }),
   sendFriendsAlternateText: (peerId, text, token) => ipcRenderer.invoke('friends-alternate-send', { peerId, text, token }),
+  listFriendsStandbySendTarget: (peerId, token) => ipcRenderer.invoke('friends-standby-send-target', { peerId, token }),
+  sendFriendsStandbyText: (peerId, text, token) => ipcRenderer.invoke('friends-standby-send', { peerId, text, token }),
   readFriendsRelayDiagnostics: (peerId, token) => ipcRenderer.invoke('friends-relay-diagnostics', { peerId, token }),
   readFriendsConversationUpdates: (peerId, token, cursor, attachmentMessageIds) =>
     ipcRenderer.invoke('friends-conversation-updates', { peerId, token, cursor,

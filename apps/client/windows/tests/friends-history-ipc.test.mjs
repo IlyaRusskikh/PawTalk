@@ -39,6 +39,8 @@ const alternateInvitationsChannel = 'friends-alternate-invitations';
 const alternateAcceptChannel = 'friends-alternate-accept';
 const alternateSendTargetChannel = 'friends-alternate-send-target';
 const alternateSendChannel = 'friends-alternate-send';
+const standbyTargetChannel = 'friends-standby-send-target';
+const standbySendChannel = 'friends-standby-send';
 const relayDiagnosticsChannel = 'friends-relay-diagnostics';
 const peerProfileGetChannel = 'friends-peer-profile-get';
 const profileShareChannel = 'friends-peer-profile-share';
@@ -102,12 +104,15 @@ function fixture(read = async () => page, mayReply = () => true,
       acceptAlternateInvitation: attachment.alternateAccept,
       listAlternateSendTarget: attachment.alternateSendTarget,
       sendAlternateText: attachment.alternateSend,
+      listStandbySendTarget: attachment.standbyTarget,
+      sendStandbyText: attachment.standbySend,
       relayDiagnostics: attachment.relayDiagnostics,
       getPeerProfile: attachment.getPeerProfile,
       shareProfile: attachment.shareProfile,
       getProfilePublication: attachment.getProfilePublication,
       probeRelaySelection: attachment.probeRelaySelection,
       listRelayCandidates: attachment.listRelayCandidates,
+      offerRelayCandidate: attachment.offerRelayCandidate,
       checkRelayCandidate: attachment.checkRelayCandidate,
       confirmRelayCandidate: attachment.confirmRelayCandidate,
       saveAttachment: attachment.save,
@@ -240,11 +245,11 @@ function fixture(read = async () => page, mayReply = () => true,
     resumeChannel, markChannel, draftChannel, sendChannel, interactiveChannel, createInteractiveChannel, deliveryChannel, updatesChannel,
     contactsChannel, aliasChannel, favoriteChannel, hiddenChannel,
     requestsChannel, resolveRequestChannel, blockedChannel, relationshipGetChannel, relationshipChangeChannel,
-    initializeChannel, 'friends-relay-candidates-list', 'friends-relay-candidate-check', 'friends-relay-candidate-confirm',
+    initializeChannel, 'friends-relay-candidates-list', 'friends-relay-candidate-check', 'friends-relay-candidate-offer', 'friends-relay-candidate-confirm',
     'friends-conversation-retry-text', 'friends-conversation-mutate-text',
     'friends-conversation-set-pin', 'friends-conversation-read-pins', 'friends-conversation-list-pins',
     alternateDevicesChannel, alternateRequestChannel, alternateInvitationsChannel, alternateAcceptChannel,
-    alternateSendTargetChannel, alternateSendChannel, relayDiagnosticsChannel, peerProfileGetChannel, profileShareChannel, profilePublicationChannel,
+    alternateSendTargetChannel, alternateSendChannel, standbyTargetChannel, standbySendChannel, relayDiagnosticsChannel, peerProfileGetChannel, profileShareChannel, profilePublicationChannel,
     relaySelectionProbeChannel, copyTextChannel, saveAttachmentChannel, requestDownloadChannel,
     queueAttachmentChannel, retryAttachmentChannel, previewAttachmentChannel]);
   const handler = handlers.get(channel);
@@ -259,12 +264,15 @@ function fixture(read = async () => page, mayReply = () => true,
     alternateAccept: (...args) => handlers.get(alternateAcceptChannel)(event, ...args),
     alternateSendTarget: (...args) => handlers.get(alternateSendTargetChannel)(event, ...args),
     alternateSend: (...args) => handlers.get(alternateSendChannel)(event, ...args),
+    standbyTarget: (...args) => handlers.get(standbyTargetChannel)(event, ...args),
+    standbySend: (...args) => handlers.get(standbySendChannel)(event, ...args),
     relayDiagnostics: (...args) => handlers.get(relayDiagnosticsChannel)(event, ...args),
     getPeerProfile: (...args) => handlers.get(peerProfileGetChannel)(event, ...args),
     shareProfile: (...args) => handlers.get(profileShareChannel)(event, ...args),
     profilePublication: (...args) => handlers.get(profilePublicationChannel)(event, ...args),
     probeRelaySelection: (...args) => handlers.get(relaySelectionProbeChannel)(event, ...args),
     listRelayCandidates: (...args) => handlers.get('friends-relay-candidates-list')(event, ...args),
+    offerRelayCandidate: (...args) => handlers.get('friends-relay-candidate-offer')(event, ...args),
     checkRelayCandidate: (...args) => handlers.get('friends-relay-candidate-check')(event, ...args),
     confirmRelayCandidate: (...args) => handlers.get('friends-relay-candidate-confirm')(event, ...args),
     copyText: (...args) => handlers.get(copyTextChannel)(event, ...args),
@@ -1126,4 +1134,67 @@ test('peer profile IPC accepts one peer ID and discards a reply after the docume
   assert.deepEqual(await f.getPeerProfile(request.peerId), { status: 'ready', details: { nickname: 'Peer' } });
   assert.deepEqual(await f.shareProfile(request.peerId), { status: 'locked' });
   assert.deepEqual(received, [['get', { peerId: request.peerId }], ['share', { peerId: request.peerId }]]);
+});
+
+test('backup Relay IPC accepts only the current document and opaque send token', async t => {
+  const peerId = request.peerId;
+  const token = 'e'.repeat(32);
+  const target = { status: 'ready', token: 'f'.repeat(32), label: 'standby.pawtalk.net' };
+  let current = true;
+  const standbyTarget = t.mock.fn(async input => {
+    assert.deepEqual(input, { peerId, token });
+    return target;
+  });
+  const standbySend = t.mock.fn(async (input, confirm) => {
+    assert.deepEqual(input, { peerId, token: target.token, text: 'fresh text' });
+    assert.equal(confirm(), true);
+    current = false;
+    return { status: 'queued', messageId: 'c'.repeat(64), sendToken: token };
+  });
+  const api = fixture(undefined, undefined, undefined, { capture: () => ({ confirm: () => current }), standbyTarget, standbySend });
+  assert.deepEqual(await api.standbyTarget({ peerId, token }), target);
+  assert.deepEqual(await api.standbyTarget({ peerId, token, route: target.label }), { status: 'unavailable' });
+  assert.deepEqual(await api.standbySend({ peerId, token: target.token, text: 'fresh text', relayId: 'd'.repeat(64) }),
+    { status: 'unavailable' });
+  assert.deepEqual(await api.standbySend({ peerId, token: target.token, text: 'fresh text' }), { status: 'locked' });
+  assert.equal(standbyTarget.mock.callCount(), 1);
+  assert.equal(standbySend.mock.callCount(), 1);
+});
+
+test('outgoing Relay offers disclose only a displayed origin and use a one-shot document-bound token', async t => {
+  const profileId = 'a'.repeat(64), peerId = 'b'.repeat(64), peerDeviceId = 'd'.repeat(64);
+  const at = 1_800_000_000_000;
+  const route = { origin: 'https://candidate.pawtalk.net:9443', relayId: '4'.repeat(64),
+    generationId: '5'.repeat(64), tlsFingerprint: '6'.repeat(64) };
+  const expected = { route, peerDeviceId, expiresAtMs: at + 1000, privateField: 'scope must stay with trusted Main' };
+  const sendOffer = t.mock.fn(async (input, offer) => {
+    assert.equal(input.profileId, profileId);
+    assert.equal(input.peerId, peerId);
+    assert.equal(input.requireCurrent(), true);
+    assert.equal(offer, expected);
+    return { status: 'submitted' };
+  });
+  const service = createFriendsHistoryService({ readIdentity: async () => ({ profileId }), mayRead: () => true,
+    now: () => at, openStore: async () => ({ close() {} }), messaging: {
+      relayCandidates: { list: async () => [], check: async () => null },
+      routeProposals: { listOffers: async () => [expected], sendOffer },
+    } });
+  t.after(() => service.close());
+  let document = 0;
+  const setup = fixture(undefined, undefined, undefined, { ...service, capture() {
+    const current = document;
+    return { confirm: () => document === current };
+  } });
+  const ready = await setup.listRelayCandidates({ peerId });
+  const [offer] = ready.offers;
+  assert.deepEqual(offer, { token: offer.token, label: 'candidate.pawtalk.net:9443', device: 'DDDDDDDD' });
+  assert.equal(sendOffer.mock.callCount(), 0);
+  assert.deepEqual(await setup.offerRelayCandidate({ peerId, token: offer.token, route }), { status: 'invalid-request' });
+  document++;
+  assert.deepEqual(await setup.offerRelayCandidate({ peerId, token: offer.token }), { status: 'locked' });
+  const renewed = (await setup.listRelayCandidates({ peerId })).offers[0];
+  const input = { peerId, token: renewed.token };
+  assert.deepEqual(await setup.offerRelayCandidate(input), { status: 'submitted' });
+  assert.deepEqual(await setup.offerRelayCandidate(input), { status: 'unavailable' });
+  assert.equal(sendOffer.mock.callCount(), 1);
 });

@@ -9,6 +9,7 @@ import { Button } from './ui/Button';
 
 const draftLimit = 4096;
 export type FriendsReplyTarget = { messageId: string; direction: 'incoming' | 'outgoing' };
+export type FriendsAddressedSendTarget = FriendsAlternateSendTarget & { kind: 'device' | 'standby' };
 
 export function FriendsDraftEditor({ peerId, token, initialText, save, send, sendToken, deliveryRouteMissing, deliveryDiagnostics, openRelayNodes, queueAttachment, attachmentToken,
   createInteractive, reply, onCancelReply, onClear, onUnavailable, openAlternateDevices, alternateSend, onTypingInput }: {
@@ -26,9 +27,9 @@ export function FriendsDraftEditor({ peerId, token, initialText, save, send, sen
   createInteractive?(kind: 'poll' | 'checklist'): void;
   openAlternateDevices?(trigger: HTMLButtonElement): void;
   alternateSend?: {
-    target: FriendsAlternateSendTarget;
-    send(peerId: string, text: string, token: string, target: FriendsAlternateSendTarget): Promise<FriendsConversationSendResult>;
-    onDraftCleared(peerId: string, token: string, target: FriendsAlternateSendTarget): void;
+    targets: FriendsAddressedSendTarget[];
+    send(peerId: string, text: string, token: string, target: FriendsAddressedSendTarget): Promise<FriendsConversationSendResult>;
+    onDraftCleared(peerId: string, token: string, target: FriendsAddressedSendTarget): void;
   };
   reply?: { target: FriendsReplyTarget; text: string; attachment?: true };
   onCancelReply?(): void;
@@ -43,7 +44,7 @@ export function FriendsDraftEditor({ peerId, token, initialText, save, send, sen
   >('idle');
   const [attachmentStatus, setAttachmentStatus] = useState<'idle' | 'selecting' | 'queued' | 'error'>('idle');
   const [showPreview, setShowPreview] = useState(false);
-  const [alternateChoice, setAlternateChoice] = useState<FriendsAlternateSendTarget>();
+  const [alternateChoice, setAlternateChoice] = useState<FriendsAddressedSendTarget>();
   const alternateButton = useRef<HTMLButtonElement>(null);
   const restoreAlternateFocus = useRef<'trigger' | 'composer' | undefined>(undefined);
   const input = useRef<HTMLTextAreaElement>(null);
@@ -64,7 +65,7 @@ export function FriendsDraftEditor({ peerId, token, initialText, save, send, sen
     canSend ? null : t('Отправка пока недоступна. Черновик сохраняется на этом устройстве.');
   const canAttach = Boolean(queueAttachment && attachmentToken);
   const canSendAlternate = canSend && !!alternateSend && !reply;
-  const showAlternateConfirm = canSendAlternate && alternateChoice && alternateChoice === alternateSend?.target;
+  const showAlternateConfirm = canSendAlternate && alternateChoice !== undefined && alternateSend?.targets.includes(alternateChoice);
 
   useLayoutEffect(() => {
     if (alternateChoice && !showAlternateConfirm) setAlternateChoice(undefined);
@@ -139,10 +140,10 @@ export function FriendsDraftEditor({ peerId, token, initialText, save, send, sen
     }
   }
 
-  async function submit(alternate?: FriendsAlternateSendTarget) {
+  async function submit(alternate?: FriendsAddressedSendTarget) {
     const submitted = draft.current;
     if (!send || !sendToken || sendPending.current || attachmentPending.current || !submitted.text.trim() ||
-        (alternate ? !canSendAlternate || alternate !== alternateSend?.target : !!showAlternateConfirm) ||
+        (alternate ? !canSendAlternate || !alternateSend?.targets.includes(alternate) : !!showAlternateConfirm) ||
         !active.current || document.hidden || !document.hasFocus()) return;
     const current = scope.current;
     const mayDisplay = () => active.current && current === scope.current && !document.hidden && document.hasFocus();
@@ -273,14 +274,14 @@ export function FriendsDraftEditor({ peerId, token, initialText, save, send, sen
     </div>}
     {canSend && <div className="friends-draft-send-actions">
         <Button type="submit" variant="primary" disabled={!text.trim() || sendStatus === 'sending' || attachmentStatus === 'selecting'}>{t('Отправить')}</Button>
-        {canSendAlternate && <Button type="button" className="friends-alternate-send"
+        {canSendAlternate && alternateSend?.targets.map(target => <Button key={target.kind} type="button" className="friends-alternate-send"
           aria-haspopup="dialog" disabled={!text.trim() || sendStatus === 'sending' || attachmentStatus === 'selecting'}
           onClick={event => {
             if (active.current && !document.hidden && document.hasFocus() && !sendPending.current && !attachmentPending.current) {
               alternateButton.current = event.currentTarget;
-              setAlternateChoice(alternateSend?.target);
+              setAlternateChoice(target);
             }
-          }}>{t('Отправить на другое устройство')}</Button>}
+          }}>{t(target.kind === 'standby' ? 'Отправить через резервный Relay' : 'Отправить на другое устройство')}</Button>)}
       </div>}
     {deliveryHint && <p id={id}>{deliveryHint}</p>}
     {(deliveryDiagnostics || openRelayNodes) && <div className="friends-draft-send-actions">
@@ -317,8 +318,9 @@ export function FriendsDraftEditor({ peerId, token, initialText, save, send, sen
       }}>{t('Повторить')}</Button></div>
     </>}
   </form>
-    {showAlternateConfirm && <Modal title={t('Отправить на другое устройство')} onClose={() => closeAlternate('trigger')}>
-      <p>{t('Отправить текущий текст только на это устройство?')}</p>
+    {showAlternateConfirm && alternateChoice && <Modal title={t(alternateChoice.kind === 'standby' ? 'Отправить через резервный Relay' : 'Отправить на другое устройство')}
+      onClose={() => closeAlternate('trigger')}>
+      <p>{t(alternateChoice.kind === 'standby' ? 'Отправить текущий текст через этот Relay?' : 'Отправить текущий текст только на это устройство?')}</p>
       <p dir="auto">{alternateChoice.label}</p>
       <div className="modal-actions">
         <Button type="button" onClick={() => closeAlternate('trigger')}>{t('Отмена')}</Button>

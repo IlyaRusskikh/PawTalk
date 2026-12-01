@@ -75,6 +75,7 @@ type relayMailboxHTTPRequest struct {
 	knownHead                                 string
 	preKeyProof                               json.RawMessage
 	readReceiptCapabilityProof                relayReadReceiptCapabilityProof
+	capabilityFeature                         string
 	requestID, friendCode, codeID             string
 	requesterID                               string
 	includeRouteExpiry                        bool
@@ -103,6 +104,7 @@ func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error
 		"rendezvousId": &request.rendezvousID, "peerProfileId": &request.peerProfileID, "peerDeviceId": &request.peerDeviceID,
 		"grantId": &request.grantID, "roster": &request.rosterPublicationProof,
 		"ancestors": &request.rosterPublicationAncestors,
+		"feature":   &request.capabilityFeature,
 		"objectId":  &request.objectID, "attachmentIds": &request.attachmentIDs,
 		"ciphertextBytes": &request.ciphertextBytes, "offset": &request.offset,
 	}
@@ -222,7 +224,7 @@ func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error
 		expected = []string{"digest"}
 	case "publishPreKey":
 		expected = []string{"proof"}
-	case "publishReadReceiptCapability":
+	case "publishReadReceiptCapability", "publishStandbyCapability":
 		proof, err := parseRelayReadReceiptCapabilityProof(request.preKeyProof)
 		if err != nil {
 			return request, errRelaySessionDenied
@@ -246,6 +248,11 @@ func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error
 			return request, errRelaySessionDenied
 		}
 		expected = []string{"digest"}
+	case "getStandbyCapability":
+		if !validHexID(request.digest, 64) || !validRelayStandbyCapability(request.capabilityFeature) {
+			return request, errRelaySessionDenied
+		}
+		expected = []string{"digest", "feature"}
 	case "issueDirectConsentRefresh":
 		if !validHexID(request.digest, 64) {
 			return request, errRelaySessionDenied
@@ -438,6 +445,9 @@ func (handler *relayMailboxHTTPHandler) ServeHTTP(w http.ResponseWriter, r *http
 		if request.op == "finish" && handler.mailbox.readReceiptCapabilityHTTPEnabled() {
 			w.Header().Set("PawTalk-Read-Receipt-Capability", "1")
 		}
+		if request.op == "finish" && handler.mailbox.standbyCapabilityHTTPEnabled() {
+			w.Header().Set("PawTalk-Standby-Capability", "1")
+		}
 		if request.op == "finish" && handler.mailbox.consentPreKeyHTTPEnabled() {
 			w.Header().Set("PawTalk-Consent-PreKey", "1")
 		}
@@ -597,11 +607,11 @@ func (handler *relayMailboxHTTPHandler) handle(ctx context.Context, controller *
 	if request.op == "getConsentSignalIdentity" {
 		return mailbox.consentSignalIdentityHTTP(ctx, controller, request, binding, credential, reply)
 	}
-	if request.op == "publishReadReceiptCapability" {
-		return mailbox.publishReadReceiptCapabilityHTTP(ctx, controller, request, binding, credential, reply)
+	if request.op == "publishReadReceiptCapability" || request.op == "publishStandbyCapability" {
+		return mailbox.publishDeviceCapabilityHTTP(ctx, controller, request, binding, credential, reply)
 	}
-	if request.op == "getReadReceiptCapability" {
-		return mailbox.getReadReceiptCapabilityHTTP(ctx, controller, request, binding, credential, reply)
+	if request.op == "getReadReceiptCapability" || request.op == "getStandbyCapability" {
+		return mailbox.getDeviceCapabilityHTTP(ctx, controller, request, binding, credential, reply)
 	}
 	if request.op == "claimConsentPreKey" {
 		return mailbox.claimConsentPreKey(ctx, request, binding, credential, func(handoff context.Context, proof *relaySignalPreKeyProof) error {

@@ -39,11 +39,22 @@ function createRelayInboxWorker({ local, resolvePeer, processPage = processRelay
   const work = createDMRelayWork({ maxActive, maxTracked: maxFriendsDirectRoutes + maxActive, nowMs });
   const running = new Map();
   const connections = new Set();
+  const closing = new Set();
   let routes = new Map();
   let serial = 0;
   let timer;
   let stopped = false;
   let nextRequestedWake = 0;
+
+  function closeInbox(route, inbox) {
+    if (!inbox) return;
+    function closeMailbox() { try { inbox.close(); } catch { /* the route is already detached */ } }
+    if (!route.close) { closeMailbox(); return; }
+    let task;
+    try { task = route.close(inbox); } catch { closeMailbox(); return; }
+    const closed = Promise.resolve(task).catch(closeMailbox).finally(() => closing.delete(closed));
+    closing.add(closed);
+  }
 
   function disconnect(route) {
     const inbox = route.inbox;
@@ -51,7 +62,7 @@ function createRelayInboxWorker({ local, resolvePeer, processPage = processRelay
     route.cursor = null;
     route.sweepUntilMs = null;
     route.sweepPages = 0;
-    inbox?.close();
+    closeInbox(route, inbox);
     // An open in progress retains its slot until the connector settles and
     // closes any handle it returned after cancellation.
     if (!route.opening) connections.delete(route);
@@ -131,17 +142,21 @@ function createRelayInboxWorker({ local, resolvePeer, processPage = processRelay
     const now = nowMs();
     const bounded = Array.isArray(snapshot) && snapshot.length <= maxFriendsDirectRoutes;
     for (const value of bounded ? snapshot : []) {
-      const { id, expiresAtMs, open, relayId, generationId } = value ?? {};
+      const { id, expiresAtMs, open, relayId, generationId, close, processPage: routeProcess, supportsSelection = true } = value ?? {};
       if (typeof id !== 'string' || id.length === 0 || id.length > 160) continue;
-      if (admitted.has(id) || !validTick(expiresAtMs) || expiresAtMs <= now || typeof open !== 'function') {
+      if (admitted.has(id) || !validTick(expiresAtMs) || expiresAtMs <= now || typeof open !== 'function' ||
+          (close !== undefined && typeof close !== 'function') || (routeProcess !== undefined && typeof routeProcess !== 'function') ||
+          typeof supportsSelection !== 'boolean') {
         admitted.set(id, null);
         continue;
       }
       const previous = routes.get(id);
       const route = previous?.open === open && previous.expiresAtMs > now &&
-        previous.relayId === relayId && previous.generationId === generationId
+        previous.relayId === relayId && previous.generationId === generationId && previous.close === close &&
+        previous.processPage === routeProcess && previous.supportsSelection === supportsSelection
         ? previous
-        : { key: String(++serial), open, relayId, generationId, inbox: null, cursor: null, dueAtMs: now, failures: 0,
+        : { key: String(++serial), open, close, processPage: routeProcess, supportsSelection, relayId, generationId,
+          inbox: null, cursor: null, dueAtMs: now, failures: 0,
           sweepUntilMs: null, sweepPages: 0, opening: false, connectionRetryAtMs: 0 };
       route.expiresAtMs = expiresAtMs;
       admitted.set(id, route);
@@ -161,7 +176,7 @@ function createRelayInboxWorker({ local, resolvePeer, processPage = processRelay
     const selected = readSelection(value, wallAt);
     let queued = false;
     if (selected) {
-      const matches = [...routes.values()].filter(route => route.expiresAtMs > now &&
+      const matches = [...routes.values()].filter(route => route.supportsSelection && route.expiresAtMs > now &&
         route.relayId === selected.relayId && route.generationId === selected.generationId);
       if (matches.length === 1) {
         const [route] = matches;
@@ -258,12 +273,12 @@ function createRelayInboxWorker({ local, resolvePeer, processPage = processRelay
         try { inbox = await route.open(signal); }
         finally { route.opening = false; }
         if (!mayProceed()) {
-          inbox.close();
+          closeInbox(route, inbox);
           throw new Error('Relay inbox lease expired');
         }
         route.inbox = inbox;
       }
-      const page = await processPage({ inbox: route.inbox, local: receivingDevice,
+      const page = await (route.processPage ?? processPage)({ inbox: route.inbox, local: receivingDevice,
         cursor: route.cursor, resolvePeer, signal, mayProceed, onTextCommitted, ...(selected && { selected }) });
       if (selected) {
         if (!mayProceed()) disconnect(route);
@@ -320,6 +335,7 @@ function createRelayInboxWorker({ local, resolvePeer, processPage = processRelay
       routes.clear();
     }
     await Promise.allSettled([...running.values()].map(run => run.done));
+    await Promise.allSettled([...closing]);
   }
 
   return Object.freeze({ replaceRoutes, wake, stop });

@@ -6,7 +6,7 @@ import { Button } from './ui/Button';
 
 type Desktop = NonNullable<Window['desktop']>;
 export type FriendsRelayCandidateAccess = { list: NonNullable<Desktop['listFriendsRelayCandidates']>;
-  check?: Desktop['checkFriendsRelayCandidate']; confirm?: Desktop['confirmFriendsRelayCandidate'] };
+  check?: Desktop['checkFriendsRelayCandidate']; confirm?: Desktop['confirmFriendsRelayCandidate']; offer?: Desktop['offerFriendsRelayCandidate'] };
 type CandidateRow = { candidate: FriendsRelayCandidate; token?: string; key: string; deadline: number; checkFailed?: true };
 const current = (row: CandidateRow) => row.candidate.expiresAtMs > Date.now() && row.deadline > performance.now();
 const focused = () => !document.hidden && document.hasFocus();
@@ -23,7 +23,7 @@ function candidateLabel(row: CandidateRow) {
   }
 }
 
-export function FriendsRelayCandidateDialog({ peer, list, check, confirm, onClose }: FriendsRelayCandidateAccess & {
+export function FriendsRelayCandidateDialog({ peer, list, check, confirm, offer, onClose }: FriendsRelayCandidateAccess & {
   peer: FriendsRelaySelectionRow;
   onClose(): void;
 }) {
@@ -33,6 +33,9 @@ export function FriendsRelayCandidateDialog({ peer, list, check, confirm, onClos
   const [checking, setChecking] = useState<string>();
   const [confirming, setConfirming] = useState<string>();
   const [unavailable, setUnavailable] = useState(false);
+  const [offers, setOffers] = useState<FriendsRelayOffer[]>([]);
+  const [offering, setOffering] = useState(false);
+  const [offerResult, setOfferResult] = useState<'queued' | 'submitted' | 'unavailable'>();
   const scope = useRef<object | null>(null);
   const active = useRef(false);
   const actions = useRef<HTMLDivElement>(null);
@@ -46,6 +49,7 @@ export function FriendsRelayCandidateDialog({ peer, list, check, confirm, onClos
     if (quiet) setQuietLoading(true);
     else {
       setRows(undefined);
+      setOffers([]);
       setLoading(true);
     }
     setUnavailable(false);
@@ -56,9 +60,11 @@ export function FriendsRelayCandidateDialog({ peer, list, check, confirm, onClos
     setQuietLoading(false);
     if (result.status !== 'ready') {
       setRows(undefined);
+      setOffers([]);
       setUnavailable(true);
       return;
     }
+    setOffers(result.offers ?? []);
     const wall = Date.now();
     const elapsed = performance.now();
     setRows(result.items.filter(item => wall < item.expiresAtMs && !sameRelayRoute(item.route, peer.route)).map(({ token, ...candidate }) => ({
@@ -151,8 +157,30 @@ export function FriendsRelayCandidateDialog({ peer, list, check, confirm, onClos
     setRows(value => value?.map(item => item === row ? { candidate, key: row.key, deadline: row.deadline } : item).filter(current));
   }
 
+  async function sendOffer(choice: FriendsRelayOffer) {
+    const request = scope.current;
+    if (!offer || !request || active.current || !focused() || !offers.includes(choice)) return;
+    active.current = true;
+    setOffering(true);
+    setOfferResult(undefined);
+    try {
+      const result = await offer(peer.peerProfileId, choice.token);
+      if (scope.current !== request || !focused()) return;
+      setOfferResult(result.status === 'submitted' || result.status === 'queued' ? result.status : 'unavailable');
+    } catch {
+      if (scope.current === request && focused()) setOfferResult('unavailable');
+    } finally {
+      if (scope.current === request) {
+        active.current = false;
+        setOffering(false);
+        setOffers(value => value.filter(item => item !== choice));
+        if (focused()) actions.current?.querySelector<HTMLButtonElement>('[data-refresh-proposals]')?.focus();
+      }
+    }
+  }
+
   const shown = rows?.filter(current);
-  const busy = loading || quietLoading || checking !== undefined || confirming !== undefined;
+  const busy = loading || quietLoading || checking !== undefined || confirming !== undefined || offering;
   return <Modal title={t('Предложения Relay')} className="friends-relay-candidate-dialog" onClose={onClose}
     error={unavailable ? t('Не удалось проверить предложения Relay. Обновите список.') : undefined}>
     <p>{t('Контакт')} <bdi>{peer.alias ?? peer.peerProfileId}</bdi></p>
@@ -174,6 +202,17 @@ export function FriendsRelayCandidateDialog({ peer, list, check, confirm, onClos
     </table>}
     {shown?.some(row => row.candidate.status === 'ready-to-confirm') &&
       <p>{t('Для первого подключения к предложенному Relay потребуется отдельное подтверждение на обоих устройствах.')}</p>}
+    {offer && offers.length > 0 && <section>
+      <h3>{t('Предложить свой Relay')}</h3>
+      <ul>{offers.map(choice => <li key={choice.token}>
+        <bdi>{choice.label}</bdi> · <bdi>{choice.device}</bdi>{' '}
+        <Button type="button" aria-disabled={busy || undefined}
+          onClick={() => { if (!busy) void sendOffer(choice); }}>{t('Отправить предложение')}</Button>
+      </li>)}</ul>
+    </section>}
+    {offerResult && <p role={offerResult === 'unavailable' ? 'alert' : 'status'}>{t(offerResult === 'submitted'
+      ? 'Предложение принято Relay.' : offerResult === 'queued' ? 'Предложение сохранено для повторной отправки.'
+        : 'Не удалось отправить предложение. Проверьте основной маршрут и обновите список.')}</p>}
     <div className="modal-actions" ref={actions}>
       <Button type="button" onClick={onClose}>{t('Закрыть')}</Button>
       <Button type="button" data-refresh-proposals aria-disabled={busy || undefined} onClick={() => void refresh()}>{t('Обновить предложения')}</Button>

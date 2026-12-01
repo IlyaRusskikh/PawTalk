@@ -43,6 +43,7 @@ type standaloneRelayDirectConsentPolicy struct {
 	limits                relayDirectConsentLimits
 	maxOffers             int
 	readReceiptCapability bool
+	standbyCapability     bool
 	// A qualified owner can enable the complete sibling bootstrap together.
 	sibling *relaySiblingConsentHTTPPolicy
 	// Candidate rendezvous is a separate qualified protocol extension.
@@ -69,7 +70,7 @@ func (policy standaloneRelayPolicy) consentMailboxPolicy() (*relayDirectConsentH
 		return nil, errRelayHostObservationDenied
 	}
 	mailbox := &relayDirectConsentHTTPPolicy{limits: consent.limits, maxOffers: consent.maxOffers}
-	if consent.readReceiptCapability && consent.sibling == nil {
+	if (consent.readReceiptCapability || consent.standbyCapability) && consent.sibling == nil {
 		return nil, errRelayHostObservationDenied
 	}
 	if consent.sibling != nil {
@@ -79,6 +80,7 @@ func (policy standaloneRelayPolicy) consentMailboxPolicy() (*relayDirectConsentH
 		mailbox.consentPreKey = true
 		mailbox.consentReceipt = true
 		mailbox.readReceiptCapability = consent.readReceiptCapability
+		mailbox.standbyCapability = consent.standbyCapability
 	}
 	if consent.candidate != nil {
 		candidate := *consent.candidate
@@ -295,6 +297,11 @@ func prepareStandaloneRelay(ctx context.Context, store *membershipStore, binding
 	}
 	if consent != nil && consent.readReceiptCapability {
 		if err := gate.withCurrent(ctx, requireRelayReadReceiptCapabilitySchema); err != nil {
+			return nil, nil, err
+		}
+	}
+	if consent != nil && consent.standbyCapability {
+		if err := gate.withCurrent(ctx, ensureRelayStandbyCapabilitySchema); err != nil {
 			return nil, nil, err
 		}
 	}

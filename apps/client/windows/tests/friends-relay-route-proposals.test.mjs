@@ -417,3 +417,56 @@ test('only the current exact friendship episode and carrier can store dormant pr
   await f.block();
   assert.equal(await f.read(), null);
 });
+
+test('retrying a sent Relay offer keeps the original signed rendezvous and exact envelope', async t => {
+  const f = await fixture(t);
+  const local = { profileId: f.recipient.profileId, deviceId: f.address.recipientDeviceId };
+  const requireCurrent = () => true;
+  const peerId = f.address.senderProfileId, peerDeviceId = f.address.senderDeviceId;
+  const context = { localProfileId: local.profileId, localDeviceId: local.deviceId, peerProfileId: peerId, peerDeviceId, route: carrierRoute };
+  const selection = new FriendsRelaySelections({ storage: f.storage(), localProfileId: local.profileId, clock: f.clock });
+  const result = await selection.select({ localDeviceId: local.deviceId, peerProfileId: peerId,
+    expectedRevision: 0, route: carrierRoute, requireCurrent });
+  assert.equal(result.status, 'selected');
+  const current = await selection.read({ localDeviceId: local.deviceId, peerProfileId: peerId });
+  const admissions = new FriendsRelayAdmissions({ storage: f.storage(), profileId: local.profileId, clock: f.clock });
+  assert.equal((await admissions.save({ expectedRevision: 0, requireCurrent, result: {
+    origin: candidate.origin, relayId: candidate.relayId, generationId: candidate.generationId, fingerprint: candidate.tlsFingerprint,
+    grantId: 'fixture-proposal-only', profileId: local.profileId, deviceId: local.deviceId, expiresAtMs: now + 6000,
+  } })).status, 'saved');
+  const lease = { context, routeBinding: { digest: id(99), sendRevision: 1 }, expiresAtMs: now + 4000,
+    requireCurrent, verifyPair: () => true, withCurrent: work => work() };
+  const prepared = prepareRelayRouteProposal({ address: { envelopeId: id(100), senderProfileId: local.profileId,
+    senderDeviceId: local.deviceId, recipientProfileId: peerId, recipientDeviceId: peerDeviceId }, episodeId: f.episodeId,
+    carrier: nativeInteractiveScope(lease, true).recipientAuthorization, route: candidate,
+    root: f.recipient.key, revision: 1, issuedAtMs: now, expiresAtMs: now + 6000,
+    rendezvous: { id: id(101), expiresAtMs: now + 2000 } });
+  const proof = { ...prepared.proof, signature: sign(null, prepared.frame, f.recipient.privateKey).toString('base64url') };
+  const key = [local.profileId, local.deviceId, peerId, peerDeviceId].join('.');
+  const packet = Buffer.from(JSON.stringify({ v: 1, proof, expiresAtMs: now + 2000, observedAtMs: now,
+    accepted: true, ciphertext: Buffer.of(2, 8).toString('base64'), selectionRevision: current.revision }));
+  await f.transaction(tx => tx.putState('friends-relay-proposal-outbox', key, packet));
+  const issueRelayRouteProposal = t.mock.fn(() => assert.fail('A retained offer must keep its signed rendezvous'));
+  const sender = () => createNativeFriendsRouteProposal({ clock: f.clock, api: {}, devices: { get: async () => local },
+    policy: { identity: { issueRelayRouteProposal }, ttlMs: 2000, supportsPeer: () => true, mayDisclose: () => true,
+      candidateConsent: { ttlMs: 2000, supportsPeer: () => true },
+      prepareCapability: async () => ({ expiresAtMs: now + 4000, verify: async () => true }) },
+    acquireRoute: () => lease });
+  const retry = () => sender().sendOffer({ storage: f.storage(), profileId: local.profileId, peerId, requireCurrent,
+    signal: new AbortController().signal }, { ...context, deviceId: local.deviceId, peerDeviceId, route: candidate,
+    carrierRoute, selectionRevision: current.revision, expiresAtMs: now + 4000 });
+  assert.deepEqual(await retry(), { status: 'submitted' });
+  await f.reopen();
+  assert.deepEqual(await retry(), { status: 'submitted' });
+  assert.deepEqual(await f.transaction(tx => tx.getState('friends-relay-proposal-outbox', key)), packet);
+  assert.equal(issueRelayRouteProposal.mock.callCount(), 0);
+  const readSubmitted = () => f.transaction(tx => sender().readSubmitted(tx, {
+    storage: f.storage(), lease, requireCurrent, clock: f.clock,
+  }));
+  assert.deepEqual(await readSubmitted(), proof);
+  const reopened = new FriendsRelaySelections({ storage: f.storage(), localProfileId: local.profileId, clock: f.clock });
+  const choice = { localDeviceId: local.deviceId, peerProfileId: peerId, requireCurrent };
+  assert.equal((await reopened.revoke({ ...choice, expectedRevision: current.revision })).status, 'revoked');
+  assert.equal((await reopened.select({ ...choice, expectedRevision: current.revision + 1, route: carrierRoute })).status, 'selected');
+  assert.equal(await readSubmitted(), null);
+});

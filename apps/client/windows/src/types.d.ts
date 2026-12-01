@@ -68,7 +68,9 @@ type FriendsRelayCandidate = { route: FriendsRelayChoice['route']; revision: num
   status: 'pending-admission' | 'pending-compatibility' | 'ready-to-confirm' | 'awaiting-peer-confirmation' | 'confirmed-standby';
   canConfirm?: true; confirmationToken?: string };
 type FriendsRelayCandidateError = { status: 'locked' | 'unavailable' | 'invalid-request' };
-type FriendsRelayCandidateList = { status: 'ready'; items: (FriendsRelayCandidate & { token?: string })[] } | FriendsRelayCandidateError;
+type FriendsRelayOffer = { token: string; label: string; device: string };
+type FriendsRelayCandidateList = { status: 'ready'; items: (FriendsRelayCandidate & { token?: string })[];
+  offers?: FriendsRelayOffer[] } | FriendsRelayCandidateError;
 type FriendsRelayCandidateCheck = { status: 'ready'; candidate: FriendsRelayCandidate } | FriendsRelayCandidateError;
 type FriendsRelayEnrollmentPreview = ({ status: 'ready' } & FriendsRelayChoice) | { status: 'none' | 'unavailable' };
 type FriendsRelayEnrollmentResult = { status: 'admitted' | 'roster-pending' | 'already-admitted' | 'cancelled' | 'unavailable' };
@@ -300,6 +302,7 @@ interface Window {
     previewFriendsRelayChoices?(text: string): Promise<FriendsRelayChoicePreview>;
     listFriendsRelaySelections?(cursor?: string | null): Promise<FriendsRelaySelectionPage>;
     listFriendsRelayCandidates?(peerId: string): Promise<FriendsRelayCandidateList>;
+    offerFriendsRelayCandidate?(peerId: string, token: string): Promise<{ status: 'queued' | 'submitted' } | FriendsRelayCandidateError>;
     checkFriendsRelayCandidate?(peerId: string, token: string): Promise<FriendsRelayCandidateCheck>;
     confirmFriendsRelayCandidate?(peerId: string, token: string): Promise<FriendsRelayCandidateCheck | { status: 'cancelled' }>;
     friendsRelayInvitationPreview?(code: string): Promise<FriendsRelayAdmissionInvitationPreview>;
@@ -345,6 +348,8 @@ interface Window {
     acceptFriendsAlternateInvitation?(peerId: string, token: string): Promise<FriendsAlternateInvitationAcceptResult>;
     listFriendsAlternateSendTarget?(peerId: string, token: string): Promise<FriendsAlternateSendTargetResult>;
     sendFriendsAlternateText?(peerId: string, text: string, token: string): Promise<FriendsConversationSendResult>;
+    listFriendsStandbySendTarget?(peerId: string, token: string): Promise<FriendsAlternateSendTargetResult>;
+    sendFriendsStandbyText?(peerId: string, text: string, token: string): Promise<FriendsConversationSendResult>;
     readFriendsRelayDiagnostics?(peerId: string, token: string): Promise<FriendsRelayDiagnosticsResult>;
     readFriendsConversationUpdates?(peerId: string, token: string, cursor: string, attachmentMessageIds?: string[]): Promise<FriendsConversationUpdatesResult>;
     readFriendsDeliveryStatuses?(peerId: string, token: string, messageIds: string[]): Promise<FriendsConversationDeliveryResult>;

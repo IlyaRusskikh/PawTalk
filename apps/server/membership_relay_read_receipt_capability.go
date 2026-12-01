@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"pawtalk/server/internal/relaypolicy"
@@ -37,6 +38,17 @@ type relayReadReceiptCapabilityProof struct {
 
 func (mailbox relayDeviceMailbox) readReceiptCapabilityHTTPEnabled() bool {
 	return mailbox.directConsentIssueHTTPEnabled() && mailbox.consentSignalIdentityHTTPEnabled() && mailbox.directConsent.readReceiptCapability
+}
+
+func (mailbox relayDeviceMailbox) deviceCapabilityFeature(op, feature string) bool {
+	switch op {
+	case "publishReadReceiptCapability", "getReadReceiptCapability":
+		return feature == relayReadReceiptCapabilityName && mailbox.readReceiptCapabilityHTTPEnabled()
+	case "publishStandbyCapability", "getStandbyCapability":
+		return validRelayStandbyCapability(feature) && mailbox.standbyCapabilityHTTPEnabled()
+	default:
+		return false
+	}
 }
 
 func parseRelayReadReceiptCapabilityProof(raw json.RawMessage) (relayReadReceiptCapabilityProof, error) {
@@ -71,8 +83,8 @@ func parseRelayReadReceiptCapabilityProof(raw json.RawMessage) (relayReadReceipt
 	return proof, nil
 }
 
-func verifyRelayReadReceiptCapability(proof relayReadReceiptCapabilityProof, scope relaypolicy.FriendCodeScope, roster storedRelayRoster, nowMS int64) error {
-	if proof.Version != 1 || proof.Feature != relayReadReceiptCapabilityName || proof.RelayID != scope.RelayID ||
+func verifyRelayDeviceCapability(proof relayReadReceiptCapabilityProof, feature string, scope relaypolicy.FriendCodeScope, roster storedRelayRoster, nowMS int64) error {
+	if proof.Version != 1 || proof.Feature != feature || proof.RelayID != scope.RelayID ||
 		proof.GenerationID != scope.GenerationID || proof.ProfileID != roster.profileID || proof.RosterHead != roster.head || roster.quarantined ||
 		proof.IssuedAtMS <= 0 || proof.IssuedAtMS > nowMS || proof.ExpiresAtMS <= nowMS || proof.ExpiresAtMS > relayHostSafeInteger ||
 		proof.ExpiresAtMS-proof.IssuedAtMS > relayReadReceiptLifetimeMS || proof.ExpiresAtMS > roster.proof.Record.ExpiresMS {
@@ -111,13 +123,13 @@ func requireRelayReadReceiptCapabilitySchema(ctx context.Context, tx *sql.Tx) er
 	return nil
 }
 
-func (mailbox relayDeviceMailbox) publishReadReceiptCapabilityHTTP(ctx context.Context, controller *http.ResponseController,
+func (mailbox relayDeviceMailbox) publishDeviceCapabilityHTTP(ctx context.Context, controller *http.ResponseController,
 	request relayMailboxHTTPRequest, binding [32]byte, credential string, reply func(any) error,
 ) error {
-	if !mailbox.readReceiptCapabilityHTTPEnabled() || binding == [32]byte{} {
+	gate, proof := mailbox.gate, request.readReceiptCapabilityProof
+	if !mailbox.deviceCapabilityFeature(request.op, proof.Feature) || binding == [32]byte{} {
 		return errRelayDirectRouteDenied
 	}
-	gate, proof := mailbox.gate, request.readReceiptCapabilityProof
 	scope := gate.authority.scope
 	held, observation, release, err := gate.holdCurrent(ctx)
 	if err != nil {
@@ -135,13 +147,17 @@ func (mailbox relayDeviceMailbox) publishReadReceiptCapabilityHTTP(ctx context.C
 		}
 		roster, err := loadRelayRoster(ctx, tx, scope, proof.ProfileID)
 		now := gate.clock()
-		if err != nil || verifyRelayReadReceiptCapability(proof, scope, roster, now.UnixMilli()) != nil {
+		if err != nil || verifyRelayDeviceCapability(proof, proof.Feature, scope, roster, now.UnixMilli()) != nil {
 			return errRelayDirectRouteDenied
 		}
-		if err := requireRelayReadReceiptCapabilitySchema(ctx, tx); err != nil {
+		if err := requireRelayDeviceCapabilitySchema(ctx, tx, proof.Feature); err != nil {
 			return err
 		}
-		if err := storeRelayReadReceiptCapability(ctx, tx, scope, proof, now.UnixMilli(), gate.authority.maxRows); err != nil {
+		store := storeRelayReadReceiptCapability
+		if validRelayStandbyCapability(proof.Feature) {
+			store = storeRelayStandbyCapability
+		}
+		if err := store(ctx, tx, scope, proof, now.UnixMilli(), gate.authority.maxRows); err != nil {
 			return err
 		}
 		deadline = earlierRelayDeadline(time.UnixMilli(session.ExpiresMS), time.UnixMilli(proof.ExpiresAtMS))
@@ -203,10 +219,14 @@ func storeRelayReadReceiptCapability(ctx context.Context, tx *sql.Tx, scope rela
 	return err
 }
 
-func (mailbox relayDeviceMailbox) getReadReceiptCapabilityHTTP(ctx context.Context, controller *http.ResponseController,
+func (mailbox relayDeviceMailbox) getDeviceCapabilityHTTP(ctx context.Context, controller *http.ResponseController,
 	request relayMailboxHTTPRequest, binding [32]byte, credential string, reply func(any) error,
 ) error {
-	if !mailbox.readReceiptCapabilityHTTPEnabled() || !validHexID(request.digest, 64) {
+	feature := request.capabilityFeature
+	if request.op == "getReadReceiptCapability" {
+		feature = relayReadReceiptCapabilityName
+	}
+	if !mailbox.deviceCapabilityFeature(request.op, feature) || !validHexID(request.digest, 64) {
 		return errRelayDirectRouteDenied
 	}
 	gate := mailbox.gate
@@ -231,6 +251,12 @@ func (mailbox relayDeviceMailbox) getReadReceiptCapabilityHTTP(ctx context.Conte
 		if err != nil {
 			return err
 		}
+		if feature == relayStandbyTextCapability {
+			offer, err := loadRelayDirectConsentOfferByDigest(ctx, tx, scope, request.digest)
+			if err != nil || !mailbox.candidateConsentEnabled() || !strings.HasPrefix(offer.Key.RequestID, relayCandidateConsentOfferPrefix) {
+				return errRelayDirectRouteDenied
+			}
+		}
 		now := gate.clock()
 		status, err := mailbox.readDirectConsentStatus(ctx, tx, now, terms, request.digest, actor)
 		if err != nil || !status.Active {
@@ -244,18 +270,24 @@ func (mailbox relayDeviceMailbox) getReadReceiptCapabilityHTTP(ctx context.Conte
 		if err != nil || roster.quarantined || roster.head != peer.RosterHead {
 			return errRelayDirectRouteDenied
 		}
-		if err := requireRelayReadReceiptCapabilitySchema(ctx, tx); err != nil {
+		if err := requireRelayDeviceCapabilitySchema(ctx, tx, feature); err != nil {
 			return err
 		}
 		deadline = earlierRelayDeadline(time.UnixMilli(sessionEnds), earlierRelayDeadline(time.UnixMilli(status.ExpiresAtMS),
 			time.UnixMilli(roster.proof.Record.ExpiresMS)))
 		var raw string
-		err = tx.QueryRowContext(ctx, `SELECT proof FROM main.relay_read_receipt_capabilities
-			WHERE relay_id=? AND generation_id=? AND profile_id=? AND device_id=? AND roster_head=? AND expires_at_ms>?`,
-			scope.RelayID, scope.GenerationID, peer.Device.ProfileID, peer.Device.DeviceID, peer.RosterHead, now.UnixMilli()).Scan(&raw)
+		if validRelayStandbyCapability(feature) {
+			err = tx.QueryRowContext(ctx, `SELECT proof FROM main.relay_standby_capabilities
+				WHERE relay_id=? AND generation_id=? AND profile_id=? AND device_id=? AND roster_head=? AND expires_at_ms>? AND feature=?`,
+				scope.RelayID, scope.GenerationID, peer.Device.ProfileID, peer.Device.DeviceID, peer.RosterHead, now.UnixMilli(), feature).Scan(&raw)
+		} else {
+			err = tx.QueryRowContext(ctx, `SELECT proof FROM main.relay_read_receipt_capabilities
+				WHERE relay_id=? AND generation_id=? AND profile_id=? AND device_id=? AND roster_head=? AND expires_at_ms>?`,
+				scope.RelayID, scope.GenerationID, peer.Device.ProfileID, peer.Device.DeviceID, peer.RosterHead, now.UnixMilli()).Scan(&raw)
+		}
 		if err == nil {
 			parsed, err := parseRelayReadReceiptCapabilityProof(json.RawMessage(raw))
-			if err != nil || parsed.DeviceID != peer.Device.DeviceID || verifyRelayReadReceiptCapability(parsed, scope, roster, now.UnixMilli()) != nil {
+			if err != nil || parsed.DeviceID != peer.Device.DeviceID || verifyRelayDeviceCapability(parsed, feature, scope, roster, now.UnixMilli()) != nil {
 				return errRelayDirectRouteDenied
 			}
 			proof = &parsed

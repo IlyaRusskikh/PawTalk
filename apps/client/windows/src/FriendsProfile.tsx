@@ -76,7 +76,7 @@ export function getFriendsProfileAccess(): FriendsProfileAccess | null {
     listFriendsOwnInviteRoutes, listFriendsOwnInvites, issueFriendsOwnInvite, revokeFriendsOwnInvite,
     previewFriendsFirstContact, queueFriendsFirstContact,
     previewFriendsRelayChoices, previewFriendsRelayRevocation, applyFriendsRelayChoice, listFriendsRelaySelections, probeFriendsRelaySelection,
-    listFriendsRelayCandidates, checkFriendsRelayCandidate, confirmFriendsRelayCandidate,
+    listFriendsRelayCandidates, checkFriendsRelayCandidate, confirmFriendsRelayCandidate, offerFriendsRelayCandidate,
     readFriendsRelayDenylist, changeFriendsRelayDenylist, setFriendsRelayAutoAdd, copyFriendsRelayReport,
     friendsRelayEnrollmentPreview, friendsRelayEnrollmentApply, friendsRelayInvitationPreview, friendsRelayInvitationApply,
     copyFriendsMessageText, saveFriendsAttachment, previewFriendsAttachment, queueFriendsAttachment, retryFriendsAttachment,
@@ -87,7 +87,8 @@ export function getFriendsProfileAccess(): FriendsProfileAccess | null {
     setFriendsContactFavorite, setFriendsContactHidden, saveFriendsDraft, sendFriendsConversation, readFriendsDeliveryStatuses, retryFriendsText, mutateFriendsText,
     setFriendsSharedPin, readFriendsSharedPins, listFriendsSharedPins,
     listFriendsAlternateDevices, requestFriendsAlternateDevice, listFriendsAlternateInvitations, acceptFriendsAlternateInvitation,
-    listFriendsAlternateSendTarget, sendFriendsAlternateText, readFriendsRelayDiagnostics,
+    listFriendsAlternateSendTarget, sendFriendsAlternateText, listFriendsStandbySendTarget, sendFriendsStandbyText,
+    readFriendsRelayDiagnostics,
     readFriendsConversationUpdates, searchFriendsHistory, removeFriendsHistoryMessage,
     clearFriendsHistory, setFriendsMessageBookmark, listFriendsMessageBookmarks,
     onFriendsDirectoryChanged, getFriendsNotificationPreferences, setFriendsNotificationPreferences,
@@ -138,7 +139,8 @@ export function getFriendsProfileAccess(): FriendsProfileAccess | null {
       relayInvitation: onFriendsHistoryCleared && friendsRelayInvitationPreview && friendsRelayInvitationApply
         ? { preview: friendsRelayInvitationPreview, apply: friendsRelayInvitationApply } : undefined,
       relayCandidates: onFriendsHistoryCleared && listFriendsRelayCandidates
-        ? { list: listFriendsRelayCandidates, check: checkFriendsRelayCandidate, confirm: confirmFriendsRelayCandidate } : undefined,
+        ? { list: listFriendsRelayCandidates, check: checkFriendsRelayCandidate, confirm: confirmFriendsRelayCandidate,
+          offer: offerFriendsRelayCandidate } : undefined,
       onPrivacyClear: onFriendsHistoryCleared,
       directory: listFriendsContacts && listFriendsRequests && onFriendsHistoryCleared
         ? { contacts: listFriendsContacts, requests: listFriendsRequests, resolveRequest: resolveFriendsRequest, onClear: onFriendsHistoryCleared,
@@ -158,6 +160,8 @@ export function getFriendsProfileAccess(): FriendsProfileAccess | null {
             ? { list: listFriendsAlternateInvitations, accept: acceptFriendsAlternateInvitation } : undefined,
           alternateSend: listFriendsAlternateSendTarget && sendFriendsAlternateText
             ? { list: listFriendsAlternateSendTarget, send: sendFriendsAlternateText } : undefined,
+          standbySend: listFriendsStandbySendTarget && sendFriendsStandbyText
+            ? { list: listFriendsStandbySendTarget, send: sendFriendsStandbyText } : undefined,
           readRelayDiagnostics: readFriendsRelayDiagnostics,
           peerProfile: getFriendsPeerProfile && shareFriendsProfile
             ? { get: getFriendsPeerProfile, share: shareFriendsProfile, getPublication: getFriendsProfilePublication,

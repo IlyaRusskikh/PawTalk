@@ -8,7 +8,7 @@ import { FriendsAttachmentThumbnail, useFriendsAttachmentThumbnails } from './Fr
 import { FriendsAlternateDevicesDialog, type FriendsAlternateDeviceAccess, type FriendsAlternateInvitationAccess } from './FriendsAlternateDevicesDialog';
 import { FriendsConversationBookmarks } from './FriendsConversationBookmarks';
 import { FriendsDirectory, type FriendsDirectoryAccess } from './FriendsDirectory';
-import { FriendsDraftEditor, type FriendsReplyTarget } from './FriendsDraftEditor';
+import { FriendsDraftEditor, type FriendsAddressedSendTarget, type FriendsReplyTarget } from './FriendsDraftEditor';
 import { FriendsHistorySearch, FriendsRailSearchButton, type FriendsHistorySearchTarget } from './FriendsHistorySearch';
 import { FriendsInteractiveCard, type FriendsInteractiveAction, type FriendsInteractiveCreation } from './FriendsInteractiveCard';
 import { FriendsDeliveryButton, FriendsDeliveryDialog, FriendsRelayDiagnosticsDialog } from './FriendsMessageDelivery';
@@ -39,6 +39,10 @@ export type FriendsHistoryAccess = {
   alternateSend?: {
     list: NonNullable<NonNullable<Window['desktop']>['listFriendsAlternateSendTarget']>;
     send: NonNullable<NonNullable<Window['desktop']>['sendFriendsAlternateText']>;
+  };
+  standbySend?: {
+    list: NonNullable<NonNullable<Window['desktop']>['listFriendsStandbySendTarget']>;
+    send: NonNullable<NonNullable<Window['desktop']>['sendFriendsStandbyText']>;
   };
   actOnInteractiveMessage?: NonNullable<NonNullable<Window['desktop']>['actOnFriendsInteractiveMessage']>;
   createInteractiveMessage?: NonNullable<NonNullable<Window['desktop']>['createFriendsInteractiveMessage']>;
@@ -230,7 +234,7 @@ type RelayDiagnosticsScope = {
 };
 type PeerProfileScope = { peerId: string; epoch: number; trigger: HTMLButtonElement };
 
-export function FriendsConversations({ list, read, open, resume, markRead, setAlias, setFavorite, setHidden, saveDraft, send, alternateDevices, alternateInvitations, alternateSend, readDelivery,
+export function FriendsConversations({ list, read, open, resume, markRead, setAlias, setFavorite, setHidden, saveDraft, send, alternateDevices, alternateInvitations, alternateSend, standbySend, readDelivery,
   readUpdates, readRelayDiagnostics, onActivity, search, actOnInteractiveMessage, createInteractiveMessage,
   removeMessage, clearHistory, copyText, saveAttachment, previewAttachment, downloadAttachment, queueAttachment, retryAttachment, retryText, mutateText,
   setBookmark, listBookmarks, setSharedPin, readSharedPins, listSharedPins,
@@ -284,7 +288,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
     mode: 'outgoing' | 'incoming'; peerId: string; sendToken: string; epoch: number; trigger: HTMLButtonElement;
   }>();
   const [alternateNotice, setAlternateNotice] = useState<{ peerId: string; token: string; count: number }>();
-  const [addressedTarget, setAddressedTarget] = useState<{ peerId: string; sendToken: string; target: FriendsAlternateSendTarget }>();
+  const [addressedTarget, setAddressedTarget] = useState<{ peerId: string; sendToken: string; targets: FriendsAddressedSendTarget[] }>();
   const refreshAddressedTarget = useRef<(() => Promise<void>) | undefined>(undefined);
   const readySendScope = useRef<{ peerId: string; token: string } | undefined>(undefined);
   const alternateProbe = useRef<{ scope: NonNullable<typeof readySendScope.current>; epoch: number;
@@ -1572,16 +1576,20 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
       () => replyTo ? send(peerId, text, token, replyTo) : send(peerId, text, token), replyTo);
   }
 
-  function sendAlternateMessage(peerId: string, text: string, token: string, choice: FriendsAlternateSendTarget) {
-    if (!alternateSend || replyScope || addressedTarget?.peerId !== peerId || addressedTarget.sendToken !== token ||
-        choice !== addressedTarget.target) return Promise.resolve({ status: 'unavailable' } as const);
-    return submitConversationText(peerId, token, () => alternateSend.send(peerId, text, choice.token));
+  function sendAlternateMessage(peerId: string, text: string, token: string, choice: FriendsAddressedSendTarget) {
+    const access = choice.kind === 'standby' ? standbySend : alternateSend;
+    if (!access || replyScope || addressedTarget?.peerId !== peerId || addressedTarget.sendToken !== token ||
+        !addressedTarget.targets.includes(choice)) return Promise.resolve({ status: 'unavailable' } as const);
+    return submitConversationText(peerId, token, () => access.send(peerId, text, choice.token)).then(result => {
+      if (choice.kind === 'standby' && result.status === 'unavailable') void refreshAddressedTarget.current?.();
+      return result;
+    });
   }
 
-  function refreshAlternateAfterSavedDraft(peerId: string, token: string, choice: FriendsAlternateSendTarget) {
+  function refreshAlternateAfterSavedDraft(peerId: string, token: string, choice: FriendsAddressedSendTarget) {
     const scope = readySendScope.current;
     if (scope?.peerId !== peerId || scope.token !== token || !mounted.current || document.hidden || !document.hasFocus()) return;
-    setAddressedTarget(previous => previous?.target === choice ? undefined : previous);
+    setAddressedTarget(previous => previous && { ...previous, targets: previous.targets.filter(target => target !== choice) });
     void refreshAddressedTarget.current?.();
   }
 
@@ -1662,30 +1670,40 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
   }, [invitationPeer, invitationSendToken, listAlternateInvitations, listCurrentAlternateInvitations]);
 
   const listAlternateSendTarget = alternateSend?.list;
+  const listStandbySendTarget = standbySend?.list;
   useEffect(() => {
     const scope = readySendScope.current;
     const epoch = liveEpoch.current;
-    if (!scope || !listAlternateSendTarget) return;
+    if (!scope || (!listAlternateSendTarget && !listStandbySendTarget)) return;
     let active = true;
     let reading = false;
     let refreshAgain = false;
     const current = () => active && mounted.current && liveEpoch.current === epoch && readySendScope.current === scope &&
       !document.hidden && document.hasFocus();
     async function refresh() {
-      if (!current() || !listAlternateSendTarget || !scope) return;
+      if (!current() || !scope) return;
       if (reading) {
         refreshAgain = true;
         return;
       }
       reading = true;
       try {
-        const target = await listAlternateSendTarget(scope.peerId, scope.token);
+        const lookups = [ ['device', listAlternateSendTarget], ['standby', listStandbySendTarget] ] as const;
+        const results = await Promise.allSettled(lookups.map(async ([kind, list]) => {
+          const target = await list?.(scope.peerId, scope.token);
+          return target?.status === 'ready' ? { ...target, kind } : undefined;
+        }));
         if (!current()) return;
         setAddressedTarget(previous => {
-          if (target.status !== 'ready') return undefined;
-          if (previous?.peerId === scope.peerId && previous.sendToken === scope.token &&
-              previous.target.token === target.token && previous.target.label === target.label) return previous;
-          return { peerId: scope.peerId, sendToken: scope.token, target };
+          const prior = previous?.peerId === scope.peerId && previous.sendToken === scope.token ? previous.targets : [];
+          const targets = results.flatMap(result => {
+            if (result.status !== 'fulfilled' || !result.value) return [];
+            const target = result.value;
+            return [prior.find(item => item.kind === target.kind && item.token === target.token && item.label === target.label) ?? target];
+          });
+          if (!targets.length) return undefined;
+          if (previous && targets.length === prior.length && targets.every((target, index) => target === prior[index])) return previous;
+          return { peerId: scope.peerId, sendToken: scope.token, targets };
         });
       } catch {
         if (current()) setAddressedTarget(undefined);
@@ -1705,9 +1723,9 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
       refreshAddressedTarget.current = undefined;
       unsubscribe?.();
     };
-  }, [invitationPeer, invitationSendToken, listAlternateSendTarget, onActivity]);
-  const alternateSendChoice = alternateSend && addressedTarget?.peerId === invitationPeer &&
-    addressedTarget?.sendToken === invitationSendToken ? addressedTarget?.target : undefined;
+  }, [invitationPeer, invitationSendToken, listAlternateSendTarget, listStandbySendTarget, onActivity]);
+  const addressedChoices = addressedTarget?.peerId === invitationPeer &&
+    addressedTarget?.sendToken === invitationSendToken ? addressedTarget?.targets : undefined;
 
   const invitationsCount = alternateNotice && alternateNotice.peerId === invitationPeer &&
     alternateNotice.token === invitationSendToken ? alternateNotice.count : 0;
@@ -2288,7 +2306,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
             reply={replyScope && replyItem ? { target: replyScope.target, text: replyItem.attachment?.name ?? replyItem.text,
               ...(replyItem.attachment && { attachment: true }) } : undefined}
             onCancelReply={() => setReplyDraft(null)}
-            alternateSend={alternateSendChoice && { target: alternateSendChoice, send: sendAlternateMessage,
+            alternateSend={addressedChoices && { targets: addressedChoices, send: sendAlternateMessage,
               onDraftCleared: refreshAlternateAfterSavedDraft }}
             openAlternateDevices={alternateDevices && view.sendToken ? trigger => openAlternatePicker('outgoing', trigger) : undefined}
             onClear={onClear} onUnavailable={close}/>}

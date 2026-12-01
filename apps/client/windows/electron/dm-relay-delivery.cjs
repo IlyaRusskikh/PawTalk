@@ -40,8 +40,9 @@ async function submitStagedRelayDMText({ storage, mailbox, address, withCurrent,
   }
   async function readPrepared(tx) {
     if (await readStandbyPacketDigest(tx, target) !== (standbyDigest ?? null)) return null;
-    if (checkRouteBinding && !await checkRouteBinding(tx)) return null;
-    return readStagedOutgoingDMTextFromTransaction(tx, { storage, address: target, nowMs: liveTime() });
+    const prepared = await readStagedOutgoingDMTextFromTransaction(tx, { storage, address: target, nowMs: liveTime() });
+    if (prepared && checkRouteBinding && !await checkRouteBinding(tx, prepared.expiresAtMs)) return null;
+    return prepared;
   }
   try {
     requireDirectMailbox(mailbox, target.senderProfileId, target.senderDeviceId, 'send');
@@ -112,8 +113,8 @@ async function processRelayOutboxPage({ storage, local, cursor = null, resolveRo
       }
       const result = await submitStagedRelayDMText({ storage, address, mailbox: route.mailbox,
         withCurrent: callback => route.withCurrent(callback),
-        ...(route.checkRouteBinding && { checkRouteBinding: tx => route.checkRouteBinding(tx) }),
-        routeRevision: route.routeRevision,
+        ...(route.checkRouteBinding && { checkRouteBinding: (tx, expiresAtMs) => route.checkRouteBinding(tx, expiresAtMs) }),
+        routeRevision: route.routeRevision, standbyDigest: route.standbyDigest,
         requireCurrent: () => mayProceed() === true && route.requireCurrent() === true, signal, now });
       checkCurrent();
       if (result.status === 'relay-accepted') {
@@ -208,7 +209,8 @@ async function receiveRelayDMReceipt({ address, expiresAtMs, storage, inbox }) {
 
 // Main supplies a freshly authorized pair owner. Null means the sender is
 // unknown or currently untrusted, so its ciphertext is never fetched.
-async function processRelayInboxPage({ inbox, local, cursor = null, selected, resolvePeer, signal, mayProceed, onTextCommitted, withHandoff }) {
+async function processRelayInboxPage({ inbox, local, cursor = null, selected, resolvePeer, signal, mayProceed, onTextCommitted,
+  onDeliveryCommitted, withHandoff }) {
   const { profileId, deviceId } = local;
   requireDirectMailbox(inbox, profileId, deviceId, 'receive');
   if (typeof resolvePeer !== 'function') throw new TypeError('Trusted DM peer resolver is required');
@@ -222,7 +224,8 @@ async function processRelayInboxPage({ inbox, local, cursor = null, selected, re
   }
   activeInboxPages.add(inbox);
   try {
-    return await readRelayInboxPage(inbox, profileId, deviceId, cursor, selected, resolvePeer, signal, requireCurrent, onTextCommitted, withHandoff);
+    return await readRelayInboxPage(inbox, profileId, deviceId, cursor, selected, resolvePeer, signal, requireCurrent, onTextCommitted,
+      onDeliveryCommitted, withHandoff);
   } finally {
     activeInboxPages.delete(inbox);
   }
@@ -236,7 +239,8 @@ function selectInboxAttachment(input, route) {
   return [{ senderId, senderDeviceId, envelopeId, expiresAtMs, packetDigest }];
 }
 
-async function readRelayInboxPage(inbox, profileId, deviceId, cursor, selected, resolvePeer, signal, requireCurrent, onTextCommitted, withHandoff) {
+async function readRelayInboxPage(inbox, profileId, deviceId, cursor, selected, resolvePeer, signal, requireCurrent, onTextCommitted,
+  onDeliveryCommitted, withHandoff) {
   const route = readAuthenticatedDirectMailboxRoute(inbox, profileId, deviceId, 'receive');
   // Main derives this selection from the authenticated protected file record.
   // The ordinary mailbox sweep remains available for unselected copies.
@@ -366,6 +370,7 @@ async function readRelayInboxPage(inbox, profileId, deviceId, cursor, selected, 
         }) });
       committed = true;
       requireCurrent();
+      if (result.kind === 'receipt' && !result.duplicate) onDeliveryCommitted?.();
 
       if (result.kind === 'text') {
         if (!result.duplicate) onTextCommitted?.(undefined, result.newTextMessageId && peer.notificationPair ? {

@@ -9,7 +9,8 @@ const { signRelayDeviceChallenge, signRelayOwnDeviceChallenge, signRelayRosterPu
 const { readSignedRosterDevice, rosterPublicationWire } = require('./dm-roster-reader.cjs');
 const { prepareCommunityRelayEnrollment } = require('./dm-community-enrollment.cjs');
 const { signFriendsSignalIdentityProof } = require('./friends-signal-identity.cjs');
-const { signFriendsReadReceiptCapability, maxFriendsReadReceiptCapabilityLifetimeMs } = require('./friends-read-receipt-capability.cjs');
+const { signFriendsReadReceiptCapability, maxFriendsReadReceiptCapabilityLifetimeMs, isFriendsStandbyCapability,
+  signFriendsStandbyCapability } = require('./friends-read-receipt-capability.cjs');
 const { signFriendsSignalPreKeyProof } = require('./friends-signal-prekey.cjs');
 const { readDMLocalSignalPublicKey } = require('./dm-signal-binding.cjs');
 const { issueRosterWriterTransfer, acceptRosterWriterTransfer, rosterWriterAuthorityId, rosterWriterFenced } =
@@ -419,16 +420,25 @@ class FriendsDeviceIdentity {
     return this.#issueSignalProof(input, signFriendsSignalIdentityProof);
   }
 
-  issueReadReceiptCapability(input, { relayId, generationId, rosterHead, authorityExpiresAtMs, requireCurrent }) {
+  issueReadReceiptCapability(input, authority) {
+    return this.#issueDeviceCapability(input, authority, signFriendsReadReceiptCapability);
+  }
+
+  issueStandbyCapability(feature, input, authority) {
+    if (!isFriendsStandbyCapability(feature)) throw new Error('Invalid Friends standby capability feature');
+    return this.#issueDeviceCapability(input, authority, fields => signFriendsStandbyCapability(feature, fields));
+  }
+
+  #issueDeviceCapability(input, { relayId, generationId, rosterHead, authorityExpiresAtMs, requireCurrent }, build) {
     if (![relayId, generationId, rosterHead].every(value => typeof value === 'string' && /^[a-f0-9]{64}(?![\s\S])/.test(value)) ||
         !Number.isSafeInteger(authorityExpiresAtMs) || authorityExpiresAtMs <= 0 || typeof requireCurrent !== 'function') {
-      throw new Error('Invalid Friends read receipt capability authority');
+      throw new Error('Invalid Friends device capability authority');
     }
     if (requireCurrent() !== true) return null;
     return this.#issueSignalProof(input, (fields, issuedAtMs, rosterExpiresAtMs) => {
       const expiresAtMs = Math.min(authorityExpiresAtMs, rosterExpiresAtMs, issuedAtMs + maxFriendsReadReceiptCapabilityLifetimeMs);
       if (fields.rosterHead !== rosterHead || expiresAtMs <= issuedAtMs || requireCurrent() !== true) return null;
-      return signFriendsReadReceiptCapability({ ...fields, relayId, generationId, issuedAtMs, expiresAtMs });
+      return build({ ...fields, relayId, generationId, issuedAtMs, expiresAtMs });
     });
   }
 

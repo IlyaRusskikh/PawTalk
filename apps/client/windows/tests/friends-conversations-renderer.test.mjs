@@ -2417,6 +2417,45 @@ async function run() {
   delete window.desktop.listFriendsAlternateSendTarget;
   delete window.desktop.sendFriendsAlternateText;
 
+  const standbyTargets = [];
+  const standbySends = [];
+  window.desktop.listFriendsStandbySendTarget = (...args) => deferred(standbyTargets, args);
+  window.desktop.sendFriendsStandbyText = (...args) => deferred(standbySends, args);
+  const standbyTitle = 'Отправить через резервный Relay';
+  const standbyDraft = 'Тест отправки через резерв';
+  const standbyOpen = opens.length;
+  const standbySendToken = 'current-standby-conversation';
+  const standbyDraftToken = 'current-standby-draft';
+  const standbyOpaqueToken = 'private-standby-choice';
+  const ordinaryBeforeStandby = conversationSends.length;
+  await enterFriends([{ peerId }]);
+  await click(peerId);
+  (await request(opens, standbyOpen, [peerId, null])).resolve({
+    ...firstMessage, peerId, draft:standbyDraft, draftToken:standbyDraftToken, sendToken:standbySendToken,
+  });
+  (await request(standbyTargets, 0, [peerId, standbySendToken])).resolve({
+    status:'ready', label:'backup.pawtalk.net:9443', token:standbyOpaqueToken,
+  });
+  await until(() => button(standbyTitle) && exactDraft(standbyDraft), 'Backup Relay action did not become available');
+  button(standbyTitle).click();
+  const standbyDialog = () => document.querySelector('dialog[open][aria-label="' + standbyTitle + '"]');
+  await until(standbyDialog, 'Backup Relay send did not open a confirmation');
+  check(standbyDialog().textContent.includes('backup.pawtalk.net:9443') &&
+    !document.body.innerHTML.includes(standbyOpaqueToken) && standbySends.length === 0,
+    'Backup Relay confirmation did not show the checked destination or triggered an early send');
+  [...standbyDialog().querySelectorAll('button')].find(node => node.textContent.trim() === 'Отправить').click();
+  const pendingStandby = await request(standbySends, 0, [peerId, standbyDraft, standbyOpaqueToken]);
+  const standbyDraftIndex = draftSaves.length;
+  pendingStandby.resolve({ status:'queued', messageId:'e'.repeat(64), sendToken:standbySendToken });
+  (await request(draftSaves, standbyDraftIndex, [peerId, '', standbyDraftToken])).resolve({ status:'saved' });
+  await until(() => exactDraft('') && shown(queuedNotice), 'Backup Relay send did not clear the committed draft');
+  check(conversationSends.length === ordinaryBeforeStandby && standbySends.length === 1,
+    'Explicit Backup Relay send also invoked ordinary send');
+  for (const listener of listeners) listener();
+  await until(() => !draftEditor(), 'Backup Relay composer remained visible after privacy clear');
+  delete window.desktop.listFriendsStandbySendTarget;
+  delete window.desktop.sendFriendsStandbyText;
+
   const diagnosticReads = [];
   window.desktop.readFriendsRelayDiagnostics = (...args) => deferred(diagnosticReads, args);
   const diagnosticTitle = 'Диагностика доставки';
@@ -2535,7 +2574,7 @@ async function run() {
   delete window.desktop.readFriendsRelayDiagnostics;
 
   const relayLists = [], relayPreviews = [], relayChanges = [], relayProbes = [];
-  const candidateLists = [], candidateChecks = [], candidateConfirmations = [];
+  const candidateLists = [], candidateChecks = [], candidateConfirmations = [], candidateOffers = [];
   const denyChanges = [], relayReports = [], autoAddChanges = [];
   let deniedRelays = [];
   let autoAdd = true;
@@ -2549,6 +2588,7 @@ async function run() {
   window.desktop.listFriendsRelayCandidates = (...args) => deferred(candidateLists, args);
   window.desktop.checkFriendsRelayCandidate = (...args) => deferred(candidateChecks, args);
   window.desktop.confirmFriendsRelayCandidate = (...args) => deferred(candidateConfirmations, args);
+  window.desktop.offerFriendsRelayCandidate = (...args) => deferred(candidateOffers, args);
   window.desktop.probeFriendsRelaySelection = (...args) => deferred(relayProbes, args);
   window.desktop.inspectFriendsContactCard = () => Promise.resolve({ status:'invalid-card' });
   window.desktop.previewFriendsRelayChoices = () => Promise.resolve({ status:'none' });
@@ -2592,7 +2632,8 @@ async function run() {
   const autoReady = { ...candidate, route:{ ...candidateRoute, origin:'https://checked-automatically.example', relayId:'9'.repeat(64) },
     status:'ready-to-confirm' };
   (await request(candidateLists, 0, [peerId])).resolve({ status:'ready', items:[{ token:'awaiting-grant', ...awaitingGrant },
-    { token:'check-once', ...candidate }, autoReady, { token:'expired', ...deniedCandidate }] });
+    { token:'check-once', ...candidate }, autoReady, { token:'expired', ...deniedCandidate }],
+    offers:[{ token:'private-local-relay-offer', label:'backup.pawtalk.net', device:'AABBCCDD' }] });
   await until(() => suggestionRow(candidateRoute.origin)?.textContent.includes('Совместимость не подтверждена'), 'Unchecked candidate did not appear');
   check(suggestions().textContent.includes('Основной маршрут ' + node.route.origin) && suggestions().textContent.includes(candidateRoute.origin) &&
     suggestions().textContent.includes('Требуется допуск к Relay') && !suggestions().textContent.includes(deniedCandidate.route.origin) &&
@@ -2601,6 +2642,16 @@ async function run() {
   check(suggestionRow(autoReady.route.origin)?.textContent.includes('Совместимость подтверждена') &&
     !suggestionRow(autoReady.route.origin).querySelector('button') && relayChanges.length === 0 && relayProbes.length === 0,
     'Automatic compatibility was misrepresented as a selection or an available confirmation action');
+  const sendProposal = await until(() => suggestionButton('Отправить предложение'), 'Missing a qualified local Relay proposal');
+  check(suggestions().textContent.includes('backup.pawtalk.net') && candidateOffers.length === 0 &&
+    !suggestions().innerHTML.includes('private-local-relay-offer'), 'Proposal offer leaked authority or sent before the explicit action');
+  sendProposal.click();
+  const proposal = await request(candidateOffers, 0, [peerId, 'private-local-relay-offer']);
+  sendProposal.click();
+  proposal.resolve({ status:'submitted' });
+  await until(() => suggestions().textContent.includes('Предложение принято Relay.') && !suggestionButton('Отправить предложение'),
+    'Submitted proposal did not consume its one-use action');
+  check(candidateOffers.length === 1 && relayChanges.length === 0, 'Offering a Relay changed the primary route');
   const candidateCheck = suggestionButton('Проверить совместимость');
   candidateCheck.focus();
   candidateCheck.click();

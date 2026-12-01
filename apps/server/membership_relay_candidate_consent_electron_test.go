@@ -9,8 +9,10 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/pem"
+	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -25,10 +27,19 @@ func TestRelayDisclosedCandidateConsentElectronNativeHTTPS(t *testing.T) {
 	testRelayMailboxClientHTTPSWithConsent(t, true, "", electron, true, "", "profile-candidate-consent")
 }
 
+func TestRelayNormalPawStandbySignedCapabilityElectronNativeHTTPS(t *testing.T) {
+	t.Setenv("PAWTALK_QUALIFY_NORMAL_STANDBY", "1")
+	testRelayMailboxClientHTTPSWithConsent(t, true, "", nativeRelayElectron(t), true, "", "profile-candidate-consent")
+}
+
 func newNativeDisclosedCandidateRelay(t *testing.T, ctx context.Context, now time.Time, sender, recipient relayRosterProof) map[string]any {
 	t.Helper()
 	fixture := newRelayRosterTestFixture(t)
 	scope := relaypolicy.FriendCodeScope{RelayID: strings.Repeat("4", 64), GenerationID: strings.Repeat("5", 64)}
+	qualified := os.Getenv("PAWTALK_QUALIFY_NORMAL_STANDBY") == "1"
+	if qualified {
+		scope = relaypolicy.FriendCodeScope{RelayID: strings.Repeat("7", 64), GenerationID: strings.Repeat("8", 64)}
+	}
 	authority := relayAuthorityDatabase{db: fixture.store.db, scope: scope, maxRows: 32}
 	genesis := testRelayAuthorityGenesis(t, fixture, authority)
 	grants := map[string]string{
@@ -36,6 +47,11 @@ func newNativeDisclosedCandidateRelay(t *testing.T, ctx context.Context, now tim
 		verifiedTestRelayRoster(t, recipient).profileID: "https-candidate-recipient-grant",
 	}
 	mutate := func(ctx context.Context, tx *sql.Tx) error {
+		if qualified {
+			if err := ensureRelayStandbyCapabilitySchema(ctx, tx); err != nil {
+				return err
+			}
+		}
 		for _, proof := range []relayRosterProof{sender, recipient} {
 			profile := verifiedTestRelayRoster(t, proof).profileID
 			if err := relaypolicy.IssueGrant(ctx, tx, now, testRelayAdmissionPolicy(relaypolicy.Capacity{TotalProfiles: 4}),
@@ -62,6 +78,31 @@ func newNativeDisclosedCandidateRelay(t *testing.T, ctx context.Context, now tim
 	if err := authority.commitPrepared(ctx, genesis, head, mutate); err != nil {
 		t.Fatal(err)
 	}
+	senderProfile := verifiedTestRelayRoster(t, sender).profileID
+	recipientProfile := verifiedTestRelayRoster(t, recipient).profileID
+	limits := relaypolicy.FriendRequestQueueLimits{MaxEnvelopeBytes: 8192, MaxReservedBytes: 32768, MaxReservations: 32}
+	// An older, fully filtered page gives the real signed cursor a reason
+	// to advance before the newly submitted message can be seen.
+	seed := fixture.tx(t)
+	defer seed.Rollback()
+	reservationTTL := time.Minute
+	if qualified {
+		reservationTTL = 2 * time.Minute
+	}
+	for i := 1; i <= relaypolicy.DeviceInboxPageLimit; i++ {
+		address := relaypolicy.DeviceEnvelopeAddress{DeviceEnvelopeKey: relaypolicy.DeviceEnvelopeKey{
+			SenderID: senderProfile, SenderDeviceID: sender.Approval.WriterDevice, EnvelopeID: fmt.Sprintf("%064x", i),
+		}, RecipientID: recipientProfile, RecipientDeviceID: recipient.Approval.WriterDevice}
+		if _, err := relaypolicy.ReserveDeviceEnvelope(ctx, seed, scope, now, limits, relaypolicy.DeviceEnvelope{
+			DeviceEnvelopeAddress: address, SenderGrantID: grants[senderProfile], RecipientGrantID: grants[recipientProfile],
+			ExpiresAt: now.Add(reservationTTL), Ciphertext: []byte("unpublished fixture reservation"),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := seed.Commit(); err != nil {
+		t.Fatal(err)
+	}
 	fixture.limits.ChallengeTTL, fixture.limits.MaxActive = 10*time.Second, 32
 	runtime, err := newRelaySessionRuntime(fixture.store, scope, fixture.limits, time.Now, relayRosterSessionAuthority(
 		func(_ context.Context, _ membershipIdentityQuery, asked relaypolicy.FriendCodeScope,
@@ -84,19 +125,20 @@ func newNativeDisclosedCandidateRelay(t *testing.T, ctx context.Context, now tim
 	broker := newRelaySignalQualificationBroker(t, ctx)
 	mailbox := relayDeviceMailbox{gate: gate, broker: broker, maxTTL: time.Minute,
 		authorize:       authorizeStoredRelayDirectRoute,
-		limits:          relaypolicy.FriendRequestQueueLimits{MaxEnvelopeBytes: 8192, MaxReservedBytes: 32768, MaxReservations: 4},
+		limits:          limits,
 		rosterPublisher: &relayRosterPublisher{gate: gate, policy: relayRosterPublicationPolicy{maxWindow: time.Minute, maxStoredProfiles: 4}},
 		signalPreKeys:   &relaySignalPreKeyPolicy{maxTotal: 4, maxPerDevice: 2},
 		directConsent: &relayDirectConsentHTTPPolicy{maxOffers: 2,
 			limits:         relayDirectConsentLimits{maxPairs: 2, challengeTTL: 15 * time.Second, maxLease: 2 * time.Minute, policy: strings.Repeat("b", 64)},
 			sibling:        &relaySiblingConsentHTTPPolicy{maxCollections: 2, collectionTTL: 10 * time.Second},
 			candidate:      &relayCandidateConsentPolicy{maxPending: 2, maxPendingPerProfile: 1, maxOffers: 1, ttl: time.Minute},
-			signalIdentity: true, consentPreKey: true, consentReceipt: true,
+			signalIdentity: true, consentPreKey: true, consentReceipt: true, standbyCapability: qualified,
 		},
 	}
 	wire := newRelayMailboxHTTPHandler(mailbox, 4).(*relayMailboxHTTPHandler)
 	var capabilities atomic.Int32
 	var requests atomic.Int32
+	var continued atomic.Int32
 	var mu sync.Mutex
 	var submissions []relayNativeResolutionTransfer
 	var dropped atomic.Bool
@@ -119,9 +161,24 @@ func newNativeDisclosedCandidateRelay(t *testing.T, ctx context.Context, now tim
 		_ = r.Body.Close()
 		r.Body = io.NopCloser(bytes.NewReader(raw))
 		request, _ := readRelayMailboxHTTPRequest(bytes.NewReader(raw))
+		// With ordinary concurrent workers, hold reads after the injected
+		// lost reply until the sender has had a chance to retry. Once it
+		// retries, every page and receipt uses the real mailbox handler.
+		if qualified && request.op == "pending" && dropped.Load() {
+			mu.Lock()
+			waitingForRetry := len(submissions) < 2
+			mu.Unlock()
+			if waitingForRetry {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+		}
 		drop := request.op == "submit" && !dropped.Swap(true)
 		response := &relayFirstContactFixtureResponse{ResponseWriter: w, drop: drop}
 		wire.ServeHTTP(response, r)
+		if request.op == "pending" && request.cursor != nil && response.status == http.StatusOK {
+			continued.Add(1)
+		}
 		if request.op == "submit" {
 			mu.Lock()
 			submissions = append(submissions, relayNativeResolutionTransfer{request: sha256.Sum256(raw),
@@ -158,6 +215,17 @@ func newNativeDisclosedCandidateRelay(t *testing.T, ctx context.Context, now tim
 		}
 		if handoffs[0] != handoffs[1] || handoffs[0].status != http.StatusOK || handoffs[2].status != http.StatusOK || handoffs[2] == handoffs[0] {
 			t.Error("B must receive an exact message retry and a distinct authenticated device receipt")
+		}
+		if continued.Load() == 0 {
+			t.Error("B inbox never followed its real same-TLS cursor after the filtered page")
+		}
+		if qualified {
+			var signed int
+			err := fixture.store.db.QueryRowContext(check, `SELECT count(*) FROM relay_standby_capabilities
+				WHERE relay_id=? AND generation_id=? AND feature=?`, scope.RelayID, scope.GenerationID, relayStandbyTextCapability).Scan(&signed)
+			if err != nil || signed != 2 {
+				t.Errorf("B has %d signed device text proofs: %v", signed, err)
+			}
 		}
 	})
 	pin := sha256.Sum256(cert.Certificate[0])

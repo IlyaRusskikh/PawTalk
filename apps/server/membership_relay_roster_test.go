@@ -12,9 +12,9 @@ import (
 	"pawtalk/server/internal/relaypolicy"
 )
 
-func newRelayRosterTestFixture(t *testing.T) *relaySessionTestFixture {
+func newRelayRosterTestFixture(t *testing.T, scopes ...relaypolicy.FriendCodeScope) *relaySessionTestFixture {
 	t.Helper()
-	fixture := newRelaySessionTestFixture(t)
+	fixture := newRelaySessionTestFixture(t, scopes...)
 	tx := fixture.tx(t)
 	defer tx.Rollback()
 	if err := relaypolicy.EnsureSchema(t.Context(), tx); err != nil {

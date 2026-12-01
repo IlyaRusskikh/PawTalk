@@ -86,6 +86,32 @@ test('retains a serial cursor on the same authenticated connection across equiva
   assert.equal(relay.attempts[0].closes, 0);
 });
 
+test('a shared Relay keeps the standby cursor and routes attachment wakes only to the ordinary inbox', async t => {
+  const primary = route(1), reserve = route(2);
+  const pages = [];
+  const selections = [];
+  const closed = [];
+  const worker = fixture(t, async ({ selected, inbox }) => {
+    if (selected) selections.push({ selected, inbox });
+    return finished;
+  }, { wallTimeMs: () => 1 });
+  const qualified = { ...reserve.config, relayId: primary.config.relayId, supportsSelection: false,
+    processPage(input) {
+      assert.equal(input.selected, undefined);
+      pages.push(input);
+      return pages.length === 1 ? { nextCursor: cursor } : finished;
+    }, async close(inbox) { await delay(5); inbox.close(); closed.push(inbox); } };
+  worker.replaceRoutes([primary.config, qualified]);
+  await until('standby never reached the next page', () => pages.length >= 2);
+  assert.deepEqual(pages.slice(0, 2).map(page => page.cursor), [null, cursor]);
+  assert.equal(pages[0].inbox, pages[1].inbox);
+  worker.wake(selection(primary.config));
+  await until('the ordinary same-Relay attachment selection did not run', () => selections.length > 0);
+  assert.equal(selections[0].inbox, primary.attempts[0].inbox);
+  await worker.stop();
+  assert.deepEqual(closed, [pages[0].inbox]);
+});
+
 test('an explicit attachment request advances the next sweep without interrupting a live cursor', async t => {
   const relay = route(1);
   const release = Promise.withResolvers();

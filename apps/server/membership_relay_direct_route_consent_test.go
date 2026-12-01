@@ -20,10 +20,10 @@ type directConsentHostFixture struct {
 	afterPrepare func()
 }
 
-func newDirectConsentPublisherFixture(t *testing.T) (relayDirectConsentPublisher, relayDirectConsentTerms, *directConsentHostFixture, *relayDirectRouteTestFixture) {
+func newDirectConsentPublisherFixture(t *testing.T, scopes ...relaypolicy.FriendCodeScope) (relayDirectConsentPublisher, relayDirectConsentTerms, *directConsentHostFixture, *relayDirectRouteTestFixture) {
 	t.Helper()
 	ctx := t.Context()
-	fixture := newRelayDirectRouteTestFixture(t)
+	fixture := newRelayDirectRouteTestFixture(t, scopes...)
 	route := testDirectRoutePairConsent(t, fixture)
 	if route.First.Device.ProfileID > route.Second.Device.ProfileID {
 		route.First, route.Second = route.Second, route.First

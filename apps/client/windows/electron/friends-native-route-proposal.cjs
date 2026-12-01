@@ -6,7 +6,9 @@ const { createDMSignalBinding } = require('./dm-signal-binding.cjs');
 const { readFriendsSignalIdentity } = require('./friends-signal-local-setup.cjs');
 const { readPinnedSignalKey } = require('./friends-native-direct-inbox.cjs');
 const { nativeInteractiveScope } = require('./friends-native-interactive-scope.cjs');
-const { readCurrentFriendsRelayAdmissionFromTransaction } = require('./friends-relay-admissions.cjs');
+const { FriendsRelayAdmissions, readCurrentFriendsRelayAdmissionFromTransaction } = require('./friends-relay-admissions.cjs');
+const { listFriendsDirectRoutesFromTransaction } = require('./friends-consent-revocations.cjs');
+const { readFriendsRelaySelectionFromTransaction } = require('./friends-relay-selections.cjs');
 const { friendsRelayDeniedFromTransaction } = require('./friends-relay-policy.cjs');
 const { currentFriendsRouteProposalEpisode, readCurrentFriendsRelayProposal } = require('./friends-relay-route-proposals.cjs');
 const { readProposedRelayRoute, sameProposalRoute, prepareRelayRouteProposal, readSignedRelayRouteProposal,
@@ -34,7 +36,8 @@ async function readPacket(tx, permission) {
         a.recipientProfileId !== permission.peerProfileId || a.recipientDeviceId !== permission.peerDeviceId ||
         !positive(stored.expiresAtMs) || stored.expiresAtMs > proof.expiresAtMs ||
         !positive(stored.observedAtMs) || stored.observedAtMs < proof.issuedAtMs ||
-        typeof stored.accepted !== 'boolean' || typeof stored.ciphertext !== 'string') throw new Error('Invalid Relay proposal outbox');
+        typeof stored.accepted !== 'boolean' || typeof stored.ciphertext !== 'string' ||
+        (Object.hasOwn(stored, 'selectionRevision') && !positive(stored.selectionRevision))) throw new Error('Invalid Relay proposal outbox');
     const ciphertext = Buffer.from(stored.ciphertext, 'base64');
     try {
       if (!ciphertext.length || ciphertext.length > maxCiphertextBytes || ciphertext.toString('base64') !== stored.ciphertext) {
@@ -42,7 +45,8 @@ async function readPacket(tx, permission) {
       }
     } finally { ciphertext.fill(0); }
     const checked = { v: 1, proof, expiresAtMs: stored.expiresAtMs, observedAtMs: stored.observedAtMs,
-      accepted: stored.accepted, ciphertext: stored.ciphertext };
+      accepted: stored.accepted, ciphertext: stored.ciphertext,
+      ...(stored.selectionRevision && { selectionRevision: stored.selectionRevision }) };
     canonical = Buffer.from(JSON.stringify(checked));
     if (!raw.equals(canonical)) throw new Error('Invalid Relay proposal outbox');
     return checked;
@@ -62,9 +66,10 @@ async function observeElapsedPacket(tx, permission, packet, time) {
 }
 
 function createNativeFriendsRouteProposal({ api, devices, acquireRoute, policy, clock }) {
-  const { identity, supportsPeer, mayDisclose, ttlMs, candidateConsent } = policy;
+  const { identity, supportsPeer, mayDisclose, ttlMs, candidateConsent, prepareCapability } = policy;
   if (typeof identity?.issueRelayRouteProposal !== 'function' || typeof supportsPeer !== 'function' ||
       typeof mayDisclose !== 'function' || !positive(ttlMs) || ttlMs > contactCardLifetimeMs ||
+      (prepareCapability !== undefined && (typeof prepareCapability !== 'function' || !candidateConsent)) ||
       (candidateConsent !== undefined && (typeof candidateConsent?.supportsPeer !== 'function' ||
         !positive(candidateConsent.ttlMs) || candidateConsent.ttlMs > ttlMs))) {
     throw new TypeError('Trusted Relay proposal policy required');
@@ -73,6 +78,7 @@ function createNativeFriendsRouteProposal({ api, devices, acquireRoute, policy, 
     return !sameProposalRoute(transport.permission.route, route) && supportsPeer(transport.permission) === true &&
       mayDisclose(transport.permission, route) === true;
   }
+  const submitting = new Set();
   const supportsRendezvous = permission => candidateConsent?.supportsPeer(permission) === true;
   async function checkCandidate(tx, permission, route, at) {
     const { localProfileId: profileId, localDeviceId: deviceId } = permission;
@@ -96,15 +102,19 @@ function createNativeFriendsRouteProposal({ api, devices, acquireRoute, policy, 
 
   async function stage(input) {
     const route = readProposedRelayRoute(input.route);
-    if (!route) return unavailable;
-    return active(input, true, async ({ storage, transport, lease, live }) => {
+    if (!route || (prepareCapability && (!positive(input.selectionRevision) || typeof input.verifyOffer !== 'function'))) return unavailable;
+    return active(input, !prepareCapability, async ({ storage, transport, lease, live, signal }) => {
       const { permission, recipientAuthorization } = transport;
       const { localProfileId: profileId, localDeviceId: deviceId, peerProfileId: peerId, peerDeviceId } = permission;
       const withRendezvous = supportsRendezvous(permission);
-      const permitted = () => live() && authorized(transport, route) && (!withRendezvous || supportsRendezvous(permission));
+      const capability = await prepareCapability?.({ lease, storage, signal, clock });
+      if (prepareCapability && (!capability || !withRendezvous)) return unavailable;
+      const permitted = () => live() && authorized(transport, route) && (!withRendezvous || supportsRendezvous(permission)) &&
+        (!capability || clock() < capability.expiresAtMs);
       async function snapshot(tx) {
         const now = clock();
-        if (!positive(now) || !permitted() || await lease.verifyPair(tx) !== true) return null;
+        if (!positive(now) || !permitted() || await lease.verifyPair(tx) !== true ||
+            (capability && !await capability.verify(tx)) || (input.verifyOffer && !await input.verifyOffer(tx))) return null;
         const admission = await checkCandidate(tx, permission, route, now);
         if (!admission) return null;
         const episode = await currentFriendsRouteProposalEpisode(tx, storage, profileId, peerId, now);
@@ -116,13 +126,16 @@ function createNativeFriendsRouteProposal({ api, devices, acquireRoute, policy, 
       if (!initial) return unavailable;
       const { episode, previous, now } = initial;
       const inEpisode = previous?.proof.episodeId === episode.episodeId;
-      if (inEpisode && !previous.accepted && now < previous.expiresAtMs) {
-        return sameProposalRoute(previous.proof.route, route) && previous.proof.carrier === recipientAuthorization &&
-          (!previous.proof.rendezvous || supportsRendezvous(permission))
-          ? { status: 'queued' } : unavailable;
+      if (inEpisode && previous.selectionRevision === input.selectionRevision && now < previous.expiresAtMs) {
+        const rendezvous = previous.proof.rendezvous;
+        const sameTerms = sameProposalRoute(previous.proof.route, route) && previous.proof.carrier === recipientAuthorization &&
+          previous.proof.expiresAtMs <= initial.admission.expiresAtMs &&
+          (!rendezvous || (supportsRendezvous(permission) && now < rendezvous.expiresAtMs));
+        if (sameTerms && (!previous.accepted || input.selectionRevision)) return { status: 'queued' };
+        if (!previous.accepted && (!rendezvous || now < rendezvous.expiresAtMs)) return unavailable;
       }
       const proposalDeadline = Math.min(now + contactCardLifetimeMs, initial.admission.expiresAtMs);
-      const expiresAtMs = Math.min(now + ttlMs, lease.expiresAtMs, proposalDeadline);
+      const expiresAtMs = Math.min(now + ttlMs, lease.expiresAtMs, proposalDeadline, capability?.expiresAtMs ?? Infinity);
       if (!positive(expiresAtMs) || expiresAtMs <= now) return unavailable;
       const claim = { address: { envelopeId: randomBytes(32).toString('hex'), senderProfileId: profileId, senderDeviceId: deviceId,
         recipientProfileId: peerId, recipientDeviceId: peerDeviceId }, episodeId: episode.episodeId, carrier: recipientAuthorization,
@@ -156,14 +169,34 @@ function createNativeFriendsRouteProposal({ api, devices, acquireRoute, policy, 
           }
           if (previous) await tx.removeState('dm-outgoing-relay-accepted', outgoingAcceptanceKey(previous.proof.address));
           await writePacket(tx, permission, { v: 1, proof, expiresAtMs, observedAtMs: current.now,
-            accepted: false, ciphertext: ciphertext.toString('base64') });
+            accepted: false, ciphertext: ciphertext.toString('base64'),
+            ...(input.selectionRevision && { selectionRevision: input.selectionRevision }) });
           return { status: 'queued' };
         } finally { plaintext.fill(0); ciphertext?.fill(0); }
       }, requireCommit)) ?? unavailable;
     });
   }
 
+  async function matchesSelection(tx, packet, permission) {
+    if (!packet.selectionRevision) return true;
+    const selected = await readFriendsRelaySelectionFromTransaction(tx, permission);
+    return selected.revision === packet.selectionRevision && sameProposalRoute(selected.route, permission.route);
+  }
+
   async function submit(input) {
+    const { profileId, peerId, peerDeviceId } = input;
+    if (![profileId, peerId, peerDeviceId].every(isId)) return unavailable;
+    const pair = [profileId, peerId, peerDeviceId].join('.');
+    if (submitting.has(pair)) return { status: 'queued' };
+    submitting.add(pair);
+    try {
+      return await submitCurrent(input);
+    } finally {
+      submitting.delete(pair);
+    }
+  }
+
+  async function submitCurrent(input) {
     const requireScope = scope => {
       if (!scope.live()) throw new Error('Relay proposal authority ended');
     };
@@ -173,11 +206,14 @@ function createNativeFriendsRouteProposal({ api, devices, acquireRoute, policy, 
       const at = clock();
       const packet = await readPacket(tx, permission);
       if (!packet || !positive(at) || at < packet.observedAtMs || !live() ||
-          packet.proof.carrier !== recipientAuthorization || await lease.verifyPair(tx) !== true || !live()) return null;
+          packet.proof.carrier !== recipientAuthorization || await lease.verifyPair(tx) !== true ||
+          (input.verifyOffer && !await input.verifyOffer(tx)) || !live()) return null;
       if (at >= packet.expiresAtMs) {
         await observeElapsedPacket(tx, permission, packet, at);
         return null;
       }
+      if (prepareCapability && (!packet.proof.rendezvous || !packet.selectionRevision)) return null;
+      if (!await matchesSelection(tx, packet, permission)) return null;
       if (!authorized(transport, packet.proof.route) || (packet.proof.rendezvous &&
           (!supportsRendezvous(permission) || at >= packet.proof.rendezvous.expiresAtMs))) return null;
       const admission = await checkCandidate(tx, permission, packet.proof.route, at);
@@ -199,7 +235,9 @@ function createNativeFriendsRouteProposal({ api, devices, acquireRoute, policy, 
       const { permission, routeRevision } = transport;
       const { packet } = selected;
       const { proof: { address }, expiresAtMs } = packet;
-      const permitted = () => live() && authorized(transport, packet.proof.route);
+      const capability = await prepareCapability?.({ lease, storage, signal, clock });
+      if (prepareCapability && !capability) return unavailable;
+      const permitted = () => live() && authorized(transport, packet.proof.route) && (!capability || clock() < capability.expiresAtMs);
       let expiredAtMs;
       const handoffClock = () => {
         const time = clock();
@@ -232,6 +270,7 @@ function createNativeFriendsRouteProposal({ api, devices, acquireRoute, policy, 
 
       async function readPrepared(tx, requested) {
         const current = await readCurrent(tx, scope);
+        if (capability && !await capability.verify(tx)) return null;
         return current && !current.accepted && current.proof.address.envelopeId === requested.envelopeId
           ? { expiresAtMs: current.expiresAtMs, ciphertext: Buffer.from(current.ciphertext, 'base64'), receiptDigest: null }
           : null;
@@ -246,7 +285,8 @@ function createNativeFriendsRouteProposal({ api, devices, acquireRoute, policy, 
     const at = readTime();
     if (!packet?.accepted || !packet.proof.rendezvous || !positive(at) || at < packet.observedAtMs ||
         at >= packet.expiresAtMs || at >= packet.proof.rendezvous.expiresAtMs ||
-        packet.proof.carrier !== outbound.recipientAuthorization || !authorized(outbound, packet.proof.route)) return null;
+        packet.proof.carrier !== outbound.recipientAuthorization || !authorized(outbound, packet.proof.route) ||
+        !await matchesSelection(tx, packet, outbound.permission)) return null;
     const { localProfileId, peerProfileId } = outbound.permission;
     const episode = await currentFriendsRouteProposalEpisode(tx, storage, localProfileId, peerProfileId, at);
     return requireCurrent() === true && episode?.episodeId === packet.proof.episodeId ? packet.proof : null;
@@ -259,7 +299,59 @@ function createNativeFriendsRouteProposal({ api, devices, acquireRoute, policy, 
     if (device?.profileId !== profileId || requireCurrent() !== true) return null;
     return readCurrentFriendsRelayProposal({ ...input, deviceId: device.deviceId, clock });
   }
-  return Object.freeze({ stage, submit, read, readSubmitted });
+  async function listOffers({ storage, profileId, peerId, signal, requireCurrent }) {
+    const local = await devices.get(profileId);
+    if (!prepareCapability || local?.profileId !== profileId || !isId(local.deviceId) || !requireCurrent()) return [];
+    const scope = { localProfileId: profileId, localDeviceId: local.deviceId, peerProfileId: peerId };
+    const view = await storage.transaction(async tx => {
+      const selection = await readFriendsRelaySelectionFromTransaction(tx, scope);
+      if (!selection.route || !requireCurrent()) return null;
+      const records = await listFriendsDirectRoutesFromTransaction(tx, { localProfileId: profileId, nowMs: clock() });
+      const peers = records.filter(record => record.active && record.direct.context.localDeviceId === local.deviceId &&
+        record.direct.context.peerProfileId === peerId && sameProposalRoute(record.direct.context.route, selection.route));
+      return peers.length ? { selection, peers } : null;
+    });
+    if (!view || !requireCurrent()) return [];
+    const { selection, peers } = view;
+    const admissions = new FriendsRelayAdmissions({ storage, profileId, clock });
+    const offers = [];
+    let cursor = null;
+    do {
+      const page = await admissions.listCurrentRoutes({ deviceId: local.deviceId, cursor, requireCurrent, signal });
+      if (!page || !requireCurrent()) return [];
+      for (const route of page.routes) {
+        if (sameProposalRoute(route, selection.route)) continue;
+        for (const { direct: { context }, active, digest } of peers) {
+          const transport = nativeInteractiveScope({ context, routeBinding: { digest, sendRevision: active.sendRevision } }, true);
+          if (!transport || !authorized(transport, route) || !supportsRendezvous(transport.permission)) continue;
+          offers.push({ route, carrierRoute: selection.route, selectionRevision: selection.revision,
+            deviceId: local.deviceId, peerDeviceId: context.peerDeviceId, expiresAtMs: active.expiresAtMs });
+          if (offers.length === 16) return offers;
+        }
+      }
+      cursor = page.nextCursor;
+    } while (cursor !== null);
+    return offers;
+  }
+
+  async function sendOffer(input, offer) {
+    const { profileId, peerId } = input;
+    const { deviceId, peerDeviceId, carrierRoute, route, selectionRevision, expiresAtMs } = offer;
+    if (!prepareCapability || clock() >= expiresAtMs) return unavailable;
+    const device = await devices.get(profileId);
+    if (device?.profileId !== profileId || device.deviceId !== deviceId || !input.requireCurrent()) return unavailable;
+    const verifyOffer = async tx => {
+      const selected = await readFriendsRelaySelectionFromTransaction(tx, {
+        localProfileId: profileId, localDeviceId: deviceId, peerProfileId: peerId,
+      });
+      return selected.revision === selectionRevision && sameProposalRoute(selected.route, carrierRoute) && clock() < expiresAtMs;
+    };
+    const scoped = { ...input, peerDeviceId, carrierRoute, route, selectionRevision, verifyOffer };
+    const staged = await stage(scoped);
+    return staged.status === 'queued' ? submit(scoped) : unavailable;
+  }
+
+  return Object.freeze({ stage, submit, read, readSubmitted, ...(prepareCapability && { listOffers, sendOffer }) });
 }
 
 module.exports = { createNativeFriendsRouteProposal };

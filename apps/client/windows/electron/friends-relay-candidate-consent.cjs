@@ -5,6 +5,9 @@ const { readProposedRelayRoute, readSignedRelayRouteProposal, sameProposalRoute 
 const { readStandbyAnchor } = require('./friends-relay-standby-anchor.cjs');
 
 const namespace = 'friends-relay-candidate-consent';
+const indexNamespace = 'friends-relay-standby-index';
+const maxAnchors = 128;
+const indexedPairBytes = 64;
 const id = value => typeof value === 'string' && /^[a-f0-9]{64}(?![\s\S])/.test(value);
 const positive = value => Number.isSafeInteger(value) && value > 0;
 const unavailable = Object.freeze({ status: 'unavailable' });
@@ -60,6 +63,44 @@ async function writeState(tx, key, state) {
   finally { raw.fill(0); }
 }
 
+async function readAnchorIndex(tx, owner) {
+  const raw = await tx.getState(indexNamespace, owner);
+  if (raw === null) return [];
+  try {
+    if (!Buffer.isBuffer(raw) || !raw.length || raw.length % indexedPairBytes || raw.length > maxAnchors * indexedPairBytes) {
+      throw new Error('Invalid standby anchor index');
+    }
+    const pairs = [];
+    for (let offset = 0; offset < raw.length; offset += indexedPairBytes) {
+      const peer = raw.toString('hex', offset, offset + 32);
+      const device = raw.toString('hex', offset + 32, offset + indexedPairBytes);
+      const pair = `${peer}.${device}`;
+      if (pair <= (pairs.at(-1) ?? '') || peer === owner.slice(0, 64)) throw new Error('Invalid standby anchor index');
+      pairs.push(pair);
+    }
+    return pairs;
+  } finally { if (Buffer.isBuffer(raw)) raw.fill(0); }
+}
+
+async function noteAnchor(tx, key, now) {
+  const owner = key.slice(0, 129);
+  const pair = key.slice(130);
+  const pairs = await readAnchorIndex(tx, owner);
+  if (pairs.includes(pair)) return;
+  if (pairs.length >= maxAnchors) {
+    for (let index = pairs.length - 1; index >= 0; index--) {
+      const state = await readState(tx, `${owner}.${pairs[index]}`);
+      if (!state?.anchor || !state.active || state.retired || now >= state.active.expiresAtMs) pairs.splice(index, 1);
+    }
+    if (pairs.length >= maxAnchors) throw new Error('Standby anchor index is full');
+  }
+  pairs.push(pair);
+  pairs.sort();
+  const raw = Buffer.from(pairs.join('').replaceAll('.', ''), 'hex');
+  try { await tx.putState(indexNamespace, owner, raw); }
+  finally { raw.fill(0); }
+}
+
 // acquireCandidate verifies the canonical proof and B compatibility under the
 // current A selection, friendship, grants and rosters. withCurrent repeats that
 // check in the same protected transaction used for approval and send handoff.
@@ -96,6 +137,7 @@ function createFriendsRelayCandidateConsent({ acquireCandidate, acquireDurable, 
       // It cannot use the previously approved B as its transport authority.
       const anotherDisclosure = mode === 'read' && expected && expected.proof !== saved?.anchor?.proof.signature;
       const durable = !!saved?.anchor && !anotherDisclosure;
+      if (mode === 'scope' && !durable) return unavailable;
       if (durable) {
         const { proof } = saved.anchor;
         if (saved.retired || !saved.active || (route && !sameProposalRoute(proof.route, route)) ||
@@ -154,9 +196,11 @@ function createFriendsRelayCandidateConsent({ acquireCandidate, acquireDurable, 
       });
       if (!state || state.retired || !current()) return unavailable;
       const wasActive = state.active !== null;
-      if (mode === 'transport') {
+      const usingB = mode === 'transport' || mode === 'scope';
+      if (usingB) {
         if (!wasActive || typeof scope.verify !== 'function' || !scope.carrier || clockFloor >= state.active.expiresAtMs ||
-            typeof use !== 'function' || typeof mayUse !== 'function') return unavailable;
+            typeof use !== 'function' || typeof mayUse !== 'function' ||
+            (request.expectedDigest !== undefined && request.expectedDigest !== state.offer.digest)) return unavailable;
         const permission = Object.freeze({ localProfileId: profileId, localDeviceId: deviceId, peerProfileId: peerId,
           peerDeviceId, route, consentDigest: state.offer.digest });
         transportAllowed = () => mayUse(permission, scope.carrier) === true;
@@ -171,6 +215,36 @@ function createFriendsRelayCandidateConsent({ acquireCandidate, acquireDurable, 
       });
       const guard = { signal: lifetime, withSend };
       const mailboxInput = { profileId, deviceId, route, storage, beforeSend, ...guard };
+
+      async function useLease(active, digest, transportExpiresAtMs) {
+        const routeBinding = Object.freeze({ digest, sendRevision: active.sendRevision, receiveRevision: active.receiveRevision });
+        const live = () => leaseOpen && current() && clockFloor < transportExpiresAtMs;
+        const exact = saved => live() && !saved?.retired && saved?.offer?.digest === digest && !!saved.active &&
+          saved.active.sendRevision === routeBinding.sendRevision && saved.active.receiveRevision === routeBinding.receiveRevision &&
+          saved.active.expiresAtMs === active.expiresAtMs;
+        leaseOpen = true;
+        // A connected reader and a writer can hold separate B sockets. Every
+        // use rechecks the exact stored authority, including retirement.
+        if (held) { running.delete(key); held = false; }
+        return use(Object.freeze({ route, routeBinding, mailbox, carrier: scope.carrier, expiresAtMs: transportExpiresAtMs,
+          signal: lifetime, requireCurrent: live,
+          withAuthority: work => scope.withAuthority ? scope.withAuthority(() => live() ? work() : null) : live() ? work() : null,
+          async verify(tx) {
+            if (!live() || !await scope.verify(tx)) return false;
+            const saved = await readState(tx, key);
+            return saved?.binding === binding && exact(saved);
+          },
+          async withCurrent(work) {
+            if (await withState((_tx, saved) => exact(saved)) !== true || !live()) return null;
+            return work();
+          },
+          withHandoff: (start, verify) => withState(async (tx, saved) => {
+            if (exact(saved) && (!verify || await verify(tx) === true) && exact(saved)) start();
+          }),
+        }));
+      }
+
+      if (mode === 'scope') return await useLease(state.active, state.offer.digest, expiresAtMs);
       try {
         mailbox = await openMailbox(mailboxInput);
         if (!current() || authenticateMailbox(mailbox, mailboxInput) !== true) return unavailable;
@@ -213,30 +287,11 @@ function createFriendsRelayCandidateConsent({ acquireCandidate, acquireDurable, 
             active: { sendRevision: active.sendRevision, receiveRevision: active.receiveRevision, expiresAtMs: active.expiresAtMs },
             ...(scope.anchor && { anchor: scope.anchor }) };
           await writeState(tx, key, confirmed);
+          if (confirmed.anchor) await noteAnchor(tx, key, clockFloor);
           return projection(confirmed);
         });
         if (mode === 'transport' && result?.status === 'confirmed-standby' && current()) {
-          const routeBinding = Object.freeze({ digest, sendRevision: active.sendRevision, receiveRevision: active.receiveRevision });
-          const transportExpiresAtMs = result.expiresAtMs;
-          const live = () => leaseOpen && current() && clockFloor < transportExpiresAtMs;
-          const exact = saved => live() && !saved?.retired && saved?.offer?.digest === digest && !!saved.active &&
-            saved.active.sendRevision === routeBinding.sendRevision && saved.active.receiveRevision === routeBinding.receiveRevision &&
-            saved.active.expiresAtMs === active.expiresAtMs;
-          leaseOpen = true;
-          return await use(Object.freeze({ route, routeBinding, mailbox, carrier: scope.carrier, expiresAtMs: transportExpiresAtMs,
-            signal: lifetime, requireCurrent: live,
-            withAuthority: work => scope.withAuthority ? scope.withAuthority(() => live() ? work() : null) : live() ? work() : null,
-            async verify(tx) {
-              if (!live() || !await scope.verify(tx)) return false;
-              const saved = await readState(tx, key);
-              return saved?.binding === binding && exact(saved);
-            },
-            async withCurrent(work) {
-              if (await withState((_tx, saved) => exact(saved)) !== true || !live()) return null;
-              return work();
-            },
-            withHandoff: start => withState((_tx, saved) => { if (exact(saved)) start(); }),
-          }));
+          return await useLease(active, digest, result.expiresAtMs);
         }
         return result && current() ? result : unavailable;
       } catch {
@@ -249,7 +304,31 @@ function createFriendsRelayCandidateConsent({ acquireCandidate, acquireDurable, 
     }
   }
 
+  async function listAnchors({ storage, profileId, deviceId, requireCurrent, signal }) {
+    if (![profileId, deviceId].every(id) || typeof storage?.transaction !== 'function' || typeof requireCurrent !== 'function') return [];
+    const owner = `${profileId}.${deviceId}`;
+    const live = () => !signal?.aborted && requireCurrent() === true;
+    try {
+      if (!live()) return [];
+      return await storage.transaction(async tx => {
+        const anchors = [];
+        for (const pair of await readAnchorIndex(tx, owner)) {
+          if (!live()) return [];
+          const state = await readState(tx, `${owner}.${pair}`);
+          const at = time();
+          if (!state?.anchor || !state.active || state.retired || at === null || at < state.observedAtMs ||
+              at >= Math.min(state.active.expiresAtMs, state.anchor.proof.expiresAtMs, state.anchor.grantExpiresAtMs)) continue;
+          const { route } = state.anchor.proof;
+          const [peerId, peerDeviceId] = pair.split('.');
+          anchors.push({ peerId, peerDeviceId, route, digest: state.offer.digest, expiresAtMs: state.active.expiresAtMs });
+        }
+        return live() ? anchors : [];
+      });
+    } catch { return []; }
+  }
+
   return Object.freeze({ read: input => run(input, 'read'), approve: input => run(input, 'approve'), advance: input => run(input, 'advance'),
+    listAnchors, withActiveScope: (input, use, mayUse) => run(input, 'scope', use, mayUse),
     withActiveMailbox: (input, use, mayUse) => run(input, 'transport', use, mayUse) });
 }
 

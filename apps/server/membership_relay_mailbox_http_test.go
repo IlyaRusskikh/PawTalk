@@ -76,6 +76,7 @@ func testRelayMailboxClientHTTPSWithConsent(t *testing.T, friendRequest bool, fa
 	historyInteractive := nativeHistoryMode == "interactive"
 	var historyProfile string
 	var candidateRelay map[string]any
+	qualifiedStandby := os.Getenv("PAWTALK_QUALIFY_NORMAL_STANDBY") == "1"
 	if nativeHistoryMode == "profile" || nativeHistoryMode == "profile-incomplete" {
 		historyProfile = nativeHistoryMode
 	}
@@ -159,6 +160,11 @@ func testRelayMailboxClientHTTPSWithConsent(t *testing.T, friendRequest bool, fa
 		entries = append(entries, rosterEntry{foreignRoster, foreignProof, foreignGrantID})
 	}
 	mutation := func(ctx context.Context, tx *sql.Tx) error {
+		if qualifiedStandby {
+			if err := ensureRelayStandbyCapabilitySchema(ctx, tx); err != nil {
+				return err
+			}
+		}
 		for _, entry := range entries {
 			policy := testRelayAdmissionPolicy(relaypolicy.Capacity{TotalProfiles: 4})
 			if err := relaypolicy.IssueGrant(ctx, tx, now, policy, relaypolicy.GrantRequest{
@@ -341,6 +347,10 @@ func testRelayMailboxClientHTTPSWithConsent(t *testing.T, friendRequest bool, fa
 		if candidateRelay != nil {
 			mailbox.directConsent.limits.maxLease = 42 * time.Second
 		}
+		if qualifiedStandby {
+			mailbox.directConsent.standbyCapability = true
+			mailbox.directConsent.signalIdentity = true
+		}
 	}
 	initialTransitions := len(transitions)
 	if embeddedLive {
@@ -481,6 +491,14 @@ func testRelayMailboxClientHTTPSWithConsent(t *testing.T, friendRequest bool, fa
 			acceptedResponses != 1 || directRoutes != wantRoutes || revokedRoutes != wantRevoked {
 			t.Fatalf("first-contact restart left unexpected Relay journals: uses=%d reservations=%d addresses=%d prekeys=%d claims=%d settled=%d responses=%d direct routes=%d revoked=%d, %v",
 				uses, reservations, addresses, preKeys, claims, settled, acceptedResponses, directRoutes, revokedRoutes, err)
+		}
+		if qualifiedStandby {
+			var signed int
+			err := fixture.store.db.QueryRowContext(ctx, `SELECT count(*) FROM relay_standby_capabilities
+				WHERE relay_id=? AND generation_id=? AND feature=?`, scope.RelayID, scope.GenerationID, relayStandbyProposalCapability).Scan(&signed)
+			if err != nil || signed != 2 {
+				t.Fatalf("A has %d signed proposal device proofs: %v", signed, err)
+			}
 		}
 		return
 	}

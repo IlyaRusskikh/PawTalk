@@ -10,7 +10,8 @@ const { assertRelayTLSPin, openAutomaticRelayTLS } = require('./dm-relay-connect
 const { validRelayPublicationGrant } = require('./dm-relay-session.cjs');
 const { rosterPublicationWire } = require('./dm-roster-reader.cjs');
 const { parseFriendsSignalPreKeyProof } = require('./friends-signal-prekey.cjs');
-const { friendsReadReceiptCapability, maxFriendsReadReceiptCapabilityLifetimeMs } = require('./friends-read-receipt-capability.cjs');
+const { friendsReadReceiptCapability, maxFriendsReadReceiptCapabilityLifetimeMs,
+  isFriendsStandbyCapability, friendsStandbyTextCapability } = require('./friends-read-receipt-capability.cjs');
 
 const endpoint = '/api/dm/v1/mailbox';
 const maxCiphertextBytes = 256 * 1024;
@@ -65,11 +66,11 @@ function base64url(value, bytes) {
   return decoded.length === bytes && decoded.toString('base64url') === value;
 }
 
-function readReceiptCapabilityProof(proof, selected) {
+function readReceiptCapabilityProof(proof, selected, expected = friendsReadReceiptCapability) {
   if (!isShape(proof, readReceiptCapabilityFields) || Reflect.ownKeys(proof).length !== readReceiptCapabilityFields.length) return null;
   const result = Object.fromEntries(readReceiptCapabilityFields.map(field => [field, proof[field]]));
   const { version, feature, relayId, generationId, profileId, deviceId, rosterHead, signalPublicKey, issuedAtMs, expiresAtMs, signature } = result;
-  if (version !== 1 || feature !== friendsReadReceiptCapability || relayId !== selected.relayId || generationId !== selected.generationId ||
+  if (version !== 1 || feature !== expected || relayId !== selected.relayId || generationId !== selected.generationId ||
       ![profileId, deviceId, rosterHead].every(value => hex(value)) || !base64url(signalPublicKey, 33) ||
       Buffer.from(signalPublicKey, 'base64url')[0] !== 0x05 || !base64url(signature, 64) || !timestamp(issuedAtMs) ||
       !timestamp(expiresAtMs) || expiresAtMs <= issuedAtMs || expiresAtMs - issuedAtMs > maxFriendsReadReceiptCapabilityLifetimeMs) return null;
@@ -662,6 +663,7 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
   let supportsAlternateConsentRoster = false;
   let supportsConsentSignalIdentity = false;
   let supportsReadReceiptCapability = false;
+  let supportsStandbyCapability = false;
   let supportsConsentPreKey = false;
   let supportsConsentReceiptRecovery = false;
   let supportsRefreshedConsentReceipt = false;
@@ -737,6 +739,9 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
             supportsConsentSignalIdentity = supportsDirectConsent && consentIdentity?.length === 1 && consentIdentity[0] === '1';
             const readReceipt = response.headersDistinct['pawtalk-read-receipt-capability'];
             supportsReadReceiptCapability = supportsDirectConsent && readReceipt?.length === 1 && readReceipt[0] === '1';
+            const standby = response.headersDistinct['pawtalk-standby-capability'];
+            supportsStandbyCapability = supportsDirectConsentIssue && supportsConsentSignalIdentity &&
+              standby?.length === 1 && standby[0] === '1';
             const consentPreKey = response.headersDistinct['pawtalk-consent-prekey'];
             supportsConsentPreKey = supportsConsentSignalIdentity && consentPreKey?.length === 1 && consentPreKey[0] === '1';
             const receiptRecovery = response.headersDistinct['pawtalk-consent-receipt'];
@@ -1019,6 +1024,12 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
     if (!supportsReadReceiptCapability || (selected.scopes & directConsentScopes) !== directConsentScopes) throw mailboxError('DENIED');
   }
 
+  function requireStandbyCapability(feature) {
+    if (!isFriendsStandbyCapability(feature)) throw mailboxError('INVALID');
+    if (!supportsStandbyCapability || (feature === friendsStandbyTextCapability && !supportsRouteCandidateConsent) ||
+        (selected.scopes & directConsentScopes) !== directConsentScopes) throw mailboxError('DENIED');
+  }
+
   function siblingOfferFrom(reply, requestedDeviceId) {
     if (isShape(reply, ['state', 'expiresAtMs']) && reply.state === 'pending' && timestamp(reply.expiresAtMs)) {
       return Object.freeze({ state: 'pending', expiresAtMs: reply.expiresAtMs });
@@ -1084,6 +1095,7 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
     get supportsAlternateConsentRoster() { return supportsAlternateConsentRoster; },
     get supportsConsentSignalIdentity() { return supportsConsentSignalIdentity; },
     get supportsReadReceiptCapability() { return supportsReadReceiptCapability; },
+    get supportsStandbyCapability() { return supportsStandbyCapability; },
     get supportsConsentPreKey() { return supportsConsentPreKey; },
     get supportsConsentReceiptRecovery() { return supportsConsentReceiptRecovery; },
     get supportsRefreshedConsentReceipt() { return supportsRefreshedConsentReceipt; },
@@ -1412,6 +1424,30 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
         const proof = readReceiptCapabilityProof(reply.proof, selected);
         if (!proof || proof.profileId === selected.profileId) throw mailboxError('PROTOCOL');
         // The caller must verify the signature against its current exact peer and Signal pin.
+        return proof;
+      });
+    },
+    async publishStandbyCapability(input, guard) {
+      if (!isShape(input, ['proof'])) throw mailboxError('INVALID');
+      const feature = input.proof?.feature;
+      requireStandbyCapability(feature);
+      const proof = readReceiptCapabilityProof(input.proof, selected, feature);
+      if (!proof || proof.profileId !== selected.profileId || proof.deviceId !== selected.deviceId ||
+          proof.rosterHead !== selected.rosterHead) throw mailboxError('INVALID');
+      await readReceiptCapabilityControl({ op: 'publishStandbyCapability', proof }, guard, acknowledgementFrom);
+    },
+    async getStandbyCapability(input, guard) {
+      if (!isShape(input, ['feature', 'digest', 'peerProfileId', 'peerDeviceId', 'peerRosterHead']) ||
+          ![input.digest, input.peerProfileId, input.peerDeviceId, input.peerRosterHead].every(value => hex(value)) ||
+          input.peerProfileId === selected.profileId) throw mailboxError('INVALID');
+      const { feature, digest } = input;
+      requireStandbyCapability(feature);
+      return readReceiptCapabilityControl({ op: 'getStandbyCapability', feature, digest }, guard, reply => {
+        if (!isShape(reply, ['proof'])) throw mailboxError('PROTOCOL');
+        if (reply.proof === null) return null;
+        const proof = readReceiptCapabilityProof(reply.proof, selected, feature);
+        if (!proof || proof.profileId !== input.peerProfileId || proof.deviceId !== input.peerDeviceId ||
+            proof.rosterHead !== input.peerRosterHead) throw mailboxError('PROTOCOL');
         return proof;
       });
     },

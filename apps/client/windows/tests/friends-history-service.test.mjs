@@ -4712,3 +4712,58 @@ test('Relay selection probe needs a current friendship, strips diagnostics detai
   assert.deepEqual(await probe(friend.id), { status: 'locked' });
   assert.equal(inspect.mock.callCount(), 2);
 });
+
+test('backup Relay send token is bound to the conversation and route with its own exact queued intent', async t => {
+  const committed = new Set();
+  const setup = conversationFixture(t, undefined, undefined, {
+    hasCommittedOutgoingIntent: async ({ messageId }) => committed.has(messageId),
+  });
+  const friend = setup.peer();
+  const peerId = friend.id;
+  await setup.setFriend(friend, 40);
+  const target = { deviceId: id('3'), digest: id('5'), expiresAtMs: 102000, localDeviceId: id('4'),
+    route: { relayId: id('7'), generationId: id('8'), origin: 'https://standby.pawtalk.net:9443', tlsFingerprint: id('9') } };
+  let validDocument = true;
+  const stage = t.mock.fn(async () => ({ status: 'unavailable' }));
+  const stageStandby = t.mock.fn(async input => {
+    assert.equal(input.target.authorizationDigest, target.digest);
+    assert.deepEqual(input.target.route, target.route);
+    assert.equal(input.target.localDeviceId, target.localDeviceId);
+    assert.equal(input.target.deviceId, target.deviceId);
+    await input.store.transaction(() => {
+      assert.equal(input.requireCurrent(), true);
+      committed.add(input.messageId);
+    });
+    throw new Error('writer response lost after staging');
+  });
+  const stageAlternate = t.mock.fn(async () => ({ status: 'unavailable' }));
+  const service = setup.start({ stage, stageStandby, stageAlternate,
+    standbyText: { listSendTarget: async () => target },
+    alternateDevices: { listSendTarget: async () => target } });
+  const opened = await service.conversation({ peerId });
+  const text = 'message for the backup Relay';
+  await service.saveConversationDraft({ peerId, token: opened.draftToken, text });
+  const input = { peerId, token: opened.sendToken };
+  const discover = () => service.listStandbySendTarget(input, () => validDocument);
+  const first = await discover();
+  assert.deepEqual(first, { status: 'ready', token: first.token, label: 'standby.pawtalk.net:9443' });
+  assert.equal((await service.listAlternateSendTarget(input, () => true)).status, 'ready');
+  assert.deepEqual(await service.sendAlternateText({ peerId, token: first.token, text }, () => true), { status: 'invalid-request' });
+  validDocument = false;
+  assert.deepEqual(await service.sendStandbyText({ peerId, token: first.token, text }, () => true), { status: 'unavailable' });
+  validDocument = true;
+  const choice = await discover();
+  const send = { peerId, token: choice.token, text };
+  const delivered = await service.sendStandbyText(send, () => true);
+  assert.equal(delivered.status, 'queued');
+  assert.equal(delivered.sendToken, opened.sendToken);
+  assert.deepEqual(await service.sendStandbyText(send, () => true), { ...delivered, status: 'queued' });
+  const ordinary = await service.sendConversation({ ...input, text });
+  assert.equal(ordinary.status, 'recovered');
+  assert.equal(ordinary.messageId, delivered.messageId);
+  assert.equal(stage.mock.callCount(), 0);
+  assert.equal(stageAlternate.mock.callCount(), 0);
+  assert.equal(stageStandby.mock.callCount(), 1);
+  assert.deepEqual(await service.saveConversationDraft({ peerId, token: opened.draftToken, text: '' }), { status: 'saved' });
+  assert.deepEqual(await service.sendStandbyText(send, () => true), { status: 'invalid-request' });
+});

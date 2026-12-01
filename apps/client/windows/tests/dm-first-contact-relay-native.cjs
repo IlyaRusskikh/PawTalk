@@ -9,6 +9,9 @@ const path = require('node:path');
 const { app, nativeImage, safeStorage } = require('electron');
 const { CredentialStore } = require('../electron/credentials.cjs');
 const { openRelayMailbox } = require('../electron/dm-relay-mailbox.cjs');
+const { processRelayOutboxPage } = require('../electron/dm-relay-delivery.cjs');
+const { createRelayInboxWorker } = require('../electron/dm-relay-inbox-worker.cjs');
+const { readStandbyPacketDigest } = require('../electron/dm-standby-packet.cjs');
 const { DMRosterCheckpointStore } = require('../electron/dm-roster-checkpoint-store.cjs');
 const { DMRosterReader } = require('../electron/dm-roster-reader.cjs');
 const { DMTransactionalState } = require('../electron/dm-transactional-state.cjs');
@@ -33,6 +36,9 @@ const { FriendsPairStore } = require('../electron/friends-pair-store.cjs');
 const { FriendsRelayAdmissions } = require('../electron/friends-relay-admissions.cjs');
 const { FriendsRelaySelections } = require('../electron/friends-relay-selections.cjs');
 const { friendsRelayCapabilityFeatures, probeFriendsRelayCapabilities } = require('../electron/friends-relay-capabilities.cjs');
+const { friendsStandbyProposalCapability, friendsStandbyTextCapability } = require('../electron/friends-read-receipt-capability.cjs');
+const { publishNativeStandbyCapability, openNativeStandbyCapability, loadNativeStandbyCapability } =
+  require('../electron/friends-native-standby-capability.cjs');
 const { readCurrentFriendsRelayProposalFromTransaction } = require('../electron/friends-relay-route-proposals.cjs');
 const { setFriendsRelayAutoAddFromTransaction } = require('../electron/friends-relay-policy.cjs');
 const { saveReceivedFriendsFile, previewReceivedFriendsFile, thumbnailReceivedFriendsFile } = require('../electron/friends-received-file-store.cjs');
@@ -481,10 +487,23 @@ async function acceptNativeRequest({ api, sender, recipient, route, requestId, s
   const proposalPorts = new Map();
   const candidatePorts = new Map();
   const standbyPorts = new Map();
+  const deliveryPorts = new Map();
   const candidate = candidateRelay?.route ?? { origin: 'https://proposed-relay.pawtalk.net', relayId: '4'.repeat(64), generationId: '5'.repeat(64),
     tlsFingerprint: '6'.repeat(64) };
   const candidateTLS = candidateRelay && fixtureTLS(candidateRelay, candidate.origin, candidate.tlsFingerprint, { pinOnly: true });
   const candidateConsentTTL = candidateRelay ? 30_000 : 12_000;
+  const normalStandby = candidateRelay && process.env.PAWTALK_QUALIFY_NORMAL_STANDBY === '1';
+  const publishedA = new Set();
+  const loadedB = new Set();
+  async function qualifyUntil(read, description, ttl = 9_000) {
+    const expires = clock() + ttl;
+    while (clock() < expires) {
+      const result = await read();
+      if (result) return result;
+      await delay(50, undefined, { signal });
+    }
+    throw new Error(description);
+  }
   let candidateAuthenticatedOpens = 0;
   let discloseCandidate = false;
   let standbyFeatureAllowed = true;
@@ -545,6 +564,22 @@ async function acceptNativeRequest({ api, sender, recipient, route, requestId, s
       ? async () => ({ ...profileDetails, presence: 'invisible', shareLastActivity: false }) : undefined;
     const messaging = createNativeFriendsDirectMessaging({ api, devices: party.devices, consent, interactive, profileExchange,
       ...(qualifyRouteProposal && { routeDisclosure: { identity: party.identity, ttlMs: Math.max(15_000, candidateConsentTTL),
+        ...(normalStandby && {
+          prepareCapability: scope => openNativeStandbyCapability({ ...scope, feature: friendsStandbyProposalCapability }),
+          async publishCapability(scope) {
+            const actor = party === sender ? 'sender' : 'recipient';
+            try {
+              const expiresAt = await publishNativeStandbyCapability({ ...scope, api, identity: party.identity, devices: party.devices,
+                rosters: party.rosters, feature: friendsStandbyProposalCapability });
+              console.error(`Qualification A capability ${actor}: mailbox=${scope.lease?.mailbox?.supportsStandbyCapability === true} published=${expiresAt > clock()}`);
+              if (expiresAt > clock()) publishedA.add(party);
+              return expiresAt;
+            } catch (error) {
+              console.error(`Qualification A capability ${actor} failed: ${error?.code ?? error?.message}`);
+              throw error;
+            }
+          },
+        }),
         candidateConsent: { ttlMs: candidateConsentTTL, supportsPeer: permission => permission.peerProfileId ===
           (party === sender ? recipient : sender).local.profileId },
         supportsPeer: permission => permission.peerProfileId === (party === sender ? recipient : sender).local.profileId &&
@@ -559,19 +594,36 @@ async function acceptNativeRequest({ api, sender, recipient, route, requestId, s
         await withSend(() => { candidateProbeHandoffs++; });
         return { route: candidate, version: 1, features: friendsRelayCapabilityFeatures };
       } }),
-      ...(candidateRelay && { standbyText: { supportsPeer(permission) {
+      ...(candidateRelay && { standbyText: { ...(normalStandby && { async prepareCapability(scope) {
+        const request = { ...scope, api, identity: party.identity, devices: party.devices, rosters: party.rosters,
+          feature: friendsStandbyTextCapability };
+        if (scope.localOnly) {
+          const proof = await loadNativeStandbyCapability(request);
+          if (proof) loadedB.add(party);
+          return proof;
+        }
+        await publishNativeStandbyCapability(request);
+        return openNativeStandbyCapability(request);
+      } }), supportsPeer(permission) {
         const peer = party === sender ? recipient : sender;
         return standbyFeatureAllowed && permission.localProfileId === party.local.profileId && permission.localDeviceId === party.local.deviceId &&
           permission.peerProfileId === peer.local.profileId && permission.peerDeviceId === peer.local.deviceId &&
           permission.route.relayId === candidate.relayId && permission.route.generationId === candidate.generationId;
       } } }),
-      textTTL: historyRecovery || recoverAfterExpiry ? 30_000 : 15_000, ...(attachment && { attachments: attachment.transport(party) }), clock });
+      textTTL: historyRecovery || recoverAfterExpiry || normalStandby ? 30_000 : 15_000, ...(attachment && { attachments: attachment.transport(party) }), clock });
     if (messaging.routeProposals) proposalPorts.set(party, messaging.routeProposals);
     if (messaging.relayCandidates) candidatePorts.set(party, messaging.relayCandidates);
     if (messaging.standbyText) standbyPorts.set(party, messaging.standbyText);
+    if (candidateRelay) deliveryPorts.set(party, { outbox: messaging.outbox, inbox: messaging.inbox });
     const acceptedConsent = { ...messaging.acceptedConsent, async onActiveSnapshot(input) {
-      await messaging.acceptedConsent.onActiveSnapshot(input);
+      const installed = await messaging.acceptedConsent.onActiveSnapshot(input);
+      if (normalStandby) console.error(`Qualification A install ${party === sender ? 'sender' : 'recipient'}: installed=${installed} live=${input.requireCurrent()}`);
       consent.onActiveSnapshot(input);
+      return installed;
+    }, async refreshActiveRoutes(input) {
+      const state = await messaging.acceptedConsent.refreshActiveRoutes(input);
+      if (normalStandby) console.error(`Qualification A refresh ${party === sender ? 'sender' : 'recipient'}: active=${state.activeSnapshots.length} scheduled=${Boolean(state.nextRosterCheckAtMs)} retry=${state.retry}`);
+      return state;
     } };
     const nativeOutbox = messaging.interactiveOutbox;
     const interactiveOutbox = nativeOutbox && { ...nativeOutbox, async resolveRoute(address, ...options) {
@@ -579,7 +631,20 @@ async function acceptNativeRequest({ api, sender, recipient, route, requestId, s
       if (selected) authoredInteractive.set(address.envelopeId, { party, address });
       return selected;
     } };
-    return openNativeHistory(party, { requestActions, ...messaging, acceptedConsent,
+    // The test drives the ordinary workers explicitly below to order the
+    // forced B reply loss, retry, and cursor observation deterministically.
+    const historyDelivery = candidateRelay && !normalStandby ? {
+      outbox: { ...messaging.outbox, async resolveRoute(address, signal, scope) {
+        if (await scope.storage.transaction(tx => readStandbyPacketDigest(tx, address)) !== null) return null;
+        return messaging.outbox.resolveRoute(address, signal, scope);
+      } },
+      inbox: { ...messaging.inbox, subscribeRoutes({ storage: _storage, ...input }) { return messaging.inbox.subscribeRoutes(input); } },
+    } : {};
+    return openNativeHistory(party, { requestActions, ...messaging, ...historyDelivery, acceptedConsent,
+      ...(normalStandby && { stageStandby(input) {
+        const { target, ...scope } = input;
+        return messaging.standbyText.stage(scope, { ...target, digest: target.authorizationDigest });
+      } }),
       ...(interactiveOutbox && { interactiveOutbox }) }, attachment?.files, undefined, readOwnProfileDetails);
   }
   const senderActions = createActions(sender);
@@ -786,6 +851,21 @@ async function acceptNativeRequest({ api, sender, recipient, route, requestId, s
             const admissions = new FriendsRelayAdmissions({ storage: sender.storage, profileId: sender.local.profileId, clock });
             assert.equal((await admissions.save({ result: grant, expectedRevision: 0, requireCurrent })).status, 'saved');
             const proposed = { ...io(sender, recipient), route: candidate };
+            if (normalStandby) {
+              const profile = { peerId: recipient.local.profileId };
+              await qualifyUntil(() => publishedA.size === 2, 'The active A workers did not publish both signed proposal capability proofs', 18_000);
+              const hidden = await senderHistory.listRelayCandidates(profile, requireCurrent);
+              assert.equal(hidden.status, 'ready');
+              assert.equal(hidden.offers, undefined);
+              discloseCandidate = true;
+              const view = await senderHistory.listRelayCandidates(profile, requireCurrent);
+              assert.equal(view.status, 'ready');
+              assert.deepEqual(view.offers?.map(item => item.label), [new URL(candidate.origin).host]);
+              assert.deepEqual(Object.keys(view.offers[0]).sort(), ['device', 'label', 'token']);
+              const action = { ...profile, token: view.offers[0].token };
+              assert.deepEqual(await senderHistory.offerRelayCandidate(action, requireCurrent), { status: 'submitted' });
+              assert.deepEqual(await senderHistory.offerRelayCandidate(action, requireCurrent), { status: 'unavailable' });
+            } else {
             assert.deepEqual(await outgoing.stage(proposed), { status: 'unavailable' });
             discloseCandidate = true;
             assert.deepEqual(await outgoing.stage({ ...proposed, route: { ...candidate, tlsFingerprint: '1'.repeat(64) } }),
@@ -798,6 +878,7 @@ async function acceptNativeRequest({ api, sender, recipient, route, requestId, s
             assert.deepEqual(await outgoing.stage(proposed), { status: 'queued' });
             assert.deepEqual(await outgoing.submit(io(sender, recipient)), { status: 'submitted' });
             assert.deepEqual(await outgoing.submit(io(sender, recipient)), { status: 'submitted' });
+            }
             let verified;
             while (!(verified = await incoming.read(io(recipient, sender)))) await delay(50, undefined, { signal });
             assert.deepEqual(verified.route, candidate);
@@ -868,22 +949,41 @@ async function acceptNativeRequest({ api, sender, recipient, route, requestId, s
               const approvals = [await first.approval(), await second.approval()];
               assert.equal(approvals[0].expected.proof, approvals[1].expected.proof);
               let standbySender = standbyPorts.get(sender), standbyRecipient = standbyPorts.get(recipient);
-              const standbyMessage = { messageId: randomBytes(32).toString('hex'), text: 'Fresh protected message on standby Relay B' };
+              const standbyMessage = { messageId: 'f'.repeat(64), text: 'Fresh protected message on standby Relay B' };
               const standbySend = { ...approvals[0], ...standbyMessage };
               assert.deepEqual(await standbySender.send(standbySend), { status: 'unavailable' });
               assert.equal(candidateAuthenticatedOpens, 0, 'Unapproved text attempts must not authenticate to B');
-              assert.equal((await first.port.approve(approvals[0])).status, 'awaiting-peer-confirmation');
+              async function authorizeFromHistory(history, scope) {
+                const request = { peerId: scope.peerId };
+                const list = await history.listRelayCandidates(request, requireCurrent);
+                const item = list.items?.find(row => row.canConfirm === true);
+                assert.ok(item);
+                const status = await history.confirmRelayCandidate({ ...request, token: item.token }, requireCurrent,
+                  async ({ peerId, route }) => {
+                    assert.equal(peerId, scope.peerId);
+                    assert.deepEqual(route, candidate);
+                    return true; // Trusted confirmation callback stands in for the native dialog.
+                  });
+                assert.equal(status.status, 'ready');
+                return status.candidate.status;
+              }
+              assert.equal(normalStandby ? await authorizeFromHistory(senderHistory, first.input)
+                : (await first.port.approve(approvals[0])).status, 'awaiting-peer-confirmation');
               assert.deepEqual(await standbySender.send(standbySend), { status: 'unavailable' });
               const stillUnapproved = (await second.port.list(second.input))[0].candidate;
               assert.equal(stillUnapproved.status, 'ready-to-confirm');
               assert.equal(stillUnapproved.canConfirm, true);
               assert.equal(candidateAuthenticatedOpens, 1, 'Only the first explicit approval may authenticate to B');
-              assert.equal((await second.port.approve(approvals[1])).status, 'awaiting-peer-confirmation');
-              for (const actor of actors) {
+              assert.equal(normalStandby ? await authorizeFromHistory(recipientHistory, second.input)
+                : (await second.port.approve(approvals[1])).status, 'awaiting-peer-confirmation');
+              for (const [index, actor] of actors.entries()) {
                 let observed;
                 const deadline = clock() + 4_000;
                 do {
-                  observed = (await actor.port.list(actor.input))[0]?.candidate;
+                  if (normalStandby) {
+                    const history = index === 0 ? senderHistory : recipientHistory;
+                    observed = (await history.listRelayCandidates({ peerId: actor.input.peerId }, requireCurrent)).items?.[0];
+                  } else observed = (await actor.port.list(actor.input))[0]?.candidate;
                   if (observed?.status === 'confirmed-standby') break;
                   assert.ok(clock() < deadline,
                     'B consent did not become active: ' + observed?.status + ' after ' + candidateAuthenticatedOpens + ' bound opens');
@@ -894,6 +994,17 @@ async function acceptNativeRequest({ api, sender, recipient, route, requestId, s
                 const { storage, profileId: localProfileId, deviceId: localDeviceId, peerId: peerProfileId } = actor.input;
                 const selection = await new FriendsRelaySelections({ storage, localProfileId }).read({ localDeviceId, peerProfileId });
                 assert.deepEqual(selection.route, route, 'B consent must not replace selected A');
+              }
+              async function sendChoice(history, peerId) {
+                const view = await history.conversation({ peerId });
+                if (!view.sendToken) return null;
+                const choice = await history.listStandbySendTarget({ peerId, token: view.sendToken }, requireCurrent);
+                return choice.status === 'ready' ? choice : null;
+              }
+              if (normalStandby) {
+                await qualifyUntil(async () => await sendChoice(senderHistory, recipient.local.profileId) &&
+                  await sendChoice(recipientHistory, sender.local.profileId), 'Signed B advertisements did not seed both protected capability caches', 13_000);
+                assert.equal(loadedB.size, 2);
               }
               const addressFor = messageId => ({ envelopeId: messageId, senderProfileId: sender.local.profileId,
                 senderDeviceId: sender.local.deviceId, recipientProfileId: recipient.local.profileId,
@@ -923,6 +1034,51 @@ async function acceptNativeRequest({ api, sender, recipient, route, requestId, s
               const recipientScope = { ...io(recipient, sender), deviceId: recipient.local.deviceId };
               assert.deepEqual(await candidatePorts.get(sender).list(senderScope), [], 'Reopened client has no live A candidate');
               assert.deepEqual(await candidatePorts.get(recipient).list(recipientScope), []);
+              if (normalStandby) {
+                const peerId = recipient.local.profileId;
+                assert.deepEqual(await packet(historyMessage.messageId), original);
+                const choice = await qualifyUntil(() => sendChoice(senderHistory, peerId), 'Reopened History lost its signed B standby target');
+                assert.deepEqual(Object.keys(choice).sort(), ['label', 'status', 'token']);
+                assert.equal(choice.label, new URL(candidate.origin).host);
+                const text = 'Fresh protected Paw History message on signed standby Relay B';
+                assert.deepEqual(await senderHistory.sendStandbyText({ peerId, token: choice.token, text }, () => false), { status: 'locked' });
+                const queued = await senderHistory.sendStandbyText({ peerId, token: choice.token, text }, requireCurrent);
+                assert.equal(queued.status, 'queued', JSON.stringify(queued));
+                assert.match(queued.messageId, /^[0-9a-f]{64}$/);
+                assert.notEqual(queued.messageId, historyMessage.messageId);
+                const staged = await packet(queued.messageId);
+                assert.ok(Buffer.isBuffer(staged.ciphertext));
+                await recipientHistory.resumeOutbox();
+                const sent = await senderHistory.conversation({ peerId });
+                assert.match(sent.deliveryToken, /^[a-f0-9]{32}$/);
+                let delivery;
+                let found;
+                try {
+                  found = await qualifyUntil(async () => {
+                    const accepted = await senderHistory.deliveryStatuses({ peerId, token: sent.deliveryToken, messageIds: [queued.messageId] });
+                    const received = await recipientHistory.conversation({ peerId: sender.local.profileId });
+                    const item = accepted.items?.find(item => item.messageId === queued.messageId);
+                    const inbound = received.items?.find(item => item.messageId === queued.messageId && item.text === text);
+                    delivery = { query: accepted.status, status: item?.deliveryStatus, received: !!inbound };
+                    return item?.deliveryStatus === 'device-delivered' && inbound;
+                  }, 'Normal protected History workers did not settle the B packet', 24_000);
+                } catch (error) {
+                  const stored = await packet(queued.messageId);
+                  throw new Error(`${error.message}: ${JSON.stringify(delivery)}, saved receipt=${!!stored.receiptDigest}`);
+                }
+                assert.equal(found.text, text);
+                const delivered = await packet(queued.messageId);
+                assert.match(delivered.receiptDigest, /^[0-9a-f]{64}$/);
+                assert.deepEqual(delivered.ciphertext, staged.ciphertext);
+                assert.deepEqual(await packet(historyMessage.messageId), original);
+                assert.deepEqual((await selectedRoute()).route, route);
+                assert.equal(existsSync(outage), true);
+                unlinkSync(outage);
+                standbyHistoryMessage = { messageId: queued.messageId, text };
+                console.error('NORMAL_PAW_STANDBY_HISTORY_READY');
+              } else {
+              assert.equal(await standbySender.listSendTarget({ ...senderScope, friendSinceMs: 1, pairRevision: 1 }), null,
+                'The fixture support predicate alone never exposes a visible send target');
               assert.deepEqual(await standbySender.send({ ...senderScope, route: candidate, ...historyMessage }), { status: 'unavailable' },
                 'An already delivered A message cannot be staged on B');
               assert.deepEqual(await packet(historyMessage.messageId), original);
@@ -930,14 +1086,29 @@ async function acceptNativeRequest({ api, sender, recipient, route, requestId, s
               assert.deepEqual(await standbySender.send(reopenedSend), { status: 'staged' }, 'Fixture dropped the first B submit reply');
               const prepared = await packet(standbyMessage.messageId);
               assert.equal(prepared.receiptDigest, null);
-              assert.deepEqual(await standbySender.send(reopenedSend), { status: 'relay-accepted' });
+              const retry = await processRelayOutboxPage({ storage: sender.storage,
+                local: { profileId: sender.local.profileId, deviceId: sender.local.deviceId }, signal, mayProceed: requireCurrent, now: clock,
+                resolveRoute: (address, operationSignal) => deliveryPorts.get(sender).outbox.resolveRoute(address, operationSignal, senderScope) });
+              assert.equal(retry.accepted, 1, JSON.stringify(retry));
               assert.deepEqual(await packet(standbyMessage.messageId), prepared, 'Retry must use the exact B-bound ciphertext');
-              const received = await standbyRecipient.receive(recipientScope);
-              assert.equal(received.status, 'processed');
-              assert.equal(received.processed, 1, JSON.stringify(received));
-              const reverse = await standbySender.receive(senderScope);
-              assert.equal(reverse.status, 'processed');
-              assert.equal(reverse.processed, 1, JSON.stringify(reverse));
+              const events = [];
+              const subscriptions = [[recipient, recipientScope], [sender, senderScope]].map(([party, scope]) => {
+                const controller = new AbortController();
+                const worker = createRelayInboxWorker({ local: { profileId: party.local.profileId, deviceId: party.local.deviceId },
+                  mayRead: () => !controller.signal.aborted, resolvePeer: async () => assert.fail('Primary resolver on a B-bound route'),
+                  onTextCommitted(kind, notification) { events.push({ party, kind, notification }); } });
+                const unsubscribe = deliveryPorts.get(party).inbox.subscribeRoutes({ ...scope, signal: controller.signal,
+                  replaceRoutes: routes => worker.replaceRoutes(routes) });
+                return async () => { controller.abort(); unsubscribe(); await worker.stop(); };
+              });
+              try {
+                const deadline = clock() + 8_000;
+                while (!events.some(item => item.party === sender && item.kind === 'friends-device-receipt')) {
+                  assert.ok(clock() < deadline, 'Same-TLS supervisor did not save the second-page text and its reverse receipt');
+                  await delay(50, undefined, { signal });
+                }
+                assert.equal(events.filter(item => item.party === recipient && item.notification?.messageId === standbyMessage.messageId).length, 1);
+              } finally { await Promise.all(subscriptions.map(stop => stop())); }
               const delivered = await packet(standbyMessage.messageId);
               assert.match(delivered.receiptDigest, /^[a-f0-9]{64}$/);
               assert.deepEqual(delivered.ciphertext, prepared.ciphertext);
@@ -965,6 +1136,7 @@ async function acceptNativeRequest({ api, sender, recipient, route, requestId, s
               const page = await recipientHistory.conversation({ peerId: sender.local.profileId });
               assert.equal(page.items.filter(item => item.messageId === standbyMessage.messageId && item.text === standbyMessage.text).length, 1);
               standbyHistoryMessage = standbyMessage;
+              }
             }
           }
         }

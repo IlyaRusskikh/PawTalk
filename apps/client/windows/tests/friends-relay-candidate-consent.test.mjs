@@ -32,8 +32,15 @@ function fixture({ durable = false } = {}) {
     const records = new Map();
     let active = true;
     let binding = id(14);
-    const tx = { getState: (namespace, key) => records.has(`${namespace}/${key}`) ? Buffer.from(records.get(`${namespace}/${key}`)) : null,
-      putState: (namespace, key, value) => records.set(`${namespace}/${key}`, Buffer.from(value)) };
+    function stateKey(namespace, key) {
+      assert.match(namespace, /^[a-z][a-z0-9-]{0,31}$/);
+      assert.match(key, /^[A-Za-z0-9._:-]{1,400}$/);
+      return `${namespace}/${key}`;
+    }
+    const tx = { getState: (namespace, key) => {
+      const value = records.get(stateKey(namespace, key));
+      return value ? Buffer.from(value) : null;
+    }, putState: (namespace, key, value) => records.set(stateKey(namespace, key), Buffer.from(value)) };
     const storage = { transaction: work => work(tx) };
     const request = { profileId, deviceId, peerId, peerDeviceId, route, revision: 1, signal: new AbortController().signal,
       storage,
@@ -63,7 +70,8 @@ function fixture({ durable = false } = {}) {
           assert.deepEqual(input.route, route);
           assert.equal(input.profileId, profileId);
           assert.equal(input.deviceId, deviceId);
-          assert.equal(records.size, 1, 'No credential handoff before durable explicit approval');
+          assert.equal([...records.keys()].filter(key => key.startsWith('friends-relay-candidate-consent/')).length, 1,
+            'No credential handoff before durable explicit approval');
           await handoff(input, () => operations.push([deviceId, 'open']));
           return { valid: !options.wrongMailbox,
             async joinRouteCandidateConsent(value, guard) {
@@ -159,6 +167,10 @@ test('durable B resolves an exact device pair after A and the rendezvous expire,
   clock(time + 8_100);
   const { route: _route, revision: _revision, expected: _expected, ...exactPair } = recipient.request;
   const startsAt = operations.length;
+  assert.deepEqual(await recipient.open().listAnchors(exactPair), [{ peerId: exactPair.peerId, peerDeviceId: exactPair.peerDeviceId,
+    route, digest, expiresAtMs: time + 8_500 }]);
+  assert.equal(await recipient.open().withActiveScope(exactPair, lease => lease.routeBinding.digest), digest);
+  assert.equal(operations.length, startsAt, 'Local route targeting and staging must not open B');
   const result = await recipient.open().withActiveMailbox(exactPair, lease => ({ route: lease.route, digest: lease.routeBinding.digest }));
   assert.deepEqual(result, { route, digest });
   assert.deepEqual(operations.slice(startsAt).map(([, op]) => op), ['open', 'lookup']);

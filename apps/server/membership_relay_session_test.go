@@ -25,7 +25,7 @@ type relaySessionTestFixture struct {
 	limits  relaySessionLimits
 }
 
-func newRelaySessionTestFixture(t *testing.T) *relaySessionTestFixture {
+func newRelaySessionTestFixture(t *testing.T, scopes ...relaypolicy.FriendCodeScope) *relaySessionTestFixture {
 	t.Helper()
 	key := newTestMemberSigner(10).device
 	store, err := openMembershipStore(filepath.Join(t.TempDir(), "membership.sqlite"))
@@ -41,6 +41,9 @@ func newRelaySessionTestFixture(t *testing.T) *relaySessionTestFixture {
 		grantID: strings.Repeat("d", 64),
 		binding: sha256.Sum256([]byte("synthetic connection binding")),
 		limits:  relaySessionLimits{MaxPending: 4, MaxActive: 4, ChallengeTTL: 30 * time.Second, SessionTTL: 2 * time.Minute},
+	}
+	if len(scopes) == 1 {
+		fixture.scope = scopes[0]
 	}
 	if _, err := fixture.store.db.ExecContext(t.Context(), `CREATE TABLE relay_session_test_authority (
 		relay_id TEXT, generation_id TEXT, profile_id TEXT, device_id TEXT, roster_head TEXT,

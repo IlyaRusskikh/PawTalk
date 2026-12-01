@@ -688,8 +688,8 @@ func runRelayFirstContactElectronNativeHTTPS(t *testing.T, ctx context.Context, 
 		recipient := fixture["recipient"].(relayMailboxHTTPClientDevice).Expected
 		if len(consentReplies) < 2 || consentReplies[0] || !consentReplies[len(consentReplies)-1] ||
 			len(directSubmits) != wantSubmits || len(historyPackets) != wantSubmits {
-			t.Fatalf("expected two-sided history traffic after consent: confirmations=%v, submits=%v, packets=%d",
-				consentReplies, directSubmits, len(historyPackets))
+			t.Fatalf("expected two-sided history traffic after consent: confirmations=%v, submits=%v, packets=%+v",
+				consentReplies, directSubmits, historyPackets)
 		}
 		for _, status := range directSubmits {
 			if status != http.StatusOK {

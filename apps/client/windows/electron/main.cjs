@@ -52,6 +52,8 @@ const { DMRosterReader } = require('./dm-roster-reader.cjs');
 const { createFriendsNativeConsentProvider } = require('./friends-native-consent-provider.cjs');
 const { createFriendsSiblingConsentReceiver, createFriendsAlternateConsentReceiver } = require('./friends-sibling-consent-receiver.cjs');
 const { createNativeFriendsDirectMessaging } = require('./friends-native-direct-messaging.cjs');
+const { openNativeStandbyCapability, loadNativeStandbyCapability, publishNativeStandbyCapability } = require('./friends-native-standby-capability.cjs');
+const { friendsStandbyProposalCapability, friendsStandbyTextCapability } = require('./friends-read-receipt-capability.cjs');
 const { createFriendsBadgeMonitor, registerFriendsBadgeIPC } = require('./friends-badges.cjs');
 const { createFriendsWindowsNotifications } = require('./friends-windows-notifications.cjs');
 const { createFriendsHistoryService, registerFriendsHistoryIPC } = require('./friends-history-service.cjs');
@@ -153,12 +155,15 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
   const sharedPins = nativeSignal?.sharedPins;
   const profileExchange = nativeSignal?.profileExchange;
   const routeDisclosure = nativeSignal?.routeDisclosure;
+  const standbyText = nativeSignal?.standbyText;
   const attachmentDirectory = profileId => path.join(messengerRoot, reauthorizedDirectories.get(profileId) ?? profileId, 'media');
   let presence;
   const presenceActivity = profileExchange?.contactPresence && createFriendsPresenceActivity({
     openPublication: input => presence?.openContactPublication(input),
   });
   const nativeContext = { ...nativeSignal, identity, devices: relayDevice, rosters: rosterReader };
+  const publishStandbyCapability = (feature, scope) => publishNativeStandbyCapability({ ...nativeContext, ...scope, feature });
+  const openStandbyCapability = (feature, scope) => openNativeStandbyCapability({ ...scope, feature });
   const consent = nativeSignal && createFriendsNativeConsentProvider({ credentials, friendsIdentity: identity, trackRevocations: true });
   const direct = nativeSignal?.directTextTTL && createNativeFriendsDirectMessaging({
     api: nativeSignal.api, devices: relayDevice, consent, textTTL: nativeSignal.directTextTTL,
@@ -177,7 +182,17 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
         ...profileExchange.contactPresence, open: presenceActivity.open,
       } }),
     } }),
-    ...(routeDisclosure && { routeDisclosure: { ...routeDisclosure, identity } }),
+    ...(routeDisclosure && { routeDisclosure: { ...routeDisclosure, identity,
+      ...(standbyText && {
+        prepareCapability: scope => openStandbyCapability(friendsStandbyProposalCapability, scope),
+        publishCapability: scope => publishStandbyCapability(friendsStandbyProposalCapability, scope),
+      }),
+    } }),
+    ...(standbyText && { standbyText: { ...standbyText, async prepareCapability(scope) {
+      if (scope.localOnly) return loadNativeStandbyCapability({ ...scope, feature: friendsStandbyTextCapability });
+      await publishStandbyCapability(friendsStandbyTextCapability, scope);
+      return openStandbyCapability(friendsStandbyTextCapability, scope);
+    } } }),
   });
   const openAlternateConsentReceiver = () =>
     createFriendsAlternateConsentReceiver({ api: nativeSignal.api, identity, devices: relayDevice, rosters: rosterReader, consent });
@@ -185,6 +200,10 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
     ...direct,
     ...messaging,
     acceptedConsent: direct?.acceptedConsent ?? consent,
+    ...(typeof direct?.standbyText?.stage === 'function' && { stageStandby(input) {
+      const { target, ...scope } = input;
+      return direct.standbyText.stage(scope, { ...target, digest: target.authorizationDigest });
+    } }),
     ...(nativeSignal.requireCompleteTextRoster && {
       openSiblingConsentReceiver: () =>
         createFriendsSiblingConsentReceiver({ api: nativeSignal.api, identity, devices: relayDevice, rosters: rosterReader, consent }),
@@ -1009,6 +1028,11 @@ module.exports = Object.freeze({
     const sharedPins = nativeSignal?.sharedPins;
     const profileExchange = nativeSignal?.profileExchange;
     const routeDisclosure = nativeSignal?.routeDisclosure;
+    const standbyText = nativeSignal?.standbyText;
+    if (standbyText !== undefined && (!routeDisclosure?.candidateConsent || inbox !== undefined ||
+        typeof standbyText?.supportsPeer !== 'function')) {
+      throw new Error('Development Friends standby text cannot be configured');
+    }
     if (routeDisclosure !== undefined && (!directTextTTL || inbox !== undefined ||
         typeof routeDisclosure?.supportsPeer !== 'function' || typeof routeDisclosure.mayDisclose !== 'function' ||
         !Number.isSafeInteger(routeDisclosure.ttlMs) || routeDisclosure.ttlMs <= 0 ||
@@ -1151,6 +1175,7 @@ module.exports = Object.freeze({
           textMutations: textMutations && Object.freeze({ supportsPeer: textMutations.supportsPeer.bind(textMutations) }),
           sharedPins: sharedPins && Object.freeze({ supportsPeer: sharedPins.supportsPeer.bind(sharedPins) }),
           profileExchange: nativeProfileExchange,
+          standbyText: standbyText && Object.freeze({ supportsPeer: standbyText.supportsPeer.bind(standbyText) }),
           routeDisclosure: routeDisclosure && Object.freeze({ ttlMs: routeDisclosure.ttlMs,
             supportsPeer: routeDisclosure.supportsPeer.bind(routeDisclosure), mayDisclose: routeDisclosure.mayDisclose.bind(routeDisclosure),
             ...(routeDisclosure.candidateConsent && { candidateConsent: Object.freeze({ ttlMs: routeDisclosure.candidateConsent.ttlMs,

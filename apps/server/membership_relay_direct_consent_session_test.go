@@ -24,9 +24,9 @@ import (
 	"pawtalk/server/internal/relaypolicy"
 )
 
-func newDirectConsentSessionTestFixture(t *testing.T) (relayDirectConsentPublisher, relayDirectConsentTerms, *directConsentHostFixture, *relayDirectRouteTestFixture) {
+func newDirectConsentSessionTestFixture(t *testing.T, scopes ...relaypolicy.FriendCodeScope) (relayDirectConsentPublisher, relayDirectConsentTerms, *directConsentHostFixture, *relayDirectRouteTestFixture) {
 	t.Helper()
-	publisher, terms, host, fixture := newDirectConsentPublisherFixture(t)
+	publisher, terms, host, fixture := newDirectConsentPublisherFixture(t, scopes...)
 	first, second := terms.route.First, terms.route.Second
 	publisher.gate.runtime = fixture.runtime(t, relayRosterSessionAuthority(func(_ context.Context, _ membershipIdentityQuery,
 		scope relaypolicy.FriendCodeScope, claim relaySessionClaim, scopes relayRequestScope, now time.Time) (relayRosterSessionWindow, error) {
