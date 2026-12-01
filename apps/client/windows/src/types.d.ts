@@ -15,7 +15,8 @@ interface FriendsLocalProfileDetails {
   shareLastActivity: boolean;
   showSharedCommunity: boolean;
 }
-type FriendsProfileDetailsResult = { status: 'ready'; details: FriendsLocalProfileDetails }
+type FriendsPresencePolicyProjection = { status: 'pending-confirmation' | 'confirmed' | 'unavailable' };
+type FriendsProfileDetailsResult = { status: 'ready'; details: FriendsLocalProfileDetails; presencePolicy?: FriendsPresencePolicyProjection }
   | { status: 'locked' | 'invalid' | 'unavailable' };
 type FriendsPeerProfileDetails = Pick<FriendsLocalProfileDetails, 'nickname' | 'avatar' | 'bio' | 'customStatus'>;
 type FriendsPeerProfileResult = { status: 'ready'; details: FriendsPeerProfileDetails }

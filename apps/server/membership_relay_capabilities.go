@@ -63,5 +63,8 @@ func (handler *relayMailboxHTTPHandler) serveCapabilities(w http.ResponseWriter,
 	if mailbox.consentReceiptHTTPEnabled() {
 		reply.Features = append(reply.Features, "consent-receipt")
 	}
+	if mailbox.candidateConsentEnabled() {
+		w.Header().Set(relayCandidateConsentHeader, "1")
+	}
 	_ = writeRelayMailboxHTTP(w, http.StatusOK, reply)
 }

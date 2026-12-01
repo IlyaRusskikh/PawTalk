@@ -62,15 +62,18 @@ async function observeElapsedPacket(tx, permission, packet, time) {
 }
 
 function createNativeFriendsRouteProposal({ api, devices, acquireRoute, policy, clock }) {
-  const { identity, supportsPeer, mayDisclose, ttlMs } = policy;
+  const { identity, supportsPeer, mayDisclose, ttlMs, candidateConsent } = policy;
   if (typeof identity?.issueRelayRouteProposal !== 'function' || typeof supportsPeer !== 'function' ||
-      typeof mayDisclose !== 'function' || !positive(ttlMs) || ttlMs > contactCardLifetimeMs) {
+      typeof mayDisclose !== 'function' || !positive(ttlMs) || ttlMs > contactCardLifetimeMs ||
+      (candidateConsent !== undefined && (typeof candidateConsent?.supportsPeer !== 'function' ||
+        !positive(candidateConsent.ttlMs) || candidateConsent.ttlMs > ttlMs))) {
     throw new TypeError('Trusted Relay proposal policy required');
   }
   function authorized(transport, route) {
     return !sameProposalRoute(transport.permission.route, route) && supportsPeer(transport.permission) === true &&
       mayDisclose(transport.permission, route) === true;
   }
+  const supportsRendezvous = permission => candidateConsent?.supportsPeer(permission) === true;
   async function checkCandidate(tx, permission, route, at) {
     const { localProfileId: profileId, localDeviceId: deviceId } = permission;
     return !await friendsRelayDeniedFromTransaction(tx, profileId, route.relayId) &&
@@ -97,7 +100,8 @@ function createNativeFriendsRouteProposal({ api, devices, acquireRoute, policy, 
     return active(input, true, async ({ storage, transport, lease, live }) => {
       const { permission, recipientAuthorization } = transport;
       const { localProfileId: profileId, localDeviceId: deviceId, peerProfileId: peerId, peerDeviceId } = permission;
-      const permitted = () => live() && authorized(transport, route);
+      const withRendezvous = supportsRendezvous(permission);
+      const permitted = () => live() && authorized(transport, route) && (!withRendezvous || supportsRendezvous(permission));
       async function snapshot(tx) {
         const now = clock();
         if (!positive(now) || !permitted() || await lease.verifyPair(tx) !== true) return null;
@@ -113,7 +117,8 @@ function createNativeFriendsRouteProposal({ api, devices, acquireRoute, policy, 
       const { episode, previous, now } = initial;
       const inEpisode = previous?.proof.episodeId === episode.episodeId;
       if (inEpisode && !previous.accepted && now < previous.expiresAtMs) {
-        return sameProposalRoute(previous.proof.route, route) && previous.proof.carrier === recipientAuthorization
+        return sameProposalRoute(previous.proof.route, route) && previous.proof.carrier === recipientAuthorization &&
+          (!previous.proof.rendezvous || supportsRendezvous(permission))
           ? { status: 'queued' } : unavailable;
       }
       const proposalDeadline = Math.min(now + contactCardLifetimeMs, initial.admission.expiresAtMs);
@@ -121,7 +126,8 @@ function createNativeFriendsRouteProposal({ api, devices, acquireRoute, policy, 
       if (!positive(expiresAtMs) || expiresAtMs <= now) return unavailable;
       const claim = { address: { envelopeId: randomBytes(32).toString('hex'), senderProfileId: profileId, senderDeviceId: deviceId,
         recipientProfileId: peerId, recipientDeviceId: peerDeviceId }, episodeId: episode.episodeId, carrier: recipientAuthorization,
-        route, revision: inEpisode ? previous.proof.revision + 1 : 1, issuedAtMs: now, expiresAtMs: proposalDeadline };
+        route, revision: inEpisode ? previous.proof.revision + 1 : 1, issuedAtMs: now, expiresAtMs: proposalDeadline,
+        ...(withRendezvous && { rendezvous: { id: randomBytes(32).toString('hex'), expiresAtMs: Math.min(expiresAtMs, now + candidateConsent.ttlMs) } }) };
       const proof = readSignedRelayRouteProposal(await identity.issueRelayRouteProposal({ expectedProfileId: profileId,
         claim, requireCurrent: permitted }));
       if (!proof || !permitted()) return unavailable;
@@ -172,7 +178,8 @@ function createNativeFriendsRouteProposal({ api, devices, acquireRoute, policy, 
         await observeElapsedPacket(tx, permission, packet, at);
         return null;
       }
-      if (!authorized(transport, packet.proof.route)) return null;
+      if (!authorized(transport, packet.proof.route) || (packet.proof.rendezvous &&
+          (!supportsRendezvous(permission) || at >= packet.proof.rendezvous.expiresAtMs))) return null;
       const admission = await checkCandidate(tx, permission, packet.proof.route, at);
       if (!admission || admission.expiresAtMs < packet.proof.expiresAtMs) return null;
       const episode = await currentFriendsRouteProposalEpisode(tx, storage, localProfileId, peerProfileId, at);

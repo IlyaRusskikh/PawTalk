@@ -55,7 +55,8 @@ func validRelayStoredConsentOfferID(id string) bool {
 	return validHexID(id, 64) || strings.HasPrefix(id, relayDirectSiblingOfferPrefix) &&
 		validHexID(strings.TrimPrefix(id, relayDirectSiblingOfferPrefix), 64) ||
 		strings.HasPrefix(id, relayDirectRefreshOfferPrefix) && validHexID(strings.TrimPrefix(id, relayDirectRefreshOfferPrefix), 64) ||
-		strings.HasPrefix(id, relayDirectAlternateOfferPrefix) && validHexID(strings.TrimPrefix(id, relayDirectAlternateOfferPrefix), 64)
+		strings.HasPrefix(id, relayDirectAlternateOfferPrefix) && validHexID(strings.TrimPrefix(id, relayDirectAlternateOfferPrefix), 64) ||
+		strings.HasPrefix(id, relayCandidateConsentOfferPrefix) && validHexID(strings.TrimPrefix(id, relayCandidateConsentOfferPrefix), 64)
 }
 
 func loadRelayDirectConsentOffer(ctx context.Context, tx *sql.Tx, scope relaypolicy.FriendCodeScope,
@@ -146,7 +147,7 @@ func storeRelayDirectConsentOffer(ctx context.Context, tx *sql.Tx, key relaypoli
 	}
 	if replacing {
 		old, oldRoute := previous.Terms, previous.Terms.route
-		if strings.HasPrefix(key.RequestID, relayDirectSiblingOfferPrefix) ||
+		if strings.HasPrefix(key.RequestID, relayDirectSiblingOfferPrefix) || strings.HasPrefix(key.RequestID, relayCandidateConsentOfferPrefix) ||
 			old.challengeExpires > nowMS || old.challenge == terms.challenge || previous.Digest == digest ||
 			old.fence != terms.fence || oldRoute.First != route.First || oldRoute.Second != route.Second ||
 			oldRoute.ExpectedRevisions != route.ExpectedRevisions {
@@ -225,11 +226,13 @@ func insertRelayDirectConsentOffer(ctx context.Context, tx *sql.Tx, offer relayD
 			 second_profile,second_device,second_grant,second_roster,first_revision,second_revision,expires_at_ms,
 			 policy_expires_at_ms,challenge,challenge_expires_at_ms,fence)
 			SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,? WHERE (SELECT count(*) FROM main.relay_direct_consent_offers
-			WHERE relay_id=? AND generation_id=?) < ?`, scope.RelayID, scope.GenerationID, key.RequesterID, key.RequestID,
+			WHERE relay_id=? AND generation_id=? AND (request_id GLOB 'candidate:*')=?) < ?`,
+		scope.RelayID, scope.GenerationID, key.RequesterID, key.RequestID,
 		digest, route.First.Device.ProfileID, route.First.Device.DeviceID, route.First.GrantID, route.First.RosterHead,
 		route.Second.Device.ProfileID, route.Second.Device.DeviceID, route.Second.GrantID, route.Second.RosterHead,
 		route.ExpectedRevisions[0], route.ExpectedRevisions[1], route.ExpiresAtMS, route.PolicyExpiresAtMS,
-		terms.challenge, terms.challengeExpires, terms.fence, scope.RelayID, scope.GenerationID, maxOffers)
+		terms.challenge, terms.challengeExpires, terms.fence, scope.RelayID, scope.GenerationID,
+		strings.HasPrefix(key.RequestID, relayCandidateConsentOfferPrefix), maxOffers)
 }
 
 // Unsettled offers reserve the missing rows for both directions and for the

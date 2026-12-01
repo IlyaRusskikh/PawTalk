@@ -40,6 +40,7 @@ func TestStandaloneRelayCapabilitiesBeforeCredentials(t *testing.T) {
 	full.directConsent = &relayDirectConsentHTTPPolicy{
 		limits:    relayDirectConsentLimits{maxPairs: 4, challengeTTL: 5 * time.Second, maxLease: time.Minute, policy: strings.Repeat("d", 64)},
 		maxOffers: 2, sibling: &relaySiblingConsentHTTPPolicy{maxCollections: 2, collectionTTL: 10 * time.Second},
+		candidate:      &relayCandidateConsentPolicy{maxPending: 2, maxPendingPerProfile: 1, maxOffers: 1, ttl: time.Minute},
 		signalIdentity: true, consentPreKey: true, consentReceipt: true,
 	}
 	full.signalPreKeys = &relaySignalPreKeyPolicy{maxTotal: 4, maxPerDevice: 2}
@@ -78,12 +79,13 @@ func TestStandaloneRelayCapabilitiesBeforeCredentials(t *testing.T) {
 		return response
 	}
 	for _, target := range []struct {
-		name     string
-		endpoint *httptest.Server
-		features []string
+		name      string
+		endpoint  *httptest.Server
+		features  []string
+		candidate string
 	}{
-		{"qualified", server, []string{"mailbox", "direct-consent-issue", "consent-signal-identity", "consent-prekey", "consent-receipt"}},
-		{"mailbox only", limited, []string{"mailbox"}},
+		{"qualified", server, []string{"mailbox", "direct-consent-issue", "consent-signal-identity", "consent-prekey", "consent-receipt"}, "1"},
+		{"mailbox only", limited, []string{"mailbox"}, ""},
 	} {
 		t.Run(target.name, func(t *testing.T) {
 			response := client(t, target.endpoint, http.MethodGet, relayCapabilityPath, nil, "", http.StatusOK)
@@ -92,7 +94,8 @@ func TestStandaloneRelayCapabilitiesBeforeCredentials(t *testing.T) {
 			decoder.DisallowUnknownFields()
 			if err := decoder.Decode(&reply); err != nil || reply.Version != 1 || reply.RelayID != fixture.scope.RelayID ||
 				reply.GenerationID != fixture.scope.GenerationID || !slices.Equal(reply.Features, target.features) ||
-				response.Header.Get("Cache-Control") != "no-store" || response.Header.Get("Set-Cookie") != "" {
+				response.Header.Get("Cache-Control") != "no-store" || response.Header.Get("Set-Cookie") != "" ||
+				response.Header.Get(relayCandidateConsentHeader) != target.candidate {
 				t.Fatalf("unexpected protocol offer: %+v %v", reply, err)
 			}
 		})
@@ -123,7 +126,7 @@ func TestStandaloneRelayCapabilitiesBeforeCredentials(t *testing.T) {
 		} {
 			fingerprint := sha256.Sum256(target.leaf)
 			input, err := json.Marshal(map[string]any{
-				"base": target.base, "compatible": target.match,
+				"base": target.base, "compatible": target.match, "candidateConsent": target.match,
 				"route": map[string]string{
 					"origin": "https://relay.pawtalk.net", "tlsFingerprint": hex.EncodeToString(fingerprint[:]),
 					"relayId": fixture.scope.RelayID, "generationId": fixture.scope.GenerationID,

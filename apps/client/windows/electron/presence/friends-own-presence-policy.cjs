@@ -1,0 +1,339 @@
+'use strict';
+
+const { readOwnDeviceSyncAuthority } = require('../friends-own-device-sync-authority.cjs');
+const { readOwnPresenceAuthorization, ownPresenceAuthorizationDigest, readOwnPresencePolicy,
+  decodeOwnPresencePolicyEnvelope, readOwnPresenceRequest, decodeOwnPresenceRequestEnvelope,
+  decodeOwnPresenceConfirmation } = require('./dm-own-presence-policy-envelope.cjs');
+
+const namespace = 'own-presence-policy';
+const requests = 'own-presence-requests';
+const maxRecordBytes = 1024;
+const maxRequesters = 9; // Signed roster permits ten devices, including the author.
+const policyServices = new WeakSet();
+const unavailable = Object.freeze({ status: 'unavailable' });
+const stale = Object.freeze({ status: 'stale' });
+const quarantined = Object.freeze({ status: 'quarantined' });
+const isId = value => typeof value === 'string' && value.length === 64 && !/[^a-f0-9]/.test(value);
+const positive = value => Number.isSafeInteger(value) && value > 0;
+const invalid = () => Object.assign(new Error('Invalid protected Friends presence policy state'), { code: 'DM_OWN_PRESENCE_POLICY_STATE_INVALID' });
+
+class ScopeLost extends Error {
+  constructor() {
+    super('Private Friends presence policy scope is no longer current');
+    this.code = 'DM_OWN_PRESENCE_POLICY_SCOPE_LOST';
+  }
+}
+
+function readRecord(input) {
+  if (input?.version !== 1 || !positive(input.authorizationRevision) || !isId(input.authorizationDigest) ||
+      !positive(input.observedAtMs) || typeof input.quarantined !== 'boolean') throw invalid();
+  return { version: 1, authorizationRevision: input.authorizationRevision, authorizationDigest: input.authorizationDigest,
+    observedAtMs: input.observedAtMs, quarantined: input.quarantined, policy: readOwnPresencePolicy(input.policy) };
+}
+
+function samePolicy(left, right) {
+  return left.revision === right.revision && left.mode === right.mode && left.shareLastActivity === right.shareLastActivity;
+}
+
+function readRequestRecord(row) {
+  if (row?.version !== 1 || !isId(row.authorizationDigest) || !positive(row.expiresAtMs) ||
+      typeof row.confirmed !== 'boolean') throw invalid();
+  return { version: 1, authorizationDigest: row.authorizationDigest, expiresAtMs: row.expiresAtMs,
+    confirmed: row.confirmed, request: readOwnPresenceRequest(row.request) };
+}
+
+function readRequestRows(value) {
+  if (!Array.isArray(value) || value.length > maxRequesters) throw invalid();
+  let last = '';
+  return value.map(entry => {
+    if (!Array.isArray(entry) || entry.length !== 2 || !isId(entry[0]) || entry[0] <= last) throw invalid();
+    last = entry[0];
+    return [last, readRequestRecord(entry[1])];
+  });
+}
+
+// The owner supplies a specific independently verified private assignment and
+// its current roster fence. A change of route never resets the local revision
+// floor. No read here authorizes publication to contacts.
+function createFriendsOwnPresencePolicy({ storage, profileId, deviceId, authorization: input,
+  requireAuthorizationCurrent, clock = Date.now }) {
+  const authorization = readOwnPresenceAuthorization(input);
+  if (!authorization || authorization.profileId !== profileId || !isId(deviceId) ||
+      typeof storage?.transaction !== 'function' || typeof clock !== 'function' || typeof requireAuthorizationCurrent !== 'function') {
+    throw invalid();
+  }
+  const authorizationDigest = ownPresenceAuthorizationDigest(authorization);
+  const key = `${profileId}.${deviceId}`;
+  let last = 0;
+
+  function assertCurrent(requireCurrent, deadline = authorization.validUntilMs) {
+    if (typeof requireCurrent !== 'function') throw invalid();
+    if (requireCurrent() !== true || requireAuthorizationCurrent(authorization) !== true) throw new ScopeLost();
+    const now = clock();
+    if (!positive(now) || !positive(deadline) || now < last) throw new ScopeLost();
+    last = now;
+    if (now >= Math.min(deadline, authorization.validUntilMs)) throw new ScopeLost();
+    return now;
+  }
+
+  async function loadRecord(tx, space, recordKey, validate, limit = maxRecordBytes) {
+    const raw = await tx.getState(space, recordKey);
+    if (raw === null) return null;
+    try {
+      if (!Buffer.isBuffer(raw) || !raw.length || raw.length > limit) throw invalid();
+      let stored;
+      try { stored = validate(JSON.parse(raw.toString('utf8'))); } catch { throw invalid(); }
+      const expected = Buffer.from(JSON.stringify(stored));
+      try {
+        if (!raw.equals(expected)) throw invalid();
+        return stored;
+      } finally { expected.fill(0); }
+    } finally { if (Buffer.isBuffer(raw)) raw.fill(0); }
+  }
+
+  function load(tx) { return loadRecord(tx, namespace, key, readRecord); }
+
+  async function storeRecord(tx, space, recordKey, record) {
+    const encoded = Buffer.from(JSON.stringify(record));
+    try { await tx.putState(space, recordKey, encoded); } finally { encoded.fill(0); }
+  }
+
+  async function save(tx, previous, policy, now, conflict = false) {
+    const next = conflict ? { ...previous, observedAtMs: now, quarantined: true } : {
+      version: 1, authorizationRevision: authorization.authorizationRevision, authorizationDigest,
+      observedAtMs: now, quarantined: false, policy,
+    };
+    return storeRecord(tx, namespace, key, next);
+  }
+
+  function compareAuthority(previous) {
+    if (!previous) return 1;
+    if (previous.authorizationRevision === authorization.authorizationRevision) {
+      return previous.authorizationDigest === authorizationDigest ? 0 : null;
+    }
+    return Math.sign(authorization.authorizationRevision - previous.authorizationRevision);
+  }
+
+  async function transaction(requireCurrent, work, deadline = () => authorization.validUntilMs) {
+    try {
+      return await storage.transaction(async tx => {
+        assertCurrent(requireCurrent);
+        const previous = await load(tx);
+        const now = assertCurrent(requireCurrent);
+        if (previous && now < previous.observedAtMs) return unavailable;
+        const authorityOrder = compareAuthority(previous);
+        if (authorityOrder === null || authorityOrder < 0) return unavailable;
+        if (previous?.quarantined) return quarantined;
+        return work(tx, previous, now, authorityOrder);
+      }, () => assertCurrent(requireCurrent, deadline()));
+    } catch (error) {
+      if (error instanceof ScopeLost) return unavailable;
+      throw error;
+    }
+  }
+
+  function confirm({ expectedRevision, mode, shareLastActivity, requireCurrent }) {
+    if (deviceId !== authorization.writerDeviceId || !Number.isSafeInteger(expectedRevision) || expectedRevision < 0 ||
+        !positive(expectedRevision + 1) || expectedRevision < authorization.minimumRevision ||
+        typeof requireCurrent !== 'function') return Promise.resolve(unavailable);
+    const policy = readOwnPresencePolicy({ revision: expectedRevision + 1, mode, shareLastActivity });
+    const selected = Object.freeze({ profileId, deviceId, expectedRevision, mode, shareLastActivity });
+    return transaction(() => requireCurrent(selected), async (tx, previous, now, authorityOrder) => {
+      if (previous?.policy.revision === policy.revision && authorityOrder === 0 && samePolicy(previous.policy, policy)) {
+        return { status: 'confirmed', policy: previous.policy };
+      }
+      if ((previous?.policy.revision ?? 0) !== expectedRevision) return unavailable;
+      await save(tx, previous, policy, now);
+      return { status: 'confirmed', policy };
+    });
+  }
+
+  function readConfirmed({ requireCurrent }) {
+    return transaction(requireCurrent, (_tx, previous, _now, authorityOrder) =>
+      authorityOrder === 0 && previous.policy.revision >= authorization.minimumRevision
+        ? { status: 'confirmed', policy: previous.policy } : unavailable);
+  }
+
+  function liveRequest(row, now) {
+    return row && row.authorizationDigest === authorizationDigest && now < row.expiresAtMs;
+  }
+
+  async function loadRequests(tx) {
+    return new Map(await loadRecord(tx, requests, key, readRequestRows, maxRequesters * maxRecordBytes) ?? []);
+  }
+
+  async function storeRequests(tx, rows, now) {
+    const retained = [...rows].filter(([, row]) => liveRequest(row, now)).sort(([first], [second]) => first < second ? -1 : 1);
+    if (retained.length > maxRequesters) throw invalid();
+    await storeRecord(tx, requests, key, retained);
+  }
+
+  async function savePending(tx, requesterId, request, expiresAtMs, now) {
+    const rows = await loadRequests(tx);
+    const previous = rows.get(requesterId);
+    if (liveRequest(previous, now)) {
+      if (previous.request.requestId === request.requestId) {
+        return previous.expiresAtMs === expiresAtMs && JSON.stringify(previous.request) === JSON.stringify(request)
+          ? { status: previous.confirmed ? 'confirmed' : 'duplicate' } : unavailable;
+      }
+      if (!previous.confirmed && previous.request.expectedRevision >= request.expectedRevision) return unavailable;
+    }
+    rows.set(requesterId, { version: 1, authorizationDigest, expiresAtMs, confirmed: false, request });
+    await storeRequests(tx, rows, now);
+    return { status: 'pending' };
+  }
+
+  function queueRequest({ input, expiresAtMs, requireCurrent }) {
+    if (deviceId === authorization.writerDeviceId || !positive(expiresAtMs) || expiresAtMs > authorization.validUntilMs ||
+        typeof requireCurrent !== 'function') return Promise.resolve(unavailable);
+    const request = readOwnPresenceRequest(input);
+    const selected = Object.freeze({ profileId, deviceId, request, expiresAtMs });
+    return transaction(() => requireCurrent(selected), (tx, previous, now) => now < expiresAtMs &&
+      request.expectedRevision >= authorization.minimumRevision &&
+      request.expectedRevision === (previous?.policy.revision ?? 0)
+      ? savePending(tx, deviceId, request, expiresAtMs, now) : unavailable, () => expiresAtMs);
+  }
+
+  function readPending({ requesterId = deviceId, requireCurrent }) {
+    if (!isId(requesterId) || requesterId === authorization.writerDeviceId ||
+        (deviceId !== requesterId && deviceId !== authorization.writerDeviceId)) return Promise.resolve(unavailable);
+    return transaction(requireCurrent, async (tx, _previous, now) => {
+      const row = (await loadRequests(tx)).get(requesterId);
+      return liveRequest(row, now) ? { status: row.confirmed ? 'confirmed' : 'pending',
+        request: row.request, expiresAtMs: row.expiresAtMs } : unavailable;
+    });
+  }
+
+  function confirmPending({ requesterId, requestId, requireCurrent }) {
+    if (deviceId !== authorization.writerDeviceId || !isId(requesterId) || requesterId === deviceId ||
+        typeof requireCurrent !== 'function') return Promise.resolve(unavailable);
+    let confirmBy = authorization.validUntilMs;
+    const selected = Object.freeze({ profileId, deviceId, requesterId, requestId });
+    return transaction(() => requireCurrent(selected), async (tx, previous, now, order) => {
+      const rows = await loadRequests(tx);
+      const row = rows.get(requesterId);
+      if (!liveRequest(row, now) || row.request.requestId !== requestId) return unavailable;
+      confirmBy = row.expiresAtMs;
+      const { expectedRevision, mode, shareLastActivity } = row.request;
+      const policy = readOwnPresencePolicy({ revision: expectedRevision + 1, mode, shareLastActivity });
+      if (row.confirmed) return order === 0 && samePolicy(previous.policy, policy) ? { status: 'confirmed', policy } : unavailable;
+      if ((previous?.policy.revision ?? 0) !== expectedRevision || expectedRevision < authorization.minimumRevision) return stale;
+      rows.set(requesterId, { ...row, confirmed: true });
+      await storeRequests(tx, rows, now);
+      await save(tx, previous, policy, now);
+      return { status: 'confirmed', policy };
+    }, () => confirmBy);
+  }
+
+  function assertRequestTransportCurrent(capability, role, requireCurrent, deadline) {
+    const transport = readOwnDeviceSyncAuthority(capability);
+    if (!transport || capability.role !== role || capability.deviceId !== deviceId || capability.context.profileId !== profileId ||
+        capability.context.rosterHead !== authorization.rosterHead || capability.context.recipientDeviceId !== authorization.writerDeviceId ||
+        transport.current() !== true) throw new ScopeLost();
+    return assertCurrent(requireCurrent, deadline);
+  }
+
+  async function readRequestForSend(tx, { capability, requireCurrent, expiresAtMs, operationId }) {
+    assertRequestTransportCurrent(capability, 'sender', requireCurrent, expiresAtMs);
+    const row = (await loadRequests(tx)).get(deviceId);
+    const now = assertRequestTransportCurrent(capability, 'sender', requireCurrent, expiresAtMs);
+    return liveRequest(row, now) && !row.confirmed && row.request.requestId === operationId && row.expiresAtMs === expiresAtMs
+      ? row.request : null;
+  }
+
+  async function stageReceivedRequest(tx, { capability, reference, plaintext, requireCurrent }) {
+    const deadline = reference?.expiresAtMs;
+    assertRequestTransportCurrent(capability, 'recipient', requireCurrent, deadline);
+    const request = decodeOwnPresenceRequestEnvelope(capability.context, authorization, reference, plaintext);
+    const previous = await load(tx);
+    const now = assertRequestTransportCurrent(capability, 'recipient', requireCurrent, deadline);
+    const order = compareAuthority(previous);
+    if (order === null || order < 0 || previous?.quarantined || previous && now < previous.observedAtMs) throw new ScopeLost();
+    const confirmedRevision = previous?.policy.revision ?? 0;
+    if (request.expectedRevision < confirmedRevision) return stale;
+    if (request.expectedRevision !== confirmedRevision) return unavailable;
+    return savePending(tx, capability.context.senderDeviceId, request, deadline, now);
+  }
+
+  async function readConfirmationForSend(tx, { capability, requireCurrent, expiresAtMs, operationId }) {
+    assertTransportCurrent(capability, 'sender', requireCurrent, expiresAtMs);
+    const row = (await loadRequests(tx)).get(capability.context.recipientDeviceId);
+    const now = assertTransportCurrent(capability, 'sender', requireCurrent, expiresAtMs);
+    return liveRequest(row, now) && row.confirmed && row.request.requestId === operationId && expiresAtMs <= row.expiresAtMs
+      ? row.request : null;
+  }
+
+  async function stageReceivedConfirmation(tx, { capability, reference, plaintext, requireCurrent }) {
+    const deadline = reference?.expiresAtMs;
+    assertTransportCurrent(capability, 'recipient', requireCurrent, deadline);
+    const request = decodeOwnPresenceConfirmation(capability.context, authorization, reference, plaintext);
+    const rows = await loadRequests(tx);
+    const row = rows.get(deviceId);
+    const previous = await load(tx);
+    const now = assertTransportCurrent(capability, 'recipient', requireCurrent, deadline);
+    if (!liveRequest(row, now) || deadline > row.expiresAtMs ||
+        JSON.stringify(row.request) !== JSON.stringify(request)) return stale;
+    const order = compareAuthority(previous);
+    if (order === null || order < 0 || previous?.quarantined || previous && now < previous.observedAtMs) throw new ScopeLost();
+    const policy = readOwnPresencePolicy({ revision: request.expectedRevision + 1, mode: request.mode,
+      shareLastActivity: request.shareLastActivity });
+    if (previous?.policy.revision === policy.revision && order > 0) return stale;
+    if (previous?.policy.revision === policy.revision && !samePolicy(previous.policy, policy)) {
+      await save(tx, previous, policy, now, true);
+      return quarantined;
+    }
+    if (row.confirmed) return { status: 'duplicate' };
+    if (!previous || policy.revision > previous.policy.revision) await save(tx, previous, policy, now);
+    rows.set(deviceId, { ...row, confirmed: true });
+    await storeRequests(tx, rows, now);
+    return { status: 'confirmed' };
+  }
+
+  function assertTransportCurrent(capability, role, requireCurrent, deadline) {
+    const transport = readOwnDeviceSyncAuthority(capability);
+    if (!transport || capability.role !== role || capability.deviceId !== deviceId || capability.context.profileId !== profileId ||
+        capability.context.rosterHead !== authorization.rosterHead || capability.context.senderDeviceId !== authorization.writerDeviceId ||
+        transport.current() !== true) throw new ScopeLost();
+    return assertCurrent(requireCurrent, deadline);
+  }
+
+  async function readForSendFromTransaction(tx, { capability, requireCurrent, expiresAtMs }) {
+    assertTransportCurrent(capability, 'sender', requireCurrent, expiresAtMs);
+    const previous = await load(tx);
+    const now = assertTransportCurrent(capability, 'sender', requireCurrent, expiresAtMs);
+    return previous && !previous.quarantined && now >= previous.observedAtMs && compareAuthority(previous) === 0 &&
+      previous.policy.revision >= authorization.minimumRevision ? previous.policy : null;
+  }
+
+  // Use inside the authenticated own-device lane's existing Signal writer.
+  // That outer writer must hold the exact roster and permission lease and
+  // call this scope's guard again at commit with the same deadline.
+  async function stageReceivedFromTransaction(tx, { capability, reference, plaintext, requireCurrent }) {
+    const deadline = reference?.expiresAtMs;
+    assertTransportCurrent(capability, 'recipient', requireCurrent, deadline);
+    const policy = decodeOwnPresencePolicyEnvelope(capability.context, authorization, reference, plaintext);
+    const previous = await load(tx);
+    const now = assertTransportCurrent(capability, 'recipient', requireCurrent, deadline);
+    if (previous && now < previous.observedAtMs) throw new ScopeLost();
+    const authorityOrder = compareAuthority(previous);
+    if (authorityOrder === null || authorityOrder < 0) throw new ScopeLost();
+    if (previous?.quarantined) return quarantined;
+    if (previous && policy.revision <= previous.policy.revision) {
+      if (policy.revision < previous.policy.revision || authorityOrder > 0) return stale;
+      if (samePolicy(previous.policy, policy)) return { status: 'duplicate' };
+      await save(tx, previous, policy, now, true);
+      return quarantined;
+    }
+    await save(tx, previous, policy, now);
+    return { status: 'applied' };
+  }
+
+  const service = Object.freeze({ authorization, assertTransportCurrent, confirm, readConfirmed, readForSendFromTransaction,
+    stageReceivedFromTransaction, queueRequest, readPending, confirmPending, readRequestForSend, stageReceivedRequest,
+    assertRequestTransportCurrent, readConfirmationForSend, stageReceivedConfirmation });
+  policyServices.add(service);
+  return service;
+}
+
+const isFriendsOwnPresencePolicy = service => policyServices.has(service);
+module.exports = { createFriendsOwnPresencePolicy, isFriendsOwnPresencePolicy };

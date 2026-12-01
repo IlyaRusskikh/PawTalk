@@ -33,6 +33,7 @@ const { FriendsPairStore } = require('../electron/friends-pair-store.cjs');
 const { FriendsRelayAdmissions } = require('../electron/friends-relay-admissions.cjs');
 const { FriendsRelaySelections } = require('../electron/friends-relay-selections.cjs');
 const { friendsRelayCapabilityFeatures } = require('../electron/friends-relay-capabilities.cjs');
+const { readCurrentFriendsRelayProposalFromTransaction } = require('../electron/friends-relay-route-proposals.cjs');
 const { setFriendsRelayAutoAddFromTransaction } = require('../electron/friends-relay-policy.cjs');
 const { saveReceivedFriendsFile, previewReceivedFriendsFile, thumbnailReceivedFriendsFile } = require('../electron/friends-received-file-store.cjs');
 const { ensureFriendsSignalIdentity } = require('../electron/friends-signal-local-setup.cjs');
@@ -530,6 +531,8 @@ async function acceptNativeRequest({ api, sender, recipient, route, requestId, s
       ? async () => ({ ...profileDetails, presence: 'invisible', shareLastActivity: false }) : undefined;
     const messaging = createNativeFriendsDirectMessaging({ api, devices: party.devices, consent, interactive, profileExchange,
       ...(qualifyRouteProposal && { routeDisclosure: { identity: party.identity, ttlMs: 15_000,
+        candidateConsent: { ttlMs: 12_000, supportsPeer: permission => permission.peerProfileId ===
+          (party === sender ? recipient : sender).local.profileId },
         supportsPeer: permission => permission.peerProfileId === (party === sender ? recipient : sender).local.profileId &&
           permission.peerDeviceId === (party === sender ? recipient : sender).local.deviceId &&
           permission.route.relayId === route.relayId,
@@ -776,6 +779,13 @@ async function acceptNativeRequest({ api, sender, recipient, route, requestId, s
             assert.deepEqual(verified.route, candidate);
             assert.equal(verified.revision, 1);
             assert.equal(verified.expiresAtMs, grant.expiresAtMs);
+            const readPrivateOffer = () => recipient.storage.transaction(tx => readCurrentFriendsRelayProposalFromTransaction(tx, {
+              ...io(recipient, sender), deviceId: recipient.local.deviceId, clock,
+            }));
+            const privateOffer = await readPrivateOffer();
+            assert.match(privateOffer.rendezvous.id, /^[0-9a-f]{64}$/);
+            assert.notEqual(privateOffer.rendezvous.id, privateOffer.address.envelopeId);
+            assert.equal(privateOffer.rendezvous.expiresAtMs - privateOffer.issuedAtMs, 12_000);
             const selectedRoute = async () => new FriendsRelaySelections({ storage: recipient.storage,
               localProfileId: recipient.local.profileId }).read({ localDeviceId: recipient.local.deviceId, peerProfileId: sender.local.profileId });
             assert.deepEqual((await selectedRoute()).route, route);
@@ -794,6 +804,7 @@ async function acceptNativeRequest({ api, sender, recipient, route, requestId, s
             await recipientHistory.close();
             recipient.storage = recipient.open('open');
             assert.deepEqual(await incoming.read(io(recipient, sender)), verified);
+            assert.deepEqual((await readPrivateOffer()).rendezvous, privateOffer.rendezvous);
             assert.deepEqual((await selectedRoute()).route, route);
             recipientHistory = createHistory(recipient, createActions(recipient));
             const opened = await recipientHistory.conversation(scope);

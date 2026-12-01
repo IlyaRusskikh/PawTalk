@@ -21,6 +21,7 @@ async function probeFriendsRelayCapabilities({ route, signal, requireCurrent, wi
   const requireLive = () => { if (!current()) throw mailboxError('CLOSED'); };
   let socket;
   let agent;
+  let candidateConsent = false;
   try {
     const checked = readProposedRelayRoute(route);
     if (!checked || !current()) return null;
@@ -39,6 +40,8 @@ async function probeFriendsRelayCapabilities({ route, signal, requireCurrent, wi
           reject(mailboxError('PROTOCOL'));
           return;
         }
+        const consent = response.headersDistinct['pawtalk-route-candidate-consent'];
+        candidateConsent = consent?.length === 1 && consent[0] === '1';
         readMailboxResponse(response, socket, maxCapabilitiesBytes, resolve, reject);
       });
       request.once('socket', actual => { if (actual !== socket) request.destroy(mailboxError('CLOSED')); });
@@ -51,7 +54,8 @@ async function probeFriendsRelayCapabilities({ route, signal, requireCurrent, wi
         reply.relayId !== relayId || reply.generationId !== generationId ||
         !Array.isArray(reply.features) || reply.features.length !== friendsRelayCapabilityFeatures.length ||
         !friendsRelayCapabilityFeatures.every((feature, index) => reply.features[index] === feature)) return null;
-    return Object.freeze({ route: checked, version: 1, features: friendsRelayCapabilityFeatures });
+    return Object.freeze({ route: checked, version: 1, features: friendsRelayCapabilityFeatures,
+      ...(candidateConsent && { candidateConsent: true }) });
   } catch {
     return null;
   } finally {

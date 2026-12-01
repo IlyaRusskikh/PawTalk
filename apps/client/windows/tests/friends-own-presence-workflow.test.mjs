@@ -1,0 +1,246 @@
+import assert from 'node:assert/strict';
+import { createHash, generateKeyPairSync, sign } from 'node:crypto';
+import test from 'node:test';
+import { decodeOwnPresencePolicyEnvelope, encodeOwnPresencePolicyEnvelope, encodeOwnPresenceRequestEnvelope } from '../electron/presence/dm-own-presence-policy-envelope.cjs';
+import { createFriendsOwnPresencePolicy } from '../electron/presence/friends-own-presence-policy.cjs';
+import { createFriendsOwnDeviceSyncAuthority, readOwnDeviceSyncAuthority } from '../electron/friends-own-device-sync-authority.cjs';
+import { friendsProfileIdForRoot } from '../electron/friends-root-public.cjs';
+import { signFriendsSignalIdentityProof } from '../electron/friends-signal-identity.cjs';
+import { DMRosterReader } from '../electron/dm-roster-reader.cjs';
+import { DMRosterCheckpointStore } from '../electron/dm-roster-checkpoint-store.cjs';
+import { friendsRosterRecordFrame, friendsRosterWriterFrame } from '../../../../shared/friends-device-roster.mjs';
+
+const start = 1_800_000_000_000;
+const id = value => value.repeat(64);
+const active = () => true;
+const unavailable = { status: 'unavailable' };
+const invalid = { code: 'DM_OWN_PRESENCE_POLICY_INVALID' };
+const scopeLost = { code: 'DM_OWN_PRESENCE_POLICY_SCOPE_LOST' };
+
+function createFixtureStorage() {
+  let records = new Map();
+  let failNextCommit;
+  let tail = Promise.resolve();
+  return {
+    beforeNextCommit(work) { failNextCommit = work; },
+    transaction(work, guard) {
+      const task = tail.catch(() => {}).then(async () => {
+        const copy = new Map(records);
+        const result = await work({ getState(namespace, key) {
+          const value = copy.get(`${namespace}.${key}`);
+          return value ? Buffer.from(value) : null;
+        }, putState(namespace, key, bytes) { copy.set(`${namespace}.${key}`, Buffer.from(bytes)); } });
+        const invalidate = failNextCommit;
+        failNextCommit = null;
+        invalidate?.();
+        guard?.();
+        records = copy;
+        return result;
+      });
+      tail = task;
+      return task;
+    },
+  };
+}
+
+function keyPair() {
+  const { privateKey, publicKey } = generateKeyPairSync('ed25519');
+  const deviceKey = publicKey.export({ format: 'jwk' }).x;
+  const deviceId = createHash('sha256').update(Buffer.from(deviceKey, 'base64url')).digest('hex');
+  return { privateKey, deviceKey, deviceId };
+}
+
+async function fixture() {
+  let now = start;
+  let lease = true;
+  let authorizationCurrent = true;
+  const clock = () => now;
+  const root = keyPair();
+  const writer = keyPair();
+  const reader = keyPair();
+  const profileKey = root.deviceKey;
+  const profileId = friendsProfileIdForRoot(profileKey);
+  const approval = { writerDevice: writer.deviceId, writerKey: writer.deviceKey, afterRevision: 0, afterDigest: null,
+    formerAuthority: null, validUntilMs: start + 6000 };
+  const frame = friendsRosterWriterFrame(profileKey, approval);
+  const signed = sign(null, frame, root.privateKey);
+  approval.signature = signed.toString('base64url');
+  const authority = createHash('sha256').update(frame).update(signed).digest('hex');
+  const devices = [writer, reader].map(({ deviceId, deviceKey }) => ({ deviceId, deviceKey }))
+    .sort((left, right) => left.deviceId.localeCompare(right.deviceId));
+  const record = { revision: 1, predecessor: null, expiresAtMs: start + 5000, devices };
+  record.signature = sign(null, friendsRosterRecordFrame(profileKey, authority, record), writer.privateKey).toString('base64url');
+  const credentialRecords = new Map();
+  const rosters = new DMRosterReader(new DMRosterCheckpointStore({ load: slot => credentialRecords.get(slot) ?? null,
+    save: (slot, value) => credentialRecords.set(slot, value) }));
+  const observed = await rosters.observe({ localProfileId: profileId, pinnedRoot: profileKey,
+    proof: { version: 2, root: profileKey, approval, record }, nowMs: now });
+  const context = { profileId, senderDeviceId: writer.deviceId, recipientDeviceId: reader.deviceId,
+    rosterHead: observed.head.digest, route: { origin: 'https://relay.pawtalk.net', relayId: id('1'), generationId: id('2'),
+      tlsFingerprint: id('3') }, routeRevision: 1, expiresAtMs: start + 4000 };
+  const authorization = { profileId, writerDeviceId: writer.deviceId, rosterHead: context.rosterHead, authorizationId: id('4'),
+    authorizationRevision: 1, minimumRevision: 0, validUntilMs: start + 3000 };
+  const api = { PublicKey: { deserialize: bytes => ({ serialize: () => bytes }) } };
+  const signal = new AbortController().signal;
+  async function acquire(role, selectedContext = context) {
+    const localId = role === 'sender' ? selectedContext.senderDeviceId : selectedContext.recipientDeviceId;
+    const [local, peer] = localId === writer.deviceId ? [writer, reader] : [reader, writer];
+    const peerSignalProof = signFriendsSignalIdentityProof({ profileId, deviceId: peer.deviceId, rosterHead: selectedContext.rosterHead,
+      signalPublicKey: Buffer.concat([Buffer.of(5), Buffer.alloc(32, 56)]).toString('base64url'), devicePrivateKey: peer.privateKey });
+    const resolver = createFriendsOwnDeviceSyncAuthority({ identity: { get: () => ({ profileId, profileKey }) },
+      devices: { get: () => ({ profileId, deviceId: local.deviceId, deviceKey: local.deviceKey }) }, rosters, api, clock,
+      readPermission: () => ({ context: selectedContext, peerSignalProof, requireCurrent: () => lease,
+        withCurrent: work => lease ? work() : null }) });
+    return resolver.acquire({ profileId, role, signal, requireCurrent: active });
+  }
+  const writerCapability = await acquire('sender');
+  const readerCapability = await acquire('recipient');
+  assert.ok(writerCapability && readerCapability);
+  const writerStorage = createFixtureStorage();
+  const readerStorage = createFixtureStorage();
+  function open(role, auth = authorization, requireAuthorizationCurrent = () => authorizationCurrent) {
+    const storage = role === 'sender' ? writerStorage : readerStorage;
+    const deviceId = role === 'sender' ? writer.deviceId : reader.deviceId;
+    return createFriendsOwnPresencePolicy({ storage, profileId, deviceId, authorization: auth, requireAuthorizationCurrent, clock });
+  }
+  let envelopeCounter = 0;
+  function referenceFor(selectedContext = context) {
+    return { address: { senderProfileId: profileId, senderDeviceId: writer.deviceId, recipientProfileId: profileId,
+      recipientDeviceId: reader.deviceId, envelopeId: (++envelopeCounter).toString(16).padStart(64, '0') },
+    expiresAtMs: start + 2000, routeRevision: selectedContext.routeRevision };
+  }
+  async function receive(state, policy, { capability = readerCapability, reference = referenceFor(), requireCurrent = active } = {}) {
+    const plaintext = encodeOwnPresencePolicyEnvelope(capability.context, state.authorization, reference, policy);
+    try {
+      const transport = readOwnDeviceSyncAuthority(capability);
+      const work = () => readerStorage.transaction(tx => state.stageReceivedFromTransaction(tx,
+        { capability, reference, plaintext, requireCurrent }), () =>
+        state.assertTransportCurrent(capability, 'recipient', requireCurrent, reference.expiresAtMs));
+      return await (transport ? transport.withCurrent(work) : work());
+    } finally { plaintext.fill(0); }
+  }
+  return { authorization, context, open, referenceFor, receive, acquire, writerCapability, readerCapability, writerStorage, readerStorage,
+    setNow(value) { now = value; }, setLease(value) { lease = value; }, setAuthorization(value) { authorizationCurrent = value; } };
+}
+
+test('private policy codec binds exact authenticated own devices and route without contact presence fields', async () => {
+  const { authorization, context, referenceFor } = await fixture();
+  const reference = referenceFor();
+  const policy = { revision: 8, mode: 'invisible', shareLastActivity: false };
+  const packet = encodeOwnPresencePolicyEnvelope(context, authorization, reference, policy);
+  const values = JSON.parse(packet);
+  assert.equal(values.kind, 'own-presence-policy');
+  assert.deepEqual(Object.keys(values), ['version', 'kind', 'binding', 'envelopeId', 'expiresAtMs', 'revision', 'mode', 'shareLastActivity']);
+  assert.deepEqual(decodeOwnPresencePolicyEnvelope(context, authorization, reference, packet), policy);
+  const changes = [
+    [{ ...context, rosterHead: id('8') }, authorization, reference],
+    [{ ...context, route: { ...context.route, generationId: id('8') } }, authorization, reference],
+    [context, { ...authorization, authorizationId: id('8') }, reference],
+    [context, authorization, { ...reference, address: { ...reference.address, recipientProfileId: id('8') } }],
+    [context, authorization, { ...reference, expiresAtMs: reference.expiresAtMs + 1 }],
+    [context, authorization, referenceFor()],
+  ];
+  for (const [changedContext, changedAuth, changedReference] of changes) {
+    assert.throws(() => decodeOwnPresencePolicyEnvelope(changedContext, changedAuth, changedReference, packet), invalid);
+  }
+  for (const unexpected of [{ lastActivityAtMs: start }, { communityId: id('8') }, { mode: 'offline' }, { revision: 0 }]) {
+    assert.throws(() => encodeOwnPresencePolicyEnvelope(context, authorization, reference, { ...policy, ...unexpected }), invalid);
+  }
+  assert.throws(() => decodeOwnPresencePolicyEnvelope(context, authorization, reference, Buffer.concat([packet, Buffer.of(32)])), invalid);
+});
+
+test('only the assigned author explicitly confirms locally and its policy is durable before Relay', async () => {
+  const environment = await fixture();
+  const writer = environment.open('sender');
+  const reader = environment.open('recipient');
+  const chosen = { expectedRevision: 0, mode: 'invisible', shareLastActivity: false };
+  const selected = value => value.expectedRevision === 0 && value.mode === 'invisible' && value.shareLastActivity === false;
+  const confirm = (state, requireCurrent = selected, input = chosen) => state.confirm({ ...input, requireCurrent });
+  assert.deepEqual(await confirm(reader), unavailable);
+  assert.deepEqual(await confirm(writer, () => false), unavailable);
+  environment.setLease(false);
+  const confirmed = { status: 'confirmed', policy: { revision: 1, mode: 'invisible', shareLastActivity: false } };
+  assert.deepEqual(await confirm(writer), confirmed);
+  assert.deepEqual(await confirm(writer), confirmed, 'lost confirmation returns same exact policy');
+  assert.deepEqual(await confirm(writer, active, { ...chosen, mode: 'away' }), unavailable);
+  const reopen = environment.open('sender');
+  assert.deepEqual(await reopen.readConfirmed({ requireCurrent: active }), confirmed);
+  const changed = { expectedRevision: 1, mode: 'dnd', shareLastActivity: true };
+  environment.writerStorage.beforeNextCommit(() => environment.setAuthorization(false));
+  assert.deepEqual(await confirm(reopen, active, changed), unavailable);
+  environment.setAuthorization(true);
+  assert.deepEqual(await environment.open('sender').readConfirmed({ requireCurrent: active }), confirmed);
+  const upgraded = environment.open('sender', { ...environment.authorization, authorizationRevision: 2, minimumRevision: 3 });
+  assert.deepEqual(await confirm(upgraded, active, changed), unavailable, 'new authorization cannot invent a missing floor');
+});
+
+test('author request is directional, bounded to the current assignment and cannot commit after its deadline', async () => {
+  const environment = await fixture();
+  const { authorization, context } = environment;
+  const writer = environment.open('sender');
+  const reader = environment.open('recipient');
+  const reverse = { ...context, senderDeviceId: context.recipientDeviceId, recipientDeviceId: context.senderDeviceId, routeRevision: 2 };
+  const capability = await environment.acquire('recipient', reverse);
+  assert.ok(capability);
+  const reference = { routeRevision: reverse.routeRevision, expiresAtMs: start + 75,
+    address: { senderProfileId: context.profileId, recipientProfileId: context.profileId,
+      senderDeviceId: reverse.senderDeviceId, recipientDeviceId: reverse.recipientDeviceId, envelopeId: id('9') } };
+  const request = { requestId: '4'.repeat(32), expectedRevision: 0, mode: 'dnd', shareLastActivity: false };
+  const selection = { requesterId: reverse.senderDeviceId, requestId: request.requestId, requireCurrent: active };
+  assert.throws(() => encodeOwnPresenceRequestEnvelope(context, authorization, environment.referenceFor(), request), invalid);
+  assert.deepEqual(await reader.queueRequest({ input: request, expiresAtMs: reference.expiresAtMs, requireCurrent: active }), { status: 'pending' });
+  assert.deepEqual(await writer.confirmPending(selection), unavailable);
+  const plaintext = encodeOwnPresenceRequestEnvelope(reverse, authorization, reference, request);
+  try {
+    const accept = input => environment.writerStorage.transaction(tx => writer.stageReceivedRequest(tx,
+      { capability: input, reference, plaintext, requireCurrent: active }), () =>
+      writer.assertRequestTransportCurrent(input, 'recipient', active, reference.expiresAtMs));
+    await assert.rejects(accept({ ...capability }), scopeLost);
+    environment.writerStorage.beforeNextCommit(() => environment.setAuthorization(false));
+    await assert.rejects(accept(capability), scopeLost);
+    environment.setAuthorization(true);
+    assert.deepEqual(await writer.readPending(selection), unavailable);
+    assert.deepEqual(await accept(capability), { status: 'pending' });
+    assert.deepEqual(await accept(capability), { status: 'duplicate' });
+    environment.writerStorage.beforeNextCommit(() => environment.setNow(reference.expiresAtMs));
+    assert.deepEqual(await writer.confirmPending(selection), unavailable);
+    assert.deepEqual(await writer.readConfirmed({ requireCurrent: active }), unavailable);
+    assert.deepEqual(await writer.readPending(selection), unavailable);
+  } finally { plaintext.fill(0); }
+});
+
+test('recipient commits monotonically with the same own-device roster and handles loss, revocation and fork safely', async () => {
+  const environment = await fixture();
+  const reader = environment.open('recipient');
+  const policy = { revision: 2, mode: 'away', shareLastActivity: false };
+  const seen = { status: 'confirmed', policy };
+  const read = state => state.readConfirmed({ requireCurrent: active });
+  await assert.rejects(environment.receive(reader, policy, { capability: { ...environment.readerCapability } }), scopeLost);
+  environment.readerStorage.beforeNextCommit(() => environment.setLease(false));
+  await assert.rejects(environment.receive(reader, policy), scopeLost);
+  environment.setLease(true);
+  assert.deepEqual(await read(reader), unavailable);
+  environment.setNow(start + 1);
+  assert.deepEqual(await environment.receive(reader, policy), { status: 'applied' });
+  assert.deepEqual(await read(environment.open('recipient')), seen);
+  const secondRoute = { ...environment.context, route: { ...environment.context.route, relayId: id('a') }, routeRevision: 10 };
+  const alternate = await environment.acquire('recipient', secondRoute);
+  const path = { capability: alternate, reference: environment.referenceFor(secondRoute) };
+  assert.deepEqual(await environment.receive(reader, policy, path), { status: 'duplicate' });
+  assert.deepEqual(await environment.receive(reader, { ...policy, revision: 1 }), { status: 'stale' });
+  const newAuthorization = { ...environment.authorization, authorizationRevision: 2, authorizationId: id('b') };
+  const rebound = environment.open('recipient', newAuthorization);
+  assert.deepEqual(await read(rebound), unavailable);
+  assert.deepEqual(await environment.receive(rebound, policy), { status: 'stale' });
+  const revision = { revision: 5, mode: 'invisible', shareLastActivity: false };
+  assert.deepEqual(await environment.receive(rebound, revision), { status: 'applied' });
+  assert.deepEqual(await read(reader), unavailable, 'lower authorization revision cannot reveal the new policy');
+  await assert.rejects(environment.receive(reader, { ...revision, revision: 6 }), scopeLost);
+  environment.setNow(start);
+  assert.deepEqual(await read(environment.open('recipient', newAuthorization)), unavailable, 'durable clock floor is not reset on reopen');
+  environment.setNow(start + 2);
+  assert.deepEqual(await read(rebound), { status: 'confirmed', policy: revision });
+  assert.deepEqual(await environment.receive(rebound, { ...revision, mode: 'available' }), { status: 'quarantined' });
+  assert.deepEqual(await read(environment.open('recipient', newAuthorization)), { status: 'quarantined' });
+  assert.deepEqual(await environment.receive(rebound, { ...revision, revision: 6 }), { status: 'quarantined' });
+});

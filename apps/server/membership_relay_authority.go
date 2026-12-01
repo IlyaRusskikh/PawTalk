@@ -118,6 +118,11 @@ var relayOptionalAuthorityProjection = []struct {
 			first_revision,second_revision,expires_at_ms,policy_expires_at_ms,challenge,challenge_expires_at_ms,fence)
 		FROM main.relay_direct_consent_offers WHERE relay_id=? AND generation_id=?
 		ORDER BY requester_id,request_id`, true}},
+	{relayCandidateConsentTable, relayAuthorityRows{"direct-candidate-consents", `
+		SELECT json_array(rendezvous_digest,first_profile,first_device,first_grant,first_roster,
+			peer_profile,peer_device,expires_at_ms,terms_digest)
+		FROM main.relay_candidate_consents WHERE relay_id=? AND generation_id=?
+		ORDER BY rendezvous_digest`, true}},
 	{relayDirectConsentRefreshTable, relayAuthorityRows{"direct-consent-refreshes", `
 		SELECT json_array(anchor_digest,terms_digest,confirmations)
 		FROM main.relay_direct_consent_refreshes WHERE relay_id=? AND generation_id=?
@@ -258,6 +263,7 @@ func (authority relayAuthorityDatabase) authorityDigest(ctx context.Context, tx 
 	banRemaining := authority.maxRows
 	invitationRemaining := authority.maxRows
 	inactivityRemaining := authority.maxRows
+	candidateRemaining := authority.maxRows
 	for _, projection := range relayOptionalAuthorityProjection {
 		if !present[projection.table] {
 			continue
@@ -271,6 +277,8 @@ func (authority relayAuthorityDatabase) authorityDigest(ctx context.Context, tx 
 			budget = &invitationRemaining
 		case relayInactiveRevocationTable:
 			budget = &inactivityRemaining
+		case relayCandidateConsentTable:
+			budget = &candidateRemaining
 		case relayIntakeModeTable, relayInactivityCoverageTable, relayOperatorLifetimeTable:
 			budget = &lifecycleRemaining
 		}

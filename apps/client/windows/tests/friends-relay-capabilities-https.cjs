@@ -9,13 +9,14 @@ const { probeFriendsRelayCapabilities } = require('../electron/friends-relay-cap
 const features = ['mailbox', 'direct-consent-issue', 'consent-signal-identity', 'consent-prekey', 'consent-receipt'];
 
 async function main() {
-  const { base, route, compatible } = JSON.parse(readFileSync(0, 'utf8'));
+  const { base, route, compatible, candidateConsent = false } = JSON.parse(readFileSync(0, 'utf8'));
   const target = new URL(base);
   assert.equal(base, target.origin);
   assert.equal(target.protocol, 'https:');
   assert.equal(target.hostname, '127.0.0.1');
   assert.ok(target.port);
   assert.equal(typeof compatible, 'boolean');
+  assert.equal(typeof candidateConsent, 'boolean');
 
   let dials = 0;
   const result = await probeFriendsRelayCapabilities({ route, signal: AbortSignal.timeout(6000), requireCurrent: () => true,
@@ -34,7 +35,7 @@ async function main() {
     },
   });
   assert.equal(dials, 1);
-  assert.deepEqual(result, compatible ? { route, version: 1, features } : null);
+  assert.deepEqual(result, compatible ? { route, version: 1, features, ...(candidateConsent && { candidateConsent: true }) } : null);
   console.log('PASS Friends Relay precredential capability ' + (compatible ? 'compatible' : 'unavailable'));
 }
 

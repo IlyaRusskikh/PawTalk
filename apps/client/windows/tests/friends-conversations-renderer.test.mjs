@@ -476,7 +476,8 @@ async function run() {
   const presenceField = detailsForm().querySelector('select');
   const privacyFields = detailsForm().querySelectorAll('input[type=checkbox]');
   check(!nicknameField.value && bioField.maxLength === 512 && !statusField.value && presenceField.value === 'available'
-    && [...privacyFields].every(element => element.checked), 'Profile did not show the legacy defaults and limits');
+    && [...privacyFields].every(element => element.checked) && !button('Обновить статус подтверждения'),
+    'Legacy profile did not preserve the local defaults or exposed a sync-only control');
   function enterDetails(element, value) {
     Object.getOwnPropertyDescriptor(Object.getPrototypeOf(element), 'value').set.call(element, value);
     element.dispatchEvent(new Event(element.tagName === 'SELECT' ? 'change' : 'input', { bubbles:true }));
@@ -535,8 +536,51 @@ async function run() {
   await click('Сохранить сведения Paw');
   (await request(detailWrites, 1, [profileId, { ...defaultDetails, avatar }])).resolve({ status:'ready', details:{ ...defaultDetails, avatar } });
   await until(() => shown('Сведения Paw сохранены.'), 'Profile save did not confirm persisted avatar');
+  const savedInvisible = { ...defaultDetails, avatar, presence:'invisible', shareLastActivity:false };
+  enterDetails(detailsForm().querySelector('select'), 'invisible');
+  detailsForm().querySelector('input[type=checkbox]').click();
+  await click('Сохранить сведения Paw');
+  (await request(detailWrites, 2, [profileId, savedInvisible])).resolve({ status:'ready', details:savedInvisible,
+    presencePolicy:{ status:'pending-confirmation' } });
+  const awaitingPresence = 'Сохранённая настройка присутствия ожидает подтверждения назначенного устройства.';
+  const confirmedPresence = 'Назначенное устройство подтвердило сохранённую настройку присутствия.';
+  const refreshPresence = 'Обновить статус подтверждения';
+  await until(() => shown(awaitingPresence), 'An invisible request without its designated device was not shown as pending');
+  check(!shown(confirmedPresence) && !detailsForm().querySelector('input[type=checkbox]').checked &&
+    detailsForm().querySelector('select').value === 'invisible', 'Awaiting the designated device changed the saved local choice or activity opt-out');
+  enterDetails(detailsForm().querySelector('input[maxlength="64"]'), 'Unsaved name');
+  enterDetails(detailsForm().querySelector('select'), 'dnd');
+  const savedDetailsLanguage = window.desktop.getLanguage;
+  window.desktop.getLanguage = async () => 'en';
+  await initializeLanguage();
+  await click(refreshPresence);
+  (await request(detailReads, 4, [profileId])).resolve({ status:'ready', details:savedInvisible,
+    presencePolicy:{ status:'pending-confirmation' } });
+  const refreshEnglish = 'Refresh confirmation status';
+  await until(() => shown('The saved presence setting is awaiting confirmation from the designated device.') && button(refreshEnglish),
+    'The translated pending projection or refresh control did not appear');
+  check(detailsForm().querySelector('input[maxlength="64"]').value === 'Unsaved name' && detailsForm().querySelector('select').value === 'dnd' &&
+    !detailsForm().querySelector('input[type=checkbox]').checked && detailWrites.length === 3,
+    'Refreshing presence saved or replaced an unsaved draft or changed the activity opt-out');
+  window.desktop.getLanguage = savedDetailsLanguage;
+  await initializeLanguage();
+  await click(refreshEnglish);
+  (await request(detailReads, 5, [profileId])).resolve({ status:'ready', details:{ ...savedInvisible, presence:'away' },
+    presencePolicy:{ status:'confirmed' } });
+  await until(() => shown('Статус подтверждения настройки присутствия недоступен.'), 'A different saved setting was presented as confirmed');
+  check(!shown(confirmedPresence) && detailsForm().querySelector('select').value === 'dnd', 'A different confirmed setting replaced an unsaved mode');
+  await click(refreshPresence);
+  (await request(detailReads, 6, [profileId])).resolve({ status:'ready', details:savedInvisible,
+    presencePolicy:{ status:'confirmed' } });
+  await until(() => shown(confirmedPresence), 'Exact designated-device confirmation was missing');
+  check(detailsForm().querySelector('input[maxlength="64"]').value === 'Unsaved name' && detailsForm().querySelector('select').value === 'dnd',
+    'An exact confirmation applied the newly typed but unsaved fields');
+  await click(refreshPresence);
+  const latePresence = await request(detailReads, 7, [profileId]);
   for (const listener of listeners) listener();
+  latePresence.resolve({ status:'ready', details:savedInvisible, presencePolicy:{ status:'confirmed' } });
   await until(() => !detailsForm() && !document.querySelector('dialog.avatar-editor'), 'Privacy clear retained the avatar preview or editor');
+  check(!shown(confirmedPresence) && !shown(awaitingPresence), 'A late profile confirmation revealed its state after privacy clear');
   delete window.desktop.getFriendsProfileDetails;
   delete window.desktop.setFriendsProfileDetails;
   showPage('friends');

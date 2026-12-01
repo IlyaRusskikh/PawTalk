@@ -18,7 +18,7 @@ import { nativeInteractiveScope } from '../electron/friends-native-interactive-s
 import { friendsProfileIdForRoot } from '../electron/friends-root-public.cjs';
 import { decodeRelayRouteProposal, encodeRelayRouteProposal, prepareRelayRouteProposal, readSignedRelayRouteProposal }
   from '../electron/dm-relay-route-proposal.cjs';
-import { createFriendsRelayProposalReceiver, readCurrentFriendsRelayProposal, readRelayRouteProposalReceipt }
+import { createFriendsRelayProposalReceiver, readCurrentFriendsRelayProposal, readCurrentFriendsRelayProposalFromTransaction, readRelayRouteProposalReceipt }
   from '../electron/friends-relay-route-proposals.cjs';
 
 const id = value => value.toString(16).padStart(64, '0');
@@ -282,6 +282,26 @@ test('a purpose-bound signed proposal rejects unsafe routes, altered proof, and 
   assert.equal(prepareRelayRouteProposal(f.offer({ route: { ...candidate, origin: 'https://169.254.169.254' } })), null);
   assert.equal(prepareRelayRouteProposal(f.offer({ route: { ...candidate, origin: 'https://candidate.pawtalk.net/path' } })), null);
   assert.equal(decodeRelayRouteProposal(Buffer.concat([encodeRelayRouteProposal(proof), Buffer.from(' ')])), null);
+});
+
+test('a versioned private proposal preserves an independent rendezvous nonce and exact deadline across reopen', async t => {
+  const f = await fixture(t);
+  const proof = f.signed({ rendezvous: { id: id(90), expiresAtMs: now + 2500 } });
+  const body = encodeRelayRouteProposal(proof);
+  assert.equal(JSON.parse(body).version, 2);
+  assert.deepEqual(decodeRelayRouteProposal(body), proof);
+  assert.equal(readSignedRelayRouteProposal({ ...proof, rendezvous: { ...proof.rendezvous, expiresAtMs: now + 3000 } }), null);
+  assert.equal(prepareRelayRouteProposal(f.offer({ rendezvous: { ...proof.rendezvous, id: f.address.envelopeId } })), null);
+  assert.equal(prepareRelayRouteProposal(f.offer({ rendezvous: { ...proof.rendezvous, expiresAtMs: now + 6001 } })), null);
+  assert.equal(decodeRelayRouteProposal(Buffer.from(body.toString().replace('"version":2', '"version":1'))), null);
+  assert.equal((await f.stage(proof)).duplicate, false);
+  await f.reopen();
+  const stored = await f.transaction(tx => readCurrentFriendsRelayProposalFromTransaction(tx, {
+    storage: f.storage(), profileId: f.recipient.profileId, deviceId: f.address.recipientDeviceId,
+    peerId: f.address.senderProfileId, peerDeviceId: f.address.senderDeviceId, requireCurrent: () => true, clock: f.clock,
+  }));
+  assert.deepEqual(stored, proof);
+  assert.equal(Object.hasOwn(await f.read(), 'rendezvous'), false);
 });
 
 test('observed expiry of a prepared proposal survives reopening and rollback without a stale carrier handoff', async t => {

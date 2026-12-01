@@ -28,7 +28,8 @@ function sameProposalRoute(left, right) {
 
 function prepareRelayRouteProposal(input) {
   try {
-    if (!exact(input, fields)) return null;
+    const withRendezvous = input && Object.hasOwn(input, 'rendezvous');
+    if (!exact(input, withRendezvous ? [...fields, 'rendezvous'] : fields)) return null;
     const address = copyDMAddress(input.address);
     if (!exact(input.address, Object.keys(address)) || address.senderProfileId === address.recipientProfileId ||
         friendsProfileIdForRoot(input.root) !== address.senderProfileId || !isId(input.episodeId) || !isId(input.carrier) ||
@@ -37,11 +38,21 @@ function prepareRelayRouteProposal(input) {
     const route = readProposedRelayRoute(input.route);
     if (!route) return null;
     const { episodeId, carrier, revision, issuedAtMs, expiresAtMs, root } = input;
-    const proof = Object.freeze({ address, episodeId, carrier, route, revision, issuedAtMs, expiresAtMs, root });
+    let rendezvous;
+    if (withRendezvous) {
+      const offered = input.rendezvous;
+      if (!exact(offered, ['id', 'expiresAtMs']) || !isId(offered.id) || offered.id === address.envelopeId ||
+          !isPositive(offered.expiresAtMs) || offered.expiresAtMs <= issuedAtMs || offered.expiresAtMs > expiresAtMs) return null;
+      rendezvous = Object.freeze({ id: offered.id, expiresAtMs: offered.expiresAtMs });
+    }
+    const proof = Object.freeze({ address, episodeId, carrier, route, revision, issuedAtMs, expiresAtMs, root,
+      ...(rendezvous && { rendezvous }) });
     const { senderProfileId, senderDeviceId, recipientProfileId, recipientDeviceId, envelopeId } = address;
-    const frame = signatureFrame('pawtalk-friends-relay-route-proposal-v1', root, senderProfileId, senderDeviceId,
+    const frame = signatureFrame(rendezvous ? 'pawtalk-friends-relay-route-proposal-v2' : 'pawtalk-friends-relay-route-proposal-v1',
+      root, senderProfileId, senderDeviceId,
       recipientProfileId, recipientDeviceId, envelopeId, episodeId, carrier, String(revision), String(issuedAtMs), String(expiresAtMs),
-      route.relayId, route.generationId, route.origin, route.tlsFingerprint);
+      route.relayId, route.generationId, route.origin, route.tlsFingerprint,
+      ...(rendezvous ? [rendezvous.id, String(rendezvous.expiresAtMs)] : []));
     return { proof, frame };
   } catch {
     return null;
@@ -49,7 +60,9 @@ function prepareRelayRouteProposal(input) {
 }
 
 function readSignedRelayRouteProposal(input) {
-  if (!exact(input, [...fields, 'signature']) || typeof input.signature !== 'string' || input.signature.length !== 86) return null;
+  if (!input || typeof input !== 'object' || !Object.hasOwn(input, 'signature') ||
+      typeof input.signature !== 'string' || input.signature.length !== 86) return null;
+  if (!exact(input, [...fields, ...(Object.hasOwn(input, 'rendezvous') ? ['rendezvous'] : []), 'signature'])) return null;
   const { signature, ...rest } = input;
   const parsed = prepareRelayRouteProposal(rest);
   if (!parsed) return null;
@@ -59,7 +72,7 @@ function readSignedRelayRouteProposal(input) {
 }
 
 function encodeRelayRouteProposal(proof) {
-  return Buffer.from(JSON.stringify({ kind, version: 1, proof }));
+  return Buffer.from(JSON.stringify({ kind, version: proof?.rendezvous ? 2 : 1, proof }));
 }
 
 function decodeRelayRouteProposal(bytes) {

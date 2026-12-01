@@ -45,6 +45,8 @@ type standaloneRelayDirectConsentPolicy struct {
 	readReceiptCapability bool
 	// A qualified owner can enable the complete sibling bootstrap together.
 	sibling *relaySiblingConsentHTTPPolicy
+	// Candidate rendezvous is a separate qualified protocol extension.
+	candidate *relayCandidateConsentPolicy
 }
 
 // The durable issuer uses the same stored bilateral permissions that guard
@@ -77,6 +79,13 @@ func (policy standaloneRelayPolicy) consentMailboxPolicy() (*relayDirectConsentH
 		mailbox.consentPreKey = true
 		mailbox.consentReceipt = true
 		mailbox.readReceiptCapability = consent.readReceiptCapability
+	}
+	if consent.candidate != nil {
+		candidate := *consent.candidate
+		if consent.sibling == nil || !candidate.valid(relayStartupMaxAuthorityRows) {
+			return nil, errRelayHostObservationDenied
+		}
+		mailbox.candidate = &candidate
 	}
 	return mailbox, nil
 }

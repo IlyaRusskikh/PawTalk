@@ -56,33 +56,34 @@ type relayMailboxCiphertextReply struct {
 }
 
 type relayMailboxHTTPRequest struct {
-	op, profileID, deviceID, rosterHead  string
-	scopes                               relayRequestScope
-	nonce, signature                     string
-	senderID, senderDeviceID, envelopeID string
-	recipientID, recipientDeviceID       string
-	expiresAtMS                          int64
-	routeRevision                        int64
-	ciphertext                           string
-	digest                               string
-	objectID                             string
-	attachmentIDs                        []string
-	ciphertextBytes                      int64
-	offset                               *int64
-	cursor                               *string
-	signalPublicKey                      string
-	knownRevision                        int64
-	knownHead                            string
-	preKeyProof                          json.RawMessage
-	readReceiptCapabilityProof           relayReadReceiptCapabilityProof
-	requestID, friendCode, codeID        string
-	requesterID                          string
-	includeRouteExpiry                   bool
-	anchorDigest, attemptID, ticket      string
-	siblingDeviceID, replacesDigest      string
-	grantID                              string
-	rosterPublicationProof               json.RawMessage
-	rosterPublicationAncestors           []json.RawMessage
+	op, profileID, deviceID, rosterHead       string
+	scopes                                    relayRequestScope
+	nonce, signature                          string
+	senderID, senderDeviceID, envelopeID      string
+	recipientID, recipientDeviceID            string
+	expiresAtMS                               int64
+	routeRevision                             int64
+	ciphertext                                string
+	digest                                    string
+	objectID                                  string
+	attachmentIDs                             []string
+	ciphertextBytes                           int64
+	offset                                    *int64
+	cursor                                    *string
+	signalPublicKey                           string
+	knownRevision                             int64
+	knownHead                                 string
+	preKeyProof                               json.RawMessage
+	readReceiptCapabilityProof                relayReadReceiptCapabilityProof
+	requestID, friendCode, codeID             string
+	requesterID                               string
+	includeRouteExpiry                        bool
+	anchorDigest, attemptID, ticket           string
+	siblingDeviceID, replacesDigest           string
+	rendezvousID, peerProfileID, peerDeviceID string
+	grantID                                   string
+	rosterPublicationProof                    json.RawMessage
+	rosterPublicationAncestors                []json.RawMessage
 }
 
 func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error) {
@@ -99,6 +100,7 @@ func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error
 		"requesterId": &request.requesterID, "includeRouteExpiry": &request.includeRouteExpiry,
 		"anchorDigest": &request.anchorDigest, "attemptId": &request.attemptID, "ticket": &request.ticket,
 		"siblingDeviceId": &request.siblingDeviceID, "replaceDigest": &request.replacesDigest,
+		"rendezvousId": &request.rendezvousID, "peerProfileId": &request.peerProfileID, "peerDeviceId": &request.peerDeviceID,
 		"grantId": &request.grantID, "roster": &request.rosterPublicationProof,
 		"ancestors": &request.rosterPublicationAncestors,
 		"objectId":  &request.objectID, "attachmentIds": &request.attachmentIDs,
@@ -268,6 +270,12 @@ func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error
 			}
 			expected = append(expected, "includeRouteExpiry")
 		}
+	case "joinRouteCandidateConsent":
+		if !validHexID(request.rendezvousID, 64) || !validHexID(request.peerProfileID, 64) ||
+			!validHexID(request.peerDeviceID, 64) || request.expiresAtMS <= 0 || request.expiresAtMS > relayHostSafeInteger {
+			return request, errRelaySessionDenied
+		}
+		expected = []string{"rendezvousId", "peerProfileId", "peerDeviceId", "expiresAtMs"}
 	case "invalidateDirectConsent":
 		expected = []string{"digest", "requestId"}
 	case "requestSiblingConsent":
@@ -421,6 +429,9 @@ func (handler *relayMailboxHTTPHandler) ServeHTTP(w http.ResponseWriter, r *http
 			w.Header().Set("PawTalk-Direct-Consent-Refresh-Roster", "1")
 			w.Header().Set("PawTalk-Direct-Consent-Refresh-Completion", "1")
 		}
+		if _, candidate := value.(relayCandidateConsentCredentialReply); candidate {
+			w.Header().Set(relayCandidateConsentHeader, "1")
+		}
 		if request.op == "finish" && handler.mailbox.consentSignalIdentityHTTPEnabled() {
 			w.Header().Set("PawTalk-Consent-Signal-Identity", "1")
 		}
@@ -548,13 +559,16 @@ func (handler *relayMailboxHTTPHandler) handle(ctx context.Context, controller *
 			}
 			return nil
 		}
-		credential, err := mailbox.gate.finishDeviceSession(ctx, binding, request.nonce, request.signature)
+		credential, entry, err := mailbox.gate.finishDeviceSessionWithEntry(ctx, binding, request.nonce, request.signature)
 		if err != nil {
 			return err
 		}
 		var response any = map[string]string{"credential": credential}
 		if mailbox.gate.runtime.ownDeviceCredential(credential, binding) {
 			response = relayOwnDeviceCredentialReply{Credential: credential}
+		} else if mailbox.candidateConsentEnabled() && entry.GrantID != "" &&
+			entry.Claim.Scopes&relayDirectConsentSessionScopes == relayDirectConsentSessionScopes {
+			response = relayCandidateConsentCredentialReply{Credential: credential}
 		}
 		if err := reply(response); err != nil {
 			mailbox.gate.runtime.discardCredential(credential)
@@ -606,6 +620,9 @@ func (handler *relayMailboxHTTPHandler) handle(ctx context.Context, controller *
 	}
 	if request.op == "issueDirectConsent" {
 		return mailbox.issueDirectConsentHTTP(ctx, controller, request, binding, credential, reply)
+	}
+	if request.op == "joinRouteCandidateConsent" {
+		return mailbox.joinCandidateConsentHTTP(ctx, controller, request, binding, credential, reply)
 	}
 	switch request.op {
 	case "issueDirectConsentRefresh", "confirmDirectConsentRefresh":

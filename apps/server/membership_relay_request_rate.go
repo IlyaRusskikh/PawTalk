@@ -81,7 +81,7 @@ func (rate *relayRequestRate) admitIngress(ctx context.Context, operation, remot
 	switch operation {
 	case "begin", "finish":
 		return ctx, rate.admitAuthentication(remote)
-	case "claimPreKey", "submitFriend", "submitDeviceFriend", "claimConsentPreKey", "claimOwnDeviceSyncPreKey":
+	case "claimPreKey", "submitFriend", "submitDeviceFriend", "claimConsentPreKey", "claimOwnDeviceSyncPreKey", "joinRouteCandidateConsent":
 	default:
 		return ctx, nil
 	}

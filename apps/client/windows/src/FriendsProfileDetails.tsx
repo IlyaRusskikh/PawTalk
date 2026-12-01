@@ -12,13 +12,20 @@ export type FriendsProfileDetailsAccess = {
 };
 
 type Editor = { status: 'hidden' | 'loading' | 'locked' | 'unavailable' } |
-  { status: 'ready'; saved: FriendsLocalProfileDetails; draft: FriendsLocalProfileDetails; notice?: 'saved' | 'invalid' | 'unavailable' };
+  { status: 'ready'; saved: FriendsLocalProfileDetails; draft: FriendsLocalProfileDetails; notice?: 'saved' | 'invalid' | 'unavailable';
+    presencePolicy?: FriendsPresencePolicyProjection['status'] };
 
 const presenceLabels = {
   available: 'Готов общаться',
   away: 'Отошел',
   dnd: 'Не беспокоить',
   invisible: 'Невидимый',
+} as const;
+
+const presencePolicyLabels = {
+  'pending-confirmation': 'Сохранённая настройка присутствия ожидает подтверждения назначенного устройства.',
+  confirmed: 'Назначенное устройство подтвердило сохранённую настройку присутствия.',
+  unavailable: 'Статус подтверждения настройки присутствия недоступен.',
 } as const;
 
 function foreground() {
@@ -29,11 +36,13 @@ export function FriendsProfileDetails({ profileId, get, set, onClear }: FriendsP
   const heading = useId();
   const [editor, setEditor] = useState<Editor>({ status: 'hidden' });
   const [saving, setSaving] = useState(false);
+  const [checkingPresence, setCheckingPresence] = useState(false);
   const [avatarFile, setAvatarFile] = useState<File>();
   const picker = useRef<HTMLInputElement>(null);
   const pendingAvatar = useRef<File | undefined>(undefined);
   const operation = useRef(0);
   const pendingSave = useRef(false);
+  const presenceRequest = useRef<symbol | null>(null);
 
   const read = useCallback(async () => {
     if (pendingSave.current || !foreground()) return;
@@ -42,7 +51,7 @@ export function FriendsProfileDetails({ profileId, get, set, onClear }: FriendsP
     const result = await get(profileId).catch(() => ({ status: 'unavailable' as const }));
     if (operation.current !== token || !foreground()) return;
     if (result.status === 'ready') {
-      setEditor({ status: 'ready', saved: result.details, draft: result.details });
+      setEditor({ status: 'ready', saved: result.details, draft: result.details, presencePolicy: result.presencePolicy?.status });
       if (pendingAvatar.current) setAvatarFile(pendingAvatar.current);
     } else {
       setEditor({ status: result.status === 'locked' ? 'locked' : 'unavailable' });
@@ -51,8 +60,11 @@ export function FriendsProfileDetails({ profileId, get, set, onClear }: FriendsP
   }, [get, profileId]);
 
   useLayoutEffect(() => {
+    setCheckingPresence(false);
     function clear() {
       operation.current++;
+      presenceRequest.current = null;
+      setCheckingPresence(false);
       pendingAvatar.current = undefined;
       setAvatarFile(undefined);
       setEditor({ status: 'hidden' });
@@ -64,6 +76,7 @@ export function FriendsProfileDetails({ profileId, get, set, onClear }: FriendsP
     void read();
     return () => {
       operation.current++;
+      presenceRequest.current = null;
       pendingAvatar.current = undefined;
       unsubscribe();
       window.removeEventListener('blur', clear);
@@ -80,7 +93,7 @@ export function FriendsProfileDetails({ profileId, get, set, onClear }: FriendsP
   }
 
   async function save() {
-    if (pendingSave.current || editor.status !== 'ready' || !dirty || !foreground()) return;
+    if (pendingSave.current || presenceRequest.current || editor.status !== 'ready' || !dirty || !foreground()) return;
     pendingSave.current = true;
     setSaving(true);
     const token = ++operation.current;
@@ -88,7 +101,7 @@ export function FriendsProfileDetails({ profileId, get, set, onClear }: FriendsP
       const result = await set(profileId, editor.draft).catch(() => ({ status: 'unavailable' as const }));
       if (operation.current !== token || !foreground()) return;
       if (result.status === 'ready') {
-        setEditor({ status: 'ready', saved: result.details, draft: result.details, notice: 'saved' });
+        setEditor({ status: 'ready', saved: result.details, draft: result.details, notice: 'saved', presencePolicy: result.presencePolicy?.status });
       } else if (result.status === 'locked') {
         setEditor({ status: 'locked' });
       } else {
@@ -97,6 +110,34 @@ export function FriendsProfileDetails({ profileId, get, set, onClear }: FriendsP
     } finally {
       pendingSave.current = false;
       setSaving(false);
+    }
+  }
+
+  async function refreshPresence() {
+    if (presenceRequest.current || pendingSave.current || editor.status !== 'ready' || !editor.presencePolicy || !foreground()) return;
+    const request = Symbol();
+    const generation = operation.current;
+    presenceRequest.current = request;
+    setCheckingPresence(true);
+    try {
+      const result = await get(profileId).catch(() => ({ status: 'unavailable' as const }));
+      if (presenceRequest.current !== request || operation.current !== generation || !foreground()) return;
+      if (result.status === 'locked') {
+        setAvatarFile(undefined);
+        setEditor({ status: 'locked' });
+      } else {
+        setEditor(state => {
+          if (state.status !== 'ready') return state;
+          const matchesSaved = result.status === 'ready' && state.saved.presence === result.details.presence &&
+            state.saved.shareLastActivity === result.details.shareLastActivity;
+          return { ...state, presencePolicy: matchesSaved ? result.presencePolicy?.status : 'unavailable' };
+        });
+      }
+    } finally {
+      if (presenceRequest.current === request) {
+        presenceRequest.current = null;
+        setCheckingPresence(false);
+      }
     }
   }
 
@@ -137,9 +178,15 @@ export function FriendsProfileDetails({ profileId, get, set, onClear }: FriendsP
       </select></label>
       <Toggle label={t('Разрешить показ последней активности')} checked={editor.draft.shareLastActivity}
         onChange={value => change('shareLastActivity', value)} disabled={saving}/>
+      {editor.presencePolicy && <div className="form-fields" aria-busy={checkingPresence || undefined}>
+        <p role="status">{t(presencePolicyLabels[editor.presencePolicy])}</p>
+        <div><Button type="button" aria-disabled={saving || checkingPresence || undefined} onClick={() => void refreshPresence()}>
+          {t('Обновить статус подтверждения')}
+        </Button></div>
+      </div>}
       <Toggle label={t('Разрешить показ общих Community')} checked={editor.draft.showSharedCommunity}
         onChange={value => change('showSharedCommunity', value)} disabled={saving}/>
-      <Button type="submit" variant="primary" disabled={saving || !dirty}>
+      <Button type="submit" variant="primary" disabled={saving || checkingPresence || !dirty}>
         {t(saving ? 'Сохраняем…' : 'Сохранить сведения Paw')}
       </Button>
       {editor.notice === 'saved' && <p role="status">{t('Сведения Paw сохранены.')}</p>}

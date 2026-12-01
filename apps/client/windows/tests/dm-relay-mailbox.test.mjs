@@ -145,6 +145,16 @@ test('precredential Relay capability probe sends one fixed GET over the pinned T
   assert.equal(fixture.requests.length, 2);
 });
 
+test('precredential Relay capability probe recognizes only the exact optional candidate-consent flag', async t => {
+  const fixture = await relayCapabilitiesFixture(t);
+  const expected = { route: fixture.route, version: 1, features: routeFeatures };
+  for (const header of ['1', ['1', '1'], '2']) {
+    fixture.configure(value => ({ ...value, headers: { ...value.headers, 'PawTalk-Route-Candidate-Consent': header } }));
+    assert.deepEqual(await fixture.probe(), header === '1' ? { ...expected, candidateConsent: true } : expected);
+  }
+  assert.ok(fixture.requests.every(request => request.headers.authorization === undefined));
+});
+
 test('precredential Relay capability probe rejects unknown or stale compatibility and never follows redirects', async t => {
   const fixture = await relayCapabilitiesFixture(t);
   const { response } = fixture;
@@ -207,7 +217,7 @@ async function fixture(t, onOperation = () => false, mutateChallenge = value => 
   const { key, cert, fingerprint } = fixtureCertificate();
   const { friendTargetHeader, directConsentRefreshHeader, directConsentRefreshRosterHeader, directConsentRefreshCompletionHeader,
     refreshedConsentReceiptHeader, alternateConsentHeader, alternateConsentRosterHeader, alternateConsentLookupHeader,
-    readReceiptCapabilityHeader, ...claimFields } = claims;
+    readReceiptCapabilityHeader, candidateConsentHeader, ...claimFields } = claims;
   const expected = { fingerprint, relayId: hexId('1'), generationId: hexId('2'), profileId: hexId('3'),
     deviceId: hexId('4'), rosterHead: hexId('5'), scopes: 12, ...claimFields };
   const challenge = { relayId: expected.relayId, generationId: expected.generationId,
@@ -268,6 +278,7 @@ async function fixture(t, onOperation = () => false, mutateChallenge = value => 
             ...(referenceHeader !== undefined && { 'PawTalk-Attachment-References': referenceHeader }),
             ...(directConsentHeader !== undefined && { 'PawTalk-Direct-Consent': directConsentHeader }),
             ...(directConsentIssueHeader !== undefined && { 'PawTalk-Direct-Consent-Issue': directConsentIssueHeader }),
+            ...(candidateConsentHeader !== undefined && { 'PawTalk-Route-Candidate-Consent': candidateConsentHeader }),
             ...(directConsentRefreshHeader !== undefined && { 'PawTalk-Direct-Consent-Refresh': directConsentRefreshHeader }),
             ...(directConsentRefreshRosterHeader !== undefined && { 'PawTalk-Direct-Consent-Refresh-Roster': directConsentRefreshRosterHeader }),
             ...(directConsentRefreshCompletionHeader !== undefined && { 'PawTalk-Direct-Consent-Refresh-Completion': directConsentRefreshCompletionHeader }),
@@ -5314,6 +5325,41 @@ test('alternate ready offers reject substituted target, reused consent or missin
     const mailbox = await relay.open();
     await assert.rejects(mailbox[method](input, { withSend: handoff => handoff() }), protocol);
     mailbox.close();
+  }
+});
+
+test('candidate consent joins only the exact independently advertised B session and keeps waiting replies opaque', async t => {
+  const input = { rendezvousId: hexId('a'), peerProfileId: hexId('b'), peerDeviceId: hexId('c'),
+    expiresAtMs: Date.now() + 60_000 };
+  const ready = { status: 'ready', digest: hexId('d'), challengeExpiresAtMs: input.expiresAtMs - 1000,
+    routeExpiresAtMs: input.expiresAtMs + 1000 };
+  const guard = { withSend: start => start() };
+  let replyBody = { status: 'waiting' };
+  const relay = await fixture(t, (received, response, reply) => {
+    assert.deepEqual(received, { op: 'joinRouteCandidateConsent', ...input });
+    reply(response, 200, replyBody);
+    return true;
+  }, undefined, { candidateConsentHeader: '1' }, true, false, undefined, undefined, undefined, undefined, '1', '1');
+  const mailbox = await relay.open();
+  assert.equal(mailbox.supportsRouteCandidateConsent, true);
+  await assert.rejects(mailbox.joinRouteCandidateConsent(input), invalid);
+  await assert.rejects(mailbox.joinRouteCandidateConsent({ ...input, expiresAtMs: Date.now() - 1 }, guard), invalid);
+  await assert.rejects(mailbox.joinRouteCandidateConsent({ ...input, carrier: hexId('e') }, guard), invalid);
+  assert.deepEqual(relay.seen.map(({ op }) => op), ['begin', 'finish']);
+  assert.deepEqual(await mailbox.joinRouteCandidateConsent(input, guard), { status: 'waiting' });
+  replyBody = ready;
+  assert.deepEqual(await mailbox.joinRouteCandidateConsent(input, guard), ready);
+  replyBody = { status: 'waiting', peerProfileId: input.peerProfileId };
+  await assert.rejects(mailbox.joinRouteCandidateConsent(input, guard), protocol);
+  mailbox.close();
+
+  for (const [candidateConsentHeader, issue, scopes] of [[undefined, '1', 12], [['1', '1'], '1', 12], ['1', undefined, 12], ['1', '1', 4]]) {
+    const older = await fixture(t, () => assert.fail('unsupported candidate join reached Relay'), undefined,
+      { candidateConsentHeader, scopes }, true, false, undefined, undefined, undefined, undefined, '1', issue);
+    const connection = await older.open();
+    await assert.rejects(connection.joinRouteCandidateConsent(input, guard), denied);
+    assert.deepEqual(older.seen.map(({ op }) => op), ['begin', 'finish']);
+    connection.close();
   }
 });
 

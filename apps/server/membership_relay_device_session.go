@@ -60,12 +60,18 @@ func (gate *relayAuthorityGate) beginDeviceSession(ctx context.Context, binding 
 // Responding with credentials is permitted only after the current host state
 // and the exact device proof were checked in the same writer snapshot.
 func (gate *relayAuthorityGate) finishDeviceSession(ctx context.Context, binding [32]byte, nonce, signature string) (string, error) {
+	credential, _, err := gate.finishDeviceSessionWithEntry(ctx, binding, nonce, signature)
+	return credential, err
+}
+
+func (gate *relayAuthorityGate) finishDeviceSessionWithEntry(ctx context.Context, binding [32]byte, nonce, signature string,
+) (string, relaySessionEntry, error) {
 	if gate == nil || binding == [32]byte{} {
-		return "", errRelaySessionDenied
+		return "", relaySessionEntry{}, errRelaySessionDenied
 	}
 	proof, err := decodeRelaySessionProof(nonce, signature)
 	if err != nil {
-		return "", err
+		return "", relaySessionEntry{}, err
 	}
 	var credential string
 	var entry relaySessionEntry
@@ -80,7 +86,7 @@ func (gate *relayAuthorityGate) finishDeviceSession(ctx context.Context, binding
 		if credential != "" {
 			gate.runtime.discardCredential(credential)
 		}
-		return "", err
+		return "", relaySessionEntry{}, err
 	}
-	return credential, nil
+	return credential, entry, nil
 }

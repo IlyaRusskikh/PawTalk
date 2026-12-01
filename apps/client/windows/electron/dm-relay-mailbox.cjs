@@ -400,7 +400,7 @@ class MailboxAgent extends https.Agent {
 
 function mailboxRateLimitedOperation(op) {
   return ['begin', 'finish', 'submitFriend', 'submitDeviceFriend', 'claimPreKey', 'claimConsentPreKey',
-    'claimOwnDeviceSyncPreKey'].includes(op);
+    'claimOwnDeviceSyncPreKey', 'joinRouteCandidateConsent'].includes(op);
 }
 
 function readMailboxResponse(response, socket, maxBytes, resolve, reject, allowBusy = false) {
@@ -652,6 +652,7 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
   let supportsFriendResolution = false;
   let supportsDirectConsent = false;
   let supportsDirectConsentIssue = false;
+  let supportsRouteCandidateConsent = false;
   let supportsDirectConsentRefresh = false;
   let supportsDirectConsentRefreshRoster = false;
   let supportsDirectConsentRefreshCompletion = false;
@@ -715,6 +716,8 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
             supportsDirectConsent = consent?.length === 1 && consent[0] === '1';
             const consentIssue = response.headersDistinct['pawtalk-direct-consent-issue'];
             supportsDirectConsentIssue = supportsDirectConsent && consentIssue?.length === 1 && consentIssue[0] === '1';
+            const candidateConsent = response.headersDistinct['pawtalk-route-candidate-consent'];
+            supportsRouteCandidateConsent = supportsDirectConsentIssue && candidateConsent?.length === 1 && candidateConsent[0] === '1';
             const consentRefresh = response.headersDistinct['pawtalk-direct-consent-refresh'];
             supportsDirectConsentRefresh = supportsDirectConsentIssue && consentRefresh?.length === 1 && consentRefresh[0] === '1';
             const refreshCompletion = response.headersDistinct['pawtalk-direct-consent-refresh-completion'];
@@ -1071,6 +1074,7 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
     get supportsFriendResolution() { return supportsFriendResolution; },
     get supportsDirectConsent() { return supportsDirectConsent; },
     get supportsDirectConsentIssue() { return supportsDirectConsentIssue; },
+    get supportsRouteCandidateConsent() { return supportsRouteCandidateConsent; },
     get supportsDirectConsentRefresh() { return supportsDirectConsentRefresh; },
     get supportsDirectConsentRefreshRoster() { return supportsDirectConsentRefreshRoster; },
     get supportsDirectConsentRefreshCompletion() { return supportsDirectConsentRefreshCompletion; },
@@ -1278,6 +1282,25 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
       const includeRouteExpiry = input?.includeRouteExpiry === true;
       return directConsentControl('issueDirectConsent', input, ['requesterId', 'requestId'], guard,
         reply => directConsentOfferFrom(reply, includeRouteExpiry), includeRouteExpiry);
+    },
+    async joinRouteCandidateConsent(input, guard) {
+      if (!supportsRouteCandidateConsent || (selected.scopes & directConsentScopes) !== directConsentScopes) throw mailboxError('DENIED');
+      if (!isShape(input, ['rendezvousId', 'peerProfileId', 'peerDeviceId', 'expiresAtMs'])) throw mailboxError('INVALID');
+      const { rendezvousId, peerProfileId, peerDeviceId, expiresAtMs } = input;
+      if (![rendezvousId, peerProfileId, peerDeviceId].every(value => hex(value)) || peerProfileId === selected.profileId ||
+          !timestamp(expiresAtMs) || expiresAtMs <= Date.now()) throw mailboxError('INVALID');
+      const [beforeSend, operationSignal, withSend] = sendGuard(guard);
+      if (!withSend) throw mailboxError('INVALID');
+      return serial(() => ({ op: 'joinRouteCandidateConsent', rendezvousId, peerProfileId, peerDeviceId, expiresAtMs }), reply => {
+        if (isShape(reply, ['status']) && reply.status === 'waiting') return { status: 'waiting' };
+        if (!isShape(reply, ['status', 'digest', 'challengeExpiresAtMs', 'routeExpiresAtMs']) || reply.status !== 'ready' ||
+            !hex(reply.digest) || !timestamp(reply.challengeExpiresAtMs) || reply.challengeExpiresAtMs > expiresAtMs ||
+            !timestamp(reply.routeExpiresAtMs) || reply.routeExpiresAtMs <= reply.challengeExpiresAtMs) throw mailboxError('PROTOCOL');
+        return { status: 'ready', digest: reply.digest, challengeExpiresAtMs: reply.challengeExpiresAtMs,
+          routeExpiresAtMs: reply.routeExpiresAtMs };
+      }, maxControlBytes, beforeSend, operationSignal, start => withSend(() => {
+        if (expiresAtMs > Date.now()) start();
+      }));
     },
     async issueDirectConsentRefresh(input, guard) {
       if (!supportsDirectConsentRefresh) throw mailboxError('DENIED');

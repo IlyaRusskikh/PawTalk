@@ -11,6 +11,7 @@ const { friendsRosterRecordFrame, friendsRosterWriterFrame } = require('../../..
 const { CredentialStore } = require('../electron/credentials.cjs');
 const { openOwnDeviceRelayMailbox } = require('../electron/dm-own-device-relay-mailbox.cjs');
 const { createDMOwnDeviceSync } = require('../electron/dm-own-device-sync.cjs');
+const { createFriendsOwnPresencePolicy } = require('../electron/presence/friends-own-presence-policy.cjs');
 const { createDMOwnDeviceBootstrap } = require('../electron/dm-own-device-bootstrap.cjs');
 const { createNativeFriendsOwnDeviceBootstrapWorker } = require('../electron/friends-native-own-device-bootstrap.cjs');
 const { registerFriendsOwnDeviceRelayIPC } = require('../electron/friends-own-device-relay-ipc.cjs');
@@ -409,7 +410,7 @@ async function exercise() {
           }
           return reader(claim);
         }
-        : () => ({ context, peerSignalProof: peer.proof,
+        : () => ({ context: selected, peerSignalProof: peer.proof,
           requireCurrent: () => active, withCurrent: work => active ? work() : null });
       return createFriendsOwnDeviceSyncAuthority({ api, clock, rosters: party.rosters,
         identity: { get: () => profile },
@@ -682,6 +683,94 @@ async function exercise() {
       }
     } : undefined;
     await establish({ api, writer, replica, clock, exchangePreKey, bootstrap });
+    if (process.argv.includes('--presence-requests')) {
+      assert.equal(input, null, 'the presence variant uses isolated in-memory transport');
+      const requestContext = { ...context, senderDeviceId: context.recipientDeviceId, recipientDeviceId: context.senderDeviceId,
+        routeRevision: context.routeRevision + 1 };
+      const requester = resolver(replica, ownDevice, writer, requestContext);
+      const requestRecipient = resolver(writer, mainDevice, replica, requestContext);
+      const authorization = { profileId: context.profileId, writerDeviceId: mainDevice.deviceId, rosterHead: context.rosterHead,
+        authorizationId: id(), authorizationRevision: 1, minimumRevision: 0, validUntilMs: context.expiresAtMs };
+      let policyCurrent = true;
+      const requireCurrent = () => policyCurrent;
+      const policy = party => createFriendsOwnPresencePolicy({ storage: party.storage, profileId: context.profileId,
+        deviceId: party.local.deviceId, authorization, requireAuthorizationCurrent: requireCurrent, clock });
+      const syncPresence = async (party, owner, role, kind) => createDMOwnDeviceSync({ api, storage: party.storage, clock,
+        capability: await acquire(owner, role), presenceChange: { kind, policy: policy(party), requireCurrent } });
+      const operationId = randomBytes(16).toString('hex');
+      const expiresAtMs = clock() + 40_000;
+      const request = { requestId: operationId, expectedRevision: 0, mode: 'invisible', shareLastActivity: false };
+      const pending = { status: 'pending', request, expiresAtMs };
+      const unavailable = { status: 'unavailable' };
+      assert.deepEqual(await policy(replica).confirmPending({ requesterId: ownDevice.deviceId, requestId: operationId, requireCurrent }), unavailable);
+      assert.deepEqual(await policy(replica).queueRequest({ input: request, expiresAtMs, requireCurrent }), { status: 'pending' });
+      await replica.storage.close();
+      replica.storage = replica.open('open');
+      assert.deepEqual(await policy(replica).readPending({ requireCurrent }), pending);
+      assert.deepEqual(await policy(writer).readPending({ requesterId: ownDevice.deviceId, requireCurrent }), unavailable);
+      assert.deepEqual(await policy(replica).readConfirmed({ requireCurrent }), unavailable);
+      const requestMailbox = localMailbox(requestContext);
+      let requestSender = await syncPresence(replica, requester, 'sender', 'request');
+      const requestReader = await syncPresence(writer, requestRecipient, 'recipient', 'request');
+      assert.deepEqual(await requestSender.stagePresenceChange({ operationId, expiresAtMs }), { status: 'staged', revision: 1 });
+      policyCurrent = false;
+      assert.deepEqual(await requestSender.sendPending({ transport: requestMailbox.forSender, signal }), unavailable);
+      assert.equal(requestMailbox.submits.length, 0);
+      policyCurrent = true;
+      assert.deepEqual(await requestSender.sendPending({ transport: requestMailbox.forSender, signal }), { status: 'retry' });
+      await replica.storage.close();
+      replica.storage = replica.open('open');
+      requestSender = await syncPresence(replica, requester, 'sender', 'request');
+      assert.deepEqual(await requestSender.stagePresenceChange({ operationId, expiresAtMs }), { status: 'already-staged', revision: 1 });
+      assert.deepEqual(await requestSender.sendPending({ transport: requestMailbox.forSender, signal }), { status: 'relay-accepted', revision: 1 });
+      assert.deepEqual(requestMailbox.submits[0], requestMailbox.submits[1]);
+      assert.equal(requestMailbox.submits[0].includes(Buffer.from('invisible')), false);
+      const requestRef = requestMailbox.reference();
+      assert.deepEqual(await requestReader.receive({ reference: requestRef, transport: requestMailbox.forRecipient, signal }), { status: 'retry' });
+      await writer.storage.close();
+      writer.storage = writer.open('open');
+      requestMailbox.acceptAck();
+      const requestReaderAfterRestart = await syncPresence(writer, requestRecipient, 'recipient', 'request');
+      assert.deepEqual(await requestReaderAfterRestart.receive({ reference: requestRef, transport: requestMailbox.forRecipient, signal }),
+        { status: 'duplicate', acknowledged: true });
+      assert.deepEqual(requestMailbox.counts(), [1, 1]);
+      assert.deepEqual(await policy(writer).readPending({ requesterId: ownDevice.deviceId, requireCurrent }), pending);
+      assert.deepEqual(await policy(writer).confirmPending({ requesterId: ownDevice.deviceId, requestId: '0'.repeat(32), requireCurrent }), unavailable);
+      const result = { status: 'confirmed', policy: { revision: 1, mode: 'invisible', shareLastActivity: false } };
+      const confirmationSender = await syncPresence(writer, mainAuthority, 'sender', 'confirmation');
+      assert.deepEqual(await confirmationSender.stagePresenceChange({ operationId, expiresAtMs }), unavailable);
+      assert.deepEqual(await policy(writer).confirmPending({ requesterId: ownDevice.deviceId, requestId: operationId, requireCurrent }), result);
+      assert.deepEqual(await policy(replica).readPending({ requireCurrent }), pending);
+      assert.deepEqual(await policy(replica).readConfirmed({ requireCurrent }), unavailable);
+      assert.deepEqual(await confirmationSender.stagePresenceChange({ operationId, expiresAtMs }), { status: 'staged', revision: 1 });
+      assert.deepEqual(await confirmationSender.sendPending({ transport: mailbox.forSender, signal }), { status: 'retry' });
+      assert.deepEqual(await confirmationSender.sendPending({ transport: mailbox.forSender, signal }), { status: 'relay-accepted', revision: 1 });
+      const confirmationReader = await syncPresence(replica, replicaAuthority, 'recipient', 'confirmation');
+      mailbox.acceptAck();
+      const firstConfirmation = mailbox.reference();
+      assert.deepEqual(await confirmationReader.receive({ reference: firstConfirmation, transport: mailbox.forRecipient, signal }),
+        { status: 'confirmed', acknowledged: true });
+      assert.deepEqual(await policy(replica).readPending({ requireCurrent }), { ...pending, status: 'confirmed' });
+      assert.deepEqual(await policy(replica).readConfirmed({ requireCurrent }), result);
+      assert.equal(mailbox.submits[0].includes(Buffer.from('invisible')), false);
+      const next = { ...request, requestId: randomBytes(16).toString('hex'), expectedRevision: 1, mode: 'away' };
+      assert.deepEqual(await policy(replica).queueRequest({ input: next, expiresAtMs, requireCurrent }), { status: 'pending' });
+      assert.deepEqual(await requestSender.stagePresenceChange({ operationId: next.requestId, expiresAtMs }), { status: 'staged', revision: 2 });
+      assert.deepEqual(await requestSender.sendPending({ transport: requestMailbox.forSender, signal }), { status: 'relay-accepted', revision: 2 });
+      assert.deepEqual(await requestReaderAfterRestart.receive({ reference: requestMailbox.reference(), transport: requestMailbox.forRecipient, signal }),
+        { status: 'pending', acknowledged: true });
+      const updated = { status: 'confirmed', policy: { revision: 2, mode: 'away', shareLastActivity: false } };
+      assert.deepEqual(await policy(writer).confirmPending({ requesterId: ownDevice.deviceId, requestId: next.requestId, requireCurrent }), updated);
+      assert.deepEqual(await confirmationSender.stagePresenceChange({ operationId: next.requestId, expiresAtMs }), { status: 'staged', revision: 2 });
+      assert.deepEqual(await confirmationSender.sendPending({ transport: mailbox.forSender, signal }), { status: 'relay-accepted', revision: 2 });
+      assert.deepEqual(await confirmationReader.receive({ reference: mailbox.reference(), transport: mailbox.forRecipient, signal }),
+        { status: 'confirmed', acknowledged: true });
+      assert.deepEqual(await confirmationReader.receive({ reference: firstConfirmation, transport: mailbox.forRecipient, signal }),
+        { status: 'duplicate', acknowledged: true });
+      assert.deepEqual(await policy(replica).readConfirmed({ requireCurrent }), updated);
+      console.log('PASS native protected own-device presence request, author confirmation, private return and retry across SQLCipher reopen');
+      return;
+    }
     assert.throws(() => createDMOwnDeviceSync({ api, storage: writer.storage,
       capability: { context, role: 'sender', deviceId: mainDevice.deviceId } }), /Invalid protected own-device sync record/);
     const sync = async (party, authority, role) => createDMOwnDeviceSync({ api, storage: party.storage,
