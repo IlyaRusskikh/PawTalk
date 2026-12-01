@@ -123,10 +123,11 @@ function createDMTextMutationReceiver({ binding, expiresAtMs, requireCurrent, au
       const [record] = records.splice(match, 1);
       await savePending(tx, address, records);
       if (record.authorization !== recipientAuthorization || record.mutation.messageId !== messageId ||
-          record.mutation.originalCiphertextDigest !== packetDigest) return {};
+          record.mutation.originalCiphertextDigest !== packetDigest || time() >= record.mutation.expiresAtMs) return {};
       const result = await tx.applyIncomingTextMutation(address, record.mutation);
-      if (result.status === 'missing') throw invalid();
-      time();
+      // Roll back the original and the mutation together if the lease
+      // expires while materializing. The next delivery can keep the original.
+      if (result.status === 'missing' || time() >= record.mutation.expiresAtMs) throw invalid();
       return { historyChanged: result.status === 'changed', suppressNotification: record.mutation.action === 'delete' };
     },
   });

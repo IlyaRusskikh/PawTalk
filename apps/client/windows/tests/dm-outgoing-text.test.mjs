@@ -114,6 +114,50 @@ test('authenticated edit before the original materializes once, and terminal del
   assert.deepEqual((await reopened.transaction(tx => tx.readConversationTimeline({ ...historyScope, nowMs: now }))).items, []);
 });
 
+test('a pending deletion cannot suppress the original after its deadline during materialization', async t => {
+  for (const boundary of ['authorization', 'write']) await t.test(boundary, async t => {
+    const f = await fixture(t, { history: true });
+    const original = incoming(id('6'));
+    const deletion = incoming(id('7'));
+    const originalPacket = Buffer.of(21);
+    const binding = { originAuthorization: id('a'), recipientAuthorization: id('b') };
+    let at = now;
+    function receive(target, ciphertext, plaintext, authorize, afterWrite) {
+      const delivery = f.raw.delivery(() => ({
+        decryptMessage: async () => Buffer.from(plaintext), encryptReceipt: async () => Buffer.of(2, 1),
+      }));
+      const storage = afterWrite ? { transaction: (callback, beforeCommit) => delivery.transaction(tx => callback({
+        ...tx, async applyIncomingTextMutation(...args) {
+          const result = await tx.applyIncomingTextMutation(...args);
+          afterWrite();
+          return result;
+        },
+      }), beforeCommit) } : delivery;
+      return acceptDiscoveredDMEnvelope({ storage, address: target, ciphertext, reportNewText: true,
+        textMutation: { isEstablishedPacket: () => true, receiver: mutationReceivers.createDMTextMutationReceiver({
+          binding, expiresAtMs, requireCurrent: () => true, authorize, clock: () => at,
+        }) } });
+    }
+    await receive(deletion, Buffer.of(22), mutations.encodeDMTextMutation(deletion, { messageId,
+      originalEnvelopeId: original.envelopeId, originalCiphertextDigest: createHash('sha256').update(originalPacket).digest('hex'),
+      expiresAtMs, action: 'delete', revision: 1,
+    }, binding), () => true);
+    const text = encodeDMText(original, messageId, 'Original is still available');
+    const expire = () => { at = expiresAtMs; };
+    const timeline = () => f.raw.transaction(tx => tx.readConversationTimeline({ ...historyScope, nowMs: at }));
+    if (boundary === 'write') {
+      await assert.rejects(receive(original, originalPacket, text, () => true, expire), /mutation state/i);
+      assert.deepEqual((await timeline())?.items ?? [], []);
+    }
+    const result = await receive(original, originalPacket, text, () => {
+      if (boundary === 'authorization') expire();
+      return true;
+    });
+    assert.equal(result.newTextMessageId, messageId);
+    assert.equal((await timeline()).items[0].text, 'Original is still available');
+  });
+});
+
 test('one authorized author cannot occupy the pending text mutation budget of other contacts', async t => {
   const f = await fixture(t, { history: true });
   const binding = { originAuthorization: id('a'), recipientAuthorization: id('b') };
