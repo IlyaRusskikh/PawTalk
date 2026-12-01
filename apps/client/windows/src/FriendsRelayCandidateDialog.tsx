@@ -6,15 +6,15 @@ import { Button } from './ui/Button';
 
 type Desktop = NonNullable<Window['desktop']>;
 export type FriendsRelayCandidateAccess = { list: NonNullable<Desktop['listFriendsRelayCandidates']>;
-  check: NonNullable<Desktop['checkFriendsRelayCandidate']> };
-type CandidateRow = { candidate: FriendsRelayCandidate; token?: string; key: string; deadline: number };
+  check?: Desktop['checkFriendsRelayCandidate'] };
+type CandidateRow = { candidate: FriendsRelayCandidate; token?: string; key: string; deadline: number; checkFailed?: true };
 const current = (row: CandidateRow) => row.candidate.expiresAtMs > Date.now() && row.deadline > performance.now();
 const focused = () => !document.hidden && document.hasFocus();
 
 function candidateLabel(row: CandidateRow) {
   switch (row.candidate.status) {
     case 'pending-admission': return t('Требуется допуск к Relay');
-    case 'pending-compatibility': return t(row.token ? 'Совместимость ещё не проверена' : 'Не удалось подтвердить совместимость');
+    case 'pending-compatibility': return t(row.checkFailed ? 'Не удалось подтвердить совместимость' : 'Совместимость не подтверждена');
     case 'ready-to-confirm': return t('Совместимость подтверждена');
   }
 }
@@ -50,7 +50,10 @@ export function FriendsRelayCandidateDialog({ peer, list, check, onClose }: Frie
     const wall = Date.now();
     const elapsed = performance.now();
     setRows(result.items.filter(item => wall < item.expiresAtMs && !sameRelayRoute(item.route, peer.route)).map(({ token, ...candidate }) => ({
-      candidate, token, key: token, deadline: elapsed + candidate.expiresAtMs - wall,
+      candidate,
+      token: candidate.status === 'pending-compatibility' ? token : undefined,
+      key: JSON.stringify([candidate.route.origin, candidate.route.relayId, candidate.route.generationId, candidate.route.tlsFingerprint, candidate.revision]),
+      deadline: elapsed + candidate.expiresAtMs - wall,
     })));
   }, [list, peer]);
 
@@ -75,7 +78,7 @@ export function FriendsRelayCandidateDialog({ peer, list, check, onClose }: Frie
 
   async function checkCandidate(row: CandidateRow, control: HTMLButtonElement) {
     const request = scope.current;
-    if (!request || active.current || !focused() || !row.token || row.candidate.status !== 'pending-compatibility' || !current(row)) return;
+    if (!check || !request || active.current || !focused() || !row.token || row.candidate.status !== 'pending-compatibility' || !current(row)) return;
     active.current = true;
     setChecking(row.key);
     const result = await check(peer.peerProfileId, row.token).catch(() => ({ status: 'unavailable' as const }));
@@ -90,7 +93,8 @@ export function FriendsRelayCandidateDialog({ peer, list, check, onClose }: Frie
       return;
     }
     const candidate = { ...result.candidate, expiresAtMs: Math.min(row.candidate.expiresAtMs, result.candidate.expiresAtMs) };
-    setRows(value => value?.map(item => item === row ? { candidate, key: row.key, deadline: row.deadline } : item).filter(current));
+    setRows(value => value?.map<CandidateRow>(item => item === row ? { candidate, key: row.key, deadline: row.deadline,
+      ...(candidate.status === 'pending-compatibility' && { checkFailed: true }) } : item).filter(current));
   }
 
   const shown = rows?.filter(current);
@@ -98,7 +102,7 @@ export function FriendsRelayCandidateDialog({ peer, list, check, onClose }: Frie
   return <Modal title={t('Предложения Relay')} className="friends-relay-candidate-dialog" onClose={onClose}
     error={unavailable ? t('Не удалось проверить предложения Relay. Обновите список.') : undefined}>
     <p>{t('Контакт')} <bdi>{peer.alias ?? peer.peerProfileId}</bdi></p>
-    <p>{t('Текущий маршрут')} <bdi>{peer.route.origin}</bdi></p>
+    <p>{t('Основной маршрут')} <bdi>{peer.route.origin}</bdi></p>
     {loading && <p role="status">{t('Загружаем список…')}</p>}
     {shown && !shown.length && <p role="status">{t('Для этого контакта нет предложений Relay.')}</p>}
     {!!shown?.length && <table><thead><tr><th scope="col">{t('Узел доставки')}</th>
@@ -106,12 +110,12 @@ export function FriendsRelayCandidateDialog({ peer, list, check, onClose }: Frie
       <tbody>{shown.map(row => <tr key={row.key}>
         <td><bdi>{row.candidate.route.origin}</bdi></td>
         <td><span role="status">{checking === row.key ? t('Проверяем совместимость…') : candidateLabel(row)}</span></td>
-        <td>{row.candidate.status === 'pending-compatibility' && row.token && <Button type="button" aria-disabled={busy || undefined}
+        <td>{check && row.candidate.status === 'pending-compatibility' && row.token && <Button type="button" aria-disabled={busy || undefined}
           onClick={event => void checkCandidate(row, event.currentTarget)}>{t('Проверить совместимость')}</Button>}</td>
       </tr>)}</tbody>
     </table>}
     {shown?.some(row => row.candidate.status === 'ready-to-confirm') &&
-      <p>{t('Для доставки через предложенный Relay потребуется согласие обоих устройств.')}</p>}
+      <p>{t('Для первого подключения к предложенному Relay потребуется отдельное подтверждение на обоих устройствах.')}</p>}
     <div className="modal-actions" ref={actions}>
       <Button type="button" onClick={onClose}>{t('Закрыть')}</Button>
       <Button type="button" data-refresh-proposals aria-disabled={busy || undefined} onClick={() => void refresh()}>{t('Обновить предложения')}</Button>

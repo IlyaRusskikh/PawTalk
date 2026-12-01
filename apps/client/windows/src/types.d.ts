@@ -65,8 +65,7 @@ type FriendsRelaySelectionPage = { status: 'ready'; items: FriendsRelaySelection
 type FriendsRelayCandidate = { route: FriendsRelayChoice['route']; revision: number; expiresAtMs: number;
   status: 'pending-admission' | 'pending-compatibility' | 'ready-to-confirm' };
 type FriendsRelayCandidateError = { status: 'locked' | 'unavailable' | 'invalid-request' };
-type FriendsRelayCandidateList = { status: 'ready'; items: (FriendsRelayCandidate & { token: string;
-  status: 'pending-admission' | 'pending-compatibility' })[] } | FriendsRelayCandidateError;
+type FriendsRelayCandidateList = { status: 'ready'; items: (FriendsRelayCandidate & { token?: string })[] } | FriendsRelayCandidateError;
 type FriendsRelayCandidateCheck = { status: 'ready'; candidate: FriendsRelayCandidate } | FriendsRelayCandidateError;
 type FriendsRelayEnrollmentPreview = ({ status: 'ready' } & FriendsRelayChoice) | { status: 'none' | 'unavailable' };
 type FriendsRelayEnrollmentResult = { status: 'admitted' | 'roster-pending' | 'already-admitted' | 'cancelled' | 'unavailable' };

@@ -187,6 +187,38 @@ test('a candidate requires local admission and explicit checked compatibility wi
   assert.equal(probe.mock.callCount(), 1);
 });
 
+test('auto-add checks the exact admitted proposal once and retires its result on opt-out or authority change', async t => {
+  const f = await candidateFixture(t);
+  const start = t.mock.fn();
+  const probe = t.mock.fn(async offer => {
+    assert.deepEqual(Object.keys(offer).sort(), ['requireCurrent', 'route', 'signal', 'withSend']);
+    assert.deepEqual(offer.route, candidate);
+    await offer.withSend(start);
+    return { route: candidate, version: 1, features: friendsRelayCapabilityFeatures };
+  });
+  const service = f.build(probe);
+  assert.equal((await service.automatic(f.input())).candidate.status, 'pending-admission');
+  assert.equal(probe.mock.callCount(), 0);
+  assert.equal((await f.admit(candidate, 'candidate-grant')).status, 'saved');
+  assert.equal(await f.toggle(false), 'updated');
+  assert.equal(await service.automatic(f.input()), null);
+  assert.equal(probe.mock.callCount(), 0);
+  assert.equal(await f.toggle(true), 'updated');
+  assert.equal((await service.automatic(f.input())).candidate.status, 'ready-to-confirm');
+  assert.equal((await service.automatic(f.input())).candidate.status, 'ready-to-confirm');
+  assert.equal(start.mock.callCount(), 1);
+  assert.equal((await f.admit(candidate, 'new-grant', 1)).status, 'saved');
+  assert.equal((await service.automatic(f.input())).candidate.status, 'pending-compatibility');
+  assert.equal(start.mock.callCount(), 1);
+  const next = f.build(probe);
+  assert.equal((await next.automatic(f.input())).candidate.status, 'ready-to-confirm');
+  assert.equal(await f.toggle(false), 'updated');
+  assert.equal(await f.toggle(true), 'updated');
+  assert.equal((await next.automatic(f.input())).candidate.status, 'pending-compatibility');
+  assert.equal(start.mock.callCount(), 2);
+  assert.deepEqual((await f.selection()).route, carrierRoute);
+});
+
 test('candidate handoff is denied by changed proof, device authority, and opt-out followed by opt-in', async t => {
   const f = await candidateFixture(t);
   assert.equal((await f.admit(candidate, 'candidate-grant')).status, 'saved');

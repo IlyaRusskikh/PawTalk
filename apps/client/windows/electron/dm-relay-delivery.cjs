@@ -397,6 +397,9 @@ async function readRelayInboxPage(inbox, profileId, deviceId, cursor, selected, 
         }
       }
       if (result.kind === 'friends-read-receipt' && !result.duplicate) onTextCommitted?.(result.kind);
+      if (result.kind === 'friends-relay-route-proposal' && !result.duplicate) {
+        onTextCommitted?.(result.kind, { peerId: target.senderProfileId, peerDeviceId: target.senderDeviceId });
+      }
       if (result.kind === 'friends-file-recovery') {
         const { receipt, pending } = await recovery.finish(packetDigest);
         if (pending) {

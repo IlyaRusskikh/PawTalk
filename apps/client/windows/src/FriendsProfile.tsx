@@ -129,7 +129,7 @@ export function getFriendsProfileAccess(): FriendsProfileAccess | null {
       copyRelayReport: onFriendsHistoryCleared ? copyFriendsRelayReport : undefined,
       relayInvitation: onFriendsHistoryCleared && friendsRelayInvitationPreview && friendsRelayInvitationApply
         ? { preview: friendsRelayInvitationPreview, apply: friendsRelayInvitationApply } : undefined,
-      relayCandidates: onFriendsHistoryCleared && listFriendsRelayCandidates && checkFriendsRelayCandidate
+      relayCandidates: onFriendsHistoryCleared && listFriendsRelayCandidates
         ? { list: listFriendsRelayCandidates, check: checkFriendsRelayCandidate } : undefined,
       onPrivacyClear: onFriendsHistoryCleared,
       directory: listFriendsContacts && listFriendsRequests && onFriendsHistoryCleared

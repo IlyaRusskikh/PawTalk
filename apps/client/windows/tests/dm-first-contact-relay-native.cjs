@@ -805,13 +805,11 @@ async function acceptNativeRequest({ api, sender, recipient, route, requestId, s
             const ownAdmissions = new FriendsRelayAdmissions({ storage: recipient.storage, profileId: admitted.profileId, clock });
             assert.equal((await ownAdmissions.save({ result: admitted, expectedRevision: 0, requireCurrent })).status, 'saved');
             const ready = await listCandidates();
-            assert.equal(ready.items[0].status, 'pending-compatibility');
-            assert.equal(candidateProbeHandoffs, 0);
-            const checked = await checkCandidate(ready.items[0].token);
-            assert.equal(checked.status, 'ready');
-            assert.equal(checked.candidate.status, 'ready-to-confirm');
+            assert.equal(ready.items[0].status, 'ready-to-confirm');
             assert.equal(candidateProbeHandoffs, 1);
             assert.deepEqual(await checkCandidate(ready.items[0].token), { status: 'unavailable' });
+            assert.deepEqual((await listCandidates()).items.map(item => item.status), ['ready-to-confirm']);
+            assert.equal(candidateProbeHandoffs, 1);
             assert.deepEqual((await selectedRoute()).route, route);
           }
         }

@@ -822,6 +822,15 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       lifecycle.deviceId = deviceId;
       lifecycle.worker = createRelayInboxWorker({ local: { profileId, deviceId }, mayRead,
         onTextCommitted(kind, notification) {
+          if (kind === 'friends-relay-route-proposal') {
+            const port = messaging?.relayCandidates;
+            if (notification && typeof port?.proposalReceived === 'function' && mayRead()) {
+              const { peerId, peerDeviceId } = notification;
+              void runRequestJob(lease, epoch, ({ store: storage, requireCurrent, signal }) =>
+                port.proposalReceived({ storage, profileId, deviceId, peerId, peerDeviceId, requireCurrent, signal })).catch(() => {});
+            }
+            return;
+          }
           const readReceipt = kind === 'friends-read-receipt';
           if (!readReceipt && mayRead() && acceptedConsentProvider()?.recoverSiblingReceipts === true) lease.acceptedConsent?.wake();
           if ((readReceipt || kind === 'friends-interactive' || kind === 'friends-file-announced' || kind === 'friends-file-stored' ||
@@ -3596,7 +3605,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         const items = [];
         const at = now();
         for (const { candidate, proof, deviceId, peerDeviceId } of results) {
-          const expected = projectRelayCandidate(candidate, at, false);
+          const expected = projectRelayCandidate(candidate, at, true);
           if (!expected) continue;
           const token = randomBytes(16).toString('hex');
           // Pending admission is informational and cannot start a probe.

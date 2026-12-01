@@ -2534,6 +2534,7 @@ async function run() {
   const nodeCount = () => profile().querySelector('.friends-relay-count');
   const suggestions = () => document.querySelector('dialog[open][aria-label="Предложения Relay"]');
   const suggestionButton = label => [...(suggestions()?.querySelectorAll('button') ?? [])].find(item => item.textContent.trim() === label);
+  const suggestionRow = origin => [...(suggestions()?.querySelectorAll('tbody tr') ?? [])].find(row => row.cells[0].textContent === origin);
   const candidateTrigger = [...nodeRow(node.alias).querySelectorAll('button')].find(item => item.textContent.trim() === 'Предложения Relay');
   check(candidateLists.length === 0 && candidateChecks.length === 0, 'Reading the selected list fetched another contact’s candidate');
   candidateTrigger.focus();
@@ -2542,13 +2543,18 @@ async function run() {
   const candidate = { route:candidateRoute, revision:1, expiresAtMs:Date.now() + 60_000, status:'pending-compatibility' };
   const awaitingGrant = { ...candidate, route:{ ...candidateRoute, origin:'https://grant-required.example' }, status:'pending-admission' };
   const deniedCandidate = { ...candidate, route:{ ...candidateRoute, origin:'https://expired-candidate.example' }, expiresAtMs:Date.now() - 10_000 };
+  const autoReady = { ...candidate, route:{ ...candidateRoute, origin:'https://checked-automatically.example', relayId:'9'.repeat(64) },
+    status:'ready-to-confirm' };
   (await request(candidateLists, 0, [peerId])).resolve({ status:'ready', items:[{ token:'awaiting-grant', ...awaitingGrant },
-    { token:'check-once', ...candidate }, { token:'expired', ...deniedCandidate }] });
-  await until(() => suggestions()?.textContent.includes('Совместимость ещё не проверена'), 'Unchecked candidate did not appear');
-  check(suggestions().textContent.includes(node.route.origin) && suggestions().textContent.includes(candidateRoute.origin) &&
+    { token:'check-once', ...candidate }, autoReady, { token:'expired', ...deniedCandidate }] });
+  await until(() => suggestionRow(candidateRoute.origin)?.textContent.includes('Совместимость не подтверждена'), 'Unchecked candidate did not appear');
+  check(suggestions().textContent.includes('Основной маршрут ' + node.route.origin) && suggestions().textContent.includes(candidateRoute.origin) &&
     suggestions().textContent.includes('Требуется допуск к Relay') && !suggestions().textContent.includes(deniedCandidate.route.origin) &&
     !suggestions().querySelector('a, input') && suggestions().querySelectorAll('tbody button').length === 1 &&
     nodeCount().textContent.trim() === '0/1' && candidateChecks.length === 0, 'Candidate display misrepresented the selected route or exposed an unchecked action');
+  check(suggestionRow(autoReady.route.origin)?.textContent.includes('Совместимость подтверждена') &&
+    !suggestionRow(autoReady.route.origin).querySelector('button') && relayChanges.length === 0 && relayProbes.length === 0,
+    'Automatic compatibility was misrepresented as a selection or an available confirmation action');
   const candidateCheck = suggestionButton('Проверить совместимость');
   candidateCheck.focus();
   candidateCheck.click();
@@ -2556,8 +2562,8 @@ async function run() {
   candidateCheck.click();
   check(candidateChecks.length === 1, 'Candidate check reused the in-flight token');
   verifiedCandidate.resolve({ status:'ready', candidate:{ ...candidate, status:'ready-to-confirm' } });
-  await until(() => suggestions()?.textContent.includes('Совместимость подтверждена'), 'Candidate did not display verified compatibility');
-  check(!suggestions().querySelector('tbody button') && suggestions().textContent.includes('потребуется согласие обоих устройств') &&
+  await until(() => suggestionRow(candidateRoute.origin)?.textContent.includes('Совместимость подтверждена'), 'Candidate did not display verified compatibility');
+  check(!suggestions().querySelector('tbody button') && suggestions().textContent.includes('отдельное подтверждение на обоих устройствах') &&
     document.activeElement === suggestionButton('Обновить предложения') && relayChanges.length === 0 && relayProbes.length === 0,
     'Verified compatibility activated a route, lost focus, or implied ready delivery');
   suggestionButton('Обновить предложения').click();
@@ -2583,8 +2589,8 @@ async function run() {
   (await request(candidateLists, 3, [peerId])).resolve({ status:'ready', items:[{ token:'english-check', ...candidate }] });
   const englishSuggestions = await until(() => document.querySelector('dialog[open][aria-label="Relay suggestions"]'),
     'English suggestion title is missing');
-  await until(() => englishSuggestions.textContent.includes('Compatibility unchecked'), 'English compatibility state is missing');
-  check(englishSuggestions.textContent.includes('Current route') && englishSuggestions.textContent.includes('Check compatibility'),
+  await until(() => englishSuggestions.textContent.includes('Compatibility unverified'), 'English compatibility state is missing');
+  check(englishSuggestions.textContent.includes('Primary route') && englishSuggestions.textContent.includes('Check compatibility'),
     'English suggestion controls fell back to Russian');
   [...englishSuggestions.querySelectorAll('button')].find(item => item.textContent.trim() === 'Refresh suggestions').click();
   (await request(candidateLists, 4, [peerId])).resolve({ status:'locked' });
