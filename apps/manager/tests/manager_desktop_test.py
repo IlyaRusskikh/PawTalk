@@ -110,7 +110,10 @@ class ManagerDesktopTests(unittest.TestCase):
     def test_password_and_invitation_are_not_in_overview_snapshot(self):
         with patch.object(cli,'publish_desktop_status'):
             snapshot=cli.desktop_execute(self.c,'snapshot',{})
-        self.assertEqual(set(snapshot),{'setupRequired','values','serverVersion','serverLocal','managerVersion','update','serverUpdate','backups','initialized'})
+        expected={'setupRequired','values','serverVersion','serverLocal','managerVersion','update','serverUpdate','backups','initialized'}
+        if cli.WINDOWS:
+            expected.add('backupArchiveStatus')
+        self.assertEqual(set(snapshot),expected)
         self.assertNotIn('password',json.dumps(snapshot).lower())
 
     def test_network_discovery_does_not_hold_room_lock_and_check_never_installs(self):

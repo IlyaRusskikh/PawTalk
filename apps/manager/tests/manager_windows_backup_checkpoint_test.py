@@ -1,15 +1,18 @@
 """Windows Manager archive admission using a local room and an injected SCM boundary."""
+import io
+import json
 import sys
 import tarfile
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'apps/manager/linux'))
 
-from pawtalk_manager import release
+from pawtalk_manager import cli, release
 from pawtalk_manager.config import save, write_config
 from pawtalk_manager.controller import Controller
 from pawtalk_manager.native import NativeRuntime
@@ -112,6 +115,42 @@ class WindowsBackupCheckpointTests(unittest.TestCase):
                 self.runtime.export(self.state, self.root / 'direct.tar')
         self.host.assert_not_called()
         self.assertFalse((self.root / 'direct.tar').exists())
+
+    def test_desktop_snapshot_projects_native_archive_admission(self):
+        marker = self.runtime.control / 'relay-windows-enrollment'
+
+        def stat(path):
+            if path == marker:
+                raise PermissionError('fixture cannot inspect enrollment')
+            return self._source_stat(path)
+
+        with (patch.object(cli, 'WINDOWS', True), patch.object(cli, 'publish_desktop_status'),
+              patch.object(self.runtime, 'initialized', return_value=True)):
+            read = lambda: cli.desktop_execute(self.controller, 'snapshot', {})['backupArchiveStatus']
+            self.assertEqual(read(), 'community')
+            marker.touch()
+            self.assertEqual(read(), 'checkpoint-required')
+            with patch.object(Path, 'lstat', stat):
+                self.assertEqual(read(), 'unverified')
+        self.host.assert_not_called()
+
+    def test_desktop_rechecks_admission_before_archive_recovery_under_lock(self):
+        marker = self.runtime.control / 'relay-windows-enrollment-journal'
+        marker.touch()
+        for action, request in (('backup-create', {}), ('backup-restore', {'name': 'backup-0123456789ab'})):
+            with (
+                self.subTest(action=action),
+                patch.object(cli, 'WINDOWS', True), patch.object(cli, 'admin', return_value=True),
+                patch.object(cli, 'protect'), patch.object(cli, 'Controller', return_value=self.controller),
+                patch.object(self.controller, 'recover') as recover,
+                patch.object(sys, 'stdin', io.TextIOWrapper(io.BytesIO(json.dumps(request).encode()))),
+                redirect_stdout(io.StringIO()) as output,
+            ):
+                self.assertEqual(cli.desktop_main(self.root, action), 1)
+                self.assertEqual(json.loads(output.getvalue()), {'error': 'backupRelayCheckpointRequired'})
+                recover.assert_not_called()
+        self.host.assert_not_called()
+        self.assertFalse(self.controller.journal.exists())
 
     def test_failed_stop_does_not_leave_staged_archive_or_resume(self):
         self.host.side_effect = lambda *args: SimpleNamespace(returncode=1)

@@ -21,6 +21,7 @@ from types import SimpleNamespace
 from . import bundles, preflight, release
 from .config import DEFAULTS, atomic, lock, read_config, write_config, save, validate, source_file, valid_checkpoint_id
 from .controller import Controller, RelayResetProposalChanged, read_relay_overview, read_relay_reset_progress, read_windows_relay_overview
+from .native import WindowsBackupCheckpointError
 from .runtime import run
 from .platforms import WINDOWS, TerminalMaintenance, WindowsConsole, admin, default_root, host, protect
 
@@ -2399,13 +2400,15 @@ def desktop_execute(controller,action,request):
             return dict(setupRequired=True,values=manager_values(controller),serverVersion='0.0.0',managerVersion=installed_desktop_version(),initialized=None,serverLocal=False,backups=[],update=dict(status='idle'),serverUpdate=dict(status='idle'))
         updates=controller.directory/'manager-update.json'
         server_updates=controller.directory/'server-update.json'
+        backup_status = getattr(controller.runtime, 'backup_archive_status', None) if WINDOWS else None
         return dict(setupRequired=False,values=controller.config(),serverVersion=controller.state()['version'],
                     initialized=controller.runtime.initialized(controller.state(),controller.config()),
                     serverLocal=bool(controller.state().get('localPackage')),
                     managerVersion=controller.state()['managerVersion'],
                     update=json.loads(updates.read_text()) if updates.exists() else dict(status='idle'),
                     serverUpdate=json.loads(server_updates.read_text()) if server_updates.exists() else dict(status='idle'),
-                    backups=[dict(name=p.name,created=int(p.stat().st_mtime)) for p in sorted(controller.backups.glob('backup-*'),reverse=True) if p.is_dir() and re.fullmatch(r'backup-[a-f0-9]{12}',p.name)])
+                    backups=[dict(name=p.name,created=int(p.stat().st_mtime)) for p in sorted(controller.backups.glob('backup-*'),reverse=True) if p.is_dir() and re.fullmatch(r'backup-[a-f0-9]{12}',p.name)],
+                    **({'backupArchiveStatus': backup_status() if backup_status else 'unverified'} if WINDOWS else {}))
     if action == 'setup-server':
         from .native import setup_server
         setup_server(controller,request,Path(__file__).resolve().parent.parent)
@@ -2441,6 +2444,7 @@ def desktop_execute(controller,action,request):
     if action == 'backup-restore':
         name=request.get('name','')
         if not re.fullmatch(r'backup-[a-f0-9]{12}',name): raise ValueError('Invalid backup name')
+        controller._require_backup_checkpoint()
         controller.restore(name)
         return desktop_execute(controller,'snapshot',{})
     if action == 'diagnostics':
@@ -2494,9 +2498,14 @@ def desktop_main(root,action):
             print(json.dumps(dict(value=value),ensure_ascii=False)); return 0
         with lock(controller.directory/'operation.lock',timeout=10):
             if (not controller.state_file.exists() or (controller.directory/'setup.json').exists()) and action not in ('apply','setup-server','inspect-server-package'): raise ValueError('No installed room')
+            if action in ('backup-create', 'backup-restore'):
+                controller._require_backup_checkpoint()
             controller.recover()
             value=desktop_execute(controller,action,request)
         print(json.dumps(dict(value=value),ensure_ascii=False)); return 0
+    except WindowsBackupCheckpointError as error:
+        code = 'backupRelayCheckpointRequired' if error.status == 'checkpoint-required' else 'backupRelayEnrollmentUnverified'
+        print(json.dumps(dict(error=code))); return 1
     except (OSError,ValueError,RuntimeError,KeyError) as error:
         message=str(error)
         code='noCompatibleServer' if 'No compatible published Server' in message else 'alreadyConfigured' if 'already configured' in message else 'portsOccupied' if 'ports are occupied' in message else 'conflict' if 'changed elsewhere' in message else 'busy' if 'lock' in message.lower() or 'operation is' in message.lower() else 'failed'

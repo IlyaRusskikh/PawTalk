@@ -24,6 +24,13 @@ from .release import (
 SERVER_FILES={'pawtalk-server.exe','livekit-server.exe','LICENSE','THIRD_PARTY_NOTICES.md','GO-LICENSE','LIVEKIT-LICENSE','GO-DEPENDENCIES-LICENSE'}
 
 
+class WindowsBackupCheckpointError(ValueError):
+    def __init__(self, status):
+        self.status = status
+        super().__init__('Managed Windows Relay backup requires a verified application checkpoint'
+                         if status == 'checkpoint-required' else 'Cannot verify Windows Relay enrollment before backup')
+
+
 def inspect_server_package(controller,file):
     """Stage immutable bytes before asking the user to approve executable code."""
     import io
@@ -568,10 +575,10 @@ class NativeRuntime:
             except FileNotFoundError:
                 return
             except OSError as error:
-                raise ValueError('Cannot verify Windows Relay enrollment before backup') from error
+                raise WindowsBackupCheckpointError('unverified') from error
             if (not stat.S_ISDIR(info.st_mode)
                     or getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
-                raise ValueError('Cannot verify Windows Relay enrollment before backup')
+                raise WindowsBackupCheckpointError('unverified')
         # A partially published enrollment or a leftover launch fence also
         # needs reconciliation. File contents and SCM status grant no export.
         for name in ('relay-windows-enrollment', 'relay-windows-enrollment-journal', 'relay-windows-launch.lock'):
@@ -580,8 +587,16 @@ class NativeRuntime:
             except FileNotFoundError:
                 continue
             except OSError as error:
-                raise ValueError('Cannot verify Windows Relay enrollment before backup') from error
-            raise ValueError('Managed Windows Relay backup requires a verified application checkpoint')
+                raise WindowsBackupCheckpointError('unverified') from error
+            raise WindowsBackupCheckpointError('checkpoint-required')
+
+    def backup_archive_status(self):
+        """Report availability from the same check that guards the archive writer."""
+        try:
+            self.require_backup_checkpoint()
+        except WindowsBackupCheckpointError as error:
+            return error.status
+        return 'community'
 
     def export(self,state,destination):
         self.require_backup_checkpoint()

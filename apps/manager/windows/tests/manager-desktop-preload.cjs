@@ -6,8 +6,9 @@ let setupRequired=new URL(location.href).searchParams.has('setup');if(setupRequi
 const listeners=new Set(),calls=[];let failure='',hold=false,holdAction='apply',release,startupBusy=1;
 let serverUpdate={status:'idle'},backups=[{name:'backup-0123456789ab',created:1794448800}];
 let relayOverview=null;
+let backupArchiveStatus='community';
 const emit=()=>listeners.forEach(fn=>fn({...view,operations:[...(view.busy?[view.busy]:[]),...(view.operations||[])]}));
-const snapshot=()=>({setupRequired,initialized:view.initialized,values:{...values},serverVersion:'0.10.1',managerVersion:'0.4.0',update:view.update,serverUpdate,backups:backups.map(value=>({...value}))});
+const snapshot=()=>({setupRequired,initialized:view.initialized,values:{...values},serverVersion:'0.10.1',managerVersion:'0.4.0',update:view.update,serverUpdate,backups:backups.map(value=>({...value})),...(backupArchiveStatus===undefined?{}:{backupArchiveStatus})});
 contextBridge.exposeInMainWorld('manager',{
  ready:()=>{},
  status:async()=>({...view,operations:[...(view.busy?[view.busy]:[]),...(view.operations||[])]}),
@@ -49,6 +50,7 @@ contextBridge.exposeInMainWorld('managerFixture',{
  calls:()=>calls,
  state:value=>{view={...view,...value};emit();},
  relay:value=>{relayOverview=value;},
+ backupArchive:status=>{backupArchiveStatus=status;},
  failNext:code=>failure=code,
  holdNext:(action='apply')=>{hold=true;holdAction=action;},
  release:()=>release?.(),

@@ -7,7 +7,8 @@ import './style.css';
 
 type Values=Record<string,string>;
 type View={initialized?:boolean|null;state:string;language:'ru'|'en';busy:string|null;operations?:string[];version:string;update:{status:string;version?:string};error?:string};
-type Snapshot={setupRequired?:boolean;initialized:boolean|null;serverLocal?:boolean;values:Values;serverVersion:string;managerVersion:string;backups:{name:string;created:number}[];update:View['update'];serverUpdate?:View['update']};
+type BackupArchiveStatus='community'|'checkpoint-required'|'unverified';
+type Snapshot={setupRequired?:boolean;initialized:boolean|null;serverLocal?:boolean;values:Values;serverVersion:string;managerVersion:string;backups:{name:string;created:number}[];backupArchiveStatus?:BackupArchiveStatus;update:View['update'];serverUpdate?:View['update']};
 declare global{interface Window{manager:{ready():void;status():Promise<View>;perform(action:string,payload?:unknown):Promise<any>;language(value:string):Promise<void>;hideWindow():Promise<void>;onStatus(callback:(value:View)=>void):()=>void}}}
 const fields=['PAWTALK_PUBLIC_IP','PAWTALK_PORT','PAWTALK_CHAT_MAX_MB','PAWTALK_SERVER_AUTO_UPDATE','PAWTALK_MANAGER_AUTO_UPDATE','PAWTALK_LANGUAGE'];
 function Icon({name,size=20}:{name:string;size?:number}){
@@ -32,7 +33,33 @@ function App(){
  useEffect(()=>{window.manager.ready();void window.manager.status().then(setView);const off=window.manager.onStatus(value=>{setView(value);if(value.error)setError(value.error);});void load();return off;},[]);
  useEffect(()=>{document.documentElement.lang=view.language;},[view.language]);
  useEffect(()=>{if(!snapshot&&error==='busy'){const timer=setTimeout(()=>void load(),1000);return()=>clearTimeout(timer);}},[snapshot,error,loading]);
- async function action(name:string,payload:unknown={},message=''){setOperationPage(tab);setMessagePage(tab);setError('');setNotice('');try{const value=await window.manager.perform(name,payload);if(value?.values){setSnapshot(value);setDraft(value.values);}if(name==='check-server-updates')setSnapshot(old=>old?{...old,serverUpdate:value}:old);if(message){setMessagePage(tab);setNotice(t(message));}return value;}catch(e){setMessagePage(tab);setError((e as Error).message);throw e;}}
+ async function action(name:string,payload:unknown={},message=''){
+  setOperationPage(tab);setMessagePage(tab);setError('');setNotice('');
+  try{
+   const value=await window.manager.perform(name,payload);
+   if(value?.values){setSnapshot(value);setDraft(value.values);}
+   if(name==='check-server-updates')setSnapshot(old=>old?{...old,serverUpdate:value}:old);
+   if(message){setMessagePage(tab);setNotice(t(message));}
+   return value;
+  }catch(e){
+   const code=(e as Error).message;
+   const status=code==='backupRelayCheckpointRequired'?'checkpoint-required':code==='backupRelayEnrollmentUnverified'?'unverified':undefined;
+   if(status)setSnapshot(old=>old?{...old,backupArchiveStatus:status}:old);
+   setMessagePage(tab);
+   if(tab!=='backups'||!status)setError(code);
+   throw e;
+  }
+ }
+ async function refreshBackupArchiveStatus(){
+  setError('');setMessagePage('backups');
+  try{
+   const value=await window.manager.perform('snapshot');
+   setSnapshot(old=>old?{...old,backupArchiveStatus:value.backupArchiveStatus}:old);
+  }catch(e){
+   setSnapshot(old=>old?{...old,backupArchiveStatus:'unverified'}:old);
+   setError((e as Error).message);
+  }
+ }
  async function selectPackage(){try{const pack=await action('select-server-package');if(!pack)return;if(snapshot?.setupRequired){setSetupPackage(pack);return;}setConfirm({title:'installLocalTitle',body:'',details:`${t('packageVersion')}: ${pack.version}. ${pack.verified?t('packageVerified'):t('packageUnverified')} SHA-256: ${pack.sha256}. ${t('packageInstallWarning')}`,run:async()=>{await action('install-server-package',{id:pack.id},'packageInstalled');}});}catch{}}
  const run=(name:string,payload:unknown={},message='')=>void action(name,payload,message).catch(()=>{});
  const ask=(title:string,body:string,run:()=>Promise<void>)=>setConfirm({title,body,run});
@@ -77,7 +104,29 @@ function App(){
    {tab==='network'&&<form noValidate onSubmit={e=>{e.preventDefault();void save();}}><section className="card"><div className="form-fields"><label>{t('ip')}<input required value={draft.PAWTALK_PUBLIC_IP||''} onChange={e=>update('PAWTALK_PUBLIC_IP',e.target.value)} placeholder="203.0.113.10" disabled={busy}/></label><label>{t('port')}<input required type="number" min="1024" max="65532" value={draft.PAWTALK_PORT||''} onChange={e=>update('PAWTALK_PORT',e.target.value)} disabled={busy}/><small>{t('portsHint')}</small></label></div><div className="port-chips"><span>TCP {draft.PAWTALK_PORT}</span><span>TCP {Number(draft.PAWTALK_PORT)+1}</span><span>UDP {Number(draft.PAWTALK_PORT)+2}</span></div><p className="callout">{t('networkWarning')}</p></section><SaveFooter dirty={dirty} busy={busy} t={t}/></form>}
    {tab==='security'&&<form noValidate onSubmit={e=>{e.preventDefault();void save();}}><div className="page-stack"><section className="card"><div className="section-heading"><span className="section-icon"><Icon name="security"/></span><div><h2>{t('mandatoryE2EE')}</h2><p>{t('e2eeHint')}</p></div></div></section><section className="card"><h2>{t('history')}</h2><div className="form-fields"><label>{t('historyLimit')}<input required type="number" min="0" max="1048576" value={draft.PAWTALK_CHAT_MAX_MB||'0'} onChange={e=>update('PAWTALK_CHAT_MAX_MB',e.target.value)} disabled={busy}/><small>{t('historyHint')}</small></label></div></section></div><SaveFooter dirty={dirty} busy={busy} t={t}/></form>}
    {tab==='updates'&&<form noValidate onSubmit={e=>{e.preventDefault();void save();}}><div className="page-stack"><section className="card"><div className="section-heading"><span className="section-icon"><Icon name="updates"/></span><div><h2>Server Manager <span className="version-label">{view.version}</span></h2><p>{view.update.status==='available'?t('updateAvailable')+' '+view.update.version:t(view.update.status==='installing'?'updateInstalling':view.update.status==='check-failed'?'updateFailed':view.update.status==='current'?'updateCurrent':'updateIdle')}</p></div></div>{Toggle({field:'PAWTALK_MANAGER_AUTO_UPDATE',label:'autoManager',hint:'autoManagerHint'})}<div className="modal-actions update-actions"><button type="button" className="secondary" disabled={busy||checking('check-updates')} onClick={()=>run('check-updates')}>{t('checkUpdates')}</button>{view.update.status==='available'&&<button type="button" className="primary" disabled={busy} onClick={()=>run('install-manager-update')}>{t('installUpdate')}</button>}</div></section><section className="card"><h2>Server <span className="version-label">{snapshot.serverVersion}{snapshot.serverLocal?' · '+t('localBuild'):''}</span></h2>{Toggle({field:'PAWTALK_SERVER_AUTO_UPDATE',label:'autoServer',hint:'autoServerHint'})}<p>{snapshot.serverUpdate?.status==='available'?t('updateAvailable')+' '+snapshot.serverUpdate.version:t(snapshot.serverUpdate?.status==='current'?'updateCurrent':snapshot.serverUpdate?.status==='check-failed'?'updateFailed':'updateIdle')}</p><div className="modal-actions update-actions"><button type="button" className="secondary" disabled={busy||checking('check-server-updates')} onClick={()=>run('check-server-updates')}>{t('checkUpdates')}</button>{snapshot.serverUpdate?.status==='available'&&<button type="button" className="primary" disabled={busy} onClick={()=>ask('updateServerTitle','updateServerBody',async()=>{await action('install-server-update');})}>{t('installUpdate')}</button>}</div><div className="update-actions"><button type="button" className="secondary" disabled={busy} onClick={()=>void selectPackage()}>{t('selectServerPackage')}</button><p>{t('localPackageHint')}</p></div></section></div><SaveFooter dirty={dirty} busy={busy} t={t}/></form>}
-   {tab==='backups'&&<section className="card"><div className="section-heading between"><h2>{t('backups')}</h2><button className="primary" disabled={busy} onClick={()=>run('backup-create',{},'backupCreated')}><Icon name="backups" size={17}/>{t('createBackup')}</button></div>{!snapshot.backups.length?<div className="empty-inline"><Icon name="clock" size={30}/><p>{t('noBackups')}</p></div>:<div className="backup-list">{snapshot.backups.map(backup=><div className="backup-row" key={backup.name}><Icon name="backups"/><div className="backup-info"><strong>{new Intl.DateTimeFormat(view.language,{dateStyle:'medium',timeStyle:'short'}).format(backup.created*1000)}</strong><small>{backup.name}</small></div><div className="modal-actions"><button className="secondary" disabled={busy} onClick={()=>ask('restoreTitle','restoreBody',async()=>{await action('backup-restore',{name:backup.name},'restored');})}>{t('restoreBackup')}</button><button className="secondary danger" disabled={busy} onClick={()=>setConfirm({title:'deleteBackupTitle',body:'',details:`${t('deleteBackupBody')} ${new Intl.DateTimeFormat(view.language,{dateStyle:'medium',timeStyle:'short'}).format(backup.created*1000)} · ${backup.name}`,run:async()=>{await action('backup-delete',{name:backup.name},'backupDeleted');}})}>{t('deleteBackup')}</button></div></div>)}</div>}</section>}
+   {tab==='backups'&&<section className="card backups-card">
+    <div className="section-heading between"><h2>{t('backups')}</h2>
+     {snapshot.backupArchiveStatus==='community'&&<button className="primary" disabled={busy} onClick={()=>run('backup-create',{},'backupCreated')}><Icon name="backups" size={17}/>{t('createBackup')}</button>}
+    </div>
+    {snapshot.backupArchiveStatus!=='community'&&<div className="section-heading between">
+     <p role="status">{t(snapshot.backupArchiveStatus==='checkpoint-required'?'backupRelayCheckpointRequired':'backupRelayEnrollmentUnverified')}</p>
+     <div className="modal-actions">
+      <button className="secondary" disabled={busy} onClick={()=>void refreshBackupArchiveStatus()}>{t('retry')}</button>
+      <button className="secondary" onClick={()=>setTab('relay')}>{t('backupOpenRelayStatus')}</button>
+     </div>
+    </div>}
+    {!snapshot.backups.length?<div className="empty-inline"><Icon name="clock" size={30}/><p>{t(snapshot.backupArchiveStatus==='community'?'noBackups':'noCommunityBackups')}</p></div>:
+     <div className="backup-list">{snapshot.backups.map(backup=>{
+      const date=new Intl.DateTimeFormat(view.language,{dateStyle:'medium',timeStyle:'short'}).format(backup.created*1000);
+      return <div className="backup-row" key={backup.name}><Icon name="backups"/>
+       <div className="backup-info"><strong>{date}</strong><small>{backup.name}</small></div>
+       <div className="modal-actions">
+        {snapshot.backupArchiveStatus==='community'&&<button className="secondary" disabled={busy} onClick={()=>ask('restoreTitle','restoreBody',async()=>{await action('backup-restore',{name:backup.name},'restored');})}>{t('restoreBackup')}</button>}
+        <button className="secondary danger" disabled={busy} onClick={()=>setConfirm({title:'deleteBackupTitle',body:'',details:`${t('deleteBackupBody')} ${date} · ${backup.name}`,run:async()=>{await action('backup-delete',{name:backup.name},'backupDeleted');}})}>{t('deleteBackup')}</button>
+       </div>
+      </div>;
+     })}</div>}
+   </section>}
 
    {diagnosticPage}
    </>}
