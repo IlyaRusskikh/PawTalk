@@ -132,10 +132,14 @@ class RelayOverviewTest(unittest.TestCase):
                                                    'recordedAtMs': outcome['recordedAtMs']}}
             self.assertEqual(cli.desktop_execute(controller, 'relay-overview', {}),
                              {'hostState': 'quarantined', 'recovery': expected})
-            def check_terminal(lang, execute):
+            def check_terminal(lang, execute, warning_preferences):
                 self.assertEqual(lang, 'en')
                 self.assertEqual(cli.tui_relay_supervisor_snapshot(execute), ('quarantined', 'unsupported', False, False))
                 self.assertIn(outcome['operationId'], cli.tui_relay_reset_progress(lang, execute))
+                initial = warning_preferences()
+                self.assertEqual(initial, {'profilePercent': 0, 'loadPercent': 0, 'diskFreeMiB': 0})
+                current = warning_preferences(initial | {'profilePercent': 75}, initial)
+                self.assertEqual(warning_preferences(), current)
                 return 0
 
             controller.root = self.directory.parent

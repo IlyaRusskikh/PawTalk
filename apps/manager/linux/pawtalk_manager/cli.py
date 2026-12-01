@@ -210,6 +210,24 @@ MESSAGES = {
  'tui_relay_disk_free':('Диск на {time}: {free} байт · порог {minimum} · восстановление {recovery}',
                        'Disk at {time}: {free} bytes free · threshold {minimum} · recovery {recovery}'),
  'tui_relay_disk_low':('Мало свободного места','Low free disk space'),
+ 'tui_relay_warnings':('Предупреждения Relay: {conditions}','Relay warnings: {conditions}'),
+ 'tui_relay_warning_profiles':('близко к квоте профилей','approaching a profile quota'),
+ 'tui_relay_warning_load':('близко к лимиту сеансов, очереди или вложений','approaching a session, queue or attachment limit'),
+ 'tui_relay_warning_disk':('достигнут порог свободного места','free space warning threshold reached'),
+ 'tui_relay_warning_broker':('подтверждён сбой брокера','broker failure confirmed'),
+ 'tui_relay_warning_pressure':('Relay ограничивает нагрузку','Relay is under load pressure'),
+ 'tui_relay_warning_settings':('Пороги предупреждений','Warning thresholds'),
+ 'tui_relay_warning_settings_scope':('Эти пороги действуют в TUI Manager и не меняют лимиты Relay. 0 отключает раннее предупреждение.',
+                                     'These thresholds apply in Manager TUI and do not change Relay limits. 0 turns off an early warning.'),
+ 'tui_relay_warning_setting_profilePercent':('Профили, % квоты (0–100)','Profiles, % of quota (0–100)'),
+ 'tui_relay_warning_setting_loadPercent':('Сеансы, очередь и вложения, % лимита (0–100)','Sessions, queue and attachments, % of limit (0–100)'),
+ 'tui_relay_warning_setting_diskFreeMiB':('Свободное место, МиБ','Free disk space, MiB'),
+ 'tui_relay_warning_settings_invalid':('Недопустимый порог предупреждения. Изменения не сохранены.',
+                                       'Invalid warning threshold. Changes were not saved.'),
+ 'tui_relay_warning_settings_unavailable':('Пороги недоступны или изменились. Откройте настройки заново.',
+                                           'Warning thresholds are unavailable or changed. Reopen the settings.'),
+ 'tui_relay_warning_settings_saved':('Пороги предупреждений сохранены.','Warning thresholds saved.'),
+ 'tui_relay_resource_reference':('Справочные пресеты','Reference presets'),
  'tui_relay_guide':('Что делать','What to do'),
  'tui_relay_diagnostics':('Техническая диагностика','Technical diagnostics'),
  'tui_relay_not_installed':('Сервер не установлен','Server is not installed'),
@@ -840,6 +858,91 @@ def _tui_relay_observation_fresh(observation):
     return observation is not None and 0 <= time.time_ns() // 1_000_000 - observation['observedAtMs'] < 5000
 
 
+_RELAY_WARNINGS_MAX = {'profilePercent': 100, 'loadPercent': 100, 'diskFreeMiB': (2**53 - 1) // 2**20}
+_RELAY_WARNINGS_DEFAULTS = dict.fromkeys(_RELAY_WARNINGS_MAX, 0)
+
+
+def _relay_warning_values(values):
+    if (not isinstance(values, dict) or values.keys() != _RELAY_WARNINGS_MAX.keys()
+            or any(type(values[key]) is not int or not 0 <= values[key] <= maximum
+                   for key, maximum in _RELAY_WARNINGS_MAX.items())):
+        raise ValueError('Invalid Relay warning thresholds')
+    return values
+
+
+def _relay_warning_preferences(directory, values=None, expected=None):
+    path = directory / 'relay-warning-settings.json'
+
+    def read():
+        record = release._read_relay_record(path, 1024, 'Relay warning settings')
+        return _RELAY_WARNINGS_DEFAULTS.copy() if record is None else _relay_warning_values(record)
+
+    if values is None:
+        return read()
+    _relay_warning_values(values)
+    with lock(directory / 'relay-warning-settings.lock', timeout=0):
+        if read() != expected:
+            raise ValueError('Relay warning thresholds changed')
+        save(path, values)
+    return values
+
+
+def _tui_relay_warnings(observation, settings, lang):
+    if not _tui_relay_observation_fresh(observation):
+        return ()
+    state = observation.get('state', {})
+    conditions = []
+    if state.get('health') == 'degraded' and state.get('reason') == 'broker':
+        conditions.append('broker')
+    if state.get('pressure') == 'constrained':
+        conditions.append('pressure')
+    values = observation['metrics']
+    if settings is not None:
+        for condition, field, keys in (
+                ('profiles', 'profilePercent', ('profiles', 'externalProfiles')),
+                ('load', 'loadPercent', ('connections', 'queueBytes', 'attachmentBytes'))):
+            threshold = settings[field]
+            if threshold and any((metric := values.get(key)) is not None and (limit := metric.get('limit')) is not None
+                                 and metric['value'] < limit and metric['value'] * 100 >= threshold * limit for key in keys):
+                conditions.append(condition)
+        if ((disk := observation.get('disk')) is not None and time.time_ns() // 1_000_000 < disk['expiresAtMs']
+                and disk['minimum'] < disk['freeBytes'] <= settings['diskFreeMiB'] * 2**20):
+            conditions.append('disk')
+    if not conditions:
+        return ()
+    warning = ' · '.join(text('tui_relay_warning_' + label, lang) for label in conditions)
+    return (text('tui_relay_warnings', lang).format(conditions=warning),)
+
+
+def _tui_relay_edit_warnings(ui, preferences, current):
+    lang = ui.lang
+    title = text('tui_relay_warning_settings', lang)
+    if current is None:
+        ui.show(title, text('tui_relay_warning_settings_unavailable', lang))
+        return
+    staged = {}
+    for key in _RELAY_WARNINGS_MAX:
+        label = text('tui_relay_warning_setting_' + key, lang)
+        value = ui.prompt(label, str(current[key]))
+        if value is None:
+            return
+        if not re.fullmatch(r'[0-9]{1,10}', value) or int(value) > _RELAY_WARNINGS_MAX[key]:
+            ui.show(title, text('tui_relay_warning_settings_invalid', lang))
+            return
+        staged[key] = int(value)
+    if staged == current:
+        return
+    summary = '\n'.join(f"{text('tui_relay_warning_setting_' + key, lang)}: {value}" for key, value in staged.items())
+    if not ui.approve(title, summary):
+        return
+    try:
+        preferences(staged, current)
+    except (OSError, ValueError):
+        ui.show(title, text('tui_relay_warning_settings_unavailable', lang))
+        return
+    ui.show(title, text('tui_relay_warning_settings_saved', lang))
+
+
 def _tui_relay_runtime_state(observation, lang):
     state = observation.get('state') if _tui_relay_observation_fresh(observation) else None
     if state is None:
@@ -1076,7 +1179,7 @@ def _tui_relay_wipe_action(result, state, service):
     return ('wipe_resume' if result['mode'] == 'resume' else 'wipe'), result['proposal'], result['generation']
 
 
-def tui_relay_overview(execute, ui):
+def tui_relay_overview(execute, ui, warning_preferences=None):
     lang = ui.lang
     guide_label = text('tui_relay_guide',lang)
     diagnostics = text('tui_relay_diagnostics',lang)
@@ -1085,8 +1188,14 @@ def tui_relay_overview(execute, ui):
     capacity = text('tui_relay_capacity_reference',lang)
     selected = 0
     refresh = True
+    thresholds = None
     while True:
         if refresh:
+            if warning_preferences is not None:
+                try:
+                    thresholds = warning_preferences()
+                except (OSError, ValueError):
+                    thresholds = None
             snapshot, observation, wipe_review = _tui_relay_supervisor_read(execute)
             state, service, _, _ = snapshot
             suffix = state.replace('-', '_')
@@ -1114,6 +1223,7 @@ def tui_relay_overview(execute, ui):
         details = (community, host, supervisor)
         if state not in ('wiping', 'disabled'):
             details += _tui_relay_runtime_state(observation, lang)
+            details += _tui_relay_warnings(observation, thresholds, lang)
         if not actions and intake is None and wipe is None and state != 'disabled':
             details += (text('tui_relay_control_unavailable', lang),)
         elif intake is None and state not in ('wiping', 'disabled'):
@@ -1154,8 +1264,21 @@ def tui_relay_overview(execute, ui):
                 status = '\n'.join(_tui_relay_runtime_state(observation, lang))
                 ui.show(diagnostics,f'{body}\n{host}\n{supervisor}\n\n{status}')
         elif choice == capacity_index:
-            current = observation if _tui_relay_observation_fresh(observation) else None
-            ui.show(capacity, _tui_relay_capacity_reference(current, lang))
+            if warning_preferences is None:
+                current = observation if _tui_relay_observation_fresh(observation) else None
+                ui.show(capacity, _tui_relay_capacity_reference(current, lang))
+                continue
+            resources = (text('tui_relay_resource_reference', lang), text('tui_relay_warning_settings', lang))
+            while (action := ui.choose(capacity, resources, status=(text('tui_relay_warning_settings_scope', lang),))) is not None:
+                if action == 0:
+                    current = observation if _tui_relay_observation_fresh(observation) else None
+                    ui.show(resources[0], _tui_relay_capacity_reference(current, lang))
+                else:
+                    _tui_relay_edit_warnings(ui, warning_preferences, thresholds)
+                    try:
+                        thresholds = warning_preferences()
+                    except (OSError, ValueError):
+                        thresholds = None
         elif choice < base_items:
             ui.show(progress,tui_relay_reset_progress(lang,execute))
         else:
@@ -1208,7 +1331,7 @@ def tui_relay_overview(execute, ui):
                 refresh = True
 
 
-def tui_navigation(execute,ui):
+def tui_navigation(execute,ui,warning_preferences=None):
     sections = TUI_SECTIONS + (('tui_relay', ()),) if WINDOWS or sys.platform == 'linux' else TUI_SECTIONS
     section = None
     root_selection = action_selection = 0
@@ -1223,7 +1346,7 @@ def tui_navigation(execute,ui):
             root_selection = choice
             section = sections[choice]
             if section[0] == 'tui_relay':
-                tui_relay_overview(execute,ui)
+                tui_relay_overview(execute,ui,warning_preferences)
                 section = None
                 continue
             action_selection = 0
@@ -1248,7 +1371,7 @@ def tui_navigation(execute,ui):
                 ui.run(heading,command)
 
 
-def tui(lang,execute):
+def tui(lang,execute,warning_preferences=None):
     def show(heading,message):
         print(f'\n{heading}\n\n{message}')
         input(f'\n{text("tui_return",ui.lang)} ')
@@ -1282,7 +1405,7 @@ def tui(lang,execute):
 
     ui = SimpleNamespace(lang=lang,choose=choose,show=show,approve=approve,prompt=tui_prompt,run=run_action,plain=plain)
     try:
-        return tui_navigation(execute,ui)
+        return tui_navigation(execute,ui,warning_preferences)
     except EOFError:
         return 0
     except KeyboardInterrupt:
@@ -1416,7 +1539,7 @@ def tui_select(screen,lang,heading,status,items,hint,selected=0):
             return selected
 
 
-def tui_screen(screen,lang,execute):
+def tui_screen(screen,lang,execute,warning_preferences=None):
     def choose(heading,items,*,status='',selected=0,root=False):
         exit_label = text('tui_exit' if root else 'tui_back',ui.lang)
         hint = text('tui_keys' if root else 'tui_section_keys',ui.lang)
@@ -1454,36 +1577,36 @@ def tui_screen(screen,lang,execute):
         return plain(lambda: tui_prompt(label,default))
 
     ui = SimpleNamespace(lang=lang,choose=choose,show=show,approve=approve,prompt=prompt,run=run_action,plain=plain)
-    return tui_navigation(execute,ui)
+    return tui_navigation(execute,ui,warning_preferences)
 
 
-def fullscreen_tui(lang,execute):
+def fullscreen_tui(lang,execute,warning_preferences=None):
     if WINDOWS:
         try:
             screen = WindowsConsole()
             with screen.active():
-                return tui_screen(screen,lang,execute)
+                return tui_screen(screen,lang,execute,warning_preferences)
         except TerminalMaintenance:
             print(text('tui_maintenance',lang),flush=True)
             return 0
         except OSError:
-            return tui(lang,execute)
+            return tui(lang,execute,warning_preferences)
         except KeyboardInterrupt:
             return 130
     try:
         import curses
     except ImportError:
-        return tui(lang,execute)
+        return tui(lang,execute,warning_preferences)
     try:
         curses.setupterm(fd=sys.stdout.fileno())
         if curses.tigetstr('cup'):
             curses.set_escdelay(150)
-            return curses.wrapper(lambda screen: tui_screen(CursesConsole(screen,curses),lang,execute))
+            return curses.wrapper(lambda screen: tui_screen(CursesConsole(screen,curses),lang,execute,warning_preferences))
     except curses.error:
         pass
     except KeyboardInterrupt:
         return 130
-    return tui(lang,execute)
+    return tui(lang,execute,warning_preferences)
 
 
 def tui_main(args,lang,controller):
@@ -1547,7 +1670,10 @@ def tui_main(args,lang,controller):
                     options[3] = value.partition('=')[2]
         return code,output.getvalue()
 
-    return fullscreen_tui(lang,execute)
+    def warning_preferences(values=None, expected=None):
+        return _relay_warning_preferences(controller.directory, values, expected)
+
+    return fullscreen_tui(lang,execute,warning_preferences)
 
 
 def windows_tui_operation(controller,lang,command):

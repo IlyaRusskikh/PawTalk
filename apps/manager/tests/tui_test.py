@@ -417,6 +417,95 @@ raise SystemExit(fullscreen_tui('en',execute))
                         self.assertNotIn(over_limit,'\n'.join(status))
                         self.assertIn(cli.text('tui_relay_live',lang),status)
 
+    def test_relay_warning_thresholds_coalesce_only_current_measured_conditions(self):
+        now = 1796000000000
+        observation = {
+            'observedAtMs': now,
+            'state': {'health': 'degraded', 'reason': 'broker', 'pressure': 'constrained'},
+            'metrics': {'profiles': {'value': 8, 'limit': 10}, 'externalProfiles': {'value': 4, 'limit': 5},
+                        'connections': {'value': 8, 'limit': 10}, 'queueBytes': {'value': 84, 'limit': 100},
+                        'attachmentBytes': {'value': 99}, 'grantRecords': {'value': 99, 'limit': 100}},
+            'disk': {'observedAtMs': now, 'expiresAtMs': now + 100, 'freeBytes': 1000000, 'minimum': 128, 'recovery': 256},
+        }
+        settings = {'profilePercent': 80, 'loadPercent': 80, 'diskFreeMiB': 1}
+        with patch.object(cli.time, 'time_ns', return_value=now * 1000000) as clock:
+            for lang in ('ru', 'en'):
+                with self.subTest(lang=lang):
+                    conditions = tuple(cli.text('tui_relay_warning_' + label, lang)
+                                       for label in ('broker', 'pressure', 'profiles', 'load', 'disk'))
+                    warning = (cli.text('tui_relay_warnings', lang).format(conditions=' · '.join(conditions)),)
+                    self.assertEqual(cli._tui_relay_warnings(observation, settings, lang), warning)
+                    self.assertEqual(cli._tui_relay_warnings(observation, settings, lang), warning)
+                    fixed = cli.text('tui_relay_warnings', lang).format(conditions=' · '.join(conditions[:2]))
+                    self.assertEqual(cli._tui_relay_warnings(observation, cli._RELAY_WARNINGS_DEFAULTS, lang), (fixed,))
+                    self.assertEqual(cli._tui_relay_warnings(observation | {'state': {}, 'metrics': {}, 'disk': None}, settings, lang), ())
+            clock.return_value = (now + 100) * 1000000
+            warning = cli._tui_relay_warnings(observation, settings, 'en')
+            self.assertNotIn(cli.text('tui_relay_warning_disk', 'en'), warning[0])
+            clock.return_value = (now + 5000) * 1000000
+            self.assertEqual(cli._tui_relay_warnings(observation, settings, 'en'), ())
+
+    def test_relay_warning_settings_require_confirmation_and_compare_saved_preferences(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / 'relay-warning-settings.json'
+            preferences = lambda values=None, expected=None: cli._relay_warning_preferences(root, values, expected)
+            initial = preferences()
+            candidate = {'profilePercent': 80, 'loadPercent': 90, 'diskFreeMiB': 256}
+            messages = []
+            ui = SimpleNamespace(lang='en', show=lambda *args: messages.append(args))
+            for values, approved in ((('80', None), True), (('101',), True), (('80', '90', '256'), False)):
+                answers = iter(values)
+                ui.prompt = lambda *_: next(answers)
+                ui.approve = lambda *_: approved
+                cli._tui_relay_edit_warnings(ui, preferences, initial)
+                self.assertFalse(path.exists())
+            answers = iter(('80', '90', '256'))
+            ui.prompt = lambda *_: next(answers)
+            ui.approve = lambda *_: True
+            cli._tui_relay_edit_warnings(ui, preferences, initial)
+            self.assertEqual(preferences(), candidate)
+            self.assertIn(cli.text('tui_relay_warning_settings_saved', 'en'), messages[-1])
+            answers = iter(('70', '70', '128'))
+            cli._tui_relay_edit_warnings(ui, preferences, initial)
+            self.assertEqual(preferences(), candidate)
+            self.assertIn(cli.text('tui_relay_warning_settings_unavailable', 'en'), messages[-1])
+            path.write_text('{"profilePercent":true,"loadPercent":90,"diskFreeMiB":0}', encoding='utf-8')
+            with self.assertRaises(ValueError):
+                preferences()
+
+    def test_relay_warning_preferences_flow_from_resources_to_the_current_overview(self):
+        now = 1796000000000
+        lang = 'en'
+        snapshot = ('checkpoint', 'active', False, False)
+        observation = {'observedAtMs': now, 'metrics': {'profiles': {'value': 8, 'limit': 10}}}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            choices = iter(('overview', 'preferences', 'back', 'exit'))
+            answers = iter(('80', '0', '0'))
+
+            def choose(title, items, *, status, **_):
+                action = next(choices)
+                if action == 'preferences':
+                    self.assertEqual(title, cli.text('tui_relay_capacity_reference', lang))
+                    return items.index(cli.text('tui_relay_warning_settings', lang))
+                if action == 'back':
+                    self.assertEqual(title, cli.text('tui_relay_capacity_reference', lang))
+                    return None
+                self.assertEqual(title, cli.text('tui_relay', lang))
+                warning = cli.text('tui_relay_warnings', lang).format(conditions=cli.text('tui_relay_warning_profiles', lang))
+                if action == 'overview':
+                    self.assertNotIn(warning, status)
+                    return items.index(cli.text('tui_relay_capacity_reference', lang))
+                self.assertIn(warning, status)
+
+            ui = SimpleNamespace(lang=lang, choose=choose, prompt=lambda *_: next(answers), approve=lambda *_: True, show=lambda *_: None)
+            preferences = lambda values=None, expected=None: cli._relay_warning_preferences(root, values, expected)
+            with (patch.object(cli, '_tui_relay_supervisor_read', return_value=(snapshot, observation, None)),
+                  patch.object(cli.time, 'time_ns', return_value=now * 1000000)):
+                cli.tui_relay_overview(lambda *_: (1, ''), ui, preferences)
+            self.assertEqual(preferences()['profilePercent'], 80)
+
     def test_relay_modes_expire_and_do_not_grant_supervisor_actions(self):
         now = 1796000000000
         for windows in (False, True):

@@ -224,6 +224,7 @@ class RelayRuntimeStatusTests(unittest.TestCase):
                               mailboxReadiness='unverified')
                 if measured is not None:
                     result['runtimeObservation'] = measured
-                snapshot, observation = cli._tui_relay_supervisor_read(lambda *_: (0, json.dumps(result)))
+                snapshot, observation, wipe_review = cli._tui_relay_supervisor_read(lambda *_: (0, json.dumps(result)))
                 self.assertEqual(snapshot[0], state)
                 self.assertEqual(observation, measured if state == 'checkpoint' else None)
+                self.assertIsNone(wipe_review)
