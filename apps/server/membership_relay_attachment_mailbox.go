@@ -129,11 +129,17 @@ func (mailbox *relayAttachmentMailbox) reserve(ctx context.Context, binding [32]
 		if mailbox.gate.pausedIngress != nil {
 			return errRelayIngressPaused
 		}
+		checkNew := mailbox.gate.checkNewGrantWork(ctx, tx, now)
+		if mailbox.gate.resourcePressure.constrained(now) {
+			// Preserve an exact retry of a prior reservation. Only a new
+			// allocation would increase the Relay's load while constrained.
+			checkNew = func(string, string) error { return errRelayResourcePressure }
+		}
 		record, err = relaypolicy.ReserveAttachmentChecked(ctx, tx, mailbox.gate.authority.scope, now, mailbox.limits, candidate,
 			relaypolicy.AttachmentRequest{RequestID: input.RequestID, Address: address,
 				SenderGrantID: route.SenderGrantID, RecipientGrantID: route.RecipientGrantID, RouteRevision: route.Revision,
 				ExpiresAt: input.ExpiresAt, CiphertextBytes: input.CiphertextBytes, CiphertextDigest: input.CiphertextDigest},
-			mailbox.gate.checkNewGrantWork(ctx, tx, now))
+			checkNew)
 		return err
 	})
 	if err != nil {

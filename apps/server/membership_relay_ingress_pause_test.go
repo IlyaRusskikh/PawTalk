@@ -165,6 +165,22 @@ func TestStandaloneRelayPausedIngressDrainsAcceptedPackets(t *testing.T) {
 	pressureHigh.Store(true)
 	waitPressure(true)
 	overflowSender := open(activeDial, 0)
+	newUpload := attachmentRequest(strings.Repeat("4", 64), strings.Repeat("9", 64))
+	var busy map[string]string
+	readRelayAttachmentHTTPTestResponse(t, overflowSender.post(t, ctx, newUpload), http.StatusServiceUnavailable, &busy)
+	if busy["error"] != "unavailable" {
+		t.Fatalf("new reservation did not report temporary load pressure: %v", busy)
+	}
+	var retained relayAttachmentHTTPReply
+	readRelayAttachmentHTTPTestResponse(t, overflowSender.post(t, ctx, attachmentRequest(strings.Repeat("1", 64), envelopeID)),
+		http.StatusOK, &retained)
+	if retained.ObjectID != attached.ObjectID || retained.State != "published" {
+		t.Fatalf("pressure changed the exact prior attachment reservation: %+v", retained)
+	}
+	var reserved int
+	if err := fixture.store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM main.relay_attachments`).Scan(&reserved); err != nil || reserved != 2 {
+		t.Fatalf("new reservation changed attachment quota under pressure: %d %v", reserved, err)
+	}
 	readRelayAttachmentHTTPTestResponse(t, overflowSender.request(t, ctx, http.MethodPut, "application/octet-stream", pendingUpload.ObjectID, attachmentBytes),
 		http.StatusServiceUnavailable, nil)
 	active.mailbox.gate.runtime.discardCredential(overflowSender.credential)
@@ -188,6 +204,10 @@ func TestStandaloneRelayPausedIngressDrainsAcceptedPackets(t *testing.T) {
 	}
 	pressureHigh.Store(false)
 	waitPressure(false)
+	readRelayAttachmentHTTPTestResponse(t, sender.post(t, ctx, newUpload), http.StatusOK, &retained)
+	if retained.ObjectID == attached.ObjectID || retained.State != "reserved" {
+		t.Fatalf("pressure recovery did not admit a fresh attachment reservation: %+v", retained)
+	}
 	readRelayAttachmentHTTPTestResponse(t, sender.request(t, ctx, http.MethodPut, "application/octet-stream", attached.ObjectID, attachmentBytes),
 		http.StatusOK, nil)
 	unpublishedID := strings.Repeat("d", 64)
