@@ -202,6 +202,43 @@ app.whenReady().then(async () => {
       assert.equal(await run(`${output}.includes('999')`), false);
       await click(healthTab);
       await until(`${output}.includes(${JSON.stringify(zero)})`, 'Reopening Health issues a fresh observation');
+      await openFixture(language, 'read');
+      await until(`!!${button('Relay', nav)}`, 'Grant view appears before effective-profile replacement');
+      await click('Relay', nav);
+      await until(`${output}.includes('old_profile')`, 'Old actor has a visible protected grant');
+      await run(`(() => {
+        const call = window.desktop.membership;
+        window.desktop.membership = async (action, input) => {
+          if (action === 'connect') {
+            const previous = await call(action, input);
+            return { value: { ...previous.value, profileId: 'f'.repeat(64) } };
+          }
+          if (action === 'relay.operator.access') return new Promise(resolve => { window.completeReboundAccess = resolve; });
+          return call(action, input);
+        };
+        window.refresh(); // Unscoped refresh only: the new effective profile must invalidate the view.
+      })()`);
+      await until('typeof window.completeReboundAccess === "function"', 'Replacement actor gets a fresh Relay scope check');
+      assert.equal(await run(`${output}.includes('old_profile')`), false);
+      assert.equal(await run(`!!${button('Relay', nav)}`), false);
+      await run('window.completeReboundAccess({ value: null })');
+      assert.equal(await run(`!!${button('Relay', nav)}`), false);
+
+      await openFixture(language, 'observe');
+      await until(`!!${button('Relay', nav)}`, 'Existing actor can open its observations');
+      await click('Relay', nav);
+      await until(`${output}.includes(${JSON.stringify(zero)})`, 'Existing actor has a stored observation');
+      await run(`(() => {
+        const call = window.desktop.membership;
+        window.desktop.membership = (action, input) => action === 'relay.operator.access'
+          ? new Promise(resolve => { window.completeRenewedAccess = resolve; }) : call(action, input);
+        window.refresh({ serverId: '1'.repeat(32) });
+      })()`);
+      await until('typeof window.completeRenewedAccess === "function"', 'Scoped membership signal requests a new access check');
+      assert.equal(await run(`${output}.includes(${JSON.stringify(zero)})`), false);
+      assert.equal(await run(`!!${button('Relay', nav)}`), false);
+      await run('window.completeRenewedAccess({ value: null })');
+      assert.equal(await run(`!!${button('Relay', nav)}`), false);
       console.log(`PASS Relay operator settings (${language})`);
     }
   } finally { win.destroy(); }

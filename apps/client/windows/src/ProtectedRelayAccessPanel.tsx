@@ -23,18 +23,31 @@ const results: Record<Mutation, string> = {
 const validProfile = (value: string) => /^[0-9a-f]{64}$/.test(value);
 const requiresDate = (kind: Mutation) => kind === 'expiry' || kind === 'issue';
 
-export function useProtectedRelayAccess(serverId: string, enabled: boolean) {
-  const [result, setResult] = useState<{ serverId: string; view: RelayView }>();
+export function useProtectedRelayAccess(serverId: string, profileId: string | undefined, enabled: boolean) {
+  const [revision, invalidate] = useState(0);
+  const [result, setResult] = useState<{ serverId: string; profileId: string; revision: number; view: RelayView }>();
+  useEffect(() => {
+    if (!enabled || !profileId) return;
+    const changed = window.desktop?.onMembershipChanged?.(event => {
+      if (event?.serverId === serverId && !event.nickname) invalidate(value => value + 1);
+    });
+    const protectedChanged = window.desktop?.onMembershipProtectedEvent?.(event => {
+      if (event.serverId === serverId && (event.type === 'state' || event.type === 'resync' || event.type === 'status')) {
+        invalidate(value => value + 1);
+      }
+    });
+    return () => { changed?.(); protectedChanged?.(); };
+  }, [enabled, profileId, serverId]);
   useEffect(() => {
     setResult(undefined);
-    if (!enabled) return;
+    if (!enabled || !profileId) return;
     let current = true;
     void membership<RelayView | null>('relay.operator.access', { serverId }).then(view => {
-      if (current && view) setResult({ serverId, view });
+      if (current && view) setResult({ serverId, profileId, revision, view });
     }).catch(() => {});
     return () => { current = false; };
-  }, [enabled, serverId]);
-  return enabled && result?.serverId === serverId ? result.view : undefined;
+  }, [enabled, profileId, revision, serverId]);
+  return enabled && result?.serverId === serverId && result.profileId === profileId && result.revision === revision ? result.view : undefined;
 }
 
 const sections = { grants: 'Допуски Relay', health: 'Состояние Relay', audit: 'Аудит Relay' };
