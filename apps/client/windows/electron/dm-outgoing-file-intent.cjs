@@ -6,7 +6,7 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const { inspectImage } = require('../../../../shared/image.mjs');
 const { maxFileBytes } = require('./friends-file-crypto.cjs');
-const { hasWebMDocType, isFriendsVoiceFile, maxVoiceBytes } = require('./friends-voice-file.cjs');
+const { hasMP4Brand, hasWebMDocType, isFriendsVoiceFile, maxVoiceBytes } = require('./friends-file-media.cjs');
 const { persistFriendsSealedFile, readFriendsSealedManifestFromTransaction, verifyFriendsSealedFile } = require('./friends-sealed-file-store.cjs');
 const { projectFileManifest } = require('./dm-history-attachment.cjs');
 const { outgoingFriendsMediaDescriptor } = require('./friends-media-descriptor.cjs');
@@ -27,17 +27,6 @@ const newId = () => randomBytes(32).toString('hex');
 const unavailable = () => Object.assign(new Error('Friends file queue unavailable'), { code: 'DM_FILE_QUEUE_UNAVAILABLE' });
 const intentKey = (profileId, fileId) => `${profileId}.${fileId}`;
 const locatorKey = (profileId, { peerId, messageId }) => `${profileId}.${peerId}.${messageId}`;
-
-function hasMP4Brand(prefix) {
-  if (prefix.length < 16 || prefix.toString('latin1', 4, 8) !== 'ftyp') return false;
-  const boxSize = prefix.readUInt32BE(0);
-  if (boxSize < 16 || boxSize > prefix.length || boxSize % 4 !== 0) return false;
-  if (prefix.toString('latin1', 8, 11) === 'mp4') return true;
-  for (let offset = 16; offset < boxSize; offset += 4) {
-    if (prefix.toString('latin1', offset, offset + 3) === 'mp4') return true;
-  }
-  return false;
-}
 
 // Container signatures categorize the history entry. Playback and preview
 // still apply their own validation to the authenticated bytes.

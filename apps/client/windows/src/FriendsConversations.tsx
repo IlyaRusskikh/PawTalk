@@ -22,6 +22,7 @@ import { MessageText } from './MessageText';
 import { Modal } from './Modal';
 import { PollDialog } from './PollDialog';
 import { Button } from './ui/Button';
+import { VideoViewer } from './VideoViewer';
 import { VoicePlayer } from './VoicePlayer';
 
 export type FriendsHistoryAccess = {
@@ -125,7 +126,10 @@ type AttachmentFeedback = { peerId: string; messageId: string; deliveryToken?: s
   'requesting-copy' | 'request-copy-failed' };
 type AttachmentPreview = FriendsReplyTarget & { peerId: string } &
   ({ status: 'loading' | 'failed' } | { status: 'ready'; src: string; epoch: number });
+type FriendsVideoSelection = FriendsReplyTarget & { peerId: string; viewKind: 'history' | 'conversation'; deliveryToken?: string;
+  name: string; byteCount: number; mediaType: FriendsVideoMediaType; trigger: HTMLButtonElement };
 const previewImageLimit = 16 * 1024 * 1024;
+const previewVideoLimit = 50 * 1024 * 1024;
 const previewImageTypes = new Set(['image/png', 'image/jpeg', 'image/webp']);
 const thumbnailSourceLimit = 2 * 1024 * 1024;
 const recentThumbnailLimit = 4;
@@ -141,8 +145,31 @@ function historyKey({ messageId, direction = 'incoming' }: { messageId: string; 
 
 function canPreviewAttachment(item: HistoryItem | undefined) {
   const file = item?.attachment;
-  return !!file && file.kind !== 'voice' && item.attachmentDownload === undefined && file.bytes > 0 && file.bytes <= previewImageLimit &&
+  return !!file && file.kind !== 'voice' && file.kind !== 'video' && item.attachmentDownload === undefined && file.bytes > 0 && file.bytes <= previewImageLimit &&
     (previewImageTypes.has(file.mediaType) || /\.(?:png|jpe?g|webp)$/i.test(file.name));
+}
+
+function videoAttachmentType(item: HistoryItem | undefined): FriendsVideoMediaType | undefined {
+  const file = item?.attachment;
+  if (!file || file.kind !== 'video' || item.attachmentDownload !== undefined ||
+      !Number.isSafeInteger(file.bytes) || file.bytes < 1 || file.bytes > previewVideoLimit) return;
+  if (file.mediaType === 'video/mp4' && /\.mp4$/i.test(file.name)) return 'video/mp4';
+  if (file.mediaType === 'video/webm' && /\.webm$/i.test(file.name)) return 'video/webm';
+}
+
+function matchesVideoSelection(view: View | null, selection: FriendsVideoSelection) {
+  if (!view || view.kind !== selection.viewKind || view.status !== 'ready' || view.peerId !== selection.peerId ||
+      view.deliveryToken !== selection.deliveryToken) return false;
+  const item = view.items.find(row => historyKey(row) === historyKey(selection));
+  return !!item?.attachment && videoAttachmentType(item) === selection.mediaType &&
+    item.attachment.name === selection.name && item.attachment.bytes === selection.byteCount;
+}
+
+function releaseVideoSource(element: HTMLVideoElement | null) {
+  if (!element?.hasAttribute('src')) return;
+  element.pause();
+  element.removeAttribute('src');
+  element.load();
 }
 
 function voiceAttachmentType(item: HistoryItem | undefined): FriendsVoiceMediaType | undefined {
@@ -345,6 +372,10 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
   const [attachmentFeedback, setAttachmentFeedback] = useState<AttachmentFeedback | null>(null);
   const [attachmentTime, setAttachmentTime] = useState(Date.now);
   const [attachmentPreview, setAttachmentPreview] = useState<AttachmentPreview | null>(null);
+  const [videoSelection, setVideoSelection] = useState<FriendsVideoSelection>();
+  const activeVideo = useRef<FriendsVideoSelection>(undefined);
+  const previewVideo = useRef<HTMLVideoElement | null>(null);
+  const videoUrl = useRef<string>(undefined);
   const [showThumbnails, setShowThumbnails] = useState(() => showSessionThumbnails);
   const [attachmentRetryFeedback, setAttachmentRetryFeedback] = useState<AttachmentRetryFeedback | null>(null);
   const [textRetryFailure, setTextRetryFailure] = useState<{ token: string; messageId: string }>();
@@ -425,6 +456,22 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
     retireAttachmentPreview();
     setAttachmentPreview(null);
   }, [retireAttachmentPreview]);
+  const bindVideo = useCallback((element: HTMLVideoElement | null) => {
+    if (previewVideo.current !== element) releaseVideoSource(previewVideo.current);
+    previewVideo.current = element;
+  }, []);
+  const retireVideo = useCallback(() => {
+    activeVideo.current = undefined;
+    releaseVideoSource(previewVideo.current);
+    if (videoUrl.current) {
+      URL.revokeObjectURL(videoUrl.current);
+      videoUrl.current = undefined;
+    }
+  }, []);
+  const clearVideo = useCallback(() => {
+    retireVideo();
+    setVideoSelection(undefined);
+  }, [retireVideo]);
   const thumbnailConversation = view?.kind === 'conversation' && view.status === 'ready' ? view : null;
   const thumbnailPeerId = thumbnailConversation?.peerId;
   const thumbnailItems = thumbnailConversation?.items;
@@ -440,7 +487,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
   }, [thumbnailPeerId, thumbnailItems]);
   const { sources: thumbnails, clear: clearThumbnails, bindImage: bindThumbnail } = useFriendsAttachmentThumbnails({
     peerId: thumbnailPeerId, viewToken: thumbnailConversation?.deliveryToken, rows: thumbnailRows, preview: previewAttachment,
-    enabled: showThumbnails, paused: attachmentPreview !== null && attachmentPreview.status !== 'failed',
+    enabled: showThumbnails, paused: !!videoSelection || attachmentPreview !== null && attachmentPreview.status !== 'failed',
   });
 
   const attachmentRows = view && view.kind !== 'list' && view.status === 'ready' ? view.items : undefined;
@@ -466,6 +513,10 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
       clearAttachmentPreview();
     }
   }, [attachmentPreview, clearAttachmentPreview, previewAttachment, view]);
+  useLayoutEffect(() => {
+    if (videoSelection && (!previewAttachment || !matchesVideoSelection(view, videoSelection))) clearVideo();
+  }, [videoSelection, clearVideo, previewAttachment, view]);
+  useLayoutEffect(() => retireVideo, [retireVideo]);
 
   const canReply = !!(view?.kind === 'conversation' && view.status === 'ready' && view.canReply && send &&
     view.sendToken && view.draftToken && saveDraft);
@@ -544,6 +595,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
       setCopyError(false);
       setAttachmentFeedback(null);
       clearAttachmentPreview();
+      clearVideo();
       clearThumbnails();
       setAttachmentRetryFeedback(null);
       setInteractiveFeedback(undefined);
@@ -610,7 +662,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
       window.removeEventListener('blur', clear);
       document.removeEventListener('visibilitychange', visibilityChanged);
     };
-  }, [clearAttachmentPreview, clearThumbnails, onClear, open, resume]);
+  }, [clearAttachmentPreview, clearThumbnails, clearVideo, onClear, open, resume]);
 
   useLayoutEffect(() => {
     if (screen) heading.current?.focus();
@@ -809,6 +861,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
     setCopyError(false);
     setAttachmentFeedback(null);
     clearAttachmentPreview();
+    clearVideo();
     clearThumbnails();
     setAttachmentRetryFeedback(null);
     setInteractiveFeedback(undefined);
@@ -831,7 +884,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
     setRelationshipAction(null);
     setBookmarkError(false);
     setView(null);
-  }, [clearAttachmentPreview, clearThumbnails]);
+  }, [clearAttachmentPreview, clearThumbnails, clearVideo]);
 
   useLayoutEffect(() => {
     liveView.current = view;
@@ -1024,6 +1077,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
 
   async function load(next: View, provision?: FriendsHistoryAccess['initialize']) {
     if (pending.current || writeInFlight.current || searchInFlight.current || document.hidden || !document.hasFocus()) return;
+    clearVideo();
     pending.current = true;
     const current = ++request.current;
     setImmediateRemovalError(false);
@@ -1524,6 +1578,70 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
     });
     if (result.status !== 'ready' && raw) new Uint8Array(raw).fill(0);
     return result;
+  }
+
+  function openVideo(item: HistoryItem, trigger: HTMLButtonElement) {
+    if (!previewAttachment || !view || view.kind === 'list' || view.status !== 'ready' || activeVideo.current ||
+        pending.current || writeInFlight.current || searchInFlight.current || document.hidden || !document.hasFocus()) return;
+    const mediaType = videoAttachmentType(item);
+    if (!mediaType || !item.attachment) return;
+    const selection: FriendsVideoSelection = { peerId: view.peerId, viewKind: view.kind, deliveryToken: view.deliveryToken,
+      messageId: item.messageId, direction: item.direction ?? 'incoming', name: item.attachment.name,
+      byteCount: item.attachment.bytes, mediaType, trigger };
+    if (!matchesVideoSelection(liveView.current, selection)) return;
+    clearAttachmentPreview();
+    activeVideo.current = selection;
+    setVideoSelection(selection);
+  }
+
+  function isCurrentVideo(selection: FriendsVideoSelection) {
+    return activeVideo.current === selection && !document.hidden && document.hasFocus() &&
+      matchesVideoSelection(liveView.current, selection);
+  }
+
+  function closeVideo(selection: FriendsVideoSelection) {
+    if (activeVideo.current !== selection) return;
+    const restoreFocus = isCurrentVideo(selection);
+    const epoch = liveEpoch.current;
+    clearVideo();
+    if (restoreFocus) window.setTimeout(() => {
+      if (!activeVideo.current && epoch === liveEpoch.current && !document.hidden && document.hasFocus() &&
+          selection.trigger.isConnected && matchesVideoSelection(liveView.current, selection)) {
+        selection.trigger.focus({ preventScroll: true });
+      }
+    }, 0);
+  }
+
+  async function loadVideo(selection: FriendsVideoSelection) {
+    const error = () => Error(t('Не удалось воспроизвести видео.'));
+    if (!previewAttachment || !isCurrentVideo(selection)) throw error();
+    const { peerId, messageId, direction, mediaType, byteCount } = selection;
+    let raw: ArrayBuffer | undefined;
+    try {
+      const result = await runHistoryOperation(async () => {
+        if (!isCurrentVideo(selection)) return { status: 'unavailable' as const };
+        const response = await previewAttachment({ peerId, messageId, ...(direction === 'outgoing' && { direction }) });
+        if (response.status === 'ready' && response.bytes instanceof ArrayBuffer) raw = response.bytes;
+        return response;
+      });
+      if (!isCurrentVideo(selection) || result.status !== 'ready' || !('kind' in result) || result.kind !== 'video' ||
+          result.mediaType !== mediaType || !raw || raw.byteLength !== byteCount || raw.byteLength > previewVideoLimit) {
+        throw error();
+      }
+      const url = URL.createObjectURL(new Blob([raw], { type: mediaType }));
+      if (videoUrl.current) URL.revokeObjectURL(videoUrl.current);
+      videoUrl.current = url;
+      return url;
+    } finally {
+      if (raw) new Uint8Array(raw).fill(0);
+    }
+  }
+
+  async function saveVideo(selection: FriendsVideoSelection) {
+    if (!saveAttachment || selection.direction !== 'incoming' || !isCurrentVideo(selection)) return false;
+    const result = await runHistoryOperation(() => saveAttachment({ peerId: selection.peerId, messageId: selection.messageId }));
+    if (result.status === 'unavailable' || result.status === 'none') throw Error(t('Не удалось сохранить файл.'));
+    return result.status === 'saved';
   }
 
   function queueAttachmentAndRefresh(selected: HistoryView, token: string, queue: () => Promise<FriendsAttachmentQueueResult>,
@@ -2233,13 +2351,15 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
               const canSaveAttachment = !!(item.direction !== 'outgoing' && item.attachment && item.attachmentDownload === undefined &&
                 saveAttachment && view.status === 'ready');
               const canPreview = previewAttachment && view.status === 'ready' && canPreviewAttachment(item);
+              const canViewVideo = previewAttachment && view.status === 'ready' && videoAttachmentType(item);
               const canDownload = item.direction !== 'outgoing' && item.attachment && downloadStatus === 'remote' &&
                 view.kind === 'conversation' && view.status === 'ready' && downloadAttachment;
               const canRecoverAttachment = item.direction !== 'outgoing' && item.attachment && downloadStatus === 'expired' &&
                 item.attachmentRecoveryAvailable === true && view.kind === 'conversation' && view.status === 'ready' && view.deliveryToken && downloadAttachment;
               const rowHasActions = item.direction === 'outgoing' ?
-                canPreview || (view.kind === 'conversation' && (canReply || item.deliveryStatus || canRemoveMessage(view, item))) :
-                canDownload || canRecoverAttachment || canSaveAttachment || canPreview || canReply || (setBookmark && view.status === 'ready') || canRemoveMessage(view, item);
+                canPreview || canViewVideo || (view.kind === 'conversation' && (canReply || item.deliveryStatus || canRemoveMessage(view, item))) :
+                canDownload || canRecoverAttachment || canSaveAttachment || canPreview || canViewVideo || canReply ||
+                  (setBookmark && view.status === 'ready') || canRemoveMessage(view, item);
               const contextHandlers = {
                 tabIndex: ((copyText && item.text) || (setSharedPin && sharedPins.states?.has(key))) &&
                   view.status === 'ready' && !rowHasActions ? 0 : -1,
@@ -2289,7 +2409,9 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
                   disabled={writingConversation || searching}
                   loadPreview={() => loadCurrentVoice(view.peerId, { messageId: item.messageId, direction: item.direction ?? 'incoming' }, voiceType)}/>}
                 {thumbnail && <FriendsAttachmentThumbnail thumbnail={thumbnail} bindImage={bindThumbnail}/>}
-                {(canDownload || canRecoverAttachment || canSaveAttachment || canPreview) && <div className="friends-attachment-actions">
+                {(canDownload || canRecoverAttachment || canSaveAttachment || canPreview || canViewVideo) && <div className="friends-attachment-actions">
+                  {canViewVideo && <Button type="button" aria-haspopup="dialog" aria-disabled={writingConversation || searching || undefined}
+                    onClick={event => openVideo(item, event.currentTarget)}>{t('Просмотр видео')}</Button>}
                   {canDownload && <Button type="button" aria-disabled={writingConversation || searching || undefined}
                     onClick={event => requestCurrentAttachmentDownload(item.messageId, event.currentTarget, false)}>{t('Загрузить файл')}</Button>}
                   {canRecoverAttachment && <Button type="button" aria-disabled={writingConversation || searching || undefined}
@@ -2483,6 +2605,11 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
       {bookmarksOpen && <FriendsConversationBookmarks list={readCurrentBookmarks}
         remove={setBookmark && (target => changeBookmark(target, false, true))}
         onOpen={openBookmarkedMessage} onClear={onClear} onClose={closeBookmarks}/>}
+      {videoSelection && matchesVideoSelection(view, videoSelection) && <VideoViewer
+        allowDownload={videoSelection.direction === 'incoming' && !!saveAttachment}
+        videoRef={bindVideo} onClose={() => closeVideo(videoSelection)}
+        items={[{ id: historyKey(videoSelection), name: videoSelection.name, load: () => loadVideo(videoSelection),
+          ...(videoSelection.direction === 'incoming' && saveAttachment && { downloadOriginal: () => saveVideo(videoSelection) }) }]}/>}
       {listSharedPins && pinListOpen && <FriendsSharedPinList key={pinListOpen.token} onClear={onClear}
         list={cursor => listSharedPins({ peerId: pinListOpen.peerId, token: pinListOpen.token, cursor })}
         onClose={() => {

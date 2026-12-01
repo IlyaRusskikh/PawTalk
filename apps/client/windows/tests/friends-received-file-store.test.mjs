@@ -116,6 +116,40 @@ test('image preview returns only authenticated supported image content in memory
   assert.equal(await preview({ manifest: oversized.manifest }), null);
 });
 
+test('video preview requires authenticated container bytes and keeps audio-only WebM out of the player', async t => {
+  const f = await fixture(t);
+  const mp4 = Buffer.from('00000018667479706d7034320000000069736f6d6d703432', 'hex');
+  const webm = Buffer.from('1a45dfa3874282847765626d18538067ff1654ae6b8cae8a8381018685565f565038', 'hex');
+  const audio = Buffer.from('1a45dfa3874282847765626d18538067ff1654ae6b8dae8b8381028686415f4f505553', 'hex');
+  for (const [payload, mediaType, originalName, playable] of [
+    [mp4, 'video/mp4', 'fixture.mp4', true],
+    [webm, 'video/webm', 'fixture.webm', true],
+    [audio, 'video/webm', 'fixture.webm', false],
+    [webm, 'video/mp4', 'fixture.mp4', false],
+  ]) {
+    const sealed = await f.seal(payload, { kind: 'video', mediaType, originalName });
+    const input = { directory: f.directory, address, manifest: sealed.manifest, requireCurrent: () => true };
+    await f.persist({ manifest: sealed.manifest, download: ({ consume }) => consume(sealed.blob) });
+    const video = await previewReceivedFriendsFile(input);
+    if (playable) {
+      assert.equal(video.kind, 'video');
+      assert.equal(video.mediaType, mediaType);
+      assert.deepEqual(Buffer.from(video.bytes), payload);
+    } else assert.equal(video, null);
+    assert.equal(await thumbnailReceivedFriendsFile(input, { createFromBuffer: () => assert.fail('video thumbnail') }), null);
+    const [name] = await fs.readdir(f.directory);
+    const file = path.join(f.directory, name);
+    if (playable) {
+      assert.deepEqual(await fs.readFile(file), sealed.blob);
+      const corrupt = Buffer.from(sealed.blob);
+      corrupt[corrupt.length - 1] ^= 1;
+      await fs.writeFile(file, corrupt);
+      await assert.rejects(previewReceivedFriendsFile(input), { code: 'FRIENDS_FILE_INTEGRITY' });
+    }
+    await fs.unlink(file);
+  }
+});
+
 test('automatic thumbnails reject generic, oversized, corrupt and high-pixel sources before native decode', async t => {
   const f = await fixture(t);
   const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aR5sAAAAASUVORK5CYII=', 'base64');

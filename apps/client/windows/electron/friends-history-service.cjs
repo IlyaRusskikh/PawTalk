@@ -20,7 +20,8 @@ const { readStoredDMOutgoingFile, retryFriendsFileIntent, queueFriendsFileRecove
 const { DMTransactionalState } = require('./dm-transactional-state.cjs');
 const { projectHistoryAttachment } = require('./dm-history-attachment.cjs');
 const { maxFriendsThumbnailBytes } = require('./friends-received-file-store.cjs');
-const { isFriendsVoiceMedia, maxVoiceBytes } = require('./friends-voice-file.cjs');
+const { maxFileBytes } = require('./friends-file-crypto.cjs');
+const { isFriendsVideoMedia, isFriendsVoiceMedia, maxVoiceBytes } = require('./friends-file-media.cjs');
 const { readFriendsInteractiveHistorySnapshot } = require('./friends-interactive-history.cjs');
 const { validateFriendsInteractiveJournalLimits } = require('./friends-interactive-journal.cjs');
 const { FriendsPairStore, normalizeContactAlias, normalizeFriendsDirectoryQuery, validDraftText } = require('./friends-pair-store.cjs');
@@ -412,13 +413,12 @@ function readVoiceAttachmentSelection(input) {
 }
 
 function validAttachmentPreview(preview, thumbnail) {
-  if (preview?.kind === 'voice') {
-    return !thumbnail && isFriendsVoiceMedia(preview.mediaType) && preview.bytes instanceof ArrayBuffer &&
-      preview.bytes.byteLength > 0 && preview.bytes.byteLength <= maxVoiceBytes;
-  }
-  const validType = thumbnail ? preview?.mediaType === 'image/png' : attachmentPreviewMedia.includes(preview?.mediaType);
-  return validType && preview.bytes instanceof ArrayBuffer && preview.bytes.byteLength > 0 &&
-    preview.bytes.byteLength <= (thumbnail ? maxFriendsThumbnailBytes : maxAttachmentPreviewBytes);
+  if (!(preview?.bytes instanceof ArrayBuffer) || preview.bytes.byteLength === 0) return false;
+  const length = preview.bytes.byteLength;
+  if (thumbnail) return preview.kind === undefined && preview.mediaType === 'image/png' && length <= maxFriendsThumbnailBytes;
+  if (preview.kind === 'voice') return isFriendsVoiceMedia(preview.mediaType) && length <= maxVoiceBytes;
+  if (preview.kind === 'video') return isFriendsVideoMedia(preview.mediaType) && length <= maxFileBytes;
+  return preview.kind === undefined && attachmentPreviewMedia.includes(preview.mediaType) && length <= maxAttachmentPreviewBytes;
 }
 
 function clearAttachmentPreview(preview) {
@@ -1337,7 +1337,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       });
       if (!requireCurrent()) return { status: 'locked' };
       handedOff = true;
-      return { status: 'ready', mediaType: preview.mediaType, bytes: preview.bytes, ...(preview.kind === 'voice' && { kind: 'voice' }) };
+      return { status: 'ready', mediaType: preview.mediaType, bytes: preview.bytes, ...(preview.kind !== undefined && { kind: preview.kind }) };
     } catch (error) {
       if (controller?.signal.reason === thumbnailSuperseded) return { status: 'unavailable' };
       if (error instanceof AttachmentActionStopped) return { status: error.status };
@@ -4299,7 +4299,7 @@ function registerFriendsHistoryIPC({ ipcMain, authorized, history, clipboard, ca
       if (!confirm() || !mayReply()) return { status: 'locked' };
       if (result?.status === 'ready' && validAttachmentPreview(result, selection.thumbnail)) {
         handedOff = true;
-        return { status: 'ready', mediaType: result.mediaType, bytes: result.bytes, ...(result.kind === 'voice' && { kind: 'voice' }) };
+        return { status: 'ready', mediaType: result.mediaType, bytes: result.bytes, ...(result.kind !== undefined && { kind: result.kind }) };
       }
       return { status: ['none', 'locked'].includes(result?.status) ? result.status : 'unavailable' };
     } finally {

@@ -482,6 +482,34 @@ test('attachment preview IPC accepts only exact address fields and suppresses st
   assert.equal(calls.length, 5);
 });
 
+test('ordinary video preview IPC forwards typed bytes and wipes stale or oversized responses', async () => {
+  const target = { peerId: 'e'.repeat(64), messageId: 'd'.repeat(64) };
+  let live = true;
+  const oversized = new Uint8Array(50 * 1024 * 1024 + 1);
+  oversized[0] = 8;
+  oversized[oversized.length - 1] = 9;
+  const stale = Uint8Array.of(7);
+  const video = Uint8Array.of(6);
+  const replies = [video, oversized, stale];
+  const setup = fixture(undefined, () => live, undefined, {
+    capture: () => ({ confirm: () => live }),
+    async preview(input) {
+      assert.deepEqual(input, target);
+      const source = replies.shift();
+      if (source === stale) live = false;
+      return { status: 'ready', kind: 'video', mediaType: 'video/webm', bytes: source.buffer, path: 'private locator' };
+    },
+  });
+  assert.deepEqual(await setup.previewAttachment(target), {
+    status: 'ready', kind: 'video', mediaType: 'video/webm', bytes: video.buffer,
+  });
+  assert.deepEqual(await setup.previewAttachment(target), { status: 'unavailable' });
+  assert.equal(oversized[0], 0);
+  assert.equal(oversized[oversized.length - 1], 0);
+  assert.deepEqual(await setup.previewAttachment(target), { status: 'locked' });
+  assert.deepEqual(stale, Uint8Array.of(0));
+});
+
 test('attachment thumbnail IPC accepts only literal true and a bounded PNG response', async () => {
   const target = { peerId: 'e'.repeat(64), messageId: 'd'.repeat(64), thumbnail: true };
   const responses = [

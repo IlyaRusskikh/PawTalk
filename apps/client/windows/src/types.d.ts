@@ -79,10 +79,13 @@ type FriendsReplyPreview = FriendsReplyTarget & ({ status: 'available'; preview:
 type FriendsAttachment = { name: string; bytes: number; mediaType: string; kind: 'file' | 'image' | 'video' | 'voice' };
 type FriendsAttachmentSaveResult = { status: 'saved' | 'cancelled' | 'none' | 'locked' | 'unavailable' };
 type FriendsVoiceMediaType = 'audio/webm' | 'audio/ogg';
+type FriendsVideoMediaType = 'video/mp4' | 'video/webm';
 type FriendsAttachmentPreviewResult = {
   status: 'ready'; mediaType: 'image/png' | 'image/jpeg' | 'image/webp'; bytes: ArrayBuffer;
 } | {
   status: 'ready'; kind: 'voice'; mediaType: FriendsVoiceMediaType; bytes: ArrayBuffer;
+} | {
+  status: 'ready'; kind: 'video'; mediaType: FriendsVideoMediaType; bytes: ArrayBuffer;
 } | { status: 'none' | 'unavailable' | 'locked' };
 type FriendsAttachmentQueueResult = { status: 'queued' | 'cancelled' | 'none' | 'locked' | 'unavailable' };
 type FriendsAttachmentRetryResult = { status: 'queued' | 'none' | 'locked' | 'unavailable' };

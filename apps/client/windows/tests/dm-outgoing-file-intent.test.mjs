@@ -300,7 +300,8 @@ test('native queue and media search retain byte-derived attachment types after S
     }
     const preview = await previewReceivedFriendsFile({ directory: f.directory, manifest, direction: 'outgoing',
       requireCurrent: () => true });
-    if (kind === 'image') {
+    if (kind === 'image' || (kind === 'video' && mediaType === 'video/mp4')) {
+      if (kind === 'video') assert.equal(preview.kind, 'video');
       assert.equal(preview.mediaType, mediaType);
       assert.deepEqual(Buffer.from(preview.bytes), bytes);
     } else {

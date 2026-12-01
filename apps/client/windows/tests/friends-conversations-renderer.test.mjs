@@ -5297,8 +5297,132 @@ async function runFriendsVoiceActions() {
   }
 }
 
+async function runFriendsVideoActions() {
+  const host = document.createElement('div');
+  document.body.append(host);
+  const renderer = createRoot(host);
+  const restores = [];
+  function override(target, name, value) {
+    const original = Object.getOwnPropertyDescriptor(target, name);
+    Object.defineProperty(target, name, { configurable:true, value });
+    restores.push(() => original ? Object.defineProperty(target, name, original) : delete target[name]);
+  }
+  const opens = [], reads = [], saves = [], urls = [], revoked = [], played = [], cleared = [];
+  const clears = new Set();
+  const bytes = [0, 0, 0, 20, 102, 116, 121, 112];
+  const messageId = 'c'.repeat(64);
+  const mp4 = { name:'Local movie.mp4', mediaType:'video/mp4', bytes:bytes.length, kind:'video' };
+  const webm = { ...mp4, name:'Sent movie.webm', mediaType:'video/webm' };
+  const message = (id, attachment, fields) => ({ messageId:id.repeat(64), text:attachment.name,
+    sequence:5, attachment, ...fields });
+  const page = { status:'ready', peerId, nextCursor:null, items:[
+    message('c', mp4),
+    message('c', webm, { direction:'outgoing', sequence:null, sentAtMs:5 }),
+    message('d', { ...mp4, name:'Remote.mp4' }, { attachmentDownload:'remote' }),
+    message('e', { ...mp4, name:'Wrong suffix.webm' }),
+    message('f', { ...mp4, name:'Not a video.mp4', kind:'file' }),
+    message('a', { ...mp4, name:'Too large.mp4', bytes:50 * 1024 * 1024 + 1 }),
+  ] };
+  const props = {
+    list: () => { throw Error('Video opened an unrelated list'); },
+    read: () => { throw Error('Video opened unrelated history'); },
+    open: (...args) => deferred(opens, args),
+    previewAttachment: (...args) => deferred(reads, args),
+    saveAttachment: (...args) => deferred(saves, args),
+    runConversationOperation: operation => operation(),
+    onClear(callback) { clears.add(callback); return () => clears.delete(callback); },
+  };
+  override(window, 'AudioContext', class {
+    async resume() {}
+    async close() {}
+    createMediaElementSource() { return { connect() {}, disconnect() {} }; }
+    createGain() { return { gain:{ value:0 }, connect() {}, disconnect() {} }; }
+  });
+  override(HTMLMediaElement.prototype, 'play', async function() { played.push(this.getAttribute('src')); });
+  override(HTMLMediaElement.prototype, 'pause', function() {});
+  override(HTMLMediaElement.prototype, 'load', function() { cleared.push(this.hasAttribute('src')); });
+  const realCreate = URL.createObjectURL.bind(URL);
+  const realRevoke = URL.revokeObjectURL.bind(URL);
+  override(URL, 'createObjectURL', blob => {
+    const url = realCreate(blob);
+    urls.push({ type:blob.type, url });
+    return url;
+  });
+  override(URL, 'revokeObjectURL', url => { revoked.push(url); realRevoke(url); });
+  const render = notificationTarget => renderer.render(createElement(FriendsConversations, { ...props, notificationTarget }));
+  const dialog = () => document.querySelector('dialog.video-dialog[open]');
+  const row = name => [...host.querySelectorAll('.friends-attachment')].find(item => item.querySelector('bdi').textContent === name);
+  const viewButton = name => row(name)?.querySelector('button[aria-haspopup="dialog"]');
+  const close = () => dialog().querySelector('button[aria-label="Закрыть"]').click();
+  try {
+    render({ peerId, messageId });
+    const opening = await request(opens, 0, [peerId, null]);
+    render();
+    opening.resolve(page);
+    const trigger = await until(() => viewButton(mp4.name), 'Available MP4 did not offer video');
+    check(viewButton(webm.name) && !viewButton('Remote.mp4') && !viewButton('Wrong suffix.webm') &&
+      !viewButton('Not a video.mp4') && !viewButton('Too large.mp4') && reads.length === 0 && !dialog(),
+      'Video read ran before explicit open or offered an invalid local asset');
+    trigger.click();
+    const incoming = await request(reads, 0, [{ peerId, messageId }]);
+    const good = new Uint8Array(bytes);
+    incoming.resolve({ status:'ready', kind:'video', mediaType:'video/mp4', bytes:good.buffer });
+    await until(() => played.length === 1 && dialog()?.querySelector('video').getAttribute('src') === played[0],
+      'Authorized local MP4 did not reach the shared viewer');
+    check(urls.length === 1 && urls[0].type === 'video/mp4' && good.every(byte => byte === 0) &&
+      !dialog().querySelector('[download], .video-next, .video-previous'), 'Video retained bytes or offered unintended direct download/neighbor');
+    dialog().querySelector('button[aria-label="Скачать оригинал"]').click();
+    (await request(saves, 0, [{ peerId, messageId }])).resolve({ status:'cancelled' });
+    await until(() => !dialog().querySelector('button[aria-label="Скачать оригинал"]').disabled, 'Native video save did not settle');
+    const media = dialog().querySelector('video');
+    close();
+    await until(() => !dialog() && document.activeElement === trigger && revoked.includes(urls[0].url),
+      'Closing video retained its object URL or failed to restore trigger focus');
+    check(!media.hasAttribute('src') && cleared.includes(false), 'Closing did not release the media element source');
+
+    viewButton(webm.name).click();
+    const outgoing = await request(reads, 1, [{ peerId, messageId, direction:'outgoing' }]);
+    const mismatch = new Uint8Array(bytes);
+    outgoing.resolve({ status:'ready', kind:'video', mediaType:'video/mp4', bytes:mismatch.buffer });
+    await until(() => dialog()?.querySelector('[role=alert]') && mismatch.every(byte => byte === 0),
+      'Mismatched WebM response played or retained its bytes');
+    check(!dialog().querySelector('[download], button[aria-label="Скачать оригинал"]') && urls.length === 1 && played.length === 1,
+      'Outgoing video exposed unapproved save or played a mismatched reply');
+    close();
+    await until(() => !dialog(), 'Outgoing video did not close');
+
+    viewButton(webm.name).click();
+    const webmResult = await request(reads, 2, [{ peerId, messageId, direction:'outgoing' }]);
+    const webmBytes = new Uint8Array(bytes);
+    webmResult.resolve({ status:'ready', kind:'video', mediaType:'video/webm', bytes:webmBytes.buffer });
+    await until(() => played.length === 2, 'Authorized outgoing WebM did not play');
+    const outgoingMedia = dialog().querySelector('video');
+    window.dispatchEvent(new Event('blur'));
+    await until(() => !dialog() && revoked.includes(urls[1].url) && !outgoingMedia.hasAttribute('src'),
+      'Blur retained a video source or failed to revoke its URL');
+    check(document.activeElement !== trigger && !host.querySelector('.friends-attachment'), 'Blur restored stale video focus or history');
+
+    render({ peerId:secondPeer, messageId });
+    const switched = await request(opens, 1, [secondPeer, null]);
+    render();
+    switched.resolve({ ...page, peerId:secondPeer });
+    (await until(() => viewButton(mp4.name), 'New peer video did not become available')).click();
+    const late = await request(reads, 3, [{ peerId:secondPeer, messageId }]);
+    for (const clear of [...clears]) clear();
+    const lateBytes = new Uint8Array(bytes);
+    late.resolve({ status:'ready', kind:'video', mediaType:'video/mp4', bytes:lateBytes.buffer });
+    await until(() => !dialog() && lateBytes.every(byte => byte === 0), 'Lock left a pending video or its source bytes');
+    check(urls.length === 2 && played.length === 2 && reads.length === 4 && saves.length === 1,
+      'A stale video reply reopened playback, fetched a neighbor, or issued a native save');
+  } finally {
+    flushSync(() => renderer.unmount());
+    for (const restore of restores.reverse()) restore();
+    host.remove();
+  }
+}
+
 const result = document.getElementById('test-result');
-run().then(runInteractiveCardActions).then(runInteractiveCreationForms).then(runFirstContactActions).then(runOwnInvitationActions).then(runPeerProfileActions).then(runFirstDeviceUnavailable).then(runIdentityRecovery).then(runNotificationTargetNavigation).then(runWindowsNotificationAvailability).then(runAuthenticatedTextMutationActions).then(runFriendsTypingLifecycle).then(runSharedPinsActions).then(runFriendsVoiceActions).then(() => {
+run().then(runInteractiveCardActions).then(runInteractiveCreationForms).then(runFirstContactActions).then(runOwnInvitationActions).then(runPeerProfileActions).then(runFirstDeviceUnavailable).then(runIdentityRecovery).then(runNotificationTargetNavigation).then(runWindowsNotificationAvailability).then(runAuthenticatedTextMutationActions).then(runFriendsTypingLifecycle).then(runSharedPinsActions).then(runFriendsVoiceActions).then(runFriendsVideoActions).then(() => {
   result.textContent = 'FRIENDS_RENDERER_PASS';
 }, error => {
   result.textContent = 'FRIENDS_RENDERER_FAIL: ' + error.message;
@@ -5344,9 +5468,9 @@ test('Friends renderer only shows current list and addressed history while open'
         '--headless=new', '--disable-gpu', '--disable-background-networking', '--disable-sync',
         '--no-first-run', '--no-default-browser-check', '--disable-extensions', '--no-proxy-server',
         '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1',
-        // The combined flow now includes reporting and an actual typing-expiry
-        // wait. Leave room for both without changing per-action deadlines.
-        `--user-data-dir=${path.join(directory, 'browser-profile')}`, '--dump-dom', '--virtual-time-budget=36000',
+        // The combined flow includes typing expiry and isolated media lifecycles.
+        // Give the full journey room without changing per-action deadlines.
+        `--user-data-dir=${path.join(directory, 'browser-profile')}`, '--dump-dom', '--virtual-time-budget=42000',
         `http://127.0.0.1:${port}${fixturePath}`,
       ], { cwd: appDirectory, windowsHide: true, stdio: ['ignore', outputFile, errorFile] });
     } finally {

@@ -1,8 +1,21 @@
 'use strict';
 
+const { maxFileBytes } = require('./friends-file-crypto.cjs');
+
 const maxVoiceBytes = 1_900_000;
 const maxHeaderBytes = 64 * 1024;
 const voiceMedia = ['audio/webm', 'audio/ogg'];
+
+function hasMP4Brand(prefix) {
+  if (prefix.length < 16 || prefix.toString('latin1', 4, 8) !== 'ftyp') return false;
+  const boxSize = prefix.readUInt32BE(0);
+  if (boxSize < 16 || boxSize > prefix.length || boxSize % 4 !== 0) return false;
+  if (prefix.toString('latin1', 8, 11) === 'mp4') return true;
+  for (let offset = 16; offset < boxSize; offset += 4) {
+    if (prefix.toString('latin1', offset, offset + 3) === 'mp4') return true;
+  }
+  return false;
+}
 
 function ebmlWidth(firstByte) {
   return firstByte ? Math.clz32(firstByte) - 23 : 0;
@@ -49,39 +62,60 @@ function hasWebMDocType(bytes) {
   return matched;
 }
 
-function webMVoiceTrack(bytes, track) {
-  let audio;
-  let opus;
+function readWebMTrack(bytes, track) {
+  let type;
+  let codec;
   for (let offset = track.data; offset < track.end;) {
     const element = readEbmlElement(bytes, offset, track.end);
-    if (!element) return false;
-    const value = bytes.subarray(element.data, element.end);
+    if (!element) return null;
     if (element.id === 0x83) {
-      if (audio !== undefined) return false;
-      audio = value.length === 1 && value[0] === 2;
+      if (type !== undefined || element.end - element.data !== 1) return null;
+      type = bytes[element.data];
     } else if (element.id === 0x86) {
-      if (opus !== undefined) return false;
-      opus = value.toString('latin1') === 'A_OPUS';
+      if (codec !== undefined || element.end - element.data > 32) return null;
+      codec = bytes.toString('latin1', element.data, element.end);
     }
     offset = element.end;
   }
-  return audio === true && opus === true;
+  return { type, codec };
 }
 
-function hasWebMVoiceHeader(bytes) {
-  if (!hasWebMDocType(bytes)) return false;
+function readWebMTracks(bytes) {
+  if (!hasWebMDocType(bytes.subarray(0, maxHeaderBytes))) return null;
   const header = readEbmlElement(bytes, 0, bytes.length);
   const segment = readEbmlElement(bytes, header.end, bytes.length, true);
-  if (segment?.id !== 0x18538067) return false;
+  if (segment?.id !== 0x18538067) return null;
   const limit = Math.min(segment.end, maxHeaderBytes);
   for (let offset = segment.data; offset < limit;) {
     const element = readEbmlElement(bytes, offset, limit);
-    if (!element || element.id === 0x1f43b675) return false;
-    if (element.id === 0x1654ae6b) {
-      const track = readEbmlElement(bytes, element.data, element.end);
-      return track?.id === 0xae && track.end === element.end && webMVoiceTrack(bytes, track);
-    }
+    if (!element || element.id === 0x1f43b675) return null;
+    if (element.id === 0x1654ae6b) return element;
     offset = element.end;
+  }
+  return null;
+}
+
+function hasWebMVoiceHeader(bytes) {
+  const tracks = readWebMTracks(bytes);
+  if (!tracks) return false;
+  const track = readEbmlElement(bytes, tracks.data, tracks.end);
+  if (track?.id !== 0xae || track.end !== tracks.end) return false;
+  const header = readWebMTrack(bytes, track);
+  return header?.type === 2 && header.codec === 'A_OPUS';
+}
+
+function hasWebMVideoTrack(bytes) {
+  const tracks = readWebMTracks(bytes);
+  if (!tracks) return false;
+  for (let offset = tracks.data; offset < tracks.end;) {
+    const track = readEbmlElement(bytes, offset, tracks.end);
+    if (!track) return false;
+    if (track.id === 0xae) {
+      const header = readWebMTrack(bytes, track);
+      if (!header) return false;
+      if (header.type === 1) return true;
+    }
+    offset = track.end;
   }
   return false;
 }
@@ -105,4 +139,18 @@ function isFriendsVoiceFile(bytes, mediaType) {
   return false;
 }
 
-module.exports = { hasWebMDocType, isFriendsVoiceFile, isFriendsVoiceMedia, maxVoiceBytes };
+function isFriendsVideoMedia(value) {
+  return value === 'video/mp4' || value === 'video/webm';
+}
+
+// Check the container declaration and require a video track in WebM.
+// The sandboxed media decoder determines whether the stream can be played.
+function isFriendsVideoFile(bytes, mediaType) {
+  if (!Buffer.isBuffer(bytes) || bytes.length > maxFileBytes) return false;
+  const prefix = bytes.subarray(0, maxHeaderBytes);
+  if (mediaType === 'video/mp4') return hasMP4Brand(prefix);
+  if (mediaType === 'video/webm') return hasWebMVideoTrack(bytes);
+  return false;
+}
+
+module.exports = { hasMP4Brand, hasWebMDocType, isFriendsVideoFile, isFriendsVideoMedia, isFriendsVoiceFile, isFriendsVoiceMedia, maxVoiceBytes };
