@@ -43,6 +43,8 @@ The supplied Manager and Paw HTML handoffs specify their layouts and interaction
 
 The Windows x64 QA package built from `a38c17df` was extracted and opened with its packaged Electron entry point. Paw read a synthetic archived message from a DPAPI-protected SQLCipher store. A copied profile missing Chromium Local State was withheld and its database bytes were preserved. Private test resources were present in the package. Fresh profiles still require a qualified provider for setup and Relay enrollment.
 
+On `870bb337`, the qualified development build ran the two Paw windows against independently pinned local Relay endpoints with a bounded test broker. After the primary expired and became unavailable, the sender chose the reserve through the visible confirmation. Retry preserved the Signal ciphertext, the recipient opened the new text, and the sender showed the authenticated device receipt after reopening. The setup fixture prepared the signed offer and both device approvals.
+
 The isolated Windows Manager passed the checkpoint and generation reset for both the current and detached volumes. Signed Linux Compose passed the managed API 3 restore and reset with actual JetStream. The current Manager also checks Windows archive names on Ubuntu 24.04 with Python 3.12. Community API 2→3, Shift-delete, voice and screen sharing were exercised on the same baseline in separate fixtures. The video viewer passed separately on the same baseline after two earlier poster-pixel failures.
 
 Run the remaining scenarios on a disposable installed candidate with the approved providers and service policies:
