@@ -62,6 +62,7 @@ const { probeFriendsRelayCapabilities } = require('./friends-relay-capabilities.
 const { validateFriendsInteractiveJournalLimits } = require('./friends-interactive-journal.cjs');
 const { saveReceivedFriendsFile, previewReceivedFriendsFile, thumbnailReceivedFriendsFile } = require('./friends-received-file-store.cjs');
 const { queueFriendsFileIntent, queueFriendsVoiceIntent } = require('./dm-outgoing-file-intent.cjs');
+const { createFriendsLinkPreviewFetcher } = require('./friends-link-preview-fetch.cjs');
 const { createFriendsSystemAccess, registerFriendsSystemAccessIPC } = require('./friends-system-access.cjs');
 const { registerFriendsProfileDetailsIPC, loadFriendsProfileDetails } = require('./friends-profile-details.cjs');
 const { dmProfilePayloadCeiling } = require('./dm-profile-envelope.cjs');
@@ -321,6 +322,7 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
     onNotificationCandidate: toasts.offer,
     onTimelineChanged: publishFriendsActivity,
     messaging: protectedMessaging,
+    fetchLinkPreview: createFriendsLinkPreviewFetcher(),
     readOwnProfileDetails: profileId => loadFriendsProfileDetails(credentials, profileId),
     readRelayDiagnostics: createFriendsRelayDiagnostics({ devices: relayDevice, consent: consent ?? protectedMessaging?.acceptedConsent }),
     readRelaySelectionMissing: (tx, scope) => isFriendsRelaySelectionMissing(tx, { ...scope, devices: relayDevice }),

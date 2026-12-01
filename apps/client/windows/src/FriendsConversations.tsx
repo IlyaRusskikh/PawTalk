@@ -2554,6 +2554,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
             } : undefined}
             queueAttachment={queueAttachment && open && queueCurrentAttachment} attachmentToken={view.attachmentToken}
             queueVoice={queueVoice && open && view.status === 'ready' ? queueCurrentVoice : undefined}
+            prepareLinkPreview={view.status === 'ready' ? window.desktop?.prepareFriendsLinkPreview : undefined}
             createInteractive={canCreateInteractive ? openInteractiveEditor : undefined}
             reply={replyScope && replyItem ? { target: replyScope.target, text: replyItem.attachment?.name ?? replyItem.text,
               ...(replyItem.attachment && { attachment: true }) } : undefined}

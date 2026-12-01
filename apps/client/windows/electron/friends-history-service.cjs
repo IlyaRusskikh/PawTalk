@@ -39,6 +39,7 @@ const { isFriendsChronologicalCursor } = require('./friends-history-transfer.cjs
 const { applyFriendshipEvent } = require('../../../../shared/dm-friendship.mjs');
 const { planDMRetry } = require('../../../../shared/dm-retry.mjs');
 const { messagePreview } = require('../../../../shared/chat-format.mjs');
+const { appendFriendsDraftLinkPreview, listFriendsDraftPreviewLinks } = require('../../../../shared/friends-link-preview.mjs');
 
 const profilePattern = /^[a-f0-9]{64}$/;
 const cursorPattern = /^[a-f0-9]{32}$/;
@@ -214,6 +215,16 @@ function readDraftRequest(request) {
       typeof request.token !== 'string' || !cursorPattern.test(request.token) ||
       !validDraftText(request.text)) return null;
   return { peerId: request.peerId, text: request.text, token: request.token, cursor: null };
+}
+
+function readLinkPreviewRequest(input) {
+  if (!input || typeof input !== 'object' || Array.isArray(input) ||
+      Reflect.ownKeys(input).length !== 4 || !['peerId', 'token', 'text', 'href'].every(key => Object.hasOwn(input, key))) return null;
+  const { peerId, token, text, href } = input;
+  const draft = readDraftRequest({ peerId, token, text });
+  if (!draft || typeof href !== 'string' || href.length > 2048) return null;
+  const urls = listFriendsDraftPreviewLinks(text);
+  return urls.length === 1 && urls[0] === href ? { ...draft, href } : null;
 }
 
 function readSendRequest(request) {
@@ -607,7 +618,7 @@ function projectConversations(page) {
 function createFriendsHistoryService({ readIdentity, openStore, initializeStore, mayRead, now = Date.now, onBadgeChanged, onTimelineChanged,
   onNotificationCandidate,
   readRelayDiagnostics, readRelaySelectionMissing, readOwnProfileDetails,
-  messaging, attachmentFiles }) {
+  messaging, attachmentFiles, fetchLinkPreview }) {
   const interactiveHistoryLimits = messaging?.interactiveHistoryLimits === undefined ? undefined
     : Object.freeze(validateFriendsInteractiveJournalLimits(messaging.interactiveHistoryLimits));
   const cursors = new Map();
@@ -615,6 +626,8 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
   const bookmarkCursors = new Map();
   const readTokens = new Map();
   const draftTokens = new Map();
+  let linkPreviewDraftToken;
+  let linkPreviewRequest;
   const relationshipTokens = new Map();
   const requestTokens = new Map();
   const sendIntents = new Map();
@@ -1052,6 +1065,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     bookmarkCursors.clear();
     readTokens.clear();
     draftTokens.clear();
+    clearLinkPreviewDraft();
     relationshipTokens.clear();
     requestTokens.clear();
     discardPendingDraft();
@@ -1122,6 +1136,51 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     const result = await startRead({ cursor: null, expectedProfileId }, epoch, operation);
     if (result.status === operation) return result.lease;
     throw new AttachmentActionStopped(result.status === 'locked' ? 'locked' : 'unavailable');
+  }
+
+  function clearLinkPreviewDraft() {
+    linkPreviewDraftToken = undefined;
+    linkPreviewRequest?.controller.abort();
+  }
+
+  async function prepareLinkPreview(input, documentIsCurrent) {
+    const request = readLinkPreviewRequest(input);
+    if (!request || typeof fetchLinkPreview !== 'function' || typeof documentIsCurrent !== 'function' || linkPreviewRequest) {
+      return { status: 'unavailable' };
+    }
+    const binding = draftTokens.get(request.token);
+    if (!binding || binding.peerId !== request.peerId || linkPreviewDraftToken !== request.token) return { status: 'unavailable' };
+    const epoch = revision;
+    const controller = new AbortController();
+    const scope = { ...request, controller };
+    linkPreviewRequest = scope;
+    const live = () => !controller.signal.aborted && allowed(epoch) && validAttachmentDocument(documentIsCurrent) &&
+      linkPreviewDraftToken === request.token && draftTokens.get(request.token) === binding;
+    try {
+      if (!live()) return { status: 'locked' };
+      const lease = await acquireAttachmentStore(epoch, binding.profileId);
+      const pairs = new FriendsPairStore({ storage: lease.store, localProfileId: binding.profileId });
+      async function ownDraftIsCurrent() {
+        if (!live() || current !== lease || (await readIdentity())?.profileId !== binding.profileId) return false;
+        const same = await lease.store.transaction(async tx => {
+          if (!live()) return false;
+          const pair = await readCurrentFriend(tx, pairs, binding.profileId, binding.peerId);
+          if (!pair || pair.friendSinceMs !== binding.friendSinceMs) return false;
+          return await pairs.readDraftFromTransaction(tx, binding.profileId, binding.peerId, binding.friendSinceMs) === request.text;
+        });
+        return same && current === lease && (await readIdentity())?.profileId === binding.profileId && live();
+      }
+      if (!await ownDraftIsCurrent()) return { status: live() ? 'unavailable' : 'locked' };
+      const preview = await fetchLinkPreview(request.href, { explicit: true, signal: controller.signal });
+      if (!await ownDraftIsCurrent()) return { status: live() ? 'unavailable' : 'locked' };
+      const text = appendFriendsDraftLinkPreview(request.text, request.href, preview);
+      if (!live()) return { status: 'locked' };
+      return text === null || !validDraftText(text) ? { status: 'none' } : { status: 'ready', text };
+    } catch {
+      return { status: live() ? 'unavailable' : 'locked' };
+    } finally {
+      if (linkPreviewRequest === scope) linkPreviewRequest = undefined;
+    }
   }
 
   function validAttachmentDocument(confirm) {
@@ -2330,6 +2389,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     }
     const choiceCurrent = () => !addressed || (slot[choiceKey] === choice && now() < choice.target.expiresAtMs && choice.documentCurrent());
     if (!choiceCurrent()) return { status: 'unavailable' };
+    if (linkPreviewRequest?.peerId === request.peerId) linkPreviewRequest.controller.abort();
     const { replyTo } = request;
     const controller = new AbortController();
     sending = controller;
@@ -3237,6 +3297,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         }
       } else if (conversation) {
         if (!seek) {
+          clearLinkPreviewDraft();
           deliverySlot = undefined;
           attachmentSlot = undefined;
           clearRelayDiagnostics();
@@ -3348,6 +3409,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         const token = randomBytes(16).toString('hex');
         draftTokens.set(token, { profileId, peerId: payload.peerId, friendSinceMs: projection.friendSinceMs });
         if (draftTokens.size > maxDraftTokens) draftTokens.delete(draftTokens.keys().next().value);
+        linkPreviewDraftToken = token;
         payload.draftToken = token;
         relayDiagnosticsSlot = { token, profileId, peerId: payload.peerId,
           friendSinceMs: projection.friendSinceMs, pairRevision: projection.pairRevision };
@@ -3894,6 +3956,9 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     if (draftTokens.get(request.token)?.peerId !== request.peerId) {
       return Promise.resolve({ status: 'invalid-request' });
     }
+    if (linkPreviewRequest?.token === request.token && linkPreviewRequest.text !== request.text) {
+      linkPreviewRequest.controller.abort();
+    }
     if (!active) return startRead(request, epoch, 'draft');
     if (pendingDraft && (pendingDraft.epoch !== epoch || pendingDraft.request.peerId !== request.peerId)) {
       return Promise.resolve({ status: 'busy' });
@@ -3994,6 +4059,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     setContactFavorite: input => read(input, 'favorite'),
     setContactHidden: input => read(input, 'hidden'),
     saveConversationDraft: input => read(input, 'draft'),
+    prepareLinkPreview,
     sendConversation: input => read(input, 'send'),
     actOnInteractiveMessage: input => mutateInteractiveMessage(input, false),
     createInteractiveMessage: input => mutateInteractiveMessage(input, true),
@@ -4122,6 +4188,20 @@ function registerFriendsHistoryIPC({ ipcMain, authorized, history, clipboard, ca
       return document.confirm() ? result : { status: 'locked' };
     });
   }
+  ipcMain.handle('friends-link-preview-prepare', async (event, ...args) => {
+    authorized(event);
+    if (args.length !== 1 || typeof captureAttachmentDocument !== 'function') return { status: 'unavailable' };
+    let confirm;
+    try { ({ confirm } = captureAttachmentDocument(event)); } catch { return { status: 'locked' }; }
+    const mayReply = history.guardReply();
+    const live = () => mayReply() && confirm();
+    if (!live()) return { status: 'locked' };
+    const response = await history.prepareLinkPreview(args[0], live);
+    authorized(event);
+    if (!live()) return { status: 'locked' };
+    if (response?.status === 'ready' && validDraftText(response.text)) return { status: 'ready', text: response.text };
+    return { status: ['none', 'locked'].includes(response?.status) ? response.status : 'unavailable' };
+  });
   ipcMain.handle('friends-relay-candidate-confirm', async (event, ...args) => {
     authorized(event);
     const input = args.length === 1 ? readRelayCandidateRequest(args[0], true) : null;

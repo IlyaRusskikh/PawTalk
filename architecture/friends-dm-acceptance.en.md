@@ -77,6 +77,8 @@ The ordinary Paw video viewer opens an already received MP4 or WebM by explicit 
 
 On `8a512905`, the isolated Linux Manager CLI started the verified restored volume in quarantine. It refused a signed Server image outside the compatibility floor and a signed legacy Manager layout. A compatible signed Manager bundle replaced the staged Manager without restarting running Community. A separate stop and start brought the same Community identity back with a new runtime and kept Relay quarantined. The run used real Compose and embedded JetStream with fixture systemd facts.
 
+Paw offers to prepare a page title for a saved draft with one supported HTTPS link. The explicit action contacts that site from the sender. The fetch checks the public DNS result and the selected TLS identity, does not follow redirects, and reads only bounded HTML for a literal title. The draft keeps its original body and appends one ordinary Markdown quote with the page title and host. The sender can remove that quote before sending, including after reopening the draft. The quote travels in the existing E2EE text envelope. Neither a new wire format nor a recipient fetch is needed. The protected native draft and renderer were tested with synthetic lookups. A separate local TLS test exercised the real HTTP transport and certificate checks.
+
 Run the remaining scenarios on a disposable installed candidate with the approved providers and service policies:
 
 1. Start two Windows profiles, connect the selected Relay and accept a friendship. Send a message and attachment while the peer is offline. Reopen Paw and verify the inbox, history, receipt and exact retry after a lost response.

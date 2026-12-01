@@ -350,6 +350,9 @@ interface Window {
     setFriendsContactFavorite?(peerId: string, favorite: boolean): Promise<FriendsContactFavoriteResult>;
     setFriendsContactHidden?(peerId: string, hidden: boolean): Promise<FriendsContactHiddenResult>;
     saveFriendsDraft?(peerId: string, text: string, token: string): Promise<FriendsDraftSaveResult>;
+    prepareFriendsLinkPreview?(input: { peerId: string; token: string; text: string; href: string }): Promise<
+      { status: 'ready'; text: string } | { status: 'none' | 'unavailable' | 'locked' }
+    >;
     sendFriendsConversation?(peerId: string, text: string, token: string, replyTo?: FriendsReplyTarget): Promise<FriendsConversationSendResult>;
     listFriendsAlternateDevices?(peerId: string, token: string): Promise<FriendsAlternateDevicesResult>;
     requestFriendsAlternateDevice?(peerId: string, token: string): Promise<FriendsAlternateDeviceRequestResult>;

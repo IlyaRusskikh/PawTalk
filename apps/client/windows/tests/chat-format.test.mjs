@@ -2,6 +2,35 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { trimMessage } from '../src/trimMessage.ts';
 import { inlineMarkdown, messageMarkdown, messagePreview } from '../../../../shared/chat-format.mjs';
+import { appendFriendsDraftLinkPreview, listFriendsDraftPreviewLinks, readFriendsDraftPreviewSuffix } from '../../../../shared/friends-link-preview.mjs';
+
+test('Friends link preview appends a single literal ordinary Markdown link without changing the existing draft', () => {
+  const href = 'https://preview-fixture.pawtalk.com/article#private-fragment';
+  const draft = 'Start with **formatting** and [read](' + href + ')';
+  assert.deepEqual(listFriendsDraftPreviewLinks(draft), [href]);
+  const next = appendFriendsDraftLinkPreview(draft, href, {
+    href: 'https://preview-fixture.pawtalk.com/article', title: 'Title [brackets] <markup> *literal*\nsecond line',
+  });
+  assert.ok(next.startsWith(draft + '\n\n> '));
+  assert.deepEqual(messageMarkdown(next).at(-1).children, [{
+    type: 'link', url: 'https://preview-fixture.pawtalk.com/article',
+    children: ['Title ［brackets］ <markup> *literal* second line — preview-fixture.pawtalk.com'],
+  }]);
+  assert.deepEqual(listFriendsDraftPreviewLinks(next), [], 'reopening a stored preview cannot add a duplicate');
+  assert.equal(readFriendsDraftPreviewSuffix(next), next.slice(draft.length));
+  assert.equal(readFriendsDraftPreviewSuffix('Unrelated text' + next.slice(draft.length)), undefined);
+  assert.equal(appendFriendsDraftLinkPreview(draft, href, { href: 'https://other.test/', title: 'Wrong URL' }), null);
+});
+
+test('Friends preview selection omits hidden, code, and unsupported links and refuses ambiguous drafts', () => {
+  const href = 'https://preview-fixture.pawtalk.com/page';
+  assert.deepEqual(listFriendsDraftPreviewLinks('||' + href + '||\n`' + href + '`\n```\n' + href + '\n```'), []);
+  assert.deepEqual(listFriendsDraftPreviewLinks('http://fixture.pawtalk.com/page https://fixture.pawtalk.com:444/page'), []);
+  assert.deepEqual(listFriendsDraftPreviewLinks('https://localhost/a https://127.0.0.1/a https://[::1]/a https://node.internal/a https://example.com'), []);
+  const draft = href + ' https://other-fixture.pawtalk.com/page';
+  assert.equal(listFriendsDraftPreviewLinks(draft).length, 2);
+  assert.equal(appendFriendsDraftLinkPreview(draft, href, { href, title: 'Ambiguous' }), null);
+});
 
 test('outgoing messages trim outer whitespace and keep at most three consecutive line breaks', () => {
   const source = '\n й\n\n\n\n@First\n\n\n\n\n@Second\n ';

@@ -1,16 +1,10 @@
 const { BlockList, isIP } = require('node:net');
 const { serverURL } = require('./address.cjs');
+const { isPublicDNSName } = require('../../../../shared/public-dns-name.mjs');
 
 const originPattern = /^https:\/\/(\[[a-f0-9:.]+\]|[a-z0-9.-]+)(?::[1-9][0-9]{0,4})?\/?$/i;
 const maxOriginLength = 'https://'.length + 253 + ':65535/'.length;
 const maxResolverAnswers = 64;
-
-// Special-use DNS names and common private namespaces.
-// https://www.iana.org/assignments/special-use-domain-names/
-const reservedDomains = [
-  'alt', 'arpa', 'example', 'example.com', 'example.net', 'example.org',
-  'home', 'internal', 'invalid', 'lan', 'local', 'localdomain', 'localhost', 'onion', 'test',
-];
 
 // Automatic relays use ordinary unicast. Exclude special-purpose allocations,
 // including anycast exceptions inside the protocol-assignment blocks.
@@ -77,7 +71,7 @@ function parseAutomaticRelayOrigin(value) {
   }
   const isPublic = family
     ? isPublicRelayAddress(hostname, family)
-    : hostname.includes('.') && !reservedDomains.some(domain => hostname === domain || hostname.endsWith('.' + domain));
+    : isPublicDNSName(hostname);
   if (!isPublic) {
     throw relayAddressError('DM_RELAY_NON_PUBLIC', 'Relay host is outside the automatic public address policy');
   }

@@ -117,6 +117,14 @@ contextBridge.exposeInMainWorld('desktop', {
   setFriendsContactFavorite: (peerId, favorite) => ipcRenderer.invoke('friends-contact-favorite-set', { peerId, favorite }),
   setFriendsContactHidden: (peerId, hidden) => ipcRenderer.invoke('friends-contact-hidden-set', { peerId, hidden }),
   saveFriendsDraft: (peerId, text, token) => ipcRenderer.invoke('friends-conversation-draft-save', { peerId, text, token }),
+  prepareFriendsLinkPreview: input => {
+    const { peerId, token, text, href } = input ?? {};
+    if (typeof peerId !== 'string' || !/^[a-f0-9]{64}$/.test(peerId) ||
+        typeof token !== 'string' || !/^[a-f0-9]{32}$/.test(token) ||
+        typeof text !== 'string' || text.length > 4096 ||
+        typeof href !== 'string' || href.length > 2048) return Promise.resolve({ status: 'unavailable' });
+    return ipcRenderer.invoke('friends-link-preview-prepare', { peerId, token, text, href });
+  },
   sendFriendsConversation: (peerId, text, token, replyTo) => ipcRenderer.invoke('friends-conversation-send',
     { peerId, text, token, ...(replyTo === undefined ? {} : { replyTo }) }),
   listFriendsAlternateDevices: (peerId, token) => ipcRenderer.invoke('friends-alternate-devices', { peerId, token }),

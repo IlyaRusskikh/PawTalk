@@ -5421,8 +5421,127 @@ async function runFriendsVideoActions() {
   }
 }
 
+async function runFriendsLinkPreviewActions() {
+  const host = document.createElement('div');
+  document.body.append(host);
+  const renderer = createRoot(host);
+  const originalDesktop = window.desktop;
+  const opens = [], saves = [], preparations = [], sends = [], clears = new Set();
+  const href = 'https://preview-fixture.pawtalk.com/post';
+  const initial = 'Read this ' + href;
+  const suffix = String.fromCharCode(10, 10) + '> [Fixture title — preview-fixture.pawtalk.com](' + href + ')';
+  const token = '1'.repeat(32);
+  const sendToken = '2'.repeat(32);
+  const messageId = 'c'.repeat(64);
+  const page = { status:'ready', peerId, draftToken:token, sendToken, draft:initial, items:[], nextCursor:null };
+  window.desktop = { ...originalDesktop, prepareFriendsLinkPreview: input => deferred(preparations, [input]) };
+  const props = {
+    list: () => { throw Error('Link preview opened an unrelated list'); },
+    read: () => { throw Error('Link preview opened unrelated history'); },
+    open: (...args) => deferred(opens, args),
+    saveDraft: (...args) => deferred(saves, args),
+    send: (...args) => deferred(sends, args),
+    runConversationOperation: operation => operation(),
+    onClear(callback) { clears.add(callback); return () => clears.delete(callback); },
+  };
+  const render = notificationTarget => renderer.render(createElement(FriendsConversations, { ...props, notificationTarget }));
+  const control = label => [...host.querySelectorAll('.friends-draft-editor button')].find(button =>
+    button.textContent.trim() === label && !button.disabled);
+  const add = () => control('Добавить предпросмотр ссылки');
+  const remove = () => control('Удалить предпросмотр ссылки');
+  const field = () => host.querySelector('.friends-draft-editor textarea');
+  const edit = value => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(field(), value);
+    field().dispatchEvent(new InputEvent('input', { bubbles:true, inputType:'insertText' }));
+  };
+  const prepare = (index, text, selectedHref = href) => request(preparations, index, [{ peerId, token, text, href:selectedHref }]);
+  const save = (index, text) => request(saves, index, [peerId, text, token]);
+  try {
+    render({ peerId, messageId });
+    const opening = await request(opens, 0, [peerId, null]);
+    render();
+    opening.resolve(page);
+    const previewAction = await until(add, 'A saved draft with one HTTPS link lacked the explicit action');
+    check(preparations.length === 0, 'An eligible draft requested a preview automatically');
+    previewAction.click();
+    check(saves.length === 0, 'Preparation redundantly rewrote the already persisted draft');
+    (await prepare(0, initial)).resolve({ status:'ready', text:initial + suffix });
+    (await save(0, initial + suffix)).resolve({ status:'saved' });
+    await until(remove, 'A saved preview did not offer safe removal');
+    check(field().value === initial + suffix && preparations.length === 1,
+      'The preview transformed the draft unexpectedly or performed an automatic request');
+    host.querySelector('.chat-preview-toggle').click();
+    const quote = await until(() => host.querySelector('.chat-compose-preview .chat-markdown-quote'),
+      'Prepared draft did not render through the existing Markdown quote');
+    check(quote.textContent.includes('Fixture title') && !host.querySelector('.chat-compose-preview a, .chat-compose-preview img, .chat-compose-preview iframe'),
+      'Prepared draft preview loaded remote media or changed its text projection');
+    host.querySelector('.chat-preview-toggle').click();
+
+    const edited = 'Edited introduction. ' + initial;
+    edit(edited + suffix);
+    (await save(1, edited + suffix)).resolve({ status:'saved' });
+    (await until(remove, 'Editing the draft before its preview lost safe removal')).click();
+    (await save(2, edited)).resolve({ status:'saved' });
+    await until(() => field().value === edited && add(), 'Removing deleted a body edit or left the generated preview');
+
+    const hiddenLink = 'Only code: ' + String.fromCharCode(96) + href + String.fromCharCode(96);
+    edit(hiddenLink);
+    (await save(3, hiddenLink)).resolve({ status:'saved' });
+    await until(() => field().value === hiddenLink && !add(), 'Code block URL got a network preparation control');
+    const multiple = initial + ' and https://other-preview-fixture.pawtalk.com/another';
+    edit(multiple);
+    (await save(4, multiple)).resolve({ status:'saved' });
+    await until(() => field().value === multiple && !add(), 'A draft with distinct HTTPS links offered preparation');
+
+    const newText = 'Uncommitted but eligible ' + href;
+    edit(newText);
+    const waitingSave = await save(5, newText);
+    (await until(add, 'An edited eligible draft lost manual preparation')).click();
+    await delay(65);
+    check(preparations.length === 1 && saves.length === 6, 'Preparation reached the bridge before its exact save or started a duplicate save');
+    waitingSave.resolve({ status:'saved' });
+    const stale = await prepare(1, newText);
+    const latest = 'More author edits ' + href;
+    edit(latest);
+    (await save(6, latest)).resolve({ status:'saved' });
+    stale.resolve({ status:'ready', text:newText + suffix });
+    await until(() => field().value === latest && add(), 'An old preview replaced a newly saved draft or stayed busy');
+    check(saves.length === 7 && !remove(), 'An old preview performed a protected write');
+
+    add().click();
+    const pending = await prepare(2, latest);
+    (await until(() => control('Отправить'), 'Checking a link prevented ordinary send')).click();
+    (await request(sends, 0, [peerId, latest, sendToken])).resolve({ status:'unavailable' });
+    await until(() => control('Отправить'), 'Ordinary send did not settle');
+    pending.resolve({ status:'ready', text:latest + suffix });
+    await delay(65);
+    check(field().value === latest && saves.length === 7 && !remove(),
+      'The network response altered a draft after ordinary send bypassed the preview');
+
+    (await until(add, 'Missing explicit retry after send')).click();
+    const revoked = await prepare(3, latest);
+    for (const clear of [...clears]) clear();
+    revoked.resolve({ status:'ready', text:latest + suffix });
+    await until(() => !field(), 'Lock left the draft visible');
+    check(saves.length === 7 && preparations.length === 4, 'A response under an old draft lease revived the draft or caused another request');
+
+    render({ peerId, messageId:'d'.repeat(64) });
+    const reopened = await request(opens, 1, [peerId, null]);
+    render();
+    reopened.resolve({ ...page, draft:latest + suffix });
+    (await until(remove, 'A prepared preview could not be removed after reopening the draft')).click();
+    (await save(7, latest)).resolve({ status:'saved' });
+    await until(() => field().value === latest && add(), 'Reopening and removing did not preserve the body');
+    check(preparations.length === 4, 'Reopening a saved preview started another lookup');
+  } finally {
+    flushSync(() => renderer.unmount());
+    window.desktop = originalDesktop;
+    host.remove();
+  }
+}
+
 const result = document.getElementById('test-result');
-run().then(runInteractiveCardActions).then(runInteractiveCreationForms).then(runFirstContactActions).then(runOwnInvitationActions).then(runPeerProfileActions).then(runFirstDeviceUnavailable).then(runIdentityRecovery).then(runNotificationTargetNavigation).then(runWindowsNotificationAvailability).then(runAuthenticatedTextMutationActions).then(runFriendsTypingLifecycle).then(runSharedPinsActions).then(runFriendsVoiceActions).then(runFriendsVideoActions).then(() => {
+run().then(runInteractiveCardActions).then(runInteractiveCreationForms).then(runFirstContactActions).then(runOwnInvitationActions).then(runPeerProfileActions).then(runFirstDeviceUnavailable).then(runIdentityRecovery).then(runNotificationTargetNavigation).then(runWindowsNotificationAvailability).then(runAuthenticatedTextMutationActions).then(runFriendsTypingLifecycle).then(runSharedPinsActions).then(runFriendsVoiceActions).then(runFriendsVideoActions).then(runFriendsLinkPreviewActions).then(() => {
   result.textContent = 'FRIENDS_RENDERER_PASS';
 }, error => {
   result.textContent = 'FRIENDS_RENDERER_FAIL: ' + error.message;

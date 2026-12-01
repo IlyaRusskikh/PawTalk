@@ -50,6 +50,7 @@ const copyTextChannel = 'friends-message-text-copy';
 const saveAttachmentChannel = 'friends-attachment-save';
 const queueAttachmentChannel = 'friends-attachment-queue';
 const queueVoiceChannel = 'friends-voice-queue';
+const linkPreviewChannel = 'friends-link-preview-prepare';
 const retryAttachmentChannel = 'friends-attachment-retry';
 const requestDownloadChannel = 'friends-attachment-request-download';
 const previewAttachmentChannel = 'friends-attachment-preview';
@@ -122,6 +123,7 @@ function fixture(read = async () => page, mayReply = () => true,
       queueVoiceAttachment: attachment.queueVoice,
       retryAttachment: attachment.retry,
       previewAttachment: attachment.preview,
+      prepareLinkPreview: attachment.prepareLinkPreview,
       async initialize(...args) {
         starts.push(args);
         return { status: 'initialized' };
@@ -247,7 +249,8 @@ function fixture(read = async () => page, mayReply = () => true,
     resumeChannel, markChannel, draftChannel, sendChannel, interactiveChannel, createInteractiveChannel, deliveryChannel, updatesChannel,
     contactsChannel, aliasChannel, favoriteChannel, hiddenChannel,
     requestsChannel, resolveRequestChannel, blockedChannel, relationshipGetChannel, relationshipChangeChannel,
-    initializeChannel, 'friends-relay-candidates-list', 'friends-relay-candidate-check', 'friends-relay-candidate-offer', 'friends-relay-candidate-confirm',
+    initializeChannel, 'friends-relay-candidates-list', 'friends-relay-candidate-check', 'friends-relay-candidate-offer', linkPreviewChannel,
+    'friends-relay-candidate-confirm',
     'friends-conversation-retry-text', 'friends-conversation-mutate-text',
     'friends-conversation-set-pin', 'friends-conversation-read-pins', 'friends-conversation-list-pins',
     alternateDevicesChannel, alternateRequestChannel, alternateInvitationsChannel, alternateAcceptChannel,
@@ -282,6 +285,7 @@ function fixture(read = async () => page, mayReply = () => true,
     requestDownload: (...args) => handlers.get(requestDownloadChannel)(event, ...args),
     queueAttachment: (...args) => handlers.get(queueAttachmentChannel)(event, ...args),
     queueVoice: (...args) => handlers.get(queueVoiceChannel)(event, ...args),
+    prepareLinkPreview: (...args) => handlers.get(linkPreviewChannel)(event, ...args),
     retryAttachment: (...args) => handlers.get(retryAttachmentChannel)(event, ...args),
     previewAttachment: (...args) => handlers.get(previewAttachmentChannel)(event, ...args),
     search: (...args) => Promise.resolve().then(() => handlers.get(searchChannel)(event, ...args)),
@@ -740,6 +744,28 @@ test('bookmark IPC separates exact set and list requests and fences replies afte
   allowed = false;
   assert.deepEqual(await listBookmarks(request), { status: 'locked' });
   assert.deepEqual(bookmarks, [['set', update], ['list', request], ['list', request]]);
+});
+
+test('Friends link preview IPC releases only the draft text while the same document is active', async () => {
+  let active = true;
+  const href = 'https://example.test/article';
+  const input = { peerId: request.peerId, token: 'b'.repeat(32), text: href, href };
+  let invoked = 0;
+  const setup = fixture(undefined, () => active, undefined, {
+    capture: () => ({ confirm: () => active }),
+    async prepareLinkPreview(received, live) {
+      assert.deepEqual(received, input);
+      assert.equal(live(), true);
+      if (++invoked === 2) active = false;
+      return { status: 'ready', text: 'preview', href, title: 'private metadata', ignored: 'unknown field' };
+    },
+  });
+  assert.deepEqual(await setup.prepareLinkPreview(), { status: 'unavailable' });
+  assert.deepEqual(await setup.prepareLinkPreview(input), { status: 'ready', text: 'preview' });
+  assert.deepEqual(await setup.prepareLinkPreview(input), { status: 'locked' });
+  setup.event.allowed = false;
+  await assert.rejects(() => setup.prepareLinkPreview(input), setup.denied);
+  assert.equal(invoked, 2);
 });
 
 test('voice queue IPC rejects paths and oversize inputs, and revokes late responses', async () => {

@@ -821,7 +821,7 @@ function conversationFixture(t, onBadgeChanged, readOutgoingHistoryDelivery, mix
     async close() {},
   };
   const openStore = t.mock.fn(async () => store);
-  function start(messaging, attachmentFiles, onTimelineChanged, readRelayDiagnostics, readRelaySelectionMissing) {
+  function start(messaging, attachmentFiles, onTimelineChanged, readRelayDiagnostics, readRelaySelectionMissing, fetchLinkPreview) {
     const service = createFriendsHistoryService({
       async readIdentity() { return { profileId: owner }; },
       openStore,
@@ -833,6 +833,7 @@ function conversationFixture(t, onBadgeChanged, readOutgoingHistoryDelivery, mix
       attachmentFiles,
       readRelayDiagnostics,
       readRelaySelectionMissing,
+      fetchLinkPreview,
     });
     t.after(() => service.close());
     return service;
@@ -1703,6 +1704,49 @@ test('an attachment token queues the native file after modal refocus without tou
   assert.equal(authorizeLocal.mock.callCount(), 1);
   assert.equal(queued.mock.callCount(), 1);
   assert.equal(stage.mock.callCount(), 0);
+});
+
+test('one saved active Friends draft can prepare a literal link quote and editing cancels its pending result', async t => {
+  const setup = conversationFixture(t);
+  const contact = setup.peer();
+  const nextContact = setup.peer();
+  await setup.setFriend(contact, 40);
+  await setup.setFriend(nextContact, 50);
+  const href = 'https://preview-fixture.pawtalk.com/article';
+  const entered = Promise.withResolvers();
+  const pending = Promise.withResolvers();
+  let fetches = 0;
+  const fetchLinkPreview = t.mock.fn(async (url, { explicit, signal }) => {
+    assert.equal(url, href);
+    assert.equal(explicit, true);
+    if (++fetches > 1) {
+      entered.resolve(signal);
+      return pending.promise;
+    }
+    return { href, title: '<title> [literal]' };
+  });
+  const service = setup.start(undefined, undefined, undefined, undefined, undefined, fetchLinkPreview);
+  const view = await service.conversation({ peerId: contact.id });
+  const draft = { peerId: contact.id, token: view.draftToken, text: 'Read ' + href };
+  const request = { ...draft, href };
+  assert.deepEqual(await service.prepareLinkPreview(request, () => true), { status: 'unavailable' });
+  assert.equal(fetchLinkPreview.mock.callCount(), 0, 'the URL must be in the actual saved draft');
+  assert.deepEqual(await service.saveConversationDraft(draft), { status: 'saved' });
+  assert.deepEqual(await service.prepareLinkPreview({ ...request, href: 'https://other.test/' }, () => true), { status: 'unavailable' });
+  assert.deepEqual(await service.prepareLinkPreview(request, () => true), {
+    status: 'ready', text: draft.text + '\n\n> [<title> ［literal］ — preview-fixture.pawtalk.com](' + href + ')',
+  });
+
+  const waiting = service.prepareLinkPreview(request, () => true);
+  const signal = await entered.promise;
+  assert.deepEqual(await service.saveConversationDraft({ ...draft, text: 'Keep my changes' }), { status: 'saved' });
+  assert.equal(signal.aborted, true);
+  pending.resolve({ href, title: 'stale' });
+  assert.deepEqual(await waiting, { status: 'locked' });
+  await service.conversation({ peerId: nextContact.id });
+  assert.deepEqual(await service.prepareLinkPreview(request, () => true), { status: 'unavailable' });
+  assert.equal((await service.conversation({ peerId: contact.id })).draft, 'Keep my changes');
+  assert.equal(fetchLinkPreview.mock.callCount(), 2);
 });
 
 test('voice queue uses the exact foreground attachment lease and keeps text drafts', async t => {

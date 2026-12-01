@@ -1,5 +1,6 @@
-import { useId, useLayoutEffect, useRef, useState } from 'react';
+import { useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { messagePreview } from '../../../../shared/chat-format.mjs';
+import { listFriendsDraftPreviewLinks, readFriendsDraftPreviewSuffix } from '../../../../shared/friends-link-preview.mjs';
 import { Icon } from './Controls';
 import { FormattingTextarea } from './FormattingTextarea';
 import { MessageText } from './MessageText';
@@ -14,7 +15,7 @@ export type FriendsReplyTarget = { messageId: string; direction: 'incoming' | 'o
 export type FriendsAddressedSendTarget = FriendsAlternateSendTarget & { kind: 'device' | 'standby' };
 
 export function FriendsDraftEditor({ peerId, token, initialText, save, send, sendToken, deliveryRouteMissing, deliveryDiagnostics, openRelayNodes, queueAttachment, queueVoice, attachmentToken,
-  createInteractive, reply, onCancelReply, onClear, onUnavailable, openAlternateDevices, alternateSend, onTypingInput }: {
+  prepareLinkPreview, createInteractive, reply, onCancelReply, onClear, onUnavailable, openAlternateDevices, alternateSend, onTypingInput }: {
   peerId: string;
   token: string;
   initialText: string;
@@ -27,6 +28,7 @@ export function FriendsDraftEditor({ peerId, token, initialText, save, send, sen
   queueAttachment?: NonNullable<Window['desktop']>['queueFriendsAttachment'];
   queueVoice?: NonNullable<Window['desktop']>['queueFriendsVoice'];
   attachmentToken?: string;
+  prepareLinkPreview?: NonNullable<Window['desktop']>['prepareFriendsLinkPreview'];
   createInteractive?(kind: 'poll' | 'checklist'): void;
   openAlternateDevices?(trigger: HTMLButtonElement): void;
   alternateSend?: {
@@ -50,6 +52,9 @@ export function FriendsDraftEditor({ peerId, token, initialText, save, send, sen
   const voiceScope = useRef<typeof voice>(undefined);
   const [voiceStatus, setVoiceStatus] = useState<'idle' | 'queuing' | 'queued' | 'error'>('idle');
   const [showPreview, setShowPreview] = useState(false);
+  const [linkPreviewStatus, setLinkPreviewStatus] = useState<'idle' | 'checking' | 'added' | 'failed'>('idle');
+  const [linkPreviewSuffix, setLinkPreviewSuffix] = useState(() => readFriendsDraftPreviewSuffix(initialText));
+  const linkPreviewRequest = useRef<object>(undefined);
   const [alternateChoice, setAlternateChoice] = useState<FriendsAddressedSendTarget>();
   const alternateButton = useRef<HTMLButtonElement>(null);
   const restoreAlternateFocus = useRef<'trigger' | 'composer' | undefined>(undefined);
@@ -62,6 +67,8 @@ export function FriendsDraftEditor({ peerId, token, initialText, save, send, sen
   const scope = useRef(0);
   const attachmentScope = useRef(0);
   const draft = useRef({ text: initialText, revision: 0 });
+  const persistedDraft = useRef<{ token: string; value: typeof draft.current } | undefined>({ token, value: draft.current });
+  const draftSave = useRef<{ token: string; value: typeof draft.current; result: Promise<boolean> }>(undefined);
   const sendPending = useRef(false);
   const attachmentPending = useRef(false);
   const previousToken = useRef(token);
@@ -74,6 +81,11 @@ export function FriendsDraftEditor({ peerId, token, initialText, save, send, sen
   const recording = canRecord && !!voice && voice.peerId === peerId && voice.attachmentToken === attachmentToken;
   const canSendAlternate = canSend && !!alternateSend && !reply;
   const showAlternateConfirm = canSendAlternate && alternateChoice !== undefined && alternateSend?.targets.includes(alternateChoice);
+  const previewHref = useMemo(() => {
+    if (!prepareLinkPreview || linkPreviewSuffix || reply || recording) return;
+    const links = listFriendsDraftPreviewLinks(text);
+    if (links.length === 1) return links[0];
+  }, [prepareLinkPreview, linkPreviewSuffix, reply, recording, text]);
 
   useLayoutEffect(() => {
     if (alternateChoice && !showAlternateConfirm) setAlternateChoice(undefined);
@@ -105,11 +117,14 @@ export function FriendsDraftEditor({ peerId, token, initialText, save, send, sen
       scope.current++;
       attachmentScope.current++;
       voiceScope.current = undefined;
+      linkPreviewRequest.current = undefined;
     }
     function clear() {
       invalidate();
       setVoice(undefined);
       setVoiceStatus('idle');
+      setLinkPreviewSuffix(undefined);
+      setLinkPreviewStatus('idle');
     }
     function visibilityChanged() {
       if (document.hidden) clear();
@@ -138,28 +153,96 @@ export function FriendsDraftEditor({ peerId, token, initialText, save, send, sen
     previousToken.current = token;
     generation.current++;
     scope.current++;
+    linkPreviewRequest.current = undefined;
+    setLinkPreviewStatus('idle');
+    persistedDraft.current = initialText === text ? { token, value: draft.current } : undefined;
+    if (initialText === text) setLinkPreviewSuffix(readFriendsDraftPreviewSuffix(initialText));
     setSendStatus('idle');
     if (initialText !== text) setStatus('error');
     else setStatus(text ? 'saved' : 'idle');
   }, [initialText, text, token]);
 
-  async function persist(next: string): Promise<boolean> {
-    if (!active.current || document.hidden || !document.hasFocus() || next.length > draftLimit) return false;
+  function persist(next: string): Promise<boolean> {
+    if (!active.current || document.hidden || !document.hasFocus() || next.length > draftLimit) return Promise.resolve(false);
     const current = ++generation.current;
     const mayDisplay = () => active.current && current === generation.current && !document.hidden && document.hasFocus();
-    if (next !== draft.current.text) draft.current = { text: next, revision: draft.current.revision + 1 };
+    if (next !== draft.current.text) {
+      draft.current = { text: next, revision: draft.current.revision + 1 };
+      setLinkPreviewSuffix(suffix => suffix && next.endsWith(suffix) ? suffix : undefined);
+      if (!linkPreviewRequest.current) setLinkPreviewStatus('idle');
+    }
+    const value = draft.current;
     setText(next);
     setStatus('saving');
+    const result = (async () => {
+      try {
+        const response = await save(peerId, next, token);
+        if (!mayDisplay()) return false;
+        if (response.status === 'saved') persistedDraft.current = { token, value };
+        if (response.status === 'none' || response.status === 'locked' || response.status === 'identity-required') onUnavailable();
+        else setStatus(response.status === 'saved' ? 'saved' : 'error');
+        return response.status === 'saved';
+      } catch {
+        if (mayDisplay()) setStatus('error');
+        return false;
+      }
+    })();
+    const saving = { token, value, result };
+    draftSave.current = saving;
+    void result.then(() => { if (draftSave.current === saving) draftSave.current = undefined; });
+    return result;
+  }
+
+  async function requestLinkPreview() {
+    if (!prepareLinkPreview || !previewHref || linkPreviewRequest.current || sendPending.current || attachmentPending.current ||
+        voiceScope.current || previousReply.current || !active.current || document.hidden || !document.hasFocus()) return;
+    const submitted = draft.current;
+    if (text !== submitted.text) return;
+    const job = {};
+    const epoch = scope.current;
+    linkPreviewRequest.current = job;
+    const isCurrent = () => linkPreviewRequest.current === job && scope.current === epoch && active.current &&
+      draft.current === submitted && !sendPending.current && !attachmentPending.current && !voiceScope.current &&
+      !previousReply.current && !document.hidden && document.hasFocus();
+    setLinkPreviewStatus('checking');
+    let outcome: 'idle' | 'added' | 'failed' = 'idle';
     try {
-      const result = await save(peerId, next, token);
-      if (!mayDisplay()) return false;
-      if (result.status === 'none' || result.status === 'locked' || result.status === 'identity-required') onUnavailable();
-      else setStatus(result.status === 'saved' ? 'saved' : 'error');
-      return result.status === 'saved';
+      const saved = persistedDraft.current;
+      if (saved?.token !== token || saved.value !== submitted) {
+        const saving = draftSave.current;
+        const confirmed = await (saving?.token === token && saving.value === submitted ? saving.result : persist(submitted.text));
+        if (!isCurrent()) return;
+        if (!confirmed) { outcome = 'failed'; return; }
+      }
+      const result = await prepareLinkPreview({ peerId, token, text: submitted.text, href: previewHref });
+      if (!isCurrent()) return;
+      if (result.status === 'locked') { onUnavailable(); return; }
+      const suffix = result.status === 'ready' && typeof result.text === 'string' && result.text.startsWith(submitted.text) &&
+        result.text.length <= draftLimit ? result.text.slice(submitted.text.length) : '';
+      if (!suffix.startsWith('\n\n> [') || /[\r\n]/.test(suffix.slice(2))) { outcome = 'failed'; return; }
+      setLinkPreviewSuffix(suffix);
+      const saving = persist(submitted.text + suffix);
+      const added = draft.current;
+      if (await saving && draft.current === added) outcome = 'added';
     } catch {
-      if (mayDisplay()) setStatus('error');
-      return false;
+      if (isCurrent()) outcome = 'failed';
+    } finally {
+      if (linkPreviewRequest.current === job) {
+        linkPreviewRequest.current = undefined;
+        setLinkPreviewStatus(outcome);
+      }
     }
+  }
+
+  function removeLinkPreview() {
+    const current = draft.current.text;
+    if (!linkPreviewSuffix || !current.endsWith(linkPreviewSuffix) || sendPending.current ||
+        !active.current || document.hidden || !document.hasFocus()) return;
+    setLinkPreviewSuffix(undefined);
+    setLinkPreviewStatus('idle');
+    if (showPreview) previewButton.current?.focus();
+    else input.current?.focus();
+    void persist(current.slice(0, -linkPreviewSuffix.length));
   }
 
   async function submit(alternate?: FriendsAddressedSendTarget) {
@@ -170,6 +253,8 @@ export function FriendsDraftEditor({ peerId, token, initialText, save, send, sen
     const current = scope.current;
     const mayDisplay = () => active.current && current === scope.current && !document.hidden && document.hasFocus();
     onTypingInput?.(false);
+    linkPreviewRequest.current = undefined;
+    setLinkPreviewStatus('idle');
     sendPending.current = true;
     setSendStatus('sending');
     if (showPreview) previewButton.current?.focus();
@@ -291,7 +376,8 @@ export function FriendsDraftEditor({ peerId, token, initialText, save, send, sen
   }
 
   return <><form className="form-fields friends-draft-editor"
-    aria-busy={sendStatus === 'sending' || attachmentStatus === 'selecting' || voiceStatus === 'queuing' || undefined}
+    aria-busy={sendStatus === 'sending' || attachmentStatus === 'selecting' || voiceStatus === 'queuing' ||
+      linkPreviewStatus === 'checking' || undefined}
     onSubmit={event => { event.preventDefault(); void submit(); }}>
     {canSend && reply && <div className="member-compose-context chat-reply-draft">
       <Icon name="reply" size={16}/>
@@ -350,6 +436,17 @@ export function FriendsDraftEditor({ peerId, token, initialText, save, send, sen
           }}/>
       </div>
     </div>
+    {!recording && (previewHref || linkPreviewSuffix) && <div className="friends-draft-send-actions">
+      {linkPreviewSuffix
+        ? <Button type="button" disabled={sendStatus === 'sending'} onClick={removeLinkPreview}>
+          {t('Удалить предпросмотр ссылки')}
+        </Button>
+        : <Button type="button" disabled={linkPreviewStatus === 'checking' || sendStatus === 'sending' || attachmentStatus === 'selecting'}
+          onClick={() => void requestLinkPreview()}>{t('Добавить предпросмотр ссылки')}</Button>}
+    </div>}
+    {linkPreviewStatus === 'checking' && <p role="status">{t('Проверяем ссылку…')}</p>}
+    {linkPreviewStatus === 'added' && <p role="status">{t('Предпросмотр ссылки добавлен.')}</p>}
+    {linkPreviewStatus === 'failed' && <p className="text-error" role="alert">{t('Не удалось добавить предпросмотр ссылки.')}</p>}
     {createInteractive && <div className="modal-actions">
       <Button type="button" onClick={() => createInteractive('checklist')}>{t('Интерактивный список')}</Button>
       <Button type="button" onClick={() => createInteractive('poll')}>{t('Создать опрос')}</Button>
