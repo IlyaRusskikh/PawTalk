@@ -192,7 +192,8 @@ function isConfirmedDelivery(status?: DeliveryStatus): status is 'read' | 'devic
 
 function mergeConfirmedDelivery(previous?: DeliveryStatus, next?: DeliveryStatus, preserveRelay = false): DeliveryStatus | undefined {
   if (previous === 'read' || next === 'read') return 'read';
-  return isConfirmedDelivery(previous) || (preserveRelay && previous === 'relay-accepted') ? previous : next ?? previous;
+  if (previous === 'device-delivered' || next === 'device-delivered') return 'device-delivered';
+  return preserveRelay && previous === 'relay-accepted' ? previous : next ?? previous;
 }
 
 function updatedHistory(previous: HistoryView, page: Extract<FriendsHistoryPage, { status: 'ready' }>,
@@ -692,14 +693,22 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
         timer = window.setTimeout(refresh, deliveryPollDelayMs);
       }
     }
-    const unsubscribe = expired.length ? onActivity?.(() => {
+    function refreshAfterActivity() {
+      if (!active || !foreground()) return;
       activityRevision++;
       expiredNext = 0;
       window.clearTimeout(timer);
       timer = window.setTimeout(refresh, 0);
-    }) : undefined;
+    }
+    const unsubscribe = onActivity?.(refreshAfterActivity);
+    window.addEventListener('focus', refreshAfterActivity);
     timer = window.setTimeout(refresh, deliveryPollDelayMs);
-    return () => { active = false; unsubscribe?.(); window.clearTimeout(timer); };
+    return () => {
+      active = false;
+      unsubscribe?.();
+      window.removeEventListener('focus', refreshAfterActivity);
+      window.clearTimeout(timer);
+    };
   }, [deliveryPeer, deliveryToken, expiredDeliveryIds, onActivity, pendingDeliveryIds, readDelivery]);
 
   const dismissNotifications = useCallback(() => {
@@ -1678,6 +1687,8 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
     let active = true;
     let reading = false;
     let refreshAgain = false;
+    let standbyRetryDelay = 1000;
+    let standbyRetryTimer: number | undefined;
     const current = () => active && mounted.current && liveEpoch.current === epoch && readySendScope.current === scope &&
       !document.hidden && document.hasFocus();
     async function refresh() {
@@ -1687,6 +1698,8 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
         return;
       }
       reading = true;
+      window.clearTimeout(standbyRetryTimer);
+      let standbyUnavailable = false;
       try {
         const lookups = [ ['device', listAlternateSendTarget], ['standby', listStandbySendTarget] ] as const;
         const results = await Promise.allSettled(lookups.map(async ([kind, list]) => {
@@ -1694,6 +1707,9 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
           return target?.status === 'ready' ? { ...target, kind } : undefined;
         }));
         if (!current()) return;
+        const standby = results[1];
+        standbyUnavailable = !!listStandbySendTarget && (standby.status !== 'fulfilled' || !standby.value);
+        if (!standbyUnavailable) standbyRetryDelay = 1000;
         setAddressedTarget(previous => {
           const prior = previous?.peerId === scope.peerId && previous.sendToken === scope.token ? previous.targets : [];
           const targets = results.flatMap(result => {
@@ -1712,16 +1728,25 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
         if (refreshAgain) {
           refreshAgain = false;
           void refresh();
+        } else if (standbyUnavailable && current() && standbyRetryDelay <= 8000) {
+          // A current signed standby proof can become available after the inbox starts.
+          standbyRetryTimer = window.setTimeout(() => {
+            standbyRetryDelay *= 2;
+            void refresh();
+          }, standbyRetryDelay);
         }
       }
     }
     refreshAddressedTarget.current = refresh;
     const unsubscribe = onActivity?.(() => void refresh());
+    window.addEventListener('focus', refresh);
     void refresh();
     return () => {
       active = false;
       refreshAddressedTarget.current = undefined;
       unsubscribe?.();
+      window.removeEventListener('focus', refresh);
+      window.clearTimeout(standbyRetryTimer);
     };
   }, [invitationPeer, invitationSendToken, listAlternateSendTarget, listStandbySendTarget, onActivity]);
   const addressedChoices = addressedTarget?.peerId === invitationPeer &&

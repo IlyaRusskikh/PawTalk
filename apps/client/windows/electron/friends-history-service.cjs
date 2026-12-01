@@ -843,7 +843,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
           const readReceipt = kind === 'friends-read-receipt';
           if (!readReceipt && mayRead() && acceptedConsentProvider()?.recoverSiblingReceipts === true) lease.acceptedConsent?.wake();
           if ((readReceipt || kind === 'friends-interactive' || kind === 'friends-file-announced' || kind === 'friends-file-stored' ||
-              kind === 'friends-text-mutation' || kind === 'friends-shared-pin') &&
+              kind === 'friends-text-mutation' || kind === 'friends-shared-pin' || kind === 'friends-device-receipt') &&
               mayRead() && onTimelineChanged) void Promise.resolve().then(() => {
             if (mayRead()) return onTimelineChanged();
           }).catch(() => {});

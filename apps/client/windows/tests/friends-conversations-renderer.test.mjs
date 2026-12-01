@@ -2127,18 +2127,21 @@ async function run() {
   const laterPoll = await request(deliveryReads, 2, [peerId, deliveryToken, [oldPendingId]]);
   check(statusDialog()?.querySelector('[aria-current="step"]')?.textContent.includes('Принято узлом'),
     'An uncertain update discarded the known Relay acceptance');
-  laterPoll.resolve({ status:'ready', items:[{ messageId:oldPendingId, deliveryStatus:'relay-accepted' }] });
+  laterPoll.resolve({ status:'none' });
+  await delay(50);
+  check(deliveryReads.length === 3, 'An unavailable delivery scope kept polling');
+  publishDirectoryChange();
   (await request(deliveryReads, 3, [peerId, deliveryToken, [oldPendingId]])).resolve({
-    status:'ready', items:[{ messageId:oldPendingId, deliveryStatus:'read' }],
+    status:'ready', items:[{ messageId:oldPendingId, deliveryStatus:'device-delivered' }],
   });
-  await until(() => statusDialog()?.querySelector('[aria-current="step"]')?.textContent.includes('Получена квитанция прочтения.'),
-    'An authenticated read receipt did not supersede Relay acceptance and show the Read stage');
-  check(statusDialog().textContent.includes('Доставлено') && !statusDialog().querySelector('.is-future'),
-    'Read receipt did not preserve the delivered stage');
+  await until(() => statusDialog()?.querySelector('[aria-current="step"]')?.textContent.includes('Доставлено'),
+    'An authenticated device receipt did not supersede Relay acceptance');
+  check(statusDialog().querySelector('.is-future')?.textContent.includes('Прочитано'),
+    'Device delivery was mistaken for a read receipt');
   applyTheme(defaultTheme);
-  await until(() => pendingButton.dataset.deliveryStatus === 'read' &&
-    getComputedStyle(pendingButton.querySelector('svg')).color !== getComputedStyle(deliveredButton.querySelector('svg')).color,
-    'Only the authenticated read indicator uses the read color');
+  await until(() => pendingButton.dataset.deliveryStatus === 'device-delivered' &&
+    getComputedStyle(pendingButton.querySelector('svg')).color === getComputedStyle(deliveredButton.querySelector('svg')).color,
+    'The updated device receipt did not use the delivered indicator');
   statusDialog().querySelector('button[aria-label="Закрыть"]').click();
   await until(() => !statusDialog() && document.activeElement === pendingButton,
     'Live status changes replaced the button or lost focus');
@@ -2428,14 +2431,19 @@ async function run() {
   const standbyDraftToken = 'current-standby-draft';
   const standbyOpaqueToken = 'private-standby-choice';
   const ordinaryBeforeStandby = conversationSends.length;
+  const deliveryTimeout = window.setTimeout;
+  window.setTimeout = (callback, ms, ...args) => deliveryTimeout(callback, ms === 1000 ? 50 : ms, ...args);
   await enterFriends([{ peerId }]);
   await click(peerId);
   (await request(opens, standbyOpen, [peerId, null])).resolve({
     ...firstMessage, peerId, draft:standbyDraft, draftToken:standbyDraftToken, sendToken:standbySendToken,
   });
-  (await request(standbyTargets, 0, [peerId, standbySendToken])).resolve({
+  (await request(standbyTargets, 0, [peerId, standbySendToken])).resolve({ status:'unavailable' });
+  check(!button(standbyTitle), 'An unavailable standby proof exposed a send action');
+  (await request(standbyTargets, 1, [peerId, standbySendToken])).resolve({
     status:'ready', label:'backup.pawtalk.net:9443', token:standbyOpaqueToken,
   });
+  window.setTimeout = deliveryTimeout;
   await until(() => button(standbyTitle) && exactDraft(standbyDraft), 'Backup Relay action did not become available');
   button(standbyTitle).click();
   const standbyDialog = () => document.querySelector('dialog[open][aria-label="' + standbyTitle + '"]');

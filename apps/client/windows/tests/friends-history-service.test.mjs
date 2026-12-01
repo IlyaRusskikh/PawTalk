@@ -2787,6 +2787,41 @@ test('foreground inbox-only provider resumes and drains late routes before the p
   assert.equal(events[2], 'store closed');
 });
 
+test('a committed standby device receipt refreshes the timeline only under current foreground authority', { timeout: 5000 }, async t => {
+  const setup = conversationFixture(t);
+  const observed = Promise.withResolvers();
+  const timelineChanged = t.mock.fn();
+  const service = setup.start({ inbox: {
+    async getDeviceId() { return id('9'); },
+    subscribeRoutes({ replaceRoutes }) {
+      replaceRoutes([{
+        id: 'standby receipt fixture', expiresAtMs: Math.floor(performance.now()) + 10_000,
+        async open() { return { close() {} }; },
+        async processPage({ onTextCommitted }) {
+          const activity = [];
+          onTextCommitted('unknown-receipt');
+          await Promise.resolve();
+          activity.push(timelineChanged.mock.callCount());
+          onTextCommitted('friends-device-receipt');
+          await Promise.resolve();
+          activity.push(timelineChanged.mock.callCount());
+          onTextCommitted('friends-device-receipt');
+          setup.setForeground(false);
+          await Promise.resolve();
+          activity.push(timelineChanged.mock.callCount());
+          observed.resolve(activity);
+          return { processed: 0, deferred: 0, skipped: 0, failed: 0, nextCursor: null };
+        },
+      }]);
+      return () => {};
+    },
+    async resolvePeer() { assert.fail('this fixture supplies only trusted timeline notifications'); },
+  } }, undefined, timelineChanged);
+
+  await service.resumeOutbox();
+  assert.deepEqual(await observed.promise, [0, 1, 1]);
+});
+
 test('foreground outbox resumes the same writer, wakes after staging, and drains before profile close', { timeout: 5000 }, async t => {
   const packets = new Map();
   const setup = conversationFixture(t, undefined, undefined, {
