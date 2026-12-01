@@ -196,7 +196,7 @@ func windowsRelayParkClient(ctx context.Context, name string, qualified func(win
 	}
 	// LocalService cannot open a SYSTEM process handle. The pipe's verified
 	// owner and broken-pipe notification provide the lifetime signal.
-	transport := &windowsRelayHostPipe{pipe: pipe, process: windows.CurrentProcess()}
+	transport := &windowsRelayHostPipe{pipe: pipe}
 	startup, stop := context.WithTimeout(ctx, windowsRelayCallLimit)
 	defer stop()
 	body := make([]byte, len(windowsRelayParkOffer)+1)

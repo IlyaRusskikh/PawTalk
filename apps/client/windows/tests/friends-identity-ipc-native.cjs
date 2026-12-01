@@ -8,7 +8,7 @@ if (process.platform !== 'win32' || app.isPackaged) {
   throw new Error('Friends identity IPC smoke requires development Electron on Windows');
 }
 
-const qaDirectory = path.resolve(__dirname, '../../../../release/qa');
+const qaDirectory = process.env.PAWTALK_TEST_FRIENDS_PROFILE_PARENT ? path.resolve(process.env.PAWTALK_TEST_FRIENDS_PROFILE_PARENT) : path.resolve(__dirname, '../../../../release/qa');
 mkdirSync(qaDirectory, { recursive: true });
 const profile = mkdtempSync(path.join(qaDirectory, 'friends-identity-ipc-'));
 const credentials = path.join(profile, 'credentials');
@@ -58,12 +58,14 @@ const client = new Promise(resolve => {
   });
 });
 const main = require('../electron/main.cjs');
+const withStandbyScope = process.argv.includes('--with-standby-scope');
 const withPresenceAssignment = process.argv.includes('--with-presence-assignment');
-const withSetupPolicy = withPresenceAssignment || process.argv.includes('--with-first-device-policy');
+const withSetupPolicy = withStandbyScope || withPresenceAssignment || process.argv.includes('--with-first-device-policy');
 const withOwnInvites = process.argv.includes('--with-own-invites');
 const withNativeAttachments = process.argv.includes('--with-native-attachments');
 const withNativeInteractive = process.argv.includes('--with-native-interactive');
-const withNativeWorker = withPresenceAssignment || withNativeAttachments || withNativeInteractive || process.argv.includes('--with-native-first-contact');
+const withNativeWorker = withStandbyScope || withPresenceAssignment || withNativeAttachments || withNativeInteractive ||
+  process.argv.includes('--with-native-first-contact');
 const withNativeTarget = withNativeWorker || process.argv.includes('--with-native-target');
 if (withSetupPolicy || withOwnInvites || withNativeTarget) main.configureDevelopmentFriendsMessaging({
   ...(withSetupPolicy && { readFirstDeviceRosterPolicy: () => ({ rosterLifetimeMs: 60_000, writerLifetimeMs: 120_000 }) }),
@@ -71,6 +73,11 @@ if (withSetupPolicy || withOwnInvites || withNativeTarget) main.configureDevelop
   ...(withNativeTarget && { firstContactRequests: withNativeWorker ? { nativeSignal: {
     api: require(path.resolve(process.env.PAWTALK_TEST_LIBSIGNAL_PACKAGE)), policy: 'community-members', maximumRequests: 8,
     directTextTTL: 15_000,
+    ...(withStandbyScope && {
+      standbyText: { supportsPeer: () => false },
+      routeDisclosure: { ttlMs: 15_000, supportsPeer: () => false, mayDisclose: () => false,
+        candidateConsent: { ttlMs: 10_000, supportsPeer: () => false } },
+    }),
     ...(withPresenceAssignment && { ownDeviceSync: { packetTTL: 15_000, preKeyTTL: 30_000,
       presence: { requestTTL: 7500, assignmentTTL: 30_000 } } }),
     ...(withNativeAttachments && { attachments: { fileTTL: 60_000, supportsPeer: () => false } }),
@@ -111,7 +118,8 @@ client.then(async window => {
       'listFriendsOwnDeviceRelays', 'applyFriendsOwnDeviceRelay', 'friendsPresenceAssignmentAvailable', 'assignFriendsPresencePublisher',
       'friendsRelayEnrollmentPreview', 'friendsRelayEnrollmentApply',
       'friendsFirstDeviceSetupPreview', 'friendsFirstDeviceSetupApply',
-      'previewFriendsFirstContact', 'queueFriendsFirstContact',
+      'previewFriendsFirstContact', 'queueFriendsFirstContact', 'listFriendsRelayCandidates', 'offerFriendsRelayCandidate',
+      'listFriendsStandbySendTarget', 'sendFriendsStandbyText',
       'listFriendsOwnInviteRoutes', 'listFriendsOwnInvites', 'issueFriendsOwnInvite', 'revokeFriendsOwnInvite',
       'actOnFriendsInteractiveMessage', 'createFriendsInteractiveMessage',
       'saveFriendsAttachment', 'queueFriendsAttachment', 'previewFriendsAttachment']) {
@@ -237,6 +245,14 @@ client.then(async window => {
     assert.deepEqual(setup, { status: 'policy-required' });
     assert.equal(setupPrompts.length, 0);
   }
+  const standbyPeer = JSON.stringify(otherId);
+  const arbitraryToken = JSON.stringify('a'.repeat(32));
+  const lists = await run(`window.desktop.listFriendsRelayCandidates(${standbyPeer})`);
+  assert.ok(lists.status === 'unavailable' || (lists.status === 'ready' && !lists.items?.length && !lists.offers?.length));
+  assert.deepEqual(await run(`window.desktop.offerFriendsRelayCandidate(${standbyPeer}, ${arbitraryToken})`), { status: 'unavailable' });
+  assert.deepEqual(await run(`window.desktop.listFriendsStandbySendTarget(${standbyPeer}, ${arbitraryToken})`), { status: 'unavailable' });
+  const unexpectedSend = await run(`window.desktop.sendFriendsStandbyText(${standbyPeer}, 'Synthetic denied text', ${arbitraryToken})`);
+  assert.ok(['invalid-request', 'storage-uninitialized', 'unavailable'].includes(unexpectedSend.status), JSON.stringify(unexpectedSend));
   const assignmentAvailable = () => run(`window.desktop.friendsPresenceAssignmentAvailable('${created.profileId}')`);
   if (withPresenceAssignment) {
     assert.equal(await assignmentAvailable(), true);
@@ -285,6 +301,10 @@ client.then(async window => {
   assert.deepEqual(await run(queueAttachment(queueTarget)), { status: 'locked' });
   assert.deepEqual(await previewSetup(), { status: 'locked' });
   assert.equal(await assignmentAvailable(), false);
+  assert.deepEqual(await run(`window.desktop.offerFriendsRelayCandidate(${standbyPeer}, ${arbitraryToken})`), { status: 'locked' });
+  assert.deepEqual(await run(`window.desktop.listFriendsStandbySendTarget(${standbyPeer}, ${arbitraryToken})`), { status: 'locked' });
+  assert.deepEqual(await run(`window.desktop.sendFriendsStandbyText(${standbyPeer}, 'Synthetic locked text', ${arbitraryToken})`), { status: 'locked' });
+  if (withStandbyScope) console.log('PASS production Main/preload backup Relay actions require exact friendship, token and foreground authority');
   assert.equal(attachmentDialogOpened, false, 'denied attachment requests do not open Save As');
   assert.equal(attachmentChooserOpened, false, 'denied outgoing attachment requests do not open the native chooser');
 

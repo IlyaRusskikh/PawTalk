@@ -290,8 +290,12 @@ func (host *windowsRelayHostPipe) overlapped(ctx context.Context, start func(*wi
 	if err := start(&io, &count); !errors.Is(err, windows.ERROR_IO_PENDING) {
 		return count, err
 	}
+	handles := []windows.Handle{event}
+	if host.process != 0 {
+		handles = append(handles, host.process)
+	}
 	for ctx.Err() == nil {
-		eventIndex, err := windows.WaitForMultipleObjects([]windows.Handle{event, host.process}, false, 50)
+		eventIndex, err := windows.WaitForMultipleObjects(handles, false, 50)
 		if err != nil || eventIndex == windows.WAIT_OBJECT_0+1 {
 			break
 		}

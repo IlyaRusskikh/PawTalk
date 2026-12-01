@@ -39,6 +39,19 @@ The DAG below maps the index to the working roadmap. Ownership follows the compo
 
 The supplied Manager and Paw HTML handoffs specify their layouts and interactions. R2 compares the terminal actions against the Manager handoff. C2 compares Paw navigation, dialogs and delivery states against the Client handoff. T3 preserves existing behavior and T4 runs on the complete candidate. The owner will test the delivered branch before a separate release decision.
 
+## Private acceptance
+
+The Windows x64 QA package built from `a38c17df` was extracted and opened with its packaged Electron entry point. Paw read a synthetic archived message from a DPAPI-protected SQLCipher store. A copied profile missing Chromium Local State was withheld and its database bytes were preserved. Private test resources were present in the package. Fresh profiles still require a qualified provider for setup and Relay enrollment.
+
+The isolated Windows Manager passed the checkpoint and generation reset for both the current and detached volumes. Signed Linux Compose passed the managed API 3 restore and reset with actual JetStream. The current Manager also checks Windows archive names on Ubuntu 24.04 with Python 3.12. Community API 2→3, Shift-delete, voice and screen sharing were exercised on the same baseline in separate fixtures. The video viewer poster check remains unresolved.
+
+Run the remaining scenarios on a disposable installed candidate with the approved providers and service policies:
+
+1. Start two Windows profiles, connect the selected Relay and accept a friendship. Send a message and attachment while the peer is offline. Reopen Paw and verify the inbox, history, receipt and exact retry after a lost response.
+2. Connect an independent reserve Relay. Confirm the same pair on both sides, take the primary offline, and explicitly send through the reserve. Check the recipient, receipt and unchanged primary selection after restart.
+3. On supported Windows SCM and Linux systemd hosts, create and restore a Relay checkpoint. Verify quarantine, explicit new generation, old permission denial and Community access. Repeat the service restart and test durability separately under power loss.
+4. Upgrade a disposable installation with Community credentials. Repeat Shift-delete, voice and screen sharing while opening Paw. Check physical notification actions and routing from independent networks.
+
 ## External architecture reviews and decisions
 
 | Review | Applied boundary and remaining gate |

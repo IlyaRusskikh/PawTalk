@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -294,5 +295,53 @@ func TestWindowsRelayParkPipeRequiresExactOfferAndLiveLease(t *testing.T) {
 				t.Fatalf("invalid parked lease did not terminate: %d, %v", event, err)
 			}
 		})
+	}
+}
+
+func TestWindowsRelayParkPipeCompletesPendingReadWithoutProcessHandle(t *testing.T) {
+	var nonce [16]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
+		t.Fatal(err)
+	}
+	name := wide(windowsRelayParkPrefix + hex.EncodeToString(nonce[:]))
+	server, err := windows.CreateNamedPipe(name,
+		windows.PIPE_ACCESS_DUPLEX|windows.FILE_FLAG_FIRST_PIPE_INSTANCE|windows.FILE_FLAG_OVERLAPPED,
+		windows.PIPE_TYPE_MESSAGE|windows.PIPE_READMODE_MESSAGE|windows.PIPE_REJECT_REMOTE_CLIENTS, 1, 16, 16, 1000, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer windows.CloseHandle(server)
+	client, err := windows.CreateFile(name, windows.GENERIC_READ|windows.GENERIC_WRITE, 0, nil, windows.OPEN_EXISTING, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer windows.CloseHandle(client)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	transport := &windowsRelayHostPipe{pipe: server}
+	data := make([]byte, len(windowsRelayParkOffer))
+	var pin runtime.Pinner
+	pin.Pin(&data[0])
+	defer pin.Unpin()
+	count, err := transport.overlapped(ctx, func(io *windows.Overlapped, read *uint32) error {
+		err := windows.ReadFile(server, data, read, io)
+		if !errors.Is(err, windows.ERROR_IO_PENDING) {
+			t.Errorf("empty pipe did not create pending I/O: %v", err)
+			return err
+		}
+		var written uint32
+		if writeErr := windows.WriteFile(client, []byte(windowsRelayParkOffer), &written, nil); writeErr != nil || written != uint32(len(data)) {
+			t.Errorf("could not complete pending read: %d bytes, %v", written, writeErr)
+			cancel()
+		}
+		return err
+	})
+	if err != nil || count != uint32(len(data)) || string(data) != windowsRelayParkOffer {
+		t.Fatalf("event-only wait lost completed read: %d bytes, %v", count, err)
+	}
+	timeout, stop := context.WithTimeout(ctx, 100*time.Millisecond)
+	defer stop()
+	if count, err := transport.read(timeout, data); count != 0 || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("event-only wait did not honor deadline: %d bytes, %v", count, err)
 	}
 }

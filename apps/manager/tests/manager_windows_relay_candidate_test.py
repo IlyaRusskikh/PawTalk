@@ -361,7 +361,9 @@ class WindowsRelayCandidateTests(unittest.TestCase):
 
     def test_rejects_case_conflicts_and_noncanonical_windows_member_names(self):
         payload_alias = 'RELAY-PAYLOAD-' + 'a' * 64 + '-' + 'b' * 64 + '/' + 'c' * 64 + '.blob'
-        rejected = ('STATE.JSON', 'loose/CON.txt', 'loose/name:metadata', 'loose\\item', 'loose/name.', 'loose/name ', payload_alias)
+        rejected = ('STATE.JSON', 'loose/CON.txt', 'loose/CONOUT$.log', 'loose/lpt¹.log', 'loose/prn .txt',
+                    'loose/c:data', 'loose/name:metadata', 'loose\\item', 'loose/name*', 'loose/name\x01',
+                    'loose/name.', 'loose/name ', payload_alias)
         for name in rejected:
             with self.subTest(name=name), self.archive(files={**self.room_files, name: b'fixture'}) as source:
                 with self.assertRaises(ValueError):

@@ -6,7 +6,6 @@ import hashlib
 from io import BufferedReader, BytesIO, RawIOBase
 import json
 import math
-import ntpath
 import os
 import re
 import secrets
@@ -39,6 +38,8 @@ _PAIR_LIMIT = 1024
 _ROOM_CANDIDATE_FILE = 'relay-room-candidate.json'
 _ROOM_CANDIDATE_LIMIT = 4096
 _WINDOWS_PAYLOAD_PREFIX = 'relay-payload-'
+_WINDOWS_RESERVED_CHARS = re.compile(r'[\x00-\x1f"*/:<>?\\|]')
+_WINDOWS_RESERVED_DEVICE = re.compile(r'(?:CON(?:IN\$|OUT\$)?|PRN|AUX|NUL|(?:COM|LPT)[1-9¹²³])')
 _RETIRED_WRITER_FILE = 'relay-retired-writer.json'
 
 
@@ -724,6 +725,14 @@ def _read_recovery_pair(stream, operation_id, room_byte_limit):
     return receipt
 
 
+def _reserved_windows_archive_component(name):
+    # Validate a single component rather than splitting a Windows root or
+    # drive. The Manager also verifies Windows archives on Python before 3.13.
+    stem = name.partition('.')[0].rstrip(' ').upper()
+    return (name.endswith(('.', ' ')) or _WINDOWS_RESERVED_CHARS.search(name) is not None
+            or _WINDOWS_RESERVED_DEVICE.fullmatch(stem) is not None)
+
+
 def _verify_room_archive_members(stream, deadline, *, addfile=None, windows=False):
     """Check the inventory and optionally copy regular entries to a new archive."""
     stream.seek(0)
@@ -746,7 +755,7 @@ def _verify_room_archive_members(stream, deadline, *, addfile=None, windows=Fals
                 raise ValueError('Unsafe paired Community archive member')
             members.add(name)
             if windows and name:
-                if any('\\' in part or ntpath.isreserved(part) for part in parts):
+                if any(_reserved_windows_archive_component(part) for part in parts):
                     raise ValueError('Unsafe Windows paired Community archive name')
                 if parts[0].casefold().startswith(_WINDOWS_PAYLOAD_PREFIX) and parts[0] != parts[0].lower():
                     raise ValueError('Noncanonical Windows Relay payload directory')
