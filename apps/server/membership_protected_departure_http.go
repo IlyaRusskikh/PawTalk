@@ -118,14 +118,7 @@ func (p *protectedRuntime) changeMemberMembershipHTTP(w http.ResponseWriter, r *
 			Reason: input.Reason, ExpiresAt: input.ExpiresAt,
 		}}}
 	actor := access.Principal{ProfileID: input.ProfileID, DeviceID: input.DeviceID}
-	err := func() error {
-		fence := p.store.relayEffectFence()
-		fence.Lock()
-		defer fence.Unlock()
-		_, err := p.store.protectedRelayPolicyWriter().CommitMemberDeparture(r.Context(), actor, intent,
-			resolve, hasInheritedBan, verifyProtectedDepartureIntent, signProtectedServerPolicy, verifyProtectedPolicyDraft)
-		return err
-	}()
+	err := p.commitProtectedDeparture(r.Context(), actor, intent, resolve)
 	if errors.Is(err, access.ErrOwnerDeparture) {
 		memberFail(w, memberError(http.StatusConflict, "PROTECTED_OWNER_LEAVE"))
 		return

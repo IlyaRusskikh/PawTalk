@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -205,11 +206,32 @@ func (s *Store) CommitMemberDeparture(ctx context.Context, actor Principal, inte
 		return PolicyProof{}, err
 	}
 	defer tx.Rollback()
+	proof, err := s.CommitMemberDepartureInTransaction(ctx, tx, s.now(), actor, intent, resolve, inherited, verifyIntent, sign, verify)
+	if err != nil {
+		return PolicyProof{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return PolicyProof{}, err
+	}
+	return proof, nil
+}
+
+// CommitMemberDepartureInTransaction shares the supplied writer transaction
+// with the Relay authority checkpoint. The caller owns commit and rollback.
+func (s *Store) CommitMemberDepartureInTransaction(ctx context.Context, tx *sql.Tx, stamp time.Time,
+	actor Principal, intent PolicyDraft, resolve ResolveSession, inherited HasInheritedBan,
+	verifyIntent VerifyPolicyDraft, sign SignServerPolicyDraft, verify VerifyPolicyDraft) (PolicyProof, error) {
 	if !IsMemberDepartureAction(intent.Action) || intent.ResourceChange == nil || intent.ResourceChange.Departure == nil ||
 		intent.ResourceChange.Departure.LiftInherited ||
 		!isDigest(intent.PreviousDigest) || !validRotationID(intent.OperationID) {
 		return PolicyProof{}, InvalidAction
 	}
+	// The Host writer may apply the same intent twice, once in a rolled-back
+	// plan and once during commit. Keep the validated input intact for replay.
+	change := *intent.ResourceChange
+	departure := *change.Departure
+	change.Departure = &departure
+	intent.ResourceChange = &change
 	if intent.Action != LeavePolicyMember {
 		if resolve == nil {
 			return PolicyProof{}, Inactive
@@ -253,7 +275,7 @@ func (s *Store) CommitMemberDeparture(ctx context.Context, actor Principal, inte
 		return PolicyProof{}, ErrPolicyConflict
 	}
 	if intent.Action != LeavePolicyMember {
-		intent.ResourceChange.Departure.At = s.now().UnixMilli()
+		intent.ResourceChange.Departure.At = stamp.UnixMilli()
 	}
 	var relayProfiles []string
 	if intent.Action != LiftPolicyMemberBan {
@@ -298,7 +320,7 @@ func (s *Store) CommitMemberDeparture(ctx context.Context, actor Principal, inte
 		}
 	}
 	if len(relayProfiles) != 0 {
-		if err := relaypolicy.RevokeCommunityMemberships(ctx, tx, s.now(), 3, relayProfiles); err != nil {
+		if err := relaypolicy.RevokeCommunityMemberships(ctx, tx, stamp, 3, relayProfiles); err != nil {
 			return PolicyProof{}, err
 		}
 		if s.retireRelayOperators != nil {
@@ -306,9 +328,6 @@ func (s *Store) CommitMemberDeparture(ctx context.Context, actor Principal, inte
 				return PolicyProof{}, err
 			}
 		}
-	}
-	if err := tx.Commit(); err != nil {
-		return PolicyProof{}, err
 	}
 	return proof, nil
 }
