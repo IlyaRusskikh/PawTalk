@@ -83,6 +83,19 @@ async function writeRecord(tx, namespace, key, record) {
   }
 }
 
+// Shared projection for already qualified, distinct device observations. The
+// caller supplies the complete eligible roster size, including missing reports.
+function aggregateDMPresence(fresh, eligibleCount, now, maxActivityAgeMs) {
+  const status = fresh.some(body => body.status === 'dnd') ? 'dnd'
+    : fresh.some(body => body.status === 'available') ? 'available'
+      : fresh.some(body => body.status === 'away') ? 'away'
+        : fresh.length > 0 && fresh.length === eligibleCount && fresh.every(body => body.status === 'offline') ? 'offline' : 'unavailable';
+  if (status === 'unavailable') return unavailable;
+  const recentActivity = fresh.filter(body => body.lastActivityAtMs <= now && now - body.lastActivityAtMs <= maxActivityAgeMs);
+  const lastActivityAtMs = Math.max(0, ...recentActivity.map(body => body.lastActivityAtMs));
+  return { status, ...(lastActivityAtMs && { lastActivityAtMs }) };
+}
+
 // This stores only observations already established by a trusted Signal lane.
 // authorize runs in the protected writer and supplies all eligible current
 // devices, with null leases for those whose exact authorized routes are unknown.
@@ -206,14 +219,7 @@ function createDMPresenceState({ profileId, deviceId, storage, authorize, maxAge
     }
     const fresh = candidates.filter(({ body, deadline }) => deadline > returnedAt && body.observedAtMs - returnedAt <= maxFutureSkewMs)
       .map(({ body }) => body);
-    const status = fresh.some(body => body.status === 'dnd') ? 'dnd'
-      : fresh.some(body => body.status === 'available') ? 'available'
-        : fresh.some(body => body.status === 'away') ? 'away'
-          : fresh.length > 0 && fresh.length === devices.size && fresh.every(body => body.status === 'offline') ? 'offline' : 'unavailable';
-    if (status === 'unavailable') return unavailable;
-    const recentActivity = fresh.filter(body => body.lastActivityAtMs <= returnedAt && returnedAt - body.lastActivityAtMs <= maxActivityAgeMs);
-    const lastActivityAtMs = Math.max(0, ...recentActivity.map(body => body.lastActivityAtMs));
-    return { status, ...(lastActivityAtMs && { lastActivityAtMs }) };
+    return aggregateDMPresence(fresh, devices.size, returnedAt, maxActivityAgeMs);
   }
 
   async function project(input) {
@@ -229,4 +235,4 @@ function createDMPresenceState({ profileId, deviceId, storage, authorize, maxAge
   return Object.freeze({ stageFromTransaction, projectFromTransaction, project });
 }
 
-module.exports = { createDMPresenceState };
+module.exports = { createDMPresenceState, aggregateDMPresence };

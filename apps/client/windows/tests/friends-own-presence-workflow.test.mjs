@@ -24,16 +24,23 @@ const scopeLost = { code: 'DM_OWN_PRESENCE_POLICY_SCOPE_LOST' };
 function createFixtureStorage() {
   let records = new Map();
   let failNextCommit;
+  let afterNextPut;
   let tail = Promise.resolve();
   return {
     beforeNextCommit(work) { failNextCommit = work; },
+    afterNextPut(work) { afterNextPut = work; },
     transaction(work, guard) {
       const task = tail.catch(() => {}).then(async () => {
         const copy = new Map(records);
         const result = await work({ getState(namespace, key) {
           const value = copy.get(`${namespace}.${key}`);
           return value ? Buffer.from(value) : null;
-        }, putState(namespace, key, bytes) { copy.set(`${namespace}.${key}`, Buffer.from(bytes)); } });
+        }, putState(namespace, key, bytes) {
+          copy.set(`${namespace}.${key}`, Buffer.from(bytes));
+          const after = afterNextPut;
+          afterNextPut = undefined;
+          after?.();
+        } });
         const invalidate = failNextCommit;
         failNextCommit = null;
         invalidate?.();
@@ -123,7 +130,7 @@ async function fixture() {
       return await (transport ? transport.withCurrent(work) : work());
     } finally { plaintext.fill(0); }
   }
-  return { authorization, context, root, proof, writer, reader, open, referenceFor, receive, acquire,
+  return { authorization, context, root, proof, writer, reader, open, referenceFor, receive, acquire, rosters, clock,
     writerCapability, readerCapability, writerStorage, readerStorage,
     setNow(value) { now = value; }, setLease(value) { lease = value; }, setAuthorization(value) { authorizationCurrent = value; } };
 }
@@ -287,8 +294,12 @@ test('private activity reports bind the exact source, designated publisher, poli
 async function activityFixture() {
   const env = await fixture();
   const context = { ...env.context, senderDeviceId: env.reader.deviceId, recipientDeviceId: env.writer.deviceId, routeRevision: 2 };
-  const open = () => createFriendsOwnPresenceActivityState({ policy: env.open('sender'),
-    maxAgeMs: 100, maxFutureSkewMs: 5, maxActivityAgeMs: 20 });
+  let policyService;
+  const open = () => {
+    policyService = env.open('sender');
+    return createFriendsOwnPresenceActivityState({ policy: policyService,
+      maxAgeMs: 100, maxFutureSkewMs: 5, maxActivityAgeMs: 20 });
+  };
   const receiver = await env.acquire('recipient', context);
   assert.ok(receiver);
   let service = open();
@@ -312,7 +323,14 @@ async function activityFixture() {
       { capability: cap, requireCurrent: active }), () => service.assertTransportCurrent(cap, active, cap.context.expiresAtMs));
     return authority ? authority.withCurrent(work) : work();
   }
-  return { ...env, context, receiver, stage, read, reopen() { service = open(); } };
+  function project(localObservation = null, { capabilities = [receiver], profileKey = env.root.deviceKey, roster = env.proof } = {}) {
+    return env.rosters.useCurrentDevice({ localProfileId: env.context.profileId, pinnedRoot: env.root.deviceKey,
+      proof: env.proof, deviceId: env.writer.deviceId, nowMs: env.clock() }, () =>
+      env.writerStorage.transaction(tx => service.projectFromTransaction(tx,
+        { profileKey, roster, capabilities, localObservation, requireCurrent: active }), () =>
+        policyService.assertPublicationCurrent(active)));
+  }
+  return { ...env, context, receiver, stage, read, project, reopen() { service = open(); } };
 }
 
 test('private activity storage admits only the current authenticated device and confirmed policy, keeping the sequence floor across routes', async () => {
@@ -397,6 +415,85 @@ test('private activity and report expiry are independent and durable; policy cha
   f.setNow(start + 112);
   assert.deepEqual(await f.stage({ ...noActivity, policyRevision: 3, observedAtMs: start + 112 }, { cap: afterExpiry }), { status: 'stale' });
   assert.equal(await f.read(afterExpiry), null);
+});
+
+test('publisher aggregates only fresh current-roster reports and applies one confirmed profile-wide mode', async () => {
+  const f = await activityFixture();
+  const writer = f.open('sender');
+  assert.equal((await writer.confirm({ expectedRevision: 0, mode: 'dnd', shareLastActivity: true,
+    requireCurrent: active })).status, 'confirmed');
+  const remote = { policyRevision: 1, sequence: 1, observedAtMs: start + 10, expiresAtMs: start + 100,
+    status: 'offline', lastActivityAtMs: start + 5 };
+  const local = { ...remote, expiresAtMs: start + 90, lastActivityAtMs: start + 7 };
+  f.setNow(start + 10);
+  assert.deepEqual(await f.project(), unavailable);
+  assert.deepEqual(await f.stage(remote), { status: 'applied' });
+  assert.deepEqual(await f.project(), unavailable, 'a missing publisher observation is not offline');
+  assert.deepEqual(await f.project(local), { status: 'offline', lastActivityAtMs: start + 7, expiresAtMs: start + 28 });
+  assert.deepEqual(await f.project(local, { capabilities: [] }), unavailable, 'missing route does not shrink the signed roster');
+  f.setLease(false);
+  assert.deepEqual(await f.project(local), unavailable, 'revoked device evidence cannot establish offline');
+  f.setLease(true);
+  await assert.rejects(f.project(local, { capabilities: [{ ...f.receiver }] }), { code: 'DM_OWN_PRESENCE_ACTIVITY_INVALID' });
+  await assert.rejects(f.project(local, { capabilities: [f.receiver, f.receiver] }), { code: 'DM_OWN_PRESENCE_ACTIVITY_INVALID' });
+  const tampered = { ...f.proof, record: { ...f.proof.record, devices: f.proof.record.devices.filter(d => d.deviceId === f.writer.deviceId) } };
+  assert.deepEqual(await f.project(local, { roster: tampered }), unavailable);
+  f.setNow(start + 12);
+  assert.deepEqual(await f.stage({ ...remote, sequence: 2, status: 'available', observedAtMs: start + 12,
+    lastActivityAtMs: start + 11 }, { envelopeId: id('a') }), { status: 'applied' });
+  assert.deepEqual(await f.project(local), { status: 'dnd', lastActivityAtMs: start + 11, expiresAtMs: start + 32 });
+  assert.deepEqual(await f.project({ ...local, status: 'available' }, { capabilities: [] }),
+    { status: 'dnd', lastActivityAtMs: start + 7, expiresAtMs: start + 28 });
+  f.setNow(start + 33);
+  assert.deepEqual(await f.project(local), { status: 'dnd', expiresAtMs: start + 90 });
+  f.setNow(start + 34);
+  assert.equal((await writer.confirm({ expectedRevision: 1, mode: 'away', shareLastActivity: false,
+    requireCurrent: active })).status, 'confirmed');
+  f.setNow(start + 35);
+  assert.deepEqual(await f.project(local), unavailable, 'previous policy reports are not current');
+  const newLocal = { policyRevision: 2, sequence: 1, status: 'available', observedAtMs: start + 35, expiresAtMs: start + 110 };
+  assert.deepEqual(await f.project(newLocal), { status: 'away', expiresAtMs: start + 110 });
+  f.setNow(start + 36);
+  assert.equal((await writer.confirm({ expectedRevision: 2, mode: 'invisible', shareLastActivity: false,
+    requireCurrent: active })).status, 'confirmed');
+  assert.deepEqual(await f.project(newLocal), unavailable);
+});
+
+test('aggregate expiry is durably retired even when only the publisher has a current observation', async () => {
+  const f = await activityFixture();
+  const writer = f.open('sender');
+  assert.equal((await writer.confirm({ expectedRevision: 0, mode: 'available', shareLastActivity: false,
+    requireCurrent: active })).status, 'confirmed');
+  const local = { policyRevision: 1, sequence: 1, observedAtMs: start + 10, expiresAtMs: start + 80, status: 'available' };
+  f.setNow(start + 10);
+  assert.deepEqual(await f.project(local, { capabilities: [] }), { status: 'available', expiresAtMs: start + 80 });
+  f.setNow(start + 80);
+  assert.deepEqual(await f.project(local, { capabilities: [] }), unavailable);
+  f.setNow(start + 79);
+  f.reopen();
+  assert.deepEqual(await f.project(local, { capabilities: [] }), unavailable, 'observed aggregate expiry survives reopening');
+});
+
+test('aggregate records every expiry crossed during a protected clock update', async () => {
+  const f = await activityFixture();
+  const writer = f.open('sender');
+  assert.equal((await writer.confirm({ expectedRevision: 0, mode: 'available', shareLastActivity: true,
+    requireCurrent: active })).status, 'confirmed');
+  const remote = { policyRevision: 1, sequence: 1, observedAtMs: start + 10, expiresAtMs: start + 100,
+    status: 'away', lastActivityAtMs: start + 5 };
+  const local = { ...remote, status: 'available', expiresAtMs: start + 30 };
+  f.setNow(start + 10);
+  assert.deepEqual(await f.stage(remote), { status: 'applied' });
+  assert.equal((await f.project(local)).status, 'available');
+  f.setNow(start + 26);
+  f.writerStorage.afterNextPut(() => f.setNow(start + 31));
+  assert.deepEqual(await f.project(local), { status: 'away', expiresAtMs: start + 100 });
+  f.setNow(start + 29);
+  f.reopen();
+  const freshCapability = await f.acquire('recipient', f.context);
+  assert.ok(freshCapability);
+  assert.deepEqual(await f.project(local, { capabilities: [freshCapability] }), unavailable,
+    'expiry observed during the first clock write cannot revive after restart');
 });
 
 test('only the assigned author explicitly confirms locally and its policy is durable before Relay', async () => {

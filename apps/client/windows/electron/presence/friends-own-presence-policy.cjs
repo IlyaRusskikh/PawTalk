@@ -312,6 +312,11 @@ function createFriendsOwnPresencePolicy({ storage, profileId, deviceId, authoriz
       previous.policy.revision >= authorization.minimumRevision ? previous.policy : null;
   }
 
+  function assertPublicationCurrent(requireCurrent) {
+    if (deviceId !== authorization.writerDeviceId) throw new ScopeLost();
+    return assertCurrent(requireCurrent);
+  }
+
   async function readContactPublicationFromTransaction(tx, { requireCurrent, activityAtMs }) {
     if (deviceId !== authorization.writerDeviceId) return null;
     assertCurrent(requireCurrent);
@@ -346,7 +351,7 @@ function createFriendsOwnPresencePolicy({ storage, profileId, deviceId, authoriz
   }
 
   const service = Object.freeze({ authorization, assertTransportCurrent, confirm, readConfirmed, readRevision, readForSendFromTransaction,
-    readContactPublicationFromTransaction,
+    assertPublicationCurrent, readContactPublicationFromTransaction,
     stageReceivedFromTransaction, queueRequest, readPending, confirmPending, readRequestForSend, stageReceivedRequest,
     assertRequestTransportCurrent, readConfirmationForSend, stageReceivedConfirmation });
   policyServices.add(service);

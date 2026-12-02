@@ -1,7 +1,10 @@
 'use strict';
 
 const { createHash } = require('node:crypto');
-const { readOwnDeviceSyncContext, sameOwnDeviceSyncContext } = require('../friends-own-device-sync-authority.cjs');
+const { readOwnDeviceSyncContext, sameOwnDeviceSyncContext, readOwnDeviceSyncAuthority } = require('../friends-own-device-sync-authority.cjs');
+const { readSignedRosterDevice } = require('../dm-roster-reader.cjs');
+const { friendsProfileIdForRoot } = require('../friends-root-public.cjs');
+const { aggregateDMPresence } = require('../dm-presence-state.cjs');
 const { isFriendsOwnPresencePolicy } = require('./friends-own-presence-policy.cjs');
 const { ownPresenceAuthorizationDigest, readOwnPresenceActivity,
   decodeOwnPresenceActivityEnvelope } = require('./dm-own-presence-policy-envelope.cjs');
@@ -164,7 +167,92 @@ function createFriendsOwnPresenceActivityState({ policy, maxAgeMs, maxFutureSkew
         returnedAt - activity <= maxActivityAgeMs && { lastActivityAtMs: activity }) });
   }
 
-  return Object.freeze({ assertTransportCurrent, stageReceivedFromTransaction, readReportFromTransaction });
+  // The trusted Main owner holds the current signed roster and route fences
+  // throughout this transaction. Capabilities are optional per remote device:
+  // a missing or revoked route is missing evidence, not a smaller roster.
+  // localObservation is supplied only by the publisher's verified local source.
+  // This is a private projection, not permission to publish it to contacts.
+  async function projectFromTransaction(tx, { profileKey, roster, capabilities, localObservation, requireCurrent }) {
+    const startedAt = policy.assertPublicationCurrent(requireCurrent);
+    const device = readSignedRosterDevice({ pinnedRoot: profileKey, proof: roster, deviceId: auth.writerDeviceId, nowMs: startedAt });
+    if (friendsProfileIdForRoot(profileKey) !== auth.profileId || device?.rosterHead !== auth.rosterHead ||
+        device.expiresAtMs < auth.validUntilMs) return unavailable;
+    const eligible = new Set(roster.record.devices.map(entry => entry.deviceId));
+    if (!Array.isArray(capabilities) || capabilities.length > maxReporters) throw invalid();
+    const routes = new Map();
+    for (const capability of capabilities) {
+      const authority = readOwnDeviceSyncAuthority(capability);
+      const context = capability?.context;
+      if (!authority || capability.role !== 'recipient' || capability.deviceId !== auth.writerDeviceId ||
+          context.profileId !== auth.profileId || context.rosterHead !== auth.rosterHead ||
+          context.recipientDeviceId !== auth.writerDeviceId || !eligible.has(context.senderDeviceId) ||
+          routes.has(context.senderDeviceId)) throw invalid();
+      routes.set(context.senderDeviceId, { capability, authority });
+    }
+
+    const record = await load(tx);
+    const confirmed = await policy.readContactPublicationFromTransaction(tx, { requireCurrent });
+    const checkedAt = policy.assertPublicationCurrent(requireCurrent);
+    if (!confirmed || confirmed.mode === 'invisible' || checkedAt < startedAt ||
+        record && checkedAt < record.observedAtMs || compare(record, confirmed.revision) < 0) return unavailable;
+    const currentRecord = compare(record, confirmed.revision) === 0;
+    const rows = new Map(currentRecord ? record.reports : []);
+    const candidates = [];
+    async function addCandidate(report, route) {
+      if (report.policyRevision !== confirmed.revision ||
+          report.expiresAtMs - report.observedAtMs > maxAgeMs ||
+          report.observedAtMs - checkedAt > maxFutureSkewMs ||
+          !await confirmedPolicy(tx, report, requireCurrent)) return;
+      candidates.push({ body: report, route,
+        deadline: Math.min(report.expiresAtMs, route?.capability.context.expiresAtMs ?? auth.validUntilMs,
+          auth.validUntilMs, device.expiresAtMs) });
+    }
+    for (const [deviceId, route] of routes) {
+      const row = rows.get(deviceId);
+      if (row && sameOwnDeviceSyncContext(row.context, route.capability.context) && route.authority.current() === true) {
+        assertTransportCurrent(route.capability, requireCurrent, route.capability.context.expiresAtMs);
+        await addCandidate(row.report, route);
+      }
+    }
+    if (localObservation != null) await addCandidate(readOwnPresenceActivity(localObservation), null);
+
+    // Reuse the durable clock boundary rule from the restored aggregation.
+    // Even an expiry crossed during an asynchronous state write must not be
+    // revived by a later wall-clock rollback.
+    let now = policy.assertPublicationCurrent(requireCurrent);
+    if (now < checkedAt) return unavailable;
+    let floor = record?.observedAtMs ?? 0;
+    const crossesBoundary = at => candidates.some(({ body, deadline }) => deadline <= at && deadline > floor ||
+      Object.hasOwn(body, 'lastActivityAtMs') && at - body.lastActivityAtMs > maxActivityAgeMs &&
+        floor - body.lastActivityAtMs <= maxActivityAgeMs);
+    let returnedAt;
+    let liveCandidates;
+    for (;;) {
+      if (crossesBoundary(now)) {
+        await save(tx, { version: 1, authorizationRevision: auth.authorizationRevision, authorizationDigest,
+          policyRevision: confirmed.revision, observedAtMs: now, reports: [...rows] });
+        floor = now;
+      }
+      liveCandidates = candidates.filter(({ route }) => !route || route.authority.current() === true);
+      // Route checks can also observe a later clock; sample the projection
+      // time after them, then retire any newly crossed boundaries.
+      returnedAt = policy.assertPublicationCurrent(requireCurrent);
+      if (!crossesBoundary(returnedAt)) break;
+      now = returnedAt;
+    }
+    const fresh = liveCandidates.filter(({ body, deadline }) => deadline > returnedAt &&
+      body.observedAtMs - returnedAt <= maxFutureSkewMs);
+    const aggregate = aggregateDMPresence(fresh.map(({ body }) => body), eligible.size, returnedAt, maxActivityAgeMs);
+    if (aggregate.status === 'unavailable') return unavailable;
+    const status = aggregate.status === 'offline' ? 'offline'
+      : confirmed.mode === 'dnd' ? 'dnd' : confirmed.mode === 'away' ? 'away' : aggregate.status;
+    const activity = confirmed.shareLastActivity ? aggregate.lastActivityAtMs : undefined;
+    const expiresAtMs = Math.min(...fresh.map(({ deadline }) => deadline),
+      activity === undefined ? Infinity : Math.min(Number.MAX_SAFE_INTEGER, activity + maxActivityAgeMs + 1));
+    return Object.freeze({ status, expiresAtMs, ...(activity !== undefined && { lastActivityAtMs: activity }) });
+  }
+
+  return Object.freeze({ assertTransportCurrent, stageReceivedFromTransaction, readReportFromTransaction, projectFromTransaction });
 }
 
 module.exports = { createFriendsOwnPresenceActivityState };
