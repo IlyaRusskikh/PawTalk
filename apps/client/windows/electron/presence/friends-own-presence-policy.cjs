@@ -374,7 +374,7 @@ function createFriendsOwnPresencePolicy({ storage, profileId, deviceId, authoriz
     }, () => expiresAtMs);
   }
 
-  async function readLocalActivityFromTransaction(tx, { requireCurrent }) {
+  async function readLocalActivityFromTransaction(tx, { requireCurrent, capActivityDeadline = false }) {
     const startedAt = assertCurrent(requireCurrent);
     const previous = await load(tx);
     const row = await loadRecord(tx, localActivity, key, readLocalActivityRecord);
@@ -397,9 +397,12 @@ function createFriendsOwnPresencePolicy({ storage, profileId, deviceId, authoriz
       now = returnedAt;
     }
     if (returnedAt >= row.expiresAtMs) return null;
+    const disclose = permission.policy.shareLastActivity && returnedAt < row.activityExpiresAtMs;
+    // A packet carrying last activity must not outlive the locally approved
+    // disclosure window, even if a transport uses a different age limit.
+    const expiresAtMs = capActivityDeadline && disclose ? row.activityExpiresAtMs : row.expiresAtMs;
     return Object.freeze({ policyRevision: row.policyRevision, sequence: row.sequence, observedAtMs: row.activityAtMs,
-      expiresAtMs: row.expiresAtMs, status: 'available',
-      ...(permission.policy.shareLastActivity && returnedAt < row.activityExpiresAtMs && { lastActivityAtMs: row.activityAtMs }) });
+      expiresAtMs, status: 'available', ...(disclose && { lastActivityAtMs: row.activityAtMs }) });
   }
 
   function assertPublicationCurrent(requireCurrent) {

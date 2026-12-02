@@ -8,7 +8,9 @@ const { readOwnDeviceSyncAuthority, readOwnDeviceSyncContext, sameOwnDeviceSyncC
 const { captureFriendsHistoryTransferTextFromTransaction, readFriendsHistoryTransferRows } = require('./friends-history-transfer.cjs');
 const { permitsEstablishedOwnDeviceSync } = require('./dm-own-device-bootstrap.cjs');
 const { createOwnSharedPinTransfer } = require('./dm-own-shared-pin.cjs');
-const { encodeOwnPresenceRequestEnvelope, encodeOwnPresenceConfirmation, ownPresenceAuthorizationDigest } = require('./presence/dm-own-presence-policy-envelope.cjs');
+const { encodeOwnPresenceRequestEnvelope, encodeOwnPresenceConfirmation, encodeOwnPresenceActivityEnvelope,
+  ownPresenceAuthorizationDigest } = require('./presence/dm-own-presence-policy-envelope.cjs');
+const { createFriendsOwnPresenceActivityState } = require('./presence/friends-own-presence-activity-state.cjs');
 const { isFriendsOwnPresencePolicy } = require('./presence/friends-own-presence-policy.cjs');
 const { createPresencePublisherHandoff } = require('./presence/friends-presence-publisher-handoff.cjs');
 const { captureArchivedFriendsAttachment, readArchivedFriendsAttachment, decodeArchiveChunk, chunkLength } =
@@ -147,13 +149,20 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
   const { profileId, senderDeviceId, recipientDeviceId } = context;
   const presence = presenceChange !== undefined;
   const presenceRequest = presenceChange?.kind === 'request';
+  const activity = presenceChange?.kind === 'activity';
   const publisher = presenceChange?.kind === 'publisher';
   const presencePolicy = presenceChange?.policy;
-  if (presence && (!exact(presenceChange, ['kind', 'requireCurrent', ...(publisher ? ['profileKey', 'roster'] : ['policy'])]) ||
-      typeof presenceChange.requireCurrent !== 'function' || (!publisher &&
-        (!['request', 'confirmation'].includes(presenceChange.kind) || !isFriendsOwnPresencePolicy(presencePolicy))))) throw invalid();
+  if (presence && (!exact(presenceChange, ['kind', 'requireCurrent', ...(publisher ? ['profileKey', 'roster'] : ['policy']),
+    ...(activity ? ['limits'] : [])]) || typeof presenceChange.requireCurrent !== 'function' || (!publisher &&
+        (!['request', 'confirmation', 'activity'].includes(presenceChange.kind) || !isFriendsOwnPresencePolicy(presencePolicy))))) throw invalid();
+  const activityLimits = activity ? presenceChange.limits : null;
+  if (activity && (!exact(activityLimits, ['maxAgeMs', 'maxActivityAgeMs', 'maxFutureSkewMs']) ||
+      !positive(activityLimits.maxAgeMs) || !positive(activityLimits.maxActivityAgeMs) ||
+      !Number.isSafeInteger(activityLimits.maxFutureSkewMs) || activityLimits.maxFutureSkewMs < 0)) throw invalid();
+  const limits = activity && Object.freeze({ ...activityLimits });
+  const activityState = activity && role === 'recipient' && createFriendsOwnPresenceActivityState({ policy: presencePolicy, ...limits });
   const handoff = publisher && createPresencePublisherHandoff({ context, profileKey: presenceChange.profileKey, roster: presenceChange.roster, clock });
-  const presenceGuard = presenceRequest ? presencePolicy?.assertRequestTransportCurrent : presencePolicy?.assertTransportCurrent;
+  const presenceGuard = presenceRequest || activity ? presencePolicy?.assertRequestTransportCurrent : presencePolicy?.assertTransportCurrent;
   const pin = sharedPin !== undefined && createOwnSharedPinTransfer({ storage, context, role, deviceId, options: sharedPin });
   if (history !== undefined && (!exact(history, ['peerId', 'transferId', 'requireCurrent', ...(history?.attachment ? ['attachment'] : [])]) ||
       !isId(history.peerId) || history.peerId === profileId || !isOperation(history.transferId) ||
@@ -381,6 +390,8 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
         const envelopeId = randomBytes(32).toString('hex');
         const revision = revisionFloor + 1;
         const plaintext = publisher ? Buffer.from(JSON.stringify(handoff.body(binding, envelopeId, expiresAtMs, snap)))
+          : activity ? encodeOwnPresenceActivityEnvelope(context, presencePolicy.authorization,
+            referenceFor({ envelopeId, expiresAtMs }), { ...snap, sequence: revision })
           : presence ? (presenceRequest ? encodeOwnPresenceRequestEnvelope : encodeOwnPresenceConfirmation)(
           context, presencePolicy.authorization, referenceFor({ envelopeId, expiresAtMs }), snap)
           : Buffer.from(JSON.stringify(pin ? pin.body(binding, envelopeId, expiresAtMs, snap)
@@ -421,9 +432,50 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
     return stage(operationId, 0, expiresAtMs, tx => pin.capture(tx));
   }
 
-  function readPresenceForSend(tx, operationId, expiresAtMs) {
+  async function activityPlan(tx) {
+    const observation = await presencePolicy.readLocalActivityFromTransaction(tx,
+      { requireCurrent: presenceChange.requireCurrent, capActivityDeadline: true });
+    if (!observation) return null;
+    const now = current();
+    const boundAfter = (at, span) => at + Math.min(span, Number.MAX_SAFE_INTEGER - at);
+    const { lastActivityAtMs, ...body } = observation;
+    const disclose = positive(lastActivityAtMs) && lastActivityAtMs <= now &&
+      now < boundAfter(lastActivityAtMs, limits.maxActivityAgeMs);
+    const expiresAtMs = Math.min(observation.expiresAtMs, context.expiresAtMs, presencePolicy.authorization.validUntilMs,
+      boundAfter(observation.observedAtMs, limits.maxAgeMs),
+      disclose ? boundAfter(lastActivityAtMs, limits.maxActivityAgeMs) : Infinity);
+    if (observation.observedAtMs > now || expiresAtMs <= now) return null;
+    const report = { ...body, expiresAtMs, ...(disclose && { lastActivityAtMs }) };
+    // The local action sequence identifies the exact captured observation.
+    // The wire sequence is allocated by the existing durable outbox revision,
+    // including across route changes; the same operation never re-encrypts.
+    const operationId = digest(signatureFrame('pawtalk-friends-own-activity-send-v1', binding, JSON.stringify(report))).slice(0, 32);
+    return { operationId, expiresAtMs, report };
+  }
+
+  async function readPresenceForSend(tx, operationId, expiresAtMs) {
+    if (activity) {
+      const plan = await activityPlan(tx);
+      return plan?.operationId === operationId && plan.expiresAtMs === expiresAtMs ? plan.report : null;
+    }
     const read = presenceRequest ? presencePolicy.readRequestForSend : presencePolicy.readConfirmationForSend;
     return read(tx, { capability, operationId, expiresAtMs, requireCurrent: presenceChange.requireCurrent });
+  }
+
+  async function planPresenceActivity() {
+    if (!activity || role !== 'sender') return null;
+    try {
+      return await writer(storage, context.expiresAtMs, async tx => {
+        const plan = await activityPlan(tx);
+        if (!plan) return null;
+        const previous = await readState(tx, outbox, key, sentRow);
+        if (previous?.binding === binding && previous.operationId === plan.operationId && previous.accepted) return null;
+        return { operationId: plan.operationId, expiresAtMs: plan.expiresAtMs };
+      }) ?? null;
+    } catch (error) {
+      if (error instanceof ScopeLost || error?.code === 'DM_OWN_PRESENCE_POLICY_SCOPE_LOST') return null;
+      throw error;
+    }
   }
 
   async function stagePresenceChange({ operationId, expiresAtMs } = {}) {
@@ -559,6 +611,8 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
           try {
             if (presence) {
               const status = publisher ? await handoff.apply(tx, plaintext, binding, envelopeId, expiresAtMs)
+                : activity ? (await activityState.stageReceivedFromTransaction(tx,
+                    { capability, reference, plaintext, requireCurrent: presenceChange.requireCurrent })).status
                 : (await (presenceRequest ? presencePolicy.stageReceivedRequest : presencePolicy.stageReceivedConfirmation)(
                     tx, { capability, reference, plaintext, requireCurrent: presenceChange.requireCurrent })).status;
               if (!['pending', 'confirmed', 'stale', 'duplicate', 'quarantined', 'staged', 'applied'].includes(status)) throw invalid();
@@ -653,7 +707,7 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
   }
 
   if (publisher) return Object.freeze({ stagePublisherHandoff, planPublisherHandoff, sendPending, receive });
-  if (presence) return Object.freeze({ stagePresenceChange, sendPending, receive });
+  if (presence) return Object.freeze({ stagePresenceChange, sendPending, receive, ...(activity && { planPresenceActivity }) });
   if (pin) return Object.freeze({ stageSharedPin, sendPending, receive, checkSharedPin, readSharedPinSubmission });
   return historyScope ? Object.freeze({ [attachmentScope ? 'stageHistoryAttachment' : 'stageHistoryText']: stageHistory,
     sendPending, receive, readHistoryProgress })

@@ -5,6 +5,7 @@ import { decodeOwnPresencePolicyEnvelope, encodeOwnPresencePolicyEnvelope, encod
   encodeOwnPresenceActivityEnvelope, decodeOwnPresenceActivityEnvelope } from '../electron/presence/dm-own-presence-policy-envelope.cjs';
 import { createFriendsOwnPresencePolicy } from '../electron/presence/friends-own-presence-policy.cjs';
 import { createFriendsOwnPresenceActivityState } from '../electron/presence/friends-own-presence-activity-state.cjs';
+import { createDMOwnDeviceSync } from '../electron/dm-own-device-sync.cjs';
 import { encodePresencePublisherPredecessors, observePresencePublisher, presencePublisherFrame, readSignedPresencePublisher,
   verifyPresencePublisher, verifyPresencePublisherChain } from '../electron/presence/friends-presence-publisher.cjs';
 import { createFriendsOwnDeviceSyncAuthority, readOwnDeviceSyncAuthority } from '../electron/friends-own-device-sync-authority.cjs';
@@ -567,6 +568,149 @@ test('pending, invisible and unshared activity never leak cached local observati
   f.setNow(start + 25);
   assert.deepEqual(await capture(start + 25), unavailable);
   assert.equal(await read(), null);
+});
+
+// Synthetic delivery adapter: exercises the production queue and commit fences
+// without claiming libsignal or native encrypted storage verification.
+function syntheticActivityDelivery(storage) {
+  return { ...storage, delivery() {
+    return { transaction(work, guard) {
+      return storage.transaction(tx => work({ ...tx,
+        encryptMessage(_address, plaintext) { return Buffer.concat([Buffer.of(2), plaintext]); },
+        decryptMessage(_address, ciphertext) { return Buffer.from(ciphertext.subarray(1)); },
+      }), guard);
+    } };
+  } };
+}
+
+function syntheticActivityMailbox(context) {
+  let packet;
+  let submits = [];
+  let fetches = 0;
+  let acks = 0;
+  let loseSubmit = true;
+  let loseAck = true;
+  return {
+    sender: { context, role: 'sender', deviceId: context.senderDeviceId, requireCurrent: active,
+      async submit(input, { withSend }) {
+        await withSend(() => {
+          packet = { ...input, ciphertext: Buffer.from(input.ciphertext) };
+          submits.push(packet);
+        });
+        if (loseSubmit) { loseSubmit = false; return { status: 'retry' }; }
+        return { status: 'accepted' };
+      } },
+    recipient: { context, role: 'recipient', deviceId: context.recipientDeviceId, requireCurrent: active,
+      async fetch(reference, { withSend }) {
+        await withSend(() => { fetches++; });
+        assert.deepEqual(reference.address, packet.address);
+        return { expiresAtMs: packet.expiresAtMs, ciphertext: Buffer.from(packet.ciphertext) };
+      },
+      async acknowledge(reference, { withSend }) {
+        await withSend(() => { acks++; });
+        assert.deepEqual(reference.address, packet.address);
+        assert.equal(reference.digest, createHash('sha256').update(packet.ciphertext).digest('hex'));
+        if (loseAck) { loseAck = false; return { status: 'retry' }; }
+        return { status: 'acknowledged' };
+      } },
+    get submits() { return submits; },
+    get counts() { return [fetches, acks]; },
+    reference() { return { address: packet.address, expiresAtMs: packet.expiresAtMs, routeRevision: packet.routeRevision }; },
+  };
+}
+
+test('private activity lane preserves exact retry, sequence and receipt guards across route change and privacy retirement (synthetic delivery)', async () => {
+  const f = await fixture();
+  const writer = f.open('sender');
+  const replica = f.open('recipient');
+  const confirmed = { revision: 1, mode: 'available', shareLastActivity: true };
+  const requireCurrent = active;
+  // A larger transport activity age must not extend the captured disclosure deadline.
+  const limits = { maxAgeMs: 100, maxActivityAgeMs: 50, maxFutureSkewMs: 5 };
+  assert.equal((await writer.confirm({ expectedRevision: 0, mode: confirmed.mode, shareLastActivity: true,
+    requireCurrent })).status, 'confirmed');
+  assert.deepEqual(await f.receive(replica, confirmed), { status: 'applied' });
+  const reverse = { ...f.context, senderDeviceId: f.reader.deviceId, recipientDeviceId: f.writer.deviceId, routeRevision: 2 };
+  const api = { CiphertextMessageType: { Whisper: 2 } };
+  const engine = async (context, role, kind = 'activity') => {
+    const policy = role === 'sender' ? f.open('recipient') : f.open('sender');
+    const storage = syntheticActivityDelivery(role === 'sender' ? f.readerStorage : f.writerStorage);
+    return createDMOwnDeviceSync({ api, storage, clock: f.clock, capability: await f.acquire(role, context),
+      presenceChange: { kind, policy, requireCurrent, ...(kind === 'activity' && { limits }) } });
+  };
+  const projection = async context => {
+    const cap = await f.acquire('recipient', context);
+    const policy = f.open('sender');
+    const state = createFriendsOwnPresenceActivityState({ policy, ...limits });
+    return readOwnDeviceSyncAuthority(cap).withCurrent(() => f.writerStorage.transaction(tx =>
+      state.readReportFromTransaction(tx, { capability: cap, requireCurrent }), () =>
+      state.assertTransportCurrent(cap, requireCurrent, context.expiresAtMs)));
+  };
+  let sender = await engine(reverse, 'sender');
+  let recipient = await engine(reverse, 'recipient');
+  assert.equal(await sender.planPresenceActivity(), null);
+  f.setNow(start + 10);
+  assert.deepEqual(await replica.recordLocalActivity({ activityAtMs: start + 10, maxAgeMs: 100,
+    maxActivityAgeMs: 20, requireCurrent }), { status: 'recorded', sequence: 1 });
+  const plan = await sender.planPresenceActivity();
+  assert.equal(plan.expiresAtMs, start + 30);
+  assert.deepEqual(await sender.stagePresenceChange(plan), { status: 'staged', revision: 1 });
+  const mailbox = syntheticActivityMailbox(reverse);
+  assert.deepEqual(await sender.sendPending({ transport: mailbox.sender }), { status: 'retry' });
+  sender = await engine(reverse, 'sender');
+  assert.deepEqual(await sender.planPresenceActivity(), plan);
+  assert.deepEqual(await sender.stagePresenceChange(plan), { status: 'already-staged', revision: 1 });
+  assert.deepEqual(await sender.sendPending({ transport: mailbox.sender }), { status: 'relay-accepted', revision: 1 });
+  assert.deepEqual(mailbox.submits[0], mailbox.submits[1], 'retry reuses the same reference and bytes');
+  assert.equal(await sender.planPresenceActivity(), null);
+  const wrong = await engine(reverse, 'recipient', 'request');
+  assert.deepEqual(await wrong.receive({ reference: mailbox.reference(), transport: mailbox.recipient }), { status: 'retry' });
+  assert.deepEqual(mailbox.counts, [1, 0], 'another lane cannot acknowledge an activity packet');
+  assert.deepEqual(await recipient.receive({ reference: mailbox.reference(), transport: mailbox.recipient }), { status: 'retry' });
+  assert.deepEqual(await projection(reverse), { status: 'available', observedAtMs: start + 10,
+    expiresAtMs: start + 30, lastActivityAtMs: start + 10 });
+  recipient = await engine(reverse, 'recipient');
+  assert.deepEqual(await recipient.receive({ reference: mailbox.reference(), transport: mailbox.recipient }),
+    { status: 'duplicate', acknowledged: true });
+  assert.deepEqual(mailbox.counts, [2, 2], 'lost acknowledgement retries without a new fetch');
+
+  const alternate = { ...reverse, routeRevision: 3 };
+  sender = await engine(alternate, 'sender');
+  recipient = await engine(alternate, 'recipient');
+  const nextPlan = await sender.planPresenceActivity();
+  assert.notEqual(nextPlan.operationId, plan.operationId);
+  assert.deepEqual(await sender.stagePresenceChange(nextPlan), { status: 'staged', revision: 2 });
+  const nextMailbox = syntheticActivityMailbox(alternate);
+  assert.deepEqual(await sender.sendPending({ transport: nextMailbox.sender }), { status: 'retry' });
+  assert.deepEqual(await sender.sendPending({ transport: nextMailbox.sender }), { status: 'relay-accepted', revision: 2 });
+  assert.deepEqual(await recipient.receive({ reference: nextMailbox.reference(), transport: nextMailbox.recipient }), { status: 'retry' });
+  assert.deepEqual(await recipient.receive({ reference: nextMailbox.reference(), transport: nextMailbox.recipient }),
+    { status: 'duplicate', acknowledged: true });
+  assert.equal(JSON.parse(nextMailbox.submits[0].ciphertext.subarray(1)).sequence, 2);
+  assert.equal(await projection(reverse), null, 'old route is not the current report');
+
+  f.setNow(start + 31);
+  assert.equal(await projection(alternate), null);
+  const withoutActivity = await sender.planPresenceActivity();
+  assert.equal(withoutActivity.expiresAtMs, start + 110);
+  assert.deepEqual(await sender.stagePresenceChange(withoutActivity), { status: 'staged', revision: 3 });
+  assert.deepEqual(await sender.sendPending({ transport: nextMailbox.sender }), { status: 'relay-accepted', revision: 3 });
+  assert.equal(Object.hasOwn(JSON.parse(nextMailbox.submits.at(-1).ciphertext.subarray(1)), 'lastActivityAtMs'), false);
+  assert.deepEqual(await recipient.receive({ reference: nextMailbox.reference(), transport: nextMailbox.recipient }),
+    { status: 'applied', acknowledged: true });
+  assert.deepEqual(await projection(alternate), { status: 'available', observedAtMs: start + 10, expiresAtMs: start + 110 });
+
+  f.setNow(start + 32);
+  assert.equal((await replica.recordLocalActivity({ activityAtMs: start + 32, maxAgeMs: 100,
+    maxActivityAgeMs: 20, requireCurrent })).status, 'recorded');
+  const retired = await sender.planPresenceActivity();
+  assert.deepEqual(await sender.stagePresenceChange(retired), { status: 'staged', revision: 4 });
+  const before = nextMailbox.submits.length;
+  assert.deepEqual(await replica.queueRequest({ input: { requestId: '4'.repeat(32), expectedRevision: 1,
+    mode: 'invisible', shareLastActivity: false }, expiresAtMs: start + 90, requireCurrent }), { status: 'pending' });
+  assert.equal(await sender.planPresenceActivity(), null);
+  assert.deepEqual(await sender.sendPending({ transport: nextMailbox.sender }), unavailable);
+  assert.equal(nextMailbox.submits.length, before, 'a retired observation cannot start a send');
 });
 
 test('only the assigned author explicitly confirms locally and its policy is durable before Relay', async () => {
