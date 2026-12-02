@@ -82,14 +82,17 @@ function createContactPresenceState({ verifyPublisher, clock = Date.now }) {
     const scope = address(input);
     const presence = readContactPresence(payload);
     const key = keyFor(scope);
-    const now = clock();
-    if (!positive(now) || now < presence.observedAtMs || scope.requireCurrent() !== true) throw invalid();
+    const startedAt = clock();
+    if (!positive(startedAt) || startedAt < presence.observedAtMs || scope.requireCurrent() !== true) throw invalid();
     const previous = await load(tx, key);
-    if (previous && (now < previous.observedLocallyAtMs || scope.friendshipEpoch < previous.friendshipEpoch)) throw invalid();
-    const publisherCurrent = await checkPublisher(tx, scope, presence, now, true);
-    if (publisherCurrent === null) throw invalid();
+    if (previous && (startedAt < previous.observedLocallyAtMs || scope.friendshipEpoch < previous.friendshipEpoch)) throw invalid();
+    const publisherCurrent = await checkPublisher(tx, scope, presence, startedAt, true);
+    // The verified pulse can expire while its authority is being checked.
+    // Use the later observation for retention and reject a clock rollback
+    // inside this transaction, including any publisher checkpoint changes.
+    const now = clock();
+    if (!positive(now) || now < startedAt || scope.requireCurrent() !== true || publisherCurrent === null) throw invalid();
     if (!publisherCurrent) return 'suppressed';
-    if (scope.requireCurrent() !== true) throw invalid();
     const head = previous?.friendshipEpoch === scope.friendshipEpoch ? previous : null;
     const last = head?.presence;
     if (last && last.policyRevision > presence.policyRevision) return 'stale';
@@ -121,13 +124,21 @@ function createContactPresenceState({ verifyPublisher, clock = Date.now }) {
     if (!saved || saved.quarantined || !positive(now) || now < saved.observedLocallyAtMs || !sameBinding(saved, scope) ||
         scope.requireCurrent() !== true) return null;
     const { presence } = saved;
-    if (now >= presence.expiresAtMs) {
+    async function retireExpired(at) {
       if (saved.observedLocallyAtMs < presence.expiresAtMs) {
-        await write(tx, key, { ...saved, observedLocallyAtMs: now, presence: { ...presence, lastActivityAtMs: null } });
+        await write(tx, key, { ...saved, observedLocallyAtMs: at, presence: { ...presence, lastActivityAtMs: null } });
       }
       return null;
     }
-    if (!await checkPublisher(tx, scope, presence, now, false) || scope.requireCurrent() !== true) return null;
+    if (now >= presence.expiresAtMs) return retireExpired(now);
+    const publisherCurrent = await checkPublisher(tx, scope, presence, now, false);
+    // Verification and protected storage reads can cross the signed expiry.
+    // Persist the observed expiration before returning, even if the publisher
+    // check failed, so a later clock rollback cannot revive the old pulse.
+    const returnedAt = clock();
+    if (!positive(returnedAt) || returnedAt < now || scope.requireCurrent() !== true) return null;
+    if (returnedAt >= presence.expiresAtMs) return retireExpired(returnedAt);
+    if (!publisherCurrent) return null;
     return Object.freeze({ mode: presence.mode, lastActivityAtMs: presence.shareLastActivity ? presence.lastActivityAtMs : null,
       expiresAtMs: presence.expiresAtMs });
   }

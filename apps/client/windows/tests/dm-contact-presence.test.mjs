@@ -69,12 +69,17 @@ function memory() {
 async function proveContactPresence(open) {
   const publisher = source();
   let at = start;
+  let afterVerify;
   let live = true;
   let storage = new DMTransactionalState(open('initialize'), id(3));
   const scope = { profileId: id(3), deviceId: id(4), peerId: publisher.profileId, peerDeviceId: publisher.writer.deviceId };
   const contactPresence = createContactPresenceState({ clock: () => at, verifyPublisher({ publisherProofs, peerId, peerDeviceId, nowMs }) {
     if (peerId !== publisher.profileId || peerDeviceId !== publisher.writer.deviceId) return null;
-    return verifyPresencePublisherChain({ proofs: publisherProofs, profileKey: publisher.profileKey, roster: publisher.roster, nowMs });
+    const verified = verifyPresencePublisherChain({ proofs: publisherProofs, profileKey: publisher.profileKey, roster: publisher.roster, nowMs });
+    const advance = afterVerify;
+    afterVerify = undefined;
+    advance?.();
+    return verified;
   } });
   const receiver = () => createDMProfileReceiver({ profileId: scope.profileId, deviceId: scope.deviceId, storage, contactPresence,
     requireCurrent: () => live, authorizePeer: ({ scope: asked }) =>
@@ -128,8 +133,12 @@ async function proveContactPresence(open) {
       assert.deepEqual(await storage.transaction(tx => receiver().retry(tx, address(12), marker, id(12))),
         { kind: 'friends-profile', status: 'duplicate', duplicate: true });
     } finally { marker.fill(0); }
-    at = fresh.expiresAtMs;
-    assert.equal(await read(), null);
+    at = fresh.expiresAtMs - 1;
+    afterVerify = () => { at = fresh.expiresAtMs - 2; };
+    assert.equal(await read(), null, 'clock rollback during publisher verification cannot reveal presence');
+    at = fresh.expiresAtMs - 1;
+    afterVerify = () => { at = fresh.expiresAtMs; };
+    assert.equal(await read(), null, 'expiry during publisher verification cannot reveal presence');
     await storage.close();
     storage = new DMTransactionalState(open('open'), id(3));
     at--;
@@ -150,6 +159,21 @@ async function proveContactPresence(open) {
     assert.equal(await read(), null);
     assert.equal((await send(14, { ...renewed, policyRevision: 3 })).contactPresenceChanged, true);
     assert.deepEqual(await read(), { mode: 'away', lastActivityAtMs: null, expiresAtMs: at + 1000 });
+
+    at += 100;
+    const received = { ...renewed, policyRevision: 4, mode: 'available', shareLastActivity: true,
+      lastActivityAtMs: at, observedAtMs: at, expiresAtMs: at + 100 };
+    afterVerify = () => { at--; };
+    await assert.rejects(send(15, received), { code: 'DM_CONTACT_PRESENCE_INVALID' });
+    assert.equal(await storage.transaction(tx => readDMProfileEnvelopeRecord(tx, address(15))), null);
+    assert.deepEqual(await read(), { mode: 'away', lastActivityAtMs: null, expiresAtMs: renewed.expiresAtMs });
+    at = received.expiresAtMs - 1;
+    afterVerify = () => { at = received.expiresAtMs; };
+    assert.equal((await send(16, received)).contactPresenceChanged, true);
+    await storage.close();
+    storage = new DMTransactionalState(open('open'), id(3));
+    at--;
+    assert.equal(await read(), null, 'expiry observed during receive remains closed after reopen and rollback');
     live = false;
     await assert.rejects(read(), { code: 'DM_PROFILE_RECEIVE_INVALID' });
   } finally { await storage.close(); }
