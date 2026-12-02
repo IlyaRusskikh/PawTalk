@@ -496,6 +496,79 @@ test('aggregate records every expiry crossed during a protected clock update', a
     'expiry observed during the first clock write cannot revive after restart');
 });
 
+test('secondary Paw activity uses confirmed policy, exact action time and a durable sequence across restart', async () => {
+  const f = await fixture();
+  let replica = f.open('recipient');
+  const capture = activityAtMs => replica.recordLocalActivity({ activityAtMs, maxAgeMs: 100, maxActivityAgeMs: 20,
+    requireCurrent: active });
+  const read = () => f.readerStorage.transaction(tx => replica.readLocalActivityFromTransaction(tx, { requireCurrent: active }));
+  assert.deepEqual(await capture(start), unavailable);
+  assert.equal(await read(), null);
+  f.setNow(start + 5);
+  assert.deepEqual(await f.receive(replica, { revision: 1, mode: 'available', shareLastActivity: true }), { status: 'applied' });
+  assert.deepEqual(await capture(start + 5), unavailable, 'an action must follow the actual policy confirmation');
+  f.setNow(start + 6);
+  assert.deepEqual(await capture(start + 7), unavailable, 'a future action is not activity');
+  assert.deepEqual(await capture(start + 6), { status: 'recorded', sequence: 1 });
+  assert.deepEqual(await capture(start + 6), { status: 'duplicate', sequence: 1 });
+  assert.deepEqual(await read(), { policyRevision: 1, sequence: 1, observedAtMs: start + 6,
+    expiresAtMs: start + 106, status: 'available', lastActivityAtMs: start + 6 });
+  f.setNow(start + 7);
+  f.readerStorage.beforeNextCommit(() => f.setAuthorization(false));
+  assert.deepEqual(await capture(start + 7), unavailable);
+  f.setAuthorization(true);
+  assert.equal((await read()).sequence, 1, 'a retired authority cannot commit a newer action');
+  f.setNow(start + 26);
+  assert.deepEqual(await read(), { policyRevision: 1, sequence: 1, observedAtMs: start + 6,
+    expiresAtMs: start + 106, status: 'available' });
+  replica = f.open('recipient');
+  f.setNow(start + 25);
+  assert.equal(await read(), null, 'observed activity expiry survives a restart and clock rollback');
+  f.setNow(start + 106);
+  assert.equal(await read(), null);
+  replica = f.open('recipient');
+  f.setNow(start + 105);
+  assert.equal(await read(), null, 'expired availability cannot revive');
+  f.setNow(start + 107);
+  assert.deepEqual(await capture(start + 107), { status: 'recorded', sequence: 2 });
+  assert.equal((await read()).observedAtMs, start + 107);
+});
+
+test('pending, invisible and unshared activity never leak cached local observations', async () => {
+  const f = await fixture();
+  const replica = f.open('recipient');
+  const capture = activityAtMs => replica.recordLocalActivity({ activityAtMs, maxAgeMs: 100, maxActivityAgeMs: 30,
+    requireCurrent: active });
+  const read = () => f.readerStorage.transaction(tx => replica.readLocalActivityFromTransaction(tx, { requireCurrent: active }));
+  assert.deepEqual(await f.receive(replica, { revision: 1, mode: 'available', shareLastActivity: true }), { status: 'applied' });
+  f.setNow(start + 10);
+  assert.deepEqual(await capture(start + 10), { status: 'recorded', sequence: 1 });
+  assert.equal((await read()).lastActivityAtMs, start + 10);
+  f.setNow(start + 11);
+  const request = { requestId: '4'.repeat(32), expectedRevision: 1, mode: 'invisible', shareLastActivity: false };
+  assert.deepEqual(await replica.queueRequest({ input: request, expiresAtMs: start + 20, requireCurrent: active }), { status: 'pending' });
+  assert.equal(await read(), null);
+  f.setNow(start + 12);
+  assert.deepEqual(await capture(start + 12), unavailable);
+  f.setNow(start + 21);
+  assert.equal(await read(), null, 'expiry of an unconfirmed request does not revive the old observation');
+  assert.deepEqual(await capture(start + 12), unavailable, 'delayed action from the pending period is not reportable');
+  assert.deepEqual(await capture(start + 21), { status: 'recorded', sequence: 2 });
+  f.setNow(start + 22);
+  assert.deepEqual(await f.receive(replica, { revision: 2, mode: 'available', shareLastActivity: false }), { status: 'applied' });
+  assert.equal(await read(), null);
+  f.setNow(start + 23);
+  assert.deepEqual(await capture(start + 23), { status: 'recorded', sequence: 3 });
+  assert.deepEqual(await read(), { policyRevision: 2, sequence: 3, observedAtMs: start + 23,
+    expiresAtMs: start + 123, status: 'available' });
+  f.setNow(start + 24);
+  assert.deepEqual(await f.receive(replica, { revision: 3, mode: 'invisible', shareLastActivity: false }), { status: 'applied' });
+  assert.equal(await read(), null);
+  f.setNow(start + 25);
+  assert.deepEqual(await capture(start + 25), unavailable);
+  assert.equal(await read(), null);
+});
+
 test('only the assigned author explicitly confirms locally and its policy is durable before Relay', async () => {
   const environment = await fixture();
   const writer = environment.open('sender');

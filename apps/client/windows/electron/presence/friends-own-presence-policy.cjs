@@ -7,6 +7,7 @@ const { readOwnPresenceAuthorization, ownPresenceAuthorizationDigest, readOwnPre
 
 const namespace = 'own-presence-policy';
 const requests = 'own-presence-requests';
+const localActivity = 'own-presence-local-activity';
 const maxRecordBytes = 1024;
 const maxRequesters = 9; // Signed roster permits ten devices, including the author.
 const policyServices = new WeakSet();
@@ -50,6 +51,19 @@ function readRequestRows(value) {
     last = entry[0];
     return [last, readRequestRecord(entry[1])];
   });
+}
+
+function readLocalActivityRecord(row) {
+  const fields = ['version', 'authorizationRevision', 'authorizationDigest', 'policyRevision', 'sequence',
+    'activityAtMs', 'checkedAtMs', 'expiresAtMs', 'activityExpiresAtMs', 'retired'];
+  if (!row || typeof row !== 'object' || Array.isArray(row) || Reflect.ownKeys(row).length !== fields.length ||
+      !fields.every(field => Object.hasOwn(row, field)) || row.version !== 1 ||
+      !isId(row.authorizationDigest) || ![row.authorizationRevision, row.policyRevision, row.sequence, row.activityAtMs,
+        row.checkedAtMs, row.expiresAtMs, row.activityExpiresAtMs].every(positive) ||
+      row.activityAtMs > row.checkedAtMs || row.activityAtMs >= row.expiresAtMs ||
+      row.activityAtMs >= row.activityExpiresAtMs || row.activityExpiresAtMs > row.expiresAtMs ||
+      typeof row.retired !== 'boolean') throw invalid();
+  return Object.fromEntries(fields.map(field => [field, row[field]]));
 }
 
 // The owner supplies a specific independently verified private assignment and
@@ -196,9 +210,18 @@ function createFriendsOwnPresencePolicy({ storage, profileId, deviceId, authoriz
         typeof requireCurrent !== 'function') return Promise.resolve(unavailable);
     const request = readOwnPresenceRequest(input);
     const selected = Object.freeze({ profileId, deviceId, request, expiresAtMs });
-    return transaction(() => requireCurrent(selected), (tx, previous, now) => now < expiresAtMs &&
-      request.expectedRevision === revisionFloor(previous)
-      ? savePending(tx, deviceId, request, expiresAtMs, now) : unavailable, () => expiresAtMs);
+    return transaction(() => requireCurrent(selected), async (tx, previous, now) => {
+      if (now >= expiresAtMs || request.expectedRevision !== revisionFloor(previous)) return unavailable;
+      const result = await savePending(tx, deviceId, request, expiresAtMs, now);
+      // A pending local policy change must not leave an earlier Paw action
+      // eligible for reporting if the request later expires without confirmation.
+      if (result.status === 'pending') {
+        const activity = await loadRecord(tx, localActivity, key, readLocalActivityRecord);
+        if (activity && !activity.retired) await storeRecord(tx, localActivity, key,
+          { ...activity, retired: true, checkedAtMs: Math.max(now, activity.checkedAtMs) });
+      }
+      return result;
+    }, () => expiresAtMs);
   }
 
   function readPending({ requesterId = deviceId, requireCurrent }) {
@@ -312,6 +335,73 @@ function createFriendsOwnPresencePolicy({ storage, profileId, deviceId, authoriz
       previous.policy.revision >= authorization.minimumRevision ? previous.policy : null;
   }
 
+  // Trusted Main Paw actions only, never transport/focus/system-idle events.
+  // Local storage does not create an observation from a policy or route read.
+  async function activityPermission(tx, previous, requireCurrent) {
+    const pending = deviceId === authorization.writerDeviceId ? null : (await loadRequests(tx)).get(deviceId);
+    const now = assertCurrent(requireCurrent);
+    return previous && !previous.quarantined && compareAuthority(previous) === 0 &&
+      previous.policy.revision >= authorization.minimumRevision && previous.policy.mode !== 'invisible' &&
+      now >= previous.observedAtMs && !(liveRequest(pending, now) && !pending.confirmed)
+      ? { policy: previous.policy, confirmedAtMs: Math.max(previous.observedAtMs,
+        pending && pending.authorizationDigest === authorizationDigest && !pending.confirmed ? pending.expiresAtMs - 1 : 0), now } : null;
+  }
+
+  function recordLocalActivity({ activityAtMs, maxAgeMs, maxActivityAgeMs, requireCurrent }) {
+    if (![activityAtMs, maxAgeMs, maxActivityAgeMs].every(positive) ||
+        typeof requireCurrent !== 'function') return Promise.resolve(unavailable);
+    const expiresAtMs = Math.min(authorization.validUntilMs, activityAtMs + Math.min(maxAgeMs, Number.MAX_SAFE_INTEGER - activityAtMs));
+    if (expiresAtMs <= activityAtMs) return Promise.resolve(unavailable);
+    return transaction(requireCurrent, async (tx, previous) => {
+      const row = await loadRecord(tx, localActivity, key, readLocalActivityRecord);
+      const permission = await activityPermission(tx, previous, requireCurrent);
+      if (!permission || activityAtMs <= permission.confirmedAtMs || activityAtMs > permission.now ||
+          permission.now >= expiresAtMs || row && (permission.now < row.checkedAtMs ||
+            row.authorizationRevision > authorization.authorizationRevision ||
+            row.authorizationRevision === authorization.authorizationRevision && row.authorizationDigest !== authorizationDigest ||
+            row.policyRevision > permission.policy.revision || activityAtMs < row.activityAtMs)) return unavailable;
+      if (row?.activityAtMs === activityAtMs) {
+        return !row.retired && row.authorizationDigest === authorizationDigest && row.policyRevision === permission.policy.revision &&
+          permission.now < row.expiresAtMs ? { status: 'duplicate', sequence: row.sequence } : unavailable;
+      }
+      const sequence = (row?.sequence ?? 0) + 1;
+      if (!positive(sequence)) throw invalid();
+      const activityExpiresAtMs = Math.min(expiresAtMs, activityAtMs + Math.min(maxActivityAgeMs, Number.MAX_SAFE_INTEGER - activityAtMs));
+      await storeRecord(tx, localActivity, key, { version: 1, authorizationRevision: authorization.authorizationRevision,
+        authorizationDigest, policyRevision: permission.policy.revision, sequence, activityAtMs,
+        checkedAtMs: permission.now, expiresAtMs, activityExpiresAtMs, retired: false });
+      return { status: 'recorded', sequence };
+    }, () => expiresAtMs);
+  }
+
+  async function readLocalActivityFromTransaction(tx, { requireCurrent }) {
+    const startedAt = assertCurrent(requireCurrent);
+    const previous = await load(tx);
+    const row = await loadRecord(tx, localActivity, key, readLocalActivityRecord);
+    const permission = await activityPermission(tx, previous, requireCurrent);
+    if (!permission || !row || row.retired || row.authorizationDigest !== authorizationDigest ||
+        row.policyRevision !== permission.policy.revision || row.activityAtMs <= permission.confirmedAtMs ||
+        permission.now < startedAt || permission.now < row.checkedAtMs || permission.now < row.activityAtMs) return null;
+    let now = permission.now;
+    let floor = row.checkedAtMs;
+    const crosses = at => row.expiresAtMs <= at && row.expiresAtMs > floor ||
+      row.activityExpiresAtMs <= at && row.activityExpiresAtMs > floor;
+    let returnedAt;
+    for (;;) {
+      if (crosses(now)) {
+        await storeRecord(tx, localActivity, key, { ...row, checkedAtMs: now });
+        floor = now;
+      }
+      returnedAt = assertCurrent(requireCurrent);
+      if (!crosses(returnedAt)) break;
+      now = returnedAt;
+    }
+    if (returnedAt >= row.expiresAtMs) return null;
+    return Object.freeze({ policyRevision: row.policyRevision, sequence: row.sequence, observedAtMs: row.activityAtMs,
+      expiresAtMs: row.expiresAtMs, status: 'available',
+      ...(permission.policy.shareLastActivity && returnedAt < row.activityExpiresAtMs && { lastActivityAtMs: row.activityAtMs }) });
+  }
+
   function assertPublicationCurrent(requireCurrent) {
     if (deviceId !== authorization.writerDeviceId) throw new ScopeLost();
     return assertCurrent(requireCurrent);
@@ -351,7 +441,7 @@ function createFriendsOwnPresencePolicy({ storage, profileId, deviceId, authoriz
   }
 
   const service = Object.freeze({ authorization, assertTransportCurrent, confirm, readConfirmed, readRevision, readForSendFromTransaction,
-    assertPublicationCurrent, readContactPublicationFromTransaction,
+    assertPublicationCurrent, readContactPublicationFromTransaction, recordLocalActivity, readLocalActivityFromTransaction,
     stageReceivedFromTransaction, queueRequest, readPending, confirmPending, readRequestForSend, stageReceivedRequest,
     assertRequestTransportCurrent, readConfirmationForSend, stageReceivedConfirmation });
   policyServices.add(service);
