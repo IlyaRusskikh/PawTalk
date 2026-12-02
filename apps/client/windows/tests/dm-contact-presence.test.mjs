@@ -70,6 +70,8 @@ async function proveContactPresence(open) {
   const publisher = source();
   let at = start;
   let afterVerify;
+  let friendshipEpoch = 5;
+  let consent = binding;
   let live = true;
   let storage = new DMTransactionalState(open('initialize'), id(3));
   const scope = { profileId: id(3), deviceId: id(4), peerId: publisher.profileId, peerDeviceId: publisher.writer.deviceId };
@@ -83,7 +85,7 @@ async function proveContactPresence(open) {
   } });
   const receiver = () => createDMProfileReceiver({ profileId: scope.profileId, deviceId: scope.deviceId, storage, contactPresence,
     requireCurrent: () => live, authorizePeer: ({ scope: asked }) =>
-      asked.peerId === scope.peerId ? { ...binding, friendshipEpoch: 5 } : null });
+      asked.peerId === scope.peerId ? { ...consent, friendshipEpoch } : null });
   const read = () => storage.transaction(tx => receiver().readPresenceFromTransaction(tx, scope));
   const address = serial => ({ envelopeId: id(serial), senderProfileId: scope.peerId, senderDeviceId: scope.peerDeviceId,
     recipientProfileId: scope.profileId, recipientDeviceId: scope.deviceId });
@@ -92,7 +94,7 @@ async function proveContactPresence(open) {
     lastActivityAtMs: start - 400, observedAtMs: start, expiresAtMs: start + 60_000, ...extra });
   const send = async (serial, presence, guard) => {
     const target = address(serial);
-    const plaintext = encodeContactPresence(target, { revision: serial, presence }, binding);
+    const plaintext = encodeContactPresence(target, { revision: serial, presence }, consent);
     try { return await storage.transaction(tx => receiver().stage(tx, target, plaintext, id(serial)), guard); }
     finally { plaintext.fill(0); }
   };
@@ -174,6 +176,20 @@ async function proveContactPresence(open) {
     storage = new DMTransactionalState(open('open'), id(3));
     at--;
     assert.equal(await read(), null, 'expiry observed during receive remains closed after reopen and rollback');
+
+    at = received.expiresAtMs + 1;
+    const reconnected = { ...received, policyRevision: 5, observedAtMs: at, expiresAtMs: at + 100 };
+    friendshipEpoch++;
+    assert.equal(await read(), null, 'an old observation is not visible in the new friendship');
+    await assert.rejects(send(17, reconnected), { code: 'DM_CONTACT_PRESENCE_INVALID' });
+    assert.equal(await storage.transaction(tx => readDMProfileEnvelopeRecord(tx, address(17))), null);
+    consent = { ...binding, originAuthorization: id(40), recipientAuthorization: id(41) };
+    assert.equal((await send(18, reconnected)).contactPresenceChanged, true);
+    assert.deepEqual(await read(), { mode: 'available', lastActivityAtMs: received.lastActivityAtMs, expiresAtMs: reconnected.expiresAtMs });
+    friendshipEpoch--;
+    consent = binding;
+    assert.equal(await read(), null, 'previous friendship cannot revive the new observation');
+    await assert.rejects(send(19, reconnected), { code: 'DM_CONTACT_PRESENCE_INVALID' });
     live = false;
     await assert.rejects(read(), { code: 'DM_PROFILE_RECEIVE_INVALID' });
   } finally { await storage.close(); }

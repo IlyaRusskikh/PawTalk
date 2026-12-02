@@ -85,7 +85,9 @@ function createContactPresenceState({ verifyPublisher, clock = Date.now }) {
     const startedAt = clock();
     if (!positive(startedAt) || startedAt < presence.observedAtMs || scope.requireCurrent() !== true) throw invalid();
     const previous = await load(tx, key);
-    if (previous && (startedAt < previous.observedLocallyAtMs || scope.friendshipEpoch < previous.friendshipEpoch)) throw invalid();
+    if (previous && (startedAt < previous.observedLocallyAtMs || scope.friendshipEpoch < previous.friendshipEpoch ||
+        (scope.friendshipEpoch > previous.friendshipEpoch && previous.originAuthorization === scope.originAuthorization &&
+          previous.recipientAuthorization === scope.recipientAuthorization))) throw invalid();
     const publisherCurrent = await checkPublisher(tx, scope, presence, startedAt, true);
     // The verified pulse can expire while its authority is being checked.
     // Use the later observation for retention and reject a clock rollback
