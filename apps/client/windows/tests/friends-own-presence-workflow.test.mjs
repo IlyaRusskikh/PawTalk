@@ -4,6 +4,7 @@ import test from 'node:test';
 import { decodeOwnPresencePolicyEnvelope, encodeOwnPresencePolicyEnvelope, encodeOwnPresenceRequestEnvelope,
   encodeOwnPresenceActivityEnvelope, decodeOwnPresenceActivityEnvelope } from '../electron/presence/dm-own-presence-policy-envelope.cjs';
 import { createFriendsOwnPresencePolicy } from '../electron/presence/friends-own-presence-policy.cjs';
+import { createFriendsOwnPresenceActivityState } from '../electron/presence/friends-own-presence-activity-state.cjs';
 import { encodePresencePublisherPredecessors, observePresencePublisher, presencePublisherFrame, readSignedPresencePublisher,
   verifyPresencePublisher, verifyPresencePublisherChain } from '../electron/presence/friends-presence-publisher.cjs';
 import { createFriendsOwnDeviceSyncAuthority, readOwnDeviceSyncAuthority } from '../electron/friends-own-device-sync-authority.cjs';
@@ -281,6 +282,121 @@ test('private activity reports bind the exact source, designated publisher, poli
     try { assert.deepEqual(decodeOwnPresenceActivityEnvelope(reverse, authorization, reference, packet), offline); }
     finally { packet.fill(0); }
   } finally { bytes.fill(0); }
+});
+
+async function activityFixture() {
+  const env = await fixture();
+  const context = { ...env.context, senderDeviceId: env.reader.deviceId, recipientDeviceId: env.writer.deviceId, routeRevision: 2 };
+  const open = () => createFriendsOwnPresenceActivityState({ policy: env.open('sender'),
+    maxAgeMs: 100, maxFutureSkewMs: 5, maxActivityAgeMs: 20 });
+  const receiver = await env.acquire('recipient', context);
+  assert.ok(receiver);
+  let service = open();
+  const reference = (cap, envelopeId, expiresAtMs) => ({ routeRevision: cap.context.routeRevision, expiresAtMs,
+    address: { senderProfileId: cap.context.profileId, recipientProfileId: cap.context.profileId,
+      senderDeviceId: cap.context.senderDeviceId, recipientDeviceId: cap.context.recipientDeviceId, envelopeId } });
+  async function stage(report, { cap = receiver, envelopeId = id('9'), guard = active } = {}) {
+    const ref = reference(cap, envelopeId, report.expiresAtMs);
+    const plaintext = encodeOwnPresenceActivityEnvelope(cap.context, env.authorization, ref, report);
+    try {
+      const authority = readOwnDeviceSyncAuthority(cap);
+      const work = () => env.writerStorage.transaction(tx => service.stageReceivedFromTransaction(tx,
+        { capability: cap, reference: ref, plaintext, requireCurrent: guard }), () =>
+        service.assertTransportCurrent(cap, guard, ref.expiresAtMs));
+      return await (authority ? authority.withCurrent(work) : work());
+    } finally { plaintext.fill(0); }
+  }
+  async function read(cap = receiver) {
+    const authority = readOwnDeviceSyncAuthority(cap);
+    const work = () => env.writerStorage.transaction(tx => service.readReportFromTransaction(tx,
+      { capability: cap, requireCurrent: active }), () => service.assertTransportCurrent(cap, active, cap.context.expiresAtMs));
+    return authority ? authority.withCurrent(work) : work();
+  }
+  return { ...env, context, receiver, stage, read, reopen() { service = open(); } };
+}
+
+test('private activity storage admits only the current authenticated device and confirmed policy, keeping the sequence floor across routes', async () => {
+  const f = await activityFixture();
+  const writer = f.open('sender');
+  const report = { policyRevision: 1, sequence: 1, observedAtMs: start + 10, expiresAtMs: start + 100,
+    status: 'available', lastActivityAtMs: start + 5 };
+  f.setNow(start + 10);
+  assert.deepEqual(await f.stage(report), { status: 'stale' });
+  assert.equal(await f.read(), null);
+  f.setNow(start + 10);
+  assert.equal((await writer.confirm({ expectedRevision: 0, mode: 'available', shareLastActivity: true,
+    requireCurrent: active })).status, 'confirmed');
+  // Observations must follow the actual policy confirmation.
+  assert.deepEqual(await f.stage(report), { status: 'stale' });
+  const fresh = { ...report, observedAtMs: start + 15, lastActivityAtMs: start + 14 };
+  f.setNow(start + 15);
+  await assert.rejects(f.stage(fresh, { cap: { ...f.receiver } }), scopeLost);
+  f.writerStorage.beforeNextCommit(() => f.setLease(false));
+  await assert.rejects(f.stage(fresh), scopeLost);
+  f.setLease(true);
+  assert.equal(await f.read(), null);
+  assert.deepEqual(await f.stage(fresh), { status: 'applied' });
+  assert.deepEqual(await f.stage(fresh), { status: 'duplicate' });
+  assert.deepEqual(await f.read(), { status: 'available', observedAtMs: fresh.observedAtMs,
+    expiresAtMs: fresh.expiresAtMs, lastActivityAtMs: fresh.lastActivityAtMs });
+  await assert.rejects(f.stage({ ...fresh, status: 'away' }), { code: 'DM_OWN_PRESENCE_ACTIVITY_INVALID' });
+  assert.deepEqual(await f.stage({ ...fresh, sequence: 2, observedAtMs: start + 14 }, { envelopeId: id('a') }), { status: 'stale' });
+  await assert.rejects(f.stage({ ...fresh, sequence: 2, observedAtMs: start + 21 }, { envelopeId: id('a') }),
+    { code: 'DM_OWN_PRESENCE_ACTIVITY_INVALID' });
+  await assert.rejects(f.stage({ ...fresh, sequence: 2, expiresAtMs: start + 116 }, { envelopeId: id('a') }),
+    { code: 'DM_OWN_PRESENCE_ACTIVITY_INVALID' });
+  const newContext = { ...f.context, routeRevision: 3 };
+  const next = await f.acquire('recipient', newContext);
+  assert.ok(next);
+  assert.equal(await f.read(next), null);
+  await assert.rejects(f.stage(fresh, { cap: next }), { code: 'DM_OWN_PRESENCE_ACTIVITY_INVALID' });
+  assert.deepEqual(await f.stage({ ...fresh, sequence: 2, status: 'away' }, { cap: next, envelopeId: id('a') }), { status: 'applied' });
+  assert.equal(await f.read(), null);
+  assert.equal((await f.read(next)).status, 'away');
+});
+
+test('private activity and report expiry are independent and durable; policy changes cannot reveal cached activity', async () => {
+  const f = await activityFixture();
+  const writer = f.open('sender');
+  assert.equal((await writer.confirm({ expectedRevision: 0, mode: 'available', shareLastActivity: true,
+    requireCurrent: active })).status, 'confirmed');
+  const report = { policyRevision: 1, sequence: 1, observedAtMs: start + 10, expiresAtMs: start + 100,
+    status: 'available', lastActivityAtMs: start + 5 };
+  f.setNow(start + 10);
+  assert.deepEqual(await f.stage(report), { status: 'applied' });
+  f.setNow(start + 26);
+  assert.deepEqual(await f.read(), { status: 'available', observedAtMs: report.observedAtMs, expiresAtMs: report.expiresAtMs });
+  f.setNow(start + 15);
+  f.reopen();
+  const reopened = await f.acquire('recipient', f.context);
+  assert.ok(reopened);
+  assert.equal(await f.read(reopened), null, 'observed activity expiry must survive service recreation and rollback');
+  f.setNow(start + 100);
+  assert.equal(await f.read(reopened), null);
+  f.setNow(start + 99);
+  f.reopen();
+  const afterExpiry = await f.acquire('recipient', f.context);
+  assert.ok(afterExpiry);
+  assert.equal(await f.read(afterExpiry), null, 'an expired report cannot revive on rollback');
+  f.setNow(start + 101);
+  assert.equal((await writer.confirm({ expectedRevision: 1, mode: 'available', shareLastActivity: false,
+    requireCurrent: active })).status, 'confirmed');
+  const next = { ...report, policyRevision: 2, observedAtMs: start + 110, lastActivityAtMs: start + 105, expiresAtMs: start + 180 };
+  f.setNow(start + 110);
+  assert.equal(await f.read(afterExpiry), null);
+  assert.deepEqual(await f.stage(next, { cap: afterExpiry }), { status: 'stale' });
+  const noActivity = { ...next };
+  delete noActivity.lastActivityAtMs;
+  assert.deepEqual(await f.stage(noActivity, { cap: afterExpiry }), { status: 'applied' });
+  assert.equal((await f.read(afterExpiry)).status, 'available');
+  assert.equal(Object.hasOwn(await f.read(afterExpiry), 'lastActivityAtMs'), false);
+  f.setNow(start + 111);
+  assert.equal((await writer.confirm({ expectedRevision: 2, mode: 'invisible', shareLastActivity: false,
+    requireCurrent: active })).status, 'confirmed');
+  assert.equal(await f.read(afterExpiry), null);
+  f.setNow(start + 112);
+  assert.deepEqual(await f.stage({ ...noActivity, policyRevision: 3, observedAtMs: start + 112 }, { cap: afterExpiry }), { status: 'stale' });
+  assert.equal(await f.read(afterExpiry), null);
 });
 
 test('only the assigned author explicitly confirms locally and its policy is durable before Relay', async () => {
