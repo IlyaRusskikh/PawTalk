@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { createHash, generateKeyPairSync, sign } from 'node:crypto';
 import test from 'node:test';
-import { decodeOwnPresencePolicyEnvelope, encodeOwnPresencePolicyEnvelope, encodeOwnPresenceRequestEnvelope } from '../electron/presence/dm-own-presence-policy-envelope.cjs';
+import { decodeOwnPresencePolicyEnvelope, encodeOwnPresencePolicyEnvelope, encodeOwnPresenceRequestEnvelope,
+  encodeOwnPresenceActivityEnvelope, decodeOwnPresenceActivityEnvelope } from '../electron/presence/dm-own-presence-policy-envelope.cjs';
 import { createFriendsOwnPresencePolicy } from '../electron/presence/friends-own-presence-policy.cjs';
 import { encodePresencePublisherPredecessors, observePresencePublisher, presencePublisherFrame, readSignedPresencePublisher,
   verifyPresencePublisher, verifyPresencePublisherChain } from '../electron/presence/friends-presence-publisher.cjs';
@@ -232,6 +233,54 @@ test('private policy codec binds exact authenticated own devices and route witho
     assert.throws(() => encodeOwnPresencePolicyEnvelope(context, authorization, reference, { ...policy, ...unexpected }), invalid);
   }
   assert.throws(() => decodeOwnPresencePolicyEnvelope(context, authorization, reference, Buffer.concat([packet, Buffer.of(32)])), invalid);
+});
+
+test('private activity reports bind the exact source, designated publisher, policy floor and route without public visibility claims', async () => {
+  const { authorization, context } = await fixture();
+  const reverse = { ...context, senderDeviceId: context.recipientDeviceId, recipientDeviceId: context.senderDeviceId, routeRevision: 2 };
+  const reference = { routeRevision: reverse.routeRevision, expiresAtMs: start + 75,
+    address: { senderProfileId: context.profileId, recipientProfileId: context.profileId,
+      senderDeviceId: reverse.senderDeviceId, recipientDeviceId: reverse.recipientDeviceId, envelopeId: id('9') } };
+  const report = { policyRevision: 2, sequence: 7, observedAtMs: start + 5, expiresAtMs: reference.expiresAtMs,
+    status: 'available', lastActivityAtMs: start + 3 };
+  const bytes = encodeOwnPresenceActivityEnvelope(reverse, authorization, reference, report);
+  try {
+    assert.ok(bytes.length <= 1024);
+    assert.deepEqual(Object.keys(JSON.parse(bytes)), ['version', 'kind', 'binding', 'envelopeId', 'expiresAtMs',
+      'policyRevision', 'sequence', 'observedAtMs', 'status', 'lastActivityAtMs']);
+    assert.equal(JSON.parse(bytes).kind, 'own-presence-activity');
+    assert.deepEqual(decodeOwnPresenceActivityEnvelope(reverse, authorization, reference, bytes), report);
+    assert.throws(() => decodeOwnPresencePolicyEnvelope(reverse, authorization, reference, bytes), invalid);
+    assert.throws(() => encodeOwnPresenceActivityEnvelope(context, authorization, reference, report), invalid);
+    for (const changed of [{ ...reverse, rosterHead: id('8') },
+      { ...reverse, route: { ...reverse.route, generationId: id('8') } },
+      { ...reverse, routeRevision: 3 }, { ...reverse, expiresAtMs: reverse.expiresAtMs + 1 }]) {
+      assert.throws(() => decodeOwnPresenceActivityEnvelope(changed, authorization, reference, bytes), invalid);
+    }
+    for (const changed of [{ ...authorization, authorizationId: id('8') },
+      { ...authorization, authorizationRevision: 2 }, { ...authorization, minimumRevision: 3 }]) {
+      assert.throws(() => decodeOwnPresenceActivityEnvelope(reverse, changed, reference, bytes), invalid);
+    }
+    for (const changed of [{ ...reference, expiresAtMs: reference.expiresAtMs + 1 },
+      { ...reference, address: { ...reference.address, senderProfileId: id('8') } },
+      { ...reference, address: { ...reference.address, envelopeId: id('8') } }]) {
+      assert.throws(() => decodeOwnPresenceActivityEnvelope(reverse, authorization, changed, bytes), invalid);
+    }
+    for (const changed of [{ ...report, status: 'invisible' }, { ...report, status: 'dnd' },
+      { ...report, status: 'unavailable' }, { ...report, policyRevision: 0 }, { ...report, sequence: 0 },
+      { ...report, lastActivityAtMs: report.observedAtMs + 1 }, { ...report, lastActivityAtMs: undefined },
+      { ...report, observedAtMs: report.expiresAtMs }, { ...report, expiresAtMs: report.expiresAtMs + 1 },
+      { ...report, communityId: id('8') }, { ...report, mode: 'available' }]) {
+      assert.throws(() => encodeOwnPresenceActivityEnvelope(reverse, authorization, reference, changed), invalid);
+    }
+    assert.throws(() => decodeOwnPresenceActivityEnvelope(reverse, authorization, reference, Buffer.concat([bytes, Buffer.of(32)])), invalid);
+    assert.throws(() => decodeOwnPresenceActivityEnvelope(reverse, authorization, reference, Buffer.alloc(1025)), invalid);
+    const offline = { ...report, status: 'offline' };
+    delete offline.lastActivityAtMs;
+    const packet = encodeOwnPresenceActivityEnvelope(reverse, authorization, reference, offline);
+    try { assert.deepEqual(decodeOwnPresenceActivityEnvelope(reverse, authorization, reference, packet), offline); }
+    finally { packet.fill(0); }
+  } finally { bytes.fill(0); }
 });
 
 test('only the assigned author explicitly confirms locally and its policy is durable before Relay', async () => {

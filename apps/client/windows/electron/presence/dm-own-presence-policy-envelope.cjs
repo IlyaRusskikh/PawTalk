@@ -3,10 +3,12 @@
 const { createHash } = require('node:crypto');
 const { signatureFrame } = require('../../../../../shared/framing.mjs');
 const { readOwnDeviceSyncContext } = require('../friends-own-device-sync-authority.cjs');
+const { readDMPresenceBody } = require('../dm-presence-envelope.cjs');
 
 const kind = 'own-presence-policy';
 const requestKind = 'own-presence-request';
 const confirmationKind = 'own-presence-confirmation';
+const activityKind = 'own-presence-activity';
 const ceiling = 1024;
 const modes = new Set(['available', 'away', 'dnd', 'invisible']);
 const isId = value => typeof value === 'string' && value.length === 64 && !/[^a-f0-9]/.test(value);
@@ -47,7 +49,7 @@ function packetFrame(contextInput, authInput, reference, purpose = kind) {
   const context = readOwnDeviceSyncContext(contextInput);
   const auth = readOwnPresenceAuthorization(authInput);
   if (!context || !auth || context.profileId !== auth.profileId || context.rosterHead !== auth.rosterHead ||
-      (purpose === requestKind ? context.recipientDeviceId : context.senderDeviceId) !== auth.writerDeviceId ||
+      ([requestKind, activityKind].includes(purpose) ? context.recipientDeviceId : context.senderDeviceId) !== auth.writerDeviceId ||
       !exact(reference, ['address', 'expiresAtMs', 'routeRevision'])) throw invalid();
   const { address, expiresAtMs, routeRevision } = reference;
   const fields = ['senderProfileId', 'senderDeviceId', 'recipientProfileId', 'recipientDeviceId', 'envelopeId'];
@@ -124,6 +126,41 @@ function decodeOwnPresenceConfirmation(context, auth, reference, bytes) {
   try { if (!bytes.equals(canonical)) throw invalid(); return request; } finally { canonical.fill(0); }
 }
 
+// Private observations flow from a different device of the same profile to
+// its designated publisher. Profile-wide DND/invisible are policy, not claims
+// that another device can put into its observation.
+function readOwnPresenceActivity(input) {
+  const hasActivity = input != null && Object.hasOwn(input, 'lastActivityAtMs');
+  const fields = ['policyRevision', 'sequence', 'observedAtMs', 'expiresAtMs', 'status'];
+  if (!exact(input, hasActivity ? [...fields, 'lastActivityAtMs'] : fields) ||
+      !positive(input.policyRevision) || !['available', 'away', 'offline'].includes(input.status)) throw invalid();
+  const { policyRevision, ...observation } = input;
+  try { return Object.freeze({ policyRevision, ...readDMPresenceBody(observation) }); }
+  catch { throw invalid(); }
+}
+
+function encodeOwnPresenceActivityEnvelope(context, auth, reference, activity) {
+  const body = readOwnPresenceActivity(activity);
+  const frame = packetFrame(context, auth, reference, activityKind);
+  if (body.policyRevision < auth.minimumRevision || body.expiresAtMs !== frame.expiresAtMs) throw invalid();
+  const encoded = Buffer.from(JSON.stringify({ ...frame, ...body }));
+  if (encoded.length <= ceiling) return encoded;
+  encoded.fill(0);
+  throw invalid();
+}
+
+function decodeOwnPresenceActivityEnvelope(context, auth, reference, bytes) {
+  if (!Buffer.isBuffer(bytes) || !bytes.length || bytes.length > ceiling) throw invalid();
+  let value;
+  try { value = JSON.parse(bytes.toString('utf8')); } catch { throw invalid(); }
+  const body = readOwnPresenceActivity({ policyRevision: value?.policyRevision, sequence: value?.sequence,
+    observedAtMs: value?.observedAtMs, expiresAtMs: value?.expiresAtMs, status: value?.status,
+    ...(value != null && Object.hasOwn(value, 'lastActivityAtMs') && { lastActivityAtMs: value.lastActivityAtMs }) });
+  const canonical = encodeOwnPresenceActivityEnvelope(context, auth, reference, body);
+  try { if (!bytes.equals(canonical)) throw invalid(); return body; } finally { canonical.fill(0); }
+}
+
 module.exports = { readOwnPresenceAuthorization, ownPresenceAuthorizationDigest, readOwnPresencePolicy,
   encodeOwnPresencePolicyEnvelope, decodeOwnPresencePolicyEnvelope, readOwnPresenceRequest,
-  encodeOwnPresenceRequestEnvelope, decodeOwnPresenceRequestEnvelope, encodeOwnPresenceConfirmation, decodeOwnPresenceConfirmation };
+  encodeOwnPresenceRequestEnvelope, decodeOwnPresenceRequestEnvelope, encodeOwnPresenceConfirmation, decodeOwnPresenceConfirmation,
+  readOwnPresenceActivity, encodeOwnPresenceActivityEnvelope, decodeOwnPresenceActivityEnvelope };
