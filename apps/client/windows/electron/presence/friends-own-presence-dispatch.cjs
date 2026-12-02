@@ -74,7 +74,7 @@ async function dispatchFriendsOwnPresence({ api, storage, provider, forward, rev
   const send = forward.role === 'sender' ? forward : reverse;
   const receive = forward.role === 'recipient' ? forward : reverse;
   const engine = (capability, kind) => createDMOwnDeviceSync({ api, storage, capability, clock,
-    presenceChange: { kind, policy, requireCurrent: current } });
+    presenceChange: { kind, policy, requireCurrent: current, ...(kind === 'activity' && { limits: provider.activityReports }) } });
 
   const inspect = await policy.readPending({ requesterId: actor ? peer : deviceId, requireCurrent: current });
   if (current() && inspect.status === (actor ? 'confirmed' : 'pending')) {
@@ -92,13 +92,34 @@ async function dispatchFriendsOwnPresence({ api, storage, provider, forward, rev
   }
   // Keep listening while the request is retained after local confirmation:
   // the recipient can have committed before its acknowledgement was sent.
-  if (!current() || (!actor && !['pending', 'confirmed'].includes(inspect.status))) return;
-  const inbound = await openTransport(receive);
-  if (!inbound || !current()) return;
-  const inbox = engine(receive, actor ? 'request' : 'confirmation');
-  // Keep the cursor between ready polls so unrelated opaque envelopes ahead
-  // of a presence message cannot indefinitely block this bounded scan.
-  await scan({ inbound, inbox, current, scope: inboxScope(receive.context, policy.authorization.authorizationId), progress, signal });
+  if (current() && (actor || ['pending', 'confirmed'].includes(inspect.status))) {
+    const inbound = await openTransport(receive);
+    if (inbound && current()) {
+      const inbox = engine(receive, actor ? 'request' : 'confirmation');
+      // Keep the cursor between ready polls so unrelated opaque envelopes ahead
+      // of a presence message cannot indefinitely block this bounded scan.
+      await scan({ inbound, inbox, current, scope: inboxScope(receive.context, policy.authorization.authorizationId), progress, signal });
+    }
+  }
+
+  // This lane is explicitly enabled by the trusted owner. Its cursor is
+  // independent of policy confirmation and publisher handoff.
+  if (!provider.activityReports || !current()) return;
+  if (actor) {
+    const inbound = await openTransport(receive);
+    if (inbound && current()) await scan({ inbound, inbox: engine(receive, 'activity'), current,
+      scope: inboxScope(receive.context, policy.authorization.authorizationId), progress: progress.activity ??= {}, signal });
+  } else {
+    const outbox = engine(send, 'activity');
+    const plan = await outbox.planPresenceActivity();
+    if (plan && current()) {
+      const transport = await openTransport(send);
+      if (transport && current()) {
+        const result = await outbox.stagePresenceChange(plan);
+        if (result.status === 'staged' || result.status === 'already-staged') await outbox.sendPending({ transport, signal });
+      }
+    }
+  }
 }
 
 module.exports = { dispatchFriendsOwnPresence };

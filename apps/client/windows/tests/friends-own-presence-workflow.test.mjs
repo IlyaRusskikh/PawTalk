@@ -6,6 +6,8 @@ import { decodeOwnPresencePolicyEnvelope, encodeOwnPresencePolicyEnvelope, encod
 import { createFriendsOwnPresencePolicy } from '../electron/presence/friends-own-presence-policy.cjs';
 import { createFriendsOwnPresenceActivityState } from '../electron/presence/friends-own-presence-activity-state.cjs';
 import { createDMOwnDeviceSync } from '../electron/dm-own-device-sync.cjs';
+import { createFriendsOwnPresenceProvider } from '../electron/presence/friends-own-presence-provider.cjs';
+import { dispatchFriendsOwnPresence } from '../electron/presence/friends-own-presence-dispatch.cjs';
 import { encodePresencePublisherPredecessors, observePresencePublisher, presencePublisherFrame, readSignedPresencePublisher,
   verifyPresencePublisher, verifyPresencePublisherChain } from '../electron/presence/friends-presence-publisher.cjs';
 import { createFriendsOwnDeviceSyncAuthority, readOwnDeviceSyncAuthority } from '../electron/friends-own-device-sync-authority.cjs';
@@ -590,17 +592,23 @@ function syntheticActivityMailbox(context) {
   let acks = 0;
   let loseSubmit = true;
   let loseAck = true;
+  let acknowledged = false;
   return {
     sender: { context, role: 'sender', deviceId: context.senderDeviceId, requireCurrent: active,
       async submit(input, { withSend }) {
         await withSend(() => {
           packet = { ...input, ciphertext: Buffer.from(input.ciphertext) };
+          acknowledged = false;
           submits.push(packet);
         });
         if (loseSubmit) { loseSubmit = false; return { status: 'retry' }; }
         return { status: 'accepted' };
       } },
     recipient: { context, role: 'recipient', deviceId: context.recipientDeviceId, requireCurrent: active,
+      async pending() {
+        return { items: packet && !acknowledged ? [{ address: packet.address, expiresAtMs: packet.expiresAtMs,
+          routeRevision: packet.routeRevision }] : [], nextCursor: null };
+      },
       async fetch(reference, { withSend }) {
         await withSend(() => { fetches++; });
         assert.deepEqual(reference.address, packet.address);
@@ -611,6 +619,7 @@ function syntheticActivityMailbox(context) {
         assert.deepEqual(reference.address, packet.address);
         assert.equal(reference.digest, createHash('sha256').update(packet.ciphertext).digest('hex'));
         if (loseAck) { loseAck = false; return { status: 'retry' }; }
+        acknowledged = true;
         return { status: 'acknowledged' };
       } },
     get submits() { return submits; },
@@ -711,6 +720,78 @@ test('private activity lane preserves exact retry, sequence and receipt guards a
   assert.equal(await sender.planPresenceActivity(), null);
   assert.deepEqual(await sender.sendPending({ transport: nextMailbox.sender }), unavailable);
   assert.equal(nextMailbox.submits.length, before, 'a retired observation cannot start a send');
+});
+
+test('explicit activity opt-in captures trusted Paw action and dispatches it to the designated publisher (synthetic delivery)', async () => {
+  const f = await fixture();
+  const limits = { maxAgeMs: 100, maxActivityAgeMs: 20, maxFutureSkewMs: 5 };
+  const reverse = { ...f.context, senderDeviceId: f.reader.deviceId, recipientDeviceId: f.writer.deviceId, routeRevision: 2 };
+  const fields = { version: 1, profileId: f.context.profileId, writerDeviceId: f.writer.deviceId,
+    rosterHead: f.context.rosterHead, epoch: 1, previous: null, minimumRevision: 0, validFromMs: start - 1,
+    validUntilMs: start + 3000 };
+  const publisherProof = { ...fields, signature: sign(null, presencePublisherFrame(fields), f.root.privateKey).toString('base64url') };
+  const signal = new AbortController().signal;
+  let live = true;
+  let wakes = 0;
+  const requireCurrent = () => live;
+  const api = { CiphertextMessageType: { Whisper: 2 } };
+  const replicaStorage = syntheticActivityDelivery(f.readerStorage);
+  const publisherStorage = syntheticActivityDelivery(f.writerStorage);
+  const scope = (device, storage) => ({ profileId: f.context.profileId, deviceId: device.deviceId, storage, signal, requireCurrent });
+  const readerScope = scope(f.reader, replicaStorage), writerScope = scope(f.writer, publisherStorage);
+  const provider = (device, enabled) => createFriendsOwnPresenceProvider({
+    identity: { get: () => ({ profileId: f.context.profileId, profileKey: f.root.deviceKey }) },
+    devices: { get: () => ({ profileId: f.context.profileId, deviceId: device.deviceId, deviceKey: device.deviceKey }) },
+    rosters: f.rosters, withAccess: async () => null, readPublisherProof: async () => publisherProof,
+    requestTTL: 100, clock: f.clock, onQueued: () => { wakes++; }, ...(enabled && { activityReports: limits }),
+  });
+  const readerProvider = provider(f.reader, true), writerProvider = provider(f.writer, true);
+  const disabled = provider(f.reader, false);
+  assert.equal(disabled.recordPawActivity, undefined);
+  const readerPolicy = (await readerProvider.openPresence(readerScope)).policy;
+  const writerPolicy = (await writerProvider.openPresence(writerScope)).policy;
+  assert.equal((await writerPolicy.confirm({ expectedRevision: 0, mode: 'available', shareLastActivity: true,
+    requireCurrent })).status, 'confirmed');
+  assert.deepEqual(await f.receive(readerPolicy, { revision: 1, mode: 'available', shareLastActivity: true }), { status: 'applied' });
+  assert.equal(await readerProvider.recordPawActivity(readerScope, start), false);
+  f.setNow(start + 10);
+  live = false;
+  assert.equal(await readerProvider.recordPawActivity(readerScope, start + 10), false);
+  live = true;
+  assert.equal(await readerProvider.recordPawActivity(readerScope, start + 10), true);
+  assert.equal(await readerProvider.recordPawActivity(readerScope, start + 10), false, 'duplicate action does not wake the worker');
+  assert.equal(wakes, 1);
+
+  const mailbox = syntheticActivityMailbox(reverse);
+  const [forwardSend, forwardReceive, reverseSend, reverseReceive] = await Promise.all([
+    f.acquire('sender', f.context), f.acquire('recipient', f.context),
+    f.acquire('sender', reverse), f.acquire('recipient', reverse),
+  ]);
+  assert.ok(forwardSend && forwardReceive && reverseSend && reverseReceive);
+  const senderProgress = {}, receiverProgress = {};
+  const runReplica = (selected = readerProvider) => dispatchFriendsOwnPresence({ api, storage: replicaStorage, provider: selected,
+    forward: forwardReceive, reverse: reverseSend, signal, requireCurrent, clock: f.clock, progress: senderProgress,
+    openTransport: async capability => capability === reverseSend ? mailbox.sender : null });
+  const runPublisher = () => dispatchFriendsOwnPresence({ api, storage: publisherStorage, provider: writerProvider,
+    forward: forwardSend, reverse: reverseReceive, signal, requireCurrent, clock: f.clock, progress: receiverProgress,
+    openTransport: async capability => capability === reverseReceive ? mailbox.recipient : null });
+  await runReplica(disabled);
+  assert.equal(mailbox.submits.length, 0, 'old provider configuration must not activate activity delivery');
+  await runReplica();
+  await runReplica();
+  assert.equal(mailbox.submits.length, 2);
+  assert.deepEqual(mailbox.submits[0], mailbox.submits[1]);
+  await runPublisher();
+  await runPublisher();
+  assert.ok(receiverProgress.activity && receiverProgress.activity !== receiverProgress);
+  const opened = await writerProvider.openPresence(writerScope);
+  const state = createFriendsOwnPresenceActivityState({ policy: opened.policy, ...limits });
+  const report = await readOwnDeviceSyncAuthority(reverseReceive).withCurrent(() => publisherStorage.transaction(tx =>
+    state.readReportFromTransaction(tx, { capability: reverseReceive, requireCurrent }), () =>
+    state.assertTransportCurrent(reverseReceive, requireCurrent, reverse.expiresAtMs)));
+  assert.deepEqual(report, { status: 'available', observedAtMs: start + 10, expiresAtMs: start + 30, lastActivityAtMs: start + 10 });
+  await runReplica();
+  assert.equal(mailbox.submits.length, 2, 'already accepted observation is not republished on polling');
 });
 
 test('only the assigned author explicitly confirms locally and its policy is durable before Relay', async () => {

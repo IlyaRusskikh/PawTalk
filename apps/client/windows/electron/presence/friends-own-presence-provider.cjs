@@ -12,9 +12,17 @@ const confirmed = Object.freeze({ status: 'confirmed' });
 const same = (left, right) => left?.mode === right?.mode && left?.shareLastActivity === right?.shareLastActivity;
 
 function createFriendsOwnPresenceProvider({ identity, devices, rosters, withAccess, readPublisherProof, requestTTL, onQueued,
-  publisherHandoff = false, clock = Date.now }) {
+  publisherHandoff = false, activityReports, clock = Date.now }) {
   if (typeof readPublisherProof !== 'function' || typeof withAccess !== 'function' ||
       !Number.isSafeInteger(requestTTL) || requestTTL <= 0) throw new TypeError('An approved presence publisher source is required');
+  if (activityReports !== undefined && (!activityReports || typeof activityReports !== 'object' ||
+      Reflect.ownKeys(activityReports).length !== 3 ||
+      !['maxAgeMs', 'maxActivityAgeMs', 'maxFutureSkewMs'].every(key => Object.hasOwn(activityReports, key)) ||
+      !Number.isSafeInteger(activityReports.maxAgeMs) || activityReports.maxAgeMs <= 0 ||
+      !Number.isSafeInteger(activityReports.maxActivityAgeMs) || activityReports.maxActivityAgeMs <= 0 ||
+      !Number.isSafeInteger(activityReports.maxFutureSkewMs) || activityReports.maxFutureSkewMs < 0 ||
+      activityReports.maxFutureSkewMs > activityReports.maxAgeMs)) throw new TypeError('Invalid private activity limits');
+  const limits = activityReports && Object.freeze({ ...activityReports });
   const heads = new WeakMap();
   class ScopeLost extends Error {}
 
@@ -134,6 +142,28 @@ function createFriendsOwnPresenceProvider({ identity, devices, rosters, withAcce
     try { return await open({ ...scope, save: true }); } catch { return null; }
   }
 
+  async function recordPawActivity(scope, activityAtMs) {
+    if (!limits || !Number.isSafeInteger(activityAtMs) || activityAtMs <= 0 ||
+        scope.signal?.aborted || scope.requireCurrent() !== true) return false;
+    try {
+      const opened = await openPresence(scope);
+      if (!opened?.current() || activityAtMs <= opened.publisherProof.validFromMs) return false;
+      const verified = await readLocalRoster(scope);
+      if (!verified || !opened.current()) return false;
+      const live = () => verified.live() && opened.current();
+      const result = await rosters.useCurrentDevice({ ...verified.scope, proof: verified.roster,
+        deviceId: scope.deviceId, nowMs: clock() }, matched => {
+        if (!live() || matched.rosterHead !== opened.policy.authorization.rosterHead ||
+            matched.deviceKey !== verified.local.deviceKey) return null;
+        return opened.policy.recordLocalActivity({ activityAtMs, maxAgeMs: limits.maxAgeMs,
+          maxActivityAgeMs: limits.maxActivityAgeMs, requireCurrent: live, verifyPublisher: opened.checkPublisher });
+      });
+      if (result?.status !== 'recorded' || !live()) return false;
+      onQueued?.();
+      return true;
+    } catch { return false; }
+  }
+
   async function openContactPublication(scope) {
     const opened = await openPresence(scope);
     if (!opened || opened.policy.authorization.writerDeviceId !== scope.deviceId) return null;
@@ -154,7 +184,8 @@ function createFriendsOwnPresenceProvider({ identity, devices, rosters, withAcce
   }
 
   return Object.freeze({ profilePolicy, openPresence, openContactPublication, canReview, readRequest, confirmRequest,
-    ...(publisherHandoff === true && { openPublisherExchange }) });
+    ...(publisherHandoff === true && { openPublisherExchange }),
+    ...(limits && { activityReports: limits, recordPawActivity }) });
 }
 
 module.exports = { createFriendsOwnPresenceProvider };

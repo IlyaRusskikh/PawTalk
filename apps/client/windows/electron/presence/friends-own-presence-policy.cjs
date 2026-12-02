@@ -347,12 +347,13 @@ function createFriendsOwnPresencePolicy({ storage, profileId, deviceId, authoriz
         pending && pending.authorizationDigest === authorizationDigest && !pending.confirmed ? pending.expiresAtMs - 1 : 0), now } : null;
   }
 
-  function recordLocalActivity({ activityAtMs, maxAgeMs, maxActivityAgeMs, requireCurrent }) {
+  function recordLocalActivity({ activityAtMs, maxAgeMs, maxActivityAgeMs, requireCurrent, verifyPublisher = () => true }) {
     if (![activityAtMs, maxAgeMs, maxActivityAgeMs].every(positive) ||
-        typeof requireCurrent !== 'function') return Promise.resolve(unavailable);
+        typeof requireCurrent !== 'function' || typeof verifyPublisher !== 'function') return Promise.resolve(unavailable);
     const expiresAtMs = Math.min(authorization.validUntilMs, activityAtMs + Math.min(maxAgeMs, Number.MAX_SAFE_INTEGER - activityAtMs));
     if (expiresAtMs <= activityAtMs) return Promise.resolve(unavailable);
     return transaction(requireCurrent, async (tx, previous) => {
+      if (await verifyPublisher(tx) !== true) return unavailable;
       const row = await loadRecord(tx, localActivity, key, readLocalActivityRecord);
       const permission = await activityPermission(tx, previous, requireCurrent);
       if (!permission || activityAtMs <= permission.confirmedAtMs || activityAtMs > permission.now ||

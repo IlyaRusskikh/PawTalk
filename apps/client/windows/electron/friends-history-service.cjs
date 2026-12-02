@@ -4165,7 +4165,7 @@ function registerFriendsHistoryIPC({ ipcMain, authorized, history, clipboard, ca
         return { status: 'locked' };
       }
       if (result.status === 'queued' && pawActivityMethods.has(method) && onPawActivity) {
-        void Promise.resolve().then(() => { if (mayReply()) return onPawActivity(); }).catch(() => {});
+        void Promise.resolve().then(() => { if (mayReply()) return onPawActivity(mayReply); }).catch(() => {});
       }
       return result;
     });
@@ -4272,7 +4272,7 @@ function registerFriendsHistoryIPC({ ipcMain, authorized, history, clipboard, ca
       authorized(event);
       if (!scope.confirm()) return { status: 'locked' };
       if (method === 'sendStandbyText' && result.status === 'queued' && onPawActivity) {
-        void Promise.resolve().then(() => { if (scope.confirm()) return onPawActivity(); }).catch(() => {});
+        void Promise.resolve().then(() => { if (scope.confirm()) return onPawActivity(() => scope.confirm()); }).catch(() => {});
       }
       return result;
     });

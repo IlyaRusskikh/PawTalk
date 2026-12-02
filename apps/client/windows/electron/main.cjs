@@ -424,7 +424,8 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
   presence = ownPresence && createFriendsOwnPresenceProvider({
     identity, devices: relayDevice, rosters: rosterReader, withAccess: withRelaySelection,
     readPublisherProof: localPresenceIssuer ? input => identity.readPresencePublisher(input) : ownPresence.readPublisherProof,
-    requestTTL: ownPresence.requestTTL, publisherHandoff: Boolean(localPresenceIssuer), onQueued: () => { ownDeviceRelay?.wake(); },
+    requestTTL: ownPresence.requestTTL, publisherHandoff: Boolean(localPresenceIssuer), activityReports: ownPresence.activityReports,
+    onQueued: () => { ownDeviceRelay?.wake(); },
   });
   registerFriendsProfileDetailsIPC({ ipcMain, authorized, captureDocument: captureCurrentDocument,
     captureForeground, identity, credentials, presencePolicy: presence?.profilePolicy });
@@ -754,10 +755,16 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
     },
   });
   registerFriendsHistoryIPC({ ipcMain, authorized, history, clipboard,
-    onPawActivity() {
-      if (!presenceActivity) return;
+    onPawActivity(actionCurrent) {
+      if (!presenceActivity && !presence?.recordPawActivity) return;
       const activityAtMs = Date.now();
-      void withRelaySelection(scope => presenceActivity.record({ ...scope, deviceId: scope.localDeviceId }, activityAtMs)).catch(() => {});
+      void withRelaySelection(async scope => {
+        const requireCurrent = () => scope.requireCurrent() && actionCurrent();
+        if (!requireCurrent()) return;
+        const input = { ...scope, deviceId: scope.localDeviceId, requireCurrent };
+        if (presenceActivity) await presenceActivity.record(input, activityAtMs).catch(() => false);
+        if (requireCurrent() && presence?.recordPawActivity) await presence.recordPawActivity(input, activityAtMs);
+      }).catch(() => {});
     },
     async confirmRelayCandidate({ peerId, route }) {
       const action = t('Подтвердить резервный Relay');
@@ -1020,6 +1027,18 @@ module.exports = Object.freeze({
       ownPresence.requestTTL > 0 && ownPresence.requestTTL <= ownDeviceSync.packetTTL &&
       (ownPresence.assignmentTTL === undefined ? typeof ownPresence.readPublisherProof === 'function'
         : ownPresence.readPublisherProof === undefined && Number.isSafeInteger(ownPresence.assignmentTTL) && ownPresence.assignmentTTL > 0);
+    const privateActivity = ownPresence?.activityReports;
+    const knownPrivateActivity = privateActivity !== undefined && knownOwnPresence &&
+      privateActivity && typeof privateActivity === 'object' && Reflect.ownKeys(privateActivity).length === 3 &&
+      ['maxAgeMs', 'maxActivityAgeMs', 'maxFutureSkewMs'].every(key => Object.hasOwn(privateActivity, key)) &&
+      Number.isSafeInteger(privateActivity.maxAgeMs) && privateActivity.maxAgeMs > 0 &&
+      privateActivity.maxAgeMs <= Math.min(ownDeviceSync.packetTTL, contactPresenceMaxAgeMs) &&
+      Number.isSafeInteger(privateActivity.maxActivityAgeMs) && privateActivity.maxActivityAgeMs > 0 &&
+      Number.isSafeInteger(privateActivity.maxFutureSkewMs) && privateActivity.maxFutureSkewMs >= 0 &&
+      privateActivity.maxFutureSkewMs <= privateActivity.maxAgeMs;
+    if (privateActivity !== undefined && !knownPrivateActivity) {
+      throw new Error('Development Friends private activity cannot be configured');
+    }
     if (ownPresence !== undefined && !knownOwnPresence) {
       throw new Error('Development Friends presence publisher cannot be configured');
     }
@@ -1189,6 +1208,7 @@ module.exports = Object.freeze({
           ordinaryPreKeys: ordinaryPreKeys && Object.freeze({ lifetimeMs: ordinaryPreKeys.lifetimeMs, pairsPerRelay: ordinaryPreKeys.pairsPerRelay }),
           ownDeviceSync: ownDeviceSync && Object.freeze({ packetTTL: ownDeviceSync.packetTTL, preKeyTTL: ownDeviceSync.preKeyTTL,
             ...(knownOwnPresence && { presence: Object.freeze({ requestTTL: ownPresence.requestTTL,
+              ...(knownPrivateActivity && { activityReports: Object.freeze({ ...privateActivity }) }),
               ...(ownPresence.assignmentTTL === undefined ? { readPublisherProof: ownPresence.readPublisherProof.bind(ownPresence) }
                 : { assignmentTTL: ownPresence.assignmentTTL }) }) }),
             ...(ownSharedPins && { sharedPins: Object.freeze({ readApproved: ownSharedPins.readApproved.bind(ownSharedPins),

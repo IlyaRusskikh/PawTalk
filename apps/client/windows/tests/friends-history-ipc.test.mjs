@@ -989,12 +989,15 @@ test('send IPC guards its invoker and does not reveal a staged identifier after 
 
 test('only an accepted user mutation reports Paw activity to the protected Main source', async () => {
   let allowed = true, activity = 0;
-  const setup = fixture(undefined, () => allowed, undefined, { onPawActivity() { activity++; } });
+  let actionCurrent;
+  const setup = fixture(undefined, () => allowed, undefined, { onPawActivity(current) { activity++; actionCurrent = current; } });
   assert.equal((await setup.invoke(request)).status, 'ready');
   assert.equal(activity, 0);
   assert.equal((await setup.createInteractive({})).status, 'queued');
   assert.equal(activity, 1);
+  assert.equal(actionCurrent(), true);
   allowed = false;
+  assert.equal(actionCurrent(), false, 'deferred capture retains the original action guard');
   assert.equal((await setup.createInteractive({})).status, 'locked');
   assert.equal(activity, 1);
 });
