@@ -91,3 +91,25 @@ test('activity from before confirmation or assignment cannot cross either author
   assert.equal(await source.record(scope), true);
   assert.equal((await source.open(scope)).readLastActivity({ revision: 1, mode: 'available', shareLastActivity: true }), at);
 });
+
+test('an already aborted Paw action cannot open publication or protected storage', async () => {
+  const controller = new AbortController();
+  controller.abort();
+  let publicationCalls = 0;
+  let transactionCalls = 0;
+  const source = createFriendsPresenceActivity({
+    clock: () => now,
+    openPublication: async () => {
+      publicationCalls++;
+      return null;
+    },
+  });
+  const scope = {
+    profileId, deviceId, signal: controller.signal,
+    requireCurrent: () => true,
+    storage: { transaction: async () => { transactionCalls++; } },
+  };
+  assert.equal(await source.record(scope), false);
+  assert.equal(publicationCalls, 0);
+  assert.equal(transactionCalls, 0);
+});
