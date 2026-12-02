@@ -110,6 +110,12 @@ On `9843fdc3`, the isolated private own-device path has a bounded activity codec
 
 The final focused Linux fixture runs passed 12/12 own-device workflow tests and 6/6 preserved aggregation tests, without skips (snapshot SHA256 `732c14e68df483bc0f488887dbd80462692ffe62ca553c878e07d746d9cf85e5`). They use actual signed roster and branded authority verification with a memory transaction fixture, not native Signal/SQLCipher or live Relay. Local observation capture on secondary devices, sender sequence persistence, private report transport and dispatch, production aggregate publication, renderer list projection, native three-device integration and independent review remain open. No new public wire format or synthetic offline publication is enabled.
 
+### Private own-device activity capture and dispatch — development evidence
+
+Commits `3d6c9eff`, `9d7f4c8f` and `c5d890b8` connect confirmed local Paw activity to the guarded private own-device queue. Capture preserves the original action and policy authority, durably retires superseded observations, and independently bounds the last-activity disclosure lifetime. Transport retries retain the original operation and exact queued bytes; changing a route does not reset the sender sequence. Dispatch uses a separate bounded activity cursor and only runs with an explicit trusted development `activityReports` configuration. The ordinary packaged configuration is unchanged; the designated publisher's external aggregate projection is not yet connected.
+
+On source snapshot SHA256 `907d7585fab40f528bbed7e856da40ea656a5c260367c31dee1db265653fa8a9`, Linux container checks passed: own presence workflow 16/16, Friends history IPC 48/48, presence activity 4/4, Main syntax (all exit 0). The workflow uses synthetic delivery/storage and signed roster fixtures; it verifies authorization, queue retry, acknowledgement and disabled configuration, not native Signal, SQLCipher, or a live Relay. The restored Codex aggregation tests also passed 6/6 at `9d7f4c8f`. Native three-device qualification, guarded external aggregate publication, renderer integration, and independent review remain open; no acceptance is inferred from these checks.
+
 ## External architecture reviews and decisions
 
 | Review | Applied boundary and remaining gate |
