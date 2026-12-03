@@ -5,10 +5,12 @@ const { readPrivateContactCardRoutes } = require('./friends-contact-card.cjs');
 const { friendsProfileIdForRoot } = require('./friends-root-public.cjs');
 
 const namespace = 'friends-first-contact-return';
+const temporaryNamespace = 'friends-temp-contact-return';
 const maxRecordBytes = 1536;
 const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 const fields = ['direction', 'localProfileId', 'localDeviceId', 'peerProfileId', 'peerDeviceId',
   'requestId', 'requestDigest', 'expiresAtMs', 'peerRoot', 'peerSignalPublicKey', 'route'];
+const temporaryFields = [...fields.slice(0, -1), 'temporaryRoom'];
 const isId = value => typeof value === 'string' && value.length === 64 && !/[^a-f0-9]/.test(value);
 const isTime = value => Number.isSafeInteger(value) && value > 0;
 
@@ -31,33 +33,46 @@ function isSignalPublicKey(value) {
   return key.length === 33 && key[0] === 0x05 && key.toString('base64url') === value;
 }
 
-function normalizeRecord(input) {
-  if (!input || typeof input !== 'object' || Array.isArray(input) || Object.keys(input).length !== fields.length ||
-      !fields.every(field => Object.hasOwn(input, field))) throw invalidRecord();
+function exactFields(input, keys) {
+  return input && typeof input === 'object' && !Array.isArray(input) && Object.keys(input).length === keys.length &&
+    keys.every(field => Object.hasOwn(input, field));
+}
+
+function normalizeRecord(input, temporary) {
+  if (!exactFields(input, temporary ? temporaryFields : fields)) throw invalidRecord();
   const { direction, localProfileId, localDeviceId, peerProfileId, peerDeviceId, requestId, requestDigest,
     expiresAtMs, peerRoot, peerSignalPublicKey, route } = input;
   const scope = { direction, localProfileId, localDeviceId, peerProfileId, requestId };
   contextKey(scope);
-  const routes = readPrivateContactCardRoutes([route]);
   if (![peerDeviceId, requestDigest].every(isId) || !isTime(expiresAtMs) ||
-      friendsProfileIdForRoot(peerRoot) !== peerProfileId || !isSignalPublicKey(peerSignalPublicKey) ||
-      !routes || !isId(routes[0].generationId)) throw invalidRecord();
-  return Object.freeze({ ...scope, peerDeviceId, requestDigest, expiresAtMs, peerRoot, peerSignalPublicKey, route: routes[0] });
+      friendsProfileIdForRoot(peerRoot) !== peerProfileId || !isSignalPublicKey(peerSignalPublicKey)) throw invalidRecord();
+  const common = { ...scope, peerDeviceId, requestDigest, expiresAtMs, peerRoot, peerSignalPublicKey };
+  if (temporary) {
+    const binding = input.temporaryRoom;
+    if (!exactFields(binding, ['serverId', 'authorityId', 'relayId', 'generationId'])) throw invalidRecord();
+    const { serverId, authorityId, relayId, generationId } = binding;
+    if (typeof serverId !== 'string' || serverId.length !== 32 || /[^a-f0-9]/.test(serverId) ||
+        ![authorityId, relayId, generationId].every(isId)) throw invalidRecord();
+    return Object.freeze({ ...common, temporaryRoom: Object.freeze({ serverId, authorityId, relayId, generationId }) });
+  }
+  const routes = readPrivateContactCardRoutes([route]);
+  if (!routes || !isId(routes[0].generationId)) throw invalidRecord();
+  return Object.freeze({ ...common, route: routes[0] });
 }
 
 function encode(record) {
   return JSON.stringify({ version: 1, ...record });
 }
 
-async function readStored(tx, key) {
-  const raw = await tx.getState(namespace, key);
+async function readStored(tx, key, temporary) {
+  const raw = await tx.getState(temporary ? temporaryNamespace : namespace, key);
   if (raw === null) return null;
   if (!Buffer.isBuffer(raw)) throw invalidRecord();
   try {
     if (raw.length > maxRecordBytes) throw invalidRecord();
     const text = utf8.decode(raw);
     const { version, ...input } = JSON.parse(text);
-    const record = normalizeRecord(input);
+    const record = normalizeRecord(input, temporary);
     if (version !== 1 || contextKey(record) !== key || text !== encode(record)) throw invalidRecord();
     return record;
   } catch {
@@ -71,15 +86,17 @@ async function readStored(tx, key) {
 // state. This records a verified route and public key, with current authorization
 // checked separately by any caller using the locator.
 async function saveFirstContactReturnFromTransaction(tx, input) {
-  const record = normalizeRecord(input);
+  const temporary = Object.hasOwn(input ?? {}, 'temporaryRoom');
+  const record = normalizeRecord(input, temporary);
   const key = contextKey(record);
   const serialized = encode(record);
-  const stored = await readStored(tx, key);
+  const stored = await readStored(tx, key, temporary);
   if (stored) return encode(stored) === serialized;
+  if (await readStored(tx, key, !temporary)) return false;
   const data = Buffer.from(serialized, 'utf8');
   try {
     if (data.length > maxRecordBytes) throw invalidRecord();
-    await tx.insertState(namespace, key, data);
+    await tx.insertState(temporary ? temporaryNamespace : namespace, key, data);
     return true;
   } finally {
     data.fill(0);
@@ -90,8 +107,12 @@ async function readFirstContactReturnFromTransaction(tx, scope, nowMs) {
   if (!isTime(nowMs)) throw invalidRecord();
   const key = contextKey(scope);
   const { localDeviceId } = scope;
-  const record = await readStored(tx, key);
-  return record && record.localDeviceId === localDeviceId && nowMs < record.expiresAtMs ? record : null;
+  const binding = scope.temporaryRoom;
+  const record = await readStored(tx, key, binding !== undefined);
+  if (!record || record.localDeviceId !== localDeviceId || nowMs >= record.expiresAtMs) return null;
+  if (binding !== undefined && (!exactFields(binding, Object.keys(record.temporaryRoom)) ||
+      !Object.entries(record.temporaryRoom).every(([field, value]) => binding[field] === value))) return null;
+  return record;
 }
 
 async function loadFirstContactReturn({ storage, nowMs, ...scope }) {

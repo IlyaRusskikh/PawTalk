@@ -34,10 +34,10 @@ function identity() {
   return { keys, root, profileId: friendsProfileIdForRoot(root) };
 }
 
-function signedCard(identity, route) {
+function signedCard(identity, route, purpose = route ? 'friend-request' : 'identity-only') {
   const { card, frame } = preparePrivateContactCard({
     profileId: identity.profileId, profileRoot: identity.root,
-    purpose: route ? 'friend-request' : 'identity-only', routes: route ? [route] : [],
+    purpose, routes: route ? [route] : [],
     expiresAtMs: now + 600_000, maxLifetimeMs: 86400_000, clock: () => now,
     readRouteDisclosure: () => ({ profileId: identity.profileId, observedAtMs: now,
       routes: [{ route, disclose: true, use: true, validUntilMs: now + 600_000 }] }),
@@ -45,12 +45,13 @@ function signedCard(identity, route) {
   return { ...card, signature: sign(null, Buffer.from(frame), identity.keys.privateKey).toString('base64url') };
 }
 
-function example() {
+function example(temporary = false) {
   const sender = identity();
   const recipient = identity();
   const local = { profileId: sender.profileId, deviceId: id(1), registrationId: 17 };
   const route = { relayId: id(2), generationId: id(3), origin: 'https://relay.pawtalk.net', tlsFingerprint: id(4) };
-  const card = signedCard(recipient, route);
+  if (temporary) route.origin = 'https://192.168.10.2:8443';
+  const card = temporary ? signedCard(recipient, undefined, 'friend-request') : signedCard(recipient, route);
   const senderCard = signedCard(sender);
   const { proof, frame } = preparePrivateFriendRequest({
     requestId: id(5), senderProfileId: sender.profileId, senderRoot: sender.root, recipientProfileId: recipient.profileId,
@@ -62,6 +63,7 @@ function example() {
     relayId: route.relayId, generationId: route.generationId, friendCode: Buffer.alloc(32, 39).toString('base64url'),
     proof: { ...proof, signature: sign(null, Buffer.from(frame), sender.keys.privateKey).toString('base64url') },
     peerCard: card, expectedPairRevision: 0, admissionExpiresAtMs: now + 480_000, issuedNotBeforeMs: now - 500,
+    ...(temporary && { temporaryRoom: { serverId: 'b'.repeat(32), endpointId: id(10), authorityId: id(11) } }),
   };
   const device = { peerProfileId: recipient.profileId, deviceId: intent.peerDeviceId,
     rosterHead: id(7), deviceKey: recipient.root, expiresAtMs: now + 30_000 };
@@ -116,7 +118,7 @@ function transport(setup, native = false, injectedPriorAuthority = true) {
   const rosterProof = Object.freeze({ fixture: 'signed roster verification is exercised in its own suite' });
   const signedPreKey = Object.freeze({ expiresAtMs: now + 25_000 });
 
-  function worker(storage) {
+  function worker(storage, overrides = {}) {
     return createFirstContactRequestWorker({
       api: {}, local, storage, policy: 'community-members', maximumRequests: 8, now: () => time,
       acquireRoute({ route: selected, local: acting, peerProfileId }) {
@@ -217,7 +219,7 @@ function transport(setup, native = false, injectedPriorAuthority = true) {
         };
         return Object.assign(seal, { peerSignalPublicKey });
       },
-      async openMailbox({ origin, expected, signChallenge, withHandshakeSend }) {
+      async openMailbox({ origin, expected, signChallenge, withHandshakeSend, openTLS }) {
         assert.equal(origin, route.origin);
         assert.deepEqual(expected, { relayId: route.relayId, generationId: route.generationId,
           fingerprint: route.tlsFingerprint, profileId: local.profileId, deviceId: local.deviceId, rosterHead: id(8), scopes: 1 });
@@ -232,6 +234,10 @@ function transport(setup, native = false, injectedPriorAuthority = true) {
           await signChallenge({});
           await write('finish');
           assert.equal(localHeld, false);
+        } else if (intent.temporaryRoom) {
+          assert.equal(typeof openTLS, 'function');
+          await withHandshakeSend(() => { trace.push('temporary-handshake'); });
+          await signChallenge({});
         } else assert.equal(withHandshakeSend, undefined);
         return {
           async claimSignalPreKey(args, { withSend }) {
@@ -266,6 +272,7 @@ function transport(setup, native = false, injectedPriorAuthority = true) {
           close() { counts.close++; },
         };
       },
+      ...overrides,
     });
   }
   return { worker, counts, packets, sealedCrossings, trace, publish: () => { hasPreKey = true; },
@@ -283,6 +290,49 @@ function transport(setup, native = false, injectedPriorAuthority = true) {
     beforeSenderProof(callback) { beforeSenderProof = callback; },
     setTime(value) { time = value; } };
 }
+
+test('a temporary request uses only its explicit route lease and preserves the exact retry', async t => {
+  const setup = example(true);
+  const { intent, route, local } = setup;
+  const requestId = intent.proof.requestId;
+  const storage = openStorage(intent.localProfileId, ':memory:');
+  t.after(() => storage.close());
+  const relay = transport(setup);
+  const signal = new AbortController().signal;
+  const openTLS = () => assert.fail('transport fixture must not open a real socket');
+  let generationId = id(20);
+  const { serverId, endpointId, authorityId } = intent.temporaryRoom;
+  const select = {
+    acquireRoute() { assert.fail('temporary requests must never select a public route'); },
+    acquireTemporaryRoute(args) {
+      assert.deepEqual(args, { serverId, expected: { endpointId, authorityId, relayId: route.relayId, generationId: route.generationId },
+        local, peerProfileId: intent.peerProfileId, signal });
+      return { route: { ...route, generationId }, endpointId, authorityId, rosterHead: id(8),
+        expiresAtMs: now + 50_000, requireCurrent: () => true, signal, openTLS,
+        signChallenge() {}, withAuthority: work => work(() => true), release() {} };
+    },
+  };
+  assert.deepEqual(await queueFirstContactRequest({ storage, intent, now: () => now + 1 }), { status: 'saved', requestId });
+  assert.deepEqual(await relay.worker(storage, { acquireRoute: select.acquireRoute }).resume({ requestId, signal }),
+    { status: 'route-unavailable' });
+  const worker = relay.worker(storage, select);
+  assert.deepEqual(await worker.resume({ requestId, signal }), { status: 'route-unavailable' });
+  assert.equal(relay.counts.claim, 0);
+  generationId = route.generationId;
+  relay.publish();
+  relay.pause();
+  assert.deepEqual(await worker.resume({ requestId, signal }), { status: 'retry', requestId });
+  const scope = { storage, direction: 'outgoing', localProfileId: local.profileId, localDeviceId: local.deviceId,
+    peerProfileId: intent.peerProfileId, requestId, nowMs: now + 1 };
+  assert.equal(await loadFirstContactReturn(scope), null);
+  const temporaryRoom = { serverId, authorityId, relayId: route.relayId, generationId };
+  assert.deepEqual((await loadFirstContactReturn({ ...scope, temporaryRoom })).temporaryRoom, temporaryRoom);
+  relay.resumeIngress();
+  assert.equal((await worker.resume({ requestId, signal })).status, 'relay-accepted');
+  assert.equal(relay.counts.claim, 1);
+  assert.equal(relay.counts.seal, 1);
+  assert.deepEqual(relay.packets[0], relay.packets[1]);
+});
 
 test('a busy prekey claim keeps the first-contact intent eligible without committing Signal state', async () => {
   const setup = example();

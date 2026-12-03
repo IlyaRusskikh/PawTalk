@@ -110,6 +110,28 @@ test('a failing caller transaction rolls back the locator together with adjacent
   });
 });
 
+test('a temporary return locator requires exact local authority and cannot replace a public locator', async t => {
+  const publicRecord = example();
+  const { route, ...common } = publicRecord;
+  const temporaryRoom = { serverId: 'a'.repeat(32), authorityId: id(10), relayId: route.relayId, generationId: route.generationId };
+  const record = { ...common, temporaryRoom };
+  const scope = scopeOf(record);
+  const storage = openStorage(record.localProfileId);
+  t.after(() => storage.close());
+  const save = context => storage.transaction(tx => saveFirstContactReturnFromTransaction(tx, context));
+  const load = binding => loadFirstContactReturn({ storage, ...scope, temporaryRoom: binding, nowMs: now });
+  assert.equal(await save(record), true);
+  assert.equal(await save(record), true);
+  assert.equal(await save(publicRecord), false);
+  assert.equal(await load(undefined), null);
+  assert.equal(await load(true), null);
+  assert.equal(await load({ ...temporaryRoom, authorityId: id(11) }), null);
+  assert.equal(await load({ ...temporaryRoom, generationId: id(12) }), null);
+  assert.deepEqual(await load(temporaryRoom), record);
+  await assert.rejects(save({ ...record, temporaryRoom: { ...temporaryRoom, origin: 'https://192.168.1.1' } }),
+    /Invalid first-contact return context/);
+});
+
 test('strict writes reject extra credentials, unbound roots, malformed Signal keys, and unsafe routes', async t => {
   const record = example();
   const storage = openStorage(record.localProfileId);

@@ -121,6 +121,30 @@ test('a new verified request reclaims expired slots but retains a live request',
   assert.deepEqual((await listFirstContactIntents({ storage, localProfileId })).map(row => row.requestId), [id(32), id(33)]);
 });
 
+test('a temporary-room request has isolated storage and cannot replace a public request', async t => {
+  const normal = intentFixture();
+  const { localProfileId } = normal;
+  const { storage } = fixture(t, localProfileId);
+  const readPublic = () => storage.transaction(tx => tx.getState(namespace, localProfileId));
+  const temporary = structuredClone(normal);
+  temporary.peerCard.routes = [];
+  temporary.temporaryRoom = { serverId: 'c'.repeat(32), endpointId: id(89), authorityId: id(90) };
+  await saveFirstContactIntent({ storage, intent: normal });
+  const publicBytes = await readPublic();
+
+  assert.equal((await saveFirstContactIntent({ storage, intent: temporary })).status, 'intent-conflict');
+  temporary.proof.requestId = id(7);
+  assert.equal((await saveFirstContactIntent({ storage, intent: temporary })).status, 'saved');
+  assert.deepEqual(await readPublic(), publicBytes);
+  assert.deepEqual(await loadFirstContactIntent({ storage, localProfileId, requestId: id(7) }), temporary);
+  const listed = await listFirstContactIntents({ storage, localProfileId });
+  assert.deepEqual(listed.map(item => item.requestId), [id(6), id(7)]);
+  assert.ok(listed.every(item => !Object.hasOwn(item, 'temporaryRoom')));
+  await assert.rejects(saveFirstContactIntent({ storage, intent: { ...temporary, peerCard: normal.peerCard } }));
+  assert.equal(await clearFirstContactIntent({ storage, intent: temporary }), true);
+  assert.deepEqual(await readPublic(), publicBytes);
+});
+
 test('concurrent exact repeats converge and a conflict cannot clear a saved request', async t => {
   const intent = intentFixture();
   const { localProfileId, proof: { requestId } } = intent;

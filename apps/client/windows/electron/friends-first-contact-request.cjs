@@ -33,6 +33,9 @@ async function verifyIntent(intent, nowMs) {
   if (card.status !== 'verified-card' || card.identity.purpose !== 'friend-request') {
     return { status: 'invalid-contact-card' };
   }
+  if (intent.temporaryRoom) return card.identity.routes.length === 0
+    ? { status: 'valid', pinnedRoot: card.identity.profileRoot, expiresAtMs }
+    : { status: 'invalid-contact-card' };
   const route = card.identity.routes.find(item => item.relayId === intent.relayId && item.generationId === intent.generationId);
   return route ? { status: 'valid', route, pinnedRoot: card.identity.profileRoot, expiresAtMs } : { status: 'route-unavailable' };
 }
@@ -47,11 +50,13 @@ async function queueFirstContactRequest({ storage, intent, now = Date.now }) {
 }
 
 function bindRoute(intent, route, localRosterHead, device) {
+  const temporary = intent.temporaryRoom;
   return createHash('sha256').update(signatureFrame('pawtalk-friends-first-contact-outbox-route-v1',
     intent.localDeviceId, intent.peerDeviceId, route.relayId, route.generationId, route.origin,
     route.tlsFingerprint, localRosterHead, device.rosterHead, device.deviceKey, intent.proof.signature,
     String(intent.issuedNotBeforeMs), String(intent.admissionExpiresAtMs),
-    createHash('sha256').update(intent.friendCode).digest('hex'))).digest('hex');
+    createHash('sha256').update(intent.friendCode).digest('hex'),
+    ...(temporary ? [temporary.serverId, temporary.endpointId, temporary.authorityId] : []))).digest('hex');
 }
 
 function staleAuthority() {
@@ -62,7 +67,7 @@ function staleAuthority() {
 // through an authorized directory. acquireRoute returns {rosterHead,
 // expiresAtMs, requireCurrent, signChallenge, release}. verifyPending may
 // only inspect local authorization while the roster lock is held.
-function createFirstContactRequestWorker({ api, local, storage, rosters, acquireRoute, readRosterProof,
+function createFirstContactRequestWorker({ api, local, storage, rosters, acquireRoute, acquireTemporaryRoute, readRosterProof,
   readSenderCard, readSenderSignalProof, policy, maximumRequests, verifyPending, openMailbox = openRelayMailbox,
   createSealer = createFirstContactSignalSealer, now = Date.now }) {
   const sender = Object.freeze({ profileId: local.profileId, deviceId: local.deviceId, registrationId: local.registrationId });
@@ -94,7 +99,8 @@ function createFirstContactRequestWorker({ api, local, storage, rosters, acquire
       }
       const checked = await verifyIntent(intent, readTime());
       if (checked.status !== 'valid') return { status: checked.status };
-      const { route, pinnedRoot, expiresAtMs } = checked;
+      const { pinnedRoot, expiresAtMs } = checked;
+      const temporary = intent.temporaryRoom;
       const { peerProfileId, peerDeviceId } = intent;
       const scope = { localProfileId: sender.profileId, peerProfileId, type: 'request', requestId };
       const snapshot = await pairs.readPair(sender.profileId, peerProfileId);
@@ -103,13 +109,23 @@ function createFirstContactRequestWorker({ api, local, storage, rosters, acquire
       const pair = snapshot?.pair;
       // Exactly one newly received, still pending request may have raced this
       // intent. The protected writer must still verify that request and route.
-      if (pair?.revision === expectedPairRevision + 1 && pair.friendSinceMs === null &&
+      if (!temporary && pair?.revision === expectedPairRevision + 1 && pair.friendSinceMs === null &&
           pair.closedThroughMs < intent.proof.issuedAtMs && pair.requests.some(row => row.status === 'pending' &&
             row.senderProfileId === peerProfileId && row.expiresAtMs > readTime())) {
         expectedPairRevision = pair.revision;
       }
 
-      lease = await acquireRoute({ route, local: sender, peerProfileId, signal });
+      if (temporary) {
+        const { serverId, endpointId, authorityId } = temporary;
+        const expected = { endpointId, authorityId, relayId: intent.relayId, generationId: intent.generationId };
+        lease = await acquireTemporaryRoute?.({ serverId, expected, local: sender, peerProfileId, signal });
+        if (lease?.authorityId !== authorityId || lease.endpointId !== endpointId || lease.route?.relayId !== intent.relayId ||
+            lease.route.generationId !== intent.generationId || typeof lease.withAuthority !== 'function' ||
+            typeof lease.openTLS !== 'function') return { status: 'route-unavailable' };
+      } else {
+        lease = await acquireRoute({ route: checked.route, local: sender, peerProfileId, signal });
+      }
+      const route = temporary ? lease.route : checked.route;
       if (!id(lease?.rosterHead) || !time(lease.expiresAtMs) ||
           typeof lease.requireCurrent !== 'function' || typeof lease.signChallenge !== 'function' ||
           (lease.withCurrent !== undefined && typeof lease.withCurrent !== 'function') ||
@@ -124,6 +140,7 @@ function createFirstContactRequestWorker({ api, local, storage, rosters, acquire
           const current = () => live(deadline) && requireAuthority() === true;
           return current() ? work(current) : null;
         };
+        if (temporary) return lease.withAuthority(authorized);
         return lease.withCurrent ? lease.withCurrent(authorized) : authorized(() => true);
       }
       const withRoute = work => withLocal(routeDeadline, work);
@@ -150,8 +167,9 @@ function createFirstContactRequestWorker({ api, local, storage, rosters, acquire
         const signed = await lease.signChallenge(input);
         if (!live(routeDeadline)) throw staleAuthority();
         return signed;
-      }, ...(lease.withCurrent && { withHandshakeSend: beforeLookup }),
-      signal: lease.policySignal ? AbortSignal.any([signal, lease.policySignal]) : signal });
+      }, ...((temporary || lease.withCurrent) && { withHandshakeSend: beforeLookup }),
+      ...(temporary && { openTLS: lease.openTLS }),
+      signal: temporary ? lease.signal : lease.policySignal ? AbortSignal.any([signal, lease.policySignal]) : signal });
       if (!live(routeDeadline)) return { status: 'authority-expired' };
 
       const record = await readRosterProof({ route, mailbox, pinnedRoot, localProfileId: sender.profileId, peerProfileId, peerDeviceId,
@@ -222,7 +240,7 @@ function createFirstContactRequestWorker({ api, local, storage, rosters, acquire
         } };
         const prepared = await stageOutgoingFriendProof({ ...packetArgs, storage: protectedStorage,
           expectedPairRevision, authorityExpiresAtMs: commitDeadline,
-          readPendingDeadline: verifyPending ? undefined : (tx, pending) => readCrossedRequestDeadline(tx, {
+          readPendingDeadline: temporary || verifyPending ? undefined : (tx, pending) => readCrossedRequestDeadline(tx, {
             localProfileId: sender.profileId, localDeviceId: sender.deviceId, peerProfileId, peerDeviceId, peerRoot: pinnedRoot,
             peerSignalPublicKey: sealer.peerSignalPublicKey, direction: 'incoming', pending, readTime,
           }),
@@ -231,13 +249,15 @@ function createFirstContactRequestWorker({ api, local, storage, rosters, acquire
             const saved = await saveFirstContactReturnFromTransaction(info.tx, {
               direction: 'outgoing', localProfileId: sender.profileId, localDeviceId: sender.deviceId,
               peerProfileId, peerDeviceId, peerRoot: pinnedRoot, peerSignalPublicKey: sealer.peerSignalPublicKey,
-              route, requestId, requestDigest: info.requestDigest, expiresAtMs: info.expiresAtMs,
+              ...(temporary ? { temporaryRoom: { serverId: temporary.serverId, authorityId: temporary.authorityId,
+                relayId: route.relayId, generationId: route.generationId } } : { route }),
+              requestId, requestDigest: info.requestDigest, expiresAtMs: info.expiresAtMs,
             });
             if (!saved) throw new Error('Conflicting first-contact response route');
             return ciphertext;
           }, input: {
             ...scope, localRoot: intent.proof.senderRoot, peerCard: intent.peerCard, proof: intent.proof,
-            maxCardLifetimeMs: contactCardLifetimeMs, policy, maximumRequests, authorizePending: verifyPending,
+            maxCardLifetimeMs: contactCardLifetimeMs, policy, maximumRequests, authorizePending: temporary ? undefined : verifyPending,
             admission: { proofKind: 'targeted-friend-code', senderProfileId: sender.profileId,
               recipientProfileId: peerProfileId, issuedNotBeforeMs: intent.issuedNotBeforeMs,
               expiresAtMs: intent.admissionExpiresAtMs },

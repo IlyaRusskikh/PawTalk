@@ -6,6 +6,7 @@ const { preparePrivateFriendRequest } = require('./friends-request-proof.cjs');
 const { friendsProfileIdForRoot } = require('./friends-root-public.cjs');
 
 const namespace = 'friends-first-contact-intent';
+const temporaryNamespace = 'friends-temp-contact-intent';
 const maxIntents = 32;
 const maxIntentBytes = 10 * 1024;
 const maxIndexBytes = maxIntents * (maxIntentBytes + 1) + 32;
@@ -15,6 +16,7 @@ const intentFields = [
 ];
 const proofFields = ['requestId', 'senderProfileId', 'senderRoot', 'recipientProfileId', 'issuedAtMs', 'expiresAtMs', 'signature'];
 const cardFields = ['version', 'profileId', 'profileRoot', 'issuedAtMs', 'expiresAtMs', 'purpose', 'routes', 'signature'];
+const temporaryFields = [...intentFields, 'temporaryRoom'];
 const isId = value => typeof value === 'string' && value.length === 64 && !/[^a-f0-9]/.test(value);
 const isTime = value => Number.isSafeInteger(value) && value > 0;
 
@@ -58,8 +60,8 @@ function readCard(card, peerProfileId) {
   return Object.freeze({ version, profileId, profileRoot, issuedAtMs, expiresAtMs, purpose, routes, signature });
 }
 
-function readIntent(input) {
-  if (!hasExactFields(input, intentFields)) throw invalidIntent();
+function readIntent(input, temporary) {
+  if (!hasExactFields(input, temporary ? temporaryFields : intentFields)) throw invalidIntent();
   const { localProfileId, localDeviceId, peerProfileId, peerDeviceId, relayId, generationId,
     friendCode, expectedPairRevision, admissionExpiresAtMs, issuedNotBeforeMs } = input;
   if (![localProfileId, localDeviceId, peerProfileId, peerDeviceId, relayId, generationId].every(isId) ||
@@ -70,9 +72,17 @@ function readIntent(input) {
   }
   const proof = readProof(input.proof, localProfileId, peerProfileId);
   const peerCard = readCard(input.peerCard, peerProfileId);
+  let temporaryRoom;
+  if (temporary) {
+    const binding = input.temporaryRoom;
+    if (!hasExactFields(binding, ['serverId', 'endpointId', 'authorityId']) || typeof binding.serverId !== 'string' ||
+        binding.serverId.length !== 32 || /[^a-f0-9]/.test(binding.serverId) || ![binding.endpointId, binding.authorityId].every(isId) ||
+        peerCard.purpose !== 'friend-request' || peerCard.routes.length !== 0) throw invalidIntent();
+    temporaryRoom = Object.freeze({ serverId: binding.serverId, endpointId: binding.endpointId, authorityId: binding.authorityId });
+  }
   if (proof.issuedAtMs < issuedNotBeforeMs || proof.issuedAtMs >= admissionExpiresAtMs) throw invalidIntent();
   const intent = Object.freeze({ localProfileId, localDeviceId, peerProfileId, peerDeviceId, relayId, generationId,
-    friendCode, proof, peerCard, expectedPairRevision, admissionExpiresAtMs, issuedNotBeforeMs });
+    friendCode, proof, peerCard, expectedPairRevision, admissionExpiresAtMs, issuedNotBeforeMs, ...(temporary && { temporaryRoom }) });
   if (Buffer.byteLength(JSON.stringify(intent), 'utf8') > maxIntentBytes) throw invalidIntent();
   return intent;
 }
@@ -83,8 +93,8 @@ function encode(intents) {
 
 // The profile-owned bounded index and its records share a single protected
 // row. Restart discovery observes exactly the same commit as intent creation.
-async function readProfile(tx, profileId) {
-  const raw = await tx.getState(namespace, profileId);
+async function readProfile(tx, profileId, temporary = false) {
+  const raw = await tx.getState(temporary ? temporaryNamespace : namespace, profileId);
   if (raw === null) return [];
   try {
     if (raw.length > maxIndexBytes) throw invalidIntent();
@@ -96,7 +106,7 @@ async function readProfile(tx, profileId) {
     const intents = [];
     let previous = '';
     for (const input of index.intents) {
-      const intent = readIntent(input);
+      const intent = readIntent(input, temporary);
       if (intent.localProfileId !== profileId || intent.proof.requestId <= previous) throw invalidIntent();
       previous = intent.proof.requestId;
       intents.push(intent);
@@ -116,14 +126,15 @@ async function readProfile(tx, profileId) {
   }
 }
 
-async function writeProfile(tx, profileId, intents) {
+async function writeProfile(tx, profileId, intents, temporary) {
+  const key = temporary ? temporaryNamespace : namespace;
   if (intents.length === 0) {
-    await tx.removeState(namespace, profileId);
+    await tx.removeState(key, profileId);
     return;
   }
   const encoded = encode(intents);
   try {
-    await tx.putState(namespace, profileId, encoded);
+    await tx.putState(key, profileId, encoded);
   } finally {
     encoded.fill(0);
   }
@@ -138,28 +149,35 @@ function expiration(intent) {
 }
 
 async function saveFirstContactIntent({ storage, intent: input, now }) {
-  const intent = readIntent(input);
+  const temporary = Object.hasOwn(input ?? {}, 'temporaryRoom');
+  const intent = readIntent(input, temporary);
   const requestId = intent.proof.requestId;
   return storage.transaction(async tx => {
-    let intents = await readProfile(tx, intent.localProfileId);
+    let intents = await readProfile(tx, intent.localProfileId, temporary);
+    let other = await readProfile(tx, intent.localProfileId, !temporary);
     if (now) {
       const current = now();
       if (!isTime(current) || expiration(intent) <= current) return { status: 'intent-expired' };
       intents = intents.filter(record => expiration(record) > current);
+      const live = other.filter(record => expiration(record) > current);
+      if (live.length !== other.length) await writeProfile(tx, intent.localProfileId, live, !temporary);
+      other = live;
     }
     const existing = intents.find(record => record.proof.requestId === requestId);
     if (existing) return { status: sameIntent(existing, intent) ? 'already-saved' : 'intent-conflict', requestId };
-    if (intents.length >= maxIntents) return { status: 'intent-capacity', requestId };
+    if (other.some(record => record.proof.requestId === requestId)) return { status: 'intent-conflict', requestId };
+    if (intents.length + other.length >= maxIntents) return { status: 'intent-capacity', requestId };
     const index = intents.findIndex(record => record.proof.requestId > requestId);
     intents.splice(index === -1 ? intents.length : index, 0, intent);
-    await writeProfile(tx, intent.localProfileId, intents);
+    await writeProfile(tx, intent.localProfileId, intents, temporary);
     return { status: 'saved', requestId };
   });
 }
 
 async function readFirstContactIntentFromTransaction(tx, { localProfileId, requestId }) {
   if (!isId(localProfileId) || !isId(requestId)) throw invalidIntent();
-  return (await readProfile(tx, localProfileId)).find(record => record.proof.requestId === requestId) ?? null;
+  const publicIntent = (await readProfile(tx, localProfileId)).find(record => record.proof.requestId === requestId);
+  return publicIntent ?? (await readProfile(tx, localProfileId, true)).find(record => record.proof.requestId === requestId) ?? null;
 }
 
 async function loadFirstContactIntent({ storage, localProfileId, requestId }) {
@@ -168,20 +186,22 @@ async function loadFirstContactIntent({ storage, localProfileId, requestId }) {
 
 async function listFirstContactIntents({ storage, localProfileId }) {
   if (!isId(localProfileId)) throw invalidIntent();
-  return storage.transaction(async tx => (await readProfile(tx, localProfileId)).map(intent => Object.freeze({
+  return storage.transaction(async tx => [...await readProfile(tx, localProfileId), ...await readProfile(tx, localProfileId, true)]
+    .sort((left, right) => left.proof.requestId.localeCompare(right.proof.requestId)).map(intent => Object.freeze({
     requestId: intent.proof.requestId, peerProfileId: intent.peerProfileId, peerDeviceId: intent.peerDeviceId,
     expiresAtMs: expiration(intent),
   })));
 }
 
 async function clearFirstContactIntent({ storage, intent: input }) {
-  const intent = readIntent(input);
+  const temporary = Object.hasOwn(input ?? {}, 'temporaryRoom');
+  const intent = readIntent(input, temporary);
   return storage.transaction(async tx => {
-    const intents = await readProfile(tx, intent.localProfileId);
+    const intents = await readProfile(tx, intent.localProfileId, temporary);
     const index = intents.findIndex(record => record.proof.requestId === intent.proof.requestId);
     if (index === -1 || !sameIntent(intents[index], intent)) return false;
     intents.splice(index, 1);
-    await writeProfile(tx, intent.localProfileId, intents);
+    await writeProfile(tx, intent.localProfileId, intents, temporary);
     return true;
   });
 }
