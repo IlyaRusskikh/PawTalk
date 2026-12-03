@@ -1675,6 +1675,7 @@ test('automatic thumbnails yield to manual preview and stay in the current frien
     read: async () => ({ address: target, manifest: { file: { kind: 'image' } } }),
     preview: async () => original, thumbnail,
   });
+  assert.equal((await service.conversation({ peerId: contact.id })).status, 'ready');
   const result = service.previewAttachment(automatic, () => true);
   const signal = await entered.promise;
   assert.deepEqual(await service.previewAttachment(automatic, () => true), { status: 'unavailable' });
@@ -1688,6 +1689,41 @@ test('automatic thumbnails yield to manual preview and stay in the current frien
   await setup.setFriend(contact, null, true);
   assert.deepEqual(await service.previewAttachment(automatic, () => true), { status: 'none' });
   assert.equal(thumbnail.mock.callCount(), 2);
+});
+
+test('switching conversations aborts automatic decoding and discards a late poster', async t => {
+  const setup = conversationFixture(t);
+  const first = setup.peer();
+  const next = setup.peer();
+  await setup.setFriend(first, 40);
+  await setup.setFriend(next, 40);
+  const input = { peerId: first.id, messageId, thumbnail: true };
+  const entered = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  const bytes = Uint8Array.of(7).buffer;
+  const thumbnail = t.mock.fn(async ({ signal, requireCurrent }) => {
+    entered.resolve({ signal, requireCurrent });
+    await resume.promise;
+    return { mediaType: 'image/png', bytes };
+  });
+  const service = setup.start(undefined, {
+    directory: () => 'protected media',
+    read: async () => ({ address: input, manifest: { file: { kind: 'video' } } }),
+    thumbnail,
+  });
+  assert.deepEqual(await service.previewAttachment(input, () => true), { status: 'none' });
+  assert.equal((await service.conversation({ peerId: first.id })).status, 'ready');
+  const pending = service.previewAttachment(input, () => true);
+  const scope = await entered.promise;
+  assert.equal(scope.requireCurrent(), true);
+  assert.equal((await service.conversation({ peerId: next.id })).status, 'ready');
+  assert.equal(scope.signal.aborted, true);
+  assert.equal(scope.requireCurrent(), false);
+  resume.resolve();
+  assert.deepEqual(await pending, { status: 'locked' });
+  assert.deepEqual([...new Uint8Array(bytes)], [0]);
+  assert.deepEqual(await service.previewAttachment(input, () => true), { status: 'none' });
+  assert.equal(thumbnail.mock.callCount(), 1);
 });
 
 test('an attachment token queues the native file after modal refocus without touching draft or text authority', async t => {

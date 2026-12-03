@@ -675,6 +675,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
   let attachmentTransfer;
   let thumbnailAction = false;
   let thumbnailTransfer;
+  let thumbnailAudience;
   let attachmentAudience;
   let attachmentSlot;
   let attachmentAudienceGeneration = 0;
@@ -1123,7 +1124,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     attachmentSlot = undefined;
     if (!preserveGallery) void attachmentFiles?.galleryDraft?.clear();
     attachmentTransfer?.abort();
-    thumbnailTransfer?.abort();
+    clearThumbnailAudience();
     deliverySlot = undefined;
     return retireCurrentStore();
   }
@@ -1413,19 +1414,26 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
 
   async function previewAttachmentFromHistory(selection, documentIsCurrent) {
     const epoch = revision;
+    const audience = selection.thumbnail ? thumbnailAudience : undefined;
     let controller;
     let preview;
     let handedOff = false;
     try {
       if (!documentIsCurrent()) return { status: 'locked' };
+      if (selection.thumbnail && audience?.peerId !== selection.peerId) return { status: 'none' };
       const lease = await acquireAttachmentStore(epoch);
       if (selection.thumbnail && attachmentAction) return { status: 'unavailable' };
+      if (audience && (thumbnailAudience !== audience || audience.profileId !== lease.profileId)) return { status: 'none' };
       controller = new AbortController();
       if (selection.thumbnail) thumbnailTransfer = controller;
       else attachmentTransfer = controller;
       const { signal } = controller;
-      const requireCurrent = () => !signal.aborted && current === lease && allowed(epoch) && documentIsCurrent();
+      const requireCurrent = () => !signal.aborted && current === lease && allowed(epoch) && documentIsCurrent() &&
+        (!audience || thumbnailAudience === audience);
       const stored = await withStoredAttachment(lease, selection, requireCurrent);
+      if (audience && (audience.friendSinceMs !== stored.friendSinceMs || audience.pairRevision !== stored.pairRevision)) {
+        return { status: 'none' };
+      }
       const { address, manifest, archivedSealed } = stored;
       const originalStamp = attachmentStamp(stored);
       // Decryption and image validation do not hold the protected writer.
@@ -1522,7 +1530,13 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     }
   }
 
+  function clearThumbnailAudience() {
+    thumbnailAudience = undefined;
+    thumbnailTransfer?.abort();
+  }
+
   function clearAttachmentAudience() {
+    clearThumbnailAudience();
     attachmentAudience?.galleryController?.abort();
     attachmentAudience = undefined;
     attachmentSlot = undefined;
@@ -1935,6 +1949,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     if (sendSlot?.peerId === peerId) revokeSend();
     if (deliverySlot?.peerId === peerId) deliverySlot = undefined;
     if (attachmentAudience?.peerId === peerId) clearAttachmentAudience();
+    else if (thumbnailAudience?.peerId === peerId) clearThumbnailAudience();
   }
 
   function runRequestJob(lease, epoch, run, allowDelivery = false) {
@@ -3450,6 +3465,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         }
       } else if (conversation) {
         if (!seek) {
+          clearThumbnailAudience();
           clearLinkPreviewDraft();
           deliverySlot = undefined;
           attachmentSlot = undefined;
@@ -3581,6 +3597,9 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
           if (projection.canReply) payload.canReply = true;
         }
         const attachmentToken = issueAttachmentToken(profileId, payload.peerId, projection.friendSinceMs, projection.pairRevision);
+        if (typeof attachmentFiles?.thumbnail === 'function') {
+          thumbnailAudience = { profileId, peerId: payload.peerId, friendSinceMs: projection.friendSinceMs, pairRevision: projection.pairRevision };
+        }
         if (attachmentToken !== undefined) {
           payload.attachmentToken = attachmentToken;
           if (galleryQueueEnabled()) payload.canSendGallery = true;

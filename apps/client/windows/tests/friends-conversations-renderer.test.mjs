@@ -3538,7 +3538,7 @@ async function run() {
   check(thumbnailImages().length === 1 && !attachmentRow(outgoingThumbnail).querySelector('.friends-attachment-thumbnail') &&
     previewRequests.length === thumbRequests + 4, 'The automatic lane exceeded four rows or retried unavailable images');
 
-  const imageThumbnails = () => button('Миниатюры изображений');
+  const imageThumbnails = () => button('Миниатюры фото и видео');
   check(imageThumbnails()?.getAttribute('aria-pressed') === 'true', 'Thumbnail display lacked its session control');
   imageThumbnails().click();
   await until(() => !thumbnailImages().length && !inline.hasAttribute('src'), 'Turning off thumbnails retained image data');
@@ -5326,7 +5326,7 @@ async function runFriendsVideoActions() {
     Object.defineProperty(target, name, { configurable:true, value });
     restores.push(() => original ? Object.defineProperty(target, name, original) : delete target[name]);
   }
-  const opens = [], reads = [], saves = [], urls = [], revoked = [], played = [], cleared = [];
+  const opens = [], reads = [], posters = [], saves = [], urls = [], revoked = [], played = [], cleared = [];
   const clears = new Set();
   const bytes = [0, 0, 0, 20, 102, 116, 121, 112];
   const messageId = 'c'.repeat(64);
@@ -5348,7 +5348,12 @@ async function runFriendsVideoActions() {
     list: () => { throw Error('Video opened an unrelated list'); },
     read: () => { throw Error('Video opened unrelated history'); },
     open: (...args) => deferred(opens, args),
-    previewAttachment: (...args) => deferred(reads, args),
+    previewAttachment: (...args) => {
+      if (!args[0]?.thumbnail) return deferred(reads, args);
+      posters.push(args[0]);
+      const bytes = Uint8Array.from(atob('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII='), char => char.charCodeAt(0));
+      return Promise.resolve({ status:'ready', mediaType:'image/png', bytes:bytes.buffer });
+    },
     saveAttachment: (...args) => deferred(saves, args),
     runConversationOperation: operation => operation(),
     onClear(callback) { clears.add(callback); return () => clears.delete(callback); },
@@ -5384,6 +5389,12 @@ async function runFriendsVideoActions() {
     check(viewButton(webm.name) && viewButton(photo.name) && !viewButton('Remote.mp4') && !viewButton('Wrong suffix.webm') &&
       !viewButton('Not a video.mp4') && !viewButton('Too large.mp4') && reads.length === 0 && !dialog(),
       'Video read ran before explicit open or offered an invalid local asset');
+    await until(() => row(mp4.name)?.querySelector('.friends-attachment-thumbnail')?.naturalWidth === 1 &&
+      row(webm.name)?.querySelector('.friends-attachment-thumbnail')?.naturalWidth === 1,
+    'Local MP4 and WebM did not show their authorized posters');
+    check(posters.length === 2 && posters.every(item => item.peerId === peerId && item.messageId === messageId) &&
+      posters.some(item => item.direction === 'outgoing') && reads.length === 0 && urls.length === 0,
+    'Automatic posters fetched a remote or invalid original or mixed directions');
     trigger.click();
     const incoming = await request(reads, 0, [{ peerId, messageId }]);
     const good = new Uint8Array(bytes);

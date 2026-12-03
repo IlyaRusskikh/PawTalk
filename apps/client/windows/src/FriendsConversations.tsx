@@ -300,9 +300,10 @@ function attachmentAvailability(item: HistoryItem | undefined, time: number) {
 
 function thumbnailKey(peerId: string, item: HistoryItem) {
   const file = item.attachment;
-  return file?.kind === 'image' && item.attachmentDownload === undefined &&
-    file.bytes > 0 && file.bytes <= thumbnailSourceLimit && previewImageTypes.has(file.mediaType)
-    ? JSON.stringify([peerId, historyKey(item), file.name, file.bytes, file.mediaType]) : null;
+  if (!file || item.attachmentDownload !== undefined || !Number.isSafeInteger(file.bytes) ||
+      file.bytes < 1 || file.bytes > thumbnailSourceLimit) return null;
+  if (!videoAttachmentType(item) && (file.kind !== 'image' || !previewImageTypes.has(file.mediaType))) return null;
+  return JSON.stringify([peerId, historyKey(item), file.name, file.bytes, file.mediaType]);
 }
 
 function focusHistoryRow(row: HTMLElement | null) {
@@ -2481,7 +2482,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
               if (showThumbnails) clearThumbnails();
               showSessionThumbnails = !showThumbnails;
               setShowThumbnails(showSessionThumbnails);
-            }}>{t('Миниатюры изображений')}</Button>}
+            }}>{t('Миниатюры фото и видео')}</Button>}
           {view.status === 'ready' && resultKey && !timelineItems?.has(resultKey) && <p role="status">{t(view.cursor
             ? 'Чтобы найти выбранное сообщение, загрузите более раннюю историю.'
             : 'Выбранное сообщение больше недоступно в истории.')}</p>}

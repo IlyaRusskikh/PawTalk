@@ -118,6 +118,7 @@ test('image preview returns only authenticated supported image content in memory
 
 test('video preview requires authenticated container bytes and keeps audio-only WebM out of the player', async t => {
   const f = await fixture(t);
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aR5sAAAAASUVORK5CYII=', 'base64');
   const mp4 = Buffer.from('00000018667479706d7034320000000069736f6d6d703432', 'hex');
   const webm = Buffer.from('1a45dfa3874282847765626d18538067ff1654ae6b8cae8a8381018685565f565038', 'hex');
   const audio = Buffer.from('1a45dfa3874282847765626d18538067ff1654ae6b8dae8b8381028686415f4f505553', 'hex');
@@ -137,6 +138,29 @@ test('video preview requires authenticated container bytes and keeps audio-only 
       assert.deepEqual(Buffer.from(video.bytes), payload);
     } else assert.equal(video, null);
     assert.equal(await thumbnailReceivedFriendsFile(input, { createFromBuffer: () => assert.fail('video thumbnail') }), null);
+    let decoded;
+    const renderFrame = async ({ bytes, mediaType: type }) => {
+      assert.equal(playable, true);
+      assert.equal(type, mediaType);
+      decoded = Buffer.from(bytes);
+      assert.deepEqual(decoded, payload);
+      return { mediaType: 'image/png', bytes: Uint8Array.from(png).buffer };
+    };
+    const poster = await thumbnailReceivedFriendsFile(input, null, renderFrame);
+    if (playable) {
+      assert.equal(poster.mediaType, 'image/png');
+      assert.deepEqual(Buffer.from(poster.bytes), png);
+      assert.ok(decoded.every(byte => byte === 0));
+      let current = true;
+      let abandoned;
+      await assert.rejects(thumbnailReceivedFriendsFile({ ...input, requireCurrent: () => current }, null, async work => {
+        const frame = await renderFrame(work);
+        abandoned = Buffer.from(frame.bytes);
+        current = false;
+        return frame;
+      }), { code: 'DM_FILE_STORAGE_UNAVAILABLE' });
+      assert.ok(abandoned.every(byte => byte === 0) && decoded.every(byte => byte === 0));
+    } else assert.equal(poster, null);
     const [name] = await fs.readdir(f.directory);
     const file = path.join(f.directory, name);
     if (playable) {
@@ -145,6 +169,8 @@ test('video preview requires authenticated container bytes and keeps audio-only 
       corrupt[corrupt.length - 1] ^= 1;
       await fs.writeFile(file, corrupt);
       await assert.rejects(previewReceivedFriendsFile(input), { code: 'FRIENDS_FILE_INTEGRITY' });
+      await assert.rejects(thumbnailReceivedFriendsFile(input, null, () => assert.fail('tampered video must not be decoded')),
+        { code: 'FRIENDS_FILE_INTEGRITY' });
     }
     await fs.unlink(file);
   }

@@ -61,6 +61,7 @@ const { createFriendsRelayDiagnostics, isFriendsRelaySelectionMissing } = requir
 const { probeFriendsRelayCapabilities } = require('./friends-relay-capabilities.cjs');
 const { validateFriendsInteractiveJournalLimits } = require('./friends-interactive-journal.cjs');
 const { saveReceivedFriendsFile, previewReceivedFriendsFile, thumbnailReceivedFriendsFile } = require('./friends-received-file-store.cjs');
+const { createFriendsVideoThumbnail } = require('./friends-video-thumbnail.cjs');
 const { queueFriendsFileIntent, queueFriendsGalleryIntent, queueFriendsVoiceIntent, withSelectedFile } = require('./dm-outgoing-file-intent.cjs');
 const { createFriendsGalleryDraft } = require('./friends-gallery-draft.cjs');
 const { createFriendsLinkPreviewFetcher } = require('./friends-link-preview-fetch.cjs');
@@ -380,7 +381,7 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
       },
       save: input => saveReceivedFriendsFile({ ...input, protectedRoot: messengerRoot }),
       preview: previewReceivedFriendsFile,
-      thumbnail: input => thumbnailReceivedFriendsFile(input, nativeImage),
+      thumbnail: input => thumbnailReceivedFriendsFile(input, nativeImage, work => createFriendsVideoThumbnail({ BrowserWindow, ...work })),
       queue: queueFriendsFileIntent,
       queueVoice: queueFriendsVoiceIntent,
       ...(galleryDraft && { galleryDraft, queueGallery: queueFriendsGalleryIntent }),

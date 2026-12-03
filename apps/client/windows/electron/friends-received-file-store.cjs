@@ -320,15 +320,33 @@ async function previewReceivedFriendsFile({ directory, address, manifest: rawMan
   }
 }
 
-async function thumbnailReceivedFriendsFile(input, nativeImage) {
+async function thumbnailReceivedFriendsFile(input, nativeImage, thumbnailVideo) {
   const manifest = readFriendsFileManifest(input.manifest);
-  if (manifest.file.kind !== 'image' || manifest.file.plaintextBytes > maxThumbnailSourceBytes) return null;
+  const { kind, plaintextBytes } = manifest.file;
+  if (plaintextBytes > maxThumbnailSourceBytes || (kind !== 'image' &&
+      (kind !== 'video' || typeof thumbnailVideo !== 'function'))) return null;
   const original = await previewReceivedFriendsFile({ ...input, manifest });
   if (!original) return null;
   const content = Buffer.from(original.bytes);
   let encoded;
   try {
     checkCurrent(input.requireCurrent, input.signal);
+    if (kind === 'video') {
+      const { requireCurrent, signal } = input;
+      const frame = await thumbnailVideo({ bytes: original.bytes, mediaType: original.mediaType, requireCurrent, signal });
+      const png = frame?.bytes instanceof ArrayBuffer ? Buffer.from(frame.bytes) : null;
+      let accepted = false;
+      try {
+        checkCurrent(requireCurrent, signal);
+        if (frame?.mediaType !== 'image/png' || !png?.length || png.length > maxFriendsThumbnailBytes) return null;
+        const raster = inspectImage(png);
+        if (raster?.mime !== 'image/png' || raster.width > thumbnailEdge || raster.height > thumbnailEdge) return null;
+        accepted = true;
+        return frame;
+      } finally {
+        if (!accepted) png?.fill(0);
+      }
+    }
     const raster = inspectImage(content);
     if (!raster || raster.width * raster.height > maxThumbnailSourcePixels) return null;
     const image = nativeImage.createFromBuffer(content);
