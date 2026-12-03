@@ -4,10 +4,11 @@ const { openRelayMailbox } = require('./dm-relay-mailbox.cjs');
 const { readDMLocalSignalRegistration } = require('./dm-signal-binding.cjs');
 const { contactCardLifetimeMs } = require('./friends-contact-exchange.cjs');
 const { createFirstContactRequestWorker } = require('./friends-first-contact-request.cjs');
+const { acquireTemporaryRoomRoute } = require('./friends-local-relay-route.cjs');
 const { acquireNativeFriendsRequestRoute } = require('./friends-native-request-route.cjs');
 const { readFriendsTarget } = require('./friends-native-target-lookup.cjs');
 
-async function createNativeFriendsFirstContactWorker({ identity, devices, rosters, api, storage, profileId, signal,
+async function createNativeFriendsFirstContactWorker({ identity, devices, rosters, membership, api, storage, profileId, signal,
   requireCurrent, policy, maximumRequests, verifyPending, clock = Date.now, openTLS }) {
   const live = () => !signal?.aborted && requireCurrent() === true;
   if (!live()) return null;
@@ -21,11 +22,17 @@ async function createNativeFriendsFirstContactWorker({ identity, devices, roster
   const local = { ...scope, registrationId };
 
   return createFirstContactRequestWorker({ api, local, storage, rosters, policy, maximumRequests, verifyPending, now: clock,
-    openMailbox: options => openRelayMailbox({ ...options, ...(openTLS && { openTLS }) }),
+    openMailbox: options => openRelayMailbox({ openTLS, ...options }),
     acquireRoute: ({ route, peerProfileId, signal: requestSignal }) => acquireNativeFriendsRequestRoute({
       identity, devices, rosters, storage, route, profileId, localDeviceId: device.deviceId, peerProfileId,
       requireCurrent: live, signal: requestSignal ?? signal, clock,
     }),
+    ...(membership && { acquireTemporaryRoute: ({ serverId, expected, signal: requestSignal }) => acquireTemporaryRoomRoute({
+      serverId, expected, identity, devices, rosters, membership, storage, profileId, deviceId: device.deviceId,
+      requireCurrent: live, signal: signal && requestSignal && signal !== requestSignal
+        ? AbortSignal.any([signal, requestSignal]) : requestSignal ?? signal,
+      clock,
+    }) }),
     async readRosterProof(input) {
       const target = await readFriendsTarget({ ...input, rosters });
       if (!live() || !target || target.peerDeviceId !== input.peerDeviceId ||

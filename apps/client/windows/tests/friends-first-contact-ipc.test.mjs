@@ -26,6 +26,7 @@ function fixture(t, hooks = {}) {
     confirmRequest: confirm, onQueued: wake });
   return { preview, queue, confirm, wake, scope,
     ask: (...args) => handlers.get('friends-first-contact-preview')(event, ...args),
+    askRoom: (...args) => handlers.get('friends-temp-first-contact-preview')(event, ...args),
     apply: (...args) => handlers.get('friends-first-contact-queue')(event, ...args),
     foreign: () => handlers.get('friends-first-contact-preview')({}, 'card', code),
     blur() { foregroundRevision++; clear(); },
@@ -51,6 +52,19 @@ test('first-contact IPC returns only a public route and one-use token, then wake
   assert.equal(broker.wake.mock.callCount(), 1);
   assert.deepEqual(await broker.apply(result.token), { status: 'unavailable' });
   assert.equal(broker.queue.mock.callCount(), 1);
+});
+
+test('a temporary preview returns the selected room without disclosing its route to the renderer', async t => {
+  const serverId = 'c'.repeat(32);
+  const privateRoute = { ...route, origin: 'https://192.168.10.2:8443' };
+  const broker = fixture(t, { preview: async ({ serverId }) => ({ status: 'ready', peerProfileId, route: privateRoute, draft, serverId }) });
+  assert.deepEqual(await broker.askRoom('https://192.168.10.2:8443', 'card', code), { status: 'unavailable' });
+  assert.equal(broker.preview.mock.callCount(), 0);
+  const result = await broker.askRoom(serverId, 'card', code);
+  assert.deepEqual(result, { status: 'ready', peerProfileId, serverId, token: result.token });
+  assert.deepEqual(await broker.apply(result.token), { status: 'queued' });
+  assert.deepEqual(broker.confirm.mock.calls[0].arguments, [{ peerProfileId, route: privateRoute, serverId }]);
+  assert.equal(broker.queue.mock.calls[0].arguments[0].draft, draft);
 });
 
 test('disabled, declined, cleared or replaced contact previews cannot reach dispatch', async t => {

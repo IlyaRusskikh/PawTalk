@@ -4,7 +4,7 @@ const { createHash } = require('node:crypto');
 const { DMSignalPacketRejected } = require('./dm-signal-binding.cjs');
 const { contactCardLifetimeMs } = require('./friends-contact-exchange.cjs');
 const { FriendsPairStore } = require('./friends-pair-store.cjs');
-const { saveFirstContactReturnFromTransaction } = require('./friends-first-contact-return.cjs');
+const { firstContactReturnBinding, saveFirstContactReturnFromTransaction } = require('./friends-first-contact-return.cjs');
 const { planPrivateFriendProof } = require('./friends-proof-service.cjs');
 const { readCrossedRequestDeadline } = require('./friends-crossed-request-authority.cjs');
 const { friendsProfileIdForRoot } = require('./friends-root-public.cjs');
@@ -15,6 +15,7 @@ const maxPlaintextBytes = 2048;
 const requestFields = ['requestId', 'senderProfileId', 'senderRoot', 'recipientProfileId',
   'issuedAtMs', 'expiresAtMs', 'signature'];
 const cardFields = ['version', 'profileId', 'profileRoot', 'issuedAtMs', 'expiresAtMs', 'purpose', 'routes', 'signature'];
+const temporaryRoomFields = ['serverId', 'authorityId', 'relayId', 'generationId'];
 const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 const isId = value => typeof value === 'string' && value.length === 64 && !/[^a-f0-9]/.test(value);
 const isTime = value => Number.isSafeInteger(value) && value > 0;
@@ -30,6 +31,13 @@ function exactSnapshot(value, fields) {
   if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).length !== fields.length ||
       !fields.every(field => Object.hasOwn(value, field))) return null;
   return Object.fromEntries(fields.map(field => [field, value[field]]));
+}
+
+function readTemporaryIncomingRoom(input) {
+  const room = exactSnapshot(input, temporaryRoomFields);
+  if (!room || typeof room.serverId !== 'string' || room.serverId.length !== 32 || /[^a-f0-9]/.test(room.serverId) ||
+      ![room.authorityId, room.relayId, room.generationId].every(isId)) return null;
+  return Object.freeze(room);
 }
 
 function readPacket(plaintext) {
@@ -53,20 +61,22 @@ function readPacket(plaintext) {
   }
 }
 
-function encodeReceipt({ localDeviceId, senderDeviceId, digest }) {
-  return Buffer.from(JSON.stringify({ version: 1, localDeviceId, senderDeviceId, digest }));
+function encodeReceipt({ localDeviceId, senderDeviceId, digest, temporaryScope }) {
+  return Buffer.from(JSON.stringify({ version: temporaryScope ? 2 : 1, localDeviceId, senderDeviceId, digest,
+    ...(temporaryScope && { temporaryScope }) }));
 }
 
 function readReceipt(raw) {
   if (raw === null) return null;
-  if (!Buffer.isBuffer(raw) || raw.length > 256) throw new Error('Invalid first-contact receipt');
+  if (!Buffer.isBuffer(raw) || raw.length > 384) throw new Error('Invalid first-contact receipt');
   let receipt;
   try {
     receipt = JSON.parse(utf8.decode(raw));
   } catch {
     throw new Error('Invalid first-contact receipt');
   }
-  if (receipt?.version !== 1 || ![receipt.localDeviceId, receipt.senderDeviceId, receipt.digest].every(isId) ||
+  if (![receipt?.localDeviceId, receipt?.senderDeviceId, receipt?.digest].every(isId) ||
+      (receipt.version === 2 ? !isId(receipt.temporaryScope) : receipt.version !== 1 || receipt.temporaryScope !== undefined) ||
       !raw.equals(encodeReceipt(receipt))) throw new Error('Invalid first-contact receipt');
   return receipt;
 }
@@ -78,13 +88,17 @@ function readReceipt(raw) {
 async function commitFirstContactPacket({
   storage, localProfileId, localRoot, localDeviceId, senderProfileId, senderDeviceId, senderRoot,
   requestId, expiresAtMs, ciphertext, openPacket, requireCurrent, now = Date.now, policy, maximumRequests, authorizePending,
-  returnRoute, peerSignalPublicKey, establishedPacket = false,
+  returnRoute, temporaryRoom: requestedRoom, peerSignalPublicKey, establishedPacket = false,
 }) {
+  const temporaryRoom = readTemporaryIncomingRoom(requestedRoom);
+  const temporaryScope = temporaryRoom ? firstContactReturnBinding(temporaryRoom) : undefined;
+  const routeBinding = temporaryRoom ? { temporaryRoom } : returnRoute === undefined ? null : { route: returnRoute };
   if (![localProfileId, localDeviceId, senderProfileId, senderDeviceId, requestId].every(isId) ||
       localProfileId === senderProfileId || friendsProfileIdForRoot(localRoot) !== localProfileId ||
       friendsProfileIdForRoot(senderRoot) !== senderProfileId || !isTime(expiresAtMs) ||
       !Buffer.isBuffer(ciphertext) || ciphertext.length === 0 || ciphertext.length > maxCiphertextBytes ||
-      ((returnRoute === undefined) !== (peerSignalPublicKey === undefined)) ||
+      (requestedRoom !== undefined && (!temporaryRoom || returnRoute !== undefined)) ||
+      ((routeBinding === null) !== (peerSignalPublicKey === undefined)) ||
       typeof openPacket !== 'function' || typeof requireCurrent !== 'function' || typeof now !== 'function') {
     return { status: 'invalid-packet' };
   }
@@ -113,7 +127,7 @@ async function commitFirstContactPacket({
       requireLive();
       if (prior) {
         return { status: prior.localDeviceId === localDeviceId && prior.senderDeviceId === senderDeviceId &&
-          prior.digest === digest ? 'duplicate' : 'packet-conflict' };
+          prior.digest === digest && prior.temporaryScope === temporaryScope ? 'duplicate' : 'packet-conflict' };
       }
       const snapshot = await pairs.readPairFromTransaction(tx, localProfileId, senderProfileId);
       requireLive();
@@ -137,6 +151,7 @@ async function commitFirstContactPacket({
         throw new RejectedFirstContactPacket({ status: 'invalid-packet' });
       }
       async function authorizeCrossing(pending) {
+        if (temporaryRoom) return false;
         if (typeof authorizePending === 'function') return authorizePending(pending, tx);
         if (!returnRoute) return false;
         const deadline = await readCrossedRequestDeadline(tx, {
@@ -169,12 +184,12 @@ async function commitFirstContactPacket({
         transition.previous, transition.next)) {
         throw new RejectedFirstContactPacket({ status: 'storage-conflict' });
       }
-      if (returnRoute !== undefined && !await saveFirstContactReturnFromTransaction(tx, {
+      if (routeBinding && !await saveFirstContactReturnFromTransaction(tx, {
         direction: 'incoming', localProfileId, localDeviceId, peerProfileId: senderProfileId, peerDeviceId: senderDeviceId,
         requestId, requestDigest: request.requestDigest, expiresAtMs: commitDeadline, peerRoot: senderRoot,
-        peerSignalPublicKey, route: returnRoute,
+        peerSignalPublicKey, ...routeBinding,
       })) throw new RejectedFirstContactPacket({ status: 'storage-conflict' });
-      await tx.insertState(namespace, key, encodeReceipt({ localDeviceId, senderDeviceId, digest }));
+      await tx.insertState(namespace, key, encodeReceipt({ localDeviceId, senderDeviceId, digest, temporaryScope }));
       requireLive();
       return { status: 'committed', decision: status };
     }, requireLive);
@@ -187,16 +202,19 @@ async function commitFirstContactPacket({
   }
 }
 
-function receiptScope({ localProfileId, localDeviceId, senderProfileId, requestId }) {
+function receiptScope({ localProfileId, localDeviceId, senderProfileId, requestId, temporaryRoom }) {
   if (![localProfileId, localDeviceId, senderProfileId, requestId].every(isId) || localProfileId === senderProfileId) {
     return null;
   }
-  return { localDeviceId, key: [localProfileId, senderProfileId, requestId].join('.') };
+  const room = readTemporaryIncomingRoom(temporaryRoom);
+  if (temporaryRoom !== undefined && !room) return null;
+  return { localDeviceId, key: [localProfileId, senderProfileId, requestId].join('.'),
+    temporaryScope: room ? firstContactReturnBinding(room) : undefined };
 }
 
-async function readReceiptFromScope(tx, { key, localDeviceId }) {
+async function readReceiptFromScope(tx, { key, localDeviceId, temporaryScope }) {
   const receipt = readReceipt(await tx.getState(namespace, key));
-  return receipt?.localDeviceId === localDeviceId ? { digest: receipt.digest } : null;
+  return receipt?.localDeviceId === localDeviceId && receipt.temporaryScope === temporaryScope ? { digest: receipt.digest } : null;
 }
 
 // A durable local receipt suffices to retry the Relay ACK. It grants no
@@ -211,4 +229,4 @@ async function loadFirstContactReceipt({ storage, ...input }) {
   return scope ? storage.transaction(tx => readReceiptFromScope(tx, scope)) : null;
 }
 
-module.exports = { commitFirstContactPacket, loadFirstContactReceipt, readFirstContactReceiptFromTransaction };
+module.exports = { commitFirstContactPacket, loadFirstContactReceipt, readFirstContactReceiptFromTransaction, readTemporaryIncomingRoom };

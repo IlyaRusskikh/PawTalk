@@ -79,7 +79,7 @@ async function fixture(t, native) {
   function dispatch(callback = async ({ withCurrent }) => {
     await withCurrent(() => {});
     return admission;
-  }) {
+  }, options = {}) {
     return createFriendsFirstContactDispatch({ identity: provider, now: () => currentTime,
       readOwnDevice: () => ({ deviceId: currentDevice }), async resolveAdmission(args) {
         approvals++;
@@ -93,15 +93,15 @@ async function fixture(t, native) {
         assert.equal(typeof args.storage.transaction, 'function');
         assert.equal(args.requireCurrent(), true);
         return callback(args);
-      } });
+      }, ...options });
   }
   t.after(async () => { await storage.close(); key.fill(0); rmSync(directory, { recursive: true, force: true }); });
 
   const scopes = () => new FriendsRelaySelections({ storage, localProfileId: profileId });
-  async function signedCard(cardRoute = route) {
+  async function signedCard(cardRoute = route, purpose = cardRoute ? 'friend-request' : 'identity-only') {
     const expiresAtMs = validAt + 30_000;
     const result = await recipient.issuePrivateContactCard({ expectedProfileId: peerProfileId, selectedRoutes: cardRoute ? [cardRoute] : [],
-      purpose: cardRoute ? 'friend-request' : 'identity-only', expiresAtMs, maxLifetimeMs: 60_000, clock: () => validAt,
+      purpose, expiresAtMs, maxLifetimeMs: 60_000, clock: () => validAt,
       readRouteDisclosure: () => ({ profileId: peerProfileId, observedAtMs: validAt,
         routes: [{ route: cardRoute, disclose: true, use: true, validUntilMs: expiresAtMs }] }) });
     assert.equal(result.status, 'issued-card');
@@ -157,6 +157,49 @@ test('preview verifies only locally and requires the exact already selected sign
   assert.deepEqual(await f.queue(api, { ...result.draft }), unavailable);
   assert.deepEqual(f.counts(), { approvals: 0, signing: 0 });
   assert.deepEqual(await f.list(), []);
+});
+
+test('a room request signs and persists only under the verified temporary lease', async t => {
+  const f = await fixture(t);
+  const serverId = 'c'.repeat(32);
+  const temporaryRoom = { serverId, endpointId: id(90), authorityId: id(91) };
+  const route = { ...f.route, origin: 'https://192.168.10.2:8443' };
+  const text = await f.signedCard(null, 'friend-request');
+  const validate = t.mock.fn(async input => {
+    assert.equal(input.serverId, serverId);
+    assert.equal(input.requireCurrent(), true);
+    return { route, ...temporaryRoom };
+  });
+  let live = false;
+  let handoffs = 0;
+  let releases = 0;
+  const authority = work => live ? work(() => live) : null;
+  const api = f.dispatch(undefined, { inspectTemporaryRoute: validate, async resolveAdmission(input) {
+    assert.deepEqual(input.temporaryRoom, temporaryRoom);
+    assert.deepEqual(input.route, route);
+    if (!live) return null;
+    await input.withCurrent(() => handoffs++, authority);
+    return { ...f.admission, holdQueue: authority, release: () => releases++ };
+  } });
+  assert.deepEqual(await f.preview(api, { text }), unavailable);
+  assert.deepEqual(await f.preview(api, { serverId }), unavailable);
+  assert.equal(validate.mock.callCount(), 0);
+  const preview = await f.preview(api, { text, serverId });
+  assert.deepEqual(preview, { status: 'ready', draft: {}, peerProfileId: f.peerProfileId, route, serverId });
+  assert.deepEqual(await f.queue(api, preview.draft), unavailable);
+  assert.equal(f.counts().signing, 0);
+  assert.equal(handoffs, 0);
+  live = true;
+  const result = await f.queue(api, preview.draft);
+  assert.equal(result.status, 'queued');
+  assert.equal(handoffs, 1);
+  assert.equal(releases, 1);
+  const saved = await f.load(result.requestId);
+  assert.deepEqual(saved.temporaryRoom, temporaryRoom);
+  assert.deepEqual(saved.peerCard.routes, []);
+  assert.equal(JSON.stringify(saved).includes(route.origin), false);
+  assert.deepEqual(await f.queue(api, preview.draft), { ...result, status: 'already-queued' });
+  assert.equal(handoffs, 1);
 });
 
 async function verifyDurableQueue(t, native) {

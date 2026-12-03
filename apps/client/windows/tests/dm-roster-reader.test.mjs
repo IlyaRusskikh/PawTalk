@@ -113,6 +113,18 @@ async function fixture(t) {
   return { root, first, next, firstApproval, nextApproval, genesis, transferred, direct, scope, store, makeStore, makeSiblingStore, observe };
 }
 
+test('a verified observation cannot persist after its caller retires the commit authority', async t => {
+  const f = await fixture(t);
+  const reader = new DMRosterReader(f.store);
+  const input = { ...f.scope, proof: f.genesis, nowMs: 100 };
+  const withCommit = t.mock.fn(() => false);
+  assert.equal((await reader.observe({ ...input, withCommit })).decision, 'scope-lost');
+  assert.equal(withCommit.mock.callCount(), 1);
+  assert.equal(await f.store.load(f.scope), null);
+  assert.equal((await reader.observe({ ...input, withCommit: commit => commit() })).decision, 'accepted');
+  assert.equal((await f.store.load(f.scope)).head.digest, f.genesis.digest);
+});
+
 test('records a real signed observation and reopens the exact proof without asserting freshness', async t => {
   const f = await fixture(t);
   const initial = await f.observe(f.genesis);

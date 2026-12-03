@@ -168,6 +168,52 @@ test('renewed roster or exact replacement authority creates new pairs and discar
   }
 });
 
+test('a temporary pool keeps the same prepared fields only within its protected room authority', async t => {
+  const storage = openSQLite();
+  t.after(() => storage.close());
+  const api = syntheticSignal();
+  await ensureFriendsSignalIdentity({ api, storage, profileId, deviceId, requireCurrent, allowCreate: true });
+  const temporaryRoom = { endpointId: id('2'), relayId: route.relayId, generationId: route.generationId };
+  const prepare = overrides => prepareFriendsSignalPreKey({ ...poolOptions, storage, api, route: undefined, temporaryRoom, ...overrides });
+  const mark = (fields, overrides) => markFriendsSignalPreKeyPublished({ storage, fields, authorityId, requireCurrent, temporaryRoom, ...overrides });
+  const permanent = await prepareFriendsSignalPreKey({ ...poolOptions, storage, api });
+  const pending = await prepare();
+  assert.deepEqual(await prepare(), pending);
+  assert.equal(pending.fields.relayId, route.relayId);
+  assert.equal(pending.fields.generationId, route.generationId);
+  assert.equal(new Set([permanent, pending].flatMap(item => prekeyIds(item.fields))).size, 6);
+  assert.equal(await mark(permanent.fields), false);
+  assert.equal(await mark(pending.fields, { temporaryRoom: undefined, route }), false);
+  assert.equal(await mark(pending.fields, { temporaryRoom: { ...temporaryRoom, endpointId: id('3') } }), false);
+  assert.equal(await mark(pending.fields, { temporaryRoom: { ...temporaryRoom, generationId: id('3') } }), false);
+  await assert.rejects(prepare({ route }), /Invalid Friends Signal prekey pool scope/);
+  await assert.rejects(prepare({ temporaryRoom: { ...temporaryRoom, origin: 'https://192.168.10.2:8443' } }),
+    /Invalid Friends Signal prekey pool scope/);
+
+  const storageKey = binding => `${name}.${createHash('sha256').update(JSON.stringify(binding)).digest('hex')}.0`;
+  await storage.transaction(async tx => {
+    const publicRoute = { relayId: route.relayId, generationId: route.generationId, origin: route.origin, tlsFingerprint: route.tlsFingerprint };
+    const publicRecord = await tx.getState('friends-signal-prekey-pool', storageKey(publicRoute));
+    assert(publicRecord?.equals(Buffer.from(JSON.stringify({ version: 1, route: publicRoute, authorityId,
+      fields: permanent.fields, published: false }))));
+    const temporaryRecord = await tx.getState('friends-temp-signal-prekey-pool', storageKey(temporaryRoom));
+    assert.deepEqual(JSON.parse(temporaryRecord), { version: 1, temporaryRoom, authorityId, fields: pending.fields, published: false });
+  });
+
+  let live = true;
+  const fault = { transaction: (work, beforeCommit) => storage.transaction(work, () => { live = false; beforeCommit(); }) };
+  assert.equal(await mark(pending.fields, { storage: fault, requireCurrent: () => live }), false);
+  assert.deepEqual(await prepare(), pending);
+  assert.equal(await mark(pending.fields), true);
+  assert.deepEqual(await prepare(), { ...pending, published: true });
+  const replacementAuthority = id('9');
+  const replacement = await prepare({ authorityId: replacementAuthority });
+  assert.notDeepEqual(prekeyIds(replacement.fields), prekeyIds(pending.fields));
+  assert.equal(await mark(pending.fields, { authorityId: replacementAuthority }), false);
+  assert.equal(await mark(replacement.fields), false);
+  assert.equal(await mark(replacement.fields, { authorityId: replacementAuthority }), true);
+});
+
 test('a long run of legacy prekey IDs cannot stall allocation or be repurposed', async t => {
   const storage = openSQLite();
   t.after(() => storage.close());

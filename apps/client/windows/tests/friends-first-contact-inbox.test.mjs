@@ -17,7 +17,7 @@ import identity from '../electron/friends-root-public.cjs';
 import transactional from '../electron/dm-transactional-state.cjs';
 
 const { preparePrivateContactCard } = cards;
-const { commitFirstContactPacket } = inbox;
+const { commitFirstContactPacket, loadFirstContactReceipt } = inbox;
 const { FriendsPairStore } = pairs;
 const { planPrivateFriendProof } = service;
 const { preparePrivateFriendRequest } = requests;
@@ -33,6 +33,7 @@ const id = value => value.toString(16).padStart(64, '0');
 const returnRoute = Object.freeze({ relayId: id(15), generationId: id(16), origin: 'https://relay.pawtalk.net',
   tlsFingerprint: id(17) });
 const peerSignalPublicKey = Buffer.concat([Buffer.of(5), Buffer.alloc(32, 5)]).toString('base64url');
+const temporaryRoom = Object.freeze({ serverId: '5'.repeat(32), authorityId: id(26), relayId: id(27), generationId: id(28) });
 
 function returnScope(input) {
   return { direction: 'incoming', localProfileId: input.localProfileId, localDeviceId: input.localDeviceId,
@@ -172,6 +173,46 @@ test('a delayed sender card authenticates the queued request and exact replay su
   }
 });
 
+test('a temporary incoming request stores only opaque room authority and settles only its exact receipt', async t => {
+  const { packet, input } = fixture();
+  const { storage, rejectReceipt, permitReceipt } = storeFixture(t, input.localProfileId);
+  const spy = opener(input, packet);
+  const options = { ...input, storage, temporaryRoom, peerSignalPublicKey, openPacket: spy.openPacket };
+  assert.deepEqual(await commitFirstContactPacket({ ...options, returnRoute }), { status: 'invalid-packet' });
+  assert.deepEqual(await commitFirstContactPacket({ ...options, temporaryRoom: { ...temporaryRoom, origin: returnRoute.origin } }),
+    { status: 'invalid-packet' });
+  assert.equal(spy.calls(), 0);
+
+  rejectReceipt();
+  await assert.rejects(commitFirstContactPacket(options), /receipt write failed/);
+  const scope = returnScope(input);
+  await storage.transaction(async tx => {
+    assert.equal(await readFirstContactReturnFromTransaction(tx, { ...scope, temporaryRoom }, nowMs), null);
+    assert.equal(await tx.getState('fixture-native', 'ec-spent'), null);
+  });
+  permitReceipt();
+  assert.deepEqual(await commitFirstContactPacket(options), { status: 'committed', decision: 'pending' });
+
+  const otherRoom = { ...temporaryRoom, generationId: id(29) };
+  const receipt = { storage, localProfileId: scope.localProfileId, localDeviceId: scope.localDeviceId,
+    senderProfileId: scope.peerProfileId, requestId: scope.requestId };
+  assert.match((await loadFirstContactReceipt({ ...receipt, temporaryRoom })).digest, /^[0-9a-f]{64}$/);
+  assert.equal(await loadFirstContactReceipt({ ...receipt, temporaryRoom: otherRoom }), null);
+  assert.equal(await loadFirstContactReceipt(receipt), null);
+  await storage.transaction(async tx => {
+    const saved = await readFirstContactReturnFromTransaction(tx, { ...scope, temporaryRoom }, nowMs);
+    assert.deepEqual(saved?.temporaryRoom, temporaryRoom);
+    assert.equal(saved?.peerSignalPublicKey, peerSignalPublicKey);
+    assert.equal(Object.hasOwn(saved, 'route'), false);
+    assert.equal(await readFirstContactReturnFromTransaction(tx, { ...scope, temporaryRoom: otherRoom }, nowMs), null);
+    assert.equal(await readFirstContactReturnFromTransaction(tx, scope, nowMs), null);
+  });
+  const replay = { ...options, openPacket() { assert.fail('an exact or conflicting replay entered decryption'); } };
+  assert.deepEqual(await commitFirstContactPacket(replay), { status: 'duplicate' });
+  assert.deepEqual(await commitFirstContactPacket({ ...replay, temporaryRoom: otherRoom }), { status: 'packet-conflict' });
+  assert.deepEqual(await commitFirstContactPacket({ ...replay, temporaryRoom: undefined, returnRoute }), { status: 'packet-conflict' });
+});
+
 test('a legacy receipt still settles an exact replay without inventing return context', async t => {
   const { packet, input } = fixture();
   const { storage } = storeFixture(t, input.localProfileId);
@@ -272,6 +313,11 @@ test('crossed consent needs local authorization before any new state can commit'
   const spy = opener(input, packet);
   const args = { ...input, storage, openPacket: spy.openPacket };
   assert.deepEqual(await commitFirstContactPacket(args), { status: 'request-rejected', decision: 'pending-admission-required' });
+  assert.deepEqual(await commitFirstContactPacket({ ...args, temporaryRoom, peerSignalPublicKey,
+    authorizePending() { assert.fail('temporary requests cannot auto-accept crossed consent'); } }),
+  { status: 'request-rejected', decision: 'pending-admission-required' });
+  assert.deepEqual(await commitFirstContactPacket({ ...args, temporaryRoom, peerSignalPublicKey, establishedPacket: true,
+    openPacket() { assert.fail('temporary crossed Whisper must not enter decryption'); } }), { status: 'invalid-packet' });
   assert.equal(await storage.transaction(tx => tx.getState('fixture-native', 'ec-spent')), null);
   let time = nowMs;
   assert.deepEqual(await commitFirstContactPacket({ ...args, now: () => time, authorizePending() {

@@ -296,7 +296,7 @@ class DMRosterReader {
     };
   }
 
-  async observe({ localProfileId, pinnedRoot, proof, headProof, predecessorProof, nowMs }) {
+  async observe({ localProfileId, pinnedRoot, proof, headProof, predecessorProof, nowMs, withCommit }) {
     if (!positiveTime(nowMs)) return { decision: 'invalid-time' };
     const scope = { localProfileId, pinnedRoot };
     const verifiedProof = snapshotV2Proof(pinnedRoot, proof);
@@ -320,7 +320,7 @@ class DMRosterReader {
     if (expired && evaluateDMRosterCheckpoint({ pinnedRoot, previous, checkpoint }).decision !== 'conflict') {
       return { decision: 'expired' };
     }
-    const result = await this.#checkpoints.observeVerified({ ...scope, expectedPrevious: previous, checkpoint, verifiedProof });
+    const result = await this.#checkpoints.observeVerified({ ...scope, expectedPrevious: previous, checkpoint, verifiedProof, withCommit });
     return observation(candidate, previous, result);
   }
 
@@ -341,7 +341,7 @@ class DMRosterReader {
     if (checkpoint.revision < head.revision) return { decision: 'rollback' };
     if (namesHead(candidate, head.revision, head.digest)) {
       if (candidate.expiresAtMs <= nowMs) return { decision: 'expired' };
-      const result = await this.#checkpoints.observeVerified({ ...scope, expectedPrevious: previous, checkpoint, verifiedProof });
+      const result = await this.#checkpoints.observeVerified({ ...scope, expectedPrevious: previous, checkpoint, verifiedProof, withCommit });
       return observation(candidate, previous, result);
     }
     if (checkpoint.revision - head.revision !== chain.length) return { decision: 'missing-ancestry' };

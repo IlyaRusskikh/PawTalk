@@ -3,16 +3,20 @@
 const { readAuthenticatedFriendRequestRoute } = require('./dm-relay-mailbox.cjs');
 const { prepareFriendsSignalPreKey, markFriendsSignalPreKeyPublished } = require('./friends-signal-prekey-pool.cjs');
 
-async function publishNativeFriendsPreKey({ api, devices, storage, local, route, mailbox, lease, signal,
+async function publishNativeFriendsPreKey({ api, devices, storage, local, route, mailbox, lease, signal, temporaryRoom,
   lifetimeMs, slot, clock }) {
   const authenticated = readAuthenticatedFriendRequestRoute(mailbox, local);
   if (!authenticated || !['origin', 'relayId', 'generationId', 'tlsFingerprint'].every(field => authenticated[field] === route[field])) {
     return false;
   }
-  const pending = await lease.withCurrent(requireCurrent => {
+  if (temporaryRoom && (temporaryRoom.endpointId !== lease.endpointId || temporaryRoom.relayId !== route.relayId ||
+      temporaryRoom.generationId !== route.generationId)) return false;
+  const pool = temporaryRoom ? { temporaryRoom } : { route };
+  const withLocal = temporaryRoom ? lease.withAuthority : lease.withCurrent;
+  const pending = await withLocal(requireCurrent => {
     const nowMs = clock();
     return prepareFriendsSignalPreKey({ api, storage, profileId: local.profileId, deviceId: local.deviceId,
-      route, authorityId: lease.authorityId, rosterHead: lease.rosterHead, expiresAtMs: Math.min(lease.expiresAtMs, nowMs + lifetimeMs),
+      ...pool, authorityId: lease.authorityId, rosterHead: lease.rosterHead, expiresAtMs: Math.min(lease.expiresAtMs, nowMs + lifetimeMs),
       nowMs, requireCurrent, slot });
   });
   if (!pending) return false;
@@ -25,8 +29,8 @@ async function publishNativeFriendsPreKey({ api, devices, storage, local, route,
   await mailbox.publishSignalPreKey(proof, { signal, withSend: start => lease.withCurrent(current => {
     if (beforeExpiry(current)) start();
   }) });
-  return await lease.withCurrent(current => markFriendsSignalPreKeyPublished({
-    storage, route, authorityId: lease.authorityId, fields, slot, requireCurrent: () => beforeExpiry(current),
+  return await withLocal(current => markFriendsSignalPreKeyPublished({
+    storage, ...pool, authorityId: lease.authorityId, fields, slot, requireCurrent: () => beforeExpiry(current),
   })) === true;
 }
 

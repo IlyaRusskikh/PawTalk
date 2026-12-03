@@ -9,7 +9,7 @@ const { verifyFriendsSignalIdentityProof } = require('./friends-signal-identity.
 const { friendsProfileIdForRoot } = require('./friends-root-public.cjs');
 const { FriendsPairStore } = require('./friends-pair-store.cjs');
 const { commitFirstContactPacket, loadFirstContactReceipt,
-  readFirstContactReceiptFromTransaction } = require('./friends-first-contact-inbox.cjs');
+  readFirstContactReceiptFromTransaction, readTemporaryIncomingRoom } = require('./friends-first-contact-inbox.cjs');
 
 const id = value => typeof value === 'string' && value.length === 64 && !/[^a-f0-9]/.test(value);
 const time = value => Number.isSafeInteger(value) && value > 0;
@@ -29,7 +29,7 @@ function sameRosterDevice(current, expected) {
 // durable local commit or confirmation of an exact replay.
 async function processFirstContactInboxPage({ mailbox, local, localRoot, storage, rosters, api,
   cursor = null, signal, leaseExpiresAtMs, requireCurrent, readRosterHistory, policy, maximumRequests,
-  authorizePending, withLocal, onCommitted, now = Date.now, bindSignal = createDMSignalBinding }) {
+  authorizePending, withLocal, temporaryRoom: requestedRoom, onCommitted, now = Date.now, bindSignal = createDMSignalBinding }) {
   const receiver = Object.freeze({ profileId: local?.profileId, deviceId: local?.deviceId, registrationId: local?.registrationId });
   if (!id(receiver.profileId) || !id(receiver.deviceId) || friendsProfileIdForRoot(localRoot) !== receiver.profileId ||
       !time(leaseExpiresAtMs) || typeof requireCurrent !== 'function' || (withLocal !== undefined && typeof withLocal !== 'function') ||
@@ -76,13 +76,17 @@ async function processFirstContactInboxPage({ mailbox, local, localRoot, storage
   function observeUnderLocal(deadline, observe) {
     return underLocal(deadline, async requireAuthority => {
       if (!requireAuthority()) return null;
-      const result = await observe();
+      const result = await observe(commit => requireAuthority() ? commit() : false);
       return requireAuthority() ? result : null;
     });
   }
 
   requireLive();
   const returnRoute = readAuthenticatedFriendRequestRoute(mailbox, receiver);
+  const temporaryRoom = readTemporaryIncomingRoom(requestedRoom);
+  if (requestedRoom !== undefined && (!temporaryRoom || !withLocal || !returnRoute ||
+      returnRoute.relayId !== temporaryRoom.relayId || returnRoute.generationId !== temporaryRoom.generationId)) throw expired();
+  const routeBinding = temporaryRoom ? { temporaryRoom } : returnRoute && { returnRoute };
   const page = await mailbox.pendingFriendRequests(cursor, metadataGuard(leaseExpiresAtMs));
   requireLive();
   if (!Array.isArray(page?.items) || page.items.length > maximumPageItems ||
@@ -91,7 +95,7 @@ async function processFirstContactInboxPage({ mailbox, local, localRoot, storage
     nextCursor: page.nextCursor };
   const pairs = new FriendsPairStore({ storage, localProfileId: receiver.profileId });
   const receiptInput = ({ senderId, requestId }) => ({ localProfileId: receiver.profileId, localDeviceId: receiver.deviceId,
-    senderProfileId: senderId, requestId });
+    senderProfileId: senderId, requestId, ...(temporaryRoom && { temporaryRoom }) });
 
   async function processItem(item) {
     const { senderId, requestId, expiresAtMs } = item ?? {};
@@ -131,8 +135,8 @@ async function processFirstContactInboxPage({ mailbox, local, localRoot, storage
     const rosterInput = { ...deviceInput, localProfileId: receiver.profileId, proof: metadata.roster };
     const rosterDeadline = Math.min(expiresAtMs, claimed.expiresAtMs);
     const history = await readRosterHistory?.({ ...rosterInput, signal, withSend: localSend(rosterDeadline) });
-    const observe = headProof => observeUnderLocal(rosterDeadline, () => rosters.observe({ ...rosterInput, nowMs: readTime(),
-      headProof, predecessorProof: history?.predecessorProof }));
+    const observe = headProof => observeUnderLocal(rosterDeadline, withCommit => rosters.observe({ ...rosterInput, nowMs: readTime(),
+      headProof, predecessorProof: history?.predecessorProof, ...(temporaryRoom && { withCommit }) }));
     let observed = await observe(history?.headProof ?? metadata.roster);
     if (!observed) return 'deferred';
     if (observed.decision === 'missing-authority-proof' && historical && !history?.headProof) {
@@ -149,7 +153,8 @@ async function processFirstContactInboxPage({ mailbox, local, localRoot, storage
       }
       const chain = await mailbox.fetchFriendRequestRosterChain({ ...address, knownRevision: checkpoint.head.revision,
         knownHead: checkpoint.head.digest, rosterHead: claimed.rosterHead }, metadataGuard(rosterDeadline));
-      observed = await observeUnderLocal(rosterDeadline, () => rosters.observeChain({ ...rosterInput, chain, nowMs: readTime() }));
+      observed = await observeUnderLocal(rosterDeadline, withCommit => rosters.observeChain({ ...rosterInput, chain, nowMs: readTime(),
+        ...(temporaryRoom && { withCommit }) }));
     }
     if (!['accepted', 'unchanged'].includes(observed?.decision)) return 'deferred';
     const device = await rosters.readCurrentDevice({ ...rosterInput, nowMs: readTime() });
@@ -179,7 +184,7 @@ async function processFirstContactInboxPage({ mailbox, local, localRoot, storage
       storage, localProfileId: receiver.profileId, localDeviceId: receiver.deviceId,
       localRoot, senderProfileId: senderId, senderDeviceId, senderRoot, requestId, expiresAtMs, ciphertext,
       now: readTime, requireCurrent: requireAuthority, policy, maximumRequests, authorizePending,
-      ...(returnRoute && { returnRoute, peerSignalPublicKey: Buffer.from(peer.publicKey.serialize()).toString('base64url') }),
+      ...(routeBinding && { ...routeBinding, peerSignalPublicKey: Buffer.from(peer.publicKey.serialize()).toString('base64url') }),
       establishedPacket: ciphertext[0] === api.CiphertextMessageType.Whisper,
       async openPacket({ tx, address: pairAddress, ciphertext }) {
         if (ciphertext[0] !== api.CiphertextMessageType.PreKey && ciphertext[0] !== api.CiphertextMessageType.Whisper) return null;

@@ -205,7 +205,7 @@ function receiver(setup, guarded = false) {
     }
   }
 
-  async function process(storage) {
+  async function process(storage, temporaryRoom) {
     const expectedTarget = { senderId: sender.profileId, requestId: reference.requestId };
     const mailbox = {
       async pendingFriendRequests(cursor, guard) {
@@ -270,7 +270,7 @@ function receiver(setup, guarded = false) {
     }
     return processFirstContactInboxPage({
       mailbox, local, localRoot, storage, rosters, api, leaseExpiresAtMs: at + 120_000,
-      requireCurrent: () => true, policy: 'community-members', maximumRequests: 8, now: () => now,
+      requireCurrent: () => true, policy: 'community-members', maximumRequests: 8, now: () => now, temporaryRoom,
       ...(guarded && { withLocal, onCommitted(...args) {
         assert.deepEqual(args, []);
         assert.equal(localHeld || peerHeld, false);
@@ -356,6 +356,18 @@ test('a rejected native packet cannot hold up the next valid item in the same pa
       }
     });
   }
+});
+
+test('temporary receiver requires a matching authenticated mailbox before listing or decrypting', async () => {
+  const setup = example();
+  const fixture = receiver(setup, { guarded: true });
+  const storage = openStorage(setup.local.profileId, ':memory:');
+  try {
+    await assert.rejects(fixture.process(storage, { serverId: 'a'.repeat(32), authorityId: 'b'.repeat(64),
+      relayId: 'c'.repeat(64), generationId: 'd'.repeat(64) }), { code: 'FRIENDS_FIRST_CONTACT_STALE' });
+    assert.deepEqual(fixture.relayCalls, []);
+    assert.equal(fixture.openCount(), 0);
+  } finally { await storage.close(); }
 });
 
 test('first contact authenticates sender and exact recipient, commits once, and replays safely across SQLite reopen', async () => {

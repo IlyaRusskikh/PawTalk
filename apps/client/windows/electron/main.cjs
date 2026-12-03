@@ -41,6 +41,7 @@ const { registerFriendsRecoveryIPC } = require('./friends-recovery-ipc.cjs');
 const { createFriendsFirstContactDispatch } = require('./friends-first-contact-dispatch.cjs');
 const { registerFriendsFirstContactIPC } = require('./friends-first-contact-ipc.cjs');
 const { createNativeFriendsTargetLookup } = require('./friends-native-target-lookup.cjs');
+const { acquireTemporaryRoomRoute } = require('./friends-local-relay-route.cjs');
 const { createNativeFriendsFirstContactWorker } = require('./friends-native-first-contact-worker.cjs');
 const { createNativeFriendsFirstContactReceiver } = require('./friends-native-first-contact-receiver.cjs');
 const { createNativeFriendsRequestActions } = require('./friends-native-request-actions.cjs');
@@ -217,7 +218,7 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
     }),
     requestActions: messaging.requestActions ?? createNativeFriendsRequestActions(nativeContext),
     firstContactRequests: {
-      openWorker: scope => createNativeFriendsFirstContactWorker({ ...nativeContext, ...scope }),
+      openWorker: scope => createNativeFriendsFirstContactWorker({ ...nativeContext, ...scope, membership: membershipClient }),
       openReceiver: scope => createNativeFriendsFirstContactReceiver({ ...nativeContext, ...scope }),
     },
   } : messaging;
@@ -687,16 +688,30 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
     withSelectionAccess: withRelaySelection,
     service: ownInviteCodes ? createFriendsOwnInvites({ identity, devices: relayDevice, rosters: rosterReader }) : null });
   let firstContactForeground;
+  const nativeTargetLookup = firstContact && createNativeFriendsTargetLookup({ identity, devices: relayDevice,
+    rosters: rosterReader, membership: membershipClient });
   clearFirstContactPreview = registerFriendsFirstContactIPC({ ipcMain, authorized, captureForeground, captureDocument: captureCurrentDocument,
     withSelectionAccess: withRelaySelection,
     dispatch: firstContact && createFriendsFirstContactDispatch({ identity,
-      resolveAdmission: firstContact.resolveAdmission ?? createNativeFriendsTargetLookup({ identity, devices: relayDevice, rosters: rosterReader }),
+      resolveAdmission: input => input.temporaryRoom || !firstContact.resolveAdmission
+        ? nativeTargetLookup(input) : firstContact.resolveAdmission(input),
+      async inspectTemporaryRoute({ serverId, scope, requireCurrent }) {
+        if (!nativeSignal) return null;
+        const lease = await acquireTemporaryRoomRoute({ serverId, profileId: scope.profileId, deviceId: scope.localDeviceId,
+          identity, devices: relayDevice, rosters: rosterReader, membership: membershipClient, storage: scope.storage,
+          signal: scope.signal, requireCurrent: () => requireCurrent() && scope.requireCurrent?.() !== false });
+        if (!lease) return null;
+        const { route, endpointId, authorityId } = lease;
+        lease.release();
+        return { route, endpointId, authorityId };
+      },
       readOwnDevice: profileId => relayDevice.get(profileId) }),
-    async confirmRequest({ peerProfileId, route }) {
+    async confirmRequest({ peerProfileId, route, serverId }) {
       firstContactForeground = foregroundRevision;
       const action = t('Отправить запрос в друзья');
       const result = await dialog.showMessageBox(win, { type: 'question', title: action, message: action,
-        detail: [t('ID профиля') + ' ' + peerProfileId, t('Адрес Relay') + ' ' + route.origin,
+        detail: [t('ID профиля') + ' ' + peerProfileId, ...(serverId ? [t('ID Community') + ' ' + serverId] : []),
+          t('Адрес Relay') + ' ' + route.origin,
           t('ID Relay') + ' ' + route.relayId, t('Поколение Relay') + ' ' + route.generationId,
           t('Отпечаток TLS') + ' ' + route.tlsFingerprint].join('\n'),
         buttons: [t('Отмена'), action], cancelId: 0, defaultId: 0, noLink: true });

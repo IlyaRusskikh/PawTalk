@@ -7,6 +7,7 @@ const { readFriendsSignalIdentity } = require('./friends-signal-local-setup.cjs'
 const { parseFriendsSignalPreKeyProof } = require('./friends-signal-prekey.cjs');
 
 const namespace = 'friends-signal-prekey-pool';
+const temporaryNamespace = 'friends-temp-signal-prekey-pool';
 const counterNamespace = 'friends-signal-prekey-counter';
 const keyIdMax = 0xffffffff;
 const allocationAttempts = 128;
@@ -21,15 +22,25 @@ class StalePool extends Error {}
 
 function invalidPool() { return new Error('Invalid protected Friends Signal prekey pool'); }
 
-function scopeFor(profileId, deviceId, input, slot, authorityId) {
-  const route = readPrivateContactCardRoutes([input])?.[0];
-  if (!route || ![profileId, deviceId, route.generationId, authorityId].every(isId) || !Number.isSafeInteger(slot) || slot < 0) {
+function readTemporaryRoom(input) {
+  if (!input || typeof input !== 'object' || Array.isArray(input) || Object.keys(input).length !== 3 ||
+      !['endpointId', 'relayId', 'generationId'].every(field => Object.hasOwn(input, field) &&
+        isId(input[field]) && input[field].length === 64)) return null;
+  const { endpointId, relayId, generationId } = input;
+  return { endpointId, relayId, generationId };
+}
+
+function scopeFor(profileId, deviceId, input, temporaryRoom, slot, authorityId) {
+  const temporary = temporaryRoom !== undefined;
+  const route = temporary ? readTemporaryRoom(temporaryRoom) : readPrivateContactCardRoutes([input])?.[0];
+  if ((temporary && input !== undefined) || !route || ![profileId, deviceId, route.generationId, authorityId].every(isId) ||
+      !Number.isSafeInteger(slot) || slot < 0) {
     throw new TypeError('Invalid Friends Signal prekey pool scope');
   }
   const local = { profileId, deviceId };
   const device = `${profileId}.${deviceId}`;
   const routeHash = createHash('sha256').update(JSON.stringify(route)).digest('hex');
-  return { local, device, route, authorityId, key: `${device}.${routeHash}.${slot}` };
+  return { local, device, route, temporary, authorityId, key: `${device}.${routeHash}.${slot}` };
 }
 
 function validateFields(input, scope) {
@@ -44,11 +55,12 @@ function validateFields(input, scope) {
 }
 
 function encode(scope, fields, published, authorityId = scope.authorityId) {
-  return Buffer.from(JSON.stringify({ version: 1, route: scope.route, authorityId, fields, published }), 'utf8');
+  const binding = scope.temporary ? { temporaryRoom: scope.route } : { route: scope.route };
+  return Buffer.from(JSON.stringify({ version: 1, ...binding, authorityId, fields, published }), 'utf8');
 }
 
 async function readPool(tx, scope) {
-  const raw = await tx.getState(namespace, scope.key);
+  const raw = await tx.getState(scope.temporary ? temporaryNamespace : namespace, scope.key);
   if (raw === null) return null;
   let canonical;
   try {
@@ -71,7 +83,7 @@ async function readPool(tx, scope) {
 
 async function writePool(tx, scope, fields, published) {
   const raw = encode(scope, fields, published);
-  try { await tx.putState(namespace, scope.key, raw); }
+  try { await tx.putState(scope.temporary ? temporaryNamespace : namespace, scope.key, raw); }
   finally { raw.fill(0); }
 }
 
@@ -179,8 +191,9 @@ async function allocateIds(tx, scope, fence) {
   return ids;
 }
 
-async function prepareFriendsSignalPreKey({ api, storage, profileId, deviceId, route, authorityId, rosterHead, expiresAtMs, nowMs, requireCurrent, slot = 0 }) {
-  const scope = scopeFor(profileId, deviceId, route, slot, authorityId);
+async function prepareFriendsSignalPreKey({ api, storage, profileId, deviceId, route, temporaryRoom, authorityId, rosterHead,
+  expiresAtMs, nowMs, requireCurrent, slot = 0 }) {
+  const scope = scopeFor(profileId, deviceId, route, temporaryRoom, slot, authorityId);
   if (!isId(rosterHead) || !isTime(nowMs) || !isTime(expiresAtMs) || expiresAtMs <= nowMs) throw new TypeError('Invalid Friends Signal prekey window');
   return transaction(storage, requireCurrent, null, async (tx, fence) => {
     const identity = await readFriendsSignalIdentity(api, tx, scope.local);
@@ -214,8 +227,8 @@ async function prepareFriendsSignalPreKey({ api, storage, profileId, deviceId, r
   });
 }
 
-async function markFriendsSignalPreKeyPublished({ storage, route, authorityId, fields: input, slot = 0, requireCurrent }) {
-  const scope = scopeFor(input?.profileId, input?.deviceId, route, slot, authorityId);
+async function markFriendsSignalPreKeyPublished({ storage, route, temporaryRoom, authorityId, fields: input, slot = 0, requireCurrent }) {
+  const scope = scopeFor(input?.profileId, input?.deviceId, route, temporaryRoom, slot, authorityId);
   const fields = validateFields(input, scope);
   if (!fields) return false;
   return transaction(storage, requireCurrent, false, async tx => {

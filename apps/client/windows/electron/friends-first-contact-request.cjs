@@ -179,11 +179,14 @@ function createFirstContactRequestWorker({ api, local, storage, rosters, acquire
       const lookupDeadline = Math.min(routeDeadline, record.expiresAtMs ?? Infinity);
       if (!live(lookupDeadline)) return { status: 'authority-expired' };
       const rosterInput = { localProfileId: sender.profileId, pinnedRoot, proof: record.proof, deviceId: peerDeviceId };
-      const observed = record.chain?.length
-        ? await rosters.observeChain({ ...rosterInput, chain: record.chain, nowMs: readTime() })
-        : await rosters.observe({ ...rosterInput, headProof: record.headProof,
-          predecessorProof: record.predecessorProof, nowMs: readTime() });
-      if (!['accepted', 'unchanged'].includes(observed.decision)) return { status: 'roster-unavailable' };
+      const observe = (nowMs, withCommit) => record.chain?.length
+        ? rosters.observeChain({ ...rosterInput, chain: record.chain, nowMs, ...(withCommit && { withCommit }) })
+        : rosters.observe({ ...rosterInput, headProof: record.headProof, predecessorProof: record.predecessorProof,
+          nowMs, ...(withCommit && { withCommit }) });
+      const observed = temporary ? await withLocal(lookupDeadline, current => current()
+        ? observe(readTime(), commit => current() ? commit() : false) : null)
+        : await observe(readTime());
+      if (!['accepted', 'unchanged'].includes(observed?.decision)) return { status: 'roster-unavailable' };
       const device = await rosters.readCurrentDevice({ ...rosterInput, nowMs: readTime() });
       if (!device || device.deviceId !== peerDeviceId) {
         return { status: 'device-unavailable' };

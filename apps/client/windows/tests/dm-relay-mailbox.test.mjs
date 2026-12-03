@@ -60,6 +60,8 @@ const { enrollCurrentFriendsDevice } = require('../electron/friends-native-enrol
 const { createLocalRelayEnrollmentAdmissions } = require('../electron/friends-local-relay-admissions.cjs');
 const { registerFriendsRelayEnrollmentIPC } = require('../electron/friends-relay-enrollment-ipc.cjs');
 const { acquireTemporaryRoomRoute } = require('../electron/friends-local-relay-route.cjs');
+const { changeCurrentFriendsCode } = require('../electron/friends-native-friend-code.cjs');
+const { createNativeFriendsTargetLookup } = require('../electron/friends-native-target-lookup.cjs');
 const { FriendsRelayAdmissions } = require('../electron/friends-relay-admissions.cjs');
 const { createFriendsAlternateConsentReceiver, createFriendsSiblingConsentReceiver } = require('../electron/friends-sibling-consent-receiver.cjs');
 const { signFriendsSignalIdentityProof } = require('../electron/friends-signal-identity.cjs');
@@ -390,23 +392,58 @@ test('pinned temporary LAN enrollment preserves exact joined scope through both 
     deviceId: friends.deviceId, rosterHead: intent.friendsRosterHead, scopes: 1 };
   const challenge = { ...claims, runtimeId: 'b'.repeat(32), nonce, issuedMs: nowMs, expiresMs: nowMs + 5000 };
   const handshakes = [];
+  const peerSecrets = new Map();
+  const peerCredentials = { async load(key) { return peerSecrets.get(key) ?? null; }, async save(key, value) { peerSecrets.set(key, value); } };
+  const peerIdentity = new FriendsIdentity(peerCredentials);
+  const peerDevices = new FriendsDeviceIdentity({ credentials: peerCredentials, friendsIdentity: peerIdentity });
+  const peerRosters = new DMRosterReader(new DMRosterCheckpointStore(peerCredentials));
+  const peer = await peerIdentity.create();
+  assert.equal((await peerIdentity.initializeLocalRoster({ expectedProfileId: peer.profileId, devices: peerDevices, rosters: peerRosters,
+    clock, expiresAtMs: nowMs + 30_000, writerValidUntilMs: nowMs + 60_000, requireCurrent })).status, 'ready');
+  const peerDevice = await peerDevices.get(peer.profileId);
+  const peerRoster = rosterPublicationWire(await peerRosters.readStoredProof({ localProfileId: peer.profileId,
+    pinnedRoot: peer.profileKey, deviceId: peerDevice.deviceId, nowMs }));
+  const lookup = { peerProfileId: peer.profileId, peerRoot: peer.profileKey,
+    friendCode: Buffer.alloc(32, 3).toString('base64url'), requestId: hexId('7') };
+  const target = { peerDeviceId: peerDevice.deviceId, issuedNotBeforeMs: nowMs - 10, expiresAtMs: nowMs + 5000, roster: peerRoster, chain: [] };
+  const codeId = hexId('8');
+  const ownCode = { friendCode: Buffer.alloc(32, 6).toString('base64url'), expiresAtMs: nowMs + 7000 };
+  const scopeBySocket = new WeakMap();
   relay.configure((reply, request, socket) => {
-    assert.equal(request.headers.authorization, undefined);
-    if (request.method === 'GET') return { ...reply, headers: { ...reply.headers, 'PawTalk-Temporary-Room-Enrollment': '1' } };
+    if (request.method === 'GET') {
+      assert.equal(request.headers.authorization, undefined);
+      return { ...reply, headers: { ...reply.headers, 'PawTalk-Temporary-Room-Enrollment': '1' } };
+    }
     const body = JSON.parse(request.body);
     handshakes.push(body.op);
+    if (body.op === 'getFriendTarget') {
+      assert.equal(scopeBySocket.get(socket), 1);
+      assert.equal(request.headers.authorization, 'Bearer ' + token);
+      assert.deepEqual(body, { op: 'getFriendTarget', recipientId: lookup.peerProfileId, recipientDeviceId: '',
+        requestId: lookup.requestId, friendCode: lookup.friendCode, knownRevision: 0, knownHead: '' });
+      return { ...reply, body: JSON.stringify(target) };
+    }
+    if (body.op === 'issueFriendCode' || body.op === 'revokeFriendCode') {
+      assert.equal(scopeBySocket.get(socket), 2);
+      assert.equal(request.headers.authorization, 'Bearer ' + token);
+      assert.deepEqual(body, { op: body.op, codeId });
+      return { ...reply, body: JSON.stringify(body.op === 'issueFriendCode' ? ownCode : { ok: true }) };
+    }
+    assert.equal(request.headers.authorization, undefined);
     if (body.op === 'begin') {
-      assert.deepEqual(body, { op: 'begin', profileId, deviceId: friends.deviceId, rosterHead: claims.rosterHead, scopes: 1 });
-      return { ...reply, body: JSON.stringify({ challenge }) };
+      assert.ok([1, 2].includes(body.scopes));
+      assert.deepEqual(body, { op: 'begin', profileId, deviceId: friends.deviceId, rosterHead: claims.rosterHead, scopes: body.scopes });
+      scopeBySocket.set(socket, body.scopes);
+      return { ...reply, body: JSON.stringify({ challenge: { ...challenge, scopes: body.scopes } }) };
     }
     assert.equal(body.op, 'finish');
     assert.equal(body.nonce, nonce);
     const transcript = signatureFrame('pawtalk-relay-device-session-prototype-v1', claims.relayId, claims.generationId, challenge.runtimeId,
-      profileId, friends.deviceId, claims.rosterHead, '1', nonce, String(nowMs), String(challenge.expiresMs),
+      profileId, friends.deviceId, claims.rosterHead, String(scopeBySocket.get(socket)), nonce, String(nowMs), String(challenge.expiresMs),
       socket.exportKeyingMaterial(32, 'EXPORTER-PawTalk-Relay-Session-v1').toString('hex'));
     const key = createPublicKey({ key: { kty: 'OKP', crv: 'Ed25519', x: friends.deviceKey }, format: 'jwk' });
     assert.ok(verify(null, transcript, key, Buffer.from(body.signature, 'base64url')));
-    return { ...reply, body: JSON.stringify({ credential: token }) };
+    return { ...reply, body: JSON.stringify({ credential: token }), headers: { ...reply.headers, 'PawTalk-Friend-Target': '1' } };
   });
   const routeLease = await acquireTemporaryRoomRoute(routeOptions);
   assert.ok(routeLease);
@@ -436,6 +473,36 @@ test('pinned temporary LAN enrollment preserves exact joined scope through both 
   assert.equal(routeLease.signal.aborted, true);
   assert.equal(await routeLease.withCurrent(() => assert.fail('released lease handed off')), null);
   mailbox.close();
+  const resolveTarget = createNativeFriendsTargetLookup({ identity, devices, rosters, membership, clock, openTLS: relay.openTLS });
+  const temporaryRoomBinding = { serverId, endpointId: repeat.endpointId, authorityId: repeat.authorityId };
+  const targetOptions = { ...lookup, temporaryRoom: temporaryRoomBinding, route: repeat.route, profileId, localDeviceId: friends.deviceId,
+    storage, signal, requireCurrent, requireQueueCurrent: requireCurrent,
+    withCurrent: (start, withAuthority) => withAuthority(current => storage.transaction(async tx => {
+      assert.ok(await tx.getState(admissionNamespace, admissionKey));
+      if (current()) start();
+    })),
+  };
+  assert.equal(await resolveTarget({ ...targetOptions, temporaryRoom: { ...temporaryRoomBinding, authorityId: hexId('a') } }), null);
+  assert.deepEqual(handshakes, ['begin', 'finish']);
+  const found = await resolveTarget(targetOptions);
+  assert.equal(found?.peerDeviceId, peerDevice.deviceId);
+  assert.equal(found.expiresAtMs, target.expiresAtMs);
+  assert.deepEqual(handshakes, ['begin', 'finish', 'begin', 'finish', 'getFriendTarget']);
+  assert.equal(await found.holdQueue(current => storage.transaction(async tx =>
+    Boolean(await tx.getState(admissionNamespace, admissionKey)) && current())), true);
+  found.release();
+  assert.equal(await found.holdQueue(() => assert.fail('released lookup queued a request')), null);
+  const changeCode = { profileId, route: repeat.route, temporaryLease: repeat, codeId, clock, signal, requireCurrent };
+  assert.deepEqual(await changeCurrentFriendsCode({ ...changeCode, route: { ...repeat.route, generationId: hexId('d') }, operation: 'issue' }),
+    { status: 'unavailable', codeId });
+  assert.deepEqual(await changeCurrentFriendsCode({ ...changeCode, operation: 'issue', async finalizeIssue(issued, guard) {
+    assert.equal(guard.requireCurrent(), true);
+    assert.equal(guard.validUntilMs, ownCode.expiresAtMs);
+    assert.ok(await storage.transaction(tx => tx.getState(admissionNamespace, admissionKey)));
+    return issued;
+  } }), { status: 'issued', codeId, ...ownCode });
+  assert.deepEqual(await changeCurrentFriendsCode({ ...changeCode, operation: 'revoke' }), { status: 'revoked', codeId });
+  assert.deepEqual(handshakes.slice(-6), ['begin', 'finish', 'issueFriendCode', 'begin', 'finish', 'revokeFriendCode']);
   credentials.set('pawtalk:memberships:v2', JSON.stringify([{ ...record, address: address.replace('10.12.13.14', '10.12.13.15') }]));
   const beforeReplacement = relay.dials();
   assert.equal(await acquireTemporaryRoomRoute({ ...routeOptions, expected: routeBinding }), null);

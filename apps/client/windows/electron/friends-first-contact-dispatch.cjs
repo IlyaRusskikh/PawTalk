@@ -31,16 +31,20 @@ function validScope(scope, requireCurrent) {
     typeof requireCurrent === 'function';
 }
 
-function retryId({ profileId, localDeviceId, peerProfileId, route, friendCode }) {
+function retryId({ profileId, localDeviceId, peerProfileId, route, friendCode, temporaryRoom }) {
   const frame = signatureFrame('pawtalk-friends-first-contact-local-attempt-v1', profileId, localDeviceId, peerProfileId,
-    route.relayId, route.generationId, friendCode);
+    route.relayId, route.generationId, friendCode,
+    ...(temporaryRoom ? [temporaryRoom.serverId, temporaryRoom.endpointId, temporaryRoom.authorityId] : []));
   try { return createHash('sha256').update(frame).digest('hex'); }
   finally { frame.fill(0); }
 }
 
-function createFriendsFirstContactDispatch({ identity, resolveAdmission, readOwnDevice, now = Date.now }) {
+function createFriendsFirstContactDispatch({ identity, resolveAdmission, readOwnDevice, inspectTemporaryRoute, now = Date.now }) {
   if (typeof identity?.issuePrivateFriendRequest !== 'function' || typeof resolveAdmission !== 'function' || typeof now !== 'function' ||
-      (readOwnDevice !== undefined && typeof readOwnDevice !== 'function')) throw new TypeError('Trusted first-contact dispatch is required');
+      (readOwnDevice !== undefined && typeof readOwnDevice !== 'function') ||
+      (inspectTemporaryRoute !== undefined && typeof inspectTemporaryRoute !== 'function')) {
+    throw new TypeError('Trusted first-contact dispatch is required');
+  }
   const drafts = new WeakMap();
   const running = new Set();
 
@@ -66,7 +70,7 @@ function createFriendsFirstContactDispatch({ identity, resolveAdmission, readOwn
     };
   }
 
-  async function preview({ scope, text, friendCode, requireCurrent } = {}) {
+  async function preview({ scope, text, friendCode, requireCurrent, serverId } = {}) {
     if (!validScope(scope, requireCurrent)) return { status: 'unavailable' };
     if (!isFriendCode(friendCode)) return { status: 'invalid-code' };
     const check = guard(scope, requireCurrent);
@@ -75,20 +79,37 @@ function createFriendsFirstContactDispatch({ identity, resolveAdmission, readOwn
       if (verified.status !== 'verified-card') return { status: verified.status };
       const { profileId, localDeviceId, storage } = scope;
       const { profileId: peerProfileId, profileRoot: peerRoot, purpose, routes } = verified.identity;
-      if (purpose !== 'friend-request' || profileId === peerProfileId || routes.length === 0) return { status: 'unavailable' };
+      if (purpose !== 'friend-request' || profileId === peerProfileId) return { status: 'unavailable' };
       const readPair = pairReader(scope, peerProfileId, peerRoot);
-      const selections = new FriendsRelaySelections({ storage, localProfileId: profileId });
-      const selection = await selections.read({ localDeviceId, peerProfileId });
-      check(verified.expiresAtMs);
-      if (!routes.some(route => sameRoute(route, selection.route))) return { status: 'selection-required' };
       const current = () => Boolean(check(verified.expiresAtMs));
-      const snapshot = await selections.withCurrent(selection, async () => ({ pair: await storage.transaction(readPair) }), current);
-      if (!snapshot) return { status: 'selection-required' };
+      let selection, route, temporaryRoom, pair;
+      if (serverId !== undefined) {
+        if (typeof serverId !== 'string' || !/^[a-f0-9]{32}$/.test(serverId) || routes.length !== 0 || !inspectTemporaryRoute) {
+          return { status: 'unavailable' };
+        }
+        pair = await storage.transaction(readPair);
+        current();
+        const inspected = await inspectTemporaryRoute({ serverId, scope, requireCurrent: current });
+        if (!inspected) return { status: 'unavailable' };
+        ({ route } = inspected);
+        temporaryRoom = Object.freeze({ serverId, endpointId: inspected.endpointId, authorityId: inspected.authorityId });
+        if (![route?.relayId, route?.generationId, temporaryRoom.endpointId, temporaryRoom.authorityId].every(isId)) return { status: 'unavailable' };
+      } else {
+        if (routes.length === 0) return { status: 'unavailable' };
+        const selections = new FriendsRelaySelections({ storage, localProfileId: profileId });
+        selection = await selections.read({ localDeviceId, peerProfileId });
+        current();
+        route = selection.route;
+        if (!routes.some(candidate => sameRoute(candidate, route))) return { status: 'selection-required' };
+        const snapshot = await selections.withCurrent(selection, async () => ({ pair: await storage.transaction(readPair) }), current);
+        if (!snapshot) return { status: 'selection-required' };
+        pair = snapshot.pair;
+      }
       current();
       const draft = Object.freeze({});
-      drafts.set(draft, { profileId, localDeviceId, peerProfileId, peerRoot, friendCode, selection, route: selection.route,
-        peerCard: verified.card, expiresAtMs: verified.expiresAtMs, pairRevision: snapshot.pair?.revision ?? 0 });
-      return { status: 'ready', draft, peerProfileId, route: selection.route };
+      drafts.set(draft, { profileId, localDeviceId, peerProfileId, peerRoot, friendCode, selection, route, temporaryRoom,
+        peerCard: verified.card, expiresAtMs: verified.expiresAtMs, pairRevision: pair?.revision ?? 0 });
+      return { status: 'ready', draft, peerProfileId, route, ...(temporaryRoom && { serverId }) };
     } catch (error) {
       return { status: error instanceof DispatchDenied && error.status === 'expired' ? 'card-expired' : 'unavailable' };
     }
@@ -99,15 +120,16 @@ function createFriendsFirstContactDispatch({ identity, resolveAdmission, readOwn
     if (!attempt || !validScope(scope, requireCurrent) || scope.profileId !== attempt.profileId || scope.localDeviceId !== attempt.localDeviceId) {
       return { status: 'unavailable' };
     }
-    const { profileId, localDeviceId, peerProfileId, peerRoot, friendCode, route, selection, peerCard, pairRevision } = attempt;
+    const { profileId, localDeviceId, peerProfileId, peerRoot, friendCode, route, selection, temporaryRoom, peerCard, pairRevision } = attempt;
     const requestId = retryId(attempt);
     if (running.has(requestId) || running.size >= 32) return { status: 'unavailable' };
     running.add(requestId);
     const check = guard(scope, requireCurrent, signal);
     let deadline = attempt.expiresAtMs;
+    let admission;
     const requireLive = () => Boolean(check(deadline));
     const storage = scope.storage;
-    const selections = new FriendsRelaySelections({ storage, localProfileId: profileId });
+    const selections = selection && new FriendsRelaySelections({ storage, localProfileId: profileId });
     const readPair = pairReader(scope, peerProfileId, peerRoot);
     async function readCurrentPair(tx) {
       requireLive();
@@ -116,7 +138,7 @@ function createFriendsFirstContactDispatch({ identity, resolveAdmission, readOwn
       requireLive();
       return pair;
     }
-    const inCurrentSelection = work => selections.withCurrent(selection, work, requireLive);
+    const inCurrentSelection = work => selections ? selections.withCurrent(selection, work, requireLive) : requireLive() && work();
 
     async function confirmDevice() {
       requireLive();
@@ -127,8 +149,11 @@ function createFriendsFirstContactDispatch({ identity, resolveAdmission, readOwn
     async function alreadyQueued(tx, pair) {
       const saved = await readFirstContactIntentFromTransaction(tx, { localProfileId: profileId, requestId });
       if (saved) {
+        const sameSelectedRoute = temporaryRoom ? saved.relayId === route.relayId && saved.generationId === route.generationId &&
+          Object.entries(temporaryRoom).every(([key, value]) => saved.temporaryRoom?.[key] === value) :
+          !saved.temporaryRoom && saved.peerCard.routes.some(candidate => sameRoute(candidate, route));
         if (saved.localDeviceId !== localDeviceId || saved.peerProfileId !== peerProfileId || saved.peerCard.profileRoot !== peerRoot ||
-            saved.friendCode !== friendCode || !saved.peerCard.routes.some(candidate => sameRoute(candidate, route))) throw unavailable();
+            saved.friendCode !== friendCode || !sameSelectedRoute) throw unavailable();
         check(Math.min(deadline, saved.peerCard.expiresAtMs, saved.proof.expiresAtMs, saved.admissionExpiresAtMs));
         return true;
       }
@@ -153,11 +178,13 @@ function createFriendsFirstContactDispatch({ identity, resolveAdmission, readOwn
       let resolving = true;
       let handoffStarted = false;
       let handoffAccepted = false;
-      const withCurrent = async (start, withAuthority = work => work(() => true)) => {
-        if (!resolving || handoffStarted || typeof start !== 'function' || typeof withAuthority !== 'function') throw unavailable();
+      const withCurrent = async (start, withAuthority) => {
+        if (!resolving || handoffStarted || typeof start !== 'function' ||
+            (withAuthority === undefined ? temporaryRoom : typeof withAuthority !== 'function')) throw unavailable();
+        const holdAuthority = withAuthority ?? (work => work(() => true));
         handoffStarted = true;
         await confirmDevice();
-        const accepted = await inCurrentSelection(() => withAuthority(requireAuthority => storage.transaction(async tx => {
+        const accepted = await inCurrentSelection(() => holdAuthority(requireAuthority => storage.transaction(async tx => {
           const pair = await readCurrentPair(tx);
           if (await alreadyQueued(tx, pair) || !resolving || requireAuthority() !== true) throw unavailable();
           requireLive();
@@ -167,9 +194,9 @@ function createFriendsFirstContactDispatch({ identity, resolveAdmission, readOwn
         if (accepted !== true) throw unavailable();
         handoffAccepted = true;
       };
-      let admission;
       try {
         admission = await resolveAdmission({ route, peerProfileId, peerRoot, profileId, localDeviceId, friendCode, requestId, storage,
+          ...(temporaryRoom && { temporaryRoom }),
           signal: signal ?? scope.signal,
           requireCurrent: () => { try { return resolving && requireLive(); } catch { return false; } },
           requireQueueCurrent: () => { try { return requireLive(); } catch { return false; } }, withCurrent });
@@ -177,9 +204,11 @@ function createFriendsFirstContactDispatch({ identity, resolveAdmission, readOwn
         resolving = false;
       }
       if (!handoffAccepted || !admission || typeof admission !== 'object' ||
-          Reflect.ownKeys(admission).some(field => !admissionFields.includes(field) && field !== 'holdQueue') ||
+          Reflect.ownKeys(admission).some(field => !admissionFields.includes(field) && field !== 'holdQueue' &&
+            (!temporaryRoom || field !== 'release')) ||
           !admissionFields.every(field => Object.hasOwn(admission, field)) ||
-          (Object.hasOwn(admission, 'holdQueue') && typeof admission.holdQueue !== 'function')) throw unavailable();
+          ((temporaryRoom || Object.hasOwn(admission, 'holdQueue')) && typeof admission.holdQueue !== 'function') ||
+          (Object.hasOwn(admission, 'release') && typeof admission.release !== 'function')) throw unavailable();
       const { peerDeviceId, issuedNotBeforeMs, expiresAtMs: admissionExpiresAtMs } = admission ?? {};
       if (!isId(peerDeviceId) || !isTime(issuedNotBeforeMs) || !isTime(admissionExpiresAtMs) ||
           issuedNotBeforeMs >= admissionExpiresAtMs) throw unavailable();
@@ -215,6 +244,7 @@ function createFriendsFirstContactDispatch({ identity, resolveAdmission, readOwn
         return queueFirstContactRequest({ storage: guardedStorage, now: () => check(deadline), intent: {
           localProfileId: profileId, localDeviceId, peerProfileId, peerDeviceId, relayId: route.relayId, generationId: route.generationId,
           friendCode, proof: issued.proof, peerCard, expectedPairRevision: pairRevision, admissionExpiresAtMs, issuedNotBeforeMs,
+          ...(temporaryRoom && { temporaryRoom }),
         } });
       }));
       if (queued?.status === 'saved') return { status: 'queued', requestId };
@@ -224,6 +254,7 @@ function createFriendsFirstContactDispatch({ identity, resolveAdmission, readOwn
       return { status: error instanceof DispatchDenied ? error.status : 'unavailable' };
     } finally {
       running.delete(requestId);
+      if (temporaryRoom && typeof admission?.release === 'function') admission.release();
     }
   }
 

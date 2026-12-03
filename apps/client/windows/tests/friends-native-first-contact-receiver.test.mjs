@@ -1,22 +1,27 @@
 import assert from 'node:assert/strict';
+import { createHash, generateKeyPairSync, sign } from 'node:crypto';
+import { once } from 'node:events';
+import https from 'node:https';
 import test from 'node:test';
+import tls from 'node:tls';
 import binding from '../electron/dm-signal-binding.cjs';
 import admissionsModule from '../electron/friends-relay-admissions.cjs';
+import localAdmissionsModule from '../electron/friends-local-relay-admissions.cjs';
+import capabilityModule from '../electron/friends-relay-capabilities.cjs';
+import localRouteModule from '../electron/friends-local-relay-route.cjs';
 import receiverModule from '../electron/friends-native-first-contact-receiver.cjs';
 
 const { provisionDMSignalIdentity } = binding;
 const { FriendsRelayAdmissions } = admissionsModule;
+const { createLocalRelayEnrollmentAdmissions } = localAdmissionsModule;
+const { probeTemporaryRoomEnrollment, friendsRelayCapabilityFeatures } = capabilityModule;
+const { acquireTemporaryRoomRoute } = localRouteModule;
 const { createNativeFriendsFirstContactReceiver } = receiverModule;
 const id = char => char.repeat(64);
 
-test('continued pages from one Relay cannot starve the next admitted route', async () => {
-  const profileId = id('a');
-  const deviceId = id('b');
-  const clock = () => 1_000_000;
-  const expiresAtMs = clock() + 1000;
-  const requireCurrent = () => true;
+function testStorage() {
   let rows = new Map();
-  const storage = { async transaction(work, beforeCommit) {
+  return { async transaction(work, beforeCommit) {
     const draft = new Map(rows);
     const key = (namespace, name) => namespace + ':' + name;
     const result = await work({
@@ -34,6 +39,15 @@ test('continued pages from one Relay cannot starve the next admitted route', asy
     rows = draft;
     return result;
   } };
+}
+
+test('continued pages from one Relay cannot starve the next admitted route', async () => {
+  const profileId = id('a');
+  const deviceId = id('b');
+  const clock = () => 1_000_000;
+  const expiresAtMs = clock() + 1000;
+  const requireCurrent = () => true;
+  const storage = testStorage();
   await storage.transaction(tx => provisionDMSignalIdentity(tx, { profileId, deviceId, registrationId: 42 },
     { serialize: () => Buffer.of(1) }));
   const admissions = new FriendsRelayAdmissions({ storage, profileId, clock });
@@ -71,4 +85,118 @@ test('continued pages from one Relay cannot starve the next admitted route', asy
   } finally {
     receiver.close();
   }
+});
+
+async function temporaryCapability(t, relayId, generationId) {
+  const der = (tag, ...parts) => {
+    const body = Buffer.concat(parts);
+    const length = body.length < 128 ? [body.length] : body.length < 256 ? [0x81, body.length] : [0x82, body.length >> 8, body.length & 255];
+    return Buffer.concat([Buffer.from([tag, ...length]), body]);
+  };
+  const seq = (...parts) => der(0x30, ...parts);
+  const cn = seq(der(0x31, seq(der(6, Buffer.from('550403', 'hex')), der(0x0c, Buffer.from('loopback fixture')))));
+  const alg = seq(der(6, Buffer.from('2a8648ce3d040302', 'hex')));
+  const validity = seq(der(0x18, Buffer.from('20200101000000Z')), der(0x18, Buffer.from('20990101000000Z')));
+  const { privateKey, publicKey } = generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+  const tbs = seq(der(0xa0, der(2, Buffer.of(2))), der(2, Buffer.of(1)), alg, cn, validity, cn,
+    publicKey.export({ type: 'spki', format: 'der' }));
+  const certificate = seq(tbs, alg, der(3, Buffer.of(0), sign('sha256', tbs, privateKey)));
+  const cert = '-----BEGIN CERTIFICATE-----\n' + certificate.toString('base64').match(/.{1,64}/g).join('\n') + '\n-----END CERTIFICATE-----\n';
+  const tlsFingerprint = createHash('sha256').update(certificate).digest('hex');
+  const origin = 'https://10.12.13.14:7443';
+  const body = JSON.stringify({ version: 1, relayId, generationId, features: friendsRelayCapabilityFeatures });
+  let probes = 0;
+  const server = https.createServer({ key: privateKey.export({ type: 'pkcs8', format: 'pem' }), cert, minVersion: 'TLSv1.3' }, (request, response) => {
+    assert.equal(request.url, '/api/dm/v1/capabilities');
+    assert.equal(request.headers.authorization, undefined);
+    probes++;
+    response.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body), 'PawTalk-Temporary-Room-Enrollment': '1' });
+    response.end(body);
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  async function openTLS(requestedOrigin, pin, { signal }) {
+    assert.equal(requestedOrigin, origin);
+    assert.equal(pin, tlsFingerprint);
+    const socket = tls.connect({ host: '127.0.0.1', port: server.address().port, rejectUnauthorized: false, minVersion: 'TLSv1.3', signal });
+    try { await once(socket, 'secureConnect'); return { socket, origin }; }
+    catch (error) { socket.destroy(); throw error; }
+  }
+  return { origin, tlsFingerprint, openTLS, probes: () => probes };
+}
+
+test('one explicitly bound temporary room cannot starve public admissions or continue after leaving', async t => {
+  const profileId = id('a'), deviceId = id('b'), relayId = id('1'), generationId = id('3');
+  const serverId = 'c'.repeat(32);
+  const publicRelayId = id('2');
+  const clock = () => 1_000_000;
+  const expiresAtMs = clock() + 1000;
+  const signal = AbortSignal.timeout(6000);
+  const requireCurrent = () => true;
+  const storage = testStorage();
+  await storage.transaction(tx => provisionDMSignalIdentity(tx, { profileId, deviceId, registrationId: 42 },
+    { serialize: () => Buffer.of(1) }));
+  const { origin, tlsFingerprint, openTLS, probes } = await temporaryCapability(t, relayId, generationId);
+  const community = { serverId, origin, tlsFingerprint, cutoverDigest: id('d'), anchorDigest: id('e') };
+  let joined = true;
+  const membership = {
+    async findJoinedFriendsLocalRelayCommunity(selected) { return joined && selected === serverId ? community : null; },
+    withCurrentFriendsLocalRelayCommunity(selected, work) { return joined && selected === community ? work() : null; },
+  };
+  const roster = { rosterHead: id('f'), deviceKey: 'fixture-device-key', expiresAtMs };
+  const identity = { get: async () => ({ profileId, profileKey: 'fixture-root' }) };
+  const devices = { get: async () => ({ profileId, deviceId, deviceKey: roster.deviceKey }) };
+  const rosters = { readStoredProof: async () => ({}), readCurrentDevice: async () => roster,
+    useCurrentDevice: async (_input, work) => work(roster) };
+  const route = await probeTemporaryRoomEnrollment({ origin, tlsFingerprint, signal, requireCurrent, openTLS });
+  assert.ok(route);
+  const localAdmissions = createLocalRelayEnrollmentAdmissions({ storage, profileId, deviceId, community, route, clock,
+    withCurrentCommunity: work => membership.withCurrentFriendsLocalRelayCommunity(community, work) });
+  assert.deepEqual(await localAdmissions.save({ expectedRevision: 0, requireCurrent, signal,
+    result: { origin, relayId, generationId, fingerprint: tlsFingerprint, profileId, deviceId, grantId: id('4'), expiresAtMs } }),
+  { status: 'saved' });
+  const publicAdmissions = new FriendsRelayAdmissions({ storage, profileId, clock });
+  assert.equal((await publicAdmissions.save({ expectedRevision: 0, requireCurrent, result: { origin: 'https://relay.pawtalk.net',
+    relayId: publicRelayId, generationId, fingerprint: id('7'), profileId, deviceId, grantId: id('8'), expiresAtMs } })).status, 'saved');
+  const first = await acquireTemporaryRoomRoute({ serverId, profileId, deviceId, identity, devices, rosters, membership, storage,
+    clock, requireCurrent, signal, openTLS });
+  const { endpointId, authorityId } = first;
+  first.release();
+  const opened = [];
+  const retired = [];
+  const receiver = await createNativeFriendsFirstContactReceiver({ storage, profileId, clock, requireCurrent,
+    identity, devices, rosters, membership, signal, openTLS, temporaryRoute: { serverId, expected: { endpointId, authorityId, relayId, generationId } },
+    async openMailbox(input) {
+      assert.equal(input.expected.scopes, 2);
+      if (input.expected.relayId === relayId) {
+        assert.equal(input.origin, origin);
+        assert.notEqual(input.signal, signal);
+        assert.notEqual(input.openTLS, openTLS);
+        assert.equal(await input.withHandshakeSend(() => true), true);
+      }
+      opened.push(input.expected.relayId);
+      return { relayId: input.expected.relayId, close() { retired.push(input.expected.relayId); } };
+    },
+    async processPage({ mailbox, temporaryRoom, withLocal, onCommitted }) {
+      if (mailbox.relayId === relayId) {
+        assert.deepEqual(temporaryRoom, { serverId, authorityId, relayId, generationId });
+        assert.equal(await withLocal(guard => storage.transaction(async () => guard())), true);
+        return { nextCursor: id('5'), ackDeferred: 0 };
+      }
+      assert.equal(temporaryRoom, undefined);
+      onCommitted();
+      return { nextCursor: null, ackDeferred: 0 };
+    },
+  });
+  t.after(() => receiver.close());
+  for (let page = 0; page < 4; page++) assert.deepEqual(await receiver.poll(), { committed: 0, more: true });
+  assert.deepEqual(await receiver.poll(), { committed: 1, more: false });
+  assert.deepEqual(opened, [relayId, publicRelayId]);
+  assert.deepEqual(retired, opened);
+  assert.equal(probes(), 3);
+  joined = false;
+  assert.deepEqual(await receiver.poll(), { committed: 1, more: false });
+  assert.deepEqual(opened, [relayId, publicRelayId, publicRelayId]);
+  assert.equal(probes(), 3, 'a room the user left must never be dialed on the next sweep');
 });
