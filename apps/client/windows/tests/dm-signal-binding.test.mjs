@@ -1,7 +1,11 @@
 import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
+import { resolve } from 'node:path';
 import test from 'node:test';
 import signal from '../electron/dm-signal-binding.cjs';
 import storage from '../electron/dm-transactional-state.cjs';
+import { buildVerifiedOrdinaryPreKeyBundle } from '../electron/friends-signal-prekey-bundle.cjs';
+import { prepareFriendsSignalPreKey } from '../electron/friends-signal-prekey-pool.cjs';
 
 const { DMSignalPacketRejected, createDMSignalBinding, provisionDMSignalIdentity, provisionDMSignalPreKeys,
   readDMLocalSignalRegistration } = signal;
@@ -14,6 +18,98 @@ const address = {
 };
 const wire = Buffer.from([3, 9]);
 const plaintext = Buffer.from('decoded fixture');
+const signalPath = process.env.PAWTALK_TEST_LIBSIGNAL_PACKAGE;
+
+test('native Signal opens a simultaneous session continuation without accessing prekeys and rejects a fresh pinned initiation',
+  { skip: !signalPath }, async t => {
+    const api = createRequire(import.meta.url)(resolve(signalPath));
+    const id = digit => digit.repeat(64);
+    const now = Date.now();
+    const route = { origin: 'https://relay.pawtalk.net', relayId: id('a'), generationId: id('b'), tlsFingerprint: id('c') };
+    const { PreKey, Whisper } = api.CiphertextMessageType;
+
+    async function device(identity, key = api.PrivateKey.generate()) {
+      let committed = new Map(), pending, watchPrekeys = false;
+      const prekeyAccesses = [];
+      function observe(operation, name) {
+        if (watchPrekeys && name.startsWith('state.prekey-')) prekeyAccesses.push(operation);
+      }
+      const storage = new DMTransactionalState({
+        begin() { pending = new Map(committed); },
+        get(name) { observe('read', name); return pending.has(name) ? Buffer.from(pending.get(name)) : null; },
+        put(name, value, insertOnly) {
+          observe('write', name);
+          if (insertOnly) assert.ok(!pending.has(name));
+          pending.set(name, Buffer.from(value));
+        },
+        remove(name) { observe('delete', name); pending.delete(name); },
+        commit() { committed = pending; },
+        rollback() { pending = undefined; },
+        close() {},
+      }, identity.profileId);
+      t.after(() => storage.close());
+      await storage.transaction(tx => provisionDMSignalIdentity(tx, identity, key));
+      return { identity, key, storage, prekeyAccesses, state: () => new Map(committed),
+        watch() { watchPrekeys = true; }, publicKey: key.getPublicKey() };
+    }
+
+    const first = await device(local);
+    const second = await device({ ...remote, registrationId: 41 });
+    const binding = (device, peer) => createDMSignalBinding({ api, local: device.identity,
+      peer: { ...peer.identity, publicKey: peer.publicKey } });
+    const oneTime = async (device, slot = 0) => {
+      const prepared = await prepareFriendsSignalPreKey({ api, storage: device.storage, ...device.identity, route,
+        authorityId: id('d'), rosterHead: id('e'), nowMs: now, expiresAtMs: now + 30_000, requireCurrent: () => true, slot });
+      return buildVerifiedOrdinaryPreKeyBundle(api, prepared.fields, device.publicKey).bundle;
+    };
+    const firstBundle = await oneTime(first);
+    const secondBundle = await oneTime(second);
+    const unusedBundle = await oneTime(second, 1);
+    const pair = (sender, recipient, marker) => ({ senderProfileId: sender.identity.profileId, senderDeviceId: sender.identity.deviceId,
+      recipientProfileId: recipient.identity.profileId, recipientDeviceId: recipient.identity.deviceId, envelopeId: id(marker) });
+    const synthetic = Buffer.alloc(20, 1);
+    async function send(sender, recipient, marker, bundle) {
+      const address = pair(sender, recipient, marker);
+      const wire = await sender.storage.transaction(async tx => {
+        const signal = binding(sender, recipient)(tx);
+        if (bundle) await signal.prepareSession(bundle);
+        return signal.encryptMessage(address, synthetic);
+      });
+      return { address, wire };
+    }
+    const receive = (recipient, sender, packet, options) => recipient.storage.transaction(tx =>
+      binding(recipient, sender)(tx).decryptMessage(packet.address, packet.wire, options));
+    const initialToSecond = await send(first, second, '5', secondBundle);
+    const initialToFirst = await send(second, first, '6', firstBundle);
+    assert.deepEqual([initialToSecond.wire[0], initialToFirst.wire[0]], [PreKey, PreKey]);
+    assert.ok((await receive(first, second, initialToFirst)).equals(synthetic));
+    assert.ok((await receive(second, first, initialToSecond)).equals(synthetic));
+    first.watch();
+    second.watch();
+
+    const existing = { requireExistingSession: true };
+    const nextToSecond = await send(first, second, '7');
+    const nextToFirst = await send(second, first, '8');
+    assert.deepEqual([nextToSecond.wire[0], nextToFirst.wire[0]].sort(), [Whisper, PreKey]);
+    const [preKeySender, whisperSender, continuation, response] = nextToSecond.wire[0] === PreKey
+      ? [first, second, nextToSecond, nextToFirst] : [second, first, nextToFirst, nextToSecond];
+    assert.ok((await receive(whisperSender, preKeySender, continuation, existing)).equals(synthetic));
+    assert.equal((await send(preKeySender, whisperSender, 'c')).wire[0], PreKey,
+      'sending the continuation alone does not confirm the sender session');
+    assert.ok((await receive(preKeySender, whisperSender, response, existing)).equals(synthetic));
+    assert.deepEqual([(await send(first, second, '9')).wire[0], (await send(second, first, 'a')).wire[0]], [Whisper, Whisper]);
+
+    const freshFirst = await device(first.identity, first.key);
+    const freshAttempt = await send(freshFirst, second, 'b', unusedBundle);
+    assert.equal(freshAttempt.wire[0], PreKey);
+    const before = second.state();
+    await assert.rejects(() => receive(second, first, freshAttempt, existing), /cannot provision or consume a prekey/);
+    const after = second.state();
+    assert.ok(after.size === before.size && [...before].every(([key, value]) => value.equals(after.get(key) ?? Buffer.alloc(0))),
+      'denial leaves the session and all protected prekey records unchanged');
+    assert.deepEqual(first.prekeyAccesses, []);
+    assert.deepEqual(second.prekeyAccesses, []);
+  });
 
 test('Signal registration needs a local key and exact stored bytes which are wiped after use', async () => {
   const name = `${local.profileId}.${local.deviceId}`;
