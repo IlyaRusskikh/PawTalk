@@ -5329,6 +5329,7 @@ async function runFriendsVideoActions() {
   const messageId = 'c'.repeat(64);
   const mp4 = { name:'Local movie.mp4', mediaType:'video/mp4', bytes:bytes.length, kind:'video' };
   const webm = { ...mp4, name:'Sent movie.webm', mediaType:'video/webm' };
+  const photo = { name:'Protected photo.png', mediaType:'image/png', bytes:3 * 1024 * 1024, kind:'file' };
   const message = (id, attachment, fields) => ({ messageId:id.repeat(64), text:attachment.name,
     sequence:5, attachment, ...fields });
   const page = { status:'ready', peerId, nextCursor:null, items:[
@@ -5338,6 +5339,7 @@ async function runFriendsVideoActions() {
     message('e', { ...mp4, name:'Wrong suffix.webm' }),
     message('f', { ...mp4, name:'Not a video.mp4', kind:'file' }),
     message('a', { ...mp4, name:'Too large.mp4', bytes:50 * 1024 * 1024 + 1 }),
+    message('b', photo, { sequence:6 }),
   ] };
   const props = {
     list: () => { throw Error('Video opened an unrelated list'); },
@@ -5376,7 +5378,7 @@ async function runFriendsVideoActions() {
     render();
     opening.resolve(page);
     const trigger = await until(() => viewButton(mp4.name), 'Available MP4 did not offer video');
-    check(viewButton(webm.name) && !viewButton('Remote.mp4') && !viewButton('Wrong suffix.webm') &&
+    check(viewButton(webm.name) && viewButton(photo.name) && !viewButton('Remote.mp4') && !viewButton('Wrong suffix.webm') &&
       !viewButton('Not a video.mp4') && !viewButton('Too large.mp4') && reads.length === 0 && !dialog(),
       'Video read ran before explicit open or offered an invalid local asset');
     trigger.click();
@@ -5385,8 +5387,9 @@ async function runFriendsVideoActions() {
     incoming.resolve({ status:'ready', kind:'video', mediaType:'video/mp4', bytes:good.buffer });
     await until(() => played.length === 1 && dialog()?.querySelector('video').getAttribute('src') === played[0],
       'Authorized local MP4 did not reach the shared viewer');
-    check(urls.length === 1 && urls[0].type === 'video/mp4' && good.every(byte => byte === 0) &&
-      !dialog().querySelector('[download], .video-next, .video-previous'), 'Video retained bytes or offered unintended direct download/neighbor');
+    check(urls.length === 1 && urls[0].type === 'video/mp4' && good.every(byte => byte === 0) && reads.length === 1 &&
+      !dialog().querySelector('[download]') && dialog().querySelector('.video-counter').textContent.endsWith('/ 3'),
+    'Video retained bytes, prefetched a neighbor or exposed an unintended download');
     dialog().querySelector('button[aria-label="Скачать оригинал"]').click();
     (await request(saves, 0, [{ peerId, messageId }])).resolve({ status:'cancelled' });
     await until(() => !dialog().querySelector('button[aria-label="Скачать оригинал"]').disabled, 'Native video save did not settle');
@@ -5430,6 +5433,33 @@ async function runFriendsVideoActions() {
     await until(() => !dialog() && lateBytes.every(byte => byte === 0), 'Lock left a pending video or its source bytes');
     check(urls.length === 2 && played.length === 2 && reads.length === 4 && saves.length === 1,
       'A stale video reply reopened playback, fetched a neighbor, or issued a native save');
+
+    render({ peerId, messageId });
+    const galleryOpen = await request(opens, 2, [peerId, null]);
+    render();
+    galleryOpen.resolve(page);
+    const photoTrigger = await until(() => viewButton(photo.name), 'Protected photo did not join the gallery');
+    check(reads.length === 4, 'Opening history prefetched a gallery item');
+    photoTrigger.click();
+    const photoRead = await request(reads, 4, [{ peerId, messageId:'b'.repeat(64) }]);
+    const png = Uint8Array.from(atob('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/r9sAAAAASUVORK5CYII='), char => char.charCodeAt(0));
+    photoRead.resolve({ status:'ready', mediaType:'image/png', bytes:png.buffer });
+    const image = await until(() => dialog()?.querySelector('img.photo-viewer-image[src]'), 'Authorized photo did not reach the gallery');
+    check(png.every(byte => byte === 0) && reads.length === 5 && !dialog().querySelector('[download], button[aria-label="Копировать изображение"]'),
+      'Paw photo retained bytes, prefetched a neighbor or exposed browser copy/download');
+    const previous = dialog().querySelector('.video-previous:not(:disabled)') || dialog().querySelector('.video-next:not(:disabled)');
+    check(previous, 'Gallery did not expose an accessible neighboring item');
+    previous.click();
+    check(!image.hasAttribute('src') && revoked.includes(urls[2].url), 'Navigation retained the prior protected image');
+    const moved = await until(() => reads[5], 'Explicit gallery navigation did not read an item');
+    const selected = moved.args[0];
+    check(selected.peerId === peerId && selected.messageId === messageId, 'Gallery handed off an unlisted or remote attachment');
+    const movedBytes = new Uint8Array(bytes);
+    moved.resolve({ status:'ready', kind:'video', mediaType:selected.direction === 'outgoing' ? 'video/webm' : 'video/mp4', bytes:movedBytes.buffer });
+    await until(() => played.length === 3 && movedBytes.every(byte => byte === 0), 'Explicit gallery navigation did not reach the exact local video');
+    close();
+    await until(() => !dialog() && document.activeElement === photoTrigger && revoked.includes(urls[3].url),
+      'Gallery close retained its video or lost the original photo trigger');
   } finally {
     flushSync(() => renderer.unmount());
     for (const restore of restores.reverse()) restore();

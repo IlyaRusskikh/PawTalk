@@ -81,11 +81,12 @@ test('all admitted inbox Relays enter the same worker queue and retired routes a
   const received = [];
   const subscriber = new AbortController();
   const lease = new AbortController();
+  let monotonicNow = 100;
   t.after(() => { subscriber.abort(); lease.abort(); });
   const direct = createNativeFriendsDirectMessaging({
     api: { PublicKey: { deserialize() {} }, CiphertextMessageType: { Whisper: 2 } }, devices: { get() {} },
     consent: { authorize() { assert.fail('Scheduling a route must not open it'); } }, textTTL: 1000,
-    clock: () => 10_000,
+    clock: () => 10_000, monotonicClock: () => monotonicNow,
   });
   direct.inbox.subscribeRoutes({ profileId: localProfileId, deviceId: localDeviceId,
     signal: subscriber.signal, replaceRoutes(routes) { received.push(routes); } });
@@ -131,6 +132,12 @@ test('all admitted inbox Relays enter the same worker queue and retired routes a
   assert.ok(next.every(route => route.relayId === routeId(maxFriendsDirectRoutes + 1) ||
     route.open === first.find(candidate => candidate.id === route.id)?.open));
   assert.ok(received.slice(1).every(routes => routes.length > 0));
+  monotonicNow += active.expiresAtMs - active.observedAtMs;
+  const afterExpiry = [];
+  const unsubscribe = direct.inbox.subscribeRoutes({ profileId: localProfileId, deviceId: localDeviceId,
+    signal: subscriber.signal, replaceRoutes(routes) { afterExpiry.push(routes); } });
+  assert.deepEqual(afterExpiry, [[]], 'elapsed monotonic time expires the routes even before wall time advances');
+  unsubscribe();
   subscriber.abort();
   const total = received.length;
   lease.abort();

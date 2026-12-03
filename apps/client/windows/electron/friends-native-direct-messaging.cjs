@@ -30,7 +30,6 @@ const { createFriendsAlternateDeviceRequests } = require('./friends-alternate-de
 const { processNativeReadReceiptRoute } = require('./friends-native-read-receipt-route.cjs');
 
 const rosterDiscoveryIntervalMs = 60_000;
-const tick = () => Math.floor(performance.now());
 const peerKey = (profileId, peerId) => profileId + '.' + peerId;
 const entryKey = ({ localProfileId, peerProfileId, peerDeviceId }) => peerKey(localProfileId, peerProfileId) + '.' + peerDeviceId;
 const noTextRecipients = Object.freeze({ status: 'unavailable', targets: Object.freeze([]) });
@@ -49,7 +48,9 @@ class SiblingIntentAuthorityLost extends Error {}
 function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, attachments, interactive, profileExchange, textMutations, sharedPins,
   routeDisclosure, probeRelayCandidate, standbyText,
   requireCompleteTextRoster = false, enablePendingText = false, enableSiblingBootstrap = false,
-  enableSiblingReceiptRecovery = false, enableReadReceipts = false, clock = Date.now }) {
+  enableSiblingReceiptRecovery = false, enableReadReceipts = false, clock = Date.now,
+  monotonicClock = () => performance.now() }) {
+  const tick = () => Math.floor(monotonicClock());
   const entries = new Map();
   const preferred = new Map();
   const subscribers = new Set();
