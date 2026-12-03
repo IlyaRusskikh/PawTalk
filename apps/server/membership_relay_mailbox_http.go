@@ -225,7 +225,7 @@ func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error
 		expected = []string{"digest"}
 	case "publishPreKey":
 		expected = []string{"proof"}
-	case "publishReadReceiptCapability", "publishStandbyCapability":
+	case "publishReadReceiptCapability", "publishStandbyCapability", "publishFileGalleryCapability":
 		proof, err := parseRelayReadReceiptCapabilityProof(request.preKeyProof)
 		if err != nil {
 			return request, errRelaySessionDenied
@@ -244,7 +244,7 @@ func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error
 		expected = []string{"senderId", "senderDeviceId", "envelopeId", "digest", "routeRevision"}
 	case "confirmDirectConsent", "confirmAlternateConsent", "lookupDirectConsent", "getConsentSignalIdentity":
 		expected = []string{"digest"}
-	case "getReadReceiptCapability":
+	case "getReadReceiptCapability", "getFileGalleryCapability":
 		if !validHexID(request.digest, 64) {
 			return request, errRelaySessionDenied
 		}
@@ -450,6 +450,9 @@ func (handler *relayMailboxHTTPHandler) ServeHTTP(w http.ResponseWriter, r *http
 		if request.op == "finish" && handler.mailbox.standbyCapabilityHTTPEnabled() {
 			w.Header().Set("PawTalk-Standby-Capability", "1")
 		}
+		if request.op == "finish" && handler.attachmentResumeHTTPReady() && handler.mailbox.fileGalleryCapabilityHTTPEnabled() {
+			w.Header().Set(relayFileGalleryCapabilityHeader, "1")
+		}
 		if request.op == "finish" && handler.mailbox.consentPreKeyHTTPEnabled() {
 			w.Header().Set("PawTalk-Consent-PreKey", "1")
 		}
@@ -609,10 +612,13 @@ func (handler *relayMailboxHTTPHandler) handle(ctx context.Context, controller *
 	if request.op == "getConsentSignalIdentity" {
 		return mailbox.consentSignalIdentityHTTP(ctx, controller, request, binding, credential, reply)
 	}
-	if request.op == "publishReadReceiptCapability" || request.op == "publishStandbyCapability" {
+	if (request.op == "publishFileGalleryCapability" || request.op == "getFileGalleryCapability") && !handler.attachmentResumeHTTPReady() {
+		return errRelayDirectRouteDenied
+	}
+	if request.op == "publishReadReceiptCapability" || request.op == "publishStandbyCapability" || request.op == "publishFileGalleryCapability" {
 		return mailbox.publishDeviceCapabilityHTTP(ctx, controller, request, binding, credential, reply)
 	}
-	if request.op == "getReadReceiptCapability" || request.op == "getStandbyCapability" {
+	if request.op == "getReadReceiptCapability" || request.op == "getStandbyCapability" || request.op == "getFileGalleryCapability" {
 		return mailbox.getDeviceCapabilityHTTP(ctx, controller, request, binding, credential, reply)
 	}
 	if request.op == "claimConsentPreKey" {

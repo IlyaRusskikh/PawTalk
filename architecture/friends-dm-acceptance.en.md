@@ -96,6 +96,8 @@ Local search matches a gallery caption on its first attachment and preserves fil
 
 A live gallery reserves each member's message ID before the other files arrive. The same incoming conversation cannot use those IDs for text or interactive messages. If a gallery spans the unread boundary, the timeline displays its members on their respective sides and renders its caption once.
 
+When enabled for qualification on both sides, a Relay can carry device-signed gallery support. A client publishes for its own current device, Signal key and Relay generation. A lookup needs an active bilateral delivery route and returns only the exact peer's proof. The sender checks that proof against the recipient's verified roster independently of read receipts. If a proof is missing or expired, the gallery stays queued. Regular attachments can still use their existing route.
+
 Use the matching test profile for this development capability. An older client can reject a queued group written by a later client to the same protected database.
 
 ## Platform boundaries for Friends (В143–В144)

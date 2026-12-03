@@ -46,6 +46,8 @@ func (mailbox relayDeviceMailbox) deviceCapabilityFeature(op, feature string) bo
 		return feature == relayReadReceiptCapabilityName && mailbox.readReceiptCapabilityHTTPEnabled()
 	case "publishStandbyCapability", "getStandbyCapability":
 		return validRelayStandbyCapability(feature) && mailbox.standbyCapabilityHTTPEnabled()
+	case "publishFileGalleryCapability", "getFileGalleryCapability":
+		return feature == relayFileGalleryCapabilityName && mailbox.fileGalleryCapabilityHTTPEnabled()
 	default:
 		return false
 	}
@@ -137,6 +139,7 @@ func (mailbox relayDeviceMailbox) publishDeviceCapabilityHTTP(ctx context.Contex
 	}
 	defer release()
 	var deadline time.Time
+	var galleryObservedAt int64
 	err = gate.authorityTransaction(held, func(ctx context.Context, tx *sql.Tx) error {
 		if err := gate.authority.verifyHost(ctx, tx, gate.runtime, gate.project, observation); err != nil {
 			return err
@@ -147,15 +150,39 @@ func (mailbox relayDeviceMailbox) publishDeviceCapabilityHTTP(ctx context.Contex
 		}
 		roster, err := loadRelayRoster(ctx, tx, scope, proof.ProfileID)
 		now := gate.clock()
-		if err != nil || verifyRelayDeviceCapability(proof, proof.Feature, scope, roster, now.UnixMilli()) != nil {
+		if err != nil {
 			return errRelayDirectRouteDenied
 		}
-		if err := requireRelayDeviceCapabilitySchema(ctx, tx, proof.Feature); err != nil {
-			return err
+		gallery := proof.Feature == relayFileGalleryCapabilityName
+		if gallery {
+			if err := requireRelayFileGalleryCapabilitySchema(ctx, tx); err != nil {
+				return err
+			}
+			if err := verifyRelayFileGallerySignalIdentity(ctx, tx, scope, proof, roster, now); err != nil {
+				return err
+			}
+			galleryObservedAt = now.UnixMilli()
+			if err := observeRelayFileGalleryClock(ctx, tx, scope, galleryObservedAt); err != nil {
+				return err
+			}
+		}
+		if verifyRelayDeviceCapability(proof, proof.Feature, scope, roster, now.UnixMilli()) != nil {
+			if gallery {
+				// Commit the authenticated clock observation but deny publication.
+				return gate.authority.verifyHost(ctx, tx, gate.runtime, gate.project, observation)
+			}
+			return errRelayDirectRouteDenied
+		}
+		if !gallery {
+			if err := requireRelayDeviceCapabilitySchema(ctx, tx, proof.Feature); err != nil {
+				return err
+			}
 		}
 		store := storeRelayReadReceiptCapability
 		if validRelayStandbyCapability(proof.Feature) {
 			store = storeRelayStandbyCapability
+		} else if gallery {
+			store = storeRelayFileGalleryCapability
 		}
 		if err := store(ctx, tx, scope, proof, now.UnixMilli(), gate.authority.maxRows); err != nil {
 			return err
@@ -169,6 +196,9 @@ func (mailbox relayDeviceMailbox) publishDeviceCapabilityHTTP(ctx context.Contex
 	if err != nil {
 		return err
 	}
+	if galleryObservedAt != 0 && (deadline.IsZero() || gate.clock().UnixMilli() < galleryObservedAt) {
+		return errRelayDirectRouteDenied
+	}
 	return finishRelayReadReceiptCapability(held, controller, deadline.Sub(gate.clock()), func() error {
 		return reply(map[string]bool{"ok": true})
 	})
@@ -177,24 +207,38 @@ func (mailbox relayDeviceMailbox) publishDeviceCapabilityHTTP(ctx context.Contex
 func storeRelayReadReceiptCapability(ctx context.Context, tx *sql.Tx, scope relaypolicy.FriendCodeScope,
 	proof relayReadReceiptCapabilityProof, nowMS int64, maxRows int,
 ) error {
+	return storeSingleRelayDeviceCapability(ctx, tx, scope, proof, nowMS, maxRows, relaypolicy.ReadReceiptCapabilityTable)
+}
+
+func storeRelayFileGalleryCapability(ctx context.Context, tx *sql.Tx, scope relaypolicy.FriendCodeScope,
+	proof relayReadReceiptCapabilityProof, nowMS int64, maxRows int,
+) error {
+	return storeSingleRelayDeviceCapability(ctx, tx, scope, proof, nowMS, maxRows, relayFileGalleryCapabilityTable)
+}
+
+func storeSingleRelayDeviceCapability(ctx context.Context, tx *sql.Tx, scope relaypolicy.FriendCodeScope,
+	proof relayReadReceiptCapabilityProof, nowMS int64, maxRows int, table string,
+) error {
+	// Callers select only their fixed, separate feature table.
+	table = "main." + table
 	encoded, err := json.Marshal(proof)
 	if err != nil {
 		return err
 	}
 	// Keep an expired publication until all older issues must also be expired.
 	// Otherwise an older, longer-lived signed proof could replace its successor.
-	if _, err := tx.ExecContext(ctx, `DELETE FROM main.relay_read_receipt_capabilities
+	if _, err := tx.ExecContext(ctx, `DELETE FROM `+table+`
 		WHERE relay_id=? AND generation_id=? AND (issued_at_ms<=? OR (profile_id=? AND roster_head<>?))`,
 		scope.RelayID, scope.GenerationID, nowMS-relayReadReceiptLifetimeMS, proof.ProfileID, proof.RosterHead); err != nil {
 		return err
 	}
 	var prior string
-	err = tx.QueryRowContext(ctx, `SELECT proof FROM main.relay_read_receipt_capabilities
+	err = tx.QueryRowContext(ctx, `SELECT proof FROM `+table+`
 		WHERE relay_id=? AND generation_id=? AND profile_id=? AND device_id=?`, scope.RelayID, scope.GenerationID, proof.ProfileID, proof.DeviceID).Scan(&prior)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		var count int
-		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM main.relay_read_receipt_capabilities WHERE relay_id=? AND generation_id=?`,
+		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM `+table+` WHERE relay_id=? AND generation_id=?`,
 			scope.RelayID, scope.GenerationID).Scan(&count); err != nil {
 			return err
 		}
@@ -211,7 +255,7 @@ func storeRelayReadReceiptCapability(ctx context.Context, tx *sql.Tx, scope rela
 			return errRelayDirectRouteDenied
 		}
 	}
-	_, err = tx.ExecContext(ctx, `INSERT INTO main.relay_read_receipt_capabilities
+	_, err = tx.ExecContext(ctx, `INSERT INTO `+table+`
 		(relay_id,generation_id,profile_id,device_id,roster_head,issued_at_ms,expires_at_ms,proof) VALUES (?,?,?,?,?,?,?,?)
 		ON CONFLICT (relay_id,generation_id,profile_id,device_id) DO UPDATE SET
 		roster_head=excluded.roster_head,issued_at_ms=excluded.issued_at_ms,expires_at_ms=excluded.expires_at_ms,proof=excluded.proof`,
@@ -225,6 +269,8 @@ func (mailbox relayDeviceMailbox) getDeviceCapabilityHTTP(ctx context.Context, c
 	feature := request.capabilityFeature
 	if request.op == "getReadReceiptCapability" {
 		feature = relayReadReceiptCapabilityName
+	} else if request.op == "getFileGalleryCapability" {
+		feature = relayFileGalleryCapabilityName
 	}
 	if !mailbox.deviceCapabilityFeature(request.op, feature) || !validHexID(request.digest, 64) {
 		return errRelayDirectRouteDenied
@@ -239,6 +285,7 @@ func (mailbox relayDeviceMailbox) getDeviceCapabilityHTTP(ctx context.Context, c
 	defer release()
 	var proof *relayReadReceiptCapabilityProof
 	var deadline time.Time
+	var galleryObservedAt int64
 	err = gate.authorityTransaction(held, func(ctx context.Context, tx *sql.Tx) error {
 		if err := gate.authority.verifyHost(ctx, tx, gate.runtime, gate.project, observation); err != nil {
 			return err
@@ -258,8 +305,22 @@ func (mailbox relayDeviceMailbox) getDeviceCapabilityHTTP(ctx context.Context, c
 			}
 		}
 		now := gate.clock()
+		if feature == relayFileGalleryCapabilityName {
+			if err := requireRelayFileGalleryCapabilitySchema(ctx, tx); err != nil {
+				return err
+			}
+			galleryObservedAt = now.UnixMilli()
+			if err := observeRelayFileGalleryClock(ctx, tx, scope, galleryObservedAt); err != nil {
+				return err
+			}
+		}
 		status, err := mailbox.readDirectConsentStatus(ctx, tx, now, terms, request.digest, actor)
 		if err != nil || !status.Active {
+			if err == nil && feature == relayFileGalleryCapabilityName {
+				// Remember an authenticated consent expiry even though it
+				// no longer authorizes any gallery proof response.
+				return gate.authority.verifyHost(ctx, tx, gate.runtime, gate.project, observation)
+			}
 			return errRelayDirectRouteDenied
 		}
 		peer := terms.route.Second
@@ -270,8 +331,10 @@ func (mailbox relayDeviceMailbox) getDeviceCapabilityHTTP(ctx context.Context, c
 		if err != nil || roster.quarantined || roster.head != peer.RosterHead {
 			return errRelayDirectRouteDenied
 		}
-		if err := requireRelayDeviceCapabilitySchema(ctx, tx, feature); err != nil {
-			return err
+		if feature != relayFileGalleryCapabilityName {
+			if err := requireRelayDeviceCapabilitySchema(ctx, tx, feature); err != nil {
+				return err
+			}
 		}
 		deadline = earlierRelayDeadline(time.UnixMilli(sessionEnds), earlierRelayDeadline(time.UnixMilli(status.ExpiresAtMS),
 			time.UnixMilli(roster.proof.Record.ExpiresMS)))
@@ -281,7 +344,11 @@ func (mailbox relayDeviceMailbox) getDeviceCapabilityHTTP(ctx context.Context, c
 				WHERE relay_id=? AND generation_id=? AND profile_id=? AND device_id=? AND roster_head=? AND expires_at_ms>? AND feature=?`,
 				scope.RelayID, scope.GenerationID, peer.Device.ProfileID, peer.Device.DeviceID, peer.RosterHead, now.UnixMilli(), feature).Scan(&raw)
 		} else {
-			err = tx.QueryRowContext(ctx, `SELECT proof FROM main.relay_read_receipt_capabilities
+			table := relaypolicy.ReadReceiptCapabilityTable
+			if feature == relayFileGalleryCapabilityName {
+				table = relayFileGalleryCapabilityTable
+			}
+			err = tx.QueryRowContext(ctx, `SELECT proof FROM main.`+table+`
 				WHERE relay_id=? AND generation_id=? AND profile_id=? AND device_id=? AND roster_head=? AND expires_at_ms>?`,
 				scope.RelayID, scope.GenerationID, peer.Device.ProfileID, peer.Device.DeviceID, peer.RosterHead, now.UnixMilli()).Scan(&raw)
 		}
@@ -289,6 +356,11 @@ func (mailbox relayDeviceMailbox) getDeviceCapabilityHTTP(ctx context.Context, c
 			parsed, err := parseRelayReadReceiptCapabilityProof(json.RawMessage(raw))
 			if err != nil || parsed.DeviceID != peer.Device.DeviceID || verifyRelayDeviceCapability(parsed, feature, scope, roster, now.UnixMilli()) != nil {
 				return errRelayDirectRouteDenied
+			}
+			if feature == relayFileGalleryCapabilityName {
+				if err := verifyRelayFileGallerySignalIdentity(ctx, tx, scope, parsed, roster, now); err != nil {
+					return err
+				}
 			}
 			proof = &parsed
 			deadline = earlierRelayDeadline(deadline, time.UnixMilli(parsed.ExpiresAtMS))
@@ -299,6 +371,9 @@ func (mailbox relayDeviceMailbox) getDeviceCapabilityHTTP(ctx context.Context, c
 	})
 	if err != nil {
 		return err
+	}
+	if galleryObservedAt != 0 && (deadline.IsZero() || gate.clock().UnixMilli() < galleryObservedAt) {
+		return errRelayDirectRouteDenied
 	}
 	return finishRelayReadReceiptCapability(held, controller, deadline.Sub(gate.clock()), func() error {
 		return reply(struct {

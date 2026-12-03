@@ -44,6 +44,7 @@ type standaloneRelayDirectConsentPolicy struct {
 	maxOffers             int
 	readReceiptCapability bool
 	standbyCapability     bool
+	fileGalleryCapability bool
 	// A qualified owner can enable the complete sibling bootstrap together.
 	sibling *relaySiblingConsentHTTPPolicy
 	// Candidate rendezvous is a separate qualified protocol extension.
@@ -70,7 +71,8 @@ func (policy standaloneRelayPolicy) consentMailboxPolicy() (*relayDirectConsentH
 		return nil, errRelayHostObservationDenied
 	}
 	mailbox := &relayDirectConsentHTTPPolicy{limits: consent.limits, maxOffers: consent.maxOffers}
-	if (consent.readReceiptCapability || consent.standbyCapability) && consent.sibling == nil {
+	if (consent.readReceiptCapability || consent.standbyCapability || consent.fileGalleryCapability) && consent.sibling == nil ||
+		consent.fileGalleryCapability && policy.attachments == nil {
 		return nil, errRelayHostObservationDenied
 	}
 	if consent.sibling != nil {
@@ -81,6 +83,7 @@ func (policy standaloneRelayPolicy) consentMailboxPolicy() (*relayDirectConsentH
 		mailbox.consentReceipt = true
 		mailbox.readReceiptCapability = consent.readReceiptCapability
 		mailbox.standbyCapability = consent.standbyCapability
+		mailbox.fileGalleryCapability = consent.fileGalleryCapability
 	}
 	if consent.candidate != nil {
 		candidate := *consent.candidate
@@ -337,6 +340,16 @@ func prepareStandaloneRelay(ctx context.Context, store *membershipStore, binding
 		mailbox.attachments, err = newRelayAttachmentMailbox(gate, files, directRoute, policy.attachments.limits)
 		if err != nil {
 			return nil, nil, fmt.Errorf("open Relay attachment storage: %w", err)
+		}
+	}
+	if consent != nil && consent.fileGalleryCapability {
+		if !mailbox.fileGalleryCapabilityHTTPEnabled() {
+			return nil, nil, errRelayHostObservationDenied
+		}
+		if err := gate.withCurrent(ctx, func(ctx context.Context, tx *sql.Tx) error {
+			return ensureRelayFileGalleryCapabilitySchema(ctx, tx, gate.authority.scope)
+		}); err != nil {
+			return nil, nil, err
 		}
 	}
 	if pressure := policy.resourcePressure; pressure != nil && pressure.sample == nil {

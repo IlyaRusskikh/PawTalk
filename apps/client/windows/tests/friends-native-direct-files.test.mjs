@@ -26,7 +26,7 @@ function fixture(t, local = sender, peer = recipient, sendRevision = 17, receive
   const defaultPin = Buffer.concat([Buffer.of(5), Buffer.alloc(32, 3)]).toString('base64url');
   const localRosterHead = id('b');
   const state = { time: at, allowed: true, authorized: true, current: true, digest, route, sendRevision, receiveRevision, pairRevision: 2,
-    peerDevice: gallery.peerDevice, peerDeviceCount: gallery.peerDeviceCount, rosterHeld: false, rosterValid: true, missingDevice: undefined,
+    peerDevice: gallery.peerDevice, peerDeviceCount: gallery.peerDeviceCount, rosterHeld: false, rosterValid: true, pairValid: true, missingDevice: undefined,
     mutateLease: value => value };
   const calls = [];
   const media = resolve('protected-fixture', 'media');
@@ -44,7 +44,8 @@ function fixture(t, local = sender, peer = recipient, sendRevision = 17, receive
     routeBinding: { digest: state.digest, sendRevision: state.sendRevision, receiveRevision: state.receiveRevision },
     pin: member?.pin ?? defaultPin, expiresAtMs: at + 45_000, localRosterHead,
     peerDevice: member, peerDeviceCount: state.peerDeviceCount,
-    mailbox, transferOptions: routeWithPin, requireCurrent: () => state.current, async withCurrent(work) {
+    mailbox, transferOptions: routeWithPin, requireCurrent: () => state.current,
+    verifyPair() { assert.equal(guarded, true); return state.pairValid; }, async withCurrent(work) {
       if (!state.current || !state.authorized) return null;
       assert.equal(guarded, false);
       guarded = true;
@@ -59,7 +60,7 @@ function fixture(t, local = sender, peer = recipient, sendRevision = 17, receive
       if (state.missingDevice && state.missingDevice === input.peerDeviceId) return null;
       const member = gallery.siblings?.find(item => item.deviceId === input.peerDeviceId);
       return state.mutateLease({ ...lease(member), ...(input.localOnly && { mailbox: undefined, transferOptions: undefined }) });
-    }, ...(gallery.readGalleryCapability && { async withGalleryRecipients(input, work) {
+    }, ...((gallery.readGalleryCapability || gallery.relayGalleryCapability) && { async withGalleryRecipients(input, work) {
       assert.equal(input.expectedPairRevision, state.pairRevision);
       assert.equal(input.peerId, peer.profileId);
       state.rosterHeld = true;
@@ -74,7 +75,7 @@ function fixture(t, local = sender, peer = recipient, sendRevision = 17, receive
       } finally { state.rosterHeld = false; }
     } }),
     attachments: { fileTTL: 30_000, acceptRecoveryRequests, directory: profileId => profileId === local.profileId ? media : null,
-      readGalleryCapability: gallery.readGalleryCapability,
+      readGalleryCapability: gallery.readGalleryCapability, relayGalleryCapability: gallery.relayGalleryCapability,
       supportsPeer(scope) {
         assert.ok([peer.deviceId, ...(gallery.siblings ?? []).map(member => member.deviceId)].includes(scope.peerDeviceId));
         assert.deepEqual(scope, { localProfileId: local.profileId, localDeviceId: local.deviceId,
@@ -238,6 +239,44 @@ test('the receive adapter supplies its own sealed-file authority only for enable
   assert.equal(incoming.mayReceive(), false);
   assert.equal(enabled.receive(), null);
   await local.release();
+});
+
+test('qualified gallery looks up an exact signed proof only under the current direct pair', async t => {
+  const { privateKey: devicePrivateKey, publicKey } = generateKeyPairSync('ed25519');
+  const deviceKey = publicKey.export({ format: 'jwk' }).x;
+  const deviceId = createHash('sha256').update(Buffer.from(deviceKey, 'base64url')).digest('hex');
+  const peer = { profileId: recipient.profileId, deviceId };
+  const peerDevice = { peerProfileId: peer.profileId, deviceId, deviceKey, rosterHead: id('a'), expiresAtMs: at + 50_000 };
+  const f = fixture(t, sender, peer, 17, 21, false, { peerDevice, peerDeviceCount: 1, relayGalleryCapability: true,
+    readGalleryCapability: () => assert.fail('explicit Relay exchange cannot fall back to another proof source') });
+  const signalPublicKey = Buffer.concat([Buffer.of(5), Buffer.alloc(32, 3)]).toString('base64url');
+  const proof = signFriendsFileGalleryCapability({ profileId: peer.profileId, deviceId, rosterHead: peerDevice.rosterHead,
+    signalPublicKey, relayId: route.relayId, generationId: route.generationId, issuedAtMs: at,
+    expiresAtMs: at + 20_000, devicePrivateKey });
+  let wireCalls = 0;
+  let response = proof;
+  f.mailbox.getFileGalleryCapability = async (input, guard) => {
+    assert.deepEqual(input, { digest, peerProfileId: peer.profileId, peerDeviceId: deviceId, peerRosterHead: peerDevice.rosterHead });
+    assert.equal(guard.signal, f.control.signal);
+    let result = null;
+    await guard.withSend(() => { wireCalls++; result = response; });
+    return result;
+  };
+  const local = await f.enqueue();
+  const load = () => f.targets(local.originAuthorization, undefined, true);
+  await local.release();
+  assert.equal(await load(), null, 'older relay stays unavailable');
+  f.mailbox.supportsFileGalleryCapability = true;
+  f.state.pairValid = false;
+  assert.equal(await load(), null);
+  assert.equal(wireCalls, 0);
+  f.state.pairValid = true;
+  const [target] = await load();
+  assert.equal(target.supportsGallery(), true);
+  await target.release();
+  response = { ...proof, signature: Buffer.alloc(64).toString('base64url') };
+  assert.equal(await load(), null);
+  assert.equal(wireCalls, 2);
 });
 
 test('gallery routing rejects missing siblings, changed exact leases, and mixed protocol support without returning a partial set', async t => {

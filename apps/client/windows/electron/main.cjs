@@ -262,7 +262,8 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
   function mayRead() {
     return isBound() && win.isVisible() && !win.isMinimized() && win.isFocused() && access.status() === 'available';
   }
-  const galleryDraft = typeof nativeAttachments?.readGalleryCapability === 'function' && createFriendsGalleryDraft({
+  const galleryEnabled = nativeAttachments?.relayGalleryCapability === true || typeof nativeAttachments?.readGalleryCapability === 'function';
+  const galleryDraft = galleryEnabled && createFriendsGalleryDraft({
     openSelectedFile: withSelectedFile,
     async pickSources({ signal }) {
       const target = win;
@@ -1168,6 +1169,7 @@ module.exports = Object.freeze({
       (attachments === undefined || (directTextTTL !== undefined && Number.isSafeInteger(attachments?.fileTTL) &&
         attachments.fileTTL > 0 && typeof attachments.supportsPeer === 'function' &&
         (attachments.acceptRecoveryRequests === undefined || typeof attachments.acceptRecoveryRequests === 'boolean') &&
+        (attachments.relayGalleryCapability === undefined || typeof attachments.relayGalleryCapability === 'boolean') &&
         (attachments.readGalleryCapability === undefined || typeof attachments.readGalleryCapability === 'function') &&
         (attachments.supportsRecoveryPeer === undefined || typeof attachments.supportsRecoveryPeer === 'function'))) &&
       (ordinaryPreKeys === undefined || (Number.isSafeInteger(ordinaryPreKeys?.lifetimeMs) && ordinaryPreKeys.lifetimeMs > 0 &&
@@ -1246,6 +1248,7 @@ module.exports = Object.freeze({
               supportsPeer: routeDisclosure.candidateConsent.supportsPeer.bind(routeDisclosure.candidateConsent) }) }) }),
           attachments: attachments && Object.freeze({ fileTTL: attachments.fileTTL,
             supportsPeer: attachments.supportsPeer.bind(attachments), acceptRecoveryRequests: attachments.acceptRecoveryRequests === true,
+            ...(attachments.relayGalleryCapability === true && { relayGalleryCapability: true }),
             ...(attachments.readGalleryCapability && { readGalleryCapability: attachments.readGalleryCapability.bind(attachments) }),
             ...(attachments.supportsRecoveryPeer && { supportsRecoveryPeer: attachments.supportsRecoveryPeer.bind(attachments) }) }),
           ordinaryPreKeys: ordinaryPreKeys && Object.freeze({ lifetimeMs: ordinaryPreKeys.lifetimeMs, pairsPerRelay: ordinaryPreKeys.pairsPerRelay }),

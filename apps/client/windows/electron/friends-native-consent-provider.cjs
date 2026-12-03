@@ -240,16 +240,20 @@ function createFriendsNativeConsentProvider({ credentials, friendsIdentity, trac
         if (!current() || peerId !== peerProfileId || writerId !== peerDeviceId) return null;
         return verifyPresencePublisherChain({ proofs: publisherProofs, profileKey: peer.peerRoot, roster: peerScope.proof, nowMs });
       } });
+    const issueCapability = method => ({ api, signal: operationSignal, routeExpiresAtMs, requireRoute }) =>
+      devices[method]({ profileId: localProfileId, deviceId: localDeviceId, rosterProof: proofs[0], rosters, storage, api,
+        clock: now, signal: operationSignal }, { relayId: route.relayId, generationId: route.generationId,
+        rosterHead: localRoster.rosterHead, authorityExpiresAtMs: Math.min(expiresAtMs, routeExpiresAtMs),
+        requireCurrent: () => current() && requireRoute() === true });
     const scoped = { authority, binding, expiresAtMs, requireCurrent: current, withCurrent,
       ...(!alternate && { peerDevice, peerDeviceCount: proofs[1].record.devices.length }),
       async verifyPair(tx) {
         return pairCurrent(await pairs.readPairFromTransaction(tx, localProfileId, peerProfileId));
       },
-      ...(!alternate && !discover && !localOnly && { issueReadReceiptCapability: ({ api, signal: operationSignal, routeExpiresAtMs, requireRoute }) =>
-        devices.issueReadReceiptCapability({ profileId: localProfileId, deviceId: localDeviceId, rosterProof: proofs[0], rosters, storage, api,
-          clock: now, signal: operationSignal }, { relayId: route.relayId, generationId: route.generationId,
-          rosterHead: localRoster.rosterHead, authorityExpiresAtMs: Math.min(expiresAtMs, routeExpiresAtMs),
-          requireCurrent: () => current() && requireRoute() === true }) }),
+      ...(!alternate && !discover && !localOnly && {
+        issueReadReceiptCapability: issueCapability('issueReadReceiptCapability'),
+        issueFileGalleryCapability: issueCapability('issueFileGalleryCapability'),
+      }),
       ...(alternate && { alternateDeviceIds: Object.freeze(proofs[1].record.devices
         .map(device => device.deviceId).filter(deviceId => deviceId !== peerDeviceId)) }),
       ...(discover && { rosterDiscovery: Object.freeze({

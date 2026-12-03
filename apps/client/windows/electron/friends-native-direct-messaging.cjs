@@ -28,8 +28,13 @@ const { discoverFriendsConsentRoster, recoverHistoricalFriendsConsentRefresh, re
 
 const { createFriendsAlternateDeviceRequests } = require('./friends-alternate-device-requests.cjs');
 const { processNativeReadReceiptRoute } = require('./friends-native-read-receipt-route.cjs');
+const { readDMLocalSignalPublicKey } = require('./dm-signal-binding.cjs');
+const { friendsFileGalleryCapability } = require('./friends-read-receipt-capability.cjs');
 
 const rosterDiscoveryIntervalMs = 60_000;
+const galleryPublicationBatch = 4;
+const galleryPublicationRetryMs = 5_000;
+const galleryPublicationLeadMs = 30_000;
 const peerKey = (profileId, peerId) => profileId + '.' + peerId;
 const entryKey = ({ localProfileId, peerProfileId, peerDeviceId }) => peerKey(localProfileId, peerProfileId) + '.' + peerDeviceId;
 const noTextRecipients = Object.freeze({ status: 'unavailable', targets: Object.freeze([]) });
@@ -171,6 +176,7 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
         localRosterHead: authority.authority?.localRosterHead,
         peerDevice: authority.peerDevice, peerDeviceCount: authority.peerDeviceCount, verifyPair: authority.verifyPair,
         issueReadReceiptCapability: authority.issueReadReceiptCapability,
+        issueFileGalleryCapability: authority.issueFileGalleryCapability,
         withCurrent: work => authority.withCurrent(async () => {
           if (!current()) return null;
           const stored = await storage.transaction(tx => readExact(tx, record));
@@ -642,6 +648,7 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
     const after = remaining.findIndex(record => record.digest === state.after);
     const ordered = after < 0 ? remaining : remaining.slice(after + 1).concat(remaining.slice(0, after + 1));
     const activeSnapshots = refresh.snapshots;
+    const checkedGalleryRoutes = new Map();
     for (const record of ordered.slice(0, 4)) {
       if (!live()) break;
       state.after = record.digest;
@@ -653,6 +660,7 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
         if (!snapshot) continue;
         state.verified.add(record.digest);
         activeSnapshots.push(snapshot);
+        if (attachments?.relayGalleryCapability === true && !record.active) checkedGalleryRoutes.set(record.digest, observed);
       } catch {
         // A temporarily unavailable Relay leaves the last bounded observation available for local staging.
       }
@@ -672,6 +680,9 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
     const receipts = enableSiblingReceiptRecovery && live()
       ? await refreshSiblingReceipts({ storage, leaseSignal, signal, requireCurrent: live }, state, receiptRoutes) : null;
     const readCheck = enableReadReceipts && live() ? await pumpReadReceiptRoutes({ storage, records: receiptRoutes, state, signal, live }) : undefined;
+    const galleryCheck = attachments?.relayGalleryCapability === true && live()
+      ? await pumpGalleryPublications({ storage, records: receiptRoutes.map(record =>
+        record.active ? record : checkedGalleryRoutes.get(record.digest) ?? record), state, signal, live }) : undefined;
     const proposalCheck = typeof routeDisclosure?.publishCapability === 'function' && live()
       ? await pumpProposalCapabilities({ storage, records: await listFriendsDirectRoutes({ storage, localProfileId: profileId, nowMs: clock() }),
         state, signal, live }) : undefined;
@@ -687,7 +698,7 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
         .catch(() => ({ retry: true, nextAfter: null }))
       : null;
     if (presencePage) state.contactPresenceAfter = presencePage.nextAfter;
-    const checkpoints = [refresh.nextRosterCheckAtMs, readCheck, proposalCheck, presenceCheck].filter(Number.isSafeInteger);
+    const checkpoints = [refresh.nextRosterCheckAtMs, readCheck, galleryCheck, proposalCheck, presenceCheck].filter(Number.isSafeInteger);
     return { activeSnapshots, nextRosterCheckAtMs: checkpoints.length ? Math.min(...checkpoints) : undefined,
       ...(receipts?.recovered && { receiptsRecovered: receipts.recovered }),
       retry: refresh.retry || retrySibling || receipts?.retry === true ||
@@ -801,6 +812,85 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
     return next;
   }
 
+  async function publishGalleryCapability({ storage, record, signal, live }) {
+    const { context: { localProfileId: profileId, localDeviceId: deviceId, peerProfileId: peerId, peerDeviceId, route },
+      authority: { localRosterHead, peerRosterHead } } = record.direct;
+    const lease = await acquireRoute({ profileId, peerId, peerDeviceId, route, signal, requireCurrent: live });
+    if (!lease) return undefined;
+    try {
+      const { mailbox, routeBinding } = lease;
+      const scope = nativeInteractiveScope(lease, true);
+      let observedAt = clock();
+      const current = () => {
+        const now = clock();
+        if (!live() || !lease.requireCurrent() || !Number.isSafeInteger(now) || now <= 0 || now < observedAt || now >= lease.expiresAtMs ||
+            attachments.supportsPeer(scope.permission) !== true) return false;
+        observedAt = now;
+        return true;
+      };
+      if (!scope || mailbox?.supportsFileGalleryCapability !== true || typeof lease.issueFileGalleryCapability !== 'function' ||
+          typeof lease.verifyPair !== 'function' || routeBinding.digest !== record.digest ||
+          routeBinding.sendRevision !== record.active.sendRevision || routeBinding.receiveRevision !== record.active.receiveRevision ||
+          lease.localRosterHead !== localRosterHead || lease.peerDevice?.rosterHead !== peerRosterHead ||
+          lease.peerDevice.deviceId !== peerDeviceId || lease.peerDevice.peerProfileId !== peerId || lease.pin !== record.direct.pin ||
+          !current()) return undefined;
+      const proof = await lease.issueFileGalleryCapability({ api, signal, routeExpiresAtMs: lease.expiresAtMs, requireRoute: current });
+      if (!proof || !current() || proof.feature !== friendsFileGalleryCapability || proof.profileId !== profileId ||
+          proof.deviceId !== deviceId || proof.rosterHead !== localRosterHead || proof.relayId !== route.relayId ||
+          proof.generationId !== route.generationId || !Number.isSafeInteger(proof.issuedAtMs) || proof.issuedAtMs > observedAt ||
+          !Number.isSafeInteger(proof.expiresAtMs) || proof.expiresAtMs <= observedAt || proof.expiresAtMs > lease.expiresAtMs) return undefined;
+
+      let sent = false;
+      await mailbox.publishFileGalleryCapability({ proof }, { signal, withSend: start => lease.withCurrent(() => storage.transaction(async tx => {
+        if (!current()) return;
+        const latest = await readExact(tx, record);
+        if (latest?.active?.sendRevision !== routeBinding.sendRevision || latest.active.receiveRevision !== routeBinding.receiveRevision ||
+            latest.active.expiresAtMs < proof.expiresAtMs || latest.direct.pin !== lease.pin ||
+            latest.direct.authority.localRosterHead !== localRosterHead || latest.direct.authority.peerRosterHead !== peerRosterHead ||
+            !await lease.verifyPair(tx) ||
+            await readDMLocalSignalPublicKey(api, tx, { profileId, deviceId }) !== proof.signalPublicKey ||
+            !current() || observedAt >= proof.expiresAtMs) return;
+        sent = true;
+        start();
+      })) });
+      if (!sent || !current() || observedAt >= proof.expiresAtMs) return undefined;
+      return proof.expiresAtMs - Math.min(galleryPublicationLeadMs, Math.floor((proof.expiresAtMs - observedAt) / 2));
+    } finally { await lease.release?.(); }
+  }
+
+  async function pumpGalleryPublications({ storage, records, state, signal, live }) {
+    const at = clock();
+    if (!Number.isSafeInteger(at) || at <= 0) return undefined;
+    const groups = new Map();
+    for (const record of records) {
+      if (!record.active || record.active.expiresAtMs <= at) continue;
+      const { localProfileId, localDeviceId, route } = record.direct.context;
+      const key = [localProfileId, localDeviceId, route.relayId, route.generationId, record.direct.authority.localRosterHead].join('.');
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(record);
+    }
+    const scheduled = state.galleryPublications ??= new Map();
+    for (const key of scheduled.keys()) if (!groups.has(key)) scheduled.delete(key);
+    const due = [...groups].filter(([key]) => (scheduled.get(key)?.at ?? 0) <= at);
+    due.sort(([left], [right]) => (scheduled.get(left)?.at ?? 0) - (scheduled.get(right)?.at ?? 0));
+    for (const [key, routes] of due.slice(0, galleryPublicationBatch)) {
+      if (!live()) return undefined;
+      const previous = scheduled.get(key);
+      if (previous?.at > at) continue;
+      const index = (routes.findIndex(record => record.digest === previous?.digest) + 1) % routes.length;
+      const record = routes[index];
+      const pending = { at: at + galleryPublicationRetryMs, digest: record.digest };
+      scheduled.set(key, pending);
+      try {
+        const next = await publishGalleryCapability({ storage, record, signal, live });
+        if (live() && scheduled.get(key) === pending && next !== undefined) pending.at = next;
+      } catch {
+        // A failed gallery advertisement must leave every other Relay and delivery lane runnable.
+      }
+    }
+    return live() && groups.size ? Math.min(...[...groups.keys()].map(key => scheduled.get(key)?.at ?? at + 1_000)) : undefined;
+  }
+
   const files = attachments === undefined ? null : createNativeFriendsDirectFiles({ api, devices, acquireRoute, attachments, clock,
     ...(typeof consent.withTextRoster === 'function' && {
       withGalleryRecipients: (input, work) => withTextRecipients({ ...input, reconcileMissing: false }, work),
@@ -878,6 +968,7 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
     list: alternateDevices.list, request: alternateDevices.request, advance: alternateDevices.advance, listSendTarget: alternateDevices.listSendTarget,
   }) }), acceptedConsent: Object.freeze({ ...consent, onActiveSnapshot, refreshActiveRoutes,
     ...(enableReadReceipts && { sendReadReceipts: true }),
+    ...(attachments?.relayGalleryCapability === true && { publishGalleryCapability: true }),
     ...(typeof routeDisclosure?.publishCapability === 'function' && { publishProposalCapability: true }),
     ...(requestSiblingConsent && { trackSiblingConsentRequests: true }),
     ...(enableSiblingReceiptRecovery && { recoverSiblingReceipts: true }) }),

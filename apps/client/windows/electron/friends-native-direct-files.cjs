@@ -49,11 +49,12 @@ function peerSignalKey(api, encoded) {
 // attests its own transport, so it cannot substitute for exact peer support.
 function createNativeFriendsDirectFiles({ api, devices, acquireRoute, withGalleryRecipients, attachments, clock = Date.now }) {
   const { fileTTL, directory, supportsPeer, readGalleryCapability, shouldDownload,
-    deferOriginals = false, acceptRecoveryRequests = false } = attachments ?? {};
+    relayGalleryCapability = false, deferOriginals = false, acceptRecoveryRequests = false } = attachments ?? {};
   if (typeof api?.PublicKey?.deserialize !== 'function' || typeof devices?.get !== 'function' ||
       typeof acquireRoute !== 'function' || !isTime(fileTTL) || typeof directory !== 'function' ||
       (withGalleryRecipients !== undefined && typeof withGalleryRecipients !== 'function') ||
       typeof supportsPeer !== 'function' || typeof deferOriginals !== 'boolean' || typeof acceptRecoveryRequests !== 'boolean' ||
+      typeof relayGalleryCapability !== 'boolean' ||
       (readGalleryCapability !== undefined && typeof readGalleryCapability !== 'function') ||
       (shouldDownload !== undefined && (typeof shouldDownload !== 'function' || deferOriginals)) ||
       typeof clock !== 'function') {
@@ -142,7 +143,21 @@ function createNativeFriendsDirectFiles({ api, devices, acquireRoute, withGaller
           peerDeviceId: scope.peerDeviceId, peerRosterHead: peerDevice.rosterHead, signalPublicKey: pin,
           route: context.route, consentDigest: lease.routeBinding.digest, routeRevision: scope.routeRevision,
           expiresAtMs: lease.expiresAtMs, signal, requireCurrent: scope.requireCurrent });
-        const read = await readGalleryCapability(selected);
+        const live = () => matchesRoster() && scope.requireCurrent();
+        let read;
+        if (relayGalleryCapability) {
+          if (mailbox.supportsFileGalleryCapability !== true || typeof mailbox.getFileGalleryCapability !== 'function' ||
+              typeof lease.verifyPair !== 'function') return null;
+          read = await mailbox.getFileGalleryCapability({ digest: selected.consentDigest, peerProfileId: peerId,
+            peerDeviceId: selected.peerDeviceId, peerRosterHead: selected.peerRosterHead }, {
+            signal,
+            withSend: start => scope.withCurrent(() => storage.transaction(async tx => {
+              if (live() && await lease.verifyPair(tx) === true && live()) start();
+            })),
+          });
+        } else {
+          read = await readGalleryCapability(selected);
+        }
         if (!scope.requireCurrent() || !read || typeof read !== 'object' || Array.isArray(read)) return null;
         const proof = Object.freeze({ ...read });
         const verify = () => {
@@ -184,7 +199,7 @@ function createNativeFriendsDirectFiles({ api, devices, acquireRoute, withGaller
       const target = await resolveTarget(input);
       return target ? [target] : null;
     }
-    if (!readGalleryCapability || !withGalleryRecipients) return null;
+    if ((!relayGalleryCapability && !readGalleryCapability) || !withGalleryRecipients) return null;
     const live = () => !signal.aborted && requireCurrent() === true;
     // Take the complete signed selection under its writer and release it
     // before acquiring a route, which can enter the same authority locks.

@@ -2738,6 +2738,31 @@ test('accepted consent runs only with a trusted provider and wakes after local a
   await service.close();
 });
 
+test('installing a new active route wakes gallery proof publication without read receipts', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const setup = conversationFixture(t);
+  const peer = setup.peer();
+  await setup.setFriend(peer, 10);
+  observeConsentReads(setup.store);
+  let first = true;
+  const snapshot = { status: 'active-snapshot', expiresAtMs: 200_000 };
+  const refreshActiveRoutes = t.mock.fn(async () => {
+    if (!first) return {};
+    first = false;
+    return { activeSnapshots: [snapshot] };
+  });
+  const service = setup.start({ acceptedConsent: { authorize: async () => null, publishGalleryCapability: true,
+    refreshActiveRoutes, onActiveSnapshot: async value => value.snapshot === snapshot } });
+  await service.conversation({ peerId: peer.id });
+  t.mock.timers.tick(0);
+  await nextTurn();
+  assert.equal(refreshActiveRoutes.mock.callCount(), 1);
+  t.mock.timers.tick(0);
+  await nextTurn();
+  assert.equal(refreshActiveRoutes.mock.callCount(), 2);
+  await service.close();
+});
+
 test('a committed read wakes the capability worker, and locking aborts its native delivery lease', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const setup = conversationFixture(t);

@@ -24,6 +24,9 @@ func (mailbox relayDeviceMailbox) standbyCapabilityHTTPEnabled() bool {
 }
 
 func requireRelayDeviceCapabilitySchema(ctx context.Context, tx *sql.Tx, feature string) error {
+	if feature == relayFileGalleryCapabilityName {
+		return requireRelayFileGalleryCapabilitySchema(ctx, tx)
+	}
 	if !validRelayStandbyCapability(feature) {
 		return requireRelayReadReceiptCapabilitySchema(ctx, tx)
 	}

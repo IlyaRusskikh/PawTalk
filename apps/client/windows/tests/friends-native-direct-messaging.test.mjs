@@ -1,14 +1,145 @@
 import assert from 'node:assert/strict';
+import { createHash, generateKeyPairSync } from 'node:crypto';
 import test from 'node:test';
 import messaging from '../electron/friends-native-direct-messaging.cjs';
 import revocations from '../electron/friends-consent-revocations.cjs';
 import refreshWorker from '../electron/friends-consent-refresh-worker.cjs';
+import capabilities from '../electron/friends-read-receipt-capability.cjs';
 
 const { createNativeFriendsDirectMessaging } = messaging;
 const { acceptedConsentBinding, listFriendsConsentRevocations, maxFriendsDirectRoutes, noteFriendsDirectRouteFromTransaction,
   queueFriendsConsentRevocationsFromTransaction, retireFriendsDirectRouteFromTransaction,
   settleFriendsConsentRevocationFromTransaction, trackFriendsConsentFromTransaction } = revocations;
 const id = digit => digit.repeat(64);
+
+test('gallery proofs renew per Relay generation independently of read receipts and respect protected handoff', async t => {
+  const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+  const localProfileId = id('a');
+  const deviceKey = publicKey.export({ format: 'jwk' }).x;
+  const localDeviceId = createHash('sha256').update(Buffer.from(deviceKey, 'base64url')).digest('hex');
+  const localRosterHead = id('1'), peerRosterHead = id('9');
+  const publicPin = Buffer.concat([Buffer.of(5), Buffer.alloc(32, 7)]);
+  const signalPublicKey = publicPin.toString('base64url');
+  const alternatePin = Buffer.concat([Buffer.of(5), Buffer.alloc(32, 8)]);
+  const state = new Map();
+  let protectedPin = publicPin;
+  const storage = { transaction: work => work({
+    readInboxActivityHead() {},
+    getState(namespace, key) {
+      if (namespace === 'identity-local') return Buffer.from(protectedPin);
+      const saved = state.get(namespace + key);
+      return saved ? Buffer.from(saved) : null;
+    },
+    putState(namespace, key, value) { state.set(namespace + key, Buffer.from(value)); },
+  }) };
+  let now = 100_000;
+  const activeUntil = 250_000;
+  const lease = new AbortController();
+  const operation = new AbortController();
+  t.after(() => { lease.abort(); operation.abort(); });
+  const routeA = generationId => ({ relayId: id('a'), generationId, origin: 'https://a.pawtalk.net', tlsFingerprint: id('7') });
+  const routeB = { relayId: id('b'), generationId: id('a'), origin: 'https://b.pawtalk.net', tlsFingerprint: id('8') };
+  const routeC = { relayId: id('c'), generationId: id('a'), origin: 'https://legacy.pawtalk.net', tlsFingerprint: id('9') };
+  const routeD = { relayId: id('d'), generationId: id('a'), origin: 'https://d.pawtalk.net', tlsFingerprint: id('a') };
+  const routes = [routeA(id('a')), routeA(id('a')), routeA(id('b')), routeB, routeC, routeD];
+  const sent = [], issued = [];
+  let failB = true;
+  let interrupt;
+  const publish = t.mock.fn(async (context, proof, withSend) => {
+    const relay = context.route.relayId;
+    if (relay === id('b') && failB) throw Error('unresponsive Relay');
+    if (interrupt === 'signal-key') protectedPin = alternatePin;
+    try { await withSend(() => { sent.push(proof); }); }
+    finally { protectedPin = publicPin; }
+    if (interrupt === 'return') operation.abort();
+  });
+  const consent = { async authorize({ context, binding, requireCurrent, expectedAuthority }) {
+    return { binding, authority: expectedAuthority, expiresAtMs: activeUntil, requireCurrent, withCurrent: work => work(),
+      peerDevice: { peerProfileId: context.peerProfileId, deviceId: context.peerDeviceId, rosterHead: peerRosterHead },
+      verifyPair: () => true,
+      issueReadReceiptCapability: () => assert.fail('gallery publication must not require read receipts'),
+      async issueFileGalleryCapability({ requireRoute, routeExpiresAtMs }) {
+        assert.ok(requireRoute());
+        issued.push(context.route);
+        return capabilities.signFriendsFileGalleryCapability({ devicePrivateKey: privateKey, profileId: localProfileId,
+          deviceId: localDeviceId, rosterHead: localRosterHead, signalPublicKey, relayId: context.route.relayId,
+          generationId: context.route.generationId, issuedAtMs: now, expiresAtMs: Math.min(routeExpiresAtMs, now + 20_000) });
+      },
+      mailbox: { supportsFileGalleryCapability: context.route.relayId !== routeC.relayId,
+        async lookupDirectConsent(_input, { withSend }) {
+          await withSend(() => {});
+          return { active: true, sendRevision: 7, receiveRevision: 8, expiresAtMs: activeUntil };
+        },
+        publishFileGalleryCapability({ proof }, { withSend }) { return publish(context, proof, withSend); },
+      } };
+  } };
+  for (const [index, route] of routes.entries()) {
+    const letter = String(index + 1);
+    const job = { peerProfileId: id(letter), localDeviceId, peerDeviceId: id(letter), requestId: id(letter),
+      requestDigest: id('5'), acceptanceDigest: id('6'), returnBinding: id('7'), pairRevision: 1, friendSinceMs: 8_000,
+      expiresAtMs: activeUntil, direction: 'outgoing', route, selectionRevision: 1 };
+    const binding = acceptedConsentBinding(localProfileId, job);
+    const digest = id(letter);
+    await storage.transaction(async tx => {
+      assert.equal(await trackFriendsConsentFromTransaction(tx, { localProfileId, job, digest, routeExpiresAtMs: activeUntil,
+        nowMs: now, direct: { context: { localProfileId, ...job }, binding, pin: signalPublicKey,
+          authority: { grantId: 'test-grant', grantRevision: 1, localRosterHead, peerRosterHead } } }), true);
+      if (index !== 2) assert.equal(await noteFriendsDirectRouteFromTransaction(tx, { localProfileId, digest, binding,
+        sendRevision: 7, receiveRevision: 8, observedAtMs: now, expiresAtMs: activeUntil }), true);
+    });
+  }
+  const open = relayGalleryCapability => createNativeFriendsDirectMessaging({ api: {
+    PublicKey: { deserialize() {} }, CiphertextMessageType: { Whisper: 2 },
+    PrivateKey: { deserialize(bytes) {
+      const saved = Buffer.from(bytes);
+      return { getPublicKey: () => ({ serialize: () => saved }) };
+    } },
+  }, devices: { get() {} }, consent, textTTL: 10_000, clock: () => now, monotonicClock: () => 0,
+  attachments: { relayGalleryCapability, fileTTL: 1_000, directory() {}, supportsPeer: () => true } });
+  const run = (client, signal = lease.signal) => client.acceptedConsent.refreshActiveRoutes({
+    storage, profileId: localProfileId, leaseSignal: lease.signal, signal, requireCurrent: () => !signal.aborted,
+  });
+
+  const client = open(true);
+  assert.equal(client.acceptedConsent.publishGalleryCapability, true);
+  assert.equal((await run(client)).nextRosterCheckAtMs, now + 1_000, 'bounded first batch has a pending Relay');
+  assert.ok(issued.length <= 4);
+  const first = sent.find(proof => proof.relayId === id('a') && proof.generationId === id('a'));
+  assert.ok(first);
+  assert.ok(capabilities.verifyFriendsFileGalleryCapability({ proof: first, peerProfileId: localProfileId,
+    device: { peerProfileId: localProfileId, deviceId: localDeviceId, deviceKey, rosterHead: localRosterHead, expiresAtMs: activeUntil },
+    signalPublicKey, relayId: id('a'), generationId: id('a'), nowMs: now }));
+  assert.equal(sent.filter(proof => proof.relayId === id('a') && proof.generationId === id('a')).length, 1);
+  assert.ok(sent.some(proof => proof.relayId === id('a') && proof.generationId === id('b')),
+    'a just-confirmed route publishes in its first authenticated pass');
+  assert.ok(!issued.some(route => route.relayId === routeC.relayId));
+
+  now += 1_000;
+  interrupt = 'signal-key';
+  await run(client);
+  assert.ok(!sent.some(proof => proof.relayId === routeD.relayId), 'a changed protected Signal pin fences the send');
+  interrupt = undefined;
+  failB = false;
+  now += 5_000;
+  assert.equal((await run(client)).nextRosterCheckAtMs, first.issuedAtMs + 10_000, 'successful proof schedules the earlier actual renewal');
+  assert.ok(sent.some(proof => proof.relayId === routeB.relayId), 'failed Relay retries');
+  assert.ok(sent.some(proof => proof.relayId === routeD.relayId), 'another Relay is not blocked by that failure');
+
+  now = first.issuedAtMs + 10_000;
+  interrupt = 'return';
+  const aborted = await run(client, operation.signal);
+  assert.equal(aborted.nextRosterCheckAtMs, undefined, 'late completion cannot schedule a renewed publication');
+  interrupt = undefined;
+  now += 5_000;
+  await run(client);
+  assert.ok(sent.some(proof => proof.relayId === id('a') && proof.generationId === id('a') && proof.issuedAtMs === now),
+    'the next live operation retries after an aborted response instead of claiming publication');
+  const before = issued.length;
+  const disabled = open(false);
+  assert.equal(disabled.acceptedConsent.publishGalleryCapability, undefined);
+  await run(disabled);
+  assert.equal(issued.length, before);
+});
 
 test('a dedicated inbox mailbox closes without lookup handoff if the saved offer was retired', async t => {
   const localProfileId = id('a');
