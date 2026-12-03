@@ -296,7 +296,10 @@ async function acceptDiscoveredDMEnvelope({ address, ciphertext, storage, attach
         return result;
       }
       if (recoveryRecord !== null) {
-        if (previous || pending || file || interactiveRecord || !recovery) throw new Error('Conflicting or unavailable incoming DM file recovery');
+        if (previous || pending || file || interactiveRecord || !recovery ||
+            (recovery.isEstablishedPacket && recovery.isEstablishedPacket(packet) !== true)) {
+          throw new Error('Conflicting or unavailable incoming DM file recovery');
+        }
         const result = await recovery.retry(tx, target, recoveryRecord, packetDigest);
         requireCurrent();
         return result;
@@ -360,7 +363,8 @@ async function acceptDiscoveredDMEnvelope({ address, ciphertext, storage, attach
         const result = await interactive.stage(tx, target, plaintext, packetDigest);
         return await finishInteractiveEnvelope(tx, target, packetDigest, result, interactiveReceipts, false, requireCurrent);
       }
-      if (kind === 'friends-file-recovery' && pending === null && recovery) {
+      if (kind === 'friends-file-recovery' && pending === null && recovery &&
+          (!recovery.isEstablishedPacket || recovery.isEstablishedPacket(packet) === true)) {
         const result = await recovery.stage(tx, target, plaintext, packetDigest);
         requireCurrent();
         return result;

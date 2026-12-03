@@ -410,19 +410,27 @@ test('native direct inbox opens Whisper and fences PreKey continuations to the c
   }
   let decrypted = 0;
   let continued = 0;
+  let continuationMode = 'known';
   let receiptEncryptions = 0;
   class SignalStore {}
   const api = { PublicKey, PrivateKey,
     ProtocolAddress: { new: (name, deviceId) => ({ name: () => name, deviceId: () => deviceId }) },
     CiphertextMessageType: { Whisper: 2, PreKey: 3 }, SignalMessage: { deserialize: packet => packet },
     PreKeySignalMessage: { deserialize: packet => ({ id: packet[0], preKeyId: () => 1 }) },
-    SessionRecord: { deserialize: () => ({ hasCurrentState: () => true }) },
+    SessionRecord: { deserialize(bytes) {
+      const current = bytes[0] === 1;
+      return { hasCurrentState: () => current };
+    } },
     SessionStore: SignalStore, IdentityKeyStore: SignalStore, PreKeyStore: SignalStore,
     SignedPreKeyStore: SignalStore, KyberPreKeyStore: SignalStore,
     async signalDecrypt(packet) { decrypted++; return packet; },
-    async signalDecryptPreKey(packet, _remote, _local, _sessions, _identity, ec, signed, kyber) {
-      for (const read of [() => ec.getPreKey(1), () => signed.getSignedPreKey(2), () => kyber.getKyberPreKey(3)]) {
-        await assert.rejects(read, /cannot provision or consume a prekey/);
+    async signalDecryptPreKey(packet, remote, _local, sessions, _identity, ec, signed, kyber) {
+      if (continuationMode === 'forbidden') {
+        for (const read of [() => ec.getPreKey(1), () => signed.getSignedPreKey(2), () => kyber.getKyberPreKey(3)]) {
+          await assert.rejects(read, /cannot provision or consume a prekey/);
+        }
+      } else if (continuationMode === 'archive') {
+        await sessions.saveSession(remote, { serialize: () => Buffer.of(0) });
       }
       continued++;
       return Buffer.of(packet.id);
@@ -574,11 +582,16 @@ test('native direct inbox opens Whisper and fences PreKey continuations to the c
   assert.equal(resolved.isEstablishedPacket(Buffer.of(3, 11)), false, 'other lanes keep requiring Whisper framing');
   assert.deepEqual(await openContinuation(resolved), Buffer.of(11));
   assert.equal(continued, 1);
+  continuationMode = 'forbidden';
+  await assert.rejects(openContinuation(resolved), /cannot provision or consume a prekey/);
+  continuationMode = 'archive';
+  await assert.rejects(openContinuation(resolved), /cannot retire the current session/);
+  assert.deepEqual(await raw.transaction(tx => tx.getState('session', peerKey)), Buffer.of(1));
   await assert.rejects(resolved.withCurrent(() => resolved.storage.transaction(tx => {
     now = exact.expiresAtMs;
     return tx.decryptMessage(address, Buffer.of(3, 11));
   })), DMSignalPacketRejected);
-  assert.equal(continued, 1, 'expired crossed lease does not enter native crypto');
+  assert.equal(continued, 3, 'expired crossed lease does not enter native crypto');
   resolved.release();
 });
 
@@ -4155,6 +4168,7 @@ async function proveFileRecoveryInbox(t, native) {
   let suppliedPacket = bytes;
   let pendingRequest = true;
   let enabled = false;
+  let established = true;
   let refuseAck = true;
   const published = [];
   const storage = { transaction: (work, beforeCommit) => raw.transaction(tx => work({ ...tx,
@@ -4205,12 +4219,18 @@ async function proveFileRecoveryInbox(t, native) {
   });
   const sweep = () => processRelayInboxPage({ inbox: inbox.mailbox, local: recipientClaims,
     onTextCommitted: () => assert.fail('file recovery is not a timeline message'),
-    resolvePeer: () => ({ storage, receiptRoute: route.mailbox, ...(enabled && { fileRecovery: { apply } }) }),
+    resolvePeer: () => ({ storage, receiptRoute: route.mailbox, isEstablishedPacket: () => established,
+      ...(enabled && { fileRecovery: { apply } }) }),
   });
 
   assert.equal((await sweep()).failed, 1);
   assert.equal(await raw.transaction(tx => tx.getState('fixture-ratchet', 'recovery-message')), null);
   enabled = true;
+  established = false;
+  assert.equal((await sweep()).failed, 1);
+  assert.equal(await raw.transaction(tx => tx.getState('fixture-ratchet', 'recovery-message')), null);
+  assert.equal(apply.mock.callCount(), 0);
+  established = true;
   assert.equal((await sweep()).deferred, 1);
   assert.equal(apply.mock.callCount(), 1);
   assert.equal(encryptions, 0);
@@ -4222,10 +4242,13 @@ async function proveFileRecoveryInbox(t, native) {
   enabled = true;
   suppliedPacket = Buffer.of(5);
   assert.equal((await sweep()).failed, 1);
-  assert.equal(decryptions, 2, 'reserved address cannot reach the inbound ratchet again');
+  suppliedPacket = bytes;
+  established = false;
+  assert.equal((await sweep()).failed, 1);
+  assert.equal(decryptions, 3, 'reserved address cannot reach the inbound ratchet again');
   assert.equal(apply.mock.callCount(), 1);
 
-  suppliedPacket = bytes;
+  established = true;
   pendingRequest = false;
   assert.equal((await sweep()).deferred, 1);
   assert.equal(apply.mock.callCount(), 2);
@@ -4233,7 +4256,7 @@ async function proveFileRecoveryInbox(t, native) {
   await raw.close();
   raw = open();
   assert.equal((await sweep()).processed, 1);
-  assert.equal(decryptions, 2);
+  assert.equal(decryptions, 3);
   assert.equal(encryptions, 1);
   assert.equal(apply.mock.callCount(), 2);
   assert.deepEqual(published, [receiptPacket.toString('base64'), receiptPacket.toString('base64')]);

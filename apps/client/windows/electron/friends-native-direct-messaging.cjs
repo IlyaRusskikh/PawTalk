@@ -47,7 +47,8 @@ function matchesTextAuthority({ grantId, grantRevision, localRosterHead, peerRos
 }
 
 function crossedContinuation(context) {
-  return context.kind === undefined && typeof context.episodeId === 'string' && /^[a-f0-9]{64}$/.test(context.episodeId);
+  return context.kind === undefined && typeof context.episodeId === 'string' && context.episodeId.length === 64 &&
+    /^[a-f0-9]{64}$/.test(context.episodeId);
 }
 
 class SiblingIntentAuthorityLost extends Error {}

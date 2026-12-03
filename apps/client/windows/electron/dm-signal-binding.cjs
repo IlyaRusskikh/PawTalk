@@ -395,9 +395,19 @@ function createDMSignalBinding({ api, local, peer, continueExistingSession = fal
       let blocked = false;
       const guard = existingOnly ? () => { blocked = true; throw forbidden; } : undefined;
       try {
-        return await openSignalPacket(api, 'SessionCipher_DecryptPreKeySignalMessage', 'PreKey', () =>
+        const plaintext = await openSignalPacket(api, 'SessionCipher_DecryptPreKeySignalMessage', 'PreKey', () =>
           api.signalDecryptPreKey(message, remoteAddress, localAddress, sessions, identity,
             new PreKeys(guard), new Signed(guard), new Kyber(preKeyId(ec), guard)));
+        try {
+          if (blocked) throw forbidden;
+          if (existingOnly && (await sessions.getSession(remoteAddress))?.hasCurrentState() !== true) {
+            throw new DMSignalPacketRejected('Signal continuation cannot retire the current session');
+          }
+          return plaintext;
+        } catch (error) {
+          plaintext.fill(0);
+          throw error;
+        }
       } catch (error) {
         if (blocked) throw forbidden;
         throw error;

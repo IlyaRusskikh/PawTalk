@@ -331,14 +331,17 @@ async function readRelayInboxPage(inbox, profileId, deviceId, cursor, selected, 
       }
       // The protected peer resolver can opt in with verified roster and
       // object authority. Relay discovery itself grants no interactive access.
-      const recovery = !exact && typeof peer.fileRecovery?.apply === 'function' ? createDMFileRecoveryReceiver({
-        storage, address: target, expiresAtMs: reference.expiresAtMs, signal,
-        requireCurrent() {
-          verifyPacket();
-          return true;
-        },
-        apply: request => peer.fileRecovery.apply(request, verifyPacket),
-      }) : undefined;
+      const recovery = !exact && typeof peer.fileRecovery?.apply === 'function' ? {
+        ...createDMFileRecoveryReceiver({
+          storage, address: target, expiresAtMs: reference.expiresAtMs, signal,
+          requireCurrent() {
+            verifyPacket();
+            return true;
+          },
+          apply: request => peer.fileRecovery.apply(request, verifyPacket),
+        }),
+        ...(typeof peer.isEstablishedPacket === 'function' && { isEstablishedPacket: packet => peer.isEstablishedPacket(packet) }),
+      } : undefined;
       const readReceipt = !exact && typeof peer.isEstablishedPacket === 'function' ? {
         isEstablishedPacket: packet => peer.isEstablishedPacket(packet) === true,
         receiver: createDMReadReceiptReceiver({ requireCurrent() { verifyPacket(); return true; } }),
