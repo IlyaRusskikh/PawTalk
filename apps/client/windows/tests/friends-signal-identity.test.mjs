@@ -160,7 +160,7 @@ function issuerFixture() {
     issue: changes => issuer.issueSignalIdentityProof({
       profileId: issuerProfileId, deviceId: device.deviceId, rosterProof, rosters, storage, api, clock: () => nowMs, ...changes,
     }),
-    issueCapability: (authority, changes) => issuer.issueReadReceiptCapability({
+    issueCapability: (authority, changes, kind = 'issueReadReceiptCapability') => issuer[kind]({
       profileId: issuerProfileId, deviceId: device.deviceId, rosterProof, rosters, storage, api, clock: () => nowMs, ...changes,
     }, authority),
   };
@@ -179,6 +179,24 @@ test('native device capability issuer derives its Signal key and stops on route 
   assert.equal(await fixture.issueCapability({ ...authority, rosterHead: 'f'.repeat(64) }), null);
   fixture.options.afterRead = () => { current = false; };
   assert.equal(await fixture.issueCapability(authority), null);
+});
+
+test('native gallery proof uses the protected device key and has its own capability scope', async () => {
+  const fixture = issuerFixture();
+  let current = true;
+  const authority = { relayId: id('1'), generationId: id('2'), rosterHead,
+    authorityExpiresAtMs: nowMs + 100, requireCurrent: () => current };
+  const issue = selected => fixture.issueCapability(selected, { signalPublicKey: 'ignored caller key' }, 'issueFileGalleryCapability');
+  const proof = await issue(authority);
+  const verification = { proof, device: { ...fixture.device, peerProfileId: fixture.profileId },
+    peerProfileId: fixture.profileId, signalPublicKey, relayId: authority.relayId, generationId: authority.generationId, nowMs };
+  assert.equal(proof.expiresAtMs, authority.authorityExpiresAtMs);
+  assert.ok(readCapability.verifyFriendsFileGalleryCapability(verification));
+  assert.equal(readCapability.verifyFriendsReadReceiptCapability(verification), null);
+  assert.equal(readCapability.verifyFriendsFileGalleryCapability({ ...verification, generationId: id('3') }), null);
+  assert.equal(await issue({ ...authority, rosterHead: id('f') }), null);
+  fixture.options.afterRead = () => { current = false; };
+  assert.equal(await issue(authority), null);
 });
 
 test('device issuance reads protected Signal state and signs only its derived public key', async () => {

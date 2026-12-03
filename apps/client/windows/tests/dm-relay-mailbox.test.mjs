@@ -218,7 +218,7 @@ async function fixture(t, onOperation = () => false, mutateChallenge = value => 
   const { key, cert, fingerprint } = fixtureCertificate();
   const { friendTargetHeader, directConsentRefreshHeader, directConsentRefreshRosterHeader, directConsentRefreshCompletionHeader,
     refreshedConsentReceiptHeader, alternateConsentHeader, alternateConsentRosterHeader, alternateConsentLookupHeader,
-    readReceiptCapabilityHeader, candidateConsentHeader, ownDeviceHeader, ...claimFields } = claims;
+    readReceiptCapabilityHeader, fileGalleryCapabilityHeader, candidateConsentHeader, ownDeviceHeader, ...claimFields } = claims;
   const expected = { fingerprint, relayId: hexId('1'), generationId: hexId('2'), profileId: hexId('3'),
     deviceId: hexId('4'), rosterHead: hexId('5'), scopes: 12, ...claimFields };
   const challenge = { relayId: expected.relayId, generationId: expected.generationId,
@@ -290,6 +290,7 @@ async function fixture(t, onOperation = () => false, mutateChallenge = value => 
             ...(alternateConsentLookupHeader !== undefined && { 'PawTalk-Alternate-Consent-Lookup': alternateConsentLookupHeader }),
             ...(consentIdentityHeader !== undefined && { 'PawTalk-Consent-Signal-Identity': consentIdentityHeader }),
             ...(readReceiptCapabilityHeader !== undefined && { 'PawTalk-Read-Receipt-Capability': readReceiptCapabilityHeader }),
+            ...(fileGalleryCapabilityHeader !== undefined && { 'PawTalk-File-Gallery-Capability': fileGalleryCapabilityHeader }),
             ...(consentPreKeyHeader !== undefined && { 'PawTalk-Consent-PreKey': consentPreKeyHeader }),
             ...(consentReceiptHeader !== undefined && { 'PawTalk-Consent-Receipt': consentReceiptHeader }),
             ...(refreshedConsentReceiptHeader !== undefined && { 'PawTalk-Refreshed-Consent-Receipt': refreshedConsentReceiptHeader }),
@@ -5463,6 +5464,51 @@ test('read capability uses an authenticated scoped publication and a digest-only
     assert.equal(connection.supportsReadReceiptCapability, false);
     await assert.rejects(connection.getReadReceiptCapability(lookup, guard), denied);
     await assert.rejects(connection.publishReadReceiptCapability({ proof }, guard), denied);
+    connection.close();
+  }
+});
+
+test('gallery capability is independent of receipt preferences and uses an exact peer lookup', async t => {
+  const proof = { version: 1, feature: 'friends-file-gallery-v4', relayId: hexId('1'), generationId: hexId('2'),
+    profileId: hexId('3'), deviceId: hexId('4'), rosterHead: hexId('5'), issuedAtMs: 1_800_000_000_000, expiresAtMs: 1_800_000_030_000,
+    signalPublicKey: Buffer.concat([Buffer.of(5), Buffer.alloc(32, 7)]).toString('base64url'),
+    signature: Buffer.alloc(64, 8).toString('base64url') };
+  const peer = { ...proof, profileId: hexId('b'), deviceId: hexId('c'), rosterHead: hexId('d') };
+  const input = { digest: hexId('a'), peerProfileId: peer.profileId, peerDeviceId: peer.deviceId, peerRosterHead: peer.rosterHead };
+  const guard = { withSend: start => start() };
+  let observed = null;
+  const relay = await fixture(t, (request, response, reply) => {
+    if (request.op === 'publishFileGalleryCapability') {
+      assert.deepEqual(request, { op: 'publishFileGalleryCapability', proof });
+      reply(response, 200, { ok: true });
+    } else {
+      assert.deepEqual(request, { op: 'getFileGalleryCapability', digest: input.digest });
+      reply(response, 200, { proof: observed });
+    }
+    return true;
+  }, undefined, { fileGalleryCapabilityHeader: '1' }, true, false, '1', undefined, '1', '1', '1', undefined, undefined, undefined, '1');
+  const mailbox = await relay.open();
+  assert.equal(mailbox.supportsFileGalleryCapability, true);
+  assert.equal(mailbox.supportsReadReceiptCapability, false);
+  await assert.rejects(mailbox.publishFileGalleryCapability({ proof: peer }, guard), invalid);
+  await assert.rejects(mailbox.getFileGalleryCapability(input), invalid);
+  await mailbox.publishFileGalleryCapability({ proof }, guard);
+  assert.equal(await mailbox.getFileGalleryCapability(input, guard), null);
+  observed = peer;
+  assert.deepEqual(await mailbox.getFileGalleryCapability(input, guard), peer);
+  await assert.rejects(mailbox.getFileGalleryCapability({ ...input, peerDeviceId: hexId('e') }, guard), protocol);
+  mailbox.close();
+  const second = await relay.open();
+  observed = { ...peer, feature: 'friends-read-receipt-v1' };
+  await assert.rejects(second.getFileGalleryCapability(input, guard), protocol);
+  second.close();
+
+  for (const [fileGalleryCapabilityHeader, resume] of [[undefined, '1'], [['1', '1'], '1'], ['1', undefined]]) {
+    const older = await fixture(t, () => assert.fail('unsupported Relay received a gallery capability request'), undefined,
+      { fileGalleryCapabilityHeader }, true, false, '1', undefined, resume, '1', '1', undefined, undefined, undefined, '1');
+    const connection = await older.open();
+    assert.equal(connection.supportsFileGalleryCapability, false);
+    await assert.rejects(connection.getFileGalleryCapability(input, guard), denied);
     connection.close();
   }
 });

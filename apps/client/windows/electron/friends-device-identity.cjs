@@ -10,7 +10,7 @@ const { readSignedRosterDevice, rosterPublicationWire } = require('./dm-roster-r
 const { prepareCommunityRelayEnrollment } = require('./dm-community-enrollment.cjs');
 const { signFriendsSignalIdentityProof } = require('./friends-signal-identity.cjs');
 const { signFriendsReadReceiptCapability, maxFriendsReadReceiptCapabilityLifetimeMs, isFriendsStandbyCapability,
-  signFriendsStandbyCapability } = require('./friends-read-receipt-capability.cjs');
+  signFriendsStandbyCapability, signFriendsFileGalleryCapability } = require('./friends-read-receipt-capability.cjs');
 const { signFriendsSignalPreKeyProof } = require('./friends-signal-prekey.cjs');
 const { readDMLocalSignalPublicKey } = require('./dm-signal-binding.cjs');
 const { issueRosterWriterTransfer, acceptRosterWriterTransfer, rosterWriterAuthorityId, rosterWriterFenced } =
@@ -422,6 +422,10 @@ class FriendsDeviceIdentity {
 
   issueReadReceiptCapability(input, authority) {
     return this.#issueDeviceCapability(input, authority, signFriendsReadReceiptCapability);
+  }
+
+  issueFileGalleryCapability(input, authority) {
+    return this.#issueDeviceCapability(input, authority, signFriendsFileGalleryCapability);
   }
 
   issueStandbyCapability(feature, input, authority) {
