@@ -72,6 +72,54 @@ function createLocalRelayEnrollmentAdmissions({ storage, profileId, deviceId, co
     return Object.freeze({ ...scope, grantId: record.grantId, expiresAtMs: record.expiresAtMs });
   }
 
+  function hasAuthority(record, endpointId, authorityId) {
+    return temporaryRelayAuthorityId(endpointId, { ...scope, grantId: record.grantId }, record.revision) === authorityId;
+  }
+
+  async function acquireLease({ requireCurrent, signal, authorizeRecord }) {
+    if (typeof requireCurrent !== 'function') return null;
+    const policy = captureFriendsRelayPolicy(profileId);
+    const live = () => !signal?.aborted && policy.current() && requireCurrent() === true;
+    let observedAt = 0;
+    function liveTime() {
+      if (!live()) return null;
+      const at = clock();
+      if (!time(at) || at < observedAt) return null;
+      observedAt = at;
+      return at;
+    }
+    if (liveTime() === null) return null;
+    const permitted = () => withCurrentCommunity(() => storage.transaction(async tx =>
+      await friendsRelayDeniedFromTransaction(tx, profileId, relayId) ? null : readRecord(tx)));
+    const record = await permitted();
+    if (!record || !currentRecord(record, liveTime()) || !authorizeRecord(record)) return null;
+    const result = Object.freeze({ ...scope, grantId: record.grantId, expiresAtMs: record.expiresAtMs });
+    const admission = Object.freeze({ result, revision: record.revision });
+    return Object.freeze({ admission, policyCurrent: live, policySignal: policy.signal,
+      withCurrentGrant(expected, work) {
+        if (!matches(expected, result.grantId) || typeof work !== 'function') return Promise.resolve(null);
+        return withGrantGate(key, async () => {
+          let open = true;
+          const requireGrant = () => {
+            const now = open ? liveTime() : null;
+            return now !== null && now < result.expiresAtMs;
+          };
+          try {
+            if (!requireGrant()) return null;
+            const checked = await permitted();
+            if (checked?.revision !== admission.revision || checked.binding !== binding || checked.grantId !== result.grantId ||
+                checked.expiresAtMs !== result.expiresAtMs || !authorizeRecord(checked) || !requireGrant()) return null;
+            // Callers also hold the Community/roster gates at the actual
+            // handoff, in the same order as public Relay publication.
+            return await work(requireGrant);
+          } finally {
+            open = false;
+          }
+        });
+      },
+    });
+  }
+
   return Object.freeze({
     // This local comparison prevents a persisted return route from probing a
     // replacement endpoint. A live capability is still required for use.
@@ -80,7 +128,7 @@ function createLocalRelayEnrollmentAdmissions({ storage, profileId, deviceId, co
       return await withCurrentCommunity(() => storage.transaction(async tx => {
         const record = await readRecord(tx);
         if (!currentRecord(record, clock()) || await friendsRelayDeniedFromTransaction(tx, profileId, relayId)) return false;
-        return temporaryRelayAuthorityId(endpointId, { ...scope, grantId: record.grantId }, record.revision) === authorityId;
+        return hasAuthority(record, endpointId, authorityId);
       })) === true;
     },
     async read(query) {
@@ -118,46 +166,14 @@ function createLocalRelayEnrollmentAdmissions({ storage, profileId, deviceId, co
     async acquire({ scope: supplied, requireCurrent, signal }) {
       if (!matches(supplied, supplied?.grantId) || !validRelayPublicationGrant(supplied.grantId) ||
           typeof requireCurrent !== 'function') return null;
-      const policy = captureFriendsRelayPolicy(profileId);
-      const live = () => !signal?.aborted && policy.current() && requireCurrent() === true && liveRoute();
-      let observedAt = 0;
-      function liveTime() {
-        if (!live()) return null;
-        const at = clock();
-        if (!time(at) || at < observedAt) return null;
-        observedAt = at;
-        return at;
-      }
-      if (liveTime() === null) return null;
-      const permitted = () => withCurrentCommunity(() => storage.transaction(async tx =>
-        await friendsRelayDeniedFromTransaction(tx, profileId, relayId) ? null : readRecord(tx)));
-      const record = await permitted();
-      const result = record && resultFor(record, liveTime());
-      if (!result || result.grantId !== supplied.grantId) return null;
-      const admission = Object.freeze({ result, revision: record.revision });
-      return Object.freeze({ admission, policyCurrent: live, policySignal: policy.signal,
-        withCurrentGrant(expected, work) {
-          if (!matches(expected, result.grantId) || typeof work !== 'function') return Promise.resolve(null);
-          return withGrantGate(key, async () => {
-            let open = true;
-            const requireGrant = () => {
-              const now = open ? liveTime() : null;
-              return now !== null && now < result.expiresAtMs;
-            };
-            try {
-              if (!requireGrant()) return null;
-              const checked = await permitted();
-              if (checked?.revision !== admission.revision || checked.binding !== binding || checked.grantId !== result.grantId ||
-                  checked.expiresAtMs !== result.expiresAtMs || !requireGrant()) return null;
-              // Callers also hold the Community/roster gates at the actual
-              // handoff, in the same order as public Relay publication.
-              return await work(requireGrant);
-            } finally {
-              open = false;
-            }
-          });
-        },
-      });
+      return acquireLease({ signal, requireCurrent: () => requireCurrent() === true && liveRoute(),
+        authorizeRecord: record => record.grantId === supplied.grantId });
+    },
+    // Used only for preparing protected local work. No capability or TLS
+    // authority can be created from a saved grant alone.
+    async acquireLocalAuthority({ endpointId, authorityId, requireCurrent, signal }) {
+      if (!identifier(endpointId) || !identifier(authorityId)) return null;
+      return acquireLease({ requireCurrent, signal, authorizeRecord: record => hasAuthority(record, endpointId, authorityId) });
     },
   });
 }

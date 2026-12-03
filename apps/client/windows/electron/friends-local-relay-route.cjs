@@ -11,9 +11,9 @@ const hex = (value, size) => typeof value === 'string' && value.length === size 
 // Main callers supply the explicitly selected joined Community and retain
 // their own current profile/device and action fence throughout the lease.
 async function acquireTemporaryRoomRoute({ serverId, profileId, deviceId, identity, devices, rosters, membership, storage,
-  requireCurrent: current, signal, expected, clock = Date.now, probeTemporaryRoom = probeTemporaryRoomEnrollment, openTLS } = {}) {
+  requireCurrent: current, signal, expected, localOnly = false, clock = Date.now, probeTemporaryRoom = probeTemporaryRoomEnrollment, openTLS } = {}) {
   if (!hex(serverId, 32) || !hex(profileId, 64) || !hex(deviceId, 64) || !(signal instanceof AbortSignal) ||
-      typeof current !== 'function' || typeof clock !== 'function') return null;
+      typeof current !== 'function' || typeof clock !== 'function' || typeof localOnly !== 'boolean' || (localOnly && !expected)) return null;
   if (expected !== undefined && (!['authorityId', 'relayId', 'generationId'].every(field => hex(expected?.[field], 64)) ||
       (expected.endpointId !== undefined && !hex(expected.endpointId, 64)))) return null;
   const binding = expected && { ...expected };
@@ -54,7 +54,7 @@ async function acquireTemporaryRoomRoute({ serverId, profileId, deviceId, identi
     };
     const withCurrentCommunity = work => membership.withCurrentFriendsLocalRelayCommunity(community,
       () => rosterLive() ? work() : null);
-    if (binding) {
+    if (binding && !localOnly) {
       const { relayId, generationId, authorityId } = binding;
       const known = createLocalRelayEnrollmentAdmissions({ storage, profileId, deviceId, community,
         route: { origin, tlsFingerprint, relayId, generationId }, clock, withCurrentCommunity });
@@ -65,22 +65,35 @@ async function acquireTemporaryRoomRoute({ serverId, profileId, deviceId, identi
       return rosters.useCurrentDevice({ ...rosterScope, proof, nowMs: observedAt }, checked => withCurrentCommunity(() =>
         checked.rosterHead === signed.rosterHead && checked.deviceKey === device.deviceKey ? work() : null));
     };
-    const probeDial = createTemporaryRelayDial({ route: community, requireCurrent: rosterLive, withCurrent: withRoster, openTLS });
-    const route = await probeTemporaryRoom({ origin, tlsFingerprint, signal: operation, requireCurrent: rosterLive,
-      withSend: withRoster, openTLS: probeDial });
-    if (!route || readTemporaryRoomEnrollmentProof(route, origin, tlsFingerprint) !== route) return null;
+    let route;
+    if (localOnly) {
+      route = Object.freeze({ origin, tlsFingerprint, relayId: binding.relayId, generationId: binding.generationId });
+    } else {
+      const probeDial = createTemporaryRelayDial({ route: community, requireCurrent: rosterLive, withCurrent: withRoster, openTLS });
+      route = await probeTemporaryRoom({ origin, tlsFingerprint, signal: operation, requireCurrent: rosterLive,
+        withSend: withRoster, openTLS: probeDial });
+      if (!route || readTemporaryRoomEnrollmentProof(route, origin, tlsFingerprint) !== route) return null;
+    }
 
     const { relayId, generationId } = route;
     if (binding && (binding.relayId !== relayId || binding.generationId !== generationId)) return null;
     const admissions = createLocalRelayEnrollmentAdmissions({ storage, profileId, deviceId, community, route, clock, withCurrentCommunity });
-    const { result } = await admissions.read({ deviceId, relayId });
-    if (!result) return null;
-    const { grantId } = result;
-    const expiresAtMs = Math.min(result.expiresAtMs, signed.expiresAtMs);
-    const scope = Object.freeze({ origin, relayId, generationId, fingerprint: tlsFingerprint, profileId, deviceId, grantId });
-    const requireCurrent = () => rosterLive() && observedAt < expiresAtMs && readTemporaryRoomEnrollmentProof(route, origin, tlsFingerprint) === route;
-    const lease = await admissions.acquire({ scope, requireCurrent, signal: operation });
+    let lease;
+    if (localOnly) {
+      lease = await admissions.acquireLocalAuthority({ endpointId, authorityId: binding.authorityId, requireCurrent: rosterLive, signal: operation });
+    } else {
+      const { result } = await admissions.read({ deviceId, relayId });
+      if (!result) return null;
+      const { expiresAtMs: _expiry, ...scope } = result;
+      lease = await admissions.acquire({ scope, requireCurrent: rosterLive, signal: operation });
+    }
     if (!lease) return null;
+    const { expiresAtMs: grantExpiry, ...grant } = lease.admission.result;
+    const scope = Object.freeze(grant);
+    const expiresAtMs = Math.min(grantExpiry, signed.expiresAtMs);
+    const requireCurrent = () => rosterLive() && observedAt < expiresAtMs && lease.policyCurrent();
+    const authorityId = temporaryRelayAuthorityId(endpointId, scope, lease.admission.revision);
+    if (binding && binding.authorityId !== authorityId) return null;
 
     function withGrantAuthority(expected, work) {
       if (typeof work !== 'function') return Promise.resolve(null);
@@ -107,6 +120,10 @@ async function acquireTemporaryRoomRoute({ serverId, profileId, deviceId, identi
     const withAuthority = work => withGrantAuthority(scope, work);
     const withCurrent = work => withCurrentGrant(scope, work);
     if (await withCurrent(() => {}) !== true || !requireCurrent()) return null;
+    const checked = { route, scope, admission: lease.admission, rosterHead: signed.rosterHead, expiresAtMs, endpointId, authorityId,
+      signal: operation, requireCurrent, withCurrent, withCurrentGrant, withAuthority, release: () => release.abort() };
+    if (localOnly) return Object.freeze(checked);
+
     const dial = createTemporaryRelayDial({ route, requireCurrent, withCurrent, openTLS });
     const sockets = new WeakSet();
     async function openRouteTLS(requestedOrigin, requestedPin, { signal: dialSignal } = {}) {
@@ -122,11 +139,7 @@ async function acquireTemporaryRoomRoute({ serverId, profileId, deviceId, identi
       return devices.signRelayChallenge({ socket, expected: { ...claims, scopes: expected.scopes }, challenge, clock,
         withCurrent: sign => withAuthority(guard => guard() && sockets.has(socket) ? sign() : null) });
     }
-    const authorityId = temporaryRelayAuthorityId(endpointId, scope, lease.admission.revision);
-    if (binding && binding.authorityId !== authorityId) return null;
-    return Object.freeze({ route, scope, admission: lease.admission, rosterHead: signed.rosterHead, expiresAtMs, endpointId, authorityId,
-      signal: operation, requireCurrent, withCurrent, withCurrentGrant, withAuthority, openTLS: openRouteTLS, signChallenge,
-      release: () => release.abort() });
+    return Object.freeze({ ...checked, openTLS: openRouteTLS, signChallenge });
   } catch {
     return null;
   }

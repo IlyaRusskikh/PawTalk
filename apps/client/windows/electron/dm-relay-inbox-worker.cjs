@@ -5,8 +5,10 @@ const { createDMRelayWork } = require('../../../../shared/dm-relay-work.mjs');
 const { planDMRetry } = require('../../../../shared/dm-retry.mjs');
 const { processRelayInboxPage } = require('./dm-relay-delivery.cjs');
 const { maxFriendsDirectRoutes } = require('./friends-consent-revocations.cjs');
+const { maxTemporaryFriendsConsents } = require('./friends-temporary-consent.cjs');
 
 const maxActive = 2;
+const maxRouteGroups = maxFriendsDirectRoutes + maxTemporaryFriendsConsents;
 const attemptLimitMs = 10_000;
 const sweepLeaseMs = 30_000;
 const pagesBeforeRotation = 4;
@@ -36,7 +38,7 @@ function createRelayInboxWorker({ local, resolvePeer, processPage = processRelay
     throw new TypeError('Invalid Relay inbox worker profile or timing');
   }
   const receivingDevice = Object.freeze({ profileId: local.profileId, deviceId: local.deviceId });
-  const work = createDMRelayWork({ maxActive, maxTracked: maxFriendsDirectRoutes + maxActive, nowMs });
+  const work = createDMRelayWork({ maxActive, maxTracked: maxRouteGroups + maxActive, nowMs });
   const running = new Map();
   const connections = new Set();
   const closing = new Set();
@@ -140,7 +142,7 @@ function createRelayInboxWorker({ local, resolvePeer, processPage = processRelay
     if (stopped || !mayRead()) return false;
     const admitted = new Map();
     const now = nowMs();
-    const bounded = Array.isArray(snapshot) && snapshot.length <= maxFriendsDirectRoutes;
+    const bounded = Array.isArray(snapshot) && snapshot.length <= maxRouteGroups;
     for (const value of bounded ? snapshot : []) {
       const { id, expiresAtMs, open, relayId, generationId, close, processPage: routeProcess, supportsSelection = true } = value ?? {};
       if (typeof id !== 'string' || id.length === 0 || id.length > 160) continue;

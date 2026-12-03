@@ -10,6 +10,7 @@ const { readTextChange } = require('./dm-text-mutation.cjs');
 const { readSharedPinReference } = require('./dm-shared-pin.cjs');
 const { stageOwnSharedPin } = require('./dm-shared-pin-state.cjs');
 const { nativeInteractiveScope } = require('./friends-native-interactive-scope.cjs');
+const { readTemporaryIncomingRoom } = require('./friends-first-contact-inbox.cjs');
 const { retainTextRetryOrigin } = require('./dm-outgoing-history.cjs');
 const { FriendsPairStore } = require('./friends-pair-store.cjs');
 const { enqueuePendingFriendsTextFromTransaction, listPendingFriendsTextFromTransaction,
@@ -19,6 +20,7 @@ const { readSiblingBootstrap, settleSiblingBootstrap, readSiblingBootstrapProgre
 const { listFriendsDirectRoutesFromTransaction } = require('./friends-consent-revocations.cjs');
 const { matchesSiblingConsent } = require('./friends-sibling-consent-intent-store.cjs');
 const { readStandbyPacketDigest, bindStandbyPacket, validStandbyDigest } = require('./dm-standby-packet.cjs');
+const { temporaryTextWireDigest } = require('./dm-temporary-text-packet.cjs');
 
 const isId = value => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
 const isTime = value => Number.isSafeInteger(value) && value > 0;
@@ -26,6 +28,9 @@ const unavailable = Object.freeze({ status: 'unavailable' });
 const pendingDevices = Object.freeze({ status: 'waiting-for-devices' });
 const recoveryRequired = Object.freeze({ status: 'signal-recovery-required' });
 const bindingNamespace = 'dm-native-text-consent';
+const temporaryBindingType = 5;
+const routeBindingBytes = 113;
+const temporaryBindingBytes = routeBindingBytes + 16 + 3 * 32;
 const recipientSetNamespace = 'dm-native-text-recipients';
 const maxRecipientDevices = 10;
 
@@ -56,7 +61,7 @@ function bindingKey(address) {
 }
 
 function encodeRouteBinding({ senderDeviceId, recipientDeviceId }, { digest, sendRevision, receiveRevision }, type = 1) {
-  const bytes = Buffer.alloc(113);
+  const bytes = Buffer.alloc(routeBindingBytes);
   bytes[0] = type;
   bytes.write(senderDeviceId + recipientDeviceId + digest, 1, 96, 'hex');
   bytes.writeBigUInt64BE(BigInt(sendRevision), 97);
@@ -64,9 +69,38 @@ function encodeRouteBinding({ senderDeviceId, recipientDeviceId }, { digest, sen
   return bytes;
 }
 
-async function stageBoundPacket(tx, { address, routeBinding, recovery, mutation, sharedPin, binding, ...input }) {
+function encodeTemporaryBinding(address, temporaryRoom, routeBinding) {
+  const { serverId, authorityId, relayId, generationId } = temporaryRoom;
+  return Buffer.concat([encodeRouteBinding(address, routeBinding, temporaryBindingType),
+    Buffer.from(serverId + authorityId + relayId + generationId, 'hex')]);
+}
+
+function readTemporaryBinding(address, raw) {
+  if (!Buffer.isBuffer(raw) || raw[0] !== temporaryBindingType) return null;
+  if (raw.length !== temporaryBindingBytes || raw.toString('hex', 1, 65) !== address.senderDeviceId + address.recipientDeviceId) {
+    throw new DirectOutboxAuthorityLost();
+  }
+  const routeBinding = readRouteBinding({ digest: raw.toString('hex', 65, 97),
+    sendRevision: Number(raw.readBigUInt64BE(97)), receiveRevision: Number(raw.readBigUInt64BE(105)) });
+  if (!routeBinding) throw new DirectOutboxAuthorityLost();
+  const temporaryRoom = readTemporaryIncomingRoom({ serverId: raw.toString('hex', routeBindingBytes, 129),
+    authorityId: raw.toString('hex', 129, 161), relayId: raw.toString('hex', 161, 193), generationId: raw.toString('hex', 193, temporaryBindingBytes) });
+  return Object.freeze({ temporaryRoom, routeBinding });
+}
+
+async function readTemporaryTextPacketBindingFromTransaction(tx, address) {
+  const target = copyDMAddress(address);
+  return readTemporaryBinding(target, await tx.getState(bindingNamespace, bindingKey(target)));
+}
+
+function sameTemporaryScope(left, right) {
+  return JSON.stringify(left) === JSON.stringify(right);
+}
+
+async function stageBoundPacket(tx, { address, routeBinding, temporaryRoom, recovery, mutation, sharedPin, binding, ...input }) {
   const key = bindingKey(address);
-  const expected = encodeRouteBinding(address, routeBinding, sharedPin ? 4 : mutation ? 3 : recovery ? 2 : 1);
+  const expected = temporaryRoom ? encodeTemporaryBinding(address, temporaryRoom, routeBinding)
+    : encodeRouteBinding(address, routeBinding, sharedPin ? 4 : mutation ? 3 : recovery ? 2 : 1);
   const previous = await tx.getState(bindingNamespace, key);
   const packet = await tx.getOutgoing(address);
   if ((previous !== null || packet) && (!Buffer.isBuffer(previous) || !previous.equals(expected) || !packet)) {
@@ -80,7 +114,8 @@ async function stageBoundPacket(tx, { address, routeBinding, recovery, mutation,
   const result = sharedPin ? await stageOutgoingDMSharedPin({ ...input, address, storage, sharedPin, binding })
     : mutation ? await stageOutgoingDMTextMutation({ ...input, address, storage, mutation, binding })
     : recovery ? await stageOutgoingDMFileRecovery({ ...input, address, storage, recovery })
-      : await stageOutgoingDMText({ ...input, address, storage });
+      : await stageOutgoingDMText({ ...input, address, storage,
+        ...(temporaryRoom && { temporaryWireDigest: temporaryTextWireDigest({ temporaryRoom, routeBinding }) }) });
   if (result.status === 'unavailable') throw new DirectOutboxAuthorityLost();
   if (result.status === 'staged' && previous === null) await tx.insertState(bindingNamespace, key, expected);
   if (result.status === 'staged' && input.standbyDigest !== undefined) await bindStandbyPacket(tx, address, input.standbyDigest);
@@ -89,7 +124,8 @@ async function stageBoundPacket(tx, { address, routeBinding, recovery, mutation,
 
 function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTextRecipients, withTextRecipients, textTTL, supportsFileRecovery,
   textMutations, sharedPins,
-  requireCompleteTextRoster = false, withPendingTextRoster, withAlternateSendTarget, enableStandbyText = false, clock = Date.now }) {
+  requireCompleteTextRoster = false, withPendingTextRoster, withAlternateSendTarget, enableStandbyText = false, temporaryRoute = false,
+  clock = Date.now }) {
   if (typeof api?.PublicKey?.deserialize !== 'function' || typeof devices?.get !== 'function' ||
       typeof acquireRoute !== 'function' || !isTime(textTTL) || typeof clock !== 'function' ||
       typeof requireCompleteTextRoster !== 'boolean' || (supportsFileRecovery !== undefined && typeof supportsFileRecovery !== 'function') ||
@@ -99,6 +135,8 @@ function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTe
       (sharedPins !== undefined && (typeof sharedPins?.supportsPeer !== 'function' || !requireCompleteTextRoster || !withTextRecipients)) ||
       (withPendingTextRoster !== undefined && (!requireCompleteTextRoster ||
         typeof withPendingTextRoster !== 'function' || typeof withTextRecipients !== 'function')) ||
+      typeof temporaryRoute !== 'boolean' || (temporaryRoute && (requireCompleteTextRoster || withTextRecipients || resolveTextRecipients ||
+        enableStandbyText || withAlternateSendTarget || supportsFileRecovery)) ||
       ((requireCompleteTextRoster || resolveTextRecipients !== undefined) && typeof resolveTextRecipients !== 'function')) {
     throw new TypeError('Invalid native Friends direct outbox provider');
   }
@@ -111,18 +149,20 @@ function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTe
   }
 
   async function acquire({ storage, profileId, peerId, localDeviceId, peerDeviceId, expectedPairRevision, friendSinceMs, signal,
-    requireCurrent, localOnly = false }) {
+    requireCurrent, localOnly = false, expected }) {
     const live = () => !signal?.aborted && requireCurrent() === true;
     if (!live()) return null;
     const lease = await acquireRoute({ storage, profileId, peerId, ...(peerDeviceId !== undefined && { peerDeviceId }), signal,
-      requireCurrent: live, localOnly });
+      ...(expected && { temporaryRoom: expected.temporaryRoom, expectedRouteBinding: expected.routeBinding }), requireCurrent: live, localOnly });
     if (!lease) return null;
     let transferred = false;
     try {
       const { context, expiresAtMs, mailbox, pin } = lease;
       const routeBinding = readRouteBinding(lease.routeBinding);
+      const temporaryRoom = temporaryRoute ? readTemporaryIncomingRoom(lease.temporaryRoom) : undefined;
       const nowMs = clock();
       if (!live() || (!localOnly && !mailbox) || !routeBinding || !context ||
+          (temporaryRoute ? !temporaryRoom || (expected && !sameTemporaryScope(expected, { temporaryRoom, routeBinding })) : lease.temporaryRoom !== undefined) ||
           context.localProfileId !== profileId || context.peerProfileId !== peerId ||
           !isId(context.localDeviceId) || !isId(context.peerDeviceId) ||
           (localDeviceId !== undefined && context.localDeviceId !== localDeviceId) ||
@@ -140,9 +180,12 @@ function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTe
         return at < expiresAtMs && live() && lease.requireCurrent() === true;
       };
       transferred = true;
-      return { context, mailbox, pin, routeBinding, expiresAtMs, requireCurrent: current,
-        continueExistingSession: lease.continueExistingSession === true && context.kind === undefined && context.direction === 'incoming',
-        withCurrent: work => lease.withCurrent(() => current() ? work() : null), release: () => lease.release?.() };
+      return { context, mailbox, pin, routeBinding, temporaryRoom, expiresAtMs, peerDeviceCount: lease.peerDeviceCount, requireCurrent: current,
+        continueExistingSession: !temporaryRoute && lease.continueExistingSession === true && context.kind === undefined && context.direction === 'incoming',
+        withCurrent: work => lease.withCurrent(guard => {
+          const held = () => current() && (!temporaryRoute || (typeof guard === 'function' && guard() === true));
+          return held() ? work(held) : null;
+        }), release: () => lease.release?.() };
     } finally {
       if (!transferred) await lease.release?.();
     }
@@ -530,7 +573,7 @@ function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTe
       if (target && route.routeBinding.digest !== target.digest) return unavailable;
       const publicKey = readPin(api, route.pin);
       if (!publicKey) return unavailable;
-      return await route.withCurrent(async () => {
+      return await route.withCurrent(async current => {
         const { localDeviceId, peerDeviceId } = route.context;
         const local = { profileId, deviceId: localDeviceId };
         const address = { senderProfileId: profileId, senderDeviceId: localDeviceId,
@@ -542,7 +585,7 @@ function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTe
           const prior = await readStagedOutgoingDMTextFromTransaction(tx, { storage: store, address, nowMs: at });
           return { registrationId: await readDMLocalSignalRegistration(tx, local), stagedExpiry: prior?.expiresAtMs };
         });
-        if (!route.requireCurrent()) return unavailable;
+        if (!current() || (temporaryRoute && stagedExpiry === undefined && route.peerDeviceCount !== 1)) return unavailable;
         const expiresAtMs = stagedExpiry ?? Math.min(route.expiresAtMs, clock() + textTTL);
         const bind = createDMSignalBinding({ api, local: { ...local, registrationId },
           peer: { profileId: peerId, deviceId: peerDeviceId, publicKey }, continueExistingSession: route.continueExistingSession });
@@ -556,9 +599,9 @@ function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTe
             throw new DirectOutboxAuthorityLost();
           }
           return stageBoundPacket(tx, { address, messageId, text, expiresAtMs, routeBinding: route.routeBinding,
-            requireCurrent: route.requireCurrent, now: clock });
+            temporaryRoom: route.temporaryRoom, requireCurrent: current, now: clock });
         }, () => {
-          if (!route.requireCurrent()) throw new DirectOutboxAuthorityLost();
+          if (!current()) throw new DirectOutboxAuthorityLost();
         });
       }) ?? unavailable;
     } catch (error) {
@@ -664,7 +707,15 @@ function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTe
         recipientDeviceId: peerDeviceId, envelopeId } = address ?? {};
       if (![profileId, localDeviceId, peerId, peerDeviceId, envelopeId].every(isId) || profileId === peerId ||
           typeof storage?.transaction !== 'function' || typeof requireCurrent !== 'function') return null;
-      const route = await acquire({ storage, profileId, peerId, localDeviceId, peerDeviceId, signal, requireCurrent });
+      if (signal?.aborted || requireCurrent() !== true) return null;
+      const saved = await storage.transaction(async tx => {
+        const marker = await readTemporaryTextPacketBindingFromTransaction(tx, address);
+        if (!temporaryRoute || !marker) return marker;
+        const packet = await readStagedOutgoingDMTextFromTransaction(tx, { storage, address, nowMs: clock() });
+        return packet ? marker : null;
+      });
+      if (Boolean(saved) !== temporaryRoute) return null;
+      const route = await acquire({ storage, profileId, peerId, localDeviceId, peerDeviceId, signal, requireCurrent, expected: saved });
       if (!route) return null;
       const { mailbox, requireCurrent: current, withCurrent, release } = route;
       const expected = encodeRouteBinding(address, route.routeBinding);
@@ -676,6 +727,7 @@ function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTe
       return Object.freeze({ mailbox, requireCurrent: current, withCurrent, release, routeRevision: route.routeBinding.sendRevision,
         async checkRouteBinding(tx) {
           const marker = await tx.getState(bindingNamespace, key);
+          if (temporaryRoute) return sameTemporaryScope(saved, readTemporaryBinding(address, marker)) && current();
           return Buffer.isBuffer(marker) && current() &&
             (marker.equals(expected) || (marker.equals(expectedRecovery) && recoverySupported(route)) ||
               (Boolean(scope) && marker.equals(expectedMutation) && textMutations?.supportsPeer(scope.permission) === true) ||
@@ -692,4 +744,4 @@ function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTe
     ...(supportsFileRecovery && { stageFileRecovery }), ...(withPendingTextRoster && { processPendingText }) });
 }
 
-module.exports = { createNativeFriendsDirectOutbox };
+module.exports = { createNativeFriendsDirectOutbox, readTemporaryTextPacketBindingFromTransaction };

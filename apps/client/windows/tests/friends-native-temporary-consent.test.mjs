@@ -4,12 +4,21 @@ import { once } from 'node:events';
 import https from 'node:https';
 import test from 'node:test';
 import tls from 'node:tls';
+import { DatabaseSync } from 'node:sqlite';
+import { applyFriendshipEvent } from '../../../../shared/dm-friendship.mjs';
+import { DMTransactionalState } from '../electron/dm-transactional-state.cjs';
+import { friendsRelayCapabilityFeatures } from '../electron/friends-relay-capabilities.cjs';
+import { temporaryRelayAuthorityId } from '../electron/friends-local-relay-admissions.cjs';
 import nativeConsent from '../electron/friends-native-temporary-consent.cjs';
+import { createNativeTemporaryDirectRoute } from '../electron/friends-native-temporary-direct-route.cjs';
+import { FriendsPairStore } from '../electron/friends-pair-store.cjs';
+import { stageTemporaryAcceptedConsentFromTransaction, listTemporaryConsentsFromTransaction, saveTemporaryConsentFromTransaction }
+  from '../electron/friends-temporary-consent.cjs';
 import returnState from '../electron/friends-first-contact-return.cjs';
 import roots from '../electron/friends-root-public.cjs';
 
 const { createNativeTemporaryFriendsConsent } = nativeConsent;
-const { firstContactReturnBinding } = returnState;
+const { firstContactReturnBinding, saveFirstContactReturnFromTransaction, readFirstContactReturnFromTransaction } = returnState;
 const { friendsProfileIdForRoot } = roots;
 const id = char => char.repeat(64);
 const now = 1_800_000_000_000;
@@ -23,7 +32,7 @@ const locator = Object.freeze({ direction: 'incoming', localProfileId: local.pro
 const entry = { binding, job: { ...locator, returnBinding: firstContactReturnBinding(locator), pairRevision: 4, friendSinceMs: now - 1 },
   offer: { digest: id('9'), challengeExpiresAtMs: now + 7500, routeExpiresAtMs: now + 20_000 } };
 
-async function relayFixture(t) {
+async function relayFixture(t, { activeReply, storageClass = 'volatile' } = {}) {
   const der = (tag, ...parts) => {
     const body = Buffer.concat(parts);
     const length = body.length < 128 ? [body.length] : body.length < 256 ? [0x81, body.length] : [0x82, body.length >> 8, body.length & 255];
@@ -46,6 +55,15 @@ async function relayFixture(t) {
   const credential = 'ptrel1.' + Buffer.alloc(32, 7).toString('base64url');
   const calls = [];
   const server = https.createServer({ key: privateKey.export({ type: 'pkcs8', format: 'pem' }), cert, minVersion: 'TLSv1.3' }, async (request, response) => {
+    if (request.method === 'GET') {
+      assert.equal(request.url, '/api/dm/v1/capabilities');
+      assert.equal(request.headers.authorization, undefined);
+      calls.push('capabilities');
+      const body = JSON.stringify({ version: 1, relayId: route.relayId, generationId: route.generationId, features: friendsRelayCapabilityFeatures });
+      response.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body), 'PawTalk-Temporary-Room-Enrollment': '1' });
+      response.end(body);
+      return;
+    }
     const buffers = [];
     for await (const data of request) buffers.push(data);
     const input = JSON.parse(Buffer.concat(buffers));
@@ -61,6 +79,11 @@ async function relayFixture(t) {
       output = { credential };
       response.setHeader('PawTalk-Direct-Consent', '1');
       response.setHeader('PawTalk-Direct-Consent-Issue', '1');
+      response.setHeader('PawTalk-Relay-Storage', storageClass);
+    } else if (input.op === 'lookupDirectConsent' && activeReply) {
+      assert.equal(request.headers.authorization, 'Bearer ' + credential);
+      assert.equal(input.digest, entry.offer.digest);
+      output = activeReply();
     } else {
       assert.fail('an unguarded consent operation reached the fixture');
     }
@@ -180,4 +203,132 @@ test('revocation still uses the own room authority after the relationship and pe
   f.retireEntry();
   assert.equal(await lease.withCurrent(() => assert.fail('terminal retired entry reused for revocation')), null);
   lease.release();
+});
+
+async function directFixture(t, options) {
+  const { activeReply, storageClass, sibling = false } = options ?? {};
+  const relay = await relayFixture(t, { activeReply, storageClass });
+  const { profileId, deviceId } = local;
+  const sql = new DatabaseSync(':memory:');
+  sql.exec('CREATE TABLE state (key TEXT PRIMARY KEY, bytes BLOB NOT NULL) STRICT');
+  const read = sql.prepare('SELECT bytes FROM state WHERE key = ?');
+  const insert = sql.prepare('INSERT INTO state VALUES (?, ?)');
+  const put = sql.prepare('INSERT INTO state VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET bytes=excluded.bytes');
+  const remove = sql.prepare('DELETE FROM state WHERE key = ?');
+  const storage = new DMTransactionalState({ begin() { sql.exec('BEGIN IMMEDIATE'); }, commit() { sql.exec('COMMIT'); },
+    rollback() { sql.exec('ROLLBACK'); }, get(key) { const row = read.get(key); return row ? Buffer.from(row.bytes) : null; },
+    put(key, bytes, insertOnly) { (insertOnly ? insert : put).run(key, bytes); }, remove(key) { remove.run(key); }, close() { sql.close(); } }, profileId);
+  t.after(() => storage.close());
+
+  const { origin, tlsFingerprint, relayId, generationId } = relay.route;
+  const { serverId } = binding;
+  const community = { serverId, origin, tlsFingerprint, cutoverDigest: id('d'), anchorDigest: id('e') };
+  const grant = { origin, relayId, generationId, fingerprint: tlsFingerprint, profileId, deviceId, grantId: id('6') };
+  const { cutoverDigest, anchorDigest } = community;
+  const digest = value => createHash('sha256').update(value).digest('hex');
+  const endpointId = digest('pawtalk-private-temporary-relay-endpoint-v1\0' + JSON.stringify([serverId, origin, tlsFingerprint, cutoverDigest, anchorDigest]));
+  const authorityId = temporaryRelayAuthorityId(endpointId, grant, 1);
+  const temporaryRoom = { serverId, authorityId, relayId, generationId };
+  const currentLocator = { ...locator, temporaryRoom, peerSignalPublicKey: Buffer.concat([Buffer.of(5), Buffer.alloc(32, 24)]).toString('base64url') };
+  const admissionKey = `${profileId}.${deviceId}.${serverId}`;
+  const record = { version: 2, revision: 1, relayId, generationId, grantId: grant.grantId, expiresAtMs: now + 60_000,
+    binding: digest('pawtalk-private-temporary-relay-admission-v1\0' + JSON.stringify([serverId, origin, tlsFingerprint,
+      cutoverDigest, anchorDigest, relayId, generationId])) };
+  const request = { requestId: locator.requestId, requestDigest: locator.requestDigest, senderProfileId: peerProfileId,
+    recipientProfileId: profileId, issuedAtMs: now - 20, expiresAtMs: locator.expiresAtMs };
+  const policy = { localProfileId: profileId, peerProfileId, policy: 'community-members', maximumRequests: 8 };
+  const pending = applyFriendshipEvent({ ...policy, previous: null, nowMs: now - 10,
+    event: { kind: 'request', actorProfileId: peerProfileId, proofKind: 'targeted-friend-code', request } });
+  const proof = { kind: 'accept', actorProfileId: profileId, requestId: request.requestId, requestDigest: request.requestDigest };
+  const accepted = applyFriendshipEvent({ ...policy, previous: pending.nextState, nowMs: now, event: proof });
+  assert.equal(accepted.decision, 'friends');
+  const pairs = new FriendsPairStore({ storage, localProfileId: profileId });
+  const prior = { peerRoot, peerTrust: 'tofu', pair: pending.nextState };
+  const snapshot = { peerRoot, peerTrust: 'tofu', pair: accepted.nextState };
+  const active = { sendRevision: 7, receiveRevision: 8, expiresAtMs: entry.offer.routeExpiresAtMs };
+  await storage.transaction(async tx => {
+    await tx.putState('friends-temp-relay-admission', admissionKey, Buffer.from(JSON.stringify(record)));
+    assert.equal(await saveFirstContactReturnFromTransaction(tx, currentLocator), true);
+    assert.equal(await pairs.compareAndSetPairFromTransaction(tx, profileId, peerProfileId, null, prior), true);
+    assert.equal(await pairs.compareAndSetPairFromTransaction(tx, profileId, peerProfileId, prior, snapshot), true);
+    const storedLocator = await readFirstContactReturnFromTransaction(tx, currentLocator, now);
+    assert.equal(await stageTemporaryAcceptedConsentFromTransaction(tx, { locator: storedLocator, proof,
+      pair: accepted.nextState, nowMs: now, expiresAtMs: locator.expiresAtMs }), true);
+    const [staged] = await listTemporaryConsentsFromTransaction(tx, { localProfileId: profileId, nowMs: now });
+    const offered = await saveTemporaryConsentFromTransaction(tx, { localProfileId: profileId, entry: staged, offer: entry.offer, nowMs: now });
+    assert.ok(await saveTemporaryConsentFromTransaction(tx, { localProfileId: profileId, entry: offered, active, nowMs: now }));
+  });
+  const localRoster = { rosterHead: relay.rosterHead, deviceKey: 'fixture-local', expiresAtMs: now + 50_000 };
+  const peerRoster = { rosterHead: id('a'), deviceKey: 'fixture-peer', expiresAtMs: now + 50_000 };
+  let joined = community;
+  let at = now;
+  const clock = () => at;
+  const membership = { findJoinedFriendsLocalRelayCommunity: async selected => selected === serverId ? joined : null,
+    withCurrentFriendsLocalRelayCommunity: (approved, work) => approved === joined ? work() : null };
+  const rosters = { readStoredProof: async ({ deviceId }) => ({ record: { devices: [{ deviceId },
+    ...(sibling && deviceId === peerDeviceId ? [{ deviceId: id('e') }] : [])] } }),
+    async readCurrentDevice({ deviceId }) { return deviceId === local.deviceId ? localRoster : deviceId === peerDeviceId ? peerRoster : null; },
+    async useCurrentDevice(input, work) { const current = await this.readCurrentDevice(input); return current && work(current); } };
+  const service = createNativeTemporaryDirectRoute({ identity: { get: async () => ({ profileId, profileKey: 'fixture-root' }) },
+    devices: { get: async () => ({ profileId, deviceId, deviceKey: localRoster.deviceKey }), signRelayChallenge: relay.signChallenge },
+    rosters, membership, clock, openTLS: relay.openTLS });
+  const expectedRouteBinding = { digest: entry.offer.digest, sendRevision: active.sendRevision, receiveRevision: active.receiveRevision };
+  const signal = AbortSignal.timeout(6000);
+  return { service, relay, active, storage, input: { profileId, peerId: peerProfileId, peerDeviceId, temporaryRoom,
+    expectedRouteBinding, storage, signal, requireCurrent: () => true }, afterOriginalRequest() { at = locator.expiresAtMs + 1; },
+  async replaceGrant() {
+    await storage.transaction(tx => tx.putState('friends-temp-relay-admission', admissionKey,
+      Buffer.from(JSON.stringify({ ...record, revision: 2 }))));
+  }, changeEndpoint() { joined = { ...community, origin: 'https://10.12.13.15:7443' }; } };
+}
+
+test('active temporary direct authority stages offline after the original request expires and stops at grant replacement', async t => {
+  const f = await directFixture(t);
+  f.afterOriginalRequest();
+  const result = await f.service.acquireRoute({ ...f.input, localOnly: true });
+  assert.ok(result);
+  assert.equal(result.mailbox, undefined);
+  assert.deepEqual(result.temporaryRoom, f.input.temporaryRoom);
+  assert.deepEqual(result.context.temporaryRoom, f.input.temporaryRoom);
+  assert.deepEqual(result.routeBinding, f.input.expectedRouteBinding);
+  assert.equal(result.peerDeviceCount, 1);
+  assert.equal(result.expiresAtMs, f.active.expiresAtMs);
+  assert.equal(await result.withCurrent(current => f.storage.transaction(async () => current())), true);
+  assert.deepEqual(f.relay.calls, []);
+  await f.replaceGrant();
+  assert.equal(await result.withCurrent(() => assert.fail('superseded grant authorized a new packet')), null);
+  assert.equal(await f.service.acquireRoute({ ...f.input, localOnly: true }), null);
+  assert.equal(await f.service.acquireRoute(f.input), null);
+  assert.deepEqual(f.relay.calls, []);
+  result.release();
+});
+
+test('online temporary direct authority verifies the exact live Relay decision and never changes lanes', async t => {
+  let wrongRevision = false;
+  const f = await directFixture(t, { activeReply: () => ({ active: true, ...f.active, ...(wrongRevision && { sendRevision: 9 }) }) });
+  f.afterOriginalRequest();
+  assert.equal(await f.service.acquireRoute({ ...f.input, expectedRouteBinding: { ...f.input.expectedRouteBinding, receiveRevision: 9 } }), null);
+  assert.deepEqual(f.relay.calls, []);
+  const result = await f.service.acquireRoute(f.input);
+  assert.ok(result?.mailbox);
+  assert.deepEqual(f.relay.calls, ['capabilities', 'begin', 'finish', 'lookupDirectConsent']);
+  result.release();
+  wrongRevision = true;
+  assert.equal(await f.service.acquireRoute(f.input), null);
+  assert.equal(f.relay.calls.at(-1), 'lookupDirectConsent');
+  const attempts = f.relay.calls.length;
+  f.changeEndpoint();
+  assert.equal(await f.service.acquireRoute(f.input), null);
+  assert.equal(f.relay.calls.length, attempts, 'do not probe a replacement endpoint for the old packet');
+});
+
+test('a consented device does not hide signed siblings or accept persistent Relay classification', async t => {
+  const f = await directFixture(t, { storageClass: 'persistent', sibling: true });
+  const offline = await f.service.acquireRoute({ ...f.input, localOnly: true });
+  assert.equal(offline.peerDeviceCount, 2);
+  assert.equal(offline.context.peerDeviceId, f.input.peerDeviceId);
+  assert.deepEqual(f.relay.calls, []);
+  offline.release();
+  assert.equal(await f.service.acquireRoute(f.input), null);
+  assert.deepEqual(f.relay.calls, ['capabilities', 'begin', 'finish']);
 });

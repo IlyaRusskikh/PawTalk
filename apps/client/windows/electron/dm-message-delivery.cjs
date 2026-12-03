@@ -3,6 +3,7 @@
 const { createHash } = require('node:crypto');
 const { readDMReplyReference } = require('./dm-reply-reference.cjs');
 const { readStandbyPacketDigest, bindStandbyPacket, validStandbyDigest } = require('./dm-standby-packet.cjs');
+const { temporaryTextScopeDigest, temporaryTextWireDigest, readIncomingTemporaryTextScope, bindIncomingTemporaryText } = require('./dm-temporary-text-packet.cjs');
 
 const maxPlaintextBytes = 64 * 1024;
 const maxCiphertextBytes = 256 * 1024;
@@ -28,7 +29,7 @@ function checkBytes(value, max = maxCiphertextBytes) {
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
 const encode = payload => checkBytes(Buffer.from(JSON.stringify(payload)), maxPlaintextBytes);
 
-function encodeDMText(address, messageId, text, replyTo, standbyDigest) {
+function encodeDMText(address, messageId, text, replyTo, standbyDigest, temporaryWireDigest) {
   if (typeof text !== 'string' || text.length === 0 || Buffer.byteLength(text) > maxPlaintextBytes) {
     throw new Error('Invalid DM text');
   }
@@ -36,7 +37,12 @@ function encodeDMText(address, messageId, text, replyTo, standbyDigest) {
   if (standbyDigest !== undefined && (!validStandbyDigest(standbyDigest) || reply !== undefined)) {
     throw new Error('Invalid standby text consent');
   }
-  const content = { version: standbyDigest ? 3 : reply ? 2 : 1, kind: 'text', ...copyAddress(address), messageId: requireId(messageId), text };
+  if (temporaryWireDigest !== undefined && (!validStandbyDigest(temporaryWireDigest) || standbyDigest !== undefined || reply !== undefined)) {
+    throw new Error('Invalid temporary text consent');
+  }
+  const content = { version: temporaryWireDigest ? 4 : standbyDigest ? 3 : reply ? 2 : 1, kind: 'text',
+    ...copyAddress(address), messageId: requireId(messageId), text };
+  if (temporaryWireDigest !== undefined) return encode({ ...content, temporaryWireDigest });
   if (standbyDigest !== undefined) return encode({ ...content, standbyDigest });
   return encode(reply ? { ...content, replyTo: reply } : content);
 }
@@ -45,16 +51,18 @@ function encodeDMReceipt(address, digestOfMessage) {
   return encode({ version: 1, kind: 'saved', ...copyAddress(address), digest: requireId(digestOfMessage) });
 }
 
-function decodeDMText(address, plaintext, standbyDigest) {
+function decodeDMText(address, plaintext, standbyDigest, temporaryWireDigest) {
   const bytes = checkBytes(plaintext, maxPlaintextBytes);
   const { version, messageId, text, replyTo } = JSON.parse(bytes.toString('utf8'));
   const reply = version === 2 ? readDMReplyReference(replyTo, messageId) : undefined;
-  if (!bytes.equals(encodeDMText(address, messageId, text, reply, standbyDigest))) throw new Error('DM text address or format mismatch');
+  if (!bytes.equals(encodeDMText(address, messageId, text, reply, standbyDigest, temporaryWireDigest))) {
+    throw new Error('DM text address or format mismatch');
+  }
   return reply ? { messageId, text, replyTo: reply } : { messageId, text };
 }
 
-async function saveDMText(tx, target, plaintext, digestOfMessage, readReceiptContext, standbyDigest) {
-  const message = decodeDMText(target, plaintext, standbyDigest);
+async function saveDMText(tx, target, plaintext, digestOfMessage, readReceiptContext, standbyDigest, temporaryWireDigest) {
+  const message = decodeDMText(target, plaintext, standbyDigest, temporaryWireDigest);
   const receipt = Buffer.from(checkBytes(await tx.encryptReceipt(target, encodeDMReceipt(target, digestOfMessage))));
   const firstIndexedText = await tx.saveIncoming(target, { ...message, digest: digestOfMessage, receipt: Buffer.from(receipt),
     ...(readReceiptContext && { readReceiptContext }) });
@@ -152,7 +160,9 @@ async function receiveDMText({ address, ciphertext, storage, relay }) {
     await rejectInteractiveReservation(tx, target);
     const previous = await tx.getIncoming(target);
     if (previous !== null) {
-      if (await readStandbyPacketDigest(tx, target) !== null) throw new Error('DM envelope is bound to another Relay');
+      if (await readStandbyPacketDigest(tx, target) !== null || await readIncomingTemporaryTextScope(tx, target) !== null) {
+        throw new Error('DM envelope is bound to another Relay');
+      }
       if (previous.digest !== digestOfMessage) throw new Error('DM envelope ciphertext conflict');
       return { duplicate: true, receipt: Buffer.from(checkBytes(previous.receipt)) };
     }
@@ -181,10 +191,18 @@ async function retryDMReceipt({ address, storage, relay }) {
     await rejectInteractiveReservation(tx, target);
     const saved = await tx.getIncoming(target);
     if (saved === null) throw new Error('DM receipt has no matching inbox envelope');
-    if (await readStandbyPacketDigest(tx, target) !== null) throw new Error('DM envelope is bound to another Relay');
+    if (await readStandbyPacketDigest(tx, target) !== null || await readIncomingTemporaryTextScope(tx, target) !== null) {
+      throw new Error('DM envelope is bound to another Relay');
+    }
     return Buffer.from(checkBytes(saved.receipt));
   });
   await relay.publishReceipt(target, receipt);
+}
+
+async function readOutgoingTemporaryTextBinding(tx, address) {
+  if (typeof tx.getState !== 'function') return null;
+  const { readTemporaryTextPacketBindingFromTransaction } = require('./friends-native-direct-outbox.cjs');
+  return readTemporaryTextPacketBindingFromTransaction(tx, address);
 }
 
 // address is the original message direction. decryptReceipt must authenticate
@@ -197,7 +215,9 @@ async function acceptDMReceipt({ address, ciphertext, storage }) {
     await rejectInteractiveReservation(tx, reverseAddress(target));
     const pending = await tx.getOutgoing(target);
     if (pending === null) throw new Error('DM receipt has no matching outbox envelope');
-    if (await readStandbyPacketDigest(tx, target) !== null) throw new Error('DM envelope is bound to another Relay');
+    if (await readStandbyPacketDigest(tx, target) !== null || await readOutgoingTemporaryTextBinding(tx, target)) {
+      throw new Error('DM envelope is bound to another Relay');
+    }
     if (pending.receiptDigest !== null) {
       if (pending.receiptDigest !== receiptDigest) throw new Error('DM receipt ciphertext conflict');
       return { duplicate: true };
@@ -217,7 +237,7 @@ async function acceptDMReceipt({ address, ciphertext, storage }) {
 // pair-bound decrypt authenticates that direction once, in the same transaction
 // that records the text or the receipt for the reverse outgoing address.
 async function acceptDiscoveredDMEnvelope({ address, ciphertext, storage, attachment, interactive, recovery, readReceipt, readReceiptContext, profile,
-  textMutation, sharedPin, routeProposal, standby,
+  textMutation, sharedPin, routeProposal, standby, temporary,
   reportNewText = false,
   signal, requireExistingAttachment = false,
   requireCurrent = () => signal?.throwIfAborted() }) {
@@ -225,6 +245,8 @@ async function acceptDiscoveredDMEnvelope({ address, ciphertext, storage, attach
   const original = reverseAddress(target);
   const packet = Buffer.from(checkBytes(ciphertext));
   const packetDigest = digest(packet);
+  const temporaryDigest = temporary === undefined ? null : temporaryTextScopeDigest(temporary);
+  if (temporaryDigest !== null && standby) throw new Error('Conflicting DM transport scopes');
   const interactiveReceipts = interactive?.receipts === true;
   return storage.transaction(async tx => {
     requireCurrent();
@@ -236,6 +258,13 @@ async function acceptDiscoveredDMEnvelope({ address, ciphertext, storage, attach
         (pending && await readStandbyPacketDigest(tx, original) !== (standbyDigest ?? null))) {
       throw new Error('DM envelope is bound to another Relay');
     }
+    if (previous && await readIncomingTemporaryTextScope(tx, target) !== temporaryDigest) {
+      throw new Error('DM text is bound to another Relay');
+    }
+    if (pending && typeof tx.getState === 'function') {
+      const binding = await readOutgoingTemporaryTextBinding(tx, original);
+      if ((binding ? temporaryTextScopeDigest(binding) : null) !== temporaryDigest) throw new Error('DM receipt is bound to another Relay');
+    } else if (pending && temporaryDigest !== null) throw new Error('Protected temporary receipt scope unavailable');
     let file;
     let interactiveRecord;
     let recoveryRecord;
@@ -254,6 +283,8 @@ async function acceptDiscoveredDMEnvelope({ address, ciphertext, storage, attach
       textMutationRecord = await require('./dm-text-mutation-receive.cjs').readDMTextMutationReceipt(tx, target);
       sharedPinRecord = await require('./dm-shared-pin-receive.cjs').readDMSharedPinReceipt(tx, target);
       const proposalReceipt = await require('./friends-relay-route-proposals.cjs').readRelayRouteProposalReceipt(tx, target);
+      if (temporaryDigest !== null && (file || interactiveRecord || recoveryRecord || readReceiptRecord || profileRecord ||
+          textMutationRecord || sharedPinRecord || proposalReceipt)) throw new Error('Temporary text conflicts with another DM envelope');
       if (proposalReceipt !== null) {
         if (previous || pending || file || interactiveRecord || recoveryRecord || readReceiptRecord || profileRecord || textMutationRecord ||
             sharedPinRecord || requireExistingAttachment || !routeProposal?.isEstablishedPacket(packet)) {
@@ -341,8 +372,13 @@ async function acceptDiscoveredDMEnvelope({ address, ciphertext, storage, attach
       checkBytes(plaintext, maxPlaintextBytes);
       const kind = JSON.parse(plaintext.toString('utf8'))?.kind;
       if (standby && kind !== 'text' && kind !== 'saved') throw new Error('Standby Relay supports only text and device receipts');
+      if (temporaryDigest !== null && kind !== 'text' && kind !== 'saved') {
+        throw new Error('Temporary Relay delivery supports only text and device receipts');
+      }
       if (kind === 'text' && pending === null) {
-        const { receipt, messageId, newTextMessageId } = await saveDMText(tx, target, plaintext, packetDigest, readReceiptContext, standbyDigest);
+        const { receipt, messageId, newTextMessageId } = await saveDMText(tx, target, plaintext, packetDigest, readReceiptContext,
+          standbyDigest, temporary && temporaryTextWireDigest(temporary));
+        if (temporaryDigest !== null) await bindIncomingTemporaryText(tx, target, temporaryDigest);
         const applied = textMutation ? await textMutation.receiver.applyAfterOriginal(tx, target, messageId, packetDigest) : {};
         if (sharedPin && newTextMessageId && !applied.suppressNotification) await sharedPin.receiver.observeText(tx, target, messageId);
         requireCurrent();

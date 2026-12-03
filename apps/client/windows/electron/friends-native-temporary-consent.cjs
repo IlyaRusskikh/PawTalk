@@ -24,10 +24,10 @@ function exactLocator(locator, job, binding) {
 // owns the current admission, both roster fences and TLS handoff.
 function createNativeTemporaryFriendsConsent({ identity, devices, rosters, membership, clock = Date.now, openTLS,
   acquireRoom = acquireTemporaryRoomRoute, openMailbox = openRelayMailbox }) {
-  async function acquire({ storage, entry, locator, signal, requireCurrent, operation, verifyEntry } = {}) {
+  async function acquire({ storage, entry, locator, signal, requireCurrent, operation, verifyEntry, localOnly = false } = {}) {
     if (!membership || typeof storage?.transaction !== 'function' || !(signal instanceof AbortSignal) ||
         typeof requireCurrent !== 'function' || typeof verifyEntry !== 'function' ||
-        !['issue', 'confirm', 'lookup', 'revoke'].includes(operation)) return null;
+        !['issue', 'confirm', 'lookup', 'revoke'].includes(operation) || typeof localOnly !== 'boolean') return null;
     const binding = readTemporaryIncomingRoom(entry?.binding);
     const job = entry?.job;
     if (!binding || entry.revoked === true || !job ||
@@ -36,6 +36,7 @@ function createNativeTemporaryFriendsConsent({ identity, devices, rosters, membe
     const revoke = operation === 'revoke';
     if ((!revoke || locator != null) && !exactLocator(locator, job, binding)) return null;
     const { offer, active } = entry;
+    if (localOnly && (operation !== 'lookup' || !active)) return null;
     if (operation !== 'issue' && (!isId(offer?.digest) || !isTime(offer.routeExpiresAtMs))) return null;
     let expiresAtMs = revoke ? offer.routeExpiresAtMs : operation === 'lookup' && active ? active.expiresAtMs : job.expiresAtMs;
     if (!isTime(expiresAtMs)) return null;
@@ -64,6 +65,7 @@ function createNativeTemporaryFriendsConsent({ identity, devices, rosters, membe
       const { localProfileId: profileId, localDeviceId: deviceId, peerDeviceId } = job;
       let peer;
       let peerScope;
+      let peerDeviceCount;
       if (!revoke) {
         const scope = { localProfileId: profileId, pinnedRoot: locator.peerRoot, deviceId: peerDeviceId };
         const proof = await rosters.readStoredProof({ ...scope, nowMs: at });
@@ -71,11 +73,12 @@ function createNativeTemporaryFriendsConsent({ identity, devices, rosters, membe
         peerScope = { ...scope, proof };
         peer = await rosters.readCurrentDevice({ ...peerScope, nowMs: at });
         if (!peer || !isId(peer.rosterHead) || !isTime(peer.expiresAtMs)) return null;
+        peerDeviceCount = proof.record?.devices?.length;
         expiresAtMs = Math.min(expiresAtMs, peer.expiresAtMs);
       }
       const { serverId, authorityId, relayId, generationId } = binding;
       lease = await acquireRoom({ serverId, expected: { authorityId, relayId, generationId }, profileId, deviceId,
-        identity, devices, rosters, membership, storage, clock, openTLS, signal, requireCurrent: () => readTime() !== null });
+        identity, devices, rosters, membership, storage, clock, openTLS, signal, localOnly, requireCurrent: () => readTime() !== null });
       if (!lease) return null;
       const { route } = lease;
       if (lease.authorityId !== authorityId || route?.relayId !== relayId || route.generationId !== generationId ||
@@ -104,6 +107,14 @@ function createNativeTemporaryFriendsConsent({ identity, devices, rosters, membe
         });
       }
 
+      const verified = { route, signal: lease.signal, expiresAtMs, requireCurrent: live, withCurrent, release,
+        ...(!revoke && { peerDeviceCount }) };
+      if (localOnly) {
+        if (await withCurrent(() => true) !== true) return null;
+        handedOff = true;
+        return Object.freeze(verified);
+      }
+
       mailbox = await openMailbox({ origin: route.origin, signal: lease.signal, openTLS: lease.openTLS,
         expected: { profileId, deviceId, relayId, generationId, fingerprint: route.tlsFingerprint, rosterHead: lease.rosterHead, scopes: directScopes },
         signChallenge: lease.signChallenge, withHandshakeSend: start => withCurrent(current => { if (current()) start(); }),
@@ -114,7 +125,7 @@ function createNativeTemporaryFriendsConsent({ identity, devices, rosters, membe
             return routeFields.every(field => authenticated[field] === route[field]);
           })) return null;
       handedOff = true;
-      return Object.freeze({ mailbox, route, signal: lease.signal, expiresAtMs, requireCurrent: live, withCurrent, release });
+      return Object.freeze({ ...verified, mailbox });
     } finally {
       if (!handedOff) release();
     }

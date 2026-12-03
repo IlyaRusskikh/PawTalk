@@ -4,6 +4,7 @@ import test from 'node:test';
 import delivery from '../electron/dm-message-delivery.cjs';
 import transactional from '../electron/dm-transactional-state.cjs';
 import { bindStandbyPacket } from '../electron/dm-standby-packet.cjs';
+import { temporaryTextWireDigest } from '../electron/dm-temporary-text-packet.cjs';
 
 const { encodeDMText, encodeDMReceipt, receiveDMText, acceptDMReceipt, retryDMReceipt, acceptDiscoveredDMEnvelope } = delivery;
 const { DMTransactionalState } = transactional;
@@ -29,6 +30,51 @@ const receiptCiphertext = Buffer.from('synthetic encrypted recipient receipt');
 const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 const messageDigest = sha256(messageCiphertext);
 const receiptDigest = sha256(receiptCiphertext);
+
+const temporaryScope = { temporaryRoom: { serverId: '4'.repeat(32), authorityId: '5'.repeat(64),
+  relayId: '6'.repeat(64), generationId: '7'.repeat(64) }, routeBinding: { digest: '8'.repeat(64), sendRevision: 17, receiveRevision: 18 } };
+
+test('temporary text authenticates room generation before first delivery and confines receipt replay', async () => {
+  const receiver = createFixture({ discovered: true, hasOutgoing: false });
+  const rebound = { ...temporaryScope, temporaryRoom: { ...temporaryScope.temporaryRoom, generationId: '9'.repeat(64) } };
+  const receive = temporary => {
+    receiver.options.discoveredPlaintext = encodeDMText(address, messageId, messageText, undefined, undefined,
+      temporaryTextWireDigest(temporaryScope));
+    return acceptDiscoveredDMEnvelope({ address, ciphertext: messageCiphertext, storage: receiver.storage, temporary });
+  };
+  await assert.rejects(receive(rebound), /text address or format mismatch/);
+  await assert.rejects(receive(undefined), /text address or format mismatch/);
+  assert.equal((await receive(temporaryScope)).duplicate, false);
+  assert.equal((await receive(temporaryScope)).duplicate, true);
+  await assert.rejects(receive(rebound), /bound to another Relay/);
+  await assert.rejects(receive(undefined), /bound to another Relay/);
+  const steps = receiver.durable().messageRatchetSteps;
+  await assert.rejects(receiver.receive(), /bound to another Relay/);
+  await assert.rejects(receiver.retryReceipt(), /bound to another Relay/);
+  assert.equal(receiver.durable().messageRatchetSteps, steps);
+  assert.deepEqual(receiver.attemptedReceipts, []);
+
+  const sender = createFixture({ discovered: true, hasOutgoing: true });
+  sender.options.discoveredPlaintext = encodeDMReceipt(reverseAddress, messageDigest);
+  await assert.rejects(acceptDiscoveredDMEnvelope({ address, ciphertext: messageCiphertext, storage: sender.storage,
+    temporary: temporaryScope }), /receipt is bound to another Relay/);
+});
+
+test('unscoped receipt acceptance cannot settle a temporary text packet', async () => {
+  const sender = createFixture();
+  const { temporaryRoom, routeBinding } = temporaryScope;
+  const marker = Buffer.alloc(225);
+  marker[0] = 5;
+  marker.write(address.senderDeviceId + address.recipientDeviceId + routeBinding.digest, 1, 'hex');
+  marker.writeBigUInt64BE(BigInt(routeBinding.sendRevision), 97);
+  marker.writeBigUInt64BE(BigInt(routeBinding.receiveRevision), 105);
+  marker.write(temporaryRoom.serverId + temporaryRoom.authorityId + temporaryRoom.relayId + temporaryRoom.generationId, 113, 'hex');
+  await sender.storage.transaction(tx => tx.insertState('dm-native-text-consent',
+    [address.senderProfileId, address.recipientProfileId, address.envelopeId].join('.'), marker));
+  await assert.rejects(sender.accept(), /bound to another Relay/);
+  assert.equal(sender.durable().receiptRatchetSteps, 0);
+  assert.equal(sender.durable().outgoing.receiptDigest, null);
+});
 
 function createFixture({ discovered = false, hasOutgoing = true, incoming = null, outgoingReceiptDigest = null } = {}) {
   const events = [];

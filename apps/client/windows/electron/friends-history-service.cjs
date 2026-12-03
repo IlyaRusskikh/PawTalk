@@ -1054,6 +1054,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
             },
           } : undefined;
           return { storage: peer.storage, receiptRoute: peer.receiptRoute, receiptRouteRevision: peer.receiptRouteRevision,
+            ...(peer.temporary && { temporary: peer.temporary, requireCurrent: () => requireCurrent() && peer.requireCurrent() === true }),
             ...(peer.tracksIncomingTextRead === true && { readReceiptFriendSinceMs: pair.friendSinceMs }),
             ...(onNotificationCandidate && { notificationPair: { friendSinceMs: pair.friendSinceMs, pairRevision: pair.revision } }),
             ...(typeof peer.isEstablishedPacket === 'function' && { isEstablishedPacket: peer.isEstablishedPacket.bind(peer) }),

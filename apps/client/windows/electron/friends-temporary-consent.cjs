@@ -207,6 +207,6 @@ async function saveTemporaryConsentFromTransaction(tx, { localProfileId, entry, 
   return updated;
 }
 
-module.exports = { stageTemporaryAcceptedConsentFromTransaction, listTemporaryConsentsFromTransaction,
+module.exports = { maxTemporaryFriendsConsents: maximumEntries, stageTemporaryAcceptedConsentFromTransaction, listTemporaryConsentsFromTransaction,
   readCurrentTemporaryConsentFromTransaction, isTemporaryConsentPairCurrentFromTransaction,
   readTemporaryConsentLocatorFromTransaction, saveTemporaryConsentFromTransaction };

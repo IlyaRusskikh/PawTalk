@@ -8,7 +8,7 @@ const local = { profileId: 'a'.repeat(64), deviceId: 'b'.repeat(64) };
 const cursor = 'c'.repeat(64);
 const resolvePeer = async () => null;
 const finished = { nextCursor: null };
-const snapshotLimit = 128;
+const snapshotLimit = 192;
 
 function fixture(t, processPage, overrides = {}) {
   const started = performance.now();

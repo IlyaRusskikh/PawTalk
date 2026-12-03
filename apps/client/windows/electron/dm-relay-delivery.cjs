@@ -297,7 +297,7 @@ async function readRelayInboxPage(inbox, profileId, deviceId, cursor, selected, 
       if (typeof storage?.transaction !== 'function') throw new Error('Protected DM peer storage unavailable');
       function verifyPacket() {
         requireCurrent();
-        if (peer.standby && requirePeerCurrent?.() !== true) throw new Error('Standby text authority expired');
+        if ((peer.standby || peer.temporary) && requirePeerCurrent?.() !== true) throw new Error('DM transport authority expired');
         requireLiveExpiry(reference.expiresAtMs);
       }
       const guard = guardDeadline(reference.expiresAtMs, requirePeerCurrent, peer.withHandoff ?? withPeerCurrent);
@@ -342,7 +342,7 @@ async function readRelayInboxPage(inbox, profileId, deviceId, cursor, selected, 
         }),
         ...(typeof peer.isEstablishedPacket === 'function' && { isEstablishedPacket: packet => peer.isEstablishedPacket(packet) }),
       } : undefined;
-      const readReceipt = !exact && typeof peer.isEstablishedPacket === 'function' ? {
+      const readReceipt = !exact && !peer.temporary && typeof peer.isEstablishedPacket === 'function' ? {
         isEstablishedPacket: packet => peer.isEstablishedPacket(packet) === true,
         receiver: createDMReadReceiptReceiver({ requireCurrent() { verifyPacket(); return true; } }),
       } : undefined;
@@ -367,7 +367,7 @@ async function readRelayInboxPage(inbox, profileId, deviceId, cursor, selected, 
       };
       const result = await acceptDiscoveredDMEnvelope({ address: target, ciphertext, storage, attachment, requireExistingAttachment: exact,
         interactive: peer.interactive, recovery, readReceipt, profile: exact ? undefined : peer.profile,
-        textMutation, sharedPin, routeProposal, standby: peer.standby, signal, requireCurrent: verifyPacket, reportNewText: true,
+        textMutation, sharedPin, routeProposal, standby: peer.standby, temporary: peer.temporary, signal, requireCurrent: verifyPacket, reportNewText: true,
         ...(peer.readReceiptFriendSinceMs > 0 && peer.readReceiptFriendSinceMs < reference.expiresAtMs && {
           readReceiptContext: { friendSinceMs: peer.readReceiptFriendSinceMs, expiresAtMs: reference.expiresAtMs },
         }) });

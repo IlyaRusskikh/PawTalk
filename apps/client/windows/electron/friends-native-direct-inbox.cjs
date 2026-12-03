@@ -3,9 +3,10 @@
 const { createContactPresenceState } = require('./presence/dm-contact-presence-state.cjs');
 
 const { createHash } = require('node:crypto');
-const { readAuthenticatedDirectMailboxRoute } = require('./dm-relay-mailbox.cjs');
+const { readAuthenticatedDirectMailboxRoute, readAuthenticatedDirectMailboxStorage } = require('./dm-relay-mailbox.cjs');
 const { DMSignalPacketRejected, createDMSignalBinding } = require('./dm-signal-binding.cjs');
 const { readPrivateContactCardRoutes } = require('./friends-contact-card.cjs');
+const { readTemporaryIncomingRoom } = require('./friends-first-contact-inbox.cjs');
 const { readFriendsSignalIdentity } = require('./friends-signal-local-setup.cjs');
 const { createDMInteractiveReceiver } = require('./dm-interactive-receive.cjs');
 const { createDMProfileReceiver } = require('./dm-profile-receive.cjs');
@@ -19,7 +20,7 @@ const isTime = value => Number.isSafeInteger(value) && value > 0;
 const stale = () => new Error('Friends direct inbox authority is no longer current');
 const siblingIngressNamespace = 'friends-sibling-signal-ingress';
 
-function bindDirectCrypto(tx, binding, { types, bootstrap, current, continueExistingSession }) {
+function bindDirectCrypto(tx, binding, { types, bootstrap, current, continueExistingSession, temporary }) {
   if (!bootstrap) return Object.freeze({ ...binding, decryptMessage(target, packet) {
     if (Buffer.isBuffer(packet)) {
       if (packet[0] === types.Whisper) return binding.decryptMessage(target, packet);
@@ -28,7 +29,14 @@ function bindDirectCrypto(tx, binding, { types, bootstrap, current, continueExis
       }
     }
     throw new DMSignalPacketRejected('Friends direct inbox requires an established Signal session');
-  } });
+  }, ...(temporary && { async encryptReceipt(target, plaintext) {
+    const receipt = await binding.encryptReceipt(target, plaintext);
+    if (!current() || !Buffer.isBuffer(receipt) || receipt[0] !== types.Whisper) {
+      if (Buffer.isBuffer(receipt)) receipt.fill(0);
+      throw new DMSignalPacketRejected('Temporary Friends receipt requires an established Signal session');
+    }
+    return receipt;
+  } }) });
   return Object.freeze({ ...binding, async decryptMessage(target, packet) {
     if (!current() || !Buffer.isBuffer(packet) || packet[0] !== types.PreKey ||
         !Object.keys(bootstrap.address).every(field => target[field] === bootstrap.address[field])) {
@@ -72,6 +80,15 @@ function bindDirectCrypto(tx, binding, { types, bootstrap, current, continueExis
 function sameRoute(left, right) {
   return left?.origin === right.origin && left.relayId === right.relayId &&
     left.generationId === right.generationId && left.tlsFingerprint === right.tlsFingerprint;
+}
+
+function sameRoom(left, right) {
+  const room = readTemporaryIncomingRoom(left);
+  return room && Object.entries(right).every(([field, value]) => room[field] === value);
+}
+
+function sameBinding(left, right) {
+  return left?.digest === right.digest && left.sendRevision === right.sendRevision && left.receiveRevision === right.receiveRevision;
 }
 
 function readPinnedSignalKey(api, pin) {
@@ -129,13 +146,14 @@ function bindInteractive(policy, lease, address, storage, current) {
 // Main provides the previously authenticated exact peer pin and current route
 // gates. Mailbox data alone never grants a device access to protected delivery.
 function createNativeFriendsDirectInbox({ api, devices, acquireRoute, subscribeRoutes, attachments, interactive, profileExchange, textMutations, sharedPins, routeDisclosure,
-  clock = Date.now }) {
+  temporary = false, clock = Date.now }) {
   if (typeof api?.PublicKey?.deserialize !== 'function' || !Number.isSafeInteger(api.CiphertextMessageType?.Whisper) ||
       typeof devices?.get !== 'function' || typeof acquireRoute !== 'function' ||
       typeof subscribeRoutes !== 'function' || (attachments !== undefined && typeof attachments !== 'function') ||
       (profileExchange !== undefined && typeof profileExchange?.supportsPeer !== 'function') ||
       (textMutations !== undefined && typeof textMutations?.supportsPeer !== 'function') ||
-      (sharedPins !== undefined && typeof sharedPins?.supportsPeer !== 'function') || typeof clock !== 'function') {
+      (sharedPins !== undefined && typeof sharedPins?.supportsPeer !== 'function') ||
+      typeof temporary !== 'boolean' || typeof clock !== 'function') {
     throw new TypeError('Trusted Friends direct inbox configuration is required');
   }
   const interactivePolicy = readInteractivePolicy(interactive);
@@ -148,28 +166,33 @@ function createNativeFriendsDirectInbox({ api, devices, acquireRoute, subscribeR
     return local?.profileId === profileId && isId(local.deviceId) ? local.deviceId : null;
   }
 
-  async function resolvePeer({ address, envelopeId = address?.envelopeId, route: input, store, signal, requireCurrent }) {
+  async function resolvePeer({ address, envelopeId = address?.envelopeId, route: input, temporaryRoom, expectedRouteBinding, routeCarrier,
+    store, signal, requireCurrent }) {
     const { recipientProfileId: profileId, recipientDeviceId: deviceId,
       senderProfileId: peerProfileId, senderDeviceId: peerDeviceId } = address ?? {};
-    const route = readPrivateContactCardRoutes([input])?.[0];
+    const room = temporary ? readTemporaryIncomingRoom(temporaryRoom) : null;
+    const route = temporary && room && input?.relayId === room.relayId && input.generationId === room.generationId
+      ? input : !temporary && temporaryRoom === undefined ? readPrivateContactCardRoutes([input])?.[0] : null;
     if (!route || ![profileId, deviceId, peerProfileId, peerDeviceId].every(isId) || profileId === peerProfileId ||
         typeof requireCurrent !== 'function' || typeof store?.transaction !== 'function' ||
         typeof store.delivery !== 'function') return null;
 
     const mayRead = () => !signal?.aborted && requireCurrent() === true;
     if (!mayRead() || await getDeviceId({ profileId, signal }) !== deviceId || !mayRead()) return null;
-    const lease = await acquireRoute({ profileId, peerId: peerProfileId, peerDeviceId, route, storage: store, signal, requireCurrent: mayRead });
+    const lease = await acquireRoute({ profileId, peerId: peerProfileId, peerDeviceId, route, storage: store, signal, requireCurrent: mayRead,
+      ...(room && { temporaryRoom: room, expectedRouteBinding, routeCarrier }) });
     if (!lease) return null;
     let released = false;
     let transferred = false;
     let lastTime = 0;
+    let heldAuthority;
     function release() {
       if (released) return;
       released = true;
       lease.release?.();
     }
     function current() {
-      if (released || !mayRead() || lease.requireCurrent() !== true) return false;
+      if (released || !mayRead() || (heldAuthority && heldAuthority() !== true) || lease.requireCurrent() !== true) return false;
       const now = clock();
       if (!isTime(now) || now < lastTime) return false;
       lastTime = now;
@@ -178,7 +201,16 @@ function createNativeFriendsDirectInbox({ api, devices, acquireRoute, subscribeR
     async function withCurrent(work) {
       if (!current()) throw stale();
       let entered = false;
-      const result = await lease.withCurrent(() => {
+      const result = await lease.withCurrent(temporary ? async authority => {
+        if (typeof authority !== 'function' || authority() !== true || !current() || heldAuthority) throw stale();
+        heldAuthority = authority;
+        try {
+          entered = true;
+          return await work();
+        } finally {
+          heldAuthority = undefined;
+        }
+      } : () => {
         if (!current()) throw stale();
         entered = true;
         return work();
@@ -188,14 +220,19 @@ function createNativeFriendsDirectInbox({ api, devices, acquireRoute, subscribeR
     }
 
     try {
-      const { context, mailbox, pin, expiresAtMs } = lease;
+      const { context, mailbox, pin, expiresAtMs, routeBinding } = lease;
       if (context?.localProfileId !== profileId || context.localDeviceId !== deviceId ||
           context.peerProfileId !== peerProfileId || context.peerDeviceId !== peerDeviceId ||
           !sameRoute(context.route, route) || !isTime(expiresAtMs) ||
+          (temporary && (!sameRoom(context.temporaryRoom, room) || lease.standby || !isId(routeBinding?.digest) ||
+            !isTime(routeBinding.sendRevision) || !isTime(routeBinding.receiveRevision) ||
+            (expectedRouteBinding && !sameBinding(routeBinding, expectedRouteBinding)))) ||
           typeof lease.requireCurrent !== 'function' || typeof lease.withCurrent !== 'function' || !current()) return null;
       let receiptRoute;
       try {
         receiptRoute = readAuthenticatedDirectMailboxRoute(mailbox, profileId, deviceId, 'send');
+        if (temporary && (!sameRoute(readAuthenticatedDirectMailboxRoute(mailbox, profileId, deviceId, 'receive'), route) ||
+            readAuthenticatedDirectMailboxStorage(mailbox, profileId, deviceId) !== 'volatile')) return null;
       } catch {
         return null;
       }
@@ -207,7 +244,7 @@ function createNativeFriendsDirectInbox({ api, devices, acquireRoute, subscribeR
         peer: { profileId: peerProfileId, deviceId: peerDeviceId, publicKey } });
       const types = api.CiphertextMessageType;
       let bootstrap;
-      if (context.kind === 'sibling' && lease.bootstrapRole === 'receiver' && isId(route.generationId) &&
+      if (!temporary && context.kind === 'sibling' && lease.bootstrapRole === 'receiver' && isId(route.generationId) &&
           isId(lease.routeBinding?.digest)) {
         const exactAddress = { senderProfileId: peerProfileId, senderDeviceId: peerDeviceId,
           recipientProfileId: profileId, recipientDeviceId: deviceId };
@@ -218,13 +255,13 @@ function createNativeFriendsDirectInbox({ api, devices, acquireRoute, subscribeR
           bootstrap = { consentDigest, address: { ...exactAddress, envelopeId } };
         }
       }
-      const continueExistingSession = !bootstrap && !lease.standby && context.kind === undefined && context.direction === 'outgoing' &&
+      const continueExistingSession = !temporary && !bootstrap && !lease.standby && context.kind === undefined && context.direction === 'outgoing' &&
         lease.continueExistingSession === true && isId(context.episodeId) && Number.isSafeInteger(types.PreKey);
-      const storage = store.delivery(tx => bindDirectCrypto(tx, bind(tx), { types, bootstrap, current, continueExistingSession }));
-      const attachment = !bootstrap && attachments?.({ lease, profileId, peerId: peerProfileId, deviceId, peerDeviceId, signal,
+      const storage = store.delivery(tx => bindDirectCrypto(tx, bind(tx), { types, bootstrap, current, continueExistingSession, temporary }));
+      const attachment = !temporary && !bootstrap && attachments?.({ lease, profileId, peerId: peerProfileId, deviceId, peerDeviceId, signal,
         requireCurrent: current });
-      const events = bootstrap ? null : bindInteractive(interactivePolicy, lease, { ...address, envelopeId }, storage, current);
-      const metadataScope = !bootstrap && profileExchange && nativeInteractiveScope(lease, false);
+      const events = temporary || bootstrap ? null : bindInteractive(interactivePolicy, lease, { ...address, envelopeId }, storage, current);
+      const metadataScope = !temporary && !bootstrap && profileExchange && nativeInteractiveScope(lease, false);
       let usedProfile = false;
       let usedContactPresence = false;
       const profileAllowed = () => current() && profileExchange.supportsPeer(metadataScope.permission) === true;
@@ -253,7 +290,7 @@ function createNativeFriendsDirectInbox({ api, devices, acquireRoute, subscribeR
         stage(...args) { usedProfile = true; return receiver.stage(...args); },
         retry(...args) { usedProfile = true; return receiver.retry(...args); },
       });
-      const proposalScope = !bootstrap && routeDisclosure && nativeInteractiveScope(lease, false);
+      const proposalScope = !temporary && !bootstrap && routeDisclosure && nativeInteractiveScope(lease, false);
       let usedProposal = false;
       const proposalAllowed = () => current() && routeDisclosure.supportsPeer(proposalScope.permission) === true;
       const proposalReceiver = proposalScope && isId(envelopeId) && typeof lease.verifyPair === 'function' && proposalAllowed()
@@ -265,7 +302,7 @@ function createNativeFriendsDirectInbox({ api, devices, acquireRoute, subscribeR
         stage(...args) { usedProposal = true; return proposalReceiver.stage(...args); },
         retry(...args) { usedProposal = true; return proposalReceiver.retry(...args); },
       });
-      const mutationScope = textMutations && nativeInteractiveScope(lease, false);
+      const mutationScope = !temporary && textMutations && nativeInteractiveScope(lease, false);
       let usedMutation = false;
       const mutationAllowed = () => current() && textMutations.supportsPeer(mutationScope.permission) === true;
       const textMutation = mutationScope && typeof lease.verifyPair === 'function' &&
@@ -278,7 +315,7 @@ function createNativeFriendsDirectInbox({ api, devices, acquireRoute, subscribeR
             return true;
           },
         }) : null;
-      const pinScope = sharedPins && nativeInteractiveScope(lease, false);
+      const pinScope = !temporary && sharedPins && nativeInteractiveScope(lease, false);
       let usedPin = false;
       const pinAllowed = () => current() && sharedPins.supportsPeer(pinScope.permission) === true;
       const sharedPin = pinScope && isTime(context.friendSinceMs) && typeof lease.verifyPair === 'function' &&
@@ -293,10 +330,11 @@ function createNativeFriendsDirectInbox({ api, devices, acquireRoute, subscribeR
         (!usedContactPresence || contactPresenceAllowed()) &&
         (!usedMutation || mutationAllowed()) && (!usedPin || pinAllowed()) && (!usedProposal || proposalAllowed());
       transferred = true;
-      return Object.freeze({ storage, receiptRoute: mailbox, receiptRouteRevision: lease.routeBinding?.sendRevision,
+      return Object.freeze({ storage, receiptRoute: mailbox, receiptRouteRevision: routeBinding?.sendRevision,
+        ...(temporary && { temporary: Object.freeze({ temporaryRoom: room, routeBinding }) }),
         ...(lease.standby && { standby: lease.standby, withHandoff: lease.withHandoff }),
-        tracksIncomingTextRead: true,
-        ...(!bootstrap && { isEstablishedPacket: packet => Buffer.isBuffer(packet) && packet[0] === types.Whisper }),
+        tracksIncomingTextRead: !temporary,
+        ...(!temporary && !bootstrap && { isEstablishedPacket: packet => Buffer.isBuffer(packet) && packet[0] === types.Whisper }),
         ...(attachment && { attachment }),
         ...(events && { interactive: events.interactive }),
         ...(profile && { profile }),

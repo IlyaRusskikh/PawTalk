@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { temporaryTextWireDigest } from '../electron/dm-temporary-text-packet.cjs';
 import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 import fs from 'node:fs/promises';
@@ -12,7 +13,7 @@ import identity from '../electron/friends-root-public.cjs';
 import binding from '../electron/dm-signal-binding.cjs';
 import transactional from '../electron/dm-transactional-state.cjs';
 
-const { createNativeFriendsDirectOutbox } = directOutbox;
+const { createNativeFriendsDirectOutbox, readTemporaryTextPacketBindingFromTransaction } = directOutbox;
 const { listStagedOutgoingDMText, readStagedOutgoingDMTextFromTransaction, readOutgoingDMTextEvidenceFromTransaction } = outgoingText;
 const { FriendsPairStore } = pairStore;
 const { friendsProfileIdForRoot } = identity;
@@ -38,6 +39,7 @@ const original = { senderProfileId: peerId, senderDeviceId: peerDeviceId, recipi
 const recoverySource = { address: original, messageId, manifestDigest: id('a') };
 const recoveryMetadata = { name: 'fixture.bin', bytes: 4, kind: 'file', mediaType: 'application/octet-stream' };
 const relayRoute = Object.freeze({ origin: 'https://trusted.invalid', relayId: id('d'), generationId: id('e'), tlsFingerprint: id('f') });
+const temporaryRoom = Object.freeze({ serverId: 'a'.repeat(32), authorityId: id('a'), relayId: id('d'), generationId: id('e') });
 const nativePath = process.env.PAWTALK_TEST_DM_STORAGE_NATIVE;
 const pin = Buffer.concat([Buffer.of(5), Buffer.alloc(32, 3)]);
 const bindingNamespace = 'dm-native-text-consent';
@@ -51,7 +53,7 @@ class Record {
 }
 
 async function fixture(t, { withSession = true, packetType = 2, expiresAtMs = baseTime + 40_000, multi = false, missingSiblingSession = false,
-  fileRecovery = false, native } = {}) {
+  fileRecovery = false, native, temporary = false } = {}) {
   let saved = new Map();
   let pending;
   const directory = native && await fs.mkdtemp(path.join(os.tmpdir(), 'pawtalk-file-recovery-outbox-'));
@@ -97,7 +99,7 @@ async function fixture(t, { withSession = true, packetType = 2, expiresAtMs = ba
 
   const controller = new AbortController();
   const state = { revision: 1, peerDeviceId, pin: pin.toString('base64url'), time: baseTime, current: true, dropBeforeCommit: false,
-    routeBinding: { digest: id('9'), sendRevision: 17, receiveRevision: 18 } };
+    routeBinding: { digest: id('9'), sendRevision: 17, receiveRevision: 18 }, ...(temporary && { temporaryRoom }) };
   const mailbox = {};
   let held = false;
   const api = {
@@ -123,8 +125,9 @@ async function fixture(t, { withSession = true, packetType = 2, expiresAtMs = ba
           originalEnvelopeId: original.envelopeId, messageId, manifestDigest: recoverySource.manifestDigest,
           expiresAtMs: Math.min(baseTime + textTTL, expiresAtMs) });
       } else {
-        assert.deepEqual(decoded, { version: 1, kind: 'text', ...address, recipientDeviceId: target,
-          envelopeId: multi ? decoded.envelopeId : messageId, messageId, text: 'обычный текст' });
+        assert.deepEqual(decoded, { version: temporary ? 4 : 1, kind: 'text', ...address, recipientDeviceId: target,
+          envelopeId: multi ? decoded.envelopeId : messageId, messageId, text: 'обычный текст',
+          ...(temporary && { temporaryWireDigest: temporaryTextWireDigest(state) }) });
       }
       await sessions.saveSession(remote, new Record(Buffer.of(8)));
       if (state.expireDuringEncryption) state.time = baseTime + textTTL;
@@ -138,12 +141,13 @@ async function fixture(t, { withSession = true, packetType = 2, expiresAtMs = ba
     const context = { localProfileId: local, localDeviceId, peerProfileId: peer, peerDeviceId: state.peerDeviceId,
       pairRevision: state.revision, friendSinceMs, ...(fileRecovery && { route: relayRoute }) };
     return { context, ...(!localOnly && { mailbox }), expiresAtMs, pin: state.pin, routeBinding: state.routeBinding,
+      ...(temporary && { temporaryRoom: state.temporaryRoom, peerDeviceCount: state.peerDeviceCount ?? 1 }),
       requireCurrent: () => state.current && requireCurrent(), release,
       async withCurrent(work) {
         if (!state.current || !requireCurrent()) return null;
         assert.equal(held, false);
         held = true;
-        try { return await work(); } finally { held = false; }
+        try { return await work(() => held && state.current && requireCurrent()); } finally { held = false; }
       } };
   });
   const devices = { get: async () => ({ profileId, deviceId: localDeviceId }) };
@@ -158,7 +162,7 @@ async function fixture(t, { withSession = true, packetType = 2, expiresAtMs = ba
       }) };
     },
   };
-  const deps = { api, devices, acquireRoute, textTTL, clock: () => state.time };
+  const deps = { api, devices, acquireRoute, textTTL, clock: () => state.time, ...(temporary && { temporaryRoute: true }) };
   const { stage, outbox } = createNativeFriendsDirectOutbox(deps);
   const input = { store, profileId, peerId, friendSinceMs, expectedPairRevision: 1, messageId, text: 'обычный текст',
     signal: controller.signal, requireCurrent: () => true };
@@ -310,6 +314,71 @@ test('native outbox stages an existing Whisper session and retries with the orig
   assert.equal(history.deliveryStatus, 'queued');
   assert.equal(f.encryptions(), 1);
   assert.equal(f.release.mock.callCount(), 2);
+});
+
+test('temporary outbox resumes only the exact persisted room and consent without public fallback', async t => {
+  const native = nativePath && createRequire(import.meta.url)(path.resolve(nativePath));
+  const f = await fixture(t, { native, temporary: true });
+  const scope = { storage: f.store, requireCurrent: () => true };
+  assert.equal(await f.outbox.resolveRoute(address, f.controller.signal, scope), null);
+  assert.equal(f.acquireRoute.mock.callCount(), 0);
+  assert.deepEqual(await f.stage(f.input), { status: 'staged' });
+  const first = await f.read();
+  const originalBinding = f.state.routeBinding;
+  const saved = () => f.db.transaction(tx => readTemporaryTextPacketBindingFromTransaction(tx, address));
+  assert.deepEqual(await saved(), { temporaryRoom, routeBinding: originalBinding });
+  await f.reopen();
+  const publicOutbox = createNativeFriendsDirectOutbox({ ...f.deps, temporaryRoute: false }).outbox;
+  assert.equal(await publicOutbox.resolveRoute(address, f.controller.signal, scope), null);
+  assert.equal(f.acquireRoute.mock.callCount(), 1);
+  const route = await f.outbox.resolveRoute(address, f.controller.signal, scope);
+  assert.equal(route.routeRevision, originalBinding.sendRevision);
+  const acquire = f.acquireRoute.mock.calls.at(-1).arguments[0];
+  assert.deepEqual(acquire.temporaryRoom, temporaryRoom);
+  assert.deepEqual(acquire.expectedRouteBinding, originalBinding);
+  assert.equal(await route.withCurrent(() => f.db.transaction(route.checkRouteBinding)), true);
+  await route.release();
+  assert.deepEqual(await f.stage(f.input), { status: 'already-staged' });
+  f.state.temporaryRoom = { ...temporaryRoom, generationId: id('6') };
+  assert.equal(await f.outbox.resolveRoute(address, f.controller.signal, scope), null);
+  assert.deepEqual(await f.stage(f.input), { status: 'unavailable' });
+  f.state.temporaryRoom = temporaryRoom;
+  f.state.routeBinding = { ...originalBinding, receiveRevision: originalBinding.receiveRevision + 1 };
+  assert.equal(await f.outbox.resolveRoute(address, f.controller.signal, scope), null);
+  assert.deepEqual(await f.stage(f.input), { status: 'unavailable' });
+  assert.deepEqual(await f.read(), first);
+  assert.equal(f.encryptions(), 1);
+  assert.deepEqual(await saved(), { temporaryRoom, routeBinding: originalBinding });
+
+  const dials = f.acquireRoute.mock.callCount();
+  await f.db.transaction(async tx => {
+    const raw = await tx.getState(bindingNamespace, bindingKey);
+    await tx.putState(bindingNamespace, bindingKey, raw.subarray(0, -1));
+  });
+  await assert.rejects(publicOutbox.resolveRoute(address, f.controller.signal, scope));
+  await assert.rejects(f.outbox.resolveRoute(address, f.controller.signal, scope));
+  assert.equal(f.acquireRoute.mock.callCount(), dials, 'an incomplete temporary marker does not become a public route');
+});
+
+test('new temporary text waits if the signed recipient roster has more devices than the consented pair', async t => {
+  const f = await fixture(t, { temporary: true });
+  f.state.peerDeviceCount = 2;
+  assert.deepEqual(await f.stage(f.input), { status: 'unavailable' });
+  assert.equal(f.encryptions(), 0);
+  assert.equal(await f.read(), null);
+});
+
+test('a temporary outbox cannot rescope a public send or leave its marker after a failed commit', async t => {
+  const permanent = await fixture(t);
+  const temporary = await fixture(t, { temporary: true });
+  assert.deepEqual(await permanent.stage(permanent.input), { status: 'staged' });
+  assert.equal(await permanent.db.transaction(tx => readTemporaryTextPacketBindingFromTransaction(tx, address)), null);
+  assert.deepEqual(await temporary.stage({ ...temporary.input, store: permanent.store }), { status: 'unavailable' });
+  temporary.state.dropBeforeCommit = true;
+  assert.deepEqual(await temporary.stage(temporary.input), { status: 'unavailable' });
+  assert.equal(await temporary.read(), null);
+  assert.equal(await temporary.db.transaction(tx => readTemporaryTextPacketBindingFromTransaction(tx, address)), null);
+  assert.deepEqual(await temporary.readSession(), Buffer.of(7));
 });
 
 test('stage requires the exact protected pair and rejects replies and an invalid Signal pin', async t => {

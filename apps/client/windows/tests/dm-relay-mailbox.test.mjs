@@ -53,6 +53,9 @@ const { DMTransactionalState } = require('../electron/dm-transactional-state.cjs
 const { createFriendsHistoryService } = require('../electron/friends-history-service.cjs');
 const { createFriendsNativeConsentProvider } = require('../electron/friends-native-consent-provider.cjs');
 const { createNativeFriendsDirectInbox } = require('../electron/friends-native-direct-inbox.cjs');
+const { createTemporaryFriendsDirectInbox } = require('../electron/friends-temporary-direct-inbox.cjs');
+const { saveTemporaryConsentFromTransaction } = require('../electron/friends-temporary-consent.cjs');
+const { temporaryTextWireDigest } = require('../electron/dm-temporary-text-packet.cjs');
 const { nativeInteractiveScope } = require('../electron/friends-native-interactive-scope.cjs');
 const { DMSignalPacketRejected, provisionDMSignalIdentity } = require('../electron/dm-signal-binding.cjs');
 const { FriendsIdentity } = require('../electron/friends-identity.cjs');
@@ -3346,6 +3349,144 @@ test('temporary consent retains the exact offer, observes authenticated activity
   assert.equal(revocations.length, 2);
   assert.deepEqual(revocations[0], revocations[1]);
   assert.equal(released, acquired);
+});
+
+test('temporary room inbox reuses the authenticated sweep lease for Whisper, receipt and ACK', async t => {
+  const local = resolutionProfile(hexId('1'));
+  const peer = resolutionProfile(hexId('2'));
+  const requestId = hexId('b');
+  const nowMs = Date.now();
+  const expiresAtMs = nowMs + 30_000;
+  const reference = { senderId: peer.profileId, senderDeviceId: peer.deviceId, envelopeId: hexId('3') };
+  const incompatible = { ...reference, envelopeId: hexId('4') };
+  const target = { senderProfileId: peer.profileId, senderDeviceId: peer.deviceId,
+    recipientProfileId: local.profileId, recipientDeviceId: local.deviceId, envelopeId: reference.envelopeId };
+  const ciphertext = Buffer.of(2, 0x31);
+  const receipt = Buffer.of(2, 0x32);
+  const packetDigest = createHash('sha256').update(ciphertext).digest('hex');
+  let fetched = reference;
+  let decryptions = 0, acquisitions = 0, releases = 0;
+  let authorityLive = true;
+  const relay = await fixture(t, async (input, response, reply) => {
+    if (input.op === 'pending') reply(response, 200, { items: [{ ...fetched, expiresAtMs }], nextCursor: null });
+    else if (input.op === 'fetch') {
+      assert.deepEqual(input, { op: 'fetch', ...fetched });
+      reply(response, 200, { ciphertext: (fetched === reference ? ciphertext : Buffer.of(3, 0x31)).toString('base64'), expiresAtMs });
+    } else if (input.op === 'submit') {
+      assert.deepEqual(input, { op: 'submit', recipientId: peer.profileId, recipientDeviceId: peer.deviceId,
+        envelopeId: reference.envelopeId, expiresAtMs, ciphertext: receipt.toString('base64'), routeRevision: 7 });
+      const saved = await storage.transaction(tx => tx.getIncoming(target));
+      assert.equal(saved.digest, packetDigest);
+      reply(response, 200, { sequence: '1' });
+    } else {
+      assert.deepEqual(input, { op: 'acknowledge', ...reference, digest: packetDigest });
+      reply(response, 200, { ok: true });
+    }
+    return true;
+  }, undefined, { scopes: 12, profileId: local.profileId, deviceId: local.deviceId, relayStorageHeader: 'volatile' });
+  const temporaryRoom = { serverId: '4'.repeat(32), authorityId: hexId('6'),
+    relayId: relay.expected.relayId, generationId: relay.expected.generationId };
+  const { request, locator, storage } = await seedResolution(t, local, peer, undefined, 'outgoing', nowMs, requestId, true, temporaryRoom);
+  const prepared = preparePrivateFriendResolution({ request, kind: 'accept', actorProfileId: peer.profileId,
+    actorRoot: peer.root, issuedAtMs: nowMs - 1000 });
+  const proof = { ...prepared.proof, signature: sign(null, prepared.frame, peer.privateKey).toString('base64url') };
+  assert.deepEqual(await commitFirstContactResolutionPacket({ storage, localProfileId: local.profileId, localRoot: local.root,
+    localDeviceId: local.deviceId, peerProfileId: peer.profileId, peerDeviceId: peer.deviceId, requestId, envelopeId: requestId,
+    expiresAtMs, temporaryRoom, ciphertext: bytes, now: () => nowMs, requireCurrent: () => true,
+    authorizePending: () => true, policy: 'community-members', maximumRequests: 8,
+    openPacket: () => encodeFirstContactResolutionPacket(proof) }), { status: 'committed', decision: 'friends' });
+  const routeBinding = { digest: hexId('e'), sendRevision: 7, receiveRevision: 8 };
+  await storage.transaction(async tx => {
+    const [job] = await listTemporaryConsentsFromTransaction(tx, { localProfileId: local.profileId, nowMs });
+    const apply = (entry, next) => saveTemporaryConsentFromTransaction(tx, { ...next, entry, localProfileId: local.profileId, nowMs });
+    const stored = await apply(job, { offer: { digest: routeBinding.digest, challengeExpiresAtMs: nowMs + 1000, routeExpiresAtMs: expiresAtMs } });
+    assert.ok(await apply(stored, { active: { sendRevision: routeBinding.sendRevision, receiveRevision: routeBinding.receiveRevision, expiresAtMs } }));
+  });
+  class PublicKey {
+    static deserialize(value) { return new PublicKey(value); }
+    constructor(value) { this.value = Buffer.from(value); }
+    serialize() { return Buffer.from(this.value); }
+    equals(other) { return this.value.equals(other.value); }
+  }
+  class PrivateKey extends PublicKey {
+    static deserialize(value) { return new PrivateKey(value); }
+    getPublicKey() { return new PublicKey(Buffer.concat([Buffer.of(5), this.value])); }
+  }
+  class SignalStore {}
+  const api = { PublicKey, PrivateKey,
+    ProtocolAddress: { new: (name, deviceId) => ({ name: () => name, deviceId: () => deviceId }) },
+    CiphertextMessageType: { Whisper: 2, PreKey: 3 }, SignalMessage: { deserialize: packet => packet },
+    SessionStore: SignalStore, IdentityKeyStore: SignalStore,
+    PreKeyStore: SignalStore, SignedPreKeyStore: SignalStore, KyberPreKeyStore: SignalStore,
+    async signalDecrypt() {
+      decryptions++;
+      return encodeDMText(target, hexId('5'), 'Synthetic temporary room text', undefined, undefined,
+        temporaryTextWireDigest({ temporaryRoom, routeBinding }));
+    },
+    async signalDecryptPreKey() { assert.fail('Temporary room attempted a prekey session'); },
+    async signalEncrypt(plain) {
+      assert.equal(JSON.parse(plain.toString()).kind, 'saved');
+      return { type: () => 2, serialize: () => receipt.subarray(1) };
+    },
+  };
+  await storage.transaction(tx => provisionDMSignalIdentity(tx, { ...local, registrationId: 7 }, new PrivateKey(Buffer.alloc(32, 21))));
+  const controller = new AbortController();
+  const inboxProvider = createTemporaryFriendsDirectInbox({ api, devices: { get: async () => local },
+    async acquireRoute(input) {
+      acquisitions++;
+      assert.deepEqual(input.temporaryRoom, temporaryRoom);
+      assert.deepEqual(input.expectedRouteBinding, routeBinding);
+      const mailbox = await relay.open({ origin: 'https://192.168.1.1:19000' });
+      const route = readAuthenticatedDirectMailboxRoute(mailbox, local.profileId, local.deviceId, 'receive');
+      return { mailbox, pin: locator.peerSignalPublicKey, expiresAtMs, routeBinding,
+        context: { localProfileId: local.profileId, localDeviceId: local.deviceId, peerProfileId: peer.profileId, peerDeviceId: peer.deviceId,
+          temporaryRoom, route, direction: 'outgoing' }, continueExistingSession: true,
+        requireCurrent: () => authorityLive && input.requireCurrent(),
+        withCurrent: work => work(() => authorityLive && input.requireCurrent()),
+        release() { releases++; mailbox.close(); } };
+    } });
+  const snapshot = Promise.withResolvers();
+  const stop = inboxProvider.subscribeRoutes({ profileId: local.profileId, deviceId: local.deviceId, storage, signal: controller.signal,
+    requireCurrent: () => true, replaceRoutes(routes) { snapshot.resolve(routes); } });
+  t.after(() => { controller.abort(); stop(); });
+  const [route] = await snapshot.promise;
+  assert.equal(route.supportsSelection, false);
+  assert.equal(route.origin, undefined);
+  const inbox = await route.open(controller.signal);
+  let copiedMarker;
+  let peerError;
+  const page = () => route.processPage({ inbox, local, signal: controller.signal, mayProceed: () => true,
+    async resolvePeer(address, signal, _fetchIdentity, marker, envelopeId) {
+      assert.equal(inboxProvider.handlesRoute(marker), true);
+      assert.equal(marker.origin, undefined);
+      copiedMarker = marker;
+      const resolved = await inboxProvider.resolvePeer({ address, route: marker, envelopeId, signal, store: storage, requireCurrent: () => true });
+      assert.deepEqual(resolved.temporary, { temporaryRoom, routeBinding });
+      assert.equal(resolved.attachment, undefined);
+      assert.equal(resolved.isEstablishedPacket, undefined);
+      return { ...resolved, storage: { async transaction(work, beforeCommit) {
+        try {
+          return await resolved.withCurrent(() => resolved.storage.transaction(work, () => { resolved.beforeCommit(); beforeCommit?.(); }));
+        } catch (error) {
+          peerError = error;
+          throw error;
+        }
+      } } };
+    } });
+  const firstPage = await page();
+  assert.equal(firstPage.processed, 1, peerError?.stack ?? JSON.stringify({ firstPage, decryptions, ops: relay.seen.map(({ op }) => op) }));
+  assert.equal(inboxProvider.handlesRoute(copiedMarker), false);
+  fetched = incompatible;
+  assert.equal((await page()).failed, 1);
+  assert.equal(decryptions, 1);
+  assert.equal(acquisitions, 1);
+  assert.equal(relay.seen.filter(item => item.op === 'submit').length, 1);
+  assert.equal(relay.seen.filter(item => item.op === 'acknowledge').length, 1);
+  authorityLive = false;
+  await assert.rejects(async () => page(), /authority unavailable/);
+  stop();
+  route.close(inbox);
+  assert.equal(releases, 1);
 });
 
 for (const when of ['before fetch handoff', 'before ACK handoff', 'after ACK handoff']) test(`incoming response honors a local block ${when}`, async t => {

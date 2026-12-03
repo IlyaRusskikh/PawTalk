@@ -55,6 +55,10 @@ const { DMRosterCheckpointStore } = require('./dm-roster-checkpoint-store.cjs');
 const { DMRosterReader } = require('./dm-roster-reader.cjs');
 const { createFriendsNativeConsentProvider } = require('./friends-native-consent-provider.cjs');
 const { createNativeTemporaryFriendsConsent } = require('./friends-native-temporary-consent.cjs');
+const { createNativeTemporaryDirectRoute } = require('./friends-native-temporary-direct-route.cjs');
+const { createNativeFriendsDirectOutbox } = require('./friends-native-direct-outbox.cjs');
+const { createTemporaryFriendsDirectInbox } = require('./friends-temporary-direct-inbox.cjs');
+const { bindTemporaryFriendsDelivery, hasTemporaryTextSelectionFromTransaction } = require('./friends-temporary-direct-delivery.cjs');
 const { createFriendsSiblingConsentReceiver, createFriendsAlternateConsentReceiver } = require('./friends-sibling-consent-receiver.cjs');
 const { createNativeFriendsDirectMessaging } = require('./friends-native-direct-messaging.cjs');
 const { openNativeStandbyCapability, loadNativeStandbyCapability, publishNativeStandbyCapability } = require('./friends-native-standby-capability.cjs');
@@ -205,11 +209,18 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
       return openStandbyCapability(friendsStandbyTextCapability, scope);
     } } }),
   });
+  const temporaryDirect = enableTemporaryFirstContact && direct && createNativeTemporaryDirectRoute({ ...nativeContext, membership: membershipClient });
+  const temporaryDelivery = temporaryDirect && bindTemporaryFriendsDelivery({ primary: { ...direct, ...messaging },
+    temporary: createNativeFriendsDirectOutbox({ api: nativeSignal.api, devices: relayDevice,
+      acquireRoute: temporaryDirect.acquireRoute, textTTL: nativeSignal.directTextTTL, temporaryRoute: true }),
+    temporaryInbox: createTemporaryFriendsDirectInbox({ api: nativeSignal.api, devices: relayDevice, acquireRoute: temporaryDirect.acquireRoute }),
+  });
   const openAlternateConsentReceiver = () =>
     createFriendsAlternateConsentReceiver({ api: nativeSignal.api, identity, devices: relayDevice, rosters: rosterReader, consent });
   const protectedMessaging = nativeSignal ? {
     ...direct,
     ...messaging,
+    ...temporaryDelivery,
     acceptedConsent: direct?.acceptedConsent ?? consent,
     ...(enableTemporaryFirstContact && { temporaryConsent: createNativeTemporaryFriendsConsent({ ...nativeContext, membership: membershipClient }) }),
     ...(typeof direct?.standbyText?.stage === 'function' && { stageStandby(input) {
@@ -370,7 +381,15 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
     fetchLinkPreview: createFriendsLinkPreviewFetcher(),
     readOwnProfileDetails: profileId => loadFriendsProfileDetails(credentials, profileId),
     readRelayDiagnostics: createFriendsRelayDiagnostics({ devices: relayDevice, consent: consent ?? protectedMessaging?.acceptedConsent }),
-    readRelaySelectionMissing: (tx, scope) => isFriendsRelaySelectionMissing(tx, { ...scope, devices: relayDevice }),
+    async readRelaySelectionMissing(tx, scope) {
+      if (!await isFriendsRelaySelectionMissing(tx, { ...scope, devices: relayDevice })) return false;
+      if (!temporaryDirect || !scope.requireCurrent()) return true;
+      const { profileId, peerId } = scope;
+      const device = await relayDevice.get(profileId);
+      if (device?.profileId !== profileId || !scope.requireCurrent()) return true;
+      return !await hasTemporaryTextSelectionFromTransaction(tx, { storage: { transaction: work => work(tx) },
+        localProfileId: profileId, localDeviceId: device.deviceId, peerProfileId: peerId, nowMs: Date.now() });
+    },
     attachmentFiles: {
       directory: attachmentDirectory,
       async pick(originalName) {
