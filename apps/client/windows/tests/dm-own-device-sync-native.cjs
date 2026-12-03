@@ -12,6 +12,8 @@ const { CredentialStore } = require('../electron/credentials.cjs');
 const { openOwnDeviceRelayMailbox } = require('../electron/dm-own-device-relay-mailbox.cjs');
 const { createDMOwnDeviceSync } = require('../electron/dm-own-device-sync.cjs');
 const { createFriendsOwnPresencePolicy } = require('../electron/presence/friends-own-presence-policy.cjs');
+const { createFriendsOwnPresenceActivityState } = require('../electron/presence/friends-own-presence-activity-state.cjs');
+const { encodeOwnPresencePolicyEnvelope } = require('../electron/presence/dm-own-presence-policy-envelope.cjs');
 const { createFriendsOwnPresenceProvider } = require('../electron/presence/friends-own-presence-provider.cjs');
 const { presencePublisherFrame } = require('../electron/presence/friends-presence-publisher.cjs');
 const { dispatchFriendsOwnPresence } = require('../electron/presence/friends-own-presence-dispatch.cjs');
@@ -24,7 +26,7 @@ const { DMRosterCheckpointStore } = require('../electron/dm-roster-checkpoint-st
 const { DMRosterReader } = require('../electron/dm-roster-reader.cjs');
 const { createDMSignalBinding, provisionDMSignalPreKeys } = require('../electron/dm-signal-binding.cjs');
 const { DMTransactionalState } = require('../electron/dm-transactional-state.cjs');
-const { createFriendsOwnDeviceSyncAuthority } = require('../electron/friends-own-device-sync-authority.cjs');
+const { createFriendsOwnDeviceSyncAuthority, readOwnDeviceSyncAuthority } = require('../electron/friends-own-device-sync-authority.cjs');
 const { FriendsRelayAdmissions } = require('../electron/friends-relay-admissions.cjs');
 const { FriendsPairStore } = require('../electron/friends-pair-store.cjs');
 const { acceptedFriendsEpisode } = require('../electron/friends-accepted-episode.cjs');
@@ -351,13 +353,17 @@ async function exercise() {
   const api = require(signalPackage);
   const native = require(path.resolve(process.env.PAWTALK_TEST_DM_STORAGE_NATIVE));
   const input = process.argv.includes('--relay-https') ? JSON.parse(readFileSync(0, 'utf8')) : null;
+  const presenceActivity = process.argv.includes('--presence-activity');
+  if (presenceActivity) assert.equal(input, null, 'the activity variant uses isolated in-memory transport');
   const root = input ? { deviceKey: input.roster.root } : identity();
   const mainDevice = identity(input?.writerSeed);
   const ownDevice = identity(input?.replicaSeed);
+  const thirdDevice = presenceActivity ? identity() : null;
   const stranger = identity();
   const profile = { profileId: friendsProfileIdForRoot(root.deviceKey), profileKey: root.deviceKey };
-  const clock = Date.now;
-  const proof = input?.roster ?? roster(root, mainDevice, [mainDevice, ownDevice], clock() + 120_000);
+  let activityNow = Date.now();
+  const clock = presenceActivity ? () => activityNow : Date.now;
+  const proof = input?.roster ?? roster(root, mainDevice, [mainDevice, ownDevice, ...(thirdDevice ? [thirdDevice] : [])], clock() + 120_000);
   const parties = [];
   let mailbox;
   try {
@@ -691,6 +697,164 @@ async function exercise() {
       }
     } : undefined;
     await establish({ api, writer, replica, clock, exchangePreKey, bootstrap });
+    if (presenceActivity) {
+      // Three independent native stores on one signed roster. The mailbox and
+      // grants are fixture-scoped; no external contact or live Relay is claimed.
+      const third = await initializeParty({ name: 'activity-replica', native, api, device: thirdDevice, profile, proof, clock });
+      parties.push(third);
+      assert.equal(third.rosterHead, context.rosterHead);
+      await establish({ api, writer, replica: third, clock });
+      const current = () => active;
+      const limits = { maxAgeMs: 10_000, maxActivityAgeMs: 2_000, maxFutureSkewMs: 5 };
+      const fields = { version: 1, profileId: context.profileId, writerDeviceId: mainDevice.deviceId, rosterHead: context.rosterHead,
+        epoch: 1, previous: null, minimumRevision: 0, validFromMs: clock() - 1, validUntilMs: context.expiresAtMs };
+      const designation = { ...fields, signature: signFrame(root.privateKey, presencePublisherFrame(fields)) };
+      const scopeFor = party => ({ profileId: context.profileId, deviceId: party.local.deviceId, storage: party.storage,
+        signal, requireCurrent: current });
+      const makeProvider = (party, enabled = true) => createFriendsOwnPresenceProvider({ identity: { get: () => profile },
+        devices: party.devices, rosters: party.rosters, withAccess: work => work({ ...scopeFor(party), localDeviceId: party.local.deviceId }),
+        readPublisherProof: () => designation, clock, requestTTL: 40_000, ...(enabled && { activityReports: limits }) });
+      const author = makeProvider(writer);
+      const confirmed = { revision: 1, mode: 'available', shareLastActivity: true };
+      const changes = { profileId: context.profileId, current, save: true, details: { mode: confirmed.mode, shareLastActivity: true } };
+      assert.deepEqual(await author.profilePolicy(changes), { status: 'confirmed' });
+
+      function link(party, peer, forward, outboundMailbox) {
+        const reverse = { ...forward, senderDeviceId: forward.recipientDeviceId, recipientDeviceId: forward.senderDeviceId,
+          routeRevision: forward.routeRevision + 1 };
+        return { party, provider: makeProvider(party), forward, reverse, outboundMailbox, activityMailbox: localMailbox(reverse),
+          sendPolicy: resolver(writer, mainDevice, party, forward), receivePolicy: resolver(party, peer, writer, forward),
+          sendActivity: resolver(party, peer, writer, reverse), receiveActivity: resolver(writer, mainDevice, party, reverse),
+          replicaProgress: {}, authorProgress: {} };
+      }
+      const thirdForward = { ...context, recipientDeviceId: thirdDevice.deviceId, routeRevision: context.routeRevision + 2 };
+      const firstLink = link(replica, ownDevice, context, mailbox);
+      const secondLink = link(third, thirdDevice, thirdForward, localMailbox(thirdForward));
+      const links = [firstLink, secondLink];
+      async function opened(party, provider) {
+        const result = await provider.openPresence(scopeFor(party));
+        assert.ok(result?.current());
+        return result;
+      }
+
+      // Provision the same confirmed policy through its authenticated canonical
+      // decoder and the exact fixture capability; policy synchronization over
+      // Signal is exercised separately by --presence-dispatch/--presence-requests.
+      for (const item of links) {
+        const { policy } = await opened(item.party, item.provider);
+        const capability = await acquire(item.receivePolicy, 'recipient');
+        assert.ok(capability);
+        const reference = { address: address(writer.local, item.party.local), expiresAtMs: item.forward.expiresAtMs,
+          routeRevision: item.forward.routeRevision };
+        const plaintext = encodeOwnPresencePolicyEnvelope(item.forward, policy.authorization, reference, confirmed);
+        try {
+          const authority = readOwnDeviceSyncAuthority(capability);
+          assert.deepEqual(await authority.withCurrent(() => item.party.storage.transaction(tx =>
+            policy.stageReceivedFromTransaction(tx, { capability, reference, plaintext, requireCurrent: current }), () =>
+            policy.assertTransportCurrent(capability, 'recipient', current, reference.expiresAtMs))), { status: 'applied' });
+        } finally { plaintext.fill(0); }
+        assert.equal(await item.provider.recordPawActivity(scopeFor(item.party), clock()), false, 'no invented initial action');
+      }
+
+      async function poll(item, isAuthor, provider = isAuthor ? author : item.provider) {
+        const party = isAuthor ? writer : item.party;
+        const forward = await acquire(isAuthor ? item.sendPolicy : item.receivePolicy, isAuthor ? 'sender' : 'recipient');
+        const reverse = await acquire(isAuthor ? item.receiveActivity : item.sendActivity, isAuthor ? 'recipient' : 'sender');
+        assert.ok(forward && reverse);
+        await dispatchFriendsOwnPresence({ api, storage: party.storage, provider, forward, reverse, signal, requireCurrent: current,
+          progress: isAuthor ? item.authorProgress : item.replicaProgress, clock, async openTransport(capability) {
+            const selected = capability.context.routeRevision === item.forward.routeRevision ? item.outboundMailbox : item.activityMailbox;
+            return capability.role === 'sender' ? selected.forSender : selected.forRecipient;
+          } });
+      }
+      async function receiver(item) {
+        const capability = await acquire(item.receiveActivity, 'recipient');
+        assert.ok(capability);
+        const { policy } = await opened(writer, author);
+        return createDMOwnDeviceSync({ api, storage: writer.storage, capability, clock,
+          presenceChange: { kind: 'activity', policy, requireCurrent: current, limits } });
+      }
+      async function project(selected) {
+        const capabilities = [];
+        for (const item of selected) {
+          const capability = await acquire(item.receiveActivity, 'recipient');
+          assert.ok(capability);
+          capabilities.push(capability);
+        }
+        const { policy, current: publisherCurrent } = await opened(writer, author);
+        const state = createFriendsOwnPresenceActivityState({ policy, ...limits });
+        const requireCurrent = () => current() && publisherCurrent() &&
+          capabilities.every(capability => readOwnDeviceSyncAuthority(capability).current() === true);
+        // Fixture grants use the same synchronous current flag. Hold the
+        // roster once: nesting per-route roster acquisition would deadlock.
+        return writer.rosters.useCurrentDevice({ localProfileId: profile.profileId, pinnedRoot: profile.profileKey,
+          proof, deviceId: mainDevice.deviceId, nowMs: clock() }, matched => {
+          assert.equal(matched.rosterHead, context.rosterHead);
+          return writer.storage.transaction(tx => state.projectFromTransaction(tx,
+            { profileKey: profile.profileKey, roster: proof, capabilities, requireCurrent }), () => {
+            policy.assertPublicationCurrent(requireCurrent);
+            for (const capability of capabilities) state.assertTransportCurrent(capability, requireCurrent, capability.context.expiresAtMs);
+          });
+        });
+      }
+      const unavailable = { status: 'unavailable' };
+      assert.deepEqual(await project(links), unavailable, 'absence of all observations is not offline');
+
+      activityNow += 10;
+      const firstAt = clock();
+      assert.equal(await firstLink.provider.recordPawActivity(scopeFor(replica), firstAt), true);
+      assert.equal(await firstLink.provider.recordPawActivity(scopeFor(replica), firstAt), false);
+      const disabled = makeProvider(replica, false);
+      assert.equal(disabled.recordPawActivity, undefined);
+      await poll(firstLink, false, disabled);
+      assert.equal(firstLink.activityMailbox.submits.length, 0, 'old provider configuration must not start activity delivery');
+      await poll(firstLink, false);
+      assert.equal(firstLink.activityMailbox.submits.length, 1, 'lost submit response retains the original packet');
+      const firstCiphertext = firstLink.activityMailbox.submits[0];
+      assert.equal(firstCiphertext[0], api.CiphertextMessageType.Whisper);
+      assert.equal(firstCiphertext.includes(Buffer.from(String(firstAt))), false);
+      await replica.storage.close();
+      replica.storage = replica.open('open');
+      await poll(firstLink, false);
+      assert.equal(firstLink.activityMailbox.submits.length, 2);
+      assert.deepEqual(firstLink.activityMailbox.submits[1], firstCiphertext);
+      const firstReference = firstLink.activityMailbox.reference();
+      assert.deepEqual(await (await receiver(firstLink)).receive({ reference: firstReference,
+        transport: firstLink.activityMailbox.forRecipient, signal }), { status: 'retry' });
+      assert.deepEqual(firstLink.activityMailbox.counts(), [1, 0]);
+      assert.deepEqual(await project(links), { status: 'available', expiresAtMs: firstAt + limits.maxActivityAgeMs, lastActivityAtMs: firstAt });
+      await writer.storage.close();
+      writer.storage = writer.open('open');
+      firstLink.activityMailbox.acceptAck();
+      assert.deepEqual(await (await receiver(firstLink)).receive({ reference: firstReference,
+        transport: firstLink.activityMailbox.forRecipient, signal }), { status: 'duplicate', acknowledged: true });
+      assert.deepEqual(firstLink.activityMailbox.counts(), [1, 1], 'receipt resumes after reopen without another decrypt');
+      await poll(firstLink, false);
+      assert.equal(firstLink.activityMailbox.submits.length, 2, 'accepted activity does not republish on polling');
+
+      activityNow += 10;
+      const secondAt = clock();
+      assert.equal(await secondLink.provider.recordPawActivity(scopeFor(third), secondAt), true);
+      await poll(secondLink, false);
+      await poll(secondLink, false);
+      assert.equal(secondLink.activityMailbox.submits.length, 2);
+      assert.deepEqual(secondLink.activityMailbox.submits[0], secondLink.activityMailbox.submits[1]);
+      secondLink.activityMailbox.acceptAck();
+      await poll(secondLink, true);
+      assert.equal(secondLink.activityMailbox.counts()[1], 1, 'designated author dispatch commits the second distinct device');
+      await writer.storage.close();
+      writer.storage = writer.open('open');
+      assert.deepEqual(await project(links), { status: 'available', expiresAtMs: firstAt + limits.maxActivityAgeMs, lastActivityAtMs: secondAt });
+      assert.deepEqual(await project([firstLink]), { status: 'available', expiresAtMs: firstAt + limits.maxActivityAgeMs, lastActivityAtMs: firstAt },
+        'a missing exact route cannot disclose the other device activity');
+      activityNow = firstAt + limits.maxActivityAgeMs;
+      assert.deepEqual(await project([firstLink]), unavailable, 'expired packet does not produce offline');
+      assert.deepEqual(await project(links), { status: 'available', expiresAtMs: secondAt + limits.maxActivityAgeMs, lastActivityAtMs: secondAt });
+      assert.deepEqual(await author.profilePolicy({ ...changes, details: { mode: 'invisible', shareLastActivity: false } }), { status: 'confirmed' });
+      assert.deepEqual(await project(links), unavailable, 'confirmed invisible policy immediately suppresses the still-fresh report');
+      console.log('PASS three own-device native Signal/SQLCipher private activity fixture: exact retry, receipt reopen, distinct routes, expiry and invisible policy');
+      return;
+    }
     const publisherCheckpoint = process.argv.includes('--presence-publisher-checkpoint');
     if (publisherCheckpoint || process.argv.includes('--presence-publisher-handoff')) {
       assert.equal(input, null, 'the publisher handoff uses isolated own-device mailbox transport');
@@ -1459,7 +1623,7 @@ async function exercise() {
 }
 
 async function cleanup() {
-  for (const name of ['writer', 'replica']) {
+  for (const name of ['writer', 'replica', 'activity-replica']) {
     const target = path.resolve(directory, name);
     assert.equal(path.dirname(target), path.resolve(directory));
     await rm(target, { recursive: true, force: true });
