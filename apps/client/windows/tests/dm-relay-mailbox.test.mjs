@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { createHash, generateKeyPairSync, sign, verify } from 'node:crypto';
+import { createHash, createPublicKey, generateKeyPairSync, sign, verify } from 'node:crypto';
 import { once } from 'node:events';
 import fs from 'node:fs/promises';
 import https from 'node:https';
@@ -20,7 +20,8 @@ const { openRelayMailbox, readAuthenticatedDirectMailboxRoute, readAuthenticated
   readAuthenticatedDirectMailboxStorage } =
   require('../electron/dm-relay-mailbox.cjs');
 const { queryOwnDeviceRelayPermission } = require('../electron/dm-own-device-relay-mailbox.cjs');
-const { probeFriendsRelayCapabilities } = require('../electron/friends-relay-capabilities.cjs');
+const { probeFriendsRelayCapabilities, probeTemporaryRoomEnrollment, readTemporaryRoomEnrollmentProof } =
+  require('../electron/friends-relay-capabilities.cjs');
 const { acceptDMReceipt, acceptDiscoveredDMEnvelope, encodeDMReceipt, encodeDMText } = require('../electron/dm-message-delivery.cjs');
 const { submitStagedRelayDMText, processRelayOutboxPage, receiveRelayDMText, receiveRelayDMReceipt, retryRelayDMReceipt, processRelayInboxPage } =
   require('../electron/dm-relay-delivery.cjs');
@@ -53,6 +54,10 @@ const { createNativeFriendsDirectInbox } = require('../electron/friends-native-d
 const { nativeInteractiveScope } = require('../electron/friends-native-interactive-scope.cjs');
 const { DMSignalPacketRejected, provisionDMSignalIdentity } = require('../electron/dm-signal-binding.cjs');
 const { FriendsIdentity } = require('../electron/friends-identity.cjs');
+const { FriendsDeviceIdentity } = require('../electron/friends-device-identity.cjs');
+const { MembershipClient } = require('../electron/membership-client.cjs');
+const { enrollCurrentFriendsDevice } = require('../electron/friends-native-enrollment.cjs');
+const { createLocalRelayEnrollmentAdmissions } = require('../electron/friends-local-relay-admissions.cjs');
 const { FriendsRelayAdmissions } = require('../electron/friends-relay-admissions.cjs');
 const { createFriendsAlternateConsentReceiver, createFriendsSiblingConsentReceiver } = require('../electron/friends-sibling-consent-receiver.cjs');
 const { signFriendsSignalIdentityProof } = require('../electron/friends-signal-identity.cjs');
@@ -155,6 +160,148 @@ test('precredential Relay capability probe recognizes only the exact optional ca
     assert.deepEqual(await fixture.probe(), header === '1' ? { ...expected, candidateConsent: true } : expected);
   }
   assert.ok(fixture.requests.every(request => request.headers.authorization === undefined));
+});
+
+test('explicit temporary Relay capability is pinned, singleton, anonymous and separate from automatic LAN routes', async t => {
+  const relay = await relayCapabilitiesFixture(t);
+  const origin = 'https://192.168.10.2:7443';
+  const { tlsFingerprint } = relay.route;
+  const signal = AbortSignal.timeout(6000);
+  const requireCurrent = () => true;
+  const options = { origin, tlsFingerprint, signal, requireCurrent, openTLS: relay.openTLS };
+  assert.equal(await relay.probe({ route: { ...relay.route, origin } }), null);
+  assert.equal(relay.dials(), 0);
+  assert.equal(await probeTemporaryRoomEnrollment({ ...options, origin: 'https://127.0.0.1:7443' }), null);
+  assert.equal(await probeTemporaryRoomEnrollment({ ...options, origin: relay.route.origin }), null);
+  assert.equal(relay.dials(), 0);
+  assert.equal(await probeTemporaryRoomEnrollment({ ...options, tlsFingerprint: hexId('0') }), null);
+  assert.equal(relay.requests.length, 0);
+  for (const header of [undefined, 'volatile', ['1', '1'], '1, 1', '1']) {
+    relay.configure(reply => ({ ...reply, headers: { ...reply.headers,
+      ...(header === undefined ? {} : { 'PawTalk-Temporary-Room-Enrollment': header }),
+      'PawTalk-Relay-Storage': 'volatile',
+    } }));
+    const proof = await probeTemporaryRoomEnrollment(options);
+    if (header !== '1') {
+      assert.equal(proof, null);
+      continue;
+    }
+    assert.deepEqual(proof, { origin, tlsFingerprint, relayId: relay.route.relayId, generationId: relay.route.generationId });
+    assert.equal(readTemporaryRoomEnrollmentProof(proof, origin, tlsFingerprint), proof);
+    assert.equal(readTemporaryRoomEnrollmentProof({ ...proof }, origin, tlsFingerprint), null);
+    assert.equal(readTemporaryRoomEnrollmentProof(proof, relay.route.origin, tlsFingerprint), null);
+  }
+  assert.equal(relay.requests.length, 5);
+  for (const request of relay.requests) {
+    assert.equal(request.method, 'GET');
+    assert.equal(request.url, '/api/dm/v1/capabilities');
+    assert.equal(request.body, '');
+    assert.equal(request.headers.authorization, undefined);
+    assert.equal(request.headers.cookie, undefined);
+  }
+});
+
+test('a pinned temporary room proof carries exact joined scope through both real enrollment signatures', async t => {
+  const relay = await relayCapabilitiesFixture(t);
+  relay.configure(reply => ({ ...reply, headers: { ...reply.headers, 'PawTalk-Temporary-Room-Enrollment': '1' } }));
+  const origin = 'https://10.12.13.14:7443';
+  const { tlsFingerprint } = relay.route;
+  const signal = AbortSignal.timeout(6000);
+  let active = true;
+  const requireCurrent = () => active;
+  const temporaryRoom = await probeTemporaryRoomEnrollment({ origin, tlsFingerprint, signal, requireCurrent, openTLS: relay.openTLS });
+  assert.ok(temporaryRoom);
+  const credentials = new Map();
+  const protectedSecrets = { async load(key) { return credentials.get(key) ?? null; }, async save(key, value) { credentials.set(key, value); } };
+  const identity = new FriendsIdentity(protectedSecrets);
+  const devices = new FriendsDeviceIdentity({ credentials: protectedSecrets, friendsIdentity: identity });
+  const rosters = new DMRosterReader(new DMRosterCheckpointStore(protectedSecrets));
+  const { profileId } = await identity.create();
+  const nowMs = Date.now();
+  const clock = () => nowMs;
+  assert.equal((await identity.initializeLocalRoster({ expectedProfileId: profileId, devices, rosters, clock,
+    expiresAtMs: nowMs + 30_000, writerValidUntilMs: nowMs + 60_000, requireCurrent })).status, 'ready');
+  const friends = await devices.get(profileId);
+  const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+  const identityKey = publicKey.export({ type: 'spki', format: 'der' }).subarray(-32);
+  const serverId = createHash('sha256').update(identityKey).digest('hex').slice(0, 32);
+  const binding = hexId('7'), cutoverDigest = hexId('8'), anchorDigest = hexId('9');
+  const name = 'Temporary Community';
+  const config = { apiProtocolVersion: 3, dataSchemaVersion: 4, e2eeRequired: true, protectedVoice: true,
+    serverId, binding, cutoverDigest, anchorDigest, name, identityKey: identityKey.toString('base64url'),
+    identitySignature: sign(null, signatureFrame('pawtalk-server-v3', serverId, '3', '4', name,
+      binding, cutoverDigest, anchorDigest, 'true', 'true'), privateKey).toString('base64url') };
+  const protectedToken = Buffer.alloc(32, 7).toString('base64url');
+  const paths = [];
+  let intent;
+  let wrongGeneration = true;
+  const membership = new MembershipClient({ credentials: protectedSecrets,
+    fetcher() { assert.fail('temporary enrollment must use the exact checked transport'); },
+    async relayEnrollmentFetcher(url, options, guard) {
+      assert.equal(guard.temporaryRoom, temporaryRoom);
+      assert.equal(options.pawtalkTLSFingerprint, tlsFingerprint);
+      assert.equal(new URL(url).origin, origin);
+      return guard.withSend(() => {
+        assert.equal(guard.requireCurrent(), true);
+        const path = new URL(url).pathname;
+        paths.push(path);
+        if (path === '/api/config') return Response.json(config);
+        if (path === '/api/v3/session/challenge') return Response.json({ ...config, nonce, expiresAt: nowMs + 5000 });
+        if (path === '/api/v3/session/open') return Response.json({ token: protectedToken, profileId: owner.profileId,
+          deviceId: owner.deviceId, sessionId: '4'.repeat(32), expiresAt: nowMs + 5000 });
+        assert.equal(options.headers.Authorization, 'Bearer ' + protectedToken);
+        if (path.endsWith('/policy')) return Response.json({ relayId: temporaryRoom.relayId,
+          generationId: wrongGeneration ? hexId('6') : temporaryRoom.generationId, maxIntentMs: 1000, maxGrantMs: 60000 });
+        const body = JSON.parse(options.body);
+        if (path.endsWith('/prepare')) {
+          assert.equal(body.relayGeneration, temporaryRoom.generationId);
+          assert.equal(body.friendsDeviceId, friends.deviceId);
+          intent = { ...body, communityApi: 3, serverId, cutoverDigest, communityProfileId: owner.profileId,
+            communityDeviceId: owner.deviceId, communitySessionId: '4'.repeat(32), nonce, expiresAt: nowMs + 1000, grantExpiresAt: nowMs + 30000 };
+          return Response.json({ intent });
+        }
+        assert.equal(path, '/api/v3/relay/enrollment/commit');
+        assert.deepEqual(body.intent, intent);
+        const frame = signatureFrame('pawtalk-community-relay-enrollment-prototype-v1', '3', intent.serverId, intent.cutoverDigest,
+          intent.communityProfileId, intent.communityDeviceId, intent.communitySessionId, intent.relayAudience, intent.relayGeneration,
+          intent.friendsProfileId, intent.friendsDeviceId, intent.friendsRosterHead, intent.nonce, String(intent.expiresAt), String(intent.grantExpiresAt));
+        const check = (signature, key) => verify(null, frame, createPublicKey({ key: { kty: 'OKP', crv: 'Ed25519', x: key }, format: 'jwk' }),
+          Buffer.from(signature, 'base64url'));
+        assert.ok(check(body.communitySignature, owner.deviceKey));
+        assert.ok(check(body.friendsSignature, friends.deviceKey));
+        return Response.json({ grantId: 'temporary-admission', reused: false, expiresAtMs: intent.grantExpiresAt });
+      });
+    },
+  });
+  const owner = await membership.identity();
+  const address = `pawtalk://10.12.13.14:7443/${tlsFingerprint}/v3`;
+  const record = { serverId, address, name };
+  credentials.set('pawtalk:memberships:v2', JSON.stringify([record]));
+  assert.equal(await membership.findJoinedFriendsLocalRelayCommunity(serverId), null, 'a saved address alone supplies no protected trust');
+  credentials.set('pawtalk:protected-runtime:v1:' + serverId, JSON.stringify({ serverId, cutoverDigest, anchorDigest,
+    ownerProfileId: owner.profileId, ownerDeviceId: owner.deviceId }));
+  const community = await membership.findJoinedFriendsLocalRelayCommunity(serverId);
+  const withSend = work => membership.withCurrentFriendsLocalRelayCommunity(community, work);
+  const options = { community, temporaryRoom, requireCurrent, withSend, signal, clock };
+  assert.equal(await membership.openFriendsLocalRelayCommunity({ ...options, temporaryRoom: { ...temporaryRoom } }), null);
+  assert.deepEqual(paths, []);
+  const connection = await membership.openFriendsLocalRelayCommunity(options);
+  const query = { connection, route: temporaryRoom, requireCurrent, withSend, signal, clock };
+  await assert.rejects(membership.readFriendsRelayEnrollmentPolicy(query), { code: 'INVALID_API_RESPONSE' });
+  wrongGeneration = false;
+  const policy = await membership.readFriendsRelayEnrollmentPolicy(query);
+  assert.deepEqual(policy, { maxIntentMs: 1000, maxGrantMs: 60000 });
+  const storage = resolutionStorage(t, profileId);
+  const admissions = createLocalRelayEnrollmentAdmissions({ storage, profileId, deviceId: friends.deviceId, serverId, route: temporaryRoom, clock });
+  const receipt = await enrollCurrentFriendsDevice({ ...query, ...policy, membership, admissions, identity, devices, rosters, profileId,
+    withCurrentCommunity: withSend });
+  assert.deepEqual(receipt, { grantId: 'temporary-admission', reused: false, expiresAtMs: intent.grantExpiresAt });
+  assert.deepEqual(paths, ['/api/config', '/api/v3/session/challenge', '/api/v3/session/open', '/api/v3/relay/enrollment/policy',
+    '/api/v3/relay/enrollment/policy', '/api/v3/relay/enrollment/prepare', '/api/v3/relay/enrollment/commit']);
+  assert.equal(await membership.readFriendsRelayEnrollmentPolicy({ ...query, route: { ...temporaryRoom, generationId: hexId('c') } }), null);
+  assert.equal(await membership.readFriendsRelayEnrollmentPolicy({ ...query, connection: { ...connection } }), null);
+  active = false;
+  assert.equal(await membership.readFriendsRelayEnrollmentPolicy({ ...query, requireCurrent: () => true }), null);
 });
 
 test('precredential Relay capability probe rejects unknown or stale compatibility and never follows redirects', async t => {

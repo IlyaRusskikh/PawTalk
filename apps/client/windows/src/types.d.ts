@@ -1,7 +1,7 @@
 interface UpdateState { status: 'idle' | 'checking' | 'check-failed' | 'available' | 'downloading' | 'installing' | 'failed' | 'security-failed'; version?: string; prerelease?: boolean; progress?: number; installable?: boolean; source?: string; }
 // Chromium supports AudioContext.setSinkId; TypeScript's DOM declarations lag it.
 interface AudioContext { setSinkId(sinkId: string): Promise<void>; }
-interface HostStatus { running: boolean; serverId?: string; apiProtocolVersion?: 2 | 3; e2ee?: boolean; name?: string; port?: number; mapped?: boolean; internet?: boolean; localAddress?: string; invitations?: string[]; message?: string; }
+interface HostStatus { running: boolean; serverId?: string; apiProtocolVersion?: 2 | 3; e2ee?: boolean; name?: string; port?: number; mapped?: boolean; internet?: boolean; localAddress?: string; invitations?: string[]; message?: string; relayStorage?: 'volatile' | 'unavailable'; }
 interface PublicFriendsIdentity { profileId: string; recoveryRequired?: true; }
 type FriendsIdentityRecoveryRequest = ['show', string] | ['restore'];
 type FriendsIdentityRecoveryResult = { status: 'recovered'; profileId: string }
@@ -342,6 +342,8 @@ interface Window {
     previewFriendsRelayRevocation?(peerId: string): Promise<FriendsRelayChoicePreview>;
     applyFriendsRelayChoice?(token: string): Promise<FriendsRelayChoiceResult>;
     friendsRelayEnrollmentPreview?(peerProfileId: string): Promise<FriendsRelayEnrollmentPreview>;
+    friendsRelayLocalEnrollmentPreview?(serverId: string): Promise<{ status: 'ready'; token: string } | { status: 'unavailable' }>;
+    friendsRelayLocalEnrollmentApply?(token: string): Promise<{ status: 'roster-pending' | 'cancelled' | 'unavailable' }>;
     friendsRelayEnrollmentApply?(token: string): Promise<FriendsRelayEnrollmentResult>;
     readFriendsHistory?(peerId: string, cursor?: string | null): Promise<FriendsHistoryPage>;
     removeFriendsHistoryMessage?(peerId: string, messageId: string, direction?: 'outgoing'): Promise<FriendsHistoryRemoveResult>;
@@ -447,7 +449,7 @@ interface Window {
     pendingInvitation(): Promise<string>;
     diagnose(address: string): Promise<{ ok: boolean; message: string; e2eeRequired?: boolean }>;
     onInvitation(callback: (address: string) => void): () => void;
-    startHost(input: { port: number; name: string; nickname?: string; protocol?: 2 | 3 }): Promise<HostStatus>;
+    startHost(input: { port: number; name: string; nickname?: string; protocol?: 2 | 3; temporaryRelay?: boolean }): Promise<HostStatus>;
     stopHost(): Promise<void>;
     hostStatus(): Promise<HostStatus>;
     checkHost(port: number): Promise<HostCheckResult>;

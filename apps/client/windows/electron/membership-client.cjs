@@ -8,6 +8,8 @@ const { serverURL, invitation } = require('./address.cjs');
 const { readBoundedResponse, readProtectedProofResponse } = require('./protected-proof-response.cjs');
 const { prepareCommunityRelayEnrollment } = require('./dm-community-enrollment.cjs');
 const { fetchCheckedFriendsRelayEnrollment } = require('./friends-relay-enrollment-fetch.cjs');
+const { readExplicitLANCommunityAddress, sameExplicitLANCommunity } = require('./friends-local-relay-policy.cjs');
+const { readTemporaryRoomEnrollmentProof } = require('./friends-relay-capabilities.cjs');
 const { invitationScopes, validAfter: validRelayInvitationAfter, readRelayInvitationPage,
   prepareRelayInvitationAction, encodeRelayInvitation } = require('./relay-admission-invitation-wire.cjs');
 const { parseAutomaticRelayOrigin } = require('./dm-relay-address.cjs');
@@ -328,6 +330,7 @@ class MembershipClient {
   #roleRosterPreviews = new WeakMap();
   #protectedRateLimits = new Map();
   #relayEnrollmentSessions = new WeakMap();
+  #localRelayEnrollmentProofs = new WeakMap();
   #relayEnrollmentIntents = new WeakMap();
   constructor({ credentials, fetcher, verify, trust, allowLoopback = false, protectedOnly = false, diagnostics,
     relayEnrollmentFetcher = fetchCheckedFriendsRelayEnrollment }) {
@@ -1019,6 +1022,44 @@ class MembershipClient {
     return requireCurrent() === true && this.#enrollmentConnection(connection, selected, clock()) ? connection : null;
   }
 
+  async findJoinedFriendsLocalRelayCommunity(serverId) {
+    if (!hexID(serverId, 32)) return null;
+    const matches = (await this.registry()).filter(record => record.serverId === serverId);
+    if (matches.length !== 1) return null;
+    const address = matches[0].address;
+    const target = readExplicitLANCommunityAddress(address);
+    if (!target) return null;
+    const trust = await this.loadProtectedRuntimeTrust(serverId);
+    if (!trust) return null;
+    return Object.freeze({ serverId, address, ...target, cutoverDigest: trust.cutoverDigest, anchorDigest: trust.anchorDigest, trust });
+  }
+
+  withCurrentFriendsLocalRelayCommunity(community, work) {
+    const current = this.registryQueue.catch(() => {}).then(async () => {
+      const joined = await this.findJoinedFriendsLocalRelayCommunity(community.serverId);
+      if (!sameExplicitLANCommunity(community, joined)) return null;
+      return work();
+    });
+    this.registryQueue = current.catch(() => {});
+    return current;
+  }
+
+  async openFriendsLocalRelayCommunity({ community, temporaryRoom, requireCurrent, withSend, signal, clock = Date.now }) {
+    signal?.throwIfAborted();
+    if (!readTemporaryRoomEnrollmentProof(temporaryRoom, community?.origin, community?.tlsFingerprint) ||
+        typeof requireCurrent !== 'function' || typeof withSend !== 'function' || requireCurrent() !== true) return null;
+    const joined = await this.findJoinedFriendsLocalRelayCommunity(community.serverId);
+    if (!sameExplicitLANCommunity(community, joined) || requireCurrent() !== true) return null;
+    const connection = await this.#openTrustedProtectedRuntime(joined.address, joined.trust, {
+      trustAddress: false, expectedFingerprint: joined.tlsFingerprint, canonicalOrigin: joined.origin, operationSignal: signal,
+      enrollment: { requireCurrent, withSend, signal, temporaryRoom },
+    });
+    signal?.throwIfAborted();
+    if (requireCurrent() !== true) return null;
+    this.#localRelayEnrollmentProofs.set(connection, temporaryRoom);
+    return this.#enrollmentConnection(connection, temporaryRoom, clock()) ? connection : null;
+  }
+
   #enrollmentConnection(connection, route, nowMs) {
     const authenticated = this.#relayEnrollmentSessions.get(connection);
     if (!authenticated || !relayTime(nowMs) || nowMs >= authenticated.expiresAt || connection.pendingInvite ||
@@ -1026,6 +1067,11 @@ class MembershipClient {
         !exactRelayFields(route, ['origin', 'relayId', 'generationId', 'tlsFingerprint']) ||
         ![route.relayId, route.generationId, route.tlsFingerprint].every(relayID) || route.origin !== authenticated.base ||
         route.tlsFingerprint !== authenticated.fingerprint) return null;
+    const temporaryRoom = this.#localRelayEnrollmentProofs.get(connection);
+    if (temporaryRoom) {
+      return readTemporaryRoomEnrollmentProof(temporaryRoom, route.origin, route.tlsFingerprint) &&
+        route.relayId === temporaryRoom.relayId && route.generationId === temporaryRoom.generationId ? authenticated : null;
+    }
     try {
       return parseAutomaticRelayOrigin(route.origin).origin === route.origin ? authenticated : null;
     } catch {
@@ -1036,11 +1082,12 @@ class MembershipClient {
   async #sendRelayEnrollment({ connection, route, authenticated, operation, body, requireCurrent, withSend, clock, signal }) {
     const live = () => requireCurrent() === true && this.#enrollmentConnection(connection, route, clock()) === authenticated;
     if (!live()) return null;
+    const temporaryRoom = this.#localRelayEnrollmentProofs.get(connection);
     try {
       const reply = await this.fetchJSON(authenticated.base, '/api/v3/relay/enrollment/' + operation, {
         method: body === undefined ? 'GET' : 'POST', body, fingerprint: authenticated.fingerprint, operationSignal: signal,
         headers: { Authorization: 'Bearer ' + authenticated.token },
-        relayTransport: { requireCurrent: live, withSend },
+        relayTransport: { requireCurrent: live, withSend, ...(temporaryRoom && { temporaryRoom }) },
       });
       signal?.throwIfAborted();
       return live() ? { reply } : null;

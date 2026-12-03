@@ -66,5 +66,8 @@ func (handler *relayMailboxHTTPHandler) serveCapabilities(w http.ResponseWriter,
 	if mailbox.candidateConsentEnabled() {
 		w.Header().Set(relayCandidateConsentHeader, "1")
 	}
+	if handler.temporaryEnrollment {
+		w.Header().Set("PawTalk-Temporary-Room-Enrollment", "1")
+	}
 	_ = writeRelayMailboxHTTP(w, http.StatusOK, reply)
 }

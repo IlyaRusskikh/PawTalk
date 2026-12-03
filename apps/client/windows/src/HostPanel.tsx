@@ -2,6 +2,7 @@ import { t } from './i18n';
 import { useEffect, useRef, useState } from 'react';
 import { Modal } from './Modal';
 import { membership } from './membership';
+import { Toggle } from './Controls';
 export function HostPanel({ nickname, active, modal, onClose, onCreated, onStatus, onJoin, onStop, onError, onBusy }: {
   nickname: string; active: boolean; modal: 'join' | 'create' | 'host-share' | 'share' | 'settings' | 'server-key' | null;
   onClose(): void; onCreated(name: string): void; onStatus(running: boolean): void;
@@ -11,6 +12,7 @@ export function HostPanel({ nickname, active, modal, onClose, onCreated, onStatu
   const [status, setStatus] = useState<HostStatus>({ running: false });
   const [name, setName] = useState<string | null>(null);
   const [failure, setFailure] = useState('');
+  const [temporaryRelay, setTemporaryRelay] = useState(false);
   const port = 18443;
   const [inviteKind, setInviteKind] = useState('single');
   const [busy, setBusy] = useState(false);
@@ -26,6 +28,7 @@ export function HostPanel({ nickname, active, modal, onClose, onCreated, onStatu
   useEffect(() => {
     if (modal !== 'create') {
       ++checkAttempt.current; setCheckResult(null); setCheckFailure('');
+      setTemporaryRelay(false);
       if (checkPending.current) void window.desktop?.cancelHostCheck().catch(() => {});
     }
   }, [modal]);
@@ -58,7 +61,8 @@ export function HostPanel({ nickname, active, modal, onClose, onCreated, onStatu
     setFailure(''); setBusy(true); onBusy(true);
     try {
       const roomName = (name ?? "").trim() || t("{0} хостит", nickname);
-      const next = await window.desktop.startHost({ port, name: roomName, nickname, protocol: 3 }); setStatus(next);
+      const next = await window.desktop.startHost({ port, name: roomName, nickname, protocol: 3,
+        ...(temporaryRelay && { temporaryRelay: true }) }); setStatus(next);
       setLevel(next.internet ? 'global' : 'local');
       onCreated(roomName);
     } catch (error) { setFailure(error instanceof Error ? error.message : String(error)); onError(error instanceof Error ? error.message : String(error)); }
@@ -97,6 +101,7 @@ export function HostPanel({ nickname, active, modal, onClose, onCreated, onStatu
   };
   return <Modal title={status.running ? t("Поделиться комнатой") : t("Создать комнату")} onClose={onClose}>
     {failure && <p role="alert" className="text-error">{failure}</p>}{status.running ? <>
+      {status.relayStorage === 'unavailable' && <p role="status" className="host-hint">{t('Relay не запустился. Комната продолжает работать.')}</p>}
       <div className="form-fields"><label className="host-invite">{t("Уровень сети")}<select value={level} onChange={e => setLevel(e.target.value)}><option value="global">{t("Глобальный")}</option><option value="local">{t("Локальный")}</option></select></label>
       {level === 'local' && lan.length > 1 && <label>{t("Адрес в локальной сети")}<select value={selectedBase} onChange={e => setLocal(e.target.value)}>{lan.map(value => <option key={value} value={value}>{value.split('/')[2]}</option>)}</select></label>}
       <label>{t('Тип приглашения')}<select value={inviteKind} onChange={event => setInviteKind(event.target.value)}><option value="single">{t('Одноразовое · 24 часа')}</option><option value="reusable">{t('Многоразовое · 1 час')}</option></select></label>
@@ -113,6 +118,8 @@ export function HostPanel({ nickname, active, modal, onClose, onCreated, onStatu
       <label className="wide">{t("Название комнаты")}<input required maxLength={80} value={name ?? t("{0} хостит", nickname)} onChange={e => setName(e.target.value)} disabled={busy}/></label>
     </div>
       <p className="host-hint">{t('Сквозное шифрование включено. Вы станете владельцем сервера.')}</p>
+      {window.desktop && <Toggle label={t('Включить Relay для личных сообщений')} checked={temporaryRelay}
+        detail={t('Очередь Relay хранится в памяти и очищается при закрытии комнаты.')} onChange={setTemporaryRelay} disabled={busy || checking}/>}
     </div>
       <div className="host-chat-hints" aria-live="polite">
         <p className="host-chat-kept">{t("Сообщения не пропадут при перезаходе в комнату")}</p>

@@ -2,6 +2,7 @@ const { X509Certificate } = require('node:crypto');
 const dns = require('node:dns/promises');
 const tls = require('node:tls');
 const { isIP } = require('node:net');
+const { readExplicitLANRelayOrigin } = require('./friends-local-relay-policy.cjs');
 const { checkAutomaticRelayTargets, parseAutomaticRelayOrigin } = require('./dm-relay-address.cjs');
 
 const maxPendingLookups = 16;
@@ -105,12 +106,26 @@ async function openAutomaticRelayTLS(origin, expectedFingerprint, { signal } = {
   const target = parseAutomaticRelayOrigin(origin);
   const answers = target.family ? undefined : await resolveRelayHost(target.hostname, deadline);
   const { addresses } = checkAutomaticRelayTargets(target.origin, answers);
+  return openCheckedRelayTLS(target, addresses, expectedFingerprint, deadline);
+}
+
+async function openExplicitLANRelayTLS(origin, expectedFingerprint, { signal } = {}) {
+  requireFingerprint(expectedFingerprint);
+  const target = readExplicitLANRelayOrigin(origin);
+  if (!target) throw Object.assign(new Error('Invalid explicit LAN Relay'), { code: 'DM_RELAY_NON_PUBLIC' });
+  const timeout = AbortSignal.timeout(5000);
+  const deadline = signal ? AbortSignal.any([signal, timeout]) : timeout;
+  return openCheckedRelayTLS(target, [{ address: target.hostname, family: 4 }], expectedFingerprint, deadline, true);
+}
+
+async function openCheckedRelayTLS(target, addresses, expectedFingerprint, deadline, requireTLS13 = false) {
   deadline.throwIfAborted();
 
   const socket = tls.connect({
     host: target.hostname,
     port: target.port,
     servername: target.family ? undefined : target.hostname,
+    ...(requireTLS13 && { minVersion: 'TLSv1.3', ALPNProtocols: ['http/1.1'] }),
     ...(target.family ? { family: target.family } : {
       // Node can try other checked IPs on transport failure. This lookup's
       // answers are fixed and never trigger another OS lookup.
@@ -126,6 +141,9 @@ async function openAutomaticRelayTLS(origin, expectedFingerprint, { signal } = {
     deadline.throwIfAborted();
     assertCheckedRemote(socket, target, addresses);
     assertRelayTLSPin(socket, expectedFingerprint);
+    if (requireTLS13 && (socket.getProtocol() !== 'TLSv1.3' || (socket.alpnProtocol && socket.alpnProtocol !== 'http/1.1'))) {
+      throw Object.assign(new Error('Invalid explicit LAN Relay TLS session'), { code: 'DM_RELAY_TLS_CLOSED' });
+    }
     return { socket, origin: target.origin };
   } catch (error) {
     socket.destroy();
@@ -133,4 +151,4 @@ async function openAutomaticRelayTLS(origin, expectedFingerprint, { signal } = {
   }
 }
 
-module.exports = { openAutomaticRelayTLS, assertRelayTLSPin };
+module.exports = { openAutomaticRelayTLS, openExplicitLANRelayTLS, assertRelayTLSPin };

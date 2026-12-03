@@ -25,15 +25,16 @@ const (
 )
 
 type relayMailboxHTTPHandler struct {
-	mailbox          relayDeviceMailbox
-	requestRate      *relayRequestRate
-	enrollment       *relayEnrollmentHTTPPolicy
-	slots            chan struct{}
-	transferSlots    chan struct{}
-	storageClass     string
-	inboxCursors     relayInboxCursors[relaypolicy.DeviceEnvelopeKey]
-	ownDeviceCursors relayInboxCursors[relaypolicy.DeviceEnvelopeKey]
-	friendCursors    relayInboxCursors[relaypolicy.FriendRequestInboxKey]
+	mailbox             relayDeviceMailbox
+	requestRate         *relayRequestRate
+	enrollment          *relayEnrollmentHTTPPolicy
+	slots               chan struct{}
+	transferSlots       chan struct{}
+	storageClass        string
+	temporaryEnrollment bool
+	inboxCursors        relayInboxCursors[relaypolicy.DeviceEnvelopeKey]
+	ownDeviceCursors    relayInboxCursors[relaypolicy.DeviceEnvelopeKey]
+	friendCursors       relayInboxCursors[relaypolicy.FriendRequestInboxKey]
 }
 
 // The caller must register this only for a qualified, supervised Relay. Slots

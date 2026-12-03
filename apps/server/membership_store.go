@@ -36,6 +36,8 @@ type membershipStore struct {
 	now              func() time.Time
 	maxBytes         int64
 	protectedBinding string
+	// Set only on the active, in-memory protected selfhost writer view.
+	temporaryRelayActivation *protectedSelfhostReady
 
 	relayAuthorityEffects sync.Mutex
 	sharedRelayEffects    *sync.Mutex

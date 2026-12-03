@@ -4,6 +4,7 @@ import register from '../electron/friends-relay-enrollment-ipc.cjs';
 import relayPolicy from '../electron/friends-relay-policy.cjs';
 import selections from '../electron/friends-relay-selections.cjs';
 import transactional from '../electron/dm-transactional-state.cjs';
+import publicAdmissions from '../electron/friends-relay-admissions.cjs';
 
 const { registerFriendsRelayEnrollmentIPC } = register;
 const { FriendsRelaySelections } = selections;
@@ -15,7 +16,7 @@ const localDeviceId = id('c');
 const serverId = 'd'.repeat(32);
 const route = Object.freeze({ origin: 'https://relay.pawtalk.net', relayId: id('1'), generationId: id('2'), tlsFingerprint: id('3') });
 
-async function setup(t, initial = true) {
+async function setup(t, initial = true, enableLocal = false) {
   let durable = new Map();
   let writer;
   const storage = new DMTransactionalState({
@@ -45,6 +46,9 @@ async function setup(t, initial = true) {
   let changeDuringEnrollment = false;
   let rosterHead = id('4');
   const trust = { cutoverDigest: id('5'), anchorDigest: id('6') };
+  const lan = Object.freeze({ origin: 'https://192.168.10.2:7443', relayId: id('8'), generationId: id('9'), tlsFingerprint: id('3') });
+  let address = `pawtalk://192.168.10.2:7443/${lan.tlsFingerprint}/v3`;
+  let allowedTemporaryProof = true;
   const operation = [];
   const event = { authorized: true };
   registerFriendsRelayEnrollmentIPC({
@@ -69,6 +73,18 @@ async function setup(t, initial = true) {
       async readCurrentDevice() { return { rosterHead }; },
     },
     membership: {
+      async findJoinedFriendsLocalRelayCommunity(selected) {
+        if (!communityCurrent || selected !== serverId) return null;
+        return { serverId, address, origin: lan.origin, tlsFingerprint: lan.tlsFingerprint, ...trust, trust };
+      },
+      async withCurrentFriendsLocalRelayCommunity(approved, work) {
+        return communityCurrent && approved.address === address ? work() : null;
+      },
+      async openFriendsLocalRelayCommunity(input) {
+        assert.equal(input.temporaryRoom, lan);
+        assert.equal(input.community.serverId, serverId);
+        return input.withSend(() => { operation.push('local-session'); return { cutoverDigest: trust.cutoverDigest, policyTrust: trust }; });
+      },
       async findFriendsRelayCommunity(selected) {
         assert.deepEqual(selected, route);
         return communityCurrent ? { serverId, trust } : null;
@@ -90,6 +106,16 @@ async function setup(t, initial = true) {
         });
       },
     },
+    ...(enableLocal && { async confirmTemporaryEnrollment(details) {
+      operation.push('local-confirm');
+      assert.deepEqual(details, { profileId, serverId, origin: lan.origin, tlsFingerprint: lan.tlsFingerprint });
+      return approve ? approve() : true;
+    } }),
+    async probeTemporaryRoom(input) {
+      assert.equal(input.origin, lan.origin);
+      assert.equal(input.tlsFingerprint, lan.tlsFingerprint);
+      return input.withSend(() => { operation.push('local-probe'); return allowedTemporaryProof ? lan : null; });
+    },
     async confirmEnrollment(details) {
       operation.push('confirm');
       assert.deepEqual(details, { profileId, serverId, route });
@@ -99,6 +125,16 @@ async function setup(t, initial = true) {
       assert.equal(input.maxGrantMs, 60_000);
       assert.equal(input.expectedRosterHead, rosterHead);
       if (changeDuringEnrollment) communityCurrent = false;
+      if (input.route === lan) {
+        return input.withCurrentCommunity(async () => {
+          operation.push('local-enroll');
+          const { revision } = await input.admissions.read({ relayId: lan.relayId, deviceId: localDeviceId });
+          const result = await input.admissions.save({ expectedRevision: revision, requireCurrent: input.requireCurrent,
+            result: { origin: lan.origin, relayId: lan.relayId, generationId: lan.generationId, fingerprint: lan.tlsFingerprint,
+              profileId, deviceId: localDeviceId, grantId: 'fixture-admission', expiresAtMs: Date.now() + 30_000 } });
+          return result ? { grantId: 'fixture-admission', reused: result.status === 'unchanged' } : null;
+        });
+      }
       return input.withCurrentRoute(() => input.withCurrentCommunity(() => {
         operation.push('enroll');
         return { grantId: 'test-exact-grant', reused: reuseGrant };
@@ -123,7 +159,14 @@ async function setup(t, initial = true) {
     onChanged(status) { operation.push(status); },
   });
   return {
-    event, operation,
+    event, operation, storage, lan,
+    hasLocalUI: handlers.has('friends-relay-local-enrollment-preview'),
+    previewLocal: (...args) => handlers.get('friends-relay-local-enrollment-preview')(event, ...args),
+    applyLocal: (...args) => handlers.get('friends-relay-local-enrollment-apply')(event, ...args),
+    changeLocalAddress() { address += 'changed'; },
+    removeTemporaryCapability() { allowedTemporaryProof = false; },
+    denyLocal: () => relayPolicy.changeFriendsRelayDenylist({ storage, profileId, relayId: lan.relayId,
+      denied: true, requireCurrent: scope.requireCurrent }),
     preview: (peer = peerProfileId) => handlers.get('friends-relay-enrollment-preview')(event, peer),
     apply: (...args) => handlers.get('friends-relay-enrollment-apply')(event, ...args),
     confirmWith(value) { approve = value; },
@@ -225,4 +268,48 @@ test('non-writer enrollment remains pending without a current, exact roster conf
   changed.linkedDevice();
   assert.deepEqual(await changed.apply(preview.token), { status: 'unavailable' });
   assert.deepEqual(changed.operation, []);
+});
+
+
+test('temporary LAN preview accepts only a joined server ID; one confirmed action persists a private admission', async t => {
+  const disabled = await setup(t, false);
+  assert.equal(disabled.hasLocalUI, false);
+  const f = await setup(t, false, true);
+  assert.deepEqual(await f.previewLocal(f.lan.origin), { status: 'unavailable' });
+  assert.deepEqual(await f.previewLocal('0'.repeat(32)), { status: 'unavailable' });
+  assert.deepEqual(await f.previewLocal(serverId, f.lan.origin), { status: 'unavailable' });
+  const first = await f.previewLocal(serverId);
+  assert.deepEqual(first, { status: 'ready', token: first.token });
+  assert.deepEqual(f.operation, []);
+  assert.deepEqual(await f.apply(first.token), { status: 'unavailable' });
+  assert.deepEqual(await f.applyLocal(first.token, f.lan.origin), { status: 'unavailable' });
+  f.confirmWith(() => { f.blur(); return true; });
+  assert.deepEqual(await f.applyLocal(first.token), { status: 'roster-pending' });
+  assert.deepEqual(f.operation, ['local-confirm', 'local-probe', 'local-session', 'policy', 'local-enroll']);
+  assert.deepEqual(await f.applyLocal(first.token), { status: 'unavailable' });
+  const local = await f.storage.transaction(tx => tx.getState('friends-temp-relay-admission', `${profileId}.${localDeviceId}.${serverId}`));
+  const receipt = JSON.parse(local.toString());
+  assert.equal(receipt.generationId, f.lan.generationId);
+  assert.equal(Object.hasOwn(receipt, 'origin'), false);
+  const ordinary = new publicAdmissions.FriendsRelayAdmissions({ storage: f.storage, profileId });
+  assert.deepEqual(await ordinary.read({ relayId: f.lan.relayId, deviceId: localDeviceId }), { revision: 0, retired: false, result: null });
+});
+
+test('temporary LAN cancellation, changed Community, unqualified capability and denied Relay stop credential handoff', async t => {
+  for (const [label, alter, status, operations] of [
+    ['cancel', f => f.confirmWith(() => false), 'cancelled', ['local-confirm']],
+    ['changed-address', f => f.confirmWith(() => { f.changeLocalAddress(); return true; }), 'unavailable', ['local-confirm']],
+    ['changed-roster', f => f.confirmWith(() => { f.changeRoster(); return true; }), 'unavailable', ['local-confirm']],
+    ['navigate', f => f.confirmWith(() => { f.navigate(); return true; }), 'unavailable', ['local-confirm']],
+    ['capability missing', f => f.removeTemporaryCapability(), 'unavailable', ['local-confirm', 'local-probe']],
+    ['denied Relay', f => f.denyLocal(), 'unavailable', ['local-confirm', 'local-probe']],
+  ]) {
+    await t.test(label, async t => {
+      const f = await setup(t, false, true);
+      const { token } = await f.previewLocal(serverId);
+      await alter(f);
+      assert.deepEqual(await f.applyLocal(token), { status });
+      assert.deepEqual(f.operation, operations);
+    });
+  }
 });

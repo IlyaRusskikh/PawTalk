@@ -771,6 +771,17 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
   registerFriendsRelayEnrollmentIPC({
     ipcMain, authorized, captureForeground, captureDocument: captureCurrentDocument, withSelectionAccess: withRelaySelection,
     identity, devices: relayDevice, rosters: rosterReader, membership: membershipClient,
+    async confirmTemporaryEnrollment({ profileId, serverId, origin, tlsFingerprint }) {
+      const action = t('Подключить временный Relay');
+      const result = await dialog.showMessageBox(win, { type: 'question', title: action,
+        message: t('Профиль Friends будет связан с вашим членством в этом Community для доступа к Relay.'),
+        detail: [t('Адрес Relay') + ' ' + origin, t('ID профиля') + ' ' + profileId,
+          t('ID Community') + ' ' + serverId, t('Отпечаток TLS') + ' ' + tlsFingerprint,
+          t('Очередь Relay хранится в памяти и очищается при закрытии комнаты.')].join('\n'),
+        buttons: [t('Отмена'), action], cancelId: 0, defaultId: 0, noLink: true });
+      await new Promise(resolve => setImmediate(resolve));
+      return result.response === 1;
+    },
     async confirmEnrollment({ profileId, serverId, route }) {
       enrollmentForeground = foregroundRevision;
       const action = t('Запросить допуск к Relay');

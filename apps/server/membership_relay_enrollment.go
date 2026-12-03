@@ -206,6 +206,22 @@ func (s *membershipStore) verifyProtectedRelayEnrollmentCutover(ctx context.Cont
 func (s *membershipStore) readProtectedRelayCutover(ctx context.Context, tx *sql.Tx, schema int, expectedServerID string) (string, error) {
 	var cutover string
 	switch schema {
+	case membershipSchemaVersion:
+		// Protected selfhost uses the original in-memory schema. Only its
+		// live signed bootstrap can mint this process-local activation view.
+		activation := s.temporaryRelayActivation
+		if activation == nil || activation.ServerID != expectedServerID || activation.Binding != s.protectedBinding ||
+			!validHexID(activation.AnchorDigest, 64) || !validHexID(activation.Binding, 64) {
+			return "", errRelayEnrollmentDenied
+		}
+		var anchor string
+		if err := tx.QueryRowContext(ctx, `SELECT digest FROM main.protected_policy_proofs WHERE revision=1`).Scan(&anchor); err != nil {
+			return "", err
+		}
+		if anchor != activation.AnchorDigest {
+			return "", errRelayEnrollmentDenied
+		}
+		cutover = activation.CutoverDigest
 	case protectedDataSchemaVersion:
 		if err := tx.QueryRowContext(ctx, `SELECT json_extract(record,'$.cutoverDigest')
 			FROM main.protected_runtime_activation WHERE id=1 AND json_extract(record,'$.serverId')=?`, expectedServerID).Scan(&cutover); err != nil {

@@ -87,6 +87,38 @@ function protectedNotificationPrefs(state: ProtectedServerState) {
   return { serverId: state.serverId, serverMuted: isServerMuted(state.serverId),
     mutedChannels: state.channels.filter(channel => channel.kind === 'text' && isChannelMuted(state.serverId, channel.id)).map(channel => channel.id) };
 }
+function TemporaryRelayEnrollment({ serverId, address }: Pick<ServerRecord, 'serverId' | 'address'>) {
+  const [status, setStatus] = useState<'idle' | 'working' | 'roster-pending' | 'unavailable'>('idle');
+  const preview = window.desktop?.friendsRelayLocalEnrollmentPreview;
+  const apply = window.desktop?.friendsRelayLocalEnrollmentApply;
+  const localAddress = /^pawtalk:\/\/(?:10\.\d{1,3}\.|172\.(?:1[6-9]|2\d|3[01])\.|192\.168\.)\d{1,3}\.\d{1,3}:\d+\//.test(address);
+  if (!preview || !apply || !localAddress) return null;
+
+  async function enroll() {
+    if (!preview || !apply || status === 'working') return;
+    setStatus('working');
+    try {
+      const request = await preview(serverId);
+      if (request.status !== 'ready') {
+        setStatus('unavailable');
+        return;
+      }
+      const result = await apply(request.token);
+      setStatus(result.status === 'cancelled' ? 'idle' : result.status);
+    } catch {
+      setStatus('unavailable');
+    }
+  }
+
+  return <div>
+    <Button disabled={status === 'working' || status === 'roster-pending'} onClick={() => void enroll()}>
+      {t('Подключить временный Relay')}
+    </Button>
+    {status === 'roster-pending' && <p role="status">{t('Допуск получен. Личные сообщения через этот узел пока недоступны.')}</p>}
+    {status === 'unavailable' && <p role="status">{t('Временный Relay недоступен для этой комнаты.')}</p>}
+  </div>;
+}
+
 export function ServerApp() {
   const language = useLanguage();
   const [protectedStates, setProtectedStates] = useState<Record<string, ProtectedServerState>>({});
@@ -1844,6 +1876,7 @@ export function ServerApp() {
                 {t('Изменить адрес сервера')}
               </Button></div>
               {onlineProtectedServer && <>
+                <TemporaryRelayEnrollment key={selected} serverId={selected} address={record.address}/>
                 <div><Button onClick={() => {
                   setOwnershipServer({ ...onlineProtectedServer, profileId: protectedState.profileId });
                   setModal('protected-ownership');

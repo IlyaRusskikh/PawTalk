@@ -2,7 +2,8 @@
 
 const https = require('node:https');
 const { Readable } = require('node:stream');
-const { openAutomaticRelayTLS } = require('./dm-relay-connection.cjs');
+const { openAutomaticRelayTLS, openExplicitLANRelayTLS } = require('./dm-relay-connection.cjs');
+const { readTemporaryRoomEnrollmentProof } = require('./friends-relay-capabilities.cjs');
 
 const endpoints = new Map([
   ['/api/config', 'GET'], ['/api/v3/session/challenge', 'GET'], ['/api/v3/session/open', 'POST'],
@@ -13,13 +14,15 @@ const unavailable = () => Object.assign(new Error('Friends Relay enrollment unav
 // Every enrollment request uses the checked socket itself. Acquire it before
 // the protected handoff so no DNS lookup or generic agent can later choose a
 // different address for the Community credential.
-async function fetchCheckedFriendsRelayEnrollment(address, options, { requireCurrent, withSend }, openTLS = openAutomaticRelayTLS) {
+async function fetchCheckedFriendsRelayEnrollment(address, options, { requireCurrent, withSend, temporaryRoom }, openTLS = openAutomaticRelayTLS) {
   const { method, signal, pawtalkTLSFingerprint, headers, body } = options;
   const url = new URL(address);
   const expectedMethod = endpoints.get(url.pathname);
   if (!expectedMethod || expectedMethod !== method || url.href !== url.origin + url.pathname ||
       requireCurrent() !== true) throw unavailable();
-  const { socket, origin } = await openTLS(url.origin, pawtalkTLSFingerprint, { signal });
+  if (temporaryRoom !== undefined && !readTemporaryRoomEnrollmentProof(temporaryRoom, url.origin, pawtalkTLSFingerprint)) throw unavailable();
+  const dial = temporaryRoom === undefined ? openTLS : openExplicitLANRelayTLS;
+  const { socket, origin } = await dial(url.origin, pawtalkTLSFingerprint, { signal });
   if (origin !== url.origin || signal?.aborted || requireCurrent() !== true) {
     socket.destroy();
     throw unavailable();
@@ -50,7 +53,8 @@ async function fetchCheckedFriendsRelayEnrollment(address, options, { requireCur
           ...headers, ...(body !== undefined && { 'Content-Length': Buffer.byteLength(body) }),
         } }, response => {
           request.removeListener('close', rejectClosed);
-          if (response.statusCode < 200 || (response.statusCode >= 300 && response.statusCode < 400)) {
+          if ((temporaryRoom !== undefined && response.socket !== socket) || response.statusCode < 200 ||
+              (response.statusCode >= 300 && response.statusCode < 400)) {
             response.destroy();
             reject(unavailable());
             return;

@@ -19,6 +19,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"runtime"
 	"strings"
 	"time"
 )
@@ -67,6 +68,9 @@ func roomCertificateFor(addresses []string, lifetime time.Duration) (tls.Certifi
 
 // Runtime configuration arrives over stdin.
 func selfhost() error {
+	// Give optional Relay initialization less time than the parent's 15-second
+	// readiness budget, leaving time to report an already verified Community.
+	relayStartupDeadline := time.Now().Add(12 * time.Second)
 	var c struct {
 		Port            int
 		MediaPort       int
@@ -80,6 +84,7 @@ func selfhost() error {
 		E2EEKeyID       string
 		Name            string
 		Protected       *protectedSelfhostOwner
+		TemporaryRelay  json.RawMessage
 	}
 	control := json.NewDecoder(os.Stdin)
 	if e := control.Decode(&c); e != nil {
@@ -87,6 +92,10 @@ func selfhost() error {
 	}
 	if c.Port < 1024 || c.Port > 65535 || c.MediaPort < 1024 || c.MediaPort > 65535 || len(c.Secret) < 32 || len(c.Name) > 256 {
 		return fmt.Errorf("invalid selfhost configuration")
+	}
+	temporaryRelayRequested := len(c.TemporaryRelay) > 0 && string(c.TemporaryRelay) != "null"
+	if temporaryRelayRequested && c.Protected == nil {
+		return errRelayHostObservationDenied
 	}
 	media := exec.Command(c.MediaExecutable, "--config", c.MediaConfig)
 	hideWindow(media)
@@ -142,6 +151,7 @@ func selfhost() error {
 	output := json.NewEncoder(os.Stdout)
 	target, _ := url.Parse(cfg.PresenceURL)
 	readyMessage := map[string]any{"fingerprint": fingerprint}
+	var relayControl *temporaryRelayControl
 	var apiHandler http.Handler
 	if c.Protected == nil {
 		go store.runPollClock(ctx)
@@ -160,14 +170,33 @@ func selfhost() error {
 			legacy.ServeHTTP(w, r)
 		})
 	} else {
-		runtime, protectedReady, err := bootstrapProtectedSelfhost(ctx, store, fingerprint, *c.Protected, control, output)
+		protected, protectedReady, err := bootstrapProtectedSelfhost(ctx, store, fingerprint, *c.Protected, control, output)
 		if err != nil {
 			return err
 		}
 		readyMessage["protected"] = protectedReady
-		stopWorkers := runtime.startWorkers(ctx, cfg)
+		var relay *relayMailboxHTTPHandler
+		if temporaryRelayRequested {
+			readyMessage["temporaryRelay"] = temporaryRelayReady{Storage: "unavailable"}
+			relayControl = newTemporaryRelayControl(io.MultiReader(control.Buffered(), os.Stdin), output)
+			if bootstrap, valid := readTemporaryRelayBootstrap(c.TemporaryRelay); runtime.GOOS == "windows" && valid {
+				startupCtx, finishStartup := context.WithDeadline(ctx, relayStartupDeadline)
+				candidate, stopRelay, err := prepareTemporarySelfhostRelay(ctx, startupCtx, protected, protectedReady, bootstrap, relayControl)
+				finishStartup()
+				if err == nil {
+					relay = candidate
+					defer stopRelay()
+					readyMessage["temporaryRelay"] = temporaryRelayReady{RelayID: bootstrap.Binding.RelayID,
+						Generation: bootstrap.Binding.Generation, Storage: "volatile"}
+				}
+			}
+		}
+		stopWorkers := protected.startWorkers(ctx, cfg)
 		defer stopWorkers()
-		apiHandler = runtime.handlerWithVoice(cfg, target)
+		apiHandler = protectedStandaloneHTTPHandler(protected, cfg, target, relay)
+		if relay != nil {
+			apiHandler = restrictTemporarySelfhostRelay(apiHandler)
+		}
 	}
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		host, port, err := net.SplitHostPort(r.Host)
@@ -181,12 +210,20 @@ func selfhost() error {
 	srv := &http.Server{Handler: handler, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, IdleTimeout: time.Minute, MaxHeaderBytes: 8192, TLSConfig: &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{certificate}}}
 	go func() { <-mediaDone; _ = srv.Close() }()
 	// Private parent pipe only: bootstrap never appears in server logs or public status.
-	if e = output.Encode(readyMessage); e != nil {
+	writeReady := output.Encode
+	if relayControl != nil {
+		writeReady = relayControl.encode
+	}
+	if e = writeReady(readyMessage); e != nil {
 		return e
 	}
 	// Parent closes stdin on exit. This also releases listeners after an unexpected parent crash.
 	go func() {
-		_, _ = io.Copy(io.Discard, os.Stdin)
+		if relayControl == nil {
+			_, _ = io.Copy(io.Discard, os.Stdin)
+		} else {
+			<-relayControl.parentDone
+		}
 		// The child media process is terminated by the deferred lifecycle cleanup.
 		_ = srv.Close()
 	}()

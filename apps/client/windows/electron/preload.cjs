@@ -70,6 +70,8 @@ contextBridge.exposeInMainWorld('desktop', {
   applyFriendsRelayChoice: token => ipcRenderer.invoke('friends-relay-choice-apply', token),
   friendsRelayEnrollmentPreview: peerId => ipcRenderer.invoke('friends-relay-enrollment-preview', peerId),
   friendsRelayEnrollmentApply: token => ipcRenderer.invoke('friends-relay-enrollment-apply', token),
+  friendsRelayLocalEnrollmentPreview: serverId => ipcRenderer.invoke('friends-relay-local-enrollment-preview', serverId),
+  friendsRelayLocalEnrollmentApply: token => ipcRenderer.invoke('friends-relay-local-enrollment-apply', token),
   friendsRelayInvitationPreview: code => ipcRenderer.invoke('friends-relay-invitation-preview', code),
   friendsRelayInvitationApply: token => ipcRenderer.invoke('friends-relay-invitation-apply', token),
   readFriendsHistory: (peerId, cursor = null) => ipcRenderer.invoke('friends-history-read', { peerId, cursor }),

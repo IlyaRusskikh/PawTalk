@@ -18,6 +18,7 @@ type standaloneRelayPolicy struct {
 	directRoute         authorizeRelayDirectRoute
 	broker              relayDeviceBroker
 	embeddedBroker      bool // explicitly selected by a qualified launch owner
+	volatileBroker      bool // restricted to a fresh temporary selfhost writer
 	openEmbeddedPayload func(relaypolicy.FriendCodeScope) (standaloneRelayEmbeddedPayload, error)
 	queue               relaypolicy.FriendRequestQueueLimits
 	maxTTL              time.Duration
@@ -151,8 +152,18 @@ func prepareStandaloneRelayForOwner(ctx context.Context, store *membershipStore,
 
 func prepareStandaloneRelay(ctx context.Context, store *membershipStore, binding relayHostBinding, genesis string,
 	secret [32]byte, transport standaloneRelayHostTransport, policy standaloneRelayPolicy) (*relayMailboxHTTPHandler, func(), error) {
+	return prepareStandaloneRelayWithStartup(ctx, ctx, store, binding, genesis, secret, transport, policy)
+}
+
+func prepareStandaloneRelayWithStartup(runtimeCtx, ctx context.Context, store *membershipStore, binding relayHostBinding, genesis string,
+	secret [32]byte, transport standaloneRelayHostTransport, policy standaloneRelayPolicy) (*relayMailboxHTTPHandler, func(), error) {
 	if transport == nil || policy.maxTTL <= 0 || policy.maxInFlight <= 0 ||
 		policy.queue.MaxEnvelopeBytes <= 0 || policy.queue.MaxReservedBytes <= 0 || policy.queue.MaxReservations <= 0 {
+		return nil, nil, errRelayHostObservationDenied
+	}
+	if policy.volatileBroker && (store == nil || store.temporaryRelayActivation == nil || !policy.embeddedBroker ||
+		policy.checkpoint != nil || policy.attachments != nil || policy.resourcePressure != nil ||
+		policy.operatorAccess != nil || policy.invitePolicy != nil || policy.trackGrantActivity) {
 		return nil, nil, errRelayHostObservationDenied
 	}
 	if policy.intakeControl != nil && (policy.pausedIngress != nil || !policy.embeddedBroker) {
@@ -381,14 +392,17 @@ func prepareStandaloneRelay(ctx context.Context, store *membershipStore, binding
 	if policy.embeddedBroker {
 		gate.operations = newRelayOperations(gate.clock())
 	}
-	gate.resourcePressure, stopPressure = startRelayPressureMonitor(ctx, policy.resourcePressure, gate.recordOperation)
-	stopCheckpoint, err := startStandaloneRelayCheckpoint(ctx, mailbox, policy.checkpoint)
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	gate.resourcePressure, stopPressure = startRelayPressureMonitor(runtimeCtx, policy.resourcePressure, gate.recordOperation)
+	stopCheckpoint, err := startStandaloneRelayCheckpoint(runtimeCtx, mailbox, policy.checkpoint)
 	if err != nil {
 		return nil, nil, err
 	}
 	gate.recordOperation(relayOperationStarted, 1)
-	stopRuntimeStatus := startStandaloneRelayRuntimeStatus(ctx, mailbox, policy.checkpoint)
-	stopMaintenance := startStandaloneRelayMaintenance(ctx, mailbox, relayMaintenanceInterval)
+	stopRuntimeStatus := startStandaloneRelayRuntimeStatus(runtimeCtx, mailbox, policy.checkpoint)
+	stopMaintenance := startStandaloneRelayMaintenance(runtimeCtx, mailbox, relayMaintenanceInterval)
 	handler := newRelayMailboxHTTPHandler(mailbox, policy.maxInFlight).(*relayMailboxHTTPHandler)
 	handler.enrollment = policy.enrollment
 	ready = true
@@ -397,7 +411,7 @@ func prepareStandaloneRelay(ctx context.Context, store *membershipStore, binding
 		stopCheckpoint()
 		stopMaintenance()
 		if gate.grantInactivity != nil {
-			closing, finish := context.WithTimeout(context.WithoutCancel(ctx), relayMaintenanceTimeout)
+			closing, finish := context.WithTimeout(context.WithoutCancel(runtimeCtx), relayMaintenanceTimeout)
 			_ = gate.closeGrantInactivity(closing)
 			finish()
 		}
@@ -449,7 +463,16 @@ func prepareStandaloneEmbeddedBroker(ctx context.Context, gate *relayAuthorityGa
 		}
 		return nil, empty, err
 	}
-	broker, err := openEmbeddedRelayBrokerForOwner(ctx, payload.brokerDir, scope, budget, policy.queue.MaxEnvelopeBytes, firstContact, !pinned)
+	var broker *embeddedRelayBroker
+	if policy.volatileBroker {
+		if pinned {
+			payload.close()
+			return nil, empty, errRelayHostObservationDenied
+		}
+		broker, err = openTemporaryEmbeddedRelayBroker(ctx, payload.brokerDir, scope, budget, policy.queue.MaxEnvelopeBytes, firstContact)
+	} else {
+		broker, err = openEmbeddedRelayBrokerForOwner(ctx, payload.brokerDir, scope, budget, policy.queue.MaxEnvelopeBytes, firstContact, !pinned)
+	}
 	if err != nil {
 		payload.close()
 		return nil, empty, err

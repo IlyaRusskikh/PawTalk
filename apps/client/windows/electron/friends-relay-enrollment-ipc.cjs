@@ -3,6 +3,10 @@
 const { randomBytes } = require('node:crypto');
 const { FriendsRelaySelections } = require('./friends-relay-selections.cjs');
 const { FriendsRelayAdmissions } = require('./friends-relay-admissions.cjs');
+const { createLocalRelayEnrollmentAdmissions } = require('./friends-local-relay-admissions.cjs');
+const { sameExplicitLANCommunity } = require('./friends-local-relay-policy.cjs');
+const { probeTemporaryRoomEnrollment } = require('./friends-relay-capabilities.cjs');
+const { captureFriendsRelayPolicy, friendsRelayDeniedFromTransaction } = require('./friends-relay-policy.cjs');
 const { enrollCurrentFriendsDevice } = require('./friends-native-enrollment.cjs');
 const { publishCurrentFriendsRoster } = require('./friends-native-roster-publication.cjs');
 const { refreshCurrentFriendsOwnRoster } = require('./friends-native-own-roster-read.cjs');
@@ -18,8 +22,9 @@ function sameSnapshot(left, right) {
 }
 
 function registerFriendsRelayEnrollmentIPC({ ipcMain, authorized, captureForeground, captureDocument, withSelectionAccess,
-  identity, devices, rosters, membership, confirmEnrollment, onChanged, clock = Date.now,
-  enroll = enrollCurrentFriendsDevice, publish = publishCurrentFriendsRoster, readOwnRoster = refreshCurrentFriendsOwnRoster }) {
+  identity, devices, rosters, membership, confirmEnrollment, confirmTemporaryEnrollment, onChanged, clock = Date.now,
+  enroll = enrollCurrentFriendsDevice, publish = publishCurrentFriendsRoster, readOwnRoster = refreshCurrentFriendsOwnRoster,
+  probeTemporaryRoom = probeTemporaryRoomEnrollment }) {
   let pending;
   let revision = 0;
   let applying = false;
@@ -71,7 +76,7 @@ function registerFriendsRelayEnrollmentIPC({ ipcMain, authorized, captureForegro
 
   ipcMain.handle('friends-relay-enrollment-apply', async (event, token, ...extra) => {
     authorized(event);
-    if (applying || extra.length || typeof token !== 'string' || !pending || pending.token !== token) return unavailable();
+    if (applying || extra.length || typeof token !== 'string' || !pending || pending.temporary || pending.token !== token) return unavailable();
     const { peerProfileId, snapshot, foreground, document, policySignal } = pending;
     pending = undefined;
     applying = true;
@@ -139,6 +144,106 @@ function registerFriendsRelayEnrollmentIPC({ ipcMain, authorized, captureForegro
       const outcome = result ?? unavailable();
       try { onChanged?.(outcome.status); } catch { /* A failed notice cannot change the outcome. */ }
       return outcome;
+    } catch {
+      authorized(event);
+      return unavailable();
+    } finally {
+      applying = false;
+    }
+  });
+
+  if (typeof confirmTemporaryEnrollment !== 'function') return;
+
+  async function inspectLocal(scope, serverId) {
+    const { profileId, localDeviceId: deviceId, requireCurrent } = scope;
+    if (!requireCurrent()) return null;
+    const community = await membership.findJoinedFriendsLocalRelayCommunity(serverId);
+    const root = await identity.get();
+    if (!community || root?.profileId !== profileId || !requireCurrent()) return null;
+    const proofScope = { localProfileId: profileId, pinnedRoot: root.profileKey, deviceId };
+    const nowMs = clock();
+    const proof = await rosters.readStoredProof({ ...proofScope, nowMs });
+    if (!proof || !requireCurrent()) return null;
+    const current = await rosters.readCurrentDevice({ ...proofScope, proof, nowMs });
+    return current && requireCurrent() ? { profileId, deviceId, rosterHead: current.rosterHead, community } : null;
+  }
+
+  function sameLocalEnrollment(left, right) {
+    return right && left.profileId === right.profileId && left.deviceId === right.deviceId &&
+      left.rosterHead === right.rosterHead && sameExplicitLANCommunity(left.community, right.community);
+  }
+
+  ipcMain.handle('friends-relay-local-enrollment-preview', async (event, serverId, ...extra) => {
+    authorized(event);
+    if (applying || extra.length || typeof serverId !== 'string' || serverId.length !== 32 || !/^[a-f0-9]{32}$/.test(serverId)) return unavailable();
+    pending = undefined;
+    const turn = ++revision;
+    try {
+      const foreground = captureForeground();
+      const document = captureDocument(event);
+      const snapshot = await withSelectionAccess(scope => inspectLocal(scope, serverId));
+      foreground();
+      document();
+      authorized(event);
+      if (applying || turn !== revision || !snapshot) return unavailable();
+      const token = randomBytes(16).toString('hex');
+      pending = { temporary: true, token, snapshot, foreground, document };
+      return { status: 'ready', token };
+    } catch {
+      authorized(event);
+      return unavailable();
+    }
+  });
+
+  ipcMain.handle('friends-relay-local-enrollment-apply', async (event, token, ...extra) => {
+    authorized(event);
+    if (applying || extra.length || typeof token !== 'string' || !pending?.temporary || pending.token !== token) return unavailable();
+    const { snapshot, foreground, document } = pending;
+    pending = undefined;
+    applying = true;
+    try {
+      foreground();
+      document();
+      const confirmDocument = captureDocument(event);
+      const { community, profileId, deviceId, rosterHead } = snapshot;
+      const { serverId, origin, tlsFingerprint } = community;
+      const preflight = await withSelectionAccess(scope => inspectLocal(scope, serverId));
+      foreground();
+      confirmDocument();
+      if (!sameLocalEnrollment(snapshot, preflight)) return unavailable();
+      const approved = await confirmTemporaryEnrollment({ profileId, serverId, origin, tlsFingerprint });
+      authorized(event);
+      document();
+      confirmDocument();
+      if (approved !== true) return { status: 'cancelled' };
+      return await withSelectionAccess(async scope => {
+        if (!sameLocalEnrollment(snapshot, await inspectLocal(scope, serverId))) return unavailable();
+        const routePolicy = captureFriendsRelayPolicy(profileId);
+        const signal = AbortSignal.any([AbortSignal.timeout(20000), routePolicy.signal, ...(scope.signal ? [scope.signal] : [])]);
+        const requireCurrent = () => {
+          try { document(); confirmDocument(); } catch { return false; }
+          return !signal.aborted && routePolicy.current() && scope.requireCurrent() === true;
+        };
+        const withCurrentCommunity = work => membership.withCurrentFriendsLocalRelayCommunity(community,
+          () => requireCurrent() ? work() : null);
+        if (!requireCurrent()) return unavailable();
+        const temporaryRoom = await probeTemporaryRoom({ origin, tlsFingerprint, requireCurrent, withSend: withCurrentCommunity, signal });
+        if (!temporaryRoom || !requireCurrent() || await scope.storage.transaction(tx =>
+          friendsRelayDeniedFromTransaction(tx, profileId, temporaryRoom.relayId))) return unavailable();
+        const connection = await membership.openFriendsLocalRelayCommunity({ community, temporaryRoom, requireCurrent,
+          withSend: withCurrentCommunity, signal, clock });
+        if (!connection || connection.cutoverDigest !== community.cutoverDigest ||
+            connection.policyTrust?.anchorDigest !== community.anchorDigest || !requireCurrent()) return unavailable();
+        const policy = await membership.readFriendsRelayEnrollmentPolicy({ connection, route: temporaryRoom,
+          requireCurrent, withSend: withCurrentCommunity, signal, clock });
+        if (!policy || !requireCurrent()) return unavailable();
+        const localAdmissions = createLocalRelayEnrollmentAdmissions({ storage: scope.storage, profileId, deviceId, serverId, route: temporaryRoom, clock });
+        const admissions = { read: localAdmissions.read, save: input => withCurrentCommunity(() => localAdmissions.save(input)) };
+        const grant = await enroll({ identity, devices, rosters, membership, connection, admissions, profileId,
+          route: temporaryRoom, expectedRosterHead: rosterHead, requireCurrent, withCurrentCommunity, signal, clock, ...policy });
+        // LAN roster and delivery have no automatic/public route entry point.
+        return grant && requireCurrent() ? { status: 'roster-pending' } : unavailable();
+      }) ?? unavailable();
     } catch {
       authorized(event);
       return unavailable();

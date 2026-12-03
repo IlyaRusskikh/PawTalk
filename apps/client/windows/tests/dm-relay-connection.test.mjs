@@ -7,7 +7,8 @@ import tls from 'node:tls';
 import test from 'node:test';
 
 const require = createRequire(import.meta.url);
-const { openAutomaticRelayTLS } = require('../electron/dm-relay-connection.cjs');
+const { openAutomaticRelayTLS, openExplicitLANRelayTLS } = require('../electron/dm-relay-connection.cjs');
+const { readExplicitLANCommunityAddress } = require('../electron/friends-local-relay-policy.cjs');
 const { fetchCheckedFriendsRelayEnrollment } = require('../electron/friends-relay-enrollment-fetch.cjs');
 const origin = 'https://relay.pawtalk.dev:18443';
 const certificate = new X509Certificate(tls.rootCertificates[0]);
@@ -85,6 +86,34 @@ test('enrollment starts no credential-bearing handoff for a private DNS answer o
   assert.equal(dial.mock.callCount(), 1);
   assert.equal(socket.destroy.mock.callCount(), 1);
   assert.equal(withSend.mock.callCount(), 0);
+});
+
+test('explicit LAN TLS permits only the same pinned RFC1918 literal, requires TLS 1.3 and performs no DNS lookup', async t => {
+  const address = '192.168.10.2';
+  const origin = `https://${address}:7443`;
+  const lookup = t.mock.method(dns, 'lookup', () => assert.fail('literal LAN must not resolve DNS'));
+  let negotiated = 'TLSv1.3';
+  const { socket, dial } = fakeHandshake(t, certificate.raw, socket => {
+    socket.remoteAddress = address;
+    socket.getProtocol = () => negotiated;
+    queueMicrotask(() => socket.emit('secureConnect'));
+  });
+  for (const host of ['127.0.0.1', '169.254.169.254', '100.64.1.1', '8.8.8.8', 'relay.pawtalk.dev', '192.168.010.2']) {
+    assert.equal(readExplicitLANCommunityAddress(`pawtalk://${host}:7443/${pin}/v3`), null);
+    await assert.rejects(openExplicitLANRelayTLS(`https://${host}:7443`, pin), { code: 'DM_RELAY_NON_PUBLIC' });
+  }
+  assert.equal(dial.mock.callCount(), 0);
+  assert.deepEqual(readExplicitLANCommunityAddress(`pawtalk://${address}:7443/${pin}/v3`), { origin, tlsFingerprint: pin });
+  assert.equal(readExplicitLANCommunityAddress(`pawtalk://${address}:7443/${pin}/v3#anything`), null);
+  await assert.rejects(openAutomaticRelayTLS(origin, pin), { code: 'DM_RELAY_NON_PUBLIC' });
+  const result = await openExplicitLANRelayTLS(origin, pin);
+  assert.deepEqual(result, { socket, origin });
+  assert.deepEqual(dial.mock.calls[0].arguments[0], { host: address, port: 7443, servername: undefined,
+    minVersion: 'TLSv1.3', ALPNProtocols: ['http/1.1'], family: 4, rejectUnauthorized: false });
+  negotiated = 'TLSv1.2';
+  await assert.rejects(openExplicitLANRelayTLS(origin, pin), { code: 'DM_RELAY_TLS_CLOSED' });
+  assert.equal(socket.destroy.mock.callCount(), 1);
+  assert.equal(lookup.mock.callCount(), 0);
 });
 
 test('redoes lookup for each connection and never hands over a socket with a changed pin', async t => {
