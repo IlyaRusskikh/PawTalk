@@ -421,6 +421,10 @@ func TestRelayOwnDeviceSyncNativeElectronHTTPS(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	// The separate Electron process uses real time. Once the fixture is
+	// seeded, both server clocks must advance for each fresh TLS challenge.
+	fixture.base.gate.clock = time.Now
+	fixture.base.gate.runtime.clock = time.Now
 	fixture.mailbox.signalPreKeys = &relaySignalPreKeyPolicy{maxTotal: 8, maxPerDevice: 4}
 	handler := newRelayMailboxHTTPHandler(fixture.mailbox, 8)
 	var submitLost, ackLost atomic.Bool

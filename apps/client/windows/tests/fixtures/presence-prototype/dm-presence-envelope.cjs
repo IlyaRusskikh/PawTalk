@@ -1,14 +1,14 @@
 'use strict';
 
-const { copyDMAddress } = require('./dm-message-delivery.cjs');
+const { copyDMAddress } = require('../../../electron/dm-message-delivery.cjs');
+
+const { readDMPresenceBody: readBody } = require('../../../electron/presence/dm-presence-observation.cjs');
 
 const dmPresenceKind = 'friends-presence';
 const dmPresencePayloadCeiling = 1024;
-const publicStatuses = new Set(['available', 'away', 'dnd', 'offline']);
 const localModes = new Set(['available', 'away', 'dnd', 'invisible']);
 const identifier = /^[a-f0-9]{64}(?![\s\S])/;
 const isId = value => typeof value === 'string' && identifier.test(value);
-const positive = value => Number.isSafeInteger(value) && value > 0;
 const bodyFields = ['sequence', 'observedAtMs', 'expiresAtMs', 'status'];
 const bindingFields = ['originAuthorization', 'recipientAuthorization'];
 const invalid = () => Object.assign(new Error('Invalid Friends presence envelope'), { code: 'DM_PRESENCE_ENVELOPE_INVALID' });
@@ -16,15 +16,6 @@ const invalid = () => Object.assign(new Error('Invalid Friends presence envelope
 function exact(value, fields) {
   return value !== null && typeof value === 'object' && !Array.isArray(value) &&
     Reflect.ownKeys(value).length === fields.length && fields.every(field => Object.hasOwn(value, field));
-}
-
-function readBody(body) {
-  const hasActivity = body != null && Object.hasOwn(body, 'lastActivityAtMs');
-  if (!exact(body, hasActivity ? [...bodyFields, 'lastActivityAtMs'] : bodyFields)) throw invalid();
-  const { sequence, observedAtMs, expiresAtMs, status, lastActivityAtMs } = body;
-  if (![sequence, observedAtMs, expiresAtMs].every(positive) || expiresAtMs <= observedAtMs ||
-      !publicStatuses.has(status) || (hasActivity && (!positive(lastActivityAtMs) || lastActivityAtMs > observedAtMs))) throw invalid();
-  return { sequence, observedAtMs, expiresAtMs, status, ...(hasActivity && { lastActivityAtMs }) };
 }
 
 function encodeDMPresenceEnvelope(inputAddress, inputBody, binding) {

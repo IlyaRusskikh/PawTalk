@@ -79,11 +79,13 @@ function packetBytes(encoded) {
   return result;
 }
 
-function readSent(row, publisher) {
+function readSent(row, publisher, activity) {
+  const savedActivityPolicy = activity && row != null && Object.hasOwn(row, 'activityPolicyRevision');
   if (!exact(row, ['version', 'binding', 'operationId', 'envelopeId', 'expiresAtMs', 'revision', 'bodyDigest', 'ciphertext', 'accepted',
-    ...(publisher ? ['page', 'chainDigest'] : [])]) ||
+    ...(publisher ? ['page', 'chainDigest'] : []), ...(savedActivityPolicy ? ['activityPolicyRevision'] : [])]) ||
       row.version !== 1 || ![row.binding, row.envelopeId, row.bodyDigest].every(isId) || !isOperation(row.operationId) ||
       !positive(row.expiresAtMs) || !positive(row.revision) || (publisher && (!positive(row.page) || !isId(row.chainDigest))) ||
+      (savedActivityPolicy && !positive(row.activityPolicyRevision)) ||
       typeof row.accepted !== 'boolean') throw invalid();
   packetBytes(row.ciphertext);
   return row;
@@ -187,7 +189,7 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
   const receivedRow = row => readReceived(row, historyScope, pin, presence);
   const binding = presence ? digest(signatureFrame('pawtalk-friends-own-presence-queue-v1', contextDigest(context),
     presenceChange.kind, publisher ? '' : ownPresenceAuthorizationDigest(presencePolicy.authorization))) : contextDigest(context);
-  const sentRow = row => readSent(row, publisher);
+  const sentRow = row => readSent(row, publisher, activity);
   let last = 0;
 
   function current(deadline = context.expiresAtMs) {
@@ -407,7 +409,8 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
             throw invalid();
           }
           await writeState(tx, outbox, key, { version: 1, binding, operationId, envelopeId, expiresAtMs, revision, bodyDigest,
-            ciphertext: packet.toString('base64'), accepted: false, ...(publisher && { page: snap.page, chainDigest: snap.chainDigest }) });
+            ciphertext: packet.toString('base64'), accepted: false, ...(publisher && { page: snap.page, chainDigest: snap.chainDigest }),
+            ...(activity && { activityPolicyRevision: snap.policyRevision }) });
           return { status: 'staged', revision };
         } finally {
           plaintext.fill(0);
@@ -554,6 +557,13 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
       }
       const accepted = await transfer(transport, 'submit', { ...reference, ciphertext }, signal, row.expiresAtMs, async tx => {
         if (!await exactQueued(tx)) return false;
+        if (activity && row.activityPolicyRevision !== undefined) {
+          // A newer action can supersede the observation, but it does not
+          // invalidate a fresh queued packet under the same confirmed policy.
+          // Retry the stored bytes before advancing the shared Signal session.
+          const plan = await activityPlan(tx);
+          return plan?.report.policyRevision === row.activityPolicyRevision;
+        }
         if (presence) {
           const currentBody = publisher ? await handoff.capture(tx, row.page) : await readPresenceForSend(tx, row.operationId, row.expiresAtMs);
           return currentBody !== null && digest(JSON.stringify(currentBody)) === row.bodyDigest;

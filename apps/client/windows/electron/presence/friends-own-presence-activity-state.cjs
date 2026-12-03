@@ -4,7 +4,7 @@ const { createHash } = require('node:crypto');
 const { readOwnDeviceSyncContext, sameOwnDeviceSyncContext, readOwnDeviceSyncAuthority } = require('../friends-own-device-sync-authority.cjs');
 const { readSignedRosterDevice } = require('../dm-roster-reader.cjs');
 const { friendsProfileIdForRoot } = require('../friends-root-public.cjs');
-const { aggregateDMPresence } = require('../dm-presence-state.cjs');
+const { aggregateDMPresence } = require('./dm-presence-observation.cjs');
 const { isFriendsOwnPresencePolicy } = require('./friends-own-presence-policy.cjs');
 const { ownPresenceAuthorizationDigest, readOwnPresenceActivity,
   decodeOwnPresenceActivityEnvelope } = require('./dm-own-presence-policy-envelope.cjs');
@@ -198,6 +198,10 @@ function createFriendsOwnPresenceActivityState({ policy, maxAgeMs, maxFutureSkew
     const currentRecord = compare(record, confirmed.revision) === 0;
     const rows = new Map(currentRecord ? record.reports : []);
     const candidates = [];
+    // Persist expiry for previously accepted reports even if their route is
+    // already gone. Only the live candidates below contribute to a projection.
+    const storedDeadlines = [...rows].filter(([deviceId]) => eligible.has(deviceId))
+      .map(([, row]) => ({ body: row.report, deadline: row.report.expiresAtMs }));
     async function addCandidate(report, route) {
       if (report.policyRevision !== confirmed.revision ||
           report.expiresAtMs - report.observedAtMs > maxAgeMs ||
@@ -222,7 +226,8 @@ function createFriendsOwnPresenceActivityState({ policy, maxAgeMs, maxFutureSkew
     let now = policy.assertPublicationCurrent(requireCurrent);
     if (now < checkedAt) return unavailable;
     let floor = record?.observedAtMs ?? 0;
-    const crossesBoundary = at => candidates.some(({ body, deadline }) => deadline <= at && deadline > floor ||
+    const deadlines = [...storedDeadlines, ...candidates];
+    const crossesBoundary = at => deadlines.some(({ body, deadline }) => deadline <= at && deadline > floor ||
       Object.hasOwn(body, 'lastActivityAtMs') && at - body.lastActivityAtMs > maxActivityAgeMs &&
         floor - body.lastActivityAtMs <= maxActivityAgeMs);
     let returnedAt;

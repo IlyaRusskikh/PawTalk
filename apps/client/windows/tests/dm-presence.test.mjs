@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { decodeDMPresenceEnvelope, dmPresencePayloadCeiling, encodeDMPresenceEnvelope,
-  projectDMLocalPresence } from '../electron/dm-presence-envelope.cjs';
-import { createDMPresenceState } from '../electron/dm-presence-state.cjs';
+  projectDMLocalPresence } from './fixtures/presence-prototype/dm-presence-envelope.cjs';
+import { createDMPresenceState } from './fixtures/presence-prototype/dm-presence-state.cjs';
 
 const id = digit => digit.repeat(64);
 const profileId = id('1');

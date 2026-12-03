@@ -116,6 +116,8 @@ Commits `3d6c9eff`, `9d7f4c8f` and `c5d890b8` connect confirmed local Paw activi
 
 On source snapshot SHA256 `907d7585fab40f528bbed7e856da40ea656a5c260367c31dee1db265653fa8a9`, Linux container checks passed: own presence workflow 16/16, Friends history IPC 48/48, presence activity 4/4, Main syntax (all exit 0). The workflow uses synthetic delivery/storage and signed roster fixtures; it verifies authorization, queue retry, acknowledgement and disabled configuration, not native Signal, SQLCipher, or a live Relay. The restored Codex aggregation tests also passed 6/6 at `9d7f4c8f`. Native three-device qualification, guarded external aggregate publication, renderer integration, and independent review remain open; no acceptance is inferred from these checks.
 
+The review of `6fb49d35` through `bec050b9` moved the superseded presence implementations under test fixtures and retained their coverage. The installed client packages the shared parser and private aggregator with the designated-publisher implementation. The activity queue can retry a fresh packet under the same confirmed policy after newer activity, using the original ciphertext. A missing route no longer prevents recording expiry of an accepted report. The three-device fixture uses real Signal and SQLCipher with a disposable in-memory mailbox. Publishing the aggregate to contacts and stock activation remain open.
+
 ## External architecture reviews and decisions
 
 | Review | Applied boundary and remaining gate |

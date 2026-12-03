@@ -1,8 +1,10 @@
 'use strict';
 
 const { createHash } = require('node:crypto');
-const { copyDMAddress } = require('./dm-message-delivery.cjs');
+const { copyDMAddress } = require('../../../electron/dm-message-delivery.cjs');
 const { decodeDMPresenceEnvelope, readDMPresenceBody } = require('./dm-presence-envelope.cjs');
+
+const { aggregateDMPresence } = require('../../../electron/presence/dm-presence-observation.cjs');
 
 const headNamespace = 'dm-presence-head';
 const clockNamespace = 'dm-presence-clock';
@@ -81,19 +83,6 @@ async function writeRecord(tx, namespace, key, record) {
   } finally {
     encoded.fill(0);
   }
-}
-
-// Shared projection for already qualified, distinct device observations. The
-// caller supplies the complete eligible roster size, including missing reports.
-function aggregateDMPresence(fresh, eligibleCount, now, maxActivityAgeMs) {
-  const status = fresh.some(body => body.status === 'dnd') ? 'dnd'
-    : fresh.some(body => body.status === 'available') ? 'available'
-      : fresh.some(body => body.status === 'away') ? 'away'
-        : fresh.length > 0 && fresh.length === eligibleCount && fresh.every(body => body.status === 'offline') ? 'offline' : 'unavailable';
-  if (status === 'unavailable') return unavailable;
-  const recentActivity = fresh.filter(body => body.lastActivityAtMs <= now && now - body.lastActivityAtMs <= maxActivityAgeMs);
-  const lastActivityAtMs = Math.max(0, ...recentActivity.map(body => body.lastActivityAtMs));
-  return { status, ...(lastActivityAtMs && { lastActivityAtMs }) };
 }
 
 // This stores only observations already established by a trusted Signal lane.

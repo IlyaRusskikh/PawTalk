@@ -1,6 +1,6 @@
 'use strict';
 
-const { readOwnDeviceSyncAuthority } = require('./friends-own-device-sync-authority.cjs');
+const { readOwnDeviceSyncAuthority } = require('../../../electron/friends-own-device-sync-authority.cjs');
 const { readOwnPresenceAuthorization, ownPresenceAuthorizationDigest, readOwnPresencePolicy,
   decodeOwnPresencePolicyEnvelope } = require('./dm-own-presence-policy-envelope.cjs');
 

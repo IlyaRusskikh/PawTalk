@@ -115,6 +115,8 @@ async function dispatchFriendsOwnPresence({ api, storage, provider, forward, rev
     if (plan && current()) {
       const transport = await openTransport(send);
       if (transport && current()) {
+        const pending = await outbox.sendPending({ transport, signal });
+        if (!current() || pending.status === 'retry' || pending.status === 'relay-accepted') return;
         const result = await outbox.stagePresenceChange(plan);
         if (result.status === 'staged' || result.status === 'already-staged') await outbox.sendPending({ transport, signal });
       }

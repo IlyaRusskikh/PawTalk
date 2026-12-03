@@ -499,6 +499,25 @@ test('aggregate records every expiry crossed during a protected clock update', a
     'expiry observed during the first clock write cannot revive after restart');
 });
 
+test('aggregate retires stored reports after their route has gone', async () => {
+  const f = await activityFixture();
+  const writer = f.open('sender');
+  assert.equal((await writer.confirm({ expectedRevision: 0, mode: 'available', shareLastActivity: false,
+    requireCurrent: active })).status, 'confirmed');
+  const remote = { policyRevision: 1, sequence: 1, observedAtMs: start + 10, expiresAtMs: start + 80, status: 'available' };
+  f.setNow(start + 10);
+  assert.deepEqual(await f.stage(remote), { status: 'applied' });
+  assert.deepEqual(await f.project(), { status: 'available', expiresAtMs: start + 80 });
+  f.setNow(start + 80);
+  assert.deepEqual(await f.project(undefined, { capabilities: [] }), unavailable);
+  f.setNow(start + 79);
+  f.reopen();
+  const capability = await f.acquire('recipient', f.context);
+  assert.ok(capability);
+  assert.deepEqual(await f.project(undefined, { capabilities: [capability] }), unavailable,
+    'a missing route during expiry must not revive the accepted report after restart');
+});
+
 test('secondary Paw activity uses confirmed policy, exact action time and a durable sequence across restart', async () => {
   const f = await fixture();
   let replica = f.open('recipient');
@@ -720,6 +739,40 @@ test('private activity lane preserves exact retry, sequence and receipt guards a
   assert.equal(await sender.planPresenceActivity(), null);
   assert.deepEqual(await sender.sendPending({ transport: nextMailbox.sender }), unavailable);
   assert.equal(nextMailbox.submits.length, before, 'a retired observation cannot start a send');
+});
+
+test('a newer action does not block the exact retry of fresh queued activity', async () => {
+  const f = await fixture();
+  const writer = f.open('sender');
+  const replica = f.open('recipient');
+  const requireCurrent = active;
+  const confirmed = { revision: 1, mode: 'available', shareLastActivity: true };
+  assert.equal((await writer.confirm({ expectedRevision: 0, mode: confirmed.mode, shareLastActivity: true,
+    requireCurrent })).status, 'confirmed');
+  assert.deepEqual(await f.receive(replica, confirmed), { status: 'applied' });
+  const context = { ...f.context, senderDeviceId: f.reader.deviceId, recipientDeviceId: f.writer.deviceId, routeRevision: 2 };
+  const storage = syntheticActivityDelivery(f.readerStorage);
+  const capability = await f.acquire('sender', context);
+  const limits = { maxAgeMs: 100, maxActivityAgeMs: 20, maxFutureSkewMs: 5 };
+  const createSender = () => createDMOwnDeviceSync({ api: { CiphertextMessageType: { Whisper: 2 } }, storage,
+    clock: f.clock, capability, presenceChange: { kind: 'activity', policy: f.open('recipient'), requireCurrent, limits } });
+  const capture = offset => replica.recordLocalActivity({ activityAtMs: start + offset,
+    maxAgeMs: 100, maxActivityAgeMs: 20, requireCurrent });
+  const mailbox = syntheticActivityMailbox(context);
+  f.setNow(start + 10);
+  await capture(10);
+  const original = createSender();
+  assert.deepEqual(await original.stagePresenceChange(await original.planPresenceActivity()), { status: 'staged', revision: 1 });
+  assert.deepEqual(await original.sendPending({ transport: mailbox.sender }), { status: 'retry' });
+  f.setNow(start + 12);
+  await capture(12);
+  const reopened = createSender();
+  const newer = await reopened.planPresenceActivity();
+  assert.deepEqual(await reopened.stagePresenceChange(newer), unavailable);
+  assert.deepEqual(await reopened.sendPending({ transport: mailbox.sender }), { status: 'relay-accepted', revision: 1 });
+  assert.deepEqual(mailbox.submits[0], mailbox.submits[1]);
+  assert.deepEqual(await reopened.stagePresenceChange(newer), { status: 'staged', revision: 2 });
+  assert.deepEqual(await reopened.sendPending({ transport: mailbox.sender }), { status: 'relay-accepted', revision: 2 });
 });
 
 test('explicit activity opt-in captures trusted Paw action and dispatches it to the designated publisher (synthetic delivery)', async () => {

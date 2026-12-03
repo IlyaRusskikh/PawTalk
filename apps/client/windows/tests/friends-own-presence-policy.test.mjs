@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { createHash, generateKeyPairSync, sign } from 'node:crypto';
 import test from 'node:test';
-import { decodeOwnPresencePolicyEnvelope, encodeOwnPresencePolicyEnvelope } from '../electron/dm-own-presence-policy-envelope.cjs';
-import { createFriendsOwnPresencePolicy } from '../electron/friends-own-presence-policy.cjs';
+import { decodeOwnPresencePolicyEnvelope, encodeOwnPresencePolicyEnvelope } from './fixtures/presence-prototype/dm-own-presence-policy-envelope.cjs';
+import { createFriendsOwnPresencePolicy } from './fixtures/presence-prototype/friends-own-presence-policy.cjs';
 import { createFriendsOwnDeviceSyncAuthority, readOwnDeviceSyncAuthority } from '../electron/friends-own-device-sync-authority.cjs';
 import { friendsProfileIdForRoot } from '../electron/friends-root-public.cjs';
 import { signFriendsSignalIdentityProof } from '../electron/friends-signal-identity.cjs';

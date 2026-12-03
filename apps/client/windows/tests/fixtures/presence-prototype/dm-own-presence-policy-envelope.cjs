@@ -1,8 +1,8 @@
 'use strict';
 
 const { createHash } = require('node:crypto');
-const { signatureFrame } = require('../../../../shared/framing.mjs');
-const { readOwnDeviceSyncContext } = require('./friends-own-device-sync-authority.cjs');
+const { signatureFrame } = require('../../../../../../shared/framing.mjs');
+const { readOwnDeviceSyncContext } = require('../../../electron/friends-own-device-sync-authority.cjs');
 
 const kind = 'own-presence-policy';
 const ceiling = 1024;

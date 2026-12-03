@@ -3,7 +3,7 @@
 const { createHash } = require('node:crypto');
 const { signatureFrame } = require('../../../../../shared/framing.mjs');
 const { readOwnDeviceSyncContext } = require('../friends-own-device-sync-authority.cjs');
-const { readDMPresenceBody } = require('../dm-presence-envelope.cjs');
+const { readDMPresenceBody } = require('./dm-presence-observation.cjs');
 
 const kind = 'own-presence-policy';
 const requestKind = 'own-presence-request';
