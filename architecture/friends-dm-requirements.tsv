@@ -140,7 +140,7 @@ requirement	dag_area	status	verification_reference	revision
 В139	A0, A7, A8	partial	E-28, E-38, E-46	-
 В140	A0, A6, A8	partial	E-29, E-30, E-39	-
 В141	A0, A7, A8	partial	E-28, E-38, E-46	-
-В142	A0, A7, A8	partial	E-439, E-444, E-445, E-446	8f74b1c6, cf00fbe, ee96683c
+В142	A0, A7, A8	partial	E-439, E-444, E-445, E-446, E-660	8f74b1c6, cf00fbe, ee96683c, b0339267
 В143	A4, A8	open	-	-
 В144	A4, A8	open	-	-
 В145	A1, A8	partial	E-35, E-43, E-452, E-458	-
