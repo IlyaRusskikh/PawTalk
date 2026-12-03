@@ -983,7 +983,10 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
     ...(requestSiblingConsent && { trackSiblingConsentRequests: true }),
     ...(enableSiblingReceiptRecovery && { recoverSiblingReceipts: true }) }),
     ...textPort, ...deliveryWorkers,
-    ...(files && { fileOutbox: files.fileOutbox }),
+    ...(files && { fileOutbox: Object.freeze({ ...files.fileOutbox,
+      ...(typeof consent.withTextRoster === 'function' && {
+        withGalleryAudience: (input, work) => consent.withTextRoster(input, work),
+      }) }) }),
     ...(interactiveOutbox && { interactiveOutbox, interactiveHistoryLimits: interactive.limits.journal }),
     ...(profileOutbox && { profileExchange: Object.freeze({ ...profileOutbox, read: readPeerProfile,
       ...(contactPresenceOutbox && { readPresence: readPeerPresence, stagePresence: contactPresenceOutbox.stage,

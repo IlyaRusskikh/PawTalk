@@ -20,9 +20,12 @@ const namespace = 'dm-outgoing-file-intent';
 const locatorNamespace = 'dm-outgoing-file-locator';
 const recoveryNamespace = 'dm-file-recovery';
 const galleryAudienceNamespace = 'dm-outgoing-gallery-audience';
+const galleryDeliveryNamespace = 'dm-outgoing-gallery-delivery';
 const maxIntents = 128;
 const maxIntentBytes = 16 * 1024;
 const maxAttempts = 10;
+const maxGalleryRecipients = 10;
+const maxGalleryAttempts = 2 * maxGalleryRecipients;
 const mediaPrefixBytes = 64 * 1024;
 const isId = value => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
 const positive = value => Number.isSafeInteger(value) && value > 0;
@@ -71,7 +74,8 @@ async function readIntent(tx, profileId, fileId) {
   const input = JSON.parse(raw.toString('utf8'));
   const { deviceId, originAuthorization, peerId, pairRevision, messageId, sentAtMs, attempts, cycleId, recoveryDeviceId, group, retired } = input ?? {};
   if (![deviceId, originAuthorization, peerId, messageId].every(isId) || peerId === profileId ||
-      !positive(pairRevision) || !positive(sentAtMs) || !Array.isArray(attempts) || attempts.length > maxAttempts ||
+      !positive(pairRevision) || !positive(sentAtMs) || !Array.isArray(attempts) ||
+      attempts.length > (group === undefined ? maxAttempts : maxGalleryAttempts) ||
       (cycleId !== undefined && !isId(cycleId)) || (recoveryDeviceId !== undefined &&
         (!isId(recoveryDeviceId) || !cycleId)) || (retired !== undefined && retired !== true)) throw unavailable();
   const intent = { deviceId, originAuthorization, peerId, pairRevision, messageId, sentAtMs, attempts: attempts.map(normalizeAttempt),
@@ -328,7 +332,8 @@ async function retryFriendsFileIntent({ storage, directory, profileId, peerId, m
     const at = check();
     if (!await isCurrentPair(tx, storage, profileId, peerId, expectedPairRevision, at)) return null;
     const history = await tx.readOutgoingHistory({ ...logical, nowMs: at });
-    return history?.attachment && history.deliveryStatus === 'expired' ? history : null;
+    if (!history?.attachment || history.deliveryStatus !== 'expired' || await readDMOutgoingGalleryDelivery(tx, logical)) return null;
+    return history;
   };
   const linked = await storage.transaction(async tx => {
     if (!await eligible(tx)) return null;
@@ -460,6 +465,64 @@ async function readStoredDMOutgoingFileGroup(tx, selection) {
   return (await readLocatedFileIntent(tx, selection))?.intent.group ?? null;
 }
 
+async function readGalleryDeliveryMarker(tx, key) {
+  const saved = await tx.getState(galleryDeliveryNamespace, key);
+  if (saved === null) return 'pending';
+  if (saved.length !== 1 || (saved[0] !== 1 && saved[0] !== 2)) throw unavailable();
+  return saved[0] === 1 ? 'waiting' : 'audience-changed';
+}
+
+async function readDMOutgoingGalleryDelivery(tx, selection) {
+  const { intent } = await readLocatedFileIntent(tx, selection) ?? {};
+  if (!intent?.group) return null;
+  if (intent.retired && !await hasActiveGalleryMembers(tx, selection.profileId, selection.peerId, intent.group)) return null;
+  return readGalleryDeliveryMarker(tx, `${selection.profileId}.${intent.group.groupId}`);
+}
+
+async function hasActiveGalleryMembers(tx, profileId, peerId, group) {
+  for (const { messageId } of group.members) {
+    const member = await readLocatedFileIntent(tx, { profileId, peerId, messageId });
+    if (member?.intent.group?.groupId === group.groupId && !member.intent.retired) return true;
+  }
+  return false;
+}
+
+async function clearSettledGalleryDelivery(tx, profileId, { peerId, group }) {
+  if (!group) return;
+  const key = `${profileId}.${group.groupId}`;
+  if (await tx.getState(galleryDeliveryNamespace, key) !== null && !await hasActiveGalleryMembers(tx, profileId, peerId, group)) {
+    await tx.removeState(galleryDeliveryNamespace, key);
+  }
+}
+
+async function observeDMOutgoingGalleryDelivery(tx, { profileId, peerId, messageId, cycleId, outcome, deviceIds, requireCurrent }) {
+  if (requireCurrent() !== true || !['pending', 'waiting', 'verify-audience'].includes(outcome)) return null;
+  const selected = await readLocatedFileIntent(tx, { profileId, peerId, messageId });
+  const intent = selected?.intent;
+  if (!intent?.group || intent.retired || (intent.cycleId ?? selected.fileId) !== cycleId || requireCurrent() !== true) return null;
+  const key = `${profileId}.${intent.group.groupId}`;
+  const previous = await readGalleryDeliveryMarker(tx, key);
+  let next = outcome;
+  if (outcome === 'verify-audience') {
+    if (!Array.isArray(deviceIds) || !deviceIds.length || deviceIds.length > maxGalleryRecipients ||
+        deviceIds.some(id => !isId(id)) || new Set(deviceIds).size !== deviceIds.length) return null;
+    const pinned = await tx.getState(galleryAudienceNamespace, key);
+    if (pinned === null || requireCurrent() !== true) return null;
+    const original = decodeGalleryAudience(pinned);
+    const current = new Set(deviceIds);
+    next = original.length !== current.size || original.some(id => !current.has(id)) ? 'audience-changed'
+      : previous === 'audience-changed' ? 'waiting' : previous;
+  } else if (outcome === 'waiting' && previous === 'audience-changed') {
+    return previous;
+  }
+  if (next !== previous) {
+    if (next === 'pending') await tx.removeState(galleryDeliveryNamespace, key);
+    else await tx.putState(galleryDeliveryNamespace, key, Buffer.of(next === 'waiting' ? 1 : 2));
+  }
+  if (requireCurrent() !== true) throw unavailable();
+  return next;
+}
+
 async function hasActiveFriendsFileCycle(tx, profileId, fileId, cycleId) {
   const intent = await readIntent(tx, profileId, fileId);
   return !!intent && !intent.retired && (intent.cycleId ?? fileId) === cycleId;
@@ -483,34 +546,12 @@ async function listFriendsFileIntents({ storage, profileId, deviceId, cursor = n
 // All members must address the same devices. A later roster or route lookup
 // cannot move just the remaining members to a different device set.
 function decodeGalleryAudience(saved) {
-  if (saved.length > maxAttempts * 67 + 2) throw unavailable();
+  if (saved.length > maxGalleryRecipients * 67 + 2) throw unavailable();
   const devices = JSON.parse(saved.toString('utf8'));
-  if (!Array.isArray(devices) || devices.length < 1 || devices.length > maxAttempts ||
+  if (!Array.isArray(devices) || devices.length < 1 || devices.length > maxGalleryRecipients ||
       devices.some((id, index) => !isId(id) || index > 0 && id <= devices[index - 1]) ||
       !saved.equals(Buffer.from(JSON.stringify(devices)))) throw unavailable();
   return devices;
-}
-
-async function retainFriendsGalleryAudience({ storage, profileId, fileId, cycleId, deviceIds, requireCurrent }) {
-  if (![profileId, fileId, cycleId].every(isId) || !Array.isArray(deviceIds) ||
-      deviceIds.length < 1 || deviceIds.length > maxAttempts || !deviceIds.every(isId) ||
-      new Set(deviceIds).size !== deviceIds.length || requireCurrent() !== true) return false;
-  const targets = [...deviceIds].sort();
-  return storage.transaction(async tx => {
-    const intent = await readIntent(tx, profileId, fileId);
-    if (!intent?.group || intent.retired || (intent.cycleId ?? fileId) !== cycleId || requireCurrent() !== true) return false;
-    const key = `${profileId}.${intent.group.groupId}`;
-    const saved = await tx.getState(galleryAudienceNamespace, key);
-    const encoded = Buffer.from(JSON.stringify(targets));
-    if (saved === null) {
-      if (intent.recoveryDeviceId) return false;
-      await tx.insertState(galleryAudienceNamespace, key, encoded);
-    } else if (intent.recoveryDeviceId) {
-      if (targets.length !== 1 || targets[0] !== intent.recoveryDeviceId || !decodeGalleryAudience(saved).includes(targets[0])) return false;
-    } else if (!saved.equals(encoded)) return false;
-    if (requireCurrent() !== true) throw unavailable();
-    return true;
-  }, () => { if (requireCurrent() !== true) throw unavailable(); });
 }
 
 async function settledFriendsGalleryAudience(tx, profileId, intent, at) {
@@ -530,6 +571,20 @@ async function settledFriendsGalleryAudience(tx, profileId, intent, at) {
   return expired ? 'expired' : 'delivered';
 }
 
+async function selectFileAttempt(tx, { profileId, deviceId, intent, selected, at }) {
+  const delivered = await tx.findOutgoingFileDeliveredAddress({ profileId, peerId: intent.peerId, messageId: intent.messageId,
+    recipientDeviceId: selected.deviceId });
+  if (delivered) return { address: delivered, delivered: true };
+  const sameDevice = intent.attempts.filter(item => item.deviceId === selected.deviceId);
+  if (sameDevice.length && sameDevice.every(item => at >= item.expiresAtMs)) return { expired: true };
+  const previous = sameDevice.find(item => item.relayId === selected.relayId && item.generationId === selected.generationId &&
+    item.recipientAuthorization === selected.recipientAuthorization);
+  const attempt = previous ?? selected;
+  if (attempt.expiresAtMs <= at) return null;
+  return { address: { senderProfileId: profileId, senderDeviceId: deviceId, recipientProfileId: intent.peerId,
+    recipientDeviceId: attempt.deviceId, envelopeId: attempt.envelopeId }, attempt, delivered: false };
+}
+
 async function reserveFriendsFileAttempt({ storage, profileId, deviceId, fileId, cycleId, target, now, requireCurrent }) {
   if (![profileId, deviceId, fileId, cycleId].every(isId)) throw unavailable();
   if (requireCurrent() !== true) return null;
@@ -537,28 +592,62 @@ async function reserveFriendsFileAttempt({ storage, profileId, deviceId, fileId,
   return storage.transaction(async tx => {
     const intent = await readIntent(tx, profileId, fileId);
     const at = now();
-    if (!positive(at) || !intent || intent.retired || (intent.cycleId ?? fileId) !== cycleId || intent.deviceId !== deviceId ||
+    if (!positive(at) || !intent || intent.group || intent.retired || (intent.cycleId ?? fileId) !== cycleId || intent.deviceId !== deviceId ||
         (intent.recoveryDeviceId && intent.recoveryDeviceId !== selected.deviceId) ||
         !await isCurrentPair(tx, storage, profileId, intent.peerId, intent.pairRevision, at) ||
         await tx.isOutgoingFileHistoryDeleted({ profileId, peerId: intent.peerId, messageId: intent.messageId }) ||
         requireCurrent() !== true) return null;
-    const delivered = await tx.findOutgoingFileDeliveredAddress({ profileId, peerId: intent.peerId, messageId: intent.messageId,
-      recipientDeviceId: selected.deviceId });
-    if (delivered) return { address: delivered, delivered: true };
-    const sameDevice = intent.attempts.filter(item => item.deviceId === selected.deviceId);
-    if (sameDevice.length && sameDevice.every(item => at >= item.expiresAtMs)) return { expired: true };
-    const previous = sameDevice.find(item => item.relayId === selected.relayId && item.generationId === selected.generationId &&
-      item.recipientAuthorization === selected.recipientAuthorization);
-    const attempt = previous ?? selected;
-    if (attempt.expiresAtMs <= at || (!previous && intent.attempts.length === maxAttempts)) return null;
-    if (!previous) {
-      intent.attempts.push(attempt);
+    const selection = await selectFileAttempt(tx, { profileId, deviceId, intent, selected, at });
+    if (selection?.attempt === selected) {
+      if (intent.attempts.length === maxAttempts) return null;
+      intent.attempts.push(selected);
       await tx.putState(namespace, intentKey(profileId, fileId), Buffer.from(JSON.stringify(intent)));
     }
     if (requireCurrent() !== true) throw unavailable();
-    return { address: { senderProfileId: profileId, senderDeviceId: deviceId, recipientProfileId: intent.peerId,
-      recipientDeviceId: attempt.deviceId, envelopeId: attempt.envelopeId }, attempt, delivered: false };
+    return selection;
   });
+}
+
+async function reserveFriendsGalleryAttempts({ storage, profileId, deviceId, fileId, cycleId, targets, now, requireCurrent }) {
+  if (![profileId, deviceId, fileId, cycleId].every(isId) || !Array.isArray(targets) ||
+      targets.length < 1 || targets.length > maxGalleryRecipients || requireCurrent() !== true) return null;
+  const proposed = targets.map(target => normalizeAttempt({ ...target, envelopeId: newId() }));
+  const devices = proposed.map(target => target.deviceId).sort();
+  if (new Set(devices).size !== devices.length || proposed.some(target =>
+    target.relayId !== proposed[0].relayId || target.generationId !== proposed[0].generationId)) return null;
+  const check = () => { if (requireCurrent() !== true) throw unavailable(); };
+  return storage.transaction(async tx => {
+    const intent = await readIntent(tx, profileId, fileId);
+    const at = now();
+    if (!positive(at) || !intent?.group || intent.retired || (intent.cycleId ?? fileId) !== cycleId ||
+        intent.deviceId !== deviceId || !await isCurrentPair(tx, storage, profileId, intent.peerId, intent.pairRevision, at) ||
+        await tx.isOutgoingFileHistoryDeleted({ profileId, peerId: intent.peerId, messageId: intent.messageId })) return null;
+    check();
+    const key = `${profileId}.${intent.group.groupId}`;
+    const saved = await tx.getState(galleryAudienceNamespace, key);
+    const encoded = Buffer.from(JSON.stringify(devices));
+    if (intent.recoveryDeviceId) {
+      if (!saved || devices.length !== 1 || devices[0] !== intent.recoveryDeviceId ||
+          !decodeGalleryAudience(saved).includes(devices[0])) return null;
+    } else if (saved && !saved.equals(encoded)) return null;
+
+    const selections = [];
+    const newAttempts = [];
+    for (const selected of proposed) {
+      const selection = await selectFileAttempt(tx, { profileId, deviceId, intent, selected, at });
+      if (!selection) return null;
+      selections.push(selection);
+      if (selection.attempt === selected) newAttempts.push(selected);
+    }
+    if (intent.attempts.length + newAttempts.length > maxGalleryAttempts) return null;
+    if (saved === null) await tx.insertState(galleryAudienceNamespace, key, encoded);
+    if (newAttempts.length) {
+      intent.attempts.push(...newAttempts);
+      await tx.putState(namespace, intentKey(profileId, fileId), Buffer.from(JSON.stringify(intent)));
+    }
+    check();
+    return selections;
+  }, check);
 }
 
 // Retiring a pending intent leaves both the immutable history entry and the
@@ -582,10 +671,12 @@ async function retireFriendsFileIntent(storage, profileId, fileId, cycleId, chec
       if (linked === null) await tx.insertState(locatorNamespace, locator, Buffer.from(fileId, 'hex'));
       else if (!linked.equals(Buffer.from(fileId, 'hex'))) throw unavailable();
     }
+    if (record.group) await clearSettledGalleryDelivery(tx, profileId, record);
   });
 }
 
 module.exports = { queueFriendsFileIntent, queueFriendsGalleryIntent, queueFriendsVoiceIntent, withSelectedFile, readStoredDMOutgoingFileGroup,
-  retryFriendsFileIntent, queueFriendsFileRecovery, listFriendsFileIntents, retainFriendsGalleryAudience, settledFriendsGalleryAudience,
-  reserveFriendsFileAttempt, retireFriendsFileIntent,
+  readDMOutgoingGalleryDelivery, observeDMOutgoingGalleryDelivery,
+  retryFriendsFileIntent, queueFriendsFileRecovery, listFriendsFileIntents, settledFriendsGalleryAudience,
+  reserveFriendsFileAttempt, reserveFriendsGalleryAttempts, retireFriendsFileIntent,
   hasActiveFriendsFileCycle, readFileIntentPairState, readStoredDMOutgoingFile };

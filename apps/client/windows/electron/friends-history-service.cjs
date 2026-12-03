@@ -18,7 +18,8 @@ const { listPendingFriendsTextFromTransaction } = require('./friends-pending-tex
 const { createHash, randomBytes, randomInt } = require('node:crypto');
 const { readStoredDMIncomingFile, readStoredDMIncomingFileGroup, readPendingDMIncomingFileTransfer,
   readExpiredDMIncomingFileRecoverySource } = require('./dm-incoming-file.cjs');
-const { readStoredDMOutgoingFile, readStoredDMOutgoingFileGroup, retryFriendsFileIntent, queueFriendsFileRecovery } =
+const { readStoredDMOutgoingFile, readStoredDMOutgoingFileGroup, readDMOutgoingGalleryDelivery,
+  observeDMOutgoingGalleryDelivery, readFileIntentPairState, retryFriendsFileIntent, queueFriendsFileRecovery } =
   require('./dm-outgoing-file-intent.cjs');
 const { DMTransactionalState } = require('./dm-transactional-state.cjs');
 const { projectHistoryAttachment } = require('./dm-history-attachment.cjs');
@@ -833,9 +834,29 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         },
         ...(file && { processPage: scope => processFriendsFileOutboxPage({
           ...scope, directory: attachmentFiles.directory(profileId),
+          observeGalleryDelivery: (intent, outcome, currentTargets) => {
+            const requireCurrent = () => mayProceed() && (!currentTargets || currentTargets() === true);
+            return storage.transaction(async tx => {
+              if (!requireCurrent() || await readFileIntentPairState(tx, storage, profileId, intent.peerId,
+                intent.pairRevision, now()) !== 'current') return null;
+              return observeDMOutgoingGalleryDelivery(tx, { ...intent, profileId, outcome, requireCurrent });
+            }, () => { if (!requireCurrent()) throw new RequestActionRevoked(); });
+          },
           async resolveTargets(request) {
             await requireIdentity();
             request.signal?.throwIfAborted();
+            if (request.gallery && typeof provider.withGalleryAudience === 'function') {
+              const status = await provider.withGalleryAudience({ storage, profileId, peerId: request.peerId,
+                expectedPairRevision: request.pairRevision, signal: request.signal, requireCurrent: mayProceed }, roster => {
+                const requireCurrent = () => mayProceed() && !request.signal?.aborted && roster.requireCurrent() === true;
+                return storage.transaction(async tx => {
+                  if (roster.localDeviceId !== deviceId || !requireCurrent() || await roster.verifyPair(tx) !== true) return null;
+                  return observeDMOutgoingGalleryDelivery(tx, { ...request, profileId, outcome: 'verify-audience',
+                    deviceIds: roster.deviceIds, requireCurrent });
+                }, () => { if (!requireCurrent()) throw new RequestActionRevoked(); });
+              });
+              if (status === 'audience-changed') return null;
+            }
             const targets = await provider.resolveTargets({ ...request, storage, requireCurrent: mayProceed });
             request.signal?.throwIfAborted();
             await requireIdentity();
@@ -2755,7 +2776,9 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
             (item.canRetryText !== undefined && (item.canRetryText !== true || item.deliveryStatus !== 'expired'))) {
           throw new Error('Invalid outgoing Friends delivery status');
         }
-        items.push({ messageId, deliveryStatus: item.deliveryStatus, ...(item.canRetryText && { canRetryText: true }) });
+        const galleryDelivery = typeof tx.getState === 'function' && await readDMOutgoingGalleryDelivery(tx, { profileId, peerId: scope.peerId, messageId });
+        items.push({ messageId, deliveryStatus: item.deliveryStatus, ...(item.canRetryText && { canRetryText: true }),
+          ...(galleryDelivery && { galleryDelivery }) });
       }
       return allowed(epoch) ? { status: 'ready', items } : { status: 'locked' };
     });
@@ -3177,7 +3200,13 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       if (!requireCurrent()) break;
       if (row.attachment?.kind === 'image' || row.attachment?.kind === 'video') {
         const attachmentGroup = await readHistoryAttachmentGroup(tx, { profileId, peerId }, row);
-        if (attachmentGroup && requireCurrent()) row.attachmentGroup = attachmentGroup;
+        if (attachmentGroup && requireCurrent()) {
+          row.attachmentGroup = attachmentGroup;
+          if (row.direction === 'outgoing' && row.deliveryStatus !== undefined) {
+            const galleryDelivery = await readDMOutgoingGalleryDelivery(tx, { profileId, peerId, messageId: row.messageId });
+            if (galleryDelivery && requireCurrent()) row.galleryDelivery = galleryDelivery;
+          }
+        }
       }
       if (!includeInteractive) continue;
       try {

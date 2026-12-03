@@ -1188,6 +1188,8 @@
   "Не удалось изменить галерею.": "Could not update the gallery.",
   "Проверяем галерею…": "Checking the gallery…",
   "Черновик галереи пока недоступен.": "The gallery draft is currently unavailable.",
+  "Галерея ожидает проверки возможности доставки.": "Waiting to verify gallery delivery.",
+  "Отправка галереи приостановлена: изменился состав устройств получателя.": "Gallery delivery is paused because the recipient's devices changed.",
   "Выберите не меньше двух файлов.": "Choose at least two files.",
   "Подпись к галерее слишком длинная.": "The gallery caption is too long.",
   "Отмените ответ перед отправкой галереи.": "Cancel the reply before sending the gallery.",

@@ -2,7 +2,7 @@
 
 const { deliverRelayDMFile } = require('./dm-relay-file-delivery.cjs');
 const { outgoingAcceptanceKey } = require('./dm-outgoing-history.cjs');
-const { listFriendsFileIntents, retainFriendsGalleryAudience, reserveFriendsFileAttempt, retireFriendsFileIntent, hasActiveFriendsFileCycle,
+const { listFriendsFileIntents, reserveFriendsFileAttempt, reserveFriendsGalleryAttempts, retireFriendsFileIntent, hasActiveFriendsFileCycle,
   readFileIntentPairState, settledFriendsGalleryAudience } = require('./dm-outgoing-file-intent.cjs');
 
 const isId = value => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
@@ -14,8 +14,9 @@ const acceptedRetryDelayMs = 30_000;
 // Each target owns the proof, pinned Relay and exact crypto binding. The
 // protected intent remains viable across process exits and offline periods.
 async function processFriendsFileOutboxPage({ storage, local, directory, cursor = null, resolveTargets,
-  signal, mayProceed, now = Date.now, deliver = deliverRelayDMFile }) {
+  observeGalleryDelivery, signal, mayProceed, now = Date.now, deliver = deliverRelayDMFile }) {
   const { profileId, deviceId } = local;
+  const active = () => mayProceed() === true && !signal?.aborted;
   function check() {
     signal?.throwIfAborted();
     if (mayProceed() !== true) throw stale();
@@ -25,6 +26,7 @@ async function processFriendsFileOutboxPage({ storage, local, directory, cursor 
   const summary = { accepted: 0, delivered: 0, deferred: 0, failed: 0, nextCursor: page.nextCursor };
   for (const intent of page.items) {
     const { peerId, messageId, fileId, cycleId, pairRevision, originAuthorization, recoveryDeviceId, group } = intent;
+    const showWaiting = () => group && observeGalleryDelivery?.(intent, 'waiting', active);
     const logical = { profileId, peerId, messageId };
     const deleted = tx => tx.isOutgoingFileHistoryDeleted(logical);
     const pairState = tx => readFileIntentPairState(tx, storage, profileId, peerId, pairRevision, now());
@@ -45,6 +47,7 @@ async function processFriendsFileOutboxPage({ storage, local, directory, cursor 
       }
       const current = await storage.transaction(pairState);
       if (current === 'unavailable') {
+        await showWaiting();
         summary.deferred++;
         continue;
       }
@@ -56,7 +59,7 @@ async function processFriendsFileOutboxPage({ storage, local, directory, cursor 
         });
         continue;
       }
-      if (group && intent.attempts.some(attempt => attempt.expiresAtMs <= now())) {
+      if (group && intent.attempts.length) {
         let settled;
         await retireFriendsFileIntent(storage, profileId, fileId, cycleId, async (tx, latest) => {
           await checkPair(tx);
@@ -72,10 +75,11 @@ async function processFriendsFileOutboxPage({ storage, local, directory, cursor 
       }
       check();
       targets = await resolveTargets({ profileId, peerId, deviceId, messageId, originAuthorization, pairRevision, signal,
-        ...(group && { gallery: true }),
+        ...(group && { gallery: true, cycleId }),
         ...(recoveryDeviceId && { peerDeviceId: recoveryDeviceId }) });
       check();
       if (targets == null || (Array.isArray(targets) && targets.length === 0)) {
+        await showWaiting();
         summary.deferred++;
         continue;
       }
@@ -88,27 +92,37 @@ async function processFriendsFileOutboxPage({ storage, local, directory, cursor 
 
       const deliveryTargets = recoveryDeviceId ? targets.filter(target => target.deviceId === recoveryDeviceId) : targets;
       if (!deliveryTargets.length) {
+        await showWaiting();
         summary.deferred++;
         continue;
       }
       const gallerySupported = () => !group || targets.every(target =>
         target.requireCurrent() === true && target.supportsGallery?.() === true);
-      if (group && !await retainFriendsGalleryAudience({ storage, profileId, fileId, cycleId,
-        deviceIds: deliveryTargets.map(target => target.deviceId),
-        requireCurrent: () => !signal?.aborted && mayProceed() === true && gallerySupported() })) {
-        summary.deferred++;
-        continue;
+      const describeTarget = ({ deviceId, recipientAuthorization, relay, expiresAtMs }) => ({
+        deviceId, recipientAuthorization, relayId: relay.expected.relayId, generationId: relay.expected.generationId, expiresAtMs,
+      });
+      let groupSelections;
+      if (group) {
+        const groupCurrent = () => active() && gallerySupported() && deliveryTargets.every(target => target.supportsRecipient() === true);
+        groupSelections = await reserveFriendsGalleryAttempts({ storage, profileId, deviceId, fileId, cycleId,
+          targets: deliveryTargets.map(describeTarget), now, requireCurrent: groupCurrent });
+        check();
+        if (!groupSelections) {
+          await showWaiting();
+          summary.deferred++;
+          continue;
+        }
+        await observeGalleryDelivery?.(intent, 'pending', groupCurrent);
       }
       const deliveredAddresses = [];
       let expired = 0;
-      for (const target of deliveryTargets) {
+      for (const [index, target] of deliveryTargets.entries()) {
         const { relay } = target;
-        const isCurrent = () => mayProceed() === true && !signal?.aborted && target.requireCurrent() === true;
+        const isCurrent = () => active() && target.requireCurrent() === true;
         const supportsRecipient = () => target.supportsRecipient() === true && gallerySupported();
-        const binding = { deviceId: target.deviceId, recipientAuthorization: target.recipientAuthorization,
-          relayId: relay.expected.relayId, generationId: relay.expected.generationId, expiresAtMs: target.expiresAtMs };
-        const selection = await reserveFriendsFileAttempt({ storage, profileId, deviceId, fileId, cycleId, target: binding, now,
-          requireCurrent: () => isCurrent() && supportsRecipient() });
+        const selection = groupSelections ? groupSelections[index] :
+          await reserveFriendsFileAttempt({ storage, profileId, deviceId, fileId, cycleId, target: describeTarget(target), now,
+            requireCurrent: () => isCurrent() && supportsRecipient() });
         check();
         if (!selection) continue;
         if (selection.expired) {

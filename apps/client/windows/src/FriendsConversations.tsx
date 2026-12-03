@@ -176,6 +176,12 @@ function groupHistoryAttachments(items: readonly HistoryItem[]) {
   return groups;
 }
 
+function galleryDeliveryNotice(items: readonly HistoryItem[]) {
+  const statuses = items.flatMap(item => item.direction === 'outgoing' && item.galleryDelivery ? [item.galleryDelivery] : []);
+  if (statuses.includes('audience-changed')) return 'Отправка галереи приостановлена: изменился состав устройств получателя.';
+  if (statuses.includes('waiting')) return 'Галерея ожидает проверки возможности доставки.';
+}
+
 function canPreviewAttachment(item: HistoryItem | undefined) {
   const file = item?.attachment;
   return !!file && file.kind !== 'voice' && file.kind !== 'video' && item.attachmentDownload === undefined && file.bytes > 0 && file.bytes <= previewImageLimit &&
@@ -586,9 +592,17 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
   const updatePeer = view?.kind === 'conversation' && view.updateCursor &&
     (view.status === 'ready' || view.status === 'loading') ? view.peerId : undefined;
   const updateToken = updatePeer && view?.kind === 'conversation' ? view.deliveryToken : undefined;
+  const watchedGalleries = new Set<string>();
   const pendingDeliveryIds = deliveryToken && view?.kind === 'conversation'
-    ? view.items.filter(item => item.direction === 'outgoing' &&
-        (item.deliveryStatus === 'queued' || item.deliveryStatus === 'relay-accepted')).map(item => item.messageId).join(',') : '';
+    ? view.items.filter(item => {
+        if (item.direction !== 'outgoing') return false;
+        const groupKey = item.galleryDelivery && attachmentGroupKey(item);
+        if (groupKey && attachmentGroups.has(groupKey) && !watchedGalleries.has(groupKey)) {
+          watchedGalleries.add(groupKey);
+          return true;
+        }
+        return item.deliveryStatus === 'queued' || item.deliveryStatus === 'relay-accepted';
+      }).map(item => item.messageId).join(',') : '';
   const expiredDeliveryIds = deliveryToken && view?.kind === 'conversation'
     ? view.items.filter(item => item.direction === 'outgoing' && !item.attachment &&
         (item.deliveryStatus === 'expired' || item.deliveryStatus === 'delivery-uncertain')).map(item => item.messageId).join(',') : '';
@@ -846,16 +860,24 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
               if (!active || !foreground() || previous?.kind !== 'conversation' ||
                   previous.peerId !== deliveryPeer || previous.deliveryToken !== deliveryToken) return previous;
               let changed = false;
+              const groups = groupHistoryAttachments(previous.items);
+              const groupStatuses = new Map<string, FriendsGalleryDelivery | undefined>();
+              for (const [groupKey, members] of groups) {
+                const fact = members.map(member => statuses.get(member.messageId)).find(Boolean);
+                if (members[0].direction === 'outgoing' && fact) groupStatuses.set(groupKey, fact.galleryDelivery);
+              }
               const items = previous.items.map(item => {
                 const fact = statuses.get(item.messageId);
-                if (item.direction !== 'outgoing' || !fact || (recovering && !isConfirmedDelivery(fact.deliveryStatus) &&
+                if (item.direction !== 'outgoing' || !item.deliveryStatus || (fact && recovering && !isConfirmedDelivery(fact.deliveryStatus) &&
                     fact.deliveryStatus !== 'relay-accepted')) return item;
-                const deliveryStatus = mergeConfirmedDelivery(item.deliveryStatus, fact.deliveryStatus, !item.attachment);
+                const deliveryStatus = mergeConfirmedDelivery(item.deliveryStatus, fact?.deliveryStatus, !item.attachment);
                 if (!deliveryStatus) return item;
-                const canRetryText = deliveryStatus === 'expired' ? fact.canRetryText : undefined;
-                if (item.deliveryStatus === deliveryStatus && item.canRetryText === canRetryText) return item;
+                const canRetryText = deliveryStatus === 'expired' ? (fact ? fact.canRetryText : item.canRetryText) : undefined;
+                const groupKey = attachmentGroupKey(item);
+                const galleryDelivery = groupKey && groupStatuses.has(groupKey) ? groupStatuses.get(groupKey) : item.galleryDelivery;
+                if (item.deliveryStatus === deliveryStatus && item.canRetryText === canRetryText && item.galleryDelivery === galleryDelivery) return item;
                 changed = true;
-                return { ...item, deliveryStatus, canRetryText };
+                return { ...item, deliveryStatus, canRetryText, galleryDelivery };
               });
               return changed ? { ...previous, items } : previous;
             });
@@ -1051,11 +1073,15 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
                 ? mergeConfirmedDelivery(item.deliveryStatus, changed.deliveryStatus, !item.attachment) : undefined;
               const delivery = status && changed.direction === 'outgoing'
                 ? { deliveryStatus: status, canRetryText: status === 'expired' ? changed.canRetryText : undefined } : {};
-              if (item.attachment && changed.attachment) return {
-                ...item, ...delivery, attachmentDownload: changed.attachmentDownload, attachmentExpiresAtMs: changed.attachmentExpiresAtMs,
-                attachmentRequestExpiresAtMs: changed.attachmentRequestExpiresAtMs,
-                attachmentRecoveryAvailable: changed.attachmentRecoveryAvailable,
-              };
+              if (item.attachment && changed.attachment) {
+                const attachment = { ...delivery, attachmentDownload: changed.attachmentDownload, attachmentExpiresAtMs: changed.attachmentExpiresAtMs,
+                  attachmentRequestExpiresAtMs: changed.attachmentRequestExpiresAtMs,
+                  attachmentRecoveryAvailable: changed.attachmentRecoveryAvailable };
+                if (item.direction === 'outgoing' && item.deliveryStatus && changed.direction === 'outgoing' && changed.attachmentGroup) {
+                  return { ...item, ...attachment, galleryDelivery: changed.galleryDelivery };
+                }
+                return { ...item, ...attachment };
+              }
               return { ...item, ...delivery, replyTo, interactive: changed.interactive,
                 ...(changed.edited && { text: changed.text, edited: changed.edited }) };
             }) : previous.items;
@@ -1810,7 +1836,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
         !view.attachmentToken || pending.current || writeInFlight.current || searchInFlight.current ||
         document.hidden || !document.hasFocus()) return;
     const item = timelineItems?.get(historyKey({ messageId, direction: 'outgoing' }));
-    if (item?.direction !== 'outgoing' || !item.attachment || item.deliveryStatus !== 'expired') return;
+    if (item?.direction !== 'outgoing' || !item.attachment || item.deliveryStatus !== 'expired' || item.galleryDelivery) return;
     const { peerId, attachmentToken: token } = view;
     setAttachmentRetryFeedback(null);
     void queueAttachmentAndRefresh(view, token, () => retryAttachment({ peerId, messageId, token }), status => {
@@ -2598,7 +2624,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
                     deliveryTrigger.current = button;
                     setDeliveryId(item.messageId);
                   }}/>}
-                  {item.attachment && item.deliveryStatus === 'expired' && view.status === 'ready' && view.attachmentToken &&
+                  {item.attachment && item.deliveryStatus === 'expired' && !item.galleryDelivery && view.status === 'ready' && view.attachmentToken &&
                     retryAttachment && open && <Button type="button" aria-disabled={writingConversation || searching || undefined}
                       onClick={event => retryCurrentAttachment(item.messageId, rowId, event.currentTarget)}>
                       {t('Повторить отправку')}
@@ -2652,15 +2678,18 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
                 if (!group || !groupKey) return renderHistoryItem(item);
                 if (displayed.has(groupKey)) return null;
                 displayed.add(groupKey);
-                const key = renderedGroups.has(groupKey) ? groupKey + ':continuation' : groupKey;
+                const continuation = renderedGroups.has(groupKey);
+                const key = continuation ? groupKey + ':continuation' : groupKey;
                 renderedGroups.add(groupKey);
                 // A gallery can straddle read and unread history. Keep each
                 // part on its side without moving the divider into the card.
                 const members = keys ? group.filter(member => keys.has(historyKey(member))) : group;
                 const first = members[0].attachmentGroup;
                 const caption = first?.index === 0 ? first.caption : undefined;
+                const notice = !continuation && galleryDeliveryNotice(group);
                 return <li className="friends-attachment-group" key={key}>
                   {caption && <div className="member-message-text" dir="auto"><MessageText text={caption} allowRemotePreview={false}/></div>}
+                  {notice && <p role="status">{t(notice)}</p>}
                   <ol className="friends-conversations-messages">{members.map(renderHistoryItem)}</ol>
                 </li>;
               });

@@ -9,7 +9,8 @@ import { DMTransactionalState } from '../electron/dm-transactional-state.cjs';
 import { FriendsPairStore } from '../electron/friends-pair-store.cjs';
 import { friendsProfileIdForRoot } from '../electron/friends-root-public.cjs';
 import { queueFriendsFileIntent, queueFriendsGalleryIntent, queueFriendsVoiceIntent, withSelectedFile,
-  retryFriendsFileIntent, queueFriendsFileRecovery, listFriendsFileIntents, readStoredDMOutgoingFile } from '../electron/dm-outgoing-file-intent.cjs';
+  retryFriendsFileIntent, queueFriendsFileRecovery, listFriendsFileIntents, readStoredDMOutgoingFile,
+  readDMOutgoingGalleryDelivery, observeDMOutgoingGalleryDelivery } from '../electron/dm-outgoing-file-intent.cjs';
 import { stageOutgoingDMFile } from '../electron/dm-outgoing-file.cjs';
 import { processFriendsFileOutboxPage } from '../electron/dm-relay-file-intent-worker.cjs';
 import { processFriendsMediaDeletions } from '../electron/friends-media-cleanup.cjs';
@@ -174,6 +175,11 @@ test('a gallery retains its complete protected membership and waits for every ch
     assert.deepEqual(ordered[0].group.members, ordered[1].group.members);
     assert.equal(ordered[0].group.caption, caption);
     assert.equal(Object.hasOwn(ordered[1].group, 'caption'), false);
+    const galleryStatus = messageId => f.tx(tx => readDMOutgoingGalleryDelivery(tx, { profileId, peerId, messageId }));
+    const observeGalleryDelivery = (intent, outcome, requireCurrent = () => true, deviceIds) =>
+      f.tx(tx => observeDMOutgoingGalleryDelivery(tx, { ...intent, profileId, outcome, deviceIds, requireCurrent }));
+    assert.equal(await galleryStatus(ordered[0].messageId), 'pending');
+    assert.equal(await observeGalleryDelivery(ordered[0], 'verify-audience', undefined, [peerDevices[1]]), null);
     for (const { messageId, group } of ordered) {
       assert.deepEqual((await f.tx(tx => readStoredDMOutgoingFile(tx, { profileId, peerId, messageId, nowMs: now() }))).group, group);
     }
@@ -184,7 +190,7 @@ test('a gallery retains its complete protected membership and waits for every ch
       withCurrent: callback => callback(), requireCurrent: () => true, supportsRecipient: () => true,
       supportsGallery: () => index === 0 || peerReady }));
     const sends = [];
-    const options = { resolveTargets: input => { assert.equal(input.gallery, true); return targets; },
+    const options = { observeGalleryDelivery, resolveTargets: input => { assert.equal(input.gallery, true); return targets; },
       deliver({ address, group, supportsRecipient }) {
         assert.equal(supportsRecipient(), true);
         sends.push({ address, group });
@@ -193,13 +199,20 @@ test('a gallery retains its complete protected membership and waits for every ch
     assert.equal((await f.dispatch(options)).deferred, 2);
     assert.equal(sends.length, 0);
     assert.ok((await f.getPage()).items.every(item => item.attempts.length === 0));
+    assert.equal(await galleryStatus(ordered[1].messageId), 'waiting');
     peerReady = true;
     assert.equal((await f.dispatch(options)).deferred, 2);
     assert.equal(sends.length, 4);
     const first = sends.splice(0);
+    assert.equal(await galleryStatus(ordered[1].messageId), 'pending');
+    assert.equal(await observeGalleryDelivery(ordered[0], 'verify-audience', undefined, [peerDevices[1]]), 'audience-changed');
     await f.reopen();
+    assert.equal(await galleryStatus(ordered[1].messageId), 'audience-changed');
+    assert.equal(await observeGalleryDelivery(ordered[0], 'verify-audience', () => false, peerDevices), null);
     assert.equal((await f.dispatch({ ...options, resolveTargets: () => [targets[1]] })).deferred, 2);
+    assert.equal(await galleryStatus(ordered[1].messageId), 'audience-changed');
     assert.equal(sends.length, 0, 'a later recipient set cannot pick up only the remaining files');
+    assert.equal(await observeGalleryDelivery(ordered[0], 'verify-audience', undefined, peerDevices), 'waiting');
     assert.equal((await f.dispatch(options)).deferred, 2);
     assert.deepEqual(sends, first);
     await f.dispatch({ ...options, now: () => 301, resolveTargets: () => assert.fail('an expired gallery should settle before looking up proof') });
@@ -207,10 +220,90 @@ test('a gallery retains its complete protected membership and waits for every ch
     for (const messageId of queued.messageIds) {
       const history = await f.tx(tx => tx.readOutgoingHistory({ profileId, peerId, messageId, nowMs: 301 }));
       assert.equal(history.deliveryStatus, 'expired');
+      assert.equal(await galleryStatus(messageId), null);
     }
   } finally {
     await Promise.all(selections.map(selected => selected.close()));
   }
+});
+
+test('verified gallery routes reserve full replacement cohorts and preserve their exact addresses after reopen', async t => {
+  const native = nativePath && createRequire(import.meta.url)(path.resolve(nativePath));
+  for (const deviceCount of [10, 9]) await t.test(`${deviceCount} devices`, async t => {
+    const f = await fixture(t, native);
+    const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aR5sAAAAASUVORK5CYII=', 'base64');
+    await fs.writeFile(f.sourcePath, png);
+    const selections = await Promise.all([withSelectedFile(f.sourcePath, () => true), withSelectedFile(f.sourcePath, () => true)]);
+    try {
+      await f.queueGallery({ selections, caption: 'Route switch' });
+      let allProven = true;
+      const routes = ['a', 'b', 'c'].map((relay, routeIndex) => Array.from({ length: deviceCount }, (_, deviceIndex) => ({
+        deviceId: (32 + deviceIndex).toString(16).padStart(64, '0'),
+        recipientAuthorization: id(relay), expiresAtMs: 300 + routeIndex,
+        relay: { expected: { ...local, relayId: id(relay), generationId: id(String(routeIndex + 1)) } }, bindCrypto: () => ({}),
+        withCurrent: callback => callback(), requireCurrent: () => true, supportsRecipient: () => true,
+        supportsGallery: () => allProven || deviceIndex !== deviceCount - 1,
+      })));
+      const handoffs = [];
+      const observations = [];
+      const dispatch = (targets, expectedCount) => f.dispatch({
+        resolveTargets: () => targets,
+        observeGalleryDelivery: (intent, outcome, current) => {
+          assert.ok(intent.group);
+          assert.equal(current(), true);
+          observations.push(outcome);
+        },
+        async deliver({ address, group, relay }) {
+          const item = (await f.getPage()).items.find(item => item.group.index === group.index);
+          assert.equal(item.attempts.length, expectedCount, 'full cohort is committed before the first handoff');
+          assert.equal(item.attempts.find(attempt => attempt.envelopeId === address.envelopeId).relayId, relay.expected.relayId);
+          handoffs.push({ address, group });
+          return { status: 'retry' };
+        },
+      });
+
+      await dispatch(routes[0], deviceCount);
+      assert.equal(handoffs.length, 2 * deviceCount);
+      assert.deepEqual(observations.splice(0), ['pending', 'pending']);
+      const original = handoffs.splice(0);
+      await f.reopen();
+
+      allProven = false;
+      await dispatch(routes[1]);
+      assert.deepEqual(handoffs, []);
+      assert.deepEqual(observations.splice(0), ['waiting', 'waiting']);
+      assert.ok((await f.getPage()).items.every(item => item.attempts.length === deviceCount));
+      allProven = true;
+      await dispatch(routes[1], 2 * deviceCount);
+      const replacement = handoffs.splice(0);
+      assert.equal(replacement.length, 2 * deviceCount);
+      assert.equal(new Set([...original, ...replacement].map(handoff => handoff.address.envelopeId)).size, 4 * deviceCount);
+      assert.deepEqual(replacement.map(handoff => handoff.group), original.map(handoff => handoff.group));
+      assert.deepEqual(observations.splice(0), ['pending', 'pending']);
+
+      await f.reopen();
+      await dispatch(routes[2]);
+      assert.deepEqual(handoffs, [], 'insufficient capacity blocks the entire new cohort');
+      assert.deepEqual(observations.splice(0), ['waiting', 'waiting']);
+      assert.ok((await f.getPage()).items.every(item => item.attempts.length === 2 * deviceCount));
+      await dispatch(routes[1], 2 * deviceCount);
+      assert.deepEqual(handoffs.splice(0), replacement);
+      await dispatch(routes[0], 2 * deviceCount);
+      assert.deepEqual(handoffs.splice(0), original);
+
+      await f.tx(async tx => {
+        for (const { address, group } of replacement) {
+          await tx.saveOutgoing(address, Buffer.of(41));
+          await tx.linkOutgoingFileHistoryTransfer(address, { messageId: group.members[group.index].messageId, expiresAtMs: 301 });
+          await tx.markDelivered(address, id('9'));
+        }
+      });
+      assert.equal((await f.dispatch({ resolveTargets: () => assert.fail('durable receipts settle before checking a replacement route') })).delivered, 2);
+      assert.equal((await f.getPage()).items.length, 0);
+    } finally {
+      await Promise.all(selections.map(selected => selected.close()));
+    }
+  });
 });
 
 async function queueVoice(t, native) {

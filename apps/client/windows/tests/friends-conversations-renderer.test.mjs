@@ -5570,6 +5570,71 @@ async function runFriendsAttachmentGroupHistory() {
   }
 }
 
+async function runFriendsGalleryDeliveryStatus() {
+  const host = document.body.appendChild(document.createElement('div'));
+  const renderer = createRoot(host);
+  const opens = [], reads = [], retries = [];
+  const activity = new Set();
+  const deliveryToken = '2'.repeat(32), attachmentToken = '3'.repeat(32);
+  const first = 'a'.repeat(64), second = 'b'.repeat(64), third = 'c'.repeat(64), incoming = 'd'.repeat(64);
+  const groupId = 'e'.repeat(64);
+  const template = (messageId, index, deliveryStatus) => {
+    const name = 'Gallery member ' + index + '.png';
+    return { messageId, sequence:null, text:name, direction:'outgoing', sentAtMs:10 + index,
+      attachment:{ name, bytes:64, kind:'image', mediaType:'image/png' }, attachmentGroup:{ groupId, index, count:3 },
+      deliveryStatus, galleryDelivery:'waiting' };
+  };
+  const props = { list:() => { throw Error('Gallery status opened an unrelated list'); },
+    read:() => { throw Error('Gallery status opened unrelated history'); }, open:(...args) => deferred(opens,args),
+    readDelivery:(...args) => deferred(reads,args), retryAttachment:(...args) => deferred(retries,args),
+    onActivity(callback) { activity.add(callback); return () => activity.delete(callback); },
+    onClear: () => () => {}, runConversationOperation: operation => operation() };
+  const render = notificationTarget => renderer.render(createElement(FriendsConversations, { ...props, notificationTarget }));
+  const notify = () => { for (const update of activity) update(); };
+  const notices = text => [...host.querySelectorAll('.friends-attachment-group > p[role="status"]')]
+    .filter(node => node.textContent === text);
+  const waiting = 'Галерея ожидает проверки возможности доставки.';
+  const paused = 'Отправка галереи приостановлена: изменился состав устройств получателя.';
+  const retry = () => [...host.querySelectorAll('button')].find(button => button.textContent.trim() === 'Повторить отправку');
+  const receipts = () => host.querySelectorAll('.friends-outgoing-message [aria-label="Доставлено"]').length;
+  const fact = galleryDelivery => ({ status:'ready',items:[{ messageId:first, deliveryStatus:'device-delivered', galleryDelivery }] });
+  try {
+    render({ peerId, messageId:first });
+    const opening = await request(opens, 0, [peerId, null]);
+    render();
+    opening.resolve({ status:'ready', peerId, deliveryToken, attachmentToken, nextCursor:null, unreadFrom:1, items:[
+      template(first, 0, 'device-delivered'),
+      { messageId:incoming, sequence:1, text:'Incoming unread marker' },
+      template(second, 1, 'device-delivered'),
+      template(third, 2, 'expired'),
+    ] });
+    await until(() => notices(waiting).length === 1 && receipts() === 2, 'Gallery waiting did not coexist with individual receipts');
+    check(host.querySelectorAll('.friends-attachment-group').length === 2 && !retry(),
+      'A gallery split at the unread divider duplicated its status or offered premature retry');
+
+    notify();
+    (await request(reads, 0, [peerId, deliveryToken, [first]])).resolve(fact('audience-changed'));
+    await until(() => notices(paused).length === 1, 'A partial receipt prevented the active gallery from refreshing');
+    check(notices(waiting).length === 0 && receipts() === 2 && !retry() && retries.length === 0,
+      'The gallery hold downgraded a receipt or enabled file retry');
+
+    notify();
+    (await request(reads, 1, [peerId, deliveryToken, [first]])).resolve(fact('pending'));
+    await until(() => notices(paused).length === 0, 'Current gallery state did not clear the advisory hold');
+    check(!retry() && receipts() === 2, 'An unsettled original gallery allowed retry');
+    notify();
+    (await request(reads, 2, [peerId, deliveryToken, [first]])).resolve(fact(undefined));
+    await until(retry, 'Settlement did not restore the usual expired member action');
+    notify();
+    await delay(65);
+    check(reads.length === 3 && receipts() === 2 && retries.length === 0,
+      'A settled group kept polling or changed the existing receipt and retry behavior');
+  } finally {
+    flushSync(() => renderer.unmount());
+    host.remove();
+  }
+}
+
 async function runFriendsGalleryComposer() {
   const host = document.body.appendChild(document.createElement('div'));
   const renderer = createRoot(host);
@@ -5805,7 +5870,7 @@ async function runFriendsLinkPreviewActions() {
 }
 
 const result = document.getElementById('test-result');
-run().then(runInteractiveCardActions).then(runInteractiveCreationForms).then(runFirstContactActions).then(runOwnInvitationActions).then(runPeerProfileActions).then(runFirstDeviceUnavailable).then(runIdentityRecovery).then(runNotificationTargetNavigation).then(runWindowsNotificationAvailability).then(runAuthenticatedTextMutationActions).then(runFriendsTypingLifecycle).then(runSharedPinsActions).then(runFriendsVoiceActions).then(runFriendsVideoActions).then(runFriendsAttachmentGroupHistory).then(runFriendsAttachmentGroupUnreadBoundary).then(runFriendsGalleryComposer).then(runFriendsLinkPreviewActions).then(() => {
+run().then(runInteractiveCardActions).then(runInteractiveCreationForms).then(runFirstContactActions).then(runOwnInvitationActions).then(runPeerProfileActions).then(runFirstDeviceUnavailable).then(runIdentityRecovery).then(runNotificationTargetNavigation).then(runWindowsNotificationAvailability).then(runAuthenticatedTextMutationActions).then(runFriendsTypingLifecycle).then(runSharedPinsActions).then(runFriendsVoiceActions).then(runFriendsVideoActions).then(runFriendsAttachmentGroupHistory).then(runFriendsAttachmentGroupUnreadBoundary).then(runFriendsGalleryDeliveryStatus).then(runFriendsGalleryComposer).then(runFriendsLinkPreviewActions).then(() => {
   result.textContent = 'FRIENDS_RENDERER_PASS';
 }, error => {
   result.textContent = 'FRIENDS_RENDERER_FAIL: ' + error.message;

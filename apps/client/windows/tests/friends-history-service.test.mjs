@@ -1355,7 +1355,8 @@ test('confirmed history projects only display fields from a protected gallery in
   const attachment = { name: 'first.png', bytes: 42, mediaType: 'image/png', kind: 'image' };
   const row = { messageId, direction: 'outgoing', sequence: null, text: attachment.name, sentAtMs: 200,
     deliveryStatus: 'queued', attachment };
-  const setup = conversationFixture(t, undefined, undefined, {
+  const setup = conversationFixture(t, undefined, async ({ messageId: requested }) => requested === messageId
+    ? { messageId, deliveryStatus: 'device-delivered' } : null, {
     async readConversationTimeline() {
       return { nextCursor: null, items: [{ ...row, attachment: { ...attachment, manifest: 'private' } }] };
     },
@@ -1371,10 +1372,17 @@ test('confirmed history projects only display fields from a protected gallery in
     await tx.putState('dm-outgoing-file-intent', `${profileId}.${fileId}`, Buffer.from(JSON.stringify({ deviceId: id('6'),
       originAuthorization: id('7'), peerId: contact.id, pairRevision: 1, messageId, sentAtMs: 200, attempts: [], group })));
   });
-  const page = await setup.start().conversation({ peerId: contact.id });
+  const service = setup.start();
+  const page = await service.conversation({ peerId: contact.id });
   assert.equal(page.status, 'ready');
-  assert.deepEqual(page.items, [{ ...row, attachmentGroup: archiveAttachment.projectFriendsGalleryDescriptor(group) }]);
+  assert.deepEqual(page.items, [{ ...row, attachmentGroup: archiveAttachment.projectFriendsGalleryDescriptor(group), galleryDelivery: 'pending' }]);
   assert.equal(page.canSendGallery, undefined, 'stock history can display protected records without unlocking gallery composition');
+  const key = `${profileId}.${groupId}`;
+  await setup.store.transaction(tx => tx.putState('dm-outgoing-gallery-delivery', key, Buffer.of(2)));
+  const refreshed = await service.conversation({ peerId: contact.id });
+  assert.equal(refreshed.items[0].galleryDelivery, 'audience-changed');
+  assert.deepEqual(await service.deliveryStatuses({ peerId: contact.id, token: refreshed.deliveryToken, messageIds: [messageId] }),
+    { status: 'ready', items: [{ messageId, deliveryStatus: 'device-delivered', galleryDelivery: 'audience-changed' }] });
 });
 
 function attachmentExportFixture(t, { pick, prepare, exportFile, previewFile, archived = false } = {}) {

@@ -98,6 +98,8 @@ A live gallery reserves each member's message ID before the other files arrive. 
 
 When enabled for qualification on both sides, a Relay can carry device-signed gallery support. A client publishes for its own current device, Signal key and Relay generation. A lookup needs an active bilateral delivery route and returns only the exact peer's proof. The sender checks that proof against the recipient's verified roster independently of read receipts. If a proof is missing or expired, the gallery stays queued. Regular attachments can still use their existing route.
 
+A gallery member can reserve all outstanding device addresses together on a second verified route while its original attempts are still eligible. The sender retains both sets of addressed attempts and reuses the sealed file. If the protected queue cannot reserve the entire outstanding set, it waits. A fresh signed roster with a different set of devices pauses the existing gallery and shows that reason. Confirmed receipts remain attached to their original messages. The gallery can resume when the original device set and its proofs are verified again.
+
 Use the matching test profile for this development capability. An older client can reject a queued group written by a later client to the same protected database.
 
 ## Platform boundaries for Friends (В143–В144)
