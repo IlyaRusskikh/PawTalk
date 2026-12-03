@@ -2268,7 +2268,11 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
             if (!requireCurrent()) break;
             try {
               const result = await actions.receiveResolution({ ...scope, peerId: peerProfileId, requestId });
-              if (result?.status !== 'committed' || !requireCurrent()) continue;
+              if (!requireCurrent()) continue;
+              if (result?.status === 'duplicate' && result.decision === 'crossed-consent' && result.acknowledged) {
+                lease.acceptedConsent?.wake();
+              }
+              if (result?.status !== 'committed') continue;
               if (result.decision !== 'crossed-consent') invalidateRelationship(peerProfileId);
               if (result.decision === 'friends' || result.decision === 'crossed-consent') lease.acceptedConsent?.wake();
               committed++;

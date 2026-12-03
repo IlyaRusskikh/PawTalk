@@ -313,29 +313,45 @@ function createDMSignalBinding({ api, local, peer }) {
         if (!await this.isTrustedIdentity(address, key)) throw new Error('Archived Signal identity changed');
       }
     }
+    // libsignal may carry an unconfirmed existing session in PreKey framing.
+    // The continuation path can only use session state already in this store.
+    function requireNewSessionAllowed(existingOnly) {
+      if (existingOnly) throw new DMSignalPacketRejected('Signal continuation cannot provision or consume a prekey');
+    }
+
     class PreKeys extends api.PreKeyStore {
+      constructor(existingOnly) { super(); this.existingOnly = existingOnly; }
       async savePreKey() { throw new Error('Signal prekey provisioning requires an explicit operation'); }
       async getPreKey(id) {
+        requireNewSessionAllowed(this.existingOnly);
         return readRecord(tx, 'prekey-ec', keyFor(id), api.PreKeyRecord, true);
       }
-      async removePreKey(id) { await consume('prekey-ec', keyFor(id)); }
+      async removePreKey(id) {
+        requireNewSessionAllowed(this.existingOnly);
+        await consume('prekey-ec', keyFor(id));
+      }
     }
     class Signed extends api.SignedPreKeyStore {
+      constructor(existingOnly) { super(); this.existingOnly = existingOnly; }
       async saveSignedPreKey() { throw new Error('Signal signed prekey provisioning requires an explicit operation'); }
       async getSignedPreKey(id) {
+        requireNewSessionAllowed(this.existingOnly);
         return readRecord(tx, 'prekey-signed', keyFor(id), api.SignedPreKeyRecord, true);
       }
     }
     class Kyber extends api.KyberPreKeyStore {
-      constructor(expectedEc) {
+      constructor(expectedEc, existingOnly) {
         super();
         this.expectedEc = expectedEc;
+        this.existingOnly = existingOnly;
       }
       async saveKyberPreKey() { throw new Error('Signal post-quantum prekey provisioning requires an explicit operation'); }
       async getKyberPreKey(id) {
+        requireNewSessionAllowed(this.existingOnly);
         return readRecord(tx, 'prekey-pq', keyFor(id), api.KyberPreKeyRecord, true);
       }
       async markKyberPreKeyUsed(id, signedId) {
+        requireNewSessionAllowed(this.existingOnly);
         const key = keyFor(id);
         const pair = await requireState(tx, 'prekey-pq-pair', key);
         if (!pair.equals(Buffer.concat([idBytes(this.expectedEc), idBytes(preKeyId(signedId))]))) {
@@ -361,7 +377,7 @@ function createDMSignalBinding({ api, local, peer }) {
       return wire;
     }
 
-    async function decrypt(address, wire, localSends) {
+    async function decrypt(address, wire, localSends, existingOnly = false) {
       requireDirection(address, localSends);
       if (!Buffer.isBuffer(wire) || wire.length < 2 || wire.length > maxWireBytes) {
         throw new DMSignalPacketRejected('Invalid Signal packet size');
@@ -376,9 +392,10 @@ function createDMSignalBinding({ api, local, peer }) {
       const message = deserializeSignalPacket(api, api.PreKeySignalMessage, 'PreKeySignalMessage_Deserialize', ciphertext);
       const ec = message.preKeyId();
       if (ec === null) throw new DMSignalPacketRejected('Signal one-time prekey is required');
-      const kyber = new Kyber(preKeyId(ec));
+      const kyber = new Kyber(preKeyId(ec), existingOnly);
       return openSignalPacket(api, 'SessionCipher_DecryptPreKeySignalMessage', 'PreKey', () =>
-        api.signalDecryptPreKey(message, remoteAddress, localAddress, sessions, identity, new PreKeys(), new Signed(), kyber));
+        api.signalDecryptPreKey(message, remoteAddress, localAddress, sessions, identity,
+          new PreKeys(existingOnly), new Signed(existingOnly), kyber));
     }
 
     return Object.freeze({
@@ -400,12 +417,15 @@ function createDMSignalBinding({ api, local, peer }) {
         }
         return wire;
       },
-      async decryptMessage(address, wire, { requireFreshSession = false } = {}) {
+      async decryptMessage(address, wire, { requireFreshSession = false, requireExistingSession = false } = {}) {
         if (requireFreshSession && (wire?.[0] !== api.CiphertextMessageType.PreKey ||
             (await sessions.getSession(remoteAddress))?.hasCurrentState())) {
           throw new DMSignalPacketRejected('Own-device bootstrap requires a fresh Signal session');
         }
-        return decrypt(address, wire, false);
+        if (requireExistingSession && (await sessions.getSession(remoteAddress))?.hasCurrentState() !== true) {
+          throw new DMSignalPacketRejected('Signal continuation requires an existing session', true);
+        }
+        return decrypt(address, wire, false, requireExistingSession);
       },
       encryptReceipt: (address, plaintext) => encrypt(address, plaintext, false),
       decryptReceipt: (address, wire) => decrypt(address, wire, true),

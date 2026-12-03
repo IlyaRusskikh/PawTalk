@@ -138,15 +138,16 @@ async function readAcknowledged(tx, key, receipt) {
 // request. The caller holds the fresh roster and matching transport lease.
 function createFirstContactResolutionOpener({ api, local }) {
   const identity = Object.freeze({ profileId: local.profileId, deviceId: local.deviceId, registrationId: local.registrationId });
-  return ({ tx, address, ciphertext, peerSignalPublicKey }) => {
-    if (ciphertext[0] !== api.CiphertextMessageType.Whisper || address.recipientProfileId !== identity.profileId ||
+  return ({ tx, address, ciphertext, peerSignalPublicKey, crossed = false }) => {
+    const continuation = crossed && ciphertext[0] === api.CiphertextMessageType.PreKey;
+    if ((!continuation && ciphertext[0] !== api.CiphertextMessageType.Whisper) || address.recipientProfileId !== identity.profileId ||
         address.recipientDeviceId !== identity.deviceId) return null;
     const encoded = Buffer.from(peerSignalPublicKey, 'base64url');
     const key = api.PublicKey.deserialize(encoded);
     if (!Buffer.from(key.serialize()).equals(encoded)) return null;
     return createDMSignalBinding({ api, local: identity, peer: {
       profileId: address.senderProfileId, deviceId: address.senderDeviceId, publicKey: key,
-    } })(tx).decryptMessage(address, ciphertext);
+    } })(tx).decryptMessage(address, ciphertext, { requireExistingSession: continuation });
   };
 }
 
@@ -204,7 +205,8 @@ async function commitFirstContactResolutionPacket({
       const address = Object.freeze({ senderProfileId: peerProfileId, senderDeviceId: peerDeviceId,
         recipientProfileId: localProfileId, recipientDeviceId: localDeviceId, envelopeId });
       let packet;
-      const plaintext = await openPacket({ tx, address, ciphertext: bytes, peerSignalPublicKey: locator.peerSignalPublicKey });
+      const plaintext = await openPacket({ tx, address, ciphertext: bytes, peerSignalPublicKey: locator.peerSignalPublicKey,
+        ...(request.status === 'accepted' && { crossed: true }) });
       try {
         requireLive();
         packet = readPacket(plaintext);

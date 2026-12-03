@@ -94,7 +94,10 @@ async function stageFirstContactResolution({ storage, api, local, localRoot, pee
     try {
       const ciphertext = await bind(tx).encryptMessage({ senderProfileId: receiver.profileId, senderDeviceId: receiver.deviceId,
         recipientProfileId: peerProfileId, recipientDeviceId: locator.peerDeviceId, envelopeId }, plaintext);
-      if (ciphertext[0] !== api.CiphertextMessageType.Whisper) throw new Error('First-contact response requires an established Signal session');
+      const continuation = episodeId !== undefined && ciphertext[0] === api.CiphertextMessageType.PreKey;
+      if (!continuation && ciphertext[0] !== api.CiphertextMessageType.Whisper) {
+        throw new Error('First-contact response requires an established Signal session');
+      }
       return ciphertext;
     } finally {
       plaintext.fill(0);

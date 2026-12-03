@@ -161,7 +161,8 @@ function createFirstContactResolutionTransport({ storage, mailbox, local, localR
       }
 
       const existing = await fenced(loadReceipt);
-      if (existing) return settle({ status: 'duplicate' }, existing);
+      if (existing) return settle({ status: 'duplicate',
+        ...(existing.episodeId !== undefined && { decision: 'crossed-consent' }) }, existing);
       const packet = await mailbox.fetchFriendResolution({ requestId }, { signal, withSend: start => fencedTransaction(async tx => {
         const current = await readFirstContactResolutionPair(tx, pairs, locator, readTime);
         const crossed = current?.request.status === 'accepted' && await readCrossedResolution(tx,
