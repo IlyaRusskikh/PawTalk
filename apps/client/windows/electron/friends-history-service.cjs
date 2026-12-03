@@ -3388,6 +3388,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       const options = { profileId, cursor: seek?.cursor ?? null, limit: directory ? directoryScanSize : pageSize };
       const readAt = directory ? now() : null;
       let page;
+      let onlineLease;
       if (contactUpdate) {
         page = await updateFriend(current.store, profileId, request.peerId, epoch, async (tx, pairs, pair) => {
           if (operation === 'favorite') {
@@ -3512,6 +3513,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
           projectPreview: operation === 'friends' ? projectDirectoryPreview : undefined,
         });
         if (page && request.onlineOnly && canReadOnline && allowed(epoch)) {
+          onlineLease = lease;
           page = { ...page, rows: await readOnlineContacts(lease, epoch, page.rows, readAt) };
         }
       } else if (operation === 'list') {
@@ -3562,7 +3564,8 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
             requestTokens.set(actionToken, { ...requestScope, profileId, peerId: row.peerId, expiresAtMs: row.expiresAtMs });
             if (requestTokens.size > maxRequestTokens) requestTokens.delete(requestTokens.keys().next().value);
             return { ...row, actionToken };
-          }) : request.onlineOnly ? page.rows.filter(row => row.onlineUntilMs > replyAt) : page.rows;
+          }) : onlineLease ? await projectOnlineContacts(onlineLease, epoch, page.rows, replyAt) : page.rows;
+        if (!allowed(epoch) || (onlineLease && current !== onlineLease)) return revokedStatus(epoch);
         projection = { payload: { rows }, cursor: page.nextCursor };
       } else if (bookmarkList) {
         projection = projectBookmarkPage(page);
@@ -4043,11 +4046,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       await exchange.readPresence({ ...input, expired: { observation, at } });
       return null;
     }
-    return ['available', 'away', 'dnd'].includes(observation.mode)
-      ? { mode: observation.mode, expiresAtMs: observation.expiresAtMs,
-        ...(Number.isSafeInteger(observation.lastActivityAtMs) && observation.lastActivityAtMs > 0 &&
-          observation.lastActivityAtMs <= at && { lastActivityAtMs: observation.lastActivityAtMs }) }
-      : null;
+    return ['available', 'away', 'dnd'].includes(observation.mode) ? { observation, at } : null;
   }
 
   function readOnlineContacts(lease, epoch, rows, readAt) {
@@ -4060,12 +4059,36 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         if (!requireCurrent()) break;
         const { pair } = await pairs.readPair(profileId, row.peerId) ?? {};
         if (!requireCurrent() || currentRelationship(pair, readAt) !== 'friends') continue;
-        const presence = await readCurrentContactPresence(exchange, { storage: store, profileId, peerId: row.peerId,
-          pairRevision: pair.revision, friendSinceMs: pair.friendSinceMs, requireCurrent, signal }).catch(() => null);
-        if (presence && requireCurrent()) online.push({ ...row, onlineUntilMs: presence.expiresAtMs });
+        const scope = { peerId: row.peerId, pairRevision: pair.revision, friendSinceMs: pair.friendSinceMs };
+        const presence = await readCurrentContactPresence(exchange,
+          { ...scope, storage: store, profileId, requireCurrent, signal }).catch(() => null);
+        if (presence && requireCurrent()) online.push({ row, scope, observation: presence.observation });
       }
       return online;
     });
+  }
+
+  async function projectOnlineContacts(lease, epoch, entries, at) {
+    let remaining = entries;
+    let cutoff = at;
+    while (true) {
+      const expired = remaining.filter(({ observation }) => observation.expiresAtMs <= cutoff);
+      if (!expired.length) return remaining.map(({ row, observation }) => ({ ...row, onlineUntilMs: observation.expiresAtMs }));
+      // Another protected read can cross a pulse's deadline. Retire only the
+      // exact observation, under the same profile, pair and route authority.
+      remaining = remaining.filter(({ observation }) => observation.expiresAtMs > cutoff);
+      await runRequestJob(lease, epoch, async ({ store, profileId, signal, requireCurrent }) => {
+        for (const { scope, observation } of expired) {
+          if (!requireCurrent()) break;
+          await messaging.profileExchange.readPresence({ ...scope, storage: store, profileId, signal, requireCurrent,
+            expired: { observation, at: cutoff } }).catch(() => null);
+        }
+      });
+      if (!allowed(epoch)) return [];
+      const checkedAt = now();
+      if (!Number.isSafeInteger(checkedAt) || checkedAt < cutoff) return [];
+      cutoff = checkedAt;
+    }
   }
 
   async function peerProfileAction({ peerId }, documentCurrent, action = 'read') {
@@ -4086,8 +4109,12 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         if (action === 'read') {
           const details = await exchange.read(input);
           if (!usable()) return { status: 'locked' };
-          const presence = await readCurrentContactPresence(exchange, input);
+          const currentPresence = await readCurrentContactPresence(exchange, input);
           if (!usable()) return { status: 'locked' };
+          const { observation, at } = currentPresence ?? {};
+          const presence = observation && { mode: observation.mode, expiresAtMs: observation.expiresAtMs,
+            ...(Number.isSafeInteger(observation.lastActivityAtMs) && observation.lastActivityAtMs > 0 &&
+              observation.lastActivityAtMs <= at && { lastActivityAtMs: observation.lastActivityAtMs }) };
           return details || presence ? { status: 'ready', ...(details && { details }), ...(presence && { presence }) }
             : { status: 'unavailable' };
         }

@@ -253,7 +253,7 @@ export function FriendsDirectory({ kind, list, onClear, onChanged, onOpen, unrea
       <p role="status">{t('Защищённое хранилище для этого профиля ещё не создано.')}</p>
       <Button type="button" onClick={() => void load()}>{t('Обновить список')}</Button>
     </>}
-    {kind === 'friends' && (view.status === 'ready' || view.status === 'loading') &&
+    {kind === 'friends' && (view.status === 'ready' || view.status === 'loading' || onlineOnly && view.status === 'unavailable') &&
       <div className="friends-directory-filter" role="group" aria-label={t('Фильтр по статусу друзей')}>
         <Button type="button" aria-pressed={!onlineOnly} disabled={loadingMore || resolving || refreshPaused || view.status === 'loading'}
           onClick={() => applyOnlineFilter(false)}>{t('Все друзья')}</Button>

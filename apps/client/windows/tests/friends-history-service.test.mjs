@@ -4139,6 +4139,38 @@ test('online friends pages project only current verified presence, without expos
   await revoked;
 });
 
+test('an online page retires exact pulses crossing expiry before reply, including during retirement of another peer', async t => {
+  const setup = conversationFixture(t);
+  const [first, second, trailing] = Array.from({ length: 3 }, () => setup.peer())
+    .sort((left, right) => left.id.localeCompare(right.id));
+  for (const contact of [first, second, trailing]) await setup.setFriend(contact, 10);
+  const initial = new Map([
+    [first.id, { mode: 'available', expiresAtMs: 100_010, lastActivityAtMs: 99_700 }],
+    [second.id, { mode: 'away', expiresAtMs: 100_020, lastActivityAtMs: 99_800 }],
+  ]);
+  const retired = new Map();
+  let firstRead = true;
+  const service = setup.start({ profileExchange: { async readPresence(input) {
+    assert.equal(input.requireCurrent(), true);
+    assert.equal(input.profileId, profileId);
+    assert.equal(input.friendSinceMs, 10);
+    if (input.expired) {
+      assert.equal(input.expired.observation, initial.get(input.peerId), 'retirement uses the original verified observation');
+      retired.set(input.peerId, input.expired.at);
+      if (input.peerId === first.id) setup.setTime(100_020);
+      return null;
+    }
+    if (firstRead && input.peerId === trailing.id) setup.setTime(100_011);
+    return retired.has(input.peerId) ? null : initial.get(input.peerId);
+  } } });
+
+  assert.deepEqual(await service.friends({ onlineOnly: true }), { status: 'ready', rows: [], nextCursor: null });
+  assert.deepEqual([...retired], [[first.id, 100_011], [second.id, 100_020]]);
+  firstRead = false;
+  setup.setTime(100_001);
+  assert.deepEqual(await service.friends({ onlineOnly: true }), { status: 'ready', rows: [], nextCursor: null });
+});
+
 test('a local deletion invalidates stale cursors and mark tokens while preserving drafts and private unread coverage', async t => {
   const refresh = t.mock.fn();
   const setup = conversationFixture(t, refresh);

@@ -8,6 +8,8 @@ import test from 'node:test';
 import cards from '../electron/friends-contact-card.cjs';
 import inbox from '../electron/friends-first-contact-inbox.cjs';
 import pairs from '../electron/friends-pair-store.cjs';
+import admissions from '../electron/friends-relay-admissions.cjs';
+import selections from '../electron/friends-relay-selections.cjs';
 import service from '../electron/friends-proof-service.cjs';
 import requests from '../electron/friends-request-proof.cjs';
 import returnState from '../electron/friends-first-contact-return.cjs';
@@ -19,7 +21,9 @@ const { commitFirstContactPacket } = inbox;
 const { FriendsPairStore } = pairs;
 const { planPrivateFriendProof } = service;
 const { preparePrivateFriendRequest } = requests;
-const { readFirstContactReturnFromTransaction } = returnState;
+const { readFirstContactReturnFromTransaction, saveFirstContactReturnFromTransaction } = returnState;
+const { FriendsRelayAdmissions } = admissions;
+const { FriendsRelaySelections } = selections;
 const { friendsProfileIdForRoot } = identity;
 const { DMTransactionalState } = transactional;
 const namespace = 'friends-first-contact-inbox';
@@ -272,11 +276,33 @@ test('crossed consent needs local authorization before any new state can commit'
     return true;
   } }), { status: 'authority-expired' });
   assert.equal(await storage.transaction(tx => tx.getState('fixture-native', 'ec-spent')), null);
-  assert.deepEqual(await commitFirstContactPacket({ ...args, async authorizePending(pending, tx) {
-    assert.deepEqual(pending, outgoing);
-    assert.ok(await tx.getState('fixture-native', 'ec-spent'));
-    return true;
-  } }), { status: 'committed', decision: 'friends' });
+  const outgoingRoute = { ...returnRoute, relayId: id(24) };
+  const scope = { localDeviceId: input.localDeviceId, peerProfileId: input.senderProfileId };
+  const nativeArgs = { ...args, returnRoute, peerSignalPublicKey };
+  const denied = { status: 'request-rejected', decision: 'pending-admission-required' };
+  await storage.transaction(tx => saveFirstContactReturnFromTransaction(tx, {
+    ...scope, localProfileId: input.localProfileId, peerDeviceId: input.senderDeviceId, peerRoot: input.senderRoot,
+    direction: 'outgoing', route: outgoingRoute, peerSignalPublicKey, requestId: outgoing.requestId,
+    requestDigest: outgoing.requestDigest, expiresAtMs: outgoing.expiresAtMs,
+  }));
+  const routes = new FriendsRelaySelections({ storage, localProfileId: input.localProfileId, clock: input.now });
+  const grants = new FriendsRelayAdmissions({ storage, profileId: input.localProfileId, clock: input.now });
+  assert.equal((await routes.select({ ...scope, route: returnRoute, expectedRevision: 0,
+    requireCurrent: input.requireCurrent })).status, 'selected');
+  assert.deepEqual(await commitFirstContactPacket(nativeArgs), denied);
+  assert.equal((await routes.select({ ...scope, route: outgoingRoute, expectedRevision: 1,
+    requireCurrent: input.requireCurrent })).status, 'selected');
+  assert.deepEqual(await commitFirstContactPacket(nativeArgs), denied);
+  const expiry = nowMs + 10_000;
+  assert.equal((await grants.save({ expectedRevision: 0, requireCurrent: input.requireCurrent, result: {
+    profileId: input.localProfileId, deviceId: input.localDeviceId, grantId: id(25), relayId: outgoingRoute.relayId,
+    origin: outgoingRoute.origin, generationId: outgoingRoute.generationId, fingerprint: outgoingRoute.tlsFingerprint,
+    expiresAtMs: expiry,
+  } })).status, 'saved');
+  assert.deepEqual(await commitFirstContactPacket({ ...nativeArgs, senderDeviceId: id(5),
+    openPacket: opener({ ...input, senderDeviceId: id(5) }, packet).openPacket }), denied);
+  assert.equal(await storage.transaction(tx => tx.getState('fixture-native', 'ec-spent')), null);
+  assert.deepEqual(await commitFirstContactPacket(nativeArgs), { status: 'committed', decision: 'friends' });
   const pair = await store.readPair(input.localProfileId, input.senderProfileId);
   assert.equal(pair.pair.friendSinceMs, nowMs);
   assert.deepEqual(pair.pair.requests.map(row => row.status), ['accepted', 'accepted']);

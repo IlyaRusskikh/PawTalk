@@ -4,8 +4,12 @@ const { createHash } = require('node:crypto');
 const { DMSignalPacketRejected } = require('./dm-signal-binding.cjs');
 const { contactCardLifetimeMs } = require('./friends-contact-exchange.cjs');
 const { FriendsPairStore } = require('./friends-pair-store.cjs');
-const { saveFirstContactReturnFromTransaction } = require('./friends-first-contact-return.cjs');
+const { readFirstContactReturnFromTransaction, saveFirstContactReturnFromTransaction } =
+  require('./friends-first-contact-return.cjs');
 const { planPrivateFriendProof } = require('./friends-proof-service.cjs');
+const { readCurrentFriendsRelayAdmissionFromTransaction } = require('./friends-relay-admissions.cjs');
+const { friendsRelayDeniedFromTransaction } = require('./friends-relay-policy.cjs');
+const { readFriendsRelaySelectionFromTransaction } = require('./friends-relay-selections.cjs');
 const { friendsProfileIdForRoot } = require('./friends-root-public.cjs');
 
 const namespace = 'friends-first-contact-inbox';
@@ -132,11 +136,35 @@ async function commitFirstContactPacket({
           packet.senderCard.profileRoot !== senderRoot) {
         throw new RejectedFirstContactPacket({ status: 'invalid-packet' });
       }
+      async function authorizeCrossing(pending) {
+        if (typeof authorizePending === 'function') return authorizePending(pending, tx);
+        if (!returnRoute || pending.senderProfileId !== localProfileId || pending.recipientProfileId !== senderProfileId) {
+          return false;
+        }
+        const scope = { localProfileId, localDeviceId, peerProfileId: senderProfileId,
+          requestId: pending.requestId, direction: 'outgoing' };
+        const locator = await readFirstContactReturnFromTransaction(tx, scope, requireLive());
+        if (!locator || locator.requestDigest !== pending.requestDigest || locator.peerRoot !== senderRoot ||
+            locator.peerDeviceId !== senderDeviceId || locator.peerSignalPublicKey !== peerSignalPublicKey) return false;
+        // The saved request records local consent. Verify the current selection
+        // and admission independently of the Relay that carried this packet.
+        const route = locator.route;
+        const selected = (await readFriendsRelaySelectionFromTransaction(tx, scope)).route;
+        if (!selected || selected.relayId !== route.relayId || selected.generationId !== route.generationId ||
+            selected.origin !== route.origin || selected.tlsFingerprint !== route.tlsFingerprint ||
+            await friendsRelayDeniedFromTransaction(tx, localProfileId, route.relayId)) return false;
+        const grant = await readCurrentFriendsRelayAdmissionFromTransaction(tx, {
+          profileId: localProfileId, deviceId: localDeviceId, route, nowMs: requireLive(),
+        });
+        if (!grant) return false;
+        commitDeadline = Math.min(commitDeadline, locator.expiresAtMs, grant.expiresAtMs);
+        return true;
+      }
       const { status, transition } = await planPrivateFriendProof({
         store: { readPair: () => snapshot }, localProfileId, localRoot, peerProfileId: senderProfileId,
         peerCard: packet.senderCard, maxCardLifetimeMs: contactCardLifetimeMs, actorProfileId: senderProfileId,
         nowMs: observedAt, policy, maximumRequests,
-        authorizePending: typeof authorizePending === 'function' ? pending => authorizePending(pending, tx) : undefined,
+        authorizePending: authorizeCrossing,
         type: 'request', proof: packet.proof,
         historicalIdentityCard: true, admission: { proofKind: 'targeted-friend-code', senderProfileId,
           recipientProfileId: localProfileId, issuedNotBeforeMs: 1, expiresAtMs },
@@ -148,7 +176,7 @@ async function commitFirstContactPacket({
       const request = transition.next.pair.requests.find(row => row.requestId === requestId);
       const priorConsent = status === 'friends' ? transition.previous?.pair.requests.find(row => row.status === 'pending') : null;
       if (!request || (status === 'friends' && !priorConsent)) throw new Error('Invalid first-contact transition');
-      commitDeadline = Math.min(request.expiresAtMs, priorConsent?.expiresAtMs ?? expiresAtMs);
+      commitDeadline = Math.min(commitDeadline, request.expiresAtMs, priorConsent?.expiresAtMs ?? expiresAtMs);
       requireLive();
       if (!await pairs.compareAndSetPairFromTransaction(tx, localProfileId, senderProfileId,
         transition.previous, transition.next)) {

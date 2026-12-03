@@ -918,6 +918,13 @@ async function run() {
   await click('Все друзья');
   (await request(contacts, onlinePage + 1, [null])).resolve(favoritePage([rankedPeer, target]));
   await until(() => button(originalAlias), 'Returning to all contacts did not restore the full directory');
+  await click('В сети');
+  (await request(contacts, onlinePage + 2, [null, undefined, undefined, true])).resolve({ status:'unavailable' });
+  await until(() => shown('Список пока недоступен.') && button('Все друзья') && !button('Все друзья').disabled,
+    'A failed online request did not leave the All friends escape available');
+  await click('Все друзья');
+  (await request(contacts, onlinePage + 3, [null])).resolve(favoritePage([rankedPeer, target]));
+  await until(() => button(originalAlias), 'All friends did not restore the list after an online filter failure');
   await openFavoriteConversation(false);
   await click(addFavorite);
   (await request(favorites, 0, [peerId, true])).resolve({ status:'unavailable' });
