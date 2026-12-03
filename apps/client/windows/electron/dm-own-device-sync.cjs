@@ -549,23 +549,45 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
     return stage(operationId, undefined, expiresAtMs, tx => readPresenceForSend(tx, operationId, expiresAtMs));
   }
 
-  async function stagePublisherHandoff({ operationId, expiresAtMs, page } = {}) {
-    return stage(operationId, undefined, expiresAtMs, tx => handoff.capture(tx, page));
+  function publisherPacketDeadline(packetTTL, now) {
+    return packetTTL === undefined ? Infinity : now + Math.min(packetTTL, Number.MAX_SAFE_INTEGER - now);
   }
 
-  async function planPublisherHandoff() {
-    if (role !== 'sender') return null;
+  function publisherOperationId(chainDigest, page, expiresAtMs) {
+    return digest(signatureFrame('pawtalk-friends-own-publisher-send-v1', binding, chainDigest,
+      String(page), String(expiresAtMs))).slice(0, 32);
+  }
+
+  async function stagePublisherHandoff({ operationId, expiresAtMs, page } = {}, { packetTTL } = {}) {
+    if (packetTTL !== undefined && !positive(packetTTL)) return unavailable;
+    return stage(operationId, undefined, expiresAtMs, async tx => {
+      if (expiresAtMs > publisherPacketDeadline(packetTTL, current())) return null;
+      const snap = await handoff.capture(tx, page, expiresAtMs);
+      return snap && operationId === publisherOperationId(snap.chainDigest, page, expiresAtMs) ? snap : null;
+    });
+  }
+
+  async function planPublisherHandoff({ packetTTL } = {}) {
+    if (role !== 'sender' || (packetTTL !== undefined && !positive(packetTTL))) return null;
     try {
       return await writer(storage, context.expiresAtMs, async tx => {
         const chain = await handoff.currentChain(tx);
         if (!chain) return null;
-        const expiresAtMs = Math.min(context.expiresAtMs, chain.expiresAtMs);
+        const now = current();
+        const maximumExpiry = Math.min(context.expiresAtMs, chain.expiresAtMs, publisherPacketDeadline(packetTTL, now));
         const previous = await readState(tx, outbox, key, sentRow);
-        const same = previous?.binding === binding && previous.chainDigest === chain.chainDigest && previous.expiresAtMs === expiresAtMs;
+        const sameChain = previous?.binding === binding && previous.chainDigest === chain.chainDigest;
+        // Pages share an assembly deadline. An older queued packet must keep
+        // its exact bytes and can be retried once its remaining lifetime fits.
+        if (sameChain && previous.expiresAtMs > maximumExpiry) return null;
+        // Relay acceptance does not prove installation by an offline device.
+        // After the shared deadline, offer the still valid chain from page one.
+        const same = sameChain && previous.expiresAtMs > now;
+        const expiresAtMs = same ? previous.expiresAtMs : maximumExpiry;
         const page = same ? previous.page + Number(previous.accepted) : 1;
         if (page > chain.proofs.length) return null;
         const operationId = same && !previous.accepted ? previous.operationId :
-          digest(signatureFrame('pawtalk-friends-own-publisher-send-v1', binding, chain.chainDigest, String(page), String(expiresAtMs))).slice(0, 32);
+          publisherOperationId(chain.chainDigest, page, expiresAtMs);
         return { operationId, expiresAtMs, page };
       });
     } catch (error) {
@@ -645,7 +667,8 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
               expiresAtMs: row.expiresAtMs, requireCurrent: presenceChange.requireCurrent });
         }
         if (presence) {
-          const currentBody = publisher ? await handoff.capture(tx, row.page) : await readPresenceForSend(tx, row.operationId, row.expiresAtMs);
+          const currentBody = publisher ? await handoff.capture(tx, row.page, row.expiresAtMs)
+            : await readPresenceForSend(tx, row.operationId, row.expiresAtMs);
           return currentBody !== null && digest(JSON.stringify(currentBody)) === row.bodyDigest;
         }
         if (pin) return (await pin.capture(tx))?.eventId === row.bodyDigest;

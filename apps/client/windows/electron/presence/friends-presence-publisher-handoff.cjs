@@ -34,10 +34,10 @@ function createPresencePublisherHandoff({ context, profileKey, roster, clock }) 
     return { proofs, chainDigest: digest(proofs), expiresAtMs: proofs.at(-1).validUntilMs };
   }
 
-  async function capture(tx, page) {
+  async function capture(tx, page, expiresAtMs) {
     if (!pageIndex(page)) return null;
     const chain = await currentChain(tx);
-    if (!chain?.proofs[page - 1]) return null;
+    if (!chain?.proofs[page - 1] || expiresAtMs > chain.expiresAtMs) return null;
     return { page, count: chain.proofs.length, chainDigest: chain.chainDigest, proof: chain.proofs[page - 1] };
   }
 

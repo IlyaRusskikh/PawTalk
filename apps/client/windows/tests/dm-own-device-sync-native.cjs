@@ -931,13 +931,14 @@ async function exercise() {
         routeRevision: context.routeRevision + 1 };
       const reverseMailbox = localMailbox(reverse);
       const progress = new Map(parties.map(party => [party, {}]));
+      const publisherPacketTTL = 200;
       async function poll(party, provider) {
         const isWriter = party === writer;
         const forward = await acquire(isWriter ? mainAuthority : replicaAuthority, isWriter ? 'sender' : 'recipient');
         const backward = await acquire(resolver(party, isWriter ? mainDevice : ownDevice, isWriter ? replica : writer, reverse),
           isWriter ? 'recipient' : 'sender');
         await dispatchFriendsOwnPresence({ api, storage: party.storage, provider, forward, reverse: backward, signal, requireCurrent: current,
-          progress: progress.get(party), clock: time, async openTransport(capability) {
+          progress: progress.get(party), clock: time, packetTTL: publisherPacketTTL, async openTransport(capability) {
             const selected = capability.context.routeRevision === context.routeRevision ? mailbox : reverseMailbox;
             return capability.role === 'sender' ? selected.forSender : selected.forRecipient;
           } });
@@ -967,6 +968,15 @@ async function exercise() {
         }
         assert.equal(await read(linked, replica), null);
         assert.equal(await replica.storage.transaction(tx => tx.getState('own-presence-publisher', context.profileId)), null);
+        const checkpointSender = await engine(writer, mainAuthority, 'sender');
+        const queuedWithOldDeadline = await checkpointSender.planPublisherHandoff();
+        assert.ok(queuedWithOldDeadline.expiresAtMs - now > publisherPacketTTL);
+        assert.deepEqual(await checkpointSender.stagePublisherHandoff(queuedWithOldDeadline, { packetTTL: publisherPacketTTL }),
+          { status: 'unavailable' });
+        assert.deepEqual(await checkpointSender.stagePublisherHandoff(queuedWithOldDeadline), { status: 'staged', revision: 1 });
+        assert.equal(await checkpointSender.planPublisherHandoff({ packetTTL: publisherPacketTTL }), null);
+        now = queuedWithOldDeadline.expiresAtMs - publisherPacketTTL;
+        assert.deepEqual(await checkpointSender.planPublisherHandoff({ packetTTL: publisherPacketTTL }), queuedWithOldDeadline);
         await poll(writer, publisher);
         mailbox.acceptAck();
         await poll(replica, subscriber);
@@ -993,13 +1003,16 @@ async function exercise() {
       let sender = await engine(writer, mainAuthority, 'sender');
       let receiver = await engine(replica, replicaAuthority, 'recipient');
       const expiresAtMs = successor.expiresAtMs;
-      const first = await sender.planPublisherHandoff();
+      const first = await sender.planPublisherHandoff({ packetTTL: publisherPacketTTL });
       assert.equal(first.page, 1);
+      assert.equal(first.expiresAtMs, now + publisherPacketTTL);
       await poll(writer, publisher);
       assert.equal(mailbox.submits.length, 1);
       await writer.storage.close();
       writer.storage = writer.open('open');
       sender = await engine(writer, mainAuthority, 'sender');
+      now += 1;
+      assert.deepEqual(await sender.planPublisherHandoff({ packetTTL: publisherPacketTTL }), first);
       assert.deepEqual(await sender.stagePublisherHandoff(first), { status: 'already-staged', revision: 1 });
       assert.deepEqual(await sender.sendPending({ transport: mailbox.forSender, signal }), { status: 'relay-accepted', revision: 1 });
       assert.deepEqual(mailbox.submits[0], mailbox.submits[1]);
@@ -1012,8 +1025,9 @@ async function exercise() {
       await replica.storage.close();
       replica.storage = replica.open('open');
       receiver = await engine(replica, replicaAuthority, 'recipient');
-      const second = await sender.planPublisherHandoff();
+      const second = await sender.planPublisherHandoff({ packetTTL: publisherPacketTTL });
       assert.equal(second.page, 2);
+      assert.equal(second.expiresAtMs, first.expiresAtMs);
       assert.deepEqual(await sender.stagePublisherHandoff(second), { status: 'staged', revision: 2 });
       active = false;
       assert.deepEqual(await sender.sendPending({ transport: mailbox.forSender, signal }), { status: 'unavailable' });
@@ -1032,6 +1046,12 @@ async function exercise() {
       assert.equal(publication.publisherProofs.length, 2);
       assert.deepEqual(await replica.storage.transaction(tx => publication.readPolicy(tx, { requireCurrent: current })),
         { revision: 2, mode: 'away', shareLastActivity: false });
+      assert.equal(await sender.planPublisherHandoff({ packetTTL: publisherPacketTTL }), null);
+      now = first.expiresAtMs;
+      const offeredAgain = await sender.planPublisherHandoff({ packetTTL: publisherPacketTTL });
+      assert.equal(offeredAgain.page, 1, 'a recipient returning after the Relay deadline can still obtain the chain');
+      assert.equal(offeredAgain.expiresAtMs, now + publisherPacketTTL);
+      assert.notEqual(offeredAgain.operationId, first.operationId);
       assert.deepEqual(await savePolicy(subscriber, 'invisible'), { status: 'confirmed' });
       assert.equal(await replica.storage.transaction(tx => publication.readPolicy(tx, { requireCurrent: current })), null);
       const approvalFrame = friendsRosterWriterFrame(profile.profileKey, proof.approval);

@@ -30,7 +30,7 @@ async function scan({ inbound, inbox, current, scope, progress, signal }) {
   }
 }
 
-async function dispatchPublisherExchange({ api, storage, provider, forward, reverse, signal, requireCurrent, openTransport, progress, clock }) {
+async function dispatchPublisherExchange({ api, storage, provider, forward, reverse, signal, requireCurrent, openTransport, progress, clock, packetTTL }) {
   const { profileId } = forward.context;
   const current = () => !signal.aborted && requireCurrent();
   const exchange = await provider.openPublisherExchange({ profileId, deviceId: forward.deviceId, signal, requireCurrent: current });
@@ -41,11 +41,11 @@ async function dispatchPublisherExchange({ api, storage, provider, forward, reve
   const engine = capability => createDMOwnDeviceSync({ api, storage, capability, clock,
     presenceChange: { kind: 'publisher', requireCurrent: current, profileKey: exchange.profileKey, roster: exchange.roster } });
   const outbox = engine(send);
-  const page = await outbox.planPublisherHandoff();
+  const page = await outbox.planPublisherHandoff({ packetTTL });
   if (page && current()) {
     const transport = await openTransport(send);
     if (transport && current()) {
-      const staged = await outbox.stagePublisherHandoff(page);
+      const staged = await outbox.stagePublisherHandoff(page, { packetTTL });
       if (staged.status === 'staged' || staged.status === 'already-staged') await outbox.sendPending({ transport, signal });
     }
   }
@@ -55,12 +55,12 @@ async function dispatchPublisherExchange({ api, storage, provider, forward, reve
 }
 
 async function dispatchFriendsOwnPresence({ api, storage, provider, forward, reverse, signal, requireCurrent, openTransport, progress,
-  clock = Date.now }) {
+  clock = Date.now, packetTTL }) {
   const { profileId } = forward.context;
   const deviceId = forward.deviceId;
   if (typeof provider.openPublisherExchange === 'function') {
     await dispatchPublisherExchange({ api, storage, provider, forward, reverse, signal, requireCurrent, openTransport,
-      progress: progress.publisher ??= {}, clock });
+      progress: progress.publisher ??= {}, clock, packetTTL });
   }
   const opened = await provider.openPresence({ storage, profileId, deviceId, signal, requireCurrent });
   if (!opened?.current() || signal.aborted) return;

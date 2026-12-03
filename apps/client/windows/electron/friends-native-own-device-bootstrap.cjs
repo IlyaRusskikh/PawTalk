@@ -119,7 +119,7 @@ async function createNativeFriendsOwnDeviceBootstrapWorker({ identity, devices, 
       if (presencePolicy && typeof presencePolicy.openPresence === 'function') {
         try {
           await dispatchFriendsOwnPresence({ api, storage, provider: presencePolicy, forward: session.forward, reverse: session.reverse,
-            signal, requireCurrent: () => live() && session === active, openTransport, progress: presenceProgress, clock });
+            signal, requireCurrent: () => live() && session === active, openTransport, progress: presenceProgress, clock, packetTTL });
         } catch { /* Optional presence work must not restart own-device setup. */ }
       }
       if (sharedPinPolicy && typeof sharedPinPolicy.readApproved === 'function') {
