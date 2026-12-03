@@ -318,6 +318,7 @@ async function exerciseAttachmentTransport({ sender, recipient, reopenSender, re
   }
   const { objectId } = reserved;
   const uploaded = { objectId, state: 'published' };
+  let sequence;
   if (resumeRelay) {
     sender.close();
     const opened = [];
@@ -333,10 +334,22 @@ async function exerciseAttachmentTransport({ sender, recipient, reopenSender, re
     const progress = { ...uploaded, offset: bytes.length };
     assert.deepEqual(await uploadResumableRelayAttachment(upload), progress);
     assert.deepEqual(opened, [[0, 1024 * 1024], [1024 * 1024, 13]], 'reconnect must skip the committed ciphertext prefix');
-    assert.deepEqual(await uploadResumableRelayAttachment({ ...upload, openSource() {
+    let accepted;
+    let submissions = 0;
+    sequence = await uploadResumableRelayAttachment({ ...upload, openSource() {
       assert.fail('published attachment opened its local source');
-    } }), progress);
-    assert.equal(guarded, 8, 'each attachment operation and both PATCH bodies pass the local send fence');
+    }, async submitPublished(mailbox, sendGuard) {
+      const result = await mailbox.submitWithAttachments(attached, sendGuard);
+      if (++submissions === 1) {
+        accepted = result;
+        mailbox.close();
+        throw Object.assign(new Error('synthetic lost attached submission reply'), { code: 'DM_RELAY_MAILBOX_CLOSED' });
+      }
+      assert.equal(result, accepted, 'resubmitting the immutable attached packet returns the original sequence');
+      return result;
+    } });
+    assert.equal(submissions, 2);
+    assert.equal(guarded, 11, 'each control, submission, and PATCH body passes the local send fence');
     sender = await reopenSender();
   } else {
     assert.deepEqual(await sender.uploadAttachment({
@@ -344,7 +357,7 @@ async function exerciseAttachmentTransport({ sender, recipient, reopenSender, re
     }, fence), uploaded);
   }
   assert.deepEqual(uploaded, { objectId: reserved.objectId, state: 'published' });
-  const sequence = await sender.submitWithAttachments(attached, fence);
+  sequence ??= await sender.submitWithAttachments(attached, fence);
   assert.equal(await sender.submitWithAttachments(attached, fence), sequence);
   assert.deepEqual(await recipient.fetch(key, fence), { ciphertext: submission.ciphertext, expiresAtMs: submission.expiresAtMs });
   const reference = await recipient.fetchAttachmentReference(referenceQuery, fence);
@@ -374,7 +387,7 @@ async function exerciseAttachmentTransport({ sender, recipient, reopenSender, re
   }, fence);
   assert.deepEqual(result, { ciphertextBytes: bytes.length, offset: partial.length, receivedBytes: bytes.length - partial.length });
   assert.deepEqual(Buffer.concat(rest), bytes);
-  const retry = await reopenSender();
+  const retry = resumeRelay ? sender : await reopenSender();
   const unread = new Readable({ read() { assert.fail('already published retry consumed a new body'); } });
   try {
     assert.deepEqual(await retry.uploadAttachment({

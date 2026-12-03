@@ -133,10 +133,10 @@ async function deliverRelayDMFile({ storage, directory, address: input, fileId, 
           throw new FileSendUnavailable();
         }
       });
-      await uploadResumableRelayAttachment({ relay: mailboxOptions, objectId, ciphertextBytes: manifest.ciphertextBytes,
-        openSource, guard });
-      await openFileMailbox();
-      const sequence = await mailbox.submitWithAttachments({ ...target, ciphertext: packet.ciphertext, attachmentIds: [objectId] }, guard);
+      const sequence = await uploadResumableRelayAttachment({ relay: mailboxOptions, objectId,
+        ciphertextBytes: manifest.ciphertextBytes, openSource, guard,
+        submitPublished: (uploadMailbox, sendGuard) => uploadMailbox.submitWithAttachments({ ...target,
+          ciphertext: packet.ciphertext, attachmentIds: [objectId] }, sendGuard) });
       return { status: 'relay-accepted', sequence };
     });
   } catch (error) {

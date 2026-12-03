@@ -13,10 +13,11 @@ function uploadError(reason, cause) {
 
 // The caller owns the immutable staged ciphertext and the current send fence.
 // A fresh mailbox always uses the same pinned route and device claim.
-async function uploadResumableRelayAttachment({ relay, objectId, ciphertextBytes, openSource, guard }) {
+async function uploadResumableRelayAttachment({ relay, objectId, ciphertextBytes, openSource, guard, submitPublished }) {
   const withSend = guard?.withSend;
   if (!relay?.expected || typeof objectId !== 'string' || !/^[a-f0-9]{64}$/.test(objectId) || !Number.isSafeInteger(ciphertextBytes)
-      || ciphertextBytes < 1 || typeof openSource !== 'function' || typeof withSend !== 'function' || guard.beforeSend !== undefined) {
+      || ciphertextBytes < 1 || typeof openSource !== 'function' || typeof withSend !== 'function' || guard.beforeSend !== undefined
+      || (submitPublished !== undefined && typeof submitPublished !== 'function')) {
     throw uploadError('INVALID');
   }
   const expected = { ...relay.expected };
@@ -39,7 +40,6 @@ async function uploadResumableRelayAttachment({ relay, objectId, ciphertextBytes
       if (confirmed !== undefined && progress.offset !== confirmed && progress.offset !== offered) {
         throw uploadError('PROTOCOL');
       }
-      if (progress.state === 'published') return progress;
       confirmed = offered = progress.offset;
 
       while (confirmed < ciphertextBytes) {
@@ -67,7 +67,10 @@ async function uploadResumableRelayAttachment({ relay, objectId, ciphertextBytes
           source.destroy();
         }
       }
-      return await mailbox.finishAttachmentUpload(attachment, sendGuard);
+      if (progress.state !== 'published') progress = await mailbox.finishAttachmentUpload(attachment, sendGuard);
+      // The exact attached packet can use the live upload session. If its
+      // reply was lost, a fresh pinned session can submit the same packet.
+      return submitPublished ? await submitPublished(mailbox, sendGuard) : progress;
     } catch (error) {
       if (attempt || signal.aborted || error?.code !== 'DM_RELAY_MAILBOX_CLOSED') throw error;
     } finally {
