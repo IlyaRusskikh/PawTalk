@@ -194,6 +194,37 @@ test('a replacement observed during read-only SQLCipher verification is preserve
   assert.deepEqual(await fs.readFile(f.keyPath), replacement);
 });
 
+test('Windows key rewrap retries a transient sharing failure without replacing a changed container',
+  { skip: process.platform !== 'win32' }, async t => {
+    for (const outcome of ['transient', 'replaced', 'persistent']) await t.test(outcome, async sub => {
+      const f = await fixture(sub);
+      await f.provider.initialize(profile, createMarker);
+      const original = await fs.readFile(f.keyPath);
+      f.safeStorage.rotate();
+      const replacement = await f.safeStorage.encryptStringAsync('protected replacement');
+      const rename = fs.rename;
+      const attempts = sub.mock.method(fs, 'rename', async (staged, destination) => {
+        assert.equal(destination, f.keyPath);
+        assert.ok(staged.endsWith('.pending'));
+        if (outcome === 'transient' && attempts.mock.callCount() > 0) return rename(staged, destination);
+        if (outcome === 'replaced') await fs.writeFile(destination, replacement);
+        throw Object.assign(new Error('Sharing denied'), { code: 'EPERM' });
+      });
+      const open = () => f.provider.open(profile, outcome === 'transient' ? ({ databasePath }) => fs.readFile(databasePath)
+        : noCallback, { verifyDatabase: async ({ databasePath }) => assert.deepEqual(await fs.readFile(databasePath), mark) });
+      if (outcome === 'transient') {
+        assert.deepEqual(await open(), mark);
+        assert.notDeepEqual(await fs.readFile(f.keyPath), original);
+        assert.ok(attempts.mock.callCount() >= 2 && attempts.mock.callCount() <= 4);
+      } else {
+        await assert.rejects(open(), { code: outcome === 'replaced' ? 'DM_STORAGE_RECOVERY_REQUIRED' : 'EPERM' });
+        assert.deepEqual(await fs.readFile(f.keyPath), outcome === 'replaced' ? replacement : original);
+        assert.equal(attempts.mock.callCount(), outcome === 'replaced' ? 1 : 4);
+      }
+      assert.deepEqual(await fs.readdir(path.dirname(f.keyPath)), ['messenger.db', 'storage.key']);
+    });
+  });
+
 test('secure storage unavailability and a container for a different profile deny open', async t => {
   const f = await fixture(t);
   f.safeStorage.available = false;

@@ -3,10 +3,12 @@
 const { createHash, randomBytes } = require('node:crypto');
 const fs = require('node:fs/promises');
 const path = require('node:path');
+const { setTimeout: wait } = require('node:timers/promises');
 
 const pending = new Map();
 const keyBytes = 32;
 const maxContainerSize = 4096;
+const sharingRetryDelaysMs = [15, 35, 75];
 const databaseName = 'messenger.db';
 const databaseFiles = [databaseName, databaseName + '-wal', databaseName + '-shm', databaseName + '-journal'];
 const isId = value => typeof value === 'string' && value.length === 64 && !/[^0-9a-f]/.test(value);
@@ -71,6 +73,23 @@ function validateProtected(bytes) {
   return bytes;
 }
 
+async function replaceContainer(staged, file, expected) {
+  for (let attempt = 0; ; attempt++) {
+    const info = await inspect(file);
+    if (!info || info.size !== expected.length || !(await fs.readFile(file)).equals(expected)) throw recovery();
+    try {
+      await fs.rename(staged, file);
+      return;
+    } catch (error) {
+      if (process.platform !== 'win32' || !['EPERM', 'EBUSY'].includes(error.code) ||
+          attempt >= sharingRetryDelaysMs.length) throw error;
+      // Another Windows handle may briefly deny replacement. Recheck the
+      // original container before retrying the same atomic rename.
+      await wait(sharingRetryDelaysMs[attempt]);
+    }
+  }
+}
+
 // The complete encrypted bytes are flushed before they can be observed at the
 // final path. Initial provisioning cannot overwrite an existing container.
 async function publishContainer(file, bytes, expected) {
@@ -83,13 +102,8 @@ async function publishContainer(file, bytes, expected) {
     } finally {
       await handle.close();
     }
-    if (expected) {
-      const info = await inspect(file);
-      if (!info || info.size !== expected.length || !(await fs.readFile(file)).equals(expected)) throw recovery();
-      await fs.rename(staged, file);
-    } else {
-      await fs.link(staged, file);
-    }
+    if (expected) await replaceContainer(staged, file, expected);
+    else await fs.link(staged, file);
   } finally {
     // A protected staging file left by a sharing violation does not make
     // successful publication fail. Only the final name is authoritative.
