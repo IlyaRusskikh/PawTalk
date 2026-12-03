@@ -1275,6 +1275,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         try {
           if (!live()) return { status: 'locked' };
           if (scope?.peerId !== peerId) return { status: 'none' };
+          if (scope.temporaryTextOnly) return { status: 'unavailable' };
           lease = await acquireAttachmentStore(epoch, scope.profileId);
           if (!live()) return { status: 'locked' };
           const { profileId, store } = lease;
@@ -1504,6 +1505,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     if (!lease || !slot || slot.token !== token || slot.peerId !== peerId || slot.profileId !== lease.profileId) {
       return { status: 'invalid-request' };
     }
+    if (slot.temporaryTextOnly) return { status: 'unavailable' };
     const lifecycle = lease.interactiveOutbox;
     if (!lifecycle || lifecycle.actionPending) return { status: 'busy' };
     const { signal } = lifecycle.controller;
@@ -1774,7 +1776,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
   async function changeOutgoingText(request, confirmDocument, stage) {
     if (!request) return { status: 'invalid-request' };
     const scope = deliverySlot;
-    if (!scope || scope.peerId !== request.peerId || scope.token !== request.token ||
+    if (!scope || scope.temporaryTextOnly || scope.peerId !== request.peerId || scope.token !== request.token ||
         typeof confirmDocument !== 'function' || typeof stage !== 'function') return { status: 'unavailable' };
     const epoch = revision;
     const currentScope = () => allowed(epoch) && deliverySlot === scope && validAttachmentDocument(confirmDocument);
@@ -2548,7 +2550,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     return { peerId, friendSinceMs, pairRevision, messageId: randomBytes(32).toString('hex') };
   }
 
-  function issueSendToken(profileId, peerId, friendSinceMs, pairRevision, fresh = false) {
+  function issueSendToken(profileId, peerId, friendSinceMs, pairRevision, fresh = false, temporaryTextOnly = false) {
     if (typeof messaging?.stage !== 'function') return undefined;
     const token = randomBytes(16).toString('hex');
     const key = profileId + '.' + peerId;
@@ -2556,7 +2558,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     const intent = retained?.friendSinceMs === friendSinceMs && retained.pairRevision === pairRevision
       ? retained : newSendIntent(peerId, friendSinceMs, pairRevision);
     sendSlot?.alternateInvitations?.receiver.invalidate();
-    sendSlot = { token, key, profileId, peerId, friendSinceMs, pairRevision, intent };
+    sendSlot = { token, key, profileId, peerId, friendSinceMs, pairRevision, intent, temporaryTextOnly };
     return token;
   }
 
@@ -2570,6 +2572,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     if (!slot || !choice || request.token !== choice.token || request.peerId !== slot.peerId || profileId !== slot.profileId) {
       return { status: 'invalid-request' };
     }
+    if (slot.temporaryTextOnly && (addressed || request.replyTo !== undefined)) return { status: 'unavailable' };
     const choiceCurrent = () => !addressed || (slot[choiceKey] === choice && now() < choice.target.expiresAtMs && choice.documentCurrent());
     if (!choiceCurrent()) return { status: 'unavailable' };
     if (linkPreviewRequest?.peerId === request.peerId) linkPreviewRequest.controller.abort();
@@ -2705,7 +2708,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
             choice.intent = newSendIntent(slot.peerId, slot.friendSinceMs, slot.pairRevision);
           }
           return { status: 'retry-ready', sendToken: addressed ? slot.token :
-            issueSendToken(profileId, slot.peerId, slot.friendSinceMs, slot.pairRevision, true) };
+            issueSendToken(profileId, slot.peerId, slot.friendSinceMs, slot.pairRevision, true, slot.temporaryTextOnly) };
         }
       }
       const recoveringEarlierSend = changed && intent.recovered === true;
@@ -2796,7 +2799,8 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       return {
         status: recoveringEarlierSend ? 'recovered' : 'queued', messageId: intent.messageId,
         ...(item && { item }),
-        sendToken: addressed ? slot.token : issueSendToken(profileId, slot.peerId, slot.friendSinceMs, slot.pairRevision, true),
+        sendToken: addressed ? slot.token :
+          issueSendToken(profileId, slot.peerId, slot.friendSinceMs, slot.pairRevision, true, slot.temporaryTextOnly),
       };
     } catch (error) {
       if (!sendCurrent()) return { status: 'locked' };
@@ -3199,9 +3203,9 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       if (!seek && messaging?.profileExchange && typeof readOwnProfileDetails === 'function') reply.profileExchange = true;
       if (!seek && typeof messaging?.stage === 'function' && typeof readRelaySelectionMissing === 'function') {
         try {
-          if (await readRelaySelectionMissing(tx, { profileId, peerId, requireCurrent: () => allowed(epoch) }) === true) {
-            reply.deliveryRouteMissing = true;
-          }
+          const route = await readRelaySelectionMissing(tx, { profileId, peerId, requireCurrent: () => allowed(epoch) });
+          if (route === true) reply.deliveryRouteMissing = true;
+          if (route === 'temporary-text') reply.temporaryTextOnly = true;
         } catch { /* Unverified selection does not make local history unavailable. */ }
         if (!allowed(epoch)) return { status: 'locked' };
       }
@@ -3632,6 +3636,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
             deliverySlot.initialInboxHead === projection.markThrough) deliverySlot.initialCovered = true;
       }
       if (conversation && !seek) {
+        const temporaryTextOnly = payload.temporaryTextOnly === true;
         for (const [token, binding] of draftTokens) {
           if (binding.profileId === profileId && binding.peerId === payload.peerId) {
             draftTokens.delete(token);
@@ -3645,12 +3650,14 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         payload.draftToken = token;
         relayDiagnosticsSlot = { token, profileId, peerId: payload.peerId,
           friendSinceMs: projection.friendSinceMs, pairRevision: projection.pairRevision };
-        const sendToken = issueSendToken(profileId, payload.peerId, projection.friendSinceMs, projection.pairRevision);
+        const sendToken = issueSendToken(profileId, payload.peerId, projection.friendSinceMs, projection.pairRevision, false, temporaryTextOnly);
         if (sendToken !== undefined) {
           payload.sendToken = sendToken;
-          if (projection.canReply) payload.canReply = true;
+          if (!temporaryTextOnly && projection.canReply) payload.canReply = true;
         }
-        const attachmentToken = issueAttachmentToken(profileId, payload.peerId, projection.friendSinceMs, projection.pairRevision);
+        if (temporaryTextOnly) clearAttachmentAudience();
+        const attachmentToken = temporaryTextOnly ? undefined :
+          issueAttachmentToken(profileId, payload.peerId, projection.friendSinceMs, projection.pairRevision);
         if (typeof attachmentFiles?.thumbnail === 'function') {
           thumbnailAudience = { profileId, peerId: payload.peerId, friendSinceMs: projection.friendSinceMs, pairRevision: projection.pairRevision };
         }
@@ -3661,11 +3668,14 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         if (payload.outgoingHistory) {
           const deliveryToken = randomBytes(16).toString('hex');
           deliverySlot = { token: deliveryToken, profileId, peerId: payload.peerId,
-            friendSinceMs: projection.friendSinceMs, pairRevision: projection.pairRevision };
+            friendSinceMs: projection.friendSinceMs, pairRevision: projection.pairRevision, temporaryTextOnly };
           payload.deliveryToken = deliveryToken;
-          if (typeof messaging?.stageTextMutation === 'function') payload.canMutateText = true;
-          if (typeof messaging?.stageSharedPin === 'function') payload.canSharePins = true;
-          if (interactiveHistoryLimits && typeof interactiveOutboxProvider()?.resolveActionTargets === 'function') {
+          if (!temporaryTextOnly && typeof messaging?.stageTextMutation === 'function') payload.canMutateText = true;
+          if (typeof messaging?.stageSharedPin === 'function') {
+            if (temporaryTextOnly) payload.canReadSharedPins = true;
+            else payload.canSharePins = true;
+          }
+          if (!temporaryTextOnly && interactiveHistoryLimits && typeof interactiveOutboxProvider()?.resolveActionTargets === 'function') {
             const outbox = current.interactiveOutbox?.outbox;
             if (typeof outbox?.stageAction === 'function') payload.canInteract = true;
             if (typeof outbox?.stageCreate === 'function') payload.canCreateInteractive = true;
@@ -3778,7 +3788,8 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     const lease = current;
     const epoch = revision;
     const provider = messaging?.alternateDevices;
-    if (!provider || !slot || !lease || lease.profileId !== slot.profileId || request.peerId !== slot.peerId) return { status: 'unavailable' };
+    if (!provider || !slot || slot.temporaryTextOnly || !lease || lease.profileId !== slot.profileId ||
+        request.peerId !== slot.peerId) return { status: 'unavailable' };
     const selected = submit ? alternateDeviceTokens.get(request.token) : null;
     if (submit ? selected?.slot !== slot : request.token !== slot.token) return { status: 'unavailable' };
     const live = () => current === lease && sendSlot === slot && allowed(epoch) && documentCurrent() &&
@@ -3823,7 +3834,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     const stage = standby ? messaging?.stageStandby : messaging?.stageAlternate;
     const choiceKey = standby ? 'standbySend' : 'alternateSend';
     if (typeof provider?.listSendTarget !== 'function' || typeof stage !== 'function' ||
-        !slot || !lease || lease.profileId !== slot.profileId || request.peerId !== slot.peerId ||
+        !slot || slot.temporaryTextOnly || !lease || lease.profileId !== slot.profileId || request.peerId !== slot.peerId ||
         request.token !== slot.token) return { status: 'unavailable' };
     const live = () => current === lease && sendSlot === slot && allowed(epoch) && documentCurrent();
     if (!live()) return { status: 'locked' };
@@ -4140,7 +4151,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     const lease = current;
     const epoch = revision;
     if (!exchange || !slot || !lease || slot.profileId !== lease.profileId || slot.peerId !== peerId ||
-        (action === 'share' && typeof readOwnProfileDetails !== 'function')) return { status: 'unavailable' };
+        (action === 'share' && (slot.temporaryTextOnly || typeof readOwnProfileDetails !== 'function'))) return { status: 'unavailable' };
     const live = () => current === lease && sendSlot === slot && allowed(epoch) && documentCurrent();
     if (!live()) return { status: 'locked' };
     try {
@@ -4187,7 +4198,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     const slot = sendSlot;
     const lease = current;
     const epoch = revision;
-    if (typeof messaging?.openAlternateConsentReceiver !== 'function' || !slot || !lease ||
+    if (typeof messaging?.openAlternateConsentReceiver !== 'function' || !slot || slot.temporaryTextOnly || !lease ||
         lease.profileId !== slot.profileId || request.peerId !== slot.peerId) return { status: 'unavailable' };
     const selected = accept ? slot.alternateInvitations?.tokens.get(request.token) : null;
     if (accept ? !selected : request.token !== slot.token) return { status: 'unavailable' };

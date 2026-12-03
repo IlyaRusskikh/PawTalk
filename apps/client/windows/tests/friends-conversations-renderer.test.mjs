@@ -3403,6 +3403,26 @@ async function run() {
   await delay(30);
   check(opens.length === staleRetryOpen + 1 && !shown('Файл добавлен в очередь.'), 'A retry result after blur reopened protected history');
 
+  const previousTextRetry = window.desktop.retryFriendsText;
+  window.desktop.retryFriendsText = () => { throw Error('Rendering a retry action must not hand off text'); };
+  const retryableText = { ...expiredText, canRetryText:true };
+  const textRetryModePage = { ...queuePage, items:[retryableText, fileItem], deliveryToken:'room-text-delivery' };
+  await enterFriends([{ peerId }], { ...textRetryModePage, temporaryTextOnly:true, attachmentToken:'obsolete-permanent-picker' });
+  const textOnlyHint = 'Через временный Relay можно отправлять только текстовые сообщения.';
+  await until(() => shown(textOnlyHint) && button('Отправить') && fileCard(), 'Temporary text-only scope lost the draft, Send, or local history');
+  check(exactDraft(composerDraft) && !attachButton() && !retryButton() &&
+    !profile().querySelector('[aria-label="Ответить"]'), 'Temporary text-only scope offered a permanent action');
+
+  await enterFriends([{ peerId }]);
+  const permanentRetryOpen = opens.length;
+  await click(peerId);
+  (await request(opens, permanentRetryOpen, [peerId, null])).resolve({ ...textRetryModePage, attachmentToken:'new-permanent-picker' });
+  await until(() => retryButton()?.closest('li')?.textContent.includes(retryableText.text) && attachButton(),
+    'Selecting a permanent route did not restore the eligible text retry and attachment actions');
+  check(!shown(textOnlyHint) && exactDraft(composerDraft) && profile().querySelector('[aria-label="Ответить"]'),
+    'Permanent route retained the temporary text-only scope');
+  window.desktop.retryFriendsText = previousTextRetry;
+
   const previewRequests = [];
   window.desktop.previewFriendsAttachment = (...args) => deferred(previewRequests, args);
   let blobUrls = 0;

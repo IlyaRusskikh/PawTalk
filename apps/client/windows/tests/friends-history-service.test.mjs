@@ -908,6 +908,55 @@ test('opening another confirmed conversation waits for a pending draft and leave
   assert.equal((await service.conversation({ peerId: original.id })).draft, text);
 });
 
+test('a temporary text-only selection retains drafts and delivery while withholding permanent route actions', async t => {
+  const setup = conversationFixture(t, undefined, async () => null, { async hasOutgoingReplyTarget() { return true; } });
+  const friend = setup.peer();
+  await setup.setFriend(friend, 99_000);
+  let relay = false;
+  const forbidden = t.mock.fn(() => assert.fail('Temporary text-only scope reached a permanent route provider'));
+  const stage = t.mock.fn(async () => ({ status: 'staged' }));
+  const service = setup.start({ stage, authorizeReply: forbidden, stageTextMutation: forbidden, stageSharedPin: forbidden,
+    fileOutbox: { authorizeLocal: forbidden } }, { pickSource: forbidden, queue: forbidden, directory: forbidden },
+  undefined, forbidden, async () => relay);
+  const open = () => service.conversation({ peerId: friend.id });
+  const permanent = await open();
+  assert.ok(permanent.attachmentToken);
+  assert.equal(permanent.canReply, true);
+  assert.equal(permanent.canSharePins, true);
+  assert.equal(permanent.canMutateText, true);
+  const text = 'Keep this conversation draft';
+  assert.deepEqual(await service.saveConversationDraft({ peerId: friend.id, token: permanent.draftToken, text }), { status: 'saved' });
+
+  relay = 'temporary-text';
+  const temporary = await open();
+  assert.equal(temporary.temporaryTextOnly, true);
+  assert.equal(temporary.draft, text);
+  assert.deepEqual(temporary.items, permanent.items);
+  assert.ok(temporary.sendToken && temporary.deliveryToken);
+  assert.equal(temporary.canReadSharedPins, true);
+  for (const field of ['deliveryRouteMissing', 'canReply', 'attachmentToken', 'canSendGallery', 'canMutateText', 'canSharePins']) {
+    assert.equal(temporary[field], undefined, field);
+  }
+  assert.deepEqual(await service.queueAttachment({ peerId: friend.id, token: permanent.attachmentToken }, () => true),
+    { status: 'unavailable' });
+  const replyTo = { direction: 'incoming', messageId: id('9') };
+  assert.deepEqual(await service.sendConversation({ peerId: friend.id, token: temporary.sendToken, text, replyTo }),
+    { status: 'unavailable' });
+  const sent = await service.sendConversation({ peerId: friend.id, token: temporary.sendToken, text });
+  assert.equal(sent.status, 'queued');
+  assert.ok(sent.sendToken);
+  assert.deepEqual(await service.sendConversation({ peerId: friend.id, token: sent.sendToken, text, replyTo }),
+    { status: 'unavailable' });
+  assert.equal(stage.mock.callCount(), 1);
+  assert.equal(forbidden.mock.callCount(), 0);
+
+  relay = false;
+  const restored = await open();
+  assert.equal(restored.temporaryTextOnly, undefined);
+  assert.equal(restored.canReply, true);
+  assert.ok(restored.attachmentToken);
+});
+
 test('conversation reports only a known missing Relay selection for this device and friend', async t => {
   const setup = conversationFixture(t);
   const friend = setup.peer();

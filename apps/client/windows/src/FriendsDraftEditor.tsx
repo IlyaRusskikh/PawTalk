@@ -28,7 +28,8 @@ export type FriendsGalleryAccess = {
 type GalleryStatus = { token: string; status: 'ready' | 'busy' | 'unavailable' | 'dismissed'; selection?: FriendsGallerySelection };
 type GalleryChange = { kind: 'select' } | { kind: 'cancel' } | { kind: 'dismiss' } | { kind: 'remove'; attachmentId: string };
 
-export function FriendsDraftEditor({ peerId, token, initialText, save, send, sendToken, deliveryRouteMissing, deliveryDiagnostics, openRelayNodes, queueAttachment, queueVoice, attachmentToken,
+export function FriendsDraftEditor({ peerId, token, initialText, save, send, sendToken, deliveryRouteMissing, temporaryTextOnly,
+  deliveryDiagnostics, openRelayNodes, queueAttachment, queueVoice, attachmentToken,
   gallery, prepareLinkPreview, createInteractive, reply, onCancelReply, onClear, onUnavailable, openAlternateDevices, alternateSend, onTypingInput }: {
   peerId: string;
   token: string;
@@ -37,6 +38,7 @@ export function FriendsDraftEditor({ peerId, token, initialText, save, send, sen
   send?: NonNullable<NonNullable<Window['desktop']>['sendFriendsConversation']>;
   sendToken?: string;
   deliveryRouteMissing?: boolean;
+  temporaryTextOnly?: boolean;
   deliveryDiagnostics?: { open(trigger: HTMLButtonElement): void; disabled: boolean };
   openRelayNodes?(): void;
   queueAttachment?: NonNullable<Window['desktop']>['queueFriendsAttachment'];
@@ -94,7 +96,8 @@ export function FriendsDraftEditor({ peerId, token, initialText, save, send, sen
   const id = useId();
   const canSend = Boolean(send && sendToken);
   const deliveryHint = deliveryRouteMissing ? t('Для этого контакта не выбран узел доставки. Черновик сохраняется на этом устройстве.') :
-    canSend ? null : t('Отправка пока недоступна. Черновик сохраняется на этом устройстве.');
+    !canSend ? t('Отправка пока недоступна. Черновик сохраняется на этом устройстве.') :
+    temporaryTextOnly ? t('Через временный Relay можно отправлять только текстовые сообщения.') : null;
   const galleryEnabled = Boolean(gallery && attachmentToken);
   const currentGallery = galleryEnabled && galleryStatus?.token === attachmentToken ? galleryStatus : undefined;
   const galleryDraft = currentGallery?.selection;

@@ -91,6 +91,7 @@ type HistoryView = Page & {
   draftToken?: string;
   sendToken?: string;
   deliveryRouteMissing?: true;
+  temporaryTextOnly?: true;
   attachmentToken?: string;
   canSendGallery?: true;
   canReply?: true;
@@ -98,6 +99,7 @@ type HistoryView = Page & {
   canCreateInteractive?: true;
   canMutateText?: true;
   canSharePins?: true;
+  canReadSharedPins?: true;
   profileExchange?: true;
   acceptanceQueued?: true;
   deliveryToken?: string;
@@ -349,6 +351,7 @@ function updatedHistory(previous: HistoryView, page: Extract<FriendsHistoryPage,
     draftToken: firstPage ? confirmed?.draftToken : previous.draftToken,
     sendToken: firstPage ? confirmed?.sendToken : previous.sendToken,
     deliveryRouteMissing: firstPage ? confirmed?.deliveryRouteMissing : previous.deliveryRouteMissing,
+    temporaryTextOnly: firstPage ? confirmed?.temporaryTextOnly : previous.temporaryTextOnly,
     attachmentToken: firstPage ? confirmed?.attachmentToken : previous.attachmentToken,
     canSendGallery: firstPage ? confirmed?.canSendGallery : previous.canSendGallery,
     canReply: firstPage ? confirmed?.canReply : previous.canReply,
@@ -356,6 +359,7 @@ function updatedHistory(previous: HistoryView, page: Extract<FriendsHistoryPage,
     canCreateInteractive: firstPage ? confirmed?.canCreateInteractive : previous.canCreateInteractive,
     canMutateText: firstPage ? confirmed?.canMutateText : previous.canMutateText,
     canSharePins: firstPage ? confirmed?.canSharePins : previous.canSharePins,
+    canReadSharedPins: firstPage ? confirmed?.canReadSharedPins : previous.canReadSharedPins,
     profileExchange: firstPage ? confirmed?.profileExchange : previous.profileExchange,
     deliveryToken: firstPage ? confirmed?.deliveryToken : previous.deliveryToken,
     updateCursor: firstPage ? confirmed?.updateCursor : previous.updateCursor,
@@ -394,9 +398,11 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
   runConversationOperation<Result>(operation: () => Promise<Result>): Promise<Result>;
 }) {
   const [view, setView] = useState<View | null>(null);
-  const typingScope = view?.kind === 'conversation' && view.status === 'ready' && !view.deliveryRouteMissing ? view : undefined;
+  const typingScope = view?.kind === 'conversation' && view.status === 'ready' && !view.deliveryRouteMissing &&
+    !view.temporaryTextOnly ? view : undefined;
   const composerTyping = useFriendsTyping(typing, typingScope?.peerId, typingScope?.deliveryToken, onClear);
-  const pinScope = view?.kind === 'conversation' && view.status === 'ready' && view.canSharePins ? view : undefined;
+  const pinScope = view?.kind === 'conversation' && view.status === 'ready' &&
+    (view.canSharePins || view.canReadSharedPins) ? view : undefined;
   const sharedPins = useFriendsSharedPins(readSharedPins, pinScope?.peerId, pinScope?.deliveryToken, pinScope?.items, onClear, onActivity);
   const [pinError, setPinError] = useState<string>();
   const [pinList, setPinList] = useState<{ peerId: string; token: string; trigger: HTMLButtonElement }>();
@@ -576,10 +582,10 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
   }, [visualSelection, clearGallery, previewAttachment, view]);
   useLayoutEffect(() => retireGalleryMedia, [retireGalleryMedia]);
 
-  const canReply = !!(view?.kind === 'conversation' && view.status === 'ready' && view.canReply && send &&
+  const canReply = !!(view?.kind === 'conversation' && view.status === 'ready' && !view.temporaryTextOnly && view.canReply && send &&
     view.sendToken && view.draftToken && saveDraft);
   const canCreateInteractive = Boolean(createInteractiveMessage && readUpdates && onActivity && view?.kind === 'conversation' &&
-    view.status === 'ready' && view.canCreateInteractive && view.deliveryToken && view.updateCursor);
+    view.status === 'ready' && !view.temporaryTextOnly && view.canCreateInteractive && view.deliveryToken && view.updateCursor);
   const editor = canCreateInteractive && view?.kind === 'conversation' && interactiveEditor?.token === view.deliveryToken ? interactiveEditor : undefined;
   const replyScope = canReply && view?.kind === 'conversation' && replyDraft?.peerId === view.peerId &&
     replyDraft.draftToken === view.draftToken ? replyDraft : null;
@@ -711,11 +717,13 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
             setView({ kind: 'conversation', peerId: page.peerId, alias: page.alias, favorite: page.favorite, hidden: page.hidden,
               ...(peerId && { acceptanceQueued: true }),
               draftToken: page.draftToken, draft: page.draftToken ? page.draft : undefined,
-              sendToken: page.sendToken, deliveryRouteMissing: page.deliveryRouteMissing, attachmentToken: page.attachmentToken,
+              sendToken: page.sendToken, deliveryRouteMissing: page.deliveryRouteMissing, temporaryTextOnly: page.temporaryTextOnly,
+              attachmentToken: page.attachmentToken,
               canSendGallery: page.canSendGallery,
               canReply: page.canReply, deliveryToken: page.deliveryToken, profileExchange: page.profileExchange,
               canMutateText: page.canMutateText,
               canSharePins: page.canSharePins,
+              canReadSharedPins: page.canReadSharedPins,
               updateCursor: page.updateCursor, outgoingHistory: page.outgoingHistory,
               unreadFrom: page.unreadFrom, readToken: page.readToken,
               items: page.items, cursor: page.nextCursor, status: 'ready' });
@@ -1900,6 +1908,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
 
   async function retryCurrentText(messageId: string, rowId: string, trigger: HTMLButtonElement) {
     if (!retryText || !open || view?.kind !== 'conversation' || view.status !== 'ready' || !view.deliveryToken ||
+        view.temporaryTextOnly || view.deliveryRouteMissing ||
         pending.current || writeInFlight.current || searchInFlight.current || document.hidden || !document.hasFocus()) return;
     const item = timelineItems?.get(historyKey({ messageId, direction: 'outgoing' }));
     if (item?.direction !== 'outgoing' || item.attachment || item.deliveryStatus !== 'expired' || item.canRetryText !== true) return;
@@ -1989,14 +1998,14 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
 
   function openAlternatePicker(mode: 'outgoing' | 'incoming', trigger: HTMLButtonElement) {
     if (!(mode === 'incoming' ? alternateInvitations : alternateDevices) ||
-        view?.kind !== 'conversation' || view.status !== 'ready' || !view.sendToken ||
+        view?.kind !== 'conversation' || view.status !== 'ready' || view.temporaryTextOnly || !view.sendToken ||
         pending.current || writeInFlight.current || searchInFlight.current ||
         document.hidden || !document.hasFocus()) return;
     setAlternatePicker({ mode, peerId: view.peerId, sendToken: view.sendToken, epoch: request.current, trigger });
   }
 
   const listAlternateInvitations = alternateInvitations?.list;
-  const invitationPeer = view?.kind === 'conversation' && view.status === 'ready' ? view.peerId : undefined;
+  const invitationPeer = view?.kind === 'conversation' && view.status === 'ready' && !view.temporaryTextOnly ? view.peerId : undefined;
   const invitationSendToken = invitationPeer && view?.kind === 'conversation' ? view.sendToken : undefined;
   useLayoutEffect(() => {
     const scope = invitationPeer && invitationSendToken ? { peerId: invitationPeer, token: invitationSendToken } : undefined;
@@ -2114,7 +2123,8 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
     ? alternateInvitations && { mode: 'incoming' as const, list: listCurrentAlternateInvitations, accept: alternateInvitations.accept }
     : alternateDevices && { mode: 'outgoing' as const, ...alternateDevices };
   const showAlternatePicker = alternateAccess && alternatePicker && view?.kind === 'conversation' &&
-    view.status === 'ready' && view.peerId === alternatePicker.peerId && view.sendToken === alternatePicker.sendToken &&
+    view.status === 'ready' && !view.temporaryTextOnly &&
+    view.peerId === alternatePicker.peerId && view.sendToken === alternatePicker.sendToken &&
     alternatePicker.epoch === request.current;
 
   useEffect(() => {
@@ -2305,7 +2315,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
   }
 
   function changeSharedPin(item: HistoryItem, pinned: boolean) {
-    if (!setSharedPin || !pinScope?.deliveryToken || !sharedPins.states?.has(historyKey(item))) return;
+    if (!setSharedPin || !pinScope?.canSharePins || !pinScope.deliveryToken || !sharedPins.states?.has(historyKey(item))) return;
     const { peerId, deliveryToken: token } = pinScope;
     setPinError(undefined);
     void runHistoryOperation(() => setSharedPin({ peerId, token, messageId: item.messageId, direction: item.direction ?? 'incoming', pinned }), result => {
@@ -2345,7 +2355,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
         action: () => afterMenuClose(() => requestTextMutation(menuItem.messageId, 'delete', messageMenu.anchor)) });
     }
     const pinned = sharedPins.states?.get(historyKey(menuItem));
-    if (setSharedPin && pinScope && pinned !== undefined) messageActions.push({ icon: pinned ? 'pin-off' : 'pin',
+    if (setSharedPin && pinScope?.canSharePins && pinned !== undefined) messageActions.push({ icon: pinned ? 'pin-off' : 'pin',
       label: t(pinned ? 'Открепить для обоих' : 'Закрепить для обоих'), disabled: busy,
       action: () => afterMenuClose(() => changeSharedPin(menuItem, !pinned)) });
     if (canRemoveMessage(view, menuItem)) {
@@ -2415,15 +2425,15 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
                     document.hidden || !document.hasFocus()) return;
                 setPinList({ peerId: pinScope.peerId, token: pinScope.deliveryToken, trigger: event.currentTarget });
               }}>{t('Закреплённые сообщения')}</Button>}
-          {view.kind === 'conversation' && view.status === 'ready' && view.draftToken && readRelayDiagnostics &&
+          {view.kind === 'conversation' && view.status === 'ready' && !view.temporaryTextOnly && view.draftToken && readRelayDiagnostics &&
             !(view.deliveryRouteMissing === true && saveDraft) &&
             <Button type="button" className="friends-relay-diagnostics-open" aria-haspopup="dialog"
               aria-disabled={writingConversation || searching || undefined}
               onClick={event => openRelayDiagnostics(event.currentTarget)}>{t('Диагностика доставки')}</Button>}
-          {view.kind === 'conversation' && view.status === 'ready' && view.sendToken && alternateDevices &&
+          {view.kind === 'conversation' && view.status === 'ready' && !view.temporaryTextOnly && view.sendToken && alternateDevices &&
             <Button type="button" aria-haspopup="dialog" aria-disabled={writingConversation || searching || undefined}
               onClick={event => openAlternatePicker('outgoing', event.currentTarget)}>{t('Другое устройство')}</Button>}
-          {view.kind === 'conversation' && view.status === 'ready' && view.sendToken && alternateInvitations &&
+          {view.kind === 'conversation' && view.status === 'ready' && !view.temporaryTextOnly && view.sendToken && alternateInvitations &&
             <Button type="button" className="friends-alternate-invitations" aria-haspopup="dialog"
               aria-disabled={writingConversation || searching || undefined} onClick={event => openAlternatePicker('incoming', event.currentTarget)}>
               {t('Запросы на подключение')}{invitationsCount > 0 ? ' (' + invitationsCount + ')' : ''}
@@ -2500,15 +2510,16 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
               const canPreview = previewAttachment && view.status === 'ready' && canPreviewAttachment(item);
               const canViewVideo = previewAttachment && view.status === 'ready' && videoAttachmentType(item);
               const canDownload = item.direction !== 'outgoing' && item.attachment && downloadStatus === 'remote' &&
-                view.kind === 'conversation' && view.status === 'ready' && downloadAttachment;
+                view.kind === 'conversation' && view.status === 'ready' && !view.temporaryTextOnly && downloadAttachment;
               const canRecoverAttachment = item.direction !== 'outgoing' && item.attachment && downloadStatus === 'expired' &&
-                item.attachmentRecoveryAvailable === true && view.kind === 'conversation' && view.status === 'ready' && view.deliveryToken && downloadAttachment;
+                item.attachmentRecoveryAvailable === true && view.kind === 'conversation' && view.status === 'ready' &&
+                !view.temporaryTextOnly && view.deliveryToken && downloadAttachment;
               const rowHasActions = item.direction === 'outgoing' ?
                 canPreview || canViewVideo || (view.kind === 'conversation' && (canReply || item.deliveryStatus || canRemoveMessage(view, item))) :
                 canDownload || canRecoverAttachment || canSaveAttachment || canPreview || canViewVideo || canReply ||
                   (setBookmark && view.status === 'ready') || canRemoveMessage(view, item);
               const contextHandlers = {
-                tabIndex: ((copyText && item.text) || (setSharedPin && sharedPins.states?.has(key))) &&
+                tabIndex: ((copyText && item.text) || (setSharedPin && pinScope?.canSharePins && sharedPins.states?.has(key))) &&
                   view.status === 'ready' && !rowHasActions ? 0 : -1,
                 onContextMenu(event: MouseEvent<HTMLLIElement>) {
                   if (!event.defaultPrevented && openMessageMenu(item, event.currentTarget, event.clientX, event.clientY)) {
@@ -2596,7 +2607,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
                 {fileStatus === 'failed' && <p role="alert" className="text-error">{t('Не удалось сохранить файл.')}</p>}
               </div> : item.interactive ? <>
                 <FriendsInteractiveCard title={item.text} snapshot={item.interactive}
-                  onAction={view.kind === 'conversation' && view.status === 'ready' && view.canInteract && view.updateCursor &&
+                  onAction={view.kind === 'conversation' && view.status === 'ready' && !view.temporaryTextOnly && view.canInteract && view.updateCursor &&
                     actOnInteractiveMessage && readUpdates && onActivity ? action => void submitInteractiveAction(item, action) : undefined}
                   pending={view.kind === 'conversation' && interactiveFeedback?.token === view.deliveryToken &&
                     interactiveFeedback?.status === 'pending'}/>
@@ -2634,7 +2645,8 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
                       {t('Повторить отправку')}
                     </Button>}
                   {!item.attachment && item.deliveryStatus === 'expired' && item.canRetryText &&
-                    view.status === 'ready' && view.deliveryToken && retryText && open && <Button type="button"
+                    view.status === 'ready' && !view.temporaryTextOnly && !view.deliveryRouteMissing &&
+                    view.deliveryToken && retryText && open && <Button type="button"
                       aria-disabled={writingConversation || searching || undefined}
                       onClick={event => void retryCurrentText(item.messageId, rowId, event.currentTarget)}>
                       {t('Повторить отправку')}
@@ -2725,15 +2737,17 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
             initialText={view.draft ?? ''} save={saveDraft} send={send && sendMessage} sendToken={view.sendToken}
             onTypingInput={typingScope?.sendToken ? composerTyping.input : undefined}
             deliveryRouteMissing={view.deliveryRouteMissing === true}
+            temporaryTextOnly={view.temporaryTextOnly === true}
             deliveryDiagnostics={readRelayDiagnostics && view.status === 'ready' && view.deliveryRouteMissing === true
               ? { open: openRelayDiagnostics, disabled: writingConversation || searching } : undefined}
             openRelayNodes={openRelayNodes && view.deliveryRouteMissing === true && view.status === 'ready' ? () => {
               if (pending.current || writeInFlight.current || searchInFlight.current || document.hidden || !document.hasFocus()) return;
               openRelayNodes();
             } : undefined}
-            queueAttachment={queueAttachment && open && queueCurrentAttachment} attachmentToken={view.attachmentToken}
-            gallery={view.status === 'ready' && view.canSendGallery && gallery ? { ...gallery, select: selectGallery } : undefined}
-            queueVoice={queueVoice && open && view.status === 'ready' ? queueCurrentVoice : undefined}
+            queueAttachment={!view.temporaryTextOnly && queueAttachment && open ? queueCurrentAttachment : undefined}
+            attachmentToken={view.temporaryTextOnly ? undefined : view.attachmentToken}
+            gallery={view.status === 'ready' && !view.temporaryTextOnly && view.canSendGallery && gallery ? { ...gallery, select: selectGallery } : undefined}
+            queueVoice={!view.temporaryTextOnly && queueVoice && open && view.status === 'ready' ? queueCurrentVoice : undefined}
             prepareLinkPreview={view.status === 'ready' ? window.desktop?.prepareFriendsLinkPreview : undefined}
             createInteractive={canCreateInteractive ? openInteractiveEditor : undefined}
             reply={replyScope && replyItem ? { target: replyScope.target, text: replyItem.attachment?.name ?? replyItem.text,
@@ -2741,7 +2755,8 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
             onCancelReply={() => setReplyDraft(null)}
             alternateSend={addressedChoices && { targets: addressedChoices, send: sendAlternateMessage,
               onDraftCleared: refreshAlternateAfterSavedDraft }}
-            openAlternateDevices={alternateDevices && view.sendToken ? trigger => openAlternatePicker('outgoing', trigger) : undefined}
+            openAlternateDevices={alternateDevices && view.sendToken && !view.temporaryTextOnly
+              ? trigger => openAlternatePicker('outgoing', trigger) : undefined}
             onClear={onClear} onUnavailable={close}/>}
         {editor?.kind === 'poll' && <PollDialog key={editor.token} friends={{ commit: commitInteractiveCreation }}
           onPosted={async () => {}} onClose={() => setInteractiveEditor(current => current === editor ? undefined : current)}/>}
@@ -2812,6 +2827,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
         onRefresh={() => void refreshRelayDiagnostics(relayDiagnostics.scope)}/>}
       {showPeerProfile && peerProfile && peerProfileDialog && <FriendsPeerProfileDialog
         peerId={peerProfileDialog.peerId} {...peerProfile}
+        allowShare={view?.kind === 'conversation' && !view.temporaryTextOnly}
         isCurrent={isPeerProfileCurrent}
         onLocked={close} onClose={() => dismissPeerProfile(peerProfileDialog)}/>}
       {showAlternatePicker && <FriendsAlternateDevicesDialog key={alternatePicker.mode}

@@ -8,6 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import directOutbox from '../electron/friends-native-direct-outbox.cjs';
 import outgoingText from '../electron/dm-outgoing-text.cjs';
+import outgoingHistory from '../electron/dm-outgoing-history.cjs';
 import pairStore from '../electron/friends-pair-store.cjs';
 import identity from '../electron/friends-root-public.cjs';
 import binding from '../electron/dm-signal-binding.cjs';
@@ -15,6 +16,7 @@ import transactional from '../electron/dm-transactional-state.cjs';
 
 const { createNativeFriendsDirectOutbox, readTemporaryTextPacketBindingFromTransaction } = directOutbox;
 const { listStagedOutgoingDMText, readStagedOutgoingDMTextFromTransaction, readOutgoingDMTextEvidenceFromTransaction } = outgoingText;
+const { markTextDispatch, recordOutgoingAcceptance } = outgoingHistory;
 const { FriendsPairStore } = pairStore;
 const { friendsProfileIdForRoot } = identity;
 const { provisionDMSignalIdentity } = binding;
@@ -116,7 +118,7 @@ async function fixture(t, { withSession = true, packetType = 2, expiresAtMs = ba
       if (!session) throw new Error('Existing Signal session is missing');
       const decoded = JSON.parse(plaintext.toString());
       const target = multi ? remote.name().split('.').at(-1) : peerDeviceId;
-      if (multi || fileRecovery) {
+      if (multi || fileRecovery || state.retrying) {
         assert.match(decoded.envelopeId, /^[0-9a-f]{64}$/);
         assert.notEqual(decoded.envelopeId, messageId);
       }
@@ -125,9 +127,10 @@ async function fixture(t, { withSession = true, packetType = 2, expiresAtMs = ba
           originalEnvelopeId: original.envelopeId, messageId, manifestDigest: recoverySource.manifestDigest,
           expiresAtMs: Math.min(baseTime + textTTL, expiresAtMs) });
       } else {
-        assert.deepEqual(decoded, { version: temporary ? 4 : 1, kind: 'text', ...address, recipientDeviceId: target,
-          envelopeId: multi ? decoded.envelopeId : messageId, messageId, text: 'обычный текст',
-          ...(temporary && { temporaryWireDigest: temporaryTextWireDigest(state) }) });
+        const temporaryPacket = temporary && !state.retrying;
+        assert.deepEqual(decoded, { version: temporaryPacket ? 4 : 1, kind: 'text', ...address, recipientDeviceId: target,
+          envelopeId: multi || state.retrying ? decoded.envelopeId : messageId, messageId, text: 'обычный текст',
+          ...(temporaryPacket && { temporaryWireDigest: temporaryTextWireDigest(state) }) });
       }
       await sessions.saveSession(remote, new Record(Buffer.of(8)));
       if (state.expireDuringEncryption) state.time = baseTime + textTTL;
@@ -379,6 +382,54 @@ test('a temporary outbox cannot rescope a public send or leave its marker after 
   assert.equal(await temporary.read(), null);
   assert.equal(await temporary.db.transaction(tx => readTemporaryTextPacketBindingFromTransaction(tx, address)), null);
   assert.deepEqual(await temporary.readSession(), Buffer.of(7));
+});
+
+test('a verified durable route can replace only an expired temporary logical send with conclusive non-handoff', async t => {
+  for (const delivery of ['prepared', 'attempted', 'relay-accepted']) {
+    await t.test(delivery, async subtest => {
+      const native = nativePath && createRequire(import.meta.url)(path.resolve(nativePath));
+      const f = await fixture(subtest, { native, temporary: true });
+      assert.deepEqual(await f.stage(f.input), { status: 'staged' });
+      const original = await f.read();
+      const originalBinding = await f.db.transaction(tx => readTemporaryTextPacketBindingFromTransaction(tx, address));
+      if (delivery !== 'prepared') {
+        await f.db.transaction(async tx => {
+          assert.equal(await markTextDispatch(tx, address), true);
+          if (delivery === 'relay-accepted') await recordOutgoingAcceptance(tx, address, 'volatile');
+        });
+      }
+      await f.reopen();
+      f.state.time = original.expiresAtMs;
+      const scope = { profileId, peerId, messageId, localDeviceId, friendSinceMs, nowMs: f.state.time };
+      const replacement = { digest: id('8'), sendRevision: 31, receiveRevision: 32 };
+      let verified = false;
+      const publicDelivery = createNativeFriendsDirectOutbox({ ...f.deps, temporaryRoute: false,
+        requireCompleteTextRoster: true, resolveTextRecipients: () => assert.fail('retry must use held cohort'),
+        withTextRecipients: (input, work) => f.guarded(input, cohort => verified ? work({ ...cohort,
+          targets: [{ ...cohort.targets[0], routeBinding: replacement }] }) : null) });
+      assert.deepEqual(await publicDelivery.retryExpiredText(f.input), { status: 'unavailable' });
+      assert.equal(f.encryptions(), 1);
+      const projected = await f.db.transaction(tx => tx.readOutgoingHistoryDelivery(scope));
+      assert.equal(projected.canRetryText, delivery === 'prepared' ? true : undefined);
+      f.state.retrying = true;
+      verified = true;
+      const result = await publicDelivery.retryExpiredText(f.input);
+      assert.deepEqual(result, { status: delivery === 'prepared' ? 'staged' : 'unavailable' });
+      assert.equal(f.encryptions(), delivery === 'prepared' ? 2 : 1);
+      const old = await f.db.transaction(tx => tx.getOutgoing(address));
+      assert.deepEqual(old.ciphertext, original.ciphertext);
+      assert.deepEqual(await f.db.transaction(tx => readTemporaryTextPacketBindingFromTransaction(tx, address)), originalBinding);
+      const pending = await listStagedOutgoingDMText({ storage: f.store, senderProfileId: profileId, senderDeviceId: localDeviceId,
+        nowMs: f.state.time });
+      assert.equal(pending.items.length, delivery === 'prepared' ? 1 : 0);
+      if (delivery === 'prepared') {
+        const [copy] = pending.items;
+        assert.notEqual(copy.address.envelopeId, address.envelopeId);
+        assert.equal(await f.db.transaction(tx => readTemporaryTextPacketBindingFromTransaction(tx, copy.address)), null);
+        assert.equal((await f.db.transaction(tx => tx.readOutgoingHistory(scope))).text, f.input.text);
+      }
+    });
+  }
 });
 
 test('stage requires the exact protected pair and rejects replies and an invalid Signal pin', async t => {

@@ -25,11 +25,13 @@ function localAvatar(value: string | null) {
     ? value : undefined;
 }
 
-export function FriendsPeerProfileDialog({ peerId, get, share, getPublication, onChanged, isCurrent, onClose, onLocked }: FriendsPeerProfileAccess & {
+export function FriendsPeerProfileDialog({ peerId, get, share, getPublication, onChanged, isCurrent, onClose, onLocked,
+  allowShare = true }: FriendsPeerProfileAccess & {
   peerId: string;
   isCurrent(): boolean;
   onClose(): void;
   onLocked(): void;
+  allowShare?: boolean;
 }) {
   const [profile, setProfile] = useState<FriendsPeerProfileResult>();
   const [reading, setReading] = useState(true);
@@ -86,7 +88,7 @@ export function FriendsPeerProfileDialog({ peerId, get, share, getPublication, o
   }, [presence, storedPresence]);
 
   useEffect(() => {
-    if (shareStatus !== 'queued' || !getPublication) return;
+    if (!allowShare || shareStatus !== 'queued' || !getPublication) return;
     let active = true;
     let timer: number;
     const readPublication = getPublication;
@@ -107,11 +109,11 @@ export function FriendsPeerProfileDialog({ peerId, get, share, getPublication, o
       active = false;
       window.clearTimeout(timer);
     };
-  }, [getPublication, isCurrent, onLocked, peerId, shareStatus]);
+  }, [allowShare, getPublication, isCurrent, onLocked, peerId, shareStatus]);
 
   const waitingForPublication = shareStatus === 'queued' && !!getPublication;
   async function shareOwnProfile() {
-    if (!profile || sharing.current || waitingForPublication || !isCurrent()) return;
+    if (!allowShare || !profile || sharing.current || waitingForPublication || !isCurrent()) return;
     sharing.current = true;
     setShareStatus('sharing');
     try {
@@ -132,7 +134,7 @@ export function FriendsPeerProfileDialog({ peerId, get, share, getPublication, o
   const feedback = shareStatus === 'queued' ? t('Профиль добавлен в очередь.')
     : shareStatus === 'submitted' ? t('Профиль принят узлом доставки.') : undefined;
   return <Modal title={t('Профиль друга')} className="friends-peer-profile" onClose={onClose}
-    footer={<Button type="button" onClick={() => void shareOwnProfile()}
+    footer={allowShare && <Button type="button" onClick={() => void shareOwnProfile()}
       disabled={!profile || shareStatus === 'sharing' || waitingForPublication}>
       {t('Поделиться своим профилем')}
     </Button>}>
@@ -151,8 +153,10 @@ export function FriendsPeerProfileDialog({ peerId, get, share, getPublication, o
           {new Date(lastActive).toLocaleString(language === 'ru' ? 'ru-RU' : 'en-US')}</time></p>}
       </> : !reading && profile && <p>{t('Статус недоступен')}</p>}
     </div>
-    <p>{t('Поделиться с другом именем, аватаром, описанием и текстом статуса из вашего профиля Paw.')}</p>
-    {feedback && <p role="status">{feedback}</p>}
-    {shareStatus === 'unavailable' && <p role="alert">{t('Не удалось поделиться профилем. Попробуйте ещё раз.')}</p>}
+    {allowShare && <>
+      <p>{t('Поделиться с другом именем, аватаром, описанием и текстом статуса из вашего профиля Paw.')}</p>
+      {feedback && <p role="status">{feedback}</p>}
+      {shareStatus === 'unavailable' && <p role="alert">{t('Не удалось поделиться профилем. Попробуйте ещё раз.')}</p>}
+    </>}
   </Modal>;
 }

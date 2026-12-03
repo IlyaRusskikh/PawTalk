@@ -387,8 +387,9 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
       const { profileId, peerId } = scope;
       const device = await relayDevice.get(profileId);
       if (device?.profileId !== profileId || !scope.requireCurrent()) return true;
-      return !await hasTemporaryTextSelectionFromTransaction(tx, { storage: { transaction: work => work(tx) },
+      const temporaryText = await hasTemporaryTextSelectionFromTransaction(tx, { storage: { transaction: work => work(tx) },
         localProfileId: profileId, localDeviceId: device.deviceId, peerProfileId: peerId, nowMs: Date.now() });
+      return temporaryText ? 'temporary-text' : true;
     },
     attachmentFiles: {
       directory: attachmentDirectory,

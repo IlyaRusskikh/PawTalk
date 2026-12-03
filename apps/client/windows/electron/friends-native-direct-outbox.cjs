@@ -598,8 +598,14 @@ function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTe
           if (savedSet !== null && (!Buffer.isBuffer(savedSet) || savedSet.length !== 40 || !await tx.getOutgoing(address))) {
             throw new DirectOutboxAuthorityLost();
           }
-          return stageBoundPacket(tx, { address, messageId, text, expiresAtMs, routeBinding: route.routeBinding,
+          const result = await stageBoundPacket(tx, { address, messageId, text, expiresAtMs, routeBinding: route.routeBinding,
             temporaryRoom: route.temporaryRoom, requireCurrent: current, now: clock });
+          if (temporaryRoute && result.status === 'staged' && tx.prepareExpiredOutgoingTextRetry) {
+            // The common retry writer will still require conclusive evidence
+            // that every original packet expired without a network handoff.
+            await retainTextRetryOrigin(tx, { profileId, peerId, messageId, localDeviceId, friendSinceMs });
+          }
+          return result;
         }, () => {
           if (!current()) throw new DirectOutboxAuthorityLost();
         });

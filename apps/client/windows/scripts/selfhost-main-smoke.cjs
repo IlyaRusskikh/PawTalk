@@ -18,10 +18,14 @@ async function test(window){
  const until=async(code,label)=>{for(let i=0;i<600;i++){if(await run(code))return;await wait(100);}throw Error(label+': '+await run('document.body.innerText.slice(-1500)'));};
  const occupied=net.createServer();let port,host;
  try{
-  await until("!!document.querySelector('.friends-workspace')",'home');
+  await until("!!document.querySelector('.onboarding-actions .quiet')",'fresh profile setup');
   await run("document.querySelector('.onboarding-actions .quiet')?.click()");
   await until("!document.querySelector('dialog')",'finish setup');
-  window.webContents.debugger.attach('1.3');await window.webContents.debugger.sendCommand('Emulation.setEmulatedMedia',{features:[{name:'prefers-reduced-motion',value:reduced?'reduce':'no-preference'}]});
+  window.webContents.debugger.attach('1.3');
+  // The smoke uses a hidden window. Supply the foreground event a visible user window receives before opening Paw.
+  await window.webContents.debugger.sendCommand('Emulation.setFocusEmulationEnabled',{enabled:true});
+  await window.webContents.debugger.sendCommand('Emulation.setEmulatedMedia',{features:[{name:'prefers-reduced-motion',value:reduced?'reduce':'no-preference'}]});
+  await until("!!document.querySelector('.friends-workspace')",'home');
   assert.equal(await run('document.documentElement.lang'),language);
   await run("document.querySelector('.member-server-actions').click()");
   await until("!!document.querySelector('.member-server-actions-modal[open]')",'server actions from Paw');

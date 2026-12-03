@@ -180,6 +180,7 @@ type FriendsOpenConversationPage = (Extract<FriendsHistoryPage, { status: 'ready
   draftToken?: string;
   sendToken?: string;
   deliveryRouteMissing?: true;
+  temporaryTextOnly?: true;
   attachmentToken?: string;
   canSendGallery?: true;
   canReply?: true;
@@ -187,6 +188,7 @@ type FriendsOpenConversationPage = (Extract<FriendsHistoryPage, { status: 'ready
   canCreateInteractive?: true;
   canMutateText?: true;
   canSharePins?: true;
+  canReadSharedPins?: true;
   profileExchange?: true;
   deliveryToken?: string;
   updateCursor?: string;

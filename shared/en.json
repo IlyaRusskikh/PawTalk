@@ -884,6 +884,7 @@
   "Черновик сообщения": "Message draft",
   "Отправка пока недоступна. Черновик сохраняется на этом устройстве.": "Sending is unavailable. Your draft is saved on this device.",
   "Для этого контакта не выбран узел доставки. Черновик сохраняется на этом устройстве.": "No delivery Relay is selected for this contact. Your draft is saved on this device.",
+  "Через временный Relay можно отправлять только текстовые сообщения.": "This temporary Relay supports text messages only.",
   "Узлы": "Relays",
   "Открыть узлы": "Open Relays",
   "Здесь показаны узлы, выбранные на этом устройстве для подтверждённых контактов.": "These Relays are selected on this device for confirmed contacts.",
