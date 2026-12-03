@@ -275,7 +275,39 @@ test('a deny then allow retires cached readiness and rechecks the same own-devic
   assert.deepEqual(await readOwnDeviceRelayChoice(scope, peerDeviceId), { route: input.route, revision: 1 });
 });
 
-test('publisher-ready polling revisits a short packet window on the same live worker',
+test('bootstrap polling stays inside a short packet window without reopening the worker',
+  { timeout: 5000 }, async t => {
+    const { input, advance } = await fixture(t);
+    const scope = { storage: input.storage, profileId: input.profileId, localDeviceId: input.deviceId, signal: input.signal,
+      requireCurrent: input.requireCurrent };
+    const roster = await readOwnDeviceRelayRoster({ ...input, scope });
+    const peerDeviceId = input.recipientDeviceId;
+    assert.deepEqual(await changeOwnDeviceRelayChoice({ ...input, scope, roster, peerDeviceId, route: input.route,
+      expected: { revision: 0, route: null }, expectedAdmissionRevision: 1 }), { status: 'selected' });
+    const ready = Promise.withResolvers();
+    let opened = 0, closed = 0, polls = 0;
+    const runtime = createFriendsOwnDeviceRelayRuntime({ ...input, withAccess: work => work(scope), mayRun: scope.requireCurrent,
+      policy: { packetTTL: 4000, preKeyTTL: 8000 }, openWorker: async () => {
+        opened++;
+        return { async poll() {
+          polls++;
+          if (polls === 3) return { status: 'ready' };
+          setImmediate(() => advance(1000));
+          return { status: polls === 1 ? 'awaiting-permission' : 'establishing' };
+        }, close() { closed++; ready.resolve(); } };
+      },
+    });
+    t.after(() => runtime.stop());
+    runtime.wake();
+    const watchdog = setTimeout(() => ready.reject(new Error('bootstrap did not finish in its packet window')), 2400);
+    try { await ready.promise; } finally { clearTimeout(watchdog); }
+    assert.equal(polls, 3);
+    assert.equal(opened, 1);
+    assert.equal(closed, 1);
+    assert.equal(runtime.status({ ...scope, peerDeviceId, revision: 1 }), 'ready');
+  });
+
+test('ready presence revisits the shortest trusted window on the same live worker',
   { timeout: 5000 }, async t => {
     const { input, advance } = await fixture(t);
     const scope = { storage: input.storage, profileId: input.profileId, localDeviceId: input.deviceId, signal: input.signal,
@@ -286,8 +318,10 @@ test('publisher-ready polling revisits a short packet window on the same live wo
     const secondPoll = Promise.withResolvers();
     let opened = 0, closed = 0, polls = 0;
     const runtime = createFriendsOwnDeviceRelayRuntime({ ...input, withAccess: work => work(scope), mayRun: scope.requireCurrent,
-      policy: { packetTTL: 2000, preKeyTTL: 4000 }, presence: { openPublisherExchange() {} },
-      openWorker: async () => {
+      policy: { packetTTL: 60_000, preKeyTTL: 60_000 },
+      presence: { requestTTL: 8000, activityReports: { maxAgeMs: 6000, maxActivityAgeMs: 4000 } },
+      openWorker: async ({ retainReadyChannels }) => {
+        assert.equal(retainReadyChannels, true);
         opened++;
         return { async poll() {
           if (++polls === 1) setImmediate(() => advance(1000));

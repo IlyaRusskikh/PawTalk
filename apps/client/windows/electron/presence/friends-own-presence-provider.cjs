@@ -206,7 +206,7 @@ function createFriendsOwnPresenceProvider({ identity, devices, rosters, withAcce
     return verified && { profileKey: verified.pinnedRoot, roster: verified.roster, rosterHead: verified.device.rosterHead };
   }
 
-  return Object.freeze({ profilePolicy, openPresence, openContactPublication, canReview, readRequest, confirmRequest,
+  return Object.freeze({ profilePolicy, openPresence, openContactPublication, canReview, readRequest, confirmRequest, requestTTL,
     ...(publisherHandoff === true && { openPublisherExchange }),
     ...(limits && { activityReports: limits, recordPawActivity,
       ...(typeof onActivityCommitted === 'function' && { onActivityCommitted }),

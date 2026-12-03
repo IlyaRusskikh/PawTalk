@@ -23,10 +23,15 @@ const positive = value => Number.isSafeInteger(value) && value > 0;
 const isId = value => typeof value === 'string' && value.length === 64 && !/[^a-f0-9]/.test(value);
 const deadlineAfter = (now, span) => now + Math.min(span, Number.MAX_SAFE_INTEGER - now);
 
+function ownDeviceBootstrapRetryCap(packetTTL) {
+  // Leave time for the peer to receive, reply and confirm inside one packet window.
+  return positive(packetTTL) ? Math.min(30000, Math.max(1000, Math.floor(packetTTL / 4))) : 30000;
+}
+
 // Main supplies the current independently selected route and both confirmed
 // device IDs. Nothing here derives a selection from a roster or an admission.
 async function createNativeFriendsOwnDeviceBootstrapWorker({ identity, devices, rosters, api, storage,
-  selection, packetTTL, preKeyTTL, sharedPinPolicy, presencePolicy, presenceProgress = {},
+  selection, packetTTL, preKeyTTL, sharedPinPolicy, presencePolicy, presenceProgress = {}, retainReadyChannels = false,
   signal: lifetime, clock = Date.now, openTLS } = {}) {
   const { profileId, deviceId, peerDeviceId, requireCurrent, withCurrent } = selection ?? {};
   const route = readPrivateContactCardRoutes([selection?.route])?.[0];
@@ -38,7 +43,7 @@ async function createNativeFriendsOwnDeviceBootstrapWorker({ identity, devices, 
   const controller = new AbortController();
   const signal = AbortSignal.any([controller.signal, lifetime]);
   const live = () => !signal.aborted && requireCurrent() === true;
-  const keepPublisherChannels = typeof presencePolicy?.openPublisherExchange === 'function';
+  const keepPresenceChannels = retainReadyChannels || typeof presencePolicy?.openPublisherExchange === 'function';
   const withCurrentRoute = action => withCurrent(() => live() ? action() : null);
   if (!live() || (await identity.get())?.profileId !== profileId ||
       (await devices.get(profileId))?.deviceId !== deviceId || !live()) return null;
@@ -138,7 +143,7 @@ async function createNativeFriendsOwnDeviceBootstrapWorker({ identity, devices, 
       }
       return ready;
     } finally {
-      if (!keepPublisherChannels) closeChannels(session);
+      if (!keepPresenceChannels) closeChannels(session);
     }
   }
 
@@ -230,7 +235,13 @@ async function createNativeFriendsOwnDeviceBootstrapWorker({ identity, devices, 
           }
         }
       }
-      const observed = await engine.plan({ signal });
+      let observed = await engine.plan({ signal });
+      // Discovery may have just staged a confirmation. Submit that durable
+      // packet before yielding, even if the inbound ACK reply was lost.
+      if (!localInitiates && observed.send && !plan.send && live()) {
+        await engine.sendPending({ transport: outbound, signal });
+        observed = await engine.plan({ signal });
+      }
       if (!live()) return unavailable;
       if (observed.status === 'ready' && !observed.reference) {
         return await finishReady(session);
@@ -254,7 +265,8 @@ async function createNativeFriendsOwnDeviceBootstrapWorker({ identity, devices, 
       timer = undefined;
       const state = await poll();
       if (!live() || state === ready || state === unavailable) return;
-      const policy = planDMRetry({ failedAttemptIndex: failures, maxAttempts: 6, baseDelayMs: 5000, maxDelayMs: 30000,
+      const maxDelayMs = ownDeviceBootstrapRetryCap(packetTTL);
+      const policy = planDMRetry({ failedAttemptIndex: failures, maxAttempts: 6, baseDelayMs: Math.min(5000, maxDelayMs), maxDelayMs,
         nowMs: 0, expiresAtMs: 30001, random: randomInt(1_000_000) / 1_000_000, retryable: true });
       failures = Math.min(4, failures + 1);
       if (timer === undefined) timer = setTimeout(() => { timer = undefined; wake(); }, policy.delayMs);
@@ -274,4 +286,4 @@ async function createNativeFriendsOwnDeviceBootstrapWorker({ identity, devices, 
   return Object.freeze({ poll, wake, close, status: () => live() ? status : unavailable });
 }
 
-module.exports = { createNativeFriendsOwnDeviceBootstrapWorker };
+module.exports = { createNativeFriendsOwnDeviceBootstrapWorker, ownDeviceBootstrapRetryCap };

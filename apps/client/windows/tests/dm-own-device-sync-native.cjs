@@ -640,8 +640,14 @@ async function exercise() {
         assert.deepEqual(await mailbox.reference(), initial);
         const retried = await (await transport('recipient')).fetch(initial, observe);
         assert.deepEqual(retried.ciphertext, before.ciphertext);
-        assert.deepEqual(await responder.poll(), { status: 'establishing' }); // Durable first + reply, forward ACK answer lost.
+        assert.deepEqual(await responder.poll(), { status: 'establishing' }); // Both the forward ACK and reverse submit replies are lost.
         assert.deepEqual(await (await transport('recipient')).pending(), { items: [], nextCursor: null });
+        responseViewer = await openOwnDeviceRelayMailbox({ capability: await acquire(mainReverse, 'recipient'),
+          devices: writer.devices, openTLS: rawControlTLS, signal });
+        const responses = await responseViewer.pending();
+        assert.equal(responses.items.length, 1, 'same responder pass delivers the already staged reply');
+        const replyBefore = await responseViewer.fetch(responses.items[0], observe);
+        assert.equal(replyBefore.ciphertext[0], api.CiphertextMessageType.Whisper);
         await responder.close();
         await replica.storage.close();
         replica.storage = replica.open('open');
@@ -650,11 +656,8 @@ async function exercise() {
           capability: await acquire(replicaAuthority, 'recipient') });
         assert.deepEqual(await preConfirmationRecipient.readNickname(), { status: 'unavailable' });
         assert.deepEqual(await responder.poll(), { status: 'ready' }); // Exact stored first ACK and reverse outbox resume.
-        responseViewer = await openOwnDeviceRelayMailbox({ capability: await acquire(mainReverse, 'recipient'),
-          devices: writer.devices, openTLS: rawControlTLS, signal });
-        const responses = await responseViewer.pending();
-        assert.equal(responses.items.length, 1);
-        assert.equal((await responseViewer.fetch(responses.items[0], observe)).ciphertext[0], api.CiphertextMessageType.Whisper);
+        assert.deepEqual(await responseViewer.pending(), responses);
+        assert.deepEqual(await responseViewer.fetch(responses.items[0], observe), replyBefore);
         assert.deepEqual(await initiator.poll(), { status: 'ready' });
         assert.deepEqual(await responseViewer.pending(), { items: [], nextCursor: null });
         assert.deepEqual(initiator.status(), { status: 'ready' });

@@ -467,7 +467,7 @@ func TestRelayOwnDeviceSyncNativeElectronHTTPS(t *testing.T) {
 	fixture.base.gate.runtime.clock = time.Now
 	fixture.mailbox.signalPreKeys = &relaySignalPreKeyPolicy{maxTotal: 8, maxPerDevice: 4}
 	handler := newRelayMailboxHTTPHandler(fixture.mailbox, 8)
-	var submitLost, ackLost atomic.Bool
+	var submitLost, reverseSubmitLost, ackLost atomic.Bool
 	var drainResponses atomic.Int32
 	server, certificate := newRelayAttachmentHTTPTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		raw, err := io.ReadAll(io.LimitReader(r.Body, 8192))
@@ -476,8 +476,9 @@ func TestRelayOwnDeviceSyncNativeElectronHTTPS(t *testing.T) {
 			return
 		}
 		var body struct {
-			Op         string `json:"op"`
-			EnvelopeID string `json:"envelopeId"`
+			Op                string `json:"op"`
+			EnvelopeID        string `json:"envelopeId"`
+			RecipientDeviceID string `json:"recipientDeviceId"`
 		}
 		r.Body = io.NopCloser(bytes.NewReader(raw))
 		if json.Unmarshal(raw, &body) == nil {
@@ -492,7 +493,11 @@ func TestRelayOwnDeviceSyncNativeElectronHTTPS(t *testing.T) {
 					_ = writeRelayMailboxHTTP(w, http.StatusServiceUnavailable, map[string]string{"error": "unavailable"})
 					return
 				}
-				w = &ownDeviceDropResponse{ResponseWriter: w, once: &submitLost}
+				loss := &submitLost
+				if body.RecipientDeviceID == permission.SenderDevice {
+					loss = &reverseSubmitLost
+				}
+				w = &ownDeviceDropResponse{ResponseWriter: w, once: loss}
 			case "acknowledgeOwnDeviceSync":
 				w = &ownDeviceDropResponse{ResponseWriter: w, once: &ackLost}
 			}
@@ -519,9 +524,9 @@ func TestRelayOwnDeviceSyncNativeElectronHTTPS(t *testing.T) {
 	command := exec.CommandContext(ctx, electron, script, "--relay-https")
 	command.Stdin = bytes.NewReader(input)
 	output, err := command.CombinedOutput()
-	if err != nil || !submitLost.Load() || !ackLost.Load() || drainResponses.Load() != 2 {
-		t.Fatalf("native protected own-device lane: %v, submit response lost=%v, ACK response lost=%v, drain responses=%d\n%s",
-			err, submitLost.Load(), ackLost.Load(), drainResponses.Load(), output)
+	if err != nil || !submitLost.Load() || !reverseSubmitLost.Load() || !ackLost.Load() || drainResponses.Load() != 2 {
+		t.Fatalf("native protected own-device lane: %v, submit response lost=%v, reverse submit response lost=%v, ACK response lost=%v, drain responses=%d\n%s",
+			err, submitLost.Load(), reverseSubmitLost.Load(), ackLost.Load(), drainResponses.Load(), output)
 	}
 	t.Log(string(output))
 }

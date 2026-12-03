@@ -2,7 +2,7 @@
 
 const { randomInt } = require('node:crypto');
 const { planDMRetry } = require('../../../../shared/dm-retry.mjs');
-const { createNativeFriendsOwnDeviceBootstrapWorker } = require('./friends-native-own-device-bootstrap.cjs');
+const { createNativeFriendsOwnDeviceBootstrapWorker, ownDeviceBootstrapRetryCap } = require('./friends-native-own-device-bootstrap.cjs');
 const { isFriendsDeviceId, sameOwnDeviceRelayRoute, readOwnDeviceRelayChoice, readOwnDeviceRelayChoiceFromTransaction,
   readOwnDeviceRelayRoster, retainOwnDeviceRelayChoice, withOwnDeviceRelayRoster, acquireOwnDeviceRelayAdmission } =
   require('./friends-own-device-relay-choice.cjs');
@@ -13,15 +13,16 @@ const { friendsRelayDeniedFromTransaction } = require('./friends-relay-policy.cj
 
 const retryDelayMs = 5000;
 const idleDelayMs = 30000;
-const minimumPublisherPollMs = 1000;
 const maxPassesBeforeRotation = 2;
 
 function createFriendsOwnDeviceRelayRuntime({ withAccess, identity, devices, rosters, api, policy,
   mayRun, presence, clock = Date.now, openTLS, openWorker = createNativeFriendsOwnDeviceBootstrapWorker, queryPresencePermission }) {
   const publisherHandoff = typeof presence?.openPublisherExchange === 'function';
-  const readyDelayMs = publisherHandoff && Number.isSafeInteger(policy.packetTTL) && policy.packetTTL > 0
-    ? Math.min(idleDelayMs, Math.max(minimumPublisherPollMs, Math.floor(policy.packetTTL / 2)))
-    : idleDelayMs;
+  const bootstrapDelayMs = ownDeviceBootstrapRetryCap(policy.packetTTL);
+  const readyDelayMs = Math.min(publisherHandoff ? bootstrapDelayMs : idleDelayMs,
+    ownDeviceBootstrapRetryCap(presence?.requestTTL), ownDeviceBootstrapRetryCap(presence?.activityReports?.maxAgeMs),
+    ownDeviceBootstrapRetryCap(presence?.activityReports?.maxActivityAgeMs));
+  const retainReadyChannels = publisherHandoff || readyDelayMs < idleDelayMs;
   const statuses = new Map();
   let projectionLifetime = new AbortController();
   let running;
@@ -95,8 +96,9 @@ function createFriendsOwnDeviceRelayRuntime({ withAccess, identity, devices, ros
       if (admission && status !== 'ready') {
         const now = clock();
         if (Number.isSafeInteger(now) && now > 0) {
-          const next = planDMRetry({ failedAttemptIndex: failures, maxAttempts: 6, baseDelayMs: retryDelayMs,
-            maxDelayMs: idleDelayMs, nowMs: now, expiresAtMs: Math.min(roster.expiresAtMs, admission.expiresAtMs),
+          const maxDelayMs = status === 'establishing' || status === 'awaiting-permission' ? bootstrapDelayMs : idleDelayMs;
+          const next = planDMRetry({ failedAttemptIndex: failures, maxAttempts: 6, baseDelayMs: Math.min(retryDelayMs, maxDelayMs),
+            maxDelayMs, nowMs: now, expiresAtMs: Math.min(roster.expiresAtMs, admission.expiresAtMs),
             random: randomInt(1_000_000) / 1_000_000, retryable: true });
           if (next.state === 'scheduled') nextAt = next.retryAtMs;
         }
@@ -113,7 +115,7 @@ function createFriendsOwnDeviceRelayRuntime({ withAccess, identity, devices, ros
         clock() < candidate.admission.expiresAtMs;
       if (presence && !presenceProgress.has(candidate.key)) presenceProgress.set(candidate.key, {});
       const worker = await openWorker({ identity, devices, rosters, api, storage, clock, openTLS,
-        packetTTL: policy.packetTTL, preKeyTTL: policy.preKeyTTL, signal: workerSignal,
+        packetTTL: policy.packetTTL, preKeyTTL: policy.preKeyTTL, signal: workerSignal, retainReadyChannels,
         ...(policy.sharedPins && { sharedPinPolicy: policy.sharedPins }),
         ...(presence && { presencePolicy: presence, presenceProgress: presenceProgress.get(candidate.key) }),
         selection: { profileId, deviceId: localDeviceId, peerDeviceId, route: choice.route, requireCurrent: current,
@@ -174,7 +176,7 @@ function createFriendsOwnDeviceRelayRuntime({ withAccess, identity, devices, ros
           }
           if (active) {
             active.passes++;
-            if (result?.status === 'ready' && !publisherHandoff) {
+            if (result?.status === 'ready' && !retainReadyChannels) {
               after = active.candidate.peerDeviceId;
               await closeWorker();
             }
