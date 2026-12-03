@@ -146,6 +146,8 @@
 .friends-conversations-peers button { max-width: 100%; white-space: normal; }
 .friends-conversations-messages li { white-space: pre-wrap; overflow-wrap: anywhere; }
 .friends-conversations-messages .friends-outgoing-message { display: grid; gap: 4px; }
+.friends-attachment-group { display: grid; gap: 8px; padding: 8px 12px; border: 1px solid var(--line); border-radius: var(--ui-radius); }
+.friends-gallery-draft-files.chat-attachment-drafts { min-height: 0; margin: 0; padding: 0 0 6px; list-style: none; }
 .friends-outgoing-actions { display: flex; align-items: center; justify-self: end; }
 .friends-attachment-actions { display: flex; flex-wrap: wrap; gap: 4px 8px; }
 .friends-attachment-preview { display: block; max-inline-size: 100%; max-block-size: min(45vh, 360px); object-fit: contain; }

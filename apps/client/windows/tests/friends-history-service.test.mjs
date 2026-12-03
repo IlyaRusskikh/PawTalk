@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { generateKeyPairSync } from 'node:crypto';
+import path from 'node:path';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import test from 'node:test';
 import acceptedConsent from '../electron/friends-accepted-consent.cjs';
@@ -7,6 +8,8 @@ import consentRevocations from '../electron/friends-consent-revocations.cjs';
 import firstContactIntents from '../electron/friends-first-contact-intent.cjs';
 import firstContactReturn from '../electron/friends-first-contact-return.cjs';
 import history from '../electron/friends-history-service.cjs';
+import gallery from '../electron/friends-gallery-draft.cjs';
+import fileEnvelope from '../electron/dm-file-envelope.cjs';
 import diagnostics from '../electron/friends-relay-diagnostics.cjs';
 import selections from '../electron/friends-relay-selections.cjs';
 import pairs from '../electron/friends-pair-store.cjs';
@@ -1347,6 +1350,32 @@ test('attachment history only projects bounded display metadata and the literal 
   await setup.service.close();
 });
 
+test('confirmed history projects only display fields from a protected gallery intent', async t => {
+  const attachment = { name: 'first.png', bytes: 42, mediaType: 'image/png', kind: 'image' };
+  const row = { messageId, direction: 'outgoing', sequence: null, text: attachment.name, sentAtMs: 200,
+    deliveryStatus: 'queued', attachment };
+  const setup = conversationFixture(t, undefined, undefined, {
+    async readConversationTimeline() {
+      return { nextCursor: null, items: [{ ...row, attachment: { ...attachment, manifest: 'private' } }] };
+    },
+  });
+  const contact = setup.peer();
+  await setup.setFriend(contact, 40);
+  const groupId = id('8'), fileId = id('9');
+  const caption = 'Grouped attachments';
+  const group = fileEnvelope.readDMFileGallery({ groupId, index: 0, caption, captionDigest: fileEnvelope.dmFileCaptionDigest(caption),
+    members: [{ messageId, manifestDigest: id('a') }, { messageId: id('b'), manifestDigest: id('c') }] });
+  await setup.store.transaction(async tx => {
+    await tx.putState('dm-outgoing-file-locator', `${profileId}.${contact.id}.${messageId}`, Buffer.from(fileId, 'hex'));
+    await tx.putState('dm-outgoing-file-intent', `${profileId}.${fileId}`, Buffer.from(JSON.stringify({ deviceId: id('6'),
+      originAuthorization: id('7'), peerId: contact.id, pairRevision: 1, messageId, sentAtMs: 200, attempts: [], group })));
+  });
+  const page = await setup.start().conversation({ peerId: contact.id });
+  assert.equal(page.status, 'ready');
+  assert.deepEqual(page.items, [{ ...row, attachmentGroup: { groupId, index: 0, count: 2, caption } }]);
+  assert.equal(page.canSendGallery, undefined, 'stock history can display protected records without unlocking gallery composition');
+});
+
 function attachmentExportFixture(t, { pick, prepare, exportFile, previewFile, archived = false } = {}) {
   let shown = true;
   let documentCurrent = true;
@@ -1704,6 +1733,119 @@ test('an attachment token queues the native file after modal refocus without tou
   assert.equal(authorizeLocal.mock.callCount(), 1);
   assert.equal(queued.mock.callCount(), 1);
   assert.equal(stage.mock.callCount(), 0);
+});
+
+test('protected gallery selection rehydrates after the native picker blurs and rejects old audience or document tokens', async t => {
+  const setup = conversationFixture(t);
+  const contact = setup.peer(), other = setup.peer();
+  await setup.setFriend(contact, 40);
+  await setup.setFriend(other, 50);
+  const selectedPaths = ['first.png', 'second.webp', 'third.mp4'].map(file => path.resolve(file));
+  const sources = new Map();
+  const closed = [];
+  let resumed;
+  const draft = gallery.createFriendsGalleryDraft({
+    async pickSources() {
+      setup.setForeground(false);
+      await service.invalidate({ preserveGallery: true });
+      setup.setForeground(true);
+      resumed = await service.conversation({ peerId: contact.id });
+      assert.deepEqual(await service.galleryAction('get', { peerId: contact.id, token: resumed.attachmentToken }, document), { status: 'busy' });
+      return selectedPaths;
+    },
+    async openSelectedFile(file, check) {
+      check();
+      const name = path.basename(file);
+      const mediaType = name.endsWith('.png') ? 'image/png' : name.endsWith('.webp') ? 'image/webp' : 'video/mp4';
+      const selected = { originalName: name, plaintextBytes: 120, mediaType, kind: mediaType.split('/')[0],
+        source: { stat() {}, read() {} }, verify: t.mock.fn(), close() { closed.push(name); } };
+      sources.set(name, selected);
+      return selected;
+    },
+  });
+  const document = { document: {}, window: {}, confirm: () => true };
+  const authorizeLocal = t.mock.fn(async input => {
+    assert.equal(input.peerId, contact.id);
+    assert.equal(input.expectedPairRevision, 1);
+    assert.ok(input.requireCurrent());
+    return { deviceId: id('8'), originAuthorization: id('f'), requireCurrent: () => true };
+  });
+  const queued = t.mock.fn(async input => {
+    assert.deepEqual(input.selections, [sources.get('first.png'), sources.get('third.mp4')]);
+    assert.equal(input.caption, 'Protected caption');
+    assert.equal(input.consumeDraftFriendSinceMs, 40);
+    assert.equal(input.originAuthorization, id('f'));
+    assert.ok(input.requireCurrent());
+    assert.equal(input.signal.aborted, false);
+    return input.storage.transaction(async () => ({ status: 'queued', groupId: id('4'), messageIds: [id('5'), id('6')] }));
+  });
+  const changed = t.mock.fn();
+  const service = setup.start({ fileOutbox: { authorizeLocal } }, {
+    pickSource: () => assert.fail('gallery must use one native multi-selection'),
+    queue: () => assert.fail('gallery must not dispatch independent files'),
+    queueGallery: queued, galleryDraft: draft, directory: scope => 'media for ' + scope,
+  }, changed);
+  const open = await service.conversation({ peerId: contact.id });
+  assert.equal(open.canSendGallery, true);
+  const selected = await service.galleryAction('select', { peerId: contact.id, token: open.attachmentToken }, document);
+  assert.notEqual(open.attachmentToken, resumed.attachmentToken);
+  const current = { peerId: contact.id, token: resumed.attachmentToken };
+  assert.equal(selected.status, 'selected');
+  assert.deepEqual(selected.attachments.map(({ name, mediaType }) => [name, mediaType]), [
+    ['first.png', 'image/png'], ['second.webp', 'image/webp'], ['third.mp4', 'video/mp4'],
+  ]);
+  assert.deepEqual(await service.galleryAction('get', current, document), selected);
+  assert.deepEqual(await service.galleryAction('get', current, { ...document, document: {} }), { status: 'none' });
+  assert.deepEqual(await service.galleryAction('get', { ...current, token: open.attachmentToken }, document), { status: 'unavailable' });
+
+  const trimmed = await service.galleryAction('remove', { ...current, draftToken: selected.token,
+    attachmentId: selected.attachments[1].attachmentId }, document);
+  assert.equal(trimmed.status, 'selected');
+  assert.notEqual(trimmed.token, selected.token);
+  assert.deepEqual(closed, ['second.webp']);
+  assert.deepEqual(await service.galleryAction('send', { ...current, draftToken: selected.token, caption: 'old' }, document),
+    { status: 'unavailable' });
+  assert.deepEqual(await service.galleryAction('send', { ...current, draftToken: trimmed.token, caption: 'Protected caption' }, document),
+    { status: 'queued' });
+  assert.deepEqual(await service.galleryAction('get', current, document), { status: 'none' });
+  assert.equal(queued.mock.callCount(), 1);
+  assert.equal(authorizeLocal.mock.callCount(), 1);
+  assert.ok(changed.mock.callCount() >= 2);
+
+  const second = await service.galleryAction('select', current, document);
+  const previous = { peerId: contact.id, token: resumed.attachmentToken };
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  let committedQueue = false;
+  queued.mock.mockImplementationOnce(async input => {
+    const result = await input.storage.transaction(async () => {
+      entered.resolve();
+      await release.promise;
+      return { status: 'queued' };
+    });
+    committedQueue = true;
+    return result;
+  });
+  const sending = service.galleryAction('send', { ...previous, draftToken: second.token, caption: '' }, document);
+  await entered.promise;
+  const refreshed = await service.conversation({ peerId: contact.id });
+  const newer = { peerId: contact.id, token: refreshed.attachmentToken };
+  assert.notEqual(newer.token, previous.token);
+  release.resolve();
+  assert.deepEqual(await sending, { status: 'locked' });
+  assert.equal(committedQueue, false);
+  assert.deepEqual(await service.galleryAction('close', previous, document), { status: 'unavailable' });
+  assert.deepEqual(await service.galleryAction('close', newer, { ...document, document: {} }), { status: 'unavailable' });
+  assert.deepEqual(await service.galleryAction('get', newer, document), second);
+  assert.deepEqual(await service.galleryAction('close', newer, document), { status: 'cancelled' });
+  assert.deepEqual(await service.galleryAction('get', newer, document), { status: 'unavailable' });
+  assert.equal(closed.length, 6, 'closing the exact gallery audience closes only its handles');
+
+  const reopened = await service.conversation({ peerId: contact.id });
+  await service.galleryAction('select', { peerId: contact.id, token: reopened.attachmentToken }, document);
+  await service.conversation({ peerId: other.id });
+  assert.deepEqual(await service.galleryAction('get', current, document), { status: 'unavailable' });
+  assert.equal(closed.length, 9, 'switching conversations closes all selected handles');
 });
 
 test('one saved active Friends draft can prepare a literal link quote and editing cancels its pending result', async t => {

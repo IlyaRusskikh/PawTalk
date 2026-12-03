@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict';
+import { createHash, generateKeyPairSync } from 'node:crypto';
 import { resolve } from 'node:path';
 import test from 'node:test';
 import nativeFiles from '../electron/friends-native-direct-files.cjs';
+import deviceCapabilities from '../electron/friends-read-receipt-capability.cjs';
 
 const { createNativeFriendsDirectFiles } = nativeFiles;
+const { signFriendsFileGalleryCapability, signFriendsReadReceiptCapability } = deviceCapabilities;
 const id = value => value.repeat(64);
 const at = 1_800_000_000_000;
 const route = Object.freeze({ origin: 'https://relay.pawtalk.net', relayId: id('1'), generationId: id('2'), tlsFingerprint: id('3') });
@@ -17,9 +20,11 @@ class PublicKey {
   static deserialize(bytes) { return new this(bytes); }
 }
 
-function fixture(t, local = sender, peer = recipient, sendRevision = 17, receiveRevision = 21, acceptRecoveryRequests = false) {
+function fixture(t, local = sender, peer = recipient, sendRevision = 17, receiveRevision = 21, acceptRecoveryRequests = false,
+  gallery = {}) {
   const control = new AbortController();
-  const state = { time: at, allowed: true, authorized: true, current: true, digest, route, sendRevision, receiveRevision, pairRevision: 2 };
+  const state = { time: at, allowed: true, authorized: true, current: true, digest, route, sendRevision, receiveRevision, pairRevision: 2,
+    peerDevice: gallery.peerDevice, peerDeviceCount: gallery.peerDeviceCount };
   const calls = [];
   const media = resolve('protected-fixture', 'media');
   const routeWithPin = { origin: route.origin, expected: { profileId: local.profileId, deviceId: local.deviceId,
@@ -34,6 +39,7 @@ function fixture(t, local = sender, peer = recipient, sendRevision = 17, receive
       peerDeviceId: peer.deviceId, route: state.route, pairRevision: state.pairRevision, friendSinceMs: at - 100 },
     routeBinding: { digest: state.digest, sendRevision: state.sendRevision, receiveRevision: state.receiveRevision },
     pin: Buffer.concat([Buffer.of(5), Buffer.alloc(32, 3)]).toString('base64url'), expiresAtMs: at + 45_000,
+    peerDevice: state.peerDevice, peerDeviceCount: state.peerDeviceCount,
     mailbox, transferOptions: routeWithPin, requireCurrent: () => state.current, async withCurrent(work) {
       if (!state.current || !state.authorized) return null;
       assert.equal(guarded, false);
@@ -47,6 +53,7 @@ function fixture(t, local = sender, peer = recipient, sendRevision = 17, receive
       calls.push(input);
       return { ...lease(), ...(input.localOnly && { mailbox: undefined, transferOptions: undefined }) };
     }, attachments: { fileTTL: 30_000, acceptRecoveryRequests, directory: profileId => profileId === local.profileId ? media : null,
+      readGalleryCapability: gallery.readGalleryCapability,
       supportsPeer(scope) {
         assert.deepEqual(scope, { localProfileId: local.profileId, localDeviceId: local.deviceId,
           peerProfileId: peer.profileId, peerDeviceId: peer.deviceId, route: state.route, consentDigest: state.digest });
@@ -62,8 +69,8 @@ function fixture(t, local = sender, peer = recipient, sendRevision = 17, receive
   const common = { profileId: local.profileId, peerId: peer.profileId, signal: control.signal, requireCurrent: () => !control.signal.aborted };
   return { native, calls, state, control, release, routeWithPin, mailbox, media,
     enqueue: () => native.fileOutbox.authorizeLocal({ ...common, expectedPairRevision: 2, friendSinceMs: at - 100 }),
-    targets: (originAuthorization, peerDeviceId) => native.fileOutbox.resolveTargets({ ...common, storage,
-      deviceId: local.deviceId, pairRevision: 2, originAuthorization, peerDeviceId }),
+    targets: (originAuthorization, peerDeviceId, gallery) => native.fileOutbox.resolveTargets({ ...common, storage,
+      deviceId: local.deviceId, pairRevision: 2, originAuthorization, peerDeviceId, gallery }),
     receive: () => native.incoming({ ...common, lease: lease(), deviceId: local.deviceId, peerDeviceId: peer.deviceId }) };
 }
 
@@ -131,6 +138,70 @@ test('a recovery route must authorize the exact requesting device', async t => {
   assert.equal(f.calls.at(-1).peerDeviceId, recipient.deviceId);
   assert.equal(target.deviceId, recipient.deviceId);
   await target.release();
+});
+
+test('a gallery needs one verified roster target and a live, exact signed gallery capability', async t => {
+  const { privateKey: devicePrivateKey, publicKey } = generateKeyPairSync('ed25519');
+  const deviceKey = publicKey.export({ format: 'jwk' }).x;
+  const deviceId = createHash('sha256').update(Buffer.from(deviceKey, 'base64url')).digest('hex');
+  const peer = { profileId: recipient.profileId, deviceId };
+  const peerDevice = { peerProfileId: peer.profileId, deviceId, deviceKey, rosterHead: id('a'), expiresAtMs: at + 50_000 };
+  let mode = 'gallery';
+  let reads = 0;
+  const f = fixture(t, sender, peer, 17, 21, false, { peerDevice, peerDeviceCount: 1, async readGalleryCapability(scope) {
+    reads++;
+    const { requireCurrent, signalPublicKey, signal, ...selected } = scope;
+    assert.deepEqual(selected, { localProfileId: sender.profileId, localDeviceId: sender.deviceId, peerProfileId: peer.profileId,
+      peerDeviceId: deviceId, peerRosterHead: peerDevice.rosterHead, route, consentDigest: digest, routeRevision: 17,
+      expiresAtMs: at + 45_000 });
+    assert.equal(signal, f.control.signal);
+    assert.equal(requireCurrent(), true);
+    const issuedAtMs = mode === 'renewed' ? at + 20_000 : at;
+    const fields = { profileId: peer.profileId, deviceId, rosterHead: peerDevice.rosterHead, signalPublicKey, relayId: route.relayId,
+      generationId: mode === 'wrong-generation' ? id('0') : route.generationId, issuedAtMs, expiresAtMs: issuedAtMs + 20_000,
+      devicePrivateKey };
+    if (mode === 'legacy') return signFriendsReadReceiptCapability(fields);
+    if (mode === 'flag') return true;
+    if (mode === 'revoked') f.state.current = false;
+    return signFriendsFileGalleryCapability(fields);
+  } });
+  const local = await f.enqueue();
+  await local.release();
+  const ordinary = await f.targets(local.originAuthorization);
+  assert.equal(ordinary[0].supportsGallery, undefined);
+  await ordinary[0].release();
+  assert.equal(reads, 0, 'ordinary v3 uses no new capability exchange');
+
+  f.state.peerDeviceCount = 2;
+  assert.equal(await f.targets(local.originAuthorization, undefined, true), null);
+  assert.equal(reads, 0, 'no partial singleton sends to a multi-device roster');
+  f.state.peerDeviceCount = 1;
+  for (const denied of ['flag', 'legacy', 'wrong-generation', 'revoked']) {
+    mode = denied;
+    const releases = f.release.mock.callCount();
+    assert.equal(await f.targets(local.originAuthorization, undefined, true), null, denied);
+    assert.equal(f.release.mock.callCount(), releases + 1);
+    f.state.current = true;
+  }
+  mode = 'gallery';
+  const [target] = await f.targets(local.originAuthorization, undefined, true);
+  assert.equal(target.expiresAtMs, at + 30_000, 'the original packet keeps its ordinary deadline');
+  assert.equal(target.supportsGallery(), true);
+  f.state.time = at + 20_000;
+  assert.equal(target.supportsGallery(), false, 'proof expires before the route lease');
+  assert.equal(target.requireCurrent(), true, 'the underlying route remains eligible');
+  assert.equal(await f.targets(local.originAuthorization, undefined, true), null, 'the stale proof cannot reopen a send target');
+  f.state.time--;
+  assert.equal(target.supportsGallery(), false, 'clock rollback cannot revive a held proof');
+  await target.release();
+  f.state.time = at + 20_000;
+  mode = 'renewed';
+  const [renewed] = await f.targets(local.originAuthorization, undefined, true);
+  assert.equal(renewed.supportsGallery(), true);
+  assert.equal(renewed.recipientAuthorization, target.recipientAuthorization, 'renewal keeps the live addressed attempt binding');
+  assert.equal(renewed.routeRevision, target.routeRevision);
+  assert.ok(f.state.time < target.expiresAtMs, 'the original attempt can still be resumed using the renewed proof');
+  await renewed.release();
 });
 
 test('the receive adapter supplies its own sealed-file authority only for enabled recovery', async t => {

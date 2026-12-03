@@ -8,7 +8,8 @@ import test from 'node:test';
 import { DMTransactionalState } from '../electron/dm-transactional-state.cjs';
 import { FriendsPairStore } from '../electron/friends-pair-store.cjs';
 import { friendsProfileIdForRoot } from '../electron/friends-root-public.cjs';
-import { queueFriendsFileIntent, queueFriendsVoiceIntent, retryFriendsFileIntent, queueFriendsFileRecovery, listFriendsFileIntents, readStoredDMOutgoingFile } from '../electron/dm-outgoing-file-intent.cjs';
+import { queueFriendsFileIntent, queueFriendsGalleryIntent, queueFriendsVoiceIntent, withSelectedFile,
+  retryFriendsFileIntent, queueFriendsFileRecovery, listFriendsFileIntents, readStoredDMOutgoingFile } from '../electron/dm-outgoing-file-intent.cjs';
 import { stageOutgoingDMFile } from '../electron/dm-outgoing-file.cjs';
 import { processFriendsFileOutboxPage } from '../electron/dm-relay-file-intent-worker.cjs';
 import { processFriendsMediaDeletions } from '../electron/friends-media-cleanup.cjs';
@@ -71,8 +72,12 @@ async function fixture(t, native) {
   assert.equal(await pairs.compareAndSetPair(profileId, peerId, null, { peerRoot, peerTrust: 'tofu', pair }), true);
   const getPage = overrides => listFriendsFileIntents({ storage, ...local, ...overrides });
   return { directory, sourcePath, getPage, tx: use => storage.transaction(use),
+    readDraft: () => storage.transaction(tx => pairs.readDraftFromTransaction(tx, profileId, peerId, pair.friendSinceMs)),
+    writeDraft: text => storage.transaction(tx => pairs.writeDraftFromTransaction(tx, profileId, peerId, pair.friendSinceMs, text)),
     cleanup: () => processFriendsMediaDeletions({ storage, directory, profileId, requireCurrent: () => true }),
     queue: opts => queueFriendsFileIntent({ storage, directory, sourcePath, ...local, peerId, now,
+      originAuthorization: id('5'), expectedPairRevision: 1, requireCurrent: () => true, ...opts }),
+    queueGallery: opts => queueFriendsGalleryIntent({ storage, directory, ...local, peerId, now,
       originAuthorization: id('5'), expectedPairRevision: 1, requireCurrent: () => true, ...opts }),
     queueVoice: opts => queueFriendsVoiceIntent({ storage, directory, ...local, peerId, now,
       originAuthorization: id('5'), expectedPairRevision: 1, requireCurrent: () => true, ...opts }),
@@ -142,6 +147,71 @@ async function queueAndDeliver(t, native) {
 test('outgoing files survive offline queueing and reopen, keeping exact per-device attempts until receipt', t => queueAndDeliver(t));
 test('native SQLCipher preserves offline file history and durable per-device attempts', { skip: !nativePath }, t =>
   queueAndDeliver(t, createRequire(import.meta.url)(path.resolve(nativePath))));
+
+test('a gallery retains its complete protected membership and waits for every chosen device to support it', async t => {
+  const native = nativePath && createRequire(import.meta.url)(path.resolve(nativePath));
+  const f = await fixture(t, native);
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aR5sAAAAASUVORK5CYII=', 'base64');
+  await fs.writeFile(f.sourcePath, png);
+  const selections = await Promise.all([withSelectedFile(f.sourcePath, () => true), withSelectedFile(f.sourcePath, () => true)]);
+  const caption = 'Галерея Paw';
+  await f.writeDraft(caption);
+  try {
+    await assert.rejects(f.queueGallery({ caption: '\u0001'.repeat(2048), selections }), { code: 'DM_FILE_ENVELOPE_INVALID' });
+    await assert.rejects(f.queueGallery({ caption, selections: [selections[0], { ...selections[1],
+      verify() { throw new Error('member changed'); } }] }), /member changed/);
+    assert.equal((await f.getPage()).items.length, 0);
+    assert.deepEqual(await fs.readdir(f.directory), []);
+    assert.equal(await f.readDraft(), caption);
+    const queued = await f.queueGallery({ selections, caption, consumeDraftFriendSinceMs: 60 });
+    await f.reopen();
+    assert.equal(await f.readDraft(), null);
+    const { items } = await f.getPage();
+    assert.equal(items.length, 2);
+    assert.equal((await fs.readdir(f.directory)).length, 2);
+    const ordered = items.sort((left, right) => left.group.index - right.group.index);
+    assert.deepEqual(ordered.map(item => item.messageId), queued.messageIds);
+    assert.deepEqual(ordered[0].group.members, ordered[1].group.members);
+    assert.equal(ordered[0].group.caption, caption);
+    assert.equal(Object.hasOwn(ordered[1].group, 'caption'), false);
+    for (const { messageId, group } of ordered) {
+      assert.deepEqual((await f.tx(tx => readStoredDMOutgoingFile(tx, { profileId, peerId, messageId, nowMs: now() }))).group, group);
+    }
+
+    let peerReady = false;
+    const targets = peerDevices.map((deviceId, index) => ({ deviceId, recipientAuthorization: id('6'), expiresAtMs: 300,
+      relay: { expected: { ...local, relayId: id('7'), generationId: id('8') } }, bindCrypto: () => ({}),
+      withCurrent: callback => callback(), requireCurrent: () => true, supportsRecipient: () => true,
+      supportsGallery: () => index === 0 || peerReady }));
+    const sends = [];
+    const options = { resolveTargets: input => { assert.equal(input.gallery, true); return targets; },
+      deliver({ address, group, supportsRecipient }) {
+        assert.equal(supportsRecipient(), true);
+        sends.push({ address, group });
+        return { status: 'retry' };
+      } };
+    assert.equal((await f.dispatch(options)).deferred, 2);
+    assert.equal(sends.length, 0);
+    assert.ok((await f.getPage()).items.every(item => item.attempts.length === 0));
+    peerReady = true;
+    assert.equal((await f.dispatch(options)).deferred, 2);
+    assert.equal(sends.length, 4);
+    const first = sends.splice(0);
+    await f.reopen();
+    assert.equal((await f.dispatch({ ...options, resolveTargets: () => [targets[1]] })).deferred, 2);
+    assert.equal(sends.length, 0, 'a later recipient set cannot pick up only the remaining files');
+    assert.equal((await f.dispatch(options)).deferred, 2);
+    assert.deepEqual(sends, first);
+    await f.dispatch({ ...options, now: () => 301, resolveTargets: () => assert.fail('an expired gallery should settle before looking up proof') });
+    assert.equal((await f.getPage()).items.length, 0);
+    for (const messageId of queued.messageIds) {
+      const history = await f.tx(tx => tx.readOutgoingHistory({ profileId, peerId, messageId, nowMs: 301 }));
+      assert.equal(history.deliveryStatus, 'expired');
+    }
+  } finally {
+    await Promise.all(selections.map(selected => selected.close()));
+  }
+});
 
 async function queueVoice(t, native) {
   const f = await fixture(t, native);

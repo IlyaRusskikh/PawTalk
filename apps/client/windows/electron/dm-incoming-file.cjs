@@ -1,8 +1,8 @@
 'use strict';
 
-const { createHash } = require('node:crypto');
 const { copyDMAddress, encodeDMReceipt } = require('./dm-message-delivery.cjs');
-const { decodeDMFileEnvelope, readDMFileEnvelopeCandidate } = require('./dm-file-envelope.cjs');
+const { decodeDMFileEnvelope, readDMFileEnvelopeCandidate, dmFileManifestDigest: manifestDigest } = require('./dm-file-envelope.cjs');
+const { stageDMIncomingFileGroup, verifyDMIncomingFileGroup } = require('./dm-incoming-file-group.cjs');
 const { projectFileManifest } = require('./dm-history-attachment.cjs');
 const { receivedFriendsMediaDescriptor } = require('./friends-media-descriptor.cjs');
 const { commitFriendsMediaPublication } = require('./friends-media-publication.cjs');
@@ -10,7 +10,6 @@ const { commitFriendsMediaPublication } = require('./friends-media-publication.c
 const maxPacketBytes = 8 * 1024;
 const maxReceiptBytes = 256 * 1024;
 const id = /^[0-9a-f]{64}$/;
-const digest = bytes => createHash('sha256').update(bytes).digest('hex');
 const invalid = () => Object.assign(new Error('Incoming Friends file state or authority mismatch'), { code: 'DM_INCOMING_FILE_INVALID' });
 
 function readBytes(value, maximum) {
@@ -25,11 +24,6 @@ function readBytes(value, maximum) {
 
 function encodeRecord(packetDigest, envelope, receipt) {
   return Buffer.from(JSON.stringify({ version: 1, packetDigest, envelope, receipt }));
-}
-
-function manifestDigest(manifest) {
-  const canonical = Buffer.from(JSON.stringify(manifest));
-  try { return digest(canonical); } finally { canonical.fill(0); }
 }
 
 async function readStoredDMIncomingFileRecord(tx, { profileId, peerId, messageId }) {
@@ -51,11 +45,12 @@ async function readStoredDMIncomingFileRecord(tx, { profileId, peerId, messageId
     // The locator is only created after independent Relay validation. An
     // announced file still needs a committed local copy before offline access.
     const saved = JSON.parse(envelope.toString('utf8'));
-    const { manifest, reference } = decodeDMFileEnvelope(address, envelope, { originAuthorization: saved.manifest?.file?.originAuthorization,
+    const { manifest, reference, group } = decodeDMFileEnvelope(address, envelope, { originAuthorization: saved.manifest?.file?.originAuthorization,
       recipientAuthorization: saved.recipientAuthorization, reference: saved.reference });
     if (manifest.file.messageId !== messageId || manifestDigest(manifest) !== expected ||
         JSON.stringify(projectFileManifest(manifest)) !== JSON.stringify(metadata)) throw invalid();
-    return { address: copyDMAddress(address), manifest, reference, packetDigest: value.packetDigest, complete: receipt !== undefined };
+    await verifyDMIncomingFileGroup(tx, { address, messageId, manifestDigest: expected, group });
+    return { address: copyDMAddress(address), manifest, reference, group, packetDigest: value.packetDigest, complete: receipt !== undefined };
   } finally {
     record.fill(0);
     envelope?.fill(0);
@@ -66,7 +61,11 @@ async function readStoredDMIncomingFileRecord(tx, { profileId, peerId, messageId
 
 async function readStoredDMIncomingFile(tx, selection) {
   const record = await readStoredDMIncomingFileRecord(tx, selection);
-  return record?.complete ? { address: record.address, manifest: record.manifest } : null;
+  return record?.complete ? { address: record.address, manifest: record.manifest, ...(record.group && { group: record.group }) } : null;
+}
+
+async function readStoredDMIncomingFileGroup(tx, selection) {
+  return (await readStoredDMIncomingFileRecord(tx, selection))?.group ?? null;
 }
 
 async function readPendingDMIncomingFileTransfer(tx, selection) {
@@ -132,10 +131,12 @@ function createDMIncomingFileReceiver({ storage, address: input, originAuthoriza
     async stage(tx, target, plaintext, packetDigest) {
       ensureCurrent(target);
       if (!id.test(packetDigest)) throw invalid();
-      const { manifest } = readDMFileEnvelopeCandidate(address, plaintext, scope);
+      const { manifest, group } = readDMFileEnvelopeCandidate(address, plaintext, scope);
+      const membership = { address, group, messageId: manifest.file.messageId, manifestDigest: manifestDigest(manifest) };
       const record = encodeRecord(packetDigest, plaintext.toString('base64url'), null);
       try {
-        await tx.reserveIncomingFile(address, { messageId: manifest.file.messageId, manifestDigest: manifestDigest(manifest), record });
+        await stageDMIncomingFileGroup(tx, membership);
+        await tx.reserveIncomingFile(address, { messageId: membership.messageId, manifestDigest: membership.manifestDigest, record });
         ensureCurrent();
         return { kind: 'attachment', duplicate: false };
       } finally {
@@ -161,7 +162,10 @@ function createDMIncomingFileReceiver({ storage, address: input, originAuthoriza
         let saved;
         try {
           saved = parseRecord(original, packetDigest);
-          if (await tx.isIncomingFileDeleted(address, saved.candidate.manifest.file.messageId)) throw invalid();
+          const { manifest, group } = saved.candidate;
+          const { messageId } = manifest.file;
+          if (await tx.isIncomingFileDeleted(address, messageId)) throw invalid();
+          await verifyDMIncomingFileGroup(tx, { address, messageId, manifestDigest: manifestDigest(manifest), group });
           return { original, saved };
         } catch (error) {
           original.fill(0);
@@ -174,9 +178,10 @@ function createDMIncomingFileReceiver({ storage, address: input, originAuthoriza
         ensureCurrent();
         const reference = await resolveReference(saved.candidate.reference.objectId);
         ensureCurrent();
-        const { manifest } = decodeDMFileEnvelope(address, saved.envelope, { originAuthorization, recipientAuthorization, reference });
+        const { manifest, group } = decodeDMFileEnvelope(address, saved.envelope, { originAuthorization, recipientAuthorization, reference });
         const { messageId } = manifest.file;
         const fileDigest = manifestDigest(manifest);
+        const membership = { address, messageId, manifestDigest: fileDigest, group };
         const history = { messageId, manifestDigest: fileDigest, metadata: projectFileManifest(manifest) };
         const requestScope = { address: copyDMAddress(address), messageId, manifestDigest: fileDigest, expiresAtMs };
         async function checkRequested(tx) {
@@ -188,6 +193,7 @@ function createDMIncomingFileReceiver({ storage, address: input, originAuthoriza
             const current = await read(tx);
             try {
               if (!current.equals(original) || await tx.isIncomingFileDeleted(address, messageId)) throw invalid();
+              await verifyDMIncomingFileGroup(tx, membership);
               const requested = await shouldDownload(tx, requestScope);
               ensureCurrent();
               if (requested === true) return null;
@@ -206,6 +212,7 @@ function createDMIncomingFileReceiver({ storage, address: input, originAuthoriza
         const confirmVisible = () => storage.transaction(async tx => {
           ensureCurrent();
           if (await tx.isIncomingFileDeleted(address, messageId)) throw invalid();
+          await verifyDMIncomingFileGroup(tx, membership);
           await checkRequested(tx);
         });
         const finalize = publication => storage.transaction(async tx => {
@@ -215,6 +222,7 @@ function createDMIncomingFileReceiver({ storage, address: input, originAuthoriza
           try {
             parsed = parseRecord(current, packetDigest);
             ensureCurrent();
+            await verifyDMIncomingFileGroup(tx, membership);
             if (!parsed.receipt) await checkRequested(tx);
             await tx.publishIncomingFileHistory(address, history);
             if (await tx.rememberFriendsMedia({ profileId: address.recipientProfileId, peerId: address.senderProfileId,
@@ -257,4 +265,5 @@ function createDMIncomingFileReceiver({ storage, address: input, originAuthoriza
   });
 }
 
-module.exports = { createDMIncomingFileReceiver, readStoredDMIncomingFile, readPendingDMIncomingFileTransfer, readExpiredDMIncomingFileRecoverySource };
+module.exports = { createDMIncomingFileReceiver, readStoredDMIncomingFile, readStoredDMIncomingFileGroup,
+  readPendingDMIncomingFileTransfer, readExpiredDMIncomingFileRecoverySource };

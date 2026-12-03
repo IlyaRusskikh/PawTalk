@@ -1,6 +1,7 @@
 'use strict';
 
 const { copyDMAddress } = require('./dm-message-delivery.cjs');
+const { readDMFileGallery, dmFileGalleryDigest } = require('./dm-file-envelope.cjs');
 const { readStagedOutgoingDMFileFromTransaction, stageOutgoingDMFile } = require('./dm-outgoing-file.cjs');
 const { uploadResumableRelayAttachment } = require('./dm-relay-attachment-upload.cjs');
 const { openRelayMailbox, requireDirectMailbox } = require('./dm-relay-mailbox.cjs');
@@ -19,7 +20,7 @@ const positive = value => Number.isSafeInteger(value) && value > 0;
 // its lock before awaiting the Relay response, like the text outbox.
 async function deliverRelayDMFile({ storage, directory, address: input, fileId, originAuthorization, recipientAuthorization,
   expiresAtMs, relay, routeRevision: expectedRouteRevision, withCurrent, requireCurrent, supportsRecipient,
-  trackHistory = false, signal, now = Date.now }) {
+  trackHistory = false, group: rawGroup, signal, now = Date.now }) {
   const address = copyDMAddress(input);
   const expected = Object.freeze({ ...relay?.expected });
   const { relayId, generationId } = expected;
@@ -31,6 +32,8 @@ async function deliverRelayDMFile({ storage, directory, address: input, fileId, 
     throw new TypeError('Trusted DM file delivery scope is required');
   }
   const scope = Object.freeze({ address, fileId, originAuthorization, recipientAuthorization, relayId, generationId, expiresAtMs });
+  const group = rawGroup === undefined ? undefined : readDMFileGallery(rawGroup);
+  const groupDigest = group && dmFileGalleryDigest(group);
   const signals = [signal, relay.signal].filter(Boolean);
   const lifetime = signals.length ? AbortSignal.any(signals) : undefined;
   let observedAt = 0;
@@ -60,6 +63,7 @@ async function deliverRelayDMFile({ storage, directory, address: input, fileId, 
     if (!ref || descriptor.fileId !== fileId || descriptor.messageId !== manifest.file.messageId ||
         descriptor.ciphertextDigest !== manifest.ciphertextDigest || descriptor.ciphertextBytes !== manifest.ciphertextBytes ||
         descriptor.originAuthorization !== manifest.file.originAuthorization || descriptor.recipientAuthorization !== recipientAuthorization ||
+        descriptor.groupDigest !== groupDigest ||
         ref.relayId !== relayId || ref.generationId !== generationId || ref.expiresAtMs !== expiresAtMs ||
         (expectedRouteRevision !== undefined && ref.routeRevision !== expectedRouteRevision) ||
         (objectId !== undefined && ref.objectId !== objectId)) throw new FileSendUnavailable();
@@ -90,6 +94,7 @@ async function deliverRelayDMFile({ storage, directory, address: input, fileId, 
       const manifest = await readFriendsSealedManifestFromTransaction(tx, { ownerProfileId: address.senderProfileId, fileId });
       if (!manifest || manifest.file.originDeviceId !== address.senderDeviceId || manifest.file.originAuthorization !== originAuthorization ||
           manifest.file.peerProfileId !== address.recipientProfileId) throw new FileSendUnavailable();
+      if (group) readDMFileGallery(group, manifest);
       const packet = await readPacket(tx);
       if (packet) checkPacket(packet, manifest);
       else if (await tx.getOutgoing(address)) throw new FileSendUnavailable();
@@ -114,7 +119,7 @@ async function deliverRelayDMFile({ storage, directory, address: input, fileId, 
         mailbox = undefined;
         const reference = { relayId, generationId, objectId, routeRevision, expiresAtMs };
         const staged = await withCurrent(() => stageOutgoingDMFile({ storage, address, manifest,
-          binding: { recipientAuthorization, reference }, requireCurrent: () => !!liveTime(),
+          binding: { recipientAuthorization, reference, ...(group && { group }) }, requireCurrent: () => !!liveTime(),
           supportsRecipient: () => supportsRecipient(scope), trackHistory, now,
           verifySealed: (_scope, tx) => verifyFriendsSealedFile({ directory, tx, manifest, signal: lifetime }) }));
         if (staged?.status !== 'staged' && staged?.status !== 'already-staged') throw new FileSendUnavailable();

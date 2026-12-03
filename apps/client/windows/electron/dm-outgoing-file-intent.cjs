@@ -7,7 +7,9 @@ const path = require('node:path');
 const { inspectImage } = require('../../../../shared/image.mjs');
 const { maxFileBytes } = require('./friends-file-crypto.cjs');
 const { hasMP4Brand, hasWebMDocType, isFriendsVoiceFile, maxVoiceBytes } = require('./friends-file-media.cjs');
-const { persistFriendsSealedFile, readFriendsSealedManifestFromTransaction, verifyFriendsSealedFile } = require('./friends-sealed-file-store.cjs');
+const { persistFriendsSealedFiles, readFriendsSealedManifestFromTransaction, verifyFriendsSealedFile } = require('./friends-sealed-file-store.cjs');
+const { maxGalleryFiles } = require('./friends-media-publication.cjs');
+const { readDMFileGallery, dmFileManifestDigest, dmFileGalleryDigest, dmFileCaptionDigest, readDMFileCaption } = require('./dm-file-envelope.cjs');
 const { projectFileManifest } = require('./dm-history-attachment.cjs');
 const { outgoingFriendsMediaDescriptor } = require('./friends-media-descriptor.cjs');
 const { FriendsPairStore } = require('./friends-pair-store.cjs');
@@ -17,8 +19,9 @@ const { readExpiredOutgoingDMFileFromTransaction } = require('./dm-outgoing-file
 const namespace = 'dm-outgoing-file-intent';
 const locatorNamespace = 'dm-outgoing-file-locator';
 const recoveryNamespace = 'dm-file-recovery';
+const galleryAudienceNamespace = 'dm-outgoing-gallery-audience';
 const maxIntents = 128;
-const maxIntentBytes = 8192;
+const maxIntentBytes = 16 * 1024;
 const maxAttempts = 10;
 const mediaPrefixBytes = 64 * 1024;
 const isId = value => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
@@ -66,14 +69,16 @@ async function readIntent(tx, profileId, fileId) {
   if (raw === null) return null;
   if (raw.length > maxIntentBytes) throw unavailable();
   const input = JSON.parse(raw.toString('utf8'));
-  const { deviceId, originAuthorization, peerId, pairRevision, messageId, sentAtMs, attempts, cycleId, recoveryDeviceId, retired } = input ?? {};
+  const { deviceId, originAuthorization, peerId, pairRevision, messageId, sentAtMs, attempts, cycleId, recoveryDeviceId, group, retired } = input ?? {};
   if (![deviceId, originAuthorization, peerId, messageId].every(isId) || peerId === profileId ||
       !positive(pairRevision) || !positive(sentAtMs) || !Array.isArray(attempts) || attempts.length > maxAttempts ||
       (cycleId !== undefined && !isId(cycleId)) || (recoveryDeviceId !== undefined &&
         (!isId(recoveryDeviceId) || !cycleId)) || (retired !== undefined && retired !== true)) throw unavailable();
   const intent = { deviceId, originAuthorization, peerId, pairRevision, messageId, sentAtMs, attempts: attempts.map(normalizeAttempt),
-    ...(cycleId && { cycleId }), ...(recoveryDeviceId && { recoveryDeviceId }), ...(retired && { retired }) };
+    ...(cycleId && { cycleId }), ...(recoveryDeviceId && { recoveryDeviceId }),
+    ...(group !== undefined && { group: readDMFileGallery(group) }), ...(retired && { retired }) };
   if (new Set(intent.attempts.map(item => item.envelopeId)).size !== attempts.length ||
+      (intent.group && intent.group.members[intent.group.index].messageId !== messageId) ||
       (recoveryDeviceId && intent.attempts.some(item => item.deviceId !== recoveryDeviceId)) ||
       !raw.equals(Buffer.from(JSON.stringify(intent)))) throw unavailable();
   return intent;
@@ -89,9 +94,9 @@ async function readIndex(tx, profileId) {
   return entries;
 }
 
-async function fittingIndex(tx, profileId, fileId = null) {
+async function fittingIndex(tx, profileId, fileId = null, count = 1) {
   const index = await readIndex(tx, profileId);
-  if (index.length < maxIntents || index.includes(fileId)) return index;
+  if (index.length + count <= maxIntents || index.includes(fileId)) return index;
   const live = [];
   for (const current of index) {
     const queued = await readIntent(tx, profileId, current);
@@ -101,7 +106,7 @@ async function fittingIndex(tx, profileId, fileId = null) {
       await tx.removeState(locatorNamespace, locatorKey(profileId, queued));
     } else live.push(current);
   }
-  if (live.length === maxIntents) throw unavailable();
+  if (live.length + count > maxIntents) throw unavailable();
   await tx.putState(namespace, profileId, Buffer.from(JSON.stringify(live)));
   return live;
 }
@@ -217,10 +222,27 @@ async function withSelectedFile(sourcePath, check) {
   }
 }
 
-async function queueFileIntent({ storage, directory, profileId, peerId, deviceId, originAuthorization,
-  expectedPairRevision, requireCurrent, signal, now = Date.now }, openSource) {
+async function queueFileIntent(options, openSource) {
+  const result = await queueFileIntents(options, 1, async check => {
+    const selection = await openSource(check);
+    return { selections: [selection], close: selection.close };
+  });
+  return { status: result.status, messageId: result.messageIds[0] };
+}
+
+async function queueFriendsGalleryIntent({ selections, caption = '', ...options }) {
+  if (!Array.isArray(selections) || selections.length < 2 || selections.length > maxGalleryFiles ||
+      selections.some(selection => !selection || !['image', 'video'].includes(selection.kind) ||
+        typeof selection.verify !== 'function')) throw unavailable();
+  const selected = [...selections];
+  return queueFileIntents(options, selected.length, () => ({ selections: selected }), readDMFileCaption(caption));
+}
+
+async function queueFileIntents({ storage, directory, profileId, peerId, deviceId, originAuthorization,
+  expectedPairRevision, consumeDraftFriendSinceMs, requireCurrent, signal, now = Date.now }, count, openSelections, caption) {
   if (![profileId, peerId, deviceId, originAuthorization].every(isId) || profileId === peerId ||
       !positive(expectedPairRevision) || !path.isAbsolute(directory) ||
+      (consumeDraftFriendSinceMs !== undefined && !positive(consumeDraftFriendSinceMs)) ||
       typeof requireCurrent !== 'function' || typeof now !== 'function') throw unavailable();
   let observedAt = 0;
   function check() {
@@ -235,35 +257,51 @@ async function queueFileIntent({ storage, directory, profileId, peerId, deviceId
   const intentIsCurrent = tx => isCurrentPair(tx, storage, profileId, peerId, expectedPairRevision, check());
   async function getFittingIndex(tx) {
     if (!await intentIsCurrent(tx)) throw unavailable();
-    return fittingIndex(tx, profileId);
+    return fittingIndex(tx, profileId, null, count);
   }
   await storage.transaction(getFittingIndex);
   check();
-  const selected = await openSource(check);
-  const { source, plaintextBytes, mediaType, kind, originalName } = selected;
+  const { selections, close } = await openSelections(check);
+  const groupId = count > 1 ? newId() : null;
   try {
     // The trusted storage opener owns this profile directory and its ancestors.
     await fs.mkdir(directory, { mode: 0o700 }).catch(error => { if (error.code !== 'EEXIST') throw error; });
-    const fileId = newId();
-    const messageId = newId();
-    await persistFriendsSealedFile({ directory, storage, ownerProfileId: profileId, source, requireCurrent: () => !!check(), signal,
-      context: { fileId, messageId, originProfileId: profileId, originDeviceId: deviceId, originAuthorization,
-        peerProfileId: peerId, plaintextBytes, mediaType, kind, originalName },
-      async commit(tx, manifest) {
+    const files = selections.map(({ source, plaintextBytes, mediaType, kind, originalName }) => ({
+      source, context: { fileId: newId(), messageId: newId(), originProfileId: profileId, originDeviceId: deviceId,
+        originAuthorization, peerProfileId: peerId, plaintextBytes, mediaType, kind, originalName },
+    }));
+    await persistFriendsSealedFiles({ directory, storage, ownerProfileId: profileId, files, requireCurrent: () => !!check(), signal,
+      async commit(tx, manifests) {
         const index = await getFittingIndex(tx);
-        await selected.verify();
-        const intent = { deviceId, originAuthorization, peerId, pairRevision: expectedPairRevision, messageId, sentAtMs, attempts: [] };
-        await tx.insertState(namespace, intentKey(profileId, fileId), Buffer.from(JSON.stringify(intent)));
-        await tx.insertState(locatorNamespace, locatorKey(profileId, intent), Buffer.from(fileId, 'hex'));
-        await tx.putState(namespace, profileId, Buffer.from(JSON.stringify([...index, fileId].sort())));
-        await tx.saveOutgoingFileHistory({ profileId, peerId, messageId, sentAtMs, metadata: projectFileManifest(manifest) });
-        if (await tx.rememberFriendsMedia({ profileId, peerId, messageId, direction: 'outgoing',
-          ...outgoingFriendsMediaDescriptor(manifest) }) !== true) throw unavailable();
+        const members = groupId && manifests.map(manifest => ({
+          messageId: manifest.file.messageId, manifestDigest: dmFileManifestDigest(manifest),
+        }));
+        const captionDigest = groupId && dmFileCaptionDigest(caption);
+        for (const [memberIndex, manifest] of manifests.entries()) {
+          await selections[memberIndex].verify();
+          const { fileId, messageId } = manifest.file;
+          const group = groupId && readDMFileGallery({ groupId, index: memberIndex, members, captionDigest,
+            ...(memberIndex === 0 && caption && { caption }) }, manifest);
+          const intent = { deviceId, originAuthorization, peerId, pairRevision: expectedPairRevision, messageId, sentAtMs,
+            attempts: [], ...(group && { group }) };
+          await tx.insertState(namespace, intentKey(profileId, fileId), Buffer.from(JSON.stringify(intent)));
+          await tx.insertState(locatorNamespace, locatorKey(profileId, intent), Buffer.from(fileId, 'hex'));
+          await tx.saveOutgoingFileHistory({ profileId, peerId, messageId, sentAtMs, metadata: projectFileManifest(manifest) });
+          if (await tx.rememberFriendsMedia({ profileId, peerId, messageId, direction: 'outgoing',
+            ...outgoingFriendsMediaDescriptor(manifest) }) !== true) throw unavailable();
+        }
+        if (groupId && caption && consumeDraftFriendSinceMs !== undefined) {
+          const pairs = new FriendsPairStore({ storage, localProfileId: profileId });
+          if (await pairs.readDraftFromTransaction(tx, profileId, peerId, consumeDraftFriendSinceMs) === caption) {
+            await pairs.writeDraftFromTransaction(tx, profileId, peerId, consumeDraftFriendSinceMs, '');
+          }
+        }
+        await tx.putState(namespace, profileId, Buffer.from(JSON.stringify([...index, ...files.map(({ context }) => context.fileId)].sort())));
       },
     });
-    return { status: 'queued', messageId };
+    return { status: 'queued', ...(groupId && { groupId }), messageIds: files.map(({ context }) => context.messageId) };
   } finally {
-    await selected.close();
+    await close?.();
   }
 }
 
@@ -317,7 +355,7 @@ async function retryFriendsFileIntent({ storage, directory, profileId, peerId, m
       throw unavailable();
     }
     const next = { deviceId, originAuthorization, peerId, pairRevision: expectedPairRevision, messageId,
-      sentAtMs: history.sentAtMs, attempts: [], cycleId: newId() };
+      sentAtMs: history.sentAtMs, attempts: [], cycleId: newId(), ...(intent?.group && { group: intent.group }) };
     await tx.putState(namespace, intentKey(profileId, fileId), Buffer.from(JSON.stringify(next)));
     if (!saved) await tx.insertState(locatorNamespace, locator, Buffer.from(fileId, 'hex'));
     if (!index.includes(fileId)) await tx.putState(namespace, profileId, Buffer.from(JSON.stringify([...index, fileId].sort())));
@@ -364,7 +402,8 @@ async function queueFriendsFileRecovery({ storage, directory, address: original,
     const intent = await readIntent(tx, profileId, fileId);
     if ((saved && (!saved.equals(Buffer.from(fileId, 'hex')) || !intent)) ||
         (intent && (intent.peerId !== peerId || intent.messageId !== messageId ||
-          intent.deviceId !== deviceId || intent.originAuthorization !== originAuthorization))) return { status: 'unavailable' };
+          intent.deviceId !== deviceId || intent.originAuthorization !== originAuthorization)) ||
+        descriptor.groupDigest !== (intent?.group && dmFileGalleryDigest(intent.group))) return { status: 'unavailable' };
     const manifest = await readFriendsSealedManifestFromTransaction(tx, { ownerProfileId: profileId, fileId });
     if (!manifestMatches(manifest, { ...logical, deviceId, originAuthorization }) ||
         manifest.ciphertextDigest !== descriptor.ciphertextDigest || manifest.ciphertextBytes !== descriptor.ciphertextBytes ||
@@ -383,7 +422,7 @@ async function queueFriendsFileRecovery({ storage, directory, address: original,
       throw unavailable();
     }
     const next = { deviceId, originAuthorization, peerId, pairRevision: expectedPairRevision, messageId,
-      sentAtMs: history.sentAtMs, attempts: [], cycleId: newId(), recoveryDeviceId };
+      sentAtMs: history.sentAtMs, attempts: [], cycleId: newId(), recoveryDeviceId, ...(intent?.group && { group: intent.group }) };
     await tx.putState(namespace, intentKey(profileId, fileId), Buffer.from(JSON.stringify(next)));
     if (!saved) await tx.insertState(locatorNamespace, locator, Buffer.from(fileId, 'hex'));
     if (!index.includes(fileId)) await tx.putState(namespace, profileId, Buffer.from(JSON.stringify([...index, fileId].sort())));
@@ -398,16 +437,27 @@ async function readStoredDMOutgoingFile(tx, { profileId, peerId, messageId, nowM
   const logical = { profileId, peerId, messageId };
   const history = await tx.readOutgoingHistory({ ...logical, nowMs });
   if (!history?.attachment) return null;
-  const locator = await tx.getState(locatorNamespace, locatorKey(profileId, logical));
+  const found = await readLocatedFileIntent(tx, logical);
+  if (!found) return null;
+  const { fileId, intent } = found;
+  const manifest = await readFriendsSealedManifestFromTransaction(tx, { ownerProfileId: profileId, fileId });
+  if (!manifestMatches(manifest, { ...logical, deviceId: intent.deviceId, originAuthorization: intent.originAuthorization }) ||
+      JSON.stringify(projectFileManifest(manifest)) !== JSON.stringify(history.attachment)) throw unavailable();
+  return { manifest, ...(intent.group && { group: intent.group }) };
+}
+
+async function readLocatedFileIntent(tx, { profileId, peerId, messageId }) {
+  const locator = await tx.getState(locatorNamespace, locatorKey(profileId, { peerId, messageId }));
   if (locator === null) return null;
   if (locator.length !== 32) throw unavailable();
   const fileId = locator.toString('hex');
   const intent = await readIntent(tx, profileId, fileId);
   if (intent?.peerId !== peerId || intent?.messageId !== messageId) throw unavailable();
-  const manifest = await readFriendsSealedManifestFromTransaction(tx, { ownerProfileId: profileId, fileId });
-  if (!manifestMatches(manifest, { ...logical, deviceId: intent.deviceId, originAuthorization: intent.originAuthorization }) ||
-      JSON.stringify(projectFileManifest(manifest)) !== JSON.stringify(history.attachment)) throw unavailable();
-  return { manifest };
+  return { fileId, intent };
+}
+
+async function readStoredDMOutgoingFileGroup(tx, selection) {
+  return (await readLocatedFileIntent(tx, selection))?.intent.group ?? null;
 }
 
 async function hasActiveFriendsFileCycle(tx, profileId, fileId, cycleId) {
@@ -428,6 +478,56 @@ async function listFriendsFileIntents({ storage, profileId, deviceId, cursor = n
     }
     return { items, nextCursor: entries.length > limit ? page.at(-1) : null };
   });
+}
+
+// All members must address the same devices. A later roster or route lookup
+// cannot move just the remaining members to a different device set.
+function decodeGalleryAudience(saved) {
+  if (saved.length > maxAttempts * 67 + 2) throw unavailable();
+  const devices = JSON.parse(saved.toString('utf8'));
+  if (!Array.isArray(devices) || devices.length < 1 || devices.length > maxAttempts ||
+      devices.some((id, index) => !isId(id) || index > 0 && id <= devices[index - 1]) ||
+      !saved.equals(Buffer.from(JSON.stringify(devices)))) throw unavailable();
+  return devices;
+}
+
+async function retainFriendsGalleryAudience({ storage, profileId, fileId, cycleId, deviceIds, requireCurrent }) {
+  if (![profileId, fileId, cycleId].every(isId) || !Array.isArray(deviceIds) ||
+      deviceIds.length < 1 || deviceIds.length > maxAttempts || !deviceIds.every(isId) ||
+      new Set(deviceIds).size !== deviceIds.length || requireCurrent() !== true) return false;
+  const targets = [...deviceIds].sort();
+  return storage.transaction(async tx => {
+    const intent = await readIntent(tx, profileId, fileId);
+    if (!intent?.group || intent.retired || (intent.cycleId ?? fileId) !== cycleId || requireCurrent() !== true) return false;
+    const key = `${profileId}.${intent.group.groupId}`;
+    const saved = await tx.getState(galleryAudienceNamespace, key);
+    const encoded = Buffer.from(JSON.stringify(targets));
+    if (saved === null) {
+      if (intent.recoveryDeviceId) return false;
+      await tx.insertState(galleryAudienceNamespace, key, encoded);
+    } else if (intent.recoveryDeviceId) {
+      if (targets.length !== 1 || targets[0] !== intent.recoveryDeviceId || !decodeGalleryAudience(saved).includes(targets[0])) return false;
+    } else if (!saved.equals(encoded)) return false;
+    if (requireCurrent() !== true) throw unavailable();
+    return true;
+  }, () => { if (requireCurrent() !== true) throw unavailable(); });
+}
+
+async function settledFriendsGalleryAudience(tx, profileId, intent, at) {
+  if (!intent.group || !positive(at) || !intent.attempts.length) return null;
+  const raw = await tx.getState(galleryAudienceNamespace, `${profileId}.${intent.group.groupId}`);
+  if (raw === null) return null;
+  const audience = decodeGalleryAudience(raw);
+  const targets = intent.recoveryDeviceId ? audience.filter(id => id === intent.recoveryDeviceId) : audience;
+  if (!targets.length) return null;
+  let expired = false;
+  for (const recipientDeviceId of targets) {
+    if (await tx.findOutgoingFileDeliveredAddress({ profileId, peerId: intent.peerId, messageId: intent.messageId, recipientDeviceId })) continue;
+    const attempts = intent.attempts.filter(attempt => attempt.deviceId === recipientDeviceId);
+    if (!attempts.length || attempts.some(attempt => attempt.expiresAtMs > at)) return null;
+    expired = true;
+  }
+  return expired ? 'expired' : 'delivered';
 }
 
 async function reserveFriendsFileAttempt({ storage, profileId, deviceId, fileId, cycleId, target, now, requireCurrent }) {
@@ -467,7 +567,7 @@ async function retireFriendsFileIntent(storage, profileId, fileId, cycleId, chec
   return storage.transaction(async tx => {
     const record = await readIntent(tx, profileId, fileId);
     if (!record || record.retired || (record.cycleId ?? fileId) !== cycleId) return;
-    await check(tx);
+    if (await check(tx, record) === false) return;
     const index = await readIndex(tx, profileId);
     if (!index.includes(fileId)) return;
     await tx.putState(namespace, profileId, Buffer.from(JSON.stringify(index.filter(id => id !== fileId))));
@@ -485,5 +585,7 @@ async function retireFriendsFileIntent(storage, profileId, fileId, cycleId, chec
   });
 }
 
-module.exports = { queueFriendsFileIntent, queueFriendsVoiceIntent, retryFriendsFileIntent, queueFriendsFileRecovery, listFriendsFileIntents, reserveFriendsFileAttempt, retireFriendsFileIntent,
+module.exports = { queueFriendsFileIntent, queueFriendsGalleryIntent, queueFriendsVoiceIntent, withSelectedFile, readStoredDMOutgoingFileGroup,
+  retryFriendsFileIntent, queueFriendsFileRecovery, listFriendsFileIntents, retainFriendsGalleryAudience, settledFriendsGalleryAudience,
+  reserveFriendsFileAttempt, retireFriendsFileIntent,
   hasActiveFriendsFileCycle, readFileIntentPairState, readStoredDMOutgoingFile };

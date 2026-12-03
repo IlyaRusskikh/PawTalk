@@ -87,6 +87,20 @@ test('verifies only the exact signed scope with a pinned roster, without changin
   assert.equal(Object.hasOwn(verify(), 'signature'), false);
 });
 
+test('a signed file gallery feature is independent from receipt and standby support', async () => {
+  const { friendsFileGalleryCapability, signFriendsFileGalleryCapability, verifyFriendsFileGalleryCapability } = capability;
+  const { fields, proof: receipt, devicePrivateKey, currentDevice, verify } = await fixture();
+  const proof = signFriendsFileGalleryCapability({ ...fields, devicePrivateKey });
+  const scope = { device: await currentDevice(), peerProfileId: fields.profileId, signalPublicKey: fields.signalPublicKey,
+    relayId: fields.relayId, generationId: fields.generationId, nowMs };
+  assert.deepEqual(verifyFriendsFileGalleryCapability({ proof, ...scope }), { version: 1, feature: 'friends-file-gallery-v4', ...fields });
+  assert.equal(verifyFriendsFileGalleryCapability({ proof: receipt, ...scope }), null);
+  assert.equal(verify({ proof }), null);
+  const forged = { ...receipt, feature: friendsFileGalleryCapability };
+  assert.equal(verifyFriendsFileGalleryCapability({ proof: forged, ...scope }), null);
+  assert.equal(capability.isFriendsStandbyCapability(friendsFileGalleryCapability), false);
+});
+
 test('rejects wrong peer, sibling, Signal pin, Relay generation and renewed roster', async () => {
   const f = await fixture();
   const device = await f.currentDevice();

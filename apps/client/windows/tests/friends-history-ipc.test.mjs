@@ -97,10 +97,12 @@ function fixture(read = async () => page, mayReply = () => true,
     },
     clipboard: { writeText: text => clipboardWrites.push(text) },
     captureAttachmentDocument: attachment.capture,
+    captureGalleryDocument: attachment.captureGallery,
     confirmRelayCandidate: attachment.showCandidatePrompt,
     onPawActivity: attachment.onPawActivity,
     history: {
       guardReply: () => mayReply,
+      galleryAction: attachment.galleryAction,
       listAlternateDevices: attachment.alternateList,
       requestAlternateDevice: attachment.alternateRequest,
       listAlternateInvitations: attachment.alternateInvitations,
@@ -257,7 +259,10 @@ function fixture(read = async () => page, mayReply = () => true,
     alternateDevicesChannel, alternateRequestChannel, alternateInvitationsChannel, alternateAcceptChannel,
     alternateSendTargetChannel, alternateSendChannel, standbyTargetChannel, standbySendChannel, relayDiagnosticsChannel, peerProfileGetChannel, profileShareChannel, profilePublicationChannel,
     relaySelectionProbeChannel, copyTextChannel, saveAttachmentChannel, requestDownloadChannel,
-    queueAttachmentChannel, retryAttachmentChannel, queueVoiceChannel, previewAttachmentChannel]);
+    queueAttachmentChannel, retryAttachmentChannel, queueVoiceChannel,
+    ...(attachment.captureGallery ? ['friends-gallery-get', 'friends-gallery-select', 'friends-gallery-remove', 'friends-gallery-cancel',
+      'friends-gallery-send', 'friends-gallery-close'] : []),
+    previewAttachmentChannel]);
   const handler = handlers.get(channel);
   return {
     event, reads, searches, removals, clears, bookmarks, lists, starts, checks, denied, directories, conversations,
@@ -285,6 +290,7 @@ function fixture(read = async () => page, mayReply = () => true,
     saveAttachment: (...args) => handlers.get(saveAttachmentChannel)(event, ...args),
     requestDownload: (...args) => handlers.get(requestDownloadChannel)(event, ...args),
     queueAttachment: (...args) => handlers.get(queueAttachmentChannel)(event, ...args),
+    gallery: (action, ...args) => handlers.get(`friends-gallery-${action}`)?.(event, ...args),
     queueVoice: (...args) => handlers.get(queueVoiceChannel)(event, ...args),
     prepareLinkPreview: (...args) => handlers.get(linkPreviewChannel)(event, ...args),
     retryAttachment: (...args) => handlers.get(retryAttachmentChannel)(event, ...args),
@@ -565,6 +571,46 @@ test('the history handler forwards only its single request after authorizing the
   assert.deepEqual(await invoke(request), page);
   assert.deepEqual(reads, [[request]]);
   assert.deepEqual(checks, [true, true]);
+});
+
+test('gallery IPC only accepts action-specific handles and returns public selection metadata after authorization', async t => {
+  const audience = { peerId: 'd'.repeat(64), token: 'e'.repeat(32) };
+  const draftToken = 'a'.repeat(32), attachmentId = 'c'.repeat(64);
+  const source = { attachmentId, name: 'photo.png', bytes: 12, mediaType: 'image/png' };
+  const document = { current: true, confirm: () => document.current, foreground: () => true };
+  const galleryAction = t.mock.fn(async (action, request, captured) => {
+    assert.equal(captured, document);
+    if (action === 'send') {
+      assert.deepEqual(request, { ...audience, draftToken, caption: 'A photo' });
+      return { status: 'queued', nativePath: 'not renderer data' };
+    }
+    if (action === 'close') {
+      assert.deepEqual(request, audience);
+      return { status: 'cancelled', nativePath: 'not renderer data' };
+    }
+    return { status: 'selected', token: draftToken, attachments: [{ ...source, nativePath: 'private' }] };
+  });
+  assert.equal(fixture().gallery('get', audience), undefined);
+  const setup = fixture(undefined, undefined, undefined, { captureGallery: () => document, galleryAction });
+  for (const [action, ...args] of [
+    ['get', { ...audience, draftToken }], ['select', { ...audience, paths: ['C:/private.png'] }],
+    ['select', audience, { draftToken }], ['remove', { ...audience, draftToken, attachmentId: 'source path' }],
+    ['cancel', audience], ['close', { ...audience, draftToken }], ['close', audience, 1],
+    ['send', { ...audience, draftToken, caption: 'x'.repeat(2200) }],
+    ['send', { ...audience, draftToken, caption: 'A photo', profileId: 'f'.repeat(64) }],
+  ]) assert.deepEqual(await setup.gallery(action, ...args), { status: 'unavailable' }, action);
+  assert.equal(galleryAction.mock.callCount(), 0);
+
+  const selected = { status: 'selected', draftToken, attachments: [source] };
+  assert.deepEqual(await setup.gallery('select', audience), selected);
+  assert.deepEqual(await setup.gallery('get', audience), selected);
+  assert.deepEqual(await setup.gallery('remove', { ...audience, draftToken, attachmentId }), selected);
+  assert.deepEqual(await setup.gallery('send', { ...audience, draftToken, caption: 'A photo' }), { status: 'queued' });
+  assert.deepEqual(await setup.gallery('close', audience), { status: 'cancelled' });
+  galleryAction.mock.mockImplementationOnce(async () => { document.current = false; return selected; });
+  assert.deepEqual(await setup.gallery('get', audience), { status: 'locked' });
+  setup.event.allowed = false;
+  await assert.rejects(setup.gallery('get', audience), setup.denied);
 });
 
 test('only the internal own-device Relay scope gets revocable delivery and the same open-store identity', async t => {

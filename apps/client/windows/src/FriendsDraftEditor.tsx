@@ -1,4 +1,4 @@
-import { useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { messagePreview } from '../../../../shared/chat-format.mjs';
 import { listFriendsDraftPreviewLinks, readFriendsDraftPreviewSuffix } from '../../../../shared/friends-link-preview.mjs';
 import { Icon } from './Controls';
@@ -10,12 +10,26 @@ import { Button } from './ui/Button';
 import { VoiceComposer, type VoiceDraft } from './VoiceComposer';
 
 const draftLimit = 4096;
+const galleryCaptionLimit = 2048;
+const minGalleryFiles = 2;
+const maxGalleryFiles = 10;
 export const friendsVoiceLimit = 1_900_000;
 export type FriendsReplyTarget = { messageId: string; direction: 'incoming' | 'outgoing' };
 export type FriendsAddressedSendTarget = FriendsAlternateSendTarget & { kind: 'device' | 'standby' };
+export type FriendsGalleryAccess = {
+  get: NonNullable<NonNullable<Window['desktop']>['getFriendsGalleryDraft']>;
+  select: NonNullable<NonNullable<Window['desktop']>['selectFriendsGallery']>;
+  remove: NonNullable<NonNullable<Window['desktop']>['removeFriendsGalleryAttachment']>;
+  cancel: NonNullable<NonNullable<Window['desktop']>['cancelFriendsGallery']>;
+  send: NonNullable<NonNullable<Window['desktop']>['sendFriendsGallery']>;
+  close?(audience: FriendsGalleryAudience): Promise<FriendsGalleryError | { status: 'cancelled' }>;
+  onChanged?(callback: () => void): () => void;
+};
+type GalleryStatus = { token: string; status: 'ready' | 'busy' | 'unavailable' | 'dismissed'; selection?: FriendsGallerySelection };
+type GalleryChange = { kind: 'select' } | { kind: 'cancel' } | { kind: 'dismiss' } | { kind: 'remove'; attachmentId: string };
 
 export function FriendsDraftEditor({ peerId, token, initialText, save, send, sendToken, deliveryRouteMissing, deliveryDiagnostics, openRelayNodes, queueAttachment, queueVoice, attachmentToken,
-  prepareLinkPreview, createInteractive, reply, onCancelReply, onClear, onUnavailable, openAlternateDevices, alternateSend, onTypingInput }: {
+  gallery, prepareLinkPreview, createInteractive, reply, onCancelReply, onClear, onUnavailable, openAlternateDevices, alternateSend, onTypingInput }: {
   peerId: string;
   token: string;
   initialText: string;
@@ -28,6 +42,7 @@ export function FriendsDraftEditor({ peerId, token, initialText, save, send, sen
   queueAttachment?: NonNullable<Window['desktop']>['queueFriendsAttachment'];
   queueVoice?: NonNullable<Window['desktop']>['queueFriendsVoice'];
   attachmentToken?: string;
+  gallery?: FriendsGalleryAccess;
   prepareLinkPreview?: NonNullable<Window['desktop']>['prepareFriendsLinkPreview'];
   createInteractive?(kind: 'poll' | 'checklist'): void;
   openAlternateDevices?(trigger: HTMLButtonElement): void;
@@ -48,6 +63,10 @@ export function FriendsDraftEditor({ peerId, token, initialText, save, send, sen
     'idle' | 'sending' | 'queued' | 'recovered' | 'retry-ready' | 'signal-recovery-required' | 'error'
   >('idle');
   const [attachmentStatus, setAttachmentStatus] = useState<'idle' | 'selecting' | 'queued' | 'error'>('idle');
+  const [galleryStatus, setGalleryStatus] = useState<GalleryStatus>();
+  const [galleryChanging, setGalleryChanging] = useState(false);
+  const [galleryError, setGalleryError] = useState(false);
+  const galleryRequest = useRef(0);
   const [voice, setVoice] = useState<{ peerId: string; attachmentToken: string }>();
   const voiceScope = useRef<typeof voice>(undefined);
   const [voiceStatus, setVoiceStatus] = useState<'idle' | 'queuing' | 'queued' | 'error'>('idle');
@@ -76,16 +95,59 @@ export function FriendsDraftEditor({ peerId, token, initialText, save, send, sen
   const canSend = Boolean(send && sendToken);
   const deliveryHint = deliveryRouteMissing ? t('Для этого контакта не выбран узел доставки. Черновик сохраняется на этом устройстве.') :
     canSend ? null : t('Отправка пока недоступна. Черновик сохраняется на этом устройстве.');
-  const canAttach = Boolean(queueAttachment && attachmentToken);
-  const canRecord = Boolean(queueVoice && attachmentToken);
+  const galleryEnabled = Boolean(gallery && attachmentToken);
+  const currentGallery = galleryEnabled && galleryStatus?.token === attachmentToken ? galleryStatus : undefined;
+  const galleryDraft = currentGallery?.selection;
+  const galleryDismissed = currentGallery?.status === 'dismissed';
+  const galleryDismissedToken = useRef<string>(undefined);
+  const galleryBlocksText = galleryChanging || galleryEnabled && !galleryDismissed && (currentGallery?.status !== 'ready' || !!galleryDraft);
+  const galleryCaptionTooLong = !!galleryDraft && new TextEncoder().encode(text).byteLength > galleryCaptionLimit;
+  const canSendGallery = !!galleryDraft && !reply && currentGallery?.status === 'ready' && !galleryCaptionTooLong &&
+    galleryDraft.attachments.length >= minGalleryFiles && galleryDraft.attachments.length <= maxGalleryFiles;
+  const canAttach = Boolean(queueAttachment && attachmentToken && !galleryBlocksText && !galleryDismissed);
+  const canRecord = Boolean(queueVoice && attachmentToken && !galleryBlocksText && !galleryDismissed);
   const recording = canRecord && !!voice && voice.peerId === peerId && voice.attachmentToken === attachmentToken;
-  const canSendAlternate = canSend && !!alternateSend && !reply;
+  const canSendAlternate = canSend && !!alternateSend && !reply && !galleryBlocksText;
   const showAlternateConfirm = canSendAlternate && alternateChoice !== undefined && alternateSend?.targets.includes(alternateChoice);
   const previewHref = useMemo(() => {
-    if (!prepareLinkPreview || linkPreviewSuffix || reply || recording) return;
+    if (!prepareLinkPreview || linkPreviewSuffix || reply || recording || galleryBlocksText) return;
     const links = listFriendsDraftPreviewLinks(text);
     if (links.length === 1) return links[0];
-  }, [prepareLinkPreview, linkPreviewSuffix, reply, recording, text]);
+  }, [prepareLinkPreview, linkPreviewSuffix, reply, recording, text, galleryBlocksText]);
+
+  const readGallery = gallery?.get;
+  const watchGallery = gallery?.onChanged;
+  const refreshGallery = useCallback(async () => {
+    if (!readGallery || !attachmentToken || galleryDismissedToken.current === attachmentToken || !active.current || document.hidden || !document.hasFocus() ||
+        attachmentPending.current || sendPending.current) return;
+    const request = ++galleryRequest.current;
+    const mayDisplay = () => active.current && galleryRequest.current === request && !document.hidden && document.hasFocus();
+    try {
+      const audience = { peerId, token: attachmentToken };
+      let result = await readGallery(audience);
+      for (const delay of [100, 250, 500]) {
+        if (!mayDisplay() || result.status !== 'busy') break;
+        setGalleryStatus(previous => ({ token: attachmentToken, status: 'busy',
+          ...(previous?.token === attachmentToken && { selection: previous.selection }) }));
+        await new Promise(resolve => setTimeout(resolve, delay));
+        if (!mayDisplay()) return;
+        result = await readGallery(audience);
+      }
+      if (!mayDisplay()) return;
+      if (result.status === 'locked') { onUnavailable(); return; }
+      if (result.status === 'selected' || result.status === 'none') {
+        setGalleryStatus({ token: attachmentToken, status: 'ready', ...(result.status === 'selected' && { selection: result }) });
+      } else {
+        const status = result.status;
+        setGalleryStatus(previous => ({ token: attachmentToken, status,
+          ...(previous?.token === attachmentToken && { selection: previous.selection }) }));
+      }
+    } catch {
+      if (mayDisplay()) setGalleryStatus(previous => ({ token: attachmentToken, status: 'unavailable',
+        ...(previous?.token === attachmentToken && { selection: previous.selection }) }));
+    }
+  }, [attachmentToken, onUnavailable, peerId, readGallery]);
+  const latestGalleryRefresh = useRef(refreshGallery);
 
   useLayoutEffect(() => {
     if (alternateChoice && !showAlternateConfirm) setAlternateChoice(undefined);
@@ -116,6 +178,7 @@ export function FriendsDraftEditor({ peerId, token, initialText, save, send, sen
       generation.current++;
       scope.current++;
       attachmentScope.current++;
+      galleryRequest.current++;
       voiceScope.current = undefined;
       linkPreviewRequest.current = undefined;
     }
@@ -125,6 +188,10 @@ export function FriendsDraftEditor({ peerId, token, initialText, save, send, sen
       setVoiceStatus('idle');
       setLinkPreviewSuffix(undefined);
       setLinkPreviewStatus('idle');
+      galleryDismissedToken.current = undefined;
+      setGalleryStatus(undefined);
+      setGalleryError(false);
+      setGalleryChanging(false);
     }
     function visibilityChanged() {
       if (document.hidden) clear();
@@ -139,6 +206,14 @@ export function FriendsDraftEditor({ peerId, token, initialText, save, send, sen
       document.removeEventListener('visibilitychange', visibilityChanged);
     };
   }, [onClear]);
+
+  useLayoutEffect(() => {
+    latestGalleryRefresh.current = refreshGallery;
+    if (!readGallery || !attachmentToken) return;
+    const unsubscribe = watchGallery?.(() => { void refreshGallery(); });
+    void refreshGallery();
+    return () => { galleryRequest.current++; unsubscribe?.(); };
+  }, [attachmentToken, readGallery, refreshGallery, watchGallery]);
 
   useLayoutEffect(() => {
     if (voiceScope.current && !recording) {
@@ -247,11 +322,16 @@ export function FriendsDraftEditor({ peerId, token, initialText, save, send, sen
 
   async function submit(alternate?: FriendsAddressedSendTarget) {
     const submitted = draft.current;
-    if (!send || !sendToken || sendPending.current || attachmentPending.current || voiceScope.current || !submitted.text.trim() ||
-        (alternate ? !canSendAlternate || !alternateSend?.targets.includes(alternate) : !!showAlternateConfirm) ||
-        !active.current || document.hidden || !document.hasFocus()) return;
+    const gallerySend = canSendGallery && gallery && galleryDraft && attachmentToken && !alternate ? () => gallery.send({
+      peerId, token: attachmentToken, draftToken: galleryDraft.draftToken, caption: submitted.text,
+    }) : undefined;
+    if (sendPending.current || attachmentPending.current || voiceScope.current || !active.current || document.hidden || !document.hasFocus()) return;
+    if (!gallerySend && (galleryBlocksText || !send || !sendToken || !submitted.text.trim() ||
+        (alternate ? !canSendAlternate || !alternateSend?.targets.includes(alternate) : !!showAlternateConfirm))) return;
     const current = scope.current;
-    const mayDisplay = () => active.current && current === scope.current && !document.hidden && document.hasFocus();
+    const gallerySequence = gallerySend ? ++galleryRequest.current : undefined;
+    const mayDisplay = () => active.current && current === scope.current && !document.hidden && document.hasFocus() &&
+      (gallerySequence === undefined || gallerySequence === galleryRequest.current);
     onTypingInput?.(false);
     linkPreviewRequest.current = undefined;
     setLinkPreviewStatus('idle');
@@ -260,15 +340,22 @@ export function FriendsDraftEditor({ peerId, token, initialText, save, send, sen
     if (showPreview) previewButton.current?.focus();
     else input.current?.focus();
     try {
-      const result = alternate && alternateSend
-        ? await alternateSend.send(peerId, submitted.text, sendToken, alternate)
-        : await (reply ? send(peerId, submitted.text, sendToken, reply.target) : send(peerId, submitted.text, sendToken));
+      if (gallerySend && (persistedDraft.current?.token !== token || persistedDraft.current.value !== submitted)) {
+        const saving = draftSave.current;
+        const confirmed = await (saving?.token === token && saving.value === submitted ? saving.result : persist(submitted.text));
+        if (!mayDisplay()) return;
+        if (!confirmed) { setSendStatus('error'); return; }
+      }
+      const result = gallerySend ? await gallerySend() : alternate && alternateSend
+        ? await alternateSend.send(peerId, submitted.text, sendToken!, alternate)
+        : await (reply ? send!(peerId, submitted.text, sendToken!, reply.target) : send!(peerId, submitted.text, sendToken!));
       if (!mayDisplay()) return;
       if (result.status === 'queued') {
+        if (gallerySend && attachmentToken) setGalleryStatus({ token: attachmentToken, status: 'ready' });
         setSendStatus('queued');
         if (draft.current.revision === submitted.revision) {
           if (!alternate) void persist('');
-          else if (await persist('') && mayDisplay()) alternateSend?.onDraftCleared(peerId, sendToken, alternate);
+          else if (sendToken && await persist('') && mayDisplay()) alternateSend?.onDraftCleared(peerId, sendToken, alternate);
         }
       } else if (result.status === 'recovered' || result.status === 'retry-ready' || result.status === 'signal-recovery-required') {
         setSendStatus(result.status);
@@ -279,11 +366,60 @@ export function FriendsDraftEditor({ peerId, token, initialText, save, send, sen
       if (mayDisplay()) setSendStatus('error');
     } finally {
       sendPending.current = false;
+      if (gallerySend && active.current && !mayDisplay()) void latestGalleryRefresh.current();
+    }
+  }
+
+  async function changeGallery(action: GalleryChange) {
+    if (!gallery || !attachmentToken || !active.current || document.hidden || !document.hasFocus() ||
+        sendPending.current || attachmentPending.current || voiceScope.current) return;
+    if (action.kind === 'dismiss') {
+      if (!gallery.close || (currentGallery?.status !== 'busy' && currentGallery?.status !== 'unavailable')) return;
+    } else if (currentGallery?.status !== 'ready' ||
+        (action.kind === 'select' ? !!reply || (galleryDraft?.attachments.length ?? 0) >= maxGalleryFiles : !galleryDraft)) return;
+    const request = ++galleryRequest.current;
+    const mayDisplay = () => active.current && request === galleryRequest.current && !document.hidden && document.hasFocus();
+    const audience = { peerId, token: attachmentToken };
+    const reference = galleryDraft && { ...audience, draftToken: galleryDraft.draftToken };
+    attachmentPending.current = true;
+    setGalleryChanging(true);
+    setGalleryError(false);
+    setSendStatus('idle');
+    try {
+      const submitted = draft.current;
+      if (action.kind === 'select' && (persistedDraft.current?.token !== token || persistedDraft.current.value !== submitted)) {
+        const saving = draftSave.current;
+        const confirmed = await (saving?.token === token && saving.value === submitted ? saving.result : persist(submitted.text));
+        if (!mayDisplay()) return;
+        if (!confirmed || draft.current.text !== submitted.text) { setGalleryError(true); return; }
+      }
+      const result = action.kind === 'dismiss' ? await gallery.close?.(audience)
+        : action.kind === 'select' ? await gallery.select(reference ?? audience)
+        : reference && (action.kind === 'cancel'
+          ? await gallery.cancel(reference) : await gallery.remove({ ...reference, attachmentId: action.attachmentId }));
+      if (!mayDisplay() || !result) return;
+      if (result.status === 'locked') { onUnavailable(); return; }
+      if (result.status === 'selected') setGalleryStatus({ token: attachmentToken, status: 'ready', selection: result });
+      else if (result.status === 'cancelled') {
+        if (action.kind === 'dismiss') {
+          galleryDismissedToken.current = attachmentToken;
+          setGalleryStatus({ token: attachmentToken, status: 'dismissed' });
+        } else if (action.kind !== 'select') setGalleryStatus({ token: attachmentToken, status: 'ready' });
+      } else setGalleryError(true);
+      if (showPreview) previewButton.current?.focus();
+      else input.current?.focus();
+    } catch { if (mayDisplay()) setGalleryError(true); }
+    finally {
+      attachmentPending.current = false;
+      if (active.current) {
+        setGalleryChanging(false);
+        if (!mayDisplay()) void latestGalleryRefresh.current();
+      }
     }
   }
 
   async function pickAttachment() {
-    if (!queueAttachment || !attachmentToken || attachmentPending.current || sendPending.current || voiceScope.current ||
+    if (!queueAttachment || !attachmentToken || galleryBlocksText || attachmentPending.current || sendPending.current || voiceScope.current ||
         !active.current || document.hidden || !document.hasFocus()) return;
     const current = attachmentScope.current;
     const mayDisplay = () => active.current && current === attachmentScope.current && !document.hidden && document.hasFocus();
@@ -302,7 +438,7 @@ export function FriendsDraftEditor({ peerId, token, initialText, save, send, sen
   }
 
   function startVoice() {
-    if (!queueVoice || !attachmentToken || voiceScope.current || attachmentPending.current || sendPending.current ||
+    if (!queueVoice || !attachmentToken || galleryBlocksText || voiceScope.current || attachmentPending.current || sendPending.current ||
         !active.current || document.hidden || !document.hasFocus()) return;
     const current = { peerId, attachmentToken };
     voiceScope.current = current;
@@ -377,7 +513,7 @@ export function FriendsDraftEditor({ peerId, token, initialText, save, send, sen
 
   return <><form className="form-fields friends-draft-editor"
     aria-busy={sendStatus === 'sending' || attachmentStatus === 'selecting' || voiceStatus === 'queuing' ||
-      linkPreviewStatus === 'checking' || undefined}
+      linkPreviewStatus === 'checking' || galleryChanging || undefined}
     onSubmit={event => { event.preventDefault(); void submit(); }}>
     {canSend && reply && <div className="member-compose-context chat-reply-draft">
       <Icon name="reply" size={16}/>
@@ -387,8 +523,36 @@ export function FriendsDraftEditor({ peerId, token, initialText, save, send, sen
       <button type="button" className="icon-button" aria-label={t('Отменить ответ')} disabled={sendStatus === 'sending'}
         onClick={cancelReply}>×</button>
     </div>}
+    {galleryDraft && <ul className="chat-attachment-drafts friends-gallery-draft-files">
+      {galleryDraft.attachments.map(({ attachmentId, name, bytes }) => <li key={attachmentId}
+        className="chat-attachment-card chat-attachment-draft member-compose-context">
+        <bdi dir="auto">{name}</bdi> <small>{Math.ceil(bytes / 1024)} {t('КБ')}</small>
+        <button type="button" className="icon-button" aria-label={`${t('Удалить вложение')} ${name}`}
+          disabled={galleryChanging || sendStatus === 'sending' || currentGallery?.status !== 'ready'}
+          onClick={() => void changeGallery({ kind: 'remove', attachmentId })}>×</button>
+      </li>)}
+    </ul>}
+    {galleryEnabled && !galleryDismissed && <div className="friends-draft-send-actions">
+      <Button type="button" disabled={galleryChanging || sendStatus === 'sending' || recording || !!reply ||
+        currentGallery?.status !== 'ready' || (galleryDraft?.attachments.length ?? 0) >= maxGalleryFiles}
+        onClick={() => void changeGallery({ kind: 'select' })}>{t(galleryDraft ? 'Добавить файлы' : 'Добавить галерею')}</Button>
+      {galleryDraft && <Button type="button" disabled={galleryChanging || sendStatus === 'sending' || currentGallery?.status !== 'ready'}
+        onClick={() => void changeGallery({ kind: 'cancel' })}>{t('Отменить галерею')}</Button>}
+      {currentGallery && currentGallery.status !== 'ready' && <>
+        <Button type="button" disabled={galleryChanging} onClick={() => void refreshGallery()}>{t('Повторить')}</Button>
+        {gallery?.close && <Button type="button" disabled={galleryChanging} onClick={() => void changeGallery({ kind: 'dismiss' })}>
+          {t('Отменить галерею и оставить текст')}
+        </Button>}
+      </>}
+    </div>}
+    {galleryError && galleryEnabled && <p className="text-error" role="alert">{t('Не удалось изменить галерею.')}</p>}
+    {galleryEnabled && (!currentGallery || currentGallery.status === 'busy') && <p role="status">{t('Проверяем галерею…')}</p>}
+    {galleryEnabled && currentGallery?.status === 'unavailable' && <p role="status">{t('Черновик галереи пока недоступен.')}</p>}
+    {galleryDraft && galleryDraft.attachments.length < minGalleryFiles && <p role="status">{t('Выберите не меньше двух файлов.')}</p>}
+    {galleryCaptionTooLong && <p role="alert" className="text-error">{t('Подпись к галерее слишком длинная.')}</p>}
+    {galleryDraft && reply && <p role="status">{t('Отмените ответ перед отправкой галереи.')}</p>}
     <div className="friends-draft-field">
-      <label htmlFor={id + '-input'}>{t(canSend ? 'Сообщение' : 'Черновик сообщения')}</label>
+      <label htmlFor={id + '-input'}>{t(galleryDraft ? 'Подпись к галерее' : canSend ? 'Сообщение' : 'Черновик сообщения')}</label>
       <div className="chat-input-shell friends-draft-input" data-preview={showPreview} data-attachment={canAttach} onKeyDown={event => {
         if (showPreview && event.key === 'Escape' && !event.nativeEvent.isComposing && event.nativeEvent.keyCode !== 229) {
           event.preventDefault();
@@ -398,7 +562,7 @@ export function FriendsDraftEditor({ peerId, token, initialText, save, send, sen
       }}>
         {canAttach && <div className="chat-attachment-control">
           <button type="button" className="chat-attach" aria-label={t('Прикрепить файл')} title={t('Прикрепить файл')}
-            aria-disabled={attachmentStatus === 'selecting' || sendStatus === 'sending' || recording || undefined}
+            aria-disabled={attachmentStatus === 'selecting' || galleryChanging || sendStatus === 'sending' || recording || undefined}
             onClick={() => void pickAttachment()}><Icon name="plus" size={22}/></button>
         </div>}
         <button ref={previewButton} type="button" className="chat-preview-toggle icon-button"
@@ -423,13 +587,19 @@ export function FriendsDraftEditor({ peerId, token, initialText, save, send, sen
           }}
           onKeyDown={event => {
             if (showPreview) return;
+            if (galleryDraft && event.key === 'Escape' && !event.nativeEvent.isComposing && event.nativeEvent.keyCode !== 229) {
+              event.preventDefault();
+              event.stopPropagation();
+              void changeGallery({ kind: 'cancel' });
+              return;
+            }
             if (canSend && reply && event.key === 'Escape' && !event.nativeEvent.isComposing && event.nativeEvent.keyCode !== 229) {
               event.preventDefault();
               event.stopPropagation();
               cancelReply();
               return;
             }
-            if (!canSend || event.defaultPrevented || event.key !== 'Enter' || event.shiftKey ||
+            if ((!canSend && !galleryDraft) || event.defaultPrevented || event.key !== 'Enter' || event.shiftKey ||
                 event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
             event.preventDefault();
             if (!event.repeat) void submit();
@@ -447,14 +617,16 @@ export function FriendsDraftEditor({ peerId, token, initialText, save, send, sen
     {linkPreviewStatus === 'checking' && <p role="status">{t('Проверяем ссылку…')}</p>}
     {linkPreviewStatus === 'added' && <p role="status">{t('Предпросмотр ссылки добавлен.')}</p>}
     {linkPreviewStatus === 'failed' && <p className="text-error" role="alert">{t('Не удалось добавить предпросмотр ссылки.')}</p>}
-    {createInteractive && <div className="modal-actions">
+    {createInteractive && !galleryBlocksText && <div className="modal-actions">
       <Button type="button" onClick={() => createInteractive('checklist')}>{t('Интерактивный список')}</Button>
       <Button type="button" onClick={() => createInteractive('poll')}>{t('Создать опрос')}</Button>
     </div>}
     {recording && <VoiceComposer busy={voiceStatus === 'queuing'} onCancel={cancelVoice}
       onSend={value => void queueRecordedVoice(value)}/>}
-    {!recording && (canSend || canRecord) && <div className="friends-draft-send-actions">
-        {canSend && <Button type="submit" variant="primary" disabled={!text.trim() || sendStatus === 'sending' || attachmentStatus === 'selecting'}>{t('Отправить')}</Button>}
+    {!recording && (canSend || canRecord || galleryDraft) && <div className="friends-draft-send-actions">
+        {(canSend || galleryDraft) && <Button type="submit" variant="primary" disabled={
+          (galleryDraft ? !canSendGallery : galleryBlocksText || !text.trim()) ||
+          sendStatus === 'sending' || attachmentStatus === 'selecting' || galleryChanging}>{t('Отправить')}</Button>}
         {canRecord && <Button type="button" disabled={attachmentStatus === 'selecting' || sendStatus === 'sending'}
           onClick={startVoice}><Icon name="mic" size={18}/>{t('Записать голосовое')}</Button>}
         {canSendAlternate && alternateSend?.targets.map(target => <Button key={target.kind} type="button" className="friends-alternate-send"

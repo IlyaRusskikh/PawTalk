@@ -61,7 +61,8 @@ const { createFriendsRelayDiagnostics, isFriendsRelaySelectionMissing } = requir
 const { probeFriendsRelayCapabilities } = require('./friends-relay-capabilities.cjs');
 const { validateFriendsInteractiveJournalLimits } = require('./friends-interactive-journal.cjs');
 const { saveReceivedFriendsFile, previewReceivedFriendsFile, thumbnailReceivedFriendsFile } = require('./friends-received-file-store.cjs');
-const { queueFriendsFileIntent, queueFriendsVoiceIntent } = require('./dm-outgoing-file-intent.cjs');
+const { queueFriendsFileIntent, queueFriendsGalleryIntent, queueFriendsVoiceIntent, withSelectedFile } = require('./dm-outgoing-file-intent.cjs');
+const { createFriendsGalleryDraft } = require('./friends-gallery-draft.cjs');
 const { createFriendsLinkPreviewFetcher } = require('./friends-link-preview-fetch.cjs');
 const { createFriendsSystemAccess, registerFriendsSystemAccessIPC } = require('./friends-system-access.cjs');
 const { registerFriendsProfileDetailsIPC, loadFriendsProfileDetails } = require('./friends-profile-details.cjs');
@@ -221,6 +222,7 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
   } : messaging;
   let documentReady = false;
   let foregroundRevision = 0;
+  let galleryPickerOpen = false;
   let ownDeviceRelay;
   function isBound() {
     return !quitting && documentReady && win && !win.isDestroyed() && !contents.isDestroyed() && win.webContents === contents;
@@ -260,6 +262,33 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
   function mayRead() {
     return isBound() && win.isVisible() && !win.isMinimized() && win.isFocused() && access.status() === 'available';
   }
+  const galleryDraft = typeof nativeAttachments?.readGalleryCapability === 'function' && createFriendsGalleryDraft({
+    openSelectedFile: withSelectedFile,
+    async pickSources({ signal }) {
+      const target = win;
+      galleryPickerOpen = true;
+      try {
+        const result = await dialog.showOpenDialog(target, { title: t('Добавить вложение'), properties: ['openFile', 'multiSelections'],
+          filters: [{ name: 'PNG, JPEG, WebP, MP4, WebM', extensions: ['png', 'jpg', 'jpeg', 'webp', 'mp4', 'webm'] }] });
+        await new Promise(resolve => setImmediate(resolve));
+        if (!mayRead() && !signal.aborted && win === target && !target.isDestroyed()) {
+          await new Promise(resolve => {
+            function settle() {
+              clearTimeout(timer);
+              target.removeListener('focus', settle);
+              signal.removeEventListener('abort', settle);
+              resolve();
+            }
+            const timer = setTimeout(settle, 750);
+            target.once('focus', settle);
+            signal.addEventListener('abort', settle, { once: true });
+          });
+        }
+        signal.throwIfAborted();
+        return result.canceled ? null : result.filePaths;
+      } finally { galleryPickerOpen = false; }
+    },
+  });
   function captureForeground() {
     const revision = foregroundRevision;
     const confirm = () => {
@@ -353,6 +382,7 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
       thumbnail: input => thumbnailReceivedFriendsFile(input, nativeImage),
       queue: queueFriendsFileIntent,
       queueVoice: queueFriendsVoiceIntent,
+      ...(galleryDraft && { galleryDraft, queueGallery: queueFriendsGalleryIntent }),
     },
   });
   let clearFirstContactPreview;
@@ -360,7 +390,7 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
   let clearOwnDeviceRelayPreview;
   let clearOwnPresenceReview;
   let clearRelayInvitationPreview;
-  function revokeHistory() {
+  function revokeHistory({ preserveGallery = false } = {}) {
     foregroundRevision++;
     clearFirstContactPreview?.();
     clearOwnInvitePreview?.();
@@ -369,7 +399,7 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
     clearRelayInvitationPreview?.();
     void ownDeviceRelay?.stop();
     badges.clear();
-    void history.invalidate();
+    void history.invalidate({ preserveGallery });
     try {
       if (!contents.isDestroyed()) contents.send('friends-history-cleared');
     } catch {
@@ -382,7 +412,8 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
     access.invalidate();
     revokeHistory();
   }
-  for (const event of ['blur', 'hide', 'minimize', 'close']) win.on(event, revokeHistory);
+  win.on('blur', () => revokeHistory({ preserveGallery: galleryPickerOpen }));
+  for (const event of ['hide', 'minimize', 'close']) win.on(event, () => revokeHistory());
   win.on('focus', access.refresh);
   for (const event of ['show', 'restore']) win.on(event, () => {
     void history.resumeOutbox();
@@ -759,6 +790,12 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
     },
   });
   registerFriendsHistoryIPC({ ipcMain, authorized, history, clipboard,
+    ...(galleryDraft && { captureGalleryDocument(event) {
+      const verify = captureCurrentDocument(event);
+      return { window: win, document: event.senderFrame, foreground: mayRead, confirm() {
+        try { verify(); return true; } catch { return false; }
+      } };
+    } }),
     onPawActivity(actionCurrent) {
       if (!presenceActivity && !presence?.recordPawActivity) return;
       const activityAtMs = Date.now();
@@ -1131,6 +1168,7 @@ module.exports = Object.freeze({
       (attachments === undefined || (directTextTTL !== undefined && Number.isSafeInteger(attachments?.fileTTL) &&
         attachments.fileTTL > 0 && typeof attachments.supportsPeer === 'function' &&
         (attachments.acceptRecoveryRequests === undefined || typeof attachments.acceptRecoveryRequests === 'boolean') &&
+        (attachments.readGalleryCapability === undefined || typeof attachments.readGalleryCapability === 'function') &&
         (attachments.supportsRecoveryPeer === undefined || typeof attachments.supportsRecoveryPeer === 'function'))) &&
       (ordinaryPreKeys === undefined || (Number.isSafeInteger(ordinaryPreKeys?.lifetimeMs) && ordinaryPreKeys.lifetimeMs > 0 &&
         Number.isSafeInteger(ordinaryPreKeys.pairsPerRelay) && ordinaryPreKeys.pairsPerRelay > 0 && ordinaryPreKeys.pairsPerRelay <= 16)) &&
@@ -1208,6 +1246,7 @@ module.exports = Object.freeze({
               supportsPeer: routeDisclosure.candidateConsent.supportsPeer.bind(routeDisclosure.candidateConsent) }) }) }),
           attachments: attachments && Object.freeze({ fileTTL: attachments.fileTTL,
             supportsPeer: attachments.supportsPeer.bind(attachments), acceptRecoveryRequests: attachments.acceptRecoveryRequests === true,
+            ...(attachments.readGalleryCapability && { readGalleryCapability: attachments.readGalleryCapability.bind(attachments) }),
             ...(attachments.supportsRecoveryPeer && { supportsRecoveryPeer: attachments.supportsRecoveryPeer.bind(attachments) }) }),
           ordinaryPreKeys: ordinaryPreKeys && Object.freeze({ lifetimeMs: ordinaryPreKeys.lifetimeMs, pairsPerRelay: ordinaryPreKeys.pairsPerRelay }),
           ownDeviceSync: ownDeviceSync && Object.freeze({ packetTTL: ownDeviceSync.packetTTL, preKeyTTL: ownDeviceSync.preKeyTTL,

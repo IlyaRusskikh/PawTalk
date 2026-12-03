@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import incomingFile from '../electron/dm-incoming-file.cjs';
+import incomingGroup from '../electron/dm-incoming-file-group.cjs';
 import delivery from '../electron/dm-message-delivery.cjs';
 import outboxEnvelope from '../electron/dm-file-envelope.cjs';
 import fileManifest from '../electron/friends-file-manifest.cjs';
@@ -13,9 +14,10 @@ import fileCrypto from '../electron/friends-file-crypto.cjs';
 import receivedStore from '../electron/friends-received-file-store.cjs';
 import state from '../electron/dm-transactional-state.cjs';
 
-const { createDMIncomingFileReceiver, readStoredDMIncomingFile, readPendingDMIncomingFileTransfer } = incomingFile;
+const { createDMIncomingFileReceiver, readStoredDMIncomingFile, readStoredDMIncomingFileGroup, readPendingDMIncomingFileTransfer } = incomingFile;
+const { stageDMIncomingFileGroup, verifyDMIncomingFileGroup } = incomingGroup;
 const { acceptDiscoveredDMEnvelope, encodeDMReceipt, encodeDMText } = delivery;
-const { encodeDMFileEnvelope } = outboxEnvelope;
+const { encodeDMFileEnvelope, dmFileManifestDigest, dmFileCaptionDigest } = outboxEnvelope;
 const { buildFriendsFileManifest, friendsFileAAD } = fileManifest;
 const { sealFriendsFile } = fileCrypto;
 const { persistReceivedFriendsFile, saveReceivedFriendsFile } = receivedStore;
@@ -66,11 +68,11 @@ async function fixture(t, native) {
     await store.close();
     if (native) { await fs.unlink(database); await fs.rmdir(root); }
   });
-  function operations(target = address, file = manifest, bytes = packet, ref = reference, routeRevision) {
+  function operations(target = address, file = manifest, bytes = packet, ref = reference, routeRevision, group) {
     const storage = store.delivery(tx => ({
       async decryptMessage() {
         await tx.putState('test-ratchet', 'decrypt', Buffer.of(++decryptions));
-        return encodeDMFileEnvelope(target, file, { ...binding, reference: ref });
+        return encodeDMFileEnvelope(target, file, { ...binding, reference: ref, ...(group && { group }) });
       },
       async encryptReceipt(selected, plaintext) {
         assert.deepEqual(plaintext, encodeDMReceipt(selected, digest(bytes)));
@@ -151,6 +153,113 @@ test('a pending attachment survives reopening and yields a receipt only after pe
 const nativePath = process.env.PAWTALK_TEST_DM_STORAGE_NATIVE;
 test('native SQLCipher reopens the attachment and exact receipt without re-decrypting', { skip: !nativePath }, t =>
   pendingAndReopen(t, createRequire(import.meta.url)(path.resolve(nativePath))));
+
+function twoMemberGroup() {
+  const photo = { ...context, kind: 'image', mediaType: 'image/png' };
+  const firstManifest = buildFriendsFileManifest({ ...photo, originalName: 'first.png' }, sealed);
+  const companion = buildFriendsFileManifest({ ...photo, fileId: id('7'), messageId: id('8'), originalName: 'companion.png' }, sealed);
+  const caption = 'Photos from the trip';
+  const members = [firstManifest, companion].map(file => ({ messageId: file.file.messageId, manifestDigest: dmFileManifestDigest(file) }));
+  const group = { groupId: id('9'), members, captionDigest: dmFileCaptionDigest(caption) };
+  return { firstManifest, companion, members, first: { ...group, index: 0, caption }, second: { ...group, index: 1 } };
+}
+
+async function receiveGroupedFiles(t, native) {
+  const f = await fixture(t, native);
+  const { firstManifest, companion, first, second } = twoMemberGroup();
+  const secondAddress = { ...address, envelopeId: id('0') };
+  const secondQuery = { ...query, messageId: companion.file.messageId };
+  const secondPacket = Buffer.from('second encrypted member');
+  f.setDownloadPolicy(() => false);
+  let trailer = f.operations(secondAddress, companion, secondPacket, reference, undefined, second);
+  assert.deepEqual(await trailer.accept(), { kind: 'attachment', duplicate: false });
+  assert.deepEqual(await trailer.finish(), { pending: true, duplicate: false });
+  assert.deepEqual(await f.tx(tx => readStoredDMIncomingFileGroup(tx, secondQuery)), second);
+  assert.equal(await f.tx(tx => readStoredDMIncomingFileGroup(tx, query)), null);
+  assert.equal(await f.tx(tx => readStoredDMIncomingFile(tx, secondQuery)), null);
+
+  await f.reopen();
+  f.setDownloadPolicy(() => true);
+  const leader = f.operations(address, firstManifest, packet, reference, undefined, first);
+  assert.deepEqual(await leader.accept(), { kind: 'attachment', duplicate: false });
+  assert.deepEqual(await leader.finish(), { receipt, duplicate: false });
+  assert.deepEqual(await f.tx(tx => readStoredDMIncomingFileGroup(tx, query)), first);
+  assert.deepEqual(await f.tx(tx => readStoredDMIncomingFile(tx, query)), { address, manifest: firstManifest, group: first });
+
+  trailer = f.operations(secondAddress, companion, secondPacket, reference, undefined, second);
+  assert.deepEqual(await trailer.accept(), { kind: 'attachment', duplicate: true });
+  assert.deepEqual(await trailer.finish(), { receipt, duplicate: false });
+  assert.deepEqual(await f.tx(tx => readStoredDMIncomingFile(tx, secondQuery)), {
+    address: secondAddress, manifest: companion, group: second,
+  });
+  assert.deepEqual(await trailer.finish(), { receipt, duplicate: true });
+  assert.equal(f.counts().decryptions, 2);
+  assert.equal(f.counts().receipts, 2);
+}
+
+test('group members can arrive out of order and retain their authenticated group through history and receipt commits', t =>
+  receiveGroupedFiles(t));
+test('native SQLCipher preserves incoming group membership and rejects re-decryption after reopen', { skip: !nativePath }, t =>
+  receiveGroupedFiles(t, createRequire(import.meta.url)(path.resolve(nativePath))));
+
+test('group conflicts roll back file and ratchet writes and cannot produce an independent history row', async t => {
+  const f = await fixture(t);
+  const { firstManifest, companion, members, first, second } = twoMemberGroup();
+  const secondAddress = { ...address, envelopeId: id('0') };
+  const secondQuery = { ...query, messageId: companion.file.messageId };
+  const trailer = f.operations(secondAddress, companion, Buffer.of(2), reference, undefined, second);
+  await trailer.accept();
+
+  const makeLeader = group => f.operations(address, firstManifest, packet, reference, undefined, group);
+  const groupError = { code: 'DM_INCOMING_FILE_GROUP_INVALID' };
+  await assert.rejects(makeLeader({ ...first, groupId: id('f') }).accept(), groupError);
+  await assert.rejects(makeLeader({ ...first, members: [members[0], members[0]] }).accept(),
+    { code: 'DM_FILE_ENVELOPE_INVALID' });
+  const reordered = { ...second, members: [members[1], members[0]], index: 1 };
+  await assert.rejects(makeLeader(reordered).accept(), groupError);
+  await assert.rejects(makeLeader({ ...first, caption: 'Changed caption', captionDigest: dmFileCaptionDigest('Changed caption') }).accept(), groupError);
+  await assert.rejects(makeLeader().accept(), groupError);
+  assert.deepEqual(await f.tx(tx => tx.getState('test-ratchet', 'decrypt')), Buffer.of(1));
+  assert.equal(await f.tx(tx => tx.getIncomingFile(address)), null);
+  assert.equal(await f.tx(tx => readStoredDMIncomingFileGroup(tx, query)), null);
+  assert.equal(f.counts().receipts, 0);
+
+  const leader = makeLeader(first);
+  assert.deepEqual(await leader.accept(), { kind: 'attachment', duplicate: false });
+  await f.tx(tx => tx.removeState('in-file-group-member', `${query.profileId}.${query.peerId}.${secondQuery.messageId}`));
+  await assert.rejects(leader.finish(), groupError);
+  assert.equal(f.counts().persists, 0, 'unbound gallery metadata must block local publication');
+  assert.equal(f.counts().receipts, 0);
+  assert.equal(await f.tx(tx => readStoredDMIncomingFileGroup(tx, query)), null);
+});
+
+test('the group ledger rolls back all membership claims and binds one originating device', async t => {
+  const f = await fixture(t);
+  const { companion, members, first, second } = twoMemberGroup();
+  const scoped = { address, messageId: context.messageId, manifestDigest: members[0].manifestDigest, group: first };
+  const differentDevice = { ...address, senderDeviceId: id('f') };
+  const companionScope = { address: differentDevice, messageId: companion.file.messageId,
+    manifestDigest: members[1].manifestDigest, group: second };
+  await assert.rejects(f.tx(async tx => {
+    await stageDMIncomingFileGroup(tx, scoped);
+    throw new Error('transaction interrupted');
+  }), /transaction interrupted/);
+  await f.tx(tx => stageDMIncomingFileGroup(tx, companionScope));
+  await assert.rejects(f.tx(tx => stageDMIncomingFileGroup(tx, scoped)), { code: 'DM_INCOMING_FILE_GROUP_INVALID' });
+  await f.tx(tx => verifyDMIncomingFileGroup(tx, companionScope));
+});
+
+test('a later grouped copy cannot reclassify an existing legacy attachment', async t => {
+  const f = await fixture(t);
+  const { firstManifest, first } = twoMemberGroup();
+  const legacy = f.operations(address, firstManifest);
+  await legacy.accept();
+  await legacy.finish();
+  const grouped = f.operations({ ...address, envelopeId: id('0') }, firstManifest, Buffer.of(2), reference, undefined, first);
+  await assert.rejects(grouped.accept(), { code: 'DM_INCOMING_FILE_GROUP_INVALID' });
+  assert.deepEqual(await f.tx(tx => readStoredDMIncomingFile(tx, query)), { address, manifest: firstManifest });
+  assert.equal(await f.tx(tx => readStoredDMIncomingFileGroup(tx, query)), null);
+});
 
 async function deferFileBytes(t, native) {
   const f = await fixture(t, native);

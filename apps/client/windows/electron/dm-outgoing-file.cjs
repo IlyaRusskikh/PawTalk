@@ -2,7 +2,7 @@
 
 const { createHash } = require('node:crypto');
 const { copyDMAddress } = require('./dm-message-delivery.cjs');
-const { encodeDMFileEnvelope } = require('./dm-file-envelope.cjs');
+const { encodeDMFileEnvelope, readDMFileGallery, dmFileGalleryDigest } = require('./dm-file-envelope.cjs');
 const { readFriendsFileManifest } = require('./friends-file-manifest.cjs');
 const { maxFileBytes, fileTagBytes } = require('./friends-file-crypto.cjs');
 const { FriendsPairStore } = require('./friends-pair-store.cjs');
@@ -66,7 +66,8 @@ async function currentRevision(tx, storage, address, nowMs) {
 function queueDescriptor({ manifest, binding }) {
   return { fileId: manifest.file.fileId, messageId: manifest.file.messageId, originAuthorization: manifest.file.originAuthorization,
     ciphertextBytes: manifest.ciphertextBytes, ciphertextDigest: manifest.ciphertextDigest,
-    recipientAuthorization: binding.recipientAuthorization, reference: binding.reference };
+    recipientAuthorization: binding.recipientAuthorization, reference: binding.reference,
+    ...(binding.group && { groupDigest: dmFileGalleryDigest(binding.group) }) };
 }
 
 async function readMarker(tx, address) {
@@ -79,14 +80,14 @@ async function readMarker(tx, address) {
     throw invalidIndex();
   }
   const { descriptor } = marker;
-  const { fileId, messageId, originAuthorization, ciphertextBytes, ciphertextDigest, recipientAuthorization, reference } = descriptor ?? {};
+  const { fileId, messageId, originAuthorization, ciphertextBytes, ciphertextDigest, recipientAuthorization, reference, groupDigest } = descriptor ?? {};
   const { relayId, generationId, objectId, routeRevision, expiresAtMs } = reference ?? {};
   if (![fileId, messageId, originAuthorization, ciphertextDigest, recipientAuthorization, relayId, generationId, objectId].every(isId) ||
       !Number.isSafeInteger(ciphertextBytes) || ciphertextBytes < fileTagBytes || ciphertextBytes > maxFileBytes + fileTagBytes ||
-      !positive(routeRevision) || !positive(expiresAtMs)) throw invalidIndex();
+      !positive(routeRevision) || !positive(expiresAtMs) || (groupDigest !== undefined && !isId(groupDigest))) throw invalidIndex();
   const canonical = { version: recordVersion, revision: marker.revision, intentDigest: marker.intentDigest, packetDigest: marker.packetDigest,
     descriptor: { fileId, messageId, originAuthorization, ciphertextBytes, ciphertextDigest, recipientAuthorization,
-      reference: { relayId, generationId, objectId, routeRevision, expiresAtMs } } };
+      reference: { relayId, generationId, objectId, routeRevision, expiresAtMs }, ...(groupDigest && { groupDigest }) } };
   if (!encoded.equals(Buffer.from(JSON.stringify(canonical)))) throw invalidIndex();
   return canonical;
 }
@@ -141,7 +142,8 @@ async function stageOutgoingDMFile({ storage, address: input, manifest: rawManif
     // authorization, file read or storage operation.
     const { relayId, generationId, objectId, routeRevision, expiresAtMs } = rawBinding.reference;
     const binding = Object.freeze({ recipientAuthorization: rawBinding.recipientAuthorization,
-      reference: Object.freeze({ relayId, generationId, objectId, routeRevision, expiresAtMs }) });
+      reference: Object.freeze({ relayId, generationId, objectId, routeRevision, expiresAtMs }),
+      ...(rawBinding.group && { group: readDMFileGallery(rawBinding.group, manifest) }) });
     const scope = Object.freeze({ address, manifest, binding });
     const descriptor = queueDescriptor(scope);
     const intentDigest = digest(plaintext);

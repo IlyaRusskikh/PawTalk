@@ -77,6 +77,12 @@ contextBridge.exposeInMainWorld('desktop', {
   requestFriendsAttachmentDownload: input => ipcRenderer.invoke('friends-attachment-request-download', input),
   previewFriendsAttachment: input => ipcRenderer.invoke('friends-attachment-preview', input),
   queueFriendsAttachment: input => ipcRenderer.invoke('friends-attachment-queue', input),
+  getFriendsGalleryDraft: input => ipcRenderer.invoke('friends-gallery-get', input),
+  selectFriendsGallery: input => ipcRenderer.invoke('friends-gallery-select', input),
+  removeFriendsGalleryAttachment: input => ipcRenderer.invoke('friends-gallery-remove', input),
+  cancelFriendsGallery: input => ipcRenderer.invoke('friends-gallery-cancel', input),
+  sendFriendsGallery: input => ipcRenderer.invoke('friends-gallery-send', input),
+  closeFriendsGalleryAudience: input => ipcRenderer.invoke('friends-gallery-close', input),
   queueFriendsVoice: async input => {
     const { peerId, token, mediaType, bytes } = input ?? {};
     if (typeof peerId !== 'string' || !/^[a-f0-9]{64}$/.test(peerId) ||

@@ -12,7 +12,7 @@ import identities from '../electron/friends-root-public.cjs';
 const { stageOutgoingDMFile, readStagedOutgoingDMFileFromTransaction, readExpiredOutgoingDMFileFromTransaction,
   listStagedOutgoingDMFiles } = outbox;
 const { DMTransactionalState } = storageLayer;
-const { decodeDMFileEnvelope } = envelope;
+const { decodeDMFileEnvelope, dmFileManifestDigest, dmFileCaptionDigest, dmFileGalleryDigest } = envelope;
 const { buildFriendsFileManifest } = manifests;
 const { FriendsPairStore } = pairs;
 const { friendsProfileIdForRoot } = identities;
@@ -147,6 +147,26 @@ test('addressed file packet, ratchet, marker and discovery index commit together
   assert.equal(f.invocations.length, 1);
   assert.equal((await f.read()).receiptDigest, id('a'));
   assert.deepEqual(await f.reopenRead(), { ...prepared, receiptDigest: id('a') });
+});
+
+test('a prepared gallery envelope resumes only with the exact member binding', async t => {
+  const f = await fixture(t);
+  const photo = buildFriendsFileManifest({ ...fileContext, kind: 'image', mediaType: 'image/png', originalName: 'one.png' }, sealed);
+  const group = { groupId: id('a'), index: 0, members: [
+    { messageId: photo.file.messageId, manifestDigest: dmFileManifestDigest(photo) },
+    { messageId: id('3'), manifestDigest: id('4') },
+  ], captionDigest: dmFileCaptionDigest('First caption'), caption: 'First caption' };
+  const stage = value => f.stage({ manifest: photo, binding: { ...binding, ...value } });
+  assert.deepEqual(await stage({ group }), { status: 'staged' });
+  assert.deepEqual(f.invocations[0].decoded.group, group);
+  assert.deepEqual(await stage({ group }), { status: 'already-staged' });
+  assert.deepEqual(await stage({}), { status: 'unavailable' });
+  assert.deepEqual(await stage({ group: { ...group, caption: 'Changed', captionDigest: dmFileCaptionDigest('Changed') } }),
+    { status: 'unavailable' });
+  assert.equal(f.invocations.length, 1);
+  const packet = await f.reopenRead();
+  assert.equal(packet.descriptor.groupDigest, dmFileGalleryDigest(group));
+  assert.equal(JSON.stringify(packet.descriptor).includes(group.caption), false);
 });
 
 test('wrong reference, absent positive device support, mismatched recipient, and expiry change no state', async t => {

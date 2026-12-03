@@ -7,6 +7,7 @@ const { verifyFriendsRootSignature } = require('./friends-root-public.cjs');
 const domain = 'pawtalk-friends-device-capability-v1';
 const version = 1;
 const friendsReadReceiptCapability = 'friends-read-receipt-v1';
+const friendsFileGalleryCapability = 'friends-file-gallery-v4';
 const friendsStandbyProposalCapability = 'friends-standby-proposal-v1';
 const friendsStandbyTextCapability = 'friends-standby-text-v1';
 const maxFriendsReadReceiptCapabilityLifetimeMs = 5 * 60_000;
@@ -83,6 +84,14 @@ function verifyFriendsReadReceiptCapability(input) {
   return verifyDeviceCapability(friendsReadReceiptCapability, input);
 }
 
+function signFriendsFileGalleryCapability(input) {
+  return signDeviceCapability(friendsFileGalleryCapability, input);
+}
+
+function verifyFriendsFileGalleryCapability(input) {
+  return verifyDeviceCapability(friendsFileGalleryCapability, input);
+}
+
 function signFriendsStandbyCapability(feature, input) {
   if (!isFriendsStandbyCapability(feature)) throw new Error('Invalid Friends standby capability feature');
   return signDeviceCapability(feature, input);
@@ -97,6 +106,9 @@ module.exports = {
   maxFriendsReadReceiptCapabilityLifetimeMs,
   signFriendsReadReceiptCapability,
   verifyFriendsReadReceiptCapability,
+  friendsFileGalleryCapability,
+  signFriendsFileGalleryCapability,
+  verifyFriendsFileGalleryCapability,
   friendsStandbyProposalCapability,
   friendsStandbyTextCapability,
   isFriendsStandbyCapability,

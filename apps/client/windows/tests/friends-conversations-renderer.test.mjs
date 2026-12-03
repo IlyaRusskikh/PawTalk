@@ -5267,7 +5267,8 @@ async function runFriendsVoiceActions() {
     rec().click();
     await until(mic, 'Second explicit recording did not start');
     send().click();
-    await until(() => host.querySelector('.friends-draft-editor [role=alert]')?.textContent.includes('Не удалось добавить'),
+    await until(() => [...host.querySelectorAll('.friends-draft-editor > [role=alert]')].some(alert =>
+      alert.textContent === 'Не удалось добавить сообщение в очередь.'),
       'The oversized recording did not fail before the attachment queue');
     check(queues.length === 1, 'An oversized voice recording entered the queue');
     host.querySelector('.voice-composer [aria-label="Удалить запись"]').click();
@@ -5469,6 +5470,182 @@ async function runFriendsVideoActions() {
   }
 }
 
+async function runFriendsAttachmentGroupHistory() {
+  const host = document.body.appendChild(document.createElement('div'));
+  const renderer = createRoot(host);
+  const opens = [], previews = [], downloads = [];
+  const photoId = 'c'.repeat(64), remoteId = 'd'.repeat(64), sentId = 'e'.repeat(64);
+  const groupId = 'f'.repeat(64), conflictId = '8'.repeat(64);
+  const caption = 'One protected gallery caption';
+  const metadata = (index, extra) => ({ groupId, index, count:3, ...extra });
+  const image = (messageId, name, sequence, attachmentGroup, extra) => ({ messageId, sequence, text:name,
+    attachment:{ name, bytes:64, kind:'image', mediaType:'image/png' }, attachmentGroup, ...extra });
+  const items = [
+    image(photoId, 'First gallery image.png', 8, metadata(0, { caption })),
+    { messageId:'9'.repeat(64), sequence:7, text:'Independent timeline row' },
+    image(remoteId, 'Third gallery image.png', 6, metadata(2), { attachmentDownload:'remote', attachmentExpiresAtMs:Date.now()+60_000 }),
+    image(sentId, 'Other direction.png', null, metadata(1), { direction:'outgoing', sentAtMs:5, deliveryStatus:'device-delivered' }),
+    image('1'.repeat(64), 'Conflicting file A.png', 4, { groupId:conflictId, index:0, count:2, caption:'Unverified group caption' }),
+    image('2'.repeat(64), 'Conflicting file B.png', 3, { groupId:conflictId, index:0, count:2 }),
+  ];
+  const props = { list: () => { throw Error('Gallery opened an unrelated list'); },
+    read: () => { throw Error('Gallery opened unrelated history'); }, open:(...args) => deferred(opens, args),
+    previewAttachment:(...args) => deferred(previews, args), downloadAttachment:(...args) => deferred(downloads, args),
+    runConversationOperation: operation => operation(), onClear: () => () => {} };
+  const groups = () => [...host.querySelectorAll('.friends-attachment-group')];
+  const render = notificationTarget => renderer.render(createElement(FriendsConversations, { ...props, notificationTarget }));
+  try {
+    render({ peerId, messageId:photoId });
+    const opening = await request(opens, 0, [peerId, null]);
+    render();
+    opening.resolve({ status:'ready', peerId, items, nextCursor:null, unreadFrom:6 });
+    await until(() => groups().length === 2, 'The same gallery ID in opposite directions did not create separate containers');
+    const incoming = groups().find(group => group.textContent.includes(caption));
+    const outgoing = groups().find(group => group.textContent.includes('Other direction.png'));
+    const rows = [...incoming.querySelector('ol').children];
+    check(rows.length === 2 && rows[0].id.endsWith('incoming:' + photoId) && rows[1].id.endsWith('incoming:' + remoteId),
+      'A partial gallery lost exact file anchors or did not use declared order');
+    check(incoming.textContent.split(caption).length === 2 && rows[1].querySelector('.friends-conversations-unread') &&
+      outgoing.querySelector('li.friends-outgoing-message [aria-label="Доставлено"]'),
+    'Grouping changed the caption, unread boundary or per-file receipt');
+    check(host.textContent.includes('Independent timeline row') && !incoming.textContent.includes('Independent timeline row') &&
+      !incoming.textContent.includes('Other direction.png') && !host.textContent.includes('Unverified group caption') &&
+      host.textContent.includes('Conflicting file A.png') && host.textContent.includes('Conflicting file B.png'),
+    'Grouping consumed an independent row, a conflicting row or another direction');
+    check(previews.length === 0 && downloads.length === 0, 'Gallery render fetched a member');
+
+    [...rows[1].querySelectorAll('button')].find(button => button.textContent === 'Загрузить файл').click();
+    (await request(downloads, 0, [{ peerId, messageId:remoteId }])).resolve({ status:'queued' });
+    await until(() => incoming.textContent.includes('Файл в очереди на загрузку.'), 'The remote member action lost its own state');
+    rows[0].querySelector('button[aria-haspopup="dialog"]').click();
+    const explicitPhoto = await request(previews, 0, [{ peerId, messageId:photoId }]);
+    explicitPhoto.resolve({ status:'unavailable' });
+    const viewer = await until(() => document.querySelector('dialog.video-dialog[open]'), 'Group file did not open its viewer');
+    check(!viewer.querySelector('.video-counter, .video-next, .video-previous') && previews.length === 1,
+      'Group viewer included an unrelated local file or prefetched a neighbor');
+    viewer.querySelector('button[aria-label="Закрыть"]').click();
+    await until(() => !document.querySelector('dialog.video-dialog[open]'), 'Group viewer did not close');
+  } finally {
+    flushSync(() => renderer.unmount());
+    host.remove();
+  }
+}
+
+async function runFriendsGalleryComposer() {
+  const host = document.body.appendChild(document.createElement('div'));
+  const renderer = createRoot(host);
+  const opens = [], reads = [], selections = [], removals = [], cancellations = [], gallerySends = [], textSends = [], saves = [], closes = [];
+  const updates = new Set(), clears = new Set();
+  const originalFocus = document.hasFocus;
+  let focused = true;
+  document.hasFocus = () => focused;
+  const token = '1'.repeat(32), newToken = '2'.repeat(32), draftToken = '3'.repeat(32), sendToken = '4'.repeat(32);
+  const selection1 = 'a'.repeat(32), selection2 = 'b'.repeat(32), selection3 = 'c'.repeat(32);
+  const caption = 'Keep the gallery caption';
+  const first = { attachmentId:'1'.repeat(32), name:'First photo.png', bytes:512, mediaType:'image/png' };
+  const second = { attachmentId:'2'.repeat(32), name:'Second video.webm', bytes:1025, mediaType:'video/webm' };
+  const selected = (draftToken, ...attachments) => ({ status:'selected', draftToken, attachments });
+  const page = (attachmentToken, canSendGallery = true) => ({ status:'ready', peerId, attachmentToken, canSendGallery,
+    draftToken, sendToken, draft:caption, items:[], nextCursor:null });
+  const transport = {
+    get: input => deferred(reads, [input]), select: input => deferred(selections, [input]),
+    remove: input => deferred(removals, [input]), cancel: input => deferred(cancellations, [input]),
+    send: input => deferred(gallerySends, [input]), close: input => { closes.push(input); return Promise.resolve({ status:'cancelled' }); },
+    onChanged(callback) { updates.add(callback); return () => updates.delete(callback); },
+  };
+  const props = { list: () => { throw Error('Gallery composer opened an unrelated list'); },
+    read: () => { throw Error('Gallery composer opened unrelated history'); },
+    open:(...args) => deferred(opens, args), gallery:transport,
+    saveDraft:(...args) => deferred(saves, args), send:(...args) => deferred(textSends, args),
+    runConversationOperation: operation => operation(),
+    onClear(callback) { clears.add(callback); return () => clears.delete(callback); } };
+  const render = notificationTarget => renderer.render(createElement(FriendsConversations, { ...props, notificationTarget }));
+  const form = () => host.querySelector('.friends-draft-editor');
+  const field = () => form()?.querySelector('textarea');
+  const control = label => [...(form()?.querySelectorAll('button') ?? [])].find(button => button.textContent.trim() === label);
+  const send = () => form()?.querySelector('button[type="submit"]');
+  const audience = (attachmentToken = token) => ({ peerId, token:attachmentToken });
+  const notify = () => { for (const update of updates) update(); };
+  const blur = () => {
+    focused = false;
+    flushSync(() => { window.dispatchEvent(new Event('blur')); for (const clear of clears) clear(); });
+  };
+  const focus = () => { focused = true; window.dispatchEvent(new Event('focus')); };
+  const target = { peerId, messageId:'d'.repeat(64) };
+  try {
+    render(target);
+    const stock = await request(opens, 0, [peerId, null]);
+    render();
+    stock.resolve(page(token, false));
+    await until(() => send() && !send().disabled, 'Stock text composer could not send');
+    check(reads.length === 0 && !control('Добавить галерею'), 'Stock unexpectedly received gallery actions');
+    blur(); focus();
+    check(!form() && opens.length === 1, 'Ordinary blur automatically reopened a protected conversation');
+
+    render(target);
+    const enabled = await request(opens, 1, [peerId, null]);
+    render();
+    enabled.resolve(page(token));
+    (await request(reads, 0, [audience()])).resolve({ status:'unavailable' });
+    const retry = await until(() => control('Повторить'), 'Uncertain gallery read had no recovery action');
+    check(send().disabled && !host.textContent.includes(first.name), 'Unavailable gallery emitted a caption or stale metadata');
+    retry.click();
+    (await request(reads, 1, [audience()])).resolve({ status:'none' });
+    (await until(() => !control('Добавить галерею')?.disabled && control('Добавить галерею'), 'Gallery picker not ready after retry')).click();
+    (await request(selections, 0, [audience()])).resolve(selected(selection1, first));
+    await until(() => form().textContent.includes(first.name) && send().disabled, 'Single media file became a sendable group');
+    form().dispatchEvent(new Event('submit', { bubbles:true, cancelable:true }));
+    check(textSends.length === 0 && gallerySends.length === 0, 'Single file gallery submitted a separate caption');
+    control('Добавить файлы').click();
+    const add = await request(selections, 1, [{ ...audience(), draftToken:selection1 }]);
+    blur();
+    check(!form() && !host.textContent.includes(first.name) && closes.length === 0, 'Native blur leaked metadata or closed the protected gallery');
+    focus();
+    add.resolve(selected(selection2, first, second));
+    (await request(opens, 2, [peerId, null])).resolve(page(newToken));
+    (await request(reads, 2, [audience(newToken)])).resolve({ status:'busy' });
+    await until(() => control('Повторить'), 'Busy gallery offered no visible retry');
+    notify();
+    (await request(reads, 3, [audience(newToken)])).resolve(selected(selection2, first, second));
+    await until(() => !send().disabled && form().textContent.includes(second.name), 'Gallery did not rehydrate in the reopened conversation');
+    [...form().querySelectorAll('button')].find(button => button.getAttribute('aria-label') === 'Удалить вложение ' + second.name).click();
+    (await request(removals, 0, [{ ...audience(newToken), draftToken:selection2, attachmentId:second.attachmentId }]))
+      .resolve(selected(selection3, first));
+    await until(() => send().disabled && !form().textContent.includes(second.name), 'Removing a file did not retire the previous selection');
+    control('Отменить галерею').click();
+    (await request(cancellations, 0, [{ ...audience(newToken), draftToken:selection3 }])).resolve({ status:'cancelled' });
+    await until(() => !send().disabled && !form().textContent.includes(first.name) && field().value === caption,
+      'Cancel destroyed the caption or left text sending blocked');
+
+    control('Добавить галерею').click();
+    (await request(selections, 2, [audience(newToken)])).resolve(selected(selection1, first, second));
+    await until(() => !send().disabled && form().textContent.includes(second.name), 'Gallery could not be selected again');
+    send().click();
+    (await request(gallerySends, 0, [{ ...audience(newToken), draftToken:selection1, caption }])).resolve({ status:'queued' });
+    (await request(saves, 0, [peerId, '', draftToken])).resolve({ status:'saved' });
+    await until(() => field().value === '' && !form().textContent.includes(first.name), 'Queued gallery left its caption or handles visible');
+    check(textSends.length === 0 && gallerySends.length === 1, 'Gallery fired ordinary send or was queued twice');
+
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(field(), 'Text after scope error');
+    field().dispatchEvent(new InputEvent('input', { bubbles:true, inputType:'insertText' }));
+    (await request(saves, 1, [peerId, 'Text after scope error', draftToken])).resolve({ status:'saved' });
+    notify();
+    (await request(reads, 4, [audience(newToken)])).resolve({ status:'unavailable' });
+    (await until(() => control('Отменить галерею и оставить текст'), 'Gallery error did not offer explicit text recovery')).click();
+    await until(() => !send().disabled && field().value === 'Text after scope error' && !control('Добавить галерею'),
+      'Explicit scoped discard did not allow text after a persistent gallery error');
+    check(textSends.length === 0 && closes.length === 1 && closes[0].token === newToken,
+      'Scoped discard sent or lost text, or used a stale attachment token');
+    notify();
+    check(reads.length === 5 && !send().disabled, 'An activity notification restored the abandoned gallery scope');
+  } finally {
+    flushSync(() => renderer.unmount());
+    document.hasFocus = originalFocus;
+    host.remove();
+  }
+  check(closes.length === 2 && closes[1].token === newToken, 'Explicit conversation unmount did not close its exact gallery audience');
+}
+
 async function runFriendsLinkPreviewActions() {
   const host = document.createElement('div');
   document.body.append(host);
@@ -5589,7 +5766,7 @@ async function runFriendsLinkPreviewActions() {
 }
 
 const result = document.getElementById('test-result');
-run().then(runInteractiveCardActions).then(runInteractiveCreationForms).then(runFirstContactActions).then(runOwnInvitationActions).then(runPeerProfileActions).then(runFirstDeviceUnavailable).then(runIdentityRecovery).then(runNotificationTargetNavigation).then(runWindowsNotificationAvailability).then(runAuthenticatedTextMutationActions).then(runFriendsTypingLifecycle).then(runSharedPinsActions).then(runFriendsVoiceActions).then(runFriendsVideoActions).then(runFriendsLinkPreviewActions).then(() => {
+run().then(runInteractiveCardActions).then(runInteractiveCreationForms).then(runFirstContactActions).then(runOwnInvitationActions).then(runPeerProfileActions).then(runFirstDeviceUnavailable).then(runIdentityRecovery).then(runNotificationTargetNavigation).then(runWindowsNotificationAvailability).then(runAuthenticatedTextMutationActions).then(runFriendsTypingLifecycle).then(runSharedPinsActions).then(runFriendsVoiceActions).then(runFriendsVideoActions).then(runFriendsAttachmentGroupHistory).then(runFriendsGalleryComposer).then(runFriendsLinkPreviewActions).then(() => {
   result.textContent = 'FRIENDS_RENDERER_PASS';
 }, error => {
   result.textContent = 'FRIENDS_RENDERER_FAIL: ' + error.message;
@@ -5628,7 +5805,7 @@ async function evaluateDevTools(socket, id, expression, signal) {
       const message = JSON.parse(event.data);
       if (message.id !== id) continue;
       const error = message.error ?? message.result?.exceptionDetails;
-      if (error) throw new Error(`DevTools evaluation failed: ${JSON.stringify(error)}`);
+      if (error) throw new Error(`DevTools evaluation failed: ${JSON.stringify(error)}`, { cause: error });
       return message.result.result.value;
     }
   } finally {
@@ -5694,7 +5871,7 @@ test('Friends renderer only shows current list and addressed history while open'
     socket = new WebSocket(target);
     socket.addEventListener('error', () => browser.abort(new Error('Chromium DevTools connection failed')), { once: true });
     await once(socket, 'open', { signal });
-    const result = await evaluateDevTools(socket, 1, `new Promise(resolve => {
+    const observeResult = `new Promise(resolve => {
       const observer = new MutationObserver(readResult);
       function readResult() {
         const value = document.getElementById('test-result')?.textContent;
@@ -5705,7 +5882,18 @@ test('Friends renderer only shows current list and addressed history while open'
       }
       observer.observe(document, { subtree: true, childList: true, characterData: true });
       readResult();
-    })`, signal);
+    })`;
+    let result;
+    for (let id = 1; ; id++) {
+      try {
+        result = await evaluateDevTools(socket, id, observeResult, signal);
+        break;
+      } catch (error) {
+        // Vite can reload the page once cold dependency optimization ends.
+        // Wait for that document's fixture result under the same deadline.
+        if (error.cause?.code !== -32000 || error.cause.message !== 'Execution context was destroyed.') throw error;
+      }
+    }
     assert.equal(result, 'FRIENDS_RENDERER_PASS');
     passed = true;
   } catch (error) {

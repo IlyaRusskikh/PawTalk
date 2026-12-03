@@ -95,6 +95,7 @@ type FriendsHistoryContent = {
   text: string;
   edited?: true;
   attachment?: FriendsAttachment;
+  attachmentGroup?: { groupId: string; index: number; count: number; caption?: string };
   attachmentDownload?: 'remote' | 'queued' | 'expired' | 'recovering';
   attachmentExpiresAtMs?: number;
   attachmentRequestExpiresAtMs?: number;
@@ -177,6 +178,7 @@ type FriendsOpenConversationPage = (Extract<FriendsHistoryPage, { status: 'ready
   sendToken?: string;
   deliveryRouteMissing?: true;
   attachmentToken?: string;
+  canSendGallery?: true;
   canReply?: true;
   canInteract?: true;
   canCreateInteractive?: true;
@@ -235,6 +237,11 @@ type FriendsConversationDeliveryResult = { status: 'ready'; items: Pick<FriendsO
   | { status: 'none' } | Exclude<FriendsHistoryPage, { status: 'ready' }>;
 type FriendsConversationPage = { status: 'ready'; peers: string[]; nextCursor: string | null; outgoingHistory?: true }
   | Exclude<FriendsHistoryPage, { status: 'ready' }>;
+type FriendsGalleryAudience = { peerId: string; token: string };
+type FriendsGalleryDraftReference = FriendsGalleryAudience & { draftToken: string };
+type FriendsGalleryError = { status: 'unavailable' | 'locked' | 'busy' };
+type FriendsGallerySelection = { status: 'selected'; draftToken: string;
+  attachments: { attachmentId: string; name: string; bytes: number; mediaType: string }[] };
 type FriendsDirectoryRow = { peerId: string; alias?: string; unread?: number; favorite?: true; hidden?: true;
   preview?: { text: string; atMs?: number; deliveryStatus?: FriendsOutgoingMessage['deliveryStatus'] } }
   | { peerId: string; direction: 'incoming' | 'outgoing'; expiresAtMs: number; actionToken?: string };
@@ -265,6 +272,12 @@ interface Window {
     previewFriendsAttachment?(input: { peerId: string; messageId: string; direction?: 'outgoing'; thumbnail?: true }): Promise<FriendsAttachmentPreviewResult>;
     requestFriendsAttachmentDownload?(input: { peerId: string; messageId: string; recover?: true }): Promise<FriendsAttachmentDownloadResult>;
     queueFriendsAttachment?(input: { peerId: string; token: string }): Promise<FriendsAttachmentQueueResult>;
+    getFriendsGalleryDraft?(input: FriendsGalleryAudience): Promise<FriendsGallerySelection | FriendsGalleryError | { status: 'none' }>;
+    selectFriendsGallery?(input: FriendsGalleryAudience & { draftToken?: string }): Promise<FriendsGallerySelection | FriendsGalleryError | { status: 'cancelled' }>;
+    removeFriendsGalleryAttachment?(input: FriendsGalleryDraftReference & { attachmentId: string }): Promise<FriendsGallerySelection | FriendsGalleryError | { status: 'cancelled' }>;
+    cancelFriendsGallery?(input: FriendsGalleryDraftReference): Promise<FriendsGalleryError | { status: 'cancelled' }>;
+    sendFriendsGallery?(input: FriendsGalleryDraftReference & { caption: string }): Promise<FriendsGalleryError | { status: 'queued' }>;
+    closeFriendsGalleryAudience?(input: FriendsGalleryAudience): Promise<FriendsGalleryError | { status: 'cancelled' }>;
     queueFriendsVoice?(input: { peerId: string; token: string; mediaType: FriendsVoiceMediaType; bytes: Uint8Array }): Promise<FriendsAttachmentQueueResult>;
     actOnFriendsInteractiveMessage?(input: { peerId: string; token: string; messageId: string; direction: 'incoming' | 'outgoing';
       action: import('./FriendsInteractiveCard').FriendsInteractiveAction }): Promise<{ status: 'queued' } | Exclude<FriendsHistoryPage, { status: 'ready' }>>;

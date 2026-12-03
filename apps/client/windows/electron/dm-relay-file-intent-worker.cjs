@@ -2,8 +2,8 @@
 
 const { deliverRelayDMFile } = require('./dm-relay-file-delivery.cjs');
 const { outgoingAcceptanceKey } = require('./dm-outgoing-history.cjs');
-const { listFriendsFileIntents, reserveFriendsFileAttempt, retireFriendsFileIntent, hasActiveFriendsFileCycle,
-  readFileIntentPairState } = require('./dm-outgoing-file-intent.cjs');
+const { listFriendsFileIntents, retainFriendsGalleryAudience, reserveFriendsFileAttempt, retireFriendsFileIntent, hasActiveFriendsFileCycle,
+  readFileIntentPairState, settledFriendsGalleryAudience } = require('./dm-outgoing-file-intent.cjs');
 
 const isId = value => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
 const stale = () => new Error('Friends file outbox authorization expired');
@@ -24,7 +24,7 @@ async function processFriendsFileOutboxPage({ storage, local, directory, cursor 
   const page = await listFriendsFileIntents({ storage, profileId, deviceId, cursor });
   const summary = { accepted: 0, delivered: 0, deferred: 0, failed: 0, nextCursor: page.nextCursor };
   for (const intent of page.items) {
-    const { peerId, messageId, fileId, cycleId, pairRevision, originAuthorization, recoveryDeviceId } = intent;
+    const { peerId, messageId, fileId, cycleId, pairRevision, originAuthorization, recoveryDeviceId, group } = intent;
     const logical = { profileId, peerId, messageId };
     const deleted = tx => tx.isOutgoingFileHistoryDeleted(logical);
     const pairState = tx => readFileIntentPairState(tx, storage, profileId, peerId, pairRevision, now());
@@ -56,8 +56,23 @@ async function processFriendsFileOutboxPage({ storage, local, directory, cursor 
         });
         continue;
       }
+      if (group && intent.attempts.some(attempt => attempt.expiresAtMs <= now())) {
+        let settled;
+        await retireFriendsFileIntent(storage, profileId, fileId, cycleId, async (tx, latest) => {
+          await checkPair(tx);
+          settled = await settledFriendsGalleryAudience(tx, profileId, latest, now());
+          if (!settled) return false;
+          if (settled === 'expired') await tx.markOutgoingFileHistoryExpired(logical);
+          check();
+        });
+        if (settled) {
+          if (settled === 'delivered') summary.delivered++;
+          continue;
+        }
+      }
       check();
       targets = await resolveTargets({ profileId, peerId, deviceId, messageId, originAuthorization, pairRevision, signal,
+        ...(group && { gallery: true }),
         ...(recoveryDeviceId && { peerDeviceId: recoveryDeviceId }) });
       check();
       if (targets == null || (Array.isArray(targets) && targets.length === 0)) {
@@ -76,12 +91,20 @@ async function processFriendsFileOutboxPage({ storage, local, directory, cursor 
         summary.deferred++;
         continue;
       }
+      const gallerySupported = () => !group || deliveryTargets.every(target =>
+        target.requireCurrent() === true && target.supportsGallery?.() === true);
+      if (group && !await retainFriendsGalleryAudience({ storage, profileId, fileId, cycleId,
+        deviceIds: deliveryTargets.map(target => target.deviceId),
+        requireCurrent: () => !signal?.aborted && mayProceed() === true && gallerySupported() })) {
+        summary.deferred++;
+        continue;
+      }
       const deliveredAddresses = [];
       let expired = 0;
       for (const target of deliveryTargets) {
         const { relay } = target;
         const isCurrent = () => mayProceed() === true && !signal?.aborted && target.requireCurrent() === true;
-        const supportsRecipient = () => target.supportsRecipient() === true;
+        const supportsRecipient = () => target.supportsRecipient() === true && gallerySupported();
         const binding = { deviceId: target.deviceId, recipientAuthorization: target.recipientAuthorization,
           relayId: relay.expected.relayId, generationId: relay.expected.generationId, expiresAtMs: target.expiresAtMs };
         const selection = await reserveFriendsFileAttempt({ storage, profileId, deviceId, fileId, cycleId, target: binding, now,
@@ -116,6 +139,7 @@ async function processFriendsFileOutboxPage({ storage, local, directory, cursor 
         }) };
         const result = await deliver({ storage: protectedStorage, address, directory, fileId, originAuthorization,
           recipientAuthorization: attempt.recipientAuthorization, expiresAtMs: attempt.expiresAtMs, relay,
+          ...(group && { group }),
           ...(target.routeRevision !== undefined && { routeRevision: target.routeRevision }),
           withCurrent: work => target.withCurrent(work), requireCurrent: isCurrent, supportsRecipient, trackHistory: true, signal, now });
         check();

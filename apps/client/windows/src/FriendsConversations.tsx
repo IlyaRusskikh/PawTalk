@@ -8,7 +8,7 @@ import { FriendsAttachmentThumbnail, useFriendsAttachmentThumbnails } from './Fr
 import { FriendsAlternateDevicesDialog, type FriendsAlternateDeviceAccess, type FriendsAlternateInvitationAccess } from './FriendsAlternateDevicesDialog';
 import { FriendsConversationBookmarks } from './FriendsConversationBookmarks';
 import { FriendsDirectory, type FriendsDirectoryAccess } from './FriendsDirectory';
-import { FriendsDraftEditor, friendsVoiceLimit, type FriendsAddressedSendTarget, type FriendsReplyTarget } from './FriendsDraftEditor';
+import { FriendsDraftEditor, friendsVoiceLimit, type FriendsAddressedSendTarget, type FriendsGalleryAccess, type FriendsReplyTarget } from './FriendsDraftEditor';
 import { FriendsHistorySearch, FriendsRailSearchButton, type FriendsHistorySearchTarget } from './FriendsHistorySearch';
 import { FriendsInteractiveCard, type FriendsInteractiveAction, type FriendsInteractiveCreation } from './FriendsInteractiveCard';
 import { FriendsDeliveryButton, FriendsDeliveryDialog, FriendsRelayDiagnosticsDialog } from './FriendsMessageDelivery';
@@ -60,6 +60,7 @@ export type FriendsHistoryAccess = {
   previewAttachment?: NonNullable<Window['desktop']>['previewFriendsAttachment'];
   downloadAttachment?: NonNullable<Window['desktop']>['requestFriendsAttachmentDownload'];
   queueAttachment?: NonNullable<Window['desktop']>['queueFriendsAttachment'];
+  gallery?: FriendsGalleryAccess;
   retryAttachment?: NonNullable<Window['desktop']>['retryFriendsAttachment'];
   retryText?: (input: { peerId: string; messageId: string; token: string }) => Promise<{
     status: 'queued' | 'unavailable' | 'locked' | 'invalid-request';
@@ -91,6 +92,7 @@ type HistoryView = Page & {
   sendToken?: string;
   deliveryRouteMissing?: true;
   attachmentToken?: string;
+  canSendGallery?: true;
   canReply?: true;
   canInteract?: true;
   canCreateInteractive?: true;
@@ -142,6 +144,36 @@ type ConfirmedHistoryPage = Extract<FriendsOpenConversationPage, { status: 'read
 
 function historyKey({ messageId, direction = 'incoming' }: { messageId: string; direction?: 'incoming' | 'outgoing' }) {
   return `${direction}:${messageId}`;
+}
+
+function attachmentGroupKey(item: HistoryItem) {
+  const group = item.attachmentGroup;
+  if (!item.attachment || !group || typeof group.groupId !== 'string' || !/^[a-f0-9]{64}(?![\s\S])/.test(group.groupId) ||
+      !Number.isSafeInteger(group.count) || group.count < 2 || group.count > 10 ||
+      !Number.isSafeInteger(group.index) || group.index < 0 || group.index >= group.count) return undefined;
+  return `gallery:${item.direction ?? 'incoming'}:${group.groupId}`;
+}
+
+function groupHistoryAttachments(items: readonly HistoryItem[]) {
+  const groups = new Map<string, HistoryItem[]>();
+  for (const item of items) {
+    const key = attachmentGroupKey(item);
+    if (!key) continue;
+    const group = groups.get(key);
+    if (group) group.push(item);
+    else groups.set(key, [item]);
+  }
+  for (const [key, items] of groups) {
+    const count = items[0].attachmentGroup!.count;
+    const indices = new Set<number>();
+    for (const { attachmentGroup } of items) {
+      if (attachmentGroup!.count !== count || indices.has(attachmentGroup!.index)) break;
+      indices.add(attachmentGroup!.index);
+    }
+    if (indices.size !== items.length) groups.delete(key);
+    else items.sort((left, right) => left.attachmentGroup!.index - right.attachmentGroup!.index);
+  }
+  return groups;
 }
 
 function canPreviewAttachment(item: HistoryItem | undefined) {
@@ -298,6 +330,8 @@ function mergeConfirmedDelivery(previous?: DeliveryStatus, next?: DeliveryStatus
   return preserveRelay && previous === 'relay-accepted' ? previous : next ?? previous;
 }
 
+type GalleryPicker = FriendsGalleryAudience & { request: number; cleared?: true };
+
 function updatedHistory(previous: HistoryView, page: Extract<FriendsHistoryPage, { status: 'ready' }>,
   confirmed?: ConfirmedHistoryPage): HistoryView {
   const firstPage = previous.cursor === null;
@@ -309,6 +343,7 @@ function updatedHistory(previous: HistoryView, page: Extract<FriendsHistoryPage,
     sendToken: firstPage ? confirmed?.sendToken : previous.sendToken,
     deliveryRouteMissing: firstPage ? confirmed?.deliveryRouteMissing : previous.deliveryRouteMissing,
     attachmentToken: firstPage ? confirmed?.attachmentToken : previous.attachmentToken,
+    canSendGallery: firstPage ? confirmed?.canSendGallery : previous.canSendGallery,
     canReply: firstPage ? confirmed?.canReply : previous.canReply,
     canInteract: firstPage ? confirmed?.canInteract : previous.canInteract,
     canCreateInteractive: firstPage ? confirmed?.canCreateInteractive : previous.canCreateInteractive,
@@ -339,7 +374,7 @@ type PeerProfileScope = { peerId: string; epoch: number; trigger: HTMLButtonElem
 
 export function FriendsConversations({ list, read, open, resume, markRead, setAlias, setFavorite, setHidden, saveDraft, send, alternateDevices, alternateInvitations, alternateSend, standbySend, readDelivery,
   readUpdates, readRelayDiagnostics, onActivity, search, actOnInteractiveMessage, createInteractiveMessage,
-  removeMessage, clearHistory, copyText, saveAttachment, previewAttachment, downloadAttachment, queueAttachment, retryAttachment, retryText, mutateText,
+  removeMessage, clearHistory, copyText, saveAttachment, previewAttachment, downloadAttachment, queueAttachment, gallery, retryAttachment, retryText, mutateText,
   setBookmark, listBookmarks, setSharedPin, readSharedPins, listSharedPins,
   notifications, typing, peerProfile, relationship, initialize, onClear, contacts,
   runConversationOperation, railSearchHost, acceptedPeer, notificationTarget, onNotificationHandled, openRelayNodes }: FriendsHistoryAccess & {
@@ -435,6 +470,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
   const relationshipTrigger = useRef<HTMLButtonElement | null>(null);
   const restoreRelationshipFocus = useRef(false);
   const request = useRef(0);
+  const galleryPicker = useRef<GalleryPicker>(undefined);
   const pending = useRef(false);
   const writeInFlight = useRef(false);
   const searchInFlight = useRef(false);
@@ -446,6 +482,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
   const liveScroll = useRef<{ container: HTMLElement; epoch: number; token: string; cursor: string } | null>(null);
   const id = useId();
   const timelineItems = view && view.kind !== 'list' ? new Map(view.items.map(item => [historyKey(item), item])) : undefined;
+  const attachmentGroups = useMemo(() => groupHistoryAttachments(view && view.kind !== 'list' ? view.items : []), [view]);
   const screen = view?.kind;
   const editingAlias = aliasEditor !== null;
   const searchOpen = searchDialog !== null;
@@ -492,6 +529,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
     if (!thumbnailPeerId || !thumbnailItems) return [];
     const rows = [];
     for (const item of thumbnailItems) {
+      if (item.attachmentGroup) continue;
       const key = thumbnailKey(thumbnailPeerId, item);
       if (key) rows.push({ key, messageId: item.messageId, direction: item.direction ?? 'incoming' as const });
       if (rows.length === recentThumbnailLimit) break;
@@ -576,7 +614,13 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
     mounted.current = true;
     function clear() {
       openingAcceptedPeer.current = undefined;
-      request.current++;
+      const current = request.current++;
+      const picker = galleryPicker.current;
+      if (picker && (document.hidden || picker.request !== current)) galleryPicker.current = undefined;
+      else if (picker) {
+        picker.request = request.current;
+        picker.cleared = true;
+      }
       liveEpoch.current++;
       pending.current = false;
       restoreFocus.current = false;
@@ -652,6 +696,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
               ...(peerId && { acceptanceQueued: true }),
               draftToken: page.draftToken, draft: page.draftToken ? page.draft : undefined,
               sendToken: page.sendToken, deliveryRouteMissing: page.deliveryRouteMissing, attachmentToken: page.attachmentToken,
+              canSendGallery: page.canSendGallery,
               canReply: page.canReply, deliveryToken: page.deliveryToken, profileExchange: page.profileExchange,
               canMutateText: page.canMutateText,
               canSharePins: page.canSharePins,
@@ -851,7 +896,21 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
     setNotificationsOpen(false);
   }, []);
 
+  const closeGalleryAudience = gallery?.close;
+  const leaveGalleryAudience = useCallback(() => {
+    const picker = galleryPicker.current;
+    galleryPicker.current = undefined;
+    const selected = liveView.current;
+    const audience = selected?.kind === 'conversation' && selected.canSendGallery && selected.attachmentToken
+      ? { peerId: selected.peerId, token: selected.attachmentToken }
+      : picker && { peerId: picker.peerId, token: picker.token };
+    if (audience) void closeGalleryAudience?.(audience).catch(() => {});
+  }, [closeGalleryAudience]);
+
+  useLayoutEffect(() => leaveGalleryAudience, [leaveGalleryAudience]);
+
   const close = useCallback(() => {
+    leaveGalleryAudience();
     request.current++;
     liveEpoch.current++;
     pending.current = false;
@@ -897,7 +956,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
     setRelationshipAction(null);
     setBookmarkError(false);
     setView(null);
-  }, [clearAttachmentPreview, clearThumbnails, clearGallery]);
+  }, [clearAttachmentPreview, clearThumbnails, clearGallery, leaveGalleryAudience]);
 
   useLayoutEffect(() => {
     liveView.current = view;
@@ -1090,6 +1149,9 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
 
   async function load(next: View, provision?: FriendsHistoryAccess['initialize']) {
     if (pending.current || writeInFlight.current || searchInFlight.current || document.hidden || !document.hasFocus()) return;
+    const selected = liveView.current;
+    if ((selected?.kind === 'conversation' && (next.kind !== 'conversation' || next.peerId !== selected.peerId)) ||
+        (galleryPicker.current && (next.kind !== 'conversation' || next.peerId !== galleryPicker.current.peerId))) leaveGalleryAudience();
     clearGallery();
     pending.current = true;
     const current = ++request.current;
@@ -1571,6 +1633,24 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
     return { status: result.status === 'busy' ? 'unavailable' : result.status };
   }
 
+  const selectGallery: FriendsGalleryAccess['select'] = async input => {
+    if (!gallery || !open || galleryPicker.current || !mounted.current || document.hidden || !document.hasFocus() ||
+        view?.kind !== 'conversation' || view.status !== 'ready' || !view.canSendGallery ||
+        view.peerId !== input.peerId || view.attachmentToken !== input.token) return { status: 'unavailable' };
+    const picker: GalleryPicker = { peerId: input.peerId, token: input.token, request: request.current };
+    galleryPicker.current = picker;
+    try {
+      const result = await gallery.select(input);
+      if ((result.status === 'selected' || result.status === 'cancelled') && picker.cleared &&
+          mounted.current && galleryPicker.current === picker && picker.request === request.current && !liveView.current) {
+        await load({ kind: 'conversation', peerId: picker.peerId, items: [], cursor: null, status: 'loading' });
+      }
+      return result;
+    } finally {
+      if (galleryPicker.current === picker) galleryPicker.current = undefined;
+    }
+  };
+
   const queueVoice = window.desktop?.queueFriendsVoice;
   async function queueCurrentVoice(input: Parameters<NonNullable<typeof queueVoice>>[0]): Promise<FriendsAttachmentQueueResult> {
     if (!queueVoice || !open || view?.kind !== 'conversation' || view.status !== 'ready' ||
@@ -1596,7 +1676,10 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
   function openGallery(item: HistoryItem, trigger: HTMLButtonElement) {
     if (!previewAttachment || !view || view.kind === 'list' || view.status !== 'ready' || activeVisual.current ||
         pending.current || writeInFlight.current || searchInFlight.current || document.hidden || !document.hasFocus()) return;
-    const items = view.items.flatMap((row): FriendsVisualSelection[] => {
+    const groupKey = attachmentGroupKey(item);
+    const grouped = groupKey ? attachmentGroups.get(groupKey) : undefined;
+    const visibleItems = grouped ?? (item.attachmentGroup ? [item] : view.items);
+    const items = visibleItems.flatMap((row): FriendsVisualSelection[] => {
       const kind = galleryMediaKind(row);
       if (!kind || !row.attachment) return [];
       return [{ peerId: view.peerId, viewKind: view.kind, deliveryToken: view.deliveryToken, kind,
@@ -2377,8 +2460,8 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
             ? 'Чтобы найти выбранное сообщение, загрузите более раннюю историю.'
             : 'Выбранное сообщение больше недоступно в истории.')}</p>}
           {pinError && pinError === pinScope?.deliveryToken && <p className="text-error" role="alert">{t('Не удалось изменить общее закрепление.')}</p>}
-          {view.items.length > 0 && <ol className="friends-conversations-messages">
-            {(view.kind === 'conversation' ? [...view.items].reverse() : view.items).map(item => {
+          {view.items.length > 0 && <ol className="friends-conversations-messages">{(() => {
+            const renderHistoryItem = (item: HistoryItem) => {
               const key = historyKey(item);
               const rowId = `${id}-${key}`;
               const downloadStatus = attachmentAvailability(item, attachmentTime);
@@ -2557,8 +2640,22 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
                   <Icon name="trash" size={16}/>
                 </button>}
               </li>;
-            })}
-          </ol>}
+            };
+            const displayed = new Set<string>();
+            const ordered = view.kind === 'conversation' ? [...view.items].reverse() : view.items;
+            return ordered.map(item => {
+              const groupKey = attachmentGroupKey(item);
+              const group = groupKey ? attachmentGroups.get(groupKey) : undefined;
+              if (!group || !groupKey) return renderHistoryItem(item);
+              if (displayed.has(groupKey)) return null;
+              displayed.add(groupKey);
+              const caption = group[0].attachmentGroup?.index === 0 ? group[0].attachmentGroup?.caption : undefined;
+              return <li className="friends-attachment-group" key={groupKey}>
+                {caption && <div className="member-message-text" dir="auto"><MessageText text={caption} allowRemotePreview={false}/></div>}
+                <ol className="friends-conversations-messages">{group.map(renderHistoryItem)}</ol>
+              </li>;
+            });
+          })()}</ol>}
         </>}
         {view.status === 'loading' && <p role="status">{t('Загружаем историю…')}</p>}
         {view.status === 'ready' && view.cursor === null &&
@@ -2588,6 +2685,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
               openRelayNodes();
             } : undefined}
             queueAttachment={queueAttachment && open && queueCurrentAttachment} attachmentToken={view.attachmentToken}
+            gallery={view.status === 'ready' && view.canSendGallery && gallery ? { ...gallery, select: selectGallery } : undefined}
             queueVoice={queueVoice && open && view.status === 'ready' ? queueCurrentVoice : undefined}
             prepareLinkPreview={view.status === 'ready' ? window.desktop?.prepareFriendsLinkPreview : undefined}
             createInteractive={canCreateInteractive ? openInteractiveEditor : undefined}
