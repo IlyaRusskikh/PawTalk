@@ -41,6 +41,14 @@ func (mailbox relayDeviceMailbox) handleOwnDeviceSyncAuthorityHTTP(ctx context.C
 	defer release()
 	var result relayOwnDeviceSyncAuthorityReply
 	var deadline int64
+	authorizedSession := false
+	if request.terminalOwnDeviceLookup {
+		defer func() {
+			if authorizedSession {
+				gate.runtime.discardCredential(credential)
+			}
+		}()
+	}
 	err = gate.authorityTransaction(held, func(ctx context.Context, tx *sql.Tx) error {
 		if err := gate.authority.verifyHost(ctx, tx, gate.runtime, gate.project, observation); err != nil {
 			return err
@@ -49,6 +57,9 @@ func (mailbox relayDeviceMailbox) handleOwnDeviceSyncAuthorityHTTP(ctx context.C
 		if err != nil {
 			return err
 		}
+		// Only the matching live own-device credential and TLS exporter can
+		// retire this entry when the request declares the connection terminal.
+		authorizedSession = true
 		local, peer := request.senderDeviceID, request.recipientDeviceID
 		if request.scopes == relayOwnDeviceReceive {
 			local, peer = peer, local

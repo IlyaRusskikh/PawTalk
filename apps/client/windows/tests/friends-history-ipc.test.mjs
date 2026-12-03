@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import historyService from '../electron/friends-history-service.cjs';
+import storeIdentity from '../electron/friends-protected-store-identity.cjs';
 
 const { registerFriendsHistoryIPC, createFriendsHistoryService } = historyService;
 const channel = 'friends-history-read';
@@ -564,6 +565,71 @@ test('the history handler forwards only its single request after authorizing the
   assert.deepEqual(await invoke(request), page);
   assert.deepEqual(reads, [[request]]);
   assert.deepEqual(checks, [true, true]);
+});
+
+test('only the internal own-device Relay scope gets revocable delivery and the same open-store identity', async t => {
+  const profileId = 'c'.repeat(64), deviceId = 'd'.repeat(64);
+  const readDevice = async () => ({ profileId, deviceId });
+  const rawTransaction = Object.freeze({ testValue: 'protected state' });
+  let commits = 0;
+  const rawStore = {
+    async transaction(work, beforeCommit) {
+      const result = await work(rawTransaction);
+      beforeCommit?.();
+      commits++;
+      return result;
+    },
+    delivery(bind) {
+      return { transaction: (work, beforeCommit) => this.transaction(tx => work(bind(tx)), beforeCommit) };
+    },
+    close() {},
+  };
+  const openStore = t.mock.fn(async () => rawStore);
+  const service = createFriendsHistoryService({ readIdentity: async () => ({ profileId }), mayRead: () => true, openStore });
+  t.after(() => service.close());
+
+  const readIdentity = ({ storage }) => storeIdentity.friendsProtectedStoreIdentity(storage);
+  const audit = await service.withRelaySelectionAccess(readDevice, scope => {
+    assert.equal(scope.storage.delivery, undefined);
+    return readIdentity(scope);
+  });
+  assert.notEqual(audit, rawStore);
+  assert.deepEqual(Reflect.ownKeys(audit), []);
+  assert.ok(Object.isFrozen(audit));
+
+  const first = await service.withOwnDeviceRelayAccess(readDevice, async scope => {
+    assert.equal(scope.profileId, profileId);
+    assert.equal(scope.localDeviceId, deviceId);
+    assert.ok(scope.requireCurrent());
+    assert.notEqual(scope.storage, rawStore);
+    const delivery = scope.storage.delivery(tx => ({ read: () => tx.testValue }));
+    assert.equal(await delivery.transaction(tx => tx.read()), 'protected state');
+    return readIdentity(scope);
+  });
+  assert.equal(first, audit);
+  assert.equal(await service.withOwnDeviceRelayAccess(readDevice, readIdentity), first);
+  assert.equal(openStore.mock.callCount(), 1);
+  assert.equal(commits, 1);
+
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const pending = service.withOwnDeviceRelayAccess(readDevice, async scope => {
+    const delivery = scope.storage.delivery(tx => ({ read: () => tx.testValue }));
+    await assert.rejects(delivery.transaction(async tx => {
+      assert.equal(tx.read(), 'protected state');
+      entered.resolve();
+      await release.promise;
+    }), { status: 'locked' });
+    assert.equal(scope.requireCurrent(), false);
+    assert.throws(() => scope.storage.delivery(() => assert.fail('must not bind after revocation')), { status: 'locked' });
+  });
+  await entered.promise;
+  const invalidation = service.invalidate();
+  release.resolve();
+  await pending;
+  await invalidation;
+  assert.equal(commits, 1, 'a retired scope cannot commit its pending delivery transaction');
+  assert.notEqual(await service.withOwnDeviceRelayAccess(readDevice, readIdentity), first);
 });
 
 test('Relay candidate IPC keeps listing offline and bounds explicit checks to a current document and one exact peer', async t => {

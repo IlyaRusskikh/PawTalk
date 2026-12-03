@@ -18,6 +18,7 @@ import { signatureFrame } from '../../../../shared/framing.mjs';
 const require = createRequire(import.meta.url);
 const { openRelayMailbox, readAuthenticatedDirectMailboxRoute, readAuthenticatedFriendRequestRoute, readAuthenticatedFriendResolutionRoute } =
   require('../electron/dm-relay-mailbox.cjs');
+const { queryOwnDeviceRelayPermission } = require('../electron/dm-own-device-relay-mailbox.cjs');
 const { probeFriendsRelayCapabilities } = require('../electron/friends-relay-capabilities.cjs');
 const { acceptDMReceipt, acceptDiscoveredDMEnvelope, encodeDMReceipt, encodeDMText } = require('../electron/dm-message-delivery.cjs');
 const { submitStagedRelayDMText, processRelayOutboxPage, receiveRelayDMText, receiveRelayDMReceipt, retryRelayDMReceipt, processRelayInboxPage } =
@@ -217,7 +218,7 @@ async function fixture(t, onOperation = () => false, mutateChallenge = value => 
   const { key, cert, fingerprint } = fixtureCertificate();
   const { friendTargetHeader, directConsentRefreshHeader, directConsentRefreshRosterHeader, directConsentRefreshCompletionHeader,
     refreshedConsentReceiptHeader, alternateConsentHeader, alternateConsentRosterHeader, alternateConsentLookupHeader,
-    readReceiptCapabilityHeader, candidateConsentHeader, ...claimFields } = claims;
+    readReceiptCapabilityHeader, candidateConsentHeader, ownDeviceHeader, ...claimFields } = claims;
   const expected = { fingerprint, relayId: hexId('1'), generationId: hexId('2'), profileId: hexId('3'),
     deviceId: hexId('4'), rosterHead: hexId('5'), scopes: 12, ...claimFields };
   const challenge = { relayId: expected.relayId, generationId: expected.generationId,
@@ -274,6 +275,7 @@ async function fixture(t, onOperation = () => false, mutateChallenge = value => 
             ...(friendTargetHeader !== undefined && { 'PawTalk-Friend-Target': friendTargetHeader }),
             ...(friendResolution && { 'PawTalk-Friend-Resolution': '1' }),
             ...(attachmentHeader !== undefined && { 'PawTalk-Attachments': attachmentHeader }),
+            ...(ownDeviceHeader !== undefined && { 'PawTalk-Own-Device-Sync': ownDeviceHeader }),
             ...(resumeHeader !== undefined && { 'PawTalk-Attachment-Resume': resumeHeader }),
             ...(referenceHeader !== undefined && { 'PawTalk-Attachment-References': referenceHeader }),
             ...(directConsentHeader !== undefined && { 'PawTalk-Direct-Consent': directConsentHeader }),
@@ -295,7 +297,7 @@ async function fixture(t, onOperation = () => false, mutateChallenge = value => 
           break;
         default:
           assert.equal(request.headers.authorization === 'Bearer ' + token, true);
-          if (await onOperation(input, response, reply)) break;
+          if (await onOperation(input, response, reply, request)) break;
           await delay(5);
           if (input.op === 'submit') reply(response, 200, { sequence: '9223372036854775807' });
           else if (input.op === 'fetch') reply(response, 200, { ciphertext: bytes.toString('base64'), expiresAtMs: destination.expiresAtMs });
@@ -350,6 +352,37 @@ async function fixture(t, onOperation = () => false, mutateChallenge = value => 
     open: overrides => openRelayMailbox(options(overrides)),
   };
 }
+
+test('read-only own-device lookup closes its request and accepts the complete authenticated reply', async t => {
+  let readOnly = true;
+  const relay = await fixture(t, (input, response, reply, request) => {
+    if (input.op === 'publishOwnDeviceSyncIdentity') {
+      assert.equal(readOnly, false);
+      assert.notEqual(request.headers.connection, 'close');
+      reply(response, 200, { ok: true });
+    } else {
+      assert.equal(input.op, 'lookupOwnDeviceSync');
+      if (readOnly) assert.equal(request.headers.connection, 'close');
+      else assert.notEqual(request.headers.connection, 'close');
+      reply(response, 200, lookupResult);
+    }
+    return true;
+  }, value => value, { scopes: 32, ownDeviceHeader: '1' });
+  const { fingerprint, relayId, generationId, profileId, deviceId, rosterHead } = relay.expected;
+  const lookupResult = { rosterHead, routeRevision: 3, expiresAtMs: 1_800_000_004_000, peerSignalProof: { fixture: true } };
+  const input = { route: { origin: relay.origin, relayId, generationId, tlsFingerprint: fingerprint }, profileId, deviceId,
+    role: 'recipient', senderDeviceId: hexId('a'), recipientDeviceId: deviceId, rosterHead,
+    authority: { current: () => true, withCurrent: async work => work() },
+    devices: { signRelayOwnDeviceChallenge: relay.options().signChallenge }, openTLS: relay.options().openTLS,
+    signal: new AbortController().signal,
+  };
+  assert.deepEqual(await queryOwnDeviceRelayPermission({ ...input, publishIdentity: false }), lookupResult);
+  readOnly = false;
+  assert.deepEqual(await queryOwnDeviceRelayPermission({ ...input, localSignalProof: { profileId, deviceId, rosterHead,
+    signalPublicKey: 'fixture', signature } }), lookupResult);
+  assert.deepEqual(relay.seen.map(({ op }) => op), ['begin', 'finish', 'lookupOwnDeviceSync', 'begin', 'finish',
+    'publishOwnDeviceSyncIdentity', 'lookupOwnDeviceSync']);
+});
 
 test('native direct inbox accepts an exact pinned peer lease and only opens ordinary Whisper packets', async t => {
   const relay = await fixture(t);

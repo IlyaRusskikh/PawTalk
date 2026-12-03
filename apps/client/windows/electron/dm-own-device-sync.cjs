@@ -168,7 +168,7 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
       !positive(activityLimits.maxAgeMs) || !positive(activityLimits.maxActivityAgeMs) ||
       !Number.isSafeInteger(activityLimits.maxFutureSkewMs) || activityLimits.maxFutureSkewMs < 0)) throw invalid();
   const limits = activity && Object.freeze({ ...activityLimits });
-  const activityState = activity && role === 'recipient' && createFriendsOwnPresenceActivityState({ policy: presencePolicy, ...limits });
+  const activityState = activity && role === 'recipient' && createFriendsOwnPresenceActivityState({ policy: presencePolicy, storage, ...limits });
   const handoff = publisher && createPresencePublisherHandoff({ context, profileKey: presenceChange.profileKey, roster: presenceChange.roster, clock });
   const presenceGuard = presenceRequest || activity ? presencePolicy?.assertRequestTransportCurrent : presencePolicy?.assertTransportCurrent;
   const pin = sharedPin !== undefined && createOwnSharedPinTransfer({ storage, context, role, deviceId, options: sharedPin });
@@ -198,9 +198,13 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
   const sentRow = row => readSent(row, publisher, activity);
   let last = 0;
 
+  function observeExpiry(time, deadline, onExpiry) {
+    if (positive(time) && time >= last && time >= deadline) onExpiry(time);
+  }
+
   function current(deadline = context.expiresAtMs, onExpiry) {
     const time = clock();
-    if (onExpiry && positive(time) && time >= last && time >= deadline) onExpiry(time);
+    if (onExpiry) observeExpiry(time, deadline, onExpiry);
     if (!positive(time) || time < last || time >= deadline || authority.current() !== true ||
         (historyScope && verifyHistory(historyScope) !== true) || (pin && !pin.current())) throw new ScopeLost();
     if (publisher && presenceChange.requireCurrent() !== true) throw new ScopeLost();
@@ -234,6 +238,7 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
   }
 
   function writer(source, deadline, work, onExpiry) {
+    if (onExpiry) observeExpiry(clock(), deadline, onExpiry);
     return authority.withCurrent(() => source.transaction(async tx => {
       const observedAt = current(deadline, onExpiry);
       if (!await permitsEstablishedOwnDeviceSync(tx, context, authority.publicKey)) throw new ScopeLost();
@@ -373,24 +378,26 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
     return 'applied';
   }
 
-  async function readOutbox(tx) {
+  async function readOutbox(tx, markExpired) {
     const row = await readState(tx, outbox, key, sentRow);
     if (!activity || !row || row.clockFloorAtMs >= row.expiresAtMs) return row;
     const at = current();
     if (row.expiresAtMs > at) return row;
+    markExpired(row, at);
     const retired = { ...row, clockFloorAtMs: at };
     await writeState(tx, outbox, key, retired);
     return retired;
   }
 
   async function rememberOutboxExpiry(row, observedAt) {
-    if (!row || observedAt < row.expiresAtMs || observedAt <= (row.clockFloorAtMs ?? 0)) return;
-    await writer(storage, context.expiresAtMs, async tx => {
+    if (!positive(observedAt) || observedAt < (row?.expiresAtMs ?? context.expiresAtMs)) return;
+    // This local write only retires the exact bound row. The route itself may
+    // already have expired, so transport authority cannot guard this write.
+    await storage.transaction(async tx => {
       const saved = await readState(tx, outbox, key, sentRow);
-      if (saved?.envelopeId === row.envelopeId && saved.binding === row.binding &&
-          saved.revision === row.revision && observedAt > (saved.clockFloorAtMs ?? 0)) {
-        await writeState(tx, outbox, key, { ...saved, clockFloorAtMs: observedAt });
-      }
+      if (saved?.binding !== binding || observedAt < saved.expiresAtMs || saved.clockFloorAtMs >= saved.expiresAtMs ||
+          (row && (saved.envelopeId !== row.envelopeId || saved.revision !== row.revision || saved.expiresAtMs !== row.expiresAtMs))) return;
+      await writeState(tx, outbox, key, { ...saved, clockFloorAtMs: observedAt });
     }).catch(() => {});
   }
 
@@ -403,7 +410,10 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
     const noteExpiry = activity ? at => { observedExpiry = Math.max(observedExpiry, at); } : undefined;
     try {
       return await writer(delivery, expiresAtMs, async tx => {
-        previous = await readOutbox(tx);
+        previous = await readOutbox(tx, (row, at) => {
+          previous = row;
+          noteExpiry(at);
+        });
         if (activity && previous?.clockFloorAtMs > current(expiresAtMs)) return unavailable;
         const retrying = previous?.operationId === operationId && (!presence || previous.expiresAtMs > current(expiresAtMs));
         const revisionFloor = presence
@@ -503,9 +513,14 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
 
   async function planPresenceActivity() {
     if (!activity || role !== 'sender') return null;
+    let expiredRow;
+    let observedExpiry;
     try {
       return await writer(storage, context.expiresAtMs, async tx => {
-        const previous = await readOutbox(tx);
+        const previous = await readOutbox(tx, (row, at) => {
+          expiredRow = row;
+          observedExpiry = at;
+        });
         if (previous?.clockFloorAtMs > current()) return null;
         const plan = await activityPlan(tx);
         if (!plan) return null;
@@ -544,6 +559,8 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
     } catch (error) {
       if (error instanceof ScopeLost) return null;
       throw error;
+    } finally {
+      await rememberOutboxExpiry(expiredRow, observedExpiry);
     }
   }
 
@@ -582,14 +599,18 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
   }
 
   async function sendPending({ transport, signal } = {}) {
-    if (role !== 'sender' || !transportCurrent(transport, 'submit')) return unavailable;
+    if (role !== 'sender') return unavailable;
     let row;
     let observedExpiry = 0;
     const noteExpiry = activity ? at => { observedExpiry = Math.max(observedExpiry, at); } : undefined;
     try {
-      row = await writer(storage, context.expiresAtMs, readOutbox);
+      if (!transportCurrent(transport, 'submit')) return unavailable;
+      row = await writer(storage, context.expiresAtMs, tx => readOutbox(tx, (expiredRow, at) => {
+        row = expiredRow;
+        noteExpiry(at);
+      }), noteExpiry);
       if (!row || row.binding !== binding || row.accepted) return unavailable;
-      const checkedAt = current();
+      const checkedAt = current(context.expiresAtMs, noteExpiry);
       if (row.clockFloorAtMs > checkedAt) return unavailable;
       if (row.expiresAtMs <= checkedAt) {
         noteExpiry?.(checkedAt);
@@ -632,7 +653,10 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
     } catch (error) {
       return error instanceof ScopeLost || signal?.aborted || !authority.current() ? unavailable : retry;
     } finally {
-      if (activity) await rememberOutboxExpiry(row, observedExpiry);
+      if (activity) {
+        observeExpiry(clock(), row?.expiresAtMs ?? context.expiresAtMs, noteExpiry);
+        await rememberOutboxExpiry(row, observedExpiry);
+      }
     }
   }
 

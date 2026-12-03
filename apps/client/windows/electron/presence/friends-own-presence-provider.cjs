@@ -175,7 +175,7 @@ function createFriendsOwnPresenceProvider({ identity, devices, rosters, withAcce
     const projection = preparePresenceProjection && await preparePresenceProjection(scope);
     const publicationCurrent = () => current() && (!preparePresenceProjection || projection?.current() === true);
     if (!publicationCurrent()) return null;
-    const activityState = projection && createFriendsOwnPresenceActivityState({ policy, ...limits });
+    const activityState = projection && createFriendsOwnPresenceActivityState({ policy, storage: scope.storage, ...limits });
     return Object.freeze({ publisherProofs: publisherChain ?? Object.freeze([publisherProof]), current: publicationCurrent,
       async readPolicy(tx, { requireCurrent, activityAtMs }) {
         const live = () => publicationCurrent() && requireCurrent() === true;

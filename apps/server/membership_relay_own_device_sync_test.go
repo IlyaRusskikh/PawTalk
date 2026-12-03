@@ -235,6 +235,46 @@ func TestRelayOwnDeviceSyncHTTPSAdmissionReplayAndIsolation(t *testing.T) {
 			t.Fatalf("lookup did not return the exact active direction and peer")
 		}
 	}
+	t.Run("terminal lookup returns its reply before releasing only its own session", func(t *testing.T) {
+		terminal := open(fixture.replica, permission.ProfileID, relayOwnDeviceReceive, "1")
+		binding, err := relayConnectionBinding(terminal.connection)
+		if err != nil || !gate.runtime.ownDeviceCredential(terminal.credential, binding) {
+			t.Fatalf("terminal session did not open: %v", err)
+		}
+		body, err := json.Marshal(fromReplica)
+		if err != nil {
+			t.Fatal(err)
+		}
+		request, err := http.NewRequestWithContext(ctx, http.MethodPost, terminal.endpoint, bytes.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		request.Close = true
+		request.Header.Set("Content-Type", "application/json")
+		request.Header.Set("Authorization", "Bearer "+terminal.credential)
+		if err := request.Write(terminal.connection); err != nil {
+			t.Fatal(err)
+		}
+		response, err := http.ReadResponse(terminal.reader, request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !response.Close {
+			t.Fatal("terminal lookup response did not close the dedicated connection")
+		}
+		var observed relayOwnDeviceSyncAuthorityReply
+		readRelayAttachmentHTTPTestResponse(t, response, http.StatusOK, &observed)
+		if observed.RouteRevision != permission.Revision || observed.PeerSignalProof.SignalPublicKey != writerSignal {
+			t.Fatal("terminal lookup did not return the exact peer permission")
+		}
+		if _, err := terminal.reader.Peek(1); err != io.EOF {
+			t.Fatalf("terminal connection did not reach EOF: %v", err)
+		}
+		if gate.runtime.ownDeviceCredential(terminal.credential, binding) {
+			t.Fatal("terminal lookup kept its TLS-bound credential active")
+		}
+		readRelayAttachmentHTTPTestResponse(t, receiver.post(t, ctx, fromReplica), http.StatusOK, nil)
+	})
 	readRelayAttachmentHTTPTestResponse(t, receiver.post(t, ctx, fromWriter), http.StatusForbidden, nil)
 	readRelayAttachmentHTTPTestResponse(t, direct.post(t, ctx, fromWriter), http.StatusForbidden, nil)
 	other := publicKeyID(fixture.other.Public().(ed25519.PublicKey))

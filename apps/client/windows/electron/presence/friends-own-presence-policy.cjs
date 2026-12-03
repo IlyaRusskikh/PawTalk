@@ -1,5 +1,7 @@
 'use strict';
 
+const { friendsProtectedStoreIdentity } = require('../friends-protected-store-identity.cjs');
+
 const { readOwnDeviceSyncAuthority } = require('../friends-own-device-sync-authority.cjs');
 const { readOwnPresenceAuthorization, ownPresenceAuthorizationDigest, readOwnPresencePolicy,
   decodeOwnPresencePolicyEnvelope, readOwnPresenceRequest, decodeOwnPresenceRequestEnvelope,
@@ -11,6 +13,7 @@ const localActivity = 'own-presence-local-activity';
 const maxRecordBytes = 1024;
 const maxRequesters = 9; // Signed roster permits ten devices, including the author.
 const policyServices = new WeakSet();
+const localActivityFloors = new WeakMap();
 const unavailable = Object.freeze({ status: 'unavailable' });
 const stale = Object.freeze({ status: 'stale' });
 const quarantined = Object.freeze({ status: 'quarantined' });
@@ -80,6 +83,12 @@ function createFriendsOwnPresencePolicy({ storage, profileId, deviceId, authoriz
   }
   const authorizationDigest = ownPresenceAuthorizationDigest(authorization);
   const key = `${profileId}.${deviceId}`;
+  const storageIdentity = friendsProtectedStoreIdentity(storage);
+  let activityFloors = localActivityFloors.get(storageIdentity);
+  if (!activityFloors) {
+    activityFloors = new Map();
+    localActivityFloors.set(storageIdentity, activityFloors);
+  }
   let last = 0;
 
   function assertCurrent(requireCurrent, deadline = authorization.validUntilMs) {
@@ -112,6 +121,15 @@ function createFriendsOwnPresencePolicy({ storage, profileId, deviceId, authoriz
   async function storeRecord(tx, space, recordKey, record) {
     const encoded = Buffer.from(JSON.stringify(record));
     try { await tx.putState(space, recordKey, encoded); } finally { encoded.fill(0); }
+  }
+
+  async function loadLocalActivity(tx) {
+    const row = await loadRecord(tx, localActivity, key, readLocalActivityRecord);
+    const checkedAtMs = activityFloors.get(key);
+    if (!row || !checkedAtMs || row.checkedAtMs >= checkedAtMs) return row;
+    const checked = { ...row, checkedAtMs };
+    await storeRecord(tx, localActivity, key, checked);
+    return checked;
   }
 
   async function save(tx, previous, policy, now, conflict = false) {
@@ -356,7 +374,7 @@ function createFriendsOwnPresencePolicy({ storage, profileId, deviceId, authoriz
     if (expiresAtMs <= activityAtMs) return Promise.resolve(unavailable);
     return transaction(requireCurrent, async (tx, previous) => {
       if (await verifyPublisher(tx) !== true) return unavailable;
-      const row = await loadRecord(tx, localActivity, key, readLocalActivityRecord);
+      const row = await loadLocalActivity(tx);
       const permission = await activityPermission(tx, previous, requireCurrent);
       if (!permission || activityAtMs <= permission.confirmedAtMs || activityAtMs > permission.now ||
           permission.now >= expiresAtMs || row && (permission.now < row.checkedAtMs ||
@@ -383,7 +401,7 @@ function createFriendsOwnPresencePolicy({ storage, profileId, deviceId, authoriz
   async function readLocalActivityFromTransaction(tx, { requireCurrent, capActivityDeadline = false }) {
     const startedAt = assertCurrent(requireCurrent);
     const previous = await load(tx);
-    const row = await loadRecord(tx, localActivity, key, readLocalActivityRecord);
+    const row = await loadLocalActivity(tx);
     const permission = await activityPermission(tx, previous, requireCurrent);
     if (!permission || !row || row.retired || row.authorizationDigest !== authorizationDigest ||
         row.policyRevision !== permission.policy.revision || row.activityAtMs <= permission.confirmedAtMs ||
@@ -395,6 +413,9 @@ function createFriendsOwnPresencePolicy({ storage, profileId, deviceId, authoriz
     let returnedAt;
     for (;;) {
       if (crosses(now)) {
+        // A caller can still abort the transaction after this observation.
+        // Keep the floor for a new policy instance and write it on the next access.
+        activityFloors.set(key, Math.max(now, activityFloors.get(key) ?? 0));
         await storeRecord(tx, localActivity, key, { ...row, checkedAtMs: now });
         floor = now;
       }
@@ -414,7 +435,7 @@ function createFriendsOwnPresencePolicy({ storage, profileId, deviceId, authoriz
   async function permitsActivityRetryFromTransaction(tx, { policyRevision, observedAtMs, sharesTimestamp, expiresAtMs, requireCurrent }) {
     assertCurrent(requireCurrent, expiresAtMs);
     const previous = await load(tx);
-    const row = await loadRecord(tx, localActivity, key, readLocalActivityRecord);
+    const row = await loadLocalActivity(tx);
     const permission = await activityPermission(tx, previous, requireCurrent);
     const now = assertCurrent(requireCurrent, expiresAtMs);
     return !!(permission && row && !row.retired && row.authorizationDigest === authorizationDigest &&

@@ -300,7 +300,7 @@ async function activityFixture() {
   let policyService;
   const open = () => {
     policyService = env.open('sender');
-    return createFriendsOwnPresenceActivityState({ policy: policyService,
+    return createFriendsOwnPresenceActivityState({ policy: policyService, storage: env.writerStorage,
       maxAgeMs: 100, maxFutureSkewMs: 5, maxActivityAgeMs: 20 });
   };
   const receiver = await env.acquire('recipient', context);
@@ -499,6 +499,23 @@ test('aggregate records every expiry crossed during a protected clock update', a
     'expiry observed during the first clock write cannot revive after restart');
 });
 
+test('an aborted aggregate expiry write cannot revive activity after clock rollback', async () => {
+  const f = await activityFixture();
+  const writer = f.open('sender');
+  await writer.confirm({ expectedRevision: 0, mode: 'available', shareLastActivity: false, requireCurrent: active });
+  const local = { policyRevision: 1, sequence: 1, observedAtMs: start + 10, expiresAtMs: start + 80, status: 'available' };
+  f.setNow(start + 10);
+  assert.equal((await f.project(local, { capabilities: [] })).status, 'available');
+  f.setNow(start + 80);
+  f.writerStorage.beforeNextCommit(() => { throw new Error('interrupted projection write'); });
+  await assert.rejects(f.project(local, { capabilities: [] }), /interrupted projection write/);
+  f.setNow(start + 79);
+  f.reopen();
+  assert.deepEqual(await f.project(local, { capabilities: [] }), unavailable);
+  f.reopen();
+  assert.deepEqual(await f.project(local, { capabilities: [] }), unavailable);
+});
+
 test('aggregate retires stored reports after their route has gone', async () => {
   const f = await activityFixture();
   const writer = f.open('sender');
@@ -554,6 +571,37 @@ test('secondary Paw activity uses confirmed policy, exact action time and a dura
   f.setNow(start + 107);
   assert.deepEqual(await capture(start + 107), { status: 'recorded', sequence: 2 });
   assert.equal((await read()).observedAtMs, start + 107);
+});
+
+test('a rolled-back expiry write cannot re-enable precision or activity in a fresh policy instance', async () => {
+  const f = await fixture();
+  let replica = f.open('recipient');
+  const read = () => f.readerStorage.transaction(tx => replica.readLocalActivityFromTransaction(tx, { requireCurrent: active }));
+  assert.deepEqual(await f.receive(replica, { revision: 1, mode: 'available', shareLastActivity: true }), { status: 'applied' });
+  f.setNow(start + 6);
+  assert.deepEqual(await replica.recordLocalActivity({ activityAtMs: start + 6, maxAgeMs: 100, maxActivityAgeMs: 20,
+    requireCurrent: active }), { status: 'recorded', sequence: 1 });
+  assert.equal((await read()).lastActivityAtMs, start + 6);
+
+  for (const boundary of [start + 26, start + 106]) {
+    f.setNow(boundary);
+    f.readerStorage.afterNextPut(() => f.setNow(boundary - 1));
+    await assert.rejects(read(), scopeLost, 'the read transaction rolls back when the clock changes after its write');
+    replica = f.open('recipient');
+    assert.equal(await read(), null, 'the new policy instance refuses rollback while it durably records the known floor');
+
+    // Use a fresh storage identity over the same records to rule out reliance on the process cache.
+    const storage = { transaction: f.readerStorage.transaction };
+    const restarted = createFriendsOwnPresencePolicy({ storage, profileId: f.context.profileId, deviceId: f.reader.deviceId,
+      authorization: f.authorization, requireAuthorizationCurrent: active, clock: f.clock });
+    assert.equal(await storage.transaction(tx => restarted.readLocalActivityFromTransaction(tx, { requireCurrent: active })), null);
+    f.setNow(boundary);
+    const after = await read();
+    if (boundary === start + 26) {
+      assert.equal(after.status, 'available');
+      assert.equal(after.lastActivityAtMs, undefined);
+    } else assert.equal(after, null);
+  }
 });
 
 test('pending, invisible and unshared activity never leak cached local observations', async () => {
@@ -826,6 +874,52 @@ test('a newer action permits exact retry only when the original observation is s
   f.setNow(start + 57);
   assert.deepEqual(await createSender().sendPending({ transport: mailbox.sender }), unavailable,
     'expiry first observed at the transport handoff is durable');
+});
+
+test('own activity expiry is durable across the Relay deadline and a rolled-back local writer', async () => {
+  for (const boundary of ['before submit', 'during transport handoff', 'rolled-back send read', 'rolled-back plan read']) {
+    const f = await fixture();
+    const deadline = start + 30;
+    const rollback = boundary === 'rolled-back send read' || boundary === 'rolled-back plan read';
+    const context = { ...f.context, senderDeviceId: f.reader.deviceId, recipientDeviceId: f.writer.deviceId,
+      routeRevision: 2, expiresAtMs: rollback ? start + 45 : deadline };
+    const limits = { maxAgeMs: 100, maxActivityAgeMs: 20, maxFutureSkewMs: 5 };
+    const storage = syntheticActivityDelivery(f.readerStorage);
+    const createSender = async () => createDMOwnDeviceSync({ api: { CiphertextMessageType: { Whisper: 2 } }, storage,
+      clock: f.clock, capability: await f.acquire('sender', context),
+      presenceChange: { kind: 'activity', policy: f.open('recipient'), requireCurrent: active, limits } });
+    const mailbox = syntheticActivityMailbox(context);
+    const replica = f.open('recipient');
+    assert.deepEqual(await f.receive(replica, { revision: 1, mode: 'available', shareLastActivity: true }), { status: 'applied' });
+    f.setNow(start + 10);
+    assert.deepEqual(await replica.recordLocalActivity({ activityAtMs: start + 10, maxAgeMs: limits.maxAgeMs,
+      maxActivityAgeMs: limits.maxActivityAgeMs, requireCurrent: active }), { status: 'recorded', sequence: 1 });
+    const sender = await createSender();
+    const plan = await sender.planPresenceActivity();
+    assert.equal(plan.expiresAtMs, deadline);
+    assert.deepEqual(await sender.stagePresenceChange(plan), { status: 'staged', revision: 1 });
+
+    let enteredTransport = false;
+    let startedSend = false;
+    const transport = { ...mailbox.sender, requireCurrent: () => f.clock() < context.expiresAtMs,
+      async submit(_input, { withSend }) {
+        enteredTransport = true;
+        f.setNow(deadline);
+        await withSend(() => { startedSend = true; });
+      } };
+    f.setNow(boundary === 'during transport handoff' ? deadline - 1 : deadline);
+    if (rollback) f.readerStorage.beforeNextCommit(() => f.setNow(deadline - 1));
+    if (boundary === 'rolled-back plan read') assert.equal(await sender.planPresenceActivity(), null);
+    else assert.deepEqual(await sender.sendPending({ transport }), unavailable);
+    assert.equal(enteredTransport, boundary === 'during transport handoff');
+    assert.equal(startedSend, false);
+
+    f.setNow(deadline - 1);
+    const reopened = await createSender();
+    assert.equal(await reopened.planPresenceActivity(), null);
+    assert.deepEqual(await reopened.sendPending({ transport: mailbox.sender }), unavailable);
+    assert.equal(mailbox.submits.length, 0, `clock rollback cannot revive ciphertext at ${boundary}`);
+  }
 });
 
 test('explicit activity opt-in captures trusted Paw action and dispatches it to the designated publisher (synthetic delivery)', async () => {

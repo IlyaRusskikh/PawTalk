@@ -79,6 +79,7 @@ type relayMailboxHTTPRequest struct {
 	requestID, friendCode, codeID             string
 	requesterID                               string
 	includeRouteExpiry                        bool
+	terminalOwnDeviceLookup                   bool
 	anchorDigest, attemptID, ticket           string
 	siblingDeviceID, replacesDigest           string
 	rendezvousID, peerProfileID, peerDeviceID string
@@ -397,6 +398,7 @@ func (handler *relayMailboxHTTPHandler) ServeHTTP(w http.ResponseWriter, r *http
 	}
 	body := http.MaxBytesReader(w, r.Body, maxRequest)
 	request, parseErr := readRelayMailboxHTTPRequest(body)
+	request.terminalOwnDeviceLookup = r.Close && request.op == "lookupOwnDeviceSync"
 	if request.op != "submitWithAttachments" && r.ContentLength > relayMailboxRequestLimit {
 		parseErr = errRelaySessionDenied
 	}

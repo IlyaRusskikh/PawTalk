@@ -4,6 +4,7 @@ const { createHash } = require('node:crypto');
 const { readOwnDeviceSyncContext, sameOwnDeviceSyncContext, readOwnDeviceSyncAuthority } = require('../friends-own-device-sync-authority.cjs');
 const { readSignedRosterDevice } = require('../dm-roster-reader.cjs');
 const { friendsProfileIdForRoot } = require('../friends-root-public.cjs');
+const { friendsProtectedStoreIdentity } = require('../friends-protected-store-identity.cjs');
 const { aggregateDMPresence } = require('./dm-presence-observation.cjs');
 const { isFriendsOwnPresencePolicy } = require('./friends-own-presence-policy.cjs');
 const { ownPresenceAuthorizationDigest, readOwnPresenceActivity,
@@ -12,6 +13,7 @@ const { ownPresenceAuthorizationDigest, readOwnPresenceActivity,
 const namespace = 'own-presence-activity';
 const maxReporters = 9; // The designated publisher is the tenth possible device.
 const maxStoredBytes = 16 * 1024;
+const pendingExpiryByStorage = new WeakMap();
 const id = value => typeof value === 'string' && value.length === 64 && !/[^0-9a-f]/.test(value);
 const positive = value => Number.isSafeInteger(value) && value > 0;
 const unavailable = Object.freeze({ status: 'unavailable' });
@@ -26,13 +28,35 @@ const exact = (value, fields) => !!value && typeof value === 'object' && !Array.
 // fence and protected transaction (including its synchronous commit guard).
 // Nothing in this store creates a transport, publisher assignment or external
 // publication. Missing observations are never offline evidence.
-function createFriendsOwnPresenceActivityState({ policy, maxAgeMs, maxFutureSkewMs, maxActivityAgeMs }) {
+function createFriendsOwnPresenceActivityState({ policy, storage, maxAgeMs, maxFutureSkewMs, maxActivityAgeMs }) {
   if (!isFriendsOwnPresencePolicy(policy) || !positive(maxAgeMs) || !positive(maxActivityAgeMs) ||
       !Number.isSafeInteger(maxFutureSkewMs) || maxFutureSkewMs < 0) throw invalid();
 
   const auth = policy.authorization;
   const authorizationDigest = ownPresenceAuthorizationDigest(auth);
   const key = auth.profileId + '.' + auth.writerDeviceId;
+  const storageIdentity = storage && friendsProtectedStoreIdentity(storage);
+  const pendingExpiry = () => {
+    const pending = storageIdentity && pendingExpiryByStorage.get(storageIdentity);
+    return pending?.key === key ? pending : null;
+  };
+  function expiryFloor(policyRevision) {
+    const pending = pendingExpiry();
+    return pending?.authorizationRevision === auth.authorizationRevision &&
+      pending.authorizationDigest === authorizationDigest && pending.policyRevision === policyRevision ? pending.at : 0;
+  }
+  function rememberExpiry(policyRevision, at) {
+    if (!storageIdentity) return;
+    const pending = pendingExpiry();
+    if (pending && (pending.authorizationRevision > auth.authorizationRevision ||
+        pending.authorizationRevision === auth.authorizationRevision &&
+        (pending.authorizationDigest !== authorizationDigest || pending.policyRevision > policyRevision) ||
+        expiryFloor(policyRevision) >= at)) return;
+    // Keep the observed boundary across an aborted outer transaction and the
+    // next projection. A successful guarded writer also records it on disk.
+    pendingExpiryByStorage.set(storageIdentity, { key, authorizationRevision: auth.authorizationRevision,
+      authorizationDigest, policyRevision, at });
+  }
 
   function readRecord(input) {
     if (!exact(input, ['version', 'authorizationRevision', 'authorizationDigest', 'policyRevision',
@@ -104,7 +128,7 @@ function createFriendsOwnPresenceActivityState({ policy, maxAgeMs, maxFutureSkew
     const record = await load(tx);
     const confirmed = await confirmedPolicy(tx, report, requireCurrent);
     const now = assertTransportCurrent(capability, requireCurrent, deadline);
-    if (now < startedAt || record && now < record.observedAtMs) return unavailable;
+    if (now < startedAt || now < expiryFloor(report.policyRevision) || record && now < record.observedAtMs) return unavailable;
     if (report.observedAtMs - now > maxFutureSkewMs || report.expiresAtMs - report.observedAtMs > maxAgeMs) throw invalid();
     if (!confirmed) return stale;
     const order = compare(record, report.policyRevision);
@@ -146,12 +170,19 @@ function createFriendsOwnPresenceActivityState({ policy, maxAgeMs, maxFutureSkew
     let now = assertTransportCurrent(capability, requireCurrent, deadline);
     if (!confirmed || now < record.observedAtMs) return null;
     let floor = record.observedAtMs;
+    const remembered = expiryFloor(record.policyRevision);
+    if (remembered > floor) {
+      await save(tx, { ...record, observedAtMs: remembered });
+      floor = remembered;
+    }
+    if (now < floor) return null;
     const crossesBoundary = at => report.expiresAtMs <= at && report.expiresAtMs > floor ||
       Object.hasOwn(report, 'lastActivityAtMs') && at - report.lastActivityAtMs > maxActivityAgeMs &&
         floor - report.lastActivityAtMs <= maxActivityAgeMs;
     let returnedAt;
     for (;;) {
       if (crossesBoundary(now)) {
+        rememberExpiry(record.policyRevision, now);
         await save(tx, { ...record, observedAtMs: now });
         floor = now;
       }
@@ -226,6 +257,14 @@ function createFriendsOwnPresenceActivityState({ policy, maxAgeMs, maxFutureSkew
     let now = policy.assertPublicationCurrent(requireCurrent);
     if (now < checkedAt) return unavailable;
     let floor = record?.observedAtMs ?? 0;
+    const saveFloor = observedAtMs => save(tx, { version: 1, authorizationRevision: auth.authorizationRevision,
+      authorizationDigest, policyRevision: confirmed.revision, observedAtMs, reports: [...rows] });
+    const remembered = expiryFloor(confirmed.revision);
+    if (remembered > floor) {
+      await saveFloor(remembered);
+      floor = remembered;
+    }
+    if (now < floor) return unavailable;
     const deadlines = [...storedDeadlines, ...candidates];
     const crossesBoundary = at => deadlines.some(({ body, deadline }) => deadline <= at && deadline > floor ||
       Object.hasOwn(body, 'lastActivityAtMs') && at - body.lastActivityAtMs > maxActivityAgeMs &&
@@ -234,8 +273,8 @@ function createFriendsOwnPresenceActivityState({ policy, maxAgeMs, maxFutureSkew
     let liveCandidates;
     for (;;) {
       if (crossesBoundary(now)) {
-        await save(tx, { version: 1, authorizationRevision: auth.authorizationRevision, authorizationDigest,
-          policyRevision: confirmed.revision, observedAtMs: now, reports: [...rows] });
+        rememberExpiry(confirmed.revision, now);
+        await saveFloor(now);
         floor = now;
       }
       liveCandidates = candidates.filter(({ route }) => !route || route.authority.current() === true);

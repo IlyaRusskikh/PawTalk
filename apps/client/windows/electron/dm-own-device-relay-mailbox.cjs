@@ -14,7 +14,7 @@ const addressFields = ['senderProfileId', 'senderDeviceId', 'recipientProfileId'
 const packetFields = ['address', 'expiresAtMs', 'routeRevision'];
 const maxPacketBytes = 2048;
 
-async function openOwnDeviceRelaySession({ selected, origin, authority, devices, openTLS, signal, clock }) {
+async function openOwnDeviceRelaySession({ selected, origin, authority, devices, openTLS, signal, clock, terminalLookup = false }) {
   if (typeof devices?.signRelayOwnDeviceChallenge !== 'function' || typeof openTLS !== 'function' ||
       typeof clock !== 'function' || !(signal instanceof AbortSignal) || !authority.current()) throw mailboxError('DENIED');
   const { profileId, deviceId, rosterHead, scopes } = selected;
@@ -26,6 +26,7 @@ async function openOwnDeviceRelaySession({ selected, origin, authority, devices,
   let credential;
   let supportsPreKey = false;
   let busy = false;
+  let readingTerminalResponse = false;
 
   const requireCurrent = () => !signal.aborted && !lifetime.signal.aborted && !socket.destroyed && authority.current();
 
@@ -44,15 +45,24 @@ async function openOwnDeviceRelaySession({ selected, origin, authority, devices,
 
   signal.addEventListener('abort', close, { once: true });
   socket.on('error', close);
-  socket.once('end', close);
-  socket.once('close', close);
+  function peerClosed() {
+    // Let the HTTP parser finish checking the terminal response even if
+    // the peer closes as soon as its final response bytes are sent.
+    if (!readingTerminalResponse) close();
+  }
+  socket.once('end', peerClosed);
+  socket.once('close', peerClosed);
 
-  async function exchange(payload, limit, operationSignal) {
+  async function exchange(payload, limit, operationSignal, terminal) {
     requireLive(operationSignal);
     const body = Buffer.from(JSON.stringify(payload));
     if (body.length > maxControlBytes) throw mailboxError('INVALID');
     const headers = { 'Content-Type': 'application/json', 'Content-Length': String(body.length) };
     if (credential) headers.Authorization = 'Bearer ' + credential;
+    if (terminal) {
+      headers.Connection = 'close';
+      readingTerminalResponse = true;
+    }
     const signals = [lifetime.signal, AbortSignal.timeout(requestTimeoutMs)];
     if (operationSignal) signals.push(operationSignal);
     return new Promise((resolve, reject) => {
@@ -90,11 +100,18 @@ async function openOwnDeviceRelaySession({ selected, origin, authority, devices,
     }
     if (busy) throw mailboxError('BUSY');
     busy = true;
+    const terminal = terminalLookup && payload.op === 'lookupOwnDeviceSync';
     try {
-      const reply = await guardedSend(() => exchange(payload, limit, operationSignal), undefined, withSend,
+      const reply = await guardedSend(() => exchange(payload, limit, operationSignal, terminal), undefined, withSend,
         () => requireLive(operationSignal));
       const result = await authority.withCurrent(() => {
-        requireLive(operationSignal);
+        if (terminal) {
+          if (lifetime.signal.aborted || signal.aborted || operationSignal?.aborted || authority.current() !== true) {
+            throw mailboxError('CLOSED');
+          }
+        } else {
+          requireLive(operationSignal);
+        }
         return { value: parse(reply) };
       });
       if (!result) throw mailboxError('DENIED');
@@ -133,7 +150,8 @@ async function queryOwnDeviceRelayPermission({ route, profileId, deviceId, role,
   const { origin, relayId, generationId, tlsFingerprint: fingerprint } = route;
   const scopes = role === 'sender' ? 16 : 32;
   const selected = Object.freeze({ profileId, deviceId, rosterHead, relayId, generationId, scopes, fingerprint });
-  const { run, handshakeSend, close } = await openOwnDeviceRelaySession({ selected, origin, authority, devices, openTLS, signal, clock });
+  const { run, handshakeSend, close } = await openOwnDeviceRelaySession({ selected, origin, authority, devices, openTLS,
+    signal, clock, terminalLookup: !publishIdentity });
   try {
     if (publishIdentity) {
       await run({ op: 'publishOwnDeviceSyncIdentity', scopes, rosterHead,

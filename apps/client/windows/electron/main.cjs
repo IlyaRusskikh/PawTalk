@@ -432,7 +432,8 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
   });
   registerFriendsProfileDetailsIPC({ ipcMain, authorized, captureDocument: captureCurrentDocument,
     captureForeground, identity, credentials, presencePolicy: presence?.profilePolicy });
-  if (nativeSignal?.ownDeviceSync) ownDeviceRelay = createFriendsOwnDeviceRelayRuntime({ withAccess: withRelaySelection,
+  if (nativeSignal?.ownDeviceSync) ownDeviceRelay = createFriendsOwnDeviceRelayRuntime({
+    withAccess: work => history.withOwnDeviceRelayAccess(profileId => relayDevice.get(profileId), work),
     identity, devices: relayDevice, rosters: rosterReader, api: nativeSignal.api, policy: nativeSignal.ownDeviceSync, presence, mayRun: mayRead });
   clearOwnPresenceReview = registerFriendsOwnPresenceReviewIPC({ ipcMain, authorized, captureDocument: captureCurrentDocument,
     captureForeground, captureAccess: access.capture, identity, devices: relayDevice, rosters: rosterReader, provider: presence });

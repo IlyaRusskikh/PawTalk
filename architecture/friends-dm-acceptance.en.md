@@ -124,6 +124,12 @@ The opt-in Windows activity path obtains fresh read-only permissions for the pub
 
 The contact card shows a single generic unavailable status when there is no current pulse, including after expiry or an invisible publisher. Shared profile details remain visible. In the own-device queue, retry validation checks the original observation against the confirmed policy and the protected record of local retirement. An expired request to change privacy cannot restore older queued activity. The own-device and contact queues retain the last recorded expiry boundary across a replacement, so a clock rollback cannot make a retired packet eligible again.
 
+The review through `78aace66` added coverage for interrupted expiry writes and for a queued report whose deadline equals its route deadline. During the same protected-storage session the next check retains a locally observed expiry across an aborted transaction; a successful protected write preserves that boundary across reopen. A process exit before a failed write can be retried may lose that uncommitted observation. Earlier development builds can reject protected presence rows with the newer expiry fields. Use a matching test profile when switching between those builds.
+
+The Main process gives its own-device worker scoped access to the encrypted delivery transaction. Locking the profile revokes this access. A read-only own-device permission lookup on a dedicated TLS connection releases its Relay session after the response. A connection that ends before the validated lookup still relies on the existing session timeout.
+
+The native three-device private workflow and the singleton publisher-to-contact scenario over local pinned HTTPS passed separately. The joined scenario with a secondary device, its publisher, and a contact through the same pinned Relay remains open.
+
 ## External architecture reviews and decisions
 
 | Review | Applied boundary and remaining gate |

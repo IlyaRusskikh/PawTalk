@@ -5,6 +5,7 @@ const { setImmediate: nextTurn } = require('node:timers/promises');
 const { createRelayInboxWorker } = require('./dm-relay-inbox-worker.cjs');
 const { createRelayOutboxWorker } = require('./dm-relay-outbox-worker.cjs');
 const { createRelayInteractiveOutboxWorker } = require('./dm-relay-interactive-outbox-worker.cjs');
+const { registerFriendsStoreScope } = require('./friends-protected-store-identity.cjs');
 const { processFriendsFileOutboxPage } = require('./dm-relay-file-intent-worker.cjs');
 const { processPendingAcceptedConsents } = require('./friends-accepted-consent-worker.cjs');
 const { issueAcceptedConsentOffer } = require('./friends-accepted-consent-offer.cjs');
@@ -1843,6 +1844,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         return scoped(store.delivery(bind));
       } })
       : scoped(store);
+    registerFriendsStoreScope(scopedStore, lease.storeIdentity ??= Object.freeze({}));
     const jobs = lease.requestJobs ??= new Set();
     const job = { controller };
     job.task = Promise.resolve().then(async () => {
@@ -3520,7 +3522,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     if (allowed(epoch)) await startRead({ peerId: null, cursor: null }, epoch, 'outbox-resume');
   }
 
-  async function withRelaySelectionAccess(readDevice, work) {
+  async function withRelayAccess(readDevice, work, allowDelivery) {
     const epoch = revision;
     if (!allowed(epoch)) return null;
     const lease = await acquireAttachmentStore(epoch);
@@ -3529,8 +3531,11 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       if (!requireCurrent() || device?.profileId !== profileId || typeof device.deviceId !== 'string' ||
           !profilePattern.test(device.deviceId)) return null;
       return work({ storage: store, profileId, localDeviceId: device.deviceId, requireCurrent, signal });
-    });
+    }, allowDelivery);
   }
+
+  const withRelaySelectionAccess = (readDevice, work) => withRelayAccess(readDevice, work, false);
+  const withOwnDeviceRelayAccess = (readDevice, work) => withRelayAccess(readDevice, work, true);
 
   async function alternateDeviceAction(request, documentCurrent, submit = false) {
     const slot = sendSlot;
@@ -4087,6 +4092,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     listSharedPins,
     resumeOutbox,
     withRelaySelectionAccess,
+    withOwnDeviceRelayAccess,
     inspectSignalSetup,
     listAlternateDevices: (input, confirm) => alternateDeviceAction(input, confirm),
     requestAlternateDevice: (input, confirm) => alternateDeviceAction(input, confirm, true),
