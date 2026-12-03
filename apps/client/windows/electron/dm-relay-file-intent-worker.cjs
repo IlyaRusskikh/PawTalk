@@ -59,7 +59,8 @@ async function processFriendsFileOutboxPage({ storage, local, directory, cursor 
         });
         continue;
       }
-      if (group && intent.attempts.length) {
+      // A retry can still be satisfied by receipts from its previous cycle.
+      if (group && (intent.attempts.length || cycleId !== fileId)) {
         let settled;
         await retireFriendsFileIntent(storage, profileId, fileId, cycleId, async (tx, latest) => {
           await checkPair(tx);

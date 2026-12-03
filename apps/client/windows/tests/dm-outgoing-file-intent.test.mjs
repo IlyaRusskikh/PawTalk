@@ -306,6 +306,55 @@ test('verified gallery routes reserve full replacement cohorts and preserve thei
   });
 });
 
+test('a late authenticated gallery receipt settles a new retry cycle without an available route', async t => {
+  const native = nativePath && createRequire(import.meta.url)(path.resolve(nativePath));
+  const f = await fixture(t, native);
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aR5sAAAAASUVORK5CYII=', 'base64');
+  await fs.writeFile(f.sourcePath, png);
+  const selections = await Promise.all([withSelectedFile(f.sourcePath, () => true), withSelectedFile(f.sourcePath, () => true)]);
+  const handoffs = new Map();
+  const original = { deviceId: peerDevices[0], recipientAuthorization: id('6'), expiresAtMs: 300,
+    relay: { expected: { ...local, relayId: id('7'), generationId: id('8') } }, bindCrypto: () => ({}),
+    withCurrent: callback => callback(), requireCurrent: () => true, supportsRecipient: () => true, supportsGallery: () => true };
+  let at = 100;
+  const now = () => at;
+  try {
+    const { messageIds: [messageId] } = await f.queueGallery({ selections });
+    const dispatched = await f.dispatch({ now, resolveTargets: () => [original],
+      async deliver({ storage, address, group, expiresAtMs }) {
+        const memberId = group.members[group.index].messageId;
+        await storage.transaction(async tx => {
+          await tx.saveOutgoing(address, Buffer.of(41));
+          await tx.linkOutgoingFileHistoryTransfer(address, { messageId: memberId, expiresAtMs });
+        });
+        handoffs.set(memberId, address);
+        return { status: 'relay-accepted' };
+      },
+    });
+    assert.equal(dispatched.accepted, 2);
+    at = 300;
+    await f.dispatch({ now, resolveTargets: () => assert.fail('expired cohort settled before lookup') });
+    assert.equal((await f.getPage()).items.length, 0);
+
+    assert.deepEqual(await f.retry({ now, messageId }), { status: 'queued' });
+    await f.reopen();
+    assert.deepEqual((await f.getPage()).items[0].attempts, []);
+    assert.equal((await f.dispatch({ now, resolveTargets: () => null })).deferred, 1);
+    assert.equal((await f.getPage()).items.length, 1, 'a route failure does not retire the unacknowledged retry');
+
+    await f.tx(tx => tx.markDelivered(handoffs.get(messageId), id('9')));
+    const settled = await f.dispatch({ now, resolveTargets: () => assert.fail('saved receipts must settle before route lookup') });
+    assert.equal(settled.delivered, 1);
+    assert.equal(settled.failed, 0);
+    assert.equal((await f.getPage()).items.length, 0);
+    const selection = { profileId, peerId, messageId };
+    assert.equal((await f.tx(tx => tx.readOutgoingHistoryDelivery({ ...selection, nowMs: now() }))).deliveryStatus, 'device-delivered');
+    assert.equal(await f.tx(tx => readDMOutgoingGalleryDelivery(tx, selection)), null);
+  } finally {
+    await Promise.all(selections.map(selected => selected.close()));
+  }
+});
+
 async function queueVoice(t, native) {
   const f = await fixture(t, native);
   // A bounded WebM header fixture. A native MediaRecorder sample separately

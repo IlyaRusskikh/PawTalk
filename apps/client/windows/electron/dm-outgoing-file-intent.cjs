@@ -555,7 +555,7 @@ function decodeGalleryAudience(saved) {
 }
 
 async function settledFriendsGalleryAudience(tx, profileId, intent, at) {
-  if (!intent.group || !positive(at) || !intent.attempts.length) return null;
+  if (!intent.group || !positive(at)) return null;
   const raw = await tx.getState(galleryAudienceNamespace, `${profileId}.${intent.group.groupId}`);
   if (raw === null) return null;
   const audience = decodeGalleryAudience(raw);
