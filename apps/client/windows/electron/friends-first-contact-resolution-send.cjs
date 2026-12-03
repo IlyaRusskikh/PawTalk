@@ -110,7 +110,7 @@ async function stageFirstContactResolution({ storage, api, local, localRoot, pee
     expectedPairRevision: snapshot.pair.revision, episodeId: automatic.episodeId, authorityExpiresAtMs: deadline,
     sealPacket, now: readTime });
   return stageOutgoingFriendProof({ storage, ...packet, expectedPairRevision, authorityExpiresAtMs: deadline, now: readTime,
-    directConsentRoute, requireSelectedConsentRoute, allowInitialReturnSelection, localDeviceId: receiver.deviceId,
+    directConsentRoute, requireSelectedConsentRoute, allowInitialReturnSelection, localDeviceId: receiver.deviceId, temporaryRoom: locator.temporaryRoom,
     input: { ...packet.scope, localRoot, proof, policy, maximumRequests, authorizePending }, requireCurrent: live, sealPacket });
 }
 

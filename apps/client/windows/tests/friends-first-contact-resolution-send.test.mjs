@@ -3,6 +3,7 @@ import { generateKeyPairSync, sign } from 'node:crypto';
 import test from 'node:test';
 import { applyFriendshipEvent } from '../../../../shared/dm-friendship.mjs';
 import acceptedConsent from '../electron/friends-accepted-consent.cjs';
+import temporaryConsent from '../electron/friends-temporary-consent.cjs';
 import responseSend from '../electron/friends-first-contact-resolution-send.cjs';
 import returnState from '../electron/friends-first-contact-return.cjs';
 import pairStore from '../electron/friends-pair-store.cjs';
@@ -18,6 +19,7 @@ const { stageFirstContactResolution, readStagedFirstContactResolution, markStage
 const { firstContactReturnBinding, loadFirstContactReturn, saveFirstContactReturnFromTransaction } = returnState;
 const { listPendingFriendResolutions } = proofOutbox;
 const { listPendingAcceptedConsentsFromTransaction, stageAcceptedConsentFromTransaction } = acceptedConsent;
+const { listTemporaryConsentsFromTransaction } = temporaryConsent;
 const { FriendsPairStore } = pairStore;
 const { FriendsRelaySelections } = relaySelections;
 const { preparePrivateFriendRequest, preparePrivateFriendResolution, verifyPrivateFriendRequest } = requestProtocol;
@@ -217,6 +219,15 @@ test('a temporary explicit response stages and discovers exact bytes across rest
       const packet = await read();
       assert.deepEqual(packet?.ciphertext, f.ciphertext);
       assert.deepEqual(packet?.locator, locator);
+      const jobs = await reopened.transaction(tx => listTemporaryConsentsFromTransaction(tx, {
+        localProfileId: selection.local.profileId, nowMs: now,
+      }));
+      assert.equal(jobs.length, kind === 'accept' ? 1 : 0);
+      if (jobs.length) {
+        assert.equal(jobs[0].job.requestId, locator.requestId);
+        assert.equal(jobs[0].job.direction, 'incoming');
+        assert.equal(jobs[0].offer, undefined);
+      }
       assert.deepEqual(f.counts(), { signCount: 1, encryptCount: 1 });
       const pending = () => listPendingFriendResolutions({ storage: reopened, localProfileId: selection.local.profileId,
         localDeviceId: selection.local.deviceId, nowMs: now, includeCrossed: true });

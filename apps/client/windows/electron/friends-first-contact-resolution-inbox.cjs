@@ -3,6 +3,7 @@
 const { createHash } = require('node:crypto');
 const { createDMSignalBinding, DMSignalPacketRejected } = require('./dm-signal-binding.cjs');
 const { readDirectConsentRoute, stageAcceptedConsentFromTransaction } = require('./friends-accepted-consent.cjs');
+const { stageTemporaryAcceptedConsentFromTransaction } = require('./friends-temporary-consent.cjs');
 const { readCrossedConsent } = require('./friends-crossed-consent.cjs');
 const { readPrivateContactCardRoutes } = require('./friends-contact-card.cjs');
 const { readTemporaryIncomingRoom } = require('./friends-first-contact-inbox.cjs');
@@ -255,9 +256,13 @@ async function commitFirstContactResolutionPacket({
         throw new RejectedResolutionPacket({ status: 'storage-conflict' });
       }
       await tx.insertState(namespace, key, encodeReceipt({ ...scope, digest }));
-      if (!temporaryRoom && status === 'friends' && (requireSelectedConsentRoute || selectedConsentRoute)) {
-        await stageAcceptedConsentFromTransaction(tx, { selectedRoute: selectedConsentRoute, requireSelectedConsentRoute, locator, proof,
-          pair: transition.next.pair, nowMs: requireLive(), expiresAtMs });
+      if (status === 'friends' && (temporaryRoom || requireSelectedConsentRoute || selectedConsentRoute)) {
+        const consent = { locator, proof, pair: transition.next.pair, nowMs: requireLive(), expiresAtMs };
+        if (temporaryRoom) {
+          if (!await stageTemporaryAcceptedConsentFromTransaction(tx, consent)) {
+            throw new RejectedResolutionPacket({ status: 'resolution-unavailable' });
+          }
+        } else await stageAcceptedConsentFromTransaction(tx, { ...consent, selectedRoute: selectedConsentRoute, requireSelectedConsentRoute });
       }
       requireLive();
       return { status: 'committed', decision: status };

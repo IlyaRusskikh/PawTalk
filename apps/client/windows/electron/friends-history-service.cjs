@@ -9,6 +9,7 @@ const { registerFriendsStoreScope } = require('./friends-protected-store-identit
 const { processFriendsFileOutboxPage } = require('./dm-relay-file-intent-worker.cjs');
 const { processPendingAcceptedConsents } = require('./friends-accepted-consent-worker.cjs');
 const { issueAcceptedConsentOffer } = require('./friends-accepted-consent-offer.cjs');
+const { createTemporaryConsentPacing, processTemporaryFriendsConsents } = require('./friends-temporary-consent-worker.cjs');
 const { listFriendsConsentRevocations, queueFriendsConsentRevocationsFromTransaction } =
   require('./friends-consent-revocations.cjs');
 const { drainFriendResolutions } = require('./friends-resolution-outbox-worker.cjs');
@@ -651,6 +652,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
   messaging, attachmentFiles, fetchLinkPreview }) {
   const interactiveHistoryLimits = messaging?.interactiveHistoryLimits === undefined ? undefined
     : Object.freeze(validateFriendsInteractiveJournalLimits(messaging.interactiveHistoryLimits));
+  const temporaryConsentPacing = messaging?.temporaryConsent && createTemporaryConsentPacing();
   const cursors = new Map();
   const searchCursors = new Map();
   const bookmarkCursors = new Map();
@@ -2016,6 +2018,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
           if (input.crossed && result?.status === 'relay-accepted' && scope.requireCurrent()) {
             lease.acceptedConsent?.wake();
           }
+          if (result?.status === 'relay-accepted' && scope.requireCurrent()) lease.temporaryConsent?.wake();
           return result;
         },
         consumeWake() {
@@ -2156,6 +2159,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
                 wakeRequestOutbox(lease, epoch);
                 lease.requestResponseReceiver?.wake();
               }
+              if (slot === 'requestResponseReceiver') lease.temporaryConsent?.wake();
               for (const notify of [onTimelineChanged, onBadgeChanged]) {
                 if (notify) void Promise.resolve().then(() => { if (requireCurrent()) return notify(); }).catch(() => {});
               }
@@ -2184,6 +2188,18 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     if (typeof firstContact?.openReceiver === 'function') {
       startRequestReceiver(lease, epoch, 'firstContactReceiver', ({ store, ...scope }) =>
         firstContact.openReceiver({ ...scope, storage: store }));
+    }
+
+    const temporaryConsent = messaging?.temporaryConsent;
+    if (typeof temporaryConsent?.acquire === 'function') {
+      startRequestReceiver(lease, epoch, 'temporaryConsent', ({ store, profileId, signal, requireCurrent }) => ({
+        close() {},
+        async poll() {
+          const result = await processTemporaryFriendsConsents({ storage: store, localProfileId: profileId, signal,
+            requireCurrent, acquire: temporaryConsent.acquire, pacing: temporaryConsentPacing, now });
+          return { committed: result.activeChanged ? 1 : 0 };
+        },
+      }));
     }
 
     if (typeof messaging?.processPendingText === 'function') {
@@ -2509,7 +2525,10 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       if (result?.status === 'queued') {
         invalidateRelationship(peerId);
         wakeRequestOutbox(lease, epoch);
-        if (request.kind === 'accept') lease.acceptedConsent?.wake();
+        if (request.kind === 'accept') {
+          lease.acceptedConsent?.wake();
+          lease.temporaryConsent?.wake();
+        }
         return { status: 'queued' };
       }
       if (result?.status === 'none') {
@@ -3386,6 +3405,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         current.requestResponseReceiver?.wake();
         current.alternateConsentWorker?.wake();
         current.acceptedConsent?.wake();
+        current.temporaryConsent?.wake();
         current.consentRevocations?.wake();
         return { status: 'ready' };
       }
@@ -3431,7 +3451,10 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
           : await changeRelationship(current.store, profileId, request, epoch);
         if (page.status === 'updated') {
           invalidateRelationship(request.peerId);
-          if (request.action !== 'unblock') current.consentRevocations?.wake();
+          if (request.action !== 'unblock') {
+            current.consentRevocations?.wake();
+            current.temporaryConsent?.wake();
+          }
         }
       } else if (operation === 'request-resolve') {
         page = await resolveRequest(current, request, epoch);

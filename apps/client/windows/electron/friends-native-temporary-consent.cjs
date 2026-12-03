@@ -1,0 +1,126 @@
+'use strict';
+
+const { openRelayMailbox, readAuthenticatedDirectMailboxRoute } = require('./dm-relay-mailbox.cjs');
+const { readTemporaryIncomingRoom } = require('./friends-first-contact-inbox.cjs');
+const { firstContactReturnBinding } = require('./friends-first-contact-return.cjs');
+const { acquireTemporaryRoomRoute } = require('./friends-local-relay-route.cjs');
+const { friendsProfileIdForRoot } = require('./friends-root-public.cjs');
+
+const directScopes = 4 | 8;
+const isId = value => typeof value === 'string' && value.length === 64 && !/[^a-f0-9]/.test(value);
+const isTime = value => Number.isSafeInteger(value) && value > 0;
+const routeFields = ['origin', 'tlsFingerprint', 'relayId', 'generationId'];
+const locatorFields = ['direction', 'localProfileId', 'localDeviceId', 'peerProfileId', 'peerDeviceId', 'requestId', 'requestDigest'];
+
+function exactLocator(locator, job, binding) {
+  return locator?.temporaryRoom && locator.route === undefined &&
+    Object.entries(binding).every(([field, value]) => locator.temporaryRoom[field] === value) &&
+    locatorFields.every(field => locator[field] === job[field]) &&
+    friendsProfileIdForRoot(locator.peerRoot) === job.peerProfileId && firstContactReturnBinding(locator) === job.returnBinding;
+}
+
+// The worker supplies the exact current protected entry and a pure local
+// transaction check. This adapter obtains only the scoped room's mailbox and
+// owns the current admission, both roster fences and TLS handoff.
+function createNativeTemporaryFriendsConsent({ identity, devices, rosters, membership, clock = Date.now, openTLS,
+  acquireRoom = acquireTemporaryRoomRoute, openMailbox = openRelayMailbox }) {
+  async function acquire({ storage, entry, locator, signal, requireCurrent, operation, verifyEntry } = {}) {
+    if (!membership || typeof storage?.transaction !== 'function' || !(signal instanceof AbortSignal) ||
+        typeof requireCurrent !== 'function' || typeof verifyEntry !== 'function' ||
+        !['issue', 'confirm', 'lookup', 'revoke'].includes(operation)) return null;
+    const binding = readTemporaryIncomingRoom(entry?.binding);
+    const job = entry?.job;
+    if (!binding || entry.revoked === true || !job ||
+        ![job.localProfileId, job.localDeviceId, job.peerProfileId, job.peerDeviceId, job.requestId, job.requestDigest, job.returnBinding].every(isId) ||
+        job.localProfileId === job.peerProfileId || !['incoming', 'outgoing'].includes(job.direction)) return null;
+    const revoke = operation === 'revoke';
+    if ((!revoke || locator != null) && !exactLocator(locator, job, binding)) return null;
+    const { offer, active } = entry;
+    if (operation !== 'issue' && (!isId(offer?.digest) || !isTime(offer.routeExpiresAtMs))) return null;
+    let expiresAtMs = revoke ? offer.routeExpiresAtMs : operation === 'lookup' && active ? active.expiresAtMs : job.expiresAtMs;
+    if (!isTime(expiresAtMs)) return null;
+
+    let observedAt = 0;
+    let released = false;
+    let lease;
+    let mailbox;
+    let handedOff = false;
+    function readTime() {
+      if (released || signal.aborted || requireCurrent() !== true || (lease && lease.signal.aborted)) return null;
+      const at = clock();
+      if (!isTime(at) || at < observedAt || at >= expiresAtMs) return null;
+      observedAt = at;
+      return at;
+    }
+    function release() {
+      if (released) return;
+      released = true;
+      try { mailbox?.close(); } finally { lease?.release(); }
+    }
+
+    try {
+      const at = readTime();
+      if (at === null || await storage.transaction(verifyEntry) !== true || readTime() === null) return null;
+      const { localProfileId: profileId, localDeviceId: deviceId, peerDeviceId } = job;
+      let peer;
+      let peerScope;
+      if (!revoke) {
+        const scope = { localProfileId: profileId, pinnedRoot: locator.peerRoot, deviceId: peerDeviceId };
+        const proof = await rosters.readStoredProof({ ...scope, nowMs: at });
+        if (!proof) return null;
+        peerScope = { ...scope, proof };
+        peer = await rosters.readCurrentDevice({ ...peerScope, nowMs: at });
+        if (!peer || !isId(peer.rosterHead) || !isTime(peer.expiresAtMs)) return null;
+        expiresAtMs = Math.min(expiresAtMs, peer.expiresAtMs);
+      }
+      const { serverId, authorityId, relayId, generationId } = binding;
+      lease = await acquireRoom({ serverId, expected: { authorityId, relayId, generationId }, profileId, deviceId,
+        identity, devices, rosters, membership, storage, clock, openTLS, signal, requireCurrent: () => readTime() !== null });
+      if (!lease) return null;
+      const { route } = lease;
+      if (lease.authorityId !== authorityId || route?.relayId !== relayId || route.generationId !== generationId ||
+          lease.scope?.profileId !== profileId || lease.scope.deviceId !== deviceId || lease.scope.origin !== route.origin ||
+          lease.scope.fingerprint !== route.tlsFingerprint || !(lease.signal instanceof AbortSignal) || !isTime(lease.expiresAtMs)) return null;
+      expiresAtMs = Math.min(expiresAtMs, lease.expiresAtMs);
+      const live = () => readTime() !== null && lease.requireCurrent() === true;
+      if (!live()) return null;
+
+      function withCurrent(work) {
+        if (typeof work !== 'function' || !live()) return null;
+        return lease.withAuthority(localCurrent => {
+          const checkedAt = readTime();
+          if (checkedAt === null || !localCurrent()) return null;
+          const fenced = async () => {
+            let open = true;
+            const current = () => open && live() && localCurrent();
+            try {
+              if (!current() || await storage.transaction(verifyEntry) !== true || !current()) return null;
+              const result = await work(current);
+              return current() ? result : null;
+            } finally { open = false; }
+          };
+          return revoke ? fenced() : rosters.useCurrentDevice({ ...peerScope, nowMs: checkedAt }, checked =>
+            checked.rosterHead === peer.rosterHead && checked.deviceKey === peer.deviceKey ? fenced() : null);
+        });
+      }
+
+      mailbox = await openMailbox({ origin: route.origin, signal: lease.signal, openTLS: lease.openTLS,
+        expected: { profileId, deviceId, relayId, generationId, fingerprint: route.tlsFingerprint, rosterHead: lease.rosterHead, scopes: directScopes },
+        signChallenge: lease.signChallenge, withHandshakeSend: start => withCurrent(current => { if (current()) start(); }),
+      });
+      if (!live() || !mailbox.supportsDirectConsent || (operation === 'issue' && !mailbox.supportsDirectConsentIssue) ||
+          !['send', 'receive'].every(direction => {
+            const authenticated = readAuthenticatedDirectMailboxRoute(mailbox, profileId, deviceId, direction);
+            return routeFields.every(field => authenticated[field] === route[field]);
+          })) return null;
+      handedOff = true;
+      return Object.freeze({ mailbox, route, signal: lease.signal, expiresAtMs, requireCurrent: live, withCurrent, release });
+    } finally {
+      if (!handedOff) release();
+    }
+  }
+
+  return Object.freeze({ acquire });
+}
+
+module.exports = { createNativeTemporaryFriendsConsent };

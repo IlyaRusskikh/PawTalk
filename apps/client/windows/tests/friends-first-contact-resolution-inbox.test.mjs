@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import acceptedConsent from '../electron/friends-accepted-consent.cjs';
+import temporaryConsent from '../electron/friends-temporary-consent.cjs';
 import crossedConsent from '../electron/friends-crossed-consent.cjs';
 import signalBinding from '../electron/dm-signal-binding.cjs';
 import transactional from '../electron/dm-transactional-state.cjs';
@@ -25,6 +26,7 @@ const { commitFirstContactResolutionPacket, createFirstContactResolutionOpener,
 const { listIncomingFriendResolutions } = resolutionScanner;
 const { firstContactReturnBinding, loadFirstContactReturn, saveFirstContactReturnFromTransaction } = returnStore;
 const { listPendingAcceptedConsentsFromTransaction } = acceptedConsent;
+const { listTemporaryConsentsFromTransaction } = temporaryConsent;
 const { FriendsPairStore } = pairs;
 const { FriendsRelaySelections } = relaySelections;
 const { friendsProfileIdForRoot } = identity;
@@ -81,7 +83,7 @@ function openStore(t, profileId, path = ':memory:') {
     put(key, value, insertOnly) {
       (insertOnly ? insert : put).run(key, value);
       if (failReceipt && key.startsWith('state.' + namespace + '.')) throw new Error('Resolution receipt write failed');
-      if (failConsent && key.startsWith('state.friends-accepted-consent.')) throw new Error('Accepted consent write failed');
+      if (failConsent && /^state\.friends-(?:temp-)?accepted-consent\./.test(key)) throw new Error('Accepted consent write failed');
     },
     remove(key) { remove.run(key); },
     listFriendsPairPeers(owner, before, limit) {
@@ -231,7 +233,7 @@ test('temporary resolution keeps Signal, pair and opaque room receipt atomic thr
   const { route: _route, ...locator } = data.locator;
   const temporaryRoom = { serverId: 'a'.repeat(32), authorityId: id(51), relayId: id(52), generationId: id(53) };
   const wrongRoom = { ...temporaryRoom, authorityId: id(54) };
-  const { storage } = openStore(t, input.localProfileId);
+  const { storage, failConsent } = openStore(t, input.localProfileId);
   const pairs = await seed(storage, { ...data, locator: { ...locator, temporaryRoom } });
   const receive = { ...input, storage, temporaryRoom, directConsentRoute: publicRoute, requireSelectedConsentRoute: true };
   const noOpen = () => assert.fail('Out-of-scope or already-committed resolution entered Signal');
@@ -257,6 +259,15 @@ test('temporary resolution keeps Signal, pair and opaque room receipt atomic thr
     requireCurrent: () => valid }), { status: 'authority-expired' });
   assert.ok(stale.wiped());
   await assertUncommitted({ ...data, input: { ...input, temporaryRoom } }, storage, pairs);
+  const consentJobs = () => storage.transaction(tx => listTemporaryConsentsFromTransaction(tx,
+    { localProfileId: input.localProfileId, nowMs }));
+  assert.deepEqual(await consentJobs(), []);
+  failConsent(true);
+  await assert.rejects(commitFirstContactResolutionPacket({ ...receive, openPacket: openPacketFixture(data, ordinary).openPacket }),
+    /Accepted consent write failed/);
+  await assertUncommitted({ ...data, input: { ...input, temporaryRoom } }, storage, pairs);
+  assert.deepEqual(await consentJobs(), []);
+  failConsent(false);
 
   const opened = openPacketFixture(data, ordinary);
   assert.deepEqual(await commitFirstContactResolutionPacket({ ...receive, openPacket: opened.openPacket }),
@@ -276,6 +287,12 @@ test('temporary resolution keeps Signal, pair and opaque room receipt atomic thr
     envelopeId: input.envelopeId, expiresAtMs: input.expiresAtMs, temporaryScope: firstContactReturnBinding(temporaryRoom), digest });
   assert.deepEqual(await storage.transaction(tx => listPendingAcceptedConsentsFromTransaction(tx,
     { storage, localProfileId: input.localProfileId, nowMs })), []);
+  const jobs = await consentJobs();
+  assert.equal(jobs.length, 1);
+  assert.equal(jobs[0].job.requestId, input.requestId);
+  assert.equal(jobs[0].job.direction, 'outgoing');
+  assert.equal(jobs[0].offer, undefined);
+  assert.equal(JSON.stringify(jobs).includes(publicRoute.origin), false);
 });
 
 test('incoming response scanning bounds skipped rows and preserves exact device and expiry across pages', async t => {

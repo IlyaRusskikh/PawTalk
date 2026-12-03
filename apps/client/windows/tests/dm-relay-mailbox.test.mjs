@@ -38,7 +38,9 @@ const { decodeDMFileEnvelope, encodeDMFileEnvelope } = require('../electron/dm-f
 const { encodeDMFileRecoveryRequest, readDMFileRecoveryRecord } = require('../electron/dm-file-recovery-control.cjs');
 const { createFirstContactResolutionTransport } = require('../electron/friends-first-contact-resolution-transport.cjs');
 const { listPendingAcceptedConsentsFromTransaction } = require('../electron/friends-accepted-consent.cjs');
-const { encodeFirstContactResolutionPacket } = require('../electron/friends-first-contact-resolution-inbox.cjs');
+const { commitFirstContactResolutionPacket, encodeFirstContactResolutionPacket } = require('../electron/friends-first-contact-resolution-inbox.cjs');
+const { processTemporaryFriendsConsents } = require('../electron/friends-temporary-consent-worker.cjs');
+const { listTemporaryConsentsFromTransaction } = require('../electron/friends-temporary-consent.cjs');
 const { stageFirstContactResolution } = require('../electron/friends-first-contact-resolution-send.cjs');
 const { readFirstContactReturnFromTransaction, saveFirstContactReturnFromTransaction } = require('../electron/friends-first-contact-return.cjs');
 const { stageAcceptedConsentFromTransaction } = require('../electron/friends-accepted-consent.cjs');
@@ -3241,6 +3243,109 @@ test('temporary response fences pinned fetch, commit and ACK to one exact room',
   assert.deepEqual(await worker().receive(selection), { status: 'duplicate', acknowledged: true });
   assert.deepEqual(await worker().receive(selection), { status: 'duplicate', acknowledged: true });
   assert.deepEqual([fetches, opens, acks], [2, 1, 2]);
+});
+
+test('temporary consent retains the exact offer, observes authenticated activity and retries the same revocation', async t => {
+  const local = resolutionProfile(hexId('1'));
+  const peer = resolutionProfile(hexId('2'));
+  const requestId = hexId('b');
+  const nowMs = 1_800_000_000_000;
+  const expiresAtMs = nowMs + 120_000;
+  const firstOffer = { digest: hexId('e'), challengeExpiresAtMs: nowMs + 20_000, routeExpiresAtMs: expiresAtMs };
+  const renewedOffer = { digest: hexId('f'), challengeExpiresAtMs: nowMs + 25_000, routeExpiresAtMs: expiresAtMs };
+  let offer = firstOffer;
+  const active = { sendRevision: 3, receiveRevision: 4, expiresAtMs };
+  let at = nowMs, denyIssue = true, confirmed = false, loseLookup = false, authorityLive = true, retiredChallengeLookup = false;
+  let acquired = 0, released = 0;
+  const revocations = [];
+  const relay = await fixture(t, async (input, response, reply) => {
+    if (input.op === 'issueDirectConsent') {
+      assert.deepEqual(input, { op: 'issueDirectConsent', requesterId: local.profileId, requestId, includeRouteExpiry: true });
+      if (denyIssue) reply(response, 403, {});
+      else reply(response, 200, { ...offer, peerProfileId: peer.profileId, peerDeviceId: peer.deviceId });
+    } else if (input.op === 'confirmDirectConsent') {
+      assert.deepEqual(input, { op: 'confirmDirectConsent', digest: offer.digest });
+      assert.deepEqual((await entries())[0].offer, offer, 'exact offer must commit before confirmation handoff');
+      reply(response, 200, { committed: confirmed });
+    } else if (input.op === 'lookupDirectConsent') {
+      assert.deepEqual(input, { op: 'lookupDirectConsent', digest: offer.digest });
+      if (at >= firstOffer.challengeExpiresAtMs && offer === firstOffer) {
+        retiredChallengeLookup = true;
+        offer = renewedOffer;
+        reply(response, 200, { active: false });
+      } else {
+        if (loseLookup) authorityLive = false;
+        reply(response, 200, { active: true, ...active });
+      }
+    } else {
+      assert.equal(input.op, 'invalidateDirectConsent');
+      assert.equal(input.digest, offer.digest);
+      assert.match(input.requestId, /^[a-f0-9]{64}$/);
+      revocations.push(input);
+      if (revocations.length === 1) response.destroy();
+      else reply(response, 200, { ok: true });
+    }
+    return true;
+  }, undefined, { scopes: 12, profileId: local.profileId, deviceId: local.deviceId, relayStorageHeader: 'volatile' },
+  true, true, undefined, undefined, undefined, undefined, '1', '1');
+  const origin = 'https://192.168.1.1:19000';
+  const temporaryRoom = { serverId: '4'.repeat(32), authorityId: hexId('6'),
+    relayId: relay.expected.relayId, generationId: relay.expected.generationId };
+  const { request, storage, pairs } = await seedResolution(t, local, peer, undefined, 'outgoing', nowMs, requestId, false, temporaryRoom);
+  const prepared = preparePrivateFriendResolution({ request, kind: 'accept', actorProfileId: peer.profileId,
+    actorRoot: peer.root, issuedAtMs: nowMs - 1000 });
+  const proof = { ...prepared.proof, signature: sign(null, prepared.frame, peer.privateKey).toString('base64url') };
+  assert.deepEqual(await commitFirstContactResolutionPacket({ storage, localProfileId: local.profileId, localRoot: local.root,
+    localDeviceId: local.deviceId, peerProfileId: peer.profileId, peerDeviceId: peer.deviceId, requestId, envelopeId: requestId,
+    expiresAtMs: nowMs + 30_000, temporaryRoom, ciphertext: bytes, now: () => at, requireCurrent: () => true,
+    authorizePending: () => true, policy: 'community-members', maximumRequests: 8,
+    openPacket: () => encodeFirstContactResolutionPacket(proof) }), { status: 'committed', decision: 'friends' });
+  const entries = () => storage.transaction(tx => listTemporaryConsentsFromTransaction(tx, { localProfileId: local.profileId, nowMs: at }));
+  const process = () => processTemporaryFriendsConsents({ storage, localProfileId: local.profileId, now: () => at,
+    requireCurrent: () => true, async acquire({ entry, locator, verifyEntry, operation }) {
+      assert.deepEqual(locator.temporaryRoom, temporaryRoom);
+      assert.deepEqual(entry.binding, temporaryRoom);
+      assert.equal(operation, entry.active ? 'revoke' : 'issue');
+      assert.equal(await storage.transaction(verifyEntry), true);
+      const mailbox = await relay.open({ origin });
+      const route = readAuthenticatedDirectMailboxRoute(mailbox, local.profileId, local.deviceId, 'send');
+      acquired++;
+      return { mailbox, route, expiresAtMs, requireCurrent: () => authorityLive,
+        withCurrent: work => work(() => authorityLive),
+        release() { released++; mailbox.close(); } };
+    } });
+  assert.deepEqual(await process(), { pending: 1, activeChanged: false });
+  assert.equal((await entries())[0].offer, undefined);
+  denyIssue = false;
+  assert.deepEqual(await process(), { pending: 1, activeChanged: false });
+  assert.deepEqual((await entries())[0].offer, offer);
+  confirmed = true;
+  loseLookup = true;
+  at = firstOffer.challengeExpiresAtMs + 1;
+  assert.deepEqual(await process(), { pending: 1, activeChanged: false });
+  assert.equal(retiredChallengeLookup, true);
+  assert.deepEqual((await entries())[0].offer, renewedOffer);
+  assert.equal((await entries())[0].active, undefined);
+  authorityLive = true;
+  loseLookup = false;
+  assert.deepEqual(await process(), { pending: 0, activeChanged: true });
+  assert.deepEqual((await entries())[0].active, active);
+  at = request.expiresAtMs + 1;
+  assert.deepEqual(await process(), { pending: 0, activeChanged: false });
+  assert.deepEqual((await entries())[0].active, active);
+  assert.equal(revocations.length, 0, 'original request expiry does not invalidate active friends');
+
+  const previous = await pairs.readPair(local.profileId, peer.profileId);
+  assert.equal(await pairs.compareAndSetPair(local.profileId, peer.profileId, previous, { ...previous, pair: {
+    ...previous.pair, blocked: true, closedThroughMs: at, revision: previous.pair.revision + 1,
+    changedAtMs: at, friendSinceMs: null, requests: previous.pair.requests.map(row => ({ ...row, status: 'closed' })),
+  } }), true);
+  assert.deepEqual(await process(), { pending: 1, activeChanged: false });
+  assert.deepEqual(await process(), { pending: 0, activeChanged: true });
+  assert.deepEqual(await process(), { pending: 0, activeChanged: false });
+  assert.equal(revocations.length, 2);
+  assert.deepEqual(revocations[0], revocations[1]);
+  assert.equal(released, acquired);
 });
 
 for (const when of ['before fetch handoff', 'before ACK handoff', 'after ACK handoff']) test(`incoming response honors a local block ${when}`, async t => {

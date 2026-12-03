@@ -54,6 +54,7 @@ const { activateTemporaryFriendsReception, readTemporaryFriendsReception } = req
 const { DMRosterCheckpointStore } = require('./dm-roster-checkpoint-store.cjs');
 const { DMRosterReader } = require('./dm-roster-reader.cjs');
 const { createFriendsNativeConsentProvider } = require('./friends-native-consent-provider.cjs');
+const { createNativeTemporaryFriendsConsent } = require('./friends-native-temporary-consent.cjs');
 const { createFriendsSiblingConsentReceiver, createFriendsAlternateConsentReceiver } = require('./friends-sibling-consent-receiver.cjs');
 const { createNativeFriendsDirectMessaging } = require('./friends-native-direct-messaging.cjs');
 const { openNativeStandbyCapability, loadNativeStandbyCapability, publishNativeStandbyCapability } = require('./friends-native-standby-capability.cjs');
@@ -210,6 +211,7 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
     ...direct,
     ...messaging,
     acceptedConsent: direct?.acceptedConsent ?? consent,
+    ...(enableTemporaryFirstContact && { temporaryConsent: createNativeTemporaryFriendsConsent({ ...nativeContext, membership: membershipClient }) }),
     ...(typeof direct?.standbyText?.stage === 'function' && { stageStandby(input) {
       const { target, ...scope } = input;
       return direct.standbyText.stage(scope, { ...target, digest: target.authorizationDigest });

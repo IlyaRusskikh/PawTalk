@@ -2,6 +2,7 @@
 
 const { createHash } = require('node:crypto');
 const { readDirectConsentRoute, stageAcceptedConsentFromTransaction } = require('./friends-accepted-consent.cjs');
+const { stageTemporaryAcceptedConsentFromTransaction } = require('./friends-temporary-consent.cjs');
 const { crossedConsentAnchor, readCrossedConsent } = require('./friends-crossed-consent.cjs');
 const { findFirstContactReturnFromTransaction, firstContactReturnBinding, readFirstContactReturnFromTransaction } =
   require('./friends-first-contact-return.cjs');
@@ -94,7 +95,7 @@ function packetDeadline(record, snapshot, scope, nowMs) {
 // supplied transaction for any crypto state writes. Transport runs separately.
 async function stageOutgoingFriendProof({ storage, input, envelopeId, expectedPairRevision, authorityExpiresAtMs,
   sealPacket, requireCurrent, routeBinding, directConsentRoute, requireSelectedConsentRoute = false,
-  allowInitialReturnSelection = false, localDeviceId, readPendingDeadline, now = Date.now }) {
+  allowInitialReturnSelection = false, localDeviceId, readPendingDeadline, temporaryRoom, now = Date.now }) {
   const proof = exactProof(input.type, input.proof);
   const scope = Object.freeze({ localProfileId: input.localProfileId, peerProfileId: input.peerProfileId,
     type: input.type, requestId: proof.requestId });
@@ -174,12 +175,18 @@ async function stageOutgoingFriendProof({ storage, input, envelopeId, expectedPa
       crossable: scope.type === 'request' && request.status === 'pending', expiresAtMs, ciphertext: ciphertext.toString('base64url'),
       routeBinding,
     }));
-    if (status === 'friends' && canStageConsent && (requireSelectedConsentRoute || selectedConsentRoute)) {
+    if (status === 'friends' && canStageConsent && (temporaryRoom || requireSelectedConsentRoute || selectedConsentRoute)) {
       const nowMs = now();
-      const locator = await readFirstContactReturnFromTransaction(tx, { ...scope, direction: 'incoming', localDeviceId }, nowMs);
-      if (locator && firstContactReturnBinding(locator) === routeBinding) {
-        await stageAcceptedConsentFromTransaction(tx, { selectedRoute: selectedConsentRoute, requireSelectedConsentRoute,
-          allowInitialReturnSelection, locator, proof, pair: transition.next.pair, nowMs, expiresAtMs });
+      const locator = await readFirstContactReturnFromTransaction(tx, { ...scope, direction: 'incoming', localDeviceId,
+        ...(temporaryRoom && { temporaryRoom }) }, nowMs);
+      const exact = locator && firstContactReturnBinding(locator) === routeBinding;
+      if (temporaryRoom && (!exact || !await stageTemporaryAcceptedConsentFromTransaction(tx, {
+        locator, proof, pair: transition.next.pair, nowMs, expiresAtMs,
+      }))) throw new Error('Temporary Friends consent could not be staged');
+      if (!temporaryRoom && exact) {
+        const consent = { locator, proof, pair: transition.next.pair, nowMs, expiresAtMs };
+        await stageAcceptedConsentFromTransaction(tx, { ...consent, selectedRoute: selectedConsentRoute,
+          requireSelectedConsentRoute, allowInitialReturnSelection });
       }
     }
     if (!live(commitDeadline)) throw new Error('Friends authority expired before staging completed');
