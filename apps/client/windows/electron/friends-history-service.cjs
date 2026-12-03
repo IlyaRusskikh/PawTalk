@@ -2010,7 +2010,13 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       await new Promise(resolve => setImmediate(resolve));
       await drainFriendResolutions({ ...scope,
         listPendingResolutions: input => provider.listPendingResolutions(input),
-        submitResolution: input => provider.submitResolution(input),
+        async submitResolution(input) {
+          const result = await provider.submitResolution(input);
+          if (input.crossed && result?.status === 'relay-accepted' && scope.requireCurrent()) {
+            lease.acceptedConsent?.wake();
+          }
+          return result;
+        },
         consumeWake() {
           const pending = lifecycle.pending;
           lifecycle.pending = false;
@@ -2046,6 +2052,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         try {
           const result = await worker.resume({ requestId: intent.requestId, signal });
           if (result?.status === 'relay-accepted' && requireCurrent()) {
+            wakeRequestOutbox(lease, epoch);
             lease.requestResponseReceiver?.wake();
             if (onTimelineChanged) {
               void Promise.resolve().then(() => { if (requireCurrent()) return onTimelineChanged(); }).catch(() => {});
@@ -2144,6 +2151,10 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
                 (hasMore !== undefined && typeof hasMore !== 'boolean')) throw new Error('Invalid Friends receive result');
             if (!requireCurrent()) break;
             if (committed > 0) {
+              if (slot === 'firstContactReceiver') {
+                wakeRequestOutbox(lease, epoch);
+                lease.requestResponseReceiver?.wake();
+              }
               for (const notify of [onTimelineChanged, onBadgeChanged]) {
                 if (notify) void Promise.resolve().then(() => { if (requireCurrent()) return notify(); }).catch(() => {});
               }
@@ -2258,8 +2269,8 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
             try {
               const result = await actions.receiveResolution({ ...scope, peerId: peerProfileId, requestId });
               if (result?.status !== 'committed' || !requireCurrent()) continue;
-              invalidateRelationship(peerProfileId);
-              if (result.decision === 'friends') lease.acceptedConsent?.wake();
+              if (result.decision !== 'crossed-consent') invalidateRelationship(peerProfileId);
+              if (result.decision === 'friends' || result.decision === 'crossed-consent') lease.acceptedConsent?.wake();
               committed++;
             } catch {
               // A single unavailable return route cannot delay other responses.
@@ -3363,6 +3374,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         current.fileOutbox?.worker?.wake();
         current.interactiveOutbox?.worker?.wake();
         current.firstContactOutbox?.wake();
+        wakeRequestOutbox(current, epoch);
         current.firstContactReceiver?.wake();
         current.requestResponseReceiver?.wake();
         current.alternateConsentWorker?.wake();

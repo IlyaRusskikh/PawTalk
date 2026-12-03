@@ -3,7 +3,7 @@
 const { readAuthenticatedFriendResolutionRoute } = require('./dm-relay-mailbox.cjs');
 const { loadFirstContactReturn } = require('./friends-first-contact-return.cjs');
 const { listPendingFriendResolutions } = require('./friends-proof-outbox.cjs');
-const { stageFirstContactResolution } = require('./friends-first-contact-resolution-send.cjs');
+const { readStagedFirstContactResolution, stageFirstContactResolution } = require('./friends-first-contact-resolution-send.cjs');
 const { createFirstContactResolutionTransport } = require('./friends-first-contact-resolution-transport.cjs');
 const { friendsProfileIdForRoot } = require('./friends-root-public.cjs');
 
@@ -95,8 +95,16 @@ function createFriendsRequestActions({ api, getLocalIdentity, issueResolution, a
   // Sending after staging requires a separate current lease. No old renderer
   // confirmation or pending-pair revision authorizes the transport.
   function submitResolution(input) {
-    return run(input, 'send', ({ peerProfileId, requestId, signal, ...context }) =>
-      createFirstContactResolutionTransport(context).submit({ peerProfileId, requestId, signal }));
+    return run(input, 'send', async ({ locator, peerProfileId, requestId, signal, withCurrent, ...context }) => {
+      if (input.crossed === true && requireSelectedConsentRoute) {
+        const staged = await withCurrent(locator, async () => {
+          if (await readStagedFirstContactResolution({ ...context, peerProfileId, requestId })) return { status: 'already-staged' };
+          return stageFirstContactResolution({ ...context, peerProfileId, requestId, issueResolution, kind: 'accept', crossed: true });
+        });
+        if (!['staged', 'already-staged'].includes(staged?.status)) return { status: 'unavailable' };
+      }
+      return createFirstContactResolutionTransport({ ...context, withCurrent }).submit({ peerProfileId, requestId, signal });
+    });
   }
 
   function receiveResolution(input) {
@@ -111,7 +119,7 @@ function createFriendsRequestActions({ api, getLocalIdentity, issueResolution, a
       return { items: [], nextCursor: null };
     }
     return listPendingFriendResolutions({ storage: store, localProfileId: profileId, localDeviceId: identity.local.deviceId,
-      nowMs: now(), cursor });
+      nowMs: now(), cursor, includeCrossed: requireSelectedConsentRoute });
   }
 
   return Object.freeze({ resolveRequest, submitResolution, receiveResolution, listPendingResolutions });

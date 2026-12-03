@@ -7,7 +7,8 @@ const { markStagedFirstContactResolutionRelayAccepted, readStagedFirstContactRes
   readStagedFirstContactResolutionFromTransaction } =
   require('./friends-first-contact-resolution-send.cjs');
 const { commitFirstContactResolutionPacket, createFirstContactResolutionOpener, loadFirstContactResolutionState,
-  readFirstContactResolutionPair, readFirstContactResolutionStateFromTransaction, markFirstContactResolutionAcknowledged } =
+  readFirstContactResolutionPair, readCrossedResolution,
+  readFirstContactResolutionStateFromTransaction, markFirstContactResolutionAcknowledged } =
   require('./friends-first-contact-resolution-inbox.cjs');
 
 const isId = value => typeof value === 'string' && value.length === 64 && !/[^a-f0-9]/.test(value);
@@ -136,7 +137,13 @@ function createFirstContactResolutionTransport({ storage, mailbox, local, localR
               if (!current || !['accepted', 'declined'].includes(current.request.status)) throw new ResolutionAuthorizationLost();
               const exact = await readFirstContactResolutionStateFromTransaction(tx, { ...exactScope, nowMs: readTime() });
               if (!exact || exact.digest !== receipt.digest || exact.expiresAtMs !== receipt.expiresAtMs ||
-                  !live() || readTime() >= Math.min(receipt.expiresAtMs, current.request.expiresAtMs)) throw new ResolutionAuthorizationLost();
+                  exact.episodeId !== receipt.episodeId || exact.selectionRevision !== receipt.selectionRevision) throw new ResolutionAuthorizationLost();
+              const crossing = receipt.episodeId !== undefined && await readCrossedResolution(tx, { pair: current.snapshot.pair, locator,
+                nowMs: readTime(), episodeId: receipt.episodeId, selectionRevision: receipt.selectionRevision });
+              if ((receipt.episodeId !== undefined && !crossing) || !live() ||
+                  readTime() >= Math.min(receipt.expiresAtMs, current.request.expiresAtMs, crossing?.expiresAtMs ?? Infinity)) {
+                throw new ResolutionAuthorizationLost();
+              }
               start();
             }) });
           const acknowledged = await fenced(() => markFirstContactResolutionAcknowledged({ ...exactScope,
@@ -157,7 +164,10 @@ function createFirstContactResolutionTransport({ storage, mailbox, local, localR
       if (existing) return settle({ status: 'duplicate' }, existing);
       const packet = await mailbox.fetchFriendResolution({ requestId }, { signal, withSend: start => fencedTransaction(async tx => {
         const current = await readFirstContactResolutionPair(tx, pairs, locator, readTime);
-        if (!current || current.request.status !== 'pending' || !live() || readTime() >= current.request.expiresAtMs) throw new ResolutionAuthorizationLost();
+        const crossed = current?.request.status === 'accepted' && await readCrossedResolution(tx,
+          { pair: current.snapshot.pair, locator, nowMs: readTime() });
+        if (!current || (current.request.status !== 'pending' && !crossed) || !live() ||
+            readTime() >= Math.min(current.request.expiresAtMs, crossed?.expiresAtMs ?? Infinity)) throw new ResolutionAuthorizationLost();
         start();
       }) });
       const result = await fenced(() => commitFirstContactResolutionPacket({ ...exactScope, localRoot,

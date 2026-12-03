@@ -1,11 +1,12 @@
 'use strict';
 
 const { createDMSignalBinding } = require('./dm-signal-binding.cjs');
+const { readCrossedConsent } = require('./friends-crossed-consent.cjs');
 const { firstContactReturnBinding, loadFirstContactReturn, readFirstContactReturnFromTransaction } =
   require('./friends-first-contact-return.cjs');
 const { encodeFirstContactResolutionPacket } = require('./friends-first-contact-resolution-inbox.cjs');
 const { FriendsPairStore } = require('./friends-pair-store.cjs');
-const { markFriendResolutionRelayAccepted, readOutgoingFriendPacketFromTransaction, stageOutgoingFriendProof } =
+const { markFriendResolutionRelayAccepted, readOutgoingFriendPacketFromTransaction, stageCrossedFriendResolution, stageOutgoingFriendProof } =
   require('./friends-proof-outbox.cjs');
 const { friendsProfileIdForRoot } = require('./friends-root-public.cjs');
 
@@ -26,11 +27,13 @@ function outboxScope(locator) {
 // entire write. Signing and other preflight work runs before the writer opens.
 async function stageFirstContactResolution({ storage, api, local, localRoot, peerProfileId, requestId, kind,
   expectedPairRevision, issueResolution, authorizePending, authorityExpiresAtMs, requireCurrent, policy,
-  maximumRequests, directConsentRoute, requireSelectedConsentRoute, allowInitialReturnSelection,
+  maximumRequests, directConsentRoute, requireSelectedConsentRoute, allowInitialReturnSelection, crossed = false,
   now = Date.now, bindSignal = createDMSignalBinding }) {
   if (![local?.profileId, local?.deviceId, peerProfileId, requestId].every(isId) || local.profileId === peerProfileId ||
       friendsProfileIdForRoot(localRoot) !== local.profileId ||
-      !['accept', 'decline'].includes(kind) || !Number.isSafeInteger(expectedPairRevision) || expectedPairRevision < 1 ||
+      !['accept', 'decline'].includes(kind) ||
+      (crossed ? kind !== 'accept' || requireSelectedConsentRoute !== true
+        : !Number.isSafeInteger(expectedPairRevision) || expectedPairRevision < 1) ||
       !isTime(authorityExpiresAtMs) || typeof issueResolution !== 'function' || typeof requireCurrent !== 'function') {
     return { status: 'invalid-resolution' };
   }
@@ -55,10 +58,15 @@ async function stageFirstContactResolution({ storage, api, local, localRoot, pee
   if (!live()) return { status: 'authority-expired' };
 
   const pairs = new FriendsPairStore({ storage, localProfileId: receiver.profileId });
-  const snapshot = await pairs.readPair(receiver.profileId, peerProfileId);
-  if (snapshot?.pair.revision !== expectedPairRevision) return { status: 'storage-conflict' };
+  const { snapshot, automatic } = await storage.transaction(async tx => {
+    const snapshot = await pairs.readPairFromTransaction(tx, receiver.profileId, peerProfileId);
+    const automatic = crossed && await readCrossedConsent(tx, { pair: snapshot?.pair, locator, nowMs: readTime() });
+    return { snapshot, automatic };
+  });
+  if (crossed ? !automatic : snapshot?.pair.revision !== expectedPairRevision) return { status: 'storage-conflict' };
   const request = snapshot.pair.requests.find(row => row.requestId === requestId && row.requestDigest === locator.requestDigest &&
-    row.senderProfileId === peerProfileId && row.recipientProfileId === receiver.profileId && row.status === 'pending' &&
+    row.senderProfileId === peerProfileId && row.recipientProfileId === receiver.profileId &&
+    row.status === (crossed ? 'accepted' : 'pending') &&
     row.expiresAtMs > observedAt);
   if (snapshot.peerRoot !== locator.peerRoot || snapshot.pair.blocked || !request) return { status: 'request-unavailable' };
 
@@ -75,27 +83,29 @@ async function stageFirstContactResolution({ storage, api, local, localRoot, pee
   if (!Buffer.from(publicKey.serialize()).equals(rawPeer)) return { status: 'invalid-resolution' };
   const bind = bindSignal({ api, local: receiver, peer: { profileId: peerProfileId, deviceId: locator.peerDeviceId, publicKey } });
   const packet = outboxScope(locator);
+  async function sealPacket({ tx, envelopeId, proof, episodeId }) {
+    if (!live()) throw new Error('First-contact response route expired');
+    const current = await readFirstContactReturnFromTransaction(tx, slot, observedAt);
+    if (!current || outboxScope(current).routeBinding !== packet.routeBinding || !live()) {
+      throw new Error('First-contact response route changed');
+    }
+    const plaintext = encodeFirstContactResolutionPacket(proof, episodeId);
+    if (!Buffer.isBuffer(plaintext)) throw new Error('Invalid first-contact response');
+    try {
+      const ciphertext = await bind(tx).encryptMessage({ senderProfileId: receiver.profileId, senderDeviceId: receiver.deviceId,
+        recipientProfileId: peerProfileId, recipientDeviceId: locator.peerDeviceId, envelopeId }, plaintext);
+      if (ciphertext[0] !== api.CiphertextMessageType.Whisper) throw new Error('First-contact response requires an established Signal session');
+      return ciphertext;
+    } finally {
+      plaintext.fill(0);
+    }
+  }
+  if (automatic) return stageCrossedFriendResolution({ storage, locator, localRoot, proof, requireCurrent: live,
+    expectedPairRevision: snapshot.pair.revision, episodeId: automatic.episodeId, authorityExpiresAtMs: deadline,
+    sealPacket, now: readTime });
   return stageOutgoingFriendProof({ storage, ...packet, expectedPairRevision, authorityExpiresAtMs: deadline, now: readTime,
     directConsentRoute, requireSelectedConsentRoute, allowInitialReturnSelection, localDeviceId: receiver.deviceId,
-    input: { ...packet.scope, localRoot, proof, policy, maximumRequests, authorizePending }, requireCurrent: live,
-    async sealPacket({ tx, envelopeId, proof }) {
-      if (!live()) throw new Error('First-contact response route expired');
-      const current = await readFirstContactReturnFromTransaction(tx, slot, observedAt);
-      if (!current || outboxScope(current).routeBinding !== packet.routeBinding || !live()) {
-        throw new Error('First-contact response route changed');
-      }
-      const plaintext = encodeFirstContactResolutionPacket(proof);
-      if (!Buffer.isBuffer(plaintext)) throw new Error('Invalid first-contact response');
-      try {
-        const ciphertext = await bind(tx).encryptMessage({ senderProfileId: receiver.profileId, senderDeviceId: receiver.deviceId,
-          recipientProfileId: peerProfileId, recipientDeviceId: locator.peerDeviceId, envelopeId }, plaintext);
-        if (ciphertext[0] !== api.CiphertextMessageType.Whisper) throw new Error('First-contact response requires an established Signal session');
-        return ciphertext;
-      } finally {
-        plaintext.fill(0);
-      }
-    },
-  });
+    input: { ...packet.scope, localRoot, proof, policy, maximumRequests, authorizePending }, requireCurrent: live, sealPacket });
 }
 
 // A restarted sender can recover exactly the sealed reply without signing or
@@ -112,6 +122,13 @@ async function readStagedFirstContactResolutionFromTransaction(tx, { storage, lo
   const locator = await readFirstContactReturnFromTransaction(tx, locatorScope(local, peerProfileId, requestId), at);
   if (!locator) return null;
   const packet = await readOutgoingFriendPacketFromTransaction(tx, { storage, ...outboxScope(locator), now: () => at });
+  if (packet?.episodeId !== undefined) {
+    const pairs = new FriendsPairStore({ storage, localProfileId: local.profileId });
+    const snapshot = await pairs.readPairFromTransaction(tx, local.profileId, peerProfileId);
+    const crossed = await readCrossedConsent(tx, { pair: snapshot?.pair, locator, nowMs: now() });
+    if (!crossed || crossed.episodeId !== packet.episodeId || crossed.selectionRevision !== packet.selectionRevision ||
+        now() >= Math.min(crossed.expiresAtMs, packet.expiresAtMs)) return null;
+  }
   return packet ? Object.freeze({ ...packet, locator }) : null;
 }
 

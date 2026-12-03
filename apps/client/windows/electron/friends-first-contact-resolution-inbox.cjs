@@ -3,10 +3,12 @@
 const { createHash } = require('node:crypto');
 const { createDMSignalBinding, DMSignalPacketRejected } = require('./dm-signal-binding.cjs');
 const { readDirectConsentRoute, stageAcceptedConsentFromTransaction } = require('./friends-accepted-consent.cjs');
+const { readCrossedConsent } = require('./friends-crossed-consent.cjs');
 const { readPrivateContactCardRoutes } = require('./friends-contact-card.cjs');
 const { readFirstContactReturnFromTransaction } = require('./friends-first-contact-return.cjs');
 const { FriendsPairStore } = require('./friends-pair-store.cjs');
 const { planPrivateFriendProof } = require('./friends-proof-service.cjs');
+const { verifyPrivateFriendResolution } = require('./friends-request-proof.cjs');
 const { friendsProfileIdForRoot } = require('./friends-root-public.cjs');
 
 const namespace = 'friends-resolution-inbox';
@@ -27,24 +29,26 @@ class RejectedResolutionPacket extends Error {
 
 class StaleResolutionSettlement extends Error {}
 
-function encodeFirstContactResolutionPacket(proof) {
+function encodeFirstContactResolutionPacket(proof, episodeId) {
   if (!proof || typeof proof !== 'object' || Array.isArray(proof) || Object.keys(proof).length !== proofFields.length ||
       !proofFields.every(field => Object.hasOwn(proof, field)) || !['accept', 'decline'].includes(proof.kind) ||
       ![proof.actorProfileId, proof.requestId, proof.requestDigest].every(isId) ||
       friendsProfileIdForRoot(proof.actorRoot) !== proof.actorProfileId || !isTime(proof.issuedAtMs) ||
-      typeof proof.signature !== 'string' || proof.signature.length !== 86) return null;
+      typeof proof.signature !== 'string' || proof.signature.length !== 86 ||
+      (episodeId !== undefined && (proof.kind !== 'accept' || !isId(episodeId)))) return null;
   const snapshot = Object.fromEntries(proofFields.map(field => [field, proof[field]]));
-  return Buffer.from(JSON.stringify({ version: 1, kind: 'friend-resolution', proof: snapshot }));
+  return Buffer.from(JSON.stringify({ version: episodeId === undefined ? 1 : 2, kind: 'friend-resolution', proof: snapshot,
+    ...(episodeId !== undefined && { episodeId }) }));
 }
 
 function readPacket(plaintext) {
   if (!Buffer.isBuffer(plaintext) || plaintext.length === 0 || plaintext.length > maxPlaintextBytes) return null;
   try {
     const packet = JSON.parse(utf8.decode(plaintext));
-    const canonical = encodeFirstContactResolutionPacket(packet?.proof);
+    const canonical = encodeFirstContactResolutionPacket(packet?.proof, packet?.episodeId);
     if (!canonical) return null;
     try {
-      return plaintext.equals(canonical) ? packet.proof : null;
+      return plaintext.equals(canonical) ? packet : null;
     } finally {
       canonical.fill(0);
     }
@@ -68,20 +72,22 @@ function exactRouteDigest(route) {
   return exact && isId(exact.generationId) ? createHash('sha256').update(JSON.stringify(exact)).digest('hex') : null;
 }
 
-function encodeReceipt({ localDeviceId, peerDeviceId, envelopeId, expiresAtMs, routeDigest, digest }) {
-  return Buffer.from(JSON.stringify({ version: 1, localDeviceId, peerDeviceId, envelopeId, expiresAtMs, routeDigest, digest }));
+function encodeReceipt({ localDeviceId, peerDeviceId, envelopeId, expiresAtMs, routeDigest, digest, episodeId, selectionRevision }) {
+  return Buffer.from(JSON.stringify({ version: episodeId === undefined ? 1 : 2, localDeviceId, peerDeviceId, envelopeId,
+    expiresAtMs, routeDigest, digest, ...(episodeId !== undefined && { episodeId, selectionRevision }) }));
 }
 
 function readReceipt(raw) {
   if (raw === null) return null;
-  if (!Buffer.isBuffer(raw) || raw.length > 512) throw new Error('Invalid first-contact resolution receipt');
+  if (!Buffer.isBuffer(raw) || raw.length > 640) throw new Error('Invalid first-contact resolution receipt');
   let receipt;
   try {
     receipt = JSON.parse(utf8.decode(raw));
   } catch {
     throw new Error('Invalid first-contact resolution receipt');
   }
-  if (receipt?.version !== 1 || ![receipt.localDeviceId, receipt.peerDeviceId, receipt.envelopeId, receipt.routeDigest, receipt.digest].every(isId) ||
+  if ((receipt?.version !== 1 && (receipt?.version !== 2 || !isId(receipt?.episodeId) || !isTime(receipt.selectionRevision))) ||
+      ![receipt.localDeviceId, receipt.peerDeviceId, receipt.envelopeId, receipt.routeDigest, receipt.digest].every(isId) ||
       !isTime(receipt.expiresAtMs) || !raw.equals(encodeReceipt(receipt))) throw new Error('Invalid first-contact resolution receipt');
   return receipt;
 }
@@ -99,6 +105,14 @@ async function readFirstContactResolutionPair(tx, pairs, locator, now) {
   const request = snapshot.pair.requests.find(row => row.requestId === requestId && row.requestDigest === requestDigest &&
     row.senderProfileId === localProfileId && row.recipientProfileId === peerProfileId && row.expiresAtMs > at);
   return request ? { snapshot, request } : null;
+}
+
+async function readCrossedResolution(tx, { pair, locator, nowMs, episodeId, selectionRevision }) {
+  const crossing = await readCrossedConsent(tx, { pair, locator, nowMs });
+  return crossing?.request?.requestId === locator.requestId && crossing.request.requestDigest === locator.requestDigest &&
+    isId(crossing.episodeId) && isTime(crossing.selectionRevision) && isTime(crossing.expiresAtMs) && nowMs < crossing.expiresAtMs &&
+    (episodeId === undefined || crossing.episodeId === episodeId) &&
+    (selectionRevision === undefined || crossing.selectionRevision === selectionRevision) ? crossing : null;
 }
 
 async function readStoredReceipt(tx, key) {
@@ -150,9 +164,11 @@ async function commitFirstContactResolutionPacket({
       typeof requireCurrent !== 'function' || typeof now !== 'function') return { status: 'invalid-packet' };
 
   let observedAt = 0;
+  let commitDeadline = expiresAtMs;
+  let crossedCommit = false;
   function requireLive() {
     const time = now();
-    if (requireCurrent() !== true || !isTime(time) || time < observedAt || time >= expiresAtMs) {
+    if (requireCurrent() !== true || !isTime(time) || time < observedAt || time >= commitDeadline) {
       throw new RejectedResolutionPacket({ status: 'authority-expired' });
     }
     observedAt = time;
@@ -178,24 +194,44 @@ async function commitFirstContactResolutionPacket({
         return { status: 'resolution-unavailable' };
       }
       const current = await readFirstContactResolutionPair(tx, pairs, locator, requireLive);
-      if (!current || current.request.status !== 'pending' || expiresAtMs > current.request.expiresAtMs) {
+      if (!current || !['pending', 'accepted'].includes(current.request.status) || expiresAtMs > current.request.expiresAtMs) {
         return { status: 'resolution-unavailable' };
       }
       const { snapshot, request } = current;
+      if (request.status === 'accepted' && !await readCrossedResolution(tx, { pair: snapshot.pair, locator, nowMs: requireLive() })) {
+        return { status: 'resolution-unavailable' };
+      }
       const address = Object.freeze({ senderProfileId: peerProfileId, senderDeviceId: peerDeviceId,
         recipientProfileId: localProfileId, recipientDeviceId: localDeviceId, envelopeId });
-      let proof;
+      let packet;
       const plaintext = await openPacket({ tx, address, ciphertext: bytes, peerSignalPublicKey: locator.peerSignalPublicKey });
       try {
         requireLive();
-        proof = readPacket(plaintext);
+        packet = readPacket(plaintext);
       } finally {
         if (Buffer.isBuffer(plaintext)) plaintext.fill(0);
       }
+      const { proof, episodeId } = packet ?? {};
       if (!proof || proof.requestId !== requestId || proof.requestDigest !== request.requestDigest ||
           proof.actorProfileId !== peerProfileId || proof.actorRoot !== locator.peerRoot) {
         throw new RejectedResolutionPacket({ status: 'invalid-packet' });
       }
+      if (episodeId !== undefined) {
+        const verified = await verifyPrivateFriendResolution({ request, proof, pinnedActorRoot: locator.peerRoot, nowMs: requireLive() });
+        if (verified.status !== 'verified') throw new RejectedResolutionPacket({ status: 'invalid-packet' });
+        if (request.status === 'pending') throw new RejectedResolutionPacket({ status: 'crossed-consent-deferred' });
+        const crossing = await readCrossedResolution(tx, { pair: snapshot.pair, locator, nowMs: requireLive(), episodeId });
+        if (!crossing) throw new RejectedResolutionPacket({ status: 'resolution-unavailable' });
+        crossedCommit = true;
+        commitDeadline = Math.min(commitDeadline, crossing.expiresAtMs);
+        const staged = await stageAcceptedConsentFromTransaction(tx, { requireSelectedConsentRoute: true, locator, proof,
+          pair: snapshot.pair, nowMs: requireLive(), expiresAtMs: commitDeadline, episodeId });
+        if (staged !== true) throw new RejectedResolutionPacket({ status: 'resolution-unavailable' });
+        await tx.insertState(namespace, key, encodeReceipt({ ...scope, digest, episodeId, selectionRevision: crossing.selectionRevision }));
+        requireLive();
+        return { status: 'committed', decision: 'crossed-consent' };
+      }
+      if (request.status !== 'pending') throw new RejectedResolutionPacket({ status: 'resolution-unavailable' });
       const { status, transition } = await planPrivateFriendProof({
         store: { readPair: () => snapshot }, localProfileId, localRoot, peerProfileId, actorProfileId: peerProfileId,
         nowMs: observedAt, policy, maximumRequests, authorizePending, type: 'resolution', proof,
@@ -214,7 +250,7 @@ async function commitFirstContactResolutionPacket({
       }
       requireLive();
       return { status: 'committed', decision: status };
-    });
+    }, () => { if (crossedCommit) requireLive(); });
   } catch (error) {
     if (error instanceof RejectedResolutionPacket) return error.result;
     if (error instanceof DMSignalPacketRejected) {
@@ -236,7 +272,8 @@ async function readResolutionState(tx, scope, nowMs) {
   const receipt = await readStoredReceipt(tx, key);
   if (!receipt || nowMs >= receipt.expiresAtMs ||
       !sameReceiptScope(receipt, { ...scope, expiresAtMs: expiresAtMs ?? receipt.expiresAtMs })) return null;
-  return { digest: receipt.digest, expiresAtMs: receipt.expiresAtMs, acknowledged: await readAcknowledged(tx, key, receipt) };
+  return { digest: receipt.digest, expiresAtMs: receipt.expiresAtMs, acknowledged: await readAcknowledged(tx, key, receipt),
+    ...(receipt.episodeId !== undefined && { episodeId: receipt.episodeId, selectionRevision: receipt.selectionRevision }) };
 }
 
 async function readFirstContactResolutionStateFromTransaction(tx, { nowMs, ...input }) {
@@ -287,4 +324,5 @@ async function markFirstContactResolutionAcknowledged({ storage, route, requireC
 
 module.exports = { commitFirstContactResolutionPacket, createFirstContactResolutionOpener,
   encodeFirstContactResolutionPacket, loadFirstContactResolutionReceipt, loadFirstContactResolutionState,
-  readFirstContactResolutionStateFromTransaction, readFirstContactResolutionPair, markFirstContactResolutionAcknowledged };
+  readFirstContactResolutionStateFromTransaction, readFirstContactResolutionPair, readCrossedResolution,
+  markFirstContactResolutionAcknowledged };

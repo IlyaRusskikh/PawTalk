@@ -2,9 +2,11 @@
 
 const { createHash } = require('node:crypto');
 const { readDirectConsentRoute, stageAcceptedConsentFromTransaction } = require('./friends-accepted-consent.cjs');
+const { crossedConsentAnchor, readCrossedConsent } = require('./friends-crossed-consent.cjs');
 const { firstContactReturnBinding, readFirstContactReturnFromTransaction } = require('./friends-first-contact-return.cjs');
 const { FriendsPairStore } = require('./friends-pair-store.cjs');
 const { planPrivateFriendProof } = require('./friends-proof-service.cjs');
+const { verifyPrivateFriendResolution } = require('./friends-request-proof.cjs');
 
 const namespace = 'friends-proof-outbox';
 const relayAcceptedNamespace = 'friends-resolution-accepted';
@@ -39,17 +41,21 @@ function exactProof(type, input) {
 }
 
 function encode(record) {
-  const { envelopeId, proofDigest, requestDigest, revision, crossable, expiresAtMs, ciphertext, routeBinding } = record;
-  return Buffer.from(JSON.stringify({ version: routeBinding === undefined ? 1 : 2,
+  const { envelopeId, proofDigest, requestDigest, revision, crossable, expiresAtMs, ciphertext, routeBinding,
+    episodeId, selectionRevision } = record;
+  return Buffer.from(JSON.stringify({ version: episodeId !== undefined ? 3 : routeBinding === undefined ? 1 : 2,
     envelopeId, proofDigest, requestDigest, revision, crossable, expiresAtMs, ciphertext,
-    ...(routeBinding === undefined ? {} : { routeBinding }) }));
+    ...(routeBinding === undefined ? {} : { routeBinding }), ...(episodeId !== undefined && { episodeId, selectionRevision }) }));
 }
 
 function readRecord(raw) {
   if (raw === null) return null;
   const record = JSON.parse(raw.toString('utf8'));
-  const { envelopeId, proofDigest, requestDigest, revision, crossable, expiresAtMs, ciphertext, routeBinding } = record ?? {};
-  const versionValid = routeBinding === undefined ? record?.version === 1 : record?.version === 2 && isId(routeBinding);
+  const { envelopeId, proofDigest, requestDigest, revision, crossable, expiresAtMs, ciphertext, routeBinding,
+    episodeId, selectionRevision } = record ?? {};
+  const versionValid = episodeId !== undefined
+    ? record.version === 3 && isId(routeBinding) && isId(episodeId) && isTime(selectionRevision) && crossable === false
+    : routeBinding === undefined ? record?.version === 1 : record?.version === 2 && isId(routeBinding);
   if (!versionValid || !isId(envelopeId) || !isId(proofDigest) || !isId(requestDigest) ||
       !isTime(revision) || typeof crossable !== 'boolean' || !isTime(expiresAtMs) ||
       typeof ciphertext !== 'string' || ciphertext.length > Math.ceil(maxCiphertextBytes * 4 / 3)) {
@@ -58,7 +64,8 @@ function readRecord(raw) {
   const bytes = Buffer.from(ciphertext, 'base64url');
   if (bytes.length === 0 || bytes.length > maxCiphertextBytes || bytes.toString('base64url') !== ciphertext ||
       !raw.equals(encode(record))) throw new Error('Invalid Friends outbox record');
-  return { envelopeId, proofDigest, requestDigest, revision, crossable, expiresAtMs, ciphertext: bytes, routeBinding };
+  return { envelopeId, proofDigest, requestDigest, revision, crossable, expiresAtMs, ciphertext: bytes, routeBinding,
+    ...(episodeId !== undefined && { episodeId, selectionRevision }) };
 }
 
 function packetDeadline(record, snapshot, scope, nowMs) {
@@ -182,6 +189,63 @@ async function stageOutgoingFriendProof({ storage, input, envelopeId, expectedPa
   });
 }
 
+// Both request transitions have already committed. This response only stages
+// a signed consent context and its encrypted bytes at that existing revision.
+async function stageCrossedFriendResolution({ storage, locator, localRoot, expectedPairRevision, episodeId, proof: input,
+  requireCurrent, authorityExpiresAtMs, sealPacket, now }) {
+  const { requestId, localProfileId, peerProfileId } = locator;
+  const scope = { type: 'resolution', requestId, localProfileId, peerProfileId };
+  const key = outboxKey(scope);
+  const routeBinding = firstContactReturnBinding(locator);
+  const proof = exactProof('resolution', input);
+  const pairs = new FriendsPairStore({ storage, localProfileId });
+  let deadline = authorityExpiresAtMs;
+  let staged = false;
+  const live = () => {
+    const at = now();
+    return requireCurrent() === true && isTime(at) && at < deadline;
+  };
+  const fence = () => {
+    if (!live()) throw new Error('Crossed Friends consent authority expired');
+  };
+  return storage.transaction(async tx => {
+    if (!live()) return { status: 'authority-expired' };
+    const snapshot = await pairs.readPairFromTransaction(tx, localProfileId, peerProfileId);
+    if (snapshot?.pair.revision !== expectedPairRevision || snapshot.peerRoot !== locator.peerRoot) {
+      return { status: 'storage-conflict' };
+    }
+    const crossed = await readCrossedConsent(tx, { pair: snapshot.pair, locator, nowMs: now() });
+    if (!crossed || crossed.episodeId !== episodeId || locator.direction !== 'incoming' || proof.kind !== 'accept') {
+      return { status: 'request-unavailable' };
+    }
+    deadline = Math.min(deadline, crossed.expiresAtMs);
+    const existing = readRecord(await tx.getState(namespace, key));
+    if (existing) {
+      return existing.revision === expectedPairRevision && existing.routeBinding === routeBinding &&
+        existing.episodeId === episodeId && existing.selectionRevision === crossed.selectionRevision &&
+        existing.requestDigest === crossed.request.requestDigest && packetDeadline(existing, snapshot, scope, now()) !== null && live()
+        ? { status: 'already-staged', envelopeId: requestId } : { status: 'outbox-conflict' };
+    }
+    const signed = await verifyPrivateFriendResolution({ request: crossed.request, proof, pinnedActorRoot: localRoot, nowMs: now() });
+    if (signed.status !== 'verified' || proof.actorProfileId !== localProfileId || !live()) return { status: 'invalid-resolution' };
+    const expiresAtMs = crossed.expiresAtMs;
+    if (!await stageAcceptedConsentFromTransaction(tx, { locator, proof, pair: snapshot.pair,
+      requireSelectedConsentRoute: true, episodeId, nowMs: now(), expiresAtMs })) return { status: 'route-unavailable' };
+    fence();
+    const ciphertext = await sealPacket({ tx, ...scope, envelopeId: requestId, proof, expiresAtMs, episodeId });
+    if (!Buffer.isBuffer(ciphertext) || ciphertext.length === 0 || ciphertext.length > maxCiphertextBytes) {
+      throw new Error('Invalid encrypted crossed Friends response');
+    }
+    const proofDigest = createHash('sha256').update(JSON.stringify(proof)).digest('hex');
+    await tx.insertState(namespace, key, encode({ envelopeId: requestId, proofDigest, requestDigest: proof.requestDigest,
+      revision: expectedPairRevision, crossable: false, expiresAtMs, ciphertext: ciphertext.toString('base64url'),
+      routeBinding, episodeId, selectionRevision: crossed.selectionRevision }));
+    staged = true;
+    fence();
+    return { status: 'staged', envelopeId: requestId };
+  }, () => { if (staged) fence(); });
+}
+
 // Return only the exact durable packet for a still-current local pair revision.
 // The transport must hold and revalidate its own live admission before sending.
 async function readOutgoingFriendPacketFromTransaction(tx, { storage, scope, envelopeId, routeBinding, now = Date.now }) {
@@ -194,7 +258,8 @@ async function readOutgoingFriendPacketFromTransaction(tx, { storage, scope, env
   const snapshot = await store.readPairFromTransaction(tx, localProfileId, peerProfileId);
   const expiresAtMs = packetDeadline(record, snapshot, scope, now());
   if (expiresAtMs === null) return null;
-  return { envelopeId, ciphertext: record.ciphertext, expiresAtMs };
+  return { envelopeId, ciphertext: record.ciphertext, expiresAtMs,
+    ...(record.episodeId !== undefined && { episodeId: record.episodeId, selectionRevision: record.selectionRevision }) };
 }
 
 async function readOutgoingFriendPacket(args) {
@@ -205,7 +270,7 @@ function resolutionAcceptanceMarker(record) {
   return Buffer.from(record.proofDigest + record.routeBinding, 'hex');
 }
 
-async function listPendingFriendResolutions({ storage, localProfileId, localDeviceId, nowMs, cursor = null }) {
+async function listPendingFriendResolutions({ storage, localProfileId, localDeviceId, nowMs, cursor = null, includeCrossed = false }) {
   const resume = cursor && typeof cursor === 'object' ? cursor : null;
   if (!isId(localProfileId) || !isId(localDeviceId) || !isTime(nowMs) ||
       (resume ? !isId(resume.peerProfileId) || (resume.afterRequestId !== '' && !isId(resume.afterRequestId))
@@ -234,18 +299,29 @@ async function listPendingFriendResolutions({ storage, localProfileId, localDevi
         const scope = { localProfileId, peerProfileId, requestId, type: 'resolution' };
         const key = outboxKey(scope);
         const record = readRecord(await tx.getState(namespace, key));
-        if (!record?.routeBinding || record.envelopeId !== requestId || record.requestDigest !== requestDigest ||
-            packetDeadline(record, snapshot, scope, nowMs) === null) continue;
+        if (record && (!record.routeBinding || record.envelopeId !== requestId || record.requestDigest !== requestDigest ||
+            packetDeadline(record, snapshot, scope, nowMs) === null)) continue;
+        if (!record && (!includeCrossed || status !== 'accepted' ||
+            crossedConsentAnchor(snapshot.pair, nowMs)?.request.requestId !== requestId)) continue;
         const accepted = await tx.getState(relayAcceptedNamespace, key);
         if (accepted !== null) {
-          if (!accepted.equals(resolutionAcceptanceMarker(record))) throw new Error('Invalid Friends response settlement');
+          if (!record?.routeBinding || !accepted.equals(resolutionAcceptanceMarker(record))) {
+            throw new Error('Invalid Friends response settlement');
+          }
           continue;
         }
         const locator = await readFirstContactReturnFromTransaction(tx, {
           direction: 'incoming', localProfileId, localDeviceId, peerProfileId, requestId,
         }, nowMs);
-        if (!locator || firstContactReturnBinding(locator) !== record.routeBinding) continue;
-        items.push({ peerProfileId, requestId, expiresAtMs: record.expiresAtMs });
+        if (!locator || (record && firstContactReturnBinding(locator) !== record.routeBinding)) continue;
+        if (!record || record.episodeId !== undefined) {
+          if (!includeCrossed) continue;
+          const crossed = await readCrossedConsent(tx, { pair: snapshot.pair, locator, nowMs });
+          if (!crossed || (record && (crossed.episodeId !== record.episodeId ||
+              crossed.selectionRevision !== record.selectionRevision))) continue;
+          items.push({ peerProfileId, requestId, expiresAtMs: Math.min(crossed.expiresAtMs, record?.expiresAtMs ?? Infinity),
+            crossed: true });
+        } else items.push({ peerProfileId, requestId, expiresAtMs: record.expiresAtMs });
         break;
       }
     }
@@ -269,5 +345,5 @@ async function markFriendResolutionRelayAccepted({ storage, localProfileId, peer
   });
 }
 
-module.exports = { stageOutgoingFriendProof, readOutgoingFriendPacket, readOutgoingFriendPacketFromTransaction,
+module.exports = { stageOutgoingFriendProof, stageCrossedFriendResolution, readOutgoingFriendPacket, readOutgoingFriendPacketFromTransaction,
   listPendingFriendResolutions, markFriendResolutionRelayAccepted };

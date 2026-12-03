@@ -1,6 +1,6 @@
 'use strict';
 
-const { readFirstContactResolutionStateFromTransaction } = require('./friends-first-contact-resolution-inbox.cjs');
+const { readFirstContactResolutionStateFromTransaction, readCrossedResolution } = require('./friends-first-contact-resolution-inbox.cjs');
 const { readFirstContactReturnFromTransaction } = require('./friends-first-contact-return.cjs');
 const { FriendsPairStore } = require('./friends-pair-store.cjs');
 
@@ -77,8 +77,13 @@ async function listIncomingFriendResolutions({ store, profileId, localDeviceId, 
           if (!locator || locator.requestDigest !== request.requestDigest || locator.peerRoot !== snapshot.peerRoot) continue;
           const receipt = await readFirstContactResolutionStateFromTransaction(tx, { ...scope, peerDeviceId: locator.peerDeviceId,
             envelopeId: request.requestId, route: locator.route, nowMs: requireLive() });
-          if (receipt?.acknowledged || (!receipt && request.status !== 'pending')) continue;
-          const expiresAtMs = Math.min(request.expiresAtMs, locator.expiresAtMs, receipt?.expiresAtMs ?? Infinity);
+          if (receipt?.acknowledged) continue;
+          const needsCrossedAuthority = receipt?.episodeId !== undefined || (!receipt && request.status === 'accepted');
+          const crossing = needsCrossedAuthority && await readCrossedResolution(tx, { pair: snapshot.pair, locator, nowMs: requireLive(),
+            episodeId: receipt?.episodeId, selectionRevision: receipt?.selectionRevision });
+          if ((needsCrossedAuthority && !crossing) || (!receipt && request.status !== 'pending' && !crossing)) continue;
+          const expiresAtMs = Math.min(request.expiresAtMs, locator.expiresAtMs, receipt?.expiresAtMs ?? Infinity,
+            crossing?.expiresAtMs ?? Infinity);
           if (expiresAtMs > requireLive()) items.push({ peerProfileId, requestId: request.requestId, expiresAtMs, pendingAck: !!receipt });
         }
       }

@@ -16,10 +16,11 @@ async function drainFriendResolutions({ store, profileId, signal, requireCurrent
     do {
       if (!requireCurrent()) return;
       const page = await listPendingResolutions({ store, profileId, signal, requireCurrent, cursor });
-      for (const { peerProfileId, requestId } of page.items) {
+      for (const { peerProfileId, requestId, crossed } of page.items) {
         if (!requireCurrent()) return;
         try {
-          const outcome = await submitResolution({ store, profileId, signal, requireCurrent, peerId: peerProfileId, requestId });
+          const outcome = await submitResolution({ store, profileId, signal, requireCurrent, peerId: peerProfileId, requestId,
+            ...(crossed === true && { crossed }) });
           retry ||= outcome?.status !== 'relay-accepted';
         } catch {
           if (!requireCurrent()) return;

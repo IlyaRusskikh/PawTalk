@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import acceptedConsent from '../electron/friends-accepted-consent.cjs';
+import crossedConsent from '../electron/friends-crossed-consent.cjs';
 import signalBinding from '../electron/dm-signal-binding.cjs';
 import transactional from '../electron/dm-transactional-state.cjs';
 import resolutionInbox from '../electron/friends-first-contact-resolution-inbox.cjs';
@@ -13,6 +14,7 @@ import resolutionScanner from '../electron/friends-resolution-inbox-worker.cjs';
 import returnStore from '../electron/friends-first-contact-return.cjs';
 import pairs from '../electron/friends-pair-store.cjs';
 import relaySelections from '../electron/friends-relay-selections.cjs';
+import { FriendsRelayAdmissions } from '../electron/friends-relay-admissions.cjs';
 import identity from '../electron/friends-root-public.cjs';
 import proofProtocol from '../electron/friends-request-proof.cjs';
 
@@ -37,9 +39,10 @@ function identityFixture() {
   return { root, privateKey, profileId: friendsProfileIdForRoot(root) };
 }
 
-function setup(kind = 'accept') {
-  const local = identityFixture();
-  const peer = identityFixture();
+function setup(kind = 'accept', localIsCanonical = false) {
+  let local = identityFixture();
+  let peer = identityFixture();
+  if (localIsCanonical && local.profileId > peer.profileId) [local, peer] = [peer, local];
   const request = { requestId: id(3), requestDigest: id(4), senderProfileId: local.profileId,
     recipientProfileId: peer.profileId, issuedAtMs: nowMs - 3000, expiresAtMs: nowMs + 20_000, status: 'pending' };
   const signed = preparePrivateFriendResolution({ request, kind, actorProfileId: peer.profileId,
@@ -293,6 +296,67 @@ test('native reverse acceptance requires protected exact selection and does not 
       assert.deepEqual(await revisions(), []);
     }
   });
+});
+
+test('v2 consent defers before crossing, verifies the exact episode without changing friendship, and holds the receipt to that selection', async t => {
+  const data = setup('accept', true);
+  const { input, proof, locator, snapshot } = data;
+  const { storage } = openStore(t, input.localProfileId);
+  const pairs = await seed(storage, data);
+  const [request] = snapshot.pair.requests;
+  const opposite = { ...request, requestId: id(12), requestDigest: id(13), senderProfileId: input.peerProfileId,
+    recipientProfileId: input.localProfileId, status: 'accepted' };
+  const crossed = { ...snapshot, pair: { ...snapshot.pair, revision: 2, changedAtMs: nowMs - 500, friendSinceMs: nowMs - 500,
+    requests: [{ ...request, status: 'accepted' }, opposite] } };
+  const { episodeId } = crossedConsent.crossedConsentAnchor(crossed.pair, nowMs);
+  const commit = async (bytes, patch = {}) => {
+    const opened = openPacketFixture(data, bytes);
+    const result = await commitFirstContactResolutionPacket({ ...input, storage, openPacket: opened.openPacket, ...patch });
+    assert.equal(opened.wiped(), true);
+    return result;
+  };
+  const list = () => listIncomingFriendResolutions({ store: storage, profileId: input.localProfileId,
+    localDeviceId: input.localDeviceId, now: input.now, requireCurrent: input.requireCurrent });
+  const v2 = encodeFirstContactResolutionPacket(proof, episodeId);
+  assert.deepEqual(await commit(v2), { status: 'crossed-consent-deferred' });
+  await assertUncommitted(data, storage, pairs);
+
+  const selections = new FriendsRelaySelections({ storage, localProfileId: input.localProfileId });
+  const selection = { localDeviceId: input.localDeviceId, peerProfileId: input.peerProfileId, requireCurrent: input.requireCurrent };
+  assert.equal((await selections.select({ ...selection, route: input.route, expectedRevision: 0 })).status, 'selected');
+  const grantExpiry = nowMs + 7_000;
+  const admissions = new FriendsRelayAdmissions({ storage, profileId: input.localProfileId, clock: input.now });
+  assert.equal((await admissions.save({ result: { origin: input.route.origin, relayId: input.route.relayId,
+    generationId: input.route.generationId, fingerprint: input.route.tlsFingerprint, grantId: 'approved-crossed-route',
+    profileId: input.localProfileId, deviceId: input.localDeviceId, expiresAtMs: grantExpiry },
+  expectedRevision: 0, requireCurrent: input.requireCurrent })).status, 'saved');
+  await storage.transaction(async tx => {
+    assert.ok(await saveFirstContactReturnFromTransaction(tx, { ...locator, direction: 'incoming',
+      requestId: opposite.requestId, requestDigest: opposite.requestDigest }));
+    assert.ok(await pairs.compareAndSetPairFromTransaction(tx, input.localProfileId, input.peerProfileId, snapshot, crossed));
+  });
+  assert.deepEqual((await list()).items, [{ peerProfileId: input.peerProfileId, requestId: input.requestId,
+    expiresAtMs: grantExpiry, pendingAck: false }]);
+  assert.deepEqual(await commit(encodeFirstContactResolutionPacket(proof)), { status: 'resolution-unavailable' });
+  assert.deepEqual(await commit(encodeFirstContactResolutionPacket(proof, id(99))), { status: 'resolution-unavailable' });
+  await assertUncommitted({ ...data, snapshot: crossed }, storage, pairs);
+  assert.deepEqual(await commit(v2), { status: 'committed', decision: 'crossed-consent' });
+  assert.deepEqual(await pairs.readPair(input.localProfileId, input.peerProfileId), crossed);
+  assert.deepEqual(await resolutionInbox.loadFirstContactResolutionState({ ...input, storage }), {
+    digest: createHash('sha256').update(input.ciphertext).digest('hex'), expiresAtMs: input.expiresAtMs,
+    acknowledged: false, episodeId, selectionRevision: 1,
+  });
+  const [job] = await storage.transaction(tx => listPendingAcceptedConsentsFromTransaction(tx,
+    { storage, localProfileId: input.localProfileId, nowMs }));
+  assert.equal(job?.episodeId, episodeId);
+  assert.equal(job?.expiresAtMs, grantExpiry, 'local consent expires before the peer packet when the local grant does');
+  assert.deepEqual((await list()).items, [{ peerProfileId: input.peerProfileId, requestId: input.requestId,
+    expiresAtMs: grantExpiry, pendingAck: true }]);
+  assert.deepEqual(await commitFirstContactResolutionPacket({ ...input, storage,
+    openPacket: () => assert.fail('an exact retry must not advance the ratchet') }), { status: 'duplicate' });
+  assert.equal((await selections.select({ ...selection, route: { ...input.route, tlsFingerprint: id(17) }, expectedRevision: 1 })).status, 'selected');
+  assert.equal((await selections.select({ ...selection, route: input.route, expectedRevision: 2 })).status, 'selected');
+  assert.deepEqual((await list()).items, [], 'changing away and back cannot renew the saved episode acknowledgement');
 });
 
 test('invalid signed responses, revocation and receipt failure roll back the protected pair and ratchet', async t => {

@@ -53,7 +53,7 @@ function siblingConsentBinding(input, bootstrapRole) {
 
 function normalizeContext(entry, input) {
   const { localProfileId, peerProfileId, localDeviceId, peerDeviceId, requestId, requestDigest, acceptanceDigest,
-    returnBinding, pairRevision, friendSinceMs, expiresAtMs, direction, selectionRevision } = input ?? {};
+    returnBinding, pairRevision, friendSinceMs, expiresAtMs, direction, selectionRevision, episodeId } = input ?? {};
   const route = readPrivateContactCardRoutes([input?.route])?.[0];
   if (localProfileId !== entry.localProfileId || peerProfileId !== entry.peerProfileId ||
       localDeviceId !== entry.localDeviceId || peerDeviceId !== entry.peerDeviceId || requestId !== entry.offerRequestId ||
@@ -61,9 +61,11 @@ function normalizeContext(entry, input) {
   if (input.kind === 'sibling') return normalizeSiblingContext(input);
   if (input.kind !== undefined || ![requestDigest, acceptanceDigest, returnBinding].every(isId) ||
       ![pairRevision, friendSinceMs, expiresAtMs, selectionRevision].every(isTime) || expiresAtMs <= friendSinceMs ||
+      (episodeId !== undefined && !isId(episodeId)) ||
       !['incoming', 'outgoing'].includes(direction)) throw invalid();
   return Object.freeze({ localProfileId, peerProfileId, localDeviceId, peerDeviceId, requestId, requestDigest,
-    acceptanceDigest, returnBinding, pairRevision, friendSinceMs, expiresAtMs, direction, route, selectionRevision });
+    acceptanceDigest, returnBinding, pairRevision, friendSinceMs, expiresAtMs, direction, route, selectionRevision,
+    ...(episodeId !== undefined && { episodeId }) });
 }
 
 function directBinding(context, bootstrapRole) {

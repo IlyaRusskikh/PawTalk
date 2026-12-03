@@ -11,6 +11,10 @@ import siblingRequests from '../electron/friends-sibling-consent-request.cjs';
 import siblingIntents from '../electron/friends-sibling-consent-intent-store.cjs';
 import friendsPairs from '../electron/friends-pair-store.cjs';
 import friendsRoot from '../electron/friends-root-public.cjs';
+import { acceptedFriendsEpisode } from '../electron/friends-accepted-episode.cjs';
+import { FriendsRelayAdmissions } from '../electron/friends-relay-admissions.cjs';
+import { FriendsRelaySelections } from '../electron/friends-relay-selections.cjs';
+import { readFirstContactReturnFromTransaction, saveFirstContactReturnFromTransaction } from '../electron/friends-first-contact-return.cjs';
 
 const { trackFriendsConsentFromTransaction, queueFriendsConsentRevocationsFromTransaction, listFriendsConsentRevocations,
   readFriendsConsentRevocationFromTransaction, readFriendsTrackedConsentFromTransaction, settleFriendsConsentRevocationFromTransaction, acceptedConsentBinding,
@@ -217,6 +221,72 @@ function openSQLite(path = ':memory:', owner = localProfileId) {
     close() { db.close(); },
   }, owner);
 }
+
+test('a crossed job binds its exact episode, both live locators, selected route and expiry through durable tracking', async t => {
+  const storage = openSQLite();
+  t.after(() => storage.close());
+  const peerRoot = Buffer.alloc(32, 1).toString('base64url');
+  const peerProfileId = friendsProfileIdForRoot(peerRoot);
+  const pairs = new FriendsPairStore({ storage, localProfileId });
+  const friendSinceMs = nowMs - 20;
+  const requests = [
+    { requestId: id(50), requestDigest: id(51), senderProfileId: localProfileId, recipientProfileId: peerProfileId,
+      issuedAtMs: friendSinceMs - 1, expiresAtMs: nowMs + 1200, status: 'accepted' },
+    { requestId: id(52), requestDigest: id(53), senderProfileId: peerProfileId, recipientProfileId: localProfileId,
+      issuedAtMs: friendSinceMs - 1, expiresAtMs: nowMs + 900, status: 'accepted' },
+  ];
+  const pair = { localProfileId, peerProfileId, blocked: false, closedThroughMs: 0, revision: 1,
+    changedAtMs: friendSinceMs, friendSinceMs, requests };
+  assert.equal(await pairs.compareAndSetPair(localProfileId, peerProfileId, null, { peerRoot, peerTrust: 'tofu', pair }), true);
+  const episodeId = acceptedFriendsEpisode(pair, localProfileId, peerProfileId);
+  let locator = { direction: 'outgoing', localProfileId, localDeviceId, peerProfileId, peerDeviceId, peerRoot, route,
+    requestId: requests[0].requestId, requestDigest: requests[0].requestDigest, expiresAtMs: requests[0].expiresAtMs,
+    peerSignalPublicKey: Buffer.concat([Buffer.of(5), Buffer.alloc(32)]).toString('base64url') };
+  const opposite = { ...locator, direction: 'incoming', requestId: requests[1].requestId,
+    requestDigest: requests[1].requestDigest, expiresAtMs: requests[1].expiresAtMs };
+  const proof = { kind: 'accept', requestId: locator.requestId, requestDigest: locator.requestDigest, actorProfileId: peerProfileId };
+  const stage = changes => storage.transaction(tx => acceptedConsent.stageAcceptedConsentFromTransaction(tx, {
+    locator, proof, pair, nowMs, expiresAtMs: nowMs + 1000, episodeId, ...changes,
+  }));
+  const list = (at = nowMs) => storage.transaction(tx => acceptedConsent.listPendingAcceptedConsentsFromTransaction(tx, {
+    storage, localProfileId, peerProfileId, nowMs: at,
+  }));
+  await storage.transaction(tx => saveFirstContactReturnFromTransaction(tx, locator));
+  locator = await storage.transaction(tx => readFirstContactReturnFromTransaction(tx, locator, nowMs));
+  assert.equal(await stage(), false);
+  await storage.transaction(tx => saveFirstContactReturnFromTransaction(tx, opposite));
+  assert.equal(await stage(), false, 'a crossed job never creates an implicit route selection');
+  const requireCurrent = () => true;
+  const selections = new FriendsRelaySelections({ storage, localProfileId, clock: () => nowMs });
+  const selection = { localDeviceId, peerProfileId, route, requireCurrent };
+  assert.equal((await selections.select({ ...selection, expectedRevision: 0 })).status, 'selected');
+  const admissions = new FriendsRelayAdmissions({ storage, profileId: localProfileId, clock: () => nowMs });
+  const result = { ...route, fingerprint: route.tlsFingerprint, profileId: localProfileId, deviceId: localDeviceId,
+    grantId: 'approved-grant', expiresAtMs: nowMs + 800 };
+  delete result.tlsFingerprint;
+  assert.equal((await admissions.save({ result, expectedRevision: 0, requireCurrent })).status, 'saved');
+  assert.equal(await stage({ episodeId: id(88) }), false);
+  assert.equal(await stage(), true);
+  assert.equal(await stage(), true, 'an exact durable retransmission is safe to acknowledge');
+  assert.equal(await stage({ expiresAtMs: nowMs + 700 }), false, 'a changed deadline cannot reuse the same receipt');
+  const [job] = await list();
+  assert.equal(job.episodeId, episodeId);
+  assert.equal(job.selectionRevision, 1);
+  assert.equal(job.expiresAtMs, result.expiresAtMs);
+  assert.deepEqual(await list(job.expiresAtMs), []);
+  const binding = acceptedConsentBinding(localProfileId, job);
+  const digest = id(89);
+  const direct = { context: { localProfileId, ...job }, binding, pin: locator.peerSignalPublicKey,
+    authority: { grantId: result.grantId, grantRevision: 1, localRosterHead: id(90), peerRosterHead: id(91) } };
+  assert.equal(await track(storage, { localProfileId, job, digest, routeExpiresAtMs: job.expiresAtMs, nowMs, direct }), true);
+  const [tracked] = await listFriendsDirectRoutes({ storage, localProfileId, nowMs });
+  assert.equal(tracked.direct.context.episodeId, episodeId);
+  assert.equal(tracked.direct.binding, binding);
+  assert.equal((await selections.revoke({ ...selection, expectedRevision: 1 })).status, 'revoked');
+  assert.equal((await selections.select({ ...selection, expectedRevision: 2 })).status, 'selected');
+  assert.deepEqual(await list(), [], 'restoring the same route does not restore an old crossed choice');
+  assert.equal(await stage(), false);
+});
 
 function offer(number, overrides = {}) {
   return { localProfileId, job: { localDeviceId, peerProfileId, peerDeviceId, route, requestId: id(number + 1000) },
