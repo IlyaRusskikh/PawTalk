@@ -85,6 +85,10 @@ Previous local verification notes for `d69e7e7a` report that five native Windows
 
 Paw offers to prepare a page title for a saved draft with one supported HTTPS link. The explicit action contacts that site from the sender. The fetch checks the public DNS result and the selected TLS identity, does not follow redirects, and reads only bounded HTML for a literal title. The draft keeps its original body and appends one ordinary Markdown quote with the page title and host. The sender can remove that quote before sending, including after reopening the draft. The quote travels in the existing E2EE text envelope. Neither a new wire format nor a recipient fetch is needed. The protected native draft and renderer were tested with synthetic lookups. A separate local TLS test exercised the real HTTP transport and certificate checks.
 
+On `0edc91e8`, two Windows Electron profiles using Signal and SQLCipher established the same friendship through a pinned Go HTTPS Relay with JetStream. The live checks covered both requests being submitted first, the first request arriving before the second was queued, and the first request arriving while the second was already queued. A lost submit response reused the exact ciphertext after reopening storage. Retrying an acknowledgment after removing the contact preserved the removal. These runs used isolated profiles on matching development clients.
+
+The staggered request reuses the established Signal session. The Relay still requires the addressed one-time prekey claim and can observe the Signal envelope type. Request proofs stay encrypted. Earlier development clients reject this envelope type on the request path. Automatic direct Relay approval after crossing and installed acceptance remain open.
+
 Run the remaining scenarios on a disposable installed candidate with the approved providers and service policies:
 
 1. Start two Windows profiles, connect the selected Relay and accept a friendship. Send a message and attachment while the peer is offline. Reopen Paw and verify the inbox, history, receipt and exact retry after a lost response.
