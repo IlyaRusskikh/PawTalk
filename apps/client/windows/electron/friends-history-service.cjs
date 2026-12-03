@@ -172,17 +172,19 @@ function readRequest(request, operation) {
   const directory = operation === 'friends' || operation === 'requests' || operation === 'blocked';
   if (!request || typeof request !== 'object' || Array.isArray(request) ||
       Reflect.ownKeys(request).some(key => key !== 'cursor' && (!addressed || key !== 'peerId') &&
-        (operation !== 'friends' || key !== 'hiddenOnly') && (!directory || key !== 'query'))) return null;
+        (operation !== 'friends' || (key !== 'hiddenOnly' && key !== 'onlineOnly')) && (!directory || key !== 'query'))) return null;
   if (addressed && (typeof request.peerId !== 'string' || !profilePattern.test(request.peerId))) return null;
   const hiddenOnly = Object.hasOwn(request, 'hiddenOnly');
   if (hiddenOnly && request.hiddenOnly !== true) return null;
+  const onlineOnly = Object.hasOwn(request, 'onlineOnly');
+  if (onlineOnly && request.onlineOnly !== true) return null;
   if (operation === 'blocked' && (!Object.hasOwn(request, 'cursor') || request.cursor === undefined)) return null;
   const hasQuery = Object.hasOwn(request, 'query');
   const query = hasQuery ? normalizeFriendsDirectoryQuery(request.query) : null;
   if (hasQuery && query === undefined) return null;
   const cursor = request.cursor === undefined ? null : request.cursor;
   if (cursor !== null && (typeof cursor !== 'string' || !cursorPattern.test(cursor))) return null;
-  return { peerId: addressed ? request.peerId : null, cursor, hiddenOnly, ...(directory ? { query } : {}) };
+  return { peerId: addressed ? request.peerId : null, cursor, hiddenOnly, onlineOnly, ...(directory ? { query } : {}) };
 }
 
 function readRelationshipRequest(input, change) {
@@ -3306,7 +3308,8 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       const seek = request.cursor === null ? null : scopedCursors.get(request.cursor);
       if (request.cursor !== null && (!seek || seek.profileId !== profileId || seek.operation !== operation ||
           seek.peerId !== request.peerId || (operation === 'search' && seek.searchKey !== request.searchKey) ||
-          (request.query !== undefined && seek.directoryQuery !== request.query) || (operation === 'friends' && seek.hiddenOnly !== request.hiddenOnly))) {
+          (request.query !== undefined && seek.directoryQuery !== request.query) ||
+          (operation === 'friends' && (seek.hiddenOnly !== request.hiddenOnly || seek.onlineOnly !== request.onlineOnly)))) {
         return { status: 'invalid-request' };
       }
       const mark = operation === 'mark' ? readTokens.get(request.token) : null;
@@ -3500,12 +3503,17 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
           },
         }));
       } else if (directory) {
-        const pairs = new FriendsPairStore({ storage: current.store, localProfileId: profileId });
-        page = await pairs.listDirectory({
+        const lease = current;
+        const pairs = new FriendsPairStore({ storage: lease.store, localProfileId: profileId });
+        const canReadOnline = typeof messaging?.profileExchange?.readPresence === 'function';
+        page = request.onlineOnly && !canReadOnline ? { rows: [], nextCursor: null } : await pairs.listDirectory({
           ...options, kind: operation, nowMs: readAt, mayRead: () => allowed(epoch), hiddenOnly: request.hiddenOnly,
           query: request.query, includeRequestScope: operation === 'requests' && Boolean(messaging?.requestActions),
           projectPreview: operation === 'friends' ? projectDirectoryPreview : undefined,
         });
+        if (page && request.onlineOnly && canReadOnline && allowed(epoch)) {
+          page = { ...page, rows: await readOnlineContacts(lease, epoch, page.rows, readAt) };
+        }
       } else if (operation === 'list') {
         if (!request.cursor) clearRelayDiagnostics();
         const store = current.store;
@@ -3554,7 +3562,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
             requestTokens.set(actionToken, { ...requestScope, profileId, peerId: row.peerId, expiresAtMs: row.expiresAtMs });
             if (requestTokens.size > maxRequestTokens) requestTokens.delete(requestTokens.keys().next().value);
             return { ...row, actionToken };
-          }) : page.rows;
+          }) : request.onlineOnly ? page.rows.filter(row => row.onlineUntilMs > replyAt) : page.rows;
         projection = { payload: { rows }, cursor: page.nextCursor };
       } else if (bookmarkList) {
         projection = projectBookmarkPage(page);
@@ -3567,7 +3575,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
           cursor, profileId, peerId: conversation ? payload.peerId : request.peerId,
           operation: resume ? 'conversation' : operation, friendSinceMs: projection.friendSinceMs, unread: projection.unread,
           searchKey: request.searchKey,
-          hiddenOnly: request.hiddenOnly, directoryQuery: request.query,
+          hiddenOnly: request.hiddenOnly, onlineOnly: request.onlineOnly, directoryQuery: request.query,
         });
         if (scopedCursors.size > maxCursors) scopedCursors.delete(scopedCursors.keys().next().value);
       }
@@ -4024,6 +4032,42 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     } finally { relayCandidateConfirmation = false; }
   }
 
+  async function readCurrentContactPresence(exchange, input) {
+    const observation = await exchange.readPresence?.(input);
+    if (!input.requireCurrent() || !observation || !Number.isSafeInteger(observation.expiresAtMs)) return null;
+    const at = now();
+    if (!Number.isSafeInteger(at) || at <= 0) return null;
+    if (at >= observation.expiresAtMs) {
+      // Retire the exact pulse observed across the protected read, including
+      // when the clock crosses its expiry before the renderer receives it.
+      await exchange.readPresence({ ...input, expired: { observation, at } });
+      return null;
+    }
+    return ['available', 'away', 'dnd'].includes(observation.mode)
+      ? { mode: observation.mode, expiresAtMs: observation.expiresAtMs,
+        ...(Number.isSafeInteger(observation.lastActivityAtMs) && observation.lastActivityAtMs > 0 &&
+          observation.lastActivityAtMs <= at && { lastActivityAtMs: observation.lastActivityAtMs }) }
+      : null;
+  }
+
+  function readOnlineContacts(lease, epoch, rows, readAt) {
+    const exchange = messaging?.profileExchange;
+    if (typeof exchange?.readPresence !== 'function') return [];
+    return runRequestJob(lease, epoch, async ({ store, profileId, signal, requireCurrent }) => {
+      const pairs = new FriendsPairStore({ storage: store, localProfileId: profileId });
+      const online = [];
+      for (const row of rows) {
+        if (!requireCurrent()) break;
+        const { pair } = await pairs.readPair(profileId, row.peerId) ?? {};
+        if (!requireCurrent() || currentRelationship(pair, readAt) !== 'friends') continue;
+        const presence = await readCurrentContactPresence(exchange, { storage: store, profileId, peerId: row.peerId,
+          pairRevision: pair.revision, friendSinceMs: pair.friendSinceMs, requireCurrent, signal }).catch(() => null);
+        if (presence && requireCurrent()) online.push({ ...row, onlineUntilMs: presence.expiresAtMs });
+      }
+      return online;
+    });
+  }
+
   async function peerProfileAction({ peerId }, documentCurrent, action = 'read') {
     const exchange = messaging?.profileExchange;
     const slot = sendSlot;
@@ -4042,21 +4086,8 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         if (action === 'read') {
           const details = await exchange.read(input);
           if (!usable()) return { status: 'locked' };
-          const observation = await exchange.readPresence?.(input);
+          const presence = await readCurrentContactPresence(exchange, input);
           if (!usable()) return { status: 'locked' };
-          const at = now();
-          if (observation && Number.isSafeInteger(at) && Number.isSafeInteger(observation.expiresAtMs) && at >= observation.expiresAtMs) {
-            // The protected read can have completed before this expiry was observed.
-            // Record the exact old pulse, never a later replacement for the same peer.
-            await exchange.readPresence({ ...input, expired: { observation, at } });
-            if (!usable()) return { status: 'locked' };
-          }
-          const presence = observation && ['available', 'away', 'dnd'].includes(observation.mode) &&
-            Number.isSafeInteger(observation.expiresAtMs) && observation.expiresAtMs > at
-            ? { mode: observation.mode, expiresAtMs: observation.expiresAtMs,
-              ...(Number.isSafeInteger(observation.lastActivityAtMs) && observation.lastActivityAtMs > 0 &&
-                observation.lastActivityAtMs <= at && { lastActivityAtMs: observation.lastActivityAtMs }) }
-            : null;
           return details || presence ? { status: 'ready', ...(details && { details }), ...(presence && { presence }) }
             : { status: 'unavailable' };
         }

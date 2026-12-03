@@ -244,7 +244,7 @@ type FriendsGalleryDraftReference = FriendsGalleryAudience & { draftToken: strin
 type FriendsGalleryError = { status: 'unavailable' | 'locked' | 'busy' };
 type FriendsGallerySelection = { status: 'selected'; draftToken: string;
   attachments: { attachmentId: string; name: string; bytes: number; mediaType: string }[] };
-type FriendsDirectoryRow = { peerId: string; alias?: string; unread?: number; favorite?: true; hidden?: true;
+type FriendsDirectoryRow = { peerId: string; alias?: string; unread?: number; favorite?: true; hidden?: true; onlineUntilMs?: number;
   preview?: { text: string; atMs?: number; deliveryStatus?: FriendsOutgoingMessage['deliveryStatus'] } }
   | { peerId: string; direction: 'incoming' | 'outgoing'; expiresAtMs: number; actionToken?: string };
 type FriendsRequestResolution = { status: 'queued' | 'none' } | Exclude<FriendsHistoryPage, { status: 'ready' }>;
@@ -397,7 +397,7 @@ interface Window {
       { status: 'ready'; items: { messageId: string; direction: 'incoming' | 'outgoing'; text: string }[]; nextCursor: string | null } |
       { status: 'unavailable' | 'locked' | 'invalid-request' }>;
     listFriendsConversations?(cursor?: string | null): Promise<FriendsConversationPage>;
-    listFriendsContacts?(cursor?: string | null, hiddenOnly?: true, query?: string): Promise<FriendsDirectoryPage>;
+    listFriendsContacts?(cursor?: string | null, hiddenOnly?: true, query?: string, onlineOnly?: true): Promise<FriendsDirectoryPage>;
     listFriendsRequests?(cursor?: string | null, hiddenOnly?: true, query?: string): Promise<FriendsDirectoryPage>;
     resolveFriendsRequest?(peerId: string, token: string, kind: 'accept' | 'decline'): Promise<FriendsRequestResolution>;
     initializeFriendsStorage?(): Promise<FriendsStorageInitialization>;

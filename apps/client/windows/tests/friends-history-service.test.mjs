@@ -4091,6 +4091,54 @@ test('Friends directory projects only bounded current contact previews and disca
   await revocation;
 });
 
+test('online friends pages project only current verified presence, without exposing activity or unbound cursors', async t => {
+  const setup = conversationFixture(t);
+  const contacts = Array.from({ length: 14 }, () => setup.peer()).sort((left, right) => left.id.localeCompare(right.id));
+  for (const contact of contacts) await setup.setFriend(contact, 10);
+  const [present, expired, , ...rest] = contacts;
+  const secondPage = rest.at(-1);
+  const observations = new Map([
+    [present.id, { mode: 'available', expiresAtMs: 100_020, lastActivityAtMs: 99_700 }],
+    [expired.id, { mode: 'dnd', expiresAtMs: 100_000, lastActivityAtMs: 99_800 }],
+    [contacts[2].id, { mode: 'invisible', expiresAtMs: 100_100 }],
+    [secondPage.id, { mode: 'away', expiresAtMs: 100_100, lastActivityAtMs: 99_900 }],
+  ]);
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  let hold = false;
+  const readPresence = t.mock.fn(async input => {
+    assert.equal(input.profileId, profileId);
+    assert.equal(input.friendSinceMs, 10);
+    assert.equal(input.requireCurrent(), true);
+    if (hold) { entered.resolve(); await release.promise; }
+    return observations.get(input.peerId);
+  });
+  const service = setup.start({ profileExchange: { readPresence } });
+  assert.deepEqual(await service.requests({ onlineOnly: true }), { status: 'invalid-request' });
+  assert.deepEqual(await service.friends({ onlineOnly: false }), { status: 'invalid-request' });
+  const all = await service.friends({});
+  assert.equal(all.rows.length, 12);
+  assert.equal((await service.friends({ cursor: all.nextCursor })).rows.length, 2);
+  assert.equal(readPresence.mock.callCount(), 0, 'all friends does not read presence');
+  const head = await service.friends({ onlineOnly: true });
+  assert.deepEqual(head.rows, [{ peerId: present.id, onlineUntilMs: 100_020 }]);
+  assert.equal(readPresence.mock.calls.filter(({ arguments: [input] }) => input.expired).length, 1);
+  assert.deepEqual(await service.friends({ cursor: head.nextCursor }), { status: 'invalid-request' });
+  assert.deepEqual(await service.friends({ onlineOnly: true, cursor: head.nextCursor }),
+    { status: 'ready', rows: [{ peerId: secondPage.id, onlineUntilMs: 100_100 }], nextCursor: null });
+  setup.setTime(100_020);
+  assert.deepEqual((await service.friends({ onlineOnly: true })).rows, []);
+
+  hold = true;
+  const pending = service.friends({ onlineOnly: true });
+  await entered.promise;
+  setup.setForeground(false);
+  const revoked = service.invalidate();
+  release.resolve();
+  assert.deepEqual(await pending, { status: 'locked' });
+  await revoked;
+});
+
 test('a local deletion invalidates stale cursors and mark tokens while preserving drafts and private unread coverage', async t => {
   const refresh = t.mock.fn();
   const setup = conversationFixture(t, refresh);

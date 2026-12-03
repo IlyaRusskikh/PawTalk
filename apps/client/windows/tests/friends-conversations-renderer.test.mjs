@@ -908,6 +908,16 @@ async function run() {
   (await request(contacts, directoryQuery + 4, [null])).resolve(favoritePage([rankedPeer, target]));
   await until(() => button(originalAlias) && profile().querySelector('.friends-directory-search input')?.value === '',
     'Reopening the protected list reused a query from before lock');
+  const onlinePage = contacts.length;
+  await click('В сети');
+  (await request(contacts, onlinePage, [null, undefined, undefined, true])).resolve(
+    favoritePage([{ ...rankedPeer, onlineUntilMs: Date.now() + 1200 }]));
+  await until(() => button(rankedAlias) && !button(originalAlias) && button('В сети')?.getAttribute('aria-pressed') === 'true',
+    'Online mode did not display only its protected status page');
+  await until(() => !button(rankedAlias) && shown('Нет друзей с актуальным статусом.'), 'The expired online row remained visible');
+  await click('Все друзья');
+  (await request(contacts, onlinePage + 1, [null])).resolve(favoritePage([rankedPeer, target]));
+  await until(() => button(originalAlias), 'Returning to all contacts did not restore the full directory');
   await openFavoriteConversation(false);
   await click(addFavorite);
   (await request(favorites, 0, [peerId, true])).resolve({ status:'unavailable' });

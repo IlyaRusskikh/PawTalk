@@ -611,11 +611,12 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
   const clearHistoryLabel = view?.kind === 'conversation' && !clearMixed && view.items.some(item => item.direction === 'outgoing')
     ? 'Очистить входящие сообщения' : 'Очистить историю';
 
-  const readContacts = useCallback(async (cursor: string | null, _hiddenOnly?: true, query?: string): Promise<FriendsDirectoryPage> => {
+  const readContacts = useCallback(async (cursor: string | null, _hiddenOnly?: true, query?: string, onlineOnly?: true): Promise<FriendsDirectoryPage> => {
     if (!listContacts) return { status: 'unavailable' };
     directoryReads.current++;
     setReadingContacts(true);
     try {
+      if (onlineOnly) return await listContacts(cursor, hiddenOnly || undefined, query, onlineOnly);
       if (query !== undefined) return await listContacts(cursor, hiddenOnly || undefined, query);
       return await (hiddenOnly ? listContacts(cursor, true) : listContacts(cursor));
     } finally {

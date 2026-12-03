@@ -6,13 +6,18 @@ import { t, useLanguage } from './i18n';
 import { Button } from './ui/Button';
 
 export type FriendsDirectoryAccess = {
-  list(cursor: string | null, hiddenOnly?: true, query?: string): Promise<FriendsDirectoryPage>;
+  list(cursor: string | null, hiddenOnly?: true, query?: string, onlineOnly?: true): Promise<FriendsDirectoryPage>;
   onClear(callback: () => void): () => void;
   onChanged?(callback: () => void): () => void;
 };
 
 type DirectoryPage = Extract<FriendsDirectoryPage, { status: 'ready' }>;
 type View = DirectoryPage | { status: 'locked' | 'loading' | 'unavailable' | 'storage-uninitialized' };
+
+function rowDeadline(row: FriendsDirectoryRow) {
+  if ('expiresAtMs' in row) return row.expiresAtMs;
+  return row.onlineUntilMs ?? Infinity;
+}
 
 function navigateConversationRows(event: KeyboardEvent<HTMLUListElement>) {
   if (event.defaultPrevented || event.shiftKey || event.ctrlKey || event.altKey || event.metaKey ||
@@ -46,7 +51,9 @@ export function FriendsDirectory({ kind, list, onClear, onChanged, onOpen, unrea
   const [notice, setNotice] = useState<'queued' | 'failed' | 'stale' | null>(null);
   const [now, setNow] = useState(Date.now);
   const [searchText, setSearchText] = useState('');
+  const [onlineOnly, setOnlineOnly] = useState(false);
   const activeSearch = useRef('');
+  const activeOnlineOnly = useRef(false);
   const searchInput = useRef<HTMLInputElement>(null);
   const generation = useRef(0);
   const pending = useRef(false);
@@ -67,13 +74,16 @@ export function FriendsDirectory({ kind, list, onClear, onChanged, onOpen, unrea
     else setView({ status: 'loading' });
     try {
       const cursor = previous?.nextCursor ?? null;
-      const result = await (activeSearch.current ? list(cursor, undefined, activeSearch.current) : list(cursor));
+      const result = activeOnlineOnly.current ? await list(cursor, undefined, activeSearch.current || undefined, true) :
+        await (activeSearch.current ? list(cursor, undefined, activeSearch.current) : list(cursor));
       if (generation.current !== current || !foreground() || refreshQueued.current && !refreshBlocked.current) return;
       if (result.status !== 'ready') {
         const status = result.status === 'locked' || result.status === 'storage-uninitialized' ? result.status : 'unavailable';
         if (status === 'locked' || status === 'storage-uninitialized') {
           activeSearch.current = '';
+          activeOnlineOnly.current = false;
           setSearchText('');
+          setOnlineOnly(false);
         }
         setView({ status });
         return;
@@ -106,7 +116,9 @@ export function FriendsDirectory({ kind, list, onClear, onChanged, onOpen, unrea
       setResolving(false);
       setNotice(null);
       activeSearch.current = '';
+      activeOnlineOnly.current = false;
       setSearchText('');
+      setOnlineOnly(false);
       setView({ status: 'locked' });
     }
     function focus() {
@@ -195,9 +207,10 @@ export function FriendsDirectory({ kind, list, onClear, onChanged, onOpen, unrea
     if (notice === 'queued' && foreground()) noticeRef.current?.focus();
   }, [notice]);
 
-  const rows = view.status === 'ready' ? view.rows.filter(row => !('expiresAtMs' in row) || row.expiresAtMs > now) : [];
+  const rows = view.status === 'ready' ? view.rows.filter(row => rowDeadline(row) > now &&
+    (!onlineOnly || 'onlineUntilMs' in row)) : [];
   const visibleRows = unreadOnly ? rows.filter(row => 'unread' in row && (row.unread ?? 0) > 0) : rows;
-  const deadline = rows.reduce((earliest, row) => 'expiresAtMs' in row ? Math.min(earliest, row.expiresAtMs) : earliest, Infinity);
+  const deadline = rows.reduce((earliest, row) => Math.min(earliest, rowDeadline(row)), Infinity);
 
   useEffect(() => {
     if (!Number.isFinite(deadline)) return;
@@ -218,6 +231,14 @@ export function FriendsDirectory({ kind, list, onClear, onChanged, onOpen, unrea
     void load();
   }
 
+  function applyOnlineFilter(value: boolean) {
+    if (!foreground() || pending.current || resolvingRequest.current || refreshBlocked.current ||
+        activeOnlineOnly.current === value) return;
+    activeOnlineOnly.current = value;
+    setOnlineOnly(value);
+    void load();
+  }
+
   return <div className="friends-directory">
     {notice === 'queued' && <p ref={noticeRef} tabIndex={-1} role="status">{t('Ответ на запрос добавлен в очередь.')}</p>}
     {notice === 'stale' && <p role="status">{t('Запрос больше недоступен.')}</p>}
@@ -232,6 +253,13 @@ export function FriendsDirectory({ kind, list, onClear, onChanged, onOpen, unrea
       <p role="status">{t('Защищённое хранилище для этого профиля ещё не создано.')}</p>
       <Button type="button" onClick={() => void load()}>{t('Обновить список')}</Button>
     </>}
+    {kind === 'friends' && (view.status === 'ready' || view.status === 'loading') &&
+      <div className="friends-directory-filter" role="group" aria-label={t('Фильтр по статусу друзей')}>
+        <Button type="button" aria-pressed={!onlineOnly} disabled={loadingMore || resolving || refreshPaused || view.status === 'loading'}
+          onClick={() => applyOnlineFilter(false)}>{t('Все друзья')}</Button>
+        <Button type="button" aria-pressed={onlineOnly} disabled={loadingMore || resolving || refreshPaused || view.status === 'loading'}
+          onClick={() => applyOnlineFilter(true)}>{t('В сети')}</Button>
+      </div>}
     {(view.status === 'ready' || view.status === 'loading' || activeSearch.current && view.status === 'unavailable') &&
       <form className="friends-directory-search" role="search" aria-label={t('Поиск по профилям')} onSubmit={event => {
         event.preventDefault();
@@ -313,7 +341,7 @@ export function FriendsDirectory({ kind, list, onClear, onChanged, onOpen, unrea
         {t(view.nextCursor === null ? 'Непрочитанных диалогов пока нет.' : 'В загруженных диалогах нет непрочитанных сообщений.')}
       </p>}
       {!rows.length && !unreadOnly && view.nextCursor === null && <p role="status">
-        {t(activeSearch.current ? 'Подходящих профилей нет.' : kind === 'blocked' ? 'Нет заблокированных контактов.' : kind === 'requests' ? 'Активных запросов пока нет.' :
+        {t(onlineOnly ? 'Нет друзей с актуальным статусом.' : activeSearch.current ? 'Подходящих профилей нет.' : kind === 'blocked' ? 'Нет заблокированных контактов.' : kind === 'requests' ? 'Активных запросов пока нет.' :
           hiddenOnly ? 'Скрытых диалогов пока нет.' : 'Подтверждённых друзей пока нет.')}
       </p>}
       {view.nextCursor !== null && <Button type="button" disabled={loadingMore} onClick={() => void load(view)}>
