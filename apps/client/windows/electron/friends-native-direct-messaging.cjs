@@ -108,7 +108,8 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
     const { context, binding, authority: expectedAuthority } = record.direct;
     const expiresAtMs = record.active?.expiresAtMs ?? record.routeExpiresAtMs;
     return consent.authorize({ operation: 'lookup', context: { ...context, expiresAtMs }, binding, storage,
-      signal, requireCurrent, expectedAuthority, localOnly });
+      signal, requireCurrent, expectedAuthority, localOnly,
+      ...(!localOnly && attachments?.relayGalleryCapability === true && { fileGalleryCapability: true }) });
   }
 
   async function lookupRoute(record, authority, storage, signal, requireCurrent) {
@@ -177,6 +178,7 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
         peerDevice: authority.peerDevice, peerDeviceCount: authority.peerDeviceCount, verifyPair: authority.verifyPair,
         issueReadReceiptCapability: authority.issueReadReceiptCapability,
         issueFileGalleryCapability: authority.issueFileGalleryCapability,
+        ...(attachments?.relayGalleryCapability === true && { issueSignalIdentityProof: authority.issueSignalIdentityProof }),
         withCurrent: work => authority.withCurrent(async () => {
           if (!current()) return null;
           const stored = await storage.transaction(tx => readExact(tx, record));
@@ -829,6 +831,7 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
         return true;
       };
       if (!scope || mailbox?.supportsFileGalleryCapability !== true || typeof lease.issueFileGalleryCapability !== 'function' ||
+          typeof lease.issueSignalIdentityProof !== 'function' || typeof mailbox.publishSignalIdentity !== 'function' ||
           typeof lease.verifyPair !== 'function' || routeBinding.digest !== record.digest ||
           routeBinding.sendRevision !== record.active.sendRevision || routeBinding.receiveRevision !== record.active.receiveRevision ||
           lease.localRosterHead !== localRosterHead || lease.peerDevice?.rosterHead !== peerRosterHead ||
@@ -839,21 +842,28 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
           proof.deviceId !== deviceId || proof.rosterHead !== localRosterHead || proof.relayId !== route.relayId ||
           proof.generationId !== route.generationId || !Number.isSafeInteger(proof.issuedAtMs) || proof.issuedAtMs > observedAt ||
           !Number.isSafeInteger(proof.expiresAtMs) || proof.expiresAtMs <= observedAt || proof.expiresAtMs > lease.expiresAtMs) return undefined;
+      const identity = await lease.issueSignalIdentityProof({ api, signal, requireRoute: current });
+      if (!current() || observedAt >= proof.expiresAtMs || identity?.profileId !== profileId || identity.deviceId !== deviceId ||
+          identity.rosterHead !== localRosterHead || identity.signalPublicKey !== proof.signalPublicKey) return undefined;
 
-      let sent = false;
-      await mailbox.publishFileGalleryCapability({ proof }, { signal, withSend: start => lease.withCurrent(() => storage.transaction(async tx => {
-        if (!current()) return;
-        const latest = await readExact(tx, record);
-        if (latest?.active?.sendRevision !== routeBinding.sendRevision || latest.active.receiveRevision !== routeBinding.receiveRevision ||
-            latest.active.expiresAtMs < proof.expiresAtMs || latest.direct.pin !== lease.pin ||
-            latest.direct.authority.localRosterHead !== localRosterHead || latest.direct.authority.peerRosterHead !== peerRosterHead ||
-            !await lease.verifyPair(tx) ||
-            await readDMLocalSignalPublicKey(api, tx, { profileId, deviceId }) !== proof.signalPublicKey ||
-            !current() || observedAt >= proof.expiresAtMs) return;
-        sent = true;
-        start();
-      })) });
-      if (!sent || !current() || observedAt >= proof.expiresAtMs) return undefined;
+      async function publishGuarded(request) {
+        let sent = false;
+        await request({ signal, withSend: start => lease.withCurrent(() => storage.transaction(async tx => {
+          if (!current()) return;
+          const latest = await readExact(tx, record);
+          if (latest?.active?.sendRevision !== routeBinding.sendRevision || latest.active.receiveRevision !== routeBinding.receiveRevision ||
+              latest.active.expiresAtMs < proof.expiresAtMs || latest.direct.pin !== lease.pin ||
+              latest.direct.authority.localRosterHead !== localRosterHead || latest.direct.authority.peerRosterHead !== peerRosterHead ||
+              !await lease.verifyPair(tx) ||
+              await readDMLocalSignalPublicKey(api, tx, { profileId, deviceId }) !== proof.signalPublicKey ||
+              !current() || observedAt >= proof.expiresAtMs) return;
+          sent = true;
+          start();
+        })) });
+        return sent && current() && observedAt < proof.expiresAtMs;
+      }
+      if (!await publishGuarded(guard => mailbox.publishSignalIdentity(identity, guard)) ||
+          !await publishGuarded(guard => mailbox.publishFileGalleryCapability({ proof }, guard))) return undefined;
       return proof.expiresAtMs - Math.min(galleryPublicationLeadMs, Math.floor((proof.expiresAtMs - observedAt) / 2));
     } finally { await lease.release?.(); }
   }

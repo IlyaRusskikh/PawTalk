@@ -5,6 +5,7 @@ import messaging from '../electron/friends-native-direct-messaging.cjs';
 import revocations from '../electron/friends-consent-revocations.cjs';
 import refreshWorker from '../electron/friends-consent-refresh-worker.cjs';
 import capabilities from '../electron/friends-read-receipt-capability.cjs';
+import signalIdentity from '../electron/friends-signal-identity.cjs';
 
 const { createNativeFriendsDirectMessaging } = messaging;
 const { acceptedConsentBinding, listFriendsConsentRevocations, maxFriendsDirectRoutes, noteFriendsDirectRouteFromTransaction,
@@ -43,32 +44,52 @@ test('gallery proofs renew per Relay generation independently of read receipts a
   const routeD = { relayId: id('d'), generationId: id('a'), origin: 'https://d.pawtalk.net', tlsFingerprint: id('a') };
   const routes = [routeA(id('a')), routeA(id('a')), routeA(id('b')), routeB, routeC, routeD];
   const sent = [], issued = [];
+  const registrations = new Map();
+  const routeScope = ({ route }) => [route.relayId, route.generationId].join('.');
   let failB = true;
   let interrupt;
   const publish = t.mock.fn(async (context, proof, withSend) => {
     const relay = context.route.relayId;
     if (relay === id('b') && failB) throw Error('unresponsive Relay');
-    if (interrupt === 'signal-key') protectedPin = alternatePin;
+    const registration = registrations.get(routeScope(context));
+    assert.equal(registration?.proof.signalPublicKey, proof.signalPublicKey, 'Relay requires the registered local Signal identity');
+    assert.equal(registration.at, now, 'renewal registers the scoped identity before its gallery proof');
+    if (interrupt === 'signal-key-after-identity' && relay === routeD.relayId) protectedPin = alternatePin;
     try { await withSend(() => { sent.push(proof); }); }
     finally { protectedPin = publicPin; }
     if (interrupt === 'return') operation.abort();
   });
-  const consent = { async authorize({ context, binding, requireCurrent, expectedAuthority }) {
+  const consent = { async authorize({ context, binding, requireCurrent, expectedAuthority, fileGalleryCapability }) {
     return { binding, authority: expectedAuthority, expiresAtMs: activeUntil, requireCurrent, withCurrent: work => work(),
       peerDevice: { peerProfileId: context.peerProfileId, deviceId: context.peerDeviceId, rosterHead: peerRosterHead },
       verifyPair: () => true,
       issueReadReceiptCapability: () => assert.fail('gallery publication must not require read receipts'),
       async issueFileGalleryCapability({ requireRoute, routeExpiresAtMs }) {
+        assert.equal(fileGalleryCapability, true);
         assert.ok(requireRoute());
         issued.push(context.route);
         return capabilities.signFriendsFileGalleryCapability({ devicePrivateKey: privateKey, profileId: localProfileId,
           deviceId: localDeviceId, rosterHead: localRosterHead, signalPublicKey, relayId: context.route.relayId,
           generationId: context.route.generationId, issuedAtMs: now, expiresAtMs: Math.min(routeExpiresAtMs, now + 20_000) });
       },
+      async issueSignalIdentityProof({ requireRoute }) {
+        assert.equal(fileGalleryCapability, true);
+        assert.ok(requireRoute());
+        return signalIdentity.signFriendsSignalIdentityProof({ devicePrivateKey: privateKey, profileId: localProfileId,
+          deviceId: localDeviceId, rosterHead: localRosterHead, signalPublicKey });
+      },
       mailbox: { supportsFileGalleryCapability: context.route.relayId !== routeC.relayId,
         async lookupDirectConsent(_input, { withSend }) {
           await withSend(() => {});
           return { active: true, sendRevision: 7, receiveRevision: 8, expiresAtMs: activeUntil };
+        },
+        async publishSignalIdentity(proof, { withSend }) {
+          assert.ok(signalIdentity.verifyFriendsSignalIdentityProof({ proof, peerProfileId: localProfileId, nowMs: now,
+            device: { peerProfileId: localProfileId, deviceId: localDeviceId, rosterHead: localRosterHead, deviceKey, expiresAtMs: activeUntil },
+            api: { PublicKey: { deserialize: bytes => ({ serialize: () => bytes }) } } }));
+          if (interrupt === 'signal-key-before-identity') protectedPin = alternatePin;
+          try { await withSend(() => { registrations.set(routeScope(context), { proof, at: now }); }); }
+          finally { protectedPin = publicPin; }
         },
         publishFileGalleryCapability({ proof }, { withSend }) { return publish(context, proof, withSend); },
       } };
@@ -115,15 +136,16 @@ test('gallery proofs renew per Relay generation independently of read receipts a
   assert.ok(!issued.some(route => route.relayId === routeC.relayId));
 
   now += 1_000;
-  interrupt = 'signal-key';
+  interrupt = 'signal-key-before-identity';
   await run(client);
-  assert.ok(!sent.some(proof => proof.relayId === routeD.relayId), 'a changed protected Signal pin fences the send');
-  interrupt = undefined;
+  assert.ok(!registrations.has(routeScope({ route: routeD })), 'a changed Signal pin fences the identity send');
+  interrupt = 'signal-key-after-identity';
   failB = false;
   now += 5_000;
   assert.equal((await run(client)).nextRosterCheckAtMs, first.issuedAtMs + 10_000, 'successful proof schedules the earlier actual renewal');
   assert.ok(sent.some(proof => proof.relayId === routeB.relayId), 'failed Relay retries');
-  assert.ok(sent.some(proof => proof.relayId === routeD.relayId), 'another Relay is not blocked by that failure');
+  assert.ok(registrations.has(routeScope({ route: routeD })), 'another Relay registers independently of the failure');
+  assert.ok(!sent.some(proof => proof.relayId === routeD.relayId), 'rotation after registration also fences the gallery send');
 
   now = first.issuedAtMs + 10_000;
   interrupt = 'return';
@@ -134,6 +156,7 @@ test('gallery proofs renew per Relay generation independently of read receipts a
   await run(client);
   assert.ok(sent.some(proof => proof.relayId === id('a') && proof.generationId === id('a') && proof.issuedAtMs === now),
     'the next live operation retries after an aborted response instead of claiming publication');
+  assert.ok(sent.some(proof => proof.relayId === routeD.relayId), 'the next current operation can publish to the other Relay');
   const before = issued.length;
   const disabled = open(false);
   assert.equal(disabled.acceptedConsent.publishGalleryCapability, undefined);

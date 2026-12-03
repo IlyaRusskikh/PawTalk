@@ -132,9 +132,11 @@ function createFriendsNativeConsentProvider({ credentials, friendsIdentity, trac
     return withTextRoster(input, ({ requireCurrent, verifyPair, verifyContactPresencePublisher, ...roster }) => Object.freeze(roster));
   }
 
-  async function authorize({ context, binding, storage, signal, requireCurrent, expectedAuthority, localOnly = false }, previousAuthority, discover = false, alternate = false) {
+  async function authorize({ context, binding, storage, signal, requireCurrent, expectedAuthority, localOnly = false,
+    fileGalleryCapability = false }, previousAuthority, discover = false, alternate = false) {
     const { localProfileId, localDeviceId, peerProfileId, peerDeviceId, pairRevision, friendSinceMs, selectionRevision, route } = context;
     if (!isRevision(selectionRevision) || localProfileId === peerProfileId || typeof localOnly !== 'boolean' ||
+        typeof fileGalleryCapability !== 'boolean' ||
         (localOnly && expectedAuthority === undefined)) return null;
     let observedAt = 0;
     function readTime() {
@@ -253,6 +255,14 @@ function createFriendsNativeConsentProvider({ credentials, friendsIdentity, trac
       ...(!alternate && !discover && !localOnly && {
         issueReadReceiptCapability: issueCapability('issueReadReceiptCapability'),
         issueFileGalleryCapability: issueCapability('issueFileGalleryCapability'),
+        ...(fileGalleryCapability && { async issueSignalIdentityProof({ api, signal: operationSignal, requireRoute }) {
+          const live = () => !operationSignal.aborted && current() && requireRoute() === true;
+          if (!live()) return null;
+          const proof = await devices.issueSignalIdentityProof({ profileId: localProfileId, deviceId: localDeviceId,
+            rosterProof: proofs[0], rosters, storage, api, clock: now, signal: operationSignal });
+          return live() && proof?.profileId === localProfileId && proof.deviceId === localDeviceId &&
+            proof.rosterHead === localRoster.rosterHead ? proof : null;
+        } }),
       }),
       ...(alternate && { alternateDeviceIds: Object.freeze(proofs[1].record.devices
         .map(device => device.deviceId).filter(deviceId => deviceId !== peerDeviceId)) }),

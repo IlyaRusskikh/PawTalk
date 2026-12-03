@@ -3884,7 +3884,11 @@ test('publishes the exact authenticated local identity and returns only the requ
   const mailbox = await relay.open();
   const expected = relay.expected;
   const local = signalProof(expected.profileId, expected.deviceId, expected.rosterHead);
-  const publishing = mailbox.publishSignalIdentity(local);
+  let late;
+  await assert.rejects(mailbox.publishSignalIdentity(local, { withSend(start) { late = start; } }), invalid);
+  assert.throws(() => late(), invalid);
+  assert.deepEqual(relay.seen.map(({ op }) => op), ['begin', 'finish']);
+  const publishing = mailbox.publishSignalIdentity(local, { withSend: start => start() });
   local.rosterHead = hexId('0');
   const fetched = mailbox.fetchSignalIdentity(address);
   assert.equal(await publishing, undefined);

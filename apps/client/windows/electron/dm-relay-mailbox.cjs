@@ -1527,14 +1527,14 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
       if (!(selected.scopes & directScopes.receive)) throw mailboxError('DENIED');
       return serial(() => ({ op: 'pending', cursor }), reply => pendingFrom(reply, cursor), maxPendingPageBytes, ...sendGuard(guard));
     },
-    async publishSignalIdentity(input) {
+    async publishSignalIdentity(input, guard) {
       if (!(selected.scopes & directScopes.send)) throw mailboxError('DENIED');
       const proof = signalIdentityProof(input);
       if (!proof || proof.profileId !== selected.profileId || proof.deviceId !== selected.deviceId
           || proof.rosterHead !== selected.rosterHead) throw mailboxError('INVALID');
       const { rosterHead, signalPublicKey, signature } = proof;
       await serial(() => ({ op: 'publishIdentity', rosterHead, signalPublicKey, signature }),
-        acknowledgementFrom, maxSignalIdentityBytes);
+        acknowledgementFrom, maxSignalIdentityBytes, ...sendGuard(guard));
     },
     async claimSignalPreKey(input, { signal: operationSignal, beforeSend, withSend } = {}) {
       if (!(selected.scopes & friendRequestScopes.submit)) throw mailboxError('DENIED');
