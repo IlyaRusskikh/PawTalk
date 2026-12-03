@@ -6,12 +6,103 @@ import revocations from '../electron/friends-consent-revocations.cjs';
 import refreshWorker from '../electron/friends-consent-refresh-worker.cjs';
 import capabilities from '../electron/friends-read-receipt-capability.cjs';
 import signalIdentity from '../electron/friends-signal-identity.cjs';
+import pairStore from '../electron/friends-pair-store.cjs';
+import rootPublic from '../electron/friends-root-public.cjs';
 
 const { createNativeFriendsDirectMessaging } = messaging;
 const { acceptedConsentBinding, listFriendsConsentRevocations, maxFriendsDirectRoutes, noteFriendsDirectRouteFromTransaction,
   queueFriendsConsentRevocationsFromTransaction, retireFriendsDirectRouteFromTransaction,
   settleFriendsConsentRevocationFromTransaction, trackFriendsConsentFromTransaction } = revocations;
 const id = digit => digit.repeat(64);
+
+test('fresh protected activity wakes a short contact pulse after an empty sweep and preserves peer fairness', async () => {
+  const profileId = id('a'), deviceId = id('b');
+  const records = new Map();
+  let scannedPublicOutbox = 0;
+  const tx = {
+    readInboxActivityHead() {},
+    getState(namespace, key) {
+      if (namespace === 'dm-contact-presence-pending') scannedPublicOutbox++;
+      const value = records.get(namespace + key);
+      return value ? Buffer.from(value) : null;
+    },
+    putState(namespace, key, value) { records.set(namespace + key, Buffer.from(value)); },
+    insertState(namespace, key, value) { assert.ok(!records.has(namespace + key)); this.putState(namespace, key, value); },
+  };
+  const storage = { transaction: work => work(tx), delivery() {} };
+  const pairs = new pairStore.FriendsPairStore({ storage, localProfileId: profileId });
+  let now = 100_000;
+  const lease = new AbortController();
+  const requireCurrent = () => !lease.signal.aborted;
+  const expiresAtMs = now + 120_000;
+  const friendSinceMs = now - 100;
+  const peers = [];
+  for (let index = 1; index <= 6; index++) {
+    const root = Buffer.alloc(32, index), peerRoot = root.toString('base64url');
+    const peerId = rootPublic.friendsProfileIdForRoot(peerRoot);
+    peers.push(peerId);
+    const requestId = id(String(index));
+    assert.ok(await pairs.compareAndSetPair(profileId, peerId, null, { peerRoot, peerTrust: 'tofu', pair: {
+      localProfileId: profileId, peerProfileId: peerId, blocked: false, closedThroughMs: 0,
+      revision: 1, changedAtMs: friendSinceMs, friendSinceMs,
+      requests: [{ requestId, requestDigest: id('d'), senderProfileId: profileId, recipientProfileId: peerId,
+        issuedAtMs: friendSinceMs - 1, expiresAtMs, status: 'accepted' }],
+    } }));
+    const route = { relayId: id('c'), generationId: id('d'), origin: 'https://relay.pawtalk.net', tlsFingerprint: id('e') };
+    const job = { peerProfileId: peerId, localDeviceId: deviceId, peerDeviceId: requestId, requestId,
+      requestDigest: id('d'), acceptanceDigest: id('e'), returnBinding: id('f'),
+      pairRevision: 1, friendSinceMs, expiresAtMs, direction: 'outgoing', route, selectionRevision: 1 };
+    const binding = acceptedConsentBinding(profileId, job);
+    assert.ok(await trackFriendsConsentFromTransaction(tx, { localProfileId: profileId, job, digest: requestId,
+      routeExpiresAtMs: expiresAtMs, nowMs: now, direct: { context: { localProfileId: profileId, ...job }, binding,
+        pin: Buffer.concat([Buffer.of(5), Buffer.alloc(32, 7)]).toString('base64url'),
+        authority: { grantId: 'test-grant', grantRevision: 1, localRosterHead: id('1'), peerRosterHead: id('2') } } }));
+    assert.ok(await noteFriendsDirectRouteFromTransaction(tx, { localProfileId: profileId, digest: requestId, binding,
+      sendRevision: 1, receiveRevision: 1, observedAtMs: now, expiresAtMs }));
+  }
+  const checked = [];
+  let pulseUntil = 0;
+  const client = createNativeFriendsDirectMessaging({
+    api: { PublicKey: { deserialize() {} }, CiphertextMessageType: { Whisper: 2 } },
+    devices: { get: () => ({ profileId, deviceId }) }, consent: { authorize: () => null }, textTTL: 10_000, clock: () => now,
+    profileExchange: { supportsPeer: () => true, ttlMs: 60_000, pageLimit: 4, maxPendingEnvelopes: 8, maxPayloadBytes: 4096,
+      contactPresence: { supportsPeer: () => true, ttlMs: 60_000, pageLimit: 4, maxPendingEnvelopes: 8,
+        open({ peerId }) {
+          checked.push({ peerId, fresh: now < pulseUntil });
+          return null;
+        } },
+    },
+  });
+  const run = () => client.acceptedConsent.refreshActiveRoutes({ storage, profileId, leaseSignal: lease.signal,
+    signal: lease.signal, requireCurrent });
+  let wakes = 0;
+  const unsubscribe = await client.acceptedConsent.subscribeChanges({ profileId, signal: lease.signal,
+    requireCurrent, wake() { wakes++; } });
+  await run();
+  now += 1_000;
+  await run();
+  assert.equal(checked.length, 6);
+  assert.ok(checked.every(item => !item.fresh));
+  assert.equal(scannedPublicOutbox, 2, 'ordinary passes still process the protected outbox');
+  checked.length = 0;
+  pulseUntil = now + 5_000;
+  client.profileExchange.noteContactActivity(profileId);
+  assert.equal(wakes, 1);
+  const first = await run();
+  assert.equal(first.nextRosterCheckAtMs, now + 1_000);
+  assert.equal(checked.length, 4);
+  // An additional action in the same clock tick must not skip the least
+  // recently checked peers, even if its wake starts another immediate pass.
+  client.profileExchange.noteContactActivity(profileId);
+  await run();
+  assert.equal(wakes, 2);
+  assert.ok(checked.every(item => item.fresh));
+  assert.deepEqual([...new Set(checked.map(item => item.peerId))].sort(), peers.sort());
+  assert.equal(scannedPublicOutbox, 2, 'activity-only passes without a new packet do not resubmit pending packets');
+  unsubscribe();
+  client.profileExchange.noteContactActivity(profileId);
+  assert.equal(wakes, 2);
+});
 
 test('gallery proofs renew per Relay generation independently of read receipts and respect protected handoff', async t => {
   const { publicKey, privateKey } = generateKeyPairSync('ed25519');

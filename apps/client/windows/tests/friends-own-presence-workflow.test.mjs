@@ -933,6 +933,7 @@ test('explicit activity opt-in captures trusted Paw action and dispatches it to 
   const signal = new AbortController().signal;
   let live = true;
   let wakes = 0;
+  const contactWakes = [];
   const requireCurrent = () => live;
   const api = { CiphertextMessageType: { Whisper: 2 } };
   const replicaStorage = syntheticActivityDelivery(f.readerStorage);
@@ -943,7 +944,8 @@ test('explicit activity opt-in captures trusted Paw action and dispatches it to 
     identity: { get: () => ({ profileId: f.context.profileId, profileKey: f.root.deviceKey }) },
     devices: { get: () => ({ profileId: f.context.profileId, deviceId: device.deviceId, deviceKey: device.deviceKey }) },
     rosters: f.rosters, withAccess: async () => null, readPublisherProof: async () => publisherProof,
-    requestTTL: 100, clock: f.clock, onQueued: () => { wakes++; }, ...(enabled && { activityReports: limits }),
+    requestTTL: 100, clock: f.clock, onQueued: () => { wakes++; },
+    ...(enabled && { activityReports: limits, onActivityCommitted: profileId => contactWakes.push({ device, profileId }) }),
   });
   const readerProvider = provider(f.reader, true), writerProvider = provider(f.writer, true);
   const disabled = provider(f.reader, false);
@@ -961,6 +963,7 @@ test('explicit activity opt-in captures trusted Paw action and dispatches it to 
   assert.equal(await readerProvider.recordPawActivity(readerScope, start + 10), true);
   assert.equal(await readerProvider.recordPawActivity(readerScope, start + 10), false, 'duplicate action does not wake the worker');
   assert.equal(wakes, 1);
+  assert.deepEqual(contactWakes, [], 'a non-publisher does not wake public contact publication for its local action');
 
   const mailbox = syntheticActivityMailbox(reverse);
   const [forwardSend, forwardReceive, reverseSend, reverseReceive] = await Promise.all([
@@ -982,7 +985,12 @@ test('explicit activity opt-in captures trusted Paw action and dispatches it to 
   assert.equal(mailbox.submits.length, 2);
   assert.deepEqual(mailbox.submits[0], mailbox.submits[1]);
   await runPublisher();
+  assert.deepEqual(mailbox.counts, [2, 1], 'the first acknowledgement reply is lost');
+  assert.deepEqual(contactWakes, [{ device: f.writer, profileId: f.context.profileId }],
+    'a committed private observation wakes the publisher even if the acknowledgement is lost');
   await runPublisher();
+  assert.deepEqual(contactWakes, [{ device: f.writer, profileId: f.context.profileId }],
+    'an exact receipt retry does not schedule another public pulse');
   assert.ok(receiverProgress.activity && receiverProgress.activity !== receiverProgress);
   const opened = await writerProvider.openPresence(writerScope);
   const state = createFriendsOwnPresenceActivityState({ policy: opened.policy, ...limits });
@@ -992,6 +1000,10 @@ test('explicit activity opt-in captures trusted Paw action and dispatches it to 
   assert.deepEqual(report, { status: 'available', observedAtMs: start + 10, expiresAtMs: start + 30, lastActivityAtMs: start + 10 });
   await runReplica();
   assert.equal(mailbox.submits.length, 2, 'already accepted observation is not republished on polling');
+  f.setNow(start + 11);
+  assert.equal(await writerProvider.recordPawActivity(writerScope, start + 11), true);
+  assert.deepEqual(contactWakes, Array.from({ length: 2 }, () => ({ device: f.writer, profileId: f.context.profileId })),
+    'the publisher also wakes contact publication for its own new local action');
 });
 
 test('only the assigned author explicitly confirms locally and its policy is durable before Relay', async () => {

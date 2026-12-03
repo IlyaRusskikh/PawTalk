@@ -462,6 +462,7 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
     requestTTL: ownPresence.requestTTL, publisherHandoff: Boolean(localPresenceIssuer), activityReports: ownPresence.activityReports,
     ...(aggregatePresence && { preparePresenceProjection: scope => ownDeviceRelay?.preparePresenceProjection(scope) }),
     onQueued: () => { ownDeviceRelay?.wake(); },
+    onActivityCommitted: direct?.profileExchange?.noteContactActivity,
   });
   registerFriendsProfileDetailsIPC({ ipcMain, authorized, captureDocument: captureCurrentDocument,
     captureForeground, identity, credentials, presencePolicy: presence?.profilePolicy });
@@ -805,7 +806,9 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
         const requireCurrent = () => scope.requireCurrent() && actionCurrent();
         if (!requireCurrent()) return;
         const input = { ...scope, deviceId: scope.localDeviceId, requireCurrent };
-        if (presenceActivity) await presenceActivity.record(input, activityAtMs).catch(() => false);
+        if (presenceActivity && await presenceActivity.record(input, activityAtMs).catch(() => false) && requireCurrent()) {
+          direct?.profileExchange?.noteContactActivity(scope.profileId);
+        }
         if (requireCurrent() && presence?.recordPawActivity) await presence.recordPawActivity(input, activityAtMs);
       }).catch(() => {});
     },

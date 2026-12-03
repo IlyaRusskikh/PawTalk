@@ -283,8 +283,10 @@ function createNativeFriendsProfileOutbox({ api, devices, withRecipients, acquir
         const latest = await observeAggregateExpiry(tx, owner, peerId, row, at);
         observedExpiry ||= latest !== row;
         if (!terminalPublication(latest) && at < (latest.clockFloorAtMs ?? 0)) return unavailable;
+        const active = livePublication(latest, at);
         return { status: 'ready', revision: row.revision,
-          delivery: pending.length ? (livePublication(latest, at) ? 'queued' : 'expired') : 'relay-accepted' };
+          delivery: pending.length ? (active ? 'queued' : 'expired') : 'relay-accepted',
+          ...(input.includeLiveDeadline === true && contactPresence && active && { liveUntilMs: latest.expiresAtMs }) };
       }, () => { if (observedExpiry && !live()) throw new PublicationRevoked(); });
     } catch (error) {
       if (error instanceof PublicationRevoked) return unavailable;
@@ -545,9 +547,12 @@ function createNativeFriendsProfileOutbox({ api, devices, withRecipients, acquir
     }
   }
 
-  async function processPage({ storage, profileId, signal, requireCurrent, after = null }) {
+  async function processPage({ storage, profileId, signal, requireCurrent, after = null, onlyPeers = null }) {
     if (typeof storage?.transaction !== 'function' || !signal || typeof requireCurrent !== 'function' ||
-        (after !== null && !id(after))) return { retry: false, nextAfter: null };
+        (after !== null && !id(after)) || (onlyPeers !== null &&
+          (!contactPresence || after !== null || !Array.isArray(onlyPeers) || onlyPeers.length > pageLimit || !onlyPeers.every(id)))) {
+      return { retry: false, nextAfter: null };
+    }
     const live = () => !signal.aborted && requireCurrent() === true;
     const owner = await getOwner(profileId, live);
     if (!owner) return { retry: false, nextAfter: null };
@@ -555,7 +560,8 @@ function createNativeFriendsProfileOutbox({ api, devices, withRecipients, acquir
     let observedExpiry = false;
     const descriptors = await storage.transaction(async tx => {
       time();
-      const ids = (await readPendingPeers(tx, lane, owner, maxPendingEnvelopes)).filter(peerId => after === null || peerId > after);
+      const ids = (await readPendingPeers(tx, lane, owner, maxPendingEnvelopes))
+        .filter(peerId => onlyPeers ? onlyPeers.includes(peerId) : after === null || peerId > after);
       const rows = [];
       for (const peerId of ids.slice(0, pageLimit)) {
         const stored = await readPublication(tx, lane, owner, peerId);

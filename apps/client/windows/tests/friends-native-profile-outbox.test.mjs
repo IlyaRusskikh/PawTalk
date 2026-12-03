@@ -413,6 +413,8 @@ test('aggregate contact activity needs exact local roster evidence, caps disclos
   assert.deepEqual(await stage('1', 0), unavailable);
   f.state.localRosterHead = localRosterHead;
   assert.deepEqual(await stage('1', 0), queued);
+  assert.deepEqual(await contact.readProgress({ ...f.scope(), includeLiveDeadline: true }),
+    { status: 'ready', revision: 1, delivery: 'queued', liveUntilMs: 145 });
   for (const { body } of f.state.calls) {
     assert.equal(body.presence.expiresAtMs, 145);
     assert.equal(body.presence.mode, 'available', 'dynamic evidence must not equivocate about confirmed mode');
@@ -431,7 +433,10 @@ test('aggregate contact activity needs exact local roster evidence, caps disclos
   await contact.processPage(f.scope());
   assert.equal(remote.seen.length, 0, 'changed local roster cannot authorize a prepared aggregate packet');
   f.state.localRosterHead = localRosterHead;
-  assert.deepEqual(await contact.processPage(f.scope()), { retry: true, nextAfter: null });
+  assert.deepEqual(await contact.processPage({ ...f.scope(), onlyPeers: [profileId] }), { retry: false, nextAfter: null });
+  assert.equal(remote.seen.length, 0, 'the urgent page considers only its protected staged peer');
+  assert.deepEqual(await contact.processPage({ ...f.scope(), after: peerId }), { retry: false, nextAfter: null });
+  assert.deepEqual(await contact.processPage({ ...f.scope(), onlyPeers: [peerId] }), { retry: true, nextAfter: null });
   assert.equal(remote.seen.length, 2);
   assert.deepEqual(await stage('5', 1), { status: 'already-staged', revision: 1, delivery: 'queued' });
   contact = f.outboxFactory({ open });
@@ -441,6 +446,8 @@ test('aggregate contact activity needs exact local roster evidence, caps disclos
   assert.ok(remote.seen.every(item => item.expiresAtMs === 145));
   assert.equal(f.state.calls.length, 2, 'prepared aggregate retry must not advance Signal state');
   assert.deepEqual(await stage('6', 1), { status: 'already-staged', revision: 1, delivery: 'relay-accepted' });
+  assert.deepEqual(await contact.readProgress({ ...f.scope(), includeLiveDeadline: true }),
+    { status: 'ready', revision: 1, delivery: 'relay-accepted', liveUntilMs: 145 });
 
   policy = { revision: 2, mode: 'dnd', shareLastActivity: false };
   assert.deepEqual(await stage('2', 1), { ...queued, revision: 2 });
@@ -449,6 +456,8 @@ test('aggregate contact activity needs exact local roster evidence, caps disclos
     assert.equal(body.presence.lastActivityAtMs, null);
   }
   f.state.time = 145;
+  assert.deepEqual(await contact.readProgress({ ...f.scope(), includeLiveDeadline: true }),
+    { status: 'ready', revision: 2, delivery: 'expired' });
   assert.deepEqual(await stage('3', 2), unavailable);
   assert.deepEqual(await contact.processPage(f.scope()), { retry: false, nextAfter: null });
   assert.equal(remote.seen.length, 3, 'expiry excludes an old queued publication');

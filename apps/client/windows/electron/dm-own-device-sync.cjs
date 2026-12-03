@@ -160,8 +160,11 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
   const activity = presenceChange?.kind === 'activity';
   const publisher = presenceChange?.kind === 'publisher';
   const presencePolicy = presenceChange?.policy;
+  const notifyActivity = activity && Object.hasOwn(presenceChange, 'onActivityCommitted');
   if (presence && (!exact(presenceChange, ['kind', 'requireCurrent', ...(publisher ? ['profileKey', 'roster'] : ['policy']),
-    ...(activity ? ['limits'] : [])]) || typeof presenceChange.requireCurrent !== 'function' || (!publisher &&
+    ...(activity ? ['limits'] : []), ...(notifyActivity ? ['onActivityCommitted'] : [])]) ||
+    (notifyActivity && typeof presenceChange.onActivityCommitted !== 'function') ||
+    typeof presenceChange.requireCurrent !== 'function' || (!publisher &&
         (!['request', 'confirmation', 'activity'].includes(presenceChange.kind) || !isFriendsOwnPresencePolicy(presencePolicy))))) throw invalid();
   const activityLimits = activity ? presenceChange.limits : null;
   if (activity && (!exact(activityLimits, ['maxAgeMs', 'maxActivityAgeMs', 'maxFutureSkewMs']) ||
@@ -738,6 +741,11 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
         });
         if (!result) return authority.current() ? retry : unavailable;
         ({ saved, status } = result);
+        if (notifyActivity && status === 'applied') {
+          void Promise.resolve().then(() => {
+            if (!signal?.aborted && presenceChange.requireCurrent()) presenceChange.onActivityCommitted();
+          }).catch(() => {});
+        }
       }
       const result = await transfer(transport, 'acknowledge', { ...reference, digest: saved.digest }, signal, expiresAtMs, async tx => {
         const existing = marker(await readState(tx, inbox, key, receivedRow));

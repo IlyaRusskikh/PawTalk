@@ -74,7 +74,11 @@ async function dispatchFriendsOwnPresence({ api, storage, provider, forward, rev
   const send = forward.role === 'sender' ? forward : reverse;
   const receive = forward.role === 'recipient' ? forward : reverse;
   const engine = (capability, kind) => createDMOwnDeviceSync({ api, storage, capability, clock,
-    presenceChange: { kind, policy, requireCurrent: current, ...(kind === 'activity' && { limits: provider.activityReports }) } });
+    presenceChange: { kind, policy, requireCurrent: current, ...(kind === 'activity' && { limits: provider.activityReports,
+      ...(actor && typeof provider.onActivityCommitted === 'function' && {
+        onActivityCommitted: () => provider.onActivityCommitted(profileId),
+      }),
+    }) } });
 
   const inspect = await policy.readPending({ requesterId: actor ? peer : deviceId, requireCurrent: current });
   if (current() && inspect.status === (actor ? 'confirmed' : 'pending')) {

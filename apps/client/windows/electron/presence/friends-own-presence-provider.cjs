@@ -12,7 +12,7 @@ const pending = Object.freeze({ status: 'pending-confirmation' });
 const confirmed = Object.freeze({ status: 'confirmed' });
 const same = (left, right) => left?.mode === right?.mode && left?.shareLastActivity === right?.shareLastActivity;
 
-function createFriendsOwnPresenceProvider({ identity, devices, rosters, withAccess, readPublisherProof, requestTTL, onQueued,
+function createFriendsOwnPresenceProvider({ identity, devices, rosters, withAccess, readPublisherProof, requestTTL, onQueued, onActivityCommitted,
   publisherHandoff = false, activityReports, preparePresenceProjection, clock = Date.now }) {
   if (typeof readPublisherProof !== 'function' || typeof withAccess !== 'function' ||
       !Number.isSafeInteger(requestTTL) || requestTTL <= 0) throw new TypeError('An approved presence publisher source is required');
@@ -164,6 +164,7 @@ function createFriendsOwnPresenceProvider({ identity, devices, rosters, withAcce
       });
       if (result?.status !== 'recorded' || !live()) return false;
       onQueued?.();
+      if (opened.policy.authorization.writerDeviceId === scope.deviceId) onActivityCommitted?.(scope.profileId);
       return true;
     } catch { return false; }
   }
@@ -207,7 +208,9 @@ function createFriendsOwnPresenceProvider({ identity, devices, rosters, withAcce
 
   return Object.freeze({ profilePolicy, openPresence, openContactPublication, canReview, readRequest, confirmRequest,
     ...(publisherHandoff === true && { openPublisherExchange }),
-    ...(limits && { activityReports: limits, recordPawActivity }) });
+    ...(limits && { activityReports: limits, recordPawActivity,
+      ...(typeof onActivityCommitted === 'function' && { onActivityCommitted }),
+    }) });
 }
 
 module.exports = { createFriendsOwnPresenceProvider };
