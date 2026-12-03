@@ -9,7 +9,8 @@ import returnState from '../electron/friends-first-contact-return.cjs';
 import identity from '../electron/friends-root-public.cjs';
 import transactional from '../electron/dm-transactional-state.cjs';
 
-const { saveFirstContactReturnFromTransaction, readFirstContactReturnFromTransaction, loadFirstContactReturn } = returnState;
+const { saveFirstContactReturnFromTransaction, readFirstContactReturnFromTransaction, findFirstContactReturnFromTransaction,
+  loadFirstContactReturn } = returnState;
 const { friendsProfileIdForRoot } = identity;
 const { DMTransactionalState } = transactional;
 const namespace = 'friends-first-contact-return';
@@ -128,6 +129,8 @@ test('a temporary return locator requires exact local authority and cannot repla
   assert.equal(await load({ ...temporaryRoom, authorityId: id(11) }), null);
   assert.equal(await load({ ...temporaryRoom, generationId: id(12) }), null);
   assert.deepEqual(await load(temporaryRoom), record);
+  assert.deepEqual(await storage.transaction(tx => findFirstContactReturnFromTransaction(tx, scope, now)), record);
+  assert.equal(await storage.transaction(tx => findFirstContactReturnFromTransaction(tx, { ...scope, localDeviceId: id(22) }, now)), null);
   await assert.rejects(save({ ...record, temporaryRoom: { ...temporaryRoom, origin: 'https://192.168.1.1' } }),
     /Invalid first-contact return context/);
 });

@@ -5,7 +5,8 @@ const { createDMSignalBinding, DMSignalPacketRejected } = require('./dm-signal-b
 const { readDirectConsentRoute, stageAcceptedConsentFromTransaction } = require('./friends-accepted-consent.cjs');
 const { readCrossedConsent } = require('./friends-crossed-consent.cjs');
 const { readPrivateContactCardRoutes } = require('./friends-contact-card.cjs');
-const { readFirstContactReturnFromTransaction } = require('./friends-first-contact-return.cjs');
+const { readTemporaryIncomingRoom } = require('./friends-first-contact-inbox.cjs');
+const { firstContactReturnBinding, readFirstContactReturnFromTransaction } = require('./friends-first-contact-return.cjs');
 const { FriendsPairStore } = require('./friends-pair-store.cjs');
 const { planPrivateFriendProof } = require('./friends-proof-service.cjs');
 const { verifyPrivateFriendResolution } = require('./friends-request-proof.cjs');
@@ -72,9 +73,10 @@ function exactRouteDigest(route) {
   return exact && isId(exact.generationId) ? createHash('sha256').update(JSON.stringify(exact)).digest('hex') : null;
 }
 
-function encodeReceipt({ localDeviceId, peerDeviceId, envelopeId, expiresAtMs, routeDigest, digest, episodeId, selectionRevision }) {
-  return Buffer.from(JSON.stringify({ version: episodeId === undefined ? 1 : 2, localDeviceId, peerDeviceId, envelopeId,
-    expiresAtMs, routeDigest, digest, ...(episodeId !== undefined && { episodeId, selectionRevision }) }));
+function encodeReceipt({ localDeviceId, peerDeviceId, envelopeId, expiresAtMs, routeDigest, temporaryScope, digest, episodeId, selectionRevision }) {
+  const version = temporaryScope !== undefined ? 3 : episodeId === undefined ? 1 : 2;
+  return Buffer.from(JSON.stringify({ version, localDeviceId, peerDeviceId, envelopeId, expiresAtMs,
+    ...(version === 3 ? { temporaryScope } : { routeDigest }), digest, ...(version === 2 && { episodeId, selectionRevision }) }));
 }
 
 function readReceipt(raw) {
@@ -86,15 +88,18 @@ function readReceipt(raw) {
   } catch {
     throw new Error('Invalid first-contact resolution receipt');
   }
-  if ((receipt?.version !== 1 && (receipt?.version !== 2 || !isId(receipt?.episodeId) || !isTime(receipt.selectionRevision))) ||
-      ![receipt.localDeviceId, receipt.peerDeviceId, receipt.envelopeId, receipt.routeDigest, receipt.digest].every(isId) ||
+  if (![1, 2, 3].includes(receipt?.version) ||
+      (receipt.version === 2 && (!isId(receipt.episodeId) || !isTime(receipt.selectionRevision))) ||
+      ![receipt.localDeviceId, receipt.peerDeviceId, receipt.envelopeId, receipt.digest,
+        receipt.version === 3 ? receipt.temporaryScope : receipt.routeDigest].every(isId) ||
       !isTime(receipt.expiresAtMs) || !raw.equals(encodeReceipt(receipt))) throw new Error('Invalid first-contact resolution receipt');
   return receipt;
 }
 
 function sameReceiptScope(receipt, input) {
   return receipt?.localDeviceId === input.localDeviceId && receipt.peerDeviceId === input.peerDeviceId &&
-    receipt.envelopeId === input.envelopeId && receipt.expiresAtMs === input.expiresAtMs && receipt.routeDigest === input.routeDigest;
+    receipt.envelopeId === input.envelopeId && receipt.expiresAtMs === input.expiresAtMs && receipt.routeDigest === input.routeDigest &&
+    receipt.temporaryScope === input.temporaryScope;
 }
 
 async function readFirstContactResolutionPair(tx, pairs, locator, now) {
@@ -153,14 +158,16 @@ function createFirstContactResolutionOpener({ api, local }) {
 
 async function commitFirstContactResolutionPacket({
   storage, localProfileId, localRoot, localDeviceId, peerProfileId, peerDeviceId, requestId, envelopeId,
-  expiresAtMs, route, ciphertext, openPacket, requireCurrent, now = Date.now, policy, maximumRequests, authorizePending, directConsentRoute,
+  expiresAtMs, route, temporaryRoom: requestedRoom, ciphertext, openPacket, requireCurrent, now = Date.now,
+  policy, maximumRequests, authorizePending, directConsentRoute,
   requireSelectedConsentRoute = false,
 }) {
-  const routeDigest = exactRouteDigest(route);
+  const temporaryRoom = readTemporaryIncomingRoom(requestedRoom);
+  const scope = readScope({ localProfileId, localDeviceId, peerProfileId, peerDeviceId, requestId, envelopeId,
+    expiresAtMs, route, temporaryRoom: requestedRoom });
   if (typeof requireSelectedConsentRoute !== 'boolean') throw new TypeError('Invalid Friends consent selection policy');
-  const selectedConsentRoute = requireSelectedConsentRoute ? null : readDirectConsentRoute(directConsentRoute);
-  const scope = { localProfileId, localDeviceId, peerProfileId, peerDeviceId, requestId, envelopeId, expiresAtMs, routeDigest };
-  if (!routeDigest || !validScope(scope) || !isTime(expiresAtMs) || friendsProfileIdForRoot(localRoot) !== localProfileId || !Buffer.isBuffer(ciphertext) ||
+  const selectedConsentRoute = temporaryRoom || requireSelectedConsentRoute ? null : readDirectConsentRoute(directConsentRoute);
+  if (!scope || !isTime(expiresAtMs) || friendsProfileIdForRoot(localRoot) !== localProfileId || !Buffer.isBuffer(ciphertext) ||
       ciphertext.length === 0 || ciphertext.length > maxCiphertextBytes || typeof openPacket !== 'function' ||
       typeof requireCurrent !== 'function' || typeof now !== 'function') return { status: 'invalid-packet' };
 
@@ -188,10 +195,10 @@ async function commitFirstContactResolutionPacket({
       if (receipt) return { status: sameReceiptScope(receipt, scope) && receipt.digest === digest ? 'duplicate' : 'packet-conflict' };
 
       const locator = await readFirstContactReturnFromTransaction(tx, { direction: 'outgoing',
-        localProfileId, localDeviceId, peerProfileId, requestId }, observedAt);
+        localProfileId, localDeviceId, peerProfileId, requestId, ...(temporaryRoom && { temporaryRoom }) }, observedAt);
       requireLive();
       if (!locator || locator.peerDeviceId !== peerDeviceId || expiresAtMs > locator.expiresAtMs ||
-          exactRouteDigest(locator.route) !== routeDigest) {
+          (!temporaryRoom && exactRouteDigest(locator.route) !== scope.routeDigest)) {
         return { status: 'resolution-unavailable' };
       }
       const current = await readFirstContactResolutionPair(tx, pairs, locator, requireLive);
@@ -199,7 +206,8 @@ async function commitFirstContactResolutionPacket({
         return { status: 'resolution-unavailable' };
       }
       const { snapshot, request } = current;
-      if (request.status === 'accepted' && !await readCrossedResolution(tx, { pair: snapshot.pair, locator, nowMs: requireLive() })) {
+      if (request.status === 'accepted' &&
+          (temporaryRoom || !await readCrossedResolution(tx, { pair: snapshot.pair, locator, nowMs: requireLive() }))) {
         return { status: 'resolution-unavailable' };
       }
       const address = Object.freeze({ senderProfileId: peerProfileId, senderDeviceId: peerDeviceId,
@@ -219,6 +227,7 @@ async function commitFirstContactResolutionPacket({
         throw new RejectedResolutionPacket({ status: 'invalid-packet' });
       }
       if (episodeId !== undefined) {
+        if (temporaryRoom) throw new RejectedResolutionPacket({ status: 'invalid-packet' });
         const verified = await verifyPrivateFriendResolution({ request, proof, pinnedActorRoot: locator.peerRoot, nowMs: requireLive() });
         if (verified.status !== 'verified') throw new RejectedResolutionPacket({ status: 'invalid-packet' });
         if (request.status === 'pending') throw new RejectedResolutionPacket({ status: 'crossed-consent-deferred' });
@@ -246,13 +255,13 @@ async function commitFirstContactResolutionPacket({
         throw new RejectedResolutionPacket({ status: 'storage-conflict' });
       }
       await tx.insertState(namespace, key, encodeReceipt({ ...scope, digest }));
-      if (status === 'friends' && (requireSelectedConsentRoute || selectedConsentRoute)) {
+      if (!temporaryRoom && status === 'friends' && (requireSelectedConsentRoute || selectedConsentRoute)) {
         await stageAcceptedConsentFromTransaction(tx, { selectedRoute: selectedConsentRoute, requireSelectedConsentRoute, locator, proof,
           pair: transition.next.pair, nowMs: requireLive(), expiresAtMs });
       }
       requireLive();
       return { status: 'committed', decision: status };
-    }, () => { if (crossedCommit) requireLive(); });
+    }, () => { if (temporaryRoom || crossedCommit) requireLive(); });
   } catch (error) {
     if (error instanceof RejectedResolutionPacket) return error.result;
     if (error instanceof DMSignalPacketRejected) {
@@ -262,9 +271,14 @@ async function commitFirstContactResolutionPacket({
   }
 }
 
-function readScope({ route, ...input }) {
-  const scope = { ...input, routeDigest: exactRouteDigest(route) };
-  return scope.routeDigest && validScope(scope) && (scope.expiresAtMs === undefined || isTime(scope.expiresAtMs)) ? scope : null;
+function readScope({ route, temporaryRoom, ...input }) {
+  if (!validScope(input) || (input.expiresAtMs !== undefined && !isTime(input.expiresAtMs))) return null;
+  if (temporaryRoom !== undefined) {
+    const room = readTemporaryIncomingRoom(temporaryRoom);
+    return room && route === undefined ? { ...input, temporaryScope: firstContactReturnBinding(room) } : null;
+  }
+  const routeDigest = exactRouteDigest(route);
+  return routeDigest ? { ...input, routeDigest } : null;
 }
 
 async function readResolutionState(tx, scope, nowMs) {
@@ -296,9 +310,9 @@ async function loadFirstContactResolutionReceipt(input) {
 
 // The caller has received the authenticated Relay ACK for this exact local
 // receipt. This is a historical fact and does not require a fresh fetch.
-async function markFirstContactResolutionAcknowledged({ storage, route, requireCurrent, ...input }) {
-  const scope = { ...input, routeDigest: exactRouteDigest(route) };
-  if (!scope.routeDigest || !validScope(scope) || !isTime(scope.expiresAtMs) || !isId(scope.digest) ||
+async function markFirstContactResolutionAcknowledged({ storage, requireCurrent, ...input }) {
+  const scope = readScope(input);
+  if (!scope || !isTime(scope.expiresAtMs) || !isId(scope.digest) ||
       typeof requireCurrent !== 'function') return false;
   function fence() {
     if (requireCurrent() !== true) throw new StaleResolutionSettlement();

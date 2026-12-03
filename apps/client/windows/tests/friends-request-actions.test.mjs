@@ -28,7 +28,8 @@ async function fixture(t, overrides = {}) {
   const locator = { direction: overrides.direction ?? 'incoming', localProfileId: local.profileId, localDeviceId: local.deviceId,
     peerProfileId: peerId, peerDeviceId: id('c'), requestId, requestDigest: id('d'), expiresAtMs: time + 1000,
     peerRoot, peerSignalPublicKey: Buffer.concat([Buffer.of(5), Buffer.alloc(32, 3)]).toString('base64url'),
-    route: { origin: 'https://relay.pawtalk.net', relayId: id('e'), generationId: id('f'), tlsFingerprint: id('1') } };
+    ...(overrides.temporaryRoom ? { temporaryRoom: overrides.temporaryRoom } :
+      { route: { origin: 'https://relay.pawtalk.net', relayId: id('e'), generationId: id('f'), tlsFingerprint: id('1') } }) };
   assert(await store.transaction(tx => saveFirstContactReturnFromTransaction(tx, locator)));
   const issueResolution = t.mock.fn(() => assert.fail('unauthorized request was signed'));
   const acquireRoute = t.mock.fn(overrides.acquireRoute ?? (() => assert.fail('unauthorized return route was contacted')));
@@ -78,6 +79,24 @@ test('request actions discard an acquired route if authorization was withdrawn d
   f.controller.abort();
   pending.resolve({ release });
   assert.deepEqual(await action, { status: 'locked' });
+  assert.equal(f.issueResolution.mock.callCount(), 0);
+  assert.equal(release.mock.callCount(), 1);
+});
+
+test('this device discovers the exact temporary return, but a replacement generation cannot stage a response', async t => {
+  const temporaryRoom = { serverId: '4'.repeat(32), authorityId: id('5'), relayId: id('e'), generationId: id('f') };
+  const signal = new AbortController().signal;
+  const release = t.mock.fn();
+  const f = await fixture(t, { temporaryRoom, acquireRoute: (locator, _signal, operation, allowed) => {
+    assert.deepEqual(locator.temporaryRoom, temporaryRoom);
+    assert.equal(operation, 'send');
+    assert.equal(allowed(), true);
+    return { route: { origin: 'https://192.168.10.2:7443', relayId: temporaryRoom.relayId, generationId: id('7'), tlsFingerprint: id('1') },
+      expiresAtMs: time + 100, signal, release, requireCurrent: () => true,
+      withCurrent: () => assert.fail('replacement route entered protected staging') };
+  } });
+  assert.deepEqual(await f.actions.resolveRequest(f.input), { status: 'unavailable' });
+  assert.equal(f.acquireRoute.mock.callCount(), 1);
   assert.equal(f.issueResolution.mock.callCount(), 0);
   assert.equal(release.mock.callCount(), 1);
 });

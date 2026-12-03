@@ -220,7 +220,9 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
       openAlternateConsentReceiver,
       openAlternateConsentWorker: openAlternateConsentReceiver,
     }),
-    requestActions: messaging.requestActions ?? createNativeFriendsRequestActions(nativeContext),
+    requestActions: messaging.requestActions ?? createNativeFriendsRequestActions({ ...nativeContext,
+      ...(enableTemporaryFirstContact && { membership: membershipClient }),
+    }),
     firstContactRequests: {
       openWorker: scope => createNativeFriendsFirstContactWorker({ ...nativeContext, ...scope, membership: membershipClient }),
       openReceiver: scope => createNativeFriendsFirstContactReceiver({ ...nativeContext, ...scope, membership: membershipClient,

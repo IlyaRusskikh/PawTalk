@@ -1,7 +1,7 @@
 'use strict';
 
 const { readFirstContactResolutionStateFromTransaction, readCrossedResolution } = require('./friends-first-contact-resolution-inbox.cjs');
-const { readFirstContactReturnFromTransaction } = require('./friends-first-contact-return.cjs');
+const { findFirstContactReturnFromTransaction } = require('./friends-first-contact-return.cjs');
 const { FriendsPairStore } = require('./friends-pair-store.cjs');
 
 const peersPerPage = 8;
@@ -73,12 +73,13 @@ async function listIncomingFriendResolutions({ store, profileId, localDeviceId, 
               !['pending', 'accepted', 'declined'].includes(request.status)) continue;
           reads++;
           const scope = { localProfileId: profileId, localDeviceId, peerProfileId, requestId: request.requestId };
-          const locator = await readFirstContactReturnFromTransaction(tx, { ...scope, direction: 'outgoing' }, at);
+          const locator = await findFirstContactReturnFromTransaction(tx, { ...scope, direction: 'outgoing' }, at);
           if (!locator || locator.requestDigest !== request.requestDigest || locator.peerRoot !== snapshot.peerRoot) continue;
           const receipt = await readFirstContactResolutionStateFromTransaction(tx, { ...scope, peerDeviceId: locator.peerDeviceId,
-            envelopeId: request.requestId, route: locator.route, nowMs: requireLive() });
+            envelopeId: request.requestId, ...(locator.temporaryRoom ? { temporaryRoom: locator.temporaryRoom } : { route: locator.route }),
+            nowMs: requireLive() });
           if (receipt?.acknowledged) continue;
-          const needsCrossedAuthority = receipt?.episodeId !== undefined || (!receipt && request.status === 'accepted');
+          const needsCrossedAuthority = !locator.temporaryRoom && (receipt?.episodeId !== undefined || (!receipt && request.status === 'accepted'));
           const crossing = needsCrossedAuthority && await readCrossedResolution(tx, { pair: snapshot.pair, locator, nowMs: requireLive(),
             episodeId: receipt?.episodeId, selectionRevision: receipt?.selectionRevision });
           if ((needsCrossedAuthority && !crossing) || (!receipt && request.status !== 'pending' && !crossing)) continue;

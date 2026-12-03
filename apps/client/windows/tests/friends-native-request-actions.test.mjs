@@ -21,10 +21,13 @@ const deviceId = id('a');
 const peerDeviceId = id('b');
 const requestId = id('c');
 const route = { origin: 'https://relay.pawtalk.net', relayId: id('d'), generationId: id('e'), tlsFingerprint: id('f') };
+const temporaryRoom = { serverId: '5'.repeat(32), authorityId: id('6'), relayId: id('7'), generationId: id('8') };
+const temporaryRoute = { origin: 'https://10.12.13.14:7443', relayId: temporaryRoom.relayId,
+  generationId: temporaryRoom.generationId, tlsFingerprint: id('1') };
 const startTime = 1_800_000_000_000;
 const leaseEnd = startTime + 1000;
 
-async function fixture(t, { admitted = true, hasSignal = true } = {}) {
+async function fixture(t, { admitted = true, hasSignal = true, temporary = false } = {}) {
   const controller = new AbortController();
   const lockOrder = [];
   const state = new Map();
@@ -62,7 +65,7 @@ async function fixture(t, { admitted = true, hasSignal = true } = {}) {
     for (const direction of ['incoming', 'outgoing']) {
       assert(await saveFirstContactReturnFromTransaction(tx, { direction, localProfileId: profileId, localDeviceId: deviceId,
         peerProfileId: peerId, peerDeviceId, requestId, requestDigest: id('9'), expiresAtMs: leaseEnd + 100,
-        peerRoot, peerSignalPublicKey: publicKey.toString('base64url'), route }));
+        peerRoot, peerSignalPublicKey: publicKey.toString('base64url'), ...(temporary ? { temporaryRoom } : { route }) }));
     }
   });
   if (admitted) {
@@ -90,9 +93,42 @@ async function fixture(t, { admitted = true, hasSignal = true } = {}) {
     },
   };
   const input = { store, profileId, peerId, requestId, kind: 'accept', expectedPairRevision: 1, signal: controller.signal, requireCurrent };
-  return { input, controller, lockOrder, retirePeer: () => { peerState = null; }, expire: () => { time = leaseEnd; },
+  const openTemporaryTLS = t.mock.fn();
+  const temporaryChallenge = t.mock.fn();
+  const membership = temporary ? {} : undefined;
+  let temporaryLeaseCurrent = true;
+  let leaseRoute = temporaryRoute;
+  const releaseTemporary = t.mock.fn();
+  const acquireTemporaryRoute = t.mock.fn(async args => {
+    assert.equal(args.membership, membership);
+    assert.equal(args.serverId, temporaryRoom.serverId);
+    const { authorityId, relayId, generationId } = temporaryRoom;
+    assert.deepEqual(args.expected, { authorityId, relayId, generationId });
+    assert.equal(args.storage, store);
+    assert.equal(args.profileId, profileId);
+    assert.equal(args.deviceId, deviceId);
+    assert.equal(args.requireCurrent(), true);
+    if (!admitted) return null;
+    const leaseAbort = new AbortController();
+    const current = () => !leaseAbort.signal.aborted && args.requireCurrent() && temporaryLeaseCurrent && clock() < leaseEnd;
+    return { route: leaseRoute, authorityId, expiresAtMs: leaseEnd, openTLS: openTemporaryTLS, signChallenge: temporaryChallenge,
+      rosterHead: localRoster.rosterHead, signal: leaseAbort.signal, requireCurrent: current,
+      scope: { profileId, deviceId, origin: temporaryRoute.origin, fingerprint: temporaryRoute.tlsFingerprint },
+      withCurrent() { assert.fail('a temporary lease requires its async authority fence'); },
+      async withAuthority(work) {
+        if (!current()) return null;
+        lockOrder.push('local');
+        try { return await work(current); } finally { lockOrder.pop(); }
+      },
+      release() { leaseAbort.abort(); releaseTemporary(); },
+    };
+  });
+  return { input, controller, lockOrder, openTemporaryTLS, temporaryChallenge, acquireTemporaryRoute, releaseTemporary,
+    retirePeer: () => { peerState = null; }, expire: () => { time = leaseEnd; },
+    retireLease: () => { temporaryLeaseCurrent = false; }, changeLeaseRoute: () => { leaseRoute = { ...temporaryRoute, generationId: id('0') }; },
+    removeLocator: direction => state.delete(`friends-temp-contact-return:${direction}.${profileId}.${peerId}.${requestId}`),
     actions: openMailbox => createNativeFriendsRequestActions({ identity, devices, rosters, api, policy: 'community-members',
-      maximumRequests: 8, clock, openMailbox }) };
+      maximumRequests: 8, clock, openMailbox, membership, acquireTemporaryRoute }) };
 }
 
 test('resolutions choose the exact pinned return route and hold both rosters at handshake', async t => {
@@ -138,6 +174,53 @@ test('peer revocation before handshake and lease expiry before use prevent a han
     });
     assert.deepEqual(await provider.receiveResolution(f.input), { status: 'unavailable' });
     assert.equal(close.mock.callCount(), 1);
+    assert.deepEqual(f.lockOrder, []);
+  }
+});
+
+test('temporary accept and response scopes use only the saved room and its private async authority', async t => {
+  const f = await fixture(t, { temporary: true });
+  const scopes = [];
+  const provider = f.actions(async ({ origin, expected, withHandshakeSend, openTLS, signal, signChallenge }) => {
+    assert.equal(origin, temporaryRoute.origin);
+    assert.equal(openTLS, f.openTemporaryTLS);
+    assert.equal(signChallenge, f.temporaryChallenge);
+    assert.notEqual(signal, f.input.signal);
+    assert.deepEqual(expected, { profileId, deviceId, relayId: temporaryRoom.relayId, generationId: temporaryRoom.generationId,
+      fingerprint: temporaryRoute.tlsFingerprint, rosterHead: id('1'), scopes: expected.scopes });
+    scopes.push(expected.scopes);
+    let started = false;
+    await withHandshakeSend(() => { assert.deepEqual(f.lockOrder, ['local', 'peer']); started = true; });
+    assert.equal(started, true);
+    return { close() {} };
+  });
+  assert.deepEqual(await provider.resolveRequest(f.input), { status: 'unavailable' });
+  assert.deepEqual(await provider.submitResolution(f.input), { status: 'unavailable' });
+  assert.deepEqual(await provider.receiveResolution(f.input), { status: 'unavailable' });
+  assert.deepEqual(scopes, [2, 2, 1]);
+  assert.equal(f.releaseTemporary.mock.callCount(), 3);
+});
+
+test('temporary resolution denies a stale peer, changed generation, or removed exact return before credential handoff', async t => {
+  const noPeer = await fixture(t, { temporary: true });
+  noPeer.retirePeer();
+  assert.deepEqual(await noPeer.actions(() => assert.fail('stale peer opened mailbox')).resolveRequest(noPeer.input), { status: 'unavailable' });
+  assert.equal(noPeer.acquireTemporaryRoute.mock.callCount(), 0);
+
+  const changed = await fixture(t, { temporary: true });
+  changed.changeLeaseRoute();
+  assert.deepEqual(await changed.actions(() => assert.fail('changed generation opened mailbox')).resolveRequest(changed.input), { status: 'unavailable' });
+  assert.equal(changed.releaseTemporary.mock.callCount(), 1);
+
+  for (const revoke of [f => f.retireLease(), f => f.removeLocator('outgoing')]) {
+    const f = await fixture(t, { temporary: true });
+    const provider = f.actions(async ({ withHandshakeSend }) => {
+      revoke(f);
+      await withHandshakeSend(() => assert.fail('retired or removed scope started its handshake'));
+      return { close() {} };
+    });
+    assert.deepEqual(await provider.receiveResolution(f.input), { status: 'unavailable' });
+    assert.equal(f.releaseTemporary.mock.callCount(), 1);
     assert.deepEqual(f.lockOrder, []);
   }
 });

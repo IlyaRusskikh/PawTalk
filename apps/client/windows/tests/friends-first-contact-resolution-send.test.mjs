@@ -6,6 +6,7 @@ import acceptedConsent from '../electron/friends-accepted-consent.cjs';
 import responseSend from '../electron/friends-first-contact-resolution-send.cjs';
 import returnState from '../electron/friends-first-contact-return.cjs';
 import pairStore from '../electron/friends-pair-store.cjs';
+import proofOutbox from '../electron/friends-proof-outbox.cjs';
 import relaySelections from '../electron/friends-relay-selections.cjs';
 import { FriendsRelayAdmissions } from '../electron/friends-relay-admissions.cjs';
 import { changeFriendsRelayDenylist, setFriendsRelayAutoAddFromTransaction } from '../electron/friends-relay-policy.cjs';
@@ -13,8 +14,9 @@ import requestProtocol from '../electron/friends-request-proof.cjs';
 import identity from '../electron/friends-root-public.cjs';
 import transactional from '../electron/dm-transactional-state.cjs';
 
-const { stageFirstContactResolution, readStagedFirstContactResolution } = responseSend;
+const { stageFirstContactResolution, readStagedFirstContactResolution, markStagedFirstContactResolutionRelayAccepted } = responseSend;
 const { firstContactReturnBinding, loadFirstContactReturn, saveFirstContactReturnFromTransaction } = returnState;
+const { listPendingFriendResolutions } = proofOutbox;
 const { listPendingAcceptedConsentsFromTransaction, stageAcceptedConsentFromTransaction } = acceptedConsent;
 const { FriendsPairStore } = pairStore;
 const { FriendsRelaySelections } = relaySelections;
@@ -51,6 +53,11 @@ function openStorage(profileId, persisted) {
     },
     rollback() { working = undefined; },
     get(key) { return working.has(key) ? Buffer.from(working.get(key)) : null; },
+    listFriendsPairPeers(owner, before, limit) {
+      const prefix = `state.friends-pair.${owner}.`;
+      return [...working.keys()].filter(key => key.startsWith(prefix) && key < prefix + (before || 'g'))
+        .sort().reverse().slice(0, limit).map(key => key.slice(prefix.length));
+    },
     put(key, value, insertOnly) {
       if (insertOnly && working.has(key)) throw new Error('duplicate fixture key');
       working.set(key, Buffer.from(value));
@@ -60,7 +67,7 @@ function openStorage(profileId, persisted) {
   }, profileId);
 }
 
-async function fixture(t, { encryption = 'whisper' } = {}) {
+async function fixture(t, { encryption = 'whisper', temporary = false } = {}) {
   const accepting = profile(1);
   const sender = profile(2);
   const local = { profileId: accepting.profileId, deviceId: accepting.deviceId, registrationId: accepting.registrationId };
@@ -75,10 +82,12 @@ async function fixture(t, { encryption = 'whisper' } = {}) {
     event: { kind: 'request', actorProfileId: sender.profileId, proofKind: 'targeted-friend-code', request: verified.request } });
   assert.equal(decision, 'pending');
   const snapshot = { peerRoot: sender.root, peerTrust: 'tofu', pair };
+  const routeBinding = temporary ? { temporaryRoom: { serverId: 'a'.repeat(32), authorityId: id(7), relayId: id(4), generationId: id(5) } }
+    : { route: { relayId: id(4), generationId: id(5), origin: 'https://relay.pawtalk.net', tlsFingerprint: id(6) } };
   const locator = { direction: 'incoming', localProfileId: local.profileId, localDeviceId: local.deviceId, peerProfileId: sender.profileId,
     peerDeviceId: sender.deviceId, requestId, requestDigest: verified.request.requestDigest, expiresAtMs: now + 60_000,
     peerRoot: sender.root, peerSignalPublicKey: Buffer.concat([Buffer.of(5), Buffer.alloc(32, 24)]).toString('base64url'),
-    route: { relayId: id(4), generationId: id(5), origin: 'https://relay.pawtalk.net', tlsFingerprint: id(6) } };
+    ...routeBinding };
   const persisted = new Map();
   const storage = openStorage(local.profileId, persisted);
   t.after(() => storage.close());
@@ -93,7 +102,7 @@ async function fixture(t, { encryption = 'whisper' } = {}) {
   let signed;
   let plaintext;
   const ciphertext = Buffer.from([encryption === 'prekey' ? 3 : 2, 9, 12, 18]);
-  const selection = { local, peerProfileId: sender.profileId, requestId };
+  const selection = { local, peerProfileId: sender.profileId, requestId, ...(temporary && routeBinding) };
   const args = { storage, ...selection, api, localRoot: accepting.root, expectedPairRevision: 1,
     policy: 'community-members', maximumRequests: 8, authorityExpiresAtMs: now + 45_000, now: () => now,
     requireCurrent(context) { assert.deepEqual(context, locator); return true; },
@@ -179,6 +188,46 @@ test('a sibling device or unavailable authority cannot sign or seal a response',
   assert.deepEqual(await f.readPair(), f.snapshot);
   assert.deepEqual(await f.readSession(), Buffer.of(0));
   assert.equal(await readStagedFirstContactResolution({ storage: f.storage, ...f.selection, now: () => now }), null);
+});
+
+test('a temporary explicit response stages and discovers exact bytes across restart without a public selection', async t => {
+  for (const kind of ['accept', 'decline']) {
+    await t.test(kind, async subtest => {
+      const f = await fixture(subtest, { temporary: true });
+      const { selection, locator } = f;
+      const args = { ...f.args, kind };
+      const replaced = { ...locator.temporaryRoom, generationId: id(8) };
+      assert.deepEqual(await stageFirstContactResolution({ ...args, temporaryRoom: undefined }), { status: 'route-unavailable' });
+      assert.deepEqual(await stageFirstContactResolution({ ...args, temporaryRoom: replaced }), { status: 'route-unavailable' });
+      assert.deepEqual(await stageFirstContactResolution({ ...args, requireSelectedConsentRoute: true }), { status: 'invalid-resolution' });
+      assert.deepEqual(await stageFirstContactResolution({ ...args, crossed: true }), { status: 'invalid-resolution' });
+      assert.deepEqual(f.counts(), { signCount: 0, encryptCount: 0 });
+      assert.deepEqual(await stageFirstContactResolution(args), { status: 'staged', envelopeId: locator.requestId });
+      assert.equal((await f.readPair()).pair.requests[0].status, kind === 'accept' ? 'accepted' : 'declined');
+      const consent = await f.storage.transaction(tx => listPendingAcceptedConsentsFromTransaction(tx, {
+        storage: f.storage, localProfileId: selection.local.profileId, nowMs: now,
+      }));
+      assert.deepEqual(consent, []);
+      await f.storage.close();
+      const reopened = openStorage(selection.local.profileId, f.persisted);
+      subtest.after(() => reopened.close());
+      const read = overrides => readStagedFirstContactResolution({ storage: reopened, ...selection, now: () => now, ...overrides });
+      assert.equal(await read({ temporaryRoom: undefined }), null);
+      assert.equal(await read({ temporaryRoom: replaced }), null);
+      const packet = await read();
+      assert.deepEqual(packet?.ciphertext, f.ciphertext);
+      assert.deepEqual(packet?.locator, locator);
+      assert.deepEqual(f.counts(), { signCount: 1, encryptCount: 1 });
+      const pending = () => listPendingFriendResolutions({ storage: reopened, localProfileId: selection.local.profileId,
+        localDeviceId: selection.local.deviceId, nowMs: now, includeCrossed: true });
+      assert.deepEqual(await pending(), { items: [{ peerProfileId: selection.peerProfileId, requestId: selection.requestId,
+        expiresAtMs: packet.expiresAtMs }], nextCursor: null });
+      assert.equal(await markStagedFirstContactResolutionRelayAccepted({ storage: reopened,
+        locator: { ...packet.locator, temporaryRoom: replaced } }), false);
+      assert.equal(await markStagedFirstContactResolutionRelayAccepted({ storage: reopened, locator: packet.locator }), true);
+      assert.deepEqual(await pending(), { items: [], nextCursor: null });
+    });
+  }
 });
 
 test('local signed acceptance stages restart-safe consent for the independently selected exact Relay', async t => {

@@ -13,8 +13,9 @@ const { friendsProfileIdForRoot } = require('./friends-root-public.cjs');
 const isId = value => typeof value === 'string' && value.length === 64 && !/[^a-f0-9]/.test(value);
 const isTime = value => Number.isSafeInteger(value) && value > 0;
 
-function locatorScope(local, peerProfileId, requestId) {
-  return { direction: 'incoming', localProfileId: local.profileId, localDeviceId: local.deviceId, peerProfileId, requestId };
+function locatorScope(local, peerProfileId, requestId, temporaryRoom) {
+  return { direction: 'incoming', localProfileId: local.profileId, localDeviceId: local.deviceId, peerProfileId, requestId,
+    ...(temporaryRoom !== undefined && { temporaryRoom }) };
 }
 
 function outboxScope(locator) {
@@ -28,21 +29,23 @@ function outboxScope(locator) {
 async function stageFirstContactResolution({ storage, api, local, localRoot, peerProfileId, requestId, kind,
   expectedPairRevision, issueResolution, authorizePending, authorityExpiresAtMs, requireCurrent, policy,
   maximumRequests, directConsentRoute, requireSelectedConsentRoute, allowInitialReturnSelection, crossed = false,
-  now = Date.now, bindSignal = createDMSignalBinding }) {
+  temporaryRoom, now = Date.now, bindSignal = createDMSignalBinding }) {
   if (![local?.profileId, local?.deviceId, peerProfileId, requestId].every(isId) || local.profileId === peerProfileId ||
       friendsProfileIdForRoot(localRoot) !== local.profileId ||
       !['accept', 'decline'].includes(kind) ||
       (crossed ? kind !== 'accept' || requireSelectedConsentRoute !== true
         : !Number.isSafeInteger(expectedPairRevision) || expectedPairRevision < 1) ||
+      (temporaryRoom !== undefined && (crossed || directConsentRoute !== undefined || requireSelectedConsentRoute || allowInitialReturnSelection)) ||
       !isTime(authorityExpiresAtMs) || typeof issueResolution !== 'function' || typeof requireCurrent !== 'function') {
     return { status: 'invalid-resolution' };
   }
   const receiver = Object.freeze({ profileId: local.profileId, deviceId: local.deviceId, registrationId: local.registrationId });
-  const slot = locatorScope(receiver, peerProfileId, requestId);
+  const slot = locatorScope(receiver, peerProfileId, requestId, temporaryRoom);
   const started = now();
   if (!isTime(started) || started >= authorityExpiresAtMs) return { status: 'authority-expired' };
   const locator = await loadFirstContactReturn({ storage, ...slot, nowMs: started });
   if (!locator) return { status: 'route-unavailable' };
+  const currentSlot = locatorScope(receiver, peerProfileId, requestId, locator.temporaryRoom);
   const deadline = Math.min(locator.expiresAtMs, authorityExpiresAtMs);
   let observedAt = started;
   function readTime() {
@@ -85,7 +88,7 @@ async function stageFirstContactResolution({ storage, api, local, localRoot, pee
   const packet = outboxScope(locator);
   async function sealPacket({ tx, envelopeId, proof, episodeId }) {
     if (!live()) throw new Error('First-contact response route expired');
-    const current = await readFirstContactReturnFromTransaction(tx, slot, observedAt);
+    const current = await readFirstContactReturnFromTransaction(tx, currentSlot, observedAt);
     if (!current || outboxScope(current).routeBinding !== packet.routeBinding || !live()) {
       throw new Error('First-contact response route changed');
     }
@@ -113,19 +116,20 @@ async function stageFirstContactResolution({ storage, api, local, localRoot, pee
 
 // A restarted sender can recover exactly the sealed reply without signing or
 // touching the ratchet. A transport must reauthorize this locator at handoff.
-async function readStagedFirstContactResolution({ storage, local, peerProfileId, requestId, now = Date.now }) {
+async function readStagedFirstContactResolution({ storage, local, peerProfileId, requestId, temporaryRoom, now = Date.now }) {
   return storage.transaction(tx => readStagedFirstContactResolutionFromTransaction(tx, {
-    storage, local, peerProfileId, requestId, now,
+    storage, local, peerProfileId, requestId, temporaryRoom, now,
   }));
 }
 
-async function readStagedFirstContactResolutionFromTransaction(tx, { storage, local, peerProfileId, requestId, now }) {
+async function readStagedFirstContactResolutionFromTransaction(tx, { storage, local, peerProfileId, requestId, temporaryRoom, now }) {
   const at = now();
   if (!isTime(at)) return null;
-  const locator = await readFirstContactReturnFromTransaction(tx, locatorScope(local, peerProfileId, requestId), at);
+  const locator = await readFirstContactReturnFromTransaction(tx, locatorScope(local, peerProfileId, requestId, temporaryRoom), at);
   if (!locator) return null;
   const packet = await readOutgoingFriendPacketFromTransaction(tx, { storage, ...outboxScope(locator), now: () => at });
   if (packet?.episodeId !== undefined) {
+    if (temporaryRoom !== undefined) return null;
     const pairs = new FriendsPairStore({ storage, localProfileId: local.profileId });
     const snapshot = await pairs.readPairFromTransaction(tx, local.profileId, peerProfileId);
     const crossed = await readCrossedConsent(tx, { pair: snapshot?.pair, locator, nowMs: now() });

@@ -119,9 +119,21 @@ async function loadFirstContactReturn({ storage, nowMs, ...scope }) {
   return storage.transaction(tx => readFirstContactReturnFromTransaction(tx, scope, nowMs));
 }
 
+// Main discovers a return locator only for the exact local request. Any
+// transport must later obtain and fence the matching current lease.
+async function findFirstContactReturnFromTransaction(tx, scope, nowMs) {
+  if (!isTime(nowMs)) throw invalidRecord();
+  const key = contextKey(scope);
+  const publicRecord = await readStored(tx, key, false);
+  const roomRecord = await readStored(tx, key, true);
+  if (publicRecord && roomRecord) throw invalidRecord();
+  const record = publicRecord ?? roomRecord;
+  return record && record.localDeviceId === scope.localDeviceId && nowMs < record.expiresAtMs ? record : null;
+}
+
 function firstContactReturnBinding(locator) {
   return createHash('sha256').update(JSON.stringify(locator)).digest('hex');
 }
 
 module.exports = { saveFirstContactReturnFromTransaction, readFirstContactReturnFromTransaction,
-  loadFirstContactReturn, firstContactReturnBinding };
+  findFirstContactReturnFromTransaction, loadFirstContactReturn, firstContactReturnBinding };

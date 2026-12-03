@@ -2,6 +2,7 @@
 
 const { openRelayMailbox } = require('./dm-relay-mailbox.cjs');
 const { readFirstContactReturnFromTransaction } = require('./friends-first-contact-return.cjs');
+const { acquireTemporaryRoomRoute } = require('./friends-local-relay-route.cjs');
 const { acquireNativeFriendsRequestRoute } = require('./friends-native-request-route.cjs');
 const { createFriendsRequestActions } = require('./friends-request-actions.cjs');
 const { listIncomingFriendResolutions } = require('./friends-resolution-inbox-worker.cjs');
@@ -9,8 +10,8 @@ const { readFriendsSignalIdentity } = require('./friends-signal-local-setup.cjs'
 
 const emptyPage = () => ({ items: [], nextCursor: null });
 
-function createNativeFriendsRequestActions({ identity, devices, rosters, api, policy, maximumRequests,
-  requireSelectedConsentRoute = true, clock = Date.now, openTLS, openMailbox = openRelayMailbox }) {
+function createNativeFriendsRequestActions({ identity, devices, rosters, membership, api, policy, maximumRequests,
+  requireSelectedConsentRoute = true, clock = Date.now, openTLS, openMailbox = openRelayMailbox, acquireTemporaryRoute = acquireTemporaryRoomRoute }) {
   async function readLocal(input) {
     const { store, profileId, signal, requireCurrent } = input;
     const live = () => !signal?.aborted && requireCurrent() === true;
@@ -25,13 +26,36 @@ function createNativeFriendsRequestActions({ identity, devices, rosters, api, po
     return { localRoot: root.profileKey, local: { ...address, registrationId: localSignal.registrationId } };
   }
 
-  async function acquire(input, locator, signal, operation) {
-    const { store, profileId, requireCurrent } = input;
-    const { localDeviceId: deviceId, peerDeviceId, peerRoot, route } = locator;
+  async function acquire(input, locator, signal, operation, requireCurrent = input.requireCurrent) {
+    const { store, profileId } = input;
+    const { localDeviceId: deviceId, peerDeviceId, peerRoot, temporaryRoom } = locator;
+    const peerScope = { localProfileId: profileId, pinnedRoot: peerRoot, deviceId: peerDeviceId };
+    const encodedLocator = JSON.stringify(locator);
+    const sameStoredLocator = async (tx, nowMs) =>
+      JSON.stringify(await readFirstContactReturnFromTransaction(tx, locator, nowMs)) === encodedLocator;
+    let observedAt = 0;
+    function readTemporaryTime() {
+      if (signal?.aborted || requireCurrent() !== true) return null;
+      const nowMs = clock();
+      if (!Number.isSafeInteger(nowMs) || nowMs <= 0 || nowMs < observedAt || nowMs >= locator.expiresAtMs) return null;
+      observedAt = nowMs;
+      return nowMs;
+    }
+    let proof;
+    if (temporaryRoom) {
+      const at = readTemporaryTime();
+      if (!membership || at === null || !await store.transaction(tx => sameStoredLocator(tx, at))) return null;
+      proof = await rosters.readStoredProof({ ...peerScope, nowMs: at });
+      if (!proof || !await rosters.readCurrentDevice({ ...peerScope, proof, nowMs: at }) || readTemporaryTime() === null) return null;
+    }
     // The exact protected return locator chooses a route. Current own
     // admission and both device rosters independently authorize its use.
-    const lease = await acquireNativeFriendsRequestRoute({ identity, devices, rosters, storage: store, route,
-      profileId, localDeviceId: deviceId, receive: true, requireCurrent, signal, clock });
+    const lease = temporaryRoom ? await acquireTemporaryRoute({ serverId: temporaryRoom.serverId, expected: {
+      authorityId: temporaryRoom.authorityId, relayId: temporaryRoom.relayId, generationId: temporaryRoom.generationId,
+    }, identity, devices, rosters, storage: store, profileId, deviceId, membership,
+    requireCurrent: () => readTemporaryTime() !== null, signal, clock, openTLS }) :
+      await acquireNativeFriendsRequestRoute({ identity, devices, rosters, storage: store, route: locator.route,
+        profileId, localDeviceId: deviceId, receive: true, requireCurrent, signal, clock });
     if (!lease) return null;
     let mailbox;
     let transferred = false;
@@ -39,21 +63,27 @@ function createNativeFriendsRequestActions({ identity, devices, rosters, api, po
       try { mailbox?.close(); } finally { lease.release(); }
     }
     try {
-      const nowMs = lease.readTime();
+      const route = temporaryRoom ? lease.route : locator.route;
+      if (temporaryRoom && (lease.authorityId !== temporaryRoom.authorityId || route?.relayId !== temporaryRoom.relayId ||
+          route.generationId !== temporaryRoom.generationId || lease.scope?.profileId !== profileId || lease.scope.deviceId !== deviceId ||
+          lease.scope.origin !== route.origin || lease.scope.fingerprint !== route.tlsFingerprint || typeof lease.withAuthority !== 'function' ||
+          typeof lease.openTLS !== 'function' || !(lease.signal instanceof AbortSignal))) return null;
+      const readTime = temporaryRoom ? () => lease.requireCurrent() ? readTemporaryTime() : null : lease.readTime;
+      const withLocal = temporaryRoom ? lease.withAuthority : lease.withCurrent;
+      const nowMs = readTime();
       if (nowMs === null || nowMs >= locator.expiresAtMs) return null;
-      const peerScope = { localProfileId: profileId, pinnedRoot: peerRoot, deviceId: peerDeviceId };
-      const proof = await rosters.readStoredProof({ ...peerScope, nowMs });
+      proof ??= await rosters.readStoredProof({ ...peerScope, nowMs });
       if (!proof || !lease.requireCurrent()) return null;
       const peer = await rosters.readCurrentDevice({ ...peerScope, proof, nowMs });
       if (!peer) return null;
       const expiresAtMs = Math.min(lease.expiresAtMs, locator.expiresAtMs, peer.expiresAtMs);
       const live = () => {
-        const at = lease.readTime();
+        const at = readTime();
         return at !== null && at < expiresAtMs;
       };
       if (!live()) return null;
-      const withPeer = work => lease.withCurrent(requireLocal => {
-        const at = lease.readTime();
+      const withPeer = work => withLocal(requireLocal => {
+        const at = readTime();
         if (at === null || at >= expiresAtMs || !requireLocal()) return null;
         return rosters.useCurrentDevice({ ...peerScope, proof, nowMs: at }, current => {
           if (current.rosterHead !== peer.rosterHead || current.deviceKey !== peer.deviceKey) return null;
@@ -61,23 +91,29 @@ function createNativeFriendsRequestActions({ identity, devices, rosters, api, po
           return currentAuthority() ? work(currentAuthority) : null;
         });
       });
-      const expectedLocator = JSON.stringify(locator);
       const { origin, relayId, generationId, tlsFingerprint: fingerprint } = route;
-      mailbox = await openMailbox({ origin, signal: lease.policySignal ? AbortSignal.any([signal, lease.policySignal].filter(Boolean)) : signal,
-        ...(openTLS && { openTLS }),
+      const relaySignal = temporaryRoom ? lease.signal : lease.policySignal ? AbortSignal.any([signal, lease.policySignal].filter(Boolean)) : signal;
+      const relayTLS = temporaryRoom ? lease.openTLS : openTLS;
+      mailbox = await openMailbox({ origin, signal: relaySignal,
+        ...(relayTLS && { openTLS: relayTLS }),
         expected: { profileId, deviceId, relayId, generationId, fingerprint, rosterHead: lease.rosterHead,
           scopes: operation === 'send' ? 2 : 1 },
         signChallenge: lease.signChallenge,
         withHandshakeSend: start => withPeer(current => store.transaction(async tx => {
-          const at = lease.readTime();
+          const at = readTime();
           if (at === null) return;
-          const stored = await readFirstContactReturnFromTransaction(tx, locator, at);
-          if (JSON.stringify(stored) === expectedLocator && current()) start();
+          if (await sameStoredLocator(tx, at) && current()) start();
         })),
       });
       if (!live()) return null;
+      const withCurrent = temporaryRoom ? (candidate, work) => withPeer(async current => {
+        const at = readTime();
+        if (JSON.stringify(candidate) !== encodedLocator || at === null ||
+            !await store.transaction(tx => sameStoredLocator(tx, at)) || !current()) return null;
+        return work(current);
+      }) : (_locator, work) => withPeer(() => work());
       transferred = true;
-      return { mailbox, expiresAtMs, requireCurrent: live, withCurrent: (_locator, work) => withPeer(() => work()), release };
+      return { mailbox, expiresAtMs, requireCurrent: live, withCurrent, release, ...(temporaryRoom && { route, signal: relaySignal }) };
     } finally {
       if (!transferred) release();
     }
@@ -90,7 +126,7 @@ function createNativeFriendsRequestActions({ identity, devices, rosters, api, po
       allowInitialReturnSelection: requireSelectedConsentRoute, now: clock,
       getLocalIdentity: () => readLocal(input),
       issueResolution: request => identity.issuePrivateFriendResolution(request),
-      acquireRoute: (locator, signal, operation) => acquire(input, locator, signal, operation),
+      acquireRoute: (locator, signal, operation, live) => acquire(input, locator, signal, operation, live),
     });
   }
 

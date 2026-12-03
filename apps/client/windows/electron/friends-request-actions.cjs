@@ -1,7 +1,7 @@
 'use strict';
 
 const { readAuthenticatedFriendResolutionRoute } = require('./dm-relay-mailbox.cjs');
-const { loadFirstContactReturn } = require('./friends-first-contact-return.cjs');
+const { findFirstContactReturnFromTransaction } = require('./friends-first-contact-return.cjs');
 const { listPendingFriendResolutions } = require('./friends-proof-outbox.cjs');
 const { readStagedFirstContactResolution, stageFirstContactResolution } = require('./friends-first-contact-resolution-send.cjs');
 const { createFirstContactResolutionTransport } = require('./friends-first-contact-resolution-transport.cjs');
@@ -36,24 +36,29 @@ function createFriendsRequestActions({ api, getLocalIdentity, issueResolution, a
     const { local, localRoot } = identity;
     const at = now();
     if (!isTime(at)) return { status: 'unavailable' };
-    const locator = await loadFirstContactReturn({ storage: store, localProfileId: profileId,
-      localDeviceId: local.deviceId, direction: operation === 'receive' ? 'outgoing' : 'incoming', peerProfileId: peerId, requestId, nowMs: at });
+    const locator = await store.transaction(tx => findFirstContactReturnFromTransaction(tx, { localProfileId: profileId,
+      localDeviceId: local.deviceId, direction: operation === 'receive' ? 'outgoing' : 'incoming', peerProfileId: peerId, requestId }, at));
     if (!live()) return { status: 'locked' };
     if (!locator) return { status: 'unavailable' };
 
-    const route = await acquireRoute(locator, signal, operation);
+    const route = locator.temporaryRoom ? await acquireRoute(locator, signal, operation, live)
+      : await acquireRoute(locator, signal, operation);
     try {
       if (!live()) return { status: 'locked' };
       if (!route || !isTime(route.expiresAtMs) || typeof route.requireCurrent !== 'function' ||
           typeof route.withCurrent !== 'function') return { status: 'unavailable' };
 
+      const { temporaryRoom } = locator;
+      const transportRoute = temporaryRoom ? route.route : locator.route;
+      if (!transportRoute || (temporaryRoom && (transportRoute.relayId !== temporaryRoom.relayId ||
+          transportRoute.generationId !== temporaryRoom.generationId || !(route.signal instanceof AbortSignal)))) return { status: 'unavailable' };
       const expectedLocator = JSON.stringify(locator);
       const current = candidate => {
         if (!live() || JSON.stringify(candidate) !== expectedLocator || now() >= route.expiresAtMs ||
             route.requireCurrent(locator) !== true) return false;
         try {
           const authenticated = readAuthenticatedFriendResolutionRoute(route.mailbox, local, operation);
-          const { origin, relayId, generationId, tlsFingerprint } = locator.route;
+          const { origin, relayId, generationId, tlsFingerprint } = transportRoute;
           return authenticated.origin === origin && authenticated.relayId === relayId &&
             authenticated.generationId === generationId && authenticated.tlsFingerprint === tlsFingerprint;
         } catch (error) {
@@ -63,7 +68,10 @@ function createFriendsRequestActions({ api, getLocalIdentity, issueResolution, a
       };
       const withCurrent = (candidate, work) => {
         if (!current(candidate)) return null;
-        return route.withCurrent(locator, () => current(candidate) ? work() : null);
+        return route.withCurrent(locator, requireAuthority => {
+          const authorized = () => current(candidate) && (typeof requireAuthority === 'function' ? requireAuthority() === true : !temporaryRoom);
+          return authorized() ? work(authorized) : null;
+        });
       };
       if (!current(locator)) return { status: 'unavailable' };
 
@@ -73,8 +81,9 @@ function createFriendsRequestActions({ api, getLocalIdentity, issueResolution, a
         request.recipientProfileId === recipientId && request.expiresAtMs > now();
       return await action({ storage: store, api, local, localRoot, policy, maximumRequests, authorizePending,
         now, locator, requireCurrent: current, withCurrent, mailbox: route.mailbox, authorityExpiresAtMs: route.expiresAtMs,
-        directConsentRoute: route.directConsentRoute, requireSelectedConsentRoute,
-        peerProfileId: peerId, requestId, signal });
+        ...(temporaryRoom ? { temporaryRoom, transportRoute } : { directConsentRoute: route.directConsentRoute }),
+        requireSelectedConsentRoute: !temporaryRoom && requireSelectedConsentRoute,
+        peerProfileId: peerId, requestId, signal: temporaryRoom ? route.signal : signal });
     } finally {
       route?.release?.();
     }
@@ -84,8 +93,10 @@ function createFriendsRequestActions({ api, getLocalIdentity, issueResolution, a
     const { expectedPairRevision, kind } = input ?? {};
     if ((!isTime(expectedPairRevision)) || (kind !== 'accept' && kind !== 'decline')) return { status: 'invalid-request' };
     return run(input, 'send', async ({ locator, withCurrent, ...context }) => {
-      const staged = await withCurrent(locator, () =>
-        stageFirstContactResolution({ ...context, expectedPairRevision, kind, issueResolution, allowInitialReturnSelection }));
+      const staged = await withCurrent(locator, requireAuthority =>
+        stageFirstContactResolution({ ...context, expectedPairRevision, kind, issueResolution,
+          requireCurrent: candidate => requireAuthority() && context.requireCurrent(candidate),
+          allowInitialReturnSelection: !locator.temporaryRoom && allowInitialReturnSelection }));
       if (staged?.status === 'staged' || staged?.status === 'already-staged') return { status: 'queued' };
       if (staged?.status === 'storage-conflict' || staged?.status === 'request-unavailable') return { status: 'none' };
       return { status: 'unavailable' };
@@ -96,6 +107,7 @@ function createFriendsRequestActions({ api, getLocalIdentity, issueResolution, a
   // confirmation or pending-pair revision authorizes the transport.
   function submitResolution(input) {
     return run(input, 'send', async ({ locator, peerProfileId, requestId, signal, withCurrent, ...context }) => {
+      if (locator.temporaryRoom && input.crossed === true) return { status: 'unavailable' };
       if (input.crossed === true && requireSelectedConsentRoute) {
         const staged = await withCurrent(locator, async () => {
           if (await readStagedFirstContactResolution({ ...context, peerProfileId, requestId })) return { status: 'already-staged' };

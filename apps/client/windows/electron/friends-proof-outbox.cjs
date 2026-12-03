@@ -3,7 +3,8 @@
 const { createHash } = require('node:crypto');
 const { readDirectConsentRoute, stageAcceptedConsentFromTransaction } = require('./friends-accepted-consent.cjs');
 const { crossedConsentAnchor, readCrossedConsent } = require('./friends-crossed-consent.cjs');
-const { firstContactReturnBinding, readFirstContactReturnFromTransaction } = require('./friends-first-contact-return.cjs');
+const { findFirstContactReturnFromTransaction, firstContactReturnBinding, readFirstContactReturnFromTransaction } =
+  require('./friends-first-contact-return.cjs');
 const { FriendsPairStore } = require('./friends-pair-store.cjs');
 const { planPrivateFriendProof } = require('./friends-proof-service.cjs');
 const { verifyPrivateFriendResolution } = require('./friends-request-proof.cjs');
@@ -310,12 +311,12 @@ async function listPendingFriendResolutions({ storage, localProfileId, localDevi
           }
           continue;
         }
-        const locator = await readFirstContactReturnFromTransaction(tx, {
+        const locator = await findFirstContactReturnFromTransaction(tx, {
           direction: 'incoming', localProfileId, localDeviceId, peerProfileId, requestId,
         }, nowMs);
         if (!locator || (record && firstContactReturnBinding(locator) !== record.routeBinding)) continue;
         if (!record || record.episodeId !== undefined) {
-          if (!includeCrossed) continue;
+          if (!includeCrossed || locator.temporaryRoom) continue;
           const crossed = await readCrossedConsent(tx, { pair: snapshot.pair, locator, nowMs });
           if (!crossed || (record && (crossed.episodeId !== record.episodeId ||
               crossed.selectionRevision !== record.selectionRevision))) continue;

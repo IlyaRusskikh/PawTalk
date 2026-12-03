@@ -454,6 +454,14 @@ test('pinned temporary LAN enrollment preserves exact joined scope through both 
     relayId: temporaryRoom.relayId, generationId: temporaryRoom.generationId };
   const repeat = await acquireTemporaryRoomRoute({ ...routeOptions, expected: routeBinding });
   assert.equal(repeat.authorityId, routeLease.authorityId);
+  const opaqueReturnBinding = { authorityId: routeLease.authorityId,
+    relayId: temporaryRoom.relayId, generationId: temporaryRoom.generationId };
+  const returnLease = await acquireTemporaryRoomRoute({ ...routeOptions, expected: opaqueReturnBinding });
+  assert.equal(returnLease?.authorityId, routeLease.authorityId);
+  returnLease.release();
+  const beforeWrongAuthority = relay.dials();
+  assert.equal(await acquireTemporaryRoomRoute({ ...routeOptions, expected: { ...opaqueReturnBinding, authorityId: hexId('a') } }), null);
+  assert.equal(relay.dials(), beforeWrongAuthority, 'an unknown return authority must never probe the room');
   let localAuthority;
   assert.equal(await routeLease.withAuthority(async current => {
     localAuthority = current;
@@ -506,6 +514,7 @@ test('pinned temporary LAN enrollment preserves exact joined scope through both 
   credentials.set('pawtalk:memberships:v2', JSON.stringify([{ ...record, address: address.replace('10.12.13.14', '10.12.13.15') }]));
   const beforeReplacement = relay.dials();
   assert.equal(await acquireTemporaryRoomRoute({ ...routeOptions, expected: routeBinding }), null);
+  assert.equal(await acquireTemporaryRoomRoute({ ...routeOptions, expected: opaqueReturnBinding }), null);
   assert.equal(relay.dials(), beforeReplacement, 'a persisted retry must not probe a replacement endpoint');
   assert.equal(await repeat.withCurrent(() => assert.fail('the joined room changed')), null);
   active = false;
@@ -3065,11 +3074,12 @@ test('sealed outbox reserves, resumes and submits exact bytes through authentica
   assert.equal(encryptions, 1);
 });
 
-async function seedResolution(t, local, peer, route, direction, nowMs, requestId, timeline = false) {
+async function seedResolution(t, local, peer, route, direction, nowMs, requestId, timeline = false, temporaryRoom) {
   const expiresAtMs = nowMs + 60_000;
   const locator = { direction, localProfileId: local.profileId, localDeviceId: local.deviceId, peerProfileId: peer.profileId,
     peerDeviceId: peer.deviceId, requestId, requestDigest: hexId('9'), expiresAtMs, peerRoot: peer.root,
-    peerSignalPublicKey: Buffer.concat([Buffer.of(5), Buffer.alloc(32, 24)]).toString('base64url'), route };
+    peerSignalPublicKey: Buffer.concat([Buffer.of(5), Buffer.alloc(32, 24)]).toString('base64url'),
+    ...(temporaryRoom ? { temporaryRoom } : { route }) };
   const outgoing = direction === 'outgoing';
   const request = { requestId, requestDigest: locator.requestDigest, senderProfileId: outgoing ? local.profileId : peer.profileId,
     recipientProfileId: outgoing ? peer.profileId : local.profileId, issuedAtMs: nowMs - 2000, expiresAtMs, status: 'pending' };
@@ -3167,6 +3177,70 @@ for (const loss of ['socket loss', 'local acknowledgement write failure']) test(
   const alternate = await relay.open({ origin: 'https://other.pawtalk.net' });
   assert.deepEqual(await worker(alternate).receive(selection), { status: 'route-unavailable' });
   assert.equal(acks, 2);
+});
+
+test('temporary response fences pinned fetch, commit and ACK to one exact room', async t => {
+  const local = resolutionProfile(hexId('1'));
+  const peer = resolutionProfile(hexId('2'));
+  const requestId = hexId('b');
+  const nowMs = 1_800_000_000_000;
+  const expiresAtMs = nowMs + 30_000;
+  let fetches = 0;
+  let acks = 0;
+  let opens = 0;
+  let held = false;
+  let active = true;
+  const relay = await fixture(t, (input, response, reply) => {
+    if (input.op === 'fetchFriendResolution') {
+      assert.deepEqual(input, { op: 'fetchFriendResolution', requestId });
+      if (++fetches === 1) active = false;
+      reply(response, 200, { ciphertext: bytes.toString('base64'), expiresAtMs });
+    } else {
+      assert.deepEqual(input, { op: 'acknowledgeFriendResolution', requestId, digest });
+      if (++acks === 1) active = false;
+      reply(response, 200, { ok: true });
+    }
+    return true;
+  }, undefined, { scopes: 1, profileId: local.profileId, deviceId: local.deviceId, relayStorageHeader: 'volatile' }, true, true);
+  const mailbox = await relay.open({ origin: 'https://192.168.1.1:19000' });
+  const transportRoute = readAuthenticatedFriendResolutionRoute(mailbox, local, 'receive');
+  const temporaryRoom = { serverId: '4'.repeat(32), authorityId: hexId('6'),
+    relayId: transportRoute.relayId, generationId: transportRoute.generationId };
+  const { request, locator, storage, pairs } = await seedResolution(t, local, peer, undefined, 'outgoing', nowMs, requestId, false, temporaryRoom);
+  const prepared = preparePrivateFriendResolution({ request, kind: 'accept', actorProfileId: peer.profileId,
+    actorRoot: peer.root, issuedAtMs: nowMs - 1000 });
+  const proof = { ...prepared.proof, signature: sign(null, prepared.frame, peer.privateKey).toString('base64url') };
+  const worker = overrides => createFirstContactResolutionTransport({ storage, mailbox, local, localRoot: local.root,
+    temporaryRoom, transportRoute, now: () => nowMs, policy: 'community-members', maximumRequests: 8,
+    authorizePending: actual => held && actual.requestDigest === request.requestDigest, requireCurrent: () => true,
+    async withCurrent(expected, work) {
+      assert.deepEqual(expected, locator);
+      assert.equal(held, false);
+      held = true;
+      try { return await work(() => held && active); } finally { held = false; }
+    },
+    async openPacket({ tx }) {
+      assert.equal(held && active, true);
+      opens++;
+      await tx.insertState('response-test', 'ratchet', Buffer.of(1));
+      return encodeFirstContactResolutionPacket(proof);
+    }, ...overrides });
+  const selection = { peerProfileId: peer.profileId, requestId };
+  assert.deepEqual(await worker({ temporaryRoom: { ...temporaryRoom, authorityId: hexId('7') } }).receive(selection),
+    { status: 'route-unavailable' });
+  assert.deepEqual(await worker({ transportRoute: { ...transportRoute, tlsFingerprint: hexId('8') } }).receive(selection),
+    { status: 'route-unavailable' });
+  assert.deepEqual(await worker({ withCurrent: (_locator, work) => work() }).receive(selection), { status: 'authority-expired' });
+  assert.deepEqual([fetches, opens, acks], [0, 0, 0]);
+  assert.deepEqual(await worker().receive(selection), { status: 'authority-expired' });
+  assert.equal((await pairs.readPair(local.profileId, peer.profileId)).pair.requests[0].status, 'pending');
+  assert.deepEqual([fetches, opens, acks], [1, 0, 0]);
+  active = true;
+  assert.deepEqual(await worker().receive(selection), { status: 'committed', decision: 'friends', acknowledged: false });
+  active = true;
+  assert.deepEqual(await worker().receive(selection), { status: 'duplicate', acknowledged: true });
+  assert.deepEqual(await worker().receive(selection), { status: 'duplicate', acknowledged: true });
+  assert.deepEqual([fetches, opens, acks], [2, 1, 2]);
 });
 
 for (const when of ['before fetch handoff', 'before ACK handoff', 'after ACK handoff']) test(`incoming response honors a local block ${when}`, async t => {

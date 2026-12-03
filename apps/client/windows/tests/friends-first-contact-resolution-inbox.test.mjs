@@ -225,6 +225,59 @@ test('decline does not establish friendship and requires an exact outgoing locat
     { storage, localProfileId: input.localProfileId, nowMs })), []);
 });
 
+test('temporary resolution keeps Signal, pair and opaque room receipt atomic through the final guard', async t => {
+  const data = setup();
+  const { route: publicRoute, ...input } = data.input;
+  const { route: _route, ...locator } = data.locator;
+  const temporaryRoom = { serverId: 'a'.repeat(32), authorityId: id(51), relayId: id(52), generationId: id(53) };
+  const wrongRoom = { ...temporaryRoom, authorityId: id(54) };
+  const { storage } = openStore(t, input.localProfileId);
+  const pairs = await seed(storage, { ...data, locator: { ...locator, temporaryRoom } });
+  const receive = { ...input, storage, temporaryRoom, directConsentRoute: publicRoute, requireSelectedConsentRoute: true };
+  const noOpen = () => assert.fail('Out-of-scope or already-committed resolution entered Signal');
+  const caseInput = { ...receive, openPacket: noOpen };
+  assert.deepEqual(await commitFirstContactResolutionPacket({ ...caseInput, temporaryRoom: wrongRoom }), { status: 'resolution-unavailable' });
+  assert.deepEqual(await commitFirstContactResolutionPacket({ ...caseInput, temporaryRoom: undefined, route: publicRoute }),
+    { status: 'resolution-unavailable' });
+  assert.deepEqual(await commitFirstContactResolutionPacket({ ...caseInput, route: publicRoute }), { status: 'invalid-packet' });
+
+  const crossed = openPacketFixture(data, encodeFirstContactResolutionPacket(data.proof, id(55)));
+  assert.deepEqual(await commitFirstContactResolutionPacket({ ...receive, openPacket: crossed.openPacket }), { status: 'invalid-packet' });
+  assert.ok(crossed.wiped());
+  await assertUncommitted({ ...data, input: { ...input, temporaryRoom } }, storage, pairs);
+
+  const ordinary = encodeFirstContactResolutionPacket(data.proof);
+  const stale = openPacketFixture(data, ordinary);
+  let valid = true;
+  const lateLoss = { transaction: (work, beforeCommit) => storage.transaction(work, () => {
+    valid = false;
+    beforeCommit();
+  }) };
+  assert.deepEqual(await commitFirstContactResolutionPacket({ ...receive, storage: lateLoss, openPacket: stale.openPacket,
+    requireCurrent: () => valid }), { status: 'authority-expired' });
+  assert.ok(stale.wiped());
+  await assertUncommitted({ ...data, input: { ...input, temporaryRoom } }, storage, pairs);
+
+  const opened = openPacketFixture(data, ordinary);
+  assert.deepEqual(await commitFirstContactResolutionPacket({ ...receive, openPacket: opened.openPacket }),
+    { status: 'committed', decision: 'friends' });
+  const digest = createHash('sha256').update(input.ciphertext).digest('hex');
+  assert.deepEqual(await commitFirstContactResolutionPacket(caseInput), { status: 'duplicate' });
+  assert.deepEqual(await commitFirstContactResolutionPacket({ ...caseInput, temporaryRoom: wrongRoom }), { status: 'packet-conflict' });
+  assert.deepEqual(await loadFirstContactResolutionReceipt(receive), { digest });
+  for (const altered of [{ temporaryRoom: wrongRoom }, { temporaryRoom: undefined, route: publicRoute }]) {
+    assert.equal(await loadFirstContactResolutionReceipt({ ...receive, ...altered }), null);
+    assert.equal(await markFirstContactResolutionAcknowledged({ ...receive, ...altered, digest }), false);
+  }
+  assert.equal(await markFirstContactResolutionAcknowledged({ ...receive, digest }), true);
+  const stored = JSON.parse((await storage.transaction(tx => tx.getState(namespace,
+    [input.localProfileId, input.peerProfileId, input.requestId].join('.')))).toString());
+  assert.deepEqual(stored, { version: 3, localDeviceId: input.localDeviceId, peerDeviceId: input.peerDeviceId,
+    envelopeId: input.envelopeId, expiresAtMs: input.expiresAtMs, temporaryScope: firstContactReturnBinding(temporaryRoom), digest });
+  assert.deepEqual(await storage.transaction(tx => listPendingAcceptedConsentsFromTransaction(tx,
+    { storage, localProfileId: input.localProfileId, nowMs })), []);
+});
+
 test('incoming response scanning bounds skipped rows and preserves exact device and expiry across pages', async t => {
   const data = setup();
   const { input, snapshot, locator } = data;

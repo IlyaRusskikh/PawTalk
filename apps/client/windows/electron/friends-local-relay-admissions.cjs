@@ -10,6 +10,12 @@ const writes = new Map();
 const identifier = value => typeof value === 'string' && value.length === 64 && /^[a-f0-9]{64}$/.test(value);
 const time = value => Number.isSafeInteger(value) && value > 0;
 
+function temporaryRelayAuthorityId(endpointId, scope, revision) {
+  return createHash('sha256').update('pawtalk-private-temporary-relay-route-v1\0').update(JSON.stringify([
+    endpointId, scope, revision,
+  ])).digest('hex');
+}
+
 function withGrantGate(key, work) {
   const operation = (writes.get(key) ?? Promise.resolve()).catch(() => {}).then(work);
   writes.set(key, operation);
@@ -56,13 +62,27 @@ function createLocalRelayEnrollmentAdmissions({ storage, profileId, deviceId, co
     }
   }
 
+  function currentRecord(record, now) {
+    return record.version === 2 && record.binding === binding && record.relayId === relayId && record.generationId === generationId &&
+      time(now) && now < record.expiresAtMs;
+  }
+
   function resultFor(record, now) {
-    if (record.version !== 2 || record.binding !== binding || record.relayId !== relayId || record.generationId !== generationId ||
-        !time(now) || record.expiresAtMs <= now || !liveRoute()) return null;
+    if (!currentRecord(record, now) || !liveRoute()) return null;
     return Object.freeze({ ...scope, grantId: record.grantId, expiresAtMs: record.expiresAtMs });
   }
 
   return Object.freeze({
+    // This local comparison prevents a persisted return route from probing a
+    // replacement endpoint. A live capability is still required for use.
+    async matchesAuthority({ endpointId, authorityId }) {
+      if (!identifier(endpointId) || !identifier(authorityId)) return false;
+      return await withCurrentCommunity(() => storage.transaction(async tx => {
+        const record = await readRecord(tx);
+        if (!currentRecord(record, clock()) || await friendsRelayDeniedFromTransaction(tx, profileId, relayId)) return false;
+        return temporaryRelayAuthorityId(endpointId, { ...scope, grantId: record.grantId }, record.revision) === authorityId;
+      })) === true;
+    },
     async read(query) {
       if (query.deviceId !== deviceId || query.relayId !== relayId) throw new Error('Invalid local Relay enrollment scope');
       const snapshot = await withCurrentCommunity(() => storage.transaction(async tx => {
@@ -142,4 +162,4 @@ function createLocalRelayEnrollmentAdmissions({ storage, profileId, deviceId, co
   });
 }
 
-module.exports = { createLocalRelayEnrollmentAdmissions };
+module.exports = { createLocalRelayEnrollmentAdmissions, temporaryRelayAuthorityId };

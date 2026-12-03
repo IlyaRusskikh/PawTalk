@@ -2,7 +2,7 @@
 
 const { createHash } = require('node:crypto');
 const { probeTemporaryRoomEnrollment, readTemporaryRoomEnrollmentProof } = require('./friends-relay-capabilities.cjs');
-const { createLocalRelayEnrollmentAdmissions } = require('./friends-local-relay-admissions.cjs');
+const { createLocalRelayEnrollmentAdmissions, temporaryRelayAuthorityId } = require('./friends-local-relay-admissions.cjs');
 const { createTemporaryRelayDial } = require('./friends-local-relay-transport.cjs');
 const { captureFriendsRelayPolicy } = require('./friends-relay-policy.cjs');
 
@@ -14,7 +14,8 @@ async function acquireTemporaryRoomRoute({ serverId, profileId, deviceId, identi
   requireCurrent: current, signal, expected, clock = Date.now, probeTemporaryRoom = probeTemporaryRoomEnrollment, openTLS } = {}) {
   if (!hex(serverId, 32) || !hex(profileId, 64) || !hex(deviceId, 64) || !(signal instanceof AbortSignal) ||
       typeof current !== 'function' || typeof clock !== 'function') return null;
-  if (expected !== undefined && !['endpointId', 'authorityId', 'relayId', 'generationId'].every(field => hex(expected?.[field], 64))) return null;
+  if (expected !== undefined && (!['authorityId', 'relayId', 'generationId'].every(field => hex(expected?.[field], 64)) ||
+      (expected.endpointId !== undefined && !hex(expected.endpointId, 64)))) return null;
   const binding = expected && { ...expected };
 
   const policy = captureFriendsRelayPolicy(profileId);
@@ -36,7 +37,7 @@ async function acquireTemporaryRoomRoute({ serverId, profileId, deviceId, identi
     const endpointId = createHash('sha256').update('pawtalk-private-temporary-relay-endpoint-v1\0').update(JSON.stringify([
       serverId, origin, tlsFingerprint, cutoverDigest, anchorDigest,
     ])).digest('hex');
-    if (binding && binding.endpointId !== endpointId) return null;
+    if (binding?.endpointId !== undefined && binding.endpointId !== endpointId) return null;
     const root = await identity.get();
     const device = await devices.get(profileId);
     const at = readTime();
@@ -53,6 +54,12 @@ async function acquireTemporaryRoomRoute({ serverId, profileId, deviceId, identi
     };
     const withCurrentCommunity = work => membership.withCurrentFriendsLocalRelayCommunity(community,
       () => rosterLive() ? work() : null);
+    if (binding) {
+      const { relayId, generationId, authorityId } = binding;
+      const known = createLocalRelayEnrollmentAdmissions({ storage, profileId, deviceId, community,
+        route: { origin, tlsFingerprint, relayId, generationId }, clock, withCurrentCommunity });
+      if (!await known.matchesAuthority({ endpointId, authorityId })) return null;
+    }
     const withRoster = work => {
       if (!rosterLive()) return null;
       return rosters.useCurrentDevice({ ...rosterScope, proof, nowMs: observedAt }, checked => withCurrentCommunity(() =>
@@ -115,9 +122,7 @@ async function acquireTemporaryRoomRoute({ serverId, profileId, deviceId, identi
       return devices.signRelayChallenge({ socket, expected: { ...claims, scopes: expected.scopes }, challenge, clock,
         withCurrent: sign => withAuthority(guard => guard() && sockets.has(socket) ? sign() : null) });
     }
-    const authorityId = createHash('sha256').update('pawtalk-private-temporary-relay-route-v1\0').update(JSON.stringify([
-      endpointId, scope, lease.admission.revision,
-    ])).digest('hex');
+    const authorityId = temporaryRelayAuthorityId(endpointId, scope, lease.admission.revision);
     if (binding && binding.authorityId !== authorityId) return null;
     return Object.freeze({ route, scope, admission: lease.admission, rosterHead: signed.rosterHead, expiresAtMs, endpointId, authorityId,
       signal: operation, requireCurrent, withCurrent, withCurrentGrant, withAuthority, openTLS: openRouteTLS, signChallenge,
