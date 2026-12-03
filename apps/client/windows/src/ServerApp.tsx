@@ -88,7 +88,7 @@ function protectedNotificationPrefs(state: ProtectedServerState) {
     mutedChannels: state.channels.filter(channel => channel.kind === 'text' && isChannelMuted(state.serverId, channel.id)).map(channel => channel.id) };
 }
 function TemporaryRelayEnrollment({ serverId, address }: Pick<ServerRecord, 'serverId' | 'address'>) {
-  const [status, setStatus] = useState<'idle' | 'working' | 'roster-pending' | 'unavailable'>('idle');
+  const [status, setStatus] = useState<'idle' | 'working' | 'roster-ready' | 'roster-pending' | 'unavailable'>('idle');
   const preview = window.desktop?.friendsRelayLocalEnrollmentPreview;
   const apply = window.desktop?.friendsRelayLocalEnrollmentApply;
   const localAddress = /^pawtalk:\/\/(?:10\.\d{1,3}\.|172\.(?:1[6-9]|2\d|3[01])\.|192\.168\.)\d{1,3}\.\d{1,3}:\d+\//.test(address);
@@ -104,17 +104,20 @@ function TemporaryRelayEnrollment({ serverId, address }: Pick<ServerRecord, 'ser
         return;
       }
       const result = await apply(request.token);
-      setStatus(result.status === 'cancelled' ? 'idle' : result.status);
+      if (result.status === 'admitted' || result.status === 'already-admitted') setStatus('roster-ready');
+      else if (result.status === 'cancelled') setStatus('idle');
+      else setStatus(result.status);
     } catch {
       setStatus('unavailable');
     }
   }
 
   return <div>
-    <Button disabled={status === 'working' || status === 'roster-pending'} onClick={() => void enroll()}>
+    <Button disabled={status === 'working'} onClick={() => void enroll()}>
       {t('Подключить временный Relay')}
     </Button>
-    {status === 'roster-pending' && <p role="status">{t('Допуск получен. Личные сообщения через этот узел пока недоступны.')}</p>}
+    {status === 'roster-ready' && <p role="status">{t('Допуск получен, реестр устройств подтверждён.')}</p>}
+    {status === 'roster-pending' && <p role="status">{t('Допуск получен. Актуальность реестра устройств пока не подтверждена.')}</p>}
     {status === 'unavailable' && <p role="status">{t('Временный Relay недоступен для этой комнаты.')}</p>}
   </div>;
 }

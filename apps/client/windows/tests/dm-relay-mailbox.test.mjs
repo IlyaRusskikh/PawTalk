@@ -58,6 +58,7 @@ const { FriendsDeviceIdentity } = require('../electron/friends-device-identity.c
 const { MembershipClient } = require('../electron/membership-client.cjs');
 const { enrollCurrentFriendsDevice } = require('../electron/friends-native-enrollment.cjs');
 const { createLocalRelayEnrollmentAdmissions } = require('../electron/friends-local-relay-admissions.cjs');
+const { registerFriendsRelayEnrollmentIPC } = require('../electron/friends-relay-enrollment-ipc.cjs');
 const { FriendsRelayAdmissions } = require('../electron/friends-relay-admissions.cjs');
 const { createFriendsAlternateConsentReceiver, createFriendsSiblingConsentReceiver } = require('../electron/friends-sibling-consent-receiver.cjs');
 const { signFriendsSignalIdentityProof } = require('../electron/friends-signal-identity.cjs');
@@ -114,9 +115,10 @@ async function relayCapabilitiesFixture(t, version = 'TLSv1.3') {
   const server = https.createServer({ key, cert, minVersion: version, maxVersion: version }, async (request, reply) => {
     const body = [];
     for await (const chunk of request) body.push(chunk);
-    requests.push({ method: request.method, url: request.url, headers: request.headers, body: Buffer.concat(body).toString() });
+    const observed = { method: request.method, url: request.url, headers: request.headers, body: Buffer.concat(body).toString() };
+    requests.push(observed);
     const payload = JSON.stringify(response);
-    const configured = configure({ status: 200, body: payload, headers: { 'Content-Type': 'application/json' } });
+    const configured = configure({ status: 200, body: payload, headers: { 'Content-Type': 'application/json' } }, observed, request.socket);
     reply.writeHead(configured.status, { 'Content-Length': Buffer.byteLength(configured.body), ...configured.headers });
     reply.end(configured.body);
   });
@@ -201,7 +203,7 @@ test('explicit temporary Relay capability is pinned, singleton, anonymous and se
   }
 });
 
-test('a pinned temporary room proof carries exact joined scope through both real enrollment signatures', async t => {
+test('pinned temporary LAN enrollment preserves exact joined scope through both signatures and TLS-bound roster publication', async t => {
   const relay = await relayCapabilitiesFixture(t);
   relay.configure(reply => ({ ...reply, headers: { ...reply.headers, 'PawTalk-Temporary-Room-Enrollment': '1' } }));
   const origin = 'https://10.12.13.14:7443';
@@ -235,10 +237,12 @@ test('a pinned temporary room proof carries exact joined scope through both real
   const paths = [];
   let intent;
   let wrongGeneration = true;
+  let reuseGrant = false;
   const membership = new MembershipClient({ credentials: protectedSecrets,
     fetcher() { assert.fail('temporary enrollment must use the exact checked transport'); },
     async relayEnrollmentFetcher(url, options, guard) {
-      assert.equal(guard.temporaryRoom, temporaryRoom);
+      assert.deepEqual(guard.temporaryRoom, temporaryRoom);
+      assert.equal(readTemporaryRoomEnrollmentProof(guard.temporaryRoom, origin, tlsFingerprint), guard.temporaryRoom);
       assert.equal(options.pawtalkTLSFingerprint, tlsFingerprint);
       assert.equal(new URL(url).origin, origin);
       return guard.withSend(() => {
@@ -269,7 +273,7 @@ test('a pinned temporary room proof carries exact joined scope through both real
           Buffer.from(signature, 'base64url'));
         assert.ok(check(body.communitySignature, owner.deviceKey));
         assert.ok(check(body.friendsSignature, friends.deviceKey));
-        return Response.json({ grantId: 'temporary-admission', reused: false, expiresAtMs: intent.grantExpiresAt });
+        return Response.json({ grantId: 'temporary-admission', reused: reuseGrant, expiresAtMs: intent.grantExpiresAt });
       });
     },
   });
@@ -292,7 +296,12 @@ test('a pinned temporary room proof carries exact joined scope through both real
   const policy = await membership.readFriendsRelayEnrollmentPolicy(query);
   assert.deepEqual(policy, { maxIntentMs: 1000, maxGrantMs: 60000 });
   const storage = resolutionStorage(t, profileId);
-  const admissions = createLocalRelayEnrollmentAdmissions({ storage, profileId, deviceId: friends.deviceId, serverId, route: temporaryRoom, clock });
+  const admissionNamespace = 'friends-temp-relay-admission';
+  const admissionKey = `${profileId}.${friends.deviceId}.${serverId}`;
+  const admissions = createLocalRelayEnrollmentAdmissions({ storage, profileId, deviceId: friends.deviceId, community, route: temporaryRoom, clock, withCurrentCommunity: withSend });
+  await storage.transaction(tx => tx.putState(admissionNamespace, admissionKey, Buffer.from(JSON.stringify({ version: 1, revision: 1,
+    relayId: temporaryRoom.relayId, generationId: temporaryRoom.generationId, grantId: 'old-unbound', expiresAtMs: nowMs + 30_000 }))));
+  assert.deepEqual(await admissions.read({ deviceId: friends.deviceId, relayId: temporaryRoom.relayId }), { revision: 1, result: null });
   const receipt = await enrollCurrentFriendsDevice({ ...query, ...policy, membership, admissions, identity, devices, rosters, profileId,
     withCurrentCommunity: withSend });
   assert.deepEqual(receipt, { grantId: 'temporary-admission', reused: false, expiresAtMs: intent.grantExpiresAt });
@@ -300,7 +309,72 @@ test('a pinned temporary room proof carries exact joined scope through both real
     '/api/v3/relay/enrollment/policy', '/api/v3/relay/enrollment/prepare', '/api/v3/relay/enrollment/commit']);
   assert.equal(await membership.readFriendsRelayEnrollmentPolicy({ ...query, route: { ...temporaryRoom, generationId: hexId('c') } }), null);
   assert.equal(await membership.readFriendsRelayEnrollmentPolicy({ ...query, connection: { ...connection } }), null);
+  const saved = await storage.transaction(tx => tx.getState(admissionNamespace, admissionKey));
+  const { version, revision, binding: savedBinding, ...remaining } = JSON.parse(saved);
+  assert.equal(version, 2);
+  assert.equal(revision, 2);
+  assert.match(savedBinding, /^[a-f0-9]{64}$/);
+  assert.deepEqual(remaining, { relayId: temporaryRoom.relayId, generationId: temporaryRoom.generationId,
+    grantId: receipt.grantId, expiresAtMs: receipt.expiresAtMs });
+  const grantScope = { origin, relayId: temporaryRoom.relayId, generationId: temporaryRoom.generationId, fingerprint: tlsFingerprint,
+    profileId, deviceId: friends.deviceId, grantId: receipt.grantId };
+  const lease = await admissions.acquire({ scope: grantScope, requireCurrent, signal });
+  assert.equal(lease.admission.revision, 2);
+  assert.equal(await lease.withCurrentGrant({ ...grantScope, fingerprint: hexId('e') }, () => assert.fail('foreign pin')), null);
+  let guard;
+  assert.equal(await lease.withCurrentGrant(grantScope, current => { guard = current; return current(); }), true);
+  assert.equal(guard(), false);
+  const clone = createLocalRelayEnrollmentAdmissions({ storage, profileId, deviceId: friends.deviceId, community,
+    route: { ...temporaryRoom }, clock, withCurrentCommunity: withSend });
+  assert.equal(await clone.acquire({ scope: grantScope, requireCurrent, signal }), null);
+  assert.equal(await clone.save({ expectedRevision: 2, requireCurrent, signal,
+    result: { ...grantScope, expiresAtMs: receipt.expiresAtMs + 1 } }), null);
+
+  let publications = 0;
+  let acceptPublication = false;
+  relay.configure((reply, request, socket) => {
+    if (request.method === 'GET') return { ...reply, headers: { ...reply.headers, 'PawTalk-Temporary-Room-Enrollment': '1' } };
+    assert.equal(request.method, 'POST');
+    assert.equal(request.url, '/api/dm/v1/mailbox');
+    assert.equal(request.headers.authorization, undefined);
+    assert.equal(request.headers.cookie, undefined);
+    const { op, grantId, roster, signature } = JSON.parse(request.body);
+    assert.equal(op, 'publishRoster');
+    assert.equal(grantId, receipt.grantId);
+    assert.equal(roster.approval.writerDevice, friends.deviceId);
+    const binding = socket.exportKeyingMaterial(32, 'EXPORTER-PawTalk-Relay-Session-v1').toString('hex');
+    const frame = signatureFrame('pawtalk-relay-roster-publication-v1', temporaryRoom.relayId, temporaryRoom.generationId,
+      grantId, intent.friendsRosterHead, binding);
+    const device = createPublicKey({ key: { kty: 'OKP', crv: 'Ed25519', x: friends.deviceKey }, format: 'jwk' });
+    assert.ok(verify(null, frame, device, Buffer.from(signature, 'base64url')));
+    publications++;
+    return { ...reply, body: JSON.stringify(acceptPublication ? { decision: 'unchanged', rosterHead: intent.friendsRosterHead } :
+      { decision: 'quarantined' }) };
+  });
+  const handlers = new Map();
+  registerFriendsRelayEnrollmentIPC({ ipcMain: { handle(name, handler) { handlers.set(name, handler); } },
+    authorized() {}, captureForeground: () => () => {}, captureDocument: () => () => {},
+    withSelectionAccess: work => work({ storage, profileId, localDeviceId: friends.deviceId, requireCurrent, signal }),
+    identity, devices, rosters, membership, clock,
+    probeTemporaryRoom: input => probeTemporaryRoomEnrollment({ ...input, openTLS: relay.openTLS }),
+    openTemporaryRelayTLS: relay.openTLS,
+    confirmTemporaryEnrollment: async details => {
+      assert.deepEqual(details, { profileId, serverId, origin, tlsFingerprint });
+      return true;
+    },
+  });
+  async function applyConfirmed() {
+    const preview = await handlers.get('friends-relay-local-enrollment-preview')({}, serverId);
+    assert.equal(preview.status, 'ready');
+    return handlers.get('friends-relay-local-enrollment-apply')({}, preview.token);
+  }
+  reuseGrant = true;
+  assert.deepEqual(await applyConfirmed(), { status: 'roster-pending' });
+  acceptPublication = true;
+  assert.deepEqual(await applyConfirmed(), { status: 'already-admitted' });
+  assert.equal(publications, 2);
   active = false;
+  assert.equal(await lease.withCurrentGrant(grantScope, () => assert.fail('expired action')), null);
   assert.equal(await membership.readFriendsRelayEnrollmentPolicy({ ...query, requireCurrent: () => true }), null);
 });
 

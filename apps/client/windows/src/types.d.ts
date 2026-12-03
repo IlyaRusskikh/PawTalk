@@ -343,7 +343,7 @@ interface Window {
     applyFriendsRelayChoice?(token: string): Promise<FriendsRelayChoiceResult>;
     friendsRelayEnrollmentPreview?(peerProfileId: string): Promise<FriendsRelayEnrollmentPreview>;
     friendsRelayLocalEnrollmentPreview?(serverId: string): Promise<{ status: 'ready'; token: string } | { status: 'unavailable' }>;
-    friendsRelayLocalEnrollmentApply?(token: string): Promise<{ status: 'roster-pending' | 'cancelled' | 'unavailable' }>;
+    friendsRelayLocalEnrollmentApply?(token: string): Promise<FriendsRelayEnrollmentResult>;
     friendsRelayEnrollmentApply?(token: string): Promise<FriendsRelayEnrollmentResult>;
     readFriendsHistory?(peerId: string, cursor?: string | null): Promise<FriendsHistoryPage>;
     removeFriendsHistoryMessage?(peerId: string, messageId: string, direction?: 'outgoing'): Promise<FriendsHistoryRemoveResult>;

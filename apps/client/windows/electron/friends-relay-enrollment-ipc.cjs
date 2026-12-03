@@ -5,7 +5,8 @@ const { FriendsRelaySelections } = require('./friends-relay-selections.cjs');
 const { FriendsRelayAdmissions } = require('./friends-relay-admissions.cjs');
 const { createLocalRelayEnrollmentAdmissions } = require('./friends-local-relay-admissions.cjs');
 const { sameExplicitLANCommunity } = require('./friends-local-relay-policy.cjs');
-const { probeTemporaryRoomEnrollment } = require('./friends-relay-capabilities.cjs');
+const { probeTemporaryRoomEnrollment, readTemporaryRoomEnrollmentProof } = require('./friends-relay-capabilities.cjs');
+const { createTemporaryRelayDial } = require('./friends-local-relay-transport.cjs');
 const { captureFriendsRelayPolicy, friendsRelayDeniedFromTransaction } = require('./friends-relay-policy.cjs');
 const { enrollCurrentFriendsDevice } = require('./friends-native-enrollment.cjs');
 const { publishCurrentFriendsRoster } = require('./friends-native-roster-publication.cjs');
@@ -24,7 +25,7 @@ function sameSnapshot(left, right) {
 function registerFriendsRelayEnrollmentIPC({ ipcMain, authorized, captureForeground, captureDocument, withSelectionAccess,
   identity, devices, rosters, membership, confirmEnrollment, confirmTemporaryEnrollment, onChanged, clock = Date.now,
   enroll = enrollCurrentFriendsDevice, publish = publishCurrentFriendsRoster, readOwnRoster = refreshCurrentFriendsOwnRoster,
-  probeTemporaryRoom = probeTemporaryRoomEnrollment }) {
+  probeTemporaryRoom = probeTemporaryRoomEnrollment, openTemporaryRelayTLS }) {
   let pending;
   let revision = 0;
   let applying = false;
@@ -165,11 +166,12 @@ function registerFriendsRelayEnrollmentIPC({ ipcMain, authorized, captureForegro
     const proof = await rosters.readStoredProof({ ...proofScope, nowMs });
     if (!proof || !requireCurrent()) return null;
     const current = await rosters.readCurrentDevice({ ...proofScope, proof, nowMs });
-    return current && requireCurrent() ? { profileId, deviceId, rosterHead: current.rosterHead, community } : null;
+    return current && requireCurrent() ? { profileId, deviceId, rosterHead: current.rosterHead, community,
+      isWriter: proof.approval.writerDevice === deviceId } : null;
   }
 
   function sameLocalEnrollment(left, right) {
-    return right && left.profileId === right.profileId && left.deviceId === right.deviceId &&
+    return right && left.profileId === right.profileId && left.deviceId === right.deviceId && left.isWriter === right.isWriter &&
       left.rosterHead === right.rosterHead && sameExplicitLANCommunity(left.community, right.community);
   }
 
@@ -237,12 +239,34 @@ function registerFriendsRelayEnrollmentIPC({ ipcMain, authorized, captureForegro
         const policy = await membership.readFriendsRelayEnrollmentPolicy({ connection, route: temporaryRoom,
           requireCurrent, withSend: withCurrentCommunity, signal, clock });
         if (!policy || !requireCurrent()) return unavailable();
-        const localAdmissions = createLocalRelayEnrollmentAdmissions({ storage: scope.storage, profileId, deviceId, serverId, route: temporaryRoom, clock });
-        const admissions = { read: localAdmissions.read, save: input => withCurrentCommunity(() => localAdmissions.save(input)) };
-        const grant = await enroll({ identity, devices, rosters, membership, connection, admissions, profileId,
-          route: temporaryRoom, expectedRosterHead: rosterHead, requireCurrent, withCurrentCommunity, signal, clock, ...policy });
-        // LAN roster and delivery have no automatic/public route entry point.
-        return grant && requireCurrent() ? { status: 'roster-pending' } : unavailable();
+        const admissions = createLocalRelayEnrollmentAdmissions({ storage: scope.storage, profileId, deviceId, community,
+          route: temporaryRoom, clock, withCurrentCommunity });
+        const common = { identity, devices, rosters, admissions, profileId, route: temporaryRoom,
+          expectedRosterHead: rosterHead, withCurrentCommunity, signal, clock };
+        const grant = await enroll({ ...common, membership, connection, requireCurrent, ...policy });
+        if (!grant || !requireCurrent()) return unavailable();
+        const pendingRoster = { status: 'roster-pending' };
+        const routeCurrent = () => requireCurrent() && readTemporaryRoomEnrollmentProof(temporaryRoom, origin, tlsFingerprint) === temporaryRoom;
+        if (!routeCurrent()) return pendingRoster;
+        const openTLS = createTemporaryRelayDial({ route: temporaryRoom, requireCurrent: routeCurrent,
+          withCurrent: withCurrentCommunity, openTLS: openTemporaryRelayTLS });
+        try {
+          const rosterScope = { ...common, requireCurrent: routeCurrent, openTLS };
+          const result = snapshot.isWriter ? await publish(rosterScope) : await readOwnRoster({ ...rosterScope,
+            localDeviceId: deviceId, confirmation: { grantId: grant.grantId, rosterHead } });
+          const decision = snapshot.isWriter ? result?.decision : result?.status;
+          if ((decision !== 'unchanged' && !(snapshot.isWriter && decision === 'accepted')) ||
+              result.rosterHead !== rosterHead || !routeCurrent()) return pendingRoster;
+          if (!sameLocalEnrollment(snapshot, await inspectLocal(scope, serverId))) return unavailable();
+          const { relayId, generationId } = temporaryRoom;
+          const grantScope = { origin, relayId, generationId, fingerprint: tlsFingerprint, grantId: grant.grantId, profileId, deviceId };
+          const lease = await admissions.acquire({ scope: grantScope, requireCurrent: routeCurrent, signal });
+          const stillAdmitted = await lease?.withCurrentGrant(grantScope, current => withCurrentCommunity(() => current()));
+          if (stillAdmitted !== true) return pendingRoster;
+          return { status: grant.reused && decision === 'unchanged' ? 'already-admitted' : 'admitted' };
+        } catch {
+          return requireCurrent() ? pendingRoster : unavailable();
+        }
       }) ?? unavailable();
     } catch {
       authorized(event);

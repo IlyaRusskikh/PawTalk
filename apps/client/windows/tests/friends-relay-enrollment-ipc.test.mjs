@@ -271,7 +271,7 @@ test('non-writer enrollment remains pending without a current, exact roster conf
 });
 
 
-test('temporary LAN preview accepts only a joined server ID; one confirmed action persists a private admission', async t => {
+test('temporary LAN preview accepts only a joined server ID and never saves an unbranded route', async t => {
   const disabled = await setup(t, false);
   assert.equal(disabled.hasLocalUI, false);
   const f = await setup(t, false, true);
@@ -284,13 +284,11 @@ test('temporary LAN preview accepts only a joined server ID; one confirmed actio
   assert.deepEqual(await f.apply(first.token), { status: 'unavailable' });
   assert.deepEqual(await f.applyLocal(first.token, f.lan.origin), { status: 'unavailable' });
   f.confirmWith(() => { f.blur(); return true; });
-  assert.deepEqual(await f.applyLocal(first.token), { status: 'roster-pending' });
+  assert.deepEqual(await f.applyLocal(first.token), { status: 'unavailable' });
   assert.deepEqual(f.operation, ['local-confirm', 'local-probe', 'local-session', 'policy', 'local-enroll']);
   assert.deepEqual(await f.applyLocal(first.token), { status: 'unavailable' });
   const local = await f.storage.transaction(tx => tx.getState('friends-temp-relay-admission', `${profileId}.${localDeviceId}.${serverId}`));
-  const receipt = JSON.parse(local.toString());
-  assert.equal(receipt.generationId, f.lan.generationId);
-  assert.equal(Object.hasOwn(receipt, 'origin'), false);
+  assert.equal(local, null);
   const ordinary = new publicAdmissions.FriendsRelayAdmissions({ storage: f.storage, profileId });
   assert.deepEqual(await ordinary.read({ relayId: f.lan.relayId, deviceId: localDeviceId }), { revision: 0, retired: false, result: null });
 });

@@ -1,48 +1,89 @@
 'use strict';
 
+const { createHash } = require('node:crypto');
+const { readTemporaryRoomEnrollmentProof } = require('./friends-relay-capabilities.cjs');
 const { validRelayPublicationGrant } = require('./dm-relay-session.cjs');
+const { captureFriendsRelayPolicy, friendsRelayDeniedFromTransaction } = require('./friends-relay-policy.cjs');
 
 const namespace = 'friends-temp-relay-admission';
+const writes = new Map();
 const identifier = value => typeof value === 'string' && value.length === 64 && /^[a-f0-9]{64}$/.test(value);
 const time = value => Number.isSafeInteger(value) && value > 0;
 
-// No discovery index, origin, private pin or route card. This record remains
-// available only under a new explicit activation of the same joined room.
-function createLocalRelayEnrollmentAdmissions({ storage, profileId, deviceId, serverId, route, clock }) {
+function withGrantGate(key, work) {
+  const operation = (writes.get(key) ?? Promise.resolve()).catch(() => {}).then(work);
+  writes.set(key, operation);
+  return operation.finally(() => {
+    if (writes.get(key) === operation) writes.delete(key);
+  });
+}
+
+// No discovery index, address, pin or route card. An independently joined
+// Community and a fresh exact temporary capability supply the route again.
+function createLocalRelayEnrollmentAdmissions({ storage, profileId, deviceId, community, route, clock = Date.now,
+  withCurrentCommunity }) {
+  const { serverId, origin, tlsFingerprint, cutoverDigest, anchorDigest } = community;
+  const { relayId, generationId } = route;
+  if (!identifier(profileId) || !identifier(deviceId) || typeof serverId !== 'string' || serverId.length !== 32 || !/^[a-f0-9]{32}$/.test(serverId) ||
+      ![relayId, generationId, tlsFingerprint, cutoverDigest, anchorDigest].every(identifier) || route.origin !== origin ||
+      route.tlsFingerprint !== tlsFingerprint || typeof clock !== 'function' || typeof withCurrentCommunity !== 'function') {
+    throw new TypeError('Invalid local Relay enrollment scope');
+  }
   const key = `${profileId}.${deviceId}.${serverId}`;
+  const scope = Object.freeze({ origin, relayId, generationId, fingerprint: tlsFingerprint, profileId, deviceId });
+  const binding = createHash('sha256').update('pawtalk-private-temporary-relay-admission-v1\0')
+    .update(JSON.stringify([serverId, origin, tlsFingerprint, cutoverDigest, anchorDigest, relayId, generationId])).digest('hex');
+  const liveRoute = () => readTemporaryRoomEnrollmentProof(route, origin, tlsFingerprint) === route;
+
+  function matches(target, grantId) {
+    const expected = { ...scope, grantId };
+    return target && Object.keys(target).length === Object.keys(expected).length &&
+      Object.entries(expected).every(([field, value]) => Object.hasOwn(target, field) && target[field] === value);
+  }
+
   async function readRecord(tx) {
     const bytes = await tx.getState(namespace, key);
     if (bytes === null) return { revision: 0 };
     try {
       if (bytes.length > 512) throw new Error('Invalid local Relay enrollment');
       const record = JSON.parse(bytes.toString('utf8'));
-      if (!identifier(record.relayId) || !identifier(record.generationId) || !validRelayPublicationGrant(record.grantId) ||
-          !time(record.expiresAtMs) || !time(record.revision) || record.version !== 1) throw new Error('Invalid local Relay enrollment');
+      if (!identifier(record?.relayId) || !identifier(record.generationId) || !validRelayPublicationGrant(record.grantId) ||
+          !time(record.expiresAtMs) || !time(record.revision) || ![1, 2].includes(record.version) ||
+          (record.version === 2 && !identifier(record.binding))) throw new Error('Invalid local Relay enrollment');
       return record;
     } finally {
       bytes.fill(0);
     }
   }
-  if (!identifier(profileId) || !identifier(deviceId) || typeof serverId !== 'string' || serverId.length !== 32 || !/^[a-f0-9]{32}$/.test(serverId) ||
-      !identifier(route.relayId) || !identifier(route.generationId)) throw new TypeError('Invalid local Relay enrollment scope');
+
+  function resultFor(record, now) {
+    if (record.version !== 2 || record.binding !== binding || record.relayId !== relayId || record.generationId !== generationId ||
+        !time(now) || record.expiresAtMs <= now || !liveRoute()) return null;
+    return Object.freeze({ ...scope, grantId: record.grantId, expiresAtMs: record.expiresAtMs });
+  }
+
   return Object.freeze({
-    async read(scope) {
-      if (scope.deviceId !== deviceId || scope.relayId !== route.relayId) throw new Error('Invalid local Relay enrollment scope');
-      const { revision } = await storage.transaction(readRecord);
-      return { revision };
+    async read(query) {
+      if (query.deviceId !== deviceId || query.relayId !== relayId) throw new Error('Invalid local Relay enrollment scope');
+      const snapshot = await withCurrentCommunity(() => storage.transaction(async tx => {
+        const record = await readRecord(tx);
+        const denied = await friendsRelayDeniedFromTransaction(tx, profileId, relayId);
+        return { revision: record.revision, result: denied ? null : resultFor(record, clock()) };
+      }));
+      return Object.freeze(snapshot ?? { revision: 0, result: null });
     },
     async save({ result, expectedRevision, requireCurrent, signal }) {
-      const { origin, relayId, generationId, fingerprint, grantId, expiresAtMs } = result;
-      const current = () => !signal?.aborted && requireCurrent() === true && time(expiresAtMs) && expiresAtMs > clock();
-      if (result.profileId !== profileId || result.deviceId !== deviceId || origin !== route.origin || fingerprint !== route.tlsFingerprint ||
-          relayId !== route.relayId || generationId !== route.generationId || !validRelayPublicationGrant(grantId) || !current()) return null;
-      return storage.transaction(async tx => {
+      const { expiresAtMs, ...target } = result;
+      const current = () => !signal?.aborted && requireCurrent() === true && liveRoute() && time(expiresAtMs) && expiresAtMs > clock();
+      if (!matches(target, result.grantId) || !validRelayPublicationGrant(result.grantId) || !current()) return null;
+      return withGrantGate(key, () => withCurrentCommunity(() => storage.transaction(async tx => {
         const previous = await readRecord(tx);
-        if (previous.revision !== expectedRevision || !current()) return null;
-        if (previous.relayId === relayId && previous.generationId === generationId && previous.grantId === grantId &&
+        if (previous.revision !== expectedRevision || !current() || await friendsRelayDeniedFromTransaction(tx, profileId, relayId)) return null;
+        if (previous.version === 2 && previous.binding === binding && previous.grantId === result.grantId &&
             previous.expiresAtMs === expiresAtMs) return { status: 'unchanged' };
         if (!time(previous.revision + 1)) return null;
-        const record = Buffer.from(JSON.stringify({ version: 1, revision: previous.revision + 1, relayId, generationId, grantId, expiresAtMs }));
+        const record = Buffer.from(JSON.stringify({ version: 2, revision: previous.revision + 1,
+          relayId, generationId, grantId: result.grantId, expiresAtMs, binding }));
         try {
           await tx.putState(namespace, key, record);
         } finally {
@@ -52,6 +93,50 @@ function createLocalRelayEnrollmentAdmissions({ storage, profileId, deviceId, se
         return { status: 'saved' };
       }, () => {
         if (!current()) throw new Error('Local Relay enrollment authority changed');
+      })));
+    },
+    async acquire({ scope: supplied, requireCurrent, signal }) {
+      if (!matches(supplied, supplied?.grantId) || !validRelayPublicationGrant(supplied.grantId) ||
+          typeof requireCurrent !== 'function') return null;
+      const policy = captureFriendsRelayPolicy(profileId);
+      const live = () => !signal?.aborted && policy.current() && requireCurrent() === true && liveRoute();
+      let observedAt = 0;
+      function liveTime() {
+        if (!live()) return null;
+        const at = clock();
+        if (!time(at) || at < observedAt) return null;
+        observedAt = at;
+        return at;
+      }
+      if (liveTime() === null) return null;
+      const permitted = () => withCurrentCommunity(() => storage.transaction(async tx =>
+        await friendsRelayDeniedFromTransaction(tx, profileId, relayId) ? null : readRecord(tx)));
+      const record = await permitted();
+      const result = record && resultFor(record, liveTime());
+      if (!result || result.grantId !== supplied.grantId) return null;
+      const admission = Object.freeze({ result, revision: record.revision });
+      return Object.freeze({ admission, policyCurrent: live, policySignal: policy.signal,
+        withCurrentGrant(expected, work) {
+          if (!matches(expected, result.grantId) || typeof work !== 'function') return Promise.resolve(null);
+          return withGrantGate(key, async () => {
+            let open = true;
+            const requireGrant = () => {
+              const now = open ? liveTime() : null;
+              return now !== null && now < result.expiresAtMs;
+            };
+            try {
+              if (!requireGrant()) return null;
+              const checked = await permitted();
+              if (checked?.revision !== admission.revision || checked.binding !== binding || checked.grantId !== result.grantId ||
+                  checked.expiresAtMs !== result.expiresAtMs || !requireGrant()) return null;
+              // Callers also hold the Community/roster gates at the actual
+              // handoff, in the same order as public Relay publication.
+              return await work(requireGrant);
+            } finally {
+              open = false;
+            }
+          });
+        },
       });
     },
   });
