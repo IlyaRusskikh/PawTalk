@@ -38,6 +38,7 @@ async function createNativeFriendsOwnDeviceBootstrapWorker({ identity, devices, 
   const controller = new AbortController();
   const signal = AbortSignal.any([controller.signal, lifetime]);
   const live = () => !signal.aborted && requireCurrent() === true;
+  const keepPublisherChannels = typeof presencePolicy?.openPublisherExchange === 'function';
   const withCurrentRoute = action => withCurrent(() => live() ? action() : null);
   if (!live() || (await identity.get())?.profileId !== profileId ||
       (await devices.get(profileId))?.deviceId !== deviceId || !live()) return null;
@@ -119,7 +120,8 @@ async function createNativeFriendsOwnDeviceBootstrapWorker({ identity, devices, 
       if (presencePolicy && typeof presencePolicy.openPresence === 'function') {
         try {
           await dispatchFriendsOwnPresence({ api, storage, provider: presencePolicy, forward: session.forward, reverse: session.reverse,
-            signal, requireCurrent: () => live() && session === active, openTransport, progress: presenceProgress, clock, packetTTL });
+            signal, requireCurrent: () => live() && session === active, openTransport, progress: presenceProgress, clock, packetTTL,
+            onPublisherConnectionError: () => closeChannels(session) });
         } catch { /* Optional presence work must not restart own-device setup. */ }
       }
       if (sharedPinPolicy && typeof sharedPinPolicy.readApproved === 'function') {
@@ -135,7 +137,9 @@ async function createNativeFriendsOwnDeviceBootstrapWorker({ identity, devices, 
         }
       }
       return ready;
-    } finally { closeChannels(session); }
+    } finally {
+      if (!keepPublisherChannels) closeChannels(session);
+    }
   }
 
   async function publish({ forward, inbound }) {

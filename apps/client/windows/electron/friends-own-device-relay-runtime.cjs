@@ -13,10 +13,15 @@ const { friendsRelayDeniedFromTransaction } = require('./friends-relay-policy.cj
 
 const retryDelayMs = 5000;
 const idleDelayMs = 30000;
+const minimumPublisherPollMs = 1000;
 const maxPassesBeforeRotation = 2;
 
 function createFriendsOwnDeviceRelayRuntime({ withAccess, identity, devices, rosters, api, policy,
   mayRun, presence, clock = Date.now, openTLS, openWorker = createNativeFriendsOwnDeviceBootstrapWorker, queryPresencePermission }) {
+  const publisherHandoff = typeof presence?.openPublisherExchange === 'function';
+  const readyDelayMs = publisherHandoff && Number.isSafeInteger(policy.packetTTL) && policy.packetTTL > 0
+    ? Math.min(idleDelayMs, Math.max(minimumPublisherPollMs, Math.floor(policy.packetTTL / 2)))
+    : idleDelayMs;
   const statuses = new Map();
   let projectionLifetime = new AbortController();
   let running;
@@ -86,7 +91,7 @@ function createFriendsOwnDeviceRelayRuntime({ withAccess, identity, devices, ros
       const previous = statuses.get(candidate.key);
       const failures = matches(previous, candidate) ? previous.failures ?? 0 : 0;
       let nextAt = Infinity;
-      if (presence && admission && status === 'ready') nextAt = clock() + idleDelayMs;
+      if (presence && admission && status === 'ready') nextAt = clock() + readyDelayMs;
       if (admission && status !== 'ready') {
         const now = clock();
         if (Number.isSafeInteger(now) && now > 0) {
@@ -169,7 +174,7 @@ function createFriendsOwnDeviceRelayRuntime({ withAccess, identity, devices, ros
           }
           if (active) {
             active.passes++;
-            if (result?.status === 'ready') {
+            if (result?.status === 'ready' && !publisherHandoff) {
               after = active.candidate.peerDeviceId;
               await closeWorker();
             }

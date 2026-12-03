@@ -1,6 +1,7 @@
 'use strict';
 
 const { createDMOwnDeviceSync } = require('../dm-own-device-sync.cjs');
+const { maximumRosterChainProofs } = require('../../../../../shared/dm-roster-checkpoint.mjs');
 
 // The mailbox carries opaque references. Trying the wrong kind rolls back
 // the Signal decrypt and never acknowledges the other application message.
@@ -30,6 +31,29 @@ async function scan({ inbound, inbox, current, scope, progress, signal }) {
   }
 }
 
+async function scanPublisher({ inbound, inbox, current, progress, signal }) {
+  if (progress.transport !== inbound) {
+    progress.transport = inbound;
+    progress.cursor = null;
+  }
+  const deferred = [];
+  // The Relay pages by opaque envelope ID, which is unrelated to ancestry order.
+  for (let scanned = 0; scanned < 4 && current(); scanned++) {
+    const page = await inbound.pending(progress.cursor, { signal });
+    progress.cursor = page.nextCursor;
+    for (const reference of page.items) {
+      if (!current()) return;
+      const result = await inbox.receive({ reference, transport: inbound, signal });
+      if (result.status === 'awaiting-publisher-page') deferred.push({ reference, page: result.page });
+    }
+    if (progress.cursor === null) break;
+  }
+  for (const { reference } of deferred.sort((left, right) => left.page - right.page)) {
+    if (!current()) break;
+    await inbox.receive({ reference, transport: inbound, signal });
+  }
+}
+
 async function dispatchPublisherExchange({ api, storage, provider, forward, reverse, signal, requireCurrent, openTransport, progress, clock, packetTTL }) {
   const { profileId } = forward.context;
   const current = () => !signal.aborted && requireCurrent();
@@ -41,26 +65,36 @@ async function dispatchPublisherExchange({ api, storage, provider, forward, reve
   const engine = capability => createDMOwnDeviceSync({ api, storage, capability, clock,
     presenceChange: { kind: 'publisher', requireCurrent: current, profileKey: exchange.profileKey, roster: exchange.roster } });
   const outbox = engine(send);
-  const page = await outbox.planPublisherHandoff({ packetTTL });
-  if (page && current()) {
-    const transport = await openTransport(send);
-    if (transport && current()) {
-      const staged = await outbox.stagePublisherHandoff(page, { packetTTL });
-      if (staged.status === 'staged' || staged.status === 'already-staged') await outbox.sendPending({ transport, signal });
-    }
+  let outbound;
+  for (let sent = 0; sent < maximumRosterChainProofs && current(); sent++) {
+    const page = await outbox.planPublisherHandoff({ packetTTL });
+    if (!page || !current()) break;
+    outbound ??= await openTransport(send);
+    if (!outbound || !current()) break;
+    const staged = await outbox.stagePublisherHandoff(page, { packetTTL });
+    if (staged.status !== 'staged' && staged.status !== 'already-staged') break;
+    const result = await outbox.sendPending({ transport: outbound, signal });
+    if (result.status !== 'relay-accepted') break;
   }
   if (!current()) return;
   const inbound = await openTransport(receive);
-  if (inbound && current()) await scan({ inbound, inbox: engine(receive), current, scope: inboxScope(receive.context), progress, signal });
+  if (inbound && current()) await scanPublisher({ inbound, inbox: engine(receive), current, progress, signal });
 }
 
 async function dispatchFriendsOwnPresence({ api, storage, provider, forward, reverse, signal, requireCurrent, openTransport, progress,
-  clock = Date.now, packetTTL }) {
+  clock = Date.now, packetTTL, onPublisherConnectionError }) {
   const { profileId } = forward.context;
   const deviceId = forward.deviceId;
   if (typeof provider.openPublisherExchange === 'function') {
-    await dispatchPublisherExchange({ api, storage, provider, forward, reverse, signal, requireCurrent, openTransport,
-      progress: progress.publisher ??= {}, clock, packetTTL });
+    try {
+      await dispatchPublisherExchange({ api, storage, provider, forward, reverse, signal, requireCurrent, openTransport,
+        progress: progress.publisher ??= {}, clock, packetTTL });
+    } catch (error) {
+      if (['DM_RELAY_MAILBOX_CLOSED', 'DM_RELAY_MAILBOX_DENIED', 'DM_RELAY_MAILBOX_PROTOCOL'].includes(error?.code)) {
+        onPublisherConnectionError?.();
+      }
+      throw error;
+    }
   }
   const opened = await provider.openPresence({ storage, profileId, deviceId, signal, requireCurrent });
   if (!opened?.current() || signal.aborted) return;

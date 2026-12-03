@@ -12,6 +12,13 @@ const namespace = 'own-presence-publisher-incoming';
 const maxPageBytes = 1792;
 const id = value => typeof value === 'string' && value.length === 64 && !/[^0-9a-f]/.test(value);
 const pageIndex = value => Number.isSafeInteger(value) && value >= 1 && value <= maximumRosterChainProofs;
+
+class AwaitingPublisherPage extends Error {
+  constructor(page) {
+    super('Missing earlier publisher handoff page');
+    this.page = page;
+  }
+}
 const exact = (value, names) => value && typeof value === 'object' && Reflect.ownKeys(value).length === names.length &&
   names.every(name => Object.hasOwn(value, name));
 const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -73,7 +80,9 @@ function createPresencePublisherHandoff({ context, profileKey, roster, clock }) 
       if (JSON.stringify(previous.proofs[page - 1]) !== JSON.stringify(claim.proof)) throw invalid();
       return 'duplicate';
     }
-    if (page !== (same ? previous.proofs.length + 1 : 1)) throw invalid();
+    const expected = same ? previous.proofs.length + 1 : 1;
+    if (page > expected) throw new AwaitingPublisherPage(page);
+    if (page !== expected) throw invalid();
     const proofs = [...(same ? previous.proofs : []), claim.proof];
     const chain = readPresencePublisherChain(proofs, profileKey);
     if (!chain) throw invalid();
@@ -94,4 +103,4 @@ function createPresencePublisherHandoff({ context, profileKey, roster, clock }) 
   return Object.freeze({ capture, currentChain, body, apply });
 }
 
-module.exports = { createPresencePublisherHandoff };
+module.exports = { createPresencePublisherHandoff, AwaitingPublisherPage };

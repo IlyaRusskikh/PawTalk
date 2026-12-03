@@ -279,8 +279,9 @@ async function establish({ api, writer, replica, clock, exchangePreKey, bootstra
     /requires a fresh Signal session/);
 }
 
-function localMailbox(context) {
+function localMailbox(context, { reversePending = false } = {}) {
   const packets = new Map();
+  const reverseOrder = [];
   const settled = new Map();
   const submits = [];
   let reads = 0, acknowledgements = 0, keepAck = false;
@@ -305,16 +306,30 @@ function localMailbox(context) {
           submits.push(Buffer.from(input.ciphertext));
           const existing = packets.get(envelopeId);
           if (existing) assert.deepEqual(existing, input);
-          else packets.set(envelopeId, input);
+          else {
+            packets.set(envelopeId, input);
+            if (reversePending) reverseOrder.unshift(envelopeId);
+          }
         });
         if (submits.length === 1) throw new Error('fixture lost submit reply');
         return { status: 'accepted' };
       },
     }),
     forRecipient: Object.freeze({ role: 'recipient', deviceId: recipientDeviceId, context, requireCurrent: () => true,
-      async pending() {
-        return { items: [...packets.values()].map(({ address, expiresAtMs, routeRevision }) => ({ address, expiresAtMs, routeRevision })),
-          nextCursor: null };
+      async pending(cursor) {
+        if (!reversePending) {
+          assert.equal(cursor, null);
+          return { items: [...packets.values()].map(({ address, expiresAtMs, routeRevision }) => ({ address, expiresAtMs, routeRevision })),
+            nextCursor: null };
+        }
+        const from = cursor === null ? 0 : reverseOrder.indexOf(cursor) + 1;
+        if (cursor !== null) assert.ok(from > 0);
+        const ids = reverseOrder.slice(from).filter(id => packets.has(id));
+        const items = ids.slice(0, 8).map(id => {
+          const { address, expiresAtMs, routeRevision } = packets.get(id);
+          return { address, expiresAtMs, routeRevision };
+        });
+        return { items, nextCursor: ids.length > 8 ? ids[7] : null };
       },
       async fetch(reference, { withSend }) {
         const envelopeId = validate(reference);
@@ -349,6 +364,7 @@ function localMailbox(context) {
 }
 
 async function exercise() {
+  const publisherBatch = process.argv.includes('--presence-publisher-batch');
   const signalPackage = path.resolve(process.env.PAWTALK_TEST_LIBSIGNAL_PACKAGE);
   assert.equal(JSON.parse(readFileSync(path.join(signalPackage, 'package.json'), 'utf8')).version, '0.108.7');
   const api = require(signalPackage);
@@ -452,7 +468,7 @@ async function exercise() {
       const authority = role === 'sender' ? mainAuthority : replicaAuthority;
       const devices = role === 'sender' ? writer.devices : replica.devices;
       return openOwnDeviceRelayMailbox({ capability: await acquire(authority, role), devices, openTLS, signal });
-    }) : localMailbox(context);
+    }) : localMailbox(context, { reversePending: publisherBatch });
     const transport = role => mailbox.transport?.(role) ?? (role === 'sender' ? mailbox.forSender : mailbox.forRecipient);
     const exchangePreKey = input?.ownDevicePreKey ? async publication => {
       const sender = await transport('sender');
@@ -874,7 +890,7 @@ async function exercise() {
       return;
     }
     const publisherCheckpoint = process.argv.includes('--presence-publisher-checkpoint');
-    if (publisherCheckpoint || process.argv.includes('--presence-publisher-handoff')) {
+    if (publisherBatch || publisherCheckpoint || process.argv.includes('--presence-publisher-handoff')) {
       assert.equal(input, null, 'the publisher handoff uses isolated own-device mailbox transport');
       const rootKey = root.privateKey.export({ format: 'der', type: 'pkcs8' });
       try { await writer.credentials.save('pawtalk:friends:root:v1', rootKey.toString('base64url')); } finally { rootKey.fill(0); }
@@ -943,14 +959,15 @@ async function exercise() {
             return capability.role === 'sender' ? selected.forSender : selected.forRecipient;
           } });
       }
-      if (publisherCheckpoint) {
+      if (publisherBatch || publisherCheckpoint) {
+        const finalEpoch = publisherBatch ? 16 : 33;
         let currentOffer = successor;
-        for (let epoch = 3; epoch <= 33; epoch++) {
+        for (let epoch = 3; epoch <= finalEpoch; epoch++) {
           assert.ok(await publisher.openPresence(publisherScope(writer)), 'confirm the exact currently active ancestry before pruning');
           if (epoch === 17 || epoch === 33) {
             assert.deepEqual(await savePolicy(publisher, epoch === 17 ? 'dnd' : 'away'), { status: 'confirmed' });
           }
-          const target = epoch === 33 ? ownDevice.deviceId : mainDevice.deviceId;
+          const target = epoch === finalEpoch ? ownDevice.deviceId : mainDevice.deviceId;
           const fields = inputFor(writer, target);
           const offer = await source.previewPresencePublisherAssignment(fields);
           assert.equal(offer.startsAtMs, currentOffer.expiresAtMs, 'reviewed renewals do not overlap');
@@ -968,6 +985,25 @@ async function exercise() {
         }
         assert.equal(await read(linked, replica), null);
         assert.equal(await replica.storage.transaction(tx => tx.getState('own-presence-publisher', context.profileId)), null);
+        if (publisherBatch) {
+          await poll(writer, publisher);
+          assert.equal(mailbox.submits.length, 1, 'a lost response stops the batch at the exact queued page');
+          await writer.storage.close();
+          writer.storage = writer.open('open');
+          now++;
+          await poll(writer, publisher);
+          assert.equal(mailbox.submits.length, 17, 'the second pass retries the first page and sends the other 15');
+          assert.deepEqual(mailbox.submits[0], mailbox.submits[1]);
+          mailbox.acceptAck();
+          await poll(replica, subscriber);
+          assert.deepEqual(mailbox.counts(), [31, 16], 'one reverse-order scan plus one authenticated retry per deferred page');
+          const received = await read(linked, replica);
+          assert.equal(received?.length, 16);
+          assert.deepEqual(received, await read(source, writer));
+          assert.equal(received.at(-1).writerDeviceId, ownDevice.deviceId);
+          console.log('PASS 16 bounded publisher pages, exact lost-reply retry, and reverse-order native Signal/SQLCipher assembly in one receive poll');
+          return;
+        }
         const checkpointSender = await engine(writer, mainAuthority, 'sender');
         const queuedWithOldDeadline = await checkpointSender.planPublisherHandoff();
         assert.ok(queuedWithOldDeadline.expiresAtMs - now > publisherPacketTTL);

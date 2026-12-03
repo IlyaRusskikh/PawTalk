@@ -12,7 +12,7 @@ const { encodeOwnPresenceRequestEnvelope, encodeOwnPresenceConfirmation, encodeO
   ownPresenceAuthorizationDigest } = require('./presence/dm-own-presence-policy-envelope.cjs');
 const { createFriendsOwnPresenceActivityState } = require('./presence/friends-own-presence-activity-state.cjs');
 const { isFriendsOwnPresencePolicy } = require('./presence/friends-own-presence-policy.cjs');
-const { createPresencePublisherHandoff } = require('./presence/friends-presence-publisher-handoff.cjs');
+const { createPresencePublisherHandoff, AwaitingPublisherPage } = require('./presence/friends-presence-publisher-handoff.cjs');
 const { captureArchivedFriendsAttachment, readArchivedFriendsAttachment, decodeArchiveChunk, chunkLength } =
   require('./friends-history-attachment-transfer.cjs');
 
@@ -777,6 +777,12 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
       current(expiresAtMs);
       return result?.status === 'acknowledged' ? { status, acknowledged: true } : retry;
     } catch (error) {
+      if (publisher && error instanceof AwaitingPublisherPage && !signal?.aborted) {
+        try {
+          current(expiresAtMs);
+          return { status: 'awaiting-publisher-page', page: error.page };
+        } catch { return unavailable; }
+      }
       return error instanceof ScopeLost || signal?.aborted || !authority.current() ? unavailable : retry;
     }
   }

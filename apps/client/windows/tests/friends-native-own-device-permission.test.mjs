@@ -275,6 +275,36 @@ test('a deny then allow retires cached readiness and rechecks the same own-devic
   assert.deepEqual(await readOwnDeviceRelayChoice(scope, peerDeviceId), { route: input.route, revision: 1 });
 });
 
+test('publisher-ready polling revisits a short packet window on the same live worker',
+  { timeout: 5000 }, async t => {
+    const { input, advance } = await fixture(t);
+    const scope = { storage: input.storage, profileId: input.profileId, localDeviceId: input.deviceId, signal: input.signal,
+      requireCurrent: input.requireCurrent };
+    const roster = await readOwnDeviceRelayRoster({ ...input, scope });
+    assert.deepEqual(await changeOwnDeviceRelayChoice({ ...input, scope, roster, peerDeviceId: input.recipientDeviceId, route: input.route,
+      expected: { revision: 0, route: null }, expectedAdmissionRevision: 1 }), { status: 'selected' });
+    const secondPoll = Promise.withResolvers();
+    let opened = 0, closed = 0, polls = 0;
+    const runtime = createFriendsOwnDeviceRelayRuntime({ ...input, withAccess: work => work(scope), mayRun: scope.requireCurrent,
+      policy: { packetTTL: 2000, preKeyTTL: 4000 }, presence: { openPublisherExchange() {} },
+      openWorker: async () => {
+        opened++;
+        return { async poll() {
+          if (++polls === 1) setImmediate(() => advance(1000));
+          if (polls === 2) secondPoll.resolve();
+          return { status: 'ready' };
+        }, close() { closed++; } };
+      },
+    });
+    t.after(() => runtime.stop());
+    runtime.wake();
+    await secondPoll.promise;
+    assert.equal(opened, 1, 'ready publisher work retains its live worker between polls');
+    assert.equal(closed, 0);
+    await runtime.stop();
+    assert.equal(closed, 1);
+  });
+
 test('publisher preflight holds two receiver authorities without workers and verifies choices under one protected reader',
   { timeout: 5000 }, async t => {
     const { input, response, secondPeerId, secondPeerProof } = await fixture(t);
