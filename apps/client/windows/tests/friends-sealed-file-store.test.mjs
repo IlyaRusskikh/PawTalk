@@ -11,7 +11,7 @@ import outbox from '../electron/dm-outgoing-file.cjs';
 import pairStore from '../electron/friends-pair-store.cjs';
 import { friendsProfileIdForRoot } from '../electron/friends-root-public.cjs';
 
-const { persistFriendsSealedFile, readFriendsSealedManifestFromTransaction,
+const { persistFriendsSealedFile, persistFriendsSealedFiles, readFriendsSealedManifestFromTransaction,
   verifyFriendsSealedFile, withFriendsSealedUploadSource } = sealedStore;
 const { DMTransactionalState } = transactionalState;
 const id = char => char.repeat(64);
@@ -64,6 +64,9 @@ async function fixture(t, native, payload = plaintext) {
     final: path.join(directory, `${context.fileId}.sealed`),
     persist: changes => persistFriendsSealedFile({ directory, storage, ownerProfileId, source,
       context: { ...context, plaintextBytes: payload.length },
+      requireCurrent: () => true, ...changes }),
+    persistGroup: changes => persistFriendsSealedFiles({ directory, storage, ownerProfileId,
+      files: [context, { ...context, fileId: id('9') }].map(file => ({ source, context: file })),
       requireCurrent: () => true, ...changes }),
     verify: manifest => storage.transaction(tx => verifyFriendsSealedFile({ directory, tx, manifest })),
     upload: (manifest, upload, changes) => withFriendsSealedUploadSource({ directory, storage, manifest,
@@ -150,6 +153,34 @@ test('denied publication and failed commit keep protected metadata and ciphertex
 });
 
 const nativePath = process.env.PAWTALK_TEST_DM_STORAGE_NATIVE;
+
+test('a sealed group and its outbox commit together and survive reopening', async t => {
+  const native = nativePath && createRequire(import.meta.url)(path.resolve(nativePath));
+  const f = await fixture(t, native);
+  const groupSlot = ['test-gallery', 'outbox'];
+  const readGroup = () => f.storage().transaction(tx => tx.getState(...groupSlot));
+  await assert.rejects(f.persistGroup({
+    async commit(tx) {
+      await tx.putState(...groupSlot, Buffer.of(1));
+      throw new Error('group outbox failed');
+    },
+  }), /group outbox failed/);
+  assert.equal(await readGroup(), null);
+  assert.deepEqual(await fs.readdir(f.directory), []);
+
+  const manifests = await f.persistGroup({
+    async commit(tx, saved) {
+      assert.equal(Object.isFrozen(saved), true);
+      await tx.putState(...groupSlot, Buffer.of(saved.length));
+    },
+  });
+  assert.deepEqual(manifests.map(manifest => manifest.file.fileId), [context.fileId, id('9')]);
+  await f.reopen();
+  assert.deepEqual(await readGroup(), Buffer.of(2));
+  assert.deepEqual(await fs.readdir(f.directory), [`${id('9')}.sealed`, path.basename(f.final)]);
+  for (const manifest of manifests) assert.equal(await f.verify(manifest), true);
+});
+
 test('native protected manifest and exact sealed bytes survive closing and reopening storage', { skip: !nativePath }, async t => {
   const native = createRequire(import.meta.url)(path.resolve(nativePath));
   const f = await fixture(t, native);

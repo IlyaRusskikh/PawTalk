@@ -8,7 +8,7 @@ const { sealFriendsFile, fileTagBytes } = require('./friends-file-crypto.cjs');
 const { buildFriendsFileManifest, friendsFileAAD, readFriendsFileManifest } = require('./friends-file-manifest.cjs');
 const { withFriendsMediaDirectory } = require('./friends-media-quota.cjs');
 const { beginFriendsMediaPublication, commitFriendsMediaPublication, reconcileFriendsMediaPublication,
-  requireAbsentFriendsMediaNames, syncFriendsMediaDirectory } = require('./friends-media-publication.cjs');
+  requireAbsentFriendsMediaNames, syncFriendsMediaDirectory, maxGalleryFiles } = require('./friends-media-publication.cjs');
 
 const namespace = 'friends-sealed-file';
 const uploadBlockBytes = 1024 * 1024;
@@ -31,20 +31,34 @@ function checkCurrent(requireCurrent, signal) {
   }
 }
 
-// The caller owns the immutable source snapshot. Publication has two phases:
-// a complete file with an exclusive final name, then a protected manifest.
-// If the latter fails, keep the ciphertext isolated for later reconciliation.
-async function persistFriendsSealedFile({ directory, storage, ownerProfileId, source, context, requireCurrent, commit, signal, maxMediaBytes }) {
+async function persistFriendsSealedFile({ source, context, commit, ...options }) {
+  const [manifest] = await persistFriendsSealedFiles({ ...options, files: [{ source, context }],
+    commit: commit && ((tx, manifests) => commit(tx, manifests[0])) });
+  return manifest;
+}
+
+// Keep every staged file outside the protected writer until sealing finishes.
+// One journal and one transaction publish the complete set and its records.
+async function persistFriendsSealedFiles({ directory, storage, ownerProfileId, files, requireCurrent, commit, signal, maxMediaBytes }) {
   checkCurrent(requireCurrent, signal);
-  const file = { ...context };
-  const aad = friendsFileAAD(file);
-  if (file.originProfileId !== ownerProfileId) throw new TypeError('Wrong Friends file storage owner');
+  if (!Array.isArray(files) || files.length < 1 || files.length > maxGalleryFiles) {
+    throw new TypeError('Invalid Friends media publication size');
+  }
+  const entries = Array.from(files, ({ source, context }) => {
+    const file = { ...context };
+    const aad = friendsFileAAD(file);
+    if (file.originProfileId !== ownerProfileId) throw new TypeError('Wrong Friends file storage owner');
+    return { source, file, aad };
+  });
+  if (new Set(entries.map(entry => entry.file.fileId)).size !== entries.length) {
+    throw new TypeError('Friends media publication contains duplicate files');
+  }
   return withFriendsMediaDirectory(directory, async ({ requireCapacity }) => {
     const publicationScope = { storage, directory, profileId: ownerProfileId, requireCurrent, signal };
     await reconcileFriendsMediaPublication(publicationScope);
-    await requireCapacity(file.plaintextBytes + fileTagBytes);
+    await requireCapacity(entries.reduce((total, { file }) => total + file.plaintextBytes + fileTagBytes, 0));
     try {
-      return await publishFriendsSealedFile({ directory, storage, source, file, aad, requireCurrent, commit, signal });
+      return await publishFriendsSealedFiles({ directory, storage, ownerProfileId, entries, requireCurrent, commit, signal });
     } finally {
       // An unavailable writer may hide the commit outcome. Leave the slot
       // and its hard-link witness for the next authorized storage open.
@@ -53,59 +67,65 @@ async function persistFriendsSealedFile({ directory, storage, ownerProfileId, so
   }, { requireCurrent, signal, maxBytes: maxMediaBytes });
 }
 
-async function publishFriendsSealedFile({ directory, storage, source, file, aad, requireCurrent, commit, signal }) {
-  const finalPath = await sealedPath(directory, file.fileId);
-  const publication = { stage: `${randomBytes(32).toString('hex')}.pending`, final: path.basename(finalPath) };
-  const stagingPath = path.join(directory, publication.stage);
-  await storage.transaction(async tx => {
-    const existing = await tx.getState(namespace, file.fileId);
-    if (existing !== null) {
-      existing.fill(0);
-      throw Object.assign(new Error('Friends file already exists'), { code: 'DM_FILE_ALREADY_EXISTS' });
+async function publishFriendsSealedFiles({ directory, storage, ownerProfileId, entries, requireCurrent, commit, signal }) {
+  async function requireNewManifests(tx) {
+    for (const { file } of entries) {
+      checkCurrent(requireCurrent, signal);
+      const existing = await tx.getState(namespace, file.fileId);
+      if (existing !== null) {
+        existing.fill(0);
+        throw Object.assign(new Error('Friends file already exists'), { code: 'DM_FILE_ALREADY_EXISTS' });
+      }
     }
-  });
-  await requireAbsentFriendsMediaNames(directory, publication);
+  }
+  await storage.transaction(requireNewManifests);
+  const names = [];
+  for (const { file } of entries) {
+    const final = path.basename(await sealedPath(directory, file.fileId));
+    const pair = { stage: `${randomBytes(32).toString('hex')}.pending`, final };
+    await requireAbsentFriendsMediaNames(directory, pair);
+    names.push(pair);
+  }
+  const publication = names.length === 1 ? names[0] : names;
   checkCurrent(requireCurrent, signal);
-  await beginFriendsMediaPublication(storage, file.originProfileId, publication);
-  checkCurrent(requireCurrent, signal);
-  const stage = await fs.open(stagingPath, 'wx+', 0o600);
-  let sealed;
-  try {
+  await beginFriendsMediaPublication(storage, ownerProfileId, publication);
+  const manifests = [];
+  for (const [index, { source, file, aad }] of entries.entries()) {
+    checkCurrent(requireCurrent, signal);
+    const stage = await fs.open(path.join(directory, names[index].stage), 'wx+', 0o600);
     try {
-      sealed = await sealFriendsFile(source, stage, { plaintextBytes: file.plaintextBytes, aad, signal });
+      const sealed = await sealFriendsFile(source, stage, { plaintextBytes: file.plaintextBytes, aad, signal });
+      try {
+        manifests.push(buildFriendsFileManifest(file, sealed));
+      } finally {
+        sealed.key.fill(0);
+      }
     } finally {
       await stage.close();
     }
-    const manifest = buildFriendsFileManifest(file, sealed);
-    const bytes = Buffer.from(JSON.stringify(manifest));
-    try {
-      return await storage.transaction(async tx => {
-        checkCurrent(requireCurrent, signal);
-        const existing = await tx.getState(namespace, file.fileId);
-        if (existing !== null) {
-          existing.fill(0);
-          throw Object.assign(new Error('Friends file already exists'), { code: 'DM_FILE_ALREADY_EXISTS' });
-        }
-        checkCurrent(requireCurrent, signal);
-        // Any dependent outbox/history row is staged before publishing the
-        // file and commits in the same writer as its private manifest.
-        await commit?.(tx, manifest);
-        checkCurrent(requireCurrent, signal);
-        await fs.link(stagingPath, finalPath);
-        await syncFriendsMediaDirectory(directory);
-        checkCurrent(requireCurrent, signal);
-        await tx.insertState(namespace, file.fileId, bytes);
-        await commitFriendsMediaPublication(tx, file.originProfileId, publication);
-        checkCurrent(requireCurrent, signal);
-        return manifest;
-      });
-    } finally {
-      bytes.fill(0);
-    }
-  } finally {
-    sealed?.key.fill(0);
-    // Keep the staging name until the journal resolves uncertain COMMIT.
   }
+  Object.freeze(manifests);
+  return storage.transaction(async tx => {
+    await requireNewManifests(tx);
+    await commit?.(tx, manifests);
+    for (const { stage, final } of names) {
+      checkCurrent(requireCurrent, signal);
+      await fs.link(path.join(directory, stage), path.join(directory, final));
+    }
+    await syncFriendsMediaDirectory(directory);
+    for (const manifest of manifests) {
+      checkCurrent(requireCurrent, signal);
+      const bytes = Buffer.from(JSON.stringify(manifest));
+      try {
+        await tx.insertState(namespace, manifest.file.fileId, bytes);
+      } finally {
+        bytes.fill(0);
+      }
+    }
+    await commitFriendsMediaPublication(tx, ownerProfileId, publication);
+    checkCurrent(requireCurrent, signal);
+    return manifests;
+  });
 }
 
 async function recordMatches(tx, manifest) {
@@ -234,5 +254,5 @@ async function withFriendsSealedUploadSource({ directory, storage, manifest: inp
   return outcome.result;
 }
 
-module.exports = { persistFriendsSealedFile, readFriendsSealedManifestFromTransaction,
+module.exports = { persistFriendsSealedFile, persistFriendsSealedFiles, readFriendsSealedManifestFromTransaction,
   verifyFriendsSealedFile, withFriendsSealedUploadSource };

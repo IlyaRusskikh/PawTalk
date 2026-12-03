@@ -7,6 +7,7 @@ const namespace = 'friends-media-publication';
 const profilePattern = /^[0-9a-f]{64}(?![\s\S])/;
 const stagePattern = /^(received-)?[0-9a-f]{64}\.pending(?![\s\S])/;
 const finalPattern = /^(received-)?[0-9a-f]{64}\.sealed(?![\s\S])/;
+const maxGalleryFiles = 10;
 
 function integrityError() {
   return Object.assign(new Error('Friends media publication could not be reconciled'), { code: 'DM_FILE_PUBLICATION_INTEGRITY' });
@@ -25,8 +26,15 @@ function validateNames({ stage, final } = {}) {
 
 function publication(profileId, names, committed) {
   checkProfile(profileId);
-  const { stage, final } = validateNames(names);
   if (typeof committed !== 'boolean') throw integrityError();
+  if (Array.isArray(names)) {
+    if (names.length < 2 || names.length > maxGalleryFiles) throw integrityError();
+    const files = Array.from(names, validateNames);
+    if (new Set(files.map(item => item.stage)).size !== files.length ||
+        new Set(files.map(item => item.final)).size !== files.length) throw integrityError();
+    return { version: 2, profileId, files, committed };
+  }
+  const { stage, final } = validateNames(names);
   return { version: 1, profileId, stage, final, committed };
 }
 
@@ -38,21 +46,21 @@ async function readFriendsMediaPublication(tx, profileId) {
   checkProfile(profileId);
   const bytes = await tx.getState(namespace, profileId);
   if (bytes === null) return null;
-  if (!Buffer.isBuffer(bytes) || bytes.length > 512) throw integrityError();
+  if (!Buffer.isBuffer(bytes) || bytes.length > 4096) throw integrityError();
   let decoded;
   try {
     decoded = JSON.parse(bytes.toString('utf8'));
   } catch {
     throw integrityError();
   }
-  const record = publication(profileId, decoded ?? undefined, decoded?.committed);
+  const names = decoded?.version === 2 ? decoded.files : decoded;
+  const record = publication(profileId, names ?? undefined, decoded?.committed);
   if (!bytes.equals(encode(record))) throw integrityError();
   return record;
 }
 
 function sameSlot(slot, expected) {
-  return slot?.profileId === expected.profileId && slot.stage === expected.stage &&
-    slot.final === expected.final && slot.committed === expected.committed;
+  return slot !== null && encode(slot).equals(encode(expected));
 }
 
 async function beginFriendsMediaPublication(storage, profileId, names) {
@@ -123,26 +131,31 @@ async function reconcileFriendsMediaPublication({ storage, profileId, directory,
   check();
   if (slot === null) return false;
   if (!(await fs.lstat(directory)).isDirectory()) throw integrityError();
-  const stagePath = path.join(directory, slot.stage);
-  const finalPath = path.join(directory, slot.final);
-  const stage = await regularFile(stagePath);
-  const final = await regularFile(finalPath);
-  check();
-
-  if ((slot.committed ? stage : final) && !sameFile(stage, final)) throw integrityError();
-  if (!slot.committed && final) {
-    if (!sameFile(final, await regularFile(finalPath)) || !sameFile(stage, await regularFile(stagePath))) throw integrityError();
+  const witnesses = [];
+  for (const names of slot.files ?? [slot]) {
+    const stagePath = path.join(directory, names.stage);
+    const finalPath = path.join(directory, names.final);
+    const stage = await regularFile(stagePath);
+    const final = await regularFile(finalPath);
     check();
-    await fs.unlink(finalPath);
-    // Preserve the staging link as ownership evidence until the removal of
-    // the uncommitted final name has been flushed on supported filesystems.
-    await syncFriendsMediaDirectory(directory);
+    if ((slot.committed ? stage : final) && !sameFile(stage, final)) throw integrityError();
+    witnesses.push({ stagePath, finalPath, stage, final });
   }
-  if (stage) {
-    if (!sameFile(stage, await regularFile(stagePath))) throw integrityError();
-    if (slot.committed && !sameFile(final, await regularFile(finalPath))) throw integrityError();
-    check();
-    await fs.unlink(stagePath);
+  for (const { stagePath, finalPath, stage, final } of witnesses) {
+    if (!slot.committed && final) {
+      if (!sameFile(final, await regularFile(finalPath)) || !sameFile(stage, await regularFile(stagePath))) throw integrityError();
+      check();
+      await fs.unlink(finalPath);
+      // Preserve the staging link as ownership evidence until supported
+      // filesystems have flushed the removal of the uncommitted final name.
+      await syncFriendsMediaDirectory(directory);
+    }
+    if (stage) {
+      if (!sameFile(stage, await regularFile(stagePath))) throw integrityError();
+      if (slot.committed && !sameFile(final, await regularFile(finalPath))) throw integrityError();
+      check();
+      await fs.unlink(stagePath);
+    }
   }
   await syncFriendsMediaDirectory(directory);
   await storage.transaction(async tx => {
@@ -157,5 +170,5 @@ async function reconcileFriendsMediaPublication({ storage, profileId, directory,
 
 module.exports = {
   readFriendsMediaPublication, beginFriendsMediaPublication, commitFriendsMediaPublication, reconcileFriendsMediaPublication,
-  requireAbsentFriendsMediaNames, syncFriendsMediaDirectory,
+  requireAbsentFriendsMediaNames, syncFriendsMediaDirectory, maxGalleryFiles,
 };

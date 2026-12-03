@@ -82,6 +82,23 @@ test('an abandoned journal removes both matching links, with a recoverable bound
   assert.equal(await media.reconcile(), false);
 });
 
+test('group recovery resumes after a partial publication and preserves unrelated files', async t => {
+  const media = await fixture(t);
+  const second = { stage: `${'c'.repeat(64)}.pending`, final: `${'d'.repeat(64)}.sealed` };
+  const files = [names, second];
+  const unrelated = path.join(media.directory, received.final);
+  await fs.writeFile(unrelated, 'other ciphertext');
+  await assert.rejects(beginFriendsMediaPublication(media.storage, profileId, [names, names]), integrity);
+  await beginFriendsMediaPublication(media.storage, profileId, files);
+  await media.link();
+  await fs.writeFile(path.join(media.directory, second.stage), 'second ciphertext');
+  await assert.rejects(media.reconcile({ requireCurrent: () => existsSync(media.final) }), { code: 'DM_FILE_STORAGE_UNAVAILABLE' });
+  assert.deepEqual(await media.read(), { version: 2, profileId, files, committed: false });
+  assert.equal(await media.reconcile(), true);
+  assert.equal(await media.read(), null);
+  assert.deepEqual(await fs.readdir(media.directory), [received.final]);
+});
+
 test('keeps conflicting data and committed staging evidence when final is missing', async t => {
   const media = await fixture(t);
   await media.begin();
