@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import { on, once } from 'node:events';
 import { closeSync, openSync } from 'node:fs';
-import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import test from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 
 const chromium = process.env.PAWTALK_CHROMIUM_EXE;
@@ -5594,16 +5596,58 @@ run().then(runInteractiveCardActions).then(runInteractiveCreationForms).then(run
 });
 </script></body></html>`;
 
+async function findDevToolsTarget(profile, fixtureURL, signal) {
+  for (;;) {
+    signal.throwIfAborted();
+    try {
+      const activePort = await readFile(path.join(profile, 'DevToolsActivePort'), { encoding: 'utf8', signal });
+      const port = Number(activePort.split(/\r?\n/, 1)[0]);
+      if (Number.isInteger(port) && port > 0 && port <= 65535) {
+        const origin = `127.0.0.1:${port}`;
+        const response = await fetch(`http://${origin}/json/list`, { signal, redirect: 'error' });
+        const pages = await response.json();
+        const match = pages.find(page => page.type === 'page' && page.url === fixtureURL);
+        if (match) {
+          const target = new URL(match.webSocketDebuggerUrl);
+          if (target.protocol === 'ws:' && target.host === origin) return target.href;
+        }
+      }
+    } catch (error) {
+      if (signal.aborted) throw signal.reason;
+      if (error.code && error.code !== 'ENOENT') throw error;
+    }
+    await delay(50, undefined, { signal });
+  }
+}
+
+async function evaluateDevTools(socket, id, expression, signal) {
+  const replies = on(socket, 'message', { signal, close: ['close'] });
+  try {
+    socket.send(JSON.stringify({ id, method: 'Runtime.evaluate', params: { expression, awaitPromise: true, returnByValue: true } }));
+    for await (const [event] of replies) {
+      const message = JSON.parse(event.data);
+      if (message.id !== id) continue;
+      const error = message.error ?? message.result?.exceptionDetails;
+      if (error) throw new Error(`DevTools evaluation failed: ${JSON.stringify(error)}`);
+      return message.result.result.value;
+    }
+  } finally {
+    await replies.return();
+  }
+  throw new Error('Chromium closed the DevTools connection');
+}
+
 test('Friends renderer only shows current list and addressed history while open', {
-  skip: chromium ? false : 'Set PAWTALK_CHROMIUM_EXE to an installed Chromium browser', timeout: 55_000,
-}, async () => {
+  skip: chromium ? false : 'Set PAWTALK_CHROMIUM_EXE to an installed Chromium browser', timeout: 110_000,
+}, async t => {
   const { createServer } = await import('vite');
   const artifactDirectory = path.resolve(appDirectory, '../../../plans/friends-dm/renderer-probe');
   await mkdir(artifactDirectory, { recursive: true });
   const directory = await mkdtemp(path.join(artifactDirectory, 'friends-'));
   assert.equal(path.dirname(directory), artifactDirectory);
-  const stdout = path.join(directory, 'dom.log');
+  const domLog = path.join(directory, 'dom.log');
   const stderr = path.join(directory, 'browser.log');
+  const profile = path.join(directory, 'browser-profile');
   const server = await createServer({
     configFile: path.join(appDirectory, 'vite.config.ts'),
     cacheDir: path.join(directory, 'vite-cache'),
@@ -5622,37 +5666,59 @@ test('Friends renderer only shows current list and addressed history while open'
     }],
   });
   let passed = false;
+  let child;
+  let closed;
+  let socket;
   try {
     await server.listen(0);
     const { port } = server.httpServer.address();
-    const outputFile = openSync(stdout, 'w');
+    const fixtureURL = `http://127.0.0.1:${port}${fixturePath}`;
     const errorFile = openSync(stderr, 'w');
-    let child;
     try {
       child = spawn(chromium, [
         '--headless=new', '--disable-gpu', '--disable-background-networking', '--disable-sync',
         '--no-first-run', '--no-default-browser-check', '--disable-extensions', '--no-proxy-server',
         '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1',
-        // The combined flow includes typing expiry and isolated media lifecycles.
-        // Give the full journey room without changing per-action deadlines.
-        `--user-data-dir=${path.join(directory, 'browser-profile')}`, '--dump-dom', '--virtual-time-budget=42000',
-        `http://127.0.0.1:${port}${fixturePath}`,
-      ], { cwd: appDirectory, windowsHide: true, stdio: ['ignore', outputFile, errorFile] });
+        '--remote-debugging-address=127.0.0.1', '--remote-debugging-port=0', `--user-data-dir=${profile}`, fixtureURL,
+      ], { cwd: appDirectory, windowsHide: true, stdio: ['ignore', 'ignore', errorFile] });
     } finally {
-      closeSync(outputFile);
       closeSync(errorFile);
     }
-    const exit = await new Promise((resolve, reject) => {
-      const deadline = setTimeout(() => { child.kill(); reject(new Error(`Browser timed out: ${stderr}`)); }, 40_000);
-      child.once('error', error => { clearTimeout(deadline); reject(error); });
-      child.once('exit', code => { clearTimeout(deadline); resolve(code); });
-    });
-    assert.equal(exit, 0, `Chromium output: ${stderr}`);
-    const dom = await readFile(stdout, 'utf8');
-    const result = dom.match(/<output id="test-result">([^<]*)<\/output>/)?.[1];
-    assert.equal(result, 'FRIENDS_RENDERER_PASS', `Fixture DOM: ${stdout}`);
+    const browser = new AbortController();
+    closed = new Promise(resolve => child.once('close', resolve));
+    child.once('error', error => browser.abort(error));
+    child.once('exit', (code, signal) => browser.abort(new Error(`Chromium exited before reporting a result (${code ?? signal})`)));
+    // Include a cold Vite optimizer run and real browser timer/decoder work.
+    const signal = AbortSignal.any([t.signal, browser.signal, AbortSignal.timeout(90_000)]);
+    const target = await findDevToolsTarget(profile, fixtureURL, signal);
+    socket = new WebSocket(target);
+    socket.addEventListener('error', () => browser.abort(new Error('Chromium DevTools connection failed')), { once: true });
+    await once(socket, 'open', { signal });
+    const result = await evaluateDevTools(socket, 1, `new Promise(resolve => {
+      const observer = new MutationObserver(readResult);
+      function readResult() {
+        const value = document.getElementById('test-result')?.textContent;
+        if (value) {
+          observer.disconnect();
+          resolve(value);
+        }
+      }
+      observer.observe(document, { subtree: true, childList: true, characterData: true });
+      readResult();
+    })`, signal);
+    assert.equal(result, 'FRIENDS_RENDERER_PASS');
     passed = true;
+  } catch (error) {
+    let dom = 'No fixture DOM was available from Chromium.';
+    if (socket?.readyState === WebSocket.OPEN) {
+      dom = await evaluateDevTools(socket, 2, 'document.documentElement.outerHTML', AbortSignal.timeout(2000)).catch(() => dom);
+    }
+    await writeFile(domLog, dom);
+    throw new Error(`${error.message}\nFixture DOM: ${domLog}\nChromium stderr: ${stderr}`, { cause: error });
   } finally {
+    socket?.close();
+    child?.kill();
+    await closed;
     await server.close();
     if (passed) await rm(directory, { recursive: true, force: true, maxRetries: 4 });
   }
