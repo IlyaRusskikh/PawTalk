@@ -975,9 +975,9 @@ test('explicit activity opt-in captures trusted Paw action and dispatches it to 
   const runReplica = (selected = readerProvider) => dispatchFriendsOwnPresence({ api, storage: replicaStorage, provider: selected,
     forward: forwardReceive, reverse: reverseSend, signal, requireCurrent, clock: f.clock, progress: senderProgress,
     openTransport: async capability => capability === reverseSend ? mailbox.sender : null });
-  const runPublisher = () => dispatchFriendsOwnPresence({ api, storage: publisherStorage, provider: writerProvider,
+  const runPublisher = (inbound = mailbox.recipient) => dispatchFriendsOwnPresence({ api, storage: publisherStorage, provider: writerProvider,
     forward: forwardSend, reverse: reverseReceive, signal, requireCurrent, clock: f.clock, progress: receiverProgress,
-    openTransport: async capability => capability === reverseReceive ? mailbox.recipient : null });
+    openTransport: async capability => capability === reverseReceive ? inbound : null });
   await runReplica(disabled);
   assert.equal(mailbox.submits.length, 0, 'old provider configuration must not activate activity delivery');
   await runReplica();
@@ -1004,6 +1004,26 @@ test('explicit activity opt-in captures trusted Paw action and dispatches it to 
   assert.equal(await writerProvider.recordPawActivity(writerScope, start + 11), true);
   assert.deepEqual(contactWakes, Array.from({ length: 2 }, () => ({ device: f.writer, profileId: f.context.profileId })),
     'the publisher also wakes contact publication for its own new local action');
+
+  const reference = mailbox.reference();
+  const oldItems = Array.from({ length: 9 }, (_, index) => ({ ...reference,
+    address: { ...reference.address, envelopeId: createHash('sha256').update('pending-' + index).digest('hex') } }));
+  const oldCursor = createHash('sha256').update('old-channel-cursor').digest('hex');
+  let oldFetches = 0;
+  await runPublisher({ ...mailbox.recipient,
+    async pending() { return { items: oldItems, nextCursor: oldCursor }; },
+    async fetch(_reference, { withSend }) { await withSend(() => { oldFetches++; }); return null; },
+  });
+  assert.equal(oldFetches, 16, 'both generic lanes stop at the bound, leaving buffered references and a cursor');
+
+  const newCursors = [];
+  let staleFetches = 0;
+  await runPublisher({ ...mailbox.recipient,
+    async pending(cursor) { newCursors.push(cursor); return { items: [], nextCursor: null }; },
+    async fetch() { staleFetches++; },
+  });
+  assert.deepEqual(newCursors, [null, null], 'the same authority on a replacement transport starts both scans at the beginning');
+  assert.equal(staleFetches, 0, 'old transport references never reach the replacement transport');
 });
 
 test('only the assigned author explicitly confirms locally and its policy is durable before Relay', async () => {

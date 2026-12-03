@@ -14,8 +14,9 @@ function inboxScope(context, authorityId = null) {
 }
 
 async function scan({ inbound, inbox, current, scope, progress, signal }) {
-  if (progress.scope !== scope) {
+  if (progress.scope !== scope || progress.transport !== inbound) {
     progress.scope = scope;
+    progress.transport = inbound;
     progress.cursor = null;
     progress.references = [];
   }

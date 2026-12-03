@@ -183,7 +183,7 @@ async function httpsMailbox(input, context, connect) {
   }
 
   try {
-    const forSender = await transport('sender');
+    let forSender = await transport('sender');
     const forRecipient = await transport('recipient');
     assert.equal(forSender.pending, undefined);
     assert.equal(forRecipient.submit, undefined);
@@ -200,6 +200,11 @@ async function httpsMailbox(input, context, connect) {
       await assert.rejects(sender.submit(draining, { withSend: start => start() }), { code: 'DM_RELAY_MAILBOX_BUSY' });
       assert.equal(sender.requireCurrent(), true);
     }
+    const denied = { ...invalid, address: { ...invalid.address, envelopeId: '9'.repeat(64) } };
+    await assert.rejects(sender.submit(denied, { withSend: start => start() }), { code: 'DM_RELAY_MAILBOX_DENIED' });
+    assert.equal(sender.requireCurrent(), false, 'a transport with rejected credentials is no longer reusable');
+    forSender = await transport('sender');
+    assert.equal(forSender.requireCurrent(), true);
     return { forSender, forRecipient, transport, submits, counts: () => [reads, settled.size], acceptAck() {},
       resetAndLoseNextAnswers() {
         submits.length = 0;

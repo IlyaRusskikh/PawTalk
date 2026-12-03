@@ -117,7 +117,8 @@ async function openOwnDeviceRelaySession({ selected, origin, authority, devices,
       if (!result) throw mailboxError('DENIED');
       return result.value;
     } catch (error) {
-      if (error?.code === 'DM_RELAY_MAILBOX_CLOSED' || error?.code === 'DM_RELAY_MAILBOX_PROTOCOL') close();
+      if (error?.code === 'DM_RELAY_MAILBOX_CLOSED' || error?.code === 'DM_RELAY_MAILBOX_PROTOCOL' ||
+          (credential !== undefined && error?.code === 'DM_RELAY_MAILBOX_DENIED')) close();
       throw error;
     } finally {
       busy = false;

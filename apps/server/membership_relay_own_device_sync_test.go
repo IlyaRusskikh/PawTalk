@@ -468,7 +468,7 @@ func TestRelayOwnDeviceSyncNativeElectronHTTPS(t *testing.T) {
 	fixture.mailbox.signalPreKeys = &relaySignalPreKeyPolicy{maxTotal: 8, maxPerDevice: 4}
 	handler := newRelayMailboxHTTPHandler(fixture.mailbox, 8)
 	var submitLost, reverseSubmitLost, ackLost atomic.Bool
-	var drainResponses atomic.Int32
+	var drainResponses, denyResponses atomic.Int32
 	server, certificate := newRelayAttachmentHTTPTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		raw, err := io.ReadAll(io.LimitReader(r.Body, 8192))
 		if err != nil {
@@ -484,6 +484,11 @@ func TestRelayOwnDeviceSyncNativeElectronHTTPS(t *testing.T) {
 		if json.Unmarshal(raw, &body) == nil {
 			switch body.Op {
 			case "submitOwnDeviceSync":
+				if body.EnvelopeID == strings.Repeat("9", 64) {
+					denyResponses.Add(1)
+					_ = writeRelayMailboxHTTP(w, http.StatusForbidden, map[string]string{"error": "denied"})
+					return
+				}
 				if body.EnvelopeID == strings.Repeat("8", 64) {
 					if !strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ptrel1.") {
 						http.Error(w, "fixture", http.StatusBadRequest)
@@ -524,9 +529,9 @@ func TestRelayOwnDeviceSyncNativeElectronHTTPS(t *testing.T) {
 	command := exec.CommandContext(ctx, electron, script, "--relay-https")
 	command.Stdin = bytes.NewReader(input)
 	output, err := command.CombinedOutput()
-	if err != nil || !submitLost.Load() || !reverseSubmitLost.Load() || !ackLost.Load() || drainResponses.Load() != 2 {
-		t.Fatalf("native protected own-device lane: %v, submit response lost=%v, reverse submit response lost=%v, ACK response lost=%v, drain responses=%d\n%s",
-			err, submitLost.Load(), reverseSubmitLost.Load(), ackLost.Load(), drainResponses.Load(), output)
+	if err != nil || !submitLost.Load() || !reverseSubmitLost.Load() || !ackLost.Load() || drainResponses.Load() != 2 || denyResponses.Load() != 1 {
+		t.Fatalf("native protected own-device lane: %v, submit response lost=%v, reverse submit response lost=%v, ACK response lost=%v, drain responses=%d, denied session probes=%d\n%s",
+			err, submitLost.Load(), reverseSubmitLost.Load(), ackLost.Load(), drainResponses.Load(), denyResponses.Load(), output)
 	}
 	t.Log(string(output))
 }
