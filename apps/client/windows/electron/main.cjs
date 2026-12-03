@@ -48,6 +48,9 @@ const { createNativeFriendsRequestActions } = require('./friends-native-request-
 const { ensureFriendsSignalIdentity, inspectFriendsSignalIdentity } = require('./friends-signal-local-setup.cjs');
 const { createFriendsOwnInvites } = require('./friends-own-invites.cjs');
 const { registerFriendsOwnInviteIPC } = require('./friends-own-invite-ipc.cjs');
+const { registerFriendsTemporaryOwnInviteIPC } = require('./friends-temporary-own-invite-ipc.cjs');
+const { createFriendsTemporaryOwnInvites } = require('./friends-temporary-own-invites.cjs');
+const { activateTemporaryFriendsReception, readTemporaryFriendsReception } = require('./friends-temporary-reception.cjs');
 const { DMRosterCheckpointStore } = require('./dm-roster-checkpoint-store.cjs');
 const { DMRosterReader } = require('./dm-roster-reader.cjs');
 const { createFriendsNativeConsentProvider } = require('./friends-native-consent-provider.cjs');
@@ -153,6 +156,7 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
   const rosterReader = new DMRosterReader(new DMRosterCheckpointStore(credentials));
   const firstContact = messaging?.firstContactRequests;
   const nativeSignal = firstContact?.nativeSignal;
+  const enableTemporaryFirstContact = messaging?.enableOwnInvites === true && Boolean(nativeSignal?.ordinaryPreKeys);
   const nativeAttachments = messaging?.fileOutbox ? undefined : nativeSignal?.attachments;
   const nativeInteractive = nativeSignal?.interactive;
   const textMutations = nativeSignal?.textMutations;
@@ -219,7 +223,10 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
     requestActions: messaging.requestActions ?? createNativeFriendsRequestActions(nativeContext),
     firstContactRequests: {
       openWorker: scope => createNativeFriendsFirstContactWorker({ ...nativeContext, ...scope, membership: membershipClient }),
-      openReceiver: scope => createNativeFriendsFirstContactReceiver({ ...nativeContext, ...scope }),
+      openReceiver: scope => createNativeFriendsFirstContactReceiver({ ...nativeContext, ...scope, membership: membershipClient,
+        ...(enableTemporaryFirstContact && { listTemporaryRoutes: input =>
+          readTemporaryFriendsReception({ storage: scope.storage, ...input }).catch(() => []) }),
+      }),
     },
   } : messaging;
   let documentReady = false;
@@ -390,6 +397,7 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
   });
   let clearFirstContactPreview;
   let clearOwnInvitePreview;
+  let clearTemporaryOwnInvites;
   let clearOwnDeviceRelayPreview;
   let clearOwnPresenceReview;
   let clearRelayInvitationPreview;
@@ -397,6 +405,7 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
     foregroundRevision++;
     clearFirstContactPreview?.();
     clearOwnInvitePreview?.();
+    clearTemporaryOwnInvites?.();
     clearOwnDeviceRelayPreview?.();
     clearOwnPresenceReview?.();
     clearRelayInvitationPreview?.();
@@ -687,6 +696,11 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
   clearOwnInvitePreview = registerFriendsOwnInviteIPC({ ipcMain, authorized, captureForeground, captureDocument: captureCurrentDocument,
     withSelectionAccess: withRelaySelection,
     service: ownInviteCodes ? createFriendsOwnInvites({ identity, devices: relayDevice, rosters: rosterReader }) : null });
+  clearTemporaryOwnInvites = registerFriendsTemporaryOwnInviteIPC({ ipcMain, authorized, captureForeground,
+    captureDocument: captureCurrentDocument, withSelectionAccess: withRelaySelection, activateReception: activateTemporaryFriendsReception,
+    service: enableTemporaryFirstContact ? createFriendsTemporaryOwnInvites({ ...nativeContext, membership: membershipClient }) : null,
+    onIssued() { void history.resumeOutbox(); },
+  });
   let firstContactForeground;
   const nativeTargetLookup = firstContact && createNativeFriendsTargetLookup({ identity, devices: relayDevice,
     rosters: rosterReader, membership: membershipClient });
@@ -696,7 +710,7 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
       resolveAdmission: input => input.temporaryRoom || !firstContact.resolveAdmission
         ? nativeTargetLookup(input) : firstContact.resolveAdmission(input),
       async inspectTemporaryRoute({ serverId, scope, requireCurrent }) {
-        if (!nativeSignal) return null;
+        if (!enableTemporaryFirstContact) return null;
         const lease = await acquireTemporaryRoomRoute({ serverId, profileId: scope.profileId, deviceId: scope.localDeviceId,
           identity, devices: relayDevice, rosters: rosterReader, membership: membershipClient, storage: scope.storage,
           signal: scope.signal, requireCurrent: () => requireCurrent() && scope.requireCurrent?.() !== false });
@@ -785,7 +799,7 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
   });
   registerFriendsRelayEnrollmentIPC({
     ipcMain, authorized, captureForeground, captureDocument: captureCurrentDocument, withSelectionAccess: withRelaySelection,
-    identity, devices: relayDevice, rosters: rosterReader, membership: membershipClient,
+    identity, devices: relayDevice, rosters: rosterReader, membership: membershipClient, enableTemporaryFirstContact,
     async confirmTemporaryEnrollment({ profileId, serverId, origin, tlsFingerprint }) {
       const action = t('Подключить временный Relay');
       const result = await dialog.showMessageBox(win, { type: 'question', title: action,

@@ -163,10 +163,13 @@ test('one explicitly bound temporary room cannot starve public admissions or con
     clock, requireCurrent, signal, openTLS });
   const { endpointId, authorityId } = first;
   first.release();
+  const choice = { serverId, expected: { endpointId, authorityId, relayId, generationId } };
+  let choices = [choice];
+  let publicEnd = true;
   const opened = [];
   const retired = [];
   const receiver = await createNativeFriendsFirstContactReceiver({ storage, profileId, clock, requireCurrent,
-    identity, devices, rosters, membership, signal, openTLS, temporaryRoute: { serverId, expected: { endpointId, authorityId, relayId, generationId } },
+    identity, devices, rosters, membership, signal, openTLS, listTemporaryRoutes: async () => [...choices],
     async openMailbox(input) {
       assert.equal(input.expected.scopes, 2);
       if (input.expected.relayId === relayId) {
@@ -186,7 +189,7 @@ test('one explicitly bound temporary room cannot starve public admissions or con
       }
       assert.equal(temporaryRoom, undefined);
       onCommitted();
-      return { nextCursor: null, ackDeferred: 0 };
+      return { nextCursor: publicEnd ? null : id('6'), ackDeferred: 0 };
     },
   });
   t.after(() => receiver.close());
@@ -199,4 +202,15 @@ test('one explicitly bound temporary room cannot starve public admissions or con
   assert.deepEqual(await receiver.poll(), { committed: 1, more: false });
   assert.deepEqual(opened, [relayId, publicRelayId, publicRelayId]);
   assert.equal(probes(), 3, 'a room the user left must never be dialed on the next sweep');
+  joined = true;
+  choices = [{ ...choice, validUntilMs: clock() }];
+  assert.deepEqual(await receiver.poll(), { committed: 1, more: false });
+  assert.equal(probes(), 3, 'a room whose reception expired must never be probed');
+  choices = [];
+  publicEnd = false;
+  assert.deepEqual(await receiver.poll(), { committed: 1, more: true });
+  choices = [choice];
+  for (let page = 0; page < 3; page++) assert.deepEqual(await receiver.poll(), { committed: 1, more: true });
+  assert.deepEqual(await receiver.poll(), { committed: 0, more: true });
+  assert.deepEqual(opened.slice(-2), [publicRelayId, relayId]);
 });

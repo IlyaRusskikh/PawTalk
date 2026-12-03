@@ -323,7 +323,18 @@ interface Window {
     previewFriendsFirstContact?(text: string, friendCode: string): Promise<
       { status: 'ready'; peerProfileId: string; route: FriendsRelayChoice['route']; token: string } |
       { status: 'unavailable' | 'selection-required' | 'invalid-card' | 'card-expired' | 'invalid-code' | 'none' }>;
+    previewTemporaryFriendsFirstContact?(serverId: string, text: string, friendCode: string): Promise<
+      { status: 'ready'; peerProfileId: string; serverId: string; token: string } |
+      { status: 'unavailable' | 'selection-required' | 'invalid-card' | 'card-expired' | 'invalid-code' | 'none' }>;
     queueFriendsFirstContact?(token: string): Promise<{ status: 'queued' | 'cancelled' | 'locked' | 'unavailable' | 'expired' }>;
+    issueTemporaryFriendsInvite?(serverId: string): Promise<
+      { status: 'issued'; cardText: string; friendCode: string; expiresAtMs: number; codeId: string } |
+      { status: 'cancelled' | 'locked' | 'unavailable' | 'indeterminate' }>;
+    listTemporaryFriendsInvites?(serverId: string, cursor?: string | null): Promise<
+      { status: 'ready'; codes: { codeId: string; createdAtMs: number; expiresAtMs: number }[]; nextCursor: string | null } |
+      { status: 'unavailable' }>;
+    revokeTemporaryFriendsInvite?(serverId: string, codeId: string): Promise<
+      { status: 'revoked' | 'cancelled' | 'locked' | 'unavailable' | 'indeterminate' }>;
     previewFriendsRelayChoices?(text: string): Promise<FriendsRelayChoicePreview>;
     listFriendsRelaySelections?(cursor?: string | null): Promise<FriendsRelaySelectionPage>;
     listFriendsRelayCandidates?(peerId: string): Promise<FriendsRelayCandidateList>;
@@ -343,7 +354,7 @@ interface Window {
     applyFriendsRelayChoice?(token: string): Promise<FriendsRelayChoiceResult>;
     friendsRelayEnrollmentPreview?(peerProfileId: string): Promise<FriendsRelayEnrollmentPreview>;
     friendsRelayLocalEnrollmentPreview?(serverId: string): Promise<{ status: 'ready'; token: string } | { status: 'unavailable' }>;
-    friendsRelayLocalEnrollmentApply?(token: string): Promise<FriendsRelayEnrollmentResult>;
+    friendsRelayLocalEnrollmentApply?(token: string): Promise<FriendsRelayEnrollmentResult & { canStartFirstContact?: true }>;
     friendsRelayEnrollmentApply?(token: string): Promise<FriendsRelayEnrollmentResult>;
     readFriendsHistory?(peerId: string, cursor?: string | null): Promise<FriendsHistoryPage>;
     removeFriendsHistoryMessage?(peerId: string, messageId: string, direction?: 'outgoing'): Promise<FriendsHistoryRemoveResult>;

@@ -25,7 +25,7 @@ function sameSnapshot(left, right) {
 function registerFriendsRelayEnrollmentIPC({ ipcMain, authorized, captureForeground, captureDocument, withSelectionAccess,
   identity, devices, rosters, membership, confirmEnrollment, confirmTemporaryEnrollment, onChanged, clock = Date.now,
   enroll = enrollCurrentFriendsDevice, publish = publishCurrentFriendsRoster, readOwnRoster = refreshCurrentFriendsOwnRoster,
-  probeTemporaryRoom = probeTemporaryRoomEnrollment, openTemporaryRelayTLS }) {
+  probeTemporaryRoom = probeTemporaryRoomEnrollment, openTemporaryRelayTLS, enableTemporaryFirstContact }) {
   let pending;
   let revision = 0;
   let applying = false;
@@ -263,7 +263,8 @@ function registerFriendsRelayEnrollmentIPC({ ipcMain, authorized, captureForegro
           const lease = await admissions.acquire({ scope: grantScope, requireCurrent: routeCurrent, signal });
           const stillAdmitted = await lease?.withCurrentGrant(grantScope, current => withCurrentCommunity(() => current()));
           if (stillAdmitted !== true) return pendingRoster;
-          return { status: grant.reused && decision === 'unchanged' ? 'already-admitted' : 'admitted' };
+          return { status: grant.reused && decision === 'unchanged' ? 'already-admitted' : 'admitted',
+            ...(enableTemporaryFirstContact === true && { canStartFirstContact: true }) };
         } catch {
           return requireCurrent() ? pendingRoster : unavailable();
         }

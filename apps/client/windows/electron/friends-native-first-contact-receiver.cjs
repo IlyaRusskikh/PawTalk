@@ -12,7 +12,7 @@ const requestReceiveScope = 2;
 const pagesBeforeRotation = 4;
 
 async function createNativeFriendsFirstContactReceiver({ identity, devices, rosters, membership, api, storage, profileId, signal, temporaryRoute,
-  requireCurrent, policy, maximumRequests, authorizePending, ordinaryPreKeys, clock = Date.now, openTLS,
+  listTemporaryRoutes, requireCurrent, policy, maximumRequests, authorizePending, ordinaryPreKeys, clock = Date.now, openTLS,
   openMailbox = openRelayMailbox, processPage = processFirstContactInboxPage }) {
   let closed = false;
   const live = () => !closed && !signal?.aborted && requireCurrent() === true;
@@ -28,8 +28,8 @@ async function createNativeFriendsFirstContactReceiver({ identity, devices, rost
   const admissions = new FriendsRelayAdmissions({ storage, profileId, clock });
   const selectedRoom = membership && temporaryRoute && Object.freeze({ serverId: temporaryRoute.serverId,
     expected: Object.freeze({ ...temporaryRoute.expected }) });
-  let temporaryPending = Boolean(selectedRoom);
-  let publicTurnPending = temporaryPending;
+  let temporaryPending = [];
+  let publicTurnPending = false;
   let admissionCursor = null;
   let routes = [];
   let active;
@@ -43,8 +43,10 @@ async function createNativeFriendsFirstContactReceiver({ identity, devices, rost
   }
 
   async function openRoute(route, room) {
+    const receptionDeadline = room?.validUntilMs ?? Infinity;
+    const currentReception = () => live() && clock() < receptionDeadline;
     const lease = room ? await acquireTemporaryRoomRoute({ ...room, identity, devices, rosters, membership, storage,
-      profileId, deviceId: local.deviceId, requireCurrent: live, signal, clock, openTLS }) :
+      profileId, deviceId: local.deviceId, requireCurrent: currentReception, signal, clock, openTLS }) :
       await acquireNativeFriendsRequestRoute({ identity, devices, rosters, storage, route,
         profileId, localDeviceId: local.deviceId, receive: true, requireCurrent: live, signal, clock });
     if (!lease) return null;
@@ -66,6 +68,7 @@ async function createNativeFriendsFirstContactReceiver({ identity, devices, rost
         return null;
       }
       return { mailbox, lease, cursor: null, pages: 0, route: selected, signal: room ? relaySignal : signal,
+        expiresAtMs: Math.min(lease.expiresAtMs, receptionDeadline),
         withLocal: room ? lease.withAuthority : lease.withCurrent,
         ...(room && { preKeyRoom: Object.freeze({ endpointId: lease.endpointId, relayId, generationId }),
           temporaryRoom: Object.freeze({ serverId: room.serverId, authorityId: lease.authorityId, relayId, generationId }) }) };
@@ -76,8 +79,11 @@ async function createNativeFriendsFirstContactReceiver({ identity, devices, rost
     }
   }
 
-  const hasRoutes = () => routes.length > 0 || admissionCursor !== null || publicTurnPending || temporaryPending;
+  const hasRoutes = () => routes.length > 0 || admissionCursor !== null || publicTurnPending || temporaryPending.length > 0;
   const hasMore = () => Boolean(active || hasRoutes());
+  const loadRoomChoices = () => membership && listTemporaryRoutes
+    ? listTemporaryRoutes({ deviceId: local.deviceId, nowMs: clock(), requireCurrent: live })
+    : selectedRoom ? [selectedRoom] : [];
 
   async function poll() {
     if (!live() || polling) return { committed: 0, more: false };
@@ -85,27 +91,29 @@ async function createNativeFriendsFirstContactReceiver({ identity, devices, rost
     let committed = 0;
     try {
       if (!hasMore()) {
-        temporaryPending = Boolean(selectedRoom);
-        publicTurnPending = temporaryPending;
+        temporaryPending = await loadRoomChoices();
+        if (!live()) return { committed, more: false };
       }
-      if (!active && temporaryPending) {
-        temporaryPending = false;
-        active = await openRoute(undefined, selectedRoom);
+      if (!active && temporaryPending.length && !publicTurnPending) {
+        publicTurnPending = true;
+        active = await openRoute(undefined, temporaryPending.shift());
       }
-      if (!active && routes.length === 0) {
+      if (!active) {
         publicTurnPending = false;
-        const page = await admissions.listCurrentRoutes({ deviceId: local.deviceId, cursor: admissionCursor, requireCurrent: live, signal });
-        if (!page || !live()) return { committed, more: false };
-        routes = page.routes;
-        admissionCursor = page.nextCursor;
+        if (routes.length === 0) {
+          const page = await admissions.listCurrentRoutes({ deviceId: local.deviceId, cursor: admissionCursor, requireCurrent: live, signal });
+          if (!page || !live()) return { committed, more: false };
+          routes = page.routes;
+          admissionCursor = page.nextCursor;
+        }
+        if (routes.length) active = await openRoute(routes.shift());
       }
-      if (!active && routes.length) active = await openRoute(routes.shift());
       if (!live()) {
         disconnect();
         return { committed, more: false };
       }
       if (!active) return { committed, more: hasMore() };
-      const { mailbox, lease, cursor, route, signal: relaySignal, withLocal, temporaryRoom, preKeyRoom } = active;
+      const { mailbox, lease, cursor, route, signal: relaySignal, withLocal, temporaryRoom, preKeyRoom, expiresAtMs } = active;
       if (ordinaryPreKeys && cursor === null) {
         for (let slot = 0; slot < ordinaryPreKeys.pairsPerRelay && live(); slot++) {
           // A publication failure leaves the local pair staged for retry
@@ -117,13 +125,17 @@ async function createNativeFriendsFirstContactReceiver({ identity, devices, rost
         }
       }
       const result = await processPage({ mailbox, local, localRoot: root.profileKey, storage, rosters, api,
-        cursor, signal: relaySignal, leaseExpiresAtMs: lease.expiresAtMs, requireCurrent: lease.requireCurrent, withLocal,
+        cursor, signal: relaySignal, leaseExpiresAtMs: expiresAtMs, requireCurrent: lease.requireCurrent, withLocal,
         ...(temporaryRoom && { temporaryRoom }),
         policy, maximumRequests, authorizePending, now: clock, onCommitted() { committed++; } });
       if (live() && active && result.nextCursor !== null && !result.ackDeferred) {
         active.pages++;
         // A Relay may always return another page. Give other known
         // admissions a turn, then reconnect without the retired cursor.
+        if (active.pages % pagesBeforeRotation === 0 && !temporaryRoom && listTemporaryRoutes && !hasRoutes()) {
+          temporaryPending = await loadRoomChoices();
+          if (!live() || !active) return { committed: 0, more: false };
+        }
         if (active.pages >= pagesBeforeRotation && hasRoutes()) disconnect();
         else active.cursor = result.nextCursor;
       } else disconnect();
@@ -141,7 +153,7 @@ async function createNativeFriendsFirstContactReceiver({ identity, devices, rost
   return Object.freeze({ poll, close() {
     closed = true;
     routes = [];
-    temporaryPending = false;
+    temporaryPending = [];
     publicTurnPending = false;
     admissionCursor = null;
     disconnect();

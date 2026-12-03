@@ -50,7 +50,12 @@ contextBridge.exposeInMainWorld('desktop', {
   copyShownFriendsContactCard: (profileId, text) => ipcRenderer.invoke('friends-contact-card-copy-shown', profileId, text),
   inspectFriendsContactCard: text => ipcRenderer.invoke('friends-contact-card-inspect', text),
   previewFriendsFirstContact: (text, friendCode) => ipcRenderer.invoke('friends-first-contact-preview', text, friendCode),
+  previewTemporaryFriendsFirstContact: (serverId, text, friendCode) =>
+    ipcRenderer.invoke('friends-temp-first-contact-preview', serverId, text, friendCode),
   queueFriendsFirstContact: token => ipcRenderer.invoke('friends-first-contact-queue', token),
+  issueTemporaryFriendsInvite: serverId => ipcRenderer.invoke('friends-temp-own-invite-issue', serverId),
+  listTemporaryFriendsInvites: (serverId, cursor = null) => ipcRenderer.invoke('friends-temp-own-invite-list', serverId, cursor),
+  revokeTemporaryFriendsInvite: (serverId, codeId) => ipcRenderer.invoke('friends-temp-own-invite-revoke', serverId, codeId),
   listFriendsOwnInviteRoutes: (profileId, cursor) => ipcRenderer.invoke('friends-own-invite-routes', profileId, cursor),
   listFriendsOwnInvites: (routeToken, cursor) => ipcRenderer.invoke('friends-own-invite-list', routeToken, cursor),
   issueFriendsOwnInvite: routeToken => ipcRenderer.invoke('friends-own-invite-issue', routeToken),

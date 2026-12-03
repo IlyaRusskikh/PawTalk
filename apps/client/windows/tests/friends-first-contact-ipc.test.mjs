@@ -1,12 +1,54 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import binder from '../electron/friends-first-contact-ipc.cjs';
+import temporaryInvites from '../electron/friends-temporary-own-invite-ipc.cjs';
 
 const { registerFriendsFirstContactIPC } = binder;
+const { registerFriendsTemporaryOwnInviteIPC } = temporaryInvites;
 const peerProfileId = '2'.repeat(64);
 const route = { origin: 'https://relay.example', relayId: '3'.repeat(64), generationId: '4'.repeat(64), tlsFingerprint: '5'.repeat(64) };
 const draft = Object.freeze({ privateProof: 'only available inside main' });
 const code = 'A'.repeat(43);
+
+test('room invitations keep authorization and journal cursors inside Main', async t => {
+  const event = {};
+  const room = 'f'.repeat(32), otherRoom = 'e'.repeat(32);
+  const codeId = 'c'.repeat(64), otherCode = 'd'.repeat(64);
+  const scope = { profileId: 'a'.repeat(64), localDeviceId: 'b'.repeat(64), requireCurrent: () => true };
+  const binding = { endpointId: 'opaque binding' };
+  const handlers = new Map();
+  const activateReception = () => true;
+  const onIssued = t.mock.fn();
+  const service = {
+    list: t.mock.fn(async args => ({ items: [{ codeId, createdAtMs: 100, expiresAtMs: 200 }],
+      nextCursor: args.cursor === null ? 3 : null, expected: binding })),
+    issue: t.mock.fn(async () => ({ status: 'issued', friendCode: code, cardText: 'card', expiresAtMs: 200, codeId })),
+    revoke: t.mock.fn(async () => ({ status: 'revoked' })),
+  };
+  const clear = registerFriendsTemporaryOwnInviteIPC({ ipcMain: { handle(name, handler) { handlers.set(name, handler); } },
+    authorized(source) { if (source !== event) throw new Error('Unauthorized IPC'); }, captureDocument: () => () => {},
+    captureForeground: () => () => {}, withSelectionAccess: work => work(scope), service, activateReception, onIssued });
+  const call = (action, ...args) => handlers.get(`friends-temp-own-invite-${action}`)(event, ...args);
+  assert.deepEqual(await call('list', 'https://192.168.10.11:9443', null), { status: 'unavailable' });
+  const list = await call('list', room, null);
+  assert.match(list.nextCursor, /^[a-f0-9]{32}$/);
+  assert.deepEqual(list, { status: 'ready', codes: [{ codeId, createdAtMs: 100, expiresAtMs: 200 }], nextCursor: list.nextCursor });
+  assert.deepEqual(await call('list', otherRoom, list.nextCursor), { status: 'unavailable' });
+  assert.equal((await call('list', room, list.nextCursor)).nextCursor, null);
+  assert.equal(service.list.mock.calls[1].arguments[0].cursor, 3);
+  assert.equal(service.list.mock.calls[1].arguments[0].expected, binding);
+  assert.deepEqual(await call('revoke', room, otherCode), { status: 'unavailable' });
+  assert.deepEqual(await call('revoke', room, codeId), { status: 'revoked' });
+  assert.deepEqual(await call('revoke', room, codeId), { status: 'unavailable' });
+  assert.equal(service.revoke.mock.calls[0].arguments[0].expected, binding);
+  await call('list', room, null);
+  assert.deepEqual(await call('issue', room), { status: 'issued', cardText: 'card', friendCode: code, expiresAtMs: 200, codeId });
+  assert.equal(service.issue.mock.calls[0].arguments[0].activateReception, activateReception);
+  assert.equal(onIssued.mock.callCount(), 1);
+  await call('list', room, null);
+  clear();
+  assert.deepEqual(await call('revoke', room, codeId), { status: 'unavailable' });
+});
 
 function fixture(t, hooks = {}) {
   const event = {};

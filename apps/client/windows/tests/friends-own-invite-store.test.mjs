@@ -7,9 +7,11 @@ import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import inviteJournal from '../electron/friends-own-invite-store.cjs';
+import reception from '../electron/friends-temporary-reception.cjs';
 import transactional from '../electron/dm-transactional-state.cjs';
 
 const { createFriendsOwnInviteStore } = inviteJournal;
+const { activateTemporaryFriendsReception, readTemporaryFriendsReception } = reception;
 const { DMTransactionalState } = transactional;
 const id = number => number.toString(16).padStart(64, '0');
 const profileId = id(1);
@@ -51,6 +53,39 @@ const reserve = (store, codeId, extra) => store.reserve({ route, codeId, created
 const remove = (store, codeId, extra) => store.remove({ route, codeId, requireCurrent: allowed, ...extra });
 const list = (store, extra) => store.list({ route, requireCurrent: allowed, ...extra });
 
+test('explicit temporary reception survives reopen and never retargets an older room', async t => {
+  const native = nativePath ? createRequire(import.meta.url)(resolve(nativePath)) : undefined;
+  const f = await fixture(t, native);
+  let live = true;
+  let interrupt = false;
+  const storage = { transaction: (work, beforeCommit) => f.raw(work, beforeCommit && (() => {
+    if (interrupt) live = false;
+    beforeCommit();
+  })) };
+  const scope = { storage, profileId, localDeviceId: deviceId, requireCurrent: () => live };
+  const room = { serverId: 'a'.repeat(32), expected: { endpointId: id(27), authorityId: id(28), relayId: id(29), generationId: id(30) } };
+  const read = ({ nowMs = createdAtMs, device = deviceId } = {}) =>
+    readTemporaryFriendsReception({ storage, deviceId: device, nowMs, requireCurrent: allowed });
+  const activate = (temporaryRoute, validUntilMs = expiresAtMs) =>
+    activateTemporaryFriendsReception({ scope, temporaryRoute, validUntilMs, requireCurrent: allowed, clock: () => createdAtMs });
+  assert.deepEqual(await read(), []);
+  interrupt = true;
+  assert.equal(await activate(room), false);
+  assert.deepEqual(await read(), []);
+  interrupt = false;
+  live = true;
+  assert.equal(await activate(room), true);
+  await f.reopen();
+  assert.deepEqual(await read(), [{ ...room, validUntilMs: expiresAtMs }]);
+  assert.deepEqual(await read({ device: id(31) }), []);
+  assert.equal(await activate(room, expiresAtMs - 1), true);
+  assert.deepEqual(await read({ nowMs: expiresAtMs - 1 }), [{ ...room, validUntilMs: expiresAtMs }]);
+  const replacement = { ...room, expected: { ...room.expected, authorityId: id(32), generationId: id(33) } };
+  assert.equal(await activate(replacement), true);
+  assert.deepEqual(await read(), [{ ...replacement, validUntilMs: expiresAtMs }]);
+  assert.deepEqual(await read({ nowMs: expiresAtMs }), []);
+});
+
 async function assertRecovery(t, native) {
   const f = await fixture(t, native);
   let store = f.journal();
@@ -71,8 +106,8 @@ async function assertRecovery(t, native) {
   assert.deepEqual(await list(store), { items: [{ codeId: uncertain, createdAtMs, expiresAtMs: null },
     { codeId: confirmed, createdAtMs, expiresAtMs }], nextCursor: null });
   const saved = await f.raw(tx => tx.getState(namespace, `${prefix}.c${confirmed}`));
-  assert.deepEqual(JSON.parse(saved.toString('utf8')), { version: 1, profileId, deviceId, route, codeId: confirmed,
-    ordinal: 1, createdAtMs, expiresAtMs });
+  assert.equal(saved.toString('utf8'), JSON.stringify({ version: 1, profileId, deviceId, route, codeId: confirmed,
+    ordinal: 1, createdAtMs, expiresAtMs }));
   saved.fill(0);
   assert.equal(await remove(store, uncertain), true);
   assert.equal(await remove(store, uncertain), false);
@@ -102,6 +137,46 @@ test('route quartet, device, and storage owner independently restrict recovery',
   assert.equal(await remove(otherDevice, codeId), true);
   assert.deepEqual(await list(store), { items: [{ codeId, createdAtMs, expiresAtMs: null }], nextCursor: null });
   await assert.rejects(list(f.journal({ profileId: id(25) })), /Wrong DM inbox profile/);
+});
+
+test('temporary issue records reopen only under their exact room scope and contain no address or bearer', async t => {
+  const native = nativePath && createRequire(import.meta.url)(resolve(nativePath));
+  const f = await fixture(t, native);
+  let store = f.journal();
+  const temporaryRoom = { serverId: 'a'.repeat(32), endpointId: id(20), authorityId: id(21),
+    relayId: route.relayId, generationId: route.generationId };
+  const scope = { temporaryRoom, requireCurrent: allowed };
+  const codeId = id(10);
+  const bearer = 'synthetic-temporary-bearer';
+  const lan = 'https://192.168.10.2:8443';
+  assert.equal(await reserve(store, codeId), true);
+  assert.equal(await store.reserve({ ...scope, codeId, createdAtMs, friendCode: bearer, origin: lan }), true);
+  assert.equal(await store.reserve({ ...scope, codeId, createdAtMs }), false);
+  assert.equal(await store.reserve({ ...scope, route, codeId, createdAtMs }), false);
+  await assert.rejects(store.list({ ...scope, temporaryRoom: { ...temporaryRoom, origin: lan } }), /Invalid protected Friends invite journal/);
+  assert.equal(await store.markIssued({ ...scope, codeId, expiresAtMs }), true);
+  assert.equal(await store.markIssued({ ...scope, codeId, expiresAtMs }), true);
+  assert.equal(await store.markIssued({ ...scope, codeId, expiresAtMs: expiresAtMs + 1 }), false);
+
+  await f.reopen();
+  store = f.journal();
+  assert.deepEqual(await store.list(scope), { items: [{ codeId, createdAtMs, expiresAtMs }], nextCursor: null });
+  for (const [field, value] of Object.entries({ serverId: 'b'.repeat(32), endpointId: id(22), authorityId: id(23),
+    relayId: id(24), generationId: id(25) })) {
+    const changed = { ...scope, temporaryRoom: { ...temporaryRoom, [field]: value } };
+    assert.deepEqual(await store.list(changed), empty);
+    assert.equal(await store.markIssued({ ...changed, codeId, expiresAtMs }), false);
+    assert.equal(await store.remove({ ...changed, codeId }), false);
+  }
+  const roomDigest = createHash('sha256').update('pawtalk-private-temporary-own-invite-v1\0')
+    .update(JSON.stringify(temporaryRoom)).digest('hex');
+  const saved = await f.raw(tx => tx.getState('friends-temp-own-invite', `${profileId}.${deviceId}.${roomDigest}.c${codeId}`));
+  assert.equal(saved.toString('utf8'), JSON.stringify({ version: 1, profileId, deviceId, temporaryRoom, codeId,
+    ordinal: 0, createdAtMs, expiresAtMs }));
+  saved.fill(0);
+  assert.equal(await store.remove({ ...scope, codeId }), true);
+  assert.deepEqual(await store.list(scope), empty);
+  assert.deepEqual(await list(store), { items: [{ codeId, createdAtMs, expiresAtMs: null }], nextCursor: null });
 });
 
 test('append pages keep positions stable when old codes are removed and new codes arrive', async t => {
