@@ -58,7 +58,7 @@ const { createNativeTemporaryFriendsConsent } = require('./friends-native-tempor
 const { createNativeTemporaryDirectRoute } = require('./friends-native-temporary-direct-route.cjs');
 const { createNativeFriendsDirectOutbox } = require('./friends-native-direct-outbox.cjs');
 const { createTemporaryFriendsDirectInbox } = require('./friends-temporary-direct-inbox.cjs');
-const { bindTemporaryFriendsDelivery, hasTemporaryTextSelectionFromTransaction } = require('./friends-temporary-direct-delivery.cjs');
+const { bindTemporaryFriendsDelivery, readTemporaryTextSelectionFromTransaction } = require('./friends-temporary-direct-delivery.cjs');
 const { createFriendsSiblingConsentReceiver, createFriendsAlternateConsentReceiver } = require('./friends-sibling-consent-receiver.cjs');
 const { createNativeFriendsDirectMessaging } = require('./friends-native-direct-messaging.cjs');
 const { openNativeStandbyCapability, loadNativeStandbyCapability, publishNativeStandbyCapability } = require('./friends-native-standby-capability.cjs');
@@ -212,7 +212,8 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
   const temporaryDirect = enableTemporaryFirstContact && direct && createNativeTemporaryDirectRoute({ ...nativeContext, membership: membershipClient });
   const temporaryDelivery = temporaryDirect && bindTemporaryFriendsDelivery({ primary: { ...direct, ...messaging },
     temporary: createNativeFriendsDirectOutbox({ api: nativeSignal.api, devices: relayDevice,
-      acquireRoute: temporaryDirect.acquireRoute, textTTL: nativeSignal.directTextTTL, temporaryRoute: true }),
+      acquireRoute: temporaryDirect.acquireRoute, withTextRecipients: temporaryDirect.withTextRecipients,
+      requireCompleteTextRoster: true, textTTL: nativeSignal.directTextTTL, temporaryRoute: true }),
     temporaryInbox: createTemporaryFriendsDirectInbox({ api: nativeSignal.api, devices: relayDevice, acquireRoute: temporaryDirect.acquireRoute }),
   });
   const openAlternateConsentReceiver = () =>
@@ -381,13 +382,12 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
     fetchLinkPreview: createFriendsLinkPreviewFetcher(),
     readOwnProfileDetails: profileId => loadFriendsProfileDetails(credentials, profileId),
     readRelayDiagnostics: createFriendsRelayDiagnostics({ devices: relayDevice, consent: consent ?? protectedMessaging?.acceptedConsent }),
+    readRelaySelectionDevice: profileId => relayDevice.get(profileId),
     async readRelaySelectionMissing(tx, scope) {
-      if (!await isFriendsRelaySelectionMissing(tx, { ...scope, devices: relayDevice })) return false;
+      if (!await isFriendsRelaySelectionMissing(tx, scope)) return false;
       if (!temporaryDirect || !scope.requireCurrent()) return true;
-      const { profileId, peerId } = scope;
-      const device = await relayDevice.get(profileId);
-      if (device?.profileId !== profileId || !scope.requireCurrent()) return true;
-      const temporaryText = await hasTemporaryTextSelectionFromTransaction(tx, { storage: { transaction: work => work(tx) },
+      const { profileId, peerId, device } = scope;
+      const temporaryText = await readTemporaryTextSelectionFromTransaction(tx, { storage: { transaction: work => work(tx) },
         localProfileId: profileId, localDeviceId: device.deviceId, peerProfileId: peerId, nowMs: Date.now() });
       return temporaryText ? 'temporary-text' : true;
     },

@@ -648,7 +648,7 @@ function projectConversations(page) {
 
 function createFriendsHistoryService({ readIdentity, openStore, initializeStore, mayRead, now = Date.now, onBadgeChanged, onTimelineChanged,
   onNotificationCandidate,
-  readRelayDiagnostics, readRelaySelectionMissing, readOwnProfileDetails,
+  readRelayDiagnostics, readRelaySelectionMissing, readRelaySelectionDevice, readOwnProfileDetails,
   messaging, attachmentFiles, fetchLinkPreview }) {
   const interactiveHistoryLimits = messaging?.interactiveHistoryLimits === undefined ? undefined
     : Object.freeze(validateFriendsInteractiveJournalLimits(messaging.interactiveHistoryLimits));
@@ -2199,7 +2199,8 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         close() {},
         async poll() {
           const result = await processTemporaryFriendsConsents({ storage: store, localProfileId: profileId, signal,
-            requireCurrent, acquire: temporaryConsent.acquire, pacing: temporaryConsentPacing, now });
+            requireCurrent, acquire: temporaryConsent.acquire, acquireRefresh: temporaryConsent.acquireRefresh,
+            pacing: temporaryConsentPacing, now });
           return { committed: result.activeChanged ? 1 : 0 };
         },
       }));
@@ -2766,6 +2767,10 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
           const committed = await observeIntent(intent);
           if (committed === true) markQueued(intent, true);
           else {
+            if (!addressed && result?.status === 'temporary-devices-unavailable') {
+              forgetIntent(intent);
+              return { status: 'temporary-devices-unavailable' };
+            }
             if (!addressed && result?.status === 'signal-recovery-required') {
               if (alternateAnchorDigest) slot.alternateAnchorDigest = alternateAnchorDigest;
               forgetIntent(intent);
@@ -3120,8 +3125,16 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     }
   }
 
-  function readConfirmedConversation(store, options, request, seek, epoch, resume) {
+  async function readConfirmedConversation(store, options, request, seek, epoch, resume) {
     const { profileId } = options;
+    let device;
+    if (!seek && typeof messaging?.stage === 'function' && typeof readRelaySelectionMissing === 'function' &&
+        typeof readRelaySelectionDevice === 'function') {
+      // Relay signing can hold the device credential gate while it checks
+      // this database. Never acquire that credential gate from the writer.
+      try { device = await readRelaySelectionDevice(profileId); } catch { /* Local history does not require the device. */ }
+    }
+    if (!allowed(epoch)) return { status: 'locked' };
     const pairs = new FriendsPairStore({ storage: store, localProfileId: profileId });
     return store.transaction(async tx => {
       if (!allowed(epoch)) return { status: 'locked' };
@@ -3203,7 +3216,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       if (!seek && messaging?.profileExchange && typeof readOwnProfileDetails === 'function') reply.profileExchange = true;
       if (!seek && typeof messaging?.stage === 'function' && typeof readRelaySelectionMissing === 'function') {
         try {
-          const route = await readRelaySelectionMissing(tx, { profileId, peerId, requireCurrent: () => allowed(epoch) });
+          const route = await readRelaySelectionMissing(tx, { profileId, peerId, device, requireCurrent: () => allowed(epoch) });
           if (route === true) reply.deliveryRouteMissing = true;
           if (route === 'temporary-text') reply.temporaryTextOnly = true;
         } catch { /* Unverified selection does not make local history unavailable. */ }
@@ -4468,7 +4481,8 @@ function registerFriendsHistoryIPC({ ipcMain, authorized, history, clipboard, ca
       const mayReply = history.guardReply();
       const result = await history[method](...args);
       authorized(event);
-      if (['ready', 'initialized', 'none', 'updated', 'marked', 'saved', 'superseded', 'removed', 'cleared', 'queued', 'recovered', 'retry-ready']
+      if (['ready', 'initialized', 'none', 'updated', 'marked', 'saved', 'superseded', 'removed', 'cleared', 'queued', 'recovered', 'retry-ready',
+        'temporary-devices-unavailable']
         .includes(result.status) && !mayReply()) {
         return { status: 'locked' };
       }

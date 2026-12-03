@@ -825,7 +825,8 @@ function conversationFixture(t, onBadgeChanged, readOutgoingHistoryDelivery, mix
     async close() {},
   };
   const openStore = t.mock.fn(async () => store);
-  function start(messaging, attachmentFiles, onTimelineChanged, readRelayDiagnostics, readRelaySelectionMissing, fetchLinkPreview) {
+  function start(messaging, attachmentFiles, onTimelineChanged, readRelayDiagnostics, readRelaySelectionMissing, fetchLinkPreview,
+    readRelaySelectionDevice) {
     const service = createFriendsHistoryService({
       async readIdentity() { return { profileId: owner }; },
       openStore,
@@ -837,6 +838,7 @@ function conversationFixture(t, onBadgeChanged, readOutgoingHistoryDelivery, mix
       attachmentFiles,
       readRelayDiagnostics,
       readRelaySelectionMissing,
+      readRelaySelectionDevice,
       fetchLinkPreview,
     });
     t.after(() => service.close());
@@ -913,8 +915,9 @@ test('a temporary text-only selection retains drafts and delivery while withhold
   const friend = setup.peer();
   await setup.setFriend(friend, 99_000);
   let relay = false;
+  let cohortReady = false;
   const forbidden = t.mock.fn(() => assert.fail('Temporary text-only scope reached a permanent route provider'));
-  const stage = t.mock.fn(async () => ({ status: 'staged' }));
+  const stage = t.mock.fn(async () => ({ status: cohortReady ? 'staged' : 'temporary-devices-unavailable' }));
   const service = setup.start({ stage, authorizeReply: forbidden, stageTextMutation: forbidden, stageSharedPin: forbidden,
     fileOutbox: { authorizeLocal: forbidden } }, { pickSource: forbidden, queue: forbidden, directory: forbidden },
   undefined, forbidden, async () => relay);
@@ -942,12 +945,18 @@ test('a temporary text-only selection retains drafts and delivery while withhold
   const replyTo = { direction: 'incoming', messageId: id('9') };
   assert.deepEqual(await service.sendConversation({ peerId: friend.id, token: temporary.sendToken, text, replyTo }),
     { status: 'unavailable' });
-  const sent = await service.sendConversation({ peerId: friend.id, token: temporary.sendToken, text });
+  assert.deepEqual(await service.sendConversation({ peerId: friend.id, token: temporary.sendToken, text }),
+    { status: 'temporary-devices-unavailable' });
+  const ready = await open();
+  assert.equal(ready.draft, text);
+  assert.deepEqual(ready.items, temporary.items);
+  cohortReady = true;
+  const sent = await service.sendConversation({ peerId: friend.id, token: ready.sendToken, text });
   assert.equal(sent.status, 'queued');
   assert.ok(sent.sendToken);
   assert.deepEqual(await service.sendConversation({ peerId: friend.id, token: sent.sendToken, text, replyTo }),
     { status: 'unavailable' });
-  assert.equal(stage.mock.callCount(), 1);
+  assert.equal(stage.mock.callCount(), 2);
   assert.equal(forbidden.mock.callCount(), 0);
 
   relay = false;
@@ -964,11 +973,15 @@ test('conversation reports only a known missing Relay selection for this device 
   await setup.setFriend(friend, 99_000);
   await setup.setFriend(other, 99_000);
   let localDevice = { profileId, deviceId: id('4') };
-  const devices = { get: async owner => { assert.equal(owner, profileId); return localDevice; } };
-  const read = t.mock.fn((tx, scope) => diagnostics.isFriendsRelaySelectionMissing(tx, { ...scope, devices }));
+  const devices = { get: async owner => {
+    assert.equal(owner, profileId);
+    // A provider checking protected state must enter before the history writer.
+    return setup.store.transaction(() => localDevice);
+  } };
+  const read = t.mock.fn(diagnostics.isFriendsRelaySelectionMissing);
   const stage = t.mock.fn(() => assert.fail('reading conversation status never stages a message'));
   const manualDiagnostics = t.mock.fn(() => assert.fail('opening a conversation never probes the Relay'));
-  const service = setup.start({ stage }, undefined, undefined, manualDiagnostics, read);
+  const service = setup.start({ stage }, undefined, undefined, manualDiagnostics, read, undefined, owner => devices.get(owner));
   const open = peerId => service.conversation({ peerId });
   const first = await open(friend.id);
   assert.equal(first.deliveryRouteMissing, true);

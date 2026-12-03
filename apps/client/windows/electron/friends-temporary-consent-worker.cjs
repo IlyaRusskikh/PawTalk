@@ -5,7 +5,7 @@ const { readAuthenticatedDirectMailboxRoute, readAuthenticatedDirectMailboxStora
 const { firstContactReturnBinding } = require('./friends-first-contact-return.cjs');
 const { listTemporaryConsentsFromTransaction, readCurrentTemporaryConsentFromTransaction,
   readTemporaryConsentLocatorFromTransaction, isTemporaryConsentPairCurrentFromTransaction,
-  saveTemporaryConsentFromTransaction } = require('./friends-temporary-consent.cjs');
+  saveTemporaryConsentFromTransaction, updateTemporaryConsentRefreshFromTransaction } = require('./friends-temporary-consent.cjs');
 
 const isId = value => typeof value === 'string' && value.length === 64 && !/[^a-f0-9]/.test(value);
 const isTime = value => Number.isSafeInteger(value) && value > 0;
@@ -13,6 +13,7 @@ const unavailable = new Set([
   'DM_RELAY_MAILBOX_DENIED', 'DM_RELAY_MAILBOX_CLOSED', 'DM_RELAY_MAILBOX_PROTOCOL', 'DM_RELAY_MAILBOX_BUSY',
 ]);
 const roomAttemptIntervalMs = 10000;
+const installedProbeIntervalMs = 30000;
 const maxAttemptsPerPass = 4;
 
 class TemporaryConsentUnavailable extends Error {}
@@ -22,9 +23,14 @@ function sameRoute(left, right) {
     left.relayId === right.relayId && left.generationId === right.generationId;
 }
 
+function sameRosterHeads(left, right) {
+  return left?.localRosterHead === right.localRosterHead && left?.peerRosterHead === right.peerRosterHead;
+}
+
 function requireMailbox({ mailbox, route }, localProfileId, { binding, job }, operation) {
   if (!route || route.relayId !== binding.relayId || route.generationId !== binding.generationId ||
       !mailbox?.supportsDirectConsent || (operation === 'issue' && !mailbox.supportsDirectConsentIssue) ||
+      (operation === 'refresh' && !mailbox.supportsDirectConsentRefresh) ||
       !sameRoute(readAuthenticatedDirectMailboxRoute(mailbox, localProfileId, job.localDeviceId, 'send'), route) ||
       !sameRoute(readAuthenticatedDirectMailboxRoute(mailbox, localProfileId, job.localDeviceId, 'receive'), route) ||
       readAuthenticatedDirectMailboxStorage(mailbox, localProfileId, job.localDeviceId) !== 'volatile') {
@@ -50,6 +56,7 @@ function createTemporaryConsentPacing() {
       const current = new Set(entries.map(key));
       for (const previous of attemptedAt.keys()) if (!current.has(previous)) attemptedAt.delete(previous);
       return [...entries].sort((a, b) => Number(retired.has(b)) - Number(retired.has(a)) ||
+        Number(Boolean(a.active && !a.refresh)) - Number(Boolean(b.active && !b.refresh)) ||
         (attemptedAt.get(key(a)) ?? 0) - (attemptedAt.get(key(b)) ?? 0));
     },
     claim(entry, nowMs) {
@@ -59,14 +66,21 @@ function createTemporaryConsentPacing() {
       attemptedAt.set(key(entry), nowMs);
       return true;
     },
+    mayProbe(entry, nowMs) {
+      return entry.refresh !== undefined || nowMs >= (attemptedAt.get(key(entry)) ?? 0) + installedProbeIntervalMs;
+    },
+    refreshSoon(entry) {
+      attemptedAt.delete(key(entry));
+    },
   });
 }
 
 // The provider holds the exact temporary room, signed local grant and device
 // rosters through withCurrent. Only opaque bindings enter protected storage.
-async function processTemporaryFriendsConsents({ storage, localProfileId, signal, requireCurrent, acquire, pacing, now = Date.now }) {
+async function processTemporaryFriendsConsents({ storage, localProfileId, signal, requireCurrent, acquire, acquireRefresh, pacing, now = Date.now }) {
   if (!isId(localProfileId) || typeof storage?.transaction !== 'function' || typeof requireCurrent !== 'function' ||
-      typeof acquire !== 'function' || typeof now !== 'function') throw new TypeError('Invalid temporary Friends consent worker');
+      typeof acquire !== 'function' || (acquireRefresh !== undefined && typeof acquireRefresh !== 'function') ||
+      typeof now !== 'function') throw new TypeError('Invalid temporary Friends consent worker');
 
   const live = () => !signal?.aborted && requireCurrent() === true;
   const summary = { activeChanged: false, pending: 0 };
@@ -93,23 +107,27 @@ async function processTemporaryFriendsConsents({ storage, localProfileId, signal
       const retired = await retiredLocator(tx);
       return retired ? { value: retired, retiring: true } : null;
     });
-    if (!locator || !live() || (entry.active && !locator.retiring)) return;
+    if (!locator || !live()) return;
+    const operation = locator.retiring ? 'revoke' : entry.active ? 'refresh' : 'issue';
+    const refresh = operation === 'refresh';
+    if (refresh && (!acquireRefresh || (pacing && !pacing.mayProbe(entry, readTime())))) return;
     if (pacing && (attempts >= maxAttemptsPerPass || !pacing.claim(entry, readTime()))) {
+      if (refresh && !entry.refresh) return;
       throw new TemporaryConsentUnavailable();
     }
     attempts++;
-    const operation = locator.retiring ? 'revoke' : 'issue';
     const expectedLocator = firstContactReturnBinding(locator.value);
     async function verifyEntry(tx) {
       if (!live()) return false;
       const stored = await (locator.retiring ? retiredLocator(tx) : currentLocator(tx));
       return Boolean(stored && firstContactReturnBinding(stored) === expectedLocator && live());
     }
-    const authority = await acquire({ storage, entry, locator: locator.value, signal, requireCurrent: live, operation, verifyEntry });
+    const open = refresh ? acquireRefresh : acquire;
+    const authority = await open({ storage, entry, locator: locator.value, signal, requireCurrent: live, operation, verifyEntry });
     try {
       if (!authority || !isTime(authority.expiresAtMs) || typeof authority.requireCurrent !== 'function' ||
           typeof authority.withCurrent !== 'function') throw new TemporaryConsentUnavailable();
-      const requestDeadline = operation === 'revoke' ? entry.offer.routeExpiresAtMs : entry.job.expiresAtMs;
+      const requestDeadline = operation === 'revoke' ? entry.offer.routeExpiresAtMs : refresh ? entry.active.expiresAtMs : entry.job.expiresAtMs;
       const deadline = Math.min(requestDeadline, authority.expiresAtMs);
       const operationSignal = authority.signal ?? signal;
       const mayUse = () => live() && !operationSignal?.aborted && readTime() < deadline && authority.requireCurrent() === true;
@@ -142,6 +160,24 @@ async function processTemporaryFriendsConsents({ storage, localProfileId, signal
         return true;
       }) });
       const { mailbox } = authority;
+      const rosterHeads = authority.rosterHeads;
+      const { rosterDiscovery } = authority;
+      async function readPeerRoster(digest, until) {
+        if (!mailbox.supportsDirectConsentRefreshRoster || !isTime(rosterDiscovery?.knownRevision) ||
+            rosterDiscovery.knownHead !== rosterHeads?.peerRosterHead) throw new TemporaryConsentUnavailable();
+        return mailbox.getDirectConsentRefreshRoster({ digest, knownRevision: rosterDiscovery.knownRevision,
+          knownHead: rosterDiscovery.knownHead }, guard(until));
+      }
+
+      async function verifyHeadBoundActive(digest, observed, until) {
+        if (typeof rosterDiscovery?.matches !== 'function') throw new TemporaryConsentUnavailable();
+        const proof = await readPeerRoster(digest, until);
+        if (!await held(() => rosterDiscovery.matches(proof) === true)) throw new TemporaryConsentUnavailable();
+        const current = await mailbox.lookupDirectConsent({ digest }, guard(until));
+        if (!current.active || current.sendRevision !== observed.sendRevision || current.receiveRevision !== observed.receiveRevision ||
+            current.expiresAtMs !== observed.expiresAtMs) throw new TemporaryConsentUnavailable();
+      }
+
       async function save(change) {
         const next = await held(tx => saveTemporaryConsentFromTransaction(tx, { ...selector(), ...change }));
         if (!next) throw new TemporaryConsentUnavailable();
@@ -154,13 +190,82 @@ async function processTemporaryFriendsConsents({ storage, localProfileId, signal
         return;
       }
 
+      if (refresh) {
+        await refreshConsent();
+        return;
+      }
+
+      async function refreshConsent() {
+        if (![rosterHeads?.localRosterHead, rosterHeads?.peerRosterHead].every(isId)) throw new TemporaryConsentUnavailable();
+        const anchorDigest = entry.offer.digest;
+        const lookup = (digest, until) => mailbox.lookupDirectConsent({ digest }, guard(until));
+        async function remember(change) {
+          const next = await held(tx => updateTemporaryConsentRefreshFromTransaction(tx, { ...selector(), rosterHeads, ...change }));
+          if (!next) throw new TemporaryConsentUnavailable();
+          entry = next;
+        }
+        if (!entry.rosterHeads) {
+          // Legacy active records can learn roster heads only while the exact
+          // original permissions still resolve under their live signed heads.
+          const observed = await lookup(anchorDigest);
+          if (observed.active && observed.sendRevision === entry.active.sendRevision &&
+              observed.receiveRevision === entry.active.receiveRevision && observed.expiresAtMs === entry.active.expiresAtMs) {
+            await verifyHeadBoundActive(anchorDigest, observed);
+            await remember({});
+          }
+          return;
+        }
+        async function discover() {
+          if (mailbox.supportsDirectConsentRefreshRoster && isTime(rosterDiscovery?.knownRevision) &&
+              rosterDiscovery.knownHead === rosterHeads.peerRosterHead) {
+            const peers = await readPeerRoster(anchorDigest);
+            if (peers.chain.length && await rosterDiscovery.observe(peers)) {
+              pacing?.refreshSoon(entry);
+              throw new TemporaryConsentUnavailable();
+            }
+          }
+        }
+        if (sameRosterHeads(entry.rosterHeads, rosterHeads)) {
+          await discover();
+          return;
+        }
+        async function observe(proposal) {
+          const observed = await lookup(proposal.digest, proposal.routeExpiresAtMs);
+          if (!observed.active) return false;
+          const { sendRevision, receiveRevision, expiresAtMs } = observed;
+          if (expiresAtMs <= readTime() || expiresAtMs > proposal.routeExpiresAtMs) throw new TemporaryConsentUnavailable();
+          await remember({ active: { sendRevision, receiveRevision, expiresAtMs } });
+          summary.activeChanged = true;
+          return true;
+        }
+        let proposal = entry.refresh?.offer;
+        if (proposal && sameRosterHeads(entry.refresh.rosterHeads, rosterHeads) && await observe(proposal)) return;
+        if (!proposal || !sameRosterHeads(entry.refresh.rosterHeads, rosterHeads) || readTime() >= proposal.challengeExpiresAtMs) {
+          if (proposal && readTime() < proposal.challengeExpiresAtMs) throw new TemporaryConsentUnavailable();
+          if (entry.rosterHeads.peerRosterHead === rosterHeads.peerRosterHead) await discover();
+          const issued = await mailbox.issueDirectConsentRefresh({ digest: anchorDigest }, guard());
+          if (issued.peerProfileId !== entry.job.peerProfileId || issued.peerDeviceId !== entry.job.peerDeviceId ||
+              !sameRosterHeads(issued, rosterHeads) || !isId(issued.digest) || issued.digest === anchorDigest ||
+              !isTime(issued.challengeExpiresAtMs) || !isTime(issued.routeExpiresAtMs) || issued.challengeExpiresAtMs <= readTime() ||
+              issued.routeExpiresAtMs <= issued.challengeExpiresAtMs || issued.routeExpiresAtMs > entry.offer.routeExpiresAtMs) {
+            throw new TemporaryConsentUnavailable();
+          }
+          proposal = { digest: issued.digest, challengeExpiresAtMs: issued.challengeExpiresAtMs, routeExpiresAtMs: issued.routeExpiresAtMs };
+          await remember({ offer: proposal });
+        }
+        const reply = await mailbox.confirmDirectConsentRefresh({ digest: proposal.digest, anchorDigest }, guard(proposal.challengeExpiresAtMs));
+        if (!reply.committed || !await observe(proposal)) throw new TemporaryConsentUnavailable();
+      }
+
       async function observeActive() {
         const observation = await mailbox.lookupDirectConsent({ digest: entry.offer.digest }, guard(entry.offer.routeExpiresAtMs));
         if (!observation.active) return false;
         const { sendRevision, receiveRevision, expiresAtMs } = observation;
         if (![sendRevision, receiveRevision, expiresAtMs].every(isTime) ||
             expiresAtMs <= readTime() || expiresAtMs > entry.offer.routeExpiresAtMs) throw new TemporaryConsentUnavailable();
-        await save({ active: { sendRevision, receiveRevision, expiresAtMs } });
+        const verifiedHeads = [rosterHeads?.localRosterHead, rosterHeads?.peerRosterHead].every(isId);
+        if (verifiedHeads) await verifyHeadBoundActive(entry.offer.digest, observation, entry.offer.routeExpiresAtMs);
+        await save({ active: { sendRevision, receiveRevision, expiresAtMs }, ...(verifiedHeads && { rosterHeads }) });
         summary.activeChanged = true;
         return true;
       }

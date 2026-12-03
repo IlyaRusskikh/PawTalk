@@ -205,7 +205,7 @@ type FriendsDraftSaveResult = { status: 'saved' | 'superseded' | 'none' }
   | Exclude<FriendsHistoryPage, { status: 'ready' }>;
 type FriendsConversationSendResult = { status: 'queued' | 'recovered'; messageId: string; sendToken: string; item?: FriendsOutgoingMessage }
   | { status: 'retry-ready'; sendToken: string }
-  | { status: 'none' | 'signal-recovery-required' } | Exclude<FriendsHistoryPage, { status: 'ready' }>;
+  | { status: 'none' | 'temporary-devices-unavailable' | 'signal-recovery-required' } | Exclude<FriendsHistoryPage, { status: 'ready' }>;
 type FriendsAlternateDevice = { token: string; label: string };
 type FriendsAlternateDevicesResult = { status: 'ready'; devices: FriendsAlternateDevice[] } | { status: 'unavailable' | 'locked' };
 type FriendsAlternateDeviceRequestResult = { status: 'requested' | 'unavailable' | 'locked' };

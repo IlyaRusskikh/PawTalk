@@ -3412,6 +3412,13 @@ async function run() {
   await until(() => shown(textOnlyHint) && button('Отправить') && fileCard(), 'Temporary text-only scope lost the draft, Send, or local history');
   check(exactDraft(composerDraft) && !attachButton() && !retryButton() &&
     !profile().querySelector('[aria-label="Ответить"]'), 'Temporary text-only scope offered a permanent action');
+  const roomSendIndex = conversationSends.length;
+  button('Отправить').click();
+  (await request(conversationSends, roomSendIndex, [peerId, composerDraft, textRetryModePage.sendToken]))
+    .resolve({ status:'temporary-devices-unavailable' });
+  await until(() => shown('В этой комнате ещё не подтверждён маршрут ко всем устройствам получателя. Текст остался в редакторе.'),
+    'Incomplete temporary device set did not explain why the text stayed in the composer');
+  check(exactDraft(composerDraft) && !shown('Сообщение добавлено в очередь.'), 'Incomplete temporary send cleared or falsely queued the draft');
 
   await enterFriends([{ peerId }]);
   const permanentRetryOpen = opens.length;

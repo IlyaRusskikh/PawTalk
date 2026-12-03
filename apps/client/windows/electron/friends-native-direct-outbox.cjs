@@ -26,6 +26,7 @@ const isId = value => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
 const isTime = value => Number.isSafeInteger(value) && value > 0;
 const unavailable = Object.freeze({ status: 'unavailable' });
 const pendingDevices = Object.freeze({ status: 'waiting-for-devices' });
+const temporaryDevicesUnavailable = Object.freeze({ status: 'temporary-devices-unavailable' });
 const recoveryRequired = Object.freeze({ status: 'signal-recovery-required' });
 const bindingNamespace = 'dm-native-text-consent';
 const temporaryBindingType = 5;
@@ -135,9 +136,9 @@ function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTe
       (sharedPins !== undefined && (typeof sharedPins?.supportsPeer !== 'function' || !requireCompleteTextRoster || !withTextRecipients)) ||
       (withPendingTextRoster !== undefined && (!requireCompleteTextRoster ||
         typeof withPendingTextRoster !== 'function' || typeof withTextRecipients !== 'function')) ||
-      typeof temporaryRoute !== 'boolean' || (temporaryRoute && (requireCompleteTextRoster || withTextRecipients || resolveTextRecipients ||
-        enableStandbyText || withAlternateSendTarget || supportsFileRecovery)) ||
-      ((requireCompleteTextRoster || resolveTextRecipients !== undefined) && typeof resolveTextRecipients !== 'function')) {
+      typeof temporaryRoute !== 'boolean' || (temporaryRoute && ((requireCompleteTextRoster && !withTextRecipients) || resolveTextRecipients ||
+        enableStandbyText || withAlternateSendTarget || supportsFileRecovery || withPendingTextRoster || textMutations || sharedPins)) ||
+      (!temporaryRoute && (requireCompleteTextRoster || resolveTextRecipients !== undefined) && typeof resolveTextRecipients !== 'function')) {
     throw new TypeError('Invalid native Friends direct outbox provider');
   }
 
@@ -149,11 +150,12 @@ function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTe
   }
 
   async function acquire({ storage, profileId, peerId, localDeviceId, peerDeviceId, expectedPairRevision, friendSinceMs, signal,
-    requireCurrent, localOnly = false, expected }) {
+    requireCurrent, localOnly = false, expected, temporaryRoom: requestedRoom = expected?.temporaryRoom }) {
     const live = () => !signal?.aborted && requireCurrent() === true;
     if (!live()) return null;
     const lease = await acquireRoute({ storage, profileId, peerId, ...(peerDeviceId !== undefined && { peerDeviceId }), signal,
-      ...(expected && { temporaryRoom: expected.temporaryRoom, expectedRouteBinding: expected.routeBinding }), requireCurrent: live, localOnly });
+      ...(requestedRoom && { temporaryRoom: requestedRoom }), ...(expected && { expectedRouteBinding: expected.routeBinding }),
+      requireCurrent: live, localOnly });
     if (!lease) return null;
     let transferred = false;
     try {
@@ -162,7 +164,8 @@ function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTe
       const temporaryRoom = temporaryRoute ? readTemporaryIncomingRoom(lease.temporaryRoom) : undefined;
       const nowMs = clock();
       if (!live() || (!localOnly && !mailbox) || !routeBinding || !context ||
-          (temporaryRoute ? !temporaryRoom || (expected && !sameTemporaryScope(expected, { temporaryRoom, routeBinding })) : lease.temporaryRoom !== undefined) ||
+          (temporaryRoute ? !temporaryRoom || (requestedRoom && !sameTemporaryScope(requestedRoom, temporaryRoom)) ||
+            (expected && !sameTemporaryScope(expected, { temporaryRoom, routeBinding })) : lease.temporaryRoom !== undefined) ||
           context.localProfileId !== profileId || context.peerProfileId !== peerId ||
           !isId(context.localDeviceId) || !isId(context.peerDeviceId) ||
           (localDeviceId !== undefined && context.localDeviceId !== localDeviceId) ||
@@ -191,28 +194,38 @@ function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTe
     }
   }
 
-  async function stageRecipientSet({ store, profileId, peerId, messageId, text, pending, friendSinceMs, onAlternateAnchor,
-    mutation, sharedPin, addressed = false, retryExpired = false, standbyDigest }, scope) {
+  async function stageRecipientSet({ store, profileId, peerId, messageId, text, pending, friendSinceMs, expectedPairRevision, onAlternateAnchor,
+    mutation, sharedPin, addressed = false, retryExpired = false, standbyDigest, temporaryRoom: requestedRoom }, scope) {
     const { localDeviceId, rosterHead, requireCurrent: rosterCurrent, verifyTargets } = scope;
     if (!isId(localDeviceId) || !isId(rosterHead) || !Array.isArray(scope.targets) || !scope.targets.length ||
         scope.targets.length > maxRecipientDevices || typeof rosterCurrent !== 'function' ||
         typeof verifyTargets !== 'function' || !rosterCurrent()) return unavailable;
 
     const local = { profileId, deviceId: localDeviceId };
-    const targets = scope.targets.map(({ peerDeviceId, pin, routeBinding, expiresAtMs, bootstrapRole, bootstrapOriginDigest,
+    const targets = scope.targets.map(({ peerDeviceId, pin, routeBinding, expiresAtMs, bootstrapRole, bootstrapOriginDigest, temporaryRoom,
       continueExistingSession }) => ({
       peerDeviceId, pin, publicKey: readPin(api, pin), routeBinding: readRouteBinding(routeBinding), expiresAtMs, bootstrapRole, bootstrapOriginDigest,
-      continueExistingSession: continueExistingSession === true && !addressed && !standbyDigest && !mutation && !sharedPin &&
+      temporaryRoom: temporaryRoute ? readTemporaryIncomingRoom(temporaryRoom) : undefined,
+      continueExistingSession: !temporaryRoute && continueExistingSession === true && !addressed && !standbyDigest && !mutation && !sharedPin &&
         bootstrapRole === undefined && bootstrapOriginDigest === undefined,
     }));
     if (targets.some(({ peerDeviceId, publicKey, routeBinding, expiresAtMs }) =>
       !isId(peerDeviceId) || !publicKey || !routeBinding || !isTime(expiresAtMs)) ||
         new Set(targets.map(target => target.peerDeviceId)).size !== targets.length) return unavailable;
+    const room = targets[0].temporaryRoom;
+    if (temporaryRoute) {
+      const { peerDeviceIds } = scope;
+      if (!room || (requestedRoom && !sameTemporaryScope(requestedRoom, room)) || !Array.isArray(peerDeviceIds) ||
+          peerDeviceIds.length !== targets.length || new Set(peerDeviceIds).size !== targets.length ||
+          targets.some(target => !peerDeviceIds.includes(target.peerDeviceId) || !sameTemporaryScope(target.temporaryRoom, room) ||
+            target.bootstrapRole !== undefined || target.bootstrapOriginDigest !== undefined)) return unavailable;
+    } else if (scope.targets.some(target => target.temporaryRoom !== undefined)) return unavailable;
     targets.sort((left, right) => left.peerDeviceId < right.peerDeviceId ? -1 : 1);
 
     const key = [profileId, peerId, messageId].join('.');
     const setHash = createHash('sha256');
-    if (standbyDigest !== undefined) setHash.update('pawtalk-friends-standby-text-v1\0');
+    if (temporaryRoute) setHash.update('pawtalk-friends-temporary-text-recipient-set-v1\0').update(JSON.stringify(room));
+    else if (standbyDigest !== undefined) setHash.update('pawtalk-friends-standby-text-v1\0');
     else if (addressed) setHash.update('pawtalk-friends-alternate-text-v1\0');
     const setDigest = setHash.update(JSON.stringify([localDeviceId, rosterHead,
       targets.map(({ peerDeviceId, pin, routeBinding }) => [
@@ -269,8 +282,15 @@ function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTe
       return next;
     }
 
+    const temporaryPairs = temporaryRoute ? new FriendsPairStore({ storage: store, localProfileId: profileId }) : null;
     return delivery.transaction(async tx => {
       if (!await verifyTargets(tx) || !requireCurrent()) throw new DirectOutboxAuthorityLost();
+      if (temporaryPairs) {
+        const { pair } = await temporaryPairs.readPairFromTransaction(tx, profileId, peerId) ?? {};
+        if (!pair || pair.blocked || pair.revision !== expectedPairRevision || pair.friendSinceMs !== friendSinceMs) {
+          throw new DirectOutboxAuthorityLost();
+        }
+      }
       const now = readClock();
       if (sharedPin) {
         const room = { profileId, peerId, deviceId: localDeviceId, friendSinceMs };
@@ -367,8 +387,8 @@ function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTe
         throw new DirectOutboxAuthorityLost();
       }
       commitBefore = expiresAtMs;
-      for (const { address, routeBinding, bootstrap } of packets) {
-        const staged = await stageBoundPacket(tx, { address, routeBinding, messageId, text: content, expiresAtMs, requireCurrent,
+      for (const { address, routeBinding, bootstrap, temporaryRoom } of packets) {
+        const staged = await stageBoundPacket(tx, { address, routeBinding, temporaryRoom, messageId, text: content, expiresAtMs, requireCurrent,
           allowInitialPreKey: Boolean(bootstrap?.bundle), standbyDigest, now: readClock });
         if (staged.status !== expectedStatus) throw new DirectOutboxAuthorityLost();
         if (bootstrap?.bundle) await settleSiblingBootstrap(tx, profileId, routeBinding.digest, messageId, expiresAtMs);
@@ -410,8 +430,9 @@ function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTe
   }
 
   function strictStage(request, pending) {
-    const { store, profileId, peerId, expectedPairRevision, friendSinceMs, signal, requireCurrent } = request;
+    const { store, profileId, peerId, expectedPairRevision, friendSinceMs, signal, requireCurrent, temporaryRoom } = request;
     return withTextRecipients({ storage: store, profileId, peerId, expectedPairRevision, friendSinceMs, signal, requireCurrent,
+      ...(temporaryRoom && { temporaryRoom }),
       ...(pending && { acceptRoster: roster => matchesPendingRoster(pending, roster) }) },
     scope => stageRecipientSet({ ...request, pending }, scope));
   }
@@ -532,12 +553,14 @@ function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTe
   }
 
   async function stage({ store, profileId, peerId, friendSinceMs, expectedPairRevision, messageId, text, replyTo, signal,
-    requireCurrent, onAlternateAnchor } = {}) {
+    requireCurrent, onAlternateAnchor, temporaryRoom: requestedRoom } = {}) {
+    const temporaryRoom = temporaryRoute && requestedRoom !== undefined ? readTemporaryIncomingRoom(requestedRoom) : undefined;
     if (![profileId, peerId, messageId].every(isId) || profileId === peerId || !isTime(expectedPairRevision) ||
         !isTime(friendSinceMs) || typeof text !== 'string' || !text.length || replyTo !== undefined || typeof requireCurrent !== 'function' ||
+        (requestedRoom !== undefined && !temporaryRoom) ||
         typeof store?.transaction !== 'function' || typeof store.delivery !== 'function') return unavailable;
-    if (requireCompleteTextRoster && withTextRecipients) {
-      const request = { store, profileId, peerId, expectedPairRevision, friendSinceMs, messageId, text, signal, requireCurrent, onAlternateAnchor };
+    if ((requireCompleteTextRoster || temporaryRoute) && withTextRecipients) {
+      const request = { store, profileId, peerId, expectedPairRevision, friendSinceMs, messageId, text, signal, requireCurrent, onAlternateAnchor, temporaryRoom };
       if (withPendingTextRoster) {
         const saved = await savePending(request);
         if (saved?.status === recoveryRequired.status) return recoveryRequired;
@@ -553,7 +576,10 @@ function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTe
         }
       }
       try {
-        return await strictStage(request) ?? unavailable;
+        const result = await strictStage(request);
+        if (!temporaryRoute) return result ?? unavailable;
+        if (result?.status === temporaryDevicesUnavailable.status) return temporaryDevicesUnavailable;
+        return ['staged', 'already-staged'].includes(result?.status) ? result : unavailable;
       } catch (error) {
         if (error instanceof DirectOutboxAuthorityLost) return unavailable;
         throw error;
@@ -566,7 +592,7 @@ function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTe
     if (requireCompleteTextRoster && (resolution?.status !== 'ready' || resolution.targets.length !== 1)) return unavailable;
     const target = resolution?.targets[0];
     const route = await acquire({ storage: store, profileId, peerId, peerDeviceId: target?.peerDeviceId,
-      expectedPairRevision, friendSinceMs, signal, requireCurrent,
+      expectedPairRevision, friendSinceMs, signal, requireCurrent, temporaryRoom,
       localOnly: true });
     if (!route) return unavailable;
     try {
@@ -744,7 +770,7 @@ function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTe
   });
   return Object.freeze({ stage, outbox, ...(withAlternateSendTarget && { stageAlternate }),
     ...(enableStandbyText && { stageStandby }),
-    ...(requireCompleteTextRoster && withTextRecipients && { retryExpiredText }),
+    ...(!temporaryRoute && requireCompleteTextRoster && withTextRecipients && { retryExpiredText }),
     ...(textMutations && { stageTextMutation }),
     ...(sharedPins && { stageSharedPin }),
     ...(supportsFileRecovery && { stageFileRecovery }), ...(withPendingTextRoster && { processPendingText }) });

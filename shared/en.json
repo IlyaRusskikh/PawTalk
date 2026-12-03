@@ -1296,6 +1296,7 @@
   "Проверяем состояние контакта…": "Checking the contact…",
   "Не удалось изменить состояние контакта.": "Could not update the contact.",
   "Сохраняем сообщение в очереди…": "Adding message to the queue…",
+  "В этой комнате ещё не подтверждён маршрут ко всем устройствам получателя. Текст остался в редакторе.": "This room doesn’t have a confirmed route to every recipient device yet. Your text is still in the composer.",
   "Сообщение добавлено в очередь.": "Message added to the queue.",
   "Другое устройство": "Another device",
   "Подключить другое устройство": "Connect another device",

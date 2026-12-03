@@ -62,7 +62,7 @@ export function FriendsDraftEditor({ peerId, token, initialText, save, send, sen
   const [text, setText] = useState(initialText);
   const [status, setStatus] = useState<'idle' | 'saving' | 'saved' | 'error'>(initialText ? 'saved' : 'idle');
   const [sendStatus, setSendStatus] = useState<
-    'idle' | 'sending' | 'queued' | 'recovered' | 'retry-ready' | 'signal-recovery-required' | 'error'
+    'idle' | 'sending' | 'queued' | 'recovered' | 'retry-ready' | 'temporary-devices-unavailable' | 'signal-recovery-required' | 'error'
   >('idle');
   const [attachmentStatus, setAttachmentStatus] = useState<'idle' | 'selecting' | 'queued' | 'error'>('idle');
   const [galleryStatus, setGalleryStatus] = useState<GalleryStatus>();
@@ -360,7 +360,8 @@ export function FriendsDraftEditor({ peerId, token, initialText, save, send, sen
           if (!alternate) void persist('');
           else if (sendToken && await persist('') && mayDisplay()) alternateSend?.onDraftCleared(peerId, sendToken, alternate);
         }
-      } else if (result.status === 'recovered' || result.status === 'retry-ready' || result.status === 'signal-recovery-required') {
+      } else if (result.status === 'recovered' || result.status === 'retry-ready' ||
+          result.status === 'temporary-devices-unavailable' || result.status === 'signal-recovery-required') {
         setSendStatus(result.status);
       }
       else if (result.status === 'locked' || result.status === 'identity-required') onUnavailable();
@@ -652,6 +653,9 @@ export function FriendsDraftEditor({ peerId, token, initialText, save, send, sen
     {sendStatus === 'queued' && <p role="status">{t('Сообщение добавлено в очередь.')}</p>}
     {sendStatus === 'recovered' && <p role="status">{t('Предыдущий ответ уже в очереди. Текущий текст остался в редакторе.')}</p>}
     {sendStatus === 'retry-ready' && <p role="status">{t('Текущий текст остался в редакторе. Для отправки нажмите «Отправить» ещё раз.')}</p>}
+    {sendStatus === 'temporary-devices-unavailable' && <p role="status">
+      {t('В этой комнате ещё не подтверждён маршрут ко всем устройствам получателя. Текст остался в редакторе.')}
+    </p>}
     {sendStatus === 'signal-recovery-required' && <>
       <p className="text-error" role="alert">
         {t('Клиент не получил квитанцию первого защищённого сообщения. Для отправки нужно заново подтвердить защищённое соединение. Текст остался в редакторе.')}

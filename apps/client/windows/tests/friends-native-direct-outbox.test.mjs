@@ -128,9 +128,10 @@ async function fixture(t, { withSession = true, packetType = 2, expiresAtMs = ba
           expiresAtMs: Math.min(baseTime + textTTL, expiresAtMs) });
       } else {
         const temporaryPacket = temporary && !state.retrying;
+        const temporaryBinding = multi ? guardedSet.targets.find(item => item.peerDeviceId === target) : state;
         assert.deepEqual(decoded, { version: temporaryPacket ? 4 : 1, kind: 'text', ...address, recipientDeviceId: target,
           envelopeId: multi || state.retrying ? decoded.envelopeId : messageId, messageId, text: 'обычный текст',
-          ...(temporaryPacket && { temporaryWireDigest: temporaryTextWireDigest(state) }) });
+          ...(temporaryPacket && { temporaryWireDigest: temporaryTextWireDigest(temporaryBinding) }) });
       }
       await sessions.saveSession(remote, new Record(Buffer.of(8)));
       if (state.expireDuringEncryption) state.time = baseTime + textTTL;
@@ -138,13 +139,15 @@ async function fixture(t, { withSession = true, packetType = 2, expiresAtMs = ba
     }),
   };
   const release = t.mock.fn();
-  const acquireRoute = t.mock.fn(async ({ profileId: local, peerId: peer, requireCurrent, localOnly }) => {
+  const acquireRoute = t.mock.fn(async ({ profileId: local, peerId: peer, requireCurrent, localOnly, peerDeviceId: requestedPeer }) => {
     assert.equal(local, profileId);
     assert.equal(peer, peerId);
-    const context = { localProfileId: local, localDeviceId, peerProfileId: peer, peerDeviceId: state.peerDeviceId,
+    const target = temporary && multi && requestedPeer ? guardedSet.targets.find(item => item.peerDeviceId === requestedPeer) : state;
+    if (!target) return null;
+    const context = { localProfileId: local, localDeviceId, peerProfileId: peer, peerDeviceId: target.peerDeviceId,
       pairRevision: state.revision, friendSinceMs, ...(fileRecovery && { route: relayRoute }) };
-    return { context, ...(!localOnly && { mailbox }), expiresAtMs, pin: state.pin, routeBinding: state.routeBinding,
-      ...(temporary && { temporaryRoom: state.temporaryRoom, peerDeviceCount: state.peerDeviceCount ?? 1 }),
+    return { context, ...(!localOnly && { mailbox }), expiresAtMs, pin: target.pin, routeBinding: target.routeBinding,
+      ...(temporary && { temporaryRoom: target.temporaryRoom, peerDeviceCount: state.peerDeviceCount ?? 1 }),
       requireCurrent: () => state.current && requireCurrent(), release,
       async withCurrent(work) {
         if (!state.current || !requireCurrent()) return null;
@@ -174,8 +177,9 @@ async function fixture(t, { withSession = true, packetType = 2, expiresAtMs = ba
   const targets = [peerDeviceId, siblingId].map((peerDeviceId, index) => ({
     peerDeviceId, pin: state.pin, expiresAtMs,
     routeBinding: index === 0 ? state.routeBinding : { digest: id('c'), sendRevision: 24, receiveRevision: 25 },
+    ...(temporary && { temporaryRoom }),
   }));
-  const guardedSet = { localDeviceId, rosterHead: id('d'), targets,
+  const guardedSet = { localDeviceId, rosterHead: id('d'), targets, ...(temporary && { peerDeviceIds: [peerDeviceId, siblingId] }),
     requireCurrent: () => held && state.current, verifyTargets: () => held && state.current };
   const guarded = t.mock.fn(async (_scope, work) => {
     assert.equal(held, false);
@@ -406,7 +410,7 @@ test('a verified durable route can replace only an expired temporary logical sen
       const publicDelivery = createNativeFriendsDirectOutbox({ ...f.deps, temporaryRoute: false,
         requireCompleteTextRoster: true, resolveTextRecipients: () => assert.fail('retry must use held cohort'),
         withTextRecipients: (input, work) => f.guarded(input, cohort => verified ? work({ ...cohort,
-          targets: [{ ...cohort.targets[0], routeBinding: replacement }] }) : null) });
+          targets: [{ ...cohort.targets[0], temporaryRoom: undefined, routeBinding: replacement }] }) : null) });
       assert.deepEqual(await publicDelivery.retryExpiredText(f.input), { status: 'unavailable' });
       assert.equal(f.encryptions(), 1);
       const projected = await f.db.transaction(tx => tx.readOutgoingHistoryDelivery(scope));
@@ -525,6 +529,73 @@ function stageStrictText(f) {
 function listCopies(f) {
   return listStagedOutgoingDMText({ storage: f.store, senderProfileId: profileId, senderDeviceId: localDeviceId, nowMs: f.state.time });
 }
+
+test('strict temporary text commits the complete scoped device cohort and reopens exact addressed packets', async t => {
+  const native = nativePath && createRequire(import.meta.url)(path.resolve(nativePath));
+  const f = await fixture(t, { multi: true, temporary: true, native });
+  const replacementRoom = { ...temporaryRoom, generationId: id('7') };
+  const port = createNativeFriendsDirectOutbox({ ...f.deps, requireCompleteTextRoster: true, withTextRecipients: f.guarded });
+  const input = { ...f.input, temporaryRoom };
+  assert.deepEqual(await port.stage({ ...input, temporaryRoom: replacementRoom }), { status: 'unavailable' });
+  assert.deepEqual(f.guarded.mock.calls.at(-1).arguments[0].temporaryRoom, replacementRoom);
+  const secondTarget = f.guardedSet.targets[1];
+  f.guardedSet.targets[1] = { ...secondTarget, temporaryRoom: replacementRoom };
+  assert.deepEqual(await port.stage(input), { status: 'unavailable' });
+  f.guardedSet.targets[1] = secondTarget;
+  assert.deepEqual(await port.stage({ ...input, expectedPairRevision: 2 }), { status: 'unavailable' });
+  assert.equal(f.encryptions(), 0);
+
+  assert.deepEqual(await port.stage(input), { status: 'staged' });
+  assert.equal(f.acquireRoute.mock.callCount(), 0, 'cohort staging must use the held local provider');
+  const { items } = await listCopies(f);
+  assert.deepEqual(items.map(item => [item.messageId, item.address.recipientDeviceId]), [[messageId, peerDeviceId], [messageId, siblingId]]);
+  assert.notEqual(items[0].address.envelopeId, items[1].address.envelopeId);
+  const readCopies = () => f.db.transaction(tx => Promise.all(items.map(item =>
+    readStagedOutgoingDMTextFromTransaction(tx, { storage: f.store, address: item.address, nowMs: f.state.time }))));
+  const packets = await readCopies();
+  assert.notDeepEqual(packets[0].ciphertext, packets[1].ciphertext);
+  await f.reopen();
+  assert.deepEqual(await port.stage(input), { status: 'already-staged' });
+  assert.deepEqual(await readCopies(), packets);
+  assert.equal(f.encryptions(), 2);
+
+  const options = { storage: f.store, requireCurrent: () => true };
+  for (const [index, item] of items.entries()) {
+    const expected = { temporaryRoom, routeBinding: f.guardedSet.targets[index].routeBinding };
+    const resolved = await port.outbox.resolveRoute(item.address, f.controller.signal, options);
+    assert.ok(resolved);
+    const acquisition = f.acquireRoute.mock.calls.at(-1).arguments[0];
+    assert.deepEqual(acquisition.temporaryRoom, expected.temporaryRoom);
+    assert.deepEqual(acquisition.expectedRouteBinding, expected.routeBinding);
+    assert.equal(acquisition.peerDeviceId, item.address.recipientDeviceId);
+    assert.equal(await resolved.withCurrent(() => f.db.transaction(resolved.checkRouteBinding)), true);
+    await resolved.release();
+  }
+  f.guardedSet.targets[1] = { ...secondTarget, routeBinding: { ...secondTarget.routeBinding, sendRevision: 56 } };
+  assert.equal(await port.outbox.resolveRoute(items[1].address, f.controller.signal, options), null);
+  assert.deepEqual(await port.stage(input), { status: 'unavailable' });
+  assert.deepEqual(await readCopies(), packets);
+  await f.db.transaction(tx => tx.markDelivered(items[0].address, id('9')));
+  assert.deepEqual((await listCopies(f)).items, [items[1]]);
+});
+
+test('strict temporary staging preserves an incomplete draft and rolls back a failed device in a complete cohort', async t => {
+  const f = await fixture(t, { multi: true, temporary: true, missingSiblingSession: true });
+  const input = { ...f.input, temporaryRoom };
+  const unavailablePort = createNativeFriendsDirectOutbox({ ...f.deps,
+    withTextRecipients: () => ({ status: 'temporary-devices-unavailable' }) });
+  assert.deepEqual(await unavailablePort.stage(input), { status: 'temporary-devices-unavailable' });
+  const port = createNativeFriendsDirectOutbox({ ...f.deps, withTextRecipients: f.guarded });
+  const second = f.guardedSet.targets.pop();
+  assert.deepEqual(await port.stage(input), { status: 'unavailable' });
+  assert.equal(f.encryptions(), 0);
+  f.guardedSet.targets.push(second);
+  await assert.rejects(port.stage(input), /session is missing/);
+  assert.deepEqual((await listCopies(f)).items, []);
+  assert.deepEqual(await f.readSession(), Buffer.of(7));
+  assert.equal(await f.db.transaction(tx => tx.readOutgoingHistory({ profileId, peerId, messageId, nowMs: f.state.time })), null);
+  assert.equal(f.acquireRoute.mock.callCount(), 0);
+});
 
 test('strict text stages and retries two independently addressed packets as one logical message', async t => {
   const f = await fixture(t, { multi: true });

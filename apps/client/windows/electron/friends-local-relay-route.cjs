@@ -11,11 +11,13 @@ const hex = (value, size) => typeof value === 'string' && value.length === size 
 // Main callers supply the explicitly selected joined Community and retain
 // their own current profile/device and action fence throughout the lease.
 async function acquireTemporaryRoomRoute({ serverId, profileId, deviceId, identity, devices, rosters, membership, storage,
-  requireCurrent: current, signal, expected, localOnly = false, clock = Date.now, probeTemporaryRoom = probeTemporaryRoomEnrollment, openTLS } = {}) {
+  requireCurrent: current, signal, expected, expectedRosterHead, localOnly = false, clock = Date.now,
+  probeTemporaryRoom = probeTemporaryRoomEnrollment, openTLS } = {}) {
   if (!hex(serverId, 32) || !hex(profileId, 64) || !hex(deviceId, 64) || !(signal instanceof AbortSignal) ||
       typeof current !== 'function' || typeof clock !== 'function' || typeof localOnly !== 'boolean' || (localOnly && !expected)) return null;
   if (expected !== undefined && (!['authorityId', 'relayId', 'generationId'].every(field => hex(expected?.[field], 64)) ||
       (expected.endpointId !== undefined && !hex(expected.endpointId, 64)))) return null;
+  if (expectedRosterHead !== undefined && !hex(expectedRosterHead, 64)) return null;
   const binding = expected && { ...expected };
 
   const policy = captureFriendsRelayPolicy(profileId);
@@ -46,7 +48,7 @@ async function acquireTemporaryRoomRoute({ serverId, profileId, deviceId, identi
     const proof = await rosters.readStoredProof({ ...rosterScope, nowMs: at });
     if (!proof) return null;
     const signed = await rosters.readCurrentDevice({ ...rosterScope, proof, nowMs: at });
-    if (!signed || signed.deviceKey !== device.deviceKey || readTime() === null) return null;
+    if (!signed || signed.deviceKey !== device.deviceKey || (expectedRosterHead && signed.rosterHead !== expectedRosterHead) || readTime() === null) return null;
 
     const rosterLive = () => {
       const now = readTime();

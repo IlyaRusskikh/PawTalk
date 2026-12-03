@@ -15,9 +15,7 @@ class DiagnosticScopeLost extends Error {}
 
 // Conversation openings read this one scoped local fact. The manual
 // diagnostics action remains the only probe of Relay reachability.
-async function isFriendsRelaySelectionMissing(tx, { devices, profileId, peerId, requireCurrent }) {
-  if (!requireCurrent()) return false;
-  const device = await devices.get(profileId);
+async function isFriendsRelaySelectionMissing(tx, { device, profileId, peerId, requireCurrent }) {
   if (device?.profileId !== profileId || !isId(device.deviceId) || !requireCurrent()) return false;
   const selected = await readFriendsRelaySelectionFromTransaction(tx, {
     localProfileId: profileId, localDeviceId: device.deviceId, peerProfileId: peerId,

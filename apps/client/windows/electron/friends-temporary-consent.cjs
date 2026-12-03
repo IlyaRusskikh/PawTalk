@@ -51,14 +51,32 @@ function readActive(input, offer, job) {
   return Object.freeze({ sendRevision, receiveRevision, expiresAtMs });
 }
 
+function readRosterHeads(input) {
+  const { localRosterHead, peerRosterHead } = input ?? {};
+  if (!exactFields(input, ['localRosterHead', 'peerRosterHead']) || ![localRosterHead, peerRosterHead].every(isId)) throw invalid();
+  return Object.freeze({ localRosterHead, peerRosterHead });
+}
+
+function readRefresh(input, { active, offer, rosterHeads, job }) {
+  if (!active || !rosterHeads || !exactFields(input, ['offer', 'rosterHeads'])) throw invalid();
+  const proposal = readOffer(input.offer, job);
+  const heads = readRosterHeads(input.rosterHeads);
+  if (proposal.digest === offer.digest || proposal.routeExpiresAtMs > offer.routeExpiresAtMs || same(heads, rosterHeads)) throw invalid();
+  return Object.freeze({ offer: proposal, rosterHeads: heads });
+}
+
 function readEntry(input, localProfileId) {
   const job = readJob(input?.job, localProfileId);
   const binding = readRoom(input.binding);
   const offer = input.offer === undefined ? undefined : readOffer(input.offer, job);
   const active = input.active === undefined ? undefined : readActive(input.active, offer, job);
+  const rosterHeads = input.rosterHeads === undefined ? undefined : readRosterHeads(input.rosterHeads);
+  if (rosterHeads && !active) throw invalid();
+  const refresh = input.refresh === undefined ? undefined : readRefresh(input.refresh, { active, offer, rosterHeads, job });
   const { revoked } = input;
   if (revoked !== undefined && (revoked !== true || !offer)) throw invalid();
-  return Object.freeze({ job, binding, ...(offer && { offer }), ...(active && { active }), ...(revoked && { revoked }) });
+  return Object.freeze({ job, binding, ...(offer && { offer }), ...(active && { active }),
+    ...(rosterHeads && { rosterHeads }), ...(refresh && { refresh }), ...(revoked && { revoked }) });
 }
 
 const entryKey = ({ job }) => `${job.peerProfileId}.${job.requestId}`;
@@ -178,12 +196,14 @@ async function readTemporaryConsentLocatorFromTransaction(tx, { localProfileId, 
   return exactLocator(tx, current, Math.min(nowMs, current.job.expiresAtMs - 1));
 }
 
-async function saveTemporaryConsentFromTransaction(tx, { localProfileId, entry, offer, active, revoked, nowMs, replaceExpiredOffer = false }) {
+async function saveTemporaryConsentFromTransaction(tx, { localProfileId, entry, offer, active, revoked, rosterHeads, nowMs,
+  replaceExpiredOffer = false }) {
   const entries = await listTemporaryConsentsFromTransaction(tx, { localProfileId, nowMs });
   const index = entries.findIndex(current => same(current, entry));
   if (index === -1) return null;
   const current = entries[index];
-  if (current.revoked || nowMs < current.job.friendSinceMs || (offer === undefined && active === undefined && revoked === undefined)) return null;
+  if (current.revoked || nowMs < current.job.friendSinceMs || (offer === undefined && active === undefined && revoked === undefined) ||
+      (rosterHeads !== undefined && (active === undefined || current.active))) return null;
   if (revoked !== undefined) {
     if (revoked !== true || !current.offer || offer !== undefined || active !== undefined) return null;
   } else {
@@ -200,13 +220,48 @@ async function saveTemporaryConsentFromTransaction(tx, { localProfileId, entry, 
     }
   }
   const updated = readEntry({ ...current, ...(offer !== undefined && { offer }), ...(active !== undefined && { active }),
-    ...(revoked && { revoked }) }, localProfileId);
+    ...(rosterHeads !== undefined && { rosterHeads }), ...(revoked && { revoked }) }, localProfileId);
   if (same(current, updated)) return current;
   entries[index] = updated;
   await writeEntries(tx, localProfileId, entries);
   return updated;
 }
 
+// Refreshes keep the same exact accepted pair and room. Only a trusted caller
+// holding both retained device rosters and the local grant may advance terms.
+async function updateTemporaryConsentRefreshFromTransaction(tx, { storage, localProfileId, entry, nowMs,
+  rosterHeads, offer, active }) {
+  const selector = { storage, localProfileId, entry, nowMs };
+  if (!entry?.active || !await readCurrentTemporaryConsentFromTransaction(tx, selector)) return null;
+  const heads = readRosterHeads(rosterHeads);
+  let updated;
+  if (!entry.rosterHeads) {
+    if (offer !== undefined || active !== undefined) return null;
+    updated = { ...entry, rosterHeads: heads };
+  } else if (offer !== undefined && active === undefined) {
+    if (same(entry.rosterHeads, heads) || nowMs >= offer.challengeExpiresAtMs) return null;
+    const refresh = readRefresh({ offer, rosterHeads: heads }, entry);
+    if (entry.refresh && !same(entry.refresh, refresh) && nowMs < entry.refresh.offer.challengeExpiresAtMs) return null;
+    updated = { ...entry, refresh };
+  } else if (offer === undefined && active !== undefined) {
+    if (!entry.refresh || !same(entry.refresh.rosterHeads, heads) || nowMs >= active.expiresAtMs ||
+        active.sendRevision !== entry.active.sendRevision + 1 || active.receiveRevision !== entry.active.receiveRevision + 1) return null;
+    const { refresh, ...retainedEntry } = entry;
+    updated = { ...retainedEntry, offer: refresh.offer, active, rosterHeads: heads };
+  } else {
+    return null;
+  }
+  updated = readEntry(updated, localProfileId);
+  const entries = await listTemporaryConsentsFromTransaction(tx, { localProfileId, nowMs });
+  const index = entries.findIndex(current => same(current, entry));
+  if (index === -1) return null;
+  if (!same(entries[index], updated)) {
+    entries[index] = updated;
+    await writeEntries(tx, localProfileId, entries);
+  }
+  return updated;
+}
+
 module.exports = { maxTemporaryFriendsConsents: maximumEntries, stageTemporaryAcceptedConsentFromTransaction, listTemporaryConsentsFromTransaction,
   readCurrentTemporaryConsentFromTransaction, isTemporaryConsentPairCurrentFromTransaction,
-  readTemporaryConsentLocatorFromTransaction, saveTemporaryConsentFromTransaction };
+  readTemporaryConsentLocatorFromTransaction, saveTemporaryConsentFromTransaction, updateTemporaryConsentRefreshFromTransaction };

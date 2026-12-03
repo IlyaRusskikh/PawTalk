@@ -3256,8 +3256,20 @@ test('temporary consent retains the exact offer, observes authenticated activity
   const expiresAtMs = nowMs + 120_000;
   const firstOffer = { digest: hexId('e'), challengeExpiresAtMs: nowMs + 20_000, routeExpiresAtMs: expiresAtMs };
   const renewedOffer = { digest: hexId('f'), challengeExpiresAtMs: nowMs + 25_000, routeExpiresAtMs: expiresAtMs };
+  const refreshOffer = { digest: hexId('a'), challengeExpiresAtMs: nowMs + 80_000, routeExpiresAtMs: expiresAtMs };
+  const peerProof = friendSenderFacts().roster;
+  const peerAuthority = createHash('sha256').update(friendsRosterWriterFrame(peerProof.root, peerProof.approval))
+    .update(Buffer.from(peerProof.approval.signature, 'base64url')).digest('hex');
+  const peerRosterHead = createHash('sha256').update(friendsRosterRecordFrame(peerProof.root, peerAuthority, peerProof.record))
+    .update(Buffer.from(peerProof.record.signature, 'base64url')).digest('hex');
+  const initialHeads = { localRosterHead: hexId('5'), peerRosterHead };
+  const nextHeads = { localRosterHead: initialHeads.localRosterHead, peerRosterHead: hexId('8') };
+  const staleProof = { ...peerProof, record: { ...peerProof.record, signature: Buffer.alloc(64, 21).toString('base64url') } };
+  let headStale = false, refreshLane = false, bothConfirmed = false;
+  let lookups = 0;
   let offer = firstOffer;
   const active = { sendRevision: 3, receiveRevision: 4, expiresAtMs };
+  const refreshed = { sendRevision: 4, receiveRevision: 5, expiresAtMs };
   let at = nowMs, denyIssue = true, confirmed = false, loseLookup = false, authorityLive = true, retiredChallengeLookup = false;
   let acquired = 0, released = 0;
   const revocations = [];
@@ -3270,13 +3282,27 @@ test('temporary consent retains the exact offer, observes authenticated activity
       assert.deepEqual(input, { op: 'confirmDirectConsent', digest: offer.digest });
       assert.deepEqual((await entries())[0].offer, offer, 'exact offer must commit before confirmation handoff');
       reply(response, 200, { committed: confirmed });
+    } else if (input.op === 'getDirectConsentRefreshRoster') {
+      assert.deepEqual(input, { op: 'getDirectConsentRefreshRoster', digest: offer.digest, knownRevision: 1, knownHead: peerRosterHead });
+      reply(response, 200, { roster: headStale ? staleProof : peerProof, chain: [] });
+    } else if (input.op === 'issueDirectConsentRefresh') {
+      assert.deepEqual(input, { op: 'issueDirectConsentRefresh', digest: renewedOffer.digest });
+      reply(response, 200, { ...refreshOffer, ...nextHeads, peerProfileId: peer.profileId, peerDeviceId: peer.deviceId });
+    } else if (input.op === 'confirmDirectConsentRefresh') {
+      assert.deepEqual(input, { op: 'confirmDirectConsentRefresh', digest: refreshOffer.digest, anchorDigest: renewedOffer.digest });
+      assert.deepEqual((await entries())[0].refresh, { offer: refreshOffer, rosterHeads: nextHeads });
+      reply(response, 200, { committed: bothConfirmed });
     } else if (input.op === 'lookupDirectConsent') {
-      assert.deepEqual(input, { op: 'lookupDirectConsent', digest: offer.digest });
-      if (at >= firstOffer.challengeExpiresAtMs && offer === firstOffer) {
+      lookups++;
+      if (input.digest === refreshOffer.digest && refreshLane) {
+        reply(response, 200, bothConfirmed ? { active: true, ...refreshed } : { active: false });
+      } else if (at >= firstOffer.challengeExpiresAtMs && offer === firstOffer) {
+        assert.deepEqual(input, { op: 'lookupDirectConsent', digest: offer.digest });
         retiredChallengeLookup = true;
         offer = renewedOffer;
         reply(response, 200, { active: false });
       } else {
+        assert.deepEqual(input, { op: 'lookupDirectConsent', digest: offer.digest });
         if (loseLookup) authorityLive = false;
         reply(response, 200, { active: true, ...active });
       }
@@ -3289,7 +3315,8 @@ test('temporary consent retains the exact offer, observes authenticated activity
       else reply(response, 200, { ok: true });
     }
     return true;
-  }, undefined, { scopes: 12, profileId: local.profileId, deviceId: local.deviceId, relayStorageHeader: 'volatile' },
+  }, undefined, { scopes: 12, profileId: local.profileId, deviceId: local.deviceId, relayStorageHeader: 'volatile',
+    directConsentRefreshHeader: '1', directConsentRefreshRosterHeader: '1' },
   true, true, undefined, undefined, undefined, undefined, '1', '1');
   const origin = 'https://192.168.1.1:19000';
   const temporaryRoom = { serverId: '4'.repeat(32), authorityId: hexId('6'),
@@ -3304,19 +3331,23 @@ test('temporary consent retains the exact offer, observes authenticated activity
     authorizePending: () => true, policy: 'community-members', maximumRequests: 8,
     openPacket: () => encodeFirstContactResolutionPacket(proof) }), { status: 'committed', decision: 'friends' });
   const entries = () => storage.transaction(tx => listTemporaryConsentsFromTransaction(tx, { localProfileId: local.profileId, nowMs: at }));
-  const process = () => processTemporaryFriendsConsents({ storage, localProfileId: local.profileId, now: () => at,
-    requireCurrent: () => true, async acquire({ entry, locator, verifyEntry, operation }) {
+  async function acquire({ entry, locator, verifyEntry, operation }) {
       assert.deepEqual(locator.temporaryRoom, temporaryRoom);
       assert.deepEqual(entry.binding, temporaryRoom);
-      assert.equal(operation, entry.active ? 'revoke' : 'issue');
+      assert.equal(operation, entry.active ? (refreshLane ? 'refresh' : 'revoke') : 'issue');
       assert.equal(await storage.transaction(verifyEntry), true);
       const mailbox = await relay.open({ origin });
       const route = readAuthenticatedDirectMailboxRoute(mailbox, local.profileId, local.deviceId, 'send');
       acquired++;
       return { mailbox, route, expiresAtMs, requireCurrent: () => authorityLive,
+        rosterHeads: refreshLane ? nextHeads : initialHeads,
+        rosterDiscovery: { knownRevision: 1, knownHead: peerRosterHead,
+          matches: ({ roster, chain }) => roster.record.signature === peerProof.record.signature && chain.length === 0 },
         withCurrent: work => work(() => authorityLive),
         release() { released++; mailbox.close(); } };
-    } });
+  }
+  const process = () => processTemporaryFriendsConsents({ storage, localProfileId: local.profileId, now: () => at,
+    requireCurrent: () => true, acquire, ...(refreshLane && { acquireRefresh: acquire }) });
   assert.deepEqual(await process(), { pending: 1, activeChanged: false });
   assert.equal((await entries())[0].offer, undefined);
   denyIssue = false;
@@ -3331,12 +3362,31 @@ test('temporary consent retains the exact offer, observes authenticated activity
   assert.equal((await entries())[0].active, undefined);
   authorityLive = true;
   loseLookup = false;
+  headStale = true;
+  const beforeStale = lookups;
+  assert.deepEqual(await process(), { pending: 1, activeChanged: false });
+  assert.equal(lookups, beforeStale + 1, 'stale peer proof cannot reach the second lookup');
+  assert.equal((await entries())[0].active, undefined);
+  assert.equal((await entries())[0].rosterHeads, undefined);
+  headStale = false;
+  const beforeExact = lookups;
   assert.deepEqual(await process(), { pending: 0, activeChanged: true });
+  assert.equal(lookups, beforeExact + 2, 'active lookup must surround the exact peer proof');
   assert.deepEqual((await entries())[0].active, active);
+  assert.deepEqual((await entries())[0].rosterHeads, initialHeads);
   at = request.expiresAtMs + 1;
   assert.deepEqual(await process(), { pending: 0, activeChanged: false });
   assert.deepEqual((await entries())[0].active, active);
   assert.equal(revocations.length, 0, 'original request expiry does not invalidate active friends');
+  refreshLane = true;
+  assert.deepEqual(await process(), { pending: 1, activeChanged: false });
+  assert.deepEqual((await entries())[0].offer, renewedOffer);
+  bothConfirmed = true;
+  assert.deepEqual(await process(), { pending: 0, activeChanged: true });
+  assert.deepEqual((await entries())[0].active, refreshed);
+  assert.deepEqual((await entries())[0].rosterHeads, nextHeads);
+  offer = refreshOffer;
+  refreshLane = false;
 
   const previous = await pairs.readPair(local.profileId, peer.profileId);
   assert.equal(await pairs.compareAndSetPair(local.profileId, peer.profileId, previous, { ...previous, pair: {

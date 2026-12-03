@@ -10,7 +10,8 @@ import { createTemporaryConsentPacing } from '../electron/friends-temporary-cons
 import { friendsProfileIdForRoot } from '../electron/friends-root-public.cjs';
 import { stageTemporaryAcceptedConsentFromTransaction, listTemporaryConsentsFromTransaction,
   readCurrentTemporaryConsentFromTransaction, isTemporaryConsentPairCurrentFromTransaction,
-  readTemporaryConsentLocatorFromTransaction, saveTemporaryConsentFromTransaction } from '../electron/friends-temporary-consent.cjs';
+  readTemporaryConsentLocatorFromTransaction, saveTemporaryConsentFromTransaction,
+  updateTemporaryConsentRefreshFromTransaction } from '../electron/friends-temporary-consent.cjs';
 
 const id = value => value.toString(16).padStart(64, '0');
 const now = 1_800_000_000_000;
@@ -155,4 +156,38 @@ test('an invalidated friendship closes active use and retains only exact offer p
   assert.equal(await f.save(revoked, { active }, at), null);
   assert.deepEqual(await f.list(at), [revoked]);
   assert.deepEqual(await f.list(routeExpiry), []);
+});
+
+test('a same-room roster refresh keeps the exact old terms until both observed revisions advance', async t => {
+  const f = await fixture(t);
+  const [entry] = await f.list();
+  const before = await f.save(await f.save(entry, { offer }), { active });
+  const localRosterHead = id(44);
+  const oldHeads = { localRosterHead, peerRosterHead: id(45) };
+  const rosterHeads = { localRosterHead, peerRosterHead: id(46) };
+  const afterRequest = initialExpiry + 1;
+  const update = (stored, change, nowMs = afterRequest) => f.storage.transaction(tx =>
+    updateTemporaryConsentRefreshFromTransaction(tx, { storage: f.storage, localProfileId: f.localProfileId,
+      entry: stored, nowMs, ...change }));
+  const seeded = await update(before, { rosterHeads: oldHeads });
+  const proposed = { ...offer, digest: id(51), challengeExpiresAtMs: afterRequest + 5000 };
+  const switched = { sendRevision: active.sendRevision + 1, receiveRevision: active.receiveRevision + 1, expiresAtMs: routeExpiry - 1000 };
+  assert.deepEqual(seeded.offer, offer);
+  assert.deepEqual(seeded.active, active);
+  assert.equal(await update(seeded, { rosterHeads, active: switched }), null, 'cannot install an unpersisted offer');
+  assert.equal(await update(before, { rosterHeads, offer: proposed }), null, 'stale anchor cannot write');
+  const pending = await update(seeded, { rosterHeads, offer: proposed });
+  assert.deepEqual(pending.refresh, { offer: proposed, rosterHeads });
+  assert.deepEqual(pending.offer, offer);
+  assert.deepEqual(pending.active, active);
+  assert.equal(await update(pending, { rosterHeads: oldHeads, active: switched }), null);
+  assert.equal(await update(pending, { rosterHeads, active: { ...switched, receiveRevision: active.receiveRevision } }), null);
+  const installed = await update(pending, { rosterHeads, active: switched });
+  assert.deepEqual(installed, { ...seeded, offer: proposed, rosterHeads, active: switched });
+  assert.deepEqual(await f.read(installed, afterRequest), f.locator);
+  assert.equal(await f.read(pending, afterRequest), null);
+  await f.block(afterRequest + 1);
+  assert.equal(await update(installed, { rosterHeads: { ...rosterHeads, peerRosterHead: id(47) },
+    offer: { ...proposed, digest: id(52) } }, afterRequest + 2), null);
+  assert.equal(await f.read(installed, afterRequest + 2), null);
 });
