@@ -537,6 +537,8 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
     } catch (error) {
       if (error instanceof ScopeLost || error?.code === 'DM_OWN_PRESENCE_POLICY_SCOPE_LOST') return null;
       throw error;
+    } finally {
+      await rememberOutboxExpiry(expiredRow, observedExpiry);
     }
   }
 
@@ -566,8 +568,6 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
     } catch (error) {
       if (error instanceof ScopeLost) return null;
       throw error;
-    } finally {
-      await rememberOutboxExpiry(expiredRow, observedExpiry);
     }
   }
 
