@@ -89,7 +89,7 @@ function matchSnippet(text, query) {
   return clipPoints(points, start, end);
 }
 
-async function scanHistory({ localProfileId, peerId, query, filters, cursor, mayRead, listPeers, readHistory }) {
+async function scanHistory({ localProfileId, peerId, query, filters, cursor, mayRead, listPeers, readHistory, readCaption }) {
   const { senderId } = filters;
   if (senderId !== undefined && (typeof localProfileId !== 'string' || !profilePattern.test(localProfileId))) {
     throw new Error('Missing protected Friends search identity');
@@ -104,6 +104,11 @@ async function scanHistory({ localProfileId, peerId, query, filters, cursor, may
   const items = [];
   let peerPages = 0;
   let historyPages = 0;
+  function searchText(text) {
+    const link = filters.linksOnly ? firstHttpLink(text) : null;
+    if (filters.linksOnly && !link) return null;
+    return query ? matchSnippet(text, query) : filterSnippet(text, link);
+  }
   while (items.length < maxResults && historyPages < maxHistoryPages) {
     if (!mayRead()) return null;
     if (position.peerId === null) {
@@ -126,16 +131,20 @@ async function scanHistory({ localProfileId, peerId, query, filters, cursor, may
     const page = await readHistory(position.peerId, position.historyCursor, remaining, incomingOnly);
     if (!mayRead()) return null;
     if (page.payload.items.length > remaining) throw new Error('Invalid Friends search history page');
-    for (const { messageId, sequence, text, receivedAtMs, direction, sentAtMs, attachment } of page.payload.items) {
+    for (const row of page.payload.items) {
+      const { messageId, sequence, text, receivedAtMs, direction, sentAtMs, attachment } = row;
       const outgoing = direction === 'outgoing';
       if ((incomingOnly && outgoing) || (outgoingOnly && !outgoing)) continue;
       if (filters.attachmentKind && attachment?.kind !== filters.attachmentKind) continue;
       const timestamp = outgoing ? sentAtMs : receivedAtMs;
       if ((filters.fromMs !== null && (timestamp === undefined || timestamp < filters.fromMs)) ||
           (filters.toMs !== null && (timestamp === undefined || timestamp >= filters.toMs))) continue;
-      const link = filters.linksOnly ? firstHttpLink(text) : null;
-      if (filters.linksOnly && !link) continue;
-      const snippet = query ? matchSnippet(text, query) : filterSnippet(text, link);
+      let snippet = searchText(text);
+      if (snippet === null && readCaption && (attachment?.kind === 'image' || attachment?.kind === 'video')) {
+        const caption = await readCaption(position.peerId, row);
+        if (!mayRead()) return null;
+        if (caption) snippet = searchText(caption);
+      }
       if (snippet === null) continue;
       const hit = { peerId: position.peerId, messageId, sequence, text: snippet };
       if (outgoing) {

@@ -5,6 +5,7 @@ const { readContactPresence } = require('./dm-contact-presence-envelope.cjs');
 
 const namespace = 'friends-contact-presence';
 const maxBytes = 17 * 1024;
+const verifiedObservations = new WeakMap();
 const id = value => typeof value === 'string' && value.length === 64 && !/[^0-9a-f]/.test(value);
 const positive = value => Number.isSafeInteger(value) && value > 0;
 const invalid = () => Object.assign(new Error('Invalid protected Friends contact presence'), { code: 'DM_CONTACT_PRESENCE_INVALID' });
@@ -59,6 +60,13 @@ async function write(tx, key, record) {
     if (bytes.length > maxBytes) throw invalid();
     await tx.putState(namespace, key, bytes);
   } finally { bytes.fill(0); }
+}
+
+async function retireExpired(tx, key, saved, at) {
+  if (saved.observedLocallyAtMs < saved.presence.expiresAtMs) {
+    await write(tx, key, { ...saved, observedLocallyAtMs: at, presence: { ...saved.presence, lastActivityAtMs: null } });
+  }
+  return null;
 }
 
 // verifyPublisher must use the exact current authenticated peer key and
@@ -126,26 +134,39 @@ function createContactPresenceState({ verifyPublisher, clock = Date.now }) {
     if (!saved || saved.quarantined || !positive(now) || now < saved.observedLocallyAtMs || !sameBinding(saved, scope) ||
         scope.requireCurrent() !== true) return null;
     const { presence } = saved;
-    async function retireExpired(at) {
-      if (saved.observedLocallyAtMs < presence.expiresAtMs) {
-        await write(tx, key, { ...saved, observedLocallyAtMs: at, presence: { ...presence, lastActivityAtMs: null } });
-      }
-      return null;
-    }
-    if (now >= presence.expiresAtMs) return retireExpired(now);
+    if (now >= presence.expiresAtMs) return retireExpired(tx, key, saved, now);
     const publisherCurrent = await checkPublisher(tx, scope, presence, now, false);
     // Verification and protected storage reads can cross the signed expiry.
     // Persist the observed expiration before returning, even if the publisher
     // check failed, so a later clock rollback cannot revive the old pulse.
     const returnedAt = clock();
     if (!positive(returnedAt) || returnedAt < now || scope.requireCurrent() !== true) return null;
-    if (returnedAt >= presence.expiresAtMs) return retireExpired(returnedAt);
+    if (returnedAt >= presence.expiresAtMs) return retireExpired(tx, key, saved, returnedAt);
     if (!publisherCurrent) return null;
-    return Object.freeze({ mode: presence.mode, lastActivityAtMs: presence.shareLastActivity ? presence.lastActivityAtMs : null,
+    const observation = Object.freeze({ mode: presence.mode, lastActivityAtMs: presence.shareLastActivity ? presence.lastActivityAtMs : null,
       expiresAtMs: presence.expiresAtMs });
+    verifiedObservations.set(observation, { key, binding: authorizedBinding(scope), observedAtMs: presence.observedAtMs,
+      policyRevision: presence.policyRevision, publisherSignature: presence.publisherProofs.at(-1).signature });
+    return observation;
   }
 
-  return Object.freeze({ apply, read });
+  async function retire(tx, input, observation, at) {
+    const scope = address(input);
+    const key = keyFor(scope);
+    const witness = verifiedObservations.get(observation);
+    if (!witness || witness.key !== key || !sameBinding(scope, witness.binding) || !positive(at) ||
+        at < observation.expiresAtMs || scope.requireCurrent() !== true) return false;
+    const saved = await load(tx, key);
+    const presence = saved?.presence;
+    if (!saved || saved.quarantined || !sameBinding(saved, scope) || presence.expiresAtMs !== observation.expiresAtMs ||
+        presence.observedAtMs !== witness.observedAtMs || presence.policyRevision !== witness.policyRevision ||
+        presence.publisherProofs.at(-1).signature !== witness.publisherSignature || scope.requireCurrent() !== true) return false;
+    await retireExpired(tx, key, saved, at);
+    if (scope.requireCurrent() !== true) throw invalid();
+    return true;
+  }
+
+  return Object.freeze({ apply, read, retire });
 }
 
 module.exports = { createContactPresenceState };

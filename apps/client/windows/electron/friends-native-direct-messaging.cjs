@@ -393,7 +393,7 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
       try {
         return await work(Object.freeze({ localDeviceId: roster.localDeviceId, rosterHead: roster.rosterHead, route: roster.route,
           localRosterHead: roster.authority.localRosterHead,
-          selectionRevision: roster.selectionRevision, targets, requireCurrent,
+          selectionRevision: roster.selectionRevision, friendSinceMs: roster.friendSinceMs, targets, requireCurrent,
           verifyContactPresencePublisher: roster.verifyContactPresencePublisher,
           async verifyTargets(tx) {
             if (!requireCurrent() || !await roster.verifyPair(tx)) return false;
@@ -801,7 +801,10 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
     return next;
   }
 
-  const files = attachments === undefined ? null : createNativeFriendsDirectFiles({ api, devices, acquireRoute, attachments, clock });
+  const files = attachments === undefined ? null : createNativeFriendsDirectFiles({ api, devices, acquireRoute, attachments, clock,
+    ...(typeof consent.withTextRoster === 'function' && {
+      withGalleryRecipients: (input, work) => withTextRecipients({ ...input, reconcileMissing: false }, work),
+    }) });
   const interactiveOutbox = interactive === undefined ? null
     : createNativeFriendsInteractiveOutbox({ api, devices, acquireRoute, interactive, clock,
       ...(requireCompleteTextRoster && { withRecipients: (input, work) => typeof consent.withTextRoster === 'function'
@@ -831,7 +834,8 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
     }));
   }
   async function readPeerPresence(input) {
-    const { storage, profileId, peerId, pairRevision, friendSinceMs, requireCurrent } = input;
+    const { storage, profileId, peerId, pairRevision, friendSinceMs, requireCurrent, expired } = input;
+    let retirementCurrent;
     return withTextRecipients({ ...input, expectedPairRevision: pairRevision, reconcileMissing: false }, roster => storage.transaction(async tx => {
       if (!requireCurrent() || !await roster.verifyTargets(tx) || typeof roster.verifyContactPresencePublisher !== 'function') return null;
       const state = createContactPresenceState({ verifyPublisher: roster.verifyContactPresencePublisher, clock });
@@ -843,11 +847,19 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
         } }, false);
         if (!scope || !supportsContactPresence(scope.permission)) continue;
         const current = () => requireCurrent() && roster.requireCurrent() && supportsContactPresence(scope.permission);
-        const observation = await state.read(tx, { profileId, deviceId, peerId, peerDeviceId, friendshipEpoch: friendSinceMs,
-          originAuthorization: scope.originAuthorization, recipientAuthorization: scope.recipientAuthorization, requireCurrent: current });
+        const selected = { profileId, deviceId, peerId, peerDeviceId, friendshipEpoch: friendSinceMs,
+          originAuthorization: scope.originAuthorization, recipientAuthorization: scope.recipientAuthorization, requireCurrent: current };
+        if (expired) {
+          if (!await state.retire(tx, selected, expired.observation, expired.at)) continue;
+          retirementCurrent = current;
+          return null;
+        }
+        const observation = await state.read(tx, selected);
         if (observation && current()) return observation;
       }
       return null;
+    }, () => {
+      if (retirementCurrent && !retirementCurrent()) throw new Error('Friends contact presence retirement scope changed');
     }));
   }
   const { outbox: primaryOutbox, ...textPort } = createNativeFriendsDirectOutbox({ api, devices, acquireRoute, textTTL, clock, requireCompleteTextRoster,

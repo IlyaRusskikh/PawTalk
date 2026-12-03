@@ -10,6 +10,7 @@ import firstContactReturn from '../electron/friends-first-contact-return.cjs';
 import history from '../electron/friends-history-service.cjs';
 import gallery from '../electron/friends-gallery-draft.cjs';
 import fileEnvelope from '../electron/dm-file-envelope.cjs';
+import archiveAttachment from '../electron/friends-history-attachment-transfer.cjs';
 import diagnostics from '../electron/friends-relay-diagnostics.cjs';
 import selections from '../electron/friends-relay-selections.cjs';
 import pairs from '../electron/friends-pair-store.cjs';
@@ -1372,7 +1373,7 @@ test('confirmed history projects only display fields from a protected gallery in
   });
   const page = await setup.start().conversation({ peerId: contact.id });
   assert.equal(page.status, 'ready');
-  assert.deepEqual(page.items, [{ ...row, attachmentGroup: { groupId, index: 0, count: 2, caption } }]);
+  assert.deepEqual(page.items, [{ ...row, attachmentGroup: archiveAttachment.projectFriendsGalleryDescriptor(group) }]);
   assert.equal(page.canSendGallery, undefined, 'stock history can display protected records without unlocking gallery composition');
 });
 

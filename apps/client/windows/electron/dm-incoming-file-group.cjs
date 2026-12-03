@@ -1,7 +1,7 @@
 'use strict';
 
 const { copyDMAddress } = require('./dm-message-delivery.cjs');
-const { readDMFileGallery } = require('./dm-file-envelope.cjs');
+const { readDMFileGallery, dmFileManifestDigest } = require('./dm-file-envelope.cjs');
 
 const groups = 'in-file-group';
 const members = 'in-file-group-member';
@@ -12,12 +12,23 @@ const invalid = () => Object.assign(new Error('Incoming Friends attachment group
 
 function memberScope({ address, messageId, manifestDigest, group: input }) {
   const { senderProfileId, senderDeviceId, recipientProfileId } = copyDMAddress(address);
-  if (senderProfileId === recipientProfileId || !id(messageId) || !id(manifestDigest)) throw invalid();
+  return fileGroupScope({ senderProfileId, senderDeviceId, recipientProfileId, messageId, manifestDigest, group: input });
+}
+
+function fileGroupScope({ senderProfileId, senderDeviceId, recipientProfileId, messageId, manifestDigest, group: input }) {
+  if (![senderProfileId, senderDeviceId, recipientProfileId, messageId, manifestDigest].every(id) ||
+      senderProfileId === recipientProfileId) throw invalid();
   const group = input === undefined ? undefined : readDMFileGallery(input);
   if (group && (group.members[group.index].messageId !== messageId || group.members[group.index].manifestDigest !== manifestDigest)) {
     throw invalid();
   }
   return { pair: `${recipientProfileId}.${senderProfileId}`, senderProfileId, senderDeviceId, recipientProfileId, messageId, group };
+}
+
+function archiveScope(manifest, group) {
+  const { originProfileId: senderProfileId, originDeviceId: senderDeviceId, peerProfileId: recipientProfileId, messageId } = manifest.file;
+  return fileGroupScope({ senderProfileId, senderDeviceId, recipientProfileId, messageId,
+    manifestDigest: dmFileManifestDigest(manifest), group });
 }
 
 function groupRecord(senderDeviceId, group) {
@@ -60,6 +71,10 @@ async function readMembership(tx, pair, messageId) {
   }
 }
 
+async function hasDMIncomingFileGroupMember(tx, { senderProfileId, recipientProfileId }, messageId) {
+  return await readMembership(tx, `${recipientProfileId}.${senderProfileId}`, messageId) !== null;
+}
+
 async function checkGroup(tx, scope, saved, allowMissingCaption) {
   const { pair, senderDeviceId, group } = scope;
   if (!saved || saved.senderDeviceId !== senderDeviceId || saved.group.groupId !== group.groupId ||
@@ -79,9 +94,8 @@ async function writeGroup(tx, method, key, senderDeviceId, group) {
 // Run in the authenticated file reservation writer. Reserve every message ID
 // together, but let each file's own history row determine whether it arrived.
 // A conflict throws before the caller can commit the Signal state or file.
-async function stageDMIncomingFileGroup(tx, input) {
-  const scope = memberScope(input);
-  const { pair, senderProfileId, senderDeviceId, recipientProfileId, messageId, group } = scope;
+async function stageGroup(tx, scope, hasLocalAttachment) {
+  const { pair, senderDeviceId, messageId, group } = scope;
   if (!group) {
     if (await readMembership(tx, pair, messageId) !== null) throw invalid();
     return;
@@ -98,9 +112,7 @@ async function stageDMIncomingFileGroup(tx, input) {
   }
 
   for (const member of group.members) {
-    if (await readMembership(tx, pair, member.messageId) !== null || await tx.readIncomingFileLocator({
-      profileId: recipientProfileId, peerId: senderProfileId, messageId: member.messageId,
-    }) !== null) throw invalid();
+    if (await readMembership(tx, pair, member.messageId) !== null || await hasLocalAttachment(member.messageId)) throw invalid();
   }
   await writeGroup(tx, 'insertState', key, senderDeviceId, group);
   const pointer = Buffer.from(group.groupId, 'hex');
@@ -111,10 +123,20 @@ async function stageDMIncomingFileGroup(tx, input) {
   }
 }
 
+function stageDMIncomingFileGroup(tx, input) {
+  const scope = memberScope(input);
+  return stageGroup(tx, scope, messageId => tx.hasIncomingFileHistoryBinding({
+    profileId: scope.recipientProfileId, peerId: scope.senderProfileId, messageId,
+  }));
+}
+
+function stageArchivedFriendsFileGroup(tx, { manifest, group }, hasLocalAttachment) {
+  return stageGroup(tx, archiveScope(manifest, group), hasLocalAttachment);
+}
+
 // History publication and offline reads never accept a v4 file merely because
 // its envelope decodes. They also need the exact protected group reservation.
-async function verifyDMIncomingFileGroup(tx, input) {
-  const scope = memberScope(input);
+async function verifyGroup(tx, scope) {
   const { pair, messageId, group } = scope;
   if (!group) {
     if (await readMembership(tx, pair, messageId) !== null) throw invalid();
@@ -123,4 +145,13 @@ async function verifyDMIncomingFileGroup(tx, input) {
   await checkGroup(tx, scope, await readGroup(tx, `${pair}.${group.groupId}`), false);
 }
 
-module.exports = { stageDMIncomingFileGroup, verifyDMIncomingFileGroup };
+function verifyDMIncomingFileGroup(tx, input) {
+  return verifyGroup(tx, memberScope(input));
+}
+
+function verifyArchivedFriendsFileGroup(tx, { manifest, group }) {
+  return verifyGroup(tx, archiveScope(manifest, group));
+}
+
+module.exports = { stageDMIncomingFileGroup, verifyDMIncomingFileGroup, hasDMIncomingFileGroupMember,
+  stageArchivedFriendsFileGroup, verifyArchivedFriendsFileGroup };

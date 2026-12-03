@@ -8,6 +8,8 @@ const { verifyFriendsFileGalleryCapability } = require('./friends-read-receipt-c
 
 const isId = value => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
 const isTime = value => Number.isSafeInteger(value) && value > 0;
+const routeFields = ['origin', 'relayId', 'generationId', 'tlsFingerprint'];
+const revisionFields = ['digest', 'sendRevision', 'receiveRevision'];
 
 function supportsFiles(mailbox) {
   return mailbox?.supportsAttachmentReferences === true && mailbox.supportsAttachmentResume === true;
@@ -45,11 +47,12 @@ function peerSignalKey(api, encoded) {
 
 // The file policy is supplied only by trusted main. A Relay capability
 // attests its own transport, so it cannot substitute for exact peer support.
-function createNativeFriendsDirectFiles({ api, devices, acquireRoute, attachments, clock = Date.now }) {
+function createNativeFriendsDirectFiles({ api, devices, acquireRoute, withGalleryRecipients, attachments, clock = Date.now }) {
   const { fileTTL, directory, supportsPeer, readGalleryCapability, shouldDownload,
     deferOriginals = false, acceptRecoveryRequests = false } = attachments ?? {};
   if (typeof api?.PublicKey?.deserialize !== 'function' || typeof devices?.get !== 'function' ||
       typeof acquireRoute !== 'function' || !isTime(fileTTL) || typeof directory !== 'function' ||
+      (withGalleryRecipients !== undefined && typeof withGalleryRecipients !== 'function') ||
       typeof supportsPeer !== 'function' || typeof deferOriginals !== 'boolean' || typeof acceptRecoveryRequests !== 'boolean' ||
       (readGalleryCapability !== undefined && typeof readGalleryCapability !== 'function') ||
       (shouldDownload !== undefined && (typeof shouldDownload !== 'function' || deferOriginals)) ||
@@ -110,18 +113,14 @@ function createNativeFriendsDirectFiles({ api, devices, acquireRoute, attachment
     }
   }
 
-  async function resolveTargets({ storage, profileId, peerId, deviceId, peerDeviceId, originAuthorization, pairRevision,
-    gallery = false, signal, requireCurrent }) {
-    if (![profileId, peerId, deviceId, originAuthorization].every(isId) || profileId === peerId || !isTime(pairRevision) ||
-        (peerDeviceId !== undefined && !isId(peerDeviceId)) ||
-        typeof gallery !== 'boolean' || (gallery && !readGalleryCapability) ||
-        typeof storage?.transaction !== 'function' || typeof requireCurrent !== 'function' || !signal || signal.aborted ||
-        requireCurrent() !== true) return null;
-    const lease = await acquireRoute({ profileId, peerId, peerDeviceId, signal, requireCurrent });
+  async function resolveTarget({ storage, profileId, peerId, deviceId, peerDeviceId, originAuthorization, pairRevision,
+    signal, requireCurrent }, roster, expected) {
+    const lease = await acquireRoute({ profileId, peerId, peerDeviceId, signal, requireCurrent, ...(roster && { route: roster.route }) });
     if (!lease) return null;
     let handedOff = false;
     try {
-      const scope = scopeFor(lease, { profileId, peerId, deviceId, peerDeviceId, pairRevision, signal, requireCurrent }, true);
+      const scope = scopeFor(lease, { profileId, peerId, deviceId, peerDeviceId, pairRevision,
+        friendSinceMs: roster?.friendSinceMs, signal, requireCurrent }, true);
       const { transferOptions: relay, mailbox, context, peerDevice, pin } = lease;
       if (!scope || scope.originAuthorization !== originAuthorization || !supportsFiles(mailbox) ||
           relay?.origin !== context.route.origin || relay.expected?.profileId !== profileId || relay.expected.deviceId !== deviceId ||
@@ -131,12 +130,14 @@ function createNativeFriendsDirectFiles({ api, devices, acquireRoute, attachment
       const publicKey = peerSignalKey(api, pin);
       if (!publicKey) return null;
       let supportsGallery;
-      if (gallery) {
-        // This resolver obtains one route. Only a verified singleton roster
-        // makes that selection the complete recipient set for grouped files.
-        if (lease.peerDeviceCount !== 1 || peerDevice?.peerProfileId !== peerId ||
-            peerDevice.deviceId !== scope.peerDeviceId || !isId(peerDevice.rosterHead) ||
-            !scope.requireCurrent()) return null;
+      if (roster) {
+        const matchesRoster = () => lease.peerDeviceCount === roster.targets.length &&
+          lease.localRosterHead === roster.localRosterHead && peerDevice?.peerProfileId === peerId &&
+          peerDevice.deviceId === scope.peerDeviceId && peerDevice.rosterHead === roster.rosterHead &&
+          context.selectionRevision === roster.selectionRevision && pin === expected.pin &&
+          revisionFields.every(field => lease.routeBinding[field] === expected.routeBinding[field]) &&
+          routeFields.every(field => context.route[field] === roster.route[field]);
+        if (!matchesRoster() || !scope.requireCurrent()) return null;
         const selected = Object.freeze({ localProfileId: profileId, localDeviceId: deviceId, peerProfileId: peerId,
           peerDeviceId: scope.peerDeviceId, peerRosterHead: peerDevice.rosterHead, signalPublicKey: pin,
           route: context.route, consentDigest: lease.routeBinding.digest, routeRevision: scope.routeRevision,
@@ -145,7 +146,7 @@ function createNativeFriendsDirectFiles({ api, devices, acquireRoute, attachment
         if (!scope.requireCurrent() || !read || typeof read !== 'object' || Array.isArray(read)) return null;
         const proof = Object.freeze({ ...read });
         const verify = () => {
-          if (!scope.requireCurrent()) return null;
+          if (!matchesRoster() || !scope.requireCurrent()) return null;
           const verified = verifyFriendsFileGalleryCapability({ proof, device: peerDevice, peerProfileId: peerId,
             signalPublicKey: pin, relayId: selected.route.relayId, generationId: selected.route.generationId, nowMs: clock() });
           return verified && scope.requireCurrent() && clock() < verified.expiresAtMs ? verified : null;
@@ -158,17 +159,63 @@ function createNativeFriendsDirectFiles({ api, devices, acquireRoute, attachment
           (supportsGallery && !supportsGallery())) return null;
       // The proof gates each handoff. Renewing it on the same route must
       // still allow the worker to resume the original addressed packet.
-      const expiresAtMs = Math.min(lease.expiresAtMs, clock() + fileTTL);
+      const expiresAtMs = Math.min(lease.expiresAtMs, expected?.expiresAtMs ?? Infinity, clock() + fileTTL);
       if (!isTime(expiresAtMs) || expiresAtMs <= clock()) return null;
       const bindCrypto = createDMSignalBinding({ api, local: { profileId, deviceId, registrationId },
         peer: { profileId: peerId, deviceId: scope.peerDeviceId, publicKey } });
       handedOff = true;
-      return [Object.freeze({ deviceId: scope.peerDeviceId, recipientAuthorization: scope.recipientAuthorization,
+      return Object.freeze({ deviceId: scope.peerDeviceId, recipientAuthorization: scope.recipientAuthorization,
         routeRevision: scope.routeRevision, expiresAtMs, relay, bindCrypto, withCurrent: scope.withCurrent,
         requireCurrent: scope.requireCurrent, supportsRecipient: scope.requireCurrent, release: scope.release,
-        ...(supportsGallery && { supportsGallery }) })];
+        ...(supportsGallery && { supportsGallery }) });
     } finally {
       if (!handedOff) await lease.release?.();
+    }
+  }
+
+  async function resolveTargets(input) {
+    const { storage, profileId, peerId, deviceId, peerDeviceId, originAuthorization, pairRevision,
+      gallery = false, signal, requireCurrent } = input;
+    if (![profileId, peerId, deviceId, originAuthorization].every(isId) || profileId === peerId || !isTime(pairRevision) ||
+        (peerDeviceId !== undefined && !isId(peerDeviceId)) || typeof gallery !== 'boolean' ||
+        typeof storage?.transaction !== 'function' || typeof requireCurrent !== 'function' || !signal || signal.aborted ||
+        requireCurrent() !== true) return null;
+    if (!gallery) {
+      const target = await resolveTarget(input);
+      return target ? [target] : null;
+    }
+    if (!readGalleryCapability || !withGalleryRecipients) return null;
+    const live = () => !signal.aborted && requireCurrent() === true;
+    // Take the complete signed selection under its writer and release it
+    // before acquiring a route, which can enter the same authority locks.
+    const roster = await withGalleryRecipients({ storage, profileId, peerId, expectedPairRevision: pairRevision,
+      signal, requireCurrent: live }, selected => storage.transaction(async tx => {
+      const { localDeviceId, localRosterHead, rosterHead, route, selectionRevision, friendSinceMs, targets } = selected;
+      if (localDeviceId !== deviceId || !isId(localRosterHead) || !isId(rosterHead) || !isTime(selectionRevision) ||
+          !isTime(friendSinceMs) || !route || !Array.isArray(targets) || !targets.length || targets.length > 10 ||
+          targets.some(target => !isId(target?.peerDeviceId) || !isId(target?.routeBinding?.digest) ||
+            ![target.routeBinding.sendRevision, target.routeBinding.receiveRevision, target.expiresAtMs].every(isTime)) ||
+          new Set(targets.map(target => target.peerDeviceId)).size !== targets.length ||
+          (peerDeviceId !== undefined && !targets.some(target => target.peerDeviceId === peerDeviceId)) ||
+          !live() || !selected.requireCurrent() || await selected.verifyTargets(tx) !== true || !selected.requireCurrent() || !live()) return null;
+      return { localRosterHead, rosterHead, route: { ...route }, selectionRevision, friendSinceMs,
+        targets: targets.map(({ peerDeviceId, pin, routeBinding, expiresAtMs }) =>
+          ({ peerDeviceId, pin, routeBinding: { ...routeBinding }, expiresAtMs })) };
+    }));
+    if (!roster || !live()) return null;
+    const targets = [];
+    let handedOff = false;
+    try {
+      for (const expected of roster.targets) {
+        const target = await resolveTarget({ ...input, peerDeviceId: expected.peerDeviceId, requireCurrent: live }, roster, expected);
+        if (!target) return null;
+        targets.push(target);
+      }
+      if (!live() || !targets.every(target => target.requireCurrent() && target.supportsGallery())) return null;
+      handedOff = true;
+      return targets;
+    } finally {
+      if (!handedOff) await Promise.allSettled(targets.map(async target => target.release()));
     }
   }
 

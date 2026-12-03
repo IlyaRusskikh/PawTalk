@@ -91,7 +91,7 @@ async function processFriendsFileOutboxPage({ storage, local, directory, cursor 
         summary.deferred++;
         continue;
       }
-      const gallerySupported = () => !group || deliveryTargets.every(target =>
+      const gallerySupported = () => !group || targets.every(target =>
         target.requireCurrent() === true && target.supportsGallery?.() === true);
       if (group && !await retainFriendsGalleryAudience({ storage, profileId, fileId, cycleId,
         deviceIds: deliveryTargets.map(target => target.deviceId),

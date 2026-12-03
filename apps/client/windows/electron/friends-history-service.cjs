@@ -22,6 +22,7 @@ const { readStoredDMOutgoingFile, readStoredDMOutgoingFileGroup, retryFriendsFil
   require('./dm-outgoing-file-intent.cjs');
 const { DMTransactionalState } = require('./dm-transactional-state.cjs');
 const { projectHistoryAttachment } = require('./dm-history-attachment.cjs');
+const { projectArchivedFriendsGallery, projectFriendsGalleryDescriptor } = require('./friends-history-attachment-transfer.cjs');
 const { readDMFileCaption } = require('./dm-file-envelope.cjs');
 const { maxGalleryFiles } = require('./friends-media-publication.cjs');
 const { maxFriendsThumbnailBytes } = require('./friends-received-file-store.cjs');
@@ -496,6 +497,10 @@ function projectPage(page, includeReceivedAt = false, outgoingMode = false, canR
     if (item.attachment !== undefined) {
       projection.attachment = projectHistoryAttachment(item.attachment);
       if (projection.text !== projection.attachment.name) throw new Error('Invalid Friends attachment text');
+      if (item.historyImported === true && item.attachmentGroup !== undefined &&
+          (projection.attachment.kind === 'image' || projection.attachment.kind === 'video')) {
+        projection.attachmentGroup = projectArchivedFriendsGallery(item.attachmentGroup);
+      }
     }
     if (item.attachmentDownload !== undefined || item.attachmentExpiresAtMs !== undefined ||
         item.attachmentRequestExpiresAtMs !== undefined) {
@@ -3154,6 +3159,15 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     return projectPage(await tx.readIncomingHistory(input), includeReceivedAt, mixed ? 'local' : false);
   }
 
+  async function readHistoryAttachmentGroup(tx, { profileId, peerId }, row) {
+    if (row.attachmentGroup) return row.attachmentGroup;
+    if (typeof tx.getState !== 'function' || (row.attachment?.kind !== 'image' && row.attachment?.kind !== 'video')) return;
+    const selection = { profileId, peerId, messageId: row.messageId };
+    const group = row.direction === 'outgoing' ? await readStoredDMOutgoingFileGroup(tx, selection)
+      : typeof tx.readIncomingFileLocator === 'function' && await readStoredDMIncomingFileGroup(tx, selection);
+    if (group) return projectFriendsGalleryDescriptor(group);
+  }
+
   async function includeProtectedHistory(tx, { profileId, peerId, epoch }, page) {
     if (typeof tx.getState !== 'function') return page;
     const includeInteractive = interactiveHistoryLimits && typeof tx.readInboxActivityHead === 'function';
@@ -3161,13 +3175,8 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     for (const row of page.payload.items) {
       if (!requireCurrent()) break;
       if (row.attachment?.kind === 'image' || row.attachment?.kind === 'video') {
-        const selection = { profileId, peerId, messageId: row.messageId };
-        const group = row.direction === 'outgoing' ? await readStoredDMOutgoingFileGroup(tx, selection)
-          : typeof tx.readIncomingFileLocator === 'function' && await readStoredDMIncomingFileGroup(tx, selection);
-        if (group && requireCurrent()) {
-          row.attachmentGroup = { groupId: group.groupId, index: group.index, count: group.members.length,
-            ...(group.caption !== undefined && { caption: group.caption }) };
-        }
+        const attachmentGroup = await readHistoryAttachmentGroup(tx, { profileId, peerId }, row);
+        if (attachmentGroup && requireCurrent()) row.attachmentGroup = attachmentGroup;
       }
       if (!includeInteractive) continue;
       try {
@@ -3434,6 +3443,15 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
           readHistory: (peerId, cursor, limit, incomingOnly) => readLocalHistory(tx, {
             profileId, peerId, cursor, limit, includeReceivedAt: true, mayRead: () => allowed(epoch),
           }, incomingOnly),
+          readCaption: async (peerId, row) => {
+            try {
+              const group = await readHistoryAttachmentGroup(tx, { profileId, peerId }, row);
+              if (group?.index === 0) return group.caption;
+            } catch (error) {
+              if (!(error instanceof SyntaxError) && !['DM_FILE_QUEUE_UNAVAILABLE', 'DM_FILE_ENVELOPE_INVALID',
+                'DM_INCOMING_FILE_INVALID', 'DM_INCOMING_FILE_GROUP_INVALID'].includes(error?.code)) throw error;
+            }
+          },
         }));
       } else if (directory) {
         const pairs = new FriendsPairStore({ storage: current.store, localProfileId: profileId });
@@ -3978,6 +3996,12 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
           const observation = await exchange.readPresence?.(input);
           if (!usable()) return { status: 'locked' };
           const at = now();
+          if (observation && Number.isSafeInteger(at) && Number.isSafeInteger(observation.expiresAtMs) && at >= observation.expiresAtMs) {
+            // The protected read can have completed before this expiry was observed.
+            // Record the exact old pulse, never a later replacement for the same peer.
+            await exchange.readPresence({ ...input, expired: { observation, at } });
+            if (!usable()) return { status: 'locked' };
+          }
           const presence = observation && ['available', 'away', 'dnd'].includes(observation.mode) &&
             Number.isSafeInteger(observation.expiresAtMs) && observation.expiresAtMs > at
             ? { mode: observation.mode, expiresAtMs: observation.expiresAtMs,

@@ -15,8 +15,7 @@ type ShareStatus = FriendsPeerProfileShareResult['status'] | 'sharing';
 const publicationPollDelayMs = 1000;
 const presenceLabels = { available: 'Готов общаться', away: 'Отошел', dnd: 'Не беспокоить' } as const;
 
-function currentPresence(value: FriendsVisiblePresence | undefined) {
-  const now = Date.now();
+function currentPresence(value: FriendsVisiblePresence | undefined, now: number) {
   return value && Object.hasOwn(presenceLabels, value.mode) &&
     Number.isSafeInteger(value.expiresAtMs) && value.expiresAtMs > now ? value : undefined;
 }
@@ -36,8 +35,10 @@ export function FriendsPeerProfileDialog({ peerId, get, share, getPublication, o
   const [reading, setReading] = useState(true);
   const [shareStatus, setShareStatus] = useState<ShareStatus>();
   const sharing = useRef(false);
+  const retiredExpiry = useRef(0);
   const language = useLanguage();
-  const presence = currentPresence(profile?.status === 'ready' ? profile.presence : undefined);
+  const storedPresence = profile?.status === 'ready' ? profile.presence : undefined;
+  const presence = currentPresence(storedPresence, Math.max(Date.now(), retiredExpiry.current));
 
   useEffect(() => {
     let active = true;
@@ -65,12 +66,24 @@ export function FriendsPeerProfileDialog({ peerId, get, share, getPublication, o
   }, [get, isCurrent, onChanged, onLocked, peerId]);
 
   useEffect(() => {
-    if (!presence) return;
-    const timeout = window.setTimeout(() => setProfile(previous =>
-      previous?.status === 'ready' && previous.presence === presence ? { ...previous, presence: undefined } : previous),
-    Math.min(2_147_483_647, Math.max(0, presence.expiresAtMs - Date.now())));
+    if (!storedPresence) return;
+    function retire(pulse: FriendsVisiblePresence) {
+      if (Number.isSafeInteger(pulse.expiresAtMs)) retiredExpiry.current = Math.max(retiredExpiry.current, pulse.expiresAtMs);
+      setProfile(previous => previous?.status === 'ready' && previous.presence === pulse
+        ? { ...previous, presence: undefined } : previous);
+    }
+    if (!presence) {
+      retire(storedPresence);
+      return;
+    }
+    const remaining = presence.expiresAtMs - Date.now();
+    if (remaining <= 0) {
+      retire(presence);
+      return;
+    }
+    const timeout = window.setTimeout(() => retire(presence), Math.min(2_147_483_647, remaining));
     return () => window.clearTimeout(timeout);
-  }, [presence]);
+  }, [presence, storedPresence]);
 
   useEffect(() => {
     if (shareStatus !== 'queued' || !getPublication) return;

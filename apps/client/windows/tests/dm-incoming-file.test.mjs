@@ -39,7 +39,7 @@ const packet = Buffer.from('opaque attachment fixture');
 const receipt = Buffer.from('opaque durable receipt');
 const query = { profileId: address.recipientProfileId, peerId: address.senderProfileId, messageId: context.messageId };
 
-async function fixture(t, native) {
+async function fixture(t, native, { history = false } = {}) {
   let committed = new Map();
   let pending;
   let beforePersist;
@@ -62,6 +62,10 @@ async function fixture(t, native) {
       pending.set(key, Buffer.from(value));
     },
     remove(key) { pending.delete(key); },
+    ...(history && { listInbox(prefix, before, limit) {
+      return [...pending.keys()].filter(key => key.startsWith(prefix) && (!before || key.slice(prefix.length) < before))
+        .sort().reverse().slice(0, limit).map(key => [key.slice(prefix.length), Buffer.from(pending.get(key))]);
+    } }),
   }, address.recipientProfileId);
   let store = open('initialize');
   t.after(async () => {
@@ -254,11 +258,41 @@ test('a later grouped copy cannot reclassify an existing legacy attachment', asy
   const { firstManifest, first } = twoMemberGroup();
   const legacy = f.operations(address, firstManifest);
   await legacy.accept();
-  await legacy.finish();
   const grouped = f.operations({ ...address, envelopeId: id('0') }, firstManifest, Buffer.of(2), reference, undefined, first);
+  await assert.rejects(grouped.accept(), { code: 'DM_INCOMING_FILE_GROUP_INVALID' });
+  await legacy.finish();
   await assert.rejects(grouped.accept(), { code: 'DM_INCOMING_FILE_GROUP_INVALID' });
   assert.deepEqual(await f.tx(tx => readStoredDMIncomingFile(tx, query)), { address, manifest: firstManifest });
   assert.equal(await f.tx(tx => readStoredDMIncomingFileGroup(tx, query)), null);
+});
+
+test('a gallery and other incoming message kinds cannot claim the same logical member', async t => {
+  const { firstManifest, companion, first, second } = twoMemberGroup();
+  const messageId = companion.file.messageId;
+  const other = { ...address, envelopeId: id('0') };
+  const text = { messageId, text: 'colliding message', digest: digest(packet), receipt };
+  const interactive = Buffer.from(JSON.stringify({ historyRoot: true, scope: { profileId: address.recipientProfileId,
+    peerId: address.senderProfileId, authorProfileId: address.senderProfileId, rootMessageId: messageId } }));
+  const publishInteractive = tx => tx.publishIncomingInteractiveHistory(other, text);
+
+  const galleryFirst = await fixture(t, undefined, { history: true });
+  await galleryFirst.operations(address, firstManifest, packet, reference, undefined, first).accept();
+  await assert.rejects(galleryFirst.tx(tx => tx.saveIncoming(other, text)), /reserved for a file/);
+  await assert.rejects(galleryFirst.tx(async tx => {
+    await tx.reserveIncomingInteractive(other, interactive);
+    await publishInteractive(tx);
+  }), /Conflicting interactive DM history kind/);
+  await galleryFirst.operations(other, companion, Buffer.of(2), reference, undefined, second).accept();
+
+  for (const publish of [tx => tx.saveIncoming(other, text), async tx => {
+    await tx.reserveIncomingInteractive(other, interactive);
+    await publishInteractive(tx);
+  }]) {
+    const messageFirst = await fixture(t, undefined, { history: true });
+    await messageFirst.tx(publish);
+    await assert.rejects(messageFirst.operations(address, firstManifest, packet, reference, undefined, first).accept(),
+      { code: 'DM_INCOMING_FILE_GROUP_INVALID' });
+  }
 });
 
 async function deferFileBytes(t, native) {

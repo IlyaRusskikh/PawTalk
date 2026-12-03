@@ -172,22 +172,28 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
   const handoff = publisher && createPresencePublisherHandoff({ context, profileKey: presenceChange.profileKey, roster: presenceChange.roster, clock });
   const presenceGuard = presenceRequest || activity ? presencePolicy?.assertRequestTransportCurrent : presencePolicy?.assertTransportCurrent;
   const pin = sharedPin !== undefined && createOwnSharedPinTransfer({ storage, context, role, deviceId, options: sharedPin });
-  if (history !== undefined && (!exact(history, ['peerId', 'transferId', 'requireCurrent', ...(history?.attachment ? ['attachment'] : [])]) ||
+  const groupedArchive = history != null && Object.hasOwn(history, 'permitsGalleryArchive');
+  if (history !== undefined && (!exact(history, ['peerId', 'transferId', 'requireCurrent', ...(history?.attachment ? ['attachment'] : []),
+    ...(groupedArchive ? ['permitsGalleryArchive'] : [])]) ||
       !isId(history.peerId) || history.peerId === profileId || !isOperation(history.transferId) ||
-      typeof history.requireCurrent !== 'function')) throw invalid();
+      typeof history.requireCurrent !== 'function' ||
+      (groupedArchive && (!history.attachment || typeof history.permitsGalleryArchive !== 'function')))) throw invalid();
   const requested = history?.attachment;
   if (requested && (!exact(requested, ['direction', 'messageId', ...(role === 'sender' ? ['directory'] : [])]) ||
       !['incoming', 'outgoing'].includes(requested.direction) || !isId(requested.messageId) ||
       (role === 'sender' && (typeof requested.directory !== 'string' || !path.isAbsolute(requested.directory))))) throw invalid();
-  const attachmentScope = requested && Object.freeze({ direction: requested.direction, messageId: requested.messageId });
+  const attachmentScope = requested && Object.freeze({ direction: requested.direction, messageId: requested.messageId,
+    ...(groupedArchive && { gallery: true }) });
   const attachmentDirectory = requested?.directory;
   const historyScope = history && Object.freeze({ profileId, senderDeviceId, recipientDeviceId,
     rosterHead: context.rosterHead, route: context.route, routeRevision: context.routeRevision, expiresAtMs: context.expiresAtMs,
     role, peerId: history.peerId, transferId: history.transferId, ...(attachmentScope && { attachment: attachmentScope }) });
-  const verifyHistory = history?.requireCurrent;
+  const verifyHistory = scope => history.requireCurrent(scope) === true &&
+    (!groupedArchive || history.permitsGalleryArchive(scope) === true);
   const local = { profileId, deviceId };
   const key = pin ? pin.key : [profileId, senderDeviceId, recipientDeviceId, ...(historyScope ? [historyScope.peerId, historyScope.transferId] : []),
-    ...(attachmentScope ? [attachmentScope.direction, attachmentScope.messageId] : [])].join('.');
+    ...(attachmentScope ? [attachmentScope.direction, attachmentScope.messageId] : []),
+    ...(groupedArchive ? ['gallery'] : [])].join('.');
   const outbox = presence ? `own-presence-${presenceChange.kind}-outbox`
     : pin ? 'own-device-pin-outbox' : attachmentScope ? 'own-device-history-file-outbox' : historyScope ? 'own-device-history-outbox' : sent;
   const inbox = presence ? `own-presence-${presenceChange.kind}-inbox`
@@ -294,7 +300,7 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
       const attachment = await captureArchivedFriendsAttachment(tx, { profileId, peerId: historyScope.peerId, ...attachmentScope },
         attachmentDirectory, live(), () => Boolean(live()));
       if (attachment?.status === 'too-large') throw new HistoryTooLarge();
-      if (attachment?.status !== 'captured') return null;
+      if (attachment?.status !== 'captured' || Boolean(attachment.attachment.group) !== groupedArchive) return null;
       const encoded = Buffer.from(JSON.stringify(attachment.attachment));
       try {
         const serialized = encoded.toString('base64url');
@@ -355,6 +361,7 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
         if (encoded.toString('base64url') !== serialized || digest(encoded) !== body.snapshotDigest) throw invalid();
         const scope = { profileId, peerId: historyScope.peerId, ...attachmentScope };
         const attachment = readArchivedFriendsAttachment(scope, JSON.parse(encoded.toString('utf8')));
+        if (Boolean(attachment.group) !== groupedArchive) throw invalid();
         const canonical = Buffer.from(JSON.stringify(attachment));
         try {
           if (!encoded.equals(canonical)) throw invalid();

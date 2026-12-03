@@ -16,7 +16,10 @@ const { encodeStoredReplyReference, decodeStoredReplyReference } = require('./dm
 const { projectHistoryAttachment } = require('./dm-history-attachment.cjs');
 const { maxFileBytes, fileTagBytes } = require('./friends-file-crypto.cjs');
 const { readFriendsHistoryTransferRows, isFriendsChronologicalCursor } = require('./friends-history-transfer.cjs');
-const { readArchivedFriendsAttachment, useArchivedFriendsAttachment, maxArchivedAttachmentBytes } = require('./friends-history-attachment-transfer.cjs');
+const { readArchivedFriendsAttachment, useArchivedFriendsAttachment, maxArchivedAttachmentBytes,
+  projectArchivedFriendsGallery, projectFriendsGalleryDescriptor } =
+  require('./friends-history-attachment-transfer.cjs');
+const { hasDMIncomingFileGroupMember, stageArchivedFriendsFileGroup, verifyArchivedFriendsFileGroup } = require('./dm-incoming-file-group.cjs');
 
 const previewHistoryLimit = 8;
 
@@ -24,7 +27,8 @@ const activeStore = new AsyncLocalStorage();
 const ownedConnections = new WeakSet();
 const maxTextBytes = 64 * 1024;
 const maxImportedHistoryBytes = maxTextBytes + 512;
-const maxImportedAttachmentBytes = Math.ceil(maxArchivedAttachmentBytes * 4 / 3) + 4096;
+const maxImportedAttachmentBytes = Math.ceil(maxArchivedAttachmentBytes * 4 / 3) + 8192;
+const maxImportedGalleryMetadataBytes = 8192;
 const maxEnvelopeBytes = 256 * 1024;
 const maxStateBytes = 1024 * 1024;
 const historyPageLimit = 40;
@@ -345,8 +349,21 @@ function openTransaction(connection, profileId) {
       imported: timeline.imported + importedId,
       attachment: timeline.imported + 'attachment.' + importedId,
       attachmentMetadata: timeline.imported + 'attachment-meta.' + importedId,
+      attachmentGallery: timeline.imported + 'attachment-gallery.' + importedId,
       importedDeleted: timeline.importedDeleted + importedId,
     };
+  }
+
+  // These calls are already in the imported-history transaction's guarded
+  // writer. An own-device history copy must not reserve IDs for live delivery.
+  const archivedGalleryState = {
+    getState: (namespace, key) => read(stateKey(`archive-${namespace}`, key), maxStateBytes),
+    putState: (namespace, key, bytes) => connection.put(stateKey(`archive-${namespace}`, key), blob(bytes, maxStateBytes), false),
+    insertState: (namespace, key, bytes) => connection.put(stateKey(`archive-${namespace}`, key), blob(bytes, maxStateBytes), true),
+  };
+
+  function hasLiveGalleryMember(address, messageId) {
+    return hasDMIncomingFileGroupMember({ getState: (namespace, key) => read(stateKey(namespace, key), 32, 32) }, address, messageId);
   }
 
   async function readVisibleImportedHistory(timeline, direction, messageId) {
@@ -364,12 +381,21 @@ function openTransaction(connection, profileId) {
       throw new Error('Invalid imported DM history row');
     }
     const metadata = await read(keys.attachmentMetadata, 1024);
-    if (metadata === null) return record;
+    const galleryBytes = await read(keys.attachmentGallery, maxImportedGalleryMetadataBytes);
+    if (metadata === null) {
+      if (galleryBytes !== null) throw new Error('Missing archived Friends gallery attachment');
+      return record;
+    }
     const attachment = projectHistoryAttachment(JSON.parse(metadata.toString('utf8')));
     if (record.text !== attachment.name || !Buffer.from(JSON.stringify(attachment)).equals(metadata)) {
       throw new Error('Invalid imported DM attachment metadata');
     }
-    return { ...record, attachment };
+    if (galleryBytes === null) return { ...record, attachment };
+    const attachmentGroup = projectArchivedFriendsGallery(JSON.parse(galleryBytes.toString('utf8')));
+    if (!['image', 'video'].includes(attachment.kind) || !Buffer.from(JSON.stringify(attachmentGroup)).equals(galleryBytes)) {
+      throw new Error('Invalid imported DM gallery metadata');
+    }
+    return { ...record, attachment, attachmentGroup };
   }
 
   async function projectImportedHistory(timeline, owner, peerId, direction, messageId) {
@@ -378,6 +404,7 @@ function openTransaction(connection, profileId) {
     if (record === null) return null;
     const item = { messageId, text: record.text, sequence: null, historyImported: true };
     if (record.attachment) item.attachment = record.attachment;
+    if (record.attachmentGroup) item.attachmentGroup = record.attachmentGroup;
     if (direction === 'outgoing') {
       item.direction = direction;
       item.sentAtMs = record.timeMs;
@@ -400,6 +427,7 @@ function openTransaction(connection, profileId) {
     await connection.remove(keys.imported);
     await connection.remove(keys.attachment);
     await connection.remove(keys.attachmentMetadata);
+    await connection.remove(keys.attachmentGallery);
     await connection.remove((direction === 'outgoing' ? timeline.outgoingBookmark : timeline.incoming.bookmark) + messageId);
     return true;
   }
@@ -1209,7 +1237,8 @@ function openTransaction(connection, profileId) {
         const existing = await read(logical, maxTextBytes);
         const deleted = await read(history.deleted + messageId, 32, 32);
         const marked = await hasInteractiveHistory(marker);
-        if (await read('file.' + logical, 32, 32) !== null || (!marked && (existing || deleted)) ||
+        if (await read('file.' + logical, 32, 32) !== null || await hasLiveGalleryMember(address, messageId) ||
+            (!marked && (existing || deleted)) ||
             (marked && (existing === null) === (deleted === null))) throw new Error('Conflicting interactive DM history kind');
         if (marked) {
           if (existing ? !existing.equals(content) : !deleted.equals(contentDigest(content))) throw new Error('Conflicting interactive DM caption');
@@ -1454,6 +1483,12 @@ function openTransaction(connection, profileId) {
         return item;
       });
     },
+    hasIncomingFileHistoryBinding({ profileId: owner, peerId, messageId }) {
+      const history = unreadKeys(owner, peerId);
+      const logical = history.legacy + identifier(messageId);
+      return run(async () => await connection.get(logical) !== null ||
+        await read('file.' + logical, 32, 32) !== null || await read(history.deleted + messageId, 32, 32) !== null);
+    },
     readIncomingFileLocator({ profileId: owner, peerId, messageId }) {
       const history = unreadKeys(owner, peerId);
       const logical = history.legacy + identifier(messageId);
@@ -1571,7 +1606,8 @@ function openTransaction(connection, profileId) {
         if (await hasInteractiveEnvelope(interactive) || await hasInteractiveHistory(interactiveHistory)) {
           throw new Error('DM incoming envelope reserved for an interactive event');
         }
-        if (await hasIncomingFile(physical) || await connection.get('file.' + logical) !== null) {
+        if (await hasIncomingFile(physical) || await connection.get('file.' + logical) !== null ||
+            await hasLiveGalleryMember(address, messageId)) {
           throw new Error('DM incoming envelope reserved for a file');
         }
         const existing = await read(logical, maxTextBytes);
@@ -1703,9 +1739,11 @@ function openTransaction(connection, profileId) {
               await read(keys.importedDeleted, 1, 1) !== null) return false;
           if (await readVisibleImportedHistory(timeline, direction, messageId)) {
             if (!previous?.equals(record)) throw new Error('Conflicting imported Friends attachment');
+            await verifyArchivedFriendsFileGroup(archivedGalleryState, valid);
             return false;
           }
-          if (previous !== null || await read(keys.attachmentMetadata, 1024) !== null) {
+          if (previous !== null || await read(keys.attachmentMetadata, 1024) !== null ||
+              await read(keys.attachmentGallery, maxImportedGalleryMetadataBytes) !== null) {
             throw new Error('Missing imported Friends attachment row');
           }
           const sealed = Buffer.from(valid.sealed, 'base64url');
@@ -1718,8 +1756,15 @@ function openTransaction(connection, profileId) {
           const metadata = projectHistoryAttachment({
             name: file.originalName, bytes: file.plaintextBytes, mediaType: file.mediaType, kind: file.kind,
           });
+          await stageArchivedFriendsFileGroup(archivedGalleryState, valid, async memberId => {
+            const member = importedHistoryKeys(timeline, direction, memberId);
+            return await connection.get(member.local) !== null || await connection.get(member.imported) !== null;
+          });
+          const gallery = valid.group && projectFriendsGalleryDescriptor(valid.group);
           await connection.put(keys.attachment, blob(record, maxImportedAttachmentBytes), true);
           await connection.put(keys.attachmentMetadata, blob(Buffer.from(JSON.stringify(metadata)), 1024), true);
+          if (gallery) await connection.put(keys.attachmentGallery,
+            blob(Buffer.from(JSON.stringify(gallery)), maxImportedGalleryMetadataBytes), true);
           await connection.put(keys.imported, blob(Buffer.from(JSON.stringify(valid.row)), maxImportedHistoryBytes), true);
           const index = await importedHistoryIndex(timeline);
           await writeImportedHistoryIndex(timeline, index, [...index, importedReference(direction, messageId)].sort());
@@ -1744,11 +1789,13 @@ function openTransaction(connection, profileId) {
           const attachment = readArchivedFriendsAttachment({ profileId: owner, peerId, direction, messageId },
             JSON.parse(data.toString('utf8')));
           const { file } = attachment.manifest;
-          const { attachment: metadata, ...body } = row;
+          const { attachment: metadata, attachmentGroup, ...body } = row;
           if (JSON.stringify(attachment.row) !== JSON.stringify(body) || metadata.name !== file.originalName ||
-              metadata.bytes !== file.plaintextBytes || metadata.mediaType !== file.mediaType || metadata.kind !== file.kind) {
+              metadata.bytes !== file.plaintextBytes || metadata.mediaType !== file.mediaType || metadata.kind !== file.kind ||
+              JSON.stringify(attachment.group && projectFriendsGalleryDescriptor(attachment.group)) !== JSON.stringify(attachmentGroup)) {
             throw new Error('Diverged imported Friends attachment');
           }
+          await verifyArchivedFriendsFileGroup(archivedGalleryState, attachment);
           return attachment;
         } finally {
           data.fill(0);

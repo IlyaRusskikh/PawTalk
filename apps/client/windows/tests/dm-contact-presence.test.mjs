@@ -186,6 +186,29 @@ async function proveContactPresence(open) {
     consent = { ...binding, originAuthorization: id(40), recipientAuthorization: id(41) };
     assert.equal((await send(18, reconnected)).contactPresenceChanged, true);
     assert.deepEqual(await read(), { mode: 'available', lastActivityAtMs: received.lastActivityAtMs, expiresAtMs: reconnected.expiresAtMs });
+
+    const activeScope = { ...scope, ...consent, friendshipEpoch, requireCurrent: () => live };
+    const retire = (observation, observedAt, input = activeScope, guard) =>
+      storage.transaction(tx => contactPresence.retire(tx, input, observation, observedAt), guard);
+    const original = await read();
+    assert.equal(await retire({ ...original }, original.expiresAtMs), false, 'unverified projection is not a storage witness');
+    assert.equal(await retire(original, original.expiresAtMs - 1), false, 'a valid pulse cannot retire early');
+    assert.equal(await retire(original, original.expiresAtMs, { ...activeScope, friendshipEpoch: friendshipEpoch + 1 }), false,
+      'an observation from a previous friendship cannot affect the current binding');
+    const replacement = { ...reconnected, observedAtMs: ++at, lastActivityAtMs: at };
+    assert.equal((await send(22, replacement)).contactPresenceChanged, true);
+    assert.equal(await retire(original, original.expiresAtMs), false, 'a newer observation can share the previous signed deadline');
+    const pending = await read();
+    assert.equal(pending.lastActivityAtMs, replacement.lastActivityAtMs);
+    const observedExpiry = pending.expiresAtMs;
+    await assert.rejects(retire(pending, observedExpiry, activeScope, () => { throw Error('retirement commit interrupted'); }),
+      /retirement commit interrupted/);
+    assert.deepEqual(await read(), pending, 'an interrupted retirement leaves the exact current row intact for retry');
+    assert.equal(await retire(pending, observedExpiry), true, 'trusted later projection can record expiry after a clock rollback');
+    await storage.close();
+    storage = new DMTransactionalState(open('open'), id(3));
+    assert.equal(await read(), null, 'IPC-observed expiry cannot revive after reopen and clock rollback');
+
     friendshipEpoch--;
     consent = binding;
     assert.equal(await read(), null, 'previous friendship cannot revive the new observation');

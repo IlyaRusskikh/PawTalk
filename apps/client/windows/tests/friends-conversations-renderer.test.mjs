@@ -1603,7 +1603,7 @@ async function run() {
     document.activeElement?.textContent === 'Входящие сообщения', 'Success did not refresh from page one or restore history focus');
   check(draftEditor()?.value === unsavedDraft && draftSaves.length === draftBeforeRemove + 1,
     'History refresh discarded or automatically submitted the unsaved draft');
-  await until(() => animationFrames.size && unreadBoundary()?.closest('li')?.textContent.includes(remaining.text),
+  await until(() => animationFrames.size && unreadBoundary()?.nextElementSibling?.textContent.includes(remaining.text),
     'Removing the first unread row did not restore the new unread boundary');
   const markAfterRemove = marks.length;
   repaint();
@@ -3038,7 +3038,7 @@ async function run() {
   await until(() => animationFrames.size, 'Live unread token did not check the viewport');
   repaint();
   await delay(40);
-  check(marks.length === hiddenLiveMark && unreadBoundary()?.closest('li')?.textContent.includes(firstLiveIncoming.text),
+  check(marks.length === hiddenLiveMark && unreadBoundary()?.nextElementSibling?.textContent.includes(firstLiveIncoming.text),
     'Live messages were marked read while the user was viewing older history');
 
   const newestBatch = await request(liveReads, 2, [peerId, liveDeliveryToken, middleCursor]);
@@ -5470,6 +5470,45 @@ async function runFriendsVideoActions() {
   }
 }
 
+async function runFriendsAttachmentGroupUnreadBoundary() {
+  const host = document.body.appendChild(document.createElement('div'));
+  const renderer = createRoot(host);
+  const opens = [];
+  const firstId = 'c'.repeat(64), secondId = 'd'.repeat(64), textId = 'e'.repeat(64);
+  const groupId = 'f'.repeat(64);
+  const caption = 'Caption on the newly received first index';
+  const image = (messageId, name, sequence, index, extra) => ({ messageId, sequence, text:name,
+    attachment:{ name, bytes:64, kind:'image', mediaType:'image/png' },
+    attachmentGroup:{ groupId, index, count:2, ...extra } });
+  const props = { list: () => { throw Error('Unhandled grouped unread list'); },
+    read: () => { throw Error('Unhandled grouped unread history'); }, open:(...args) => deferred(opens, args),
+    runConversationOperation: operation => operation(), onClear: () => () => {} };
+  const timeline = () => host.querySelector('ol.friends-conversations-messages');
+  try {
+    renderer.render(createElement(FriendsConversations, { ...props, notificationTarget:{ peerId, messageId:firstId } }));
+    const opening = await request(opens, 0, [peerId, null]);
+    renderer.render(createElement(FriendsConversations, props));
+    opening.resolve({ status:'ready', peerId, nextCursor:null, unreadFrom:3, items:[
+      image(firstId, 'Unread first index.png', 3, 0, { caption }),
+      { messageId:textId, sequence:2, text:'Read text between gallery members' },
+      image(secondId, 'Read second index.png', 1, 1),
+    ] });
+    const boundary = await until(() => host.querySelector('.friends-conversations-unread'), 'Spanning gallery lost the unread divider');
+    const rows = [...timeline().children];
+    check(rows.length === 4 && rows[2] === boundary && rows[0].classList.contains('friends-attachment-group') &&
+      rows[3].classList.contains('friends-attachment-group'), 'The divider was not a chronological timeline row');
+    check(rows[0].querySelector('li').id.endsWith('incoming:' + secondId) &&
+      rows[1].id.endsWith('incoming:' + textId) && rows[1].textContent.includes('Read text between gallery members') &&
+      rows[3].querySelector('li').id.endsWith('incoming:' + firstId),
+    'Coalescing moved read text or the unread gallery member to the wrong side of the divider');
+    check(!rows[0].textContent.includes(caption) && rows[3].textContent.includes(caption) && timeline().textContent.split(caption).length === 2,
+      'Splitting the displayed gallery duplicated or misplaced its caption');
+  } finally {
+    flushSync(() => renderer.unmount());
+    host.remove();
+  }
+}
+
 async function runFriendsAttachmentGroupHistory() {
   const host = document.body.appendChild(document.createElement('div'));
   const renderer = createRoot(host);
@@ -5505,7 +5544,7 @@ async function runFriendsAttachmentGroupHistory() {
     const rows = [...incoming.querySelector('ol').children];
     check(rows.length === 2 && rows[0].id.endsWith('incoming:' + photoId) && rows[1].id.endsWith('incoming:' + remoteId),
       'A partial gallery lost exact file anchors or did not use declared order');
-    check(incoming.textContent.split(caption).length === 2 && rows[1].querySelector('.friends-conversations-unread') &&
+    check(incoming.textContent.split(caption).length === 2 && incoming.previousElementSibling?.classList.contains('friends-conversations-unread') &&
       outgoing.querySelector('li.friends-outgoing-message [aria-label="Доставлено"]'),
     'Grouping changed the caption, unread boundary or per-file receipt');
     check(host.textContent.includes('Independent timeline row') && !incoming.textContent.includes('Independent timeline row') &&
@@ -5766,7 +5805,7 @@ async function runFriendsLinkPreviewActions() {
 }
 
 const result = document.getElementById('test-result');
-run().then(runInteractiveCardActions).then(runInteractiveCreationForms).then(runFirstContactActions).then(runOwnInvitationActions).then(runPeerProfileActions).then(runFirstDeviceUnavailable).then(runIdentityRecovery).then(runNotificationTargetNavigation).then(runWindowsNotificationAvailability).then(runAuthenticatedTextMutationActions).then(runFriendsTypingLifecycle).then(runSharedPinsActions).then(runFriendsVoiceActions).then(runFriendsVideoActions).then(runFriendsAttachmentGroupHistory).then(runFriendsGalleryComposer).then(runFriendsLinkPreviewActions).then(() => {
+run().then(runInteractiveCardActions).then(runInteractiveCreationForms).then(runFirstContactActions).then(runOwnInvitationActions).then(runPeerProfileActions).then(runFirstDeviceUnavailable).then(runIdentityRecovery).then(runNotificationTargetNavigation).then(runWindowsNotificationAvailability).then(runAuthenticatedTextMutationActions).then(runFriendsTypingLifecycle).then(runSharedPinsActions).then(runFriendsVoiceActions).then(runFriendsVideoActions).then(runFriendsAttachmentGroupHistory).then(runFriendsAttachmentGroupUnreadBoundary).then(runFriendsGalleryComposer).then(runFriendsLinkPreviewActions).then(() => {
   result.textContent = 'FRIENDS_RENDERER_PASS';
 }, error => {
   result.textContent = 'FRIENDS_RENDERER_FAIL: ' + error.message;

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -15,6 +16,7 @@ import { createElement } from 'react';
 import { flushSync } from 'react-dom';
 import { createRoot } from 'react-dom/client';
 import { FriendsDeviceRoster } from '/src/FriendsDeviceRoster.tsx';
+import { FriendsPeerProfileDialog } from '/src/FriendsPeerProfileDialog.tsx';
 import { initializeLanguage } from '/src/i18n.ts';
 initializeLanguage('ru');
 const profileId = 'a'.repeat(64), localId = 'b'.repeat(64), peer = 'c'.repeat(64), rosterHead = 'd'.repeat(64);
@@ -107,20 +109,62 @@ async function exercise() {
   (await wait(() => approvals[1], 'No exact approval')).resolve({status:'confirmed'});
   await wait(() => visible('Изменение статуса подтверждено.'), 'Confirmation result missing');
 }
-exercise().then(() => { document.querySelector('#result').textContent = 'PASS'; },
-  error => { document.querySelector('#result').textContent = 'FAIL: ' + error.message; });
+async function exerciseContactExpiry() {
+  const originalNow = Date.now;
+  const initial = originalNow();
+  let now = initial;
+  let reads = 0;
+  let result = { status:'ready', presence:{mode:'available', lastActivityAtMs:initial-1000, expiresAtMs:initial+60_000} };
+  const updates = new Set();
+  const props = { peerId:peer, get:async () => { reads++; return result; }, share:async () => ({status:'unavailable'}),
+    isCurrent:() => true, onClose:() => {}, onLocked:() => { throw Error('Unexpected lock'); },
+    onChanged(callback) { updates.add(callback); return () => updates.delete(callback); } };
+  const render = () => flushSync(() => root.render(createElement(FriendsPeerProfileDialog, props)));
+  try {
+    Date.now = () => now;
+    render();
+    await wait(() => visible('Готов общаться'), 'The valid pulse did not display');
+    now = result.presence.expiresAtMs + 1;
+    render();
+    await wait(() => !visible('Готов общаться'), 'A rendered expired pulse stayed visible');
+    now = initial + 1;
+    render();
+    check(reads === 1 && !visible('Готов общаться'), 'Clock rollback revived a retired cached pulse');
+
+    for (const refresh of updates) refresh();
+    await wait(() => reads === 2, 'The same-scope refresh did not run');
+    await new Promise(resolve => setTimeout(resolve, 20));
+    check(!visible('Готов общаться'), 'A repeated observation revived the retired pulse');
+
+    result = { status:'ready', presence:{ mode:'away', lastActivityAtMs:null, expiresAtMs:initial+61_000 } };
+    for (const refresh of updates) refresh();
+    await wait(() => visible('Отошел'), 'A newer current pulse was also retired');
+  } finally { Date.now = originalNow; }
+}
+function finish(text) {
+  document.querySelector('#result').textContent = text;
+  return fetch('/own-presence-review-result', { method:'POST', body:text });
+}
+exercise().then(exerciseContactExpiry).then(() => finish('PASS'), error => finish('FAIL: ' + error.message));
 </script></body></html>`;
 
-test('author reviews and cancels an exact device presence request in the protected roster modal', {
-  skip: !chromium && 'Set PAWTALK_CHROMIUM_EXE to an installed Chromium browser', timeout: 15_000,
+test('protected presence review stays scoped and expired contact pulses do not revive on clock rollback', {
+  skip: !chromium && 'Set PAWTALK_CHROMIUM_EXE to an installed Chromium browser', timeout: 45_000,
 }, async () => {
   const { createServer } = await import('vite');
   const directory = await mkdtemp(path.join(tmpdir(), 'pawtalk-own-presence-review-'));
+  const finished = Promise.withResolvers();
   const server = await createServer({ configFile: path.join(app, 'vite.config.ts'), cacheDir: path.join(directory, 'cache'),
     server: { host: '127.0.0.1', port: 0, ws: false }, plugins: [{
       name: 'own-presence-review-renderer-fixture',
       configureServer(vite) {
         vite.middlewares.use((request, response, next) => {
+          if (request.method === 'POST' && request.url === '/own-presence-review-result') {
+            let result = '';
+            request.setEncoding('utf8').on('data', part => { result += part; });
+            request.once('end', () => { response.end(); finished.resolve(result); });
+            return;
+          }
           if (request.url !== route) return next();
           vite.transformIndexHtml(route, fixture).then(html => {
             response.setHeader('Content-Type', 'text/html; charset=utf-8');
@@ -129,23 +173,21 @@ test('author reviews and cancels an exact device presence request in the protect
         });
       },
     }] });
+  let browser, closed, deadline;
   try {
     await server.listen(0);
     const { port } = server.httpServer.address();
-    const output = await new Promise((resolve, reject) => {
-      const browser = spawn(chromium, ['--headless=new', '--disable-gpu', '--disable-background-networking', '--disable-sync',
-        '--no-first-run', '--no-proxy-server', '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1',
-        '--user-data-dir=' + path.join(directory, 'profile'), '--dump-dom', '--virtual-time-budget=9000',
-        'http://127.0.0.1:' + port + route], { windowsHide: true });
-      let html = '';
-      browser.stdout.setEncoding('utf8').on('data', data => { html += data; });
-      browser.stderr.resume();
-      const deadline = setTimeout(() => { browser.kill(); reject(Error('Chromium timed out')); }, 12_000);
-      browser.once('error', error => { clearTimeout(deadline); reject(error); });
-      browser.once('close', code => { clearTimeout(deadline); code === 0 ? resolve(html) : reject(Error('Chromium exit ' + code)); });
-    });
-    assert.equal(output.match(/<output id="result">([^<]*)<\/output>/)?.[1], 'PASS');
+    browser = spawn(chromium, ['--headless=new', '--disable-gpu', '--disable-background-networking', '--disable-sync',
+      '--no-first-run', '--no-proxy-server', '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1',
+      '--user-data-dir=' + path.join(directory, 'profile'), 'http://127.0.0.1:' + port + route], { windowsHide: true, stdio: 'ignore' });
+    closed = once(browser, 'close');
+    const result = await Promise.race([finished.promise, closed.then(([code]) => { throw Error('Chromium exited: ' + code); }),
+      new Promise((_, reject) => { deadline = setTimeout(() => reject(Error('Chromium did not report the fixture result')), 30_000); })]);
+    assert.equal(result, 'PASS');
   } finally {
+    clearTimeout(deadline);
+    browser?.kill();
+    await closed?.catch(() => {});
     await server.close();
     await rm(directory, { recursive: true, force: true, maxRetries: 4 });
   }

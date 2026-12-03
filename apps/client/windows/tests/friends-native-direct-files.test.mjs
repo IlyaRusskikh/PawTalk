@@ -23,8 +23,11 @@ class PublicKey {
 function fixture(t, local = sender, peer = recipient, sendRevision = 17, receiveRevision = 21, acceptRecoveryRequests = false,
   gallery = {}) {
   const control = new AbortController();
+  const defaultPin = Buffer.concat([Buffer.of(5), Buffer.alloc(32, 3)]).toString('base64url');
+  const localRosterHead = id('b');
   const state = { time: at, allowed: true, authorized: true, current: true, digest, route, sendRevision, receiveRevision, pairRevision: 2,
-    peerDevice: gallery.peerDevice, peerDeviceCount: gallery.peerDeviceCount };
+    peerDevice: gallery.peerDevice, peerDeviceCount: gallery.peerDeviceCount, rosterHeld: false, rosterValid: true, missingDevice: undefined,
+    mutateLease: value => value };
   const calls = [];
   const media = resolve('protected-fixture', 'media');
   const routeWithPin = { origin: route.origin, expected: { profileId: local.profileId, deviceId: local.deviceId,
@@ -34,12 +37,13 @@ function fixture(t, local = sender, peer = recipient, sendRevision = 17, receive
   const mailbox = { supportsAttachmentReferences: true, supportsAttachmentResume: true };
   let guarded = false;
   const release = t.mock.fn();
-  function lease() {
+  function lease(member = state.peerDevice) {
     return { context: { localProfileId: local.profileId, localDeviceId: local.deviceId, peerProfileId: peer.profileId,
-      peerDeviceId: peer.deviceId, route: state.route, pairRevision: state.pairRevision, friendSinceMs: at - 100 },
+      peerDeviceId: member?.deviceId ?? peer.deviceId, route: state.route, pairRevision: state.pairRevision, friendSinceMs: at - 100,
+      selectionRevision: 1 },
     routeBinding: { digest: state.digest, sendRevision: state.sendRevision, receiveRevision: state.receiveRevision },
-    pin: Buffer.concat([Buffer.of(5), Buffer.alloc(32, 3)]).toString('base64url'), expiresAtMs: at + 45_000,
-    peerDevice: state.peerDevice, peerDeviceCount: state.peerDeviceCount,
+    pin: member?.pin ?? defaultPin, expiresAtMs: at + 45_000, localRosterHead,
+    peerDevice: member, peerDeviceCount: state.peerDeviceCount,
     mailbox, transferOptions: routeWithPin, requireCurrent: () => state.current, async withCurrent(work) {
       if (!state.current || !state.authorized) return null;
       assert.equal(guarded, false);
@@ -50,13 +54,31 @@ function fixture(t, local = sender, peer = recipient, sendRevision = 17, receive
   const native = createNativeFriendsDirectFiles({ api: { PublicKey, ProtocolAddress: { new() { return {}; } } },
     devices: { get: async profileId => profileId === local.profileId ? local : null },
     async acquireRoute(input) {
+      assert.equal(state.rosterHeld, false, 'route lookup must not reenter held roster authority');
       calls.push(input);
-      return { ...lease(), ...(input.localOnly && { mailbox: undefined, transferOptions: undefined }) };
-    }, attachments: { fileTTL: 30_000, acceptRecoveryRequests, directory: profileId => profileId === local.profileId ? media : null,
+      if (state.missingDevice && state.missingDevice === input.peerDeviceId) return null;
+      const member = gallery.siblings?.find(item => item.deviceId === input.peerDeviceId);
+      return state.mutateLease({ ...lease(member), ...(input.localOnly && { mailbox: undefined, transferOptions: undefined }) });
+    }, ...(gallery.readGalleryCapability && { async withGalleryRecipients(input, work) {
+      assert.equal(input.expectedPairRevision, state.pairRevision);
+      assert.equal(input.peerId, peer.profileId);
+      state.rosterHeld = true;
+      try {
+        return await work({ localDeviceId: local.deviceId, localRosterHead, rosterHead: state.peerDevice.rosterHead, route: state.route,
+          selectionRevision: 1, friendSinceMs: at - 100, requireCurrent: () => input.requireCurrent(),
+          verifyTargets: () => state.rosterValid && state.rosterHeld,
+          targets: [state.peerDevice, ...(gallery.siblings ?? [])].map(member => ({ peerDeviceId: member.deviceId,
+            pin: member.pin ?? defaultPin, expiresAtMs: at + 45_000,
+            routeBinding: { digest: state.digest, sendRevision: state.sendRevision, receiveRevision: state.receiveRevision } })),
+        });
+      } finally { state.rosterHeld = false; }
+    } }),
+    attachments: { fileTTL: 30_000, acceptRecoveryRequests, directory: profileId => profileId === local.profileId ? media : null,
       readGalleryCapability: gallery.readGalleryCapability,
       supportsPeer(scope) {
+        assert.ok([peer.deviceId, ...(gallery.siblings ?? []).map(member => member.deviceId)].includes(scope.peerDeviceId));
         assert.deepEqual(scope, { localProfileId: local.profileId, localDeviceId: local.deviceId,
-          peerProfileId: peer.profileId, peerDeviceId: peer.deviceId, route: state.route, consentDigest: state.digest });
+          peerProfileId: peer.profileId, peerDeviceId: scope.peerDeviceId, route: state.route, consentDigest: state.digest });
         return state.allowed;
       } }, clock: () => state.time });
   const storage = { transaction: work => work({ async getState(namespace, key) {
@@ -140,7 +162,7 @@ test('a recovery route must authorize the exact requesting device', async t => {
   await target.release();
 });
 
-test('a gallery needs one verified roster target and a live, exact signed gallery capability', async t => {
+test('a gallery needs the complete verified roster and a live, exact signed gallery capability', async t => {
   const { privateKey: devicePrivateKey, publicKey } = generateKeyPairSync('ed25519');
   const deviceKey = publicKey.export({ format: 'jwk' }).x;
   const deviceId = createHash('sha256').update(Buffer.from(deviceKey, 'base64url')).digest('hex');
@@ -216,6 +238,67 @@ test('the receive adapter supplies its own sealed-file authority only for enable
   assert.equal(incoming.mayReceive(), false);
   assert.equal(enabled.receive(), null);
   await local.release();
+});
+
+test('gallery routing rejects missing siblings, changed exact leases, and mixed protocol support without returning a partial set', async t => {
+  const rosterHead = id('c');
+  function member() {
+    const { privateKey, publicKey } = generateKeyPairSync('ed25519');
+    const deviceKey = publicKey.export({ format: 'jwk' }).x;
+    const deviceId = createHash('sha256').update(Buffer.from(deviceKey, 'base64url')).digest('hex');
+    return { peerProfileId: recipient.profileId, deviceId, deviceKey, rosterHead, expiresAtMs: at + 50_000, privateKey };
+  }
+  const a = member(), b = member();
+  const signers = new Map([[a.deviceId, a.privateKey], [b.deviceId, b.privateKey]]);
+  let unsupported;
+  const seen = [];
+  const f = fixture(t, sender, { profileId: recipient.profileId, deviceId: a.deviceId }, 17, 21, false, {
+    peerDevice: a, peerDeviceCount: 2, siblings: [b],
+    readGalleryCapability({ peerDeviceId, peerRosterHead, signalPublicKey, route: proofRoute }) {
+      seen.push(peerDeviceId);
+      if (peerDeviceId === unsupported) return null;
+      return signFriendsFileGalleryCapability({ profileId: recipient.profileId, deviceId: peerDeviceId, rosterHead: peerRosterHead,
+        signalPublicKey, relayId: proofRoute.relayId, generationId: proofRoute.generationId, issuedAtMs: at, expiresAtMs: at + 20_000,
+        devicePrivateKey: signers.get(peerDeviceId) });
+    },
+  });
+  const local = await f.enqueue();
+  await local.release();
+  const resolveGallery = (peerDeviceId) => f.targets(local.originAuthorization, peerDeviceId, true);
+  f.state.rosterValid = false;
+  assert.equal(await resolveGallery(), null);
+  assert.deepEqual(seen, [], 'invalid protected snapshot never opens transport or reads a proof');
+  f.state.rosterValid = true;
+  f.state.missingDevice = b.deviceId;
+  let releases = f.release.mock.callCount();
+  assert.equal(await resolveGallery(), null);
+  assert.equal(f.release.mock.callCount(), releases + 1, 'release the first held route when its sibling is missing');
+  f.state.missingDevice = undefined;
+
+  for (const change of [
+    lease => ({ ...lease, localRosterHead: id('d') }),
+    lease => ({ ...lease, peerDevice: { ...lease.peerDevice, rosterHead: id('d') } }),
+    lease => ({ ...lease, context: { ...lease.context, selectionRevision: 2 } }),
+    lease => ({ ...lease, context: { ...lease.context, friendSinceMs: at - 101 } }),
+    lease => ({ ...lease, routeBinding: { ...lease.routeBinding, receiveRevision: 22 } }),
+    lease => ({ ...lease, pin: Buffer.concat([Buffer.of(5), Buffer.alloc(32, 4)]).toString('base64url') }),
+    lease => ({ ...lease, peerDeviceCount: 3 }),
+  ]) {
+    f.state.mutateLease = lease => lease.context.peerDeviceId === b.deviceId ? change(lease) : lease;
+    releases = f.release.mock.callCount();
+    assert.equal(await resolveGallery(), null);
+    assert.equal(f.release.mock.callCount(), releases + 2, 'release both leases on incompatible snapshots');
+  }
+  f.state.mutateLease = lease => lease;
+  unsupported = b.deviceId;
+  assert.equal(await resolveGallery(a.deviceId), null, 'addressed recovery cannot bypass proof of the complete roster');
+  unsupported = undefined;
+  assert.equal(await resolveGallery(id('d')), null, 'outdated recovery address cannot become a new audience');
+  const targets = await resolveGallery(a.deviceId);
+  assert.deepEqual(targets.map(target => target.deviceId), [a.deviceId, b.deviceId]);
+  assert.ok(targets.every(target => target.supportsGallery()));
+  await Promise.all(targets.map(target => target.release()));
+  assert.ok(targets.every(target => !target.supportsGallery()));
 });
 
 test('a newly authorized Relay creates a fresh transport binding for the same sealed file and friendship', async t => {

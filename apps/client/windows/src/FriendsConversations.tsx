@@ -2626,9 +2626,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
                     {t('Не удалось повторить отправку сообщения.')}
                   </p>}
               </li>;
-              const unreadBoundary = view.kind === 'conversation' && item.sequence === view.unreadFrom;
               return <li key={key} id={rowId} {...contextHandlers} dir="auto">
-                {unreadBoundary && <div className="friends-conversations-unread">{t('Новые сообщения')}</div>}
                 {sharedPin}{quote}
                 {body}
                 {replyAction}
@@ -2641,20 +2639,36 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
                 </button>}
               </li>;
             };
-            const displayed = new Set<string>();
             const ordered = view.kind === 'conversation' ? [...view.items].reverse() : view.items;
-            return ordered.map(item => {
-              const groupKey = attachmentGroupKey(item);
-              const group = groupKey ? attachmentGroups.get(groupKey) : undefined;
-              if (!group || !groupKey) return renderHistoryItem(item);
-              if (displayed.has(groupKey)) return null;
-              displayed.add(groupKey);
-              const caption = group[0].attachmentGroup?.index === 0 ? group[0].attachmentGroup?.caption : undefined;
-              return <li className="friends-attachment-group" key={groupKey}>
-                {caption && <div className="member-message-text" dir="auto"><MessageText text={caption} allowRemotePreview={false}/></div>}
-                <ol className="friends-conversations-messages">{group.map(renderHistoryItem)}</ol>
-              </li>;
-            });
+            const boundary = view.kind === 'conversation' && view.unreadFrom != null
+              ? ordered.findIndex(item => item.sequence === view.unreadFrom) : -1;
+            const renderedGroups = new Set<string>();
+            function renderInterval(items: readonly HistoryItem[]) {
+              const keys = boundary >= 0 ? new Set(items.map(historyKey)) : undefined;
+              const displayed = new Set<string>();
+              return items.map(item => {
+                const groupKey = attachmentGroupKey(item);
+                const group = groupKey ? attachmentGroups.get(groupKey) : undefined;
+                if (!group || !groupKey) return renderHistoryItem(item);
+                if (displayed.has(groupKey)) return null;
+                displayed.add(groupKey);
+                const key = renderedGroups.has(groupKey) ? groupKey + ':continuation' : groupKey;
+                renderedGroups.add(groupKey);
+                // A gallery can straddle read and unread history. Keep each
+                // part on its side without moving the divider into the card.
+                const members = keys ? group.filter(member => keys.has(historyKey(member))) : group;
+                const first = members[0].attachmentGroup;
+                const caption = first?.index === 0 ? first.caption : undefined;
+                return <li className="friends-attachment-group" key={key}>
+                  {caption && <div className="member-message-text" dir="auto"><MessageText text={caption} allowRemotePreview={false}/></div>}
+                  <ol className="friends-conversations-messages">{members.map(renderHistoryItem)}</ol>
+                </li>;
+              });
+            }
+            if (boundary < 0) return renderInterval(ordered);
+            return [...renderInterval(ordered.slice(0, boundary)),
+              <li className="friends-conversations-unread" key="unread-boundary">{t('Новые сообщения')}</li>,
+              ...renderInterval(ordered.slice(boundary))];
           })()}</ol>}
         </>}
         {view.status === 'loading' && <p role="status">{t('Загружаем историю…')}</p>}

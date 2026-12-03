@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import history from '../electron/friends-history-service.cjs';
+import fileEnvelope from '../electron/dm-file-envelope.cjs';
 
 const { createFriendsHistoryService } = history;
 const id = digit => digit.repeat(64);
@@ -12,7 +13,7 @@ const incoming = { messageId: id('1'), text: 'Received https://pawtalk.invalid/e
 const outgoing = { messageId: id('2'), text: 'Sent https://pawtalk.invalid/example', sequence: null, sentAtMs: 130, direction: 'outgoing' };
 const pagination = values => ({ items: values, nextCursor: null });
 
-function setup(t, perPeer) {
+function setup(t, perPeer, state = new Map()) {
   const conventional = t.mock.fn(async ({ peerId }) => pagination((perPeer.get(peerId) ?? []).filter(item => item.direction === undefined)));
   const timelines = t.mock.fn(async ({ peerId, cursor, limit, localOnly }) => {
     assert.equal(localOnly, true);
@@ -21,6 +22,7 @@ function setup(t, perPeer) {
     return { items: rows.slice(0, limit), nextCursor };
   });
   const tx = {
+    async getState(namespace, key) { return state.get(`${namespace}/${key}`) ?? null; },
     readIncomingHistory: conventional,
     readConversationTimeline: timelines,
     async listIncomingConversations({ cursor, limit }) {
@@ -99,4 +101,46 @@ test('attachment filters compose with local text, dates and exact sender, and bi
     assert.deepEqual(await search(invalid), { status: 'invalid-request' });
   }
   assert.deepEqual(await search('image', { filters: { mediaType: 'image/png' } }), { status: 'invalid-request' });
+});
+
+test('gallery caption search uses the exact protected lead row and retains filename and filter behavior', async t => {
+  const caption = 'Галерея на закате https://pawtalk.invalid/gallery';
+  const photo = { ...outgoing, text: 'Lead.png', attachment: { name: 'Lead.png', bytes: 10, mediaType: 'image/png', kind: 'image' } };
+  const video = { ...outgoing, messageId: id('3'), text: 'Member.mp4',
+    attachment: { name: 'Member.mp4', bytes: 12, mediaType: 'video/mp4', kind: 'video' } };
+  const foreign = { ...photo, messageId: id('4'), attachmentGroup: { groupId: id('e'), index: 0, count: 2, caption: 'Untrusted caption' } };
+  const state = new Map();
+  const members = [photo, video].map(row => ({ messageId: row.messageId, manifestDigest: id('a') }));
+  for (const [index, row] of [photo, video].entries()) {
+    const fileId = id(index === 0 ? 'c' : 'd');
+    const group = fileEnvelope.readDMFileGallery({ groupId: id('e'), index, members,
+      captionDigest: fileEnvelope.dmFileCaptionDigest(caption), ...(index === 0 && { caption }) });
+    state.set(`dm-outgoing-file-locator/${profileId}.${peer}.${row.messageId}`, Buffer.from(fileId, 'hex'));
+    state.set(`dm-outgoing-file-intent/${profileId}.${fileId}`, Buffer.from(JSON.stringify({ deviceId: id('6'),
+      originAuthorization: id('7'), peerId: peer, pairRevision: 1, messageId: row.messageId, sentAtMs: 130, attempts: [], group })));
+  }
+  const { service } = setup(t, new Map([[peer, [video, photo, foreign]], [otherPeer, [photo]]]), state);
+  const search = (query, filters = {}) => service.search({ peerId: null, query, cursor: null, filters: { ...defaultFilters, ...filters } });
+  const captionHit = { peerId: peer, direction: 'outgoing', messageId: photo.messageId, sequence: null, sentAtMs: 130, text: caption };
+  assert.deepEqual((await search('НА ЗАКАТЕ')).items, [captionHit]);
+  assert.deepEqual((await search('', { linksOnly: true, attachmentKind: 'image', senderId: profileId, fromMs: 130 })).items, [captionHit]);
+  assert.deepEqual((await search('закате', { attachmentKind: 'video' })).items, []);
+  assert.deepEqual((await search('закате', { toMs: 130 })).items, []);
+  assert.deepEqual((await search('Untrusted caption')).items, []);
+  assert.deepEqual((await search('member.mp4')).items.map(item => [item.messageId, item.text]), [[video.messageId, video.text]]);
+
+  state.set(`dm-outgoing-file-locator/${profileId}.${peer}.${photo.messageId}`, Buffer.alloc(1));
+  assert.deepEqual((await search('закате')).items, []);
+  assert.deepEqual((await search('lead.png')).items.map(item => item.text), ['Lead.png', 'Lead.png', 'Lead.png']);
+});
+
+test('search includes an imported protected gallery caption in the incoming lead row', async t => {
+  const caption = 'Imported gallery caption';
+  const row = { ...incoming, text: 'Archive.png', historyImported: true,
+    attachment: { name: 'Archive.png', bytes: 10, mediaType: 'image/png', kind: 'image' },
+    attachmentGroup: { groupId: id('e'), index: 0, count: 2, caption } };
+  const { service } = setup(t, new Map([[peer, [row]]]));
+  const page = await service.search({ peerId: peer, query: 'gallery caption', cursor: null,
+    filters: { ...defaultFilters, senderId: peer, attachmentKind: 'image' } });
+  assert.deepEqual(page, { status: 'ready', items: [{ ...incoming, text: caption, peerId: peer }], nextCursor: null });
 });
