@@ -33,6 +33,7 @@ export function FriendsPeerProfileDialog({ peerId, get, share, getPublication, o
   onLocked(): void;
 }) {
   const [profile, setProfile] = useState<FriendsPeerProfileResult>();
+  const [reading, setReading] = useState(true);
   const [shareStatus, setShareStatus] = useState<ShareStatus>();
   const sharing = useRef(false);
   const language = useLanguage();
@@ -44,6 +45,7 @@ export function FriendsPeerProfileDialog({ peerId, get, share, getPublication, o
     async function read() {
       if (!active || !isCurrent()) return;
       const request = ++generation;
+      setReading(true);
       setProfile(previous => previous?.status === 'ready' && previous.presence
         ? { ...previous, presence: undefined } : previous);
       try {
@@ -53,6 +55,8 @@ export function FriendsPeerProfileDialog({ peerId, get, share, getPublication, o
         else setProfile(result);
       } catch {
         if (active && request === generation && isCurrent()) setProfile({ status: 'unavailable' });
+      } finally {
+        if (active && request === generation && isCurrent()) setReading(false);
       }
     }
     void read();
@@ -127,11 +131,13 @@ export function FriendsPeerProfileDialog({ peerId, get, share, getPublication, o
       {details.bio && <div><strong>{t('О себе в Paw')}</strong><p><bdi dir="auto">{details.bio}</bdi></p></div>}
       {details.customStatus && <div><strong>{t('Текст статуса')}</strong><p><bdi dir="auto">{details.customStatus}</bdi></p></div>}
     </div> : !presence && <p role="status">{t(profile ? 'Профиль друга пока недоступен.' : 'Загружаем профиль друга…')}</p>}
-    {presence && <div>
-      <p>{t(presenceLabels[presence.mode])}</p>
-      {showActivity && <p>{t('Последняя активность')} <time dateTime={new Date(lastActive).toISOString()}>
-        {new Date(lastActive).toLocaleString(language === 'ru' ? 'ru-RU' : 'en-US')}</time></p>}
-    </div>}
+    <div aria-live="polite">
+      {presence ? <>
+        <p>{t(presenceLabels[presence.mode])}</p>
+        {showActivity && <p>{t('Последняя активность')} <time dateTime={new Date(lastActive).toISOString()}>
+          {new Date(lastActive).toLocaleString(language === 'ru' ? 'ru-RU' : 'en-US')}</time></p>}
+      </> : !reading && profile && <p>{t('Статус недоступен')}</p>}
+    </div>
     <p>{t('Поделиться с другом именем, аватаром, описанием и текстом статуса из вашего профиля Paw.')}</p>
     {feedback && <p role="status">{feedback}</p>}
     {shareStatus === 'unavailable' && <p role="alert">{t('Не удалось поделиться профилем. Попробуйте ещё раз.')}</p>}

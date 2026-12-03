@@ -33,7 +33,7 @@ const unavailable = { status: 'unavailable' };
 const queued = { status: 'staged', revision: 1, delivery: 'queued' };
 const namespaces = { publication: 'dm-friends-profile-outbox', packet: 'dm-friends-profile-ciphertext' };
 
-function openStorage(file) {
+function openStorage(file, hooks = {}) {
   const db = new DatabaseSync(file);
   db.exec('CREATE TABLE IF NOT EXISTS records (key TEXT PRIMARY KEY, value BLOB NOT NULL) STRICT');
   const get = db.prepare('SELECT value FROM records WHERE key = ?');
@@ -45,7 +45,10 @@ function openStorage(file) {
     commit() { db.exec('COMMIT'); },
     rollback() { db.exec('ROLLBACK'); },
     get(key) { const row = get.get(key); return row ? Buffer.from(row.value) : null; },
-    put(key, bytes, insertOnly) { (insertOnly ? insert : put).run(key, bytes); },
+    put(key, bytes, insertOnly) {
+      (insertOnly ? insert : put).run(key, bytes);
+      hooks.afterPut?.(key);
+    },
     remove(key) { remove.run(key); },
     close() { db.close(); },
   }, profileId);
@@ -449,4 +452,74 @@ test('aggregate contact activity needs exact local roster evidence, caps disclos
   assert.deepEqual(await stage('3', 2), unavailable);
   assert.deepEqual(await contact.processPage(f.scope()), { retry: false, nextAfter: null });
   assert.equal(remote.seen.length, 3, 'expiry excludes an old queued publication');
+});
+
+test('aggregate contact expiry survives reopen and clock rollback without losing the publication revision', async t => {
+  for (const observer of ['progress', 'worker scan', 'stage without evidence', 'rolled-back stage', 'protected handoff']) {
+    await t.test(observer, async t => {
+      const directory = await mkdtemp(path.join(tmpdir(), 'pawtalk-contact-expiry-'));
+      const file = path.join(directory, 'test.sqlite');
+      const hooks = {};
+      let storage = openStorage(file, hooks);
+      t.after(async () => { await storage.close(); await rm(directory, { recursive: true, force: true }); });
+      const remote = observer === 'protected handoff' ? await relay(t) : null;
+      const f = fixture(storage, remote?.selectedRoute);
+      if (remote) f.state.openMailbox = remote.open;
+      await f.prepare();
+      const initialActivity = { status: 'available', expiresAtMs: 145, lastActivityAtMs: 95 };
+      let activity = initialActivity;
+      const signedPublisher = { version: 1, profileId, writerDeviceId: deviceId, rosterHead: localRosterHead, epoch: 1,
+        previous: null, minimumRevision: 1, validFromMs: 90, validUntilMs: 390, signature: Buffer.alloc(64, 1).toString('base64url') };
+      const open = () => ({ current: () => true, publisherProofs: [signedPublisher],
+        readPolicy: () => ({ revision: 1, mode: 'available', shareLastActivity: true }), readActivity: () => activity });
+      let contact = f.outboxFactory({ open });
+      const stage = (operationId, expectedRevision) => contact.stage({ ...f.scope(), operationId: operationId.repeat(32), expectedRevision });
+      const expired = { status: 'ready', revision: 1, delivery: 'expired' };
+      assert.deepEqual(await stage('1', 0), queued);
+
+      f.state.time = remote || observer === 'rolled-back stage' ? 144 : 155;
+      if (observer === 'progress') assert.deepEqual(await contact.readProgress(f.scope()), expired);
+      else if (observer === 'stage without evidence') {
+        activity = { status: 'unavailable' };
+        assert.deepEqual(await stage('2', 1), unavailable);
+      } else if (observer === 'rolled-back stage') {
+        activity = { status: 'available', expiresAtMs: 150, lastActivityAtMs: 140 };
+        hooks.afterPut = key => {
+          if (key.startsWith('state.dm-contact-presence-pending.')) f.state.time = 155;
+        };
+        assert.deepEqual(await stage('2', 1), unavailable);
+        assert.equal(f.state.calls.length, 4, 'both replacement packets are prepared before the transaction aborts');
+      } else {
+        if (remote) f.state.onHandoff = () => { f.state.time = 155; };
+        await contact.processPage(f.scope());
+        if (remote) assert.equal(remote.seen.length, 0, 'expiry at the protected handoff prevents upload');
+        f.state.onHandoff = undefined;
+      }
+
+      await storage.close();
+      storage = openStorage(file);
+      f.replaceStorage(storage);
+      contact = f.outboxFactory({ open });
+      f.state.time = 140;
+      activity = initialActivity;
+      assert.deepEqual(await contact.readProgress(f.scope()), expired);
+      const leaseReads = f.state.leaseReads.length;
+      assert.deepEqual(await contact.processPage(f.scope()), { retry: false, nextAfter: null });
+      assert.equal(f.state.leaseReads.length, leaseReads);
+      assert.deepEqual(await stage('1', 0), unavailable);
+      activity = { status: 'available', expiresAtMs: 210, lastActivityAtMs: 130 };
+      assert.deepEqual(await stage('2', 1), unavailable);
+
+      f.state.time = 155;
+      activity.lastActivityAtMs = 146;
+      assert.deepEqual(await stage('2', 1), { ...queued, revision: 2 });
+      f.state.time = 154;
+      assert.deepEqual(await contact.readProgress(f.scope()), unavailable);
+      assert.deepEqual(await contact.processPage(f.scope()), { retry: false, nextAfter: null });
+      assert.equal(f.state.leaseReads.length, leaseReads);
+      assert.deepEqual(await stage('3', 2), unavailable);
+      assert.equal(f.state.calls.length, observer === 'rolled-back stage' ? 6 : 4,
+        'clock rollback never triggers an extra preparation');
+    });
+  }
 });

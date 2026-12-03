@@ -120,6 +120,8 @@ The review of `6fb49d35` through `bec050b9` moved the superseded presence implem
 
 The opt-in Windows activity path obtains fresh read-only permissions for the publisher's own device routes. The contact outbox verifies the local roster head separately from the contact's roster and checks the chosen own-device routes and admissions inside the protected transaction. A positive aggregate permits a pulse in the existing format using the confirmed profile mode. Missing evidence, expired evidence or invisible policy produces no new pulse. The packet deadline is capped by the observation deadline, and a retry of the same pulse uses the stored ciphertext. This path requires the existing development opt-in. Installed activation and acceptance remain open.
 
+The contact card shows a single generic unavailable status when there is no current pulse, including after expiry or an invisible publisher. Shared profile details remain visible. In the own-device queue, retry validation checks the original observation against the confirmed policy and the protected record of local retirement. An expired request to change privacy cannot restore older queued activity. The own-device and contact queues retain the last recorded expiry boundary across a replacement, so a clock rollback cannot make a retired packet eligible again.
+
 ## External architecture reviews and decisions
 
 | Review | Applied boundary and remaining gate |

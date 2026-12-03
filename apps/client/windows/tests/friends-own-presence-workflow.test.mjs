@@ -741,7 +741,7 @@ test('private activity lane preserves exact retry, sequence and receipt guards a
   assert.equal(nextMailbox.submits.length, before, 'a retired observation cannot start a send');
 });
 
-test('a newer action does not block the exact retry of fresh queued activity', async () => {
+test('a newer action permits exact retry only when the original observation is still authorized', async () => {
   const f = await fixture();
   const writer = f.open('sender');
   const replica = f.open('recipient');
@@ -754,8 +754,8 @@ test('a newer action does not block the exact retry of fresh queued activity', a
   const storage = syntheticActivityDelivery(f.readerStorage);
   const capability = await f.acquire('sender', context);
   const limits = { maxAgeMs: 100, maxActivityAgeMs: 20, maxFutureSkewMs: 5 };
-  const createSender = () => createDMOwnDeviceSync({ api: { CiphertextMessageType: { Whisper: 2 } }, storage,
-    clock: f.clock, capability, presenceChange: { kind: 'activity', policy: f.open('recipient'), requireCurrent, limits } });
+  const createSender = (currentLimits = limits) => createDMOwnDeviceSync({ api: { CiphertextMessageType: { Whisper: 2 } }, storage,
+    clock: f.clock, capability, presenceChange: { kind: 'activity', policy: f.open('recipient'), requireCurrent, limits: currentLimits } });
   const capture = offset => replica.recordLocalActivity({ activityAtMs: start + offset,
     maxAgeMs: 100, maxActivityAgeMs: 20, requireCurrent });
   const mailbox = syntheticActivityMailbox(context);
@@ -769,10 +769,63 @@ test('a newer action does not block the exact retry of fresh queued activity', a
   const reopened = createSender();
   const newer = await reopened.planPresenceActivity();
   assert.deepEqual(await reopened.stagePresenceChange(newer), unavailable);
+  const narrowed = createSender({ ...limits, maxActivityAgeMs: 10 });
+  assert.deepEqual(await narrowed.sendPending({ transport: mailbox.sender }), unavailable);
+  assert.equal(mailbox.submits.length, 1, 'a stricter disclosure limit cannot replay the original longer packet');
   assert.deepEqual(await reopened.sendPending({ transport: mailbox.sender }), { status: 'relay-accepted', revision: 1 });
   assert.deepEqual(mailbox.submits[0], mailbox.submits[1]);
   assert.deepEqual(await reopened.stagePresenceChange(newer), { status: 'staged', revision: 2 });
   assert.deepEqual(await reopened.sendPending({ transport: mailbox.sender }), { status: 'relay-accepted', revision: 2 });
+
+  f.setNow(start + 14);
+  await capture(14);
+  assert.deepEqual(await reopened.stagePresenceChange(await reopened.planPresenceActivity()), { status: 'staged', revision: 3 });
+  f.setNow(start + 15);
+  assert.deepEqual(await replica.queueRequest({ input: { requestId: '4'.repeat(32), expectedRevision: 1,
+    mode: 'invisible', shareLastActivity: false }, expiresAtMs: start + 19, requireCurrent }), { status: 'pending' });
+  assert.deepEqual(await reopened.sendPending({ transport: mailbox.sender }), unavailable);
+  f.setNow(start + 20);
+  assert.deepEqual(await capture(20), { status: 'recorded', sequence: 4 });
+  const afterPrivacyRequest = createSender();
+  const fresh = await afterPrivacyRequest.planPresenceActivity();
+  assert.ok(fresh, 'the expired request permits a new action under the unchanged confirmed policy');
+  const wireAttempts = mailbox.submits.length;
+  assert.deepEqual(await afterPrivacyRequest.sendPending({ transport: mailbox.sender }), unavailable);
+  assert.equal(mailbox.submits.length, wireAttempts, 'the fresh action cannot authorize the retired ciphertext');
+  f.setNow(start + 34);
+  assert.deepEqual(await afterPrivacyRequest.stagePresenceChange(fresh), { status: 'staged', revision: 4 });
+  assert.deepEqual(await afterPrivacyRequest.sendPending({ transport: mailbox.sender }), { status: 'relay-accepted', revision: 4 });
+
+  f.setNow(start + 36);
+  await capture(36);
+  assert.deepEqual(await afterPrivacyRequest.stagePresenceChange(await afterPrivacyRequest.planPresenceActivity()),
+    { status: 'staged', revision: 5 });
+  f.setNow(start + 38);
+  await capture(38);
+  f.setNow(start + 56);
+  assert.deepEqual(await afterPrivacyRequest.sendPending({ transport: mailbox.sender }), unavailable);
+  f.setNow(start + 55);
+  const afterRollback = createSender();
+  assert.equal(await afterRollback.planPresenceActivity(), null);
+  assert.deepEqual(await afterRollback.sendPending({ transport: mailbox.sender }), unavailable);
+  assert.equal(mailbox.submits.length, wireAttempts + 1, 'a persisted expiry cannot revive after restart');
+  f.setNow(start + 57);
+  assert.deepEqual(await afterRollback.stagePresenceChange(await afterRollback.planPresenceActivity()), { status: 'staged', revision: 6 });
+  f.setNow(start + 55);
+  assert.deepEqual(await createSender().sendPending({ transport: mailbox.sender }), unavailable,
+    'a replacement inherits the observed clock floor');
+  f.setNow(start + 57);
+  let arrived = false;
+  const delayed = { ...mailbox.sender, async submit(_input, { withSend }) {
+    arrived = true;
+    f.setNow(start + 58);
+    await withSend(() => { throw new Error('an expired action reached the wire'); });
+  } };
+  assert.deepEqual(await createSender().sendPending({ transport: delayed }), unavailable);
+  assert.equal(arrived, true);
+  f.setNow(start + 57);
+  assert.deepEqual(await createSender().sendPending({ transport: mailbox.sender }), unavailable,
+    'expiry first observed at the transport handoff is durable');
 });
 
 test('explicit activity opt-in captures trusted Paw action and dispatches it to the designated publisher (synthetic delivery)', async () => {

@@ -49,6 +49,7 @@ function sameRoute(left, right) {
 
 function samePublication(left, right) {
   return right && left.policyBinding === right.policyBinding && left.activityBinding === right.activityBinding &&
+    left.clockFloorAtMs === right.clockFloorAtMs &&
     sameRoute(left.route, right.route) &&
     publicationFields.every(key => key === 'route' || key === 'targets' || left[key] === right[key]);
 }
@@ -90,9 +91,11 @@ async function readPublication(tx, lane, owner, peerId) {
     const row = JSON.parse(raw.toString('utf8'));
     const presence = lane === presenceLane;
     const aggregate = presence && row?.version === 3;
-    if (!exact(row, presence ? [...publicationFields, 'policyBinding', ...(aggregate ? ['activityBinding'] : [])] : publicationFields) ||
+    const hasClockFloor = aggregate && Object.hasOwn(row, 'clockFloorAtMs');
+    if (!exact(row, presence ? [...publicationFields, 'policyBinding', ...(aggregate ? ['activityBinding'] : []),
+      ...(hasClockFloor ? ['clockFloorAtMs'] : [])] : publicationFields) ||
         row.version !== (aggregate ? 3 : presence ? 2 : 1) || (presence && !id(row.policyBinding)) ||
-        (aggregate && !id(row.activityBinding)) || !operation(row.operationId) ||
+        (aggregate && !id(row.activityBinding)) || (hasClockFloor && !positive(row.clockFloorAtMs)) || !operation(row.operationId) ||
         ![row.revision, row.pairRevision, row.friendSinceMs, row.selectionRevision, row.expiresAtMs].every(positive) ||
         !id(row.detailsDigest) || !id(row.rosterHead) || !readRoute(row.route) ||
         !Array.isArray(row.targets) || row.targets.length < 1 || row.targets.length > maxTargets) throw corrupted();
@@ -109,6 +112,21 @@ async function readPublication(tx, lane, owner, peerId) {
   } finally {
     raw.fill(0);
   }
+}
+
+function terminalPublication(row) {
+  return row.clockFloorAtMs >= row.expiresAtMs;
+}
+
+function livePublication(row, at) {
+  return !terminalPublication(row) && at >= (row.clockFloorAtMs ?? 0) && at < row.expiresAtMs;
+}
+
+async function observeAggregateExpiry(tx, owner, peerId, row, at) {
+  if (row?.version !== 3 || terminalPublication(row) || at < row.expiresAtMs) return row;
+  const retired = { ...row, clockFloorAtMs: at };
+  await tx.putState(presenceLane.publications, publicationKey(owner, peerId), Buffer.from(JSON.stringify(retired)));
+  return retired;
 }
 
 async function readPendingPeers(tx, lane, owner, maximum) {
@@ -213,14 +231,33 @@ function createNativeFriendsProfileOutbox({ api, devices, withRecipients, acquir
       ? Object.freeze({ profileId, deviceId: local.deviceId }) : null;
   }
 
-  function timeGuard(live) {
+  function timeGuard(live, observe) {
     let last = 0;
     return (deadline = Infinity) => {
       const at = clock();
-      if (!live() || !positive(at) || at < last || at >= deadline) throw new PublicationRevoked();
+      if (!live() || !positive(at) || at < last) throw new PublicationRevoked();
+      observe?.(at);
+      if (at >= deadline) throw new PublicationRevoked();
       last = at;
       return at;
     };
+  }
+
+  async function persistAggregateExpiry(storage, owner, peerId, row, at, live, target) {
+    if (!at || !live()) return;
+    try {
+      await storage.transaction(async tx => {
+        const latest = await readPublication(tx, lane, owner, peerId);
+        if (!live() || !samePublication(row, latest)) return;
+        if (target) {
+          const boundTarget = latest.targets.find(value => value.deviceId === target.deviceId);
+          if (targetFields.some(key => boundTarget?.[key] !== target[key])) return;
+        }
+        await observeAggregateExpiry(tx, owner, peerId, latest, at);
+      }, () => { if (!live()) throw new PublicationRevoked(); });
+    } catch (error) {
+      if (!(error instanceof PublicationRevoked)) throw error;
+    }
   }
 
   async function readProgress(input) {
@@ -230,19 +267,25 @@ function createNativeFriendsProfileOutbox({ api, devices, withRecipients, acquir
     const owner = await getOwner(profileId, live);
     if (!owner) return unavailable;
     const time = timeGuard(live);
+    let observedExpiry = false;
     try {
       return await storage.transaction(async tx => {
         if (!await pairCurrent(tx, storage, input, time())) return unavailable;
-        const row = await readPublication(tx, lane, owner, peerId);
+        const stored = await readPublication(tx, lane, owner, peerId);
+        const row = stored?.version === 3 ? await observeAggregateExpiry(tx, owner, peerId, stored, time()) : stored;
+        observedExpiry = row !== stored;
         if (!row || row.pairRevision !== pairRevision || row.friendSinceMs !== friendSinceMs) {
           time();
           return { status: 'ready', revision: row?.revision ?? 0, delivery: 'none' };
         }
         const pending = await pendingTargets(tx, owner, peerId, row);
         const at = time();
+        const latest = await observeAggregateExpiry(tx, owner, peerId, row, at);
+        observedExpiry ||= latest !== row;
+        if (!terminalPublication(latest) && at < (latest.clockFloorAtMs ?? 0)) return unavailable;
         return { status: 'ready', revision: row.revision,
-          delivery: pending.length ? (at < row.expiresAtMs ? 'queued' : 'expired') : 'relay-accepted' };
-      });
+          delivery: pending.length ? (livePublication(latest, at) ? 'queued' : 'expired') : 'relay-accepted' };
+      }, () => { if (observedExpiry && !live()) throw new PublicationRevoked(); });
     } catch (error) {
       if (error instanceof PublicationRevoked) return unavailable;
       throw error;
@@ -260,7 +303,22 @@ function createNativeFriendsProfileOutbox({ api, devices, withRecipients, acquir
     const live = () => !signal.aborted && requireCurrent() === true;
     const owner = await getOwner(profileId, live);
     if (!owner) return unavailable;
+    let stagingRow;
+    let crossedAt;
     try {
+      if (contactPresence) {
+        // Record an observed expiry even if a replacement cannot obtain
+        // publication authority or has no fresh aggregate evidence.
+        const mayReplace = await storage.transaction(async tx => {
+          if (!live()) throw new PublicationRevoked();
+          const stored = await readPublication(tx, lane, owner, peerId);
+          if (stored?.version !== 3) return true;
+          const at = timeGuard(live)();
+          const current = await observeAggregateExpiry(tx, owner, peerId, stored, at);
+          return at >= (current.clockFloorAtMs ?? 0);
+        }, () => { if (!live()) throw new PublicationRevoked(); });
+        if (!mayReplace) return unavailable;
+      }
       const publisher = contactPresence && await openContact(input, owner, live);
       if (contactPresence && !publisher) return unavailable;
       return await withRecipients({ storage, profileId, peerId, expectedPairRevision: pairRevision,
@@ -284,7 +342,9 @@ function createNativeFriendsProfileOutbox({ api, devices, withRecipients, acquir
         const devicesToSend = [...chosen.keys()].sort();
         const current = () => live() && (!publisher || publisher.source.current() === true) && set.requireCurrent() === true &&
           [...chosen.values()].every(({ scope }) => supportsPeer(scope.permission) === true);
-        const time = timeGuard(current);
+        const time = timeGuard(current, at => {
+          if (stagingRow?.version === 3 && !terminalPublication(stagingRow) && at >= stagingRow.expiresAtMs) crossedAt = at;
+        });
         const routeDeadline = Math.min(publisher?.claim.validUntilMs ?? Infinity, ...[...chosen.values()].map(target => target.expiresAtMs));
         const startedAtMs = time(routeDeadline);
         let expiresAtMs = Math.min(routeDeadline, startedAtMs + ttlMs);
@@ -301,12 +361,21 @@ function createNativeFriendsProfileOutbox({ api, devices, withRecipients, acquir
         });
         return delivery.transaction(async tx => {
           if (!await pairCurrent(tx, storage, input, time(expiresAtMs)) || !await verifyTargets(tx)) throw new PublicationRevoked();
+          const existing = await readPublication(tx, lane, owner, peerId);
+          stagingRow = existing;
+          if (existing?.version === 3) {
+            const currentAt = time(expiresAtMs);
+            if (await observeAggregateExpiry(tx, owner, peerId, existing, currentAt) !== existing ||
+                currentAt < (existing.clockFloorAtMs ?? 0)) return unavailable;
+          }
           const publication = publisher && await currentContactPolicy(tx, publisher, current);
           if (publisher && !publication) return unavailable;
           const aggregated = publisher && typeof publisher.source.readActivity === 'function';
           const activity = aggregated && await currentContactActivity(tx, publisher, publication, current, localRosterHead, time);
+          const checkedAt = activity || existing?.version === 3 ? time(expiresAtMs) : startedAtMs;
+          if (existing?.version === 3 && await observeAggregateExpiry(tx, owner, peerId, existing, checkedAt) !== existing) return unavailable;
           if (aggregated && !activity) return unavailable;
-          const observedAtMs = activity ? time(expiresAtMs) : startedAtMs;
+          const observedAtMs = activity ? checkedAt : startedAtMs;
           if (activity) expiresAtMs = Math.min(expiresAtMs, activity.expiresAtMs);
           if (expiresAtMs <= observedAtMs) return unavailable;
           let lastActivityAtMs = null;
@@ -318,7 +387,6 @@ function createNativeFriendsProfileOutbox({ api, devices, withRecipients, acquir
             policyRevision: publication.policy.revision, mode: publication.policy.mode, shareLastActivity: publication.policy.shareLastActivity,
             lastActivityAtMs: positive(lastActivityAtMs) && lastActivityAtMs <= observedAtMs ? lastActivityAtMs : null, observedAtMs, expiresAtMs });
           const detailsDigest = digest(JSON.stringify(presence || details));
-          const existing = await readPublication(tx, lane, owner, peerId);
           const revision = expectedRevision + 1;
           if (!positive(revision)) return unavailable;
           const matchesExisting = existing &&
@@ -331,18 +399,19 @@ function createNativeFriendsProfileOutbox({ api, devices, withRecipients, acquir
               target.deviceId === devicesToSend[index] && Object.entries(chosen.get(target.deviceId).binding)
                 .every(([key, value]) => target[key] === value));
           async function reuseExisting(pending) {
-            expiresAtMs = Math.min(expiresAtMs, existing.expiresAtMs);
             for (const target of existing.targets) await readCiphertext(tx, addressFor(owner, peerId, target), target);
+            if (existing.version === 3 && await observeAggregateExpiry(tx, owner, peerId, existing, time()) !== existing) return unavailable;
+            expiresAtMs = Math.min(expiresAtMs, existing.expiresAtMs);
             time(expiresAtMs);
             return { status: 'already-staged', revision: existing.revision, delivery: pending.length ? 'queued' : 'relay-accepted' };
           }
           if (existing?.operationId === operationId) {
-            if (existing.revision !== revision || !matchesExisting) return unavailable;
+            if (existing.revision !== revision || !matchesExisting || terminalPublication(existing)) return unavailable;
             time(existing.expiresAtMs);
             return reuseExisting(await pendingTargets(tx, owner, peerId, existing));
           }
           if ((existing?.revision ?? 0) !== expectedRevision) return unavailable;
-          if (activity && matchesExisting && time(expiresAtMs) < existing.expiresAtMs) {
+          if (activity && matchesExisting && livePublication(existing, checkedAt)) {
             // Worker renewals use new operation IDs. Retain the exact live
             // queued pulse instead of spending a Signal step on equivalent work.
             const pending = await pendingTargets(tx, owner, peerId, existing);
@@ -355,7 +424,8 @@ function createNativeFriendsProfileOutbox({ api, devices, withRecipients, acquir
             const row = await readPublication(tx, lane, owner, peer);
             if (!row) throw corrupted();
             const at = time(expiresAtMs);
-            if (row.expiresAtMs <= at || !await pairCurrent(tx, storage, {
+            const latest = await observeAggregateExpiry(tx, owner, peer, row, at);
+            if (!livePublication(latest, at) || !await pairCurrent(tx, storage, {
               profileId, peerId: peer, pairRevision: row.pairRevision, friendSinceMs: row.friendSinceMs,
             }, at)) continue;
             const pending = await pendingTargets(tx, owner, peer, row);
@@ -393,7 +463,8 @@ function createNativeFriendsProfileOutbox({ api, devices, withRecipients, acquir
           }
           const row = { version: activity ? 3 : presence ? 2 : 1, operationId, revision, pairRevision, friendSinceMs, selectionRevision,
             rosterHead, route, detailsDigest, expiresAtMs, targets: addressed, ...(presence && { policyBinding: publication.binding }),
-            ...(activity && { activityBinding: activity.binding }) };
+            ...(activity && { activityBinding: activity.binding,
+              ...(existing?.clockFloorAtMs && { clockFloorAtMs: existing.clockFloorAtMs }) }) };
           await tx.putState(lane.publications, publicationKey(owner, peerId), Buffer.from(JSON.stringify(row)));
           await tx.putState(lane.indices, ownerKey(owner), Buffer.from([...peers, peerId].sort().join(''), 'hex'));
           time(expiresAtMs);
@@ -404,6 +475,8 @@ function createNativeFriendsProfileOutbox({ api, devices, withRecipients, acquir
       if (error instanceof PublicationRevoked || ['DM_PROFILE_ENVELOPE_INVALID', 'DM_CONTACT_PRESENCE_INVALID',
         'DM_OWN_PRESENCE_POLICY_SCOPE_LOST'].includes(error?.code)) return unavailable;
       throw error;
+    } finally {
+      await persistAggregateExpiry(storage, owner, peerId, stagingRow, crossedAt, live);
     }
   }
 
@@ -413,7 +486,7 @@ function createNativeFriendsProfileOutbox({ api, devices, withRecipients, acquir
     return bytes;
   }
 
-  async function submit(storage, owner, peerId, row, target, signal, live, time) {
+  async function submit(storage, owner, peerId, row, target, signal, live, time, sendClock) {
     const address = addressFor(owner, peerId, target);
     const publisher = contactPresence && await openContact({ storage, profileId: owner.profileId, peerId, signal }, owner, live);
     if (contactPresence && (!publisher || (typeof publisher.source.readActivity === 'function') !== Boolean(row.activityBinding) ||
@@ -444,25 +517,28 @@ function createNativeFriendsProfileOutbox({ api, devices, withRecipients, acquir
           const latest = await readPublication(tx, lane, owner, peerId);
           const boundTarget = latest?.targets.find(value => value.deviceId === target.deviceId);
           // The row may be replaced while the authenticated upload is pending.
-          if (!samePublication(row, latest) || targetFields.some(key => boundTarget?.[key] !== target[key]) ||
+          const at = row.version === 3 ? sendClock() : time(row.expiresAtMs);
+          if (!samePublication(row, latest) || !livePublication(latest, at) || targetFields.some(key => boundTarget?.[key] !== target[key]) ||
               !await pairCurrent(tx, storage, { profileId: owner.profileId, peerId,
-                pairRevision: row.pairRevision, friendSinceMs: row.friendSinceMs }, time(row.expiresAtMs)) ||
+                pairRevision: row.pairRevision, friendSinceMs: row.friendSinceMs }, at) ||
               await readAcceptance(tx, address) || !current()) return null;
           if (publisher) {
             const publication = await currentContactPolicy(tx, publisher, current);
             if (publication?.binding !== row.policyBinding) return null;
             if (row.activityBinding) {
-              const activity = await currentContactActivity(tx, publisher, publication, current, lease.localRosterHead, time);
+              const activity = await currentContactActivity(tx, publisher, publication, current, lease.localRosterHead, sendClock);
               if (!activity || activity.binding !== row.activityBinding || row.expiresAtMs > activity.expiresAtMs) return null;
             }
           }
           const ciphertext = await readCiphertext(tx, address, target);
-          time(row.expiresAtMs);
+          if (row.version === 3) {
+            if (!livePublication(row, sendClock())) return null;
+          } else time(row.expiresAtMs);
           return { ciphertext, expiresAtMs: row.expiresAtMs, receiptDigest: null };
         },
       };
       const result = await submitStagedRelayDMInteractive({ storage, outbox: guards, route: guards, address,
-        expiresAtMs: row.expiresAtMs, mayProceed: live, signal, now: clock });
+        expiresAtMs: row.expiresAtMs, mayProceed: live, signal, now: sendClock });
       return result.status === 'relay-accepted';
     } finally {
       await lease.release?.();
@@ -476,29 +552,44 @@ function createNativeFriendsProfileOutbox({ api, devices, withRecipients, acquir
     const owner = await getOwner(profileId, live);
     if (!owner) return { retry: false, nextAfter: null };
     const time = timeGuard(live);
+    let observedExpiry = false;
     const descriptors = await storage.transaction(async tx => {
       time();
       const ids = (await readPendingPeers(tx, lane, owner, maxPendingEnvelopes)).filter(peerId => after === null || peerId > after);
       const rows = [];
       for (const peerId of ids.slice(0, pageLimit)) {
-        const row = await readPublication(tx, lane, owner, peerId);
-        if (!row) throw corrupted();
-        if (row.expiresAtMs > time() && await pairCurrent(tx, storage, { profileId, peerId,
+        const stored = await readPublication(tx, lane, owner, peerId);
+        if (!stored) throw corrupted();
+        const at = time();
+        const row = await observeAggregateExpiry(tx, owner, peerId, stored, at);
+        observedExpiry ||= row !== stored;
+        if (livePublication(row, at) && await pairCurrent(tx, storage, { profileId, peerId,
           pairRevision: row.pairRevision, friendSinceMs: row.friendSinceMs }, time())) {
           rows.push({ peerId, row, targets: await pendingTargets(tx, owner, peerId, row) });
         }
       }
       return { rows, nextAfter: ids.length > pageLimit ? ids[pageLimit - 1] : null };
-    });
+    }, () => { if (observedExpiry && !live()) throw new PublicationRevoked(); });
     let retry = false;
     for (const { peerId, row, targets } of descriptors.rows) {
       for (const target of targets) {
         if (!live()) return { retry: false, nextAfter: null };
+        let crossedAt;
+        const sendClock = row.version === 3 ? () => {
+          const at = time();
+          if (at >= row.expiresAtMs) crossedAt = at;
+          return at;
+        } : clock;
         try {
-          if (time() < row.expiresAtMs && !await submit(storage, owner, peerId, row, target, signal, live, time)) retry = true;
+          const at = row.version === 3 ? sendClock() : time();
+          if (livePublication(row, at) && !await submit(storage, owner, peerId, row, target, signal, live, time, sendClock)) retry = true;
+          if (row.version === 3) sendClock();
         } catch {
           retry = true;
+        } finally {
+          await persistAggregateExpiry(storage, owner, peerId, row, crossedAt, live, target);
         }
+        if (crossedAt) break;
       }
     }
     return live() ? { retry, nextAfter: descriptors.nextAfter } : { retry: false, nextAfter: null };

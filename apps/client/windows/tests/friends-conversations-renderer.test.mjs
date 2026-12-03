@@ -4599,6 +4599,7 @@ async function runPeerProfileActions() {
   const clears = new Set(), updates = new Set(), reads = [], shares = [], publications = [], resumed = [];
   const profileAction = () => host.querySelector('.friends-peer-profile-open');
   const dialog = () => host.querySelector('dialog.friends-peer-profile[open]');
+  const unavailablePresence = 'Статус недоступен';
   const shareAction = () => [...(dialog()?.querySelectorAll('button') ?? [])]
     .find(button => button.textContent === 'Поделиться своим профилем');
   document.hasFocus = () => true;
@@ -4635,9 +4636,11 @@ async function runPeerProfileActions() {
     const readProfile = await request(reads, 0, [peerId]);
     await until(dialog, 'Peer profile dialog did not open');
     check(shareAction().disabled, 'Profile share was enabled while loading');
+    check(!dialog().textContent.includes(unavailablePresence), 'An unfinished profile read was presented as unavailable presence');
     readProfile.resolve(ready);
     await until(() => dialog()?.textContent.includes('Verified custom status'), 'Verified details were not displayed');
     check(dialog().textContent.includes('Verified profile name') && dialog().textContent.includes('Verified biography') &&
+      dialog().textContent.includes(unavailablePresence) && !dialog().textContent.includes('Профиль друга пока недоступен.') &&
       !dialog().textContent.includes('Do not show presence') && !dialog().querySelector('img') &&
       shares.length === 0 && publications.length === 0,
     'Peer profile exposed non-profile data or shared without consent');
@@ -4695,10 +4698,23 @@ async function runPeerProfileActions() {
     for (const update of updates) update();
     const policyChange = await request(reads, 5, [peerId]);
     await until(() => !dialog()?.querySelector('time'), 'A changed presence policy kept cached activity during refresh');
-    policyChange.resolve({ status:'ready', presence:{mode:'away', expiresAtMs:Date.now()+150} });
+    check(!dialog().textContent.includes(unavailablePresence), 'Presence refresh published a final state before the reply');
+    policyChange.resolve({ ...ready, presence:{mode:'away', expiresAtMs:Date.now()+150} });
     await until(() => dialog()?.textContent.includes('Отошел'), 'Current visible mode was not shown');
     check(!dialog().querySelector('time') && !dialog().textContent.includes('Последняя активность'), 'Opt-out still showed activity');
-    await until(() => !dialog()?.textContent.includes('Отошел'), 'Expired presence stayed visible');
+    await until(() => dialog()?.textContent.includes(unavailablePresence) && !dialog().textContent.includes('Отошел'),
+      'Expired presence did not become unavailable');
+    check(dialog().textContent.includes('Verified profile name'), 'Presence expiry removed independently shared profile details');
+    for (const update of updates) update();
+    (await request(reads, 6, [peerId])).resolve({ ...ready, presence:{mode:'dnd', expiresAtMs:Date.now()+10_000} });
+    await until(() => dialog()?.textContent.includes('Не беспокоить') && !dialog().textContent.includes(unavailablePresence),
+      'A new verified pulse did not replace unavailable presence');
+    for (const update of updates) update();
+    (await request(reads, 7, [peerId])).resolve(ready);
+    await until(() => dialog()?.textContent.includes(unavailablePresence), 'Absent presence did not become unavailable after refresh');
+    check(!dialog().querySelector('time') && !dialog().textContent.includes('Невидимый') &&
+      !dialog().textContent.includes('Не беспокоить') && !dialog().textContent.includes('Не в сети'),
+    'Absent presence revealed a reason or retained a positive status');
   } finally {
     flushSync(() => renderer.unmount());
     host.remove();

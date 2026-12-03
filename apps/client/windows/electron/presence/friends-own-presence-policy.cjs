@@ -54,14 +54,16 @@ function readRequestRows(value) {
 }
 
 function readLocalActivityRecord(row) {
+  const hasRetryFloor = row != null && Object.hasOwn(row, 'retryFloorAtMs');
   const fields = ['version', 'authorizationRevision', 'authorizationDigest', 'policyRevision', 'sequence',
-    'activityAtMs', 'checkedAtMs', 'expiresAtMs', 'activityExpiresAtMs', 'retired'];
+    'activityAtMs', 'checkedAtMs', 'expiresAtMs', 'activityExpiresAtMs', 'retired', ...(hasRetryFloor ? ['retryFloorAtMs'] : [])];
   if (!row || typeof row !== 'object' || Array.isArray(row) || Reflect.ownKeys(row).length !== fields.length ||
       !fields.every(field => Object.hasOwn(row, field)) || row.version !== 1 ||
       !isId(row.authorizationDigest) || ![row.authorizationRevision, row.policyRevision, row.sequence, row.activityAtMs,
         row.checkedAtMs, row.expiresAtMs, row.activityExpiresAtMs].every(positive) ||
       row.activityAtMs > row.checkedAtMs || row.activityAtMs >= row.expiresAtMs ||
       row.activityAtMs >= row.activityExpiresAtMs || row.activityExpiresAtMs > row.expiresAtMs ||
+      (hasRetryFloor && (!positive(row.retryFloorAtMs) || row.retryFloorAtMs >= row.activityAtMs)) ||
       typeof row.retired !== 'boolean') throw invalid();
   return Object.fromEntries(fields.map(field => [field, row[field]]));
 }
@@ -367,10 +369,13 @@ function createFriendsOwnPresencePolicy({ storage, profileId, deviceId, authoriz
       }
       const sequence = (row?.sequence ?? 0) + 1;
       if (!positive(sequence)) throw invalid();
+      const retryFloorAtMs = row?.retired ? row.checkedAtMs : row?.retryFloorAtMs;
+      if (retryFloorAtMs && activityAtMs <= retryFloorAtMs) return unavailable;
       const activityExpiresAtMs = Math.min(expiresAtMs, activityAtMs + Math.min(maxActivityAgeMs, Number.MAX_SAFE_INTEGER - activityAtMs));
       await storeRecord(tx, localActivity, key, { version: 1, authorizationRevision: authorization.authorizationRevision,
         authorizationDigest, policyRevision: permission.policy.revision, sequence, activityAtMs,
-        checkedAtMs: permission.now, expiresAtMs, activityExpiresAtMs, retired: false });
+        checkedAtMs: permission.now, expiresAtMs, activityExpiresAtMs, retired: false,
+        ...(retryFloorAtMs && { retryFloorAtMs }) });
       return { status: 'recorded', sequence };
     }, () => expiresAtMs);
   }
@@ -404,6 +409,18 @@ function createFriendsOwnPresencePolicy({ storage, profileId, deviceId, authoriz
     const expiresAtMs = capActivityDeadline && disclose ? row.activityExpiresAtMs : row.expiresAtMs;
     return Object.freeze({ policyRevision: row.policyRevision, sequence: row.sequence, observedAtMs: row.activityAtMs,
       expiresAtMs, status: 'available', ...(disclose && { lastActivityAtMs: row.activityAtMs }) });
+  }
+
+  async function permitsActivityRetryFromTransaction(tx, { policyRevision, observedAtMs, sharesTimestamp, expiresAtMs, requireCurrent }) {
+    assertCurrent(requireCurrent, expiresAtMs);
+    const previous = await load(tx);
+    const row = await loadRecord(tx, localActivity, key, readLocalActivityRecord);
+    const permission = await activityPermission(tx, previous, requireCurrent);
+    const now = assertCurrent(requireCurrent, expiresAtMs);
+    return !!(permission && row && !row.retired && row.authorizationDigest === authorizationDigest &&
+      permission.policy.revision === policyRevision && row.policyRevision === policyRevision &&
+      observedAtMs > Math.max(permission.confirmedAtMs, row.retryFloorAtMs ?? 0) && observedAtMs <= row.activityAtMs &&
+      row.checkedAtMs <= now && now < row.expiresAtMs && (!sharesTimestamp || permission.policy.shareLastActivity));
   }
 
   function assertPublicationCurrent(requireCurrent) {
@@ -446,6 +463,7 @@ function createFriendsOwnPresencePolicy({ storage, profileId, deviceId, authoriz
 
   const service = Object.freeze({ authorization, assertTransportCurrent, confirm, readConfirmed, readRevision, readForSendFromTransaction,
     assertPublicationCurrent, readContactPublicationFromTransaction, recordLocalActivity, readLocalActivityFromTransaction,
+    permitsActivityRetryFromTransaction,
     stageReceivedFromTransaction, queueRequest, readPending, confirmPending, readRequestForSend, stageReceivedRequest,
     assertRequestTransportCurrent, readConfirmationForSend, stageReceivedConfirmation });
   policyServices.add(service);
