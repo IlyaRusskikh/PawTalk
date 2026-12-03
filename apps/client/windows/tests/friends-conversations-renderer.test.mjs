@@ -5813,10 +5813,11 @@ run().then(runInteractiveCardActions).then(runInteractiveCreationForms).then(run
 </script></body></html>`;
 
 async function findDevToolsTarget(profile, fixtureURL, signal) {
+  const activePortFile = path.join(profile, 'DevToolsActivePort');
   for (;;) {
     signal.throwIfAborted();
     try {
-      const activePort = await readFile(path.join(profile, 'DevToolsActivePort'), { encoding: 'utf8', signal });
+      const activePort = await readFile(activePortFile, { encoding: 'utf8', signal });
       const port = Number(activePort.split(/\r?\n/, 1)[0]);
       if (Number.isInteger(port) && port > 0 && port <= 65535) {
         const origin = `127.0.0.1:${port}`;
@@ -5830,7 +5831,8 @@ async function findDevToolsTarget(profile, fixtureURL, signal) {
       }
     } catch (error) {
       if (signal.aborted) throw signal.reason;
-      if (error.code && error.code !== 'ENOENT') throw error;
+      const stillWritingPort = error.code === 'EBUSY' && error.path === activePortFile;
+      if (error.code && error.code !== 'ENOENT' && !stillWritingPort) throw error;
     }
     await delay(50, undefined, { signal });
   }
