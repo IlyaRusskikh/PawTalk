@@ -10,6 +10,7 @@ import firstContact from '../electron/friends-first-contact-request.cjs';
 import intentStore from '../electron/friends-first-contact-intent.cjs';
 import pairStore from '../electron/friends-pair-store.cjs';
 import returnStore from '../electron/friends-first-contact-return.cjs';
+import admissionStore from '../electron/friends-relay-admissions.cjs';
 import requestProtocol from '../electron/friends-request-proof.cjs';
 import publicIdentity from '../electron/friends-root-public.cjs';
 import transactional from '../electron/dm-transactional-state.cjs';
@@ -18,7 +19,8 @@ const { preparePrivateContactCard } = cardProtocol;
 const { createFirstContactRequestWorker, queueFirstContactRequest } = firstContact;
 const { listFirstContactIntents, clearFirstContactIntent } = intentStore;
 const { FriendsPairStore } = pairStore;
-const { loadFirstContactReturn } = returnStore;
+const { loadFirstContactReturn, saveFirstContactReturnFromTransaction } = returnStore;
+const { FriendsRelayAdmissions } = admissionStore;
 const { preparePrivateFriendRequest } = requestProtocol;
 const { friendsProfileIdForRoot } = publicIdentity;
 const { DMTransactionalState } = transactional;
@@ -87,7 +89,7 @@ function openStorage(profileId, path) {
   }, profileId);
 }
 
-function transport(setup, native = false) {
+function transport(setup, native = false, injectedPriorAuthority = true) {
   const { route, local, device, senderCard, intent } = setup;
   const { peerProfileId: _scope, ...rosterDevice } = device;
   const counts = { claim: 0, seal: 0, submit: 0, close: 0, release: 0 };
@@ -183,12 +185,12 @@ function transport(setup, native = false) {
         },
       },
       readSenderCard() { assert.equal(localHeld || peerHeld, false); return senderCard; },
-      verifyPending(request) {
+      ...(injectedPriorAuthority && { verifyPending(request) {
         assert.equal(request.senderProfileId, intent.peerProfileId);
         assert.equal(localHeld || peerHeld, false);
         trace.push('verify-pending');
         return true;
-      },
+      } }),
       readSenderSignalProof({ local: sender, rosterHead }) {
         assert.equal(localHeld || peerHeld, false);
         beforeSenderProof?.();
@@ -476,6 +478,56 @@ test('native crossing checks prior admission outside both gates before a guarded
   assert.equal((await relay.worker(storage).resume({ requestId: intent.proof.requestId })).status, 'relay-accepted');
   assert.deepEqual(relay.trace, ['begin', 'finish', 'lookup', 'chain', 'claim', 'verify-pending', 'seal', 'submit']);
   assert.ok((await pairs.readPair(intent.localProfileId, intent.peerProfileId)).pair.friendSinceMs);
+});
+
+test('native outgoing crossing revalidates the received half after queueing without replacing its proof', async t => {
+  const setup = example();
+  const { intent, route } = setup;
+  const storage = openStorage(intent.localProfileId, ':memory:');
+  t.after(() => storage.close());
+  const pairs = new FriendsPairStore({ storage, localProfileId: intent.localProfileId });
+  const pending = { requestId: id(73), requestDigest: id(74), senderProfileId: intent.peerProfileId,
+    recipientProfileId: intent.localProfileId, issuedAtMs: now - 400, expiresAtMs: now + 500_000, status: 'pending' };
+  const snapshot = { peerRoot: intent.peerCard.profileRoot, peerTrust: 'tofu', pair: {
+    localProfileId: intent.localProfileId, peerProfileId: intent.peerProfileId, blocked: false,
+    friendSinceMs: null, closedThroughMs: 0, revision: 1, changedAtMs: now + 1, requests: [pending],
+  } };
+  await queueFirstContactRequest({ storage, intent, now: () => now + 1 });
+  await storage.transaction(async tx => {
+    assert.equal(await pairs.compareAndSetPairFromTransaction(tx, intent.localProfileId, intent.peerProfileId, null, snapshot), true);
+    assert.equal(await saveFirstContactReturnFromTransaction(tx, {
+      localProfileId: intent.localProfileId, localDeviceId: intent.localDeviceId, peerProfileId: intent.peerProfileId,
+      peerDeviceId: intent.peerDeviceId, direction: 'incoming', route: { ...route, relayId: id(75) },
+      requestId: pending.requestId, requestDigest: pending.requestDigest, expiresAtMs: pending.expiresAtMs,
+      peerRoot: snapshot.peerRoot, peerSignalPublicKey,
+    }), true);
+  });
+  const relay = transport(setup, true, false);
+  relay.publish();
+  const resume = () => relay.worker(storage).resume({ requestId: intent.proof.requestId });
+  assert.deepEqual(await resume(), { status: 'pending-admission-required' });
+  assert.deepEqual(await pairs.readPair(intent.localProfileId, intent.peerProfileId), snapshot);
+  assert.equal(relay.counts.seal, 0);
+  const expiresAtMs = now + 20_000;
+  const grants = new FriendsRelayAdmissions({ storage, profileId: intent.localProfileId, clock: () => now + 1 });
+  assert.equal((await grants.save({ expectedRevision: 0, requireCurrent: () => true, result: {
+    profileId: intent.localProfileId, deviceId: intent.localDeviceId, grantId: id(76), relayId: id(75),
+    origin: route.origin, generationId: route.generationId, fingerprint: route.tlsFingerprint, expiresAtMs,
+  } })).status, 'saved');
+
+  relay.retireBeforeCommit(() => relay.setTime(expiresAtMs));
+  await assert.rejects(resume(), /Friends authority expired before staging completed/);
+  assert.deepEqual(await pairs.readPair(intent.localProfileId, intent.peerProfileId), snapshot);
+  assert.equal(await storage.transaction(tx => tx.getState('fixture-signal', 'prepared')), null);
+  assert.equal(relay.counts.submit, 0);
+
+  relay.retireBeforeCommit(undefined);
+  relay.setTime(now + 2);
+  assert.equal((await resume()).status, 'relay-accepted');
+  const { pair } = await pairs.readPair(intent.localProfileId, intent.peerProfileId);
+  assert.equal(pair.revision, 2);
+  assert.deepEqual(pair.requests.map(row => row.status), ['accepted', 'accepted']);
+  assert.equal(pair.requests.find(row => row.requestId === pending.requestId).requestDigest, pending.requestDigest);
 });
 
 test('native lookup cannot send a code for an intent cleared after handshake', async t => {

@@ -4,12 +4,9 @@ const { createHash } = require('node:crypto');
 const { DMSignalPacketRejected } = require('./dm-signal-binding.cjs');
 const { contactCardLifetimeMs } = require('./friends-contact-exchange.cjs');
 const { FriendsPairStore } = require('./friends-pair-store.cjs');
-const { readFirstContactReturnFromTransaction, saveFirstContactReturnFromTransaction } =
-  require('./friends-first-contact-return.cjs');
+const { saveFirstContactReturnFromTransaction } = require('./friends-first-contact-return.cjs');
 const { planPrivateFriendProof } = require('./friends-proof-service.cjs');
-const { readCurrentFriendsRelayAdmissionFromTransaction } = require('./friends-relay-admissions.cjs');
-const { friendsRelayDeniedFromTransaction } = require('./friends-relay-policy.cjs');
-const { readFriendsRelaySelectionFromTransaction } = require('./friends-relay-selections.cjs');
+const { readCrossedRequestDeadline } = require('./friends-crossed-request-authority.cjs');
 const { friendsProfileIdForRoot } = require('./friends-root-public.cjs');
 
 const namespace = 'friends-first-contact-inbox';
@@ -138,26 +135,13 @@ async function commitFirstContactPacket({
       }
       async function authorizeCrossing(pending) {
         if (typeof authorizePending === 'function') return authorizePending(pending, tx);
-        if (!returnRoute || pending.senderProfileId !== localProfileId || pending.recipientProfileId !== senderProfileId) {
-          return false;
-        }
-        const scope = { localProfileId, localDeviceId, peerProfileId: senderProfileId,
-          requestId: pending.requestId, direction: 'outgoing' };
-        const locator = await readFirstContactReturnFromTransaction(tx, scope, requireLive());
-        if (!locator || locator.requestDigest !== pending.requestDigest || locator.peerRoot !== senderRoot ||
-            locator.peerDeviceId !== senderDeviceId || locator.peerSignalPublicKey !== peerSignalPublicKey) return false;
-        // The saved request records local consent. Verify the current selection
-        // and admission independently of the Relay that carried this packet.
-        const route = locator.route;
-        const selected = (await readFriendsRelaySelectionFromTransaction(tx, scope)).route;
-        if (!selected || selected.relayId !== route.relayId || selected.generationId !== route.generationId ||
-            selected.origin !== route.origin || selected.tlsFingerprint !== route.tlsFingerprint ||
-            await friendsRelayDeniedFromTransaction(tx, localProfileId, route.relayId)) return false;
-        const grant = await readCurrentFriendsRelayAdmissionFromTransaction(tx, {
-          profileId: localProfileId, deviceId: localDeviceId, route, nowMs: requireLive(),
+        if (!returnRoute) return false;
+        const deadline = await readCrossedRequestDeadline(tx, {
+          localProfileId, localDeviceId, peerProfileId: senderProfileId, peerDeviceId: senderDeviceId,
+          peerRoot: senderRoot, peerSignalPublicKey, direction: 'outgoing', pending, readTime: requireLive,
         });
-        if (!grant) return false;
-        commitDeadline = Math.min(commitDeadline, locator.expiresAtMs, grant.expiresAtMs);
+        if (deadline === null) return false;
+        commitDeadline = Math.min(commitDeadline, deadline);
         return true;
       }
       const { status, transition } = await planPrivateFriendProof({

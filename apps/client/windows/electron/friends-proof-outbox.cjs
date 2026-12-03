@@ -86,7 +86,7 @@ function packetDeadline(record, snapshot, scope, nowMs) {
 // supplied transaction for any crypto state writes. Transport runs separately.
 async function stageOutgoingFriendProof({ storage, input, envelopeId, expectedPairRevision, authorityExpiresAtMs,
   sealPacket, requireCurrent, routeBinding, directConsentRoute, requireSelectedConsentRoute = false,
-  allowInitialReturnSelection = false, localDeviceId, now = Date.now }) {
+  allowInitialReturnSelection = false, localDeviceId, readPendingDeadline, now = Date.now }) {
   const proof = exactProof(input.type, input.proof);
   const scope = Object.freeze({ localProfileId: input.localProfileId, peerProfileId: input.peerProfileId,
     type: input.type, requestId: proof.requestId });
@@ -125,7 +125,10 @@ async function stageOutgoingFriendProof({ storage, input, envelopeId, expectedPa
   const existing = await storage.transaction(replay);
   if (existing) return existing;
 
-  const { status, transition } = await planPrivateFriendProof({ ...planInput, store, nowMs: started });
+  const authorizePending = readPendingDeadline
+    ? pending => storage.transaction(async tx => (await readPendingDeadline(tx, pending)) !== null)
+    : planInput.authorizePending;
+  const { status, transition } = await planPrivateFriendProof({ ...planInput, store, nowMs: started, authorizePending });
   if (!transition) {
     return (await storage.transaction(replay)) ?? { status };
   }
@@ -136,13 +139,20 @@ async function stageOutgoingFriendProof({ storage, input, envelopeId, expectedPa
   const expiresAtMs = priorConsent ? Math.min(request.expiresAtMs, priorConsent.expiresAtMs) : request.expiresAtMs;
   // A renewable local work lease is a gate for this transaction, not a
   // permanent deadline on the stored request or its subsequent transport.
-  const commitDeadline = Math.min(expiresAtMs, authorityExpiresAtMs);
+  let commitDeadline = Math.min(expiresAtMs, authorityExpiresAtMs);
+  let written = false;
   if (!live(commitDeadline)) return { status: 'authority-expired' };
 
   return storage.transaction(async tx => {
     if (!live(commitDeadline)) return { status: 'authority-expired' };
     const raced = await replay(tx);
     if (raced) return raced;
+    if (priorConsent && readPendingDeadline) {
+      const deadline = await readPendingDeadline(tx, priorConsent);
+      if (deadline === null) return { status: 'pending-admission-required' };
+      commitDeadline = Math.min(commitDeadline, deadline);
+      if (!live(commitDeadline)) return { status: 'authority-expired' };
+    }
     if (!await store.compareAndSetPairFromTransaction(tx, scope.localProfileId, scope.peerProfileId,
       transition.previous, transition.next)) return { status: 'storage-conflict' };
     if (!live(commitDeadline)) throw new Error('Friends authority expired before sealing');
@@ -164,7 +174,10 @@ async function stageOutgoingFriendProof({ storage, input, envelopeId, expectedPa
       }
     }
     if (!live(commitDeadline)) throw new Error('Friends authority expired before staging completed');
+    written = true;
     return { status: 'staged', envelopeId };
+  }, () => {
+    if (written && !live(commitDeadline)) throw new Error('Friends authority expired before outbox commit');
   });
 }
 

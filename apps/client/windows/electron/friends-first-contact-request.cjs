@@ -10,6 +10,7 @@ const { FriendsPairStore } = require('./friends-pair-store.cjs');
 const { stageOutgoingFriendProof, readOutgoingFriendPacket, readOutgoingFriendPacketFromTransaction } = require('./friends-proof-outbox.cjs');
 const { createFirstContactSignalSealer } = require('./friends-first-contact-signal.cjs');
 const { saveFirstContactReturnFromTransaction } = require('./friends-first-contact-return.cjs');
+const { readCrossedRequestDeadline } = require('./friends-crossed-request-authority.cjs');
 const { saveFirstContactIntent, loadFirstContactIntent, clearFirstContactIntent, readFirstContactIntentFromTransaction } =
   require('./friends-first-contact-intent.cjs');
 
@@ -98,6 +99,15 @@ function createFirstContactRequestWorker({ api, local, storage, rosters, acquire
       const scope = { localProfileId: sender.profileId, peerProfileId, type: 'request', requestId };
       const snapshot = await pairs.readPair(sender.profileId, peerProfileId);
       if (snapshot?.pair.blocked || (snapshot && snapshot.peerRoot !== pinnedRoot)) return { status: 'pair-unavailable' };
+      let expectedPairRevision = intent.expectedPairRevision;
+      const pair = snapshot?.pair;
+      // Exactly one newly received, still pending request may have raced this
+      // intent. The protected writer must still verify that request and route.
+      if (pair?.revision === expectedPairRevision + 1 && pair.friendSinceMs === null &&
+          pair.closedThroughMs < intent.proof.issuedAtMs && pair.requests.some(row => row.status === 'pending' &&
+            row.senderProfileId === peerProfileId && row.expiresAtMs > readTime())) {
+        expectedPairRevision = pair.revision;
+      }
 
       lease = await acquireRoute({ route, local: sender, peerProfileId, signal });
       if (!id(lease?.rosterHead) || !time(lease.expiresAtMs) ||
@@ -174,7 +184,7 @@ function createFirstContactRequestWorker({ api, local, storage, rosters, acquire
 
       let packet = await readOutgoingFriendPacket(packetArgs);
       if (!packet) {
-        const beforeClaim = start => handoff(withPeer, start, tx => expectedPair(tx, intent.expectedPairRevision));
+        const beforeClaim = start => handoff(withPeer, start, tx => expectedPair(tx, expectedPairRevision));
         let preKeyProof;
         try {
           preKeyProof = await mailbox.claimSignalPreKey({ recipientId: peerProfileId,
@@ -211,7 +221,11 @@ function createFirstContactRequestWorker({ api, local, storage, rosters, acquire
           return guarded.result;
         } };
         const prepared = await stageOutgoingFriendProof({ ...packetArgs, storage: protectedStorage,
-          expectedPairRevision: intent.expectedPairRevision, authorityExpiresAtMs: commitDeadline,
+          expectedPairRevision, authorityExpiresAtMs: commitDeadline,
+          readPendingDeadline: verifyPending ? undefined : (tx, pending) => readCrossedRequestDeadline(tx, {
+            localProfileId: sender.profileId, localDeviceId: sender.deviceId, peerProfileId, peerDeviceId, peerRoot: pinnedRoot,
+            peerSignalPublicKey: sealer.peerSignalPublicKey, direction: 'incoming', pending, readTime,
+          }),
           requireCurrent: () => live(commitDeadline), async sealPacket(info) {
             const ciphertext = await sealer(info);
             const saved = await saveFirstContactReturnFromTransaction(info.tx, {
