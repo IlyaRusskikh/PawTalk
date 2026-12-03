@@ -87,7 +87,9 @@ Paw offers to prepare a page title for a saved draft with one supported HTTPS li
 
 On `0edc91e8`, two Windows Electron profiles using Signal and SQLCipher established the same friendship through a pinned Go HTTPS Relay with JetStream. The live checks covered both requests being submitted first, the first request arriving before the second was queued, and the first request arriving while the second was already queued. A lost submit response reused the exact ciphertext after reopening storage. Retrying an acknowledgment after removing the contact preserved the removal. These runs used isolated profiles on matching development clients.
 
-The staggered request reuses the established Signal session. The Relay still requires the addressed one-time prekey claim and can observe the Signal envelope type. Request proofs stay encrypted. Earlier development clients reject this envelope type on the request path. Automatic direct Relay approval after crossing and installed acceptance remain open.
+The staggered request reuses the established Signal session. The Relay still requires the addressed one-time prekey claim and can observe the Signal envelope type. Request proofs stay encrypted. Earlier development clients reject this envelope type on the request path.
+
+On `192ccfd`, both the simultaneous case and the case where the first request arrived while the other was queued activated direct transport after two independent confirmations. The route stayed closed after the first confirmation. The clients reused the exact encrypted response after lost replies. The requester on the selected request then sent ordinary text and received its authenticated device receipt. The friendship episode stayed in the encrypted response. A native Signal test separately confirmed that a repeated PreKey envelope can continue a known session with zero prekey accesses, and that the continuation rejects a fresh handshake. Readiness to send the first ordinary message from either device and installed acceptance remain open.
 
 Run the remaining scenarios on a disposable installed candidate with the approved providers and service policies:
 
