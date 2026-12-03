@@ -55,8 +55,8 @@ test('native Signal opens a simultaneous session continuation without accessing 
 
     const first = await device(local);
     const second = await device({ ...remote, registrationId: 41 });
-    const binding = (device, peer) => createDMSignalBinding({ api, local: device.identity,
-      peer: { ...peer.identity, publicKey: peer.publicKey } });
+    const binding = (device, peer, continueExistingSession = false) => createDMSignalBinding({ api, local: device.identity,
+      peer: { ...peer.identity, publicKey: peer.publicKey }, continueExistingSession });
     const oneTime = async (device, slot = 0) => {
       const prepared = await prepareFriendsSignalPreKey({ api, storage: device.storage, ...device.identity, route,
         authorityId: id('d'), rosterHead: id('e'), nowMs: now, expiresAtMs: now + 30_000, requireCurrent: () => true, slot });
@@ -94,8 +94,13 @@ test('native Signal opens a simultaneous session continuation without accessing 
     const [preKeySender, whisperSender, continuation, response] = nextToSecond.wire[0] === PreKey
       ? [first, second, nextToSecond, nextToFirst] : [second, first, nextToFirst, nextToSecond];
     assert.ok((await receive(whisperSender, preKeySender, continuation, existing)).equals(synthetic));
-    assert.equal((await send(preKeySender, whisperSender, 'c')).wire[0], PreKey,
-      'sending the continuation alone does not confirm the sender session');
+    const nextAddress = pair(preKeySender, whisperSender, 'c');
+    const sendBeforeConfirmation = allowed => preKeySender.storage.transaction(tx =>
+      binding(preKeySender, whisperSender, allowed)(tx).encryptMessage(nextAddress, synthetic, { requireWhisper: true }));
+    await assert.rejects(() => sendBeforeConfirmation(false), /requires an established Signal session/);
+    assert.equal((await sendBeforeConfirmation(true))[0], PreKey);
+    await assert.rejects(() => preKeySender.storage.transaction(tx => binding(preKeySender, whisperSender, true)(tx)
+      .prepareSession(unusedBundle)), /cannot prepare a new session/);
     assert.ok((await receive(preKeySender, whisperSender, response, existing)).equals(synthetic));
     assert.deepEqual([(await send(first, second, '9')).wire[0], (await send(second, first, 'a')).wire[0]], [Whisper, Whisper]);
 
@@ -103,7 +108,8 @@ test('native Signal opens a simultaneous session continuation without accessing 
     const freshAttempt = await send(freshFirst, second, 'b', unusedBundle);
     assert.equal(freshAttempt.wire[0], PreKey);
     const before = second.state();
-    await assert.rejects(() => receive(second, first, freshAttempt, existing), /cannot provision or consume a prekey/);
+    await assert.rejects(() => receive(second, first, freshAttempt, existing),
+      error => error instanceof DMSignalPacketRejected && /cannot provision or consume a prekey/.test(error.message));
     const after = second.state();
     assert.ok(after.size === before.size && [...before].every(([key, value]) => value.equals(after.get(key) ?? Buffer.alloc(0))),
       'denial leaves the session and all protected prekey records unchanged');

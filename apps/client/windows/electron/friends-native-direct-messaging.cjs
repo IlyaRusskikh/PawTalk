@@ -46,6 +46,10 @@ function matchesTextAuthority({ grantId, grantRevision, localRosterHead, peerRos
     grantRevision === roster.authority.grantRevision && localRosterHead === roster.authority.localRosterHead;
 }
 
+function crossedContinuation(context) {
+  return context.kind === undefined && typeof context.episodeId === 'string' && /^[a-f0-9]{64}$/.test(context.episodeId);
+}
+
 class SiblingIntentAuthorityLost extends Error {}
 
 // A protected observation can stage text without a Relay connection. An
@@ -202,6 +206,7 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
       transferred = true;
       return { context, mailbox: authority.mailbox, transferOptions: authority.transferOptions,
         pin: record.direct.pin, bootstrapRole: record.refreshOf ? undefined : record.direct.bootstrapRole, routeBinding, expiresAtMs, requireCurrent: current,
+        ...(crossedContinuation(context) && { continueExistingSession: true }),
         localRosterHead: authority.authority?.localRosterHead,
         peerDevice: authority.peerDevice, peerDeviceCount: authority.peerDeviceCount, verifyPair: authority.verifyPair,
         issueReadReceiptCapability: authority.issueReadReceiptCapability,
@@ -417,6 +422,7 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
       }
       const targets = Object.freeze(candidates.map(({ snapshot, record }) => Object.freeze({
         peerDeviceId: snapshot.context.peerDeviceId, pin: record.direct.pin,
+        ...(crossedContinuation(snapshot.context) && snapshot.context.direction === 'incoming' && { continueExistingSession: true }),
         ...(record.direct.bootstrapRole && !record.refreshOf && { bootstrapRole: record.direct.bootstrapRole }),
         ...(record.refreshOf && record.direct.bootstrapRole === 'initiator' && { bootstrapOriginDigest: record.receiptOriginDigest }),
         routeBinding: Object.freeze({ digest: record.digest,

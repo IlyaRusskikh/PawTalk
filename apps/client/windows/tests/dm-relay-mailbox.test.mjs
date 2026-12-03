@@ -385,7 +385,7 @@ test('read-only own-device lookup closes its request and accepts the complete au
     'publishOwnDeviceSyncIdentity', 'lookupOwnDeviceSync']);
 });
 
-test('native direct inbox accepts an exact pinned peer lease and only opens ordinary Whisper packets', async t => {
+test('native direct inbox opens Whisper and fences PreKey continuations to the crossed requester lease', async t => {
   const relay = await fixture(t);
   const { profileId, deviceId } = relay.expected;
   const mailbox = await relay.open({ origin: 'https://relay.pawtalk.net' });
@@ -400,6 +400,7 @@ test('native direct inbox accepts an exact pinned peer lease and only opens ordi
     static deserialize(encoded) { return new PublicKey(encoded); }
     constructor(encoded) { this.encoded = Buffer.from(encoded); }
     serialize() { return Buffer.from(this.encoded); }
+    equals(other) { return this.encoded.equals(other.encoded); }
   }
   class PrivateKey {
     static deserialize(encoded) { return new PrivateKey(encoded); }
@@ -408,14 +409,24 @@ test('native direct inbox accepts an exact pinned peer lease and only opens ordi
     getPublicKey() { return new PublicKey(Buffer.concat([Buffer.of(5), this.encoded])); }
   }
   let decrypted = 0;
+  let continued = 0;
   let receiptEncryptions = 0;
   class SignalStore {}
   const api = { PublicKey, PrivateKey,
     ProtocolAddress: { new: (name, deviceId) => ({ name: () => name, deviceId: () => deviceId }) },
     CiphertextMessageType: { Whisper: 2, PreKey: 3 }, SignalMessage: { deserialize: packet => packet },
+    PreKeySignalMessage: { deserialize: packet => ({ id: packet[0], preKeyId: () => 1 }) },
+    SessionRecord: { deserialize: () => ({ hasCurrentState: () => true }) },
     SessionStore: SignalStore, IdentityKeyStore: SignalStore, PreKeyStore: SignalStore,
     SignedPreKeyStore: SignalStore, KyberPreKeyStore: SignalStore,
     async signalDecrypt(packet) { decrypted++; return packet; },
+    async signalDecryptPreKey(packet, _remote, _local, _sessions, _identity, ec, signed, kyber) {
+      for (const read of [() => ec.getPreKey(1), () => signed.getSignedPreKey(2), () => kyber.getKyberPreKey(3)]) {
+        await assert.rejects(read, /cannot provision or consume a prekey/);
+      }
+      continued++;
+      return Buffer.of(packet.id);
+    },
     async signalEncrypt(plaintext) {
       assert.equal(JSON.parse(plaintext.toString('utf8')).kind, 'saved');
       const encrypted = Buffer.of(++receiptEncryptions, 0x31);
@@ -441,8 +452,9 @@ test('native direct inbox accepts an exact pinned peer lease and only opens ordi
     interactive: { limits: { maxPayloadBytes: 4096, maxEnvelopeRecords: 8, maxAdmissionBytes: 8192,
       journal: { maxEventBytes: 2048, maxEvents: 8, maxJournalBytes: 8192 } },
     supportsPeer(permission) {
+      if (!supportsInteractive) return false;
       assert.deepEqual(permission, { ...authority.context, consentDigest: authority.routeBinding.digest });
-      return supportsInteractive;
+      return true;
     } },
     subscribeRoutes() {}, clock: () => now, async acquireRoute(input) {
       acquisitions++;
@@ -525,6 +537,49 @@ test('native direct inbox accepts an exact pinned peer lease and only opens ordi
   peer.release();
   peer.release();
   assert.equal(releases, 4);
+
+  authorized = true;
+  supportsInteractive = false;
+  now = exact.expiresAtMs - 200;
+  const crossed = { ...exact.context, direction: 'outgoing', episodeId: hexId('a') };
+  const continuation = { ...exact, context: crossed, continueExistingSession: true };
+  const openContinuation = resolved => resolved.withCurrent(() =>
+    resolved.storage.transaction(tx => tx.decryptMessage(address, Buffer.of(3, 11)), resolved.beforeCommit));
+  authority = continuation;
+  const missingSession = await resolvePeer();
+  await assert.rejects(openContinuation(missingSession), /requires an existing session/);
+  missingSession.release();
+  assert.equal(continued, 0);
+
+  const peerKey = `${profileId}.${deviceId}:${peerProfileId}.${peerDeviceId}`;
+  await raw.transaction(async tx => {
+    await tx.putState('session', peerKey, Buffer.of(1));
+    await tx.putState('identity-peer', peerKey, Buffer.from(pin, 'base64url'));
+  });
+  for (const denied of [
+    { ...continuation, continueExistingSession: false },
+    { ...continuation, context: { ...crossed, direction: 'incoming' } },
+    { ...continuation, context: { ...crossed, episodeId: 'invalid' } },
+    { ...continuation, context: { ...crossed, kind: 'sibling' } },
+    { ...continuation, standby: true },
+  ]) {
+    authority = denied;
+    const resolved = await resolvePeer();
+    await assert.rejects(openContinuation(resolved), DMSignalPacketRejected);
+    resolved.release();
+  }
+  assert.equal(continued, 0);
+  authority = continuation;
+  const resolved = await resolvePeer();
+  assert.equal(resolved.isEstablishedPacket(Buffer.of(3, 11)), false, 'other lanes keep requiring Whisper framing');
+  assert.deepEqual(await openContinuation(resolved), Buffer.of(11));
+  assert.equal(continued, 1);
+  await assert.rejects(resolved.withCurrent(() => resolved.storage.transaction(tx => {
+    now = exact.expiresAtMs;
+    return tx.decryptMessage(address, Buffer.of(3, 11));
+  })), DMSignalPacketRejected);
+  assert.equal(continued, 1, 'expired crossed lease does not enter native crypto');
+  resolved.release();
 });
 
 test('authenticates and serializes the mailbox on one pinned HTTP/1.1 socket', async t => {

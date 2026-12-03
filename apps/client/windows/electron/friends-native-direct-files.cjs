@@ -177,7 +177,8 @@ function createNativeFriendsDirectFiles({ api, devices, acquireRoute, withGaller
       const expiresAtMs = Math.min(lease.expiresAtMs, expected?.expiresAtMs ?? Infinity, clock() + fileTTL);
       if (!isTime(expiresAtMs) || expiresAtMs <= clock()) return null;
       const bindCrypto = createDMSignalBinding({ api, local: { profileId, deviceId, registrationId },
-        peer: { profileId: peerId, deviceId: scope.peerDeviceId, publicKey } });
+        peer: { profileId: peerId, deviceId: scope.peerDeviceId, publicKey },
+        continueExistingSession: lease.continueExistingSession === true && context.kind === undefined && context.direction === 'incoming' });
       handedOff = true;
       return Object.freeze({ deviceId: scope.peerDeviceId, recipientAuthorization: scope.recipientAuthorization,
         routeRevision: scope.routeRevision, expiresAtMs, relay, bindCrypto, withCurrent: scope.withCurrent,

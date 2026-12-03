@@ -19,12 +19,15 @@ const isTime = value => Number.isSafeInteger(value) && value > 0;
 const stale = () => new Error('Friends direct inbox authority is no longer current');
 const siblingIngressNamespace = 'friends-sibling-signal-ingress';
 
-function bindDirectCrypto(tx, binding, { types, bootstrap, current }) {
+function bindDirectCrypto(tx, binding, { types, bootstrap, current, continueExistingSession }) {
   if (!bootstrap) return Object.freeze({ ...binding, decryptMessage(target, packet) {
-    if (!Buffer.isBuffer(packet) || packet[0] !== types.Whisper) {
-      throw new DMSignalPacketRejected('Friends direct inbox requires an established Signal session');
+    if (Buffer.isBuffer(packet)) {
+      if (packet[0] === types.Whisper) return binding.decryptMessage(target, packet);
+      if (continueExistingSession && packet[0] === types.PreKey && current()) {
+        return binding.decryptMessage(target, packet, { requireExistingSession: true });
+      }
     }
-    return binding.decryptMessage(target, packet);
+    throw new DMSignalPacketRejected('Friends direct inbox requires an established Signal session');
   } });
   return Object.freeze({ ...binding, async decryptMessage(target, packet) {
     if (!current() || !Buffer.isBuffer(packet) || packet[0] !== types.PreKey ||
@@ -215,7 +218,9 @@ function createNativeFriendsDirectInbox({ api, devices, acquireRoute, subscribeR
           bootstrap = { consentDigest, address: { ...exactAddress, envelopeId } };
         }
       }
-      const storage = store.delivery(tx => bindDirectCrypto(tx, bind(tx), { types, bootstrap, current }));
+      const continueExistingSession = !bootstrap && !lease.standby && context.kind === undefined && context.direction === 'outgoing' &&
+        lease.continueExistingSession === true && isId(context.episodeId) && Number.isSafeInteger(types.PreKey);
+      const storage = store.delivery(tx => bindDirectCrypto(tx, bind(tx), { types, bootstrap, current, continueExistingSession }));
       const attachment = !bootstrap && attachments?.({ lease, profileId, peerId: peerProfileId, deviceId, peerDeviceId, signal,
         requireCurrent: current });
       const events = bootstrap ? null : bindInteractive(interactivePolicy, lease, { ...address, envelopeId }, storage, current);

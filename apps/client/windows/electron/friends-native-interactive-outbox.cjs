@@ -78,6 +78,7 @@ function createNativeFriendsInteractiveOutbox({ api, devices, acquireRoute, with
       if (!current()) return null;
       transferred = true;
       return { scope, context, expiresAtMs, pin, mailbox, current, release,
+        continueExistingSession: lease.continueExistingSession === true && context.kind === undefined && context.direction === 'incoming',
         withCurrent: work => lease.withCurrent(() => current() ? work() : null) };
     } finally {
       if (!transferred) await release();
@@ -188,7 +189,9 @@ function createNativeFriendsInteractiveOutbox({ api, devices, acquireRoute, with
                 address.recipientProfileId !== peerId || !set.current()) throw new InteractiveAuthorityLost();
             registration ??= readDMLocalSignalRegistration(tx, local);
             const bind = createDMSignalBinding({ api, local: { ...local, registrationId: await registration },
-              peer: { profileId: peerId, deviceId: address.recipientDeviceId, publicKey: peer.publicKey } });
+              peer: { profileId: peerId, deviceId: address.recipientDeviceId, publicKey: peer.publicKey },
+              continueExistingSession: peer.target.continueExistingSession === true &&
+                peer.target.bootstrapRole === undefined && peer.target.bootstrapOriginDigest === undefined });
             return bind(tx).encryptMessage(address, plaintext, options);
           } };
         });
@@ -238,7 +241,7 @@ function createNativeFriendsInteractiveOutbox({ api, devices, acquireRoute, with
           const registrationId = await storage.transaction(tx => readDMLocalSignalRegistration(tx, local));
           if (!route.current() || clock() >= expiresAtMs) return unavailable;
           const bind = createDMSignalBinding({ api, local: { ...local, registrationId },
-            peer: { profileId: peerId, deviceId: target.peerDeviceId, publicKey } });
+            peer: { profileId: peerId, deviceId: target.peerDeviceId, publicKey }, continueExistingSession: route.continueExistingSession });
           const delivery = storage.delivery(bind);
           const guarded = { transaction: (work, beforeCommit) => delivery.transaction(work, () => {
             if (!route.current()) throw new InteractiveAuthorityLost();

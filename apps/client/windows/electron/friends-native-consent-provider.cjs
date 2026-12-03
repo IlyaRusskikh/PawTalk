@@ -3,6 +3,7 @@
 const { openRelayMailbox, readAuthenticatedDirectMailboxRoute } = require('./dm-relay-mailbox.cjs');
 const { DMRosterCheckpointStore } = require('./dm-roster-checkpoint-store.cjs');
 const { DMRosterReader, readSignedRosterDevice } = require('./dm-roster-reader.cjs');
+const { acceptedFriendsEpisode } = require('./friends-accepted-episode.cjs');
 const { FriendsDeviceIdentity } = require('./friends-device-identity.cjs');
 const { FriendsPairStore } = require('./friends-pair-store.cjs');
 const { FriendsRelayAdmissions } = require('./friends-relay-admissions.cjs');
@@ -134,7 +135,8 @@ function createFriendsNativeConsentProvider({ credentials, friendsIdentity, trac
 
   async function authorize({ context, binding, storage, signal, requireCurrent, expectedAuthority, localOnly = false,
     fileGalleryCapability = false }, previousAuthority, discover = false, alternate = false) {
-    const { localProfileId, localDeviceId, peerProfileId, peerDeviceId, pairRevision, friendSinceMs, selectionRevision, route } = context;
+    const { localProfileId, localDeviceId, peerProfileId, peerDeviceId, pairRevision, friendSinceMs,
+      selectionRevision, route, episodeId } = context;
     if (!isRevision(selectionRevision) || localProfileId === peerProfileId || typeof localOnly !== 'boolean' ||
         typeof fileGalleryCapability !== 'boolean' ||
         (localOnly && expectedAuthority === undefined)) return null;
@@ -165,7 +167,8 @@ function createFriendsNativeConsentProvider({ credentials, friendsIdentity, trac
     const peer = await pairs.readPair(localProfileId, peerProfileId);
     const at = readTime();
     if (!live() || at === null || !peer || peer.peerRoot === identity.profileKey || peer.pair.blocked || peer.pair.friendSinceMs !== friendSinceMs ||
-        peer.pair.revision !== pairRevision || peer.pair.changedAtMs > at) return null;
+        peer.pair.revision !== pairRevision || peer.pair.changedAtMs > at ||
+        (episodeId !== undefined && acceptedFriendsEpisode(peer.pair, localProfileId, peerProfileId) !== episodeId)) return null;
 
     const localInput = { localProfileId, pinnedRoot: identity.profileKey, deviceId: localDeviceId };
     const peerInput = { localProfileId, pinnedRoot: peer.peerRoot, deviceId: peerDeviceId, ...(discover && { allowExpired: true }) };
@@ -206,7 +209,8 @@ function createFriendsNativeConsentProvider({ credentials, friendsIdentity, trac
 
     function pairCurrent(latest) {
       return latest?.peerRoot === peer.peerRoot && !latest.pair.blocked && latest.pair.revision === pairRevision &&
-        latest.pair.friendSinceMs === friendSinceMs && current();
+        latest.pair.friendSinceMs === friendSinceMs && current() &&
+        (episodeId === undefined || acceptedFriendsEpisode(latest.pair, localProfileId, peerProfileId) === episodeId);
     }
 
     function withLocalAuthority(work) {

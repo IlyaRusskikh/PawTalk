@@ -141,6 +141,7 @@ function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTe
       };
       transferred = true;
       return { context, mailbox, pin, routeBinding, expiresAtMs, requireCurrent: current,
+        continueExistingSession: lease.continueExistingSession === true && context.kind === undefined && context.direction === 'incoming',
         withCurrent: work => lease.withCurrent(() => current() ? work() : null), release: () => lease.release?.() };
     } finally {
       if (!transferred) await lease.release?.();
@@ -155,8 +156,11 @@ function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTe
         typeof verifyTargets !== 'function' || !rosterCurrent()) return unavailable;
 
     const local = { profileId, deviceId: localDeviceId };
-    const targets = scope.targets.map(({ peerDeviceId, pin, routeBinding, expiresAtMs, bootstrapRole, bootstrapOriginDigest }) => ({
+    const targets = scope.targets.map(({ peerDeviceId, pin, routeBinding, expiresAtMs, bootstrapRole, bootstrapOriginDigest,
+      continueExistingSession }) => ({
       peerDeviceId, pin, publicKey: readPin(api, pin), routeBinding: readRouteBinding(routeBinding), expiresAtMs, bootstrapRole, bootstrapOriginDigest,
+      continueExistingSession: continueExistingSession === true && !addressed && !standbyDigest && !mutation && !sharedPin &&
+        bootstrapRole === undefined && bootstrapOriginDigest === undefined,
     }));
     if (targets.some(({ peerDeviceId, publicKey, routeBinding, expiresAtMs }) =>
       !isId(peerDeviceId) || !publicKey || !routeBinding || !isTime(expiresAtMs)) ||
@@ -199,7 +203,8 @@ function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTe
           if (!packet || address.envelopeId !== packet.address.envelopeId) throw new DirectOutboxAuthorityLost();
           registration ??= readDMLocalSignalRegistration(tx, local);
           const bind = createDMSignalBinding({ api, local: { ...local, registrationId: await registration },
-            peer: { profileId: peerId, deviceId: packet.peerDeviceId, publicKey: packet.publicKey } });
+            peer: { profileId: peerId, deviceId: packet.peerDeviceId, publicKey: packet.publicKey },
+            continueExistingSession: packet.continueExistingSession && !packet.bootstrap });
           const signal = bind(tx);
           if (packet.bootstrap?.bundle) {
             await signal.prepareSession(packet.bootstrap.bundle);
@@ -540,7 +545,7 @@ function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTe
         if (!route.requireCurrent()) return unavailable;
         const expiresAtMs = stagedExpiry ?? Math.min(route.expiresAtMs, clock() + textTTL);
         const bind = createDMSignalBinding({ api, local: { ...local, registrationId },
-          peer: { profileId: peerId, deviceId: peerDeviceId, publicKey } });
+          peer: { profileId: peerId, deviceId: peerDeviceId, publicKey }, continueExistingSession: route.continueExistingSession });
         const delivery = store.delivery(bind);
         return delivery.transaction(async tx => {
           const snapshot = await pairs.readPairFromTransaction(tx, profileId, peerId);
