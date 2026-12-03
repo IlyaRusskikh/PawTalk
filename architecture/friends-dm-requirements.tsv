@@ -23,7 +23,7 @@ requirement	dag_area	status	verification_reference	revision
 В22	A4	partial	E-72, E-74, E-232, E-290, E-291, E-292	1e378e8, 3a5cbd7c, 164feef4, 1a8905d9
 В23	A4, A5	partial	E-76, E-81, E-293, E-294, E-295, E-296, E-297	2fb15225, ac3f37c4, 0f0b45b1, 4101a2ba, ff9d1700
 В24	A4, A5	partial	E-69, E-302	467778fd
-В25	A4, A5	partial	E-69, E-641, E-644, E-649	192ccfd
+В25	A4, A5	partial	E-69, E-641, E-644, E-649, E-657	fbc0d381
 В26	A1, A4	partial	E-71, E-74	-
 В27	A4	partial	E-407, E-489	-
 В28	A4	partial	E-489	-
