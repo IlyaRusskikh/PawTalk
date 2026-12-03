@@ -28,6 +28,7 @@ const routeFields = ['relayId', 'generationId', 'origin', 'tlsFingerprint'];
 const publicationFields = ['version', 'operationId', 'revision', 'pairRevision', 'friendSinceMs', 'selectionRevision',
   'rosterHead', 'route', 'detailsDigest', 'expiresAtMs', 'targets'];
 const targetFields = ['deviceId', 'pin', 'digest', 'sendRevision', 'receiveRevision', 'envelopeId', 'packetDigest'];
+const reportModes = new Set(['available', 'away', 'dnd']);
 
 class PublicationRevoked extends Error {}
 
@@ -47,7 +48,8 @@ function sameRoute(left, right) {
 }
 
 function samePublication(left, right) {
-  return right && left.policyBinding === right.policyBinding && sameRoute(left.route, right.route) &&
+  return right && left.policyBinding === right.policyBinding && left.activityBinding === right.activityBinding &&
+    sameRoute(left.route, right.route) &&
     publicationFields.every(key => key === 'route' || key === 'targets' || left[key] === right[key]);
 }
 
@@ -87,8 +89,10 @@ async function readPublication(tx, lane, owner, peerId) {
     if (raw.length > 12 * 1024) throw corrupted();
     const row = JSON.parse(raw.toString('utf8'));
     const presence = lane === presenceLane;
-    if (!exact(row, presence ? [...publicationFields, 'policyBinding'] : publicationFields) ||
-        row.version !== (presence ? 2 : 1) || (presence && !id(row.policyBinding)) || !operation(row.operationId) ||
+    const aggregate = presence && row?.version === 3;
+    if (!exact(row, presence ? [...publicationFields, 'policyBinding', ...(aggregate ? ['activityBinding'] : [])] : publicationFields) ||
+        row.version !== (aggregate ? 3 : presence ? 2 : 1) || (presence && !id(row.policyBinding)) ||
+        (aggregate && !id(row.activityBinding)) || !operation(row.operationId) ||
         ![row.revision, row.pairRevision, row.friendSinceMs, row.selectionRevision, row.expiresAtMs].every(positive) ||
         !id(row.detailsDigest) || !id(row.rosterHead) || !readRoute(row.route) ||
         !Array.isArray(row.targets) || row.targets.length < 1 || row.targets.length > maxTargets) throw corrupted();
@@ -184,6 +188,24 @@ function createNativeFriendsProfileOutbox({ api, devices, withRecipients, acquir
     return { policy, binding };
   }
 
+  async function currentContactActivity(tx, opened, publication, live, localRosterHead, time) {
+    const { source, claim } = opened;
+    const requireCurrent = () => live() && source.current() === true;
+    if (!id(localRosterHead) || claim.rosterHead !== localRosterHead || !requireCurrent()) return null;
+    const observed = await source.readActivity(tx, { requireCurrent, localRosterHead });
+    const activityIncluded = observed != null && Object.hasOwn(observed, 'lastActivityAtMs');
+    const checkedAt = time();
+    if (!requireCurrent() || !exact(observed, ['status', 'expiresAtMs', ...(activityIncluded ? ['lastActivityAtMs'] : [])]) ||
+        !reportModes.has(observed.status) || !positive(observed.expiresAtMs) || observed.expiresAtMs <= checkedAt ||
+        (activityIncluded && (!positive(observed.lastActivityAtMs) || observed.lastActivityAtMs > checkedAt))) return null;
+    const lastActivityAtMs = publication.policy.shareLastActivity && activityIncluded ? observed.lastActivityAtMs : null;
+    // The dynamic observation authorizes a pulse. Its mode still comes from
+    // confirmed policy, whose revision is checked independently by the peer.
+    const expiresAtMs = observed.expiresAtMs;
+    const binding = digest(JSON.stringify([localRosterHead, observed.status, expiresAtMs, lastActivityAtMs]));
+    return { binding, expiresAtMs, lastActivityAtMs };
+  }
+
   async function getOwner(profileId, live) {
     if (!id(profileId) || !live()) return null;
     const local = await devices.get(profileId);
@@ -243,7 +265,7 @@ function createNativeFriendsProfileOutbox({ api, devices, withRecipients, acquir
       if (contactPresence && !publisher) return unavailable;
       return await withRecipients({ storage, profileId, peerId, expectedPairRevision: pairRevision,
         friendSinceMs, signal, requireCurrent: live, reconcileMissing: false }, async set => {
-        const { localDeviceId, selectionRevision, rosterHead, targets, verifyTargets } = set;
+        const { localDeviceId, selectionRevision, rosterHead, localRosterHead, targets, verifyTargets } = set;
         const route = readRoute(set.route);
         if (localDeviceId !== owner.deviceId || !positive(selectionRevision) || !id(rosterHead) || !route ||
             !Array.isArray(targets) || !targets.length || targets.length > maxTargets ||
@@ -264,8 +286,8 @@ function createNativeFriendsProfileOutbox({ api, devices, withRecipients, acquir
           [...chosen.values()].every(({ scope }) => supportsPeer(scope.permission) === true);
         const time = timeGuard(current);
         const routeDeadline = Math.min(publisher?.claim.validUntilMs ?? Infinity, ...[...chosen.values()].map(target => target.expiresAtMs));
-        const observedAtMs = time(routeDeadline);
-        const expiresAtMs = Math.min(routeDeadline, observedAtMs + ttlMs);
+        const startedAtMs = time(routeDeadline);
+        let expiresAtMs = Math.min(routeDeadline, startedAtMs + ttlMs);
         const delivery = storage.delivery(tx => {
           let registration;
           return { async encryptMessage(address, plaintext) {
@@ -281,9 +303,15 @@ function createNativeFriendsProfileOutbox({ api, devices, withRecipients, acquir
           if (!await pairCurrent(tx, storage, input, time(expiresAtMs)) || !await verifyTargets(tx)) throw new PublicationRevoked();
           const publication = publisher && await currentContactPolicy(tx, publisher, current);
           if (publisher && !publication) return unavailable;
+          const aggregated = publisher && typeof publisher.source.readActivity === 'function';
+          const activity = aggregated && await currentContactActivity(tx, publisher, publication, current, localRosterHead, time);
+          if (aggregated && !activity) return unavailable;
+          const observedAtMs = activity ? time(expiresAtMs) : startedAtMs;
+          if (activity) expiresAtMs = Math.min(expiresAtMs, activity.expiresAtMs);
+          if (expiresAtMs <= observedAtMs) return unavailable;
           let lastActivityAtMs = null;
           if (publication?.policy.shareLastActivity) {
-            lastActivityAtMs = typeof publisher.source.readLastActivity === 'function'
+            lastActivityAtMs = activity ? activity.lastActivityAtMs : typeof publisher.source.readLastActivity === 'function'
               ? publisher.source.readLastActivity(publication.policy) : publisher.source.lastActivityAtMs;
           }
           const presence = publication && readContactPresence({ publisherProofs: publisher.source.publisherProofs,
@@ -293,22 +321,33 @@ function createNativeFriendsProfileOutbox({ api, devices, withRecipients, acquir
           const existing = await readPublication(tx, lane, owner, peerId);
           const revision = expectedRevision + 1;
           if (!positive(revision)) return unavailable;
-          if (existing?.operationId === operationId) {
-            if (existing.revision !== revision ||
-                (publication ? existing.policyBinding !== publication.binding : existing.detailsDigest !== detailsDigest) ||
-                existing.pairRevision !== pairRevision ||
-                existing.friendSinceMs !== friendSinceMs || existing.selectionRevision !== selectionRevision ||
-                existing.rosterHead !== rosterHead || !sameRoute(existing.route, route) || existing.expiresAtMs > routeDeadline ||
-                existing.targets.length !== devicesToSend.length || existing.targets.some((target, index) =>
-                  target.deviceId !== devicesToSend[index] || Object.entries(chosen.get(target.deviceId).binding)
-                    .some(([key, value]) => target[key] !== value))) return unavailable;
-            time(existing.expiresAtMs);
-            const pending = await pendingTargets(tx, owner, peerId, existing);
+          const matchesExisting = existing &&
+            (publication ? existing.policyBinding === publication.binding : existing.detailsDigest === detailsDigest) &&
+            existing.activityBinding === (activity ? activity.binding : undefined) &&
+            existing.pairRevision === pairRevision && existing.friendSinceMs === friendSinceMs &&
+            existing.selectionRevision === selectionRevision && existing.rosterHead === rosterHead &&
+            sameRoute(existing.route, route) && existing.expiresAtMs <= Math.min(routeDeadline, activity?.expiresAtMs ?? Infinity) &&
+            existing.targets.length === devicesToSend.length && existing.targets.every((target, index) =>
+              target.deviceId === devicesToSend[index] && Object.entries(chosen.get(target.deviceId).binding)
+                .every(([key, value]) => target[key] === value));
+          async function reuseExisting(pending) {
+            expiresAtMs = Math.min(expiresAtMs, existing.expiresAtMs);
             for (const target of existing.targets) await readCiphertext(tx, addressFor(owner, peerId, target), target);
+            time(expiresAtMs);
+            return { status: 'already-staged', revision: existing.revision, delivery: pending.length ? 'queued' : 'relay-accepted' };
+          }
+          if (existing?.operationId === operationId) {
+            if (existing.revision !== revision || !matchesExisting) return unavailable;
             time(existing.expiresAtMs);
-            return { status: 'already-staged', revision, delivery: pending.length ? 'queued' : 'relay-accepted' };
+            return reuseExisting(await pendingTargets(tx, owner, peerId, existing));
           }
           if ((existing?.revision ?? 0) !== expectedRevision) return unavailable;
+          if (activity && matchesExisting && time(expiresAtMs) < existing.expiresAtMs) {
+            // Worker renewals use new operation IDs. Retain the exact live
+            // queued pulse instead of spending a Signal step on equivalent work.
+            const pending = await pendingTargets(tx, owner, peerId, existing);
+            if (pending.length || expiresAtMs <= existing.expiresAtMs) return reuseExisting(pending);
+          }
           const peers = [];
           let pendingCount = 0;
           for (const peer of await readPendingPeers(tx, lane, owner, maxPendingEnvelopes)) {
@@ -352,8 +391,9 @@ function createNativeFriendsProfileOutbox({ api, devices, withRecipients, acquir
               await tx.removeState(acceptances, key);
             }
           }
-          const row = { version: presence ? 2 : 1, operationId, revision, pairRevision, friendSinceMs, selectionRevision,
-            rosterHead, route, detailsDigest, expiresAtMs, targets: addressed, ...(presence && { policyBinding: publication.binding }) };
+          const row = { version: activity ? 3 : presence ? 2 : 1, operationId, revision, pairRevision, friendSinceMs, selectionRevision,
+            rosterHead, route, detailsDigest, expiresAtMs, targets: addressed, ...(presence && { policyBinding: publication.binding }),
+            ...(activity && { activityBinding: activity.binding }) };
           await tx.putState(lane.publications, publicationKey(owner, peerId), Buffer.from(JSON.stringify(row)));
           await tx.putState(lane.indices, ownerKey(owner), Buffer.from([...peers, peerId].sort().join(''), 'hex'));
           time(expiresAtMs);
@@ -376,7 +416,8 @@ function createNativeFriendsProfileOutbox({ api, devices, withRecipients, acquir
   async function submit(storage, owner, peerId, row, target, signal, live, time) {
     const address = addressFor(owner, peerId, target);
     const publisher = contactPresence && await openContact({ storage, profileId: owner.profileId, peerId, signal }, owner, live);
-    if (contactPresence && (!publisher || !await storage.transaction(async tx =>
+    if (contactPresence && (!publisher || (typeof publisher.source.readActivity === 'function') !== Boolean(row.activityBinding) ||
+        !await storage.transaction(async tx =>
       (await currentContactPolicy(tx, publisher, live))?.binding === row.policyBinding))) return true;
     const lease = await acquireRoute({ profileId: owner.profileId, peerId, peerDeviceId: target.deviceId,
       route: row.route, storage, signal, requireCurrent: live });
@@ -406,9 +447,17 @@ function createNativeFriendsProfileOutbox({ api, devices, withRecipients, acquir
           if (!samePublication(row, latest) || targetFields.some(key => boundTarget?.[key] !== target[key]) ||
               !await pairCurrent(tx, storage, { profileId: owner.profileId, peerId,
                 pairRevision: row.pairRevision, friendSinceMs: row.friendSinceMs }, time(row.expiresAtMs)) ||
-              await readAcceptance(tx, address) ||
-              (publisher && (await currentContactPolicy(tx, publisher, current))?.binding !== row.policyBinding) || !current()) return null;
+              await readAcceptance(tx, address) || !current()) return null;
+          if (publisher) {
+            const publication = await currentContactPolicy(tx, publisher, current);
+            if (publication?.binding !== row.policyBinding) return null;
+            if (row.activityBinding) {
+              const activity = await currentContactActivity(tx, publisher, publication, current, lease.localRosterHead, time);
+              if (!activity || activity.binding !== row.activityBinding || row.expiresAtMs > activity.expiresAtMs) return null;
+            }
+          }
           const ciphertext = await readCiphertext(tx, address, target);
+          time(row.expiresAtMs);
           return { ciphertext, expiresAtMs: row.expiresAtMs, receiptDigest: null };
         },
       };

@@ -54,6 +54,10 @@ function readOwnDeviceRelayChoice(scope, peerDeviceId) {
   return scope.storage.transaction(tx => readChoice(tx, key));
 }
 
+function readOwnDeviceRelayChoiceFromTransaction(tx, scope, peerDeviceId) {
+  return readChoice(tx, keyFor(scope, peerDeviceId));
+}
+
 function retainOwnDeviceRelayChoice(scope, peerDeviceId, expected, work) {
   const key = keyFor(scope, peerDeviceId);
   return gated(key, async () => {
@@ -134,5 +138,5 @@ async function changeOwnDeviceRelayChoice({ scope, peerDeviceId, expected, route
   });
 }
 
-module.exports = { isFriendsDeviceId, sameOwnDeviceRelayRoute, readOwnDeviceRelayChoice, retainOwnDeviceRelayChoice,
+module.exports = { isFriendsDeviceId, sameOwnDeviceRelayRoute, readOwnDeviceRelayChoice, readOwnDeviceRelayChoiceFromTransaction, retainOwnDeviceRelayChoice,
   readOwnDeviceRelayRoster, withOwnDeviceRelayRoster, acquireOwnDeviceRelayAdmission, changeOwnDeviceRelayChoice };

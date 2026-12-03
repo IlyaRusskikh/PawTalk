@@ -124,22 +124,24 @@ async function openOwnDeviceRelaySession({ selected, origin, authority, devices,
 }
 
 async function queryOwnDeviceRelayPermission({ route, profileId, deviceId, role, senderDeviceId, recipientDeviceId,
-  rosterHead, localSignalProof, authority, devices, signal, openTLS = openAutomaticRelayTLS, clock = Date.now }) {
+  rosterHead, localSignalProof, authority, devices, signal, openTLS = openAutomaticRelayTLS, clock = Date.now, publishIdentity = true }) {
   if (!['sender', 'recipient'].includes(role) || ![senderDeviceId, recipientDeviceId].every(value => hex(value)) ||
       senderDeviceId === recipientDeviceId || deviceId !== (role === 'sender' ? senderDeviceId : recipientDeviceId) ||
       typeof authority?.current !== 'function' || typeof authority?.withCurrent !== 'function' ||
-      localSignalProof?.profileId !== profileId || localSignalProof.deviceId !== deviceId ||
-      localSignalProof.rosterHead !== rosterHead) throw mailboxError('INVALID');
+      typeof publishIdentity !== 'boolean' || (publishIdentity && (localSignalProof?.profileId !== profileId ||
+        localSignalProof.deviceId !== deviceId || localSignalProof.rosterHead !== rosterHead))) throw mailboxError('INVALID');
   const { origin, relayId, generationId, tlsFingerprint: fingerprint } = route;
   const scopes = role === 'sender' ? 16 : 32;
   const selected = Object.freeze({ profileId, deviceId, rosterHead, relayId, generationId, scopes, fingerprint });
   const { run, handshakeSend, close } = await openOwnDeviceRelaySession({ selected, origin, authority, devices, openTLS, signal, clock });
   try {
-    await run({ op: 'publishOwnDeviceSyncIdentity', scopes, rosterHead,
-      signalPublicKey: localSignalProof.signalPublicKey, signature: localSignalProof.signature }, reply => {
-      if (!isShape(reply, ['ok']) || reply.ok !== true) throw mailboxError('PROTOCOL');
-      return true;
-    }, handshakeSend);
+    if (publishIdentity) {
+      await run({ op: 'publishOwnDeviceSyncIdentity', scopes, rosterHead,
+        signalPublicKey: localSignalProof.signalPublicKey, signature: localSignalProof.signature }, reply => {
+        if (!isShape(reply, ['ok']) || reply.ok !== true) throw mailboxError('PROTOCOL');
+        return true;
+      }, handshakeSend);
+    }
     return await run({ op: 'lookupOwnDeviceSync', scopes, senderDeviceId, recipientDeviceId }, reply => {
       if (!isShape(reply, ['rosterHead', 'routeRevision', 'expiresAtMs', 'peerSignalProof']) ||
           reply.rosterHead !== rosterHead || !timestamp(reply.routeRevision) || !timestamp(reply.expiresAtMs)) throw mailboxError('PROTOCOL');

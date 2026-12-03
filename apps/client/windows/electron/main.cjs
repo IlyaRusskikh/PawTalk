@@ -159,7 +159,8 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
   const standbyText = nativeSignal?.standbyText;
   const attachmentDirectory = profileId => path.join(messengerRoot, reauthorizedDirectories.get(profileId) ?? profileId, 'media');
   let presence;
-  const presenceActivity = profileExchange?.contactPresence && createFriendsPresenceActivity({
+  const aggregatePresence = nativeSignal?.ownDeviceSync?.presence?.activityReports;
+  const presenceActivity = profileExchange?.contactPresence && !aggregatePresence && createFriendsPresenceActivity({
     openPublication: input => presence?.openContactPublication(input),
   });
   const nativeContext = { ...nativeSignal, identity, devices: relayDevice, rosters: rosterReader };
@@ -180,7 +181,8 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
     ...(sharedPins && { sharedPins }),
     ...(profileExchange && { profileExchange: { ...profileExchange,
       ...(profileExchange.contactPresence && { contactPresence: {
-        ...profileExchange.contactPresence, open: presenceActivity.open,
+        ...profileExchange.contactPresence,
+        open: aggregatePresence ? scope => presence?.openContactPublication(scope) : presenceActivity.open,
       } }),
     } }),
     ...(routeDisclosure && { routeDisclosure: { ...routeDisclosure, identity,
@@ -425,6 +427,7 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
     identity, devices: relayDevice, rosters: rosterReader, withAccess: withRelaySelection,
     readPublisherProof: localPresenceIssuer ? input => identity.readPresencePublisher(input) : ownPresence.readPublisherProof,
     requestTTL: ownPresence.requestTTL, publisherHandoff: Boolean(localPresenceIssuer), activityReports: ownPresence.activityReports,
+    ...(aggregatePresence && { preparePresenceProjection: scope => ownDeviceRelay?.preparePresenceProjection(scope) }),
     onQueued: () => { ownDeviceRelay?.wake(); },
   });
   registerFriendsProfileDetailsIPC({ ipcMain, authorized, captureDocument: captureCurrentDocument,

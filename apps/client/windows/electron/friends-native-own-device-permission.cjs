@@ -11,13 +11,13 @@ const isId = value => typeof value === 'string' && value.length === 64 && !/[^a-
 // Relay checks the independent permission; a signed roster alone never opens it.
 async function readAdmittedOwnDeviceSyncPermission({ identity, devices, rosters, admissions, storage, api,
   profileId, deviceId, senderDeviceId, recipientDeviceId, role, route: selected, signal, requireCurrent,
-  withCurrentRoute = work => work(), openTLS, clock = Date.now, query = queryOwnDeviceRelayPermission }) {
+  withCurrentRoute = work => work(), openTLS, clock = Date.now, publishIdentity = true, query = queryOwnDeviceRelayPermission }) {
   const route = readPrivateContactCardRoutes([selected])?.[0];
   if (!route || !isId(route.generationId) || ![profileId, senderDeviceId, recipientDeviceId].every(isId) ||
       senderDeviceId === recipientDeviceId || !['sender', 'recipient'].includes(role) ||
       deviceId !== (role === 'sender' ? senderDeviceId : recipientDeviceId) ||
       !(signal instanceof AbortSignal) || typeof requireCurrent !== 'function' ||
-      typeof withCurrentRoute !== 'function') return null;
+      typeof withCurrentRoute !== 'function' || typeof publishIdentity !== 'boolean') return null;
   const live = () => !signal.aborted && requireCurrent() === true;
   if (!live()) return null;
   const root = await identity.get();
@@ -37,9 +37,9 @@ async function readAdmittedOwnDeviceSyncPermission({ identity, devices, rosters,
   const peer = readSignedRosterDevice({ ...rosterScope, proof, deviceId: peerId, nowMs: now });
   if (!rosterDevice || rosterDevice.deviceKey !== local.deviceKey || !peer || !live()) return null;
   const { rosterHead } = rosterDevice;
-  const localSignalProof = await devices.issueSignalIdentityProof({ profileId, deviceId, rosterProof: proof,
+  const localSignalProof = publishIdentity && await devices.issueSignalIdentityProof({ profileId, deviceId, rosterProof: proof,
     rosters, storage, api, clock, signal });
-  if (!localSignalProof || !live()) return null;
+  if ((publishIdentity && !localSignalProof) || !live()) return null;
 
   let observedAt = now;
   let expiresAtMs = Math.min(rosterDevice.expiresAtMs, proof.approval.validUntilMs, result.expiresAtMs);
@@ -63,7 +63,7 @@ async function readAdmittedOwnDeviceSyncPermission({ identity, devices, rosters,
   let response;
   try {
     response = await query({ route, profileId, deviceId, role, senderDeviceId, recipientDeviceId, rosterHead,
-      localSignalProof, devices, authority,
+      localSignalProof, devices, authority, publishIdentity,
       signal: admission.policySignal ? AbortSignal.any([signal, admission.policySignal].filter(Boolean)) : signal, clock, openTLS });
   } catch (error) {
     if (!live() || error?.code?.startsWith('DM_RELAY_MAILBOX_')) return null;

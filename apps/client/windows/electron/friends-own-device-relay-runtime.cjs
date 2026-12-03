@@ -3,16 +3,22 @@
 const { randomInt } = require('node:crypto');
 const { planDMRetry } = require('../../../../shared/dm-retry.mjs');
 const { createNativeFriendsOwnDeviceBootstrapWorker } = require('./friends-native-own-device-bootstrap.cjs');
-const { readOwnDeviceRelayChoice, readOwnDeviceRelayRoster, retainOwnDeviceRelayChoice, withOwnDeviceRelayRoster,
-  acquireOwnDeviceRelayAdmission } = require('./friends-own-device-relay-choice.cjs');
+const { isFriendsDeviceId, sameOwnDeviceRelayRoute, readOwnDeviceRelayChoice, readOwnDeviceRelayChoiceFromTransaction,
+  readOwnDeviceRelayRoster, retainOwnDeviceRelayChoice, withOwnDeviceRelayRoster, acquireOwnDeviceRelayAdmission } =
+  require('./friends-own-device-relay-choice.cjs');
+const { readAdmittedOwnDeviceSyncPermission } = require('./friends-native-own-device-permission.cjs');
+const { createFriendsOwnDeviceSyncAuthority, readOwnDeviceSyncAuthority } = require('./friends-own-device-sync-authority.cjs');
+const { FriendsRelayAdmissions, readCurrentFriendsRelayAdmissionRecordFromTransaction } = require('./friends-relay-admissions.cjs');
+const { friendsRelayDeniedFromTransaction } = require('./friends-relay-policy.cjs');
 
 const retryDelayMs = 5000;
 const idleDelayMs = 30000;
 const maxPassesBeforeRotation = 2;
 
 function createFriendsOwnDeviceRelayRuntime({ withAccess, identity, devices, rosters, api, policy,
-  mayRun, presence, clock = Date.now, openTLS, openWorker = createNativeFriendsOwnDeviceBootstrapWorker }) {
+  mayRun, presence, clock = Date.now, openTLS, openWorker = createNativeFriendsOwnDeviceBootstrapWorker, queryPresencePermission }) {
   const statuses = new Map();
+  let projectionLifetime = new AbortController();
   let running;
   const keyFor = ({ profileId, localDeviceId, peerDeviceId }) => [profileId, localDeviceId, peerDeviceId].join('.');
 
@@ -202,6 +208,8 @@ function createFriendsOwnDeviceRelayRuntime({ withAccess, identity, devices, ros
 
   function stop() {
     statuses.clear();
+    projectionLifetime.abort();
+    projectionLifetime = new AbortController();
     if (!running) return Promise.resolve();
     const previous = running;
     previous.dirty = false;
@@ -209,7 +217,71 @@ function createFriendsOwnDeviceRelayRuntime({ withAccess, identity, devices, ros
     return previous.task;
   }
 
-  return Object.freeze({ wake, stop, status });
+  async function preparePresenceProjection(input) {
+    const { profileId, deviceId = input?.localDeviceId, storage, signal: suppliedSignal, requireCurrent } = input ?? {};
+    if (!presence?.activityReports || ![profileId, deviceId].every(isFriendsDeviceId) ||
+        (input.localDeviceId !== undefined && input.localDeviceId !== deviceId) ||
+        !(suppliedSignal instanceof AbortSignal) || typeof storage?.transaction !== 'function' ||
+        typeof requireCurrent !== 'function') return null;
+    const signal = AbortSignal.any([suppliedSignal, projectionLifetime.signal]);
+    let observedAt = 0;
+    let rosterDeadline = Infinity;
+    function current() {
+      if (signal.aborted || !mayRun() || requireCurrent() !== true) return false;
+      const at = clock();
+      if (!Number.isSafeInteger(at) || at <= 0 || at < observedAt || at >= rosterDeadline) return false;
+      observedAt = at;
+      return true;
+    }
+    const scope = { profileId, localDeviceId: deviceId, storage, signal, requireCurrent: current };
+    const roster = await readOwnDeviceRelayRoster({ identity, devices, rosters, scope, clock });
+    if (!roster || roster.peers.length > 9 || !current()) return null;
+    rosterDeadline = Math.min(roster.expiresAtMs, roster.proof.approval.validUntilMs);
+    const admissions = new FriendsRelayAdmissions({ storage, profileId, clock });
+
+    // Ready workers are deliberately closed between polls. Obtain independent
+    // recipient lookups without opening application mailboxes or publishing keys.
+    const candidates = (await Promise.all(roster.peers.sort().map(async peerDeviceId => {
+      const choice = await readOwnDeviceRelayChoice(scope, peerDeviceId);
+      if (!choice.route || !current()) return null;
+      const admission = await acquireOwnDeviceRelayAdmission(scope, choice.route, clock);
+      if (!admission || !current()) return null;
+      const live = () => current() && admission.lease.policyCurrent() === true && observedAt < admission.expiresAtMs;
+      const permission = createFriendsOwnDeviceSyncAuthority({ identity, devices, rosters, api, clock,
+        readPermission: request => readAdmittedOwnDeviceSyncPermission({ ...request, identity, devices, rosters, api, storage,
+          admissions, clock, openTLS, profileId, deviceId, senderDeviceId: peerDeviceId, recipientDeviceId: deviceId,
+          route: choice.route, publishIdentity: false, query: queryPresencePermission,
+          withCurrentRoute: work => retainOwnDeviceRelayChoice(scope, peerDeviceId, choice, work) }) });
+      const capability = await permission.acquire({ profileId, role: 'recipient', signal, requireCurrent: live });
+      if (!capability || capability.context.rosterHead !== roster.rosterHead || !live()) return null;
+      return { capability, peerDeviceId, choice, admission };
+    }))).filter(Boolean);
+    if (!current()) return null;
+
+    return Object.freeze({ profileKey: roster.rosterScope.pinnedRoot, roster: roster.proof,
+      capabilities: Object.freeze(candidates.map(({ capability }) => capability)), current,
+      async readCapabilities(tx, localRosterHead) {
+        if (!current() || localRosterHead !== roster.rosterHead) return null;
+        // The caller already holds the roster fence and storage writer. Do
+        // not reacquire per-peer choice, grant or roster locks in this path.
+        const checked = [];
+        for (const { capability, peerDeviceId, choice, admission } of candidates) {
+          const authority = readOwnDeviceSyncAuthority(capability);
+          if (!authority.current()) continue;
+          const selected = await readOwnDeviceRelayChoiceFromTransaction(tx, scope, peerDeviceId);
+          if (selected.revision !== choice.revision || !sameOwnDeviceRelayRoute(selected.route, choice.route) ||
+              await friendsRelayDeniedFromTransaction(tx, profileId, choice.route.relayId)) continue;
+          const admitted = await readCurrentFriendsRelayAdmissionRecordFromTransaction(tx,
+            { profileId, deviceId, route: choice.route, nowMs: observedAt });
+          if (admitted?.revision === admission.revision && admitted.result.grantId === admission.grant.grantId &&
+              authority.current()) checked.push(capability);
+        }
+        return current() ? Object.freeze(checked.filter(capability => readOwnDeviceSyncAuthority(capability).current() === true)) : null;
+      },
+    });
+  }
+
+  return Object.freeze({ wake, stop, status, preparePresenceProjection });
 }
 
 module.exports = { createFriendsOwnDeviceRelayRuntime };

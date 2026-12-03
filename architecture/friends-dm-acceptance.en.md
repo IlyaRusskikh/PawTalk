@@ -118,6 +118,8 @@ On source snapshot SHA256 `907d7585fab40f528bbed7e856da40ea656a5c260367c31dee1db
 
 The review of `6fb49d35` through `bec050b9` moved the superseded presence implementations under test fixtures and retained their coverage. The installed client packages the shared parser and private aggregator with the designated-publisher implementation. The activity queue can retry a fresh packet under the same confirmed policy after newer activity, using the original ciphertext. A missing route no longer prevents recording expiry of an accepted report. The three-device fixture uses real Signal and SQLCipher with a disposable in-memory mailbox. Publishing the aggregate to contacts and stock activation remain open.
 
+The opt-in Windows activity path obtains fresh read-only permissions for the publisher's own device routes. The contact outbox verifies the local roster head separately from the contact's roster and checks the chosen own-device routes and admissions inside the protected transaction. A positive aggregate permits a pulse in the existing format using the confirmed profile mode. Missing evidence, expired evidence or invisible policy produces no new pulse. The packet deadline is capped by the observation deadline, and a retry of the same pulse uses the stored ciphertext. This path requires the existing development opt-in. Installed activation and acceptance remain open.
+
 ## External architecture reviews and decisions
 
 | Review | Applied boundary and remaining gate |

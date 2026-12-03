@@ -15,7 +15,7 @@ import { createAdmittedOwnDeviceSyncPermissionReader, readAdmittedOwnDeviceSyncP
 import { createFriendsOwnDeviceSyncAuthority } from '../electron/friends-own-device-sync-authority.cjs';
 import { fixtureAdmissionStorage, fixtureProtector } from './dm-relay-roster-publication-client.cjs';
 import { registerFriendsOwnDeviceRelayIPC } from '../electron/friends-own-device-relay-ipc.cjs';
-import { readOwnDeviceRelayChoice } from '../electron/friends-own-device-relay-choice.cjs';
+import { changeOwnDeviceRelayChoice, readOwnDeviceRelayChoice, readOwnDeviceRelayRoster } from '../electron/friends-own-device-relay-choice.cjs';
 import { createFriendsOwnDeviceRelayRuntime } from '../electron/friends-own-device-relay-runtime.cjs';
 import { changeFriendsRelayDenylist } from '../electron/friends-relay-policy.cjs';
 
@@ -73,7 +73,8 @@ async function fixture(t) {
   const input = { identity, devices, rosters, admissions, storage, api, profileId, role: 'sender', deviceId: local.deviceId,
     senderDeviceId: local.deviceId, recipientDeviceId: peer.deviceId, route, clock, requireCurrent, signal: new AbortController().signal };
   const response = { rosterHead, routeRevision: 4, expiresAtMs: now + 15_000, peerSignalProof };
-  return { input, admission, response, localProof, secondPeerId: secondPeer.deviceId, advance(ms) { now += ms; } };
+  return { input, admission, response, localProof, secondPeerId: secondPeer.deviceId, secondPeerProof: proof(secondPeer, 7),
+    advance(ms) { now += ms; } };
 }
 
 test('the validated lookup grants only the exact current admitted direction and stops after grant retirement', async t => {
@@ -273,3 +274,48 @@ test('a deny then allow retires cached readiness and rechecks the same own-devic
   assert.equal(runtime.status(key), 'ready');
   assert.deepEqual(await readOwnDeviceRelayChoice(scope, peerDeviceId), { route: input.route, revision: 1 });
 });
+
+test('publisher preflight holds two receiver authorities without workers and verifies choices under one protected reader',
+  { timeout: 5000 }, async t => {
+    const { input, response, secondPeerId, secondPeerProof } = await fixture(t);
+    const scope = { storage: input.storage, profileId: input.profileId, localDeviceId: input.deviceId, signal: input.signal,
+      requireCurrent: input.requireCurrent };
+    const roster = await readOwnDeviceRelayRoster({ ...input, scope });
+    for (const peerDeviceId of [input.recipientDeviceId, secondPeerId]) {
+      assert.deepEqual(await changeOwnDeviceRelayChoice({ ...input, scope, roster, peerDeviceId, route: input.route,
+        expected: { revision: 0, route: null }, expectedAdmissionRevision: 1 }), { status: 'selected' });
+    }
+    let queries = 0;
+    const runtime = createFriendsOwnDeviceRelayRuntime({ ...input, withAccess: work => work(scope), mayRun: scope.requireCurrent,
+      policy: { packetTTL: 1000, preKeyTTL: 2000 }, presence: { activityReports: { maxAgeMs: 2000 } },
+      openWorker: () => assert.fail('projection opened a bootstrap worker'),
+      queryPresencePermission({ authority, senderDeviceId, recipientDeviceId, role, localSignalProof, publishIdentity }) {
+        assert.equal(role, 'recipient');
+        assert.equal(recipientDeviceId, input.deviceId);
+        assert.equal(publishIdentity, false);
+        assert.equal(localSignalProof, false);
+        queries++;
+        return authority.withCurrent(() => ({ ...response,
+          peerSignalProof: senderDeviceId === secondPeerId ? secondPeerProof : response.peerSignalProof }));
+      },
+    });
+    t.after(() => runtime.stop());
+    const projection = await runtime.preparePresenceProjection(scope);
+    assert.equal(queries, 2);
+    assert.equal(projection.capabilities.length, 2);
+    assert.equal(projection.profileKey, roster.rosterScope.pinnedRoot);
+    assert.deepEqual(projection.roster, roster.proof);
+    const read = head => input.rosters.useCurrentDevice({ ...roster.rosterScope, proof: roster.proof,
+      deviceId: input.deviceId, nowMs: input.clock() }, () => scope.storage.transaction(tx => projection.readCapabilities(tx, head)));
+    assert.deepEqual(await read(roster.rosterHead), projection.capabilities);
+    assert.equal(await read('a'.repeat(64)), null);
+    assert.deepEqual(await changeOwnDeviceRelayChoice({ ...input, scope, roster, peerDeviceId: secondPeerId,
+      expected: { revision: 1, route: input.route }, route: null }), { status: 'cleared' });
+    assert.deepEqual((await read(roster.rosterHead)).map(cap => cap.context.senderDeviceId), [input.recipientDeviceId]);
+    assert.equal(await changeFriendsRelayDenylist({ ...scope, relayId: input.route.relayId, denied: true }), 'updated');
+    assert.equal(await changeFriendsRelayDenylist({ ...scope, relayId: input.route.relayId, denied: false }), 'updated');
+    assert.deepEqual(await read(roster.rosterHead), [], 'an old permission stays withdrawn even when the relay is allowed again');
+    await runtime.stop();
+    assert.equal(projection.current(), false);
+    assert.equal(await read(roster.rosterHead), null);
+  });

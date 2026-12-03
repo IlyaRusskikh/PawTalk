@@ -26,6 +26,7 @@ const peerId = friendsProfileIdForRoot(peerRoot);
 const first = id('3');
 const second = id('4');
 const rosterHead = id('5');
+const localRosterHead = id('8');
 const route = { relayId: id('a'), generationId: id('b'), origin: 'https://relay.pawtalk.net', tlsFingerprint: id('c') };
 const details = { nickname: 'Test friend', bio: 'Two lines\nfor a contact', customStatus: '', avatar: null };
 const unavailable = { status: 'unavailable' };
@@ -52,7 +53,7 @@ function openStorage(file) {
 
 function fixture(storage, selectedRoute = route) {
   let currentStorage = storage;
-  const state = { time: 100, allowed: true, calls: [], leaseReads: [], rejection: null, selectionRevision: 1 };
+  const state = { time: 100, allowed: true, calls: [], leaseReads: [], rejection: null, selectionRevision: 1, localRosterHead };
   const signal = new AbortController().signal;
   const leases = new Map([first, second].map((peerDeviceId, index) => {
     const pin = Buffer.concat([Buffer.of(5), Buffer.alloc(32, index + 10)]).toString('base64url');
@@ -101,6 +102,7 @@ function fixture(storage, selectedRoute = route) {
       assert.equal(input.friendSinceMs, 70);
       assert.equal(input.reconcileMissing, false);
       return input.requireCurrent() ? work({ localDeviceId: deviceId, selectionRevision: state.selectionRevision, rosterHead, route: selectedRoute,
+        localRosterHead: state.localRosterHead,
         targets: [...leases.entries()].reverse().map(([peerDeviceId, lease]) => ({ peerDeviceId, expiresAtMs: 400, ...lease })),
         requireCurrent: () => state.allowed, verifyTargets: async () => !state.unverified }) : null;
     },
@@ -110,12 +112,15 @@ function fixture(storage, selectedRoute = route) {
       const mailbox = state.openMailbox ? await state.openMailbox() : {};
       let entries = 0;
       return { ...picked, expiresAtMs: 400, requireCurrent: input.requireCurrent, withCurrent: work => {
-        if (++entries === 2 && state.revokeAtHandoff) state.allowed = false;
+        if (++entries === 2) {
+          if (state.revokeAtHandoff) state.allowed = false;
+          state.onHandoff?.();
+        }
         return work();
       },
         context: { localProfileId: profileId, localDeviceId: deviceId, peerProfileId: peerId, peerDeviceId: input.peerDeviceId,
           route: selectedRoute, selectionRevision: state.selectionRevision, pairRevision: 1, friendSinceMs: 70 },
-        peerDevice: { rosterHead }, mailbox, release: mailbox.close };
+        localRosterHead: state.localRosterHead, peerDevice: { rosterHead }, mailbox, release: mailbox.close };
     },
   });
   const scope = () => ({ storage: currentStorage, profileId, peerId, pairRevision: 1, friendSinceMs: 70, signal,
@@ -374,4 +379,74 @@ test('authenticated profile upload retries identical ciphertext after a lost rep
   assert.deepEqual(await outbox.readProgress(f.scope()), { status: 'ready', revision: 1, delivery: 'relay-accepted' });
   assert.deepEqual(await outbox.processPage(f.scope()), { retry: false, nextAfter: null });
   assert.equal(remote.seen.length, 3);
+});
+
+test('aggregate contact activity needs exact local roster evidence, caps disclosure, and retries exact prepared bytes', async t => {
+  const remote = await relay(t);
+  const storage = openStorage(':memory:');
+  t.after(() => storage.close());
+  const f = fixture(storage, remote.selectedRoute);
+  f.state.openMailbox = remote.open;
+  await f.prepare();
+  let activity = { status: 'unavailable' };
+  let policy = { revision: 1, mode: 'available', shareLastActivity: true };
+  const signedPublisher = { version: 1, profileId, writerDeviceId: deviceId, rosterHead: localRosterHead, epoch: 1,
+    previous: null, minimumRevision: 1, validFromMs: 90, validUntilMs: 390, signature: Buffer.alloc(64, 1).toString('base64url') };
+  const open = () => ({ current: () => true, publisherProofs: [signedPublisher], readPolicy: () => policy,
+    readLastActivity() { assert.fail('opted-in aggregate must never use legacy activity'); },
+    async readActivity(_tx, scope) {
+      assert.equal(scope.localRosterHead, localRosterHead);
+      assert.equal(scope.requireCurrent(), true);
+      return activity;
+    } });
+  let contact = f.outboxFactory({ open });
+  const stage = (operationId, expectedRevision) => contact.stage({ ...f.scope(), operationId: operationId.repeat(32), expectedRevision });
+  assert.deepEqual(await stage('1', 0), unavailable);
+  activity = { status: 'offline', expiresAtMs: 145 };
+  assert.deepEqual(await stage('1', 0), unavailable);
+  const snapshot = { status: 'away', expiresAtMs: 145, lastActivityAtMs: 95 };
+  activity = snapshot;
+  f.state.localRosterHead = rosterHead;
+  assert.deepEqual(await stage('1', 0), unavailable);
+  f.state.localRosterHead = localRosterHead;
+  assert.deepEqual(await stage('1', 0), queued);
+  for (const { body } of f.state.calls) {
+    assert.equal(body.presence.expiresAtMs, 145);
+    assert.equal(body.presence.mode, 'available', 'dynamic evidence must not equivocate about confirmed mode');
+    assert.equal(body.presence.lastActivityAtMs, 95);
+  }
+  f.state.time++;
+  assert.deepEqual(await stage('1', 0), { status: 'already-staged', revision: 1, delivery: 'queued' });
+  assert.deepEqual(await stage('4', 1), { status: 'already-staged', revision: 1, delivery: 'queued' });
+
+  f.state.onHandoff = () => { activity = { status: 'unavailable' }; };
+  await contact.processPage(f.scope());
+  assert.equal(remote.seen.length, 0, 'loss of activity before protected handoff must not submit ciphertext');
+  f.state.onHandoff = undefined;
+  activity = snapshot;
+  f.state.localRosterHead = rosterHead;
+  await contact.processPage(f.scope());
+  assert.equal(remote.seen.length, 0, 'changed local roster cannot authorize a prepared aggregate packet');
+  f.state.localRosterHead = localRosterHead;
+  assert.deepEqual(await contact.processPage(f.scope()), { retry: true, nextAfter: null });
+  assert.equal(remote.seen.length, 2);
+  assert.deepEqual(await stage('5', 1), { status: 'already-staged', revision: 1, delivery: 'queued' });
+  contact = f.outboxFactory({ open });
+  assert.deepEqual(await contact.processPage(f.scope()), { retry: false, nextAfter: null });
+  assert.equal(remote.seen.length, 3);
+  assert.deepEqual(remote.seen[2], remote.seen[0]);
+  assert.ok(remote.seen.every(item => item.expiresAtMs === 145));
+  assert.equal(f.state.calls.length, 2, 'prepared aggregate retry must not advance Signal state');
+  assert.deepEqual(await stage('6', 1), { status: 'already-staged', revision: 1, delivery: 'relay-accepted' });
+
+  policy = { revision: 2, mode: 'dnd', shareLastActivity: false };
+  assert.deepEqual(await stage('2', 1), { ...queued, revision: 2 });
+  for (const { body } of f.state.calls.slice(2)) {
+    assert.equal(body.presence.mode, 'dnd');
+    assert.equal(body.presence.lastActivityAtMs, null);
+  }
+  f.state.time = 145;
+  assert.deepEqual(await stage('3', 2), unavailable);
+  assert.deepEqual(await contact.processPage(f.scope()), { retry: false, nextAfter: null });
+  assert.equal(remote.seen.length, 3, 'expiry excludes an old queued publication');
 });

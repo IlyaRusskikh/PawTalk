@@ -4,6 +4,7 @@ const { randomBytes } = require('node:crypto');
 const { maximumRosterChainProofs } = require('../../../../../shared/dm-roster-checkpoint.mjs');
 const { readSignedRosterDevice } = require('../dm-roster-reader.cjs');
 const { createFriendsOwnPresencePolicy } = require('./friends-own-presence-policy.cjs');
+const { createFriendsOwnPresenceActivityState } = require('./friends-own-presence-activity-state.cjs');
 const { observePresencePublisher, verifyPresencePublisher, verifyPresencePublisherChain } = require('./friends-presence-publisher.cjs');
 
 const unavailable = Object.freeze({ status: 'unavailable' });
@@ -12,7 +13,7 @@ const confirmed = Object.freeze({ status: 'confirmed' });
 const same = (left, right) => left?.mode === right?.mode && left?.shareLastActivity === right?.shareLastActivity;
 
 function createFriendsOwnPresenceProvider({ identity, devices, rosters, withAccess, readPublisherProof, requestTTL, onQueued,
-  publisherHandoff = false, activityReports, clock = Date.now }) {
+  publisherHandoff = false, activityReports, preparePresenceProjection, clock = Date.now }) {
   if (typeof readPublisherProof !== 'function' || typeof withAccess !== 'function' ||
       !Number.isSafeInteger(requestTTL) || requestTTL <= 0) throw new TypeError('An approved presence publisher source is required');
   if (activityReports !== undefined && (!activityReports || typeof activityReports !== 'object' ||
@@ -23,6 +24,9 @@ function createFriendsOwnPresenceProvider({ identity, devices, rosters, withAcce
       !Number.isSafeInteger(activityReports.maxFutureSkewMs) || activityReports.maxFutureSkewMs < 0 ||
       activityReports.maxFutureSkewMs > activityReports.maxAgeMs)) throw new TypeError('Invalid private activity limits');
   const limits = activityReports && Object.freeze({ ...activityReports });
+  if (preparePresenceProjection !== undefined && (!limits || typeof preparePresenceProjection !== 'function')) {
+    throw new TypeError('An approved activity projection source is required');
+  }
   const heads = new WeakMap();
   class ScopeLost extends Error {}
 
@@ -168,13 +172,31 @@ function createFriendsOwnPresenceProvider({ identity, devices, rosters, withAcce
     const opened = await openPresence(scope);
     if (!opened || opened.policy.authorization.writerDeviceId !== scope.deviceId) return null;
     const { policy, current, publisherProof, publisherChain, checkPublisher } = opened;
-    return Object.freeze({ publisherProofs: publisherChain ?? Object.freeze([publisherProof]), current,
+    const projection = preparePresenceProjection && await preparePresenceProjection(scope);
+    const publicationCurrent = () => current() && (!preparePresenceProjection || projection?.current() === true);
+    if (!publicationCurrent()) return null;
+    const activityState = projection && createFriendsOwnPresenceActivityState({ policy, ...limits });
+    return Object.freeze({ publisherProofs: publisherChain ?? Object.freeze([publisherProof]), current: publicationCurrent,
       async readPolicy(tx, { requireCurrent, activityAtMs }) {
-        const live = () => current() && requireCurrent() === true;
+        const live = () => publicationCurrent() && requireCurrent() === true;
         if (!live() || !await checkPublisher(tx) || !live()) return null;
         const latest = await policy.readContactPublicationFromTransaction(tx, { requireCurrent: live, activityAtMs });
         return live() && latest?.mode !== 'invisible' ? latest : null;
       },
+      ...(preparePresenceProjection && { async readActivity(tx, { requireCurrent, localRosterHead }) {
+        const live = () => publicationCurrent() && requireCurrent() === true;
+        if (localRosterHead !== policy.authorization.rosterHead || !live() ||
+            !await checkPublisher(tx) || !live()) return unavailable;
+        const capabilities = await projection.readCapabilities(tx, localRosterHead);
+        if (!capabilities || !live()) return unavailable;
+        const localObservation = await policy.readLocalActivityFromTransaction(tx, { requireCurrent: live });
+        if (!live()) return unavailable;
+        const result = await activityState.projectFromTransaction(tx, {
+          profileKey: projection.profileKey, roster: projection.roster, capabilities, localObservation, requireCurrent: live,
+        });
+        // Offline is represented by the absence of a current public pulse.
+        return live() && result.status !== 'offline' ? result : unavailable;
+      } }),
     });
   }
 

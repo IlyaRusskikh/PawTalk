@@ -167,6 +167,7 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
       transferred = true;
       return { context, mailbox: authority.mailbox, transferOptions: authority.transferOptions,
         pin: record.direct.pin, bootstrapRole: record.refreshOf ? undefined : record.direct.bootstrapRole, routeBinding, expiresAtMs, requireCurrent: current,
+        localRosterHead: authority.authority?.localRosterHead,
         peerDevice: authority.peerDevice, peerDeviceCount: authority.peerDeviceCount, verifyPair: authority.verifyPair,
         issueReadReceiptCapability: authority.issueReadReceiptCapability,
         withCurrent: work => authority.withCurrent(async () => {
@@ -390,6 +391,7 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
       if (!requireCurrent()) return null;
       try {
         return await work(Object.freeze({ localDeviceId: roster.localDeviceId, rosterHead: roster.rosterHead, route: roster.route,
+          localRosterHead: roster.authority.localRosterHead,
           selectionRevision: roster.selectionRevision, targets, requireCurrent,
           verifyContactPresencePublisher: roster.verifyContactPresencePublisher,
           async verifyTargets(tx) {

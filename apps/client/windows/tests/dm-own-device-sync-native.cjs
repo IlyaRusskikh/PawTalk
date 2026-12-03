@@ -12,7 +12,6 @@ const { CredentialStore } = require('../electron/credentials.cjs');
 const { openOwnDeviceRelayMailbox } = require('../electron/dm-own-device-relay-mailbox.cjs');
 const { createDMOwnDeviceSync } = require('../electron/dm-own-device-sync.cjs');
 const { createFriendsOwnPresencePolicy } = require('../electron/presence/friends-own-presence-policy.cjs');
-const { createFriendsOwnPresenceActivityState } = require('../electron/presence/friends-own-presence-activity-state.cjs');
 const { encodeOwnPresencePolicyEnvelope } = require('../electron/presence/dm-own-presence-policy-envelope.cjs');
 const { createFriendsOwnPresenceProvider } = require('../electron/presence/friends-own-presence-provider.cjs');
 const { presencePublisherFrame } = require('../electron/presence/friends-presence-publisher.cjs');
@@ -403,7 +402,7 @@ async function exercise() {
         assert.equal(saved.status, 'saved');
       }
     }
-    function resolver(party, device, peer, selected = context) {
+    function resolver(party, device, peer, selected = context, publishIdentity = true) {
       const permissionReaders = new WeakMap();
       const readPermission = input && device.deviceId === party.local.deviceId
         ? claim => {
@@ -418,7 +417,7 @@ async function exercise() {
               profileId: profile.profileId, deviceId, role,
               requireCurrent: () => active && party.storage === storage,
               senderDeviceId: selected.senderDeviceId, recipientDeviceId: selected.recipientDeviceId,
-              route: selected.route, openTLS: openControlTLS, clock,
+              route: selected.route, openTLS: openControlTLS, clock, publishIdentity,
             });
             permissionReaders.set(storage, reader);
           }
@@ -440,6 +439,9 @@ async function exercise() {
     assert.equal(await acquire(resolver(replica, stranger, writer), 'recipient'), null, 'unconfirmed third device has no grant');
     if (input) {
       assert.equal(await acquire(mainAuthority, 'sender'), null, 'opposite device has yet to publish its Signal proof');
+      const readOnly = resolver(replica, ownDevice, writer, context, false);
+      assert.equal((await acquire(readOnly, 'recipient'))?.deviceId, ownDevice.deviceId);
+      assert.equal(await acquire(mainAuthority, 'sender'), null, 'read-only activity authorization did not publish the replica identity');
       assert.equal((await acquire(replicaAuthority, 'recipient'))?.deviceId, ownDevice.deviceId);
       const ready = await acquire(mainAuthority, 'sender');
       assert.deepEqual(ready?.context, context, 'Relay permission lookup must match the independent operator-approved route');
@@ -711,9 +713,10 @@ async function exercise() {
       const designation = { ...fields, signature: signFrame(root.privateKey, presencePublisherFrame(fields)) };
       const scopeFor = party => ({ profileId: context.profileId, deviceId: party.local.deviceId, storage: party.storage,
         signal, requireCurrent: current });
-      const makeProvider = (party, enabled = true) => createFriendsOwnPresenceProvider({ identity: { get: () => profile },
+      const makeProvider = (party, enabled = true, preparePresenceProjection) => createFriendsOwnPresenceProvider({ identity: { get: () => profile },
         devices: party.devices, rosters: party.rosters, withAccess: work => work({ ...scopeFor(party), localDeviceId: party.local.deviceId }),
-        readPublisherProof: () => designation, clock, requestTTL: 40_000, ...(enabled && { activityReports: limits }) });
+        readPublisherProof: () => designation, clock, requestTTL: 40_000, ...(enabled && { activityReports: limits }),
+        ...(preparePresenceProjection && { preparePresenceProjection }) });
       const author = makeProvider(writer);
       const confirmed = { revision: 1, mode: 'available', shareLastActivity: true };
       const changes = { profileId: context.profileId, current, save: true, details: { mode: confirmed.mode, shareLastActivity: true } };
@@ -774,26 +777,33 @@ async function exercise() {
         return createDMOwnDeviceSync({ api, storage: writer.storage, capability, clock,
           presenceChange: { kind: 'activity', policy, requireCurrent: current, limits } });
       }
-      async function project(selected) {
-        const capabilities = [];
-        for (const item of selected) {
-          const capability = await acquire(item.receiveActivity, 'recipient');
-          assert.ok(capability);
-          capabilities.push(capability);
-        }
-        const { policy, current: publisherCurrent } = await opened(writer, author);
-        const state = createFriendsOwnPresenceActivityState({ policy, ...limits });
-        const requireCurrent = () => current() && publisherCurrent() &&
-          capabilities.every(capability => readOwnDeviceSyncAuthority(capability).current() === true);
-        // Fixture grants use the same synchronous current flag. Hold the
-        // roster once: nesting per-route roster acquisition would deadlock.
+      async function project(selected, { retired = false, foreignHead = false } = {}) {
+        let snapshotCurrent = true;
+        const publisher = makeProvider(writer, true, async () => {
+          const capabilities = [];
+          for (const item of selected) {
+            const capability = await acquire(item.receiveActivity, 'recipient');
+            assert.ok(capability);
+            capabilities.push(capability);
+          }
+          return { profileKey: profile.profileKey, roster: proof, capabilities,
+            current: () => current() && snapshotCurrent,
+            async readCapabilities(_tx, localRosterHead) {
+              assert.equal(localRosterHead, context.rosterHead);
+              return capabilities.filter(capability => readOwnDeviceSyncAuthority(capability).current() === true);
+            } };
+        });
+        const source = await publisher.openContactPublication(scopeFor(writer));
+        assert.ok(source?.current());
+        if (retired) snapshotCurrent = false;
+        const requireCurrent = current;
+        assert.equal(source.current(), !retired);
         return writer.rosters.useCurrentDevice({ localProfileId: profile.profileId, pinnedRoot: profile.profileKey,
           proof, deviceId: mainDevice.deviceId, nowMs: clock() }, matched => {
           assert.equal(matched.rosterHead, context.rosterHead);
-          return writer.storage.transaction(tx => state.projectFromTransaction(tx,
-            { profileKey: profile.profileKey, roster: proof, capabilities, requireCurrent }), () => {
-            policy.assertPublicationCurrent(requireCurrent);
-            for (const capability of capabilities) state.assertTransportCurrent(capability, requireCurrent, capability.context.expiresAtMs);
+          return writer.storage.transaction(tx => source.readActivity(tx,
+            { localRosterHead: foreignHead ? id() : matched.rosterHead, requireCurrent }), () => {
+            assert.ok(requireCurrent());
           });
         });
       }
@@ -850,6 +860,12 @@ async function exercise() {
       activityNow = firstAt + limits.maxActivityAgeMs;
       assert.deepEqual(await project([firstLink]), unavailable, 'expired packet does not produce offline');
       assert.deepEqual(await project(links), { status: 'available', expiresAtMs: secondAt + limits.maxActivityAgeMs, lastActivityAtMs: secondAt });
+      assert.deepEqual(await project(links, { retired: true }), unavailable);
+      assert.deepEqual(await project(links, { foreignHead: true }), unavailable);
+      activityNow++;
+      const ownAt = clock();
+      assert.equal(await author.recordPawActivity(scopeFor(writer), ownAt), true);
+      assert.deepEqual(await project([]), { status: 'available', expiresAtMs: ownAt + limits.maxActivityAgeMs + 1, lastActivityAtMs: ownAt });
       assert.deepEqual(await author.profilePolicy({ ...changes, details: { mode: 'invisible', shareLastActivity: false } }), { status: 'confirmed' });
       assert.deepEqual(await project(links), unavailable, 'confirmed invisible policy immediately suppresses the still-fresh report');
       console.log('PASS three own-device native Signal/SQLCipher private activity fixture: exact retry, receipt reopen, distinct routes, expiry and invisible policy');
