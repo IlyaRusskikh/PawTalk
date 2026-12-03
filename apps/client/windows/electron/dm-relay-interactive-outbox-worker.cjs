@@ -1,8 +1,8 @@
 'use strict';
 
 const { copyDMAddress } = require('./dm-message-delivery.cjs');
-const { readAuthenticatedDirectMailboxRoute } = require('./dm-relay-mailbox.cjs');
-const { outgoingAcceptanceKey } = require('./dm-outgoing-history.cjs');
+const { readAuthenticatedDirectMailboxRoute, readAuthenticatedDirectMailboxStorage } = require('./dm-relay-mailbox.cjs');
+const { recordOutgoingAcceptance } = require('./dm-outgoing-history.cjs');
 const { createRelayOutboxWorker } = require('./dm-relay-outbox-worker.cjs');
 
 const isId = value => typeof value === 'string' && /^[0-9a-f]{64}(?![\s\S])/.test(value);
@@ -66,6 +66,7 @@ async function submitStagedRelayDMInteractive({ storage, outbox, route, address,
       if (!Buffer.isBuffer(current?.ciphertext) || current.expiresAtMs !== expiresAtMs ||
           !current.ciphertext.equals(ciphertext)) throw new OutgoingAuthorityLost();
     }
+    const storageClass = readAuthenticatedDirectMailboxStorage(mailbox, target.senderProfileId, target.senderDeviceId);
     const sequence = await mailbox.submit({ recipientId: target.recipientProfileId, recipientDeviceId: target.recipientDeviceId,
       envelopeId: target.envelopeId, expiresAtMs, ciphertext, ...(routeRevision !== undefined && { routeRevision }) },
     { signal, async withSend(start) {
@@ -80,12 +81,12 @@ async function submitStagedRelayDMInteractive({ storage, outbox, route, address,
     } });
     const accepted = await protectedWrite(async (tx, current) => {
       requireExact(current);
-      await tx.putState('dm-outgoing-relay-accepted', outgoingAcceptanceKey(target), Buffer.of(1));
+      await recordOutgoingAcceptance(tx, target, storageClass);
       check();
       return true;
     });
     if (accepted !== true) throw new OutgoingAuthorityLost();
-    return { status: 'relay-accepted', sequence };
+    return { status: 'relay-accepted', sequence, ...(storageClass && { storageClass }) };
   } catch (error) {
     if (error instanceof OutgoingAlreadyDelivered) return { status: 'delivered' };
     if (error instanceof OutgoingAuthorityLost || error?.code === 'DM_RELAY_MAILBOX_DENIED') return { status: 'authority-expired' };

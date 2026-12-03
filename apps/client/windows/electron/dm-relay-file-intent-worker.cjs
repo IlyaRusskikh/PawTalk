@@ -1,7 +1,7 @@
 'use strict';
 
 const { deliverRelayDMFile } = require('./dm-relay-file-delivery.cjs');
-const { outgoingAcceptanceKey } = require('./dm-outgoing-history.cjs');
+const { outgoingAcceptanceKey, recordOutgoingAcceptance } = require('./dm-outgoing-history.cjs');
 const { listFriendsFileIntents, reserveFriendsFileAttempt, reserveFriendsGalleryAttempts, retireFriendsFileIntent, hasActiveFriendsFileCycle,
   readFileIntentPairState, settledFriendsGalleryAudience } = require('./dm-outgoing-file-intent.cjs');
 
@@ -162,7 +162,7 @@ async function processFriendsFileOutboxPage({ storage, local, directory, cursor 
         else if (result.status === 'relay-accepted') {
           await storage.transaction(async tx => {
             await checkPair(tx);
-            await tx.putState('dm-outgoing-relay-accepted', marker, Buffer.of(1));
+            await recordOutgoingAcceptance(tx, address, result.storageClass);
             const next = Math.min(attempt.expiresAtMs, now() + acceptedRetryDelayMs);
             const retry = Buffer.alloc(8);
             retry.writeBigUInt64BE(BigInt(next));

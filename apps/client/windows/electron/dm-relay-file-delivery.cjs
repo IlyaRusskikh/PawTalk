@@ -4,7 +4,7 @@ const { copyDMAddress } = require('./dm-message-delivery.cjs');
 const { readDMFileGallery, dmFileGalleryDigest } = require('./dm-file-envelope.cjs');
 const { readStagedOutgoingDMFileFromTransaction, stageOutgoingDMFile } = require('./dm-outgoing-file.cjs');
 const { uploadResumableRelayAttachment } = require('./dm-relay-attachment-upload.cjs');
-const { openRelayMailbox, requireDirectMailbox } = require('./dm-relay-mailbox.cjs');
+const { openRelayMailbox, requireDirectMailbox, readAuthenticatedDirectMailboxStorage } = require('./dm-relay-mailbox.cjs');
 const { FriendsPairStore } = require('./friends-pair-store.cjs');
 const { readFriendsSealedManifestFromTransaction, verifyFriendsSealedFile,
   withFriendsSealedUploadSource } = require('./friends-sealed-file-store.cjs');
@@ -133,11 +133,14 @@ async function deliverRelayDMFile({ storage, directory, address: input, fileId, 
           throw new FileSendUnavailable();
         }
       });
-      const sequence = await uploadResumableRelayAttachment({ relay: mailboxOptions, objectId,
+      return uploadResumableRelayAttachment({ relay: mailboxOptions, objectId,
         ciphertextBytes: manifest.ciphertextBytes, openSource, guard,
-        submitPublished: (uploadMailbox, sendGuard) => uploadMailbox.submitWithAttachments({ ...target,
-          ciphertext: packet.ciphertext, attachmentIds: [objectId] }, sendGuard) });
-      return { status: 'relay-accepted', sequence };
+        async submitPublished(uploadMailbox, sendGuard) {
+          const storageClass = readAuthenticatedDirectMailboxStorage(uploadMailbox, address.senderProfileId, address.senderDeviceId);
+          const sequence = await uploadMailbox.submitWithAttachments({ ...target,
+            ciphertext: packet.ciphertext, attachmentIds: [objectId] }, sendGuard);
+          return { status: 'relay-accepted', sequence, ...(storageClass && { storageClass }) };
+        } });
     });
   } catch (error) {
     if (error instanceof FileAlreadyDelivered) return { status: 'delivered' };

@@ -877,9 +877,11 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
                 const canRetryText = deliveryStatus === 'expired' ? (fact ? fact.canRetryText : item.canRetryText) : undefined;
                 const groupKey = attachmentGroupKey(item);
                 const galleryDelivery = groupKey && groupStatuses.has(groupKey) ? groupStatuses.get(groupKey) : item.galleryDelivery;
-                if (item.deliveryStatus === deliveryStatus && item.canRetryText === canRetryText && item.galleryDelivery === galleryDelivery) return item;
+                const relayStorage = fact ? fact.relayStorage : item.relayStorage;
+                if (item.deliveryStatus === deliveryStatus && item.canRetryText === canRetryText &&
+                    item.galleryDelivery === galleryDelivery && item.relayStorage === relayStorage) return item;
                 changed = true;
-                return { ...item, deliveryStatus, canRetryText, galleryDelivery };
+                return { ...item, deliveryStatus, canRetryText, galleryDelivery, relayStorage };
               });
               return changed ? { ...previous, items } : previous;
             });
@@ -1074,7 +1076,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
               const status = item.direction === 'outgoing' && changed.direction === 'outgoing'
                 ? mergeConfirmedDelivery(item.deliveryStatus, changed.deliveryStatus, !item.attachment) : undefined;
               const delivery = status && changed.direction === 'outgoing'
-                ? { deliveryStatus: status, canRetryText: status === 'expired' ? changed.canRetryText : undefined } : {};
+                ? { deliveryStatus: status, relayStorage: changed.relayStorage, canRetryText: status === 'expired' ? changed.canRetryText : undefined } : {};
               if (item.attachment && changed.attachment) {
                 const attachment = { ...delivery, attachmentDownload: changed.attachmentDownload, attachmentExpiresAtMs: changed.attachmentExpiresAtMs,
                   attachmentRequestExpiresAtMs: changed.attachmentRequestExpiresAtMs,
@@ -1918,7 +1920,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
       setView(previous => {
         if (previous?.kind !== 'conversation' || previous.peerId !== peerId || previous.deliveryToken !== token) return previous;
         const items = previous.items.map(row => row.direction === 'outgoing' && row.messageId === messageId && row.deliveryStatus === 'expired'
-          ? { ...row, deliveryStatus: 'queued' as const, canRetryText: undefined } : row);
+          ? { ...row, deliveryStatus: 'queued' as const, relayStorage: undefined, canRetryText: undefined } : row);
         return { ...previous, items };
       });
     } catch {

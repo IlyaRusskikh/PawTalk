@@ -318,6 +318,46 @@ test('outgoing file appears offline, then links exact packet and projects existi
   assert.equal((await read(expiresAtMs)).deliveryStatus, 'device-delivered');
 });
 
+test('Relay storage class survives reopen without inferring delivery or concealing mixed acceptance', async t => {
+  const f = await fixture(t, { history: true });
+  const attachment = { name: 'fixture.md', bytes: 17, mediaType: 'text/markdown', kind: 'file' };
+  const facts = { ...historyScope, messageId, nowMs: now };
+  const other = { ...address, recipientDeviceId: id('9'), envelopeId: id('a') };
+  const stage = async tx => {
+    await tx.saveOutgoingFileHistory({ ...historyScope, messageId, sentAtMs: now, metadata: attachment });
+    for (const target of [address, other]) {
+      await tx.saveOutgoing(target, ciphertext);
+      await tx.linkOutgoingFileHistoryTransfer(target, { messageId, expiresAtMs });
+    }
+  };
+  const accept = historyCodec.recordOutgoingAcceptance;
+  const read = store => store.transaction(tx => tx.readOutgoingHistoryDelivery(facts));
+  await f.raw.transaction(async tx => {
+    await stage(tx);
+    await accept(tx, address, 'volatile');
+  });
+  const reopened = await f.reopen();
+  const accepted = { messageId, deliveryStatus: 'relay-accepted' };
+  assert.deepEqual(await read(reopened), { ...accepted, relayStorage: 'volatile' });
+  const legacyMarker = tx => tx.getState('dm-outgoing-relay-accepted', outgoingAcceptanceKey(address));
+  assert.deepEqual(await reopened.transaction(legacyMarker), Buffer.of(1));
+  await reopened.transaction(tx => accept(tx, other));
+  assert.deepEqual(await read(reopened), accepted);
+  await reopened.transaction(tx => accept(tx, other, 'persistent'));
+  assert.deepEqual(await read(reopened), accepted);
+  await reopened.transaction(tx => accept(tx, other, 'volatile'));
+  assert.deepEqual(await read(reopened), { ...accepted, relayStorage: 'volatile' });
+  await reopened.transaction(tx => tx.markDelivered(address, id('2')));
+  assert.deepEqual(await read(reopened), { messageId, deliveryStatus: 'device-delivered', relayStorage: 'volatile' });
+  await reopened.transaction(async tx => {
+    await historyCodec.removeOutgoingAcceptance(tx, outgoingAcceptanceKey(address));
+    await accept(tx, other);
+    assert.equal(await tx.getState(historyCodec.outgoingRelayStorageNamespace, outgoingAcceptanceKey(address)), null);
+    assert.equal(await tx.getState(historyCodec.outgoingRelayStorageNamespace, outgoingAcceptanceKey(other)), null);
+  });
+  assert.deepEqual(await read(reopened), { messageId, deliveryStatus: 'device-delivered' });
+});
+
 test('private bookmarks distinguish both directions even when message identifiers coincide', async t => {
   const { raw, reopen } = await fixture(t, { history: true, bookmarks: true });
   const secondId = id('8');

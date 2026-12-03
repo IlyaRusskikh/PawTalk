@@ -26,6 +26,8 @@ the new Server. This source combination does not change the published catalog.
 
 ## Development feature capabilities
 
+After the device authenticates on the pinned TLS connection, a Relay backed by a verified embedded JetStream stream can return `PawTalk-Relay-Storage: volatile` or `persistent`. Windows Client can display that class for a successful submission on the same connection. Missing, duplicate and unrecognized values leave the existing generic Relay acceptance. The header describes the queue's storage configuration. Delivery still requires an authenticated recipient-device receipt.
+
 The supervised Friends/DM Relay mailbox advertises `PawTalk-Attachments: 1` on authenticated session establishment only when its generation store is enabled for transfers. Clients require that capability for attachment operations. Text-only DM continues to use its existing wire format. This development capability is scoped to the Relay mailbox. See [the Friends and DM Relay contract](../../architecture/friends-dm-implementation.en.md).
 
 The mailbox advertises `PawTalk-Friend-Target: 1` on authenticated session establishment when addressed friend-request lookup is available. The client requires the capability before submitting the targeted invitation code for lookup. Older Relay sessions keep their existing operations and the native lookup leaves the request unqueued when the capability is absent.

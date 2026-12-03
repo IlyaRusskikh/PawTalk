@@ -97,6 +97,8 @@ On `192ccfd`, both the simultaneous case and the case where the first request ar
 
 On `fbc0d381`, the device that issued the crossed response initiated delivery without a preliminary message from the other device. Real Relay runs covered first text under the full recipient-roster check and first photo in a separate run. The recipient opened the exact photo and saved the original bytes. Both runs verified device receipts and a reply in the other direction. A native Signal test separately confirmed that repeated PreKey framing continues a known session with zero prekey accesses and rejects a fresh handshake. The protected writer also rejects a continuation that would leave the device without an active Signal session. These checks cover matching development builds. Installed acceptance remains open.
 
+On `14777266`, the resolver of crossed Paw requests sent a poll as its first direct message after both devices approved the route. The Windows Electron fixture verified that the recipient saw exactly one poll and matched its authenticated receipt and encrypted payload against protected SQLCipher records and the real embedded JetStream. The signed roster contained one device per profile. The fixture supplied peer support for interactive messages and exercised the history API. Graphical and installed acceptance remain separate.
+
 Run the remaining scenarios on a disposable installed candidate with the approved providers and service policies:
 
 1. Start two Windows profiles, connect the selected Relay and accept a friendship. Send a message and attachment while the peer is offline. Reopen Paw and verify the inbox, history, receipt and exact retry after a lost response.

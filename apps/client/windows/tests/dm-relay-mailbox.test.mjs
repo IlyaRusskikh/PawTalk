@@ -16,7 +16,8 @@ import { friendsRosterRecordFrame, friendsRosterWriterFrame } from '../../../../
 import { signatureFrame } from '../../../../shared/framing.mjs';
 
 const require = createRequire(import.meta.url);
-const { openRelayMailbox, readAuthenticatedDirectMailboxRoute, readAuthenticatedFriendRequestRoute, readAuthenticatedFriendResolutionRoute } =
+const { openRelayMailbox, readAuthenticatedDirectMailboxRoute, readAuthenticatedFriendRequestRoute, readAuthenticatedFriendResolutionRoute,
+  readAuthenticatedDirectMailboxStorage } =
   require('../electron/dm-relay-mailbox.cjs');
 const { queryOwnDeviceRelayPermission } = require('../electron/dm-own-device-relay-mailbox.cjs');
 const { probeFriendsRelayCapabilities } = require('../electron/friends-relay-capabilities.cjs');
@@ -218,7 +219,7 @@ async function fixture(t, onOperation = () => false, mutateChallenge = value => 
   const { key, cert, fingerprint } = fixtureCertificate();
   const { friendTargetHeader, directConsentRefreshHeader, directConsentRefreshRosterHeader, directConsentRefreshCompletionHeader,
     refreshedConsentReceiptHeader, alternateConsentHeader, alternateConsentRosterHeader, alternateConsentLookupHeader,
-    readReceiptCapabilityHeader, fileGalleryCapabilityHeader, candidateConsentHeader, ownDeviceHeader, ...claimFields } = claims;
+    readReceiptCapabilityHeader, fileGalleryCapabilityHeader, candidateConsentHeader, ownDeviceHeader, relayStorageHeader, ...claimFields } = claims;
   const expected = { fingerprint, relayId: hexId('1'), generationId: hexId('2'), profileId: hexId('3'),
     deviceId: hexId('4'), rosterHead: hexId('5'), scopes: 12, ...claimFields };
   const challenge = { relayId: expected.relayId, generationId: expected.generationId,
@@ -266,11 +267,13 @@ async function fixture(t, onOperation = () => false, mutateChallenge = value => 
             rosterHead: expected.rosterHead, scopes: expected.scopes });
           reply(response, 200, { challenge: mutateChallenge(challenge) });
           break;
-        case 'finish':
+        case 'finish': {
           assert.equal(request.headers.authorization, undefined);
           if (verifyFinish) verifyFinish(input, request.socket, challenge);
           else assert.deepEqual(input, { op: 'finish', nonce, signature });
+          const storage = typeof relayStorageHeader === 'function' ? relayStorageHeader() : relayStorageHeader;
           reply(response, 200, { credential: token }, {
+            ...(storage !== undefined && { 'PawTalk-Relay-Storage': storage }),
             ...(rosterChain && { 'PawTalk-Friend-Roster-Chain': '1' }),
             ...(friendTargetHeader !== undefined && { 'PawTalk-Friend-Target': friendTargetHeader }),
             ...(friendResolution && { 'PawTalk-Friend-Resolution': '1' }),
@@ -296,6 +299,7 @@ async function fixture(t, onOperation = () => false, mutateChallenge = value => 
             ...(refreshedConsentReceiptHeader !== undefined && { 'PawTalk-Refreshed-Consent-Receipt': refreshedConsentReceiptHeader }),
           });
           break;
+        }
         default:
           assert.equal(request.headers.authorization === 'Bearer ' + token, true);
           if (await onOperation(input, response, reply, request)) break;
@@ -616,6 +620,31 @@ test('authenticates and serializes the mailbox on one pinned HTTP/1.1 socket', a
   mailbox.close();
   await assert.rejects(mailbox.fetch(address), closed);
   assert.equal(relay.seen.length, 5);
+});
+
+test('Relay storage class requires one recognized finish header on the authenticated send mailbox', async t => {
+  let header;
+  const relay = await fixture(t, (input, response, reply) => {
+    assert.equal(input.op, 'submit');
+    reply(response, 200, { sequence: '18' }, { 'PawTalk-Relay-Storage': 'persistent' });
+    return true;
+  }, undefined, { relayStorageHeader: () => header });
+  const [profile, device] = [relay.expected.profileId, relay.expected.deviceId];
+  const storage = mailbox => readAuthenticatedDirectMailboxStorage(mailbox, profile, device);
+  assert.throws(() => storage({ storageClass: 'persistent' }), denied);
+  for (const [advertised, expected] of [
+    ['volatile', 'volatile'], ['persistent', 'persistent'], [undefined, undefined], ['Persistent', undefined],
+    [['volatile', 'volatile'], undefined], [['volatile', 'persistent'], undefined], ['volatile, persistent', undefined],
+  ]) {
+    header = advertised;
+    const mailbox = await relay.open({ origin: 'https://relay.pawtalk.net' });
+    assert.equal(storage(mailbox), expected);
+    assert.throws(() => readAuthenticatedDirectMailboxStorage(mailbox, profile, hexId('9')), denied);
+    assert.equal(await mailbox.submit(destination), '18');
+    assert.equal(storage(mailbox), expected, 'a submit response header must not replace the authenticated finish observation');
+    mailbox.close();
+    assert.throws(() => storage(mailbox), denied);
+  }
 });
 
 test('local handshake authority fences both identity and signed proof handoffs', async t => {
@@ -2611,7 +2640,8 @@ test('sealed outbox reserves, resumes and submits exact bytes through authentica
       default: assert.fail(request.op);
     }
     return true;
-  }, undefined, { profileId: local.profileId, deviceId: local.deviceId }, true, false, '1', async (request, response, reply) => {
+  }, undefined, { profileId: local.profileId, deviceId: local.deviceId,
+    relayStorageHeader: () => reservations.length < 2 ? 'volatile' : 'persistent' }, true, false, '1', async (request, response, reply) => {
     assert.equal(request.headers['pawtalk-attachment-id'], objectId);
     assert.equal(request.headers['pawtalk-attachment-offset'], String(offset));
     response.writeContinue();
@@ -2663,8 +2693,9 @@ test('sealed outbox reserves, resumes and submits exact bytes through authentica
     recipientDeviceId: peer.deviceId, envelopeId, expiresAtMs,
     ciphertext: bytes.toString('base64'), attachmentIds: [objectId] }));
   assert.equal(encryptions, 1);
-  assert.equal((await raw.transaction(tx => tx.readOutgoingHistory({ profileId: local.profileId, peerId: peer.profileId,
-    messageId, nowMs }))).deliveryStatus, 'relay-accepted');
+  const history = await raw.transaction(tx => tx.readOutgoingHistory({ profileId: local.profileId, peerId: peer.profileId, messageId, nowMs }));
+  assert.equal(history.deliveryStatus, 'relay-accepted');
+  assert.equal(history.relayStorage, 'persistent', 'class belongs to the exact successful submit, not the volatile reservation');
   const afterAccept = relay.seen.length;
   assert.equal((await dispatch()).deferred, 1);
   assert.equal(relay.seen.length, afterAccept);
@@ -2940,7 +2971,7 @@ test('ordinary DM submission reuses the staged bytes and fences the network hand
     else if (submissions === 2) reply(response, 503, { error: 'unavailable' });
     else reply(response, 200, { sequence: '18' });
     return true;
-  }, undefined, { scopes: 6, profileId: local.profileId, deviceId: local.deviceId }, true, true);
+  }, undefined, { scopes: 6, profileId: local.profileId, deviceId: local.deviceId, relayStorageHeader: 'volatile' }, true, true);
   const mailbox = await relay.open({ origin: 'https://relay.pawtalk.net' });
   const route = readAuthenticatedFriendResolutionRoute(mailbox, local, 'send');
   const seed = await seedResolution(t, local, peer, route, 'incoming', nowMs, requestId, true);
@@ -3032,7 +3063,8 @@ test('ordinary DM submission reuses the staged bytes and fences the network hand
   assert.deepEqual(await processRelayOutboxPage({ ...batch, resolveRoute: resolveRoute(reconnected) }),
     { accepted: 1, delivered: 0, deferred: 1, failed: 0, nextCursor: null });
   assert.equal(await activity(), 3);
-  assert.deepEqual(await deliveryStatuses(sent.messageId), { status: 'ready', items: [{ messageId: sent.messageId, deliveryStatus: 'relay-accepted' }] });
+  assert.deepEqual(await deliveryStatuses(sent.messageId), { status: 'ready', items: [{ messageId: sent.messageId, deliveryStatus: 'relay-accepted', relayStorage: 'volatile' }] });
+  assert.equal((await storage.transaction(tx => tx.getOutgoing(outgoing))).receiptDigest, null);
   assert.deepEqual(observed.sort(), [outgoing.envelopeId, outgoing.envelopeId, outgoing.envelopeId, otherOutgoing.envelopeId,
     otherOutgoing.envelopeId, otherOutgoing.envelopeId].sort());
   assert.equal(released, 3);
@@ -3050,6 +3082,7 @@ test('ordinary DM submission reuses the staged bytes and fences the network hand
   }, otherOutgoing), { status: 'delivered' });
   assert.equal(receiptChecks, 2);
   assert.deepEqual(await deliveryStatuses(hexId('f')), { status: 'ready', items: [{ messageId: hexId('f'), deliveryStatus: 'device-delivered' }] });
+  assert.equal((await openHistory()).items.find(item => item.direction === 'outgoing' && item.messageId === sent.messageId).relayStorage, 'volatile');
   let inspections = 0;
   assert.deepEqual(await submit(reconnected, async callback => {
     if (++inspections === 2) {
@@ -3088,11 +3121,11 @@ test('interactive Relay retries exact staged bytes through the protected write a
     if (++submissions === 1) response.destroy();
     else reply(response, 200, { sequence: '18' });
     return true;
-  }, undefined, { scopes: 6, profileId: local.profileId, deviceId: local.deviceId }, true, true);
+  }, undefined, { scopes: 6, profileId: local.profileId, deviceId: local.deviceId, relayStorageHeader: 'persistent' }, true, true);
   const mailbox = await relay.open({ origin: 'https://relay.pawtalk.net' });
   const verifiedRelay = readAuthenticatedDirectMailboxRoute(mailbox, local.profileId, local.deviceId, 'send');
   const returnRoute = readAuthenticatedFriendResolutionRoute(mailbox, local, 'send');
-  const { storage, pairs, request: original } = await seedResolution(t, local, peer, returnRoute, 'incoming', nowMs, hexId('8'));
+  const { storage, pairs, request: original } = await seedResolution(t, local, peer, returnRoute, 'incoming', nowMs, hexId('8'), true);
   const pending = await pairs.readPair(local.profileId, peer.profileId);
   const transition = applyFriendshipEvent({ localProfileId: local.profileId, peerProfileId: peer.profileId,
     previous: pending.pair, nowMs, maximumRequests: 8,
@@ -3111,12 +3144,13 @@ test('interactive Relay retries exact staged bytes through the protected write a
     } })), limits: { maxPayloadBytes: 4096, maxPendingEnvelopes: 4,
       journal: { maxEventBytes: 2048, maxEvents: 32, maxJournalBytes: 8192 } },
     requireCurrent: () => true, now: () => nowMs,
-    authorizePeer({ address: target }) { assert.deepEqual(target, address); return authorization; },
+    authorizePeer({ address: target }) { assert.deepEqual(target, address); return { ...authorization, allowDefinitionV2: true }; },
     resolveObject: () => ({ scope, kind: 'poll', options, closeDeviceRef }),
   });
   assert.deepEqual(await outbox.stage({ address, expiresAtMs, body: { objectId: scope.objectId, rootMessageId: scope.rootMessageId,
-    rootEventId: scope.rootEventId, authorProfileId: scope.authorProfileId, event, writerSequence: 1, previousWriterEventId: null } }),
-  { status: 'staged' });
+    rootEventId: scope.rootEventId, authorProfileId: scope.authorProfileId, event, writerSequence: 1, previousWriterEventId: null,
+    definition: { title: 'Test poll', labels: options.map(optionId => ({ optionId, label: optionId })), showInterim: false } } }),
+  { status: 'staged', historyChanged: true });
 
   let routeCurrent = true;
   const transactionScope = new AsyncLocalStorage();
@@ -3171,6 +3205,10 @@ test('interactive Relay retries exact staged bytes through the protected write a
   assert.equal(submissions, 2);
   assert.equal(sealed, 1);
   assert.deepEqual(await marker(), Buffer.of(1));
+  const history = await storage.transaction(tx => tx.readOutgoingHistory({ profileId: local.profileId, peerId: peer.profileId,
+    messageId: scope.rootMessageId, nowMs }));
+  assert.equal(history.deliveryStatus, 'relay-accepted');
+  assert.equal(history.relayStorage, 'persistent');
   assert.equal((await storage.transaction(tx => tx.getOutgoing(address))).receiptDigest, null);
 });
 

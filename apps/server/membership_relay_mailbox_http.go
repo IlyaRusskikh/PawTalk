@@ -21,6 +21,7 @@ const (
 	relayMailboxCiphertextLimit = 256 * 1024
 	relayMailboxRequestLimit    = ((relayMailboxCiphertextLimit + 2) / 3 * 4) + 2048
 	relayMailboxRequestTimeout  = 5 * time.Second
+	relayMailboxStorageHeader   = "PawTalk-Relay-Storage"
 )
 
 type relayMailboxHTTPHandler struct {
@@ -29,6 +30,7 @@ type relayMailboxHTTPHandler struct {
 	enrollment       *relayEnrollmentHTTPPolicy
 	slots            chan struct{}
 	transferSlots    chan struct{}
+	storageClass     string
 	inboxCursors     relayInboxCursors[relaypolicy.DeviceEnvelopeKey]
 	ownDeviceCursors relayInboxCursors[relaypolicy.DeviceEnvelopeKey]
 	friendCursors    relayInboxCursors[relaypolicy.FriendRequestInboxKey]
@@ -43,6 +45,11 @@ func newRelayMailboxHTTPHandler(mailbox relayDeviceMailbox, maxInFlight int) htt
 	}
 	handler := &relayMailboxHTTPHandler{mailbox: mailbox, slots: make(chan struct{}, maxInFlight),
 		requestRate: newRelayRequestRate(standardRelayRequestRateLimits(), time.Now)}
+	if broker, ok := mailbox.broker.(*embeddedRelayBroker); ok && mailbox.gate != nil {
+		if stream, err := relaypolicy.DeviceMailboxBrokerStreamID(mailbox.gate.authority.scope); err == nil && stream == broker.streamID {
+			handler.storageClass = broker.mailboxStorageClass
+		}
+	}
 	if mailbox.attachments != nil && maxInFlight >= 2 {
 		// Reserve capacity within the existing total for short mailbox requests.
 		handler.transferSlots = make(chan struct{}, maxInFlight/2)
@@ -419,6 +426,9 @@ func (handler *relayMailboxHTTPHandler) ServeHTTP(w http.ResponseWriter, r *http
 				w.Header().Set("PawTalk-Own-Device-PreKey", "1")
 			}
 			return writeRelayMailboxHTTP(w, http.StatusOK, value)
+		}
+		if request.op == "finish" && handler.storageClass != "" {
+			w.Header().Set(relayMailboxStorageHeader, handler.storageClass)
 		}
 		if request.op == "finish" && handler.mailbox.friendRequests != nil && handler.mailbox.signalPreKeys != nil {
 			w.Header().Set("PawTalk-Friend-Roster-Chain", "1")

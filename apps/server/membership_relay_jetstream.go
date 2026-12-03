@@ -43,6 +43,7 @@ type embeddedRelayBroker struct {
 	jetstream            jetstream.JetStream
 	stream               jetstream.Stream
 	streamID             string
+	mailboxStorageClass  string // Set once after validating the actual stream.
 	maxBytes             int64
 	scratchDir           string
 	backupStore          string
@@ -160,6 +161,12 @@ func openEmbeddedRelayBrokerStream(ctx context.Context, generationStore string, 
 	if err := broker.openStream(ctx, config, allowCreate); err != nil {
 		broker.Close()
 		return nil, err
+	}
+	switch storage {
+	case jetstream.MemoryStorage:
+		broker.mailboxStorageClass = "volatile"
+	case jetstream.FileStorage:
+		broker.mailboxStorageClass = "persistent"
 	}
 	return broker, nil
 }

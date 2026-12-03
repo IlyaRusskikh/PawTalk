@@ -202,6 +202,32 @@ function outgoingHistoryBody({ text, attachment }) {
   return attachment ? attachmentBody(attachment) : Buffer.from(JSON.stringify(text));
 }
 
+const outgoingRelayStorageNamespace = 'dm-outgoing-relay-storage';
+const outgoingAcceptanceNamespace = 'dm-outgoing-relay-accepted';
+
+// Keep the acceptance marker readable by Paw versions that predate storage classes.
+async function recordOutgoingAcceptance(tx, address, storageClass) {
+  const key = markKey(address);
+  await tx.putState(outgoingAcceptanceNamespace, key, Buffer.of(1));
+  if (storageClass === 'volatile' || storageClass === 'persistent') {
+    await tx.putState(outgoingRelayStorageNamespace, key, Buffer.of(storageClass === 'volatile' ? 1 : 2));
+  } else {
+    await tx.removeState(outgoingRelayStorageNamespace, key);
+  }
+}
+
+async function removeOutgoingAcceptance(tx, key) {
+  await tx.removeState(outgoingAcceptanceNamespace, key);
+  await tx.removeState(outgoingRelayStorageNamespace, key);
+}
+
+function readOutgoingRelayStorage(marker) {
+  if (marker?.length === 1) {
+    if (marker[0] === 1) return 'volatile';
+    if (marker[0] === 2) return 'persistent';
+  }
+}
+
 function projectOutgoingDelivery(transfers, nowMs) {
   if (transfers.length === 0) return 'queued';
   if (transfers.some(item => item.delivered)) return 'device-delivered';
@@ -212,7 +238,8 @@ function projectOutgoingDelivery(transfers, nowMs) {
 
 module.exports = { readOutgoingHistoryRecord, addOutgoingHistoryTransfer, outgoingAcceptanceKey: markKey,
   createOutgoingFileHistoryRecord, addOutgoingFileHistoryTransfer, outgoingFileHistoryHasRetryCapacity,
-  outgoingHistoryBody, projectOutgoingDelivery, createRetryTextHistoryRecord, rewriteOutgoingTextHistory,
+  outgoingHistoryBody, projectOutgoingDelivery, recordOutgoingAcceptance, removeOutgoingAcceptance,
+  outgoingRelayStorageNamespace, readOutgoingRelayStorage, createRetryTextHistoryRecord, rewriteOutgoingTextHistory,
   readTextDispatch, recordTextPrepared, markTextDispatch, retireTextDispatch,
   retainTextRetryOrigin, matchesTextRetryOrigin, textRetryOriginKey, retryOriginNamespace,
   outgoingTextHistoryHasRetryCapacity: transfers => transfers.length <= maxFileTransfers - maxTransfers,

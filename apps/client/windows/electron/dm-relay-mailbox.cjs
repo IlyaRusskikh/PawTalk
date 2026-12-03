@@ -346,6 +346,11 @@ function readAuthenticatedDirectMailboxRoute(mailbox, profileId, deviceId, opera
   return authenticated.get(mailbox).route;
 }
 
+function readAuthenticatedDirectMailboxStorage(mailbox, profileId, deviceId) {
+  requireDirectMailbox(mailbox, profileId, deviceId, 'send');
+  return authenticated.get(mailbox).storageClass;
+}
+
 // A live receive session can identify the exact verified return route without
 // exposing the bearer, signing material or other routes on the profile.
 function readAuthenticatedFriendRequestRoute(mailbox, { profileId, deviceId }) {
@@ -648,6 +653,7 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
   const lifetime = new AbortController();
   const url = new URL(endpoint, target);
   let credential;
+  let storageClass;
   let supportsFriendRosterChain = false;
   let supportsFriendTarget = false;
   let supportsFriendResolution = false;
@@ -711,6 +717,8 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
           signal: AbortSignal.any(signals),
         }, response => {
           if (payload.op === 'finish') {
+            const storage = response.headersDistinct['pawtalk-relay-storage'];
+            if (storage?.length === 1 && (storage[0] === 'volatile' || storage[0] === 'persistent')) storageClass = storage[0];
             supportsFriendRosterChain = response.headers['pawtalk-friend-roster-chain'] === '1';
             const friendTarget = response.headersDistinct['pawtalk-friend-target'];
             supportsFriendTarget = friendTarget?.length === 1 && friendTarget[0] === '1';
@@ -1582,7 +1590,7 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
   const route = Object.freeze({ origin: target.origin, relayId: selected.relayId,
     generationId: selected.generationId, tlsFingerprint: selected.fingerprint });
   authenticated.set(mailbox, { profileId: selected.profileId, deviceId: selected.deviceId, route,
-    scopes: selected.scopes, signal: lifetime.signal, supportsFriendResolution });
+    scopes: selected.scopes, signal: lifetime.signal, supportsFriendResolution, storageClass });
   return mailbox;
 }
 
@@ -1592,4 +1600,4 @@ const relayMailboxWire = Object.freeze({ MailboxAgent, mailboxTarget, openPinned
   isShape, hex, timestamp, maxControlBytes, maxPendingPageBytes, requestTimeoutMs });
 
 module.exports = { openRelayMailbox, publishRelayRoster, requireDirectMailbox, readAuthenticatedDirectMailboxRoute, readAuthenticatedFriendRequestRoute,
-  readAuthenticatedFriendResolutionRoute, relayMailboxWire };
+  readAuthenticatedFriendResolutionRoute, readAuthenticatedDirectMailboxStorage, relayMailboxWire };

@@ -3,7 +3,7 @@
 const { createHash, randomBytes } = require('node:crypto');
 const { createDMSignalBinding, readDMLocalSignalRegistration } = require('./dm-signal-binding.cjs');
 const { dmProfilePayloadCeiling, encodeDMProfileEnvelope, normalizeDMProfileDetails } = require('./dm-profile-envelope.cjs');
-const { outgoingAcceptanceKey } = require('./dm-outgoing-history.cjs');
+const { outgoingAcceptanceKey, removeOutgoingAcceptance } = require('./dm-outgoing-history.cjs');
 const { submitStagedRelayDMInteractive } = require('./dm-relay-interactive-outbox-worker.cjs');
 const { readAuthenticatedDirectMailboxRoute } = require('./dm-relay-mailbox.cjs');
 const { readPrivateContactCardRoutes } = require('./friends-contact-card.cjs');
@@ -460,7 +460,7 @@ function createNativeFriendsProfileOutbox({ api, devices, withRecipients, acquir
             for (const target of existing.targets) {
               const key = outgoingAcceptanceKey(addressFor(owner, peerId, target));
               await tx.removeState(lane.payloads, key);
-              await tx.removeState(acceptances, key);
+              await removeOutgoingAcceptance(tx, key);
             }
           }
           const row = { version: activity ? 3 : presence ? 2 : 1, operationId, revision, pairRevision, friendSinceMs, selectionRevision,

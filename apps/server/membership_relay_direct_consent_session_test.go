@@ -57,6 +57,50 @@ func directConsentTestDeviceKey(t *testing.T, deviceID string) ed25519.PrivateKe
 	return nil
 }
 
+func TestRelayMailboxAuthenticatesStorageClassForExactBroker(t *testing.T) {
+	for _, name := range []string{"persistent", "volatile", "different-generation", "unclassified"} {
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			scope, budget := testEmbeddedRelayBrokerConfig(t, "b")
+			var broker relayDeviceBroker = &relayDeviceMailboxTestBroker{}
+			var want string
+			switch name {
+			case "persistent", "different-generation":
+				actual, err := openEmbeddedRelayBroker(ctx, t.TempDir(), scope, budget, 128, true)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(actual.Close)
+				broker = actual
+				if name == "different-generation" {
+					scope.GenerationID = strings.Repeat("c", 64)
+				} else {
+					want = name
+				}
+			case "volatile":
+				budget.StreamID = ""
+				actual, actualScope, err := createEmbeddedVolatileRelayBroker(ctx, scope.RelayID, budget, 128, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(actual.Close)
+				broker, scope, want = actual, actualScope, name
+			}
+			publisher, terms, _, fixture := newDirectConsentSessionTestFixture(t, scope)
+			mailbox := relayDeviceMailbox{gate: publisher.gate, broker: broker, authorize: authorizeStoredRelayDirectRoute,
+				maxTTL: time.Minute, limits: relaypolicy.FriendRequestQueueLimits{MaxEnvelopeBytes: 128, MaxReservedBytes: 256, MaxReservations: 2}}
+			peer := startRelayAttachmentHTTPTestServer(t, newRelayMailboxHTTPHandler(mailbox, 4))(ctx)
+			device := terms.pair().first
+			base := &managedAttachmentTestFixture{relaySessionTestFixture: fixture.relaySessionTestFixture}
+			headers := signInRelayAttachmentHTTPTestPeer(t, ctx, peer, base, device.ProfileID, device.DeviceID, relayDirectSend,
+				directConsentTestDeviceKey(t, device.DeviceID), "")
+			if got := headers.Values(relayMailboxStorageHeader); want == "" && len(got) != 0 || want != "" && (len(got) != 1 || got[0] != want) {
+				t.Fatalf("authenticated storage announcement = %q, want %q", got, want)
+			}
+		})
+	}
+}
+
 func TestRelayDirectConsentUsesLiveTLSDeviceSession(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()

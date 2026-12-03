@@ -294,6 +294,9 @@ func signInRelayAttachmentHTTPTestPeer(t *testing.T, ctx context.Context, peer *
 	if challengeHeaders.Get("PawTalk-Attachment-References") != "" {
 		t.Fatal("mailbox announced attachment references before authenticating the session")
 	}
+	if challengeHeaders.Get(relayMailboxStorageHeader) != "" {
+		t.Fatal("mailbox announced storage before authenticating the session")
+	}
 	challenge := begin.Challenge
 	if challenge.RelayID != fixture.scope.RelayID || challenge.GenerationID != fixture.scope.GenerationID ||
 		challenge.ProfileID != claim.ProfileID || challenge.DeviceID != claim.DeviceID || challenge.RosterHead != claim.RosterHead ||

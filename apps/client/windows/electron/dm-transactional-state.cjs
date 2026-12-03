@@ -3,7 +3,7 @@
 const { AsyncLocalStorage } = require('node:async_hooks');
 const { createHash } = require('node:crypto');
 const { setImmediate: yieldToEventLoop } = require('node:timers/promises');
-const { readOutgoingHistoryRecord, addOutgoingHistoryTransfer, outgoingAcceptanceKey, projectOutgoingDelivery,
+const { readOutgoingHistoryRecord, addOutgoingHistoryTransfer, outgoingAcceptanceKey, projectOutgoingDelivery, outgoingRelayStorageNamespace, readOutgoingRelayStorage,
   createOutgoingFileHistoryRecord, addOutgoingFileHistoryTransfer, outgoingFileHistoryHasRetryCapacity, outgoingHistoryBody,
   createRetryTextHistoryRecord, rewriteOutgoingTextHistory, readTextDispatch, retireTextDispatch, matchesTextRetryOrigin,
   textRetryOriginKey, retryOriginNamespace, outgoingTextHistoryHasRetryCapacity,
@@ -817,12 +817,14 @@ function openTransaction(connection, profileId) {
         }
       }
       if (!current) continue;
-      const accepted = await read(stateKey('dm-outgoing-relay-accepted', outgoingAcceptanceKey(address)), 1, 1);
+      const acceptanceKey = outgoingAcceptanceKey(address);
+      const accepted = await read(stateKey('dm-outgoing-relay-accepted', acceptanceKey), 1, 1);
       if (accepted !== null && !accepted.equals(bookmarkMarker)) throw new Error('Invalid outgoing DM acceptance');
+      const storageClass = accepted !== null && readOutgoingRelayStorage(await read(stateKey(outgoingRelayStorageNamespace, acceptanceKey), 1));
       const dispatch = readMessageId && await readTextDispatch({
         getState: (namespace, key) => read(stateKey(namespace, key), maxStateBytes),
       }, address);
-      transfers.push({ expiresAtMs, delivered: receipt !== null, accepted: accepted !== null, dispatch });
+      transfers.push({ expiresAtMs, delivered: receipt !== null, accepted: accepted !== null, storageClass, dispatch });
     }
     const live = transfers.some(item => item.dispatch !== 'retired' && nowMs < item.expiresAtMs);
     const safeTextExpiry = Boolean(readMessageId) && !live && transfers.every(item => !item.accepted &&
@@ -830,7 +832,9 @@ function openTransaction(connection, profileId) {
     const projected = wasRead ? 'read' : delivered ? 'device-delivered' : readMessageId && !live
       ? safeTextExpiry ? 'expired' : transfers.some(item => item.accepted) ? 'relay-accepted' : 'delivery-uncertain'
       : projectOutgoingDelivery(transfers, nowMs);
-    return { delivered, projected, live, safeTextExpiry: safeTextExpiry && !wasRead && !delivered };
+    const classes = new Set(transfers.filter(item => item.accepted).map(item => item.storageClass));
+    const storageClass = classes.size === 1 ? classes.values().next().value : undefined;
+    return { delivered, projected, live, storageClass, safeTextExpiry: safeTextExpiry && !wasRead && !delivered };
   }
 
   async function readOutgoingTimelineItem(timeline, owner, peerId, messageId, nowMs, includeText = true, localOnly = false) {
@@ -846,12 +850,13 @@ function openTransaction(connection, profileId) {
     if (localOnly) return projectReply(timeline, owner, peerId, textItem);
     const file = outgoing.attachment || outgoing.isAttachment ? await readOutgoingFileControl(timeline, messageId) : null;
     const legacyInteractive = !file && await hasInteractiveHistory(interactiveHistoryKey(owner, peerId, 'outgoing', messageId));
-    const { delivered, projected, safeTextExpiry } = await readOutgoingTransferFacts(outgoing, nowMs, file?.retryFloor ?? 0,
+    const { delivered, projected, storageClass, safeTextExpiry } = await readOutgoingTransferFacts(outgoing, nowMs, file?.retryFloor ?? 0,
       includeText, file || legacyInteractive ? undefined : messageId);
     const deliveryStatus = !delivered && file?.expired ? 'expired' : projected;
     const canRetryText = safeTextExpiry && nowMs >= outgoing.sentAtMs && outgoingTextHistoryHasRetryCapacity(outgoing.transfers) &&
       await read(stateKey(retryOriginNamespace, textRetryOriginKey({ profileId: owner, peerId, messageId })), 40, 40) !== null;
-    const facts = { messageId, deliveryStatus, ...(canRetryText && { canRetryText: true }) };
+    const showsRelayStorage = storageClass && ['relay-accepted', 'device-delivered', 'read'].includes(deliveryStatus);
+    const facts = { messageId, deliveryStatus, ...(showsRelayStorage && { relayStorage: storageClass }), ...(canRetryText && { canRetryText: true }) };
     if (includeText && !file && !legacyInteractive && outgoing.transfers.length &&
         (await read(outgoingTextMutationOrigin(owner, peerId, messageId), 1, 1))?.equals(bookmarkMarker)) {
       textItem.canMutateText = true;

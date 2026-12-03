@@ -1,12 +1,12 @@
 'use strict';
 
 const { createHash } = require('node:crypto');
-const { readAuthenticatedDirectMailboxRoute, requireDirectMailbox } = require('./dm-relay-mailbox.cjs');
+const { readAuthenticatedDirectMailboxRoute, readAuthenticatedDirectMailboxStorage, requireDirectMailbox } = require('./dm-relay-mailbox.cjs');
 const { copyDMAddress, receiveDMText, retryDMReceipt, acceptDMReceipt, acceptDiscoveredDMEnvelope } = require('./dm-message-delivery.cjs');
 const { createDMReadReceiptReceiver } = require('./dm-read-receipt.cjs');
 const { createDMTextMutationReceiver } = require('./dm-text-mutation-receive.cjs');
 const { listStagedOutgoingDMText, readStagedOutgoingDMTextFromTransaction } = require('./dm-outgoing-text.cjs');
-const { outgoingAcceptanceKey, markTextDispatch } = require('./dm-outgoing-history.cjs');
+const { markTextDispatch, recordOutgoingAcceptance } = require('./dm-outgoing-history.cjs');
 const { createDMIncomingFileReceiver } = require('./dm-incoming-file.cjs');
 const { createDMFileRecoveryReceiver } = require('./dm-file-recovery-control.cjs');
 const { createDMSharedPinReceiver } = require('./dm-shared-pin-receive.cjs');
@@ -45,7 +45,7 @@ async function submitStagedRelayDMText({ storage, mailbox, address, withCurrent,
     return prepared;
   }
   try {
-    requireDirectMailbox(mailbox, target.senderProfileId, target.senderDeviceId, 'send');
+    const storageClass = readAuthenticatedDirectMailboxStorage(mailbox, target.senderProfileId, target.senderDeviceId);
     const prepared = await withCurrent(() => storage.transaction(readPrepared));
     if (!prepared) return { status: 'unavailable' };
     if (liveTime() >= prepared.expiresAtMs) return { status: 'unavailable' };
@@ -75,8 +75,8 @@ async function submitStagedRelayDMText({ storage, mailbox, address, withCurrent,
       }));
       if (handedOff !== true) throw new OutgoingAuthorityLost();
     } });
-    await storage.transaction(tx => tx.putState('dm-outgoing-relay-accepted', outgoingAcceptanceKey(target), Buffer.of(1)));
-    return { status: 'relay-accepted', sequence };
+    await storage.transaction(tx => recordOutgoingAcceptance(tx, target, storageClass));
+    return { status: 'relay-accepted', sequence, ...(storageClass && { storageClass }) };
   } catch (error) {
     if (error instanceof OutgoingAlreadyDelivered) return { status: 'delivered' };
     if (error instanceof OutgoingAuthorityLost || error?.code === 'DM_RELAY_MAILBOX_DENIED') {

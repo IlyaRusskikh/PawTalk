@@ -14,7 +14,7 @@ const { currentFriendsRouteProposalEpisode, readCurrentFriendsRelayProposal } = 
 const { readProposedRelayRoute, sameProposalRoute, prepareRelayRouteProposal, readSignedRelayRouteProposal,
   encodeRelayRouteProposal } = require('./dm-relay-route-proposal.cjs');
 const { submitStagedRelayDMInteractive } = require('./dm-relay-interactive-outbox-worker.cjs');
-const { outgoingAcceptanceKey } = require('./dm-outgoing-history.cjs');
+const { outgoingAcceptanceKey, removeOutgoingAcceptance } = require('./dm-outgoing-history.cjs');
 
 const outbox = 'friends-relay-proposal-outbox';
 const maxCiphertextBytes = 4096;
@@ -167,7 +167,7 @@ function createNativeFriendsRouteProposal({ api, devices, acquireRoute, policy, 
           if (ciphertext[0] !== api.CiphertextMessageType.Whisper || ciphertext.length > maxCiphertextBytes) {
             throw new Error('Invalid Relay proposal ciphertext');
           }
-          if (previous) await tx.removeState('dm-outgoing-relay-accepted', outgoingAcceptanceKey(previous.proof.address));
+          if (previous) await removeOutgoingAcceptance(tx, outgoingAcceptanceKey(previous.proof.address));
           await writePacket(tx, permission, { v: 1, proof, expiresAtMs, observedAtMs: current.now,
             accepted: false, ciphertext: ciphertext.toString('base64'),
             ...(input.selectionRevision && { selectionRevision: input.selectionRevision }) });
@@ -263,7 +263,7 @@ function createNativeFriendsRouteProposal({ api, devices, acquireRoute, policy, 
         const current = await readCurrent(tx, scope);
         if (!current || current.proof.address.envelopeId !== address.envelopeId) return false;
         await writePacket(tx, permission, { ...current, accepted: true });
-        await tx.removeState('dm-outgoing-relay-accepted', outgoingAcceptanceKey(address));
+        await removeOutgoingAcceptance(tx, outgoingAcceptanceKey(address));
         return true;
       }, () => requireScope(scope)));
       return saved ? { status: 'submitted' } : unavailable;
