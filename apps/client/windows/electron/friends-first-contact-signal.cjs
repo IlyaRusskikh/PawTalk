@@ -46,7 +46,7 @@ function createFirstContactSignalSealer({ api, local, device, route, preKeyProof
 
   // Main calls this only while its current route and roster lease is held.
   // Use the same writer for the session advance, ciphertext and request state.
-  async function sealPacket({ tx, localProfileId, peerProfileId, envelopeId, proof, expiresAtMs }) {
+  async function sealPacket({ tx, localProfileId, peerProfileId, envelopeId, proof, expiresAtMs, crossing = false }) {
     const request = exactSnapshot(proof, requestFields);
     if (!request || localProfileId !== sender.profileId || peerProfileId !== preKey.profileId ||
         request.requestId !== envelopeId || !Number.isSafeInteger(expiresAtMs) ||
@@ -61,12 +61,16 @@ function createFirstContactSignalSealer({ api, local, device, route, preKeyProof
     try {
       if (plaintext.length > maxFirstContactBytes) throw new Error('First-contact packet exceeds size limit');
       const signal = bind(tx);
-      await signal.prepareSession(bundle);
+      // The Relay still requires the addressed claim. A crossed request
+      // answers on the existing authenticated session and leaves it in place.
+      if (!crossing) await signal.prepareSession(bundle);
       const ciphertext = await signal.encryptMessage({
         senderProfileId: sender.profileId, senderDeviceId: sender.deviceId,
         recipientProfileId: preKey.profileId, recipientDeviceId: preKey.deviceId, envelopeId,
-      }, plaintext);
-      if (ciphertext[0] !== api.CiphertextMessageType.PreKey) throw new Error('First-contact packet must establish a Signal session');
+      }, plaintext, { requireWhisper: crossing });
+      if (!crossing && ciphertext[0] !== api.CiphertextMessageType.PreKey) {
+        throw new Error('First-contact packet must establish a Signal session');
+      }
       return ciphertext;
     } finally {
       plaintext.fill(0);

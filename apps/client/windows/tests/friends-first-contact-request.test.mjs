@@ -94,6 +94,7 @@ function transport(setup, native = false, injectedPriorAuthority = true) {
   const { peerProfileId: _scope, ...rosterDevice } = device;
   const counts = { claim: 0, seal: 0, submit: 0, close: 0, release: 0 };
   const packets = [];
+  const sealedCrossings = [];
   let hasPreKey = false;
   let temporaryClaimPause = false;
   let lostAck = false;
@@ -201,12 +202,13 @@ function transport(setup, native = false, injectedPriorAuthority = true) {
         assert.equal(preKeyProof, signedPreKey);
         assert.deepEqual(selected, device);
         assert.deepEqual(selectedRoute, route);
-        const seal = async ({ tx, envelopeId }) => {
+        const seal = async ({ tx, envelopeId, crossing }) => {
           if (native) {
             assert.equal(localHeld && peerHeld, true);
             trace.push('seal');
           }
           counts.seal++;
+          sealedCrossings.push(crossing);
           assert.equal(envelopeId, intent.proof.requestId);
           await tx.insertState('fixture-signal', 'prepared', Buffer.from('staged session'));
           beforeLocalCommit?.();
@@ -266,7 +268,7 @@ function transport(setup, native = false, injectedPriorAuthority = true) {
       },
     });
   }
-  return { worker, counts, packets, trace, publish: () => { hasPreKey = true; },
+  return { worker, counts, packets, sealedCrossings, trace, publish: () => { hasPreKey = true; },
     setClaimPaused(value) { temporaryClaimPause = value; },
     pause: () => { temporaryPause = true; }, resumeIngress: () => { temporaryPause = false; },
     loseAck: () => { lostAck = true; }, restoreAck: () => { lostAck = false; },
@@ -524,6 +526,7 @@ test('native outgoing crossing revalidates the received half after queueing with
   relay.retireBeforeCommit(undefined);
   relay.setTime(now + 2);
   assert.equal((await resume()).status, 'relay-accepted');
+  assert.deepEqual(relay.sealedCrossings, [true, true]);
   const { pair } = await pairs.readPair(intent.localProfileId, intent.peerProfileId);
   assert.equal(pair.revision, 2);
   assert.deepEqual(pair.requests.map(row => row.status), ['accepted', 'accepted']);

@@ -78,7 +78,7 @@ function readReceipt(raw) {
 async function commitFirstContactPacket({
   storage, localProfileId, localRoot, localDeviceId, senderProfileId, senderDeviceId, senderRoot,
   requestId, expiresAtMs, ciphertext, openPacket, requireCurrent, now = Date.now, policy, maximumRequests, authorizePending,
-  returnRoute, peerSignalPublicKey,
+  returnRoute, peerSignalPublicKey, establishedPacket = false,
 }) {
   if (![localProfileId, localDeviceId, senderProfileId, senderDeviceId, requestId].every(isId) ||
       localProfileId === senderProfileId || friendsProfileIdForRoot(localRoot) !== localProfileId ||
@@ -120,6 +120,9 @@ async function commitFirstContactPacket({
       if (snapshot && (snapshot.peerRoot !== senderRoot || snapshot.pair.blocked)) {
         return { status: 'request-rejected', decision: snapshot.pair.blocked ? 'blocked' : 'pin-mismatch' };
       }
+      if (establishedPacket && (!returnRoute || snapshot?.pair.friendSinceMs !== null ||
+          !snapshot.pair.requests.some(row => row.status === 'pending' && row.senderProfileId === localProfileId &&
+            row.expiresAtMs > observedAt))) return { status: 'invalid-packet' };
 
       let packet;
       const plaintext = await openPacket({ tx, address, ciphertext: bytes });
@@ -154,7 +157,7 @@ async function commitFirstContactPacket({
           recipientProfileId: localProfileId, issuedNotBeforeMs: 1, expiresAtMs },
       });
       requireLive();
-      if (!transition || (status !== 'pending' && status !== 'friends')) {
+      if (!transition || (status !== 'friends' && (status !== 'pending' || establishedPacket))) {
         throw new RejectedFirstContactPacket({ status: 'request-rejected', decision: status });
       }
       const request = transition.next.pair.requests.find(row => row.requestId === requestId);

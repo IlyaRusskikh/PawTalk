@@ -180,8 +180,9 @@ async function processFirstContactInboxPage({ mailbox, local, localRoot, storage
       localRoot, senderProfileId: senderId, senderDeviceId, senderRoot, requestId, expiresAtMs, ciphertext,
       now: readTime, requireCurrent: requireAuthority, policy, maximumRequests, authorizePending,
       ...(returnRoute && { returnRoute, peerSignalPublicKey: Buffer.from(peer.publicKey.serialize()).toString('base64url') }),
+      establishedPacket: ciphertext[0] === api.CiphertextMessageType.Whisper,
       async openPacket({ tx, address: pairAddress, ciphertext }) {
-        if (ciphertext[0] !== api.CiphertextMessageType.PreKey) return null;
+        if (ciphertext[0] !== api.CiphertextMessageType.PreKey && ciphertext[0] !== api.CiphertextMessageType.Whisper) return null;
         return bindSignal({ api, local: receiver, peer })(tx).decryptMessage(pairAddress, ciphertext);
       },
     }));

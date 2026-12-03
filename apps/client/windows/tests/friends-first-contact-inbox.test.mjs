@@ -258,6 +258,9 @@ test('a locally blocked pair stops the packet before any native decryption', asy
 test('crossed consent needs local authorization before any new state can commit', async t => {
   const { packet, input } = fixture();
   const { storage } = storeFixture(t, input.localProfileId);
+  assert.deepEqual(await commitFirstContactPacket({ ...input, storage, returnRoute, peerSignalPublicKey,
+    establishedPacket: true, openPacket() { assert.fail('an established-session packet needs an outgoing request'); } }),
+  { status: 'invalid-packet' });
   const store = new FriendsPairStore({ storage, localProfileId: input.localProfileId });
   const outgoing = { requestId: id(10), requestDigest: id(11), senderProfileId: input.localProfileId,
     recipientProfileId: input.senderProfileId, issuedAtMs: nowMs - 2, expiresAtMs: nowMs + 20_000, status: 'pending' };
@@ -278,7 +281,7 @@ test('crossed consent needs local authorization before any new state can commit'
   assert.equal(await storage.transaction(tx => tx.getState('fixture-native', 'ec-spent')), null);
   const outgoingRoute = { ...returnRoute, relayId: id(24) };
   const scope = { localDeviceId: input.localDeviceId, peerProfileId: input.senderProfileId };
-  const nativeArgs = { ...args, returnRoute, peerSignalPublicKey };
+  const nativeArgs = { ...args, returnRoute, peerSignalPublicKey, establishedPacket: true };
   const denied = { status: 'request-rejected', decision: 'pending-admission-required' };
   await storage.transaction(tx => saveFirstContactReturnFromTransaction(tx, {
     ...scope, localProfileId: input.localProfileId, peerDeviceId: input.senderDeviceId, peerRoot: input.senderRoot,
