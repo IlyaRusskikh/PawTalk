@@ -146,7 +146,9 @@ The review through `78aace66` added coverage for interrupted expiry writes and f
 
 The Main process gives its own-device worker scoped access to the encrypted delivery transaction. Locking the profile revokes this access. A read-only own-device permission lookup on a dedicated TLS connection releases its Relay session after the response. A connection that ends before the validated lookup still relies on the existing session timeout.
 
-The native three-device private workflow and the singleton publisher-to-contact scenario over local pinned HTTPS passed separately. The joined scenario with a secondary device, its publisher, and a contact through the same pinned Relay remains open.
+On `89bf0bb8`, a secondary Windows device received the root-signed publisher designation through the same pinned HTTPS Relay that delivered its protected activity to the publisher and the resulting status to a contact. The Relay used embedded JetStream. Ten private addressed transfers received ten verified acknowledgements. The contact received the exact observation time, then saw the timestamp disappear after opt-out and the status expire after Invisible. A lost public response retried the same ciphertext and deadline. Host checks verified the exact permissions and prekey transitions and found no authority changes on addressed retries.
+
+The fixture supplied the signed device roster, paired consents, session limits and a controlled startup polling cadence. The designation itself was delivered during the run, and the activity lifetime stayed at 14 seconds. Installed activation and native first-bootstrap timing under the ordinary scheduler require separate acceptance. The independent native local-mailbox run also assembled a 16-page publisher chain delivered in reverse order within one transfer window.
 
 ## External architecture reviews and decisions
 
