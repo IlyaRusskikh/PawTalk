@@ -168,7 +168,7 @@ func assertTemporaryOwnDeviceNativeRoom(t *testing.T, ctx context.Context, relay
 
 func runTemporaryOwnDeviceNativeHTTPS(t *testing.T, ctx context.Context, electron, dialOrigin string, certificate tls.Certificate,
 	fingerprint string, ready protectedSelfhostReady, relay *relayMailboxHTTPHandler, scope relaypolicy.FriendCodeScope,
-	proof relayRosterProof, roster verifiedRelayRoster, grant relayProtectedEnrollmentGrant, writer, replica ed25519.PrivateKey,
+	proof relayRosterProof, roster verifiedRelayRoster, grant relayProtectedEnrollmentGrant, root, writer, replica ed25519.PrivateKey,
 	writerCommunity, replicaCommunity protectedSessionReceipt, trace *temporaryOwnDeviceNativeTrace,
 ) {
 	t.Helper()
@@ -183,7 +183,7 @@ func runTemporaryOwnDeviceNativeHTTPS(t *testing.T, ctx context.Context, electro
 		"tlsFingerprint": fingerprint, "serverId": ready.ServerID, "cutoverDigest": ready.CutoverDigest, "anchorDigest": ready.AnchorDigest,
 		"relayId": scope.RelayID, "generationId": scope.GenerationID, "roster": proof, "profileId": roster.profileID,
 		"rosterHead": roster.head, "grantId": grant.GrantID, "expiresAtMs": grant.ExpiresAtMS,
-		"writerSeed": hex.EncodeToString(writer.Seed()), "replicaSeed": hex.EncodeToString(replica.Seed()),
+		"rootSeed": hex.EncodeToString(root.Seed()), "writerSeed": hex.EncodeToString(writer.Seed()), "replicaSeed": hex.EncodeToString(replica.Seed()),
 		"writerCommunityDeviceId": writerCommunity.DeviceID, "replicaCommunityDeviceId": replicaCommunity.DeviceID,
 		"communityProfileId": writerCommunity.ProfileID,
 	})

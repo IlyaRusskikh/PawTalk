@@ -1,24 +1,33 @@
 'use strict';
 
 const { isValidDMFriendshipState } = require('../../../../shared/dm-friendship.mjs');
-const { acceptedFriendsEpisode } = require('./friends-accepted-episode.cjs');
+const { acceptedFriendsEpisode, digestAcceptedFriendsRequests } = require('./friends-accepted-episode.cjs');
+const { FriendsPairStore } = require('./friends-pair-store.cjs');
+const { friendsProfileIdForRoot } = require('./friends-root-public.cjs');
 const { verifyPrivateFriendRequest, verifyPrivateFriendResolution } = require('./friends-request-proof.cjs');
 
 const namespace = 'friends-relationship-proof';
+const stagingNamespace = 'friends-relationship-staging';
+const maximumStagedPeers = 16;
 const requestFields = ['requestId', 'senderProfileId', 'senderRoot', 'recipientProfileId', 'issuedAtMs', 'expiresAtMs', 'signature'];
 const acceptanceFields = ['kind', 'actorProfileId', 'actorRoot', 'requestId', 'requestDigest', 'issuedAtMs', 'signature'];
-const isId = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+const isId = value => typeof value === 'string' && value.length === 64 && !/[^0-9a-f]/.test(value);
 const isTime = value => Number.isSafeInteger(value) && value > 0;
 const invalid = () => new Error('Invalid protected Friends relationship proof');
+class InvalidStagedRelationship extends Error {}
 
 function scopeKey(localProfileId, peerProfileId) {
   if (!isId(localProfileId) || !isId(peerProfileId) || localProfileId === peerProfileId) throw invalid();
   return localProfileId + '.' + peerProfileId;
 }
 
+function exact(input, fields) {
+  return input && typeof input === 'object' && !Array.isArray(input) &&
+    Reflect.ownKeys(input).length === fields.length && fields.every(field => Object.hasOwn(input, field));
+}
+
 function snapshot(input, fields) {
-  if (!input || typeof input !== 'object' || Array.isArray(input) ||
-      Reflect.ownKeys(input).length !== fields.length || !fields.every(field => Object.hasOwn(input, field))) return null;
+  if (!exact(input, fields)) return null;
   const proof = Object.fromEntries(fields.map(field => [field, input[field]]));
   if (Object.values(proof).some(value => typeof value !== 'string' && !isTime(value)) ||
       !isId(proof.requestId) || typeof proof.signature !== 'string' || !/^[A-Za-z0-9_-]{86}$/.test(proof.signature)) return null;
@@ -137,8 +146,171 @@ async function readFriendsRelationshipEvidenceFromTransaction(tx, { localProfile
   return Object.freeze({ episodeId, requests: Object.freeze(requests) });
 }
 
-const clearFriendsRelationshipProofFromTransaction = (tx, { localProfileId, peerProfileId }) =>
-  tx.removeState(namespace, scopeKey(localProfileId, peerProfileId));
+function readStagingContext(input) {
+  if (!exact(input, ['relayId', 'generationId', 'rosterHead', 'routeRevision', 'senderDeviceId', 'recipientDeviceId'])) return null;
+  const { relayId, generationId, rosterHead, routeRevision, senderDeviceId, recipientDeviceId } = input;
+  if (![relayId, generationId, rosterHead, senderDeviceId, recipientDeviceId].every(isId) || !isTime(routeRevision) ||
+      senderDeviceId === recipientDeviceId) return null;
+  return Object.freeze({ relayId, generationId, rosterHead, routeRevision, senderDeviceId, recipientDeviceId });
+}
+
+function readEvidenceShape(input) {
+  if (!exact(input, ['episodeId', 'requests']) || !isId(input.episodeId) || !Array.isArray(input.requests) ||
+      input.requests.length < 1 || input.requests.length > 2) return null;
+  const requests = [];
+  for (const entry of input.requests) {
+    const hasAcceptance = Boolean(entry && Object.hasOwn(entry, 'acceptance'));
+    if (!exact(entry, hasAcceptance ? ['request', 'acceptance'] : ['request'])) return null;
+    const request = snapshot(entry.request, requestFields);
+    const acceptance = hasAcceptance ? snapshot(entry.acceptance, acceptanceFields) : undefined;
+    if (!request || (hasAcceptance && acceptance?.kind !== 'accept') ||
+        (requests.length && requests[0].request.requestId >= request.requestId)) return null;
+    requests.push(Object.freeze({ request, ...(acceptance && { acceptance }) }));
+  }
+  if (requests.length === 1 && !requests[0].acceptance) return null;
+  return Object.freeze({ episodeId: input.episodeId, requests: Object.freeze(requests) });
+}
+
+async function authenticEvidence(evidence, { localProfileId, peerProfileId, localRoot, peerRoot, nowMs }) {
+  const [first, second] = evidence.requests;
+  if (second && first.request.senderProfileId === second.request.senderProfileId) return false;
+  const acceptedAt = second ? Math.max(first.request.issuedAtMs, second.request.issuedAtMs) : first.acceptance.issuedAtMs;
+  if (!isTime(acceptedAt) || acceptedAt > nowMs) return false;
+  const rows = [];
+  for (const { request, acceptance } of evidence.requests) {
+    const outgoing = request.senderProfileId === localProfileId;
+    const senderRoot = outgoing ? localRoot : peerRoot;
+    const actorRoot = outgoing ? peerRoot : localRoot;
+    const verified = await verifyPrivateFriendRequest({ proof: request, pinnedSenderRoot: senderRoot,
+      expectedSenderProfileId: outgoing ? localProfileId : peerProfileId,
+      expectedRecipientProfileId: outgoing ? peerProfileId : localProfileId, nowMs: acceptedAt });
+    if (verified.status !== 'verified') return false;
+    const row = { ...verified.request, expiresAtMs: request.expiresAtMs };
+    if (acceptance) {
+      if (!isTime(acceptance.issuedAtMs) || acceptance.issuedAtMs > nowMs) return false;
+      const result = await verifyPrivateFriendResolution({ proof: acceptance, request: row, pinnedActorRoot: actorRoot,
+        nowMs: acceptance.issuedAtMs });
+      if (result.status !== 'verified') return false;
+    }
+    rows.push(row);
+  }
+  return evidence.episodeId === digestAcceptedFriendsRequests(localProfileId, peerProfileId, rows);
+}
+
+function readStagedEntry(entry, localProfileId) {
+  if (!exact(entry, ['peerProfileId', 'localRoot', 'peerRoot', 'context', 'evidence', 'stagedAtMs', 'expiresAtMs'])) return null;
+  const { peerProfileId, localRoot, peerRoot, stagedAtMs, expiresAtMs } = entry;
+  const context = readStagingContext(entry.context);
+  const evidence = readEvidenceShape(entry.evidence);
+  if (!isId(peerProfileId) || localProfileId === peerProfileId || friendsProfileIdForRoot(localRoot) !== localProfileId ||
+      friendsProfileIdForRoot(peerRoot) !== peerProfileId || !context || !evidence ||
+      !isTime(stagedAtMs) || !isTime(expiresAtMs) || stagedAtMs >= expiresAtMs) return null;
+  return Object.freeze({ peerProfileId, localRoot, peerRoot, context, evidence, stagedAtMs, expiresAtMs });
+}
+
+function encodeStaging(entries, observedAtMs) {
+  return Buffer.from(JSON.stringify({ version: 1, observedAtMs, entries }));
+}
+
+async function readStaging(tx, localProfileId) {
+  const raw = await tx.getState(stagingNamespace, localProfileId);
+  if (raw === null) return { entries: [], observedAtMs: 0 };
+  let canonical;
+  try {
+    if (!Buffer.isBuffer(raw) || raw.length > maximumStagedPeers * 4096 + 512) throw invalid();
+    const { entries, observedAtMs } = JSON.parse(raw.toString('utf8'));
+    if (!Array.isArray(entries) || entries.length > maximumStagedPeers || !isTime(observedAtMs)) throw invalid();
+    const normalized = entries.map((entry, index) => {
+      const value = readStagedEntry(entry, localProfileId);
+      if (!value || value.stagedAtMs > observedAtMs || (index && entries[index - 1].peerProfileId >= value.peerProfileId)) throw invalid();
+      return value;
+    });
+    canonical = encodeStaging(normalized, observedAtMs);
+    if (!raw.equals(canonical)) throw invalid();
+    return { entries: normalized, observedAtMs };
+  } catch {
+    throw new InvalidStagedRelationship('Invalid protected Friends relationship staging');
+  } finally {
+    if (Buffer.isBuffer(raw)) raw.fill(0);
+    canonical?.fill(0);
+  }
+}
+
+async function writeStaging(tx, localProfileId, entries, observedAtMs) {
+  const bytes = encodeStaging(entries, observedAtMs);
+  try { await tx.putState(stagingNamespace, localProfileId, bytes); }
+  finally { bytes.fill(0); }
+}
+
+async function liveStagedEntries(tx, localProfileId, nowMs) {
+  const { entries, observedAtMs } = await readStaging(tx, localProfileId);
+  if (nowMs < observedAtMs) return null;
+  const current = entries.filter(entry => entry.expiresAtMs > nowMs);
+  if (current.length !== entries.length) await writeStaging(tx, localProfileId, current, nowMs);
+  return current;
+}
+
+function validStagingInput(storage, localProfileId, peerProfileId, localRoot, peerRoot, nowMs) {
+  return typeof storage?.transaction === 'function' && [localProfileId, peerProfileId].every(isId) &&
+    localProfileId !== peerProfileId && friendsProfileIdForRoot(localRoot) === localProfileId &&
+    friendsProfileIdForRoot(peerRoot) === peerProfileId && isTime(nowMs);
+}
+
+// Only a caller that holds the current authenticated own-device capability and
+// its protected decrypt writer supplies context and the exact envelope deadline.
+// Signature history can justify staging, never friendship or route authority.
+async function stageFriendsRelationshipEvidenceFromTransaction(tx, { storage, localProfileId, peerProfileId, localRoot,
+  peerRoot, context: inputContext, evidence: inputEvidence, nowMs, expiresAtMs }) {
+  const unavailable = { status: 'unavailable' };
+  if (!validStagingInput(storage, localProfileId, peerProfileId, localRoot, peerRoot, nowMs)) return unavailable;
+  const candidate = readStagedEntry({ peerProfileId, localRoot, peerRoot, context: inputContext,
+    evidence: inputEvidence, stagedAtMs: nowMs, expiresAtMs }, localProfileId);
+  if (!candidate || !await authenticEvidence(candidate.evidence, { localProfileId, peerProfileId, localRoot, peerRoot, nowMs })) return unavailable;
+  const pair = await new FriendsPairStore({ storage, localProfileId }).readPairFromTransaction(tx, localProfileId, peerProfileId);
+  if (pair) return pair.peerRoot === peerRoot && pair.pair.changedAtMs <= nowMs &&
+    acceptedFriendsEpisode(pair.pair, localProfileId, peerProfileId) === candidate.evidence.episodeId
+    ? { status: 'already-current' } : unavailable;
+  const entries = await liveStagedEntries(tx, localProfileId, nowMs);
+  if (!entries) return unavailable;
+  const existing = entries.find(entry => entry.peerProfileId === peerProfileId);
+  if (existing) return existing.peerRoot === peerRoot && equal(existing.context, candidate.context) &&
+    equal(existing.evidence, candidate.evidence) ? { status: 'duplicate' } : unavailable;
+  if (entries.length >= maximumStagedPeers) return unavailable;
+  entries.push(candidate);
+  entries.sort((left, right) => left.peerProfileId < right.peerProfileId ? -1 : 1);
+  await writeStaging(tx, localProfileId, entries, nowMs);
+  return { status: 'staged' };
+}
+
+async function readStagedFriendsRelationshipEvidenceFromTransaction(tx, { storage, localProfileId, peerProfileId,
+  localRoot, peerRoot, context: inputContext, nowMs }) {
+  if (!validStagingInput(storage, localProfileId, peerProfileId, localRoot, peerRoot, nowMs)) return null;
+  const context = readStagingContext(inputContext);
+  if (!context) return null;
+  const entries = await liveStagedEntries(tx, localProfileId, nowMs);
+  const entry = entries?.find(candidate => candidate.peerProfileId === peerProfileId);
+  if (!entry || entry.peerRoot !== peerRoot || !equal(entry.context, context)) return null;
+  const pair = await new FriendsPairStore({ storage, localProfileId }).readPairFromTransaction(tx, localProfileId, peerProfileId);
+  if (pair || !await authenticEvidence(entry.evidence, { localProfileId, peerProfileId, localRoot, peerRoot, nowMs })) return null;
+  return entry;
+}
+
+async function clearFriendsRelationshipProofFromTransaction(tx, { localProfileId, peerProfileId }) {
+  await tx.removeState(namespace, scopeKey(localProfileId, peerProfileId));
+  let staging;
+  try { staging = await readStaging(tx, localProfileId); }
+  catch (error) {
+    // A corrupt pending import must not prevent the user from closing a pair.
+    if (!(error instanceof InvalidStagedRelationship)) throw error;
+    await tx.removeState(stagingNamespace, localProfileId);
+    return;
+  }
+  const { entries, observedAtMs } = staging;
+  const remaining = entries.filter(entry => entry.peerProfileId !== peerProfileId);
+  if (remaining.length !== entries.length) await writeStaging(tx, localProfileId, remaining, observedAtMs);
+}
 
 module.exports = { saveFriendsRelationshipRequestFromTransaction, saveFriendsRelationshipAcceptanceFromTransaction,
-  readFriendsRelationshipRequestFromTransaction, readFriendsRelationshipEvidenceFromTransaction, clearFriendsRelationshipProofFromTransaction };
+  readFriendsRelationshipRequestFromTransaction, readFriendsRelationshipEvidenceFromTransaction,
+  stageFriendsRelationshipEvidenceFromTransaction, readStagedFriendsRelationshipEvidenceFromTransaction,
+  clearFriendsRelationshipProofFromTransaction };

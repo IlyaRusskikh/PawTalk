@@ -8,6 +8,10 @@ const { readOwnDeviceSyncAuthority, readOwnDeviceSyncContext, sameOwnDeviceSyncC
 const { captureFriendsHistoryTransferTextFromTransaction, readFriendsHistoryTransferRows } = require('./friends-history-transfer.cjs');
 const { permitsEstablishedOwnDeviceSync, temporaryOwnDeviceStateBinding, ownDeviceSignalState } = require('./dm-own-device-bootstrap.cjs');
 const { createOwnSharedPinTransfer } = require('./dm-own-shared-pin.cjs');
+const { FriendsPairStore } = require('./friends-pair-store.cjs');
+const { friendsProfileIdForRoot } = require('./friends-root-public.cjs');
+const { readFriendsRelationshipEvidenceFromTransaction, stageFriendsRelationshipEvidenceFromTransaction } =
+  require('./friends-relationship-proof.cjs');
 const { encodeOwnPresenceRequestEnvelope, encodeOwnPresenceConfirmation, encodeOwnPresenceActivityEnvelope,
   ownPresenceAuthorizationDigest } = require('./presence/dm-own-presence-policy-envelope.cjs');
 const { createFriendsOwnPresenceActivityState } = require('./presence/friends-own-presence-activity-state.cjs');
@@ -99,12 +103,13 @@ function readSent(row, publisher, activity) {
   return row;
 }
 
-function readReceived(row, history, sharedPin, presence) {
-  const field = presence ? 'presenceDigest' : sharedPin ? 'sharedPinDigest' : history ? 'historyDigest' : 'nickname';
+function readReceived(row, history, sharedPin, presence, relationship) {
+  const field = relationship ? 'relationshipDigest' : presence ? 'presenceDigest'
+    : sharedPin ? 'sharedPinDigest' : history ? 'historyDigest' : 'nickname';
   if (!exact(row, ['version', 'revision', 'binding', field, 'seen', ...(history ? ['pageCount', 'historyExpiresAtMs'] : [])]) ||
-      row.version !== (presence ? 4 : sharedPin ? 3 : history ? 2 : 1) || !positive(row.revision) ||
+      row.version !== (relationship ? 5 : presence ? 4 : sharedPin ? 3 : history ? 2 : 1) || !positive(row.revision) ||
       !isId(row.binding) || (sharedPin ? row.revision !== 1 || !isId(row.sharedPinDigest) :
-        history || presence ? !isId(row[field]) : normalizeNickname(row.nickname) !== row.nickname) ||
+        history || presence || relationship ? !isId(row[field]) : normalizeNickname(row.nickname) !== row.nickname) ||
       (history && (!positive(row.pageCount) || row.pageCount > maxHistoryPages || row.revision > row.pageCount ||
         !positive(row.historyExpiresAtMs))) ||
       !Array.isArray(row.seen) || row.seen.length < 1 || row.seen.length > maxSeen) throw invalid();
@@ -150,15 +155,21 @@ async function writeState(tx, namespace, key, value) {
 // transport belongs to the trusted owner and has already authenticated this
 // role, exact device, pinned route and scope revision. It must only start a
 // network request inside the provided synchronous handoff callback.
-function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, history, sharedPin, presenceChange }) {
+function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, history, sharedPin, presenceChange, relationship }) {
   const authority = readOwnDeviceSyncAuthority(capability);
   if (!authority || typeof storage?.transaction !== 'function' || typeof storage.delivery !== 'function' ||
       !Number.isInteger(api?.CiphertextMessageType?.Whisper) || typeof clock !== 'function' ||
-      [history, sharedPin, presenceChange].filter(value => value !== undefined).length > 1) throw invalid();
+      [history, sharedPin, presenceChange, relationship].filter(value => value !== undefined).length > 1) throw invalid();
   const { context, role, deviceId } = capability;
   const { profileId, senderDeviceId, recipientDeviceId } = context;
   const temporary = temporaryOwnDeviceStateBinding(context);
   if (temporary && (history !== undefined || sharedPin !== undefined || presenceChange !== undefined)) throw invalid();
+  if (relationship !== undefined && (!temporary || !exact(relationship, ['peerId', 'localRoot', 'peerRoot', 'requireCurrent']) ||
+      typeof relationship.requireCurrent !== 'function' || friendsProfileIdForRoot(relationship.localRoot) !== profileId ||
+      !isId(relationship.peerId) || relationship.peerId === profileId ||
+      friendsProfileIdForRoot(relationship.peerRoot) !== relationship.peerId)) throw invalid();
+  const relationshipScope = relationship && Object.freeze({ ...relationship });
+  const relationshipPairStore = relationshipScope && new FriendsPairStore({ storage, localProfileId: profileId });
   const presence = presenceChange !== undefined;
   const presenceRequest = presenceChange?.kind === 'request';
   const activity = presenceChange?.kind === 'activity';
@@ -200,13 +211,14 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
   const local = { profileId, deviceId };
   const key = pin ? pin.key : [profileId, senderDeviceId, recipientDeviceId, ...(historyScope ? [historyScope.peerId, historyScope.transferId] : []),
     ...(attachmentScope ? [attachmentScope.direction, attachmentScope.messageId] : []),
-    ...(groupedArchive ? ['gallery'] : []), ...(temporary ? [temporary] : [])].join('.');
-  const outbox = presence ? `own-presence-${presenceChange.kind}-outbox`
+    ...(groupedArchive ? ['gallery'] : []), ...(temporary ? [temporary] : []), ...(relationshipScope ? [relationshipScope.peerId] : [])].join('.');
+  const outbox = relationshipScope ? 'own-device-relationship-outbox' : presence ? `own-presence-${presenceChange.kind}-outbox`
     : pin ? 'own-device-pin-outbox' : attachmentScope ? 'own-device-history-file-outbox' : historyScope ? 'own-device-history-outbox' : sent;
-  const inbox = presence ? `own-presence-${presenceChange.kind}-inbox`
+  const inbox = relationshipScope ? 'own-device-relationship-inbox' : presence ? `own-presence-${presenceChange.kind}-inbox`
     : pin ? 'own-device-pin-inbox' : attachmentScope ? 'own-device-history-file-inbox' : historyScope ? 'own-device-history-inbox' : received;
-  const receivedRow = row => readReceived(row, historyScope, pin, presence);
-  const binding = presence ? digest(signatureFrame('pawtalk-friends-own-presence-queue-v1', contextDigest(context),
+  const receivedRow = row => readReceived(row, historyScope, pin, presence, relationshipScope);
+  const binding = relationshipScope ? digest(signatureFrame('pawtalk-friends-own-relationship-v1', contextDigest(context), relationshipScope.peerId))
+    : presence ? digest(signatureFrame('pawtalk-friends-own-presence-queue-v1', contextDigest(context),
     presenceChange.kind, publisher ? '' : ownPresenceAuthorizationDigest(presencePolicy.authorization))) : contextDigest(context);
   const sentRow = row => readSent(row, publisher, activity);
   let last = 0;
@@ -219,7 +231,8 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
     const time = clock();
     if (onExpiry) observeExpiry(time, deadline, onExpiry);
     if (!positive(time) || time < last || time >= deadline || authority.current() !== true ||
-        (historyScope && verifyHistory(historyScope) !== true) || (pin && !pin.current())) throw new ScopeLost();
+        (historyScope && verifyHistory(historyScope) !== true) || (pin && !pin.current()) ||
+        (relationshipScope && relationshipScope.requireCurrent() !== true)) throw new ScopeLost();
     if (publisher && presenceChange.requireCurrent() !== true) throw new ScopeLost();
     if (presence && !publisher) {
       try {
@@ -435,7 +448,8 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
         if (!positive(revisionFloor + 1)) return unavailable;
         const snap = await prepare(tx);
         if (snap === null) return unavailable;
-        const bodyDigest = presence ? digest(JSON.stringify(snap)) : pin ? snap.eventId : historyScope ? snap.snapshotDigest : digest(snap);
+        const bodyDigest = presence || relationshipScope ? digest(JSON.stringify(snap))
+          : pin ? snap.eventId : historyScope ? snap.snapshotDigest : digest(snap);
         if (retrying) {
           return previous.revision === revisionFloor + 1 && previous.binding === binding && previous.expiresAtMs === expiresAtMs &&
             previous.bodyDigest === bodyDigest ? { status: 'already-staged', revision: previous.revision } : unavailable;
@@ -452,7 +466,8 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
             referenceFor({ envelopeId, expiresAtMs }), { ...snap, sequence: revision })
           : presence ? (presenceRequest ? encodeOwnPresenceRequestEnvelope : encodeOwnPresenceConfirmation)(
           context, presencePolicy.authorization, referenceFor({ envelopeId, expiresAtMs }), snap)
-          : Buffer.from(JSON.stringify(pin ? pin.body(binding, envelopeId, expiresAtMs, snap)
+          : Buffer.from(JSON.stringify(relationshipScope ? relationshipBody(envelopeId, expiresAtMs, revision, snap)
+          : pin ? pin.body(binding, envelopeId, expiresAtMs, snap)
           : historyScope ? historyPacket(envelopeId, expiresAtMs, revision, snap.pages.length,
           bodyDigest, snap.pages[revision - 1])
           : packetBody(binding, envelopeId, expiresAtMs, revision, snap)));
@@ -485,6 +500,50 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
 
   async function stageNickname({ operationId, expectedRevision, nickname, expiresAtMs } = {}) {
     return stage(operationId, expectedRevision, expiresAtMs, () => normalizeNickname(nickname));
+  }
+
+  function relationshipBody(envelopeId, expiresAtMs, revision, evidence) {
+    return { version: 1, kind: 'own-relationship-evidence', binding, envelopeId, expiresAtMs, revision, evidence };
+  }
+
+  async function captureRelationship(tx) {
+    const { peerId, peerRoot } = relationshipScope;
+    const pair = await relationshipPairStore.readPairFromTransaction(tx, profileId, peerId);
+    const evidence = pair?.peerRoot === peerRoot ? await readFriendsRelationshipEvidenceFromTransaction(tx, {
+      localProfileId: profileId, peerProfileId: peerId, pair: pair.pair, nowMs: current(),
+    }) : null;
+    if (evidence?.requests.length !== 2) return evidence;
+    // Both opposing signed requests already establish the crossed episode.
+    // Omitting redundant acceptances fits the existing Signal packet budget.
+    return { episodeId: evidence.episodeId, requests: evidence.requests.map(({ request }) => ({ request })) };
+  }
+
+  async function stageRelationship({ operationId, expectedRevision, expiresAtMs } = {}) {
+    return stage(operationId, expectedRevision, expiresAtMs, captureRelationship);
+  }
+
+  async function receiveRelationship(tx, plaintext, envelopeId, expiresAtMs, previous, packetDigest, recent) {
+    const { peerId, localRoot, peerRoot } = relationshipScope;
+    const parsed = JSON.parse(plaintext.toString('utf8'));
+    if (!positive(parsed?.revision) || !exact(parsed.evidence, ['episodeId', 'requests'])) throw invalid();
+    const canonical = Buffer.from(JSON.stringify(relationshipBody(envelopeId, expiresAtMs, parsed.revision, parsed.evidence)));
+    try { if (!plaintext.equals(canonical)) throw invalid(); }
+    finally { canonical.fill(0); }
+    const item = { binding, envelopeId, expiresAtMs, digest: packetDigest };
+    const relationshipDigest = digest(JSON.stringify(parsed.evidence));
+    if (previous && parsed.revision <= previous.revision) {
+      if (parsed.revision === previous.revision && relationshipDigest !== previous.relationshipDigest) throw invalid();
+      await writeState(tx, inbox, key, { ...previous, seen: [...recent, item] });
+      return { saved: item, status: parsed.revision === previous.revision ? 'duplicate' : 'stale' };
+    }
+    const { relayId, generationId } = context.temporaryRoom;
+    const result = await stageFriendsRelationshipEvidenceFromTransaction(tx, { storage, localProfileId: profileId,
+      peerProfileId: peerId, localRoot, peerRoot, context: { relayId, generationId, senderDeviceId, recipientDeviceId,
+        rosterHead: context.rosterHead, routeRevision: context.routeRevision }, evidence: parsed.evidence,
+      nowMs: current(expiresAtMs), expiresAtMs });
+    if (!['staged', 'duplicate', 'already-current'].includes(result.status)) throw invalid();
+    await writeState(tx, inbox, key, { version: 5, revision: parsed.revision, binding, relationshipDigest, seen: [...recent, item] });
+    return { saved: item, status: result.status };
   }
 
   async function stageHistory({ operationId, expiresAtMs, expectedRevision = 0 } = {}) {
@@ -675,6 +734,10 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
             : await readPresenceForSend(tx, row.operationId, row.expiresAtMs);
           return currentBody !== null && digest(JSON.stringify(currentBody)) === row.bodyDigest;
         }
+        if (relationshipScope) {
+          const evidence = await captureRelationship(tx);
+          return evidence !== null && digest(JSON.stringify(evidence)) === row.bodyDigest;
+        }
         if (pin) return (await pin.capture(tx))?.eventId === row.bodyDigest;
         if (!historyScope) return true;
         const snapshot = await captureHistory(tx, row.expiresAtMs);
@@ -731,6 +794,11 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
           if (recent.length === maxSeen) return null;
           const plaintext = await tx.decryptMessage(reference.address, packet.ciphertext);
           try {
+            if (relationshipScope) {
+              const result = await receiveRelationship(tx, plaintext, envelopeId, expiresAtMs, previous, packetDigest, recent);
+              signal?.throwIfAborted();
+              return result;
+            }
             if (presence) {
               const status = publisher ? await handoff.apply(tx, plaintext, binding, envelopeId, expiresAtMs)
                 : activity ? (await activityState.stageReceivedFromTransaction(tx,
@@ -828,7 +896,7 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
     catch (error) { if (error instanceof ScopeLost) return false; throw error; }
   }
 
-  async function readSharedPinSubmission(operationId) {
+  async function readSubmission(operationId) {
     if (role !== 'sender' || !isOperation(operationId)) return unavailable;
     try {
       return await writer(storage, context.expiresAtMs, async tx => {
@@ -841,7 +909,8 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
 
   if (publisher) return Object.freeze({ stagePublisherHandoff, planPublisherHandoff, sendPending, receive });
   if (presence) return Object.freeze({ stagePresenceChange, sendPending, receive, ...(activity && { planPresenceActivity }) });
-  if (pin) return Object.freeze({ stageSharedPin, sendPending, receive, checkSharedPin, readSharedPinSubmission });
+  if (pin) return Object.freeze({ stageSharedPin, sendPending, receive, checkSharedPin, readSharedPinSubmission: readSubmission });
+  if (relationshipScope) return Object.freeze({ stageRelationship, sendPending, receive, readRelationshipSubmission: readSubmission });
   return historyScope ? Object.freeze({ [attachmentScope ? 'stageHistoryAttachment' : 'stageHistoryText']: stageHistory,
     sendPending, receive, readHistoryProgress })
     : Object.freeze({ stageNickname, sendPending, receive, readNickname });

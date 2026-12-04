@@ -11,10 +11,15 @@ function acceptedFriendsEpisode(pair, profileId, peerId) {
   if (!isValidDMFriendshipState(pair, profileId, peerId) || pair.blocked || pair.friendSinceMs === null) return null;
   const accepted = pair.requests.filter(request => request.status === 'accepted')
     .sort((left, right) => left.requestId < right.requestId ? -1 : 1);
+  return digestAcceptedFriendsRequests(profileId, peerId, accepted);
+}
+
+// The caller authenticates the requests and supplies them in request-ID order.
+function digestAcceptedFriendsRequests(profileId, peerId, accepted) {
   const participants = [profileId, peerId].sort();
   return createHash('sha256').update(signatureFrame('pawtalk-friends-accepted-episode-v1', ...participants,
     ...accepted.flatMap(({ requestId, requestDigest, senderProfileId, recipientProfileId }) =>
       [requestId, requestDigest, senderProfileId, recipientProfileId]))).digest('hex');
 }
 
-module.exports = { acceptedFriendsEpisode };
+module.exports = { acceptedFriendsEpisode, digestAcceptedFriendsRequests };

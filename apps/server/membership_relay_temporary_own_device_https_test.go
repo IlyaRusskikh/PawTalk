@@ -207,7 +207,7 @@ func testTemporaryOwnDeviceConsentHTTPS(t *testing.T, electron string) {
 		}
 		_ = publisher.connection.Close()
 		runTemporaryOwnDeviceNativeHTTPS(t, ctx, electron, server.URL, certificate, fingerprint, ready,
-			relay, scope, proof, roster, grant, friends.device, sibling, primarySession, siblingSession, trace)
+			relay, scope, proof, roster, grant, friends.root, friends.device, sibling, primarySession, siblingSession, trace)
 		return
 	}
 	if sameDevice := enroll(openCommunity(community.device), community.device, sibling); sameDevice.GrantID != grant.GrantID || !sameDevice.Reused {

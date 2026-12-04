@@ -9,6 +9,8 @@ import verifier from '../electron/friends-request-proof.cjs';
 import service from '../electron/friends-proof-service.cjs';
 import episode from '../electron/friends-accepted-episode.cjs';
 import relationshipProof from '../electron/friends-relationship-proof.cjs';
+import pairStore from '../electron/friends-pair-store.cjs';
+import transactionalState from '../electron/dm-transactional-state.cjs';
 import contactCards from '../electron/friends-contact-card.cjs';
 import contactExchange from '../electron/friends-contact-exchange.cjs';
 import { signatureFrame } from '../../../../shared/framing.mjs';
@@ -193,6 +195,208 @@ test('crossed requests identify the same episode only when the exact accepted se
   assert.equal(episode.acceptedFriendsEpisode({ ...pair, requests: [second, first] }, sender.id, recipient.id), bilateral);
   assert.notEqual(episode.acceptedFriendsEpisode({ ...pair, requests: [first] }, sender.id, recipient.id), bilateral);
   assert.equal(episode.acceptedFriendsEpisode({ ...pair, requests: [first, { ...second, status: 'pending' }] }, sender.id, recipient.id), null);
+});
+
+const stagingContext = { relayId: '1'.repeat(64), generationId: '2'.repeat(64), rosterHead: '3'.repeat(64),
+  routeRevision: 7, senderDeviceId: '4'.repeat(64), recipientDeviceId: '5'.repeat(64) };
+const stageEvidence = relationshipProof.stageFriendsRelationshipEvidenceFromTransaction;
+const readStagedEvidence = relationshipProof.readStagedFriendsRelationshipEvidenceFromTransaction;
+
+function stagedEvidenceStorage(path) {
+  const db = new DatabaseSync(path);
+  db.exec('CREATE TABLE IF NOT EXISTS records (key TEXT PRIMARY KEY NOT NULL, value BLOB NOT NULL) STRICT, WITHOUT ROWID');
+  const find = db.prepare('SELECT value FROM records WHERE key=?');
+  const insert = db.prepare('INSERT INTO records VALUES (?, ?)');
+  const update = db.prepare('INSERT INTO records VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value');
+  const remove = db.prepare('DELETE FROM records WHERE key=?');
+  return new transactionalState.DMTransactionalState({
+    begin() { db.exec('BEGIN IMMEDIATE'); },
+    commit() { db.exec('COMMIT'); },
+    rollback() { db.exec('ROLLBACK'); },
+    get(key) { const row = find.get(key); return row ? Buffer.from(row.value) : null; },
+    put(key, value, insertOnly) { (insertOnly ? insert : update).run(key, value); },
+    remove(key) { remove.run(key); },
+    close() { db.close(); },
+  });
+}
+
+async function stagingEvidenceFixture(sender, recipient, issuedAtMs, requestId = 'a'.repeat(64)) {
+  const request = { requestId, senderProfileId: sender.id, senderRoot: sender.root, recipientProfileId: recipient.id,
+    issuedAtMs, expiresAtMs: issuedAtMs + 50 };
+  request.signature = sign(null, signedBytes(request), sender.privateKey).toString('base64url');
+  const verified = await verifyPrivateFriendRequest({ proof: request, expectedSenderProfileId: sender.id,
+    expectedRecipientProfileId: recipient.id, pinnedSenderRoot: sender.root, nowMs: issuedAtMs });
+  assert.equal(verified.status, 'verified');
+  const row = { ...verified.request, expiresAtMs: request.expiresAtMs };
+  const acceptance = signResolution(row, recipient, issuedAtMs + 5);
+  const scope = { localProfileId: sender.id, peerProfileId: recipient.id, localRoot: sender.root, peerRoot: recipient.root };
+  const transition = (previous, event, nowMs) => applyFriendshipEvent({ ...scope, previous, event, nowMs,
+    policy: 'codes-only', maximumRequests: 8 }).nextState;
+  const pending = transition(null, { kind: 'request', actorProfileId: sender.id, request: row, proofKind: 'targeted-friend-code' }, issuedAtMs);
+  const accepted = transition(pending, acceptance, issuedAtMs + 6);
+  const episodeId = episode.acceptedFriendsEpisode(accepted, sender.id, recipient.id);
+  return { scope, transition, pending, accepted, evidence: { episodeId, requests: [{ request, acceptance }] } };
+}
+
+test('historical relationship import is transactional, exact-device scoped, idempotent and expires durably', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'pawtalk-relationship-staging-'));
+  const path = join(directory, 'pending.db');
+  let storage = stagedEvidenceStorage(path);
+  try {
+    const nowMs = 1_700_000_000_100;
+    const f = await stagingEvidenceFixture(identity(), identity(), nowMs - 100);
+    let input = { ...f.scope, storage, context: stagingContext, evidence: f.evidence, nowMs, expiresAtMs: nowMs + 50 };
+    const delivery = storage.delivery(tx => ({ async decryptMessage() {
+      await tx.insertState('fixture-signal', 'ratchet', Buffer.of(1));
+      return Buffer.from(JSON.stringify(f.evidence));
+    } }));
+    const receive = commit => delivery.transaction(async tx => {
+      const plaintext = await tx.decryptMessage();
+      try { return await stageEvidence(tx, { ...input, evidence: JSON.parse(plaintext.toString('utf8')) }); }
+      finally { plaintext.fill(0); }
+    }, commit);
+    await assert.rejects(receive(() => { throw new Error('test interrupted the enclosing writer'); }), /interrupted/);
+    assert.equal(await storage.transaction(tx => readStagedEvidence(tx, input)), null);
+    assert.equal(await storage.transaction(tx => tx.getState('fixture-signal', 'ratchet')), null);
+    assert.deepEqual(await receive(), { status: 'staged' });
+    await storage.close();
+    storage = stagedEvidenceStorage(path);
+    input = { ...input, storage };
+    const held = await storage.transaction(tx => readStagedEvidence(tx, input));
+    assert.deepEqual(held.evidence, f.evidence);
+    assert.ok(Object.isFrozen(held.evidence.requests));
+    assert.equal(await new pairStore.FriendsPairStore({ storage, localProfileId: f.scope.localProfileId })
+      .readPair(f.scope.localProfileId, f.scope.peerProfileId), null);
+    assert.equal(await storage.transaction(tx => relationshipProof.readFriendsRelationshipRequestFromTransaction(tx,
+      { ...f.scope, requestId: f.evidence.requests[0].request.requestId })), null);
+    assert.deepEqual(await storage.transaction(tx => stageEvidence(tx, { ...input, nowMs: nowMs + 1,
+      expiresAtMs: nowMs + 100 })), { status: 'duplicate' });
+    for (const context of [{ ...stagingContext, senderDeviceId: '6'.repeat(64) }, { ...stagingContext, generationId: '7'.repeat(64) },
+      { ...stagingContext, rosterHead: '8'.repeat(64) }, { ...stagingContext, routeRevision: 8 }]) {
+      assert.equal(await storage.transaction(tx => readStagedEvidence(tx, { ...input, context })), null);
+      assert.deepEqual(await storage.transaction(tx => stageEvidence(tx, { ...input, context })), { status: 'unavailable' });
+    }
+    assert.equal(await storage.transaction(tx => readStagedEvidence(tx, { ...input, nowMs: input.expiresAtMs })), null);
+    assert.equal(await storage.transaction(tx => readStagedEvidence(tx, input)), null);
+    assert.deepEqual(await storage.transaction(tx => stageEvidence(tx, input)), { status: 'unavailable' });
+  } finally {
+    await storage.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('relationship import requires exact roots, signatures and historical timing for single and crossed proofs', async () => {
+  const storage = stagedEvidenceStorage(':memory:');
+  try {
+    const local = identity();
+    const peer = identity();
+    const start = 1_700_000_000_000;
+    const outbound = await stagingEvidenceFixture(local, peer, start);
+    const inbound = await stagingEvidenceFixture(peer, local, start + 10, 'b'.repeat(64));
+    const late = await stagingEvidenceFixture(peer, local, start + 50, 'c'.repeat(64));
+    const future = await stagingEvidenceFixture(local, peer, start + 200, 'd'.repeat(64));
+    const input = { storage, ...outbound.scope, nowMs: start + 100, expiresAtMs: start + 101, context: stagingContext };
+    const signedRequest = outbound.evidence.requests[0];
+    const acceptance = signedRequest.acceptance;
+    const malformed = [
+      { ...outbound.evidence, episodeId: 'f'.repeat(64) },
+      { ...outbound.evidence, requests: [{ request: signedRequest.request }] },
+      { ...outbound.evidence, requests: [{ ...signedRequest, acceptance: { ...acceptance,
+        signature: Buffer.alloc(64).toString('base64url') } }] },
+      { ...outbound.evidence, requests: [{ ...signedRequest, acceptance: { ...acceptance, actorRoot: local.root } }] },
+      { ...outbound.evidence, requests: [{ ...signedRequest, unexpectedField: true }] },
+      future.evidence,
+    ];
+    for (const evidence of malformed) {
+      assert.deepEqual(await storage.transaction(tx => stageEvidence(tx, { ...input, evidence })), { status: 'unavailable' });
+    }
+    for (const root of [local.root, null, {}, '#'.repeat(43), '='.repeat(43)]) {
+      assert.deepEqual(await storage.transaction(tx => stageEvidence(tx, { ...input, evidence: outbound.evidence,
+        peerRoot: root })), { status: 'unavailable' });
+      assert.equal(await storage.transaction(tx => readStagedEvidence(tx, { ...input, localRoot: root })), null);
+    }
+    const crossed = async second => {
+      const requests = [signedRequest.request, second.evidence.requests[0].request];
+      const rows = [];
+      for (const proof of requests) {
+        const { request } = await verifyPrivateFriendRequest({ proof, expectedSenderProfileId: proof.senderProfileId,
+          pinnedSenderRoot: proof.senderRoot, expectedRecipientProfileId: proof.recipientProfileId, nowMs: proof.issuedAtMs });
+        rows.push(request);
+      }
+      return { episodeId: episode.digestAcceptedFriendsRequests(local.id, peer.id, rows), requests: requests.map(request => ({ request })) };
+    };
+    const nonoverlap = await crossed(late);
+    assert.deepEqual(await storage.transaction(tx => stageEvidence(tx, { ...input, evidence: nonoverlap })), { status: 'unavailable' });
+    const valid = await crossed(inbound);
+    assert.deepEqual(await storage.transaction(tx => stageEvidence(tx, { ...input,
+      evidence: { ...valid, requests: valid.requests.toReversed() } })), { status: 'unavailable' });
+    assert.deepEqual(await storage.transaction(tx => stageEvidence(tx, { ...input, evidence: valid })), { status: 'staged' });
+  } finally { await storage.close(); }
+});
+
+test('a current pair, local removal and blocking cannot be overwritten by imported evidence', async () => {
+  const storage = stagedEvidenceStorage(':memory:');
+  try {
+    const local = identity();
+    const nowMs = 1_700_000_000_100;
+    for (const action of ['remove', 'block']) {
+      const peer = identity();
+      const f = await stagingEvidenceFixture(local, peer, nowMs - 100);
+      const input = { storage, ...f.scope, nowMs, expiresAtMs: nowMs + 20, context: stagingContext, evidence: f.evidence };
+      const pairs = new pairStore.FriendsPairStore({ storage, localProfileId: local.id });
+      assert.deepEqual(await storage.transaction(tx => stageEvidence(tx, input)), { status: 'staged' });
+      const pending = { peerRoot: peer.root, peerTrust: 'tofu', pair: f.pending };
+      const accepted = { ...pending, pair: f.accepted };
+      await storage.transaction(async tx => {
+        assert.ok(await pairs.compareAndSetPairFromTransaction(tx, local.id, peer.id, null, pending));
+        assert.ok(await pairs.compareAndSetPairFromTransaction(tx, local.id, peer.id, pending, accepted));
+      });
+      assert.equal(await storage.transaction(tx => readStagedEvidence(tx, input)), null);
+      assert.deepEqual(await storage.transaction(tx => stageEvidence(tx, input)), { status: 'already-current' });
+      const anotherEpisode = await stagingEvidenceFixture(local, peer, nowMs - 30, 'b'.repeat(64));
+      assert.deepEqual(await storage.transaction(tx => stageEvidence(tx, { ...input, evidence: anotherEpisode.evidence })),
+        { status: 'unavailable' });
+      const closed = f.transition(f.accepted, { kind: action, actorProfileId: local.id, expectedRevision: f.accepted.revision }, nowMs + 1);
+      await storage.transaction(async tx => {
+        assert.ok(await pairs.compareAndSetPairFromTransaction(tx, local.id, peer.id, accepted, { ...pending, pair: closed }));
+        await relationshipProof.clearFriendsRelationshipProofFromTransaction(tx, f.scope);
+      });
+      assert.deepEqual(await storage.transaction(tx => stageEvidence(tx, { ...input, nowMs: nowMs + 3 })), { status: 'unavailable' });
+      assert.equal(await storage.transaction(tx => readStagedEvidence(tx, { ...input, nowMs: nowMs + 3 })), null);
+      if (action === 'block') assert.equal((await pairs.readPair(local.id, peer.id)).pair.blocked, true);
+    }
+    const malformed = await stagingEvidenceFixture(local, identity(), nowMs - 100);
+    const scope = malformed.scope;
+    const key = `${scope.localProfileId}.${scope.peerProfileId}`;
+    await storage.transaction(tx => tx.insertState('friends-pair', key, Buffer.from('not a valid pair or pin')));
+    await assert.rejects(storage.transaction(tx => stageEvidence(tx, { storage, ...scope, evidence: malformed.evidence,
+      nowMs, expiresAtMs: nowMs + 20, context: stagingContext })), /Invalid .* pair/i);
+  } finally { await storage.close(); }
+});
+
+test('protected relationship staging is bounded and malformed quarantine cannot prevent local cleanup', async () => {
+  const storage = stagedEvidenceStorage(':memory:');
+  try {
+    const local = identity();
+    const nowMs = 1_700_000_000_100;
+    const rows = [];
+    for (let index = 0; index < 17; index++) {
+      const f = await stagingEvidenceFixture(local, identity(), nowMs - 100);
+      rows.push({ storage, ...f.scope, nowMs, expiresAtMs: nowMs + (index === 0 ? 1 : 100),
+        context: stagingContext, evidence: f.evidence });
+    }
+    for (const input of rows.slice(0, 16)) {
+      assert.deepEqual(await storage.transaction(tx => stageEvidence(tx, input)), { status: 'staged' });
+    }
+    assert.deepEqual(await storage.transaction(tx => stageEvidence(tx, rows[16])), { status: 'unavailable' });
+    assert.ok(await storage.transaction(tx => readStagedEvidence(tx, rows[15])));
+    assert.deepEqual(await storage.transaction(tx => stageEvidence(tx, { ...rows[16], nowMs: nowMs + 1 })), { status: 'staged' });
+    const staging = 'friends-relationship-staging';
+    await storage.transaction(tx => tx.putState(staging, local.id, Buffer.from('not a valid journal')));
+    await assert.rejects(storage.transaction(tx => readStagedEvidence(tx, rows[1])), /Invalid protected Friends relationship staging/);
+    await storage.transaction(tx => relationshipProof.clearFriendsRelationshipProofFromTransaction(tx, rows[1]));
+    assert.equal(await storage.transaction(tx => readStagedEvidence(tx, rows[1])), null);
+  } finally { await storage.close(); }
 });
 
 test('the verifier binds the derived sender and exact recipient to trusted context and pin', async () => {
