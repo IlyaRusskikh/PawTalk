@@ -6,6 +6,7 @@ const { mkdtempSync, mkdirSync, readFileSync } = require('node:fs');
 const { mkdir, open, readFile, rm, writeFile } = require('node:fs/promises');
 const { tmpdir } = require('node:os');
 const path = require('node:path');
+const { setTimeout: delay } = require('node:timers/promises');
 const { app, safeStorage, BrowserWindow, ipcMain } = require('electron');
 const { friendsRosterRecordFrame, friendsRosterWriterFrame } = require('../../../../shared/friends-device-roster.mjs');
 const { CredentialStore } = require('../electron/credentials.cjs');
@@ -21,6 +22,13 @@ const { createNativeFriendsOwnDeviceBootstrapWorker } = require('../electron/fri
 const { registerFriendsOwnDeviceRelayIPC } = require('../electron/friends-own-device-relay-ipc.cjs');
 const { readOwnDeviceRelayChoice, retainOwnDeviceRelayChoice } = require('../electron/friends-own-device-relay-choice.cjs');
 const { createFriendsOwnDeviceRelayRuntime } = require('../electron/friends-own-device-relay-runtime.cjs');
+const { registerTemporaryFriendsOwnDeviceSyncIPC } = require('../electron/friends-temporary-own-device-ipc.cjs');
+const { createNativeTemporaryOwnDeviceConsentControl } = require('../electron/friends-native-temporary-own-device-consent.cjs');
+const { acquireNativeTemporaryOwnDeviceRelay } = require('../electron/friends-native-temporary-own-device-relay.cjs');
+const { acquireTemporaryRoomRoute } = require('../electron/friends-local-relay-route.cjs');
+const { createLocalRelayEnrollmentAdmissions } = require('../electron/friends-local-relay-admissions.cjs');
+const { probeTemporaryRoomEnrollment } = require('../electron/friends-relay-capabilities.cjs');
+const { readTemporaryOwnDeviceSelection, acquireTemporaryOwnDeviceApproval } = require('../electron/friends-temporary-own-device-choice.cjs');
 const { DMRosterCheckpointStore } = require('../electron/dm-roster-checkpoint-store.cjs');
 const { DMRosterReader } = require('../electron/dm-roster-reader.cjs');
 const { createDMSignalBinding, provisionDMSignalPreKeys } = require('../electron/dm-signal-binding.cjs');
@@ -369,6 +377,138 @@ async function exerciseTemporaryOwnDevice({ api, writer, replica, mainDevice, ow
   console.log('PASS opaque temporary own-device Signal bootstrap and nickname; no ratchet reuse on new generation or reapproval');
 }
 
+async function exerciseTemporaryOwnDeviceHTTPS({ input, api, writer, replica, profile, clock }) {
+  const { origin, dialOrigin, tlsFingerprint, certPem, serverId, cutoverDigest, anchorDigest, relayId, generationId, grantId, expiresAtMs } = input;
+  assert.equal(new URL(dialOrigin).hostname, '127.0.0.1');
+  assert.match(new URL(origin).hostname, /^10\./);
+  assert.equal(input.profileId, profile.profileId);
+  assert.equal(input.rosterHead, writer.rosterHead);
+  assert.match(input.communityProfileId, /^[0-9a-f]{64}$/);
+  assert.match(input.writerCommunityDeviceId, /^[0-9a-f]{64}$/);
+  assert.match(input.replicaCommunityDeviceId, /^[0-9a-f]{64}$/);
+  assert.notEqual(input.writerCommunityDeviceId, input.replicaCommunityDeviceId);
+  const controller = new AbortController();
+  const { signal } = controller;
+  const clockLimit = Math.min(input.roster.record.expiresAtMs, expiresAtMs);
+  const requireCurrent = () => !signal.aborted && clock() < clockLimit;
+  const community = Object.freeze({ serverId, origin, tlsFingerprint, cutoverDigest, anchorDigest });
+  const membership = { findJoinedFriendsLocalRelayCommunity: async wanted => wanted === serverId && requireCurrent() ? community : null,
+    withCurrentFriendsLocalRelayCommunity: (approved, work) => approved === community && requireCurrent() ? work() : null };
+  // The actual Go fixture listens only on loopback. Keep the approved LAN
+  // origin opaque to production storage and verify the actual fixture pin.
+  const openTLS = fixtureTLS({ origin: dialOrigin, certPem }, origin, tlsFingerprint, { pinOnly: true });
+  const identity = { get: () => profile };
+  const partyScope = party => ({ storage: party.storage, profileId: profile.profileId, localDeviceId: party.local.deviceId, signal, requireCurrent });
+  const other = party => party === writer ? replica : writer;
+  const choiceScope = party => ({ ...partyScope(party), deviceId: party.local.deviceId, peerDeviceId: other(party).local.deviceId });
+  const runtimes = new Map();
+  const panel = new BrowserWindow({ show: false, webPreferences: {
+    preload: path.resolve(__dirname, '../electron/preload.cjs'), contextIsolation: true, sandbox: true, nodeIntegration: false,
+  } });
+  const closers = [];
+  try {
+    const branded = await probeTemporaryRoomEnrollment({ origin, tlsFingerprint, signal, requireCurrent, openTLS });
+    assert.ok(branded, 'the real pinned room advertised temporary enrollment');
+    assert.deepEqual({ ...branded }, { origin, tlsFingerprint, relayId, generationId });
+    for (const party of [writer, replica]) {
+      const { storage, local: { deviceId }, devices, rosters } = party;
+      const admissions = createLocalRelayEnrollmentAdmissions({ storage, profileId: profile.profileId, deviceId,
+        community, route: branded, clock, withCurrentCommunity: work => membership.withCurrentFriendsLocalRelayCommunity(community, work) });
+      assert.deepEqual(await admissions.save({ result: { origin, fingerprint: tlsFingerprint, relayId, generationId, grantId, expiresAtMs,
+        profileId: profile.profileId, deviceId }, expectedRevision: 0, requireCurrent, signal }), { status: 'saved' });
+      runtimes.set(party, createFriendsOwnDeviceRelayRuntime({ withAccess: work => work(partyScope(party)), identity, devices, rosters, api, clock,
+        policy: { packetTTL: 25_000, preKeyTTL: 30_000 }, mayRun: requireCurrent, temporaryOwnDevice: { membership, openTLS } }));
+    }
+    let active = writer;
+    const decisions = [];
+    registerTemporaryFriendsOwnDeviceSyncIPC({ ipcMain, identity, membership,
+      devices: { get: (...args) => active.devices.get(...args), signRelayChallenge: input => active.devices.signRelayChallenge(input),
+        signRelayOwnDeviceChallenge: input => active.devices.signRelayOwnDeviceChallenge(input),
+        signTemporaryOwnDeviceConsent: input => active.devices.signTemporaryOwnDeviceConsent(input) },
+      rosters: { readStoredProof: input => active.rosters.readStoredProof(input), readCurrentDevice: input => active.rosters.readCurrentDevice(input),
+        useCurrentDevice: (input, work) => active.rosters.useCurrentDevice(input, work) },
+      authorized(event) { assert.equal(event.senderFrame, panel.webContents.mainFrame); },
+      captureDocument: () => () => assert.equal(panel.isDestroyed(), false), captureForeground: () => () => assert.ok(requireCurrent()),
+      withSelectionAccess: work => work(partyScope(active)),
+      acquireRoom: options => acquireTemporaryRoomRoute({ ...options, openTLS }),
+      createControl: options => createNativeTemporaryOwnDeviceConsentControl({ ...options, openTLS }),
+      confirmChoice(selection) {
+        assert.equal(selection.deviceId, other(active).local.deviceId);
+        decisions.push([active.local.deviceId, selection.action]);
+        return true;
+      },
+      onChanged(peer) { runtimes.get(active).wake(peer); },
+    });
+    await panel.loadURL('data:text/html,' + encodeURIComponent('<!doctype html><title>Temporary own-device fixture</title>'));
+    const action = async (party, kind) => {
+      active = party;
+      const args = [serverId, other(party).local.deviceId, kind].map(value => JSON.stringify(value));
+      return panel.webContents.executeJavaScript(`window.desktop.changeTemporaryFriendsOwnDeviceSync(${args.join(',')})`);
+    };
+    assert.deepEqual(await action(writer, 'approve'), { status: 'waiting' });
+    assert.equal((await readTemporaryOwnDeviceSelection(choiceScope(writer))).choice.status, 'waiting');
+    assert.equal(await readTemporaryOwnDeviceSelection(choiceScope(replica)), null);
+    console.log('PASS real pinned temporary Relay leaves the first protected preload approval waiting');
+    assert.deepEqual(await action(replica, 'approve'), { status: 'approved' });
+    let phases;
+    const wait = clock() + 38_000;
+    do {
+      phases = [];
+      for (const party of [writer, replica]) {
+        const selected = await readTemporaryOwnDeviceSelection(choiceScope(party));
+        phases.push([selected?.choice.status, selected && runtimes.get(party).status({ ...choiceScope(party),
+          revision: selected.choice.revision, temporaryRoom: selected.temporaryRoom })]);
+      }
+      if (phases.every(([choice, phase]) => choice === 'active' && phase === 'ready')) break;
+      await delay(100, undefined, { signal });
+    } while (requireCurrent() && clock() < wait);
+    assert.deepEqual(phases, [['active', 'ready'], ['active', 'ready']], 'both actual native workers must finish the room-scoped Signal bootstrap');
+    for (const runtime of runtimes.values()) await runtime.stop();
+    console.log('PASS both exact native supervisors establish separate Signal state through the real volatile Go Relay');
+
+    async function openSync(party, role) {
+      const selected = await readTemporaryOwnDeviceSelection(choiceScope(party));
+      const scoped = { ...choiceScope(party), temporaryRoom: selected.temporaryRoom };
+      const approval = await acquireTemporaryOwnDeviceApproval(scoped, { expectedRevision: selected.choice.revision, clock });
+      assert.ok(approval);
+      closers.push(approval.release);
+      const room = await acquireNativeTemporaryOwnDeviceRelay({ ...scoped, identity, devices: party.devices, rosters: party.rosters, membership,
+        serverId, expected: selected.temporaryRoom, expectedRosterHead: party.rosterHead, openTLS, clock });
+      assert.ok(room);
+      closers.push(room.release);
+      const capability = await room.acquireCapability(role, { approval, api, signal });
+      assert.ok(capability);
+      assert.deepEqual(capability.context.temporaryRoom, { relayId, generationId });
+      const mailbox = await openOwnDeviceRelayMailbox({ capability, signal });
+      closers.push(mailbox.close);
+      return { mailbox, sync: createDMOwnDeviceSync({ api, storage: party.storage, capability, clock }) };
+    }
+    const sender = await openSync(writer, 'sender');
+    const receiver = await openSync(replica, 'recipient');
+    const publication = { operationId: randomBytes(16).toString('hex'), expectedRevision: 0, nickname: 'Confirmed temporary nickname',
+      expiresAtMs: Math.min(clock() + 15_000, sender.mailbox.context.expiresAtMs) };
+    assert.deepEqual(await sender.sync.stageNickname(publication), { status: 'staged', revision: 1 });
+    assert.deepEqual(await sender.sync.sendPending({ transport: sender.mailbox, signal }), { status: 'relay-accepted', revision: 1 });
+    const listing = await receiver.mailbox.pending();
+    assert.equal(listing.items.length, 1);
+    assert.deepEqual(await receiver.sync.receive({ reference: listing.items[0], transport: receiver.mailbox, signal }),
+      { status: 'applied', acknowledged: true });
+    assert.deepEqual(await receiver.sync.readNickname(), { status: 'ready', nickname: publication.nickname, revision: 1 });
+    console.log('PASS native encrypted nickname crosses real pinned temporary Go Relay with exact acknowledgement');
+    assert.deepEqual(await action(writer, 'revoke'), { status: 'closed' });
+    assert.deepEqual(await sender.sync.stageNickname({ ...publication, operationId: randomBytes(16).toString('hex'), expectedRevision: 1 }),
+      { status: 'unavailable' });
+    await assert.rejects(receiver.mailbox.pending(), { code: 'DM_RELAY_MAILBOX_DENIED' });
+    assert.deepEqual(decisions, [[writer.local.deviceId, 'approve'], [replica.local.deviceId, 'approve'], [writer.local.deviceId, 'revoke']]);
+    console.log('PASS explicit protected preload revoke closes both local sender and real remote recipient');
+  } finally {
+    controller.abort();
+    for (const runtime of runtimes.values()) await runtime.stop();
+    for (const close of closers.reverse()) close();
+    panel.destroy();
+  }
+}
+
 function localMailbox(context, { reversePending = false } = {}) {
   const packets = new Map();
   const reverseOrder = [];
@@ -459,7 +599,8 @@ async function exercise() {
   assert.equal(JSON.parse(readFileSync(path.join(signalPackage, 'package.json'), 'utf8')).version, '0.108.7');
   const api = require(signalPackage);
   const native = require(path.resolve(process.env.PAWTALK_TEST_DM_STORAGE_NATIVE));
-  const input = process.argv.includes('--relay-https') ? JSON.parse(readFileSync(0, 'utf8')) : null;
+  const temporaryHTTPS = process.argv.includes('--temporary-relay-https');
+  const input = process.argv.includes('--relay-https') || temporaryHTTPS ? JSON.parse(readFileSync(0, 'utf8')) : null;
   const presenceActivity = process.argv.includes('--presence-activity');
   if (presenceActivity) assert.equal(input, null, 'the activity variant uses isolated in-memory transport');
   const root = input ? { deviceKey: input.roster.root } : identity();
@@ -479,6 +620,7 @@ async function exercise() {
     const replica = await initializeParty({ name: 'replica', native, api, device: ownDevice, profile, proof, clock });
     parties.push(replica);
     assert.equal(writer.rosterHead, replica.rosterHead);
+    if (temporaryHTTPS) return await exerciseTemporaryOwnDeviceHTTPS({ input, api, writer, replica, profile, clock });
     if (process.argv.includes('--temporary-room')) {
       assert.equal(input, null);
       return await exerciseTemporaryOwnDevice({ api, writer, replica, mainDevice, ownDevice, profile, clock });

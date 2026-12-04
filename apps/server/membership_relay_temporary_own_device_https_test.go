@@ -70,7 +70,20 @@ func bindTemporaryOwnDeviceHTTPSFixture(t *testing.T, request func(string, strin
 }
 
 func TestTemporaryOwnDeviceConsentThroughIndependentProtectedDevicesHTTPS(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	testTemporaryOwnDeviceConsentHTTPS(t, "")
+}
+
+func TestTemporaryOwnDeviceSyncNativeElectronHTTPS(t *testing.T) {
+	testTemporaryOwnDeviceConsentHTTPS(t, nativeRelayElectron(t))
+}
+
+func testTemporaryOwnDeviceConsentHTTPS(t *testing.T, electron string) {
+	t.Helper()
+	timeout := 30 * time.Second
+	if electron != "" {
+		timeout = 100 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), timeout)
 	defer cancel()
 	store := testMembershipStore(t)
 	certificate, fingerprint, err := roomCertificate(nil)
@@ -97,7 +110,17 @@ func TestTemporaryOwnDeviceConsentThroughIndependentProtectedDevicesHTTPS(t *tes
 	}
 	defer release()
 	scope := relay.mailbox.gate.authority.scope
-	server := httptest.NewUnstartedServer(restrictTemporarySelfhostRelay(protectedStandaloneHTTPHandler(runtime, config{}, nil, relay)))
+	handler := restrictTemporarySelfhostRelay(protectedStandaloneHTTPHandler(runtime, config{}, nil, relay))
+	trace := newTemporaryOwnDeviceNativeTrace()
+	if electron != "" {
+		handler = trace.wrap(handler)
+	}
+	server := httptest.NewUnstartedServer(handler)
+	address, ok := server.Listener.Addr().(*net.TCPAddr)
+	if !ok || !address.IP.IsLoopback() {
+		server.Listener.Close()
+		t.Fatal("temporary room qualification must listen on loopback only")
+	}
 	server.TLS = &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{certificate}, NextProtos: []string{"http/1.1"}}
 	server.StartTLS()
 	defer server.Close()
@@ -177,6 +200,16 @@ func TestTemporaryOwnDeviceConsentThroughIndependentProtectedDevicesHTTPS(t *tes
 	}
 	readRelayAttachmentHTTPTestResponse(t, publisher.post(t, ctx, map[string]any{"op": "publishRoster", "grantId": grant.GrantID,
 		"roster": proof, "signature": b64.EncodeToString(ed25519.Sign(friends.device, frame))}), http.StatusOK, nil)
+	if electron != "" {
+		independent := enroll(siblingSession, siblingCommunity, sibling)
+		if independent.GrantID != grant.GrantID || independent.ExpiresAtMS != grant.ExpiresAtMS || !independent.Reused {
+			t.Fatal("independent Community device did not receive the exact common profile grant")
+		}
+		_ = publisher.connection.Close()
+		runTemporaryOwnDeviceNativeHTTPS(t, ctx, electron, server.URL, certificate, fingerprint, ready,
+			relay, scope, proof, roster, grant, friends.device, sibling, primarySession, siblingSession, trace)
+		return
+	}
 	if sameDevice := enroll(openCommunity(community.device), community.device, sibling); sameDevice.GrantID != grant.GrantID || !sameDevice.Reused {
 		t.Fatal("fixture did not record two Paw device witnesses for the same Community device")
 	}
