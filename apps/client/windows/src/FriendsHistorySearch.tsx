@@ -7,6 +7,7 @@ import { t, useLanguage } from './i18n';
 
 type SearchHistory = NonNullable<NonNullable<Window['desktop']>['searchFriendsHistory']>;
 type SearchResults = Extract<Awaited<ReturnType<SearchHistory>>, { status: 'ready' }>;
+type SearchProgress = SearchResults & { seenCursors: ReadonlySet<string> };
 export type FriendsHistorySearchTarget = FriendsReplyTarget & { peerId: string };
 const queryLimit = 160;
 const attachmentKinds = [
@@ -83,7 +84,7 @@ export function FriendsHistorySearch({ peerId, search, onClear, onClose, onUnava
   const [to, setTo] = useState('');
   const [linksOnly, setLinksOnly] = useState(false);
   const [attachmentKind, setAttachmentKind] = useState<FriendsHistorySearchFilters['attachmentKind']>();
-  const [results, setResults] = useState<SearchResults | null>(null);
+  const [results, setResults] = useState<SearchProgress | null>(null);
   const [searching, setSearching] = useState(false);
   const [failed, setFailed] = useState(false);
   const input = useRef<HTMLInputElement>(null);
@@ -108,12 +109,15 @@ export function FriendsHistorySearch({ peerId, search, onClear, onClose, onUnava
 
   useEffect(() => { input.current?.focus(); }, []);
 
+  const invalidate = useCallback(() => {
+    active.current = false;
+    generation.current++;
+  }, []);
+
   useLayoutEffect(() => {
     active.current = true;
-    function invalidate() {
-      active.current = false;
-      generation.current++;
-    }
+    setResults(null);
+    setFailed(false);
     function dismiss() {
       invalidate();
       onPrivacyDismiss?.();
@@ -130,7 +134,12 @@ export function FriendsHistorySearch({ peerId, search, onClear, onClose, onUnava
       window.removeEventListener('blur', dismiss);
       document.removeEventListener('visibilitychange', visibilityChanged);
     };
-  }, [onClear, onPrivacyDismiss]);
+  }, [invalidate, onClear, onPrivacyDismiss, peerId]);
+
+  function close() {
+    invalidate();
+    onClose();
+  }
 
   function resetResults() {
     generation.current++;
@@ -138,7 +147,7 @@ export function FriendsHistorySearch({ peerId, search, onClear, onClose, onUnava
     setFailed(false);
   }
 
-  async function load(previous?: SearchResults) {
+  async function load(previous?: SearchProgress) {
     if (!canSearch || pending.current || !active.current || document.hidden || !document.hasFocus()) return;
     pending.current = true;
     const current = ++generation.current;
@@ -146,23 +155,37 @@ export function FriendsHistorySearch({ peerId, search, onClear, onClose, onUnava
     setFailed(false);
     setSearching(true);
     if (!previous) setResults(null);
+    const filters = filtered ? {
+      fromMs, toMs, linksOnly, ...(senderId && { senderId }), ...(attachmentKind && { attachmentKind }),
+    } : undefined;
+    const seenCursors = new Set(previous?.seenCursors);
+    const earlierItems = previous?.items ?? [];
+    let checkpoint = previous ?? null;
     try {
-      const cursor = previous?.nextCursor ?? null;
-      const page = filtered
-        ? await search(peerId, normalizedQuery, cursor, {
-          fromMs, toMs, linksOnly, ...(senderId && { senderId }), ...(attachmentKind && { attachmentKind }),
-        })
-        : await search(peerId, normalizedQuery, cursor);
-      if (!mayDisplay()) return;
-      if (page.status === 'locked' || page.status === 'identity-required') {
-        onUnavailable();
-      } else if (page.status === 'ready') {
-        setResults({ ...page, items: [...(previous?.items ?? []), ...page.items] });
-      } else {
-        setFailed(true);
+      while (mayDisplay()) {
+        const cursor = checkpoint?.nextCursor ?? null;
+        const page = filters ? await search(peerId, normalizedQuery, cursor, filters) : await search(peerId, normalizedQuery, cursor);
+        if (!mayDisplay()) return;
+        if (page.status === 'locked' || page.status === 'identity-required') {
+          invalidate();
+          onUnavailable();
+          return;
+        }
+        if (page.status !== 'ready' || (page.nextCursor !== null && (!page.nextCursor || seenCursors.has(page.nextCursor)))) {
+          throw new Error('Invalid local search continuation');
+        }
+        if (page.nextCursor !== null) seenCursors.add(page.nextCursor);
+        checkpoint = { ...page, items: page.items.length ? [...earlierItems, ...page.items] : earlierItems, seenCursors };
+        if (page.items.length || page.nextCursor === null) {
+          setResults(checkpoint);
+          return;
+        }
       }
     } catch {
-      if (mayDisplay()) setFailed(true);
+      if (mayDisplay()) {
+        setResults(checkpoint);
+        setFailed(true);
+      }
     } finally {
       pending.current = false;
       if (active.current) setSearching(false);
@@ -170,7 +193,7 @@ export function FriendsHistorySearch({ peerId, search, onClear, onClose, onUnava
   }
 
   return <Modal className="friends-history-search" title={t(peerId === null ? 'Поиск по истории' : 'Поиск в диалоге')}
-    onClose={onClose} error={failed ? t('Не удалось выполнить поиск.') : undefined}>
+    onClose={close} error={failed ? t('Не удалось выполнить поиск.') : undefined}>
     <form onSubmit={event => { event.preventDefault(); void load(); }}>
       <div className="form-fields">
         <label>{t('Поисковый запрос')}
@@ -248,11 +271,9 @@ export function FriendsHistorySearch({ peerId, search, onClear, onClose, onUnava
       </ol> : null}
       {results?.nextCursor === null && !results.items.length && <p role="status">{t('Ничего не найдено.')}</p>}
       {failed ? <Button type="button" disabled={searching} onClick={() => void load(results ?? undefined)}>{t('Повторить')}</Button> :
-        results?.nextCursor && <Button type="button" disabled={searching} onClick={() => void load(results)}>
-          {t(results.items.length ? 'Показать ещё' : 'Продолжить поиск')}
-        </Button>}
+        results?.nextCursor && <Button type="button" disabled={searching} onClick={() => void load(results)}>{t('Показать ещё')}</Button>}
       <div className="modal-actions">
-        <Button type="button" onClick={onClose}>{t('Закрыть')}</Button>
+        <Button type="button" onClick={close}>{t('Закрыть')}</Button>
         <Button type="submit" variant="primary" disabled={searching || !canSearch}>
           {t('Найти')}
         </Button>

@@ -1140,7 +1140,7 @@ async function run() {
   const searchControl = label => [...(searchDialog()?.querySelectorAll('button') ?? [])]
     .find(element => element.textContent.trim() === label && !element.disabled &&
       element.getAttribute('aria-disabled') !== 'true');
-  const searchContinuation = () => searchControl(labels.more) ?? searchControl('Продолжить поиск');
+  const searchContinuation = () => searchControl(labels.more);
   const searchShows = text => (searchDialog()?.textContent ?? '').includes(text);
   const searchPage = (items, nextCursor = null) => ({ status:'ready', items, nextCursor });
   const searchHit = (owner, id, text, sequence = 1) => ({ peerId:owner, messageId:id.repeat(64), sequence, text });
@@ -1189,17 +1189,23 @@ async function run() {
     searchHit(peerId, 'a', 'Synthetic confirmed search hit'),
   ], firstPeerCursor));
   await until(() => searchShows('Synthetic confirmed search hit'), 'Confirmed search first hit did not appear');
+  const beforePeerContinuation = searches.length;
+  await delay(50);
+  check(searches.length === beforePeerContinuation, 'Search continued automatically past a nonempty result page');
   (await requestSearch(peerQuery, peerId, firstPeerCursor)).resolve(searchPage([], secondPeerCursor));
-  await until(() => searchControl(labels.more) && searchShows('Synthetic confirmed search hit'), 'Empty search page lost results or continuation');
+  const oldContinuation = await request(searches, beforePeerContinuation + 1, [peerId, peerQuery, secondPeerCursor]);
+  check(searchShows('Synthetic confirmed search hit') && !searchContinuation(), 'Empty search page lost results or exposed a manual action');
   check(!searchShows(noSearchMatches), 'Empty intermediate search page showed terminal no-match message');
-  const oldContinuation = await requestSearch(peerQuery, peerId, secondPeerCursor);
   const replacementQuery = 'new private search query';
   enterSearchQuery(replacementQuery);
   await until(() => !searchShows('Synthetic confirmed search hit'), 'Changing the query retained earlier results');
-  oldContinuation.resolve(searchPage([searchHit(peerId, 'b', 'Synthetic stale continuation')]));
+  const callsBeforeStaleQuery = searches.length;
+  oldContinuation.resolve(searchPage([], 'stale-query-continuation'));
   await delay(70);
-  check(!searchShows('Synthetic stale continuation'), 'Stale search reply appeared after query edit');
-  (await requestSearch(replacementQuery, peerId)).resolve(searchPage([]));
+  check(searches.length === callsBeforeStaleQuery, 'An empty late page continued a stale query');
+  const beforeReplacement = searches.length;
+  (await requestSearch(replacementQuery, peerId)).resolve(searchPage([], 'terminal-empty-cursor'));
+  (await request(searches, beforeReplacement + 1, [peerId, replacementQuery, 'terminal-empty-cursor'])).resolve(searchPage([]));
   await until(() => searchShows(noSearchMatches), 'Terminal no-match response lacked feedback');
   check(!searchContinuation(), 'Terminal search rendered another page action');
   await closeSearch(peerOpener);
@@ -1233,8 +1239,16 @@ async function run() {
     searchHit(secondPeer, 'b', 'Synthetic rail hit from another dialog'),
   ]));
   await until(() => searchShows('Synthetic rail hit from another dialog'), 'Rail search was narrowed to the current dialog');
+  const beforeEscape = searches.length;
+  const escapeQuery = 'global search cancelled during automatic continuation';
+  const escapeCursor = 'active-archive-cursor-at-escape';
+  (await requestSearch(escapeQuery, null)).resolve(searchPage([], escapeCursor));
+  const lateAfterEscape = await request(searches, beforeEscape + 1, [null, escapeQuery, escapeCursor]);
   searchDialog().dispatchEvent(new Event('cancel', { cancelable:true }));
   await until(() => !searchDialog() && document.activeElement === conversationRailSearch, 'Escape did not restore Paw rail focus');
+  lateAfterEscape.resolve(searchPage([], 'archive-cursor-after-escape'));
+  await delay(50);
+  check(searches.length === beforeEscape + 2, 'Escape allowed another automatic search request');
   check(exactDraft(retryText) && draftSaves.length === previousDraftSaves && opens.length === conversationBeforeRailSearch,
     'Rail search remounted or saved the active conversation');
 
@@ -1246,15 +1260,38 @@ async function run() {
   await openPeers(searchArchiveList, [peerId, secondPeer]);
   const archiveOpener = await showSearch(archiveSearchLabel);
   const archiveQuery = 'local archive phrase';
-  const archiveSearchCursor = 'archive-search-continuation';
+  // Match the number of empty continuations from the native scale run.
+  const emptyArchiveCursors = Array.from({ length:96 }, (_, index) => 'archive-empty-continuation-' + index);
+  const archiveSearchCursor = emptyArchiveCursors[0];
+  const nextResultsCursor = 'archive-next-visible-results';
+  const retryCursor = 'archive-retry-after-successful-empty-page';
+  const beforeArchiveSearch = searches.length;
   (await requestSearch(archiveQuery, null)).resolve(searchPage([], archiveSearchCursor));
-  await until(() => searchControl('Продолжить поиск'), 'Empty first archive search page did not offer its continuation');
-  check(!searchShows(noSearchMatches), 'Empty first page hid unscanned archive search results');
-  (await requestSearch(archiveQuery, null, archiveSearchCursor)).resolve(searchPage([
-    searchHit(secondPeer, 'c', 'Synthetic cross-peer legacy archive hit', null),
-  ]));
-  await until(() => searchShows('Synthetic cross-peer legacy archive hit') && searchShows(secondPeer),
+  for (const [index, emptyCursor] of emptyArchiveCursors.entries()) {
+    const pendingPage = await request(searches, beforeArchiveSearch + index + 1, [null, archiveQuery, emptyCursor]);
+    check(!searchShows(noSearchMatches) && !searchContinuation(), 'Empty archive continuation exposed an incomplete terminal state');
+    pendingPage.resolve(index + 1 < emptyArchiveCursors.length ? searchPage([], emptyArchiveCursors[index + 1]) : searchPage([
+      searchHit(secondPeer, 'c', 'Synthetic cross-peer legacy archive hit', null),
+    ], nextResultsCursor));
+  }
+  await until(() => searchShows('Synthetic cross-peer legacy archive hit') && searchShows(secondPeer) && searchContinuation(),
     'Archive-wide search did not show hit and full peer ID');
+  const afterArchiveHit = searches.length;
+  (await requestSearch(archiveQuery, null, nextResultsCursor)).resolve(searchPage([], retryCursor));
+  (await request(searches, afterArchiveHit + 1, [null, archiveQuery, retryCursor])).resolve({ status:'invalid-request' });
+  const retry = await until(() => searchControl('Повторить'), 'Expired continuation did not offer Retry');
+  check(searchShows('Synthetic cross-peer legacy archive hit'), 'Failure discarded prior valid results');
+  retry.click();
+  (await request(searches, afterArchiveHit + 2, [null, archiveQuery, retryCursor])).resolve(searchPage([], archiveSearchCursor));
+  const retryAfterRepeat = await until(() => searchControl('Повторить'), 'Repeated cursor did not stop the automatic search');
+  await delay(50);
+  check(searches.length === afterArchiveHit + 3, 'Repeated cursor issued another request');
+  retryAfterRepeat.click();
+  (await request(searches, afterArchiveHit + 3, [null, archiveQuery, retryCursor])).resolve(searchPage([
+    searchHit(peerId, 'd', 'Synthetic archive hit after Retry'),
+  ]));
+  await until(() => searchShows('Synthetic archive hit after Retry'), 'Retry did not resume the last valid continuation');
+  check(searchShows('Synthetic cross-peer legacy archive hit') && !searchContinuation(), 'Retry lost prior results or did not finish');
   await closeSearch(archiveOpener);
 
   const filterOpener = await showSearch(archiveSearchLabel);
@@ -1317,9 +1354,10 @@ async function run() {
   const staleFilter = await applyFilteredSearch(null, localDay, dailyCursor);
   linksField().click();
   await until(() => !searchShows('Synthetic filter hit before edit'), 'Filter edit retained earlier results');
-  staleFilter.resolve(searchPage([searchHit(secondPeer, 'b', 'Synthetic stale filter hit')]));
+  const callsBeforeStaleFilter = searches.length;
+  staleFilter.resolve(searchPage([], 'stale-filter-continuation'));
   await delay(60);
-  check(!searchShows('Synthetic stale filter hit'), 'Old filter reply appeared after checkbox edit');
+  check(searches.length === callsBeforeStaleFilter, 'An empty late page continued stale filters');
   (await applyFilteredSearch(null, { ...localDay, linksOnly:false })).resolve(searchPage([]));
   await until(() => searchShows(noSearchMatches), 'Filter-only query did not show its terminal no-match status');
 
@@ -1426,13 +1464,16 @@ async function run() {
   ]) {
     await enterFriends([], initialDraftPage(reopenedToken, retryText));
     await showSearch(peerSearchLabel);
-    const staleSearch = await requestSearch('late protected search', peerId);
+    const pendingIndex = searches.length;
+    const privacyCursor = 'next-before-privacy-revoke';
+    (await requestSearch('late protected search', peerId)).resolve(searchPage([], privacyCursor));
+    const staleSearch = await request(searches, pendingIndex + 1, [peerId, 'late protected search', privacyCursor]);
     trigger();
     await until(() => !searchDialog() && !draftEditor(), 'Privacy revoke retained a search modal or protected draft');
     window.dispatchEvent(new Event('focus'));
-    staleSearch.resolve(searchPage([searchHit(peerId, 'f', 'Synthetic late private search result')]));
+    staleSearch.resolve(searchPage([], 'late-protected-continuation'));
     await delay(70);
-    check(!searchDialog() && !shown('Synthetic late private search result'), 'Privacy revoke allowed a late search result to reappear');
+    check(!searchDialog() && searches.length === pendingIndex + 2, 'Privacy revoke allowed a late search to continue');
   }
 
   showPage('add-contact');
