@@ -436,20 +436,23 @@ async function exerciseText({ c, p1, p2, api, closers, scopeFor, signal, require
     peerDeviceId: c.local.deviceId, temporaryRoom: p2.room, signal, requireCurrent, localOnly: true });
   assert.ok(p2Route);
   const { digest: consentDigest } = p2Route.routeBinding;
+  const distinctConsentDigest = createHash('sha256').update('independent test consent').update(consentDigest).digest('hex');
   p2Route.release();
   const signalBinding = createDMSignalBinding({ api, local: p2.local,
     peer: { ...c.local, publicKey: api.PublicKey.deserialize(Buffer.from(c.pin, 'base64url')) } });
   const readSessions = tx => Promise.all([
     signalBinding(tx).hasCurrentSession(), signalBinding(temporarySiblingSignalState(tx, p2.room, consentDigest)).hasCurrentSession(),
+    signalBinding(temporarySiblingSignalState(tx, p2.room, distinctConsentDigest)).hasCurrentSession(),
   ]);
-  assert.deepEqual(await p2.storage.transaction(readSessions), [false, false], 'no previous device supplied P2 Signal session');
+  assert.deepEqual(await p2.storage.transaction(readSessions), [false, false, false], 'no previous device supplied P2 Signal session');
   const first = await round(api.CiphertextMessageType.PreKey, null, firstMessageId);
   console.log('PASS real P1 Whisper and P2 first PreKey with two authenticated Whisper device receipts');
-  assert.deepEqual(await p2.storage.transaction(readSessions), [false, true], 'temporary sibling ratchet stays scoped to new consent');
+  assert.deepEqual(await p2.storage.transaction(readSessions), [false, true, false], 'same endpoints under another consent cannot load the established ratchet');
   await round(api.CiphertextMessageType.Whisper, 'Both previously confirmed devices now receive ordinary Whisper ciphertext');
   await p2.storage.close();
   p2.storage = p2.open('open');
   assert.ok(await p2.storage.transaction(tx => tx.getIncoming(first.get(p2.local.deviceId))));
+  assert.deepEqual(await p2.storage.transaction(readSessions), [false, true, false], 'consent isolation survives protected reopen');
   for (const party of rooms) assert.notEqual(readFileSync(party.db).subarray(0, 16).toString('ascii'), 'SQLite format 3\0');
   console.log('PASS native strict temporary fan-out: independent P1 Whisper and P2 PreKey, two authenticated Whisper receipts, subsequent Whisper and protected reopen');
 }
