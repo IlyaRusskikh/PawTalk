@@ -4,6 +4,8 @@ package main
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"net/http"
 	"strings"
 	"testing"
@@ -11,6 +13,67 @@ import (
 
 	"pawtalk/server/internal/relaypolicy"
 )
+
+func TestExpiredTemporarySiblingCollectionKeepsCurrentBilateralEvidence(t *testing.T) {
+	ctx := t.Context()
+	store := testMembershipStore(t)
+	tx, err := store.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, relayDirectConsentSchema); err != nil {
+		t.Fatal(err)
+	}
+	id := func(digit string) string { return strings.Repeat(digit, 64) }
+	scope := relaypolicy.FriendCodeScope{RelayID: id("a"), GenerationID: id("b")}
+	now := time.Unix(1_800_000_000, 0)
+	expiredAt := now.Add(time.Second)
+	initial := relaySiblingCollection{
+		AttemptID: id("1"), Ticket: id("2"), AnchorDigest: id("3"),
+		Retained: relayDirectRoutePairParticipant{Device: relayDirectRoutePairDevice{ProfileID: id("4"), DeviceID: id("5")},
+			GrantID: "retained", RosterHead: id("6")},
+		Sibling:       relayDirectRoutePairDevice{ProfileID: id("7"), DeviceID: id("8")},
+		SiblingRoster: id("9"), ExpiresAtMS: expiredAt.UnixMilli(), TemporaryWitnesses: &[3]int64{2, 1, 3},
+	}
+	if err := insertRelaySiblingCollection(ctx, tx, scope, initial, now, 1); err != nil {
+		t.Fatal(err)
+	}
+	digest := id("d")
+	if err := settleRelaySiblingCollection(ctx, tx, scope, initial, relayDirectConsentOffer{
+		Digest: digest, Terms: relayDirectConsentTerms{route: relayVerifiedDirectRoutePairConsent{ExpiresAtMS: expiredAt.UnixMilli()}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	pair := relayDirectConsentPair{scope: scope, first: initial.Retained.Device, second: initial.Sibling}
+	if err := saveRelayDirectConsent(ctx, tx, pair, relayDirectConsentRecord{digest: digest, challenge: id("e"),
+		challengeEnds: expiredAt.UnixMilli(), confirmations: 3}, false, 1); err != nil {
+		t.Fatal(err)
+	}
+	current := initial
+	current.AttemptID, current.Ticket = id("f"), id("0")
+	current.ExpiresAtMS = expiredAt.Add(time.Minute).UnixMilli()
+	if err := insertRelaySiblingCollection(ctx, tx, scope, current, expiredAt, 1); err != nil {
+		t.Fatalf("historical proof counted against the active limit: %v", err)
+	}
+	got, err := loadRelaySiblingCollection(ctx, tx, scope, initial.AttemptID)
+	if err != nil || got.OfferDigest != digest || got.ExpiresAtMS != expiredAt.UnixMilli() ||
+		!sameSiblingWitnesses(got.TemporaryWitnesses, initial.TemporaryWitnesses) {
+		t.Fatalf("historical proof no longer matches the original authority: %v, %v", got, err)
+	}
+	if err := saveRelayDirectConsent(ctx, tx, pair, relayDirectConsentRecord{fence: 1, revocation: id("c")}, true, 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := pruneExpiredRelaySiblingCollections(ctx, tx, scope, expiredAt, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadRelaySiblingCollection(ctx, tx, scope, initial.AttemptID); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("revoked historical evidence survived pruning: %v", err)
+	}
+	if _, err := loadRelaySiblingCollection(ctx, tx, scope, current.AttemptID); err != nil {
+		t.Fatalf("active collection was pruned: %v", err)
+	}
+}
 
 func TestRelayDirectConsentSiblingCollectionSignedTLS(t *testing.T) {
 	testRelayDirectConsentSiblingCollectionSignedTLS(t, false, false, "")

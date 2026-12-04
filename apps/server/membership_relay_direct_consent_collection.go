@@ -104,8 +104,7 @@ func insertRelaySiblingCollection(ctx context.Context, tx *sql.Tx, scope relaypo
 	if _, err := tx.ExecContext(ctx, relaySiblingConsentCollectionSchema); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM main.relay_sibling_consent_collections
-		WHERE relay_id=? AND generation_id=? AND expires_at_ms<=?`, scope.RelayID, scope.GenerationID, now.UnixMilli()); err != nil {
+	if err := pruneExpiredRelaySiblingCollections(ctx, tx, scope, now, row.TemporaryWitnesses != nil); err != nil {
 		return err
 	}
 	body, err := json.Marshal(row)
@@ -114,14 +113,43 @@ func insertRelaySiblingCollection(ctx context.Context, tx *sql.Tx, scope relaypo
 	}
 	result, err := tx.ExecContext(ctx, `INSERT INTO main.relay_sibling_consent_collections (relay_id,generation_id,`+
 		relaySiblingCollectionColumns+`) SELECT ?,?,?,?,?,?,? WHERE
-		(SELECT count(*) FROM main.relay_sibling_consent_collections WHERE relay_id=? AND generation_id=?)<?
+		(SELECT count(*) FROM main.relay_sibling_consent_collections WHERE relay_id=? AND generation_id=? AND expires_at_ms>?)<?
 		AND NOT EXISTS (SELECT 1 FROM main.relay_sibling_consent_collections WHERE relay_id=? AND generation_id=?
 		  AND target_profile=? AND target_device=? AND json_extract(body,'$.Retained.Device.ProfileID')=?
 		  AND json_extract(body,'$.Retained.Device.DeviceID')=? AND json_extract(body,'$.OfferDigest')='')`,
 		scope.RelayID, scope.GenerationID, row.AttemptID, row.Sibling.ProfileID, row.Sibling.DeviceID, row.ExpiresAtMS, string(body),
-		scope.RelayID, scope.GenerationID, limit, scope.RelayID, scope.GenerationID, row.Sibling.ProfileID,
+		scope.RelayID, scope.GenerationID, now.UnixMilli(), limit, scope.RelayID, scope.GenerationID, row.Sibling.ProfileID,
 		row.Sibling.DeviceID, row.Retained.Device.ProfileID, row.Retained.Device.DeviceID)
 	return relaySiblingCollectionWrite(result, err)
+}
+
+func pruneExpiredRelaySiblingCollections(ctx context.Context, tx *sql.Tx, scope relaypolicy.FriendCodeScope, now time.Time, temporary bool) error {
+	query := `DELETE FROM main.relay_sibling_consent_collections AS collection
+		WHERE collection.relay_id=? AND collection.generation_id=? AND collection.expires_at_ms<=?`
+	if temporary {
+		present, err := relayStrictRouteTablePresent(ctx, tx, relayDirectConsentTable)
+		if err != nil {
+			return err
+		}
+		if present {
+			// The current completed consent bounds historical evidence to one
+			// row per device pair. Keeping evidence does not extend its ticket.
+			query += ` AND NOT (json_type(collection.body,'$.TemporaryWitnesses') IS 'array' AND EXISTS (
+				SELECT 1 FROM main.relay_direct_route_consent AS consent
+				WHERE consent.relay_id=collection.relay_id AND consent.generation_id=collection.generation_id
+				  AND consent.confirmations=3 AND consent.revocation_digest=''
+				  AND consent.terms_digest=json_extract(collection.body,'$.OfferDigest')
+				  AND ((consent.first_profile=collection.target_profile AND consent.first_device=collection.target_device
+				        AND consent.second_profile=json_extract(collection.body,'$.Retained.Device.ProfileID')
+				        AND consent.second_device=json_extract(collection.body,'$.Retained.Device.DeviceID'))
+				    OR (consent.second_profile=collection.target_profile AND consent.second_device=collection.target_device
+				        AND consent.first_profile=json_extract(collection.body,'$.Retained.Device.ProfileID')
+				        AND consent.first_device=json_extract(collection.body,'$.Retained.Device.DeviceID')))
+			))`
+		}
+	}
+	_, err := tx.ExecContext(ctx, query, scope.RelayID, scope.GenerationID, now.UnixMilli())
+	return err
 }
 
 func checkPendingSiblingCollection(ctx context.Context, tx *sql.Tx, scope relaypolicy.FriendCodeScope, now time.Time,
