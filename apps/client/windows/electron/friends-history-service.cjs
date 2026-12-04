@@ -2694,7 +2694,8 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         const waiting = (await listPendingFriendsTextFromTransaction(tx, { localProfileId: profileId }))
           .find(item => item.messageId === intent.messageId);
         if (!waiting) return false;
-        return waiting.peerProfileId === slot.peerId &&
+        return waiting.peerProfileId === slot.peerId && waiting.friendSinceMs === slot.friendSinceMs &&
+          waiting.pairRevision === slot.pairRevision && !intent.replyTo &&
           createHash('sha256').update(JSON.stringify(waiting.text)).digest().equals(intent.textDigest) ? true : null;
       }));
     }
@@ -2742,7 +2743,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       let intent = choice.intent;
       const changed = intent.contentDigest !== undefined && intent.contentDigest !== contentDigest;
       if (intent.contentDigest !== undefined && !intent.queued) {
-        const committed = await observeIntent(intent);
+        const committed = await observeIntent(intent, !addressed);
         if (committed === true) markQueued(intent, true);
         else if (changed) {
           if (committed !== false) return { status: 'invalid-request' };
@@ -2796,7 +2797,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
           });
         } catch (error) {
           if (!sendCurrent() || error instanceof ConversationSendRevoked) throw error;
-          if (await observeIntent(intent) !== true) throw error;
+          if (await observeIntent(intent, !addressed) !== true) throw error;
           markQueued(intent, true);
         }
         if (result?.status === 'staged' || result?.status === 'already-staged') markQueued(intent);
@@ -2807,7 +2808,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         }
         await checkIdentity();
         if (!intent.queued) {
-          const committed = await observeIntent(intent);
+          const committed = await observeIntent(intent, !addressed);
           if (committed === true) markQueued(intent, true);
           else {
             if (!addressed && result?.status === 'temporary-devices-unavailable') {

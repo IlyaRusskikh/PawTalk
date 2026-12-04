@@ -5,7 +5,7 @@ const { createHash } = require('node:crypto');
 const { setImmediate: yieldToEventLoop } = require('node:timers/promises');
 const { readOutgoingHistoryRecord, addOutgoingHistoryTransfer, outgoingAcceptanceKey, projectOutgoingDelivery, outgoingRelayStorageNamespace, readOutgoingRelayStorage,
   createOutgoingFileHistoryRecord, addOutgoingFileHistoryTransfer, outgoingFileHistoryHasRetryCapacity, outgoingHistoryBody,
-  createRetryTextHistoryRecord, rewriteOutgoingTextHistory, readTextDispatch, retireTextDispatch, matchesTextRetryOrigin,
+  createRetryTextHistoryRecord, createPendingTextHistoryRecord, rewriteOutgoingTextHistory, readTextDispatch, retireTextDispatch, matchesTextRetryOrigin,
   textRetryOriginKey, retryOriginNamespace, outgoingTextHistoryHasRetryCapacity,
   maxOutgoingHistoryRecordBytes } = require('./dm-outgoing-history.cjs');
 const { copyDMAddress } = require('./dm-message-delivery.cjs');
@@ -318,8 +318,8 @@ function openTransaction(connection, profileId) {
     if (direction === 'outgoing') {
       const raw = await read(timeline.outgoing + messageId, maxOutgoingHistoryRecordBytes);
       if (raw === null || await read(timeline.outgoingDeleted + messageId, 32, 32) !== null) return null;
-      const { text, attachment } = readOutgoingHistoryRecord(raw, owner, peerId);
-      return { text, ...(attachment && { attachment }) };
+      const { text, attachment, pendingText } = readOutgoingHistoryRecord(raw, owner, peerId);
+      return pendingText ? null : { text, ...(attachment && { attachment }) };
     }
     const raw = await read(timeline.incoming.legacy + messageId, maxTextBytes);
     if (raw === null || await read(timeline.incoming.deleted + messageId, 32, 32) !== null) return null;
@@ -848,6 +848,9 @@ function openTransaction(connection, profileId) {
     }
     if (includeText) textItem = await projectOutgoingBookmark(timeline, messageId, textItem);
     if (localOnly) return projectReply(timeline, owner, peerId, textItem);
+    if (outgoing.pendingText) {
+      return includeText ? { ...textItem, deliveryStatus: 'queued' } : { messageId, deliveryStatus: 'queued' };
+    }
     const file = outgoing.attachment || outgoing.isAttachment ? await readOutgoingFileControl(timeline, messageId) : null;
     const legacyInteractive = !file && await hasInteractiveHistory(interactiveHistoryKey(owner, peerId, 'outgoing', messageId));
     const { delivered, projected, storageClass, safeTextExpiry } = await readOutgoingTransferFacts(outgoing, nowMs, file?.retryFloor ?? 0,
@@ -2091,7 +2094,7 @@ function openTransaction(connection, profileId) {
         const changed = await readTextMutationFact(textMutationKey(owner, peerId, 'outgoing', messageId));
         const savedText = changed?.originalDigest ?? deleted ?? contentDigest(outgoingHistoryBody(outgoing));
         if (!savedText.equals(expectedText)) throw new Error('Conflicting committed DM intent');
-        return outgoing === null || outgoing.transfers.length !== 0 || !outgoing.retryHistory;
+        return outgoing === null || (!outgoing.pendingText && (outgoing.transfers.length !== 0 || !outgoing.retryHistory));
       });
     },
     hasOutgoingReplyTarget(address, messageId, replyTo) {
@@ -2191,6 +2194,25 @@ function openTransaction(connection, profileId) {
         return true;
       });
     },
+    savePendingOutgoingText({ profileId: owner, peerId, messageId, text, sentAtMs }) {
+      const timeline = timelineKeys(owner, peerId);
+      const key = timeline.outgoing + identifier(messageId);
+      const record = createPendingTextHistoryRecord({ text, sentAtMs });
+      return run(async () => {
+        if (await read(timeline.outgoingDeleted + messageId, 32, 32) !== null ||
+            await hasInteractiveHistory(interactiveHistoryKey(owner, peerId, 'outgoing', messageId))) {
+          throw new Error('Conflicting pending DM text');
+        }
+        const prior = await read(key, maxOutgoingHistoryRecordBytes);
+        if (prior !== null) {
+          if (!prior.equals(record)) throw new Error('Conflicting pending DM text');
+          return;
+        }
+        await connection.put(key, record, true);
+        await appendTimeline(timeline, 1, messageId, await readSequence(timeline.incoming.head));
+        await advanceActivity(timeline.incoming);
+      });
+    },
     saveExpiredOutgoingText({ profileId: owner, peerId, messageId, text, sentAtMs }) {
       const timeline = timelineKeys(owner, peerId);
       const key = timeline.outgoing + identifier(messageId);
@@ -2198,6 +2220,11 @@ function openTransaction(connection, profileId) {
       return run(async () => {
         if (await read(timeline.outgoingDeleted + messageId, 32, 32) !== null) return;
         const prior = await read(key, maxOutgoingHistoryRecordBytes);
+        if (prior?.equals(createPendingTextHistoryRecord({ text, sentAtMs }))) {
+          await connection.put(key, record, false);
+          await advanceActivity(timeline.incoming);
+          return;
+        }
         if (prior !== null || await hasInteractiveHistory(interactiveHistoryKey(owner, peerId, 'outgoing', messageId))) {
           if (!prior?.equals(record)) throw new Error('Conflicting expired DM text');
           return;
@@ -2776,6 +2803,7 @@ function openTransaction(connection, profileId) {
     delete operations.readOutgoingHistory;
     delete operations.readOutgoingHistoryDelivery;
     delete operations.saveOutgoingHistory;
+    delete operations.savePendingOutgoingText;
     delete operations.saveExpiredOutgoingText;
     delete operations.hasRetiredUnstagedText;
     delete operations.prepareExpiredOutgoingTextRetry;

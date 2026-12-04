@@ -631,6 +631,7 @@ test('waiting temporary text survives reopen, never claims keys for a different 
   const sibling = { ...f.guardedSet.targets.pop(), siblingRole: 'initiator' };
   const { listPendingFriendsTextFromTransaction } = pendingText;
   const list = () => f.db.transaction(tx => listPendingFriendsTextFromTransaction(tx, { localProfileId: profileId }));
+  const timeline = () => f.db.transaction(tx => tx.readConversationTimeline({ profileId, peerId, nowMs: f.state.time }));
   const prepareTemporarySiblingBootstrap = t.mock.fn(async () => {
     assert.equal(f.guardedSet.requireCurrent(), false, 'release the cohort writer before claiming a prekey');
     assert.equal((await list()).length, 1, 'commit the whole-cohort intent before requesting a key');
@@ -641,6 +642,7 @@ test('waiting temporary text survives reopen, never claims keys for a different 
   const input = { ...f.input, temporaryRoom };
   assert.deepEqual(await port.stage(input), { status: 'unavailable' });
   assert.deepEqual(await list(), [], 'an incomplete device cohort leaves the composer draft');
+  assert.equal(await timeline(), null);
   f.guardedSet.targets.push(sibling);
 
   assert.deepEqual(await port.stage(input), { status: 'waiting-for-devices' });
@@ -653,6 +655,9 @@ test('waiting temporary text survives reopen, never claims keys for a different 
   assert.deepEqual((await listCopies(f)).items, []);
   await f.reopen();
   assert.deepEqual(await list(), [record]);
+  const queued = (await timeline()).items;
+  assert.deepEqual(queued.map(item => [item.messageId, item.text, item.sentAtMs, item.deliveryStatus]),
+    [[messageId, input.text, record.createdAtMs, 'queued']]);
   assert.deepEqual(await port.stage({ ...input, text: 'different' }), { status: 'unavailable' });
 
   const process = () => port.processPendingText({ storage: f.store, profileId, signal: f.controller.signal, requireCurrent: () => true });
@@ -672,6 +677,8 @@ test('waiting temporary text survives reopen, never claims keys for a different 
   f.state.time = record.expiresAtMs;
   assert.deepEqual(await process(), { committed: 0, expired: 1, after: messageId });
   assert.deepEqual(await list(), []);
+  assert.deepEqual((await timeline()).items.map(item => [item.messageId, item.deliveryStatus, item.canRetryText]),
+    [[messageId, 'expired', undefined]]);
   await f.db.transaction(async tx => {
     const origin = { profileId, peerId, messageId, localDeviceId, friendSinceMs, nowMs: f.state.time };
     assert.equal(await tx.hasRetiredUnstagedText(origin), true);

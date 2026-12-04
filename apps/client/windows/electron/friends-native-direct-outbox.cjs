@@ -425,6 +425,7 @@ function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTe
               if (saved.status !== 'queued') return temporaryDevicesUnavailable;
               pending = saved.intent;
             }
+            await tx.savePendingOutgoingText({ ...origin, text: pending.text, sentAtMs: pending.createdAtMs });
             commitBefore = Math.min(commitBefore, pending.expiresAtMs);
             onMissingBootstrap(missing, pending);
             return pendingDevices;

@@ -6,6 +6,7 @@ const { projectHistoryAttachment } = require('./dm-history-attachment.cjs');
 const textVersion = 1;
 const attachmentVersion = 2;
 const retryTextVersion = 3;
+const pendingTextVersion = 4;
 const dispatchNamespace = 'dm-text-dispatch';
 const retryOriginNamespace = 'dm-text-retry-origin';
 const maxTextBytes = 64 * 1024;
@@ -31,14 +32,15 @@ function markKey(address) {
 
 function readOutgoingHistoryRecord(record, senderProfileId, recipientProfileId, includeText = true) {
   if (!Buffer.isBuffer(record) || record.length > maxRecordBytes || record.length < headerBytes ||
-      ![textVersion, attachmentVersion, retryTextVersion].includes(record[0])) {
+      ![textVersion, attachmentVersion, retryTextVersion, pendingTextVersion].includes(record[0])) {
     throw invalidHistory();
   }
   const count = record[1];
   const sentAtMs = Number(record.readBigUInt64BE(2));
   const bodyOffset = headerBytes + count * transferBytes;
   const isAttachment = record[0] === attachmentVersion;
-  if ((!count && record[0] === textVersion) || count > (record[0] === textVersion ? maxTransfers : maxFileTransfers) ||
+  if ((!count && record[0] === textVersion) || (count && record[0] === pendingTextVersion) ||
+      count > (record[0] === textVersion ? maxTransfers : maxFileTransfers) ||
       !validTime(sentAtMs) || record.length <= bodyOffset) throw invalidHistory();
   const transfers = [];
   let previous = '';
@@ -62,8 +64,9 @@ function readOutgoingHistoryRecord(record, senderProfileId, recipientProfileId, 
     if (!body.equals(attachmentBody(attachment))) throw invalidHistory();
     return includeText ? { sentAtMs, text: attachment.name, attachment, transfers } : { sentAtMs, transfers, isAttachment: true };
   }
-  const retryHistory = record[0] === retryTextVersion ? { retryHistory: true } : {};
-  if (!includeText) return { sentAtMs, transfers, ...retryHistory };
+  const state = record[0] === pendingTextVersion ? { pendingText: true }
+    : record[0] === retryTextVersion ? { retryHistory: true } : {};
+  if (!includeText) return { sentAtMs, transfers, ...state };
   let text;
   try {
     text = JSON.parse(body.toString('utf8'));
@@ -71,7 +74,7 @@ function readOutgoingHistoryRecord(record, senderProfileId, recipientProfileId, 
     throw invalidHistory();
   }
   if (typeof text !== 'string' || !text || !body.equals(Buffer.from(JSON.stringify(text)))) throw invalidHistory();
-  return { sentAtMs, text, transfers, ...retryHistory };
+  return { sentAtMs, text, transfers, ...state };
 }
 
 function withTransfer(previous, address, expiresAtMs, retryFloor) {
@@ -123,6 +126,11 @@ function addOutgoingHistoryTransfer(current, { address, text, sentAtMs, expiresA
 function createRetryTextHistoryRecord({ text, sentAtMs, transfers = [] }) {
   if (typeof text !== 'string' || !text || !validTime(sentAtMs) || transfers.length > maxFileTransfers) throw invalidHistory();
   return writeRecord(retryTextVersion, sentAtMs, transfers, Buffer.from(JSON.stringify(text)));
+}
+
+function createPendingTextHistoryRecord({ text, sentAtMs }) {
+  if (typeof text !== 'string' || !text || !validTime(sentAtMs)) throw invalidHistory();
+  return writeRecord(pendingTextVersion, sentAtMs, [], Buffer.from(JSON.stringify(text)));
 }
 
 function rewriteOutgoingTextHistory(current, text) {
@@ -239,7 +247,8 @@ function projectOutgoingDelivery(transfers, nowMs) {
 module.exports = { readOutgoingHistoryRecord, addOutgoingHistoryTransfer, outgoingAcceptanceKey: markKey,
   createOutgoingFileHistoryRecord, addOutgoingFileHistoryTransfer, outgoingFileHistoryHasRetryCapacity,
   outgoingHistoryBody, projectOutgoingDelivery, recordOutgoingAcceptance, removeOutgoingAcceptance,
-  outgoingRelayStorageNamespace, readOutgoingRelayStorage, createRetryTextHistoryRecord, rewriteOutgoingTextHistory,
+  outgoingRelayStorageNamespace, readOutgoingRelayStorage, createRetryTextHistoryRecord, createPendingTextHistoryRecord,
+  rewriteOutgoingTextHistory,
   readTextDispatch, recordTextPrepared, markTextDispatch, retireTextDispatch,
   retainTextRetryOrigin, matchesTextRetryOrigin, textRetryOriginKey, retryOriginNamespace,
   outgoingTextHistoryHasRetryCapacity: transfers => transfers.length <= maxFileTransfers - maxTransfers,

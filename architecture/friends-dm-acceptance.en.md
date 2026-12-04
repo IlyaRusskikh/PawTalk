@@ -194,4 +194,6 @@ An isolated prototype using current-user Windows DPAPI directly reopened the sam
 
 The native x64 prototype repeated the fresh-start process-kill test with direct Windows API calls. Separate Electron launches opened a legacy Friends root and database through the dual reader and verified the encrypted Community credential, Friends credential and database key container were byte-identical. Recognized native containers with an unknown version, wrong scope or corrupt payload were refused without invoking the legacy reader. The production integration and its normal Windows build remain open.
 
-Independent own-device grant issuance still requires an approved rule. Production dependencies, PR, merge, tags and publication each retain their existing approval boundary. Test artifacts and raw logs stay in local work records.
+For temporary rooms, both devices on the same Friends profile must enter with independent grants and explicitly approve synchronization with each other. The isolated Windows Electron and Go Relay runs exercised both confirmations and a native encrypted transfer. A separate three-device run verified that a message awaiting an ordinary one-time prekey appears once in SQLCipher history, survives reopen, and keeps its ID when delivery to two devices begins. The run used independently admitted test devices and a loopback Relay. Verification of the installed client remains open.
+
+Production dependencies, PR, merge, tags and publication each retain their existing approval boundary. Test artifacts and raw logs stay in local work records.

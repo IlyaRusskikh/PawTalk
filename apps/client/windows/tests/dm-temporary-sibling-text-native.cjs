@@ -327,6 +327,7 @@ async function exerciseDelivery({ c, p1, p2, api, episodeId, closers, choiceFor,
 
   const firstText = 'The same queued message is independently delivered to P1 and P2';
   const firstMessageId = id();
+  const timeline = () => c.storage.transaction(tx => tx.readConversationTimeline({ profileId, peerId, nowMs: clock() }));
   assert.deepEqual(await stage(firstMessageId, firstText), { status: 'waiting-for-devices' });
   assert.equal((await queue()).items.length, 0);
   const saved = await pending();
@@ -337,6 +338,10 @@ async function exerciseDelivery({ c, p1, p2, api, episodeId, closers, choiceFor,
   await c.storage.close();
   c.storage = c.open('open');
   assert.deepEqual(await pending(), saved, 'the waiting message survives protected reopen before key publication');
+  const readFirstMessage = async () => (await timeline()).items.filter(item => item.messageId === firstMessageId)
+    .map(item => [item.messageId, item.text, item.sentAtMs, item.deliveryStatus]);
+  const queuedHistory = [[firstMessageId, firstText, saved[0].createdAtMs, 'queued']];
+  assert.deepEqual(await readFirstMessage(), queuedHistory);
   const runPending = () => outbox.processPendingText({ storage: c.storage, profileId, signal, requireCurrent });
   assert.equal((await runPending()).committed, 0);
   assert.equal((await queue()).items.length, 0);
@@ -345,6 +350,7 @@ async function exerciseDelivery({ c, p1, p2, api, episodeId, closers, choiceFor,
   assert.equal((await runPending()).committed, 1);
   assert.deepEqual(await pending(), []);
   assert.equal((await queue()).items.length, 2);
+  assert.deepEqual(await readFirstMessage(), queuedHistory, 'preparing the copies preserves the existing history entry');
   console.log('PASS missing one-time prekey keeps the exact logical message durable across reopen; the normal worker atomically promotes both copies');
   await exerciseText({ c, p1, p2, api, closers, scopeFor, signal, requireCurrent, stage, queue, outbox, profileId, peerId, firstMessageId });
 }
