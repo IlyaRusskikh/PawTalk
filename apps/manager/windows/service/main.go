@@ -86,26 +86,57 @@ func python(ctx context.Context, script string, args ...string) *exec.Cmd {
 }
 
 func selected(root string) (string, error) {
+	return selectWindowsManagerRuntime(root, windowsManagerSelfTest)
+}
+
+func windowsManagerSelfTest(script string) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	output, err := python(ctx, script, "--self-test").Output()
+	return err == nil && strings.TrimSpace(string(output)) == "PawTalk manager protocol 1 OK"
+}
+
+var errWindowsManagerPointerFenced = errors.New("retained Relay deny-policy evidence requires the installed Windows Manager")
+
+func requireWindowsManagerPointerSelection(root string) error {
+	control := filepath.Join(root, "var", "lib", "pawtalk-manager")
+	// Match the Manager's persistent deny-policy records. Either entry
+	// alone is sufficient to block fallback, even if its contents are unreadable.
+	for _, name := range []string{"relay-deny-policy-activated-v1.json", "relay-deny-policy-v1.json"} {
+		if _, err := os.Lstat(filepath.Join(control, name)); err == nil {
+			return errWindowsManagerPointerFenced
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("check retained Relay deny-policy evidence: %w", err)
+		}
+	}
+	return nil
+}
+
+func selectWindowsManagerRuntime(root string, selfTest func(string) bool) (string, error) {
+	if err := requireWindowsManagerPointerSelection(root); err != nil {
+		return "", err
+	}
 	script, e := pointer(root, "current")
 	if os.IsNotExist(e) {
 		if _, err := os.Stat(filepath.Join(root, "var", "lib", "pawtalk-manager", "installed.json")); os.IsNotExist(err) {
 			return filepath.Join(base(), "bootstrap", "manager", "pawtalkctl"), nil
 		}
 	}
-	if e == nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-		defer cancel()
-		output, err := python(ctx, script, "--self-test").Output()
-		if err == nil && strings.TrimSpace(string(output)) == "PawTalk manager protocol 1 OK" {
-			return script, nil
+	if e == nil && selfTest(script) {
+		if err := requireWindowsManagerPointerSelection(root); err != nil {
+			return "", err
 		}
+		return script, nil
 	}
 	previous, err := pointer(root, "previous")
 	if err == nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-		defer cancel()
-		output, check := python(ctx, previous, "--self-test").Output()
-		if check == nil && strings.TrimSpace(string(output)) == "PawTalk manager protocol 1 OK" {
+		if err := requireWindowsManagerPointerSelection(root); err != nil {
+			return "", err
+		}
+		if selfTest(previous) {
+			if err := requireWindowsManagerPointerSelection(root); err != nil {
+				return "", err
+			}
 			directory := filepath.Join(root, "opt", "pawtalk-manager")
 			data, readErr := os.ReadFile(filepath.Join(directory, "previous.json"))
 			if readErr == nil {

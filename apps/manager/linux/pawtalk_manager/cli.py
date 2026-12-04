@@ -2580,6 +2580,10 @@ def main(argv=None):
                 if (args.command != 'manager' or args.action != 'now' or not args.manifest
                         or controller.journal.exists()):
                     raise ValueError('Restore a verified Manager package with Linux Relay support before changing this installation')
+            if ((args.command == 'install' or args.command == 'backup' and args.action == 'restore')
+                    and not controller.state_file.exists()
+                    and release.has_relay_deny_policy_evidence(controller.directory)):
+                raise ValueError('Recover the verified Host installation state before reinstalling or restoring this room')
             if (not WINDOWS and args.command not in ('status', 'doctor', 'health', 'start', 'stop')
                     and controller.relay_recovery.reset_lock_file.exists()):
                 # Holding operation.lock also fences reset startup after this probe.
@@ -2628,6 +2632,9 @@ def main(argv=None):
                     raise ValueError(text('existing',lang))
                 if existing:
                     directory = controller.root/'opt/pawtalk-manager/versions'/controller.state()['managerVersion']
+                    if (not WINDOWS and bundles.linux_relay_state_present(controller)
+                            and not bundles.has_linux_relay_modules(directory/'manager/pawtalk_manager')):
+                        raise ValueError('Restore a verified Manager package with Linux Relay support before changing this installation')
                     bundles.self_test(directory)
                     if not WINDOWS and source.resolve() != (directory/'manager').resolve():
                         release_lock()

@@ -1,4 +1,5 @@
 from source_layout import bundle_source, copy_manager
+from contextlib import redirect_stderr
 import io
 import json
 import os
@@ -11,7 +12,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 sys.path.insert(0,str(Path(__file__).resolve().parents[3]/'apps/manager/linux'))
-from pawtalk_manager import bundles, cli, preflight, release
+from pawtalk_manager import bundles, cli, native, preflight, release
 from pawtalk_manager.config import save
 import controller_test
 
@@ -151,6 +152,123 @@ assert tui_relay_archive_actions(lambda *_: (1, ''), ('checkpoint', 'active', Fa
             self.assertEqual(process.returncode,1)
             self.assertEqual(os.readlink(agent/'current'),'versions/0.1.0')
 
+    @unittest.skipUnless(sys.platform == 'linux' and os.geteuid() == 0, 'Linux root is required for the packaged Manager CLI')
+    def test_launcher_fallback_keeps_the_bridge_fenced_when_only_deny_policy_survives(self):
+        source = Path(__file__).resolve().parents[3]/'apps/manager/linux'
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            agent = root/'opt/pawtalk-manager'
+            bridge = agent/'versions/0.1.0'
+            broken = agent/'versions/0.1.1/manager'
+            copy_manager(bridge)
+            broken.mkdir(parents=True)
+            (broken/'pawtalkctl').write_text('raise RuntimeError("broken controller")')
+            (agent/'current').symlink_to('versions/0.1.1')
+            (agent/'previous').symlink_to('versions/0.1.0')
+            host = root/'var/lib/pawtalk-manager'
+            host.mkdir(parents=True)
+            evidence = host/release.RELAY_DENY_POLICY_MARKER
+            evidence.write_bytes(b'interrupted deny policy publication')
+
+            command = [sys.executable, str(source/'launcher'), '--root', directory, '--no-systemd', '--lang', 'en', 'start']
+            fallback = subprocess.run(command, capture_output=True, timeout=30)
+            self.assertEqual(fallback.returncode, 1)
+            self.assertIn(b'Previous controller restored', fallback.stderr)
+            self.assertEqual(os.readlink(agent/'current'), 'versions/0.1.0')
+
+            refused = subprocess.run(command, capture_output=True, timeout=30)
+            self.assertEqual(refused.returncode, 1)
+            self.assertIn(b'Restore a verified Manager package with Linux Relay support', refused.stderr)
+            self.assertEqual(evidence.read_bytes(), b'interrupted deny policy publication')
+            self.assertFalse((host/'transaction.json').exists())
+
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux signed Manager bundles')
+    def test_deny_policy_alone_blocks_switch_to_a_bridge_only_package(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            controller = controller_test.Controller(root)
+            save(controller.state_file, {'managerVersion': '0.1.0'})
+            destination = root/'legacy-candidate'
+            copy_manager(destination)
+            marker = controller.directory/release.RELAY_DENY_POLICY_FILE
+            marker.write_bytes(b'retained deny policy file')
+            with (patch.object(controller, 'config', return_value={}),
+                  patch.object(bundles, 'stage', return_value=destination),
+                  patch.object(controller.runtime, 'compose') as compose,
+                  patch.object(bundles, 'switch') as switch):
+                with self.assertRaisesRegex(ValueError, 'requires a Manager package with Linux Relay support'):
+                    bundles.activate(controller, {'version': '0.1.1'}, {})
+                compose.assert_not_called()
+                switch.assert_not_called()
+            self.assertEqual(marker.read_bytes(), b'retained deny policy file')
+            self.assertEqual(controller.state()['managerVersion'], '0.1.0')
+
+    def test_retained_policy_requires_windows_installer_for_manager_update(self):
+        with tempfile.TemporaryDirectory() as directory:
+            controller = controller_test.Controller(Path(directory))
+            save(controller.state_file, {'managerVersion': '0.1.0'})
+            marker = controller.directory/release.RELAY_DENY_POLICY_MARKER
+            marker.write_bytes(b'retained')
+            with (patch.object(bundles, 'WINDOWS', True),
+                  patch.object(controller, 'config', return_value={}),
+                  patch.object(native, 'manager_installer_field', return_value='windowsInstaller'),
+                  patch.object(native, 'queue_manager_installer', return_value=True) as installer,
+                  patch.object(bundles, 'stage') as stage,
+                  patch.object(bundles, 'switch') as switch):
+                manifest = {'version': '0.1.1'}
+                with self.assertRaisesRegex(ValueError, 'requires a verified Windows Manager installer'):
+                    bundles.activate(controller, manifest, {})
+                installer.assert_not_called()
+                stage.assert_not_called()
+                switch.assert_not_called()
+                exact_installer = {**manifest, 'windowsInstaller': 'candidate.exe'}
+                self.assertTrue(bundles.activate(controller, exact_installer, {}))
+                installer.assert_called_once_with(controller, exact_installer)
+
+    def test_missing_installation_with_retained_policy_never_hands_off_to_archived_manager(self):
+        with tempfile.TemporaryDirectory() as directory:
+            controller = controller_test.Controller(Path(directory))
+            controller.directory.mkdir(parents=True, exist_ok=True)
+            marker = controller.directory/release.RELAY_DENY_POLICY_MARKER
+            marker.write_bytes(b'retained')
+            for windows in (False, True):
+                for args in (['install'], ['backup', 'restore', 'backup-fixture', '--yes']):
+                    with (self.subTest(windows=windows, args=args), patch.object(cli, 'WINDOWS', windows),
+                          patch.object(cli, 'admin', return_value=True), patch.object(cli, 'protect'),
+                          patch.object(cli, 'Controller', return_value=controller),
+                          patch.object(bundles, 'has_linux_relay_modules', return_value=True),
+                          patch.object(preflight, 'check') as preflight_install,
+                          patch.object(controller, 'snapshot') as snapshot, patch.object(bundles, 'stage') as stage,
+                          patch.object(cli, 'handoff') as handoff, redirect_stderr(io.StringIO()) as errors):
+                        self.assertEqual(cli.main(['--root', directory, '--lang', 'en', *args]), 1)
+                        self.assertIn('Recover the verified Host installation state', errors.getvalue())
+                        preflight_install.assert_not_called()
+                        snapshot.assert_not_called()
+                        stage.assert_not_called()
+                        handoff.assert_not_called()
+            self.assertEqual(marker.read_bytes(), b'retained')
+            self.assertFalse(controller.state_file.exists())
+
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux Manager uses the versioned installer')
+    def test_existing_install_does_not_handoff_to_a_bridge_only_manager(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            controller = controller_test.Controller(root)
+            save(controller.state_file, {'managerVersion': '0.1.0'})
+            destination = root/'opt/pawtalk-manager/versions/0.1.0'
+            copy_manager(destination)
+            marker = controller.directory/release.RELAY_DENY_POLICY_MARKER
+            marker.write_bytes(b'retained')
+            has_modules = bundles.has_linux_relay_modules
+            with (patch.object(cli, 'admin', return_value=True), patch.object(cli, 'Controller', return_value=controller),
+                  patch.object(bundles, 'has_linux_relay_modules', side_effect=lambda package=None: package is None or has_modules(package)),
+                  patch.object(bundles, 'self_test') as self_test,
+                  patch.object(cli, 'handoff') as handoff, redirect_stderr(io.StringIO()) as errors):
+                self.assertEqual(cli.main(['--root', directory, '--lang', 'en', 'install']), 1)
+                self.assertIn('Restore a verified Manager package with Linux Relay support', errors.getvalue())
+                self_test.assert_not_called()
+                handoff.assert_not_called()
+
     @unittest.skipUnless(sys.platform == 'linux', 'Local Relay readers require the Linux Manager')
     def test_packaged_manager_can_read_local_relay_views(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -185,7 +303,7 @@ print(json.dumps({
                 'reset_progress': {'available': True, 'current': None, 'lastConfirmed': None},
             })
 
-    @unittest.skipUnless(os.geteuid() == 0,'CLI administrative path requires root')
+    @unittest.skipUnless(sys.platform == 'linux' and os.geteuid() == 0,'CLI administrative path requires Linux root')
     def test_failed_metadata_check_records_no_payload_or_secret(self):
         import contextlib
         fixture = controller_test.ControllerTests()
@@ -202,7 +320,7 @@ print(json.dumps({
         finally:
             fixture.tearDown()
 
-    @unittest.skipUnless(os.geteuid() == 0,'CLI administrative path requires root')
+    @unittest.skipUnless(sys.platform == 'linux' and os.geteuid() == 0,'CLI administrative path requires Linux root')
     def test_disabled_periodic_performs_no_fetch(self):
         fixture = controller_test.ControllerTests()
         fixture.setUp()

@@ -12,6 +12,10 @@ After activation, the managed launcher enforces a minimum compatible recovery pr
 
 Retained deny-policy files or an interrupted activation preserve the protocol 3 requirement for a managed Community start. If the Host floor exists, the launcher requires an exact qualified Server that meets both limits. If the Host floor is missing, the retained evidence keeps in-place launch closed until the floor can be verified. Checking this fence leaves all Host records intact and grants no Relay access.
 
+The Linux Manager bridge also treats either retained deny-policy record as local Relay state. A legacy package cannot take over that installation through a Manager update or repair. With both the installation record and this evidence present, normal maintenance still uses the established compatibility checks. If only the evidence remains, install and backup restore wait for verified Host recovery before invoking a Manager from a backup or package. Windows uses the shipped controller for supported commands and its signed installer for Manager updates in this state.
+
+The Linux bridge must contain this check before the expanded Manager is installed. The unchanged stable launcher can fall back to a controller that passes its protocol 1 self-test. Recovering a previous installation that still points to a controller predating the check requires separate verified maintenance.
+
 Fault injection must establish behavior on both sides of host preparation, the Server commit and host finalization. Host-process privileges, storage durability, recovery after power loss and the compatibility floor require separate real platform verification. This decision leaves storage engine settings and dependency approvals open.
 
 ## Temporary rooms (В6, В49, В81)

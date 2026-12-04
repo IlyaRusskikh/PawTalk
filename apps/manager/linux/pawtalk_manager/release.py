@@ -131,7 +131,7 @@ def read_relay_provisioning_marker(directory):
     return marker
 
 
-def _has_relay_deny_policy_evidence(directory):
+def has_relay_deny_policy_evidence(directory):
     # Even a partial publication requires recovery. Existence tightens the
     # launcher fence and supplies no authority to open Relay.
     for name in (RELAY_DENY_POLICY_MARKER, RELAY_DENY_POLICY_FILE):
@@ -146,7 +146,7 @@ def _has_relay_deny_policy_evidence(directory):
 def require_legacy_relay_authority(directory, floor):
     """Keep legacy commands closed even when activated policy evidence is lost."""
     if ((floor is not None and floor['minimumProtocol'] >= RELAY_DENY_POLICY_PROTOCOL)
-            or _has_relay_deny_policy_evidence(directory)):
+            or has_relay_deny_policy_evidence(directory)):
         raise ValueError('This Relay requires the negotiated deny policy bridge')
 
 
@@ -172,7 +172,7 @@ def require_compatible_relay_server(directory, state, *, windows):
         # A stale backup can neither authorize startup nor clear an existing floor.
         installed = read_relay_installation(directory)
         if (read_relay_provisioning_marker(directory) is not None
-                or _has_relay_deny_policy_evidence(directory)
+                or has_relay_deny_policy_evidence(directory)
                 or state.get('relayRecoveryActivated', False) is not False
                 or 'relayRoomRestoreOperation' in state
                 or 'relayRoomRestoreOperation' in (installed or {})
@@ -185,7 +185,7 @@ def require_compatible_relay_server(directory, state, *, windows):
 
 def require_relay_community_artifact(directory, floor, state, *, windows):
     """Apply the retained policy fence to an already validated Host floor."""
-    if floor['minimumProtocol'] < RELAY_DENY_POLICY_PROTOCOL and _has_relay_deny_policy_evidence(directory):
+    if floor['minimumProtocol'] < RELAY_DENY_POLICY_PROTOCOL and has_relay_deny_policy_evidence(directory):
         floor = floor | {'minimumProtocol': RELAY_DENY_POLICY_PROTOCOL}
     require_relay_recovery_artifact(floor, state, windows=windows)
 
