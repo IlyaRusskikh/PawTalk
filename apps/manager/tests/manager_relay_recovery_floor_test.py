@@ -78,6 +78,34 @@ class RecoveryFloorTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'protocol floor'):
                 self.check()
 
+    def test_retained_deny_policy_prevents_ordinary_launch_below_its_protocol(self):
+        artifacts = {'compose': {self.digest: 2}, 'windows': {self.archive: 2}}
+        with patch.object(recovery, 'RELAY_RECOVERY_ARTIFACTS', artifacts):
+            for name in (recovery.RELAY_DENY_POLICY_MARKER, recovery.RELAY_DENY_POLICY_FILE):
+                evidence = self.control / name
+                evidence.write_bytes(b'partial or restored policy evidence')
+                try:
+                    for windows in (False, True):
+                        with self.subTest(evidence=name, windows=windows, floor='missing'):
+                            with self.assertRaisesRegex(ValueError, 'Missing Relay recovery floor'):
+                                self.check(windows=windows)
+                        with self.subTest(evidence=name, windows=windows, floor='old'):
+                            self.write_floor(protocol=2)
+                            restored_floor = self.floor.read_bytes()
+                            platform, digest = ('windows', self.archive) if windows else ('compose', self.digest)
+                            try:
+                                with self.assertRaisesRegex(ValueError, 'protocol floor'):
+                                    self.check(windows=windows)
+                                artifacts[platform][digest] = 3
+                                self.check(windows=windows)
+                                self.assertEqual(self.floor.read_bytes(), restored_floor)
+                                self.assertEqual(evidence.read_bytes(), b'partial or restored policy evidence')
+                            finally:
+                                self.floor.unlink()
+                                artifacts[platform][digest] = 2
+                finally:
+                    evidence.unlink()
+
     def test_windows_provision_uses_qualified_installed_genesis_command_before_writing_floor(self):
         state = dict(self.state, version='0.16.1')
         manager = controller.Controller(self.root, runtime=native.NativeRuntime(self.root))
@@ -348,6 +376,32 @@ class RecoveryFloorTests(unittest.TestCase):
                     native.serve(self.root)
                 verify.assert_not_called()
                 spawn.assert_not_called()
+
+    def test_retained_policy_fences_compose_and_windows_before_launch(self):
+        selected = self.control / 'runtime.json'
+        selected.write_text(json.dumps(dict(state=self.state, config={})), encoding='utf-8')
+        (self.control / recovery.RELAY_DENY_POLICY_MARKER).write_bytes(b'interrupted policy publication')
+        windows = native.NativeRuntime(self.root)
+        compose = runtime.Runtime(self.root / 'compose.server.yaml', self.control)
+        artifacts = {'compose': {self.digest: 2}, 'windows': {self.archive: 2}}
+        with (patch.object(recovery, 'RELAY_RECOVERY_ARTIFACTS', artifacts),
+              patch.object(windows, 'check_volume') as volume,
+              patch.object(native.NativeRuntime, 'verify_image') as verify,
+              patch.object(native.subprocess, 'Popen') as spawn,
+              patch.object(runtime.subprocess, 'run') as docker):
+            for floor, error in ((None, 'Missing Relay recovery floor'), (2, 'protocol floor')):
+                with self.subTest(floor=floor):
+                    if floor is not None:
+                        self.write_floor(protocol=floor)
+                    for launch in (lambda: windows.prepare(self.state, {}), lambda: native.serve(self.root),
+                                   lambda: compose.start(self.state, {}), lambda: compose.compose(self.state, {}, 'restart', 'server')):
+                        with self.assertRaisesRegex(ValueError, error):
+                            launch()
+            volume.assert_not_called()
+            verify.assert_not_called()
+            spawn.assert_not_called()
+            docker.assert_not_called()
+        self.assertEqual(json.loads(selected.read_text())['state'], self.state)
 
     @contextmanager
     def relay_launch_fixture(self):

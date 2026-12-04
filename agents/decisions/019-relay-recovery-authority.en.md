@@ -10,6 +10,8 @@ If authority freshness cannot be verified after restoration, put Relay in quaran
 
 After activation, the managed launcher enforces a minimum compatible recovery protocol. It refuses to start a Relay-unaware Server in place. Disabling Relay does not clear this requirement. The guarantee covers rollback of Server data when independent host evidence survives and is authenticated. An undetected rollback or clone of all local evidence remains possible without an independent witness.
 
+Retained deny-policy files or an interrupted activation preserve the protocol 3 requirement for a managed Community start. If the Host floor exists, the launcher requires an exact qualified Server that meets both limits. If the Host floor is missing, the retained evidence keeps in-place launch closed until the floor can be verified. Checking this fence leaves all Host records intact and grants no Relay access.
+
 Fault injection must establish behavior on both sides of host preparation, the Server commit and host finalization. Host-process privileges, storage durability, recovery after power loss and the compatibility floor require separate real platform verification. This decision leaves storage engine settings and dependency approvals open.
 
 ## Temporary rooms (В6, В49, В81)

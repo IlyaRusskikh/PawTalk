@@ -278,6 +278,14 @@ class WindowsRelayCandidateTests(unittest.TestCase):
             with patch.dict(release.RELAY_RECOVERY_ARTIFACTS['windows'], {state['windows']['sha256']: 0}):
                 with self.assertRaisesRegex(ValueError, 'protocol floor'):
                     launch()
+            policy_evidence = control/release.RELAY_DENY_POLICY_MARKER
+            policy_evidence.write_bytes(b'interrupted policy publication')
+            try:
+                with patch.dict(release.RELAY_RECOVERY_ARTIFACTS['windows'], {state['windows']['sha256']: 2}):
+                    with self.assertRaisesRegex(ValueError, 'protocol floor'):
+                        launch()
+            finally:
+                policy_evidence.unlink()
             marker = json.loads(self.creation.read_text())
             self.creation.write_text(json.dumps({**marker, 'restoreOperation': 'b' * 64}))
             with self.assertRaisesRegex(ValueError, 'does not match the selected volume'):

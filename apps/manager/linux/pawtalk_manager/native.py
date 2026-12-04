@@ -17,7 +17,7 @@ from .config import atomic, save, source_file, validate
 from .platforms import host, admin, protect, secure
 from .release import (
     REPO, _read_relay_file, _read_relay_record, fetch, read_relay_installation, read_relay_recovery_floor,
-    require_compatible_relay_server, require_relay_recovery_artifact,
+    require_compatible_relay_server, require_relay_community_artifact, require_relay_recovery_artifact,
 )
 
 
@@ -770,7 +770,7 @@ def _qualified_recovered_community(runtime, expected_operation, decimal_fence):
             or any(not _relay_observation_matches(authority[key], r'[a-f0-9]{64}') for key in ('relayId', 'generation'))):
         raise ValueError('Windows recovered Community requires a quarantined Relay authority')
     _relay_authority_head(authority['committed'])
-    require_relay_recovery_artifact(floor, installed, windows=True)
+    require_relay_community_artifact(control, floor, installed, windows=True)
     receipt = controller._relay_restore_for_reset(installed, authority['relayId'], authority['generation'], None)
     if receipt is None or receipt['image'] != installed['image']:
         raise ValueError('Missing exact completed Windows recovered Community receipt')
