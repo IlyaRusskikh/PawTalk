@@ -139,6 +139,14 @@ class RelayDenyPolicy:
             raise ValueError('Relay deny policy reset requires a new generation')
         return self._prepare(previous_generation, predecessor, generation, successor, policy_digest, None)
 
+    def _staged_reset_rows_locked(self, previous_generation, predecessor, generation, successor, policy_digest):
+        state = self._read()
+        proposed = {'generation': generation, 'head': successor, 'policyDigest': policy_digest, 'change': None}
+        if (state['generation'] != previous_generation or state['head'] != predecessor or
+                state['pending'] != proposed or generation == previous_generation):
+            raise ValueError('Missing exact staged Relay deny policy')
+        return self._pending_rows(state, proposed)
+
     def _prepare(self, previous_generation, predecessor, generation, successor, policy_digest, change):
         predecessor, successor = _relay_authority_head(predecessor), _relay_authority_head(successor)
         if type(change) is dict:
