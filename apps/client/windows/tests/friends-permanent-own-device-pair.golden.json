@@ -1,0 +1,95 @@
+{
+  "nowMs": 1800000000000,
+  "terms": {
+    "relayId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "generationId": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "profileId": "7f48e899be007efb85106e9ae339761df25daafe7671e7fa434f3d7b653855e9",
+    "deviceIds": [
+      "3097e2dee2cb4a34b53840cdb705aed71067c36f68db0e0f559c3f3fa043315f",
+      "9a92d2b54a9a5402de3e65a07a5cb12a8dc6758bd8e8c2ec459563d6b2c081c4"
+    ],
+    "category": "shared-unpin",
+    "rosterHead": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "grantId": "golden-operator-grant",
+    "nonce": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+    "permissionRevisions": [
+      3,
+      17
+    ],
+    "expiresAtMs": 1800000120000,
+    "confirmUntilMs": 1800000030000
+  },
+  "access": {
+    "serverId": "11111111111111111111111111111111",
+    "cutoverDigest": "2222222222222222222222222222222222222222222222222222222222222222",
+    "relayId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "generationId": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "originalProfileId": "7db0b01f39d179aacf7b03dbd7dd9d71f641598bed40fb9839d3c1e1117e666f",
+    "effectiveProfileId": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+    "deviceId": "b14705888f4a68391a09aa5968dd25d16c3bba7bb3b6d15bf354d8dcaae85a47",
+    "scopes": 7,
+    "head": {
+      "revision": 9,
+      "operation": "3333333333333333333333333333333333333333333333333333333333333333",
+      "digest": "4444444444444444444444444444444444444444444444444444444444444444"
+    },
+    "observedAtMs": 1800000000000
+  },
+  "approvalDigest": "5f07165807b316c28cf10ff0fb9ca9c19c30ef9e0f4267fbc3a3241282f5c10a",
+  "publicKeys": {
+    "devices": [
+      "IVL40Zt5HSRFMkLhXy6rbLfP-ntqXtMAl5YOBpiB2xI",
+      "25lf4lFp0UHKubu6krqgH58uHs599MsqwFGQ83_MH50"
+    ],
+    "operator": "11l5O7wTooGagnx2rbb7qKSa7gB_SfLQmS2ZuCWtLEg"
+  },
+  "issue": {
+    "serverId": "11111111111111111111111111111111",
+    "cutoverDigest": "2222222222222222222222222222222222222222222222222222222222222222",
+    "relayId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "generationId": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "originalProfileId": "7db0b01f39d179aacf7b03dbd7dd9d71f641598bed40fb9839d3c1e1117e666f",
+    "effectiveProfileId": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+    "deviceId": "b14705888f4a68391a09aa5968dd25d16c3bba7bb3b6d15bf354d8dcaae85a47",
+    "headRevision": 9,
+    "headOperation": "3333333333333333333333333333333333333333333333333333333333333333",
+    "headDigest": "4444444444444444444444444444444444444444444444444444444444444444",
+    "operationId": "5555555555555555555555555555555555555555555555555555555555555555",
+    "profileId": "7f48e899be007efb85106e9ae339761df25daafe7671e7fa434f3d7b653855e9",
+    "firstDeviceId": "3097e2dee2cb4a34b53840cdb705aed71067c36f68db0e0f559c3f3fa043315f",
+    "secondDeviceId": "9a92d2b54a9a5402de3e65a07a5cb12a8dc6758bd8e8c2ec459563d6b2c081c4",
+    "firstRevision": 3,
+    "secondRevision": 17,
+    "validUntilMs": 1800000020000,
+    "category": "shared-unpin",
+    "rosterHead": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "grantId": "golden-operator-grant",
+    "nonce": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+    "expiresAtMs": 1800000120000,
+    "confirmUntilMs": 1800000030000,
+    "firstConfirmation": "l7otxcb78yyqJtWvQtvPH1Iz7Mumj3kFx4vYaka_RybWKWqLrY6Hbdr2v3m4Zr_rMgDmiUoVoQuQVChpINJ0CA",
+    "secondConfirmation": "nRgFZvcWnH8IK1X2ALTcTvPhZh5pl-hG-G7LrONY2W74f_HbfR083Hk0TdUnyw1mDOQGFRDhOH5sRmBBRBYtBQ",
+    "signature": "5wiX-OcBL0uv_JEZrx6Bs3rGQ-0MZ30XFBhuOBWvc1TRE6w5c6inxudmLq9L7U__YOeEFQOrPPCegEGNRA5ZCQ"
+  },
+  "revoke": {
+    "serverId": "11111111111111111111111111111111",
+    "cutoverDigest": "2222222222222222222222222222222222222222222222222222222222222222",
+    "relayId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "generationId": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "originalProfileId": "7db0b01f39d179aacf7b03dbd7dd9d71f641598bed40fb9839d3c1e1117e666f",
+    "effectiveProfileId": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+    "deviceId": "b14705888f4a68391a09aa5968dd25d16c3bba7bb3b6d15bf354d8dcaae85a47",
+    "headRevision": 10,
+    "headOperation": "5555555555555555555555555555555555555555555555555555555555555555",
+    "headDigest": "6666666666666666666666666666666666666666666666666666666666666666",
+    "operationId": "7777777777777777777777777777777777777777777777777777777777777777",
+    "profileId": "7f48e899be007efb85106e9ae339761df25daafe7671e7fa434f3d7b653855e9",
+    "firstDeviceId": "3097e2dee2cb4a34b53840cdb705aed71067c36f68db0e0f559c3f3fa043315f",
+    "secondDeviceId": "9a92d2b54a9a5402de3e65a07a5cb12a8dc6758bd8e8c2ec459563d6b2c081c4",
+    "firstRevision": 4,
+    "secondRevision": 18,
+    "validUntilMs": 1800000021000,
+    "approvalDigest": "5f07165807b316c28cf10ff0fb9ca9c19c30ef9e0f4267fbc3a3241282f5c10a",
+    "signature": "LxdFNaKxhjrM8EMikDB8FHsNHC_-w16DsAQt9kJXu-ZhgY6FaqauPBRr-DbDy1iV-o3ePuXCMJBj-31MB9Q2Bg"
+  }
+}

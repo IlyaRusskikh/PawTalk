@@ -14,6 +14,7 @@ const { signFriendsReadReceiptCapability, maxFriendsReadReceiptCapabilityLifetim
 const { signFriendsSignalPreKeyProof } = require('./friends-signal-prekey.cjs');
 const { readTemporaryOwnDeviceConsentOffer, temporaryOwnDeviceConsentConfirmFrame } =
   require('./friends-temporary-own-device-consent.cjs');
+const { preparePermanentOwnDeviceConfirmation } = require('./friends-permanent-own-device-pair.cjs');
 const { readDMLocalSignalPublicKey } = require('./dm-signal-binding.cjs');
 const { issueRosterWriterTransfer, acceptRosterWriterTransfer, rosterWriterAuthorityId, rosterWriterFenced } =
   require('./friends-roster-writer-transfer.cjs');
@@ -435,6 +436,28 @@ class FriendsDeviceIdentity {
         if (!Number.isSafeInteger(now) || now < startedAt || now >= checked.challengeExpiresAtMs ||
             typeof requireCurrent !== 'function' || requireCurrent() !== true) return null;
         return sign(null, frame, key).toString('base64url');
+      });
+    });
+  }
+
+  async signPermanentOwnDeviceConfirmation({ terms, expected, reviewedDigest, withCurrent, clock = Date.now, signal }) {
+    signal?.throwIfAborted();
+    if (typeof withCurrent !== 'function') return null;
+    const startedAt = clock();
+    const prepared = preparePermanentOwnDeviceConfirmation(terms, { expected, reviewedDigest, nowMs: startedAt });
+    if (!prepared) return null;
+    const { profileId } = prepared.terms;
+    const { deviceId } = expected;
+    return this.#use(profileId, (_slot, key) => {
+      signal?.throwIfAborted();
+      if (!key || publicIdentity(profileId, key).deviceId !== deviceId) return null;
+      return withCurrent(requireCurrent => {
+        signal?.throwIfAborted();
+        const now = clock();
+        if (!Number.isSafeInteger(now) || now < startedAt || now >= prepared.terms.confirmUntilMs ||
+            typeof requireCurrent !== 'function' || requireCurrent() !== true) return null;
+        const signature = sign(null, prepared.frame, key).toString('base64url');
+        return Object.freeze({ deviceId, digest: prepared.digest, signature });
       });
     });
   }

@@ -19,6 +19,8 @@ const { relayOperatorView, relayOperatorUsersView, relayOperatorUsersManage, rel
   readRelayOperatorAccess, readRelayOperatorPage, readRelayOperatorProfileStatus, prepareRelayOperatorAction,
   readRelayOperatorHealth, readRelayOperatorAudit, readRelayOperatorProfileDetails, readRelayOperatorGrantPolicy,
   prepareRelayOperatorGrantPolicy } = require('./protected-relay-operator.cjs');
+const { preparePermanentOwnDevicePairOperatorAction, readPermanentOwnDevicePairOperatorReceipt } =
+  require('./friends-permanent-own-device-pair.cjs');
 const { rosterPublicationWire, readSignedRosterDevice } = require('./dm-roster-reader.cjs');
 const { friendsProfileIdForRoot } = require('./friends-root-public.cjs');
 const { mediaEndpoint } = require('./media-endpoint.cjs');
@@ -2518,13 +2520,13 @@ class MembershipClient {
     return saved;
   }
 
-  async #relayOperatorRequest(connection, operation, input, requireCurrent) {
+  async #relayOperatorRequest(connection, operation, input, requireCurrent, signal) {
     const saved = this.#relayOperatorSession(connection);
     if (!requireCurrent()) throw failure('NOT_CONNECTED');
     const response = await this.fetchJSON(saved.base, '/api/v3/relay/operator/' + operation, {
       method: input === undefined ? 'GET' : 'POST',
       body: input === undefined ? undefined : JSON.stringify(input),
-      fingerprint: saved.fingerprint, headers: { Authorization: 'Bearer ' + saved.token },
+      fingerprint: saved.fingerprint, headers: { Authorization: 'Bearer ' + saved.token }, operationSignal: signal,
     });
     if (!requireCurrent() || this.#relayOperatorSession(connection) !== saved) throw failure('NOT_CONNECTED');
     return response;
@@ -2709,6 +2711,45 @@ class MembershipClient {
     if (!validRelayHostHead(receipt) || receipt.revision !== fresh.head.revision + 1 || receipt.operation !== operationId) {
       throw failure('INVALID_API_RESPONSE');
     }
+  }
+
+  // Only a trusted, current review may call this scoped signer. The normal
+  // grant management and renderer APIs do not expose this operation.
+  async changeProtectedRelayOwnDevicePair(connection, reviewedAccess, review, { operationId, requireCurrent, signal } = {}) {
+    if (!(signal instanceof AbortSignal) || typeof requireCurrent !== 'function' ||
+        signal.aborted || requireCurrent() !== true) throw failure('NOT_CONNECTED');
+    const openedAt = Date.now();
+    const prepared = preparePermanentOwnDevicePairOperatorAction(reviewedAccess, review, operationId, openedAt);
+    if (!prepared) throw failure('INVALID_INPUT');
+    const { body } = prepared;
+    let observedAt = openedAt;
+    const current = () => {
+      const now = Date.now();
+      if (signal.aborted || requireCurrent() !== true || !Number.isSafeInteger(now) || now < observedAt || now >= body.validUntilMs) return false;
+      observedAt = now;
+      return true;
+    };
+    const session = this.#relayOperatorSession(connection);
+    const raw = await this.#relayOperatorRequest(connection, 'access', undefined, current, signal);
+    const fresh = readRelayOperatorAccess(raw?.result, connection);
+    if (!fresh || !hasRelayOperatorScope(fresh, relayOperatorView | relayOperatorUsersView | relayOperatorUsersManage)) {
+      throw failure('RELAY_OPERATOR_DENIED');
+    }
+    const predecessor = { revision: body.headRevision, operation: body.headOperation, digest: body.headDigest };
+    const replaying = fresh.head.revision === predecessor.revision + 1 && fresh.head.operation === operationId;
+    if (!sameRelayOperator(body, fresh) || (!sameRelayHostHead(predecessor, fresh.head) && !replaying)) {
+      throw failure('RELAY_OPERATOR_HEAD_CHANGED');
+    }
+    const saved = await this.credentials.load('pawtalk:identity:v2', { required: true });
+    if (!saved) throw failure('NOT_CONNECTED');
+    const local = readMembershipIdentity(saved);
+    if (!current() || this.#relayOperatorSession(connection) !== session || local.deviceId !== fresh.deviceId ||
+        local.profileId !== fresh.originalProfileId || session.expiresAt < body.validUntilMs) throw failure('RELAY_PREVIEW_EXPIRED');
+    const signature = sign(null, prepared.frame, local.device).toString('base64url');
+    const rawReceipt = await this.#relayOperatorRequest(connection, prepared.path, { ...body, signature }, current, signal);
+    const receipt = readPermanentOwnDevicePairOperatorReceipt(rawReceipt, prepared);
+    if (!receipt || (replaying && !sameRelayHostHead(receipt.head, fresh.head))) throw failure('INVALID_API_RESPONSE');
+    return receipt;
   }
 
   async readProtectedAudit(connection, before) {
