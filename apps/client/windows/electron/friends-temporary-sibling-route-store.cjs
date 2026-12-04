@@ -113,6 +113,35 @@ async function readTemporarySiblingReactivationRouteFromTransaction(tx, { storag
   return matchesPair(route, snapshot, nowMs) ? route : null;
 }
 
+async function listTemporarySiblingRenewalsFromTransaction(tx, { storage, localProfileId, localDeviceId, serverId, nowMs }) {
+  if (![localProfileId, localDeviceId].every(value => identifier(value)) || !positive(nowMs) ||
+      (serverId !== undefined && !identifier(serverId, 32))) return [];
+  const routes = await readRoutes(tx, localProfileId);
+  const pairs = new FriendsPairStore({ storage, localProfileId });
+  const snapshots = new Map();
+  const selected = new Map();
+  for (const route of routes) {
+    if (route.localDeviceId !== localDeviceId || (serverId && route.temporaryRoom.serverId !== serverId)) continue;
+    const approval = await readTemporarySiblingApproval(tx, route, nowMs);
+    const pending = approval?.offer.routeExpiresAtMs > nowMs;
+    if (!serverId && !pending) continue;
+    if (!snapshots.has(route.peerProfileId)) {
+      snapshots.set(route.peerProfileId, await pairs.readPairFromTransaction(tx, localProfileId, route.peerProfileId));
+    }
+    if (!matchesPair(route, snapshots.get(route.peerProfileId), nowMs)) continue;
+    const key = [route.temporaryRoom.serverId, route.peerProfileId, route.peerDeviceId].join('.');
+    const prior = selected.get(key);
+    if (prior?.ambiguous) continue;
+    if (prior && !roomFields.every(field => route.temporaryRoom[field] === prior.route.temporaryRoom[field])) {
+      // The room ID alone cannot distinguish multiple saved authorities.
+      selected.set(key, { ambiguous: true });
+    } else if (!prior || (prior.route.sendRevision < route.sendRevision && prior.route.receiveRevision < route.receiveRevision)) {
+      selected.set(key, { route, pending: Boolean(pending) });
+    }
+  }
+  return [...selected.values()].filter(entry => !entry.ambiguous);
+}
+
 // Only the protected renewal writer supplies the live lookup for the exact
 // locally approved offer. A scope cut and the new route become visible together.
 async function replaceTemporarySiblingRouteFromTransaction(tx, { storage, predecessor, successor, nowMs }) {
@@ -199,5 +228,6 @@ async function saveTemporarySiblingRouteFromTransaction(tx, { storage, verified,
 }
 
 module.exports = { listCurrentTemporarySiblingRoutesFromTransaction, listHistoricalTemporarySiblingRoutesFromTransaction,
-  readTemporarySiblingReactivationRouteFromTransaction, replaceTemporarySiblingRouteFromTransaction, listRetiredTemporarySiblingRoutesFromTransaction,
+  readTemporarySiblingReactivationRouteFromTransaction, listTemporarySiblingRenewalsFromTransaction,
+  replaceTemporarySiblingRouteFromTransaction, listRetiredTemporarySiblingRoutesFromTransaction,
   settleRetiredTemporarySiblingRouteFromTransaction, saveTemporarySiblingRouteFromTransaction };

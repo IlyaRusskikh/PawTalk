@@ -27,6 +27,7 @@ const clearListeners = new Set();
 const privacyClear = () => clearListeners.forEach(clear => clear());
 let syncState = 'off', syncStatus = 'ready', deviceName = 'Мой ноутбук', completeSyncList, holdSyncList = false, finishApproval;
 let confirmRevoke = false;
+let renewalPending = false, finishRenewal;
 let language = 'ru';
 window.desktop = {
   getLanguage: async () => language,
@@ -77,6 +78,14 @@ window.desktop = {
   approveTemporaryFriendsRelationship: async (room, source, target) => {
     calls.push(['friend-confirm', room, source, target]);
     return { status: 'waiting' };
+  },
+  listTemporaryFriendsDeliveryRenewals: async room => {
+    calls.push(['renewals', room]);
+    return { status: 'ready', routes: [{ peerId: peer, peerDeviceId: syncPeer, pending: renewalPending }] };
+  },
+  renewTemporaryFriendsDelivery: (room, target, device) => {
+    calls.push(['renew', room, target, device]);
+    return new Promise(resolve => { finishRenewal = () => { renewalPending = true; resolve({ status: 'waiting' }); }; });
   },
   onFriendsHistoryCleared(clear) { clearListeners.add(clear); return () => { clearListeners.delete(clear); }; },
 };
@@ -195,14 +204,28 @@ async function exercise() {
   await wait(() => visible('Ожидается подтверждение контакта в этой комнате.'), 'The waiting friendship confirmation was not shown');
   check(hasCall('friend-confirm', serverId, syncPeer, peer), 'Friend approval lost the room, contact or source device');
 
+  check(!hasCall('renewals', serverId), 'Private delivery candidates loaded before the user asked');
+  await click('Проверить подключения в комнате');
+  await click('Проверить доставку');
+  check(hasCall('renew', serverId, peer, syncPeer), 'Delivery recovery lost the room or exact device pair');
+  window.dispatchEvent(new Event('blur'));
+  privacyClear();
+  await wait(() => !button('Проверить доставку'), 'Delivery candidate remained visible after blur');
+  window.dispatchEvent(new Event('focus'));
+  finishRenewal();
+  await wait(() => visible('На втором устройстве тоже потребуется подтверждение.'), 'The native dialog return did not refresh the pending approval');
+  renewalPending = false;
+  await wait(() => !visible('На втором устройстве тоже потребуется подтверждение.'), 'Completed or expired approval did not refresh', 8_000);
+
   holdSyncList = true;
-  await click(refreshSync);
+  await click(showSync);
   await wait(() => completeSyncList, 'Did not start protected list request');
   render(true, undefined, anotherRoom);
   completeSyncList();
   await wait(() => button(showSync), 'Changing room carried over the old room state');
   check(!visible(deviceName) && !button(approveSync) && !hasCall('sync-list', anotherRoom), 'Old room response reached the new room');
   check(!button(confirmFriend) && !hasCall('friends-from-device', anotherRoom), 'The new room inherited a private friendship candidate');
+  check(!button('Проверить доставку') && !hasCall('renewals', anotherRoom), 'A different room inherited the delivery recovery candidate');
   holdSyncList = false;
   syncStatus = 'unavailable';
   await click(showSync);
@@ -221,6 +244,7 @@ async function exercise() {
   await click('Show devices for sync');
   await wait(() => button('Allow sync'), 'Room sync actions are not localized');
   check(button('Find friends from another device'), 'Finding synced friends is not localized');
+  check(button('Check connections in this room'), 'Delivery recovery is not localized');
   render(false);
   check(!button(issue) && !document.querySelector('form'), 'Locked Friends left contact actions visible');
   check(!visible(deviceName) && !button('Show devices for sync'), 'Locked Friends left room sync visible');

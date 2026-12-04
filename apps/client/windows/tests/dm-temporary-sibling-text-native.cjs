@@ -35,10 +35,14 @@ const { stageTemporaryAcceptedConsentFromTransaction, listTemporaryConsentsFromT
   saveTemporaryConsentFromTransaction } = require('../electron/friends-temporary-consent.cjs');
 const { createNativeTemporaryDirectRoute } = require('../electron/friends-native-temporary-direct-route.cjs');
 const { createNativeTemporarySiblingConsent, readNativeTemporarySiblingConsent } = require('../electron/friends-native-temporary-sibling-consent.cjs');
+const { createNativeTemporarySiblingReactivation } = require('../electron/friends-native-temporary-sibling-reactivation.cjs');
+const { registerTemporarySiblingRenewalIPC } = require('../electron/friends-temporary-sibling-renewal-ipc.cjs');
+const { readTemporarySiblingApproval } = require('../electron/friends-temporary-sibling-reactivation.cjs');
 const { createNativeTemporaryFriendsConsent } = require('../electron/friends-native-temporary-consent.cjs');
 const { processTemporaryFriendsConsents } = require('../electron/friends-temporary-consent-worker.cjs');
 const { createTemporarySiblingRevoker } = require('../electron/friends-temporary-sibling-revocation.cjs');
-const { listRetiredTemporarySiblingRoutesFromTransaction } = require('../electron/friends-temporary-sibling-route-store.cjs');
+const { listRetiredTemporarySiblingRoutesFromTransaction,
+  readTemporarySiblingReactivationRouteFromTransaction } = require('../electron/friends-temporary-sibling-route-store.cjs');
 const { createTemporarySiblingReceiptReconciler } = require('../electron/friends-temporary-sibling-receipt.cjs');
 const { createTemporarySiblingDispatcher } = require('../electron/friends-temporary-sibling-dispatch.cjs');
 const { createNativeTemporarySiblingSignalBootstrap, publishTemporarySiblingSignalPreKey,
@@ -47,7 +51,8 @@ const { createNativeFriendsDirectOutbox } = require('../electron/friends-native-
 const { createTemporaryFriendsDirectInbox } = require('../electron/friends-temporary-direct-inbox.cjs');
 const { bindTemporaryFriendsDelivery } = require('../electron/friends-temporary-direct-delivery.cjs');
 const { listPendingFriendsTextFromTransaction } = require('../electron/friends-pending-text.cjs');
-const { listStagedOutgoingDMText, readOutgoingDMTextEvidenceFromTransaction } = require('../electron/dm-outgoing-text.cjs');
+const { listStagedOutgoingDMText, readOutgoingDMTextEvidenceFromTransaction,
+  readStagedOutgoingDMTextFromTransaction } = require('../electron/dm-outgoing-text.cjs');
 const { processRelayOutboxPage } = require('../electron/dm-relay-delivery.cjs');
 
 const clock = Date.now;
@@ -118,6 +123,8 @@ async function openParty(name, manifest, native, api) {
 
 async function exercise() {
   const input = JSON.parse(readFileSync(0, 'utf8'));
+  const reactivation = input.reactivation === true;
+  assert.ok(!reactivation || !recoverReceipt, 'reactivation drops only the committed vote response');
   const { origin, dialOrigin, certPem, tlsFingerprint, serverId, cutoverDigest, anchorDigest, relayId, generationId } = input;
   assert.equal(new URL(dialOrigin).hostname, '127.0.0.1');
   assert.equal(new URL(dialOrigin).protocol, 'https:');
@@ -195,7 +202,7 @@ async function exercise() {
     assert.deepEqual(states, ['ready', 'ready'], 'stock P1-P2 workers must establish Signal over the real Relay');
     console.log('PASS native own-device workers established the P1-P2 session over real HTTPS');
     const stopRuntimes = () => Promise.all(runtimes.map(({ worker }) => worker.stop()));
-    await exerciseDelivery({ c, p1, p2, api, episodeId, closers, choiceFor, scopeFor, signal, requireCurrent, serverId, stopRuntimes });
+    await exerciseDelivery({ c, p1, p2, api, episodeId, closers, choiceFor, scopeFor, signal, requireCurrent, serverId, stopRuntimes, reactivation });
     await exerciseClosure({ c, p1, p2, episodeId, runtimes, closedNotifications, signal, requireCurrent });
   } finally {
     controller.abort();
@@ -250,7 +257,7 @@ async function exerciseClosure({ c, p1, p2, episodeId, runtimes, closedNotificat
   console.log('PASS stock own-device propagation closes the accepted episode on P2 and both exact temporary Relay routes are revoked');
 }
 
-async function exerciseDelivery({ c, p1, p2, api, episodeId, closers, choiceFor, scopeFor, signal, requireCurrent, serverId, stopRuntimes }) {
+async function exerciseDelivery({ c, p1, p2, api, episodeId, closers, choiceFor, scopeFor, signal, requireCurrent, serverId, stopRuntimes, reactivation }) {
   async function openSync(party, role) {
     const scope = choiceFor(party);
     const selected = await readTemporaryOwnDeviceSelection(scope);
@@ -348,19 +355,23 @@ async function exerciseDelivery({ c, p1, p2, api, episodeId, closers, choiceFor,
   const runPending = () => outbox.processPendingText({ storage: c.storage, profileId, signal, requireCurrent });
   assert.equal((await runPending()).committed, 0);
   assert.equal((await queue()).items.length, 0);
-  assert.equal(await publishTemporarySiblingSignalPreKey({ ...p2.terms, storage: p2.storage,
-    temporaryRoom: p2.room, ...p2.local, rosterHead: p2.rosterHead, signal, requireCurrent, lifetimeMs: 30_000, slots: 1 }), true);
+  const publishPreKey = lifetimeMs => publishTemporarySiblingSignalPreKey({ ...p2.terms, storage: p2.storage,
+    temporaryRoom: p2.room, ...p2.local, rosterHead: p2.rosterHead, signal, requireCurrent, lifetimeMs, slots: 1 });
+  const lifetimeMs = reactivation ? 8_000 : 30_000;
+  assert.equal(await publishPreKey(lifetimeMs), true);
+  const publishedBy = clock();
   assert.equal((await runPending()).committed, 1);
   assert.deepEqual(await pending(), []);
   assert.equal((await queue()).items.length, 2);
   assert.deepEqual(await readFirstMessage(), queuedHistory, 'preparing the copies preserves the existing history entry');
   console.log('PASS missing one-time prekey keeps the exact logical message durable across reopen; the normal worker atomically promotes both copies');
-  await exerciseText({ c, p1, p2, api, closers, scopeFor, signal, requireCurrent, stage, queue, outbox, profileId, peerId, firstMessageId });
+  await exerciseText({ c, p1, p2, api, closers, scopeFor, signal, requireCurrent, stage, queue, outbox, profileId, peerId, firstMessageId,
+    renewal: reactivation ? { allocationExpiresBy: publishedBy + lifetimeMs, publishPreKey } : null });
 }
 
-async function exerciseText({ c, p1, p2, api, closers, scopeFor, signal, requireCurrent, stage, queue, outbox, profileId, peerId, firstMessageId }) {
+async function exerciseText({ c, p1, p2, api, closers, scopeFor, signal, requireCurrent, stage, queue, outbox, profileId, peerId, firstMessageId, renewal }) {
   const rooms = [c, p1, p2];
-  const pollers = await Promise.all(rooms.map(async party => {
+  async function openPoller(party) {
     const inboxProvider = createTemporaryFriendsDirectInbox({ ...party.terms, acquireRoute: party.direct.acquireRoute });
     const ready = Promise.withResolvers();
     let route;
@@ -368,7 +379,7 @@ async function exerciseText({ c, p1, p2, api, closers, scopeFor, signal, require
       replaceRoutes: routes => { [route] = routes; if (route) ready.resolve(route); } });
     closers.push(stop);
     await Promise.race([ready.promise, delay(3000, undefined, { signal }).then(() => assert.fail(party.name + ' has no Inbox route'))]);
-    return async () => {
+    async function poll() {
       assert.ok(route);
       const inbox = await route.open(signal);
       assert.ok(inbox, party.name + ' scoped Inbox did not open');
@@ -379,16 +390,20 @@ async function exerciseText({ c, p1, p2, api, closers, scopeFor, signal, require
           }) });
       }
       finally { route.close(inbox); }
-    };
-  }));
+    }
+    return { poll, stop };
+  }
+  const pollers = await Promise.all(rooms.map(openPoller));
   async function round(kind, text, preparedMessageId) {
     const recovering = recoverReceipt && preparedMessageId !== undefined;
     const messageId = preparedMessageId ?? id();
     if (!preparedMessageId) assert.equal((await stage(messageId, text)).status, 'staged');
-    const { items: copies } = await queue();
+    const { items } = await queue();
+    const copies = renewal ? items.filter(item => item.messageId === messageId) : items;
     assert.equal(copies.length, 2);
     const byDevice = new Map(copies.map(({ address }) => [address.recipientDeviceId, address]));
     const sent = await processRelayOutboxPage({ storage: c.storage, local: c.local, signal, mayProceed: requireCurrent,
+      ...(renewal && { shouldAttempt: address => byDevice.get(address.recipientDeviceId)?.envelopeId === address.envelopeId }),
       resolveRoute: (address, operationSignal) => outbox.outbox.resolveRoute(address, operationSignal,
         { storage: c.storage, requireCurrent }), now: clock });
     assert.equal(sent.accepted, 2);
@@ -398,13 +413,13 @@ async function exerciseText({ c, p1, p2, api, closers, scopeFor, signal, require
       const saved = await c.storage.transaction(tx => tx.getOutgoing(address));
       assert.equal(saved.ciphertext[0], party === p2 ? kind : api.CiphertextMessageType.Whisper);
       assert.equal(saved.receiptDigest, null, 'Relay PubAck is not a device receipt');
-      const arrived = await pollers[index]();
+      const arrived = await pollers[index].poll();
       assert.equal(arrived.processed, recovering && party === p2 ? 0 : 1, party.name + ' Inbox ' + JSON.stringify(arrived));
       const stored = await party.storage.transaction(tx => tx.getIncoming(address));
       assert.equal(stored?.messageId, messageId);
       assert.equal(stored?.receipt[0], api.CiphertextMessageType.Whisper);
     }
-    const acknowledged = await pollers[0]();
+    const acknowledged = await pollers[0].poll();
     assert.equal(acknowledged.processed, recovering ? 1 : 2, 'C Inbox ' + JSON.stringify(acknowledged));
     if (recovering) {
       const exact = byDevice.get(p2.local.deviceId);
@@ -435,7 +450,8 @@ async function exerciseText({ c, p1, p2, api, closers, scopeFor, signal, require
   const p2Route = await p2.direct.acquireRoute({ storage: p2.storage, profileId: peerId, peerId: profileId,
     peerDeviceId: c.local.deviceId, temporaryRoom: p2.room, signal, requireCurrent, localOnly: true });
   assert.ok(p2Route);
-  const { digest: consentDigest } = p2Route.routeBinding;
+  const priorBinding = p2Route.routeBinding;
+  const { digest: consentDigest } = priorBinding;
   const distinctConsentDigest = createHash('sha256').update('independent test consent').update(consentDigest).digest('hex');
   p2Route.release();
   const signalBinding = createDMSignalBinding({ api, local: p2.local,
@@ -448,6 +464,19 @@ async function exerciseText({ c, p1, p2, api, closers, scopeFor, signal, require
   const first = await round(api.CiphertextMessageType.PreKey, null, firstMessageId);
   console.log('PASS real P1 Whisper and P2 first PreKey with two authenticated Whisper device receipts');
   assert.deepEqual(await p2.storage.transaction(readSessions), [false, true, false], 'same endpoints under another consent cannot load the established ratchet');
+  if (renewal) {
+    await exerciseReactivation({ c, p1, p2, api, priorBinding, signalBinding, signal, requireCurrent, stage, queue, first, round, renewal,
+      reopenSibling: async () => {
+        pollers[2].stop();
+        await p2.storage.close();
+        p2.storage = p2.open('open');
+      }, refreshInbox: async () => {
+        pollers[0].stop();
+        [pollers[0], pollers[2]] = await Promise.all([openPoller(c), openPoller(p2)]);
+      } });
+    for (const party of rooms) assert.notEqual(readFileSync(party.db).subarray(0, 16).toString('ascii'), 'SQLite format 3\0');
+    return;
+  }
   await round(api.CiphertextMessageType.Whisper, 'Both previously confirmed devices now receive ordinary Whisper ciphertext');
   await p2.storage.close();
   p2.storage = p2.open('open');
@@ -455,6 +484,126 @@ async function exerciseText({ c, p1, p2, api, closers, scopeFor, signal, require
   assert.deepEqual(await p2.storage.transaction(readSessions), [false, true, false], 'consent isolation survives protected reopen');
   for (const party of rooms) assert.notEqual(readFileSync(party.db).subarray(0, 16).toString('ascii'), 'SQLite format 3\0');
   console.log('PASS native strict temporary fan-out: independent P1 Whisper and P2 PreKey, two authenticated Whisper receipts, subsequent Whisper and protected reopen');
+}
+
+async function exerciseReactivation({ c, p1, p2, api, priorBinding, signalBinding, signal, requireCurrent, stage, queue, first, round, renewal,
+  reopenSibling, refreshInbox }) {
+  const messageId = id();
+  const committedAddress = first.get(p2.local.deviceId);
+  const readOutgoing = address => c.storage.transaction(tx => tx.getOutgoing(address));
+  const committedPacket = await readOutgoing(committedAddress);
+  const savedReceipt = (await p2.storage.transaction(tx => tx.getIncoming(committedAddress))).receipt;
+  assert.equal(committedPacket.receiptDigest, createHash('sha256').update(savedReceipt).digest('hex'));
+  assert.equal((await stage(messageId, 'The old queued packet must never cross the successor route')).status, 'staged');
+  const { items: oldCopies } = await queue();
+  assert.equal(oldCopies.length, 2);
+  const old = oldCopies.find(item => item.address.recipientDeviceId === p2.local.deviceId);
+  const unaffected = oldCopies.find(item => item.address.recipientDeviceId === p1.local.deviceId);
+  assert.equal(old?.messageId, messageId);
+  assert.equal(unaffected?.messageId, messageId);
+  const oldPacket = await readOutgoing(old.address);
+  assert.equal(oldPacket.ciphertext[0], api.CiphertextMessageType.Whisper);
+  assert.equal(oldPacket.receiptDigest, null);
+
+  const remaining = renewal.allocationExpiresBy - clock();
+  if (remaining >= 0) await delay(remaining + 25, undefined, { signal });
+  assert.ok(old.expiresAtMs > clock(), 'the predecessor text is still live immediately before renewal');
+  const input = (party, other) => ({ storage: party.storage, temporaryRoom: party.room,
+    predecessor: priorBinding.digest, localProfileId: party.local.profileId, localDeviceId: party.local.deviceId,
+    peerProfileId: other.local.profileId, peerDeviceId: other.local.deviceId, signal, requireCurrent });
+  const currentBinding = async (party, other) => {
+    const route = await party.direct.acquireRoute({ storage: party.storage, profileId: party.local.profileId,
+      peerId: other.local.profileId, peerDeviceId: other.local.deviceId, temporaryRoom: party.room, signal, requireCurrent, localOnly: true });
+    try { return route?.routeBinding; }
+    finally { route?.release(); }
+  };
+  const retained = createNativeTemporarySiblingReactivation(c.terms);
+  const sibling = createNativeTemporarySiblingReactivation(p2.terms);
+  const sender = {};
+  const handlersFor = (party, other, control, approve) => {
+    const handlers = new Map();
+    registerTemporarySiblingRenewalIPC({ ipcMain: { handle: (name, handle) => handlers.set(name, handle) },
+      authorized: event => assert.equal(event, sender), captureDocument: () => () => assert.ok(requireCurrent()),
+      captureForeground: () => () => assert.ok(requireCurrent()), renewal: control, clock,
+      withAccess: work => work({ storage: party.storage, profileId: party.local.profileId, localDeviceId: party.local.deviceId,
+        signal, requireCurrent }),
+      async confirm(review) {
+        assert.deepEqual(review, { peerId: other.local.profileId, peerDeviceId: other.local.deviceId });
+        return approve();
+      },
+    });
+    return {
+      list: () => handlers.get('friends-temporary-delivery-renewals')(sender, party.room.serverId),
+      renew: (target = other.local.deviceId) =>
+        handlers.get('friends-temporary-delivery-renew')(sender, party.room.serverId, other.local.profileId, target),
+    };
+  };
+  let approve = false;
+  const senderIPC = handlersFor(c, p2, retained, () => approve);
+  const receiverIPC = handlersFor(p2, c, sibling, () => true);
+  const savedApproval = scope => scope.storage.transaction(async tx => {
+    const nowMs = clock();
+    const row = await readTemporarySiblingReactivationRouteFromTransaction(tx, { ...scope, nowMs });
+    return row && await readTemporarySiblingApproval(tx, row, nowMs);
+  });
+  assert.deepEqual(await senderIPC.list(), { status: 'ready', routes: [
+    { peerId: p2.local.profileId, peerDeviceId: p2.local.deviceId, pending: false },
+  ] });
+  assert.deepEqual(await senderIPC.renew(p1.local.deviceId), { status: 'unavailable' });
+  assert.deepEqual(await senderIPC.renew(), { status: 'cancelled' });
+  assert.equal(await savedApproval(input(c, p2)), null, 'cancelling the trusted confirmation saves no vote');
+  approve = true;
+  const firstVote = await senderIPC.renew();
+  const retainedOffer = (await savedApproval(input(c, p2)))?.offer;
+  assert.ok(retainedOffer && retainedOffer.digest !== priorBinding.digest, 'the first vote must be durable before its POST');
+  assert.deepEqual(firstVote, { status: 'waiting' });
+  assert.equal((await currentBinding(c, p2))?.digest, priorBinding.digest);
+  assert.deepEqual(await currentBinding(p2, c), priorBinding);
+  assert.deepEqual(await receiverIPC.renew(), { status: 'unavailable' }, 'the committed vote reply is lost');
+  assert.deepEqual(await currentBinding(p2, c), priorBinding, 'a lost reply cannot locally install an unverified successor');
+  const beforeReopen = await savedApproval(input(p2, c));
+  const siblingOffer = beforeReopen?.offer;
+  assert.equal(siblingOffer?.digest, retainedOffer.digest);
+  await reopenSibling();
+  assert.deepEqual(await savedApproval(input(p2, c)), beforeReopen, 'the exact locally approved vote survives SQLCipher reopen');
+  const recovered = await createNativeTemporarySiblingReactivation(p2.terms).resume(input(p2, c));
+  assert.deepEqual(recovered, { status: 'committed', predecessor: priorBinding.digest, digest: siblingOffer.digest,
+    sendRevision: priorBinding.sendRevision + 1, receiveRevision: priorBinding.receiveRevision + 1, expiresAtMs: siblingOffer.routeExpiresAtMs });
+  const worker = createTemporarySiblingDispatcher({ ...c.terms, renewal: retained, sibling: c.sibling })({
+    storage: c.storage, profileId: c.local.profileId, signal, requireCurrent,
+  });
+  assert.equal(await worker.poll(), true, 'the stock worker settles a locally approved vote without another prompt');
+  const senderRoute = { ...recovered, sendRevision: recovered.receiveRevision, receiveRevision: recovered.sendRevision };
+  for (const [party, other, expected] of [[c, p2, senderRoute], [p2, c, recovered]]) {
+    assert.deepEqual(await currentBinding(party, other), { digest: expected.digest, sendRevision: expected.sendRevision,
+      receiveRevision: expected.receiveRevision });
+    assert.equal(await createNativeTemporarySiblingReactivation(party.terms).resume(input(party, other)), null);
+  }
+
+  assert.ok(old.expiresAtMs > clock(), 'the predecessor text is still within its own expiry after the cut');
+  assert.deepEqual((await queue()).items, [unaffected]);
+  assert.equal(await c.storage.transaction(tx => readStagedOutgoingDMTextFromTransaction(tx,
+    { storage: c.storage, address: old.address, nowMs: clock() })), null);
+  const afterExpiry = Math.max(old.expiresAtMs, unaffected.expiresAtMs) + 1;
+  const history = await c.storage.transaction(tx => tx.readConversationTimeline({ profileId: c.local.profileId,
+    peerId: p2.local.profileId, nowMs: afterExpiry }));
+  const oldHistory = history.items.find(item => item.messageId === messageId);
+  assert.equal(oldHistory?.deliveryStatus, 'delivery-uncertain');
+  assert.equal(oldHistory.canRetryText, undefined);
+
+  const sessions = tx => Promise.all([priorBinding.digest, recovered.digest].map(digest =>
+    signalBinding(temporarySiblingSignalState(tx, p2.room, digest)).hasCurrentSession()));
+  assert.deepEqual(await p2.storage.transaction(sessions), [true, false]);
+  await refreshInbox();
+  assert.equal(await renewal.publishPreKey(30_000), true);
+  const fresh = await round(api.CiphertextMessageType.PreKey, 'A new message uses only the newly approved sibling scope');
+  assert.notEqual(fresh.get(p2.local.deviceId).envelopeId, old.address.envelopeId);
+  assert.deepEqual(await p2.storage.transaction(sessions), [true, true]);
+  assert.equal(await p2.storage.transaction(tx => tx.getIncoming(old.address)), null);
+  assert.deepEqual(await readOutgoing(old.address), oldPacket, 'the queued predecessor ciphertext was neither remade nor submitted');
+  assert.deepEqual(await readOutgoing(committedAddress), committedPacket, 'previously acknowledged outgoing ciphertext and receipt digest are unchanged');
+  assert.deepEqual((await p2.storage.transaction(tx => tx.getIncoming(committedAddress))).receipt, savedReceipt);
+  console.log('PASS real Go two-vote successor, committed reply loss and protected reopen, old delivery evidence intact, fresh Signal PreKey scope');
 }
 
 app.whenReady().then(exercise).finally(async () => {

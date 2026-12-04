@@ -92,6 +92,15 @@ function createNativeTemporarySiblingReactivation({ identity, devices, rosters, 
     return Object.freeze({ ...input, temporaryRoom });
   }
 
+  async function eligible(input) {
+    const request = readRequest(input);
+    if (!request) return false;
+    return await withScope(request, undefined, async ({ mailbox, row, current, guard }) => {
+      const observed = await mailbox.getTemporarySiblingReactivationEligibility({ digest: row.digest }, guard);
+      return observed.eligible === true && current();
+    }) === true;
+  }
+
   async function prepare(input) {
     const request = readRequest(input);
     if (!request) return null;
@@ -211,7 +220,7 @@ function createNativeTemporarySiblingReactivation({ identity, devices, rosters, 
     });
   }
 
-  return Object.freeze({ prepare, confirm, resume });
+  return Object.freeze({ eligible, prepare, confirm, resume });
 }
 
 module.exports = { createNativeTemporarySiblingReactivation };

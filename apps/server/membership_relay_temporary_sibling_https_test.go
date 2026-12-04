@@ -23,19 +23,23 @@ import (
 )
 
 func TestTemporarySiblingConsentRequiresExactIndependentEnrollmentHTTPS(t *testing.T) {
-	t.Run("established", func(t *testing.T) { testTemporarySiblingConsentHTTPS(t, false, false, false, "", "") })
-	t.Run("receipt", func(t *testing.T) { testTemporarySiblingConsentHTTPS(t, false, false, true, "", "") })
-	t.Run("anchor-lost-between-votes", func(t *testing.T) { testTemporarySiblingConsentHTTPS(t, true, false, false, "", "") })
-	t.Run("alternate", func(t *testing.T) { testTemporarySiblingConsentHTTPS(t, false, true, false, "", "") })
-	t.Run("expired-retained-vote", func(t *testing.T) { testTemporarySiblingConsentHTTPS(t, false, false, false, "retained", "") })
-	t.Run("expired-sibling-vote", func(t *testing.T) { testTemporarySiblingConsentHTTPS(t, false, false, false, "sibling", "") })
+	t.Run("established", func(t *testing.T) { testTemporarySiblingConsentHTTPS(t, false, false, false, "", "", false) })
+	t.Run("receipt", func(t *testing.T) { testTemporarySiblingConsentHTTPS(t, false, false, true, "", "", false) })
+	t.Run("anchor-lost-between-votes", func(t *testing.T) { testTemporarySiblingConsentHTTPS(t, true, false, false, "", "", false) })
+	t.Run("alternate", func(t *testing.T) { testTemporarySiblingConsentHTTPS(t, false, true, false, "", "", false) })
+	t.Run("expired-retained-vote", func(t *testing.T) { testTemporarySiblingConsentHTTPS(t, false, false, false, "retained", "", false) })
+	t.Run("expired-sibling-vote", func(t *testing.T) { testTemporarySiblingConsentHTTPS(t, false, false, false, "sibling", "", false) })
 }
 
 func TestTemporarySiblingTextNativeElectronHTTPS(t *testing.T) {
-	testTemporarySiblingConsentHTTPS(t, false, false, false, "", nativeRelayElectron(t))
+	testTemporarySiblingConsentHTTPS(t, false, false, false, "", nativeRelayElectron(t), false)
 }
 
-func testTemporarySiblingConsentHTTPS(t *testing.T, revokeBeforeCommit, alternate, exerciseReceipt bool, expireVote, electron string) {
+func TestTemporarySiblingReactivationNativeElectronHTTPS(t *testing.T) {
+	testTemporarySiblingConsentHTTPS(t, false, false, false, "", nativeRelayElectron(t), true)
+}
+
+func testTemporarySiblingConsentHTTPS(t *testing.T, revokeBeforeCommit, alternate, exerciseReceipt bool, expireVote, electron string, reactivation bool) {
 	t.Helper()
 	timeout := 30 * time.Second
 	if expireVote != "" || exerciseReceipt {
@@ -43,6 +47,9 @@ func testTemporarySiblingConsentHTTPS(t *testing.T, revokeBeforeCommit, alternat
 	}
 	if electron != "" {
 		timeout = 105 * time.Second
+	}
+	if reactivation {
+		timeout = 150 * time.Second
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), timeout)
 	defer cancel()
@@ -72,6 +79,7 @@ func testTemporarySiblingConsentHTTPS(t *testing.T, revokeBeforeCommit, alternat
 	defer release()
 	handler := restrictTemporarySelfhostRelay(protectedStandaloneHTTPHandler(runtime, config{}, nil, relay))
 	trace := newTemporarySiblingNativeTrace()
+	trace.reactivation = reactivation
 	if electron != "" {
 		handler = trace.wrap(handler)
 	}

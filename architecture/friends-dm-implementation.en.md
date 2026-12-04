@@ -472,6 +472,12 @@ The protected writer saves the prepared ciphertext, outgoing history row, ratche
 
 For a profile with no protected storage, Create storage explicitly initializes the encrypted database and its OS-protected key. Main uses the current Friends profile and authorizes the foreground operation before creation. Once authorized creation starts, it may finish in the background. Its result is withheld if the view loses access. Missing, inconsistent or inaccessible files in an existing store require recovery. Reading history never triggers creation.
 
+### Renewing a temporary sibling route
+
+The qualified Windows Client offers delivery recovery in the current temporary room. A protected confirmation covers the exact contact and device. Both devices have to confirm the same successor on the same Relay. The Client rechecks the room, friendship and roster after the dialog, then obtains the short-lived challenge. An already authorized vote can resume from encrypted storage after a lost response. The receiver starts a separate Signal session using a fresh ordinary EC/PQ pair for the successor.
+
+The local transaction installs both new revisions and retires the exact earlier packet scope. Previously prepared packets and verified receipts stay in history. If delivery cannot be confirmed, the old message remains unconfirmed and the Client offers no resend for it. Other authorized device copies keep their own state. The Windows Electron loopback test covers cancellation, two distinct device votes, lost commit response, SQLCipher reopen and fresh delivery through the native Go Relay. Installed acceptance remains open.
+
 ### Recovery of the first Signal receipt
 
 With the private receipt capability enabled, the addressed receiving device can publish the encrypted receipt already saved for the first sibling-device message. Relay retains one immutable receipt per active consent and checks the exact original prekey allocation and current device authorizations on both publication and retrieval. The initiating device can recover the receipt after the original packet deadline and verify it in the same Signal session against the original ciphertext. The original message stays in local history, and recovery sends no new copy of the text. An unavailable receipt leaves delivery unconfirmed. After confirmation, an open conversation refreshes the expired text status without resetting the draft. Recovery requires the current consent and roster.

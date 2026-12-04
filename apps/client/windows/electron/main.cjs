@@ -32,6 +32,8 @@ const { registerFriendsDeviceRosterIPC } = require('./friends-device-roster-ipc.
 const { registerFriendsOwnDeviceRelayIPC } = require('./friends-own-device-relay-ipc.cjs');
 const { registerTemporaryFriendsOwnDeviceSyncIPC } = require('./friends-temporary-own-device-ipc.cjs');
 const { registerTemporaryFriendsRelationshipIPC } = require('./friends-temporary-relationship-ipc.cjs');
+const { registerTemporarySiblingRenewalIPC } = require('./friends-temporary-sibling-renewal-ipc.cjs');
+const { createNativeTemporarySiblingReactivation } = require('./friends-native-temporary-sibling-reactivation.cjs');
 const { createNativeTemporarySiblingConsent } = require('./friends-native-temporary-sibling-consent.cjs');
 const { createTemporarySiblingDispatcher } = require('./friends-temporary-sibling-dispatch.cjs');
 const { createTemporarySiblingReceiptReconciler } = require('./friends-temporary-sibling-receipt.cjs');
@@ -219,6 +221,8 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
   const temporaryDirect = enableTemporaryFirstContact && direct && createNativeTemporaryDirectRoute({ ...nativeContext, membership: membershipClient });
   const temporarySibling = temporaryDirect && nativeSignal?.ownDeviceSync &&
     createNativeTemporarySiblingConsent({ ...nativeContext, membership: membershipClient, temporaryDirect });
+  const temporaryRenewal = temporarySibling &&
+    createNativeTemporarySiblingReactivation({ ...nativeContext, membership: membershipClient });
   const prepareTemporarySiblingBootstrap = temporarySibling ? createNativeTemporarySiblingSignalBootstrap({
     api: nativeSignal.api, acquireRoute: temporaryDirect.acquireRoute,
   }) : undefined;
@@ -243,6 +247,7 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
     ...(enableTemporaryFirstContact && { temporaryConsent: createNativeTemporaryFriendsConsent({ ...nativeContext, membership: membershipClient }) }),
     ...(temporarySibling && { openTemporarySiblingDispatcher: createTemporarySiblingDispatcher({
       identity, devices: relayDevice, rosters: rosterReader, sibling: temporarySibling,
+      renewal: temporaryRenewal,
       publishReceiverPreKey: publishTemporarySiblingPreKey,
       reconcileReceipt: createTemporarySiblingReceiptReconciler({ api: nativeSignal.api, acquireRoute: temporaryDirect.acquireRoute }),
       revokeRetiredRoute: createTemporarySiblingRevoker({ ...nativeContext, membership: membershipClient }),
@@ -555,6 +560,21 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
       const result = await dialog.showMessageBox(win, { type: 'question', title,
         message: t('Разрешить этому контакту обмен личными сообщениями с этим устройством в текущей комнате?'),
         detail: peerId, buttons: [t('Отмена'), title], cancelId: 0, defaultId: 0, noLink: true });
+      await new Promise(resolve => setImmediate(resolve));
+      return result.response === 1;
+    },
+  });
+  if (temporaryRenewal) registerTemporarySiblingRenewalIPC({
+    ipcMain, authorized, captureDocument: captureCurrentDocument, captureForeground,
+    withAccess: work => history.withOwnDeviceRelayAccess(profileId => relayDevice.get(profileId), work),
+    renewal: temporaryRenewal, onInstalled: publishFriendsActivity,
+    async confirm({ peerId, peerDeviceId }) {
+      const title = t('Подтвердить восстановление доставки');
+      const result = await dialog.showMessageBox(win, { type: 'question', title,
+        message: t('Возобновить доставку новых личных сообщений с этим устройством в текущей комнате?'),
+        detail: [t('ID контакта') + ' ' + peerId, t('ID устройства') + ' ' + peerDeviceId,
+          t('На втором устройстве тоже потребуется подтверждение.')].join('\n'),
+        buttons: [t('Отмена'), title], cancelId: 0, defaultId: 0, noLink: true });
       await new Promise(resolve => setImmediate(resolve));
       return result.response === 1;
     },

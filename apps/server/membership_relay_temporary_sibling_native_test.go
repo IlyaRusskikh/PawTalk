@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"os/exec"
@@ -65,6 +66,11 @@ type siblingNativeWireKey struct {
 	sender, recipient, envelope string
 }
 
+type siblingNativeVote struct {
+	device, predecessor, successor string
+	committed                      bool
+}
+
 type temporarySiblingNativeTrace struct {
 	mu                              sync.Mutex
 	active                          bool
@@ -78,12 +84,18 @@ type temporarySiblingNativeTrace struct {
 	dropFirstReceipt                bool
 	receiptDropped                  bool
 	receiptSender, receiptRecipient string
+	reactivation                    bool
+	reactivationReplyDropped        bool
+	votes                           []siblingNativeVote
+	claims                          map[string]relaySignalPreKeyProof
+	sendRevisions                   map[siblingNativeWireKey]uint64
 }
 
 func newTemporarySiblingNativeTrace() *temporarySiblingNativeTrace {
 	return &temporarySiblingNativeTrace{accepted: make(map[string]int), rejected: make(map[string]int),
 		devices: make(map[string]string), sends: make(map[siblingNativeWireKey]byte),
-		fetches: make(map[siblingNativeWireKey]bool), acks: make(map[siblingNativeWireKey]bool)}
+		fetches: make(map[siblingNativeWireKey]bool), acks: make(map[siblingNativeWireKey]bool),
+		claims: make(map[string]relaySignalPreKeyProof), sendRevisions: make(map[siblingNativeWireKey]uint64)}
 }
 
 func (trace *temporarySiblingNativeTrace) wrap(handler http.Handler) http.Handler {
@@ -108,6 +120,9 @@ func (trace *temporarySiblingNativeTrace) wrap(handler http.Handler) http.Handle
 			SenderDeviceID    string `json:"senderDeviceId"`
 			RecipientDeviceID string `json:"recipientDeviceId"`
 			Ciphertext        string `json:"ciphertext"`
+			Digest            string `json:"digest"`
+			AnchorDigest      string `json:"anchorDigest"`
+			RouteRevision     uint64 `json:"routeRevision"`
 		}
 		_ = json.Unmarshal(raw, &wire)
 		trace.mu.Lock()
@@ -120,6 +135,35 @@ func (trace *temporarySiblingNativeTrace) wrap(handler http.Handler) http.Handle
 		}
 		trace.mu.Unlock()
 		request.Body = io.NopCloser(bytes.NewReader(raw))
+		if trace.reactivation && wire.Op == "confirmTemporarySiblingReactivation" {
+			// Run the actual handler and persist its result before simulating a
+			// lost committed response. The client must recover from Relay state.
+			actual := &bufferedSiblingNativeResponse{ResponseRecorder: httptest.NewRecorder(), downstream: writer}
+			handler.ServeHTTP(actual, request)
+			var reply struct{ Committed bool }
+			if actual.Code == http.StatusOK && json.Unmarshal(actual.Body.Bytes(), &reply) == nil {
+				trace.mu.Lock()
+				device := trace.devices[request.RemoteAddr]
+				trace.votes = append(trace.votes, siblingNativeVote{device, wire.AnchorDigest, wire.Digest, reply.Committed})
+				drop := reply.Committed && device == trace.receiptSender && !trace.reactivationReplyDropped
+				trace.reactivationReplyDropped = trace.reactivationReplyDropped || drop
+				trace.mu.Unlock()
+				if drop {
+					_ = writeRelayMailboxHTTP(writer, http.StatusServiceUnavailable, map[string]string{"error": "unavailable"})
+					return
+				}
+			} else {
+				trace.mu.Lock()
+				trace.rejected[fmt.Sprintf("%s/%d", wire.Op, actual.Code)]++
+				trace.mu.Unlock()
+			}
+			for name, values := range actual.Header() {
+				writer.Header()[name] = values
+			}
+			writer.WriteHeader(actual.Code)
+			_, _ = writer.Write(actual.Body.Bytes())
+			return
+		}
 		response := &temporarySiblingNativeResponse{ResponseWriter: writer, capture: wire.Op == "claimConsentPreKey"}
 		handler.ServeHTTP(response, request)
 		trace.mu.Lock()
@@ -134,15 +178,18 @@ func (trace *temporarySiblingNativeTrace) wrap(handler http.Handler) http.Handle
 		case "begin":
 			trace.devices[request.RemoteAddr] = wire.DeviceID
 		case "claimConsentPreKey":
-			var reply struct{ Proof json.RawMessage }
-			if json.Unmarshal(response.body.Bytes(), &reply) == nil && len(reply.Proof) != 0 && string(reply.Proof) != "null" {
+			var reply relayConsentPreKeyReply
+			if json.Unmarshal(response.body.Bytes(), &reply) == nil && reply.Proof != nil {
 				trace.prekeys++
+				trace.claims[wire.Digest] = *reply.Proof
 			}
 		case "submit":
 			if device != "" && len(wire.Ciphertext) >= 4 {
 				head, err := base64.StdEncoding.DecodeString(wire.Ciphertext[:4])
 				if err == nil && len(head) > 0 {
-					trace.sends[siblingNativeWireKey{device, wire.RecipientDeviceID, wire.EnvelopeID}] = head[0]
+					key := siblingNativeWireKey{device, wire.RecipientDeviceID, wire.EnvelopeID}
+					trace.sends[key] = head[0]
+					trace.sendRevisions[key] = wire.RouteRevision
 				}
 			}
 		case "fetch":
@@ -151,6 +198,15 @@ func (trace *temporarySiblingNativeTrace) wrap(handler http.Handler) http.Handle
 			trace.acks[siblingNativeWireKey{wire.SenderDeviceID, device, wire.EnvelopeID}] = true
 		}
 	})
+}
+
+type bufferedSiblingNativeResponse struct {
+	*httptest.ResponseRecorder
+	downstream http.ResponseWriter
+}
+
+func (response *bufferedSiblingNativeResponse) Unwrap() http.ResponseWriter {
+	return response.downstream
 }
 
 type temporarySiblingNativeResponse struct {
@@ -229,6 +285,7 @@ func runTemporarySiblingNativeHTTPS(t *testing.T, ctx context.Context, electron,
 		"relayId": scope.RelayID, "generationId": scope.GenerationID, "nowMs": gate.clock().UnixMilli(),
 		"retained": encodeParty(parties[0]), "original": encodeParty(parties[1]), "sibling": encodeParty(parties[2]),
 		"directAnchorDigest": anchor, "directAnchorStatus": anchorStatus,
+		"reactivation": trace.reactivation,
 		"ownDeviceApproval": map[string]any{"digest": ownApproval.Digest, "rosterHead": ownApproval.RosterHead,
 			"permissionRevisions": ownApproval.PermissionRevisions, "permissionExpiresAtMs": ownApproval.PermissionExpiresMS},
 	})
@@ -243,7 +300,7 @@ func runTemporarySiblingNativeHTTPS(t *testing.T, ctx context.Context, electron,
 	command := exec.CommandContext(ctx, electron, script)
 	command.Stdin = bytes.NewReader(manifest)
 	trace.mu.Lock()
-	trace.dropFirstReceipt = os.Getenv("PAWTALK_QUALIFY_TEMPORARY_SIBLING_RECEIPT_RECOVERY") == "1"
+	trace.dropFirstReceipt = !trace.reactivation && os.Getenv("PAWTALK_QUALIFY_TEMPORARY_SIBLING_RECEIPT_RECOVERY") == "1"
 	trace.receiptSender = sibling.actor.Device.DeviceID
 	trace.receiptRecipient = retained.actor.Device.DeviceID
 	trace.active = true
@@ -256,6 +313,12 @@ func runTemporarySiblingNativeHTTPS(t *testing.T, ctx context.Context, electron,
 			err, trace.accepted, trace.rejected, trace.prekeys, output)
 	}
 	contactID, originalID, siblingID := retained.actor.Device.DeviceID, original.actor.Device.DeviceID, sibling.actor.Device.DeviceID
+	if trace.reactivation {
+		assertTemporarySiblingNativeReactivation(t, contactID, siblingID, trace)
+		t.Logf("Electron verified a new temporary sibling route over pinned HTTPS after losing the committed response; accepted=%v\n%s",
+			trace.accepted, output)
+		return
+	}
 	var forward, subsequent, reverse, originalCount, originalReceipts int
 	const signalWhisperType = 2
 	const signalPreKeyType = 3
@@ -304,4 +367,47 @@ func runTemporarySiblingNativeHTTPS(t *testing.T, ctx context.Context, electron,
 	}
 	t.Logf("temporary Relay observed acknowledged packets: C→P2 PreKey=%d Whisper=%d, P2→C receipt=%d, C→P1 Whisper=%d, P1→C receipt=%d; prekeys=%d; accepted=%v\n%s",
 		forward, subsequent, reverse, originalCount, originalReceipts, trace.prekeys, trace.accepted, output)
+}
+
+func assertTemporarySiblingNativeReactivation(t *testing.T, contactID, siblingID string, trace *temporarySiblingNativeTrace) {
+	t.Helper()
+	if !trace.reactivationReplyDropped || len(trace.votes) < 2 {
+		t.Fatalf("missing a committed vote followed by response loss: %+v", trace.votes)
+	}
+	first, second := trace.votes[0], trace.votes[1]
+	if first.device != contactID || first.committed || second.device != siblingID || !second.committed ||
+		first.predecessor != second.predecessor || first.successor != second.successor || first.predecessor == first.successor {
+		t.Fatal("two distinct devices must confirm the same exact successor before it becomes active")
+	}
+	previous, next := trace.claims[first.predecessor], trace.claims[first.successor]
+	if previous.DeviceID != siblingID || next.DeviceID != siblingID || previous.Classification != "ordinary" ||
+		next.Classification != "ordinary" || previous.ECPreKeyID == next.ECPreKeyID || previous.PQPreKeyID == next.PQPreKeyID {
+		t.Fatal("successor did not claim a fresh ordinary EC/PQ pair for the exact peer")
+	}
+	var low, high uint64
+	var forward, reverse int
+	for packet, kind := range trace.sends {
+		switch {
+		case packet.sender == contactID && packet.recipient == siblingID:
+			if kind != 3 || !trace.fetches[packet] || !trace.acks[packet] {
+				t.Fatal("an old prepared packet was forwarded, or a fresh PreKey message failed to settle")
+			}
+			revision := trace.sendRevisions[packet]
+			if forward == 0 || revision < low {
+				low = revision
+			}
+			if revision > high {
+				high = revision
+			}
+			forward++
+		case packet.sender == siblingID && packet.recipient == contactID:
+			if kind == 2 && trace.fetches[packet] && trace.acks[packet] {
+				reverse++
+			}
+		}
+	}
+	if forward != 2 || reverse != 2 || low == 0 || high != low+1 {
+		t.Fatalf("expected two acknowledged Signal PreKey deliveries one route revision apart and two Whisper receipts; forward=%d reverse=%d revisions=%d,%d",
+			forward, reverse, low, high)
+	}
 }

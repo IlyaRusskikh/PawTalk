@@ -346,6 +346,10 @@ interface Window {
       { status: 'ready'; contacts: { peerId: string; sourceDeviceId: string }[] } | { status: 'unavailable' }>;
     approveTemporaryFriendsRelationship?(serverId: string, sourceDeviceId: string, peerId: string): Promise<
       { status: 'waiting' | 'installed' | 'unavailable' | 'cancelled' }>;
+    listTemporaryFriendsDeliveryRenewals?(serverId: string): Promise<
+      { status: 'ready'; routes: { peerId: string; peerDeviceId: string; pending: boolean }[] } | { status: 'unavailable' }>;
+    renewTemporaryFriendsDelivery?(serverId: string, peerId: string, peerDeviceId: string): Promise<
+      { status: 'waiting' | 'committed' | 'unavailable' | 'cancelled' }>;
     previewFriendsRelayChoices?(text: string): Promise<FriendsRelayChoicePreview>;
     listFriendsRelaySelections?(cursor?: string | null): Promise<FriendsRelaySelectionPage>;
     listFriendsRelayCandidates?(peerId: string): Promise<FriendsRelayCandidateList>;

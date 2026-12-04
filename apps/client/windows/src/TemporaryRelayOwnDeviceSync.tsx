@@ -7,6 +7,8 @@ type Listing = Awaited<ReturnType<NonNullable<Desktop['listTemporaryFriendsOwnDe
 type Peer = Extract<Listing, { status: 'ready' }>['devices'][number];
 type Contacts = Awaited<ReturnType<NonNullable<Desktop['listTemporaryFriendsRelationships']>>>;
 type Contact = Extract<Contacts, { status: 'ready' }>['contacts'][number];
+type Renewals = Awaited<ReturnType<NonNullable<Desktop['listTemporaryFriendsDeliveryRenewals']>>>;
+type Renewal = Extract<Renewals, { status: 'ready' }>['routes'][number];
 type Action = 'approve' | 'revoke';
 
 const deviceStatuses = {
@@ -33,6 +35,18 @@ const relationshipMessages = {
   cancelled: 'Действие отменено.',
 } as const;
 
+const renewalMessages = {
+  waiting: 'На втором устройстве тоже потребуется подтверждение.',
+  committed: 'Доставка новых сообщений восстановлена.',
+  unavailable: 'Для этого устройства восстановление доставки сейчас недоступно.',
+  cancelled: 'Действие отменено.',
+} as const;
+
+function roomUI(mounted: boolean) {
+  return { mounted, opened: false, renewalsOpened: false, pending: false, refresh: false, epoch: 0,
+    renewalOutcome: undefined as keyof typeof renewalMessages | undefined };
+}
+
 function foreground() {
   return !document.hidden && document.hasFocus();
 }
@@ -40,14 +54,17 @@ function foreground() {
 export function TemporaryRelayOwnDeviceSync({ serverId, name }: { serverId: string; name: string }) {
   const { listTemporaryFriendsOwnDeviceSync: list, changeTemporaryFriendsOwnDeviceSync: change,
     listTemporaryFriendsRelationships: listContacts, approveTemporaryFriendsRelationship: approveContact,
+    listTemporaryFriendsDeliveryRenewals: listRenewals, renewTemporaryFriendsDelivery: renewDelivery,
     onFriendsHistoryCleared: onClear } = window.desktop ?? {};
   useLanguage();
   const [listing, setListing] = useState<Listing>();
   const [contacts, setContacts] = useState<Contacts>();
   const [relationshipNotice, setRelationshipNotice] = useState<keyof typeof relationshipMessages>();
+  const [renewals, setRenewals] = useState<Renewals>();
+  const [renewalNotice, setRenewalNotice] = useState<keyof typeof renewalMessages>();
   const [message, setMessage] = useState<{ status: keyof typeof actionMessages; peerDeviceId: string }>();
   const [busy, setBusy] = useState(false);
-  const active = useRef({ mounted: false, opened: false, pending: false, refresh: false, epoch: 0 });
+  const active = useRef(roomUI(false));
 
   const readDevices = useCallback(async (current: () => boolean) => {
     if (!list) return;
@@ -56,6 +73,29 @@ export function TemporaryRelayOwnDeviceSync({ serverId, name }: { serverId: stri
     if (reply.status === 'locked') active.current.opened = false;
     setListing(reply);
   }, [list, serverId]);
+
+  const readRenewals = useCallback(async (current: () => boolean) => {
+    if (!listRenewals) return;
+    const reply = await listRenewals(serverId).catch(() => ({ status: 'unavailable' as const }));
+    if (!current()) return;
+    setRenewals(reply);
+    if (reply.status === 'ready' && !reply.routes.some(route => route.pending)) {
+      setRenewalNotice(previous => previous === 'waiting' ? undefined : previous);
+    }
+    return reply;
+  }, [listRenewals, serverId]);
+
+  const readVisible = useCallback(async (current: () => boolean) => {
+    const ui = active.current;
+    if (ui.opened) await readDevices(current);
+    if (!current() || (!ui.renewalsOpened && !ui.renewalOutcome)) return;
+    const reply = await readRenewals(current);
+    if (current() && reply?.status === 'ready') {
+      ui.renewalsOpened = true;
+      if (ui.renewalOutcome) setRenewalNotice(ui.renewalOutcome);
+    }
+    if (current()) ui.renewalOutcome = undefined;
+  }, [readDevices, readRenewals]);
 
   const perform = useCallback(async function run(work: (current: () => boolean) => Promise<void>) {
     const ui = active.current;
@@ -67,31 +107,34 @@ export function TemporaryRelayOwnDeviceSync({ serverId, name }: { serverId: stri
     finally {
       ui.pending = false;
       if (ui.mounted) setBusy(false);
-      if (ui.mounted && ui.opened && ui.refresh && foreground()) {
+      if (ui.mounted && (ui.opened || ui.renewalsOpened || ui.renewalOutcome) && ui.refresh && foreground()) {
         ui.refresh = false;
-        void run(readDevices);
+        void run(readVisible);
       }
     }
-  }, [readDevices]);
+  }, [readVisible]);
 
   useLayoutEffect(() => {
-    const ui = { mounted: true, opened: false, pending: false, refresh: false, epoch: 0 };
+    const ui = roomUI(true);
     active.current = ui;
     function clear() {
       ui.epoch++;
       ui.refresh = false;
+      ui.renewalOutcome = undefined;
       setListing(undefined);
       setMessage(undefined);
       setContacts(undefined);
       setRelationshipNotice(undefined);
+      setRenewals(undefined);
+      setRenewalNotice(undefined);
     }
     function focus() {
-      if (!ui.opened || !foreground()) return;
+      if ((!ui.opened && !ui.renewalsOpened && !ui.renewalOutcome) || !foreground()) return;
       if (ui.pending) ui.refresh = true;
-      else void perform(readDevices);
+      else void perform(readVisible);
     }
     function visibility() { if (document.hidden) clear(); else focus(); }
-    const unsubscribe = onClear?.(() => { ui.opened = false; clear(); });
+    const unsubscribe = onClear?.(() => { ui.opened = ui.renewalsOpened = false; clear(); });
     window.addEventListener('blur', clear);
     window.addEventListener('focus', focus);
     document.addEventListener('visibilitychange', visibility);
@@ -104,14 +147,15 @@ export function TemporaryRelayOwnDeviceSync({ serverId, name }: { serverId: stri
       window.removeEventListener('focus', focus);
       document.removeEventListener('visibilitychange', visibility);
     };
-  }, [onClear, perform, readDevices]);
+  }, [onClear, perform, readVisible]);
 
-  const waiting = listing?.status === 'ready' && listing.devices.some(peer => peer.status === 'waiting');
+  const waiting = (listing?.status === 'ready' && listing.devices.some(peer => peer.status === 'waiting')) ||
+    (renewals?.status === 'ready' && renewals.routes.some(route => route.pending));
   useEffect(() => {
     if (!waiting) return;
-    const timer = window.setInterval(() => { void perform(readDevices); }, 3_000);
+    const timer = window.setInterval(() => { void perform(readVisible); }, 3_000);
     return () => window.clearInterval(timer);
-  }, [perform, readDevices, waiting]);
+  }, [perform, readVisible, waiting]);
 
   if (!list || !change || !onClear) return null;
 
@@ -157,10 +201,24 @@ export function TemporaryRelayOwnDeviceSync({ serverId, name }: { serverId: stri
     });
   }
 
+  function confirmRenewal(route: Renewal) {
+    if (!renewDelivery || renewals?.status !== 'ready' || !renewals.routes.includes(route)) return;
+    void perform(async () => {
+      const ui = active.current;
+      const { status } = await renewDelivery(serverId, route.peerId, route.peerDeviceId)
+        .catch(() => ({ status: 'unavailable' as const }));
+      if (!ui.mounted || active.current !== ui) return;
+      // The native dialog can clear the protected list on blur. Reopen it only
+      // after a fresh foreground read for this room, never from the action's old rows.
+      ui.renewalOutcome = status;
+      ui.refresh = true;
+    });
+  }
+
   const peers = listing?.status === 'ready' ? listing.devices : [];
   const announce = message && !peers.some(peer => peer.deviceId === message.peerDeviceId &&
     (peer.status === message.status || (message.status === 'waiting' && peer.status === 'approved')));
-  return <fieldset className="form-fields" aria-busy={busy}>
+  return <><fieldset className="form-fields" aria-busy={busy}>
     <legend>{t('Синхронизация своих устройств в комнате «{0}»', name)}</legend>
     <div className="modal-actions">
       <Button type="button" disabled={busy} onClick={showDevices}>
@@ -202,5 +260,31 @@ export function TemporaryRelayOwnDeviceSync({ serverId, name }: { serverId: stri
           </li>;
         })}</ul>)}
     </>}
-  </fieldset>;
+  </fieldset>
+    {listRenewals && renewDelivery && <fieldset className="form-fields" aria-busy={busy}>
+      <legend>{t('Восстановление доставки личных сообщений')}</legend>
+      <div className="modal-actions">
+        <Button type="button" disabled={busy} onClick={() => {
+          setRenewalNotice(undefined);
+          active.current.renewalsOpened = true;
+          void perform(async current => { await readRenewals(current); });
+        }}>{t('Проверить подключения в комнате')}</Button>
+      </div>
+      {renewalNotice && renewalNotice !== 'waiting' && <p role="status">{t(renewalMessages[renewalNotice])}</p>}
+      {renewals?.status === 'unavailable' && !renewalNotice && <p role="status">{t(renewalMessages.unavailable)}</p>}
+      {renewals?.status === 'ready' && (!renewals.routes.length
+        ? <p role="status">{t('Нет сохранённых подключений для восстановления.')}</p>
+        : <ul className="form-fields">{renewals.routes.map(route => {
+          const label = `${route.peerId.slice(0, 8)}…${route.peerId.slice(-8)} · ${route.peerDeviceId.slice(-8)}`;
+          return <li key={`${route.peerId}.${route.peerDeviceId}`}>
+            <p><bdi>{label}</bdi></p>
+            {route.pending && <p role="status">{t(renewalMessages.waiting)}</p>}
+            <div className="modal-actions">
+              <Button type="button" disabled={busy} onClick={() => confirmRenewal(route)}
+                aria-label={t('Проверить доставку для устройства {0}', label)}>{t('Проверить доставку')}</Button>
+            </div>
+          </li>;
+        })}</ul>)}
+    </fieldset>}
+  </>;
 }
