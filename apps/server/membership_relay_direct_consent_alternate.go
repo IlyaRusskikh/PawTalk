@@ -125,6 +125,15 @@ func (mailbox relayDeviceMailbox) verifyAlternateConsentConfirmation(ctx context
 		expires.UnixMilli() < offer.Terms.route.ExpiresAtMS {
 		return errRelayDirectRouteDenied
 	}
+	witnesses, grant, witnessEnds, err := mailbox.temporarySiblingWitnesses(ctx, tx, now, row.Retained, opposite, row.Sibling, true)
+	target := offer.Terms.route.First
+	if target == row.Retained {
+		target = offer.Terms.route.Second
+	}
+	if err != nil || !sameSiblingWitnesses(row.TemporaryWitnesses, witnesses) ||
+		witnesses != nil && (grant != target.GrantID || witnessEnds.UnixMilli() < offer.Terms.route.ExpiresAtMS) {
+		return errRelayDirectRouteDenied
+	}
 	return nil
 }
 

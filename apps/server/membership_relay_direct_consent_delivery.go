@@ -12,6 +12,10 @@ import (
 // operations. The grant, installed permissions and the consent must all come
 // from the same authority transaction.
 func authorizeConsentManagedRelayDirectRoute(policy string) authorizeRelayDirectRoute {
+	return authorizeConsentManagedRelayDirectRouteForStore(policy, nil)
+}
+
+func authorizeConsentManagedRelayDirectRouteForStore(policy string, store *membershipStore) authorizeRelayDirectRoute {
 	return func(ctx context.Context, query membershipIdentityQuery, scope relaypolicy.FriendCodeScope,
 		address relaypolicy.DeviceEnvelopeAddress, now time.Time) (relayDirectRouteWindow, error) {
 		var denied relayDirectRouteWindow
@@ -52,6 +56,10 @@ func authorizeConsentManagedRelayDirectRoute(policy string) authorizeRelayDirect
 		}
 		participants := [2]relayDirectRoutePairParticipant{route.First, route.Second}
 		expiresAt := time.UnixMilli(route.ExpiresAtMS)
+		expiresAt, err = temporarySiblingRouteDeadline(ctx, tx, store, scope, offer, participants, now, expiresAt)
+		if err != nil {
+			return denied, err
+		}
 		for i, participant := range participants {
 			permission := permissions[i]
 			if permission.Revoked || permission.Revision != route.ExpectedRevisions[i]+1 ||

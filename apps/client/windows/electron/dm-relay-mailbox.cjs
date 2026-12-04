@@ -668,6 +668,7 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
   let supportsDirectConsentRefreshRoster = false;
   let supportsDirectConsentRefreshCompletion = false;
   let supportsSiblingConsent = false;
+  let supportsTemporarySiblingRoster = false;
   let supportsAlternateConsent = false;
   let supportsAlternateConsentLookup = false;
   let supportsAlternateConsentRoster = false;
@@ -746,6 +747,9 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
             supportsDirectConsentRefreshRoster = supportsDirectConsentRefresh && refreshRoster?.length === 1 && refreshRoster[0] === '1';
             const siblingConsent = response.headersDistinct['pawtalk-sibling-consent'];
             supportsSiblingConsent = supportsDirectConsentIssue && siblingConsent?.length === 1 && siblingConsent[0] === '1';
+            const temporarySiblingRoster = response.headersDistinct['pawtalk-temporary-sibling-roster'];
+            supportsTemporarySiblingRoster = supportsSiblingConsent && storageClass === 'volatile' &&
+              temporarySiblingRoster?.length === 1 && temporarySiblingRoster[0] === '1';
             const alternateConsent = response.headersDistinct['pawtalk-alternate-consent'];
             supportsAlternateConsent = supportsSiblingConsent && alternateConsent?.length === 1 && alternateConsent[0] === '1';
             const alternateLookup = response.headersDistinct['pawtalk-alternate-consent-lookup'];
@@ -1127,6 +1131,7 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
     get supportsDirectConsentRefreshRoster() { return supportsDirectConsentRefreshRoster; },
     get supportsDirectConsentRefreshCompletion() { return supportsDirectConsentRefreshCompletion; },
     get supportsSiblingConsent() { return supportsSiblingConsent; },
+    get supportsTemporarySiblingRoster() { return supportsTemporarySiblingRoster; },
     get supportsAlternateConsent() { return supportsAlternateConsent; },
     get supportsAlternateConsentLookup() { return supportsAlternateConsentLookup; },
     get supportsAlternateConsentRoster() { return supportsAlternateConsentRoster; },
@@ -1408,6 +1413,18 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
       if (!isShape(input, ['attemptId', 'ticket']) || !hex(input.attemptId) || !hex(input.ticket)) throw mailboxError('INVALID');
       const { attemptId, ticket } = input;
       return siblingConsentControl('acceptSiblingConsent', { attemptId, ticket }, guard, siblingOfferFrom);
+    },
+    async getTemporarySiblingConsentRoster(input, guard) {
+      if (!supportsTemporarySiblingRoster || (selected.scopes & directConsentScopes) !== directConsentScopes) throw mailboxError('DENIED');
+      if (!isShape(input, ['digest', 'knownRevision', 'knownHead']) || !hex(input.digest)) throw mailboxError('INVALID');
+      if (input.knownRevision !== 0 || input.knownHead !== '') return consentRosterControl('getTemporarySiblingConsentRoster', input, guard);
+      const { digest } = input;
+      const [beforeSend, operationSignal, withSend] = sendGuard(guard);
+      if (!withSend) throw mailboxError('INVALID');
+      return serial(() => ({ op: 'getTemporarySiblingConsentRoster', digest, knownRevision: 0, knownHead: '' }), reply => {
+        if (!isShape(reply, ['roster', 'chain']) || !Array.isArray(reply.chain) || reply.chain.length !== 0) throw mailboxError('PROTOCOL');
+        return Object.freeze({ roster: friendRoster(reply.roster), chain: Object.freeze([]) });
+      }, maxFriendTargetBytes, beforeSend, operationSignal, withSend);
     },
     async getAlternateConsentRoster(input, guard) {
       if (!supportsAlternateConsentRoster) throw mailboxError('DENIED');

@@ -70,6 +70,14 @@ window.desktop = {
     syncState = confirmRevoke ? 'off' : 'closing';
     return { status: confirmRevoke ? 'closed' : 'closing' };
   },
+  listTemporaryFriendsRelationships: async room => {
+    calls.push(['friends-from-device', room]);
+    return { status: 'ready', contacts: [{ peerId: peer, sourceDeviceId: syncPeer }] };
+  },
+  approveTemporaryFriendsRelationship: async (room, source, target) => {
+    calls.push(['friend-confirm', room, source, target]);
+    return { status: 'waiting' };
+  },
   onFriendsHistoryCleared(clear) { clearListeners.add(clear); return () => { clearListeners.delete(clear); }; },
 };
 const root = createRoot(document.querySelector('#root'));
@@ -180,6 +188,13 @@ async function exercise() {
   await wait(() => visible('Доступ для синхронизации отозван.'), 'The native revocation result was not shown');
   check(hasCall('sync-change', serverId, syncPeer, 'revoke'), 'Revocation used another peer or room');
 
+  const findFriends = 'Найти друзей с другого устройства', confirmFriend = 'Подтвердить друга bbbbbbbb…bbbbbbbb';
+  check(!hasCall('friends-from-device', serverId), 'Private friendship candidates loaded before the user asked');
+  await click(findFriends);
+  await click(confirmFriend);
+  await wait(() => visible('Ожидается подтверждение контакта в этой комнате.'), 'The waiting friendship confirmation was not shown');
+  check(hasCall('friend-confirm', serverId, syncPeer, peer), 'Friend approval lost the room, contact or source device');
+
   holdSyncList = true;
   await click(refreshSync);
   await wait(() => completeSyncList, 'Did not start protected list request');
@@ -187,6 +202,7 @@ async function exercise() {
   completeSyncList();
   await wait(() => button(showSync), 'Changing room carried over the old room state');
   check(!visible(deviceName) && !button(approveSync) && !hasCall('sync-list', anotherRoom), 'Old room response reached the new room');
+  check(!button(confirmFriend) && !hasCall('friends-from-device', anotherRoom), 'The new room inherited a private friendship candidate');
   holdSyncList = false;
   syncStatus = 'unavailable';
   await click(showSync);
@@ -204,6 +220,7 @@ async function exercise() {
   await wait(() => visible('Sync your devices in “Другая комната”'), 'Room sync fieldset is not localized');
   await click('Show devices for sync');
   await wait(() => button('Allow sync'), 'Room sync actions are not localized');
+  check(button('Find friends from another device'), 'Finding synced friends is not localized');
   render(false);
   check(!button(issue) && !document.querySelector('form'), 'Locked Friends left contact actions visible');
   check(!visible(deviceName) && !button('Show devices for sync'), 'Locked Friends left room sync visible');

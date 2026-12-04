@@ -3,6 +3,9 @@
 const { isValidDMFriendshipState } = require('../../../../shared/dm-friendship.mjs');
 const { acceptedFriendsEpisode, digestAcceptedFriendsRequests } = require('./friends-accepted-episode.cjs');
 const { FriendsPairStore } = require('./friends-pair-store.cjs');
+const { readOwnDeviceSyncAuthority } = require('./friends-own-device-sync-authority.cjs');
+const { permitsEstablishedOwnDeviceSync } = require('./dm-own-device-bootstrap.cjs');
+const { saveTemporarySiblingRouteFromTransaction } = require('./friends-temporary-sibling-route-store.cjs');
 const { friendsProfileIdForRoot } = require('./friends-root-public.cjs');
 const { verifyPrivateFriendRequest, verifyPrivateFriendResolution } = require('./friends-request-proof.cjs');
 
@@ -15,6 +18,7 @@ const isId = value => typeof value === 'string' && value.length === 64 && !/[^0-
 const isTime = value => Number.isSafeInteger(value) && value > 0;
 const invalid = () => new Error('Invalid protected Friends relationship proof');
 class InvalidStagedRelationship extends Error {}
+class StagedRelationshipScopeLost extends Error {}
 
 function scopeKey(localProfileId, peerProfileId) {
   if (!isId(localProfileId) || !isId(peerProfileId) || localProfileId === peerProfileId) throw invalid();
@@ -194,7 +198,10 @@ async function authenticEvidence(evidence, { localProfileId, peerProfileId, loca
     }
     rows.push(row);
   }
-  return evidence.episodeId === digestAcceptedFriendsRequests(localProfileId, peerProfileId, rows);
+  if (evidence.episodeId !== digestAcceptedFriendsRequests(localProfileId, peerProfileId, rows)) return null;
+  const requests = rows.map(({ requestId, requestDigest, senderProfileId, recipientProfileId, issuedAtMs, expiresAtMs }) =>
+    Object.freeze({ requestId, requestDigest, senderProfileId, recipientProfileId, issuedAtMs, expiresAtMs, status: 'accepted' }));
+  return Object.freeze({ acceptedAt, requests: Object.freeze(requests) });
 }
 
 function readStagedEntry(entry, localProfileId) {
@@ -295,6 +302,144 @@ async function readStagedFriendsRelationshipEvidenceFromTransaction(tx, { storag
   return entry;
 }
 
+// For worker consumers that did not just decrypt the evidence. A stored room
+// tuple is insufficient once the enrollment, local choice or roster changes.
+async function withStagedRoom({ storage, capability, localRoot, signal, requireCurrent, clock = Date.now }, work) {
+  const authority = readOwnDeviceSyncAuthority(capability);
+  const context = capability?.context;
+  if (!authority || capability.role !== 'recipient' || !context.temporaryRoom || !signal ||
+      typeof requireCurrent !== 'function' || typeof work !== 'function' || typeof storage?.transaction !== 'function') return null;
+  const { profileId: localProfileId, senderDeviceId, recipientDeviceId, rosterHead, routeRevision, expiresAtMs } = context;
+  if (friendsProfileIdForRoot(localRoot) !== localProfileId) return null;
+  let observedAt = 0;
+  let deadline = expiresAtMs;
+  const current = () => {
+    const now = clock();
+    if (signal.aborted || requireCurrent() !== true || authority.current() !== true ||
+        !isTime(now) || now < observedAt || now >= deadline) return false;
+    observedAt = now;
+    return true;
+  };
+  if (!current()) return null;
+  const staging = readStagingContext({ ...context.temporaryRoom, senderDeviceId, recipientDeviceId, rosterHead, routeRevision });
+  if (!staging) return null;
+  try {
+    return await authority.withCurrent(() => storage.transaction(async tx => {
+      if (!current() || !await permitsEstablishedOwnDeviceSync(tx, context, authority.publicKey)) return null;
+      return work(tx, { storage, localProfileId, localRoot, context: staging, nowMs: observedAt }, current, expires => {
+        deadline = Math.min(deadline, expires);
+      });
+    }, () => { if (!current()) throw new StagedRelationshipScopeLost(); }));
+  } catch (error) {
+    if (error instanceof StagedRelationshipScopeLost) return null;
+    throw error;
+  }
+}
+
+async function withCurrentStagedFriendsRelationship(access, work) {
+  const { peerRoot } = access;
+  const peerProfileId = friendsProfileIdForRoot(peerRoot);
+  if (!peerProfileId || peerProfileId === access.capability?.context?.profileId || typeof work !== 'function') return null;
+  return withStagedRoom(access, async (tx, scope, current, limit) => {
+    const evidence = await readStagedFriendsRelationshipEvidenceFromTransaction(tx, { ...scope, peerProfileId, peerRoot });
+    if (!evidence) return null;
+    limit(evidence.expiresAtMs);
+    return current() ? work(tx, evidence, current) : null;
+  });
+}
+
+function listCurrentStagedFriendsRelationships(access) {
+  return withStagedRoom(access, async (tx, scope, current) => {
+    const { storage, localProfileId, nowMs, context } = scope;
+    const entries = await liveStagedEntries(tx, localProfileId, nowMs);
+    const pairs = new FriendsPairStore({ storage, localProfileId });
+    const results = [];
+    for (const entry of entries ?? []) {
+      if (!current()) return null;
+      if (!equal(entry.context, context) || await pairs.readPairFromTransaction(tx, localProfileId, entry.peerProfileId)) continue;
+      if (await authenticEvidence(entry.evidence, { ...entry, localProfileId, nowMs })) results.push(entry);
+    }
+    return results;
+  });
+}
+
+// Installation is called only from the sibling route writer after an exact
+// local confirmation and a freshly checked, bilateral device route. It reuses
+// the original signed acceptance time and leaves delivery keys to the new route.
+async function installStagedRelationshipFromTransaction(tx, { storage, localProfileId,
+  peerProfileId, localRoot, peerRoot, evidence, episodeId, nowMs }) {
+  if (!validStagingInput(storage, localProfileId, peerProfileId, localRoot, peerRoot, nowMs)) return null;
+  const staged = readStagedEntry(evidence, localProfileId);
+  if (staged?.peerProfileId !== peerProfileId || staged?.peerRoot !== peerRoot || staged.localRoot !== localRoot ||
+      staged.evidence.episodeId !== episodeId || staged.expiresAtMs <= nowMs) return null;
+  const stored = await readStagedFriendsRelationshipEvidenceFromTransaction(tx, { storage, localProfileId, peerProfileId,
+    localRoot, peerRoot, context: staged.context, nowMs });
+  if (!stored || !equal(stored, staged)) return null;
+  const verified = await authenticEvidence(stored.evidence, { localProfileId, peerProfileId, localRoot, peerRoot, nowMs });
+  if (!verified) return null;
+  const { acceptedAt: friendSinceMs, requests } = verified;
+  const pair = { localProfileId, peerProfileId, blocked: false, closedThroughMs: 0,
+    revision: 1, changedAtMs: nowMs, friendSinceMs, requests };
+  if (acceptedFriendsEpisode(pair, localProfileId, peerProfileId) !== episodeId) return null;
+  const pairs = new FriendsPairStore({ storage, localProfileId });
+  if (!await pairs.compareAndSetPairFromTransaction(tx, localProfileId, peerProfileId, null, { peerRoot, peerTrust: 'tofu', pair })) return null;
+  await writeEntries(tx, scopeKey(localProfileId, peerProfileId), stored.evidence.requests);
+  const { entries, observedAtMs } = await readStaging(tx, localProfileId);
+  await writeStaging(tx, localProfileId, entries.filter(entry => entry.peerProfileId !== peerProfileId), Math.max(observedAtMs, nowMs));
+  return Object.freeze({ friendSinceMs, pairRevision: pair.revision });
+}
+
+async function installVerifiedTemporarySiblingRelationship({ storage, candidate, ownDevice, localRoot, signal,
+  requireCurrent, clock = Date.now }) {
+  if (!candidate || !(signal instanceof AbortSignal) || typeof requireCurrent !== 'function' || typeof storage?.transaction !== 'function') return null;
+  // Keep the staging store independent of the network worker during startup.
+  const { readNativeTemporarySiblingConsent } = require('./friends-native-temporary-sibling-consent.cjs');
+  const route = readNativeTemporarySiblingConsent(candidate);
+  if (!route || friendsProfileIdForRoot(localRoot) !== route.localProfileId) return null;
+  const { localProfileId, peerProfileId, peerRoot, episodeId } = route;
+  let observedAt = 0;
+  const current = () => {
+    const now = clock();
+    if (signal.aborted || requireCurrent() !== true || route.requireCurrent() !== true ||
+        !isTime(now) || now < observedAt || now >= route.expiresAtMs) return false;
+    observedAt = now;
+    return true;
+  };
+  if (!current() || await candidate.revalidate() !== true || !current()) return null;
+  try {
+    const existing = await storage.transaction(async tx => {
+      if (!current()) return null;
+      const store = new FriendsPairStore({ storage, localProfileId });
+      const snapshot = await store.readPairFromTransaction(tx, localProfileId, peerProfileId);
+      if (!snapshot) return null;
+      const pair = snapshot.pair;
+      if (snapshot.peerRoot !== peerRoot || pair.changedAtMs > observedAt ||
+          acceptedFriendsEpisode(pair, localProfileId, peerProfileId) !== episodeId) return { status: 'unavailable' };
+      const saved = await saveTemporarySiblingRouteFromTransaction(tx, { storage, verified: route,
+        pair: { friendSinceMs: pair.friendSinceMs, pairRevision: pair.revision }, nowMs: observedAt });
+      return { status: saved ? 'installed' : 'unavailable' };
+    }, () => { if (!current()) throw new StagedRelationshipScopeLost(); });
+    if (existing || route.siblingRole !== 'receiver' || !ownDevice || !current()) return existing;
+    const ownContext = ownDevice.context;
+    if (!ownContext?.temporaryRoom || ownContext.profileId !== localProfileId || ownContext.recipientDeviceId !== route.localDeviceId ||
+        ownContext.rosterHead !== route.rosterHeads.localRosterHead || ownContext.temporaryRoom.relayId !== route.temporaryRoom.relayId ||
+        ownContext.temporaryRoom.generationId !== route.temporaryRoom.generationId) return null;
+    return await withCurrentStagedFriendsRelationship({ storage, capability: ownDevice, localRoot, peerRoot, signal, requireCurrent: current, clock },
+      async (tx, evidence, stillCurrent) => {
+        const pair = await installStagedRelationshipFromTransaction(tx, { storage, localProfileId, peerProfileId,
+          localRoot, peerRoot, evidence, episodeId, nowMs: observedAt });
+        if (!pair) return null;
+        if (!stillCurrent() || !await saveTemporarySiblingRouteFromTransaction(tx, { storage, verified: route, pair, nowMs: observedAt })) {
+          throw new StagedRelationshipScopeLost();
+        }
+        return { status: 'installed' };
+      });
+  } catch (error) {
+    if (error instanceof StagedRelationshipScopeLost) return null;
+    throw error;
+  }
+}
+
 async function clearFriendsRelationshipProofFromTransaction(tx, { localProfileId, peerProfileId }) {
   await tx.removeState(namespace, scopeKey(localProfileId, peerProfileId));
   let staging;
@@ -313,4 +458,5 @@ async function clearFriendsRelationshipProofFromTransaction(tx, { localProfileId
 module.exports = { saveFriendsRelationshipRequestFromTransaction, saveFriendsRelationshipAcceptanceFromTransaction,
   readFriendsRelationshipRequestFromTransaction, readFriendsRelationshipEvidenceFromTransaction,
   stageFriendsRelationshipEvidenceFromTransaction, readStagedFriendsRelationshipEvidenceFromTransaction,
-  clearFriendsRelationshipProofFromTransaction };
+  withCurrentStagedFriendsRelationship, listCurrentStagedFriendsRelationships,
+  installVerifiedTemporarySiblingRelationship, clearFriendsRelationshipProofFromTransaction };

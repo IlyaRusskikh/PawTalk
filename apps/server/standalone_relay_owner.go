@@ -243,7 +243,7 @@ func prepareStandaloneRelayWithStartup(runtimeCtx, ctx context.Context, store *m
 	}
 	directRoute := policy.directRoute
 	if consent != nil {
-		directRoute = authorizeConsentManagedRelayDirectRoute(consent.limits.policy)
+		directRoute = authorizeConsentManagedRelayDirectRouteForStore(consent.limits.policy, store)
 	}
 	if directRoute == nil {
 		return nil, nil, errRelayHostObservationDenied

@@ -20,7 +20,8 @@ const { openRelayMailbox, readAuthenticatedDirectMailboxRoute, readAuthenticated
   readAuthenticatedDirectMailboxStorage } =
   require('../electron/dm-relay-mailbox.cjs');
 const { openOwnDeviceRelayMailbox, queryOwnDeviceRelayPermission } = require('../electron/dm-own-device-relay-mailbox.cjs');
-const { readOwnDeviceSyncAuthority } = require('../electron/friends-own-device-sync-authority.cjs');
+const { readOwnDeviceSyncAuthority, issueTemporaryOwnDeviceSyncCapability } = require('../electron/friends-own-device-sync-authority.cjs');
+const { temporaryOwnDeviceStateBinding } = require('../electron/dm-own-device-bootstrap.cjs');
 const { probeFriendsRelayCapabilities, probeTemporaryRoomEnrollment, readTemporaryRoomEnrollmentProof } =
   require('../electron/friends-relay-capabilities.cjs');
 const { acceptDMReceipt, acceptDiscoveredDMEnvelope, encodeDMReceipt, encodeDMText } = require('../electron/dm-message-delivery.cjs');
@@ -47,7 +48,13 @@ const { readFirstContactReturnFromTransaction, saveFirstContactReturnFromTransac
 const { stageAcceptedConsentFromTransaction } = require('../electron/friends-accepted-consent.cjs');
 const { acceptedConsentBinding, processPendingAcceptedConsents } = require('../electron/friends-accepted-consent-worker.cjs');
 const { issueAcceptedConsentOffer } = require('../electron/friends-accepted-consent-offer.cjs');
-const { preparePrivateFriendResolution } = require('../electron/friends-request-proof.cjs');
+const { preparePrivateFriendRequest, preparePrivateFriendResolution, verifyPrivateFriendRequest } = require('../electron/friends-request-proof.cjs');
+const { acceptedFriendsEpisode } = require('../electron/friends-accepted-episode.cjs');
+const { stageFriendsRelationshipEvidenceFromTransaction, installVerifiedTemporarySiblingRelationship,
+  saveFriendsRelationshipRequestFromTransaction, saveFriendsRelationshipAcceptanceFromTransaction } =
+  require('../electron/friends-relationship-proof.cjs');
+const { createNativeTemporarySiblingConsent, readNativeTemporarySiblingConsent, temporarySiblingAttemptId } =
+  require('../electron/friends-native-temporary-sibling-consent.cjs');
 const { friendsProfileIdForRoot } = require('../electron/friends-root-public.cjs');
 const { FriendsPairStore } = require('../electron/friends-pair-store.cjs');
 const { DMTransactionalState } = require('../electron/dm-transactional-state.cjs');
@@ -55,6 +62,7 @@ const { createFriendsHistoryService } = require('../electron/friends-history-ser
 const { createFriendsNativeConsentProvider } = require('../electron/friends-native-consent-provider.cjs');
 const { createNativeFriendsDirectInbox } = require('../electron/friends-native-direct-inbox.cjs');
 const { createTemporaryFriendsDirectInbox } = require('../electron/friends-temporary-direct-inbox.cjs');
+const { createNativeTemporaryDirectRoute } = require('../electron/friends-native-temporary-direct-route.cjs');
 const { saveTemporaryConsentFromTransaction } = require('../electron/friends-temporary-consent.cjs');
 const { temporaryTextWireDigest } = require('../electron/dm-temporary-text-packet.cjs');
 const { nativeInteractiveScope } = require('../electron/friends-native-interactive-scope.cjs');
@@ -76,7 +84,7 @@ const { createFriendsAlternateConsentReceiver, createFriendsSiblingConsentReceiv
 const { signFriendsSignalIdentityProof } = require('../electron/friends-signal-identity.cjs');
 const { signFriendsSignalPreKeyProof } = require('../electron/friends-signal-prekey.cjs');
 const { FriendsRelaySelections } = require('../electron/friends-relay-selections.cjs');
-const { DMRosterReader, rosterPublicationWire } = require('../electron/dm-roster-reader.cjs');
+const { DMRosterReader, readSignedRosterDevice, rosterPublicationWire } = require('../electron/dm-roster-reader.cjs');
 const { DMRosterCheckpointStore } = require('../electron/dm-roster-checkpoint-store.cjs');
 
 const hexId = digit => digit.repeat(64);
@@ -784,7 +792,7 @@ async function fixture(t, onOperation = () => false, mutateChallenge = value => 
   const { friendTargetHeader, directConsentRefreshHeader, directConsentRefreshRosterHeader, directConsentRefreshCompletionHeader,
     refreshedConsentReceiptHeader, alternateConsentHeader, alternateConsentRosterHeader, alternateConsentLookupHeader,
     readReceiptCapabilityHeader, fileGalleryCapabilityHeader, candidateConsentHeader, ownDeviceHeader, relayStorageHeader,
-    temporaryOwnDeviceConsentHeader, ...claimFields } = claims;
+    temporaryOwnDeviceConsentHeader, temporarySiblingRosterHeader, ...claimFields } = claims;
   const expected = { fingerprint, relayId: hexId('1'), generationId: hexId('2'), profileId: hexId('3'),
     deviceId: hexId('4'), rosterHead: hexId('5'), scopes: 12, ...claimFields };
   const challenge = { relayId: expected.relayId, generationId: expected.generationId,
@@ -842,6 +850,7 @@ async function fixture(t, onOperation = () => false, mutateChallenge = value => 
           reply(response, 200, { credential: token }, {
             ...(storage !== undefined && { 'PawTalk-Relay-Storage': storage }),
             ...(ownDeviceConsent !== undefined && { 'PawTalk-Temporary-Own-Device-Consent': ownDeviceConsent }),
+            ...(temporarySiblingRosterHeader !== undefined && { 'PawTalk-Temporary-Sibling-Roster': temporarySiblingRosterHeader }),
             ...(rosterChain && { 'PawTalk-Friend-Roster-Chain': '1' }),
             ...(friendTargetHeader !== undefined && { 'PawTalk-Friend-Target': friendTargetHeader }),
             ...(friendResolution && { 'PawTalk-Friend-Resolution': '1' }),
@@ -2534,7 +2543,7 @@ test('direct consent refresh rejects an old digest, invalid route expiry or mism
   }
 });
 
-function signedRefreshRosters(count = 3) {
+function signedRefreshRosters(count = 3, additionalDevices = []) {
   const root = generateKeyPairSync('ed25519');
   const writer = generateKeyPairSync('ed25519');
   const rootKey = root.publicKey.export({ format: 'jwk' }).x;
@@ -2548,13 +2557,14 @@ function signedRefreshRosters(count = 3) {
   const authority = createHash('sha256').update(authorityFrame).update(authoritySignature).digest('hex');
   let head = '';
   return Array.from({ length: count }, (_, index) => {
+    const extras = typeof additionalDevices === 'function' ? additionalDevices(index) : additionalDevices;
     const record = { revision: index + 1, predecessor: head, expiresAtMs: 1_800_000_005_000,
-      devices: [{ deviceId: writerDevice, deviceKey: writerKey }] };
+      devices: [{ deviceId: writerDevice, deviceKey: writerKey }, ...extras].sort((a, b) => a.deviceId < b.deviceId ? -1 : 1) };
     const frame = friendsRosterRecordFrame(rootKey, authority, record);
     const signature = sign(null, frame, writer.privateKey);
     record.signature = signature.toString('base64url');
     head = createHash('sha256').update(frame).update(signature).digest('hex');
-    return { head, proof: { version: 2, root: rootKey, approval, record } };
+    return { head, proof: { version: 2, root: rootKey, approval, record }, rootPrivateKey: root.privateKey, devicePrivateKey: writer.privateKey };
   });
 }
 
@@ -2665,6 +2675,332 @@ function resolutionStorage(t, localProfileId, timeline = false, persisted = new 
   t.after(() => storage.close());
   return storage;
 }
+
+for (const mode of ['unseen roster', 'stale roster', 'device absent from stale roster']) test(`temporary sibling collects its exact notice, resumes a lost accept and verifies ${mode}`, async t => {
+  const at = 1_800_000_000_000;
+  let now = at;
+  const clock = () => now;
+  const cachedRoster = mode !== 'unseen roster';
+  const own = resolutionProfile(hexId('a'));
+  const sourceKeys = generateKeyPairSync('ed25519');
+  const sourceKey = sourceKeys.publicKey.export({ format: 'jwk' }).x;
+  const sourceDeviceId = createHash('sha256').update(Buffer.from(sourceKey, 'base64url')).digest('hex');
+  const newContactKeys = generateKeyPairSync('ed25519');
+  const newContactKey = newContactKeys.publicKey.export({ format: 'jwk' }).x;
+  const newContactDeviceId = createHash('sha256').update(Buffer.from(newContactKey, 'base64url')).digest('hex');
+  const missingDevice = mode === 'device absent from stale roster';
+  const [olderContact, contact] = signedRefreshRosters(2, index => index && missingDevice
+    ? [{ deviceId: newContactDeviceId, deviceKey: newContactKey }] : []);
+  const peerRoot = contact.proof.root;
+  const peerProfileId = friendsProfileIdForRoot(peerRoot);
+  const peerDeviceId = missingDevice ? newContactDeviceId : contact.proof.approval.writerDevice;
+  const signalKey = index => Buffer.concat([Buffer.of(5), Buffer.alloc(32, index)]).toString('base64url');
+  const ownHead = hexId('5');
+  const sourceSignal = signFriendsSignalIdentityProof({ profileId: own.profileId, deviceId: sourceDeviceId, rosterHead: ownHead,
+    signalPublicKey: signalKey(31), devicePrivateKey: sourceKeys.privateKey });
+  const ownSignal = signFriendsSignalIdentityProof({ profileId: own.profileId, deviceId: own.deviceId, rosterHead: ownHead,
+    signalPublicKey: signalKey(32), devicePrivateKey: own.privateKey });
+  const remoteSignal = signFriendsSignalIdentityProof({ profileId: peerProfileId, deviceId: peerDeviceId, rosterHead: contact.head,
+    signalPublicKey: signalKey(33), devicePrivateKey: missingDevice ? newContactKeys.privateKey : contact.devicePrivateKey });
+  const api = { PublicKey: { deserialize: bytes => ({ serialize: () => Buffer.from(bytes) }) }, CiphertextMessageType: { Whisper: 2 } };
+  const storage = resolutionStorage(t, own.profileId);
+  const request = preparePrivateFriendRequest({ requestId: hexId('d'), senderProfileId: own.profileId, senderRoot: own.root,
+    recipientProfileId: peerProfileId, issuedAtMs: at - 100, expiresAtMs: at + 100 });
+  const requestProof = { ...request.proof, signature: sign(null, request.frame, own.privateKey).toString('base64url') };
+  const checked = await verifyPrivateFriendRequest({ proof: requestProof, expectedSenderProfileId: own.profileId,
+    expectedRecipientProfileId: peerProfileId, pinnedSenderRoot: own.root, nowMs: at - 40 });
+  const verifiedRequest = { ...checked.request, expiresAtMs: requestProof.expiresAtMs };
+  const response = preparePrivateFriendResolution({ request: verifiedRequest, kind: 'accept', actorProfileId: peerProfileId,
+    actorRoot: peerRoot, issuedAtMs: at - 20 });
+  const acceptance = { ...response.proof, signature: sign(null, response.frame, contact.rootPrivateKey).toString('base64url') };
+  const pairScope = { localProfileId: own.profileId, peerProfileId, policy: 'codes-only', maximumRequests: 2 };
+  const pending = applyFriendshipEvent({ ...pairScope, previous: null, nowMs: at - 40,
+    event: { kind: 'request', actorProfileId: own.profileId, request: verifiedRequest, proofKind: 'targeted-friend-code' } }).nextState;
+  const accepted = applyFriendshipEvent({ ...pairScope, previous: pending, nowMs: at - 10, event: acceptance }).nextState;
+  const episodeId = acceptedFriendsEpisode(accepted, own.profileId, peerProfileId);
+  const room = { serverId: '4'.repeat(32), authorityId: hexId('e'), relayId: hexId('1'), generationId: hexId('2') };
+  const attemptId = temporarySiblingAttemptId(episodeId, room, { profileId: peerProfileId, deviceId: peerDeviceId, rosterHead: contact.head },
+    { profileId: own.profileId, deviceId: sourceDeviceId, rosterHead: ownHead }, own.deviceId);
+  assert.notEqual(attemptId, temporarySiblingAttemptId(hexId('f'), room, { profileId: peerProfileId, deviceId: peerDeviceId, rosterHead: contact.head },
+    { profileId: own.profileId, deviceId: sourceDeviceId, rosterHead: ownHead }, own.deviceId));
+  let notice = { attemptId, ticket: hexId('6'), peerProfileId, peerDeviceId, expiresAtMs: at + 300 };
+  let offer = { state: 'ready', digest: hexId('7'), peerProfileId, peerDeviceId, challengeExpiresAtMs: at + 300,
+    routeExpiresAtMs: at + 3000 };
+  let replacementPending = false;
+  let acceptCount = 0;
+  let approved = false;
+  let active = false;
+  const relay = await fixture(t, (input, response, reply) => {
+    switch (input.op) {
+      case 'listSiblingConsentRequests': reply(response, 200, { items: !acceptCount || replacementPending ? [notice] : [] }); break;
+      case 'acceptSiblingConsent':
+        assert.deepEqual(input, { op: input.op, attemptId, ticket: notice.ticket });
+        if (++acceptCount === 1) response.destroy();
+        else { replacementPending = false; reply(response, 200, offer); }
+        break;
+      case 'getTemporarySiblingConsentRoster':
+        assert.deepEqual(input, { op: input.op, digest: offer.digest,
+          knownRevision: cachedRoster ? olderContact.proof.record.revision : 0, knownHead: cachedRoster ? olderContact.head : '' });
+        reply(response, 200, { roster: contact.proof, chain: cachedRoster ? [olderContact.proof] : [] });
+        break;
+      case 'publishIdentity':
+        assert.equal(approved, true);
+        assert.equal(input.signalPublicKey, ownSignal.signalPublicKey);
+        reply(response, 200, { ok: true });
+        break;
+      case 'lookupDirectConsent':
+        assert.equal(input.digest, offer.digest);
+        reply(response, 200, active ? { active, sendRevision: 9, receiveRevision: 10, expiresAtMs: offer.routeExpiresAtMs } : { active });
+        break;
+      case 'confirmDirectConsent':
+        assert.equal(approved, true);
+        assert.equal(input.digest, offer.digest);
+        reply(response, 200, { committed: false });
+        break;
+      case 'getConsentSignalIdentity': reply(response, 200, { proof: remoteSignal }); break;
+      default: assert.fail(input.op);
+    }
+    return true;
+  }, undefined, { profileId: own.profileId, deviceId: own.deviceId, rosterHead: ownHead, relayStorageHeader: 'volatile',
+    temporarySiblingRosterHeader: '1' }, true, false, undefined, undefined, undefined, undefined, '1', '1', undefined, '1', '1');
+  const route = { origin: relay.origin, tlsFingerprint: relay.expected.fingerprint, relayId: room.relayId, generationId: room.generationId };
+  const signal = AbortSignal.timeout(6000);
+  const capability = issueTemporaryOwnDeviceSyncCapability({ profileId: own.profileId, deviceId: own.deviceId, role: 'recipient', api, clock,
+    peerDevice: { deviceId: sourceDeviceId, deviceKey: sourceKey, rosterHead: ownHead, expiresAtMs: at + 5000 },
+    transport: { route }, permission: { rosterHead: ownHead, routeRevision: 2, expiresAtMs: at + 5000, peerSignalProof: sourceSignal },
+    requireCurrent: () => !signal.aborted, withCurrent: work => work(() => !signal.aborted) });
+  assert.ok(capability);
+  const ctx = capability.context;
+  const hash = value => createHash('sha256').update(value).digest('hex');
+  const forward = hash(JSON.stringify(['pawtalk-own-device-temporary-bootstrap-v1', own.profileId, sourceDeviceId, own.deviceId,
+    ownHead, room.relayId, room.generationId, ctx.routeRevision, ctx.expiresAtMs]));
+  const fixtureReply = Buffer.from([1, 2]);
+  const bootstrap = { version: 1, forward, reverse: hexId('f'), peerSignalKey: hash(Buffer.from(sourceSignal.signalPublicKey, 'base64url')),
+    initiator: false, expiresAtMs: at + 4000, permissionExpiresAtMs: ctx.expiresAtMs, attemptId: null,
+    first: { envelopeId: hexId('3'), digest: hexId('4') }, reply: { envelopeId: hexId('5'), digest: hash(fixtureReply),
+      ciphertext: fixtureReply.toString('base64'), accepted: true }, ready: true };
+  const stateKey = [own.profileId, ...[sourceDeviceId, own.deviceId].sort(), temporaryOwnDeviceStateBinding(ctx)].join('.');
+  await storage.transaction(async tx => {
+    await tx.putState('own-device-signal-bootstrap', stateKey, Buffer.from(JSON.stringify(bootstrap)));
+    assert.deepEqual(await stageFriendsRelationshipEvidenceFromTransaction(tx, { storage, localProfileId: own.profileId,
+      peerProfileId, localRoot: own.root, peerRoot, context: { ...ctx.temporaryRoom, senderDeviceId: sourceDeviceId,
+        recipientDeviceId: own.deviceId, rosterHead: ownHead, routeRevision: ctx.routeRevision }, nowMs: at, expiresAtMs: at + 1000,
+      evidence: { episodeId, requests: [{ request: requestProof, acceptance }] } }), { status: 'staged' });
+  });
+  const checkpointRecords = new Map();
+  const checkpoints = new DMRosterCheckpointStore({ async load(key) { return checkpointRecords.get(key) ?? null; },
+    async save(key, value) { checkpointRecords.set(key, value); } });
+  const observedRosters = new DMRosterReader(checkpoints);
+  if (cachedRoster) assert.equal((await observedRosters.observe({ localProfileId: own.profileId, pinnedRoot: peerRoot,
+    proof: olderContact.proof, nowMs: at })).decision, 'accepted');
+  const rosters = {
+    readStoredProof: input => input.pinnedRoot === own.root ? contact.proof : observedRosters.readStoredProof(input),
+    readCurrentDevice: input => observedRosters.readCurrentDevice(input),
+    readCheckpoint: input => observedRosters.readCheckpoint(input),
+    useCurrentDevice: (input, work) => observedRosters.useCurrentDevice(input, work),
+    observe: input => observedRosters.observe(input),
+    observeChain: input => observedRosters.observeChain(input),
+  };
+  const { openTLS, signChallenge } = relay.options();
+  let choiceHeld = false;
+  let selected = true;
+  async function acquireRoom({ ownDevicePeerId, expected, requireCurrent }) {
+    if (ownDevicePeerId !== undefined) assert.equal(ownDevicePeerId, sourceDeviceId);
+    assert.equal(expected.authorityId, room.authorityId);
+    assert.equal(expected.relayId, room.relayId);
+    assert.equal(expected.generationId, room.generationId);
+    const release = new AbortController();
+    return { route, scope: { profileId: own.profileId, deviceId: own.deviceId, origin: route.origin, fingerprint: route.tlsFingerprint },
+      authorityId: room.authorityId, rosterHead: ownHead,
+      ownDevicePeer: { deviceId: sourceDeviceId, rosterHead: ownHead }, signal: AbortSignal.any([signal, release.signal]), expiresAtMs: at + 5000,
+      openTLS, signChallenge, requireCurrent, withAuthority: work => {
+        if (ownDevicePeerId !== undefined) assert.equal(choiceHeld, true, 'room authority must be inside own-device choice');
+        return work(requireCurrent);
+      }, release: () => release.abort() };
+  }
+  const nativeDevices = { get: async () => own, issueSignalIdentityProof: async () => ownSignal };
+  const adapter = createNativeTemporarySiblingConsent({ rosters, api, clock, devices: nativeDevices, acquireRoom });
+  const input = { storage, temporaryRoom: room, capability, localRoot: own.root, peerRoot, peerDeviceId, signal, requireCurrent: () => true,
+    async withOwnSelection(work) {
+      if (!selected) return null;
+      assert.equal(choiceHeld, false);
+      choiceHeld = true;
+      try { return await work(); } finally { choiceHeld = false; }
+    } };
+  assert.equal(await adapter.collect({ ...input, withOwnSelection: undefined }), null);
+  assert.equal(relay.seen.length, 0);
+  assert.equal(await adapter.collect(input), null, 'lost accept response left no usable route');
+  assert.equal(await adapter.collect(input, () => false), null, 'declined local approval left no usable route');
+  assert.equal(relay.seen.some(event => event.op === 'confirmDirectConsent'), false);
+  if (!cachedRoster) {
+    now = offer.challengeExpiresAtMs + 1;
+    notice = { ...notice, ticket: hexId('8'), expiresAtMs: now + 300 };
+    offer = { ...offer, digest: hexId('9'), challengeExpiresAtMs: now + 300 };
+    replacementPending = true;
+  }
+  assert.deepEqual(await adapter.collect(input, () => { approved = true; return true; }), { status: 'waiting' });
+  assert.equal(relay.seen.filter(event => event.op === 'listSiblingConsentRequests').length, cachedRoster ? 1 : 2);
+  assert.equal(relay.seen.filter(event => event.op === 'getTemporarySiblingConsentRoster').length, 1);
+  assert.equal(acceptCount, cachedRoster ? 2 : 3);
+  active = true;
+  const candidate = await adapter.collect(input);
+  const brand = readNativeTemporarySiblingConsent(candidate);
+  assert.equal(brand?.episodeId, episodeId);
+  assert.equal(brand?.pin, remoteSignal.signalPublicKey);
+  assert.equal(brand?.sendRevision, 9);
+  assert.equal(brand?.receiveRevision, 10);
+  assert.equal(readNativeTemporarySiblingConsent({ ...candidate }), null);
+  assert.equal(await candidate.revalidate(), true);
+  selected = false;
+  assert.equal(await candidate.revalidate(), false, 'an unchanged capability cannot bypass replaced local choice');
+  selected = true;
+  active = false;
+  assert.equal(await candidate.revalidate(), false);
+  const pair = new FriendsPairStore({ storage, localProfileId: own.profileId });
+  assert.equal(await pair.readPair(own.profileId, peerProfileId), null, 'a transport brand alone never installs a contact');
+  active = true;
+  assert.deepEqual(await installVerifiedTemporarySiblingRelationship({ storage, candidate, ownDevice: capability,
+    localRoot: own.root, signal, requireCurrent: () => true, clock }), { status: 'installed' });
+  candidate.release();
+  assert.equal(readNativeTemporarySiblingConsent(candidate), null);
+  const installed = await pair.readPair(own.profileId, peerProfileId);
+  assert.equal(acceptedFriendsEpisode(installed.pair, own.profileId, peerProfileId), episodeId);
+  assert.equal(await storage.transaction(tx => readFirstContactReturnFromTransaction(tx, { localProfileId: own.profileId,
+    peerProfileId, localDeviceId: own.deviceId, requestId: requestProof.requestId, direction: 'outgoing' }, at)), null);
+  const direct = createNativeTemporaryDirectRoute({ rosters, api, clock, devices: nativeDevices, acquireRoom, membership: {} });
+  const directInput = { storage, signal, profileId: own.profileId, peerId: peerProfileId, peerDeviceId, temporaryRoom: room,
+    requireCurrent: () => true, expectedPairRevision: installed.pair.revision, friendSinceMs: installed.pair.friendSinceMs };
+  const reopened = await direct.acquireRoute(directInput);
+  assert.ok(reopened);
+  assert.equal(reopened.pin, remoteSignal.signalPublicKey);
+  assert.equal(reopened.context.siblingRole, 'receiver');
+  reopened.release();
+  assert.deepEqual(await direct.withTextRecipients(directInput, ({ targets }) => targets.map(target =>
+    [target.peerDeviceId, target.siblingRole, target.pin])), missingDevice
+    ? { status: 'temporary-devices-unavailable' } : [[peerDeviceId, 'receiver', remoteSignal.signalPublicKey]]);
+  const discovered = Promise.withResolvers();
+  const inbox = createTemporaryFriendsDirectInbox({ api, devices: nativeDevices, acquireRoute: direct.acquireRoute, clock });
+  const stop = inbox.subscribeRoutes({ profileId: own.profileId, deviceId: own.deviceId, storage, signal,
+    requireCurrent: () => true, replaceRoutes: discovered.resolve });
+  try { assert.equal((await discovered.promise).length, 1, 'reopened sibling room reaches the ordinary Inbox subscription'); }
+  finally { stop(); }
+  active = false;
+  assert.equal(await direct.acquireRoute(directInput), null, 'persisted candidate does not survive remote revocation');
+});
+
+test('temporary sibling initiator proves the original episode and new sibling, then installs only its pinned bilateral route', async t => {
+  const at = 1_800_000_000_000;
+  const [ownRoster] = signedRefreshRosters(1);
+  const local = { root: ownRoster.proof.root, profileId: friendsProfileIdForRoot(ownRoster.proof.root),
+    privateKey: ownRoster.rootPrivateKey, deviceId: ownRoster.proof.approval.writerDevice };
+  const extra = generateKeyPairSync('ed25519');
+  const deviceKey = extra.publicKey.export({ format: 'jwk' }).x;
+  const siblingDeviceId = createHash('sha256').update(Buffer.from(deviceKey, 'base64url')).digest('hex');
+  const [roster] = signedRefreshRosters(1, [{ deviceId: siblingDeviceId, deviceKey }]);
+  const peerRoot = roster.proof.root;
+  const peerProfileId = friendsProfileIdForRoot(peerRoot);
+  const anchorPeerDeviceId = roster.proof.approval.writerDevice;
+  const localRosterHead = ownRoster.head;
+  const storage = resolutionStorage(t, local.profileId);
+  const pairScope = { localProfileId: local.profileId, peerProfileId, policy: 'codes-only', maximumRequests: 2 };
+  const prepared = preparePrivateFriendRequest({ requestId: hexId('c'), senderProfileId: local.profileId, senderRoot: local.root,
+    recipientProfileId: peerProfileId, issuedAtMs: at - 100, expiresAtMs: at + 200 });
+  const proof = { ...prepared.proof, signature: sign(null, prepared.frame, local.privateKey).toString('base64url') };
+  const { request } = await verifyPrivateFriendRequest({ proof, expectedSenderProfileId: local.profileId,
+    expectedRecipientProfileId: peerProfileId, pinnedSenderRoot: local.root, nowMs: at - 50 });
+  const verifiedRequest = { ...request, expiresAtMs: proof.expiresAtMs };
+  const pending = applyFriendshipEvent({ ...pairScope, previous: null, nowMs: at - 50,
+    event: { kind: 'request', actorProfileId: local.profileId, request: verifiedRequest, proofKind: 'targeted-friend-code' } }).nextState;
+  const signed = preparePrivateFriendResolution({ request: verifiedRequest, kind: 'accept', actorProfileId: peerProfileId,
+    actorRoot: peerRoot, issuedAtMs: at - 10 });
+  const acceptance = { ...signed.proof, signature: sign(null, signed.frame, roster.rootPrivateKey).toString('base64url') };
+  const accepted = applyFriendshipEvent({ ...pairScope, previous: pending, nowMs: at, event: acceptance }).nextState;
+  const episodeId = acceptedFriendsEpisode(accepted, local.profileId, peerProfileId);
+  const pairs = new FriendsPairStore({ storage, localProfileId: local.profileId });
+  await storage.transaction(async tx => {
+    const pendingRow = { peerRoot, peerTrust: 'tofu', pair: pending };
+    const acceptedRow = { ...pendingRow, pair: accepted };
+    assert.ok(await pairs.compareAndSetPairFromTransaction(tx, local.profileId, peerProfileId, null, pendingRow));
+    assert.ok(await saveFriendsRelationshipRequestFromTransaction(tx, { ...pairScope, pair: pending, proof, nowMs: at - 50 }));
+    assert.ok(await pairs.compareAndSetPairFromTransaction(tx, local.profileId, peerProfileId, pendingRow, acceptedRow));
+    assert.ok(await saveFriendsRelationshipAcceptanceFromTransaction(tx, { ...pairScope, pair: accepted, proof: acceptance, nowMs: at }));
+  });
+  const room = { serverId: '4'.repeat(32), authorityId: hexId('e'), relayId: hexId('1'), generationId: hexId('2') };
+  const expectedAttempt = temporarySiblingAttemptId(episodeId, room, { profileId: local.profileId, deviceId: local.deviceId, rosterHead: localRosterHead },
+    { profileId: peerProfileId, deviceId: anchorPeerDeviceId, rosterHead: roster.head }, siblingDeviceId);
+  const anchorDigest = hexId('6');
+  const offer = { state: 'ready', digest: hexId('7'), peerProfileId, peerDeviceId: siblingDeviceId,
+    challengeExpiresAtMs: at + 300, routeExpiresAtMs: at + 3000 };
+  const signalPublicKey = Buffer.concat([Buffer.of(5), Buffer.alloc(32, 12)]).toString('base64url');
+  const signalProof = signFriendsSignalIdentityProof({ profileId: peerProfileId, deviceId: siblingDeviceId, rosterHead: roster.head,
+    signalPublicKey, devicePrivateKey: extra.privateKey });
+  const localSignalPublicKey = Buffer.concat([Buffer.of(5), Buffer.alloc(32, 13)]).toString('base64url');
+  const localSignal = signFriendsSignalIdentityProof({ profileId: local.profileId, deviceId: local.deviceId, rosterHead: localRosterHead,
+    signalPublicKey: localSignalPublicKey, devicePrivateKey: ownRoster.devicePrivateKey });
+  let published;
+  let rosterReplaced = true;
+  let active = true;
+  const relay = await fixture(t, (input, response, reply) => {
+    if (input.op === 'publishIdentity') {
+      assert.deepEqual(input, { op: 'publishIdentity', rosterHead: localRosterHead, signalPublicKey: localSignalPublicKey,
+        signature: localSignal.signature });
+      published = input;
+      reply(response, 200, { ok: true });
+    } else if (input.op === 'requestSiblingConsent') {
+      assert.ok(published, 'retained device must publish identity before creating the offer');
+      assert.deepEqual(input, { op: input.op, anchorDigest, attemptId: expectedAttempt, siblingDeviceId, replaceDigest: '' });
+      reply(response, 200, offer);
+    } else if (input.op === 'lookupDirectConsent') {
+      assert.equal(input.digest, offer.digest);
+      reply(response, 200, active ? { active, sendRevision: 10, receiveRevision: 9, expiresAtMs: offer.routeExpiresAtMs } : { active });
+    } else {
+      assert.equal(input.op, 'getConsentSignalIdentity');
+      assert.equal(input.digest, offer.digest);
+      reply(response, 200, { proof: signalProof });
+    }
+    return true;
+  }, undefined, { profileId: local.profileId, deviceId: local.deviceId, rosterHead: localRosterHead, relayStorageHeader: 'volatile',
+    temporarySiblingRosterHeader: '1' }, true, false, undefined, undefined, undefined, undefined, '1', '1', undefined, '1', '1');
+  const route = { origin: relay.origin, tlsFingerprint: relay.expected.fingerprint, relayId: room.relayId, generationId: room.generationId };
+  const signal = AbortSignal.timeout(6000);
+  const rosterHeads = { localRosterHead, peerRosterHead: roster.head };
+  const native = createNativeTemporarySiblingConsent({ identity: { get: async () => ({ ...local, profileKey: local.root }) },
+    devices: { async issueSignalIdentityProof({ profileId, deviceId, rosterProof, storage: actualStorage }) {
+      assert.equal(profileId, local.profileId);
+      assert.equal(deviceId, local.deviceId);
+      assert.equal(rosterProof, ownRoster.proof);
+      assert.equal(actualStorage, storage);
+      return rosterReplaced ? { ...localSignal, rosterHead: hexId('e') } : localSignal;
+    } }, rosters: { async readStoredProof({ pinnedRoot }) {
+      assert.ok(pinnedRoot === local.root || pinnedRoot === peerRoot);
+      return pinnedRoot === local.root ? ownRoster.proof : roster.proof;
+    } }, clock: () => at,
+    api: { PublicKey: { deserialize: bytes => ({ serialize: () => Buffer.from(bytes) }) } }, temporaryDirect: {
+      async acquireRoute({ peerDeviceId, requireCurrent }) {
+        assert.equal(peerDeviceId, anchorPeerDeviceId);
+        const mailbox = await relay.open();
+        return { mailbox, route, signal, requireCurrent, withCurrent: work => work(requireCurrent), release: mailbox.close,
+          temporaryRoom: room, context: { localDeviceId: local.deviceId, pairRevision: accepted.revision }, rosterHeads,
+          routeBinding: { digest: anchorDigest } };
+      },
+    } });
+  const input = { storage, signal, ...pairScope, peerRoot, anchorPeerDeviceId, siblingDeviceId, temporaryRoom: room, requireCurrent: () => true };
+  assert.equal(await native.request({ ...input, siblingDeviceId: hexId('f') }), null);
+  assert.equal(await native.request(input), null, 'signed local proof for a replaced roster must not reach the Relay');
+  assert.equal(published, undefined);
+  assert.equal(relay.seen.some(event => event.op === 'requestSiblingConsent'), false);
+  rosterReplaced = false;
+  const candidate = await native.request(input);
+  const verified = readNativeTemporarySiblingConsent(candidate);
+  assert.equal(verified?.pin, signalPublicKey);
+  assert.equal(verified?.siblingRole, 'initiator');
+  assert.equal(verified?.episodeId, episodeId);
+  assert.deepEqual(await installVerifiedTemporarySiblingRelationship({ storage, candidate, localRoot: local.root,
+    signal, requireCurrent: () => true, clock: () => at }), { status: 'installed' });
+  active = false;
+  assert.equal(await candidate.revalidate(), false);
+  candidate.release();
+});
 
 async function acceptedConsentWorkerFixture(t, onOperation, direction = 'outgoing') {
   const local = resolutionProfile(hexId('4'));

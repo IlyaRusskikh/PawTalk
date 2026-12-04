@@ -105,7 +105,17 @@ func (mailbox relayDeviceMailbox) handleDirectConsentHTTP(ctx context.Context, r
 	}
 	switch request.op {
 	case "confirmDirectConsent":
-		committed, err := publisher.confirmAuthenticated(ctx, terms, authenticate)
+		var authorizeNewVote func(context.Context, *sql.Tx, time.Time) error
+		if mailbox.temporarySiblingStore() != nil {
+			authorizeNewVote = func(ctx context.Context, tx *sql.Tx, now time.Time) error {
+				offer, err := loadRelayDirectConsentOfferByDigest(ctx, tx, mailbox.gate.authority.scope, request.digest)
+				if err != nil || offer.Terms != terms {
+					return errRelayDirectRouteDenied
+				}
+				return mailbox.verifyTemporarySiblingOffer(ctx, tx, now, offer)
+			}
+		}
+		committed, err := publisher.confirmAuthenticatedInScope(ctx, terms, authenticate, authorizeNewVote)
 		if err != nil {
 			return err
 		}

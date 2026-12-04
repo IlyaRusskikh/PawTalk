@@ -4,6 +4,7 @@ const { createHash } = require('node:crypto');
 const { processRelayInboxPage } = require('./dm-relay-delivery.cjs');
 const { createNativeFriendsDirectInbox } = require('./friends-native-direct-inbox.cjs');
 const { listTemporaryConsentsFromTransaction, readCurrentTemporaryConsentFromTransaction } = require('./friends-temporary-consent.cjs');
+const { listCurrentTemporarySiblingRoutesFromTransaction } = require('./friends-temporary-sibling-route-store.cjs');
 
 const refreshIntervalMs = 5_000;
 const isId = value => typeof value === 'string' && value.length === 64 && !/[^a-f0-9]/.test(value);
@@ -155,6 +156,28 @@ function createTemporaryFriendsDirectInbox({ api, devices, acquireRoute, clock =
           group.push({ profileId, deviceId, peerId: record.job.peerProfileId, peerDeviceId: record.job.peerDeviceId,
             temporaryRoom: record.binding, expectedRouteBinding: { digest: record.offer.digest, sendRevision, receiveRevision }, expiresAtMs });
           partition.set(key, group);
+        }
+        const siblings = await listCurrentTemporarySiblingRoutesFromTransaction(tx, { storage, localProfileId: profileId,
+          localDeviceId: deviceId, nowMs });
+        for (const route of siblings) {
+          const { temporaryRoom, peerProfileId: peerId, peerDeviceId, digest, sendRevision, receiveRevision, expiresAtMs } = route;
+          const key = scopeKey(temporaryRoom);
+          const group = partition.get(key) ?? [];
+          const samePeer = candidate => candidate.peerId === peerId && candidate.peerDeviceId === peerDeviceId;
+          const matching = group.filter(samePeer);
+          if (matching.length) {
+            // Two independent records for the same recipient must agree, or
+            // no arbitrary record may determine this device's inbound scope.
+            if (matching.length !== 1 || !sameBinding(matching[0].expectedRouteBinding, route)) {
+              const remaining = group.filter(candidate => !samePeer(candidate));
+              if (remaining.length) partition.set(key, remaining);
+              else partition.delete(key);
+            }
+          } else {
+            group.push({ profileId, deviceId, peerId, peerDeviceId, temporaryRoom,
+              expectedRouteBinding: { digest, sendRevision, receiveRevision }, expiresAtMs });
+            partition.set(key, group);
+          }
         }
         return partition;
       });

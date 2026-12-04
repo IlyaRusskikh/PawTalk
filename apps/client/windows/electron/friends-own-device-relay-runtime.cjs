@@ -49,6 +49,7 @@ function createFriendsOwnDeviceRelayRuntime({ withAccess, identity, devices, ros
     let active;
     let after;
     const presenceProgress = new Map();
+    const relationshipProgress = new Map();
 
     async function closeWorker() {
       const previous = active;
@@ -112,6 +113,7 @@ function createFriendsOwnDeviceRelayRuntime({ withAccess, identity, devices, ros
       const failures = matches(previous, candidate) ? previous.failures ?? 0 : 0;
       let nextAt = Infinity;
       if (presence && !candidate.temporary && admission && status === 'ready') nextAt = clock() + readyDelayMs;
+      if (candidate.temporary && admission && status === 'ready') nextAt = clock() + bootstrapDelayMs;
       if (admission && status !== 'ready') {
         const now = clock();
         if (Number.isSafeInteger(now) && now > 0) {
@@ -170,11 +172,17 @@ function createFriendsOwnDeviceRelayRuntime({ withAccess, identity, devices, ros
             }
           }, async close() {} };
         } else {
+          let progress = relationshipProgress.get(candidate.key);
+          if (!progress || !matches(progress.candidate, candidate)) {
+            progress = { candidate, state: {} };
+            relationshipProgress.set(candidate.key, progress);
+          }
           worker = await openWorker({ identity, devices, rosters, api, storage, clock,
             packetTTL: policy.packetTTL, preKeyTTL: policy.preKeyTTL, signal,
             selection: { profileId, deviceId: localDeviceId, peerDeviceId,
               requireCurrent: () => current() && approval.requireCurrent(),
-              withCurrent: approved.withCurrent, temporary: { relayId, generationId, acquireCapability: capability } } });
+              withCurrent: approved.withCurrent, temporary: { relayId, generationId, acquireCapability: capability,
+                temporaryRoom: temporary.temporaryRoom, relationshipProgress: progress.state } } });
         }
         if (!worker || signal.aborted) return null;
         opened = true;
@@ -229,6 +237,7 @@ function createFriendsOwnDeviceRelayRuntime({ withAccess, identity, devices, ros
       const key = keyFor({ profileId, localDeviceId, peerDeviceId });
       statuses.delete(key);
       presenceProgress.delete(key);
+      relationshipProgress.delete(key);
       if (active?.candidate.peerDeviceId === peerDeviceId) active.controller.abort();
     };
     try {
@@ -239,13 +248,14 @@ function createFriendsOwnDeviceRelayRuntime({ withAccess, identity, devices, ros
         const visible = new Set(candidates.map(candidate => candidate.key));
         for (const key of statuses.keys()) if (!visible.has(key)) statuses.delete(key);
         for (const key of presenceProgress.keys()) if (!visible.has(key)) presenceProgress.delete(key);
+        for (const key of relationshipProgress.keys()) if (!visible.has(key)) relationshipProgress.delete(key);
         const pending = candidates.filter(candidate => {
           const previous = statuses.get(candidate.key);
           if (!candidate.admission) {
             observe(candidate, 'unavailable');
             return false;
           }
-          return (presence && !candidate.temporary) || !matches(previous, candidate) || previous.status !== 'ready';
+          return !!presence || !!candidate.temporary || !matches(previous, candidate) || previous.status !== 'ready';
         });
         const now = clock();
         const due = pending.filter(candidate => {
@@ -269,7 +279,7 @@ function createFriendsOwnDeviceRelayRuntime({ withAccess, identity, devices, ros
           }
           if (active) {
             active.passes++;
-            if (result?.status === 'ready' && (next.temporary || !retainReadyChannels)) {
+            if (result?.status === 'ready' && !next.temporary && !retainReadyChannels) {
               after = active.candidate.peerDeviceId;
               await closeWorker();
             }

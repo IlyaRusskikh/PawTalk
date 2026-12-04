@@ -1,0 +1,64 @@
+'use strict';
+
+const { listTemporaryConsentsFromTransaction, readCurrentTemporaryConsentFromTransaction } = require('./friends-temporary-consent.cjs');
+const { listCurrentTemporarySiblingRoutesFromTransaction } = require('./friends-temporary-sibling-route-store.cjs');
+const { installVerifiedTemporarySiblingRelationship } = require('./friends-relationship-proof.cjs');
+
+function createTemporarySiblingDispatcher({ identity, devices, rosters, sibling, clock = Date.now }) {
+  return ({ storage, profileId, signal, requireCurrent }) => {
+    let after = '';
+    const live = () => !signal.aborted && requireCurrent() === true;
+
+    async function poll() {
+      if (!live()) return false;
+      const local = await devices.get(profileId);
+      const root = await identity.get();
+      if (!live() || local?.profileId !== profileId || root?.profileId !== profileId) return false;
+      const current = await storage.transaction(async tx => {
+        const nowMs = clock();
+        const entries = [];
+        const installed = await listCurrentTemporarySiblingRoutesFromTransaction(tx, { storage, localProfileId: profileId,
+          localDeviceId: local.deviceId, nowMs });
+        for (const entry of await listTemporaryConsentsFromTransaction(tx, { localProfileId: profileId, nowMs })) {
+          if (!live()) return null;
+          if (!entry.active || entry.revoked || entry.job.localDeviceId !== local.deviceId) continue;
+          const locator = await readCurrentTemporaryConsentFromTransaction(tx, { storage, localProfileId: profileId, entry, nowMs });
+          if (locator) entries.push(entry);
+        }
+        return { entries, installed };
+      });
+      if (!current || !live()) return false;
+      const targets = new Map();
+      for (const { job, binding, rosterHeads } of current.entries) {
+        if (!live()) return false;
+        const roster = await rosters.readStoredProof({ localProfileId: profileId, pinnedRoot: job.peerRoot, nowMs: clock() });
+        const devices = roster?.record?.devices;
+        if (!Array.isArray(devices) || devices.length > 10) continue;
+        for (const { deviceId } of devices) {
+          if (deviceId === job.peerDeviceId || current.entries.some(entry => entry.job.peerProfileId === job.peerProfileId &&
+              entry.job.peerDeviceId === deviceId && entry.binding.generationId === binding.generationId) ||
+              current.installed.some(route => route.peerProfileId === job.peerProfileId && route.peerDeviceId === deviceId &&
+                route.temporaryRoom.generationId === binding.generationId && route.rosterHeads.peerRosterHead === rosterHeads?.peerRosterHead)) continue;
+          const key = `${binding.generationId}.${job.peerProfileId}.${deviceId}.${job.peerDeviceId}`;
+          targets.set(key, { temporaryRoom: binding, peerProfileId: job.peerProfileId, peerRoot: job.peerRoot,
+            anchorPeerDeviceId: job.peerDeviceId, siblingDeviceId: deviceId });
+        }
+      }
+      const sorted = [...targets.keys()].sort();
+      const key = sorted.find(key => key > after) ?? sorted[0];
+      if (!key || !live()) return false;
+      after = key;
+      const candidate = await sibling.request({ ...targets.get(key), storage, localProfileId: profileId, signal, requireCurrent: live });
+      if (candidate?.status !== 'active') return false;
+      try {
+        const installed = await installVerifiedTemporarySiblingRelationship({ storage, candidate, localRoot: root.profileKey,
+          signal, requireCurrent: live, clock });
+        return installed?.status === 'installed';
+      } finally { candidate.release(); }
+    }
+
+    return Object.freeze({ poll });
+  };
+}
+
+module.exports = { createTemporarySiblingDispatcher };

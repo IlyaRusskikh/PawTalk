@@ -2199,15 +2199,16 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
 
     const temporaryConsent = messaging?.temporaryConsent;
     if (typeof temporaryConsent?.acquire === 'function') {
-      startRequestReceiver(lease, epoch, 'temporaryConsent', ({ store, profileId, signal, requireCurrent }) => ({
-        close() {},
-        async poll() {
+      startRequestReceiver(lease, epoch, 'temporaryConsent', ({ store, profileId, signal, requireCurrent }) => {
+        const sibling = messaging.openTemporarySiblingDispatcher?.({ storage: store, profileId, signal, requireCurrent });
+        return { close() {}, async poll() {
           const result = await processTemporaryFriendsConsents({ storage: store, localProfileId: profileId, signal,
             requireCurrent, acquire: temporaryConsent.acquire, acquireRefresh: temporaryConsent.acquireRefresh,
             pacing: temporaryConsentPacing, now });
-          return { committed: result.activeChanged ? 1 : 0 };
-        },
-      }));
+          const added = requireCurrent() && await sibling?.poll();
+          return { committed: result.activeChanged || added ? 1 : 0 };
+        } };
+      });
     }
 
     if (typeof messaging?.processPendingText === 'function') {

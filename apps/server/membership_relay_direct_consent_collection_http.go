@@ -140,13 +140,21 @@ func (mailbox relayDeviceMailbox) requestSiblingCollection(ctx context.Context, 
 	}
 	scope := mailbox.gate.authority.scope
 	sibling := relayDirectRoutePairDevice{ProfileID: opposite.Device.ProfileID, DeviceID: request.siblingDeviceID}
+	witnesses, _, witnessEnds, err := mailbox.temporarySiblingWitnesses(ctx, tx, now, retained, opposite, sibling, alternate)
+	if err != nil {
+		return denied, time.Time{}, err
+	}
+	if witnesses != nil {
+		anchorExpires = earlierRelayDeadline(anchorExpires, witnessEnds)
+	}
 	stored, err := loadRelaySiblingCollection(ctx, tx, scope, request.attemptID)
 	if err == nil && stored.Alternate != alternate {
 		return denied, time.Time{}, errRelayDirectRouteDenied
 	}
 	if err == nil && (stored.ExpiresAtMS > now.UnixMilli() || stored.OfferDigest != "") {
 		if stored.Retained != retained || stored.Sibling != sibling || stored.SiblingRoster != opposite.RosterHead ||
-			stored.AnchorDigest != request.anchorDigest || stored.ReplacesDigest != request.replacesDigest {
+			stored.AnchorDigest != request.anchorDigest || stored.ReplacesDigest != request.replacesDigest ||
+			!sameSiblingWitnesses(stored.TemporaryWitnesses, witnesses) {
 			return denied, time.Time{}, errRelayDirectRouteDenied
 		}
 		if stored.OfferDigest != "" {
@@ -174,7 +182,7 @@ func (mailbox relayDeviceMailbox) requestSiblingCollection(ctx context.Context, 
 	deadline := earlierRelayDeadline(anchorExpires, issued.Add(mailbox.directConsent.sibling.collectionTTL))
 	row := relaySiblingCollection{AttemptID: request.attemptID, Ticket: ticket, AnchorDigest: request.anchorDigest,
 		ReplacesDigest: request.replacesDigest, Retained: retained, Sibling: sibling, SiblingRoster: opposite.RosterHead,
-		ExpiresAtMS: deadline.UnixMilli(), Alternate: alternate}
+		ExpiresAtMS: deadline.UnixMilli(), Alternate: alternate, TemporaryWitnesses: witnesses}
 	if err := checkPendingSiblingCollection(ctx, tx, scope, now, row); err != nil {
 		return denied, time.Time{}, err
 	}
@@ -201,6 +209,13 @@ func (mailbox relayDeviceMailbox) acceptSiblingCollection(ctx context.Context, t
 	opposite, anchorExpires, err := mailbox.verifyConsentCollectionAnchor(ctx, tx, now, row.AnchorDigest, row.Retained, row.Sibling.DeviceID, row.Alternate)
 	if err != nil || opposite.Device.ProfileID != row.Sibling.ProfileID || opposite.RosterHead != row.SiblingRoster {
 		return denied, time.Time{}, errRelayDirectRouteDenied
+	}
+	witnesses, grant, witnessEnds, err := mailbox.temporarySiblingWitnesses(ctx, tx, now, row.Retained, opposite, row.Sibling, row.Alternate)
+	if err != nil || !sameSiblingWitnesses(row.TemporaryWitnesses, witnesses) || witnesses != nil && grant != sibling.GrantID {
+		return denied, time.Time{}, errRelayDirectRouteDenied
+	}
+	if witnesses != nil {
+		anchorExpires = earlierRelayDeadline(anchorExpires, witnessEnds)
 	}
 	if row.OfferDigest != "" {
 		reply, deadline, err := mailbox.siblingCollectionReady(ctx, tx, now, row, sibling)
@@ -327,6 +342,13 @@ func (mailbox relayDeviceMailbox) listSiblingInvitations(ctx context.Context, tx
 		opposite, anchorExpires, err := mailbox.verifyConsentCollectionAnchor(ctx, tx, now, row.AnchorDigest, row.Retained, row.Sibling.DeviceID, row.Alternate)
 		if err != nil || opposite.Device.ProfileID != row.Sibling.ProfileID || opposite.RosterHead != row.SiblingRoster {
 			continue
+		}
+		witnesses, grant, witnessEnds, err := mailbox.temporarySiblingWitnesses(ctx, tx, now, row.Retained, opposite, row.Sibling, row.Alternate)
+		if err != nil || !sameSiblingWitnesses(row.TemporaryWitnesses, witnesses) || witnesses != nil && grant != actor.GrantID {
+			continue
+		}
+		if witnesses != nil {
+			anchorExpires = earlierRelayDeadline(anchorExpires, witnessEnds)
 		}
 		if checkPendingSiblingCollection(ctx, tx, scope, now, row) != nil {
 			continue

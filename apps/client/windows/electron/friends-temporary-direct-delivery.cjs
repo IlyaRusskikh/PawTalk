@@ -4,6 +4,7 @@ const { readFriendsRelaySelectionFromTransaction } = require('./friends-relay-se
 const { readTemporaryTextPacketBindingFromTransaction } = require('./friends-native-direct-outbox.cjs');
 const { readTemporaryIncomingRoom } = require('./friends-first-contact-inbox.cjs');
 const { listTemporaryConsentsFromTransaction, readCurrentTemporaryConsentFromTransaction } = require('./friends-temporary-consent.cjs');
+const { listCurrentTemporarySiblingRoutesFromTransaction } = require('./friends-temporary-sibling-route-store.cjs');
 
 const unavailable = Object.freeze({ status: 'unavailable' });
 class TemporarySelectionChanged extends Error {}
@@ -19,6 +20,13 @@ async function readTemporaryTextSelectionFromTransaction(tx, { storage, localPro
     if (!room || devices.has(entry.job.peerDeviceId) ||
         (selected && Object.keys(room).some(field => selected[field] !== room[field]))) return null;
     devices.add(entry.job.peerDeviceId);
+    selected = room;
+  }
+  const siblings = await listCurrentTemporarySiblingRoutesFromTransaction(tx, { storage, localProfileId, localDeviceId, peerProfileId, nowMs });
+  for (const route of siblings) {
+    const room = route.temporaryRoom;
+    if (devices.has(route.peerDeviceId) || (selected && Object.keys(room).some(field => selected[field] !== room[field]))) return null;
+    devices.add(route.peerDeviceId);
     selected = room;
   }
   return selected;

@@ -37,9 +37,11 @@ const { createFriendsOwnDeviceSyncAuthority, readOwnDeviceSyncAuthority, issueTe
   require('../electron/friends-own-device-sync-authority.cjs');
 const { FriendsRelayAdmissions } = require('../electron/friends-relay-admissions.cjs');
 const { FriendsPairStore } = require('../electron/friends-pair-store.cjs');
+const { registerTemporaryFriendsRelationshipIPC } = require('../electron/friends-temporary-relationship-ipc.cjs');
 const { preparePrivateFriendRequest, preparePrivateFriendResolution, verifyPrivateFriendRequest } = require('../electron/friends-request-proof.cjs');
 const { saveFriendsRelationshipRequestFromTransaction, saveFriendsRelationshipAcceptanceFromTransaction,
-  readStagedFriendsRelationshipEvidenceFromTransaction, clearFriendsRelationshipProofFromTransaction } =
+  readStagedFriendsRelationshipEvidenceFromTransaction, listCurrentStagedFriendsRelationships, withCurrentStagedFriendsRelationship,
+  clearFriendsRelationshipProofFromTransaction } =
   require('../electron/friends-relationship-proof.cjs');
 const { acceptedFriendsEpisode } = require('../electron/friends-accepted-episode.cjs');
 const { newSharedPinChange } = require('../electron/dm-shared-pin.cjs');
@@ -302,7 +304,7 @@ async function establish({ api, writer, replica, clock, exchangePreKey, bootstra
 }
 
 async function exerciseTemporaryRelationship({ api, writer, replica, root, profile, clock, sender, receiver, send, receive, pending,
-  crossed = false }) {
+  crossed = false, review }) {
   const { profileId } = profile;
   const peer = identity();
   const peerId = friendsProfileIdForRoot(peer.deviceKey);
@@ -338,13 +340,16 @@ async function exerciseTemporaryRelationship({ api, writer, replica, root, profi
   });
   const relationship = { peerId, localRoot: profile.profileKey, peerRoot: peer.deviceKey, requireCurrent: () => true };
   const outgoing = createDMOwnDeviceSync({ api, storage: writer.storage, capability: sender, clock, relationship });
-  const incoming = createDMOwnDeviceSync({ api, storage: replica.storage, capability: receiver, clock, relationship });
+  const incoming = createDMOwnDeviceSync({ api, storage: replica.storage, capability: receiver, clock,
+    relationship: crossed ? { localRoot: profile.profileKey, requireCurrent: () => true } : relationship });
   const expiresAtMs = Math.min(clock() + 20_000, sender.context.expiresAtMs - 1);
-  const publication = { operationId: randomBytes(16).toString('hex'), expectedRevision: 0, expiresAtMs };
+  const publication = await outgoing.planRelationship({ expiresAtMs });
+  assert.equal(publication.status, 'stage');
   assert.deepEqual(await outgoing.stageRelationship(publication), { status: 'staged', revision: 1 });
   const queued = await outgoing.readRelationshipSubmission(publication.operationId);
   assert.equal(queued.status, 'queued');
   assert.deepEqual(await outgoing.sendPending({ transport: send }), { status: 'relay-accepted', revision: 1 });
+  assert.deepEqual(await outgoing.planRelationship({ expiresAtMs }), { status: 'settled' });
   const [reference] = await pending();
   assert.deepEqual(reference, queued.reference);
   assert.deepEqual(await incoming.receive({ reference, transport: receive }), { status: 'staged', acknowledged: true });
@@ -355,6 +360,22 @@ async function exerciseTemporaryRelationship({ api, writer, replica, root, profi
   const staged = await replica.storage.transaction(tx => readStagedFriendsRelationshipEvidenceFromTransaction(tx, lookup));
   assert.deepEqual(staged.evidence, { episodeId: acceptedFriendsEpisode(pair, profileId, peerId),
     requests: proofs.map(({ request, acceptance }) => crossed ? { request } : { request, acceptance }) });
+  const { signal } = new AbortController();
+  let allowed = true;
+  const access = { storage: replica.storage, capability: receiver, localRoot: profile.profileKey,
+    peerRoot: peer.deviceKey, signal, requireCurrent: () => allowed, clock };
+  assert.deepEqual(await withCurrentStagedFriendsRelationship(access, (_tx, verified) => verified), staged);
+  if (review) {
+    assert.deepEqual(await listCurrentStagedFriendsRelationships(access), [staged]);
+    await review(peerId);
+  }
+  assert.equal(await withCurrentStagedFriendsRelationship({ ...access, capability: { ...receiver } }, () => assert.fail()), null);
+  assert.equal(await withCurrentStagedFriendsRelationship(access, async (tx, _verified, current) => {
+    assert.equal(current(), true);
+    await tx.putState('fixture-sibling-activation', peerId, Buffer.from('rollback'));
+    allowed = false;
+  }), null);
+  assert.equal(await replica.storage.transaction(tx => tx.getState('fixture-sibling-activation', peerId)), null);
   assert.equal(await targetPairs.readPair(profileId, peerId), null, 'historical proof does not authorize a live pair');
   const secondPublication = { ...publication, operationId: randomBytes(16).toString('hex'), expectedRevision: 1 };
   assert.deepEqual(await outgoing.stageRelationship(secondPublication), { status: 'staged', revision: 2 });
@@ -515,6 +536,26 @@ async function exerciseTemporaryOwnDeviceHTTPS({ input, api, writer, replica, ro
       },
       onChanged(peer) { runtimes.get(active).wake(peer); },
     });
+    let seenCandidate;
+    const recipientLookups = [];
+    registerTemporaryFriendsRelationshipIPC({ ipcMain, identity, membership, api,
+      devices: replica.devices, rosters: replica.rosters,
+      authorized(event) { assert.equal(event.senderFrame, panel.webContents.mainFrame); },
+      captureDocument: () => () => assert.equal(panel.isDestroyed(), false), captureForeground: () => () => assert.ok(requireCurrent()),
+      withAccess: work => work(partyScope(replica)),
+      async acquireRelay(options) {
+        const lease = await acquireNativeTemporaryOwnDeviceRelay({ ...options, openTLS });
+        recipientLookups.push({ room: Boolean(lease) });
+        if (!lease) return null;
+        return { ...lease, async acquireCapability(...args) {
+          const capability = await lease.acquireCapability(...args);
+          recipientLookups.push({ capability: Boolean(capability) });
+          return capability;
+        } };
+      },
+      sibling: { collect() { assert.fail('Declined candidate tried to confirm a route'); } },
+      confirm(peerId) { seenCandidate = peerId; return false; },
+    });
     await panel.loadURL('data:text/html,' + encodeURIComponent('<!doctype html><title>Temporary own-device fixture</title>'));
     const action = async (party, kind) => {
       active = party;
@@ -573,7 +614,17 @@ async function exerciseTemporaryOwnDeviceHTTPS({ input, api, writer, replica, ro
     console.log('PASS native encrypted nickname crosses real pinned temporary Go Relay with exact acknowledgement');
     for (const crossed of [false, true]) {
       await exerciseTemporaryRelationship({ api, writer, replica, root, profile, clock, sender: sender.capability, receiver: receiver.capability,
-        send: sender.mailbox, receive: receiver.mailbox, pending: async () => (await receiver.mailbox.pending()).items, crossed });
+        send: sender.mailbox, receive: receiver.mailbox, pending: async () => (await receiver.mailbox.pending()).items, crossed,
+        review: crossed ? undefined : async peerId => {
+          const call = (name, ...args) => panel.webContents.executeJavaScript(`window.desktop.${name}(${args.map(arg => JSON.stringify(arg)).join(',')})`);
+          const sourceDeviceId = writer.local.deviceId;
+          assert.deepEqual(await call('listTemporaryFriendsRelationships', serverId), { status: 'ready', contacts: [{ peerId, sourceDeviceId }] },
+            `Protected recipient lookups: ${JSON.stringify(recipientLookups)}`);
+          assert.deepEqual(await call('approveTemporaryFriendsRelationship', serverId, replica.local.deviceId, peerId), { status: 'unavailable' });
+          assert.equal(seenCandidate, undefined);
+          assert.deepEqual(await call('approveTemporaryFriendsRelationship', serverId, sourceDeviceId, peerId), { status: 'cancelled' });
+          assert.equal(seenCandidate, peerId);
+        } });
     }
     console.log('PASS native signed relationship evidence is staged over the real pinned Relay, and blocked proof is withheld');
     assert.deepEqual(await action(writer, 'revoke'), { status: 'closed' });

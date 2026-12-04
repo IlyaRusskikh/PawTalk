@@ -136,4 +136,4 @@ function firstContactReturnBinding(locator) {
 }
 
 module.exports = { saveFirstContactReturnFromTransaction, readFirstContactReturnFromTransaction,
-  findFirstContactReturnFromTransaction, loadFirstContactReturn, firstContactReturnBinding };
+  findFirstContactReturnFromTransaction, loadFirstContactReturn, firstContactReturnBinding, isSignalPublicKey };

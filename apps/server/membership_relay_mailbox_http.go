@@ -274,6 +274,13 @@ func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error
 			return request, errRelaySessionDenied
 		}
 		expected = []string{"digest", "knownRevision", "knownHead"}
+	case "getTemporarySiblingConsentRoster":
+		if nullTargetField || !validHexID(request.digest, 64) || request.knownRevision < 0 ||
+			request.knownRevision > relayHostSafeInteger || (request.knownRevision == 0 && request.knownHead != "") ||
+			(request.knownRevision > 0 && !validHexID(request.knownHead, 64)) {
+			return request, errRelaySessionDenied
+		}
+		expected = []string{"digest", "knownRevision", "knownHead"}
 	case "confirmDirectConsentRefresh", "getRefreshedConsentReceipt", "getDirectConsentRefreshCompletion":
 		if !validHexID(request.digest, 64) || !validHexID(request.anchorDigest, 64) || request.digest == request.anchorDigest {
 			return request, errRelaySessionDenied
@@ -485,6 +492,9 @@ func (handler *relayMailboxHTTPHandler) ServeHTTP(w http.ResponseWriter, r *http
 		}
 		if request.op == "finish" && handler.mailbox.siblingConsentHTTPEnabled() {
 			w.Header().Set("PawTalk-Sibling-Consent", "1")
+			if handler.mailbox.temporarySiblingStore() != nil {
+				w.Header().Set("PawTalk-Temporary-Sibling-Roster", "1")
+			}
 			w.Header().Set("PawTalk-Alternate-Consent", "1")
 			w.Header().Set("PawTalk-Alternate-Consent-Lookup", "1")
 			w.Header().Set("PawTalk-Alternate-Consent-Roster", "1")
@@ -672,6 +682,8 @@ func (handler *relayMailboxHTTPHandler) handle(ctx context.Context, controller *
 		return mailbox.directConsentRefreshRosterHTTP(ctx, controller, request, binding, credential, reply)
 	case "getAlternateConsentRoster":
 		return mailbox.alternateConsentRosterHTTP(ctx, controller, request, binding, credential, reply)
+	case "getTemporarySiblingConsentRoster":
+		return mailbox.temporarySiblingRosterHTTP(ctx, controller, request, binding, credential, reply)
 	case "getDirectConsentRefreshCompletion":
 		return mailbox.directConsentRefreshCompletionHTTP(ctx, controller, request, binding, credential, reply)
 	case "confirmAlternateConsent":

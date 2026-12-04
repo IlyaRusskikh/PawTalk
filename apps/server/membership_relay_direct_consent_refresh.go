@@ -105,6 +105,11 @@ func (publisher relayDirectConsentPublisher) readSamePairConsentRefreshState(ctx
 	if actor != result.route.First && actor != result.route.Second {
 		return denied, errRelayDirectRouteDenied
 	}
+	result.deadline, err = temporarySiblingRouteDeadline(ctx, tx, publisher.gate.runtime.store, scope, anchor,
+		[2]relayDirectRoutePairParticipant{result.route.First, result.route.Second}, now, result.deadline)
+	if err != nil {
+		return denied, err
+	}
 	return result, nil
 }
 
@@ -209,7 +214,7 @@ func (publisher relayDirectConsentPublisher) checkSamePairRefresh(ctx context.Co
 		if err != nil || live.digest != record.digest || live.fence != terms.fence {
 			return errRelayDirectRouteDenied
 		}
-		authorize := authorizeConsentManagedRelayDirectRoute(publisher.limits.policy)
+		authorize := authorizeConsentManagedRelayDirectRouteForStore(publisher.limits.policy, publisher.gate.runtime.store)
 		address := directRoutePairAddresses(route.First.Device, route.Second.Device)[0]
 		window, err := authorize(ctx, tx, route.Scope, address, now)
 		if err != nil || window.Revision != route.ExpectedRevisions[0]+1 {

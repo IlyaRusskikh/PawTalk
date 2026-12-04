@@ -5,6 +5,8 @@ import { Button } from './ui/Button';
 type Desktop = NonNullable<Window['desktop']>;
 type Listing = Awaited<ReturnType<NonNullable<Desktop['listTemporaryFriendsOwnDeviceSync']>>>;
 type Peer = Extract<Listing, { status: 'ready' }>['devices'][number];
+type Contacts = Awaited<ReturnType<NonNullable<Desktop['listTemporaryFriendsRelationships']>>>;
+type Contact = Extract<Contacts, { status: 'ready' }>['contacts'][number];
 type Action = 'approve' | 'revoke';
 
 const deviceStatuses = {
@@ -24,15 +26,25 @@ const actionMessages = {
   cancelled: 'Действие отменено.',
 } as const;
 
+const relationshipMessages = {
+  waiting: 'Ожидается подтверждение контакта в этой комнате.',
+  installed: 'Контакт подтверждён на этом устройстве.',
+  unavailable: 'Подтверждение контакта сейчас недоступно.',
+  cancelled: 'Действие отменено.',
+} as const;
+
 function foreground() {
   return !document.hidden && document.hasFocus();
 }
 
 export function TemporaryRelayOwnDeviceSync({ serverId, name }: { serverId: string; name: string }) {
   const { listTemporaryFriendsOwnDeviceSync: list, changeTemporaryFriendsOwnDeviceSync: change,
+    listTemporaryFriendsRelationships: listContacts, approveTemporaryFriendsRelationship: approveContact,
     onFriendsHistoryCleared: onClear } = window.desktop ?? {};
   useLanguage();
   const [listing, setListing] = useState<Listing>();
+  const [contacts, setContacts] = useState<Contacts>();
+  const [relationshipNotice, setRelationshipNotice] = useState<keyof typeof relationshipMessages>();
   const [message, setMessage] = useState<{ status: keyof typeof actionMessages; peerDeviceId: string }>();
   const [busy, setBusy] = useState(false);
   const active = useRef({ mounted: false, opened: false, pending: false, refresh: false, epoch: 0 });
@@ -70,6 +82,8 @@ export function TemporaryRelayOwnDeviceSync({ serverId, name }: { serverId: stri
       ui.refresh = false;
       setListing(undefined);
       setMessage(undefined);
+      setContacts(undefined);
+      setRelationshipNotice(undefined);
     }
     function focus() {
       if (!ui.opened || !foreground()) return;
@@ -124,6 +138,25 @@ export function TemporaryRelayOwnDeviceSync({ serverId, name }: { serverId: stri
     });
   }
 
+  function showContacts() {
+    if (!listContacts) return;
+    void perform(async current => {
+      const reply = await listContacts(serverId).catch(() => ({ status: 'unavailable' as const }));
+      if (current()) { setContacts(reply); setRelationshipNotice(undefined); }
+    });
+  }
+
+  function confirmContact(contact: Contact) {
+    if (!approveContact || contacts?.status !== 'ready' || !contacts.contacts.includes(contact)) return;
+    void perform(async current => {
+      const { status } = await approveContact(serverId, contact.sourceDeviceId, contact.peerId)
+        .catch(() => ({ status: 'unavailable' as const }));
+      if (!current()) return;
+      setRelationshipNotice(status);
+      if (status === 'installed') setContacts({ status: 'ready', contacts: contacts.contacts.filter(row => row.peerId !== contact.peerId) });
+    });
+  }
+
   const peers = listing?.status === 'ready' ? listing.devices : [];
   const announce = message && !peers.some(peer => peer.deviceId === message.peerDeviceId &&
     (peer.status === message.status || (message.status === 'waiting' && peer.status === 'approved')));
@@ -155,5 +188,19 @@ export function TemporaryRelayOwnDeviceSync({ serverId, name }: { serverId: stri
         </div>
       </li>;
     })}</ul>}
+    {listContacts && approveContact && <>
+      <div className="modal-actions">
+        <Button type="button" disabled={busy} onClick={showContacts}>{t('Найти друзей с другого устройства')}</Button>
+      </div>
+      {relationshipNotice && <p role="status">{t(relationshipMessages[relationshipNotice])}</p>}
+      {contacts?.status === 'unavailable' && <p role="status">{t('Проверка друзей сейчас недоступна.')}</p>}
+      {contacts?.status === 'ready' && (!contacts.contacts.length ? <p role="status">{t('Нет друзей, ожидающих подтверждения.')}</p>
+        : <ul className="form-fields">{contacts.contacts.map(contact => {
+          const label = `${contact.peerId.slice(0, 8)}…${contact.peerId.slice(-8)}`;
+          return <li key={`${contact.peerId}.${contact.sourceDeviceId}`}>
+            <Button type="button" disabled={busy} onClick={() => confirmContact(contact)}>{t('Подтвердить друга {0}', label)}</Button>
+          </li>;
+        })}</ul>)}
+    </>}
   </fieldset>;
 }

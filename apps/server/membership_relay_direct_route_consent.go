@@ -197,6 +197,12 @@ func (publisher relayDirectConsentPublisher) confirm(ctx context.Context, terms 
 
 func (publisher relayDirectConsentPublisher) confirmAuthenticated(ctx context.Context, terms relayDirectConsentTerms,
 	authenticate relayDirectConsentActor) (bool, error) {
+	return publisher.confirmAuthenticatedInScope(ctx, terms, authenticate, nil)
+}
+
+func (publisher relayDirectConsentPublisher) confirmAuthenticatedInScope(ctx context.Context, terms relayDirectConsentTerms,
+	authenticate relayDirectConsentActor, authorizeNewVote func(context.Context, *sql.Tx, time.Time) error,
+) (bool, error) {
 	pair := terms.pair()
 	if authenticate == nil || !validHexID(terms.challenge, 64) || terms.fence < 0 || terms.fence >= relayHostSafeInteger {
 		return false, errRelayDirectRouteDenied
@@ -244,6 +250,11 @@ func (publisher relayDirectConsentPublisher) confirmAuthenticated(ctx context.Co
 		}
 		if publisher.gate.pausedIngress != nil {
 			return errRelayIngressPaused
+		}
+		if authorizeNewVote != nil {
+			if err := authorizeNewVote(ctx, tx, now); err != nil {
+				return err
+			}
 		}
 		if err := publisher.verifyTerms(ctx, tx, now, pair, terms); err != nil {
 			return err

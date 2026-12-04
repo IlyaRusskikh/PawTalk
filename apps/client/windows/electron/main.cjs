@@ -31,6 +31,9 @@ const { registerFriendsFirstDeviceSetupIPC } = require('./friends-first-device-s
 const { registerFriendsDeviceRosterIPC } = require('./friends-device-roster-ipc.cjs');
 const { registerFriendsOwnDeviceRelayIPC } = require('./friends-own-device-relay-ipc.cjs');
 const { registerTemporaryFriendsOwnDeviceSyncIPC } = require('./friends-temporary-own-device-ipc.cjs');
+const { registerTemporaryFriendsRelationshipIPC } = require('./friends-temporary-relationship-ipc.cjs');
+const { createNativeTemporarySiblingConsent } = require('./friends-native-temporary-sibling-consent.cjs');
+const { createTemporarySiblingDispatcher } = require('./friends-temporary-sibling-dispatch.cjs');
 const { createFriendsOwnDeviceRelayRuntime } = require('./friends-own-device-relay-runtime.cjs');
 const { createFriendsOwnPresenceProvider } = require('./presence/friends-own-presence-provider.cjs');
 const { createFriendsPresenceActivity } = require('./presence/friends-presence-activity.cjs');
@@ -211,6 +214,8 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
     } } }),
   });
   const temporaryDirect = enableTemporaryFirstContact && direct && createNativeTemporaryDirectRoute({ ...nativeContext, membership: membershipClient });
+  const temporarySibling = temporaryDirect && nativeSignal?.ownDeviceSync &&
+    createNativeTemporarySiblingConsent({ ...nativeContext, membership: membershipClient, temporaryDirect });
   const temporaryDelivery = temporaryDirect && bindTemporaryFriendsDelivery({ primary: { ...direct, ...messaging },
     temporary: createNativeFriendsDirectOutbox({ api: nativeSignal.api, devices: relayDevice,
       acquireRoute: temporaryDirect.acquireRoute, withTextRecipients: temporaryDirect.withTextRecipients,
@@ -225,6 +230,9 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
     ...temporaryDelivery,
     acceptedConsent: direct?.acceptedConsent ?? consent,
     ...(enableTemporaryFirstContact && { temporaryConsent: createNativeTemporaryFriendsConsent({ ...nativeContext, membership: membershipClient }) }),
+    ...(temporarySibling && { openTemporarySiblingDispatcher: createTemporarySiblingDispatcher({
+      identity, devices: relayDevice, rosters: rosterReader, sibling: temporarySibling,
+    }) }),
     ...(typeof direct?.standbyText?.stage === 'function' && { stageStandby(input) {
       const { target, ...scope } = input;
       return direct.standbyText.stage(scope, { ...target, digest: target.authorizationDigest });
@@ -519,6 +527,20 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
         detail: [name, t('ID устройства') + ' ' + deviceId].filter(Boolean).join('\n'),
         buttons: [t('Отмена'), title], cancelId: 0, defaultId: 0, noLink: true,
       });
+      await new Promise(resolve => setImmediate(resolve));
+      return result.response === 1;
+    },
+  });
+  if (temporarySibling) registerTemporaryFriendsRelationshipIPC({
+    ipcMain, authorized, captureDocument: captureCurrentDocument, captureForeground,
+    withAccess: work => history.withOwnDeviceRelayAccess(profileId => relayDevice.get(profileId), work),
+    identity, devices: relayDevice, rosters: rosterReader, membership: membershipClient, api: nativeSignal.api,
+    sibling: temporarySibling, onInstalled: publishFriendsActivity,
+    async confirm(peerId) {
+      const title = t('Подтвердить друга на этом устройстве');
+      const result = await dialog.showMessageBox(win, { type: 'question', title,
+        message: t('Разрешить этому контакту обмен личными сообщениями с этим устройством в текущей комнате?'),
+        detail: peerId, buttons: [t('Отмена'), title], cancelId: 0, defaultId: 0, noLink: true });
       await new Promise(resolve => setImmediate(resolve));
       return result.response === 1;
     },

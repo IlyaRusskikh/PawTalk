@@ -33,10 +33,18 @@ type relaySiblingCollection struct {
 	Sibling                                         relayDirectRoutePairDevice
 	SiblingRoster, OfferDigest                      string
 	ExpiresAtMS                                     int64
-	Alternate                                       bool `json:",omitempty"`
+	Alternate                                       bool      `json:",omitempty"`
+	TemporaryWitnesses                              *[3]int64 `json:",omitempty"`
 }
 
 func (row relaySiblingCollection) valid() bool {
+	if row.TemporaryWitnesses != nil {
+		for _, revision := range row.TemporaryWitnesses {
+			if revision <= 0 || revision > relayHostSafeInteger {
+				return false
+			}
+		}
+	}
 	return validHexID(row.AttemptID, 64) && validHexID(row.Ticket, 64) && validHexID(row.AnchorDigest, 64) &&
 		(row.ReplacesDigest == "" || validHexID(row.ReplacesDigest, 64)) &&
 		(!row.Alternate || row.ReplacesDigest == "") &&
@@ -46,6 +54,12 @@ func (row relaySiblingCollection) valid() bool {
 		row.Sibling.ProfileID != row.Retained.Device.ProfileID && validHexID(row.SiblingRoster, 64) &&
 		(row.OfferDigest == "" || validHexID(row.OfferDigest, 64)) && row.ExpiresAtMS > 0 &&
 		row.ExpiresAtMS <= relayHostSafeInteger
+}
+
+func sameSiblingCollection(left, right relaySiblingCollection) bool {
+	match := sameSiblingWitnesses(left.TemporaryWitnesses, right.TemporaryWitnesses)
+	left.TemporaryWitnesses, right.TemporaryWitnesses = nil, nil
+	return match && left == right
 }
 
 func decodeRelaySiblingCollection(scanner interface{ Scan(...any) error }) (relaySiblingCollection, error) {

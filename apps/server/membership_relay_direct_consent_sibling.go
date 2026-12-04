@@ -17,7 +17,8 @@ import (
 func (mailbox relayDeviceMailbox) prepareSiblingConsentOffer(ctx context.Context, anchorDigest, attempt, replacesDigest string,
 	window relayDirectConsentIssueWindow, authenticateRetained, authenticateSibling relayDirectConsentActor,
 ) (relayDirectConsentOffer, error) {
-	if !mailbox.directConsentIssueHTTPEnabled() || !validHexID(anchorDigest, 64) || !validHexID(attempt, 64) ||
+	if !mailbox.directConsentIssueHTTPEnabled() || mailbox.temporarySiblingStore() != nil ||
+		!validHexID(anchorDigest, 64) || !validHexID(attempt, 64) ||
 		(replacesDigest != "" && !validHexID(replacesDigest, 64)) ||
 		authenticateRetained == nil || authenticateSibling == nil {
 		return relayDirectConsentOffer{}, errRelayDirectRouteDenied
@@ -101,12 +102,10 @@ func (mailbox relayDeviceMailbox) storeFirstSiblingConsent(ctx context.Context, 
 ) (relayDirectConsentOffer, error) {
 	reject := relayDirectConsentOffer{}
 	scope := publisher.gate.authority.scope
-	keyDigest, err := relayDirectConsentDigest("pawtalk-relay-sibling-offer-key-v1", anchorDigest, attempt, replacesDigest,
-		retained.Device.ProfileID, retained.Device.DeviceID, sibling.Device.ProfileID, sibling.Device.DeviceID)
+	key, err := relaySiblingOfferKey(anchorDigest, attempt, replacesDigest, retained.Device, sibling.Device)
 	if err != nil {
 		return reject, err
 	}
-	key := relaypolicy.FriendRequestInboxKey{RequesterID: retained.Device.ProfileID, RequestID: relayDirectSiblingOfferPrefix + keyDigest}
 	first, second := retained, sibling
 	if first.Device.ProfileID > second.Device.ProfileID {
 		first, second = second, first
@@ -170,6 +169,15 @@ func (mailbox relayDeviceMailbox) storeFirstSiblingConsent(ctx context.Context, 
 		return reject, errRelayDirectRouteDenied
 	}
 	return relayDirectConsentOffer{Key: key, Terms: terms, Digest: digest}, nil
+}
+
+func relaySiblingOfferKey(anchorDigest, attempt, replacesDigest string, retained, sibling relayDirectRoutePairDevice) (relaypolicy.FriendRequestInboxKey, error) {
+	digest, err := relayDirectConsentDigest("pawtalk-relay-sibling-offer-key-v1", anchorDigest, attempt, replacesDigest,
+		retained.ProfileID, retained.DeviceID, sibling.ProfileID, sibling.DeviceID)
+	if err != nil {
+		return relaypolicy.FriendRequestInboxKey{}, err
+	}
+	return relaypolicy.FriendRequestInboxKey{RequesterID: retained.ProfileID, RequestID: relayDirectSiblingOfferPrefix + digest}, nil
 }
 
 // Retire the exact expired attempt and its single half in the same writer

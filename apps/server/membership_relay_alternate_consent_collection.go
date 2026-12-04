@@ -112,6 +112,13 @@ func (mailbox relayDeviceMailbox) lookupAlternateConsentRequest(ctx context.Cont
 	if err != nil || opposite.Device.ProfileID != row.Sibling.ProfileID || opposite.RosterHead != row.SiblingRoster {
 		return denied, time.Time{}, errRelayDirectRouteDenied
 	}
+	witnesses, _, witnessEnds, err := mailbox.temporarySiblingWitnesses(ctx, tx, now, retained, opposite, row.Sibling, true)
+	if err != nil || !sameSiblingWitnesses(row.TemporaryWitnesses, witnesses) {
+		return denied, time.Time{}, errRelayDirectRouteDenied
+	}
+	if witnesses != nil {
+		anchorExpires = earlierRelayDeadline(anchorExpires, witnessEnds)
+	}
 	rowEnds := earlierRelayDeadline(anchorExpires, time.UnixMilli(row.ExpiresAtMS))
 	if row.OfferDigest == "" {
 		if err := checkPendingSiblingCollection(ctx, tx, scope, now, row); err != nil {
@@ -125,7 +132,7 @@ func (mailbox relayDeviceMailbox) lookupAlternateConsentRequest(ctx context.Cont
 		return denied, time.Time{}, errRelayDirectRouteDenied
 	}
 	sealed, err := loadAlternateConsentCollectionForOffer(ctx, tx, scope, offer)
-	if err != nil || sealed != row {
+	if err != nil || !sameSiblingCollection(sealed, row) {
 		return denied, time.Time{}, errRelayDirectRouteDenied
 	}
 	expires, err := mailbox.reusableConsentOffer(ctx, tx, now, retained, offer)
@@ -179,7 +186,7 @@ func (mailbox relayDeviceMailbox) clearExpiredAlternateConsentHalf(ctx context.C
 		return errRelayDirectRouteDenied
 	}
 	sealed, err := loadAlternateConsentCollectionForOffer(ctx, tx, scope, offer)
-	if err != nil || sealed != row {
+	if err != nil || !sameSiblingCollection(sealed, row) {
 		return errRelayDirectRouteDenied
 	}
 	terms := offer.Terms

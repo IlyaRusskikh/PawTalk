@@ -1,0 +1,292 @@
+//go:build linux || windows
+
+package main
+
+import (
+	"bufio"
+	"context"
+	"crypto/ed25519"
+	"crypto/tls"
+	"database/sql"
+	"encoding/hex"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"pawtalk/server/internal/access"
+)
+
+func TestTemporarySiblingConsentRequiresExactIndependentEnrollmentHTTPS(t *testing.T) {
+	t.Run("established", func(t *testing.T) { testTemporarySiblingConsentHTTPS(t, false, false) })
+	t.Run("anchor-lost-between-votes", func(t *testing.T) { testTemporarySiblingConsentHTTPS(t, true, false) })
+	t.Run("alternate", func(t *testing.T) { testTemporarySiblingConsentHTTPS(t, false, true) })
+}
+
+func testTemporarySiblingConsentHTTPS(t *testing.T, revokeBeforeCommit, alternate bool) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	store := testMembershipStore(t)
+	certificate, fingerprint, err := roomCertificate(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldCommunity, retainedCommunity := newTestMemberSigner(126), newTestMemberSigner(127)
+	siblingCommunity := newTestMemberSigner(128).device
+	owner := protectedSelfhostOwner{ProfileKey: hex.EncodeToString(oldCommunity.root.Public().(ed25519.PublicKey)),
+		DeviceKey: hex.EncodeToString(oldCommunity.device.Public().(ed25519.PublicKey)), AgreementKey: testRecipientKey(t, 11),
+		Nickname: "Sibling fixture", DeviceLabel: "First"}
+	pending, err := prepareProtectedSelfhost(ctx, store, fingerprint, owner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runtime, ready, err := pending.activate(ctx, store, signProtectedSelfhostFixture(t, pending.offer, fingerprint, owner.AgreementKey, oldCommunity))
+	if err != nil {
+		t.Fatal(err)
+	}
+	bootstrap, secret := temporaryRelayFixtureBootstrap(t)
+	relay, release, err := prepareTemporarySelfhostRelay(ctx, ctx, runtime, ready, bootstrap, temporaryRelayFixtureParent(t, bootstrap, secret))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	server := httptest.NewUnstartedServer(restrictTemporarySelfhostRelay(protectedStandaloneHTTPHandler(runtime, config{}, nil, relay)))
+	if address, ok := server.Listener.Addr().(*net.TCPAddr); !ok || !address.IP.IsLoopback() {
+		server.Listener.Close()
+		t.Fatal("temporary room qualification must listen on loopback only")
+	}
+	server.TLS = &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{certificate}, NextProtos: []string{"http/1.1"}}
+	server.StartTLS()
+	defer server.Close()
+	client := selfhostPinnedClient(certificate.Leaf, fingerprint)
+	defer client.CloseIdleConnections()
+	request := func(method, path, token string, input any, status int, output any) {
+		t.Helper()
+		selfhostFixtureRequest(t, client, server.URL, method, path, token, input, status, output)
+	}
+	deviceID := func(key ed25519.PrivateKey) string { return publicKeyID(key.Public().(ed25519.PublicKey)) }
+	signature := func(key ed25519.PrivateKey, frame []byte) string { return b64.EncodeToString(ed25519.Sign(key, frame)) }
+	openCommunity := func(key ed25519.PrivateKey) protectedSessionReceipt {
+		t.Helper()
+		var challenge protectedSessionChallenge
+		request(http.MethodGet, "/api/v3/session/challenge", "", nil, http.StatusOK, &challenge)
+		device := deviceID(key)
+		frame, err := signatureFrame("pawtalk-protected-session-v1", ready.ServerID, ready.CutoverDigest, ready.Binding, challenge.Nonce, device)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var session protectedSessionReceipt
+		request(http.MethodPost, "/api/v3/session/open", "", protectedSessionRequest{DeviceID: device, Nonce: challenge.Nonce,
+			Signature: signature(key, frame)}, http.StatusCreated, &session)
+		return session
+	}
+	originalSession := openCommunity(oldCommunity.device)
+	inviteKey := newTestMemberSigner(129).device
+	invite := access.InviteCreate{ID: strings.Repeat("3", 32), TokenHash: deviceID(inviteKey), PolicyDigest: ready.AnchorDigest}
+	frame, err := protectedInvitationFrame(ready.ServerID, access.Principal{ProfileID: originalSession.ProfileID,
+		DeviceID: originalSession.DeviceID}, invite, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	invite.Signature = ed25519.Sign(oldCommunity.device, frame)
+	request(http.MethodPost, "/api/v3/invites", originalSession.Token, invite, http.StatusOK, nil)
+	redeem := access.InviteRedeem{InviteID: invite.ID, OperationID: strings.Repeat("4", 32), Nickname: "Retained device",
+		InvitePublicKey:  b64.EncodeToString(inviteKey.Public().(ed25519.PublicKey)),
+		ProfilePublicKey: b64.EncodeToString(retainedCommunity.root.Public().(ed25519.PublicKey)),
+		DevicePublicKey:  b64.EncodeToString(retainedCommunity.device.Public().(ed25519.PublicKey)), AgreementKey: testRecipientKey(t, 31)}
+	frame, err = protectedInviteRedemptionFrame(ready.ServerID, ready.CutoverDigest, redeem)
+	if err != nil {
+		t.Fatal(err)
+	}
+	redeem.ProfileSignature, redeem.DeviceSignature, redeem.InviteSignature = signature(retainedCommunity.root, frame),
+		signature(retainedCommunity.device, frame), signature(inviteKey, frame)
+	request(http.MethodPost, "/api/v3/invites/redeem", "", redeem, http.StatusOK, nil)
+	retainedSession := openCommunity(retainedCommunity.device)
+	bindTemporaryOwnDeviceHTTPSFixture(t, request, originalSession, oldCommunity.device, siblingCommunity)
+	siblingSession := openCommunity(siblingCommunity)
+
+	gate := relay.mailbox.gate
+	scope := gate.authority.scope
+	retained, original := newTestMemberSigner(130), newTestMemberSigner(131)
+	sibling := newTestMemberSigner(132).device
+	retainedProof := signTestRelayRoster(t, retained.root, retained.device, verifiedRelayRoster{}, gate.clock())
+	originalProof := signTestRelayRoster(t, original.root, original.device, verifiedRelayRoster{}, gate.clock(), sibling)
+	retainedRoster, originalRoster := verifiedTestRelayRoster(t, retainedProof), verifiedTestRelayRoster(t, originalProof)
+	enroll := func(session protectedSessionReceipt, authorityKey, paw ed25519.PrivateKey, proof relayRosterProof,
+		roster verifiedRelayRoster,
+	) relayDirectRoutePairParticipant {
+		t.Helper()
+		device := deviceID(paw)
+		var prepared struct{ Intent relayEnrollmentIntent }
+		request(http.MethodPost, relayEnrollmentPreparePath, session.Token, map[string]string{"relayAudience": scope.RelayID,
+			"relayGeneration": scope.GenerationID, "friendsProfileId": roster.profileID,
+			"friendsDeviceId": device, "friendsRosterHead": roster.head}, http.StatusOK, &prepared)
+		input, err := prepared.Intent.frame()
+		if err != nil || prepared.Intent.CommunityDeviceID != session.DeviceID {
+			t.Fatalf("fixture enrollment lost the exact Community device: %v", err)
+		}
+		var receipt relayProtectedEnrollmentGrant
+		request(http.MethodPost, relayEnrollmentCommitPath, session.Token, map[string]any{"intent": prepared.Intent, "roster": proof,
+			"communitySignature": signature(authorityKey, input), "friendsSignature": signature(paw, input)}, http.StatusOK, &receipt)
+		return relayDirectRoutePairParticipant{Device: relayDirectRoutePairDevice{ProfileID: roster.profileID, DeviceID: device},
+			GrantID: receipt.GrantID, RosterHead: roster.head}
+	}
+	retainedActor := enroll(retainedSession, retainedCommunity.device, retained.device, retainedProof, retainedRoster)
+	originalActor := enroll(originalSession, oldCommunity.device, original.device, originalProof, originalRoster)
+	dial := func() *relayAttachmentHTTPTestPeer {
+		t.Helper()
+		config := client.Transport.(*http.Transport).TLSClientConfig.Clone()
+		config.ServerName, config.NextProtos = "127.0.0.1", []string{"http/1.1"}
+		dialer := tls.Dialer{NetDialer: &net.Dialer{}, Config: config}
+		connection, err := dialer.DialContext(ctx, "tcp4", server.Listener.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		secure := connection.(*tls.Conn)
+		t.Cleanup(func() { _ = secure.Close() })
+		deadline, _ := ctx.Deadline()
+		if err := secure.SetDeadline(deadline); err != nil {
+			t.Fatal(err)
+		}
+		return &relayAttachmentHTTPTestPeer{connection: secure, reader: bufio.NewReader(secure), endpoint: server.URL + relayMailboxHTTPPath}
+	}
+	send := func(peer *relayAttachmentHTTPTestPeer, packet map[string]any, status int, result any) http.Header {
+		t.Helper()
+		return readRelayAttachmentHTTPTestResponse(t, peer.post(t, ctx, packet), status, result)
+	}
+	openMailbox := func(actor relayDirectRoutePairParticipant, paw ed25519.PrivateKey, proof relayRosterProof, publish bool) *relayAttachmentHTTPTestPeer {
+		t.Helper()
+		peer := dial()
+		binding, err := relayConnectionBinding(peer.connection)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if publish {
+			frame, err := relayRosterPublicationFrame(scope, actor.GrantID, actor.RosterHead, binding)
+			if err != nil {
+				t.Fatal(err)
+			}
+			send(peer, map[string]any{"op": "publishRoster", "grantId": actor.GrantID, "roster": proof, "signature": signature(paw, frame)},
+				http.StatusOK, nil)
+		}
+		const scopes = relayDirectConsentSessionScopes
+		var begin struct{ Challenge relayDeviceChallenge }
+		send(peer, map[string]any{"op": "begin", "profileId": actor.Device.ProfileID,
+			"deviceId": actor.Device.DeviceID, "rosterHead": actor.RosterHead, "scopes": scopes}, http.StatusOK, &begin)
+		challenge := relaySessionChallenge{Scope: scope, Claim: relaySessionClaim{ProfileID: actor.Device.ProfileID,
+			DeviceID: actor.Device.DeviceID, RosterHead: actor.RosterHead, Scopes: scopes}, RuntimeID: begin.Challenge.RuntimeID,
+			Nonce: begin.Challenge.Nonce, IssuedMS: begin.Challenge.IssuedMS, ExpiresMS: begin.Challenge.ExpiresMS, binding: binding}
+		var finish struct{ Credential string }
+		headers := send(peer, map[string]any{"op": "finish", "nonce": challenge.Nonce,
+			"signature": signRelaySessionTestChallenge(t, challenge, paw)}, http.StatusOK, &finish)
+		peer.credential = finish.Credential
+		if headers.Get("PawTalk-Sibling-Consent") != "1" || headers.Get("PawTalk-Temporary-Sibling-Roster") != "1" {
+			t.Fatal("temporary room did not advertise addressed sibling roster access")
+		}
+		return peer
+	}
+	retainedPeer := openMailbox(retainedActor, retained.device, retainedProof, true)
+	originalPeer := openMailbox(originalActor, original.device, originalProof, true)
+	first, second := retainedActor, originalActor
+	if first.Device.ProfileID > second.Device.ProfileID {
+		first, second = second, first
+	}
+	at := gate.clock()
+	terms := relayDirectConsentTerms{route: relayVerifiedDirectRoutePairConsent{Scope: scope, First: first, Second: second,
+		ExpiresAtMS: at.Add(time.Minute).UnixMilli(), PolicyExpiresAtMS: at.Add(time.Minute).UnixMilli()},
+		challenge: strings.Repeat("5", 64), challengeExpires: at.Add(8 * time.Second).UnixMilli()}
+	publisher := relayDirectConsentPublisher{gate: gate, limits: relay.mailbox.directConsent.limits}
+	anchor := testDirectConsentOffer(t, publisher, terms)
+	if _, err := gate.change(ctx, strings.Repeat("6", 64), func(ctx context.Context, tx *sql.Tx) error {
+		_, err := storeRelayDirectConsentOffer(ctx, tx, anchor.Key, terms, anchor.Digest, relay.mailbox.directConsent.maxOffers, gate.clock())
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	confirm := func(peer *relayAttachmentHTTPTestPeer, operation, digest string, want bool) {
+		t.Helper()
+		var reply struct{ Committed bool }
+		send(peer, map[string]any{"op": operation, "digest": digest}, http.StatusOK, &reply)
+		if reply.Committed != want {
+			t.Fatalf("consent commit = %t, want %t", reply.Committed, want)
+		}
+	}
+	confirm(retainedPeer, "confirmDirectConsent", anchor.Digest, false)
+	confirm(originalPeer, "confirmDirectConsent", anchor.Digest, true)
+	invitation := map[string]any{"op": "requestSiblingConsent", "anchorDigest": anchor.Digest, "attemptId": strings.Repeat("7", 64),
+		"siblingDeviceId": deviceID(sibling), "replaceDigest": ""}
+	send(retainedPeer, invitation, http.StatusForbidden, nil)
+	send(retainedPeer, map[string]any{"op": "requestAlternateConsent", "anchorDigest": anchor.Digest,
+		"attemptId": strings.Repeat("2", 64), "siblingDeviceId": deviceID(sibling)}, http.StatusForbidden, nil)
+	listOp, acceptOp, confirmOp := "listSiblingConsentRequests", "acceptSiblingConsent", "confirmDirectConsent"
+	if alternate {
+		invitation["op"] = "requestAlternateConsent"
+		delete(invitation, "replaceDigest")
+		listOp, acceptOp, confirmOp = "listAlternateConsentRequests", "acceptAlternateConsent", "confirmAlternateConsent"
+	}
+	enroll(openCommunity(oldCommunity.device), oldCommunity.device, sibling, originalProof, originalRoster)
+	send(retainedPeer, invitation, http.StatusForbidden, nil)
+	siblingActor := enroll(siblingSession, siblingCommunity, sibling, originalProof, originalRoster)
+	siblingPeer := openMailbox(siblingActor, sibling, originalProof, false)
+	send(retainedPeer, invitation, http.StatusOK, nil)
+	var listed struct{ Items []relaySiblingInvitation }
+	send(siblingPeer, map[string]any{"op": listOp}, http.StatusOK, &listed)
+	if len(listed.Items) != 1 || listed.Items[0].PeerDeviceID != retainedActor.Device.DeviceID {
+		t.Fatal("exact enrolled sibling did not receive its invitation")
+	}
+	var offer struct{ State, Digest string }
+	send(siblingPeer, map[string]any{"op": acceptOp, "attemptId": listed.Items[0].AttemptID,
+		"ticket": listed.Items[0].Ticket}, http.StatusOK, &offer)
+	if offer.State != "ready" || !validHexID(offer.Digest, 64) {
+		t.Fatal("exact sibling did not receive a consent offer")
+	}
+	discover := map[string]any{"op": "getTemporarySiblingConsentRoster", "digest": offer.Digest, "knownRevision": 0, "knownHead": ""}
+	send(originalPeer, discover, http.StatusForbidden, nil)
+	if alternate {
+		send(siblingPeer, discover, http.StatusForbidden, nil)
+	} else {
+		var discovered relayDirectConsentRefreshRosterReply
+		send(siblingPeer, discover, http.StatusOK, &discovered)
+		if discovered.Roster.Root != retainedProof.Root || discovered.Roster.Record.Signature != retainedProof.Record.Signature ||
+			discovered.Chain == nil || len(discovered.Chain) != 0 {
+			t.Fatal("first-time sibling roster retrieval returned a different signed peer or unrequested chain")
+		}
+		discover["knownRevision"], discover["knownHead"] = 1, strings.Repeat("9", 64)
+		send(siblingPeer, discover, http.StatusForbidden, nil)
+	}
+	confirm(siblingPeer, confirmOp, offer.Digest, false)
+	invalidate := map[string]any{"op": "invalidateDirectConsent", "digest": anchor.Digest, "requestId": strings.Repeat("8", 64)}
+	if revokeBeforeCommit {
+		send(originalPeer, invalidate, http.StatusOK, nil)
+		send(retainedPeer, map[string]any{"op": "confirmDirectConsent", "digest": offer.Digest}, http.StatusForbidden, nil)
+		discover["knownRevision"], discover["knownHead"] = 0, ""
+		send(siblingPeer, discover, http.StatusForbidden, nil)
+		return
+	}
+	confirm(retainedPeer, confirmOp, offer.Digest, true)
+	var status relayDirectConsentHTTPStatus
+	send(siblingPeer, map[string]any{"op": "lookupDirectConsent", "digest": offer.Digest}, http.StatusOK, &status)
+	if !status.Active {
+		t.Fatal("independently enrolled confirmed sibling route is unavailable")
+	}
+	send(originalPeer, invalidate, http.StatusOK, nil)
+	send(siblingPeer, map[string]any{"op": "lookupDirectConsent", "digest": offer.Digest}, http.StatusOK, &status)
+	if !status.Active {
+		t.Fatal("an established independently enrolled route depends on the former anchor")
+	}
+	if _, err := gate.change(ctx, strings.Repeat("b", 64), func(ctx context.Context, tx *sql.Tx) error {
+		result, err := tx.ExecContext(ctx, `DELETE FROM main.relay_temporary_device_enrollment
+			WHERE relay_id=? AND generation_id=? AND profile_id=? AND device_id=?`,
+			scope.RelayID, scope.GenerationID, siblingActor.Device.ProfileID, siblingActor.Device.DeviceID)
+		return relaySiblingCollectionWrite(result, err)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	send(siblingPeer, map[string]any{"op": "lookupDirectConsent", "digest": offer.Digest}, http.StatusOK, &status)
+	if status.Active {
+		t.Fatal("active profile grant masked missing exact sibling admission")
+	}
+}

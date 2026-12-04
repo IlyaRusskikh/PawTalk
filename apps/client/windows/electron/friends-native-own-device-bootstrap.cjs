@@ -5,6 +5,7 @@ const { planDMRetry } = require('../../../../shared/dm-retry.mjs');
 const { readPrivateContactCardRoutes } = require('./friends-contact-card.cjs');
 const { createDMOwnDeviceBootstrap } = require('./dm-own-device-bootstrap.cjs');
 const { runApprovedOwnSharedPin } = require('./friends-own-shared-pin-provider.cjs');
+const { dispatchFriendsOwnRelationship } = require('./friends-own-relationship-dispatch.cjs');
 const { openOwnDeviceRelayMailbox } = require('./dm-own-device-relay-mailbox.cjs');
 const { createFriendsOwnDeviceSyncAuthority, readOwnDeviceSyncAuthority } = require('./friends-own-device-sync-authority.cjs');
 const { createAdmittedOwnDeviceSyncPermissionReader } = require('./friends-native-own-device-permission.cjs');
@@ -46,6 +47,7 @@ async function createNativeFriendsOwnDeviceBootstrapWorker({ identity, devices, 
   const signal = AbortSignal.any([controller.signal, lifetime]);
   const live = () => !signal.aborted && requireCurrent() === true;
   const keepPresenceChannels = retainReadyChannels || typeof presencePolicy?.openPublisherExchange === 'function';
+  const relationship = temporary?.temporaryRoom && temporary.relationshipProgress;
   const withCurrentRoute = action => withCurrent(() => live() ? action() : null);
   if (!live() || (await identity.get())?.profileId !== profileId ||
       (await devices.get(profileId))?.deviceId !== deviceId || !live()) return null;
@@ -137,6 +139,24 @@ async function createNativeFriendsOwnDeviceBootstrapWorker({ identity, devices, 
         session[field] = await openOwnDeviceRelayMailbox({ capability, devices, openTLS, signal, clock });
         return live() && session === active ? session[field] : null;
       }
+      if (relationship) {
+        const root = await identity.get();
+        if (root?.profileId === profileId && live() && session === active) {
+          try {
+            await dispatchFriendsOwnRelationship({ api, storage, localRoot: root.profileKey,
+              sender: localInitiates ? session.forward : session.reverse, recipient: localInitiates ? session.reverse : session.forward,
+              room: temporary.temporaryRoom, openTransport, requireCurrent: () => live() && session === active,
+              signal, progress: relationship, packetTTL, clock });
+          } catch (error) {
+            if (error?.code === 'DM_RELAY_MAILBOX_DENIED') {
+              // Reacquire current server permission without erasing any ratchet or proof.
+              disconnect();
+              return awaitingPermission;
+            }
+            closeChannels(session);
+          }
+        }
+      }
       if (presencePolicy && typeof presencePolicy.openPresence === 'function') {
         try {
           await dispatchFriendsOwnPresence({ api, storage, provider: presencePolicy, forward: session.forward, reverse: session.reverse,
@@ -158,7 +178,7 @@ async function createNativeFriendsOwnDeviceBootstrapWorker({ identity, devices, 
       }
       return ready;
     } finally {
-      if (!keepPresenceChannels) closeChannels(session);
+      if (!keepPresenceChannels && !relationship) closeChannels(session);
     }
   }
 
