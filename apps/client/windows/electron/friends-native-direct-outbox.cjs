@@ -12,7 +12,7 @@ const { stageOwnSharedPin } = require('./dm-shared-pin-state.cjs');
 const { readCurrentOwnSharedUnpinApproval, enqueueOwnSharedUnpinJobFromTransaction } = require('./friends-own-shared-unpin-jobs.cjs');
 const { nativeInteractiveScope } = require('./friends-native-interactive-scope.cjs');
 const { readTemporaryIncomingRoom } = require('./friends-first-contact-inbox.cjs');
-const { retainTextRetryOrigin } = require('./dm-outgoing-history.cjs');
+const { retainTextRetryOrigin, textRetryOriginKey } = require('./dm-outgoing-history.cjs');
 const { FriendsPairStore } = require('./friends-pair-store.cjs');
 const { readFriendsRelaySelectionFromTransaction } = require('./friends-relay-selections.cjs');
 const { enqueuePendingFriendsTextFromTransaction, listPendingFriendsTextFromTransaction,
@@ -649,7 +649,16 @@ function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTe
           if (tx.saveExpiredOutgoingText) {
             const origin = { profileId, peerId: pending.peerProfileId, messageId: pending.messageId,
               localDeviceId: local.deviceId, friendSinceMs: pending.friendSinceMs };
-            await tx.saveExpiredOutgoingText({ ...origin, text: pending.text, sentAtMs: pending.createdAtMs });
+            // Staging publishes the exact cohort and consumes the pending intent
+            // in the same writer. Preserve draft recovery only for the matching
+            // pending history row when there is no committed cohort.
+            const recipientSet = textRetryOriginKey(origin);
+            const expiredDraftOrigin = temporaryRoute && pair && !pair.blocked &&
+              pair.revision === pending.pairRevision && pair.friendSinceMs === pending.friendSinceMs &&
+              await tx.getState(recipientSetNamespace, recipientSet) === null
+              ? { localDeviceId: local.deviceId, friendSinceMs: pending.friendSinceMs, pairRevision: pending.pairRevision }
+              : undefined;
+            await tx.saveExpiredOutgoingText({ ...origin, text: pending.text, sentAtMs: pending.createdAtMs, expiredDraftOrigin });
             if (!temporaryRoute) await retainTextRetryOrigin(tx, origin);
           }
           return 'expired';

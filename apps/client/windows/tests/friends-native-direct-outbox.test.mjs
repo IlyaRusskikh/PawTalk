@@ -806,14 +806,76 @@ test('waiting temporary text survives reopen, never claims keys for a different 
   f.state.time = record.expiresAtMs;
   assert.deepEqual(await process(), { committed: 0, expired: 1, after: messageId });
   assert.deepEqual(await list(), []);
-  assert.deepEqual((await timeline()).items.map(item => [item.messageId, item.deliveryStatus, item.canRetryText]),
-    [[messageId, 'expired', undefined]]);
+  assert.deepEqual((await timeline()).items.map(item => [item.messageId, item.deliveryStatus, item.canRetryText, item.canRestoreDraft]),
+    [[messageId, 'expired', undefined, true]]);
   await f.db.transaction(async tx => {
     const origin = { profileId, peerId, messageId, localDeviceId, friendSinceMs, nowMs: f.state.time };
     assert.equal(await tx.hasRetiredUnstagedText(origin), true);
     assert.equal((await tx.readOutgoingHistory(origin))?.text, input.text);
     assert.equal(await tx.prepareExpiredOutgoingTextRetry(origin), null);
   });
+});
+
+test('a closed temporary room leaves only proven unsent text recoverable as a draft', async t => {
+  const native = nativePath && createRequire(import.meta.url)(path.resolve(nativePath));
+  const f = await fixture(t, { multi: true, temporary: true, native });
+  const sibling = { ...f.guardedSet.targets.pop(), siblingRole: 'initiator' };
+  f.guardedSet.targets.push(sibling);
+  let roomOpen = true;
+  const prepareTemporarySiblingBootstrap = t.mock.fn(async () => false);
+  const port = createNativeFriendsDirectOutbox({ ...f.deps,
+    withTextRecipients: (...args) => roomOpen ? f.guarded(...args) : null,
+    enableTemporaryPendingText: true, prepareTemporarySiblingBootstrap,
+  });
+  assert.deepEqual(await port.stage({ ...f.input, temporaryRoom }), { status: 'waiting-for-devices' });
+  roomOpen = false;
+  f.state.time = baseTime + textTTL;
+  assert.deepEqual(await port.processPendingText({ storage: f.store, profileId, signal: f.controller.signal,
+    requireCurrent: () => true }), { committed: 0, expired: 1, after: messageId });
+  assert.equal(prepareTemporarySiblingBootstrap.mock.callCount(), 1);
+  await f.reopen();
+
+  const legacyId = id('8');
+  await f.db.transaction(async tx => {
+    assert.deepEqual(await pendingText.listPendingFriendsTextFromTransaction(tx, { localProfileId: profileId }), []);
+    await tx.savePendingOutgoingText({ profileId, peerId, messageId: legacyId, text: f.input.text, sentAtMs: baseTime });
+    await tx.saveExpiredOutgoingText({ profileId, peerId, messageId: legacyId, text: f.input.text, sentAtMs: baseTime });
+  });
+  const stage = t.mock.fn(async () => ({ status: 'unavailable' }));
+  let deviceId = localDeviceId;
+  const service = history.createFriendsHistoryService({
+    readIdentity: async () => ({ profileId }),
+    openStore: async () => ({ ...f.store, close() {} }),
+    mayRead: () => true,
+    now: () => f.state.time,
+    readRelaySelectionMissing: async () => true,
+    messaging: { stage, outbox: { getDeviceId: async () => deviceId } },
+  });
+  t.after(() => service.close());
+  const open = await service.conversation({ peerId });
+  assert.equal(open.status, 'ready');
+  assert.equal(open.deliveryRouteMissing, true);
+  assert.deepEqual(await f.db.transaction(async tx => {
+    const read = id => tx.readOutgoingHistoryDelivery({ profileId, peerId, messageId: id, nowMs: f.state.time });
+    return [(await read(messageId)).canRestoreDraft, (await read(legacyId)).canRestoreDraft];
+  }), [true, undefined]);
+  const request = { peerId, messageId, token: open.deliveryToken, draftToken: open.draftToken };
+  assert.deepEqual(await service.restorePendingTextDraft({ ...request, messageId: legacyId }, () => true), { status: 'unavailable' });
+  deviceId = id('a');
+  assert.deepEqual(await service.restorePendingTextDraft(request, () => true), { status: 'unavailable' });
+  deviceId = localDeviceId;
+  const restored = await service.restorePendingTextDraft(request, () => true);
+  assert.deepEqual([restored.status, restored.draft], ['restored', f.input.text]);
+  assert.deepEqual(await service.restorePendingTextDraft(request, () => true), { status: 'unavailable' });
+  await f.reopen();
+  await f.db.transaction(async tx => {
+    assert.equal(await f.pairs.readDraftFromTransaction(tx, profileId, peerId, friendSinceMs), f.input.text);
+    assert.equal(await tx.readOutgoingHistoryDelivery({ profileId, peerId, messageId, nowMs: f.state.time }), null);
+    assert.equal(await tx.hasRetiredUnstagedText({ profileId, peerId, messageId }), true);
+  });
+  assert.deepEqual((await listCopies(f)).items, []);
+  assert.equal(stage.mock.callCount(), 0);
+  assert.equal(f.encryptions(), 0);
 });
 
 test('moving an exact temporary pending text to the draft retires only its unsent intent and fences the old tokens', async t => {

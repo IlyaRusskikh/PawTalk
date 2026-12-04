@@ -3692,6 +3692,50 @@ async function run() {
   blurredRecovery.resolve({ status:'restored', draft:'Must never appear after blur', draftToken:'stale-draft', sendToken:'stale-send' });
   await delay(30);
   check(!draftEditor() && !shown('Must never appear after blur'), 'An obsolete restore response reopened another view');
+  const expiredRestoreReads = [];
+  const expiredRestoreUpdates = [];
+  const previousRestoreUpdates = window.desktop.readFriendsConversationUpdates;
+  window.desktop.readFriendsDeliveryStatuses = (...args) => deferred(expiredRestoreReads, args);
+  window.desktop.readFriendsConversationUpdates = (...args) => deferred(expiredRestoreUpdates, args);
+  const provenExpired = { ...expiredText, messageId:'6'.repeat(64), text:'Expired before any device copy was staged' };
+  const unconfirmedText = { ...expiredText, messageId:'7'.repeat(64), deliveryStatus:'delivery-uncertain', text:'Unknown retired delivery' };
+  const routeLostPage = { ...draftRestorePage, items:[provenExpired, expiredText, unconfirmedText], deliveryRouteMissing:true,
+    temporaryTextOnly:undefined, sendToken:undefined, updateCursor:'restore-expired-start' };
+  const restoredFromPoll = { status:'ready', items:[
+    { messageId:provenExpired.messageId, deliveryStatus:'expired', canRestoreDraft:true },
+    { messageId:unconfirmedText.messageId, deliveryStatus:'expired', canRestoreDraft:true, canRetryText:true },
+  ] };
+  const expiryPoll = [peerId, routeLostPage.deliveryToken, routeLostPage.items.map(item => item.messageId)];
+  await enterFriends([{ peerId }], routeLostPage);
+  await until(() => shown(noDeliveryRoute) && exactDraft('') && shown(unconfirmedText.text), 'Missing route hid the local conversation or draft');
+  check(!restoreDraftButton() && !retryButton(), 'Expired or unconfirmed status alone exposed a draft action or retry');
+  (await request(expiredRestoreReads, 0, expiryPoll)).resolve(restoredFromPoll);
+  const expiredRestoreAction = await until(restoreDraftButton, 'An exact expired delivery fact did not expose Return to draft after route loss');
+  check(expiredRestoreAction.closest('li').textContent.includes(provenExpired.text) &&
+    [...profile().querySelectorAll('button')].filter(action => action.textContent.trim() === 'Вернуть в черновик').length === 1 &&
+    !retryButton() && messages().querySelector('[aria-label="Доставка не подтверждена"]'),
+    'An older expired fact made an unconfirmed copy actionable');
+  (await request(expiredRestoreUpdates, 0, [peerId, routeLostPage.deliveryToken, routeLostPage.updateCursor])).resolve({
+    status:'ready', items:[], changedItems:[provenExpired], updateCursor:'restore-expired-next', hasMore:false,
+  });
+  await until(() => !restoreDraftButton(), 'A live timeline update did not clear the obsolete restore capability');
+
+  publishDirectoryChange();
+  (await request(expiredRestoreReads, 1, expiryPoll)).resolve(restoredFromPoll);
+  await until(restoreDraftButton, 'A new exact restore capability did not appear');
+  const sendsBeforeExpiredRestore = conversationSends.length;
+  const savesBeforeExpiredRestore = draftSaves.length;
+  restoreDraftButton().click();
+  (await request(draftRestores, 3, [{
+    peerId, messageId:provenExpired.messageId, token:routeLostPage.deliveryToken, draftToken:routeLostPage.draftToken,
+  }])).resolve({ status:'restored', draft:provenExpired.text, draftToken:'restored-expired-draft' });
+  await until(() => exactDraft(provenExpired.text) && document.activeElement === draftEditor() && !restoreDraftButton(),
+    'Explicit expired restore did not focus the draft and retire the original timeline row');
+  check(!messages().textContent.includes(provenExpired.text) && shown(noDeliveryRoute) && !retryButton() &&
+    conversationSends.length === sendsBeforeExpiredRestore && draftSaves.length === savesBeforeExpiredRestore,
+    'Restoring after route loss changed delivery eligibility, autosaved, or sent the text');
+  window.desktop.readFriendsDeliveryStatuses = undefined;
+  window.desktop.readFriendsConversationUpdates = previousRestoreUpdates;
   delete window.desktop.restoreFriendsPendingTextDraft;
 
   const previewRequests = [];

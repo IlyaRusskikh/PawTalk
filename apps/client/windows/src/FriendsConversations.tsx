@@ -349,7 +349,13 @@ function mergeConfirmedDelivery(previous?: DeliveryStatus, next?: DeliveryStatus
   return preserveTextOutcome && previous === 'relay-accepted' ? previous : next ?? previous;
 }
 
-type DeliveryDetails = Pick<FriendsOutgoingMessage, 'waitingForDevices' | 'relayWasAccepted' | 'relayStorage' | 'canRetryText'>;
+function canRestoreOutgoingTextDraft(message: Pick<FriendsOutgoingMessage | FriendsArchivedOutgoingMessage, 'attachment' | 'interactive' | 'deliveryStatus' | 'canRestoreDraft'>) {
+  return !message.attachment && !message.interactive && (message.deliveryStatus === 'authorization-required' ||
+    (message.deliveryStatus === 'expired' && message.canRestoreDraft === true));
+}
+
+type DeliveryDetails = Pick<FriendsOutgoingMessage,
+  'waitingForDevices' | 'relayWasAccepted' | 'relayStorage' | 'canRetryText' | 'canRestoreDraft'>;
 
 function mergeDeliveryDetails(deliveryStatus: DeliveryStatus, previous: DeliveryDetails & { deliveryStatus?: DeliveryStatus },
   next?: DeliveryDetails): DeliveryDetails {
@@ -357,8 +363,9 @@ function mergeDeliveryDetails(deliveryStatus: DeliveryStatus, previous: Delivery
   const relayWasAccepted = deliveryStatus === 'delivery-uncertain' &&
     (previous.deliveryStatus === 'relay-accepted' || previous.relayWasAccepted || next?.relayWasAccepted) ? true : undefined;
   const relayStorage = relayWasAccepted ? next?.relayStorage ?? previous.relayStorage : (next ?? previous).relayStorage;
-  return { waitingForDevices, relayWasAccepted, relayStorage,
-    canRetryText: deliveryStatus === 'expired' ? (next ?? previous).canRetryText : undefined };
+  const canRestoreDraft = deliveryStatus === 'expired' ? (next ?? previous).canRestoreDraft : undefined;
+  return { waitingForDevices, relayWasAccepted, relayStorage, canRestoreDraft,
+    canRetryText: deliveryStatus === 'expired' && !canRestoreDraft ? (next ?? previous).canRetryText : undefined };
 }
 
 type GalleryPicker = FriendsGalleryAudience & { request: number; cleared?: true };
@@ -940,13 +947,15 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
               const items = previous.items.map(item => {
                 const fact = statuses.get(item.messageId);
                 if (item.direction !== 'outgoing' || !item.deliveryStatus || (fact && recovering && !isConfirmedDelivery(fact.deliveryStatus) &&
-                    fact.deliveryStatus !== 'relay-accepted' && fact.deliveryStatus !== 'delivery-uncertain')) return item;
+                    fact.deliveryStatus !== 'relay-accepted' && fact.deliveryStatus !== 'delivery-uncertain' &&
+                    (fact.deliveryStatus !== 'expired' || item.deliveryStatus !== 'expired'))) return item;
                 const deliveryStatus = mergeConfirmedDelivery(item.deliveryStatus, fact?.deliveryStatus, !item.attachment);
                 if (!deliveryStatus) return item;
                 const details = mergeDeliveryDetails(deliveryStatus, item, fact);
                 const groupKey = attachmentGroupKey(item);
                 const galleryDelivery = groupKey && groupStatuses.has(groupKey) ? groupStatuses.get(groupKey) : item.galleryDelivery;
                 if (item.deliveryStatus === deliveryStatus && item.canRetryText === details.canRetryText &&
+                    item.canRestoreDraft === details.canRestoreDraft &&
                     item.galleryDelivery === galleryDelivery && item.relayStorage === details.relayStorage &&
                     item.waitingForDevices === details.waitingForDevices && item.relayWasAccepted === details.relayWasAccepted) return item;
                 changed = true;
@@ -2025,7 +2034,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
         !view.deliveryToken || !view.draftToken || pending.current || writeInFlight.current || searchInFlight.current ||
         document.hidden || !document.hasFocus()) return;
     const item = timelineItems?.get(historyKey({ messageId, direction: 'outgoing' }));
-    if (item?.direction !== 'outgoing' || item.attachment || item.deliveryStatus !== 'authorization-required') return;
+    if (item?.direction !== 'outgoing' || !canRestoreOutgoingTextDraft(item)) return;
     const { peerId, deliveryToken: token, draftToken } = view;
     const guard = draftRestoreGuard.current;
     if (guard?.token !== draftToken) return;
@@ -2077,7 +2086,8 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
         view.temporaryTextOnly || view.deliveryRouteMissing ||
         pending.current || writeInFlight.current || searchInFlight.current || document.hidden || !document.hasFocus()) return;
     const item = timelineItems?.get(historyKey({ messageId, direction: 'outgoing' }));
-    if (item?.direction !== 'outgoing' || item.attachment || item.deliveryStatus !== 'expired' || item.canRetryText !== true) return;
+    if (item?.direction !== 'outgoing' || item.attachment || item.deliveryStatus !== 'expired' || item.canRetryText !== true ||
+        canRestoreOutgoingTextDraft(item)) return;
     const { peerId, deliveryToken: token } = view;
     const epoch = request.current;
     const inScope = () => epoch === request.current && !document.hidden && document.hasFocus();
@@ -2095,7 +2105,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
       setView(previous => {
         if (previous?.kind !== 'conversation' || previous.peerId !== peerId || previous.deliveryToken !== token) return previous;
         const items = previous.items.map(row => row.direction === 'outgoing' && row.messageId === messageId && row.deliveryStatus === 'expired'
-          ? { ...row, deliveryStatus: 'queued' as const, relayStorage: undefined, canRetryText: undefined } : row);
+          ? { ...row, deliveryStatus: 'queued' as const, relayStorage: undefined, canRetryText: undefined, canRestoreDraft: undefined } : row);
         return { ...previous, items };
       });
     } catch {
@@ -2818,14 +2828,14 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
                       onClick={event => retryCurrentAttachment(item.messageId, rowId, event.currentTarget)}>
                       {t('Повторить отправку')}
                     </Button>}
-                  {!item.attachment && item.deliveryStatus === 'expired' && item.canRetryText &&
+                  {!item.attachment && item.deliveryStatus === 'expired' && item.canRetryText && !canRestoreOutgoingTextDraft(item) &&
                     view.status === 'ready' && !view.temporaryTextOnly && !view.deliveryRouteMissing &&
                     view.deliveryToken && retryText && open && <Button type="button"
                       aria-disabled={writingConversation || searching || undefined}
                       onClick={event => void retryCurrentText(item.messageId, rowId, event.currentTarget)}>
                       {t('Повторить отправку')}
                     </Button>}
-                  {!item.attachment && item.deliveryStatus === 'authorization-required' && view.status === 'ready' &&
+                  {canRestoreOutgoingTextDraft(item) && view.status === 'ready' &&
                     view.deliveryToken && view.draftToken && restorePendingTextDraft && saveDraft && open && <Button type="button"
                       aria-disabled={writingConversation || searching || undefined}
                       onClick={() => void restoreCurrentTextDraft(item.messageId)}>

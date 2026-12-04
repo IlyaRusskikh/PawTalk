@@ -513,15 +513,17 @@ function usesTimelineCursor(cursor) {
 
 const deliveryStatuses = new Set(['queued', 'authorization-required', 'relay-accepted', 'device-delivered', 'read', 'expired', 'delivery-uncertain']);
 
-function projectDeliveryFacts({ deliveryStatus, relayStorage, canRetryText, waitingForDevices, relayWasAccepted }) {
+function projectDeliveryFacts({ deliveryStatus, relayStorage, canRetryText, canRestoreDraft, waitingForDevices, relayWasAccepted }) {
   if (!deliveryStatuses.has(deliveryStatus) ||
       (relayStorage !== undefined && !['volatile', 'persistent'].includes(relayStorage)) ||
       (canRetryText !== undefined && (canRetryText !== true || deliveryStatus !== 'expired')) ||
+      (canRestoreDraft !== undefined && (canRestoreDraft !== true || deliveryStatus !== 'expired' || canRetryText)) ||
       (waitingForDevices !== undefined && (waitingForDevices !== true || deliveryStatus !== 'queued')) ||
       (relayWasAccepted !== undefined && (relayWasAccepted !== true || deliveryStatus !== 'delivery-uncertain'))) {
     throw new Error('Invalid outgoing Friends delivery status');
   }
   return { deliveryStatus, ...(relayStorage && { relayStorage }), ...(canRetryText && { canRetryText }),
+    ...(canRestoreDraft && { canRestoreDraft }),
     ...(waitingForDevices && { waitingForDevices }), ...(relayWasAccepted && { relayWasAccepted }) };
 }
 
@@ -582,12 +584,13 @@ function projectPage(page, includeReceivedAt = false, outgoingMode = false, canR
     }
     if (bookmarked) projection.bookmarked = true;
     if (outgoingMode && item.direction === 'outgoing') {
-      const { sentAtMs, deliveryStatus, relayStorage, canRetryText, waitingForDevices, relayWasAccepted } = item;
+      const { sentAtMs, deliveryStatus, relayStorage, canRetryText, canRestoreDraft, waitingForDevices, relayWasAccepted } = item;
       const imported = item.historyImported === true;
       if (sequence !== null || !validReceivedAt(sentAtMs) ||
           (imported && (deliveryStatus !== undefined || waitingForDevices !== undefined || relayWasAccepted !== undefined)) ||
           (relayStorage !== undefined && (imported || !['volatile', 'persistent'].includes(relayStorage))) ||
           (canRetryText !== undefined && (canRetryText !== true || deliveryStatus !== 'expired' || item.attachment || imported)) ||
+          (canRestoreDraft !== undefined && (canRestoreDraft !== true || deliveryStatus !== 'expired' || item.attachment || imported || canRetryText)) ||
           (item.attachment && (waitingForDevices !== undefined || relayWasAccepted !== undefined))) {
         throw new Error('Invalid outgoing Friends history item');
       }
@@ -1765,13 +1768,20 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
               typeof tx.retirePendingOutgoingTextForDraft !== 'function') return { status: 'unavailable' };
           const intent = (await listPendingFriendsTextFromTransaction(tx, { localProfileId: profileId, localDeviceId }))
             .find(item => item.messageId === messageId && item.peerProfileId === peerId);
-          if (!intent?.temporaryRoom || intent.friendSinceMs !== friendSinceMs || intent.pairRevision !== pairRevision) return { status: 'unavailable' };
-          const { text, createdAtMs: sentAtMs } = intent;
+          if (intent && (!intent.temporaryRoom || intent.friendSinceMs !== friendSinceMs || intent.pairRevision !== pairRevision)) {
+            return { status: 'unavailable' };
+          }
+          const expiredOrigin = intent ? undefined : { localDeviceId, friendSinceMs, pairRevision };
+          const origin = { profileId, peerId, messageId };
+          const candidate = intent ? { text: intent.text, sentAtMs: intent.createdAtMs }
+            : await tx.readExpiredUnstagedTextForDraft?.({ ...origin, ...expiredOrigin });
+          if (!candidate) return { status: 'unavailable' };
+          const { text, sentAtMs } = candidate;
           if (!await pairs.writeDraftFromTransaction(tx, profileId, peerId, friendSinceMs, text, { onlyIfEmpty: true })) {
             return { status: 'draft-exists' };
           }
-          if (!await tx.retirePendingOutgoingTextForDraft({ profileId, peerId, messageId, text, sentAtMs }) ||
-              !await consumePendingFriendsTextFromTransaction(tx, { localProfileId: profileId, intent })) {
+          if (!await tx.retirePendingOutgoingTextForDraft({ ...origin, text, sentAtMs, expiredOrigin }) ||
+              (intent && !await consumePendingFriendsTextFromTransaction(tx, { localProfileId: profileId, intent }))) {
             throw new RequestActionRevoked('unavailable');
           }
           restoredText = text;

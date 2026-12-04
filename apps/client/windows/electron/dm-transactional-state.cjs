@@ -238,6 +238,7 @@ function openTransaction(connection, profileId) {
       inboxHead: 'timeline-inbox-head.' + pair, cleared: 'timeline-cleared.' + pair,
       outgoingDeleted: 'outgoing-history-deleted.' + pair + '.',
       outgoingUnstagedRetired: 'outgoing-unstaged-retired.' + pair + '.',
+      outgoingExpiredDraft: 'outgoing-expired-draft.' + pair + '.',
       outgoingBookmark: 'outmarks.' + pair + '.',
       outgoingFileExpired: 'outgoing-file-expired.' + pair + '.',
       outgoingFileRetried: 'outgoing-file-retried.' + pair + '.',
@@ -754,7 +755,23 @@ function openTransaction(connection, profileId) {
     }
     await connection.remove(key);
     await connection.remove(timeline.outgoingBookmark + messageId);
+    await connection.remove(timeline.outgoingExpiredDraft + messageId);
     return true;
+  }
+
+  function expiredDraftProof({ localDeviceId, friendSinceMs, pairRevision }, history) {
+    if (!validHistoryTime(friendSinceMs) || !validHistoryTime(pairRevision)) throw new Error('Invalid DM draft origin');
+    const proof = Buffer.alloc(80);
+    proof.write(identifier(localDeviceId), 0, 32, 'hex');
+    proof.writeBigUInt64BE(BigInt(friendSinceMs), 32);
+    proof.writeBigUInt64BE(BigInt(pairRevision), 40);
+    contentDigest(history).copy(proof, 48);
+    return proof;
+  }
+
+  async function readExpiredDraftProof(timeline, messageId, history) {
+    const proof = await read(timeline.outgoingExpiredDraft + messageId, 80, 80);
+    return proof?.subarray(48).equals(contentDigest(history)) ? proof : null;
   }
 
   function checkHistoryClear(mayContinue) {
@@ -867,9 +884,12 @@ function openTransaction(connection, profileId) {
     const deliveryStatus = !delivered && file?.expired ? 'expired' : projected;
     const canRetryText = safeTextExpiry && nowMs >= outgoing.sentAtMs && outgoingTextHistoryHasRetryCapacity(outgoing.transfers) &&
       await read(stateKey(retryOriginNamespace, textRetryOriginKey({ profileId: owner, peerId, messageId })), 40, 40) !== null;
+    const canRestoreDraft = deliveryStatus === 'expired' && outgoing.retryHistory && !outgoing.transfers.length &&
+      !canRetryText && nowMs >= outgoing.sentAtMs && await readExpiredDraftProof(timeline, messageId, record) !== null;
     const retainsAcceptance = deliveryStatus === 'delivery-uncertain' && relayWasAccepted;
     const showsRelayStorage = storageClass && (retainsAcceptance || ['relay-accepted', 'device-delivered', 'read'].includes(deliveryStatus));
     const facts = { messageId, deliveryStatus, ...(showsRelayStorage && { relayStorage: storageClass }), ...(canRetryText && { canRetryText: true }),
+      ...(canRestoreDraft && { canRestoreDraft: true }),
       ...(retainsAcceptance && { relayWasAccepted: true }) };
     if (includeText && !file && !legacyInteractive && outgoing.transfers.length &&
         (await read(outgoingTextMutationOrigin(owner, peerId, messageId), 1, 1))?.equals(bookmarkMarker)) {
@@ -2242,19 +2262,35 @@ function openTransaction(connection, profileId) {
         return true;
       });
     },
-    retirePendingOutgoingTextForDraft({ profileId: owner, peerId, messageId, text, sentAtMs }) {
+    readExpiredUnstagedTextForDraft({ profileId: owner, peerId, messageId, ...origin }) {
       const timeline = timelineKeys(owner, peerId);
       const key = timeline.outgoing + identifier(messageId);
-      const expected = createPendingTextHistoryRecord({ text, sentAtMs, authorizationRequired: true });
+      return run(async () => {
+        const history = await read(key, maxOutgoingHistoryRecordBytes);
+        if (history === null) return null;
+        const proof = await readExpiredDraftProof(timeline, messageId, history);
+        if (!proof?.equals(expiredDraftProof(origin, history))) return null;
+        const outgoing = readOutgoingHistoryRecord(history, owner, peerId);
+        if (!outgoing.retryHistory || outgoing.transfers.length) return null;
+        return { text: outgoing.text, sentAtMs: outgoing.sentAtMs };
+      });
+    },
+    retirePendingOutgoingTextForDraft({ profileId: owner, peerId, messageId, text, sentAtMs, expiredOrigin }) {
+      const timeline = timelineKeys(owner, peerId);
+      const key = timeline.outgoing + identifier(messageId);
+      const expected = expiredOrigin ? createRetryTextHistoryRecord({ text, sentAtMs })
+        : createPendingTextHistoryRecord({ text, sentAtMs, authorizationRequired: true });
       return run(async () => {
         if (!(await read(key, maxOutgoingHistoryRecordBytes))?.equals(expected)) return false;
+        if (expiredOrigin && !(await readExpiredDraftProof(timeline, messageId, expected))
+          ?.equals(expiredDraftProof(expiredOrigin, expected))) return false;
         await connection.put(timeline.outgoingUnstagedRetired + messageId, bookmarkMarker, true);
         await removeOutgoingHistoryBody(timeline, owner, peerId, messageId);
         await advanceActivity(timeline.incoming);
         return true;
       });
     },
-    saveExpiredOutgoingText({ profileId: owner, peerId, messageId, text, sentAtMs }) {
+    saveExpiredOutgoingText({ profileId: owner, peerId, messageId, text, sentAtMs, expiredDraftOrigin }) {
       const timeline = timelineKeys(owner, peerId);
       const key = timeline.outgoing + identifier(messageId);
       const record = createRetryTextHistoryRecord({ text, sentAtMs });
@@ -2264,6 +2300,9 @@ function openTransaction(connection, profileId) {
         if (prior?.equals(createPendingTextHistoryRecord({ text, sentAtMs })) ||
             prior?.equals(createPendingTextHistoryRecord({ text, sentAtMs, authorizationRequired: true }))) {
           await connection.put(key, record, false);
+          if (expiredDraftOrigin) {
+            await connection.put(timeline.outgoingExpiredDraft + messageId, expiredDraftProof(expiredDraftOrigin, record), true);
+          }
           await advanceActivity(timeline.incoming);
           return;
         }
@@ -2848,6 +2887,7 @@ function openTransaction(connection, profileId) {
     delete operations.saveOutgoingHistory;
     delete operations.savePendingOutgoingText;
     delete operations.retirePendingOutgoingTextForDraft;
+    delete operations.readExpiredUnstagedTextForDraft;
     delete operations.saveExpiredOutgoingText;
     delete operations.hasRetiredUnstagedText;
     delete operations.prepareExpiredOutgoingTextRetry;
