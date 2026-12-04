@@ -7143,6 +7143,34 @@ test('consent prekey claim keeps an empty pool inert and checks the authenticate
   mailbox.close();
 });
 
+test('temporary consent prekey expiry preserves the legacy body and cannot be combined with a proof', async t => {
+  const input = { digest: hexId('a'), attemptId: hexId('b'), peerProfileId: hexId('c'), peerDeviceId: hexId('d'),
+    peerRosterHead: hexId('e') };
+  const guard = { withSend: start => start() };
+  let header;
+  let proof = null;
+  const relay = await fixture(t, (request, response, reply) => {
+    assert.deepEqual(request, { op: 'claimConsentPreKey', digest: input.digest, attemptId: input.attemptId });
+    if (header !== undefined) response.setHeader('PawTalk-Consent-PreKey-Expired', header);
+    reply(response, 200, { proof });
+    return true;
+  }, undefined, { relayStorageHeader: 'volatile', temporarySiblingRosterHeader: '1' },
+  true, false, undefined, undefined, undefined, undefined, '1', '1', undefined, '1', '1', '1');
+  const mailbox = await relay.open();
+  assert.equal(await mailbox.claimConsentSignalPreKey(input, guard, true), null, 'older and empty pools keep waiting');
+  header = '1';
+  assert.equal(await mailbox.claimConsentSignalPreKey(input, guard), null, 'legacy consumers ignore the expiry advisory');
+  assert.deepEqual(await mailbox.claimConsentSignalPreKey(input, guard, true), { status: 'claim-expired' });
+  header = ['1', '1'];
+  await assert.rejects(mailbox.claimConsentSignalPreKey(input, guard, true), protocol);
+  mailbox.close();
+  header = '1';
+  proof = { ...ordinaryPreKeyProof(), profileId: input.peerProfileId, deviceId: input.peerDeviceId, rosterHead: input.peerRosterHead };
+  const replacement = await relay.open();
+  await assert.rejects(replacement.claimConsentSignalPreKey(input, guard, true), protocol);
+  replacement.close();
+});
+
 test('receipt recovery requires an advertised capability and uses bounded canonical ciphertext', async t => {
   const digest = hexId('a');
   const ciphertext = Buffer.from([2, 255]);

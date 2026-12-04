@@ -201,7 +201,7 @@ function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTe
 
   async function stageRecipientSet({ store, profileId, peerId, messageId, text, pending, friendSinceMs, expectedPairRevision, onAlternateAnchor,
     mutation, sharedPin, addressed = false, retryExpired = false, standbyDigest, temporaryRoom: requestedRoom,
-    verifyTemporaryRoom }, scope, onMissingBootstrap) {
+    verifyTemporaryRoom, markAuthorizationRequired = false }, scope, onMissingBootstrap) {
     const { localDeviceId, rosterHead, requireCurrent: rosterCurrent, verifyTargets } = scope;
     if (!isId(localDeviceId) || !isId(rosterHead) || !Array.isArray(scope.targets) || !scope.targets.length ||
         scope.targets.length > maxRecipientDevices || typeof rosterCurrent !== 'function' ||
@@ -321,6 +321,14 @@ function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTe
             now < existing.createdAtMs || now >= existing.expiresAtMs) throw new DirectOutboxAuthorityLost();
           pending = existing;
         }
+      }
+      if (markAuthorizationRequired) {
+        if (!temporaryIntent || !pending) throw new DirectOutboxAuthorityLost();
+        commitBefore = Math.min(pending.expiresAtMs, ...packets.map(packet => packet.expiresAtMs));
+        if (commitBefore <= now) throw new DirectOutboxAuthorityLost();
+        const authorizationChanged = await tx.savePendingOutgoingText({ profileId, peerId, messageId, text: pending.text,
+          sentAtMs: pending.createdAtMs, authorizationRequired: true });
+        return { status: 'authorization-required', authorizationChanged };
       }
       if (sharedPin) {
         const room = { profileId, peerId, deviceId: localDeviceId, friendSinceMs };
@@ -544,9 +552,17 @@ function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTe
           });
           return !selection.route && selection.revision === durable.selectionRevision &&
             (!request.verifyTemporaryRoom || await request.verifyTemporaryRoom(tx, durable.temporaryRoom, durable.localDeviceId, clock()));
-        })) || !await prepareTemporarySiblingBootstrap({
+        }))) return waiting;
+        const bootstrap = await prepareTemporarySiblingBootstrap({
           storage: store, profileId, peerId, target, signal, requireCurrent: canClaim,
-        })) return waiting;
+        });
+        if (bootstrap === 'claim-expired' && durable) {
+          if (!canClaim()) return waiting;
+          const marked = await withTextRecipients(input, scope =>
+            stageRecipientSet({ ...request, pending: durable, markAuthorizationRequired: true }, scope));
+          return marked?.status === 'authorization-required' ? marked : waiting;
+        }
+        if (bootstrap !== true) return waiting;
       }
       const staged = await withTextRecipients(input, scope => stageRecipientSet({ ...request, pending: durable ?? pending }, scope));
       return durable && !['staged', 'already-staged'].includes(staged?.status) ? waiting : staged;
@@ -592,6 +608,7 @@ function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTe
     const pairs = new FriendsPairStore({ storage, localProfileId: profileId });
     let committed = 0;
     let expired = 0;
+    let updated = 0;
     for (const pending of page) {
       if (!requireCurrent()) break;
       try {
@@ -623,11 +640,12 @@ function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTe
             verifyTemporaryRoom: (tx, room, deviceId, nowMs) => verifyTemporaryRoom(tx, room, deviceId, pending.peerProfileId, nowMs),
           }) }, pending);
         if (result?.status === 'staged' || result?.status === 'already-staged') committed++;
+        if (result?.authorizationChanged) updated++;
       } catch {
         // A missing or unconfirmed Signal session leaves the durable intent intact.
       }
     }
-    return { committed, ...(expired > 0 && { expired }), after: page.at(-1)?.messageId };
+    return { committed, ...(expired > 0 && { expired }), ...(updated > 0 && { updated }), after: page.at(-1)?.messageId };
   }
 
   async function retryExpiredText({ store, profileId, peerId, expectedPairRevision, friendSinceMs, messageId, signal, requireCurrent }) {

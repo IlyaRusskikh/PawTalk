@@ -53,8 +53,11 @@ function createNativeTemporarySiblingSignalBootstrap({ api, acquireRoute, clock 
       if (!current() || !identity || Buffer.from(identity.publicKey.serialize()).toString('base64url') !== pin) return false;
       const attemptId = hash('pawtalk-temporary-sibling-prekey-claim-v1', [route.relayId, route.generationId,
         profileId, context.localDeviceId, peerId, peerDeviceId, digest]);
-      const preKeyProof = await mailbox.claimConsentSignalPreKey({ digest, attemptId, ...exactPeer }, guard);
+      const preKeyProof = await mailbox.claimConsentSignalPreKey({ digest, attemptId, ...exactPeer }, guard, true);
       if (!current() || !preKeyProof) return false;
+      if (preKeyProof.status === 'claim-expired') {
+        return await lease.withCurrent(allowed => allowed() && current()) === true ? 'claim-expired' : false;
+      }
       const verified = createFriendsSignalPreKeyBundle({ api, route, device: peer,
         identityProof, preKeyProof, nowMs: clock() });
       if (!verified || Buffer.from(verified.publicKey.serialize()).toString('base64url') !== pin) return false;

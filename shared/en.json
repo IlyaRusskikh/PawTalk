@@ -147,6 +147,8 @@
   "Повторить отправку": "Retry sending",
   "Не удалось повторить отправку сообщения.": "Could not retry sending the message.",
   "Доставка не подтверждена": "Delivery unconfirmed",
+  "Нужно подтвердить устройство": "Device confirmation required",
+  "Узел сообщил, что одноразовый ключ истёк. Сообщение сохранено в очереди. Для нового маршрута потребуются подтверждения обоих устройств.": "The relay reported that the one-time key expired. The message remains queued. A new route requires confirmation from both devices.",
   "Срок отправки истёк. Чтобы избежать дублирования, дождитесь квитанции устройства.": "The send window expired. Wait for a device receipt to avoid sending a duplicate.",
   "Редактирование сообщения": "Editing message",
   "Отменить": "Cancel",

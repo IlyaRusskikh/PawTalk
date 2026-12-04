@@ -28,7 +28,7 @@ func TestRelayConsentAndFriendSignalPreKeyClaimsShareOnlyOneOrdinaryPool(t *test
 	}
 	empty := func(result ClaimedSignalPreKey, err error) {
 		t.Helper()
-		if err != nil || result.Inserted || result.Publication != (SignalPreKeyPublication{}) || result.ExpiresAtMS <= f.now.UnixMilli() {
+		if err != nil || result.Inserted || result.AllocationExpired || result.Publication != (SignalPreKeyPublication{}) || result.ExpiresAtMS <= f.now.UnixMilli() {
 			t.Fatalf("empty pool produced a claim: %+v, %v", result, err)
 		}
 	}
@@ -104,7 +104,9 @@ func TestRelayConsentAndFriendSignalPreKeyClaimsShareOnlyOneOrdinaryPool(t *test
 	result, err = take(f.now, freshConsent)
 	empty(result, err)
 	result, err = take(f.now.Add(time.Minute), input)
-	empty(result, err)
+	if err != nil || result.Inserted || !result.AllocationExpired || result.Publication != (SignalPreKeyPublication{}) {
+		t.Fatalf("exact expired claim did not remain spent: %+v, %v", result, err)
+	}
 }
 
 func TestExpiredConsentPreKeyDoesNotConsumeReplacementFromOrdinaryPool(t *testing.T) {
@@ -131,11 +133,12 @@ func TestExpiredConsentPreKeyDoesNotConsumeReplacementFromOrdinaryPool(t *testin
 		return result, err
 	}
 	result, err := take(f.now, claim)
-	if err != nil || !result.Inserted || result.Publication != expiredPair {
+	if err != nil || !result.Inserted || result.AllocationExpired || result.Publication != expiredPair {
 		t.Fatalf("initial claim = %+v, %v", result, err)
 	}
 	result, err = take(expires, claim)
-	if err != nil || result.Inserted || result.Publication != (SignalPreKeyPublication{}) {
+	if err != nil || result.Inserted || !result.AllocationExpired || result.Publication != (SignalPreKeyPublication{}) ||
+		result.ExpiresAtMS <= expires.UnixMilli() {
 		t.Fatalf("retry at expiry disclosed or consumed a key: %+v, %v", result, err)
 	}
 	changedAttempt := claim

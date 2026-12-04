@@ -90,6 +90,8 @@ test('a protected snapshot follows mixed and prior history, omits deleted and no
       await tx.markDelivered(sent, id('9'));
       await tx.saveOutgoing(outgoing(id('5')), Buffer.of(3));
       await tx.saveOutgoingHistory(outgoing(id('5')), { messageId: id('5'), text: 'unsent text', sentAtMs: 110, expiresAtMs });
+      await tx.savePendingOutgoingText({ profileId, peerId, messageId: id('8'), text: 'awaits device confirmation',
+        sentAtMs: 115, authorizationRequired: true });
       await tx.saveOutgoing(outgoing(id('6')), Buffer.of(4));
       await tx.saveOutgoingInteractiveHistory(outgoing(id('6')), { messageId: id('6'), text: 'private poll title', sentAtMs: 120, expiresAtMs });
       await tx.saveOutgoingFileHistory({ profileId, peerId, messageId: id('7'), sentAtMs: 130,
@@ -100,7 +102,7 @@ test('a protected snapshot follows mixed and prior history, omits deleted and no
     reads.length = 0;
     const snapshot = await scan(storage);
     assert.equal(snapshot.status, 'captured');
-    assert.deepEqual(snapshot.excluded, { attachments: 1, interactive: 1, unconfirmedOutgoing: 1 });
+    assert.deepEqual(snapshot.excluded, { attachments: 1, interactive: 1, unconfirmedOutgoing: 2 });
     assert.deepEqual(snapshot.rows.map(({ timeMs, ...item }) => item), [
       { direction: 'outgoing', messageId: id('4'), text: 'visible delivered' },
       { direction: 'incoming', messageId: id('3'), text: 'visible incoming', replyTo: { direction: 'incoming', messageId: id('2') } },

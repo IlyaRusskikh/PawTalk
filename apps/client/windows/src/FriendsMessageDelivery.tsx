@@ -49,10 +49,11 @@ export function FriendsRelayDiagnosticsDialog({ result, onRefresh, onClose }: {
 }
 
 const stages = ['queued', 'relay-accepted', 'device-delivered', 'read'] as const;
-type Stage = typeof stages[number] | 'expired' | 'delivery-uncertain';
+type Stage = FriendsOutgoingMessage['deliveryStatus'];
 
 const messages = {
   queued: ['clock', 'В очереди', 'Сообщение сохранено на этом устройстве и ждёт отправки.'],
+  'authorization-required': ['clock', 'Нужно подтвердить устройство', 'Узел сообщил, что одноразовый ключ истёк. Сообщение сохранено в очереди. Для нового маршрута потребуются подтверждения обоих устройств.'],
   'relay-accepted': ['check', 'Принято узлом', 'Узел подтвердил приём. Теперь ждём квитанцию устройства получателя.'],
   'device-delivered': ['checks', 'Доставлено', 'Устройство получателя подтвердило доставку.'],
   read: ['checks', 'Прочитано', 'Для этого статуса нужна отдельная квитанция прочтения.'],
@@ -85,8 +86,9 @@ export function FriendsDeliveryDialog({ message, peer, onClose }: {
 }) {
   const language = useLanguage();
   const status = message.deliveryStatus;
-  const currentIndex = stages.findIndex(stage => stage === status);
-  const steps: readonly Stage[] = status === 'expired' || status === 'delivery-uncertain' ? [...stages, status] : stages;
+  const currentIndex = status === 'authorization-required' ? 1 : stages.findIndex(stage => stage === status);
+  const steps: readonly Stage[] = status === 'authorization-required' ? ['queued', status]
+    : currentIndex === -1 ? [...stages, status] : stages;
   const sentAt = new Date(message.sentAtMs);
   return <Modal title={t('Статус сообщения')} onClose={onClose}
     footer={<Button type="button" onClick={onClose}>{t('Закрыть')}</Button>}>

@@ -101,7 +101,8 @@ async function readTextHistory(tx, scope, nowMs, requireLive) {
       if (direction === 'outgoing' && row.historyImported !== true) {
         const delivery = await tx.readOutgoingHistoryDelivery?.({ ...scope, messageId, nowMs });
         requireLive();
-        if (delivery?.messageId !== messageId || !['queued', 'expired', 'relay-accepted', 'device-delivered', 'read'].includes(delivery.deliveryStatus)) {
+        if (delivery?.messageId !== messageId ||
+            !['queued', 'authorization-required', 'expired', 'relay-accepted', 'device-delivered', 'read'].includes(delivery.deliveryStatus)) {
           throw invalid();
         }
         if (delivery.deliveryStatus !== 'device-delivered' && delivery.deliveryStatus !== 'read') {

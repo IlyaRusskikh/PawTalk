@@ -7,6 +7,7 @@ const textVersion = 1;
 const attachmentVersion = 2;
 const retryTextVersion = 3;
 const pendingTextVersion = 4;
+const pendingAuthorizationTextVersion = 5;
 const dispatchNamespace = 'dm-text-dispatch';
 const retryOriginNamespace = 'dm-text-retry-origin';
 const maxTextBytes = 64 * 1024;
@@ -32,14 +33,15 @@ function markKey(address) {
 
 function readOutgoingHistoryRecord(record, senderProfileId, recipientProfileId, includeText = true) {
   if (!Buffer.isBuffer(record) || record.length > maxRecordBytes || record.length < headerBytes ||
-      ![textVersion, attachmentVersion, retryTextVersion, pendingTextVersion].includes(record[0])) {
+      ![textVersion, attachmentVersion, retryTextVersion, pendingTextVersion, pendingAuthorizationTextVersion].includes(record[0])) {
     throw invalidHistory();
   }
   const count = record[1];
   const sentAtMs = Number(record.readBigUInt64BE(2));
   const bodyOffset = headerBytes + count * transferBytes;
   const isAttachment = record[0] === attachmentVersion;
-  if ((!count && record[0] === textVersion) || (count && record[0] === pendingTextVersion) ||
+  const pendingText = record[0] === pendingTextVersion || record[0] === pendingAuthorizationTextVersion;
+  if ((!count && record[0] === textVersion) || (count && pendingText) ||
       count > (record[0] === textVersion ? maxTransfers : maxFileTransfers) ||
       !validTime(sentAtMs) || record.length <= bodyOffset) throw invalidHistory();
   const transfers = [];
@@ -64,7 +66,7 @@ function readOutgoingHistoryRecord(record, senderProfileId, recipientProfileId, 
     if (!body.equals(attachmentBody(attachment))) throw invalidHistory();
     return includeText ? { sentAtMs, text: attachment.name, attachment, transfers } : { sentAtMs, transfers, isAttachment: true };
   }
-  const state = record[0] === pendingTextVersion ? { pendingText: true }
+  const state = pendingText ? { pendingText: true, ...(record[0] === pendingAuthorizationTextVersion && { authorizationRequired: true }) }
     : record[0] === retryTextVersion ? { retryHistory: true } : {};
   if (!includeText) return { sentAtMs, transfers, ...state };
   let text;
@@ -128,9 +130,10 @@ function createRetryTextHistoryRecord({ text, sentAtMs, transfers = [] }) {
   return writeRecord(retryTextVersion, sentAtMs, transfers, Buffer.from(JSON.stringify(text)));
 }
 
-function createPendingTextHistoryRecord({ text, sentAtMs }) {
+function createPendingTextHistoryRecord({ text, sentAtMs, authorizationRequired = false }) {
   if (typeof text !== 'string' || !text || !validTime(sentAtMs)) throw invalidHistory();
-  return writeRecord(pendingTextVersion, sentAtMs, [], Buffer.from(JSON.stringify(text)));
+  return writeRecord(authorizationRequired ? pendingAuthorizationTextVersion : pendingTextVersion,
+    sentAtMs, [], Buffer.from(JSON.stringify(text)));
 }
 
 function rewriteOutgoingTextHistory(current, text) {

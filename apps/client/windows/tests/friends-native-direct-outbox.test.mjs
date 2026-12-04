@@ -632,10 +632,15 @@ test('waiting temporary text survives reopen, never claims keys for a different 
   const { listPendingFriendsTextFromTransaction } = pendingText;
   const list = () => f.db.transaction(tx => listPendingFriendsTextFromTransaction(tx, { localProfileId: profileId }));
   const timeline = () => f.db.transaction(tx => tx.readConversationTimeline({ profileId, peerId, nowMs: f.state.time }));
+  let claimExpired = false;
+  let driftAfterClaim = false;
   const prepareTemporarySiblingBootstrap = t.mock.fn(async () => {
     assert.equal(f.guardedSet.requireCurrent(), false, 'release the cohort writer before claiming a prekey');
     assert.equal((await list()).length, 1, 'commit the whole-cohort intent before requesting a key');
-    return false;
+    if (driftAfterClaim) {
+      f.guardedSet.targets[1] = { ...sibling, routeBinding: { ...sibling.routeBinding, sendRevision: sibling.routeBinding.sendRevision + 1 } };
+    }
+    return claimExpired ? 'claim-expired' : false;
   });
   const port = createNativeFriendsDirectOutbox({ ...f.deps, withTextRecipients: f.guarded,
     enableTemporaryPendingText: true, prepareTemporarySiblingBootstrap });
@@ -673,6 +678,22 @@ test('waiting temporary text survives reopen, never claims keys for a different 
   assert.equal(prepareTemporarySiblingBootstrap.mock.callCount(), 1);
   assert.deepEqual(await list(), [record]);
   assert.equal(f.encryptions(), 0);
+
+  f.guardedSet.targets = f.guardedSet.targets.map(target => ({ ...target, temporaryRoom }));
+  claimExpired = true;
+  driftAfterClaim = true;
+  assert.deepEqual(await process(), { committed: 0, after: messageId });
+  assert.equal((await timeline()).items[0].deliveryStatus, 'queued', 'a response for a replaced consent cannot change the pending status');
+  f.guardedSet.targets[1] = sibling;
+  driftAfterClaim = false;
+  assert.deepEqual(await process(), { committed: 0, updated: 1, after: messageId });
+  assert.deepEqual(await process(), { committed: 0, after: messageId }, 'the same expiry does not mark a second change');
+  await f.reopen();
+  assert.deepEqual(await list(), [record], 'the protected intent stays pending while new authorization is needed');
+  assert.deepEqual((await timeline()).items.map(item => [item.messageId, item.text, item.sentAtMs, item.deliveryStatus]),
+    [[messageId, input.text, record.createdAtMs, 'authorization-required']]);
+  assert.deepEqual((await listCopies(f)).items, []);
+  assert.equal(f.encryptions(), 0, 'an expiry observation cannot advance either ratchet');
 
   f.state.time = record.expiresAtMs;
   assert.deepEqual(await process(), { committed: 0, expired: 1, after: messageId });

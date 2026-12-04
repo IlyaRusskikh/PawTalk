@@ -11,6 +11,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"pawtalk/server/internal/relaypolicy"
 )
 
 func exerciseRelaySiblingPreKeyClaim(t *testing.T, ctx context.Context, fixture *relayDirectRouteTestFixture,
@@ -55,8 +57,8 @@ func exerciseRelaySiblingPreKeyClaim(t *testing.T, ctx context.Context, fixture 
 	fence.Lock()
 	fixture.now = time.UnixMilli(proof.ExpiresAtMS)
 	fence.Unlock()
-	send(retained, claim, http.StatusOK, &response)
-	if response.Proof != nil || host.transitions != before {
+	headers := readRelayAttachmentHTTPTestResponse(t, retained.post(t, ctx, claim), http.StatusOK, &response)
+	if response.Proof != nil || host.transitions != before || len(headers.Values("PawTalk-Consent-PreKey-Expired")) != 0 {
 		t.Fatal("expired pair was returned or replaced")
 	}
 	if recoverReceipt {
@@ -108,10 +110,17 @@ func publishTestSignedConsentPreKey(t *testing.T, ctx context.Context, fixture *
 	sibling *relayAttachmentHTTPTestPeer, siblingDevice relayDirectRoutePairDevice, rosterHead string,
 ) relaySignalPreKeyProof {
 	t.Helper()
-	key := directConsentTestDeviceKey(t, siblingDevice.DeviceID)
+	return publishSignedConsentPreKey(t, ctx, sibling, directConsentTestDeviceKey(t, siblingDevice.DeviceID),
+		fixture.scope, siblingDevice, rosterHead, fixture.now.Add(5*time.Second), 7)
+}
+
+func publishSignedConsentPreKey(t *testing.T, ctx context.Context, sibling *relayAttachmentHTTPTestPeer, key ed25519.PrivateKey,
+	scope relaypolicy.FriendCodeScope, device relayDirectRoutePairDevice, rosterHead string, expiresAt time.Time, preKeyID uint32,
+) relaySignalPreKeyProof {
+	t.Helper()
 	ec := b64.EncodeToString(append([]byte{5}, bytes.Repeat([]byte{7}, 32)...))
 	pq := b64.EncodeToString(append([]byte{8}, bytes.Repeat([]byte{7}, 1568)...))
-	identityFrame, err := signatureFrame(relaySignalIdentityDomain, "1", siblingDevice.ProfileID, siblingDevice.DeviceID, rosterHead, ec)
+	identityFrame, err := signatureFrame(relaySignalIdentityDomain, "1", device.ProfileID, device.DeviceID, rosterHead, ec)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -119,11 +128,11 @@ func publishTestSignedConsentPreKey(t *testing.T, ctx context.Context, fixture *
 		"signalPublicKey": ec, "signature": b64.EncodeToString(ed25519.Sign(key, identityFrame))}), http.StatusOK, nil)
 	signalSignature := b64.EncodeToString(bytes.Repeat([]byte{7}, 64))
 	proof := relaySignalPreKeyProof{
-		Version: 1, RelayID: fixture.scope.RelayID, GenerationID: fixture.scope.GenerationID,
-		ProfileID: siblingDevice.ProfileID, DeviceID: siblingDevice.DeviceID, RosterHead: rosterHead,
-		ExpiresAtMS: fixture.now.Add(5 * time.Second).UnixMilli(), RegistrationID: 7, SignalPublicKey: ec,
+		Version: 1, RelayID: scope.RelayID, GenerationID: scope.GenerationID,
+		ProfileID: device.ProfileID, DeviceID: device.DeviceID, RosterHead: rosterHead,
+		ExpiresAtMS: expiresAt.UnixMilli(), RegistrationID: 7, SignalPublicKey: ec,
 		SignedPreKeyID: 7, SignedPreKeyPublic: ec, SignedPreKeySignature: signalSignature,
-		ECPreKeyID: 7, ECPreKeyPublic: ec, PQPreKeyID: 17, PQPreKeyPublic: pq, PQPreKeySignature: signalSignature,
+		ECPreKeyID: preKeyID, ECPreKeyPublic: ec, PQPreKeyID: preKeyID + 10, PQPreKeyPublic: pq, PQPreKeySignature: signalSignature,
 		Classification: "ordinary",
 	}
 	frame, err := relaySignalPreKeyFrame(proof)

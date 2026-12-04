@@ -108,7 +108,7 @@ type FriendsOutgoingMessage = {
   sequence: null;
   direction: 'outgoing';
   sentAtMs: number;
-  deliveryStatus: 'queued' | 'relay-accepted' | 'device-delivered' | 'read' | 'expired' | 'delivery-uncertain';
+  deliveryStatus: 'queued' | 'authorization-required' | 'relay-accepted' | 'device-delivered' | 'read' | 'expired' | 'delivery-uncertain';
   galleryDelivery?: FriendsGalleryDelivery;
   relayStorage?: 'volatile' | 'persistent';
   canRetryText?: true;

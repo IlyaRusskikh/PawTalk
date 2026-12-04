@@ -849,7 +849,8 @@ function openTransaction(connection, profileId) {
     if (includeText) textItem = await projectOutgoingBookmark(timeline, messageId, textItem);
     if (localOnly) return projectReply(timeline, owner, peerId, textItem);
     if (outgoing.pendingText) {
-      return includeText ? { ...textItem, deliveryStatus: 'queued' } : { messageId, deliveryStatus: 'queued' };
+      const deliveryStatus = outgoing.authorizationRequired ? 'authorization-required' : 'queued';
+      return includeText ? { ...textItem, deliveryStatus } : { messageId, deliveryStatus };
     }
     const file = outgoing.attachment || outgoing.isAttachment ? await readOutgoingFileControl(timeline, messageId) : null;
     const legacyInteractive = !file && await hasInteractiveHistory(interactiveHistoryKey(owner, peerId, 'outgoing', messageId));
@@ -2194,10 +2195,11 @@ function openTransaction(connection, profileId) {
         return true;
       });
     },
-    savePendingOutgoingText({ profileId: owner, peerId, messageId, text, sentAtMs }) {
+    savePendingOutgoingText({ profileId: owner, peerId, messageId, text, sentAtMs, authorizationRequired = false }) {
       const timeline = timelineKeys(owner, peerId);
       const key = timeline.outgoing + identifier(messageId);
-      const record = createPendingTextHistoryRecord({ text, sentAtMs });
+      const queued = createPendingTextHistoryRecord({ text, sentAtMs });
+      const blocked = createPendingTextHistoryRecord({ text, sentAtMs, authorizationRequired: true });
       return run(async () => {
         if (await read(timeline.outgoingDeleted + messageId, 32, 32) !== null ||
             await hasInteractiveHistory(interactiveHistoryKey(owner, peerId, 'outgoing', messageId))) {
@@ -2205,12 +2207,19 @@ function openTransaction(connection, profileId) {
         }
         const prior = await read(key, maxOutgoingHistoryRecordBytes);
         if (prior !== null) {
-          if (!prior.equals(record)) throw new Error('Conflicting pending DM text');
-          return;
+          if (prior.equals(blocked)) return false;
+          if (!prior.equals(queued)) throw new Error('Conflicting pending DM text');
+          if (authorizationRequired) {
+            await connection.put(key, blocked, false);
+            await advanceActivity(timeline.incoming);
+            return true;
+          }
+          return false;
         }
-        await connection.put(key, record, true);
+        await connection.put(key, authorizationRequired ? blocked : queued, true);
         await appendTimeline(timeline, 1, messageId, await readSequence(timeline.incoming.head));
         await advanceActivity(timeline.incoming);
+        return true;
       });
     },
     saveExpiredOutgoingText({ profileId: owner, peerId, messageId, text, sentAtMs }) {
@@ -2220,7 +2229,8 @@ function openTransaction(connection, profileId) {
       return run(async () => {
         if (await read(timeline.outgoingDeleted + messageId, 32, 32) !== null) return;
         const prior = await read(key, maxOutgoingHistoryRecordBytes);
-        if (prior?.equals(createPendingTextHistoryRecord({ text, sentAtMs }))) {
+        if (prior?.equals(createPendingTextHistoryRecord({ text, sentAtMs })) ||
+            prior?.equals(createPendingTextHistoryRecord({ text, sentAtMs, authorizationRequired: true }))) {
           await connection.put(key, record, false);
           await advanceActivity(timeline.incoming);
           return;

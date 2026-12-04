@@ -713,6 +713,7 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
       (selected.scopes & directScopes.send) !== 0
     ) || (payload.op === 'submitFriendResolution' && (selected.scopes & friendRequestScopes.receive) !== 0));
     const allowBusy = attachmentControl || submission || mailboxRateLimitedOperation(payload.op);
+    let consentPreKeyExpired;
     try {
       const reply = await new Promise((resolve, reject) => {
         const signals = [lifetime.signal, AbortSignal.timeout(finishUpload ? transferTimeoutMs : requestTimeoutMs)];
@@ -721,6 +722,9 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
           method: 'POST', agent, headers, maxHeaderSize: 8192,
           signal: AbortSignal.any(signals),
         }, response => {
+          if (payload.op === 'claimConsentPreKey') {
+            consentPreKeyExpired = response.headersDistinct['pawtalk-consent-prekey-expired'];
+          }
           if (payload.op === 'finish') {
             const storage = response.headersDistinct['pawtalk-relay-storage'];
             if (storage?.length === 1 && (storage[0] === 'volatile' || storage[0] === 'persistent')) storageClass = storage[0];
@@ -791,7 +795,7 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
         });
         request.end(body);
       });
-      return parse(reply);
+      return parse(reply, consentPreKeyExpired);
     } catch (error) {
       if (error?.code !== 'DM_RELAY_MAILBOX_DENIED' && !(allowBusy && error?.code === 'DM_RELAY_MAILBOX_BUSY')) close();
       throw typeof error?.code === 'string' && error.code.startsWith('DM_RELAY_MAILBOX_') ? error : mailboxError('PROTOCOL');
@@ -1540,14 +1544,19 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
         return proof;
       });
     },
-    async claimConsentSignalPreKey(input, guard) {
+    async claimConsentSignalPreKey(input, guard, reportTemporaryExpiry = false) {
       if (!supportsConsentPreKey) throw mailboxError('DENIED');
+      if (reportTemporaryExpiry && !supportsTemporarySiblingRoster) throw mailboxError('DENIED');
       if (!isShape(input, ['digest', 'attemptId', 'peerProfileId', 'peerDeviceId', 'peerRosterHead']) ||
           ![input.peerProfileId, input.peerDeviceId, input.peerRosterHead].every(value => hex(value)) ||
           input.peerProfileId === selected.profileId) throw mailboxError('INVALID');
       return directConsentControl('claimConsentPreKey', { digest: input.digest, attemptId: input.attemptId }, ['digest', 'attemptId'],
-        guard, reply => {
+        guard, (reply, expiry) => {
           if (!isShape(reply, ['proof'])) throw mailboxError('PROTOCOL');
+          if (reportTemporaryExpiry && expiry !== undefined) {
+            if (expiry.length !== 1 || expiry[0] !== '1' || reply.proof !== null) throw mailboxError('PROTOCOL');
+            return { status: 'claim-expired' };
+          }
           if (reply.proof === null) return null;
           const proof = parseFriendsSignalPreKeyProof(reply.proof);
           if (!proof || proof.relayId !== selected.relayId || proof.generationId !== selected.generationId ||

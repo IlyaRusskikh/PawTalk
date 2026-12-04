@@ -435,6 +435,10 @@ func (handler *relayMailboxHTTPHandler) ServeHTTP(w http.ResponseWriter, r *http
 			return err
 		}
 		written = true
+		if claim, ok := value.(relayConsentPreKeyReply); ok && request.op == "claimConsentPreKey" &&
+			handler.temporaryEnrollment && handler.storageClass == "volatile" && claim.Proof == nil && claim.allocationExpired {
+			w.Header().Set("PawTalk-Consent-PreKey-Expired", "1")
+		}
 		if _, own := value.(relayOwnDeviceCredentialReply); own {
 			w.Header().Set("PawTalk-Own-Device-Sync", "1")
 			if handler.mailbox.ownDeviceSyncPreKeyEnabled() {
@@ -655,12 +659,8 @@ func (handler *relayMailboxHTTPHandler) handle(ctx context.Context, controller *
 		return mailbox.getDeviceCapabilityHTTP(ctx, controller, request, binding, credential, reply)
 	}
 	if request.op == "claimConsentPreKey" {
-		return mailbox.claimConsentPreKey(ctx, request, binding, credential, func(handoff context.Context, proof *relaySignalPreKeyProof) error {
-			return relayMailboxHandoff(handoff, controller, func() error {
-				return reply(struct {
-					Proof *relaySignalPreKeyProof `json:"proof"`
-				}{proof})
-			})
+		return mailbox.claimConsentPreKey(ctx, request, binding, credential, func(handoff context.Context, result relayConsentPreKeyReply) error {
+			return relayMailboxHandoff(handoff, controller, func() error { return reply(result) })
 		})
 	}
 	if request.op == "publishConsentReceipt" || request.op == "getConsentReceipt" {

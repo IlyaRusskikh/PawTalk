@@ -34,7 +34,7 @@ func TestTemporarySiblingTextNativeElectronHTTPS(t *testing.T) {
 func testTemporarySiblingConsentHTTPS(t *testing.T, revokeBeforeCommit, alternate bool, expireVote, electron string) {
 	t.Helper()
 	timeout := 30 * time.Second
-	if expireVote != "" {
+	if expireVote != "" || (!alternate && !revokeBeforeCommit) {
 		timeout = time.Minute
 	}
 	if electron != "" {
@@ -181,7 +181,9 @@ func testTemporarySiblingConsentHTTPS(t *testing.T, revokeBeforeCommit, alternat
 		}
 		return readRelayAttachmentHTTPTestResponse(t, response, status, result)
 	}
-	openMailbox := func(actor relayDirectRoutePairParticipant, paw ed25519.PrivateKey, proof relayRosterProof, publish bool) *relayAttachmentHTTPTestPeer {
+	openMailboxWithScopes := func(actor relayDirectRoutePairParticipant, paw ed25519.PrivateKey, proof relayRosterProof,
+		publish bool, scopes relayRequestScope,
+	) *relayAttachmentHTTPTestPeer {
 		t.Helper()
 		peer := dial()
 		binding, err := relayConnectionBinding(peer.connection)
@@ -196,7 +198,6 @@ func testTemporarySiblingConsentHTTPS(t *testing.T, revokeBeforeCommit, alternat
 			send(peer, map[string]any{"op": "publishRoster", "grantId": actor.GrantID, "roster": proof, "signature": signature(paw, frame)},
 				http.StatusOK, nil)
 		}
-		const scopes = relayDirectConsentSessionScopes
 		var begin struct{ Challenge relayDeviceChallenge }
 		send(peer, map[string]any{"op": "begin", "profileId": actor.Device.ProfileID,
 			"deviceId": actor.Device.DeviceID, "rosterHead": actor.RosterHead, "scopes": scopes}, http.StatusOK, &begin)
@@ -211,6 +212,9 @@ func testTemporarySiblingConsentHTTPS(t *testing.T, revokeBeforeCommit, alternat
 			t.Fatal("temporary room did not advertise addressed sibling roster access")
 		}
 		return peer
+	}
+	openMailbox := func(actor relayDirectRoutePairParticipant, paw ed25519.PrivateKey, proof relayRosterProof, publish bool) *relayAttachmentHTTPTestPeer {
+		return openMailboxWithScopes(actor, paw, proof, publish, relayDirectConsentSessionScopes)
 	}
 	retainedPeer := openMailbox(retainedActor, retained.device, retainedProof, true)
 	originalPeer := openMailbox(originalActor, original.device, originalProof, true)
@@ -379,6 +383,54 @@ func testTemporarySiblingConsentHTTPS(t *testing.T, revokeBeforeCommit, alternat
 	send(siblingPeer, map[string]any{"op": "lookupDirectConsent", "digest": offer.Digest}, http.StatusOK, &status)
 	if !status.Active {
 		t.Fatal("independently enrolled confirmed sibling route is unavailable")
+	}
+	if !alternate && expireVote == "" {
+		publisher := openMailboxWithScopes(siblingActor, sibling, originalProof, false, relayRequestReceive|relayDirectSend)
+		attempt := strings.Repeat("d", 64)
+		claim := map[string]any{"op": "claimConsentPreKey", "digest": offer.Digest, "attemptId": attempt}
+		checkNullClaim := func(wantExpired bool) {
+			t.Helper()
+			var reply map[string]any
+			headers := send(retainedPeer, claim, http.StatusOK, &reply)
+			values := headers.Values("PawTalk-Consent-PreKey-Expired")
+			if proof, ok := reply["proof"]; len(reply) != 1 || !ok || proof != nil {
+				t.Fatalf("expected legacy null proof: %#v", reply)
+			}
+			if (!wantExpired && len(values) != 0) || (wantExpired && (len(values) != 1 || values[0] != "1")) {
+				t.Fatalf("wrong claim expiry signal: %v", values)
+			}
+		}
+		checkNullClaim(false)
+		first := publishSignedConsentPreKey(t, ctx, publisher, sibling, scope, siblingActor.Device, siblingActor.RosterHead,
+			gate.clock().Add(10*time.Second), 7)
+		fresh := publishSignedConsentPreKey(t, ctx, publisher, sibling, scope, siblingActor.Device, siblingActor.RosterHead,
+			gate.clock().Add(45*time.Second), 8)
+		var claimed relayConsentPreKeyReply
+		headers := send(retainedPeer, claim, http.StatusOK, &claimed)
+		if claimed.Proof == nil || *claimed.Proof != first || len(headers.Values("PawTalk-Consent-PreKey-Expired")) != 0 {
+			t.Fatal("initial claim did not return the exact signed prekey without expiry signal")
+		}
+		timer := time.NewTimer(time.Until(time.UnixMilli(first.ExpiresAtMS)))
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+		retainedPeer = openMailbox(retainedActor, retained.device, retainedProof, false)
+		checkNullClaim(true)
+		checkNullClaim(true)
+		claim["attemptId"] = strings.Repeat("e", 64)
+		if headers := send(retainedPeer, claim, http.StatusForbidden, nil); len(headers.Values("PawTalk-Consent-PreKey-Expired")) != 0 {
+			t.Fatal("another attempt learned the allocation expired")
+		}
+		var spentID uint32
+		if err := store.db.QueryRowContext(ctx, `SELECT ec_prekey_id FROM main.relay_consent_signal_prekey_claims
+			WHERE relay_id=? AND generation_id=? AND consent_digest=?`,
+			scope.RelayID, scope.GenerationID, offer.Digest).Scan(&spentID); err != nil || spentID != first.ECPreKeyID ||
+			spentID == fresh.ECPreKeyID {
+			t.Fatalf("expired retry replaced the spent key: %d, %v", spentID, err)
+		}
 	}
 	send(originalPeer, invalidate, http.StatusOK, nil)
 	send(siblingPeer, map[string]any{"op": "lookupDirectConsent", "digest": offer.Digest}, http.StatusOK, &status)

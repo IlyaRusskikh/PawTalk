@@ -87,6 +87,7 @@ function bindTemporaryFriendsDelivery({ primary, temporary, temporaryInbox, cloc
     });
     const expired = (persistent?.expired ?? 0) + (room.expired ?? 0);
     return { committed: (persistent?.committed ?? 0) + room.committed, ...(expired > 0 && { expired }),
+      ...(room.updated > 0 && { updated: room.updated }),
       after: { persistent: persistent?.after, room: room.after } };
   }
 

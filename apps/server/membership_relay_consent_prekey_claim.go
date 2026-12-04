@@ -14,8 +14,13 @@ func (mailbox relayDeviceMailbox) consentPreKeyHTTPEnabled() bool {
 		mailbox.signalPreKeys != nil && mailbox.signalPreKeys.maxTotal > 0 && mailbox.signalPreKeys.maxPerDevice > 0
 }
 
+type relayConsentPreKeyReply struct {
+	Proof             *relaySignalPreKeyProof `json:"proof"`
+	allocationExpired bool
+}
+
 func (mailbox relayDeviceMailbox) claimConsentPreKey(ctx context.Context, request relayMailboxHTTPRequest,
-	binding [32]byte, credential string, send func(context.Context, *relaySignalPreKeyProof) error,
+	binding [32]byte, credential string, send func(context.Context, relayConsentPreKeyReply) error,
 ) error {
 	if !mailbox.consentPreKeyHTTPEnabled() || !validHexID(request.digest, 64) || !validHexID(request.attemptID, 64) || send == nil {
 		return errRelayDirectRouteDenied
@@ -33,7 +38,7 @@ func (mailbox relayDeviceMailbox) claimConsentPreKey(ctx context.Context, reques
 		return err
 	}
 
-	var proof *relaySignalPreKeyProof
+	var result relayConsentPreKeyReply
 	var deadline time.Time
 	started := gate.clock()
 	_, err = gate.changeObserved(held, observation, operation, func(ctx context.Context, tx *sql.Tx) error {
@@ -53,7 +58,7 @@ func (mailbox relayDeviceMailbox) claimConsentPreKey(ctx context.Context, reques
 		if err != nil || !status.Active {
 			return errRelayDirectRouteDenied
 		}
-		peer, err := mailbox.consentPreKeyPeer(ctx, tx, now, request.digest, retained, terms)
+		peer, collection, err := mailbox.consentPreKeyEndpoints(ctx, tx, now, request.digest, retained, terms)
 		if err != nil {
 			return err
 		}
@@ -71,7 +76,8 @@ func (mailbox relayDeviceMailbox) claimConsentPreKey(ctx context.Context, reques
 		if err != nil {
 			return err
 		}
-		proof = nil
+		result = relayConsentPreKeyReply{allocationExpired: claim.AllocationExpired && mailbox.temporarySiblingStore() != nil &&
+			collection.TemporaryWitnesses != nil && !collection.Alternate}
 		if claim.Publication.Proof != "" {
 			if err := requireRelaySignalIdentitySchema(ctx, tx); err != nil {
 				return err
@@ -84,7 +90,7 @@ func (mailbox relayDeviceMailbox) claimConsentPreKey(ctx context.Context, reques
 			if err != nil || published.SignalPublicKey != identity.SignalPublicKey {
 				return errRelayDirectRouteDenied
 			}
-			proof = &published
+			result.Proof = &published
 		}
 		deadline = time.UnixMilli(min(sessionEnds, roster.proof.Record.ExpiresMS, claim.ExpiresAtMS))
 		if latest := gate.clock(); latest.Before(now) || !latest.Before(deadline) {
@@ -103,7 +109,7 @@ func (mailbox relayDeviceMailbox) claimConsentPreKey(ctx context.Context, reques
 	if err := handoff.Err(); err != nil {
 		return err
 	}
-	if err := send(handoff, proof); err != nil {
+	if err := send(handoff, result); err != nil {
 		return err
 	}
 	return handoff.Err()
@@ -112,13 +118,6 @@ func (mailbox relayDeviceMailbox) claimConsentPreKey(ctx context.Context, reques
 // A completed collection preserves which device opened the sibling bootstrap.
 // The other still-authenticated participant can receive the bootstrap packet
 // but may not claim from the retained device through this operation.
-func (mailbox relayDeviceMailbox) consentPreKeyPeer(ctx context.Context, tx *sql.Tx, now time.Time, digest string,
-	retained relayDirectRoutePairParticipant, terms relayDirectConsentTerms,
-) (relayDirectRoutePairParticipant, error) {
-	peer, _, err := mailbox.consentPreKeyEndpoints(ctx, tx, now, digest, retained, terms)
-	return peer, err
-}
-
 func (mailbox relayDeviceMailbox) consentPreKeyEndpoints(ctx context.Context, tx *sql.Tx, now time.Time, digest string,
 	retained relayDirectRoutePairParticipant, terms relayDirectConsentTerms,
 ) (relayDirectRoutePairParticipant, relaySiblingCollection, error) {

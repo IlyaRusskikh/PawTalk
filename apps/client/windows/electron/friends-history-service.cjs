@@ -552,7 +552,7 @@ function projectPage(page, includeReceivedAt = false, outgoingMode = false, canR
       const imported = item.historyImported === true;
       if (sequence !== null || !validReceivedAt(sentAtMs) ||
           (imported ? deliveryStatus !== undefined : outgoingMode === 'delivery' &&
-            !['queued', 'relay-accepted', 'device-delivered', 'read', 'expired', 'delivery-uncertain'].includes(deliveryStatus)) ||
+            !['queued', 'authorization-required', 'relay-accepted', 'device-delivered', 'read', 'expired', 'delivery-uncertain'].includes(deliveryStatus)) ||
           (relayStorage !== undefined && (imported || !['volatile', 'persistent'].includes(relayStorage))) ||
           (canRetryText !== undefined && (canRetryText !== true || deliveryStatus !== 'expired' || item.attachment || imported))) {
         throw new Error('Invalid outgoing Friends history item');
@@ -626,7 +626,7 @@ function projectDirectoryPreview(item) {
   const atMs = item.direction === 'outgoing' ? item.sentAtMs : item.receivedAtMs;
   const preview = { text, ...(validReceivedAt(atMs) && { atMs }) };
   if (item.direction === 'outgoing' && item.historyImported !== true) {
-    if (!validReceivedAt(atMs) || !['queued', 'relay-accepted', 'device-delivered', 'read', 'expired', 'delivery-uncertain'].includes(item.deliveryStatus)) {
+    if (!validReceivedAt(atMs) || !['queued', 'authorization-required', 'relay-accepted', 'device-delivered', 'read', 'expired', 'delivery-uncertain'].includes(item.deliveryStatus)) {
       throw new Error('Invalid outgoing Friends directory preview');
     }
     preview.deliveryStatus = item.deliveryStatus;
@@ -2258,7 +2258,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
             const result = await messaging.processPendingText({ storage: store, profileId, signal, requireCurrent, after });
             after = result.after;
             if (result.committed && requireCurrent()) lease.outbox?.worker?.wake();
-            return { committed: result.committed + (result.expired ?? 0), more: false };
+            return { committed: result.committed + (result.expired ?? 0) + (result.updated ?? 0), more: false };
           },
         };
       }, true);
@@ -2801,7 +2801,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
           markQueued(intent, true);
         }
         if (result?.status === 'staged' || result?.status === 'already-staged') markQueued(intent);
-        if (!addressed && result?.status === 'waiting-for-devices') {
+        if (!addressed && ['waiting-for-devices', 'authorization-required'].includes(result?.status)) {
           markQueued(intent);
           current?.acceptedConsent?.wake();
           current?.pendingTextReceiver?.wake();
@@ -2878,7 +2878,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         if (!allowed(epoch)) return { status: 'locked' };
         const item = await tx.readOutgoingHistoryDelivery({ profileId, peerId: scope.peerId, messageId, nowMs });
         if (item === null) continue;
-        if (item?.messageId !== messageId || !['queued', 'relay-accepted', 'device-delivered', 'read', 'expired', 'delivery-uncertain'].includes(item.deliveryStatus) ||
+        if (item?.messageId !== messageId || !['queued', 'authorization-required', 'relay-accepted', 'device-delivered', 'read', 'expired', 'delivery-uncertain'].includes(item.deliveryStatus) ||
             (item.relayStorage !== undefined && !['volatile', 'persistent'].includes(item.relayStorage)) ||
             (item.canRetryText !== undefined && (item.canRetryText !== true || item.deliveryStatus !== 'expired'))) {
           throw new Error('Invalid outgoing Friends delivery status');

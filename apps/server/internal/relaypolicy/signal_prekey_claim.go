@@ -19,9 +19,10 @@ type SignalPreKeyClaim struct {
 }
 
 type ClaimedSignalPreKey struct {
-	Publication SignalPreKeyPublication
-	ExpiresAtMS int64
-	Inserted    bool
+	Publication       SignalPreKeyPublication
+	ExpiresAtMS       int64
+	Inserted          bool
+	AllocationExpired bool // An exact committed consent claim retains a spent publication.
 }
 
 func (claim SignalPreKeyClaim) valid() bool {

@@ -608,7 +608,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
           watchedGalleries.add(groupKey);
           return true;
         }
-        return item.deliveryStatus === 'queued' || item.deliveryStatus === 'relay-accepted';
+        return item.deliveryStatus === 'queued' || item.deliveryStatus === 'authorization-required' || item.deliveryStatus === 'relay-accepted';
       }).map(item => item.messageId).join(',') : '';
   const expiredDeliveryIds = deliveryToken && view?.kind === 'conversation'
     ? view.items.filter(item => item.direction === 'outgoing' && !item.attachment &&

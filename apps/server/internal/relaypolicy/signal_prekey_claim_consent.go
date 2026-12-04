@@ -130,6 +130,7 @@ func claimAuthorizedSignalPreKey(ctx context.Context, tx *sql.Tx, scope FriendCo
 			return ClaimedSignalPreKey{}, ErrSignalPreKeyDenied
 		}
 		if publication.ExpiresAtMS <= nowMS {
+			result.AllocationExpired = !ownDevice
 			return result, nil
 		}
 		publication.ProfileID, publication.DeviceID = stored.RecipientID, stored.RecipientDeviceID
