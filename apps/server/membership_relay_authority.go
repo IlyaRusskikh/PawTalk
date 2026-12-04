@@ -352,6 +352,11 @@ func (authority relayAuthorityDatabase) installGenesis(ctx context.Context, tx *
 	if err := requirePristineRelayState(ctx, tx); err != nil {
 		return err
 	}
+	return authority.insertGenesisHead(ctx, tx, approved)
+}
+
+// The caller must first verify the complete genesis projection in this writer.
+func (authority relayAuthorityDatabase) insertGenesisHead(ctx context.Context, tx *sql.Tx, approved relayHostAuthorityHead) error {
 	result, err := tx.ExecContext(ctx, `INSERT INTO relay_server_authority (id,relay_id,generation_id,revision,operation,digest)
 		VALUES (1,?,?,?,?,?) ON CONFLICT(id) DO NOTHING`,
 		authority.scope.RelayID, authority.scope.GenerationID, approved.Revision, approved.Operation, approved.Digest)
@@ -366,6 +371,10 @@ func (authority relayAuthorityDatabase) installGenesis(ctx context.Context, tx *
 }
 
 func requirePristineRelayState(ctx context.Context, tx *sql.Tx) error {
+	return requirePristineRelayStateWithPolicy(ctx, tx, false)
+}
+
+func requirePristineRelayStateWithPolicy(ctx context.Context, tx *sql.Tx, allowDenyPolicy bool) error {
 	var existingAuthority bool
 	err := tx.QueryRowContext(ctx, `
 		SELECT EXISTS (
@@ -386,6 +395,9 @@ func requirePristineRelayState(ctx context.Context, tx *sql.Tx) error {
 	}
 	// Older qualified databases can predate the additive device mailbox tables.
 	for _, table := range slices.Concat(relayOptionalMailboxTables, []string{relaypolicy.ProfileBanTable}) {
+		if allowDenyPolicy && table == relaypolicy.ProfileBanTable {
+			continue
+		}
 		present, err := relayResetTableExists(ctx, tx, table)
 		if err != nil {
 			return err

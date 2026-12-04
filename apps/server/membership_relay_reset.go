@@ -194,11 +194,35 @@ type relayResetSource struct {
 
 func (authority relayAuthorityDatabase) resetGenerationWithPermit(ctx context.Context, previous relaypolicy.FriendCodeScope,
 	approved relayHostAuthorityHead, source *relayResetSource, checkPermit func() error) error {
+	return authority.resetGenerationWithProjection(ctx, previous, approved, source, checkPermit, nil)
+}
+
+// A policy-aware stopped worker must authenticate the Host permit and obtain
+// the complete projection before entering the shared SQLite reset writer.
+func (authority relayAuthorityDatabase) resetGenerationWithDenyPolicyPermit(ctx context.Context,
+	plan relayDenyPolicyResetPlan, source *relayResetSource, checkPermit func() error, projection verifiedRelayDenyPolicyProjection,
+) error {
+	projection.rows = slices.Clone(projection.rows)
+	if !projection.matchesReset(authority, plan) {
+		return errRelayDenyPolicyWire
+	}
+	return authority.resetGenerationWithProjection(ctx, plan.Previous, plan.Head, source, checkPermit, &projection)
+}
+
+func (authority relayAuthorityDatabase) resetGenerationWithProjection(ctx context.Context, previous relaypolicy.FriendCodeScope,
+	approved relayHostAuthorityHead, source *relayResetSource, checkPermit func() error, projection *verifiedRelayDenyPolicyProjection,
+) error {
 	if !authority.valid() || !validHexID(previous.RelayID, 64) || !validHexID(previous.GenerationID, 64) ||
-		previous.GenerationID == authority.scope.GenerationID {
+		previous.GenerationID == authority.scope.GenerationID || checkPermit == nil {
 		return errRelayServerAuthorityMismatch
 	}
-	planned, err := planRelayGenesis(ctx, authority.scope, approved.Operation)
+	var planned relayHostAuthorityHead
+	var err error
+	if projection == nil {
+		planned, err = planRelayGenesis(ctx, authority.scope, approved.Operation)
+	} else {
+		planned, err = planRelayDenyPolicyGenesis(ctx, authority.scope, approved.Operation, projection.plan.PolicyDigest, projection.rows)
+	}
 	if err != nil {
 		return err
 	}
@@ -228,6 +252,12 @@ func (authority relayAuthorityDatabase) resetGenerationWithPermit(ctx context.Co
 		// A genuinely empty Server may never have completed first genesis.
 		// installGenesis below still rejects every surviving Relay row.
 	case current == authority.scope:
+		if projection != nil {
+			if err := authority.requireDenyPolicyResetTarget(ctx, tx, approved, *projection); err != nil {
+				return err
+			}
+			return checkPermit()
+		}
 		return authority.requireResetTarget(ctx, tx, approved)
 	case source == nil && current != previous:
 		return errRelayServerAuthorityMismatch
@@ -245,7 +275,12 @@ func (authority relayAuthorityDatabase) resetGenerationWithPermit(ctx context.Co
 	if err := relaypolicy.EnsureSchema(ctx, tx); err != nil {
 		return err
 	}
-	if err := authority.installGenesis(ctx, tx, approved); err != nil {
+	if projection == nil {
+		err = authority.installGenesis(ctx, tx, approved)
+	} else {
+		err = authority.installDenyPolicyGenesis(ctx, tx, approved, *projection)
+	}
+	if err != nil {
 		return err
 	}
 	if err := checkPermit(); err != nil {
@@ -418,6 +453,21 @@ func (authority relayAuthorityDatabase) hasResetTarget(ctx context.Context, prev
 // operation-specific payload retirement before trusting a completed target.
 func (authority relayAuthorityDatabase) inspectRestoredResetSource(ctx context.Context,
 	approved relayHostAuthorityHead) (relayResetSource, error) {
+	return authority.inspectRestoredResetSourceWithProjection(ctx, approved, nil)
+}
+
+func (authority relayAuthorityDatabase) inspectRestoredDenyPolicyResetSource(ctx context.Context, plan relayDenyPolicyResetPlan,
+	projection verifiedRelayDenyPolicyProjection,
+) (relayResetSource, error) {
+	if !projection.matchesReset(authority, plan) {
+		return relayResetSource{}, errRelayDenyPolicyWire
+	}
+	return authority.inspectRestoredResetSourceWithProjection(ctx, plan.Head, &projection)
+}
+
+func (authority relayAuthorityDatabase) inspectRestoredResetSourceWithProjection(ctx context.Context,
+	approved relayHostAuthorityHead, projection *verifiedRelayDenyPolicyProjection,
+) (relayResetSource, error) {
 	tx, err := authority.db.BeginTx(ctx, nil)
 	if err != nil {
 		return relayResetSource{}, err
@@ -434,6 +484,10 @@ func (authority relayAuthorityDatabase) inspectRestoredResetSource(ctx context.C
 		return relayResetSource{}, requireEmptyRelayResetTables(ctx, tx)
 	}
 	if scope == authority.scope {
+		if projection != nil {
+			return relayResetSource{scope: scope, found: true, committed: true},
+				authority.requireDenyPolicyResetTarget(ctx, tx, approved, *projection)
+		}
 		return relayResetSource{scope: scope, found: true, committed: true}, authority.requireResetTarget(ctx, tx, approved)
 	}
 	if !validHexID(scope.RelayID, 64) || !validHexID(scope.GenerationID, 64) ||

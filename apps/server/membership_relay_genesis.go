@@ -13,6 +13,12 @@ const relayStartupGenesisEnv = "PAWTALK_RELAY_GENESIS_OPERATION"
 // The local plan command projects only the shipped schema in a private memory
 // database. It does not inspect, initialize or update the managed room.
 func planRelayGenesis(ctx context.Context, scope relaypolicy.FriendCodeScope, operation string) (relayHostAuthorityHead, error) {
+	return planRelayGenesisWithSeed(ctx, scope, operation, nil)
+}
+
+func planRelayGenesisWithSeed(ctx context.Context, scope relaypolicy.FriendCodeScope, operation string,
+	seed relayAuthorityMutation,
+) (relayHostAuthorityHead, error) {
 	if !validHexID(scope.RelayID, 64) || !validHexID(scope.GenerationID, 64) || !validHexID(operation, 64) {
 		return relayHostAuthorityHead{}, errRelayServerAuthorityMismatch
 	}
@@ -28,6 +34,11 @@ func planRelayGenesis(ctx context.Context, scope relaypolicy.FriendCodeScope, op
 	defer tx.Rollback()
 	if err := relaypolicy.EnsureSchema(ctx, tx); err != nil {
 		return relayHostAuthorityHead{}, err
+	}
+	if seed != nil {
+		if err := seed(ctx, tx); err != nil {
+			return relayHostAuthorityHead{}, err
+		}
 	}
 	authority := relayAuthorityDatabase{db: db, scope: scope, maxRows: relayStartupMaxAuthorityRows}
 	digest, err := authority.authorityDigest(ctx, tx)
