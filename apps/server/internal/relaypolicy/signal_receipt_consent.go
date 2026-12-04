@@ -15,6 +15,23 @@ const (
 // A spent claim remains valid evidence of its original endpoints after the
 // allocated prekey publication expires. It never proves device delivery.
 func HasConsentSignalPreKeyAllocation(ctx context.Context, tx *sql.Tx, scope FriendCodeScope, claim ConsentSignalPreKeyClaim) (bool, error) {
+	return hasConsentSignalPreKeyAllocation(ctx, tx, scope, claim, 0)
+}
+
+// An expired allocation is evidence for issuing a new offer, independent of
+// whether the prior consent or its first message ever reached a device.
+func HasExpiredConsentSignalPreKeyAllocation(ctx context.Context, tx *sql.Tx, scope FriendCodeScope, claim ConsentSignalPreKeyClaim,
+	checkedAtMS int64,
+) (bool, error) {
+	if checkedAtMS <= 0 {
+		return false, ErrSignalPreKeyDenied
+	}
+	return hasConsentSignalPreKeyAllocation(ctx, tx, scope, claim, checkedAtMS)
+}
+
+func hasConsentSignalPreKeyAllocation(ctx context.Context, tx *sql.Tx, scope FriendCodeScope, claim ConsentSignalPreKeyClaim,
+	expiredByMS int64,
+) (bool, error) {
 	if tx == nil || !scope.valid() || !claim.valid(false) {
 		return false, ErrSignalPreKeyDenied
 	}
@@ -26,10 +43,12 @@ func HasConsentSignalPreKeyAllocation(ctx context.Context, tx *sql.Tx, scope Fri
 			AND p.device_id=c.recipient_device_id AND p.ec_prekey_id=c.ec_prekey_id
 		WHERE c.relay_id=? AND c.generation_id=? AND c.consent_digest=? AND c.attempt_id=?
 			AND c.requester_id=? AND c.requester_device_id=? AND c.requester_grant_id=? AND c.requester_roster_head=?
-			AND c.recipient_id=? AND c.recipient_device_id=? AND p.grant_id=? AND p.roster_head=?)`,
+			AND c.recipient_id=? AND c.recipient_device_id=? AND p.grant_id=? AND p.roster_head=?
+			AND (?=0 OR p.expires_at_ms<=?))`,
 		scope.RelayID, scope.GenerationID, claim.ConsentDigest, claim.AttemptID,
 		claim.RequesterID, claim.RequesterDeviceID, claim.RequesterGrantID, claim.RequesterRosterHead,
-		claim.RecipientID, claim.RecipientDeviceID, claim.RecipientGrantID, claim.RecipientRosterHead).Scan(&found)
+		claim.RecipientID, claim.RecipientDeviceID, claim.RecipientGrantID, claim.RecipientRosterHead,
+		expiredByMS, expiredByMS).Scan(&found)
 	return found, err
 }
 

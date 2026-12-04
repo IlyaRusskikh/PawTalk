@@ -393,6 +393,16 @@ func testTemporarySiblingConsentHTTPS(t *testing.T, revokeBeforeCommit, alternat
 		t.Fatal("independently enrolled confirmed sibling route is unavailable")
 	}
 	readReceipt := map[string]any{"op": "getConsentReceipt", "digest": offer.Digest}
+	checkReactivation := map[string]any{"op": "getTemporarySiblingReactivationEligibility", "digest": offer.Digest}
+	assertReactivationEligible := func(peer *relayAttachmentHTTPTestPeer) {
+		t.Helper()
+		var result map[string]bool
+		send(peer, checkReactivation, http.StatusOK, &result)
+		if len(result) != 1 || !result["eligible"] {
+			t.Fatalf("unexpected eligibility reply: %#v", result)
+		}
+	}
+	send(retainedPeer, checkReactivation, http.StatusForbidden, nil)
 	if exerciseReceipt {
 		publisher := openMailboxWithScopes(siblingActor, sibling, originalProof, false, relayRequestReceive|relayDirectSend)
 		attempt, err := temporarySiblingPreKeyAttempt(scope, retainedActor.Device, siblingActor.Device, offer.Digest)
@@ -423,6 +433,7 @@ func testTemporarySiblingConsentHTTPS(t *testing.T, revokeBeforeCommit, alternat
 		if claimed.Proof == nil || *claimed.Proof != first || len(headers.Values("PawTalk-Consent-PreKey-Expired")) != 0 {
 			t.Fatal("initial claim did not return the exact signed prekey without expiry signal")
 		}
+		send(retainedPeer, checkReactivation, http.StatusForbidden, nil)
 		var receipt struct{ Ciphertext []byte }
 		send(retainedPeer, readReceipt, http.StatusOK, &receipt)
 		if receipt.Ciphertext != nil {
@@ -446,6 +457,9 @@ func testTemporarySiblingConsentHTTPS(t *testing.T, revokeBeforeCommit, alternat
 		retainedPeer = openMailbox(retainedActor, retained.device, retainedProof, false)
 		checkNullClaim(true)
 		checkNullClaim(true)
+		assertReactivationEligible(retainedPeer)
+		assertReactivationEligible(siblingPeer)
+		send(originalPeer, checkReactivation, http.StatusForbidden, nil)
 		send(retainedPeer, readReceipt, http.StatusOK, &receipt)
 		if !bytes.Equal(receipt.Ciphertext, originalReceipt) {
 			t.Fatal("an expired prekey suppressed or changed the original receipt")
@@ -489,7 +503,19 @@ func testTemporarySiblingConsentHTTPS(t *testing.T, revokeBeforeCommit, alternat
 			t.Fatal(ctx.Err())
 		}
 		retainedPeer = openMailbox(retainedActor, retained.device, retainedProof, false)
+		siblingPeer = openMailbox(siblingActor, sibling, originalProof, false)
 		send(retainedPeer, readReceipt, http.StatusForbidden, nil)
+		assertReactivationEligible(retainedPeer)
+		assertReactivationEligible(siblingPeer)
+		var expired relayDirectConsentHTTPStatus
+		send(retainedPeer, map[string]any{"op": "lookupDirectConsent", "digest": offer.Digest}, http.StatusOK, &expired)
+		if expired.Active {
+			t.Fatal("eligibility reopened the expired delivery route")
+		}
+		send(siblingPeer, map[string]any{"op": "invalidateDirectConsent", "digest": offer.Digest,
+			"requestId": strings.Repeat("9", 64)}, http.StatusOK, nil)
+		send(retainedPeer, checkReactivation, http.StatusForbidden, nil)
+		send(siblingPeer, checkReactivation, http.StatusForbidden, nil)
 		return
 	}
 	if _, err := gate.change(ctx, strings.Repeat("b", 64), func(ctx context.Context, tx *sql.Tx) error {

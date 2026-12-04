@@ -263,7 +263,7 @@ func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error
 			return request, errRelaySessionDenied
 		}
 		expected = []string{"digest", "feature"}
-	case "issueDirectConsentRefresh":
+	case "issueDirectConsentRefresh", "getTemporarySiblingReactivationEligibility":
 		if !validHexID(request.digest, 64) {
 			return request, errRelaySessionDenied
 		}
@@ -687,6 +687,8 @@ func (handler *relayMailboxHTTPHandler) handle(ctx context.Context, controller *
 		return mailbox.alternateConsentRosterHTTP(ctx, controller, request, binding, credential, reply)
 	case "getTemporarySiblingConsentRoster":
 		return mailbox.temporarySiblingRosterHTTP(ctx, controller, request, binding, credential, reply)
+	case "getTemporarySiblingReactivationEligibility":
+		return mailbox.temporarySiblingReactivationEligibilityHTTP(ctx, controller, request, binding, credential, reply)
 	case "getDirectConsentRefreshCompletion":
 		return mailbox.directConsentRefreshCompletionHTTP(ctx, controller, request, binding, credential, reply)
 	case "confirmAlternateConsent":

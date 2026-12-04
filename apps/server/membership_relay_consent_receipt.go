@@ -146,17 +146,21 @@ func requireConsentReceiptAllocation(ctx context.Context, tx *sql.Tx, scope rela
 func requireConsentReceiptAllocationAttempt(ctx context.Context, tx *sql.Tx, scope relaypolicy.FriendCodeScope, digest, attempt string,
 	retained, sibling relayDirectRoutePairParticipant,
 ) error {
-	spent, err := relaypolicy.HasConsentSignalPreKeyAllocation(ctx, tx, scope, relaypolicy.ConsentSignalPreKeyClaim{
+	spent, err := relaypolicy.HasConsentSignalPreKeyAllocation(ctx, tx, scope, consentSignalPreKeyAllocation(digest, attempt, retained, sibling))
+	if err != nil || !spent {
+		return errRelayDirectRouteDenied
+	}
+	return nil
+}
+
+func consentSignalPreKeyAllocation(digest, attempt string, retained, sibling relayDirectRoutePairParticipant) relaypolicy.ConsentSignalPreKeyClaim {
+	return relaypolicy.ConsentSignalPreKeyClaim{
 		ConsentDigest: digest, AttemptID: attempt,
 		RequesterID: retained.Device.ProfileID, RequesterDeviceID: retained.Device.DeviceID,
 		RequesterGrantID: retained.GrantID, RequesterRosterHead: retained.RosterHead,
 		RecipientID: sibling.Device.ProfileID, RecipientDeviceID: sibling.Device.DeviceID,
 		RecipientGrantID: sibling.GrantID, RecipientRosterHead: sibling.RosterHead,
-	})
-	if err != nil || !spent {
-		return errRelayDirectRouteDenied
 	}
-	return nil
 }
 
 // Match the exact temporary sibling bootstrap attempt in the native Client.

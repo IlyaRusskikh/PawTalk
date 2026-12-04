@@ -80,42 +80,56 @@ func (mailbox relayDeviceMailbox) verifyTemporarySiblingOffer(ctx context.Contex
 		return nil
 	}
 	scope := mailbox.gate.authority.scope
-	collections, err := tx.QueryContext(ctx, `SELECT `+relaySiblingCollectionColumns+`
-		FROM main.relay_sibling_consent_collections WHERE relay_id=? AND generation_id=? AND json_extract(body,'$.OfferDigest')=?
-		LIMIT 2`, scope.RelayID, scope.GenerationID, offer.Digest)
+	row, sibling, err := readTemporarySiblingCollection(ctx, tx, scope, offer)
 	if err != nil {
-		return errRelayDirectRouteDenied
-	}
-	defer collections.Close()
-	if !collections.Next() {
-		return errRelayDirectRouteDenied
-	}
-	row, err := decodeRelaySiblingCollection(collections)
-	if err != nil || collections.Next() || errors.Join(collections.Err(), collections.Close()) != nil ||
-		row.Alternate || row.TemporaryWitnesses == nil || offer.Terms.route.ExpiresAtMS != row.ExpiresAtMS {
-		return errRelayDirectRouteDenied
-	}
-	key, err := relaySiblingOfferKey(row.AnchorDigest, row.AttemptID, row.ReplacesDigest, row.Retained.Device, row.Sibling)
-	if err != nil || key != offer.Key {
-		return errRelayDirectRouteDenied
-	}
-	first, second := offer.Terms.route.First, offer.Terms.route.Second
-	if first != row.Retained {
-		first, second = second, first
-	}
-	if first != row.Retained || second.Device != row.Sibling || second.RosterHead != row.SiblingRoster {
-		return errRelayDirectRouteDenied
+		return err
 	}
 	original, anchorEnds, err := mailbox.verifySiblingConsentAnchor(ctx, tx, now, row.AnchorDigest, row.Retained, row.Sibling.DeviceID)
 	if err != nil || original.Device.ProfileID != row.Sibling.ProfileID || original.RosterHead != row.SiblingRoster {
 		return errRelayDirectRouteDenied
 	}
 	witnesses, grant, witnessEnds, err := mailbox.temporarySiblingWitnesses(ctx, tx, now, row.Retained, original, row.Sibling, false)
-	if err != nil || !sameSiblingWitnesses(row.TemporaryWitnesses, witnesses) || grant != second.GrantID ||
+	if err != nil || !sameSiblingWitnesses(row.TemporaryWitnesses, witnesses) || grant != sibling.GrantID ||
 		offer.Terms.route.ExpiresAtMS > earlierRelayDeadline(anchorEnds, witnessEnds).UnixMilli() {
 		return errRelayDirectRouteDenied
 	}
 	return nil
+}
+
+// The settled collection is durable evidence of identity and the independent
+// enrollment revisions when the offer was made. It does not extend its lease.
+func readTemporarySiblingCollection(ctx context.Context, tx *sql.Tx, scope relaypolicy.FriendCodeScope,
+	offer relayDirectConsentOffer,
+) (relaySiblingCollection, relayDirectRoutePairParticipant, error) {
+	denied := relaySiblingCollection{}
+	noPeer := relayDirectRoutePairParticipant{}
+	collections, err := tx.QueryContext(ctx, `SELECT `+relaySiblingCollectionColumns+`
+		FROM main.relay_sibling_consent_collections WHERE relay_id=? AND generation_id=? AND json_extract(body,'$.OfferDigest')=?
+		LIMIT 2`, scope.RelayID, scope.GenerationID, offer.Digest)
+	if err != nil {
+		return denied, noPeer, errRelayDirectRouteDenied
+	}
+	defer collections.Close()
+	if !collections.Next() {
+		return denied, noPeer, errRelayDirectRouteDenied
+	}
+	row, err := decodeRelaySiblingCollection(collections)
+	if err != nil || collections.Next() || errors.Join(collections.Err(), collections.Close()) != nil ||
+		row.Alternate || row.TemporaryWitnesses == nil || offer.Terms.route.ExpiresAtMS != row.ExpiresAtMS {
+		return denied, noPeer, errRelayDirectRouteDenied
+	}
+	key, err := relaySiblingOfferKey(row.AnchorDigest, row.AttemptID, row.ReplacesDigest, row.Retained.Device, row.Sibling)
+	if err != nil || key != offer.Key {
+		return denied, noPeer, errRelayDirectRouteDenied
+	}
+	first, second := offer.Terms.route.First, offer.Terms.route.Second
+	if first != row.Retained {
+		first, second = second, first
+	}
+	if first != row.Retained || second.Device != row.Sibling || second.RosterHead != row.SiblingRoster {
+		return denied, noPeer, errRelayDirectRouteDenied
+	}
+	return row, second, nil
 }
 
 func (mailbox relayDeviceMailbox) temporarySiblingRosterHTTP(ctx context.Context, controller *http.ResponseController,
