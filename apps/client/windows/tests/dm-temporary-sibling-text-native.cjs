@@ -43,6 +43,8 @@ const { createNativeTemporarySiblingSignalBootstrap, publishTemporarySiblingSign
   temporarySiblingSignalState } = require('../electron/friends-temporary-sibling-signal.cjs');
 const { createNativeFriendsDirectOutbox } = require('../electron/friends-native-direct-outbox.cjs');
 const { createTemporaryFriendsDirectInbox } = require('../electron/friends-temporary-direct-inbox.cjs');
+const { bindTemporaryFriendsDelivery } = require('../electron/friends-temporary-direct-delivery.cjs');
+const { listPendingFriendsTextFromTransaction } = require('../electron/friends-pending-text.cjs');
 const { listStagedOutgoingDMText } = require('../electron/dm-outgoing-text.cjs');
 const { processRelayOutboxPage } = require('../electron/dm-relay-delivery.cjs');
 
@@ -290,15 +292,19 @@ async function exerciseDelivery({ c, p1, p2, api, episodeId, closers, choiceFor,
   console.log('PASS stock own-device dispatch durably transferred the signed original contact episode');
   assert.equal(await new FriendsPairStore({ storage: p2.storage, localProfileId: peerId }).readPair(peerId, profileId), null);
 
-  const outbox = createNativeFriendsDirectOutbox({ ...c.terms, acquireRoute: c.direct.acquireRoute, withTextRecipients: c.direct.withTextRecipients,
-    textTTL: 25_000, temporaryRoute: true, requireCompleteTextRoster: true,
+  const temporary = createNativeFriendsDirectOutbox({ ...c.terms, acquireRoute: c.direct.acquireRoute, withTextRecipients: c.direct.withTextRecipients,
+    textTTL: 25_000, temporaryRoute: true, requireCompleteTextRoster: true, enableTemporaryPendingText: true,
     prepareTemporarySiblingBootstrap: createNativeTemporarySiblingSignalBootstrap({ api, acquireRoute: c.direct.acquireRoute, clock }) });
+  const outbox = bindTemporaryFriendsDelivery({ temporary,
+    primary: { stage() { assert.fail('Temporary delivery must never fall back to a public route'); }, outbox: {}, inbox: {} } });
   const pair = await new FriendsPairStore({ storage: c.storage, localProfileId: profileId }).readPair(profileId, peerId);
   const stage = (messageId, text) => outbox.stage({ store: c.storage, profileId, peerId, messageId, text,
     expectedPairRevision: pair.pair.revision, friendSinceMs: pair.pair.friendSinceMs, temporaryRoom: c.room, signal, requireCurrent });
   const queue = () => listStagedOutgoingDMText({ storage: c.storage, senderProfileId: profileId, senderDeviceId: c.local.deviceId, nowMs: clock() });
   assert.deepEqual(await stage(id(), 'hold until every selected recipient can receive'), { status: 'temporary-devices-unavailable' });
   assert.equal((await queue()).items.length, 0);
+  const pending = () => c.storage.transaction(tx => listPendingFriendsTextFromTransaction(tx, { localProfileId: profileId }));
+  assert.deepEqual(await pending(), []);
 
   const invite = { storage: c.storage, localProfileId: profileId, peerProfileId: peerId, peerRoot: p1.root.deviceKey,
     anchorPeerDeviceId: p1.local.deviceId, siblingDeviceId: p2.local.deviceId, temporaryRoom: c.room, signal, requireCurrent };
@@ -319,14 +325,31 @@ async function exerciseDelivery({ c, p1, p2, api, episodeId, closers, choiceFor,
   }
   console.log('PASS native C and P2 agree the exact temporary sibling route from the signed evidence and current rosters');
 
-  assert.deepEqual(await stage(id(), 'hold until the new device has a one-time prekey'), { status: 'temporary-devices-unavailable' });
+  const firstText = 'The same queued message is independently delivered to P1 and P2';
+  const firstMessageId = id();
+  assert.deepEqual(await stage(firstMessageId, firstText), { status: 'waiting-for-devices' });
+  assert.equal((await queue()).items.length, 0);
+  const saved = await pending();
+  assert.equal(saved.length, 1);
+  assert.equal(saved[0].messageId, firstMessageId);
+  assert.equal(saved[0].text, firstText);
+  assert.deepEqual(saved[0].temporaryRoom, c.room);
+  await c.storage.close();
+  c.storage = c.open('open');
+  assert.deepEqual(await pending(), saved, 'the waiting message survives protected reopen before key publication');
+  const runPending = () => outbox.processPendingText({ storage: c.storage, profileId, signal, requireCurrent });
+  assert.equal((await runPending()).committed, 0);
   assert.equal((await queue()).items.length, 0);
   assert.equal(await publishTemporarySiblingSignalPreKey({ ...p2.terms, storage: p2.storage,
     temporaryRoom: p2.room, ...p2.local, rosterHead: p2.rosterHead, signal, requireCurrent, lifetimeMs: 30_000, slots: 1 }), true);
-  await exerciseText({ c, p1, p2, api, closers, scopeFor, signal, requireCurrent, stage, queue, outbox, profileId, peerId });
+  assert.equal((await runPending()).committed, 1);
+  assert.deepEqual(await pending(), []);
+  assert.equal((await queue()).items.length, 2);
+  console.log('PASS missing one-time prekey keeps the exact logical message durable across reopen; the normal worker atomically promotes both copies');
+  await exerciseText({ c, p1, p2, api, closers, scopeFor, signal, requireCurrent, stage, queue, outbox, profileId, peerId, firstMessageId });
 }
 
-async function exerciseText({ c, p1, p2, api, closers, scopeFor, signal, requireCurrent, stage, queue, outbox, profileId, peerId }) {
+async function exerciseText({ c, p1, p2, api, closers, scopeFor, signal, requireCurrent, stage, queue, outbox, profileId, peerId, firstMessageId }) {
   const rooms = [c, p1, p2];
   const pollers = await Promise.all(rooms.map(async party => {
     const inboxProvider = createTemporaryFriendsDirectInbox({ ...party.terms, acquireRoute: party.direct.acquireRoute });
@@ -349,9 +372,9 @@ async function exerciseText({ c, p1, p2, api, closers, scopeFor, signal, require
       finally { route.close(inbox); }
     };
   }));
-  async function round(kind, text) {
-    const messageId = id();
-    assert.equal((await stage(messageId, text)).status, 'staged');
+  async function round(kind, text, preparedMessageId) {
+    const messageId = preparedMessageId ?? id();
+    if (!preparedMessageId) assert.equal((await stage(messageId, text)).status, 'staged');
     const { items: copies } = await queue();
     assert.equal(copies.length, 2);
     const byDevice = new Map(copies.map(({ address }) => [address.recipientDeviceId, address]));
@@ -387,7 +410,7 @@ async function exerciseText({ c, p1, p2, api, closers, scopeFor, signal, require
     signalBinding(tx).hasCurrentSession(), signalBinding(temporarySiblingSignalState(tx, p2.room, consentDigest)).hasCurrentSession(),
   ]);
   assert.deepEqual(await p2.storage.transaction(readSessions), [false, false], 'no previous device supplied P2 Signal session');
-  const first = await round(api.CiphertextMessageType.PreKey, 'The same first message is independently delivered to P1 and P2');
+  const first = await round(api.CiphertextMessageType.PreKey, null, firstMessageId);
   console.log('PASS real P1 Whisper and P2 first PreKey with two authenticated Whisper device receipts');
   assert.deepEqual(await p2.storage.transaction(readSessions), [false, true], 'temporary sibling ratchet stays scoped to new consent');
   await round(api.CiphertextMessageType.Whisper, 'Both previously confirmed devices now receive ordinary Whisper ciphertext');

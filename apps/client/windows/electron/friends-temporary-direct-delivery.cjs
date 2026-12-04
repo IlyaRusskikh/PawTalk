@@ -3,6 +3,7 @@
 const { readFriendsRelaySelectionFromTransaction } = require('./friends-relay-selections.cjs');
 const { readTemporaryTextPacketBindingFromTransaction } = require('./friends-native-direct-outbox.cjs');
 const { readTemporaryIncomingRoom } = require('./friends-first-contact-inbox.cjs');
+const { listPendingFriendsTextFromTransaction } = require('./friends-pending-text.cjs');
 const { listTemporaryConsentsFromTransaction, readCurrentTemporaryConsentFromTransaction } = require('./friends-temporary-consent.cjs');
 const { listCurrentTemporarySiblingRoutesFromTransaction } = require('./friends-temporary-sibling-route-store.cjs');
 
@@ -32,6 +33,11 @@ async function readTemporaryTextSelectionFromTransaction(tx, { storage, localPro
   return selected;
 }
 
+async function matchesTemporaryTextSelection(tx, scope, room) {
+  const selected = await readTemporaryTextSelectionFromTransaction(tx, scope);
+  return selected !== null && Object.keys(selected).every(field => selected[field] === room[field]);
+}
+
 function bindTemporaryFriendsDelivery({ primary, temporary, temporaryInbox, clock = Date.now }) {
   const { outbox, inbox } = primary;
   if (!outbox || !inbox || typeof primary.stage !== 'function') return {};
@@ -45,10 +51,15 @@ function bindTemporaryFriendsDelivery({ primary, temporary, temporaryInbox, cloc
     if (!deviceId || !live()) return unavailable;
     const scope = { localProfileId: profileId, localDeviceId: deviceId, peerProfileId: peerId };
     const preferred = tx => readFriendsRelaySelectionFromTransaction(tx, scope);
-    const temporaryRoom = await store.transaction(async tx => (await preferred(tx)).route ? null :
-      readTemporaryTextSelectionFromTransaction(tx, { storage: store, ...scope, nowMs: clock() }));
+    const { temporaryRoom, hasBoundIntent } = await store.transaction(async tx => {
+      const intents = await listPendingFriendsTextFromTransaction(tx, { localProfileId: profileId });
+      const hasBoundIntent = intents.some(intent => intent.temporaryRoom && intent.messageId === input.messageId);
+      const temporaryRoom = (await preferred(tx)).route ? null :
+        await readTemporaryTextSelectionFromTransaction(tx, { storage: store, ...scope, nowMs: clock() });
+      return { temporaryRoom, hasBoundIntent };
+    });
     if (!live()) return unavailable;
-    if (!temporaryRoom) return primary.stage(input);
+    if (!temporaryRoom) return hasBoundIntent ? unavailable : primary.stage(input);
 
     // The writer serializes a concurrently selected persistent route with
     // the initial packet. A staged packet always retains its original scope.
@@ -57,15 +68,31 @@ function bindTemporaryFriendsDelivery({ primary, temporary, temporaryInbox, cloc
       return work(tx);
     }, beforeCommit) });
     try {
-      return await temporary.stage({ ...input, temporaryRoom, store: { ...guard(store), delivery: bind => guard(store.delivery(bind)) } });
+      return await temporary.stage({ ...input, temporaryRoom, store: { ...guard(store), delivery: bind => guard(store.delivery(bind)) },
+        verifyTemporaryRoom: (tx, room, localDeviceId, nowMs) => matchesTemporaryTextSelection(tx, {
+          storage: store, ...scope, localDeviceId, nowMs,
+        }, room) });
     } catch (error) {
       if (error instanceof TemporarySelectionChanged) return unavailable;
       throw error;
     }
   }
 
+  async function processPendingText({ after, ...input }) {
+    const persistent = await primary.processPendingText?.({ ...input, after: after?.persistent });
+    const room = await temporary.processPendingText({ ...input, after: after?.room,
+      verifyTemporaryRoom: (tx, selected, localDeviceId, peerProfileId, nowMs) => matchesTemporaryTextSelection(tx, {
+        storage: input.storage, localProfileId: input.profileId, localDeviceId, peerProfileId, nowMs,
+      }, selected),
+    });
+    const expired = (persistent?.expired ?? 0) + (room.expired ?? 0);
+    return { committed: (persistent?.committed ?? 0) + room.committed, ...(expired > 0 && { expired }),
+      after: { persistent: persistent?.after, room: room.after } };
+  }
+
   return {
     stage,
+    ...(typeof temporary.processPendingText === 'function' && { processPendingText }),
     outbox: Object.freeze({ ...outbox, async resolveRoute(address, signal, options) {
       const { storage, requireCurrent } = options ?? {};
       if (signal?.aborted || requireCurrent?.() !== true || typeof storage?.transaction !== 'function') return null;

@@ -3,6 +3,7 @@
 const { encodeDMText } = require('./dm-message-delivery.cjs');
 const { validRelayPublicationGrant } = require('./dm-relay-session.cjs');
 const { readDirectConsentRoute } = require('./friends-accepted-consent.cjs');
+const { readTemporaryIncomingRoom } = require('./friends-first-contact-inbox.cjs');
 
 const namespace = 'friends-pending-text';
 const maxEntries = 128;
@@ -13,16 +14,24 @@ const invalid = () => new Error('Invalid protected pending Friends text');
 
 const intentKeys = ['localDeviceId', 'peerProfileId', 'peerRosterHead', 'localRosterHead', 'route',
   'selectionRevision', 'grantId', 'grantRevision', 'pairRevision', 'friendSinceMs', 'messageId', 'text', 'createdAtMs', 'expiresAtMs'];
+const temporaryIntentKeys = ['localDeviceId', 'peerProfileId', 'peerRosterHead', 'localRosterHead', 'temporaryRoom',
+  'cohortDigest', 'selectionRevision', 'pairRevision', 'friendSinceMs', 'messageId', 'text', 'createdAtMs', 'expiresAtMs'];
 
 function readIntent(localProfileId, input) {
-  if (!input || typeof input !== 'object' || Array.isArray(input) || Object.keys(input).length !== intentKeys.length ||
-      !intentKeys.every(field => Object.hasOwn(input, field))) throw invalid();
+  if (!input || typeof input !== 'object' || Array.isArray(input)) throw invalid();
+  const temporary = Object.hasOwn(input, 'temporaryRoom');
+  const keys = temporary ? temporaryIntentKeys : intentKeys;
+  if (Object.keys(input).length !== keys.length || !keys.every(field => Object.hasOwn(input, field))) throw invalid();
   const { localDeviceId, peerProfileId, peerRosterHead, localRosterHead, selectionRevision, grantId,
-    grantRevision, pairRevision, friendSinceMs, messageId, text, createdAtMs, expiresAtMs } = input;
-  const route = readDirectConsentRoute(input.route);
+    grantRevision, pairRevision, friendSinceMs, messageId, text, createdAtMs, expiresAtMs, cohortDigest } = input;
+  const temporaryRoom = temporary ? readTemporaryIncomingRoom(input.temporaryRoom) : null;
+  const route = temporary ? null : readDirectConsentRoute(input.route);
+  const validBinding = temporary
+    ? temporaryRoom && isId(cohortDigest) && Number.isSafeInteger(selectionRevision) && selectionRevision >= 0
+    : route && validRelayPublicationGrant(grantId) && isTime(selectionRevision) && isTime(grantRevision);
   if (![localDeviceId, peerProfileId, peerRosterHead, localRosterHead, messageId].every(isId) ||
-      peerProfileId === localProfileId || !route || !validRelayPublicationGrant(grantId) ||
-      ![selectionRevision, grantRevision, pairRevision, friendSinceMs, createdAtMs, expiresAtMs].every(isTime) ||
+      peerProfileId === localProfileId || !validBinding ||
+      ![pairRevision, friendSinceMs, createdAtMs, expiresAtMs].every(isTime) ||
       createdAtMs < friendSinceMs || expiresAtMs <= createdAtMs) throw invalid();
   // Addresses use fixed-length IDs. Use a placeholder of that same shape for
   // text encoding checks without binding an unverified recipient device.
@@ -35,6 +44,8 @@ function readIntent(localProfileId, input) {
   } finally {
     encoded?.fill(0);
   }
+  if (temporary) return Object.freeze({ localDeviceId, peerProfileId, peerRosterHead, localRosterHead, temporaryRoom,
+    cohortDigest, selectionRevision, pairRevision, friendSinceMs, messageId, text, createdAtMs, expiresAtMs });
   return Object.freeze({ localDeviceId, peerProfileId, peerRosterHead, localRosterHead, route, selectionRevision,
     grantId, grantRevision, pairRevision, friendSinceMs, messageId, text, createdAtMs, expiresAtMs });
 }

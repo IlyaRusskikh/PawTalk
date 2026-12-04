@@ -228,7 +228,8 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
   const temporaryDelivery = temporaryDirect && bindTemporaryFriendsDelivery({ primary: { ...direct, ...messaging },
     temporary: createNativeFriendsDirectOutbox({ api: nativeSignal.api, devices: relayDevice,
       acquireRoute: temporaryDirect.acquireRoute, withTextRecipients: temporaryDirect.withTextRecipients,
-      requireCompleteTextRoster: true, textTTL: nativeSignal.directTextTTL, temporaryRoute: true, prepareTemporarySiblingBootstrap }),
+      requireCompleteTextRoster: true, textTTL: nativeSignal.directTextTTL, temporaryRoute: true, prepareTemporarySiblingBootstrap,
+      enableTemporaryPendingText: Boolean(prepareTemporarySiblingBootstrap) }),
     temporaryInbox: createTemporaryFriendsDirectInbox({ api: nativeSignal.api, devices: relayDevice, acquireRoute: temporaryDirect.acquireRoute }),
   });
   const openAlternateConsentReceiver = () =>

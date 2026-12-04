@@ -103,6 +103,26 @@ test('exact pending text consumption and adjacent state share the caller transac
   assert.deepEqual(await storage.transaction(tx => tx.getState('fixture-adjacent', message.messageId)), Buffer.of(1));
 });
 
+test('public and opaque temporary pending entries can coexist without changing public storage', async t => {
+  const storage = openStorage();
+  t.after(() => storage.close());
+  const persistent = intent(33);
+  const { route: _route, grantId: _grant, grantRevision: _grantRevision, ...ordinary } = intent(34);
+  const temporary = { ...ordinary, selectionRevision: 0, cohortDigest: id(42),
+    temporaryRoom: { serverId: '4'.repeat(32), authorityId: id(43), relayId: id(44), generationId: id(45) } };
+  await storage.transaction(async tx => {
+    assert.equal((await enqueue(tx, persistent)).status, 'queued');
+    assert.equal((await enqueue(tx, temporary)).status, 'queued');
+    assert.deepEqual(await list(tx), [persistent, temporary]);
+    assert.deepEqual(JSON.parse((await tx.getState(namespace, localProfileId)).toString()).intents[0], persistent);
+    assert.equal((await enqueue(tx, { ...temporary, cohortDigest: id(46) })).status, 'conflict');
+    assert.equal((await enqueue(tx, { ...persistent, messageId: temporary.messageId })).status, 'conflict');
+    assert.equal(await consume(tx, { ...temporary, temporaryRoom: { ...temporary.temporaryRoom, generationId: id(46) } }), false);
+    assert.equal(await consume(tx, temporary), true);
+    assert.deepEqual(await list(tx), [persistent]);
+  });
+});
+
 test('pending text bounds both queue size and canonical index bytes without evicting entries', async t => {
   const storage = openStorage();
   const largeQueue = openStorage();

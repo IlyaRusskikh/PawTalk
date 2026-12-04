@@ -2258,7 +2258,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
             const result = await messaging.processPendingText({ storage: store, profileId, signal, requireCurrent, after });
             after = result.after;
             if (result.committed && requireCurrent()) lease.outbox?.worker?.wake();
-            return { committed: result.committed, more: false };
+            return { committed: result.committed + (result.expired ?? 0), more: false };
           },
         };
       }, true);

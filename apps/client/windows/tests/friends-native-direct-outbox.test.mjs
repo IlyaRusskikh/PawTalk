@@ -13,6 +13,7 @@ import pairStore from '../electron/friends-pair-store.cjs';
 import identity from '../electron/friends-root-public.cjs';
 import binding from '../electron/dm-signal-binding.cjs';
 import transactional from '../electron/dm-transactional-state.cjs';
+import pendingText from '../electron/friends-pending-text.cjs';
 import { temporarySiblingSignalState } from '../electron/friends-temporary-sibling-signal.cjs';
 
 const { createNativeFriendsDirectOutbox, readTemporaryTextPacketBindingFromTransaction } = directOutbox;
@@ -180,7 +181,8 @@ async function fixture(t, { withSession = true, packetType = 2, expiresAtMs = ba
     routeBinding: index === 0 ? state.routeBinding : { digest: id('c'), sendRevision: 24, receiveRevision: 25 },
     ...(temporary && { temporaryRoom }),
   }));
-  const guardedSet = { localDeviceId, rosterHead: id('d'), targets, ...(temporary && { peerDeviceIds: [peerDeviceId, siblingId] }),
+  const guardedSet = { localDeviceId, rosterHead: id('d'), targets,
+    ...(temporary && { localRosterHead: id('1'), peerDeviceIds: [peerDeviceId, siblingId] }),
     requireCurrent: () => held && state.current, verifyTargets: () => held && state.current };
   const guarded = t.mock.fn(async (_scope, work) => {
     assert.equal(held, false);
@@ -620,6 +622,77 @@ test('a temporary sibling without an authorized prekey leaves the entire cohort 
   assert.deepEqual(await port.stage({ ...f.input, temporaryRoom }), { status: 'temporary-devices-unavailable' });
   assert.equal(prepareTemporarySiblingBootstrap.mock.callCount(), 1, 'a receiver waits for its peer’s PreKey packet');
   assert.equal(f.encryptions(), 0);
+  assert.deepEqual((await listCopies(f)).items, []);
+});
+
+test('waiting temporary text survives reopen, never claims keys for a different cohort, and expires without retry authority', async t => {
+  const native = nativePath && createRequire(import.meta.url)(path.resolve(nativePath));
+  const f = await fixture(t, { multi: true, temporary: true, native });
+  const sibling = { ...f.guardedSet.targets.pop(), siblingRole: 'initiator' };
+  const { listPendingFriendsTextFromTransaction } = pendingText;
+  const list = () => f.db.transaction(tx => listPendingFriendsTextFromTransaction(tx, { localProfileId: profileId }));
+  const prepareTemporarySiblingBootstrap = t.mock.fn(async () => {
+    assert.equal(f.guardedSet.requireCurrent(), false, 'release the cohort writer before claiming a prekey');
+    assert.equal((await list()).length, 1, 'commit the whole-cohort intent before requesting a key');
+    return false;
+  });
+  const port = createNativeFriendsDirectOutbox({ ...f.deps, withTextRecipients: f.guarded,
+    enableTemporaryPendingText: true, prepareTemporarySiblingBootstrap });
+  const input = { ...f.input, temporaryRoom };
+  assert.deepEqual(await port.stage(input), { status: 'unavailable' });
+  assert.deepEqual(await list(), [], 'an incomplete device cohort leaves the composer draft');
+  f.guardedSet.targets.push(sibling);
+
+  assert.deepEqual(await port.stage(input), { status: 'waiting-for-devices' });
+  assert.equal(prepareTemporarySiblingBootstrap.mock.callCount(), 1);
+  const [record] = await list();
+  assert.deepEqual(record.temporaryRoom, temporaryRoom);
+  assert.equal(record.localRosterHead, f.guardedSet.localRosterHead);
+  assert.equal(record.peerRosterHead, f.guardedSet.rosterHead);
+  assert.equal(record.expiresAtMs, baseTime + textTTL);
+  assert.deepEqual((await listCopies(f)).items, []);
+  await f.reopen();
+  assert.deepEqual(await list(), [record]);
+  assert.deepEqual(await port.stage({ ...input, text: 'different' }), { status: 'unavailable' });
+
+  const process = () => port.processPendingText({ storage: f.store, profileId, signal: f.controller.signal, requireCurrent: () => true });
+  f.guardedSet.targets[1] = { ...sibling, routeBinding: { ...sibling.routeBinding, sendRevision: sibling.routeBinding.sendRevision + 1 } };
+  assert.equal((await process()).committed, 0);
+  f.guardedSet.targets[1] = sibling;
+  f.guardedSet.localRosterHead = id('8');
+  assert.equal((await process()).committed, 0);
+  f.guardedSet.localRosterHead = record.localRosterHead;
+  const replacedRoom = { ...temporaryRoom, generationId: id('8') };
+  f.guardedSet.targets = f.guardedSet.targets.map(target => ({ ...target, temporaryRoom: replacedRoom }));
+  assert.equal((await process()).committed, 0);
+  assert.equal(prepareTemporarySiblingBootstrap.mock.callCount(), 1);
+  assert.deepEqual(await list(), [record]);
+  assert.equal(f.encryptions(), 0);
+
+  f.state.time = record.expiresAtMs;
+  assert.deepEqual(await process(), { committed: 0, expired: 1, after: messageId });
+  assert.deepEqual(await list(), []);
+  await f.db.transaction(async tx => {
+    const origin = { profileId, peerId, messageId, localDeviceId, friendSinceMs, nowMs: f.state.time };
+    assert.equal(await tx.hasRetiredUnstagedText(origin), true);
+    assert.equal((await tx.readOutgoingHistory(origin))?.text, input.text);
+    assert.equal(await tx.prepareExpiredOutgoingTextRetry(origin), null);
+  });
+});
+
+test('a room closing immediately after the pending commit acknowledges the durable text without claiming a key', async t => {
+  const f = await fixture(t, { multi: true, temporary: true });
+  f.guardedSet.targets[1] = { ...f.guardedSet.targets[1], siblingRole: 'initiator' };
+  const stageWithRoom = async (input, work) => {
+    await f.guarded(input, work);
+    f.state.current = false;
+    return null;
+  };
+  const port = createNativeFriendsDirectOutbox({ ...f.deps, withTextRecipients: stageWithRoom, enableTemporaryPendingText: true,
+    prepareTemporarySiblingBootstrap: () => assert.fail('expired room must not request prekeys') });
+  assert.deepEqual(await port.stage({ ...f.input, temporaryRoom }), { status: 'waiting-for-devices' });
+  const { listPendingFriendsTextFromTransaction } = pendingText;
+  assert.equal((await f.db.transaction(tx => listPendingFriendsTextFromTransaction(tx, { localProfileId: profileId })))[0]?.messageId, messageId);
   assert.deepEqual((await listCopies(f)).items, []);
 });
 
