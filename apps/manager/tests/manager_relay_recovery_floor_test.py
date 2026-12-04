@@ -808,6 +808,36 @@ print('{"operation":"complete","mac":"fixture"}', flush=True)
         self.assertEqual(calls[-1], [*LOCAL_DOCKER, 'rm', '-f', self.worker_id])
 
     @requires_linux_root
+    def test_reset_worker_requires_exact_negotiated_policy_before_launch(self):
+        with (self.reset_worker_fixture() as (compose, bootstrap),
+              patch.object(recovery, 'RELAY_RECOVERY_ARTIFACTS', {'compose': {self.digest: 3}, 'windows': {}}),
+              patch.object(runtime, 'run', side_effect=self.mock_reset_docker) as docker,
+              patch.object(compose, '_drive_relay_reset_worker') as drive):
+            previous = self.previous['committed']
+            binding = bootstrap['binding'] | {'relayId': self.previous['relayId']}
+            target = {'relayId': binding['relayId'], 'generation': binding['generation'], 'head': bootstrap['head']}
+            authority = self.previous | {'reset': target | {'phase': 'ready'}}
+            policy = {'protocol': 3, 'previousHead': previous, 'policyDigest': '9' * 64}
+            scoped = bootstrap | {'binding': binding, 'denyPolicy': policy}
+            for protocol, record, request in (
+                    (2, authority, scoped),
+                    (3, authority, bootstrap),
+                    (3, authority, scoped | {'denyPolicy': policy | {'protocol': True}}),
+                    (3, authority, scoped | {'denyPolicy': policy | {'previousHead': previous | {'revision': 5}}}),
+                    (3, authority | {'reset': target | {'phase': 'issued'}}, scoped)):
+                self.write_floor(protocol=protocol, schema=2, authority=record)
+                with self.subTest(protocol=protocol, policy=request.get('denyPolicy')), self.assertRaises(ValueError):
+                    compose.run_relay_reset_worker(self.state, request, lambda *_: None)
+                docker.assert_not_called()
+                drive.assert_not_called()
+            self.write_floor(protocol=3, schema=2, authority=authority)
+            compose.run_relay_reset_worker(self.state, scoped, lambda *_: None)
+            drive.assert_called_once()
+            self.assertEqual(list(drive.call_args.args[1]),
+                             ['binding', 'previousRelayId', 'previousGeneration', 'head', 'nonce', 'key', 'denyPolicy'])
+            self.assertEqual(drive.call_args.args[1]['denyPolicy'], policy)
+
+    @requires_linux_root
     def test_reset_pipe_rejects_duplicate_partial_oversized_and_nonzero_exit(self):
         real_popen = subprocess.Popen
         failures = [

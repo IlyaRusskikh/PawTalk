@@ -16,17 +16,40 @@ import (
 
 const relayResetWorkerLimit = 4096
 
+const relayResetDenyPolicyProtocol = 3
+
 var errRelayResetWorkerProtocol = errors.New("invalid local Relay reset exchange")
 
 type relayResetWorkerInput struct {
-	Binding            relayHostBinding       `json:"binding"`
-	PreviousRelayID    string                 `json:"previousRelayId"`
-	PreviousGeneration string                 `json:"previousGeneration"`
-	Head               relayHostAuthorityHead `json:"head"`
-	Nonce              string                 `json:"nonce"`
-	Key                string                 `json:"key"`
-	RestoreOperation   string                 `json:"restoreOperation,omitempty"`
-	RetirementDigest   string                 `json:"retirementDigest,omitempty"`
+	Binding            relayHostBinding            `json:"binding"`
+	PreviousRelayID    string                      `json:"previousRelayId"`
+	PreviousGeneration string                      `json:"previousGeneration"`
+	Head               relayHostAuthorityHead      `json:"head"`
+	Nonce              string                      `json:"nonce"`
+	Key                string                      `json:"key"`
+	RestoreOperation   string                      `json:"restoreOperation,omitempty"`
+	RetirementDigest   string                      `json:"retirementDigest,omitempty"`
+	DenyPolicy         *relayResetWorkerDenyPolicy `json:"denyPolicy,omitempty"`
+}
+
+type relayResetWorkerDenyPolicy struct {
+	Protocol     int                    `json:"protocol"`
+	PreviousHead relayHostAuthorityHead `json:"previousHead"`
+	PolicyDigest string                 `json:"policyDigest"`
+}
+
+func (config relayResetWorkerInput) denyPolicyPlan() (relayDenyPolicyResetPlan, bool) {
+	if config.DenyPolicy == nil {
+		return relayDenyPolicyResetPlan{}, false
+	}
+	policy := config.DenyPolicy
+	plan := relayDenyPolicyResetPlan{
+		Binding: config.Binding, Previous: relaypolicy.FriendCodeScope{
+			RelayID: config.PreviousRelayID, GenerationID: config.PreviousGeneration,
+		},
+		PreviousHead: policy.PreviousHead, Head: config.Head, WorkerNonce: config.Nonce, PolicyDigest: policy.PolicyDigest,
+	}
+	return plan, policy.Protocol == relayResetDenyPolicyProtocol && plan.valid()
 }
 
 type relayResetWorkerFrame struct {
@@ -63,6 +86,9 @@ func (wire *relayResetWorkerPipe) configuration(ctx context.Context) (relayReset
 	if err != nil || [32]byte(key) == noKey {
 		return relayResetWorkerInput{}, noKey, errRelayResetWorkerProtocol
 	}
+	if _, valid := config.denyPolicyPlan(); config.DenyPolicy != nil && !valid {
+		return relayResetWorkerInput{}, noKey, errRelayResetWorkerProtocol
+	}
 	config.Key = ""
 	return config, [32]byte(key), nil
 }
@@ -81,6 +107,12 @@ func (wire *relayResetWorkerPipe) receipt(ctx context.Context, config relayReset
 	if config.RetirementDigest != "" {
 		fields = append(fields, "windows-ntfs-retirement", config.RetirementDigest)
 	}
+	if config.DenyPolicy != nil {
+		policy := config.DenyPolicy
+		fields = append(fields, "relay-deny-policy", strconv.Itoa(policy.Protocol))
+		fields = appendRelayDenyHead(fields, policy.PreviousHead)
+		fields = append(fields, policy.PolicyDigest)
+	}
 	mac, err := relayHostMAC(secret, fields...)
 	if err != nil {
 		return err
@@ -90,6 +122,9 @@ func (wire *relayResetWorkerPipe) receipt(ctx context.Context, config relayReset
 
 func (wire *relayResetWorkerPipe) commit(ctx context.Context, store *membershipStore, config relayResetWorkerInput,
 	secret [32]byte, restoredSource *relayResetSource) error {
+	if config.DenyPolicy != nil {
+		return errRelayResetWorkerProtocol
+	}
 	if err := wire.receipt(ctx, config, secret, "isolated"); err != nil {
 		return err
 	}

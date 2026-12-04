@@ -64,6 +64,13 @@ func runWindowsRelayResetWorker(ctx context.Context, root, room, stateBinding st
 	}
 	store := &membershipStore{db: db, now: time.Now}
 	authority := startupRelayAuthority(store, config.Binding)
+	if plan, negotiated := config.denyPolicyPlan(); negotiated {
+		source, err := authority.stoppedDenyPolicySource(ctx, config, plan)
+		if err != nil {
+			return err
+		}
+		return wire.commitDenyPolicyReset(ctx, authority, config, plan, secret, source, time.Now)
+	}
 	planned, err := planRelayGenesis(ctx, authority.scope, config.Head.Operation)
 	if err != nil || planned != config.Head {
 		return errors.Join(errRelayServerAuthorityMismatch, err)

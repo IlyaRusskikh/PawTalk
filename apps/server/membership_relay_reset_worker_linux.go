@@ -30,6 +30,7 @@ func runRelayResetWorker(ctx context.Context, dataDir string, input io.Reader, o
 	if config.RetirementDigest != "" {
 		return errRelayResetWorkerProtocol
 	}
+	defer clear(secret[:])
 	path := filepath.Join(dataDir, membershipDatabaseFile)
 	info, err := os.Lstat(path)
 	if err != nil || !info.Mode().IsRegular() {
@@ -55,6 +56,21 @@ func runRelayResetWorker(ctx context.Context, dataDir string, input io.Reader, o
 	store := &membershipStore{db: db, now: time.Now}
 	authority := startupRelayAuthority(store, config.Binding)
 	previous := relaypolicy.FriendCodeScope{RelayID: config.PreviousRelayID, GenerationID: config.PreviousGeneration}
+	if plan, negotiated := config.denyPolicyPlan(); negotiated {
+		source, err := authority.stoppedDenyPolicySource(ctx, config, plan)
+		if err != nil {
+			return err
+		}
+		if source == nil {
+			err = lease.retireGeneration(plan.Previous, authority.scope)
+		} else {
+			err = lease.retireRestoredPayload(authority.scope, config.Head.Operation)
+		}
+		if err != nil {
+			return err
+		}
+		return wire.commitDenyPolicyReset(ctx, authority, config, plan, secret, source, time.Now)
+	}
 	planned, err := planRelayGenesis(ctx, authority.scope, config.Head.Operation)
 	if err != nil || planned != config.Head {
 		return errRelayServerAuthorityMismatch

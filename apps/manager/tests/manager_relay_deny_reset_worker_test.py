@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'apps/manager/linux'))
 from pawtalk_manager import config, controller, relay_deny_policy, relay_deny_policy_reset, release
-from manager_relay_authority_test import fixture_mac, reset_worker_receipt
+from manager_relay_authority_test import fixture_mac
 
 
 class RelayDenyResetWorkerTests(unittest.TestCase):
@@ -72,16 +72,15 @@ class RelayDenyResetWorkerTests(unittest.TestCase):
             }}
         config.save(self.manager.relay_reset_journal, self.operation)
 
-    def isolated(self):
-        if self.plan.restore_operation is None and self.plan.retirement_digest is None:
-            return reset_worker_receipt(self.key, 'isolated', self.binding, self.plan.worker_nonce,
-                                        self.binding['relayId'], self.plan.previous_generation, self.plan.head)
+    def isolated(self, *, legacy=False):
         fields = ('pawtalk-relay-reset-isolated-v1', *self.binding.values(), self.plan.worker_nonce,
                   self.binding['relayId'], self.plan.previous_generation, *self.head_fields(self.plan.head))
         if self.plan.restore_operation is not None:
             fields += (self.plan.restore_operation,)
         if self.plan.retirement_digest is not None:
             fields += ('windows-ntfs-retirement', self.plan.retirement_digest)
+        if not legacy:
+            fields += ('relay-deny-policy', '3', *self.head_fields(self.plan.previous_head), self.plan.policy_digest)
         return {'operation': 'isolated', 'mac': fixture_mac(self.key, fields)}
 
     @staticmethod
@@ -141,7 +140,7 @@ class RelayDenyResetWorkerTests(unittest.TestCase):
             self.assertEqual(output, [])
 
     def test_wrong_isolation_receipt_or_expired_session_cannot_publish(self):
-        for receipt, options in ((self.isolated() | {'mac': '0' * 64}, {}),
+        for receipt, options in ((self.isolated() | {'mac': '0' * 64}, {}), (self.isolated(legacy=True), {}),
                                  (self.isolated(), {'deadline': time.monotonic() - 1})):
             output = []
             with self.assertRaises(relay_deny_policy_reset.RelayDenyPolicyResetDenied):

@@ -14,7 +14,8 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from .config import lock
-from .release import (DIGEST, IMAGE, loads, read_relay_installation, read_relay_recovery_floor, require_compatible_relay_server,
+from .release import (DIGEST, IMAGE, RELAY_DENY_POLICY_PROTOCOL, loads, read_relay_installation,
+                      read_relay_recovery_floor, require_compatible_relay_server, require_legacy_relay_authority,
                       require_relay_recovery_artifact)
 
 
@@ -114,7 +115,8 @@ def _relay_reset_hex(value):
 
 def _canonical_relay_reset_bootstrap(state, bootstrap):
     keys = {'binding', 'previousRelayId', 'previousGeneration', 'head', 'nonce', 'key'}
-    if (type(bootstrap) is not dict or bootstrap.keys() not in (keys, keys | {'restoreOperation'})
+    optional = {'restoreOperation', 'denyPolicy'}
+    if (type(bootstrap) is not dict or not keys <= bootstrap.keys() <= keys | optional
             or ('restoreOperation' in bootstrap and not _relay_reset_hex(bootstrap['restoreOperation']))):
         raise ValueError('Invalid Relay reset worker bootstrap')
     binding, head = bootstrap['binding'], bootstrap['head']
@@ -134,6 +136,21 @@ def _canonical_relay_reset_bootstrap(state, bootstrap):
                  'nonce': bootstrap['nonce'], 'key': bootstrap['key']}
     if 'restoreOperation' in bootstrap:
         canonical['restoreOperation'] = bootstrap['restoreOperation']
+    if 'denyPolicy' in bootstrap:
+        policy = bootstrap['denyPolicy']
+        if (type(policy) is not dict or policy.keys() != {'protocol', 'previousHead', 'policyDigest'}
+                or type(policy['protocol']) is not int or policy['protocol'] != RELAY_DENY_POLICY_PROTOCOL
+                or not _relay_reset_hex(policy['policyDigest']) or binding['relayId'] != bootstrap['previousRelayId']):
+            raise ValueError('Invalid Relay deny policy worker bootstrap')
+        previous = policy['previousHead']
+        if (type(previous) is not dict or previous.keys() != {'revision', 'operation', 'digest'}
+                or type(previous['revision']) is not int or not 1 <= previous['revision'] <= 2**53 - 1
+                or not _relay_reset_hex(previous['operation']) or not _relay_reset_hex(previous['digest'])
+                or previous['operation'] == head['operation']):
+            raise ValueError('Invalid Relay deny policy predecessor')
+        canonical['denyPolicy'] = {'protocol': policy['protocol'],
+                                   'previousHead': {key: previous[key] for key in ('revision', 'operation', 'digest')},
+                                   'policyDigest': policy['policyDigest']}
     return canonical
 
 
@@ -596,7 +613,7 @@ class Runtime:
                 or floor is None or floor['schema'] != 2):
             raise ValueError('Missing qualified installed Relay Server')
         require_relay_recovery_artifact(floor, state, windows=False)
-        return image, floor['authority']
+        return image, floor
 
     @contextmanager
     def relay_reset_daemon(self, *, deadline=None):
@@ -754,19 +771,28 @@ class Runtime:
 
     def run_relay_reset_worker(self, state, bootstrap, drive):
         """Run one offline Docker helper and remove only its returned container ID."""
-        image, authority = self._relay_reset_image(state)
+        image, floor = self._relay_reset_image(state)
+        authority = floor['authority']
         bootstrap = _canonical_relay_reset_bootstrap(state, bootstrap)
         binding = bootstrap['binding']
         quarantined = (authority.get('quarantined') is True and authority.get('relayId') == bootstrap['previousRelayId']
                        and authority.get('generation') == bootstrap['previousGeneration'])
-        if quarantined and 'reset' in authority:
-            target = {'relayId': binding['relayId'], 'generation': binding['generation'], 'head': bootstrap['head']}
-            quarantined = authority['reset'] in (dict(target, phase='ready'), dict(target, phase='issued'))
-        clean = (authority == {'relayId': binding['relayId'], 'generation': binding['generation'],
-                               'committed': bootstrap['head'], 'pending': None}
-                 and type(authority['committed']['revision']) is int)
-        if not quarantined and not clean:
-            raise ValueError('Relay reset worker does not match an isolated or already finalized host scope')
+        target = {'relayId': binding['relayId'], 'generation': binding['generation'], 'head': bootstrap['head']}
+        if 'denyPolicy' in bootstrap:
+            policy = bootstrap['denyPolicy']
+            if (floor['minimumProtocol'] != policy['protocol'] or not quarantined
+                    or authority.get('reset') != dict(target, phase='ready') or authority['pending'] is not None
+                    or 'genesisAvailable' in authority or authority['committed'] != policy['previousHead']):
+                raise ValueError('Relay deny policy worker requires the exact negotiated stopped reset')
+        else:
+            require_legacy_relay_authority(self.control, floor)
+            if quarantined and 'reset' in authority:
+                quarantined = authority['reset'] in (dict(target, phase='ready'), dict(target, phase='issued'))
+            clean = (authority == {'relayId': binding['relayId'], 'generation': binding['generation'],
+                                   'committed': bootstrap['head'], 'pending': None}
+                     and type(authority['committed']['revision']) is int)
+            if not quarantined and not clean:
+                raise ValueError('Relay reset worker does not match an isolated or already finalized host scope')
         with self.relay_reset_daemon():
             self.assert_no_reset_worker(state)
             restore_operation = bootstrap.get('restoreOperation')

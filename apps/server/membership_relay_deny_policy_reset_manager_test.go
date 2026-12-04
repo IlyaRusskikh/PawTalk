@@ -219,7 +219,9 @@ func startManagerDenyPolicyResetWorker(t *testing.T, ctx context.Context, plan r
 	}
 	wire := &relayResetWorkerPipe{input: bufio.NewReaderSize(output, relayResetWorkerLimit), output: input}
 	config := relayResetWorkerInput{Binding: plan.Binding, PreviousRelayID: plan.Previous.RelayID,
-		PreviousGeneration: plan.Previous.GenerationID, Head: plan.Head, Nonce: plan.WorkerNonce}
+		PreviousGeneration: plan.Previous.GenerationID, Head: plan.Head, Nonce: plan.WorkerNonce,
+		DenyPolicy: &relayResetWorkerDenyPolicy{Protocol: relayResetDenyPolicyProtocol,
+			PreviousHead: plan.PreviousHead, PolicyDigest: plan.PolicyDigest}}
 	if runtime.GOOS == "windows" {
 		config.RetirementDigest = strings.Repeat("4", 64)
 	}

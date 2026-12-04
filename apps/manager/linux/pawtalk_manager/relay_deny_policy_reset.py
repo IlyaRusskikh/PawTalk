@@ -57,7 +57,7 @@ def _read_reset_permit_locked(manager, scope, plan, windows, phase):
     floor = manager.relay_recovery._read_scoped(
         project, plan.previous_generation, require_artifact=True, relay_id=relay_id)
     authority = floor['authority']
-    if (floor['minimumProtocol'] < RELAY_DENY_POLICY_PROTOCOL or authority.get('relayId') != relay_id
+    if (floor['minimumProtocol'] != RELAY_DENY_POLICY_PROTOCOL or authority.get('relayId') != relay_id
             or not _relay_authority_quarantined(authority) or authority['pending'] is not None
             or 'genesisAvailable' in authority or _relay_authority_head(authority['committed']) != plan.previous_head
             or _relay_reset_intent(authority) != {'relayId': relay_id, 'generation': generation,
@@ -156,6 +156,8 @@ def _isolated_deny_policy_worker(manager, policy, binding, plan, secret, read_fr
         fields += (plan.restore_operation,)
     if plan.retirement_digest is not None:
         fields += ('windows-ntfs-retirement', plan.retirement_digest)
+    fields += ('relay-deny-policy', str(RELAY_DENY_POLICY_PROTOCOL),
+               *_relay_deny_head_fields(plan.previous_head), plan.policy_digest)
     with manager.relay_recovery.reset_runtime_lease():
         _require_page_worker_live(deadline, require_live, verify_isolation)
         _require_reset_worker_receipt(read_frame(), 'isolated', secret, _RESET_WORKER_ISOLATED_DOMAIN, fields)

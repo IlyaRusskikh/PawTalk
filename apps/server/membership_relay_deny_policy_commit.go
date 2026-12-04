@@ -24,6 +24,24 @@ type relayDenyPolicyCommitRequest struct {
 	PolicyDigest       string                 `json:"policyDigest"`
 }
 
+func (authority relayAuthorityDatabase) stoppedDenyPolicySource(ctx context.Context, config relayResetWorkerInput,
+	plan relayDenyPolicyResetPlan) (*relayResetSource, error) {
+	// An issued worker must never adopt or reseed a target from the volume.
+	// Inspect only its predecessor here; the verified projection is required
+	// again after paging and immediately before the SQL write.
+	source, err := authority.inspectRestoredResetSource(ctx, plan.Head)
+	if err != nil {
+		return nil, err
+	}
+	if source.committed || (config.RestoreOperation == "" && source.found && source.scope != plan.Previous) {
+		return nil, errRelayDenyPolicyWire
+	}
+	if config.RestoreOperation != "" {
+		return &source, nil
+	}
+	return nil, nil
+}
+
 // commitDenyPolicyReset is the negotiated, stopped worker counterpart. The
 // caller must already hold its exact runtime and old-payload isolation lease
 // and supply the source checked before retiring any imported payloads. The
@@ -32,7 +50,8 @@ func (wire *relayResetWorkerPipe) commitDenyPolicyReset(ctx context.Context, aut
 	config relayResetWorkerInput, plan relayDenyPolicyResetPlan, secret [32]byte, source *relayResetSource, clock func() time.Time,
 ) error {
 	_, bounded := ctx.Deadline()
-	if !bounded || ctx.Err() != nil || !authority.valid() || !plan.valid() || secret == [32]byte{} || clock == nil ||
+	negotiated, valid := config.denyPolicyPlan()
+	if !bounded || ctx.Err() != nil || !authority.valid() || !valid || negotiated != plan || secret == [32]byte{} || clock == nil ||
 		config.Binding != plan.Binding || config.PreviousRelayID != plan.Previous.RelayID ||
 		config.PreviousGeneration != plan.Previous.GenerationID || config.Head != plan.Head || config.Nonce != plan.WorkerNonce ||
 		authority.scope.RelayID != plan.Binding.RelayID || authority.scope.GenerationID != plan.Binding.Generation ||
