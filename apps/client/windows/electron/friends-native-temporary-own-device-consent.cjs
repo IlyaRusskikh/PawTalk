@@ -79,29 +79,43 @@ function createNativeTemporaryOwnDeviceConsentControl({ identity, devices, roste
     }
   }
 
-  async function confirm(input, approve) {
-    const prepare = readTemporaryOwnDeviceConsentPrepare({ peerDeviceId: input?.peerDeviceId });
-    if (!prepare || typeof approve !== 'function' || typeof devices?.signTemporaryOwnDeviceConsent !== 'function') return null;
-    return withControl(input, async ({ scope, temporaryRoom, current, withAuthority, exchange, readTime, signal, expiresAtMs, limitDeadline }) => {
-      const response = await exchange((mailbox, guard) => mailbox.prepareTemporaryOwnDeviceConsent(prepare, guard));
+  async function prepareOffer(input) {
+    const body = readTemporaryOwnDeviceConsentPrepare({ peerDeviceId: input?.peerDeviceId });
+    if (!body) return null;
+    return withControl(input, async ({ scope, current, exchange, readTime, expiresAtMs }) => {
+      const response = await exchange((mailbox, guard) => mailbox.prepareTemporaryOwnDeviceConsent(body, guard));
       const offer = readTemporaryOwnDeviceConsentOffer(response, { expected: scope, nowMs: readTime() });
-      if (!offer || offer.permissionExpiresAtMs > expiresAtMs) return null;
+      return current() && offer?.permissionExpiresAtMs <= expiresAtMs ? offer : null;
+    });
+  }
+
+  async function confirmPrepared(input, prepared, remember) {
+    if (typeof devices?.signTemporaryOwnDeviceConsent !== 'function' || typeof remember !== 'function') return null;
+    return withControl(input, async ({ scope, current, withAuthority, exchange, readTime, signal, expiresAtMs, limitDeadline }) => {
+      const offer = readTemporaryOwnDeviceConsentOffer(prepared, { expected: scope, nowMs: readTime() });
+      if (!current() || !offer || offer.permissionExpiresAtMs > expiresAtMs) return null;
       limitDeadline(offer.challengeExpiresAtMs);
-      const { digest, challengeExpiresAtMs, permissionExpiresAtMs } = offer;
-      const prompt = Object.freeze({ temporaryRoom, profileId: scope.profileId, deviceId: scope.deviceId,
-        peerDeviceId: scope.peerDeviceId, digest, challengeExpiresAtMs, permissionExpiresAtMs });
-      // The room's TLS session can expire before the consent challenge does.
-      // Wait for the user without keeping a mailbox or a protected gate open.
-      if (!current() || await approve(prompt) !== true || !current()) return null;
-      const signature = await devices.signTemporaryOwnDeviceConsent({ offer, expected: scope, clock: readTime,
-        withCurrent: withAuthority, signal });
-      const body = readTemporaryOwnDeviceConsentConfirm({ ...prepare, digest, signature });
+      const { digest, permissionExpiresAtMs } = offer;
+      const approval = Object.freeze({ digest, rosterHead: offer.rosterHead, permissionRevisions: offer.permissionRevisions, permissionExpiresAtMs });
+      if (await remember(approval) !== true || !current()) return null;
+      const signature = await devices.signTemporaryOwnDeviceConsent({ offer, expected: scope, clock: readTime, withCurrent: withAuthority, signal });
+      const body = readTemporaryOwnDeviceConsentConfirm({ peerDeviceId: scope.peerDeviceId, digest, signature });
       if (!body) return null;
       const result = await exchange((mailbox, guard) => mailbox.confirmTemporaryOwnDeviceConsent(body, guard));
-      const approval = Object.freeze({ digest, rosterHead: offer.rosterHead, permissionRevisions: offer.permissionRevisions,
-        permissionExpiresAtMs });
       return result && current() ? Object.freeze({ status: result.status, digest, approval }) : null;
     });
+  }
+
+  async function confirm(input, approve) {
+    if (typeof approve !== 'function') return null;
+    const offer = await prepareOffer(input);
+    if (!offer) return null;
+    const { serverId, profileId, deviceId, peerDeviceId, expected: { authorityId, relayId, generationId } } = input;
+    const { digest, challengeExpiresAtMs, permissionExpiresAtMs } = offer;
+    const temporaryRoom = Object.freeze({ serverId, authorityId, relayId, generationId });
+    if (await approve(Object.freeze({ temporaryRoom, profileId, deviceId, peerDeviceId, digest, challengeExpiresAtMs,
+      permissionExpiresAtMs })) !== true) return null;
+    return confirmPrepared(input, offer, () => true);
   }
 
   async function revoke(input, approve) {
@@ -117,7 +131,7 @@ function createNativeTemporaryOwnDeviceConsentControl({ identity, devices, roste
     });
   }
 
-  return Object.freeze({ confirm, revoke });
+  return Object.freeze({ confirm, prepareOffer, confirmPrepared, revoke });
 }
 
 module.exports = { createNativeTemporaryOwnDeviceConsentControl };

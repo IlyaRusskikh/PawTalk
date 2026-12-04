@@ -16,13 +16,20 @@ import { createElement } from 'react';
 import { flushSync } from 'react-dom';
 import { createRoot } from 'react-dom/client';
 import { TemporaryRelayEnrollment } from '/src/TemporaryRelayFirstContact.tsx';
+import { initializeLanguage } from '/src/i18n.ts';
 const serverId = 'a'.repeat(32), peer = 'b'.repeat(64), token = 'c'.repeat(32);
+const anotherRoom = 'f'.repeat(32), syncPeer = 'd'.repeat(64);
 const code = 'D'.repeat(43), card = 'signed-room-card';
 const calls = [];
 const expiresAtMs = Date.now() + 120000;
 let enroll = 'roster-pending', contactReady = false, completeIssue, revoked = false, foreign = false, failingCursor = true;
-let privacyClear;
+const clearListeners = new Set();
+const privacyClear = () => clearListeners.forEach(clear => clear());
+let syncState = 'off', syncStatus = 'ready', deviceName = 'Мой ноутбук', completeSyncList, holdSyncList = false, finishApproval;
+let confirmRevoke = false;
+let language = 'ru';
 window.desktop = {
+  getLanguage: async () => language,
   friendsRelayLocalEnrollmentPreview: async room => { calls.push(['enroll', room]); return { status: 'ready', token }; },
   friendsRelayLocalEnrollmentApply: async value => { calls.push(['apply', value]); return { status: enroll, canStartFirstContact: contactReady }; },
   issueTemporaryFriendsInvite: room => {
@@ -47,14 +54,32 @@ window.desktop = {
   },
   previewFriendsFirstContact() { throw Error('Temporary request used public lookup'); },
   queueFriendsFirstContact: async value => { calls.push(['queue', value]); return { status: 'queued' }; },
-  onFriendsHistoryCleared(clear) { privacyClear = clear; return () => { privacyClear = undefined; }; },
+  listTemporaryFriendsOwnDeviceSync: async room => {
+    calls.push(['sync-list', room]);
+    const result = syncStatus === 'ready' ? { status: 'ready', devices: [{ deviceId: syncPeer, name: deviceName, status: syncState }] }
+      : { status: syncStatus };
+    if (holdSyncList) return new Promise(resolve => { completeSyncList = () => resolve(result); });
+    return result;
+  },
+  changeTemporaryFriendsOwnDeviceSync: async (room, target, action) => {
+    calls.push(['sync-change', room, target, action]);
+    if (action === 'approve') {
+      syncState = 'waiting';
+      return new Promise(resolve => { finishApproval = () => resolve({ status: 'waiting' }); });
+    }
+    syncState = confirmRevoke ? 'off' : 'closing';
+    return { status: confirmRevoke ? 'closed' : 'closing' };
+  },
+  onFriendsHistoryCleared(clear) { clearListeners.add(clear); return () => { clearListeners.delete(clear); }; },
 };
 const root = createRoot(document.querySelector('#root'));
-const render = (friendsAvailable, address = 'pawtalk://192.168.1.1:19000/room') => flushSync(() =>
-  root.render(createElement(TemporaryRelayEnrollment, { key: address, serverId, address, friendsAvailable })));
+const render = (friendsAvailable, address = 'pawtalk://192.168.1.1:19000/room', room = serverId) => flushSync(() =>
+  root.render(createElement(TemporaryRelayEnrollment, { key: room + address, serverId: room, address,
+    name: room === serverId ? 'Моя комната' : 'Другая комната', friendsAvailable })));
 const check = (condition, label) => { if (!condition) throw Error(label); };
-const wait = async (probe, label) => {
-  for (let index = 0; index < 70; index++) {
+const wait = async (probe, label, timeout = 1_400) => {
+  const deadline = Date.now() + timeout;
+  while (Date.now() < deadline) {
     const value = probe();
     if (value) return value;
     await new Promise(resolve => setTimeout(resolve, 20));
@@ -68,9 +93,11 @@ const click = async label => (await wait(() => button(label), 'Missing action: '
 const hasCall = (...args) => calls.some(call => JSON.stringify(call) === JSON.stringify(args));
 const issue = 'Выпустить приглашение', history = 'История приглашений', connect = 'Подключить временный Relay';
 const send = 'Отправить запрос в друзья';
+const showSync = 'Показать устройства для синхронизации', refreshSync = 'Обновить список устройств';
+const approveSync = 'Разрешить синхронизацию', revokeSync = 'Отозвать доступ к синхронизации';
 async function exercise() {
   render(true, 'pawtalk://example.invalid:19000/room');
-  check(!button(connect) && calls.length === 0, 'Nonlocal address exposed temporary access');
+  check(!button(connect) && !button(showSync) && calls.length === 0, 'Nonlocal address exposed temporary access');
   render(true);
   check(!button(issue) && calls.length === 0, 'Access was exposed or queried before admission');
   await click(connect);
@@ -128,15 +155,65 @@ async function exercise() {
   await click(send);
   await wait(() => visible('Запрос в друзья добавлен в очередь.'), 'Queue result was not shown');
   check(hasCall('queue', token), 'Send did not use the reviewed token');
+
+  check(visible('Синхронизация своих устройств в комнате «Моя комната»'), 'Sync control did not name the active room');
+  check(!hasCall('sync-list', serverId), 'Renderer inspected room peers without user action');
+  await click(showSync);
+  await wait(() => button(approveSync), 'Eligible device did not expose explicit approval');
+  check(visible(deviceName) && hasCall('sync-list', serverId), 'Scoped peer label or room was lost');
+  await click(approveSync);
+  await wait(() => finishApproval, 'No native approval call');
+  check(hasCall('sync-change', serverId, syncPeer, 'approve'), 'Approval used another peer or room');
+  window.dispatchEvent(new Event('blur'));
+  await wait(() => !visible(deviceName), 'Device name survived native dialog blur');
+  window.dispatchEvent(new Event('focus'));
+  finishApproval();
+  await wait(() => visible('Ожидает подтверждения на втором устройстве.'), 'Fresh list after native dialog omitted pending approval');
+  check(!button(approveSync) && button(revokeSync), 'Pending confirmation controls were misleading');
+  syncState = 'approved';
+  await wait(() => visible('Подключение для синхронизации одобрено.'), 'The waiting view did not refresh after the second device approved', 8_000);
+  await click(revokeSync);
+  await wait(() => button('Повторить отзыв доступа'), 'Pending revocation omitted explicit retry');
+  check(visible('Доступ закрыт на этом устройстве. Relay ещё не подтвердил отзыв.'), 'Partially confirmed revocation was misleading');
+  confirmRevoke = true;
+  await click('Повторить отзыв доступа');
+  await wait(() => visible('Доступ для синхронизации отозван.'), 'The native revocation result was not shown');
+  check(hasCall('sync-change', serverId, syncPeer, 'revoke'), 'Revocation used another peer or room');
+
+  holdSyncList = true;
+  await click(refreshSync);
+  await wait(() => completeSyncList, 'Did not start protected list request');
+  render(true, undefined, anotherRoom);
+  completeSyncList();
+  await wait(() => button(showSync), 'Changing room carried over the old room state');
+  check(!visible(deviceName) && !button(approveSync) && !hasCall('sync-list', anotherRoom), 'Old room response reached the new room');
+  holdSyncList = false;
+  syncStatus = 'unavailable';
+  await click(showSync);
+  await wait(() => visible('Синхронизация устройств пока недоступна для этой комнаты.'), 'Unavailable room state missing');
+  syncStatus = 'ready';
+  await click(refreshSync);
+  await wait(() => visible(deviceName), 'Current room did not load fresh state');
+  privacyClear();
+  await wait(() => !visible(deviceName) && button(showSync), 'Lock left names or button actions visible');
+  const listCount = calls.filter(call => call[0] === 'sync-list').length;
+  window.dispatchEvent(new Event('focus'));
+  check(calls.filter(call => call[0] === 'sync-list').length === listCount, 'Focus reopened a privacy-cleared sync panel');
+  language = 'en';
+  await initializeLanguage();
+  await wait(() => visible('Sync your devices in “Другая комната”'), 'Room sync fieldset is not localized');
+  await click('Show devices for sync');
+  await wait(() => button('Allow sync'), 'Room sync actions are not localized');
   render(false);
   check(!button(issue) && !document.querySelector('form'), 'Locked Friends left contact actions visible');
+  check(!visible(deviceName) && !button('Show devices for sync'), 'Locked Friends left room sync visible');
   check(localStorage.length === 0, 'Room invitation was persisted by renderer');
 }
 exercise().then(() => finish('PASS'), error => finish('FAIL: ' + error.message));
 function finish(result) { return fetch('/temporary-friends-result', { method: 'POST', body: result }); }
 </script></body></html>`;
 
-test('temporary room first contact requires local admission and clears invitation secrets on privacy loss', {
+test('temporary room access scopes first contact and device sync and clears private state on privacy loss', {
   skip: !chromium && 'Set PAWTALK_CHROMIUM_EXE to an installed Chromium browser', timeout: 45_000,
 }, async () => {
   const { createServer } = await import('vite');

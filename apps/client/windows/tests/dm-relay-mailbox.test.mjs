@@ -1365,6 +1365,7 @@ test('native temporary own-device control binds the retained room and releases m
   const approve = async prompt => {
     assert.deepEqual(prompt, confirmPrompt);
     assert.equal(held, false);
+    assert.equal(leaseOpen, false);
     assert.equal(lastMailbox.supportsTemporaryOwnDeviceConsent, false);
     return true;
   };
@@ -1378,7 +1379,7 @@ test('native temporary own-device control binds the retained room and releases m
   const revoke = { ...action, requestId: hexId('a'), digest: returnedOffer.digest };
   assert.equal(await control.revoke(revoke, () => false), null);
   assert.deepEqual(await control.revoke(revoke, () => true), { status: 'revoked', digest: returnedOffer.digest });
-  assert.equal(released, 8);
+  assert.equal(released, 11);
   assert.equal(leaseOpen, false);
   assert.equal(lastMailbox.supportsTemporaryOwnDeviceConsent, false);
 });

@@ -15,6 +15,8 @@ import { createAdmittedOwnDeviceSyncPermissionReader, readAdmittedOwnDeviceSyncP
 import { createFriendsOwnDeviceSyncAuthority } from '../electron/friends-own-device-sync-authority.cjs';
 import { fixtureAdmissionStorage, fixtureProtector } from './dm-relay-roster-publication-client.cjs';
 import { registerFriendsOwnDeviceRelayIPC } from '../electron/friends-own-device-relay-ipc.cjs';
+import { registerTemporaryFriendsOwnDeviceSyncIPC } from '../electron/friends-temporary-own-device-ipc.cjs';
+import { beginTemporaryOwnDeviceChoice, readTemporaryOwnDeviceSelection } from '../electron/friends-temporary-own-device-choice.cjs';
 import { changeOwnDeviceRelayChoice, readOwnDeviceRelayChoice, readOwnDeviceRelayRoster } from '../electron/friends-own-device-relay-choice.cjs';
 import { createFriendsOwnDeviceRelayRuntime } from '../electron/friends-own-device-relay-runtime.cjs';
 import { changeFriendsRelayDenylist } from '../electron/friends-relay-policy.cjs';
@@ -130,6 +132,140 @@ test('a protected live lease reuses one network lookup without widening access a
   windowActive = false;
   assert.equal(await first.withCurrent(() => assert.fail('window allowed a stale grant')), null);
   assert.equal(queries, 1);
+});
+
+test('room controls require a native confirmation, save before handoff and cancel locally before revoke', async t => {
+  const { input, response } = await fixture(t);
+  const handlers = new Map();
+  const event = {};
+  const serverId = 'a'.repeat(32);
+  const peerId = input.recipientDeviceId;
+  const room = { serverId, authorityId: '4'.repeat(64), relayId: input.route.relayId, generationId: input.route.generationId };
+  const approval = { digest: '5'.repeat(64), rosterHead: response.rosterHead, permissionRevisions: [0, 0],
+    permissionExpiresAtMs: response.expiresAtMs };
+  const selection = () => readTemporaryOwnDeviceSelection({ ...input, peerDeviceId: peerId });
+  let documentEpoch = 0, foregroundEpoch = 0, allowPrompt = true, replaceDocument = false;
+  let prompts = 0, submissions = 0, revocations = 0;
+  const checkEpoch = (current, name) => {
+    const saved = current();
+    return () => { if (saved !== current()) throw new Error(name); };
+  };
+  registerTemporaryFriendsOwnDeviceSyncIPC({
+    ipcMain: { handle: (name, work) => handlers.set(name, work) },
+    authorized: provided => assert.equal(provided, event),
+    captureDocument: () => checkEpoch(() => documentEpoch, 'document changed'),
+    captureForeground: () => checkEpoch(() => foregroundEpoch, 'foreground changed'),
+    withSelectionAccess: work => work({ ...input, localDeviceId: input.deviceId }),
+    identity: input.identity, devices: input.devices, rosters: input.rosters, clock: input.clock,
+    membership: { findJoinedFriendsLocalRelayCommunity: id => id === serverId ? { serverId } : null },
+    acquireRoom: async scope => {
+      assert.equal(scope.serverId, serverId);
+      return { route: input.route, authorityId: room.authorityId, release() {} };
+    },
+    async confirmChoice() {
+      prompts++;
+      foregroundEpoch++;
+      if (replaceDocument) documentEpoch++;
+      return allowPrompt;
+    },
+    createControl: () => ({
+      prepareOffer(scope) {
+        assert.deepEqual(scope.expected, room);
+        assert.equal(scope.peerDeviceId, peerId);
+        return approval;
+      },
+      async confirmPrepared(_scope, offer, remember) {
+        assert.deepEqual(offer, approval);
+        assert.equal(await remember(approval), true);
+        assert.deepEqual((await selection()).choice.approval, approval);
+        submissions++;
+        return { status: 'waiting', digest: approval.digest, approval };
+      },
+      async revoke(scope) {
+        const { choice } = await selection();
+        assert.equal(choice.status, 'closed');
+        assert.equal(scope.digest, choice.digest);
+        return ++revocations === 1 ? null : { status: 'revoked', digest: choice.digest };
+      },
+    }),
+  });
+  const list = () => handlers.get('friends-temporary-own-device-sync-list')(event, serverId);
+  const change = (action, peer = peerId, server = serverId) =>
+    handlers.get('friends-temporary-own-device-sync-change')(event, server, peer, action);
+  assert.equal((await change('approve', '0'.repeat(64))).status, 'unavailable');
+  assert.equal((await change('approve', peerId, '0'.repeat(32))).status, 'unavailable');
+  assert.equal(prompts, 0);
+  allowPrompt = false;
+  assert.deepEqual(await change('approve'), { status: 'cancelled' });
+  assert.equal(await selection(), null);
+  allowPrompt = true;
+  replaceDocument = true;
+  assert.deepEqual(await change('approve'), { status: 'locked' });
+  assert.equal(submissions, 0);
+  replaceDocument = false;
+  assert.deepEqual(await change('approve'), { status: 'waiting' });
+  assert.equal((await list()).devices.find(device => device.deviceId === peerId).status, 'waiting');
+  assert.deepEqual(await change('revoke'), { status: 'closing' });
+  assert.equal((await list()).devices.find(device => device.deviceId === peerId).status, 'closing');
+  assert.deepEqual(await change('revoke'), { status: 'closed' });
+  assert.equal((await list()).devices.find(device => device.deviceId === peerId).status, 'off');
+});
+
+test('supervisor reconciles a waiting room before starting bootstrap and preserves a configured permanent route', { timeout: 5000 }, async t => {
+  const { input, response } = await fixture(t);
+  const scope = { storage: input.storage, profileId: input.profileId, localDeviceId: input.deviceId, signal: input.signal,
+    requireCurrent: input.requireCurrent };
+  const room = { serverId: '4'.repeat(32), authorityId: '5'.repeat(64), relayId: '6'.repeat(64), generationId: '7'.repeat(64) };
+  const choiceScope = { ...scope, deviceId: input.deviceId, peerDeviceId: input.recipientDeviceId, temporaryRoom: room };
+  const approval = { digest: '8'.repeat(64), rosterHead: response.rosterHead, permissionRevisions: [0, 0],
+    permissionExpiresAtMs: response.expiresAtMs };
+  assert.equal((await beginTemporaryOwnDeviceChoice(choiceScope, { expectedRevision: 0, digest: approval.digest, approval })).status, 'waiting');
+  const queried = [];
+  let temporaryOpens = 0;
+  const tempBootstrap = Promise.withResolvers();
+  const permanentBootstrap = Promise.withResolvers();
+  const runtime = createFriendsOwnDeviceRelayRuntime({ ...input, withAccess: work => work(scope), mayRun: scope.requireCurrent,
+    policy: { packetTTL: 1000, preKeyTTL: 2000 }, temporaryOwnDevice: {
+      async acquireRelay(selection) {
+        temporaryOpens++;
+        assert.deepEqual(selection.expected, { authorityId: room.authorityId, relayId: room.relayId, generationId: room.generationId });
+        assert.equal(selection.peerDeviceId, choiceScope.peerDeviceId);
+        const lifetime = new AbortController();
+        return { signal: lifetime.signal, release: () => lifetime.abort(),
+          acquireCapability(role, options) {
+            return options.approval.withCurrent(() => {
+              queried.push(role);
+              assert.equal(options.approval.digest, approval.digest);
+              assert.equal(Boolean(options.localSignalProof), role === 'sender');
+              return {};
+            });
+          } };
+      },
+    },
+    async openWorker({ selection }) {
+      if (selection.temporary) {
+        const saved = await readTemporaryOwnDeviceSelection(choiceScope);
+        assert.equal(saved.choice.status, 'active');
+        assert.equal(selection.temporary.generationId, room.generationId);
+        assert.equal(selection.route, undefined);
+        tempBootstrap.resolve();
+      } else {
+        assert.deepEqual(selection.route, input.route);
+        permanentBootstrap.resolve();
+      }
+      return { poll: async () => ({ status: 'ready' }), async close() {} };
+    },
+  });
+  t.after(() => runtime.stop());
+  runtime.wake();
+  await tempBootstrap.promise;
+  assert.deepEqual(queried, ['sender', 'recipient']);
+  const roster = await readOwnDeviceRelayRoster({ ...input, scope });
+  assert.deepEqual(await changeOwnDeviceRelayChoice({ ...input, scope, roster,
+    peerDeviceId: input.recipientDeviceId, expected: { revision: 0, route: null }, expectedAdmissionRevision: 1 }), { status: 'selected' });
+  runtime.wake(input.recipientDeviceId);
+  await permanentBootstrap.promise;
+  assert.equal(temporaryOpens, 2, 'permanent selection did not fall back to room transport');
 });
 
 test('own-device choice IPC binds the verified roster, admitted route, modal generation and one-shot local revision', async t => {

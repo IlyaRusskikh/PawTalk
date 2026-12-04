@@ -2,9 +2,10 @@ import { useEffect, useLayoutEffect, useRef, useState, type FormEvent } from 're
 import { t, useLanguage } from './i18n';
 import { Button } from './ui/Button';
 import type { ServerRecord } from './membership';
+import { TemporaryRelayOwnDeviceSync } from './TemporaryRelayOwnDeviceSync';
 
-export function TemporaryRelayEnrollment({ serverId, address, friendsAvailable }:
-  Pick<ServerRecord, 'serverId' | 'address'> & { friendsAvailable: boolean }) {
+export function TemporaryRelayEnrollment({ serverId, address, name, friendsAvailable }:
+  Pick<ServerRecord, 'serverId' | 'address' | 'name'> & { friendsAvailable: boolean }) {
   const [status, setStatus] = useState<'idle' | 'working' | 'roster-ready' | 'roster-pending' | 'unavailable'>('idle');
   const [canStartFirstContact, setCanStartFirstContact] = useState(false);
   const preview = window.desktop?.friendsRelayLocalEnrollmentPreview;
@@ -34,14 +35,17 @@ export function TemporaryRelayEnrollment({ serverId, address, friendsAvailable }
     }
   }
 
-  return <div>
-    <Button type="button" disabled={status === 'working'} onClick={() => void enroll()}>
-      {t('Подключить временный Relay')}
-    </Button>
-    {status === 'roster-ready' && <p role="status">{t('Допуск получен, реестр устройств подтверждён.')}</p>}
-    {status === 'roster-pending' && <p role="status">{t('Допуск получен. Актуальность реестра устройств пока не подтверждена.')}</p>}
-    {status === 'unavailable' && <p role="status">{t('Временный Relay недоступен для этой комнаты.')}</p>}
+  return <div className="form-fields">
+    <div>
+      <Button type="button" disabled={status === 'working'} onClick={() => void enroll()}>
+        {t('Подключить временный Relay')}
+      </Button>
+      {status === 'roster-ready' && <p role="status">{t('Допуск получен, реестр устройств подтверждён.')}</p>}
+      {status === 'roster-pending' && <p role="status">{t('Допуск получен. Актуальность реестра устройств пока не подтверждена.')}</p>}
+      {status === 'unavailable' && <p role="status">{t('Временный Relay недоступен для этой комнаты.')}</p>}
+    </div>
     {status === 'roster-ready' && friendsAvailable && canStartFirstContact && <TemporaryRelayFirstContact serverId={serverId}/>}
+    {friendsAvailable && <TemporaryRelayOwnDeviceSync serverId={serverId} name={name}/>}
   </div>;
 }
 

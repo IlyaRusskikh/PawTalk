@@ -16,7 +16,7 @@ const { encodeOwnPresencePolicyEnvelope } = require('../electron/presence/dm-own
 const { createFriendsOwnPresenceProvider } = require('../electron/presence/friends-own-presence-provider.cjs');
 const { presencePublisherFrame } = require('../electron/presence/friends-presence-publisher.cjs');
 const { dispatchFriendsOwnPresence } = require('../electron/presence/friends-own-presence-dispatch.cjs');
-const { createDMOwnDeviceBootstrap } = require('../electron/dm-own-device-bootstrap.cjs');
+const { createDMOwnDeviceBootstrap, ownDeviceSignalState } = require('../electron/dm-own-device-bootstrap.cjs');
 const { createNativeFriendsOwnDeviceBootstrapWorker } = require('../electron/friends-native-own-device-bootstrap.cjs');
 const { registerFriendsOwnDeviceRelayIPC } = require('../electron/friends-own-device-relay-ipc.cjs');
 const { readOwnDeviceRelayChoice, retainOwnDeviceRelayChoice } = require('../electron/friends-own-device-relay-choice.cjs');
@@ -25,7 +25,8 @@ const { DMRosterCheckpointStore } = require('../electron/dm-roster-checkpoint-st
 const { DMRosterReader } = require('../electron/dm-roster-reader.cjs');
 const { createDMSignalBinding, provisionDMSignalPreKeys } = require('../electron/dm-signal-binding.cjs');
 const { DMTransactionalState } = require('../electron/dm-transactional-state.cjs');
-const { createFriendsOwnDeviceSyncAuthority, readOwnDeviceSyncAuthority } = require('../electron/friends-own-device-sync-authority.cjs');
+const { createFriendsOwnDeviceSyncAuthority, readOwnDeviceSyncAuthority, issueTemporaryOwnDeviceSyncCapability } =
+  require('../electron/friends-own-device-sync-authority.cjs');
 const { FriendsRelayAdmissions } = require('../electron/friends-relay-admissions.cjs');
 const { FriendsPairStore } = require('../electron/friends-pair-store.cjs');
 const { acceptedFriendsEpisode } = require('../electron/friends-accepted-episode.cjs');
@@ -239,8 +240,7 @@ async function httpsMailbox(input, context, connect) {
   }
 }
 
-async function establish({ api, writer, replica, clock, exchangePreKey, bootstrap }) {
-  if (bootstrap) return bootstrap();
+async function provisionOwnDeviceBundle({ api, replica, clock, exchangePreKey }) {
   const local = await replica.storage.transaction(tx => readFriendsSignalIdentity(api, tx, replica.local));
   assert.ok(local?.privateKey);
   const oneTime = api.PrivateKey.generate();
@@ -263,8 +263,13 @@ async function establish({ api, writer, replica, clock, exchangePreKey, bootstra
     signedPreKeySignature: enc(signedSignature), ecPreKeyId: 21, ecPreKeyPublic: enc(ecPublic.serialize()),
     pqPreKeyId: 23, pqPreKeyPublic: enc(pqPublic.serialize()), pqPreKeySignature: enc(pqSignature),
   };
-  const bundle = exchangePreKey ? await exchangePreKey(publication)
+  return exchangePreKey ? exchangePreKey(publication)
     : api.PreKeyBundle.new(local.registrationId, 1, 21, ecPublic, 22, signedPublic, signedSignature, identity, 23, pqPublic, pqSignature);
+}
+
+async function establish({ api, writer, replica, clock, exchangePreKey, bootstrap }) {
+  if (bootstrap) return bootstrap();
+  const bundle = await provisionOwnDeviceBundle({ api, replica, clock, exchangePreKey });
   const bind = (party, peer) => createDMSignalBinding({ api, local: party.local,
     peer: { ...peer.local, publicKey: api.PublicKey.deserialize(Buffer.from(peer.proof.signalPublicKey, 'base64url')) } });
   const forward = address(writer.local, replica.local);
@@ -282,6 +287,86 @@ async function establish({ api, writer, replica, clock, exchangePreKey, bootstra
   assert.deepEqual(await writer.storage.transaction(tx => outbound(tx).decryptMessage(reverse, reply)), initial);
   await assert.rejects(replica.storage.transaction(tx => inbound(tx).decryptMessage(forward, first, { requireFreshSession: true })),
     /requires a fresh Signal session/);
+}
+
+async function exerciseTemporaryOwnDevice({ api, writer, replica, mainDevice, ownDevice, profile, clock }) {
+  if (mainDevice.deviceId > ownDevice.deviceId) {
+    [mainDevice, ownDevice] = [ownDevice, mainDevice];
+    [writer, replica] = [replica, writer];
+  }
+  const expiresAtMs = clock() + 40_000;
+  const route = { relayId: id(), generationId: id() };
+  const makeCapability = (party, peer, peerDevice, role, fields = {}) => {
+    const capability = issueTemporaryOwnDeviceSyncCapability({ api, profileId: profile.profileId, deviceId: party.local.deviceId, role,
+      peerDevice: { deviceId: peerDevice.deviceId, deviceKey: peerDevice.deviceKey, rosterHead: party.rosterHead, expiresAtMs },
+      transport: { route: { ...route, ...fields.route } },
+      permission: { rosterHead: party.rosterHead, routeRevision: fields.routeRevision ?? 1, expiresAtMs, peerSignalProof: peer.proof },
+      clock, requireCurrent: () => true, withCurrent: work => work(() => true) });
+    assert.ok(capability);
+    return capability;
+  };
+  const writerSend = makeCapability(writer, replica, ownDevice, 'sender');
+  const writerReceive = makeCapability(writer, replica, ownDevice, 'recipient');
+  const replicaSend = makeCapability(replica, writer, mainDevice, 'sender');
+  const replicaReceive = makeCapability(replica, writer, mainDevice, 'recipient');
+  const nextScope = { route: { generationId: id() } };
+  const successorSend = makeCapability(writer, replica, ownDevice, 'sender', nextScope);
+  const successorReceive = makeCapability(writer, replica, ownDevice, 'recipient', nextScope);
+  const renewedSend = makeCapability(writer, replica, ownDevice, 'sender', { routeRevision: 3 });
+  const renewedReceive = makeCapability(writer, replica, ownDevice, 'recipient', { routeRevision: 3 });
+  const bootstrap = (party, forward, reverse) => createDMOwnDeviceBootstrap({ api, storage: party.storage, forward, reverse, clock });
+  const initiator = bootstrap(writer, writerSend, writerReceive);
+  const responder = bootstrap(replica, replicaReceive, replicaSend);
+  assert.throws(() => bootstrap(writer, writerSend, successorReceive), /Invalid protected own-device Signal bootstrap/);
+  assert.throws(() => bootstrap(writer, writerSend, renewedReceive), /Invalid protected own-device Signal bootstrap/);
+  const makeSync = (party, capability) => createDMOwnDeviceSync({ api, storage: party.storage, capability, clock });
+  const sender = makeSync(writer, writerSend);
+  const receiver = makeSync(replica, replicaReceive);
+  const nickname = { operationId: randomBytes(16).toString('hex'), expectedRevision: 0, nickname: 'Confirmed temporary nickname',
+    expiresAtMs: expiresAtMs - 1000 };
+  assert.deepEqual(await sender.stageNickname(nickname), { status: 'unavailable' });
+  const bundle = await provisionOwnDeviceBundle({ api, replica, clock });
+  function mailbox(context) {
+    const messages = localMailbox(context);
+    messages.acceptAck();
+    const send = { ...messages.forSender, submit: (packet, guard) => messages.forSender.submit({ ...packet, ciphertext: Buffer.from(packet.ciphertext) }, guard),
+      async claimSignalPreKey(_attempt, { withSend }) { await withSend(() => {}); return { bundle, expiresAtMs }; } };
+    return { messages, send, receive: messages.forRecipient };
+  }
+  const forward = mailbox(writerSend.context);
+  const reverse = mailbox(replicaSend.context);
+  assert.deepEqual(await initiator.stage({ transport: forward.send, expiresAtMs: nickname.expiresAtMs }), { status: 'staged' });
+  assert.deepEqual(await initiator.sendPending({ transport: forward.send }), { status: 'retry' });
+  assert.deepEqual(await initiator.sendPending({ transport: forward.send }), { status: 'relay-accepted' });
+  assert.deepEqual(await responder.receive({ reference: forward.messages.reference(), transport: forward.receive }), { status: 'confirmation-staged' });
+  assert.deepEqual(await responder.sendPending({ transport: reverse.send }), { status: 'retry' });
+  assert.deepEqual(await responder.sendPending({ transport: reverse.send }), { status: 'relay-accepted' });
+  assert.deepEqual(await initiator.receive({ reference: reverse.messages.reference(), transport: reverse.receive }), { status: 'confirmed' });
+  const peerKey = readOwnDeviceSyncAuthority(writerSend).publicKey;
+  const signalBinding = createDMSignalBinding({ api, local: writer.local, peer: { ...replica.local, publicKey: peerKey } });
+  await writer.storage.transaction(async tx => {
+    assert.equal(await signalBinding(tx).hasCurrentSession(), false, 'public ratchet unaffected');
+    assert.equal(await signalBinding(ownDeviceSignalState(tx, writerSend.context)).hasCurrentSession(), true);
+    assert.equal(await signalBinding(ownDeviceSignalState(tx, successorSend.context)).hasCurrentSession(), false);
+    assert.equal(await signalBinding(ownDeviceSignalState(tx, renewedSend.context)).hasCurrentSession(), false);
+  });
+  assert.deepEqual(await bootstrap(writer, successorSend, successorReceive).status(), { status: 'none' });
+  assert.deepEqual(await bootstrap(writer, renewedSend, renewedReceive).status(), { status: 'none' });
+  assert.deepEqual(await sender.stageNickname(nickname), { status: 'staged', revision: 1 });
+  assert.deepEqual(await sender.sendPending({ transport: { ...forward.send, context: successorSend.context } }), { status: 'unavailable' });
+  assert.deepEqual(await sender.sendPending({ transport: forward.send }), { status: 'relay-accepted', revision: 1 });
+  assert.equal(forward.messages.submits.at(-1)[0], api.CiphertextMessageType.Whisper);
+  assert.deepEqual(await receiver.receive({ reference: forward.messages.reference(), transport: forward.receive }), { status: 'applied', acknowledged: true });
+  assert.deepEqual(await receiver.readNickname(), { status: 'ready', nickname: nickname.nickname, revision: 1 });
+  await writer.storage.close();
+  writer.storage = writer.open('open');
+  assert.equal((await bootstrap(writer, writerSend, writerReceive).status()).status, 'ready');
+  assert.deepEqual(await bootstrap(writer, successorSend, successorReceive).status(), { status: 'none' });
+  assert.deepEqual(await bootstrap(writer, renewedSend, renewedReceive).status(), { status: 'none' });
+  const successor = makeSync(writer, successorSend);
+  assert.deepEqual(await successor.stageNickname(nickname), { status: 'unavailable' });
+  assert.deepEqual(await successor.sendPending({ transport: forward.send }), { status: 'unavailable' });
+  console.log('PASS opaque temporary own-device Signal bootstrap and nickname; no ratchet reuse on new generation or reapproval');
 }
 
 function localMailbox(context, { reversePending = false } = {}) {
@@ -394,6 +479,10 @@ async function exercise() {
     const replica = await initializeParty({ name: 'replica', native, api, device: ownDevice, profile, proof, clock });
     parties.push(replica);
     assert.equal(writer.rosterHead, replica.rosterHead);
+    if (process.argv.includes('--temporary-room')) {
+      assert.equal(input, null);
+      return await exerciseTemporaryOwnDevice({ api, writer, replica, mainDevice, ownDevice, profile, clock });
+    }
     if (input) {
       assert.equal(profile.profileId, input.profileId);
       assert.equal(writer.rosterHead, input.rosterHead);

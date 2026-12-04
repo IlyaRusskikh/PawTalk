@@ -22,13 +22,36 @@ function exact(value, fields) {
 }
 
 function contextHash(context) {
-  const { profileId, senderDeviceId, recipientDeviceId, rosterHead, route, routeRevision, expiresAtMs } = context;
+  const { profileId, senderDeviceId, recipientDeviceId, rosterHead, route, temporaryRoom, routeRevision, expiresAtMs } = context;
+  if (temporaryRoom) return digest(JSON.stringify(['pawtalk-own-device-temporary-bootstrap-v1', profileId, senderDeviceId, recipientDeviceId,
+    rosterHead, temporaryRoom.relayId, temporaryRoom.generationId, routeRevision, expiresAtMs]));
   return digest(JSON.stringify([profileId, senderDeviceId, recipientDeviceId, rosterHead, route.relayId, route.generationId,
     route.origin, route.tlsFingerprint, routeRevision, expiresAtMs]));
 }
 
-function pairKey({ profileId, senderDeviceId, recipientDeviceId }) {
-  return [profileId, ...[senderDeviceId, recipientDeviceId].sort()].join('.');
+function temporaryOwnDeviceStateBinding({ temporaryRoom, rosterHead, routeRevision, expiresAtMs }) {
+  if (!temporaryRoom) return null;
+  const { relayId, generationId } = temporaryRoom;
+  return digest(JSON.stringify(['pawtalk-own-device-temporary-local-state-v1', relayId, generationId, rosterHead, routeRevision, expiresAtMs]));
+}
+
+function pairKey(context) {
+  const { profileId, senderDeviceId, recipientDeviceId } = context;
+  const temporary = temporaryOwnDeviceStateBinding(context);
+  return [profileId, ...[senderDeviceId, recipientDeviceId].sort(), ...(temporary ? [temporary] : [])].join('.');
+}
+
+// Separate only the Signal ratchet. The protected identity and the one-time
+// EC/PQ prekey consumption remain shared and transactional across routes.
+function ownDeviceSignalState(tx, context) {
+  const scope = temporaryOwnDeviceStateBinding(context);
+  if (!scope) return tx;
+  function access(method, namespace, key, ...args) {
+    return namespace === 'session' ? tx[method]('own-device-temp-signal-session', `${scope}.${key}`, ...args)
+      : tx[method](namespace, key, ...args);
+  }
+  return Object.freeze({ getState: (...args) => access('getState', ...args), putState: (...args) => access('putState', ...args),
+    insertState: (...args) => access('insertState', ...args), removeState: (...args) => access('removeState', ...args) });
 }
 
 function readPacket(packet, outgoing) {
@@ -94,7 +117,21 @@ async function writeBootstrap(tx, key, row) {
 // the pair's session until its direction-bound confirmation is complete.
 async function permitsEstablishedOwnDeviceSync(tx, context, peerPublicKey) {
   const row = await readBootstrap(tx, pairKey(context));
+  if (context.temporaryRoom) {
+    const binding = contextHash(context);
+    return Boolean(row?.ready && (row.forward === binding || row.reverse === binding) && row.peerSignalKey === digest(peerPublicKey.serialize()));
+  }
   return row === null || (row.ready && row.peerSignalKey === digest(peerPublicKey.serialize()));
+}
+
+function sameBootstrapRoute(left, right) {
+  if (left.temporaryRoom || right.temporaryRoom) {
+    // The temporary owner issues and retires the two directional revisions
+    // atomically. Both parties must derive the same local ratchet scope.
+    return !!left.temporaryRoom && !!right.temporaryRoom &&
+      temporaryOwnDeviceStateBinding(left) === temporaryOwnDeviceStateBinding(right);
+  }
+  return ['relayId', 'generationId', 'origin', 'tlsFingerprint'].every(field => left.route[field] === right.route[field]);
 }
 
 function addressOf(context, envelopeId) {
@@ -131,9 +168,7 @@ function createDMOwnDeviceBootstrap({ api, storage, forward, reverse, clock = Da
   if (forward.deviceId !== reverse.deviceId || forward.role === reverse.role || left.profileId !== right.profileId ||
       left.rosterHead !== right.rosterHead || left.senderDeviceId >= left.recipientDeviceId ||
       left.senderDeviceId !== right.recipientDeviceId ||
-      left.recipientDeviceId !== right.senderDeviceId || left.route.relayId !== right.route.relayId ||
-      left.route.generationId !== right.route.generationId || left.route.origin !== right.route.origin ||
-      left.route.tlsFingerprint !== right.route.tlsFingerprint || !a.publicKey.equals(b.publicKey)) throw invalid();
+      left.recipientDeviceId !== right.senderDeviceId || !sameBootstrapRoute(left, right) || !a.publicKey.equals(b.publicKey)) throw invalid();
   const initiator = forward.role === 'sender';
   const key = pairKey(left);
   const f = contextHash(left);
@@ -164,7 +199,7 @@ function createDMOwnDeviceBootstrap({ api, storage, forward, reverse, clock = Da
       const row = await readBootstrap(tx, key);
       if (row && (row.forward !== f || row.reverse !== r || row.initiator !== initiator || row.peerSignalKey !== peerSignalKey ||
           row.permissionExpiresAtMs !== maximumExpiry)) {
-        if (readRenewed && row.ready && row.initiator === initiator && row.peerSignalKey === peerSignalKey) {
+        if (readRenewed && !left.temporaryRoom && row.ready && row.initiator === initiator && row.peerSignalKey === peerSignalKey) {
           return work(tx, row, true);
         }
         // A replaced claim can only belong to a never-encrypted attempt: no
@@ -213,7 +248,7 @@ function createDMOwnDeviceBootstrap({ api, storage, forward, reverse, clock = Da
   async function binding(tx) {
     const registrationId = await readDMLocalSignalRegistration(tx, local);
     return createDMSignalBinding({ api, local: { ...local, registrationId },
-      peer: { profileId: local.profileId, deviceId: a.peerDeviceId, publicKey: a.publicKey } })(tx);
+      peer: { profileId: local.profileId, deviceId: a.peerDeviceId, publicKey: a.publicKey } })(ownDeviceSignalState(tx, left));
   }
 
   async function stage({ transport, expiresAtMs, signal } = {}) {
@@ -396,4 +431,4 @@ function createDMOwnDeviceBootstrap({ api, storage, forward, reverse, clock = Da
   return Object.freeze({ stage, sendPending, receive, status, plan });
 }
 
-module.exports = { createDMOwnDeviceBootstrap, permitsEstablishedOwnDeviceSync };
+module.exports = { createDMOwnDeviceBootstrap, permitsEstablishedOwnDeviceSync, temporaryOwnDeviceStateBinding, ownDeviceSignalState };

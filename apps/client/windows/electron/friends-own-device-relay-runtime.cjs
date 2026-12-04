@@ -10,13 +10,18 @@ const { readAdmittedOwnDeviceSyncPermission } = require('./friends-native-own-de
 const { createFriendsOwnDeviceSyncAuthority, readOwnDeviceSyncAuthority } = require('./friends-own-device-sync-authority.cjs');
 const { FriendsRelayAdmissions, readCurrentFriendsRelayAdmissionRecordFromTransaction } = require('./friends-relay-admissions.cjs');
 const { friendsRelayDeniedFromTransaction } = require('./friends-relay-policy.cjs');
+const { acquireNativeTemporaryOwnDeviceRelay } = require('./friends-native-temporary-own-device-relay.cjs');
+const { readTemporaryOwnDeviceSelection, acquireTemporaryOwnDeviceApproval, settleTemporaryOwnDeviceChoice } =
+  require('./friends-temporary-own-device-choice.cjs');
 
 const retryDelayMs = 5000;
 const idleDelayMs = 30000;
 const maxPassesBeforeRotation = 2;
+const sameRoom = (left, right) => left === right || !!left && !!right &&
+  ['serverId', 'authorityId', 'relayId', 'generationId'].every(field => left[field] === right[field]);
 
 function createFriendsOwnDeviceRelayRuntime({ withAccess, identity, devices, rosters, api, policy,
-  mayRun, presence, clock = Date.now, openTLS, openWorker = createNativeFriendsOwnDeviceBootstrapWorker, queryPresencePermission }) {
+  mayRun, presence, temporaryOwnDevice, clock = Date.now, openTLS, openWorker = createNativeFriendsOwnDeviceBootstrapWorker, queryPresencePermission }) {
   const publisherHandoff = typeof presence?.openPublisherExchange === 'function';
   const bootstrapDelayMs = ownDeviceBootstrapRetryCap(policy.packetTTL);
   const readyDelayMs = Math.min(publisherHandoff ? bootstrapDelayMs : idleDelayMs,
@@ -32,7 +37,8 @@ function createFriendsOwnDeviceRelayRuntime({ withAccess, identity, devices, ros
     if (!mayRun()) return 'unavailable';
     const state = statuses.get(keyFor(input));
     if (state?.admission?.lease.policySignal?.aborted) return 'unavailable';
-    return state?.revision === input.revision ? state.status : 'awaiting-permission';
+    return state && state.revision === input.revision && sameRoom(state.temporary?.temporaryRoom, input.temporaryRoom)
+      ? state.status : 'awaiting-permission';
   }
 
   async function supervise(access, lifecycle) {
@@ -74,16 +80,29 @@ function createFriendsOwnDeviceRelayRuntime({ withAccess, identity, devices, ros
       for (const peerDeviceId of roster.peers.sort()) {
         if (!live()) break;
         const choice = await readOwnDeviceRelayChoice(scope, peerDeviceId);
-        if (!choice.route) continue;
         const key = keyFor({ profileId, localDeviceId, peerDeviceId });
-        const admission = await acquireOwnDeviceRelayAdmission(scope, choice.route, clock);
-        candidates.push({ key, peerDeviceId, choice, roster, admission });
+        if (choice.route) {
+          const admission = await acquireOwnDeviceRelayAdmission(scope, choice.route, clock);
+          candidates.push({ key, peerDeviceId, choice, roster, admission });
+        } else if (temporaryOwnDevice) {
+          const choiceInput = { ...scope, deviceId: localDeviceId, peerDeviceId };
+          const selected = await readTemporaryOwnDeviceSelection(choiceInput);
+          if (!selected || selected.choice.status === 'closed') continue;
+          const { temporaryRoom, choice: temporaryChoice } = selected;
+          const offer = temporaryChoice.approval;
+          const expiresAtMs = Math.min(roster.expiresAtMs, offer?.permissionExpiresAtMs ?? 0);
+          const admission = offer?.rosterHead === roster.rosterHead && clock() < expiresAtMs
+            ? { revision: temporaryChoice.revision, expiresAtMs, lease: {} } : null;
+          candidates.push({ key, peerDeviceId, choice: temporaryChoice, roster, admission, publicChoice: choice,
+            temporary: { ...choiceInput, temporaryRoom } });
+        }
       }
       return candidates;
     }
 
     function matches(previous, next) {
       return previous?.choice.revision === next.choice.revision && previous.roster.rosterHead === next.roster.rosterHead &&
+        sameRoom(previous.temporary?.temporaryRoom, next.temporary?.temporaryRoom) &&
         previous.admission?.revision === next.admission?.revision && !previous.admission?.lease.policySignal?.aborted;
     }
 
@@ -92,7 +111,7 @@ function createFriendsOwnDeviceRelayRuntime({ withAccess, identity, devices, ros
       const previous = statuses.get(candidate.key);
       const failures = matches(previous, candidate) ? previous.failures ?? 0 : 0;
       let nextAt = Infinity;
-      if (presence && admission && status === 'ready') nextAt = clock() + readyDelayMs;
+      if (presence && !candidate.temporary && admission && status === 'ready') nextAt = clock() + readyDelayMs;
       if (admission && status !== 'ready') {
         const now = clock();
         if (Number.isSafeInteger(now) && now > 0) {
@@ -106,6 +125,75 @@ function createFriendsOwnDeviceRelayRuntime({ withAccess, identity, devices, ros
       statuses.set(candidate.key, { ...candidate, revision: choice.revision, status, nextAt, failures: Math.min(4, failures + 1) });
     }
 
+    async function openTemporary(candidate, workerSignal, current) {
+      const { choice, peerDeviceId, roster, temporary, publicChoice } = candidate;
+      const waiting = choice.status === 'waiting';
+      const protectedScope = { ...temporary, signal: workerSignal, requireCurrent: current };
+      const approval = await acquireTemporaryOwnDeviceApproval(protectedScope, { expectedRevision: choice.revision, allowWaiting: waiting, clock });
+      if (!approval) return null;
+      const withNoPublicRoute = work => retainOwnDeviceRelayChoice({ ...scope, signal: workerSignal, requireCurrent: current },
+        peerDeviceId, publicChoice, work);
+      const approved = Object.freeze({ ...approval, withCurrent: work => withNoPublicRoute(() => approval.withCurrent(work)) });
+      const { serverId, authorityId, relayId, generationId } = temporary.temporaryRoom;
+      const acquireRelay = temporaryOwnDevice.acquireRelay ?? acquireNativeTemporaryOwnDeviceRelay;
+      let relay;
+      let worker;
+      let opened = false;
+      try {
+        relay = await acquireRelay({ identity, devices, rosters, membership: temporaryOwnDevice.membership, storage, clock,
+          openTLS: temporaryOwnDevice.openTLS, serverId, profileId, deviceId: localDeviceId, peerDeviceId,
+          expected: { authorityId, relayId, generationId }, expectedRosterHead: roster.rosterHead,
+          signal: AbortSignal.any([workerSignal, approval.signal]), requireCurrent: () => current() && approval.requireCurrent() });
+        if (!relay || !current() || !approval.requireCurrent()) return null;
+        const signal = AbortSignal.any([workerSignal, approval.signal, relay.signal]);
+        const capability = async (role, { signal: operation }) => {
+          if (!current() || !approval.requireCurrent()) return null;
+          const localSignalProof = role === 'sender' ? await devices.issueSignalIdentityProof({
+            profileId, deviceId: localDeviceId, rosterProof: roster.proof, rosters, storage, api, clock, signal: operation,
+          }) : undefined;
+          if (role === 'sender' && !localSignalProof) return null;
+          return relay.acquireCapability(role, { approval: approved, api, localSignalProof, signal: operation });
+        };
+        if (waiting) {
+          worker = { async poll() {
+            try {
+              const send = await capability('sender', { signal });
+              const receive = send && await capability('recipient', { signal });
+              if (!receive || signal.aborted || !approval.requireCurrent()) return { status: 'awaiting-permission' };
+              const next = await withNoPublicRoute(() => settleTemporaryOwnDeviceChoice(protectedScope, {
+                expectedRevision: choice.revision, result: { status: 'active', digest: choice.digest, approval: choice.approval },
+              }));
+              if (next?.status === 'active') lifecycle.dirty = true;
+              return { status: next?.status === 'active' ? 'establishing' : 'unavailable' };
+            } catch {
+              return { status: signal.aborted ? 'unavailable' : 'awaiting-permission' };
+            }
+          }, async close() {} };
+        } else {
+          worker = await openWorker({ identity, devices, rosters, api, storage, clock,
+            packetTTL: policy.packetTTL, preKeyTTL: policy.preKeyTTL, signal,
+            selection: { profileId, deviceId: localDeviceId, peerDeviceId,
+              requireCurrent: () => current() && approval.requireCurrent(),
+              withCurrent: approved.withCurrent, temporary: { relayId, generationId, acquireCapability: capability } } });
+        }
+        if (!worker || signal.aborted) return null;
+        opened = true;
+        return { poll: () => worker.poll(), async close() {
+          approval.release();
+          relay.release();
+          await worker.close();
+        } };
+      } catch {
+        return null;
+      } finally {
+        if (!opened) {
+          approval.release();
+          relay?.release();
+          await worker?.close();
+        }
+      }
+    }
+
     async function open(candidate) {
       const { choice, peerDeviceId, roster } = candidate;
       const controller = new AbortController();
@@ -113,6 +201,11 @@ function createFriendsOwnDeviceRelayRuntime({ withAccess, identity, devices, ros
       const workerSignal = AbortSignal.any([signal, controller.signal, ...(policySignal ? [policySignal] : [])]);
       const current = () => live() && !workerSignal.aborted && clock() < roster.expiresAtMs &&
         clock() < candidate.admission.expiresAtMs;
+      if (candidate.temporary) {
+        const worker = await openTemporary(candidate, workerSignal, current);
+        if (!worker) controller.abort();
+        return worker && { candidate, controller, worker, passes: 0 };
+      }
       if (presence && !presenceProgress.has(candidate.key)) presenceProgress.set(candidate.key, {});
       const worker = await openWorker({ identity, devices, rosters, api, storage, clock, openTLS,
         packetTTL: policy.packetTTL, preKeyTTL: policy.preKeyTTL, signal: workerSignal, retainReadyChannels,
@@ -152,7 +245,7 @@ function createFriendsOwnDeviceRelayRuntime({ withAccess, identity, devices, ros
             observe(candidate, 'unavailable');
             return false;
           }
-          return presence || !matches(previous, candidate) || previous.status !== 'ready';
+          return (presence && !candidate.temporary) || !matches(previous, candidate) || previous.status !== 'ready';
         });
         const now = clock();
         const due = pending.filter(candidate => {
@@ -176,7 +269,7 @@ function createFriendsOwnDeviceRelayRuntime({ withAccess, identity, devices, ros
           }
           if (active) {
             active.passes++;
-            if (result?.status === 'ready' && !retainReadyChannels) {
+            if (result?.status === 'ready' && (next.temporary || !retainReadyChannels)) {
               after = active.candidate.peerDeviceId;
               await closeWorker();
             }

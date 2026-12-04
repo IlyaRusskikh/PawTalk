@@ -6,7 +6,7 @@ const { signatureFrame } = require('../../../../shared/framing.mjs');
 const { createDMSignalBinding, readDMLocalSignalRegistration } = require('./dm-signal-binding.cjs');
 const { readOwnDeviceSyncAuthority, readOwnDeviceSyncContext, sameOwnDeviceSyncContext } = require('./friends-own-device-sync-authority.cjs');
 const { captureFriendsHistoryTransferTextFromTransaction, readFriendsHistoryTransferRows } = require('./friends-history-transfer.cjs');
-const { permitsEstablishedOwnDeviceSync } = require('./dm-own-device-bootstrap.cjs');
+const { permitsEstablishedOwnDeviceSync, temporaryOwnDeviceStateBinding, ownDeviceSignalState } = require('./dm-own-device-bootstrap.cjs');
 const { createOwnSharedPinTransfer } = require('./dm-own-shared-pin.cjs');
 const { encodeOwnPresenceRequestEnvelope, encodeOwnPresenceConfirmation, encodeOwnPresenceActivityEnvelope,
   ownPresenceAuthorizationDigest } = require('./presence/dm-own-presence-policy-envelope.cjs');
@@ -48,7 +48,9 @@ function normalizeNickname(input) {
 }
 
 function contextDigest(context) {
-  const { profileId, senderDeviceId, recipientDeviceId, rosterHead, route, routeRevision } = context;
+  const { profileId, senderDeviceId, recipientDeviceId, rosterHead, route, temporaryRoom, routeRevision } = context;
+  if (temporaryRoom) return digest(signatureFrame('pawtalk-friends-own-device-temporary-nickname-v1', profileId, senderDeviceId, recipientDeviceId,
+    rosterHead, temporaryRoom.relayId, temporaryRoom.generationId, String(routeRevision), String(context.expiresAtMs)));
   return digest(signatureFrame('pawtalk-friends-own-device-nickname-v1', profileId, senderDeviceId, recipientDeviceId,
     rosterHead, route.origin, route.relayId, route.generationId, route.tlsFingerprint, String(routeRevision), String(context.expiresAtMs)));
 }
@@ -155,6 +157,8 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
       [history, sharedPin, presenceChange].filter(value => value !== undefined).length > 1) throw invalid();
   const { context, role, deviceId } = capability;
   const { profileId, senderDeviceId, recipientDeviceId } = context;
+  const temporary = temporaryOwnDeviceStateBinding(context);
+  if (temporary && (history !== undefined || sharedPin !== undefined || presenceChange !== undefined)) throw invalid();
   const presence = presenceChange !== undefined;
   const presenceRequest = presenceChange?.kind === 'request';
   const activity = presenceChange?.kind === 'activity';
@@ -196,7 +200,7 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
   const local = { profileId, deviceId };
   const key = pin ? pin.key : [profileId, senderDeviceId, recipientDeviceId, ...(historyScope ? [historyScope.peerId, historyScope.transferId] : []),
     ...(attachmentScope ? [attachmentScope.direction, attachmentScope.messageId] : []),
-    ...(groupedArchive ? ['gallery'] : [])].join('.');
+    ...(groupedArchive ? ['gallery'] : []), ...(temporary ? [temporary] : [])].join('.');
   const outbox = presence ? `own-presence-${presenceChange.kind}-outbox`
     : pin ? 'own-device-pin-outbox' : attachmentScope ? 'own-device-history-file-outbox' : historyScope ? 'own-device-history-outbox' : sent;
   const inbox = presence ? `own-presence-${presenceChange.kind}-inbox`
@@ -259,7 +263,7 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
   async function crypto(tx) {
     const registrationId = await readDMLocalSignalRegistration(tx, local);
     return createDMSignalBinding({ api, local: { ...local, registrationId },
-      peer: { profileId, deviceId: authority.peerDeviceId, publicKey: authority.publicKey } })(tx);
+      peer: { profileId, deviceId: authority.peerDeviceId, publicKey: authority.publicKey } })(ownDeviceSignalState(tx, context));
   }
 
   const delivery = storage.delivery(tx => {

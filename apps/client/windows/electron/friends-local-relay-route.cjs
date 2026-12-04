@@ -140,17 +140,18 @@ async function acquireTemporaryRoomRoute({ serverId, profileId, deviceId, identi
       return opened;
     }
     const claims = { fingerprint: tlsFingerprint, relayId, generationId, profileId, deviceId, rosterHead: signed.rosterHead };
-    async function signChallengeWith(signer, { socket, expected, challenge } = {}) {
+    async function signChallengeWith(signer, { socket, expected, challenge } = {}, withChoice = work => work()) {
       if (!requireCurrent() || !sockets.has(socket) || !expected ||
           !Object.entries(claims).every(([field, value]) => expected[field] === value)) return null;
       return signer.call(devices, { socket, expected: { ...claims, scopes: expected.scopes }, challenge, clock,
-        withCurrent: sign => withAuthority(guard => guard() && sockets.has(socket) && !socket.destroyed ? sign() : null) });
+        withCurrent: sign => withChoice(() =>
+          withAuthority(guard => guard() && sockets.has(socket) && !socket.destroyed ? sign() : null)) });
     }
     const signChallenge = input => signChallengeWith(devices.signRelayChallenge, input);
-    const ownDevice = ownDevicePeer && { ownDevicePeer, signOwnDeviceChallenge(input) {
+    const ownDevice = ownDevicePeer && { ownDevicePeer, signOwnDeviceChallenge(input, withChoice) {
       const { scopes } = input?.expected ?? {};
       if (scopes !== 16 && scopes !== 32) return null;
-      return signChallengeWith(devices.signRelayOwnDeviceChallenge, input);
+      return signChallengeWith(devices.signRelayOwnDeviceChallenge, input, withChoice);
     } };
     return Object.freeze({ ...checked, openTLS: openRouteTLS, signChallenge, ...ownDevice });
   } catch {

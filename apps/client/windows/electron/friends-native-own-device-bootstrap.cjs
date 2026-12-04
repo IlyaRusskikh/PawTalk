@@ -33,9 +33,11 @@ function ownDeviceBootstrapRetryCap(packetTTL) {
 async function createNativeFriendsOwnDeviceBootstrapWorker({ identity, devices, rosters, api, storage,
   selection, packetTTL, preKeyTTL, sharedPinPolicy, presencePolicy, presenceProgress = {}, retainReadyChannels = false,
   signal: lifetime, clock = Date.now, openTLS } = {}) {
-  const { profileId, deviceId, peerDeviceId, requireCurrent, withCurrent } = selection ?? {};
-  const route = readPrivateContactCardRoutes([selection?.route])?.[0];
-  if (!route || ![profileId, deviceId, peerDeviceId, route.generationId].every(isId) || deviceId === peerDeviceId ||
+  const { profileId, deviceId, peerDeviceId, requireCurrent, withCurrent, temporary } = selection ?? {};
+  const route = temporary ? null : readPrivateContactCardRoutes([selection?.route])?.[0];
+  if ((!route && !temporary) || ![profileId, deviceId, peerDeviceId].every(isId) || deviceId === peerDeviceId ||
+      (temporary ? selection.route !== undefined || ![temporary.relayId, temporary.generationId].every(isId) ||
+        typeof temporary.acquireCapability !== 'function' || !!sharedPinPolicy || !!presencePolicy : !isId(route.generationId)) ||
       typeof requireCurrent !== 'function' || typeof withCurrent !== 'function' || !positive(packetTTL) || !positive(preKeyTTL) ||
       typeof identity?.get !== 'function' || typeof devices?.get !== 'function' ||
       typeof devices?.signSignalPreKeyPublication !== 'function' || typeof storage?.transaction !== 'function' ||
@@ -47,13 +49,22 @@ async function createNativeFriendsOwnDeviceBootstrapWorker({ identity, devices, 
   const withCurrentRoute = action => withCurrent(() => live() ? action() : null);
   if (!live() || (await identity.get())?.profileId !== profileId ||
       (await devices.get(profileId))?.deviceId !== deviceId || !live()) return null;
-  const admissions = new FriendsRelayAdmissions({ storage, profileId, clock });
+  const admissions = route && new FriendsRelayAdmissions({ storage, profileId, clock });
   const [initiator, responder] = [deviceId, peerDeviceId].sort();
   const localInitiates = deviceId === initiator;
   const forwardRole = localInitiates ? 'sender' : 'recipient';
   const reverseRole = localInitiates ? 'recipient' : 'sender';
 
   function resolver(role, senderDeviceId, recipientDeviceId) {
+    if (temporary) return async () => {
+      const capability = await temporary.acquireCapability(role, { signal });
+      const { context } = capability ?? {};
+      if (!live() || !readOwnDeviceSyncAuthority(capability)?.temporaryTransport || capability.role !== role ||
+          capability.deviceId !== deviceId || context.profileId !== profileId ||
+          context.senderDeviceId !== senderDeviceId || context.recipientDeviceId !== recipientDeviceId ||
+          context.temporaryRoom?.relayId !== temporary.relayId || context.temporaryRoom?.generationId !== temporary.generationId) return null;
+      return capability;
+    };
     const readPermission = createAdmittedOwnDeviceSyncPermissionReader({ identity, devices, rosters, api, storage, admissions,
       profileId, deviceId, role, senderDeviceId, recipientDeviceId, route, requireCurrent: live, withCurrentRoute, openTLS, clock });
     const authority = createFriendsOwnDeviceSyncAuthority({ identity, devices, rosters, api, readPermission, clock });
@@ -84,8 +95,12 @@ async function createNativeFriendsOwnDeviceBootstrapWorker({ identity, devices, 
   async function connect() {
     // Both lookups may publish our current Signal identity while waiting for
     // the other device. Unavailable proof never opens an application socket.
-    const forward = await readForward();
-    const reverse = await readReverse();
+    // On a temporary room the sender lookup publishes this device's proof.
+    // Do it first on both devices, even on the lexicographic responder.
+    const reverseFirst = temporary && !localInitiates;
+    const first = await (reverseFirst ? readReverse : readForward)();
+    const second = await (reverseFirst ? readForward : readReverse)();
+    const [forward, reverse] = reverseFirst ? [second, first] : [first, second];
     if (!forward || !reverse || !live()) return null;
     const engine = createDMOwnDeviceBootstrap({ api, storage, forward, reverse, clock });
     active = { engine, forward, reverse, cursor: null, references: [] };
@@ -147,9 +162,36 @@ async function createNativeFriendsOwnDeviceBootstrapWorker({ identity, devices, 
     }
   }
 
+  async function publishPreKey({ inbound, rosterHead, expiresAtMs, authority, withGrant, pool }) {
+    const pending = await withGrant(requireLive => {
+      const nowMs = clock();
+      return prepareFriendsSignalPreKey({ api, storage, profileId, deviceId, ...pool, rosterHead,
+        expiresAtMs: Math.min(expiresAtMs, deadlineAfter(nowMs, preKeyTTL)), nowMs,
+        requireCurrent: requireLive, slot: ownPreKeySlot });
+    });
+    if (!pending) return false;
+    if (pending.published) return true;
+    const { fields } = pending;
+    const remains = current => current() && clock() < fields.expiresAtMs;
+    const proof = await devices.signSignalPreKeyPublication(fields,
+      work => withGrant(current => remains(current) ? work(current) : null));
+    if (!proof) return false;
+    await inbound.publishSignalPreKey(proof, { signal, withSend: start => authority.withCurrent(() => {
+      if (live() && clock() < fields.expiresAtMs) start();
+    }) });
+    return await withGrant(current => markFriendsSignalPreKeyPublished({ storage, ...pool, fields,
+      slot: ownPreKeySlot, requireCurrent: () => remains(current) })) === true;
+  }
+
   async function publish({ forward, inbound }) {
     const { rosterHead, expiresAtMs } = forward.context;
     const authority = readOwnDeviceSyncAuthority(forward);
+    if (temporary) {
+      const pool = authority.temporaryTransport?.preKeyScope;
+      if (!pool) return false;
+      const withGrant = work => authority.withCurrent(() => work(() => live() && authority.holdsCurrent()));
+      return publishPreKey({ inbound, rosterHead, expiresAtMs, authority, withGrant, pool });
+    }
     const lease = await acquireNativeFriendsRequestRoute({ identity, devices, rosters, storage, route,
       profileId, localDeviceId: deviceId, receive: true, requireCurrent: live, signal, clock });
     if (!lease) return false;
@@ -159,25 +201,8 @@ async function createNativeFriendsOwnDeviceBootstrapWorker({ identity, devices, 
         const valid = () => live() && current() && authority.current();
         return valid() ? work(valid) : null;
       }));
-      const authorityId = lease.authorityId;
-      const pending = await withGrant(requireLive => {
-        const nowMs = clock();
-        return prepareFriendsSignalPreKey({ api, storage, profileId, deviceId, route, authorityId, rosterHead,
-          expiresAtMs: Math.min(expiresAtMs, lease.expiresAtMs, deadlineAfter(nowMs, preKeyTTL)), nowMs,
-          requireCurrent: requireLive, slot: ownPreKeySlot });
-      });
-      if (!pending) return false;
-      if (pending.published) return true;
-      const { fields } = pending;
-      const remains = current => current() && clock() < fields.expiresAtMs;
-      const proof = await devices.signSignalPreKeyPublication(fields,
-        work => withGrant(current => remains(current) ? work(current) : null));
-      if (!proof) return false;
-      await inbound.publishSignalPreKey(proof, { signal, withSend: start => authority.withCurrent(() => {
-        if (live() && clock() < fields.expiresAtMs) start();
-      }) });
-      return await withGrant(current => markFriendsSignalPreKeyPublished({ storage, route, authorityId, fields,
-        slot: ownPreKeySlot, requireCurrent: () => remains(current) })) === true;
+      return await publishPreKey({ inbound, rosterHead, expiresAtMs: Math.min(expiresAtMs, lease.expiresAtMs),
+        authority, withGrant, pool: { route, authorityId: lease.authorityId } });
     } finally {
       lease.release();
     }

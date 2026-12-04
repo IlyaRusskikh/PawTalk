@@ -8,6 +8,7 @@ const { createFriendsSignalPreKeyBundle } = require('./friends-signal-prekey-bun
 const { friendsProfileIdForRoot } = require('./friends-root-public.cjs');
 
 const authorities = new WeakMap();
+const temporaryContexts = new WeakSet();
 const identifier = /^[a-f0-9]{64}(?![\s\S])/;
 const isId = value => typeof value === 'string' && identifier.test(value);
 const positive = value => Number.isSafeInteger(value) && value > 0;
@@ -15,6 +16,7 @@ const contextFields = ['profileId', 'senderDeviceId', 'recipientDeviceId', 'rost
 const routeFields = ['relayId', 'generationId', 'origin', 'tlsFingerprint'];
 
 function readOwnDeviceSyncContext(value) {
+  if (temporaryContexts.has(value)) return value;
   if (!value || typeof value !== 'object' || Reflect.ownKeys(value).length !== contextFields.length ||
       contextFields.some(key => !Object.hasOwn(value, key))) return null;
   const { profileId, senderDeviceId, recipientDeviceId, rosterHead, routeRevision, expiresAtMs } = value;
@@ -25,6 +27,12 @@ function readOwnDeviceSyncContext(value) {
 }
 
 function sameOwnDeviceSyncContext(left, right) {
+  if (temporaryContexts.has(left) || temporaryContexts.has(right)) {
+    return temporaryContexts.has(left) && temporaryContexts.has(right) &&
+      contextFields.every(field => field === 'route' || left[field] === right[field]) &&
+      left.temporaryRoom.relayId === right.temporaryRoom.relayId &&
+      left.temporaryRoom.generationId === right.temporaryRoom.generationId;
+  }
   return !!right?.route && contextFields.every(field => field === 'route' || left[field] === right[field]) &&
     routeFields.every(field => left.route[field] === right.route[field]);
 }
@@ -124,6 +132,7 @@ function issueTemporaryOwnDeviceSyncCapability({ profileId, deviceId, peerDevice
     senderDeviceId: role === 'sender' ? deviceId : device.deviceId,
     recipientDeviceId: role === 'recipient' ? deviceId : device.deviceId,
     temporaryRoom: Object.freeze({ relayId, generationId }) });
+  temporaryContexts.add(context);
   const capability = Object.freeze({ context, role, deviceId });
   // Prove the actual HTTP handoff runs inside this capability's existing
   // approval/roster gates without trying to acquire them again.

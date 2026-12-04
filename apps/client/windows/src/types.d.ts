@@ -337,6 +337,11 @@ interface Window {
       { status: 'unavailable' }>;
     revokeTemporaryFriendsInvite?(serverId: string, codeId: string): Promise<
       { status: 'revoked' | 'cancelled' | 'locked' | 'unavailable' | 'indeterminate' }>;
+    listTemporaryFriendsOwnDeviceSync?(serverId: string): Promise<
+      { status: 'ready'; devices: { deviceId: string; name: string | null; status: 'off' | 'waiting' | 'approved' | 'closing' }[] } |
+      { status: 'unavailable' | 'locked' }>;
+    changeTemporaryFriendsOwnDeviceSync?(serverId: string, peerDeviceId: string, action: 'approve' | 'revoke'): Promise<
+      { status: 'waiting' | 'approved' | 'closing' | 'closed' | 'unavailable' | 'locked' | 'cancelled' }>;
     previewFriendsRelayChoices?(text: string): Promise<FriendsRelayChoicePreview>;
     listFriendsRelaySelections?(cursor?: string | null): Promise<FriendsRelaySelectionPage>;
     listFriendsRelayCandidates?(peerId: string): Promise<FriendsRelayCandidateList>;

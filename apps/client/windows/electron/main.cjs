@@ -30,6 +30,7 @@ const { createFriendsFirstDeviceSetup } = require('./friends-first-device-setup.
 const { registerFriendsFirstDeviceSetupIPC } = require('./friends-first-device-setup-ipc.cjs');
 const { registerFriendsDeviceRosterIPC } = require('./friends-device-roster-ipc.cjs');
 const { registerFriendsOwnDeviceRelayIPC } = require('./friends-own-device-relay-ipc.cjs');
+const { registerTemporaryFriendsOwnDeviceSyncIPC } = require('./friends-temporary-own-device-ipc.cjs');
 const { createFriendsOwnDeviceRelayRuntime } = require('./friends-own-device-relay-runtime.cjs');
 const { createFriendsOwnPresenceProvider } = require('./presence/friends-own-presence-provider.cjs');
 const { createFriendsPresenceActivity } = require('./presence/friends-presence-activity.cjs');
@@ -502,7 +503,26 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
     captureForeground, identity, credentials, presencePolicy: presence?.profilePolicy });
   if (nativeSignal?.ownDeviceSync) ownDeviceRelay = createFriendsOwnDeviceRelayRuntime({
     withAccess: work => history.withOwnDeviceRelayAccess(profileId => relayDevice.get(profileId), work),
-    identity, devices: relayDevice, rosters: rosterReader, api: nativeSignal.api, policy: nativeSignal.ownDeviceSync, presence, mayRun: mayRead });
+    identity, devices: relayDevice, rosters: rosterReader, api: nativeSignal.api, policy: nativeSignal.ownDeviceSync, presence, mayRun: mayRead,
+    temporaryOwnDevice: { membership: membershipClient } });
+  if (nativeSignal?.ownDeviceSync) registerTemporaryFriendsOwnDeviceSyncIPC({
+    ipcMain, authorized, captureDocument: captureCurrentDocument, captureForeground, withSelectionAccess: withRelaySelection,
+    identity, devices: relayDevice, rosters: rosterReader, membership: membershipClient, deviceNames: credentials,
+    onChanged(peerDeviceId) { ownDeviceRelay?.wake(peerDeviceId); },
+    async confirmChoice({ action, deviceId, name }) {
+      const approve = action === 'approve';
+      const title = t(approve ? 'Подтвердить синхронизацию в комнате' : 'Остановить синхронизацию в комнате');
+      const result = await dialog.showMessageBox(win, {
+        type: 'question', title, message: t(approve
+          ? 'Разрешить защищённую синхронизацию с этим устройством до закрытия комнаты?'
+          : 'Закрыть синхронизацию с этим устройством в этой комнате?'),
+        detail: [name, t('ID устройства') + ' ' + deviceId].filter(Boolean).join('\n'),
+        buttons: [t('Отмена'), title], cancelId: 0, defaultId: 0, noLink: true,
+      });
+      await new Promise(resolve => setImmediate(resolve));
+      return result.response === 1;
+    },
+  });
   clearOwnPresenceReview = registerFriendsOwnPresenceReviewIPC({ ipcMain, authorized, captureDocument: captureCurrentDocument,
     captureForeground, captureAccess: access.capture, identity, devices: relayDevice, rosters: rosterReader, provider: presence });
   registerFriendsPresenceAssignmentIPC({ ipcMain, authorized, captureDocument: captureCurrentDocument,

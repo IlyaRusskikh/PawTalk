@@ -54,13 +54,14 @@ async function acquireNativeTemporaryOwnDeviceRelay({ peerDeviceId, ...options }
     const withCurrent = work => current() ? approval.withCurrent(() =>
       withAuthority(guard => current() && guard() ? work(() => current() && guard()) : null)) : null;
     const approvedDevices = Object.freeze({ signRelayOwnDeviceChallenge: input => current()
-      ? approval.withCurrent(() => current() ? lease.signOwnDeviceChallenge(input) : null)
-      : null });
+      ? lease.signOwnDeviceChallenge(input, work => approval.withCurrent(() => current() ? work() : null)) : null });
     if (await withCurrent(() => true) !== true) return null;
     const permission = await queryPermission(role, { localSignalProof, signal: activeSignal }, { current, withCurrent }, approvedDevices);
     if (permission?.routeRevision !== expectedRevision || permission.expiresAtMs !== permissionExpiresAtMs ||
         await withCurrent(() => true) !== true) return null;
-    const transport = Object.freeze({ route: lease.route, devices: approvedDevices, openTLS: lease.openTLS, signal: activeSignal, clock });
+    const preKeyScope = Object.freeze({ authorityId,
+      temporaryRoom: Object.freeze({ endpointId: lease.endpointId, relayId, generationId }) });
+    const transport = Object.freeze({ route: lease.route, preKeyScope, devices: approvedDevices, openTLS: lease.openTLS, signal: activeSignal, clock });
     return issueTemporaryOwnDeviceSyncCapability({ profileId, deviceId, peerDevice: lease.ownDevicePeer,
       role, transport, permission, requireCurrent: current, withCurrent, api, clock });
   }

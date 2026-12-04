@@ -77,6 +77,9 @@ contextBridge.exposeInMainWorld('desktop', {
   friendsRelayEnrollmentApply: token => ipcRenderer.invoke('friends-relay-enrollment-apply', token),
   friendsRelayLocalEnrollmentPreview: serverId => ipcRenderer.invoke('friends-relay-local-enrollment-preview', serverId),
   friendsRelayLocalEnrollmentApply: token => ipcRenderer.invoke('friends-relay-local-enrollment-apply', token),
+  listTemporaryFriendsOwnDeviceSync: serverId => ipcRenderer.invoke('friends-temporary-own-device-sync-list', serverId),
+  changeTemporaryFriendsOwnDeviceSync: (serverId, peerDeviceId, action) =>
+    ipcRenderer.invoke('friends-temporary-own-device-sync-change', serverId, peerDeviceId, action),
   friendsRelayInvitationPreview: code => ipcRenderer.invoke('friends-relay-invitation-preview', code),
   friendsRelayInvitationApply: token => ipcRenderer.invoke('friends-relay-invitation-apply', token),
   readFriendsHistory: (peerId, cursor = null) => ipcRenderer.invoke('friends-history-read', { peerId, cursor }),

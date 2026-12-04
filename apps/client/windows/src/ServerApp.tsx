@@ -1846,7 +1846,7 @@ export function ServerApp() {
               </Button></div>
               {onlineProtectedServer && <>
                 <TemporaryRelayEnrollment key={`${selected}:${record.address}`} serverId={selected}
-                  address={record.address} friendsAvailable={friendsAvailable}/>
+                  address={record.address} name={record.name} friendsAvailable={friendsAvailable}/>
                 <div><Button onClick={() => {
                   setOwnershipServer({ ...onlineProtectedServer, profileId: protectedState.profileId });
                   setModal('protected-ownership');
