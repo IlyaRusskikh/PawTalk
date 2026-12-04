@@ -49,6 +49,7 @@ func relayOperatorHTTPPath(value string) bool {
 	switch value {
 	case relayOperatorAccessPath, relayOperatorListPath, relayOperatorExpiryPath, relayOperatorIssuePath,
 		relayOperatorRevokePath, relayOperatorBanPath, relayOperatorStatusPath, relayOperatorHealthPath, relayOperatorAuditPath,
+		relayOperatorOwnDevicePairIssuePath, relayOperatorOwnDevicePairRevokePath,
 		relayInvitationListPath, relayInvitationMakePath, relayInvitationDropPath, relayModerationOfferPath, relayOperatorDetailsPath,
 		relayOperatorLifetimePath, relayOperatorLifetimeSetPath:
 		return true
@@ -70,6 +71,8 @@ func (handler *protectedRelayOperatorHTTP) ServeHTTP(w http.ResponseWriter, r *h
 	w.Header().Set("Cache-Control", "no-store")
 	if (r.URL.Path == relayOperatorHealthPath && handler.mailbox == nil) ||
 		(r.URL.Path == relayOperatorAuditPath && handler.gate.operations == nil) ||
+		((r.URL.Path == relayOperatorOwnDevicePairIssuePath || r.URL.Path == relayOperatorOwnDevicePairRevokePath) &&
+			!handler.gate.permanentOwnDevicePairAvailable()) ||
 		(relayOperatorInvitationPath(r.URL.Path) && handler.gate.invitePolicy == nil) {
 		http.NotFound(w, r)
 		return
@@ -130,7 +133,8 @@ func (handler *protectedRelayOperatorHTTP) ServeHTTP(w http.ResponseWriter, r *h
 		required |= relaypolicy.RelayOperatorUsersView
 	case relayOperatorExpiryPath:
 		required |= relaypolicy.RelayOperatorUsersManage
-	case relayOperatorIssuePath, relayOperatorRevokePath, relayOperatorBanPath, relayModerationOfferPath:
+	case relayOperatorIssuePath, relayOperatorRevokePath, relayOperatorBanPath, relayModerationOfferPath,
+		relayOperatorOwnDevicePairIssuePath, relayOperatorOwnDevicePairRevokePath:
 		required = relayOperatorMutationScopes
 	case relayInvitationListPath, relayInvitationMakePath, relayInvitationDropPath:
 		required = relayInvitationScopes
@@ -315,6 +319,8 @@ func (handler *protectedRelayOperatorHTTP) serve(w http.ResponseWriter, r *http.
 		result, err = handler.mutate(r, relayOperatorRevokeGrant)
 	case relayOperatorBanPath:
 		result, err = handler.mutate(r, relayOperatorSetBan)
+	case relayOperatorOwnDevicePairIssuePath, relayOperatorOwnDevicePairRevokePath:
+		result, err = handler.mutatePermanentOwnDevicePair(r, r.URL.Path == relayOperatorOwnDevicePairRevokePath)
 	case relayOperatorStatusPath:
 		result, err = handler.profileStatus(r)
 	case relayOperatorDetailsPath:

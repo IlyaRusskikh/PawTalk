@@ -94,12 +94,15 @@ func (runtime *relaySessionRuntime) ownDeviceRoster(ctx context.Context, tx memb
 		}
 		return relayTemporaryOwnDeviceRoster(ctx, transaction, runtime.store, scope, permission, now)
 	}
+	if err := requireRelayPermanentOwnDevicePair(ctx, tx, scope, permission); err != nil {
+		return relayRosterProof{}, err
+	}
 	return relayOwnDeviceRoster(ctx, tx, scope, permission, now)
 }
 
-// Only a qualified owner that has authenticated the independent sync approval
-// may call this inside relayAuthorityGate.change. No HTTP operation provisions
-// the lane or treats a signed roster as a request to grant it.
+// The protected permanent-pair operation calls this for both directions in
+// one authority mutation after authenticating the operator and both devices.
+// General Relay grant and roster operations never provision this lane.
 func storeRelayOwnDevicePermission(ctx context.Context, tx *sql.Tx, scope relaypolicy.FriendCodeScope, now time.Time,
 	expected int64, permission relayOwnDevicePermission) error {
 	if tx == nil || !validHexID(scope.RelayID, 64) || !validHexID(scope.GenerationID, 64) ||
