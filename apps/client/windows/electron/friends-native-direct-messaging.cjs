@@ -56,7 +56,7 @@ class SiblingIntentAuthorityLost extends Error {}
 
 // A protected observation can stage text without a Relay connection. An
 // online operation independently reauthorizes the exact offer and device pair.
-function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, attachments, interactive, profileExchange, textMutations, sharedPins,
+function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, attachments, interactive, profileExchange, textMutations, sharedPins, ownSharedUnpins,
   routeDisclosure, probeRelayCandidate, standbyText,
   requireCompleteTextRoster = false, enablePendingText = false, enableSiblingBootstrap = false,
   enableSiblingReceiptRecovery = false, enableReadReceipts = false, clock = Date.now,
@@ -1071,6 +1071,7 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
   const { outbox: primaryOutbox, ...textPort } = createNativeFriendsDirectOutbox({ api, devices, acquireRoute, textTTL, clock, requireCompleteTextRoster,
     ...(textMutations && { textMutations }),
     ...(sharedPins && { sharedPins }),
+    ...(ownSharedUnpins && { ownSharedUnpins }),
     ...(typeof attachments?.supportsRecoveryPeer === 'function' && { supportsFileRecovery: attachments.supportsRecoveryPeer }),
     ...(enablePendingText && { withPendingTextRoster: consent.withTextRoster }),
     ...(alternateDevices && { withAlternateSendTarget: alternateDevices.withSendTarget }),

@@ -6,6 +6,7 @@ const { readPrivateContactCardRoutes } = require('./friends-contact-card.cjs');
 const { createDMOwnDeviceBootstrap } = require('./dm-own-device-bootstrap.cjs');
 const { runApprovedOwnSharedPin } = require('./friends-own-shared-pin-provider.cjs');
 const { dispatchFriendsOwnRelationship } = require('./friends-own-relationship-dispatch.cjs');
+const { dispatchFriendsOwnSharedUnpin } = require('./friends-own-shared-unpin-dispatch.cjs');
 const { openOwnDeviceRelayMailbox } = require('./dm-own-device-relay-mailbox.cjs');
 const { createFriendsOwnDeviceSyncAuthority, readOwnDeviceSyncAuthority } = require('./friends-own-device-sync-authority.cjs');
 const { createAdmittedOwnDeviceSyncPermissionReader } = require('./friends-native-own-device-permission.cjs');
@@ -32,13 +33,13 @@ function ownDeviceBootstrapRetryCap(packetTTL) {
 // Main supplies the current independently selected route and both confirmed
 // device IDs. Nothing here derives a selection from a roster or an admission.
 async function createNativeFriendsOwnDeviceBootstrapWorker({ identity, devices, rosters, api, storage,
-  selection, packetTTL, preKeyTTL, sharedPinPolicy, presencePolicy, presenceProgress = {}, retainReadyChannels = false,
+  selection, packetTTL, preKeyTTL, sharedPinPolicy, sharedUnpinPolicy, sharedUnpinProgress, presencePolicy, presenceProgress = {}, retainReadyChannels = false,
   signal: lifetime, clock = Date.now, openTLS } = {}) {
   const { profileId, deviceId, peerDeviceId, requireCurrent, withCurrent, temporary } = selection ?? {};
   const route = temporary ? null : readPrivateContactCardRoutes([selection?.route])?.[0];
   if ((!route && !temporary) || ![profileId, deviceId, peerDeviceId].every(isId) || deviceId === peerDeviceId ||
       (temporary ? selection.route !== undefined || ![temporary.relayId, temporary.generationId].every(isId) ||
-        typeof temporary.acquireCapability !== 'function' || !!sharedPinPolicy || !!presencePolicy : !isId(route.generationId)) ||
+        typeof temporary.acquireCapability !== 'function' || !!sharedPinPolicy || !!sharedUnpinPolicy || !!presencePolicy : !isId(route.generationId)) ||
       typeof requireCurrent !== 'function' || typeof withCurrent !== 'function' || !positive(packetTTL) || !positive(preKeyTTL) ||
       typeof identity?.get !== 'function' || typeof devices?.get !== 'function' ||
       typeof devices?.signSignalPreKeyPublication !== 'function' || typeof storage?.transaction !== 'function' ||
@@ -174,6 +175,19 @@ async function createNativeFriendsOwnDeviceBootstrapWorker({ identity, devices, 
               await sharedPinPolicy.onResult?.({ context: capability.context, role: capability.role, result });
             }
           } catch { /* An optional scoped application operation cannot restart own-device setup. */ }
+        }
+      }
+      if (sharedUnpinProgress && typeof sharedUnpinPolicy?.authorizeEpisode === 'function') {
+        try {
+          await dispatchFriendsOwnSharedUnpin({ api, storage,
+            sender: localInitiates ? session.forward : session.reverse, recipient: localInitiates ? session.reverse : session.forward,
+            signal, requireCurrent: () => live() && session === active, openTransport, progress: sharedUnpinProgress, packetTTL, clock,
+            authorizeEpisode: sharedUnpinPolicy.authorizeEpisode });
+        } catch (error) {
+          if (error?.code === 'DM_RELAY_MAILBOX_DENIED') {
+            disconnect();
+            return awaitingPermission;
+          }
         }
       }
       return ready;

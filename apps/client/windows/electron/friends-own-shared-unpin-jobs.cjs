@@ -5,7 +5,7 @@ const { acceptedFriendsEpisode } = require('./friends-accepted-episode.cjs');
 
 const namespace = 'friends-own-shared-unpin-jobs';
 const maxJobs = 64;
-const maxBytes = maxJobs * 1200 + 512;
+const maxBytes = maxJobs * 1450 + 512;
 const isId = value => typeof value === 'string' && value.length === 64 && /^[0-9a-f]{64}$/.test(value);
 const isTime = value => Number.isSafeInteger(value) && value > 0;
 const exact = (input, fields) => input && typeof input === 'object' &&
@@ -40,20 +40,35 @@ function operationId(approval, eventId) {
 }
 
 function readJob(input, profileId) {
+  const expectedReceipt = input?.expectedReceipt;
   if (!exact(input, ['approval', 'peerId', 'episodeId', 'friendSinceMs', 'pairRevision', 'authorProfileId', 'messageId',
-    'eventId', 'operationId', 'createdAtMs', 'expiresAtMs'])) throw invalid();
+    'eventId', 'operationId', 'createdAtMs', 'expiresAtMs', ...(expectedReceipt !== undefined ? ['expectedReceipt'] : [])])) throw invalid();
   const approval = readApproval(input.approval);
   const { peerId, episodeId, friendSinceMs, pairRevision, authorProfileId, messageId, eventId, createdAtMs, expiresAtMs } = input;
   if (approval?.profileId !== profileId || peerId === profileId || ![peerId, episodeId, messageId, eventId].every(isId) ||
       ![profileId, peerId].includes(authorProfileId) || ![friendSinceMs, pairRevision, createdAtMs, expiresAtMs].every(isTime) ||
       createdAtMs < friendSinceMs || expiresAtMs <= createdAtMs || expiresAtMs > approval.expiresAtMs ||
-      input.operationId !== operationId(approval, eventId)) throw invalid();
+      input.operationId !== operationId(approval, eventId) || (expectedReceipt !== undefined &&
+        (!exact(expectedReceipt, ['envelopeId', 'ciphertextDigest', 'expiresAtMs']) ||
+          ![expectedReceipt.envelopeId, expectedReceipt.ciphertextDigest].every(isId) || !isTime(expectedReceipt.expiresAtMs) ||
+          expectedReceipt.expiresAtMs <= createdAtMs || expectedReceipt.expiresAtMs > expiresAtMs))) throw invalid();
   return Object.freeze({ approval, peerId, episodeId, friendSinceMs, pairRevision, authorProfileId, messageId, eventId,
-    operationId: input.operationId, createdAtMs, expiresAtMs });
+    operationId: input.operationId, createdAtMs, expiresAtMs, ...(expectedReceipt !== undefined && { expectedReceipt: Object.freeze({
+      envelopeId: expectedReceipt.envelopeId, ciphertextDigest: expectedReceipt.ciphertextDigest, expiresAtMs: expectedReceipt.expiresAtMs,
+    }) }) });
 }
 
 function encode(jobs) {
   return Buffer.from(JSON.stringify({ version: 1, jobs }));
+}
+
+async function writeJobs(tx, profileId, jobs) {
+  if (!jobs.length) return tx.removeState(namespace, profileId);
+  const bytes = encode(jobs);
+  try {
+    if (bytes.length > maxBytes) throw invalid();
+    await tx.putState(namespace, profileId, bytes);
+  } finally { bytes.fill(0); }
 }
 
 async function readJobs(tx, profileId) {
@@ -104,14 +119,37 @@ async function enqueueOwnSharedUnpinJobFromTransaction(tx, { approval: input, pr
   });
   active.push(job);
   active.sort((left, right) => left.operationId < right.operationId ? -1 : 1);
-  const bytes = encode(active);
-  try {
-    if (bytes.length > maxBytes) throw invalid();
-    await tx.putState(namespace, profileId, bytes);
-  } finally {
-    bytes.fill(0);
-  }
+  await writeJobs(tx, profileId, active);
   return job;
+}
+
+async function pinOwnSharedUnpinReceiptFromTransaction(tx, { job, envelopeId, ciphertextDigest, expiresAtMs }) {
+  const { profileId } = job.approval;
+  const saved = await readJobs(tx, profileId);
+  const index = saved.findIndex(item => item.operationId === job.operationId);
+  if (index < 0 || JSON.stringify(saved[index]) !== JSON.stringify(job)) throw invalid();
+  const next = readJob({ ...job, expectedReceipt: { envelopeId, ciphertextDigest, expiresAtMs } }, profileId);
+  if (job.expectedReceipt && JSON.stringify(job) !== JSON.stringify(next)) throw invalid();
+  if (!job.expectedReceipt) {
+    saved[index] = next;
+    await writeJobs(tx, profileId, saved);
+  }
+}
+
+async function completeOwnSharedUnpinJobFromTransaction(tx, { approval: input, operationId: operation,
+  envelopeId, ciphertextDigest, eventId, expiresAtMs, nowMs, verifyCurrent }) {
+  const approval = readApproval(input);
+  if (!approval || !isTime(nowMs) || typeof verifyCurrent !== 'function' || approval.expiresAtMs <= nowMs) return false;
+  const jobs = await readJobs(tx, approval.profileId);
+  const index = jobs.findIndex(job => job.operationId === operation);
+  const job = jobs[index];
+  if (!job?.expectedReceipt || JSON.stringify(job.approval) !== JSON.stringify(approval) ||
+      job.createdAtMs > nowMs || job.expiresAtMs <= nowMs || job.eventId !== eventId ||
+      job.expectedReceipt.envelopeId !== envelopeId || job.expectedReceipt.ciphertextDigest !== ciphertextDigest ||
+      job.expectedReceipt.expiresAtMs !== expiresAtMs || expiresAtMs <= nowMs || !await verifyCurrent(job)) return false;
+  jobs.splice(index, 1);
+  await writeJobs(tx, approval.profileId, jobs);
+  return true;
 }
 
 // The caller must acquire the current approved pair before discovery and
@@ -125,4 +163,5 @@ async function listOwnSharedUnpinJobsFromTransaction(tx, { approval: input, nowM
   return saved.filter(job => job.createdAtMs <= nowMs && nowMs < job.expiresAtMs && JSON.stringify(job.approval) === binding);
 }
 
-module.exports = { readCurrentOwnSharedUnpinApproval, enqueueOwnSharedUnpinJobFromTransaction, listOwnSharedUnpinJobsFromTransaction };
+module.exports = { readCurrentOwnSharedUnpinApproval, enqueueOwnSharedUnpinJobFromTransaction, listOwnSharedUnpinJobsFromTransaction,
+  pinOwnSharedUnpinReceiptFromTransaction, completeOwnSharedUnpinJobFromTransaction };

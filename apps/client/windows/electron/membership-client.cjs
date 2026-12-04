@@ -2747,7 +2747,7 @@ class MembershipClient {
         local.profileId !== fresh.originalProfileId || session.expiresAt < body.validUntilMs) throw failure('RELAY_PREVIEW_EXPIRED');
     const signature = sign(null, prepared.frame, local.device).toString('base64url');
     const rawReceipt = await this.#relayOperatorRequest(connection, prepared.path, { ...body, signature }, current, signal);
-    const receipt = readPermanentOwnDevicePairOperatorReceipt(rawReceipt, prepared);
+    const receipt = readPermanentOwnDevicePairOperatorReceipt(rawReceipt, prepared, session);
     if (!receipt || (replaying && !sameRelayHostHead(receipt.head, fresh.head))) throw failure('INVALID_API_RESPONSE');
     return receipt;
   }

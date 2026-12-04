@@ -7,6 +7,7 @@ const { relayOperatorView, relayOperatorUsersView, relayOperatorUsersManage, rel
   hasScope, readRelayOperatorAccess, validHead } = require('./protected-relay-operator.cjs');
 
 const category = 'shared-unpin';
+const verifiedReceipts = new WeakMap();
 const maxConfirmationMs = 10 * 60_000;
 const operatorScopes = relayOperatorView | relayOperatorUsersView | relayOperatorUsersManage;
 const termFields = ['relayId', 'generationId', 'profileId', 'deviceIds', 'category', 'rosterHead',
@@ -119,16 +120,26 @@ function preparePermanentOwnDevicePairOperatorAction(access, review, operationId
   return Object.freeze({ path: 'own-device-pairs/' + action, body, frame, approvalDigest, expiresAtMs, revoke });
 }
 
-function readPermanentOwnDevicePairOperatorReceipt(input, prepared) {
+function readPermanentOwnDevicePairOperatorReceipt(input, prepared, pinnedSession) {
   if (!prepared || !exact(input, ['head', 'approvalDigest', 'revisions', 'expiresAtMs', 'revoked']) ||
       !validHead(input.head) || input.head.revision !== prepared.body.headRevision + 1 ||
       input.head.operation !== prepared.body.operationId || input.approvalDigest !== prepared.approvalDigest ||
       input.expiresAtMs !== prepared.expiresAtMs || input.revoked !== prepared.revoke) return null;
   const revisions = pair(input.revisions, time);
   if (!revisions || revisions[0] !== prepared.body.firstRevision + 1 || revisions[1] !== prepared.body.secondRevision + 1) return null;
-  return Object.freeze({ head: Object.freeze({ ...input.head }), approvalDigest: input.approvalDigest,
+  const receipt = Object.freeze({ head: Object.freeze({ ...input.head }), approvalDigest: input.approvalDigest,
     revisions, expiresAtMs: input.expiresAtMs, revoked: input.revoked });
+  if (pinnedSession !== undefined) {
+    let url;
+    try { url = new URL(pinnedSession.base); } catch { return receipt; }
+    if (url.protocol !== 'https:' || url.username || url.password || !hex(pinnedSession.fingerprint)) return receipt;
+    const { relayId, generationId, profileId, firstDeviceId, secondDeviceId, rosterHead, grantId, confirmUntilMs } = prepared.body;
+    verifiedReceipts.set(receipt, Object.freeze({ origin: url.origin, tlsFingerprint: pinnedSession.fingerprint,
+      relayId, generationId, profileId, deviceIds: Object.freeze([firstDeviceId, secondDeviceId]), rosterHead, grantId, confirmUntilMs }));
+  }
+  return receipt;
 }
 
 module.exports = { permanentOwnDevicePairDigest, preparePermanentOwnDeviceConfirmation,
-  preparePermanentOwnDevicePairOperatorAction, readPermanentOwnDevicePairOperatorReceipt };
+  preparePermanentOwnDevicePairOperatorAction, readPermanentOwnDevicePairOperatorReceipt,
+  readPinnedPermanentOwnDevicePairReceipt: receipt => verifiedReceipts.get(receipt) ?? null };

@@ -36,6 +36,10 @@ type ownDeviceRelayTestFixture struct {
 }
 
 func newOwnDeviceRelayTestFixture(t *testing.T, ctx context.Context, maxSessions int) ownDeviceRelayTestFixture {
+	return newOwnDeviceRelayFixture(t, ctx, maxSessions, true)
+}
+
+func newOwnDeviceRelayFixture(t *testing.T, ctx context.Context, maxSessions int, seedLegacyPermission bool) ownDeviceRelayTestFixture {
 	t.Helper()
 	fixture := newRelayRosterTestFixture(t)
 	fixture.now = time.Now().UTC().Truncate(time.Millisecond)
@@ -121,8 +125,10 @@ func newOwnDeviceRelayTestFixture(t *testing.T, ctx context.Context, maxSessions
 				return err
 			}
 		}
-		if err := storeRelayOwnDevicePermission(ctx, tx, fixture.scope, fixture.now, 0, permission); err != nil {
-			return err
+		if seedLegacyPermission {
+			if err := storeRelayOwnDevicePermission(ctx, tx, fixture.scope, fixture.now, 0, permission); err != nil {
+				return err
+			}
 		}
 		if err := storeRelayDirectRoute(ctx, tx, fixture.scope, fixture.now, 0, relayDirectRoutePermission{
 			SenderID: permission.ProfileID, SenderDeviceID: permission.SenderDevice,
@@ -443,23 +449,43 @@ func (response *ownDeviceDropResponse) Write(data []byte) (int, error) {
 }
 
 func TestRelayOwnDeviceSyncNativeElectronHTTPS(t *testing.T) {
+	testRelayOwnDeviceSyncNativeElectronHTTPS(t, false)
+}
+
+func TestRelayOwnSharedUnpinNativeElectronHTTPS(t *testing.T) {
+	testRelayOwnDeviceSyncNativeElectronHTTPS(t, true)
+}
+
+func testRelayOwnDeviceSyncNativeElectronHTTPS(t *testing.T, sharedUnpin bool) {
+	t.Helper()
 	electron := os.Getenv("PAWTALK_TEST_SIGNAL_RELAY_ELECTRON")
 	if runtime.GOOS != "windows" || electron == "" {
 		t.Skip("requires the qualified Windows Electron and native encrypted storage fixture")
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 75*time.Second)
+	timeout := 75 * time.Second
+	maximumSessions := 48
+	if sharedUnpin {
+		timeout = 150 * time.Second
+		maximumSessions = 96
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), timeout)
 	defer cancel()
 	// The combined scenario retains earlier connection grants while testing both directions and storage reopens.
-	fixture := newOwnDeviceRelayTestFixture(t, ctx, 48)
+	fixture := newOwnDeviceRelayFixture(t, ctx, maximumSessions, !sharedUnpin)
 	fixture.base.gate.runtime.ownDeviceSync = true
 	permission := fixture.permission
 	reverse := permission
 	reverse.SenderDevice, reverse.RecipientDevice = permission.RecipientDevice, permission.SenderDevice
 	reverse.ExpiresMS = fixture.base.now.Add(90 * time.Second).UnixMilli()
-	if _, err := fixture.base.gate.change(ctx, strings.Repeat("f", 64), func(ctx context.Context, tx *sql.Tx) error {
-		return storeRelayOwnDevicePermission(ctx, tx, fixture.base.scope, fixture.base.now, 0, reverse)
-	}); err != nil {
-		t.Fatal(err)
+	var sharedUnpinPair any
+	if sharedUnpin {
+		permission, reverse, sharedUnpinPair = seedNativeSharedUnpinPair(t, ctx, fixture)
+	} else {
+		if _, err := fixture.base.gate.change(ctx, strings.Repeat("f", 64), func(ctx context.Context, tx *sql.Tx) error {
+			return storeRelayOwnDevicePermission(ctx, tx, fixture.base.scope, fixture.base.now, 0, reverse)
+		}); err != nil {
+			t.Fatal(err)
+		}
 	}
 	// The separate Electron process uses real time. Once the fixture is
 	// seeded, both server clocks must advance for each fresh TLS challenge.
@@ -518,6 +544,7 @@ func TestRelayOwnDeviceSyncNativeElectronHTTPS(t *testing.T) {
 		"reverseRouteRevision": reverse.Revision, "reverseExpiresAtMs": reverse.ExpiresMS,
 		"grantId": permission.GrantID, "ownDevicePreKey": true,
 		"writerSeed": hex.EncodeToString(fixture.writer.Seed()), "replicaSeed": hex.EncodeToString(fixture.replica.Seed()),
+		"sharedUnpinPair": sharedUnpinPair,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -529,9 +556,69 @@ func TestRelayOwnDeviceSyncNativeElectronHTTPS(t *testing.T) {
 	command := exec.CommandContext(ctx, electron, script, "--relay-https")
 	command.Stdin = bytes.NewReader(input)
 	output, err := command.CombinedOutput()
+	if sharedUnpin {
+		if err != nil || !bytes.Contains(output, []byte("PASS qualified permanent shared unpin and applied receipt over pinned Go HTTPS")) ||
+			!submitLost.Load() || !reverseSubmitLost.Load() || !ackLost.Load() {
+			t.Fatalf("native protected shared-unpin lane: %v, forward loss=%v, reverse loss=%v, ACK loss=%v\n%s",
+				err, submitLost.Load(), reverseSubmitLost.Load(), ackLost.Load(), output)
+		}
+		t.Log(string(output))
+		return
+	}
 	if err != nil || !submitLost.Load() || !reverseSubmitLost.Load() || !ackLost.Load() || drainResponses.Load() != 2 || denyResponses.Load() != 1 {
 		t.Fatalf("native protected own-device lane: %v, submit response lost=%v, reverse submit response lost=%v, ACK response lost=%v, drain responses=%d, denied session probes=%d\n%s",
 			err, submitLost.Load(), reverseSubmitLost.Load(), ackLost.Load(), drainResponses.Load(), denyResponses.Load(), output)
 	}
 	t.Log(string(output))
+}
+
+func seedNativeSharedUnpinPair(t *testing.T, ctx context.Context, fixture ownDeviceRelayTestFixture) (relayOwnDevicePermission, relayOwnDevicePermission, any) {
+	t.Helper()
+	base := fixture.base
+	permission := fixture.permission
+	permission.ExpiresMS = base.now.Add(3 * time.Minute).UnixMilli()
+	devices := [2]string{permission.SenderDevice, permission.RecipientDevice}
+	keys := [2]ed25519.PrivateKey{fixture.writer, fixture.replica}
+	writerDirection := 0
+	if devices[0] > devices[1] {
+		devices[0], devices[1] = devices[1], devices[0]
+		keys[0], keys[1] = keys[1], keys[0]
+		writerDirection = 1
+	}
+	terms := relayPermanentOwnDeviceTerms{pair: relayPermanentOwnDevicePairKey{profile: permission.ProfileID, devices: devices},
+		category: relayPermanentOwnDevicePairCategory, rosterHead: permission.RosterHead, grant: permission.GrantID,
+		nonce: strings.Repeat("e", 64), expiresMS: permission.ExpiresMS, confirmUntilMS: base.now.Add(2 * time.Minute).UnixMilli()}
+	digest, err := terms.digest(base.scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var confirmations [2]string
+	for i, device := range devices {
+		frame, err := relayPermanentOwnDeviceConfirmationFrame(digest, device)
+		if err != nil {
+			t.Fatal(err)
+		}
+		confirmations[i] = b64.EncodeToString(ed25519.Sign(keys[i], frame))
+	}
+	previous, err := base.gate.authority.readStartupHead(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var approval relayPermanentOwnDeviceApproval
+	head, err := base.gate.change(ctx, strings.Repeat("f", 64), func(ctx context.Context, tx *sql.Tx) error {
+		var err error
+		approval, err = issueRelayPermanentOwnDevicePair(ctx, tx, base.scope, base.now, terms, confirmations, strings.Repeat("f", 64))
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// This native test joins the transactional issuer and both real transport
+	// directions. The operator HTTP envelope is checked by its separate test.
+	manifest := map[string]any{"previous": previous, "receipt": permanentOwnDevicePairReply(head, approval), "rootSeed": hex.EncodeToString(fixture.root.Seed()),
+		"confirmations": confirmations, "issuedAtMs": base.now.UnixMilli(), "terms": map[string]any{
+			"relayId": base.scope.RelayID, "generationId": base.scope.GenerationID, "profileId": permission.ProfileID,
+			"deviceIds": devices, "category": terms.category, "rosterHead": terms.rosterHead, "grantId": terms.grant, "nonce": terms.nonce,
+			"permissionRevisions": terms.revisions, "expiresAtMs": terms.expiresMS, "confirmUntilMs": terms.confirmUntilMS}}
+	return approval.permission(terms.pair, writerDirection), approval.permission(terms.pair, 1-writerDirection), manifest
 }

@@ -63,6 +63,7 @@ const { projectFileManifest } = require('../electron/dm-history-attachment.cjs')
 const { sealFriendsFile } = require('../electron/friends-file-crypto.cjs');
 const { friendsFileAAD, buildFriendsFileManifest } = require('../electron/friends-file-manifest.cjs');
 const { persistReceivedFriendsFile, saveReceivedFriendsFile } = require('../electron/friends-received-file-store.cjs');
+const { exerciseNativeSharedUnpin } = require('./dm-own-shared-unpin-native.cjs');
 
 const directory = mkdtempSync(path.join(tmpdir(), 'pawtalk-own-device-sync-'));
 const userData = path.join(directory, 'electron');
@@ -993,13 +994,14 @@ async function exercise() {
       const peerFor = party => party === writer ? ownDevice.deviceId : mainDevice.deviceId;
       const scopeFor = party => ({ storage: party.storage, profileId: profile.profileId, localDeviceId: party.local.deviceId,
         signal, requireCurrent: () => active });
-      const createWorker = async (party, selectedPeer = peerFor(party), sharedPinPolicy) => {
+      const createWorker = async (party, selectedPeer = peerFor(party), sharedPinPolicy, sharedUnpinPolicy) => {
         const store = party.storage;
         const scope = scopeFor(party);
         const choice = await readOwnDeviceRelayChoice(scope, peerFor(party));
         const requireCurrent = () => active && selected && store === party.storage;
         return createNativeFriendsOwnDeviceBootstrapWorker({ api, identity: { get: () => profile }, devices: party.devices,
-          rosters: party.rosters, storage: store, clock, signal, packetTTL: 15_000, preKeyTTL: 30_000, sharedPinPolicy,
+          rosters: party.rosters, storage: store, clock, signal, packetTTL: sharedUnpinPolicy ? 45_000 : 15_000, preKeyTTL: 30_000, sharedPinPolicy,
+          ...(sharedUnpinPolicy && { sharedUnpinPolicy, sharedUnpinProgress: {} }),
           selection: { profileId: profile.profileId, deviceId: party.local.deviceId, route: choice.route,
             peerDeviceId: selectedPeer, requireCurrent,
             withCurrent: work => requireCurrent() && heldSelection ?
@@ -1162,9 +1164,9 @@ async function exercise() {
           devicePrivateKey: ownDevice.privateKey });
         assert.deepEqual(await renewedProgress(changedSignalProof), { status: 'unavailable' });
         mailbox.resetAndLoseNextAnswers();
-        openEstablishedPinWorker = (party, policy) => {
+        openEstablishedPinWorker = (party, policy, unpinPolicy) => {
           selected = true;
-          return createWorker(party, peerFor(party), policy);
+          return createWorker(party, peerFor(party), policy, unpinPolicy);
         };
         console.log(`PASS protected Relay selection through native preload, then native worker PreKey/Whisper restart and Main supervisor ready resume (${workerOpens} worker TLS opens)`);
       } finally {
@@ -1173,6 +1175,13 @@ async function exercise() {
       }
     } : undefined;
     await establish({ api, writer, replica, clock, exchangePreKey, bootstrap });
+    if (input?.sharedUnpinPair) {
+      await exerciseNativeSharedUnpin({ manifest: input.sharedUnpinPair, owner: identity(input.sharedUnpinPair.rootSeed),
+        partyIdentity: identity(), writer, replica, context, clock, signal, openWorker: openEstablishedPinWorker,
+        openReceiver: async () => openOwnDeviceRelayMailbox({ capability: await acquire(replicaAuthority, 'recipient'),
+          devices: replica.devices, openTLS: rawControlTLS, signal }) });
+      return;
+    }
     if (presenceActivity) {
       // Three independent native stores on one signed roster. The mailbox and
       // grants are fixture-scoped; no external contact or live Relay is claimed.

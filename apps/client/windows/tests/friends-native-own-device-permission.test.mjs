@@ -20,6 +20,17 @@ import { beginTemporaryOwnDeviceChoice, readTemporaryOwnDeviceSelection } from '
 import { changeOwnDeviceRelayChoice, readOwnDeviceRelayChoice, readOwnDeviceRelayRoster } from '../electron/friends-own-device-relay-choice.cjs';
 import { createFriendsOwnDeviceRelayRuntime } from '../electron/friends-own-device-relay-runtime.cjs';
 import { changeFriendsRelayDenylist } from '../electron/friends-relay-policy.cjs';
+import { applyReviewedOwnSharedUnpinApproval, readOwnSharedUnpinSourceApproval } from '../electron/friends-own-shared-unpin-approval.cjs';
+import { readCurrentOwnSharedUnpinGrantFromTransaction } from '../electron/friends-own-shared-unpin-approval.cjs';
+import { permanentOwnDevicePairDigest, preparePermanentOwnDeviceConfirmation, preparePermanentOwnDevicePairOperatorAction,
+  readPermanentOwnDevicePairOperatorReceipt } from '../electron/friends-permanent-own-device-pair.cjs';
+import { createOwnSharedUnpinTransfer, listOwnSharedUnpinReceiptsFromTransaction } from '../electron/dm-own-shared-unpin.cjs';
+import { enqueueOwnSharedUnpinJobFromTransaction, listOwnSharedUnpinJobsFromTransaction } from '../electron/friends-own-shared-unpin-jobs.cjs';
+import { FriendsPairStore } from '../electron/friends-pair-store.cjs';
+import { preparePrivateFriendRequest, preparePrivateFriendResolution, verifyPrivateFriendRequest } from '../electron/friends-request-proof.cjs';
+import { saveFriendsRelationshipRequestFromTransaction, saveFriendsRelationshipAcceptanceFromTransaction } from '../electron/friends-relationship-proof.cjs';
+import { newSharedPinChange } from '../electron/dm-shared-pin.cjs';
+import { readSharedPinWinner, settleSharedPin, stageOwnSharedPin } from '../electron/dm-shared-pin-state.cjs';
 
 function keyPair() {
   const { privateKey, publicKey } = generateKeyPairSync('ed25519');
@@ -27,7 +38,7 @@ function keyPair() {
   return { privateKey, deviceKey, deviceId: createHash('sha256').update(Buffer.from(deviceKey, 'base64url')).digest('hex') };
 }
 
-async function fixture(t) {
+async function fixture(t, createStorage = fixtureAdmissionStorage) {
   const directory = mkdtempSync(join(tmpdir(), 'pawtalk-own-device-permission-'));
   const key = randomBytes(32);
   t.after(() => {
@@ -62,7 +73,7 @@ async function fixture(t) {
   const identity = { get: () => ({ profileId, profileKey }) };
   const devices = { get: () => ({ profileId, deviceId: local.deviceId, deviceKey: local.deviceKey }),
     issueSignalIdentityProof: () => localProof };
-  const storage = fixtureAdmissionStorage(credentials);
+  const storage = createStorage(credentials);
   const admissions = new FriendsRelayAdmissions({ storage, profileId, clock });
   const route = { origin: 'https://relay.pawtalk.net', relayId: '1'.repeat(64),
     generationId: '2'.repeat(64), tlsFingerprint: '3'.repeat(64) };
@@ -75,9 +86,185 @@ async function fixture(t) {
   const input = { identity, devices, rosters, admissions, storage, api, profileId, role: 'sender', deviceId: local.deviceId,
     senderDeviceId: local.deviceId, recipientDeviceId: peer.deviceId, route, clock, requireCurrent, signal: new AbortController().signal };
   const response = { rosterHead, routeRevision: 4, expiresAtMs: now + 15_000, peerSignalProof };
-  return { input, admission, response, localProof, secondPeerId: secondPeer.deviceId, secondPeerProof: proof(secondPeer, 7),
+  return { input, admission, response, localProof, root, local, peer, secondPeerId: secondPeer.deviceId, secondPeerProof: proof(secondPeer, 7),
     advance(ms) { now += ms; } };
 }
+
+async function prepareUnpinPair({ input, admission, response, local, peer }) {
+  const { profileId, deviceId: localDeviceId, route, clock, signal, requireCurrent, storage, identity, devices, rosters } = input;
+  const scope = { profileId, localDeviceId, storage, signal, requireCurrent };
+  const peerDeviceId = peer.deviceId;
+  const roster = await readOwnDeviceRelayRoster({ identity, devices, rosters, scope, clock });
+  assert.deepEqual(await changeOwnDeviceRelayChoice({ scope, peerDeviceId, expected: { revision: 0, route: null }, route,
+    expectedAdmissionRevision: 1, rosters, roster, clock }), { status: 'selected' });
+
+  const id = digit => digit.repeat(64);
+  const deviceIds = [localDeviceId, peerDeviceId].sort();
+  const { rosterHead, expiresAtMs } = response;
+  const { relayId, generationId } = route;
+  const terms = { relayId, generationId, profileId, deviceIds, category: 'shared-unpin', rosterHead, grantId: admission.grantId,
+    nonce: id('a'), permissionRevisions: [4, 9], expiresAtMs, confirmUntilMs: clock() + 5000 };
+  const reviewedDigest = permanentOwnDevicePairDigest(terms);
+  const confirmations = deviceIds.map(deviceId => {
+    const key = deviceId === localDeviceId ? local.privateKey : peer.privateKey;
+    const confirmation = preparePermanentOwnDeviceConfirmation(terms, { expected: { ...terms, deviceId,
+      peerDeviceId: deviceIds.find(candidate => candidate !== deviceId) }, reviewedDigest, nowMs: clock() });
+    return { deviceId, digest: reviewedDigest, signature: sign(null, confirmation.frame, key).toString('base64url') };
+  });
+  const access = { serverId: '4'.repeat(32), cutoverDigest: id('5'), relayId, generationId, originalProfileId: id('6'),
+    effectiveProfileId: id('6'), deviceId: id('7'), scopes: 7, head: { revision: 7, operation: id('8'), digest: id('9') }, observedAtMs: clock() };
+  const review = { kind: 'issue', openedAtMs: clock(), validUntilMs: clock() + 1000, terms, reviewedDigest, confirmations };
+  const prepared = preparePermanentOwnDevicePairOperatorAction(access, review, id('b'), clock());
+  assert.ok(prepared);
+  const issued = { head: { revision: 8, operation: id('b'), digest: id('c') }, approvalDigest: reviewedDigest,
+    revisions: [5, 10], expiresAtMs, revoked: false };
+  const pinned = { base: route.origin, fingerprint: route.tlsFingerprint };
+  const authorized = readPermanentOwnDevicePairOperatorReceipt(issued, prepared, pinned);
+  assert.ok(authorized);
+  const write = receipt => applyReviewedOwnSharedUnpinApproval({ scope, peerDeviceId, reviewedDigest, receipt, identity, devices, rosters, clock });
+  const read = () => storage.transaction(tx => readOwnSharedUnpinSourceApproval(tx,
+    { profileId, senderDeviceId: localDeviceId, rosterHead, nowMs: clock() }));
+  return { authorized, issued, prepared, pinned, reviewedDigest, write, read, scope, access, deviceIds, sendOrReceive: deviceIds[0] === localDeviceId };
+}
+
+test('only an exact reviewed pinned permanent pair can activate the protected shared-unpin source', async t => {
+  const f = await fixture(t);
+  const { input: { profileId, deviceId: localDeviceId, route: { relayId, generationId }, clock }, response: { rosterHead, expiresAtMs }, peer } = f;
+  const { authorized, issued, prepared, pinned, reviewedDigest, write, read, access, deviceIds, sendOrReceive } = await prepareUnpinPair(f);
+  const id = digit => digit.repeat(64);
+  assert.equal(await read(), null);
+  assert.equal(await write(issued), false, 'a successful-looking response without protected pin provenance is insufficient');
+  assert.equal(await write(readPermanentOwnDevicePairOperatorReceipt(issued, prepared, { ...pinned, fingerprint: id('d') })), false);
+  assert.equal(await write(authorized), true);
+  assert.equal(await write(authorized), true, 'the same protected receipt is idempotent');
+  const [sendRevision, receiveRevision] = sendOrReceive ? issued.revisions : [...issued.revisions].reverse();
+  assert.deepEqual(await read(), { category: 'shared-unpin', profileId, senderDeviceId: localDeviceId, recipientDeviceId: peer.deviceId,
+    relayId, generationId, rosterHead, approvalRevision: 8, sendRevision, receiveRevision, expiresAtMs });
+
+  const revoke = preparePermanentOwnDevicePairOperatorAction({ ...access, head: issued.head },
+    { kind: 'revoke', openedAtMs: clock(), validUntilMs: clock() + 1000, profileId, deviceIds,
+      permissionRevisions: issued.revisions, approvalDigest: reviewedDigest, expiresAtMs }, id('e'), clock());
+  const retired = readPermanentOwnDevicePairOperatorReceipt({ ...issued, head: { revision: 9, operation: id('e'), digest: id('f') },
+    revisions: [6, 11], revoked: true }, revoke, pinned);
+  assert.ok(retired);
+  assert.equal(await write(retired), true);
+  assert.equal(await write(retired), true);
+  assert.equal(await write(authorized), false, 'a previously valid issue cannot resurrect an explicitly retired scope');
+  assert.equal(await read(), null);
+});
+
+test('the application receipt binds an applied unpin to the protected signed friendship and the original ciphertext', async t => {
+  const state = new Map();
+  let hasMessageReference = true;
+  const createStorage = () => ({ async transaction(work, beforeCommit) {
+    const staged = new Map(state);
+    const result = await work({ getState: (namespace, key) => staged.has(`${namespace}/${key}`) ? Buffer.from(staged.get(`${namespace}/${key}`)) : null,
+      putState: (namespace, key, value) => staged.set(`${namespace}/${key}`, Buffer.from(value)),
+      insertState(namespace, key, value) {
+        const index = `${namespace}/${key}`;
+        if (staged.has(index)) return false;
+        staged.set(index, Buffer.from(value));
+        return true;
+      },
+      removeState: (namespace, key) => staged.delete(`${namespace}/${key}`), readInboxActivityHead: () => 0,
+      readSharedPinTextReference: () => hasMessageReference ? 'ready' : 'missing' });
+    beforeCommit?.();
+    state.clear();
+    for (const [key, value] of staged) state.set(key, value);
+    return result;
+  } });
+  const f = await fixture(t, createStorage);
+  const { input: { profileId, deviceId, storage, clock, route }, response: { rosterHead, expiresAtMs }, root, peer } = f;
+  const { authorized, write, read } = await prepareUnpinPair(f);
+  assert.equal(await write(authorized), true);
+  const approval = await read();
+  const grant = await storage.transaction(tx => readCurrentOwnSharedUnpinGrantFromTransaction(tx, { profileId, deviceId, rosterHead, nowMs: clock() }));
+  const person = keyPair();
+  const peerId = friendsProfileIdForRoot(person.deviceKey);
+  const id = digit => digit.repeat(64);
+  const signed = (prepared, key) => ({ ...prepared.proof, signature: sign(null, prepared.frame, key).toString('base64url') });
+  const request = signed(preparePrivateFriendRequest({ requestId: id('a'), senderProfileId: peerId, senderRoot: person.deviceKey,
+    recipientProfileId: profileId, issuedAtMs: clock() - 3000, expiresAtMs }), person.privateKey);
+  const verified = await verifyPrivateFriendRequest({ proof: request, expectedSenderProfileId: peerId, expectedRecipientProfileId: profileId,
+    pinnedSenderRoot: person.deviceKey, nowMs: clock() });
+  assert.equal(verified.status, 'verified');
+  const row = { ...verified.request, expiresAtMs, status: 'accepted' };
+  const friendSinceMs = clock() - 2000;
+  const accept = signed(preparePrivateFriendResolution({ request: row, kind: 'accept', actorProfileId: profileId,
+    actorRoot: root.deviceKey, issuedAtMs: friendSinceMs }), root.privateKey);
+  const pair = { localProfileId: profileId, peerProfileId: peerId, blocked: false, closedThroughMs: 0, revision: 1,
+    changedAtMs: friendSinceMs, friendSinceMs, requests: [row] };
+  const pairs = new FriendsPairStore({ storage, localProfileId: profileId });
+  const room = { profileId, deviceId, peerId, friendSinceMs };
+  const reference = { authorProfileId: peerId, messageId: id('b') };
+  const pin = newSharedPinChange({ ...reference, actorProfileId: peerId, actorDeviceId: person.deviceId, pinned: true }, [profileId, peerId]);
+  const evidence = { localProfileId: profileId, peerProfileId: peerId, pair, nowMs: clock() };
+  await storage.transaction(async tx => {
+    assert.equal(await pairs.compareAndSetPairFromTransaction(tx, profileId, peerId, null, { peerRoot: person.deviceKey, peerTrust: 'tofu', pair }), true);
+    assert.deepEqual(await settleSharedPin(tx, room, reference, { incoming: pin, referenceAvailable: true, authorization: id('c'),
+      actorDeviceId: person.deviceId, nowMs: clock(), expiresAtMs }), { changed: true });
+  });
+  const job = await storage.transaction(async tx => {
+    const event = await stageOwnSharedPin(tx, room, reference, false);
+    return enqueueOwnSharedUnpinJobFromTransaction(tx, { approval, profileId, senderDeviceId: deviceId, rosterHead,
+      peerId, pair, event, nowMs: clock(), deadline: expiresAtMs });
+  });
+  const context = (role, peerDeviceId = peer.deviceId) => ({ profileId, senderDeviceId: role === 'sender' ? deviceId : peerDeviceId,
+    recipientDeviceId: role === 'sender' ? peerDeviceId : deviceId, rosterHead, route,
+    routeRevision: role === 'sender' ? grant.sendRevision : grant.receiveRevision, expiresAtMs });
+  let reconciledEpisode;
+  const engine = (role, candidate = {}) => createOwnSharedUnpinTransfer({ storage, context: context(role), role, deviceId, clock,
+    options: { grant, requireCurrent: () => true, authorizeEpisode: (_tx, proof) => () => proof.episodeId === reconciledEpisode, ...candidate } });
+  const outbound = engine('sender', { job });
+  assert.equal(await storage.transaction(tx => outbound.capture(tx)), null, 'the accepted row by itself is insufficient without original signed proofs');
+  await storage.transaction(async tx => {
+    assert.equal(await saveFriendsRelationshipRequestFromTransaction(tx, { ...evidence, proof: request }), true);
+    assert.equal(await saveFriendsRelationshipAcceptanceFromTransaction(tx, { ...evidence, proof: accept }), true);
+  });
+  assert.equal(await storage.transaction(tx => outbound.capture(tx)), null, 'locally signed friendship does not prove that the offline device caught up with closure');
+  reconciledEpisode = job.episodeId;
+  await storage.transaction(async tx => {
+    assert.ok(await outbound.capture(tx));
+    reconciledEpisode = undefined;
+    assert.equal(outbound.check(tx), false, 'a retired reconciliation witness cannot reach commit or send');
+  });
+  reconciledEpisode = job.episodeId;
+  const changeEnvelope = id('d'), ciphertextDigest = id('e'), binding = id('f');
+  const exact = { operationId: job.operationId, envelopeId: changeEnvelope, ciphertextDigest, eventId: job.eventId, expiresAtMs };
+  assert.equal((await storage.transaction(tx => outbound.capture(tx))).event.eventId, job.eventId);
+  await storage.transaction(tx => outbound.staged(tx, exact));
+  const jobs = () => storage.transaction(tx => listOwnSharedUnpinJobsFromTransaction(tx, { approval, nowMs: clock() }));
+  assert.equal((await jobs()).length, 1, 'staging the ciphertext does not imply remote application');
+  const receiver = engine('recipient');
+  const incoming = frame => storage.transaction(tx => receiver.apply(tx, Buffer.from(JSON.stringify(frame)), binding, id('1'), expiresAtMs, id('2')));
+  const receipt = { version: 1, kind: 'own-shared-unpin-applied', binding, envelopeId: id('1'), expiresAtMs, payload: exact };
+  await assert.rejects(() => incoming({ ...receipt, payload: { ...exact, ciphertextDigest: id('3') } }), { code: 'DM_OWN_UNPIN_TRANSFER_INVALID' });
+  assert.equal((await jobs()).length, 1);
+  assert.equal(await incoming(receipt), 'applied');
+  assert.deepEqual(await jobs(), []);
+
+  const otherReference = { ...reference, messageId: id('4') };
+  const previous = newSharedPinChange({ ...otherReference, actorProfileId: peerId, actorDeviceId: person.deviceId, pinned: true }, [profileId, peerId]);
+  await storage.transaction(tx => settleSharedPin(tx, room, otherReference, { incoming: previous, referenceAvailable: true,
+    authorization: id('5'), actorDeviceId: person.deviceId, nowMs: clock(), expiresAtMs }));
+  const event = newSharedPinChange({ ...otherReference, actorProfileId: profileId, actorDeviceId: peer.deviceId, pinned: false }, [profileId, peerId], previous);
+  const change = { ...receipt, kind: 'own-shared-unpin', payload: { operationId: '6'.repeat(32), peerId, episodeId: job.episodeId, event } };
+  await assert.rejects(() => incoming({ ...change, payload: { ...change.payload, episodeId: id('7') } }), { code: 'DM_OWN_UNPIN_TRANSFER_INVALID' });
+  reconciledEpisode = undefined;
+  await assert.rejects(() => incoming(change), { code: 'DM_OWN_UNPIN_TRANSFER_INVALID' });
+  reconciledEpisode = job.episodeId;
+  hasMessageReference = false;
+  await assert.rejects(() => incoming(change), { code: 'DM_OWN_UNPIN_TRANSFER_INVALID' });
+  hasMessageReference = true;
+  assert.equal((await storage.transaction(tx => readSharedPinWinner(tx, room, otherReference))).pinned, true);
+  assert.deepEqual(await storage.transaction(tx => listOwnSharedUnpinReceiptsFromTransaction(tx, grant, clock())), []);
+  assert.equal(await incoming(change), 'applied');
+  assert.equal(await incoming(change), 'duplicate');
+  assert.deepEqual(await storage.transaction(tx => readSharedPinWinner(tx, room, otherReference)), event);
+  const [response] = await storage.transaction(tx => listOwnSharedUnpinReceiptsFromTransaction(tx, grant, clock()));
+  assert.deepEqual(response.receipt, { operationId: change.payload.operationId, envelopeId: id('1'), ciphertextDigest: id('2'), eventId: event.eventId, expiresAtMs });
+  assert.deepEqual(await storage.transaction(tx => engine('sender', { receipt: response }).capture(tx)), response.receipt);
+});
 
 test('the validated lookup grants only the exact current admitted direction and stops after grant retirement', async t => {
   const { input, admission, response, localProof } = await fixture(t);

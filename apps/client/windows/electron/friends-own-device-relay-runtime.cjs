@@ -13,6 +13,7 @@ const { friendsRelayDeniedFromTransaction } = require('./friends-relay-policy.cj
 const { acquireNativeTemporaryOwnDeviceRelay } = require('./friends-native-temporary-own-device-relay.cjs');
 const { readTemporaryOwnDeviceSelection, acquireTemporaryOwnDeviceApproval, settleTemporaryOwnDeviceChoice } =
   require('./friends-temporary-own-device-choice.cjs');
+const { readCurrentOwnSharedUnpinGrantFromTransaction } = require('./friends-own-shared-unpin-approval.cjs');
 
 const retryDelayMs = 5000;
 const idleDelayMs = 30000;
@@ -23,6 +24,7 @@ const sameRoom = (left, right) => left === right || !!left && !!right &&
 function createFriendsOwnDeviceRelayRuntime({ withAccess, identity, devices, rosters, api, policy,
   mayRun, presence, temporaryOwnDevice, clock = Date.now, openTLS, openWorker = createNativeFriendsOwnDeviceBootstrapWorker, queryPresencePermission }) {
   const publisherHandoff = typeof presence?.openPublisherExchange === 'function';
+  const maySyncSharedUnpin = typeof policy.sharedUnpin?.authorizeEpisode === 'function';
   const bootstrapDelayMs = ownDeviceBootstrapRetryCap(policy.packetTTL);
   const readyDelayMs = Math.min(publisherHandoff ? bootstrapDelayMs : idleDelayMs,
     ownDeviceBootstrapRetryCap(presence?.requestTTL), ownDeviceBootstrapRetryCap(presence?.activityReports?.maxAgeMs),
@@ -50,6 +52,7 @@ function createFriendsOwnDeviceRelayRuntime({ withAccess, identity, devices, ros
     let after;
     const presenceProgress = new Map();
     const relationshipProgress = new Map();
+    const sharedUnpinProgress = new Map();
 
     async function closeWorker() {
       const previous = active;
@@ -78,13 +81,16 @@ function createFriendsOwnDeviceRelayRuntime({ withAccess, identity, devices, ros
       const roster = await readOwnDeviceRelayRoster({ identity, devices, rosters, scope, clock });
       if (!roster || !live()) return [];
       const candidates = [];
+      const approval = maySyncSharedUnpin && await storage.transaction(tx => readCurrentOwnSharedUnpinGrantFromTransaction(tx,
+        { profileId, deviceId: localDeviceId, rosterHead: roster.rosterHead, nowMs: clock() })).catch(() => null);
       for (const peerDeviceId of roster.peers.sort()) {
         if (!live()) break;
         const choice = await readOwnDeviceRelayChoice(scope, peerDeviceId);
         const key = keyFor({ profileId, localDeviceId, peerDeviceId });
         if (choice.route) {
           const admission = await acquireOwnDeviceRelayAdmission(scope, choice.route, clock);
-          candidates.push({ key, peerDeviceId, choice, roster, admission });
+          const sharedUnpin = approval?.peerDeviceId === peerDeviceId ? approval.approvalDigest : null;
+          candidates.push({ key, peerDeviceId, choice, roster, admission, sharedUnpin });
         } else if (temporaryOwnDevice) {
           const choiceInput = { ...scope, deviceId: localDeviceId, peerDeviceId };
           const selected = await readTemporaryOwnDeviceSelection(choiceInput);
@@ -103,6 +109,7 @@ function createFriendsOwnDeviceRelayRuntime({ withAccess, identity, devices, ros
 
     function matches(previous, next) {
       return previous?.choice.revision === next.choice.revision && previous.roster.rosterHead === next.roster.rosterHead &&
+        previous.sharedUnpin === next.sharedUnpin &&
         sameRoom(previous.temporary?.temporaryRoom, next.temporary?.temporaryRoom) &&
         previous.admission?.revision === next.admission?.revision && !previous.admission?.lease.policySignal?.aborted;
     }
@@ -113,6 +120,7 @@ function createFriendsOwnDeviceRelayRuntime({ withAccess, identity, devices, ros
       const failures = matches(previous, candidate) ? previous.failures ?? 0 : 0;
       let nextAt = Infinity;
       if (presence && !candidate.temporary && admission && status === 'ready') nextAt = clock() + readyDelayMs;
+      if (candidate.sharedUnpin && admission && status === 'ready') nextAt = Math.min(nextAt, clock() + bootstrapDelayMs);
       if (candidate.temporary && admission && status === 'ready') nextAt = clock() + bootstrapDelayMs;
       if (admission && status !== 'ready') {
         const now = clock();
@@ -216,8 +224,14 @@ function createFriendsOwnDeviceRelayRuntime({ withAccess, identity, devices, ros
         return worker && { candidate, controller, worker, passes: 0 };
       }
       if (presence && !presenceProgress.has(candidate.key)) presenceProgress.set(candidate.key, {});
+      let unpinProgress = sharedUnpinProgress.get(candidate.key);
+      if (candidate.sharedUnpin && unpinProgress?.digest !== candidate.sharedUnpin) {
+        unpinProgress = { digest: candidate.sharedUnpin, state: {} };
+        sharedUnpinProgress.set(candidate.key, unpinProgress);
+      }
       const worker = await openWorker({ identity, devices, rosters, api, storage, clock, openTLS,
-        packetTTL: policy.packetTTL, preKeyTTL: policy.preKeyTTL, signal: workerSignal, retainReadyChannels,
+        packetTTL: policy.packetTTL, preKeyTTL: policy.preKeyTTL, signal: workerSignal, retainReadyChannels: retainReadyChannels || !!candidate.sharedUnpin,
+        ...(candidate.sharedUnpin && { sharedUnpinPolicy: policy.sharedUnpin, sharedUnpinProgress: unpinProgress.state }),
         ...(policy.sharedPins && { sharedPinPolicy: policy.sharedPins }),
         ...(presence && { presencePolicy: presence, presenceProgress: presenceProgress.get(candidate.key) }),
         selection: { profileId, deviceId: localDeviceId, peerDeviceId, route: choice.route, requireCurrent: current,
@@ -239,6 +253,7 @@ function createFriendsOwnDeviceRelayRuntime({ withAccess, identity, devices, ros
       statuses.delete(key);
       presenceProgress.delete(key);
       relationshipProgress.delete(key);
+      sharedUnpinProgress.delete(key);
       if (active?.candidate.peerDeviceId === peerDeviceId) active.controller.abort();
     };
     try {
@@ -250,13 +265,14 @@ function createFriendsOwnDeviceRelayRuntime({ withAccess, identity, devices, ros
         for (const key of statuses.keys()) if (!visible.has(key)) statuses.delete(key);
         for (const key of presenceProgress.keys()) if (!visible.has(key)) presenceProgress.delete(key);
         for (const key of relationshipProgress.keys()) if (!visible.has(key)) relationshipProgress.delete(key);
+        for (const key of sharedUnpinProgress.keys()) if (!visible.has(key)) sharedUnpinProgress.delete(key);
         const pending = candidates.filter(candidate => {
           const previous = statuses.get(candidate.key);
           if (!candidate.admission) {
             observe(candidate, 'unavailable');
             return false;
           }
-          return !!presence || !!candidate.temporary || !matches(previous, candidate) || previous.status !== 'ready';
+          return !!presence || !!candidate.temporary || !!candidate.sharedUnpin || !matches(previous, candidate) || previous.status !== 'ready';
         });
         const now = clock();
         const due = pending.filter(candidate => {
@@ -280,7 +296,7 @@ function createFriendsOwnDeviceRelayRuntime({ withAccess, identity, devices, ros
           }
           if (active) {
             active.passes++;
-            if (result?.status === 'ready' && !next.temporary && !retainReadyChannels) {
+            if (result?.status === 'ready' && !next.temporary && !next.sharedUnpin && !retainReadyChannels) {
               after = active.candidate.peerDeviceId;
               await closeWorker();
             }
@@ -299,7 +315,7 @@ function createFriendsOwnDeviceRelayRuntime({ withAccess, identity, devices, ros
   function wake(peerDeviceId) {
     if (!mayRun()) return;
     if (peerDeviceId && running) running.retire?.(peerDeviceId);
-    if (presence && !peerDeviceId) {
+    if ((presence || maySyncSharedUnpin) && !peerDeviceId) {
       for (const state of statuses.values()) if (state.status === 'ready') state.nextAt = 0;
     }
     if (running) {
