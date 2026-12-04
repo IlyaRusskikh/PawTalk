@@ -218,3 +218,7 @@ When a linked-device delivery proposal expires after a single confirmation, the 
 The temporary sibling receipt test drops ordinary receipt submission after the recipient commits the first packet. The sender then obtains the saved receipt over the still-authorized route, authenticates it in the original Signal session after envelope expiry, and updates the same history entry. Separate protected-store and renderer tests cover returning a never-prepared message to an empty draft when it needs new device authorization. The move retires the original send ID and requires another explicit send from the editor.
 
 Production dependencies, PR, merge, tags and publication each retain their existing approval boundary. Test artifacts and raw logs stay in local work records.
+
+## Joined Windows Community regression
+
+On `e856de00`, two isolated Windows clients used protected Community API 3 and the same LiveKit session. The receiving client continued to decode new frames from the same screen-sharing track during navigation to Paw and back. In that session, both clients observed message creation, edit and Shift-delete. Canceling ordinary deletion issued no request. Shift-delete issued exactly one deletion request. The test used a synthetic microphone and window on an isolated desktop. Installed, physical-device and external-network acceptance remain open.

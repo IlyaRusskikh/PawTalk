@@ -84,7 +84,7 @@ type temporarySiblingNativeTrace struct {
 	dropFirstReceipt                bool
 	receiptDropped                  bool
 	receiptSender, receiptRecipient string
-	reactivation                    bool
+	reactivationOrder               string
 	reactivationReplyDropped        bool
 	votes                           []siblingNativeVote
 	claims                          map[string]relaySignalPreKeyProof
@@ -135,7 +135,7 @@ func (trace *temporarySiblingNativeTrace) wrap(handler http.Handler) http.Handle
 		}
 		trace.mu.Unlock()
 		request.Body = io.NopCloser(bytes.NewReader(raw))
-		if trace.reactivation && wire.Op == "confirmTemporarySiblingReactivation" {
+		if trace.reactivationOrder != "" && wire.Op == "confirmTemporarySiblingReactivation" {
 			// Run the actual handler and persist its result before simulating a
 			// lost committed response. The client must recover from Relay state.
 			actual := &bufferedSiblingNativeResponse{ResponseRecorder: httptest.NewRecorder(), downstream: writer}
@@ -145,7 +145,7 @@ func (trace *temporarySiblingNativeTrace) wrap(handler http.Handler) http.Handle
 				trace.mu.Lock()
 				device := trace.devices[request.RemoteAddr]
 				trace.votes = append(trace.votes, siblingNativeVote{device, wire.AnchorDigest, wire.Digest, reply.Committed})
-				drop := reply.Committed && device == trace.receiptSender && !trace.reactivationReplyDropped
+				drop := reply.Committed && !trace.reactivationReplyDropped
 				trace.reactivationReplyDropped = trace.reactivationReplyDropped || drop
 				trace.mu.Unlock()
 				if drop {
@@ -285,7 +285,7 @@ func runTemporarySiblingNativeHTTPS(t *testing.T, ctx context.Context, electron,
 		"relayId": scope.RelayID, "generationId": scope.GenerationID, "nowMs": gate.clock().UnixMilli(),
 		"retained": encodeParty(parties[0]), "original": encodeParty(parties[1]), "sibling": encodeParty(parties[2]),
 		"directAnchorDigest": anchor, "directAnchorStatus": anchorStatus,
-		"reactivation": trace.reactivation,
+		"reactivationOrder": trace.reactivationOrder,
 		"ownDeviceApproval": map[string]any{"digest": ownApproval.Digest, "rosterHead": ownApproval.RosterHead,
 			"permissionRevisions": ownApproval.PermissionRevisions, "permissionExpiresAtMs": ownApproval.PermissionExpiresMS},
 	})
@@ -300,7 +300,7 @@ func runTemporarySiblingNativeHTTPS(t *testing.T, ctx context.Context, electron,
 	command := exec.CommandContext(ctx, electron, script)
 	command.Stdin = bytes.NewReader(manifest)
 	trace.mu.Lock()
-	trace.dropFirstReceipt = !trace.reactivation && os.Getenv("PAWTALK_QUALIFY_TEMPORARY_SIBLING_RECEIPT_RECOVERY") == "1"
+	trace.dropFirstReceipt = trace.reactivationOrder == "" && os.Getenv("PAWTALK_QUALIFY_TEMPORARY_SIBLING_RECEIPT_RECOVERY") == "1"
 	trace.receiptSender = sibling.actor.Device.DeviceID
 	trace.receiptRecipient = retained.actor.Device.DeviceID
 	trace.active = true
@@ -313,7 +313,7 @@ func runTemporarySiblingNativeHTTPS(t *testing.T, ctx context.Context, electron,
 			err, trace.accepted, trace.rejected, trace.prekeys, output)
 	}
 	contactID, originalID, siblingID := retained.actor.Device.DeviceID, original.actor.Device.DeviceID, sibling.actor.Device.DeviceID
-	if trace.reactivation {
+	if trace.reactivationOrder != "" {
 		assertTemporarySiblingNativeReactivation(t, contactID, siblingID, trace)
 		t.Logf("Electron verified a new temporary sibling route over pinned HTTPS after losing the committed response; accepted=%v\n%s",
 			trace.accepted, output)
@@ -375,7 +375,11 @@ func assertTemporarySiblingNativeReactivation(t *testing.T, contactID, siblingID
 		t.Fatalf("missing a committed vote followed by response loss: %+v", trace.votes)
 	}
 	first, second := trace.votes[0], trace.votes[1]
-	if first.device != contactID || first.committed || second.device != siblingID || !second.committed ||
+	firstVoter, secondVoter := contactID, siblingID
+	if trace.reactivationOrder == "sibling-first" {
+		firstVoter, secondVoter = secondVoter, firstVoter
+	}
+	if first.device != firstVoter || first.committed || second.device != secondVoter || !second.committed ||
 		first.predecessor != second.predecessor || first.successor != second.successor || first.predecessor == first.successor {
 		t.Fatal("two distinct devices must confirm the same exact successor before it becomes active")
 	}
