@@ -6,6 +6,7 @@ type Props = {
   load(cursor: string | null): Promise<FriendsOwnDeviceRelayPage>;
   apply(token: string): Promise<FriendsOwnDeviceRelayResult>;
   onClose(): void;
+  onLocked(): void;
 };
 
 const phaseText: Record<Extract<FriendsOwnDeviceRelayPage, { status: 'ready' }>['phase'], string> = {
@@ -16,36 +17,45 @@ const phaseText: Record<Extract<FriendsOwnDeviceRelayPage, { status: 'ready' }>[
   unavailable: 'Выбранный Relay сейчас недоступен для синхронизации.',
 };
 
-export function FriendsOwnDeviceRelay({ load, apply, onClose }: Props) {
+export function FriendsOwnDeviceRelay({ load, apply, onClose, onLocked }: Props) {
   const [page, setPage] = useState<FriendsOwnDeviceRelayPage>();
+  const [laterPage, setLaterPage] = useState(false);
   const [working, setWorking] = useState(false);
   const [notice, setNotice] = useState<string>();
   const generation = useRef(0);
   const pending = useRef(false);
+  const panel = useRef<HTMLElement>(null);
+  const restoreFocus = useRef(false);
 
   async function run(cursor: string | null, choice?: string) {
     if (pending.current) return;
     pending.current = true;
     const turn = ++generation.current;
     const current = () => turn === generation.current && !document.hidden && document.hasFocus();
+    const wereControlsFocused = Boolean(choice && panel.current?.contains(document.activeElement));
     setWorking(true);
     setNotice(undefined);
     try {
       if (choice) {
         const result = await apply(choice);
         if (!current()) return;
-        if (result.status === 'locked') { onClose(); return; }
+        if (result.status === 'locked') { onLocked(); return; }
         if (result.status === 'unavailable') setNotice('Выбор Relay устарел. Проверьте доступные узлы.');
       }
       const loaded = await load(cursor);
       if (!current()) return;
-      if (loaded.status === 'locked') { onClose(); return; }
+      if (loaded.status === 'locked') { onLocked(); return; }
+      setLaterPage(cursor !== null);
       setPage(loaded);
     } catch {
-      if (current()) setPage({ status: 'unavailable' });
+      if (current()) {
+        setLaterPage(cursor !== null);
+        setPage({ status: 'unavailable' });
+      }
     } finally {
       if (turn === generation.current) {
         pending.current = false;
+        restoreFocus.current = wereControlsFocused && current();
         setWorking(false);
       }
     }
@@ -56,7 +66,13 @@ export function FriendsOwnDeviceRelay({ load, apply, onClose }: Props) {
     return () => { generation.current++; pending.current = false; };
   }, []);
 
-  return <section className="form-fields" aria-label={t('Relay для синхронизации устройства')}>
+  useLayoutEffect(() => {
+    if (working || !restoreFocus.current) return;
+    restoreFocus.current = false;
+    if (!document.hidden && document.hasFocus() && document.activeElement === document.body) panel.current?.focus();
+  }, [working]);
+
+  return <section ref={panel} tabIndex={-1} className="form-fields" aria-label={t('Relay для синхронизации устройства')}>
     {notice && <p role="status">{t(notice)}</p>}
     {page?.status === 'ready' ? <>
       <p role="status">{t(phaseText[page.phase])}{page.selected && <> <span>{page.selected.origin}</span></>}</p>
@@ -68,16 +84,19 @@ export function FriendsOwnDeviceRelay({ load, apply, onClose }: Props) {
             {t(selected ? 'Выбран' : 'Выбрать Relay')}
           </Button>
         </li>)}
-      </ul> : <p>{t('Нет доступных Relay для этого устройства.')}</p>}
+      </ul> : <p>{t(laterPage || page.nextCursor
+        ? 'На этой странице нет Relay с действующим допуском.' : 'Нет доступных Relay для этого устройства.')}</p>}
       <div>
         {page.nextCursor && <Button type="button" variant="quiet" disabled={working}
-          onClick={() => void run(page.nextCursor)}>{t('Показать ещё Relay')}</Button>}
+          onClick={() => void run(page.nextCursor)}>{t('Следующая страница Relay')}</Button>}
         {page.clearToken && <Button type="button" variant="quiet" disabled={working}
           onClick={() => void run(null, page.clearToken ?? undefined)}>{t('Убрать выбранный Relay')}</Button>}
       </div>
     </> : <p role="status">{t(page ? 'Список Relay недоступен.' : 'Загружаем доступные Relay…')}</p>}
     <div>
-      <Button type="button" variant="quiet" disabled={working} onClick={() => void run(null)}>{t('Обновить состояние')}</Button>
+      <Button type="button" variant="quiet" disabled={working} onClick={() => void run(null)}>
+        {t(laterPage ? 'К началу списка Relay' : 'Обновить состояние')}
+      </Button>
       <Button type="button" variant="quiet" onClick={onClose}>{t('Закрыть')}</Button>
     </div>
   </section>;

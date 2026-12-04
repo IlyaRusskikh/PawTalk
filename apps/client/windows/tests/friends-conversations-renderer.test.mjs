@@ -25,6 +25,7 @@ import { PollDialog } from '/src/PollDialog.tsx';
 import { ChecklistDialog } from '/src/Checklist.tsx';
 import { FriendsProfile, getFriendsProfileAccess } from '/src/FriendsProfile.tsx';
 import { FriendsConversations } from '/src/FriendsConversations.tsx';
+import { FriendsDeviceLinkDialog } from '/src/FriendsDeviceLinkDialog.tsx';
 import { FriendsNotificationDialog } from '/src/FriendsNotificationDialog.tsx';
 import { initializeLanguage } from '/src/i18n.ts';
 import { applyTheme, defaultTheme } from '/src/theme.ts';
@@ -309,16 +310,37 @@ async function run() {
   const routeChoice = { origin: 'https://chosen-relay.example', relayId: '5'.repeat(64), generationId: '6'.repeat(64), tlsFingerprint: '7'.repeat(64) };
   const ownRelayPage = { status:'ready', choices:[{ token:'choice-one', route:routeChoice, selected:false }],
     clearToken:null, nextCursor:null, selected:null, phase:'off' };
-  (await request(ownRelayChoices, 0, [profileId, linkedDevice, deviceRoster.rosterHead, null])).resolve(ownRelayPage);
-  await click('Выбрать Relay');
-  (await request(ownRelayActions, 0, ['choice-one'])).resolve({ status:'selected' });
-  (await request(ownRelayChoices, 1, [profileId, linkedDevice, deviceRoster.rosterHead, null])).resolve({ ...ownRelayPage,
+  const relayScope = [profileId, linkedDevice, deviceRoster.rosterHead];
+  (await request(ownRelayChoices, 0, [...relayScope, null])).resolve({ ...ownRelayPage, nextCursor:'next-own-relay' });
+  await click('Следующая страница Relay');
+  (await request(ownRelayChoices, 1, [...relayScope, 'next-own-relay'])).resolve({ ...ownRelayPage, choices:[] });
+  await until(() => shown('На этой странице нет Relay с действующим допуском.') && !button('Выбрать Relay'),
+    'An empty next page retained options with expired tokens or claimed the list was empty');
+  await click('К началу списка Relay');
+  (await request(ownRelayChoices, 2, [...relayScope, null])).resolve(ownRelayPage);
+  const chooseOwnRelay = await until(() => button('Выбрать Relay'), 'Own-device Relay choice did not appear');
+  chooseOwnRelay.focus();
+  chooseOwnRelay.click();
+  const selectingRelay = await request(ownRelayActions, 0, ['choice-one']);
+  for (const listener of listeners) listener();
+  await until(() => {
+    const body = rosterDialog.querySelector('.friends-device-roster-body');
+    return shown('Проверяем выбор Relay…') && body?.hidden && getComputedStyle(body).display === 'none';
+  }, 'Own-device data stayed visible during native Relay confirmation');
+  selectingRelay.resolve({ status:'selected' });
+  (await request(ownRelayChoices, 3, [...relayScope, null])).resolve({ ...ownRelayPage,
     phase:'awaiting-permission', selected:routeChoice, choices:[{ ...ownRelayPage.choices[0], selected:true }], clearToken:'clear-one' });
   await until(() => shown('Ожидаем разрешения на синхронизацию между устройствами.'), 'Selected route hid the pending permission state');
+  await until(() => document.activeElement === rosterDialog.querySelector('section[aria-label="Relay для синхронизации устройства"]'),
+    'Native Relay confirmation lost keyboard focus');
   await click('Убрать выбранный Relay');
   (await request(ownRelayActions, 1, ['clear-one'])).resolve({ status:'cleared' });
-  (await request(ownRelayChoices, 2, [profileId, linkedDevice, deviceRoster.rosterHead, null])).resolve(ownRelayPage);
+  (await request(ownRelayChoices, 4, [...relayScope, null])).resolve(ownRelayPage);
   await until(() => shown('Relay для этого устройства не выбран.'), 'Clearing the route did not refresh the protected preference');
+  const relayPanel = rosterDialog.querySelector('section[aria-label="Relay для синхронизации устройства"]');
+  [...relayPanel.querySelectorAll('button')].find(item => item.textContent.trim() === 'Закрыть').click();
+  await until(() => !relayPanel.isConnected && document.activeElement === button('Relay для синхронизации устройства'),
+    'Closing the Relay panel did not restore focus to the linked device');
   rosterDialog.dispatchEvent(new Event('cancel', { cancelable:true }));
   await until(() => !document.querySelector('dialog.friends-device-roster') && document.activeElement === button('Мои устройства Paw'),
     'Closing the device list did not restore focus');
@@ -379,11 +401,16 @@ async function run() {
     [...transferDialog().querySelectorAll('button')].filter(item => item.textContent.trim() === 'Повторно показать код передачи').length === 1,
     'Fenced writer exposed another transfer or a superseded author action');
   showAgain.click();
-  (await request(rosterTransferIssues, 1, [profileId, linkedDevice, deviceRoster.rosterHead])).resolve(transferResult);
+  (await request(rosterTransferIssues, 1, [profileId, linkedDevice, deviceRoster.rosterHead])).resolve({
+    ...transferResult, expiresAtMs:Date.now() + 1000,
+  });
   (await request(ownDeviceReads, 7, [profileId])).resolve(fencedRoster);
   const transferOutput = await until(() => transferDialog()?.querySelector('textarea[readonly]'), 'Transfer code was not shown');
   check(transferOutput.value === transferResult.code && [...transferDialog().querySelectorAll('textarea[readonly]')][1].value
     .replace(/ /g, '') === transferResult.fingerprint, 'Issued code and exact fingerprint did not render together');
+  await until(() => shown('Срок действия кода передачи реестра истёк.') &&
+    !transferDialog()?.querySelector('textarea[readonly]') && !!button('Повторно показать код передачи'),
+    'Expiry left the transfer code visible or removed the fenced writer recovery action');
   window.dispatchEvent(new Event('blur'));
   await until(() => !transferDialog() && !document.querySelector('textarea[readonly]'), 'Blur left the transfer code visible');
 
@@ -393,7 +420,11 @@ async function run() {
   Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(transferInput, transferResult.code);
   transferInput.dispatchEvent(new Event('input', { bubbles:true }));
   await click('Проверить код передачи');
-  (await request(rosterTransferAccepts, 0, [profileId, transferResult.code])).resolve({ status:'accepted' });
+  (await request(rosterTransferAccepts, 0, [profileId, transferResult.code])).resolve({ status:'cancelled' });
+  await until(() => transferDialog()?.querySelector('textarea:not([readonly])')?.value === transferResult.code && button('Проверить код передачи'),
+    'Cancelling native confirmation discarded the pasted transfer code');
+  await click('Проверить код передачи');
+  (await request(rosterTransferAccepts, 1, [profileId, transferResult.code])).resolve({ status:'accepted' });
   (await request(ownDeviceReads, 9, [profileId])).resolve({ ...deviceRoster, rosterHead:'7'.repeat(64),
     transfer:{ canIssue:false, canAccept:false, fenced:false, retryTargetDeviceId:null } });
   await until(() => shown('Это устройство теперь может обновлять реестр Paw.') && button('Отозвать устройство'),
@@ -452,14 +483,84 @@ async function run() {
   check(linkDialog().querySelector('textarea[readonly]').value === 'signed-device-invitation', 'Signed invitation was missing');
   Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(responseCode, 'signed-device-response');
   responseCode.dispatchEvent(new Event('input', { bubbles:true }));
-  await click('Проверить код ответа');
+  const approveLink = await until(() => button('Проверить код ответа'), 'Device approval action did not appear');
+  approveLink.focus();
+  approveLink.click();
   const approvingDevice = await request(deviceLinks, 1, ['approve', profileId, 'signed-device-invitation', 'signed-device-response']);
   for (const listener of listeners) listener();
+  await until(() => shown('Ожидаем подтверждения привязки…') && !linkDialog()?.querySelector('textarea'),
+    'Device link codes remained visible during native confirmation');
   approvingDevice.resolve({ status:'approved', code:'signed-device-result', expiresAtMs:codeExpiry });
   await until(() => linkDialog()?.querySelector('textarea[readonly]')?.value === 'signed-device-result', 'Device confirmation did not survive the native prompt');
+  await until(() => document.activeElement === linkDialog()?.querySelector('.form-fields[tabindex="-1"]'),
+    'Native link confirmation lost keyboard focus');
   const openLink = button('Добавить устройство Paw');
   linkDialog().dispatchEvent(new Event('cancel', { cancelable:true }));
   await until(() => !linkDialog() && document.activeElement === openLink, 'Closing device linking did not restore focus');
+  await click('Добавить устройство Paw');
+  await click('Создать приглашение на устройство');
+  (await request(deviceLinks, 2, ['issue', profileId])).resolve({
+    status:'invitation', code:'expires-before-approval', expiresAtMs:Date.now() + 550,
+  });
+  await until(() => linkDialog()?.querySelector('textarea[readonly]')?.value === 'expires-before-approval', 'Invitation never appeared');
+  await until(() => shown('Срок действия кода привязки истёк.') && !linkDialog()?.querySelector('textarea') &&
+    button('Создать приглашение на устройство'), 'An expired invitation remained copyable or blocked a new invitation');
+  await click('Создать приглашение на устройство');
+  (await request(deviceLinks, 3, ['issue', profileId])).resolve({
+    status:'invitation', code:'expires-during-approval', expiresAtMs:Date.now() + 950,
+  });
+  const expiringResponse = await until(() => linkDialog()?.querySelector('textarea:not([readonly])'), 'Fresh device response field did not open');
+  Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(expiringResponse, 'second-device-response');
+  expiringResponse.dispatchEvent(new Event('input', { bubbles:true }));
+  await click('Проверить код ответа');
+  const lateApproved = await request(deviceLinks, 4, ['approve', profileId, 'expires-during-approval', 'second-device-response']);
+  await until(() => shown('Проверьте список устройств Paw перед новой привязкой.'), 'Approval expiry lost the possible roster change');
+  lateApproved.resolve({ status:'approved', code:'late-approved-code', expiresAtMs:Date.now() + 15000 });
+  await delay(50);
+  check(!linkDialog().querySelector('textarea') && !button('Создать приглашение на устройство'), 'Late approval exposed a stale code or silently restarted linking');
+  linkDialog().dispatchEvent(new Event('cancel', { cancelable:true }));
+  await until(() => !linkDialog(), 'Expired source dialog did not close');
+
+  const joiningHost = document.body.appendChild(document.createElement('div'));
+  const joiningRoot = createRoot(joiningHost);
+  const joiningLinks = [];
+  let joinedProfile;
+  joiningRoot.render(createElement(FriendsDeviceLinkDialog, { link:(...args) => deferred(joiningLinks, args),
+    onClose:() => joiningRoot.unmount(), onPrivacyDismiss:() => joiningRoot.unmount(), onLinked:value => { joinedProfile = value; } }));
+  const joiningButton = label => [...joiningHost.querySelectorAll('button')].find(item => !item.disabled && item.textContent.trim() === label);
+  async function enterJoiningCode(code) {
+    const input = await until(() => joiningHost.querySelector('textarea:not([readonly])'), 'Joining device could not enter a code');
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(input, code);
+    input.dispatchEvent(new Event('input', { bubbles:true }));
+  }
+  await enterJoiningCode('expired-join-invitation');
+  (await until(() => joiningButton('Создать ответ устройства'), 'Joining device could not start exchange')).click();
+  (await request(joiningLinks, 0, ['respond', 'expired-join-invitation'])).resolve({
+    status:'response', code:'signed-join-response', fingerprint:'d'.repeat(64), expiresAtMs:Date.now() + 650,
+  });
+  await until(() => joiningHost.querySelector('textarea[readonly]')?.value === 'signed-join-response', 'Joining response never appeared');
+  (await until(() => joiningButton('Начать привязку заново'), 'Expired joining response could not be retired')).click();
+  check(!joiningHost.querySelector('textarea'), 'Expired joining response or fingerprint stayed visible');
+  (await request(joiningLinks, 1, ['cancel'])).resolve({ status:'unavailable' });
+  (await until(() => joiningButton('Начать привязку заново'), 'Denied restart lost the protected joining attempt')).click();
+  (await request(joiningLinks, 2, ['cancel'])).resolve({ status:'cancelled' });
+  await until(() => joiningHost.querySelector('textarea:not([readonly])')?.value === '' &&
+    !joiningHost.querySelector('textarea[readonly]') && !joiningButton('Начать привязку заново'), 'Verified cancel did not return to fresh invitation entry');
+  await enterJoiningCode('fresh-join-invitation');
+  (await until(() => joiningButton('Создать ответ устройства'), 'Joining device could not retry with the fresh invitation')).click();
+  (await request(joiningLinks, 3, ['respond', 'fresh-join-invitation'])).resolve({
+    status:'response', code:'fresh-join-response', fingerprint:'d'.repeat(64), expiresAtMs:Date.now() + 1200,
+  });
+  await until(() => joiningHost.querySelector('textarea[readonly]')?.value === 'fresh-join-response', 'Fresh joining response never appeared');
+  await enterJoiningCode('signed-join-confirmation');
+  (await until(() => joiningButton('Проверить подтверждение'), 'Joining device could not confirm')).click();
+  const adopting = await request(joiningLinks, 4, ['adopt', 'signed-join-confirmation']);
+  await until(() => joiningHost.textContent.includes('Срок действия кода привязки истёк.') && !joiningHost.querySelector('textarea'),
+    'Expiry during adoption kept a code visible');
+  adopting.resolve({ status:'linked', profileId });
+  await until(() => joinedProfile === profileId, 'The same open dialog ignored a completed native adoption');
+  joiningRoot.unmount();
+  joiningHost.remove();
   delete window.desktop.linkFriendsDevice;
   const detailReads = [], detailWrites = [];
   const defaultDetails = { nickname:'', avatar:null, bio:'', customStatus:'', presence:'available',
