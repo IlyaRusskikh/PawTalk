@@ -482,7 +482,7 @@ The qualified Windows Client offers delivery recovery in the current temporary r
 
 The local transaction installs both new revisions and retires the exact earlier packet scope. Previously prepared packets and verified receipts stay in history. If delivery cannot be confirmed, the old message remains unconfirmed and the Client offers no resend for it. Other authorized device copies keep their own state. The Windows Electron loopback test covers cancellation, two distinct device votes, lost commit response, SQLCipher reopen and fresh delivery through the native Go Relay. Installed acceptance remains open.
 
-When a temporary room is gone, an expired text can be moved back to an empty draft if the Client can prove that it never prepared a packet for any device. On expiry, the Client saves that evidence with the protected history row in the same transaction that consumes the pending intent. Moving the text is an explicit local action. It retires the original message ID and leaves any later send to a new composer action. Earlier expired rows without this evidence remain in history.
+When a temporary room is gone, an expired text can be moved back to an empty draft if the Client can prove that it never prepared a packet for any device. On expiry, the Client saves that evidence with the protected history row in the same transaction that consumes the pending intent. The action is available while the proof matches the current local device and friendship revision. Moving the text is an explicit local action. It retires the original message ID and leaves any later send to a new composer action. Earlier expired rows without this evidence remain in history.
 
 ### Recovery of the first Signal receipt
 

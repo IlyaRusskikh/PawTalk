@@ -512,18 +512,20 @@ function usesTimelineCursor(cursor) {
 }
 
 const deliveryStatuses = new Set(['queued', 'authorization-required', 'relay-accepted', 'device-delivered', 'read', 'expired', 'delivery-uncertain']);
+const draftRestoreCandidate = Symbol('Friends draft restore candidate');
 
-function projectDeliveryFacts({ deliveryStatus, relayStorage, canRetryText, canRestoreDraft, waitingForDevices, relayWasAccepted }) {
+function projectDeliveryFacts({ deliveryStatus, relayStorage, canRetryText, draftRestoreDeviceId, waitingForDevices, relayWasAccepted }) {
   if (!deliveryStatuses.has(deliveryStatus) ||
       (relayStorage !== undefined && !['volatile', 'persistent'].includes(relayStorage)) ||
       (canRetryText !== undefined && (canRetryText !== true || deliveryStatus !== 'expired')) ||
-      (canRestoreDraft !== undefined && (canRestoreDraft !== true || deliveryStatus !== 'expired' || canRetryText)) ||
+      (draftRestoreDeviceId !== undefined && (typeof draftRestoreDeviceId !== 'string' ||
+        !profilePattern.test(draftRestoreDeviceId) || deliveryStatus !== 'expired' || canRetryText)) ||
       (waitingForDevices !== undefined && (waitingForDevices !== true || deliveryStatus !== 'queued')) ||
       (relayWasAccepted !== undefined && (relayWasAccepted !== true || deliveryStatus !== 'delivery-uncertain'))) {
     throw new Error('Invalid outgoing Friends delivery status');
   }
   return { deliveryStatus, ...(relayStorage && { relayStorage }), ...(canRetryText && { canRetryText }),
-    ...(canRestoreDraft && { canRestoreDraft }),
+    ...(draftRestoreDeviceId && { [draftRestoreCandidate]: draftRestoreDeviceId }),
     ...(waitingForDevices && { waitingForDevices }), ...(relayWasAccepted && { relayWasAccepted }) };
 }
 
@@ -584,13 +586,13 @@ function projectPage(page, includeReceivedAt = false, outgoingMode = false, canR
     }
     if (bookmarked) projection.bookmarked = true;
     if (outgoingMode && item.direction === 'outgoing') {
-      const { sentAtMs, deliveryStatus, relayStorage, canRetryText, canRestoreDraft, waitingForDevices, relayWasAccepted } = item;
+      const { sentAtMs, deliveryStatus, relayStorage, canRetryText, draftRestoreDeviceId, waitingForDevices, relayWasAccepted } = item;
       const imported = item.historyImported === true;
       if (sequence !== null || !validReceivedAt(sentAtMs) ||
           (imported && (deliveryStatus !== undefined || waitingForDevices !== undefined || relayWasAccepted !== undefined)) ||
           (relayStorage !== undefined && (imported || !['volatile', 'persistent'].includes(relayStorage))) ||
           (canRetryText !== undefined && (canRetryText !== true || deliveryStatus !== 'expired' || item.attachment || imported)) ||
-          (canRestoreDraft !== undefined && (canRestoreDraft !== true || deliveryStatus !== 'expired' || item.attachment || imported || canRetryText)) ||
+          (draftRestoreDeviceId !== undefined && (item.attachment || imported)) ||
           (item.attachment && (waitingForDevices !== undefined || relayWasAccepted !== undefined))) {
         throw new Error('Invalid outgoing Friends history item');
       }
@@ -3022,6 +3024,15 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     }
   }
 
+  async function readDraftRestoreDevice(profileId) {
+    // The device credential gate can itself need the protected writer.
+    try {
+      const deviceId = await messaging?.outbox?.getDeviceId({ profileId });
+      if (typeof deviceId === 'string' && profilePattern.test(deviceId)) return deviceId;
+    } catch { /* History stays available without draft recovery. */ }
+    return undefined;
+  }
+
   async function readDeliveryStatuses(store, profileId, request, epoch) {
     const scope = deliverySlot;
     if (!scope || scope.token !== request.token || scope.peerId !== request.peerId || scope.profileId !== profileId) {
@@ -3029,15 +3040,17 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     }
     const pairs = new FriendsPairStore({ storage: store, localProfileId: profileId });
     return store.transaction(async tx => {
-      if (!allowed(epoch)) return { status: 'locked' };
+      if (!allowed(epoch) || deliverySlot !== scope) return { status: 'locked' };
       const pair = await readCurrentFriend(tx, pairs, profileId, scope.peerId);
       if (!pair || pair.friendSinceMs !== scope.friendSinceMs || pair.revision !== scope.pairRevision) return { status: 'none' };
       if (typeof tx.readOutgoingHistoryDelivery !== 'function') return { status: 'unavailable' };
+      const currentPair = { friendSinceMs: pair.friendSinceMs, pairRevision: pair.revision };
       const items = [];
       const nowMs = now();
       for (const messageId of request.messageIds) {
         if (!allowed(epoch)) return { status: 'locked' };
-        const item = await tx.readOutgoingHistoryDelivery({ profileId, peerId: scope.peerId, messageId, nowMs });
+        const item = await tx.readOutgoingHistoryDelivery({ profileId, peerId: scope.peerId, messageId, nowMs,
+          ...(typeof messaging?.outbox?.getDeviceId === 'function' && { currentPair }) });
         if (item === null) continue;
         if (item?.messageId !== messageId) throw new Error('Invalid outgoing Friends delivery status');
         const galleryDelivery = typeof tx.getState === 'function' && await readDMOutgoingGalleryDelivery(tx, { profileId, peerId: scope.peerId, messageId });
@@ -3075,7 +3088,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     const { peerId, friendSinceMs } = scope;
     const pairs = new FriendsPairStore({ storage: store, localProfileId: profileId });
     return store.transaction(async tx => {
-      if (!allowed(epoch)) return { status: 'locked' };
+      if (!allowed(epoch) || deliverySlot !== scope) return { status: 'locked' };
       const pair = await readCurrentFriend(tx, pairs, profileId, peerId);
       if (!pair || pair.friendSinceMs !== friendSinceMs || pair.revision !== scope.pairRevision) return { status: 'none' };
       if (typeof tx.readConversationTimelineUpdates !== 'function') return { status: 'unavailable' };
@@ -3653,6 +3666,8 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       const readReceipts = operation === 'read-receipt-get' || operation === 'read-receipt-set';
       const options = { profileId, cursor: seek?.cursor ?? null, limit: directory ? directoryScanSize : pageSize };
       const readAt = directory ? now() : null;
+      const readLease = current;
+      const deliveryScope = deliverySlot;
       let page;
       let onlineLease;
       if (contactUpdate) {
@@ -3814,8 +3829,29 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         }) ?? projectPage(await store.readIncomingHistory(input));
       }
       if (!allowed(epoch) || ((directory || search) && page === null)) return revokedStatus(epoch);
+      const candidates = [...(page?.items ?? page?.payload?.items ?? []), ...(page?.changedItems ?? [])]
+        .filter(item => item[draftRestoreCandidate] !== undefined);
+      const localDeviceId = candidates.length ? await readDraftRestoreDevice(profileId) : undefined;
       const confirmed = await readIdentity();
       if (!allowed(epoch) || confirmed?.profileId !== profileId) return revokedStatus(epoch);
+      if (candidates.length > 0) {
+        const stillReading = () => allowed(epoch) && current === readLease && (conversation || deliverySlot === deliveryScope);
+        if (!stillReading()) return revokedStatus(epoch);
+        const binding = conversation ? { peerId: page.payload.peerId, friendSinceMs: page.friendSinceMs, pairRevision: page.pairRevision }
+          : deliveryScope;
+        const matchesDevice = candidates.some(candidate => candidate[draftRestoreCandidate] === localDeviceId);
+        const samePair = binding && matchesDevice && await readLease.store.transaction(async tx => {
+          if (!stillReading()) return false;
+          const pairs = new FriendsPairStore({ storage: readLease.store, localProfileId: profileId });
+          const pair = await readCurrentFriend(tx, pairs, profileId, binding.peerId);
+          return pair !== null && pair.friendSinceMs === binding.friendSinceMs && pair.revision === binding.pairRevision;
+        });
+        if (!stillReading()) return revokedStatus(epoch);
+        for (const candidate of candidates) {
+          if (samePair && candidate[draftRestoreCandidate] === localDeviceId) candidate.canRestoreDraft = true;
+          delete candidate[draftRestoreCandidate];
+        }
+      }
       if (operation === 'relationship-get' && page.status === 'ready') {
         for (const [token, binding] of relationshipTokens) {
           if (binding.peerId === request.peerId) relationshipTokens.delete(token);

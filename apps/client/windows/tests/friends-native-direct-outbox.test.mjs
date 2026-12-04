@@ -739,7 +739,8 @@ test('waiting temporary text survives reopen, never claims keys for a different 
   const sibling = { ...f.guardedSet.targets.pop(), siblingRole: 'initiator' };
   const { listPendingFriendsTextFromTransaction } = pendingText;
   const list = () => f.db.transaction(tx => listPendingFriendsTextFromTransaction(tx, { localProfileId: profileId }));
-  const timeline = () => f.db.transaction(tx => tx.readConversationTimeline({ profileId, peerId, nowMs: f.state.time }));
+  const timeline = () => f.db.transaction(tx => tx.readConversationTimeline({ profileId, peerId, nowMs: f.state.time,
+    downloadPair: { friendSinceMs, pairRevision: 1 } }));
   let claimExpired = false;
   let driftAfterClaim = false;
   const prepareTemporarySiblingBootstrap = t.mock.fn(async () => {
@@ -806,8 +807,8 @@ test('waiting temporary text survives reopen, never claims keys for a different 
   f.state.time = record.expiresAtMs;
   assert.deepEqual(await process(), { committed: 0, expired: 1, after: messageId });
   assert.deepEqual(await list(), []);
-  assert.deepEqual((await timeline()).items.map(item => [item.messageId, item.deliveryStatus, item.canRetryText, item.canRestoreDraft]),
-    [[messageId, 'expired', undefined, true]]);
+  assert.deepEqual((await timeline()).items.map(item => [item.messageId, item.deliveryStatus, item.canRetryText, item.draftRestoreDeviceId]),
+    [[messageId, 'expired', undefined, localDeviceId]]);
   await f.db.transaction(async tx => {
     const origin = { profileId, peerId, messageId, localDeviceId, friendSinceMs, nowMs: f.state.time };
     assert.equal(await tx.hasRetiredUnstagedText(origin), true);
@@ -843,27 +844,51 @@ test('a closed temporary room leaves only proven unsent text recoverable as a dr
   });
   const stage = t.mock.fn(async () => ({ status: 'unavailable' }));
   let deviceId = localDeviceId;
+  const readingDevice = Promise.withResolvers();
+  const finishDeviceRead = Promise.withResolvers();
+  let pauseDeviceRead = false;
   const service = history.createFriendsHistoryService({
     readIdentity: async () => ({ profileId }),
     openStore: async () => ({ ...f.store, close() {} }),
     mayRead: () => true,
     now: () => f.state.time,
     readRelaySelectionMissing: async () => true,
-    messaging: { stage, outbox: { getDeviceId: async () => deviceId } },
+    messaging: { stage, outbox: { getDeviceId: async () => {
+      if (pauseDeviceRead) {
+        readingDevice.resolve();
+        await finishDeviceRead.promise;
+      }
+      return deviceId;
+    } } },
   });
   t.after(() => service.close());
   const open = await service.conversation({ peerId });
   assert.equal(open.status, 'ready');
   assert.equal(open.deliveryRouteMissing, true);
+  const capabilities = items => Object.fromEntries(items.map(item => [item.messageId, item.canRestoreDraft]));
+  assert.deepEqual(capabilities(open.items), { [messageId]: true, [legacyId]: undefined });
+  assert.equal(Reflect.ownKeys(open.items.find(item => item.messageId === messageId)).some(key =>
+    typeof key === 'symbol' || key === 'draftRestoreDeviceId'), false);
   assert.deepEqual(await f.db.transaction(async tx => {
-    const read = id => tx.readOutgoingHistoryDelivery({ profileId, peerId, messageId: id, nowMs: f.state.time });
-    return [(await read(messageId)).canRestoreDraft, (await read(legacyId)).canRestoreDraft];
-  }), [true, undefined]);
-  const request = { peerId, messageId, token: open.deliveryToken, draftToken: open.draftToken };
+    const read = downloadPair => tx.readConversationTimelineUpdates({
+      profileId, peerId, after: 0, nowMs: f.state.time, downloadPair,
+    });
+    const origin = { friendSinceMs, pairRevision: 1 };
+    return [await read(origin), await read({ ...origin, pairRevision: 2 }), await read({ ...origin, friendSinceMs: friendSinceMs + 1 })]
+      .map(page => page.items.find(item => item.messageId === messageId)?.draftRestoreDeviceId);
+  }), [localDeviceId, undefined, undefined]);
+  const delivery = token => service.deliveryStatuses({ peerId, token, messageIds: [messageId, legacyId] });
+  assert.deepEqual(capabilities((await delivery(open.deliveryToken)).items), { [messageId]: true, [legacyId]: undefined });
+  let request = { peerId, messageId, token: open.deliveryToken, draftToken: open.draftToken };
   assert.deepEqual(await service.restorePendingTextDraft({ ...request, messageId: legacyId }, () => true), { status: 'unavailable' });
   deviceId = id('a');
   assert.deepEqual(await service.restorePendingTextDraft(request, () => true), { status: 'unavailable' });
+  assert.deepEqual(capabilities((await delivery(open.deliveryToken)).items), { [messageId]: undefined, [legacyId]: undefined });
+  const moved = await service.conversation({ peerId });
+  assert.deepEqual(capabilities(moved.items), { [messageId]: undefined, [legacyId]: undefined });
   deviceId = localDeviceId;
+  const returned = await service.conversation({ peerId });
+  request = { ...request, token: returned.deliveryToken, draftToken: returned.draftToken };
   const restored = await service.restorePendingTextDraft(request, () => true);
   assert.deepEqual([restored.status, restored.draft], ['restored', f.input.text]);
   assert.deepEqual(await service.restorePendingTextDraft(request, () => true), { status: 'unavailable' });
@@ -876,6 +901,29 @@ test('a closed temporary room leaves only proven unsent text recoverable as a dr
   assert.deepEqual((await listCopies(f)).items, []);
   assert.equal(stage.mock.callCount(), 0);
   assert.equal(f.encryptions(), 0);
+
+  const racedId = id('9');
+  await f.db.transaction(async tx => {
+    const text = { profileId, peerId, messageId: racedId, text: f.input.text, sentAtMs: baseTime };
+    await tx.savePendingOutgoingText(text);
+    await tx.saveExpiredOutgoingText({ ...text, expiredDraftOrigin: { localDeviceId, friendSinceMs, pairRevision: 1 } });
+  });
+  pauseDeviceRead = true;
+  const opening = service.conversation({ peerId });
+  await readingDevice.promise;
+  try {
+    await f.db.transaction(async tx => {
+      const snapshot = await f.pairs.readPairFromTransaction(tx, profileId, peerId);
+      assert.equal(await f.pairs.compareAndSetPairFromTransaction(tx, profileId, peerId, snapshot, {
+        ...snapshot, pair: { ...snapshot.pair, revision: 2, changedAtMs: f.state.time },
+      }), true);
+    });
+  } finally {
+    finishDeviceRead.resolve();
+  }
+  const refreshed = await opening;
+  assert.equal(refreshed.status, 'ready');
+  assert.deepEqual(capabilities(refreshed.items), { [racedId]: undefined, [legacyId]: undefined });
 });
 
 test('moving an exact temporary pending text to the draft retires only its unsent intent and fences the old tokens', async t => {

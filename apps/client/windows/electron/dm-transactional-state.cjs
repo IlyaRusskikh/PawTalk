@@ -658,7 +658,7 @@ function openTransaction(connection, profileId) {
     for (const [, row] of rows) {
       const messageId = row.toString('hex', 1);
       if (row[0] === 1) {
-        const outgoing = await readOutgoingTimelineItem(timeline, owner, peerId, messageId, nowMs, true, localOnly);
+        const outgoing = await readOutgoingTimelineItem(timeline, owner, peerId, messageId, nowMs, true, localOnly, downloadPair);
         if (outgoing === null && await read(timeline.outgoingDeleted + messageId, 32, 32) !== null) continue;
         if (outgoing === null) throw new Error('Missing outgoing DM timeline reference');
         items.push(outgoing);
@@ -769,9 +769,9 @@ function openTransaction(connection, profileId) {
     return proof;
   }
 
-  async function readExpiredDraftProof(timeline, messageId, history) {
+  async function matchesExpiredDraftProof(timeline, messageId, origin, history) {
     const proof = await read(timeline.outgoingExpiredDraft + messageId, 80, 80);
-    return proof?.subarray(48).equals(contentDigest(history)) ? proof : null;
+    return proof !== null && proof.equals(expiredDraftProof(origin, history));
   }
 
   function checkHistoryClear(mayContinue) {
@@ -861,7 +861,7 @@ function openTransaction(connection, profileId) {
       safeTextExpiry: safeTextExpiry && !wasRead && !delivered };
   }
 
-  async function readOutgoingTimelineItem(timeline, owner, peerId, messageId, nowMs, includeText = true, localOnly = false) {
+  async function readOutgoingTimelineItem(timeline, owner, peerId, messageId, nowMs, includeText = true, localOnly = false, currentPair) {
     const record = await read(timeline.outgoing + messageId, maxOutgoingHistoryRecordBytes);
     if (record === null) return null;
     const outgoing = readOutgoingHistoryRecord(record, owner, peerId, includeText);
@@ -884,12 +884,19 @@ function openTransaction(connection, profileId) {
     const deliveryStatus = !delivered && file?.expired ? 'expired' : projected;
     const canRetryText = safeTextExpiry && nowMs >= outgoing.sentAtMs && outgoingTextHistoryHasRetryCapacity(outgoing.transfers) &&
       await read(stateKey(retryOriginNamespace, textRetryOriginKey({ profileId: owner, peerId, messageId })), 40, 40) !== null;
-    const canRestoreDraft = deliveryStatus === 'expired' && outgoing.retryHistory && !outgoing.transfers.length &&
-      !canRetryText && nowMs >= outgoing.sentAtMs && await readExpiredDraftProof(timeline, messageId, record) !== null;
+    let draftRestoreDeviceId;
+    if (currentPair && deliveryStatus === 'expired' && outgoing.retryHistory &&
+        !outgoing.transfers.length && !canRetryText && nowMs >= outgoing.sentAtMs) {
+      const proof = await read(timeline.outgoingExpiredDraft + messageId, 80, 80);
+      if (proof !== null) {
+        const localDeviceId = proof.toString('hex', 0, 32);
+        if (proof.equals(expiredDraftProof({ localDeviceId, ...currentPair }, record))) draftRestoreDeviceId = localDeviceId;
+      }
+    }
     const retainsAcceptance = deliveryStatus === 'delivery-uncertain' && relayWasAccepted;
     const showsRelayStorage = storageClass && (retainsAcceptance || ['relay-accepted', 'device-delivered', 'read'].includes(deliveryStatus));
     const facts = { messageId, deliveryStatus, ...(showsRelayStorage && { relayStorage: storageClass }), ...(canRetryText && { canRetryText: true }),
-      ...(canRestoreDraft && { canRestoreDraft: true }),
+      ...(draftRestoreDeviceId && { draftRestoreDeviceId }),
       ...(retainsAcceptance && { relayWasAccepted: true }) };
     if (includeText && !file && !legacyInteractive && outgoing.transfers.length &&
         (await read(outgoingTextMutationOrigin(owner, peerId, messageId), 1, 1))?.equals(bookmarkMarker)) {
@@ -2055,11 +2062,11 @@ function openTransaction(connection, profileId) {
       identifier(messageId);
       return run(() => readOutgoingTimelineItem(timeline, owner, peerId, messageId, nowMs));
     },
-    readOutgoingHistoryDelivery({ profileId: owner, peerId, messageId, nowMs }) {
+    readOutgoingHistoryDelivery({ profileId: owner, peerId, messageId, nowMs, currentPair }) {
       if (!Number.isSafeInteger(nowMs) || nowMs <= 0) throw new Error('Invalid DM timeline clock');
       const timeline = timelineKeys(owner, peerId);
       identifier(messageId);
-      return run(() => readOutgoingTimelineItem(timeline, owner, peerId, messageId, nowMs, false));
+      return run(() => readOutgoingTimelineItem(timeline, owner, peerId, messageId, nowMs, false, false, currentPair));
     },
     removeOutgoingHistory({ profileId: owner, peerId, messageId }) {
       const timeline = timelineKeys(owner, peerId);
@@ -2268,8 +2275,7 @@ function openTransaction(connection, profileId) {
       return run(async () => {
         const history = await read(key, maxOutgoingHistoryRecordBytes);
         if (history === null) return null;
-        const proof = await readExpiredDraftProof(timeline, messageId, history);
-        if (!proof?.equals(expiredDraftProof(origin, history))) return null;
+        if (!await matchesExpiredDraftProof(timeline, messageId, origin, history)) return null;
         const outgoing = readOutgoingHistoryRecord(history, owner, peerId);
         if (!outgoing.retryHistory || outgoing.transfers.length) return null;
         return { text: outgoing.text, sentAtMs: outgoing.sentAtMs };
@@ -2282,8 +2288,7 @@ function openTransaction(connection, profileId) {
         : createPendingTextHistoryRecord({ text, sentAtMs, authorizationRequired: true });
       return run(async () => {
         if (!(await read(key, maxOutgoingHistoryRecordBytes))?.equals(expected)) return false;
-        if (expiredOrigin && !(await readExpiredDraftProof(timeline, messageId, expected))
-          ?.equals(expiredDraftProof(expiredOrigin, expected))) return false;
+        if (expiredOrigin && !await matchesExpiredDraftProof(timeline, messageId, expiredOrigin, expected)) return false;
         await connection.put(timeline.outgoingUnstagedRetired + messageId, bookmarkMarker, true);
         await removeOutgoingHistoryBody(timeline, owner, peerId, messageId);
         await advanceActivity(timeline.incoming);
