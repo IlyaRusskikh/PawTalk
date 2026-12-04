@@ -101,6 +101,24 @@ test('a signed file gallery feature is independent from receipt and standby supp
   assert.equal(capability.isFriendsStandbyCapability(friendsFileGalleryCapability), false);
 });
 
+test('a preview capability requires the exact consent, receiving device and revision', async () => {
+  const { signFriendsFilePreviewCapability, verifyFriendsFilePreviewCapability } = capability;
+  const { fields, proof: receipt, devicePrivateKey, other, currentDevice } = await fixture();
+  const claim = { ...fields, consentDigest: id('a'), routeRevision: 7, supported: true };
+  const proof = signFriendsFilePreviewCapability({ ...claim, devicePrivateKey });
+  const scope = { proof, device: await currentDevice(), peerProfileId: fields.profileId,
+    signalPublicKey: fields.signalPublicKey, relayId: fields.relayId, generationId: fields.generationId,
+    consentDigest: claim.consentDigest, routeRevision: claim.routeRevision, nowMs };
+  assert.deepEqual(verifyFriendsFilePreviewCapability(scope), { version: 1, feature: 'friends-file-preview-v5', ...claim });
+  const withdrawal = signFriendsFilePreviewCapability({ ...claim, supported: false, devicePrivateKey });
+  for (const changes of [
+    { proof: receipt }, { proof: withdrawal }, { proof: { ...withdrawal, supported: true } },
+    { proof: { ...proof, routeRevision: 8 }, routeRevision: 8 },
+    { consentDigest: id('b') }, { routeRevision: 8 }, { device: await currentDevice(other.deviceId) },
+    { generationId: id('b') }, { signalPublicKey: signalKey(0x35) },
+  ]) assert.equal(verifyFriendsFilePreviewCapability({ ...scope, ...changes }), null);
+});
+
 test('rejects wrong peer, sibling, Signal pin, Relay generation and renewed roster', async () => {
   const f = await fixture();
   const device = await f.currentDevice();

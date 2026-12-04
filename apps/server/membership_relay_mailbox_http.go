@@ -241,6 +241,8 @@ func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error
 		}
 		request.readReceiptCapabilityProof = proof
 		expected = []string{"proof"}
+	case "publishFilePreviewCapability":
+		expected = []string{"proof"}
 	case "publishIdentity":
 		expected = []string{"rosterHead", "signalPublicKey", "signature"}
 	case "fetch", "getIdentity":
@@ -253,7 +255,7 @@ func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error
 		expected = []string{"senderId", "senderDeviceId", "envelopeId", "digest", "routeRevision"}
 	case "confirmDirectConsent", "confirmAlternateConsent", "lookupDirectConsent", "getConsentSignalIdentity":
 		expected = []string{"digest"}
-	case "getReadReceiptCapability", "getFileGalleryCapability":
+	case "getReadReceiptCapability", "getFileGalleryCapability", "getFilePreviewCapability":
 		if !validHexID(request.digest, 64) {
 			return request, errRelaySessionDenied
 		}
@@ -490,6 +492,9 @@ func (handler *relayMailboxHTTPHandler) ServeHTTP(w http.ResponseWriter, r *http
 		if request.op == "finish" && handler.attachmentResumeHTTPReady() && handler.mailbox.fileGalleryCapabilityHTTPEnabled() {
 			w.Header().Set(relayFileGalleryCapabilityHeader, "1")
 		}
+		if request.op == "finish" && handler.attachmentResumeHTTPReady() && handler.mailbox.filePreviewCapabilityHTTPEnabled() {
+			w.Header().Set(relayFilePreviewCapabilityHeader, "1")
+		}
 		if request.op == "finish" && handler.mailbox.consentPreKeyHTTPEnabled() {
 			w.Header().Set("PawTalk-Consent-PreKey", "1")
 			if handler.temporaryEnrollment && handler.storageClass == "volatile" && handler.mailbox.temporarySiblingStore() != nil {
@@ -668,6 +673,12 @@ func (handler *relayMailboxHTTPHandler) handle(ctx context.Context, controller *
 	}
 	if request.op == "getReadReceiptCapability" || request.op == "getStandbyCapability" || request.op == "getFileGalleryCapability" {
 		return mailbox.getDeviceCapabilityHTTP(ctx, controller, request, binding, credential, reply)
+	}
+	if request.op == "publishFilePreviewCapability" || request.op == "getFilePreviewCapability" {
+		if !handler.attachmentResumeHTTPReady() {
+			return errRelayDirectRouteDenied
+		}
+		return mailbox.filePreviewCapabilityHTTP(ctx, controller, request, binding, credential, reply)
 	}
 	if request.op == "claimConsentPreKey" {
 		return mailbox.claimConsentPreKey(ctx, request, binding, credential, func(handoff context.Context, result relayConsentPreKeyReply) error {

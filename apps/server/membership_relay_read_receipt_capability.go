@@ -55,37 +55,45 @@ func (mailbox relayDeviceMailbox) deviceCapabilityFeature(op, feature string) bo
 
 func parseRelayReadReceiptCapabilityProof(raw json.RawMessage) (relayReadReceiptCapabilityProof, error) {
 	var proof relayReadReceiptCapabilityProof
-	if len(raw) < 2 || len(raw) > 1024 {
-		return proof, errRelayDirectRouteDenied
-	}
-	fields := map[string]any{
+	err := readRelayDeviceCapabilityFields(raw, relayDeviceCapabilityFields(&proof))
+	return proof, err
+}
+
+func relayDeviceCapabilityFields(proof *relayReadReceiptCapabilityProof) map[string]any {
+	return map[string]any{
 		"version": &proof.Version, "feature": &proof.Feature, "profileId": &proof.ProfileID, "deviceId": &proof.DeviceID,
 		"rosterHead": &proof.RosterHead, "signalPublicKey": &proof.SignalPublicKey, "relayId": &proof.RelayID,
 		"generationId": &proof.GenerationID, "issuedAtMs": &proof.IssuedAtMS, "expiresAtMs": &proof.ExpiresAtMS, "signature": &proof.Signature,
 	}
+}
+
+func readRelayDeviceCapabilityFields(raw json.RawMessage, fields map[string]any) error {
+	if len(raw) < 2 || len(raw) > 1024 {
+		return errRelayDirectRouteDenied
+	}
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	if token, err := decoder.Token(); err != nil || token != json.Delim('{') {
-		return proof, errRelayDirectRouteDenied
+		return errRelayDirectRouteDenied
 	}
 	for decoder.More() {
 		token, err := decoder.Token()
 		name, ok := token.(string)
 		target := fields[name]
 		if err != nil || !ok || target == nil || decoder.Decode(target) != nil {
-			return proof, errRelayDirectRouteDenied
+			return errRelayDirectRouteDenied
 		}
 		delete(fields, name)
 	}
 	if token, err := decoder.Token(); err != nil || token != json.Delim('}') || len(fields) != 0 {
-		return proof, errRelayDirectRouteDenied
+		return errRelayDirectRouteDenied
 	}
 	if _, err := decoder.Token(); !errors.Is(err, io.EOF) {
-		return proof, errRelayDirectRouteDenied
+		return errRelayDirectRouteDenied
 	}
-	return proof, nil
+	return nil
 }
 
-func verifyRelayDeviceCapability(proof relayReadReceiptCapabilityProof, feature string, scope relaypolicy.FriendCodeScope, roster storedRelayRoster, nowMS int64) error {
+func verifyRelayDeviceCapability(proof relayReadReceiptCapabilityProof, feature string, scope relaypolicy.FriendCodeScope, roster storedRelayRoster, nowMS int64, bindings ...string) error {
 	if proof.Version != 1 || proof.Feature != feature || proof.RelayID != scope.RelayID ||
 		proof.GenerationID != scope.GenerationID || proof.ProfileID != roster.profileID || proof.RosterHead != roster.head || roster.quarantined ||
 		proof.IssuedAtMS <= 0 || proof.IssuedAtMS > nowMS || proof.ExpiresAtMS <= nowMS || proof.ExpiresAtMS > relayHostSafeInteger ||
@@ -96,8 +104,9 @@ func verifyRelayDeviceCapability(proof relayReadReceiptCapabilityProof, feature 
 	if err != nil || signal[0] != 0x05 {
 		return errRelayDirectRouteDenied
 	}
-	frame, err := signatureFrame(relayReadReceiptCapabilityDomain, "1", proof.Feature, proof.ProfileID, proof.DeviceID, proof.RosterHead,
-		proof.SignalPublicKey, proof.RelayID, proof.GenerationID, strconv.FormatInt(proof.IssuedAtMS, 10), strconv.FormatInt(proof.ExpiresAtMS, 10))
+	fields := []string{relayReadReceiptCapabilityDomain, "1", proof.Feature, proof.ProfileID, proof.DeviceID, proof.RosterHead,
+		proof.SignalPublicKey, proof.RelayID, proof.GenerationID, strconv.FormatInt(proof.IssuedAtMS, 10), strconv.FormatInt(proof.ExpiresAtMS, 10)}
+	frame, err := signatureFrame(append(fields, bindings...)...)
 	if err != nil {
 		return err
 	}

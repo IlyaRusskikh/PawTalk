@@ -8,12 +8,14 @@ const domain = 'pawtalk-friends-device-capability-v1';
 const version = 1;
 const friendsReadReceiptCapability = 'friends-read-receipt-v1';
 const friendsFileGalleryCapability = 'friends-file-gallery-v4';
+const friendsFilePreviewCapability = 'friends-file-preview-v5';
 const friendsStandbyProposalCapability = 'friends-standby-proposal-v1';
 const friendsStandbyTextCapability = 'friends-standby-text-v1';
 const maxFriendsReadReceiptCapabilityLifetimeMs = 5 * 60_000;
 const claimFields = ['profileId', 'deviceId', 'rosterHead', 'signalPublicKey', 'relayId', 'generationId', 'issuedAtMs', 'expiresAtMs'];
 const payloadFields = ['version', 'feature', ...claimFields];
-const proofFields = [...payloadFields, 'signature'];
+const previewFields = ['consentDigest', 'routeRevision', 'supported'];
+const capabilityFields = feature => feature === friendsFilePreviewCapability ? [...payloadFields, ...previewFields] : payloadFields;
 const isId = value => typeof value === 'string' && value.length === 64 && !/[^a-f0-9]/.test(value);
 const isTime = value => Number.isSafeInteger(value) && value > 0;
 const isFriendsStandbyCapability = value => value === friendsStandbyProposalCapability || value === friendsStandbyTextCapability;
@@ -35,23 +37,25 @@ function deviceIdForKey(value) {
 }
 
 function validPayload({ version: wireVersion, profileId, deviceId, rosterHead, signalPublicKey,
-  relayId, generationId, issuedAtMs, expiresAtMs }) {
+  relayId, generationId, issuedAtMs, expiresAtMs, feature, consentDigest, routeRevision, supported }) {
   return wireVersion === version &&
     [profileId, deviceId, rosterHead, relayId, generationId].every(isId) &&
     canonicalBytes(signalPublicKey, 33)?.[0] === 0x05 &&
     isTime(issuedAtMs) && isTime(expiresAtMs) && expiresAtMs > issuedAtMs &&
-    expiresAtMs - issuedAtMs <= maxFriendsReadReceiptCapabilityLifetimeMs;
+    expiresAtMs - issuedAtMs <= maxFriendsReadReceiptCapabilityLifetimeMs &&
+    (feature !== friendsFilePreviewCapability || (isId(consentDigest) && isTime(routeRevision) && typeof supported === 'boolean'));
 }
 
 function frame(payload) {
-  return signatureFrame(domain, ...payloadFields.map(field => String(payload[field])));
+  return signatureFrame(domain, ...capabilityFields(payload.feature).map(field => String(payload[field])));
 }
 
 // This application signature advertises a receiver implementation capability.
 // The isolated lifetime bound does not select an installed rollout policy.
 function signDeviceCapability(feature, { devicePrivateKey, ...claim } = {}) {
   const payload = { version, feature, ...claim };
-  if (!exactShape(claim, claimFields) || !validPayload(payload) || devicePrivateKey?.type !== 'private' ||
+  const expectedClaims = feature === friendsFilePreviewCapability ? [...claimFields, ...previewFields] : claimFields;
+  if (!exactShape(claim, expectedClaims) || !validPayload(payload) || devicePrivateKey?.type !== 'private' ||
       devicePrivateKey.asymmetricKeyType !== 'ed25519' ||
       deviceIdForKey(createPublicKey(devicePrivateKey).export({ format: 'jwk' }).x) !== payload.deviceId) {
     throw new Error('Invalid local Friends device capability');
@@ -62,14 +66,18 @@ function signDeviceCapability(feature, { devicePrivateKey, ...claim } = {}) {
 
 // The caller supplies the exact device from the current pinned roster and its
 // verified Signal pin, and fences changes to that authority around use.
-function verifyDeviceCapability(feature, { proof, device, peerProfileId, signalPublicKey, relayId, generationId, nowMs } = {}) {
-  if (!exactShape(proof, proofFields) || !device || !isTime(nowMs)) return null;
-  const payload = Object.fromEntries(payloadFields.map(field => [field, proof[field]]));
+function verifyDeviceCapability(feature, { proof, device, peerProfileId, signalPublicKey, relayId, generationId, nowMs,
+  consentDigest, routeRevision } = {}) {
+  const fields = capabilityFields(feature);
+  if (!exactShape(proof, [...fields, 'signature']) || !device || !isTime(nowMs)) return null;
+  const payload = Object.fromEntries(fields.map(field => [field, proof[field]]));
   const signature = canonicalBytes(proof.signature, 64);
   if (!signature || payload.feature !== feature || !validPayload(payload) ||
       payload.profileId !== peerProfileId || device.peerProfileId !== peerProfileId ||
       payload.deviceId !== device.deviceId || payload.rosterHead !== device.rosterHead ||
       payload.signalPublicKey !== signalPublicKey || payload.relayId !== relayId || payload.generationId !== generationId ||
+      (feature === friendsFilePreviewCapability && (payload.consentDigest !== consentDigest ||
+        payload.routeRevision !== routeRevision || payload.supported !== true)) ||
       !isTime(device.expiresAtMs) || payload.issuedAtMs > nowMs || payload.expiresAtMs <= nowMs ||
       payload.expiresAtMs > device.expiresAtMs || deviceIdForKey(device.deviceKey) !== device.deviceId ||
       !verifyFriendsRootSignature(device.deviceKey, frame(payload), signature)) return null;
@@ -92,6 +100,14 @@ function verifyFriendsFileGalleryCapability(input) {
   return verifyDeviceCapability(friendsFileGalleryCapability, input);
 }
 
+function signFriendsFilePreviewCapability(input) {
+  return signDeviceCapability(friendsFilePreviewCapability, input);
+}
+
+function verifyFriendsFilePreviewCapability(input) {
+  return verifyDeviceCapability(friendsFilePreviewCapability, input);
+}
+
 function signFriendsStandbyCapability(feature, input) {
   if (!isFriendsStandbyCapability(feature)) throw new Error('Invalid Friends standby capability feature');
   return signDeviceCapability(feature, input);
@@ -109,6 +125,9 @@ module.exports = {
   friendsFileGalleryCapability,
   signFriendsFileGalleryCapability,
   verifyFriendsFileGalleryCapability,
+  friendsFilePreviewCapability,
+  signFriendsFilePreviewCapability,
+  verifyFriendsFilePreviewCapability,
   friendsStandbyProposalCapability,
   friendsStandbyTextCapability,
   isFriendsStandbyCapability,

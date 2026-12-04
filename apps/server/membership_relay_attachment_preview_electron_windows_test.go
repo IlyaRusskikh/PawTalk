@@ -62,7 +62,8 @@ func (observer *previewFixtureObserver) ServeHTTP(w http.ResponseWriter, r *http
 		return
 	}
 	switch request.op {
-	case "reserveAttachmentV2", "finishAttachmentUpload", "submitWithAttachments", "submit", "fetch", "fetchAttachmentReference", "fetchAttachment", "getFileGalleryCapability", "lookupDirectConsent":
+	case "reserveAttachmentV2", "finishAttachmentUpload", "submitWithAttachments", "submit", "fetch", "fetchAttachmentReference", "fetchAttachment",
+		"getFileGalleryCapability", "publishFilePreviewCapability", "getFilePreviewCapability", "lookupDirectConsent":
 	default:
 		observer.next.ServeHTTP(w, r)
 		return
@@ -118,6 +119,9 @@ func openPreviewFixtureRelay(t *testing.T, ctx context.Context, scope relaypolic
 		if err := ensureRelayFileGalleryCapabilitySchema(ctx, tx, scope); err != nil {
 			return err
 		}
+		if err := ensureRelayFilePreviewCapabilitySchema(ctx, tx, scope); err != nil {
+			return err
+		}
 		for _, roster := range []relayFanoutRoster{left, right} {
 			profile := verifiedTestRelayRoster(t, roster.proof).profileID
 			grants[profile] = roster.grant
@@ -161,7 +165,7 @@ func openPreviewFixtureRelay(t *testing.T, ctx context.Context, scope relaypolic
 	host := standaloneConsentFixtureHost{t: t, secret: secret, confirmed: head}
 	gate := &relayAuthorityGate{authority: authority, runtime: runtime, project: "pawtalk-abcdef012345",
 		secret: secret, clock: time.Now, observe: host.observe, transition: host.transition}
-	policy := &relayDirectConsentHTTPPolicy{maxOffers: 2, signalIdentity: true, fileGalleryCapability: true,
+	policy := &relayDirectConsentHTTPPolicy{maxOffers: 2, signalIdentity: true, fileGalleryCapability: true, filePreviewCapability: true,
 		limits: relayDirectConsentLimits{maxPairs: 2, challengeTTL: 15 * time.Second, maxLease: 2 * time.Minute, policy: strings.Repeat("b", 64)}}
 	authorize := authorizeConsentManagedRelayDirectRoute(policy.limits.policy)
 	lease, _ := openManagedAttachmentTestLease(t, t.TempDir(), scope)
@@ -278,6 +282,7 @@ func verifyPreviewFixtureRelay(t *testing.T, ctx context.Context, observer *prev
 	if observer.early != 0 || len(observer.published) != 4 || len(observer.submissions) != 4 ||
 		observer.counts["submitWithAttachments"] != attempts || observer.counts["fetchAttachment"] != downloads ||
 		observer.counts["getFileGalleryCapability"] != 2 || observer.counts["submit"] != downloads ||
+		observer.counts["publishFilePreviewCapability"] != 1+downloads/4 || observer.counts["getFilePreviewCapability"] != 3+downloads/4 ||
 		(!observer.primary && observer.counts["fetchAttachmentReference"] < 4) {
 		t.Fatalf("unexpected fixture Relay order/counts: early=%d published=%d addressed=%d counts=%v",
 			observer.early, len(observer.published), len(observer.submissions), observer.counts)

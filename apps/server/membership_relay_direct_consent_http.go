@@ -21,6 +21,7 @@ type relayDirectConsentHTTPPolicy struct {
 	readReceiptCapability bool
 	standbyCapability     bool
 	fileGalleryCapability bool
+	filePreviewCapability bool
 	consentPreKey         bool
 	consentReceipt        bool
 	// Resolve only previously issued terms for this actor using the supplied
@@ -70,7 +71,7 @@ func (mailbox relayDeviceMailbox) resolveDirectConsentTerms(ctx context.Context,
 	first, second := resolved.route.First, resolved.route.Second
 	switch request.op {
 	case "confirmDirectConsent", "getConsentSignalIdentity", "getReadReceiptCapability", "getStandbyCapability",
-		"getFileGalleryCapability", "claimConsentPreKey", "publishConsentReceipt", "getConsentReceipt":
+		"getFileGalleryCapability", "publishFilePreviewCapability", "getFilePreviewCapability", "claimConsentPreKey", "publishConsentReceipt", "getConsentReceipt":
 		if actor != first && actor != second {
 			return relayDirectConsentTerms{}, errRelayDirectRouteDenied
 		}

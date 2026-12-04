@@ -15,7 +15,8 @@ const { readTemporaryOwnDeviceConsentOffer, readTemporaryOwnDeviceConsentPrepare
   require('./friends-temporary-own-device-consent.cjs');
 const { readTemporarySiblingReactivationVote } = require('./friends-temporary-sibling-reactivation.cjs');
 const { friendsReadReceiptCapability, maxFriendsReadReceiptCapabilityLifetimeMs,
-  friendsFileGalleryCapability, isFriendsStandbyCapability, friendsStandbyTextCapability } = require('./friends-read-receipt-capability.cjs');
+  friendsFileGalleryCapability, friendsFilePreviewCapability, isFriendsStandbyCapability,
+  friendsStandbyTextCapability } = require('./friends-read-receipt-capability.cjs');
 
 const endpoint = '/api/dm/v1/mailbox';
 const maxCiphertextBytes = 256 * 1024;
@@ -41,6 +42,7 @@ const claimFields = ['relayId', 'generationId', 'profileId', 'deviceId', 'roster
 const challengeFields = [...claimFields, 'scopes', 'runtimeId', 'nonce', 'issuedMs', 'expiresMs'];
 const signalIdentityFields = ['version', 'profileId', 'deviceId', 'rosterHead', 'signalPublicKey', 'signature'];
 const readReceiptCapabilityFields = ['version', 'feature', ...claimFields, 'signalPublicKey', 'issuedAtMs', 'expiresAtMs', 'signature'];
+const filePreviewCapabilityFields = [...readReceiptCapabilityFields, 'consentDigest', 'routeRevision', 'supported'];
 const authenticated = new WeakMap();
 const directScopes = Object.freeze({ send: 4, receive: 8 });
 const directConsentScopes = directScopes.send | directScopes.receive;
@@ -71,13 +73,16 @@ function base64url(value, bytes) {
 }
 
 function readReceiptCapabilityProof(proof, selected, expected = friendsReadReceiptCapability) {
-  if (!isShape(proof, readReceiptCapabilityFields) || Reflect.ownKeys(proof).length !== readReceiptCapabilityFields.length) return null;
-  const result = Object.fromEntries(readReceiptCapabilityFields.map(field => [field, proof[field]]));
+  const preview = expected === friendsFilePreviewCapability;
+  const fields = preview ? filePreviewCapabilityFields : readReceiptCapabilityFields;
+  if (!isShape(proof, fields) || Reflect.ownKeys(proof).length !== fields.length) return null;
+  const result = Object.fromEntries(fields.map(field => [field, proof[field]]));
   const { version, feature, relayId, generationId, profileId, deviceId, rosterHead, signalPublicKey, issuedAtMs, expiresAtMs, signature } = result;
   if (version !== 1 || feature !== expected || relayId !== selected.relayId || generationId !== selected.generationId ||
       ![profileId, deviceId, rosterHead].every(value => hex(value)) || !base64url(signalPublicKey, 33) ||
       Buffer.from(signalPublicKey, 'base64url')[0] !== 0x05 || !base64url(signature, 64) || !timestamp(issuedAtMs) ||
-      !timestamp(expiresAtMs) || expiresAtMs <= issuedAtMs || expiresAtMs - issuedAtMs > maxFriendsReadReceiptCapabilityLifetimeMs) return null;
+      !timestamp(expiresAtMs) || expiresAtMs <= issuedAtMs || expiresAtMs - issuedAtMs > maxFriendsReadReceiptCapabilityLifetimeMs ||
+      (preview && (!hex(result.consentDigest) || !timestamp(result.routeRevision) || typeof result.supported !== 'boolean'))) return null;
   return Object.freeze(result);
 }
 
@@ -677,6 +682,7 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
   let supportsConsentSignalIdentity = false;
   let supportsReadReceiptCapability = false;
   let supportsFileGalleryCapability = false;
+  let supportsFilePreviewCapability = false;
   let supportsStandbyCapability = false;
   let supportsConsentPreKey = false;
   let supportsConsentReceiptRecovery = false;
@@ -792,6 +798,8 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
             const gallery = response.headersDistinct['pawtalk-file-gallery-capability'];
             supportsFileGalleryCapability = supportsConsentSignalIdentity && supportsAttachmentResume && supportsAttachmentReferences &&
               gallery?.length === 1 && gallery[0] === '1';
+            const preview = response.headersDistinct['pawtalk-file-preview-capability'];
+            supportsFilePreviewCapability = supportsFileGalleryCapability && preview?.length === 1 && preview[0] === '1';
           }
           readMailboxResponse(response, socket, maxBytes, resolve, reject, allowBusy);
         });
@@ -1152,6 +1160,7 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
     get supportsConsentSignalIdentity() { return supportsConsentSignalIdentity; },
     get supportsReadReceiptCapability() { return supportsReadReceiptCapability; },
     get supportsFileGalleryCapability() { return supportsFileGalleryCapability; },
+    get supportsFilePreviewCapability() { return supportsFilePreviewCapability; },
     get supportsStandbyCapability() { return supportsStandbyCapability; },
     get supportsConsentPreKey() { return supportsConsentPreKey; },
     get supportsConsentReceiptRecovery() { return supportsConsentReceiptRecovery; },
@@ -1552,6 +1561,31 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
         const proof = readReceiptCapabilityProof(reply.proof, selected, friendsFileGalleryCapability);
         if (!proof || proof.profileId !== input.peerProfileId || proof.deviceId !== input.peerDeviceId ||
             proof.rosterHead !== input.peerRosterHead) throw mailboxError('PROTOCOL');
+        return proof;
+      });
+    },
+    async publishFilePreviewCapability(input, guard) {
+      if (!supportsFilePreviewCapability) throw mailboxError('DENIED');
+      requireFileGalleryCapability();
+      const proof = isShape(input, ['proof']) ? readReceiptCapabilityProof(input.proof, selected, friendsFilePreviewCapability) : null;
+      if (!proof || proof.profileId !== selected.profileId || proof.deviceId !== selected.deviceId ||
+          proof.rosterHead !== selected.rosterHead) throw mailboxError('INVALID');
+      await readReceiptCapabilityControl({ op: 'publishFilePreviewCapability', proof }, guard, acknowledgementFrom);
+    },
+    async getFilePreviewCapability(input, guard) {
+      if (!supportsFilePreviewCapability) throw mailboxError('DENIED');
+      requireFileGalleryCapability();
+      if (!isShape(input, ['digest', 'routeRevision', 'peerProfileId', 'peerDeviceId', 'peerRosterHead']) ||
+          ![input.digest, input.peerProfileId, input.peerDeviceId, input.peerRosterHead].every(value => hex(value)) ||
+          !timestamp(input.routeRevision) || input.peerProfileId === selected.profileId) throw mailboxError('INVALID');
+      return readReceiptCapabilityControl({ op: 'getFilePreviewCapability', digest: input.digest }, guard, reply => {
+        if (!isShape(reply, ['proof'])) throw mailboxError('PROTOCOL');
+        if (reply.proof === null) return null;
+        const proof = readReceiptCapabilityProof(reply.proof, selected, friendsFilePreviewCapability);
+        if (!proof || proof.profileId !== input.peerProfileId || proof.deviceId !== input.peerDeviceId || proof.supported !== true ||
+            proof.rosterHead !== input.peerRosterHead || proof.consentDigest !== input.digest || proof.routeRevision !== input.routeRevision) {
+          throw mailboxError('PROTOCOL');
+        }
         return proof;
       });
     },
