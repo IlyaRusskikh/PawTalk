@@ -737,3 +737,7 @@ The Windows Electron integration exercised both approval orders against the Go R
 ## Windows Community start after Relay recovery
 
 When the Windows Manager finds retained Relay recovery evidence, it checks the saved Community launch plan and verifies the selected Server artifact through the shipped controller before requesting SCM Start. It also checks that SCM names the current host executable and installation root. The service verifies the launch plan again on entry. The isolated Windows checks covered a compatible Community plan and rejected changed images, a missing compatibility floor and ambiguous state. Installed SCM verification remains open.
+
+## Windows Manager intake controls
+
+The Relay Overview offers Pause intake or Resume intake after the Manager verifies a fresh mode and negotiates the existing read-only intake command with the current Server. Confirming uses the same protected transition as the TUI and binds the request to the exact runtime and authority head. A changed runtime or head requires a fresh observation. The Overview reports confirmation only after the Manager verifies the Server reply and the durable result. It refreshes after an unconfirmed outcome. Pausing intake leaves already accepted data eligible for delivery under the existing quotas and grants.

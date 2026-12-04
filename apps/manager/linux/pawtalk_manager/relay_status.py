@@ -9,6 +9,7 @@ import secrets
 import struct
 import json
 import re
+import time
 from dataclasses import dataclass
 from enum import StrEnum
 
@@ -316,13 +317,27 @@ def _require_windows_relay_control_envelope(raw, scope):
     return reply, runtime
 
 
-def control_windows_relay_intake(controller, action, call, expected_runtime=None):
+def relay_intake_head_token(head):
+    canonical = json.dumps(_relay_authority_head(head), sort_keys=True, separators=(',', ':')).encode('ascii')
+    return hashlib.sha256(canonical).hexdigest()
+
+
+def control_windows_relay_intake(controller, action, call, expected_runtime=None, expected_head_token=None):
     before = read_windows_relay_control_scope(controller.directory)
     if before is None:
         raise ValueError('The local Relay supervisor is unavailable')
     status, runtime = _require_windows_relay_control_envelope(call('relay-runtime-status'), before)
     if _relay_authority_head(status['head']) != before['head'] or (expected_runtime is not None and runtime != expected_runtime):
         raise ValueError('Relay intake requires a fresh authority observation')
+    if expected_head_token is not None:
+        view = validate_runtime_projection(decode_verified_runtime_projection(json.dumps(status['sample']).encode()),
+                                           now_ms=time.time_ns() // 1_000_000)
+        state = view.get('state', {})
+        mode = state.get('appliedMode')
+        expected_modes = {'pause': ('running',), 'resume': ('paused-ingress',), 'status': ('running', 'paused-ingress')}
+        if (relay_intake_head_token(before['head']) != expected_head_token or mode not in expected_modes[action]
+                or state.get('desiredMode') != mode or state.get('health') == 'quarantined'):
+            raise ValueError('Relay intake requires a fresh authority observation')
     operation = secrets.token_hex(32)
     command = dict(action=action, runtimeId=runtime, operation=operation, head=before['head'])
     raw = json.dumps(command, sort_keys=True, separators=(',', ':')).encode('ascii')

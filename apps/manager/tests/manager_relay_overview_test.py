@@ -215,6 +215,17 @@ class RelayOverviewTest(unittest.TestCase):
                 'observedAtMs': sample['observedAtMs'], 'metrics': sample['metrics'],
                 'state': {'desiredMode': 'running', 'appliedMode': None, 'health': 'unknown', 'pressure': 'unknown'},
             }})
+            active = signed | {'sample': sample | {'appliedMode': 'running'}}
+            tui = read_windows_relay_overview(self.directory, lambda: active)
+            self.assertNotIn('intakeControl', tui)
+            desktop = read_windows_relay_overview(self.directory, lambda: active, include_intake=True)
+            capability = desktop.pop('intakeControl')
+            self.assertEqual(desktop, tui)
+            self.assertEqual(capability['action'], 'pause')
+            self.assertEqual(capability['runtimeId'], active['binding']['runtimeId'])
+            self.assertEqual(len(capability['headToken']), 64)
+            self.assertEqual(read_windows_relay_overview(self.directory, lambda: active | {'head': self.successor},
+                                                         include_intake=True), baseline)
             self.assertEqual(read_windows_relay_overview(self.directory, lambda: signed | {'head': self.successor}), baseline)
             self.write('transaction.json', {'state': 'validation'})
             deferred = lambda: self.fail('transaction or quarantine contacted the owner')

@@ -25,6 +25,16 @@ contextBridge.exposeInMainWorld('manager',{
     if(liveRelay)return {...relayOverview,runtimeObservation:{...relayOverview.runtimeObservation,observedAtMs:Date.now()}};
     return relayOverview??{hostState:setupRequired?'not-installed':'not-configured',recovery:{available:true,current:null,lastConfirmed:null}};
    }
+   if(action==='relay-intake'){
+    const selected=relayOverview?.intakeControl;
+    if(!selected||!Object.keys(selected).every(key=>selected[key]===payload[key]))throw Error('conflict');
+    const paused=payload.action==='pause',mode=paused?'paused-ingress':'running';
+    relayOverview={...relayOverview,
+      intakeControl:{...selected,action:paused?'resume':'pause',headToken:(paused?'e':'f').repeat(64)},
+      runtimeObservation:{...relayOverview.runtimeObservation,
+        state:{...relayOverview.runtimeObservation.state,desiredMode:mode,appliedMode:mode}}};
+    return {mode,changed:true,runtimeId:selected.runtimeId};
+   }
    if(action==='relay-warning-settings'){
     const current=relayOverview?.warningSettings;
     if(!current||!Object.keys(current).every(key=>current[key]===payload.expected?.[key]))throw Error('conflict');

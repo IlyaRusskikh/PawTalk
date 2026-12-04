@@ -1971,19 +1971,23 @@ def relay_grant_inventory_command(controller, cursor):
     return 0
 
 
+def _windows_relay_intake(controller, action, expected_runtime=None, expected_head_token=None, *, timeout=4):
+    from .relay_status import control_windows_relay_intake
+
+    def call(verb, *, input=None):
+        response = host(verb, controller.root, input=input, timeout=timeout)
+        if response.returncode != 0 or not 0 < len(response.stdout) <= 4097:
+            raise ValueError('Relay intake change was not confirmed. Read its current state before retrying.')
+        return response.stdout
+
+    return control_windows_relay_intake(controller, action, call, expected_runtime, expected_head_token)
+
+
 def relay_intake_command(controller, action, expected_runtime=None):
     if expected_runtime is not None and not valid_checkpoint_id(expected_runtime):
         raise ValueError('Invalid Relay runtime identity')
     if WINDOWS:
-        from .relay_status import control_windows_relay_intake
-
-        def call(verb, *, input=None):
-            response = host(verb, controller.root, input=input, timeout=4)
-            if response.returncode != 0 or not 0 < len(response.stdout) <= 4097:
-                raise ValueError('Relay intake change was not confirmed. Read its current state before retrying.')
-            return response.stdout
-
-        result = control_windows_relay_intake(controller, action, call, expected_runtime)
+        result = _windows_relay_intake(controller, action, expected_runtime)
         print(json.dumps(result, separators=(',', ':')))
         return 0
     _require_relay_host_manager(controller)
@@ -2220,7 +2224,7 @@ def arguments(argv):
     settings = sub.add_parser('settings')
     settings.add_argument('--apply',action='store_true')
     desktop = sub.add_parser('desktop')
-    desktop.add_argument('action',choices=['snapshot','relay-overview','relay-warning-settings','apply','initial-admin','backup-create','backup-restore','backup-delete','diagnostics','logs','check-updates','check-server-updates','install-manager-update','install-server-update','inspect-server-package','install-server-package','setup-server'])
+    desktop.add_argument('action',choices=['snapshot','relay-overview','relay-intake','relay-warning-settings','apply','initial-admin','backup-create','backup-restore','backup-delete','diagnostics','logs','check-updates','check-server-updates','install-manager-update','install-server-update','inspect-server-package','install-server-package','setup-server'])
     sub.add_parser('manager-install')
     config = sub.add_parser('configure')
     config.add_argument('values',nargs='+',help='PAWTALK_FIELD=value')
@@ -2398,7 +2402,7 @@ def publish_desktop_status(controller):
         raise ValueError('Unable to publish Manager status')
 
 
-def _windows_relay_runtime_overview(controller, *, operations=False, inventory_cursor=None):
+def _windows_relay_runtime_overview(controller, *, operations=False, inventory_cursor=None, include_intake=False):
     def observe():
         try:
             verb = 'relay-operations-status' if operations else 'relay-runtime-status'
@@ -2413,14 +2417,30 @@ def _windows_relay_runtime_overview(controller, *, operations=False, inventory_c
         return None
 
     return read_windows_relay_overview(controller.directory, observe if WINDOWS else None,
-                                       operations=operations, inventory_cursor=inventory_cursor)
+                                       operations=operations, inventory_cursor=inventory_cursor, include_intake=include_intake)
 
 
 def desktop_execute(controller,action,request):
+    if action == 'relay-intake':
+        if (not WINDOWS or set(request) != {'action', 'runtimeId', 'headToken'}
+                or request['action'] not in ('pause', 'resume')
+                or not valid_checkpoint_id(request['runtimeId']) or not isinstance(request['headToken'], str)
+                or re.fullmatch(r'[a-f0-9]{64}', request['headToken']) is None):
+            raise ValueError('Invalid Relay intake request')
+        return _windows_relay_intake(controller, request['action'], request['runtimeId'], request['headToken'])
     if action == 'relay-overview':
         if request:
             raise ValueError('Invalid Relay overview request')
-        overview = _windows_relay_runtime_overview(controller)
+        overview = _windows_relay_runtime_overview(controller, include_intake=True)
+        intake = overview.pop('intakeControl', None)
+        if intake is not None:
+            try:
+                status = _windows_relay_intake(controller, 'status', intake['runtimeId'], intake['headToken'], timeout=2)
+                mode = 'running' if intake['action'] == 'pause' else 'paused-ingress'
+                if status == {'mode': mode, 'runtimeId': intake['runtimeId'], 'changed': False}:
+                    overview['intakeControl'] = intake
+            except (OSError, ValueError, RecursionError, subprocess.SubprocessError):
+                pass  # Older Server can report a mode without supporting control.
         try:
             warnings = _relay_warning_preferences(controller.directory)
         except (OSError, ValueError):
@@ -2513,7 +2533,7 @@ def desktop_main(root,action):
     try:
         raw=sys.stdin.buffer.read(65537)
         if len(raw)>65536: raise ValueError('Request too large')
-        request=release.loads(raw or b'{}') if action == 'relay-warning-settings' else json.loads(raw or b'{}')
+        request=release.loads(raw or b'{}') if action in ('relay-warning-settings', 'relay-intake') else json.loads(raw or b'{}')
         if not isinstance(request,dict): raise ValueError('Invalid request')
         protect(root)
         controller=Controller(root)
@@ -2522,9 +2542,9 @@ def desktop_main(root,action):
             value=desktop_execute(controller,action,request)
             print(json.dumps(dict(value=value),ensure_ascii=False)); return 0
         if (not controller.state_file.exists() or (controller.directory/'setup.json').exists()) and action not in ('snapshot','relay-overview','apply','setup-server','inspect-server-package','logs','diagnostics'): raise ValueError('No installed room')
-        if action in ('snapshot','relay-overview','logs','diagnostics'):
-            # Atomic documents and read-only diagnostics do not need to wait for
-            # a backup, service health probe or an installer holding the lock.
+        if action in ('snapshot','relay-overview','relay-intake','logs','diagnostics'):
+            # The protected Relay transition acquires operation.lock through Server.
+            # Read-only views also run without an outer operation lock.
             value=desktop_execute(controller,action,request)
             print(json.dumps(dict(value=value),ensure_ascii=False)); return 0
         if action in ('check-updates','check-server-updates'):

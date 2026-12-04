@@ -184,6 +184,32 @@ app.whenReady().then(async()=>{
     assert.ok(await run(`document.activeElement===document.querySelector('${warningForm} input') &&
       document.activeElement.value==='73'`),'unsaved threshold and focus survive a polling interval');
    }
+   if(!reduced){
+    const intake = {action:'pause',runtimeId:'c'.repeat(32),headToken:'d'.repeat(64)};
+    const view = {hostState:'checkpoint',recovery:{available:true,current:null,lastConfirmed:null},intakeControl:intake,
+      runtimeObservation:{metrics:{},state:{desiredMode:'running',appliedMode:'running',health:'healthy',pressure:'normal'}}};
+    const intakeCalls=()=>run('window.managerFixture.calls().filter(call=>call.action==="relay-intake")');
+    const before=(await intakeCalls()).length;
+    await run(`window.managerFixture.liveRelay(${JSON.stringify(view)})`);
+    await click(t('refresh'));await until(relayText('relayPauseIntake'),'verified pause offer');
+    await click(t('relayPauseIntake'));
+    await until(`document.activeElement?.textContent===${JSON.stringify(t('cancel'))}`,'intake confirmation defaults to cancel');
+    await click(t('cancel'));
+    assert.equal((await intakeCalls()).length,before,'cancel preserves intake');
+    await click(t('relayPauseIntake'));await click(t('confirm'));
+    await until(relayText('relayResumeIntake'),'verified resume after refreshed pause');
+    assert.ok(await run(relayText('relayIntakePaused')));
+    assert.deepEqual((await intakeCalls()).at(-1),{action:'relay-intake',payload:intake});
+    await click(t('relayResumeIntake'));await click(t('confirm'));
+    await until(relayText('relayPauseIntake'),'verified pause after refreshed resume');
+    assert.ok(await run(relayText('relayIntakeResumed')));
+    assert.deepEqual((await intakeCalls()).at(-1),{action:'relay-intake',payload:{...intake,action:'resume',headToken:'e'.repeat(64)}});
+    await click(t('relayPauseIntake'));
+    await run(`window.managerFixture.liveRelay(${JSON.stringify({...view,intakeControl:undefined})})`);
+    await click(t('confirm'));await until(relayText('relayIntakeUnconfirmed'),'expired confirmation reports unknown outcome');
+    await until(`!(${relayText('relayPauseIntake')})`,'unsupported snapshot retires the action');
+    assert.equal((await intakeCalls()).length,before+3,'no automatic retries');
+   }
    await click(t('relayOpenDiagnostics'));await until(`document.querySelector('h1').textContent===${JSON.stringify(t('diagnostics'))}`,'open diagnostics from Relay');
    await click(t('network'));assert.equal(await run(`document.querySelector('input[type=number]').value`),'18445','Relay refresh preserves unsaved settings');
    await setInput('input[type=number]','18443');

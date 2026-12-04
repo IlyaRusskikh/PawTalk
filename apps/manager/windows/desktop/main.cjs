@@ -58,7 +58,7 @@ function refreshTray(){
 }
 async function show(){ensureTray();if(showWindow)await showWindow();}
 async function showError(error){await show();win?.webContents.send('manager:status',{...status(),error:error.code||error.message||'failed'});}
-const allowed=new Set(['snapshot','relay-overview','relay-warning-settings','apply','setup-server','start','stop','copy-initial-admin','backup-create','backup-restore','backup-delete','diagnostics','logs','check-updates','check-server-updates','install-manager-update','install-server-update','select-server-package','install-server-package']);
+const allowed=new Set(['snapshot','relay-overview','relay-intake','relay-warning-settings','apply','setup-server','start','stop','copy-initial-admin','backup-create','backup-restore','backup-delete','diagnostics','logs','check-updates','check-server-updates','install-manager-update','install-server-update','select-server-package','install-server-package']);
 async function perform(action,payload={}){
   if(!allowed.has(action)||!payload||typeof payload!=='object'||JSON.stringify(payload).length>65536)throw Object.assign(Error('invalid'),{code:'invalid'});
   const checking=['check-updates','check-server-updates'].includes(action);

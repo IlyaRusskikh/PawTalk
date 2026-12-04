@@ -155,7 +155,7 @@ func desktopBroker(pipe, token, root string) error {
 					result["value"] = true
 				}
 			} else {
-				allowed := map[string]bool{"snapshot": true, "relay-overview": true, "relay-warning-settings": true, "apply": true, "initial-admin": true, "backup-create": true, "backup-restore": true, "backup-delete": true, "diagnostics": true, "logs": true, "check-updates": true, "check-server-updates": true, "install-manager-update": true, "install-server-update": true, "inspect-server-package": true, "install-server-package": true, "setup-server": true}
+				allowed := map[string]bool{"snapshot": true, "relay-overview": true, "relay-intake": true, "relay-warning-settings": true, "apply": true, "initial-admin": true, "backup-create": true, "backup-restore": true, "backup-delete": true, "diagnostics": true, "logs": true, "check-updates": true, "check-server-updates": true, "install-manager-update": true, "install-server-update": true, "inspect-server-package": true, "install-server-package": true, "setup-server": true}
 				if !allowed[request.Action] {
 					result["error"] = "invalid"
 				} else {
@@ -163,8 +163,11 @@ func desktopBroker(pipe, token, root string) error {
 					if request.Action == "check-updates" || request.Action == "check-server-updates" {
 						limit = 25 * time.Second
 					}
-					if request.Action == "relay-overview" || request.Action == "relay-warning-settings" {
+					if request.Action == "relay-warning-settings" {
 						limit = 5 * time.Second
+					}
+					if request.Action == "relay-overview" || request.Action == "relay-intake" {
+						limit = 10 * time.Second
 					}
 					ctx, cancel := context.WithTimeout(session, limit)
 					command := python(ctx, filepath.Join(base(), "bootstrap", "manager", "pawtalkctl"), "--root", root, "desktop", request.Action)

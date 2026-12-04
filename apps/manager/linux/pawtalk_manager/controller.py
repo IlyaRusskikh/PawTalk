@@ -536,7 +536,8 @@ def read_windows_relay_control_scope(directory):
     return _read_relay_view(directory, read, None, None)
 
 
-def read_windows_relay_overview(directory, observe=None, *, operations=False, require_live=None, inventory_cursor=None):
+def read_windows_relay_overview(directory, observe=None, *, operations=False, require_live=None, inventory_cursor=None,
+                                include_intake=False):
     """Project the Windows host evidence and reset journal under the same lock."""
     def read(directory):
         state, authority = _read_relay_overview_locked(directory, windows=True)
@@ -567,7 +568,7 @@ def read_windows_relay_overview(directory, observe=None, *, operations=False, re
             if not isinstance(reply, dict) or set(reply) != fields:
                 return view
             scope = _relay_host_binding_scope(reply['binding'], 'runtime status')
-            project, relay_id, generation, _ = scope
+            project, relay_id, generation, runtime_id = scope
             if (project, relay_id, generation, _relay_authority_head(reply['head']), reply['stateBinding']) != (
                     after['project'], after['relayId'], after['generation'], after['head'], after['stateBinding']):
                 return view
@@ -583,9 +584,15 @@ def read_windows_relay_overview(directory, observe=None, *, operations=False, re
                 record_relay_operations(directory, scope, raw, now_ms=time.time_ns() // 1_000_000,
                                         lock_timeout=0, require_live=require_live)
                 return {**view, 'operationsCollected': True}
-            from .relay_status import decode_verified_runtime_projection, validate_runtime_projection
+            from .relay_status import decode_verified_runtime_projection, relay_intake_head_token, validate_runtime_projection
             projection = decode_verified_runtime_projection(raw)
             view['runtimeObservation'] = validate_runtime_projection(projection, now_ms=time.time_ns() // 1_000_000)
+            status = view['runtimeObservation'].get('state', {})
+            mode = status.get('appliedMode')
+            if (include_intake and mode in ('running', 'paused-ingress') and status['desiredMode'] == mode
+                    and status['health'] != 'quarantined'):
+                view['intakeControl'] = {'action': 'pause' if mode == 'running' else 'resume',
+                                         'runtimeId': runtime_id, 'headToken': relay_intake_head_token(after['head'])}
         except (ImportError, OSError, ValueError, RecursionError):
             pass
         return view

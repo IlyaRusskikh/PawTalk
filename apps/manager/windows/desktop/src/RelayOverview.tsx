@@ -42,10 +42,15 @@ function runtimeLabel(labels: Readonly<Record<string, string>>, value: unknown) 
 const runtimeObservationLifetimeMs = 5000;
 const relayRefreshIntervalMs = 4000;
 const relayRefreshMaxDelayMs = 30000;
+type IntakeControl = {action: 'pause' | 'resume'; runtimeId: string; headToken: string};
+const runtimeIdentity = /^[a-f0-9]{32}$/;
+const headToken = /^[a-f0-9]{64}$/;
+
 type RelayOverview = {
   hostState: 'not-installed' | 'not-configured' | 'unavailable' | 'quarantined' | 'transition' | 'checkpoint';
   recovery: {available: boolean; current: Checkpoint | null; lastConfirmed: ConfirmedCheckpoint | null};
   runtimeObservation?: RuntimeObservation;
+  intakeControl?: IntakeControl;
   warningSettings?: RelayWarningValues | null;
 };
 
@@ -55,6 +60,7 @@ type Props = {
   language: 'ru' | 'en';
   t(key: string): string;
   openDiagnostics(): void;
+  confirmIntake(title: string, body: string, run: () => Promise<void>): void;
 };
 
 const hostStatusKeys = {
@@ -70,7 +76,8 @@ function nearWarningThreshold(value: number, limit: number | undefined, percent:
   return percent > 0 && limit !== undefined && value < limit && BigInt(value) * 100n >= BigInt(limit) * BigInt(percent);
 }
 
-export function RelayOverviewPage({communityStatus, blocked, language, t, openDiagnostics}: Props) {
+export function RelayOverviewPage({communityStatus, blocked, language, t, openDiagnostics, confirmIntake}: Props) {
+  const [intakeResult, setIntakeResult] = useState<'idle' | 'pending' | 'paused' | 'resumed' | 'unconfirmed'>('idle');
   const [snapshot, setSnapshot] = useState<RelayOverview | null>(null);
   const [lastConfirmed, setLastConfirmed] = useState<ConfirmedCheckpoint | null>(null);
   const [attemptedAt, setAttemptedAt] = useState<Date | null>(null);
@@ -195,6 +202,25 @@ export function RelayOverviewPage({communityStatus, blocked, language, t, openDi
   const applied = desired ? runtimeLabel(modeLabels, runtime?.appliedMode) : undefined;
   const health = desired ? runtimeLabel(healthLabels, runtime?.health) : undefined;
   const pressure = desired ? runtimeLabel(pressureLabels, runtime?.pressure) : undefined;
+  const intake = record?.intakeControl;
+  const offeredIntake = fresh && intake && typeof intake.runtimeId === 'string' && runtimeIdentity.test(intake.runtimeId) && !/^0+$/.test(intake.runtimeId) &&
+    typeof intake.headToken === 'string' && headToken.test(intake.headToken) && runtime?.desiredMode === runtime?.appliedMode && runtime?.health !== 'quarantined' &&
+    (intake.action === 'pause' && runtime?.appliedMode === 'running' ||
+      intake.action === 'resume' && runtime?.appliedMode === 'paused-ingress') ? intake : undefined;
+  function reviewIntake(control: IntakeControl) {
+    const pausing = control.action === 'pause';
+    confirmIntake(pausing ? 'relayPauseIntake' : 'relayResumeIntake',
+      pausing ? 'relayPauseIntakeBody' : 'relayResumeIntakeBody', async () => {
+        setIntakeResult('pending');
+        try {
+          const result = await window.manager.perform('relay-intake', control);
+          const expected = pausing ? 'paused-ingress' : 'running';
+          setIntakeResult(result?.runtimeId === control.runtimeId && result?.mode === expected && result?.changed === true
+            ? pausing ? 'paused' : 'resumed' : 'unconfirmed');
+        } catch { setIntakeResult('unconfirmed'); }
+        await refresh();
+      });
+  }
   const warningSettings = relayWarningValues(snapshot?.warningSettings);
   const warningKeys: string[] = [];
   if (runtime?.health === 'degraded' && runtime.reason === 'broker') warningKeys.push('relayWarningBroker');
@@ -237,7 +263,12 @@ export function RelayOverviewPage({communityStatus, blocked, language, t, openDi
         {warningKeys.length > 0 && <p className="relay-warning-summary" role="status">
           <strong>{t('relayWarningSummary')}</strong> {warningKeys.map(t).join(' · ')}
         </p>}
-        <p>{t('relayControlsUnavailable')}</p>
+        {offeredIntake ? <button className="secondary" type="button" disabled={blocked || reading.current || intakeResult === 'pending'}
+          onClick={() => reviewIntake(offeredIntake)}>
+          {t(offeredIntake.action === 'pause' ? 'relayPauseIntake' : 'relayResumeIntake')}
+        </button> : <p>{t('relayControlsUnavailable')}</p>}
+        {intakeResult !== 'idle' && <p role="status">{t({pending: 'working', paused: 'relayIntakePaused',
+          resumed: 'relayIntakeResumed', unconfirmed: 'relayIntakeUnconfirmed'}[intakeResult])}</p>}
         {record?.hostState === 'checkpoint' && (fresh && (metrics.length || currentDisk) ? <>
           <h3>{t('relayRuntimeCounters')}</h3>
           <dl className="relay-facts">
