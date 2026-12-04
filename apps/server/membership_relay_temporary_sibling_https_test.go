@@ -20,14 +20,22 @@ import (
 )
 
 func TestTemporarySiblingConsentRequiresExactIndependentEnrollmentHTTPS(t *testing.T) {
-	t.Run("established", func(t *testing.T) { testTemporarySiblingConsentHTTPS(t, false, false) })
-	t.Run("anchor-lost-between-votes", func(t *testing.T) { testTemporarySiblingConsentHTTPS(t, true, false) })
-	t.Run("alternate", func(t *testing.T) { testTemporarySiblingConsentHTTPS(t, false, true) })
+	t.Run("established", func(t *testing.T) { testTemporarySiblingConsentHTTPS(t, false, false, "") })
+	t.Run("anchor-lost-between-votes", func(t *testing.T) { testTemporarySiblingConsentHTTPS(t, true, false, "") })
+	t.Run("alternate", func(t *testing.T) { testTemporarySiblingConsentHTTPS(t, false, true, "") })
 }
 
-func testTemporarySiblingConsentHTTPS(t *testing.T, revokeBeforeCommit, alternate bool) {
+func TestTemporarySiblingTextNativeElectronHTTPS(t *testing.T) {
+	testTemporarySiblingConsentHTTPS(t, false, false, nativeRelayElectron(t))
+}
+
+func testTemporarySiblingConsentHTTPS(t *testing.T, revokeBeforeCommit, alternate bool, electron string) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	timeout := 30 * time.Second
+	if electron != "" {
+		timeout = 105 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), timeout)
 	defer cancel()
 	store := testMembershipStore(t)
 	certificate, fingerprint, err := roomCertificate(nil)
@@ -53,7 +61,12 @@ func testTemporarySiblingConsentHTTPS(t *testing.T, revokeBeforeCommit, alternat
 		t.Fatal(err)
 	}
 	defer release()
-	server := httptest.NewUnstartedServer(restrictTemporarySelfhostRelay(protectedStandaloneHTTPHandler(runtime, config{}, nil, relay)))
+	handler := restrictTemporarySelfhostRelay(protectedStandaloneHTTPHandler(runtime, config{}, nil, relay))
+	trace := newTemporarySiblingNativeTrace()
+	if electron != "" {
+		handler = trace.wrap(handler)
+	}
+	server := httptest.NewUnstartedServer(handler)
 	if address, ok := server.Listener.Addr().(*net.TCPAddr); !ok || !address.IP.IsLoopback() {
 		server.Listener.Close()
 		t.Fatal("temporary room qualification must listen on loopback only")
@@ -115,6 +128,7 @@ func testTemporarySiblingConsentHTTPS(t *testing.T, revokeBeforeCommit, alternat
 	retainedProof := signTestRelayRoster(t, retained.root, retained.device, verifiedRelayRoster{}, gate.clock())
 	originalProof := signTestRelayRoster(t, original.root, original.device, verifiedRelayRoster{}, gate.clock(), sibling)
 	retainedRoster, originalRoster := verifiedTestRelayRoster(t, retainedProof), verifiedTestRelayRoster(t, originalProof)
+	grants := make(map[string]relayProtectedEnrollmentGrant)
 	enroll := func(session protectedSessionReceipt, authorityKey, paw ed25519.PrivateKey, proof relayRosterProof,
 		roster verifiedRelayRoster,
 	) relayDirectRoutePairParticipant {
@@ -131,6 +145,7 @@ func testTemporarySiblingConsentHTTPS(t *testing.T, revokeBeforeCommit, alternat
 		var receipt relayProtectedEnrollmentGrant
 		request(http.MethodPost, relayEnrollmentCommitPath, session.Token, map[string]any{"intent": prepared.Intent, "roster": proof,
 			"communitySignature": signature(authorityKey, input), "friendsSignature": signature(paw, input)}, http.StatusOK, &receipt)
+		grants[device] = receipt
 		return relayDirectRoutePairParticipant{Device: relayDirectRoutePairDevice{ProfileID: roster.profileID, DeviceID: device},
 			GrantID: receipt.GrantID, RosterHead: roster.head}
 	}
@@ -195,8 +210,12 @@ func testTemporarySiblingConsentHTTPS(t *testing.T, revokeBeforeCommit, alternat
 		first, second = second, first
 	}
 	at := gate.clock()
+	duration := time.Minute
+	if electron != "" {
+		duration = 3 * time.Minute
+	}
 	terms := relayDirectConsentTerms{route: relayVerifiedDirectRoutePairConsent{Scope: scope, First: first, Second: second,
-		ExpiresAtMS: at.Add(time.Minute).UnixMilli(), PolicyExpiresAtMS: at.Add(time.Minute).UnixMilli()},
+		ExpiresAtMS: at.Add(duration).UnixMilli(), PolicyExpiresAtMS: at.Add(duration).UnixMilli()},
 		challenge: strings.Repeat("5", 64), challengeExpires: at.Add(8 * time.Second).UnixMilli()}
 	publisher := relayDirectConsentPublisher{gate: gate, limits: relay.mailbox.directConsent.limits}
 	anchor := testDirectConsentOffer(t, publisher, terms)
@@ -216,6 +235,29 @@ func testTemporarySiblingConsentHTTPS(t *testing.T, revokeBeforeCommit, alternat
 	}
 	confirm(retainedPeer, "confirmDirectConsent", anchor.Digest, false)
 	confirm(originalPeer, "confirmDirectConsent", anchor.Digest, true)
+	if electron != "" {
+		siblingActor := enroll(siblingSession, siblingCommunity, sibling, originalProof, originalRoster)
+		siblingPeer := openMailbox(siblingActor, sibling, originalProof, false)
+		approval := confirmTemporarySiblingFixtureOwnDevice(t, ctx, originalPeer, siblingPeer, original.device, sibling)
+		var directAnchorStatus relayDirectConsentHTTPStatus
+		send(retainedPeer, map[string]any{"op": "lookupDirectConsent", "digest": anchor.Digest}, http.StatusOK, &directAnchorStatus)
+		if !directAnchorStatus.Active {
+			t.Fatal("native fixture does not have a live initial C/P1 direct consent")
+		}
+		for _, peer := range []*relayAttachmentHTTPTestPeer{retainedPeer, originalPeer, siblingPeer} {
+			gate.runtime.discardCredential(peer.credential)
+			_ = peer.connection.Close()
+		}
+		actors := [3]temporarySiblingNativeParty{
+			{signer: retained, proof: retainedProof, actor: retainedActor, community: retainedSession, grant: grants[retainedActor.Device.DeviceID]},
+			{signer: original, proof: originalProof, actor: originalActor, community: originalSession, grant: grants[originalActor.Device.DeviceID]},
+			{signer: testMemberSigner{root: original.root, device: sibling}, proof: originalProof, actor: siblingActor,
+				community: siblingSession, grant: grants[siblingActor.Device.DeviceID]},
+		}
+		runTemporarySiblingNativeHTTPS(t, ctx, electron, server.URL, certificate, fingerprint, ready, relay,
+			anchor.Digest, directAnchorStatus, approval, actors, trace)
+		return
+	}
 	invitation := map[string]any{"op": "requestSiblingConsent", "anchorDigest": anchor.Digest, "attemptId": strings.Repeat("7", 64),
 		"siblingDeviceId": deviceID(sibling), "replaceDigest": ""}
 	send(retainedPeer, invitation, http.StatusForbidden, nil)

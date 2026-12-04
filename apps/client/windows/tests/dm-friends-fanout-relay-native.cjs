@@ -1095,4 +1095,4 @@ async function runNativeTextFanout({ api, fixture, sender, recipients, route: in
   }
 }
 
-module.exports = { runNativeTextFanout };
+module.exports = { runNativeTextFanout, exchangeFixturePreKeys };

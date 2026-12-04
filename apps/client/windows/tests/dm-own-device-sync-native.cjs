@@ -2093,7 +2093,10 @@ async function cleanup() {
   }
 }
 
-app.whenReady().then(exercise).finally(cleanup).then(() => app.exit(0), error => {
+const launchedDirectly = require.main === module || (process.argv[1] && path.resolve(process.argv[1]) === __filename);
+if (launchedDirectly) app.whenReady().then(exercise).finally(cleanup).then(() => app.exit(0), error => {
   console.error(error.stack);
   app.exit(1);
 });
+
+module.exports = { initializeParty, identity, directory };

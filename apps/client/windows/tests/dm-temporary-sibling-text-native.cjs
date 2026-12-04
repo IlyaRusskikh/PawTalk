@@ -1,0 +1,357 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const { randomBytes, sign } = require('node:crypto');
+const { readFileSync } = require('node:fs');
+const { rm } = require('node:fs/promises');
+const path = require('node:path');
+const { setTimeout: delay } = require('node:timers/promises');
+const { app } = require('electron');
+const { initializeParty, identity, directory } = require('./dm-own-device-sync-native.cjs');
+const { fixtureTLS } = require('./dm-relay-roster-publication-client.cjs');
+const { exchangeFixturePreKeys } = require('./dm-friends-fanout-relay-native.cjs');
+const { FriendsPairStore } = require('../electron/friends-pair-store.cjs');
+const { createDMSignalBinding } = require('../electron/dm-signal-binding.cjs');
+const { friendsProfileIdForRoot } = require('../electron/friends-root-public.cjs');
+const { probeTemporaryRoomEnrollment } = require('../electron/friends-relay-capabilities.cjs');
+const { createLocalRelayEnrollmentAdmissions } = require('../electron/friends-local-relay-admissions.cjs');
+const { acquireTemporaryRoomRoute } = require('../electron/friends-local-relay-route.cjs');
+const { createFriendsOwnDeviceRelayRuntime } = require('../electron/friends-own-device-relay-runtime.cjs');
+const { beginTemporaryOwnDeviceChoice, settleTemporaryOwnDeviceChoice, readTemporaryOwnDeviceSelection,
+  acquireTemporaryOwnDeviceApproval } = require('../electron/friends-temporary-own-device-choice.cjs');
+const { readOwnDeviceRelayChoice, retainOwnDeviceRelayChoice } = require('../electron/friends-own-device-relay-choice.cjs');
+const { acquireNativeTemporaryOwnDeviceRelay } = require('../electron/friends-native-temporary-own-device-relay.cjs');
+const { openOwnDeviceRelayMailbox } = require('../electron/dm-own-device-relay-mailbox.cjs');
+const { createDMOwnDeviceSync } = require('../electron/dm-own-device-sync.cjs');
+const { preparePrivateFriendRequest, preparePrivateFriendResolution, verifyPrivateFriendRequest } = require('../electron/friends-request-proof.cjs');
+const { acceptedFriendsEpisode } = require('../electron/friends-accepted-episode.cjs');
+const { saveFriendsRelationshipRequestFromTransaction, saveFriendsRelationshipAcceptanceFromTransaction,
+  installVerifiedTemporarySiblingRelationship, withCurrentStagedFriendsRelationship } = require('../electron/friends-relationship-proof.cjs');
+const { saveFirstContactReturnFromTransaction, readFirstContactReturnFromTransaction } = require('../electron/friends-first-contact-return.cjs');
+const { stageTemporaryAcceptedConsentFromTransaction, listTemporaryConsentsFromTransaction,
+  saveTemporaryConsentFromTransaction } = require('../electron/friends-temporary-consent.cjs');
+const { createNativeTemporaryDirectRoute } = require('../electron/friends-native-temporary-direct-route.cjs');
+const { createNativeTemporarySiblingConsent, readNativeTemporarySiblingConsent } = require('../electron/friends-native-temporary-sibling-consent.cjs');
+const { createNativeTemporarySiblingSignalBootstrap, publishTemporarySiblingSignalPreKey,
+  temporarySiblingSignalState } = require('../electron/friends-temporary-sibling-signal.cjs');
+const { createNativeFriendsDirectOutbox } = require('../electron/friends-native-direct-outbox.cjs');
+const { createTemporaryFriendsDirectInbox } = require('../electron/friends-temporary-direct-inbox.cjs');
+const { listStagedOutgoingDMText } = require('../electron/dm-outgoing-text.cjs');
+const { processRelayOutboxPage } = require('../electron/dm-relay-delivery.cjs');
+
+const clock = Date.now;
+const id = () => randomBytes(32).toString('hex');
+const signProof = (key, prepared) => ({ ...prepared.proof, signature: sign(null, prepared.frame, key).toString('base64url') });
+
+async function seedExistingContact(c, p1, input) {
+  const anchor = input.directAnchorStatus;
+  const issuedAtMs = clock() - 3000;
+  const at = issuedAtMs + 1000;
+  const request = signProof(c.root.privateKey, preparePrivateFriendRequest({ requestId: id(), senderProfileId: c.local.profileId,
+    senderRoot: c.root.deviceKey, recipientProfileId: p1.local.profileId, issuedAtMs, expiresAtMs: anchor.expiresAtMs }));
+  const verified = await verifyPrivateFriendRequest({ proof: request, expectedSenderProfileId: c.local.profileId,
+    expectedRecipientProfileId: p1.local.profileId, pinnedSenderRoot: c.root.deviceKey, nowMs: issuedAtMs });
+  assert.equal(verified.status, 'verified');
+  const row = { ...verified.request, expiresAtMs: request.expiresAtMs, status: 'accepted' };
+  const acceptance = signProof(p1.root.privateKey, preparePrivateFriendResolution({ request: row, kind: 'accept',
+    actorProfileId: p1.local.profileId, actorRoot: p1.root.deviceKey, issuedAtMs: at }));
+  let episode;
+  for (const [party, other] of [[c, p1], [p1, c]]) {
+    const { storage, local: { profileId, deviceId }, room, rosterHead } = party;
+    const peerProfileId = other.local.profileId;
+    const pair = { localProfileId: profileId, peerProfileId, blocked: false, closedThroughMs: 0, revision: 1,
+      changedAtMs: at, friendSinceMs: at, requests: [row] };
+    episode ??= acceptedFriendsEpisode(pair, profileId, peerProfileId);
+    assert.equal(acceptedFriendsEpisode(pair, profileId, peerProfileId), episode);
+    assert.equal((await party.rosters.observe({ localProfileId: profileId, pinnedRoot: other.root.deviceKey,
+      proof: other.manifest.roster, nowMs: clock() })).decision, 'accepted');
+    const pairs = new FriendsPairStore({ storage, localProfileId: profileId });
+    await storage.transaction(async tx => {
+      assert.equal(await pairs.compareAndSetPairFromTransaction(tx, profileId, peerProfileId, null,
+        { peerRoot: other.root.deviceKey, peerTrust: 'tofu', pair }), true);
+      const scope = { localProfileId: profileId, peerProfileId, pair, nowMs: clock() };
+      assert.equal(await saveFriendsRelationshipRequestFromTransaction(tx, { ...scope, proof: request }), true);
+      assert.equal(await saveFriendsRelationshipAcceptanceFromTransaction(tx, { ...scope, proof: acceptance }), true);
+      const locator = { direction: party === c ? 'outgoing' : 'incoming', localProfileId: profileId, localDeviceId: deviceId,
+        peerProfileId, peerDeviceId: other.local.deviceId, requestId: row.requestId, requestDigest: row.requestDigest,
+        expiresAtMs: row.expiresAtMs, peerRoot: other.root.deviceKey, peerSignalPublicKey: other.pin, temporaryRoom: room };
+      assert.equal(await saveFirstContactReturnFromTransaction(tx, locator), true);
+      const exact = await readFirstContactReturnFromTransaction(tx, locator, clock());
+      assert.ok(exact);
+      assert.equal(await stageTemporaryAcceptedConsentFromTransaction(tx, { locator: exact, proof: acceptance, pair,
+        nowMs: clock(), expiresAtMs: row.expiresAtMs }), true);
+      const [entry] = await listTemporaryConsentsFromTransaction(tx, { localProfileId: profileId, nowMs: clock() });
+      const staged = await saveTemporaryConsentFromTransaction(tx, { localProfileId: profileId, entry, nowMs: clock(),
+        offer: { digest: input.directAnchorDigest, challengeExpiresAtMs: at + 1000, routeExpiresAtMs: anchor.expiresAtMs } });
+      assert.ok(staged);
+      assert.ok(await saveTemporaryConsentFromTransaction(tx, { localProfileId: profileId, entry: staged, nowMs: clock(),
+        rosterHeads: { localRosterHead: rosterHead, peerRosterHead: other.rosterHead }, active: {
+          sendRevision: party === c ? anchor.sendRevision : anchor.receiveRevision,
+          receiveRevision: party === c ? anchor.receiveRevision : anchor.sendRevision, expiresAtMs: anchor.expiresAtMs } }));
+    });
+  }
+  return episode;
+}
+
+async function openParty(name, manifest, native, api) {
+  const root = identity(manifest.rootSeed);
+  const device = identity(manifest.deviceSeed);
+  const profile = { profileId: friendsProfileIdForRoot(root.deviceKey), profileKey: root.deviceKey };
+  assert.equal(manifest.profileId, profile.profileId);
+  assert.equal(manifest.deviceId, device.deviceId);
+  const party = await initializeParty({ name, native, api, profile, device, proof: manifest.roster, clock });
+  assert.equal(party.rosterHead, manifest.rosterHead);
+  return { ...party, name, profile, root, manifest, pin: party.proof.signalPublicKey };
+}
+
+async function exercise() {
+  const input = JSON.parse(readFileSync(0, 'utf8'));
+  const { origin, dialOrigin, certPem, tlsFingerprint, serverId, cutoverDigest, anchorDigest, relayId, generationId } = input;
+  assert.equal(new URL(dialOrigin).hostname, '127.0.0.1');
+  assert.equal(new URL(dialOrigin).protocol, 'https:');
+  assert.match(new URL(origin).hostname, /^10\./);
+  assert.ok(Number.isSafeInteger(input.nowMs));
+  const signalPackage = path.resolve(process.env.PAWTALK_TEST_LIBSIGNAL_PACKAGE);
+  assert.equal(JSON.parse(readFileSync(path.join(signalPackage, 'package.json'), 'utf8')).version, '0.108.7');
+  const api = require(signalPackage);
+  const native = require(path.resolve(process.env.PAWTALK_TEST_DM_STORAGE_NATIVE));
+  const controller = new AbortController();
+  const { signal } = controller;
+  const requireCurrent = () => !signal.aborted;
+  const community = Object.freeze({ serverId, origin, tlsFingerprint, cutoverDigest, anchorDigest });
+  const membership = { findJoinedFriendsLocalRelayCommunity: async wanted => wanted === serverId && requireCurrent() ? community : null,
+    withCurrentFriendsLocalRelayCommunity: (approved, work) => approved === community && requireCurrent() ? work() : null };
+  const openTLS = fixtureTLS({ origin: dialOrigin, certPem }, origin, tlsFingerprint, { pinOnly: true });
+  const rooms = [];
+  const closers = [];
+  const runtimes = [];
+  try {
+    const goRoom = await probeTemporaryRoomEnrollment({ origin, tlsFingerprint, signal, requireCurrent, openTLS });
+    assert.deepEqual({ ...goRoom }, { origin, tlsFingerprint, relayId, generationId });
+    for (const [name, manifest] of [['C', input.retained], ['P1', input.original], ['P2', input.sibling]]) {
+      const party = await openParty(name, manifest, native, api);
+      rooms.push(party);
+      const { storage, local: { profileId, deviceId }, profile, devices, rosters, rosterHead } = party;
+      const admissions = createLocalRelayEnrollmentAdmissions({ storage, profileId, deviceId,
+        community, route: goRoom, clock, withCurrentCommunity: work => membership.withCurrentFriendsLocalRelayCommunity(community, work) });
+      assert.deepEqual(await admissions.save({ result: { origin, fingerprint: tlsFingerprint, relayId, generationId, profileId, deviceId,
+        grantId: manifest.grantId, expiresAtMs: manifest.expiresAtMs }, expectedRevision: 0, requireCurrent, signal }), { status: 'saved' });
+      const terms = { api, identity: { get: () => profile }, devices, rosters, membership, clock, openTLS };
+      const lease = await acquireTemporaryRoomRoute({ ...terms, serverId, profileId, deviceId, expectedRosterHead: rosterHead,
+        storage, signal, requireCurrent });
+      assert.ok(lease, name + ' independent room admission');
+      party.room = Object.freeze({ serverId, authorityId: lease.authorityId, relayId, generationId });
+      lease.release();
+      party.terms = terms;
+      party.direct = createNativeTemporaryDirectRoute(terms);
+      party.sibling = createNativeTemporarySiblingConsent({ ...terms, temporaryDirect: party.direct });
+    }
+    const [c, p1, p2] = rooms;
+    assert.equal(p1.local.profileId, p2.local.profileId);
+    assert.equal(p1.rosterHead, p2.rosterHead);
+    assert.equal(new Set(rooms.map(party => party.local.deviceId)).size, 3);
+    const episodeId = await seedExistingContact(c, p1, input);
+    await exchangeFixturePreKeys({ api, sender: c, recipient: p1, senderPin: c.pin, recipientPin: p1.pin, clock });
+    console.log('PASS three independent approvals on one volatile Go room; only the original C-P1 chat is established in the baseline fixture');
+
+    const scopeFor = party => ({ storage: party.storage, profileId: party.local.profileId, localDeviceId: party.local.deviceId,
+      signal, requireCurrent });
+    const choiceFor = party => ({ ...scopeFor(party), deviceId: party.local.deviceId, temporaryRoom: party.room,
+      peerDeviceId: (party === p1 ? p2 : p1).local.deviceId });
+    const approvalInfo = input.ownDeviceApproval;
+    for (const party of [p1, p2]) {
+      const scope = choiceFor(party);
+      const pending = await beginTemporaryOwnDeviceChoice(scope, { expectedRevision: 0, digest: approvalInfo.digest, approval: approvalInfo });
+      assert.equal(pending.status, 'waiting');
+      const settled = await settleTemporaryOwnDeviceChoice(scope, { expectedRevision: pending.revision,
+        result: { status: 'active', digest: approvalInfo.digest, approval: approvalInfo } });
+      assert.equal(settled.status, 'active');
+      const worker = createFriendsOwnDeviceRelayRuntime({ ...party.terms, withAccess: work => work(scopeFor(party)),
+        mayRun: requireCurrent, policy: { packetTTL: 25_000, preKeyTTL: 30_000 }, temporaryOwnDevice: { membership, openTLS } });
+      runtimes.push({ worker, scope, revision: settled.revision });
+      worker.wake();
+    }
+    const readyBy = clock() + 38_000;
+    let states;
+    do {
+      states = runtimes.map(({ worker, scope, revision }) => worker.status({ ...scope, revision }));
+      if (states.every(status => status === 'ready')) break;
+      await delay(100, undefined, { signal });
+    } while (clock() < readyBy);
+    assert.deepEqual(states, ['ready', 'ready'], 'stock P1-P2 workers must establish Signal over the real Relay');
+    console.log('PASS native own-device workers established the P1-P2 session over real HTTPS');
+    const stopRuntimes = () => Promise.all(runtimes.map(({ worker }) => worker.stop()));
+    await exerciseDelivery({ c, p1, p2, api, episodeId, closers, choiceFor, scopeFor, signal, requireCurrent, serverId, stopRuntimes });
+  } finally {
+    controller.abort();
+    await Promise.allSettled(runtimes.map(({ worker }) => worker.stop()));
+    for (const close of closers.reverse()) close();
+    for (const party of rooms) {
+      try { await party.storage.close(); } finally { party.key.fill(0); }
+    }
+  }
+}
+
+async function exerciseDelivery({ c, p1, p2, api, episodeId, closers, choiceFor, scopeFor, signal, requireCurrent, serverId, stopRuntimes }) {
+  async function openSync(party, role) {
+    const scope = choiceFor(party);
+    const selected = await readTemporaryOwnDeviceSelection(scope);
+    const approval = await acquireTemporaryOwnDeviceApproval(scope, { expectedRevision: selected.choice.revision, clock });
+    assert.ok(approval);
+    closers.push(approval.release);
+    const choice = await readOwnDeviceRelayChoice(scope, scope.peerDeviceId);
+    assert.equal(choice.route, null);
+    const withOwnSelection = work => retainOwnDeviceRelayChoice(scope, scope.peerDeviceId, choice, () => approval.withCurrent(work));
+    const approved = Object.freeze({ ...approval, withCurrent: withOwnSelection });
+    const relay = await acquireNativeTemporaryOwnDeviceRelay({ ...party.terms, ...scope, serverId, expected: party.room,
+      expectedRosterHead: party.rosterHead });
+    assert.ok(relay);
+    closers.push(relay.release);
+    const capability = await relay.acquireCapability(role, { approval: approved, api, signal });
+    assert.ok(capability);
+    const mailbox = await openOwnDeviceRelayMailbox({ capability, signal });
+    closers.push(mailbox.close);
+    return { capability, mailbox, withOwnSelection };
+  }
+  const sender = await openSync(p1, 'sender');
+  const recipient = await openSync(p2, 'recipient');
+  const profileId = c.local.profileId;
+  const peerId = p1.local.profileId;
+  function sync(party, capability) {
+    return createDMOwnDeviceSync({ api, storage: party.storage, capability, clock,
+      relationship: { peerId: profileId, localRoot: party.root.deviceKey, peerRoot: c.root.deviceKey, requireCurrent } });
+  }
+  const outgoing = sync(p1, sender.capability);
+  const stageDeadline = clock() + 10_000;
+  let staged;
+  do {
+    staged = await withCurrentStagedFriendsRelationship({ storage: p2.storage, capability: recipient.capability,
+      localRoot: p2.root.deviceKey, peerRoot: c.root.deviceKey, signal, requireCurrent, clock }, (_tx, evidence) => evidence);
+    if (staged) break;
+    await delay(100, undefined, { signal });
+  } while (clock() < stageDeadline);
+  assert.equal(staged?.evidence.episodeId, episodeId);
+  const publication = await outgoing.planRelationship({ expiresAtMs: Math.min(clock() + 24_000, sender.capability.context.expiresAtMs) });
+  assert.equal(publication.status, 'settled', 'stock worker transferred the signed episode');
+  await stopRuntimes();
+  console.log('PASS stock own-device dispatch durably transferred the signed original contact episode');
+  assert.equal(await new FriendsPairStore({ storage: p2.storage, localProfileId: peerId }).readPair(peerId, profileId), null);
+
+  const outbox = createNativeFriendsDirectOutbox({ ...c.terms, acquireRoute: c.direct.acquireRoute, withTextRecipients: c.direct.withTextRecipients,
+    textTTL: 25_000, temporaryRoute: true, requireCompleteTextRoster: true,
+    prepareTemporarySiblingBootstrap: createNativeTemporarySiblingSignalBootstrap({ api, acquireRoute: c.direct.acquireRoute, clock }) });
+  const pair = await new FriendsPairStore({ storage: c.storage, localProfileId: profileId }).readPair(profileId, peerId);
+  const stage = (messageId, text) => outbox.stage({ store: c.storage, profileId, peerId, messageId, text,
+    expectedPairRevision: pair.pair.revision, friendSinceMs: pair.pair.friendSinceMs, temporaryRoom: c.room, signal, requireCurrent });
+  const queue = () => listStagedOutgoingDMText({ storage: c.storage, senderProfileId: profileId, senderDeviceId: c.local.deviceId, nowMs: clock() });
+  assert.deepEqual(await stage(id(), 'hold until every selected recipient can receive'), { status: 'temporary-devices-unavailable' });
+  assert.equal((await queue()).items.length, 0);
+
+  const invite = { storage: c.storage, localProfileId: profileId, peerProfileId: peerId, peerRoot: p1.root.deviceKey,
+    anchorPeerDeviceId: p1.local.deviceId, siblingDeviceId: p2.local.deviceId, temporaryRoom: c.room, signal, requireCurrent };
+  const receive = { storage: p2.storage, capability: recipient.capability, localRoot: p2.root.deviceKey, peerRoot: c.root.deviceKey,
+    peerDeviceId: c.local.deviceId, temporaryRoom: p2.room, signal, requireCurrent, withOwnSelection: recipient.withOwnSelection };
+  assert.equal((await c.sibling.request(invite))?.status, 'pending');
+  assert.deepEqual(await p2.sibling.collect(receive, trusted => trusted.episodeId === episodeId), { status: 'waiting' });
+  for (const [party, candidate, ownDevice] of [[c, await c.sibling.request(invite), undefined],
+    [p2, await p2.sibling.collect(receive), recipient.capability]]) {
+    assert.ok(candidate, party.name + ' active native sibling candidate');
+    try {
+      const proof = readNativeTemporarySiblingConsent(candidate);
+      assert.equal(proof?.episodeId, episodeId);
+      assert.equal(proof?.pin, party === c ? p2.pin : c.pin);
+      assert.deepEqual(await installVerifiedTemporarySiblingRelationship({ storage: party.storage, candidate, ownDevice,
+        localRoot: party.root.deviceKey, signal, requireCurrent, clock }), { status: 'installed' });
+    } finally { candidate.release(); }
+  }
+  console.log('PASS native C and P2 agree the exact temporary sibling route from the signed evidence and current rosters');
+
+  assert.deepEqual(await stage(id(), 'hold until the new device has a one-time prekey'), { status: 'temporary-devices-unavailable' });
+  assert.equal((await queue()).items.length, 0);
+  assert.equal(await publishTemporarySiblingSignalPreKey({ ...p2.terms, storage: p2.storage,
+    temporaryRoom: p2.room, ...p2.local, rosterHead: p2.rosterHead, signal, requireCurrent, lifetimeMs: 30_000, slots: 1 }), true);
+  await exerciseText({ c, p1, p2, api, closers, scopeFor, signal, requireCurrent, stage, queue, outbox, profileId, peerId });
+}
+
+async function exerciseText({ c, p1, p2, api, closers, scopeFor, signal, requireCurrent, stage, queue, outbox, profileId, peerId }) {
+  const rooms = [c, p1, p2];
+  const pollers = await Promise.all(rooms.map(async party => {
+    const inboxProvider = createTemporaryFriendsDirectInbox({ ...party.terms, acquireRoute: party.direct.acquireRoute });
+    const ready = Promise.withResolvers();
+    let route;
+    const stop = inboxProvider.subscribeRoutes({ ...scopeFor(party), deviceId: party.local.deviceId,
+      replaceRoutes: routes => { [route] = routes; if (route) ready.resolve(route); } });
+    closers.push(stop);
+    await Promise.race([ready.promise, delay(3000, undefined, { signal }).then(() => assert.fail(party.name + ' has no Inbox route'))]);
+    return async () => {
+      assert.ok(route);
+      const inbox = await route.open(signal);
+      assert.ok(inbox, party.name + ' scoped Inbox did not open');
+      try {
+        return await route.processPage({ inbox, local: party.local, signal, mayProceed: requireCurrent,
+          resolvePeer: (address, operationSignal, fetchSignalIdentity, route, envelopeId) => inboxProvider.resolvePeer({
+            address, signal: operationSignal, route, envelopeId, store: party.storage, requireCurrent, fetchSignalIdentity,
+          }) });
+      }
+      finally { route.close(inbox); }
+    };
+  }));
+  async function round(kind, text) {
+    const messageId = id();
+    assert.equal((await stage(messageId, text)).status, 'staged');
+    const { items: copies } = await queue();
+    assert.equal(copies.length, 2);
+    const byDevice = new Map(copies.map(({ address }) => [address.recipientDeviceId, address]));
+    const sent = await processRelayOutboxPage({ storage: c.storage, local: c.local, signal, mayProceed: requireCurrent,
+      resolveRoute: (address, operationSignal) => outbox.outbox.resolveRoute(address, operationSignal,
+        { storage: c.storage, requireCurrent }), now: clock });
+    assert.equal(sent.accepted, 2);
+    for (const [index, party] of [[1, p1], [2, p2]]) {
+      const address = byDevice.get(party.local.deviceId);
+      assert.ok(address);
+      const saved = await c.storage.transaction(tx => tx.getOutgoing(address));
+      assert.equal(saved.ciphertext[0], party === p2 ? kind : api.CiphertextMessageType.Whisper);
+      assert.equal(saved.receiptDigest, null, 'Relay PubAck is not a device receipt');
+      const arrived = await pollers[index]();
+      assert.equal(arrived.processed, 1, party.name + ' Inbox ' + JSON.stringify(arrived));
+      const stored = await party.storage.transaction(tx => tx.getIncoming(address));
+      assert.equal(stored?.messageId, messageId);
+      assert.equal(stored?.receipt[0], api.CiphertextMessageType.Whisper);
+    }
+    const acknowledged = await pollers[0]();
+    assert.equal(acknowledged.processed, 2, 'C Inbox ' + JSON.stringify(acknowledged));
+    for (const address of byDevice.values()) assert.match((await c.storage.transaction(tx => tx.getOutgoing(address))).receiptDigest, /^[a-f0-9]{64}$/);
+    return byDevice;
+  }
+  const p2Route = await p2.direct.acquireRoute({ storage: p2.storage, profileId: peerId, peerId: profileId,
+    peerDeviceId: c.local.deviceId, temporaryRoom: p2.room, signal, requireCurrent, localOnly: true });
+  assert.ok(p2Route);
+  const { digest: consentDigest } = p2Route.routeBinding;
+  p2Route.release();
+  const signalBinding = createDMSignalBinding({ api, local: p2.local,
+    peer: { ...c.local, publicKey: api.PublicKey.deserialize(Buffer.from(c.pin, 'base64url')) } });
+  const readSessions = tx => Promise.all([
+    signalBinding(tx).hasCurrentSession(), signalBinding(temporarySiblingSignalState(tx, p2.room, consentDigest)).hasCurrentSession(),
+  ]);
+  assert.deepEqual(await p2.storage.transaction(readSessions), [false, false], 'no previous device supplied P2 Signal session');
+  const first = await round(api.CiphertextMessageType.PreKey, 'The same first message is independently delivered to P1 and P2');
+  console.log('PASS real P1 Whisper and P2 first PreKey with two authenticated Whisper device receipts');
+  assert.deepEqual(await p2.storage.transaction(readSessions), [false, true], 'temporary sibling ratchet stays scoped to new consent');
+  await round(api.CiphertextMessageType.Whisper, 'Both previously confirmed devices now receive ordinary Whisper ciphertext');
+  await p2.storage.close();
+  p2.storage = p2.open('open');
+  assert.ok(await p2.storage.transaction(tx => tx.getIncoming(first.get(p2.local.deviceId))));
+  for (const party of rooms) assert.notEqual(readFileSync(party.db).subarray(0, 16).toString('ascii'), 'SQLite format 3\0');
+  console.log('PASS native strict temporary fan-out: independent P1 Whisper and P2 PreKey, two authenticated Whisper receipts, subsequent Whisper and protected reopen');
+}
+
+app.whenReady().then(exercise).finally(async () => {
+  for (const name of ['C', 'P1', 'P2']) {
+    const target = path.resolve(directory, name);
+    assert.equal(path.dirname(target), path.resolve(directory));
+    await rm(target, { recursive: true, force: true });
+  }
+}).then(() => app.exit(0), error => {
+  console.error(error.stack);
+  app.exit(1);
+});
