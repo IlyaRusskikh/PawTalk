@@ -1,4 +1,5 @@
 import { useCallback, useLayoutEffect, useRef, useState } from 'react';
+import { inspectImage } from '../../../../shared/image.mjs';
 import type { FriendsReplyTarget } from './FriendsDraftEditor';
 
 type Preview = NonNullable<NonNullable<Window['desktop']>['previewFriendsAttachment']>;
@@ -14,9 +15,18 @@ type Scope = {
   pauseEpoch: number;
 };
 const thumbnailBytes = 384 * 1024;
+const receivedJPEGBytes = 12 * 1024;
 const thumbnailEdge = 288;
 
-function readThumbnail(bytes: Uint8Array<ArrayBuffer> & { toBase64?(): string }): Thumbnail | null {
+function readThumbnail(bytes: Uint8Array<ArrayBuffer> & { toBase64?(): string }, mediaType: string): Thumbnail | null {
+  if (mediaType === 'image/jpeg') {
+    if (bytes.byteLength > receivedJPEGBytes || bytes.at(-2) !== 0xff || bytes.at(-1) !== 0xd9 ||
+        typeof bytes.toBase64 !== 'function') return null;
+    const image = inspectImage(bytes);
+    return image?.mime === mediaType && image.width <= thumbnailEdge && image.height <= thumbnailEdge
+      ? { src: `data:image/jpeg;base64,${bytes.toBase64()}`, width: image.width, height: image.height } : null;
+  }
+  if (mediaType !== 'image/png') return null;
   if (bytes.byteLength < 24 || bytes.byteLength > thumbnailBytes || typeof bytes.toBase64 !== 'function') return null;
   const header = new DataView(bytes.buffer, bytes.byteOffset);
   if (header.getUint32(0) !== 0x89504e47 || header.getUint32(4) !== 0x0d0a1a0a ||
@@ -96,8 +106,8 @@ export function useFriendsAttachmentThumbnails({ peerId, viewToken, rows, previe
             if (result.status !== 'ready' || !(result.bytes instanceof ArrayBuffer)) continue;
             bytes = new Uint8Array(result.bytes);
             if (scope.current !== owning || interrupted() || owning.rows.get(row.key) !== row ||
-                document.hidden || !document.hasFocus() || result.mediaType !== 'image/png') continue;
-            const thumbnail = readThumbnail(bytes);
+                document.hidden || !document.hasFocus()) continue;
+            const thumbnail = readThumbnail(bytes, result.mediaType);
             if (thumbnail) setSources(previous => new Map(previous).set(row.key, thumbnail));
           } catch {
             // A missing local copy or a retired request leaves the file action available.

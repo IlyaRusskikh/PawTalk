@@ -99,6 +99,7 @@ type FriendsHistoryContent = {
   attachment?: FriendsAttachment;
   attachmentGroup?: { groupId: string; index: number; count: number; caption?: string };
   attachmentDownload?: 'remote' | 'queued' | 'expired' | 'recovering';
+  attachmentThumbnailAvailable?: true;
   attachmentExpiresAtMs?: number;
   attachmentRequestExpiresAtMs?: number;
   attachmentRecoveryAvailable?: boolean;

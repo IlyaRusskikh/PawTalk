@@ -7,6 +7,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
+import { jpeg } from './fixtures/dm-attachment-preview.mjs';
 
 const chromium = process.env.PAWTALK_CHROMIUM_EXE;
 const appDirectory = fileURLToPath(new URL('../', import.meta.url));
@@ -3706,12 +3707,20 @@ async function run() {
     !recoveryButton(expiredDownload) && !recoveryButton(remoteImage) && recoveryButton(recoverable) && noLocalActions(recoverable) &&
     downloadStatus(expiredDownload) === 'Срок загрузки файла истёк.' && previewRequests.length === beforeLocalPreview,
     'A deferred or expired attachment exposed locally available actions');
-  firstAvailability.resolve({ status:'ready', items:[], hasMore:false, updateCursor:attachmentCursor });
+  firstAvailability.resolve({ status:'ready', items:[], changedItems:[{ ...remoteImage, attachmentThumbnailAvailable:true }],
+    hasMore:false, updateCursor:attachmentCursor });
   const lastAttachment = olderFiles.at(-1);
   (await request(attachmentReads, 1, [peerId, attachmentToken, attachmentCursor, remainingAttachmentIds]))
     .resolve({ status:'ready', items:[], changedItems:[{ ...lastAttachment, attachmentDownload:'remote',
       attachmentExpiresAtMs:Date.now() + 20_000 }], hasMore:false, updateCursor:attachmentCursor });
   await until(() => downloadButton(lastAttachment), 'The last initial readback did not commit before the download action');
+  const receivedThumbnail = Uint8Array.fromBase64('${jpeg.toString("base64")}');
+  (await request(previewRequests, beforeLocalPreview, [{ peerId, messageId:remoteImage.messageId, thumbnail:true }]))
+    .resolve({ status:'ready', mediaType:'image/jpeg', bytes:receivedThumbnail.buffer });
+  await until(() => attachmentRow(remoteImage)?.querySelector('.friends-attachment-thumbnail')?.naturalWidth === 8 &&
+    receivedThumbnail.every(byte => byte === 0), 'The authenticated JPEG did not render before original download');
+  check(downloadRequests.length === 0 && noLocalActions(remoteImage),
+    'A received thumbnail fetched or unlocked the original');
   downloadButton(remoteImage).focus();
   downloadButton(remoteImage).click();
   const queuedDownload = await request(downloadRequests, 0, [{ peerId, messageId:remoteImage.messageId }]);
@@ -3748,7 +3757,7 @@ async function run() {
   });
   (await request(attachmentReads, 3, [peerId, attachmentToken, completedCursor, remainingAttachmentIds]))
     .resolve({ status:'ready', items:[], hasMore:false, updateCursor:completedCursor });
-  (await request(previewRequests, beforeLocalPreview, [{ peerId, messageId:remoteImage.messageId, thumbnail:true }]))
+  (await request(previewRequests, beforeLocalPreview + 1, [{ peerId, messageId:remoteImage.messageId, thumbnail:true }]))
     .resolve({ status:'ready', mediaType:'image/png', bytes:previewBytes().buffer });
   await until(() => previewToggleFor(remoteImage) && saveButtonFor(remoteImage) && thumbnailImages()[0]?.naturalWidth === 1,
     'A locally completed download failed to restore verified image actions');
@@ -5629,7 +5638,8 @@ async function runFriendsAttachmentGroupHistory() {
   const items = [
     image(photoId, 'First gallery image.png', 8, metadata(0, { caption })),
     { messageId:'9'.repeat(64), sequence:7, text:'Independent timeline row' },
-    image(remoteId, 'Third gallery image.png', 6, metadata(2), { attachmentDownload:'remote', attachmentExpiresAtMs:Date.now()+60_000 }),
+    image(remoteId, 'Third gallery image.png', 6, metadata(2), { attachmentDownload:'remote', attachmentExpiresAtMs:Date.now()+60_000,
+      attachmentThumbnailAvailable:true }),
     image(sentId, 'Other direction.png', null, metadata(1), { direction:'outgoing', sentAtMs:5, deliveryStatus:'device-delivered' }),
     image('1'.repeat(64), 'Conflicting file A.png', 4, { groupId:conflictId, index:0, count:2, caption:'Unverified group caption' }),
     image('2'.repeat(64), 'Conflicting file B.png', 3, { groupId:conflictId, index:0, count:2 }),
@@ -5658,16 +5668,22 @@ async function runFriendsAttachmentGroupHistory() {
       !incoming.textContent.includes('Other direction.png') && !host.textContent.includes('Unverified group caption') &&
       host.textContent.includes('Conflicting file A.png') && host.textContent.includes('Conflicting file B.png'),
     'Grouping consumed an independent row, a conflicting row or another direction');
-    check(previews.length === 0 && downloads.length === 0, 'Gallery render fetched a member');
+    const galleryBytes = Uint8Array.fromBase64('${jpeg.toString("base64")}');
+    (await request(previews, 0, [{ peerId, messageId:remoteId, thumbnail:true }]))
+      .resolve({ status:'ready', mediaType:'image/jpeg', bytes:galleryBytes.buffer });
+    await until(() => rows[1].querySelector('.friends-attachment-thumbnail')?.naturalWidth === 8 &&
+      galleryBytes.every(byte => byte === 0), 'The addressed gallery thumbnail did not render on its own member');
+    check(previews.length === 1 && downloads.length === 0 && !rows[0].querySelector('.friends-attachment-thumbnail'),
+      'Gallery thumbnails requested an original or a legacy member');
 
     [...rows[1].querySelectorAll('button')].find(button => button.textContent === 'Загрузить файл').click();
     (await request(downloads, 0, [{ peerId, messageId:remoteId }])).resolve({ status:'queued' });
     await until(() => incoming.textContent.includes('Файл в очереди на загрузку.'), 'The remote member action lost its own state');
     rows[0].querySelector('button[aria-haspopup="dialog"]').click();
-    const explicitPhoto = await request(previews, 0, [{ peerId, messageId:photoId }]);
+    const explicitPhoto = await request(previews, 1, [{ peerId, messageId:photoId }]);
     explicitPhoto.resolve({ status:'unavailable' });
     const viewer = await until(() => document.querySelector('dialog.video-dialog[open]'), 'Group file did not open its viewer');
-    check(!viewer.querySelector('.video-counter, .video-next, .video-previous') && previews.length === 1,
+    check(!viewer.querySelector('.video-counter, .video-next, .video-previous') && previews.length === 2,
       'Group viewer included an unrelated local file or prefetched a neighbor');
     viewer.querySelector('button[aria-label="Закрыть"]').click();
     await until(() => !document.querySelector('dialog.video-dialog[open]'), 'Group viewer did not close');

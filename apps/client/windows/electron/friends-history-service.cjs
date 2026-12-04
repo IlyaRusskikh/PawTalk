@@ -22,8 +22,9 @@ const { listFirstContactIntents } = require('./friends-first-contact-intent.cjs'
 const { listPendingFriendsTextFromTransaction, consumePendingFriendsTextFromTransaction } = require('./friends-pending-text.cjs');
 
 const { createHash, randomBytes, randomInt } = require('node:crypto');
-const { readStoredDMIncomingFile, readStoredDMIncomingFileGroup, readPendingDMIncomingFileTransfer,
+const { readStoredDMIncomingFile, readStoredDMIncomingFilePresentation, readPendingDMIncomingFileTransfer,
   readExpiredDMIncomingFileRecoverySource } = require('./dm-incoming-file.cjs');
+const { maxDMFilePreviewJPEGBytes, maxDMFilePreviewEdge } = require('./dm-file-preview-envelope.cjs');
 const { readStoredDMOutgoingFile, readStoredDMOutgoingFileGroup, readDMOutgoingGalleryDelivery,
   observeDMOutgoingGalleryDelivery, readFileIntentPairState, retryFriendsFileIntent, queueFriendsFileRecovery } =
   require('./dm-outgoing-file-intent.cjs');
@@ -54,6 +55,7 @@ const { planDMRetry } = require('../../../../shared/dm-retry.mjs');
 const { messagePreview } = require('../../../../shared/chat-format.mjs');
 const { appendFriendsDraftLinkPreview, listFriendsDraftPreviewLinks } = require('../../../../shared/friends-link-preview.mjs');
 const { maxLocalFriendsGIFBytes } = require('../../../../shared/friends-local-gif.mjs');
+const { inspectImage } = require('../../../../shared/image.mjs');
 const { readFriendsClipboardFiles } = require('../../../../shared/friends-clipboard.mjs');
 
 const profilePattern = /^[a-f0-9]{64}$/;
@@ -462,7 +464,15 @@ function readGalleryAction(input, action) {
 function validAttachmentPreview(preview, thumbnail) {
   if (!(preview?.bytes instanceof ArrayBuffer) || preview.bytes.byteLength === 0) return false;
   const length = preview.bytes.byteLength;
-  if (thumbnail) return preview.kind === undefined && preview.mediaType === 'image/png' && length <= maxFriendsThumbnailBytes;
+  if (thumbnail) {
+    if (preview.kind !== undefined) return false;
+    if (preview.mediaType === 'image/png') return length <= maxFriendsThumbnailBytes;
+    if (preview.mediaType !== 'image/jpeg' || length > maxDMFilePreviewJPEGBytes) return false;
+    const bytes = new Uint8Array(preview.bytes);
+    if (bytes.at(-2) !== 0xff || bytes.at(-1) !== 0xd9) return false;
+    const image = inspectImage(bytes);
+    return image?.mime === 'image/jpeg' && Math.max(image.width, image.height) <= maxDMFilePreviewEdge;
+  }
   if (preview.kind === 'gif') return preview.mediaType === 'image/gif' && length <= maxLocalFriendsGIFBytes;
   if (preview.kind === 'voice') return isFriendsVoiceMedia(preview.mediaType) && length <= maxVoiceBytes;
   if (preview.kind === 'video') return isFriendsVideoMedia(preview.mediaType) && length <= maxFileBytes;
@@ -1348,18 +1358,33 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     }, true);
   }
 
-  function withStoredAttachment(lease, selection, requireCurrent, use = record => record) {
+  async function withStoredAttachment(lease, selection, requireCurrent, use = record => record) {
     const { profileId, store } = lease;
     const { peerId, messageId, direction, thumbnail } = selection;
     const pairs = thumbnail ? new FriendsPairStore({ storage: store, localProfileId: profileId }) : null;
     const incoming = attachmentFiles.read ?? readStoredDMIncomingFile;
     const outgoing = attachmentFiles.readOutgoing ?? readStoredDMOutgoingFile;
+    let deviceId;
+    if (thumbnail && direction !== 'outgoing' && typeof readRelaySelectionDevice === 'function') {
+      // The device credential gate must never be acquired from the protected writer.
+      try {
+        const device = await readRelaySelectionDevice(profileId);
+        if (device?.profileId === profileId && typeof device.deviceId === 'string' && profilePattern.test(device.deviceId)) {
+          deviceId = device.deviceId;
+        }
+      } catch { /* Local originals do not need a Relay device. */ }
+    }
     return store.transaction(async tx => {
       if (!requireCurrent()) throw new AttachmentActionStopped('locked');
       const pair = pairs ? await readCurrentFriend(tx, pairs, profileId, peerId) : null;
       if (pairs && !pair) throw new AttachmentActionStopped('none');
-      let record = direction === 'outgoing' ? await outgoing(tx, { profileId, peerId, messageId, nowMs: now() }) :
-        await incoming(tx, { profileId, peerId, messageId });
+      const query = { profileId, peerId, messageId };
+      let record;
+      if (deviceId && typeof tx.readIncomingFileLocator === 'function') {
+        const presentation = await readStoredDMIncomingFilePresentation(tx, { ...query, deviceId });
+        record = presentation?.thumbnail;
+      }
+      record ??= direction === 'outgoing' ? await outgoing(tx, { ...query, nowMs: now() }) : await incoming(tx, query);
       if (!record) {
         const archived = await tx.readImportedFriendsHistoryAttachment?.({ profileId, peerId, messageId, direction: direction ?? 'incoming' });
         if (archived) record = { manifest: archived.manifest, archivedSealed: archived.sealed };
@@ -1456,14 +1481,22 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       if (audience && (audience.friendSinceMs !== stored.friendSinceMs || audience.pairRevision !== stored.pairRevision)) {
         return { status: 'none' };
       }
-      const { address, manifest, archivedSealed } = stored;
+      const { address, manifest, archivedSealed, preview: receivedPreview } = stored;
       const originalStamp = attachmentStamp(stored);
       // Decryption and image validation do not hold the protected writer.
       const method = selection.thumbnail ? 'thumbnail' : 'preview';
       const sealed = archivedSealed === undefined ? undefined : Buffer.from(archivedSealed, 'base64url');
       try {
-        preview = await attachmentFiles[method]({ directory: attachmentFiles.directory(lease.profileId),
-          address, manifest, direction: selection.direction, requireCurrent, signal, ...(sealed !== undefined && { sealed }) });
+        if (receivedPreview) {
+          // The verified descriptor supplies exact bounded JPEG bytes. Only
+          // the sandboxed renderer decodes the image. No object is fetched.
+          const bytes = new ArrayBuffer(receivedPreview.byteLength);
+          preview = { mediaType: receivedPreview.mediaType, bytes };
+          if (Buffer.from(bytes).write(receivedPreview.bytes, 'base64') !== receivedPreview.byteLength) return { status: 'none' };
+        } else {
+          preview = await attachmentFiles[method]({ directory: attachmentFiles.directory(lease.profileId),
+            address, manifest, direction: selection.direction, requireCurrent, signal, ...(sealed !== undefined && { sealed }) });
+        }
       } finally {
         sealed?.fill(0);
       }
@@ -3087,7 +3120,8 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
           const item = await tx.readIncomingFileDownloadHistoryItem({ profileId, peerId, messageId, nowMs, downloadPair });
           if (item) attachmentUpdates.push(item);
         }
-        const { payload: attachments } = projectPage({ items: attachmentUpdates, nextCursor: null }, false, false, canRequestAttachmentRecovery());
+        const page = projectPage({ items: attachmentUpdates, nextCursor: null }, false, false, canRequestAttachmentRecovery());
+        const { payload: attachments } = await includeProtectedHistory(tx, { profileId, peerId, epoch }, page);
         changedItems = [...(changedItems ?? []), ...attachments.items];
       }
       if (!Array.isArray(delta.coverage)) throw new Error('Missing Friends conversation update coverage');
@@ -3399,13 +3433,14 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     return projectPage(await tx.readIncomingHistory(input), includeReceivedAt, mixed ? 'local' : false);
   }
 
-  async function readHistoryAttachmentGroup(tx, { profileId, peerId }, row) {
-    if (row.attachmentGroup) return row.attachmentGroup;
-    if (typeof tx.getState !== 'function' || (row.attachment?.kind !== 'image' && row.attachment?.kind !== 'video')) return;
+  async function readHistoryAttachmentPresentation(tx, { profileId, peerId }, row) {
+    if (row.attachmentGroup) return { group: row.attachmentGroup };
+    if (typeof tx.getState !== 'function' || (row.attachment?.kind !== 'image' && row.attachment?.kind !== 'video')) return {};
     const selection = { profileId, peerId, messageId: row.messageId };
-    const group = row.direction === 'outgoing' ? await readStoredDMOutgoingFileGroup(tx, selection)
-      : typeof tx.readIncomingFileLocator === 'function' && await readStoredDMIncomingFileGroup(tx, selection);
-    if (group) return projectFriendsGalleryDescriptor(group);
+    const incoming = row.direction !== 'outgoing' && typeof tx.readIncomingFileLocator === 'function'
+      ? await readStoredDMIncomingFilePresentation(tx, selection) : null;
+    const group = row.direction === 'outgoing' ? await readStoredDMOutgoingFileGroup(tx, selection) : incoming?.group;
+    return { hasThumbnail: incoming?.hasThumbnail === true, group: group && projectFriendsGalleryDescriptor(group) };
   }
 
   async function includeProtectedHistory(tx, { profileId, peerId, epoch }, page) {
@@ -3415,7 +3450,8 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     for (const row of page.payload.items) {
       if (!requireCurrent()) break;
       if (row.attachment?.kind === 'image' || row.attachment?.kind === 'video') {
-        const attachmentGroup = await readHistoryAttachmentGroup(tx, { profileId, peerId }, row);
+        const { group: attachmentGroup, hasThumbnail } = await readHistoryAttachmentPresentation(tx, { profileId, peerId }, row);
+        if (hasThumbnail && typeof readRelaySelectionDevice === 'function' && requireCurrent()) row.attachmentThumbnailAvailable = true;
         if (attachmentGroup && requireCurrent()) {
           row.attachmentGroup = attachmentGroup;
           if (row.direction === 'outgoing' && row.deliveryStatus !== undefined) {
@@ -3706,7 +3742,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
           }, incomingOnly),
           readCaption: async (peerId, row) => {
             try {
-              const group = await readHistoryAttachmentGroup(tx, { profileId, peerId }, row);
+              const { group } = await readHistoryAttachmentPresentation(tx, { profileId, peerId }, row);
               if (group?.index === 0) return group.caption;
             } catch (error) {
               if (!(error instanceof SyntaxError) && !['DM_FILE_QUEUE_UNAVAILABLE', 'DM_FILE_ENVELOPE_INVALID',

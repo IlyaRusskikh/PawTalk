@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { jpeg } from './fixtures/dm-attachment-preview.mjs';
 import historyService from '../electron/friends-history-service.cjs';
 import storeIdentity from '../electron/friends-protected-store-identity.cjs';
 
@@ -524,12 +525,13 @@ test('ordinary video preview IPC forwards typed bytes and wipes stale or oversiz
   assert.deepEqual(stale, Uint8Array.of(0));
 });
 
-test('attachment thumbnail IPC accepts only literal true and a bounded PNG response', async () => {
+test('attachment thumbnail IPC accepts only literal true and bounded PNG or validated JPEG bytes', async () => {
   const target = { peerId: 'e'.repeat(64), messageId: 'd'.repeat(64), thumbnail: true };
   const responses = [
     { mediaType: 'image/jpeg', bytes: Uint8Array.of(1).buffer },
     { mediaType: 'image/png', bytes: new Uint8Array(384 * 1024 + 1).fill(2).buffer },
     { mediaType: 'image/png', bytes: Uint8Array.of(3).buffer },
+    { mediaType: 'image/jpeg', bytes: Uint8Array.from(jpeg).buffer },
   ];
   let calls = 0;
   const setup = fixture(undefined, undefined, undefined, {
@@ -548,6 +550,7 @@ test('attachment thumbnail IPC accepts only literal true and a bounded PNG respo
   assert.deepEqual(await setup.previewAttachment(target), { status: 'unavailable' });
   assert.ok(responses.slice(0, 2).every(value => new Uint8Array(value.bytes).every(byte => byte === 0)));
   assert.deepEqual(await setup.previewAttachment(target), { status: 'ready', ...responses[2] });
+  assert.deepEqual(await setup.previewAttachment(target), { status: 'ready', ...responses[3] });
 });
 
 test('blocked directory and relationship IPC authorize one argument and fence replies after revocation', async () => {

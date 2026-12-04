@@ -307,10 +307,12 @@ function attachmentAvailability(item: HistoryItem | undefined, time: number) {
 
 function thumbnailKey(peerId: string, item: HistoryItem) {
   const file = item.attachment;
-  if (!file || item.attachmentDownload !== undefined || !Number.isSafeInteger(file.bytes) ||
-      file.bytes < 1 || file.bytes > thumbnailSourceLimit) return null;
-  if (!videoAttachmentType(item) && (file.kind !== 'image' || !previewImageTypes.has(file.mediaType))) return null;
-  return JSON.stringify([peerId, historyKey(item), file.name, file.bytes, file.mediaType]);
+  if (!file || !Number.isSafeInteger(file.bytes) || file.bytes < 1) return null;
+  const attachedThumbnail = item.direction !== 'outgoing' && item.attachmentThumbnailAvailable === true &&
+    (file.kind === 'image' || file.kind === 'video');
+  if (!attachedThumbnail && (item.attachmentDownload !== undefined || file.bytes > thumbnailSourceLimit ||
+      !videoAttachmentType(item) && (file.kind !== 'image' || !previewImageTypes.has(file.mediaType)))) return null;
+  return JSON.stringify([peerId, historyKey(item), file.name, file.bytes, file.mediaType, attachedThumbnail]);
 }
 
 function focusHistoryRow(row: HTMLElement | null) {
@@ -556,7 +558,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
     if (!thumbnailPeerId || !thumbnailItems) return [];
     const rows = [];
     for (const item of thumbnailItems) {
-      if (item.attachmentGroup) continue;
+      if (item.attachmentGroup && item.attachmentThumbnailAvailable !== true) continue;
       const key = thumbnailKey(thumbnailPeerId, item);
       if (key) rows.push({ key, messageId: item.messageId, direction: item.direction ?? 'incoming' as const });
       if (rows.length === recentThumbnailLimit) break;
@@ -1113,7 +1115,8 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
               if (item.attachment && changed.attachment) {
                 const attachment = { ...delivery, attachmentDownload: changed.attachmentDownload, attachmentExpiresAtMs: changed.attachmentExpiresAtMs,
                   attachmentRequestExpiresAtMs: changed.attachmentRequestExpiresAtMs,
-                  attachmentRecoveryAvailable: changed.attachmentRecoveryAvailable };
+                  attachmentRecoveryAvailable: changed.attachmentRecoveryAvailable,
+                  attachmentThumbnailAvailable: changed.attachmentThumbnailAvailable };
                 if (item.direction === 'outgoing' && item.deliveryStatus && changed.direction === 'outgoing' && changed.attachmentGroup) {
                   return { ...item, ...attachment, galleryDelivery: changed.galleryDelivery };
                 }

@@ -5,7 +5,7 @@ const { createHash, createPrivateKey, createPublicKey, randomBytes } = require('
 const { readFileSync } = require('node:fs');
 const fs = require('node:fs/promises');
 const path = require('node:path');
-const { app, BrowserWindow, nativeImage } = require('electron');
+const { app, BrowserWindow, ipcMain, nativeImage } = require('electron');
 const { initializeParty } = require('./dm-own-device-sync-native.cjs');
 const { exchangeFixturePreKeys } = require('./dm-friends-fanout-relay-native.cjs');
 const { fixtureTLS } = require('./dm-relay-roster-publication-client.cjs');
@@ -13,6 +13,7 @@ const { signatureFrame } = require('../../../../shared/framing.mjs');
 const { persistFriendsSealedFile } = require('../electron/friends-sealed-file-store.cjs');
 const { dmFileManifestDigest, dmFileCaptionDigest } = require('../electron/dm-file-envelope.cjs');
 const { FriendsPairStore } = require('../electron/friends-pair-store.cjs');
+const { createFriendsHistoryService, registerFriendsHistoryIPC } = require('../electron/friends-history-service.cjs');
 const { createDMSignalBinding } = require('../electron/dm-signal-binding.cjs');
 const { readStagedOutgoingDMFileFromTransaction } = require('../electron/dm-outgoing-file.cjs');
 const { createDMIncomingFileReceiver, readStoredDMIncomingFile } = require('../electron/dm-incoming-file.cjs');
@@ -274,6 +275,83 @@ function proofResult(copy, receipt) {
     preview: copy.packet.preview === true, ...(receipt && { receiptDigest: hash(receipt) }) };
 }
 
+async function verifyPendingThumbnailIPC({ sender, peer, sibling, directory, copy, pending, preload }) {
+  let localProfileId = peer.local.profileId;
+  let localDeviceId = peer.local.deviceId;
+  let documentCurrent = true;
+  let visible = true;
+  let originalReads = 0;
+  const unexpectedOriginal = () => { originalReads++; throw new Error('Pending preview tried to read the original'); };
+  const history = createFriendsHistoryService({
+    readIdentity: () => ({ ...peer.profile, profileId: localProfileId }),
+    openStore: async profileId => {
+      assert.equal(profileId, peer.local.profileId);
+      return { transaction: peer.storage.transaction.bind(peer.storage), async close() {} };
+    },
+    readRelaySelectionDevice: async profileId => profileId === peer.local.profileId ? { profileId, deviceId: localDeviceId } : null,
+    mayRead: () => visible && active(), now: clock,
+    attachmentFiles: { directory: () => directory, thumbnail: unexpectedOriginal, preview: unexpectedOriginal },
+  });
+  const window = new BrowserWindow({ show: false, webPreferences: { preload, contextIsolation: true, sandbox: true, nodeIntegration: false } });
+  const channels = [];
+  const authorized = event => {
+    assert.equal(event.sender, window.webContents);
+    assert.equal(event.senderFrame, window.webContents.mainFrame);
+  };
+  const invoke = (name, input) => window.webContents.executeJavaScript(`window.previewFixture.${name}(${JSON.stringify(input)})`);
+  try {
+    registerFriendsHistoryIPC({ ipcMain: { handle(channel, handler) { ipcMain.handle(channel, handler); channels.push(channel); } },
+      authorized, history, captureAttachmentDocument(event) {
+        authorized(event);
+        return { confirm: () => documentCurrent && !window.isDestroyed() && event.senderFrame === window.webContents.mainFrame };
+      } });
+    await window.loadURL('data:text/html;charset=utf-8,<title>Friends pending preview fixture</title>');
+    const peerId = sender.local.profileId;
+    const messageId = copy.member.manifest.file.messageId;
+    const selection = { peerId, messageId, thumbnail: true };
+    const conversation = await invoke('conversation', { peerId });
+    assert.equal(conversation.status, 'ready');
+    const row = conversation.items.find(item => item.messageId === messageId);
+    assert.ok(row, 'an independently verified pending file should be present in ordinary history');
+    assert.equal(row.attachmentThumbnailAvailable === true, !!pending.preview);
+    const preview = await invoke('thumbnail', selection);
+    if (pending.preview) {
+      assert.equal(preview.status, 'ready');
+      assert.equal(preview.mediaType, 'image/jpeg');
+      assert.deepEqual(Object.keys(preview).sort(), ['bytes', 'mediaType', 'status']);
+      assert.deepEqual(Buffer.from(preview.bytes), Buffer.from(pending.preview.bytes, 'base64'));
+      assert.deepEqual(await window.webContents.executeJavaScript(`(async () => {
+        const { bytes, mediaType } = await window.previewFixture.thumbnail(${JSON.stringify(selection)});
+        const image = await createImageBitmap(new Blob([bytes], { type: mediaType }));
+        try { return [image.width, image.height]; } finally { image.close(); }
+      })()`), [96, 64]);
+      assert.deepEqual(await invoke('thumbnail', { peerId, messageId }), { status: 'none' });
+      assert.deepEqual(await invoke('thumbnail', { ...selection, peerId: id() }), { status: 'none' });
+      documentCurrent = false;
+      assert.deepEqual(await invoke('thumbnail', selection), { status: 'locked' });
+      documentCurrent = true;
+      localDeviceId = sibling.local.deviceId;
+      assert.deepEqual(await invoke('thumbnail', selection), { status: 'none' });
+      localDeviceId = peer.local.deviceId;
+      localProfileId = sender.local.profileId;
+      assert.notEqual((await invoke('thumbnail', selection)).status, 'ready');
+      localProfileId = peer.local.profileId;
+      visible = false;
+      await history.invalidate();
+      assert.deepEqual(await invoke('thumbnail', selection), { status: 'locked' });
+    } else {
+      assert.deepEqual(preview, { status: 'none' });
+    }
+    assert.equal(originalReads, 0);
+    assert.equal(await peer.storage.transaction(tx => readStoredDMIncomingFile(tx, { profileId: peer.local.profileId, peerId, messageId })), null);
+    assert.deepEqual(await fs.readdir(directory), []);
+  } finally {
+    for (const channel of channels) ipcMain.removeHandler(channel);
+    if (!window.isDestroyed()) window.destroy();
+    await history.close();
+  }
+}
+
 app.whenReady().then(async () => {
   const input = JSON.parse(readFileSync(0, 'utf8'));
   const api = require(process.env.PAWTALK_TEST_LIBSIGNAL_PACKAGE);
@@ -285,6 +363,7 @@ app.whenReady().then(async () => {
     const [sender, ...recipients] = parties;
     await seedFriendship(sender, recipients[0]);
     for (const recipient of recipients) {
+      await seedFriendship(recipient, sender);
       await exchangeFixturePreKeys({ api, sender, recipient, senderPin: sender.proof.signalPublicKey, recipientPin: recipient.proof.signalPublicKey, clock });
     }
     const originAuthorization = hash(signatureFrame('pawtalk-friends-file-origin-v1', sender.local.profileId,
@@ -336,6 +415,12 @@ app.whenReady().then(async () => {
       assert.deepEqual(await incoming.process(true), { processed: 0, deferred: 2, skipped: 0, failed: 0, nextCursor: null });
     }
     await Promise.all(recipients.map(recipient => recipient.reopen()));
+    const preload = path.join(input.directory, 'pending-preview-preload.cjs');
+    await fs.writeFile(preload, `const { contextBridge, ipcRenderer } = require('electron');
+contextBridge.exposeInMainWorld('previewFixture', {
+  conversation: input => ipcRenderer.invoke('friends-conversation-open', input),
+  thumbnail: input => ipcRenderer.invoke('friends-attachment-preview', input),
+});`, { flag: 'wx' });
     for (const { copy, target, incoming, fetched } of receive) {
       assert.deepEqual(await incoming.process(), { processed: 0, deferred: 1, skipped: 0, failed: 0, nextCursor: null });
       const pending = await incoming.receiver().finish(hash(fetched.ciphertext));
@@ -350,6 +435,8 @@ app.whenReady().then(async () => {
         const source = nativeImage.createFromBuffer(copy.member.original).toBitmap();
         assert.ok(Math.abs(source[0] - image.toBitmap()[0]) <= 3);
       }
+      await verifyPendingThumbnailIPC({ sender, peer: target.peer, sibling: recipients.find(peer => peer !== target.peer),
+        directory: incoming.directory, copy, pending, preload });
     }
     assert.deepEqual((await fs.readdir(sealed)).sort(), sealedNames);
     await alternate.targets.find(target => target.peer.name === 'qualified').withdraw();

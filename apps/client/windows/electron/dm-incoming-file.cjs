@@ -58,12 +58,12 @@ async function readStoredDMIncomingFileRecord(tx, { profileId, peerId, messageId
     // announced file still needs a committed local copy before offline access.
     const saved = JSON.parse(envelope.toString('utf8'));
     const decode = version === previewRecordVersion ? decodeDMFilePreviewEnvelope : decodeDMFileEnvelope;
-    const { manifest, reference, group } = decode(address, envelope, { originAuthorization: saved.manifest?.file?.originAuthorization,
+    const { manifest, reference, group, preview } = decode(address, envelope, { originAuthorization: saved.manifest?.file?.originAuthorization,
       recipientAuthorization: saved.recipientAuthorization, reference: saved.reference });
     if (manifest.file.messageId !== messageId || manifestDigest(manifest) !== expected ||
         JSON.stringify(projectFileManifest(manifest)) !== JSON.stringify(metadata)) throw invalid();
     await verifyDMIncomingFileGroup(tx, { address, messageId, manifestDigest: expected, group });
-    return { address: copyDMAddress(address), manifest, reference, group, packetDigest: value.packetDigest, complete: receipt !== undefined };
+    return { address: copyDMAddress(address), manifest, reference, group, preview, packetDigest: value.packetDigest, complete: receipt !== undefined };
   } finally {
     record.fill(0);
     envelope?.fill(0);
@@ -79,6 +79,17 @@ async function readStoredDMIncomingFile(tx, selection) {
 
 async function readStoredDMIncomingFileGroup(tx, selection) {
   return (await readStoredDMIncomingFileRecord(tx, selection))?.group ?? null;
+}
+
+// A history locator exists only after the object reference was verified on
+// the pinned Relay. Do not treat the optional thumbnail as an original or
+// let another local device open bytes addressed to this device.
+async function readStoredDMIncomingFilePresentation(tx, selection) {
+  const record = await readStoredDMIncomingFileRecord(tx, selection);
+  if (!record) return null;
+  const { address, manifest, group, preview, packetDigest } = record;
+  return { group, hasThumbnail: preview !== undefined,
+    ...(preview && address.recipientDeviceId === selection.deviceId && { thumbnail: { address, manifest, preview, packetDigest } }) };
 }
 
 async function readPendingDMIncomingFileTransfer(tx, selection) {
@@ -296,4 +307,4 @@ function createDMIncomingFileReceiver({ storage, address: input, originAuthoriza
 }
 
 module.exports = { createDMIncomingFileReceiver, readStoredDMIncomingFile, readStoredDMIncomingFileGroup,
-  readPendingDMIncomingFileTransfer, readExpiredDMIncomingFileRecoverySource };
+  readStoredDMIncomingFilePresentation, readPendingDMIncomingFileTransfer, readExpiredDMIncomingFileRecoverySource };
