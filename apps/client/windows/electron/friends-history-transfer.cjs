@@ -4,6 +4,7 @@ const pageSize = 25;
 const maxPages = 64;
 const maxSnapshotBytes = 2 * 1024 * 1024;
 const maxTextBytes = 64 * 1024;
+const historySelectionKey = /^(incoming|outgoing)\.[0-9a-f]{64}$/;
 const phases = ['timeline', 'recent', 'legacy', 'chronological'];
 const isId = value => typeof value === 'string' && value.length === 64 && !/[^0-9a-f]/.test(value);
 const isTime = value => Number.isSafeInteger(value) && value > 0;
@@ -12,6 +13,11 @@ const tooLarge = Object.freeze({ status: 'too-large' });
 const invalid = () => new Error('Invalid protected Friends history transfer source');
 
 class CaptureRetired extends Error {}
+
+function isFriendsHistoryTransferSelection(keys) {
+  return Array.isArray(keys) && keys.length > 0 && keys.length <= maxPages * pageSize &&
+    keys.every(key => typeof key === 'string' && key.length === 73 && historySelectionKey.test(key)) && new Set(keys).size === keys.length;
+}
 
 function nextHistoryCursor(next, current) {
   if (next === null) return null;
@@ -62,8 +68,11 @@ function readFriendsHistoryTransferRows(rows) {
   }));
 }
 
-async function readTextHistory(tx, scope, nowMs, requireLive) {
+async function readTextHistory(tx, scope, nowMs, requireLive, selectedKeys) {
   if (typeof tx.readIncomingHistory !== 'function') return unavailable;
+  if (selectedKeys !== undefined && !isFriendsHistoryTransferSelection(selectedKeys)) throw invalid();
+  const selected = selectedKeys && new Set(selectedKeys);
+  const byKey = selected && new Map();
   const rows = [];
   const excluded = { attachments: 0, interactive: 0, unconfirmedOutgoing: 0 };
   const seen = new Set();
@@ -86,6 +95,7 @@ async function readTextHistory(tx, scope, nowMs, requireLive) {
       const key = direction + '.' + messageId;
       if (!['incoming', 'outgoing'].includes(direction) || !isId(messageId) || seen.has(key)) throw invalid();
       seen.add(key);
+      if (selected && !selected.has(key)) continue;
       if (row.attachment !== undefined) {
         excluded.attachments++;
         continue;
@@ -113,9 +123,15 @@ async function readTextHistory(tx, scope, nowMs, requireLive) {
       const item = projectText(row, direction);
       encodedBytes += Buffer.byteLength(JSON.stringify(item)) + 1;
       if (encodedBytes > maxSnapshotBytes) return tooLarge;
-      rows.push(item);
+      if (byKey) byKey.set(key, item);
+      else rows.push(item);
     }
     cursor = nextHistoryCursor(page.nextCursor, cursor);
+    if (byKey && byKey.size === selected.size) {
+      return Object.freeze({ status: 'captured', rows: Object.freeze(selectedKeys.map(key => byKey.get(key))),
+        excluded: Object.freeze(excluded) });
+    }
+    if (cursor === null && selected) return unavailable;
     if (cursor === null) return Object.freeze({ status: 'captured', rows: Object.freeze(rows), excluded: Object.freeze(excluded) });
   }
   return tooLarge;
@@ -147,4 +163,4 @@ async function captureFriendsHistoryTransferText({ storage, profileId, peerId, r
 }
 
 module.exports = { captureFriendsHistoryTransferText, readFriendsHistoryTransferRows, isFriendsChronologicalCursor,
-  captureFriendsHistoryTransferTextFromTransaction: readTextHistory };
+  captureFriendsHistoryTransferTextFromTransaction: readTextHistory, isFriendsHistoryTransferSelection };

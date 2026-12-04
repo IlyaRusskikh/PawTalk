@@ -29,6 +29,8 @@ The DAG below maps the index to the working roadmap. Ownership follows the compo
 
 ## Acceptance by product path
 
+In the Windows native own-device history fixture, the approved transfer preserved the order and contents of its original selection when new messages arrived, including after reopening the sender's protected store. Removing an original message blocked further preparation and sending of an already staged page. The source scan remains bounded. A selection that can no longer be verified requires a new transfer.
+
 | Path | Evidence at this revision | Outstanding acceptance |
 | --- | --- | --- |
 | R1 Relay | Real pinned HTTPS, JetStream, admission, revocation, retries and receipts on Windows and Linux. Independent same-profile directions, ordinary EC/PQ pool claims and the native Signal handshake are verified in the harness. | Owner authorization for dependency adoption and independent user permissions, clean installed activation, limits under load, power loss and delivery with independent hostile Relay nodes. |

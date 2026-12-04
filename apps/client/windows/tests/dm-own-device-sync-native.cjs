@@ -1897,9 +1897,10 @@ async function exercise() {
     const cancelledConsent = randomBytes(16).toString('hex');
     const pagedPeer = id();
     const pagedConsent = randomBytes(16).toString('hex');
+    const redactedPagedConsent = randomBytes(16).toString('hex');
     function historyAuthority(scope) {
       const authorized = scope.peerId === peerId && [historyConsent, cancelledConsent].includes(scope.transferId) ||
-        scope.peerId === pagedPeer && scope.transferId === pagedConsent;
+        scope.peerId === pagedPeer && [pagedConsent, redactedPagedConsent].includes(scope.transferId);
       return authorized && scope.profileId === profile.profileId &&
         scope.rosterHead === context.rosterHead && scope.routeRevision === context.routeRevision &&
         scope.senderDeviceId === mainDevice.deviceId && scope.recipientDeviceId === ownDevice.deviceId;
@@ -1964,22 +1965,27 @@ async function exercise() {
     assert.deepEqual(await abandoned.sendPending({ transport: unreachableTransport, signal }), { status: 'unavailable' });
     assert.deepEqual(mailbox.counts(), wireBefore);
     const pagedRows = Array.from({ length: 7 }, (_, index) => ({ messageId: id(), text: `Page fixture ${index}: ` + 't'.repeat(275) }));
-    await writer.storage.transaction(async tx => {
-      for (const row of pagedRows) await tx.saveIncoming({ ...oldIncoming, senderProfileId: pagedPeer, envelopeId: id() },
+    const lateRows = ['Arrived after staging the first archive page', 'Arrived after the first page was accepted']
+      .map(text => ({ messageId: id(), text }));
+    const addHistoryRows = rows => writer.storage.transaction(async tx => {
+      for (const row of rows) await tx.saveIncoming({ ...oldIncoming, senderProfileId: pagedPeer, envelopeId: id() },
         { ...row, digest: id(), receipt: Buffer.of(1) });
     });
+    await addHistoryRows(pagedRows);
     let pagedWriter = await createHistory(writer, mainAuthority, 'sender', pagedConsent, pagedPeer);
     let pagedReader = await createHistory(replica, replicaAuthority, 'recipient', pagedConsent, pagedPeer);
     const pagedScope = () => ({ profileId: profile.profileId, peerId: pagedPeer, nowMs: clock() });
     const pagedExpires = clock() + 15_000;
     let progress = 0;
     for (;;) {
-      const stage = await pagedWriter.stageHistoryText({ operationId: randomBytes(16).toString('hex'),
-        expiresAtMs: pagedExpires, expectedRevision: progress });
+      const request = { operationId: randomBytes(16).toString('hex'), expiresAtMs: pagedExpires, expectedRevision: progress };
+      const stage = await pagedWriter.stageHistoryText(request);
       if (stage.status === 'complete') break;
       assert(progress < 8, 'fixture must finish within eight bounded packets');
       progress++;
       assert.deepEqual(stage, { status: 'staged', revision: progress });
+      if (progress === 1) await addHistoryRows([lateRows[0]]);
+      assert.deepEqual(await pagedWriter.stageHistoryText(request), { status: 'already-staged', revision: progress });
       assert.deepEqual(await pagedWriter.sendPending({ transport: await transport('sender'), signal }), { status: 'relay-accepted', revision: progress });
       const pendingHistory = await mailbox.reference();
       const receivedPage = await pagedReader.receive({ reference: pendingHistory, transport: await transport('recipient'), signal });
@@ -1991,6 +1997,7 @@ async function exercise() {
       assert.equal(receivedPage.status, 'page-staged');
       assert.equal(await replica.storage.transaction(tx => tx.readConversationTimeline(pagedScope())), null);
       if (progress === 1) {
+        await addHistoryRows([lateRows[1]]);
         await writer.storage.close();
         await replica.storage.close();
         writer.storage = writer.open('open');
@@ -1999,6 +2006,7 @@ async function exercise() {
         pagedReader = await createHistory(replica, replicaAuthority, 'recipient', pagedConsent, pagedPeer);
         const writerProgress = await pagedWriter.readHistoryProgress();
         assert.deepEqual(writerProgress, { status: 'progress', stagedThrough: 1, relayAcceptedThrough: 1 });
+        assert.deepEqual(await pagedWriter.stageHistoryText(request), { status: 'already-staged', revision: 1 });
         assert.deepEqual(await pagedReader.readHistoryProgress(), { status: 'progress', stagedThrough: 1, complete: false });
         progress = writerProgress.relayAcceptedThrough;
         assert.deepEqual(await pagedReader.receive({ reference: pendingHistory, transport: await transport('recipient'), signal }),
@@ -2009,9 +2017,34 @@ async function exercise() {
     const complete = await replica.storage.transaction(tx => tx.readConversationTimeline(pagedScope()));
     assert.deepEqual(await pagedReader.readHistoryProgress(), { status: 'progress', stagedThrough: progress, complete: true });
     assert.deepEqual(complete.items.map(item => item.messageId).sort(), pagedRows.map(row => row.messageId).sort());
+    const originalText = new Map(pagedRows.map(row => [row.messageId, row.text]));
+    assert(complete.items.every(item => originalText.get(item.messageId) === item.text));
     assert(complete.items.every(item => item.historyImported && item.sequence === null));
+    const liveSource = await writer.storage.transaction(tx => tx.readConversationTimeline(pagedScope()));
+    assert(lateRows.every(row => liveSource.items.some(item => item.messageId === row.messageId && item.text === row.text)));
     console.log('PASS complete history committed only after bounded authenticated pages and separate database reopens');
     console.log('PASS protected old history followed the same authenticated Signal lane into normal Paw timeline without delivery state');
+    console.log('PASS native text archive retained the original snapshot across late source messages, restaging and reopen');
+
+    const redactedWriter = await createHistory(writer, mainAuthority, 'sender', redactedPagedConsent, pagedPeer);
+    const redactedReader = await createHistory(replica, replicaAuthority, 'recipient', redactedPagedConsent, pagedPeer);
+    const redactedPublication = { operationId: randomBytes(16).toString('hex'), expiresAtMs: clock() + 15_000 };
+    assert.deepEqual(await redactedWriter.stageHistoryText(redactedPublication), { status: 'staged', revision: 1 });
+    assert.deepEqual(await redactedWriter.sendPending({ transport: await transport('sender'), signal }),
+      { status: 'relay-accepted', revision: 1 });
+    const firstRedactedPage = await redactedReader.receive({ reference: await mailbox.reference(),
+      transport: await transport('recipient'), signal });
+    assert.equal(firstRedactedPage.status, 'page-staged');
+    assert.deepEqual(await redactedReader.readHistoryProgress(), { status: 'progress', stagedThrough: 1, complete: false });
+    const secondPage = { ...redactedPublication, operationId: randomBytes(16).toString('hex'), expectedRevision: 1 };
+    assert.deepEqual(await redactedWriter.stageHistoryText(secondPage), { status: 'staged', revision: 2 });
+    await writer.storage.transaction(tx => tx.removeIncomingHistory({ ...pagedScope(), messageId: pagedRows[0].messageId }));
+    assert.deepEqual(await redactedWriter.stageHistoryText(secondPage), { status: 'unavailable' });
+    const beforeRedacted = mailbox.counts();
+    assert.deepEqual(await redactedWriter.sendPending({ transport: await transport('sender'), signal }), { status: 'unavailable' });
+    assert.deepEqual(mailbox.counts(), beforeRedacted);
+    assert.deepEqual(await redactedWriter.readHistoryProgress(), { status: 'progress', stagedThrough: 2, relayAcceptedThrough: 1 });
+    console.log('PASS native text archive stopped the second staged page after an original row was redacted');
 
     const filePeer = id();
     const galleryArchive = process.argv.includes('--gallery-archive');

@@ -5,7 +5,8 @@ const path = require('node:path');
 const { signatureFrame } = require('../../../../shared/framing.mjs');
 const { createDMSignalBinding, readDMLocalSignalRegistration } = require('./dm-signal-binding.cjs');
 const { readOwnDeviceSyncAuthority, readOwnDeviceSyncContext, sameOwnDeviceSyncContext } = require('./friends-own-device-sync-authority.cjs');
-const { captureFriendsHistoryTransferTextFromTransaction, readFriendsHistoryTransferRows } = require('./friends-history-transfer.cjs');
+const { captureFriendsHistoryTransferTextFromTransaction, readFriendsHistoryTransferRows,
+  isFriendsHistoryTransferSelection } = require('./friends-history-transfer.cjs');
 const { permitsEstablishedOwnDeviceSync, temporaryOwnDeviceStateBinding, ownDeviceSignalState } = require('./dm-own-device-bootstrap.cjs');
 const { createOwnSharedPinTransfer } = require('./dm-own-shared-pin.cjs');
 const { FriendsPairStore } = require('./friends-pair-store.cjs');
@@ -32,6 +33,9 @@ const maxSeen = 32;
 const maxHistoryPages = maxSeen;
 const maxHistoryPlaintextBytes = 1536;
 const historyPages = 'own-device-history-pages';
+const historySelection = 'own-device-history-selection';
+const maxHistoryRows = maxHistoryPages * 25;
+const maxHistorySelectionBytes = maxHistoryRows * 76 + 256;
 const isId = value => typeof value === 'string' && value.length === 64 && !/[^a-f0-9]/.test(value);
 const isOperation = value => typeof value === 'string' && value.length === 32 && !/[^a-f0-9]/.test(value);
 const positive = value => Number.isSafeInteger(value) && value > 0;
@@ -143,11 +147,11 @@ function readRelationshipClosure(input) {
   return Object.freeze({ peerProfileId: input.peerProfileId, episodeId: input.episodeId, action: input.action });
 }
 
-async function readState(tx, namespace, key, validate) {
+async function readState(tx, namespace, key, validate, limit = maxStoredBytes) {
   const stored = await tx.getState(namespace, key);
   if (stored === null) return null;
   try {
-    if (!Buffer.isBuffer(stored) || !stored.length || stored.length > maxStoredBytes) throw invalid();
+    if (!Buffer.isBuffer(stored) || !stored.length || stored.length > limit) throw invalid();
     const parsed = validate(JSON.parse(stored.toString('utf8')));
     const canonical = Buffer.from(JSON.stringify(parsed), 'utf8');
     try {
@@ -161,10 +165,10 @@ async function readState(tx, namespace, key, validate) {
   }
 }
 
-async function writeState(tx, namespace, key, value) {
+async function writeState(tx, namespace, key, value, limit = maxStoredBytes) {
   const bytes = Buffer.from(JSON.stringify(value));
   try {
-    if (bytes.length > maxStoredBytes) throw invalid();
+    if (bytes.length > limit) throw invalid();
     await tx.putState(namespace, key, bytes);
   } finally {
     bytes.fill(0);
@@ -354,7 +358,18 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
     }
   }
 
-  async function captureHistory(tx, deadline) {
+  async function readHistorySelection(tx, previous) {
+    if (attachmentScope) return null;
+    return readState(tx, historySelection, key, row => {
+      if (!previous || !exact(row, ['version', 'binding', 'expiresAtMs', 'snapshotDigest', 'keys']) || row.version !== 1 ||
+          row.binding !== binding || row.binding !== previous.binding || row.expiresAtMs !== previous.expiresAtMs ||
+          row.snapshotDigest !== previous.bodyDigest || !isFriendsHistoryTransferSelection(row.keys) ||
+          row.keys.length > maxHistoryRows) throw invalid();
+      return row;
+    }, maxHistorySelectionBytes);
+  }
+
+  async function captureHistory(tx, deadline, previous) {
     const live = () => current(deadline);
     if (attachmentScope) {
       const attachment = await captureArchivedFriendsAttachment(tx, { profileId, peerId: historyScope.peerId, ...attachmentScope },
@@ -372,8 +387,11 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
         encoded.fill(0);
       }
     }
+    // Keep references only. Re-read the selected rows under current authority
+    // on every handoff so deletion or edits cannot publish a stale snapshot.
+    const selection = await readHistorySelection(tx, previous);
     const snapshot = await captureFriendsHistoryTransferTextFromTransaction(tx,
-      { profileId, peerId: historyScope.peerId }, live(), live);
+      { profileId, peerId: historyScope.peerId }, live(), live, selection?.keys);
     if (snapshot.status === 'too-large') throw new HistoryTooLarge();
     if (snapshot.status !== 'captured' || !snapshot.rows.length) return null;
     const snapshotDigest = digest(JSON.stringify(snapshot.rows));
@@ -390,7 +408,10 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
       }
     }
     pages.push(rows);
-    return { pages, snapshotDigest };
+    return { pages, snapshotDigest, ...(!selection && {
+      selection: { version: 1, binding, expiresAtMs: deadline, snapshotDigest,
+        keys: snapshot.rows.map(row => row.direction + '.' + row.messageId) },
+    }) };
   }
 
   async function saveHistoryPage(tx, previous, body) {
@@ -486,7 +507,7 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
         const revisionFloor = presence
           ? retrying ? previous.revision - 1 : previous?.revision ?? 0 : expectedRevision;
         if (!positive(revisionFloor + 1)) return unavailable;
-        const snap = await prepare(tx);
+        const snap = await prepare(tx, previous);
         if (snap === null) return unavailable;
         const bodyDigest = presence || relationshipScope ? digest(JSON.stringify(snap))
           : pin ? snap.eventId : historyScope ? snap.snapshotDigest : digest(snap);
@@ -519,6 +540,9 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
           if (packet.length > maxPacketBytes) {
             if (historyScope) throw new HistoryTooLarge();
             throw invalid();
+          }
+          if (historyScope && snap.selection) {
+            await writeState(tx, historySelection, key, snap.selection, maxHistorySelectionBytes);
           }
           await writeState(tx, outbox, key, { version: 1, binding, operationId, envelopeId, expiresAtMs, revision, bodyDigest,
             ciphertext: packet.toString('base64'), accepted: false, ...(publisher && { page: snap.page, chainDigest: snap.chainDigest }),
@@ -682,7 +706,7 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
   }
 
   async function stageHistory({ operationId, expiresAtMs, expectedRevision = 0 } = {}) {
-    return stage(operationId, expectedRevision, expiresAtMs, tx => captureHistory(tx, expiresAtMs));
+    return stage(operationId, expectedRevision, expiresAtMs, (tx, previous) => captureHistory(tx, expiresAtMs, previous));
   }
 
   async function stageSharedPin({ operationId, expiresAtMs } = {}) {
@@ -875,7 +899,7 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
         }
         if (pin) return (await pin.capture(tx))?.eventId === row.bodyDigest;
         if (!historyScope) return true;
-        const snapshot = await captureHistory(tx, row.expiresAtMs);
+        const snapshot = await captureHistory(tx, row.expiresAtMs, row);
         return snapshot !== null && snapshot.snapshotDigest === row.bodyDigest && snapshot.pages.length >= row.revision;
       }, noteExpiry);
       if (accepted?.status !== 'accepted') return retry;
