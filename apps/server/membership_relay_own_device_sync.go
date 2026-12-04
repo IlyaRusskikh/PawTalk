@@ -84,6 +84,19 @@ func relayOwnDeviceRoster(ctx context.Context, tx membershipIdentityQuery, scope
 	return roster.proof, nil
 }
 
+func (runtime *relaySessionRuntime) ownDeviceRoster(ctx context.Context, tx membershipIdentityQuery, scope relaypolicy.FriendCodeScope,
+	permission relayOwnDevicePermission, now time.Time,
+) (relayRosterProof, error) {
+	if runtime != nil && runtime.store != nil && runtime.store.temporaryRelayActivation != nil {
+		transaction, ok := tx.(*sql.Tx)
+		if !ok {
+			return relayRosterProof{}, errRelayDirectRouteDenied
+		}
+		return relayTemporaryOwnDeviceRoster(ctx, transaction, runtime.store, scope, permission, now)
+	}
+	return relayOwnDeviceRoster(ctx, tx, scope, permission, now)
+}
+
 // Only a qualified owner that has authenticated the independent sync approval
 // may call this inside relayAuthorityGate.change. No HTTP operation provisions
 // the lane or treats a signed roster as a request to grant it.
@@ -122,7 +135,14 @@ func storeRelayOwnDevicePermission(ctx context.Context, tx *sql.Tx, scope relayp
 			return errRelayDirectRouteDenied
 		}
 	}
-	_, err = tx.ExecContext(ctx, `
+	return writeRelayOwnDevicePermission(ctx, tx, scope, permission)
+}
+
+func writeRelayOwnDevicePermission(ctx context.Context, tx *sql.Tx, scope relaypolicy.FriendCodeScope, permission relayOwnDevicePermission) error {
+	if !permission.validAddress() {
+		return errRelayDirectRouteDenied
+	}
+	_, err := tx.ExecContext(ctx, `
 		INSERT INTO main.relay_own_device_permissions
 		 (relay_id,generation_id,profile_id,sender_device_id,recipient_device_id,roster_head,grant_id,revision,expires_at_ms,revoked)
 		VALUES (?,?,?,?,?,?,?,?,?,?)
@@ -134,7 +154,7 @@ func storeRelayOwnDevicePermission(ctx context.Context, tx *sql.Tx, scope relayp
 	return err
 }
 
-func authorizeRelayOwnDeviceSession(ctx context.Context, tx membershipIdentityQuery, scope relaypolicy.FriendCodeScope,
+func (runtime *relaySessionRuntime) authorizeOwnDeviceSession(ctx context.Context, tx membershipIdentityQuery, scope relaypolicy.FriendCodeScope,
 	claim relaySessionClaim, required relayRequestScope, now time.Time) (relaySessionAuthority, error) {
 	if !required.ownDevice() || claim.Scopes != required {
 		return relaySessionAuthority{}, errRelaySessionDenied
@@ -171,7 +191,7 @@ func authorizeRelayOwnDeviceSession(ctx context.Context, tx membershipIdentityQu
 		return relaySessionAuthority{}, err
 	}
 	for _, permission := range permissions {
-		proof, err := relayOwnDeviceRoster(ctx, tx, scope, permission, now)
+		proof, err := runtime.ownDeviceRoster(ctx, tx, scope, permission, now)
 		if err != nil {
 			continue
 		}
@@ -209,7 +229,7 @@ func (mailbox relayDeviceMailbox) ownDeviceRoute(ctx context.Context, tx members
 	if err != nil || permission.Revision != mailbox.ownDeviceRevision {
 		return relayDirectRouteWindow{}, errRelayDirectRouteDenied
 	}
-	if _, err := relayOwnDeviceRoster(ctx, tx, scope, permission, now); err != nil {
+	if _, err := mailbox.gate.runtime.ownDeviceRoster(ctx, tx, scope, permission, now); err != nil {
 		return relayDirectRouteWindow{}, err
 	}
 	return relayDirectRouteWindow{SenderGrantID: permission.GrantID, RecipientGrantID: permission.GrantID,

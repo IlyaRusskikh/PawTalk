@@ -25,16 +25,17 @@ const (
 )
 
 type relayMailboxHTTPHandler struct {
-	mailbox             relayDeviceMailbox
-	requestRate         *relayRequestRate
-	enrollment          *relayEnrollmentHTTPPolicy
-	slots               chan struct{}
-	transferSlots       chan struct{}
-	storageClass        string
-	temporaryEnrollment bool
-	inboxCursors        relayInboxCursors[relaypolicy.DeviceEnvelopeKey]
-	ownDeviceCursors    relayInboxCursors[relaypolicy.DeviceEnvelopeKey]
-	friendCursors       relayInboxCursors[relaypolicy.FriendRequestInboxKey]
+	mailbox                    relayDeviceMailbox
+	requestRate                *relayRequestRate
+	enrollment                 *relayEnrollmentHTTPPolicy
+	slots                      chan struct{}
+	transferSlots              chan struct{}
+	storageClass               string
+	temporaryEnrollment        bool
+	temporaryOwnDeviceConsents *temporaryOwnDeviceConsents
+	inboxCursors               relayInboxCursors[relaypolicy.DeviceEnvelopeKey]
+	ownDeviceCursors           relayInboxCursors[relaypolicy.DeviceEnvelopeKey]
+	friendCursors              relayInboxCursors[relaypolicy.FriendRequestInboxKey]
 }
 
 // The caller must register this only for a qualified, supervised Relay. Slots
@@ -294,6 +295,12 @@ func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error
 		expected = []string{"rendezvousId", "peerProfileId", "peerDeviceId", "expiresAtMs"}
 	case "invalidateDirectConsent":
 		expected = []string{"digest", "requestId"}
+	case "prepareTemporaryOwnDeviceConsent":
+		expected = []string{"peerDeviceId"}
+	case "confirmTemporaryOwnDeviceConsent":
+		expected = []string{"peerDeviceId", "digest", "signature"}
+	case "revokeTemporaryOwnDeviceConsent":
+		expected = []string{"peerDeviceId", "digest", "requestId"}
 	case "requestSiblingConsent":
 		if nullTargetField || !validHexID(request.anchorDigest, 64) || !validHexID(request.attemptID, 64) ||
 			!validHexID(request.siblingDeviceID, 64) || request.replacesDigest != "" && !validHexID(request.replacesDigest, 64) {
@@ -442,6 +449,9 @@ func (handler *relayMailboxHTTPHandler) ServeHTTP(w http.ResponseWriter, r *http
 		}
 		if request.op == "finish" && handler.mailbox.directConsentHTTPEnabled() {
 			w.Header().Set("PawTalk-Direct-Consent", "1")
+		}
+		if request.op == "finish" && handler.temporaryOwnDeviceConsents != nil && handler.temporaryEnrollment && handler.storageClass == "volatile" {
+			w.Header().Set("PawTalk-Temporary-Own-Device-Consent", "1")
 		}
 		if request.op == "finish" && handler.mailbox.directConsentIssueHTTPEnabled() {
 			w.Header().Set("PawTalk-Direct-Consent-Issue", "1")
@@ -607,6 +617,8 @@ func (handler *relayMailboxHTTPHandler) handle(ctx context.Context, controller *
 		return err
 	}
 	switch request.op {
+	case "prepareTemporaryOwnDeviceConsent", "confirmTemporaryOwnDeviceConsent", "revokeTemporaryOwnDeviceConsent":
+		return handler.handleTemporaryOwnDeviceConsentHTTP(ctx, request, binding, credential, reply)
 	case "publishOwnDeviceSyncPreKey", "claimOwnDeviceSyncPreKey":
 		return mailbox.handleOwnDeviceSyncPreKeyHTTP(ctx, controller, request, binding, credential, reply)
 	case "lookupOwnDeviceSync", "publishOwnDeviceSyncIdentity":

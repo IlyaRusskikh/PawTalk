@@ -8,6 +8,7 @@ import (
 	"crypto/ed25519"
 	"crypto/hmac"
 	"crypto/tls"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -209,7 +210,9 @@ func TestTemporarySelfhostRelayUsesExactProtectedEnrollment(t *testing.T) {
 	}
 
 	friends := newTestMemberSigner(72)
-	proof := signTestRelayRoster(t, friends.root, friends.device, verifiedRelayRoster{}, time.Now())
+	sibling := newTestMemberSigner(73).device
+	siblingID := publicKeyID(sibling.Public().(ed25519.PublicKey))
+	proof := signTestRelayRoster(t, friends.root, friends.device, verifiedRelayRoster{}, time.Now(), sibling)
 	verified := verifiedTestRelayRoster(t, proof)
 	target := relayEnrollmentIntent{RelayAudience: capability.RelayID, RelayGeneration: capability.GenerationID,
 		FriendsProfileID: verified.profileID, FriendsDeviceID: proof.Approval.WriterDevice, FriendsRosterHead: verified.head}
@@ -242,6 +245,87 @@ func TestTemporarySelfhostRelayUsesExactProtectedEnrollment(t *testing.T) {
 	request(http.MethodPost, relayEnrollmentCommitPath, session.Token, input, http.StatusOK, &result)
 	if !result.Reused {
 		t.Fatal("same signed intent did not recover its existing grant")
+	}
+	scope := relay.mailbox.gate.authority.scope
+	gate := relay.mailbox.gate
+	actor := relayDirectRoutePairParticipant{Device: relayDirectRoutePairDevice{ProfileID: target.FriendsProfileID,
+		DeviceID: target.FriendsDeviceID}, GrantID: result.GrantID, RosterHead: target.FriendsRosterHead}
+	siblingActor := actor
+	siblingActor.Device.DeviceID = siblingID
+	readWitness := func(actor relayDirectRoutePairParticipant) (relayTemporaryEnrollment, error) {
+		var witness relayTemporaryEnrollment
+		err := gate.withCurrent(ctx, func(ctx context.Context, tx *sql.Tx) error {
+			var err error
+			witness, err = gate.runtime.store.requireRelayTemporaryEnrollment(ctx, tx, scope, actor, time.Now())
+			return err
+		})
+		return witness, err
+	}
+	if _, err := readWitness(actor); !errors.Is(err, errRelayEnrollmentDenied) {
+		t.Fatalf("unpublished roster authorized device witness: %v", err)
+	}
+	publish := func(operation string, proof relayRosterProof) {
+		t.Helper()
+		if _, err := gate.change(ctx, strings.Repeat(operation, 64), func(ctx context.Context, tx *sql.Tx) error {
+			decision, err := observeRelayRoster(ctx, tx, scope, target.FriendsProfileID, time.Now(), 10*time.Minute, 16, proof,
+				func(ctx context.Context, query membershipIdentityQuery, _ relaypolicy.FriendCodeScope, profile string, at time.Time) error {
+					_, err := relaypolicy.ActiveGrantExpiry(ctx, query, at.UnixMilli(), profile, actor.GrantID)
+					return err
+				})
+			if err == nil && decision != relayRosterAccepted {
+				t.Fatalf("publish fixture roster got %s", decision)
+			}
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	publish("1", proof)
+	witness, err := readWitness(actor)
+	if err != nil || witness.Revision != 1 || witness.CommunityDeviceID != session.DeviceID || witness.ExpiresMS != proof.Record.ExpiresMS {
+		t.Fatalf("exact enrolled device witness unavailable: %+v, %v", witness, err)
+	}
+	if _, err := readWitness(siblingActor); !errors.Is(err, errRelayEnrollmentDenied) {
+		t.Fatalf("signed roster or profile grant authorized independently unenrolled sibling: %v", err)
+	}
+	siblingTarget := target
+	siblingTarget.FriendsDeviceID = siblingID
+	request(http.MethodGet, "/api/v3/session/challenge", "", nil, http.StatusOK, &challenge)
+	frame, err = signatureFrame("pawtalk-protected-session-v1", ready.ServerID, ready.CutoverDigest, ready.Binding, challenge.Nonce, ready.OwnerDeviceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var secondSession protectedSessionReceipt
+	request(http.MethodPost, "/api/v3/session/open", "", protectedSessionRequest{DeviceID: ready.OwnerDeviceID,
+		Nonce: challenge.Nonce, Signature: b64.EncodeToString(ed25519.Sign(keys.device, frame))}, http.StatusCreated, &secondSession)
+	request(http.MethodPost, relayEnrollmentPreparePath, secondSession.Token, targetFields(siblingTarget), http.StatusOK, &issued)
+	frame, err = issued.Intent.frame()
+	if err != nil {
+		t.Fatal(err)
+	}
+	input = map[string]any{"intent": issued.Intent, "roster": proof,
+		"communitySignature": b64.EncodeToString(ed25519.Sign(keys.device, frame)),
+		"friendsSignature":   b64.EncodeToString(ed25519.Sign(friends.device, frame))}
+	request(http.MethodPost, relayEnrollmentCommitPath, secondSession.Token, input, http.StatusForbidden, nil)
+	input["friendsSignature"] = b64.EncodeToString(ed25519.Sign(sibling, frame))
+	request(http.MethodPost, relayEnrollmentCommitPath, secondSession.Token, input, http.StatusOK, &result)
+	if result.GrantID != actor.GrantID || !result.Reused {
+		t.Fatalf("sibling witness changed the current profile grant: %+v", result)
+	}
+	if siblingWitness, err := readWitness(siblingActor); err != nil || siblingWitness.DeviceID != siblingID || siblingWitness.Revision != 1 {
+		t.Fatalf("separately signed sibling enrollment missing: %+v, %v", siblingWitness, err)
+	}
+	if err := store.db.QueryRow("SELECT count(*) FROM relay_admission_grants").Scan(&grantCount); err != nil || grantCount != 1 {
+		t.Fatalf("device witnesses issued additional profile grants: %d, %v", grantCount, err)
+	}
+	successor := signTestRelayRoster(t, friends.root, friends.device, verified, time.Now(), sibling)
+	publish("2", successor)
+	siblingActor.RosterHead = verifiedTestRelayRoster(t, successor).head
+	if _, err := readWitness(actor); !errors.Is(err, errRelayEnrollmentDenied) {
+		t.Fatalf("old-head actor retained a witness after roster selection changed: %v", err)
+	}
+	if _, err := readWitness(siblingActor); !errors.Is(err, errRelayEnrollmentDenied) {
+		t.Fatalf("new-head actor inherited witness without new enrollment: %v", err)
 	}
 }
 

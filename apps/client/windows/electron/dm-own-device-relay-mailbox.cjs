@@ -102,8 +102,10 @@ async function openOwnDeviceRelaySession({ selected, origin, authority, devices,
     busy = true;
     const terminal = terminalLookup && payload.op === 'lookupOwnDeviceSync';
     try {
-      const reply = await guardedSend(() => exchange(payload, limit, operationSignal, terminal), undefined, withSend,
-        () => requireLive(operationSignal));
+      const reply = await guardedSend(() => {
+        if (authority.temporaryTransport && !authority.holdsCurrent()) throw mailboxError('DENIED');
+        return exchange(payload, limit, operationSignal, terminal);
+      }, undefined, withSend, () => requireLive(operationSignal));
       const result = await authority.withCurrent(() => {
         if (terminal) {
           if (lifetime.signal.aborted || signal.aborted || operationSignal?.aborted || authority.current() !== true) {
@@ -142,17 +144,18 @@ async function openOwnDeviceRelaySession({ selected, origin, authority, devices,
 }
 
 async function queryOwnDeviceRelayPermission({ route, profileId, deviceId, role, senderDeviceId, recipientDeviceId,
-  rosterHead, localSignalProof, authority, devices, signal, openTLS = openAutomaticRelayTLS, clock = Date.now, publishIdentity = true }) {
+  rosterHead, localSignalProof, authority, devices, signal, openTLS = openAutomaticRelayTLS, clock = Date.now,
+  publishIdentity = true, terminalLookup = !publishIdentity }) {
   if (!['sender', 'recipient'].includes(role) || ![senderDeviceId, recipientDeviceId].every(value => hex(value)) ||
       senderDeviceId === recipientDeviceId || deviceId !== (role === 'sender' ? senderDeviceId : recipientDeviceId) ||
       typeof authority?.current !== 'function' || typeof authority?.withCurrent !== 'function' ||
-      typeof publishIdentity !== 'boolean' || (publishIdentity && (localSignalProof?.profileId !== profileId ||
+      typeof publishIdentity !== 'boolean' || typeof terminalLookup !== 'boolean' || (publishIdentity && (localSignalProof?.profileId !== profileId ||
         localSignalProof.deviceId !== deviceId || localSignalProof.rosterHead !== rosterHead))) throw mailboxError('INVALID');
   const { origin, relayId, generationId, tlsFingerprint: fingerprint } = route;
   const scopes = role === 'sender' ? 16 : 32;
   const selected = Object.freeze({ profileId, deviceId, rosterHead, relayId, generationId, scopes, fingerprint });
   const { run, handshakeSend, close } = await openOwnDeviceRelaySession({ selected, origin, authority, devices, openTLS,
-    signal, clock, terminalLookup: !publishIdentity });
+    signal, clock, terminalLookup });
   try {
     if (publishIdentity) {
       await run({ op: 'publishOwnDeviceSyncIdentity', scopes, rosterHead,
@@ -175,7 +178,14 @@ async function openOwnDeviceRelayMailbox({ capability, devices, openTLS = openAu
   const authority = readOwnDeviceSyncAuthority(capability);
   if (!authority) throw mailboxError('DENIED');
   const { context, role, deviceId } = capability;
-  const { profileId, rosterHead, senderDeviceId, recipientDeviceId, routeRevision, expiresAtMs, route } = context;
+  const { profileId, rosterHead, senderDeviceId, recipientDeviceId, routeRevision, expiresAtMs } = context;
+  const temporary = authority.temporaryTransport;
+  if (temporary) {
+    if (!(signal instanceof AbortSignal) || signal.aborted || await authority.withCurrent(() => true) !== true) throw mailboxError('DENIED');
+    signal = AbortSignal.any([signal, temporary.signal]);
+    ({ devices, openTLS, clock } = temporary);
+  }
+  const route = temporary?.route ?? context.route;
   const { origin, relayId, generationId, tlsFingerprint: fingerprint } = route;
   const scopes = role === 'sender' ? 16 : 32;
   const selected = Object.freeze({ profileId, deviceId, rosterHead, relayId, generationId, scopes, fingerprint });

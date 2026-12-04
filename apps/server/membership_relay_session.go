@@ -267,7 +267,7 @@ func (runtime *relaySessionRuntime) checkAuthority(ctx context.Context, tx membe
 		if !runtime.ownDeviceSync || scope != claim.Scopes {
 			return relaySessionAuthority{}, errRelaySessionDenied
 		}
-		authority, err = authorizeRelayOwnDeviceSession(ctx, tx, runtime.scope, claim, scope, now)
+		authority, err = runtime.authorizeOwnDeviceSession(ctx, tx, runtime.scope, claim, scope, now)
 	} else if runtime.authorizeSelected != nil {
 		authority, err = runtime.authorizeSelected(ctx, tx, runtime.scope, claim, scope, selection, now)
 		if err == nil && authority.GrantID == "" {

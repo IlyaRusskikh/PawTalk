@@ -85,7 +85,7 @@ func (mailbox relayDeviceMailbox) claimOwnDeviceSyncPreKey(ctx context.Context, 
 			permission.GrantID != session.GrantID {
 			return errRelaySessionDenied
 		}
-		if _, err := relayOwnDeviceRoster(ctx, tx, scope, permission, now); err != nil {
+		if _, err := gate.runtime.ownDeviceRoster(ctx, tx, scope, permission, now); err != nil {
 			return err
 		}
 		roster, err := loadRelayRoster(ctx, tx, scope, permission.ProfileID)

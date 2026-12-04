@@ -89,31 +89,43 @@ func (gate *relayAuthorityGate) enrollProtectedCommunityRelay(ctx context.Contex
 			return errRelayEnrollmentDenied
 		}
 		grant, err = readProtectedRelayEnrollmentGrant(ctx, tx, intent, now)
-		if err == nil {
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if !grant.Reused {
+			if gate.pausedIngress != nil {
+				return errRelayIngressPaused
+			}
+			if constrained {
+				return errRelayResourcePressure
+			}
+			grantID, err := issueRelayEnrollmentGrant(ctx, tx, intent, authority.Policy, issuedAt)
+			if err != nil {
+				return err
+			}
+			grant = relayProtectedEnrollmentGrant{GrantID: grantID, ExpiresAtMS: intent.GrantExpiresAt}
+			if err := verifyRelayEnrollmentGrant(ctx, tx, intent.FriendsProfileID, grant, now); err != nil {
+				return err
+			}
+		}
+		if room := store.temporaryRelayActivation; room != nil && room.Binding == store.protectedBinding && gate.pausedIngress == nil && !constrained {
+			changed, err := rememberRelayTemporaryEnrollment(ctx, tx, scope, *room, intent, grant, proof.Record.ExpiresMS,
+				issuedAt, authority.Policy.Capacity.TotalProfiles)
+			if changed || err != nil {
+				return err
+			}
+		}
+		if grant.Reused {
 			return errRelayEnrollmentUnchanged
 		}
-		if !errors.Is(err, sql.ErrNoRows) {
-			return err
-		}
-		if gate.pausedIngress != nil {
-			return errRelayIngressPaused
-		}
-		if constrained {
-			return errRelayResourcePressure
-		}
-		grantID, err := issueRelayEnrollmentGrant(ctx, tx, intent, authority.Policy, issuedAt)
-		if err != nil {
-			return err
-		}
-		grant = relayProtectedEnrollmentGrant{GrantID: grantID, ExpiresAtMS: intent.GrantExpiresAt}
-		return verifyRelayEnrollmentGrant(ctx, tx, intent.FriendsProfileID, grant, now)
+		return nil
 	})
 	if err != nil && (!errors.Is(err, errRelayEnrollmentUnchanged) || gate.runtime.authorityUncertain) {
 		return relayProtectedEnrollmentGrant{}, err
 	}
 	if errors.Is(err, errRelayEnrollmentUnchanged) {
 		head = observation.head
-	} else {
+	} else if !grant.Reused {
 		gate.recordOperation(relayOperationGrantIssued, 1)
 	}
 	if err := gate.authorityTransaction(held, func(ctx context.Context, tx *sql.Tx) error {

@@ -126,5 +126,7 @@ func prepareTemporarySelfhostRelay(runtimeCtx, ctx context.Context, runtime *pro
 		return nil, nil, err
 	}
 	relay.temporaryEnrollment = true
+	relay.temporaryOwnDeviceConsents = &temporaryOwnDeviceConsents{maximum: 64}
+	relay.mailbox.gate.runtime.ownDeviceSync = true
 	return relay, stop, nil
 }

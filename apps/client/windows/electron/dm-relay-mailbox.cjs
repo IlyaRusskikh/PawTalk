@@ -10,6 +10,9 @@ const { assertRelayTLSPin, openAutomaticRelayTLS } = require('./dm-relay-connect
 const { validRelayPublicationGrant } = require('./dm-relay-session.cjs');
 const { rosterPublicationWire } = require('./dm-roster-reader.cjs');
 const { parseFriendsSignalPreKeyProof } = require('./friends-signal-prekey.cjs');
+const { readTemporaryOwnDeviceConsentOffer, readTemporaryOwnDeviceConsentPrepare, readTemporaryOwnDeviceConsentConfirm,
+  readTemporaryOwnDeviceConsentRevoke, readTemporaryOwnDeviceConsentConfirmation, readTemporaryOwnDeviceConsentRevocation } =
+  require('./friends-temporary-own-device-consent.cjs');
 const { friendsReadReceiptCapability, maxFriendsReadReceiptCapabilityLifetimeMs,
   friendsFileGalleryCapability, isFriendsStandbyCapability, friendsStandbyTextCapability } = require('./friends-read-receipt-capability.cjs');
 
@@ -658,6 +661,7 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
   let supportsFriendTarget = false;
   let supportsFriendResolution = false;
   let supportsDirectConsent = false;
+  let supportsTemporaryOwnDeviceConsent = false;
   let supportsDirectConsentIssue = false;
   let supportsRouteCandidateConsent = false;
   let supportsDirectConsentRefresh = false;
@@ -725,6 +729,10 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
             supportsFriendResolution = response.headers['pawtalk-friend-resolution'] === '1';
             const consent = response.headersDistinct['pawtalk-direct-consent'];
             supportsDirectConsent = consent?.length === 1 && consent[0] === '1';
+            const temporaryOwnDevice = response.headersDistinct['pawtalk-temporary-own-device-consent'];
+            supportsTemporaryOwnDeviceConsent = storageClass === 'volatile' &&
+              (selected.scopes & directConsentScopes) === directConsentScopes &&
+              temporaryOwnDevice?.length === 1 && temporaryOwnDevice[0] === '1';
             const consentIssue = response.headersDistinct['pawtalk-direct-consent-issue'];
             supportsDirectConsentIssue = supportsDirectConsent && consentIssue?.length === 1 && consentIssue[0] === '1';
             const candidateConsent = response.headersDistinct['pawtalk-route-candidate-consent'];
@@ -986,6 +994,18 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
     return serial(() => payload, parse, maxControlBytes, beforeSend, operationSignal, withSend);
   }
 
+  function temporaryOwnDeviceConsentControl(op, input, guard, readRequest, readReply) {
+    if (!supportsTemporaryOwnDeviceConsent) throw mailboxError('DENIED');
+    const body = readRequest(input);
+    const [beforeSend, operationSignal, withSend] = sendGuard(guard);
+    if (!body || body.peerDeviceId === selected.deviceId || !withSend) throw mailboxError('INVALID');
+    return serial(() => ({ op, ...body }), reply => {
+      const read = readReply(reply, body);
+      if (!read) throw mailboxError('PROTOCOL');
+      return read;
+    }, maxControlBytes, beforeSend, operationSignal, withSend);
+  }
+
   function directConsentOfferFrom(reply, includeRouteExpiry, includeRosterHeads = false) {
     const fields = ['digest', 'peerProfileId', 'peerDeviceId', 'challengeExpiresAtMs'];
     if (includeRouteExpiry) fields.push('routeExpiresAtMs');
@@ -1100,6 +1120,7 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
     get supportsFriendTarget() { return supportsFriendTarget; },
     get supportsFriendResolution() { return supportsFriendResolution; },
     get supportsDirectConsent() { return supportsDirectConsent; },
+    get supportsTemporaryOwnDeviceConsent() { return !lifetime.signal.aborted && supportsTemporaryOwnDeviceConsent; },
     get supportsDirectConsentIssue() { return supportsDirectConsentIssue; },
     get supportsRouteCandidateConsent() { return supportsRouteCandidateConsent; },
     get supportsDirectConsentRefresh() { return supportsDirectConsentRefresh; },
@@ -1305,6 +1326,19 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
       const { requestId, digest } = input;
       await serial(() => ({ op: 'acknowledgeFriendResolution', requestId, digest }),
         acknowledgementFrom, maxControlBytes, beforeSend, operationSignal, withSend);
+    },
+    async prepareTemporaryOwnDeviceConsent(input, guard) {
+      return temporaryOwnDeviceConsentControl('prepareTemporaryOwnDeviceConsent', input, guard, readTemporaryOwnDeviceConsentPrepare,
+        (reply, { peerDeviceId }) => readTemporaryOwnDeviceConsentOffer(reply,
+          { expected: { ...selected, peerDeviceId }, nowMs: Date.now() }));
+    },
+    async confirmTemporaryOwnDeviceConsent(input, guard) {
+      return temporaryOwnDeviceConsentControl('confirmTemporaryOwnDeviceConsent', input, guard,
+        readTemporaryOwnDeviceConsentConfirm, readTemporaryOwnDeviceConsentConfirmation);
+    },
+    async revokeTemporaryOwnDeviceConsent(input, guard) {
+      return temporaryOwnDeviceConsentControl('revokeTemporaryOwnDeviceConsent', input, guard,
+        readTemporaryOwnDeviceConsentRevoke, readTemporaryOwnDeviceConsentRevocation);
     },
     async issueDirectConsent(input, guard) {
       if (!supportsDirectConsentIssue) throw mailboxError('DENIED');

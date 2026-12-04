@@ -1,5 +1,6 @@
 'use strict';
 
+const { AsyncLocalStorage } = require('node:async_hooks');
 const { readSignedRosterDevice } = require('./dm-roster-reader.cjs');
 const { readPrivateContactCardRoutes } = require('./friends-contact-card.cjs');
 const { verifyFriendsSignalIdentityProof } = require('./friends-signal-identity.cjs');
@@ -98,5 +99,61 @@ function createFriendsOwnDeviceSyncAuthority({ identity, devices, rosters, api, 
 
 function readOwnDeviceSyncAuthority(capability) { return authorities.get(capability); }
 
+// Internal mint used by the admitted temporary-room provider after an exact
+// directional permission lookup. Only the authority retains the LAN transport.
+function issueTemporaryOwnDeviceSyncCapability({ profileId, deviceId, peerDevice, role, transport, permission,
+  requireCurrent, withCurrent, api, clock }) {
+  const { relayId, generationId } = transport.route;
+  const { rosterHead, routeRevision, expiresAtMs } = permission;
+  if (![profileId, deviceId, peerDevice?.deviceId, rosterHead, relayId, generationId].every(isId) ||
+      !['sender', 'recipient'].includes(role) || peerDevice.deviceId === deviceId || peerDevice.rosterHead !== rosterHead ||
+      !positive(routeRevision) || !positive(expiresAtMs) || expiresAtMs > peerDevice.expiresAtMs) return null;
+  let observedAt = 0;
+  function current() {
+    const now = clock();
+    if (requireCurrent() !== true || !positive(now) || now < observedAt || now >= expiresAtMs) return false;
+    observedAt = now;
+    return true;
+  }
+  if (!current()) return null;
+  const device = Object.freeze({ ...peerDevice, peerProfileId: profileId });
+  const identityProof = Object.freeze({ ...permission.peerSignalProof });
+  const peer = verifyFriendsSignalIdentityProof({ api, proof: identityProof, peerProfileId: profileId, device, nowMs: observedAt });
+  if (!peer || !current()) return null;
+  const context = Object.freeze({ profileId, rosterHead, routeRevision, expiresAtMs,
+    senderDeviceId: role === 'sender' ? deviceId : device.deviceId,
+    recipientDeviceId: role === 'recipient' ? deviceId : device.deviceId,
+    temporaryRoom: Object.freeze({ relayId, generationId }) });
+  const capability = Object.freeze({ context, role, deviceId });
+  // Prove the actual HTTP handoff runs inside this capability's existing
+  // approval/roster gates without trying to acquire them again.
+  const handoff = new AsyncLocalStorage();
+  authorities.set(capability, Object.freeze({ peerDeviceId: device.deviceId, publicKey: peer.publicKey, current,
+    temporaryTransport: transport,
+    holdsCurrent: () => handoff.getStore()?.() === true,
+    verifyPreKey(proof) {
+      if (role !== 'sender' || !current()) return null;
+      const verified = createFriendsSignalPreKeyBundle({ api, route: context.temporaryRoom,
+        device, identityProof, preKeyProof: proof, nowMs: observedAt });
+      return verified?.publicKey.equals(peer.publicKey) && current() ? verified : null;
+    },
+    withCurrent(work) {
+      if (!current()) return null;
+      return withCurrent(async guard => {
+        let open = true;
+        const held = () => open && guard() && current();
+        try {
+          if (!held()) return null;
+          const result = await handoff.run(held, work);
+          return held() ? result : null;
+        } finally {
+          open = false;
+        }
+      });
+    },
+  }));
+  return capability;
+}
+
 module.exports = { createFriendsOwnDeviceSyncAuthority, readOwnDeviceSyncAuthority, readOwnDeviceSyncContext,
-  sameOwnDeviceSyncContext };
+  sameOwnDeviceSyncContext, issueTemporaryOwnDeviceSyncCapability };

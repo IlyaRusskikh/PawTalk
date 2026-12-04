@@ -67,6 +67,15 @@ var relayOptionalAuthorityProjection = []struct {
 			roster_head,grant_id,revision,expires_at_ms,revoked)
 		FROM main.relay_own_device_permissions WHERE relay_id=? AND generation_id=?
 		ORDER BY profile_id,sender_device_id,recipient_device_id`, true}},
+	{relayTemporaryEnrollmentTable, relayAuthorityRows{"temporary-device-enrollment", `
+		SELECT json_array(profile_id,device_id,server_id,cutover_digest,anchor_digest,community_profile_id,community_device_id,
+			grant_id,roster_head,revision,recorded_at_ms,expires_at_ms)
+		FROM main.relay_temporary_device_enrollment WHERE relay_id=? AND generation_id=?
+		ORDER BY profile_id,device_id`, true}},
+	{relayTemporaryOwnDeviceApprovalTable, relayAuthorityRows{"temporary-own-device-approvals", `
+		SELECT json_array(profile_id,first_device,second_device,digest,first_witness,second_witness,first_revision,second_revision,revoked)
+		FROM main.relay_temporary_own_device_approvals WHERE relay_id=? AND generation_id=?
+		ORDER BY profile_id,first_device,second_device`, true}},
 	{relayDirectConsentTable, relayAuthorityRows{"direct-route-consent", `
 		SELECT json_array(first_profile,first_device,second_profile,second_device,
 			fence,terms_digest,challenge,challenge_expires_at_ms,confirmations,revocation_digest)

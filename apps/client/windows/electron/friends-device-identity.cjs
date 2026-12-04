@@ -12,6 +12,8 @@ const { signFriendsSignalIdentityProof } = require('./friends-signal-identity.cj
 const { signFriendsReadReceiptCapability, maxFriendsReadReceiptCapabilityLifetimeMs, isFriendsStandbyCapability,
   signFriendsStandbyCapability, signFriendsFileGalleryCapability } = require('./friends-read-receipt-capability.cjs');
 const { signFriendsSignalPreKeyProof } = require('./friends-signal-prekey.cjs');
+const { readTemporaryOwnDeviceConsentOffer, temporaryOwnDeviceConsentConfirmFrame } =
+  require('./friends-temporary-own-device-consent.cjs');
 const { readDMLocalSignalPublicKey } = require('./dm-signal-binding.cjs');
 const { issueRosterWriterTransfer, acceptRosterWriterTransfer, rosterWriterAuthorityId, rosterWriterFenced } =
   require('./friends-roster-writer-transfer.cjs');
@@ -413,6 +415,27 @@ class FriendsDeviceIdentity {
     return this.#use(snapshot.profileId, (_slot, key) => {
       if (!key || publicIdentity(snapshot.profileId, key).deviceId !== snapshot.deviceId) return null;
       return withCurrent(current => current() ? signFriendsSignalPreKeyProof({ ...snapshot, devicePrivateKey: key }) : null);
+    });
+  }
+
+  async signTemporaryOwnDeviceConsent({ offer, expected, withCurrent, clock = Date.now, signal }) {
+    signal?.throwIfAborted();
+    if (typeof withCurrent !== 'function') return null;
+    const scope = Object.freeze({ ...expected });
+    const startedAt = clock();
+    const checked = readTemporaryOwnDeviceConsentOffer(offer, { expected: scope, nowMs: startedAt });
+    if (!checked) return null;
+    const frame = temporaryOwnDeviceConsentConfirmFrame(checked.digest, scope.deviceId);
+    return this.#use(scope.profileId, (_slot, key) => {
+      signal?.throwIfAborted();
+      if (!key || publicIdentity(scope.profileId, key).deviceId !== scope.deviceId) return null;
+      return withCurrent(requireCurrent => {
+        signal?.throwIfAborted();
+        const now = clock();
+        if (!Number.isSafeInteger(now) || now < startedAt || now >= checked.challengeExpiresAtMs ||
+            typeof requireCurrent !== 'function' || requireCurrent() !== true) return null;
+        return sign(null, frame, key).toString('base64url');
+      });
     });
   }
 

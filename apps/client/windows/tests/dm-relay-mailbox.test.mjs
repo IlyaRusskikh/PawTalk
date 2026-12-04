@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { createHash, createPublicKey, generateKeyPairSync, sign, verify } from 'node:crypto';
+import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, sign, verify } from 'node:crypto';
 import { once } from 'node:events';
 import fs from 'node:fs/promises';
 import https from 'node:https';
@@ -19,7 +19,8 @@ const require = createRequire(import.meta.url);
 const { openRelayMailbox, readAuthenticatedDirectMailboxRoute, readAuthenticatedFriendRequestRoute, readAuthenticatedFriendResolutionRoute,
   readAuthenticatedDirectMailboxStorage } =
   require('../electron/dm-relay-mailbox.cjs');
-const { queryOwnDeviceRelayPermission } = require('../electron/dm-own-device-relay-mailbox.cjs');
+const { openOwnDeviceRelayMailbox, queryOwnDeviceRelayPermission } = require('../electron/dm-own-device-relay-mailbox.cjs');
+const { readOwnDeviceSyncAuthority } = require('../electron/friends-own-device-sync-authority.cjs');
 const { probeFriendsRelayCapabilities, probeTemporaryRoomEnrollment, readTemporaryRoomEnrollmentProof } =
   require('../electron/friends-relay-capabilities.cjs');
 const { acceptDMReceipt, acceptDiscoveredDMEnvelope, encodeDMReceipt, encodeDMText } = require('../electron/dm-message-delivery.cjs');
@@ -59,17 +60,21 @@ const { temporaryTextWireDigest } = require('../electron/dm-temporary-text-packe
 const { nativeInteractiveScope } = require('../electron/friends-native-interactive-scope.cjs');
 const { DMSignalPacketRejected, provisionDMSignalIdentity } = require('../electron/dm-signal-binding.cjs');
 const { FriendsIdentity } = require('../electron/friends-identity.cjs');
-const { FriendsDeviceIdentity } = require('../electron/friends-device-identity.cjs');
+const { FriendsDeviceIdentity, friendsDeviceCredentialSlot } = require('../electron/friends-device-identity.cjs');
 const { MembershipClient } = require('../electron/membership-client.cjs');
 const { enrollCurrentFriendsDevice } = require('../electron/friends-native-enrollment.cjs');
 const { createLocalRelayEnrollmentAdmissions } = require('../electron/friends-local-relay-admissions.cjs');
 const { registerFriendsRelayEnrollmentIPC } = require('../electron/friends-relay-enrollment-ipc.cjs');
 const { acquireTemporaryRoomRoute } = require('../electron/friends-local-relay-route.cjs');
+const { acquireNativeTemporaryOwnDeviceRelay } = require('../electron/friends-native-temporary-own-device-relay.cjs');
+const { createNativeTemporaryOwnDeviceConsentControl } = require('../electron/friends-native-temporary-own-device-consent.cjs');
+const { temporaryOwnDeviceConsentOfferDigest } = require('../electron/friends-temporary-own-device-consent.cjs');
 const { changeCurrentFriendsCode } = require('../electron/friends-native-friend-code.cjs');
 const { createNativeFriendsTargetLookup } = require('../electron/friends-native-target-lookup.cjs');
 const { FriendsRelayAdmissions } = require('../electron/friends-relay-admissions.cjs');
 const { createFriendsAlternateConsentReceiver, createFriendsSiblingConsentReceiver } = require('../electron/friends-sibling-consent-receiver.cjs');
 const { signFriendsSignalIdentityProof } = require('../electron/friends-signal-identity.cjs');
+const { signFriendsSignalPreKeyProof } = require('../electron/friends-signal-prekey.cjs');
 const { FriendsRelaySelections } = require('../electron/friends-relay-selections.cjs');
 const { DMRosterReader, rosterPublicationWire } = require('../electron/dm-roster-reader.cjs');
 const { DMRosterCheckpointStore } = require('../electron/dm-roster-checkpoint-store.cjs');
@@ -226,12 +231,29 @@ test('pinned temporary LAN enrollment preserves exact joined scope through both 
   const identity = new FriendsIdentity(protectedSecrets);
   const devices = new FriendsDeviceIdentity({ credentials: protectedSecrets, friendsIdentity: identity });
   const rosters = new DMRosterReader(new DMRosterCheckpointStore(protectedSecrets));
-  const { profileId } = await identity.create();
+  const { profileId, profileKey } = await identity.create();
   const nowMs = Date.now();
   const clock = () => nowMs;
   assert.equal((await identity.initializeLocalRoster({ expectedProfileId: profileId, devices, rosters, clock,
     expiresAtMs: nowMs + 30_000, writerValidUntilMs: nowMs + 60_000, requireCurrent })).status, 'ready');
   const friends = await devices.get(profileId);
+  const rosterScope = { localProfileId: profileId, pinnedRoot: profileKey };
+  const initialRoster = await rosters.readStoredProof({ ...rosterScope, nowMs });
+  const initialHead = await rosters.readCheckpoint(rosterScope);
+  const ownPeerKeys = generateKeyPairSync('ed25519');
+  const ownPeerKey = ownPeerKeys.publicKey.export({ format: 'jwk' }).x;
+  const ownPeerId = createHash('sha256').update(Buffer.from(ownPeerKey, 'base64url')).digest('hex');
+  const writerFrame = friendsRosterWriterFrame(profileKey, initialRoster.approval);
+  const writerId = createHash('sha256').update(writerFrame)
+    .update(Buffer.from(initialRoster.approval.signature, 'base64url')).digest('hex');
+  const { privateKey: encodedWriter } = JSON.parse(credentials.get(friendsDeviceCredentialSlot(profileId)));
+  const writer = createPrivateKey({ key: Buffer.from(encodedWriter, 'base64url'), format: 'der', type: 'pkcs8' });
+  const linkedRecord = { revision: 2, predecessor: initialHead.head.digest, expiresAtMs: initialRoster.record.expiresAtMs,
+    devices: [...initialRoster.record.devices, { deviceId: ownPeerId, deviceKey: ownPeerKey }]
+      .sort((left, right) => left.deviceId.localeCompare(right.deviceId)) };
+  linkedRecord.signature = sign(null, friendsRosterRecordFrame(profileKey, writerId, linkedRecord), writer).toString('base64url');
+  assert.equal((await rosters.observe({ ...rosterScope, nowMs, headProof: initialRoster,
+    proof: { ...initialRoster, record: linkedRecord } })).decision, 'accepted');
   const { publicKey, privateKey } = generateKeyPairSync('ed25519');
   const identityKey = publicKey.export({ type: 'spki', format: 'der' }).subarray(-32);
   const serverId = createHash('sha256').update(identityKey).digest('hex').slice(0, 32);
@@ -516,8 +538,180 @@ test('pinned temporary LAN enrollment preserves exact joined scope through both 
   } }), { status: 'issued', codeId, ...ownCode });
   assert.deepEqual(await changeCurrentFriendsCode({ ...changeCode, operation: 'revoke' }), { status: 'revoked', codeId });
   assert.deepEqual(handshakes.slice(-6), ['begin', 'finish', 'issueFriendCode', 'begin', 'finish', 'revokeFriendCode']);
+  const ownRoomOptions = { ...routeOptions, expected: opaqueReturnBinding, expectedRosterHead: claims.rosterHead, peerDeviceId: ownPeerId };
+  const beforeOwnDevice = relay.dials();
+  assert.equal(await acquireNativeTemporaryOwnDeviceRelay({ ...ownRoomOptions, peerDeviceId: peerDevice.deviceId }), null);
+  assert.equal(await acquireNativeTemporaryOwnDeviceRelay({ ...ownRoomOptions, expectedRosterHead: hexId('a') }), null);
+  assert.equal(await acquireNativeTemporaryOwnDeviceRelay({ ...ownRoomOptions, expected: undefined }), null);
+  assert.equal(relay.dials(), beforeOwnDevice, 'foreign peer, stale roster or missing room binding never dial');
+  const ownRoute = await acquireTemporaryRoomRoute({ ...ownRoomOptions, ownDevicePeerId: ownPeerId });
+  assert.ok(ownRoute);
+  const ownClaims = { ...expected, scopes: 32 };
+  const ownChallenge = { ...challenge, scopes: 32 };
+  const otherSocket = await relay.openTLS(origin, tlsFingerprint, { signal });
+  assert.equal(await ownRoute.signOwnDeviceChallenge({ socket: otherSocket.socket, expected: ownClaims, challenge: ownChallenge }), null);
+  otherSocket.socket.destroy();
+  const ownSocket = await ownRoute.openTLS(origin, tlsFingerprint);
+  assert.equal(await ownRoute.signOwnDeviceChallenge({ socket: ownSocket.socket,
+    expected: { ...ownClaims, scopes: 3 }, challenge: ownChallenge }), null);
+  assert.equal(await ownRoute.signOwnDeviceChallenge({ socket: ownSocket.socket,
+    expected: { ...ownClaims, generationId: hexId('a') }, challenge: ownChallenge }), null);
+  ownRoute.release();
+  assert.equal(await ownRoute.signOwnDeviceChallenge({ socket: ownSocket.socket, expected: ownClaims, challenge: ownChallenge }), null);
+  ownSocket.socket.destroy();
+  const ownLookup = { rosterHead: claims.rosterHead, routeRevision: 7, expiresAtMs: nowMs + 5000,
+    peerSignalProof: signFriendsSignalIdentityProof({ profileId, deviceId: ownPeerId, rosterHead: claims.rosterHead,
+      signalPublicKey: Buffer.concat([Buffer.from([5]), Buffer.alloc(32, 5)]).toString('base64url'),
+      devicePrivateKey: ownPeerKeys.privateKey }) };
+  const { rosterHead, routeRevision, expiresAtMs } = ownLookup;
+  const receiveRevision = routeRevision + 2;
+  const localSignalProof = signFriendsSignalIdentityProof({ profileId, deviceId: friends.deviceId, rosterHead,
+    signalPublicKey: ownLookup.peerSignalProof.signalPublicKey, devicePrivateKey: writer });
+  const ciphertext = Buffer.from('synthetic own-device packet');
+  const envelopeId = hexId('d');
+  const preKeyFields = { relayId: temporaryRoom.relayId, generationId: temporaryRoom.generationId,
+    profileId, rosterHead, expiresAtMs, classification: 'ordinary',
+    registrationId: 31, signedPreKeyId: 3, ecPreKeyId: 4, pqPreKeyId: 5,
+    signalPublicKey: ownLookup.peerSignalProof.signalPublicKey, signedPreKeyPublic: ownLookup.peerSignalProof.signalPublicKey,
+    ecPreKeyPublic: ownLookup.peerSignalProof.signalPublicKey,
+    pqPreKeyPublic: Buffer.concat([Buffer.from([8]), Buffer.alloc(1568, 4)]).toString('base64url'),
+    signedPreKeySignature: Buffer.alloc(64, 2).toString('base64url'), pqPreKeySignature: Buffer.alloc(64, 3).toString('base64url') };
+  const peerPreKey = signFriendsSignalPreKeyProof({ ...preKeyFields, deviceId: ownPeerId, devicePrivateKey: ownPeerKeys.privateKey });
+  const localPreKey = signFriendsSignalPreKeyProof({ ...preKeyFields, deviceId: friends.deviceId, devicePrivateKey: writer });
+  const ownOperations = [];
+  relay.configure((reply, request, socket) => {
+    if (request.method === 'GET') return { ...reply, headers: { ...reply.headers, 'PawTalk-Temporary-Room-Enrollment': '1' } };
+    const body = JSON.parse(request.body);
+    ownOperations.push(body.op);
+    if (body.op === 'begin') {
+      assert.deepEqual(body, { op: 'begin', profileId, deviceId: friends.deviceId, rosterHead: claims.rosterHead, scopes: body.scopes });
+      assert.ok([16, 32].includes(body.scopes));
+      scopeBySocket.set(socket, body.scopes);
+      return { ...reply, body: JSON.stringify({ challenge: { ...challenge, scopes: body.scopes } }) };
+    }
+    const scopes = scopeBySocket.get(socket);
+    if (body.op === 'finish') {
+      const transcript = signatureFrame('pawtalk-relay-device-session-prototype-v1', claims.relayId, claims.generationId,
+        challenge.runtimeId, profileId, friends.deviceId, claims.rosterHead, String(scopes), nonce, String(nowMs),
+        String(challenge.expiresMs), socket.exportKeyingMaterial(32, 'EXPORTER-PawTalk-Relay-Session-v1').toString('hex'));
+      assert.ok(verify(null, transcript, createPublicKey(writer), Buffer.from(body.signature, 'base64url')));
+      return { ...reply, body: JSON.stringify({ credential: token }), headers: { ...reply.headers,
+        'PawTalk-Own-Device-Sync': '1', 'PawTalk-Own-Device-PreKey': '1' } };
+    }
+    assert.equal(request.headers.authorization, 'Bearer ' + token);
+    const senderDeviceId = scopes === 16 ? friends.deviceId : ownPeerId;
+    const recipientDeviceId = scopes === 32 ? friends.deviceId : ownPeerId;
+    const directionalRevision = scopes === 16 ? routeRevision : receiveRevision;
+    if (body.op === 'publishOwnDeviceSyncIdentity') {
+      assert.notEqual(request.headers.connection, 'close');
+      assert.deepEqual(body, { op: body.op, scopes, rosterHead, signalPublicKey: localSignalProof.signalPublicKey,
+        signature: localSignalProof.signature });
+      return { ...reply, body: JSON.stringify({ ok: true }) };
+    }
+    if (body.op === 'lookupOwnDeviceSync') {
+      assert.equal(request.headers.connection, 'close');
+      assert.deepEqual(body, { op: body.op, scopes, senderDeviceId, recipientDeviceId });
+      return { ...reply, body: JSON.stringify({ ...ownLookup, routeRevision: directionalRevision }) };
+    }
+    if (body.op === 'claimOwnDeviceSyncPreKey') {
+      assert.equal(scopes, 16);
+      assert.deepEqual(body, { op: body.op, senderDeviceId, recipientDeviceId, routeRevision, attemptId: hexId('b') });
+      return { ...reply, body: JSON.stringify({ proof: peerPreKey }) };
+    }
+    if (body.op === 'submitOwnDeviceSync') {
+      assert.equal(scopes, 16);
+      assert.deepEqual(body, { op: body.op, recipientId: profileId, recipientDeviceId, envelopeId, expiresAtMs,
+        ciphertext: ciphertext.toString('base64'), routeRevision });
+      return { ...reply, body: JSON.stringify({ sequence: '10' }) };
+    }
+    assert.equal(scopes, 32);
+    if (body.op === 'publishOwnDeviceSyncPreKey') {
+      assert.deepEqual(body.proof, localPreKey);
+      return { ...reply, body: JSON.stringify({ ok: true }) };
+    }
+    if (body.op === 'pendingOwnDeviceSync') {
+      assert.deepEqual(body, { op: body.op, senderDeviceId, routeRevision: directionalRevision, cursor: null });
+      return { ...reply, body: JSON.stringify({ items: [{ senderId: profileId, senderDeviceId, envelopeId, expiresAtMs }], nextCursor: null }) };
+    }
+    if (body.op === 'fetchOwnDeviceSync') {
+      assert.deepEqual(body, { op: body.op, senderId: profileId, senderDeviceId, envelopeId, routeRevision: directionalRevision });
+      return { ...reply, body: JSON.stringify({ ciphertext: ciphertext.toString('base64'), expiresAtMs }) };
+    }
+    assert.deepEqual(body, { op: 'acknowledgeOwnDeviceSync', senderId: profileId, senderDeviceId, envelopeId,
+      routeRevision: directionalRevision, digest: hexId('c') });
+    return { ...reply, body: JSON.stringify({ ok: true }) };
+  });
+  const ownLease = await acquireNativeTemporaryOwnDeviceRelay(ownRoomOptions);
+  assert.ok(ownLease);
+  assert.deepEqual(ownLease.temporaryRoom, { serverId, ...opaqueReturnBinding });
+  assert.equal(ownLease.peerDeviceKey, ownPeerKey);
+  assert.equal(ownLease.route, undefined);
+  assert.deepEqual(await ownLease.queryPermission('recipient'), { ...ownLookup, routeRevision: receiveRevision });
+  assert.deepEqual(await ownLease.queryPermission('sender'), ownLookup);
+  assert.deepEqual(ownOperations, ['begin', 'finish', 'lookupOwnDeviceSync', 'begin', 'finish', 'lookupOwnDeviceSync']);
+  const deserialize = bytes => ({ serialize: () => bytes, equals: other => bytes.equals(other.serialize()) });
+  const api = { PublicKey: { deserialize }, KEMPublicKey: { deserialize }, PreKeyBundle: { new: () => 'synthetic libsignal bundle' } };
+  let approved = true;
+  let storedApproval = true;
+  const permissionRevisions = friends.deviceId < ownPeerId
+    ? [routeRevision - 1, receiveRevision - 1] : [receiveRevision - 1, routeRevision - 1];
+  const approval = { profileId, deviceId: friends.deviceId, peerDeviceId: ownPeerId, rosterHead,
+    permissionRevisions, permissionExpiresAtMs: expiresAtMs,
+    temporaryRoom: ownLease.temporaryRoom, requireCurrent: () => approved,
+    withCurrent: work => storedApproval ? work() : null };
+  assert.equal(await ownLease.acquireCapability('sender', { api }), null);
+  assert.equal(await ownLease.acquireCapability('sender', { api, approval: { ...approval, peerDeviceId: peerDevice.deviceId } }), null);
+  assert.equal(ownOperations.length, 6);
+  assert.equal(await ownLease.acquireCapability('sender', { api,
+    approval: { ...approval, permissionRevisions: [...permissionRevisions].reverse() } }), null);
+  assert.equal(await ownLease.acquireCapability('recipient', { api,
+    approval: { ...approval, permissionExpiresAtMs: expiresAtMs + 1 } }), null);
+  const send = await ownLease.acquireCapability('sender', { approval, api, localSignalProof });
+  assert.deepEqual(ownOperations.slice(-4), ['begin', 'finish', 'publishOwnDeviceSyncIdentity', 'lookupOwnDeviceSync']);
+  const receive = await ownLease.acquireCapability('recipient', { approval, api });
+  assert.deepEqual(send.context, { profileId, senderDeviceId: friends.deviceId, recipientDeviceId: ownPeerId, rosterHead,
+    temporaryRoom: { relayId: temporaryRoom.relayId, generationId: temporaryRoom.generationId }, routeRevision, expiresAtMs });
+  assert.equal(receive.context.routeRevision, receiveRevision);
+  const fallback = () => assert.fail('temporary mailbox must use its privately bound transport');
+  await assert.rejects(() => openOwnDeviceRelayMailbox({ capability: { ...send }, signal, openTLS: fallback }),
+    { code: 'DM_RELAY_MAILBOX_DENIED' });
+  const outbound = await openOwnDeviceRelayMailbox({ capability: send, signal, openTLS: fallback,
+    devices: { signRelayOwnDeviceChallenge: fallback } });
+  const inbound = await openOwnDeviceRelayMailbox({ capability: receive, signal });
+  t.after(() => { outbound.close(); inbound.close(); });
+  const withSender = { withSend: start => readOwnDeviceSyncAuthority(send).withCurrent(start) };
+  const withReceiver = { withSend: start => readOwnDeviceSyncAuthority(receive).withCurrent(start) };
+  const packet = { address: { senderProfileId: profileId, senderDeviceId: friends.deviceId, recipientProfileId: profileId,
+    recipientDeviceId: ownPeerId, envelopeId }, routeRevision, expiresAtMs };
+  const beforeDeniedPacket = ownOperations.length;
+  await assert.rejects(() => outbound.submit({ ...packet, ciphertext }, { withSend: start => start() }), { code: 'DM_RELAY_MAILBOX_DENIED' });
+  assert.equal(ownOperations.length, beforeDeniedPacket);
+  // The unprotected attempt retired the authenticated session.
+  const protectedOutbound = await openOwnDeviceRelayMailbox({ capability: send, signal });
+  t.after(() => protectedOutbound.close());
+  assert.equal((await protectedOutbound.claimSignalPreKey(hexId('b'), withSender)).bundle, 'synthetic libsignal bundle');
+  assert.deepEqual(await protectedOutbound.submit({ ...packet, ciphertext }, withSender), { status: 'accepted' });
+  await inbound.publishSignalPreKey(localPreKey, withReceiver);
+  const pending = await inbound.pending();
+  assert.equal(pending.items[0].address.senderDeviceId, ownPeerId);
+  assert.deepEqual(await inbound.fetch(pending.items[0], withReceiver), { ciphertext, expiresAtMs });
+  assert.deepEqual(await inbound.acknowledge({ ...pending.items[0], digest: hexId('c') }, withReceiver), { status: 'acknowledged' });
+  const beforeRetired = ownOperations.length;
+  storedApproval = false;
+  await assert.rejects(() => openOwnDeviceRelayMailbox({ capability: send, signal }), { code: 'DM_RELAY_MAILBOX_DENIED' });
+  await assert.rejects(() => inbound.pending());
+  assert.equal(ownOperations.length, beforeRetired);
+  approved = false;
+  ownLease.release();
+  assert.equal(await ownLease.queryPermission('sender'), null);
+  assert.equal(ownOperations.length, beforeRetired);
+  const priorRoom = await acquireNativeTemporaryOwnDeviceRelay(ownRoomOptions);
+  assert.ok(priorRoom);
   credentials.set('pawtalk:memberships:v2', JSON.stringify([{ ...record, address: address.replace('10.12.13.14', '10.12.13.15') }]));
   const beforeReplacement = relay.dials();
+  assert.equal(await acquireNativeTemporaryOwnDeviceRelay(ownRoomOptions), null);
+  await assert.rejects(() => priorRoom.queryPermission('recipient'));
+  priorRoom.release();
   assert.equal(await acquireTemporaryRoomRoute({ ...routeOptions, expected: routeBinding }), null);
   assert.equal(await acquireTemporaryRoomRoute({ ...routeOptions, expected: opaqueReturnBinding }), null);
   assert.equal(relay.dials(), beforeReplacement, 'a persisted retry must not probe a replacement endpoint');
@@ -589,7 +783,8 @@ async function fixture(t, onOperation = () => false, mutateChallenge = value => 
   const { key, cert, fingerprint } = fixtureCertificate();
   const { friendTargetHeader, directConsentRefreshHeader, directConsentRefreshRosterHeader, directConsentRefreshCompletionHeader,
     refreshedConsentReceiptHeader, alternateConsentHeader, alternateConsentRosterHeader, alternateConsentLookupHeader,
-    readReceiptCapabilityHeader, fileGalleryCapabilityHeader, candidateConsentHeader, ownDeviceHeader, relayStorageHeader, ...claimFields } = claims;
+    readReceiptCapabilityHeader, fileGalleryCapabilityHeader, candidateConsentHeader, ownDeviceHeader, relayStorageHeader,
+    temporaryOwnDeviceConsentHeader, ...claimFields } = claims;
   const expected = { fingerprint, relayId: hexId('1'), generationId: hexId('2'), profileId: hexId('3'),
     deviceId: hexId('4'), rosterHead: hexId('5'), scopes: 12, ...claimFields };
   const challenge = { relayId: expected.relayId, generationId: expected.generationId,
@@ -642,8 +837,11 @@ async function fixture(t, onOperation = () => false, mutateChallenge = value => 
           if (verifyFinish) verifyFinish(input, request.socket, challenge);
           else assert.deepEqual(input, { op: 'finish', nonce, signature });
           const storage = typeof relayStorageHeader === 'function' ? relayStorageHeader() : relayStorageHeader;
+          const ownDeviceConsent = typeof temporaryOwnDeviceConsentHeader === 'function'
+            ? temporaryOwnDeviceConsentHeader() : temporaryOwnDeviceConsentHeader;
           reply(response, 200, { credential: token }, {
             ...(storage !== undefined && { 'PawTalk-Relay-Storage': storage }),
+            ...(ownDeviceConsent !== undefined && { 'PawTalk-Temporary-Own-Device-Consent': ownDeviceConsent }),
             ...(rosterChain && { 'PawTalk-Friend-Roster-Chain': '1' }),
             ...(friendTargetHeader !== undefined && { 'PawTalk-Friend-Target': friendTargetHeader }),
             ...(friendResolution && { 'PawTalk-Friend-Resolution': '1' }),
@@ -1015,6 +1213,174 @@ test('Relay storage class requires one recognized finish header on the authentic
     mailbox.close();
     assert.throws(() => storage(mailbox), denied);
   }
+});
+
+function temporaryOwnDeviceOffer(expected, peerDeviceId, now = Date.now()) {
+  const { relayId, generationId, profileId, deviceId, rosterHead } = expected;
+  const terms = { relayId, generationId, profileId, rosterHead, deviceIds: [deviceId, peerDeviceId].sort(),
+    witnessRevisions: [1, 2], permissionRevisions: [0, 0], nonce, challengeExpiresAtMs: now + 30_000,
+    permissionExpiresAtMs: now + 100_000 };
+  return { ...terms, digest: temporaryOwnDeviceConsentOfferDigest(terms) };
+}
+
+test('temporary own-device controls require an authenticated volatile singleton feature and guard every request', async t => {
+  let marker;
+  let storage;
+  let returnedOffer;
+  const peerDeviceId = hexId('b');
+  const relay = await fixture(t, ({ op, ...input }, response, reply) => {
+    assert.equal(input.peerDeviceId, peerDeviceId);
+    if (op === 'prepareTemporaryOwnDeviceConsent') reply(response, 200, returnedOffer);
+    else {
+      assert.equal(input.digest, returnedOffer.digest);
+      reply(response, 200, { status: op === 'confirmTemporaryOwnDeviceConsent' ? 'waiting' : 'revoked' });
+    }
+    return true;
+  }, undefined, { relayStorageHeader: () => storage, temporaryOwnDeviceConsentHeader: () => marker });
+  const guard = { withSend: start => start() };
+  returnedOffer = temporaryOwnDeviceOffer(relay.expected, peerDeviceId);
+  for (const [advertisedMarker, advertisedStorage] of [['1', 'persistent'], ['1', undefined], ['1', ['volatile', 'volatile']],
+    [undefined, 'volatile'], [['1', '1'], 'volatile'], ['1, 1', 'volatile']]) {
+    marker = advertisedMarker;
+    storage = advertisedStorage;
+    const mailbox = await relay.open();
+    assert.equal(mailbox.supportsTemporaryOwnDeviceConsent, false);
+    await assert.rejects(mailbox.prepareTemporaryOwnDeviceConsent({ peerDeviceId }, guard), denied);
+    mailbox.close();
+  }
+  assert.equal(relay.seen.length, 12, 'all feature-denied attempts stopped at authentication');
+  marker = '1';
+  storage = 'volatile';
+  const mailbox = await relay.open();
+  assert.equal(mailbox.supportsTemporaryOwnDeviceConsent, true);
+  await assert.rejects(mailbox.prepareTemporaryOwnDeviceConsent({ peerDeviceId }), invalid);
+  await assert.rejects(mailbox.prepareTemporaryOwnDeviceConsent({ peerDeviceId: relay.expected.deviceId }, guard), invalid);
+  await assert.rejects(mailbox.prepareTemporaryOwnDeviceConsent({ peerDeviceId }, { withSend() {} }), invalid);
+  assert.deepEqual(await mailbox.prepareTemporaryOwnDeviceConsent({ peerDeviceId }, guard), returnedOffer);
+  const digest = returnedOffer.digest;
+  assert.deepEqual(await mailbox.confirmTemporaryOwnDeviceConsent({ peerDeviceId, digest, signature }, guard), { status: 'waiting' });
+  assert.deepEqual(await mailbox.revokeTemporaryOwnDeviceConsent({ peerDeviceId, digest, requestId: hexId('a') }, guard), { status: 'revoked' });
+  // Valid digest for another room cannot authorize this socket.
+  returnedOffer = temporaryOwnDeviceOffer({ ...relay.expected, generationId: hexId('c') }, peerDeviceId);
+  await assert.rejects(mailbox.prepareTemporaryOwnDeviceConsent({ peerDeviceId }, guard), protocol);
+  assert.equal(mailbox.supportsTemporaryOwnDeviceConsent, false);
+
+  const receiveOnly = await fixture(t, undefined, undefined,
+    { scopes: 8, relayStorageHeader: 'volatile', temporaryOwnDeviceConsentHeader: '1' });
+  const receiveMailbox = await receiveOnly.open();
+  assert.equal(receiveMailbox.supportsTemporaryOwnDeviceConsent, false);
+  await assert.rejects(receiveMailbox.prepareTemporaryOwnDeviceConsent({ peerDeviceId }, guard), denied);
+  receiveMailbox.close();
+});
+
+test('native temporary own-device control binds the retained room and releases mailbox and gates before user confirmation', async t => {
+  const peerDeviceId = hexId('b');
+  let returnedOffer;
+  let signingCalls = 0;
+  let held = false;
+  let leaseOpen = false;
+  let live = true;
+  let released = 0;
+  let lastMailbox;
+  let confirmStatus = 'active';
+  const relay = await fixture(t, ({ op, ...body }, response, reply) => {
+    assert.equal(held, false);
+    assert.equal(body.peerDeviceId, peerDeviceId);
+    switch (op) {
+      case 'prepareTemporaryOwnDeviceConsent':
+        reply(response, 200, returnedOffer);
+        break;
+      case 'confirmTemporaryOwnDeviceConsent':
+        assert.deepEqual(body, { peerDeviceId, digest: returnedOffer.digest, signature });
+        reply(response, 200, { status: confirmStatus });
+        break;
+      case 'revokeTemporaryOwnDeviceConsent':
+        assert.deepEqual(body, { peerDeviceId, digest: returnedOffer.digest, requestId: hexId('a') });
+        reply(response, 200, { status: 'revoked' });
+        break;
+      default: assert.fail(op);
+    }
+    return true;
+  }, undefined, { relayStorageHeader: 'volatile', temporaryOwnDeviceConsentHeader: '1' });
+  const { profileId, deviceId, rosterHead, relayId, generationId, fingerprint } = relay.expected;
+  const now = Date.now();
+  let clockNow = now;
+  returnedOffer = temporaryOwnDeviceOffer(relay.expected, peerDeviceId, now);
+  const { signChallenge, openTLS } = relay.options();
+  const authorityId = hexId('c');
+  const endpointId = hexId('e');
+  const serverId = 'd'.repeat(32);
+  const room = { serverId, authorityId, relayId, generationId };
+  const action = { serverId, profileId, deviceId, peerDeviceId, expected: { authorityId, endpointId, relayId, generationId },
+    expectedRosterHead: rosterHead, signal: new AbortController().signal, requireCurrent: () => live };
+  let onboardedPeer = peerDeviceId;
+  async function withAuthority(work) {
+    assert.equal(held, false);
+    held = true;
+    try { return await work(() => leaseOpen && live); } finally { held = false; }
+  }
+  const control = createNativeTemporaryOwnDeviceConsentControl({ clock: () => clockNow,
+    devices: { async signTemporaryOwnDeviceConsent({ offer, expected, withCurrent }) {
+      assert.equal(held, false);
+      assert.equal(lastMailbox.supportsTemporaryOwnDeviceConsent, false);
+      assert.deepEqual(offer, returnedOffer);
+      assert.deepEqual(expected, { relayId, generationId, profileId, deviceId, peerDeviceId, rosterHead });
+      return withCurrent(check => {
+        assert.equal(held, true);
+        assert.equal(check(), true);
+        signingCalls++;
+        return signature;
+      });
+    } },
+    async acquireRoom({ ownDevicePeerId, expected, expectedRosterHead, requireCurrent, signal }) {
+      assert.deepEqual(expected, action.expected);
+      assert.equal(ownDevicePeerId, peerDeviceId);
+      assert.equal(expectedRosterHead, rosterHead);
+      leaseOpen = true;
+      const expiresAtMs = now + 120_000;
+      return { route: { origin: relay.origin, tlsFingerprint: fingerprint, relayId, generationId },
+        scope: { profileId, deviceId, origin: relay.origin, fingerprint }, rosterHead, endpointId, authorityId, expiresAtMs,
+        ownDevicePeer: { deviceId: onboardedPeer, rosterHead, expiresAtMs }, openTLS, signChallenge, signal,
+        withAuthority, withCurrent: withAuthority, requireCurrent,
+        release() { leaseOpen = false; released++; } };
+    },
+    async openMailbox(options) { lastMailbox = await openRelayMailbox(options); return lastMailbox; },
+  });
+  const confirmPrompt = { temporaryRoom: room, profileId, deviceId, peerDeviceId, digest: returnedOffer.digest,
+    challengeExpiresAtMs: returnedOffer.challengeExpiresAtMs, permissionExpiresAtMs: returnedOffer.permissionExpiresAtMs };
+  assert.equal(await control.confirm(action), null);
+  assert.equal(await control.confirm(action, () => false), null);
+  assert.equal(signingCalls, 0);
+  assert.equal(await control.confirm(action, () => { live = false; return true; }), null);
+  assert.equal(signingCalls, 0);
+  live = true;
+  onboardedPeer = hexId('f');
+  assert.equal(await control.confirm(action, () => assert.fail('denied peer reached approval')), null);
+  assert.equal(relay.seen.filter(entry => entry.op === 'prepareTemporaryOwnDeviceConsent').length, 2);
+  assert.equal(relay.seen.some(entry => entry.op === 'confirmTemporaryOwnDeviceConsent'), false);
+  onboardedPeer = peerDeviceId;
+  assert.equal(await control.confirm(action, () => { clockNow = returnedOffer.challengeExpiresAtMs; return true; }), null);
+  assert.equal(signingCalls, 0);
+  clockNow = now;
+  const approve = async prompt => {
+    assert.deepEqual(prompt, confirmPrompt);
+    assert.equal(held, false);
+    assert.equal(lastMailbox.supportsTemporaryOwnDeviceConsent, false);
+    return true;
+  };
+  const approval = { digest: returnedOffer.digest, rosterHead, permissionRevisions: returnedOffer.permissionRevisions,
+    permissionExpiresAtMs: returnedOffer.permissionExpiresAtMs };
+  for (const status of ['waiting', 'active']) {
+    confirmStatus = status;
+    assert.deepEqual(await control.confirm(action, approve), { status, digest: returnedOffer.digest, approval });
+  }
+  assert.equal(signingCalls, 2);
+  const revoke = { ...action, requestId: hexId('a'), digest: returnedOffer.digest };
+  assert.equal(await control.revoke(revoke, () => false), null);
+  assert.deepEqual(await control.revoke(revoke, () => true), { status: 'revoked', digest: returnedOffer.digest });
+  assert.equal(released, 8);
+  assert.equal(leaseOpen, false);
+  assert.equal(lastMailbox.supportsTemporaryOwnDeviceConsent, false);
 });
 
 test('local handshake authority fences both identity and signed proof handoffs', async t => {

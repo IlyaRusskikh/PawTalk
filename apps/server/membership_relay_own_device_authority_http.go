@@ -72,7 +72,7 @@ func (mailbox relayDeviceMailbox) handleOwnDeviceSyncAuthorityHTTP(ctx context.C
 		if err != nil || permission.GrantID != session.GrantID || permission.RosterHead != session.Claim.RosterHead {
 			return errRelaySessionDenied
 		}
-		if _, err := relayOwnDeviceRoster(ctx, tx, scope, permission, gate.clock()); err != nil {
+		if _, err := gate.runtime.ownDeviceRoster(ctx, tx, scope, permission, gate.clock()); err != nil {
 			return err
 		}
 		stored, err := loadRelayRoster(ctx, tx, scope, permission.ProfileID)

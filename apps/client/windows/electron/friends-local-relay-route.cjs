@@ -5,19 +5,22 @@ const { probeTemporaryRoomEnrollment, readTemporaryRoomEnrollmentProof } = requi
 const { createLocalRelayEnrollmentAdmissions, temporaryRelayAuthorityId } = require('./friends-local-relay-admissions.cjs');
 const { createTemporaryRelayDial } = require('./friends-local-relay-transport.cjs');
 const { captureFriendsRelayPolicy } = require('./friends-relay-policy.cjs');
+const { readSignedRosterDevice } = require('./dm-roster-reader.cjs');
 
 const hex = (value, size) => typeof value === 'string' && value.length === size && !/[^a-f0-9]/.test(value);
 
 // Main callers supply the explicitly selected joined Community and retain
 // their own current profile/device and action fence throughout the lease.
 async function acquireTemporaryRoomRoute({ serverId, profileId, deviceId, identity, devices, rosters, membership, storage,
-  requireCurrent: current, signal, expected, expectedRosterHead, localOnly = false, clock = Date.now,
+  requireCurrent: current, signal, expected, expectedRosterHead, ownDevicePeerId, localOnly = false, clock = Date.now,
   probeTemporaryRoom = probeTemporaryRoomEnrollment, openTLS } = {}) {
   if (!hex(serverId, 32) || !hex(profileId, 64) || !hex(deviceId, 64) || !(signal instanceof AbortSignal) ||
       typeof current !== 'function' || typeof clock !== 'function' || typeof localOnly !== 'boolean' || (localOnly && !expected)) return null;
   if (expected !== undefined && (!['authorityId', 'relayId', 'generationId'].every(field => hex(expected?.[field], 64)) ||
       (expected.endpointId !== undefined && !hex(expected.endpointId, 64)))) return null;
   if (expectedRosterHead !== undefined && !hex(expectedRosterHead, 64)) return null;
+  if (ownDevicePeerId !== undefined && (!hex(ownDevicePeerId, 64) || ownDevicePeerId === deviceId ||
+      !expected || !expectedRosterHead || localOnly || typeof devices?.signRelayOwnDeviceChallenge !== 'function')) return null;
   const binding = expected && { ...expected };
 
   const policy = captureFriendsRelayPolicy(profileId);
@@ -49,6 +52,8 @@ async function acquireTemporaryRoomRoute({ serverId, profileId, deviceId, identi
     if (!proof) return null;
     const signed = await rosters.readCurrentDevice({ ...rosterScope, proof, nowMs: at });
     if (!signed || signed.deviceKey !== device.deviceKey || (expectedRosterHead && signed.rosterHead !== expectedRosterHead) || readTime() === null) return null;
+    const ownDevicePeer = ownDevicePeerId && readSignedRosterDevice({ ...rosterScope, proof, deviceId: ownDevicePeerId, nowMs: at });
+    if (ownDevicePeerId && ownDevicePeer?.rosterHead !== signed.rosterHead) return null;
 
     const rosterLive = () => {
       const now = readTime();
@@ -134,14 +139,20 @@ async function acquireTemporaryRoomRoute({ serverId, profileId, deviceId, identi
       sockets.add(opened.socket);
       return opened;
     }
-    async function signChallenge({ socket, expected, challenge } = {}) {
-      const claims = { fingerprint: tlsFingerprint, relayId, generationId, profileId, deviceId, rosterHead: signed.rosterHead };
+    const claims = { fingerprint: tlsFingerprint, relayId, generationId, profileId, deviceId, rosterHead: signed.rosterHead };
+    async function signChallengeWith(signer, { socket, expected, challenge } = {}) {
       if (!requireCurrent() || !sockets.has(socket) || !expected ||
           !Object.entries(claims).every(([field, value]) => expected[field] === value)) return null;
-      return devices.signRelayChallenge({ socket, expected: { ...claims, scopes: expected.scopes }, challenge, clock,
-        withCurrent: sign => withAuthority(guard => guard() && sockets.has(socket) ? sign() : null) });
+      return signer.call(devices, { socket, expected: { ...claims, scopes: expected.scopes }, challenge, clock,
+        withCurrent: sign => withAuthority(guard => guard() && sockets.has(socket) && !socket.destroyed ? sign() : null) });
     }
-    return Object.freeze({ ...checked, openTLS: openRouteTLS, signChallenge });
+    const signChallenge = input => signChallengeWith(devices.signRelayChallenge, input);
+    const ownDevice = ownDevicePeer && { ownDevicePeer, signOwnDeviceChallenge(input) {
+      const { scopes } = input?.expected ?? {};
+      if (scopes !== 16 && scopes !== 32) return null;
+      return signChallengeWith(devices.signRelayOwnDeviceChallenge, input);
+    } };
+    return Object.freeze({ ...checked, openTLS: openRouteTLS, signChallenge, ...ownDevice });
   } catch {
     return null;
   }
