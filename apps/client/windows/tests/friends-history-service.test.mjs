@@ -683,6 +683,7 @@ function conversationFixture(t, onBadgeChanged, readOutgoingHistoryDelivery, mix
   let owner = profileId;
   let foreground = true;
   const aliasWrite = t.mock.fn(async () => {});
+  const identityConfirmationWrite = t.mock.fn(async () => {});
   const markWrite = t.mock.fn(async () => {});
   const draftWrite = t.mock.fn(async () => {});
   const hiddenWrite = t.mock.fn(async () => {});
@@ -800,6 +801,7 @@ function conversationFixture(t, onBadgeChanged, readOutgoingHistoryDelivery, mix
         async putState(namespace, key, value) {
           rows.set(namespace + ':' + key, Buffer.from(value));
           if (namespace === 'friends-contact-alias') await aliasWrite();
+          if (namespace === 'friends-contact-verification') await identityConfirmationWrite();
           if (namespace === 'friends-conversation-draft') await draftWrite(value);
           if (namespace === 'friends-contact-hidden') await hiddenWrite(value);
           if (namespace === 'friends-notification-preferences') await preferencesWrite(key, value);
@@ -867,7 +869,7 @@ function conversationFixture(t, onBadgeChanged, readOutgoingHistoryDelivery, mix
     }), true);
   }
   return {
-    start, peer, setFriend, page, aliasWrite, markWrite, draftWrite, hiddenWrite, removalWrite, clearWrite, preferencesWrite, pairWrite,
+    start, peer, setFriend, page, aliasWrite, identityConfirmationWrite, markWrite, draftWrite, hiddenWrite, removalWrite, clearWrite, preferencesWrite, pairWrite,
     scanPairs, activityRead, openStore, store, indexedMessageId,
     switchProfile(value = otherProfileId) { owner = value; },
     setForeground(value) { foreground = value; },
@@ -4073,6 +4075,59 @@ test('private aliases normalize once, survive a service restart, and are confine
   assert.deepEqual(await restarted.setContactAlias({ ...input, alias: null }), { status: 'updated', alias: null });
   assert.equal(Object.hasOwn(await restarted.resumeConversation(), 'alias'), false);
   assert.deepEqual((await restarted.friends({})).rows, [{ peerId: contact.id }]);
+});
+
+test('independent fingerprint verification requires the exact pinned contact and persists only for the local profile', async t => {
+  const setup = conversationFixture(t);
+  const contact = setup.peer();
+  const other = setup.peer();
+  await setup.setFriend(contact, 10);
+  const service = setup.start();
+  const input = { peerId: contact.id, fingerprint: contact.id };
+  assert.equal((await service.conversation({ peerId: contact.id })).identityConfirmed, undefined);
+  assert.deepEqual(await service.setContactIdentityConfirmation({ ...input, fingerprint: other.id }), { status: 'mismatch' });
+  assert.deepEqual(await service.setContactIdentityConfirmation({ ...input, profileId }), { status: 'invalid-request' });
+  assert.deepEqual(await service.setContactIdentityConfirmation({ peerId: other.id, fingerprint: other.id }), { status: 'none' });
+  assert.equal((await service.conversation({ peerId: contact.id })).identityConfirmed, undefined);
+  assert.deepEqual(await service.setContactIdentityConfirmation(input), { status: 'updated', identityConfirmed: true });
+  assert.equal((await service.read({ peerId: contact.id })).identityConfirmed, undefined);
+  assert.equal((await service.friends({})).rows[0].identityConfirmed, undefined);
+  await service.close();
+
+  const restarted = setup.start();
+  assert.equal((await restarted.resumeConversation()).identityConfirmed, true);
+  setup.switchProfile();
+  await setup.setFriend(contact, 10);
+  assert.equal((await restarted.conversation({ peerId: contact.id })).identityConfirmed, undefined);
+  setup.switchProfile(profileId);
+  assert.equal((await restarted.resumeConversation()).identityConfirmed, true);
+  assert.deepEqual(await restarted.setContactIdentityConfirmation({ ...input, fingerprint: null }),
+    { status: 'updated', identityConfirmed: false });
+  assert.equal((await restarted.resumeConversation()).identityConfirmed, undefined);
+});
+
+test('opening another friend conversation waits for a pending fingerprint verification', { timeout: 3000 }, async t => {
+  const setup = conversationFixture(t);
+  const contact = setup.peer();
+  const destination = setup.peer();
+  await setup.setFriend(contact, 10);
+  await setup.setFriend(destination, 11);
+  const service = setup.start();
+  const entered = Promise.withResolvers();
+  const finish = Promise.withResolvers();
+  setup.identityConfirmationWrite.mock.mockImplementationOnce(async () => {
+    entered.resolve();
+    await finish.promise;
+  });
+  const verification = service.setContactIdentityConfirmation({ peerId: contact.id, fingerprint: contact.id });
+  await entered.promise;
+  const opening = service.conversation({ peerId: destination.id });
+  finish.resolve();
+  assert.deepEqual(await verification, { status: 'updated', identityConfirmed: true });
+  const destinationPage = await opening;
+  assert.equal(destinationPage.status, 'ready');
+  assert.equal(destinationPage.peerId, destination.id);
+  assert.equal(destinationPage.identityConfirmed, undefined);
 });
 
 test('private favorites only project for confirmed contacts, survive restart, and are scoped to the active profile', async t => {

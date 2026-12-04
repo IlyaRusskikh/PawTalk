@@ -221,6 +221,10 @@ function readContactUpdate(request, field) {
       Reflect.ownKeys(request).length !== 2 || !Object.hasOwn(request, 'peerId') || !Object.hasOwn(request, field) ||
       typeof request.peerId !== 'string' || !profilePattern.test(request.peerId)) return null;
   const value = request[field];
+  if (field === 'fingerprint') {
+    return value === null || (typeof value === 'string' && profilePattern.test(value))
+      ? { peerId: request.peerId, fingerprint: value, cursor: null } : null;
+  }
   if (field !== 'alias') return typeof value === 'boolean' ? { peerId: request.peerId, [field]: value, cursor: null } : null;
   const alias = normalizeContactAlias(value);
   return alias === undefined ? null : { peerId: request.peerId, alias, cursor: null };
@@ -3339,6 +3343,8 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       if (hidden && resume) return { status: 'none' };
       const alias = await pairs.readAliasFromTransaction(tx, profileId, peerId);
       if (!allowed(epoch)) return { status: 'locked' };
+      const identityConfirmed = !seek && await pairs.readIdentityConfirmationFromTransaction(tx, profileId, peerId);
+      if (!allowed(epoch)) return { status: 'locked' };
       const favorite = await pairs.readFavoriteFromTransaction(tx, profileId, peerId);
       if (!allowed(epoch)) return { status: 'locked' };
       let unread = seek?.unread ?? null;
@@ -3395,6 +3401,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       const reply = { peerId, ...payload };
       if (typeof tx.readConversationTimeline === 'function') reply.outgoingHistory = true;
       if (alias !== null) reply.alias = alias;
+      if (identityConfirmed) reply.identityConfirmed = true;
       if (favorite) reply.favorite = true;
       if (hidden) reply.hidden = true;
       if (draft !== null) reply.draft = draft;
@@ -3622,7 +3629,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       if (operation === 'initialize') return { status: 'initialized' };
       const directory = operation === 'friends' || operation === 'requests' || operation === 'blocked';
       const relationship = operation === 'relationship-get' || operation === 'relationship-change';
-      const contactUpdate = operation === 'alias' || operation === 'favorite' || operation === 'hidden';
+      const contactUpdate = operation === 'alias' || operation === 'favorite' || operation === 'hidden' || operation === 'fingerprint';
       const resume = operation === 'resume';
       const conversation = operation === 'conversation' || resume;
       const search = operation === 'search';
@@ -3636,6 +3643,11 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       let onlineLease;
       if (contactUpdate) {
         page = await updateFriend(current.store, profileId, request.peerId, epoch, async (tx, pairs, pair) => {
+          if (operation === 'fingerprint') {
+            if (request.fingerprint !== null && request.fingerprint !== request.peerId) return { status: 'mismatch' };
+            await pairs.writeIdentityConfirmationFromTransaction(tx, profileId, request.peerId, request.fingerprint);
+            return { status: 'updated', identityConfirmed: request.fingerprint !== null };
+          }
           if (operation === 'favorite') {
             await pairs.writeFavoriteFromTransaction(tx, profileId, request.peerId, request.favorite);
             return { status: 'updated', favorite: request.favorite };
@@ -3920,7 +3932,9 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     let request;
     if (operation === 'initialize' || operation === 'resume') request = { peerId: null, cursor: null };
     else if (operation === 'badge-store') request = { cursor: null, canRead: input };
-    else if (operation === 'alias' || operation === 'favorite' || operation === 'hidden') request = readContactUpdate(input, operation);
+    else if (operation === 'alias' || operation === 'favorite' || operation === 'hidden' || operation === 'fingerprint') {
+      request = readContactUpdate(input, operation);
+    }
     else if (operation === 'draft') request = readDraftRequest(input);
     else if (operation === 'delivery-status') request = readDeliveryStatusRequest(input);
     else if (operation === 'conversation-updates') request = readConversationUpdateRequest(input);
@@ -4490,6 +4504,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       (active?.operation === 'search' && operation !== 'search') ||
       (active?.operation === 'bookmarks' && operation !== 'bookmarks') ||
       (active?.operation === 'clear' && operation !== 'clear') ||
+      (active?.operation === 'fingerprint' && operation === 'conversation') ||
       active?.operation === 'delivery-status' || active?.operation === 'conversation-updates' ||
       active?.operation === 'draft' || Boolean(pendingDraft);
   }
@@ -4570,6 +4585,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     markConversationRead: token => read(token, 'mark'),
     friends: input => read(input, 'friends'),
     setContactAlias: input => read(input, 'alias'),
+    setContactIdentityConfirmation: input => read(input, 'fingerprint'),
     setContactFavorite: input => read(input, 'favorite'),
     setContactHidden: input => read(input, 'hidden'),
     saveConversationDraft: input => read(input, 'draft'),
@@ -4664,6 +4680,7 @@ function registerFriendsHistoryIPC({ ipcMain, authorized, history, clipboard, ca
     ['friends-conversation-updates', 'readConversationUpdates', 1],
     ['friends-contacts-list', 'friends', 1],
     ['friends-contact-alias-set', 'setContactAlias', 1],
+    ['friends-contact-identity-confirmation-set', 'setContactIdentityConfirmation', 1],
     ['friends-contact-favorite-set', 'setContactFavorite', 1],
     ['friends-contact-hidden-set', 'setContactHidden', 1],
     ['friends-requests-list', 'requests', 1],
@@ -4679,7 +4696,7 @@ function registerFriendsHistoryIPC({ ipcMain, authorized, history, clipboard, ca
       const mayReply = history.guardReply();
       const result = await history[method](...args);
       authorized(event);
-      if (['ready', 'initialized', 'none', 'updated', 'marked', 'saved', 'superseded', 'removed', 'cleared', 'queued', 'recovered', 'retry-ready',
+      if (['ready', 'initialized', 'none', 'updated', 'mismatch', 'marked', 'saved', 'superseded', 'removed', 'cleared', 'queued', 'recovered', 'retry-ready',
         'temporary-devices-unavailable']
         .includes(result.status) && !mayReply()) {
         return { status: 'locked' };

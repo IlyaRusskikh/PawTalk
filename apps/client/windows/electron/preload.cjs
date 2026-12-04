@@ -168,6 +168,8 @@ contextBridge.exposeInMainWorld('desktop', {
   resumeFriendsConversation: () => ipcRenderer.invoke('friends-conversation-resume'),
   markFriendsConversationRead: token => ipcRenderer.invoke('friends-conversation-mark-read', token),
   setFriendsContactAlias: (peerId, alias) => ipcRenderer.invoke('friends-contact-alias-set', { peerId, alias }),
+  setFriendsContactIdentityConfirmation: (peerId, fingerprint) =>
+    ipcRenderer.invoke('friends-contact-identity-confirmation-set', { peerId, fingerprint }),
   setFriendsContactFavorite: (peerId, favorite) => ipcRenderer.invoke('friends-contact-favorite-set', { peerId, favorite }),
   setFriendsContactHidden: (peerId, hidden) => ipcRenderer.invoke('friends-contact-hidden-set', { peerId, hidden }),
   saveFriendsDraft: (peerId, text, token) => ipcRenderer.invoke('friends-conversation-draft-save', { peerId, text, token }),

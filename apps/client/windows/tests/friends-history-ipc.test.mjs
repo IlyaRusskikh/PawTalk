@@ -28,6 +28,7 @@ const deliveryChannel = 'friends-conversation-delivery-status';
 const updatesChannel = 'friends-conversation-updates';
 const contactsChannel = 'friends-contacts-list';
 const aliasChannel = 'friends-contact-alias-set';
+const identityConfirmationChannel = 'friends-contact-identity-confirmation-set';
 const favoriteChannel = 'friends-contact-favorite-set';
 const hiddenChannel = 'friends-contact-hidden-set';
 const requestsChannel = 'friends-requests-list';
@@ -78,6 +79,7 @@ function fixture(read = async () => page, mayReply = () => true,
   const directories = [];
   const conversations = [];
   const aliasRequests = [];
+  const identityConfirmationRequests = [];
   const favoriteRequests = [];
   const hiddenRequests = [];
   const notificationRequests = [];
@@ -182,6 +184,12 @@ function fixture(read = async () => page, mayReply = () => true,
         aliasRequests.push(args);
         return { status: 'updated', alias: args[0].alias };
       },
+      async setContactIdentityConfirmation(...args) {
+        identityConfirmationRequests.push(args);
+        const { peerId, fingerprint } = args[0];
+        if (fingerprint !== null && fingerprint !== peerId) return { status: 'mismatch' };
+        return { status: 'updated', identityConfirmed: fingerprint !== null };
+      },
       async setContactFavorite(...args) {
         favoriteRequests.push(args);
         return { status: 'updated', favorite: args[0].favorite };
@@ -253,7 +261,7 @@ function fixture(read = async () => page, mayReply = () => true,
   assert.deepEqual([...handlers.keys()], [channel, searchChannel, removeChannel, clearChannel, bookmarkSetChannel, bookmarkListChannel,
     notificationGetChannel, notificationSetChannel, receiptPreferencesGetChannel, receiptPreferencesSetChannel, listChannel, openChannel,
     resumeChannel, markChannel, draftChannel, sendChannel, interactiveChannel, createInteractiveChannel, deliveryChannel, updatesChannel,
-    contactsChannel, aliasChannel, favoriteChannel, hiddenChannel,
+    contactsChannel, aliasChannel, identityConfirmationChannel, favoriteChannel, hiddenChannel,
     requestsChannel, resolveRequestChannel, blockedChannel, relationshipGetChannel, relationshipChangeChannel,
     initializeChannel, 'friends-relay-candidates-list', 'friends-relay-candidate-check', 'friends-relay-candidate-offer', linkPreviewChannel,
     'friends-relay-candidate-confirm',
@@ -269,7 +277,7 @@ function fixture(read = async () => page, mayReply = () => true,
   const handler = handlers.get(channel);
   return {
     event, reads, searches, removals, clears, bookmarks, lists, starts, checks, denied, directories, conversations,
-    aliasRequests, favoriteRequests, hiddenRequests, notificationRequests, relationships, clipboardWrites,
+    aliasRequests, identityConfirmationRequests, favoriteRequests, hiddenRequests, notificationRequests, relationships, clipboardWrites,
     interactive: (...args) => handlers.get(interactiveChannel)(event, ...args),
     createInteractive: (...args) => handlers.get(createInteractiveChannel)(event, ...args),
     alternateList: (...args) => handlers.get(alternateDevicesChannel)(event, ...args),
@@ -309,6 +317,7 @@ function fixture(read = async () => page, mayReply = () => true,
     getReceiptPreferences: (...args) => handlers.get(receiptPreferencesGetChannel)(event, ...args),
     setReceiptPreferences: (...args) => handlers.get(receiptPreferencesSetChannel)(event, ...args),
     setAlias: (...args) => Promise.resolve().then(() => handlers.get(aliasChannel)(event, ...args)),
+    setIdentityConfirmation: (...args) => handlers.get(identityConfirmationChannel)(event, ...args),
     setFavorite: (...args) => Promise.resolve().then(() => handlers.get(favoriteChannel)(event, ...args)),
     setHidden: (...args) => Promise.resolve().then(() => handlers.get(hiddenChannel)(event, ...args)),
     open: (...args) => Promise.resolve().then(() => handlers.get(openChannel)(event, ...args)),
@@ -1072,6 +1081,20 @@ test('contact alias IPC checks one argument and suppresses the private alias aft
   assert.deepEqual(await setAlias(input), { status: 'locked' });
   assert.deepEqual(aliasRequests, [[input], [input]]);
   assert.deepEqual(checks, Array(6).fill(true));
+});
+
+test('contact identity confirmation IPC fences the exact request and its reply', async () => {
+  let allowed = true;
+  const { setIdentityConfirmation, identityConfirmationRequests, checks } = fixture(async () => page, () => allowed);
+  const input = { peerId: request.peerId, fingerprint: request.peerId };
+  const mismatch = { ...input, fingerprint: '0'.repeat(64) };
+  assert.deepEqual(await setIdentityConfirmation(input, undefined), { status: 'invalid-request' });
+  assert.deepEqual(await setIdentityConfirmation(input), { status: 'updated', identityConfirmed: true });
+  assert.deepEqual(await setIdentityConfirmation(mismatch), { status: 'mismatch' });
+  allowed = false;
+  assert.deepEqual(await setIdentityConfirmation(mismatch), { status: 'locked' });
+  assert.deepEqual(identityConfirmationRequests, [[input], [mismatch], [mismatch]]);
+  assert.deepEqual(checks, Array(7).fill(true));
 });
 
 test('contact favorite IPC authorizes the single request and suppresses the update result after revocation', async () => {

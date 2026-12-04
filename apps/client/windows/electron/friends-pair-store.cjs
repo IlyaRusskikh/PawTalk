@@ -7,6 +7,7 @@ const { isValidDMFriendshipState } = require('../../../../shared/dm-friendship.m
 const version = 1;
 const namespace = 'friends-pair';
 const aliasNamespace = 'friends-contact-alias';
+const identityConfirmationNamespace = 'friends-contact-verification';
 const favoriteNamespace = 'friends-contact-favorite';
 const favoriteRecord = Buffer.from([1]);
 const hiddenNamespace = 'friends-contact-hidden';
@@ -159,6 +160,20 @@ class FriendsPairStore {
     if (alias === undefined || normalizeContactAlias(alias) !== alias) throw new Error('Invalid Friends contact alias');
     if (alias === null) await tx.removeState(aliasNamespace, key);
     else await tx.putState(aliasNamespace, key, Buffer.from(alias, 'utf8'));
+  }
+
+  async readIdentityConfirmationFromTransaction(tx, local, peer) {
+    const record = await tx.getState(identityConfirmationNamespace, this.#key(local, peer));
+    return Buffer.isBuffer(record) && record.equals(Buffer.from(peer, 'hex'));
+  }
+
+  async writeIdentityConfirmationFromTransaction(tx, local, peer, fingerprint) {
+    const key = this.#key(local, peer);
+    if (fingerprint === null) await tx.removeState(identityConfirmationNamespace, key);
+    else {
+      if (fingerprint !== peer) throw invalidPair();
+      await tx.putState(identityConfirmationNamespace, key, Buffer.from(fingerprint, 'hex'));
+    }
   }
 
   async readFavoriteFromTransaction(tx, local, peer) {

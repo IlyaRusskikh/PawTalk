@@ -197,6 +197,7 @@ type FriendsOpenConversationPage = (Extract<FriendsHistoryPage, { status: 'ready
   canSharePins?: true;
   canReadSharedPins?: true;
   profileExchange?: true;
+  identityConfirmed?: true;
   deliveryToken?: string;
   updateCursor?: string;
 })
@@ -204,6 +205,8 @@ type FriendsOpenConversationPage = (Extract<FriendsHistoryPage, { status: 'ready
 type FriendsConversationReadResult = { status: 'marked' } | Exclude<FriendsHistoryPage, { status: 'ready' }> | { status: 'none' };
 type FriendsContactAliasResult = { status: 'updated'; alias: string | null }
   | Exclude<FriendsHistoryPage, { status: 'ready' }> | { status: 'none' };
+type FriendsContactIdentityConfirmationResult = { status: 'updated'; identityConfirmed: boolean }
+  | Exclude<FriendsHistoryPage, { status: 'ready' }> | { status: 'none' | 'mismatch' };
 type FriendsContactFavoriteResult = { status: 'updated'; favorite: boolean }
   | Exclude<FriendsHistoryPage, { status: 'ready' }> | { status: 'none' };
 type FriendsContactHiddenResult = { status: 'updated'; hidden: boolean }
@@ -400,6 +403,7 @@ interface Window {
     resumeFriendsConversation?(): Promise<FriendsOpenConversationPage>;
     markFriendsConversationRead?(token: string): Promise<FriendsConversationReadResult>;
     setFriendsContactAlias?(peerId: string, alias: string | null): Promise<FriendsContactAliasResult>;
+    setFriendsContactIdentityConfirmation?(peerId: string, fingerprint: string | null): Promise<FriendsContactIdentityConfirmationResult>;
     setFriendsContactFavorite?(peerId: string, favorite: boolean): Promise<FriendsContactFavoriteResult>;
     setFriendsContactHidden?(peerId: string, hidden: boolean): Promise<FriendsContactHiddenResult>;
     saveFriendsDraft?(peerId: string, text: string, token: string): Promise<FriendsDraftSaveResult>;

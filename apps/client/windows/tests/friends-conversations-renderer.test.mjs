@@ -242,12 +242,13 @@ async function run() {
   window.desktop.listFriendsContacts = (...args) => deferred(contacts, args);
   window.desktop.openFriendsConversation = (...args) => deferred(opens, args);
   window.desktop.resumeFriendsConversation = (...args) => deferred(resumes, args);
-  function showPage(page) {
+  function showPage(page, options = {}) {
     root.render(createElement(FriendsProfile, {
       ...getFriendsProfileAccess(), page, railSearchHost: document.getElementById('paw-search-rail'),
       onOpenFriends: () => showPage('friends'),
       onOpenRelayNodes: () => showPage('relay-nodes'), onLeaveRelayNodes: () => showPage('friends'),
       onCreated() { throw new Error('Unexpected profile creation'); },
+      ...options,
     }));
   }
   const directoryPage = peer => ({ status:'ready', rows:[{ peerId:peer }], nextCursor:null });
@@ -731,6 +732,8 @@ async function run() {
     return request(aliases, index, [peerId, value]);
   }
   window.desktop.setFriendsContactAlias = (...args) => deferred(aliases, args);
+  const identityReviews = [];
+  window.desktop.setFriendsContactIdentityConfirmation = (...args) => deferred(identityReviews, args);
   async function enterFriends(rows, resume = { status:'none' }, nextCursor = null) {
     showPage('profile');
     await until(() => shown('Личный профиль PawTalk'), 'Previous private view did not unmount');
@@ -756,6 +759,41 @@ async function run() {
   }
 
   await enterConfirmed(originalAlias);
+  await click('Сверить отпечаток');
+  check(shown('До независимой сверки возможна подмена'), 'Fingerprint review omitted first-contact warning');
+  const fingerprint = await until(aliasField, 'Fingerprint input did not open');
+  const wrongFingerprint = (peerId[0] === 'a' ? 'b' : 'a') + peerId.slice(1);
+  enterAlias(fingerprint, wrongFingerprint);
+  (await until(() => editorButton('Подтвердить сверку'), 'Missing verification action')).click();
+  (await request(identityReviews, 0, [peerId, wrongFingerprint])).resolve({ status:'mismatch' });
+  await until(() => shown('Отпечатки не совпадают.'), 'The mismatch did not stay visible');
+  enterAlias(fingerprint, peerId.toUpperCase());
+  (await until(() => editorButton('Подтвердить сверку'), 'Verification action did not recover')).click();
+  (await request(identityReviews, 1, [peerId, peerId])).resolve({ status:'updated', identityConfirmed:true });
+  await until(() => !dialog() && document.activeElement === button('Отпечаток сверен'),
+    'Successful verification did not restore focus');
+  await click('Отпечаток сверен');
+  (await until(() => editorButton('Снять подтверждение сверки'), 'Missing clear verification action')).click();
+  (await request(identityReviews, 2, [peerId, null])).resolve({ status:'updated', identityConfirmed:false });
+  await until(() => !dialog() && button('Сверить отпечаток'), 'Clearing the mark left verification visible');
+
+  await click('Сверить отпечаток');
+  enterAlias(await until(aliasField, 'Review did not reopen'), peerId);
+  (await until(() => editorButton('Подтвердить сверку'), 'Missing verification action')).click();
+  const lateVerification = await request(identityReviews, 3, [peerId, peerId]);
+  const verificationNotificationOpen = opens.length;
+  showPage('friends', { notificationTarget: { peerId: secondPeer, messageId: '4'.repeat(64) },
+    onNotificationHandled: () => showPage('friends') });
+  (await request(opens, verificationNotificationOpen, [secondPeer, null])).resolve({
+    status:'ready', peerId:secondPeer, items:[], nextCursor:null,
+  });
+  await until(() => !dialog() && shown(secondPeer), 'New conversation retained the previous fingerprint review');
+  lateVerification.resolve({ status:'updated', identityConfirmed:true });
+  await delay(25);
+  check(!dialog() && !button('Отпечаток сверен') && button('Сверить отпечаток'),
+    'Late verification marked the other conversation');
+  await enterConfirmed(originalAlias);
+
   const field = await beginAliasEdit();
   check(field.value === originalAlias, 'Editor did not open with the selected contact alias');
   const updatedAlias = 'Private renamed contact';

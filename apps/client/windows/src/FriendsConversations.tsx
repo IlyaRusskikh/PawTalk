@@ -33,6 +33,7 @@ export type FriendsHistoryAccess = {
   resume?(): Promise<FriendsOpenConversationPage>;
   markRead?: NonNullable<NonNullable<Window['desktop']>['markFriendsConversationRead']>;
   setAlias?: NonNullable<NonNullable<Window['desktop']>['setFriendsContactAlias']>;
+  setIdentityConfirmation?: NonNullable<NonNullable<Window['desktop']>['setFriendsContactIdentityConfirmation']>;
   setFavorite?: NonNullable<NonNullable<Window['desktop']>['setFriendsContactFavorite']>;
   setHidden?: NonNullable<NonNullable<Window['desktop']>['setFriendsContactHidden']>;
   saveDraft?: NonNullable<NonNullable<Window['desktop']>['saveFriendsDraft']>;
@@ -104,6 +105,7 @@ type HistoryView = Page & {
   canSharePins?: true;
   canReadSharedPins?: true;
   profileExchange?: true;
+  identityConfirmed?: true;
   acceptanceQueued?: true;
   deliveryToken?: string;
   updateCursor?: string;
@@ -381,6 +383,7 @@ function updatedHistory(previous: HistoryView, page: Extract<FriendsHistoryPage,
     canSharePins: firstPage ? confirmed?.canSharePins : previous.canSharePins,
     canReadSharedPins: firstPage ? confirmed?.canReadSharedPins : previous.canReadSharedPins,
     profileExchange: firstPage ? confirmed?.profileExchange : previous.profileExchange,
+    identityConfirmed: firstPage ? confirmed?.identityConfirmed : previous.identityConfirmed,
     deliveryToken: firstPage ? confirmed?.deliveryToken : previous.deliveryToken,
     updateCursor: firstPage ? confirmed?.updateCursor : previous.updateCursor,
     awaitingTimeline: firstPage ? undefined : previous.awaitingTimeline,
@@ -403,7 +406,7 @@ type RelayDiagnosticsScope = {
 };
 type PeerProfileScope = { peerId: string; epoch: number; trigger: HTMLButtonElement };
 
-export function FriendsConversations({ list, read, open, resume, markRead, setAlias, setFavorite, setHidden, saveDraft, send, alternateDevices, alternateInvitations, alternateSend, standbySend, readDelivery,
+export function FriendsConversations({ list, read, open, resume, markRead, setAlias, setIdentityConfirmation, setFavorite, setHidden, saveDraft, send, alternateDevices, alternateInvitations, alternateSend, standbySend, readDelivery,
   readUpdates, readRelayDiagnostics, onActivity, search, actOnInteractiveMessage, createInteractiveMessage,
   removeMessage, clearHistory, copyText, saveAttachment, previewAttachment, downloadAttachment, queueAttachment, gallery, retryAttachment, retryText, restorePendingTextDraft, mutateText,
   setBookmark, listBookmarks, setSharedPin, readSharedPins, listSharedPins,
@@ -435,6 +438,12 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
   const [writingConversation, setWritingConversation] = useState(false);
   const [preferenceError, setPreferenceError] = useState<ConversationPreference | null>(null);
   const [aliasEditor, setAliasEditor] = useState<AliasEditor | null>(null);
+  const [identityReview, setIdentityReview] = useState<{
+    peerId: string; fingerprint: string; status: 'editing' | 'saving' | 'mismatch' | 'error';
+  }>();
+  const identityReviewTrigger = useRef<HTMLButtonElement>(null);
+  const identityReviewInput = useRef<HTMLInputElement>(null);
+  const restoreIdentityReviewFocus = useRef(false);
   const [searchDialog, setSearchDialog] = useState<{ peerId: string | null } | null>(null);
   const [removal, setRemoval] = useState<Removal | null>(null);
   const [textMutation, setTextMutation] = useState<{ token: string; messageId: string; action: 'edit' | 'delete'; text: string; failed?: true }>();
@@ -699,6 +708,8 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
       relationshipTrigger.current = null;
       setCheckingResume(false);
       setAliasEditor(null);
+      restoreIdentityReviewFocus.current = false;
+      setIdentityReview(undefined);
       setPreferenceError(null);
       setSearchDialog(null);
       setRemoval(null);
@@ -759,6 +770,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
               attachmentToken: page.attachmentToken,
               canSendGallery: page.canSendGallery,
               canReply: page.canReply, deliveryToken: page.deliveryToken, profileExchange: page.profileExchange,
+              identityConfirmed: page.identityConfirmed,
               canMutateText: page.canMutateText,
               canSharePins: page.canSharePins,
               canReadSharedPins: page.canReadSharedPins,
@@ -800,6 +812,16 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
       aliasTrigger.current = null;
     }
   }, [editingAlias]);
+
+  const reviewingIdentity = Boolean(identityReview);
+  useEffect(() => {
+    if (reviewingIdentity) identityReviewInput.current?.focus();
+    else {
+      if (restoreIdentityReviewFocus.current) identityReviewTrigger.current?.focus();
+      restoreIdentityReviewFocus.current = false;
+      identityReviewTrigger.current = null;
+    }
+  }, [reviewingIdentity]);
 
   useEffect(() => {
     if (searchOpen) return;
@@ -996,6 +1018,8 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
     restoreNotificationsFocus.current = false;
     restoreRelationshipFocus.current = false;
     setAliasEditor(null);
+    restoreIdentityReviewFocus.current = false;
+    setIdentityReview(undefined);
     setPreferenceError(null);
     setSearchDialog(null);
     setRemoval(null);
@@ -1182,7 +1206,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
   }, [close, onActivity, readUpdates, updatePeer, updateToken]);
 
   useEffect(() => {
-    if (!markRead || writingConversation || editingAlias || searchOpen || searching || removalOpen || bookmarksOpen || pinListOpen || notificationsOpen || deliveryId || relationshipAction ||
+    if (!markRead || writingConversation || editingAlias || identityReview || searchOpen || searching || removalOpen || bookmarksOpen || pinListOpen || notificationsOpen || deliveryId || relationshipAction ||
         view?.kind !== 'conversation' || view.status !== 'ready' ||
         !view.readToken || view.unreadFrom === undefined || !view.items.some(item => item.sequence === view.unreadFrom)) return;
     const currentView = view;
@@ -1224,7 +1248,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
       if (frame !== undefined) cancelAnimationFrame(frame);
       scroller?.removeEventListener('scroll', scheduleRead);
     };
-  }, [bookmarksOpen, close, deliveryId, editingAlias, markRead, notificationsOpen, pinListOpen, relationshipAction, removalOpen, searchOpen, searching, view, writingConversation]);
+  }, [bookmarksOpen, close, deliveryId, editingAlias, identityReview, markRead, notificationsOpen, pinListOpen, relationshipAction, removalOpen, searchOpen, searching, view, writingConversation]);
 
   async function load(next: View, provision?: FriendsHistoryAccess['initialize']) {
     if (pending.current || writeInFlight.current || searchInFlight.current || document.hidden || !document.hasFocus()) return;
@@ -1234,6 +1258,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
     clearGallery();
     pending.current = true;
     const current = ++request.current;
+    setIdentityReview(undefined);
     setImmediateRemovalError(false);
     setMessageMenu(null);
     setCopyError(false);
@@ -1358,6 +1383,35 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
   function closeAlias() {
     restoreAliasFocus.current = true;
     setAliasEditor(null);
+  }
+
+  function closeIdentityReview() {
+    restoreIdentityReviewFocus.current = true;
+    setIdentityReview(undefined);
+  }
+
+  async function saveIdentityReview(fingerprint: string | null) {
+    if (!setIdentityConfirmation || !identityReview || identityReview.status === 'saving' || view?.kind !== 'conversation' ||
+        view.status !== 'ready' || identityReview.peerId !== view.peerId || pending.current || writeInFlight.current ||
+        searchInFlight.current || document.hidden || !document.hasFocus()) return;
+    const revision = request.current;
+    const { peerId } = view;
+    const isCurrent = () => revision === request.current && !document.hidden && document.hasFocus();
+    setIdentityReview({ ...identityReview, status: 'saving' });
+    try {
+      const result = await setIdentityConfirmation(peerId, fingerprint);
+      if (!isCurrent()) return;
+      if (result.status === 'locked') { close(); return; }
+      if (result.status === 'updated') {
+        setView(current => current?.kind === 'conversation' && current.peerId === peerId
+          ? { ...current, identityConfirmed: result.identityConfirmed ? true : undefined } : current);
+        closeIdentityReview();
+        return;
+      }
+      setIdentityReview({ ...identityReview, status: result.status === 'mismatch' ? 'mismatch' : 'error' });
+    } catch {
+      if (isCurrent()) setIdentityReview({ ...identityReview, status: 'error' });
+    }
   }
 
   async function saveAlias(value: string | null) {
@@ -2523,6 +2577,14 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
             <Button type="button" className="friends-peer-profile-open" aria-haspopup="dialog"
               aria-disabled={writingConversation || searching || undefined}
               onClick={event => openPeerProfile(event.currentTarget)}>{t('Профиль друга')}</Button>}
+          {view.kind === 'conversation' && view.status === 'ready' && setIdentityConfirmation &&
+            <Button type="button" aria-haspopup="dialog"
+              aria-disabled={writingConversation || searching || undefined} onClick={event => {
+                if (!pending.current && !writeInFlight.current && !searchInFlight.current && !document.hidden && document.hasFocus()) {
+                  identityReviewTrigger.current = event.currentTarget;
+                  setIdentityReview({ peerId: view.peerId, fingerprint: '', status: 'editing' });
+                }
+              }}>{t(view.identityConfirmed ? 'Отпечаток сверен' : 'Сверить отпечаток')}</Button>}
           {view.kind !== 'list' && view.status === 'ready' && search &&
             <Button type="button" aria-haspopup="dialog" aria-disabled={writingConversation || searching || undefined}
               onClick={event => openSearch(event.currentTarget, view.peerId)}>{t('Поиск в диалоге')}</Button>}
@@ -2888,6 +2950,34 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
           onPosted={() => {}} onClose={() => setInteractiveEditor(current => current === editor ? undefined : current)}/>}
         {deliveryMessage && view.kind === 'conversation' && <FriendsDeliveryDialog message={deliveryMessage}
           peer={view.alias ?? view.peerId} onClose={() => setDeliveryId(null)}/>}
+        {view.kind === 'conversation' && view.status === 'ready' && identityReview?.peerId === view.peerId && <Modal title={t('Сверка отпечатка друга')}
+          onClose={() => { if (identityReview.status !== 'saving') closeIdentityReview(); }}
+          error={identityReview.status === 'mismatch' ? t('Отпечатки не совпадают.') :
+            identityReview.status === 'error' ? t('Не удалось сохранить результат сверки.') : undefined}>
+          <form aria-busy={identityReview.status === 'saving' || undefined} onSubmit={event => {
+            event.preventDefault();
+            const fingerprint = identityReview.fingerprint.trim().toLowerCase();
+            if (/^[a-f0-9]{64}$/.test(fingerprint)) void saveIdentityReview(fingerprint);
+          }}>
+            <p>{t('Отпечаток в сохранённом профиле друга')}</p>
+            <p className="friends-conversations-peer"><bdi>{view.peerId}</bdi></p>
+            <p>{t(view.identityConfirmed ? 'Отпечаток уже сверен на этом устройстве.' :
+              'PawTalk запомнил ключ при первом контакте. До независимой сверки возможна подмена при первом знакомстве.')}</p>
+            <p>{t('Попросите друга скопировать ID из своего профиля PawTalk и сообщить его вам по другому каналу.')}</p>
+            <label>{t('Отпечаток, полученный от друга по другому каналу')}
+              <input ref={identityReviewInput} dir="ltr" value={identityReview.fingerprint} autoComplete="off" spellCheck={false} maxLength={128}
+                readOnly={identityReview.status === 'saving'}
+                onChange={event => setIdentityReview({ ...identityReview, fingerprint: event.target.value, status: 'editing' })}/>
+            </label>
+            <div className="modal-actions">
+              {view.identityConfirmed && <Button type="button" disabled={identityReview.status === 'saving'}
+                onClick={() => void saveIdentityReview(null)}>{t('Снять подтверждение сверки')}</Button>}
+              <Button type="button" disabled={identityReview.status === 'saving'} onClick={closeIdentityReview}>{t('Закрыть')}</Button>
+              <Button type="submit" variant="primary" disabled={identityReview.status === 'saving' ||
+                !/^[a-fA-F0-9]{64}$/.test(identityReview.fingerprint.trim())}>{t('Подтвердить сверку')}</Button>
+            </div>
+          </form>
+        </Modal>}
         {view.kind === 'conversation' && aliasEditor &&
           <Modal title={t('Изменить псевдоним')}
             error={aliasEditor.status === 'error' ? t('Не удалось сохранить псевдоним. Попробуйте ещё раз.') : undefined}
