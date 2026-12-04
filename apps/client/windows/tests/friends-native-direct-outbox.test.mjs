@@ -15,6 +15,9 @@ import identity from '../electron/friends-root-public.cjs';
 import binding from '../electron/dm-signal-binding.cjs';
 import transactional from '../electron/dm-transactional-state.cjs';
 import pendingText from '../electron/friends-pending-text.cjs';
+import ownSharedUnpinJobs from '../electron/friends-own-shared-unpin-jobs.cjs';
+import acceptedEpisode from '../electron/friends-accepted-episode.cjs';
+import sharedPinState from '../electron/dm-shared-pin-state.cjs';
 import { temporarySiblingSignalState } from '../electron/friends-temporary-sibling-signal.cjs';
 
 const { createNativeFriendsDirectOutbox, readTemporaryTextPacketBindingFromTransaction } = directOutbox;
@@ -58,9 +61,10 @@ class Record {
 }
 
 async function fixture(t, { withSession = true, packetType = 2, expiresAtMs = baseTime + 40_000, multi = false, missingSiblingSession = false,
-  fileRecovery = false, native, temporary = false } = {}) {
+  fileRecovery = false, native, temporary = false, sharedPin = false } = {}) {
   let saved = new Map();
   let pending;
+  let failUnpinWrite = false;
   const directory = native && await fs.mkdtemp(path.join(os.tmpdir(), 'pawtalk-file-recovery-outbox-'));
   const open = mode => new DMTransactionalState(native ? native.open(path.join(directory, 'messenger.db'), Buffer.alloc(32, 18), mode) : {
     begin() { pending = new Map(saved); },
@@ -68,6 +72,7 @@ async function fixture(t, { withSession = true, packetType = 2, expiresAtMs = ba
     rollback() { pending = undefined; },
     get(key) { return pending.has(key) ? Buffer.from(pending.get(key)) : null; },
     put(key, value, insertOnly) {
+      if (failUnpinWrite && key === 'state.friends-own-shared-unpin-jobs.' + profileId) throw new Error('test shared-unpin write failure');
       assert(!insertOnly || !pending.has(key));
       pending.set(key, Buffer.from(value));
     },
@@ -109,7 +114,8 @@ async function fixture(t, { withSession = true, packetType = 2, expiresAtMs = ba
 
   const controller = new AbortController();
   const state = { revision: 1, peerDeviceId, pin: pin.toString('base64url'), time: baseTime, current: true, dropBeforeCommit: false,
-    routeBinding: { digest: id('9'), sendRevision: 17, receiveRevision: 18 }, ...(temporary && { temporaryRoom }) };
+    routeBinding: { digest: id('9'), sendRevision: 17, receiveRevision: 18 }, ...(temporary && { temporaryRoom }),
+    ...(sharedPin && { sharedPinEvents: [] }) };
   const mailbox = {};
   let held = false;
   const api = {
@@ -134,6 +140,13 @@ async function fixture(t, { withSession = true, packetType = 2, expiresAtMs = ba
         assert.deepEqual(decoded, { version: 1, kind: 'friends-file-recovery', ...address, envelopeId: decoded.envelopeId,
           originalEnvelopeId: original.envelopeId, messageId, manifestDigest: recoverySource.manifestDigest,
           expiresAtMs: Math.min(baseTime + textTTL, expiresAtMs) });
+      } else if (sharedPin) {
+        assert.equal(decoded.kind, 'friends-shared-pin');
+        assert.equal(decoded.messageId, messageId);
+        assert.equal(decoded.authorProfileId, peerId);
+        assert.equal(decoded.recipientDeviceId, target);
+        assert.equal(decoded.actorDeviceId, localDeviceId);
+        state.sharedPinEvents.push(decoded.eventId);
       } else {
         const temporaryPacket = temporary && !state.retrying;
         const temporaryBinding = multi ? guardedSet.targets.find(item => item.peerDeviceId === target) : state;
@@ -197,6 +210,7 @@ async function fixture(t, { withSession = true, packetType = 2, expiresAtMs = ba
   });
   return { stage, outbox, deps, input, store, get db() { return db; }, snapshot, pairs, mailbox, state, controller, acquireRoute, release, read, readSession,
     async reopen() { await db.close(); db = open('open'); },
+    failUnpinWrite(value) { failUnpinWrite = value; },
     guarded, guardedSet,
     encryptions: () => api.signalEncrypt.mock.callCount() };
 }
@@ -919,6 +933,97 @@ test('strict single recipient recognizes a committed compatibility copy without 
   assert.deepEqual(await stageStrictText(f), { status: 'already-staged' });
   assert.deepEqual(await f.read(), original);
   assert.equal(f.encryptions(), 1);
+});
+
+const ownUnpinApproval = Object.freeze({ category: 'shared-unpin', profileId, senderDeviceId: localDeviceId, recipientDeviceId: id('a'),
+  relayId: relayRoute.relayId, generationId: relayRoute.generationId, rosterHead: id('8'), approvalRevision: 1,
+  sendRevision: 31, receiveRevision: 32, expiresAtMs: baseTime + 5000 });
+const pinRoom = { profileId, peerId, deviceId: localDeviceId, friendSinceMs };
+const pinReference = { authorProfileId: peerId, messageId };
+
+async function prepareSharedPin(t, getApproval, native) {
+  const f = await fixture(t, { multi: true, sharedPin: true, native });
+  Object.assign(f.guardedSet, { route: relayRoute, localRosterHead: ownUnpinApproval.rosterHead });
+  await f.db.transaction(async tx => {
+    await tx.saveIncoming(original, { messageId, text: 'pin reference', digest: id('7'), receipt: Buffer.of(1) });
+    await tx.allowSharedPinTextReference({ ...pinRoom, ...pinReference });
+  });
+  const readApproval = t.mock.fn(async (tx, input) => {
+    assert.equal(typeof tx.getState, 'function');
+    assert.deepEqual(input, { profileId, senderDeviceId: localDeviceId, rosterHead: ownUnpinApproval.rosterHead, nowMs: f.state.time });
+    return getApproval();
+  });
+  const port = createNativeFriendsDirectOutbox({ ...f.deps, requireCompleteTextRoster: true, resolveTextRecipients: () => null,
+    withTextRecipients: f.guarded, sharedPins: { supportsPeer: () => true },
+    ...(getApproval && { ownSharedUnpins: { readApproval } }) });
+  const run = pinned => port.stageSharedPin({ ...f.input, direction: 'incoming', pinned });
+  const jobs = (approval = ownUnpinApproval) => f.db.transaction(tx =>
+    ownSharedUnpinJobs.listOwnSharedUnpinJobsFromTransaction(tx, { approval, nowMs: f.state.time }));
+  const winner = () => f.db.transaction(tx => sharedPinState.readSharedPinWinner(tx, pinRoom, pinReference));
+  assert.deepEqual(await run(true), { status: 'staged' });
+  assert.equal(readApproval.mock.callCount(), 0, 'pinning is outside the approved category');
+  return { f, run, jobs, winner, readApproval };
+}
+
+test('ordinary peer unpin stays available without current exact own-device category approval', async t => {
+  for (const getApproval of [undefined, () => null, () => ({ ...ownUnpinApproval, category: 'history' }),
+    () => ({ ...ownUnpinApproval, rosterHead: id('9') }), () => ({ ...ownUnpinApproval, expiresAtMs: baseTime })]) {
+    const { run, jobs, winner } = await prepareSharedPin(t, getApproval);
+    assert.deepEqual(await run(false), { status: 'staged' });
+    assert.equal((await winner()).pinned, false);
+    assert.deepEqual(await jobs(), []);
+  }
+});
+
+test('approved shared-unpin job, event and all peer packets commit and retry together', async t => {
+  const { f, run, jobs, winner, readApproval } = await prepareSharedPin(t, () => ownUnpinApproval);
+  const pinned = await winner();
+  const before = await listCopies(f);
+  f.failUnpinWrite(true);
+  assert.deepEqual(await run(false), { status: 'unavailable' });
+  assert.deepEqual(await winner(), pinned);
+  assert.deepEqual(await listCopies(f), before);
+  assert.deepEqual(await jobs(), []);
+  const failedEvent = f.state.sharedPinEvents.at(-1);
+  f.failUnpinWrite(false);
+  assert.deepEqual(await run(false), { status: 'staged' });
+  const [unpin] = await jobs();
+  assert.deepEqual(unpin, {
+    approval: ownUnpinApproval, peerId, episodeId: acceptedEpisode.acceptedFriendsEpisode(f.snapshot.pair, profileId, peerId),
+    friendSinceMs, pairRevision: f.snapshot.pair.revision, ...pinReference, eventId: failedEvent,
+    operationId: unpin.operationId, createdAtMs: baseTime, expiresAtMs: ownUnpinApproval.expiresAtMs,
+  });
+  assert.match(unpin.operationId, /^[0-9a-f]{32}$/);
+  assert.equal((await winner()).eventId, failedEvent);
+  assert.equal((await listCopies(f)).items.length, before.items.length + 2);
+  const committedCopies = await listCopies(f);
+  await f.reopen();
+  assert.deepEqual(await run(false), { status: 'unchanged' });
+  assert.equal(readApproval.mock.callCount(), 2);
+  assert.deepEqual(await jobs(), [unpin]);
+  assert.deepEqual(await listCopies(f), committedCopies);
+  assert.deepEqual(await jobs({ ...ownUnpinApproval, approvalRevision: 2 }), []);
+  assert.deepEqual(await jobs({ ...ownUnpinApproval, recipientDeviceId: id('b') }), []);
+  f.state.time = ownUnpinApproval.expiresAtMs;
+  assert.deepEqual(await jobs(), []);
+});
+
+test('native SQLCipher reopens the exact own-device unpin job after a guarded commit', { skip: !nativePath }, async t => {
+  const native = createRequire(import.meta.url)(path.resolve(nativePath));
+  const { f, run, jobs, winner } = await prepareSharedPin(t, () => ownUnpinApproval, native);
+  f.state.dropBeforeCommit = true;
+  assert.deepEqual(await run(false), { status: 'unavailable' });
+  assert.deepEqual(await jobs(), []);
+  assert.equal((await winner()).pinned, true);
+  f.state.current = true;
+  f.state.dropBeforeCommit = false;
+  assert.deepEqual(await run(false), { status: 'staged' });
+  const staged = await jobs();
+  assert.equal(staged.length, 1);
+  await f.reopen();
+  assert.deepEqual(await jobs(), staged);
+  assert.equal((await winner()).eventId, staged[0].eventId);
+  assert.deepEqual(await run(false), { status: 'unchanged' });
 });
 
 test('second-device failure, expiry or revocation rolls back every prepared copy', async t => {

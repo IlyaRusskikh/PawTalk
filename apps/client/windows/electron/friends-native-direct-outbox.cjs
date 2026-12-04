@@ -9,6 +9,7 @@ const { copyDMAddress } = require('./dm-message-delivery.cjs');
 const { readTextChange } = require('./dm-text-mutation.cjs');
 const { readSharedPinReference } = require('./dm-shared-pin.cjs');
 const { stageOwnSharedPin } = require('./dm-shared-pin-state.cjs');
+const { readCurrentOwnSharedUnpinApproval, enqueueOwnSharedUnpinJobFromTransaction } = require('./friends-own-shared-unpin-jobs.cjs');
 const { nativeInteractiveScope } = require('./friends-native-interactive-scope.cjs');
 const { readTemporaryIncomingRoom } = require('./friends-first-contact-inbox.cjs');
 const { retainTextRetryOrigin } = require('./dm-outgoing-history.cjs');
@@ -126,7 +127,7 @@ async function stageBoundPacket(tx, { address, routeBinding, temporaryRoom, reco
 }
 
 function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTextRecipients, withTextRecipients, textTTL, supportsFileRecovery,
-  textMutations, sharedPins,
+  textMutations, sharedPins, ownSharedUnpins,
   requireCompleteTextRoster = false, withPendingTextRoster, withAlternateSendTarget, enableStandbyText = false, temporaryRoute = false,
   prepareTemporarySiblingBootstrap, enableTemporaryPendingText = false, clock = Date.now }) {
   if (typeof api?.PublicKey?.deserialize !== 'function' || typeof devices?.get !== 'function' ||
@@ -136,6 +137,7 @@ function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTe
       (withTextRecipients !== undefined && typeof withTextRecipients !== 'function') ||
       (textMutations !== undefined && (typeof textMutations?.supportsPeer !== 'function' || !requireCompleteTextRoster || !withTextRecipients)) ||
       (sharedPins !== undefined && (typeof sharedPins?.supportsPeer !== 'function' || !requireCompleteTextRoster || !withTextRecipients)) ||
+      (ownSharedUnpins !== undefined && (!sharedPins || typeof ownSharedUnpins?.readApproval !== 'function')) ||
       (withPendingTextRoster !== undefined && (!requireCompleteTextRoster ||
         typeof withPendingTextRoster !== 'function' || typeof withTextRecipients !== 'function')) ||
       (prepareTemporarySiblingBootstrap !== undefined && (!temporaryRoute || typeof prepareTemporarySiblingBootstrap !== 'function')) ||
@@ -343,6 +345,25 @@ function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTe
           const staged = await stageBoundPacket(tx, { address, routeBinding, binding: mutationScope,
             sharedPin: { ...event, expiresAtMs }, requireCurrent, now: readClock });
           if (staged.status !== 'staged') throw new DirectOutboxAuthorityLost();
+        }
+        if (!pinned && ownSharedUnpins) {
+          const observedAt = readClock();
+          const source = { profileId, senderDeviceId: localDeviceId, rosterHead: scope.localRosterHead, nowMs: observedAt };
+          const approval = readCurrentOwnSharedUnpinApproval(await ownSharedUnpins.readApproval(tx, source), source);
+          if (approval) {
+            const pairs = new FriendsPairStore({ storage: store, localProfileId: profileId });
+            const pair = (await pairs.readPairFromTransaction(tx, profileId, peerId))?.pair;
+            if (pair?.revision !== expectedPairRevision || pair.friendSinceMs !== friendSinceMs || pair.changedAtMs > observedAt) {
+              throw new DirectOutboxAuthorityLost();
+            }
+            try {
+              const job = await enqueueOwnSharedUnpinJobFromTransaction(tx, { ...source, approval, peerId, pair, event,
+                deadline: now + textTTL });
+              commitBefore = Math.min(commitBefore, job.expiresAtMs);
+            } catch (error) {
+              throw new DirectOutboxAuthorityLost('Cannot commit the own-device shared-unpin job', { cause: error });
+            }
+          }
         }
         return { status: 'staged' };
       }
@@ -686,7 +707,7 @@ function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTe
     try {
       const reference = readSharedPinReference({ messageId, authorProfileId: direction === 'outgoing' ? profileId : peerId }, [profileId, peerId]);
       return await withTextRecipients({ storage: store, profileId, peerId, expectedPairRevision, friendSinceMs, signal, requireCurrent,
-        reconcileMissing: false }, scope => stageRecipientSet({ store, profileId, peerId, messageId, friendSinceMs,
+        reconcileMissing: false }, scope => stageRecipientSet({ store, profileId, peerId, messageId, friendSinceMs, expectedPairRevision,
         sharedPin: { reference, pinned } }, scope)) ?? unavailable;
     } catch (error) {
       if (error instanceof DirectOutboxAuthorityLost || ['DM_SHARED_PIN_INVALID', 'DM_SHARED_PIN_CAPACITY'].includes(error?.code)) return unavailable;
