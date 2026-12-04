@@ -304,7 +304,7 @@ export function FriendsDirectory({ kind, list, onClear, onChanged, onOpen, unrea
               <bdi id={nameId} dir={alias ? 'auto' : 'ltr'} title={alias || row.peerId}
                 className={alias ? 'friends-directory-name friends-directory-alias' : 'friends-directory-name'}>{alias || row.peerId}</bdi>
               {preview ? <span id={bodyId} className="friends-directory-preview">
-                {preview.deliveryStatus && <FriendsDeliveryIcon status={preview.deliveryStatus}/>}
+                {preview.deliveryStatus && <FriendsDeliveryIcon status={preview.deliveryStatus} waitingForDevices={preview.waitingForDevices}/>}
                 <bdi dir="auto">{preview.text || t('Сообщение')}</bdi>
               </span> : alias && <bdi id={bodyId} dir="ltr" title={row.peerId} className="friends-directory-profile">{row.peerId}</bdi>}
               {favoriteBadge}

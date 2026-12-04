@@ -58,22 +58,30 @@ const messages = {
   'device-delivered': ['checks', 'Доставлено', 'Устройство получателя подтвердило доставку.'],
   read: ['checks', 'Прочитано', 'Для этого статуса нужна отдельная квитанция прочтения.'],
   expired: ['clock', 'Срок отправки истёк', 'Срок действия сообщения закончился. Автоматические повторы прекращены.'],
-  'delivery-uncertain': ['clock', 'Доставка не подтверждена', 'Срок отправки истёк. Чтобы избежать дублирования, дождитесь квитанции устройства.'],
+  'delivery-uncertain': ['clock', 'Доставка не подтверждена', 'Автоматическая отправка остановлена. Если придёт квитанция устройства, статус обновится.'],
 } satisfies Record<Stage, [string, string, string]>;
 
-export function FriendsDeliveryButton({ status, onClick }: {
+const waitingForDevicesMessage = ['clock', 'Ожидает подготовки к отправке',
+  'Сообщение сохранено на этом устройстве. Paw продолжит отправку, когда будут доступны нужные ключи и разрешения.'];
+
+function deliveryMessage(status: Stage, waitingForDevices?: true) {
+  return status === 'queued' && waitingForDevices ? waitingForDevicesMessage : messages[status];
+}
+
+export function FriendsDeliveryButton({ status, waitingForDevices, onClick }: {
   status: FriendsOutgoingMessage['deliveryStatus'];
+  waitingForDevices?: true;
   onClick(button: HTMLButtonElement): void;
 }) {
-  const [icon, label] = messages[status];
+  const [icon, label] = deliveryMessage(status, waitingForDevices);
   return <button type="button" className="icon-button friends-delivery-indicator" title={t(label)}
     data-delivery-status={status} aria-label={t(label)} aria-haspopup="dialog" onClick={event => onClick(event.currentTarget)}>
     <Icon name={icon} size={16}/>
   </button>;
 }
 
-export function FriendsDeliveryIcon({ status }: { status: FriendsOutgoingMessage['deliveryStatus'] }) {
-  const [icon, label] = messages[status];
+export function FriendsDeliveryIcon({ status, waitingForDevices }: { status: FriendsOutgoingMessage['deliveryStatus']; waitingForDevices?: true }) {
+  const [icon, label] = deliveryMessage(status, waitingForDevices);
   return <span className="friends-directory-preview-status" data-delivery-status={status} role="img" title={t(label)} aria-label={t(label)}>
     <Icon name={icon} size={14}/>
   </span>;
@@ -97,10 +105,12 @@ export function FriendsDeliveryDialog({ message, peer, onClose }: {
     </>}</p>
     <ol className="friends-delivery-steps">
       {steps.map((step, index) => {
-        const [icon, label, description] = messages[step];
         const current = step === status;
+        const [icon, label, description] = deliveryMessage(step, current ? message.waitingForDevices : undefined);
+        const knownAcceptance = status === 'delivery-uncertain' && message.relayWasAccepted &&
+          (step === 'queued' || step === 'relay-accepted');
         return <li key={step} data-delivery-status={step} aria-current={current ? 'step' : undefined}
-          className={current ? 'is-current' : (currentIndex < 0 || index > currentIndex) ? 'is-future' : undefined}>
+          className={current ? 'is-current' : !knownAcceptance && (currentIndex < 0 || index > currentIndex) ? 'is-future' : undefined}>
           <Icon name={icon} size={16}/>
           <div><strong>{t(label)}</strong>{current && <span>{t('Сейчас')}</span>}
             <p>{t(current && step === 'read' ? 'Получена квитанция прочтения.' : description)}</p>

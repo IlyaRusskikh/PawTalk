@@ -282,7 +282,7 @@ test('a replaced temporary route retires exact staged packets without reporting 
   assert.equal(await reopened.transaction(tx => readStagedOutgoingDMTextFromTransaction(tx, { storage: reopened, address, nowMs: now })), null);
   assert.deepEqual((await reopened.transaction(tx => tx.getOutgoing(address))).ciphertext, ciphertext);
   await reopened.transaction(tx => tx.putState('dm-outgoing-relay-accepted', outgoingAcceptanceKey(address), Buffer.of(1)));
-  assert.deepEqual(await delivery(reopened), { messageId, deliveryStatus: 'delivery-uncertain' });
+  assert.deepEqual(await delivery(reopened), { messageId, deliveryStatus: 'delivery-uncertain', relayWasAccepted: true });
   await reopened.transaction(tx => tx.markDelivered(address, id('5')));
   assert.deepEqual(await delivery(reopened), { messageId, deliveryStatus: 'device-delivered' });
 });

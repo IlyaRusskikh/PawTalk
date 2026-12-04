@@ -2358,9 +2358,10 @@ test('delivery status reads are bounded and scoped without rotating the conversa
   const delay = Promise.withResolvers();
   const entered = Promise.withResolvers();
   let wait = false;
+  let facts = { deliveryStatus: 'relay-accepted' };
   const statusRead = t.mock.fn(async ({ messageId }) => {
     if (wait) { entered.resolve(); await delay.promise; }
-    return messageId === existing ? { messageId, deliveryStatus: 'relay-accepted', text: 'private storage-only value' } : null;
+    return messageId === existing ? { messageId, ...facts, text: 'private storage-only value' } : null;
   });
   const setup = conversationFixture(t, undefined, statusRead);
   const peer = setup.peer();
@@ -2379,6 +2380,11 @@ test('delivery status reads are bounded and scoped without rotating the conversa
   assert.equal(statusRead.mock.callCount(), 0);
   assert.deepEqual(await service.deliveryStatuses(args), { status: 'ready', items: [{ messageId: existing, deliveryStatus: 'relay-accepted' }] });
   assert.deepEqual(statusRead.mock.calls[1].arguments, [{ profileId, peerId: peer.id, messageId: existing, nowMs: 100_000 }]);
+  for (const exact of [{ deliveryStatus: 'queued', waitingForDevices: true },
+    { deliveryStatus: 'delivery-uncertain', relayWasAccepted: true, relayStorage: 'volatile' }]) {
+    facts = exact;
+    assert.deepEqual(await service.deliveryStatuses(args), { status: 'ready', items: [{ messageId: existing, ...exact }] });
+  }
   assert.equal(setup.page.mock.callCount(), 1);
   assert.deepEqual(await service.saveConversationDraft({ peerId: peer.id, token: first.draftToken, text: 'preserved editor' }), { status: 'saved' });
   assert.equal((await service.sendConversation({ peerId: peer.id, token: first.sendToken, text: 'preserved sender' })).status, 'queued');

@@ -447,11 +447,14 @@ async function runNativeTextFanout({ api, fixture, sender, recipients, route: in
           throw rollback;
         }), error => error === rollback);
       }
-      assert.deepEqual((await resumed.conversation(expect)).items, []);
       const pendingText = await sender.storage.transaction(tx => listPendingFriendsTextFromTransaction(tx, {
         localProfileId: sender.local.profileId, localDeviceId: sender.local.deviceId,
       }));
       assert.deepEqual(pendingText.map(row => [row.messageId, row.text]), [[messageId, text]]);
+      const waiting = await resumed.conversation(expect);
+      assert.equal(waiting.status, 'ready');
+      assert.deepEqual(waiting.items.map(item => [item.messageId, item.text, item.sentAtMs, item.deliveryStatus, item.waitingForDevices]),
+        [[messageId, text, pendingText[0].createdAtMs, 'queued', true]]);
       return { deviceId: sibling.local.deviceId, requestId: operationId, digest: offered.digest };
     } finally {
       operation.abort();

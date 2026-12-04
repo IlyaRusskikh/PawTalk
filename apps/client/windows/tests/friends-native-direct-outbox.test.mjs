@@ -645,6 +645,94 @@ test('a temporary sibling without an authorized prekey leaves the entire cohort 
   assert.deepEqual((await listCopies(f)).items, []);
 });
 
+async function pendingPermanentFixture(t) {
+  const native = nativePath && createRequire(import.meta.url)(path.resolve(nativePath));
+  const f = await fixture(t, { multi: true, native });
+  const { enqueuePendingFriendsTextFromTransaction, listPendingFriendsTextFromTransaction } = pendingText;
+  const intentScope = { localDeviceId, peerProfileId: peerId, peerRosterHead: f.guardedSet.rosterHead, localRosterHead: id('1'),
+    route: { ...relayRoute, origin: 'https://relay.pawtalk.net' }, selectionRevision: 7, grantId: id('a'), grantRevision: 9, pairRevision: 1, friendSinceMs };
+  const expiresAtMs = baseTime + 40_000;
+  Object.assign(f.guardedSet, { ...intentScope, expiresAtMs, verifyPair: f.guardedSet.verifyTargets,
+    authority: { peerRosterHead: intentScope.peerRosterHead, localRosterHead: intentScope.localRosterHead,
+      grantId: intentScope.grantId, grantRevision: intentScope.grantRevision } });
+  let ready = false;
+  const port = createNativeFriendsDirectOutbox({ ...f.deps, requireCompleteTextRoster: true, withPendingTextRoster: f.guarded,
+    resolveTextRecipients: () => assert.fail('permanent queue staging must use the guarded roster'),
+    withTextRecipients(input, use) {
+      if (!ready) return null;
+      return f.guarded(input, roster => input.acceptRoster(roster) === true ? use(roster) : null);
+    } });
+  return { f, port, expiresAtMs, ready() { ready = true; },
+    queue: () => f.db.transaction(tx => listPendingFriendsTextFromTransaction(tx, { localProfileId: profileId })),
+    read: (id = messageId) => f.db.transaction(tx => tx.readOutgoingHistory({ profileId, peerId, messageId: id, nowMs: f.state.time })),
+    seed(intent) {
+      return f.db.transaction(tx => enqueuePendingFriendsTextFromTransaction(tx, { localProfileId: profileId, nowMs: f.state.time,
+        intent: { ...intentScope, messageId, text: f.input.text, createdAtMs: baseTime, expiresAtMs, ...intent } }));
+    },
+    process: () => port.processPendingText({ storage: f.store, profileId, signal: f.controller.signal, requireCurrent: () => true }) };
+}
+
+test('permanent WAIT commits queue and timeline together and promotes the same row after reopen', async t => {
+  const { f, port, queue, read, ready, process } = await pendingPermanentFixture(t);
+  const failingStore = { ...f.store, transaction(work, guard) {
+    return f.store.transaction(tx => work({ ...tx, savePendingOutgoingText() { throw new Error('test pending history write failure'); } }), guard);
+  } };
+  await assert.rejects(port.stage({ ...f.input, store: failingStore }), /test pending history write failure/);
+  assert.deepEqual(await queue(), []);
+  assert.equal(await read(), null);
+  assert.equal(f.encryptions(), 0);
+
+  assert.deepEqual(await port.stage(f.input), { status: 'waiting-for-devices' });
+  const [saved] = await queue();
+  const posted = await read();
+  assert.deepEqual([posted.messageId, posted.text, posted.sentAtMs, posted.deliveryStatus],
+    [messageId, f.input.text, saved.createdAtMs, 'queued']);
+  await f.reopen();
+  f.state.time += 100;
+  assert.deepEqual(await port.stage(f.input), { status: 'waiting-for-devices' });
+  assert.deepEqual(await queue(), [saved]);
+  assert.deepEqual(await read(), posted);
+  assert.deepEqual((await listCopies(f)).items, []);
+  assert.deepEqual(await f.readSession(), Buffer.of(7));
+  assert.equal(f.encryptions(), 0);
+  assert.equal(f.acquireRoute.mock.callCount(), 0);
+
+  ready();
+  assert.deepEqual(await process(), { committed: 1, after: messageId });
+  const promoted = (await listCopies(f)).items;
+  assert.equal(promoted.length, 2);
+  assert.ok(promoted.every(copy => copy.messageId === messageId));
+  assert.deepEqual(await queue(), []);
+  const timeline = await f.db.transaction(tx => tx.readConversationTimeline({ profileId, peerId, nowMs: f.state.time }));
+  assert.deepEqual(timeline.items.map(item => [item.messageId, item.text, item.sentAtMs, item.deliveryStatus]),
+    [[messageId, f.input.text, saved.createdAtMs, 'queued']]);
+  assert.equal(f.acquireRoute.mock.callCount(), 0, 'staging the promoted queue does not submit its packets');
+});
+
+test('the permanent worker projects only exact current legacy intents and keeps the original time on expiry', async t => {
+  const { f, seed, queue, read, process, expiresAtMs } = await pendingPermanentFixture(t);
+  const older = await seed({ createdAtMs: baseTime - 50 });
+  const staleId = id('8');
+  const stale = await seed({ messageId: staleId, pairRevision: 2, expiresAtMs: expiresAtMs + 1_000 });
+  assert.equal(await read(), null);
+  await f.reopen();
+  assert.deepEqual(await process(), { committed: 0, updated: 1, after: staleId });
+  assert.equal(await read(staleId), null);
+  assert.deepEqual(await queue(), [older.intent, stale.intent]);
+  const posted = await read();
+  assert.deepEqual([posted.messageId, posted.text, posted.sentAtMs, posted.deliveryStatus],
+    [messageId, f.input.text, older.intent.createdAtMs, 'queued']);
+  assert.deepEqual(await process(), { committed: 0, after: staleId });
+  f.state.time = expiresAtMs;
+  assert.deepEqual(await process(), { committed: 0, expired: 1, after: staleId });
+  assert.deepEqual(await queue(), [stale.intent]);
+  const expired = await read();
+  assert.deepEqual([expired.messageId, expired.text, expired.sentAtMs, expired.deliveryStatus, expired.canRetryText],
+    [messageId, f.input.text, older.intent.createdAtMs, 'expired', true]);
+  assert.equal(f.encryptions(), 0);
+  assert.equal(f.acquireRoute.mock.callCount(), 0);
+});
+
 test('waiting temporary text survives reopen, never claims keys for a different cohort, and expires without retry authority', async t => {
   const native = nativePath && createRequire(import.meta.url)(path.resolve(nativePath));
   const f = await fixture(t, { multi: true, temporary: true, native });

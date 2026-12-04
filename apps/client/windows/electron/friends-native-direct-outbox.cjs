@@ -517,6 +517,16 @@ function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTe
       : value === intent[key]);
   }
 
+  async function showPendingText(tx, profileId, intent) {
+    const { messageId, peerProfileId: peerId, text, createdAtMs: sentAtMs } = intent;
+    const scope = { profileId, peerId, messageId };
+    // A user can remove a local row while its queued copy still has an active
+    // intent. Never replace that tombstone or a previously committed packet.
+    const textDigest = createHash('sha256').update(JSON.stringify(text)).digest();
+    if (await tx.hasCommittedOutgoingIntent({ ...scope, textDigest })) return false;
+    return tx.savePendingOutgoingText({ ...scope, text, sentAtMs });
+  }
+
   async function strictStage(request, pending) {
     const { store, profileId, peerId, expectedPairRevision, friendSinceMs, signal, requireCurrent, temporaryRoom } = request;
     const input = { storage: store, profileId, peerId, expectedPairRevision, friendSinceMs, signal, requireCurrent,
@@ -596,8 +606,10 @@ function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTe
             return recoveryRequired;
           }
         }
-        return enqueuePendingFriendsTextFromTransaction(tx, { localProfileId: profileId, nowMs,
+        const saved = await enqueuePendingFriendsTextFromTransaction(tx, { localProfileId: profileId, nowMs,
           intent: { ...pendingScope(roster, peerId), messageId, text, createdAtMs: nowMs, expiresAtMs: roster.expiresAtMs } });
+        if (saved.intent) await showPendingText(tx, profileId, saved.intent);
+        return saved;
       }, () => {
         if (!roster.requireCurrent()) throw new DirectOutboxAuthorityLost();
       }));
@@ -624,7 +636,14 @@ function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTe
           const pair = (await pairs.readPairFromTransaction(tx, profileId, pending.peerProfileId))?.pair;
           if (!requireCurrent()) throw new DirectOutboxAuthorityLost();
           if (at < pending.expiresAtMs) {
-            return Boolean(pair && !pair.blocked && pair.revision === pending.pairRevision && pair.friendSinceMs === pending.friendSinceMs);
+            if (!pair || pair.blocked || pair.revision !== pending.pairRevision || pair.friendSinceMs !== pending.friendSinceMs) return false;
+            if (temporaryRoute) return true;
+            // Older clients saved permanent intents without a timeline row.
+            // Re-read the exact protected intent before adding its projection.
+            const saved = (await listPendingFriendsTextFromTransaction(tx, { localProfileId: profileId, localDeviceId: local.deviceId }))
+              .find(intent => intent.messageId === pending.messageId);
+            if (JSON.stringify(saved) !== JSON.stringify(pending)) return false;
+            return await showPendingText(tx, profileId, saved) ? 'visible' : true;
           }
           if (!await consumePendingFriendsTextFromTransaction(tx, { localProfileId: profileId, intent: pending })) return false;
           if (tx.saveExpiredOutgoingText) {
@@ -638,7 +657,8 @@ function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTe
           if (!requireCurrent()) throw new DirectOutboxAuthorityLost();
         });
         if (current === 'expired') expired++;
-        if (current !== true) continue;
+        if (current === 'visible') updated++;
+        if (current !== true && current !== 'visible') continue;
         const result = await strictStage({ store: storage, profileId, peerId: pending.peerProfileId,
           expectedPairRevision: pending.pairRevision, friendSinceMs: pending.friendSinceMs,
           messageId: pending.messageId, text: pending.text, signal, requireCurrent, temporaryRoom: pending.temporaryRoom,

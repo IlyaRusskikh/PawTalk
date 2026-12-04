@@ -114,14 +114,18 @@ type FriendsOutgoingMessage = {
   deliveryStatus: 'queued' | 'authorization-required' | 'relay-accepted' | 'device-delivered' | 'read' | 'expired' | 'delivery-uncertain';
   galleryDelivery?: FriendsGalleryDelivery;
   relayStorage?: 'volatile' | 'persistent';
+  waitingForDevices?: true;
+  relayWasAccepted?: true;
   canRetryText?: true;
   canMutateText?: true;
   canBookmark?: true;
   bookmarked?: true;
   replyTo?: FriendsReplyPreview;
 } & FriendsHistoryContent;
-type FriendsArchivedOutgoingMessage = Omit<FriendsOutgoingMessage, 'deliveryStatus' | 'galleryDelivery' | 'relayStorage' | 'canRetryText' | 'canMutateText'> & {
+type FriendsArchivedOutgoingMessage = Omit<FriendsOutgoingMessage, 'deliveryStatus' | 'galleryDelivery' | 'relayStorage' | 'canRetryText' | 'canMutateText' |
+  'waitingForDevices' | 'relayWasAccepted'> & {
   deliveryStatus?: never; galleryDelivery?: never; relayStorage?: never; canRetryText?: never; canMutateText?: never;
+  waitingForDevices?: never; relayWasAccepted?: never;
 };
 type FriendsHistoryPage = {
   status: 'ready';
@@ -241,7 +245,8 @@ type FriendsConversationUpdatesResult = {
   readToken?: string;
   unreadFrom?: number;
 } | { status: 'none' } | Exclude<FriendsHistoryPage, { status: 'ready' }>;
-type FriendsConversationDeliveryResult = { status: 'ready'; items: Pick<FriendsOutgoingMessage, 'messageId' | 'deliveryStatus' | 'galleryDelivery' | 'relayStorage' | 'canRetryText'>[] }
+type FriendsConversationDeliveryResult = { status: 'ready'; items: Pick<FriendsOutgoingMessage,
+  'messageId' | 'deliveryStatus' | 'galleryDelivery' | 'relayStorage' | 'canRetryText' | 'waitingForDevices' | 'relayWasAccepted'>[] }
   | { status: 'none' } | Exclude<FriendsHistoryPage, { status: 'ready' }>;
 type FriendsConversationPage = { status: 'ready'; peers: string[]; nextCursor: string | null; outgoingHistory?: true }
   | Exclude<FriendsHistoryPage, { status: 'ready' }>;
@@ -251,7 +256,7 @@ type FriendsGalleryError = { status: 'unavailable' | 'locked' | 'busy' };
 type FriendsGallerySelection = { status: 'selected'; draftToken: string; single?: true;
   attachments: { attachmentId: string; name: string; bytes: number; mediaType: string }[] };
 type FriendsDirectoryRow = { peerId: string; alias?: string; unread?: number; favorite?: true; hidden?: true; onlineUntilMs?: number;
-  preview?: { text: string; atMs?: number; deliveryStatus?: FriendsOutgoingMessage['deliveryStatus'] } }
+  preview?: { text: string; atMs?: number; deliveryStatus?: FriendsOutgoingMessage['deliveryStatus']; waitingForDevices?: true } }
   | { peerId: string; direction: 'incoming' | 'outgoing'; expiresAtMs: number; actionToken?: string };
 type FriendsRequestResolution = { status: 'queued' | 'none' } | Exclude<FriendsHistoryPage, { status: 'ready' }>;
 type FriendsDirectoryPage = { status: 'ready'; rows: FriendsDirectoryRow[]; nextCursor: string | null }

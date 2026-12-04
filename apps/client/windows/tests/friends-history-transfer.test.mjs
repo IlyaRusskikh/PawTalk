@@ -155,6 +155,22 @@ test('a private text review binds selection cardinality, expiry, and role', () =
   assert.equal(readFriendsHistoryTextReview({ ...review, selectedKeys: sparse }, sender), null);
 });
 
+test('one unconfirmed send does not stop capture of otherwise eligible history', async () => {
+  const items = [{ direction: 'outgoing', messageId: id('1'), text: 'Unconfirmed', sentAtMs: 200 },
+    { direction: 'outgoing', messageId: id('2'), text: 'Delivered', sentAtMs: 100 }];
+  const tx = {
+    hasConversationInteractiveHistory: () => false,
+    readIncomingHistory: () => ({ items, nextCursor: null }),
+    readOutgoingHistoryDelivery: ({ messageId }) => ({
+      messageId, deliveryStatus: messageId === id('1') ? 'delivery-uncertain' : 'device-delivered',
+    }),
+  };
+  const snapshot = await scan({ transaction: callback => callback(tx) });
+  assert.equal(snapshot.status, 'captured');
+  assert.deepEqual(snapshot.rows.map(row => row.messageId), [id('2')]);
+  assert.equal(snapshot.excluded.unconfirmedOutgoing, 1);
+});
+
 test('a review approves only text that fits the existing canonical packet and page limits', async () => {
   const rows = Array.from({ length: 33 }, (_, index) => ({
     messageId: (index + 1).toString(16).padStart(64, '0'), text: '界'.repeat(250),

@@ -507,6 +507,20 @@ function usesTimelineCursor(cursor) {
   return cursor?.phase === 'timeline' || cursor?.phase === 'chronological';
 }
 
+const deliveryStatuses = new Set(['queued', 'authorization-required', 'relay-accepted', 'device-delivered', 'read', 'expired', 'delivery-uncertain']);
+
+function projectDeliveryFacts({ deliveryStatus, relayStorage, canRetryText, waitingForDevices, relayWasAccepted }) {
+  if (!deliveryStatuses.has(deliveryStatus) ||
+      (relayStorage !== undefined && !['volatile', 'persistent'].includes(relayStorage)) ||
+      (canRetryText !== undefined && (canRetryText !== true || deliveryStatus !== 'expired')) ||
+      (waitingForDevices !== undefined && (waitingForDevices !== true || deliveryStatus !== 'queued')) ||
+      (relayWasAccepted !== undefined && (relayWasAccepted !== true || deliveryStatus !== 'delivery-uncertain'))) {
+    throw new Error('Invalid outgoing Friends delivery status');
+  }
+  return { deliveryStatus, ...(relayStorage && { relayStorage }), ...(canRetryText && { canRetryText }),
+    ...(waitingForDevices && { waitingForDevices }), ...(relayWasAccepted && { relayWasAccepted }) };
+}
+
 function projectPage(page, includeReceivedAt = false, outgoingMode = false, canRequestRecovery = false) {
   if (!Array.isArray(page?.items) || page.items.length > pageSize) throw new Error('Invalid Friends history page');
   const items = page.items.map(item => {
@@ -564,18 +578,18 @@ function projectPage(page, includeReceivedAt = false, outgoingMode = false, canR
     }
     if (bookmarked) projection.bookmarked = true;
     if (outgoingMode && item.direction === 'outgoing') {
-      const { sentAtMs, deliveryStatus, relayStorage, canRetryText } = item;
+      const { sentAtMs, deliveryStatus, relayStorage, canRetryText, waitingForDevices, relayWasAccepted } = item;
       const imported = item.historyImported === true;
       if (sequence !== null || !validReceivedAt(sentAtMs) ||
-          (imported ? deliveryStatus !== undefined : outgoingMode === 'delivery' &&
-            !['queued', 'authorization-required', 'relay-accepted', 'device-delivered', 'read', 'expired', 'delivery-uncertain'].includes(deliveryStatus)) ||
+          (imported && (deliveryStatus !== undefined || waitingForDevices !== undefined || relayWasAccepted !== undefined)) ||
           (relayStorage !== undefined && (imported || !['volatile', 'persistent'].includes(relayStorage))) ||
-          (canRetryText !== undefined && (canRetryText !== true || deliveryStatus !== 'expired' || item.attachment || imported))) {
+          (canRetryText !== undefined && (canRetryText !== true || deliveryStatus !== 'expired' || item.attachment || imported)) ||
+          (item.attachment && (waitingForDevices !== undefined || relayWasAccepted !== undefined))) {
         throw new Error('Invalid outgoing Friends history item');
       }
       return { ...projection, direction: 'outgoing', sentAtMs, ...(item.canBookmark === true && { canBookmark: true }),
         ...(outgoingMode === 'delivery' && !imported && {
-          deliveryStatus, ...(relayStorage && { relayStorage }), ...(canRetryText && { canRetryText }),
+          ...projectDeliveryFacts(item),
           ...(item.canMutateText === true && !item.attachment && { canMutateText: true }),
         }) };
     }
@@ -642,10 +656,10 @@ function projectDirectoryPreview(item) {
   const atMs = item.direction === 'outgoing' ? item.sentAtMs : item.receivedAtMs;
   const preview = { text, ...(validReceivedAt(atMs) && { atMs }) };
   if (item.direction === 'outgoing' && item.historyImported !== true) {
-    if (!validReceivedAt(atMs) || !['queued', 'authorization-required', 'relay-accepted', 'device-delivered', 'read', 'expired', 'delivery-uncertain'].includes(item.deliveryStatus)) {
-      throw new Error('Invalid outgoing Friends directory preview');
-    }
-    preview.deliveryStatus = item.deliveryStatus;
+    if (!validReceivedAt(atMs)) throw new Error('Invalid outgoing Friends directory preview');
+    const { deliveryStatus, waitingForDevices } = projectDeliveryFacts(item);
+    preview.deliveryStatus = deliveryStatus;
+    if (waitingForDevices) preview.waitingForDevices = true;
   }
   return preview;
 }
@@ -3011,15 +3025,9 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         if (!allowed(epoch)) return { status: 'locked' };
         const item = await tx.readOutgoingHistoryDelivery({ profileId, peerId: scope.peerId, messageId, nowMs });
         if (item === null) continue;
-        if (item?.messageId !== messageId || !['queued', 'authorization-required', 'relay-accepted', 'device-delivered', 'read', 'expired', 'delivery-uncertain'].includes(item.deliveryStatus) ||
-            (item.relayStorage !== undefined && !['volatile', 'persistent'].includes(item.relayStorage)) ||
-            (item.canRetryText !== undefined && (item.canRetryText !== true || item.deliveryStatus !== 'expired'))) {
-          throw new Error('Invalid outgoing Friends delivery status');
-        }
+        if (item?.messageId !== messageId) throw new Error('Invalid outgoing Friends delivery status');
         const galleryDelivery = typeof tx.getState === 'function' && await readDMOutgoingGalleryDelivery(tx, { profileId, peerId: scope.peerId, messageId });
-        items.push({ messageId, deliveryStatus: item.deliveryStatus, ...(item.relayStorage && { relayStorage: item.relayStorage }),
-          ...(item.canRetryText && { canRetryText: true }),
-          ...(galleryDelivery && { galleryDelivery }) });
+        items.push({ messageId, ...projectDeliveryFacts(item), ...(galleryDelivery && { galleryDelivery }) });
       }
       return allowed(epoch) ? { status: 'ready', items } : { status: 'locked' };
     });

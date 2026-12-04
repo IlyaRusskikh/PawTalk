@@ -340,10 +340,23 @@ function isConfirmedDelivery(status?: DeliveryStatus): status is 'read' | 'devic
   return status === 'device-delivered' || status === 'read';
 }
 
-function mergeConfirmedDelivery(previous?: DeliveryStatus, next?: DeliveryStatus, preserveRelay = false): DeliveryStatus | undefined {
+function mergeConfirmedDelivery(previous?: DeliveryStatus, next?: DeliveryStatus, preserveTextOutcome = false): DeliveryStatus | undefined {
   if (previous === 'read' || next === 'read') return 'read';
   if (previous === 'device-delivered' || next === 'device-delivered') return 'device-delivered';
-  return preserveRelay && previous === 'relay-accepted' ? previous : next ?? previous;
+  if (preserveTextOutcome && (previous === 'delivery-uncertain' || next === 'delivery-uncertain')) return 'delivery-uncertain';
+  return preserveTextOutcome && previous === 'relay-accepted' ? previous : next ?? previous;
+}
+
+type DeliveryDetails = Pick<FriendsOutgoingMessage, 'waitingForDevices' | 'relayWasAccepted' | 'relayStorage' | 'canRetryText'>;
+
+function mergeDeliveryDetails(deliveryStatus: DeliveryStatus, previous: DeliveryDetails & { deliveryStatus?: DeliveryStatus },
+  next?: DeliveryDetails): DeliveryDetails {
+  const waitingForDevices = deliveryStatus === 'queued' ? (next ?? previous).waitingForDevices : undefined;
+  const relayWasAccepted = deliveryStatus === 'delivery-uncertain' &&
+    (previous.deliveryStatus === 'relay-accepted' || previous.relayWasAccepted || next?.relayWasAccepted) ? true : undefined;
+  const relayStorage = relayWasAccepted ? next?.relayStorage ?? previous.relayStorage : (next ?? previous).relayStorage;
+  return { waitingForDevices, relayWasAccepted, relayStorage,
+    canRetryText: deliveryStatus === 'expired' ? (next ?? previous).canRetryText : undefined };
 }
 
 type GalleryPicker = FriendsGalleryAudience & { request: number; cleared?: true };
@@ -905,17 +918,17 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
               const items = previous.items.map(item => {
                 const fact = statuses.get(item.messageId);
                 if (item.direction !== 'outgoing' || !item.deliveryStatus || (fact && recovering && !isConfirmedDelivery(fact.deliveryStatus) &&
-                    fact.deliveryStatus !== 'relay-accepted')) return item;
+                    fact.deliveryStatus !== 'relay-accepted' && fact.deliveryStatus !== 'delivery-uncertain')) return item;
                 const deliveryStatus = mergeConfirmedDelivery(item.deliveryStatus, fact?.deliveryStatus, !item.attachment);
                 if (!deliveryStatus) return item;
-                const canRetryText = deliveryStatus === 'expired' ? (fact ? fact.canRetryText : item.canRetryText) : undefined;
+                const details = mergeDeliveryDetails(deliveryStatus, item, fact);
                 const groupKey = attachmentGroupKey(item);
                 const galleryDelivery = groupKey && groupStatuses.has(groupKey) ? groupStatuses.get(groupKey) : item.galleryDelivery;
-                const relayStorage = fact ? fact.relayStorage : item.relayStorage;
-                if (item.deliveryStatus === deliveryStatus && item.canRetryText === canRetryText &&
-                    item.galleryDelivery === galleryDelivery && item.relayStorage === relayStorage) return item;
+                if (item.deliveryStatus === deliveryStatus && item.canRetryText === details.canRetryText &&
+                    item.galleryDelivery === galleryDelivery && item.relayStorage === details.relayStorage &&
+                    item.waitingForDevices === details.waitingForDevices && item.relayWasAccepted === details.relayWasAccepted) return item;
                 changed = true;
-                return { ...item, deliveryStatus, canRetryText, galleryDelivery, relayStorage };
+                return { ...item, ...details, deliveryStatus, galleryDelivery };
               });
               return changed ? { ...previous, items } : previous;
             });
@@ -1110,8 +1123,8 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
               if (!changed) return replyTo !== reference ? { ...item, replyTo } : item;
               const status = item.direction === 'outgoing' && changed.direction === 'outgoing'
                 ? mergeConfirmedDelivery(item.deliveryStatus, changed.deliveryStatus, !item.attachment) : undefined;
-              const delivery = status && changed.direction === 'outgoing'
-                ? { deliveryStatus: status, relayStorage: changed.relayStorage, canRetryText: status === 'expired' ? changed.canRetryText : undefined } : {};
+              const delivery = status && item.direction === 'outgoing' && changed.direction === 'outgoing'
+                ? { deliveryStatus: status, ...mergeDeliveryDetails(status, item, changed) } : {};
               if (item.attachment && changed.attachment) {
                 const attachment = { ...delivery, attachmentDownload: changed.attachmentDownload, attachmentExpiresAtMs: changed.attachmentExpiresAtMs,
                   attachmentRequestExpiresAtMs: changed.attachmentRequestExpiresAtMs,
@@ -1132,13 +1145,13 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
             const ahead = [...optimistic].filter(key => !additions.has(key));
             const remaining = items.filter(item => !additions.has(historyKey(item)));
             const aheadKeys = new Set(ahead);
-            const confirmed = new Map(items.flatMap(item => item.direction === 'outgoing' && isConfirmedDelivery(item.deliveryStatus)
-              ? [[historyKey(item), item.deliveryStatus] as const] : []));
+            const outgoing = new Map(items.flatMap(item => item.direction === 'outgoing' && item.deliveryStatus
+              ? [[historyKey(item), item] as const] : []));
             const reconciled = [...additions].map(([key, item]) => {
-              const status = confirmed.get(key);
-              if (item.direction !== 'outgoing' || !status) return item;
-              const deliveryStatus = mergeConfirmedDelivery(status, item.deliveryStatus) ?? status;
-              return { ...item, deliveryStatus, canRetryText: undefined };
+              const prior = outgoing.get(key);
+              if (item.direction !== 'outgoing' || !prior) return item;
+              const deliveryStatus = mergeConfirmedDelivery(prior.deliveryStatus, item.deliveryStatus, !prior.attachment);
+              return deliveryStatus ? { ...item, ...mergeDeliveryDetails(deliveryStatus, prior, item), deliveryStatus } : item;
             });
             return { ...previous, updateCursor: reply.updateCursor, awaitingTimeline: ahead, ...readProgress,
               items: [...remaining.filter(item => aheadKeys.has(historyKey(item))), ...reconciled,
@@ -2734,7 +2747,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
                 {view.kind === 'conversation' && <div className="friends-outgoing-actions">
                   {bookmarkAction}
                   {replyAction}
-                  {item.deliveryStatus && <FriendsDeliveryButton status={item.deliveryStatus} onClick={button => {
+                  {item.deliveryStatus && <FriendsDeliveryButton status={item.deliveryStatus} waitingForDevices={item.waitingForDevices} onClick={button => {
                     deliveryTrigger.current = button;
                     setDeliveryId(item.messageId);
                   }}/>}
