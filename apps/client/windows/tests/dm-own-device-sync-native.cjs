@@ -13,6 +13,7 @@ const { applyFriendshipEvent } = require('../../../../shared/dm-friendship.mjs')
 const { CredentialStore } = require('../electron/credentials.cjs');
 const { openOwnDeviceRelayMailbox } = require('../electron/dm-own-device-relay-mailbox.cjs');
 const { createDMOwnDeviceSync } = require('../electron/dm-own-device-sync.cjs');
+const { captureFriendsHistoryTextReview } = require('../electron/friends-history-transfer.cjs');
 const { createFriendsOwnPresencePolicy } = require('../electron/presence/friends-own-presence-policy.cjs');
 const { encodeOwnPresencePolicyEnvelope } = require('../electron/presence/dm-own-presence-policy-envelope.cjs');
 const { createFriendsOwnPresenceProvider } = require('../electron/presence/friends-own-presence-provider.cjs');
@@ -1908,23 +1909,63 @@ async function exercise() {
     });
     const historyConsent = randomBytes(16).toString('hex');
     const cancelledConsent = randomBytes(16).toString('hex');
+    const refreshedConsent = randomBytes(16).toString('hex');
+    const refreshPeer = id();
+    const staleReviewConsent = randomBytes(16).toString('hex');
     const pagedPeer = id();
     const pagedConsent = randomBytes(16).toString('hex');
     const redactedPagedConsent = randomBytes(16).toString('hex');
     function historyAuthority(scope) {
       const authorized = scope.peerId === peerId && [historyConsent, cancelledConsent].includes(scope.transferId) ||
-        scope.peerId === pagedPeer && [pagedConsent, redactedPagedConsent].includes(scope.transferId);
+        scope.peerId === pagedPeer && [pagedConsent, redactedPagedConsent].includes(scope.transferId) ||
+        scope.peerId === refreshPeer && [staleReviewConsent, refreshedConsent].includes(scope.transferId);
       return authorized && scope.profileId === profile.profileId &&
         scope.rosterHead === context.rosterHead && scope.routeRevision === context.routeRevision &&
         scope.senderDeviceId === mainDevice.deviceId && scope.recipientDeviceId === ownDevice.deviceId;
     }
-    const createHistory = async (party, authority, role, transferId = historyConsent, selectedPeer = peerId) => createDMOwnDeviceSync({ api,
-      storage: party.storage, capability: await acquire(authority, role), clock,
-      history: { peerId: selectedPeer, transferId, requireCurrent: historyAuthority } });
-    const historySender = await createHistory(writer, mainAuthority, 'sender');
-    let historyReceiver = await createHistory(replica, replicaAuthority, 'recipient');
+    const historyCapabilities = new WeakMap();
+    const historyCapability = async (storage, authority, role) => {
+      // Acquire a fresh native permission after reopen. Alternate review
+      // scopes on the same connection all exercise the same admitted pair.
+      if (!historyCapabilities.has(storage)) {
+        const capability = await acquire(authority, role);
+        assert(capability, `history fixture ${role} permission unavailable`);
+        historyCapabilities.set(storage, capability);
+      }
+      return historyCapabilities.get(storage);
+    };
+    const createHistory = async (party, authority, role, transferId = historyConsent, selectedPeer = peerId, reviewedText) => {
+      const { storage } = party;
+      return createDMOwnDeviceSync({ api, storage, capability: await historyCapability(storage, authority, role), clock,
+        history: { peerId: selectedPeer, transferId, requireCurrent: historyAuthority, ...(reviewedText && { reviewedText }) } });
+    };
+    async function reviewText(selectedPeer, expiresAtMs) {
+      const result = await captureFriendsHistoryTextReview({ storage: writer.storage, profileId: profile.profileId, peerId: selectedPeer,
+        expiresAtMs, requireCurrent: () => active && !signal.aborted, clock });
+      assert.equal(result.status, 'ready');
+      return result;
+    }
     const historyPublication = { operationId: randomBytes(16).toString('hex'), expiresAtMs: clock() + 15_000 };
+    const { review: receiverReview, selectedKeys: reviewedKeys } = await reviewText(peerId, historyPublication.expiresAtMs);
+    const senderReview = { ...receiverReview, selectedKeys: reviewedKeys };
+    let historySender = await createHistory(writer, mainAuthority, 'sender', historyConsent, peerId, senderReview);
+    const historyReceiver = await createHistory(replica, replicaAuthority, 'recipient', historyConsent, peerId, receiverReview);
+    assert.deepEqual(await historySender.stageHistoryText({ ...historyPublication, expiresAtMs: historyPublication.expiresAtMs - 1 }),
+      { status: 'unavailable' });
     assert.deepEqual(await historySender.stageHistoryText(historyPublication), { status: 'staged', revision: 1 });
+    assert.deepEqual(await historySender.stageHistoryText(historyPublication), { status: 'already-staged', revision: 1 });
+    await writer.storage.close();
+    writer.storage = writer.open('open');
+    const unreviewedSender = await createHistory(writer, mainAuthority, 'sender', historyConsent, peerId);
+    const mismatchedSender = await createHistory(writer, mainAuthority, 'sender', historyConsent, peerId,
+      { ...senderReview, selectedKeys: [...reviewedKeys].reverse() });
+    const beforeSenderReopen = mailbox.counts();
+    for (const sender of [unreviewedSender, mismatchedSender]) {
+      assert.deepEqual(await sender.stageHistoryText(historyPublication), { status: 'unavailable' });
+      assert.deepEqual(await sender.sendPending({ transport: await transport('sender'), signal }), { status: 'unavailable' });
+    }
+    assert.deepEqual(mailbox.counts(), beforeSenderReopen, 'a mismatched source review cannot submit saved ciphertext');
+    historySender = await createHistory(writer, mainAuthority, 'sender', historyConsent, peerId, senderReview);
     assert.deepEqual(await historySender.stageHistoryText(historyPublication), { status: 'already-staged', revision: 1 });
     assert.deepEqual(await historySender.sendPending({ transport: await transport('sender'), signal }), { status: 'relay-accepted', revision: 1 });
     const historyReference = await mailbox.reference();
@@ -1932,13 +1973,17 @@ async function exercise() {
     assert.deepEqual(await wrongScope.receive({ reference: historyReference, transport: await transport('recipient'), signal }), { status: 'unavailable' });
     const otherGrant = await createHistory(replica, replicaAuthority, 'recipient', cancelledConsent);
     assert.deepEqual(await otherGrant.receive({ reference: historyReference, transport: await transport('recipient'), signal }), { status: 'retry' });
+    const wrongReview = { ...receiverReview, snapshotDigest: id() };
+    const mismatchedReader = await createHistory(replica, replicaAuthority, 'recipient', historyConsent, peerId, wrongReview);
+    const beforeWrongReview = mailbox.counts()[1];
+    assert.deepEqual(await mismatchedReader.receive({ reference: historyReference, transport: await transport('recipient'), signal }), { status: 'retry' });
+    const wrongCount = await createHistory(replica, replicaAuthority, 'recipient', historyConsent, peerId,
+      { ...receiverReview, rowCount: receiverReview.rowCount + 1 });
+    assert.deepEqual(await wrongCount.receive({ reference: historyReference, transport: await transport('recipient'), signal }), { status: 'retry' });
+    assert.equal(mailbox.counts()[1], beforeWrongReview, 'an unreviewed digest or row count cannot acknowledge the first page');
+    assert.equal(await replica.storage.transaction(tx => tx.readConversationTimeline({ profileId: profile.profileId, peerId, nowMs: clock() })), null);
     assert.deepEqual(await historyReceiver.receive({ reference: historyReference, transport: await transport('recipient'), signal }),
       { status: 'applied', acknowledged: true });
-    await replica.storage.close();
-    replica.storage = replica.open('open');
-    historyReceiver = await createHistory(replica, replicaAuthority, 'recipient');
-    assert.deepEqual(await historyReceiver.receive({ reference: historyReference, transport: await transport('recipient'), signal }),
-      { status: 'duplicate', acknowledged: true });
     await replica.storage.transaction(async tx => {
       const scope = { profileId: profile.profileId, peerId, nowMs: clock() };
       const page = await tx.readConversationTimeline(scope);
@@ -1977,6 +2022,34 @@ async function exercise() {
     } };
     assert.deepEqual(await abandoned.sendPending({ transport: unreachableTransport, signal }), { status: 'unavailable' });
     assert.deepEqual(mailbox.counts(), wireBefore);
+    const refreshScope = () => ({ profileId: profile.profileId, peerId: refreshPeer, nowMs: clock() });
+    const [removeId, keepId, lateId] = [id(), id(), id()];
+    const addToReviewedConversation = (messageId, text) => writer.storage.transaction(tx => tx.saveIncoming(
+      { ...oldIncoming, senderProfileId: refreshPeer, envelopeId: id() }, { messageId, text, digest: id(), receipt: Buffer.of(1) }));
+    await addToReviewedConversation(removeId, 'Removed after review');
+    await addToReviewedConversation(keepId, 'Kept after a fresh review');
+    const refreshDeadline = clock() + 15_000;
+    const stale = await reviewText(refreshPeer, refreshDeadline);
+    const staleSender = await createHistory(writer, mainAuthority, 'sender', staleReviewConsent, refreshPeer,
+      { ...stale.review, selectedKeys: stale.selectedKeys });
+    await writer.storage.transaction(tx => tx.removeIncomingHistory({ ...refreshScope(), messageId: removeId }));
+    const beforeChangedReview = mailbox.counts();
+    assert.deepEqual(await staleSender.stageHistoryText({ operationId: randomBytes(16).toString('hex'), expiresAtMs: refreshDeadline }), { status: 'unavailable' });
+    assert.deepEqual(await staleSender.sendPending({ transport: await transport('sender'), signal }), { status: 'unavailable' });
+    assert.deepEqual(mailbox.counts(), beforeChangedReview);
+    assert.equal(await replica.storage.transaction(tx => tx.readConversationTimeline(refreshScope())), null);
+    const refreshed = await reviewText(refreshPeer, refreshDeadline);
+    assert.notEqual(refreshed.review.snapshotDigest, stale.review.snapshotDigest);
+    await addToReviewedConversation(lateId, 'Arrived after the fresh review');
+    const freshSender = await createHistory(writer, mainAuthority, 'sender', refreshedConsent, refreshPeer,
+      { ...refreshed.review, selectedKeys: refreshed.selectedKeys });
+    const freshReceiver = await createHistory(replica, replicaAuthority, 'recipient', refreshedConsent, refreshPeer, refreshed.review);
+    assert.deepEqual(await freshSender.stageHistoryText({ operationId: randomBytes(16).toString('hex'), expiresAtMs: refreshDeadline }),
+      { status: 'staged', revision: 1 });
+    assert.deepEqual(await freshSender.sendPending({ transport: await transport('sender'), signal }), { status: 'relay-accepted', revision: 1 });
+    assert.deepEqual(await freshReceiver.receive({ reference: await mailbox.reference(), transport: await transport('recipient'), signal }),
+      { status: 'applied', acknowledged: true });
+    assert.deepEqual((await replica.storage.transaction(tx => tx.readConversationTimeline(refreshScope()))).items.map(item => item.messageId), [keepId]);
     const pagedRows = Array.from({ length: 7 }, (_, index) => ({ messageId: id(), text: `Page fixture ${index}: ` + 't'.repeat(275) }));
     const lateRows = ['Arrived after staging the first archive page', 'Arrived after the first page was accepted']
       .map(text => ({ messageId: id(), text }));
@@ -2039,9 +2112,11 @@ async function exercise() {
     console.log('PASS protected old history followed the same authenticated Signal lane into normal Paw timeline without delivery state');
     console.log('PASS native text archive retained the original snapshot across late source messages, restaging and reopen');
 
-    const redactedWriter = await createHistory(writer, mainAuthority, 'sender', redactedPagedConsent, pagedPeer);
-    const redactedReader = await createHistory(replica, replicaAuthority, 'recipient', redactedPagedConsent, pagedPeer);
     const redactedPublication = { operationId: randomBytes(16).toString('hex'), expiresAtMs: clock() + 15_000 };
+    const redactedReview = await reviewText(pagedPeer, redactedPublication.expiresAtMs);
+    const redactedWriter = await createHistory(writer, mainAuthority, 'sender', redactedPagedConsent, pagedPeer,
+      { ...redactedReview.review, selectedKeys: redactedReview.selectedKeys });
+    const redactedReader = await createHistory(replica, replicaAuthority, 'recipient', redactedPagedConsent, pagedPeer, redactedReview.review);
     assert.deepEqual(await redactedWriter.stageHistoryText(redactedPublication), { status: 'staged', revision: 1 });
     assert.deepEqual(await redactedWriter.sendPending({ transport: await transport('sender'), signal }),
       { status: 'relay-accepted', revision: 1 });
@@ -2184,7 +2259,18 @@ async function exercise() {
       assert.equal(await tx.importFriendsHistoryAttachment({ ...fileQuery, attachment: archive, requireCurrent: () => true }), false);
     });
     console.log('PASS archived sealed attachment resumed after separate SQLCipher reopens, exported exact verified bytes and respected tombstone');
-    receiver = await sync(replica, replicaAuthority, 'recipient');
+    const beforeWrongReplay = mailbox.counts();
+    for (const review of [undefined, wrongReview, { ...receiverReview, rowCount: receiverReview.rowCount + 1 }]) {
+      const reopened = await createHistory(replica, replicaAuthority, 'recipient', historyConsent, peerId, review);
+      assert.deepEqual(await reopened.receive({ reference: historyReference, transport: await transport('recipient'), signal }), { status: 'unavailable' });
+    }
+    assert.deepEqual(mailbox.counts(), beforeWrongReplay, 'stored receipt authenticates only the reviewed snapshot after reopen');
+    const reopenedHistoryReceiver = await createHistory(replica, replicaAuthority, 'recipient', historyConsent, peerId, receiverReview);
+    assert.deepEqual(await reopenedHistoryReceiver.receive({ reference: historyReference, transport: await transport('recipient'), signal }),
+      { status: 'duplicate', acknowledged: true });
+    console.log('PASS native archive verifies reviewed selection before stage, handoff, final import and saved replay');
+    receiver = createDMOwnDeviceSync({ api, storage: replica.storage, clock,
+      capability: await historyCapability(replica.storage, replicaAuthority, 'recipient') });
     for (const party of parties) assert.notEqual(readFileSync(party.db).subarray(0, 16).toString('ascii'), 'SQLite format 3\0');
     const approvalFrame = friendsRosterWriterFrame(profile.profileKey, proof.approval);
     const authorityId = createHash('sha256').update(approvalFrame).update(Buffer.from(proof.approval.signature, 'base64url')).digest('hex');

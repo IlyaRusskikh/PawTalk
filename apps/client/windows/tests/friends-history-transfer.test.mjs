@@ -8,7 +8,8 @@ import test from 'node:test';
 import transfer from '../electron/friends-history-transfer.cjs';
 import storageAPI from '../electron/dm-transactional-state.cjs';
 
-const { captureFriendsHistoryTransferText } = transfer;
+const { captureFriendsHistoryTransferText, captureFriendsHistoryTextReview, friendsHistoryTextSnapshotDigest,
+  readFriendsHistoryTextReview } = transfer;
 const { DMTransactionalState } = storageAPI;
 const require = createRequire(import.meta.url);
 const id = value => value.repeat(64);
@@ -110,6 +111,13 @@ test('a protected snapshot follows mixed and prior history, omits deleted and no
     ]);
     assert.equal(snapshot.rows[0].timeMs, 100);
     assert(!reads.some(name => name.startsWith('out.') || name.includes('private-ratchet')));
+    const approval = await captureFriendsHistoryTextReview({ storage, profileId, peerId, clock, requireCurrent, expiresAtMs });
+    const scope = { snapshotDigest: friendsHistoryTextSnapshotDigest(snapshot.rows), rowCount: 3, expiresAtMs };
+    const selectedKeys = ['outgoing.' + id('4'), 'incoming.' + id('3'), 'incoming.' + id('1')];
+    assert.deepEqual(approval, { status: 'ready', review: scope, selectedKeys, excluded: snapshot.excluded });
+    assert(Object.isFrozen(approval.review) && Object.isFrozen(approval.selectedKeys));
+    assert.deepEqual(await captureFriendsHistoryTextReview({ storage, profileId, peerId, clock, requireCurrent, expiresAtMs: clock() }),
+      { status: 'unavailable' });
     assert.equal(await storage.transaction(async tx => (await tx.getState('private-ratchet', 'scope')).toString()), 'independent protected state');
     if (addon) {
       const bytes = await readFile(database);
@@ -117,6 +125,23 @@ test('a protected snapshot follows mixed and prior history, omits deleted and no
       assert.equal(bytes.includes(Buffer.from('visible incoming')), false);
     }
   } finally { await storage.close(); }
+});
+
+test('a private text review binds selection cardinality, expiry, and role', () => {
+  const review = { snapshotDigest: id('a'), rowCount: 2, expiresAtMs };
+  const selectedKeys = ['incoming.' + id('1'), 'outgoing.' + id('2')];
+  const sender = { sender: true, deadline: expiresAtMs };
+  const receiver = { sender: false, deadline: expiresAtMs };
+  assert.deepEqual(readFriendsHistoryTextReview(review, receiver), { review });
+  assert.deepEqual(readFriendsHistoryTextReview({ ...review, selectedKeys }, sender), { review, selectedKeys });
+  assert.equal(readFriendsHistoryTextReview(review, sender), null);
+  assert.equal(readFriendsHistoryTextReview({ ...review, selectedKeys }, receiver), null);
+  assert.equal(readFriendsHistoryTextReview({ ...review, expiresAtMs: expiresAtMs + 1 }, receiver), null);
+  assert.equal(readFriendsHistoryTextReview({ ...review, rowCount: 801 }, receiver), null);
+  assert.equal(readFriendsHistoryTextReview({ ...review, selectedKeys: [selectedKeys[0], selectedKeys[0]] }, sender), null);
+  const sparse = selectedKeys.slice();
+  delete sparse[1];
+  assert.equal(readFriendsHistoryTextReview({ ...review, selectedKeys: sparse }, sender), null);
 });
 
 test('an oversized snapshot and a broken continuation never return partial plaintext', async () => {

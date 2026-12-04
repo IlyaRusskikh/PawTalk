@@ -1,7 +1,10 @@
 'use strict';
 
+const { createHash } = require('node:crypto');
+
 const pageSize = 25;
 const maxPages = 64;
+const maxReviewedHistoryRows = 32 * pageSize;
 const maxSnapshotBytes = 2 * 1024 * 1024;
 const maxTextBytes = 64 * 1024;
 const historySelectionKey = /^(incoming|outgoing)\.[0-9a-f]{64}$/;
@@ -16,7 +19,23 @@ class CaptureRetired extends Error {}
 
 function isFriendsHistoryTransferSelection(keys) {
   return Array.isArray(keys) && keys.length > 0 && keys.length <= maxPages * pageSize &&
-    keys.every(key => typeof key === 'string' && key.length === 73 && historySelectionKey.test(key)) && new Set(keys).size === keys.length;
+    Array.from(keys).every(key => typeof key === 'string' && key.length === 73 && historySelectionKey.test(key)) && new Set(keys).size === keys.length;
+}
+
+function friendsHistoryTextSnapshotDigest(rows) {
+  return createHash('sha256').update(JSON.stringify(rows)).digest('hex');
+}
+
+function readFriendsHistoryTextReview(input, { sender, deadline }) {
+  const fields = ['snapshotDigest', 'rowCount', 'expiresAtMs', ...(sender ? ['selectedKeys'] : [])];
+  if (!input || typeof input !== 'object' || Array.isArray(input) || Reflect.ownKeys(input).length !== fields.length ||
+      !fields.every(field => Object.hasOwn(input, field))) return null;
+  const { snapshotDigest, rowCount, expiresAtMs, selectedKeys } = input;
+  if (!isId(snapshotDigest) || !isTime(rowCount) || rowCount > maxReviewedHistoryRows || !isTime(expiresAtMs) ||
+      !isTime(deadline) || expiresAtMs > deadline ||
+      (sender && (!isFriendsHistoryTransferSelection(selectedKeys) || selectedKeys.length !== rowCount))) return null;
+  const review = Object.freeze({ snapshotDigest, rowCount, expiresAtMs });
+  return Object.freeze({ review, ...(sender && { selectedKeys: Object.freeze([...selectedKeys]) }) });
 }
 
 function nextHistoryCursor(next, current) {
@@ -162,5 +181,28 @@ async function captureFriendsHistoryTransferText({ storage, profileId, peerId, r
   }
 }
 
+// Compute the text-only projection that a separate, trusted transfer review
+// can approve. Only the source keeps the selected row references. This read
+// authorizes no packet, establishes no session and returns no message body.
+async function captureFriendsHistoryTextReview({ storage, profileId, peerId, expiresAtMs, requireCurrent, clock = Date.now } = {}) {
+  if (!isTime(expiresAtMs) || typeof requireCurrent !== 'function' || typeof clock !== 'function') return unavailable;
+  let observedAt = 0;
+  function live() {
+    const now = clock();
+    if (!isTime(now) || now < observedAt || now >= expiresAtMs || requireCurrent() !== true) return false;
+    observedAt = now;
+    return true;
+  }
+  const captured = await captureFriendsHistoryTransferText({ storage, profileId, peerId, requireCurrent: live, clock });
+  if (captured.status !== 'captured') return captured;
+  const { rows, excluded } = captured;
+  if (!rows.length) return unavailable;
+  if (rows.length > maxReviewedHistoryRows) return tooLarge;
+  const review = readFriendsHistoryTextReview({ snapshotDigest: friendsHistoryTextSnapshotDigest(rows), rowCount: rows.length, expiresAtMs,
+    selectedKeys: rows.map(({ direction, messageId }) => direction + '.' + messageId) }, { sender: true, deadline: expiresAtMs });
+  return review && live() ? Object.freeze({ status: 'ready', ...review, excluded }) : unavailable;
+}
+
 module.exports = { captureFriendsHistoryTransferText, readFriendsHistoryTransferRows, isFriendsChronologicalCursor,
-  captureFriendsHistoryTransferTextFromTransaction: readTextHistory, isFriendsHistoryTransferSelection };
+  captureFriendsHistoryTransferTextFromTransaction: readTextHistory, isFriendsHistoryTransferSelection,
+  captureFriendsHistoryTextReview, friendsHistoryTextSnapshotDigest, readFriendsHistoryTextReview };

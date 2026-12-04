@@ -6,7 +6,7 @@ const { signatureFrame } = require('../../../../shared/framing.mjs');
 const { createDMSignalBinding, readDMLocalSignalRegistration } = require('./dm-signal-binding.cjs');
 const { readOwnDeviceSyncAuthority, readOwnDeviceSyncContext, sameOwnDeviceSyncContext } = require('./friends-own-device-sync-authority.cjs');
 const { captureFriendsHistoryTransferTextFromTransaction, readFriendsHistoryTransferRows,
-  isFriendsHistoryTransferSelection } = require('./friends-history-transfer.cjs');
+  isFriendsHistoryTransferSelection, friendsHistoryTextSnapshotDigest, readFriendsHistoryTextReview } = require('./friends-history-transfer.cjs');
 const { permitsEstablishedOwnDeviceSync, temporaryOwnDeviceStateBinding, ownDeviceSignalState } = require('./dm-own-device-bootstrap.cjs');
 const { createOwnSharedPinTransfer } = require('./dm-own-shared-pin.cjs');
 const { createOwnSharedUnpinTransfer } = require('./dm-own-shared-unpin.cjs');
@@ -94,19 +94,21 @@ function packetBytes(encoded) {
   return result;
 }
 
-function readSent(row, publisher, activity) {
+function readSent(row, publisher, activity, history) {
   const savedActivityPolicy = activity && row != null && Object.hasOwn(row, 'activityPolicyRevision');
   const savedActivitySource = savedActivityPolicy && Object.hasOwn(row, 'activityObservedAtMs');
   const savedClockFloor = activity && row != null && Object.hasOwn(row, 'clockFloorAtMs');
+  const reviewed = history && row != null && Object.hasOwn(row, 'reviewedRowCount');
   if (!exact(row, ['version', 'binding', 'operationId', 'envelopeId', 'expiresAtMs', 'revision', 'bodyDigest', 'ciphertext', 'accepted',
     ...(publisher ? ['page', 'chainDigest'] : []), ...(savedActivityPolicy ? ['activityPolicyRevision'] : []),
-    ...(savedActivitySource ? ['activityObservedAtMs', 'activitySharesTimestamp'] : []), ...(savedClockFloor ? ['clockFloorAtMs'] : [])]) ||
+    ...(savedActivitySource ? ['activityObservedAtMs', 'activitySharesTimestamp'] : []), ...(savedClockFloor ? ['clockFloorAtMs'] : []),
+    ...(reviewed ? ['reviewedRowCount'] : [])]) ||
       row.version !== 1 || ![row.binding, row.envelopeId, row.bodyDigest].every(isId) || !isOperation(row.operationId) ||
       !positive(row.expiresAtMs) || !positive(row.revision) || (publisher && (!positive(row.page) || !isId(row.chainDigest))) ||
       (savedActivityPolicy && !positive(row.activityPolicyRevision)) ||
       (savedActivitySource && (!positive(row.activityObservedAtMs) || row.activityObservedAtMs >= row.expiresAtMs ||
         typeof row.activitySharesTimestamp !== 'boolean')) ||
-      (savedClockFloor && !positive(row.clockFloorAtMs)) ||
+      (savedClockFloor && !positive(row.clockFloorAtMs)) || (reviewed && !positive(row.reviewedRowCount)) ||
       typeof row.accepted !== 'boolean') throw invalid();
   packetBytes(row.ciphertext);
   return row;
@@ -115,12 +117,14 @@ function readSent(row, publisher, activity) {
 function readReceived(row, history, sharedPin, presence, relationship, sharedUnpin) {
   const field = sharedUnpin ? 'unpinDigest' : relationship ? 'relationshipDigest' : presence ? 'presenceDigest'
     : sharedPin ? 'sharedPinDigest' : history ? 'historyDigest' : 'nickname';
-  if (!exact(row, ['version', 'revision', 'binding', field, 'seen', ...(history ? ['pageCount', 'historyExpiresAtMs'] : [])]) ||
+  const reviewed = history && row && Object.hasOwn(row, 'reviewedRowCount');
+  if (!exact(row, ['version', 'revision', 'binding', field, 'seen', ...(history ? ['pageCount', 'historyExpiresAtMs'] : []),
+    ...(reviewed ? ['reviewedRowCount'] : [])]) ||
       row.version !== (sharedUnpin ? 6 : relationship ? 5 : presence ? 4 : sharedPin ? 3 : history ? 2 : 1) || !positive(row.revision) ||
       !isId(row.binding) || (sharedPin ? row.revision !== 1 || !isId(row.sharedPinDigest) :
         history || presence || relationship || sharedUnpin ? !isId(row[field]) : normalizeNickname(row.nickname) !== row.nickname) ||
       (history && (!positive(row.pageCount) || row.pageCount > maxHistoryPages || row.revision > row.pageCount ||
-        !positive(row.historyExpiresAtMs))) ||
+        !positive(row.historyExpiresAtMs) || (reviewed && (!positive(row.reviewedRowCount) || row.reviewedRowCount < row.pageCount)))) ||
       !Array.isArray(row.seen) || row.seen.length < 1 || row.seen.length > maxSeen) throw invalid();
   const ids = new Set();
   for (const seen of row.seen) {
@@ -229,8 +233,9 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
   const pin = sharedPin !== undefined && createOwnSharedPinTransfer({ storage, context, role, deviceId, options: sharedPin });
   const unpin = sharedUnpin !== undefined && createOwnSharedUnpinTransfer({ storage, context, role, deviceId, options: sharedUnpin, clock });
   const groupedArchive = history != null && Object.hasOwn(history, 'permitsGalleryArchive');
+  const reviewedHistory = history != null && Object.hasOwn(history, 'reviewedText');
   if (history !== undefined && (!exact(history, ['peerId', 'transferId', 'requireCurrent', ...(history?.attachment ? ['attachment'] : []),
-    ...(groupedArchive ? ['permitsGalleryArchive'] : [])]) ||
+    ...(groupedArchive ? ['permitsGalleryArchive'] : []), ...(reviewedHistory ? ['reviewedText'] : [])]) ||
       !isId(history.peerId) || history.peerId === profileId || !isOperation(history.transferId) ||
       typeof history.requireCurrent !== 'function' ||
       (groupedArchive && (!history.attachment || typeof history.permitsGalleryArchive !== 'function')))) throw invalid();
@@ -238,12 +243,16 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
   if (requested && (!exact(requested, ['direction', 'messageId', ...(role === 'sender' ? ['directory'] : [])]) ||
       !['incoming', 'outgoing'].includes(requested.direction) || !isId(requested.messageId) ||
       (role === 'sender' && (typeof requested.directory !== 'string' || !path.isAbsolute(requested.directory))))) throw invalid();
+  const approvedText = reviewedHistory && readFriendsHistoryTextReview(history.reviewedText,
+    { sender: role === 'sender', deadline: context.expiresAtMs });
+  if (reviewedHistory && (requested || !approvedText)) throw invalid();
   const attachmentScope = requested && Object.freeze({ direction: requested.direction, messageId: requested.messageId,
     ...(groupedArchive && { gallery: true }) });
   const attachmentDirectory = requested?.directory;
   const historyScope = history && Object.freeze({ profileId, senderDeviceId, recipientDeviceId,
     rosterHead: context.rosterHead, route: context.route, routeRevision: context.routeRevision, expiresAtMs: context.expiresAtMs,
-    role, peerId: history.peerId, transferId: history.transferId, ...(attachmentScope && { attachment: attachmentScope }) });
+    role, peerId: history.peerId, transferId: history.transferId, ...(attachmentScope && { attachment: attachmentScope }),
+    ...(approvedText && { reviewedText: approvedText.review }) });
   const verifyHistory = scope => history.requireCurrent(scope) === true &&
     (!groupedArchive || history.permitsGalleryArchive(scope) === true);
   const local = { profileId, deviceId };
@@ -260,14 +269,24 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
   const relationshipInbox = 'own-device-relationship-inbox';
   const inbox = discoverRelationship ? 'own-device-relationship-seen' : relationshipScope ? relationshipInbox : presence ? `own-presence-${presenceChange.kind}-inbox`
     : unpin ? 'own-device-unpin-inbox' : pin ? 'own-device-pin-inbox' : attachmentScope ? 'own-device-history-file-inbox' : historyScope ? 'own-device-history-inbox' : received;
-  const receivedRow = row => readReceived(row, historyScope, pin, presence, relationshipScope, unpin);
+  const receivedRow = row => {
+    const saved = readReceived(row, historyScope, pin, presence, relationshipScope, unpin);
+    if (!matchesApprovedText(saved.historyDigest, saved.historyExpiresAtMs) ||
+        saved.reviewedRowCount !== approvedText?.review?.rowCount) throw new ScopeLost();
+    return saved;
+  };
   const relationshipBinding = peerId => digest(signatureFrame('pawtalk-friends-own-relationship-v1', contextDigest(context), peerId));
   const binding = discoverRelationship ? digest(signatureFrame('pawtalk-friends-own-relationship-seen-v1', contextDigest(context)))
     : outboundClosure ? closureBinding(outboundClosure) : relationshipScope ? relationshipBinding(relationshipScope.peerId)
     : presence ? digest(signatureFrame('pawtalk-friends-own-presence-queue-v1', contextDigest(context),
     presenceChange.kind, publisher ? '' : ownPresenceAuthorizationDigest(presencePolicy.authorization)))
     : unpin ? digest(signatureFrame('pawtalk-friends-own-unpin-binding-v1', contextDigest(context), unpin.approvalDigest)) : contextDigest(context);
-  const sentRow = row => readSent(row, publisher, activity);
+  const sentRow = row => {
+    const saved = readSent(row, publisher, activity, historyScope);
+    if (!matchesApprovedText(saved.bodyDigest, saved.expiresAtMs) ||
+        saved.reviewedRowCount !== approvedText?.review?.rowCount) throw new ScopeLost();
+    return saved;
+  };
   let last = 0;
 
   function observeExpiry(time, deadline, onExpiry) {
@@ -278,7 +297,7 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
     const time = clock();
     if (onExpiry) observeExpiry(time, deadline, onExpiry);
     if (!positive(time) || time < last || time >= deadline || authority.current() !== true ||
-        (historyScope && verifyHistory(historyScope) !== true) || (pin && !pin.current()) ||
+        (historyScope && verifyHistory(historyScope) !== true) || (approvedText && time >= approvedText.review.expiresAtMs) || (pin && !pin.current()) ||
         (relationshipScope && relationshipScope.requireCurrent() !== true) || (unpin && unpin.current() !== true)) throw new ScopeLost();
     if (publisher && presenceChange.requireCurrent() !== true) throw new ScopeLost();
     if (presence && !publisher) {
@@ -355,11 +374,17 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
       revision, pageCount, snapshotDigest, transferId: historyScope.transferId, peerId: historyScope.peerId, ...payload };
   }
 
+  function matchesApprovedText(snapshotDigest, expiresAtMs) {
+    return !approvedText || (snapshotDigest === approvedText.review.snapshotDigest && expiresAtMs === approvedText.review.expiresAtMs);
+  }
+
   function readHistoryBody(bytes, envelopeId, expiresAtMs) {
     if (!Buffer.isBuffer(bytes) || !bytes.length || bytes.length > maxHistoryPlaintextBytes) throw invalid();
     const parsed = JSON.parse(bytes.toString('utf8'));
     const expected = historyPacket(envelopeId, expiresAtMs, parsed?.revision, parsed?.pageCount, parsed?.snapshotDigest,
       attachmentScope ? parsed?.chunk : parsed?.rows);
+    if (!matchesApprovedText(expected.snapshotDigest, expiresAtMs) ||
+        (approvedText && (expected.pageCount > approvedText.review.rowCount || expected.rows.length > approvedText.review.rowCount))) throw invalid();
     const canonical = Buffer.from(JSON.stringify(expected));
     try {
       if (!canonical.equals(bytes)) throw invalid();
@@ -401,11 +426,14 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
     // Keep references only. Re-read the selected rows under current authority
     // on every handoff so deletion or edits cannot publish a stale snapshot.
     const selection = await readHistorySelection(tx, previous);
+    if (approvedText && previous && (!selection || selection.keys.length !== approvedText.selectedKeys.length ||
+        selection.keys.some((key, index) => key !== approvedText.selectedKeys[index]))) return null;
     const snapshot = await captureFriendsHistoryTransferTextFromTransaction(tx,
-      { profileId, peerId: historyScope.peerId }, live(), live, selection?.keys);
+      { profileId, peerId: historyScope.peerId }, live(), live, selection?.keys ?? approvedText?.selectedKeys);
     if (snapshot.status === 'too-large') throw new HistoryTooLarge();
     if (snapshot.status !== 'captured' || !snapshot.rows.length) return null;
-    const snapshotDigest = digest(JSON.stringify(snapshot.rows));
+    const snapshotDigest = friendsHistoryTextSnapshotDigest(snapshot.rows);
+    if (!matchesApprovedText(snapshotDigest, deadline) || (approvedText && snapshot.rows.length !== approvedText.review.rowCount)) return null;
     const pages = [];
     let rows = [];
     const fits = candidate => candidate.length <= 25 && Buffer.byteLength(JSON.stringify(historyPacket('0'.repeat(64), deadline,
@@ -469,7 +497,8 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
     }
     const all = pages.flat();
     if (new Set(all.map(item => item.direction + '.' + item.messageId)).size !== all.length ||
-        digest(JSON.stringify(all)) !== body.snapshotDigest) throw invalid();
+        friendsHistoryTextSnapshotDigest(all) !== body.snapshotDigest || !matchesApprovedText(body.snapshotDigest, body.expiresAtMs) ||
+        (approvedText && all.length !== approvedText.review.rowCount)) throw invalid();
     for (const [index, rows] of pages.entries()) {
       await tx.importFriendsHistoryText({ profileId, peerId: historyScope.peerId, rows });
       if (index + 1 < body.revision) await tx.removeState(historyPages, pageKey(index + 1));
@@ -559,6 +588,7 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
           if (unpin) await unpin.staged(tx, { envelopeId, ciphertextDigest: digest(packet), expiresAtMs });
           await writeState(tx, outbox, key, { version: 1, binding, operationId, envelopeId, expiresAtMs, revision, bodyDigest,
             ciphertext: packet.toString('base64'), accepted: false, ...(publisher && { page: snap.page, chainDigest: snap.chainDigest }),
+            ...(approvedText && { reviewedRowCount: approvedText.review.rowCount }),
             ...(activity && { activityPolicyRevision: snap.policyRevision, activityObservedAtMs: snap.observedAtMs,
               activitySharesTimestamp: Object.hasOwn(snap, 'lastActivityAtMs') }),
             ...(activity && previous?.clockFloorAtMs && { clockFloorAtMs: previous.clockFloorAtMs }) });
@@ -719,6 +749,7 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
   }
 
   async function stageHistory({ operationId, expiresAtMs, expectedRevision = 0 } = {}) {
+    if (approvedText && expiresAtMs !== approvedText.review.expiresAtMs) return unavailable;
     return stage(operationId, expectedRevision, expiresAtMs, (tx, previous) => captureHistory(tx, expiresAtMs, previous));
   }
 
@@ -940,6 +971,7 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
     const reference = readReference(input);
     if (role !== 'recipient' || !reference || !transportCurrent(transport, 'fetch') || !transportCurrent(transport, 'acknowledge')) return unavailable;
     const { expiresAtMs } = reference;
+    if (approvedText && expiresAtMs !== approvedText.review.expiresAtMs) return unavailable;
     const { envelopeId } = reference.address;
     function marker(row) {
       const found = row?.seen.find(item => item.envelopeId === envelopeId);
@@ -1008,7 +1040,8 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
             // Relay copy available under the same approved operation.
             if (pinStatus === 'waiting-for-predecessor') throw invalid();
             const head = changed ? { version: pin ? 3 : historyScope ? 2 : 1, revision: body.revision, binding, [valueField]: bodyValue,
-              ...(historyScope && { pageCount: body.pageCount, historyExpiresAtMs: body.expiresAtMs }) }
+              ...(historyScope && { pageCount: body.pageCount, historyExpiresAtMs: body.expiresAtMs }),
+              ...(approvedText && { reviewedRowCount: approvedText.review.rowCount }) }
               : { version: pin ? 3 : 1, revision: previous.revision, binding: previous.binding, [valueField]: previous[valueField] };
             await writeState(tx, inbox, key, { ...head, seen: [...recent, item] });
             signal?.throwIfAborted();
@@ -1062,7 +1095,7 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
     try {
       return await writer(storage, context.expiresAtMs, async tx => {
         if (role === 'sender') {
-          const row = await readState(tx, outbox, key, readSent);
+          const row = await readState(tx, outbox, key, sentRow);
           if (row && (row.binding !== binding || row.expiresAtMs <= current())) return unavailable;
           const stagedThrough = row?.revision ?? 0;
           return { status: 'progress', stagedThrough, relayAcceptedThrough: stagedThrough - (row && !row.accepted ? 1 : 0) };
