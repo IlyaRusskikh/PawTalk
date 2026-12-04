@@ -1,4 +1,5 @@
 import {Fragment, useCallback, useEffect, useRef, useState} from 'react';
+import {RelayOperationsJournal} from './RelayOperationsJournal';
 import {RelayWarningSettings, relayWarningValues, type RelayWarningValues} from './RelayWarningSettings';
 
 type Checkpoint = {id: string; generation: string};
@@ -368,6 +369,7 @@ export function RelayOverviewPage({communityStatus, blocked, language, t, openDi
           <CheckpointDetails checkpoint={lastConfirmed} language={language} t={t} />
         </> : <p>{t(record?.recovery.available ? 'relayNoHistory' : 'relayRecoveryUnavailable')}</p>}
       </section>
+      <RelayOperationsJournal blocked={blocked} language={language} t={t} />
     </div>
   );
 }

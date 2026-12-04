@@ -6,6 +6,7 @@ let setupRequired=new URL(location.href).searchParams.has('setup');if(setupRequi
 const listeners=new Set(),calls=[];let failure='',hold=false,holdAction='apply',release,startupBusy=1;
 let serverUpdate={status:'idle'},backups=[{name:'backup-0123456789ab',created:1794448800}];
 let relayOverview=null,liveRelay=false;
+let relayOperations={currentObservation:'unavailable',windows:[]};
 let backupArchiveStatus='community';
 const emit=()=>listeners.forEach(fn=>fn({...view,operations:[...(view.busy?[view.busy]:[]),...(view.operations||[])]}));
 const snapshot=()=>({setupRequired,initialized:view.initialized,values:{...values},serverVersion:'0.10.1',managerVersion:'0.4.0',update:view.update,serverUpdate,backups:backups.map(value=>({...value})),...(backupArchiveStatus===undefined?{}:{backupArchiveStatus})});
@@ -25,6 +26,7 @@ contextBridge.exposeInMainWorld('manager',{
     if(liveRelay)return {...relayOverview,runtimeObservation:{...relayOverview.runtimeObservation,observedAtMs:Date.now()}};
     return relayOverview??{hostState:setupRequired?'not-installed':'not-configured',recovery:{available:true,current:null,lastConfirmed:null}};
    }
+   if(action==='relay-operations')return relayOperations;
    if(action==='relay-intake'){
     const selected=relayOverview?.intakeControl;
     if(!selected||!Object.keys(selected).every(key=>selected[key]===payload[key]))throw Error('conflict');
@@ -63,6 +65,7 @@ contextBridge.exposeInMainWorld('managerFixture',{
  calls:()=>calls,
  state:value=>{view={...view,...value};emit();},
  relay:value=>{relayOverview=value;liveRelay=false;},
+ relayOperations:value=>{relayOperations=value;},
  liveRelay:value=>{relayOverview=value;liveRelay=true;},
  backupArchive:status=>{backupArchiveStatus=status;},
  failNext:code=>failure=code,

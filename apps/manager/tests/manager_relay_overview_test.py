@@ -282,6 +282,21 @@ class RelayOverviewTest(unittest.TestCase):
                                                      require_live=require_commit_locks)
             self.assertTrue(result['operationsCollected'])
             self.assertEqual(read_relay_operations(self.directory, now_ms=observed)[0]['counts'], {'started': 1})
+            controller = SimpleNamespace(directory=self.directory, root=self.directory.parent)
+            with (patch.object(cli, 'WINDOWS', True),
+                  patch.object(cli, 'host', return_value=SimpleNamespace(returncode=0, stdout=json.dumps(signed).encode())) as native):
+                observed_report = cli.desktop_execute(controller, 'relay-operations', {})
+                self.assertEqual(observed_report['currentObservation'], 'collected')
+                self.assertEqual(observed_report['windows'], read_relay_operations(self.directory, now_ms=observed))
+                self.assertEqual(set(observed_report['windows'][0]), {'startMs', 'partial', 'gapBefore', 'counts'})
+                native.assert_called_once_with('relay-operations-status', controller.root, timeout=4)
+                native.reset_mock()
+                with self.assertRaises(ValueError):
+                    cli.desktop_execute(controller, 'relay-operations', {'directory': 'arbitrary'})
+                native.assert_not_called()
+                native.return_value = SimpleNamespace(returncode=5, stdout=b'')
+                previous = cli.desktop_execute(controller, 'relay-operations', {})
+                self.assertEqual(previous, observed_report | {'currentObservation': 'unavailable'})
 
     def test_windows_current_reset_requires_exact_authority(self):
         checksum = 'b' * 64

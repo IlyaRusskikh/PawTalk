@@ -22,3 +22,7 @@
 .relay-capacity-reference th[scope="col"],.relay-capacity-reference td{text-align:center}
 
 .setup-sources{display:flex;flex-direction:column;gap:16px;margin:24px 0}.setup-sources>label{display:flex;flex-direction:row;align-items:center;gap:10px;cursor:pointer}.setup-sources input{width:16px;height:16px;flex:none}.setup-package{display:flex;flex-direction:column;gap:16px}.setup-package code{overflow-wrap:anywhere;font-size:12px}.first-setup .form-fields{display:flex;flex-direction:column;gap:20px}
+
+.relay-journal summary { cursor: pointer; font-weight: 600; }
+.relay-journal-windows { display: grid; gap: 12px; padding-left: 24px; }
+.relay-journal-windows li > div + div { margin-top: 4px; }

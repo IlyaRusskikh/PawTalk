@@ -210,6 +210,42 @@ app.whenReady().then(async()=>{
     await until(`!(${relayText('relayPauseIntake')})`,'unsupported snapshot retires the action');
     assert.equal((await intakeCalls()).length,before+3,'no automatic retries');
    }
+   if(!reduced){
+    const journal='.relay-journal';
+    const journalCalls=()=>run('window.managerFixture.calls().filter(call=>call.action==="relay-operations")');
+    const reads=(await journalCalls()).length;
+    const start=1794448800000;
+    const report={currentObservation:'unavailable',windows:[
+      {startMs:start,partial:false,gapBefore:false,counts:{started:1}},
+      {startMs:start+60000,partial:true,gapBefore:true,counts:{quotaDenied:7}},
+    ]};
+    await run(`window.managerFixture.relayOperations(${JSON.stringify(report)})`);
+    assert.equal((await journalCalls()).length,reads,'collapsed journal does not query the host');
+    await run(`document.querySelector('${journal} summary').click()`);
+    await until(`document.querySelectorAll('${journal} li').length===2`,'Relay journal renders retained windows');
+    assert.deepEqual((await journalCalls()).at(-1),{action:'relay-operations',payload:{}});
+    assert.ok(await run(`document.querySelector('${journal}').textContent.includes(${JSON.stringify(t('relayJournalObservationUnavailable'))})`));
+    const latest=await run(`document.querySelector('${journal} li').textContent`);
+    for(const key of ['relayJournalPartial','relayJournalGap','relayEventQuotaDenied'])assert.ok(latest.includes(t(key)));
+    assert.ok(latest.includes('7')&&latest.includes('UTC'));
+    await run(`window.managerFixture.relayOperations({currentObservation:'collected',windows:[{startMs:${start},partial:false,gapBefore:false,counts:{path:'foreign path'}}]})`);
+    await run(`document.querySelector('${journal} button').click()`);
+    await until(`document.querySelector('${journal}').textContent.includes(${JSON.stringify(t('relayJournalReadFailed'))})`,'invalid Relay journal does not replace valid saved display');
+    assert.equal(await run(`document.querySelectorAll('${journal} li').length`),2);
+    assert.ok(await run(`document.querySelector('${journal}').textContent.includes(${JSON.stringify(t('relayJournalPrevious'))})`));
+    assert.equal(await run(`document.querySelector('${journal}').textContent.includes('foreign path')`),false);
+    const beforeHeld=(await journalCalls()).length;
+    await run(`window.managerFixture.holdNext('relay-operations');document.querySelector('${journal} button').click()`);
+    await until(`window.managerFixture.calls().filter(call=>call.action==="relay-operations").length===${beforeHeld+1}`,'journal read is in flight');
+    await run(`document.querySelector('${journal} summary').click()`);
+    await until(`!document.querySelector('${journal}').open`,'journal closed during read');
+    await run(`document.querySelector('${journal} summary').click()`);
+    await until(`document.querySelector('${journal}').open`,'journal reopened before reply');
+    await run(`window.managerFixture.relayOperations(${JSON.stringify(report)});window.managerFixture.release()`);
+    await until(`window.managerFixture.calls().filter(call=>call.action==="relay-operations").length===${beforeHeld+2}`,'reopened journal requests its own observation');
+    await until(`!document.querySelector('${journal}').textContent.includes(${JSON.stringify(t('relayJournalPrevious'))})`,'fresh report replaces past read');
+    await run(`document.querySelector('${journal} summary').click()`);
+   }
    await click(t('relayOpenDiagnostics'));await until(`document.querySelector('h1').textContent===${JSON.stringify(t('diagnostics'))}`,'open diagnostics from Relay');
    await click(t('network'));assert.equal(await run(`document.querySelector('input[type=number]').value`),'18445','Relay refresh preserves unsaved settings');
    await setInput('input[type=number]','18443');

@@ -1923,7 +1923,7 @@ def _relay_authority_status(controller):
     return result
 
 
-def relay_operations_command(controller):
+def relay_operations_report(controller):
     try:
         from .relay_operations import read_relay_operations
     except ImportError:
@@ -1941,7 +1941,11 @@ def relay_operations_command(controller):
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
             pass
     windows = read_relay_operations(controller.directory, now_ms=time.time_ns() // 1_000_000)
-    print(json.dumps({'currentObservation': 'collected' if collected else 'unavailable', 'windows': windows}))
+    return {'currentObservation': 'collected' if collected else 'unavailable', 'windows': windows}
+
+
+def relay_operations_command(controller):
+    print(json.dumps(relay_operations_report(controller)))
     return 0
 
 
@@ -2224,7 +2228,7 @@ def arguments(argv):
     settings = sub.add_parser('settings')
     settings.add_argument('--apply',action='store_true')
     desktop = sub.add_parser('desktop')
-    desktop.add_argument('action',choices=['snapshot','relay-overview','relay-intake','relay-warning-settings','apply','initial-admin','backup-create','backup-restore','backup-delete','diagnostics','logs','check-updates','check-server-updates','install-manager-update','install-server-update','inspect-server-package','install-server-package','setup-server'])
+    desktop.add_argument('action',choices=['snapshot','relay-overview','relay-operations','relay-intake','relay-warning-settings','apply','initial-admin','backup-create','backup-restore','backup-delete','diagnostics','logs','check-updates','check-server-updates','install-manager-update','install-server-update','inspect-server-package','install-server-package','setup-server'])
     sub.add_parser('manager-install')
     config = sub.add_parser('configure')
     config.add_argument('values',nargs='+',help='PAWTALK_FIELD=value')
@@ -2421,6 +2425,10 @@ def _windows_relay_runtime_overview(controller, *, operations=False, inventory_c
 
 
 def desktop_execute(controller,action,request):
+    if action == 'relay-operations':
+        if not WINDOWS or request:
+            raise ValueError('Invalid Relay journal request')
+        return relay_operations_report(controller)
     if action == 'relay-intake':
         if (not WINDOWS or set(request) != {'action', 'runtimeId', 'headToken'}
                 or request['action'] not in ('pause', 'resume')
@@ -2541,8 +2549,8 @@ def desktop_main(root,action):
             # Presentation-only preferences have their own compare-and-set lock.
             value=desktop_execute(controller,action,request)
             print(json.dumps(dict(value=value),ensure_ascii=False)); return 0
-        if (not controller.state_file.exists() or (controller.directory/'setup.json').exists()) and action not in ('snapshot','relay-overview','apply','setup-server','inspect-server-package','logs','diagnostics'): raise ValueError('No installed room')
-        if action in ('snapshot','relay-overview','relay-intake','logs','diagnostics'):
+        if (not controller.state_file.exists() or (controller.directory/'setup.json').exists()) and action not in ('snapshot','relay-overview','relay-operations','apply','setup-server','inspect-server-package','logs','diagnostics'): raise ValueError('No installed room')
+        if action in ('snapshot','relay-overview','relay-operations','relay-intake','logs','diagnostics'):
             # The protected Relay transition acquires operation.lock through Server.
             # Read-only views also run without an outer operation lock.
             value=desktop_execute(controller,action,request)
