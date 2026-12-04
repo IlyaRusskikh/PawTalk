@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import test from 'node:test';
+import { jpeg } from './fixtures/dm-attachment-preview.mjs';
 import { buildFriendsFileManifest } from '../electron/friends-file-manifest.cjs';
 import { decodeDMFileEnvelope, dmFileCaptionDigest, dmFileManifestDigest, encodeDMFileEnvelope } from '../electron/dm-file-envelope.cjs';
 import { decodeDMFilePreviewEnvelope, encodeDMFilePreviewEnvelope, maxDMFilePreviewEdge, maxDMFilePreviewEnvelopeBytes,
@@ -18,17 +19,6 @@ const rejected = { code: 'DM_FILE_PREVIEW_ENVELOPE_INVALID' };
 const legacyRejected = { code: 'DM_FILE_ENVELOPE_INVALID' };
 const json = value => Buffer.from(JSON.stringify(value));
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
-
-// An 8×6 solid-color JPEG generated with the Windows JPEG encoder.
-const jpeg = Buffer.from(
-  '/9j/4AAQSkZJRgABAQEAYABgAAD/2wBDAAMCAgMCAgMDAwMEAwMEBQgFBQQEBQoHBwYIDAoMDAsKCwsNDhIQDQ4RDgsLEBYQERMUFRUVDA8XGB' +
-  'YUGBIUFRT/2wBDAQMEBAUEBQkFBQkUDQsNFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBT/wAARCAAG' +
-  'AAgDASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhBy' +
-  'JxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKT' +
-  'lJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAA' +
-  'AAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRom' +
-  'JygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExc' +
-  'bHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwDh6KKK/rA/HD//2Q==', 'base64');
 
 function manifest(fileId, messageId, kind = 'image', mediaType = 'image/jpeg') {
   return buildFriendsFileManifest({ fileId: id(fileId), messageId: id(messageId), originProfileId: address.senderProfileId,

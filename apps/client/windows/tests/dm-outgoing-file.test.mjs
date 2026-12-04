@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import test from 'node:test';
+import { jpeg } from './fixtures/dm-attachment-preview.mjs';
 import { applyFriendshipEvent } from '../../../../shared/dm-friendship.mjs';
 import outbox from '../electron/dm-outgoing-file.cjs';
 import storageLayer from '../electron/dm-transactional-state.cjs';
 import envelope from '../electron/dm-file-envelope.cjs';
+import { decodeDMFilePreviewEnvelope } from '../electron/dm-file-preview-envelope.cjs';
 import manifests from '../electron/friends-file-manifest.cjs';
 import pairs from '../electron/friends-pair-store.cjs';
 import identities from '../electron/friends-root-public.cjs';
@@ -66,7 +68,9 @@ async function fixture(t, { beforeEncrypt, onPut } = {}) {
   const bound = raw.delivery(tx => ({
     async encryptMessage(selected, plaintext, options) {
       assert.deepEqual(options, { requireWhisper: true });
-      invocations.push({ selected, decoded: decodeDMFileEnvelope(selected, plaintext, {
+      const version = JSON.parse(plaintext).version;
+      const decode = version === 5 ? decodeDMFilePreviewEnvelope : decodeDMFileEnvelope;
+      invocations.push({ selected, version, decoded: decode(selected, plaintext, {
         originAuthorization: fileContext.originAuthorization, recipientAuthorization: binding.recipientAuthorization,
         reference: referenceFor(selected.envelopeId),
       }), borrowed: plaintext });
@@ -97,8 +101,8 @@ async function fixture(t, { beforeEncrypt, onPut } = {}) {
   };
   return { raw, options, invocations,
     stage: overrides => stageOutgoingDMFile({ ...options, ...overrides }),
-    read: (selected = address) => raw.transaction(tx => readStagedOutgoingDMFileFromTransaction(tx,
-      { storage: bound, address: selected, nowMs: time })),
+    read: (selected = address, supportsPreview) => raw.transaction(tx => readStagedOutgoingDMFileFromTransaction(tx,
+      { storage: bound, address: selected, nowMs: time, supportsPreview })),
     list: overrides => listStagedOutgoingDMFiles({ storage: bound, senderProfileId, senderDeviceId, nowMs: time, ...overrides }),
     allow(selected, reference) { references.set(selected.envelopeId, reference); },
     setTime(value) { time = value; },
@@ -106,12 +110,12 @@ async function fixture(t, { beforeEncrypt, onPut } = {}) {
     setSupports(value) { supports = value; },
     sealedReads: () => sealedReads,
     snapshot: () => new Map(committed),
-    async reopenRead(selected = address) {
+    async reopenRead(selected = address, supportsPreview) {
       await raw.close();
       const reopened = new DMTransactionalState({ ...connection }, senderProfileId);
       t.after(() => reopened.close());
       return reopened.transaction(tx => readStagedOutgoingDMFileFromTransaction(tx,
-        { storage: reopened, address: selected, nowMs: time }));
+        { storage: reopened, address: selected, nowMs: time, supportsPreview }));
     },
     async block() {
       const { decision, nextState } = applyFriendshipEvent({ localProfileId: senderProfileId,
@@ -147,6 +151,57 @@ test('addressed file packet, ratchet, marker and discovery index commit together
   assert.equal(f.invocations.length, 1);
   assert.equal((await f.read()).receiptDigest, id('a'));
   assert.deepEqual(await f.reopenRead(), { ...prepared, receiptDigest: id('a') });
+});
+
+test('qualified previews use the exact-device gate and preserve the selected packet across retry and reopen', async t => {
+  const f = await fixture(t);
+  const photo = buildFriendsFileManifest({ ...fileContext, kind: 'image', mediaType: 'image/jpeg' }, sealed);
+  let live = true;
+  const supportsPreview = scope => {
+    assert.ok(Object.isFrozen(scope) && Object.isFrozen(scope.address) && Object.isFrozen(scope.reference));
+    assert.deepEqual(scope, { address, reference: binding.reference, recipientAuthorization: binding.recipientAuthorization });
+    return live;
+  };
+  assert.deepEqual(await f.stage({ manifest: photo, previewJPEG: jpeg, supportsPreview }), { status: 'staged' });
+  const prepared = await f.read(address, supportsPreview);
+  assert.equal(prepared.preview, true);
+  assert.equal(f.invocations[0].version, 5);
+  assert.equal(f.invocations[0].decoded.preview.bytes, jpeg.toString('base64'));
+  assert.deepEqual(f.invocations[0].decoded.reference, binding.reference);
+  assert.equal(await f.read(), null);
+  const changedJPEG = Buffer.from('new preview candidate');
+  assert.deepEqual(await f.stage({ manifest: photo, previewJPEG: changedJPEG, supportsPreview }), { status: 'already-staged' });
+  live = false;
+  assert.deepEqual(await f.stage({ manifest: photo, supportsPreview }), { status: 'unavailable' });
+  assert.equal(await f.read(address, supportsPreview), null);
+  live = true;
+  assert.deepEqual(await f.reopenRead(address, supportsPreview), prepared);
+  assert.equal(f.invocations.length, 1);
+});
+
+test('malformed or unsupported previews leave the outgoing legacy file envelope unchanged', async t => {
+  const photo = buildFriendsFileManifest({ ...fileContext, kind: 'image', mediaType: 'image/jpeg' }, sealed);
+  for (const [previewJPEG, supportsPreview] of [[jpeg, () => false], [jpeg.subarray(0, -1), () => true]]) {
+    const f = await fixture(t);
+    assert.deepEqual(await f.stage({ manifest: photo, previewJPEG, supportsPreview }), { status: 'staged' });
+    assert.equal(f.invocations[0].version, 3);
+    assert.deepEqual(f.invocations[0].decoded, { manifest: photo, reference: binding.reference });
+    assert.equal((await f.read()).preview, undefined);
+    assert.deepEqual(await f.stage({ manifest: photo, previewJPEG: jpeg, supportsPreview: () => true }), { status: 'already-staged' });
+    assert.equal(f.invocations.length, 1);
+  }
+});
+
+test('losing exact-device preview support during encryption rolls back the packet and ratchet', async t => {
+  let live = true;
+  const f = await fixture(t, { beforeEncrypt() { live = false; } });
+  const photo = buildFriendsFileManifest({ ...fileContext, kind: 'image', mediaType: 'image/jpeg' }, sealed);
+  const original = f.snapshot();
+  assert.deepEqual(await f.stage({ manifest: photo, previewJPEG: jpeg, supportsPreview: () => live }), { status: 'unavailable' });
+  assert.deepEqual(f.snapshot(), original);
+  assert.equal(f.invocations[0].version, 5);
+  assert.deepEqual(await f.stage({ manifest: photo }), { status: 'staged' });
+  assert.equal(f.invocations[1].version, 3);
 });
 
 test('a prepared gallery envelope resumes only with the exact member binding', async t => {

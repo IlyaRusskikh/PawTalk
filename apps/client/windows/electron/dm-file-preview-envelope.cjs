@@ -39,28 +39,42 @@ function encodeDMFilePreviewEnvelope(address, original, expected, jpeg) {
   return bytes;
 }
 
-function readEnvelope(bytes, readOriginal) {
+function readPreviewDescriptor(supplied, original) {
+  if (typeof supplied?.bytes !== 'string' || !supplied.bytes.length || supplied.bytes.length > maxEncodedJPEGBytes) throw invalid();
+  const jpeg = Buffer.from(supplied.bytes, 'base64');
+  try {
+    const preview = readPreview(jpeg, original);
+    if (JSON.stringify(preview) !== JSON.stringify(supplied)) throw invalid();
+    return preview;
+  } finally {
+    jpeg.fill(0);
+  }
+}
+
+function readEnvelope(bytes, readOriginal, preserveOriginal = false) {
   if (!Buffer.isBuffer(bytes) || !bytes.length || bytes.length > maxDMFilePreviewEnvelopeBytes) throw invalid();
   let decoded;
   try { decoded = JSON.parse(bytes.toString('utf8')); } catch { throw invalid(); }
-  if (decoded?.version !== version || typeof decoded.preview?.bytes !== 'string' ||
-      !decoded.preview.bytes.length || decoded.preview.bytes.length > maxEncodedJPEGBytes) throw invalid();
+  if (decoded?.version !== version || !Object.hasOwn(decoded, 'preview')) throw invalid();
   const { preview: suppliedPreview, ...payload } = decoded;
   const original = Buffer.from(JSON.stringify({ ...payload, version: Object.hasOwn(payload, 'group') ? 4 : 3 }));
-  const jpeg = Buffer.from(suppliedPreview.bytes, 'base64');
   try {
     const attachment = readOriginal(original);
     if (!['image', 'video'].includes(attachment.manifest.file.kind)) throw invalid();
-    const preview = readPreview(jpeg, original);
-    const canonical = wireEnvelope(payload, preview);
+    const canonical = wireEnvelope(payload, suppliedPreview);
     try {
       if (!canonical.equals(bytes)) throw invalid();
-      return Object.freeze({ ...attachment, preview });
     } finally {
       canonical.fill(0);
     }
+    try {
+      const preview = readPreviewDescriptor(suppliedPreview, original);
+      return Object.freeze({ ...attachment, preview });
+    } catch (error) {
+      if (!preserveOriginal || error?.code !== 'DM_FILE_PREVIEW_ENVELOPE_INVALID') throw error;
+      return Object.freeze({ ...attachment, original: Buffer.from(original) });
+    }
   } finally {
-    jpeg.fill(0);
     original.fill(0);
   }
 }
@@ -77,5 +91,11 @@ function readDMFilePreviewEnvelopeCandidate(address, bytes, routeScope) {
   return readEnvelope(bytes, original => readDMFileEnvelopeCandidate(address, original, routeScope));
 }
 
+// Qualified receive can keep the independently valid attachment when only
+// its optional preview descriptor fails. The returned legacy bytes are owned by the caller.
+function readQualifiedDMFilePreviewCandidate(address, bytes, routeScope) {
+  return readEnvelope(bytes, original => readDMFileEnvelopeCandidate(address, original, routeScope), true);
+}
+
 module.exports = { encodeDMFilePreviewEnvelope, decodeDMFilePreviewEnvelope, readDMFilePreviewEnvelopeCandidate,
-  maxDMFilePreviewEnvelopeBytes, maxDMFilePreviewJPEGBytes, maxDMFilePreviewEdge };
+  readQualifiedDMFilePreviewCandidate, maxDMFilePreviewEnvelopeBytes, maxDMFilePreviewJPEGBytes, maxDMFilePreviewEdge };

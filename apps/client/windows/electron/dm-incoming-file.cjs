@@ -2,6 +2,8 @@
 
 const { copyDMAddress, encodeDMReceipt } = require('./dm-message-delivery.cjs');
 const { decodeDMFileEnvelope, readDMFileEnvelopeCandidate, dmFileManifestDigest: manifestDigest } = require('./dm-file-envelope.cjs');
+const { decodeDMFilePreviewEnvelope, readDMFilePreviewEnvelopeCandidate, readQualifiedDMFilePreviewCandidate,
+  maxDMFilePreviewEnvelopeBytes } = require('./dm-file-preview-envelope.cjs');
 const { stageDMIncomingFileGroup, verifyDMIncomingFileGroup } = require('./dm-incoming-file-group.cjs');
 const { projectFileManifest } = require('./dm-history-attachment.cjs');
 const { receivedFriendsMediaDescriptor } = require('./friends-media-descriptor.cjs');
@@ -9,6 +11,7 @@ const { commitFriendsMediaPublication } = require('./friends-media-publication.c
 
 const maxPacketBytes = 8 * 1024;
 const maxReceiptBytes = 256 * 1024;
+const previewRecordVersion = 2;
 const id = /^[0-9a-f]{64}$/;
 const invalid = () => Object.assign(new Error('Incoming Friends file state or authority mismatch'), { code: 'DM_INCOMING_FILE_INVALID' });
 
@@ -22,8 +25,17 @@ function readBytes(value, maximum) {
   return bytes;
 }
 
-function encodeRecord(packetDigest, envelope, receipt) {
-  return Buffer.from(JSON.stringify({ version: 1, packetDigest, envelope, receipt }));
+function encodeRecord(packetDigest, envelope, receipt, version = 1) {
+  return Buffer.from(JSON.stringify({ version, packetDigest, envelope, receipt }));
+}
+
+function readRecordVersion(value) {
+  if ((value?.version !== 1 && value?.version !== previewRecordVersion) || !id.test(value.packetDigest)) throw invalid();
+  return value.version;
+}
+
+function readRecordEnvelope(value) {
+  return readBytes(value.envelope, value.version === previewRecordVersion ? maxDMFilePreviewEnvelopeBytes : maxPacketBytes);
 }
 
 async function readStoredDMIncomingFileRecord(tx, { profileId, peerId, messageId }) {
@@ -37,15 +49,16 @@ async function readStoredDMIncomingFileRecord(tx, { profileId, peerId, messageId
   let canonical;
   try {
     const value = JSON.parse(record.toString('utf8'));
-    if (value?.version !== 1 || !id.test(value.packetDigest)) throw invalid();
-    canonical = encodeRecord(value.packetDigest, value.envelope, value.receipt);
+    const version = readRecordVersion(value);
+    canonical = encodeRecord(value.packetDigest, value.envelope, value.receipt, version);
     if (!record.equals(canonical)) throw invalid();
     if (value.receipt !== null) receipt = readBytes(value.receipt, maxReceiptBytes);
-    envelope = readBytes(value.envelope, maxPacketBytes);
+    envelope = readRecordEnvelope(value);
     // The locator is only created after independent Relay validation. An
     // announced file still needs a committed local copy before offline access.
     const saved = JSON.parse(envelope.toString('utf8'));
-    const { manifest, reference, group } = decodeDMFileEnvelope(address, envelope, { originAuthorization: saved.manifest?.file?.originAuthorization,
+    const decode = version === previewRecordVersion ? decodeDMFilePreviewEnvelope : decodeDMFileEnvelope;
+    const { manifest, reference, group } = decode(address, envelope, { originAuthorization: saved.manifest?.file?.originAuthorization,
       recipientAuthorization: saved.recipientAuthorization, reference: saved.reference });
     if (manifest.file.messageId !== messageId || manifestDigest(manifest) !== expected ||
         JSON.stringify(projectFileManifest(manifest)) !== JSON.stringify(metadata)) throw invalid();
@@ -88,14 +101,17 @@ async function readExpiredDMIncomingFileRecoverySource(tx, selection, nowMs) {
 // Session decrypt and candidate storage share a transaction. Transport and
 // file publication run after commit, outside the shared ratchet writer.
 function createDMIncomingFileReceiver({ storage, address: input, originAuthorization, recipientAuthorization,
-  relayId, generationId, expiresAtMs, routeRevision, requireCurrent, resolveReference, persist, shouldDownload, now = Date.now, signal }) {
+  relayId, generationId, expiresAtMs, routeRevision, requireCurrent, resolveReference, persist, shouldDownload, supportsPreview,
+  now = Date.now, signal }) {
   const address = copyDMAddress(input);
   if (![originAuthorization, recipientAuthorization, relayId, generationId].every(value => typeof value === 'string' && id.test(value)) ||
       !Number.isSafeInteger(expiresAtMs) || expiresAtMs <= 0 || address.senderProfileId === address.recipientProfileId ||
       (routeRevision !== undefined && (!Number.isSafeInteger(routeRevision) || routeRevision <= 0)) ||
       (shouldDownload !== undefined && typeof shouldDownload !== 'function') ||
+      (supportsPreview !== undefined && typeof supportsPreview !== 'function') ||
       [requireCurrent, resolveReference, persist, now].some(fn => typeof fn !== 'function')) throw invalid();
   const scope = Object.freeze({ originAuthorization, recipientAuthorization, relayId, generationId, expiresAtMs, routeRevision });
+  const canPreview = () => supportsPreview?.(address, scope) === true;
   const addressJSON = JSON.stringify(address);
   let observedAt = 0;
   function ensureCurrent(target = address) {
@@ -109,18 +125,20 @@ function createDMIncomingFileReceiver({ storage, address: input, originAuthoriza
   function parseRecord(record, packetDigest) {
     let value;
     try { value = JSON.parse(record.toString('utf8')); } catch { throw invalid(); }
-    if (value?.version !== 1 || value.packetDigest !== packetDigest || !id.test(packetDigest)) throw invalid();
-    const canonical = encodeRecord(packetDigest, value.envelope, value.receipt);
+    const version = readRecordVersion(value);
+    if (value.packetDigest !== packetDigest) throw invalid();
+    const canonical = encodeRecord(packetDigest, value.envelope, value.receipt, version);
     try {
       if (!canonical.equals(record)) throw invalid();
     } finally {
       canonical.fill(0);
     }
-    const envelope = readBytes(value.envelope, maxPacketBytes);
+    const envelope = readRecordEnvelope(value);
     try {
-      const candidate = readDMFileEnvelopeCandidate(address, envelope, scope);
+      const readCandidate = version === previewRecordVersion ? readDMFilePreviewEnvelopeCandidate : readDMFileEnvelopeCandidate;
+      const candidate = readCandidate(address, envelope, scope);
       const receipt = value.receipt === null ? null : readBytes(value.receipt, maxReceiptBytes);
-      return { candidate, envelope, receipt };
+      return { candidate, envelope, receipt, version };
     } catch (error) {
       envelope.fill(0);
       throw error;
@@ -131,16 +149,22 @@ function createDMIncomingFileReceiver({ storage, address: input, originAuthoriza
     async stage(tx, target, plaintext, packetDigest) {
       ensureCurrent(target);
       if (!id.test(packetDigest)) throw invalid();
-      const { manifest, group } = readDMFileEnvelopeCandidate(address, plaintext, scope);
-      const membership = { address, group, messageId: manifest.file.messageId, manifestDigest: manifestDigest(manifest) };
-      const record = encodeRecord(packetDigest, plaintext.toString('base64url'), null);
+      const qualified = Buffer.isBuffer(plaintext) && plaintext.length <= maxDMFilePreviewEnvelopeBytes && canPreview() &&
+        JSON.parse(plaintext.toString('utf8'))?.version === 5;
+      const readCandidate = qualified ? readQualifiedDMFilePreviewCandidate : readDMFileEnvelopeCandidate;
+      const { manifest, group, preview, original } = readCandidate(address, plaintext, scope);
+      let record;
       try {
+        const membership = { address, group, messageId: manifest.file.messageId, manifestDigest: manifestDigest(manifest) };
+        record = encodeRecord(packetDigest, (original ?? plaintext).toString('base64url'), null, preview ? previewRecordVersion : 1);
         await stageDMIncomingFileGroup(tx, membership);
         await tx.reserveIncomingFile(address, { messageId: membership.messageId, manifestDigest: membership.manifestDigest, record });
         ensureCurrent();
+        if (preview && !canPreview()) throw invalid();
         return { kind: 'attachment', duplicate: false };
       } finally {
-        record.fill(0);
+        record?.fill(0);
+        original?.fill(0);
       }
     },
     retry(target, record, packetDigest) {
@@ -178,7 +202,8 @@ function createDMIncomingFileReceiver({ storage, address: input, originAuthoriza
         ensureCurrent();
         const reference = await resolveReference(saved.candidate.reference.objectId);
         ensureCurrent();
-        const { manifest, group } = decodeDMFileEnvelope(address, saved.envelope, { originAuthorization, recipientAuthorization, reference });
+        const decode = saved.version === previewRecordVersion ? decodeDMFilePreviewEnvelope : decodeDMFileEnvelope;
+        const { manifest, group, preview } = decode(address, saved.envelope, { originAuthorization, recipientAuthorization, reference });
         const { messageId } = manifest.file;
         const fileDigest = manifestDigest(manifest);
         const membership = { address, messageId, manifestDigest: fileDigest, group };
@@ -205,7 +230,10 @@ function createDMIncomingFileReceiver({ storage, address: input, originAuthoriza
               current.fill(0);
             }
           });
-          if (pending) return pending;
+          if (pending) {
+            ensureCurrent();
+            return { ...pending, ...(preview && canPreview() && { preview }) };
+          }
         }
         // Media writers call this again under their directory lock before
         // publishing. A history deletion wins over a stale download retry.
@@ -233,7 +261,7 @@ function createDMIncomingFileReceiver({ storage, address: input, originAuthoriza
             if (!current.equals(original)) throw invalid();
             const receipt = await tx.encryptReceipt(address, encodeDMReceipt(address, packetDigest));
             if (!Buffer.isBuffer(receipt) || receipt.length === 0 || receipt.length > maxReceiptBytes) throw invalid();
-            next = encodeRecord(packetDigest, saved.envelope.toString('base64url'), receipt.toString('base64url'));
+            next = encodeRecord(packetDigest, saved.envelope.toString('base64url'), receipt.toString('base64url'), saved.version);
             ensureCurrent();
             await tx.updateIncomingFile(address, original, next);
             ensureCurrent();

@@ -5,10 +5,12 @@ import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { jpeg } from './fixtures/dm-attachment-preview.mjs';
 import incomingFile from '../electron/dm-incoming-file.cjs';
 import incomingGroup from '../electron/dm-incoming-file-group.cjs';
 import delivery from '../electron/dm-message-delivery.cjs';
 import outboxEnvelope from '../electron/dm-file-envelope.cjs';
+import { encodeDMFilePreviewEnvelope } from '../electron/dm-file-preview-envelope.cjs';
 import fileManifest from '../electron/friends-file-manifest.cjs';
 import fileCrypto from '../electron/friends-file-crypto.cjs';
 import receivedStore from '../electron/friends-received-file-store.cjs';
@@ -72,11 +74,11 @@ async function fixture(t, native, { history = false } = {}) {
     await store.close();
     if (native) { await fs.unlink(database); await fs.rmdir(root); }
   });
-  function operations(target = address, file = manifest, bytes = packet, ref = reference, routeRevision, group) {
+  function operations(target = address, file = manifest, bytes = packet, ref = reference, routeRevision, group, { wire, supportsPreview } = {}) {
     const storage = store.delivery(tx => ({
       async decryptMessage() {
         await tx.putState('test-ratchet', 'decrypt', Buffer.of(++decryptions));
-        return encodeDMFileEnvelope(target, file, { ...binding, reference: ref, ...(group && { group }) });
+        return wire ? Buffer.from(wire) : encodeDMFileEnvelope(target, file, { ...binding, reference: ref, ...(group && { group }) });
       },
       async encryptReceipt(selected, plaintext) {
         assert.deepEqual(plaintext, encodeDMReceipt(selected, digest(bytes)));
@@ -89,6 +91,7 @@ async function fixture(t, native, { history = false } = {}) {
       recipientAuthorization: binding.recipientAuthorization, relayId: ref.relayId, generationId: ref.generationId,
       expiresAtMs: ref.expiresAtMs, routeRevision, requireCurrent: () => true, now: () => 100,
       resolveReference: objectId => { assert.equal(objectId, ref.objectId); return resolvedReference ?? ref; },
+      ...(supportsPreview && { supportsPreview }),
       ...(shouldDownload && { shouldDownload }),
       async persist(selected) {
         assert.equal(selected.requireCurrent(), true);
@@ -157,6 +160,74 @@ test('a pending attachment survives reopening and yields a receipt only after pe
 const nativePath = process.env.PAWTALK_TEST_DM_STORAGE_NATIVE;
 test('native SQLCipher reopens the attachment and exact receipt without re-decrypting', { skip: !nativePath }, t =>
   pendingAndReopen(t, createRequire(import.meta.url)(path.resolve(nativePath))));
+
+async function qualifiedPreviewAndReopen(t, native) {
+  const f = await fixture(t, native);
+  const photo = buildFriendsFileManifest({ ...context, kind: 'image', mediaType: 'image/jpeg' }, sealed);
+  const original = encodeDMFileEnvelope(address, photo, binding);
+  const wire = encodeDMFilePreviewEnvelope(address, original, { originAuthorization: context.originAuthorization, ...binding }, jpeg);
+  let live = true;
+  const supportsPreview = (target, scope) => {
+    assert.deepEqual(target, address);
+    assert.equal(scope.routeRevision, reference.routeRevision);
+    return live;
+  };
+  const receiver = () => f.operations(address, photo, packet, reference, reference.routeRevision, undefined, { wire, supportsPreview });
+  f.setDownloadPolicy(() => false);
+  await assert.rejects(f.operations(address, photo, packet, reference, reference.routeRevision, undefined, { wire }).accept(),
+    { code: 'DM_FILE_ENVELOPE_INVALID' });
+  assert.equal(await f.tx(tx => tx.getIncomingFile(address)), null);
+  assert.deepEqual(await receiver().accept(), { kind: 'attachment', duplicate: false });
+  const stored = JSON.parse(await f.tx(tx => tx.getIncomingFile(address)));
+  assert.deepEqual(stored, { version: 2, envelope: wire.toString('base64url'), packetDigest: digest(packet), receipt: null });
+  assert.equal(await f.tx(tx => readPendingDMIncomingFileTransfer(tx, { ...query, deviceId: address.recipientDeviceId })), null);
+  await f.reopen();
+  const resumed = receiver();
+  assert.deepEqual(await resumed.accept(), { kind: 'attachment', duplicate: true });
+  f.setResolvedReference({ ...reference, routeRevision: reference.routeRevision + 1 });
+  await assert.rejects(resumed.finish(), { code: 'DM_FILE_ENVELOPE_INVALID' });
+  assert.equal(await f.tx(tx => readPendingDMIncomingFileTransfer(tx, { ...query, deviceId: address.recipientDeviceId })), null);
+  f.setResolvedReference(undefined);
+  const pending = await resumed.finish();
+  assert.deepEqual(pending, { pending: true, duplicate: false, preview: JSON.parse(wire).preview });
+  assert.deepEqual(f.counts(), { decryptions: 2, receipts: 0, persists: 0 });
+  live = false;
+  assert.deepEqual(await resumed.finish(), { pending: true, duplicate: true });
+  assert.equal((await f.tx(tx => readPendingDMIncomingFileTransfer(tx, { ...query, deviceId: address.recipientDeviceId }))).packetDigest, digest(packet));
+  f.setDownloadPolicy(() => true);
+  assert.deepEqual(await receiver().finish(), { receipt, duplicate: false });
+  assert.deepEqual(await receiver().finish(), { receipt, duplicate: true });
+  assert.equal((await f.tx(tx => readStoredDMIncomingFile(tx, query))).manifest.file.messageId, photo.file.messageId);
+  assert.equal(f.counts().receipts, 1);
+}
+
+test('qualified preview is atomically retained and exposed only after exact reference verification', t => qualifiedPreviewAndReopen(t));
+test('native SQLCipher reopens the qualified preview and preserves the exact original receipt', { skip: !nativePath }, t =>
+  qualifiedPreviewAndReopen(t, createRequire(import.meta.url)(path.resolve(nativePath))));
+
+test('malformed preview data preserves a canonical original but a malformed original still rolls back', async t => {
+  const f = await fixture(t);
+  const photo = buildFriendsFileManifest({ ...context, kind: 'image', mediaType: 'image/jpeg' }, sealed);
+  const original = encodeDMFileEnvelope(address, photo, binding);
+  const value = JSON.parse(encodeDMFilePreviewEnvelope(address, original, { originAuthorization: context.originAuthorization, ...binding }, jpeg));
+  value.preview.digest = id('0');
+  const create = wire => f.operations(address, photo, packet, reference, reference.routeRevision, undefined,
+    { wire: Buffer.from(JSON.stringify(wire)), supportsPreview: () => true });
+  const badOriginal = { ...value, reference: { ...reference, routeRevision: reference.routeRevision + 1 } };
+  await assert.rejects(create(badOriginal).accept(), { code: 'DM_FILE_ENVELOPE_INVALID' });
+  assert.equal(await f.tx(tx => tx.getState('test-ratchet', 'decrypt')), null);
+  assert.equal(await f.tx(tx => tx.getIncomingFile(address)), null);
+  f.setDownloadPolicy(() => false);
+  const receiver = create(value);
+  assert.deepEqual(await receiver.accept(), { kind: 'attachment', duplicate: false });
+  assert.deepEqual(JSON.parse(await f.tx(tx => tx.getIncomingFile(address))), {
+    version: 1, packetDigest: digest(packet), envelope: original.toString('base64url'), receipt: null,
+  });
+  assert.deepEqual(await receiver.finish(), { pending: true, duplicate: false });
+  assert.deepEqual(await receiver.accept(), { kind: 'attachment', duplicate: true });
+  f.setDownloadPolicy(() => true);
+  assert.deepEqual(await create(value).finish(), { receipt, duplicate: false });
+});
 
 function twoMemberGroup() {
   const photo = { ...context, kind: 'image', mediaType: 'image/png' };
