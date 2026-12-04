@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -130,6 +131,18 @@ func testTemporarySiblingConsentHTTPS(t *testing.T, revokeBeforeCommit, alternat
 	siblingSession := openCommunity(siblingCommunity)
 
 	gate := relay.mailbox.gate
+	var delayPrepare atomic.Bool
+	if exerciseReceipt {
+		transition := gate.transition
+		gate.transition = func(ctx context.Context, request relayHostTransitionRequest) (relayHostObservationResponse, error) {
+			if request.Action == relayHostPrepare && delayPrepare.Load() {
+				// Prove the offer remains identical when the wall clock advances
+				// between the Host plan and the committing writer.
+				time.Sleep(5 * time.Millisecond)
+			}
+			return transition(ctx, request)
+		}
+	}
 	scope := gate.authority.scope
 	retained, original := newTestMemberSigner(130), newTestMemberSigner(131)
 	sibling := newTestMemberSigner(132).device
@@ -216,6 +229,9 @@ func testTemporarySiblingConsentHTTPS(t *testing.T, revokeBeforeCommit, alternat
 		}
 		if headers.Get("PawTalk-Temporary-Sibling-Receipt") != "1" {
 			t.Fatal("temporary room did not advertise exact sibling receipt replay")
+		}
+		if headers.Get("PawTalk-Temporary-Sibling-Reactivation") != "1" {
+			t.Fatal("temporary room did not advertise its protected successor exchange")
 		}
 		return peer
 	}
@@ -393,6 +409,7 @@ func testTemporarySiblingConsentHTTPS(t *testing.T, revokeBeforeCommit, alternat
 		t.Fatal("independently enrolled confirmed sibling route is unavailable")
 	}
 	readReceipt := map[string]any{"op": "getConsentReceipt", "digest": offer.Digest}
+	var previouslyUnspent relaySignalPreKeyProof
 	checkReactivation := map[string]any{"op": "getTemporarySiblingReactivationEligibility", "digest": offer.Digest}
 	assertReactivationEligible := func(peer *relayAttachmentHTTPTestPeer) {
 		t.Helper()
@@ -428,6 +445,7 @@ func testTemporarySiblingConsentHTTPS(t *testing.T, revokeBeforeCommit, alternat
 			gate.clock().Add(10*time.Second), 7)
 		fresh := publishSignedConsentPreKey(t, ctx, publisher, sibling, scope, siblingActor.Device, siblingActor.RosterHead,
 			gate.clock().Add(45*time.Second), 8)
+		previouslyUnspent = fresh
 		var claimed relayConsentPreKeyReply
 		headers := send(retainedPeer, claim, http.StatusOK, &claimed)
 		if claimed.Proof == nil || *claimed.Proof != first || len(headers.Values("PawTalk-Consent-PreKey-Expired")) != 0 {
@@ -512,10 +530,94 @@ func testTemporarySiblingConsentHTTPS(t *testing.T, revokeBeforeCommit, alternat
 		if expired.Active {
 			t.Fatal("eligibility reopened the expired delivery route")
 		}
-		send(siblingPeer, map[string]any{"op": "invalidateDirectConsent", "digest": offer.Digest,
-			"requestId": strings.Repeat("9", 64)}, http.StatusOK, nil)
+		issue := map[string]any{"op": "issueTemporarySiblingReactivation", "digest": offer.Digest}
+		var offered, received relayDirectConsentRefreshIssueReply
+		delayPrepare.Store(true)
+		send(retainedPeer, issue, http.StatusOK, &offered)
+		delayPrepare.Store(false)
+		send(siblingPeer, issue, http.StatusOK, &received)
+		if offered.Digest == offer.Digest || offered.Digest != received.Digest ||
+			offered.PeerDeviceID != siblingActor.Device.DeviceID || received.PeerDeviceID != retainedActor.Device.DeviceID ||
+			offered.ChallengeExpiresAtMS != received.ChallengeExpiresAtMS || offered.RouteExpiresAtMS <= status.ExpiresAtMS ||
+			offered.PeerRosterHead != siblingActor.RosterHead || received.PeerRosterHead != retainedActor.RosterHead {
+			t.Fatalf("devices did not receive the same bounded successor: %+v %+v", offered, received)
+		}
+		vote := func(device relayDirectRoutePairDevice, key ed25519.PrivateKey) map[string]any {
+			t.Helper()
+			frame, err := temporarySiblingReactivationVoteFrame(offer.Digest, offered.Digest, scope, device)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return map[string]any{"op": "confirmTemporarySiblingReactivation", "anchorDigest": offer.Digest,
+				"digest": offered.Digest, "signature": signature(key, frame)}
+		}
+		receiverVote := vote(siblingActor.Device, sibling)
+		senderVote := vote(retainedActor.Device, retained.device)
+		send(retainedPeer, receiverVote, http.StatusForbidden, nil)
+		send(retainedPeer, map[string]any{"op": "confirmDirectConsent", "digest": offered.Digest}, http.StatusForbidden, nil)
+		var settled map[string]bool
+		send(siblingPeer, receiverVote, http.StatusOK, &settled)
+		if settled["committed"] {
+			t.Fatal("one vote activated the successor")
+		}
+		send(siblingPeer, receiverVote, http.StatusOK, &settled)
+		if settled["committed"] {
+			t.Fatal("replay counted as a second independent vote")
+		}
+		send(retainedPeer, senderVote, http.StatusOK, &settled)
+		if !settled["committed"] {
+			t.Fatal("second authorized device could not activate the successor")
+		}
+		send(retainedPeer, senderVote, http.StatusOK, &settled)
+		if !settled["committed"] {
+			t.Fatal("committed vote could not be recovered after losing the reply")
+		}
+		var active relayDirectConsentHTTPStatus
+		send(retainedPeer, map[string]any{"op": "lookupDirectConsent", "digest": offered.Digest}, http.StatusOK, &active)
+		if !active.Active || active.SendRevision != status.ReceiveRevision+1 || active.ReceiveRevision != status.SendRevision+1 {
+			t.Fatalf("successor did not replace both directions: %+v, previous %+v", active, status)
+		}
+		packet := map[string]any{"op": "submit", "recipientId": siblingActor.Device.ProfileID, "recipientDeviceId": siblingActor.Device.DeviceID,
+			"envelopeId": strings.Repeat("d", 64), "expiresAtMs": gate.clock().Add(time.Minute).UnixMilli(),
+			"ciphertext": base64.StdEncoding.EncodeToString([]byte("opaque successor fixture packet"))}
+		send(retainedPeer, packet, http.StatusForbidden, nil)
+		packet["routeRevision"] = status.ReceiveRevision
+		send(retainedPeer, packet, http.StatusForbidden, nil)
+		packet["routeRevision"] = active.SendRevision
+		send(retainedPeer, packet, http.StatusOK, nil)
+		send(retainedPeer, readReceipt, http.StatusForbidden, nil)
+		attempt, err := temporarySiblingPreKeyAttempt(scope, retainedActor.Device, siblingActor.Device, offer.Digest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		send(retainedPeer, map[string]any{"op": "claimConsentPreKey", "digest": offer.Digest, "attemptId": attempt}, http.StatusForbidden, nil)
 		send(retainedPeer, checkReactivation, http.StatusForbidden, nil)
-		send(siblingPeer, checkReactivation, http.StatusForbidden, nil)
+		nextAttempt, err := temporarySiblingPreKeyAttempt(scope, retainedActor.Device, siblingActor.Device, offered.Digest)
+		if err != nil || nextAttempt == attempt {
+			t.Fatalf("bootstrap reused its predecessor's allocation: %v", err)
+		}
+		publisher := openMailboxWithScopes(siblingActor, sibling, originalProof, false, relayRequestReceive|relayDirectSend)
+		next := publishSignedConsentPreKey(t, ctx, publisher, sibling, scope, siblingActor.Device, siblingActor.RosterHead,
+			gate.clock().Add(time.Minute), 9)
+		nextClaim := map[string]any{"op": "claimConsentPreKey", "digest": offered.Digest, "attemptId": attempt}
+		send(retainedPeer, nextClaim, http.StatusForbidden, nil)
+		nextClaim["attemptId"] = nextAttempt
+		var allocated relaySignalPreKeyProof
+		for range 2 {
+			var obtained relayConsentPreKeyReply
+			send(retainedPeer, nextClaim, http.StatusOK, &obtained)
+			if obtained.Proof == nil || (*obtained.Proof != next && *obtained.Proof != previouslyUnspent) {
+				t.Fatal("successor did not allocate a never-spent signed key")
+			}
+			if allocated.ECPreKeyID != 0 && allocated != *obtained.Proof {
+				t.Fatal("successor changed its allocation on an exact retry")
+			}
+			allocated = *obtained.Proof
+		}
+		send(siblingPeer, map[string]any{"op": "invalidateDirectConsent", "digest": offered.Digest,
+			"requestId": strings.Repeat("9", 64)}, http.StatusOK, nil)
+		send(retainedPeer, senderVote, http.StatusForbidden, nil)
+		send(siblingPeer, receiverVote, http.StatusForbidden, nil)
 		return
 	}
 	if _, err := gate.change(ctx, strings.Repeat("b", 64), func(ctx context.Context, tx *sql.Tx) error {

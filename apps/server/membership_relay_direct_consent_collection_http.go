@@ -257,7 +257,8 @@ func (mailbox relayDeviceMailbox) siblingCollectionReady(ctx context.Context, tx
 ) (relaySiblingCollectionReply, time.Time, error) {
 	denied := relaySiblingCollectionReply{}
 	offer, err := loadRelayDirectConsentOfferByDigest(ctx, tx, mailbox.gate.authority.scope, row.OfferDigest)
-	if err != nil || row.Alternate != strings.HasPrefix(offer.Key.RequestID, relayDirectAlternateOfferPrefix) {
+	if err != nil || strings.HasPrefix(offer.Key.RequestID, relayDirectReactivationOfferPrefix) ||
+		row.Alternate != strings.HasPrefix(offer.Key.RequestID, relayDirectAlternateOfferPrefix) {
 		return denied, time.Time{}, errRelayDirectRouteDenied
 	}
 	first, second := offer.Terms.route.First, offer.Terms.route.Second

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"database/sql"
+	"strings"
 	"time"
 
 	"pawtalk/server/internal/relaypolicy"
@@ -82,6 +83,7 @@ func authorizeConsentManagedRelayDirectRouteForStore(policy string, store *membe
 		return relayDirectRouteWindow{
 			SenderGrantID: selected.SenderGrantID, RecipientGrantID: selected.RecipientGrantID,
 			ExpiresAt: earlierRelayDeadline(expiresAt, grantDeadline), Revision: selected.Revision,
+			RequireRevision: strings.HasPrefix(offer.Key.RequestID, relayDirectReactivationOfferPrefix),
 		}, nil
 	}
 }

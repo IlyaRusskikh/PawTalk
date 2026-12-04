@@ -25,6 +25,7 @@ type relayDirectRouteWindow struct {
 	RecipientGrantID string
 	ExpiresAt        time.Time
 	Revision         int64
+	RequireRevision  bool
 }
 
 type relayDeviceBroker interface {
@@ -161,7 +162,7 @@ func (mailbox relayDeviceMailbox) submit(ctx context.Context, binding [32]byte, 
 		if err != nil {
 			return err
 		}
-		if session.GrantID != route.SenderGrantID || (input.RouteRevision != 0 && route.Revision != input.RouteRevision) ||
+		if session.GrantID != route.SenderGrantID || ((route.RequireRevision || input.RouteRevision != 0) && route.Revision != input.RouteRevision) ||
 			(mailbox.ownDeviceRevision != 0 && input.ExpiresAt.After(route.ExpiresAt)) {
 			return errRelayDirectRouteDenied
 		}

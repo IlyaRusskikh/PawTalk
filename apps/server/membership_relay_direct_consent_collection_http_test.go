@@ -177,6 +177,9 @@ func testRelayDirectConsentSiblingCollectionSignedTLS(t *testing.T, claimPreKey,
 		if len(headers.Values("PawTalk-Temporary-Sibling-Receipt")) != 0 {
 			t.Fatal("persistent consent advertised temporary sibling receipt replay")
 		}
+		if len(headers.Values("PawTalk-Temporary-Sibling-Reactivation")) != 0 {
+			t.Fatal("persistent consent advertised temporary sibling reactivation")
+		}
 		return peer
 	}
 	retainedPeer := open(dial, retained.Device, relayDirectConsentSessionScopes, "1")

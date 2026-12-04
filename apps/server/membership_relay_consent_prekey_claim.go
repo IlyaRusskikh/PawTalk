@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"strings"
 	"time"
 
 	"pawtalk/server/internal/relaypolicy"
@@ -61,6 +62,18 @@ func (mailbox relayDeviceMailbox) claimConsentPreKey(ctx context.Context, reques
 		peer, collection, err := mailbox.consentPreKeyEndpoints(ctx, tx, now, request.digest, retained, terms)
 		if err != nil {
 			return err
+		}
+		if mailbox.temporarySiblingStore() != nil && collection.TemporaryWitnesses != nil {
+			offer, err := loadRelayDirectConsentOfferByDigest(ctx, tx, scope, request.digest)
+			if err != nil {
+				return errRelayDirectRouteDenied
+			}
+			if strings.HasPrefix(offer.Key.RequestID, relayDirectReactivationOfferPrefix) {
+				attempt, err := temporarySiblingPreKeyAttempt(scope, retained.Device, peer.Device, request.digest)
+				if err != nil || request.attemptID != attempt {
+					return errRelayDirectRouteDenied
+				}
+			}
 		}
 		roster, err := loadRelayRoster(ctx, tx, scope, peer.Device.ProfileID)
 		if err != nil || roster.head != peer.RosterHead {

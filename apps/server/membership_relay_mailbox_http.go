@@ -263,7 +263,7 @@ func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error
 			return request, errRelaySessionDenied
 		}
 		expected = []string{"digest", "feature"}
-	case "issueDirectConsentRefresh", "getTemporarySiblingReactivationEligibility":
+	case "issueDirectConsentRefresh", "getTemporarySiblingReactivationEligibility", "issueTemporarySiblingReactivation":
 		if !validHexID(request.digest, 64) {
 			return request, errRelaySessionDenied
 		}
@@ -286,6 +286,11 @@ func readRelayMailboxHTTPRequest(body io.Reader) (relayMailboxHTTPRequest, error
 			return request, errRelaySessionDenied
 		}
 		expected = []string{"digest", "anchorDigest"}
+	case "confirmTemporarySiblingReactivation":
+		if !validHexID(request.digest, 64) || !validHexID(request.anchorDigest, 64) || request.digest == request.anchorDigest {
+			return request, errRelaySessionDenied
+		}
+		expected = []string{"digest", "anchorDigest", "signature"}
 	case "issueDirectConsent":
 		expected = []string{"requesterId", "requestId"}
 		if seen["includeRouteExpiry"] {
@@ -487,6 +492,9 @@ func (handler *relayMailboxHTTPHandler) ServeHTTP(w http.ResponseWriter, r *http
 		}
 		if request.op == "finish" && handler.mailbox.consentPreKeyHTTPEnabled() {
 			w.Header().Set("PawTalk-Consent-PreKey", "1")
+			if handler.temporaryEnrollment && handler.storageClass == "volatile" && handler.mailbox.temporarySiblingStore() != nil {
+				w.Header().Set("PawTalk-Temporary-Sibling-Reactivation", "1")
+			}
 		}
 		if request.op == "finish" && handler.mailbox.consentReceiptHTTPEnabled() {
 			w.Header().Set("PawTalk-Consent-Receipt", "1")
@@ -689,6 +697,8 @@ func (handler *relayMailboxHTTPHandler) handle(ctx context.Context, controller *
 		return mailbox.temporarySiblingRosterHTTP(ctx, controller, request, binding, credential, reply)
 	case "getTemporarySiblingReactivationEligibility":
 		return mailbox.temporarySiblingReactivationEligibilityHTTP(ctx, controller, request, binding, credential, reply)
+	case "issueTemporarySiblingReactivation", "confirmTemporarySiblingReactivation":
+		return mailbox.temporarySiblingReactivationHTTP(ctx, controller, request, binding, credential, reply)
 	case "getDirectConsentRefreshCompletion":
 		return mailbox.directConsentRefreshCompletionHTTP(ctx, controller, request, binding, credential, reply)
 	case "confirmAlternateConsent":

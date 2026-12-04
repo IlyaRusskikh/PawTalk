@@ -118,9 +118,17 @@ func readTemporarySiblingCollection(ctx context.Context, tx *sql.Tx, scope relay
 		row.Alternate || row.TemporaryWitnesses == nil || offer.Terms.route.ExpiresAtMS != row.ExpiresAtMS {
 		return denied, noPeer, errRelayDirectRouteDenied
 	}
-	key, err := relaySiblingOfferKey(row.AnchorDigest, row.AttemptID, row.ReplacesDigest, row.Retained.Device, row.Sibling)
-	if err != nil || key != offer.Key {
-		return denied, noPeer, errRelayDirectRouteDenied
+	if strings.HasPrefix(offer.Key.RequestID, relayDirectReactivationOfferPrefix) {
+		if !validHexID(row.ReplacesDigest, 64) || row.ReplacesDigest == offer.Digest ||
+			offer.Key.RequestID != relayDirectReactivationOfferPrefix+row.ReplacesDigest ||
+			offer.Key.RequesterID != offer.Terms.route.First.Device.ProfileID {
+			return denied, noPeer, errRelayDirectRouteDenied
+		}
+	} else {
+		key, err := relaySiblingOfferKey(row.AnchorDigest, row.AttemptID, row.ReplacesDigest, row.Retained.Device, row.Sibling)
+		if err != nil || key != offer.Key {
+			return denied, noPeer, errRelayDirectRouteDenied
+		}
 	}
 	first, second := offer.Terms.route.First, offer.Terms.route.Second
 	if first != row.Retained {
@@ -179,7 +187,8 @@ func temporarySiblingLineage(ctx context.Context, tx *sql.Tx, scope relaypolicy.
 ) (bool, error) {
 	for range 64 {
 		id := offer.Key.RequestID
-		if strings.HasPrefix(id, relayDirectSiblingOfferPrefix) || strings.HasPrefix(id, relayDirectAlternateOfferPrefix) {
+		if strings.HasPrefix(id, relayDirectSiblingOfferPrefix) || strings.HasPrefix(id, relayDirectAlternateOfferPrefix) ||
+			strings.HasPrefix(id, relayDirectReactivationOfferPrefix) {
 			return true, nil
 		}
 		previousDigest, refresh := strings.CutPrefix(id, relayDirectRefreshOfferPrefix)
@@ -207,6 +216,17 @@ func temporarySiblingRouteDeadline(ctx context.Context, tx *sql.Tx, store *membe
 	sibling, err := temporarySiblingLineage(ctx, tx, scope, offer)
 	if err != nil || !sibling {
 		return deadline, err
+	}
+	if strings.HasPrefix(offer.Key.RequestID, relayDirectReactivationOfferPrefix) {
+		collection, peer, err := readTemporarySiblingCollection(ctx, tx, scope, offer)
+		if err != nil {
+			return time.Time{}, err
+		}
+		witnessDeadline, err := currentTemporarySiblingWitnessDeadline(ctx, tx, store, scope, collection, peer, now)
+		if err != nil {
+			return time.Time{}, err
+		}
+		return earlierRelayDeadline(deadline, witnessDeadline), nil
 	}
 	for _, participant := range participants {
 		witness, err := store.requireRelayTemporaryEnrollment(ctx, tx, scope, participant, now)

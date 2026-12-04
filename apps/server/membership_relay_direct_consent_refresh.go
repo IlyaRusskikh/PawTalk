@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"strings"
 	"time"
 
 	"pawtalk/server/internal/relaypolicy"
@@ -56,7 +57,7 @@ func (publisher relayDirectConsentPublisher) readSamePairConsentRefreshState(ctx
 	}
 	scope := publisher.gate.authority.scope
 	anchor, err := loadRelayDirectConsentOfferByDigest(ctx, tx, scope, anchorDigest)
-	if err != nil {
+	if err != nil || strings.HasPrefix(anchor.Key.RequestID, relayDirectReactivationOfferPrefix) {
 		return denied, errRelayDirectRouteDenied
 	}
 	old := anchor.Terms
