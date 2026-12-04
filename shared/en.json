@@ -936,6 +936,7 @@
   "Показана часть выбранных маршрутов.": "Some selected routes are still to be loaded.",
   "Последние проверки не подтвердили ни одного выбранного маршрута. Проверьте связь ещё раз или добавьте узел из новой карточки.": "The latest checks found no reachable selected routes. Recheck the connection or add a Relay from a new contact card.",
   "Проверить связь": "Check connection",
+  "Проверить показанные маршруты": "Check shown routes",
   "Проверка недоступна": "Check unavailable",
   "Доступен · {0} мс": "Reachable · {0} ms",
   "Добавить узел из карточки": "Add Relay from a contact card",

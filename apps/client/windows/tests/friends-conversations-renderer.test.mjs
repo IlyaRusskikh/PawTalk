@@ -2851,6 +2851,10 @@ async function run() {
     'A locally blocked Relay lost its selected contact or did not enter the denylist');
   check(shown(node.alias) && !button('Проверить связь') && relayProbes.length === 3 && relayChanges.length === 1,
     'Blocking a Relay probed it or removed the preserved selected contact');
+  const disabledBatch = [...profile().querySelectorAll('button')]
+    .find(control => control.textContent.trim() === 'Проверить показанные маршруты');
+  check(nodeCount().textContent.trim() === '0/0' && disabledBatch?.disabled,
+    'A disabled Relay is still counted or can be checked in a batch');
   const reportTrigger = button('Подготовить жалобу');
   reportTrigger.click();
   const reportDialog = () => document.querySelector('dialog[open][aria-label="Жалоба оператору Relay"]');
@@ -2880,14 +2884,30 @@ async function run() {
   await click('Разблокировать Relay');
   deniedRelays = [];
   (await request(denyChanges, 1, [{ relayId:route.relayId, denied:false }])).resolve({ status:'updated' });
-  (await request(relayLists, 7, [null])).resolve({ status:'ready', items:[node], nextCursor:null });
+  const blockedNode = { ...otherNode, alias:'Excluded Relay', peerProfileId:'3'.repeat(64), blocked:true,
+    route:{ ...route, origin:'https://unselected.pawtalk.com', relayId:'3'.repeat(64) } };
+  (await request(relayLists, 7, [null])).resolve({ status:'ready',
+    items:[node, { ...otherNode, route:replacementRoute }, blockedNode], nextCursor:null });
   await until(() => shown('Не проверен') && !shown('Заблокированные Relay'), 'Allowing the exact Relay revived old reachability or lost its choice');
-  await click('Проверить связь');
-  const lateRelayProbe = await request(relayProbes, 3, [peerId, route]);
+  const checkShown = button('Проверить показанные маршруты');
+  check(nodeCount().textContent.trim() === '0/2', 'A blocked node entered the selected count');
+  checkShown.focus();
+  checkShown.click();
+  const firstBatch = await request(relayProbes, 3, [peerId, route]);
+  checkShown.click();
+  check(relayProbes.length === 4 && document.activeElement === checkShown, 'Batch checks overlapped or lost focus');
+  firstBatch.resolve({ status:'ready', availability:'reachable', roundTripMs:22 });
+  (await request(relayProbes, 4, [secondPeer, replacementRoute])).resolve({ status:'ready', availability:'unavailable', roundTripMs:null });
+  await until(() => nodeCount().textContent.trim() === '1/2' && !checkShown.hasAttribute('aria-disabled'),
+    'The batch did not report both exact selected routes');
+  check(relayProbes.length === 5 && shown('Доступен · 22 мс'), 'The batch checked a blocked node or lost a selected result');
+  checkShown.click();
+  const lateRelayProbe = await request(relayProbes, 5, [peerId, route]);
   for (const listener of listeners) listener();
   lateRelayProbe.resolve({ status:'ready', availability:'reachable', roundTripMs:971 });
   await delay(30);
-  check(!shown(node.route.origin) && !shown(node.alias) && !shown('Доступен · 971 мс'), 'Node list exposed a late result after privacy clear');
+  check(relayProbes.length === 6 && !shown(node.route.origin) && !shown(node.alias) && !shown('Доступен · 971 мс'),
+    'A late result restored Relay data or started another check after privacy clear');
   for (const [key, previous] of Object.entries(relayMethods)) {
     if (previous === undefined) delete window.desktop[key];
     else window.desktop[key] = previous;

@@ -213,18 +213,30 @@ export function FriendsRelayNodes({ list, inspect, choices, probe, denylist, cop
     });
   }
 
+  async function measureRoute(row: FriendsRelaySelectionRow, mayDisplay: () => boolean) {
+    if (!probe || row.blocked || !mayDisplay()) return false;
+    setChecking(row.peerProfileId);
+    const result = await probe(row.peerProfileId, row.route).catch(() => ({ status: 'unavailable' as const }));
+    if (!mayDisplay()) return false;
+    setObservations(previous => {
+      const next = new Map(previous);
+      if (result.status === 'locked') next.delete(row.peerProfileId);
+      else next.set(row.peerProfileId, { row, result, expiresAt: performance.now() + probeFreshnessMs });
+      return next;
+    });
+    return result.status !== 'locked';
+  }
+
   function checkRoute(row: FriendsRelaySelectionRow) {
-    if (!probe || row.blocked) return;
+    void operate(async mayDisplay => { await measureRoute(row, mayDisplay); });
+  }
+
+  function checkVisibleRoutes() {
+    const selected = (page?.items ?? []).filter(row => !row.blocked);
     void operate(async mayDisplay => {
-      setChecking(row.peerProfileId);
-      const result = await probe(row.peerProfileId, row.route).catch(() => ({ status: 'unavailable' as const }));
-      if (!mayDisplay()) return;
-      setObservations(previous => {
-        const next = new Map(previous);
-        if (result.status === 'locked') next.delete(row.peerProfileId);
-        else next.set(row.peerProfileId, { row, result, expiresAt: performance.now() + probeFreshnessMs });
-        return next;
-      });
+      for (const row of selected) {
+        if (!await measureRoute(row, mayDisplay)) break;
+      }
     });
   }
 
@@ -259,9 +271,9 @@ export function FriendsRelayNodes({ list, inspect, choices, probe, denylist, cop
       ? observation.result : undefined;
     return { row, result, availability: row.blocked ? 'unavailable' : routeAvailability(result) };
   });
-  const selectedNodes = new Set(rows.map(row => nodeKey(row.route))).size;
-  const reachableNodes = new Set(measured.filter(item => item.availability === 'reachable').map(item => nodeKey(item.row.route))).size;
   const enabled = measured.filter(item => !item.row.blocked);
+  const selectedNodes = new Set(enabled.map(item => nodeKey(item.row.route))).size;
+  const reachableNodes = new Set(enabled.filter(item => item.availability === 'reachable').map(item => nodeKey(item.row.route))).size;
   const allUnavailable = enabled.length > 0 && enabled.every(item => item.availability === 'unavailable');
   const countLabel = t('Подтверждена связь с {0} из {1} выбранных узлов', reachableNodes, selectedNodes);
   return <div className="friends-relay-nodes" aria-busy={working || undefined}>
@@ -278,6 +290,8 @@ export function FriendsRelayNodes({ list, inspect, choices, probe, denylist, cop
     <div className="modal-actions">
       {onBack && <Button type="button" onClick={onBack}>{t('Назад')}</Button>}
       <Button type="button" disabled={working || !access.current} onClick={() => void refresh()}>{t('Обновить')}</Button>
+      {probe && <Button type="button" disabled={!access.current || enabled.length === 0} aria-disabled={working || undefined}
+        onClick={checkVisibleRoutes}>{t('Проверить показанные маршруты')}</Button>}
       {inspect && choices && <Button type="button" aria-haspopup="dialog" disabled={working || !access.current}
         onClick={event => { add.current = event.currentTarget; setShowCard(true); }}>{t('Добавить узел из карточки')}</Button>}
       {invitation && <Button type="button" aria-haspopup="dialog" disabled={working || !access.current}
