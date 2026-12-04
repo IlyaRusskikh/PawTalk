@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os/exec"
 	"runtime"
@@ -20,6 +21,7 @@ import (
 // before the regular paged verifier receives any protected rows.
 const managerDenyPolicyResetWorkerFixture = `
 import hashlib
+from contextlib import nullcontext
 import json
 from pathlib import Path
 import sys
@@ -27,7 +29,10 @@ import time
 from unittest.mock import patch
 
 sys.path.insert(0, sys.argv[1])
-from pawtalk_manager import config, controller, relay_deny_policy, relay_deny_policy_reset, release
+from pawtalk_manager import config, controller, relay_deny_policy, relay_deny_policy_commit, relay_deny_policy_reset, release
+
+flow = None
+commit_replies = 0
 
 def read_frame():
     raw = sys.stdin.buffer.readline(4097)
@@ -35,14 +40,27 @@ def read_frame():
         return None
     if len(raw) >= 4097 or not raw.endswith(b'\n'):
         raise ValueError('invalid test worker frame')
-    return release.loads(raw)
+    frame = release.loads(raw)
+    if flow == 'bad-seeded' and frame.get('operation') == 'seeded':
+        frame['mac'] = '0' * 64
+    if flow == 'bool-commit-head' and frame.get('operation') == 'deny-policy-reset-commit':
+        frame['request']['head']['revision'] = True
+    return frame
 
 def write_frame(frame):
+    global commit_replies
+    if set(frame) == {'version', 'mac'}:
+        commit_replies += 1
+        if flow == 'drop-final' and commit_replies == 2:
+            return
+        if flow == 'bad-commit-mac' and commit_replies == 1:
+            frame = dict(frame, mac='0' * 64)
     body = json.dumps(frame, separators=(',', ':')).encode()
     sys.stdout.buffer.write(body + b'\n')
     sys.stdout.buffer.flush()
 
 fixture = read_frame()
+flow = fixture['flow']
 manager = controller.Controller(Path(sys.argv[2]))
 manager.directory.mkdir(parents=True, exist_ok=True)
 binding = fixture['binding']
@@ -83,9 +101,14 @@ with patch.object(controller, 'admin', return_value=True), patch.object(config, 
         previous, fixture['previousHead'], fixture['head'], policy_digest, fixture['workerNonce'],
         retirement_digest=fixture.get('retirementDigest'))
     try:
-        relay_deny_policy_reset.serve_relay_deny_policy_reset_pages(
-            manager, policy, binding, plan, bytes.fromhex(fixture['key']), read_frame, write_frame,
-            deadline=time.monotonic() + 8, require_live=lambda: None, verify_isolation=lambda: None)
+        handler = relay_deny_policy_reset.serve_relay_deny_policy_reset_pages if flow == 'pages' else (
+            relay_deny_policy_commit.drive_relay_deny_policy_reset)
+        fault = patch.object(policy, 'reconcile_committed', side_effect=OSError('fixture interruption')) if (
+            flow == 'fail-policy-publish') else nullcontext()
+        with fault:
+            handler(
+                manager, policy, binding, plan, bytes.fromhex(fixture['key']), read_frame, write_frame,
+                deadline=time.monotonic() + 8, require_live=lambda: None, verify_isolation=lambda: None)
     except relay_deny_policy_reset.RelayDenyPolicyResetDenied:
         write_frame({'denied': True})
         sys.exit(72)
@@ -150,8 +173,27 @@ func openManagerDenyPolicyResetWorker(t *testing.T, ctx context.Context, plan re
 	rows [][]any, phase string,
 ) (*relayResetWorkerPipe, func()) {
 	t.Helper()
+	wire, config, _, wait := startManagerDenyPolicyResetWorker(t, ctx, plan, secret, rows, phase, "pages")
+	if err := wire.receipt(ctx, config, secret, "isolated"); err != nil {
+		_ = wait()
+		t.Fatal(err)
+	}
+	return wire, func() {
+		if err := wait(); err != nil && (phase == "issued" || !errors.Is(err, errManagerDenyPolicyWorkerDenied)) {
+			t.Error(err)
+		}
+	}
+}
+
+var errManagerDenyPolicyWorkerDenied = errors.New("Manager reset worker denied the permit")
+
+func startManagerDenyPolicyResetWorker(t *testing.T, ctx context.Context, plan relayDenyPolicyResetPlan, secret [32]byte,
+	rows [][]any, phase, flow string,
+) (*relayResetWorkerPipe, relayResetWorkerInput, string, func() error) {
+	t.Helper()
 	executable, source := relayManagerPython(t)
-	child := exec.CommandContext(ctx, executable, "-B", "-I", "-c", managerDenyPolicyResetWorkerFixture, source, t.TempDir())
+	root := t.TempDir()
+	child := exec.CommandContext(ctx, executable, "-B", "-I", "-c", managerDenyPolicyResetWorkerFixture, source, root)
 	input, err := child.StdinPipe()
 	if err != nil {
 		t.Fatal(err)
@@ -165,13 +207,15 @@ func openManagerDenyPolicyResetWorker(t *testing.T, ctx context.Context, plan re
 	if err := child.Start(); err != nil {
 		t.Fatal(err)
 	}
-	wait := func() {
+	wait := func() error {
 		_ = input.Close()
 		if err := child.Wait(); err != nil {
-			if rejected, ok := err.(*exec.ExitError); !ok || rejected.ExitCode() != 72 || phase == "issued" {
-				t.Errorf("Manager reset worker failed: %v\n%s", err, stderr.String())
+			if rejected, ok := err.(*exec.ExitError); ok && rejected.ExitCode() == 72 {
+				return errManagerDenyPolicyWorkerDenied
 			}
+			return fmt.Errorf("Manager reset worker failed: %w\n%s", err, stderr.String())
 		}
+		return nil
 	}
 	wire := &relayResetWorkerPipe{input: bufio.NewReaderSize(output, relayResetWorkerLimit), output: input}
 	config := relayResetWorkerInput{Binding: plan.Binding, PreviousRelayID: plan.Previous.RelayID,
@@ -182,18 +226,14 @@ func openManagerDenyPolicyResetWorker(t *testing.T, ctx context.Context, plan re
 	setup := map[string]any{
 		"binding": plan.Binding, "head": plan.Head, "previousGeneration": plan.Previous.GenerationID,
 		"previousHead": plan.PreviousHead, "rows": rows, "policyDigest": plan.PolicyDigest,
-		"workerNonce": plan.WorkerNonce, "key": hex.EncodeToString(secret[:]), "phase": phase,
+		"workerNonce": plan.WorkerNonce, "key": hex.EncodeToString(secret[:]), "phase": phase, "flow": flow,
 	}
 	if config.RetirementDigest != "" {
 		setup["retirementDigest"] = config.RetirementDigest
 	}
 	if err := json.NewEncoder(input).Encode(setup); err != nil {
-		wait()
+		_ = wait()
 		t.Fatal(err)
 	}
-	if err := wire.receipt(ctx, config, secret, "isolated"); err != nil {
-		wait()
-		t.Fatal(err)
-	}
-	return wire, wait
+	return wire, config, root, wait
 }

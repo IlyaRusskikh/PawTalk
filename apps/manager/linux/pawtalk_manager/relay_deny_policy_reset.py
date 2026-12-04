@@ -1,4 +1,5 @@
 """Publish verified Host deny rows on the private, isolated reset stream only."""
+from contextlib import contextmanager
 from dataclasses import dataclass
 import hashlib
 import math
@@ -49,7 +50,7 @@ def _validate_plan(plan, generation, windows):
                                     plan.worker_nonce, plan.restore_operation, plan.retirement_digest)
 
 
-def _read_issued_permit_locked(manager, scope, plan, windows):
+def _read_reset_permit_locked(manager, scope, plan, windows, phase):
     project, relay_id, generation, _ = scope
     if manager.journal.exists():
         raise ValueError('Another Manager transaction is pending')
@@ -60,8 +61,8 @@ def _read_issued_permit_locked(manager, scope, plan, windows):
             or not _relay_authority_quarantined(authority) or authority['pending'] is not None
             or 'genesisAvailable' in authority or _relay_authority_head(authority['committed']) != plan.previous_head
             or _relay_reset_intent(authority) != {'relayId': relay_id, 'generation': generation,
-                                               'head': plan.head, 'phase': 'issued'}):
-        raise ValueError('No exact issued Host reset permit')
+                                               'head': plan.head, 'phase': phase}):
+        raise ValueError('No exact Host reset permit at the required phase')
     installed = read_relay_installation(manager.directory)
     operation = manager._read_relay_reset_operation()
     if installed is None or 'image' not in installed or 'volume' not in installed or operation is None:
@@ -139,8 +140,8 @@ def serve_relay_deny_policy_reset_pages(manager, policy, binding, plan, secret, 
         raise RelayDenyPolicyResetDenied('Isolated Relay deny policy reset denied') from error
 
 
-def _serve_relay_deny_policy_reset_pages(manager, policy, binding, plan, secret, read_frame, write_frame,
-                                        deadline, require_live, verify_isolation):
+@contextmanager
+def _isolated_deny_policy_worker(manager, policy, binding, plan, secret, read_frame, deadline, require_live, verify_isolation):
     scope = _relay_host_binding_scope(binding, 'deny policy reset worker')
     binding = dict(binding)
     project, relay_id, generation, _ = scope
@@ -158,29 +159,50 @@ def _serve_relay_deny_policy_reset_pages(manager, policy, binding, plan, secret,
     with manager.relay_recovery.reset_runtime_lease():
         _require_page_worker_live(deadline, require_live, verify_isolation)
         _require_reset_worker_receipt(read_frame(), 'isolated', secret, _RESET_WORKER_ISOLATED_DOMAIN, fields)
+        yield scope, binding, plan, windows
+
+
+def _read_staged_snapshot_locked(policy, generation, plan):
+    stamps = _policy_file_stamps(policy)
+    rows = policy._staged_reset_rows_locked(plan.previous_generation, plan.previous_head, generation,
+                                           plan.head, plan.policy_digest)
+    if _policy_file_stamps(policy) != stamps:
+        raise ValueError('Relay deny policy changed while it was verified')
+    return rows, stamps
+
+
+def _verify_pinned_permit_locked(manager, policy, scope, plan, windows, permit, stamps):
+    if (_read_reset_permit_locked(manager, scope, plan, windows, 'issued') != permit
+            or _policy_file_stamps(policy) != stamps):
+        raise ValueError('Issued Relay deny policy permit is no longer current')
+
+
+def _publish_reset_pages(manager, policy, binding, scope, plan, windows, secret, permit, rows, stamps,
+                         read_frame, write_frame, deadline, require_live, verify_isolation):
+    after = None
+    for start in range(0, max(1, len(rows)), _PAGE_SIZE):
+        _require_page_worker_live(deadline, require_live, verify_isolation)
+        fields, page_deadline = _read_page_request(read_frame(), binding, plan, secret, after, deadline)
+        page = rows[start:start + _PAGE_SIZE]
+        after = page[-1][0] if start + len(page) < len(rows) else None
+        mac = _relay_host_mac(secret, _PAGE_RESPONSE_DOMAIN, (*fields, after or '', _encoded(page)))
+        response = {'version': 1, 'rows': page, 'nextAfterProfileId': after, 'mac': mac}
+        if len(_encoded(response).encode('ascii')) >= _RELAY_HOST_SOCKET_LIMIT:
+            raise ValueError('Relay deny policy response exceeds the reset frame limit')
+        with lock(manager.relay_recovery.lock_file, timeout=_remaining_relay_host_window(page_deadline, 'deny policy')):
+            _verify_pinned_permit_locked(manager, policy, scope, plan, windows, permit, stamps)
+            _require_page_worker_live(page_deadline, require_live, verify_isolation)
+            write_frame(response)
+
+
+def _serve_relay_deny_policy_reset_pages(manager, policy, binding, plan, secret, read_frame, write_frame,
+                                        deadline, require_live, verify_isolation):
+    with _isolated_deny_policy_worker(manager, policy, binding, plan, secret, read_frame, deadline,
+                                      require_live, verify_isolation) as (scope, binding, plan, windows):
         with lock(manager.relay_recovery.lock_file, timeout=_remaining_relay_host_window(deadline, 'deny policy')):
-            permit = _read_issued_permit_locked(manager, scope, plan, windows)
-            stamps = _policy_file_stamps(policy)
-            rows = policy._staged_reset_rows_locked(plan.previous_generation, plan.previous_head, generation,
-                                                   plan.head, plan.policy_digest)
-            if _policy_file_stamps(policy) != stamps:
-                raise ValueError('Relay deny policy changed while it was verified')
+            permit = _read_reset_permit_locked(manager, scope, plan, windows, 'issued')
+            rows, stamps = _read_staged_snapshot_locked(policy, binding['generation'], plan)
             _require_page_worker_live(deadline, require_live, verify_isolation)
             write_frame({'ready': True})
-
-        after = None
-        for start in range(0, max(1, len(rows)), _PAGE_SIZE):
-            _require_page_worker_live(deadline, require_live, verify_isolation)
-            fields, page_deadline = _read_page_request(read_frame(), binding, plan, secret, after, deadline)
-            page = rows[start:start + _PAGE_SIZE]
-            after = page[-1][0] if start + len(page) < len(rows) else None
-            mac = _relay_host_mac(secret, _PAGE_RESPONSE_DOMAIN, (*fields, after or '', _encoded(page)))
-            response = {'version': 1, 'rows': page, 'nextAfterProfileId': after, 'mac': mac}
-            if len(_encoded(response).encode('ascii')) >= _RELAY_HOST_SOCKET_LIMIT:
-                raise ValueError('Relay deny policy response exceeds the reset frame limit')
-            with lock(manager.relay_recovery.lock_file, timeout=_remaining_relay_host_window(page_deadline, 'deny policy')):
-                if (_read_issued_permit_locked(manager, scope, plan, windows) != permit
-                        or _policy_file_stamps(policy) != stamps):
-                    raise ValueError('Issued Relay deny policy permit is no longer current')
-                _require_page_worker_live(page_deadline, require_live, verify_isolation)
-                write_frame(response)
+        _publish_reset_pages(manager, policy, binding, scope, plan, windows, secret, permit, rows, stamps,
+                             read_frame, write_frame, deadline, require_live, verify_isolation)
