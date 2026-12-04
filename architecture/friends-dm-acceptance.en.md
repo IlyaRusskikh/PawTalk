@@ -222,3 +222,11 @@ Production dependencies, PR, merge, tags and publication each retain their exist
 ## Joined Windows Community regression
 
 On `e856de00`, two isolated Windows clients used protected Community API 3 and the same LiveKit session. The receiving client continued to decode new frames from the same screen-sharing track during navigation to Paw and back. In that session, both clients observed message creation, edit and Shift-delete. Canceling ordinary deletion issued no request. Shift-delete issued exactly one deletion request. The test used a synthetic microphone and window on an isolated desktop. Installed, physical-device and external-network acceptance remain open.
+
+## Local package and service qualification
+
+A byte audit of the archived `d132230` stock and QA Windows Client packages found an additional ARM64 Signal binary in the x64 QA package, missing standalone component license texts, and a different `tslib` resolution for RxJS. An isolated x64-only repack included the pinned Signal, SQLCipher and OpenSSL texts. The original x64 Signal and SQLCipher module hashes were preserved. The repack restored the stock `tslib` 2.9.1 files used by RxJS. It passed native temporary Relay delivery, protected reopen and exact receipt recovery. The shipping dependency graph, corresponding-source materials and canonical storage addon build remain open.
+
+For `09504149`, the Windows Manager TUI installer was extracted without installation. All 77 shipped files matched the staging bytes. The extracted controller accepted a current Community plan and rejected missing recovery floors and an altered Server image receipt. Eight targeted native host tests passed. The current account could read SCM state. Service creation returned access denied, so the installed LocalSystem and service SID paths remain open.
+
+An isolated WSL2 guest ran Debian systemd as PID 1 and executed the exact `09504149` Linux Manager bootstrap in a transient system service. After a stopped recovery reset, Start and Restart left the target service inactive with no MainPID or change to its invocation ID. The cases covered a pending reset, an unqualified image and a test-qualified image with verified policy that still required the negotiated bridge. The guest verified the refusal on real systemd. Opening Relay through the negotiated bridge and installed Linux acceptance remain open.
