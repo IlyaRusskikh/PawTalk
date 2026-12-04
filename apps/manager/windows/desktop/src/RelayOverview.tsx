@@ -73,6 +73,25 @@ const hostStatusKeys = {
   checkpoint: 'relayCheckpointRecorded',
 };
 
+function guidanceKey(record: RelayOverview | null, runtime: RuntimeState | undefined, diskLow: boolean,
+  request: 'idle' | 'reading' | 'ready' | 'failed') {
+  if (request === 'idle' || request === 'reading') return 'relayGuideReading';
+  if (record?.hostState === 'not-installed' || record?.hostState === 'not-configured') return 'relayGuideSetup';
+  if (record?.hostState === 'transition') return 'relayGuideTransition';
+  if (record?.hostState === 'quarantined' || runtime?.health === 'quarantined') {
+    return runtime?.reason === 'unsupported-schema' ? 'relayGuideCompatibility' : 'relayGuideQuarantine';
+  }
+  if (runtime?.health === 'degraded' && runtime.reason === 'broker') return 'relayGuideBroker';
+  if (diskLow || runtime?.health === 'degraded' && runtime.reason === 'disk-pressure') return 'relayGuideDisk';
+  if (runtime?.health === 'degraded' && runtime.reason === 'recovering') return 'relayGuideTransition';
+  if (runtime?.pressure === 'constrained' || runtime?.pressure === 'over-limit') return 'relayGuidePressure';
+  if (!runtimeLabel(modeLabels, runtime?.appliedMode) || runtime?.health !== 'healthy') return 'relayGuideUnconfirmed';
+  if (runtime.appliedMode !== runtime.desiredMode) return 'relayGuideTransition';
+  if (runtime.appliedMode === 'paused-ingress') return 'relayGuidePaused';
+  if (runtime.appliedMode === 'stopped' || runtime.appliedMode === 'disabled') return 'relayGuideStopped';
+  return 'relayGuideRunning';
+}
+
 function nearWarningThreshold(value: number, limit: number | undefined, percent: number) {
   return percent > 0 && limit !== undefined && value < limit && BigInt(value) * 100n >= BigInt(limit) * BigInt(percent);
 }
@@ -92,6 +111,7 @@ export function RelayOverviewPage({communityStatus, blocked, language, t, openDi
   const [warningEditorOpen, setWarningEditorOpen] = useState(false);
   const [visible, setVisible] = useState(() => document.visibilityState === 'visible');
   const warningEditor = useRef<HTMLDetailsElement>(null);
+  const journal = useRef<HTMLDetailsElement>(null);
   const requestId = useRef(0);
   const reading = useRef(false);
   const readingInBackground = useRef(false);
@@ -244,6 +264,13 @@ export function RelayOverviewPage({communityStatus, blocked, language, t, openDi
     record ? hostStatusKeys[record.hostState] : 'relayRecordUnavailable';
   const current = record?.recovery.available ? record.recovery.current : null;
   const outcomeMatches = current !== null && lastConfirmed?.id === current.id && lastConfirmed.generation === current.generation;
+  const diskLow = currentDisk !== undefined && currentDisk.freeBytes <= currentDisk.minimum;
+
+  function openJournal() {
+    if (!journal.current) return;
+    journal.current.open = true;
+    journal.current.querySelector('summary')?.focus();
+  }
 
   return (
     <div className="page-stack relay-overview">
@@ -294,7 +321,7 @@ export function RelayOverviewPage({communityStatus, blocked, language, t, openDi
               </time></dd>
               <dt>{t('relayDiskFree')}</dt>
               <dd>{currentDisk.freeBytes}
-                {currentDisk.freeBytes <= currentDisk.minimum && <span className="relay-capacity-warning" data-capacity-state="disk-low">
+                {diskLow && <span className="relay-capacity-warning" data-capacity-state="disk-low">
                   {t('relayDiskLow')}
                 </span>}
               </dd>
@@ -344,6 +371,8 @@ export function RelayOverviewPage({communityStatus, blocked, language, t, openDi
           <dt>{t('relayAttemptedAt')}</dt>
           <dd><time dateTime={attemptedAt.toISOString()}>{new Intl.DateTimeFormat(language, {dateStyle: 'medium', timeStyle: 'medium'}).format(attemptedAt)}</time></dd>
         </dl>}
+        <h3 id="relay-guidance-heading">{t('relayGuidance')}</h3>
+        <p role="status" aria-labelledby="relay-guidance-heading">{t(guidanceKey(record, runtime, diskLow, request))}</p>
         <div className="modal-actions relay-actions">
           <button type="button" className="secondary"
             disabled={(blocked && !readingInBackground.current) || request === 'reading'}
@@ -353,6 +382,9 @@ export function RelayOverviewPage({communityStatus, blocked, language, t, openDi
             {t('refresh')}
           </button>
           <button type="button" className="secondary" onClick={openDiagnostics}>{t('relayOpenDiagnostics')}</button>
+          <button type="button" className="secondary" aria-controls="relay-operation-journal" onClick={openJournal}>
+            {t('relayOpenJournal')}
+          </button>
         </div>
       </section>
       <section className="card" aria-labelledby="relay-operations-heading">
@@ -369,7 +401,7 @@ export function RelayOverviewPage({communityStatus, blocked, language, t, openDi
           <CheckpointDetails checkpoint={lastConfirmed} language={language} t={t} />
         </> : <p>{t(record?.recovery.available ? 'relayNoHistory' : 'relayRecoveryUnavailable')}</p>}
       </section>
-      <RelayOperationsJournal blocked={blocked} language={language} t={t} />
+      <RelayOperationsJournal panel={journal} blocked={blocked} language={language} t={t} />
     </div>
   );
 }

@@ -1,4 +1,4 @@
-import {useCallback, useEffect, useRef, useState} from 'react';
+import {useCallback, useEffect, useRef, useState, type RefObject} from 'react';
 
 const eventLabels = {
   started: 'relayEventStarted', maintenanceFailure: 'relayEventMaintenanceFailure',
@@ -43,12 +43,12 @@ function decodeReport(value: unknown): JournalReport {
   return {currentObservation: value.currentObservation, windows};
 }
 
-export function RelayOperationsJournal({blocked, language, t}: {
+export function RelayOperationsJournal({panel, blocked, language, t}: {
+  panel: RefObject<HTMLDetailsElement | null>;
   blocked: boolean;
   language: 'ru' | 'en';
   t(key: string): string;
 }) {
-  const panel = useRef<HTMLDetailsElement>(null);
   const request = useRef(0);
   const pending = useRef(false);
   const [open, setOpen] = useState(false);
@@ -70,7 +70,7 @@ export function RelayOperationsJournal({blocked, language, t}: {
       pending.current = false;
       if (request.current !== id && panel.current) setState('idle');
     }
-  }, []);
+  }, [panel]);
   useEffect(() => {
     if (open && !blocked && state === 'idle') void load();
   }, [open, blocked, state, load]);
@@ -80,7 +80,7 @@ export function RelayOperationsJournal({blocked, language, t}: {
   const number = new Intl.NumberFormat(language);
   const status = state === 'loading' ? 'relayReading' : state === 'failed' ? 'relayJournalReadFailed' :
     state === 'ready' && report?.currentObservation === 'unavailable' ? 'relayJournalObservationUnavailable' : null;
-  return <details ref={panel} className="card relay-journal" onToggle={event => {
+  return <details id="relay-operation-journal" ref={panel} className="card relay-journal" onToggle={event => {
     const next = event.currentTarget.open;
     setOpen(next);
     if (!next) {

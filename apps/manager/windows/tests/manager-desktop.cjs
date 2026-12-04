@@ -35,6 +35,7 @@ app.whenReady().then(async()=>{
    const geometry=await run(`(()=>{const group=document.querySelector('.form-fields');const fields=Array.from(group.children);return {gap:fields[1].getBoundingClientRect().top-fields[0].getBoundingClientRect().bottom,inside:fields[1].closest('.form-fields')===group};})()`);
    assert.ok(geometry.inside&&Math.abs(geometry.gap-20)<1,'network inputs share the 20px field container');
    const relayText=key=>`document.querySelector('.relay-overview')?.textContent.includes(${JSON.stringify(t(key))})`;
+   const guideIs=key=>`document.querySelector('#relay-guidance-heading + p')?.textContent===${JSON.stringify(t(key))}`;
    const capacityWarnings=()=>run(`Array.from(document.querySelectorAll('.relay-capacity-warning'),el=>
      [el.closest('dd').previousElementSibling.textContent,el.dataset.capacityState,el.textContent.trim()])`);
    const currentId='a'.repeat(64),historicId='b'.repeat(64);
@@ -45,10 +46,12 @@ app.whenReady().then(async()=>{
    const beforeRelay=await run('window.managerFixture.calls().length');
    await run('window.managerFixture.state({busy:"snapshot"})');
    await click(t('relay'));await until(relayText('relayWaiting'),'Relay defers during settings snapshot');
+   assert.ok(await run(guideIs('relayGuideReading')));
    assert.equal(await run('document.querySelector(".relay-actions button").disabled'),true);
    assert.equal(await run('window.managerFixture.calls().length'),beforeRelay);
    await run('window.managerFixture.state({busy:null})');
    await until(relayText('relayQuarantined'),'Relay host quarantine');
+   assert.ok(await run(guideIs('relayGuideQuarantine')));
    assert.ok(await run(relayText('relayGenerationResetUnavailable')),'Windows quarantine explains that generation reset is unavailable');
    assert.ok(await run(`document.querySelector('.relay-overview dd').textContent===${JSON.stringify(t('states').stopped)}`),'Community has an independent state');
    assert.ok(await run(relayText('relayDeliveryUnconfirmed')),'host evidence does not prove delivery');
@@ -98,6 +101,7 @@ app.whenReady().then(async()=>{
      [t('relayMetricAttachmentBytes'),'at-limit',t('relayAtLimit')]],'unbounded profiles do not warn and attachment usage has a measured limit');
    await until(`(${relayText('relayDiskUnavailable')}) && (${relayText('relayMetricAttachmentBytes')})`,'disk expires before the room sample');
    await until(relayText('relayRuntimeCountersUnavailable'),'old sample expires without a new read');
+   assert.ok(await run(guideIs('relayGuideUnconfirmed')),'expired pressure cannot give current advice');
    assert.equal(await fact('relayRuntimeGoal'),t('relayModeUnconfirmed'));
    assert.equal(await fact('relayRuntimeApplied'),t('relayModeUnconfirmed'));
    assert.deepEqual(await capacityWarnings(),[],'stale data has no capacity warning');
@@ -107,6 +111,7 @@ app.whenReady().then(async()=>{
    assert.deepEqual(await capacityWarnings(),[],'quarantine omits even a fresh warning');
    await run('window.managerFixture.failNext("disconnected")');await click(t('refresh'));
    await until(relayText('relayRecordUnavailable'),'Relay transport failure');
+   assert.ok(await run(guideIs('relayGuideUnconfirmed')),'a failed read does not repeat previous quarantine advice');
    assert.ok(await run(relayText('relayStaleRecord')),'transport failure retains historical outcome');
    assert.equal(await run(`document.querySelector('.relay-overview').textContent.includes('${currentId}')`),false,'previous current operation stops being presented as current');
    assert.ok(await run(`document.querySelector('.relay-overview').textContent.includes('${historicId}')`));
@@ -123,6 +128,7 @@ app.whenReady().then(async()=>{
    await run(`window.managerFixture.relay({hostState:'checkpoint',recovery:{available:true,current:null,lastConfirmed:null},warningSettings:${JSON.stringify(warnings)},runtimeObservation:{observedAtMs:Date.now(),state:{desiredMode:'running',appliedMode:'running',health:'degraded',reason:'broker',pressure:'constrained'},metrics:{profiles:{value:8,limit:10},externalProfiles:{value:4,limit:5},connections:{value:9,limit:10},queueBytes:{value:90,limit:100}},disk:{observedAtMs:Date.now()-1,expiresAtMs:Date.now()+1500,freeBytes:321,minimum:123,recovery:456}}})`);
    await click(t('refresh'));
    await until(relayText('relayWarningDisk'),'fresh disk threshold');
+   assert.ok(await run(guideIs('relayGuideBroker')),'confirmed broker failure takes priority over an early disk advisory');
    assert.equal(await run('document.querySelectorAll(".relay-warning-summary").length'),1,'all current warnings are coalesced');
    for(const key of ['relayWarningProfiles','relayWarningLoad','relayWarningBroker','relayWarningPressure'])assert.ok(await run(relayText(key)));
    await run('document.querySelector(".relay-warning-preferences summary").click()');
@@ -192,12 +198,14 @@ app.whenReady().then(async()=>{
     const before=(await intakeCalls()).length;
     await run(`window.managerFixture.liveRelay(${JSON.stringify(view)})`);
     await click(t('refresh'));await until(relayText('relayPauseIntake'),'verified pause offer');
+    assert.ok(await run(guideIs('relayGuideRunning')));
     await click(t('relayPauseIntake'));
     await until(`document.activeElement?.textContent===${JSON.stringify(t('cancel'))}`,'intake confirmation defaults to cancel');
     await click(t('cancel'));
     assert.equal((await intakeCalls()).length,before,'cancel preserves intake');
     await click(t('relayPauseIntake'));await click(t('confirm'));
     await until(relayText('relayResumeIntake'),'verified resume after refreshed pause');
+    assert.ok(await run(guideIs('relayGuidePaused')));
     assert.ok(await run(relayText('relayIntakePaused')));
     assert.deepEqual((await intakeCalls()).at(-1),{action:'relay-intake',payload:intake});
     await click(t('relayResumeIntake'));await click(t('confirm'));
@@ -209,6 +217,19 @@ app.whenReady().then(async()=>{
     await click(t('confirm'));await until(relayText('relayIntakeUnconfirmed'),'expired confirmation reports unknown outcome');
     await until(`!(${relayText('relayPauseIntake')})`,'unsupported snapshot retires the action');
     assert.equal((await intakeCalls()).length,before+3,'no automatic retries');
+    const showGuidance = async (state, expected, disk) => {
+     await run(`window.managerFixture.relay({hostState:'checkpoint',recovery:{available:true,current:null,lastConfirmed:null},
+       runtimeObservation:{observedAtMs:Date.now(),state:${JSON.stringify(state)},metrics:{},${disk ? 'disk:{observedAtMs:Date.now(),expiresAtMs:Date.now()+1500,freeBytes:100,minimum:123,recovery:456}' : ''}}})`);
+     await click(t('refresh'));
+     await until(guideIs(expected), expected);
+    };
+    const normal = view.runtimeObservation.state;
+    await showGuidance({...normal,desiredMode:'paused-ingress'}, 'relayGuideTransition');
+    await showGuidance({...normal,health:'quarantined',reason:'unsupported-schema'}, 'relayGuideCompatibility');
+    await showGuidance({...normal,health:'degraded',reason:'unrecognized failure'}, 'relayGuideUnconfirmed');
+    assert.equal(await run("document.querySelector('.relay-overview').textContent.includes('unrecognized failure')"),false);
+    await showGuidance(normal, 'relayGuideDisk', true);
+    assert.equal((await intakeCalls()).length,before+3,'operator guidance does not perform mutations');
    }
    if(!reduced){
     const journal='.relay-journal';
@@ -221,8 +242,9 @@ app.whenReady().then(async()=>{
     ]};
     await run(`window.managerFixture.relayOperations(${JSON.stringify(report)})`);
     assert.equal((await journalCalls()).length,reads,'collapsed journal does not query the host');
-    await run(`document.querySelector('${journal} summary').click()`);
+    await click(t('relayOpenJournal'));
     await until(`document.querySelectorAll('${journal} li').length===2`,'Relay journal renders retained windows');
+    assert.ok(await run(`document.activeElement===document.querySelector('${journal} summary')`),'journal shortcut moves focus to the opened journal');
     assert.deepEqual((await journalCalls()).at(-1),{action:'relay-operations',payload:{}});
     assert.ok(await run(`document.querySelector('${journal}').textContent.includes(${JSON.stringify(t('relayJournalObservationUnavailable'))})`));
     const latest=await run(`document.querySelector('${journal} li').textContent`);
