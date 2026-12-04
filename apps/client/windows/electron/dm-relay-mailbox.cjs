@@ -13,6 +13,7 @@ const { parseFriendsSignalPreKeyProof } = require('./friends-signal-prekey.cjs')
 const { readTemporaryOwnDeviceConsentOffer, readTemporaryOwnDeviceConsentPrepare, readTemporaryOwnDeviceConsentConfirm,
   readTemporaryOwnDeviceConsentRevoke, readTemporaryOwnDeviceConsentConfirmation, readTemporaryOwnDeviceConsentRevocation } =
   require('./friends-temporary-own-device-consent.cjs');
+const { readTemporarySiblingReactivationVote } = require('./friends-temporary-sibling-reactivation.cjs');
 const { friendsReadReceiptCapability, maxFriendsReadReceiptCapabilityLifetimeMs,
   friendsFileGalleryCapability, isFriendsStandbyCapability, friendsStandbyTextCapability } = require('./friends-read-receipt-capability.cjs');
 
@@ -669,6 +670,7 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
   let supportsDirectConsentRefreshCompletion = false;
   let supportsSiblingConsent = false;
   let supportsTemporarySiblingRoster = false;
+  let supportsTemporarySiblingReactivation = false;
   let supportsAlternateConsent = false;
   let supportsAlternateConsentLookup = false;
   let supportsAlternateConsentRoster = false;
@@ -770,6 +772,9 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
               standby?.length === 1 && standby[0] === '1';
             const consentPreKey = response.headersDistinct['pawtalk-consent-prekey'];
             supportsConsentPreKey = supportsConsentSignalIdentity && consentPreKey?.length === 1 && consentPreKey[0] === '1';
+            const temporarySiblingReactivation = response.headersDistinct['pawtalk-temporary-sibling-reactivation'];
+            supportsTemporarySiblingReactivation = supportsTemporarySiblingRoster && supportsConsentPreKey &&
+              temporarySiblingReactivation?.length === 1 && temporarySiblingReactivation[0] === '1';
             const receiptRecovery = response.headersDistinct['pawtalk-consent-receipt'];
             supportsConsentReceiptRecovery = supportsSiblingConsent && supportsConsentPreKey &&
               receiptRecovery?.length === 1 && receiptRecovery[0] === '1';
@@ -1140,6 +1145,7 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
     get supportsDirectConsentRefreshCompletion() { return supportsDirectConsentRefreshCompletion; },
     get supportsSiblingConsent() { return supportsSiblingConsent; },
     get supportsTemporarySiblingRoster() { return supportsTemporarySiblingRoster; },
+    get supportsTemporarySiblingReactivation() { return !lifetime.signal.aborted && supportsTemporarySiblingReactivation; },
     get supportsAlternateConsent() { return supportsAlternateConsent; },
     get supportsAlternateConsentLookup() { return supportsAlternateConsentLookup; },
     get supportsAlternateConsentRoster() { return supportsAlternateConsentRoster; },
@@ -1434,6 +1440,30 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
         if (!isShape(reply, ['roster', 'chain']) || !Array.isArray(reply.chain) || reply.chain.length !== 0) throw mailboxError('PROTOCOL');
         return Object.freeze({ roster: friendRoster(reply.roster), chain: Object.freeze([]) });
       }, maxFriendTargetBytes, beforeSend, operationSignal, withSend);
+    },
+    async getTemporarySiblingReactivationEligibility(input, guard) {
+      if (!supportsTemporarySiblingReactivation) throw mailboxError('DENIED');
+      return directConsentControl('getTemporarySiblingReactivationEligibility', input, ['digest'], guard, reply => {
+        if (!isShape(reply, ['eligible']) || reply.eligible !== true) throw mailboxError('PROTOCOL');
+        return Object.freeze({ eligible: true });
+      });
+    },
+    async issueTemporarySiblingReactivation(input, guard) {
+      if (!supportsTemporarySiblingReactivation) throw mailboxError('DENIED');
+      const predecessor = input?.digest;
+      return directConsentControl('issueTemporarySiblingReactivation', input, ['digest'], guard, reply => {
+        const offer = directConsentOfferFrom(reply, true, true);
+        if (offer.digest === predecessor) throw mailboxError('PROTOCOL');
+        return Object.freeze(offer);
+      });
+    },
+    async confirmTemporarySiblingReactivation(input, guard) {
+      if (!supportsTemporarySiblingReactivation || (selected.scopes & directConsentScopes) !== directConsentScopes) throw mailboxError('DENIED');
+      const vote = readTemporarySiblingReactivationVote(input);
+      const [beforeSend, operationSignal, withSend] = sendGuard(guard);
+      if (!vote || !withSend) throw mailboxError('INVALID');
+      return serial(() => ({ op: 'confirmTemporarySiblingReactivation', ...vote }), directConsentResultFrom,
+        maxControlBytes, beforeSend, operationSignal, withSend);
     },
     async getAlternateConsentRoster(input, guard) {
       if (!supportsAlternateConsentRoster) throw mailboxError('DENIED');

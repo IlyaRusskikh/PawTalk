@@ -15,6 +15,7 @@ const { signFriendsSignalPreKeyProof } = require('./friends-signal-prekey.cjs');
 const { readTemporaryOwnDeviceConsentOffer, temporaryOwnDeviceConsentConfirmFrame } =
   require('./friends-temporary-own-device-consent.cjs');
 const { preparePermanentOwnDeviceConfirmation } = require('./friends-permanent-own-device-pair.cjs');
+const { readTemporarySiblingReactivationOffer, temporarySiblingReactivationVoteFrame } = require('./friends-temporary-sibling-reactivation.cjs');
 const { readDMLocalSignalPublicKey } = require('./dm-signal-binding.cjs');
 const { issueRosterWriterTransfer, acceptRosterWriterTransfer, rosterWriterAuthorityId, rosterWriterFenced } =
   require('./friends-roster-writer-transfer.cjs');
@@ -458,6 +459,29 @@ class FriendsDeviceIdentity {
             typeof requireCurrent !== 'function' || requireCurrent() !== true) return null;
         const signature = sign(null, prepared.frame, key).toString('base64url');
         return Object.freeze({ deviceId, digest: prepared.digest, signature });
+      });
+    });
+  }
+
+  async signTemporarySiblingReactivation({ offer, expected, reviewedDigest, withCurrent, clock = Date.now, signal }) {
+    signal?.throwIfAborted();
+    if (typeof withCurrent !== 'function') return null;
+    const startedAt = clock();
+    const checked = readTemporarySiblingReactivationOffer(offer, expected, startedAt);
+    if (!checked || checked.digest !== reviewedDigest) return null;
+    const { localProfileId: profileId, localDeviceId: deviceId, temporaryRoom: room, digest: predecessor } = expected;
+    if (profileId === checked.peerProfileId || deviceId === checked.peerDeviceId) return null;
+    const frame = temporarySiblingReactivationVoteFrame({ room, predecessor, digest: checked.digest, profileId, deviceId });
+    if (!frame) return null;
+    return this.#use(profileId, (_slot, key) => {
+      signal?.throwIfAborted();
+      if (!key || publicIdentity(profileId, key).deviceId !== deviceId) return null;
+      return withCurrent(requireCurrent => {
+        signal?.throwIfAborted();
+        const now = clock();
+        if (!Number.isSafeInteger(now) || now < startedAt || now >= checked.challengeExpiresAtMs ||
+            typeof requireCurrent !== 'function' || requireCurrent() !== true) return null;
+        return sign(null, frame, key).toString('base64url');
       });
     });
   }

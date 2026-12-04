@@ -94,6 +94,23 @@ async function listHistoricalTemporarySiblingRoutesFromTransaction(tx, { localPr
     route.episodeId === episodeId && route.expiresAtMs > nowMs);
 }
 
+// Recovery may use an expired binding as evidence of the exact old pair.
+// This reader cannot acquire a route or change the prior delivery state.
+async function readTemporarySiblingReactivationRouteFromTransaction(tx, { storage, localProfileId, localDeviceId,
+  peerProfileId, peerDeviceId, temporaryRoom: requestedRoom, predecessor, nowMs }) {
+  const room = readRoom(requestedRoom);
+  if (!room || ![localProfileId, localDeviceId, peerProfileId, peerDeviceId, predecessor].every(value => identifier(value)) ||
+      localProfileId === peerProfileId || localDeviceId === peerDeviceId || !positive(nowMs)) return null;
+  const routes = await readRoutes(tx, localProfileId);
+  const samePeer = routes.filter(route => route.localDeviceId === localDeviceId && route.peerProfileId === peerProfileId &&
+    route.peerDeviceId === peerDeviceId && roomFields.every(field => route.temporaryRoom[field] === room[field]));
+  const route = samePeer.find(candidate => candidate.digest === predecessor);
+  if (!route || samePeer.some(candidate => candidate.digest !== predecessor && candidate.expiresAtMs > nowMs)) return null;
+  const pairs = new FriendsPairStore({ storage, localProfileId });
+  const snapshot = await pairs.readPairFromTransaction(tx, localProfileId, peerProfileId);
+  return matchesPair(route, snapshot, nowMs) ? route : null;
+}
+
 async function listRetiredTemporarySiblingRoutesFromTransaction(tx, { storage, localProfileId, localDeviceId, nowMs }) {
   if (![localProfileId, localDeviceId].every(value => identifier(value)) || !positive(nowMs)) return [];
   const pairs = new FriendsPairStore({ storage, localProfileId });
@@ -148,4 +165,5 @@ async function saveTemporarySiblingRouteFromTransaction(tx, { storage, verified,
 }
 
 module.exports = { listCurrentTemporarySiblingRoutesFromTransaction, listHistoricalTemporarySiblingRoutesFromTransaction,
-  listRetiredTemporarySiblingRoutesFromTransaction, settleRetiredTemporarySiblingRouteFromTransaction, saveTemporarySiblingRouteFromTransaction };
+  readTemporarySiblingReactivationRouteFromTransaction, listRetiredTemporarySiblingRoutesFromTransaction,
+  settleRetiredTemporarySiblingRouteFromTransaction, saveTemporarySiblingRouteFromTransaction };
