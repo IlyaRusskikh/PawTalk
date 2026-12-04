@@ -218,7 +218,7 @@ def _inspect_plan(incoming, outgoing):
     with lock(controller.relay_recovery.lock_file, timeout=5):
         if _read_relay_record(controller.journal, 256 * 1024, 'Windows Manager transaction') is not None:
             raise ValueError('Complete the Windows Manager transaction before qualifying Relay')
-        state, authority = controller._qualified_relay_authority_locked()
+        state, authority = controller._qualified_relay_authority_locked(legacy_launch=True)
         _write_windows_plan(outgoing, _windows_installed_plan_locked(controller, request, state, authority))
 
 

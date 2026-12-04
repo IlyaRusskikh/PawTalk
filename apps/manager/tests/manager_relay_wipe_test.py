@@ -11,7 +11,7 @@ from unittest.mock import patch
 from source_layout import REPOSITORY
 
 sys.path.insert(0, str(REPOSITORY / 'apps/manager/linux'))
-from pawtalk_manager import cli, controller, release
+from pawtalk_manager import cli, controller, release, runtime
 from pawtalk_manager.relay_checkpoint_storage import finish_wipe, prepare_wipe, read_wipe, wipe_proposal
 
 
@@ -69,14 +69,16 @@ class RelayWipeTests(TestCase):
     def test_disabled_restore_preserves_marker_and_pending_wipe_blocks_start(self):
         prepared = self.confirm()
         meta = {'state': self.state}
+        compose = runtime.Runtime(self.manager.template, self.manager.directory)
         with (patch.object(release, 'RELAY_RECOVERY_ARTIFACTS', {'compose': {self.image: 2}, 'windows': {}}),
               patch.object(controller.sys, 'platform', 'linux'), patch.object(controller, 'WINDOWS', False),
               patch.object(self.manager.relay_recovery, '_require_admin'),
+              patch.object(compose, 'relay_reset_daemon', side_effect=AssertionError('Pending wipe reached Docker')),
               patch.object(self.manager, '_import_snapshot', return_value={'volume': 'new Community room'}) as restore):
             with self.assertRaisesRegex(ValueError, 'before restoring Community'):
                 self.manager._restore_snapshot(meta, Path('fixture.archive'), resume=True)
             with self.assertRaisesRegex(ValueError, 'before restarting this room'):
-                self.manager.runtime.compose(self.state, {}, 'restart')
+                compose.compose(self.state, {}, 'restart')
             with self.assertRaisesRegex(ValueError, 'before changing the installed room'):
                 self.manager.update_server({})
             restore.assert_not_called()

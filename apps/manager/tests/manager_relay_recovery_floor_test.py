@@ -232,6 +232,35 @@ class RecoveryFloorTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'executable changed'):
                 inspect()
 
+    def test_prelaunch_refuses_legacy_windows_plan_before_qualifying_executables(self):
+        manager = controller.Controller(self.root, runtime=native.NativeRuntime(self.root))
+        state = self.state | {'identity': '4' * 64, 'version': '0.16.1'}
+        manager.state_file.write_text(json.dumps(state), encoding='utf-8')
+        marker = self.control / recovery.RELAY_DENY_POLICY_MARKER
+        (self.control / recovery.RELAY_PROVISIONED_FILE).write_text(json.dumps({'schema': 1, 'project': self.project}),
+                                                                  encoding='utf-8')
+        authority = {'relayId': 'c' * 64, 'generation': 'd' * 64, 'pending': None,
+                     'committed': {'revision': 1, 'operation': 'e' * 64, 'digest': '6' * 64}}
+        request = {'schema': relay_host_worker._PLAN_SCHEMA, 'root': str(self.root.resolve()),
+                   'nonce': '7' * 32, 'runtimeId': '8' * 32}
+        with (patch.object(relay_host_worker, 'Controller', return_value=manager),
+              patch.object(controller, 'WINDOWS', True),
+              patch.object(recovery, 'RELAY_RECOVERY_ARTIFACTS', {'compose': {}, 'windows': {self.archive: 3}}),
+              patch.object(relay_host_worker, '_qualify_windows_relay_files',
+                           side_effect=AssertionError('Legacy plan reached executable qualification')) as qualify):
+            for protocol in (3, 2):
+                with self.subTest(protocol=protocol):
+                    self.write_floor(protocol=protocol, schema=2, authority=authority)
+                    if protocol == 2:
+                        marker.write_bytes(b'preserved activation evidence')
+                    source, output = BytesIO(), BytesIO()
+                    relay_host_worker._write_frame(source, json.dumps(request).encode())
+                    source.seek(0)
+                    with self.assertRaisesRegex(ValueError, 'requires the negotiated deny policy bridge'):
+                        relay_host_worker._inspect_plan(source, output)
+                    self.assertEqual(output.getvalue(), b'')
+            qualify.assert_not_called()
+
     def test_invalid_or_unsafe_host_record_is_denied(self):
         invalid = (
             b'{"schema":1,"schema":1}',
@@ -631,6 +660,25 @@ class RecoveryFloorTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'Container ownership mismatch'):
                     compose.start_relay(self.state, {}, directory, binding)
                 self.assertTrue(all(call.args[-4:] == ('ps', '-a', '-q', 'server') for call in launch.call_args_list))
+
+    @requires_linux_root
+    def test_prelaunch_refuses_legacy_compose_overlay_before_docker(self):
+        with self.relay_launch_fixture() as (compose, directory, binding, _secret):
+            floor = recovery.read_relay_recovery_floor(self.control)
+            marker = self.control / recovery.RELAY_DENY_POLICY_FILE
+            with (patch.object(recovery, 'RELAY_RECOVERY_ARTIFACTS', {'compose': {self.digest: 3}, 'windows': {}}),
+                  patch.object(runtime, 'run', side_effect=AssertionError('Legacy launch reached Docker')) as docker,
+                  patch.object(compose, 'compose') as launch):
+                for protocol in (3, 2):
+                    with self.subTest(protocol=protocol):
+                        self.write_floor(protocol=protocol, schema=2, authority=floor['authority'])
+                        if protocol == 2:
+                            marker.write_bytes(b'preserved policy evidence')
+                        with self.assertRaisesRegex(ValueError, 'requires the negotiated deny policy bridge'):
+                            compose.start_relay(self.state, {}, directory, binding)
+                        self.assertTrue(recovery.require_compatible_relay_server(self.control, self.state, windows=False))
+                docker.assert_not_called()
+                launch.assert_not_called()
 
     @requires_linux_root
     def test_relay_start_never_reports_raw_compose_output_on_failure_or_timeout(self):

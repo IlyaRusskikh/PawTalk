@@ -1536,7 +1536,7 @@ class Controller:
                 raise ValueError('Cannot verify a pending Relay generation reset')
             self.runtime.assert_no_reset_worker(state)
 
-    def _qualified_relay_authority_locked(self, *, relay_id=None):
+    def _qualified_relay_authority_locked(self, *, relay_id=None, legacy_launch=False):
         if self._read_relay_reset_operation() is not None:
             raise ValueError('Complete the pending Relay generation reset before starting')
         state = read_relay_installation(self.directory)
@@ -1544,8 +1544,10 @@ class Controller:
         if state is None or floor is None or floor['schema'] != 2:
             raise ValueError('Relay recovery authority is not provisioned')
         generation = floor['authority'].get('generation')
-        authority = self.relay_recovery._read(state.get('project'), generation, require_artifact=True,
-                                             relay_id=relay_id)['authority']
+        record = self.relay_recovery._read(state.get('project'), generation, require_artifact=True, relay_id=relay_id)
+        if legacy_launch:
+            require_legacy_relay_authority(self.directory, record)
+        authority = record['authority']
         if authority['pending'] is not None:
             raise ValueError('Resolve the pending Relay checkpoint before starting')
         return state, authority
@@ -1592,7 +1594,7 @@ class Controller:
 
         with lock(self.directory / 'relay-supervisor.lock', timeout=0), ExitStack() as resources:
             with lock(self.directory / _LOCK_FILE, timeout=5), lock(self.relay_recovery.lock_file, timeout=5):
-                state, authority = self._qualified_relay_authority_locked(relay_id=relay_id)
+                state, authority = self._qualified_relay_authority_locked(relay_id=relay_id, legacy_launch=True)
                 binding = {'project': state['project'], 'relayId': relay_id, 'generation': authority['generation'],
                            'runtimeId': secrets.token_hex(16)}
                 config = self.config()

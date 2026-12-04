@@ -513,6 +513,32 @@ class RelayRecoveryAuthorityTests(unittest.TestCase):
         self.assertEqual(list(runtime_root.iterdir()), [])
 
     @requires_linux_root
+    def test_prelaunch_refuses_legacy_supervisor_before_socket_or_room_replacement(self):
+        self.explicit_genesis_fixture()
+        relay_id = self.manager.registered_relay_id()
+        root = self.root / 'not-created-runtime'
+        marker = self.manager.directory / release.RELAY_DENY_POLICY_MARKER
+        record = release.read_relay_recovery_floor(self.manager.directory)
+        artifact = self.installed['image'].split('@', 1)[1]
+        with (patch.object(release, 'RELAY_RECOVERY_ARTIFACTS', {'compose': {artifact: 3}, 'windows': {}}),
+              patch.object(self.authority, 'runtime_socket', side_effect=AssertionError('Legacy launch reached the socket')) as socket,
+              patch.object(self.manager.runtime, 'start_relay') as start,
+              patch.object(self.manager, 'config') as config):
+            for floor, files in ((3, ()), (2, (marker,))):
+                with self.subTest(floor=floor):
+                    save(self.authority.path, dict(record, minimumProtocol=floor))
+                    for file in files:
+                        file.write_bytes(b'preserved activation evidence')
+                    before = self.authority.path.read_bytes()
+                    with self.assertRaisesRegex(ValueError, 'requires the negotiated deny policy bridge'):
+                        self.manager.serve_relay_authority(root, relay_id)
+                    self.assertEqual(self.authority.path.read_bytes(), before)
+            config.assert_not_called()
+            socket.assert_not_called()
+            start.assert_not_called()
+            self.assertFalse(root.exists())
+
+    @requires_linux_root
     def test_supervised_checkpoint_joins_before_closing_scoped_resources(self):
         self.explicit_genesis_fixture()
         relay_id = self.manager.registered_relay_id()
