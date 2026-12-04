@@ -10,6 +10,7 @@ const { FriendsPairStore } = require('./friends-pair-store.cjs');
 const { stageOutgoingFriendProof, readOutgoingFriendPacket, readOutgoingFriendPacketFromTransaction } = require('./friends-proof-outbox.cjs');
 const { createFirstContactSignalSealer } = require('./friends-first-contact-signal.cjs');
 const { saveFirstContactReturnFromTransaction } = require('./friends-first-contact-return.cjs');
+const { saveFriendsRelationshipRequestFromTransaction } = require('./friends-relationship-proof.cjs');
 const { readCrossedRequestDeadline } = require('./friends-crossed-request-authority.cjs');
 const { saveFirstContactIntent, loadFirstContactIntent, clearFirstContactIntent, readFirstContactIntentFromTransaction } =
   require('./friends-first-contact-intent.cjs');
@@ -257,6 +258,11 @@ function createFirstContactRequestWorker({ api, local, storage, rosters, acquire
               requestId, requestDigest: info.requestDigest, expiresAtMs: info.expiresAtMs,
             });
             if (!saved) throw new Error('Conflicting first-contact response route');
+            const stagedPair = await pairs.readPairFromTransaction(info.tx, sender.profileId, peerProfileId);
+            if (!await saveFriendsRelationshipRequestFromTransaction(info.tx, { localProfileId: sender.profileId,
+              peerProfileId, pair: stagedPair?.pair, proof: info.proof, nowMs: readTime() })) {
+              throw new Error('Conflicting first-contact relationship proof');
+            }
             return ciphertext;
           }, input: {
             ...scope, localRoot: intent.proof.senderRoot, peerCard: intent.peerCard, proof: intent.proof,

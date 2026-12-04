@@ -8,6 +8,7 @@ import { DatabaseSync } from 'node:sqlite';
 import verifier from '../electron/friends-request-proof.cjs';
 import service from '../electron/friends-proof-service.cjs';
 import episode from '../electron/friends-accepted-episode.cjs';
+import relationshipProof from '../electron/friends-relationship-proof.cjs';
 import contactCards from '../electron/friends-contact-card.cjs';
 import contactExchange from '../electron/friends-contact-exchange.cjs';
 import { signatureFrame } from '../../../../shared/framing.mjs';
@@ -132,6 +133,50 @@ test('one signed bilateral acceptance identifies the same current friendship acr
   assert.equal(episode.acceptedFriendsEpisode(closed.nextState, sender.id, recipient.id), null);
   const replacement = { ...onSender, requests: [{ ...onSender.requests[0], requestDigest: 'f'.repeat(64) }] };
   assert.notEqual(episode.acceptedFriendsEpisode(replacement, sender.id, recipient.id), expected);
+});
+
+test('relationship evidence follows the exact accepted request and cannot reopen closed friendship', async () => {
+  const { sender, recipient, input, resign } = fixture();
+  const { request } = await verifyPrivateFriendRequest(input);
+  const records = new Map();
+  const tx = {
+    async getState(namespace, key) {
+      const bytes = records.get(namespace + '/' + key);
+      return bytes ? Buffer.from(bytes) : null;
+    },
+    async putState(namespace, key, bytes) { records.set(namespace + '/' + key, Buffer.from(bytes)); },
+    async removeState(namespace, key) { records.delete(namespace + '/' + key); },
+  };
+  const scope = { localProfileId: sender.id, peerProfileId: recipient.id };
+  const start = request.issuedAtMs;
+  const effective = { ...request, expiresAtMs: start + 60 };
+  const apply = (previous, event, nowMs) => applyFriendshipEvent({
+    ...scope, previous, event, nowMs, policy: 'codes-only', maximumRequests: 8,
+  }).nextState;
+  const pending = apply(null, { kind: 'request', actorProfileId: sender.id, request: effective, proofKind: 'targeted-friend-code' }, start);
+  const issue = verifier.preparePrivateFriendResolution({ request: effective, kind: 'accept', actorProfileId: recipient.id,
+    actorRoot: recipient.root, issuedAtMs: start + 1 });
+  const acceptance = { ...issue.proof, signature: sign(null, issue.frame, recipient.privateKey).toString('base64url') };
+  const accepted = apply(pending, { ...acceptance }, start + 2);
+  const {
+    saveFriendsRelationshipRequestFromTransaction: saveRequest, saveFriendsRelationshipAcceptanceFromTransaction: saveAcceptance,
+    readFriendsRelationshipEvidenceFromTransaction: readEvidence, clearFriendsRelationshipProofFromTransaction: clearProof,
+  } = relationshipProof;
+  assert.equal(await saveAcceptance(tx, { ...scope, pair: accepted, proof: acceptance, nowMs: start + 2 }), null);
+  assert.equal(await saveRequest(tx, { ...scope, pair: pending, proof: resign({ expiresAtMs: request.expiresAtMs + 1 }), nowMs: start }), false);
+  assert.equal(await saveRequest(tx, { ...scope, pair: pending, proof: input.proof, nowMs: start }), true);
+  assert.equal(await readEvidence(tx, { ...scope, pair: accepted, nowMs: start + 2 }), null);
+  assert.equal(await saveAcceptance(tx, { ...scope, pair: accepted,
+    proof: { ...acceptance, signature: Buffer.alloc(64).toString('base64url') }, nowMs: start + 2 }), false);
+  assert.equal(await saveAcceptance(tx, { ...scope, pair: accepted, proof: acceptance, nowMs: start + 2 }), true);
+  assert.deepEqual(await readEvidence(tx, { ...scope, pair: accepted, nowMs: request.expiresAtMs + 1 }), {
+    episodeId: episode.acceptedFriendsEpisode(accepted, sender.id, recipient.id),
+    requests: [{ request: input.proof, acceptance }],
+  });
+  const closed = apply(accepted, { kind: 'block', actorProfileId: sender.id, expectedRevision: accepted.revision }, start + 3);
+  assert.equal(await readEvidence(tx, { ...scope, pair: closed, nowMs: start + 4 }), null);
+  await clearProof(tx, scope);
+  assert.equal(records.size, 0);
 });
 
 test('crossed requests identify the same episode only when the exact accepted set is present', () => {

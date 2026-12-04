@@ -8,6 +8,7 @@ const { findFirstContactReturnFromTransaction, firstContactReturnBinding, readFi
   require('./friends-first-contact-return.cjs');
 const { FriendsPairStore } = require('./friends-pair-store.cjs');
 const { planPrivateFriendProof } = require('./friends-proof-service.cjs');
+const { saveFriendsRelationshipAcceptanceFromTransaction } = require('./friends-relationship-proof.cjs');
 const { verifyPrivateFriendResolution } = require('./friends-request-proof.cjs');
 
 const namespace = 'friends-proof-outbox';
@@ -175,6 +176,9 @@ async function stageOutgoingFriendProof({ storage, input, envelopeId, expectedPa
       crossable: scope.type === 'request' && request.status === 'pending', expiresAtMs, ciphertext: ciphertext.toString('base64url'),
       routeBinding,
     }));
+    if (status === 'friends' && scope.type === 'resolution' && proof.kind === 'accept' &&
+        await saveFriendsRelationshipAcceptanceFromTransaction(tx, { ...scope, pair: transition.next.pair,
+          proof, nowMs: now() }) === false) throw new Error('Friends acceptance proof could not be retained');
     if (status === 'friends' && canStageConsent && (temporaryRoom || requireSelectedConsentRoute || selectedConsentRoute)) {
       const nowMs = now();
       const locator = await readFirstContactReturnFromTransaction(tx, { ...scope, direction: 'incoming', localDeviceId,
@@ -239,6 +243,8 @@ async function stageCrossedFriendResolution({ storage, locator, localRoot, expec
     const expiresAtMs = crossed.expiresAtMs;
     if (!await stageAcceptedConsentFromTransaction(tx, { locator, proof, pair: snapshot.pair,
       requireSelectedConsentRoute: true, episodeId, nowMs: now(), expiresAtMs })) return { status: 'route-unavailable' };
+    if (await saveFriendsRelationshipAcceptanceFromTransaction(tx, { localProfileId, peerProfileId, pair: snapshot.pair,
+      proof, nowMs: now() }) === false) throw new Error('Crossed Friends acceptance proof could not be retained');
     fence();
     const ciphertext = await sealPacket({ tx, ...scope, envelopeId: requestId, proof, expiresAtMs, episodeId });
     if (!Buffer.isBuffer(ciphertext) || ciphertext.length === 0 || ciphertext.length > maxCiphertextBytes) {

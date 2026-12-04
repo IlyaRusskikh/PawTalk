@@ -12,6 +12,7 @@ const { issueAcceptedConsentOffer } = require('./friends-accepted-consent-offer.
 const { createTemporaryConsentPacing, processTemporaryFriendsConsents } = require('./friends-temporary-consent-worker.cjs');
 const { listFriendsConsentRevocations, queueFriendsConsentRevocationsFromTransaction } =
   require('./friends-consent-revocations.cjs');
+const { clearFriendsRelationshipProofFromTransaction } = require('./friends-relationship-proof.cjs');
 const { drainFriendResolutions } = require('./friends-resolution-outbox-worker.cjs');
 const { listFirstContactIntents } = require('./friends-first-contact-intent.cjs');
 const { listPendingFriendsTextFromTransaction } = require('./friends-pending-text.cjs');
@@ -1930,8 +1931,11 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       if (!transition.nextState) return { status: 'unavailable' };
       const written = await pairs.compareAndSetPairFromTransaction(tx, profileId, peerId, snapshot,
         { ...snapshot, pair: transition.nextState });
-      if (written && action !== 'unblock' && acceptedConsentProvider()?.trackRevocations === true) {
-        await queueFriendsConsentRevocationsFromTransaction(tx, { localProfileId: profileId, peerProfileId: peerId, nowMs: readAt });
+      if (written && action !== 'unblock') {
+        await clearFriendsRelationshipProofFromTransaction(tx, { localProfileId: profileId, peerProfileId: peerId });
+        if (acceptedConsentProvider()?.trackRevocations === true) {
+          await queueFriendsConsentRevocationsFromTransaction(tx, { localProfileId: profileId, peerProfileId: peerId, nowMs: readAt });
+        }
       }
       await verifyBeforeCommit(profileId, epoch);
       return { status: written ? 'updated' : 'none' };

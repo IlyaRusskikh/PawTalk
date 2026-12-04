@@ -13,6 +13,7 @@ import selections from '../electron/friends-relay-selections.cjs';
 import service from '../electron/friends-proof-service.cjs';
 import requests from '../electron/friends-request-proof.cjs';
 import returnState from '../electron/friends-first-contact-return.cjs';
+import { readFriendsRelationshipRequestFromTransaction } from '../electron/friends-relationship-proof.cjs';
 import identity from '../electron/friends-root-public.cjs';
 import transactional from '../electron/dm-transactional-state.cjs';
 
@@ -124,6 +125,7 @@ async function assertEmpty(storage, input) {
     for (const item of ['session', 'ec-spent', 'pq-spent']) assert.equal(await tx.getState('fixture-native', item), null);
     assert.equal(await tx.getState(namespace, replayKey(input)), null);
     assert.equal(await readFirstContactReturnFromTransaction(tx, returnScope(input), nowMs), null);
+    assert.equal(await readFriendsRelationshipRequestFromTransaction(tx, returnScope(input)), null);
   });
 }
 
@@ -155,6 +157,7 @@ test('a delayed sender card authenticates the queued request and exact replay su
     assert.equal(pair.pair.requests[0].expiresAtMs, input.expiresAtMs);
     await storage.transaction(async tx => {
       const scope = returnScope(input);
+      assert.deepEqual(await readFriendsRelationshipRequestFromTransaction(tx, scope), packet.proof);
       assert.deepEqual(await readFirstContactReturnFromTransaction(tx, scope, nowMs), {
         ...scope, peerDeviceId: input.senderDeviceId, peerRoot: input.senderRoot,
         requestDigest: pair.pair.requests[0].requestDigest, expiresAtMs: input.expiresAtMs,

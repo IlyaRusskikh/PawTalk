@@ -5,6 +5,7 @@ const { DMSignalPacketRejected } = require('./dm-signal-binding.cjs');
 const { contactCardLifetimeMs } = require('./friends-contact-exchange.cjs');
 const { FriendsPairStore } = require('./friends-pair-store.cjs');
 const { firstContactReturnBinding, saveFirstContactReturnFromTransaction } = require('./friends-first-contact-return.cjs');
+const { saveFriendsRelationshipRequestFromTransaction } = require('./friends-relationship-proof.cjs');
 const { planPrivateFriendProof } = require('./friends-proof-service.cjs');
 const { readCrossedRequestDeadline } = require('./friends-crossed-request-authority.cjs');
 const { friendsProfileIdForRoot } = require('./friends-root-public.cjs');
@@ -182,6 +183,10 @@ async function commitFirstContactPacket({
       requireLive();
       if (!await pairs.compareAndSetPairFromTransaction(tx, localProfileId, senderProfileId,
         transition.previous, transition.next)) {
+        throw new RejectedFirstContactPacket({ status: 'storage-conflict' });
+      }
+      if (!await saveFriendsRelationshipRequestFromTransaction(tx, { localProfileId, peerProfileId: senderProfileId,
+        pair: transition.next.pair, proof: packet.proof, nowMs: requireLive() })) {
         throw new RejectedFirstContactPacket({ status: 'storage-conflict' });
       }
       if (routeBinding && !await saveFirstContactReturnFromTransaction(tx, {

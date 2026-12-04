@@ -18,6 +18,7 @@ import relaySelections from '../electron/friends-relay-selections.cjs';
 import { FriendsRelayAdmissions } from '../electron/friends-relay-admissions.cjs';
 import identity from '../electron/friends-root-public.cjs';
 import proofProtocol from '../electron/friends-request-proof.cjs';
+import relationshipProof from '../electron/friends-relationship-proof.cjs';
 
 const { DMTransactionalState } = transactional;
 const { DMSignalPacketRejected } = signalBinding;
@@ -30,7 +31,8 @@ const { listTemporaryConsentsFromTransaction } = temporaryConsent;
 const { FriendsPairStore } = pairs;
 const { FriendsRelaySelections } = relaySelections;
 const { friendsProfileIdForRoot } = identity;
-const { preparePrivateFriendResolution } = proofProtocol;
+const { preparePrivateFriendRequest, preparePrivateFriendResolution } = proofProtocol;
+const { saveFriendsRelationshipRequestFromTransaction, readFriendsRelationshipEvidenceFromTransaction } = relationshipProof;
 const nowMs = 1_700_000_000_000;
 const id = value => value.toString(16).padStart(64, '0');
 const namespace = 'friends-resolution-inbox';
@@ -41,12 +43,21 @@ function identityFixture() {
   return { root, privateKey, profileId: friendsProfileIdForRoot(root) };
 }
 
-function setup(kind = 'accept', localIsCanonical = false) {
+function signedRequest(sender, recipientProfileId, fields) {
+  const prepared = preparePrivateFriendRequest({ ...fields, senderRoot: sender.root,
+    senderProfileId: sender.profileId, recipientProfileId });
+  return { proof: { ...prepared.proof, signature: sign(null, prepared.frame, sender.privateKey).toString('base64url') },
+    requestDigest: createHash('sha256').update(prepared.frame).digest('hex') };
+}
+
+function setup(kind = 'accept', localIsCanonical = false, retainRequest = false) {
   let local = identityFixture();
   let peer = identityFixture();
   if (localIsCanonical && local.profileId > peer.profileId) [local, peer] = [peer, local];
   const request = { requestId: id(3), requestDigest: id(4), senderProfileId: local.profileId,
     recipientProfileId: peer.profileId, issuedAtMs: nowMs - 3000, expiresAtMs: nowMs + 20_000, status: 'pending' };
+  const signedInput = retainRequest ? signedRequest(local, peer.profileId, request) : null;
+  if (signedInput) request.requestDigest = signedInput.requestDigest;
   const signed = preparePrivateFriendResolution({ request, kind, actorProfileId: peer.profileId,
     actorRoot: peer.root, issuedAtMs: nowMs - 1000 });
   assert.ok(signed);
@@ -62,7 +73,7 @@ function setup(kind = 'accept', localIsCanonical = false) {
     peerSignalPublicKey: Buffer.concat([Buffer.of(5), Buffer.alloc(32, 44)]).toString('base64url'), route };
   const snapshot = { peerRoot: peer.root, peerTrust: 'tofu', pair: { localProfileId: local.profileId, peerProfileId: peer.profileId,
     blocked: false, closedThroughMs: 0, revision: 1, changedAtMs: request.issuedAtMs, friendSinceMs: null, requests: [request] } };
-  return { input, locator, snapshot, proof };
+  return { input, locator, snapshot, proof, peer, requestProof: signedInput?.proof };
 }
 
 function openStore(t, profileId, path = ':memory:') {
@@ -75,6 +86,7 @@ function openStore(t, profileId, path = ':memory:') {
   const listPairs = sqlite.prepare('SELECT key FROM records WHERE key >= ? AND key < ? ORDER BY key DESC LIMIT ?');
   let failReceipt = false;
   let failConsent = false;
+  let failProof = false;
   const storage = new DMTransactionalState({
     begin() { sqlite.exec('BEGIN IMMEDIATE'); },
     commit() { sqlite.exec('COMMIT'); },
@@ -84,6 +96,7 @@ function openStore(t, profileId, path = ':memory:') {
       (insertOnly ? insert : put).run(key, value);
       if (failReceipt && key.startsWith('state.' + namespace + '.')) throw new Error('Resolution receipt write failed');
       if (failConsent && /^state\.friends-(?:temp-)?accepted-consent\./.test(key)) throw new Error('Accepted consent write failed');
+      if (failProof && key.startsWith('state.friends-relationship-proof.')) throw new Error('Acceptance proof write failed');
     },
     remove(key) { remove.run(key); },
     listFriendsPairPeers(owner, before, limit) {
@@ -93,13 +106,16 @@ function openStore(t, profileId, path = ':memory:') {
     close() { sqlite.close(); },
   }, profileId);
   t.after(() => storage.close());
-  return { storage, failReceipt: value => { failReceipt = value; }, failConsent: value => { failConsent = value; } };
+  return { storage, failReceipt: value => { failReceipt = value; }, failConsent: value => { failConsent = value; },
+    failProof: value => { failProof = value; } };
 }
 
-async function seed(storage, { input, locator, snapshot }, available = true) {
+async function seed(storage, { input, locator, snapshot, requestProof }, available = true) {
   const store = new FriendsPairStore({ storage, localProfileId: input.localProfileId });
   await storage.transaction(async tx => {
     assert.ok(await store.compareAndSetPairFromTransaction(tx, input.localProfileId, input.peerProfileId, null, snapshot));
+    if (requestProof) assert.equal(await saveFriendsRelationshipRequestFromTransaction(tx, { localProfileId: input.localProfileId,
+      peerProfileId: input.peerProfileId, pair: snapshot.pair, proof: requestProof, nowMs }), true);
     if (available) assert.ok(await saveFirstContactReturnFromTransaction(tx, locator));
   });
   return store;
@@ -199,6 +215,37 @@ test('acceptance advances the exact pair and acknowledges one Signal open across
     await reopened?.storage.close();
     rmSync(directory, { recursive: true });
   }
+});
+
+test('reverse acceptance retention shares the pair, Signal state and receipt transaction', async t => {
+  const data = setup('accept', false, true);
+  const { input, proof, snapshot, requestProof } = data;
+  const { localProfileId, peerProfileId } = input;
+  const { storage, failProof } = openStore(t, localProfileId);
+  const pairs = await seed(storage, data);
+  const accepted = { ...snapshot.pair, revision: 2, changedAtMs: nowMs, friendSinceMs: nowMs,
+    requests: snapshot.pair.requests.map(row => ({ ...row, status: 'accepted' })) };
+  const evidence = () => storage.transaction(tx => readFriendsRelationshipEvidenceFromTransaction(tx, {
+    localProfileId, peerProfileId, pair: accepted, nowMs,
+  }));
+  const commit = patch => {
+    const opened = openPacketFixture(data, encodeFirstContactResolutionPacket(proof));
+    return commitFirstContactResolutionPacket({ ...input, storage, openPacket: opened.openPacket, ...patch });
+  };
+  failProof(true);
+  await assert.rejects(commit(), /Acceptance proof write failed/);
+  assert.equal(await evidence(), null);
+  await assertUncommitted(data, storage, pairs);
+  failProof(false);
+
+  let current = true;
+  const failingCommit = { transaction: (work, fence) => storage.transaction(work, () => { current = false; fence(); }) };
+  assert.deepEqual(await commit({ storage: failingCommit, requireCurrent: () => current }), { status: 'authority-expired' });
+  assert.equal(await evidence(), null);
+  await assertUncommitted(data, storage, pairs);
+
+  assert.deepEqual(await commit(), { status: 'committed', decision: 'friends' });
+  assert.deepEqual((await evidence()).requests, [{ request: requestProof, acceptance: proof }]);
 });
 
 test('decline does not establish friendship and requires an exact outgoing locator before opening', async t => {
@@ -369,13 +416,15 @@ test('native reverse acceptance requires protected exact selection and does not 
 });
 
 test('v2 consent defers before crossing, verifies the exact episode without changing friendship, and holds the receipt to that selection', async t => {
-  const data = setup('accept', true);
+  const data = setup('accept', true, true);
   const { input, proof, locator, snapshot } = data;
   const { storage } = openStore(t, input.localProfileId);
   const pairs = await seed(storage, data);
   const [request] = snapshot.pair.requests;
   const opposite = { ...request, requestId: id(12), requestDigest: id(13), senderProfileId: input.peerProfileId,
     recipientProfileId: input.localProfileId, status: 'accepted' };
+  const signedOpposite = signedRequest(data.peer, input.localProfileId, opposite);
+  opposite.requestDigest = signedOpposite.requestDigest;
   const crossed = { ...snapshot, pair: { ...snapshot.pair, revision: 2, changedAtMs: nowMs - 500, friendSinceMs: nowMs - 500,
     requests: [{ ...request, status: 'accepted' }, opposite] } };
   const { episodeId } = crossedConsent.crossedConsentAnchor(crossed.pair, nowMs);
@@ -404,6 +453,8 @@ test('v2 consent defers before crossing, verifies the exact episode without chan
     assert.ok(await saveFirstContactReturnFromTransaction(tx, { ...locator, direction: 'incoming',
       requestId: opposite.requestId, requestDigest: opposite.requestDigest }));
     assert.ok(await pairs.compareAndSetPairFromTransaction(tx, input.localProfileId, input.peerProfileId, snapshot, crossed));
+    assert.equal(await saveFriendsRelationshipRequestFromTransaction(tx, { localProfileId: input.localProfileId,
+      peerProfileId: input.peerProfileId, pair: crossed.pair, proof: signedOpposite.proof, nowMs }), true);
   });
   assert.deepEqual((await list()).items, [{ peerProfileId: input.peerProfileId, requestId: input.requestId,
     expiresAtMs: grantExpiry, pendingAck: false }]);
@@ -412,6 +463,10 @@ test('v2 consent defers before crossing, verifies the exact episode without chan
   await assertUncommitted({ ...data, snapshot: crossed }, storage, pairs);
   assert.deepEqual(await commit(v2), { status: 'committed', decision: 'crossed-consent' });
   assert.deepEqual(await pairs.readPair(input.localProfileId, input.peerProfileId), crossed);
+  assert.deepEqual(await storage.transaction(tx => readFriendsRelationshipEvidenceFromTransaction(tx, { localProfileId: input.localProfileId,
+    peerProfileId: input.peerProfileId, pair: crossed.pair, nowMs })), { episodeId, requests: [
+    { request: data.requestProof, acceptance: proof }, { request: signedOpposite.proof },
+  ] });
   assert.deepEqual(await resolutionInbox.loadFirstContactResolutionState({ ...input, storage }), {
     digest: createHash('sha256').update(input.ciphertext).digest('hex'), expiresAtMs: input.expiresAtMs,
     acknowledged: false, episodeId, selectionRevision: 1,

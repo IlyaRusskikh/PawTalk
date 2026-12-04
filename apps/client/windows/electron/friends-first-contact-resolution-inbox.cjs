@@ -10,6 +10,7 @@ const { readTemporaryIncomingRoom } = require('./friends-first-contact-inbox.cjs
 const { firstContactReturnBinding, readFirstContactReturnFromTransaction } = require('./friends-first-contact-return.cjs');
 const { FriendsPairStore } = require('./friends-pair-store.cjs');
 const { planPrivateFriendProof } = require('./friends-proof-service.cjs');
+const { saveFriendsRelationshipAcceptanceFromTransaction } = require('./friends-relationship-proof.cjs');
 const { verifyPrivateFriendResolution } = require('./friends-request-proof.cjs');
 const { friendsProfileIdForRoot } = require('./friends-root-public.cjs');
 
@@ -175,6 +176,7 @@ async function commitFirstContactResolutionPacket({
   let observedAt = 0;
   let commitDeadline = expiresAtMs;
   let crossedCommit = false;
+  let retainedAcceptance = false;
   function requireLive() {
     const time = now();
     if (requireCurrent() !== true || !isTime(time) || time < observedAt || time >= commitDeadline) {
@@ -239,6 +241,8 @@ async function commitFirstContactResolutionPacket({
         const staged = await stageAcceptedConsentFromTransaction(tx, { requireSelectedConsentRoute: true, locator, proof,
           pair: snapshot.pair, nowMs: requireLive(), expiresAtMs: commitDeadline, episodeId });
         if (staged !== true) throw new RejectedResolutionPacket({ status: 'resolution-unavailable' });
+        if (await saveFriendsRelationshipAcceptanceFromTransaction(tx, { localProfileId, peerProfileId, pair: snapshot.pair,
+          proof, nowMs: requireLive() }) === false) throw new RejectedResolutionPacket({ status: 'resolution-unavailable' });
         await tx.insertState(namespace, key, encodeReceipt({ ...scope, digest, episodeId, selectionRevision: crossing.selectionRevision }));
         requireLive();
         return { status: 'committed', decision: 'crossed-consent' };
@@ -256,6 +260,12 @@ async function commitFirstContactResolutionPacket({
         throw new RejectedResolutionPacket({ status: 'storage-conflict' });
       }
       await tx.insertState(namespace, key, encodeReceipt({ ...scope, digest }));
+      if (status === 'friends') {
+        const saved = await saveFriendsRelationshipAcceptanceFromTransaction(tx, { localProfileId, peerProfileId,
+          pair: transition.next.pair, proof, nowMs: requireLive() });
+        if (saved === false) throw new RejectedResolutionPacket({ status: 'resolution-unavailable' });
+        retainedAcceptance = saved === true;
+      }
       if (status === 'friends' && (temporaryRoom || requireSelectedConsentRoute || selectedConsentRoute)) {
         const consent = { locator, proof, pair: transition.next.pair, nowMs: requireLive(), expiresAtMs };
         if (temporaryRoom) {
@@ -266,7 +276,7 @@ async function commitFirstContactResolutionPacket({
       }
       requireLive();
       return { status: 'committed', decision: status };
-    }, () => { if (temporaryRoom || crossedCommit) requireLive(); });
+    }, () => { if (temporaryRoom || crossedCommit || retainedAcceptance) requireLive(); });
   } catch (error) {
     if (error instanceof RejectedResolutionPacket) return error.result;
     if (error instanceof DMSignalPacketRejected) {

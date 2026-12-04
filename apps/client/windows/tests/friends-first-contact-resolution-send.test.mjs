@@ -14,6 +14,7 @@ import { changeFriendsRelayDenylist, setFriendsRelayAutoAddFromTransaction } fro
 import requestProtocol from '../electron/friends-request-proof.cjs';
 import identity from '../electron/friends-root-public.cjs';
 import transactional from '../electron/dm-transactional-state.cjs';
+import relationshipProof from '../electron/friends-relationship-proof.cjs';
 
 const { stageFirstContactResolution, readStagedFirstContactResolution, markStagedFirstContactResolutionRelayAccepted } = responseSend;
 const { firstContactReturnBinding, loadFirstContactReturn, saveFirstContactReturnFromTransaction } = returnState;
@@ -25,6 +26,7 @@ const { FriendsRelaySelections } = relaySelections;
 const { preparePrivateFriendRequest, preparePrivateFriendResolution, verifyPrivateFriendRequest } = requestProtocol;
 const { friendsProfileIdForRoot } = identity;
 const { DMTransactionalState } = transactional;
+const { saveFriendsRelationshipRequestFromTransaction, readFriendsRelationshipEvidenceFromTransaction } = relationshipProof;
 const now = 1_700_000_000_000;
 const id = value => value.toString(16).padStart(64, '0');
 const sessionNamespace = 'test-session';
@@ -69,14 +71,15 @@ function openStorage(profileId, persisted) {
   }, profileId);
 }
 
-async function fixture(t, { encryption = 'whisper', temporary = false } = {}) {
+async function fixture(t, { encryption = 'whisper', temporary = false, retainRequest = false } = {}) {
   const accepting = profile(1);
   const sender = profile(2);
   const local = { profileId: accepting.profileId, deviceId: accepting.deviceId, registrationId: accepting.registrationId };
   const requestId = id(3);
   const prepared = preparePrivateFriendRequest({ requestId, senderProfileId: sender.profileId, senderRoot: sender.root,
     recipientProfileId: accepting.profileId, issuedAtMs: now - 10, expiresAtMs: now + 120_000 });
-  const verified = await verifyPrivateFriendRequest({ proof: signProof(prepared, sender.privateKey),
+  const requestProof = signProof(prepared, sender.privateKey);
+  const verified = await verifyPrivateFriendRequest({ proof: requestProof,
     expectedSenderProfileId: sender.profileId, expectedRecipientProfileId: accepting.profileId, pinnedSenderRoot: sender.root, nowMs: now });
   assert.equal(verified.status, 'verified');
   const { decision, nextState: pair } = applyFriendshipEvent({ localProfileId: accepting.profileId, peerProfileId: sender.profileId,
@@ -97,7 +100,9 @@ async function fixture(t, { encryption = 'whisper', temporary = false } = {}) {
   assert.equal(await storage.transaction(async tx => {
     assert.equal(await saveFirstContactReturnFromTransaction(tx, locator), true);
     await tx.insertState(sessionNamespace, requestId, Buffer.of(0));
-    return pairs.compareAndSetPairFromTransaction(tx, local.profileId, sender.profileId, null, snapshot);
+    if (!await pairs.compareAndSetPairFromTransaction(tx, local.profileId, sender.profileId, null, snapshot)) return false;
+    return !retainRequest || saveFriendsRelationshipRequestFromTransaction(tx, { localProfileId: local.profileId,
+      peerProfileId: sender.profileId, pair, proof: requestProof, nowMs: now });
   }), true);
   let signCount = 0;
   let encryptCount = 0;
@@ -141,11 +146,23 @@ async function fixture(t, { encryption = 'whisper', temporary = false } = {}) {
       });
     },
   };
-  return { args, selection, storage, persisted, locator, pair, ciphertext, snapshot,
+  return { args, selection, storage, persisted, locator, pair, ciphertext, snapshot, requestProof, signed: () => signed,
     readSession: () => storage.transaction(tx => tx.getState(sessionNamespace, requestId)),
     readPair: () => pairs.readPair(local.profileId, sender.profileId), counts: () => ({ signCount, encryptCount }),
     checkPlaintextWiped() { assert(plaintext?.every(byte => byte === 0)); } };
 }
+
+test('outgoing acceptance retains the exact signed relationship evidence in the response writer', async t => {
+  const f = await fixture(t, { retainRequest: true });
+  assert.deepEqual(await stageFirstContactResolution({ ...f.args, kind: 'accept' }), { status: 'staged', envelopeId: f.locator.requestId });
+  const { localProfileId, peerProfileId } = f.locator;
+  const { pair } = await f.readPair();
+  const evidence = await f.storage.transaction(tx => readFriendsRelationshipEvidenceFromTransaction(tx, {
+    localProfileId, peerProfileId, pair, nowMs: now,
+  }));
+  assert.deepEqual(evidence.requests, [{ request: f.requestProof, acceptance: f.signed() }]);
+  assert.deepEqual(f.counts(), { signCount: 1, encryptCount: 1 });
+});
 
 test('accepts or declines through the exact addressed Signal session and reuses the sealed result after reopen', async t => {
   for (const kind of ['accept', 'decline']) {

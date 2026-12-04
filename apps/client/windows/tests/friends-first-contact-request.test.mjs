@@ -10,6 +10,7 @@ import firstContact from '../electron/friends-first-contact-request.cjs';
 import intentStore from '../electron/friends-first-contact-intent.cjs';
 import pairStore from '../electron/friends-pair-store.cjs';
 import returnStore from '../electron/friends-first-contact-return.cjs';
+import { readFriendsRelationshipRequestFromTransaction } from '../electron/friends-relationship-proof.cjs';
 import admissionStore from '../electron/friends-relay-admissions.cjs';
 import requestProtocol from '../electron/friends-request-proof.cjs';
 import publicIdentity from '../electron/friends-root-public.cjs';
@@ -366,6 +367,7 @@ test('persisted waiting can resume after a temporary hold and lost Relay ACK wit
   const path = join(directory, 'test.sqlite');
   const relay = transport(setup);
   let storage = openStorage(intent.localProfileId, path);
+  const readProof = () => storage.transaction(tx => readFriendsRelationshipRequestFromTransaction(tx, locatorScope));
   try {
     assert.deepEqual(await queueFirstContactRequest({ storage, intent, now: () => now + 1 }), { status: 'saved', requestId });
     assert.deepEqual(await relay.worker(storage).resume({ requestId }), { status: 'waiting-for-prekeys', requestId });
@@ -374,6 +376,7 @@ test('persisted waiting can resume after a temporary hold and lost Relay ACK wit
     }]);
     assert.equal(await storage.transaction(tx => tx.getState('fixture-signal', 'prepared')), null);
     assert.equal(await loadFirstContactReturn({ storage, ...locatorScope }), null);
+    assert.equal(await readProof(), null);
     await storage.close();
     storage = openStorage(intent.localProfileId, path);
 
@@ -392,6 +395,7 @@ test('persisted waiting can resume after a temporary hold and lost Relay ACK wit
     assert.equal(locator.peerDeviceId, intent.peerDeviceId);
     assert.deepEqual(locator.route, setup.route);
     assert.equal(Object.hasOwn(locator, 'friendCode'), false);
+    assert.deepEqual(await readProof(), intent.proof);
     assert.deepEqual(await storage.transaction(tx => tx.getState('fixture-signal', 'prepared')), Buffer.from('staged session'));
     assert.equal((await listFirstContactIntents({ storage, localProfileId: intent.localProfileId })).length, 1);
     await storage.close();
@@ -405,6 +409,7 @@ test('persisted waiting can resume after a temporary hold and lost Relay ACK wit
     assert.deepEqual(relay.counts, { claim: 2, seal: 1, submit: 3, close: 4, release: 4 });
     assert.deepEqual(await listFirstContactIntents({ storage, localProfileId: intent.localProfileId }), []);
     assert.deepEqual(await loadFirstContactReturn({ storage, ...locatorScope }), locator);
+    assert.deepEqual(await readProof(), intent.proof);
   } finally {
     await storage.close();
     unlinkSync(path);
@@ -447,6 +452,9 @@ test('failed sealing rolls back the session and pending pair while retaining the
     relay.failSeal();
     await assert.rejects(relay.worker(storage).resume({ requestId }), /sealer interrupted/);
     assert.equal(await storage.transaction(tx => tx.getState('fixture-signal', 'prepared')), null);
+    assert.equal(await storage.transaction(tx => readFriendsRelationshipRequestFromTransaction(tx, {
+      localProfileId: intent.localProfileId, peerProfileId: intent.peerProfileId, requestId,
+    })), null);
     const pairs = new FriendsPairStore({ storage, localProfileId: intent.localProfileId });
     assert.equal(await pairs.readPair(intent.localProfileId, intent.peerProfileId), null);
     assert.equal((await listFirstContactIntents({ storage, localProfileId: intent.localProfileId })).length, 1);
@@ -633,6 +641,9 @@ test('native authority loss at protected commit rolls back the ratchet and pair 
   assert.deepEqual(await relay.worker(storage).resume({ requestId: intent.proof.requestId }), { status: 'authority-expired' });
   assert.deepEqual(relay.trace, ['begin', 'finish', 'lookup', 'chain', 'claim', 'seal']);
   assert.equal(await raw.transaction(tx => tx.getState('fixture-signal', 'prepared')), null);
+  assert.equal(await raw.transaction(tx => readFriendsRelationshipRequestFromTransaction(tx, {
+    localProfileId: intent.localProfileId, peerProfileId: intent.peerProfileId, requestId: intent.proof.requestId,
+  })), null);
   assert.equal(await new FriendsPairStore({ storage, localProfileId: intent.localProfileId }).readPair(intent.localProfileId, intent.peerProfileId), null);
   assert.equal((await listFirstContactIntents({ storage, localProfileId: intent.localProfileId })).length, 1);
 });
