@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent } from 'react';
 import { flushSync } from 'react-dom';
 import { messagePreview } from '../../../../shared/chat-format.mjs';
+import { isFriendsGIFFile, maxLocalFriendsGIFBytes } from '../../../../shared/friends-local-gif.mjs';
 import { ContextMenu, type MenuItem } from './ContextMenu';
 import { ChecklistDialog } from './Checklist';
 import { Icon } from './Controls';
@@ -188,7 +189,9 @@ function galleryDeliveryNotice(items: readonly HistoryItem[]) {
 
 function canPreviewAttachment(item: HistoryItem | undefined) {
   const file = item?.attachment;
-  return !!file && file.kind !== 'voice' && file.kind !== 'video' && item.attachmentDownload === undefined && file.bytes > 0 && file.bytes <= previewImageLimit &&
+  if (!file || item.attachmentDownload !== undefined || !Number.isSafeInteger(file.bytes) || file.bytes <= 0) return false;
+  if (isFriendsGIFFile(file.kind, file.mediaType, file.name)) return file.bytes <= maxLocalFriendsGIFBytes;
+  return file.kind !== 'voice' && file.kind !== 'video' && file.bytes <= previewImageLimit &&
     (previewImageTypes.has(file.mediaType) || /\.(?:png|jpe?g|webp)$/i.test(file.name));
 }
 
@@ -487,6 +490,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
   const deliveryTrigger = useRef<HTMLButtonElement | null>(null);
   const restoreRetryFocus = useRef<{ peerId: string; rowId: string; trigger: HTMLButtonElement } | null>(null);
   const previewImage = useRef<HTMLImageElement | null>(null);
+  const previewObjectURL = useRef<string | null>(null);
   const previewEpoch = useRef(0);
   const relationshipTrigger = useRef<HTMLButtonElement | null>(null);
   const restoreRelationshipFocus = useRef(false);
@@ -517,6 +521,8 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
   const retireAttachmentPreview = useCallback(() => {
     previewEpoch.current++;
     previewImage.current?.removeAttribute('src');
+    if (previewObjectURL.current) URL.revokeObjectURL(previewObjectURL.current);
+    previewObjectURL.current = null;
   }, []);
   const clearAttachmentPreview = useCallback(() => {
     retireAttachmentPreview();
@@ -1651,6 +1657,8 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
     if (!previewAttachment || view.status !== 'ready' ||
         !canPreviewAttachment(timelineItems?.get(historyKey(target))) || pending.current ||
         writeInFlight.current || searchInFlight.current || document.hidden || !document.hasFocus()) return;
+    const file = timelineItems?.get(historyKey(target))?.attachment;
+    const gif = file && isFriendsGIFFile(file.kind, file.mediaType, file.name);
     const scope = { peerId: view.peerId, ...target };
     const address = { peerId: scope.peerId, messageId: scope.messageId,
       ...(scope.direction === 'outgoing' && { direction: 'outgoing' as const }) };
@@ -1660,7 +1668,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
     let bytes: (Uint8Array<ArrayBuffer> & { toBase64?(): string }) | undefined;
     void runHistoryOperation(async () => {
       const result = await previewAttachment(address);
-      if (result.status === 'ready' && result.bytes instanceof ArrayBuffer && result.bytes.byteLength <= previewImageLimit) {
+      if (result.status === 'ready' && result.bytes instanceof ArrayBuffer) {
         bytes = new Uint8Array(result.bytes);
       }
       return result;
@@ -1671,7 +1679,15 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
       }
       try {
         if (previewEpoch.current !== epoch) return;
-        if (!previewImageTypes.has(result.mediaType) || !bytes?.byteLength || typeof bytes.toBase64 !== 'function') {
+        if (gif && 'kind' in result && result.kind === 'gif' && result.mediaType === 'image/gif' && bytes?.byteLength &&
+            bytes.byteLength === file.bytes && bytes.byteLength <= maxLocalFriendsGIFBytes) {
+          const src = URL.createObjectURL(new Blob([bytes], { type: result.mediaType }));
+          previewObjectURL.current = src;
+          setAttachmentPreview({ ...scope, status: 'ready', src, epoch });
+          return;
+        }
+        if (gif || !previewImageTypes.has(result.mediaType) || !bytes?.byteLength ||
+            bytes.byteLength > previewImageLimit || typeof bytes.toBase64 !== 'function') {
           setAttachmentPreview({ ...scope, status: 'failed' });
           return;
         }

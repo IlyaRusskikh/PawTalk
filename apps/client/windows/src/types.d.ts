@@ -86,6 +86,8 @@ type FriendsAttachmentPreviewResult = {
   status: 'ready'; kind: 'voice'; mediaType: FriendsVoiceMediaType; bytes: ArrayBuffer;
 } | {
   status: 'ready'; kind: 'video'; mediaType: FriendsVideoMediaType; bytes: ArrayBuffer;
+} | {
+  status: 'ready'; kind: 'gif'; mediaType: 'image/gif'; bytes: ArrayBuffer;
 } | { status: 'none' | 'unavailable' | 'locked' };
 type FriendsAttachmentQueueResult = { status: 'queued' | 'cancelled' | 'none' | 'locked' | 'unavailable' };
 type FriendsAttachmentRetryResult = { status: 'queued' | 'none' | 'locked' | 'unavailable' };

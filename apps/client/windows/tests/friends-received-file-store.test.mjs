@@ -8,10 +8,13 @@ import test from 'node:test';
 import crypto from '../electron/friends-file-crypto.cjs';
 import manifests from '../electron/friends-file-manifest.cjs';
 import store from '../electron/friends-received-file-store.cjs';
+import fixtureGIF from './fixtures/friends-local-gif.cjs';
+import { inspectLocalFriendsGIF, maxLocalFriendsGIFBytes } from '../../../../shared/friends-local-gif.mjs';
 
 const { sealFriendsFile } = crypto;
 const { buildFriendsFileManifest, friendsFileAAD } = manifests;
 const { persistReceivedFriendsFile, previewReceivedFriendsFile, saveReceivedFriendsFile, thumbnailReceivedFriendsFile } = store;
+const { animatedGIF, dictionaryGIF } = fixtureGIF;
 const id = char => char.repeat(64);
 const address = Object.freeze({ senderProfileId: id('a'), senderDeviceId: id('b'), recipientProfileId: id('c'),
   recipientDeviceId: id('d'), envelopeId: id('e') });
@@ -67,6 +70,43 @@ async function fixture(t) {
   }
   return { root, directory, manifest, blob, persist, seal, save };
 }
+
+test('local GIF inspection rejects malformed, excess, and missing raster data', () => {
+  const animated = animatedGIF();
+  assert.deepEqual(inspectLocalFriendsGIF(animated), { width: 1, height: 1, frames: 2 });
+  assert.deepEqual(inspectLocalFriendsGIF(dictionaryGIF()), { width: 100, height: 50, frames: 1 });
+  const malformedRaster = Buffer.from(animated);
+  malformedRaster[malformedRaster.length - 3] = 0;
+  for (const denied of [animated.subarray(0, -1), malformedRaster, Buffer.concat([animated, Buffer.of(0)]),
+    animatedGIF({ frames: 0 }), animatedGIF({ frames: 121 }), animatedGIF({ width: 2049 }),
+    animatedGIF({ width: 2048, height: 2048, frames: 5 }), Buffer.alloc(maxLocalFriendsGIFBytes + 1)]) {
+    assert.equal(inspectLocalFriendsGIF(denied), null);
+  }
+});
+
+test('authenticated generic GIF files preview locally, stay outside thumbnails and retain exact Save As', async t => {
+  const f = await fixture(t);
+  const animated = animatedGIF();
+  const sealGIF = bytes => f.seal(bytes, { originalName: 'detail.gif', mediaType: 'application/octet-stream' });
+  const valid = await sealGIF(animated);
+  const preflight = { directory: f.directory, address, requireCurrent: () => true };
+  await f.persist({ manifest: valid.manifest, async download({ consume }) { await consume(valid.blob); } });
+  const visible = await previewReceivedFriendsFile({ ...preflight, manifest: valid.manifest });
+  assert.equal(visible.kind, 'gif');
+  assert.equal(visible.mediaType, 'image/gif');
+  assert.deepEqual(Buffer.from(visible.bytes), animated);
+  assert.equal(await thumbnailReceivedFriendsFile({ ...preflight, manifest: valid.manifest }), null);
+  assert.equal(await f.save('exported.gif', { manifest: valid.manifest }), true);
+  assert.deepEqual(await fs.readFile(path.join(f.root, 'exported.gif')), animated);
+
+  const damaged = Buffer.from(valid.blob);
+  damaged[0] ^= 1;
+  await assert.rejects(previewReceivedFriendsFile({ ...preflight, manifest: valid.manifest, sealed: damaged }));
+  for (const bytes of [animated.subarray(0, -1), Buffer.alloc(maxLocalFriendsGIFBytes + 1)]) {
+    const sealed = await sealGIF(bytes);
+    assert.equal(await previewReceivedFriendsFile({ ...preflight, manifest: sealed.manifest, sealed: sealed.blob }), null);
+  }
+});
 
 test('publish authenticated ciphertext exclusively and reuse it across physical retries', async t => {
   const f = await fixture(t);

@@ -53,6 +53,7 @@ const { applyFriendshipEvent } = require('../../../../shared/dm-friendship.mjs')
 const { planDMRetry } = require('../../../../shared/dm-retry.mjs');
 const { messagePreview } = require('../../../../shared/chat-format.mjs');
 const { appendFriendsDraftLinkPreview, listFriendsDraftPreviewLinks } = require('../../../../shared/friends-link-preview.mjs');
+const { maxLocalFriendsGIFBytes } = require('../../../../shared/friends-local-gif.mjs');
 
 const profilePattern = /^[a-f0-9]{64}$/;
 const cursorPattern = /^[a-f0-9]{32}$/;
@@ -458,6 +459,7 @@ function validAttachmentPreview(preview, thumbnail) {
   if (!(preview?.bytes instanceof ArrayBuffer) || preview.bytes.byteLength === 0) return false;
   const length = preview.bytes.byteLength;
   if (thumbnail) return preview.kind === undefined && preview.mediaType === 'image/png' && length <= maxFriendsThumbnailBytes;
+  if (preview.kind === 'gif') return preview.mediaType === 'image/gif' && length <= maxLocalFriendsGIFBytes;
   if (preview.kind === 'voice') return isFriendsVoiceMedia(preview.mediaType) && length <= maxVoiceBytes;
   if (preview.kind === 'video') return isFriendsVideoMedia(preview.mediaType) && length <= maxFileBytes;
   return preview.kind === undefined && attachmentPreviewMedia.includes(preview.mediaType) && length <= maxAttachmentPreviewBytes;

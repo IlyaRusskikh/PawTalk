@@ -5,6 +5,7 @@ const { constants } = require('node:fs');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const { inspectImage } = require('../../../../shared/image.mjs');
+const { inspectLocalFriendsGIF, isFriendsGIFFile, maxLocalFriendsGIFBytes } = require('../../../../shared/friends-local-gif.mjs');
 const { maxFileBytes, readVerifiedFriendsFile } = require('./friends-file-crypto.cjs');
 const { isFriendsVideoFile, isFriendsVideoMedia, isFriendsVoiceFile, isFriendsVoiceMedia, maxVoiceBytes } = require('./friends-file-media.cjs');
 const { friendsFileReadOptions, readFriendsFileManifest } = require('./friends-file-manifest.cjs');
@@ -291,9 +292,10 @@ async function previewReceivedFriendsFile({ directory, address, manifest: rawMan
     direction === 'outgoing' ? outgoingFriendsMediaDescriptor(manifest) : receivedFriendsMediaDescriptor(address, manifest);
   const check = () => checkCurrent(requireCurrent, signal);
   check();
-  const { kind, mediaType, plaintextBytes } = manifest.file;
+  const { kind, mediaType, plaintextBytes, originalName } = manifest.file;
+  const gif = isFriendsGIFFile(kind, mediaType, originalName);
   if ((kind === 'voice' && !isFriendsVoiceMedia(mediaType)) || (kind === 'video' && !isFriendsVideoMedia(mediaType))) return null;
-  const maximum = kind === 'voice' ? maxVoiceBytes : kind === 'video' ? maxFileBytes : maxPreviewBytes;
+  const maximum = gif ? maxLocalFriendsGIFBytes : kind === 'voice' ? maxVoiceBytes : kind === 'video' ? maxFileBytes : maxPreviewBytes;
   if (plaintextBytes === 0 || plaintextBytes > maximum) return null;
   if (descriptor && !(await fs.lstat(directory)).isDirectory()) throw integrityError();
   const bytes = new ArrayBuffer(manifest.file.plaintextBytes);
@@ -305,6 +307,12 @@ async function previewReceivedFriendsFile({ directory, address, manifest: rawMan
     else if (!await useExistingFile(path.join(directory, descriptor.name),
       handle => verifyFile(handle, manifest, requireCurrent, signal, consume))) throw integrityError();
     check();
+    if (gif) {
+      if (!inspectLocalFriendsGIF(content)) return null;
+      check();
+      ready = true;
+      return { kind: 'gif', mediaType: 'image/gif', bytes };
+    }
     if (kind === 'voice' || kind === 'video') {
       const matches = kind === 'voice' ? isFriendsVoiceFile : isFriendsVideoFile;
       if (!matches(content, mediaType)) return null;
