@@ -23,11 +23,10 @@ from pathlib import Path
 from threading import Event
 from time import monotonic
 from .config import atomic, lock, read_config, remove, save, validate, write_config
-from .release import (DIGEST, FLOOR_FILE, IMAGE, RELAY_PROVISIONED_FILE, _read_relay_file, _read_relay_record, loads,
-                      read_relay_installation,
-                      read_relay_provisioning_marker, read_relay_recovery_floor,
-                      require_compatible_relay_server, require_relay_recovery_artifact, semver,
-                      supports_protected_server)
+from .release import (DIGEST, FLOOR_FILE, IMAGE, RELAY_DENY_POLICY_PROTOCOL, RELAY_PROVISIONED_FILE,
+                      _read_relay_file, _read_relay_record, loads, read_relay_installation,
+                      read_relay_provisioning_marker, read_relay_recovery_floor, require_compatible_relay_server,
+                      require_legacy_relay_authority, require_relay_recovery_artifact, semver, supports_protected_server)
 from .runtime import Runtime, run
 from .platforms import WINDOWS, admin, secure, sync_directory
 
@@ -53,6 +52,14 @@ _HOST_REQUEST_FIELDS = {*_BINDING_FIELDS, 'nonce', 'issuedAtMs', 'expiresAtMs', 
 _OBSERVATION_REQUEST_FIELDS = _HOST_REQUEST_FIELDS | {'head'}
 _TRANSITION_REQUEST_FIELDS = _HOST_REQUEST_FIELDS | {'action', 'predecessor', 'successor'}
 _RESET_REQUEST_FIELDS = _HOST_REQUEST_FIELDS | {'action', 'previousRelayId', 'previousGeneration', 'head'}
+_DENY_POLICY_VERSION = 1
+_DENY_POLICY_FIELDS = _HOST_REQUEST_FIELDS | {'version'}
+_DENY_POLICY_REQUEST_FIELDS = {
+    'deny-policy-capabilities': _DENY_POLICY_FIELDS | {'head'},
+    'deny-policy-transition': _DENY_POLICY_FIELDS | {'action', 'predecessor', 'successor', 'policyDigest', 'change'},
+    'deny-policy-reset-page': _DENY_POLICY_FIELDS | {
+        'previousGeneration', 'previousHead', 'head', 'workerNonce', 'policyDigest', 'afterProfileId'},
+}
 _MAX_SAFE_INTEGER = 2**53 - 1
 _RELAY_HOST_SOCKET_LIMIT = 4096
 _RELAY_HOST_PEER = struct.Struct('iII')
@@ -189,6 +196,57 @@ def _verify_relay_reset_request(binding, request, secret, now_ms):
     return scope, action, previous_relay_id, previous_generation, head, fields, expires - now_ms
 
 
+def _relay_deny_head_fields(head):
+    head = _relay_authority_head(head)
+    return str(head['revision']), head['operation'], head['digest']
+
+
+def _relay_deny_change_fields(change):
+    if change is None:
+        return ('unchanged',)
+    if (type(change) is not dict or change.keys() != {'profileId', 'expectedRevision', 'banned', 'changedAtMs'}
+            or not _relay_observation_matches(change['profileId'], r'[a-f0-9]{64}')
+            or type(change['expectedRevision']) is not int or not 0 <= change['expectedRevision'] < _MAX_SAFE_INTEGER
+            or type(change['banned']) is not bool or not _relay_observation_integer(change['changedAtMs'])):
+        raise ValueError('Invalid Relay deny policy change')
+    return ('moderate', change['profileId'], str(change['expectedRevision']),
+            'ban' if change['banned'] else 'lift', str(change['changedAtMs']))
+
+
+def _verify_relay_deny_policy_request(operation, binding, request, secret, now_ms):
+    scope, issued, expires = _relay_host_request_context(
+        binding, request, secret, now_ms, _DENY_POLICY_REQUEST_FIELDS[operation], 'deny policy')
+    if type(request['version']) is not int or request['version'] != _DENY_POLICY_VERSION:
+        raise ValueError('Unsupported Relay deny policy bridge version')
+    fields = (*scope, request['nonce'], str(request['version']), str(issued), str(expires))
+    if operation == 'deny-policy-capabilities':
+        fields += _relay_deny_head_fields(request['head'])
+    else:
+        policy_digest = request['policyDigest']
+        if not _relay_observation_matches(policy_digest, r'[a-f0-9]{64}'):
+            raise ValueError('Invalid Relay deny policy digest')
+        fields += (policy_digest,)
+        if operation == 'deny-policy-transition':
+            action = request['action']
+            if type(action) is not str or action not in ('prepare', 'finalize'):
+                raise ValueError('Invalid Relay deny policy transition action')
+            predecessor = _relay_authority_head(request['predecessor'])
+            successor = _relay_authority_head(request['successor'])
+            _require_relay_successor(predecessor, successor)
+            fields += (action, *_relay_deny_head_fields(predecessor), *_relay_deny_head_fields(successor),
+                       *_relay_deny_change_fields(request['change']))
+        else:
+            previous, nonce, after = request['previousGeneration'], request['workerNonce'], request['afterProfileId']
+            if (not _relay_observation_matches(previous, r'[a-f0-9]{64}') or previous == scope[2]
+                    or not _relay_observation_matches(nonce, r'[a-f0-9]{64}')
+                    or not (after is None or _relay_observation_matches(after, r'[a-f0-9]{64}'))):
+                raise ValueError('Invalid Relay deny policy reset page scope')
+            fields += (previous, *_relay_deny_head_fields(request['previousHead']),
+                       *_relay_deny_head_fields(_relay_reset_head(request['head'])), nonce, after or '')
+    _require_relay_host_mac(secret, f'pawtalk-relay-host-{operation}-request-v1', fields, request['mac'], 'deny policy')
+    return scope, fields, expires - now_ms
+
+
 def _require_reset_worker_receipt(frame, operation, secret, domain, fields):
     if (type(frame) is not dict or frame.keys() != {'operation', 'mac'} or frame['operation'] != operation
             or not _relay_observation_matches(frame['mac'], r'[a-f0-9]{64}')
@@ -257,7 +315,9 @@ def _decode_relay_host_request(data):
     envelope = json.loads(data.decode('utf-8'), object_pairs_hook=_unique_relay_socket_json_object,
                           parse_constant=_reject_relay_socket_json_constant)
     if (type(envelope) is not dict or envelope.keys() != {'operation', 'request'}
-            or envelope['operation'] not in ('observe', 'transition', 'genesis', 'reset')
+            or type(envelope['operation']) is not str
+            or (envelope['operation'] not in ('observe', 'transition', 'genesis', 'reset')
+                and envelope['operation'] not in _DENY_POLICY_REQUEST_FIELDS)
             or type(envelope['request']) is not dict):
         raise ValueError('Invalid Relay host socket envelope')
     return envelope['operation'], envelope['request']
@@ -592,6 +652,7 @@ class RelayRecoveryAuthority:
             record['authority']['genesisAvailable'] = True
         if relay_id is not None:
             record['authority']['relayId'] = relay_id
+        require_legacy_relay_authority(self.directory, record)
         require_relay_recovery_artifact(record, installed, windows=WINDOWS)
         # Persist the negative launch fence before creating the authority.
         # An interrupted provision requires explicit recovery.
@@ -647,6 +708,7 @@ class RelayRecoveryAuthority:
             return self._prepare_locked(record, current, proposed)
 
     def _prepare_locked(self, record, current, proposed, *, require_live=None):
+        require_legacy_relay_authority(self.directory, record)
         authority = record['authority']
         if authority.get('genesisAvailable') is True:
             raise ValueError('Relay genesis has not been authorized')
@@ -671,6 +733,7 @@ class RelayRecoveryAuthority:
             return self._finalize_locked(record, observed)
 
     def _finalize_locked(self, record, observed, *, predecessor=None, require_live=None):
+        require_legacy_relay_authority(self.directory, record)
         authority = record['authority']
         # A clean record cannot attest to a particular predecessor. Runtime
         # recovery uses an observation of the committed successor instead.
@@ -698,7 +761,9 @@ class RelayRecoveryAuthority:
             _remaining_relay_host_window(deadline, 'observation')
             if _require_live is not None:
                 _require_live()
-            authority = self._read(project, generation, require_artifact=True, relay_id=relay_id)['authority']
+            record = self._read(project, generation, require_artifact=True, relay_id=relay_id)
+            require_legacy_relay_authority(self.directory, record)
+            authority = record['authority']
             if authority['pending'] is not None or authority['committed'] != head or authority.get('genesisAvailable') is True:
                 raise ValueError('Relay observation does not match the committed authority')
             mac = _relay_host_mac(secret, _RESPONSE_DOMAIN, fields)
@@ -722,6 +787,7 @@ class RelayRecoveryAuthority:
             if _require_live is not None:
                 _require_live()
             record = self._read(project, generation, require_artifact=True, relay_id=relay_id)
+            require_legacy_relay_authority(self.directory, record)
             authority = record['authority']
             if authority.get('genesisAvailable') is not True or authority['committed'] != head:
                 raise ValueError('Relay genesis authorization is unavailable for this head')
@@ -863,22 +929,53 @@ class RelayRecoveryAuthority:
             self._require_reset_worker_head_locked(project, relay_id, generation, head)
 
     def _require_reset_worker_head_locked(self, project, relay_id, generation, head):
-        authority = self._read(project, generation, require_artifact=True, relay_id=relay_id)['authority']
+        record = self._read(project, generation, require_artifact=True, relay_id=relay_id)
+        require_legacy_relay_authority(self.directory, record)
+        authority = record['authority']
         if (authority.get('relayId') != relay_id or authority['committed'] != head
                 or authority['pending'] is not None or authority.get('genesisAvailable') is True):
             raise ValueError('Relay reset worker head is not committed and clean')
+
+    def deny_policy_runtime(self, operation, binding, request, secret, deadline, require_live=None):
+        """Only authenticated, current bridge discovery is enabled."""
+        self._require_admin()
+        started = monotonic()
+        scope, fields, remaining_ms = _verify_relay_deny_policy_request(
+            operation, binding, request, secret, time.time_ns() // 1_000_000)
+        if operation != 'deny-policy-capabilities':
+            raise ValueError('Relay deny policy bridge is unavailable')
+        deadline = min(deadline, started + remaining_ms / 1000)
+        project, relay_id, generation, _ = scope
+        with lock(self.lock_file, timeout=_remaining_relay_host_window(deadline, 'deny policy discovery')):
+            if require_live is not None:
+                require_live()
+            record = self._read(project, generation, require_artifact=True, relay_id=relay_id)
+            authority = record['authority']
+            if (record['minimumProtocol'] < RELAY_DENY_POLICY_PROTOCOL or authority.get('relayId') != relay_id
+                    or authority['pending'] is not None or authority['committed'] != request['head']
+                    or authority.get('genesisAvailable') is True):
+                raise ValueError('Relay deny policy discovery does not match the current negotiated authority')
+            mac = _relay_host_mac(secret, 'pawtalk-relay-host-deny-policy-capabilities-response-v1',
+                                  (*fields, 'unavailable'))
+            if require_live is not None:
+                require_live()
+            _remaining_relay_host_window(deadline, 'deny policy discovery')
+            return {'version': _DENY_POLICY_VERSION, 'status': 'unavailable', 'mac': mac}
 
     def handle_runtime_request(self, data, binding, secret, deadline, require_live=None):
         """Dispatch one bounded request after the transport has checked its caller."""
         operation, request = _decode_relay_host_request(data)
         if require_live is not None:
             require_live()
-        handler = {'observe': self.observe_runtime, 'transition': self.transition_runtime,
-                   'genesis': self.authorize_genesis_runtime, 'reset': self.reset_runtime}[operation]
         _remaining_relay_host_window(deadline, 'host exchange')
-        options = {} if require_live is None else {'_require_live': require_live}
-        response = handler(binding, request, secret, time.time_ns() // 1_000_000,
-                           _connection_deadline=deadline, **options)
+        if operation in _DENY_POLICY_REQUEST_FIELDS:
+            response = self.deny_policy_runtime(operation, binding, request, secret, deadline, require_live)
+        else:
+            handler = {'observe': self.observe_runtime, 'transition': self.transition_runtime,
+                       'genesis': self.authorize_genesis_runtime, 'reset': self.reset_runtime}[operation]
+            options = {} if require_live is None else {'_require_live': require_live}
+            response = handler(binding, request, secret, time.time_ns() // 1_000_000,
+                               _connection_deadline=deadline, **options)
         data = json.dumps(response, separators=(',', ':')).encode('utf-8')
         if require_live is not None:
             require_live()
@@ -1031,6 +1128,7 @@ class RelayRecoveryAuthority:
 
     def _read_reset_locked(self, project, previous_relay_id, previous_generation):
         record = self._read_scoped(project, previous_generation, require_artifact=True, relay_id=previous_relay_id)
+        require_legacy_relay_authority(self.directory, record)
         authority = record['authority']
         if not _relay_authority_quarantined(authority) or 'relayId' not in authority:
             raise ValueError('Relay reset requires a quarantined registered authority')
@@ -1261,6 +1359,7 @@ class Controller:
         floor = read_relay_recovery_floor(self.directory)
         if state is None or floor is None or floor['schema'] != 2:
             raise ValueError('Relay reset requires an installed room and a registered recovery floor')
+        require_legacy_relay_authority(self.directory, floor)
         require_relay_recovery_artifact(floor, state, windows=windows)
         scope = {'schema': 1, 'project': state['project'], 'image': state['image'], 'volume': state['volume'],
                  'previousRelayId': previous_relay_id, 'previousGeneration': previous_generation,

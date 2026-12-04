@@ -61,6 +61,9 @@ def loads(raw):
 
 FLOOR_FILE = 'relay-recovery-floor.json'
 RELAY_PROVISIONED_FILE = 'relay-recovery-provisioned.json'
+RELAY_DENY_POLICY_FILE = 'relay-deny-policy-v1.json'
+RELAY_DENY_POLICY_MARKER = 'relay-deny-policy-activated-v1.json'
+RELAY_DENY_POLICY_PROTOCOL = 3
 _FLOOR_LIMIT = 4096
 
 # Add exact artifacts after their recovery protocol is qualified. Version
@@ -126,6 +129,18 @@ def read_relay_provisioning_marker(directory):
                                or not re.fullmatch(r'pawtalk-[a-f0-9]{12}', marker['project'])):
         raise ValueError('Invalid Relay provisioning marker')
     return marker
+
+
+def require_legacy_relay_authority(directory, floor):
+    """Keep legacy commands closed even when activated policy evidence is lost."""
+    if floor is not None and floor['minimumProtocol'] >= RELAY_DENY_POLICY_PROTOCOL:
+        raise ValueError('This Relay requires the negotiated deny policy bridge')
+    for name in (RELAY_DENY_POLICY_MARKER, RELAY_DENY_POLICY_FILE):
+        try:
+            (directory / name).lstat()
+        except FileNotFoundError:
+            continue
+        raise ValueError('This Relay requires the negotiated deny policy bridge')
 
 
 def read_relay_recovery_floor(directory):

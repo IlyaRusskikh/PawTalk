@@ -16,7 +16,8 @@ from .config import lock, save
 from .controller import _remaining_relay_host_window
 from .relay_checkpoint import RelayCheckpointComponent, _hex
 from .relay_final_checkpoint import _manifest_bytes
-from .release import DIGEST, read_relay_installation, read_relay_recovery_floor, require_relay_recovery_artifact
+from .release import (DIGEST, read_relay_installation, read_relay_recovery_floor, require_legacy_relay_authority,
+                      require_relay_recovery_artifact)
 from .runtime import _docker_run
 
 
@@ -348,6 +349,7 @@ def _read_stopped_wipe(manager, stopped, *, verify_protocol=True):
     state = read_relay_installation(manager.directory)
     if floor is None or state is None or floor['schema'] != 2:
         raise ValueError('Relay recovery authority is unavailable')
+    require_legacy_relay_authority(manager.directory, floor)
     require_relay_recovery_artifact(floor, state, windows=False)
     _relay_authority_head(floor['authority']['committed'])
     marker = read_wipe(floor['authority'])

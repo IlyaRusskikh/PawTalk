@@ -8,11 +8,9 @@ from pathlib import Path
 from .config import atomic, lock
 from .controller import (RelayRecoveryAuthority, _relay_authority_head, _relay_authority_quarantined,
                          _relay_host_mac, _relay_reset_intent, _require_relay_host_secret)
-from .release import _read_relay_file, loads
+from .release import RELAY_DENY_POLICY_FILE, RELAY_DENY_POLICY_MARKER, _read_relay_file, loads
 
 
-_FILE = 'relay-deny-policy-v1.json'
-_ACTIVATED = 'relay-deny-policy-activated-v1.json'
 _DOMAIN = 'pawtalk-manager-relay-deny-policy-v1'
 _HEX = re.compile(r'[a-f0-9]{64}')
 _PROJECT = re.compile(r'pawtalk-[a-f0-9]{12}')
@@ -88,8 +86,8 @@ class RelayDenyPolicy:
             raise ValueError('Invalid Relay deny policy scope')
         _require_relay_host_secret(key, 'deny policy')
         self._authority = RelayRecoveryAuthority(directory)
-        self._path = Path(directory) / _FILE
-        self._marker = Path(directory) / _ACTIVATED
+        self._path = Path(directory) / RELAY_DENY_POLICY_FILE
+        self._marker = Path(directory) / RELAY_DENY_POLICY_MARKER
         self._project = project
         self._relay_id = relay_id
         self._key = key

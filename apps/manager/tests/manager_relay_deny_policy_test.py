@@ -32,6 +32,9 @@ class RelayDenyPolicyTest(unittest.TestCase):
         self.reset = self.head(1, '7', '8')
         self.enterContext(patch.object(config, 'secure'))
         self.enterContext(patch.object(controller, 'admin', return_value=True))
+        # Model the future negotiated coordinator moving the real Anchor.
+        # Legacy runtime entry points are tested without this seam separately.
+        self.enterContext(patch.object(controller, 'require_legacy_relay_authority'))
         image, binary = 'sha256:' + 'a' * 64, 'b' * 64
         self.enterContext(patch.object(release, 'RELAY_RECOVERY_ARTIFACTS',
                                        {'compose': {image: 2}, 'windows': {binary: 2}}))
