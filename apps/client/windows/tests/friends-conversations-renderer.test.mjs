@@ -6140,7 +6140,7 @@ async function runFriendsGalleryComposer() {
     (await until(() => control('Отменить галерею и оставить текст'), 'Gallery error did not offer explicit text recovery')).click();
     await until(() => !send().disabled && field().value === 'Text after scope error' && !control('Добавить галерею'),
       'Explicit scoped discard did not allow text after a persistent gallery error');
-    check(textSends.length === 0 && closes.length === 1 && closes[0].token === newToken,
+    check(textSends.length === 0 && closes.length === 1 && closes[0].token === newToken && closes[0].discard === true,
       'Scoped discard sent or lost text, or used a stale attachment token');
     notify();
     check(reads.length === 5 && !send().disabled, 'An activity notification restored the abandoned gallery scope');
@@ -6149,7 +6149,7 @@ async function runFriendsGalleryComposer() {
     document.hasFocus = originalFocus;
     host.remove();
   }
-  check(closes.length === 2 && closes[1].token === newToken, 'Explicit conversation unmount did not close its exact gallery audience');
+  check(closes.length === 2 && closes[1].token === newToken && !Object.hasOwn(closes[1], 'discard'), 'Explicit conversation unmount did not close its exact gallery audience');
 }
 
 async function runFriendsLinkPreviewActions() {

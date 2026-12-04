@@ -445,7 +445,7 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
       thumbnail: input => thumbnailReceivedFriendsFile(input, nativeImage, work => createFriendsVideoThumbnail({ BrowserWindow, ...work })),
       queue: queueFriendsFileIntent,
       queueVoice: queueFriendsVoiceIntent,
-      ...(galleryDraft && { galleryDraft, queueGallery: queueFriendsGalleryIntent, queueSelected: queueFriendsSelectedFileIntent }),
+      ...(galleryDraft && { galleryDraft, persistGalleryDraft: true, queueGallery: queueFriendsGalleryIntent, queueSelected: queueFriendsSelectedFileIntent }),
     },
   });
   let clearFirstContactPreview;

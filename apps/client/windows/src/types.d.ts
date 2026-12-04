@@ -295,7 +295,7 @@ interface Window {
     removeFriendsGalleryAttachment?(input: FriendsGalleryDraftReference & { attachmentId: string }): Promise<FriendsGallerySelection | FriendsGalleryError | { status: 'cancelled' }>;
     cancelFriendsGallery?(input: FriendsGalleryDraftReference): Promise<FriendsGalleryError | { status: 'cancelled' }>;
     sendFriendsGallery?(input: FriendsGalleryDraftReference & { caption: string }): Promise<FriendsGalleryError | { status: 'queued' }>;
-    closeFriendsGalleryAudience?(input: FriendsGalleryAudience): Promise<FriendsGalleryError | { status: 'cancelled' }>;
+    closeFriendsGalleryAudience?(input: FriendsGalleryAudience & {discard?: true}): Promise<FriendsGalleryError | { status: 'cancelled' }>;
     queueFriendsVoice?(input: { peerId: string; token: string; mediaType: FriendsVoiceMediaType; bytes: Uint8Array }): Promise<FriendsAttachmentQueueResult>;
     actOnFriendsInteractiveMessage?(input: { peerId: string; token: string; messageId: string; direction: 'incoming' | 'outgoing';
       action: import('./FriendsInteractiveCard').FriendsInteractiveAction }): Promise<{ status: 'queued' } | Exclude<FriendsHistoryPage, { status: 'ready' }>>;

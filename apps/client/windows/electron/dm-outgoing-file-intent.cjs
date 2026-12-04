@@ -267,7 +267,7 @@ async function queueFriendsSelectedFileIntent({ selections, ...options }) {
 }
 
 async function queueFileIntents({ storage, directory, profileId, peerId, deviceId, originAuthorization,
-  expectedPairRevision, consumeDraftFriendSinceMs, requireCurrent, signal, now = Date.now }, count, openSelections, caption) {
+  expectedPairRevision, consumeDraftFriendSinceMs, consumeGalleryDraft, requireCurrent, signal, now = Date.now }, count, openSelections, caption) {
   if (![profileId, peerId, deviceId, originAuthorization].every(isId) || profileId === peerId ||
       !positive(expectedPairRevision) || !path.isAbsolute(directory) ||
       (consumeDraftFriendSinceMs !== undefined && !positive(consumeDraftFriendSinceMs)) ||
@@ -324,6 +324,7 @@ async function queueFileIntents({ storage, directory, profileId, peerId, deviceI
             await pairs.writeDraftFromTransaction(tx, profileId, peerId, consumeDraftFriendSinceMs, '');
           }
         }
+        await consumeGalleryDraft?.(tx);
         await tx.putState(namespace, profileId, Buffer.from(JSON.stringify([...index, ...files.map(({ context }) => context.fileId)].sort())));
       },
     });

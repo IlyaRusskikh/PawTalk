@@ -741,3 +741,9 @@ When the Windows Manager finds retained Relay recovery evidence, it checks the s
 ## Windows Manager intake controls
 
 The Relay Overview offers Pause intake or Resume intake after the Manager verifies a fresh mode and negotiates the existing read-only intake command with the current Server. Confirming uses the same protected transition as the TUI and binds the request to the exact runtime and authority head. A changed runtime or head requires a fresh observation. The Overview reports confirmation only after the Manager verifies the Server reply and the durable result. It refreshes after an unconfirmed outcome. Pausing intake leaves already accepted data eligible for delivery under the existing quotas and grants.
+
+## Local attachment drafts
+
+Paw stores a confirmed gallery selection and a file pasted into the composer as encrypted local draft files. SQLCipher binds each draft to the current local profile, exact peer and accepted friendship episode. Files use opaque names and the draft keeps no original paths. Closing the conversation or locking Paw releases access and clears in-memory handles. Reopening the exact conversation with current authority restores the saved selection. Explicit cancellation clears the selected attachments and preserves the text draft. Saving another draft reclaims space for episodes the protected pair ledger proves have ended.
+
+Only explicit Send asks for outgoing device authority and creates queue work. The queue reads the authenticated draft in bounded blocks, seals the outgoing attachment through the existing file pipeline and consumes the exact draft in the same SQLCipher commit as outgoing history and the queue. An unsuccessful commit preserves the draft. The local draft format has no transport or device-sync role.

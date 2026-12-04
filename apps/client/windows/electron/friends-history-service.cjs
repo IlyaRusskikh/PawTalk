@@ -454,6 +454,10 @@ function readGalleryAction(input, action) {
   if (action === 'paste') fields.push('files');
   if (action === 'remove') fields.push('attachmentId');
   if (action === 'send') fields.push('caption');
+  if (action === 'close' && Object.hasOwn(input, 'discard')) {
+    if (input.discard !== true) return null;
+    fields.push('discard');
+  }
   if (Reflect.ownKeys(input).length !== fields.length || !fields.every(field => Object.hasOwn(input, field))) return null;
   const { peerId, token, draftToken, attachmentId, caption } = input;
   if (typeof peerId !== 'string' || peerId.length !== 64 || !profilePattern.test(peerId) ||
@@ -1657,11 +1661,13 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     if (owner && (owner.window !== document.window || owner.document !== document.document)) {
       return { status: action === 'get' ? 'none' : 'unavailable' };
     }
-    if (action === 'close') {
+    if (action === 'close' && (!request.discard || !attachmentFiles.persistGalleryDraft)) {
       if (owner) clearAttachmentAudience();
       return { status: 'cancelled' };
     }
-    if (action === 'select' || action === 'paste') audience.galleryDocument ??= { window: document.window, document: document.document };
+    if (action === 'select' || action === 'paste' || attachmentFiles.persistGalleryDraft && action === 'get') {
+      audience.galleryDocument ??= { window: document.window, document: document.document };
+    }
     let pickerEntered = false;
     let pasteRetained = false;
     const draft = attachmentFiles.galleryDraft;
@@ -1680,7 +1686,33 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     try {
       await checkPair();
       if (!isCurrent() || !foreground()) return { status: 'locked' };
-      if (action === 'get') return draft.snapshot(scope);
+      if (attachmentFiles.persistGalleryDraft) {
+        const directory = attachmentFiles.directory(audience.profileId);
+        const storage = { async transaction(use) {
+          // A native picker may retire the original SQLCipher lease while
+          // retaining its exact document and gallery audience.
+          if (!isCurrent() || !foreground()) throw new AttachmentActionStopped('locked');
+          const epoch = revision;
+          const lease = await acquireAttachmentStore(epoch, audience.profileId);
+          return withinAttachmentPair(audience, lease, () => isCurrent() && foreground() &&
+            current === lease && allowed(epoch) && attachmentFiles.directory(audience.profileId) === directory, use);
+        } };
+        const pairs = new FriendsPairStore({ storage, localProfileId: audience.profileId });
+        scope.persistence = { directory, storage, async isRetiredEpisode(tx, peerId, friendSinceMs) {
+          // Only a protected, readable pair record can prove that a saved episode ended.
+          try {
+            const pair = (await pairs.readPairFromTransaction(tx, audience.profileId, peerId))?.pair;
+            const at = now();
+            return !!pair && Number.isSafeInteger(at) && pair.changedAtMs <= at && pair.closedThroughMs >= friendSinceMs;
+          } catch { return false; }
+        } };
+      }
+      if (action === 'close') {
+        const result = await draft.discard(scope);
+        if (result.status === 'cancelled' && attachmentAudience === audience) clearAttachmentAudience();
+        return result;
+      }
+      if (action === 'get') return await draft.snapshot(scope);
       if (action === 'remove') return await draft.remove(scope, request.draftToken, request.attachmentId);
       if (action === 'cancel') return await draft.cancel(scope, request.draftToken);
       if (action === 'select' || action === 'paste') {
@@ -1700,14 +1732,15 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         }
         return isCurrent() && foreground() ? selected : { status: 'locked' };
       }
-      const sent = await draft.withSources(scope, request.draftToken, async ({ selections, requireCurrent, signal: sending }) => {
+      const sent = await draft.withSources(scope, request.draftToken, async ({ selections, requireCurrent, signal: sending, consumeDraft }) => {
         const { epoch, lease } = await checkPair();
         const mayProceed = () => requireCurrent() && current === lease && allowed(epoch);
         const single = selections.length === 1;
         if (single && (request.caption || typeof attachmentFiles.queueSelected !== 'function')) return { status: 'unavailable' };
         const work = single ? attachmentFiles.queueSelected : attachmentFiles.queueGallery;
         const result = await writeOutgoingAttachment(audience, lease, sending, mayProceed,
-          work, { selections, ...(!single && { caption: request.caption, consumeDraftFriendSinceMs: audience.friendSinceMs }) });
+          work, { selections, consumeGalleryDraft: consumeDraft,
+            ...(!single && { caption: request.caption, consumeDraftFriendSinceMs: audience.friendSinceMs }) });
         if (result?.status !== 'queued') return { status: 'unavailable' };
         lease.fileOutbox?.worker?.wake();
         return { status: 'queued' };

@@ -25,7 +25,7 @@ export type FriendsGalleryAccess = {
   remove: NonNullable<NonNullable<Window['desktop']>['removeFriendsGalleryAttachment']>;
   cancel: NonNullable<NonNullable<Window['desktop']>['cancelFriendsGallery']>;
   send: NonNullable<NonNullable<Window['desktop']>['sendFriendsGallery']>;
-  close?(audience: FriendsGalleryAudience): Promise<FriendsGalleryError | { status: 'cancelled' }>;
+  close?(audience: FriendsGalleryAudience & {discard?: true}): Promise<FriendsGalleryError | { status: 'cancelled' }>;
   onChanged?(callback: () => void): () => void;
 };
 type GalleryStatus = { token: string; status: 'ready' | 'busy' | 'unavailable' | 'dismissed'; selection?: FriendsGallerySelection };
@@ -365,6 +365,7 @@ export function FriendsDraftEditor({ peerId, token, initialText, save, send, sen
     onTypingInput?.(false);
     linkPreviewRequest.current = undefined;
     setLinkPreviewStatus('idle');
+    let refreshAfterSendFailure = false;
     sendPending.current = true;
     setSendStatus('sending');
     if (showPreview) previewButton.current?.focus();
@@ -392,12 +393,16 @@ export function FriendsDraftEditor({ peerId, token, initialText, save, send, sen
         setSendStatus(result.status);
       }
       else if (result.status === 'locked' || result.status === 'identity-required') onUnavailable();
-      else setSendStatus('error');
+      else {
+        refreshAfterSendFailure = true;
+        setSendStatus('error');
+      }
     } catch {
+      refreshAfterSendFailure = true;
       if (mayDisplay()) setSendStatus('error');
     } finally {
       sendPending.current = false;
-      if (gallerySend && active.current && !mayDisplay()) void latestGalleryRefresh.current();
+      if (gallerySend && active.current && (refreshAfterSendFailure || !mayDisplay())) void latestGalleryRefresh.current();
     }
   }
 
@@ -417,7 +422,11 @@ export function FriendsDraftEditor({ peerId, token, initialText, save, send, sen
     setGalleryChanging(true);
     setGalleryError(undefined);
     setSendStatus('idle');
-    const reportError = () => setGalleryError(action.kind === 'paste' ? 'paste' : 'gallery');
+    let refreshAfterFailure = false;
+    const reportError = () => {
+      refreshAfterFailure = true;
+      setGalleryError(action.kind === 'paste' ? 'paste' : 'gallery');
+    };
     const copied: { name: string; bytes: Uint8Array<ArrayBuffer> }[] = [];
     try {
       const submitted = draft.current;
@@ -436,7 +445,7 @@ export function FriendsDraftEditor({ peerId, token, initialText, save, send, sen
         }
         if (!mayDisplay()) return;
       }
-      const result = action.kind === 'dismiss' ? await gallery.close?.(audience)
+      const result = action.kind === 'dismiss' ? await gallery.close?.({ ...audience, discard: true })
         : action.kind === 'select' ? await gallery.select(reference ?? audience)
         : action.kind === 'paste' ? await gallery.paste?.({ ...(reference ?? audience), files: copied })
         : reference && (action.kind === 'cancel'
@@ -458,7 +467,7 @@ export function FriendsDraftEditor({ peerId, token, initialText, save, send, sen
       attachmentPending.current = false;
       if (active.current) {
         setGalleryChanging(false);
-        if (!mayDisplay()) void latestGalleryRefresh.current();
+        if (refreshAfterFailure || !mayDisplay()) void latestGalleryRefresh.current();
       }
     }
   }

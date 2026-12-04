@@ -6,6 +6,9 @@ const { maxFileBytes } = require('./friends-file-crypto.cjs');
 const { maxGalleryFiles } = require('./friends-media-publication.cjs');
 const { maxFriendsClipboardBytes, readFriendsClipboardFiles } = require('../../../../shared/friends-clipboard.mjs');
 const { openFriendsClipboardFile } = require('./dm-outgoing-file-intent.cjs');
+const { readGalleryDraft, replaceGalleryDraft, consumeGalleryDraft, discardGalleryDraft,
+  sweepGalleryDraftFiles } = require('./friends-gallery-draft-storage.cjs');
+const { openGalleryDraftSource } = require('./friends-gallery-draft-source.cjs');
 
 const scopeFields = ['window', 'document', 'generation', 'profileId', 'peerId', 'friendSinceMs', 'pairRevision'];
 const imageTypes = new Set(['image/png', 'image/jpeg', 'image/webp']);
@@ -25,7 +28,7 @@ function readScope(input) {
       !id(input.profileId) || !id(input.peerId) || input.profileId === input.peerId ||
       !positive(input.friendSinceMs) || !positive(input.pairRevision) || !(input.signal instanceof AbortSignal) ||
       typeof input.isCurrent !== 'function' || typeof input.isForeground !== 'function') return null;
-  return Object.freeze(Object.fromEntries([...scopeFields, 'signal', 'isCurrent', 'isForeground'].map(field => [field, input[field]])));
+  return Object.freeze(Object.fromEntries([...scopeFields, 'signal', 'isCurrent', 'isForeground', 'persistence'].map(field => [field, input[field]])));
 }
 
 function current(scope, foreground = true) {
@@ -87,10 +90,61 @@ function createFriendsGalleryDraft({ pickSources, openSelectedFile }) {
       current(group.scope, false) && !group.controller.signal.aborted;
   }
 
+  function durableOptions(scope, requireCurrent = () => current(scope), signal = scope.signal) {
+    const { profileId, peerId, friendSinceMs } = scope;
+    return { ...scope.persistence, profileId, peerId, friendSinceMs, requireCurrent, signal };
+  }
+
+  function wipeDraftKeys(stored) {
+    for (const entry of stored?.entries ?? []) entry.sealed?.key?.fill(0);
+  }
+
+  function retain(scope, token, entries) {
+    const group = { scope, token, entries, controller: new AbortController(), inUse: false };
+    group.onAbort = () => { void retire(group); };
+    scope.signal.addEventListener('abort', group.onAbort, { once: true });
+    draft = group;
+    return group;
+  }
+
+  function cacheDurable(scope, stored) {
+    if (!stored) return null;
+    try {
+      const entries = stored.entries.map(({ attachmentId, name, bytes, mediaType, kind, pasted, clipboardKey }) => ({
+        kind, pasted, clipboardKey, metadata: Object.freeze({ attachmentId, name, bytes, mediaType }),
+      }));
+      return retain(scope, stored.token, entries);
+    } finally { wipeDraftKeys(stored); }
+  }
+
+  async function restoreDurable(scope) {
+    if (draft && owns(draft, scope, draft.token)) return draft;
+    if (draft && !current(draft.scope, false)) await retire(draft);
+    if (draft) return null;
+    const activeLifetime = lifetime;
+    const requireCurrent = () => current(scope) && activeLifetime === lifetime;
+    const stored = await readGalleryDraft(durableOptions(scope, requireCurrent));
+    if (!requireCurrent() || draft) {
+      wipeDraftKeys(stored);
+      return draft && owns(draft, scope, draft.token) ? draft : null;
+    }
+    return cacheDurable(scope, stored);
+  }
+
+  async function snapshotDurable(scope) {
+    try {
+      const group = await restoreDurable(scope);
+      if (!current(scope)) return locked;
+      if (picker || group?.inUse) return busy;
+      return group ? project(group) : none;
+    } catch { return current(scope) ? unavailable : locked; }
+  }
+
   function snapshot(input) {
     const scope = readScope(input);
     if (!current(scope)) return locked;
     if (picker && sameScope(picker.scope, scope)) return busy;
+    if (scope.persistence) return snapshotDurable(scope);
     const group = draft;
     if (!group || !owns(group, scope, group.token)) return none;
     return group.inUse ? busy : project(group);
@@ -101,11 +155,15 @@ function createFriendsGalleryDraft({ pickSources, openSelectedFile }) {
     if (!current(scope)) return locked;
     if (picker || draft?.inUse) return busy;
     if (draft && !current(draft.scope, false)) await retire(draft);
+    if (scope.persistence && !draft) {
+      try { await restoreDurable(scope); }
+      catch { return current(scope) ? unavailable : locked; }
+    }
     if (picker || draft?.inUse) return busy;
     const previous = draft;
     if (previous ? !owns(previous, scope, token) : token !== undefined) return unavailable;
     if (previous?.entries.length === maxGalleryFiles) return unavailable;
-    if (previous?.entries.some(entry => entry.selected.kind === 'file')) return unavailable;
+    if (previous?.entries.some(entry => (entry.kind ?? entry.selected?.kind) === 'file')) return unavailable;
     if (!current(scope)) return locked;
     const controller = new AbortController();
     const operation = { controller, scope };
@@ -142,22 +200,53 @@ function createFriendsGalleryDraft({ pickSources, openSelectedFile }) {
         entry.metadata = metadata(selected, allowGeneric);
       }
       check();
+      if (scope.persistence) {
+        const entries = [...(previous?.entries ?? []), ...opened].map(entry => ({
+          ...entry.metadata, kind: entry.kind ?? entry.selected?.kind, pasted: entry.pasted,
+          clipboardKey: entry.clipboardKey, selected: entry.selected,
+        }));
+        const stored = await replaceGalleryDraft(durableOptions(scope, live, signal), previous?.token ?? null, entries);
+        if (!live()) { wipeDraftKeys(stored); return locked; }
+        await retire(previous);
+        if (!current(scope) || signal.aborted) { wipeDraftKeys(stored); return locked; }
+        return project(cacheDurable(scope, stored));
+      }
       if (previous) {
         previous.entries.push(...opened);
         previous.token = newToken();
       } else {
-        const group = { scope, token: newToken(), entries: opened, controller: new AbortController(), inUse: false };
-        group.onAbort = () => { void retire(group); };
-        scope.signal.addEventListener('abort', group.onAbort, { once: true });
-        draft = group;
+        retain(scope, newToken(), opened);
       }
       keep = true;
       return project(draft);
-    } catch { return live() ? unavailable : locked; }
-    finally {
+    } catch {
+      const wasCurrent = live();
+      if (scope.persistence && wasCurrent) await retire(previous);
+      return wasCurrent ? unavailable : locked;
+    } finally {
       if (!keep) await closeEntries(opened);
       if (picker === operation) picker = undefined;
     }
+  }
+
+  async function changeDurable(scope, group, attachmentId, cancelAll) {
+    if (!cancelAll && !group.entries.some(entry => entry.metadata.attachmentId === attachmentId)) return unavailable;
+    const entries = cancelAll ? [] : group.entries.filter(entry => entry.metadata.attachmentId !== attachmentId)
+      .map(entry => ({ attachmentId: entry.metadata.attachmentId }));
+    const requireCurrent = () => current(scope) && draft === group && owns(group, scope, group.token);
+    const signal = AbortSignal.any([scope.signal, group.controller.signal]);
+    group.inUse = true;
+    try {
+      const stored = await replaceGalleryDraft(durableOptions(scope, requireCurrent, signal), group.token, entries);
+      if (!requireCurrent()) { wipeDraftKeys(stored); return locked; }
+      await retire(group);
+      if (!current(scope)) { wipeDraftKeys(stored); return locked; }
+      return stored ? project(cacheDurable(scope, stored)) : cancelled;
+    } catch {
+      const wasCurrent = requireCurrent();
+      if (wasCurrent) await retire(group);
+      return wasCurrent ? unavailable : locked;
+    } finally { group.inUse = false; }
   }
 
   async function change(input, token, attachmentId, cancelAll) {
@@ -166,6 +255,7 @@ function createFriendsGalleryDraft({ pickSources, openSelectedFile }) {
     const group = draft;
     if (!owns(group, scope, token)) return unavailable;
     if (picker || group.inUse) return busy;
+    if (scope.persistence) return changeDurable(scope, group, attachmentId, cancelAll);
     if (cancelAll) {
       await retire(group);
       return cancelled;
@@ -192,21 +282,58 @@ function createFriendsGalleryDraft({ pickSources, openSelectedFile }) {
     group.inUse = true;
     const signal = AbortSignal.any([scope.signal, group.controller.signal]);
     const requireCurrent = () => !signal.aborted && draft === group && owns(group, scope, token) && current(scope);
+    const opened = [];
+    let persisted;
+    let queued = false;
     try {
-      for (const { selected } of group.entries) {
+      if (scope.persistence) {
+        persisted = await readGalleryDraft(durableOptions(scope, requireCurrent, signal));
+        if (!requireCurrent()) return locked;
+        if (!persisted || persisted.token !== token) { await retire(group); return unavailable; }
+        for (const { sealed, kind, mediaType, name, bytes } of persisted.entries) {
+          opened.push({ ...openGalleryDraftSource({ ...sealed, requireCurrent, signal }),
+            kind, mediaType, originalName: name, plaintextBytes: bytes });
+        }
+        wipeDraftKeys(persisted);
+      }
+      const selections = scope.persistence ? opened : group.entries.map(entry => entry.selected);
+      for (const selected of selections) {
         if (!requireCurrent()) return locked;
         await selected.verify();
       }
       if (!requireCurrent()) return locked;
-      const result = await work({ selections: Object.freeze(group.entries.map(entry => entry.selected)), requireCurrent, signal });
+      const result = await work({ selections: Object.freeze(selections), requireCurrent, signal,
+        ...(scope.persistence && { consumeDraft: tx => consumeGalleryDraft(tx, durableOptions(scope, requireCurrent, signal), token) }),
+      });
       const deliver = requireCurrent();
-      if (result?.status === 'queued') await retire(group);
+      queued = result?.status === 'queued';
+      if (queued) await retire(group);
       return deliver && activeLifetime === lifetime && current(scope) ? result : locked;
-    } catch { return requireCurrent() ? unavailable : locked; }
-    finally { group.inUse = false; }
+    } catch {
+      const wasCurrent = requireCurrent();
+      if (scope.persistence && wasCurrent) await retire(group);
+      return wasCurrent ? unavailable : locked;
+    } finally {
+      wipeDraftKeys(persisted);
+      await Promise.allSettled(opened.map(async selection => selection.close()));
+      if (queued && scope.persistence && current(scope)) {
+        await sweepGalleryDraftFiles(durableOptions(scope)).catch(() => {});
+      }
+      group.inUse = false;
+    }
   }
 
-  return Object.freeze({ snapshot, select: (scope, token) => select(scope, token),
+  async function discard(input) {
+    const scope = readScope(input);
+    if (!current(scope)) return locked;
+    try {
+      await clear();
+      if (scope.persistence) await discardGalleryDraft(durableOptions(scope));
+      return current(scope) ? cancelled : locked;
+    } catch { return current(scope) ? unavailable : locked; }
+  }
+
+  return Object.freeze({ snapshot, discard, select: (scope, token) => select(scope, token),
     paste: (scope, token, files) => select(scope, token, files),
     remove: (scope, token, attachmentId) => change(scope, token, attachmentId, false),
     cancel: (scope, token) => change(scope, token, undefined, true), withSources, clear });

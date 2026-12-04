@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import { generateKeyPairSync } from 'node:crypto';
+import { mkdtemp, readdir, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import test from 'node:test';
@@ -1842,6 +1844,81 @@ test('an attachment token queues the native file after modal refocus without tou
   assert.equal(authorizeLocal.mock.callCount(), 1);
   assert.equal(queued.mock.callCount(), 1);
   assert.equal(stage.mock.callCount(), 0);
+});
+
+
+test('persistent gallery survives picker lease and conversation changes, then consumes only a committed send', async t => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'pawtalk-gallery-draft-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const setup = conversationFixture(t);
+  const contact = setup.peer();
+  await setup.setFriend(contact, 40);
+  const files = ['first.png', 'second.png'].map(file => path.join(directory, file));
+  const media = path.join(directory, 'media');
+  const bytes = Buffer.from('synthetic exact selection');
+  let resumed;
+  let failCommit = true;
+  const draft = gallery.createFriendsGalleryDraft({
+    async pickSources() {
+      setup.setForeground(false);
+      await service.invalidate({ preserveGallery: true });
+      setup.setForeground(true);
+      resumed = await service.conversation({ peerId: contact.id });
+      return files;
+    },
+    async openSelectedFile(file, check) {
+      check();
+      return { originalName: path.basename(file), kind: 'image', mediaType: 'image/png', plaintextBytes: bytes.length,
+        source: { stat: async () => ({ size: bytes.length, isFile: () => true }),
+          read: async (target, offset, length, position) =>
+            ({ bytesRead: bytes.copy(target, offset, position, position + length) }) },
+        verify: async () => {}, close: async () => {} };
+    },
+  });
+  const queued = t.mock.fn(async input => {
+    assert.equal(input.selections.length, 2);
+    for (const { source } of input.selections) {
+      const buffer = Buffer.alloc(bytes.length);
+      assert.equal((await source.read(buffer, 0, buffer.length, 0)).bytesRead, bytes.length);
+      assert.deepEqual(buffer, bytes);
+      assert.equal((await source.stat()).size, bytes.length);
+    }
+    return input.storage.transaction(async tx => {
+      await input.consumeGalleryDraft(tx);
+      if (failCommit) throw Error('test queues no packets before protected commit');
+      return { status: 'queued' };
+    });
+  });
+  const authorizeLocal = t.mock.fn(async () => ({ deviceId: id('8'), originAuthorization: id('f'), requireCurrent: () => true }));
+  const service = setup.start({ fileOutbox: { authorizeLocal } }, {
+    pickSource: () => assert.fail('gallery must use one native multi-selection'),
+    queue: () => assert.fail('gallery must not dispatch independent files'),
+    queueGallery: queued, galleryDraft: draft, persistGalleryDraft: true, directory: () => media,
+  });
+  const open = await service.conversation({ peerId: contact.id });
+  const document = { document: {}, window: {}, confirm: () => true };
+  const initial = { peerId: contact.id, token: open.attachmentToken };
+  const selected = await service.galleryAction('select', initial, document);
+  assert.equal(selected.status, 'selected');
+  assert.equal(queued.mock.callCount(), 0);
+  assert.equal(authorizeLocal.mock.callCount(), 0);
+  assert.notEqual(open.attachmentToken, resumed.attachmentToken);
+  const active = { ...initial, token: resumed.attachmentToken };
+  assert.deepEqual(await service.galleryAction('get', initial, document), { status: 'unavailable' });
+  assert.deepEqual(await service.galleryAction('close', active, document), { status: 'cancelled' });
+  const reopened = await service.conversation({ peerId: contact.id });
+  const audience = { ...initial, token: reopened.attachmentToken };
+  const reopenedDocument = { ...document, document: {} };
+  assert.deepEqual(await service.galleryAction('get', audience, reopenedDocument), selected);
+  const request = { ...audience, draftToken: selected.token, caption: '' };
+  assert.deepEqual(await service.galleryAction('send', request, reopenedDocument), { status: 'unavailable' });
+  assert.deepEqual(await service.galleryAction('get', audience, reopenedDocument), selected);
+  failCommit = false;
+  assert.deepEqual(await service.galleryAction('send', request, reopenedDocument), { status: 'queued' });
+  assert.deepEqual(await service.galleryAction('get', audience, reopenedDocument), { status: 'none' });
+  assert.deepEqual(await service.galleryAction('send', request, reopenedDocument), { status: 'unavailable' });
+  assert.equal(queued.mock.callCount(), 2);
+  assert.deepEqual(await readdir(media + '.drafts'), []);
 });
 
 test('protected gallery selection rehydrates after the native picker blurs and rejects old audience or document tokens', async t => {
