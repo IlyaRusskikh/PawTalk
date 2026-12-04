@@ -152,10 +152,13 @@ async function fixture(t, native) {
     dbKey.fill(0);
     if (directory) await fs.rm(directory, { recursive: true, force: true });
   });
-  const receive = (address, bytes) => acceptDiscoveredDMEnvelope({ address, ciphertext: wrap(bytes), storage, interactive: receiver });
+  const receive = (address, bytes, reportNewInteractive = false) => acceptDiscoveredDMEnvelope({
+    address, ciphertext: wrap(bytes), storage, interactive: receiver, reportNewInteractive,
+  });
   const row = tx => tx.readIncomingHistory({ profileId, peerId, cursor: null, limit: 20 });
   return {
-    append: (envelopeId, body) => receive(incomingAddress(envelopeId), encodeDMInteractiveEnvelope(incomingAddress(envelopeId), body, binding)),
+    append: (envelopeId, body, reportNewInteractive) => receive(incomingAddress(envelopeId),
+      encodeDMInteractiveEnvelope(incomingAddress(envelopeId), body, binding), reportNewInteractive),
     saveText: (text, messageId = rootScope.rootMessageId) => receive(incomingAddress(70), encodeDMText(incomingAddress(70), messageId, text)),
     stage: (body, address = toPeer) => outbox.stage({ address, body, expiresAtMs: 200 }),
     stageAction: (action, overrides) => outbox.stageAction({ peerId, messageId: rootScope.rootMessageId,
@@ -201,22 +204,40 @@ async function fixture(t, native) {
 async function assertScopedProjection(t, native) {
   const f = await fixture(t, native);
   const body = { ...eventBody(poll), definition };
+  const append = (envelopeId, event) => f.append(envelopeId, event, true);
+  const message = { profileId, peerId, messageId: rootScope.rootMessageId };
+  const isUnread = kind => f.raw(tx => tx.hasUnreadIncomingNotification({ ...message, kind }));
+  const peerVote = { id: id(72), type: 'poll.vote', parents: [poll.id], actorProfileId: peerId, choiceId: optionB };
   assert.equal(await f.snapshot(), null);
+  await assert.rejects(append(73, eventBody(peerVote, 2, poll.id)), definitionError);
   f.failWrite(true);
-  await assert.rejects(f.append(71, body), /fixture history write failure/);
+  await assert.rejects(append(71, body), /fixture history write failure/);
+  assert.equal(await isUnread('interactive'), false);
   assert.equal(await f.snapshot(), null);
   assert.deepEqual(await f.raw(tx => tx.readConversationTimelineHead({ profileId, peerId })), { head: 0, inboxHead: 0 });
   assert.equal(await f.raw(tx => tx.getState('test-ratchet', id(71))), null);
   assert.equal(await f.raw(tx => tx.getState('friends-interactive-definition', `${profileId}.${peerId}.${rootScope.objectId}`)), null);
   f.failWrite(false);
-  assert.equal((await f.append(71, body)).historyChanged, true);
+  const created = await append(71, body);
+  assert.equal(created.historyChanged, true);
+  assert.deepEqual(created.notification, { messageId: message.messageId, kind: 'interactive' });
   await f.reopen();
-  assert.equal((await f.append(71, body)).duplicate, true);
-  assert.equal((await f.append(93, body)).historyChanged, undefined, 'the same root from another envelope has only one logical row');
+  assert.equal(await isUnread('interactive'), true);
+  assert.equal(await isUnread('attachment'), false);
+  assert.equal(await f.raw(tx => tx.hasUnreadIncomingText(message)), false);
+  assert.equal(await f.raw(tx => tx.markIncomingNotificationRead({ ...message, readReceiptFriendSinceMs: 60 })), false);
+  assert.deepEqual(await f.raw(tx => tx.readIncomingUnread({ profileId, peerId })), { head: 1, readThrough: 0 });
+  const replay = await append(71, body);
+  assert.equal(replay.duplicate, true);
+  assert.equal(replay.notification, undefined);
+  const copy = await append(93, body);
+  assert.equal(copy.historyChanged, undefined, 'the same root from another envelope has only one logical row');
+  assert.equal(copy.notification, undefined);
   assert.deepEqual((await f.timeline()).items, [{ messageId: rootScope.rootMessageId, text: title, sequence: 1 }]);
 
-  const peerVote = { id: id(72), type: 'poll.vote', parents: [poll.id], actorProfileId: peerId, choiceId: optionB };
-  assert.equal((await f.append(73, eventBody(peerVote, 2, poll.id))).historyChanged, true);
+  const voted = await append(73, eventBody(peerVote, 2, poll.id));
+  assert.equal(voted.historyChanged, true);
+  assert.equal(voted.notification, undefined);
   const ownVote = { id: id(74), type: 'poll.vote', parents: [poll.id], actorProfileId: profileId, choiceId: optionA };
   assert.deepEqual(await f.stage(eventBody(ownVote)), { status: 'staged', historyChanged: true });
   assert.deepEqual(await f.raw(tx => tx.readConversationTimelineHead({ profileId, peerId })), { head: 1, inboxHead: 1 });
@@ -240,13 +261,16 @@ async function assertScopedProjection(t, native) {
   assert.deepEqual(await f.snapshot(), visible);
 
   const closed = { id: id(80), type: 'poll.close', actorProfileId: peerId, deviceRef: closeDeviceRef, parents: [peerVote.id, ownVote.id] };
-  await f.append(81, eventBody(closed, 3, peerVote.id));
+  assert.equal((await append(81, eventBody(closed, 3, peerVote.id))).notification, undefined);
   assert.deepEqual(await f.snapshot(), { ...visible, status: 'closed', tally: { votingProfiles: 2, conflictingProfiles: 0,
     options: viewOptions.map(({ id }) => ({ choiceId: id, votes: 1 })) } });
   assert.equal(await f.remove(), true);
   assert.equal(await f.snapshot(), null);
   assert.deepEqual(await changes(2), { items: [], through: 3, hasMore: false });
-  assert.equal((await f.append(94, body)).historyChanged, undefined);
+  const deletedCopy = await append(94, body);
+  assert.equal(deletedCopy.historyChanged, undefined);
+  assert.equal(deletedCopy.notification, undefined);
+  assert.equal(await isUnread('interactive'), false);
   assert.deepEqual((await f.timeline()).items, []);
 }
 
@@ -318,9 +342,10 @@ test('authenticated checklist labels and a shared mark conflict project without 
   const itemId = peerId;
   const create = { id: rootScope.rootEventId, type: 'checklist.create', parents: [], actorProfileId: peerId,
     items: [{ itemId, text: '<b>Checklist label</b>' }] };
-  await f.append(82, { ...eventBody(create), definition: { title: text } });
+  const created = await f.append(82, { ...eventBody(create), definition: { title: text } }, true);
+  assert.deepEqual(created.notification, { messageId: rootScope.rootMessageId, kind: 'interactive' });
   const theirs = { id: id(83), type: 'checklist.mark', parents: [create.id], actorProfileId: peerId, itemId, checked: true };
-  await f.append(84, eventBody(theirs, 2, create.id));
+  assert.equal((await f.append(84, eventBody(theirs, 2, create.id), true)).notification, undefined);
   const ours = { id: id(85), type: 'checklist.mark', parents: [create.id], actorProfileId: profileId, itemId, checked: false };
   assert.deepEqual(await f.stage(eventBody(ours)), { status: 'staged', historyChanged: true });
   const added = { id: id(86), type: 'checklist.add', parents: [theirs.id], actorProfileId: peerId, itemId: 'zz-fixture-live', text: 'New item' };
@@ -406,7 +431,8 @@ test('the protected writer rejects a vote after the displayed poll acquires a mi
   await f.append(160, { ...eventBody(poll), definition });
   const action = { kind: 'vote', choiceId: (await f.snapshot()).options[0].id };
   const early = { id: id(161), type: 'poll.vote', parents: [poll.id, id(162)], actorProfileId: peerId, choiceId: optionA };
-  await f.append(163, eventBody(early, 2, poll.id));
+  const incomplete = await f.append(163, eventBody(early, 2, poll.id), true);
+  assert.equal(incomplete.notification, undefined);
   assert.equal((await f.snapshot()).partial, true);
   assert.deepEqual(await f.stageAction(action), { status: 'unavailable' });
   assert.equal(f.encryptions(), 0);

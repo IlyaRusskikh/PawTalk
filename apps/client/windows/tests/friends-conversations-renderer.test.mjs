@@ -5279,7 +5279,7 @@ async function runWindowsNotificationAvailability() {
   }
   try {
     render('available', { available:true, markRead:true });
-    await until(() => host.textContent.includes('первое непрочитанное сообщение можно пометить прочитанным'), 'Native action availability was not shown');
+    await until(() => host.textContent.includes('из уведомления, если это текст.'), 'The Windows read action omitted its text-only scope');
     check(!host.textContent.includes('Только имя') && host.textContent.includes('ответить можно в диалоге.'),
       'Windows notification settings allowed a private preview or implied quick reply');
     render('unavailable', { available:false, markRead:false });

@@ -218,7 +218,7 @@ export function FriendsNotificationDialog({ peerId, get, set, readReceipts, onCl
           {windowsNotices && (windowsCapabilities?.available === false ?
             <p>{t('Системные уведомления Windows недоступны на этом устройстве.')}</p> :
             <p>{t('Windows может показать уведомление о сообщении, полученном при активном окне Paw. Прочитать сообщение или ответить можно в диалоге.')}</p>)}
-          {windowsNotices && windowsCapabilities?.markRead && <p>{t('Пока Paw разблокирован и активен, первое непрочитанное сообщение можно пометить прочитанным прямо из уведомления.')}</p>}
+          {windowsNotices && windowsCapabilities?.markRead && <p>{t('Пока Paw разблокирован и активен, первое непрочитанное сообщение можно пометить прочитанным из уведомления, если это текст.')}</p>}
         </>}
         {receiptPreferences && <label>{t('Квитанции прочтения')}
           <select className="friends-read-receipt-mode" value={receiptPreferences.mode} disabled={saving}

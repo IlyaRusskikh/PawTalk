@@ -103,7 +103,7 @@ async function fixture(t, native, { history = false } = {}) {
       },
     });
     return { accept: (ciphertext = bytes) => acceptDiscoveredDMEnvelope({ address: target, ciphertext, storage, attachment }),
-      finish: () => attachment.finish(digest(bytes)) };
+      finish: options => attachment.finish(digest(bytes), options) };
   }
   return { operations, tx: work => store.transaction(work), counts: () => ({ decryptions, receipts, persists }),
     setBeforePersist(fn) { beforePersist = fn; },
@@ -204,6 +204,45 @@ async function qualifiedPreviewAndReopen(t, native) {
 test('qualified preview is atomically retained and exposed only after exact reference verification', t => qualifiedPreviewAndReopen(t));
 test('native SQLCipher reopens the qualified preview and preserves the exact original receipt', { skip: !nativePath }, t =>
   qualifiedPreviewAndReopen(t, createRequire(import.meta.url)(path.resolve(nativePath))));
+
+async function attachmentNoticeOnFirstAppearance(t, native) {
+  const f = await fixture(t, native, { history: true });
+  const notice = { messageId: context.messageId, kind: 'attachment' };
+  const options = { reportNewMessage: true };
+  const wanted = { ...query, kind: 'attachment' };
+  f.setDownloadPolicy(() => false);
+  const receiver = f.operations();
+  await receiver.accept();
+  assert.equal(await f.tx(tx => tx.hasUnreadIncomingNotification(wanted)), false, 'reservation is not visible');
+  assert.deepEqual(await receiver.finish(options), { pending: true, duplicate: false, notification: notice });
+  assert.equal(await f.tx(tx => tx.hasUnreadIncomingNotification(wanted)), true);
+  assert.equal(await f.tx(tx => tx.hasUnreadIncomingNotification({ ...wanted, kind: 'interactive' })), false);
+  assert.equal(await f.tx(tx => tx.hasUnreadIncomingText(query)), false);
+  assert.equal(await f.tx(tx => tx.markIncomingNotificationRead({ ...query, readReceiptFriendSinceMs: 42 })), false);
+  assert.deepEqual(await receiver.finish(options), { pending: true, duplicate: true });
+  f.setDownloadPolicy(() => true);
+  const completed = f.operations();
+  await completed.accept();
+  assert.deepEqual(await completed.finish(options), { receipt, duplicate: false });
+  assert.deepEqual(await completed.finish(options), { receipt, duplicate: true });
+  await f.tx(tx => tx.markIncomingRead({ ...query, through: 1 }));
+  assert.equal(await f.tx(tx => tx.hasUnreadIncomingNotification(wanted)), false);
+}
+
+test('only the first visible file announcement offers a notice and original download stays quiet', t =>
+  attachmentNoticeOnFirstAppearance(t));
+test('native SQLCipher validates first-visible attachment notice and reopening of the original path', { skip: !nativePath }, t =>
+  attachmentNoticeOnFirstAppearance(t, createRequire(import.meta.url)(path.resolve(nativePath))));
+
+test('a directly downloaded original offers one notice after its first visible commit', async t => {
+  const f = await fixture(t, undefined, { history: true });
+  const receiver = f.operations();
+  await receiver.accept();
+  const options = { reportNewMessage: true };
+  assert.deepEqual(await receiver.finish(options), { receipt, duplicate: false,
+    notification: { messageId: context.messageId, kind: 'attachment' } });
+  assert.deepEqual(await receiver.finish(options), { receipt, duplicate: true });
+});
 
 test('a qualified receiver keeps an original arriving after preview withdrawal', async t => {
   const f = await fixture(t);

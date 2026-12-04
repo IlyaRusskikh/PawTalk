@@ -249,6 +249,7 @@ function receiveCopy(api, sender, target, copy, directory) {
   const { peer, mailbox } = target;
   const { address, reference } = copy;
   const wire = wireAddress(address);
+  const notices = [];
   let download = false;
   const files = createNativeFriendsDirectFiles({ api, devices: { get: async () => peer.local },
     acquireRoute: async () => target.lease(true), attachments: { directory: () => directory, fileTTL: 60_000, supportsPeer: active,
@@ -264,9 +265,15 @@ function receiveCopy(api, sender, target, copy, directory) {
   });
   const process = (ordinary = false) => processRelayInboxPage({ inbox: mailbox, local: peer.local, signal, mayProceed: active,
     withHandoff: work => work(), ...(!ordinary && { selected: { ...wire, ...reference, packetDigest: hash(copy.packet.ciphertext) } }),
-    resolvePeer: async () => ({ storage: nativeStorage(api, peer, sender), requireCurrent: active, withCurrent: work => work(),
-      receiptRoute: mailbox, receiptRouteRevision: target.lease(true).routeBinding.sendRevision, attachment: attachment() }) });
-  return { process, receiver, wire, downloadOriginal() { download = true; }, directory };
+    onTextCommitted(_kind, notice) { if (notice) notices.push(notice); },
+    async resolvePeer() {
+      const pairs = new FriendsPairStore({ storage: peer.storage, localProfileId: peer.local.profileId });
+      const { pair } = await pairs.readPair(peer.local.profileId, sender.local.profileId);
+      return { storage: nativeStorage(api, peer, sender), requireCurrent: active, withCurrent: work => work(),
+        receiptRoute: mailbox, receiptRouteRevision: target.lease(true).routeBinding.sendRevision, attachment: attachment(),
+        notificationPair: { friendSinceMs: pair.friendSinceMs, pairRevision: pair.revision } };
+    } });
+  return { process, receiver, wire, notices, downloadOriginal() { download = true; }, directory };
 }
 
 function proofResult(copy, receipt) {
@@ -275,7 +282,7 @@ function proofResult(copy, receipt) {
     preview: copy.packet.preview === true, ...(receipt && { receiptDigest: hash(receipt) }) };
 }
 
-async function verifyPendingThumbnailIPC({ sender, peer, sibling, directory, copy, pending, preload }) {
+async function verifyPendingThumbnailIPC({ sender, peer, sibling, directory, copy, pending, notice, preload }) {
   let localProfileId = peer.local.profileId;
   let localDeviceId = peer.local.deviceId;
   let documentCurrent = true;
@@ -314,6 +321,9 @@ async function verifyPendingThumbnailIPC({ sender, peer, sibling, directory, cop
     const row = conversation.items.find(item => item.messageId === messageId);
     assert.ok(row, 'an independently verified pending file should be present in ordinary history');
     assert.equal(row.attachmentThumbnailAvailable === true, !!pending.preview);
+    const target = { profileId: peer.local.profileId, ...notice };
+    assert.deepEqual(await history.readNotificationTarget(target, true), { silent: false, canMarkRead: false });
+    assert.equal(await history.markNotificationRead(target, active), false);
     const preview = await invoke('thumbnail', selection);
     if (pending.preview) {
       assert.equal(preview.status, 'ready');
@@ -342,6 +352,8 @@ async function verifyPendingThumbnailIPC({ sender, peer, sibling, directory, cop
     } else {
       assert.deepEqual(preview, { status: 'none' });
     }
+    visible = false;
+    assert.equal(await history.readNotificationTarget(target, true), null, 'locked history cannot supply a Windows toast');
     assert.equal(originalReads, 0);
     assert.equal(await peer.storage.transaction(tx => readStoredDMIncomingFile(tx, { profileId: peer.local.profileId, peerId, messageId })), null);
     assert.deepEqual(await fs.readdir(directory), []);
@@ -401,6 +413,7 @@ app.whenReady().then(async () => {
     }
     const alternateCopies = await submitGallery(alternate);
     const receive = [];
+    const noticesByDevice = new Map();
     for (const copy of alternateCopies) {
       const target = alternate.targets.find(item => item.peer.local.deviceId === copy.address.recipientDeviceId);
       const directory = path.join(input.directory, target.peer.name + '-received');
@@ -413,6 +426,8 @@ app.whenReady().then(async () => {
     for (const target of alternate.targets) {
       const { incoming } = receive.find(item => item.target === target);
       assert.deepEqual(await incoming.process(true), { processed: 0, deferred: 2, skipped: 0, failed: 0, nextCursor: null });
+      assert.equal(incoming.notices.length, 2, 'one candidate per first visible gallery item');
+      noticesByDevice.set(target.peer.local.deviceId, incoming.notices);
     }
     await Promise.all(recipients.map(recipient => recipient.reopen()));
     const preload = path.join(input.directory, 'pending-preview-preload.cjs');
@@ -435,8 +450,11 @@ contextBridge.exposeInMainWorld('previewFixture', {
         const source = nativeImage.createFromBuffer(copy.member.original).toBitmap();
         assert.ok(Math.abs(source[0] - image.toBitmap()[0]) <= 3);
       }
+      const notices = noticesByDevice.get(target.peer.local.deviceId);
+      const notice = notices.find(item => item.messageId === copy.member.manifest.file.messageId);
+      assert.ok(notice && notice.kind === 'attachment' && notice.groupId === groupId);
       await verifyPendingThumbnailIPC({ sender, peer: target.peer, sibling: recipients.find(peer => peer !== target.peer),
-        directory: incoming.directory, copy, pending, preload });
+        directory: incoming.directory, copy, pending, notice, preload });
     }
     assert.deepEqual((await fs.readdir(sealed)).sort(), sealedNames);
     await alternate.targets.find(target => target.peer.name === 'qualified').withdraw();
@@ -469,6 +487,7 @@ contextBridge.exposeInMainWorld('previewFixture', {
         storage: nativeStorage(api, sender, target.peer), requireCurrent: active }), { kind: 'receipt', duplicate: false });
       receipts.push(proofResult(copy, result.receipt));
     }
+    assert.equal(receive.flatMap(({ incoming }) => incoming.notices).length, 4, 'replays and download do not offer again');
     console.log(JSON.stringify({ primary: primaryCopies.map(copy => proofResult(copy)), alternate: receipts }));
   } finally {
     primary?.close();

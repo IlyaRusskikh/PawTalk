@@ -187,7 +187,7 @@ function createDMIncomingFileReceiver({ storage, address: input, originAuthoriza
       receipt?.fill(0);
       return { kind: 'attachment', duplicate: true };
     },
-    async finish(packetDigest) {
+    async finish(packetDigest, { reportNewMessage = false } = {}) {
       const read = async tx => {
         ensureCurrent();
         const record = await tx.getIncomingFile(address);
@@ -221,6 +221,7 @@ function createDMIncomingFileReceiver({ storage, address: input, originAuthoriza
         const fileDigest = manifestDigest(manifest);
         const membership = { address, messageId, manifestDigest: fileDigest, group };
         const history = { messageId, manifestDigest: fileDigest, metadata: projectFileManifest(manifest) };
+        const notification = { messageId, kind: 'attachment', ...(group && { groupId: group.groupId }) };
         const requestScope = { address: copyDMAddress(address), messageId, manifestDigest: fileDigest, expiresAtMs };
         async function checkRequested(tx) {
           if (shouldDownload && !saved.receipt && await shouldDownload(tx, requestScope) !== true) throw invalid();
@@ -238,7 +239,8 @@ function createDMIncomingFileReceiver({ storage, address: input, originAuthoriza
               if (requested !== false) throw invalid();
               const created = await tx.publishIncomingFileHistory(address, { ...history, pending: true, expiresAtMs });
               ensureCurrent();
-              return { pending: true, duplicate: !created, ...(preview && await canPreview(tx) && { preview }) };
+              return { pending: true, duplicate: !created, ...(reportNewMessage && created === true && { notification }),
+                ...(preview && await canPreview(tx) && { preview }) };
             } finally {
               current.fill(0);
             }
@@ -265,7 +267,7 @@ function createDMIncomingFileReceiver({ storage, address: input, originAuthoriza
             ensureCurrent();
             await verifyDMIncomingFileGroup(tx, membership);
             if (!parsed.receipt) await checkRequested(tx);
-            await tx.publishIncomingFileHistory(address, history);
+            const created = await tx.publishIncomingFileHistory(address, history);
             if (await tx.rememberFriendsMedia({ profileId: address.recipientProfileId, peerId: address.senderProfileId,
               messageId, direction: 'incoming', ...receivedFriendsMediaDescriptor(address, manifest) }) !== true) throw invalid();
             if (publication) await commitFriendsMediaPublication(tx, address.recipientProfileId, publication);
@@ -278,7 +280,7 @@ function createDMIncomingFileReceiver({ storage, address: input, originAuthoriza
             ensureCurrent();
             await tx.updateIncomingFile(address, original, next);
             ensureCurrent();
-            return { receipt: Buffer.from(receipt), duplicate: false };
+            return { receipt: Buffer.from(receipt), duplicate: false, ...(reportNewMessage && created === true && { notification }) };
           } finally {
             current.fill(0);
             parsed?.envelope.fill(0);

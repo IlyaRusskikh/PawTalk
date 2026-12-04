@@ -145,7 +145,7 @@ function createDMInteractiveReceiver({ profileId, storage, limits, requireCurren
     return { duplicate: true, projection: current.fault ? writerFork() : projection };
   }
 
-  async function stage(tx, inputAddress, plaintext, packetDigest) {
+  async function stage(tx, inputAddress, plaintext, packetDigest, reportNewMessage = false) {
     const { address, peer, originAuthorization, recipientAuthorization } = await verifiedAddress(tx, inputAddress, packetDigest);
     const body = decodeDMInteractiveEnvelope(address, plaintext, { originAuthorization, recipientAuthorization, maxPayloadBytes });
     const { objectId, rootMessageId, rootEventId, authorProfileId, event, writerSequence, previousWriterEventId } = body;
@@ -195,7 +195,10 @@ function createDMInteractiveReceiver({ profileId, storage, limits, requireCurren
         direction: authorProfileId === profileId ? 'outgoing' : 'incoming' });
     }
     check(scope);
-    return { duplicate: false, projection, ...(historyChanged && { historyChanged: true }) };
+    return { duplicate: false, projection, ...(historyChanged && { historyChanged: true }),
+      ...(reportNewMessage && historyRoot && historyChanged === true && {
+        notification: { messageId: rootMessageId, kind: 'interactive' },
+      }) };
   }
 
   return Object.freeze({ stage, retry, read });

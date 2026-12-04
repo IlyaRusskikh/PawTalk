@@ -51,6 +51,13 @@ function createFriendsWindowsNotifications({ Notification, platform, mayShow, fo
       const key = `${target.profileId}.${target.peerId}`;
       const previous = active.get(key);
       if (previous?.target.messageId === target.messageId) return false;
+      if (target.kind === 'attachment' && typeof target.groupId === 'string' && profileId.test(target.groupId) &&
+          previous?.target.kind === 'attachment' && previous.target.groupId === target.groupId &&
+          previous.target.friendSinceMs === target.friendSinceMs && previous.target.pairRevision === target.pairRevision) {
+        const previousPolicy = await readTarget(previous.target);
+        if (observed !== stateRevision || !mayShow() || active.get(key) !== previous) return false;
+        if (previousPolicy?.silent === policy.silent && previous.silent === policy.silent) return false;
+      }
       if (previous) close(previous);
       if (active.size >= maxActive) close(active.values().next().value);
       // Only app strings and the generic action label cross into Windows.

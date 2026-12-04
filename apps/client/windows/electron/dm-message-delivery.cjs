@@ -240,7 +240,7 @@ async function acceptDMReceipt({ address, ciphertext, storage, temporary }) {
 // that records the text or the receipt for the reverse outgoing address.
 async function acceptDiscoveredDMEnvelope({ address, ciphertext, storage, attachment, interactive, recovery, readReceipt, readReceiptContext, profile,
   textMutation, sharedPin, routeProposal, standby, temporary,
-  reportNewText = false,
+  reportNewText = false, reportNewInteractive = false,
   signal, requireExistingAttachment = false,
   requireCurrent = () => signal?.throwIfAborted() }) {
   const target = copyAddress(address);
@@ -398,7 +398,7 @@ async function acceptDiscoveredDMEnvelope({ address, ciphertext, storage, attach
         return result;
       }
       if (kind === 'friends-interactive' && pending === null && interactive) {
-        const result = await interactive.stage(tx, target, plaintext, packetDigest);
+        const result = await interactive.stage(tx, target, plaintext, packetDigest, reportNewInteractive);
         return await finishInteractiveEnvelope(tx, target, packetDigest, result, interactiveReceipts, false, requireCurrent);
       }
       if (kind === 'friends-file-recovery' && pending === null && recovery &&

@@ -3899,6 +3899,29 @@ test('marking a native toast does not open or initialize protected history', asy
   assert.equal(initializeStore.mock.callCount(), 0);
 });
 
+test('nontext notification policy checks the exact unread target but offers no OS read action', async t => {
+  const unread = t.mock.fn(async () => true);
+  const setup = conversationFixture(t, undefined, undefined, { hasUnreadIncomingNotification: unread,
+    hasUnreadIncomingText: async () => assert.fail('read action must stay text-only'),
+    markIncomingNotificationRead: async () => assert.fail('nontext notification marked a read receipt') });
+  const contact = setup.peer();
+  await setup.setFriend(contact, 99_000);
+  const service = setup.start();
+  await service.conversation({ peerId: contact.id });
+  const target = { profileId, peerId: contact.id, messageId: id('d'), friendSinceMs: 99_000, pairRevision: 1 };
+  for (const kind of ['attachment', 'interactive']) {
+    const notice = { ...target, kind };
+    assert.deepEqual(await service.readNotificationTarget(notice, true), { silent: false, canMarkRead: false });
+    assert.deepEqual(unread.mock.calls.at(-1).arguments, [{ profileId, peerId: contact.id, messageId: notice.messageId, kind }]);
+    assert.equal(await service.markNotificationRead(notice, () => true), false);
+    assert.equal(await service.readNotificationTarget({ ...notice, pairRevision: 2 }), null);
+  }
+  unread.mock.mockImplementation(async () => false);
+  assert.equal(await service.readNotificationTarget({ ...target, kind: 'attachment' }), null);
+  setup.setForeground(false);
+  assert.equal(await service.readNotificationTarget({ ...target, kind: 'interactive' }), null);
+});
+
 test('notification requests require exact scopes and valid choices and cannot initialize a store', async t => {
   const setup = fixture(t, {
     async openStore() { throw storageError('DM_STORAGE_UNINITIALIZED'); },

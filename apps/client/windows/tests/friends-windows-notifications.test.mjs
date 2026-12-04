@@ -61,6 +61,37 @@ test('native notification contains only generic text, retires previous events an
   assert.deepEqual(f.opened, []);
 });
 
+test('an active gallery notice coalesces later members of that same friendship and preserves generic payload', async () => {
+  const f = fixture('win32', true);
+  const first = { ...target, kind: 'attachment', groupId: 'd'.repeat(64), friendSinceMs: 5 };
+  const other = { ...first, messageId: 'e'.repeat(64) };
+  assert.equal(await f.service.offer(first), true);
+  assert.equal(await f.service.offer(other), false);
+  assert.equal(f.native.length, 1);
+  assert.deepEqual(f.native[0].options, { title: 'PawTalk', body: 'New direct message', silent: true });
+  assert.equal(await f.service.offer({ ...other, friendSinceMs: 8 }), true);
+  assert.equal(f.native[0].closed, 1);
+  f.lock();
+  f.service.clear();
+  f.native[1].emit('click');
+  await setImmediate();
+  assert.deepEqual(f.opened, []);
+});
+
+test('a later gallery member replaces a notice already read in protected history before refresh', async () => {
+  const f = fixture();
+  const first = { ...target, kind: 'attachment', groupId: 'd'.repeat(64), friendSinceMs: 5, pairRevision: 1 };
+  const next = { ...first, messageId: 'e'.repeat(64) };
+  assert.equal(await f.service.offer(first), true);
+  f.setLookup(async notice => notice.messageId === first.messageId ? null : { silent: false });
+  assert.equal(await f.service.offer(next), true);
+  assert.equal(f.native[0].closed, 1);
+  assert.equal(f.native[1].options.silent, false);
+  f.native[1].emit('click');
+  await setImmediate();
+  assert.deepEqual(f.opened, [next]);
+});
+
 test('Windows read action is generic and one-use, and it never opens or focuses a conversation', async () => {
   const f = fixture('win32', true);
   f.setFocus(async () => { assert.fail('Marking read must not focus Paw'); });

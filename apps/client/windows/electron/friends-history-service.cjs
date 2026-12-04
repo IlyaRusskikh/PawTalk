@@ -3226,10 +3226,12 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
 
   async function readNotificationPolicy(tx, profileId, pairs, target, canRead) {
     if (!canRead()) return null;
-    const { peerId, messageId, friendSinceMs, pairRevision } = target;
+    const { peerId, messageId, friendSinceMs, pairRevision, kind } = target;
     const pair = await readCurrentFriend(tx, pairs, profileId, peerId);
-    if (!pair || pair.friendSinceMs !== friendSinceMs || pair.revision !== pairRevision ||
-        await tx.hasUnreadIncomingText?.({ profileId, peerId, messageId }) !== true) return null;
+    if (!pair || pair.friendSinceMs !== friendSinceMs || pair.revision !== pairRevision) return null;
+    const unread = kind === undefined ? await tx.hasUnreadIncomingText?.({ profileId, peerId, messageId })
+      : await tx.hasUnreadIncomingNotification?.({ profileId, peerId, messageId, kind });
+    if (unread !== true) return null;
     const nowMs = now();
     const global = await readNotificationPreferences(tx, { profileId, peerId: null, nowMs });
     const peer = await readNotificationPreferences(tx, { profileId, peerId, nowMs });
@@ -3245,7 +3247,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       const currentPolicy = await readNotificationPolicy(tx, profileId, pairs, target, canRead);
       if (!currentPolicy || !includeMarkRead) return currentPolicy;
       const { peerId, messageId } = target;
-      const canMarkRead = typeof tx.markIncomingNotificationRead === 'function' &&
+      const canMarkRead = target.kind === undefined && typeof tx.markIncomingNotificationRead === 'function' &&
         await tx.hasUnreadIncomingText({ profileId, peerId, messageId, firstOnly: true }) === true;
       return { ...currentPolicy, canMarkRead };
     });
@@ -3255,6 +3257,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
   function validNotificationTarget(target) {
     return target && [target.profileId, target.peerId, target.messageId].every(value =>
       typeof value === 'string' && profilePattern.test(value)) && target.peerId !== target.profileId &&
+      (target.kind === undefined || target.kind === 'attachment' || target.kind === 'interactive') &&
       [target.friendSinceMs, target.pairRevision].every(value => Number.isSafeInteger(value) && value > 0);
   }
 
@@ -3270,7 +3273,8 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
   async function markNotificationRead(target, stillCurrent) {
     const epoch = revision;
     const lease = current;
-    if (!validNotificationTarget(target) || typeof stillCurrent !== 'function' || lease?.profileId !== target.profileId) return false;
+    if (!validNotificationTarget(target) || target.kind !== undefined || typeof stillCurrent !== 'function' ||
+        lease?.profileId !== target.profileId) return false;
     const { profileId, peerId, messageId, friendSinceMs } = target;
     const canRead = () => current === lease && allowed(epoch) && stillCurrent() === true;
     const requireCurrent = () => { if (!canRead()) throw new Error('Friends notification action revoked'); };

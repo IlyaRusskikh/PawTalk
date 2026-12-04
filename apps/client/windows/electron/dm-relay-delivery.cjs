@@ -366,9 +366,14 @@ async function readRelayInboxPage(inbox, profileId, deviceId, cursor, selected, 
         stage: (tx, address, plaintext, digest) => peer.routeProposal.stage(tx, address, plaintext, digest, reference.expiresAtMs),
         retry: (tx, address, receipt, digest) => peer.routeProposal.retry(tx, address, receipt, digest, reference.expiresAtMs),
       };
+      const reportNotification = !exact && Boolean(peer.notificationPair) && typeof onTextCommitted === 'function';
+      const notificationTarget = notification => reportNotification && notification ? {
+        peerId: target.senderProfileId, ...notification, ...peer.notificationPair,
+      } : undefined;
       const result = await acceptDiscoveredDMEnvelope({ address: target, ciphertext, storage, attachment, requireExistingAttachment: exact,
         interactive: peer.interactive, recovery, readReceipt, profile: exact ? undefined : peer.profile,
         textMutation, sharedPin, routeProposal, standby: peer.standby, temporary: peer.temporary, signal, requireCurrent: verifyPacket, reportNewText: true,
+        reportNewInteractive: reportNotification,
         ...(peer.readReceiptFriendSinceMs > 0 && peer.readReceiptFriendSinceMs < reference.expiresAtMs && {
           readReceiptContext: { friendSinceMs: peer.readReceiptFriendSinceMs, expiresAtMs: reference.expiresAtMs },
         }) });
@@ -377,9 +382,8 @@ async function readRelayInboxPage(inbox, profileId, deviceId, cursor, selected, 
       if (result.kind === 'receipt' && !result.duplicate) onDeliveryCommitted?.();
 
       if (result.kind === 'text') {
-        if (!result.duplicate) onTextCommitted?.(undefined, result.newTextMessageId && peer.notificationPair ? {
-          peerId: target.senderProfileId, messageId: result.newTextMessageId, ...peer.notificationPair,
-        } : undefined);
+        if (!result.duplicate) onTextCommitted?.(undefined,
+          notificationTarget(result.newTextMessageId && { messageId: result.newTextMessageId }));
         if (result.historyChanged === true) onTextCommitted?.('friends-text-mutation');
         const publish = receiptPublisher(receiptRoute, target, reference.expiresAtMs, guard, receiptRouteRevision);
         await publish(target, result.receipt);
@@ -390,21 +394,20 @@ async function readRelayInboxPage(inbox, profileId, deviceId, cursor, selected, 
         await publish(target, result.receipt);
       }
       if (result.kind === 'attachment') {
-        const { receipt, duplicate, pending } = await attachment.finish(packetDigest);
+        const { receipt, duplicate, pending, notification } = await attachment.finish(packetDigest, { reportNewMessage: reportNotification });
         if (pending) {
-          if (!duplicate || !result.duplicate) onTextCommitted?.('friends-file-announced');
+          if (!duplicate || !result.duplicate) onTextCommitted?.('friends-file-announced', notificationTarget(notification));
           summary.deferred++;
           continue;
         }
         if (!duplicate) {
-          if (peer.attachment.shouldDownload) onTextCommitted?.('friends-file-stored');
-          else onTextCommitted?.();
+          onTextCommitted?.(peer.attachment.shouldDownload ? 'friends-file-stored' : undefined, notificationTarget(notification));
         }
         const publish = receiptPublisher(receiptRoute, target, reference.expiresAtMs, attachmentGuard, receiptRouteRevision);
         await publish(target, receipt);
       }
       if (result.kind === 'friends-interactive') {
-        if (result.historyChanged === true) onTextCommitted?.(result.kind);
+        if (result.historyChanged === true) onTextCommitted?.(result.kind, notificationTarget(result.notification));
         if (peer.interactive.receipts === true && result.receiptWithheld !== true) {
           if (!Buffer.isBuffer(result.receipt)) throw new Error('Committed interactive event requires a device receipt');
           const publish = receiptPublisher(receiptRoute, target, reference.expiresAtMs, guard, receiptRouteRevision);
