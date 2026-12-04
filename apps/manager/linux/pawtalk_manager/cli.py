@@ -1842,11 +1842,11 @@ def _relay_stopped_supervisor(controller):
     return {'unit': hashlib.sha256(unit).hexdigest(), **state}
 
 
-def _ensure_relay_notify_unit(controller, registered):
+def _ensure_relay_notify_unit(controller, registered, *, legacy_launch=False):
     # Callers hold the registration lock. Recovery and reset are fenced until
     # the unit is published. Releasing the operation lock before touching
     # systemd lets a starting supervisor acquire it for its own checks.
-    with controller.qualified_relay_service():
+    with controller.qualified_relay_service(legacy_launch=legacy_launch):
         if registered is None:
             atomic(_relay_supervisor_unit_path(controller), RELAY_SUPERVISOR_UNIT, 0o644)
         elif registered[1] == _RELAY_SUPERVISOR_LEGACY_UNIT:
@@ -1889,7 +1889,7 @@ def _relay_authority_status(controller):
     if bundles.has_linux_relay_modules() and (
             registered is None or registered[1] == RELAY_SUPERVISOR_UNIT or supervisor in ('inactive', 'failed')):
         try:
-            controller.registered_relay_id()
+            controller.registered_relay_id(legacy_launch=registered is not None)
         except (OSError, ValueError):
             pass
         else:
@@ -2126,7 +2126,7 @@ def relay_authority_command(controller, args):
         return 0
     if args.action in ('start', 'restart'):
         with lock(controller.directory/'relay-registration.lock', timeout=5):
-            _ensure_relay_notify_unit(controller, _registered_relay_unit(controller))
+            _ensure_relay_notify_unit(controller, _registered_relay_unit(controller), legacy_launch=True)
             run(['systemctl', args.action, _RELAY_SUPERVISOR_SERVICE])
         return 0
     if args.action == 'publish-room-checkpoint':
@@ -2173,7 +2173,7 @@ def relay_authority_command(controller, args):
     if args.action != 'supervise':
         raise ValueError('Unknown Relay authority operation')
 
-    relay_id = controller.registered_relay_id()
+    relay_id = controller.registered_relay_id(legacy_launch=True)
     notify_address = _relay_supervisor_notify_address()
     from .relay_checkpoint_operator import RelayCheckpointOperator
     operator = RelayCheckpointOperator(controller, _RELAY_SUPERVISOR_RUNTIME)

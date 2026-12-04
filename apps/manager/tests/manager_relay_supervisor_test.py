@@ -29,8 +29,8 @@ class RelaySupervisorCommandTests(unittest.TestCase):
             serve_relay_authority=Mock(),
         )
         @contextmanager
-        def qualified_relay_service():
-            yield self.controller.registered_relay_id()
+        def qualified_relay_service(*, legacy_launch=False):
+            yield self.controller.registered_relay_id(legacy_launch=legacy_launch)
         self.controller.qualified_relay_service = qualified_relay_service
         self.unit = 'pawtalk-relay-authority.service'
         self.unit_path = Path('/etc/systemd/system') / self.unit
@@ -217,7 +217,7 @@ class RelaySupervisorCommandTests(unittest.TestCase):
         with stack:
             stack.enter_context(patch.object(Path, 'lstat', side_effect=FileNotFoundError))
             cli.relay_authority_command(self.controller, self.arguments('register'))
-        self.controller.registered_relay_id.assert_called_once_with()
+        self.controller.registered_relay_id.assert_called_once_with(legacy_launch=False)
         self.controller.provision_relay_authority.assert_not_called()
         self.controller.serve_relay_authority.assert_not_called()
         atomic.assert_called_once_with(self.unit_path, cli.RELAY_SUPERVISOR_UNIT, 0o644)
@@ -254,7 +254,8 @@ class RelaySupervisorCommandTests(unittest.TestCase):
                     self.assertEqual(str(error), 'Another PawTalk operation is running')
                     return False
 
-            def qualify():
+            def qualify(*, legacy_launch):
+                self.assertFalse(legacy_launch)
                 self.assertFalse(recovery.submit(try_recovery_lock).result(timeout=3))
                 return {}, {'relayId': self.relay_id}
 
@@ -273,7 +274,7 @@ class RelaySupervisorCommandTests(unittest.TestCase):
                  patch.object(cli, 'atomic', side_effect=publish) as atomic, patch.object(cli, 'run', side_effect=reload) as run:
                 self.assertEqual(cli.relay_authority_command(controller, self.arguments('register')), 0)
 
-            qualified.assert_called_once_with()
+            qualified.assert_called_once_with(legacy_launch=False)
             atomic.assert_called_once()
             run.assert_called_once()
             self.assertEqual(unit.read_bytes(), cli.RELAY_SUPERVISOR_UNIT)
@@ -288,7 +289,7 @@ class RelaySupervisorCommandTests(unittest.TestCase):
                     stack.enter_context(patch.object(Path, 'read_bytes', return_value=cli.RELAY_SUPERVISOR_UNIT))
                     cli.relay_authority_command(self.controller, self.arguments(action))
                 if action in ('start', 'restart'):
-                    self.controller.registered_relay_id.assert_called_once_with()
+                    self.controller.registered_relay_id.assert_called_once_with(legacy_launch=True)
                     self.assertEqual(run.call_args_list, [call(['systemctl', 'daemon-reload']),
                                                         call(['systemctl', action, self.unit])])
                 else:
@@ -317,7 +318,7 @@ class RelaySupervisorCommandTests(unittest.TestCase):
                                                                  call(['systemctl', 'start', self.unit])])
 
     def test_status_reports_supervisor_and_host_evidence_without_claiming_mailbox_readiness(self):
-        for registered, qualified in ((True, True), (False, True), (False, False)):
+        for registered, qualified in ((True, True), (True, False), (False, True), (False, False)):
             with self.subTest(registered=registered, qualified=qualified):
                 self.controller.registered_relay_id.reset_mock()
                 self.controller.registered_relay_id.side_effect = None if qualified else ValueError('unqualified fixture')
@@ -334,7 +335,7 @@ class RelaySupervisorCommandTests(unittest.TestCase):
                                                                 'startAllowed': registered and qualified,
                                                                 'registerAllowed': not registered and qualified,
                                                                 'mailboxReadiness': 'unverified'})
-                self.controller.registered_relay_id.assert_called_once_with()
+                self.controller.registered_relay_id.assert_called_once_with(legacy_launch=registered)
                 if registered:
                     run.assert_called_once_with(['systemctl', 'show', '--property=ActiveState', '--value', self.unit], timeout=5)
                 else:
@@ -354,6 +355,35 @@ class RelaySupervisorCommandTests(unittest.TestCase):
                 self.controller.serve_relay_authority.assert_not_called()
                 atomic.assert_not_called()
                 run.assert_not_called()
+
+    def test_registered_authority_requiring_the_bridge_can_register_or_stop_but_cannot_launch(self):
+        def check_authority(*, legacy_launch):
+            if legacy_launch:
+                raise ValueError('This Relay requires the negotiated deny policy bridge')
+            return self.relay_id
+
+        self.controller.registered_relay_id.side_effect = check_authority
+        stack, atomic, run = self.host_operations()
+        with stack:
+            stack.enter_context(patch.object(Path, 'lstat', return_value=self.unit_stat()))
+            stack.enter_context(patch.object(Path, 'read_bytes', return_value=cli.RELAY_SUPERVISOR_UNIT))
+            stack.enter_context(patch.object(cli, 'read_relay_overview', return_value={'hostState': 'checkpoint'}))
+            stack.enter_context(patch.object(relay_checkpoint_operator, 'observe_relay_runtime_status', return_value=None))
+            run.side_effect = lambda command, **_: b'1234\n' if '--property=MainPID' in command else b'active\n'
+            overview = cli._relay_authority_status(self.controller)
+            self.assertFalse(overview['startAllowed'])
+            self.assertEqual(cli.tui_relay_supervisor_actions(('checkpoint', 'active', False, False)), ('stop',))
+            self.assertEqual(cli.tui_relay_supervisor_actions(('checkpoint', 'inactive', False, False)), ())
+            run.reset_mock()
+            for action in ('start', 'restart', 'supervise'):
+                with self.subTest(action=action), self.assertRaisesRegex(ValueError, 'requires the negotiated deny policy bridge'):
+                    cli.relay_authority_command(self.controller, self.arguments(action))
+            run.assert_not_called()
+            atomic.assert_not_called()
+            self.controller.serve_relay_authority.assert_not_called()
+            self.assertEqual(cli.relay_authority_command(self.controller, self.arguments('register')), 0)
+            self.assertEqual(cli.relay_authority_command(self.controller, self.arguments('stop')), 0)
+            self.assertEqual(run.call_args_list, [call(['systemctl', 'daemon-reload']), call(['systemctl', 'stop', self.unit])])
 
     def test_supervise_uses_fixed_runtime_root_and_restores_sigterm_handler(self):
         stack, atomic, run = self.host_operations()

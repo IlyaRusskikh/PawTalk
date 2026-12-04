@@ -1564,19 +1564,19 @@ class Controller:
             raise ValueError('Resolve the pending Relay checkpoint before starting')
         return state, authority
 
-    def registered_relay_id(self):
+    def registered_relay_id(self, *, legacy_launch=False):
         """Return the durable Relay identity of this qualified Linux installation."""
-        with self.qualified_relay_service() as relay_id:
+        with self.qualified_relay_service(legacy_launch=legacy_launch) as relay_id:
             return relay_id
 
     @contextmanager
-    def qualified_relay_service(self):
+    def qualified_relay_service(self, *, legacy_launch=False):
         """Keep authorization current through local unit publication."""
         self.relay_recovery._require_admin()
         if sys.platform != 'linux':
             raise ValueError('Registered Relay service requires Linux')
         with lock(self.relay_recovery.lock_file, timeout=5):
-            _, authority = self._qualified_relay_authority_locked()
+            _, authority = self._qualified_relay_authority_locked(legacy_launch=legacy_launch)
             if 'relayId' not in authority:
                 raise ValueError('No registered Relay identity')
             yield authority['relayId']

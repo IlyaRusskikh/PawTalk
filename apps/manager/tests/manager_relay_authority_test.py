@@ -530,6 +530,9 @@ class RelayRecoveryAuthorityTests(unittest.TestCase):
                     for file in files:
                         file.write_bytes(b'preserved activation evidence')
                     before = self.authority.path.read_bytes()
+                    self.assertEqual(self.manager.registered_relay_id(), relay_id)
+                    with self.assertRaisesRegex(ValueError, 'requires the negotiated deny policy bridge'):
+                        self.manager.registered_relay_id(legacy_launch=True)
                     with self.assertRaisesRegex(ValueError, 'requires the negotiated deny policy bridge'):
                         self.manager.serve_relay_authority(root, relay_id)
                     self.assertEqual(self.authority.path.read_bytes(), before)
