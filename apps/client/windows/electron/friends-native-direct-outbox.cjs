@@ -21,6 +21,7 @@ const { listFriendsDirectRoutesFromTransaction } = require('./friends-consent-re
 const { matchesSiblingConsent } = require('./friends-sibling-consent-intent-store.cjs');
 const { readStandbyPacketDigest, bindStandbyPacket, validStandbyDigest } = require('./dm-standby-packet.cjs');
 const { temporaryTextWireDigest } = require('./dm-temporary-text-packet.cjs');
+const { temporarySiblingSignalState } = require('./friends-temporary-sibling-signal.cjs');
 
 const isId = value => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
 const isTime = value => Number.isSafeInteger(value) && value > 0;
@@ -126,7 +127,7 @@ async function stageBoundPacket(tx, { address, routeBinding, temporaryRoom, reco
 function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTextRecipients, withTextRecipients, textTTL, supportsFileRecovery,
   textMutations, sharedPins,
   requireCompleteTextRoster = false, withPendingTextRoster, withAlternateSendTarget, enableStandbyText = false, temporaryRoute = false,
-  clock = Date.now }) {
+  prepareTemporarySiblingBootstrap, clock = Date.now }) {
   if (typeof api?.PublicKey?.deserialize !== 'function' || typeof devices?.get !== 'function' ||
       typeof acquireRoute !== 'function' || !isTime(textTTL) || typeof clock !== 'function' ||
       typeof requireCompleteTextRoster !== 'boolean' || (supportsFileRecovery !== undefined && typeof supportsFileRecovery !== 'function') ||
@@ -136,6 +137,7 @@ function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTe
       (sharedPins !== undefined && (typeof sharedPins?.supportsPeer !== 'function' || !requireCompleteTextRoster || !withTextRecipients)) ||
       (withPendingTextRoster !== undefined && (!requireCompleteTextRoster ||
         typeof withPendingTextRoster !== 'function' || typeof withTextRecipients !== 'function')) ||
+      (prepareTemporarySiblingBootstrap !== undefined && (!temporaryRoute || typeof prepareTemporarySiblingBootstrap !== 'function')) ||
       typeof temporaryRoute !== 'boolean' || (temporaryRoute && ((requireCompleteTextRoster && !withTextRecipients) || resolveTextRecipients ||
         enableStandbyText || withAlternateSendTarget || supportsFileRecovery || withPendingTextRoster || textMutations || sharedPins)) ||
       (!temporaryRoute && (requireCompleteTextRoster || resolveTextRecipients !== undefined) && typeof resolveTextRecipients !== 'function')) {
@@ -195,7 +197,7 @@ function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTe
   }
 
   async function stageRecipientSet({ store, profileId, peerId, messageId, text, pending, friendSinceMs, expectedPairRevision, onAlternateAnchor,
-    mutation, sharedPin, addressed = false, retryExpired = false, standbyDigest, temporaryRoom: requestedRoom }, scope) {
+    mutation, sharedPin, addressed = false, retryExpired = false, standbyDigest, temporaryRoom: requestedRoom }, scope, onMissingBootstrap) {
     const { localDeviceId, rosterHead, requireCurrent: rosterCurrent, verifyTargets } = scope;
     if (!isId(localDeviceId) || !isId(rosterHead) || !Array.isArray(scope.targets) || !scope.targets.length ||
         scope.targets.length > maxRecipientDevices || typeof rosterCurrent !== 'function' ||
@@ -203,8 +205,9 @@ function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTe
 
     const local = { profileId, deviceId: localDeviceId };
     const targets = scope.targets.map(({ peerDeviceId, pin, routeBinding, expiresAtMs, bootstrapRole, bootstrapOriginDigest, temporaryRoom,
-      continueExistingSession }) => ({
+      continueExistingSession, siblingRole }) => ({
       peerDeviceId, pin, publicKey: readPin(api, pin), routeBinding: readRouteBinding(routeBinding), expiresAtMs, bootstrapRole, bootstrapOriginDigest,
+      siblingRole,
       temporaryRoom: temporaryRoute ? readTemporaryIncomingRoom(temporaryRoom) : undefined,
       continueExistingSession: !temporaryRoute && continueExistingSession === true && !addressed && !standbyDigest && !mutation && !sharedPin &&
         bootstrapRole === undefined && bootstrapOriginDigest === undefined,
@@ -218,8 +221,9 @@ function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTe
       if (!room || (requestedRoom && !sameTemporaryScope(requestedRoom, room)) || !Array.isArray(peerDeviceIds) ||
           peerDeviceIds.length !== targets.length || new Set(peerDeviceIds).size !== targets.length ||
           targets.some(target => !peerDeviceIds.includes(target.peerDeviceId) || !sameTemporaryScope(target.temporaryRoom, room) ||
-            target.bootstrapRole !== undefined || target.bootstrapOriginDigest !== undefined)) return unavailable;
-    } else if (scope.targets.some(target => target.temporaryRoom !== undefined)) return unavailable;
+            target.bootstrapRole !== undefined || target.bootstrapOriginDigest !== undefined ||
+            (target.siblingRole !== undefined && !['initiator', 'receiver'].includes(target.siblingRole)))) return unavailable;
+    } else if (scope.targets.some(target => target.temporaryRoom !== undefined || target.siblingRole !== undefined)) return unavailable;
     targets.sort((left, right) => left.peerDeviceId < right.peerDeviceId ? -1 : 1);
 
     const key = [profileId, peerId, messageId].join('.');
@@ -228,9 +232,9 @@ function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTe
     else if (standbyDigest !== undefined) setHash.update('pawtalk-friends-standby-text-v1\0');
     else if (addressed) setHash.update('pawtalk-friends-alternate-text-v1\0');
     const setDigest = setHash.update(JSON.stringify([localDeviceId, rosterHead,
-      targets.map(({ peerDeviceId, pin, routeBinding }) => [
+      targets.map(({ peerDeviceId, pin, routeBinding, siblingRole }) => [
         peerDeviceId, pin, routeBinding.digest,
-        routeBinding.sendRevision, routeBinding.receiveRevision,
+        routeBinding.sendRevision, routeBinding.receiveRevision, ...(siblingRole ? [siblingRole] : []),
       ])])).digest();
     const packets = targets.map(target => {
       // The logical message ID remains unchanged inside each authenticated
@@ -261,7 +265,7 @@ function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTe
           const bind = createDMSignalBinding({ api, local: { ...local, registrationId: await registration },
             peer: { profileId: peerId, deviceId: packet.peerDeviceId, publicKey: packet.publicKey },
             continueExistingSession: packet.continueExistingSession && !packet.bootstrap });
-          const signal = bind(tx);
+          const signal = bind(packet.siblingRole ? temporarySiblingSignalState(tx, packet.temporaryRoom, packet.routeBinding.digest) : tx);
           if (packet.bootstrap?.bundle) {
             await signal.prepareSession(packet.bootstrap.bundle);
             const wire = await signal.encryptMessage(address, plaintext, options);
@@ -336,29 +340,54 @@ function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTe
       if (retryExpired && typeof content !== 'string') {
         throw new DirectOutboxAuthorityLost();
       }
+      const missing = [];
+      let blockedBootstrap = false;
+      let registration;
       for (const packet of packets) {
-        if ((!packet.bootstrapOriginDigest && packet.bootstrapRole !== 'initiator') || !scope.route) continue;
+        if (packet.siblingRole === 'receiver') {
+          registration ??= await readDMLocalSignalRegistration(tx, local);
+          const bind = createDMSignalBinding({ api, local: { ...local, registrationId: registration },
+            peer: { profileId: peerId, deviceId: packet.peerDeviceId, publicKey: packet.publicKey } });
+          if (!await bind(temporarySiblingSignalState(tx, packet.temporaryRoom, packet.routeBinding.digest)).hasCurrentSession()) blockedBootstrap = true;
+        }
+        const temporaryBootstrap = packet.siblingRole === 'initiator';
+        const route = temporaryBootstrap ? packet.temporaryRoom : scope.route;
+        if ((!temporaryBootstrap && !packet.bootstrapOriginDigest && packet.bootstrapRole !== 'initiator') || !route) continue;
         const digest = packet.bootstrapOriginDigest ?? packet.routeBinding.digest;
         const progress = await readSiblingBootstrapProgress(tx, { profileId, deviceId: localDeviceId, peerProfileId: peerId,
-          peerDeviceId: packet.peerDeviceId, digest, generationId: scope.route.generationId, nowMs: now });
+          peerDeviceId: packet.peerDeviceId, digest, generationId: route.generationId, nowMs: now });
         if (retryExpired) {
           if (progress !== 'confirmed') throw new DirectOutboxAuthorityLost();
           continue;
         }
         if (progress === recoveryRequired.status || (packet.bootstrapOriginDigest && progress !== 'confirmed')) {
           commitBefore = packet.expiresAtMs;
+          if (temporaryBootstrap) return temporaryDevicesUnavailable;
           onAlternateAnchor?.(packet.routeBinding.digest);
           return recoveryRequired;
         }
         if (packet.bootstrapOriginDigest) continue;
-        const bootstrap = await readSiblingBootstrap(tx, { api, profileId, digest, route: scope.route, peerProfileId: peerId,
+        const bootstrap = await readSiblingBootstrap(tx, { api, profileId, digest, route, peerProfileId: peerId,
           peerDeviceId: packet.peerDeviceId, peerRosterHead: rosterHead, pin: packet.pin, nowMs: now });
+        if (temporaryBootstrap && progress !== 'confirmed') {
+          if (!bootstrap) {
+            missing.push(Object.freeze({ peerDeviceId: packet.peerDeviceId, pin: packet.pin, routeBinding: packet.routeBinding,
+              temporaryRoom: packet.temporaryRoom, expiresAtMs: packet.expiresAtMs }));
+            continue;
+          }
+          if (!bootstrap.bundle && bootstrap.messageId !== messageId) blockedBootstrap = true;
+        }
         if (addressed && progress !== 'confirmed' && !bootstrap?.bundle && bootstrap?.messageId !== messageId) {
           throw new DirectOutboxAuthorityLost();
         }
         if (!bootstrap || (!bootstrap.bundle && bootstrap.messageId !== messageId)) continue;
         packet.bootstrap = bootstrap;
-        packet.address.envelopeId = siblingBootstrapEnvelopeId({ digest, generationId: scope.route.generationId, ...packet.address });
+        packet.address.envelopeId = siblingBootstrapEnvelopeId({ digest, generationId: route.generationId, ...packet.address });
+      }
+      if (blockedBootstrap || missing.length) {
+        commitBefore = Math.min(...packets.map(packet => packet.expiresAtMs));
+        if (!blockedBootstrap) onMissingBootstrap?.(missing);
+        return temporaryDevicesUnavailable;
       }
       const upperExpiry = Math.min(now + textTTL, pending?.expiresAtMs ?? Infinity,
         ...packets.map(packet => Math.min(packet.expiresAtMs, packet.bootstrap?.expiresAtMs ?? Infinity)));
@@ -429,12 +458,21 @@ function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTe
       : value === intent[key]);
   }
 
-  function strictStage(request, pending) {
+  async function strictStage(request, pending) {
     const { store, profileId, peerId, expectedPairRevision, friendSinceMs, signal, requireCurrent, temporaryRoom } = request;
-    return withTextRecipients({ storage: store, profileId, peerId, expectedPairRevision, friendSinceMs, signal, requireCurrent,
+    const input = { storage: store, profileId, peerId, expectedPairRevision, friendSinceMs, signal, requireCurrent,
       ...(temporaryRoom && { temporaryRoom }),
-      ...(pending && { acceptRoster: roster => matchesPendingRoster(pending, roster) }) },
-    scope => stageRecipientSet({ ...request, pending }, scope));
+      ...(pending && { acceptRoster: roster => matchesPendingRoster(pending, roster) }) };
+    let missing;
+    const result = await withTextRecipients(input, scope => stageRecipientSet({ ...request, pending }, scope, targets => { missing = targets; }));
+    if (!result || !missing || !prepareTemporarySiblingBootstrap) return result;
+    // Both the network and the independent bootstrap record writer run only
+    // after the exact cohort's current roster and room gates have released.
+    for (const target of missing) {
+      if (signal?.aborted || requireCurrent() !== true ||
+          !await prepareTemporarySiblingBootstrap({ storage: store, profileId, peerId, target, signal, requireCurrent })) return temporaryDevicesUnavailable;
+    }
+    return withTextRecipients(input, scope => stageRecipientSet({ ...request, pending }, scope));
   }
 
   async function savePending({ store, profileId, peerId, expectedPairRevision, friendSinceMs, signal, requireCurrent, messageId, text, onAlternateAnchor }) {
@@ -596,6 +634,7 @@ function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTe
       localOnly: true });
     if (!route) return unavailable;
     try {
+      if (temporaryRoute && route.context.kind === 'temporary-sibling') return temporaryDevicesUnavailable;
       if (target && route.routeBinding.digest !== target.digest) return unavailable;
       const publicKey = readPin(api, route.pin);
       if (!publicKey) return unavailable;

@@ -14,6 +14,7 @@ const { createFriendsRelayProposalReceiver } = require('./friends-relay-route-pr
 const { nativeInteractiveScope } = require('./friends-native-interactive-scope.cjs');
 const { validateFriendsInteractiveJournalLimits } = require('./friends-interactive-journal.cjs');
 const { siblingBootstrapEnvelopeId } = require('./friends-sibling-bootstrap-id.cjs');
+const { temporarySiblingSignalState } = require('./friends-temporary-sibling-signal.cjs');
 
 const isId = value => typeof value === 'string' && value.length === 64 && !/[^a-f0-9]/.test(value);
 const isTime = value => Number.isSafeInteger(value) && value > 0;
@@ -49,7 +50,7 @@ function bindDirectCrypto(tx, binding, { types, bootstrap, current, continueExis
       // with their saved receipt. Never decrypt a second packet for this consent.
       throw new DMSignalPacketRejected('Friends sibling Signal bootstrap was already saved');
     }
-    const plaintext = await binding.decryptMessage(target, packet);
+    const plaintext = await binding.decryptMessage(target, packet, { requireFreshSession: temporary });
     let accepted = false;
     try {
       if (!current() || !Buffer.isBuffer(plaintext) || plaintext.length > 64 * 1024 ||
@@ -228,6 +229,8 @@ function createNativeFriendsDirectInbox({ api, devices, acquireRoute, subscribeR
             !isTime(routeBinding.sendRevision) || !isTime(routeBinding.receiveRevision) ||
             (expectedRouteBinding && !sameBinding(routeBinding, expectedRouteBinding)))) ||
           typeof lease.requireCurrent !== 'function' || typeof lease.withCurrent !== 'function' || !current()) return null;
+      const temporarySibling = temporary && context.kind === 'temporary-sibling';
+      if (temporarySibling && !['initiator', 'receiver'].includes(context.siblingRole)) return null;
       let receiptRoute;
       try {
         receiptRoute = readAuthenticatedDirectMailboxRoute(mailbox, profileId, deviceId, 'send');
@@ -244,7 +247,8 @@ function createNativeFriendsDirectInbox({ api, devices, acquireRoute, subscribeR
         peer: { profileId: peerProfileId, deviceId: peerDeviceId, publicKey } });
       const types = api.CiphertextMessageType;
       let bootstrap;
-      if (!temporary && context.kind === 'sibling' && lease.bootstrapRole === 'receiver' && isId(route.generationId) &&
+      if (((!temporary && context.kind === 'sibling' && lease.bootstrapRole === 'receiver') ||
+          (temporarySibling && context.siblingRole === 'receiver')) && isId(route.generationId) &&
           isId(lease.routeBinding?.digest)) {
         const exactAddress = { senderProfileId: peerProfileId, senderDeviceId: peerDeviceId,
           recipientProfileId: profileId, recipientDeviceId: deviceId };
@@ -257,7 +261,9 @@ function createNativeFriendsDirectInbox({ api, devices, acquireRoute, subscribeR
       }
       const continueExistingSession = !temporary && !bootstrap && !lease.standby && context.kind === undefined && context.direction === 'outgoing' &&
         lease.continueExistingSession === true && isId(context.episodeId) && Number.isSafeInteger(types.PreKey);
-      const storage = store.delivery(tx => bindDirectCrypto(tx, bind(tx), { types, bootstrap, current, continueExistingSession, temporary }));
+      const storage = store.delivery(tx => bindDirectCrypto(tx,
+        bind(temporarySibling ? temporarySiblingSignalState(tx, room, routeBinding.digest) : tx),
+        { types, bootstrap, current, continueExistingSession, temporary }));
       const attachment = !temporary && !bootstrap && attachments?.({ lease, profileId, peerId: peerProfileId, deviceId, peerDeviceId, signal,
         requireCurrent: current });
       const events = temporary || bootstrap ? null : bindInteractive(interactivePolicy, lease, { ...address, envelopeId }, storage, current);

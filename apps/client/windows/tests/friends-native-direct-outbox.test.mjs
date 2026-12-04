@@ -13,6 +13,7 @@ import pairStore from '../electron/friends-pair-store.cjs';
 import identity from '../electron/friends-root-public.cjs';
 import binding from '../electron/dm-signal-binding.cjs';
 import transactional from '../electron/dm-transactional-state.cjs';
+import { temporarySiblingSignalState } from '../electron/friends-temporary-sibling-signal.cjs';
 
 const { createNativeFriendsDirectOutbox, readTemporaryTextPacketBindingFromTransaction } = directOutbox;
 const { listStagedOutgoingDMText, readStagedOutgoingDMTextFromTransaction, readOutgoingDMTextEvidenceFromTransaction } = outgoingText;
@@ -595,6 +596,47 @@ test('strict temporary staging preserves an incomplete draft and rolls back a fa
   assert.deepEqual(await f.readSession(), Buffer.of(7));
   assert.equal(await f.db.transaction(tx => tx.readOutgoingHistory({ profileId, peerId, messageId, nowMs: f.state.time })), null);
   assert.equal(f.acquireRoute.mock.callCount(), 0);
+});
+
+test('a temporary sibling without an authorized prekey leaves the entire cohort unstaged', async t => {
+  const f = await fixture(t, { multi: true, temporary: true });
+  const sibling = { ...f.guardedSet.targets[1], siblingRole: 'initiator' };
+  f.guardedSet.targets[1] = sibling;
+  const prepareTemporarySiblingBootstrap = t.mock.fn(async ({ target, requireCurrent }) => {
+    assert.equal(f.guardedSet.requireCurrent(), false, 'release the cohort writer before any key lookup');
+    assert.equal(requireCurrent(), true);
+    assert.deepEqual(target, { peerDeviceId: sibling.peerDeviceId, temporaryRoom, routeBinding: sibling.routeBinding,
+      pin: sibling.pin, expiresAtMs: sibling.expiresAtMs });
+    return false;
+  });
+  const port = createNativeFriendsDirectOutbox({ ...f.deps, withTextRecipients: f.guarded, prepareTemporarySiblingBootstrap });
+  assert.deepEqual(await port.stage({ ...f.input, temporaryRoom }), { status: 'temporary-devices-unavailable' });
+  assert.equal(prepareTemporarySiblingBootstrap.mock.callCount(), 1);
+  assert.equal(f.encryptions(), 0);
+  assert.deepEqual((await listCopies(f)).items, []);
+  assert.deepEqual(await f.readSession(), Buffer.of(7));
+
+  f.guardedSet.targets[1] = { ...sibling, siblingRole: 'receiver' };
+  assert.deepEqual(await port.stage({ ...f.input, temporaryRoom }), { status: 'temporary-devices-unavailable' });
+  assert.equal(prepareTemporarySiblingBootstrap.mock.callCount(), 1, 'a receiver waits for its peer’s PreKey packet');
+  assert.equal(f.encryptions(), 0);
+  assert.deepEqual((await listCopies(f)).items, []);
+});
+
+test('temporary sibling ratchet storage does not read an ordinary or different-generation Signal session', async t => {
+  const f = await fixture(t, { multi: true, temporary: true });
+  const digest = f.guardedSet.targets[1].routeBinding.digest;
+  const siblingKey = sessionFor(siblingId);
+  await f.db.transaction(async tx => {
+    const scoped = temporarySiblingSignalState(tx, temporaryRoom, digest);
+    assert.equal(await scoped.getState('session', siblingKey), null);
+    assert.deepEqual(await scoped.getState('identity-peer', siblingKey), await tx.getState('identity-peer', siblingKey));
+    await scoped.putState('session', siblingKey, Buffer.of(9));
+    assert.deepEqual(await tx.getState('session', siblingKey), Buffer.of(7));
+    assert.deepEqual(await scoped.getState('session', siblingKey), Buffer.of(9));
+    assert.equal(await temporarySiblingSignalState(tx, { ...temporaryRoom, generationId: id('8') }, digest).getState('session', siblingKey), null);
+    assert.equal(await temporarySiblingSignalState(tx, temporaryRoom, id('7')).getState('session', siblingKey), null);
+  });
 });
 
 test('strict text stages and retries two independently addressed packets as one logical message', async t => {

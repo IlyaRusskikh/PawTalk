@@ -34,6 +34,7 @@ const { registerTemporaryFriendsOwnDeviceSyncIPC } = require('./friends-temporar
 const { registerTemporaryFriendsRelationshipIPC } = require('./friends-temporary-relationship-ipc.cjs');
 const { createNativeTemporarySiblingConsent } = require('./friends-native-temporary-sibling-consent.cjs');
 const { createTemporarySiblingDispatcher } = require('./friends-temporary-sibling-dispatch.cjs');
+const { createNativeTemporarySiblingSignalBootstrap, publishTemporarySiblingSignalPreKey } = require('./friends-temporary-sibling-signal.cjs');
 const { createFriendsOwnDeviceRelayRuntime } = require('./friends-own-device-relay-runtime.cjs');
 const { createFriendsOwnPresenceProvider } = require('./presence/friends-own-presence-provider.cjs');
 const { createFriendsPresenceActivity } = require('./presence/friends-presence-activity.cjs');
@@ -216,10 +217,17 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
   const temporaryDirect = enableTemporaryFirstContact && direct && createNativeTemporaryDirectRoute({ ...nativeContext, membership: membershipClient });
   const temporarySibling = temporaryDirect && nativeSignal?.ownDeviceSync &&
     createNativeTemporarySiblingConsent({ ...nativeContext, membership: membershipClient, temporaryDirect });
+  const prepareTemporarySiblingBootstrap = temporarySibling ? createNativeTemporarySiblingSignalBootstrap({
+    api: nativeSignal.api, acquireRoute: temporaryDirect.acquireRoute,
+  }) : undefined;
+  const publishTemporarySiblingPreKey = temporarySibling ? scope => publishTemporarySiblingSignalPreKey({
+    ...nativeContext, membership: membershipClient, ...scope, lifetimeMs: nativeSignal.ordinaryPreKeys.lifetimeMs,
+    slots: nativeSignal.ordinaryPreKeys.pairsPerRelay,
+  }) : undefined;
   const temporaryDelivery = temporaryDirect && bindTemporaryFriendsDelivery({ primary: { ...direct, ...messaging },
     temporary: createNativeFriendsDirectOutbox({ api: nativeSignal.api, devices: relayDevice,
       acquireRoute: temporaryDirect.acquireRoute, withTextRecipients: temporaryDirect.withTextRecipients,
-      requireCompleteTextRoster: true, textTTL: nativeSignal.directTextTTL, temporaryRoute: true }),
+      requireCompleteTextRoster: true, textTTL: nativeSignal.directTextTTL, temporaryRoute: true, prepareTemporarySiblingBootstrap }),
     temporaryInbox: createTemporaryFriendsDirectInbox({ api: nativeSignal.api, devices: relayDevice, acquireRoute: temporaryDirect.acquireRoute }),
   });
   const openAlternateConsentReceiver = () =>
@@ -232,6 +240,7 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
     ...(enableTemporaryFirstContact && { temporaryConsent: createNativeTemporaryFriendsConsent({ ...nativeContext, membership: membershipClient }) }),
     ...(temporarySibling && { openTemporarySiblingDispatcher: createTemporarySiblingDispatcher({
       identity, devices: relayDevice, rosters: rosterReader, sibling: temporarySibling,
+      publishReceiverPreKey: publishTemporarySiblingPreKey,
     }) }),
     ...(typeof direct?.standbyText?.stage === 'function' && { stageStandby(input) {
       const { target, ...scope } = input;

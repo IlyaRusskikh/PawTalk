@@ -4,9 +4,10 @@ const { listTemporaryConsentsFromTransaction, readCurrentTemporaryConsentFromTra
 const { listCurrentTemporarySiblingRoutesFromTransaction } = require('./friends-temporary-sibling-route-store.cjs');
 const { installVerifiedTemporarySiblingRelationship } = require('./friends-relationship-proof.cjs');
 
-function createTemporarySiblingDispatcher({ identity, devices, rosters, sibling, clock = Date.now }) {
+function createTemporarySiblingDispatcher({ identity, devices, rosters, sibling, publishReceiverPreKey, clock = Date.now }) {
   return ({ storage, profileId, signal, requireCurrent }) => {
     let after = '';
+    let publishedRoom = '';
     const live = () => !signal.aborted && requireCurrent() === true;
 
     async function poll() {
@@ -28,6 +29,17 @@ function createTemporarySiblingDispatcher({ identity, devices, rosters, sibling,
         return { entries, installed };
       });
       if (!current || !live()) return false;
+      if (publishReceiverPreKey) {
+        const rooms = [...new Map(current.installed.filter(route => route.siblingRole === 'receiver')
+          .map(route => [route.temporaryRoom.generationId, route])).entries()].sort(([a], [b]) => a < b ? -1 : 1);
+        const selected = rooms.find(([generationId]) => generationId > publishedRoom) ?? rooms[0];
+        if (selected) {
+          const [generationId, route] = selected;
+          publishedRoom = generationId;
+          await publishReceiverPreKey({ storage, profileId, deviceId: local.deviceId, signal, requireCurrent: live,
+            temporaryRoom: route.temporaryRoom, rosterHead: route.rosterHeads.localRosterHead });
+        }
+      }
       const targets = new Map();
       for (const { job, binding, rosterHeads } of current.entries) {
         if (!live()) return false;

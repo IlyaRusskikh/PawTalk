@@ -2865,6 +2865,21 @@ for (const mode of ['unseen roster', 'stale roster', 'device absent from stale r
   assert.equal(readNativeTemporarySiblingConsent(candidate), null);
   const installed = await pair.readPair(own.profileId, peerProfileId);
   assert.equal(acceptedFriendsEpisode(installed.pair, own.profileId, peerProfileId), episodeId);
+  const { createTemporarySiblingDispatcher } = await import('../electron/friends-temporary-sibling-dispatch.cjs');
+  const publications = [];
+  let dispatchCurrent = true;
+  const dispatcher = createTemporarySiblingDispatcher({ identity: { get: () => ({ profileId: own.profileId, profileKey: own.root }) },
+    devices: nativeDevices, rosters, sibling: { request: () => assert.fail('receiver should not originate its own sibling offer') }, clock,
+    publishReceiverPreKey(input) {
+      assert.equal(input.requireCurrent(), true);
+      publications.push([input.profileId, input.deviceId, input.temporaryRoom.generationId, input.rosterHead]);
+      return publications.length > 1;
+    } })({ storage, profileId: own.profileId, signal, requireCurrent: () => dispatchCurrent });
+  await dispatcher.poll();
+  await dispatcher.poll();
+  dispatchCurrent = false;
+  await dispatcher.poll();
+  assert.deepEqual(publications, Array.from({ length: 2 }, () => [own.profileId, own.deviceId, room.generationId, brand.rosterHeads.localRosterHead]));
   assert.equal(await storage.transaction(tx => readFirstContactReturnFromTransaction(tx, { localProfileId: own.profileId,
     peerProfileId, localDeviceId: own.deviceId, requestId: requestProof.requestId, direction: 'outgoing' }, at)), null);
   const direct = createNativeTemporaryDirectRoute({ rosters, api, clock, devices: nativeDevices, acquireRoom, membership: {} });
