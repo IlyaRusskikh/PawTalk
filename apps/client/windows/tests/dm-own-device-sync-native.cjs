@@ -231,22 +231,26 @@ async function httpsMailbox(input, context, connect) {
         loseAck = true;
       },
       async reference(expectedEnvelopeId) {
-        if (expectedEnvelopeId) {
-          const recipient = await session('recipient');
-          let cursor = null;
-          for (let scanned = 0; scanned < 48; scanned++) {
-            const page = await recipient.pending(cursor);
+        const recipient = await session('recipient');
+        let cursor = null;
+        let pending;
+        for (let scanned = 0; scanned < 48; scanned++) {
+          const page = await recipient.pending(cursor);
+          if (expectedEnvelopeId) {
             const found = page.items.find(item => item.address.envelopeId === expectedEnvelopeId);
             if (found) return found;
-            assert.ok(page.nextCursor && page.nextCursor !== cursor, 'own-device reference did not appear in the exact scoped queue');
-            cursor = page.nextCursor;
+          } else if (page.items.length) {
+            assert.equal(page.items.length + Number(pending !== undefined), 1, 'expected exactly one pending own-device packet');
+            pending = page.items[0];
           }
-          assert.fail('own-device fixture queue did not converge');
+          if (page.nextCursor === null) {
+            assert.ok(pending, 'own-device reference did not appear in the exact scoped queue');
+            return pending;
+          }
+          assert.notEqual(page.nextCursor, cursor, 'own-device fixture queue cursor did not advance');
+          cursor = page.nextCursor;
         }
-        const { items, nextCursor } = await (await session('recipient')).pending();
-        assert.equal(items.length, 1);
-        assert.equal(nextCursor, null);
-        return items[0];
+        assert.fail('own-device fixture queue did not converge');
       },
       close() { for (const item of sessions.values()) item.close(); },
     };
