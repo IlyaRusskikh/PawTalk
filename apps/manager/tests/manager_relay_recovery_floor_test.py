@@ -18,7 +18,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'apps/manager/linux'))
-from pawtalk_manager import controller, native, relay_host_worker, release as recovery, runtime
+from pawtalk_manager import cli, controller, native, relay_host_worker, release as recovery, runtime
 from pawtalk_manager.release import IMAGE
 
 
@@ -366,13 +366,17 @@ class RecoveryFloorTests(unittest.TestCase):
                     self.assertEqual(inspect.call_args.args[0][-1], self.state['image'])
 
     def test_windows_service_child_does_not_ignore_known_activation_in_installed_state(self):
-        (self.control / 'runtime.json').write_text(json.dumps(dict(state=self.state, config={})), encoding='utf-8')
+        selected = self.control / 'runtime.json'
+        installed = self.control / 'installed.json'
         activated = dict(self.state, relayRecoveryActivated=True)
-        (self.control / 'installed.json').write_text(json.dumps(activated), encoding='utf-8')
         with patch.object(native.NativeRuntime, 'verify_image') as verify:
             with patch.object(native.subprocess, 'Popen') as spawn:
-                with self.assertRaisesRegex(ValueError, 'Missing Relay recovery floor'):
-                    native.serve(self.root)
+                for actual, recorded in ((self.state, activated), (activated, self.state)):
+                    selected.write_text(json.dumps(dict(state=actual, config={})), encoding='utf-8')
+                    installed.write_text(json.dumps(recorded), encoding='utf-8')
+                    for launch in (native.check_windows_community_start, native.serve):
+                        with self.assertRaisesRegex(ValueError, 'Missing Relay recovery floor'):
+                            launch(self.root)
                 verify.assert_not_called()
                 spawn.assert_not_called()
 
@@ -393,6 +397,39 @@ class RecoveryFloorTests(unittest.TestCase):
                 verify.assert_not_called()
                 spawn.assert_not_called()
 
+    def test_windows_read_only_start_preflight_checks_the_actual_child_selection(self):
+        state = dict(self.state, version='1.2.3')
+        selected = self.control / 'runtime.json'
+        selected.write_text(json.dumps(dict(state=state, config={})), encoding='utf-8')
+        marker = self.control / recovery.RELAY_DENY_POLICY_MARKER
+        marker.write_bytes(b'retained policy')
+        self.write_floor(protocol=2)
+        server = native.NativeRuntime(self.root).binary(state)
+        server.parent.mkdir(parents=True)
+        server.write_bytes(b'qualified fixture image')
+        receipt = server.parent / 'verified.json'
+        receipt.write_text(json.dumps({'sha256': self.archive,
+            'files': {server.name: hashlib.sha256(server.read_bytes()).hexdigest()}}), encoding='utf-8')
+        protected = (self.floor, marker, selected, server, receipt)
+        before = [file.read_bytes() for file in protected]
+        command = ['--root', str(self.root), 'check-windows-community-start']
+
+        with (patch.object(cli, 'WINDOWS', True),
+              patch.object(cli, 'protect') as protect,
+              patch.object(cli, 'lock') as lock,
+              patch.object(native.subprocess, 'Popen') as spawn,
+              patch.object(recovery, 'RELAY_RECOVERY_ARTIFACTS', {'windows': {self.archive: 3}})):
+            self.assertEqual(cli.main(command), 0)
+            self.assertEqual([file.read_bytes() for file in protected], before)
+            protect.assert_not_called()
+            lock.assert_not_called()
+            spawn.assert_not_called()
+            server.write_bytes(b'changed fixture image')
+            for check in (native.check_windows_community_start, native.serve):
+                with self.assertRaisesRegex(ValueError, 'Installed Server files changed'):
+                    check(self.root)
+            spawn.assert_not_called()
+
     def test_retained_policy_fences_compose_and_windows_before_launch(self):
         selected = self.control / 'runtime.json'
         selected.write_text(json.dumps(dict(state=self.state, config={})), encoding='utf-8')
@@ -410,6 +447,7 @@ class RecoveryFloorTests(unittest.TestCase):
                     if floor is not None:
                         self.write_floor(protocol=floor)
                     for launch in (lambda: windows.prepare(self.state, {}), lambda: native.serve(self.root),
+                                   lambda: native.check_windows_community_start(self.root),
                                    lambda: compose.start(self.state, {}), lambda: compose.compose(self.state, {}, 'restart', 'server')):
                         with self.assertRaisesRegex(ValueError, error):
                             launch()

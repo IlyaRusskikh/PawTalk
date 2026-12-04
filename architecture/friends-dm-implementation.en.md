@@ -733,3 +733,7 @@ A participant can request admission from **Server settings → Server access** f
 ## Temporary route replacement verification
 
 The Windows Electron integration exercised both approval orders against the Go Relay over pinned HTTPS. After the Relay committed the second vote and its reply was lost, the client reopened its protected database and recovered the same approved replacement route. New delivery established a fresh Signal session. The old queued packet stayed closed, and its stored receipt remained unchanged.
+
+## Windows Community start after Relay recovery
+
+When the Windows Manager finds retained Relay recovery evidence, it checks the saved Community launch plan and verifies the selected Server artifact through the shipped controller before requesting SCM Start. It also checks that SCM names the current host executable and installation root. The service verifies the launch plan again on entry. The isolated Windows checks covered a compatible Community plan and rejected changed images, a missing compatibility floor and ambiguous state. Installed SCM verification remains open.

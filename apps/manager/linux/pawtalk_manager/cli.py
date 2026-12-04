@@ -2211,6 +2211,7 @@ def arguments(argv):
     invitation.add_argument('--url',action='store_true')
     for name in ['status','doctor','logs','periodic','health','run-server','setup','tui','start']:
         sub.add_parser(name)
+    sub.add_parser('check-windows-community-start')
     recovered = sub.add_parser('run-recovered-community')
     recovered.add_argument('operation')
     recovered.add_argument('fence_handle')
@@ -2571,6 +2572,14 @@ def main(argv=None):
         print('PawTalk manager protocol 1 OK')
         return 0
     try:
+        if args.command == 'check-windows-community-start':
+            if not WINDOWS:
+                raise ValueError('Windows service operation')
+            # The Go host holds registration; the caller can hold the
+            # operation lock. This child only reads the current launch plan.
+            from .native import check_windows_community_start
+            check_windows_community_start(args.root)
+            return 0
         if args.command in ('run-server', 'run-recovered-community'):
             if not WINDOWS:
                 raise ValueError('Windows service operation')

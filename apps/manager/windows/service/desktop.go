@@ -144,9 +144,14 @@ func desktopBroker(pipe, token, root string) error {
 		handle := func() {
 			result := map[string]any{"id": request.ID}
 			if request.Action == "start" || request.Action == "stop" {
-				if control(request.Action+"-server", root) != nil {
+				switch err := control(request.Action+"-server", root); {
+				case errors.Is(err, errWindowsCommunityStartTimeout):
+					result["error"] = "relayStartTimeout"
+				case errors.Is(err, errWindowsCommunityStartUnverified):
+					result["error"] = "relayStartUnverified"
+				case err != nil:
 					result["error"] = "service"
-				} else {
+				default:
 					result["value"] = true
 				}
 			} else {

@@ -722,8 +722,7 @@ class NativeRuntime:
         raise ValueError('Unsupported native operation')
 
 
-def serve(root):
-    """Service child; the stable SCM host owns a kill-on-close process job."""
+def _ordinary_community_start_plan(root):
     runtime = NativeRuntime(root)
     control = runtime.control
     selected = json.loads((control/'runtime.json').read_text())
@@ -732,7 +731,18 @@ def serve(root):
     if 'relayRoomRestoreOperation' in state or 'volume' in state and state['volume'] != state.get('project'):
         runtime.check_relay_candidate_selection(state)
     runtime.verify_image(state)
-    return _serve_native(runtime, nullcontext((state, runtime.env(state, config), {})))
+    return runtime, state, runtime.env(state, config)
+
+
+def check_windows_community_start(root):
+    """Validate the exact ordinary service launch without opening or changing it."""
+    _ordinary_community_start_plan(root)
+
+
+def serve(root):
+    """Service child; the stable SCM host owns a kill-on-close process job."""
+    runtime, state, environment = _ordinary_community_start_plan(root)
+    return _serve_native(runtime, nullcontext((state, environment, {})))
 
 
 @contextmanager

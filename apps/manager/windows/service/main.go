@@ -45,6 +45,11 @@ func executable() string {
 	return p
 }
 func base() string { return filepath.Dir(executable()) }
+
+func windowsManagerBootstrapScript() string {
+	return filepath.Join(base(), "bootstrap", "manager", "pawtalkctl")
+}
+
 func defaultRoot() string {
 	programData, e := windows.KnownFolderPath(windows.FOLDERID_ProgramData, 0)
 	if e != nil {
@@ -99,9 +104,19 @@ func windowsManagerSelfTest(script string) bool {
 var errWindowsManagerPointerFenced = errors.New("retained Relay recovery evidence requires the installed Windows Manager")
 
 func requireWindowsManagerPointerSelection(root string) error {
+	found, err := windowsRetainedRelayRecoveryEvidence(root)
+	if err != nil {
+		return err
+	}
+	if found {
+		return errWindowsManagerPointerFenced
+	}
+	return nil
+}
+
+func windowsRetainedRelayRecoveryEvidence(root string) (bool, error) {
 	control := filepath.Join(root, "var", "lib", "pawtalk-manager")
-	// Match release.has_relay_recovery_evidence in the Python Manager. The presence
-	// of any one entry blocks fallback even if its contents are unreadable.
+	// Match release.has_relay_recovery_evidence in the Python Manager.
 	for _, name := range []string{
 		"relay-deny-policy-activated-v1.json",
 		"relay-deny-policy-v1.json",
@@ -112,12 +127,12 @@ func requireWindowsManagerPointerSelection(root string) error {
 		"relay-restore-receipt.json",
 	} {
 		if _, err := os.Lstat(filepath.Join(control, name)); err == nil {
-			return errWindowsManagerPointerFenced
+			return true, nil
 		} else if !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("check retained Relay recovery evidence: %w", err)
+			return false, fmt.Errorf("check retained Relay recovery evidence: %w", err)
 		}
 	}
-	return nil
+	return false, nil
 }
 
 func selectWindowsManagerRuntime(root string, selfTest func(string) bool) (string, error) {
@@ -127,7 +142,7 @@ func selectWindowsManagerRuntime(root string, selfTest func(string) bool) (strin
 	script, e := pointer(root, "current")
 	if os.IsNotExist(e) {
 		if _, err := os.Stat(filepath.Join(root, "var", "lib", "pawtalk-manager", "installed.json")); os.IsNotExist(err) {
-			return filepath.Join(base(), "bootstrap", "manager", "pawtalkctl"), nil
+			return windowsManagerBootstrapScript(), nil
 		}
 	}
 	if e == nil && selfTest(script) {
@@ -190,7 +205,7 @@ func launchWithServerFence(ctx context.Context, root string, args []string, job 
 	// Windows updates replace it through the verified installer; a historical
 	// shared bundle must not silently put the old settings/update policy back.
 	if bootstrapCommand(args) {
-		script, e = filepath.Join(base(), "bootstrap", "manager", "pawtalkctl"), nil
+		script, e = windowsManagerBootstrapScript(), nil
 	} else {
 		script, e = selected(root)
 	}
@@ -448,6 +463,7 @@ func control(action, root string) (result error) {
 		return errors.New("invalid service operation")
 	}
 	kind := pieces[1]
+	var checkedCommunityStart bool
 	if kind == "server" {
 		switch pieces[0] {
 		case "install", "start", "stop", "uninstall":
@@ -467,6 +483,12 @@ func control(action, root string) (result error) {
 			defer func() { result = errors.Join(result, registration.close()) }()
 			if err := requireWindowsOrdinaryServerAdmission(root); err != nil {
 				return errors.Join(errWindowsRelayManagedControl, err)
+			}
+			if pieces[0] == "start" {
+				checkedCommunityStart, err = prepareWindowsOrdinaryServerStart(root, windowsCommunityStartPreflight)
+				if err != nil {
+					return err
+				}
 			}
 		}
 	}
@@ -548,6 +570,21 @@ func control(action, root string) (result error) {
 		}
 		return nil
 	case "start":
+		if checkedCommunityStart {
+			// Preflight only authorizes the current host's controller. Confirm
+			// SCM would run that host for this root before changing the service.
+			config, err := s.Config()
+			if err != nil {
+				return errors.Join(errWindowsCommunityStartUnverified, err)
+			}
+			absoluteRoot, err := filepath.Abs(root)
+			if err != nil {
+				return err
+			}
+			if err := verifyWindowsServerSCMRegistration(config, executable(), absoluteRoot); err != nil {
+				return errors.Join(errWindowsCommunityStartUnverified, err)
+			}
+		}
 		if err := windows.ChangeServiceConfig(s.Handle, windows.SERVICE_NO_CHANGE, windows.SERVICE_AUTO_START, windows.SERVICE_NO_CHANGE, nil, nil, nil, nil, nil, nil, nil); err != nil {
 			return err
 		}
