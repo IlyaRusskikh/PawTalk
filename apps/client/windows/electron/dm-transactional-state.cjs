@@ -570,25 +570,30 @@ function openTransaction(connection, profileId) {
     return { head, inboxHead, cleared, base };
   }
 
-  function readOrdinaryTimeline(timeline, owner, peerId, options) {
-    const { cursor, limit, nowMs, includeReceivedAt, localOnly, downloadPair } = options;
+  async function readOrdinaryTimelineIndex({ head, cleared, base }, owner, peerId, cursor, limit) {
     const before = cursor?.before ?? '';
+    if (base === null) {
+      if (before === '') return null;
+      throw new Error('Invalid DM timeline head');
+    }
+    const highest = before === '' ? head : sequenceNumber(before) - 1;
+    if (highest < cleared || highest > head) throw new Error('Invalid DM timeline range');
+    const count = Math.min(limit + 1, highest - cleared);
+    const rows = count > 0 ? await listTimelineRows(owner, peerId, before, highest, count) : [];
+    const nextCursor = rows.length > limit ? { phase: 'timeline', before: rows[limit - 1][0] }
+      : cleared > 0 ? null : base === 0 ? { phase: 'legacy', before: '' }
+      : { phase: 'recent', before: sequenceSuffix(sequenceNumber(base + 1)) };
+    return { rows: rows.slice(0, limit), nextCursor };
+  }
+
+  function readOrdinaryTimeline(timeline, owner, peerId, options) {
+    const { cursor, limit } = options;
     return run(async () => {
-      const { head, inboxHead, cleared, base } = await readTimelineBounds(timeline);
-      if (base === null) {
-        if (before === '') return null;
-        throw new Error('Invalid DM timeline head');
-      }
-      const highest = before === '' ? head : sequenceNumber(before) - 1;
-      if (highest < cleared || highest > head) throw new Error('Invalid DM timeline range');
-      const count = Math.min(limit + 1, highest - cleared);
-      const rows = count > 0 ? await listTimelineRows(owner, peerId, before, highest, count) : [];
-      const { items, coverage } = await projectTimelineRows(rows.slice(0, limit), timeline, owner, peerId,
-        { base, inboxHead, nowMs, includeReceivedAt, localOnly, downloadPair });
-      const nextCursor = rows.length > limit ? { phase: 'timeline', before: rows[limit - 1][0] }
-        : cleared > 0 ? null : base === 0 ? { phase: 'legacy', before: '' }
-        : { phase: 'recent', before: sequenceSuffix(sequenceNumber(base + 1)) };
-      return { items, coverage, nextCursor };
+      const bounds = await readTimelineBounds(timeline);
+      const page = await readOrdinaryTimelineIndex(bounds, owner, peerId, cursor, limit);
+      if (page === null) return null;
+      const { items, coverage } = await projectTimelineRows(page.rows, timeline, owner, peerId, { ...options, ...bounds });
+      return { items, coverage, nextCursor: page.nextCursor };
     });
   }
 
@@ -599,56 +604,104 @@ function openTransaction(connection, profileId) {
     return sequenceSuffix(time) + importedReference(outgoing ? 'outgoing' : 'incoming', item.messageId);
   }
 
-  // Only conversations with an archive use this overlay. Each pass scans the
-  // existing indexes in short batches and holds at most two display pages of
-  // projections, even when the ordinary conversation later grows.
+  // The archive uses the ordinary history index to choose by original time.
+  // Read canonical bodies for ordering and visibility, then project delivery,
+  // replies, bookmarks and attachments only for the chosen ordinary rows.
   async function readChronologicalTimeline(timeline, owner, peerId, imported, options) {
     const { cursor, limit, includeReceivedAt, mayRead } = options;
     const before = cursor?.before;
-    let candidates = [];
-    function collect(items) {
-      for (const item of items) {
-        const key = chronologicalKey(item);
-        if (before === undefined || key < before) candidates.push({ key, item });
-      }
+    const candidates = [];
+    function collect(key, source) {
+      if ((before !== undefined && key >= before) || (candidates.length > limit && key <= candidates.at(-1).key)) return;
+      candidates.push({ key, ...source });
       candidates.sort((left, right) => left.key < right.key ? 1 : left.key > right.key ? -1 : 0);
-      candidates.length = Math.min(limit + 1, candidates.length);
+      if (candidates.length > limit + 1) candidates.pop();
+    }
+    function requireLive() {
+      if (mayRead && mayRead() !== true) throw new Error('DM chronological history scope retired');
     }
     async function checkpoint() {
       await yieldToEventLoop();
-      if (mayRead && mayRead() !== true) throw new Error('DM chronological history scope retired');
+      requireLive();
     }
+
+    requireLive();
+    const bounds = await run(() => readTimelineBounds(timeline));
+    const incomingAddress = { senderProfileId: peerId, recipientProfileId: owner };
     let ordinaryCursor = null;
     do {
-      if (mayRead && mayRead() !== true) throw new Error('DM chronological history scope retired');
-      const readOptions = { ...options, profileId: owner, peerId, cursor: ordinaryCursor, limit: historyPageLimit, includeReceivedAt: true };
-      const timelinePage = ordinaryCursor === null || ordinaryCursor.phase === 'timeline'
-        ? await readOrdinaryTimeline(timeline, owner, peerId, readOptions) : null;
-      const page = timelinePage ?? await operations.readIncomingHistory(readOptions);
-      collect(page.items);
-      ordinaryCursor = page.nextCursor;
+      requireLive();
+      const indexed = ordinaryCursor === null || ordinaryCursor.phase === 'timeline'
+        ? await run(async () => {
+          const page = await readOrdinaryTimelineIndex(bounds, owner, peerId, ordinaryCursor, historyPageLimit);
+          if (page === null) return null;
+          for (const row of page.rows) {
+            const messageId = row[1].toString('hex', 1);
+            if (row[1][0] === 1) {
+              const record = await read(timeline.outgoing + messageId, maxOutgoingHistoryRecordBytes);
+              if (record === null) {
+                if (await read(timeline.outgoingDeleted + messageId, 32, 32) !== null) continue;
+                throw new Error('Missing outgoing DM timeline reference');
+              }
+              const { sentAtMs } = readOutgoingHistoryRecord(record, owner, peerId);
+              collect(chronologicalKey({ messageId, direction: 'outgoing', sentAtMs }), { row });
+            } else {
+              await readTimelineIncomingSequence(timeline, messageId, bounds);
+              if (await read(timeline.incoming.deleted + messageId, 32, 32)) continue;
+              const content = await read(logicalMessageKey(incomingAddress, messageId), maxTextBytes);
+              if (content === null) throw new Error('Missing incoming DM timeline reference');
+              historyBody(content);
+              const item = { messageId };
+              await readHistoryReceivedAt(timeline.incoming, messageId, item);
+              collect(chronologicalKey(item), { row });
+            }
+          }
+          return page;
+        }) : null;
+      if (indexed) {
+        ordinaryCursor = indexed.nextCursor;
+      } else {
+        const page = await operations.readIncomingHistory({ ...options, profileId: owner, peerId,
+          cursor: ordinaryCursor, limit: historyPageLimit, includeReceivedAt: true });
+        for (const item of page.items) collect(chronologicalKey(item), { item });
+        ordinaryCursor = page.nextCursor;
+      }
       await checkpoint();
     } while (ordinaryCursor !== null);
 
     for (let offset = 0; offset < imported.length; offset += historyPageLimit) {
-      const items = await run(async () => {
-        const rows = [];
+      await run(async () => {
         for (const ref of imported.slice(offset, offset + historyPageLimit)) {
-          const row = await projectImportedHistory(timeline, owner, peerId, importedDirection(ref), ref.slice(1));
-          if (row !== null) rows.push(row);
+          const item = await projectImportedHistory(timeline, owner, peerId, importedDirection(ref), ref.slice(1));
+          if (item !== null) collect(chronologicalKey(item), { item });
         }
-        return rows;
       });
-      collect(items);
       await checkpoint();
     }
-    const items = candidates.slice(0, limit).map(({ item }) => {
-      if (!includeReceivedAt) delete item.receivedAtMs;
-      return item;
+
+    const selected = candidates.slice(0, limit);
+    const rows = selected.flatMap(candidate => candidate.row ? [candidate.row] : []);
+    const projected = rows.length ? await run(async () => {
+      requireLive();
+      return (await projectTimelineRows(rows, timeline, owner, peerId, { ...options, ...bounds })).items;
+    }) : [];
+    requireLive();
+    if (projected.length !== rows.length) throw new Error('Incomplete DM chronological timeline page');
+    let position = 0;
+    const items = selected.map(({ item }) => {
+      const row = item ?? projected[position++];
+      if (!includeReceivedAt) delete row.receivedAtMs;
+      return row;
     });
     const coverage = items.filter(item => item.sequence !== null).map(item => item.sequence).sort((a, b) => b - a);
-    const nextCursor = candidates.length > limit ? { phase: 'chronological', before: candidates[limit - 1].key } : null;
+    const nextCursor = candidates.length > limit ? { phase: 'chronological', before: selected.at(-1).key } : null;
     return { items, coverage, nextCursor };
+  }
+
+  async function readTimelineIncomingSequence(timeline, messageId, { base, inboxHead }) {
+    const sequence = await readSequence(timeline.incoming.order + messageId);
+    if (sequence <= base || sequence > inboxHead) throw new Error('Invalid incoming DM timeline sequence');
+    return sequence;
   }
 
   async function projectTimelineRows(rows, timeline, owner, peerId, { base, inboxHead, nowMs, includeReceivedAt, localOnly, downloadPair }) {
@@ -664,8 +717,7 @@ function openTransaction(connection, profileId) {
         items.push(outgoing);
         continue;
       }
-      const sequence = await readSequence(timeline.incoming.order + messageId);
-      if (sequence <= base || sequence > inboxHead) throw new Error('Invalid incoming DM timeline sequence');
+      const sequence = await readTimelineIncomingSequence(timeline, messageId, { base, inboxHead });
       coverage.push(sequence);
       if (await read(timeline.incoming.deleted + messageId, 32, 32)) continue;
       const content = await read(logicalMessageKey(incomingAddress, messageId), maxTextBytes);

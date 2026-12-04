@@ -317,6 +317,100 @@ test('mixed history paginates by original timestamp while existing ordinary time
     /chronological history scope retired/);
 });
 
+test('an archive scan projects only selected live rows and aborts if access retires during projection', async t => {
+  const open = memoryConnection();
+  const older = open();
+  delete older.listConversationTimeline;
+  const olderStorage = new DMTransactionalState(older, profileId);
+  const scope = { profileId, peerId, nowMs: Date.now() + 60 * 60 * 1_000 };
+  const downloadPair = { pairRevision: 4, friendSinceMs: 90 };
+  const received = { digest: id('9'), receipt: Buffer.of(1) };
+  await olderStorage.transaction(tx => tx.saveIncoming(incoming(id('2')), { ...received, messageId: id('2'), text: 'Older indexed text' }));
+  await olderStorage.close();
+
+  const connection = open();
+  connection.begin();
+  connection.put(`message.${peerId}.${profileId}.${id('1')}`, Buffer.from(JSON.stringify('Unindexed legacy text')), true);
+  connection.commit();
+  connection.listInboxBookmarks = () => [];
+  connection.listOutboxBookmarks = () => [];
+  const originalGet = connection.get;
+  const packetReads = [];
+  let retireOnDelivery = false;
+  let live = true;
+  connection.get = key => {
+    if (key.startsWith('out.')) packetReads.push(key);
+    if (retireOnDelivery && key.startsWith('delivered.')) live = false;
+    return originalGet(key);
+  };
+  const storage = new DMTransactionalState(connection, profileId);
+  t.after(() => storage.close());
+  await storage.transaction(async tx => {
+    const file = incoming(id('3'));
+    const manifestDigest = id('8');
+    const metadata = { name: 'Pending attachment.txt', bytes: 1, mediaType: 'text/plain', kind: 'file' };
+    await tx.reserveIncomingFile(file, { messageId: id('3'), manifestDigest, record: Buffer.of(1) });
+    await tx.publishIncomingFileHistory(file, { messageId: id('3'), manifestDigest, metadata, pending: true, expiresAtMs: scope.nowMs + 1_000 });
+    assert.equal(await tx.requestIncomingFileDownload({ ...scope, ...downloadPair, messageId: id('3') }), 'queued');
+    await tx.saveIncoming(incoming(id('4')), { ...received, messageId: id('4'), text: 'Deleted incoming text' });
+    await tx.removeIncomingHistory({ ...scope, messageId: id('4') });
+    const sent = outgoing(id('5'));
+    await tx.saveOutgoing(sent, Buffer.of(2));
+    await tx.saveOutgoingHistory(sent, { messageId: id('5'), text: 'Delivered reply', sentAtMs: scope.nowMs,
+      expiresAtMs: scope.nowMs + 1_000, replyTo: { author: 'recipient', messageId: id('3') } });
+    await tx.markDelivered(sent, id('9'));
+    assert.equal(await tx.setIncomingBookmark({ ...scope, messageId: id('5'), outgoing: true, bookmarked: true }), true);
+    const oldSent = outgoing(id('6'));
+    await tx.saveOutgoing(oldSent, Buffer.of(2));
+    await tx.saveOutgoingHistory(oldSent, { messageId: id('6'), text: 'Earlier outgoing text', sentAtMs: 80, expiresAtMs: 800 });
+    const deletedSent = outgoing(id('7'));
+    await tx.saveOutgoing(deletedSent, Buffer.of(2));
+    await tx.saveOutgoingHistory(deletedSent, { messageId: id('7'), text: 'Deleted outgoing text', sentAtMs: scope.nowMs,
+      expiresAtMs: scope.nowMs + 1_000 });
+    await tx.removeOutgoingHistory({ ...scope, messageId: id('7') });
+  });
+  const readPage = options => storage.transaction(tx => tx.readConversationTimeline({ ...scope, downloadPair, ...options }));
+  const ordinary = await readPage({ includeReceivedAt: true });
+  assert.equal(ordinary.nextCursor.phase, 'recent');
+  const earlier = await storage.transaction(tx => tx.readIncomingHistory({ ...scope, cursor: ordinary.nextCursor, includeReceivedAt: true, downloadPair }));
+  const expectedLive = [...ordinary.items, ...earlier.items];
+  assert.deepEqual(new Set(expectedLive.map(item => item.messageId)), new Set(['1', '2', '3', '5', '6'].map(id)));
+  const reply = expectedLive.find(item => item.messageId === id('5'));
+  assert.equal(reply.deliveryStatus, 'device-delivered');
+  assert.equal(reply.bookmarked, true);
+  assert.equal(reply.replyTo.preview, 'Pending attachment.txt');
+  assert.equal(expectedLive.find(item => item.messageId === id('3')).attachmentDownload, 'queued');
+
+  await storage.transaction(tx => tx.importFriendsHistoryText({ ...scope, rows: [
+    { direction: 'incoming', messageId: id('8'), text: 'Imported latest text', timeMs: scope.nowMs + 1 },
+  ] }));
+  packetReads.length = 0;
+  let page = await readPage({ limit: 2, includeReceivedAt: true, mayRead: () => true });
+  assert.deepEqual(page.items.map(row => row.messageId), [id('8'), id('5')]);
+  assert.deepEqual(packetReads.map(key => key.slice(-64)), [id('5')]);
+  const all = [...page.items];
+  while (page.nextCursor !== null) {
+    page = await readPage({ cursor: page.nextCursor, limit: 2, includeReceivedAt: true });
+    all.push(...page.items);
+  }
+  assert.deepEqual(all.map(item => item.messageId), [id('8'), id('5'),
+    ...expectedLive.filter(item => item.sequence !== null)
+      .sort((left, right) => right.receivedAtMs - left.receivedAtMs || right.messageId.localeCompare(left.messageId))
+      .map(item => item.messageId),
+    id('6'), id('1')]);
+  const ordinaryById = new Map(expectedLive.map(item => [item.messageId, item]));
+  for (const item of all.filter(row => !row.historyImported)) assert.deepEqual(item, ordinaryById.get(item.messageId));
+  const otherPair = await readPage({ downloadPair: { ...downloadPair, pairRevision: 5 } });
+  assert.equal(otherPair.items.find(item => item.messageId === id('3')).attachmentDownload, 'remote');
+  const local = await readPage({ localOnly: true });
+  assert.equal(local.items.find(item => item.messageId === id('5')).deliveryStatus, undefined);
+  assert.equal(local.items.find(item => item.messageId === id('3')).attachmentDownload, undefined);
+
+  retireOnDelivery = true;
+  await assert.rejects(readPage({ limit: 2, mayRead: () => live }), /chronological history scope retired/);
+  assert.equal(live, false, 'access changed only when the selected row loaded its delivery facts');
+});
+
 test('ordinary messages and existing deletion evidence take precedence over a transferred row', async t => {
   const storage = new DMTransactionalState(memoryConnection()(), profileId);
   t.after(() => storage.close());
