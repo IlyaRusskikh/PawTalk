@@ -5,7 +5,7 @@ const { createHash, createPrivateKey, createPublicKey, randomBytes } = require('
 const { readFileSync } = require('node:fs');
 const fs = require('node:fs/promises');
 const path = require('node:path');
-const { app, nativeImage } = require('electron');
+const { app, BrowserWindow, nativeImage } = require('electron');
 const { initializeParty } = require('./dm-own-device-sync-native.cjs');
 const { exchangeFixturePreKeys } = require('./dm-friends-fanout-relay-native.cjs');
 const { fixtureTLS } = require('./dm-relay-roster-publication-client.cjs');
@@ -21,8 +21,10 @@ const { openRelayMailbox } = require('../electron/dm-relay-mailbox.cjs');
 const { deliverRelayDMFile } = require('../electron/dm-relay-file-delivery.cjs');
 const { processRelayInboxPage } = require('../electron/dm-relay-delivery.cjs');
 const { createNativeFriendsDirectFiles } = require('../electron/friends-native-direct-files.cjs');
+const { readLocalFriendsFilePreviewAdvertisement, publishFriendsFilePreview } = require('../electron/friends-file-preview-publication.cjs');
+const { encodeFriendsOutgoingFilePreview } = require('../electron/friends-file-preview-media.cjs');
 const { persistReceivedFriendsFile, previewReceivedFriendsFile } = require('../electron/friends-received-file-store.cjs');
-const { signFriendsFileGalleryCapability, verifyFriendsFileGalleryCapability, signFriendsFilePreviewCapability,
+const { signFriendsFileGalleryCapability, verifyFriendsFileGalleryCapability,
   verifyFriendsFilePreviewCapability } = require('../electron/friends-read-receipt-capability.cjs');
 
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -32,6 +34,7 @@ const signal = AbortSignal.timeout(105_000);
 const active = () => !signal.aborted;
 const guard = { signal, withSend(start) { signal.throwIfAborted(); start(); } };
 const caption = 'Квалификационная галерея 🐾';
+const previewQualification = Object.freeze({ BrowserWindow, nativeImage });
 
 async function party(input, name, api, native) {
   const { expected, deviceKey } = input.primary[name];
@@ -69,7 +72,6 @@ async function sealMember(directory, sources, sender, recipient, originAuthoriza
   const image = nativeImage.createFromBitmap(bitmap, { width: 96, height: 64 });
   bitmap.fill(0);
   const original = image.toPNG();
-  const jpeg = image.toJPEG(60);
   const sourcePath = path.join(sources, `original-${index}.png`);
   const file = { fileId: id(), messageId: id(), originProfileId: sender.local.profileId, originDeviceId: sender.local.deviceId,
     originAuthorization, peerProfileId: recipient.local.profileId, plaintextBytes: original.length,
@@ -79,9 +81,10 @@ async function sealMember(directory, sources, sender, recipient, originAuthoriza
   try {
     const manifest = await persistFriendsSealedFile({ directory, storage: sender.storage,
       ownerProfileId: sender.local.profileId, source, context: file, requireCurrent: active, signal });
-    return { manifest, original, jpeg };
+    return { manifest, original };
   } finally {
     await source.close();
+    await fs.unlink(sourcePath);
   }
 }
 
@@ -97,7 +100,7 @@ function mailboxOptions(relay, name, party) {
     signChallenge: challenge => party.devices.signRelayChallenge({ ...challenge, clock }), withHandshakeSend: guard.withSend };
 }
 
-async function openRoute(relay, name, sender, recipients) {
+async function openRoute(api, relay, name, sender, recipients) {
   const senderOptions = mailboxOptions(relay, name, sender);
   const senderBox = await openRelayMailbox(senderOptions);
   const targets = [];
@@ -105,7 +108,7 @@ async function openRoute(relay, name, sender, recipients) {
     await senderBox.publishSignalIdentity(sender.proof, guard);
     for (const peer of recipients) {
       const options = mailboxOptions(relay, name, peer);
-      const mailbox = await openRelayMailbox(options);
+      let mailbox = await openRelayMailbox(options);
       targets.push({ peer, options, mailbox });
       const consent = relay.consents.find(value => value.deviceId === peer.local.deviceId);
       const supplied = { digest: consent.digest, peerProfileId: peer.local.profileId, peerDeviceId: peer.local.deviceId, peerRosterHead: peer.rosterHead };
@@ -128,42 +131,18 @@ async function openRoute(relay, name, sender, recipients) {
       assert.equal(activeRoute.sendRevision, receiveRoute.receiveRevision);
       const lookup = { ...supplied, routeRevision: activeRoute.sendRevision };
       assert.equal(await senderBox.getFilePreviewCapability(lookup, guard), null);
-      const { signature, feature, version, ...claim } = proof;
-      const makePreview = (supported, routeRevision = receiveRoute.receiveRevision) => signFriendsFilePreviewCapability({ ...claim,
-        consentDigest: consent.digest, routeRevision, supported, issuedAtMs: clock(), devicePrivateKey: peer.privateKey });
-      let verified;
-      let withdraw;
-      if (peer.name === 'qualified') {
-        const wrongRevision = makePreview(true, receiveRoute.receiveRevision + 1);
-        await assert.rejects(() => mailbox.publishFilePreviewCapability({ proof: wrongRevision }, guard), { code: 'DM_RELAY_MAILBOX_DENIED' });
-        const previewProof = makePreview(true);
-        await mailbox.publishFilePreviewCapability({ proof: previewProof }, guard);
-        const received = await senderBox.getFilePreviewCapability(lookup, guard);
-        assert.deepEqual(received, previewProof);
-        verified = verifyFriendsFilePreviewCapability({ proof: received, device: rosterDevice(peer), peerProfileId: peer.local.profileId,
-          signalPublicKey: peer.proof.signalPublicKey, relayId, generationId, nowMs: clock(), consentDigest: consent.digest,
-          routeRevision: activeRoute.sendRevision });
-        assert.ok(verified);
-        withdraw = async () => {
-          const stopped = makePreview(false);
-          assert.ok(stopped.issuedAtMs > previewProof.issuedAtMs);
-          await mailbox.publishFilePreviewCapability({ proof: stopped }, guard);
-          await assert.rejects(() => mailbox.publishFilePreviewCapability({ proof: previewProof }, guard), { code: 'DM_RELAY_MAILBOX_DENIED' });
-          assert.equal(await senderBox.getFilePreviewCapability(lookup, guard), null);
-          verified = undefined;
-        };
-      }
-      function obtainLocalAdvertisement({ consentDigest, routeRevision, localRosterHead, localDeviceId, route, peerDeviceId }) {
-        return !!verified && active() && clock() < verified.expiresAtMs && consentDigest === consent.digest &&
-          routeRevision === receiveRoute.receiveRevision && localRosterHead === peer.rosterHead && localDeviceId === verified.deviceId &&
-          route.relayId === verified.relayId && route.generationId === verified.generationId && peerDeviceId === sender.local.deviceId;
-      }
       function lease(receiving) {
         const [local, remote] = receiving ? [peer, sender] : [sender, peer];
         const transferOptions = receiving ? options : senderOptions;
         const { expected } = transferOptions;
         const status = receiving ? receiveRoute : activeRoute;
+        const identity = () => ({ ...local.local, rosterProof: local.rosterProof, rosters: local.rosters, storage: local.storage, api, clock, signal });
         return { mailbox: receiving ? mailbox : senderBox, transferOptions, expiresAtMs, localRosterHead: local.rosterHead,
+          localPreviewDevice: rosterDevice(local), issueSignalIdentityProof: () => local.devices.issueSignalIdentityProof(identity()),
+          issueFilePreviewCapability: ({ previewBinding, requireRoute }) => local.devices.issueFilePreviewCapability(identity(), {
+            relayId, generationId, rosterHead: local.rosterHead, authorityExpiresAtMs: expiresAtMs,
+            requireCurrent: requireRoute, ...previewBinding,
+          }),
           peerDevice: rosterDevice(remote), pin: remote.proof.signalPublicKey, verifyPair: active, requireCurrent: active,
           withCurrent: work => active() && work(), routeBinding: { digest: consent.digest, ...status }, context: {
             localProfileId: local.local.profileId, localDeviceId: local.local.deviceId, peerProfileId: remote.local.profileId,
@@ -171,7 +150,45 @@ async function openRoute(relay, name, sender, recipients) {
               generationId: expected.generationId, tlsFingerprint: expected.fingerprint },
           } };
       }
-      Object.assign(targets.at(-1), { expiresAtMs, lease, obtainLocalAdvertisement, withdraw });
+      let withdraw;
+      if (peer.name === 'qualified') {
+        const publish = supported => publishFriendsFilePreview({ api, lease: lease(true), storage: peer.storage, signal,
+          requireCurrent: active, clock, supported });
+        const before = lease(true);
+        const wrongRevision = await before.issueFilePreviewCapability({ requireRoute: active,
+          previewBinding: { consentDigest: consent.digest, routeRevision: receiveRoute.receiveRevision + 1, supported: true } });
+        await assert.rejects(() => mailbox.publishFilePreviewCapability({ proof: wrongRevision }, guard), { code: 'DM_RELAY_MAILBOX_DENIED' });
+        const previewProof = await publish(true);
+        assert.ok(previewProof);
+        const received = await senderBox.getFilePreviewCapability(lookup, guard);
+        assert.deepEqual(received, previewProof);
+        assert.ok(verifyFriendsFilePreviewCapability({ proof: received, device: rosterDevice(peer), peerProfileId: peer.local.profileId,
+          signalPublicKey: peer.proof.signalPublicKey, relayId, generationId, nowMs: clock(), consentDigest: consent.digest,
+          routeRevision: activeRoute.sendRevision }));
+        await peer.reopen();
+        const readLocal = selected => peer.storage.transaction(tx =>
+          readLocalFriendsFilePreviewAdvertisement(tx, { api, lease: selected, nowMs: clock() }));
+        const activeLease = lease(true);
+        assert.equal((await readLocal(activeLease)).supported, true);
+        const otherRevision = { ...activeLease, routeBinding: { ...activeLease.routeBinding, receiveRevision: receiveRoute.receiveRevision + 1 } };
+        assert.equal(await readLocal(otherRevision), null);
+        withdraw = async () => {
+          if (name === 'primary') {
+            await assert.rejects(() => publish(false), { code: 'DM_RELAY_MAILBOX_CLOSED' });
+            mailbox = await openRelayMailbox(options);
+            targets.find(target => target.peer === peer).mailbox = mailbox;
+          } else {
+            assert.ok(await publish(false));
+          }
+          await peer.reopen();
+          const stopped = await readLocal(lease(true));
+          assert.equal(stopped.supported, false);
+          assert.ok(stopped.issuedAtMs > previewProof.issuedAtMs);
+          await assert.rejects(() => mailbox.publishFilePreviewCapability({ proof: previewProof }, guard), { code: 'DM_RELAY_MAILBOX_DENIED' });
+          assert.equal(await senderBox.getFilePreviewCapability(lookup, guard), null);
+        };
+      }
+      Object.assign(targets.at(-1), { expiresAtMs, lease, withdraw });
     }
     return { senderOptions, senderBox, targets, close() { senderBox.close(); targets.forEach(target => target.mailbox.close()); } };
   } catch (error) {
@@ -186,14 +203,9 @@ async function submitMember(api, sender, target, member, group, directory, prima
   const { originAuthorization } = member.manifest.file;
   const address = { senderProfileId: sender.local.profileId, senderDeviceId: sender.local.deviceId,
     recipientProfileId: peer.local.profileId, recipientDeviceId: peer.local.deviceId, envelopeId: id() };
-  let encodes = 0;
   const files = createNativeFriendsDirectFiles({ api, devices: { get: async () => sender.local },
     acquireRoute: async () => target.lease(false), attachments: { directory: () => directory, fileTTL: 60_000, supportsPeer: active,
-      previewQualification: { readLocalAdvertisement: () => false, readJPEG({ file }) {
-        assert.deepEqual(file, member.manifest.file);
-        encodes++;
-        return member.jpeg;
-      } } } });
+      previewQualification } });
   const select = async () => (await files.fileOutbox.resolveTargets({ storage: sender.storage, profileId: address.senderProfileId,
     peerId: address.recipientProfileId, deviceId: address.senderDeviceId, peerDeviceId: address.recipientDeviceId,
     originAuthorization, pairRevision: 1, signal, requireCurrent: active }))[0];
@@ -225,7 +237,6 @@ async function submitMember(api, sender, target, member, group, directory, prima
   }
   if (primary) assert.equal((await deliver()).status, 'relay-accepted');
   assert.deepEqual((await readPrepared()).ciphertext, packet.ciphertext);
-  assert.equal(encodes, expectPreview ? 1 : 0);
   return { member, group, address, reference: packet.descriptor.reference, packet };
 }
 
@@ -240,8 +251,7 @@ function receiveCopy(api, sender, target, copy, directory) {
   let download = false;
   const files = createNativeFriendsDirectFiles({ api, devices: { get: async () => peer.local },
     acquireRoute: async () => target.lease(true), attachments: { directory: () => directory, fileTTL: 60_000, supportsPeer: active,
-      shouldDownload: () => download, previewQualification: { readJPEG: () => null,
-        readLocalAdvertisement: target.obtainLocalAdvertisement } } });
+      shouldDownload: () => download, ...(peer.name === 'qualified' && { previewQualification }) } });
   const attachment = () => files.incoming({ lease: target.lease(true), profileId: address.recipientProfileId, peerId: address.senderProfileId,
     deviceId: address.recipientDeviceId, peerDeviceId: address.senderDeviceId, signal, requireCurrent: active });
   const receiver = () => createDMIncomingFileReceiver({ storage: nativeStorage(api, peer, sender), address, ...reference,
@@ -283,6 +293,11 @@ app.whenReady().then(async () => {
     await fs.mkdir(sealed, { recursive: true });
     const members = [];
     for (const index of [0, 1]) members.push(await sealMember(sealed, input.directory, sender, recipients[0], originAuthorization, index));
+    const sealedNames = (await fs.readdir(sealed)).sort();
+    const controller = new AbortController();
+    await assert.rejects(encodeFriendsOutgoingFilePreview({ ...previewQualification, directory: sealed, manifest: members[0].manifest,
+      signal: controller.signal, requireCurrent() { controller.abort(); return false; } }), { code: 'DM_FILE_STORAGE_UNAVAILABLE' });
+    assert.deepEqual((await fs.readdir(sealed)).sort(), sealedNames);
     const groupId = id();
     const commitments = members.map(({ manifest }) => ({ messageId: manifest.file.messageId, manifestDigest: dmFileManifestDigest(manifest) }));
     const submitGallery = async (route, primary) => {
@@ -294,11 +309,11 @@ app.whenReady().then(async () => {
       return copies;
     };
 
-    primary = await openRoute(input.primary, 'primary', sender, recipients);
+    primary = await openRoute(api, input.primary, 'primary', sender, recipients);
     const primaryCopies = await submitGallery(primary, true);
     primary.close();
     primary = undefined;
-    alternate = await openRoute(input.alternate, 'alternate', sender, recipients);
+    alternate = await openRoute(api, input.alternate, 'alternate', sender, recipients);
     assert.notEqual(input.primary.sender.expected.relayId, input.alternate.sender.expected.relayId);
     assert.notEqual(input.primary.sender.expected.generationId, input.alternate.sender.expected.generationId);
     assert.notEqual(input.primary.sender.expected.fingerprint, input.alternate.sender.expected.fingerprint);
@@ -326,9 +341,17 @@ app.whenReady().then(async () => {
       const pending = await incoming.receiver().finish(hash(fetched.ciphertext));
       assert.equal(pending.pending, true);
       assert.equal(pending.receipt, undefined);
-      assert.equal(pending.preview?.bytes, target.peer.name === 'qualified' ? copy.member.jpeg.toString('base64') : undefined);
-      if (pending.preview) assert.equal(nativeImage.createFromBuffer(Buffer.from(pending.preview.bytes, 'base64')).isEmpty(), false);
+      assert.equal(!!pending.preview, target.peer.name === 'qualified');
+      if (pending.preview) {
+        const jpeg = Buffer.from(pending.preview.bytes, 'base64');
+        const image = nativeImage.createFromBuffer(jpeg);
+        assert.ok(jpeg.length <= 12 * 1024 && !image.isEmpty());
+        assert.deepEqual(image.getSize(), { width: 96, height: 64 });
+        const source = nativeImage.createFromBuffer(copy.member.original).toBitmap();
+        assert.ok(Math.abs(source[0] - image.toBitmap()[0]) <= 3);
+      }
     }
+    assert.deepEqual((await fs.readdir(sealed)).sort(), sealedNames);
     await alternate.targets.find(target => target.peer.name === 'qualified').withdraw();
     for (const { incoming, fetched } of receive) {
       const pending = await incoming.receiver().finish(hash(fetched.ciphertext));

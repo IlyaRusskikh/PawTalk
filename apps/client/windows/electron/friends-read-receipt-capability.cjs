@@ -67,7 +67,7 @@ function signDeviceCapability(feature, { devicePrivateKey, ...claim } = {}) {
 // The caller supplies the exact device from the current pinned roster and its
 // verified Signal pin, and fences changes to that authority around use.
 function verifyDeviceCapability(feature, { proof, device, peerProfileId, signalPublicKey, relayId, generationId, nowMs,
-  consentDigest, routeRevision } = {}) {
+  consentDigest, routeRevision } = {}, expectedSupport = true) {
   const fields = capabilityFields(feature);
   if (!exactShape(proof, [...fields, 'signature']) || !device || !isTime(nowMs)) return null;
   const payload = Object.fromEntries(fields.map(field => [field, proof[field]]));
@@ -77,7 +77,7 @@ function verifyDeviceCapability(feature, { proof, device, peerProfileId, signalP
       payload.deviceId !== device.deviceId || payload.rosterHead !== device.rosterHead ||
       payload.signalPublicKey !== signalPublicKey || payload.relayId !== relayId || payload.generationId !== generationId ||
       (feature === friendsFilePreviewCapability && (payload.consentDigest !== consentDigest ||
-        payload.routeRevision !== routeRevision || payload.supported !== true)) ||
+        payload.routeRevision !== routeRevision || payload.supported !== expectedSupport)) ||
       !isTime(device.expiresAtMs) || payload.issuedAtMs > nowMs || payload.expiresAtMs <= nowMs ||
       payload.expiresAtMs > device.expiresAtMs || deviceIdForKey(device.deviceKey) !== device.deviceId ||
       !verifyFriendsRootSignature(device.deviceKey, frame(payload), signature)) return null;
@@ -108,6 +108,11 @@ function verifyFriendsFilePreviewCapability(input) {
   return verifyDeviceCapability(friendsFilePreviewCapability, input);
 }
 
+function verifyFriendsFilePreviewAdvertisement(input) {
+  const supported = input?.proof?.supported;
+  return typeof supported === 'boolean' ? verifyDeviceCapability(friendsFilePreviewCapability, input, supported) : null;
+}
+
 function signFriendsStandbyCapability(feature, input) {
   if (!isFriendsStandbyCapability(feature)) throw new Error('Invalid Friends standby capability feature');
   return signDeviceCapability(feature, input);
@@ -128,6 +133,7 @@ module.exports = {
   friendsFilePreviewCapability,
   signFriendsFilePreviewCapability,
   verifyFriendsFilePreviewCapability,
+  verifyFriendsFilePreviewAdvertisement,
   friendsStandbyProposalCapability,
   friendsStandbyTextCapability,
   isFriendsStandbyCapability,

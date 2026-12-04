@@ -125,8 +125,12 @@ async function deliverRelayDMFile({ storage, directory, address: input, fileId, 
         let jpeg;
         if (supportsPreview?.({ address, reference, recipientAuthorization }) && ['image', 'video'].includes(manifest.file.kind)) {
           try {
-            const candidate = await preview.readJPEG({ file: manifest.file, signal: lifetime });
-            if (Buffer.isBuffer(candidate) && candidate.length <= maxDMFilePreviewJPEGBytes) jpeg = Buffer.from(candidate);
+            const candidate = await preview.readJPEG({ address, directory, manifest, signal: lifetime,
+              requireCurrent: () => !!liveTime() && supportsPreview({ address, reference, recipientAuthorization }) });
+            if (Buffer.isBuffer(candidate)) {
+              if (candidate.length <= maxDMFilePreviewJPEGBytes) jpeg = candidate;
+              else candidate.fill(0);
+            }
           } catch {
             liveTime();
           }

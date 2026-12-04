@@ -33,15 +33,16 @@ type previewFixtureAttempt struct {
 }
 
 type previewFixtureObserver struct {
-	next        http.Handler
-	primary     bool
-	metadataOK  string
-	mu          sync.Mutex
-	objects     map[string]string
-	published   map[string]bool
-	submissions map[string][]previewFixtureAttempt
-	counts      map[string]int
-	early       int
+	next              http.Handler
+	primary           bool
+	metadataOK        string
+	mu                sync.Mutex
+	objects           map[string]string
+	published         map[string]bool
+	submissions       map[string][]previewFixtureAttempt
+	counts            map[string]int
+	early             int
+	droppedWithdrawal bool
 }
 
 func (observer *previewFixtureObserver) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -78,12 +79,20 @@ func (observer *previewFixtureObserver) ServeHTTP(w http.ResponseWriter, r *http
 			observer.early++
 		}
 	}
-	drop := observer.primary && request.op == "submitWithAttachments" && len(observer.submissions[request.envelopeID]) == 0
+	dropWithdrawal := false
+	if observer.primary && request.op == "publishFilePreviewCapability" && !observer.droppedWithdrawal {
+		proof, err := parseRelayFilePreviewProof(request.preKeyProof)
+		dropWithdrawal = err == nil && !*proof.Supported
+	}
+	drop := dropWithdrawal || observer.primary && request.op == "submitWithAttachments" && len(observer.submissions[request.envelopeID]) == 0
 	observer.mu.Unlock()
 
 	reply := &relayFirstContactFixtureResponse{ResponseWriter: w, drop: drop}
 	observer.next.ServeHTTP(reply, r)
 	observer.mu.Lock()
+	if reply.discard && dropWithdrawal {
+		observer.droppedWithdrawal = true
+	}
 	if reply.status == http.StatusOK {
 		observer.counts[request.op]++
 		switch request.op {
@@ -270,7 +279,7 @@ func TestRelayQualifiedAttachmentPreviewElectronNativeHTTPS(t *testing.T) {
 			t.Fatal("alternate Relay did not preserve the sealed original under a fresh independent reference and addressed packet")
 		}
 	}
-	t.Log("Qualified preview: normal protected attachment delivery through two independently pinned persistent Relays; exact retries after signed withdrawal and reopen, later legacy file on A, and four native receipts on B")
+	t.Log("Qualified preview: protected device publication and sealed source; local withdrawal survives a dropped reply; exact retries and later legacy file on A, four native receipts on B")
 }
 
 func verifyPreviewFixtureRelay(t *testing.T, ctx context.Context, observer *previewFixtureObserver, broker relaySignalQualificationBroker,
@@ -287,7 +296,7 @@ func verifyPreviewFixtureRelay(t *testing.T, ctx context.Context, observer *prev
 	if observer.primary {
 		previewLookups = 9
 	}
-	if observer.early != 0 || len(observer.published) != 4 || len(observer.submissions) != 4 ||
+	if observer.early != 0 || observer.droppedWithdrawal != observer.primary || len(observer.published) != 4 || len(observer.submissions) != 4 ||
 		observer.counts["submitWithAttachments"] != attempts || observer.counts["fetchAttachment"] != downloads ||
 		observer.counts["getFileGalleryCapability"] != 2 || observer.counts["submit"] != downloads ||
 		observer.counts["publishFilePreviewCapability"] != 2 || observer.counts["getFilePreviewCapability"] != previewLookups ||

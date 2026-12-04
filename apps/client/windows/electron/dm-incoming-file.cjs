@@ -111,7 +111,7 @@ function createDMIncomingFileReceiver({ storage, address: input, originAuthoriza
       (supportsPreview !== undefined && typeof supportsPreview !== 'function') ||
       [requireCurrent, resolveReference, persist, now].some(fn => typeof fn !== 'function')) throw invalid();
   const scope = Object.freeze({ originAuthorization, recipientAuthorization, relayId, generationId, expiresAtMs, routeRevision });
-  const canPreview = () => supportsPreview?.(address, scope) === true;
+  const canPreview = async tx => await supportsPreview?.(address, scope, tx) === true;
   const addressJSON = JSON.stringify(address);
   let observedAt = 0;
   function ensureCurrent(target = address) {
@@ -153,7 +153,7 @@ function createDMIncomingFileReceiver({ storage, address: input, originAuthoriza
         plaintext.length <= maxDMFilePreviewEnvelopeBytes &&
         JSON.parse(plaintext.toString('utf8'))?.version === 5;
       const { manifest, group, preview, original } = qualified
-        ? readQualifiedDMFilePreviewCandidate(address, plaintext, scope, canPreview())
+        ? readQualifiedDMFilePreviewCandidate(address, plaintext, scope, await canPreview(tx))
         : readDMFileEnvelopeCandidate(address, plaintext, scope);
       let record;
       try {
@@ -162,7 +162,7 @@ function createDMIncomingFileReceiver({ storage, address: input, originAuthoriza
         await stageDMIncomingFileGroup(tx, membership);
         await tx.reserveIncomingFile(address, { messageId: membership.messageId, manifestDigest: membership.manifestDigest, record });
         ensureCurrent();
-        if (preview && !canPreview()) throw invalid();
+        if (preview && !await canPreview(tx)) throw invalid();
         return { kind: 'attachment', duplicate: false };
       } finally {
         record?.fill(0);
@@ -227,14 +227,14 @@ function createDMIncomingFileReceiver({ storage, address: input, originAuthoriza
               if (requested !== false) throw invalid();
               const created = await tx.publishIncomingFileHistory(address, { ...history, pending: true, expiresAtMs });
               ensureCurrent();
-              return { pending: true, duplicate: !created };
+              return { pending: true, duplicate: !created, ...(preview && await canPreview(tx) && { preview }) };
             } finally {
               current.fill(0);
             }
           });
           if (pending) {
             ensureCurrent();
-            return { ...pending, ...(preview && canPreview() && { preview }) };
+            return pending;
           }
         }
         // Media writers call this again under their directory lock before

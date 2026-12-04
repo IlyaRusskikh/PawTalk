@@ -7,6 +7,9 @@ const path = require('node:path');
 const { app, BrowserWindow, nativeImage, session } = require('electron');
 const { inspectImage } = require('../../../../shared/image.mjs');
 const { createFriendsVideoThumbnail } = require('../electron/friends-video-thumbnail.cjs');
+const { encodeFriendsOutgoingFilePreview } = require('../electron/friends-file-preview-media.cjs');
+const { sealFriendsFile } = require('../electron/friends-file-crypto.cjs');
+const { friendsFileAAD, buildFriendsFileManifest } = require('../electron/friends-file-manifest.cjs');
 
 app.setPath('userData', fs.mkdtempSync(path.join(os.tmpdir(), 'pawtalk-friends-video-thumbnail-')));
 app.disableHardwareAcceleration();
@@ -44,6 +47,21 @@ async function recordFixture(type, width = 320, height = 180) {
   }
 }
 
+async function sealedFixture(directory, bytes, type, ordinal) {
+  const file = { fileId: String(ordinal).repeat(64), messageId: '4'.repeat(64), originProfileId: '5'.repeat(64),
+    originDeviceId: '6'.repeat(64), originAuthorization: '7'.repeat(64), peerProfileId: '8'.repeat(64),
+    plaintextBytes: bytes.length, kind: 'video', mediaType: type, originalName: 'fixture.' + type.split('/')[1] };
+  const pathName = path.join(directory, file.fileId + '.sealed');
+  const handle = await fs.promises.open(pathName, 'wx+');
+  const source = { stat: async () => ({ isFile: () => true, size: bytes.length }),
+    async read(target, offset, length, position) { return { bytesRead: bytes.copy(target, offset, position, position + length) }; } };
+  try {
+    const sealed = await sealFriendsFile(source, handle, { plaintextBytes: bytes.length, aad: friendsFileAAD(file) });
+    try { return { pathName, manifest: buildFriendsFileManifest(file, sealed) }; }
+    finally { sealed.key.fill(0); }
+  } finally { await handle.close(); }
+}
+
 app.whenReady().then(async () => {
   const source = new BrowserWindow({ show: false, webPreferences: {
     sandbox: true, contextIsolation: true, nodeIntegration: false, backgroundThrottling: false,
@@ -75,6 +93,7 @@ app.whenReady().then(async () => {
   const thumbnail = (bytes, mediaType, options = {}) => createFriendsVideoThumbnail({
     BrowserWindow: TrackingWindow, bytes, mediaType, requireCurrent: () => true, ...options,
   });
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'pawtalk-sealed-preview-'));
   try {
     await source.loadURL('data:text/html,<title>Friends video fixture</title>');
     let mp4;
@@ -121,9 +140,39 @@ app.whenReady().then(async () => {
     assert.equal(await thumbnail(mp4, 'video/mp4', { requireCurrent: () => false }), null);
     assert.equal(decoders.length, 5);
     assert.deepEqual(BrowserWindow.getAllWindows(), [source]);
-    console.log('Friends video thumbnails: MP4/WebM, corrupt and oversized input, isolated window and cancellation passed');
+    let file;
+    for (const [index, [type, codec]] of [['video/mp4', 'avc1.42001f'], ['video/webm', 'vp8']].entries()) {
+      const bytes = Buffer.from(await source.webContents.executeJavaScript(`(${recordFixture})(${JSON.stringify(type + ';codecs=' + codec)})`), 'base64');
+      try {
+        file = await sealedFixture(directory, bytes, type, index + 1);
+        assert.equal(fs.readFileSync(file.pathName).includes(bytes), false);
+        const jpg = await encodeFriendsOutgoingFilePreview({ nativeImage, BrowserWindow: TrackingWindow, directory,
+          manifest: file.manifest, requireCurrent: () => true });
+        assert.ok(jpg?.length && jpg.length <= 12 * 1024);
+        try { assert.deepEqual(inspectImage(jpg), { mime: 'image/jpeg', width: 288, height: 162 }); }
+        finally { jpg.fill(0); }
+        assert.equal(decoders.at(-1).isDestroyed(), true);
+      } finally { bytes.fill(0); }
+    }
+    const initialFiles = fs.readdirSync(directory).sort();
+    assert.deepEqual(initialFiles, ['1'.repeat(64) + '.sealed', '2'.repeat(64) + '.sealed']);
+    const aborted = new AbortController();
+    class CancelledDecoder extends TrackingWindow {
+      constructor(options) {
+        super(options);
+        aborted.abort();
+      }
+    }
+    await assert.rejects(encodeFriendsOutgoingFilePreview({ nativeImage, BrowserWindow: CancelledDecoder, directory,
+      manifest: file.manifest, signal: aborted.signal, requireCurrent: () => true }), { name: 'AbortError' });
+    assert.equal(decoders.at(-1).isDestroyed(), true);
+    assert.deepEqual(BrowserWindow.getAllWindows(), [source]);
+    assert.deepEqual(fs.readdirSync(directory).sort(), initialFiles);
+    console.log('Friends video thumbnails: real MP4/WebM and sealed JPEG inputs, isolated decoder, bounds and cancellation passed');
   } finally {
     source.destroy();
+    for (const ordinal of ['1', '2']) fs.rmSync(path.join(directory, ordinal.repeat(64) + '.sealed'), { force: true });
+    fs.rmdirSync(directory);
   }
   app.quit();
 }).catch(error => {

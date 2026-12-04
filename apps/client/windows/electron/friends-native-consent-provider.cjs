@@ -246,11 +246,13 @@ function createFriendsNativeConsentProvider({ credentials, friendsIdentity, trac
         if (!current() || peerId !== peerProfileId || writerId !== peerDeviceId) return null;
         return verifyPresencePublisherChain({ proofs: publisherProofs, profileKey: peer.peerRoot, roster: peerScope.proof, nowMs });
       } });
-    const issueCapability = method => ({ api, signal: operationSignal, routeExpiresAtMs, requireRoute }) =>
+    const issueCapability = method => ({ api, signal: operationSignal, routeExpiresAtMs, requireRoute, previewBinding }) =>
       devices[method]({ profileId: localProfileId, deviceId: localDeviceId, rosterProof: proofs[0], rosters, storage, api,
         clock: now, signal: operationSignal }, { relayId: route.relayId, generationId: route.generationId,
         rosterHead: localRoster.rosterHead, authorityExpiresAtMs: Math.min(expiresAtMs, routeExpiresAtMs),
-        requireCurrent: () => current() && requireRoute() === true });
+        requireCurrent: () => current() && requireRoute() === true,
+        ...(method === 'issueFilePreviewCapability' && { consentDigest: previewBinding?.consentDigest,
+          routeRevision: previewBinding?.routeRevision, supported: previewBinding?.supported }) });
     const scoped = { authority, binding, expiresAtMs, requireCurrent: current, withCurrent,
       ...(!alternate && { peerDevice, peerDeviceCount: proofs[1].record.devices.length }),
       async verifyPair(tx) {
@@ -259,6 +261,11 @@ function createFriendsNativeConsentProvider({ credentials, friendsIdentity, trac
       ...(!alternate && !discover && !localOnly && {
         issueReadReceiptCapability: issueCapability('issueReadReceiptCapability'),
         issueFileGalleryCapability: issueCapability('issueFileGalleryCapability'),
+        ...(fileGalleryCapability && {
+          localPreviewDevice: Object.freeze({ peerProfileId: localProfileId, deviceId: localDeviceId, deviceKey: localRoster.deviceKey,
+            rosterHead: localRoster.rosterHead, expiresAtMs: localRoster.expiresAtMs }),
+          issueFilePreviewCapability: issueCapability('issueFilePreviewCapability'),
+        }),
         ...(fileGalleryCapability && { async issueSignalIdentityProof({ api, signal: operationSignal, requireRoute }) {
           const live = () => !operationSignal.aborted && current() && requireRoute() === true;
           if (!live()) return null;

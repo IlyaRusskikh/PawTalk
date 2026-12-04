@@ -5,7 +5,8 @@ const path = require('node:path');
 const { signatureFrame } = require('../../../../shared/framing.mjs');
 const { createDMSignalBinding, readDMLocalSignalRegistration } = require('./dm-signal-binding.cjs');
 const { verifyFriendsFileGalleryCapability, verifyFriendsFilePreviewCapability } = require('./friends-read-receipt-capability.cjs');
-const { readAuthenticatedDirectMailboxStorage } = require('./dm-relay-mailbox.cjs');
+const { readLocalFriendsFilePreviewAdvertisement, supportsPersistentFilePreview } = require('./friends-file-preview-publication.cjs');
+const { encodeFriendsOutgoingFilePreview } = require('./friends-file-preview-media.cjs');
 
 const isId = value => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
 const isTime = value => Number.isSafeInteger(value) && value > 0;
@@ -14,11 +15,6 @@ const revisionFields = ['digest', 'sendRevision', 'receiveRevision'];
 
 function supportsFiles(mailbox) {
   return mailbox?.supportsAttachmentReferences === true && mailbox.supportsAttachmentResume === true;
-}
-
-function supportsPreviewRoute(mailbox, profileId, deviceId, operation) {
-  return mailbox?.supportsFilePreviewCapability === true &&
-    readAuthenticatedDirectMailboxStorage(mailbox, profileId, deviceId, operation) === 'persistent';
 }
 
 function fileOriginAuthorization(originProfileId, originDeviceId, recipientProfileId) {
@@ -61,8 +57,9 @@ function createNativeFriendsDirectFiles({ api, devices, acquireRoute, withGaller
       (withGalleryRecipients !== undefined && typeof withGalleryRecipients !== 'function') ||
       typeof supportsPeer !== 'function' || typeof deferOriginals !== 'boolean' || typeof acceptRecoveryRequests !== 'boolean' ||
       typeof relayGalleryCapability !== 'boolean' ||
-      (previewQualification !== undefined && (typeof previewQualification?.readJPEG !== 'function' ||
-        typeof previewQualification?.readLocalAdvertisement !== 'function')) ||
+      (previewQualification !== undefined && (typeof previewQualification?.nativeImage?.createFromBuffer !== 'function' ||
+        typeof previewQualification?.BrowserWindow !== 'function' ||
+        (previewQualification?.allowsIncoming !== undefined && typeof previewQualification.allowsIncoming !== 'function'))) ||
       (readGalleryCapability !== undefined && typeof readGalleryCapability !== 'function') ||
       (shouldDownload !== undefined && (typeof shouldDownload !== 'function' || deferOriginals)) ||
       typeof clock !== 'function') {
@@ -109,7 +106,7 @@ function createNativeFriendsDirectFiles({ api, devices, acquireRoute, withGaller
   async function resolvePreviewSupport({ lease, scope, storage, signal }) {
     const { mailbox, peerDevice, pin } = lease;
     const { localProfileId, localDeviceId, peerProfileId, peerDeviceId, route, consentDigest } = scope.capability;
-    if (!previewQualification || !supportsPreviewRoute(mailbox, localProfileId, localDeviceId, 'send') ||
+    if (!previewQualification || !supportsPersistentFilePreview(lease, 'send') ||
         typeof lease.verifyPair !== 'function' || peerDevice?.deviceId !== peerDeviceId || !scope.requireCurrent()) return null;
     let proof;
     try {
@@ -131,7 +128,8 @@ function createNativeFriendsDirectFiles({ api, devices, acquireRoute, withGaller
       recipientAuthorization === scope.recipientAuthorization && reference.relayId === route.relayId &&
       reference.generationId === route.generationId && reference.routeRevision === scope.routeRevision && scope.requireCurrent();
     return Object.freeze({
-      readJPEG: input => previewQualification.readJPEG(input),
+      readJPEG: input => encodeFriendsOutgoingFilePreview({ nativeImage: previewQualification.nativeImage,
+        BrowserWindow: previewQualification.BrowserWindow, ...input }),
       allowPreviewReplay,
       supportsPreview: input => allowPreviewReplay(input) && !!verifyFriendsFilePreviewCapability({ proof, device: peerDevice,
         peerProfileId, signalPublicKey: pin, relayId: route.relayId, generationId: route.generationId, nowMs: clock(),
@@ -283,17 +281,18 @@ function createNativeFriendsDirectFiles({ api, devices, acquireRoute, withGaller
     if (!scope || !supportsFiles(lease.mailbox)) return null;
     const media = directory(input.profileId);
     if (typeof media !== 'string' || !path.isAbsolute(media) || !scope.requireCurrent()) return null;
-    const { localProfileId, localDeviceId, peerProfileId, peerDeviceId, route, consentDigest } = scope.capability;
-    const qualified = previewQualification && supportsPreviewRoute(lease.mailbox, localProfileId, localDeviceId, 'receive');
-    const advertisement = Object.freeze({ ...scope.capability, localRosterHead: lease.localRosterHead, routeRevision: scope.routeRevision });
+    const { localProfileId, localDeviceId, peerProfileId, peerDeviceId, route } = scope.capability;
+    const qualified = previewQualification && supportsPersistentFilePreview(lease, 'receive');
+    const mayShowPreview = () => scope.requireCurrent() &&
+      (previewQualification.allowsIncoming === undefined || previewQualification.allowsIncoming() === true);
     return Object.freeze({ directory: media, originAuthorization: scope.originAuthorization,
       recipientAuthorization: scope.recipientAuthorization, routeRevision: scope.routeRevision, mayReceive: scope.requireCurrent,
-      ...(qualified && { supportsPreview(address, reference) {
-        return scope.requireCurrent() && address.recipientProfileId === localProfileId && address.recipientDeviceId === localDeviceId &&
+      ...(qualified && { async supportsPreview(address, reference, tx) {
+        return mayShowPreview() && address.recipientProfileId === localProfileId && address.recipientDeviceId === localDeviceId &&
           address.senderProfileId === peerProfileId && address.senderDeviceId === peerDeviceId &&
           reference.relayId === route.relayId && reference.generationId === route.generationId &&
           reference.routeRevision === scope.routeRevision && reference.recipientAuthorization === scope.recipientAuthorization &&
-          previewQualification.readLocalAdvertisement(advertisement) === true;
+          (await readLocalFriendsFilePreviewAdvertisement(tx, { api, lease, nowMs: clock() }))?.supported === true && mayShowPreview();
       } }),
       ...(acceptRecoveryRequests && isTime(lease.routeBinding?.sendRevision) && {
         recoveryOriginAuthorization: fileOriginAuthorization(input.profileId, scope.localDeviceId, input.peerId),
