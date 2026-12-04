@@ -150,7 +150,7 @@ func (mailbox relayDeviceMailbox) submit(ctx context.Context, binding [32]byte, 
 			return err
 		}
 		now := gate.clock()
-		if !input.ExpiresAt.After(now) || input.ExpiresAt.After(now.Add(mailbox.maxTTL)) {
+		if !input.ExpiresAt.After(now) {
 			return relaypolicy.ErrDeviceEnvelopeUnavailable
 		}
 		address := relaypolicy.DeviceEnvelopeAddress{
@@ -178,6 +178,11 @@ func (mailbox relayDeviceMailbox) submit(ctx context.Context, binding [32]byte, 
 		fresh := errors.Is(err, sql.ErrNoRows)
 		if !fresh && (err != nil || !prior.Valid || prior.Int64 != route.Revision) {
 			return errRelayDirectRouteDenied
+		}
+		// A shorter policy bounds new work. A retry of a committed
+		// reservation must retain its original expiry and digest.
+		if fresh && input.ExpiresAt.After(now.Add(mailbox.maxTTL)) {
+			return relaypolicy.ErrDeviceEnvelopeUnavailable
 		}
 		if gate.pausedIngress != nil {
 			if err := mailbox.checkPausedIngress(ctx, tx, now, envelope, route.ExpiresAt, input.AttachmentIDs); err != nil {

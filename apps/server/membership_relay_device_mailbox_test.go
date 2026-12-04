@@ -265,7 +265,7 @@ func TestRelayDeviceMailboxAuthenticatesExactAddress(t *testing.T) {
 	}
 	key := relaypolicy.DeviceEnvelopeKey{SenderID: senderRoster.profileID, SenderDeviceID: senderID, EnvelopeID: strings.Repeat("e", 64)}
 	packet := relayDeviceSubmission{RecipientID: recipientRoster.profileID, RecipientDeviceID: recipientID,
-		EnvelopeID: key.EnvelopeID, ExpiresAt: now.Add(time.Minute), Ciphertext: []byte("opaque queued packet")}
+		EnvelopeID: key.EnvelopeID, ExpiresAt: now.Add(50 * time.Second), Ciphertext: []byte("opaque queued packet")}
 	future := packet
 	future.RouteRevision = 2
 	if _, err := mailbox.submit(ctx, senderBinding, senderToken, future); !errors.Is(err, errRelayDirectRouteDenied) || broker.record != nil {
@@ -284,12 +284,38 @@ func TestRelayDeviceMailboxAuthenticatesExactAddress(t *testing.T) {
 		activity(senderRoster.profileID, "sender-grant").SentMS != 0 {
 		t.Fatalf("a pending reservation was counted as accepted sender activity: %v", err)
 	}
+	oldTTL := mailbox.maxTTL
+	mailbox.maxTTL = 30 * time.Second
+	novel := packet
+	novel.EnvelopeID = strings.Repeat("b", 64)
+	if _, err := mailbox.submit(ctx, senderBinding, senderToken, novel); !errors.Is(err, relaypolicy.ErrDeviceEnvelopeUnavailable) || broker.record != nil {
+		t.Fatalf("new reservation bypassed the shorter queue retention: %v", err)
+	}
 	broker.beforePut = nil
 	for range 2 {
 		if sequence, err := mailbox.submit(ctx, senderBinding, senderToken, packet); err != nil || sequence != 41 {
-			t.Fatalf("canonical send or retry: sequence %d, error %v", sequence, err)
+			t.Fatalf("exact retry after tightening queue retention: sequence %d, error %v", sequence, err)
 		}
 	}
+	if broker.record == nil || !broker.record.ExpiresAt.Equal(packet.ExpiresAt) || broker.record.CiphertextDigest != sha256.Sum256(packet.Ciphertext) {
+		t.Fatal("shorter queue retention changed the original broker expiry or digest")
+	}
+	rewritten := packet
+	rewritten.ExpiresAt = now.Add(mailbox.maxTTL)
+	if _, err := mailbox.submit(ctx, senderBinding, senderToken, rewritten); !errors.Is(err, relaypolicy.ErrDeviceEnvelopeConflict) {
+		t.Fatalf("the same identifier accepted a rewritten expiry within the new cap: %v", err)
+	}
+	rewritten = packet
+	rewritten.Ciphertext = []byte("changed opaque queued packet")
+	if _, err := mailbox.submit(ctx, senderBinding, senderToken, rewritten); !errors.Is(err, relaypolicy.ErrDeviceEnvelopeConflict) {
+		t.Fatalf("the same identifier accepted a changed payload: %v", err)
+	}
+	allowed = false
+	if _, err := mailbox.submit(ctx, senderBinding, senderToken, packet); !errors.Is(err, errRelayDirectRouteDenied) {
+		t.Fatalf("exact retry bypassed revoked route: %v", err)
+	}
+	allowed = true
+	mailbox.maxTTL = oldTTL
 	if activity(senderRoster.profileID, "sender-grant").SentMS != now.UnixMilli() ||
 		activity(recipientRoster.profileID, "recipient-grant").ReceivedMS != 0 {
 		t.Fatal("accepted send renewed the recipient or missed the exact sender grant")
@@ -453,5 +479,11 @@ func TestRelayDeviceMailboxAuthenticatesExactAddress(t *testing.T) {
 	fenced.RouteRevision = 2
 	if sequence, err := mailbox.submit(ctx, senderBinding, senderToken, fenced); err != nil || sequence != 41 {
 		t.Fatalf("current expected revision did not admit the new packet: %d, %v", sequence, err)
+	}
+	mailbox.maxTTL = 30 * time.Second
+	elapsed = fenced.ExpiresAt.Sub(now)
+	fixture.now = now.Add(elapsed)
+	if _, err := mailbox.submit(ctx, senderBinding, senderToken, fenced); !errors.Is(err, relaypolicy.ErrDeviceEnvelopeUnavailable) {
+		t.Fatalf("exact retry extended original expiry: %v", err)
 	}
 }
