@@ -34,6 +34,7 @@ const { registerTemporaryFriendsOwnDeviceSyncIPC } = require('./friends-temporar
 const { registerTemporaryFriendsRelationshipIPC } = require('./friends-temporary-relationship-ipc.cjs');
 const { createNativeTemporarySiblingConsent } = require('./friends-native-temporary-sibling-consent.cjs');
 const { createTemporarySiblingDispatcher } = require('./friends-temporary-sibling-dispatch.cjs');
+const { createTemporarySiblingReceiptReconciler } = require('./friends-temporary-sibling-receipt.cjs');
 const { createTemporarySiblingRevoker } = require('./friends-temporary-sibling-revocation.cjs');
 const { createNativeTemporarySiblingSignalBootstrap, publishTemporarySiblingSignalPreKey } = require('./friends-temporary-sibling-signal.cjs');
 const { createFriendsOwnDeviceRelayRuntime } = require('./friends-own-device-relay-runtime.cjs');
@@ -243,6 +244,7 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
     ...(temporarySibling && { openTemporarySiblingDispatcher: createTemporarySiblingDispatcher({
       identity, devices: relayDevice, rosters: rosterReader, sibling: temporarySibling,
       publishReceiverPreKey: publishTemporarySiblingPreKey,
+      reconcileReceipt: createTemporarySiblingReceiptReconciler({ api: nativeSignal.api, acquireRoute: temporaryDirect.acquireRoute }),
       revokeRetiredRoute: createTemporarySiblingRevoker({ ...nativeContext, membership: membershipClient }),
     }), onLocalRelationshipClosed: () => ownDeviceRelay?.wake() }),
     ...(typeof direct?.standbyText?.stage === 'function' && { stageStandby(input) {

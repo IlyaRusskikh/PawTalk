@@ -679,6 +679,7 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
   let supportsConsentPreKey = false;
   let supportsConsentReceiptRecovery = false;
   let supportsRefreshedConsentReceipt = false;
+  let supportsTemporarySiblingReceipt = false;
   let supportsAttachments = false;
   let supportsAttachmentResume = false;
   let supportsAttachmentReferences = false;
@@ -775,6 +776,9 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
             const refreshedReceipt = response.headersDistinct['pawtalk-refreshed-consent-receipt'];
             supportsRefreshedConsentReceipt = supportsConsentReceiptRecovery && supportsDirectConsentRefresh &&
               refreshedReceipt?.length === 1 && refreshedReceipt[0] === '1';
+            const temporarySiblingReceipt = response.headersDistinct['pawtalk-temporary-sibling-receipt'];
+            supportsTemporarySiblingReceipt = supportsConsentReceiptRecovery && supportsTemporarySiblingRoster &&
+              temporarySiblingReceipt?.length === 1 && temporarySiblingReceipt[0] === '1';
             supportsAttachments = response.headers['pawtalk-attachments'] === '1';
             const resume = response.headersDistinct['pawtalk-attachment-resume'];
             supportsAttachmentResume = supportsAttachments && resume?.length === 1 && resume[0] === '1';
@@ -1146,6 +1150,7 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
     get supportsConsentPreKey() { return supportsConsentPreKey; },
     get supportsConsentReceiptRecovery() { return supportsConsentReceiptRecovery; },
     get supportsRefreshedConsentReceipt() { return supportsRefreshedConsentReceipt; },
+    get supportsTemporarySiblingReceipt() { return supportsTemporarySiblingReceipt; },
     get supportsAttachments() { return supportsAttachments; },
     get supportsAttachmentResume() { return supportsAttachmentResume; },
     get supportsAttachmentReferences() { return supportsAttachmentReferences; },

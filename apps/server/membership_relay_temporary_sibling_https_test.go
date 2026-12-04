@@ -4,10 +4,12 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/tls"
 	"database/sql"
+	"encoding/base64"
 	"encoding/hex"
 	"net"
 	"net/http"
@@ -20,22 +22,23 @@ import (
 )
 
 func TestTemporarySiblingConsentRequiresExactIndependentEnrollmentHTTPS(t *testing.T) {
-	t.Run("established", func(t *testing.T) { testTemporarySiblingConsentHTTPS(t, false, false, "", "") })
-	t.Run("anchor-lost-between-votes", func(t *testing.T) { testTemporarySiblingConsentHTTPS(t, true, false, "", "") })
-	t.Run("alternate", func(t *testing.T) { testTemporarySiblingConsentHTTPS(t, false, true, "", "") })
-	t.Run("expired-retained-vote", func(t *testing.T) { testTemporarySiblingConsentHTTPS(t, false, false, "retained", "") })
-	t.Run("expired-sibling-vote", func(t *testing.T) { testTemporarySiblingConsentHTTPS(t, false, false, "sibling", "") })
+	t.Run("established", func(t *testing.T) { testTemporarySiblingConsentHTTPS(t, false, false, false, "", "") })
+	t.Run("receipt", func(t *testing.T) { testTemporarySiblingConsentHTTPS(t, false, false, true, "", "") })
+	t.Run("anchor-lost-between-votes", func(t *testing.T) { testTemporarySiblingConsentHTTPS(t, true, false, false, "", "") })
+	t.Run("alternate", func(t *testing.T) { testTemporarySiblingConsentHTTPS(t, false, true, false, "", "") })
+	t.Run("expired-retained-vote", func(t *testing.T) { testTemporarySiblingConsentHTTPS(t, false, false, false, "retained", "") })
+	t.Run("expired-sibling-vote", func(t *testing.T) { testTemporarySiblingConsentHTTPS(t, false, false, false, "sibling", "") })
 }
 
 func TestTemporarySiblingTextNativeElectronHTTPS(t *testing.T) {
-	testTemporarySiblingConsentHTTPS(t, false, false, "", nativeRelayElectron(t))
+	testTemporarySiblingConsentHTTPS(t, false, false, false, "", nativeRelayElectron(t))
 }
 
-func testTemporarySiblingConsentHTTPS(t *testing.T, revokeBeforeCommit, alternate bool, expireVote, electron string) {
+func testTemporarySiblingConsentHTTPS(t *testing.T, revokeBeforeCommit, alternate, exerciseReceipt bool, expireVote, electron string) {
 	t.Helper()
 	timeout := 30 * time.Second
-	if expireVote != "" || (!alternate && !revokeBeforeCommit) {
-		timeout = time.Minute
+	if expireVote != "" || exerciseReceipt {
+		timeout = 90 * time.Second
 	}
 	if electron != "" {
 		timeout = 105 * time.Second
@@ -211,6 +214,9 @@ func testTemporarySiblingConsentHTTPS(t *testing.T, revokeBeforeCommit, alternat
 		if headers.Get("PawTalk-Sibling-Consent") != "1" || headers.Get("PawTalk-Temporary-Sibling-Roster") != "1" {
 			t.Fatal("temporary room did not advertise addressed sibling roster access")
 		}
+		if headers.Get("PawTalk-Temporary-Sibling-Receipt") != "1" {
+			t.Fatal("temporary room did not advertise exact sibling receipt replay")
+		}
 		return peer
 	}
 	openMailbox := func(actor relayDirectRoutePairParticipant, paw ed25519.PrivateKey, proof relayRosterProof, publish bool) *relayAttachmentHTTPTestPeer {
@@ -226,6 +232,8 @@ func testTemporarySiblingConsentHTTPS(t *testing.T, revokeBeforeCommit, alternat
 	duration := time.Minute
 	if electron != "" {
 		duration = 3 * time.Minute
+	} else if exerciseReceipt {
+		duration = 45 * time.Second
 	}
 	terms := relayDirectConsentTerms{route: relayVerifiedDirectRoutePairConsent{Scope: scope, First: first, Second: second,
 		ExpiresAtMS: at.Add(duration).UnixMilli(), PolicyExpiresAtMS: at.Add(duration).UnixMilli()},
@@ -384,9 +392,13 @@ func testTemporarySiblingConsentHTTPS(t *testing.T, revokeBeforeCommit, alternat
 	if !status.Active {
 		t.Fatal("independently enrolled confirmed sibling route is unavailable")
 	}
-	if !alternate && expireVote == "" {
+	readReceipt := map[string]any{"op": "getConsentReceipt", "digest": offer.Digest}
+	if exerciseReceipt {
 		publisher := openMailboxWithScopes(siblingActor, sibling, originalProof, false, relayRequestReceive|relayDirectSend)
-		attempt := strings.Repeat("d", 64)
+		attempt, err := temporarySiblingPreKeyAttempt(scope, retainedActor.Device, siblingActor.Device, offer.Digest)
+		if err != nil {
+			t.Fatal(err)
+		}
 		claim := map[string]any{"op": "claimConsentPreKey", "digest": offer.Digest, "attemptId": attempt}
 		checkNullClaim := func(wantExpired bool) {
 			t.Helper()
@@ -401,6 +413,7 @@ func testTemporarySiblingConsentHTTPS(t *testing.T, revokeBeforeCommit, alternat
 			}
 		}
 		checkNullClaim(false)
+		send(retainedPeer, readReceipt, http.StatusForbidden, nil)
 		first := publishSignedConsentPreKey(t, ctx, publisher, sibling, scope, siblingActor.Device, siblingActor.RosterHead,
 			gate.clock().Add(10*time.Second), 7)
 		fresh := publishSignedConsentPreKey(t, ctx, publisher, sibling, scope, siblingActor.Device, siblingActor.RosterHead,
@@ -410,6 +423,19 @@ func testTemporarySiblingConsentHTTPS(t *testing.T, revokeBeforeCommit, alternat
 		if claimed.Proof == nil || *claimed.Proof != first || len(headers.Values("PawTalk-Consent-PreKey-Expired")) != 0 {
 			t.Fatal("initial claim did not return the exact signed prekey without expiry signal")
 		}
+		var receipt struct{ Ciphertext []byte }
+		send(retainedPeer, readReceipt, http.StatusOK, &receipt)
+		if receipt.Ciphertext != nil {
+			t.Fatal("a prekey claim did not justify returning receipt ciphertext")
+		}
+		originalReceipt := []byte{2, 4, 6, 8}
+		publish := map[string]any{"op": "publishConsentReceipt", "digest": offer.Digest,
+			"ciphertext": base64.StdEncoding.EncodeToString(originalReceipt)}
+		send(originalPeer, readReceipt, http.StatusForbidden, nil)
+		send(siblingPeer, readReceipt, http.StatusForbidden, nil)
+		send(retainedPeer, publish, http.StatusForbidden, nil)
+		send(siblingPeer, publish, http.StatusOK, nil)
+		sentAtExpiry := status.ExpiresAtMS
 		timer := time.NewTimer(time.Until(time.UnixMilli(first.ExpiresAtMS)))
 		defer timer.Stop()
 		select {
@@ -420,6 +446,20 @@ func testTemporarySiblingConsentHTTPS(t *testing.T, revokeBeforeCommit, alternat
 		retainedPeer = openMailbox(retainedActor, retained.device, retainedProof, false)
 		checkNullClaim(true)
 		checkNullClaim(true)
+		send(retainedPeer, readReceipt, http.StatusOK, &receipt)
+		if !bytes.Equal(receipt.Ciphertext, originalReceipt) {
+			t.Fatal("an expired prekey suppressed or changed the original receipt")
+		}
+		send(siblingPeer, publish, http.StatusOK, nil)
+		publish["ciphertext"] = base64.StdEncoding.EncodeToString([]byte{2, 7})
+		send(siblingPeer, publish, http.StatusForbidden, nil)
+		var savedExpiry int64
+		var savedReceipt []byte
+		if err := store.db.QueryRowContext(ctx, `SELECT ciphertext,expires_at_ms FROM main.relay_consent_signal_receipts
+			WHERE relay_id=? AND generation_id=? AND consent_digest=?`, scope.RelayID, scope.GenerationID, offer.Digest).
+			Scan(&savedReceipt, &savedExpiry); err != nil || savedExpiry != sentAtExpiry || !bytes.Equal(savedReceipt, originalReceipt) {
+			t.Fatalf("receipt replay changed persisted bytes or deadline: deadline=%d, %v", savedExpiry, err)
+		}
 		claim["attemptId"] = strings.Repeat("e", 64)
 		if headers := send(retainedPeer, claim, http.StatusForbidden, nil); len(headers.Values("PawTalk-Consent-PreKey-Expired")) != 0 {
 			t.Fatal("another attempt learned the allocation expired")
@@ -431,11 +471,26 @@ func testTemporarySiblingConsentHTTPS(t *testing.T, revokeBeforeCommit, alternat
 			spentID == fresh.ECPreKeyID {
 			t.Fatalf("expired retry replaced the spent key: %d, %v", spentID, err)
 		}
+		originalPeer = openMailbox(originalActor, original.device, originalProof, false)
+		siblingPeer = openMailbox(siblingActor, sibling, originalProof, false)
 	}
 	send(originalPeer, invalidate, http.StatusOK, nil)
 	send(siblingPeer, map[string]any{"op": "lookupDirectConsent", "digest": offer.Digest}, http.StatusOK, &status)
 	if !status.Active {
 		t.Fatal("an established independently enrolled route depends on the former anchor")
+	}
+	if exerciseReceipt {
+		send(retainedPeer, readReceipt, http.StatusOK, nil)
+		timer := time.NewTimer(time.Until(time.UnixMilli(status.ExpiresAtMS)))
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+		retainedPeer = openMailbox(retainedActor, retained.device, retainedProof, false)
+		send(retainedPeer, readReceipt, http.StatusForbidden, nil)
+		return
 	}
 	if _, err := gate.change(ctx, strings.Repeat("b", 64), func(ctx context.Context, tx *sql.Tx) error {
 		result, err := tx.ExecContext(ctx, `DELETE FROM main.relay_temporary_device_enrollment

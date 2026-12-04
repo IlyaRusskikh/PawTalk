@@ -207,7 +207,7 @@ async function readOutgoingTemporaryTextBinding(tx, address) {
 
 // address is the original message direction. decryptReceipt must authenticate
 // the reverse device pair using the same trusted ratchet session and transaction.
-async function acceptDMReceipt({ address, ciphertext, storage }) {
+async function acceptDMReceipt({ address, ciphertext, storage, temporary }) {
   const target = copyAddress(address);
   const receipt = Buffer.from(checkBytes(ciphertext));
   const receiptDigest = digest(receipt);
@@ -215,7 +215,9 @@ async function acceptDMReceipt({ address, ciphertext, storage }) {
     await rejectInteractiveReservation(tx, reverseAddress(target));
     const pending = await tx.getOutgoing(target);
     if (pending === null) throw new Error('DM receipt has no matching outbox envelope');
-    if (await readStandbyPacketDigest(tx, target) !== null || await readOutgoingTemporaryTextBinding(tx, target)) {
+    const binding = await readOutgoingTemporaryTextBinding(tx, target);
+    if (await readStandbyPacketDigest(tx, target) !== null ||
+        (binding ? temporaryTextScopeDigest(binding) : null) !== (temporary ? temporaryTextScopeDigest(temporary) : null)) {
       throw new Error('DM envelope is bound to another Relay');
     }
     if (pending.receiptDigest !== null) {

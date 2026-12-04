@@ -2,8 +2,11 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"time"
@@ -71,7 +74,14 @@ func (mailbox relayDeviceMailbox) consentReceiptHTTP(ctx context.Context, contro
 		if err != nil || (publish && sibling != actor) {
 			return errRelayDirectRouteDenied
 		}
-		if err := requireConsentReceiptAllocation(ctx, tx, scope, request.digest, collection, retained, sibling); err != nil {
+		attempt := collection.AttemptID
+		if mailbox.temporarySiblingStore() != nil && collection.TemporaryWitnesses != nil && !collection.Alternate {
+			attempt, err = temporarySiblingPreKeyAttempt(scope, retained.Device, sibling.Device, request.digest)
+			if err != nil {
+				return err
+			}
+		}
+		if err := requireConsentReceiptAllocationAttempt(ctx, tx, scope, request.digest, attempt, retained, sibling); err != nil {
 			return err
 		}
 		present, err := relayStrictRouteTablePresent(ctx, tx, relaypolicy.ConsentSignalReceiptTable)
@@ -130,8 +140,14 @@ func (mailbox relayDeviceMailbox) consentReceiptHTTP(ctx context.Context, contro
 func requireConsentReceiptAllocation(ctx context.Context, tx *sql.Tx, scope relaypolicy.FriendCodeScope, digest string,
 	collection relaySiblingCollection, retained, sibling relayDirectRoutePairParticipant,
 ) error {
+	return requireConsentReceiptAllocationAttempt(ctx, tx, scope, digest, collection.AttemptID, retained, sibling)
+}
+
+func requireConsentReceiptAllocationAttempt(ctx context.Context, tx *sql.Tx, scope relaypolicy.FriendCodeScope, digest, attempt string,
+	retained, sibling relayDirectRoutePairParticipant,
+) error {
 	spent, err := relaypolicy.HasConsentSignalPreKeyAllocation(ctx, tx, scope, relaypolicy.ConsentSignalPreKeyClaim{
-		ConsentDigest: digest, AttemptID: collection.AttemptID,
+		ConsentDigest: digest, AttemptID: attempt,
 		RequesterID: retained.Device.ProfileID, RequesterDeviceID: retained.Device.DeviceID,
 		RequesterGrantID: retained.GrantID, RequesterRosterHead: retained.RosterHead,
 		RecipientID: sibling.Device.ProfileID, RecipientDeviceID: sibling.Device.DeviceID,
@@ -141,4 +157,23 @@ func requireConsentReceiptAllocation(ctx context.Context, tx *sql.Tx, scope rela
 		return errRelayDirectRouteDenied
 	}
 	return nil
+}
+
+// Match the exact temporary sibling bootstrap attempt in the native Client.
+// Every field after the domain is a fixed lowercase hex identifier, so Go and
+// JSON.stringify encode this array identically.
+func temporarySiblingPreKeyAttempt(scope relaypolicy.FriendCodeScope, initiator, recipient relayDirectRoutePairDevice, digest string) (string, error) {
+	fields := []string{scope.RelayID, scope.GenerationID, initiator.ProfileID, initiator.DeviceID,
+		recipient.ProfileID, recipient.DeviceID, digest}
+	for _, id := range fields {
+		if !validHexID(id, 64) {
+			return "", errRelayDirectRouteDenied
+		}
+	}
+	frame, err := json.Marshal(append([]string{"pawtalk-temporary-sibling-prekey-claim-v1"}, fields...))
+	if err != nil {
+		return "", err
+	}
+	hash := sha256.Sum256(frame)
+	return hex.EncodeToString(hash[:]), nil
 }

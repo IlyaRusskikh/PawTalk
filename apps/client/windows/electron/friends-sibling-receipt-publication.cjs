@@ -83,4 +83,4 @@ async function publishSavedSiblingReceipt({ record, authority, storage, signal, 
   }
 }
 
-module.exports = { publishSavedSiblingReceipt };
+module.exports = { publishSavedSiblingReceipt, readSavedReceipt };

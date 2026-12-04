@@ -1,7 +1,7 @@
 'use strict';
 
 const assert = require('node:assert/strict');
-const { randomBytes, sign } = require('node:crypto');
+const { createHash, randomBytes, sign } = require('node:crypto');
 const { readFileSync } = require('node:fs');
 const { rm } = require('node:fs/promises');
 const path = require('node:path');
@@ -39,16 +39,19 @@ const { createNativeTemporaryFriendsConsent } = require('../electron/friends-nat
 const { processTemporaryFriendsConsents } = require('../electron/friends-temporary-consent-worker.cjs');
 const { createTemporarySiblingRevoker } = require('../electron/friends-temporary-sibling-revocation.cjs');
 const { listRetiredTemporarySiblingRoutesFromTransaction } = require('../electron/friends-temporary-sibling-route-store.cjs');
+const { createTemporarySiblingReceiptReconciler } = require('../electron/friends-temporary-sibling-receipt.cjs');
+const { createTemporarySiblingDispatcher } = require('../electron/friends-temporary-sibling-dispatch.cjs');
 const { createNativeTemporarySiblingSignalBootstrap, publishTemporarySiblingSignalPreKey,
   temporarySiblingSignalState } = require('../electron/friends-temporary-sibling-signal.cjs');
 const { createNativeFriendsDirectOutbox } = require('../electron/friends-native-direct-outbox.cjs');
 const { createTemporaryFriendsDirectInbox } = require('../electron/friends-temporary-direct-inbox.cjs');
 const { bindTemporaryFriendsDelivery } = require('../electron/friends-temporary-direct-delivery.cjs');
 const { listPendingFriendsTextFromTransaction } = require('../electron/friends-pending-text.cjs');
-const { listStagedOutgoingDMText } = require('../electron/dm-outgoing-text.cjs');
+const { listStagedOutgoingDMText, readOutgoingDMTextEvidenceFromTransaction } = require('../electron/dm-outgoing-text.cjs');
 const { processRelayOutboxPage } = require('../electron/dm-relay-delivery.cjs');
 
 const clock = Date.now;
+const recoverReceipt = process.env.PAWTALK_QUALIFY_TEMPORARY_SIBLING_RECEIPT_RECOVERY === '1';
 const id = () => randomBytes(32).toString('hex');
 const signProof = (key, prepared) => ({ ...prepared.proof, signature: sign(null, prepared.frame, key).toString('base64url') });
 
@@ -293,7 +296,7 @@ async function exerciseDelivery({ c, p1, p2, api, episodeId, closers, choiceFor,
   assert.equal(await new FriendsPairStore({ storage: p2.storage, localProfileId: peerId }).readPair(peerId, profileId), null);
 
   const temporary = createNativeFriendsDirectOutbox({ ...c.terms, acquireRoute: c.direct.acquireRoute, withTextRecipients: c.direct.withTextRecipients,
-    textTTL: 25_000, temporaryRoute: true, requireCompleteTextRoster: true, enableTemporaryPendingText: true,
+    textTTL: recoverReceipt ? 14_000 : 25_000, temporaryRoute: true, requireCompleteTextRoster: true, enableTemporaryPendingText: true,
     prepareTemporarySiblingBootstrap: createNativeTemporarySiblingSignalBootstrap({ api, acquireRoute: c.direct.acquireRoute, clock }) });
   const outbox = bindTemporaryFriendsDelivery({ temporary,
     primary: { stage() { assert.fail('Temporary delivery must never fall back to a public route'); }, outbox: {}, inbox: {} } });
@@ -379,6 +382,7 @@ async function exerciseText({ c, p1, p2, api, closers, scopeFor, signal, require
     };
   }));
   async function round(kind, text, preparedMessageId) {
+    const recovering = recoverReceipt && preparedMessageId !== undefined;
     const messageId = preparedMessageId ?? id();
     if (!preparedMessageId) assert.equal((await stage(messageId, text)).status, 'staged');
     const { items: copies } = await queue();
@@ -395,13 +399,36 @@ async function exerciseText({ c, p1, p2, api, closers, scopeFor, signal, require
       assert.equal(saved.ciphertext[0], party === p2 ? kind : api.CiphertextMessageType.Whisper);
       assert.equal(saved.receiptDigest, null, 'Relay PubAck is not a device receipt');
       const arrived = await pollers[index]();
-      assert.equal(arrived.processed, 1, party.name + ' Inbox ' + JSON.stringify(arrived));
+      assert.equal(arrived.processed, recovering && party === p2 ? 0 : 1, party.name + ' Inbox ' + JSON.stringify(arrived));
       const stored = await party.storage.transaction(tx => tx.getIncoming(address));
       assert.equal(stored?.messageId, messageId);
       assert.equal(stored?.receipt[0], api.CiphertextMessageType.Whisper);
     }
     const acknowledged = await pollers[0]();
-    assert.equal(acknowledged.processed, 2, 'C Inbox ' + JSON.stringify(acknowledged));
+    assert.equal(acknowledged.processed, recovering ? 1 : 2, 'C Inbox ' + JSON.stringify(acknowledged));
+    if (recovering) {
+      const exact = byDevice.get(p2.local.deviceId);
+      const before = await c.storage.transaction(tx => tx.getOutgoing(exact));
+      assert.equal(before.receiptDigest, null, 'the normal receipt was dropped');
+      const dispatcher = party => createTemporarySiblingDispatcher({ ...party.terms, sibling: party.sibling,
+        reconcileReceipt: createTemporarySiblingReceiptReconciler({ api, acquireRoute: party.direct.acquireRoute }),
+      })(scopeFor(party));
+      const receive = dispatcher(p2);
+      const send = dispatcher(c);
+      await receive.poll();
+      const originalEvidence = await c.storage.transaction(tx => readOutgoingDMTextEvidenceFromTransaction(tx, exact));
+      assert.ok(originalEvidence?.expiresAtMs);
+      const wait = originalEvidence.expiresAtMs - clock();
+      if (wait >= 0) await delay(wait + 15, undefined, { signal });
+      assert.equal(await send.poll(), true);
+      const after = await c.storage.transaction(tx => tx.getOutgoing(exact));
+      assert.deepEqual(after.ciphertext, before.ciphertext, 'recovery does not retransmit or reencrypt the message');
+      const savedReceipt = (await p2.storage.transaction(tx => tx.getIncoming(exact))).receipt;
+      assert.equal(after.receiptDigest, createHash('sha256').update(savedReceipt).digest('hex'));
+      assert.equal(await send.poll(), false, 'a receipt settles the same outbox entry exactly once');
+      await receive.poll();
+      console.log('PASS native recovery fetched and applied the saved receipt after the original envelope expired');
+    }
     for (const address of byDevice.values()) assert.match((await c.storage.transaction(tx => tx.getOutgoing(address))).receiptDigest, /^[a-f0-9]{64}$/);
     return byDevice;
   }

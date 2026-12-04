@@ -17,6 +17,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"sync"
@@ -65,15 +66,18 @@ type siblingNativeWireKey struct {
 }
 
 type temporarySiblingNativeTrace struct {
-	mu       sync.Mutex
-	active   bool
-	accepted map[string]int
-	rejected map[string]int
-	devices  map[string]string
-	sends    map[siblingNativeWireKey]byte
-	fetches  map[siblingNativeWireKey]bool
-	acks     map[siblingNativeWireKey]bool
-	prekeys  int
+	mu                              sync.Mutex
+	active                          bool
+	accepted                        map[string]int
+	rejected                        map[string]int
+	devices                         map[string]string
+	sends                           map[siblingNativeWireKey]byte
+	fetches                         map[siblingNativeWireKey]bool
+	acks                            map[siblingNativeWireKey]bool
+	prekeys                         int
+	dropFirstReceipt                bool
+	receiptDropped                  bool
+	receiptSender, receiptRecipient string
 }
 
 func newTemporarySiblingNativeTrace() *temporarySiblingNativeTrace {
@@ -106,6 +110,15 @@ func (trace *temporarySiblingNativeTrace) wrap(handler http.Handler) http.Handle
 			Ciphertext        string `json:"ciphertext"`
 		}
 		_ = json.Unmarshal(raw, &wire)
+		trace.mu.Lock()
+		if wire.Op == "submit" && trace.dropFirstReceipt && !trace.receiptDropped &&
+			trace.devices[request.RemoteAddr] == trace.receiptSender && wire.RecipientDeviceID == trace.receiptRecipient {
+			trace.receiptDropped = true
+			trace.mu.Unlock()
+			_ = writeRelayMailboxHTTP(writer, http.StatusServiceUnavailable, map[string]string{"error": "unavailable"})
+			return
+		}
+		trace.mu.Unlock()
 		request.Body = io.NopCloser(bytes.NewReader(raw))
 		response := &temporarySiblingNativeResponse{ResponseWriter: writer, capture: wire.Op == "claimConsentPreKey"}
 		handler.ServeHTTP(response, request)
@@ -230,6 +243,9 @@ func runTemporarySiblingNativeHTTPS(t *testing.T, ctx context.Context, electron,
 	command := exec.CommandContext(ctx, electron, script)
 	command.Stdin = bytes.NewReader(manifest)
 	trace.mu.Lock()
+	trace.dropFirstReceipt = os.Getenv("PAWTALK_QUALIFY_TEMPORARY_SIBLING_RECEIPT_RECOVERY") == "1"
+	trace.receiptSender = sibling.actor.Device.DeviceID
+	trace.receiptRecipient = retained.actor.Device.DeviceID
 	trace.active = true
 	trace.mu.Unlock()
 	output, err := command.CombinedOutput()
@@ -244,7 +260,11 @@ func runTemporarySiblingNativeHTTPS(t *testing.T, ctx context.Context, electron,
 	const signalWhisperType = 2
 	const signalPreKeyType = 3
 	for packet, kind := range trace.sends {
-		if !trace.fetches[packet] || !trace.acks[packet] {
+		if !trace.fetches[packet] {
+			continue
+		}
+		isRecoveryPacket := trace.dropFirstReceipt && packet.sender == contactID && packet.recipient == siblingID && kind == signalPreKeyType
+		if !trace.acks[packet] && !isRecoveryPacket {
 			continue
 		}
 		if packet.sender == contactID && packet.recipient == siblingID {
@@ -265,9 +285,16 @@ func runTemporarySiblingNativeHTTPS(t *testing.T, ctx context.Context, electron,
 			originalReceipts++
 		}
 	}
+	expectedReverse := 2
+	if trace.dropFirstReceipt {
+		expectedReverse = 1
+		if !trace.receiptDropped || trace.accepted["publishConsentReceipt"] != 1 || trace.accepted["getConsentReceipt"] != 1 {
+			t.Errorf("missing actual temporary receipt recovery: dropped=%t accepted=%v", trace.receiptDropped, trace.accepted)
+		}
+	}
 	if trace.accepted["requestSiblingConsent"] == 0 || trace.accepted["acceptSiblingConsent"] == 0 ||
 		trace.accepted["confirmDirectConsent"] < 2 || trace.prekeys == 0 || forward != 1 || subsequent < 1 ||
-		reverse < 2 || originalCount < 2 || originalReceipts < 2 {
+		reverse != expectedReverse || originalCount < 2 || originalReceipts < 2 {
 		t.Errorf("temporary sibling native evidence incomplete: accepted=%v rejected=%v prekey claims=%d P2=%d+%d receipts=%d P1=%d receipts=%d",
 			trace.accepted, trace.rejected, trace.prekeys, forward, subsequent, reverse, originalCount, originalReceipts)
 	}

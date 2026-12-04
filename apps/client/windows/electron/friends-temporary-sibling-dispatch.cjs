@@ -5,11 +5,14 @@ const { listCurrentTemporarySiblingRoutesFromTransaction, listRetiredTemporarySi
   require('./friends-temporary-sibling-route-store.cjs');
 const { installVerifiedTemporarySiblingRelationship } = require('./friends-relationship-proof.cjs');
 
-function createTemporarySiblingDispatcher({ identity, devices, rosters, sibling, revokeRetiredRoute, publishReceiverPreKey, clock = Date.now }) {
+function createTemporarySiblingDispatcher({ identity, devices, rosters, sibling, revokeRetiredRoute, publishReceiverPreKey,
+  reconcileReceipt, clock = Date.now }) {
   return ({ storage, profileId, signal, requireCurrent }) => {
     let after = '';
     let publishedRoom = '';
     let retiredAfter = '';
+    let receiptAfter = '';
+    const settledReceipts = new Set();
     const live = () => !signal.aborted && requireCurrent() === true;
 
     async function poll() {
@@ -50,6 +53,24 @@ function createTemporarySiblingDispatcher({ identity, devices, rosters, sibling,
             temporaryRoom: route.temporaryRoom, rosterHead: route.rosterHeads.localRosterHead });
         }
       }
+      let recoveredReceipt = false;
+      if (reconcileReceipt && live()) {
+        const present = new Set(current.installed.map(route => route.digest));
+        for (const digest of settledReceipts) if (!present.has(digest)) settledReceipts.delete(digest);
+        const pending = current.installed.filter(route => !settledReceipts.has(route.digest))
+          .sort((a, b) => a.digest < b.digest ? -1 : 1);
+        const route = pending.find(item => item.digest > receiptAfter) ?? pending[0];
+        if (route) {
+          receiptAfter = route.digest;
+          try {
+            const outcome = await reconcileReceipt({ storage, route, signal, requireCurrent: live });
+            if (outcome === 'published' || outcome === 'recovered') settledReceipts.add(route.digest);
+            recoveredReceipt = outcome === 'recovered';
+          } catch {
+            if (!live()) return false;
+          }
+        }
+      }
       const targets = new Map();
       for (const { job, binding, rosterHeads } of current.entries) {
         if (!live()) return false;
@@ -68,14 +89,14 @@ function createTemporarySiblingDispatcher({ identity, devices, rosters, sibling,
       }
       const sorted = [...targets.keys()].sort();
       const key = sorted.find(key => key > after) ?? sorted[0];
-      if (!key || !live()) return false;
+      if (!key || !live()) return recoveredReceipt;
       after = key;
       const candidate = await sibling.request({ ...targets.get(key), storage, localProfileId: profileId, signal, requireCurrent: live });
-      if (candidate?.status !== 'active') return false;
+      if (candidate?.status !== 'active') return recoveredReceipt;
       try {
         const installed = await installVerifiedTemporarySiblingRelationship({ storage, candidate, localRoot: root.profileKey,
           signal, requireCurrent: live, clock });
-        return installed?.status === 'installed';
+        return installed?.status === 'installed' || recoveredReceipt;
       } finally { candidate.release(); }
     }
 

@@ -490,6 +490,9 @@ func (handler *relayMailboxHTTPHandler) ServeHTTP(w http.ResponseWriter, r *http
 		}
 		if request.op == "finish" && handler.mailbox.consentReceiptHTTPEnabled() {
 			w.Header().Set("PawTalk-Consent-Receipt", "1")
+			if handler.temporaryEnrollment && handler.storageClass == "volatile" && handler.mailbox.temporarySiblingStore() != nil {
+				w.Header().Set("PawTalk-Temporary-Sibling-Receipt", "1")
+			}
 			if handler.mailbox.directConsentIssueHTTPEnabled() {
 				w.Header().Set("PawTalk-Refreshed-Consent-Receipt", "1")
 			}

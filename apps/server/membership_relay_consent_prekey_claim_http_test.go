@@ -15,6 +15,16 @@ import (
 	"pawtalk/server/internal/relaypolicy"
 )
 
+func TestTemporarySiblingPreKeyAttemptMatchesNativeJSON(t *testing.T) {
+	id := func(digit string) string { return strings.Repeat(digit, 64) }
+	got, err := temporarySiblingPreKeyAttempt(relaypolicy.FriendCodeScope{RelayID: id("1"), GenerationID: id("2")},
+		relayDirectRoutePairDevice{id("3"), id("4")}, relayDirectRoutePairDevice{id("5"), id("6")}, id("7"))
+	// SHA-256 of JSON.stringify(['pawtalk-temporary-sibling-prekey-claim-v1', ...fields]).
+	if err != nil || got != "128c5064df44ff53f2ffbd75ccce1b5dcfc7ef2674024fac88b1f00879b22097" {
+		t.Fatalf("native attempt digest mismatch: %s (%v)", got, err)
+	}
+}
+
 func exerciseRelaySiblingPreKeyClaim(t *testing.T, ctx context.Context, fixture *relayDirectRouteTestFixture,
 	host *directConsentHostFixture, retained, sibling, excluded *relayAttachmentHTTPTestPeer, siblingDevice relayDirectRoutePairDevice,
 	rosterHead, digest, anchorDigest, attemptID string, recoverReceipt bool, afterReceipt func([]byte),
