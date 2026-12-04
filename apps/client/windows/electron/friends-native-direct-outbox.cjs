@@ -764,6 +764,7 @@ function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTe
           const snapshot = await pairs.readPairFromTransaction(tx, profileId, peerId);
           if (!snapshot || snapshot.pair.blocked || snapshot.pair.revision !== expectedPairRevision ||
               snapshot.pair.friendSinceMs !== friendSinceMs) throw new DirectOutboxAuthorityLost();
+          if (await tx.hasRetiredUnstagedText?.({ profileId, peerId, messageId })) throw new DirectOutboxAuthorityLost();
           const savedSet = await tx.getState(recipientSetNamespace, [profileId, peerId, messageId].join('.'));
           if (savedSet !== null && (!Buffer.isBuffer(savedSet) || savedSet.length !== 40 || !await tx.getOutgoing(address))) {
             throw new DirectOutboxAuthorityLost();

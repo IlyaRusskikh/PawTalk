@@ -198,4 +198,6 @@ For temporary rooms, both devices on the same Friends profile must enter with in
 
 When a linked-device delivery proposal expires after a single confirmation, the temporary Relay can issue a fresh ticket for the same addressed attempt while the original anchor and the three independent enrollments are still current. Both participants confirm the new offer. The addressed client asks for approval again even if it lost the response to accepting the previous ticket. HTTPS tests cover expiration after either participant's vote and rejection of the old ticket and offer.
 
+The temporary sibling receipt test drops ordinary receipt submission after the recipient commits the first packet. The sender then obtains the saved receipt over the still-authorized route, authenticates it in the original Signal session after envelope expiry, and updates the same history entry. Separate protected-store and renderer tests cover returning a never-prepared message to an empty draft when it needs new device authorization. The move retires the original send ID and requires another explicit send from the editor.
+
 Production dependencies, PR, merge, tags and publication each retain their existing approval boundary. Test artifacts and raw logs stay in local work records.

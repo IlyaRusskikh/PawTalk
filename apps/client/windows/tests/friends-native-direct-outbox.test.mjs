@@ -7,6 +7,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import directOutbox from '../electron/friends-native-direct-outbox.cjs';
+import history from '../electron/friends-history-service.cjs';
 import outgoingText from '../electron/dm-outgoing-text.cjs';
 import outgoingHistory from '../electron/dm-outgoing-history.cjs';
 import pairStore from '../electron/friends-pair-store.cjs';
@@ -72,7 +73,12 @@ async function fixture(t, { withSession = true, packetType = 2, expiresAtMs = ba
     },
     remove(key) { pending.delete(key); },
     listInbox() { return []; },
-    listConversationTimeline() { return []; },
+    listConversationTimeline(owner, peer, before, limit) {
+      const prefix = 'timeline.' + owner + '.' + peer + '.';
+      return [...pending.keys()].filter(key => key.startsWith(prefix)).map(key => key.slice(prefix.length))
+        .filter(sequence => !before || sequence < before).sort().reverse().slice(0, limit)
+        .map(sequence => [sequence, Buffer.from(pending.get(prefix + sequence))]);
+    },
     close() {},
   }, profileId);
   let db = open('initialize');
@@ -706,6 +712,139 @@ test('waiting temporary text survives reopen, never claims keys for a different 
     assert.equal((await tx.readOutgoingHistory(origin))?.text, input.text);
     assert.equal(await tx.prepareExpiredOutgoingTextRetry(origin), null);
   });
+});
+
+test('moving an exact temporary pending text to the draft retires only its unsent intent and fences the old tokens', async t => {
+  const native = nativePath && createRequire(import.meta.url)(path.resolve(nativePath));
+  const f = await fixture(t, { multi: true, temporary: true, native });
+  const { enqueuePendingFriendsTextFromTransaction, listPendingFriendsTextFromTransaction } = pendingText;
+  const nextId = id('8');
+  const intent = { localDeviceId, peerProfileId: peerId, peerRosterHead: id('d'), localRosterHead: id('1'),
+    temporaryRoom, cohortDigest: id('5'), selectionRevision: 0, pairRevision: 1, friendSinceMs,
+    messageId, text: f.input.text, createdAtMs: baseTime, expiresAtMs: baseTime + textTTL };
+  await f.db.transaction(async tx => {
+    assert.equal((await enqueuePendingFriendsTextFromTransaction(tx, { localProfileId: profileId, nowMs: baseTime, intent })).status, 'queued');
+    await tx.savePendingOutgoingText({ profileId, peerId, messageId, text: intent.text, sentAtMs: baseTime, authorizationRequired: true });
+    assert.equal((await enqueuePendingFriendsTextFromTransaction(tx, { localProfileId: profileId, nowMs: baseTime,
+      intent: { ...intent, messageId: nextId } })).status, 'queued');
+    await tx.savePendingOutgoingText({ profileId, peerId, messageId: nextId, text: intent.text, sentAtMs: baseTime });
+  });
+  const stage = t.mock.fn(async () => ({ status: 'unavailable' }));
+  let selectedDeviceId = localDeviceId;
+  const service = history.createFriendsHistoryService({
+    readIdentity: async () => ({ profileId }),
+    openStore: async () => ({ ...f.store, close() {} }),
+    mayRead: () => true,
+    now: () => f.state.time,
+    readRelaySelectionMissing: async () => 'temporary-text',
+    messaging: { stage, outbox: { getDeviceId: async () => selectedDeviceId } },
+  });
+  t.after(() => service.close());
+  const open = await service.conversation({ peerId });
+  assert.equal(open.status, 'ready');
+  assert.equal(open.temporaryTextOnly, true);
+  const input = { peerId, messageId, token: open.deliveryToken, draftToken: open.draftToken };
+  assert.deepEqual(await service.restorePendingTextDraft(input, () => false), { status: 'locked' });
+  assert.deepEqual(await service.restorePendingTextDraft({ ...input, text: 'renderer-supplied' }, () => true), { status: 'invalid-request' });
+  selectedDeviceId = id('a');
+  assert.deepEqual(await service.restorePendingTextDraft(input, () => true), { status: 'unavailable' });
+  selectedDeviceId = localDeviceId;
+  assert.deepEqual(await service.restorePendingTextDraft({ ...input, messageId: nextId }, () => true), { status: 'unavailable' });
+  assert.deepEqual(await service.saveConversationDraft({ peerId, token: open.draftToken, text: 'Preserve this draft' }), { status: 'saved' });
+  assert.deepEqual(await service.restorePendingTextDraft(input, () => true), { status: 'draft-exists' });
+  await f.db.transaction(async tx => {
+    assert.equal(await f.pairs.readDraftFromTransaction(tx, profileId, peerId, friendSinceMs), 'Preserve this draft');
+    assert.equal((await listPendingFriendsTextFromTransaction(tx, { localProfileId: profileId })).length, 2);
+  });
+  assert.deepEqual(await service.saveConversationDraft({ peerId, token: open.draftToken, text: '' }), { status: 'saved' });
+
+  let checks = 0;
+  assert.deepEqual(await service.restorePendingTextDraft(input, () => ++checks < 5), { status: 'locked' });
+  await f.db.transaction(async tx => {
+    assert.equal(await f.pairs.readDraftFromTransaction(tx, profileId, peerId, friendSinceMs), null);
+    assert.equal((await listPendingFriendsTextFromTransaction(tx, { localProfileId: profileId })).length, 2);
+  });
+  await f.db.transaction(tx => f.pairs.writeDraftFromTransaction(tx, profileId, peerId, friendSinceMs - 20, 'Hidden old friendship draft'));
+  assert.equal((await f.db.transaction(tx => f.pairs.readDraftFromTransaction(tx, profileId, peerId, friendSinceMs))), null);
+  const result = await service.restorePendingTextDraft(input, () => true);
+  assert.equal(result.status, 'restored');
+  assert.equal(result.draft, intent.text);
+  assert.notEqual(result.draftToken, open.draftToken);
+  assert.notEqual(result.sendToken, open.sendToken);
+  assert.deepEqual(await service.restorePendingTextDraft(input, () => true), { status: 'unavailable' });
+  assert.deepEqual(await service.saveConversationDraft({ peerId, token: open.draftToken, text: '' }), { status: 'invalid-request' });
+  assert.equal(stage.mock.callCount(), 0, 'restoring the draft does not ask a relay to send it');
+  assert.equal(f.encryptions(), 0);
+  assert.deepEqual((await listCopies(f)).items, []);
+  await f.reopen();
+  await f.db.transaction(async tx => {
+    assert.equal(await f.pairs.readDraftFromTransaction(tx, profileId, peerId, friendSinceMs), intent.text);
+    assert.deepEqual((await listPendingFriendsTextFromTransaction(tx, { localProfileId: profileId })).map(item => item.messageId), [nextId]);
+    assert.equal(await tx.readOutgoingHistoryDelivery({ profileId, peerId, messageId, nowMs: baseTime }), null);
+    assert.equal(await tx.hasRetiredUnstagedText({ profileId, peerId, messageId }), true);
+    assert.equal(await tx.hasCommittedOutgoingIntent({ profileId, peerId, messageId,
+      textDigest: createHash('sha256').update(JSON.stringify(intent.text)).digest() }), false);
+    assert.equal((await tx.readOutgoingHistoryDelivery({ profileId, peerId, messageId: nextId, nowMs: baseTime })).deliveryStatus, 'queued');
+  });
+  assert.deepEqual(await f.stage(f.input), { status: 'unavailable' }, 'the compatibility writer cannot stage a retired message ID');
+  assert.equal(f.encryptions(), 0);
+});
+
+test('an error after fencing the draft requires a fresh protected read of either durable outcome', async t => {
+  for (const committed of [false, true]) {
+    const f = await fixture(t, { temporary: true });
+    const { enqueuePendingFriendsTextFromTransaction, listPendingFriendsTextFromTransaction } = pendingText;
+    const intent = { localDeviceId, peerProfileId: peerId, peerRosterHead: id('d'), localRosterHead: id('1'),
+      temporaryRoom, cohortDigest: id('5'), selectionRevision: 0, pairRevision: 1, friendSinceMs,
+      messageId, text: f.input.text, createdAtMs: baseTime, expiresAtMs: baseTime + textTTL };
+    await f.db.transaction(async tx => {
+      assert.equal((await enqueuePendingFriendsTextFromTransaction(tx, { localProfileId: profileId, nowMs: baseTime, intent })).status, 'queued');
+      await tx.savePendingOutgoingText({ profileId, peerId, messageId, text: intent.text, sentAtMs: baseTime, authorizationRequired: true });
+    });
+    let inject = false;
+    let closes = 0;
+    let opens = 0;
+    const stage = t.mock.fn(async () => ({ status: 'unavailable' }));
+    const service = history.createFriendsHistoryService({
+      readIdentity: async () => ({ profileId }),
+      openStore: async () => {
+        opens++;
+        return {
+          async transaction(work, beforeCommit) {
+            const fault = inject;
+            inject = false;
+            const result = await f.store.transaction(work, () => {
+              beforeCommit?.();
+              if (fault && !committed) throw new Error('test failure just before native commit');
+            });
+            if (fault) throw new Error('test failure after native commit changed durable state');
+            return result;
+          },
+          async close() { closes++; },
+        };
+      },
+      mayRead: () => true,
+      now: () => f.state.time,
+      messaging: { stage, outbox: { getDeviceId: async () => localDeviceId } },
+    });
+    t.after(() => service.close());
+    const opened = await service.conversation({ peerId });
+    assert.equal(opened.status, 'ready');
+    inject = true;
+    const args = { peerId, messageId, token: opened.deliveryToken, draftToken: opened.draftToken };
+    assert.deepEqual(await service.restorePendingTextDraft(args, () => true), { status: 'reload-required' });
+    assert.equal(closes, 1, 'release the store that failed after fencing');
+    assert.deepEqual(await service.saveConversationDraft({ peerId, token: opened.draftToken, text: '' }), { status: 'invalid-request' });
+    const reloaded = await service.conversation({ peerId });
+    assert.equal(reloaded.status, 'ready');
+    assert.equal(opens, 2);
+    assert.notEqual(reloaded.draftToken, opened.draftToken);
+    assert.equal(reloaded.draft, committed ? intent.text : undefined);
+    assert.equal(reloaded.items.some(row => row.messageId === messageId), !committed);
+    assert.equal(stage.mock.callCount(), 0);
+    assert.equal((await f.db.transaction(tx => listPendingFriendsTextFromTransaction(tx, { localProfileId: profileId }))).length,
+      committed ? 0 : 1);
+  }
 });
 
 test('a room closing immediately after the pending commit acknowledges the durable text without claiming a key', async t => {

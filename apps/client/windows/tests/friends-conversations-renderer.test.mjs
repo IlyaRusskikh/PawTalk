@@ -3430,6 +3430,58 @@ async function run() {
     'Permanent route retained the temporary text-only scope');
   window.desktop.retryFriendsText = previousTextRetry;
 
+  const draftRestores = [];
+  window.desktop.restoreFriendsPendingTextDraft = (...args) => deferred(draftRestores, args);
+  const authorizationText = { ...expiredText, canRetryText: undefined, deliveryStatus:'authorization-required', text:'Private text awaiting device confirmation' };
+  const draftRestorePage = { ...textRetryModePage, items:[authorizationText, fileItem], draft:'',
+    draftToken:'authorization-draft', sendToken:'authorization-send', temporaryTextOnly:true };
+  await enterFriends([{ peerId }], draftRestorePage);
+  const restoreDraftButton = () => button('Вернуть в черновик');
+  await until(() => restoreDraftButton() && exactDraft(''), 'An unsent temporary message did not offer to move to the empty draft');
+  (await saveDraft('Keep this draft', draftRestorePage.draftToken)).resolve({ status:'saved' });
+  restoreDraftButton().click();
+  await until(() => shown('Чтобы вернуть сообщение, освободите черновик.'), 'The composer does not explain the existing draft');
+  check(draftRestores.length === 0 && exactDraft('Keep this draft'), 'An unsaved or existing input reached protected recovery');
+  (await saveDraft('', draftRestorePage.draftToken)).resolve({ status:'saved' });
+  await delay(30);
+  const sendsBeforeRecovery = conversationSends.length;
+  const savesBeforeRecovery = draftSaves.length;
+  restoreDraftButton().click();
+  const draftRecovery = await request(draftRestores, 0, [{
+    peerId, messageId:authorizationText.messageId, token:draftRestorePage.deliveryToken, draftToken:draftRestorePage.draftToken,
+  }]);
+  check(draftEditor().readOnly, 'A draft could be overwritten by typing while restored text is being committed');
+  draftRecovery.resolve({ status:'restored', draft:authorizationText.text, draftToken:'restored-draft', sendToken:'restored-send' });
+  await until(() => exactDraft(authorizationText.text) && document.activeElement === draftEditor() && !restoreDraftButton(),
+    'The committed draft did not replace the retired pending row and receive focus');
+  check(draftSaves.length === savesBeforeRecovery && conversationSends.length === sendsBeforeRecovery,
+    'Restoring text was echoed through autosave or handed off to a relay');
+  await enterFriends([{ peerId }], draftRestorePage);
+  await until(restoreDraftButton, 'Missing recoverable text after reopening the fixture');
+  const reloadOpen = opens.length;
+  const restoreInput = {
+    peerId, messageId:authorizationText.messageId, token:draftRestorePage.deliveryToken, draftToken:draftRestorePage.draftToken,
+  };
+  restoreDraftButton().click();
+  (await request(draftRestores, 1, [restoreInput])).resolve({ status:'reload-required' });
+  (await request(opens, reloadOpen, [peerId, null])).resolve({ ...draftRestorePage, draft:authorizationText.text,
+    draftToken:'fresh-draft-after-commit', sendToken:'fresh-send-after-commit', items:[fileItem] });
+  await until(() => exactDraft(authorizationText.text) && !restoreDraftButton(),
+    'An ambiguous commit did not reload the same conversation with its durable draft');
+
+  await enterFriends([{ peerId }], draftRestorePage);
+  await until(restoreDraftButton, 'Missing draft action before foreground revocation');
+  restoreDraftButton().click();
+  const blurredRecovery = await request(draftRestores, 2, [restoreInput]);
+  const draftRestoreArchiveIndex = lists.length;
+  window.dispatchEvent(new Event('blur'));
+  await until(() => !draftEditor() && button(labels.open), 'Blur left a private draft or its write lock active');
+  await openPeers(draftRestoreArchiveIndex, [peerId]);
+  blurredRecovery.resolve({ status:'restored', draft:'Must never appear after blur', draftToken:'stale-draft', sendToken:'stale-send' });
+  await delay(30);
+  check(!draftEditor() && !shown('Must never appear after blur'), 'An obsolete restore response reopened another view');
+  delete window.desktop.restoreFriendsPendingTextDraft;
+
   const previewRequests = [];
   window.desktop.previewFriendsAttachment = (...args) => deferred(previewRequests, args);
   let blobUrls = 0;

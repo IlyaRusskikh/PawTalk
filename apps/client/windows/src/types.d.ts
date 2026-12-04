@@ -408,6 +408,9 @@ interface Window {
     retryFriendsText?(input: { peerId: string; messageId: string; token: string }): Promise<{
       status: 'queued' | 'unavailable' | 'locked' | 'invalid-request';
     }>;
+    restoreFriendsPendingTextDraft?(input: { peerId: string; messageId: string; token: string; draftToken: string }): Promise<
+      { status: 'restored'; draft: string; draftToken: string; sendToken?: string } |
+      { status: 'draft-exists' | 'reload-required' | 'unavailable' | 'locked' | 'invalid-request' }>;
     mutateFriendsText?(input: { peerId: string; messageId: string; token: string } &
       ({ action: 'edit'; text: string } | { action: 'delete' })): Promise<{
       status: 'queued' | 'unavailable' | 'locked' | 'invalid-request';

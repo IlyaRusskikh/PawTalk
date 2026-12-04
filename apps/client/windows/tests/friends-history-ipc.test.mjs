@@ -19,6 +19,7 @@ const openChannel = 'friends-conversation-open';
 const resumeChannel = 'friends-conversation-resume';
 const markChannel = 'friends-conversation-mark-read';
 const draftChannel = 'friends-conversation-draft-save';
+const restoreDraftChannel = 'friends-conversation-restore-pending-draft';
 const sendChannel = 'friends-conversation-send';
 const interactiveChannel = 'friends-interactive-act';
 const createInteractiveChannel = 'friends-interactive-create';
@@ -125,6 +126,7 @@ function fixture(read = async () => page, mayReply = () => true,
       queueAttachment: attachment.queue,
       queueVoiceAttachment: attachment.queueVoice,
       retryAttachment: attachment.retry,
+      restorePendingTextDraft: attachment.restorePendingTextDraft,
       previewAttachment: attachment.preview,
       prepareLinkPreview: attachment.prepareLinkPreview,
       async initialize(...args) {
@@ -254,7 +256,7 @@ function fixture(read = async () => page, mayReply = () => true,
     requestsChannel, resolveRequestChannel, blockedChannel, relationshipGetChannel, relationshipChangeChannel,
     initializeChannel, 'friends-relay-candidates-list', 'friends-relay-candidate-check', 'friends-relay-candidate-offer', linkPreviewChannel,
     'friends-relay-candidate-confirm',
-    'friends-conversation-retry-text', 'friends-conversation-mutate-text',
+    'friends-conversation-retry-text', restoreDraftChannel, 'friends-conversation-mutate-text',
     'friends-conversation-set-pin', 'friends-conversation-read-pins', 'friends-conversation-list-pins',
     alternateDevicesChannel, alternateRequestChannel, alternateInvitationsChannel, alternateAcceptChannel,
     alternateSendTargetChannel, alternateSendChannel, standbyTargetChannel, standbySendChannel, relayDiagnosticsChannel, peerProfileGetChannel, profileShareChannel, profilePublicationChannel,
@@ -294,6 +296,7 @@ function fixture(read = async () => page, mayReply = () => true,
     queueVoice: (...args) => handlers.get(queueVoiceChannel)(event, ...args),
     prepareLinkPreview: (...args) => handlers.get(linkPreviewChannel)(event, ...args),
     retryAttachment: (...args) => handlers.get(retryAttachmentChannel)(event, ...args),
+    restorePendingTextDraft: (...args) => handlers.get(restoreDraftChannel)(event, ...args),
     previewAttachment: (...args) => handlers.get(previewAttachmentChannel)(event, ...args),
     search: (...args) => Promise.resolve().then(() => handlers.get(searchChannel)(event, ...args)),
     remove: (...args) => Promise.resolve().then(() => handlers.get(removeChannel)(event, ...args)),
@@ -929,6 +932,32 @@ test('read receipt preference IPC fences protected settings and requires one req
   current = false;
   assert.deepEqual(await getReceiptPreferences(read), { status: 'locked' });
   assert.deepEqual(await setReceiptPreferences(write), { status: 'locked' });
+});
+
+test('recovering a pending draft passes the captured document guard and hides the result after revocation', async () => {
+  const started = Promise.withResolvers();
+  const finished = Promise.withResolvers();
+  let current = true;
+  const confirm = () => current;
+  const input = { peerId: request.peerId, messageId: 'b'.repeat(64), token: 'c'.repeat(32), draftToken: 'd'.repeat(32) };
+  const { event, denied, restorePendingTextDraft } = fixture(undefined, undefined, undefined, {
+    capture: () => confirm,
+    async restorePendingTextDraft(received, guard) {
+      assert.equal(received, input);
+      assert.equal(guard, confirm);
+      started.resolve();
+      return finished.promise;
+    },
+  });
+  assert.deepEqual(await restorePendingTextDraft(input, undefined), { status: 'invalid-request' });
+  event.allowed = false;
+  await assert.rejects(restorePendingTextDraft(input), error => error === denied);
+  event.allowed = true;
+  const pending = restorePendingTextDraft(input);
+  await started.promise;
+  current = false;
+  finished.resolve({ status: 'restored', draft: 'private draft' });
+  assert.deepEqual(await pending, { status: 'locked' });
 });
 
 test('missing or extra history arguments never reach the private history service', async () => {

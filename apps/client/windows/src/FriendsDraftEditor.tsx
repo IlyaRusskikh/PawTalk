@@ -1,4 +1,4 @@
-import { useCallback, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useId, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import { messagePreview } from '../../../../shared/chat-format.mjs';
 import { listFriendsDraftPreviewLinks, readFriendsDraftPreviewSuffix } from '../../../../shared/friends-link-preview.mjs';
 import { Icon } from './Controls';
@@ -14,6 +14,7 @@ const galleryCaptionLimit = 2048;
 const minGalleryFiles = 2;
 const maxGalleryFiles = 10;
 export const friendsVoiceLimit = 1_900_000;
+export type FriendsDraftRestoreGuard = { token: string; state(): 'ready' | 'draft-exists' | 'busy' };
 export type FriendsReplyTarget = { messageId: string; direction: 'incoming' | 'outgoing' };
 export type FriendsAddressedSendTarget = FriendsAlternateSendTarget & { kind: 'device' | 'standby' };
 export type FriendsGalleryAccess = {
@@ -30,7 +31,8 @@ type GalleryChange = { kind: 'select' } | { kind: 'cancel' } | { kind: 'dismiss'
 
 export function FriendsDraftEditor({ peerId, token, initialText, save, send, sendToken, deliveryRouteMissing, temporaryTextOnly,
   deliveryDiagnostics, openRelayNodes, queueAttachment, queueVoice, attachmentToken,
-  gallery, prepareLinkPreview, createInteractive, reply, onCancelReply, onClear, onUnavailable, openAlternateDevices, alternateSend, onTypingInput }: {
+  gallery, prepareLinkPreview, createInteractive, reply, onCancelReply, onClear, onUnavailable, openAlternateDevices, alternateSend, onTypingInput,
+  draftRestoreGuard, draftRestorePending, focusRestoredDraft }: {
   peerId: string;
   token: string;
   initialText: string;
@@ -56,6 +58,9 @@ export function FriendsDraftEditor({ peerId, token, initialText, save, send, sen
   reply?: { target: FriendsReplyTarget; text: string; attachment?: true };
   onCancelReply?(): void;
   onTypingInput?(nonempty: boolean): void;
+  draftRestoreGuard?: RefObject<FriendsDraftRestoreGuard | undefined>;
+  draftRestorePending?: RefObject<boolean>;
+  focusRestoredDraft?: boolean;
   onClear(callback: () => void): () => void;
   onUnavailable(): void;
 }) {
@@ -240,8 +245,25 @@ export function FriendsDraftEditor({ peerId, token, initialText, save, send, sen
     else setStatus(text ? 'saved' : 'idle');
   }, [initialText, text, token]);
 
+  useLayoutEffect(() => {
+    if (!draftRestoreGuard) return;
+    const guard: FriendsDraftRestoreGuard = { token, state() {
+      if (draft.current.text !== '') return 'draft-exists';
+      if (!active.current || draftSave.current || sendPending.current || attachmentPending.current ||
+          voiceScope.current || linkPreviewRequest.current || galleryBlocksText || previousReply.current) return 'busy';
+      return 'ready';
+    } };
+    draftRestoreGuard.current = guard;
+    return () => { if (draftRestoreGuard.current === guard) draftRestoreGuard.current = undefined; };
+  }, [draftRestoreGuard, galleryBlocksText, token]);
+
+  useLayoutEffect(() => {
+    if (focusRestoredDraft && !document.hidden && document.hasFocus()) input.current?.focus();
+  }, [focusRestoredDraft]);
+
   function persist(next: string): Promise<boolean> {
-    if (!active.current || document.hidden || !document.hasFocus() || next.length > draftLimit) return Promise.resolve(false);
+    if (draftRestorePending?.current || !active.current || document.hidden || !document.hasFocus() ||
+        next.length > draftLimit) return Promise.resolve(false);
     const current = ++generation.current;
     const mayDisplay = () => active.current && current === generation.current && !document.hidden && document.hasFocus();
     if (next !== draft.current.text) {
@@ -578,8 +600,9 @@ export function FriendsDraftEditor({ peerId, token, initialText, save, send, sen
         </div>}
         <FormattingTextarea ref={input} id={id + '-input'} rows={3} maxLength={draftLimit} value={text} dir="auto"
           autoComplete="off" spellCheck={false} aria-describedby={deliveryHint ? id : undefined}
-          readOnly={showPreview} aria-hidden={showPreview || undefined} tabIndex={showPreview ? -1 : undefined}
+          readOnly={showPreview || draftRestorePending?.current} aria-hidden={showPreview || undefined} tabIndex={showPreview ? -1 : undefined}
           onChange={event => {
+            if (draftRestorePending?.current) return;
             const next = event.target.value;
             if (!sendPending.current) {
               setSendStatus('idle');

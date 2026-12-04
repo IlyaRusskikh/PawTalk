@@ -19,7 +19,7 @@ const { listTemporaryConsentsFromTransaction } = require('./friends-temporary-co
 const { listHistoricalTemporarySiblingRoutesFromTransaction } = require('./friends-temporary-sibling-route-store.cjs');
 const { drainFriendResolutions } = require('./friends-resolution-outbox-worker.cjs');
 const { listFirstContactIntents } = require('./friends-first-contact-intent.cjs');
-const { listPendingFriendsTextFromTransaction } = require('./friends-pending-text.cjs');
+const { listPendingFriendsTextFromTransaction, consumePendingFriendsTextFromTransaction } = require('./friends-pending-text.cjs');
 
 const { createHash, randomBytes, randomInt } = require('node:crypto');
 const { readStoredDMIncomingFile, readStoredDMIncomingFileGroup, readPendingDMIncomingFileTransfer,
@@ -1169,7 +1169,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     return pair;
   }
 
-  function updateFriend(store, profileId, peerId, epoch, update) {
+  function updateFriend(store, profileId, peerId, epoch, update, beforeCommit) {
     if (peerId === profileId) return { status: 'invalid-request' };
     const pairs = new FriendsPairStore({ storage: store, localProfileId: profileId });
     return store.transaction(async tx => {
@@ -1180,8 +1180,9 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       if (!allowed(epoch) || confirmed?.profileId !== profileId) return { status: 'locked' };
       const result = await update(tx, pairs, pair);
       await verifyBeforeCommit(profileId, epoch);
+      beforeCommit?.();
       return result;
-    });
+    }, beforeCommit);
   }
 
   async function verifyBeforeCommit(profileId, epoch) {
@@ -1655,6 +1656,89 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
   function retryText(input, confirmDocument) {
     const request = readAttachmentSelection(input, ['messageId', 'token']);
     return changeOutgoingText(request, confirmDocument, messaging?.retryExpiredText);
+  }
+
+  async function restorePendingTextDraft(input, confirmDocument) {
+    if (!input || typeof input !== 'object' || typeof input.draftToken !== 'string' || !cursorPattern.test(input.draftToken) ||
+        Reflect.ownKeys(input).length !== 4 || !['peerId', 'messageId', 'token', 'draftToken'].every(field => Object.hasOwn(input, field))) {
+      return { status: 'invalid-request' };
+    }
+    const { peerId, messageId, token, draftToken } = input;
+    if (!readAttachmentSelection({ peerId, messageId, token }, ['messageId', 'token'])) return { status: 'invalid-request' };
+    const scope = deliverySlot;
+    const draft = draftTokens.get(draftToken);
+    if (!scope || scope.peerId !== peerId || scope.token !== token || draft?.profileId !== scope.profileId ||
+        draft?.peerId !== peerId || draft.friendSinceMs !== scope.friendSinceMs || linkPreviewDraftToken !== draftToken) {
+      return { status: 'unavailable' };
+    }
+    const epoch = revision;
+    const currentScope = () => allowed(epoch) && deliverySlot === scope && validAttachmentDocument(confirmDocument);
+    if (!currentScope()) return { status: 'locked' };
+    let lease;
+    let fenced = false;
+    try {
+      lease = await acquireAttachmentStore(epoch, scope.profileId);
+      return await runRequestJob(lease, epoch, async ({ store, profileId, requireCurrent, signal }) => {
+        const live = () => profileId === scope.profileId && requireCurrent() && currentScope();
+        if (!live()) return { status: 'locked' };
+        const localDeviceId = await messaging?.outbox?.getDeviceId({ profileId, signal });
+        if (!live()) return { status: 'locked' };
+        if (typeof localDeviceId !== 'string' || !profilePattern.test(localDeviceId)) return { status: 'unavailable' };
+        const { friendSinceMs, pairRevision, temporaryTextOnly } = scope;
+        const pairs = new FriendsPairStore({ storage: store, localProfileId: profileId });
+        const availableDraftToken = () => draftTokens.get(draftToken) === draft && linkPreviewDraftToken === draftToken;
+        let restoredText;
+        const requireAction = () => {
+          if (!live() || (!fenced && !availableDraftToken())) throw new RequestActionRevoked('locked');
+        };
+        const result = await store.transaction(async tx => {
+          requireAction();
+          const pair = await readCurrentFriend(tx, pairs, profileId, peerId);
+          if (!pair || pair.friendSinceMs !== friendSinceMs || pair.revision !== pairRevision ||
+              typeof tx.retirePendingOutgoingTextForDraft !== 'function') return { status: 'unavailable' };
+          const intent = (await listPendingFriendsTextFromTransaction(tx, { localProfileId: profileId, localDeviceId }))
+            .find(item => item.messageId === messageId && item.peerProfileId === peerId);
+          if (!intent?.temporaryRoom || intent.friendSinceMs !== friendSinceMs || intent.pairRevision !== pairRevision) return { status: 'unavailable' };
+          const { text, createdAtMs: sentAtMs } = intent;
+          if (!await pairs.writeDraftFromTransaction(tx, profileId, peerId, friendSinceMs, text, { onlyIfEmpty: true })) {
+            return { status: 'draft-exists' };
+          }
+          if (!await tx.retirePendingOutgoingTextForDraft({ profileId, peerId, messageId, text, sentAtMs }) ||
+              !await consumePendingFriendsTextFromTransaction(tx, { localProfileId: profileId, intent })) {
+            throw new RequestActionRevoked('unavailable');
+          }
+          restoredText = text;
+          return { status: 'restored' };
+        }, () => {
+          requireAction();
+          if (restoredText === undefined || fenced) return;
+          // An autosave already waiting for the writer must recheck its old token.
+          draftTokens.delete(draftToken);
+          linkPreviewDraftToken = null;
+          fenced = true;
+        });
+        if (result.status !== 'restored') return result;
+        if (!live()) return { status: 'locked' };
+        const newDraftToken = randomBytes(16).toString('hex');
+        draftTokens.set(newDraftToken, draft);
+        linkPreviewDraftToken = newDraftToken;
+        if (relayDiagnosticsSlot?.token === draftToken) relayDiagnosticsSlot = { ...relayDiagnosticsSlot, token: newDraftToken };
+        const key = profileId + '.' + peerId;
+        if (sendIntents.get(key)?.messageId === messageId) sendIntents.delete(key);
+        const sendToken = issueSendToken(profileId, peerId, friendSinceMs, pairRevision, true, temporaryTextOnly);
+        if (onTimelineChanged) void Promise.resolve().then(() => { if (live()) return onTimelineChanged(); }).catch(() => {});
+        return { status: 'restored', draft: restoredText, draftToken: newDraftToken, sendToken };
+      });
+    } catch (error) {
+      // COMMIT can fail after the database changed. Keep the token fenced and reopen the store for the next read.
+      if (fenced && current === lease) {
+        if (deliverySlot === scope) revokeSend();
+        await retireCurrentStore();
+      }
+      if (!currentScope()) return { status: 'locked' };
+      if (fenced) return { status: 'reload-required' };
+      return { status: error instanceof RequestActionRevoked && error.status === 'locked' ? 'locked' : 'unavailable' };
+    }
   }
 
   function mutateText(input, confirmDocument) {
@@ -3541,14 +3625,20 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
           invalidateBookmarks(request.peerId);
         }
       } else if (draft) {
+        const checkDraftToken = () => {
+          if (draftTokens.get(request.token) !== draft) {
+            throw Object.assign(new Error('Friends draft token retired'), { code: 'FRIENDS_DRAFT_TOKEN_RETIRED' });
+          }
+        };
         page = await updateFriend(current.store, profileId, draft.peerId, epoch, async (tx, pairs, pair) => {
+          checkDraftToken();
           if (pair.friendSinceMs !== draft.friendSinceMs) return { status: 'none' };
           await pairs.writeDraftFromTransaction(tx, profileId, draft.peerId, draft.friendSinceMs, request.text);
           if (request.text === '' && (typeof messaging?.stageAlternate === 'function' || typeof messaging?.stageStandby === 'function')) {
             await tx.removeState(alternateTextIntentNamespace, profileId + '.' + draft.peerId);
           }
           return { status: 'saved' };
-        });
+        }, checkDraftToken);
         if (page.status === 'saved' && request.text === '' && allowed(epoch) &&
             (typeof messaging?.stageAlternate === 'function' || typeof messaging?.stageStandby === 'function')) {
           const key = profileId + '.' + draft.peerId;
@@ -3752,6 +3842,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     } catch (error) {
       if (epoch !== revision || !foreground() ||
           error?.code === 'FRIENDS_UPDATE_REVOKED' || error?.code === 'DM_HISTORY_CLEAR_REVOKED') return revokedStatus(epoch);
+      if (error?.code === 'FRIENDS_DRAFT_TOKEN_RETIRED') return { status: 'invalid-request' };
       if (operation === 'badge-store') return { status: 'unavailable' };
       if (operation === 'signal-setup-store') {
         return { status: error?.code === 'DM_STORAGE_UNINITIALIZED' ? 'storage-uninitialized' : 'unavailable' };
@@ -4445,6 +4536,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     galleryAction,
     retryAttachment,
     retryText,
+    restorePendingTextDraft,
     mutateText,
     setSharedPin,
     readSharedPins,
@@ -4590,6 +4682,16 @@ function registerFriendsHistoryIPC({ ipcMain, authorized, history, clipboard, ca
     let document;
     try { document = captureAttachmentDocument(event); } catch { return { status: 'locked' }; }
     const result = await history.retryText(args[0], document);
+    authorized(event);
+    return document() ? result : { status: 'locked' };
+  });
+  ipcMain.handle('friends-conversation-restore-pending-draft', async (event, ...args) => {
+    authorized(event);
+    if (args.length !== 1) return { status: 'invalid-request' };
+    if (!captureAttachmentDocument) return { status: 'unavailable' };
+    let document;
+    try { document = captureAttachmentDocument(event); } catch { return { status: 'locked' }; }
+    const result = await history.restorePendingTextDraft(args[0], document);
     authorized(event);
     return document() ? result : { status: 'locked' };
   });

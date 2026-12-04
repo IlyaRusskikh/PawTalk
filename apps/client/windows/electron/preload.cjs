@@ -161,6 +161,7 @@ contextBridge.exposeInMainWorld('desktop', {
   readFriendsDeliveryStatuses: (peerId, token, messageIds) =>
     ipcRenderer.invoke('friends-conversation-delivery-status', { peerId, token, messageIds }),
   retryFriendsText: input => ipcRenderer.invoke('friends-conversation-retry-text', input),
+  restoreFriendsPendingTextDraft: input => ipcRenderer.invoke('friends-conversation-restore-pending-draft', input),
   mutateFriendsText: input => ipcRenderer.invoke('friends-conversation-mutate-text', input),
   setFriendsSharedPin: input => ipcRenderer.invoke('friends-conversation-set-pin', input),
   readFriendsSharedPins: input => ipcRenderer.invoke('friends-conversation-read-pins', input),

@@ -84,7 +84,7 @@ export function getFriendsProfileAccess(): FriendsProfileAccess | null {
     actOnFriendsInteractiveMessage, createFriendsInteractiveMessage,
     getFriendsSystemAccess, onFriendsSystemAccessChanged,
     openFriendsConversation, resumeFriendsConversation, markFriendsConversationRead, setFriendsContactAlias,
-    setFriendsContactFavorite, setFriendsContactHidden, saveFriendsDraft, sendFriendsConversation, readFriendsDeliveryStatuses, retryFriendsText, mutateFriendsText,
+    setFriendsContactFavorite, setFriendsContactHidden, saveFriendsDraft, sendFriendsConversation, readFriendsDeliveryStatuses, retryFriendsText, restoreFriendsPendingTextDraft, mutateFriendsText,
     setFriendsSharedPin, readFriendsSharedPins, listFriendsSharedPins,
     listFriendsAlternateDevices, requestFriendsAlternateDevice, listFriendsAlternateInvitations, acceptFriendsAlternateInvitation,
     listFriendsAlternateSendTarget, sendFriendsAlternateText, listFriendsStandbySendTarget, sendFriendsStandbyText,
@@ -153,7 +153,7 @@ export function getFriendsProfileAccess(): FriendsProfileAccess | null {
           open: openFriendsConversation, resume: resumeFriendsConversation, setAlias: setFriendsContactAlias,
           markRead: markFriendsConversationRead, setFavorite: setFriendsContactFavorite, setHidden: setFriendsContactHidden,
           saveDraft: saveFriendsDraft, send: sendFriendsConversation, readDelivery: readFriendsDeliveryStatuses,
-          retryText: retryFriendsText, mutateText: mutateFriendsText,
+          retryText: retryFriendsText, restorePendingTextDraft: restoreFriendsPendingTextDraft, mutateText: mutateFriendsText,
           setSharedPin: setFriendsSharedPin, readSharedPins: readFriendsSharedPins, listSharedPins: listFriendsSharedPins,
           alternateDevices: listFriendsAlternateDevices && requestFriendsAlternateDevice
             ? { list: listFriendsAlternateDevices, request: requestFriendsAlternateDevice } : undefined,

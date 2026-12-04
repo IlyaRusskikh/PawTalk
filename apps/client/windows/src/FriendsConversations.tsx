@@ -8,7 +8,7 @@ import { FriendsAttachmentThumbnail, useFriendsAttachmentThumbnails } from './Fr
 import { FriendsAlternateDevicesDialog, type FriendsAlternateDeviceAccess, type FriendsAlternateInvitationAccess } from './FriendsAlternateDevicesDialog';
 import { FriendsConversationBookmarks } from './FriendsConversationBookmarks';
 import { FriendsDirectory, type FriendsDirectoryAccess } from './FriendsDirectory';
-import { FriendsDraftEditor, friendsVoiceLimit, type FriendsAddressedSendTarget, type FriendsGalleryAccess, type FriendsReplyTarget } from './FriendsDraftEditor';
+import { FriendsDraftEditor, friendsVoiceLimit, type FriendsAddressedSendTarget, type FriendsDraftRestoreGuard, type FriendsGalleryAccess, type FriendsReplyTarget } from './FriendsDraftEditor';
 import { FriendsHistorySearch, FriendsRailSearchButton, type FriendsHistorySearchTarget } from './FriendsHistorySearch';
 import { FriendsInteractiveCard, type FriendsInteractiveAction, type FriendsInteractiveCreation } from './FriendsInteractiveCard';
 import { FriendsDeliveryButton, FriendsDeliveryDialog, FriendsRelayDiagnosticsDialog } from './FriendsMessageDelivery';
@@ -65,6 +65,7 @@ export type FriendsHistoryAccess = {
   retryText?: (input: { peerId: string; messageId: string; token: string }) => Promise<{
     status: 'queued' | 'unavailable' | 'locked' | 'invalid-request';
   }>;
+  restorePendingTextDraft?: NonNullable<Window['desktop']>['restoreFriendsPendingTextDraft'];
   mutateText?: NonNullable<Window['desktop']>['mutateFriendsText'];
   setSharedPin?: NonNullable<Window['desktop']>['setFriendsSharedPin'];
   readSharedPins?: NonNullable<Window['desktop']>['readFriendsSharedPins'];
@@ -89,6 +90,7 @@ type HistoryView = Page & {
   hidden?: boolean;
   draft?: string;
   draftToken?: string;
+  restoredDraftId?: string;
   sendToken?: string;
   deliveryRouteMissing?: true;
   temporaryTextOnly?: true;
@@ -385,7 +387,7 @@ type PeerProfileScope = { peerId: string; epoch: number; trigger: HTMLButtonElem
 
 export function FriendsConversations({ list, read, open, resume, markRead, setAlias, setFavorite, setHidden, saveDraft, send, alternateDevices, alternateInvitations, alternateSend, standbySend, readDelivery,
   readUpdates, readRelayDiagnostics, onActivity, search, actOnInteractiveMessage, createInteractiveMessage,
-  removeMessage, clearHistory, copyText, saveAttachment, previewAttachment, downloadAttachment, queueAttachment, gallery, retryAttachment, retryText, mutateText,
+  removeMessage, clearHistory, copyText, saveAttachment, previewAttachment, downloadAttachment, queueAttachment, gallery, retryAttachment, retryText, restorePendingTextDraft, mutateText,
   setBookmark, listBookmarks, setSharedPin, readSharedPins, listSharedPins,
   notifications, typing, peerProfile, relationship, initialize, onClear, contacts,
   runConversationOperation, railSearchHost, acceptedPeer, notificationTarget, onNotificationHandled, openRelayNodes }: FriendsHistoryAccess & {
@@ -435,6 +437,12 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
   const [showThumbnails, setShowThumbnails] = useState(() => showSessionThumbnails);
   const [attachmentRetryFeedback, setAttachmentRetryFeedback] = useState<AttachmentRetryFeedback | null>(null);
   const [textRetryFailure, setTextRetryFailure] = useState<{ token: string; messageId: string }>();
+  const [draftRestoreFailure, setDraftRestoreFailure] = useState<{
+    token: string; messageId: string; draftExists: boolean;
+  }>();
+  const draftRestoreGuard = useRef<FriendsDraftRestoreGuard>(undefined);
+  const draftRestorePending = useRef(false);
+  const draftRestoreJob = useRef<object>(undefined);
   const [interactiveFeedback, setInteractiveFeedback] = useState<{ token: string; key: string; status: 'pending' | 'failed' }>();
   const [interactiveEditor, setInteractiveEditor] = useState<{ token: string; kind: FriendsInteractiveCreation['kind'] }>();
   const interactivePending = useRef<string | undefined>(undefined);
@@ -631,10 +639,19 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
     }
   }, [hiddenOnly, listContacts]);
 
+  const finishDraftRestore = useCallback((job = draftRestoreJob.current) => {
+    if (!job || draftRestoreJob.current !== job) return;
+    draftRestoreJob.current = undefined;
+    draftRestorePending.current = false;
+    writeInFlight.current = false;
+    setWritingConversation(false);
+  }, []);
+
   useLayoutEffect(() => {
     let active = true;
     mounted.current = true;
     function clear() {
+      finishDraftRestore();
       openingAcceptedPeer.current = undefined;
       const current = request.current++;
       const picker = galleryPicker.current;
@@ -740,11 +757,12 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
       mounted.current = false;
       request.current++;
       pending.current = false;
+      finishDraftRestore();
       unsubscribe();
       window.removeEventListener('blur', clear);
       document.removeEventListener('visibilitychange', visibilityChanged);
     };
-  }, [clearAttachmentPreview, clearThumbnails, clearGallery, onClear, open, resume]);
+  }, [clearAttachmentPreview, clearThumbnails, clearGallery, finishDraftRestore, onClear, open, resume]);
 
   useLayoutEffect(() => {
     if (screen) heading.current?.focus();
@@ -944,6 +962,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
   useLayoutEffect(() => leaveGalleryAudience, [leaveGalleryAudience]);
 
   const close = useCallback(() => {
+    finishDraftRestore();
     leaveGalleryAudience();
     request.current++;
     liveEpoch.current++;
@@ -990,7 +1009,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
     setRelationshipAction(null);
     setBookmarkError(false);
     setView(null);
-  }, [clearAttachmentPreview, clearThumbnails, clearGallery, leaveGalleryAudience]);
+  }, [clearAttachmentPreview, clearThumbnails, clearGallery, finishDraftRestore, leaveGalleryAudience]);
 
   useLayoutEffect(() => {
     liveView.current = view;
@@ -1906,6 +1925,58 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
     }
   }
 
+  async function restoreCurrentTextDraft(messageId: string) {
+    if (!restorePendingTextDraft || !open || view?.kind !== 'conversation' || view.status !== 'ready' ||
+        !view.deliveryToken || !view.draftToken || pending.current || writeInFlight.current || searchInFlight.current ||
+        document.hidden || !document.hasFocus()) return;
+    const item = timelineItems?.get(historyKey({ messageId, direction: 'outgoing' }));
+    if (item?.direction !== 'outgoing' || item.attachment || item.deliveryStatus !== 'authorization-required') return;
+    const { peerId, deliveryToken: token, draftToken } = view;
+    const guard = draftRestoreGuard.current;
+    if (guard?.token !== draftToken) return;
+    const draftState = guard.state();
+    if (draftState !== 'ready') {
+      setDraftRestoreFailure({ token, messageId, draftExists: draftState === 'draft-exists' });
+      return;
+    }
+    const epoch = request.current;
+    const inScope = () => epoch === request.current && !document.hidden && document.hasFocus();
+    const job = {};
+    draftRestoreJob.current = job;
+    draftRestorePending.current = true;
+    writeInFlight.current = true;
+    setWritingConversation(true);
+    setDraftRestoreFailure(undefined);
+    const reload = async () => {
+      if (!inScope() || draftRestoreJob.current !== job) return;
+      finishDraftRestore(job);
+      await load({ kind: 'conversation', peerId, restoredDraftId: draftToken, items: [], cursor: null, status: 'loading' });
+    };
+    try {
+      const result = await restorePendingTextDraft({ peerId, messageId, token, draftToken });
+      if (!inScope() || result.status === 'locked') return;
+      if (result.status === 'reload-required') {
+        await reload();
+        return;
+      }
+      if (result.status !== 'restored') {
+        setDraftRestoreFailure({ token, messageId, draftExists: result.status === 'draft-exists' });
+        return;
+      }
+      setView(previous => {
+        if (previous?.kind !== 'conversation' || previous.peerId !== peerId || previous.deliveryToken !== token ||
+            previous.draftToken !== draftToken) return previous;
+        return { ...previous, draft: result.draft, draftToken: result.draftToken, sendToken: result.sendToken, restoredDraftId: messageId,
+          items: previous.items.filter(row => row.direction !== 'outgoing' || row.messageId !== messageId) };
+      });
+    } catch {
+      // A lost IPC response can follow a successful write. Read the protected draft instead of repeating the action.
+      await reload();
+    } finally {
+      finishDraftRestore(job);
+    }
+  }
+
   async function retryCurrentText(messageId: string, rowId: string, trigger: HTMLButtonElement) {
     if (!retryText || !open || view?.kind !== 'conversation' || view.status !== 'ready' || !view.deliveryToken ||
         view.temporaryTextOnly || view.deliveryRouteMissing ||
@@ -2651,6 +2722,12 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
                       onClick={event => void retryCurrentText(item.messageId, rowId, event.currentTarget)}>
                       {t('Повторить отправку')}
                     </Button>}
+                  {!item.attachment && item.deliveryStatus === 'authorization-required' && view.status === 'ready' &&
+                    view.deliveryToken && view.draftToken && restorePendingTextDraft && saveDraft && open && <Button type="button"
+                      aria-disabled={writingConversation || searching || undefined}
+                      onClick={() => void restoreCurrentTextDraft(item.messageId)}>
+                      {t('Вернуть в черновик')}
+                    </Button>}
                   {canRemoveMessage(view, item) && <button type="button"
                     className="icon-button friends-message-remove" aria-label={t('Удалить сообщение')} title={t('Удалить сообщение')}
                     aria-haspopup="dialog" aria-disabled={writingConversation || searching || undefined}
@@ -2663,6 +2740,10 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
                   attachmentRetryFeedback.messageId === item.messageId && (attachmentRetryFeedback.status === 'queued'
                     ? <p role="status">{t('Файл добавлен в очередь.')}</p>
                     : <p role="alert" className="text-error">{t('Не удалось повторить отправку файла.')}</p>)}
+                {view.kind === 'conversation' && draftRestoreFailure?.token === view.deliveryToken &&
+                  draftRestoreFailure?.messageId === item.messageId && <p role="alert" className="text-error">
+                    {t(draftRestoreFailure.draftExists ? 'Чтобы вернуть сообщение, освободите черновик.' : 'Не удалось вернуть сообщение в черновик.')}
+                  </p>}
                 {view.kind === 'conversation' && textRetryFailure?.token === view.deliveryToken &&
                   textRetryFailure?.messageId === item.messageId && <p role="alert" className="text-error">
                     {t('Не удалось повторить отправку сообщения.')}
@@ -2733,8 +2814,9 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
             onClick={() => void load(view)}>{t('Показать ещё')}</Button>}
         {composerTyping.active && <FriendsTypingIndicator/>}
         {view.kind === 'conversation' && view.draftToken && saveDraft &&
-          <FriendsDraftEditor key={view.peerId} peerId={view.peerId} token={view.draftToken}
+          <FriendsDraftEditor key={JSON.stringify([view.peerId, view.restoredDraftId])} peerId={view.peerId} token={view.draftToken}
             initialText={view.draft ?? ''} save={saveDraft} send={send && sendMessage} sendToken={view.sendToken}
+            draftRestoreGuard={draftRestoreGuard} draftRestorePending={draftRestorePending} focusRestoredDraft={!!view.restoredDraftId}
             onTypingInput={typingScope?.sendToken ? composerTyping.input : undefined}
             deliveryRouteMissing={view.deliveryRouteMissing === true}
             temporaryTextOnly={view.temporaryTextOnly === true}

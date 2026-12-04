@@ -42,6 +42,16 @@ function validDraftText(text) {
   return typeof text === 'string' && text.length <= maxDraftUnits && !/\p{Cs}/u.test(text);
 }
 
+function readStoredDraft(record) {
+  if (!Buffer.isBuffer(record) || record.length <= draftHeaderSize ||
+      record.length > draftHeaderSize + maxDraftUnits * 3 || record[0] !== draftVersion) return null;
+  const friendSinceMs = Number(record.readBigUInt64BE(1));
+  if (!Number.isSafeInteger(friendSinceMs) || friendSinceMs <= 0) return null;
+  const body = record.subarray(draftHeaderSize);
+  const text = body.toString('utf8');
+  return validDraftText(text) && Buffer.from(text, 'utf8').equals(body) ? { friendSinceMs, text } : null;
+}
+
 function invalidPair() {
   return Object.assign(new Error('Invalid stored Friends pair'), { code: 'FRIENDS_PAIR_INVALID' });
 }
@@ -191,19 +201,21 @@ class FriendsPairStore {
   }
 
   async readDraftFromTransaction(tx, local, peer, friendSinceMs) {
-    const record = await tx.getState(draftNamespace, this.#key(local, peer));
-    if (!Buffer.isBuffer(record) || record.length <= draftHeaderSize ||
-        record.length > draftHeaderSize + maxDraftUnits * 3 || record[0] !== draftVersion ||
-        record.readBigUInt64BE(1) !== BigInt(friendSinceMs)) return null;
-    const body = record.subarray(draftHeaderSize);
-    const text = body.toString('utf8');
-    return validDraftText(text) && Buffer.from(text, 'utf8').equals(body) ? text : null;
+    const saved = readStoredDraft(await tx.getState(draftNamespace, this.#key(local, peer)));
+    return saved?.friendSinceMs === friendSinceMs ? saved.text : null;
   }
 
-  async writeDraftFromTransaction(tx, local, peer, friendSinceMs, text) {
+  async writeDraftFromTransaction(tx, local, peer, friendSinceMs, text, { onlyIfEmpty = false } = {}) {
     const key = this.#key(local, peer);
     if (!Number.isSafeInteger(friendSinceMs) || friendSinceMs <= 0 || !validDraftText(text)) {
       throw new Error('Invalid Friends conversation draft');
+    }
+    if (onlyIfEmpty) {
+      const record = await tx.getState(draftNamespace, key);
+      if (record !== null) {
+        const saved = readStoredDraft(record);
+        if (!saved || saved.friendSinceMs >= friendSinceMs) return false;
+      }
     }
     if (text === '') {
       await tx.removeState(draftNamespace, key);
@@ -215,6 +227,7 @@ class FriendsPairStore {
     record.writeBigUInt64BE(BigInt(friendSinceMs), 1);
     body.copy(record, draftHeaderSize);
     await tx.putState(draftNamespace, key, record);
+    return true;
   }
 
   async #readConfirmedRank(tx, peerId, nowMs, hiddenOnly, query) {

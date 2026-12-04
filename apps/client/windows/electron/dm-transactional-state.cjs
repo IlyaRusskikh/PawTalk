@@ -236,6 +236,7 @@ function openTransaction(connection, profileId) {
     return { incoming, head: 'timeline-head.' + pair, base: 'timeline-base.' + pair,
       inboxHead: 'timeline-inbox-head.' + pair, cleared: 'timeline-cleared.' + pair,
       outgoingDeleted: 'outgoing-history-deleted.' + pair + '.',
+      outgoingUnstagedRetired: 'outgoing-unstaged-retired.' + pair + '.',
       outgoingBookmark: 'outmarks.' + pair + '.',
       outgoingFileExpired: 'outgoing-file-expired.' + pair + '.',
       outgoingFileRetried: 'outgoing-file-retried.' + pair + '.',
@@ -2080,6 +2081,7 @@ function openTransaction(connection, profileId) {
       const expectedReply = encodeStoredReplyReference(replyTo, messageId);
       const scope = { senderProfileId: owner, recipientProfileId: peerId };
       return run(async () => {
+        if (await read(timeline.outgoingUnstagedRetired + messageId, 1, 1) !== null) return false;
         if (await hasInteractiveHistory(interactiveHistoryKey(owner, peerId, 'outgoing', messageId))) {
           throw new Error('Conflicting committed DM intent');
         }
@@ -2222,6 +2224,18 @@ function openTransaction(connection, profileId) {
         return true;
       });
     },
+    retirePendingOutgoingTextForDraft({ profileId: owner, peerId, messageId, text, sentAtMs }) {
+      const timeline = timelineKeys(owner, peerId);
+      const key = timeline.outgoing + identifier(messageId);
+      const expected = createPendingTextHistoryRecord({ text, sentAtMs, authorizationRequired: true });
+      return run(async () => {
+        if (!(await read(key, maxOutgoingHistoryRecordBytes))?.equals(expected)) return false;
+        await connection.put(timeline.outgoingUnstagedRetired + messageId, bookmarkMarker, true);
+        await removeOutgoingHistoryBody(timeline, owner, peerId, messageId);
+        await advanceActivity(timeline.incoming);
+        return true;
+      });
+    },
     saveExpiredOutgoingText({ profileId: owner, peerId, messageId, text, sentAtMs }) {
       const timeline = timelineKeys(owner, peerId);
       const key = timeline.outgoing + identifier(messageId);
@@ -2248,6 +2262,7 @@ function openTransaction(connection, profileId) {
       const timeline = timelineKeys(owner, peerId);
       const key = timeline.outgoing + identifier(messageId);
       return run(async () => {
+        if (await read(timeline.outgoingUnstagedRetired + messageId, 1, 1) !== null) return true;
         const raw = await read(key, maxOutgoingHistoryRecordBytes);
         return raw !== null && readOutgoingHistoryRecord(raw, owner, peerId, false).retryHistory === true && raw[1] === 0;
       });
@@ -2814,6 +2829,7 @@ function openTransaction(connection, profileId) {
     delete operations.readOutgoingHistoryDelivery;
     delete operations.saveOutgoingHistory;
     delete operations.savePendingOutgoingText;
+    delete operations.retirePendingOutgoingTextForDraft;
     delete operations.saveExpiredOutgoingText;
     delete operations.hasRetiredUnstagedText;
     delete operations.prepareExpiredOutgoingTextRetry;
