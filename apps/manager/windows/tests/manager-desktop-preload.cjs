@@ -5,7 +5,7 @@ let values={PAWTALK_PUBLIC_IP:'203.0.113.10',PAWTALK_PORT:'18443',PAWTALK_CHAT_M
 let setupRequired=new URL(location.href).searchParams.has('setup');if(setupRequired){view.state='not-configured';view.language=new URL(location.href).searchParams.get('lang')||'ru';values.PAWTALK_LANGUAGE=view.language;}
 const listeners=new Set(),calls=[];let failure='',hold=false,holdAction='apply',release,startupBusy=1;
 let serverUpdate={status:'idle'},backups=[{name:'backup-0123456789ab',created:1794448800}];
-let relayOverview=null;
+let relayOverview=null,liveRelay=false;
 let backupArchiveStatus='community';
 const emit=()=>listeners.forEach(fn=>fn({...view,operations:[...(view.busy?[view.busy]:[]),...(view.operations||[])]}));
 const snapshot=()=>({setupRequired,initialized:view.initialized,values:{...values},serverVersion:'0.10.1',managerVersion:'0.4.0',update:view.update,serverUpdate,backups:backups.map(value=>({...value})),...(backupArchiveStatus===undefined?{}:{backupArchiveStatus})});
@@ -21,7 +21,10 @@ contextBridge.exposeInMainWorld('manager',{
    if(hold&&action===holdAction){hold=false;await new Promise(resolve=>release=resolve);}
    if(failure){const code=failure;failure='';throw Error(code);}
    if(action==='snapshot'){if(startupBusy-->0)throw Error('busy');return snapshot();}
-   if(action==='relay-overview')return relayOverview??{hostState:setupRequired?'not-installed':'not-configured',recovery:{available:true,current:null,lastConfirmed:null}};
+   if(action==='relay-overview'){
+    if(liveRelay)return {...relayOverview,runtimeObservation:{...relayOverview.runtimeObservation,observedAtMs:Date.now()}};
+    return relayOverview??{hostState:setupRequired?'not-installed':'not-configured',recovery:{available:true,current:null,lastConfirmed:null}};
+   }
    if(action==='relay-warning-settings'){
     const current=relayOverview?.warningSettings;
     if(!current||!Object.keys(current).every(key=>current[key]===payload.expected?.[key]))throw Error('conflict');
@@ -49,7 +52,8 @@ contextBridge.exposeInMainWorld('manager',{
 contextBridge.exposeInMainWorld('managerFixture',{
  calls:()=>calls,
  state:value=>{view={...view,...value};emit();},
- relay:value=>{relayOverview=value;},
+ relay:value=>{relayOverview=value;liveRelay=false;},
+ liveRelay:value=>{relayOverview=value;liveRelay=true;},
  backupArchive:status=>{backupArchiveStatus=status;},
  failNext:code=>failure=code,
  holdNext:(action='apply')=>{hold=true;holdAction=action;},

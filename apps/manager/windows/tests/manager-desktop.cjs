@@ -8,7 +8,7 @@ app.whenReady().then(async()=>{
  const errors=[];win.webContents.on('console-message',event=>{if(event.level==='error')errors.push(event.message);});
  const run=source=>win.webContents.executeJavaScript(source,true),delay=ms=>new Promise(r=>setTimeout(r,ms));
  const capture=async file=>{win.webContents.invalidate();await win.webContents.capturePage(undefined,{stayHidden:true,stayAwake:true});await delay(200);await fs.writeFile(file,(await win.webContents.capturePage(undefined,{stayHidden:true,stayAwake:true})).toPNG());};
- const until=async(source,label)=>{for(let i=0;i<100;i++){if(await run(source))return;await delay(50);}throw Error('Timeout: '+label);};
+ const until=async(source,label,attempts=100)=>{for(let i=0;i<attempts;i++){if(await run(source))return;await delay(50);}throw Error('Timeout: '+label);};
  const click=label=>run(`Array.from(document.querySelectorAll('button')).find(b=>b.textContent.trim()===${JSON.stringify(label)}).click()`);
  const setInput=(selector,value)=>run(`(()=>{const el=document.querySelector(${JSON.stringify(selector)});Object.getOwnPropertyDescriptor(${selector.includes('select')?'HTMLSelectElement':'HTMLInputElement'}.prototype,'value').set.call(el,${JSON.stringify(value)});el.dispatchEvent(new Event('input',{bubbles:true}));el.dispatchEvent(new Event('change',{bubbles:true}));})()`);
  try{
@@ -149,6 +149,41 @@ app.whenReady().then(async()=>{
    await until(relayText('relayWarningSettingsUnavailable'),'corrupt preferences disable editing');
    assert.equal(await run('!!document.querySelector(".relay-warning-settings input")'),false);
    assert.equal(await run('!!document.querySelector(".relay-warning-summary")'),false,'unverified runtime does not warn');
+   if(language==='en'&&reduced){
+    const refreshSelector='.relay-actions button:first-child';
+    const editorSelector='.relay-warning-preferences';
+    const relayCalls=()=>run('window.managerFixture.calls().filter(call=>call.action==="relay-overview").length');
+    const liveRelay=(profileCount)=>run(`window.managerFixture.liveRelay({hostState:'checkpoint',
+      recovery:{available:true,current:null,lastConfirmed:null},warningSettings:${JSON.stringify(warnings)},
+      runtimeObservation:{metrics:{profiles:{value:${profileCount},limit:10}}}})`);
+    await run(`if(document.querySelector('${editorSelector}').open)document.querySelector('${editorSelector} summary').click()`);
+    await liveRelay(8);
+    await click(t('refresh'));
+    await until(relayText('relayWarningProfiles'),'confirmed early profile warning');
+    await run(`document.querySelector('${refreshSelector}').focus();window.managerFixture.holdNext('relay-overview')`);
+    const reads=await relayCalls();
+    await until(`window.managerFixture.calls().filter(call=>call.action==="relay-overview").length===${reads+1}`,'automatic Relay read');
+    await until(`document.querySelector('${refreshSelector}').getAttribute('aria-disabled')==='true'`,'actual read in progress');
+    assert.ok(await run(relayText('relayWarningProfiles')),'pending refresh keeps a still-fresh warning');
+    assert.ok(await run(`document.activeElement===document.querySelector('${refreshSelector}')`),'polling does not move focus');
+    await run(`document.querySelector('${refreshSelector}').click()`);
+    assert.equal(await relayCalls(),reads+1,'manual read cannot overlap pending background read');
+    await until(relayText('relayRuntimeCountersUnavailable'),'unanswered read does not extend sample freshness');
+    assert.equal(await run(relayText('relayWarningProfiles')),false);
+    await run('window.managerFixture.failNext("disconnected");window.managerFixture.release()');
+    await until(relayText('relayRecordUnavailable'),'failed background read reports unavailable evidence');
+    await liveRelay(9);
+    await until(relayText('relayWarningProfiles'),'automatic retry restores measured warning',220);
+    assert.equal(await relayCalls(),reads+2,'recovery uses one bounded retry through the existing read');
+    await run(`document.querySelector('${editorSelector} summary').click()`);
+    await setInput(warningForm+' input','73');
+    await run(`document.querySelector('${warningForm} input').focus()`);
+    const editingReads=await relayCalls();
+    await delay(4300);
+    assert.equal(await relayCalls(),editingReads,'automatic reads yield to the warning editor');
+    assert.ok(await run(`document.activeElement===document.querySelector('${warningForm} input') &&
+      document.activeElement.value==='73'`),'unsaved threshold and focus survive a polling interval');
+   }
    await click(t('relayOpenDiagnostics'));await until(`document.querySelector('h1').textContent===${JSON.stringify(t('diagnostics'))}`,'open diagnostics from Relay');
    await click(t('network'));assert.equal(await run(`document.querySelector('input[type=number]').value`),'18445','Relay refresh preserves unsaved settings');
    await setInput('input[type=number]','18443');

@@ -855,8 +855,12 @@ def _tui_relay_metrics(observation, lang):
     return (text('tui_relay_metrics', lang).format(time=observed_at), *values)
 
 
+_TUI_RELAY_OBSERVATION_LIFETIME_MS = 5000
+
+
 def _tui_relay_observation_fresh(observation):
-    return observation is not None and 0 <= time.time_ns() // 1_000_000 - observation['observedAtMs'] < 5000
+    return (observation is not None
+            and 0 <= time.time_ns() // 1_000_000 - observation['observedAtMs'] < _TUI_RELAY_OBSERVATION_LIFETIME_MS)
 
 
 _RELAY_WARNINGS_MAX = {'profilePercent': 100, 'loadPercent': 100, 'diskFreeMiB': (2**53 - 1) // 2**20}
@@ -1187,7 +1191,9 @@ def tui_relay_overview(execute, ui, warning_preferences=None):
     journal = text('tui_relay_journal',lang)
     progress = text('tui_relay_progress',lang)
     capacity = text('tui_relay_capacity_reference',lang)
+    back = text('tui_back', lang)
     selected = 0
+    refreshed_selection = None
     refresh = True
     thresholds = None
     while True:
@@ -1236,7 +1242,27 @@ def tui_relay_overview(execute, ui, warning_preferences=None):
                 details += (text('tui_relay_metrics_unavailable', lang),)
         elif state == 'checkpoint' and (WINDOWS or service == 'active'):
             details += (text('tui_relay_metrics_unavailable', lang),)
-        choice = ui.choose(text('tui_relay',lang),items,status=details,selected=selected)
+        if refreshed_selection is not None:
+            choices = [*items, back]
+            selected = choices.index(refreshed_selection) if refreshed_selection in choices else 0
+            refreshed_selection = None
+        choose_timed = getattr(ui, 'choose_timed', None)
+        if choose_timed is None:
+            choice = ui.choose(text('tui_relay',lang), items, status=details, selected=selected)
+        else:
+            interval = 10
+            if _tui_relay_observation_fresh(observation):
+                expires = observation['observedAtMs'] + _TUI_RELAY_OBSERVATION_LIFETIME_MS
+                disk = observation.get('disk')
+                now = time.time_ns() // 1_000_000
+                if disk is not None and now < disk['expiresAtMs']:
+                    expires = min(expires, disk['expiresAtMs'])
+                interval = max(0, min(3, (expires - now) / 1000))
+            choice = choose_timed(text('tui_relay',lang), items, status=details, selected=selected, interval=interval)
+            if isinstance(choice, tuple):
+                refreshed_selection = [*items, back][choice[0]]
+                refresh = True
+                continue
         if choice is None:
             return
         selected = choice
@@ -1437,9 +1463,18 @@ class CursesConsole:
         with contextlib.suppress(curses.error):
             self.screen.addstr(row,column,value,attr[style])
 
-    def read(self):
+    def read(self, deadline=None):
         curses = self.curses
-        key = self.screen.getch()
+        if deadline is not None:
+            milliseconds = max(0, int((deadline - time.monotonic()) * 1000))
+            self.screen.timeout(milliseconds)
+        try:
+            key = self.screen.getch()
+        finally:
+            if deadline is not None:
+                self.screen.timeout(-1)
+        if key == -1 and deadline is not None:
+            return 'timeout',-1,-1
         if key == curses.KEY_MOUSE:
             with contextlib.suppress(curses.error):
                 _,x,y,_,state = curses.getmouse()
@@ -1504,7 +1539,7 @@ def tui_panel(screen,lang,heading,body,buttons=()):
             offset = max(0,min(limit,offset+step.get(key,0)))
 
 
-def tui_select(screen,lang,heading,status,items,hint,selected=0):
+def tui_select(screen,lang,heading,status,items,hint,selected=0,deadline=None):
     first = 0
     while True:
         height,width = screen.dimensions()
@@ -1524,7 +1559,9 @@ def tui_select(screen,lang,heading,status,items,hint,selected=0):
             tui_line(screen,item_row+index-first,caption,'selected' if index == selected else 'normal')
         tui_line(screen,height-1,hint if visible else text('tui_resize',lang),'dim')
         screen.refresh()
-        key,x,y = screen.read()
+        key,x,y = screen.read() if deadline is None else screen.read(deadline)
+        if key == 'timeout':
+            return (selected,)
         if key == 'back':
             return None
         if key in ('up','down'):
@@ -1541,12 +1578,13 @@ def tui_select(screen,lang,heading,status,items,hint,selected=0):
 
 
 def tui_screen(screen,lang,execute,warning_preferences=None):
-    def choose(heading,items,*,status='',selected=0,root=False):
+    def choose(heading,items,*,status='',selected=0,root=False,interval=None):
         exit_label = text('tui_exit' if root else 'tui_back',ui.lang)
         hint = text('tui_keys' if root else 'tui_section_keys',ui.lang)
         if screen.mouse:
             hint += text('tui_mouse',ui.lang)
-        choice = tui_select(screen,ui.lang,heading,status,[*items,exit_label],hint,selected)
+        deadline = time.monotonic() + interval if interval is not None else None
+        choice = tui_select(screen,ui.lang,heading,status,[*items,exit_label],hint,selected,deadline)
         return None if choice == len(items) else choice
 
     def show(heading,message):
@@ -1577,7 +1615,7 @@ def tui_screen(screen,lang,execute,warning_preferences=None):
     def prompt(label,default=None):
         return plain(lambda: tui_prompt(label,default))
 
-    ui = SimpleNamespace(lang=lang,choose=choose,show=show,approve=approve,prompt=prompt,run=run_action,plain=plain)
+    ui = SimpleNamespace(lang=lang,choose=choose,choose_timed=choose,show=show,approve=approve,prompt=prompt,run=run_action,plain=plain)
     return tui_navigation(execute,ui,warning_preferences)
 
 

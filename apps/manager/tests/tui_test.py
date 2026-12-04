@@ -17,6 +17,51 @@ from pawtalk_manager import cli
 
 
 class TerminalMenuTests(unittest.TestCase):
+    def test_idle_relay_overview_rechecks_status_and_keeps_safe_focus(self):
+        lang = 'en'
+        age = time.time_ns() // 1_000_000
+        valid = {'observedAtMs': age, 'metrics': {},
+                 'state': {'desiredMode': 'running', 'appliedMode': 'running',
+                           'health': 'unknown', 'pressure': 'unknown'}}
+        snapshot = ('checkpoint', 'active', False, False)
+        calls = []
+
+        def choose(_, items, *, status, selected, interval):
+            calls.append((items, status, selected, interval))
+            if len(calls) == 1:
+                return (items.index(cli.text('tui_relay_intake_pause', lang)),)
+            if len(calls) == 2:
+                return (len(items),)
+            return None
+
+        ui = SimpleNamespace(lang=lang, choose_timed=choose)
+        with (patch.object(cli, '_tui_relay_supervisor_read',
+                           side_effect=[(snapshot, valid, None), (snapshot, None, None), (snapshot, valid, None)]),
+              patch.object(cli, 'tui_status', return_value='community'),
+              patch.object(cli, 'tui_relay_archive_actions', return_value={}),
+              patch.object(cli, 'tui_relay_reset_action', return_value=None),
+              patch.object(cli, '_tui_relay_intake_action', return_value=('pause', 'a' * 32))):
+            cli.tui_relay_overview(None, ui)
+
+        self.assertEqual([frame[3] for frame in calls], [3, 10, 3])
+        self.assertNotIn(cli.text('tui_relay_intake_pause', lang), calls[1][0])
+        self.assertEqual(calls[1][2], calls[1][0].index(cli.text('tui_refresh', lang)))
+        self.assertEqual(calls[2][2], len(calls[2][0]))
+
+    def test_timed_menu_returns_navigation_focus_without_activating_it(self):
+        inputs = iter([('down', -1, -1), ('timeout', -1, -1)])
+        deadlines = []
+
+        def read(deadline):
+            deadlines.append(deadline)
+            return next(inputs)
+
+        screen = SimpleNamespace(dimensions=lambda: (15, 80), clear=lambda: None,
+                                 draw=lambda *_: None, refresh=lambda: None, read=read)
+        deadline = time.monotonic() + 3
+        self.assertEqual(cli.tui_select(screen, 'en', 'Relay', '', ['Refresh', 'Pause'], '', deadline=deadline), (1,))
+        self.assertEqual(deadlines, [deadline, deadline])
+
     def test_relay_intake_accepts_only_a_confirmed_current_runtime(self):
         runtime = 'a' * 32
         for mode, action in (('running', 'pause'), ('paused-ingress', 'resume')):
@@ -212,8 +257,8 @@ raise SystemExit(fullscreen_tui('en',execute))
             self.assertIn(b'external profiles 1 / 0',relay)
             self.assertIn(b'At limit',relay)
             self.assertIn(b'Over limit',relay)
-            os.write(master,b'\r')
-            wait_for(b'Quarantine is in effect')
+            refreshed = wait_for(b'Quarantine is in effect')
+            self.assertNotIn(b'admitted profiles 2 / 2', refreshed)
             os.write(master,b'\x1bOB\r')
             wait_for(b'Technical diagnostics')
             os.write(master,b'\r')

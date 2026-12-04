@@ -3,6 +3,7 @@ import contextlib
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 WINDOWS = os.name == 'nt'
@@ -175,11 +176,17 @@ class WindowsConsole:
     def refresh(self):
         self.write(''.join(self.frame))
 
-    def read(self):
+    def read(self, deadline=None):
         while True:
             if self.close_event and self.api.WaitForSingleObject(self.close_event,0) == 0:
                 raise TerminalMaintenance()
-            ready = self.api.WaitForSingleObject(self.input,100)
+            wait_ms = 100
+            if deadline is not None:
+                remaining_ms = (deadline - time.monotonic()) * 1000
+                if remaining_ms <= 0:
+                    return 'timeout',-1,-1
+                wait_ms = max(1, min(wait_ms, int(remaining_ms)))
+            ready = self.api.WaitForSingleObject(self.input,wait_ms)
             if ready == 258: # WAIT_TIMEOUT lets Python deliver Ctrl+C while idle.
                 continue
             if ready != 0 or not self.api.ReadConsoleInputW(self.input,self.byref(self.record),1,self.byref(self.count)):

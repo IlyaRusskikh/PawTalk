@@ -1,4 +1,4 @@
-import {Fragment, useEffect, useRef, useState} from 'react';
+import {Fragment, useCallback, useEffect, useRef, useState} from 'react';
 import {RelayWarningSettings, relayWarningValues, type RelayWarningValues} from './RelayWarningSettings';
 
 type Checkpoint = {id: string; generation: string};
@@ -40,6 +40,8 @@ function runtimeLabel(labels: Readonly<Record<string, string>>, value: unknown) 
   return typeof value === 'string' && Object.hasOwn(labels, value) ? labels[value] : undefined;
 }
 const runtimeObservationLifetimeMs = 5000;
+const relayRefreshIntervalMs = 4000;
+const relayRefreshMaxDelayMs = 30000;
 type RelayOverview = {
   hostState: 'not-installed' | 'not-configured' | 'unavailable' | 'quarantined' | 'transition' | 'checkpoint';
   recovery: {available: boolean; current: Checkpoint | null; lastConfirmed: ConfirmedCheckpoint | null};
@@ -76,37 +78,79 @@ export function RelayOverviewPage({communityStatus, blocked, language, t, openDi
   const [expiresAt, setExpiresAt] = useState<number | null>(null);
   const [diskExpiresAt, setDiskExpiresAt] = useState<number | null>(null);
   const [warningSettingsRead, setWarningSettingsRead] = useState(0);
+  const [warningPreferences, setWarningPreferences] = useState<RelayWarningValues | null>();
   const [warningSaved, setWarningSaved] = useState(false);
+  const [lastRead, setLastRead] = useState<{id: number; delay: number} | null>(null);
+  const [warningEditorOpen, setWarningEditorOpen] = useState(false);
+  const [visible, setVisible] = useState(() => document.visibilityState === 'visible');
+  const warningEditor = useRef<HTMLDetailsElement>(null);
   const requestId = useRef(0);
+  const reading = useRef(false);
+  const readingInBackground = useRef(false);
 
-  async function refresh() {
+  const refresh = useCallback(async (background = false) => {
+    if (reading.current) return;
+    reading.current = true;
+    readingInBackground.current = background;
     const id = ++requestId.current;
     setAttemptedAt(new Date());
-    setRequest('reading');
-    setWarningSaved(false);
+    if (!background) {
+      setRequest('reading');
+      setWarningSaved(false);
+    }
+    let needsBackoff = true;
     try {
       const result: RelayOverview = await window.manager.perform('relay-overview');
       if (!Object.hasOwn(hostStatusKeys, result?.hostState) || typeof result?.recovery?.available !== 'boolean') {
         throw new Error('invalid Relay overview');
       }
       if (id !== requestId.current) return;
+      if (background && warningEditor.current?.open) return;
       setSnapshot(result);
-      setWarningSettingsRead(id);
+      if (!background) {
+        setWarningSettingsRead(id);
+        const hasWarningPreferences = Object.hasOwn(result, 'warningSettings');
+        setWarningPreferences(hasWarningPreferences ? relayWarningValues(result.warningSettings) : undefined);
+        if (!hasWarningPreferences) setWarningEditorOpen(false);
+      }
       if (result.hostState !== 'unavailable' && result.recovery.available) {
         setLastConfirmed(result.recovery.lastConfirmed);
       }
+      needsBackoff = result.hostState === 'unavailable' ||
+        (result.hostState === 'checkpoint' && !result.runtimeObservation);
       setRequest('ready');
     } catch {
-      if (id === requestId.current) setRequest('failed');
+      if (id === requestId.current && (!background || !warningEditor.current?.open)) setRequest('failed');
+    } finally {
+      reading.current = false;
+      readingInBackground.current = false;
+      if (id === requestId.current) {
+        setLastRead(previous => ({id, delay: needsBackoff
+          ? Math.min((previous?.delay ?? relayRefreshIntervalMs) * 2, relayRefreshMaxDelayMs)
+          : relayRefreshIntervalMs}));
+      }
     }
-  }
+  }, []);
 
   useEffect(() => {
     return () => { requestId.current++; };
   }, []);
   useEffect(() => {
     if (!blocked && request === 'idle') void refresh();
-  }, [blocked, request]);
+  }, [blocked, refresh, request]);
+  useEffect(() => {
+    const updateVisibility = () => setVisible(document.visibilityState === 'visible');
+    document.addEventListener('visibilitychange', updateVisibility);
+    return () => document.removeEventListener('visibilitychange', updateVisibility);
+  }, []);
+  useEffect(() => {
+    if (!lastRead || blocked || !visible || warningEditorOpen || request === 'reading' ||
+        (request === 'ready' && (snapshot?.hostState === 'not-installed' || snapshot?.hostState === 'not-configured'))) return;
+    const timer = window.setTimeout(() => {
+      if (!warningEditor.current?.open && document.visibilityState === 'visible') void refresh(true);
+    }, lastRead.delay);
+    return () => window.clearTimeout(timer);
+  }, [blocked, lastRead, refresh, request, snapshot?.hostState, visible, warningEditorOpen]);
 
   const record = request === 'ready' && snapshot?.hostState !== 'unavailable' ? snapshot : null;
   const observation = record?.hostState === 'checkpoint' ? record.runtimeObservation : undefined;
@@ -151,7 +195,6 @@ export function RelayOverviewPage({communityStatus, blocked, language, t, openDi
   const applied = desired ? runtimeLabel(modeLabels, runtime?.appliedMode) : undefined;
   const health = desired ? runtimeLabel(healthLabels, runtime?.health) : undefined;
   const pressure = desired ? runtimeLabel(pressureLabels, runtime?.pressure) : undefined;
-  const offeredWarningSettings = snapshot !== null && Object.hasOwn(snapshot, 'warningSettings');
   const warningSettings = relayWarningValues(snapshot?.warningSettings);
   const warningKeys: string[] = [];
   if (runtime?.health === 'degraded' && runtime.reason === 'broker') warningKeys.push('relayWarningBroker');
@@ -248,11 +291,13 @@ export function RelayOverviewPage({communityStatus, blocked, language, t, openDi
           {!metrics.some(metric => metric.name === 'connections') && <p>{t('relayConnectionsUnavailable')}</p>}
           {!currentDisk && <p>{t('relayDiskUnavailable')}</p>}
         </details>
-        {offeredWarningSettings && <details className="relay-capacity-reference relay-warning-preferences">
+        {warningPreferences !== undefined && <details ref={warningEditor} className="relay-capacity-reference relay-warning-preferences"
+          onToggle={event => setWarningEditorOpen(event.currentTarget.open)}>
           <summary>{t('relayWarningSettings')}</summary>
           <p>{t('relayWarningSettingsScope')}</p>
-          {warningSettings && request !== 'failed' ? <RelayWarningSettings key={warningSettingsRead}
-            values={warningSettings} blocked={blocked || request !== 'ready'} t={t} onSaved={values => {
+          {warningPreferences && request !== 'failed' ? <RelayWarningSettings key={warningSettingsRead}
+            values={warningPreferences} blocked={blocked || request !== 'ready'} t={t} onSaved={values => {
+              setWarningPreferences(values);
               setSnapshot(currentSnapshot => currentSnapshot && {...currentSnapshot, warningSettings: values});
               setWarningSaved(true);
             }} /> : <p>{t('relayWarningSettingsUnavailable')}</p>}
@@ -268,7 +313,11 @@ export function RelayOverviewPage({communityStatus, blocked, language, t, openDi
           <dd><time dateTime={attemptedAt.toISOString()}>{new Intl.DateTimeFormat(language, {dateStyle: 'medium', timeStyle: 'medium'}).format(attemptedAt)}</time></dd>
         </dl>}
         <div className="modal-actions relay-actions">
-          <button type="button" className="secondary" disabled={blocked || request === 'reading'} onClick={() => void refresh()}>
+          <button type="button" className="secondary"
+            disabled={(blocked && !readingInBackground.current) || request === 'reading'}
+            aria-disabled={blocked || request === 'reading' || readingInBackground.current} onClick={() => {
+              if (!blocked && request !== 'reading') void refresh();
+            }}>
             {t('refresh')}
           </button>
           <button type="button" className="secondary" onClick={openDiagnostics}>{t('relayOpenDiagnostics')}</button>
