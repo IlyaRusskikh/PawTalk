@@ -10,7 +10,7 @@ const maximumEntries = 64;
 const maximumBytes = 128 * 1024;
 const isId = value => typeof value === 'string' && value.length === 64 && !/[^a-f0-9]/.test(value);
 const isTime = value => Number.isSafeInteger(value) && value > 0;
-const invalid = () => new Error('Invalid protected temporary Friends consent');
+const invalid = () => Object.assign(new Error('Invalid protected temporary Friends consent'), { code: 'TEMPORARY_FRIENDS_CONSENT_INVALID' });
 const exactFields = (value, fields) => value && typeof value === 'object' && !Array.isArray(value) &&
   Reflect.ownKeys(value).length === fields.length && fields.every(field => Object.hasOwn(value, field));
 

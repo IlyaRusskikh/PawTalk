@@ -3,6 +3,7 @@
 const { isValidDMFriendshipState } = require('../../../../shared/dm-friendship.mjs');
 const { acceptedFriendsEpisode, digestAcceptedFriendsRequests } = require('./friends-accepted-episode.cjs');
 const { FriendsPairStore } = require('./friends-pair-store.cjs');
+const { readFriendsClosureImportGuardFromTransaction } = require('./friends-relationship-closure.cjs');
 const { readOwnDeviceSyncAuthority } = require('./friends-own-device-sync-authority.cjs');
 const { permitsEstablishedOwnDeviceSync } = require('./dm-own-device-bootstrap.cjs');
 const { saveTemporarySiblingRouteFromTransaction } = require('./friends-temporary-sibling-route-store.cjs');
@@ -277,8 +278,11 @@ async function stageFriendsRelationshipEvidenceFromTransaction(tx, { storage, lo
   if (pair) return pair.peerRoot === peerRoot && pair.pair.changedAtMs <= nowMs &&
     acceptedFriendsEpisode(pair.pair, localProfileId, peerProfileId) === candidate.evidence.episodeId
     ? { status: 'already-current' } : unavailable;
-  const entries = await liveStagedEntries(tx, localProfileId, nowMs);
-  if (!entries) return unavailable;
+  const allowsImport = await readFriendsClosureImportGuardFromTransaction(tx, { localProfileId });
+  if (!allowsImport({ peerProfileId, episodeId: candidate.evidence.episodeId })) return unavailable;
+  const live = await liveStagedEntries(tx, localProfileId, nowMs);
+  if (!live) return unavailable;
+  const entries = live.filter(entry => allowsImport({ peerProfileId: entry.peerProfileId, episodeId: entry.evidence.episodeId }));
   const existing = entries.find(entry => entry.peerProfileId === peerProfileId);
   if (existing) return existing.peerRoot === peerRoot && equal(existing.context, candidate.context) &&
     equal(existing.evidence, candidate.evidence) ? { status: 'duplicate' } : unavailable;
@@ -298,7 +302,10 @@ async function readStagedFriendsRelationshipEvidenceFromTransaction(tx, { storag
   const entry = entries?.find(candidate => candidate.peerProfileId === peerProfileId);
   if (!entry || entry.peerRoot !== peerRoot || !equal(entry.context, context)) return null;
   const pair = await new FriendsPairStore({ storage, localProfileId }).readPairFromTransaction(tx, localProfileId, peerProfileId);
-  if (pair || !await authenticEvidence(entry.evidence, { localProfileId, peerProfileId, localRoot, peerRoot, nowMs })) return null;
+  if (pair) return null;
+  const allowsImport = await readFriendsClosureImportGuardFromTransaction(tx, { localProfileId });
+  if (!allowsImport({ peerProfileId, episodeId: entry.evidence.episodeId }) ||
+      !await authenticEvidence(entry.evidence, { localProfileId, peerProfileId, localRoot, peerRoot, nowMs })) return null;
   return entry;
 }
 
@@ -352,11 +359,13 @@ function listCurrentStagedFriendsRelationships(access) {
   return withStagedRoom(access, async (tx, scope, current) => {
     const { storage, localProfileId, nowMs, context } = scope;
     const entries = await liveStagedEntries(tx, localProfileId, nowMs);
+    const allowsImport = await readFriendsClosureImportGuardFromTransaction(tx, { localProfileId });
     const pairs = new FriendsPairStore({ storage, localProfileId });
     const results = [];
     for (const entry of entries ?? []) {
       if (!current()) return null;
-      if (!equal(entry.context, context) || await pairs.readPairFromTransaction(tx, localProfileId, entry.peerProfileId)) continue;
+      if (!equal(entry.context, context) || !allowsImport({ peerProfileId: entry.peerProfileId, episodeId: entry.evidence.episodeId }) ||
+          await pairs.readPairFromTransaction(tx, localProfileId, entry.peerProfileId)) continue;
       if (await authenticEvidence(entry.evidence, { ...entry, localProfileId, nowMs })) results.push(entry);
     }
     return results;

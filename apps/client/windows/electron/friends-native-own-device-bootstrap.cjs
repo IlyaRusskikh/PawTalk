@@ -146,7 +146,7 @@ async function createNativeFriendsOwnDeviceBootstrapWorker({ identity, devices, 
             await dispatchFriendsOwnRelationship({ api, storage, localRoot: root.profileKey,
               sender: localInitiates ? session.forward : session.reverse, recipient: localInitiates ? session.reverse : session.forward,
               room: temporary.temporaryRoom, openTransport, requireCurrent: () => live() && session === active,
-              signal, progress: relationship, packetTTL, clock });
+              signal, progress: relationship, packetTTL, clock, onRelationshipClosed: temporary.onRelationshipClosed });
           } catch (error) {
             if (error?.code === 'DM_RELAY_MAILBOX_DENIED') {
               // Reacquire current server permission without erasing any ratchet or proof.

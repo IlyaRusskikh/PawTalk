@@ -2730,6 +2730,7 @@ for (const mode of ['unseen roster', 'stale roster', 'device absent from stale r
   let acceptCount = 0;
   let approved = false;
   let active = false;
+  const revocations = [];
   const relay = await fixture(t, (input, response, reply) => {
     switch (input.op) {
       case 'listSiblingConsentRequests': reply(response, 200, { items: !acceptCount || replacementPending ? [notice] : [] }); break;
@@ -2758,6 +2759,13 @@ for (const mode of ['unseen roster', 'stale roster', 'device absent from stale r
         reply(response, 200, { committed: false });
         break;
       case 'getConsentSignalIdentity': reply(response, 200, { proof: remoteSignal }); break;
+      case 'invalidateDirectConsent':
+        assert.equal(input.digest, offer.digest);
+        revocations.push(input.requestId);
+        active = false;
+        if (revocations.length === 1) response.destroy();
+        else reply(response, 200, { ok: true });
+        break;
       default: assert.fail(input.op);
     }
     return true;
@@ -2901,6 +2909,27 @@ for (const mode of ['unseen roster', 'stale roster', 'device absent from stale r
   finally { stop(); }
   active = false;
   assert.equal(await direct.acquireRoute(directInput), null, 'persisted candidate does not survive remote revocation');
+
+  const { createTemporarySiblingRevoker } = await import('../electron/friends-temporary-sibling-revocation.cjs');
+  const { listHistoricalTemporarySiblingRoutesFromTransaction, listRetiredTemporarySiblingRoutesFromTransaction } =
+    await import('../electron/friends-temporary-sibling-route-store.cjs');
+  const revoke = createTemporarySiblingRevoker({ rosters, devices: nativeDevices, membership: {}, acquireRoom, clock });
+  const retiredScope = () => ({ storage, localProfileId: own.profileId, localDeviceId: own.deviceId, nowMs: clock() });
+  const [storedRoute] = await storage.transaction(tx => listHistoricalTemporarySiblingRoutesFromTransaction(tx,
+    { ...retiredScope(), peerProfileId, episodeId }));
+  assert.ok(storedRoute);
+  const revokeInput = { storage, route: storedRoute, signal, requireCurrent: () => true };
+  assert.equal(await revoke(revokeInput), false);
+  assert.deepEqual(revocations, []);
+  const close = applyFriendshipEvent({ localProfileId: own.profileId, peerProfileId, previous: installed.pair,
+    nowMs: clock(), maximumRequests: 1, event: { kind: 'remove', actorProfileId: own.profileId, expectedRevision: installed.pair.revision } });
+  assert.equal(await pair.compareAndSetPair(own.profileId, peerProfileId, installed, { ...installed, pair: close.nextState }), true);
+  assert.equal(await revoke(revokeInput), false, 'a lost reply retains the exact retired record');
+  assert.equal((await storage.transaction(tx => listRetiredTemporarySiblingRoutesFromTransaction(tx, retiredScope()))).length, 1);
+  assert.equal(await revoke(revokeInput), true);
+  assert.match(revocations[0], /^[a-f0-9]{64}$/);
+  assert.deepEqual(revocations, [revocations[0], revocations[0]]);
+  assert.deepEqual(await storage.transaction(tx => listRetiredTemporarySiblingRoutesFromTransaction(tx, retiredScope())), []);
 });
 
 test('temporary sibling initiator proves the original episode and new sibling, then installs only its pinned bilateral route', async t => {

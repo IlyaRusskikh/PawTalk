@@ -10,7 +10,7 @@ const maxPeerDevices = 10;
 const maxRoutes = 64;
 const identifier = (value, size = 64) => typeof value === 'string' && value.length === size && !/[^0-9a-f]/.test(value);
 const positive = value => Number.isSafeInteger(value) && value > 0;
-const invalid = () => new Error('Invalid protected temporary sibling route');
+const invalid = () => Object.assign(new Error('Invalid protected temporary sibling route'), { code: 'TEMPORARY_SIBLING_ROUTE_INVALID' });
 const roomFields = ['serverId', 'authorityId', 'relayId', 'generationId'];
 
 function exact(value, fields) {
@@ -38,7 +38,7 @@ function readRoute(input, localProfileId, peerProfileId) {
     digest, pin, siblingRole, sendRevision, receiveRevision, expiresAtMs, friendSinceMs, pairRevision });
 }
 
-const sortKey = route => `${route.peerProfileId}.${route.peerDeviceId}`;
+const sortKey = route => `${route.peerProfileId}.${route.peerDeviceId}.${route.digest}`;
 const encode = routes => Buffer.from(JSON.stringify({ version: 1, routes }));
 
 async function readRoutes(tx, localProfileId) {
@@ -54,6 +54,8 @@ async function readRoutes(tx, localProfileId) {
     canonical = encode(decoded);
     if (!raw.equals(canonical)) throw invalid();
     return decoded;
+  } catch {
+    throw invalid();
   } finally {
     if (Buffer.isBuffer(raw)) raw.fill(0);
     canonical?.fill(0);
@@ -86,6 +88,46 @@ async function listCurrentTemporarySiblingRoutesFromTransaction(tx, { storage, l
   return live;
 }
 
+async function listHistoricalTemporarySiblingRoutesFromTransaction(tx, { localProfileId, peerProfileId, episodeId, nowMs }) {
+  if (![localProfileId, peerProfileId, episodeId].every(value => identifier(value)) || !positive(nowMs)) return [];
+  return (await readRoutes(tx, localProfileId)).filter(route => route.peerProfileId === peerProfileId &&
+    route.episodeId === episodeId && route.expiresAtMs > nowMs);
+}
+
+async function listRetiredTemporarySiblingRoutesFromTransaction(tx, { storage, localProfileId, localDeviceId, nowMs }) {
+  if (![localProfileId, localDeviceId].every(value => identifier(value)) || !positive(nowMs)) return [];
+  const pairs = new FriendsPairStore({ storage, localProfileId });
+  const snapshots = new Map();
+  const retired = [];
+  for (const route of await readRoutes(tx, localProfileId)) {
+    if (route.localDeviceId !== localDeviceId || route.expiresAtMs <= nowMs) continue;
+    if (!snapshots.has(route.peerProfileId)) {
+      snapshots.set(route.peerProfileId, await pairs.readPairFromTransaction(tx, localProfileId, route.peerProfileId));
+    }
+    const snapshot = snapshots.get(route.peerProfileId);
+    if (snapshot?.peerRoot === route.peerRoot && snapshot.pair.changedAtMs <= nowMs &&
+        acceptedFriendsEpisode(snapshot.pair, localProfileId, route.peerProfileId) !== route.episodeId) retired.push(route);
+  }
+  return retired;
+}
+
+async function writeRoutes(tx, localProfileId, routes) {
+  if (!routes.length) { await tx.removeState(namespace, localProfileId); return; }
+  const bytes = encode(routes);
+  try { await tx.putState(namespace, localProfileId, bytes); }
+  finally { bytes.fill(0); }
+}
+
+async function settleRetiredTemporarySiblingRouteFromTransaction(tx, { storage, route, nowMs }) {
+  const { localProfileId, localDeviceId } = route;
+  const retired = await listRetiredTemporarySiblingRoutesFromTransaction(tx, { storage, localProfileId, localDeviceId, nowMs });
+  const encoded = JSON.stringify(route);
+  if (!retired.some(candidate => JSON.stringify(candidate) === encoded)) return false;
+  const entries = await readRoutes(tx, localProfileId);
+  await writeRoutes(tx, localProfileId, entries.filter(candidate => JSON.stringify(candidate) !== encoded));
+  return true;
+}
+
 // Used only inside the verified sibling consent writer. Reading this metadata
 // still requires live pinned TLS, roster and exact bilateral consent checks.
 async function saveTemporarySiblingRouteFromTransaction(tx, { storage, verified, pair, nowMs }) {
@@ -94,17 +136,16 @@ async function saveTemporarySiblingRouteFromTransaction(tx, { storage, verified,
   if (!candidate || !positive(nowMs) || candidate.expiresAtMs <= nowMs) return false;
   const snapshot = await new FriendsPairStore({ storage, localProfileId }).readPairFromTransaction(tx, localProfileId, peerProfileId);
   if (!matchesPair(candidate, snapshot, nowMs)) return false;
-  const active = (await readRoutes(tx, localProfileId)).filter(route => route.expiresAtMs > nowMs &&
-    (route.peerProfileId !== peerProfileId || matchesPair(route, snapshot, nowMs)));
-  const previous = active.find(route => sortKey(route) === sortKey(candidate));
+  const retained = (await readRoutes(tx, localProfileId)).filter(route => route.expiresAtMs > nowMs);
+  const active = retained.filter(route => route.peerProfileId === peerProfileId && matchesPair(route, snapshot, nowMs));
+  const previous = active.find(route => route.peerDeviceId === candidate.peerDeviceId);
   if (previous) return JSON.stringify(previous) === JSON.stringify(candidate);
-  if (active.length >= maxRoutes || active.filter(route => route.peerProfileId === peerProfileId).length >= maxPeerDevices) return false;
-  active.push(candidate);
-  active.sort((a, b) => sortKey(a) < sortKey(b) ? -1 : 1);
-  const bytes = encode(active);
-  try { await tx.putState(namespace, localProfileId, bytes); }
-  finally { bytes.fill(0); }
+  if (retained.length >= maxRoutes || active.length >= maxPeerDevices || retained.some(route => sortKey(route) === sortKey(candidate))) return false;
+  retained.push(candidate);
+  retained.sort((a, b) => sortKey(a) < sortKey(b) ? -1 : 1);
+  await writeRoutes(tx, localProfileId, retained);
   return true;
 }
 
-module.exports = { listCurrentTemporarySiblingRoutesFromTransaction, saveTemporarySiblingRouteFromTransaction };
+module.exports = { listCurrentTemporarySiblingRoutesFromTransaction, listHistoricalTemporarySiblingRoutesFromTransaction,
+  listRetiredTemporarySiblingRoutesFromTransaction, settleRetiredTemporarySiblingRouteFromTransaction, saveTemporarySiblingRouteFromTransaction };

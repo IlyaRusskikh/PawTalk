@@ -34,6 +34,7 @@ const { registerTemporaryFriendsOwnDeviceSyncIPC } = require('./friends-temporar
 const { registerTemporaryFriendsRelationshipIPC } = require('./friends-temporary-relationship-ipc.cjs');
 const { createNativeTemporarySiblingConsent } = require('./friends-native-temporary-sibling-consent.cjs');
 const { createTemporarySiblingDispatcher } = require('./friends-temporary-sibling-dispatch.cjs');
+const { createTemporarySiblingRevoker } = require('./friends-temporary-sibling-revocation.cjs');
 const { createNativeTemporarySiblingSignalBootstrap, publishTemporarySiblingSignalPreKey } = require('./friends-temporary-sibling-signal.cjs');
 const { createFriendsOwnDeviceRelayRuntime } = require('./friends-own-device-relay-runtime.cjs');
 const { createFriendsOwnPresenceProvider } = require('./presence/friends-own-presence-provider.cjs');
@@ -241,7 +242,8 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
     ...(temporarySibling && { openTemporarySiblingDispatcher: createTemporarySiblingDispatcher({
       identity, devices: relayDevice, rosters: rosterReader, sibling: temporarySibling,
       publishReceiverPreKey: publishTemporarySiblingPreKey,
-    }) }),
+      revokeRetiredRoute: createTemporarySiblingRevoker({ ...nativeContext, membership: membershipClient }),
+    }), onLocalRelationshipClosed: () => ownDeviceRelay?.wake() }),
     ...(typeof direct?.standbyText?.stage === 'function' && { stageStandby(input) {
       const { target, ...scope } = input;
       return direct.standbyText.stage(scope, { ...target, digest: target.authorizationDigest });
@@ -521,7 +523,7 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
   if (nativeSignal?.ownDeviceSync) ownDeviceRelay = createFriendsOwnDeviceRelayRuntime({
     withAccess: work => history.withOwnDeviceRelayAccess(profileId => relayDevice.get(profileId), work),
     identity, devices: relayDevice, rosters: rosterReader, api: nativeSignal.api, policy: nativeSignal.ownDeviceSync, presence, mayRun: mayRead,
-    temporaryOwnDevice: { membership: membershipClient } });
+    temporaryOwnDevice: { membership: membershipClient, onRelationshipClosed: history.ownRelationshipClosed } });
   if (nativeSignal?.ownDeviceSync) registerTemporaryFriendsOwnDeviceSyncIPC({
     ipcMain, authorized, captureDocument: captureCurrentDocument, captureForeground, withSelectionAccess: withRelaySelection,
     identity, devices: relayDevice, rosters: rosterReader, membership: membershipClient, deviceNames: credentials,

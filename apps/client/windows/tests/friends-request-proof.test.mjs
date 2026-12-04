@@ -8,6 +8,7 @@ import { DatabaseSync } from 'node:sqlite';
 import verifier from '../electron/friends-request-proof.cjs';
 import service from '../electron/friends-proof-service.cjs';
 import episode from '../electron/friends-accepted-episode.cjs';
+import relationshipClosure from '../electron/friends-relationship-closure.cjs';
 import relationshipProof from '../electron/friends-relationship-proof.cjs';
 import pairStore from '../electron/friends-pair-store.cjs';
 import transactionalState from '../electron/dm-transactional-state.cjs';
@@ -201,6 +202,11 @@ const stagingContext = { relayId: '1'.repeat(64), generationId: '2'.repeat(64), 
   routeRevision: 7, senderDeviceId: '4'.repeat(64), recipientDeviceId: '5'.repeat(64) };
 const stageEvidence = relationshipProof.stageFriendsRelationshipEvidenceFromTransaction;
 const readStagedEvidence = relationshipProof.readStagedFriendsRelationshipEvidenceFromTransaction;
+const {
+  applyFriendsClosureFromTransaction: applyClosure,
+  recordLocalFriendsClosureFromTransaction: recordClosure,
+  listOutboundFriendsClosuresFromTransaction: listClosures,
+} = relationshipClosure;
 
 function stagedEvidenceStorage(path) {
   const db = new DatabaseSync(path);
@@ -283,6 +289,125 @@ test('historical relationship import is transactional, exact-device scoped, idem
     await storage.close();
     rmSync(directory, { recursive: true, force: true });
   }
+});
+
+test('a closure received before import durably rejects its exact episode and allows a different one', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'pawtalk-relationship-closure-'));
+  const path = join(directory, 'pending.db');
+  let storage = stagedEvidenceStorage(path);
+  try {
+    const nowMs = 1_700_000_000_100;
+    const local = identity();
+    const peer = identity();
+    const old = await stagingEvidenceFixture(local, peer, nowMs - 100);
+    const fresh = await stagingEvidenceFixture(local, peer, nowMs - 20, 'b'.repeat(64));
+    const scope = { ...old.scope, nowMs, expiresAtMs: nowMs + 50, context: stagingContext };
+    const input = { ...scope, evidence: old.evidence };
+    const closure = { peerProfileId: peer.id, episodeId: old.evidence.episodeId, action: 'block' };
+    const closing = tx => applyClosure(tx, { storage, localProfileId: local.id, closure, nowMs });
+    assert.deepEqual(await storage.transaction(tx => stageEvidence(tx, { ...input, storage })), { status: 'staged' });
+    await assert.rejects(storage.transaction(async tx => {
+      assert.deepEqual(await closing(tx), { status: 'tombstoned' });
+      throw new Error('test interrupted closure');
+    }), /interrupted/);
+    assert.ok(await storage.transaction(tx => readStagedEvidence(tx, { ...input, storage })));
+    assert.deepEqual(await storage.transaction(closing), { status: 'tombstoned' });
+    await storage.close();
+    storage = stagedEvidenceStorage(path);
+    const pairs = new pairStore.FriendsPairStore({ storage, localProfileId: local.id });
+    assert.equal(await pairs.readPair(local.id, peer.id), null);
+    assert.deepEqual(await storage.transaction(closing), { status: 'duplicate' });
+    assert.equal(await storage.transaction(tx => readStagedEvidence(tx, { ...input, storage })), null);
+    assert.deepEqual(await storage.transaction(tx => stageEvidence(tx, { ...input, storage })), { status: 'unavailable' });
+    assert.deepEqual(await storage.transaction(tx => stageEvidence(tx, { ...scope, storage, evidence: fresh.evidence })), { status: 'staged' });
+    assert.deepEqual((await storage.transaction(tx => readStagedEvidence(tx, { ...scope, storage }))).evidence, fresh.evidence);
+  } finally {
+    await storage.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('relationship closure uses the local pair revision and preserves later episodes and explicit unblocking', async () => {
+  const storage = stagedEvidenceStorage(':memory:');
+  try {
+    const nowMs = 1_700_000_000_100;
+    const local = identity();
+    const peer = identity();
+    const f = await stagingEvidenceFixture(local, peer, nowMs - 80);
+    const pairs = new pairStore.FriendsPairStore({ storage, localProfileId: local.id });
+    const scope = { localProfileId: local.id, peerProfileId: peer.id };
+    const snapshot = pair => ({ peerRoot: peer.root, peerTrust: 'tofu', pair });
+    await storage.transaction(async tx => {
+      assert.ok(await pairs.compareAndSetPairFromTransaction(tx, local.id, peer.id, null, snapshot(f.pending)));
+      assert.ok(await pairs.compareAndSetPairFromTransaction(tx, local.id, peer.id, snapshot(f.pending), snapshot(f.accepted)));
+    });
+    const { episodeId } = f.evidence;
+    let activeClosings = 0;
+    const receive = (action, at, episode = episodeId) => storage.transaction(tx => applyClosure(tx, {
+      storage, localProfileId: local.id, closure: { peerProfileId: peer.id, episodeId: episode, action }, nowMs: at,
+      onClosing: async (inside, closing) => {
+        assert.equal(inside, tx);
+        assert.equal(closing.snapshot.pair.revision, f.accepted.revision);
+        assert.equal(closing.episodeId, episodeId);
+        activeClosings += 1;
+      },
+    }));
+    assert.deepEqual(await receive('block', nowMs, 'b'.repeat(64)), { status: 'duplicate' });
+    assert.deepEqual(await pairs.readPair(local.id, peer.id), snapshot(f.accepted));
+    assert.deepEqual(await receive('remove', nowMs), { status: 'applied' });
+    assert.deepEqual(await receive('block', nowMs + 1), { status: 'applied' });
+    assert.deepEqual(await receive('remove', nowMs + 2), { status: 'duplicate' });
+    assert.equal(activeClosings, 1);
+    const blocked = await pairs.readPair(local.id, peer.id);
+    assert.equal(blocked.pair.blocked, true);
+    const unblocked = f.transition(blocked.pair,
+      { kind: 'unblock', actorProfileId: local.id, expectedRevision: blocked.pair.revision }, nowMs + 3);
+    await storage.transaction(async tx => {
+      assert.ok(await pairs.compareAndSetPairFromTransaction(tx, local.id, peer.id, blocked, snapshot(unblocked)));
+      await recordClosure(tx, { ...scope, action: 'unblock', previous: blocked.pair, next: unblocked, nowMs: nowMs + 3 });
+    });
+    assert.deepEqual(await receive('block', nowMs + 4), { status: 'duplicate' });
+    assert.equal((await pairs.readPair(local.id, peer.id)).pair.blocked, false);
+
+    const newer = await stagingEvidenceFixture(local, peer, nowMs + 10, 'b'.repeat(64));
+    const pending = f.transition(unblocked, { kind: 'request', actorProfileId: local.id,
+      request: newer.pending.requests[0], proofKind: 'targeted-friend-code' }, nowMs + 10);
+    const accepted = f.transition(pending, newer.evidence.requests[0].acceptance, nowMs + 16);
+    await storage.transaction(async tx => {
+      assert.ok(await pairs.compareAndSetPairFromTransaction(tx, local.id, peer.id, snapshot(unblocked), snapshot(pending)));
+      assert.ok(await pairs.compareAndSetPairFromTransaction(tx, local.id, peer.id, snapshot(pending), snapshot(accepted)));
+    });
+    assert.deepEqual(await receive('block', nowMs + 17), { status: 'duplicate' });
+    assert.deepEqual(await pairs.readPair(local.id, peer.id), snapshot(accepted));
+
+    const temporaryRoom = { serverId: '1'.repeat(32), authorityId: '2'.repeat(64), relayId: '3'.repeat(64), generationId: '4'.repeat(64) };
+    const closed = f.transition(accepted, { kind: 'block', actorProfileId: local.id, expectedRevision: accepted.revision }, nowMs + 18);
+    await storage.transaction(async tx => {
+      assert.ok(await pairs.compareAndSetPairFromTransaction(tx, local.id, peer.id, snapshot(accepted), snapshot(closed)));
+      assert.deepEqual(await recordClosure(tx, { ...scope, previous: accepted, next: closed, action: 'block', nowMs: nowMs + 18,
+        temporaryRooms: [{ ...temporaryRoom, expiresAtMs: nowMs + 40 }] }), { queued: true });
+    });
+    const outbound = (room, at) => storage.transaction(tx => listClosures(tx, { localProfileId: local.id, temporaryRoom: room, nowMs: at }));
+    assert.deepEqual(await outbound(temporaryRoom, nowMs + 20), [{ peerProfileId: peer.id, episodeId: newer.evidence.episodeId,
+      action: 'block', expiresAtMs: nowMs + 40 }]);
+    assert.deepEqual(await outbound({ ...temporaryRoom, generationId: '5'.repeat(64) }, nowMs + 20), []);
+    const localUnblock = f.transition(closed,
+      { kind: 'unblock', actorProfileId: local.id, expectedRevision: closed.revision }, nowMs + 21);
+    const unblockWrite = async tx => {
+      assert.ok(await pairs.compareAndSetPairFromTransaction(tx, local.id, peer.id, snapshot(closed), snapshot(localUnblock)));
+      await recordClosure(tx, { ...scope, previous: closed, next: localUnblock, action: 'unblock', nowMs: nowMs + 21 });
+    };
+    await assert.rejects(storage.transaction(async tx => {
+      await unblockWrite(tx);
+      throw new Error('test interrupted unblock');
+    }), /interrupted/);
+    assert.equal((await outbound(temporaryRoom, nowMs + 22))[0].action, 'block');
+    await storage.transaction(unblockWrite);
+    assert.deepEqual(await outbound(temporaryRoom, nowMs + 22), [{ peerProfileId: peer.id, episodeId: newer.evidence.episodeId,
+      action: 'remove', expiresAtMs: nowMs + 40 }]);
+    assert.deepEqual(await receive('block', nowMs + 23, newer.evidence.episodeId), { status: 'duplicate' });
+    assert.deepEqual(await outbound(temporaryRoom, nowMs + 40), []);
+  } finally { await storage.close(); }
 });
 
 test('relationship import requires exact roots, signatures and historical timing for single and crossed proofs', async () => {

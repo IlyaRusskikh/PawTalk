@@ -271,6 +271,10 @@ func runTemporarySiblingNativeHTTPS(t *testing.T, ctx context.Context, electron,
 		t.Errorf("temporary sibling native evidence incomplete: accepted=%v rejected=%v prekey claims=%d P2=%d+%d receipts=%d P1=%d receipts=%d",
 			trace.accepted, trace.rejected, trace.prekeys, forward, subsequent, reverse, originalCount, originalReceipts)
 	}
+	if trace.accepted["invalidateDirectConsent"] != 2 || trace.accepted["acknowledgeOwnDeviceSync"] < 4 {
+		t.Errorf("native closure did not settle on both temporary contacts: revocations=%d own-device acknowledgements=%d",
+			trace.accepted["invalidateDirectConsent"], trace.accepted["acknowledgeOwnDeviceSync"])
+	}
 	t.Logf("temporary Relay observed acknowledged packets: C→P2 PreKey=%d Whisper=%d, P2→C receipt=%d, C→P1 Whisper=%d, P1→C receipt=%d; prekeys=%d; accepted=%v\n%s",
 		forward, subsequent, reverse, originalCount, originalReceipts, trace.prekeys, trace.accepted, output)
 }

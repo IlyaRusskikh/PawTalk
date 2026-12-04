@@ -26,12 +26,19 @@ const { createDMOwnDeviceSync } = require('../electron/dm-own-device-sync.cjs');
 const { preparePrivateFriendRequest, preparePrivateFriendResolution, verifyPrivateFriendRequest } = require('../electron/friends-request-proof.cjs');
 const { acceptedFriendsEpisode } = require('../electron/friends-accepted-episode.cjs');
 const { saveFriendsRelationshipRequestFromTransaction, saveFriendsRelationshipAcceptanceFromTransaction,
-  installVerifiedTemporarySiblingRelationship, withCurrentStagedFriendsRelationship } = require('../electron/friends-relationship-proof.cjs');
+  installVerifiedTemporarySiblingRelationship, withCurrentStagedFriendsRelationship,
+  clearFriendsRelationshipProofFromTransaction } = require('../electron/friends-relationship-proof.cjs');
+const { recordLocalFriendsClosureFromTransaction } = require('../electron/friends-relationship-closure.cjs');
+const { applyFriendshipEvent } = require('../../../../shared/dm-friendship.mjs');
 const { saveFirstContactReturnFromTransaction, readFirstContactReturnFromTransaction } = require('../electron/friends-first-contact-return.cjs');
 const { stageTemporaryAcceptedConsentFromTransaction, listTemporaryConsentsFromTransaction,
   saveTemporaryConsentFromTransaction } = require('../electron/friends-temporary-consent.cjs');
 const { createNativeTemporaryDirectRoute } = require('../electron/friends-native-temporary-direct-route.cjs');
 const { createNativeTemporarySiblingConsent, readNativeTemporarySiblingConsent } = require('../electron/friends-native-temporary-sibling-consent.cjs');
+const { createNativeTemporaryFriendsConsent } = require('../electron/friends-native-temporary-consent.cjs');
+const { processTemporaryFriendsConsents } = require('../electron/friends-temporary-consent-worker.cjs');
+const { createTemporarySiblingRevoker } = require('../electron/friends-temporary-sibling-revocation.cjs');
+const { listRetiredTemporarySiblingRoutesFromTransaction } = require('../electron/friends-temporary-sibling-route-store.cjs');
 const { createNativeTemporarySiblingSignalBootstrap, publishTemporarySiblingSignalPreKey,
   temporarySiblingSignalState } = require('../electron/friends-temporary-sibling-signal.cjs');
 const { createNativeFriendsDirectOutbox } = require('../electron/friends-native-direct-outbox.cjs');
@@ -159,6 +166,7 @@ async function exercise() {
     const choiceFor = party => ({ ...scopeFor(party), deviceId: party.local.deviceId, temporaryRoom: party.room,
       peerDeviceId: (party === p1 ? p2 : p1).local.deviceId });
     const approvalInfo = input.ownDeviceApproval;
+    const closedNotifications = [];
     for (const party of [p1, p2]) {
       const scope = choiceFor(party);
       const pending = await beginTemporaryOwnDeviceChoice(scope, { expectedRevision: 0, digest: approvalInfo.digest, approval: approvalInfo });
@@ -167,7 +175,8 @@ async function exercise() {
         result: { status: 'active', digest: approvalInfo.digest, approval: approvalInfo } });
       assert.equal(settled.status, 'active');
       const worker = createFriendsOwnDeviceRelayRuntime({ ...party.terms, withAccess: work => work(scopeFor(party)),
-        mayRun: requireCurrent, policy: { packetTTL: 25_000, preKeyTTL: 30_000 }, temporaryOwnDevice: { membership, openTLS } });
+        mayRun: requireCurrent, policy: { packetTTL: 25_000, preKeyTTL: 30_000 }, temporaryOwnDevice: { membership, openTLS,
+          onRelationshipClosed: (localProfileId, peerId) => closedNotifications.push([party.name, localProfileId, peerId]) } });
       runtimes.push({ worker, scope, revision: settled.revision });
       worker.wake();
     }
@@ -182,6 +191,7 @@ async function exercise() {
     console.log('PASS native own-device workers established the P1-P2 session over real HTTPS');
     const stopRuntimes = () => Promise.all(runtimes.map(({ worker }) => worker.stop()));
     await exerciseDelivery({ c, p1, p2, api, episodeId, closers, choiceFor, scopeFor, signal, requireCurrent, serverId, stopRuntimes });
+    await exerciseClosure({ c, p1, p2, episodeId, runtimes, closedNotifications, signal, requireCurrent });
   } finally {
     controller.abort();
     await Promise.allSettled(runtimes.map(({ worker }) => worker.stop()));
@@ -190,6 +200,49 @@ async function exercise() {
       try { await party.storage.close(); } finally { party.key.fill(0); }
     }
   }
+}
+
+async function exerciseClosure({ c, p1, p2, episodeId, runtimes, closedNotifications, signal, requireCurrent }) {
+  const localProfileId = p1.local.profileId;
+  const peerProfileId = c.local.profileId;
+  const pairStore = storage => new FriendsPairStore({ storage, localProfileId });
+  await p1.storage.transaction(async tx => {
+    const pairs = pairStore(p1.storage);
+    const snapshot = await pairs.readPairFromTransaction(tx, localProfileId, peerProfileId);
+    const nowMs = clock();
+    assert.equal(acceptedFriendsEpisode(snapshot.pair, localProfileId, peerProfileId), episodeId);
+    const transition = applyFriendshipEvent({ localProfileId, peerProfileId, previous: snapshot.pair, nowMs, maximumRequests: 1,
+      event: { kind: 'block', actorProfileId: localProfileId, expectedRevision: snapshot.pair.revision } });
+    assert.equal(await pairs.compareAndSetPairFromTransaction(tx, localProfileId, peerProfileId, snapshot,
+      { ...snapshot, pair: transition.nextState }), true);
+    const original = (await listTemporaryConsentsFromTransaction(tx, { localProfileId, nowMs })).find(entry => entry.job.peerProfileId === peerProfileId);
+    assert.ok(original?.active);
+    assert.deepEqual(await recordLocalFriendsClosureFromTransaction(tx, { localProfileId, peerProfileId,
+      previous: snapshot.pair, next: transition.nextState, action: 'block', nowMs,
+      temporaryRooms: [{ ...original.binding, expiresAtMs: original.active.expiresAtMs }] }), { queued: true });
+    await clearFriendsRelationshipProofFromTransaction(tx, { localProfileId, peerProfileId });
+  });
+  assert.equal((await pairStore(p2.storage).readPair(localProfileId, peerProfileId)).pair.blocked, false);
+  for (const { worker } of runtimes) worker.wake();
+  const closeBy = clock() + 20_000;
+  while (!closedNotifications.length && clock() < closeBy) await delay(100, undefined, { signal });
+  assert.deepEqual(closedNotifications, [['P2', localProfileId, peerProfileId]]);
+  const closed = await pairStore(p2.storage).readPair(localProfileId, peerProfileId);
+  assert.equal(closed.pair.blocked, true);
+  assert.equal(closed.pair.friendSinceMs, null);
+  const revokeOriginal = createNativeTemporaryFriendsConsent(p1.terms);
+  await processTemporaryFriendsConsents({ storage: p1.storage, localProfileId, signal, requireCurrent,
+    acquire: revokeOriginal.acquire, now: clock });
+  const [retired] = await p2.storage.transaction(tx => listRetiredTemporarySiblingRoutesFromTransaction(tx,
+    { storage: p2.storage, localProfileId, localDeviceId: p2.local.deviceId, nowMs: clock() }));
+  assert.equal(retired.episodeId, episodeId);
+  const revokeSibling = createTemporarySiblingRevoker(p2.terms);
+  assert.equal(await revokeSibling({ storage: p2.storage, route: retired, signal, requireCurrent }), true);
+  for (const party of [p1, p2]) {
+    assert.equal(await c.direct.acquireRoute({ storage: c.storage, profileId: peerProfileId, peerId: localProfileId,
+      peerDeviceId: party.local.deviceId, temporaryRoom: c.room, signal, requireCurrent }), null);
+  }
+  console.log('PASS stock own-device propagation closes the accepted episode on P2 and both exact temporary Relay routes are revoked');
 }
 
 async function exerciseDelivery({ c, p1, p2, api, episodeId, closers, choiceFor, scopeFor, signal, requireCurrent, serverId, stopRuntimes }) {

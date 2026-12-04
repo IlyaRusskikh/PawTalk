@@ -13,6 +13,10 @@ const { createTemporaryConsentPacing, processTemporaryFriendsConsents } = requir
 const { listFriendsConsentRevocations, queueFriendsConsentRevocationsFromTransaction } =
   require('./friends-consent-revocations.cjs');
 const { clearFriendsRelationshipProofFromTransaction } = require('./friends-relationship-proof.cjs');
+const { recordLocalFriendsClosureFromTransaction } = require('./friends-relationship-closure.cjs');
+const { acceptedFriendsEpisode } = require('./friends-accepted-episode.cjs');
+const { listTemporaryConsentsFromTransaction } = require('./friends-temporary-consent.cjs');
+const { listHistoricalTemporarySiblingRoutesFromTransaction } = require('./friends-temporary-sibling-route-store.cjs');
 const { drainFriendResolutions } = require('./friends-resolution-outbox-worker.cjs');
 const { listFirstContactIntents } = require('./friends-first-contact-intent.cjs');
 const { listPendingFriendsTextFromTransaction } = require('./friends-pending-text.cjs');
@@ -1929,8 +1933,32 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         event: { kind: action, actorProfileId: profileId, expectedRevision: binding.pairRevision },
       });
       if (!transition.nextState) return { status: 'unavailable' };
+
+      const temporaryRooms = [];
+      if (action !== 'unblock') {
+        const episodeId = acceptedFriendsEpisode(snapshot.pair, profileId, peerId);
+        const ignoreInvalid = code => error => { if (error?.code === code) return []; throw error; };
+        // A corrupt optional transport record cannot prevent a local block.
+        const original = await listTemporaryConsentsFromTransaction(tx, { localProfileId: profileId, nowMs: readAt })
+          .catch(ignoreInvalid('TEMPORARY_FRIENDS_CONSENT_INVALID'));
+        for (const entry of original) {
+          if (!entry.revoked && entry.active?.expiresAtMs > readAt && entry.job.peerProfileId === peerId &&
+              entry.job.friendSinceMs === snapshot.pair.friendSinceMs) {
+            temporaryRooms.push({ ...entry.binding, expiresAtMs: entry.active.expiresAtMs });
+          }
+        }
+        const siblings = await listHistoricalTemporarySiblingRoutesFromTransaction(tx, { localProfileId: profileId,
+          peerProfileId: peerId, episodeId, nowMs: readAt }).catch(ignoreInvalid('TEMPORARY_SIBLING_ROUTE_INVALID'));
+        for (const route of siblings) {
+          temporaryRooms.push({ ...route.temporaryRoom, expiresAtMs: route.expiresAtMs });
+        }
+      }
       const written = await pairs.compareAndSetPairFromTransaction(tx, profileId, peerId, snapshot,
         { ...snapshot, pair: transition.nextState });
+      if (written) {
+        await recordLocalFriendsClosureFromTransaction(tx, { localProfileId: profileId, peerProfileId: peerId,
+          previous: snapshot.pair, next: transition.nextState, action, temporaryRooms, nowMs: readAt });
+      }
       if (written && action !== 'unblock') {
         await clearFriendsRelationshipProofFromTransaction(tx, { localProfileId: profileId, peerProfileId: peerId });
         if (acceptedConsentProvider()?.trackRevocations === true) {
@@ -1962,6 +1990,16 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     if (deliverySlot?.peerId === peerId) deliverySlot = undefined;
     if (attachmentAudience?.peerId === peerId) clearAttachmentAudience();
     else if (thumbnailAudience?.peerId === peerId) clearThumbnailAudience();
+  }
+
+  function ownRelationshipClosed(profileId, peerId) {
+    if (current?.profileId !== profileId || !profilePattern.test(peerId)) return;
+    invalidateRelationship(peerId);
+    current.consentRevocations?.wake();
+    current.temporaryConsent?.wake();
+    for (const notify of [onTimelineChanged, onBadgeChanged]) {
+      if (notify && mayRead()) void Promise.resolve().then(() => { if (mayRead()) return notify(); }).catch(() => {});
+    }
   }
 
   function runRequestJob(lease, epoch, run, allowDelivery = false) {
@@ -3478,6 +3516,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
             current.consentRevocations?.wake();
             current.temporaryConsent?.wake();
           }
+          messaging?.onLocalRelationshipClosed?.();
         }
       } else if (operation === 'request-resolve') {
         page = await resolveRequest(current, request, epoch);
@@ -4412,6 +4451,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     resumeOutbox,
     withRelaySelectionAccess,
     withOwnDeviceRelayAccess,
+    ownRelationshipClosed,
     inspectSignalSetup,
     listAlternateDevices: (input, confirm) => alternateDeviceAction(input, confirm),
     requestAlternateDevice: (input, confirm) => alternateDeviceAction(input, confirm, true),

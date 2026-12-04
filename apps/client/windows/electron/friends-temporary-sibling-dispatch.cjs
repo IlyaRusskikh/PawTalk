@@ -1,13 +1,15 @@
 'use strict';
 
 const { listTemporaryConsentsFromTransaction, readCurrentTemporaryConsentFromTransaction } = require('./friends-temporary-consent.cjs');
-const { listCurrentTemporarySiblingRoutesFromTransaction } = require('./friends-temporary-sibling-route-store.cjs');
+const { listCurrentTemporarySiblingRoutesFromTransaction, listRetiredTemporarySiblingRoutesFromTransaction } =
+  require('./friends-temporary-sibling-route-store.cjs');
 const { installVerifiedTemporarySiblingRelationship } = require('./friends-relationship-proof.cjs');
 
-function createTemporarySiblingDispatcher({ identity, devices, rosters, sibling, publishReceiverPreKey, clock = Date.now }) {
+function createTemporarySiblingDispatcher({ identity, devices, rosters, sibling, revokeRetiredRoute, publishReceiverPreKey, clock = Date.now }) {
   return ({ storage, profileId, signal, requireCurrent }) => {
     let after = '';
     let publishedRoom = '';
+    let retiredAfter = '';
     const live = () => !signal.aborted && requireCurrent() === true;
 
     async function poll() {
@@ -20,15 +22,23 @@ function createTemporarySiblingDispatcher({ identity, devices, rosters, sibling,
         const entries = [];
         const installed = await listCurrentTemporarySiblingRoutesFromTransaction(tx, { storage, localProfileId: profileId,
           localDeviceId: local.deviceId, nowMs });
+        const retired = revokeRetiredRoute ? await listRetiredTemporarySiblingRoutesFromTransaction(tx, { storage, localProfileId: profileId,
+          localDeviceId: local.deviceId, nowMs }) : [];
         for (const entry of await listTemporaryConsentsFromTransaction(tx, { localProfileId: profileId, nowMs })) {
           if (!live()) return null;
           if (!entry.active || entry.revoked || entry.job.localDeviceId !== local.deviceId) continue;
           const locator = await readCurrentTemporaryConsentFromTransaction(tx, { storage, localProfileId: profileId, entry, nowMs });
           if (locator) entries.push(entry);
         }
-        return { entries, installed };
+        return { entries, installed, retired };
       });
       if (!current || !live()) return false;
+      const retired = [...current.retired].sort((a, b) => a.digest < b.digest ? -1 : 1);
+      const nextRevocation = retired.find(route => route.digest > retiredAfter) ?? retired[0];
+      if (nextRevocation) {
+        retiredAfter = nextRevocation.digest;
+        await revokeRetiredRoute({ storage, route: nextRevocation, signal, requireCurrent: live });
+      }
       if (publishReceiverPreKey) {
         const rooms = [...new Map(current.installed.filter(route => route.siblingRole === 'receiver')
           .map(route => [route.temporaryRoom.generationId, route])).entries()].sort(([a], [b]) => a < b ? -1 : 1);

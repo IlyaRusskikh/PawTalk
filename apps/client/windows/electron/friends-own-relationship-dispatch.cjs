@@ -4,6 +4,7 @@ const { createDMOwnDeviceSync } = require('./dm-own-device-sync.cjs');
 const { readOwnDeviceSyncAuthority } = require('./friends-own-device-sync-authority.cjs');
 const { friendsProfileIdForRoot } = require('./friends-root-public.cjs');
 const { listTemporaryConsentsFromTransaction, readCurrentTemporaryConsentFromTransaction } = require('./friends-temporary-consent.cjs');
+const { listOutboundFriendsClosuresFromTransaction } = require('./friends-relationship-closure.cjs');
 
 const sendPerPass = 3;
 const roomFields = ['serverId', 'authorityId', 'relayId', 'generationId'];
@@ -15,7 +16,7 @@ function eligible(entry, context, room, localDeviceId, nowMs) {
 }
 
 async function dispatchFriendsOwnRelationship({ api, storage, localRoot, sender, recipient, room, openTransport,
-  requireCurrent, signal, progress, clock = Date.now, packetTTL }) {
+  requireCurrent, signal, progress, clock = Date.now, packetTTL, onRelationshipClosed }) {
   const outbound = readOwnDeviceSyncAuthority(sender);
   const inbound = readOwnDeviceSyncAuthority(recipient);
   if (!room?.authorityId || outbound?.temporaryTransport?.preKeyScope?.authorityId !== room.authorityId ||
@@ -29,6 +30,31 @@ async function dispatchFriendsOwnRelationship({ api, storage, localRoot, sender,
   if (!current()) return;
   const { context, deviceId } = sender;
   const { profileId } = context;
+  const closures = await outbound.withCurrent(() => storage.transaction(tx => current()
+    ? listOutboundFriendsClosuresFromTransaction(tx, { localProfileId: profileId, temporaryRoom: room, nowMs: clock() }) : []));
+  const closing = (closures ?? []).map(closure => ({ closure, key: [closure.peerProfileId, closure.episodeId, closure.action].join('.') }))
+    .sort((left, right) => left.key < right.key ? -1 : 1);
+  const closureSplit = closing.findIndex(item => item.key > progress.closureAfter);
+  const closureOrder = closureSplit > 0 ? closing.slice(closureSplit).concat(closing.slice(0, closureSplit)) : closing;
+  let send;
+  async function sendPlan(engine, plan, stage) {
+    if (plan.status === 'stage') {
+      const result = await stage(plan);
+      if (!['staged', 'already-staged'].includes(result.status)) return;
+    } else if (plan.status !== 'queued') return;
+    if (!current()) return;
+    send ??= await openTransport(sender);
+    if (send) await engine.sendPending({ transport: send, signal });
+  }
+  for (const { key, closure } of closureOrder.slice(0, sendPerPass)) {
+    if (!current()) return;
+    progress.closureAfter = key;
+    const { peerProfileId: peerId, episodeId, action } = closure;
+    const expiresAtMs = Math.min(clock() + packetTTL, context.expiresAtMs, closure.expiresAtMs);
+    const engine = createDMOwnDeviceSync({ api, storage, capability: sender, clock,
+      relationship: { peerId, localRoot, requireCurrent: current, closure: { episodeId, action }, temporaryRoom: room } });
+    await sendPlan(engine, await engine.planClosure({ expiresAtMs }), engine.stageClosure);
+  }
   const entries = await outbound.withCurrent(() => storage.transaction(tx => current()
     ? listTemporaryConsentsFromTransaction(tx, { localProfileId: profileId, nowMs: clock() }) : []));
   const peers = new Map();
@@ -40,7 +66,6 @@ async function dispatchFriendsOwnRelationship({ api, storage, localRoot, sender,
   const peerIds = [...peers.keys()].sort();
   const split = peerIds.findIndex(peer => peer > progress.sendAfter);
   const order = split > 0 ? peerIds.slice(split).concat(peerIds.slice(0, split)) : peerIds;
-  let send;
   for (const peerId of order.slice(0, sendPerPass)) {
     if (!current()) return;
     progress.sendAfter = peerId;
@@ -57,20 +82,14 @@ async function dispatchFriendsOwnRelationship({ api, storage, localRoot, sender,
     const expiresAtMs = Math.min(clock() + packetTTL, context.expiresAtMs, ...candidates.map(entry => entry.active.expiresAtMs));
     const engine = createDMOwnDeviceSync({ api, storage, capability: sender, clock,
       relationship: { peerId, peerRoot, localRoot, requireCurrent: current, verifyRoute } });
-    const plan = await engine.planRelationship({ expiresAtMs });
-    if (plan.status === 'stage') {
-      const result = await engine.stageRelationship(plan);
-      if (!['staged', 'already-staged'].includes(result.status)) continue;
-    } else if (plan.status !== 'queued') continue;
-    if (!current()) return;
-    send ??= await openTransport(sender);
-    if (send) await engine.sendPending({ transport: send, signal });
+    await sendPlan(engine, await engine.planRelationship({ expiresAtMs }), engine.stageRelationship);
   }
 
   if (!current()) return;
   const transport = await openTransport(recipient);
   if (!transport || !current()) return;
-  const engine = createDMOwnDeviceSync({ api, storage, capability: recipient, clock, relationship: { localRoot, requireCurrent: current } });
+  const engine = createDMOwnDeviceSync({ api, storage, capability: recipient, clock,
+    relationship: { localRoot, requireCurrent: current, ...(onRelationshipClosed && { onRelationshipClosed }) } });
   const cursor = progress.receiveTransport === transport ? progress.receiveCursor ?? null : null;
   const { items, nextCursor } = await transport.pending(cursor, { signal });
   for (const reference of items) {

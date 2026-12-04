@@ -9,6 +9,7 @@ const path = require('node:path');
 const { setTimeout: delay } = require('node:timers/promises');
 const { app, safeStorage, BrowserWindow, ipcMain } = require('electron');
 const { friendsRosterRecordFrame, friendsRosterWriterFrame } = require('../../../../shared/friends-device-roster.mjs');
+const { applyFriendshipEvent } = require('../../../../shared/dm-friendship.mjs');
 const { CredentialStore } = require('../electron/credentials.cjs');
 const { openOwnDeviceRelayMailbox } = require('../electron/dm-own-device-relay-mailbox.cjs');
 const { createDMOwnDeviceSync } = require('../electron/dm-own-device-sync.cjs');
@@ -44,6 +45,7 @@ const { saveFriendsRelationshipRequestFromTransaction, saveFriendsRelationshipAc
   clearFriendsRelationshipProofFromTransaction } =
   require('../electron/friends-relationship-proof.cjs');
 const { acceptedFriendsEpisode } = require('../electron/friends-accepted-episode.cjs');
+const { recordLocalFriendsClosureFromTransaction } = require('../electron/friends-relationship-closure.cjs');
 const { newSharedPinChange } = require('../electron/dm-shared-pin.cjs');
 const { readSharedPinWinner, settleSharedPin, stageOwnSharedPin } = require('../electron/dm-shared-pin-state.cjs');
 const { createAdmittedOwnDeviceSyncPermissionReader } = require('../electron/friends-native-own-device-permission.cjs');
@@ -399,10 +401,11 @@ async function exerciseTemporaryOwnDevice({ api, writer, replica, mainDevice, ow
   }
   const expiresAtMs = clock() + 40_000;
   const route = { relayId: id(), generationId: id() };
+  const room = Object.freeze({ ...route, serverId: randomBytes(16).toString('hex'), authorityId: id() });
   const makeCapability = (party, peer, peerDevice, role, fields = {}) => {
     const capability = issueTemporaryOwnDeviceSyncCapability({ api, profileId: profile.profileId, deviceId: party.local.deviceId, role,
       peerDevice: { deviceId: peerDevice.deviceId, deviceKey: peerDevice.deviceKey, rosterHead: party.rosterHead, expiresAtMs },
-      transport: { route: { ...route, ...fields.route } },
+      transport: { route: { ...route, ...fields.route }, preKeyScope: { authorityId: room.authorityId } },
       permission: { rosterHead: party.rosterHead, routeRevision: fields.routeRevision ?? 1, expiresAtMs, peerSignalProof: peer.proof },
       clock, requireCurrent: () => true, withCurrent: work => work(() => true) });
     assert.ok(capability);
@@ -463,6 +466,7 @@ async function exerciseTemporaryOwnDevice({ api, writer, replica, mainDevice, ow
   assert.deepEqual(await receiver.readNickname(), { status: 'ready', nickname: nickname.nickname, revision: 1 });
   await exerciseTemporaryRelationship({ api, writer, replica, root, profile, clock, sender: writerSend, receiver: replicaReceive,
     send: forward.send, receive: forward.receive, pending: async () => (await forward.receive.pending(null)).items });
+  await exerciseTemporaryClosure({ api, writer, replica, profile, clock, sender: writerSend, receiver: replicaReceive, room });
   await writer.storage.close();
   writer.storage = writer.open('open');
   assert.equal((await bootstrap(writer, writerSend, writerReceive).status()).status, 'ready');
@@ -472,6 +476,83 @@ async function exerciseTemporaryOwnDevice({ api, writer, replica, mainDevice, ow
   assert.deepEqual(await successor.stageNickname(nickname), { status: 'unavailable' });
   assert.deepEqual(await successor.sendPending({ transport: forward.send }), { status: 'unavailable' });
   console.log('PASS opaque temporary own-device Signal bootstrap, nickname and staged relationship; no ratchet reuse on new generation or reapproval');
+}
+
+async function exerciseTemporaryClosure({ api, writer, replica, profile, clock, sender, receiver, room }) {
+  const { profileId, profileKey: localRoot } = profile;
+  const peer = identity();
+  const peerProfileId = friendsProfileIdForRoot(peer.deviceKey);
+  const start = clock();
+  let observedAt = start;
+  const now = () => observedAt;
+  const relationship = { localProfileId: profileId, peerProfileId };
+  const pair = { ...relationship, revision: 1, blocked: false, closedThroughMs: 0, friendSinceMs: start - 1000,
+    changedAtMs: start - 1000, requests: [{ requestId: id(), requestDigest: id(), senderProfileId: profileId,
+      recipientProfileId: peerProfileId, issuedAtMs: start - 1500, expiresAtMs: start + 5000, status: 'accepted' }] };
+  const episodeId = acceptedFriendsEpisode(pair, profileId, peerProfileId);
+  const snapshot = { peerRoot: peer.deviceKey, peerTrust: 'tofu', pair };
+  for (const party of [writer, replica]) {
+    const pairs = new FriendsPairStore({ storage: party.storage, localProfileId: profileId });
+    assert.equal(await pairs.compareAndSetPair(profileId, peerProfileId, null, snapshot), true);
+  }
+  const previous = pair;
+  const action = 'block';
+  const { nextState: next } = applyFriendshipEvent({ ...relationship, previous, nowMs: now(), maximumRequests: 1,
+    event: { kind: action, actorProfileId: profileId, expectedRevision: pair.revision } });
+  await writer.storage.transaction(async tx => {
+    const pairs = new FriendsPairStore({ storage: writer.storage, localProfileId: profileId });
+    assert.equal(await pairs.compareAndSetPairFromTransaction(tx, profileId, peerProfileId, snapshot, { ...snapshot, pair: next }), true);
+    assert.deepEqual(await recordLocalFriendsClosureFromTransaction(tx, { ...relationship, previous, next, action, nowMs: now(),
+      temporaryRooms: [{ ...room, expiresAtMs: start + 10_000 }] }), { queued: true });
+  });
+  const senderOptions = { api, storage: writer.storage, capability: sender, clock: now, relationship: {
+    peerId: peerProfileId, localRoot, requireCurrent: () => true, closure: { episodeId, action }, temporaryRoom: room,
+  } };
+  assert.throws(() => createDMOwnDeviceSync({ ...senderOptions,
+    relationship: { ...senderOptions.relationship, temporaryRoom: { ...room, authorityId: id() } } }), /Invalid protected/);
+  const engine = createDMOwnDeviceSync(senderOptions);
+  const notifications = [];
+  function makeReceiver() {
+    return createDMOwnDeviceSync({ api, storage: replica.storage, capability: receiver, clock: now, relationship: {
+      localRoot, requireCurrent: () => true, onRelationshipClosed: (...args) => { notifications.push(args); },
+    } });
+  }
+  let incoming = makeReceiver();
+  const relay = localMailbox(sender.context);
+  const first = await engine.planClosure({ expiresAtMs: start + 1000 });
+  assert.equal(first.status, 'stage');
+  assert.deepEqual(await engine.stageClosure(first), { status: 'staged', revision: 1 });
+  assert.deepEqual(await engine.sendPending({ transport: relay.forSender }), { status: 'retry' });
+  assert.deepEqual(await engine.planClosure({ expiresAtMs: start + 2000 }), { status: 'queued' });
+  assert.deepEqual(await engine.sendPending({ transport: relay.forSender }), { status: 'relay-accepted', revision: 1 });
+  assert.deepEqual(relay.submits[0], relay.submits[1], 'ambiguous submit retries exact Signal ciphertext');
+  const reference = relay.reference();
+  assert.deepEqual(await incoming.receive({ reference, transport: relay.forRecipient }), { status: 'retry' });
+  let pairs = new FriendsPairStore({ storage: replica.storage, localProfileId: profileId });
+  const applied = await pairs.readPair(profileId, peerProfileId);
+  assert.equal(applied.pair.blocked, true);
+  assert.equal(acceptedFriendsEpisode(applied.pair, profileId, peerProfileId), null);
+  assert.deepEqual(notifications, [[profileId, peerProfileId]]);
+  await replica.storage.close();
+  replica.storage = replica.open('open');
+  incoming = makeReceiver();
+  relay.acceptAck();
+  assert.deepEqual(await incoming.receive({ reference, transport: relay.forRecipient }), { status: 'duplicate', acknowledged: true });
+  assert.deepEqual(relay.counts(), [1, 1], 'lost ACK retries without fetching or advancing the ratchet again');
+  assert.deepEqual(await engine.planClosure({ expiresAtMs: start + 2000 }), { status: 'settled' });
+  observedAt = reference.expiresAtMs;
+  const later = await engine.planClosure({ expiresAtMs: observedAt + 1000 });
+  assert.equal(later.status, 'stage');
+  assert.notEqual(later.operationId, first.operationId);
+  assert.deepEqual(await engine.stageClosure(later), { status: 'staged', revision: 2 });
+  assert.deepEqual(await engine.sendPending({ transport: relay.forSender }), { status: 'relay-accepted', revision: 2 });
+  assert.notEqual(relay.reference().address.envelopeId, reference.address.envelopeId);
+  assert.deepEqual(await incoming.receive({ reference: relay.reference(), transport: relay.forRecipient }),
+    { status: 'duplicate', acknowledged: true });
+  pairs = new FriendsPairStore({ storage: replica.storage, localProfileId: profileId });
+  assert.deepEqual(await pairs.readPair(profileId, peerProfileId), applied);
+  assert.deepEqual(notifications, [[profileId, peerProfileId]]);
+  console.log('PASS native temporary closure binds the exact episode, survives failed Relay ACK and never unblocks on replay');
 }
 
 async function exerciseTemporaryOwnDeviceHTTPS({ input, api, writer, replica, root, profile, clock }) {

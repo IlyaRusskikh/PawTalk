@@ -3581,6 +3581,47 @@ test('closing a friendship wakes the durable exact Relay revocation and keeps hi
   await service.close();
 });
 
+test('closing a friendship records only its exact temporary episode despite unrelated malformed consent', async t => {
+  const { acceptedFriendsEpisode } = await import('../electron/friends-accepted-episode.cjs');
+  const { listOutboundFriendsClosuresFromTransaction } = await import('../electron/friends-relationship-closure.cjs');
+  const { saveTemporarySiblingRouteFromTransaction, listRetiredTemporarySiblingRoutesFromTransaction } =
+    await import('../electron/friends-temporary-sibling-route-store.cjs');
+  const setup = conversationFixture(t);
+  const contact = setup.peer();
+  const room = { serverId: '4'.repeat(32), authorityId: id('1'), relayId: id('2'), generationId: id('3') };
+  const localDeviceId = id('4');
+  const expiresAtMs = 160_000;
+  const pairStore = new FriendsPairStore({ storage: setup.store, localProfileId: profileId });
+  await setup.setFriend(contact, 20);
+  const { pair } = await pairStore.readPair(profileId, contact.id);
+  const episodeId = acceptedFriendsEpisode(pair, profileId, contact.id);
+  await setup.store.transaction(async tx => {
+    await tx.putState('friends-temp-accepted-consent', profileId, Buffer.from('malformed other route'));
+    assert.equal(await saveTemporarySiblingRouteFromTransaction(tx, { storage: setup.store, nowMs: 100_000,
+      pair: { friendSinceMs: pair.friendSinceMs, pairRevision: pair.revision },
+      verified: { localProfileId: profileId, localDeviceId, peerProfileId: contact.id, peerDeviceId: id('5'), peerRoot: contact.root,
+        temporaryRoom: room, rosterHeads: { localRosterHead: id('6'), peerRosterHead: id('7') }, digest: id('8'),
+        pin: Buffer.concat([Buffer.of(5), Buffer.alloc(32, 1)]).toString('base64url'), episodeId,
+        siblingRole: 'receiver', sendRevision: 1, receiveRevision: 2, expiresAtMs },
+    }), true);
+  });
+  const wake = t.mock.fn();
+  const service = setup.start({ onLocalRelationshipClosed: wake });
+  const address = { peerId: contact.id };
+  const { token } = await service.getRelationship(address);
+  assert.deepEqual(await service.changeRelationship({ ...address, action: 'block', token }), { status: 'updated' });
+  const list = temporaryRoom => setup.store.transaction(tx => listOutboundFriendsClosuresFromTransaction(tx,
+    { localProfileId: profileId, temporaryRoom, nowMs: 100_000 }));
+  assert.deepEqual(await list(room), [{ peerProfileId: contact.id, episodeId, action: 'block', expiresAtMs }]);
+  assert.deepEqual(await list({ ...room, generationId: id('9') }), []);
+  assert.equal((await setup.store.transaction(tx => listRetiredTemporarySiblingRoutesFromTransaction(tx,
+    { storage: setup.store, localProfileId: profileId, localDeviceId, nowMs: 100_000 }))).length, 1);
+  const blocked = await service.getRelationship(address);
+  assert.deepEqual(await service.changeRelationship({ ...address, action: 'unblock', token: blocked.token }), { status: 'updated' });
+  assert.deepEqual(await list(room), [{ peerProfileId: contact.id, episodeId, action: 'remove', expiresAtMs }]);
+  assert.equal(wake.mock.callCount(), 2);
+});
+
 test('a locally staged relationship change rolls back when its foreground lease is revoked', { timeout: 3000 }, async t => {
   const setup = conversationFixture(t);
   const contact = setup.peer();

@@ -182,7 +182,8 @@ function createFriendsOwnDeviceRelayRuntime({ withAccess, identity, devices, ros
             selection: { profileId, deviceId: localDeviceId, peerDeviceId,
               requireCurrent: () => current() && approval.requireCurrent(),
               withCurrent: approved.withCurrent, temporary: { relayId, generationId, acquireCapability: capability,
-                temporaryRoom: temporary.temporaryRoom, relationshipProgress: progress.state } } });
+                temporaryRoom: temporary.temporaryRoom, relationshipProgress: progress.state,
+                onRelationshipClosed: temporaryOwnDevice.onRelationshipClosed } } });
         }
         if (!worker || signal.aborted) return null;
         opened = true;
