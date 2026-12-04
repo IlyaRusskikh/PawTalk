@@ -143,6 +143,19 @@ def has_relay_deny_policy_evidence(directory):
     return False
 
 
+def has_relay_recovery_evidence(directory):
+    if has_relay_deny_policy_evidence(directory):
+        return True
+    for name in (FLOOR_FILE, RELAY_PROVISIONED_FILE, 'relay-final-checkpoint.sqlite',
+                 'relay-reset-operation.json', 'relay-restore-receipt.json'):
+        try:
+            (directory / name).lstat()
+        except FileNotFoundError:
+            continue
+        return True
+    return False
+
+
 def require_legacy_relay_authority(directory, floor):
     """Keep legacy commands closed even when activated policy evidence is lost."""
     if ((floor is not None and floor['minimumProtocol'] >= RELAY_DENY_POLICY_PROTOCOL)
@@ -171,8 +184,7 @@ def require_compatible_relay_server(directory, state, *, windows):
     if floor is None:
         # A stale backup can neither authorize startup nor clear an existing floor.
         installed = read_relay_installation(directory)
-        if (read_relay_provisioning_marker(directory) is not None
-                or has_relay_deny_policy_evidence(directory)
+        if (has_relay_recovery_evidence(directory)
                 or state.get('relayRecoveryActivated', False) is not False
                 or 'relayRoomRestoreOperation' in state
                 or 'relayRoomRestoreOperation' in (installed or {})

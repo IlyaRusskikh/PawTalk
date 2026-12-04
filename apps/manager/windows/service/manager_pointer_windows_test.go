@@ -49,7 +49,15 @@ func assertWindowsManagerPointers(t *testing.T, agent, current string) {
 }
 
 func TestWindowsManagerPointerRejectsRetainedRelayEvidenceBeforeProbing(t *testing.T) {
-	for _, file := range []string{"relay-deny-policy-activated-v1.json", "relay-deny-policy-v1.json"} {
+	for _, file := range []string{
+		"relay-deny-policy-activated-v1.json",
+		"relay-deny-policy-v1.json",
+		"relay-recovery-floor.json",
+		"relay-recovery-provisioned.json",
+		"relay-final-checkpoint.sqlite",
+		"relay-reset-operation.json",
+		"relay-restore-receipt.json",
+	} {
 		t.Run(file, func(t *testing.T) {
 			root, control, agent := windowsManagerPointerFixture(t)
 			if err := os.WriteFile(filepath.Join(control, file), []byte("partial evidence"), 0600); err != nil {
@@ -104,20 +112,24 @@ func TestWindowsManagerPointerRetainsLegacySelectionWithoutRelayEvidence(t *test
 }
 
 func TestWindowsManagerPointerRechecksBeforePublishingFallback(t *testing.T) {
-	root, control, agent := windowsManagerPointerFixture(t)
-	calls := 0
-	script, err := selectWindowsManagerRuntime(root, func(string) bool {
-		calls++
-		if calls == 1 {
-			return false
-		}
-		if err := os.WriteFile(filepath.Join(control, "relay-deny-policy-v1.json"), nil, 0600); err != nil {
-			t.Fatal(err)
-		}
-		return true
-	})
-	if script != "" || !errors.Is(err, errWindowsManagerPointerFenced) || calls != 2 {
-		t.Fatalf("fallback ignored new Relay evidence: %q, %v, probes %d", script, err, calls)
+	for _, file := range []string{"relay-deny-policy-v1.json", "relay-recovery-floor.json"} {
+		t.Run(file, func(t *testing.T) {
+			root, control, agent := windowsManagerPointerFixture(t)
+			calls := 0
+			script, err := selectWindowsManagerRuntime(root, func(string) bool {
+				calls++
+				if calls == 1 {
+					return false
+				}
+				if err := os.WriteFile(filepath.Join(control, file), nil, 0600); err != nil {
+					t.Fatal(err)
+				}
+				return true
+			})
+			if script != "" || !errors.Is(err, errWindowsManagerPointerFenced) || calls != 2 {
+				t.Fatalf("fallback ignored new Relay evidence: %q, %v, probes %d", script, err, calls)
+			}
+			assertWindowsManagerPointers(t, agent, testCurrentManagerPointer)
+		})
 	}
-	assertWindowsManagerPointers(t, agent, testCurrentManagerPointer)
 }

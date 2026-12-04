@@ -203,11 +203,11 @@ assert tui_relay_archive_actions(lambda *_: (1, ''), ('checkpoint', 'active', Fa
             self.assertEqual(marker.read_bytes(), b'retained deny policy file')
             self.assertEqual(controller.state()['managerVersion'], '0.1.0')
 
-    def test_retained_policy_requires_windows_installer_for_manager_update(self):
+    def test_retained_relay_state_requires_windows_installer_for_manager_update(self):
         with tempfile.TemporaryDirectory() as directory:
             controller = controller_test.Controller(Path(directory))
             save(controller.state_file, {'managerVersion': '0.1.0'})
-            marker = controller.directory/release.RELAY_DENY_POLICY_MARKER
+            marker = controller.directory/release.RELAY_PROVISIONED_FILE
             marker.write_bytes(b'retained')
             with (patch.object(bundles, 'WINDOWS', True),
                   patch.object(controller, 'config', return_value={}),
@@ -225,28 +225,30 @@ assert tui_relay_archive_actions(lambda *_: (1, ''), ('checkpoint', 'active', Fa
                 self.assertTrue(bundles.activate(controller, exact_installer, {}))
                 installer.assert_called_once_with(controller, exact_installer)
 
-    def test_missing_installation_with_retained_policy_never_hands_off_to_archived_manager(self):
+    def test_missing_installation_with_retained_relay_state_never_hands_off_to_archived_manager(self):
         with tempfile.TemporaryDirectory() as directory:
             controller = controller_test.Controller(Path(directory))
             controller.directory.mkdir(parents=True, exist_ok=True)
-            marker = controller.directory/release.RELAY_DENY_POLICY_MARKER
-            marker.write_bytes(b'retained')
-            for windows in (False, True):
-                for args in (['install'], ['backup', 'restore', 'backup-fixture', '--yes']):
-                    with (self.subTest(windows=windows, args=args), patch.object(cli, 'WINDOWS', windows),
-                          patch.object(cli, 'admin', return_value=True), patch.object(cli, 'protect'),
-                          patch.object(cli, 'Controller', return_value=controller),
-                          patch.object(bundles, 'has_linux_relay_modules', return_value=True),
-                          patch.object(preflight, 'check') as preflight_install,
-                          patch.object(controller, 'snapshot') as snapshot, patch.object(bundles, 'stage') as stage,
-                          patch.object(cli, 'handoff') as handoff, redirect_stderr(io.StringIO()) as errors):
-                        self.assertEqual(cli.main(['--root', directory, '--lang', 'en', *args]), 1)
-                        self.assertIn('Recover the verified Host installation state', errors.getvalue())
-                        preflight_install.assert_not_called()
-                        snapshot.assert_not_called()
-                        stage.assert_not_called()
-                        handoff.assert_not_called()
-            self.assertEqual(marker.read_bytes(), b'retained')
+            for name in (release.RELAY_DENY_POLICY_MARKER, release.FLOOR_FILE, release.RELAY_PROVISIONED_FILE):
+                marker = controller.directory/name
+                marker.write_bytes(b'retained')
+                for windows in (False, True):
+                    for args in (['install'], ['backup', 'restore', 'backup-fixture', '--yes']):
+                        with (self.subTest(name=name, windows=windows, args=args), patch.object(cli, 'WINDOWS', windows),
+                              patch.object(cli, 'admin', return_value=True), patch.object(cli, 'protect'),
+                              patch.object(cli, 'Controller', return_value=controller),
+                              patch.object(bundles, 'has_linux_relay_modules', return_value=True),
+                              patch.object(preflight, 'check') as preflight_install,
+                              patch.object(controller, 'snapshot') as snapshot, patch.object(bundles, 'stage') as stage,
+                              patch.object(cli, 'handoff') as handoff, redirect_stderr(io.StringIO()) as errors):
+                            self.assertEqual(cli.main(['--root', directory, '--lang', 'en', *args]), 1)
+                            self.assertIn('Recover the verified Host installation state', errors.getvalue())
+                            preflight_install.assert_not_called()
+                            snapshot.assert_not_called()
+                            stage.assert_not_called()
+                            handoff.assert_not_called()
+                self.assertEqual(marker.read_bytes(), b'retained')
+                marker.unlink()
             self.assertFalse(controller.state_file.exists())
 
     @unittest.skipUnless(sys.platform == 'linux', 'Linux Manager uses the versioned installer')

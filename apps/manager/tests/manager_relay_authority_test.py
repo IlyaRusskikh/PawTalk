@@ -1038,6 +1038,46 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
             self.provision()
         self.assertEqual(self.authority.path.read_bytes(), original)
 
+    def test_first_provision_refuses_an_interrupted_host_operation_before_the_server_plan(self):
+        marker = self.manager.directory / release.RELAY_PROVISIONED_FILE
+        artifacts = ('transaction.json', 'relay-reset-operation.json', 'relay-restore-receipt.json',
+                     'relay-final-checkpoint.sqlite')
+        with patch.object(self.manager.runtime, 'relay_genesis_plan') as plan:
+            for name in artifacts:
+                with self.subTest(name=name):
+                    artifact = self.manager.directory / name
+                    artifact.write_bytes(b'partial fixture record')
+                    try:
+                        with self.assertRaisesRegex(ValueError, 'Recover the managed Host state'):
+                            self.manager.provision_relay_authority('a' * 64, self.generation)
+                        with self.assertRaisesRegex(ValueError, 'Recover the managed Host state'):
+                            self.provision()
+                        self.assertEqual(artifact.read_bytes(), b'partial fixture record')
+                    finally:
+                        artifact.unlink()
+            save(self.manager.state_file, {**self.installed, 'relayRoomRestoreOperation': 'fixture'})
+            with self.assertRaisesRegex(ValueError, 'Missing Relay recovery floor'):
+                self.manager.provision_relay_authority('a' * 64, self.generation)
+            plan.assert_not_called()
+        self.assertFalse(marker.exists())
+        self.assertFalse(self.authority.path.exists())
+
+    def test_provision_discards_the_plan_if_host_state_changes_during_the_read(self):
+        marker = self.manager.directory / release.RELAY_PROVISIONED_FILE
+
+        def plan(_state, _config, _relay, _generation, operation):
+            save(self.manager.state_file, {**self.installed, 'identity': 'restored'})
+            return json.dumps({**self.first, 'operation': operation}).encode()
+
+        with (patch.object(self.manager, 'config', return_value={}),
+              patch.object(self.manager.runtime, 'relay_genesis_plan', side_effect=plan) as planner):
+            with self.assertRaisesRegex(ValueError, 'Managed Host state changed'):
+                self.manager.provision_relay_authority('a' * 64, self.generation)
+            planner.assert_called_once()
+        self.assertFalse(marker.exists())
+        self.assertFalse(self.authority.path.exists())
+        self.assertEqual(self.manager.state()['identity'], 'restored')
+
     @requires_linux_root
     def test_genesis_provision_reads_exact_plan_under_lock_then_creates_only_host_records(self):
         relay_id = 'c' * 64

@@ -78,6 +78,22 @@ class RecoveryFloorTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'protocol floor'):
                 self.check()
 
+    def test_partial_relay_recovery_records_preserve_the_startup_fence(self):
+        for name in (recovery.RELAY_PROVISIONED_FILE, 'relay-final-checkpoint.sqlite',
+                     'relay-reset-operation.json', 'relay-restore-receipt.json'):
+            evidence = self.control / name
+            evidence.write_bytes(b'partial fixture record')
+            try:
+                for windows in (False, True):
+                    with self.subTest(name=name, windows=windows):
+                        with self.assertRaisesRegex(ValueError, 'Missing Relay recovery floor'):
+                            self.check(windows=windows)
+                self.assertEqual(evidence.read_bytes(), b'partial fixture record')
+            finally:
+                evidence.unlink()
+        self.check()
+        self.check(windows=True)
+
     def test_retained_deny_policy_prevents_ordinary_launch_below_its_protocol(self):
         artifacts = {'compose': {self.digest: 2}, 'windows': {self.archive: 2}}
         with patch.object(recovery, 'RELAY_RECOVERY_ARTIFACTS', artifacts):

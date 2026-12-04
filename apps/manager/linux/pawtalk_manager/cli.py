@@ -2620,7 +2620,7 @@ def main(argv=None):
                     raise ValueError('Restore a verified Manager package with Linux Relay support before changing this installation')
             if ((args.command == 'install' or args.command == 'backup' and args.action == 'restore')
                     and not controller.state_file.exists()
-                    and release.has_relay_deny_policy_evidence(controller.directory)):
+                    and release.has_relay_recovery_evidence(controller.directory)):
                 raise ValueError('Recover the verified Host installation state before reinstalling or restoring this room')
             if (not WINDOWS and args.command not in ('status', 'doctor', 'health', 'start', 'stop')
                     and controller.relay_recovery.reset_lock_file.exists()):

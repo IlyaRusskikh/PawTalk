@@ -96,17 +96,25 @@ func windowsManagerSelfTest(script string) bool {
 	return err == nil && strings.TrimSpace(string(output)) == "PawTalk manager protocol 1 OK"
 }
 
-var errWindowsManagerPointerFenced = errors.New("retained Relay deny-policy evidence requires the installed Windows Manager")
+var errWindowsManagerPointerFenced = errors.New("retained Relay recovery evidence requires the installed Windows Manager")
 
 func requireWindowsManagerPointerSelection(root string) error {
 	control := filepath.Join(root, "var", "lib", "pawtalk-manager")
-	// Match the Manager's persistent deny-policy records. Either entry
-	// alone is sufficient to block fallback, even if its contents are unreadable.
-	for _, name := range []string{"relay-deny-policy-activated-v1.json", "relay-deny-policy-v1.json"} {
+	// Match release.has_relay_recovery_evidence in the Python Manager. The presence
+	// of any one entry blocks fallback even if its contents are unreadable.
+	for _, name := range []string{
+		"relay-deny-policy-activated-v1.json",
+		"relay-deny-policy-v1.json",
+		"relay-recovery-floor.json",
+		"relay-recovery-provisioned.json",
+		"relay-final-checkpoint.sqlite",
+		"relay-reset-operation.json",
+		"relay-restore-receipt.json",
+	} {
 		if _, err := os.Lstat(filepath.Join(control, name)); err == nil {
 			return errWindowsManagerPointerFenced
 		} else if !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("check retained Relay deny-policy evidence: %w", err)
+			return fmt.Errorf("check retained Relay recovery evidence: %w", err)
 		}
 	}
 	return nil

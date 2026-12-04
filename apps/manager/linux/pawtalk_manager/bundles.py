@@ -11,7 +11,7 @@ import tempfile
 from pathlib import Path
 from .config import atomic, save
 from .controller import checksum
-from .release import FLOOR_FILE, RELAY_PROVISIONED_FILE, REPO, fetch, has_relay_deny_policy_evidence, semver
+from .release import REPO, fetch, has_relay_recovery_evidence, semver
 from .platforms import WINDOWS, host, sync_directory, admin, protect, secure
 
 FILES = {'manager/VERSION','manager/trust.json','manager/compose.server.yaml','manager/launcher','manager/pawtalkctl',
@@ -34,14 +34,7 @@ def has_linux_relay_modules(package=None):
 
 
 def linux_relay_state_present(controller):
-    if has_relay_deny_policy_evidence(controller.directory):
-        return True
-    for name in (FLOOR_FILE, RELAY_PROVISIONED_FILE, 'relay-final-checkpoint.sqlite',
-                 'relay-reset-operation.json', 'relay-restore-receipt.json'):
-        try:
-            (controller.directory/name).lstat()
-        except FileNotFoundError:
-            continue
+    if has_relay_recovery_evidence(controller.directory):
         return True
     try:
         state = controller.state()
@@ -184,8 +177,8 @@ def activate(controller,manifest,keys,file=None,no_systemd=False):
         field = manager_installer_field()
         if field in manifest or field == 'windowsTuiInstaller':
             return queue_manager_installer(controller,manifest)
-        if has_relay_deny_policy_evidence(controller.directory):
-            raise ValueError('Retained Relay policy requires a verified Windows Manager installer')
+        if has_relay_recovery_evidence(controller.directory):
+            raise ValueError('Retained Relay state requires a verified Windows Manager installer')
     relay_state = not WINDOWS and linux_relay_state_present(controller)
     bridge_repair = relay_state and not has_linux_relay_modules()
     if bridge_repair and semver(manifest['version']) <= semver(state['managerVersion']):

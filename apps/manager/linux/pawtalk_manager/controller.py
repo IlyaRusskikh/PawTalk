@@ -635,12 +635,21 @@ class RelayRecoveryAuthority:
     def _unused_installation_locked(self):
         if read_relay_recovery_floor(self.directory) is not None:
             raise ValueError('Relay recovery floor already exists')
+        for name in ('transaction.json', 'relay-reset-operation.json', 'relay-restore-receipt.json',
+                     'relay-final-checkpoint.sqlite'):
+            try:
+                (self.directory / name).lstat()
+            except FileNotFoundError:
+                continue
+            raise ValueError('Recover the managed Host state before provisioning Relay')
         installed = read_relay_installation(self.directory)
         if installed is None or not isinstance(installed.get('project'), str):
             raise ValueError('No managed Server installation for Relay provisioning')
         if (read_relay_provisioning_marker(self.directory) is not None
-                or installed.get('relayRecoveryActivated', False) is not False):
+                or installed.get('relayRecoveryActivated', False) is not False
+                or 'relayRoomRestoreOperation' in installed):
             raise ValueError('Missing Relay recovery floor for an activated installation')
+        require_legacy_relay_authority(self.directory, None)
         return installed
 
     def _provision_locked(self, installed, generation, minimum_protocol, initial, *, allow_genesis=False, relay_id=None):
@@ -1195,9 +1204,10 @@ class Controller:
             installed = self.relay_recovery._unused_installation_locked()
             qualification = {'schema': 1, 'project': installed['project'], 'minimumProtocol': 2}
             require_relay_recovery_artifact(qualification, installed, windows=WINDOWS)
+            config = self.config()
             operation = secrets.token_hex(32)
             # This read-only exec only derives the Server head and never calls the host authority.
-            wire = self.runtime.relay_genesis_plan(installed, self.config(), relay_id, generation, operation)
+            wire = self.runtime.relay_genesis_plan(installed, config, relay_id, generation, operation)
             if not isinstance(wire, bytes) or not 1 <= len(wire) <= _RELAY_HOST_SOCKET_LIMIT:
                 raise ValueError('Invalid Relay genesis plan')
             try:
@@ -1208,6 +1218,8 @@ class Controller:
                 raise ValueError('Invalid Relay genesis plan') from None
             if initial['revision'] != 1 or initial['operation'] != operation:
                 raise ValueError('Relay genesis plan does not match the requested operation')
+            if self.relay_recovery._unused_installation_locked() != installed or self.config() != config:
+                raise ValueError('Managed Host state changed during Relay provisioning')
             return self.relay_recovery._provision_locked(installed, generation, 2, initial,
                                                         allow_genesis=True, relay_id=relay_id)
 
