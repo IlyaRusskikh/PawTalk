@@ -6,7 +6,9 @@ const { signatureFrame } = require('../../../../shared/framing.mjs');
 const { createDMSignalBinding, readDMLocalSignalRegistration } = require('./dm-signal-binding.cjs');
 const { readOwnDeviceSyncAuthority, readOwnDeviceSyncContext, sameOwnDeviceSyncContext } = require('./friends-own-device-sync-authority.cjs');
 const { captureFriendsHistoryTransferTextFromTransaction, readFriendsHistoryTransferRows,
-  isFriendsHistoryTransferSelection, friendsHistoryTextSnapshotDigest, readFriendsHistoryTextReview } = require('./friends-history-transfer.cjs');
+  isFriendsHistoryTransferSelection, friendsHistoryTextSnapshotDigest, readFriendsHistoryTextReview,
+  friendsHistoryTextPacket, splitFriendsHistoryTextPages, maxHistoryPages, maxHistoryPlaintextBytes, maxReviewedHistoryRows } =
+  require('./friends-history-transfer.cjs');
 const { permitsEstablishedOwnDeviceSync, temporaryOwnDeviceStateBinding, ownDeviceSignalState } = require('./dm-own-device-bootstrap.cjs');
 const { createOwnSharedPinTransfer } = require('./dm-own-shared-pin.cjs');
 const { createOwnSharedUnpinTransfer } = require('./dm-own-shared-unpin.cjs');
@@ -31,12 +33,9 @@ const received = 'own-device-profile-inbox';
 const maxPacketBytes = 2048;
 const maxStoredBytes = 16 * 1024;
 const maxSeen = 32;
-const maxHistoryPages = maxSeen;
-const maxHistoryPlaintextBytes = 1536;
 const historyPages = 'own-device-history-pages';
 const historySelection = 'own-device-history-selection';
-const maxHistoryRows = maxHistoryPages * 25;
-const maxHistorySelectionBytes = maxHistoryRows * 76 + 256;
+const maxHistorySelectionBytes = maxReviewedHistoryRows * 76 + 256;
 const isId = value => typeof value === 'string' && value.length === 64 && !/[^a-f0-9]/.test(value);
 const isOperation = value => typeof value === 'string' && value.length === 32 && !/[^a-f0-9]/.test(value);
 const positive = value => Number.isSafeInteger(value) && value > 0;
@@ -368,10 +367,14 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
 
   function historyPacket(envelopeId, expiresAtMs, revision, pageCount, snapshotDigest, rows) {
     if (!positive(revision) || !positive(pageCount) || revision > pageCount || pageCount > maxHistoryPages || !isId(snapshotDigest)) throw invalid();
-    const payload = attachmentScope ? { ...attachmentScope, chunk: decodeArchiveChunk(rows) } : { rows: readFriendsHistoryTransferRows(rows) };
-    if (attachmentScope && revision < pageCount && payload.chunk.length !== chunkLength) throw invalid();
-    return { version: 2, kind: attachmentScope ? 'own-history-attachment' : 'own-history-text', binding, envelopeId, expiresAtMs,
-      revision, pageCount, snapshotDigest, transferId: historyScope.transferId, peerId: historyScope.peerId, ...payload };
+    const { transferId, peerId } = historyScope;
+    if (!attachmentScope) {
+      return friendsHistoryTextPacket({ binding, envelopeId, expiresAtMs, revision, pageCount, snapshotDigest, transferId, peerId }, rows);
+    }
+    const chunk = decodeArchiveChunk(rows);
+    if (revision < pageCount && chunk.length !== chunkLength) throw invalid();
+    return { version: 2, kind: 'own-history-attachment', binding, envelopeId, expiresAtMs,
+      revision, pageCount, snapshotDigest, transferId, peerId, ...attachmentScope, chunk };
   }
 
   function matchesApprovedText(snapshotDigest, expiresAtMs) {
@@ -400,7 +403,7 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
       if (!previous || !exact(row, ['version', 'binding', 'expiresAtMs', 'snapshotDigest', 'keys']) || row.version !== 1 ||
           row.binding !== binding || row.binding !== previous.binding || row.expiresAtMs !== previous.expiresAtMs ||
           row.snapshotDigest !== previous.bodyDigest || !isFriendsHistoryTransferSelection(row.keys) ||
-          row.keys.length > maxHistoryRows) throw invalid();
+          row.keys.length > maxReviewedHistoryRows) throw invalid();
       return row;
     }, maxHistorySelectionBytes);
   }
@@ -434,19 +437,8 @@ function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, his
     if (snapshot.status !== 'captured' || !snapshot.rows.length) return null;
     const snapshotDigest = friendsHistoryTextSnapshotDigest(snapshot.rows);
     if (!matchesApprovedText(snapshotDigest, deadline) || (approvedText && snapshot.rows.length !== approvedText.review.rowCount)) return null;
-    const pages = [];
-    let rows = [];
-    const fits = candidate => candidate.length <= 25 && Buffer.byteLength(JSON.stringify(historyPacket('0'.repeat(64), deadline,
-      maxHistoryPages, maxHistoryPages, snapshotDigest, candidate))) <= maxHistoryPlaintextBytes;
-    for (const row of snapshot.rows) {
-      if (fits([...rows, row])) rows.push(row);
-      else {
-        if (!rows.length || !fits([row]) || pages.length + 1 === maxHistoryPages) throw new HistoryTooLarge();
-        pages.push(rows);
-        rows = [row];
-      }
-    }
-    pages.push(rows);
+    const pages = splitFriendsHistoryTextPages(snapshot.rows, deadline);
+    if (!pages) throw new HistoryTooLarge();
     return { pages, snapshotDigest, ...(!selection && {
       selection: { version: 1, binding, expiresAtMs: deadline, snapshotDigest,
         keys: snapshot.rows.map(row => row.direction + '.' + row.messageId) },

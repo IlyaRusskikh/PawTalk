@@ -1939,9 +1939,9 @@ async function exercise() {
       return createDMOwnDeviceSync({ api, storage, capability: await historyCapability(storage, authority, role), clock,
         history: { peerId: selectedPeer, transferId, requireCurrent: historyAuthority, ...(reviewedText && { reviewedText }) } });
     };
-    async function reviewText(selectedPeer, expiresAtMs) {
+    async function reviewText(selectedPeer, expiresAtMs, selectedKeys) {
       const result = await captureFriendsHistoryTextReview({ storage: writer.storage, profileId: profile.profileId, peerId: selectedPeer,
-        expiresAtMs, requireCurrent: () => active && !signal.aborted, clock });
+        expiresAtMs, requireCurrent: () => active && !signal.aborted, clock, selectedKeys });
       assert.equal(result.status, 'ready');
       return result;
     }
@@ -2038,7 +2038,8 @@ async function exercise() {
     assert.deepEqual(await staleSender.sendPending({ transport: await transport('sender'), signal }), { status: 'unavailable' });
     assert.deepEqual(mailbox.counts(), beforeChangedReview);
     assert.equal(await replica.storage.transaction(tx => tx.readConversationTimeline(refreshScope())), null);
-    const refreshed = await reviewText(refreshPeer, refreshDeadline);
+    await addToReviewedConversation(id(), 'Other saved text outside the fresh review');
+    const refreshed = await reviewText(refreshPeer, refreshDeadline, ['incoming.' + keepId]);
     assert.notEqual(refreshed.review.snapshotDigest, stale.review.snapshotDigest);
     await addToReviewedConversation(lateId, 'Arrived after the fresh review');
     const freshSender = await createHistory(writer, mainAuthority, 'sender', refreshedConsent, refreshPeer,

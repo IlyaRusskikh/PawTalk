@@ -33,6 +33,8 @@ In the Windows native own-device history fixture, the approved transfer preserve
 
 The protected text-transfer adapter can now bind a transfer to an exact reviewed selection. It checks the original rows before staging and sending and verifies the approved digest, row count and expiry before final import. Reopening either store requires the same review to resume the transfer or replay its receipt. A native test exercised these checks over the existing Relay and Signal formats. The test supplies trusted approval in its fixture. The installed client still needs a user-facing approval flow for each transfer.
 
+The trusted review can select specific text rows. It requires the complete selection to remain readable and verifies that the encoded rows fit the existing page and transfer limits before returning a review. An oversized selection requires a new, smaller selection.
+
 | Path | Evidence at this revision | Outstanding acceptance |
 | --- | --- | --- |
 | R1 Relay | Real pinned HTTPS, JetStream, admission, revocation, retries and receipts on Windows and Linux. Independent same-profile directions, ordinary EC/PQ pool claims and the native Signal handshake are verified in the harness. | Owner authorization for dependency adoption and independent user permissions, clean installed activation, limits under load, power loss and delivery with independent hostile Relay nodes. |

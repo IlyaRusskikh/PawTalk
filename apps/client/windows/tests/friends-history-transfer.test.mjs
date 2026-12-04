@@ -116,6 +116,17 @@ test('a protected snapshot follows mixed and prior history, omits deleted and no
     const selectedKeys = ['outgoing.' + id('4'), 'incoming.' + id('3'), 'incoming.' + id('1')];
     assert.deepEqual(approval, { status: 'ready', review: scope, selectedKeys, excluded: snapshot.excluded });
     assert(Object.isFrozen(approval.review) && Object.isFrozen(approval.selectedKeys));
+    const subset = [selectedKeys[2], selectedKeys[0]];
+    const reviewSelection = keys => captureFriendsHistoryTextReview({ storage, profileId, peerId, clock, requireCurrent, expiresAtMs,
+      selectedKeys: keys });
+    assert.deepEqual(await reviewSelection(subset), {
+      status: 'ready', selectedKeys: subset,
+      review: { snapshotDigest: friendsHistoryTextSnapshotDigest([snapshot.rows[2], snapshot.rows[0]]), rowCount: 2, expiresAtMs },
+      excluded: { attachments: 0, interactive: 0, unconfirmedOutgoing: 0 },
+    });
+    for (const missing of ['incoming.' + id('2'), 'outgoing.' + id('5'), 'outgoing.' + id('7'), 'incoming.' + id('f'), subset[0]]) {
+      assert.deepEqual(await reviewSelection([subset[0], missing]), { status: 'unavailable' });
+    }
     assert.deepEqual(await captureFriendsHistoryTextReview({ storage, profileId, peerId, clock, requireCurrent, expiresAtMs: clock() }),
       { status: 'unavailable' });
     assert.equal(await storage.transaction(async tx => (await tx.getState('private-ratchet', 'scope')).toString()), 'independent protected state');
@@ -142,6 +153,28 @@ test('a private text review binds selection cardinality, expiry, and role', () =
   const sparse = selectedKeys.slice();
   delete sparse[1];
   assert.equal(readFriendsHistoryTextReview({ ...review, selectedKeys: sparse }, sender), null);
+});
+
+test('a review approves only text that fits the existing canonical packet and page limits', async () => {
+  const rows = Array.from({ length: 33 }, (_, index) => ({
+    messageId: (index + 1).toString(16).padStart(64, '0'), text: '界'.repeat(250),
+  }));
+  const tx = {
+    hasConversationInteractiveHistory: () => false,
+    readIncomingHistory: ({ cursor }) => cursor
+      ? { items: rows.slice(25), nextCursor: null }
+      : { items: rows.slice(0, 25), nextCursor: { phase: 'legacy', before: id('d') } },
+  };
+  const storage = { transaction: callback => callback(tx) };
+  const review = options => captureFriendsHistoryTextReview({ storage, profileId, peerId, clock, requireCurrent, expiresAtMs, ...options });
+  assert.deepEqual(await review(), { status: 'too-large' });
+  const selectedKeys = rows.slice(0, 32).map(({ messageId }) => 'incoming.' + messageId);
+  assert.equal((await review({ selectedKeys })).review.rowCount, 32);
+
+  // The text alone fits. Escaping and metadata push the encoded page over its limit.
+  rows[0].text = '\\'.repeat(600);
+  assert.deepEqual(await review({ selectedKeys: [selectedKeys[0]] }), { status: 'too-large' });
+  assert.equal((await review({ selectedKeys: [selectedKeys[1]] })).review.rowCount, 1);
 });
 
 test('an oversized snapshot and a broken continuation never return partial plaintext', async () => {

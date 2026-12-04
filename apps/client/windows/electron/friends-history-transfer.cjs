@@ -4,7 +4,9 @@ const { createHash } = require('node:crypto');
 
 const pageSize = 25;
 const maxPages = 64;
-const maxReviewedHistoryRows = 32 * pageSize;
+const maxHistoryPages = 32;
+const maxHistoryPlaintextBytes = 1536;
+const maxReviewedHistoryRows = maxHistoryPages * pageSize;
 const maxSnapshotBytes = 2 * 1024 * 1024;
 const maxTextBytes = 64 * 1024;
 const historySelectionKey = /^(incoming|outgoing)\.[0-9a-f]{64}$/;
@@ -87,6 +89,34 @@ function readFriendsHistoryTransferRows(rows) {
   }));
 }
 
+function friendsHistoryTextPacket({ binding, envelopeId, expiresAtMs, revision, pageCount, snapshotDigest, transferId, peerId }, rows) {
+  return { version: 2, kind: 'own-history-text', binding, envelopeId, expiresAtMs, revision, pageCount, snapshotDigest, transferId, peerId,
+    rows: readFriendsHistoryTransferRows(rows) };
+}
+
+function splitFriendsHistoryTextPages(rows, expiresAtMs) {
+  // The actual identifiers are fixed-length hex. Reserve the largest revision
+  // and page count so a page still fits when sent in the final sequence.
+  const maximumHeader = { binding: '0'.repeat(64), envelopeId: '0'.repeat(64), expiresAtMs, revision: maxHistoryPages,
+    pageCount: maxHistoryPages, snapshotDigest: '0'.repeat(64), transferId: '0'.repeat(32), peerId: '0'.repeat(64) };
+  const fits = page => page.length <= pageSize &&
+    Buffer.byteLength(JSON.stringify(friendsHistoryTextPacket(maximumHeader, page))) <= maxHistoryPlaintextBytes;
+  const pages = [];
+  let page = [];
+  for (const row of rows) {
+    const candidate = [...page, row];
+    if (fits(candidate)) {
+      page = candidate;
+      continue;
+    }
+    if (!page.length || pages.length + 1 === maxHistoryPages || !fits([row])) return null;
+    pages.push(page);
+    page = [row];
+  }
+  if (page.length) pages.push(page);
+  return pages;
+}
+
 async function readTextHistory(tx, scope, nowMs, requireLive, selectedKeys) {
   if (typeof tx.readIncomingHistory !== 'function') return unavailable;
   if (selectedKeys !== undefined && !isFriendsHistoryTransferSelection(selectedKeys)) throw invalid();
@@ -160,9 +190,11 @@ async function readTextHistory(tx, scope, nowMs, requireLive, selectedKeys) {
 // its exact profile, pairing/backup approval and foreground current for this
 // detached, in-memory text projection. Publication needs a separate protected
 // encryption/import lane. This is never a database or device-state export.
-async function captureFriendsHistoryTransferText({ storage, profileId, peerId, requireCurrent, clock = Date.now } = {}) {
+async function captureFriendsHistoryTransferText({ storage, profileId, peerId, requireCurrent, clock = Date.now, selectedKeys } = {}) {
   if (!isId(profileId) || !isId(peerId) || peerId === profileId || typeof requireCurrent !== 'function' ||
-      typeof clock !== 'function' || typeof storage?.transaction !== 'function') return unavailable;
+      typeof clock !== 'function' || typeof storage?.transaction !== 'function' ||
+      (selectedKeys !== undefined && !isFriendsHistoryTransferSelection(selectedKeys))) return unavailable;
+  const selection = selectedKeys?.slice();
   let last = 0;
   function requireLive() {
     const at = clock();
@@ -172,7 +204,7 @@ async function captureFriendsHistoryTransferText({ storage, profileId, peerId, r
   }
   try {
     requireLive();
-    const snapshot = await storage.transaction(tx => readTextHistory(tx, { profileId, peerId }, requireLive(), requireLive), requireLive);
+    const snapshot = await storage.transaction(tx => readTextHistory(tx, { profileId, peerId }, requireLive(), requireLive, selection), requireLive);
     requireLive();
     return snapshot;
   } catch (error) {
@@ -184,7 +216,7 @@ async function captureFriendsHistoryTransferText({ storage, profileId, peerId, r
 // Compute the text-only projection that a separate, trusted transfer review
 // can approve. Only the source keeps the selected row references. This read
 // authorizes no packet, establishes no session and returns no message body.
-async function captureFriendsHistoryTextReview({ storage, profileId, peerId, expiresAtMs, requireCurrent, clock = Date.now } = {}) {
+async function captureFriendsHistoryTextReview({ storage, profileId, peerId, expiresAtMs, requireCurrent, clock = Date.now, selectedKeys } = {}) {
   if (!isTime(expiresAtMs) || typeof requireCurrent !== 'function' || typeof clock !== 'function') return unavailable;
   let observedAt = 0;
   function live() {
@@ -193,11 +225,13 @@ async function captureFriendsHistoryTextReview({ storage, profileId, peerId, exp
     observedAt = now;
     return true;
   }
-  const captured = await captureFriendsHistoryTransferText({ storage, profileId, peerId, requireCurrent: live, clock });
+  const captured = await captureFriendsHistoryTransferText({ storage, profileId, peerId, requireCurrent: live, clock, selectedKeys });
   if (captured.status !== 'captured') return captured;
   const { rows, excluded } = captured;
   if (!rows.length) return unavailable;
-  if (rows.length > maxReviewedHistoryRows) return tooLarge;
+  const fits = rows.length <= maxReviewedHistoryRows && splitFriendsHistoryTextPages(rows, expiresAtMs) !== null;
+  if (!live()) return unavailable;
+  if (!fits) return tooLarge;
   const review = readFriendsHistoryTextReview({ snapshotDigest: friendsHistoryTextSnapshotDigest(rows), rowCount: rows.length, expiresAtMs,
     selectedKeys: rows.map(({ direction, messageId }) => direction + '.' + messageId) }, { sender: true, deadline: expiresAtMs });
   return review && live() ? Object.freeze({ status: 'ready', ...review, excluded }) : unavailable;
@@ -205,4 +239,5 @@ async function captureFriendsHistoryTextReview({ storage, profileId, peerId, exp
 
 module.exports = { captureFriendsHistoryTransferText, readFriendsHistoryTransferRows, isFriendsChronologicalCursor,
   captureFriendsHistoryTransferTextFromTransaction: readTextHistory, isFriendsHistoryTransferSelection,
-  captureFriendsHistoryTextReview, friendsHistoryTextSnapshotDigest, readFriendsHistoryTextReview };
+  captureFriendsHistoryTextReview, friendsHistoryTextSnapshotDigest, readFriendsHistoryTextReview,
+  friendsHistoryTextPacket, splitFriendsHistoryTextPages, maxHistoryPages, maxHistoryPlaintextBytes, maxReviewedHistoryRows };
