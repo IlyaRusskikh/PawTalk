@@ -463,14 +463,14 @@ func testRelayOwnDeviceSyncNativeElectronHTTPS(t *testing.T, sharedUnpin bool) {
 		t.Skip("requires the qualified Windows Electron and native encrypted storage fixture")
 	}
 	timeout := 75 * time.Second
-	maximumSessions := 48
+	maximumSessions := 64
 	if sharedUnpin {
 		timeout = 150 * time.Second
 		maximumSessions = 96
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), timeout)
 	defer cancel()
-	// The combined scenario retains earlier connection grants while testing both directions and storage reopens.
+	// The combined scenario retains connection grants across both directions, storage reopens and reviewed archive pages.
 	fixture := newOwnDeviceRelayFixture(t, ctx, maximumSessions, !sharedUnpin)
 	fixture.base.gate.runtime.ownDeviceSync = true
 	permission := fixture.permission
@@ -565,9 +565,10 @@ func testRelayOwnDeviceSyncNativeElectronHTTPS(t *testing.T, sharedUnpin bool) {
 		t.Log(string(output))
 		return
 	}
-	if err != nil || !submitLost.Load() || !reverseSubmitLost.Load() || !ackLost.Load() || drainResponses.Load() != 2 || denyResponses.Load() != 1 {
-		t.Fatalf("native protected own-device lane: %v, submit response lost=%v, reverse submit response lost=%v, ACK response lost=%v, drain responses=%d, denied session probes=%d\n%s",
-			err, submitLost.Load(), reverseSubmitLost.Load(), ackLost.Load(), drainResponses.Load(), denyResponses.Load(), output)
+	reviewedArchive := bytes.Contains(output, []byte("PASS complete multi-page exact reviewed text archive after both SQLCipher reopens"))
+	if err != nil || !reviewedArchive || !submitLost.Load() || !reverseSubmitLost.Load() || !ackLost.Load() || drainResponses.Load() != 2 || denyResponses.Load() != 1 {
+		t.Fatalf("native protected own-device lane: %v, reviewed archive=%v, submit response lost=%v, reverse submit response lost=%v, ACK response lost=%v, drain responses=%d, denied session probes=%d\n%s",
+			err, reviewedArchive, submitLost.Load(), reverseSubmitLost.Load(), ackLost.Load(), drainResponses.Load(), denyResponses.Load(), output)
 	}
 	t.Log(string(output))
 }
