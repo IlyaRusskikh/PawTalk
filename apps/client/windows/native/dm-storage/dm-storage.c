@@ -24,7 +24,12 @@ enum {
     bookmark_prefix_length = bookmark_namespace_length + 2 * (inbox_profile_length + 1),
     timeline_namespace_length = sizeof("timeline.") - 1,
     timeline_prefix_length = timeline_namespace_length + 2 * (inbox_profile_length + 1),
-    path_limit = 32760,
+    windows_path_limit = 32767,
+    // Include room for SQLite sidecars and the terminating NUL.
+    sqlite_path_suffix = sizeof("-journal"),
+    extended_prefix_length = 4,
+    input_path_limit = windows_path_limit - extended_prefix_length - sqlite_path_suffix,
+    sqlite_path_byte_limit = windows_path_limit * sizeof(wchar_t) - sqlite_path_suffix,
 };
 
 enum open_mode { open_invalid, open_initialize, open_existing, open_verify };
@@ -109,8 +114,9 @@ static bool absolute_windows_path(const wchar_t *path, size_t length) {
 
 static wchar_t *windows_path(napi_env env, napi_value input) {
     size_t length = 0;
-    if (napi_get_value_string_utf16(env, input, NULL, 0, &length) != napi_ok || length == 0 || length > path_limit) return NULL;
-    wchar_t *result = calloc(length + 1, sizeof(*result));
+    if (napi_get_value_string_utf16(env, input, NULL, 0, &length) != napi_ok ||
+        length == 0 || length > input_path_limit) return NULL;
+    wchar_t *result = calloc(length + extended_prefix_length + 1, sizeof(*result));
     if (!result) return NULL;
     size_t copied = 0;
     if (napi_get_value_string_utf16(env, input, (char16_t *) result, length + 1, &copied) != napi_ok ||
@@ -118,12 +124,25 @@ static wchar_t *windows_path(napi_env env, napi_value input) {
         free(result);
         return NULL;
     }
+    // The internal extended Win32 path needs normalized separators. Validate
+    // the public drive path before inserting any namespace prefix.
+    result[2] = L'\\';
+    size_t normalized = 3;
+    for (size_t i = normalized; i < length; ++i) {
+        const wchar_t current = result[i] == L'/' ? L'\\' : result[i];
+        if (current != L'\\' || result[normalized - 1] != L'\\') result[normalized++] = current;
+    }
+    result[normalized] = L'\0';
+    if (normalized + sqlite_path_suffix >= MAX_PATH) {
+        wmemmove(result + extended_prefix_length, result, normalized + 1);
+        wmemcpy(result, L"\\\\?\\", extended_prefix_length);
+    }
     return result;
 }
 
 static char *utf8_path(const wchar_t *path) {
     const int length = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, path, -1, NULL, 0, NULL, NULL);
-    if (length <= 0) return NULL;
+    if (length <= 0 || length > sqlite_path_byte_limit) return NULL;
     char *result = malloc((size_t) length);
     if (!result) return NULL;
     if (WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, path, -1, result, length, NULL, NULL) != length) {
@@ -228,7 +247,7 @@ static int open_database(sqlite3 **db, const char *path, enum open_mode mode, co
     bool first_database) {
     const int flags = (mode == open_verify ? SQLITE_OPEN_READONLY : SQLITE_OPEN_READWRITE) |
         SQLITE_OPEN_FULLMUTEX | SQLITE_OPEN_PRIVATECACHE | SQLITE_OPEN_NOFOLLOW;
-    int rc = sqlite3_open_v2(path, db, flags, NULL);
+    int rc = sqlite3_open_v2(path, db, flags, "win32-longpath");
     if (rc != SQLITE_OK) return rc;
     if (sqlite3_db_readonly(*db, "main") != (mode == open_verify ? 1 : 0)) return SQLITE_CANTOPEN;
     // The SQLCipher memory-security setting is library-wide. Set it before any

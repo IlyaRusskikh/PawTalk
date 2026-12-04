@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, stat } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -334,10 +334,43 @@ test('marking the exact toast text advances one unread sequence or rolls back', 
   assert.equal(await unread(next, true), true);
 });
 
-const readReceiptNative = process.env.PAWTALK_TEST_DM_STORAGE_NATIVE;
+const nativeStoragePath = process.env.PAWTALK_TEST_DM_STORAGE_NATIVE;
+test('native SQLCipher commits and reopens a database with a long Windows path',
+  { skip: !nativeStoragePath || process.platform !== 'win32' }, async t => {
+    const native = createRequire(import.meta.url)(nativeStoragePath);
+    const directory = await mkdtemp(join(tmpdir(), 'pawtalk-long-db-'));
+    t.after(() => rm(directory, { recursive: true, force: true }));
+    const profile = join(directory, 'профиль'.repeat(25), 'device'.repeat(20));
+    const database = join(profile, 'messenger.db');
+    assert.ok(database.length > 260);
+    await mkdir(profile, { recursive: true });
+
+    const key = Buffer.alloc(32, 17);
+    const record = Buffer.from('protected test record');
+    const writer = native.open(database, key, 'initialize');
+    try {
+      writer.begin();
+      writer.put('record', record, true);
+      writer.commit();
+      assert.ok((await stat(database + '-wal')).size > 32);
+    } finally {
+      writer.close();
+    }
+
+    native.open(database, key, 'verify');
+    const reopened = native.open(database, key, 'open');
+    try {
+      reopened.begin();
+      assert.deepEqual(reopened.get('record'), record);
+      reopened.commit();
+    } finally {
+      reopened.close();
+    }
+  });
+
 test('native SQLCipher preserves exact read authorization across reopen without reviving previously disabled copies',
-  { skip: !readReceiptNative }, async t => {
-    const native = createRequire(import.meta.url)(readReceiptNative);
+  { skip: !nativeStoragePath }, async t => {
+    const native = createRequire(import.meta.url)(nativeStoragePath);
     const directory = await mkdtemp(join(tmpdir(), 'pawtalk-read-authorization-'));
     await verifyReadReceiptAuthorization(t, mode => new DMTransactionalState(
       native.open(join(directory, 'friends.db'), Buffer.alloc(32, 17), mode), address.recipientProfileId),

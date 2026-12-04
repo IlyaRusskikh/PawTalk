@@ -27,6 +27,11 @@ profile directory under single-process ownership. The addon refuses non-fixed
 drives, UNC and Win32 device paths. SQLite's Windows no-follow flag does not
 provide full path defense through directory components.
 
+The addon uses SQLite's Windows long-path VFS so WAL and journal files can be
+opened when their paths exceed the legacy Windows limit. Supply the same
+ordinary drive path for every open mode. The addon adds any required Win32
+namespace prefix internally after validating the path.
+
 Use `begin()`, `commit()` and `rollback()` around the record methods. `get(key)`
 returns a copy or `null`. `put(key, value, insertOnly)` accepts Buffers up to
 1 MiB and rejects a duplicate when `insertOnly` is true. `remove(key)` is
