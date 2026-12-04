@@ -4,7 +4,8 @@ const { createHash } = require('node:crypto');
 const path = require('node:path');
 const { signatureFrame } = require('../../../../shared/framing.mjs');
 const { createDMSignalBinding, readDMLocalSignalRegistration } = require('./dm-signal-binding.cjs');
-const { verifyFriendsFileGalleryCapability } = require('./friends-read-receipt-capability.cjs');
+const { verifyFriendsFileGalleryCapability, verifyFriendsFilePreviewCapability } = require('./friends-read-receipt-capability.cjs');
+const { readAuthenticatedDirectMailboxStorage } = require('./dm-relay-mailbox.cjs');
 
 const isId = value => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
 const isTime = value => Number.isSafeInteger(value) && value > 0;
@@ -13,6 +14,11 @@ const revisionFields = ['digest', 'sendRevision', 'receiveRevision'];
 
 function supportsFiles(mailbox) {
   return mailbox?.supportsAttachmentReferences === true && mailbox.supportsAttachmentResume === true;
+}
+
+function supportsPreviewRoute(mailbox, profileId, deviceId, operation) {
+  return mailbox?.supportsFilePreviewCapability === true &&
+    readAuthenticatedDirectMailboxStorage(mailbox, profileId, deviceId, operation) === 'persistent';
 }
 
 function fileOriginAuthorization(originProfileId, originDeviceId, recipientProfileId) {
@@ -48,13 +54,15 @@ function peerSignalKey(api, encoded) {
 // The file policy is supplied only by trusted main. A Relay capability
 // attests its own transport, so it cannot substitute for exact peer support.
 function createNativeFriendsDirectFiles({ api, devices, acquireRoute, withGalleryRecipients, attachments, clock = Date.now }) {
-  const { fileTTL, directory, supportsPeer, readGalleryCapability, shouldDownload,
+  const { fileTTL, directory, supportsPeer, readGalleryCapability, previewQualification, shouldDownload,
     relayGalleryCapability = false, deferOriginals = false, acceptRecoveryRequests = false } = attachments ?? {};
   if (typeof api?.PublicKey?.deserialize !== 'function' || typeof devices?.get !== 'function' ||
       typeof acquireRoute !== 'function' || !isTime(fileTTL) || typeof directory !== 'function' ||
       (withGalleryRecipients !== undefined && typeof withGalleryRecipients !== 'function') ||
       typeof supportsPeer !== 'function' || typeof deferOriginals !== 'boolean' || typeof acceptRecoveryRequests !== 'boolean' ||
       typeof relayGalleryCapability !== 'boolean' ||
+      (previewQualification !== undefined && (typeof previewQualification?.readJPEG !== 'function' ||
+        typeof previewQualification?.readLocalAdvertisement !== 'function')) ||
       (readGalleryCapability !== undefined && typeof readGalleryCapability !== 'function') ||
       (shouldDownload !== undefined && (typeof shouldDownload !== 'function' || deferOriginals)) ||
       typeof clock !== 'function') {
@@ -89,12 +97,46 @@ function createNativeFriendsDirectFiles({ api, devices, acquireRoute, withGaller
     }
     if (!current()) return null;
     return { localDeviceId, peerDeviceId, routeRevision: revision, ...authorizationFor(capability, revision, sending),
+      capability,
       requireCurrent: current, withCurrent: work => lease.withCurrent(() => current() ? work() : null),
       release() {
         if (released) return;
         released = true;
         return lease.release?.();
       } };
+  }
+
+  async function resolvePreviewSupport({ lease, scope, storage, signal }) {
+    const { mailbox, peerDevice, pin } = lease;
+    const { localProfileId, localDeviceId, peerProfileId, peerDeviceId, route, consentDigest } = scope.capability;
+    if (!previewQualification || !supportsPreviewRoute(mailbox, localProfileId, localDeviceId, 'send') ||
+        typeof lease.verifyPair !== 'function' || peerDevice?.deviceId !== peerDeviceId || !scope.requireCurrent()) return null;
+    let proof;
+    try {
+      proof = await mailbox.getFilePreviewCapability({ digest: consentDigest, routeRevision: scope.routeRevision,
+        peerProfileId, peerDeviceId, peerRosterHead: peerDevice.rosterHead }, {
+        signal,
+        withSend: start => scope.withCurrent(() => storage.transaction(async tx => {
+          if (scope.requireCurrent() && await lease.verifyPair(tx) === true && scope.requireCurrent()) start();
+        })),
+      });
+    } catch (error) {
+      if (signal.aborted) throw error;
+    }
+    // Withdrawal prevents producing a new v5 copy. An existing immutable
+    // copy can still resume under the same currently authorized route.
+    const allowPreviewReplay = ({ address, reference, recipientAuthorization }) =>
+      address.senderProfileId === localProfileId && address.senderDeviceId === localDeviceId &&
+      address.recipientProfileId === peerProfileId && address.recipientDeviceId === peerDeviceId &&
+      recipientAuthorization === scope.recipientAuthorization && reference.relayId === route.relayId &&
+      reference.generationId === route.generationId && reference.routeRevision === scope.routeRevision && scope.requireCurrent();
+    return Object.freeze({
+      readJPEG: input => previewQualification.readJPEG(input),
+      allowPreviewReplay,
+      supportsPreview: input => allowPreviewReplay(input) && !!verifyFriendsFilePreviewCapability({ proof, device: peerDevice,
+        peerProfileId, signalPublicKey: pin, relayId: route.relayId, generationId: route.generationId, nowMs: clock(),
+        consentDigest, routeRevision: scope.routeRevision }),
+    });
   }
 
   async function authorizeLocal({ profileId, peerId, expectedPairRevision, friendSinceMs, signal, requireCurrent }) {
@@ -170,6 +212,7 @@ function createNativeFriendsDirectFiles({ api, devices, acquireRoute, withGaller
         supportsGallery = () => !!verify();
       }
       const registrationId = await scope.withCurrent(() => storage.transaction(tx => readDMLocalSignalRegistration(tx, { profileId, deviceId })));
+      const preview = await resolvePreviewSupport({ lease, scope, storage, signal });
       if (!Number.isSafeInteger(registrationId) || registrationId < 0 || registrationId > 0x3fff || !scope.requireCurrent() ||
           (supportsGallery && !supportsGallery())) return null;
       // The proof gates each handoff. Renewing it on the same route must
@@ -183,7 +226,7 @@ function createNativeFriendsDirectFiles({ api, devices, acquireRoute, withGaller
       return Object.freeze({ deviceId: scope.peerDeviceId, recipientAuthorization: scope.recipientAuthorization,
         routeRevision: scope.routeRevision, expiresAtMs, relay, bindCrypto, withCurrent: scope.withCurrent,
         requireCurrent: scope.requireCurrent, supportsRecipient: scope.requireCurrent, release: scope.release,
-        ...(supportsGallery && { supportsGallery }) });
+        ...(supportsGallery && { supportsGallery }), ...(preview && { preview }) });
     } finally {
       if (!handedOff) await lease.release?.();
     }
@@ -240,8 +283,18 @@ function createNativeFriendsDirectFiles({ api, devices, acquireRoute, withGaller
     if (!scope || !supportsFiles(lease.mailbox)) return null;
     const media = directory(input.profileId);
     if (typeof media !== 'string' || !path.isAbsolute(media) || !scope.requireCurrent()) return null;
+    const { localProfileId, localDeviceId, peerProfileId, peerDeviceId, route, consentDigest } = scope.capability;
+    const qualified = previewQualification && supportsPreviewRoute(lease.mailbox, localProfileId, localDeviceId, 'receive');
+    const advertisement = Object.freeze({ ...scope.capability, localRosterHead: lease.localRosterHead, routeRevision: scope.routeRevision });
     return Object.freeze({ directory: media, originAuthorization: scope.originAuthorization,
       recipientAuthorization: scope.recipientAuthorization, routeRevision: scope.routeRevision, mayReceive: scope.requireCurrent,
+      ...(qualified && { supportsPreview(address, reference) {
+        return scope.requireCurrent() && address.recipientProfileId === localProfileId && address.recipientDeviceId === localDeviceId &&
+          address.senderProfileId === peerProfileId && address.senderDeviceId === peerDeviceId &&
+          reference.relayId === route.relayId && reference.generationId === route.generationId &&
+          reference.routeRevision === scope.routeRevision && reference.recipientAuthorization === scope.recipientAuthorization &&
+          previewQualification.readLocalAdvertisement(advertisement) === true;
+      } }),
       ...(acceptRecoveryRequests && isTime(lease.routeBinding?.sendRevision) && {
         recoveryOriginAuthorization: fileOriginAuthorization(input.profileId, scope.localDeviceId, input.peerId),
       }),

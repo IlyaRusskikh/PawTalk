@@ -134,9 +134,9 @@ async function includePending(tx, storage, address, nowMs) {
 // recipient support. The read-only sealed verifier checks the persisted file
 // in this writer transaction. Callers independently verify bytes at egress.
 async function stageOutgoingDMFile({ storage, address: input, manifest: rawManifest, binding: rawBinding,
-  requireCurrent, supportsRecipient, verifySealed, previewJPEG, supportsPreview, trackHistory = false, now = Date.now }) {
+  requireCurrent, supportsRecipient, verifySealed, previewJPEG, supportsPreview, allowPreviewReplay, trackHistory = false, now = Date.now }) {
   if ([requireCurrent, supportsRecipient, verifySealed, now].some(callback => typeof callback !== 'function') ||
-      (supportsPreview !== undefined && typeof supportsPreview !== 'function')) {
+      [supportsPreview, allowPreviewReplay].some(callback => callback !== undefined && typeof callback !== 'function')) {
     throw new Error('Invalid outgoing Friends attachment authorization');
   }
   const address = copyDMAddress(input);
@@ -187,7 +187,7 @@ async function stageOutgoingDMFile({ storage, address: input, manifest: rawManif
       authorizedTime();
       if (await verifySealed(scope, tx) !== true) return { status: 'unavailable' };
       const at = authorizedTime();
-      if (retry) return { status: !previous.preview || canPreview() ? 'already-staged' : 'unavailable' };
+      if (retry) return { status: !previous.preview || allowPreviewReplay?.(previewScope) === true ? 'already-staged' : 'unavailable' };
       if (jpeg && canPreview()) {
         try {
           previewEnvelope = encodeDMFilePreviewEnvelope(address, plaintext, { originAuthorization: manifest.file.originAuthorization,
@@ -224,14 +224,14 @@ async function stageOutgoingDMFile({ storage, address: input, manifest: rawManif
 
 // Discovery and keyed reads are internal queue operations. They carry no
 // attachment key and confer no network authority on the caller.
-async function readStagedOutgoingDMFileFromTransaction(tx, { storage, address: input, nowMs, supportsPreview }) {
+async function readStagedOutgoingDMFileFromTransaction(tx, { storage, address: input, nowMs, allowPreviewReplay }) {
   if (!positive(nowMs)) return null;
   const address = copyDMAddress(input);
   if (address.senderProfileId === address.recipientProfileId) return null;
   const prepared = await readPrepared(tx, storage, address, nowMs);
   if (prepared?.preview) {
     const { reference, recipientAuthorization } = prepared.descriptor;
-    if (supportsPreview?.(Object.freeze({ address, reference: Object.freeze(reference), recipientAuthorization })) !== true) {
+    if (allowPreviewReplay?.(Object.freeze({ address, reference: Object.freeze(reference), recipientAuthorization })) !== true) {
       prepared.ciphertext.fill(0);
       return null;
     }

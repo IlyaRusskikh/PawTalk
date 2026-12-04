@@ -51,7 +51,7 @@ function readPreviewDescriptor(supplied, original) {
   }
 }
 
-function readEnvelope(bytes, readOriginal, preserveOriginal = false) {
+function readEnvelope(bytes, readOriginal, preserveOriginal = false, keepPreview = true) {
   if (!Buffer.isBuffer(bytes) || !bytes.length || bytes.length > maxDMFilePreviewEnvelopeBytes) throw invalid();
   let decoded;
   try { decoded = JSON.parse(bytes.toString('utf8')); } catch { throw invalid(); }
@@ -67,6 +67,7 @@ function readEnvelope(bytes, readOriginal, preserveOriginal = false) {
     } finally {
       canonical.fill(0);
     }
+    if (!keepPreview) return Object.freeze({ ...attachment, original: Buffer.from(original) });
     try {
       const preview = readPreviewDescriptor(suppliedPreview, original);
       return Object.freeze({ ...attachment, preview });
@@ -93,8 +94,8 @@ function readDMFilePreviewEnvelopeCandidate(address, bytes, routeScope) {
 
 // Qualified receive can keep the independently valid attachment when only
 // its optional preview descriptor fails. The returned legacy bytes are owned by the caller.
-function readQualifiedDMFilePreviewCandidate(address, bytes, routeScope) {
-  return readEnvelope(bytes, original => readDMFileEnvelopeCandidate(address, original, routeScope), true);
+function readQualifiedDMFilePreviewCandidate(address, bytes, routeScope, keepPreview = true) {
+  return readEnvelope(bytes, original => readDMFileEnvelopeCandidate(address, original, routeScope), true, keepPreview);
 }
 
 module.exports = { encodeDMFilePreviewEnvelope, decodeDMFilePreviewEnvelope, readDMFilePreviewEnvelopeCandidate,

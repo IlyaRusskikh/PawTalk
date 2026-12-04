@@ -355,8 +355,8 @@ function readAuthenticatedDirectMailboxRoute(mailbox, profileId, deviceId, opera
   return authenticated.get(mailbox).route;
 }
 
-function readAuthenticatedDirectMailboxStorage(mailbox, profileId, deviceId) {
-  requireDirectMailbox(mailbox, profileId, deviceId, 'send');
+function readAuthenticatedDirectMailboxStorage(mailbox, profileId, deviceId, operation = 'send') {
+  requireDirectMailbox(mailbox, profileId, deviceId, operation);
   return authenticated.get(mailbox).storageClass;
 }
 

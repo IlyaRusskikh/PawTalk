@@ -101,8 +101,8 @@ async function fixture(t, { beforeEncrypt, onPut } = {}) {
   };
   return { raw, options, invocations,
     stage: overrides => stageOutgoingDMFile({ ...options, ...overrides }),
-    read: (selected = address, supportsPreview) => raw.transaction(tx => readStagedOutgoingDMFileFromTransaction(tx,
-      { storage: bound, address: selected, nowMs: time, supportsPreview })),
+    read: (selected = address, allowPreviewReplay) => raw.transaction(tx => readStagedOutgoingDMFileFromTransaction(tx,
+      { storage: bound, address: selected, nowMs: time, allowPreviewReplay })),
     list: overrides => listStagedOutgoingDMFiles({ storage: bound, senderProfileId, senderDeviceId, nowMs: time, ...overrides }),
     allow(selected, reference) { references.set(selected.envelopeId, reference); },
     setTime(value) { time = value; },
@@ -110,12 +110,12 @@ async function fixture(t, { beforeEncrypt, onPut } = {}) {
     setSupports(value) { supports = value; },
     sealedReads: () => sealedReads,
     snapshot: () => new Map(committed),
-    async reopenRead(selected = address, supportsPreview) {
+    async reopenRead(selected = address, allowPreviewReplay) {
       await raw.close();
       const reopened = new DMTransactionalState({ ...connection }, senderProfileId);
       t.after(() => reopened.close());
       return reopened.transaction(tx => readStagedOutgoingDMFileFromTransaction(tx,
-        { storage: reopened, address: selected, nowMs: time, supportsPreview }));
+        { storage: reopened, address: selected, nowMs: time, allowPreviewReplay }));
     },
     async block() {
       const { decision, nextState } = applyFriendshipEvent({ localProfileId: senderProfileId,
@@ -153,29 +153,30 @@ test('addressed file packet, ratchet, marker and discovery index commit together
   assert.deepEqual(await f.reopenRead(), { ...prepared, receiptDigest: id('a') });
 });
 
-test('qualified previews use the exact-device gate and preserve the selected packet across retry and reopen', async t => {
+test('withdrawing preview support keeps only the exact authorized retry across reopen', async t => {
   const f = await fixture(t);
   const photo = buildFriendsFileManifest({ ...fileContext, kind: 'image', mediaType: 'image/jpeg' }, sealed);
   let live = true;
-  const supportsPreview = scope => {
+  const allowPreviewReplay = scope => {
     assert.ok(Object.isFrozen(scope) && Object.isFrozen(scope.address) && Object.isFrozen(scope.reference));
     assert.deepEqual(scope, { address, reference: binding.reference, recipientAuthorization: binding.recipientAuthorization });
-    return live;
+    return true;
   };
+  const supportsPreview = scope => live && allowPreviewReplay(scope);
   assert.deepEqual(await f.stage({ manifest: photo, previewJPEG: jpeg, supportsPreview }), { status: 'staged' });
-  const prepared = await f.read(address, supportsPreview);
+  const prepared = await f.read(address, allowPreviewReplay);
   assert.equal(prepared.preview, true);
   assert.equal(f.invocations[0].version, 5);
   assert.equal(f.invocations[0].decoded.preview.bytes, jpeg.toString('base64'));
   assert.deepEqual(f.invocations[0].decoded.reference, binding.reference);
   assert.equal(await f.read(), null);
   const changedJPEG = Buffer.from('new preview candidate');
-  assert.deepEqual(await f.stage({ manifest: photo, previewJPEG: changedJPEG, supportsPreview }), { status: 'already-staged' });
+  assert.deepEqual(await f.stage({ manifest: photo, previewJPEG: changedJPEG, supportsPreview, allowPreviewReplay }), { status: 'already-staged' });
   live = false;
-  assert.deepEqual(await f.stage({ manifest: photo, supportsPreview }), { status: 'unavailable' });
-  assert.equal(await f.read(address, supportsPreview), null);
-  live = true;
-  assert.deepEqual(await f.reopenRead(address, supportsPreview), prepared);
+  assert.deepEqual(await f.stage({ manifest: photo, supportsPreview, allowPreviewReplay: () => false }), { status: 'unavailable' });
+  assert.equal(await f.read(address, () => false), null);
+  assert.deepEqual(await f.stage({ manifest: photo, supportsPreview, allowPreviewReplay }), { status: 'already-staged' });
+  assert.deepEqual(await f.reopenRead(address, allowPreviewReplay), prepared);
   assert.equal(f.invocations.length, 1);
 });
 

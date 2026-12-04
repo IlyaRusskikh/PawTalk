@@ -149,10 +149,12 @@ function createDMIncomingFileReceiver({ storage, address: input, originAuthoriza
     async stage(tx, target, plaintext, packetDigest) {
       ensureCurrent(target);
       if (!id.test(packetDigest)) throw invalid();
-      const qualified = Buffer.isBuffer(plaintext) && plaintext.length <= maxDMFilePreviewEnvelopeBytes && canPreview() &&
+      const qualified = typeof supportsPreview === 'function' && Buffer.isBuffer(plaintext) &&
+        plaintext.length <= maxDMFilePreviewEnvelopeBytes &&
         JSON.parse(plaintext.toString('utf8'))?.version === 5;
-      const readCandidate = qualified ? readQualifiedDMFilePreviewCandidate : readDMFileEnvelopeCandidate;
-      const { manifest, group, preview, original } = readCandidate(address, plaintext, scope);
+      const { manifest, group, preview, original } = qualified
+        ? readQualifiedDMFilePreviewCandidate(address, plaintext, scope, canPreview())
+        : readDMFileEnvelopeCandidate(address, plaintext, scope);
       let record;
       try {
         const membership = { address, group, messageId: manifest.file.messageId, manifestDigest: manifestDigest(manifest) };

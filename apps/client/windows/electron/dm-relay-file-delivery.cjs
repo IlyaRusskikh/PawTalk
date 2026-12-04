@@ -2,6 +2,7 @@
 
 const { copyDMAddress } = require('./dm-message-delivery.cjs');
 const { readDMFileGallery, dmFileGalleryDigest } = require('./dm-file-envelope.cjs');
+const { maxDMFilePreviewJPEGBytes } = require('./dm-file-preview-envelope.cjs');
 const { readStagedOutgoingDMFileFromTransaction, stageOutgoingDMFile } = require('./dm-outgoing-file.cjs');
 const { uploadResumableRelayAttachment } = require('./dm-relay-attachment-upload.cjs');
 const { openRelayMailbox, requireDirectMailbox, readAuthenticatedDirectMailboxStorage } = require('./dm-relay-mailbox.cjs');
@@ -20,7 +21,7 @@ const positive = value => Number.isSafeInteger(value) && value > 0;
 // its lock before awaiting the Relay response, like the text outbox.
 async function deliverRelayDMFile({ storage, directory, address: input, fileId, originAuthorization, recipientAuthorization,
   expiresAtMs, relay, routeRevision: expectedRouteRevision, withCurrent, requireCurrent, supportsRecipient,
-  trackHistory = false, group: rawGroup, signal, now = Date.now }) {
+  trackHistory = false, group: rawGroup, preview, signal, now = Date.now }) {
   const address = copyDMAddress(input);
   const expected = Object.freeze({ ...relay?.expected });
   const { relayId, generationId } = expected;
@@ -28,7 +29,8 @@ async function deliverRelayDMFile({ storage, directory, address: input, fileId, 
       (expectedRouteRevision !== undefined && !positive(expectedRouteRevision)) ||
       expected.profileId !== address.senderProfileId || expected.deviceId !== address.senderDeviceId ||
       address.senderProfileId === address.recipientProfileId ||
-      [withCurrent, requireCurrent, supportsRecipient, relay?.signChallenge, now].some(fn => typeof fn !== 'function')) {
+      [withCurrent, requireCurrent, supportsRecipient, relay?.signChallenge, now].some(fn => typeof fn !== 'function') ||
+      (preview !== undefined && [preview?.readJPEG, preview?.supportsPreview, preview?.allowPreviewReplay].some(fn => typeof fn !== 'function'))) {
     throw new TypeError('Trusted DM file delivery scope is required');
   }
   const scope = Object.freeze({ address, fileId, originAuthorization, recipientAuthorization, relayId, generationId, expiresAtMs });
@@ -56,7 +58,9 @@ async function deliverRelayDMFile({ storage, directory, address: input, fileId, 
     const { pair } = await pairs.readPairFromTransaction(tx, address.senderProfileId, address.recipientProfileId) ?? {};
     if (!pair || pair.blocked || pair.friendSinceMs === null || pair.changedAtMs > liveTime()) throw new FileSendUnavailable();
   }
-  const readPacket = tx => readStagedOutgoingDMFileFromTransaction(tx, { storage, address, nowMs: liveTime() });
+  const supportsPreview = preview && (value => preview.supportsPreview(value) === true);
+  const allowPreviewReplay = preview && (value => preview.allowPreviewReplay(value) === true);
+  const readPacket = tx => readStagedOutgoingDMFileFromTransaction(tx, { storage, address, nowMs: liveTime(), allowPreviewReplay });
   function checkPacket(packet, manifest, objectId) {
     const { descriptor, receiptDigest } = packet ?? {};
     const ref = descriptor?.reference;
@@ -118,10 +122,24 @@ async function deliverRelayDMFile({ storage, directory, address: input, fileId, 
         mailbox.close();
         mailbox = undefined;
         const reference = { relayId, generationId, objectId, routeRevision, expiresAtMs };
-        const staged = await withCurrent(() => stageOutgoingDMFile({ storage, address, manifest,
-          binding: { recipientAuthorization, reference, ...(group && { group }) }, requireCurrent: () => !!liveTime(),
-          supportsRecipient: () => supportsRecipient(scope), trackHistory, now,
-          verifySealed: (_scope, tx) => verifyFriendsSealedFile({ directory, tx, manifest, signal: lifetime }) }));
+        let jpeg;
+        if (supportsPreview?.({ address, reference, recipientAuthorization }) && ['image', 'video'].includes(manifest.file.kind)) {
+          try {
+            const candidate = await preview.readJPEG({ file: manifest.file, signal: lifetime });
+            if (Buffer.isBuffer(candidate) && candidate.length <= maxDMFilePreviewJPEGBytes) jpeg = Buffer.from(candidate);
+          } catch {
+            liveTime();
+          }
+        }
+        let staged;
+        try {
+          staged = await withCurrent(() => stageOutgoingDMFile({ storage, address, manifest,
+            binding: { recipientAuthorization, reference, ...(group && { group }) }, requireCurrent: () => !!liveTime(),
+            supportsRecipient: () => supportsRecipient(scope), supportsPreview, allowPreviewReplay, previewJPEG: jpeg, trackHistory, now,
+            verifySealed: (_scope, tx) => verifyFriendsSealedFile({ directory, tx, manifest, signal: lifetime }) }));
+        } finally {
+          jpeg?.fill(0);
+        }
         if (staged?.status !== 'staged' && staged?.status !== 'already-staged') throw new FileSendUnavailable();
         packet = checkPacket(await withCurrent(() => storage.transaction(readPacket)), manifest, objectId);
         if (packet.descriptor.reference.routeRevision !== routeRevision) throw new FileSendUnavailable();
@@ -137,6 +155,9 @@ async function deliverRelayDMFile({ storage, directory, address: input, fileId, 
         ciphertextBytes: manifest.ciphertextBytes, openSource, guard,
         async submitPublished(uploadMailbox, sendGuard) {
           const storageClass = readAuthenticatedDirectMailboxStorage(uploadMailbox, address.senderProfileId, address.senderDeviceId);
+          if (packet.preview && (storageClass !== 'persistent' || uploadMailbox.supportsFilePreviewCapability !== true)) {
+            throw new FileSendUnavailable();
+          }
           const sequence = await uploadMailbox.submitWithAttachments({ ...target,
             ciphertext: packet.ciphertext, attachmentIds: [objectId] }, sendGuard);
           return { status: 'relay-accepted', sequence, ...(storageClass && { storageClass }) };

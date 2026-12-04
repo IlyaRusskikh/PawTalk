@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -178,6 +179,9 @@ func openPreviewFixtureRelay(t *testing.T, ctx context.Context, scope relaypolic
 	mailbox := relayDeviceMailbox{gate: gate, maxTTL: time.Minute, authorize: authorize, directConsent: policy, attachments: attachments,
 		limits: relaypolicy.FriendRequestQueueLimits{MaxEnvelopeBytes: previewFixtureMaxCiphertext, MaxReservedBytes: 1 << 20, MaxReservations: 16}}
 	broker := prepareNativeCombinedFirstContactBroker(t, ctx, &mailbox)
+	// Keep the evidence helper, but give the HTTP handler the real embedded
+	// broker so its ordinary authenticated storage-class header is emitted.
+	mailbox.broker = broker.(*relayNativeCombinedFirstContactBroker).embeddedRelayBroker
 	publisher := relayDirectConsentPublisher{gate: gate, limits: policy.limits}
 	sender, qualified, legacy := left.participant(t, left.signer.device), right.participant(t, right.signer.device), right.participant(t, sibling)
 	consents := []relayFanoutConsent{seedRelayFanoutConsent(t, ctx, publisher, sender, qualified, 0),
@@ -257,7 +261,7 @@ func TestRelayQualifiedAttachmentPreviewElectronNativeHTTPS(t *testing.T) {
 	if err := json.Unmarshal(bytes.TrimSpace(stdout), &result); err != nil || len(result.Primary) != 4 || len(result.Alternate) != 4 {
 		t.Fatalf("invalid native attachment preview result: %v\n%s", err, stdout)
 	}
-	verifyPreviewFixtureRelay(t, ctx, observedA, brokerA, result.Primary, 8, 4, 0)
+	verifyPreviewFixtureRelay(t, ctx, observedA, brokerA, result.Primary, 12, 4, 0)
 	verifyPreviewFixtureRelay(t, ctx, observedB, brokerB, result.Alternate, 4, 8, 4)
 	for i, old := range result.Primary {
 		current := result.Alternate[i]
@@ -266,7 +270,7 @@ func TestRelayQualifiedAttachmentPreviewElectronNativeHTTPS(t *testing.T) {
 			t.Fatal("alternate Relay did not preserve the sealed original under a fresh independent reference and addressed packet")
 		}
 	}
-	t.Log("Qualified preview: two independently pinned persistent Relays; four original-first packets on each, exact retries on A, mixed preview/legacy protected reopen and four native receipts on B")
+	t.Log("Qualified preview: normal protected attachment delivery through two independently pinned persistent Relays; exact retries after signed withdrawal and reopen, later legacy file on A, and four native receipts on B")
 }
 
 func verifyPreviewFixtureRelay(t *testing.T, ctx context.Context, observer *previewFixtureObserver, broker relaySignalQualificationBroker,
@@ -279,10 +283,14 @@ func verifyPreviewFixtureRelay(t *testing.T, ctx context.Context, observer *prev
 	}
 	observer.mu.Lock()
 	defer observer.mu.Unlock()
+	previewLookups := 8
+	if observer.primary {
+		previewLookups = 9
+	}
 	if observer.early != 0 || len(observer.published) != 4 || len(observer.submissions) != 4 ||
 		observer.counts["submitWithAttachments"] != attempts || observer.counts["fetchAttachment"] != downloads ||
 		observer.counts["getFileGalleryCapability"] != 2 || observer.counts["submit"] != downloads ||
-		observer.counts["publishFilePreviewCapability"] != 1+downloads/4 || observer.counts["getFilePreviewCapability"] != 3+downloads/4 ||
+		observer.counts["publishFilePreviewCapability"] != 2 || observer.counts["getFilePreviewCapability"] != previewLookups ||
 		(!observer.primary && observer.counts["fetchAttachmentReference"] < 4) {
 		t.Fatalf("unexpected fixture Relay order/counts: early=%d published=%d addressed=%d counts=%v",
 			observer.early, len(observer.published), len(observer.submissions), observer.counts)
@@ -290,7 +298,8 @@ func verifyPreviewFixtureRelay(t *testing.T, ctx context.Context, observer *prev
 	seen := make(map[string]bool, packets)
 	for _, copy := range copies {
 		tried := observer.submissions[copy.EnvelopeID]
-		if len(tried) != attempts/4 || len(tried) == 2 && tried[0] != tried[1] || !validHexID(copy.SealedDigest, 64) ||
+		if len(tried) != attempts/4 || slices.ContainsFunc(tried, func(attempt previewFixtureAttempt) bool { return attempt != tried[0] }) ||
+			!validHexID(copy.SealedDigest, 64) ||
 			observer.objects[copy.EnvelopeID] != copy.SealedDigest || seen[copy.PacketDigest] || countRelayPacketDigest(brokerPackets, copy.PacketDigest) != 1 {
 			t.Fatal("attachment copy or same-address retry differs from persistent Relay evidence")
 		}

@@ -1023,6 +1023,8 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
             originAuthorization: file.originAuthorization,
             recipientAuthorization: file.recipientAuthorization,
             routeRevision: file.routeRevision,
+            ...(typeof file.supportsPreview === 'function' && { supportsPreview: (address, reference) =>
+              requireCurrent() && file.supportsPreview(address, reference) === true }),
             ...(file.deferOriginals === true ? { async shouldDownload(tx, input) {
               return typeof tx.isIncomingFileDownloadRequested === 'function' && await tx.isIncomingFileDownloadRequested({
                 ...input, pairRevision: pair.revision, friendSinceMs: pair.friendSinceMs, nowMs: now(),

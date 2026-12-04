@@ -185,14 +185,16 @@ test('a gallery retains its complete protected membership and waits for every ch
     }
 
     let peerReady = false;
+    const preview = { readJPEG: () => null, supportsPreview: () => true, allowPreviewReplay: () => true };
     const targets = peerDevices.map((deviceId, index) => ({ deviceId, recipientAuthorization: id('6'), expiresAtMs: 300,
       relay: { expected: { ...local, relayId: id('7'), generationId: id('8') } }, bindCrypto: () => ({}),
       withCurrent: callback => callback(), requireCurrent: () => true, supportsRecipient: () => true,
-      supportsGallery: () => index === 0 || peerReady }));
+      supportsGallery: () => index === 0 || peerReady, ...(index === 0 && { preview }) }));
     const sends = [];
     const options = { observeGalleryDelivery, resolveTargets: input => { assert.equal(input.gallery, true); return targets; },
-      deliver({ address, group, supportsRecipient }) {
+      deliver({ address, group, supportsRecipient, preview: qualified }) {
         assert.equal(supportsRecipient(), true);
+        assert.equal(qualified, address.recipientDeviceId === peerDevices[0] ? preview : undefined);
         sends.push({ address, group });
         return { status: 'retry' };
       } };

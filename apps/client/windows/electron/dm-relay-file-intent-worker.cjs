@@ -154,7 +154,7 @@ async function processFriendsFileOutboxPage({ storage, local, directory, cursor 
         }) };
         const result = await deliver({ storage: protectedStorage, address, directory, fileId, originAuthorization,
           recipientAuthorization: attempt.recipientAuthorization, expiresAtMs: attempt.expiresAtMs, relay,
-          ...(group && { group }),
+          ...(group && { group }), ...(target.preview && { preview: target.preview }),
           ...(target.routeRevision !== undefined && { routeRevision: target.routeRevision }),
           withCurrent: work => target.withCurrent(work), requireCurrent: isCurrent, supportsRecipient, trackHistory: true, signal, now });
         check();

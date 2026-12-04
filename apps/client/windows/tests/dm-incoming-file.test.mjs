@@ -205,6 +205,25 @@ test('qualified preview is atomically retained and exposed only after exact refe
 test('native SQLCipher reopens the qualified preview and preserves the exact original receipt', { skip: !nativePath }, t =>
   qualifiedPreviewAndReopen(t, createRequire(import.meta.url)(path.resolve(nativePath))));
 
+test('a qualified receiver keeps an original arriving after preview withdrawal', async t => {
+  const f = await fixture(t);
+  const photo = buildFriendsFileManifest({ ...context, kind: 'image', mediaType: 'image/jpeg' }, sealed);
+  const original = encodeDMFileEnvelope(address, photo, binding);
+  const wire = encodeDMFilePreviewEnvelope(address, original, { originAuthorization: context.originAuthorization, ...binding }, jpeg);
+  const scoped = supportsPreview => f.operations(address, photo, packet, reference, reference.routeRevision, undefined, { wire, supportsPreview });
+  await assert.rejects(scoped().accept(), { code: 'DM_FILE_ENVELOPE_INVALID' });
+  assert.equal(await f.tx(tx => tx.getIncomingFile(address)), null);
+  f.setDownloadPolicy(() => false);
+  const receiver = scoped(() => false);
+  assert.deepEqual(await receiver.accept(), { kind: 'attachment', duplicate: false });
+  assert.deepEqual(JSON.parse(await f.tx(tx => tx.getIncomingFile(address))), {
+    version: 1, packetDigest: digest(packet), envelope: original.toString('base64url'), receipt: null,
+  });
+  assert.deepEqual(await receiver.finish(), { pending: true, duplicate: false });
+  f.setDownloadPolicy(() => true);
+  assert.deepEqual(await scoped(() => false).finish(), { receipt, duplicate: false });
+});
+
 test('malformed preview data preserves a canonical original but a malformed original still rolls back', async t => {
   const f = await fixture(t);
   const photo = buildFriendsFileManifest({ ...context, kind: 'image', mediaType: 'image/jpeg' }, sealed);
