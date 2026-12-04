@@ -8,7 +8,8 @@ import test from 'node:test';
 import { DMTransactionalState } from '../electron/dm-transactional-state.cjs';
 import { FriendsPairStore } from '../electron/friends-pair-store.cjs';
 import { friendsProfileIdForRoot } from '../electron/friends-root-public.cjs';
-import { queueFriendsFileIntent, queueFriendsGalleryIntent, queueFriendsVoiceIntent, withSelectedFile,
+import { queueFriendsFileIntent, queueFriendsGalleryIntent, queueFriendsSelectedFileIntent, queueFriendsVoiceIntent,
+  openFriendsClipboardFile, withSelectedFile,
   retryFriendsFileIntent, queueFriendsFileRecovery, listFriendsFileIntents, readStoredDMOutgoingFile,
   readDMOutgoingGalleryDelivery, observeDMOutgoingGalleryDelivery } from '../electron/dm-outgoing-file-intent.cjs';
 import { stageOutgoingDMFile } from '../electron/dm-outgoing-file.cjs';
@@ -80,6 +81,8 @@ async function fixture(t, native) {
       originAuthorization: id('5'), expectedPairRevision: 1, requireCurrent: () => true, ...opts }),
     queueGallery: opts => queueFriendsGalleryIntent({ storage, directory, ...local, peerId, now,
       originAuthorization: id('5'), expectedPairRevision: 1, requireCurrent: () => true, ...opts }),
+    queueSelected: opts => queueFriendsSelectedFileIntent({ storage, directory, ...local, peerId, now,
+      originAuthorization: id('5'), expectedPairRevision: 1, requireCurrent: () => true, ...opts }),
     queueVoice: opts => queueFriendsVoiceIntent({ storage, directory, ...local, peerId, now,
       originAuthorization: id('5'), expectedPairRevision: 1, requireCurrent: () => true, ...opts }),
     retry: opts => retryFriendsFileIntent({ storage, directory, ...local, peerId, now,
@@ -148,6 +151,32 @@ async function queueAndDeliver(t, native) {
 test('outgoing files survive offline queueing and reopen, keeping exact per-device attempts until receipt', t => queueAndDeliver(t));
 test('native SQLCipher preserves offline file history and durable per-device attempts', { skip: !nativePath }, t =>
   queueAndDeliver(t, createRequire(import.meta.url)(path.resolve(nativePath))));
+
+test('native SQLCipher preserves the single pasted file as an ordinary encrypted attachment with no caption or draft reset',
+  { skip: !nativePath }, async t => {
+    const f = await fixture(t, createRequire(import.meta.url)(path.resolve(nativePath)));
+    await f.writeDraft('Text already typed before paste');
+    const input = Uint8Array.from(payload);
+    const selected = openFriendsClipboardFile({ name: 'pasted.txt', bytes: input });
+    t.after(() => selected.close());
+    input.fill(0);
+    const result = await f.queueSelected({ selections: [selected] });
+    assert.equal(result.status, 'queued');
+    assert.equal(result.groupId, undefined);
+    await f.reopen();
+    assert.equal(await f.readDraft(), 'Text already typed before paste');
+    const [item] = (await f.getPage()).items;
+    assert.equal(item.group, undefined);
+    const { manifest } = await f.tx(tx => readStoredDMOutgoingFile(tx, { profileId, peerId, messageId: item.messageId, nowMs: now() }));
+    assert.equal(manifest.file.kind, 'file');
+    assert.equal(manifest.file.mediaType, 'application/octet-stream');
+    assert.equal(manifest.file.originalName, 'pasted.txt');
+    const sealed = await fs.open(path.join(f.directory, item.fileId + '.sealed'), 'r');
+    const verified = [];
+    try { await readVerifiedFriendsFile(sealed, friendsFileReadOptions(manifest), block => verified.push(Buffer.from(block))); }
+    finally { await sealed.close(); }
+    assert.deepEqual(Buffer.concat(verified), payload);
+  });
 
 test('a gallery retains its complete protected membership and waits for every chosen device to support it', async t => {
   const native = nativePath && createRequire(import.meta.url)(path.resolve(nativePath));

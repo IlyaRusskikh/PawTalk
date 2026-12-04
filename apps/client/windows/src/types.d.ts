@@ -247,7 +247,7 @@ type FriendsConversationPage = { status: 'ready'; peers: string[]; nextCursor: s
 type FriendsGalleryAudience = { peerId: string; token: string };
 type FriendsGalleryDraftReference = FriendsGalleryAudience & { draftToken: string };
 type FriendsGalleryError = { status: 'unavailable' | 'locked' | 'busy' };
-type FriendsGallerySelection = { status: 'selected'; draftToken: string;
+type FriendsGallerySelection = { status: 'selected'; draftToken: string; single?: true;
   attachments: { attachmentId: string; name: string; bytes: number; mediaType: string }[] };
 type FriendsDirectoryRow = { peerId: string; alias?: string; unread?: number; favorite?: true; hidden?: true; onlineUntilMs?: number;
   preview?: { text: string; atMs?: number; deliveryStatus?: FriendsOutgoingMessage['deliveryStatus'] } }
@@ -281,6 +281,7 @@ interface Window {
     queueFriendsAttachment?(input: { peerId: string; token: string }): Promise<FriendsAttachmentQueueResult>;
     getFriendsGalleryDraft?(input: FriendsGalleryAudience): Promise<FriendsGallerySelection | FriendsGalleryError | { status: 'none' }>;
     selectFriendsGallery?(input: FriendsGalleryAudience & { draftToken?: string }): Promise<FriendsGallerySelection | FriendsGalleryError | { status: 'cancelled' }>;
+    pasteFriendsGallery?(input: FriendsGalleryAudience & { draftToken?: string; files: { name: string; bytes: Uint8Array }[] }): Promise<FriendsGallerySelection | FriendsGalleryError>;
     removeFriendsGalleryAttachment?(input: FriendsGalleryDraftReference & { attachmentId: string }): Promise<FriendsGallerySelection | FriendsGalleryError | { status: 'cancelled' }>;
     cancelFriendsGallery?(input: FriendsGalleryDraftReference): Promise<FriendsGalleryError | { status: 'cancelled' }>;
     sendFriendsGallery?(input: FriendsGalleryDraftReference & { caption: string }): Promise<FriendsGalleryError | { status: 'queued' }>;

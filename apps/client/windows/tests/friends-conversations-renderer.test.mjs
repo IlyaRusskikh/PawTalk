@@ -5745,7 +5745,7 @@ async function runFriendsGalleryDeliveryStatus() {
 async function runFriendsGalleryComposer() {
   const host = document.body.appendChild(document.createElement('div'));
   const renderer = createRoot(host);
-  const opens = [], reads = [], selections = [], removals = [], cancellations = [], gallerySends = [], textSends = [], saves = [], closes = [];
+  const opens = [], reads = [], selections = [], pastes = [], removals = [], cancellations = [], gallerySends = [], textSends = [], saves = [], closes = [];
   const updates = new Set(), clears = new Set();
   const originalFocus = document.hasFocus;
   let focused = true;
@@ -5760,6 +5760,7 @@ async function runFriendsGalleryComposer() {
     draftToken, sendToken, draft:caption, items:[], nextCursor:null });
   const transport = {
     get: input => deferred(reads, [input]), select: input => deferred(selections, [input]),
+    paste: input => deferred(pastes, [input]),
     remove: input => deferred(removals, [input]), cancel: input => deferred(cancellations, [input]),
     send: input => deferred(gallerySends, [input]), close: input => { closes.push(input); return Promise.resolve({ status:'cancelled' }); },
     onChanged(callback) { updates.add(callback); return () => updates.delete(callback); },
@@ -5840,6 +5841,29 @@ async function runFriendsGalleryComposer() {
     Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(field(), 'Text after scope error');
     field().dispatchEvent(new InputEvent('input', { bubbles:true, inputType:'insertText' }));
     (await request(saves, 1, [peerId, 'Text after scope error', draftToken])).resolve({ status:'saved' });
+
+    const text = new DataTransfer();
+    text.setData('text/plain', 'Just pasted text');
+    const textPaste = new ClipboardEvent('paste', { clipboardData:text, bubbles:true, cancelable:true });
+    check(field().dispatchEvent(textPaste) && !textPaste.defaultPrevented && pastes.length === 0,
+      'Paw intercepted an ordinary text paste');
+    const files = new DataTransfer();
+    files.items.add(new File(['hello'], 'pasted.txt', { type:'text/plain' }));
+    const attachmentPaste = new ClipboardEvent('paste', { clipboardData:files, bubbles:true, cancelable:true });
+    check(!field().dispatchEvent(attachmentPaste) && attachmentPaste.defaultPrevented, 'Paw did not handle an eligible file paste');
+    const pasted = await request(pastes, 0, [{ ...audience(newToken),
+      files:[{ name:'pasted.txt', bytes:new Uint8Array([104, 101, 108, 108, 111]) }] }]);
+    pasted.resolve({ ...selected(selection3, { ...first, name:'pasted.txt', bytes:5, mediaType:'application/octet-stream' }), single:true });
+    await until(() => form().textContent.includes('pasted.txt') && control('Отправить файл'),
+      'Pasted file did not appear in protected review');
+    check(gallerySends.length === 1 && textSends.length === 0, 'Clipboard event sent before user confirmation');
+    control('Отправить файл').click();
+    (await request(gallerySends, 1, [{ ...audience(newToken), draftToken:selection3, caption:'' }])).resolve({ status:'queued' });
+    await until(() => !form().textContent.includes('pasted.txt') && field().value === 'Text after scope error',
+      'Sending a pasted file destroyed plain-text draft or retained clipboard metadata');
+    check(saves.length === 2 && textSends.length === 0 && pasted.args[0].files[0].bytes.every(byte => byte === 0),
+      'A pasted single file changed draft history or retained a renderer buffer');
+
     notify();
     (await request(reads, 4, [audience(newToken)])).resolve({ status:'unavailable' });
     (await until(() => control('Отменить галерею и оставить текст'), 'Gallery error did not offer explicit text recovery')).click();

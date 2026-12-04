@@ -189,6 +189,25 @@ async function queueFriendsVoiceIntent({ voice, ...options }) {
   } finally { bytes.fill(0); }
 }
 
+function openFriendsClipboardFile({ name, bytes }) {
+  const owned = Buffer.from(bytes);
+  let closed = false;
+  const verify = () => { if (closed) throw unavailable(); };
+  const stat = { size: owned.length, isFile: () => true };
+  return {
+    source: {
+      stat() { verify(); return stat; },
+      read(target, offset, length, position) {
+        verify();
+        return { bytesRead: owned.copy(target, offset, position, position + length) };
+      },
+    },
+    ...classifySelectedFile(owned.subarray(0, mediaPrefixBytes), name),
+    originalName: name, plaintextBytes: owned.length, verify,
+    close() { closed = true; owned.fill(0); },
+  };
+}
+
 async function withSelectedFile(sourcePath, check) {
   const named = await fs.lstat(sourcePath, { bigint: true });
   if (!named.isFile() || named.size > BigInt(maxFileBytes)) throw unavailable();
@@ -240,6 +259,11 @@ async function queueFriendsGalleryIntent({ selections, caption = '', ...options 
         typeof selection.verify !== 'function')) throw unavailable();
   const selected = [...selections];
   return queueFileIntents(options, selected.length, () => ({ selections: selected }), readDMFileCaption(caption));
+}
+
+async function queueFriendsSelectedFileIntent({ selections, ...options }) {
+  if (!Array.isArray(selections) || selections.length !== 1 || typeof selections[0]?.verify !== 'function') throw unavailable();
+  return queueFileIntents(options, 1, () => ({ selections }));
 }
 
 async function queueFileIntents({ storage, directory, profileId, peerId, deviceId, originAuthorization,
@@ -675,7 +699,8 @@ async function retireFriendsFileIntent(storage, profileId, fileId, cycleId, chec
   });
 }
 
-module.exports = { queueFriendsFileIntent, queueFriendsGalleryIntent, queueFriendsVoiceIntent, withSelectedFile, readStoredDMOutgoingFileGroup,
+module.exports = { queueFriendsFileIntent, queueFriendsGalleryIntent, queueFriendsVoiceIntent, queueFriendsSelectedFileIntent,
+  openFriendsClipboardFile, withSelectedFile, readStoredDMOutgoingFileGroup,
   readDMOutgoingGalleryDelivery, observeDMOutgoingGalleryDelivery,
   retryFriendsFileIntent, queueFriendsFileRecovery, listFriendsFileIntents, settledFriendsGalleryAudience,
   reserveFriendsFileAttempt, reserveFriendsGalleryAttempts, retireFriendsFileIntent,

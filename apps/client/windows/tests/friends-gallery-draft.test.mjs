@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import test from 'node:test';
+import vm from 'node:vm';
+import { maxFriendsClipboardBytes } from '../../../../shared/friends-clipboard.mjs';
 import { createFriendsGalleryDraft } from '../electron/friends-gallery-draft.cjs';
 
 const id = character => character.repeat(64);
@@ -76,6 +79,75 @@ test('native gallery retains only projected metadata and exact tokens for add, r
   assert.deepEqual(await drafts.cancel(scope, removed.token), { status: 'cancelled' });
   assert.deepEqual(drafts.snapshot(scope), { status: 'none' });
   assert.deepEqual(state.closed, ['photo.png', 'movie.mp4', 'second.png']);
+});
+
+test('one pasted file stays a scoped draft until explicit send and clears its owned bytes', async t => {
+  const { drafts, scope, state } = fixture();
+  t.after(() => drafts.clear());
+  const bytes = Uint8Array.of(7, 8, 9);
+  const selected = await drafts.paste(scope, undefined, [{ name: 'clipboard.txt', bytes }]);
+  assert.equal(selected.single, true);
+  assert.deepEqual(selected.attachments.map(({ attachmentId, ...metadata }) => metadata),
+    [{ name: 'clipboard.txt', bytes: 3, mediaType: 'application/octet-stream' }]);
+  assert.equal(state.picks.length, 0);
+  bytes.fill(0);
+  assert.deepEqual(await drafts.withSources({ ...scope, document: {} }, selected.token, () => assert.fail('foreign document')),
+    { status: 'unavailable' });
+  let retained;
+  assert.deepEqual(await drafts.withSources(scope, selected.token, async ({ selections: [file] }) => {
+    retained = file;
+    const snapshot = Buffer.alloc(3);
+    assert.deepEqual(await file.source.read(snapshot, 0, 3, 0), { bytesRead: 3 });
+    assert.deepEqual(snapshot, Buffer.of(7, 8, 9));
+    return { status: 'queued' };
+  }), { status: 'queued' });
+  assert.throws(() => retained.source.stat());
+  assert.deepEqual(drafts.snapshot(scope), { status: 'none' });
+});
+
+test('pasting refuses file paths, duplicate entries and over-budget additions without changing the existing draft', async t => {
+  const { drafts, scope } = fixture();
+  t.after(() => drafts.clear());
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIW2NkYGBgAAAABQABh6FO1AAAAABJRU5ErkJggg==', 'base64');
+  const visual = { name: 'one.png', bytes: Uint8Array.from(png) };
+  const initial = await drafts.paste(scope, undefined, [visual]);
+  assert.equal(initial.single, true);
+  for (const files of [[visual], [{ ...visual, path: 'C:/private.png' }], [{ ...visual, name: '../private.png' }],
+    [{ ...visual, name: 'two.png', bytes: new Uint8Array(maxFriendsClipboardBytes) }],
+    [{ name: 'mixed.txt', bytes: new Uint8Array(20) }]]) {
+    assert.deepEqual(await drafts.paste(scope, initial.token, files), { status: 'unavailable' });
+    assert.deepEqual(drafts.snapshot(scope), initial);
+  }
+  const added = await drafts.paste(scope, initial.token, [{ ...visual, name: 'two.png' }]);
+  assert.equal(added.single, undefined);
+  assert.equal(added.attachments.length, 2);
+  assert.notEqual(added.token, initial.token);
+});
+
+test('sandboxed preload only forwards freshly projected bounded clipboard input', async () => {
+  let api;
+  const calls = [];
+  const source = await readFile(new URL('../electron/preload.cjs', import.meta.url), 'utf8');
+  vm.runInNewContext(source, { Uint8Array, ArrayBuffer, TextEncoder, process: { argv: [] }, require(name) {
+    assert.equal(name, 'electron');
+    return { contextBridge: { exposeInMainWorld(_name, desktop) { api = desktop; } },
+      ipcRenderer: { invoke(...args) { calls.push(args); return { status: 'selected' }; } } };
+  } });
+  const request = { peerId: id('a'), token: 'b'.repeat(32), files: [{ name: 'doc.txt', bytes: Uint8Array.of(1) }] };
+  for (const extra of [{ ...request, path: 'C:/private' }, { ...request, token: 'b'.repeat(31) + '\n' },
+    { ...request, hidden: new Uint8Array(maxFriendsClipboardBytes + 1) },
+    { ...request, files: [{ ...request.files[0], attachment: new Uint8Array(maxFriendsClipboardBytes + 1) }] },
+    { ...request, files: [{ ...request.files[0], name: 'C:/private' }] },
+    { ...request, files: [{ ...request.files[0], name: 'control\u202e.txt' }] },
+    { ...request, files: [Object.defineProperty({ ...request.files[0] }, 'path', { value: 'C:/private' })] }]) {
+    assert.equal((await api.pasteFriendsGallery(extra)).status, 'unavailable');
+  }
+  assert.equal(calls.length, 0);
+  assert.equal((await api.pasteFriendsGallery(request)).status, 'selected');
+  assert.equal(calls[0][0], 'friends-gallery-paste');
+  assert.notEqual(calls[0][1], request);
+  assert.notEqual(calls[0][1].files[0], request.files[0]);
+  assert.deepEqual(structuredClone(calls[0][1]), request);
 });
 
 test('a native chooser may blur temporarily, but changed focus or context blocks the result', async t => {

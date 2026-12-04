@@ -262,7 +262,7 @@ function fixture(read = async () => page, mayReply = () => true,
     alternateSendTargetChannel, alternateSendChannel, standbyTargetChannel, standbySendChannel, relayDiagnosticsChannel, peerProfileGetChannel, profileShareChannel, profilePublicationChannel,
     relaySelectionProbeChannel, copyTextChannel, saveAttachmentChannel, requestDownloadChannel,
     queueAttachmentChannel, retryAttachmentChannel, queueVoiceChannel,
-    ...(attachment.captureGallery ? ['friends-gallery-get', 'friends-gallery-select', 'friends-gallery-remove', 'friends-gallery-cancel',
+    ...(attachment.captureGallery ? ['friends-gallery-get', 'friends-gallery-select', 'friends-gallery-paste', 'friends-gallery-remove', 'friends-gallery-cancel',
       'friends-gallery-send', 'friends-gallery-close'] : []),
     previewAttachmentChannel]);
   const handler = handlers.get(channel);
@@ -591,12 +591,18 @@ test('gallery IPC only accepts action-specific handles and returns public select
       assert.deepEqual(request, audience);
       return { status: 'cancelled', nativePath: 'not renderer data' };
     }
+    if (action === 'paste') {
+      assert.deepEqual(request.files, [{ name: 'doc.txt', bytes: Uint8Array.of(1, 2, 3) }]);
+      return { status: 'selected', token: draftToken, single: true,
+        attachments: [{ ...source, name: 'doc.txt', bytes: 3, mediaType: 'application/octet-stream', nativePath: 'private' }] };
+    }
     return { status: 'selected', token: draftToken, attachments: [{ ...source, nativePath: 'private' }] };
   });
   assert.equal(fixture().gallery('get', audience), undefined);
   const setup = fixture(undefined, undefined, undefined, { captureGallery: () => document, galleryAction });
   for (const [action, ...args] of [
     ['get', { ...audience, draftToken }], ['select', { ...audience, paths: ['C:/private.png'] }],
+    ['paste', { ...audience, files: [{ name: 'doc.txt', bytes: Uint8Array.of(1), path: 'C:/private' }] }],
     ['select', audience, { draftToken }], ['remove', { ...audience, draftToken, attachmentId: 'source path' }],
     ['cancel', audience], ['close', { ...audience, draftToken }], ['close', audience, 1],
     ['send', { ...audience, draftToken, caption: 'x'.repeat(2200) }],
@@ -606,6 +612,10 @@ test('gallery IPC only accepts action-specific handles and returns public select
 
   const selected = { status: 'selected', draftToken, attachments: [source] };
   assert.deepEqual(await setup.gallery('select', audience), selected);
+  const pasted = Uint8Array.of(1, 2, 3);
+  assert.deepEqual(await setup.gallery('paste', { ...audience, files: [{ name: 'doc.txt', bytes: pasted }] }),
+    { status: 'selected', draftToken, single: true, attachments: [{ ...source, name: 'doc.txt', bytes: 3, mediaType: 'application/octet-stream' }] });
+  assert.deepEqual(pasted, new Uint8Array(3));
   assert.deepEqual(await setup.gallery('get', audience), selected);
   assert.deepEqual(await setup.gallery('remove', { ...audience, draftToken, attachmentId }), selected);
   assert.deepEqual(await setup.gallery('send', { ...audience, draftToken, caption: 'A photo' }), { status: 'queued' });

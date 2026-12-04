@@ -54,6 +54,7 @@ const { planDMRetry } = require('../../../../shared/dm-retry.mjs');
 const { messagePreview } = require('../../../../shared/chat-format.mjs');
 const { appendFriendsDraftLinkPreview, listFriendsDraftPreviewLinks } = require('../../../../shared/friends-link-preview.mjs');
 const { maxLocalFriendsGIFBytes } = require('../../../../shared/friends-local-gif.mjs');
+const { readFriendsClipboardFiles } = require('../../../../shared/friends-clipboard.mjs');
 
 const profilePattern = /^[a-f0-9]{64}$/;
 const cursorPattern = /^[a-f0-9]{32}$/;
@@ -442,7 +443,9 @@ function readVoiceAttachmentSelection(input) {
 function readGalleryAction(input, action) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) return null;
   const fields = ['peerId', 'token'];
-  if (action !== 'get' && action !== 'close' && (action !== 'select' || Object.hasOwn(input, 'draftToken'))) fields.push('draftToken');
+  if (action !== 'get' && action !== 'close' &&
+      ((action !== 'select' && action !== 'paste') || Object.hasOwn(input, 'draftToken'))) fields.push('draftToken');
+  if (action === 'paste') fields.push('files');
   if (action === 'remove') fields.push('attachmentId');
   if (action === 'send') fields.push('caption');
   if (Reflect.ownKeys(input).length !== fields.length || !fields.every(field => Object.hasOwn(input, field))) return null;
@@ -450,6 +453,7 @@ function readGalleryAction(input, action) {
   if (typeof peerId !== 'string' || peerId.length !== 64 || !profilePattern.test(peerId) ||
       typeof token !== 'string' || token.length !== 32 || !cursorPattern.test(token) ||
       (fields.includes('draftToken') && (typeof draftToken !== 'string' || draftToken.length !== 32 || !cursorPattern.test(draftToken))) ||
+      (action === 'paste' && !readFriendsClipboardFiles(input.files)) ||
       (action === 'remove' && (typeof attachmentId !== 'string' || attachmentId.length !== 64 || !profilePattern.test(attachmentId)))) return null;
   try { if (action === 'send') readDMFileCaption(caption); } catch { return null; }
   return Object.fromEntries(fields.map(field => [field, input[field]]));
@@ -1587,7 +1591,8 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
 
   async function galleryAction(action, input, document) {
     const request = readGalleryAction(input, action);
-    if (!request || !galleryQueueEnabled() || typeof document?.confirm !== 'function') return { status: 'unavailable' };
+    if (!request || !galleryQueueEnabled() || typeof document?.confirm !== 'function' ||
+        (action === 'paste' && typeof attachmentFiles.queueSelected !== 'function')) return { status: 'unavailable' };
     const slot = attachmentSlot;
     const audience = slot?.audience;
     if (!audience?.galleryController || slot.token !== request.token || audience.peerId !== request.peerId) return { status: 'unavailable' };
@@ -1600,12 +1605,13 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       if (owner) clearAttachmentAudience();
       return { status: 'cancelled' };
     }
-    if (action === 'select') audience.galleryDocument ??= { window: document.window, document: document.document };
+    if (action === 'select' || action === 'paste') audience.galleryDocument ??= { window: document.window, document: document.document };
     let pickerEntered = false;
+    let pasteRetained = false;
     const draft = attachmentFiles.galleryDraft;
     const signal = audience.galleryController.signal;
     const isCurrent = () => !signal.aborted && !ended && !failed && attachmentAudience === audience &&
-      (attachmentSlot === slot || pickerEntered) && document.confirm();
+      (attachmentSlot === slot || pickerEntered || pasteRetained) && document.confirm();
     const scope = { window: document.window, document: document.document, generation: audience.galleryGeneration,
       profileId: audience.profileId, peerId: audience.peerId, friendSinceMs: audience.friendSinceMs, pairRevision: audience.pairRevision,
       signal, isCurrent, isForeground: foreground };
@@ -1621,17 +1627,19 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       if (action === 'get') return draft.snapshot(scope);
       if (action === 'remove') return await draft.remove(scope, request.draftToken, request.attachmentId);
       if (action === 'cancel') return await draft.cancel(scope, request.draftToken);
-      if (action === 'select') {
+      if (action === 'select' || action === 'paste') {
         // The native chooser can rotate the foreground attachment token. Its
         // original audience and document still own the in-progress selection.
-        pickerEntered = true;
-        const selected = await draft.select(scope, request.draftToken);
+        pickerEntered = action === 'select';
+        const selected = action === 'paste' ? await draft.paste(scope, request.draftToken, request.files)
+          : await draft.select(scope, request.draftToken);
         if (selected.status === 'selected') {
           try { await checkPair(); }
           catch (error) {
             if (attachmentAudience === audience) await draft.clear();
             throw error;
           }
+          if (action === 'paste') pasteRetained = true;
           if (isCurrent() && foreground() && onTimelineChanged) void Promise.resolve().then(onTimelineChanged).catch(() => {});
         }
         return isCurrent() && foreground() ? selected : { status: 'locked' };
@@ -1639,8 +1647,11 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       const sent = await draft.withSources(scope, request.draftToken, async ({ selections, requireCurrent, signal: sending }) => {
         const { epoch, lease } = await checkPair();
         const mayProceed = () => requireCurrent() && current === lease && allowed(epoch);
+        const single = selections.length === 1;
+        if (single && (request.caption || typeof attachmentFiles.queueSelected !== 'function')) return { status: 'unavailable' };
+        const work = single ? attachmentFiles.queueSelected : attachmentFiles.queueGallery;
         const result = await writeOutgoingAttachment(audience, lease, sending, mayProceed,
-          attachmentFiles.queueGallery, { selections, caption: request.caption, consumeDraftFriendSinceMs: audience.friendSinceMs });
+          work, { selections, ...(!single && { caption: request.caption, consumeDraftFriendSinceMs: audience.friendSinceMs }) });
         if (result?.status !== 'queued') return { status: 'unavailable' };
         lease.fileOutbox?.worker?.wake();
         return { status: 'queued' };
@@ -4839,33 +4850,40 @@ function registerFriendsHistoryIPC({ ipcMain, authorized, history, clipboard, ca
       return { status: ['queued', 'none', 'locked'].includes(result?.status) ? result.status : 'unavailable' };
     } finally { selection.voice.bytes.fill(0); }
   });
-  for (const action of captureGalleryDocument ? ['get', 'select', 'remove', 'cancel', 'send', 'close'] : []) {
+  for (const action of captureGalleryDocument ? ['get', 'select', 'paste', 'remove', 'cancel', 'send', 'close'] : []) {
     ipcMain.handle(`friends-gallery-${action}`, async (event, ...args) => {
       authorized(event);
       const request = args.length === 1 ? readGalleryAction(args[0], action) : null;
       if (!request || typeof history.galleryAction !== 'function') return { status: 'unavailable' };
       let document;
-      try { document = captureGalleryDocument(event); } catch { return { status: 'locked' }; }
-      const result = await history.galleryAction(action, request, document);
-      authorized(event);
-      if (!document.confirm() || !document.foreground()) return { status: 'locked' };
-      if (result?.status === 'selected' && ['get', 'select', 'remove'].includes(action)) {
+      let result;
+      try {
+        try { document = captureGalleryDocument(event); } catch { return { status: 'locked' }; }
+        result = await history.galleryAction(action, request, document);
+        authorized(event);
+        if (!document.confirm() || !document.foreground()) return { status: 'locked' };
+      } finally {
+        for (const file of request.files ?? []) file.bytes.fill(0);
+      }
+      if (result?.status === 'selected' && ['get', 'select', 'paste', 'remove'].includes(action)) {
         if (typeof result.token !== 'string' || result.token.length !== 32 || !cursorPattern.test(result.token) ||
             !Array.isArray(result.attachments) || result.attachments.length < 1 || result.attachments.length > maxGalleryFiles) {
           return { status: 'unavailable' };
         }
         try {
           const seen = new Set();
+          const single = result.single === true && result.attachments.length === 1;
           const attachments = result.attachments.map(({ attachmentId, name, bytes, mediaType }) => {
+            const generic = single && mediaType === 'application/octet-stream';
             if (typeof attachmentId !== 'string' || attachmentId.length !== 64 || !profilePattern.test(attachmentId) || seen.has(attachmentId) ||
                 typeof name !== 'string' || /\p{Bidi_Control}/u.test(name) || !Number.isSafeInteger(bytes) || bytes <= 0 ||
-                !(attachmentPreviewMedia.includes(mediaType) || isFriendsVideoMedia(mediaType))) throw new Error('Invalid Paw gallery item');
+                !(generic || attachmentPreviewMedia.includes(mediaType) || isFriendsVideoMedia(mediaType))) throw new Error('Invalid Paw gallery item');
             seen.add(attachmentId);
-            const kind = isFriendsVideoMedia(mediaType) ? 'video' : 'image';
+            const kind = generic ? 'file' : isFriendsVideoMedia(mediaType) ? 'video' : 'image';
             projectHistoryAttachment({ name, bytes, mediaType, kind });
             return { attachmentId, name, bytes, mediaType };
           });
-          return { status: 'selected', draftToken: result.token, attachments };
+          return { status: 'selected', draftToken: result.token, attachments, ...(single && { single: true }) };
         } catch { return { status: 'unavailable' }; }
       }
       const terminal = action === 'send' ? 'queued' : action === 'get' ? 'none' : 'cancelled';

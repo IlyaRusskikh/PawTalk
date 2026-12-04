@@ -95,6 +95,38 @@ contextBridge.exposeInMainWorld('desktop', {
   queueFriendsAttachment: input => ipcRenderer.invoke('friends-attachment-queue', input),
   getFriendsGalleryDraft: input => ipcRenderer.invoke('friends-gallery-get', input),
   selectFriendsGallery: input => ipcRenderer.invoke('friends-gallery-select', input),
+  pasteFriendsGallery: async input => {
+    if (!input || typeof input !== 'object' || Array.isArray(input)) return { status: 'unavailable' };
+    const hasDraft = Object.hasOwn(input, 'draftToken');
+    const fields = ['peerId', 'token', 'files', ...(hasDraft ? ['draftToken'] : [])];
+    if (Reflect.ownKeys(input).length !== fields.length || !fields.every(field => Object.hasOwn(input, field))) {
+      return { status: 'unavailable' };
+    }
+    const { peerId, token, draftToken, files } = input;
+    if (typeof peerId !== 'string' || peerId.length !== 64 || !/^[a-f0-9]{64}$/.test(peerId) ||
+        typeof token !== 'string' || token.length !== 32 || !/^[a-f0-9]{32}$/.test(token) ||
+        (hasDraft && (typeof draftToken !== 'string' || draftToken.length !== 32 || !/^[a-f0-9]{32}$/.test(draftToken)))) {
+      return { status: 'unavailable' };
+    }
+    if (!Array.isArray(files) || files.length < 1 || files.length > 10) return { status: 'unavailable' };
+    if (Reflect.ownKeys(files).length !== files.length + 1) return { status: 'unavailable' };
+    let total = 0;
+    const selected = [];
+    for (const file of files) {
+      if (!file || typeof file !== 'object' || Reflect.ownKeys(file).length !== 2 ||
+          !Object.hasOwn(file, 'name') || !Object.hasOwn(file, 'bytes')) return { status: 'unavailable' };
+      const { name, bytes } = file;
+      if (!(bytes instanceof Uint8Array) || !(bytes.buffer instanceof ArrayBuffer) ||
+          bytes.byteOffset !== 0 || bytes.byteLength !== bytes.buffer.byteLength ||
+          bytes.byteLength === 0 || typeof name !== 'string' || name.length > 255 || !name.isWellFormed() ||
+          name.trim().length === 0 || name === '.' || name === '..' || /[<>:"/\\|?*\x00-\x1f\x7f\p{Bidi_Control}]/u.test(name) ||
+          new TextEncoder().encode(name).byteLength > 255) return { status: 'unavailable' };
+      total += bytes.byteLength;
+      if (total > 16 * 1024 * 1024) return { status: 'unavailable' };
+      selected.push({ name, bytes });
+    }
+    return ipcRenderer.invoke('friends-gallery-paste', { peerId, token, ...(hasDraft && { draftToken }), files: selected });
+  },
   removeFriendsGalleryAttachment: input => ipcRenderer.invoke('friends-gallery-remove', input),
   cancelFriendsGallery: input => ipcRenderer.invoke('friends-gallery-cancel', input),
   sendFriendsGallery: input => ipcRenderer.invoke('friends-gallery-send', input),

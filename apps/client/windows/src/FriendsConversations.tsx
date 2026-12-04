@@ -1724,6 +1724,15 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
     }
   };
 
+  const pasteGallery: NonNullable<FriendsGalleryAccess['paste']> = async input => {
+    const current = () => open && mounted.current && !document.hidden && document.hasFocus() &&
+      liveView.current?.kind === 'conversation' && liveView.current.status === 'ready' && liveView.current.canSendGallery &&
+      !liveView.current.temporaryTextOnly && liveView.current.peerId === input.peerId && liveView.current.attachmentToken === input.token;
+    if (!gallery?.paste || galleryPicker.current || !current()) return { status: 'unavailable' };
+    const result = await gallery.paste(input);
+    return current() ? result : { status: 'locked' };
+  };
+
   const queueVoice = window.desktop?.queueFriendsVoice;
   async function queueCurrentVoice(input: Parameters<NonNullable<typeof queueVoice>>[0]): Promise<FriendsAttachmentQueueResult> {
     if (!queueVoice || !open || view?.kind !== 'conversation' || view.status !== 'ready' ||
@@ -2844,7 +2853,8 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
             } : undefined}
             queueAttachment={!view.temporaryTextOnly && queueAttachment && open ? queueCurrentAttachment : undefined}
             attachmentToken={view.temporaryTextOnly ? undefined : view.attachmentToken}
-            gallery={view.status === 'ready' && !view.temporaryTextOnly && view.canSendGallery && gallery ? { ...gallery, select: selectGallery } : undefined}
+            gallery={view.status === 'ready' && !view.temporaryTextOnly && view.canSendGallery && gallery
+              ? { ...gallery, select: selectGallery, ...(gallery.paste && { paste: pasteGallery }) } : undefined}
             queueVoice={!view.temporaryTextOnly && queueVoice && open && view.status === 'ready' ? queueCurrentVoice : undefined}
             prepareLinkPreview={view.status === 'ready' ? window.desktop?.prepareFriendsLinkPreview : undefined}
             createInteractive={canCreateInteractive ? openInteractiveEditor : undefined}

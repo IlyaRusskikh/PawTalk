@@ -1955,6 +1955,54 @@ test('protected gallery selection rehydrates after the native picker blurs and r
   assert.equal(closed.length, 9, 'switching conversations closes all selected handles');
 });
 
+test('pasted review survives a same-conversation refresh and sends one file without consuming the text draft', async t => {
+  const setup = conversationFixture(t);
+  const contact = setup.peer();
+  await setup.setFriend(contact, 40);
+  const draft = gallery.createFriendsGalleryDraft({
+    pickSources: () => assert.fail('pasting must not use a file chooser'),
+    openSelectedFile: () => assert.fail('pasting must not open paths'),
+  });
+  let live = true;
+  const document = { document: {}, window: {}, confirm: () => live };
+  const queueSelected = t.mock.fn(async input => {
+    assert.equal(input.selections.length, 1);
+    assert.equal(input.selections[0].originalName, 'text.txt');
+    assert.equal(input.consumeDraftFriendSinceMs, undefined);
+    return input.storage.transaction(async () => ({ status: 'queued' }));
+  });
+  const service = setup.start({ fileOutbox: { authorizeLocal: async () => ({
+    deviceId: id('8'), originAuthorization: id('f'), requireCurrent: () => true,
+  }) } }, {
+    pickSource: () => assert.fail('pasting must not open a picker'),
+    queue: () => assert.fail('use the staged handle'),
+    queueGallery: () => assert.fail('a single attachment is not a gallery'),
+    queueSelected, galleryDraft: draft, directory: id => 'media for ' + id,
+  });
+  const open = await service.conversation({ peerId: contact.id });
+  const caption = 'Text stays as a draft';
+  assert.deepEqual(await service.saveConversationDraft({ peerId: contact.id, token: open.draftToken, text: caption }), { status: 'saved' });
+  const audience = { peerId: contact.id, token: open.attachmentToken };
+  const files = [{ name: 'text.txt', bytes: Uint8Array.of(1, 2, 3) }];
+  const staged = await service.galleryAction('paste', { ...audience, files }, document);
+  assert.equal(staged.single, true);
+  assert.equal(queueSelected.mock.callCount(), 0);
+  const reopened = await service.conversation({ peerId: contact.id });
+  const next = { ...audience, token: reopened.attachmentToken };
+  assert.notEqual(next.token, audience.token);
+  assert.deepEqual(await service.galleryAction('get', next, document), staged);
+  const send = { ...next, draftToken: staged.token, caption: '' };
+  assert.deepEqual(await service.galleryAction('send', { ...send, token: audience.token }, document), { status: 'unavailable' });
+  assert.deepEqual(await service.galleryAction('send', send, { ...document, document: {} }), { status: 'unavailable' });
+  assert.deepEqual(await service.galleryAction('send', { ...send, caption }, document), { status: 'unavailable' });
+  live = false;
+  assert.deepEqual(await service.galleryAction('send', send, document), { status: 'locked' });
+  live = true;
+  assert.deepEqual(await service.galleryAction('send', send, document), { status: 'queued' });
+  assert.equal(queueSelected.mock.callCount(), 1);
+  assert.equal((await service.conversation({ peerId: contact.id })).draft, caption);
+});
+
 test('one saved active Friends draft can prepare a literal link quote and editing cancels its pending result', async t => {
   const setup = conversationFixture(t);
   const contact = setup.peer();

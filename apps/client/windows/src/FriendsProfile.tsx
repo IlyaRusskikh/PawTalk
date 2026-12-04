@@ -89,7 +89,7 @@ export function getFriendsProfileAccess(): FriendsProfileAccess | null {
     listFriendsAlternateDevices, requestFriendsAlternateDevice, listFriendsAlternateInvitations, acceptFriendsAlternateInvitation,
     listFriendsAlternateSendTarget, sendFriendsAlternateText, listFriendsStandbySendTarget, sendFriendsStandbyText,
     readFriendsRelayDiagnostics,
-    getFriendsGalleryDraft, selectFriendsGallery, removeFriendsGalleryAttachment, cancelFriendsGallery, sendFriendsGallery, closeFriendsGalleryAudience,
+    getFriendsGalleryDraft, selectFriendsGallery, pasteFriendsGallery, removeFriendsGalleryAttachment, cancelFriendsGallery, sendFriendsGallery, closeFriendsGalleryAudience,
     readFriendsConversationUpdates, searchFriendsHistory, removeFriendsHistoryMessage,
     clearFriendsHistory, setFriendsMessageBookmark, listFriendsMessageBookmarks,
     onFriendsDirectoryChanged, getFriendsNotificationPreferences, setFriendsNotificationPreferences,
@@ -171,7 +171,7 @@ export function getFriendsProfileAccess(): FriendsProfileAccess | null {
           search: searchFriendsHistory, removeMessage: removeFriendsHistoryMessage, clearHistory: clearFriendsHistory,
           copyText: copyFriendsMessageText, saveAttachment: saveFriendsAttachment, queueAttachment: queueFriendsAttachment,
           gallery: getFriendsGalleryDraft && selectFriendsGallery && removeFriendsGalleryAttachment && cancelFriendsGallery && sendFriendsGallery
-            ? { get: getFriendsGalleryDraft, select: selectFriendsGallery, remove: removeFriendsGalleryAttachment,
+            ? { get: getFriendsGalleryDraft, select: selectFriendsGallery, paste: pasteFriendsGallery, remove: removeFriendsGalleryAttachment,
               cancel: cancelFriendsGallery, send: sendFriendsGallery, close: closeFriendsGalleryAudience, onChanged: onFriendsDirectoryChanged } : undefined,
           actOnInteractiveMessage: actOnFriendsInteractiveMessage,
           createInteractiveMessage: createFriendsInteractiveMessage,

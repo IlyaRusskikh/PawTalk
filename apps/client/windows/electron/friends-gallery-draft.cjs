@@ -1,9 +1,11 @@
 'use strict';
 
-const { randomBytes } = require('node:crypto');
+const { createHash, randomBytes } = require('node:crypto');
 const path = require('node:path');
 const { maxFileBytes } = require('./friends-file-crypto.cjs');
 const { maxGalleryFiles } = require('./friends-media-publication.cjs');
+const { maxFriendsClipboardBytes, readFriendsClipboardFiles } = require('../../../../shared/friends-clipboard.mjs');
+const { openFriendsClipboardFile } = require('./dm-outgoing-file-intent.cjs');
 
 const scopeFields = ['window', 'document', 'generation', 'profileId', 'peerId', 'friendSinceMs', 'pairRevision'];
 const imageTypes = new Set(['image/png', 'image/jpeg', 'image/webp']);
@@ -32,12 +34,13 @@ function current(scope, foreground = true) {
   } catch { return false; }
 }
 
-function metadata(selected) {
+function metadata(selected, allowGeneric) {
   const { originalName: name, plaintextBytes: bytes, kind, mediaType } = selected ?? {};
   if (typeof selected?.close !== 'function' || typeof selected.verify !== 'function' ||
       typeof selected.source?.stat !== 'function' || typeof selected.source?.read !== 'function' ||
       !positive(bytes) || bytes > maxFileBytes ||
-      !(kind === 'image' && imageTypes.has(mediaType) || kind === 'video' && videoTypes.has(mediaType)) ||
+      !(kind === 'image' && imageTypes.has(mediaType) || kind === 'video' && videoTypes.has(mediaType) ||
+        allowGeneric && kind === 'file' && mediaType === 'application/octet-stream') ||
       typeof name !== 'string' || name.trim().length === 0 || name === '.' || name === '..' ||
       /[\/\\\x00-\x1f\x7f\p{Bidi_Control}]/u.test(name) || Buffer.byteLength(name) > 255 ||
       Buffer.from(name, 'utf8').toString('utf8') !== name) throw new Error('Invalid Paw gallery file');
@@ -60,7 +63,9 @@ function createFriendsGalleryDraft({ pickSources, openSelectedFile }) {
   let lifetime = {};
 
   function project(group) {
-    return Object.freeze({ status: 'selected', token: group.token, attachments: Object.freeze(group.entries.map(entry => entry.metadata)) });
+    const single = group.entries.length === 1 && group.entries[0].pasted;
+    return Object.freeze({ status: 'selected', token: group.token,
+      attachments: Object.freeze(group.entries.map(entry => entry.metadata)), ...(single && { single: true }) });
   }
 
   async function retire(group) {
@@ -91,7 +96,7 @@ function createFriendsGalleryDraft({ pickSources, openSelectedFile }) {
     return group.inUse ? busy : project(group);
   }
 
-  async function select(input, token) {
+  async function select(input, token, pasted) {
     const scope = readScope(input);
     if (!current(scope)) return locked;
     if (picker || draft?.inUse) return busy;
@@ -100,6 +105,7 @@ function createFriendsGalleryDraft({ pickSources, openSelectedFile }) {
     const previous = draft;
     if (previous ? !owns(previous, scope, token) : token !== undefined) return unavailable;
     if (previous?.entries.length === maxGalleryFiles) return unavailable;
+    if (previous?.entries.some(entry => entry.selected.kind === 'file')) return unavailable;
     if (!current(scope)) return locked;
     const controller = new AbortController();
     const operation = { controller, scope };
@@ -111,19 +117,29 @@ function createFriendsGalleryDraft({ pickSources, openSelectedFile }) {
     let keep = false;
     try {
       check();
-      const files = await pickSources({ signal });
+      const files = pasted === undefined ? await pickSources({ signal }) : readFriendsClipboardFiles(pasted);
       check();
-      if (files === null) return cancelled;
-      if (!Array.isArray(files) || files.length < 1 || files.length + (previous?.entries.length ?? 0) > maxGalleryFiles ||
-          Array.from(files).some(file => typeof file !== 'string' || file.includes('\0') || !path.isAbsolute(file)) ||
-          new Set(files).size !== files.length) return unavailable;
+      if (files === null) return pasted === undefined ? cancelled : unavailable;
+      if (!Array.isArray(files) || files.length < 1 || files.length + (previous?.entries.length ?? 0) > maxGalleryFiles) return unavailable;
+      if (pasted === undefined) {
+        if (Array.from(files).some(file => typeof file !== 'string' || file.includes('\0') || !path.isAbsolute(file)) ||
+            new Set(files).size !== files.length) return unavailable;
+      } else {
+        const retained = previous?.entries.reduce((bytes, entry) => bytes + (entry.pasted ? entry.metadata.bytes : 0), 0) ?? 0;
+        if (files.reduce((total, file) => total + file.bytes.byteLength, retained) > maxFriendsClipboardBytes) return unavailable;
+      }
+      const allowGeneric = pasted !== undefined && !previous && files.length === 1;
+      const priorClipboardKeys = pasted && new Set(previous?.entries.filter(entry => entry.pasted).map(entry => entry.clipboardKey));
       for (const file of files) {
         check();
-        const selected = await openSelectedFile(file, check);
-        const entry = { selected, metadata: undefined };
+        const clipboardKey = priorClipboardKeys && JSON.stringify([file.name, createHash('sha256').update(file.bytes).digest('hex')]);
+        if (clipboardKey && priorClipboardKeys.has(clipboardKey)) return unavailable;
+        if (clipboardKey) priorClipboardKeys.add(clipboardKey);
+        const selected = pasted === undefined ? await openSelectedFile(file, check) : openFriendsClipboardFile(file);
+        const entry = { selected, metadata: undefined, pasted: pasted !== undefined, clipboardKey };
         opened.push(entry);
         check();
-        entry.metadata = metadata(selected);
+        entry.metadata = metadata(selected, allowGeneric);
       }
       check();
       if (previous) {
@@ -170,7 +186,7 @@ function createFriendsGalleryDraft({ pickSources, openSelectedFile }) {
     const scope = readScope(input);
     if (!current(scope)) return locked;
     const group = draft;
-    if (!owns(group, scope, token) || group.entries.length < 2 || typeof work !== 'function') return unavailable;
+    if (!owns(group, scope, token) || (group.entries.length < 2 && !group.entries[0]?.pasted) || typeof work !== 'function') return unavailable;
     if (picker || group.inUse) return busy;
     const activeLifetime = lifetime;
     group.inUse = true;
@@ -190,7 +206,9 @@ function createFriendsGalleryDraft({ pickSources, openSelectedFile }) {
     finally { group.inUse = false; }
   }
 
-  return Object.freeze({ snapshot, select, remove: (scope, token, attachmentId) => change(scope, token, attachmentId, false),
+  return Object.freeze({ snapshot, select: (scope, token) => select(scope, token),
+    paste: (scope, token, files) => select(scope, token, files),
+    remove: (scope, token, attachmentId) => change(scope, token, attachmentId, false),
     cancel: (scope, token) => change(scope, token, undefined, true), withSources, clear });
 }
 
