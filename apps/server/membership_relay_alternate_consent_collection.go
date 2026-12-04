@@ -173,38 +173,3 @@ func loadAlternateConsentCollectionForOffer(ctx context.Context, tx *sql.Tx, sco
 	}
 	return row, nil
 }
-
-// The caller has already authenticated the retained device and checked the
-// original anchor in this writer snapshot. Reset only the expired half
-// sealed by this invitation, and let the caller replace the ticket atomically.
-func (mailbox relayDeviceMailbox) clearExpiredAlternateConsentHalf(ctx context.Context, tx *sql.Tx, now time.Time,
-	row relaySiblingCollection,
-) error {
-	scope := mailbox.gate.authority.scope
-	offer, err := loadRelayDirectConsentOfferByDigest(ctx, tx, scope, row.OfferDigest)
-	if err != nil {
-		return errRelayDirectRouteDenied
-	}
-	sealed, err := loadAlternateConsentCollectionForOffer(ctx, tx, scope, offer)
-	if err != nil || !sameSiblingCollection(sealed, row) {
-		return errRelayDirectRouteDenied
-	}
-	terms := offer.Terms
-	policy := mailbox.directConsent.limits
-	digest, err := terms.digest(policy.policy)
-	if err != nil || digest != row.OfferDigest || terms.fence != 0 || terms.route.ExpectedRevisions != [2]int64{} ||
-		terms.challengeExpires > now.UnixMilli() {
-		return errRelayDirectRouteDenied
-	}
-	pair := terms.pair()
-	record, err := loadRelayDirectConsent(ctx, tx, pair)
-	if err != nil || record.fence != 0 || record.revocation != "" || (record.confirmations != 1 && record.confirmations != 2) ||
-		record.digest != digest || record.challenge != terms.challenge || record.challengeEnds != terms.challengeExpires {
-		return errRelayDirectRouteDenied
-	}
-	permissions, err := loadDirectRoutePair(ctx, tx, scope, directRoutePairAddresses(pair.first, pair.second))
-	if err != nil || permissions != [2]relayDirectRoutePermission{} {
-		return errRelayDirectRouteDenied
-	}
-	return saveRelayDirectConsent(ctx, tx, pair, relayDirectConsentRecord{}, true, policy.maxPairs)
-}

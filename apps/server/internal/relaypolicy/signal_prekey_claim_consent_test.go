@@ -107,6 +107,49 @@ func TestRelayConsentAndFriendSignalPreKeyClaimsShareOnlyOneOrdinaryPool(t *test
 	empty(result, err)
 }
 
+func TestExpiredConsentPreKeyDoesNotConsumeReplacementFromOrdinaryPool(t *testing.T) {
+	f := newSignalPreKeyClaimFixture(t)
+	expires := f.now.Add(time.Minute)
+	expiredPair := f.publish(t, f.claim.RecipientDeviceID, f.claim.RecipientRosterHead, 1, expires)
+	freshPair := f.publish(t, f.claim.RecipientDeviceID, f.claim.RecipientRosterHead, 2, expires.Add(time.Minute))
+	claim := ConsentSignalPreKeyClaim{
+		ConsentDigest: strings.Repeat("8", 64), AttemptID: strings.Repeat("9", 64),
+		RequesterID: f.claim.RequesterID, RequesterDeviceID: f.claim.RequesterDeviceID,
+		RequesterGrantID: f.claim.RequesterGrantID, RequesterRosterHead: strings.Repeat("a", 64),
+		RecipientID: f.claim.RecipientID, RecipientDeviceID: f.claim.RecipientDeviceID,
+		RecipientGrantID: f.issue.IssuerGrantID, RecipientRosterHead: f.claim.RecipientRosterHead,
+		ConsentExpiresAtMS: f.now.Add(5 * time.Minute).UnixMilli(),
+	}
+	take := func(at time.Time, input ConsentSignalPreKeyClaim) (ClaimedSignalPreKey, error) {
+		t.Helper()
+		var result ClaimedSignalPreKey
+		err := grantTxn(t.Context(), f.db, func(tx *sql.Tx) error {
+			var err error
+			result, err = ClaimConsentSignalPreKey(t.Context(), tx, f.scope, at, input)
+			return err
+		})
+		return result, err
+	}
+	result, err := take(f.now, claim)
+	if err != nil || !result.Inserted || result.Publication != expiredPair {
+		t.Fatalf("initial claim = %+v, %v", result, err)
+	}
+	result, err = take(expires, claim)
+	if err != nil || result.Inserted || result.Publication != (SignalPreKeyPublication{}) {
+		t.Fatalf("retry at expiry disclosed or consumed a key: %+v, %v", result, err)
+	}
+	changedAttempt := claim
+	changedAttempt.AttemptID = strings.Repeat("c", 64)
+	if result, err := take(expires, changedAttempt); result != (ClaimedSignalPreKey{}) || !errors.Is(err, ErrSignalPreKeyDenied) {
+		t.Fatalf("another attempt on the same consent was not denied: %+v, %v", result, err)
+	}
+	changedAttempt.ConsentDigest = strings.Repeat("d", 64)
+	result, err = take(expires, changedAttempt)
+	if err != nil || !result.Inserted || result.Publication != freshPair {
+		t.Fatalf("fresh consent did not claim the unused ordinary key: %+v, %v", result, err)
+	}
+}
+
 func TestRelayFriendPreKeyClaimReadsLegacyVolumeWithoutConsentClaims(t *testing.T) {
 	f := newSignalPreKeyClaimFixture(t)
 	if _, err := f.db.ExecContext(t.Context(), "DROP TABLE main.relay_consent_signal_prekey_claims; DROP TABLE main.relay_own_device_signal_prekey_claims"); err != nil {

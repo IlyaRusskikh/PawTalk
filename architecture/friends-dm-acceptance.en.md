@@ -196,4 +196,6 @@ The native x64 prototype repeated the fresh-start process-kill test with direct 
 
 For temporary rooms, both devices on the same Friends profile must enter with independent grants and explicitly approve synchronization with each other. The isolated Windows Electron and Go Relay runs exercised both confirmations and a native encrypted transfer. A separate three-device run verified that a message awaiting an ordinary one-time prekey appears once in SQLCipher history, survives reopen, and keeps its ID when delivery to two devices begins. The run used independently admitted test devices and a loopback Relay. Verification of the installed client remains open.
 
+When a linked-device delivery proposal expires after a single confirmation, the temporary Relay can issue a fresh ticket for the same addressed attempt while the original anchor and the three independent enrollments are still current. Both participants confirm the new offer. The addressed client asks for approval again even if it lost the response to accepting the previous ticket. HTTPS tests cover expiration after either participant's vote and rejection of the old ticket and offer.
+
 Production dependencies, PR, merge, tags and publication each retain their existing approval boundary. Test artifacts and raw logs stay in local work records.

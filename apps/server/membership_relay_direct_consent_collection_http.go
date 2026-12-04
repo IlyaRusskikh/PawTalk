@@ -286,13 +286,12 @@ func (mailbox relayDeviceMailbox) retireUnconfirmedSiblingCollection(ctx context
 		return errRelayDirectRouteDenied
 	}
 	if err := checkPendingSiblingCollection(ctx, tx, scope, now, row); err != nil {
-		// Ordinary sibling consent still uses its exact replacement digest.
-		// An explicit alternate retry can reset only its own sealed half in
-		// this same mutation, after requestSiblingCollection checked the origin.
-		if !row.Alternate {
+		// The collection request has already revalidated the same anchor and
+		// enrollment witnesses. Only this offer's expired vote can be cleared.
+		if !row.Alternate && (row.TemporaryWitnesses == nil || mailbox.temporarySiblingStore() == nil) {
 			return errRelayDirectRouteDenied
 		}
-		if err := mailbox.clearExpiredAlternateConsentHalf(ctx, tx, now, row); err != nil {
+		if err := mailbox.clearExpiredCollectionHalf(ctx, tx, now, row); err != nil {
 			return err
 		}
 	}
@@ -305,6 +304,42 @@ func (mailbox relayDeviceMailbox) retireUnconfirmedSiblingCollection(ctx context
 	result, err = tx.ExecContext(ctx, `DELETE FROM main.relay_sibling_consent_collections
 		WHERE relay_id=? AND generation_id=? AND attempt_id=?`, scope.RelayID, scope.GenerationID, row.AttemptID)
 	return relaySiblingCollectionWrite(result, err)
+}
+
+func (mailbox relayDeviceMailbox) clearExpiredCollectionHalf(ctx context.Context, tx *sql.Tx, now time.Time,
+	row relaySiblingCollection,
+) error {
+	scope := mailbox.gate.authority.scope
+	offer, err := loadRelayDirectConsentOfferByDigest(ctx, tx, scope, row.OfferDigest)
+	if err != nil {
+		return errRelayDirectRouteDenied
+	}
+	if row.Alternate {
+		sealed, err := loadAlternateConsentCollectionForOffer(ctx, tx, scope, offer)
+		if err != nil || !sameSiblingCollection(sealed, row) {
+			return errRelayDirectRouteDenied
+		}
+	} else if err := mailbox.verifyTemporarySiblingOffer(ctx, tx, now, offer); err != nil {
+		return err
+	}
+	terms := offer.Terms
+	policy := mailbox.directConsent.limits
+	digest, err := terms.digest(policy.policy)
+	if err != nil || digest != row.OfferDigest || terms.fence != 0 || terms.route.ExpectedRevisions != [2]int64{} ||
+		terms.challengeExpires > now.UnixMilli() {
+		return errRelayDirectRouteDenied
+	}
+	pair := terms.pair()
+	record, err := loadRelayDirectConsent(ctx, tx, pair)
+	if err != nil || record.fence != 0 || record.revocation != "" || (record.confirmations != 1 && record.confirmations != 2) ||
+		record.digest != digest || record.challenge != terms.challenge || record.challengeEnds != terms.challengeExpires {
+		return errRelayDirectRouteDenied
+	}
+	permissions, err := loadDirectRoutePair(ctx, tx, scope, directRoutePairAddresses(pair.first, pair.second))
+	if err != nil || permissions != [2]relayDirectRoutePermission{} {
+		return errRelayDirectRouteDenied
+	}
+	return saveRelayDirectConsent(ctx, tx, pair, relayDirectConsentRecord{}, true, policy.maxPairs)
 }
 
 func (mailbox relayDeviceMailbox) listSiblingInvitations(ctx context.Context, tx *sql.Tx, now time.Time,

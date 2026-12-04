@@ -20,18 +20,23 @@ import (
 )
 
 func TestTemporarySiblingConsentRequiresExactIndependentEnrollmentHTTPS(t *testing.T) {
-	t.Run("established", func(t *testing.T) { testTemporarySiblingConsentHTTPS(t, false, false, "") })
-	t.Run("anchor-lost-between-votes", func(t *testing.T) { testTemporarySiblingConsentHTTPS(t, true, false, "") })
-	t.Run("alternate", func(t *testing.T) { testTemporarySiblingConsentHTTPS(t, false, true, "") })
+	t.Run("established", func(t *testing.T) { testTemporarySiblingConsentHTTPS(t, false, false, "", "") })
+	t.Run("anchor-lost-between-votes", func(t *testing.T) { testTemporarySiblingConsentHTTPS(t, true, false, "", "") })
+	t.Run("alternate", func(t *testing.T) { testTemporarySiblingConsentHTTPS(t, false, true, "", "") })
+	t.Run("expired-retained-vote", func(t *testing.T) { testTemporarySiblingConsentHTTPS(t, false, false, "retained", "") })
+	t.Run("expired-sibling-vote", func(t *testing.T) { testTemporarySiblingConsentHTTPS(t, false, false, "sibling", "") })
 }
 
 func TestTemporarySiblingTextNativeElectronHTTPS(t *testing.T) {
-	testTemporarySiblingConsentHTTPS(t, false, false, nativeRelayElectron(t))
+	testTemporarySiblingConsentHTTPS(t, false, false, "", nativeRelayElectron(t))
 }
 
-func testTemporarySiblingConsentHTTPS(t *testing.T, revokeBeforeCommit, alternate bool, electron string) {
+func testTemporarySiblingConsentHTTPS(t *testing.T, revokeBeforeCommit, alternate bool, expireVote, electron string) {
 	t.Helper()
 	timeout := 30 * time.Second
+	if expireVote != "" {
+		timeout = time.Minute
+	}
 	if electron != "" {
 		timeout = 105 * time.Second
 	}
@@ -170,7 +175,11 @@ func testTemporarySiblingConsentHTTPS(t *testing.T, revokeBeforeCommit, alternat
 	}
 	send := func(peer *relayAttachmentHTTPTestPeer, packet map[string]any, status int, result any) http.Header {
 		t.Helper()
-		return readRelayAttachmentHTTPTestResponse(t, peer.post(t, ctx, packet), status, result)
+		response := peer.post(t, ctx, packet)
+		if response.StatusCode != status {
+			t.Logf("%s did not return the expected status", packet["op"])
+		}
+		return readRelayAttachmentHTTPTestResponse(t, response, status, result)
 	}
 	openMailbox := func(actor relayDirectRoutePairParticipant, paw ed25519.PrivateKey, proof relayRosterProof, publish bool) *relayAttachmentHTTPTestPeer {
 		t.Helper()
@@ -279,7 +288,11 @@ func testTemporarySiblingConsentHTTPS(t *testing.T, revokeBeforeCommit, alternat
 	if len(listed.Items) != 1 || listed.Items[0].PeerDeviceID != retainedActor.Device.DeviceID {
 		t.Fatal("exact enrolled sibling did not receive its invitation")
 	}
-	var offer struct{ State, Digest string }
+	type readyView struct {
+		State string
+		relayDirectConsentIssueReply
+	}
+	var offer readyView
 	send(siblingPeer, map[string]any{"op": acceptOp, "attemptId": listed.Items[0].AttemptID,
 		"ticket": listed.Items[0].Ticket}, http.StatusOK, &offer)
 	if offer.State != "ready" || !validHexID(offer.Digest, 64) {
@@ -299,7 +312,58 @@ func testTemporarySiblingConsentHTTPS(t *testing.T, revokeBeforeCommit, alternat
 		discover["knownRevision"], discover["knownHead"] = 1, strings.Repeat("9", 64)
 		send(siblingPeer, discover, http.StatusForbidden, nil)
 	}
-	confirm(siblingPeer, confirmOp, offer.Digest, false)
+	if expireVote != "" {
+		oldVote := siblingPeer
+		if expireVote == "retained" {
+			oldVote = retainedPeer
+		}
+		confirm(oldVote, confirmOp, offer.Digest, false)
+		var before readyView
+		send(retainedPeer, invitation, http.StatusOK, &before)
+		if before.State != "ready" || before.Digest != offer.Digest {
+			t.Fatal("live vote lost its offer before the deadline")
+		}
+		deadline := time.NewTimer(time.Until(time.UnixMilli(offer.ChallengeExpiresAtMS)))
+		defer deadline.Stop()
+		select {
+		case <-deadline.C:
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+		// Expire the offer, independently of the connection credentials used
+		// for testing the old vote and the subsequent fresh proposal.
+		retainedPeer = openMailbox(retainedActor, retained.device, retainedProof, false)
+		siblingPeer = openMailbox(siblingActor, sibling, originalProof, false)
+		oldVote, other := siblingPeer, retainedPeer
+		if expireVote == "retained" {
+			oldVote, other = retainedPeer, siblingPeer
+		}
+		obsolete := offer.Digest
+		send(other, map[string]any{"op": confirmOp, "digest": obsolete}, http.StatusForbidden, nil)
+		var restarted relaySiblingCollectionReply
+		send(retainedPeer, invitation, http.StatusOK, &restarted)
+		if restarted.State != "pending" {
+			t.Fatal("expired single vote did not produce a new invitation")
+		}
+		var renewed struct{ Items []relaySiblingInvitation }
+		send(siblingPeer, map[string]any{"op": listOp}, http.StatusOK, &renewed)
+		if len(renewed.Items) != 1 || renewed.Items[0].AttemptID != listed.Items[0].AttemptID ||
+			renewed.Items[0].Ticket == listed.Items[0].Ticket {
+			t.Fatal("renewal must keep the addressed attempt and replace its ticket")
+		}
+		send(siblingPeer, map[string]any{"op": acceptOp, "attemptId": listed.Items[0].AttemptID,
+			"ticket": listed.Items[0].Ticket}, http.StatusForbidden, nil)
+		send(siblingPeer, map[string]any{"op": acceptOp, "attemptId": renewed.Items[0].AttemptID,
+			"ticket": renewed.Items[0].Ticket}, http.StatusOK, &offer)
+		if offer.State != "ready" || offer.Digest == obsolete {
+			t.Fatal("renewal reused the expired approval")
+		}
+		send(oldVote, map[string]any{"op": confirmOp, "digest": obsolete}, http.StatusForbidden, nil)
+		confirm(other, confirmOp, offer.Digest, false)
+		confirm(oldVote, confirmOp, offer.Digest, true)
+	} else {
+		confirm(siblingPeer, confirmOp, offer.Digest, false)
+	}
 	invalidate := map[string]any{"op": "invalidateDirectConsent", "digest": anchor.Digest, "requestId": strings.Repeat("8", 64)}
 	if revokeBeforeCommit {
 		send(originalPeer, invalidate, http.StatusOK, nil)
@@ -308,7 +372,9 @@ func testTemporarySiblingConsentHTTPS(t *testing.T, revokeBeforeCommit, alternat
 		send(siblingPeer, discover, http.StatusForbidden, nil)
 		return
 	}
-	confirm(retainedPeer, confirmOp, offer.Digest, true)
+	if expireVote == "" {
+		confirm(retainedPeer, confirmOp, offer.Digest, true)
+	}
 	var status relayDirectConsentHTTPStatus
 	send(siblingPeer, map[string]any{"op": "lookupDirectConsent", "digest": offer.Digest}, http.StatusOK, &status)
 	if !status.Active {

@@ -332,12 +332,12 @@ function createNativeTemporarySiblingConsent({ identity, devices, rosters, membe
       mailbox = await open();
       if (!mailbox) return null;
       const needsNotice = !journal || journal.expiresAtMs <= started;
-      const expiredOffer = !needsNotice && journal.offer && journal.offer.challengeExpiresAtMs <= started;
-      if (needsNotice || expiredOffer) {
+      const needsNewTicket = !needsNotice && (journal.offer?.challengeExpiresAtMs ?? journal.notice.expiresAtMs) <= started;
+      if (needsNotice || needsNewTicket) {
         const { items } = await mailbox.listSiblingConsentRequests(guard);
         const matches = items.filter(item => item.peerProfileId === peerProfileId &&
           (wantedPeer === undefined || item.peerDeviceId === wantedPeer) && item.expiresAtMs > started &&
-          (!expiredOffer || (item.peerDeviceId === journal.notice.peerDeviceId && item.attemptId === journal.notice.attemptId &&
+          (!needsNewTicket || (item.peerDeviceId === journal.notice.peerDeviceId && item.attemptId === journal.notice.attemptId &&
             item.ticket !== journal.notice.ticket)));
         if (matches.length > 1 || (needsNotice && matches.length !== 1)) return null;
         if (matches.length === 1) {

@@ -2838,6 +2838,20 @@ for (const mode of ['unseen roster', 'stale roster', 'device absent from stale r
   assert.equal(await adapter.collect({ ...input, withOwnSelection: undefined }), null);
   assert.equal(relay.seen.length, 0);
   assert.equal(await adapter.collect(input), null, 'lost accept response left no usable route');
+  const noticeOnlyRecovery = mode === 'stale roster';
+  if (noticeOnlyRecovery) {
+    now = notice.expiresAtMs;
+    const originalNotice = notice;
+    replacementPending = true;
+    for (const candidate of [{ ...originalNotice, expiresAtMs: now + 300 },
+      { ...originalNotice, attemptId: hexId('a'), ticket: hexId('8'), expiresAtMs: now + 300 }]) {
+      notice = candidate;
+      assert.equal(await adapter.collect(input, () => assert.fail('an unrelated ticket must not prompt for approval')), null);
+      assert.equal(acceptCount, 1);
+    }
+    notice = { ...originalNotice, ticket: hexId('8'), expiresAtMs: now + 300 };
+    offer = { ...offer, digest: hexId('9'), challengeExpiresAtMs: now + 300 };
+  }
   assert.equal(await adapter.collect(input, () => false), null, 'declined local approval left no usable route');
   assert.equal(relay.seen.some(event => event.op === 'confirmDirectConsent'), false);
   if (!cachedRoster) {
@@ -2847,7 +2861,7 @@ for (const mode of ['unseen roster', 'stale roster', 'device absent from stale r
     replacementPending = true;
   }
   assert.deepEqual(await adapter.collect(input, () => { approved = true; return true; }), { status: 'waiting' });
-  assert.equal(relay.seen.filter(event => event.op === 'listSiblingConsentRequests').length, cachedRoster ? 1 : 2);
+  assert.equal(relay.seen.filter(event => event.op === 'listSiblingConsentRequests').length, noticeOnlyRecovery ? 4 : cachedRoster ? 1 : 2);
   assert.equal(relay.seen.filter(event => event.op === 'getTemporarySiblingConsentRoster').length, 1);
   assert.equal(acceptCount, cachedRoster ? 2 : 3);
   active = true;
