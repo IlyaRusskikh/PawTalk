@@ -229,6 +229,8 @@ A byte audit of the archived `d132230` stock and QA Windows Client packages foun
 
 For `09504149`, the Windows Manager TUI installer was extracted without installation. All 77 shipped files matched the staging bytes. The extracted controller accepted a current Community plan and rejected missing recovery floors and an altered Server image receipt. Eight targeted native host tests passed. The current account could read SCM state. Service creation returned access denied, so the installed LocalSystem and service SID paths remain open.
 
+A local NSIS build from `f0983a72` also passed extraction for Windows Manager Desktop. All 153 extracted files matched the staged payload, including the renderer and the packaged Relay intake and journal code. The packaged host passed its protocol self-test, and Desktop started under the current account and closed through its maintenance pipe. The test did not install the package or exercise an elevated service.
+
 An isolated WSL2 guest ran Debian systemd as PID 1 and executed the exact `09504149` Linux Manager bootstrap in a transient system service. After a stopped recovery reset, Start and Restart left the target service inactive with no MainPID or change to its invocation ID. The cases covered a pending reset, an unqualified image and a test-qualified image with verified policy that still required the negotiated bridge. The guest verified the refusal on real systemd. Opening Relay through the negotiated bridge and installed Linux acceptance remain open.
 
 ## Systemd Community lifecycle and Windows media overlap
