@@ -9,6 +9,7 @@ const { readOutgoingHistoryRecord, addOutgoingHistoryTransfer, outgoingAcceptanc
   textRetryOriginKey, retryOriginNamespace, outgoingTextHistoryHasRetryCapacity,
   maxOutgoingHistoryRecordBytes } = require('./dm-outgoing-history.cjs');
 const { copyDMAddress } = require('./dm-message-delivery.cjs');
+const { isOutgoingTemporaryTextRetired } = require('./dm-temporary-text-packet.cjs');
 const { readTextChange, readTextMutation, maxTextMutationRevision } = require('./dm-text-mutation.cjs');
 const { readDMReadReceiptEvidenceFromTransaction } = require('./dm-read-receipt.cjs');
 const { readFriendsReadReceiptAuthorization } = require('./friends-read-receipt-preferences.cjs');
@@ -822,17 +823,21 @@ function openTransaction(connection, profileId) {
       const accepted = await read(stateKey('dm-outgoing-relay-accepted', acceptanceKey), 1, 1);
       if (accepted !== null && !accepted.equals(bookmarkMarker)) throw new Error('Invalid outgoing DM acceptance');
       const storageClass = accepted !== null && readOutgoingRelayStorage(await read(stateKey(outgoingRelayStorageNamespace, acceptanceKey), 1));
-      const dispatch = readMessageId && await readTextDispatch({
+      const state = {
         getState: (namespace, key) => read(stateKey(namespace, key), maxStateBytes),
-      }, address);
-      transfers.push({ expiresAtMs, delivered: receipt !== null, accepted: accepted !== null, storageClass, dispatch });
+      };
+      const dispatch = readMessageId && await readTextDispatch(state, address);
+      const retiredScope = Boolean(readMessageId && await isOutgoingTemporaryTextRetired(state, address));
+      transfers.push({ expiresAtMs, delivered: receipt !== null, accepted: accepted !== null, storageClass, dispatch, retiredScope });
     }
-    const live = transfers.some(item => item.dispatch !== 'retired' && nowMs < item.expiresAtMs);
+    const active = transfers.filter(item => !item.retiredScope);
+    const live = active.some(item => item.dispatch !== 'retired' && nowMs < item.expiresAtMs);
+    const retiredScope = active.length !== transfers.length;
     const safeTextExpiry = Boolean(readMessageId) && !live && transfers.every(item => !item.accepted &&
-      (item.dispatch === 'prepared' || item.dispatch === 'retired'));
+      !item.retiredScope && (item.dispatch === 'prepared' || item.dispatch === 'retired'));
     const projected = wasRead ? 'read' : delivered ? 'device-delivered' : readMessageId && !live
-      ? safeTextExpiry ? 'expired' : transfers.some(item => item.accepted) ? 'relay-accepted' : 'delivery-uncertain'
-      : projectOutgoingDelivery(transfers, nowMs);
+      ? safeTextExpiry ? 'expired' : !retiredScope && active.some(item => item.accepted) ? 'relay-accepted' : 'delivery-uncertain'
+      : projectOutgoingDelivery(active, nowMs);
     const classes = new Set(transfers.filter(item => item.accepted).map(item => item.storageClass));
     const storageClass = classes.size === 1 ? classes.values().next().value : undefined;
     return { delivered, projected, live, storageClass, safeTextExpiry: safeTextExpiry && !wasRead && !delivered };

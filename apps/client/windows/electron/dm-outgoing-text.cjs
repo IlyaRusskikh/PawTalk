@@ -8,6 +8,7 @@ const { encodeDMSharedPin } = require('./dm-shared-pin.cjs');
 const { readDMReplyReference } = require('./dm-reply-reference.cjs');
 const { FriendsPairStore } = require('./friends-pair-store.cjs');
 const { readTextDispatch, recordTextPrepared } = require('./dm-outgoing-history.cjs');
+const { isOutgoingTemporaryTextRetired } = require('./dm-temporary-text-packet.cjs');
 
 const namespace = 'dm-outgoing-text';
 const markerVersion = 1;
@@ -113,7 +114,8 @@ async function readPrepared(tx, storage, address, key, nowMs) {
   const staged = await readMarker(tx, key);
   if (!staged || staged.expiresAtMs <= nowMs || staged.revision !== await currentRevision(tx, storage, address, nowMs)) return null;
   if (staged.fileRecovery && !await currentFileRecovery(tx, address, staged.marker.toString('hex', 1, digestOffset), nowMs)) return null;
-  if (!staged.fileRecovery && !staged.textMutation && !staged.sharedPin && await readTextDispatch(tx, address) === 'retired') return null;
+  if (!staged.fileRecovery && !staged.textMutation && !staged.sharedPin &&
+      (await readTextDispatch(tx, address) === 'retired' || await isOutgoingTemporaryTextRetired(tx, address))) return null;
   const packet = await tx.getOutgoing(address);
   return packet ? { packet, staged } : null;
 }

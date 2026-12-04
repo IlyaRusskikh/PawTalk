@@ -2682,7 +2682,7 @@ function resolutionStorage(t, localProfileId, timeline = false, persisted = new 
   return storage;
 }
 
-test('explicit temporary sibling reactivation keeps the old protected route through approval and a pinned vote', async t => {
+test('explicit temporary sibling reactivation installs only the exact committed route, including after a lost reply', async t => {
   const peer = resolutionProfile(hexId('a'));
   const predecessor = hexId('b');
   const successor = hexId('c');
@@ -2694,6 +2694,9 @@ test('explicit temporary sibling reactivation keeps the old protected route thro
   let held = false;
   let advertised;
   let commit = false;
+  let loseReply = false;
+  let observedAt = nowMs;
+  let votes = 0;
   let lookupReceiveRevision = 12;
   const relay = await fixture(t, ({ op, ...body }, response, reply) => {
     assert.equal(held, false, 'Relay replies are never awaited while holding the local authority');
@@ -2710,6 +2713,8 @@ test('explicit temporary sibling reactivation keeps the old protected route thro
       case 'confirmTemporarySiblingReactivation':
         assert.deepEqual(body, { anchorDigest: predecessor, digest: successor, signature });
         voted = true;
+        votes++;
+        if (loseReply) { response.destroy(); break; }
         reply(response, 200, { committed: commit });
         break;
       case 'lookupDirectConsent':
@@ -2746,7 +2751,7 @@ test('explicit temporary sibling reactivation keeps the old protected route thro
     localDeviceId: deviceId, peerProfileId: peer.profileId, peerDeviceId: peer.deviceId };
   const scope = { origin: relay.origin, fingerprint, relayId, generationId, profileId, deviceId };
   const peerDevice = { rosterHead: peerRosterHead, deviceKey: hexId('8'), expiresAtMs: nowMs + 60_000 };
-  const control = createNativeTemporarySiblingReactivation({ clock: () => nowMs,
+  const createControl = () => createNativeTemporarySiblingReactivation({ clock: () => observedAt,
     devices: { async signTemporarySiblingReactivation({ offer, expected, reviewedDigest, withCurrent }) {
       assert.equal(held, false);
       assert.equal(expected.digest, predecessor);
@@ -2776,6 +2781,7 @@ test('explicit temporary sibling reactivation keeps the old protected route thro
         release: () => current.abort() };
     },
   });
+  const control = createControl();
   const snapshot = () => storage.transaction(tx => tx.getState('friends-temporary-sibling-route', profileId));
   const before = await snapshot();
   for (const header of [undefined, ['1', '1']]) {
@@ -2805,13 +2811,42 @@ test('explicit temporary sibling reactivation keeps the old protected route thro
   assert.deepEqual(await control.confirm(prepared, approve), { status: 'waiting' });
   assert.deepEqual(await snapshot(), before);
   assert.ok(await storage.transaction(tx => readTemporarySiblingReactivationRouteFromTransaction(tx, { ...input, nowMs })));
+  const otherRoute = { ...verified, peerDeviceId: hexId('f'), digest: hexId('1'), expiresAtMs: nowMs + 40_000 };
+  assert.equal(await storage.transaction(tx => saveTemporarySiblingRouteFromTransaction(tx, { storage, verified: otherRoute,
+    pair: { friendSinceMs, pairRevision: pair.revision }, nowMs })), true);
+  const whileWaiting = await snapshot();
+  assert.ok(await storage.transaction(tx => readTemporarySiblingReactivationRouteFromTransaction(tx, { ...input, nowMs })),
+    'admitting another device must retain the expired scope of a still-recoverable approval');
   commit = true;
   lookupReceiveRevision = 13;
   assert.equal(await control.confirm(prepared, approve), null, 'changed successor revision is not safe to report as committed');
+  assert.deepEqual(await snapshot(), whileWaiting);
   lookupReceiveRevision = 12;
-  assert.deepEqual(await control.confirm(prepared, approve), { status: 'committed', predecessor, digest: successor,
+  loseReply = true;
+  assert.equal(await control.confirm(prepared, approve), null);
+  assert.deepEqual(await snapshot(), whileWaiting, 'a lost vote reply cannot grant a route');
+  const votesBeforeResume = votes;
+  observedAt = challengeExpiresAtMs + 1;
+  const interrupted = { transaction: (work, beforeCommit) => storage.transaction(work, beforeCommit && (() => {
+    beforeCommit();
+    throw new Error('injected failure after the replacement writes');
+  })) };
+  assert.equal(await createControl().resume({ ...input, storage: interrupted }), null);
+  assert.deepEqual(await snapshot(), whileWaiting, 'a failed replacement keeps the prior protected snapshot');
+  assert.ok(await storage.transaction(tx => tx.getState('friends-temp-renewal-approval',
+    [profileId, deviceId, predecessor].join('.'))));
+  assert.deepEqual(await createControl().resume(input), { status: 'committed', predecessor, digest: successor,
     sendRevision: 10, receiveRevision: 12, expiresAtMs: routeExpiresAtMs });
-  assert.deepEqual(await snapshot(), before, 'even the verified successor does not install state here');
+  assert.equal(votes, votesBeforeResume, 'an expired challenge permits only an exact committed lookup');
+  const { routes } = JSON.parse((await snapshot()).toString('utf8'));
+  assert.equal(routes.length, 2);
+  assert.deepEqual(routes.find(route => route.digest === successor), { ...JSON.parse(before.toString('utf8')).routes[0], digest: successor, sendRevision: 10,
+    receiveRevision: 12, expiresAtMs: routeExpiresAtMs });
+  assert.deepEqual(routes.find(route => route.digest === otherRoute.digest),
+    JSON.parse(whileWaiting.toString('utf8')).routes.find(route => route.digest === otherRoute.digest));
+  assert.equal(await createControl().resume(input), null, 'the consumed approval cannot install twice');
+  assert.equal(await storage.transaction(tx => tx.getState('friends-temp-renewal-approval',
+    [profileId, deviceId, predecessor].join('.'))), null);
   const source = await pairs.readPair(profileId, peer.profileId);
   const closed = applyFriendshipEvent({ localProfileId: profileId, peerProfileId: peer.profileId, previous: source.pair,
     maximumRequests: 1, nowMs, event: { kind: 'block', actorProfileId: profileId, expectedRevision: pair.revision } }).nextState;

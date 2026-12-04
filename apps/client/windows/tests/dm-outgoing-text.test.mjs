@@ -12,6 +12,7 @@ import siblingState from '../electron/friends-sibling-bootstrap-state.cjs';
 import siblingAddress from '../electron/friends-sibling-bootstrap-id.cjs';
 import mutations from '../electron/dm-text-mutation.cjs';
 import mutationReceivers from '../electron/dm-text-mutation-receive.cjs';
+import temporaryText from '../electron/dm-temporary-text-packet.cjs';
 
 const { stageOutgoingDMText, readStagedOutgoingDMTextFromTransaction, listStagedOutgoingDMText } = outgoing;
 const { DMTransactionalState } = storage;
@@ -245,6 +246,45 @@ test('retained unstaged text appears locally without claiming a previously commi
   assert.equal(await reopened.transaction(tx => tx.prepareExpiredOutgoingTextRetry({ ...scope, friendSinceMs: 2 })), null);
   assert.equal(await reopened.transaction(tx => tx.prepareExpiredOutgoingTextRetry(scope)), scope.text);
   assert.deepEqual(await reopened.transaction(tx => tx.getOutgoing(address)), null);
+});
+
+test('a replaced temporary route retires exact staged packets without reporting them unsent or retryable', async t => {
+  const f = await fixture(t, { history: true });
+  const route = { localProfileId: address.senderProfileId, localDeviceId: address.senderDeviceId,
+    peerProfileId: address.recipientProfileId, peerDeviceId: address.recipientDeviceId, digest: id('8'),
+    temporaryRoom: { serverId: '4'.repeat(32), authorityId: id('5'), relayId: id('6'), generationId: id('7') },
+    sendRevision: 3, receiveRevision: 9 };
+  const { serverId, authorityId, relayId, generationId } = route.temporaryRoom;
+  const revisions = Buffer.alloc(16);
+  revisions.writeBigUInt64BE(3n);
+  revisions.writeBigUInt64BE(9n, 8);
+  const binding = Buffer.concat([Buffer.of(temporaryText.temporaryBindingType),
+    Buffer.from(address.senderDeviceId + address.recipientDeviceId + route.digest, 'hex'), revisions,
+    Buffer.from(serverId + authorityId + relayId + generationId, 'hex')]);
+  const scope = { ...historyScope, localDeviceId: address.senderDeviceId, messageId, friendSinceMs: 1, nowMs: expiresAtMs };
+  await f.stage();
+  await f.raw.transaction(async tx => {
+    await tx.putState(temporaryText.outgoingTextBindingNamespace, temporaryText.outgoingTextBindingKey(address), binding);
+    await historyCodec.retainTextRetryOrigin(tx, scope);
+    await temporaryText.retireOutgoingTemporaryTextScope(tx, { ...route, temporaryRoom: { ...route.temporaryRoom, generationId: id('9') } });
+  });
+  const delivery = store => store.transaction(tx => tx.readOutgoingHistoryDelivery(scope));
+  assert.deepEqual(await delivery(f.raw), { messageId, deliveryStatus: 'expired', canRetryText: true });
+  await assert.rejects(f.raw.transaction(async tx => {
+    await temporaryText.retireOutgoingTemporaryTextScope(tx, route);
+    throw new Error('injected route replacement rollback');
+  }), /injected route replacement rollback/);
+  assert.deepEqual(await delivery(f.raw), { messageId, deliveryStatus: 'expired', canRetryText: true });
+  await f.raw.transaction(tx => temporaryText.retireOutgoingTemporaryTextScope(tx, route));
+  const reopened = await f.reopen();
+  assert.deepEqual(await delivery(reopened), { messageId, deliveryStatus: 'delivery-uncertain' });
+  assert.equal(await reopened.transaction(tx => tx.prepareExpiredOutgoingTextRetry(scope)), null);
+  assert.equal(await reopened.transaction(tx => readStagedOutgoingDMTextFromTransaction(tx, { storage: reopened, address, nowMs: now })), null);
+  assert.deepEqual((await reopened.transaction(tx => tx.getOutgoing(address))).ciphertext, ciphertext);
+  await reopened.transaction(tx => tx.putState('dm-outgoing-relay-accepted', outgoingAcceptanceKey(address), Buffer.of(1)));
+  assert.deepEqual(await delivery(reopened), { messageId, deliveryStatus: 'delivery-uncertain' });
+  await reopened.transaction(tx => tx.markDelivered(address, id('5')));
+  assert.deepEqual(await delivery(reopened), { messageId, deliveryStatus: 'device-delivered' });
 });
 
 test('expired first Signal packet stays unknown across reopen and clock rollback until its exact receipt', async t => {

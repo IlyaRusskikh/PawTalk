@@ -22,7 +22,8 @@ const { readSiblingBootstrap, settleSiblingBootstrap, readSiblingBootstrapProgre
 const { listFriendsDirectRoutesFromTransaction } = require('./friends-consent-revocations.cjs');
 const { matchesSiblingConsent } = require('./friends-sibling-consent-intent-store.cjs');
 const { readStandbyPacketDigest, bindStandbyPacket, validStandbyDigest } = require('./dm-standby-packet.cjs');
-const { temporaryTextWireDigest } = require('./dm-temporary-text-packet.cjs');
+const { temporaryTextWireDigest, outgoingTextBindingNamespace: bindingNamespace, outgoingTextBindingKey: bindingKey,
+  temporaryBindingType, directRouteBindingBytes: routeBindingBytes, decodeOutgoingTemporaryTextBinding } = require('./dm-temporary-text-packet.cjs');
 const { temporarySiblingSignalState } = require('./friends-temporary-sibling-signal.cjs');
 
 const isId = value => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
@@ -31,10 +32,6 @@ const unavailable = Object.freeze({ status: 'unavailable' });
 const pendingDevices = Object.freeze({ status: 'waiting-for-devices' });
 const temporaryDevicesUnavailable = Object.freeze({ status: 'temporary-devices-unavailable' });
 const recoveryRequired = Object.freeze({ status: 'signal-recovery-required' });
-const bindingNamespace = 'dm-native-text-consent';
-const temporaryBindingType = 5;
-const routeBindingBytes = 113;
-const temporaryBindingBytes = routeBindingBytes + 16 + 3 * 32;
 const recipientSetNamespace = 'dm-native-text-recipients';
 const maxRecipientDevices = 10;
 
@@ -60,10 +57,6 @@ function readRouteBinding(input) {
     ? Object.freeze({ digest, sendRevision, receiveRevision }) : null;
 }
 
-function bindingKey(address) {
-  return [address.senderProfileId, address.recipientProfileId, address.envelopeId].join('.');
-}
-
 function encodeRouteBinding({ senderDeviceId, recipientDeviceId }, { digest, sendRevision, receiveRevision }, type = 1) {
   const bytes = Buffer.alloc(routeBindingBytes);
   bytes[0] = type;
@@ -80,16 +73,8 @@ function encodeTemporaryBinding(address, temporaryRoom, routeBinding) {
 }
 
 function readTemporaryBinding(address, raw) {
-  if (!Buffer.isBuffer(raw) || raw[0] !== temporaryBindingType) return null;
-  if (raw.length !== temporaryBindingBytes || raw.toString('hex', 1, 65) !== address.senderDeviceId + address.recipientDeviceId) {
-    throw new DirectOutboxAuthorityLost();
-  }
-  const routeBinding = readRouteBinding({ digest: raw.toString('hex', 65, 97),
-    sendRevision: Number(raw.readBigUInt64BE(97)), receiveRevision: Number(raw.readBigUInt64BE(105)) });
-  if (!routeBinding) throw new DirectOutboxAuthorityLost();
-  const temporaryRoom = readTemporaryIncomingRoom({ serverId: raw.toString('hex', routeBindingBytes, 129),
-    authorityId: raw.toString('hex', 129, 161), relayId: raw.toString('hex', 161, 193), generationId: raw.toString('hex', 193, temporaryBindingBytes) });
-  return Object.freeze({ temporaryRoom, routeBinding });
+  try { return decodeOutgoingTemporaryTextBinding(address, raw); }
+  catch { throw new DirectOutboxAuthorityLost(); }
 }
 
 async function readTemporaryTextPacketBindingFromTransaction(tx, address) {

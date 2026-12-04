@@ -4,6 +4,8 @@ const { FriendsPairStore } = require('./friends-pair-store.cjs');
 const { acceptedFriendsEpisode } = require('./friends-accepted-episode.cjs');
 const { friendsProfileIdForRoot } = require('./friends-root-public.cjs');
 const { isSignalPublicKey } = require('./friends-first-contact-return.cjs');
+const { retireOutgoingTemporaryTextScope } = require('./dm-temporary-text-packet.cjs');
+const { readTemporarySiblingApproval, temporarySiblingApprovalKey, temporarySiblingApprovalNamespace } = require('./friends-temporary-sibling-reactivation.cjs');
 
 const namespace = 'friends-temporary-sibling-route';
 const maxPeerDevices = 10;
@@ -111,6 +113,29 @@ async function readTemporarySiblingReactivationRouteFromTransaction(tx, { storag
   return matchesPair(route, snapshot, nowMs) ? route : null;
 }
 
+// Only the protected renewal writer supplies the live lookup for the exact
+// locally approved offer. A scope cut and the new route become visible together.
+async function replaceTemporarySiblingRouteFromTransaction(tx, { storage, predecessor, successor, nowMs }) {
+  if (!predecessor || successor?.active !== true || successor.digest === predecessor.digest ||
+      successor.sendRevision !== predecessor.sendRevision + 1 || successor.receiveRevision !== predecessor.receiveRevision + 1 ||
+      !positive(nowMs) || !positive(successor.expiresAtMs) || successor.expiresAtMs <= nowMs) return false;
+  const { localProfileId, peerProfileId } = predecessor;
+  const current = await readTemporarySiblingReactivationRouteFromTransaction(tx, { ...predecessor, storage,
+    predecessor: predecessor.digest, nowMs });
+  if (!current || JSON.stringify(current) !== JSON.stringify(predecessor)) return false;
+  const next = readRoute({ ...current, digest: successor.digest, sendRevision: successor.sendRevision,
+    receiveRevision: successor.receiveRevision, expiresAtMs: successor.expiresAtMs }, localProfileId, peerProfileId);
+  if (!next) return false;
+  const routes = await readRoutes(tx, localProfileId);
+  const position = routes.findIndex(route => JSON.stringify(route) === JSON.stringify(current));
+  if (position === -1 || routes.some(route => sortKey(route) === sortKey(next))) return false;
+  routes[position] = next;
+  routes.sort((a, b) => sortKey(a) < sortKey(b) ? -1 : 1);
+  await retireOutgoingTemporaryTextScope(tx, current);
+  await writeRoutes(tx, localProfileId, routes);
+  return true;
+}
+
 async function listRetiredTemporarySiblingRoutesFromTransaction(tx, { storage, localProfileId, localDeviceId, nowMs }) {
   if (![localProfileId, localDeviceId].every(value => identifier(value)) || !positive(nowMs)) return [];
   const pairs = new FriendsPairStore({ storage, localProfileId });
@@ -153,8 +178,17 @@ async function saveTemporarySiblingRouteFromTransaction(tx, { storage, verified,
   if (!candidate || !positive(nowMs) || candidate.expiresAtMs <= nowMs) return false;
   const snapshot = await new FriendsPairStore({ storage, localProfileId }).readPairFromTransaction(tx, localProfileId, peerProfileId);
   if (!matchesPair(candidate, snapshot, nowMs)) return false;
-  const retained = (await readRoutes(tx, localProfileId)).filter(route => route.expiresAtMs > nowMs);
-  const active = retained.filter(route => route.peerProfileId === peerProfileId && matchesPair(route, snapshot, nowMs));
+  const retained = [];
+  for (const route of await readRoutes(tx, localProfileId)) {
+    if (route.expiresAtMs > nowMs) {
+      retained.push(route);
+      continue;
+    }
+    const approval = await readTemporarySiblingApproval(tx, route, nowMs);
+    if (approval?.offer.routeExpiresAtMs > nowMs) retained.push(route);
+    else if (approval) await tx.removeState(temporarySiblingApprovalNamespace, temporarySiblingApprovalKey(route));
+  }
+  const active = retained.filter(route => route.expiresAtMs > nowMs && route.peerProfileId === peerProfileId && matchesPair(route, snapshot, nowMs));
   const previous = active.find(route => route.peerDeviceId === candidate.peerDeviceId);
   if (previous) return JSON.stringify(previous) === JSON.stringify(candidate);
   if (retained.length >= maxRoutes || active.length >= maxPeerDevices || retained.some(route => sortKey(route) === sortKey(candidate))) return false;
@@ -165,5 +199,5 @@ async function saveTemporarySiblingRouteFromTransaction(tx, { storage, verified,
 }
 
 module.exports = { listCurrentTemporarySiblingRoutesFromTransaction, listHistoricalTemporarySiblingRoutesFromTransaction,
-  readTemporarySiblingReactivationRouteFromTransaction, listRetiredTemporarySiblingRoutesFromTransaction,
+  readTemporarySiblingReactivationRouteFromTransaction, replaceTemporarySiblingRouteFromTransaction, listRetiredTemporarySiblingRoutesFromTransaction,
   settleRetiredTemporarySiblingRouteFromTransaction, saveTemporarySiblingRouteFromTransaction };
