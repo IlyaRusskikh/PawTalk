@@ -1284,6 +1284,7 @@ async function run() {
   const searchShows = text => (searchDialog()?.textContent ?? '').includes(text);
   const searchPage = (items, nextCursor = null) => ({ status:'ready', items, nextCursor });
   const searchHit = (owner, id, text, sequence = 1) => ({ peerId:owner, messageId:id.repeat(64), sequence, text });
+  const searchHistoryCursor = 'older-current-conversation';
   function enterSearchQuery(query) {
     const field = searchInput();
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(field, query);
@@ -1315,7 +1316,7 @@ async function run() {
   }
 
   await enterFriends([pinned]);
-  await openDraft(reopenedToken, retryText);
+  await openDraft(reopenedToken, retryText, searchHistoryCursor);
   const previousDraftSaves = draftSaves.length;
   const peerOpener = await showSearch(peerSearchLabel);
   enterSearchQuery('local query without submitting');
@@ -1391,6 +1392,54 @@ async function run() {
   check(searches.length === beforeEscape + 2, 'Escape allowed another automatic search request');
   check(exactDraft(retryText) && draftSaves.length === previousDraftSaves && opens.length === conversationBeforeRailSearch,
     'Rail search remounted or saved the active conversation');
+
+  await showSearch(peerSearchLabel);
+  (await requestSearch('older current conversation result', peerId)).resolve(searchPage([
+    { ...searchHit(peerId, 'f', 'Current older outgoing snippet', null), direction:'outgoing', sentAtMs:500 },
+  ]));
+  const oldCurrentPage = opens.length;
+  const oldArchiveReads = reads.length;
+  await openSearchResult('Current older outgoing snippet');
+  const nextAfterCurrent = 'after-older-current-conversation';
+  (await request(opens, oldCurrentPage, [peerId, searchHistoryCursor])).resolve({
+    ...history('f', 'Wrong incoming row in current history', nextAfterCurrent), peerId, alias:originalAlias, favorite:true,
+    outgoingHistory:true, items:[
+      history('f', 'Wrong incoming row in current history').items[0],
+      { messageId:'f'.repeat(64), text:'Older outgoing original in current history', sequence:null, direction:'outgoing', sentAtMs:500 },
+    ],
+  });
+  await until(() => !searchDialog() && document.activeElement?.matches('.friends-conversations-messages li.friends-outgoing-message') &&
+    document.activeElement.textContent.includes('Older outgoing original in current history'), 'Search did not jump to the exact older current row');
+  check(exactDraft(retryText) && reads.length === oldArchiveReads && draftSaves.length === previousDraftSaves,
+    'Jumping to older current history rewrote the draft or used the archive path');
+
+  const pendingSearchDraft = retryText + ' while finding an older result';
+  const searchDraftSave = await saveDraft(pendingSearchDraft, reopenedToken);
+  await showSearch(peerSearchLabel);
+  (await requestSearch('bounded continuation for older current result', peerId)).resolve(searchPage([
+    searchHit(peerId, '9', 'Result beyond the automatic page budget'),
+  ]));
+  const boundedJump = opens.length;
+  await openSearchResult('Result beyond the automatic page budget');
+  let continued = nextAfterCurrent;
+  for (let index = 0; index < 4; index++) {
+    const page = await request(opens, boundedJump + index, [peerId, continued]);
+    continued = 'bounded-search-history-' + index;
+    page.resolve({ ...history(String(index + 1), 'Protected continued history ' + index, continued),
+      peerId, alias:originalAlias, favorite:true });
+  }
+  await until(() => shown('Чтобы найти выбранное сообщение, загрузите более раннюю историю.') &&
+    shown('Protected continued history 3') && !searchDialog(), 'Bounded search jump lost checked pages or its continuation');
+  check(opens.length === boundedJump + 4 && exactDraft(pendingSearchDraft) && shown('Сохраняем…'),
+    'Search jumped beyond its budget or lost the in-flight draft');
+  searchDraftSave.resolve({ status:'saved' });
+  await until(() => savedDraft() && exactDraft(pendingSearchDraft), 'Search discarded a draft that finished saving');
+  await click(labels.more);
+  (await request(opens, boundedJump + 4, [peerId, continued])).resolve({
+    ...history('9', 'Original found through the saved continuation'), peerId, alias:originalAlias, favorite:true,
+  });
+  await until(() => document.activeElement?.textContent.includes('Original found through the saved continuation'),
+    'Manual continuation did not focus the original result');
 
   const searchArchiveList = lists.length;
   const searchArchiveContacts = contacts.length;
@@ -1558,12 +1607,10 @@ async function run() {
   await openSearchResult('Saved outgoing result snippet');
   const nextResultCursor = 'saved-result-older-history';
   (await request(reads, archivedPeerRead, [secondPeer, null])).resolve(history('c', 'An incoming message sharing the saved ID', nextResultCursor));
-  await until(() => !searchDialog() && shown('Чтобы найти выбранное сообщение, загрузите более раннюю историю.'),
-    'Archived result did not open protected history with an older-page continuation');
+  const olderResultPage = await request(reads, archivedPeerRead + 1, [secondPeer, nextResultCursor]);
   check(!document.activeElement?.textContent.includes('An incoming message sharing the saved ID'),
     'Search focused the same ID from the wrong message direction');
-  await click(labels.more);
-  (await request(reads, archivedPeerRead + 1, [secondPeer, nextResultCursor])).resolve({
+  olderResultPage.resolve({
     status:'ready', nextCursor:null, outgoingHistory:true, items:[
       { messageId:'c'.repeat(64), text:'Synthetic archived peer history', sequence:null, direction:'outgoing', sentAtMs:500 },
     ],
@@ -1592,11 +1639,13 @@ async function run() {
   ]));
   const revokedArchiveRead = reads.length;
   await openSearchResult('Sensitive cross-peer result');
-  const staleArchive = await request(reads, revokedArchiveRead, [peerId, null]);
+  (await request(reads, revokedArchiveRead, [peerId, null])).resolve(history('7', 'Pending archived result first page', 'archived-revoke-older'));
+  const staleArchive = await request(reads, revokedArchiveRead + 1, [peerId, 'archived-revoke-older']);
   for (const listener of listeners) listener();
-  staleArchive.resolve(history('8', 'Synthetic revoked archive result'));
+  staleArchive.resolve(history('8', 'Synthetic revoked archive result', 'archived-revoke-must-not-continue'));
   await delay(70);
-  check(!searchDialog() && !shown('Synthetic revoked archive result'), 'Privacy revoke allowed a late archived result to reappear');
+  check(!searchDialog() && !shown('Synthetic revoked archive result') && reads.length === revokedArchiveRead + 2,
+    'Privacy revoke allowed a late archive result or requested another page');
 
   for (const trigger of [
     () => window.dispatchEvent(new Event('blur')),

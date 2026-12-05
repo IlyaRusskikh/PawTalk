@@ -100,8 +100,8 @@ requirement	dag_area	status	verification_reference	revision
 В99	A6	partial	E-199, E-202, E-239	dcd05fb
 В100	A0, A6	partial	E-199, E-202, E-205, E-209, E-225, E-228, E-230, E-245, E-460, acceptance: reply history and local removal, native author edit and removal for everyone, acceptance: bounded quote spoiler masking in ordinary and imported history and live edits, acceptance: native long quote, exact older original and Shift-delete	01f5427, 722c9b0, ebbc811, 86f77fa, d578fdf, d0b7ffd, 6b7c58b1, fe1d9b92, 9b21ddc9
 В101	A6	partial	E-286, E-346, E-663, acceptance: voting and poll creation after resume in Chromium	681c3da2, 14777266, 66528bbe
-В102	A6	partial	E-187, E-213, E-215, acceptance: protected search matches originals with spoiler-safe excerpts	1922f14, 1c8c4bb
-В103	A6	partial	E-347, E-348, acceptance: protected search matches originals with spoiler-safe excerpts	8c6ee387, 2740971b
+В102	A6	partial	E-187, E-213, E-215, acceptance: protected search matches originals with spoiler-safe excerpts, acceptance: bounded exact jump from search result to live or archived history	1922f14, 1c8c4bb
+В103	A6	partial	E-347, E-348, acceptance: protected search matches originals with spoiler-safe excerpts, acceptance: exact direction and safe continuation in Chromium	8c6ee387, 2740971b
 В104	A6	partial	E-192, E-470, E-475, E-477, acceptance: original from shared pins in Chromium and native Paw, masked private bookmark previews and exact history navigation	a81b2b8, 1c97f29, a6db85f, b0cdfc7, 7637d683, 6d104d41
 В105	A6	implemented-local	E-189	c05fe11
 В106	A6	partial	E-190, E-191, E-205, acceptance: native Shift removal and immediate quote redaction	6f6f711, 09596327

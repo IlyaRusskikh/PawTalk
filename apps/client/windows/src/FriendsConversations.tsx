@@ -1361,7 +1361,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
           return;
         }
         const history = updatedHistory(next, page, confirmed);
-        if (next.kind === 'conversation' && next.cursor === null && next.searchTarget) {
+        if (next.cursor === null && next.searchTarget) {
           const result = await readHistoryJump(history, next.searchTarget, mayDisplay);
           if (!mayDisplay()) return;
           if (result.status !== 'ready') {
@@ -1417,12 +1417,14 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
     if (!searchDialog || (searchDialog.peerId !== null && searchDialog.peerId !== peerId) ||
         pending.current || writeInFlight.current || searchInFlight.current || document.hidden || !document.hasFocus()) return;
     const searchTarget = { messageId, direction };
-    restoreSearchFocus.current = false;
-    setSearchDialog(null);
     if (view && view.kind !== 'list' && view.status === 'ready' && view.peerId === peerId) {
-      setView(previous => previous && previous.kind !== 'list' && previous.status === 'ready' && previous.peerId === peerId
-        ? { ...previous, searchTarget } : previous);
+      openHistoryMessage(searchTarget, paging => {
+        restoreSearchFocus.current = paging;
+        setSearchDialog(null);
+      });
     } else {
+      restoreSearchFocus.current = false;
+      setSearchDialog(null);
       void load({ kind: 'history', peerId, searchTarget, items: [], cursor: null, status: 'loading' });
     }
   }
