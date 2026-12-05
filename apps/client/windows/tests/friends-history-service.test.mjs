@@ -2468,7 +2468,12 @@ test('delivery status reads are bounded and scoped without rotating the conversa
   assert.deepEqual(await service.saveConversationDraft({ peerId: peer.id, token: first.draftToken, text: 'preserved editor' }), { status: 'saved' });
   assert.equal((await service.sendConversation({ peerId: peer.id, token: first.sendToken, text: 'preserved sender' })).status, 'queued');
 
+  const mayReplyToDocument = service.guardReply();
+  const mayReplyToConversation = service.guardReply({ delivery: true });
+  assert.equal(mayReplyToConversation(), true);
   await service.conversation({ peerId: other.id });
+  assert.equal(mayReplyToDocument(), true);
+  assert.equal(mayReplyToConversation(), false);
   assert.deepEqual(await service.deliveryStatuses(args), { status: 'invalid-request' });
   const open = await service.conversation({ peerId: peer.id });
   await setup.setFriend(peer, null, true);

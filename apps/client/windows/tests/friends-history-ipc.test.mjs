@@ -993,12 +993,16 @@ test('conversation actions use the Main document lease and suppress revoked resu
     assert.equal(live, undefined);
     documentCurrent = true;
     assert.deepEqual(await conversationAction(action, input), result);
-    blocked = Promise.withResolvers();
-    const pending = conversationAction(action, input);
-    historyCurrent = false;
-    assert.equal(live(), false);
-    blocked.resolve(result);
-    assert.deepEqual(await pending, { status: 'locked' });
+    for (const revoke of [() => { historyCurrent = false; }, () => { documentCurrent = false; }]) {
+      historyCurrent = true;
+      documentCurrent = true;
+      blocked = Promise.withResolvers();
+      const pending = conversationAction(action, input);
+      revoke();
+      assert.equal(live(), false);
+      blocked.resolve(result);
+      assert.deepEqual(await pending, { status: 'locked' });
+    }
   }
 });
 

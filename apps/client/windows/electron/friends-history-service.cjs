@@ -4723,9 +4723,10 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     getPeerProfile: (input, confirm) => peerProfileAction(input, confirm),
     shareProfile: (input, confirm) => peerProfileAction(input, confirm, 'share'),
     getProfilePublication: (input, confirm) => peerProfileAction(input, confirm, 'progress'),
-    guardReply() {
+    guardReply({ delivery = false } = {}) {
       const epoch = revision;
-      return () => allowed(epoch);
+      const scope = deliverySlot;
+      return () => allowed(epoch) && (!delivery || deliverySlot === scope);
     },
     invalidate,
     close() {
@@ -4848,7 +4849,7 @@ function registerFriendsHistoryIPC({ ipcMain, authorized, history, clipboard, ca
       let confirm;
       try { ({ confirm } = captureAttachmentDocument(event)); } catch { return { status: 'locked' }; }
       if (typeof confirm !== 'function') return { status: 'locked' };
-      const mayReply = history.guardReply();
+      const mayReply = history.guardReply({ delivery: true });
       const live = () => mayReply() && confirm();
       if (!live()) return { status: 'locked' };
       const result = await history[method](args[0], live);
