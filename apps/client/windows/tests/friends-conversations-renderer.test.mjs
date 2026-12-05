@@ -1944,10 +1944,15 @@ async function run() {
   const bookmarksLabel = 'Закладки сообщений';
   const openBookmarkLabel = 'Открыть сообщение в истории';
   const savedBookmark = { ...history('a', 'Synthetic message to bookmark').items[0], bookmarked:true };
-  const olderBookmark = { ...history('c', 'Second synthetic bookmark').items[0], bookmarked:true };
+  const olderBookmarkLabel = 'Second synthetic bookmark';
+  const incomingBookmarkSpoiler = 'Hidden inbound bookmark text';
+  const olderBookmark = { ...history('c', olderBookmarkLabel + ' ||' + incomingBookmarkSpoiler + '||').items[0], bookmarked:true };
   const earlierOriginal = history('e', 'Protected original on a later page').items[0];
-  const sameIdOutgoing = { messageId:olderBookmark.messageId, text:'Same ID in the other direction',
+  const outgoingBookmarkLabel = 'Same ID in the other direction';
+  const outgoingBookmarkSpoiler = 'Hidden outbound bookmark text';
+  const sameIdOutgoing = { messageId:olderBookmark.messageId, text:outgoingBookmarkLabel + ' ||' + outgoingBookmarkSpoiler + '||',
     direction:'outgoing', sequence:null, sentAtMs:500, deliveryStatus:'device-delivered', canBookmark:true };
+  const bookmarkFile = '__Literal report__.pdf';
 
   await enterFriends([{ peerId }]);
   const bookmarkOpen = opens.length;
@@ -1968,11 +1973,13 @@ async function run() {
   (await request(bookmarkLists, 1, [peerId, 'fixture-bookmark-cursor'])).resolve({
     status:'ready', items:[olderBookmark], nextCursor:'invalidated-on-removal',
   });
-  await until(() => bookmarkDialog()?.textContent.includes(olderBookmark.text), 'Second bookmark page was lost');
+  await until(() => bookmarkDialog()?.textContent.includes(olderBookmarkLabel), 'Second bookmark page was lost');
+  check(bookmarkDialog().textContent.includes('Спойлер') && !bookmarkDialog().textContent.includes(incomingBookmarkSpoiler),
+    'The private bookmark displayed the original incoming spoiler');
   (await until(() => bookmarkDialogControl(removeBookmarkLabel), 'Missing removal in bookmark list')).click();
   (await request(bookmarkWrites, 1, [peerId, savedBookmark.messageId, false])).resolve({ status:'updated', bookmarked:false });
   (await request(bookmarkLists, 2, [peerId, null])).resolve({ status:'unavailable' });
-  await until(() => bookmarkDialog()?.textContent.includes(olderBookmark.text) &&
+  await until(() => bookmarkDialog()?.textContent.includes(olderBookmarkLabel) &&
     !bookmarkDialog()?.textContent.includes(savedBookmark.text), 'Bookmark removal lost another bookmark or kept the removed item');
   (await until(() => bookmarkDialogControl('Повторить'), 'Bookmark refresh failure did not offer retry')).click();
   (await request(bookmarkLists, 3, [peerId, null])).resolve({ status:'ready', items:[olderBookmark], nextCursor:null });
@@ -1994,12 +2001,16 @@ async function run() {
   (await request(opens, bookmarkOpen + 2, [peerId, 'next-earlier-bookmark-page'])).resolve({ status:'ready', peerId,
     items:[olderBookmark], nextCursor:'bookmark-scan-cursor-0', unreadFrom:olderBookmark.sequence, readToken:'bookmark-unused-read-token' });
   await until(() => document.activeElement?.matches('.friends-conversations-messages li') &&
-    document.activeElement.textContent.includes(olderBookmark.text), 'Bookmark did not focus the exact incoming row after paging');
-  check(!bookmarkDialog() && exactDraft('Retained bookmark fixture draft') && shown(savedBookmark.text) && shown(sameIdOutgoing.text),
+    document.activeElement.textContent.includes(olderBookmarkLabel), 'Bookmark did not focus the exact incoming row after paging');
+  const incomingSpoiler = document.activeElement.querySelector('button.chat-spoiler[aria-expanded="false"]');
+  check(incomingSpoiler?.textContent === incomingBookmarkSpoiler, 'Opening a bookmark lost or revealed the original spoiler');
+  incomingSpoiler.click();
+  check(incomingSpoiler.getAttribute('aria-expanded') === 'true', 'The original spoiler could not be revealed explicitly');
+  check(!bookmarkDialog() && exactDraft('Retained bookmark fixture draft') && shown(savedBookmark.text) && shown(outgoingBookmarkLabel),
     'Bookmark navigation reset the draft or replaced loaded history');
   check(marks.length === marksBeforeBookmark, 'Bookmark pagination attempted to acknowledge unread coverage');
 
-  const outRow = () => [...profile().querySelectorAll('li.friends-outgoing-message')].find(row => row.textContent.includes(sameIdOutgoing.text));
+  const outRow = () => [...profile().querySelectorAll('li.friends-outgoing-message')].find(row => row.textContent.includes(outgoingBookmarkLabel));
   const outWrite = bookmarkWrites.length;
   (await until(() => outRow()?.querySelector('button[aria-label="' + addBookmarkLabel + '"]'), 'Missing outgoing bookmark action')).click();
   (await request(bookmarkWrites, outWrite, [peerId, sameIdOutgoing.messageId, true, 'outgoing']))
@@ -2007,18 +2018,26 @@ async function run() {
   await until(() => outRow()?.querySelector('button[aria-label="' + removeBookmarkLabel + '"]'), 'Outgoing bookmark did not update only its row');
   const outgoingList = bookmarkLists.length;
   bookmarkOpener.click();
-  const mixedBookmarks = { status:'ready', items:[olderBookmark, { ...sameIdOutgoing, bookmarked:true }], nextCursor:null };
+  const mixedBookmarks = { status:'ready', items:[olderBookmark, { ...sameIdOutgoing, bookmarked:true },
+    { ...history('d', bookmarkFile).items[0], bookmarked:true,
+      attachment:{ name:bookmarkFile, kind:'file', mediaType:'application/pdf', bytes:20 } }], nextCursor:null };
   (await request(bookmarkLists, outgoingList, [peerId, null])).resolve(mixedBookmarks);
   const outgoingBookmarkRow = () => [...(bookmarkDialog()?.querySelectorAll('ol li') ?? [])]
-    .find(row => row.textContent.includes(sameIdOutgoing.text) && row.textContent.includes('Исходящее'));
-  (await until(() => outgoingBookmarkRow()?.querySelector('button'), 'Outgoing bookmark was not identified in the mixed list')).click();
+    .find(row => row.textContent.includes(outgoingBookmarkLabel) && row.textContent.includes('Исходящее'));
+  const openOutgoingBookmark = await until(() => outgoingBookmarkRow()?.querySelector('button'),
+    'Outgoing bookmark was not identified in the mixed list');
+  check(outgoingBookmarkRow().textContent.includes('Спойлер') && !bookmarkDialog().textContent.includes(outgoingBookmarkSpoiler) &&
+    bookmarkDialog().textContent.includes(bookmarkFile), 'The bookmark displayed an outgoing spoiler or changed a literal attachment name');
+  openOutgoingBookmark.click();
   await until(() => !bookmarkDialog() && document.activeElement === outRow(), 'Outgoing bookmark jumped to a same-ID incoming row');
+  check(outRow().querySelector('button.chat-spoiler[aria-expanded="false"]')?.textContent === outgoingBookmarkSpoiler,
+    'The outgoing original lost its hidden spoiler');
   bookmarkOpener.click();
   (await request(bookmarkLists, outgoingList + 1, [peerId, null])).resolve(mixedBookmarks);
   (await until(() => outgoingBookmarkRow()?.querySelector('.friends-bookmark-remove'), 'Missing outgoing bookmark removal')).click();
   (await request(bookmarkWrites, outWrite + 1, [peerId, sameIdOutgoing.messageId, false, 'outgoing']))
     .resolve({ status:'updated', bookmarked:false });
-  await until(() => !outgoingBookmarkRow() && bookmarkDialog()?.textContent.includes(olderBookmark.text),
+  await until(() => !outgoingBookmarkRow() && bookmarkDialog()?.textContent.includes(olderBookmarkLabel),
     'Removing an outgoing bookmark affected an incoming bookmark with the same ID');
   (await until(() => bookmarkDialogControl('Закрыть'), 'Missing private bookmark close after outgoing removal')).click();
   await until(() => !bookmarkDialog() && document.activeElement === bookmarkOpener, 'Bookmark dialog did not restore focus');
@@ -2067,10 +2086,10 @@ async function run() {
   await click(bookmarksLabel);
   const delayedBookmarks = await request(bookmarkLists, delayedBookmarkList, [secondPeer, null]);
   window.dispatchEvent(new Event('blur'));
-  await until(() => !bookmarkDialog() && !shown(olderBookmark.text), 'Blur retained an archived bookmark view');
+  await until(() => !bookmarkDialog() && !shown(olderBookmarkLabel), 'Blur retained an archived bookmark view');
   delayedBookmarks.resolve({ status:'ready', items:[olderBookmark], nextCursor:null });
   await delay(70);
-  check(!bookmarkDialog() && !shown(olderBookmark.text), 'Late bookmark read exposed archived history after blur');
+  check(!bookmarkDialog() && !shown(olderBookmarkLabel), 'Late bookmark read exposed archived history after blur');
 
   await enterFriends([]);
   const delayedArchivePage = reads.length;
@@ -2083,7 +2102,7 @@ async function run() {
   (await until(() => bookmarkDialogControl(openBookmarkLabel), 'Archived bookmark did not offer navigation')).click();
   const lateArchivedPage = await request(reads, delayedArchivePage + 1, [secondPeer, 'archive-bookmark-earlier']);
   window.dispatchEvent(new Event('blur'));
-  await until(() => !bookmarkDialog() && !shown(olderBookmark.text), 'Blur retained history while a bookmark page was in flight');
+  await until(() => !bookmarkDialog() && !shown(olderBookmarkLabel), 'Blur retained history while a bookmark page was in flight');
   lateArchivedPage.resolve({ status:'ready', items:[distantBookmark], nextCursor:null });
   await delay(70);
   check(!shown(distantBookmark.text) && !bookmarkDialog(), 'Late bookmark navigation restored private history');

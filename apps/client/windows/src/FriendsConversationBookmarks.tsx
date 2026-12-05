@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { messagePreview } from '../../../../shared/chat-format.mjs';
 import { Modal } from './Modal';
 import { Button } from './ui/Button';
 import { t } from './i18n';
@@ -112,7 +113,7 @@ export function FriendsConversationBookmarks({ list, remove, onOpen, onClear, on
         const target = { messageId: item.messageId, direction: item.direction ?? 'incoming' } as const;
         return <li key={target.direction + '-' + target.messageId}>
           {target.direction === 'outgoing' && <small>{t('Исходящее')}</small>}
-          <p dir="auto">{item.text}</p>
+          <p dir="auto">{item.attachment ? item.text : messagePreview(item.text, t('Спойлер'))}</p>
           <div className="friends-conversations-actions">
             <Button type="button" disabled={activity !== null}
               onClick={() => { if (!pending.current && canUpdate(epoch.current)) onOpen(target); }}>
