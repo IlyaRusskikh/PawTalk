@@ -289,6 +289,8 @@ On `a6c1441a`, two Windows clients retained their protected voice session and th
 
 On `f0983a72`, the same co-resident setup used persistent Relay with file-backed JetStream. During six seconds of injected pressure it rejected 12 new attachment reservations and returned the exact bytes for 12 reads of a previously accepted envelope. A new reservation succeeded after recovery. LiveKit decoded 134 synthetic video frames on the same protected track during pressure and recovery, with no signaling reconnect. The run used production handlers on loopback with fixture authority. Sustained hardware load, physical media and wide-area network acceptance remain open.
 
+On `343074f6`, a new Windows run verified protected API 3 and persistent Relay setup before media startup. The operating system confirmed that the LiveKit HTTP and RTC UDP listeners were bound to loopback. The first SDK peer could not establish WebRTC, so the run yielded no new evidence for frames or media under Relay pressure. Repeat the combined check on an isolated Windows host where both clients can reach the advertised ICE addresses. Record the selected ICE pair, decoded frames from the same track before, during and after pressure, Relay reservation outcomes and whether signaling reconnects.
+
 On `63202f42`, the Windows fixture admitted two real clients to a protected API 3 Community under strict loopback-only socket checks. Both a direct UDP mux and an embedded TURN trial failed to establish WebRTC before WGC. The earlier `788dcf76` WGC pass used different listener settings and did not record the selected ICE pair. These trials leave the current media regression check open.
 
 ## Explicit selection in a draft with several links
@@ -316,6 +318,8 @@ After the live notification target passes the protected history check, Paw opens
 Separate native Windows Electron and Go HTTPS runs verified notification policy against protected SQLCipher history and delivery of read receipts using libsignal. These runs used fixture authorizations over loopback.
 
 An isolated native Windows Electron 45.2.1 process confirmed the inline reply property and the global activation callback without displaying a notification. Paw currently opens and marks a live notification through protected session checks. The OS reply input, installed Action Center activation and cold start require a separate native qualification before a reply can reach the protected send queue. [Electron Notification API for the pinned version](https://github.com/electron/electron/blob/v45.2.1/docs/api/notification.md#event-reply-macos-windows)
+
+A badge refresh during an in-progress notification allows one new check of the exact message and its current preferences. A read, mute, lost foreground or invalidated protected session suppresses the delayed notice. A newer published notice for the same conversation supersedes an older offer even after the newer notice is dismissed. The notification fixture checks that the Windows payload still contains only generic app text. A separate Windows Electron run used the actual notification service, system access handler and SQLCipher preference writes with OS presentation intercepted. It verified a refresh for a different contact, a temporary mute and a simulated lock and unlock.
 
 A notification for an already open conversation refreshes the newest page if the incoming row has yet to reach the live timeline. The Chromium fixture covers this ordering with no older cursor available.
 

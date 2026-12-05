@@ -11,6 +11,7 @@ function fixture(platform = 'win32', enableMarkRead = false) {
   const opened = [];
   const marked = [];
   let allowed = true;
+  let foregroundRevision = 0;
   let policy = { silent: true };
   let supported = true;
   let focus = async () => true;
@@ -29,10 +30,15 @@ function fixture(platform = 'win32', enableMarkRead = false) {
     close() { this.closed++; this.emit('close', { reason: 'applicationHidden' }); }
   }
   const service = notifications.createFriendsWindowsNotifications({ Notification, platform, mayShow: () => allowed,
+    captureForeground() {
+      const revision = foregroundRevision;
+      return () => { if (!allowed || revision !== foregroundRevision) throw Error('Foreground retired'); };
+    },
     focusForClick: () => focus(), readTarget: input => lookup(input), openConversation: input => opened.push(input),
     ...(enableMarkRead && { markRead: (target, current) => mark(target, current), markReadLabel: () => 'Mark as read' }),
     title: () => 'PawTalk', body: () => 'New direct message' });
-  return { service, native, opened, marked, setMark: next => { mark = next; }, lock: () => { allowed = false; }, changePolicy: value => { policy = value; },
+  return { service, native, opened, marked, setMark: next => { mark = next; }, lock: () => { allowed = false; foregroundRevision++; },
+    focusAgain: () => { allowed = true; }, changePolicy: value => { policy = value; },
     setFocus: callback => { focus = callback; }, setLookup: callback => { lookup = callback; }, disable: () => { supported = false; } };
 }
 
@@ -188,19 +194,109 @@ test('unsupported platforms, disabled Windows notifications, invalid targets, an
   assert.deepEqual(click.opened, []);
 });
 
-test('a late unread snapshot cannot offer a toast after a read refresh or lock invalidation', async () => {
+test('a concurrent badge refresh rechecks the exact unread target under its current policy', async () => {
+  const other = { ...target, peerId: 'd'.repeat(64), messageId: 'e'.repeat(64) };
   const f = fixture();
-  let resolveTarget;
-  f.setLookup(() => new Promise(resolve => { resolveTarget = resolve; }));
-  const late = f.service.offer(target);
+  assert.equal(await f.service.offer(other), true);
+  const unread = Promise.withResolvers();
+  let reads = 0;
+  f.setLookup(checked => {
+    if (checked.peerId === other.peerId) return Promise.resolve(null);
+    assert.deepEqual(checked, target);
+    if (++reads === 1) return unread.promise;
+    return Promise.resolve({ silent: true });
+  });
+  const offer = f.service.offer(target);
   await f.service.refresh();
-  resolveTarget({ silent: false });
-  assert.equal(await late, false);
-  assert.deepEqual(f.native, []);
-  const locked = f.service.offer(target);
-  f.lock();
-  f.service.clear();
-  resolveTarget({ silent: true });
-  assert.equal(await locked, false);
-  assert.deepEqual(f.native, []);
+  unread.resolve({ silent: false });
+  assert.equal(await offer, true);
+  assert.equal(reads, 2);
+  assert.equal(f.native[0].closed, 1);
+  assert.deepEqual(f.native[1].options, { title: 'PawTalk', body: 'New direct message', silent: true });
+});
+
+test('a gallery offer checks both current policies again if a refresh interrupts coalescing', async () => {
+  const f = fixture();
+  const first = { ...target, kind: 'attachment', groupId: 'd'.repeat(64), friendSinceMs: 5, pairRevision: 1 };
+  const next = { ...first, messageId: 'e'.repeat(64) };
+  assert.equal(await f.service.offer(first), true);
+  const stalePrevious = Promise.withResolvers();
+  let firstReads = 0;
+  let nextReads = 0;
+  f.setLookup(checked => {
+    if (checked.messageId === next.messageId) return Promise.resolve({ silent: ++nextReads === 2 });
+    assert.deepEqual(checked, first);
+    return ++firstReads === 1 ? stalePrevious.promise : Promise.resolve({ silent: true });
+  });
+  const offer = f.service.offer(next);
+  await setImmediate();
+  assert.equal(firstReads, 1);
+  await f.service.refresh();
+  stalePrevious.resolve({ silent: true });
+  assert.equal(await offer, false, 'the refreshed silent policy is covered by the first notice');
+  assert.equal(firstReads, 3);
+  assert.equal(nextReads, 2);
+  assert.equal(f.native.length, 1);
+  assert.equal(f.native[0].closed, 0);
+});
+
+test('one recheck suppresses a late unread result after a read or a mute and is bounded under repeated updates', async () => {
+  for (const repeatedRefresh of [false, true]) {
+    const f = fixture();
+    const first = Promise.withResolvers();
+    const recheck = Promise.withResolvers();
+    let reads = 0;
+    f.setLookup(checked => {
+      assert.deepEqual(checked, target);
+      return ++reads === 1 ? first.promise : recheck.promise;
+    });
+    const offer = f.service.offer(target);
+    await f.service.refresh();
+    first.resolve({ silent: false });
+    await setImmediate();
+    assert.equal(reads, 2);
+    if (repeatedRefresh) await f.service.refresh();
+    recheck.resolve(repeatedRefresh ? { silent: false } : null);
+    assert.equal(await offer, false);
+    assert.equal(reads, 2);
+    assert.deepEqual(f.native, []);
+  }
+});
+
+test('neither clear nor a foreground loss permits an old offer to cross into a new access window', async () => {
+  for (const transition of ['clear', 'foreground']) {
+    const f = fixture();
+    const blocked = Promise.withResolvers();
+    let reads = 0;
+    f.setLookup(() => { reads++; return blocked.promise; });
+    const offer = f.service.offer(target);
+    await f.service.refresh();
+    if (transition === 'clear') f.service.clear();
+    else {
+      f.lock();
+      f.focusAgain();
+    }
+    blocked.resolve({ silent: true });
+    assert.equal(await offer, false);
+    assert.equal(reads, 1);
+    assert.deepEqual(f.native, []);
+  }
+});
+
+test('a held older offer cannot replace or revive after a newer published notice', async () => {
+  for (const dismiss of [false, true]) {
+    const f = fixture();
+    const waiting = Promise.withResolvers();
+    const newer = { ...target, messageId: 'd'.repeat(64) };
+    f.setLookup(checked => checked.messageId === target.messageId ? waiting.promise : Promise.resolve({ silent: true }));
+    const olderOffer = f.service.offer(target);
+    assert.equal(await f.service.offer(newer), true);
+    if (dismiss) f.native[0].emit('close', { reason: 'userCanceled' });
+    else f.native[0].emit('click');
+    await setImmediate();
+    assert.deepEqual(f.opened, dismiss ? [] : [newer]);
+    waiting.resolve({ silent: false });
+    assert.equal(await olderOffer, false);
+    assert.equal(f.native.length, 1);
+  }
 });

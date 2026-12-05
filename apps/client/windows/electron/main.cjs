@@ -357,7 +357,7 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
       if (!contents.isDestroyed()) contents.send('friends-directory-changed');
     } catch { /* Navigation or shutdown can replace the renderer. */ }
   }
-  const toasts = createFriendsWindowsNotifications({ Notification, platform: process.platform, mayShow: mayRead,
+  const toasts = createFriendsWindowsNotifications({ Notification, platform: process.platform, mayShow: mayRead, captureForeground,
     title: () => 'PawTalk', body: () => t('Новое личное сообщение'),
     markReadLabel: () => t('Пометить как прочитанное'),
     readTarget: target => history.readNotificationTarget(target, toasts.capabilities().markRead),

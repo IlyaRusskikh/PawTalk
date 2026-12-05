@@ -3,11 +3,14 @@
 const profileId = /^[a-f0-9]{64}$/;
 const maxActive = 12;
 
-function createFriendsWindowsNotifications({ Notification, platform, mayShow, focusForClick, readTarget, openConversation, markRead, title, body, markReadLabel }) {
+function createFriendsWindowsNotifications({ Notification, platform, mayShow, captureForeground, focusForClick, readTarget,
+  openConversation, markRead, title, body, markReadLabel }) {
   const active = new Map();
+  const pendingOffers = new Map();
   let refreshing = false;
   let refreshRequested = false;
-  let stateRevision = 0;
+  let policyRevision = 0;
+  let privacyRevision = 0;
 
   function close(entry) {
     if (active.get(entry.key) !== entry) return;
@@ -42,29 +45,51 @@ function createFriendsWindowsNotifications({ Notification, platform, mayShow, fo
     if (platform !== 'win32' || !mayShow() ||
         ![target?.profileId, target?.peerId, target?.messageId].every(value => typeof value === 'string' && profileId.test(value)) ||
         target.profileId === target.peerId) return false;
+    const key = `${target.profileId}.${target.peerId}`;
+    const pending = pendingOffers.get(key) ?? { count: 0, next: 0, shown: 0 };
+    pendingOffers.set(key, pending);
+    pending.count++;
+    const sequence = ++pending.next;
     try {
       const support = capabilities();
       if (!support.available) return false;
-      const observed = stateRevision;
-      const policy = await readTarget(target);
-      if (observed !== stateRevision || !mayShow() || typeof policy?.silent !== 'boolean') return false;
-      const key = `${target.profileId}.${target.peerId}`;
-      const previous = active.get(key);
-      if (previous?.target.messageId === target.messageId) return false;
-      if (target.kind === 'attachment' && typeof target.groupId === 'string' && profileId.test(target.groupId) &&
-          previous?.target.kind === 'attachment' && previous.target.groupId === target.groupId &&
-          previous.target.friendSinceMs === target.friendSinceMs && previous.target.pairRevision === target.pairRevision) {
-        const previousPolicy = await readTarget(previous.target);
-        if (observed !== stateRevision || !mayShow() || active.get(key) !== previous) return false;
-        if (previousPolicy?.silent === policy.silent && previous.silent === policy.silent) return false;
+      const confirmForeground = captureForeground();
+      const privacy = privacyRevision;
+      const current = () => {
+        confirmForeground();
+        return privacy === privacyRevision && mayShow();
+      };
+      let previous;
+      let confirmedPolicy;
+      // A badge update can be for an unrelated conversation. Check this
+      // exact target again once when its protected read overlaps a refresh.
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const observed = policyRevision;
+        const policy = await readTarget(target);
+        if (!current()) return false;
+        if (observed !== policyRevision) continue;
+        if (typeof policy?.silent !== 'boolean') return false;
+        previous = active.get(key);
+        if (pending.shown > sequence || previous?.target.messageId === target.messageId) return false;
+        if (target.kind === 'attachment' && typeof target.groupId === 'string' && profileId.test(target.groupId) &&
+            previous?.target.kind === 'attachment' && previous.target.groupId === target.groupId &&
+            previous.target.friendSinceMs === target.friendSinceMs && previous.target.pairRevision === target.pairRevision) {
+          const previousPolicy = await readTarget(previous.target);
+          if (!current() || active.get(key) !== previous) return false;
+          if (observed !== policyRevision) continue;
+          if (previousPolicy?.silent === policy.silent && previous.silent === policy.silent) return false;
+        }
+        confirmedPolicy = policy;
+        break;
       }
+      if (!confirmedPolicy) return false;
       if (previous) close(previous);
       if (active.size >= maxActive) close(active.values().next().value);
       // Only app strings and the generic action label cross into Windows.
-      const canMarkRead = support.markRead && policy.canMarkRead === true;
-      const notification = new Notification({ title: title(), body: body(), silent: policy.silent,
+      const canMarkRead = support.markRead && confirmedPolicy.canMarkRead === true;
+      const notification = new Notification({ title: title(), body: body(), silent: confirmedPolicy.silent,
         ...(canMarkRead && { actions: [{ type: 'button', text: markReadLabel() }] }) });
-      const entry = { key, notification, target: { ...target }, silent: policy.silent, canMarkRead, activating: false };
+      const entry = { key, notification, target: { ...target }, silent: confirmedPolicy.silent, canMarkRead, activating: false };
       notification.once('click', () => { void activate(entry).catch(() => {}); });
       if (canMarkRead) notification.on('action', details => {
         if (details?.actionIndex === 0 && details.selectionIndex === -1) void activate(entry, true).catch(() => {});
@@ -81,12 +106,16 @@ function createFriendsWindowsNotifications({ Notification, platform, mayShow, fo
       });
       active.set(key, entry);
       try { notification.show(); } catch { close(entry); return false; }
+      pending.shown = sequence;
       return true;
     } catch { return false; }
+    finally {
+      if (--pending.count === 0) pendingOffers.delete(key);
+    }
   }
 
   async function refresh() {
-    stateRevision++;
+    policyRevision++;
     refreshRequested = true;
     if (refreshing) return;
     refreshing = true;
@@ -104,7 +133,7 @@ function createFriendsWindowsNotifications({ Notification, platform, mayShow, fo
   }
 
   function clear() {
-    stateRevision++;
+    privacyRevision++;
     for (const entry of [...active.values()]) close(entry);
   }
 

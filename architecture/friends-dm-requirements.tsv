@@ -106,7 +106,7 @@ requirement	dag_area	status	verification_reference	revision
 В105	A6	implemented-local	E-189	c05fe11
 В106	A6	partial	E-190, E-191, E-205, acceptance: native Shift removal and immediate quote redaction	6f6f711, 09596327
 В107	A6	partial	E-183, E-184, E-202, E-223, E-450, acceptance: Windows notification history and badge, reading Friends messages with an open dialog	a48095a, fc56721, 42e2c40f
-В108	A6	partial	E-193, E-450	f7882e9, fc56721
+В108	A6	partial	E-193, E-450, acceptance: refresh and protected notification overlap	f7882e9, fc56721
 В109	A6	partial	E-193, E-194, E-450	f7882e9, fd1e343, fc56721
 В110	A6	partial	E-450, acceptance: notification navigation in the active Windows client	fc56721, 42e2c40f, 0d4fab1a
 В111	A5, A6	partial	E-349, E-351	167677dd
