@@ -25,6 +25,7 @@ import { PollDialog } from '/src/PollDialog.tsx';
 import { ChecklistDialog } from '/src/Checklist.tsx';
 import { FriendsProfile, getFriendsProfileAccess } from '/src/FriendsProfile.tsx';
 import { FriendsConversations } from '/src/FriendsConversations.tsx';
+import { FriendsDirectory } from '/src/FriendsDirectory.tsx';
 import { FriendsDeviceLinkDialog } from '/src/FriendsDeviceLinkDialog.tsx';
 import { FriendsNotificationDialog } from '/src/FriendsNotificationDialog.tsx';
 import { initializeLanguage } from '/src/i18n.ts';
@@ -6471,8 +6472,99 @@ async function runFriendsLinkPreviewActions() {
   }
 }
 
+async function runUnreadDirectoryPagination() {
+  const host = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(host);
+  const reads = [], clears = new Set(), changes = new Set();
+  let unreadOnly = false;
+  const first = { peerId, alias:'First unread directory result', unread:3, favorite:true };
+  const second = { peerId:secondPeer, alias:'Second unread directory result', unread:1 };
+  const readFriend = { peerId:'d'.repeat(64), alias:'Already read directory result' };
+  const invalid = { peerId:'e'.repeat(64), alias:'Invalid or retired page must stay hidden', unread:7 };
+  const props = { kind:'friends', list:(...args) => deferred(reads, args), onOpen() {},
+    onClear:callback => { clears.add(callback); return () => clears.delete(callback); },
+    onChanged:callback => { changes.add(callback); return () => changes.delete(callback); },
+    onUnreadOnlyChange:value => { unreadOnly = value; render(); } };
+  const render = () => root.render(createElement(FriendsDirectory, { ...props, unreadOnly }));
+  const control = label => [...host.querySelectorAll('button')].find(item => !item.disabled && item.textContent.trim() === label);
+  const rows = () => [...host.querySelectorAll('.friends-directory-name')].map(item => item.textContent);
+  const clickControl = async label => (await until(() => control(label), 'Missing unread directory action ' + label)).click();
+  const page = (rows, nextCursor = null) => ({ status:'ready', rows, nextCursor });
+  const wake = () => { for (const listener of changes) listener(); };
+  try {
+    render();
+    (await request(reads, 0, [null])).resolve(page([readFriend], 'unread-a'));
+    await until(() => rows().includes(readFriend.alias), 'Initial unread fixture did not show the ordinary list');
+    check(reads.length === 1, 'The ordinary list began an automatic unread scan');
+    await clickControl('Только непрочитанные');
+    const empty = await request(reads, 1, ['unread-a']);
+    wake();
+    wake();
+    empty.resolve(page([], 'unread-b'));
+    const later = await request(reads, 2, ['unread-b']);
+    wake();
+    later.resolve(page([first], 'unread-c'));
+    const refreshed = await request(reads, 3, [null]);
+    await until(() => rows().length === 1 && rows()[0] === first.alias,
+      'Frequent activity kept the later unread conversation from being published');
+    refreshed.resolve(page([first], 'unread-c'));
+    await clickControl('Показать ещё');
+    (await request(reads, 4, ['unread-c'])).resolve(page([first, readFriend], 'unread-d'));
+    (await request(reads, 5, ['unread-d'])).resolve(page([invalid], 'unread-c'));
+    await until(() => control('Повторить'), 'A cycle in unread continuation did not offer retry');
+    check(rows().length === 1 && rows()[0] === first.alias && reads.length === 6,
+      'Invalid continuation replaced valid unread results or followed the cycle');
+    wake();
+    await delay(25);
+    check(reads.length === 6, 'An activity wake discarded the unread retry checkpoint');
+    await clickControl('Повторить');
+    (await request(reads, 6, ['unread-d'])).resolve(page([invalid], 'unread-d'));
+    await clickControl('Повторить');
+    (await request(reads, 7, ['unread-d'])).resolve({ status:'unavailable' });
+    await clickControl('Повторить');
+    (await request(reads, 8, ['unread-d'])).resolve(page([second]));
+    const afterRetry = await request(reads, 9, [null]);
+    await until(() => rows().join(',') === [first.alias, second.alias].join(','),
+      'Retry did not keep existing unread results in their original order');
+    afterRetry.resolve(page([first, second]));
+
+    const onlineUntilMs = Date.now() + 60_000;
+    await clickControl('В сети');
+    (await request(reads, 10, [null, undefined, undefined, true])).resolve(page([{ ...first, onlineUntilMs }]));
+    const query = host.querySelector('input[type="search"]');
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(query, 'current search');
+    query.dispatchEvent(new Event('input', { bubbles:true }));
+    await clickControl('Найти');
+    (await request(reads, 11, [null, undefined, 'current search', true])).resolve(page([], 'online-a'));
+    const cancelled = await request(reads, 12, ['online-a', undefined, 'current search', true]);
+    await clickControl('Только непрочитанные');
+    cancelled.resolve(page([{ ...readFriend, onlineUntilMs }], 'online-b'));
+    await until(() => rows().includes(readFriend.alias) && control('Только непрочитанные')?.getAttribute('aria-pressed') === 'false',
+      'Turning off the filter left the ordinary list loading');
+    check(reads.length === 13, 'Turning off unread continued the automatic scan');
+
+    await clickControl('Только непрочитанные');
+    const stale = await request(reads, 13, ['online-b', undefined, 'current search', true]);
+    for (const clear of clears) clear();
+    await clickControl('Обновить список');
+    (await request(reads, 14, [null])).resolve(page([second], 'restored-unread'));
+    await until(() => rows().includes(second.alias), 'Reopening after revoke did not get its own unread list');
+    stale.resolve({ status:'locked' });
+    await delay(25);
+    check(rows().includes(second.alias) && !rows().includes(invalid.alias) && reads.length === 15,
+      'A late locked response cleared the new view or restarted the old unread scan');
+    await clickControl('Показать ещё');
+    (await request(reads, 15, ['restored-unread'])).resolve({ status:'storage-uninitialized' });
+    await until(() => !rows().length && host.textContent.includes('ещё не создано'),
+      'Missing current protected storage left unread rows on screen');
+  } finally {
+    flushSync(() => root.unmount());
+    host.remove();
+  }
+}
+
 const result = document.getElementById('test-result');
-run().then(runInteractiveCardActions).then(runInteractiveCreationForms).then(runFirstContactActions).then(runOwnInvitationActions).then(runPeerProfileActions).then(runFirstDeviceUnavailable).then(runIdentityRecovery).then(runNotificationTargetNavigation).then(runWindowsNotificationAvailability).then(runAuthenticatedTextMutationActions).then(runFriendsTypingLifecycle).then(runSharedPinsActions).then(runFriendsVoiceActions).then(runFriendsVideoActions).then(runFriendsAttachmentGroupHistory).then(runFriendsAttachmentGroupUnreadBoundary).then(runFriendsGalleryDeliveryStatus).then(runFriendsGalleryComposer).then(runFriendsLinkPreviewActions).then(() => {
+run().then(runUnreadDirectoryPagination).then(runInteractiveCardActions).then(runInteractiveCreationForms).then(runFirstContactActions).then(runOwnInvitationActions).then(runPeerProfileActions).then(runFirstDeviceUnavailable).then(runIdentityRecovery).then(runNotificationTargetNavigation).then(runWindowsNotificationAvailability).then(runAuthenticatedTextMutationActions).then(runFriendsTypingLifecycle).then(runSharedPinsActions).then(runFriendsVoiceActions).then(runFriendsVideoActions).then(runFriendsAttachmentGroupHistory).then(runFriendsAttachmentGroupUnreadBoundary).then(runFriendsGalleryDeliveryStatus).then(runFriendsGalleryComposer).then(runFriendsLinkPreviewActions).then(() => {
   result.textContent = 'FRIENDS_RENDERER_PASS';
 }, error => {
   result.textContent = 'FRIENDS_RENDERER_FAIL: ' + error.message;

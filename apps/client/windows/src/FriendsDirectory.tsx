@@ -12,11 +12,16 @@ export type FriendsDirectoryAccess = {
 };
 
 type DirectoryPage = Extract<FriendsDirectoryPage, { status: 'ready' }>;
-type View = DirectoryPage | { status: 'locked' | 'loading' | 'unavailable' | 'storage-uninitialized' };
+type DirectoryProgress = DirectoryPage & { seenCursors: Set<string> };
+type View = DirectoryProgress | { status: 'locked' | 'loading' | 'unavailable' | 'storage-uninitialized' };
 
 function rowDeadline(row: FriendsDirectoryRow) {
   if ('expiresAtMs' in row) return row.expiresAtMs;
   return row.onlineUntilMs ?? Infinity;
+}
+
+function isUnread(row: FriendsDirectoryRow | undefined) {
+  return row !== undefined && 'unread' in row && (row.unread ?? 0) > 0;
 }
 
 function navigateConversationRows(event: KeyboardEvent<HTMLUListElement>) {
@@ -47,6 +52,7 @@ export function FriendsDirectory({ kind, list, onClear, onChanged, onOpen, unrea
 }) {
   const [view, setView] = useState<View>({ status: 'locked' });
   const [loadingMore, setLoadingMore] = useState(false);
+  const [continuationFailed, setContinuationFailed] = useState(false);
   const [resolving, setResolving] = useState(false);
   const [notice, setNotice] = useState<'queued' | 'failed' | 'stale' | null>(null);
   const [now, setNow] = useState(Date.now);
@@ -54,9 +60,11 @@ export function FriendsDirectory({ kind, list, onClear, onChanged, onOpen, unrea
   const [onlineOnly, setOnlineOnly] = useState(false);
   const activeSearch = useRef('');
   const activeOnlineOnly = useRef(false);
+  const activeUnreadOnly = useRef(unreadOnly === true);
   const searchInput = useRef<HTMLInputElement>(null);
   const generation = useRef(0);
   const pending = useRef(false);
+  const continuationNeedsRetry = useRef(false);
   const resolvingRequest = useRef(false);
   const noticeRef = useRef<HTMLParagraphElement>(null);
   const refreshQueued = useRef(false);
@@ -66,39 +74,72 @@ export function FriendsDirectory({ kind, list, onClear, onChanged, onOpen, unrea
   const language = useLanguage();
   const foreground = () => !document.hidden && document.hasFocus();
 
-  const load = useCallback(async function load(previous?: DirectoryPage, refresh = false): Promise<void> {
+  const load = useCallback(async function load(previous?: DirectoryProgress, refresh = false): Promise<void> {
     if (!foreground() || pending.current || resolvingRequest.current) return;
     const current = ++generation.current;
+    const seekUnread = activeUnreadOnly.current;
+    const query = activeSearch.current;
+    const online = activeOnlineOnly.current;
+    const mayContinue = () => generation.current === current && foreground();
+    const superseded = () => !seekUnread && refreshQueued.current && !refreshBlocked.current;
+    let checkpoint: DirectoryPage | undefined = previous;
+    const seenCursors = new Set(previous?.seenCursors);
+    const rows = new Map((previous?.rows ?? []).map(row => [row.peerId, row]));
     pending.current = true;
+    continuationNeedsRetry.current = false;
+    setContinuationFailed(false);
     if (previous || refresh) setLoadingMore(true);
     else setView({ status: 'loading' });
     try {
-      const cursor = previous?.nextCursor ?? null;
-      const result = activeOnlineOnly.current ? await list(cursor, undefined, activeSearch.current || undefined, true) :
-        await (activeSearch.current ? list(cursor, undefined, activeSearch.current) : list(cursor));
-      if (generation.current !== current || !foreground() || refreshQueued.current && !refreshBlocked.current) return;
-      if (result.status !== 'ready') {
-        const status = result.status === 'locked' || result.status === 'storage-uninitialized' ? result.status : 'unavailable';
-        if (status === 'locked' || status === 'storage-uninitialized') {
+      while (mayContinue()) {
+        const cursor = checkpoint?.nextCursor ?? null;
+        const result = online ? await list(cursor, undefined, query || undefined, true) :
+          await (query ? list(cursor, undefined, query) : list(cursor));
+        if (!mayContinue()) return;
+        if (result.status === 'locked' || result.status === 'storage-uninitialized') {
+          refreshQueued.current = false;
           activeSearch.current = '';
           activeOnlineOnly.current = false;
           setSearchText('');
           setOnlineOnly(false);
+          setView({ status: result.status });
+          return;
         }
-        setView({ status });
-        return;
+        // A local activity wake stays queued until the active unread scan reaches
+        // a result. Restarting at page one on every wake can hide every later hit.
+        if (superseded()) return;
+        if (result.status !== 'ready' || (result.nextCursor !== null &&
+            (!result.nextCursor || result.nextCursor === cursor || seenCursors.has(result.nextCursor)))) {
+          throw new Error('Invalid Friends directory continuation');
+        }
+        const now = Date.now();
+        const visibleUnread = (row: FriendsDirectoryRow | undefined) => row !== undefined && isUnread(row) &&
+          rowDeadline(row) > now && (!online || 'onlineUntilMs' in row);
+        const foundUnread = seekUnread && result.rows.some(row => visibleUnread(row) && !visibleUnread(rows.get(row.peerId)));
+        for (const row of result.rows) rows.set(row.peerId, row);
+        if (result.nextCursor !== null) seenCursors.add(result.nextCursor);
+        checkpoint = result;
+        if (!seekUnread || !activeUnreadOnly.current || foundUnread || result.nextCursor === null || refreshBlocked.current) {
+          setNow(value => Math.max(value, now));
+          setView({ ...checkpoint, rows: [...rows.values()], seenCursors });
+          return;
+        }
       }
-      const rows = new Map((previous?.rows ?? []).map(row => [row.peerId, row]));
-      for (const row of result.rows) rows.set(row.peerId, row);
-      setNow(value => Math.max(value, Date.now()));
-      setView({ ...result, rows: [...rows.values()] });
     } catch {
-      if (generation.current === current && foreground()) setView({ status: 'unavailable' });
+      if (mayContinue() && !superseded()) {
+        if (checkpoint && seekUnread) {
+          continuationNeedsRetry.current = true;
+          setNow(value => Math.max(value, Date.now()));
+          setView({ ...checkpoint, rows: [...rows.values()], seenCursors });
+          setContinuationFailed(true);
+        } else setView({ status: 'unavailable' });
+      }
     } finally {
       if (generation.current === current) {
         pending.current = false;
         setLoadingMore(false);
-        if (refreshQueued.current && !refreshBlocked.current && refreshForeground.current && foreground()) {
+        if (refreshQueued.current && !refreshBlocked.current && !continuationNeedsRetry.current &&
+            refreshForeground.current && foreground()) {
           refreshQueued.current = false;
           void load(undefined, true);
         }
@@ -107,12 +148,18 @@ export function FriendsDirectory({ kind, list, onClear, onChanged, onOpen, unrea
   }, [list]);
 
   useLayoutEffect(() => {
+    activeUnreadOnly.current = unreadOnly === true;
+  }, [unreadOnly]);
+
+  useLayoutEffect(() => {
     function clear() {
       generation.current++;
       pending.current = false;
+      continuationNeedsRetry.current = false;
       resolvingRequest.current = false;
       refreshQueued.current = false;
       setLoadingMore(false);
+      setContinuationFailed(false);
       setResolving(false);
       setNotice(null);
       activeSearch.current = '';
@@ -153,7 +200,7 @@ export function FriendsDirectory({ kind, list, onClear, onChanged, onOpen, unrea
 
   useLayoutEffect(() => onChanged?.(() => {
     if (!refreshForeground.current || !foreground()) return;
-    if (pending.current || resolvingRequest.current || refreshBlocked.current) {
+    if (pending.current || resolvingRequest.current || refreshBlocked.current || continuationNeedsRetry.current) {
       refreshQueued.current = true;
       return;
     }
@@ -162,7 +209,7 @@ export function FriendsDirectory({ kind, list, onClear, onChanged, onOpen, unrea
 
   useLayoutEffect(() => {
     refreshBlocked.current = refreshPaused;
-    if (!refreshPaused && refreshQueued.current && !pending.current && !resolvingRequest.current &&
+    if (!refreshPaused && refreshQueued.current && !pending.current && !resolvingRequest.current && !continuationNeedsRetry.current &&
         refreshForeground.current && foreground()) {
       refreshQueued.current = false;
       void load(undefined, true);
@@ -209,7 +256,7 @@ export function FriendsDirectory({ kind, list, onClear, onChanged, onOpen, unrea
 
   const rows = view.status === 'ready' ? view.rows.filter(row => rowDeadline(row) > now &&
     (!onlineOnly || 'onlineUntilMs' in row)) : [];
-  const visibleRows = unreadOnly ? rows.filter(row => 'unread' in row && (row.unread ?? 0) > 0) : rows;
+  const visibleRows = unreadOnly ? rows.filter(isUnread) : rows;
   const deadline = rows.reduce((earliest, row) => Math.min(earliest, rowDeadline(row)), Infinity);
 
   useEffect(() => {
@@ -237,6 +284,15 @@ export function FriendsDirectory({ kind, list, onClear, onChanged, onOpen, unrea
     activeOnlineOnly.current = value;
     setOnlineOnly(value);
     void load();
+  }
+
+  function toggleUnreadOnly() {
+    if (!onUnreadOnlyChange || !foreground() || resolvingRequest.current || refreshBlocked.current) return;
+    const enabled = !activeUnreadOnly.current;
+    if (enabled && pending.current) return;
+    activeUnreadOnly.current = enabled;
+    onUnreadOnlyChange(enabled);
+    if (enabled && view.status === 'ready' && view.nextCursor !== null && !rows.some(isUnread)) void load(view);
   }
 
   return <div className="friends-directory">
@@ -272,9 +328,10 @@ export function FriendsDirectory({ kind, list, onClear, onChanged, onOpen, unrea
         {(searchText || activeSearch.current) && <Button type="button" disabled={view.status === 'loading' || loadingMore || resolving || refreshPaused}
           onClick={() => { applySearch(''); searchInput.current?.focus(); }}>{t('Сбросить поиск')}</Button>}
       </form>}
+    {onUnreadOnlyChange && (view.status === 'ready' || view.status === 'loading' && unreadOnly) &&
+      <Button type="button" aria-pressed={unreadOnly ?? false} disabled={!unreadOnly && loadingMore}
+        onClick={toggleUnreadOnly}>{t('Только непрочитанные')}</Button>}
     {view.status === 'ready' && <>
-      {onUnreadOnlyChange && <Button type="button" aria-pressed={unreadOnly ?? false}
-        onClick={() => onUnreadOnlyChange(!unreadOnly)}>{t('Только непрочитанные')}</Button>}
       {visibleRows.length > 0 && <ul className="friends-directory-rows"
         onKeyDown={kind === 'friends' && onOpen ? navigateConversationRows : undefined}>{visibleRows.map(row => {
         const alias = kind === 'friends' && 'alias' in row ? row.alias : undefined;
@@ -337,15 +394,16 @@ export function FriendsDirectory({ kind, list, onClear, onChanged, onOpen, unrea
           </Button>}
         </li>;
       })}</ul>}
-      {!visibleRows.length && unreadOnly && <p role="status">
-        {t(view.nextCursor === null ? 'Непрочитанных диалогов пока нет.' : 'В загруженных диалогах нет непрочитанных сообщений.')}
+      {!visibleRows.length && unreadOnly && !continuationFailed && <p role="status">
+        {t(loadingMore ? 'Загружаем список…' : view.nextCursor === null ? 'Непрочитанных диалогов пока нет.' : 'В загруженных диалогах нет непрочитанных сообщений.')}
       </p>}
       {!rows.length && !unreadOnly && view.nextCursor === null && <p role="status">
         {t(onlineOnly ? 'Нет друзей с актуальным статусом.' : activeSearch.current ? 'Подходящих профилей нет.' : kind === 'blocked' ? 'Нет заблокированных контактов.' : kind === 'requests' ? 'Активных запросов пока нет.' :
           hiddenOnly ? 'Скрытых диалогов пока нет.' : 'Подтверждённых друзей пока нет.')}
       </p>}
+      {continuationFailed && <p role="alert">{t('Список пока недоступен.')}</p>}
       {view.nextCursor !== null && <Button type="button" disabled={loadingMore} onClick={() => void load(view)}>
-        {t('Показать ещё')}
+        {t(continuationFailed ? 'Повторить' : 'Показать ещё')}
       </Button>}
     </>}
   </div>;
