@@ -79,7 +79,7 @@ requirement	dag_area	status	verification_reference	revision
 В78	A3	partial	E-28, E-38, E-46	-
 В79	A4	partial	E-11	-
 В80	A4	partial	E-11	-
-В81	A2, A5	partial	E-197, E-301, E-302, E-441, E-456, E-664, acceptance: scoped live sending through Windows Electron and Go Relay, acceptance: final Chromium renderer	941f5b8, 8ca3b80e, 467778fd, 21e20f0, 706675e, 77b251a2, 874b0191
+В81	A2, A5	partial	E-197, E-301, E-302, E-441, E-456, E-664, acceptance: scoped live sending through Windows Electron and Go Relay for text and attachments, acceptance: final Chromium renderer	941f5b8, 8ca3b80e, 467778fd, 21e20f0, 706675e, 77b251a2, 874b0191, a3d2c44f
 В82	A5	partial	E-35, E-43, acceptance: native Paw retry and draft recovery	-, b059482a
 В83	A5	partial	E-313	-
 В84	A2, A5	partial	E-201, E-202	-
@@ -92,7 +92,7 @@ requirement	dag_area	status	verification_reference	revision
 В91	A5	partial	E-460	d578fdf
 В92	A5	partial	E-415, E-426, E-430, E-432, E-434, E-438	50d167ac
 В93	A5	partial	E-415	-
-В94	A5	partial	E-350, E-351, E-356, E-357, E-358, E-359	167677dd, ef44bb97, 8503ea93, 861d7e47, 32920f00
+В94	A5	partial	E-350, E-351, E-356, E-357, E-358, E-359, acceptance: native byte-exact attachment download and renewal after expiry	167677dd, ef44bb97, 8503ea93, 861d7e47, 32920f00, a3d2c44f
 В95	A6	implemented-local	E-436	34844aa5, f951265e
 В96	A6	implemented-local	E-181	4bd9314
 В97	A6	partial	E-183, E-185, E-347, acceptance: unread conversations across protected directory pages	728ac72c, 509044e1
