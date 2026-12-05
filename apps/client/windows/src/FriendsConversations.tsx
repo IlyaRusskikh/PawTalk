@@ -778,20 +778,8 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
           const page = peerId ? await open(peerId, null) : await resume?.();
           if (current === request.current && !document.hidden && document.hasFocus() &&
               page?.status === 'ready' && (!peerId || page.peerId === peerId)) {
-            setView({ kind: 'conversation', peerId: page.peerId, alias: page.alias, favorite: page.favorite, hidden: page.hidden,
-              ...(peerId && { acceptanceQueued: true }),
-              draftToken: page.draftToken, draft: page.draftToken ? page.draft : undefined,
-              sendToken: page.sendToken, deliveryRouteMissing: page.deliveryRouteMissing, temporaryTextOnly: page.temporaryTextOnly,
-              attachmentToken: page.attachmentToken,
-              canSendGallery: page.canSendGallery,
-              canReply: page.canReply, deliveryToken: page.deliveryToken, profileExchange: page.profileExchange,
-              identityConfirmed: page.identityConfirmed,
-              canMutateText: page.canMutateText,
-              canSharePins: page.canSharePins,
-              canReadSharedPins: page.canReadSharedPins,
-              updateCursor: page.updateCursor, outgoingHistory: page.outgoingHistory,
-              unreadFrom: page.unreadFrom, readToken: page.readToken,
-              items: page.items, cursor: page.nextCursor, status: 'ready' });
+            setView(updatedHistory({ kind: 'conversation', peerId: page.peerId, items: [], cursor: null, status: 'loading',
+              ...(peerId && { acceptanceQueued: true }) }, page, page));
           }
         } catch {
           // A failed resume leaves Friends available.

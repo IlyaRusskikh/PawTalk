@@ -4082,13 +4082,13 @@ async function run() {
   window.desktop.readFriendsConversationUpdates = (...args) => deferred(interactiveReads, args);
   window.desktop.actOnFriendsInteractiveMessage = (...args) => deferred(interactiveActions, args);
   window.desktop.createFriendsInteractiveMessage = (...args) => deferred(interactiveCreations, args);
-  await enterFriends([{ peerId }]);
   const interactiveOpen = opens.length;
-  await click(peerId);
-  (await request(opens, interactiveOpen, [peerId, null])).resolve({ ...queuePage, outgoingHistory:true,
+  await enterFriends([], { ...queuePage, peerId, outgoingHistory:true,
     deliveryToken:'interactive-delivery', updateCursor:'interactive-first', canInteract:true, canCreateInteractive:true,
     items:[closedPoll, hiddenPoll, cutoff, fork, checklist, budget, editable, fileItem, regular] });
-  await until(() => displayCard(hiddenPoll) && displayCard(checklist) && displayCard(budget), 'Protected interactive rows did not render');
+  await until(() => displayCard(hiddenPoll) && displayCard(checklist) && displayCard(budget),
+    'Resuming the conversation did not restore its protected interactive rows');
+  check(opens.length === interactiveOpen, 'Returning to an interactive conversation opened it a second time');
   const hiddenCard = displayCard(hiddenPoll);
   check(hiddenCard.querySelector('.poll-question').textContent === literalTitle &&
     hiddenCard.querySelector('.poll-answer-label').textContent === literalOption &&
