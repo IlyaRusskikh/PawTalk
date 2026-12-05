@@ -112,6 +112,82 @@ test('a shared Relay keeps the standby cursor and routes attachment wakes only t
   assert.deepEqual(closed, [pages[0].inbox]);
 });
 
+test('a replaced Relay keeps its slot until asynchronous mailbox close settles', async t => {
+  const retiring = route(1), unaffected = route(2), waiting = route(3);
+  const releaseClose = Promise.withResolvers();
+  const pages = [];
+  let closing = false;
+  const worker = fixture(t, async ({ inbox }) => {
+    pages.push(inbox);
+    return finished;
+  });
+  const delayedClose = { ...retiring.config, async close(inbox) {
+    closing = true;
+    worker.replaceRoutes([unaffected.config, waiting.config]);
+    await releaseClose.promise;
+    inbox.close();
+  } };
+  try {
+    worker.replaceRoutes([delayedClose, unaffected.config]);
+    await until('two initial inboxes did not run', () =>
+      [retiring, unaffected].every(entry => pages.includes(entry.attempts[0]?.inbox)));
+    worker.replaceRoutes([unaffected.config, waiting.config]);
+    await until('retired route did not start closing', () => closing);
+    const previousTurns = pages.filter(inbox => inbox === unaffected.attempts[0].inbox).length;
+    await until('retirement prevented an existing route from taking another turn', () =>
+      pages.filter(inbox => inbox === unaffected.attempts[0].inbox).length > previousTurns);
+    assert.equal(waiting.attempts.length, 0, 'a third socket cannot open before one of the first two closes');
+    assert.equal(unaffected.attempts.length, 1, 'the unaffected route keeps its authenticated mailbox');
+  } finally {
+    releaseClose.resolve();
+  }
+  await until('waiter did not start when the closing slot was released', () => waiting.attempts.length === 1);
+  assert.equal(retiring.attempts[0].closes, 1);
+});
+
+test('a late canceled open retains its slot during async close and shutdown waits for it', async t => {
+  const releaseOpen = Promise.withResolvers();
+  const releaseClose = Promise.withResolvers();
+  const retiring = route(1, () => releaseOpen.promise);
+  const unaffected = route(2), waiting = route(3);
+  const pages = [];
+  let closing = false;
+  const worker = fixture(t, async ({ inbox }) => {
+    pages.push(inbox);
+    return finished;
+  });
+  const delayedClose = { ...retiring.config, async close(inbox) {
+    closing = true;
+    await releaseClose.promise;
+    inbox.close();
+  } };
+  let stopped;
+  try {
+    worker.replaceRoutes([delayedClose, unaffected.config]);
+    await until('delayed open and second route did not start', () =>
+      retiring.attempts.length === 1 && pages.includes(unaffected.attempts[0]?.inbox));
+    worker.replaceRoutes([unaffected.config, waiting.config]);
+    assert.equal(retiring.attempts[0].signal.aborted, true);
+    releaseOpen.resolve();
+    await until('late handle was not closed', () => closing);
+    const previousTurns = pages.filter(inbox => inbox === unaffected.attempts[0].inbox).length;
+    await until('unaffected route stopped while closing a late handle', () =>
+      pages.filter(inbox => inbox === unaffected.attempts[0].inbox).length > previousTurns);
+    assert.equal(waiting.attempts.length, 0);
+    assert.equal(pages.includes(retiring.attempts[0].inbox), false, 'a canceled mailbox must never be used');
+    let didStop = false;
+    stopped = worker.stop().then(() => { didStop = true; });
+    await delay(10);
+    assert.equal(didStop, false);
+  } finally {
+    releaseOpen.resolve();
+    releaseClose.resolve();
+  }
+  await stopped;
+  assert.equal(retiring.attempts[0].closes, 1);
+  assert.equal(waiting.attempts.length, 0, 'release must not wake work after shutdown');
+});
+
 test('an explicit attachment request advances the next sweep without interrupting a live cursor', async t => {
   const relay = route(1);
   const release = Promise.withResolvers();

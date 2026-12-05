@@ -48,13 +48,23 @@ function createRelayInboxWorker({ local, resolvePeer, processPage = processRelay
   let stopped = false;
   let nextRequestedWake = 0;
 
+  function releaseConnection(route) {
+    if (!route.opening && !route.closing) connections.delete(route);
+  }
+
   function closeInbox(route, inbox) {
     if (!inbox) return;
-    function closeMailbox() { try { inbox.close(); } catch { /* the route is already detached */ } }
+    function closeMailbox() { try { return inbox.close(); } catch { /* the route is already detached */ } }
     if (!route.close) { closeMailbox(); return; }
+    route.closing = true;
     let task;
-    try { task = route.close(inbox); } catch { closeMailbox(); return; }
-    const closed = Promise.resolve(task).catch(closeMailbox).finally(() => closing.delete(closed));
+    try { task = route.close(inbox); } catch { task = closeMailbox(); }
+    const closed = Promise.resolve(task).catch(closeMailbox).catch(() => undefined).finally(() => {
+      closing.delete(closed);
+      route.closing = false;
+      releaseConnection(route);
+      schedule();
+    });
     closing.add(closed);
   }
 
@@ -65,13 +75,15 @@ function createRelayInboxWorker({ local, resolvePeer, processPage = processRelay
     route.sweepUntilMs = null;
     route.sweepPages = 0;
     closeInbox(route, inbox);
-    // An open in progress retains its slot until the connector settles and
-    // closes any handle it returned after cancellation.
-    if (!route.opening) connections.delete(route);
+    // Both a canceled opener and a detached inbox still own the reservation
+    // until the connector settles and finishes releasing the handle.
+    releaseConnection(route);
   }
 
   function reclaimableConnection(now) {
-    const idle = [...connections].filter(entry => !entry.active);
+    // Let an existing close free its slot before detaching another mailbox.
+    if (closing.size) return null;
+    const idle = [...connections].filter(entry => !entry.active && !entry.opening);
     const completed = idle.find(entry => entry.cursor === null) ?? idle.find(entry => entry.sweepUntilMs <= now);
     if (completed) return completed;
     // Keep one live cursor progressing past skipped or unsettled entries.
@@ -84,6 +96,7 @@ function createRelayInboxWorker({ local, resolvePeer, processPage = processRelay
   }
 
   function reserveConnection(route, now) {
+    if (route.closing) return false;
     if (connections.delete(route)) {
       connections.add(route);
       return true;
@@ -92,6 +105,7 @@ function createRelayInboxWorker({ local, resolvePeer, processPage = processRelay
       const idle = reclaimableConnection(now);
       if (!idle) return false;
       disconnect(idle);
+      if (connections.size === maxActive) return false;
     }
     connections.add(route);
     return true;
@@ -159,7 +173,7 @@ function createRelayInboxWorker({ local, resolvePeer, processPage = processRelay
         ? previous
         : { key: String(++serial), open, close, processPage: routeProcess, supportsSelection, relayId, generationId,
           inbox: null, cursor: null, dueAtMs: now, failures: 0,
-          sweepUntilMs: null, sweepPages: 0, opening: false, connectionRetryAtMs: 0 };
+          sweepUntilMs: null, sweepPages: 0, opening: false, closing: false, connectionRetryAtMs: 0 };
       route.expiresAtMs = expiresAtMs;
       admitted.set(id, route);
     }
@@ -241,7 +255,9 @@ function createRelayInboxWorker({ local, resolvePeer, processPage = processRelay
       if (!lease) break;
       const route = byKey.get(lease.relayId);
       if (!reserveConnection(route, now)) {
-        const nextRelease = Math.min(...[...connections].map(({ active, sweepUntilMs }) =>
+        // A pending close has no deadline. Its own completion wakes waiters
+        // rather than turning a cleared cursor's null deadline into a timer.
+        const nextRelease = closing.size ? Infinity : Math.min(...[...connections].map(({ active, sweepUntilMs }) =>
           active ? (active.controller.signal.aborted ? Infinity : active.deadline) : sweepUntilMs));
         route.connectionRetryAtMs = Math.max(now + 1, nextRelease);
         work.release(lease);
