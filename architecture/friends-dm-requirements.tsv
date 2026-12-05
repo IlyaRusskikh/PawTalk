@@ -98,20 +98,20 @@ requirement	dag_area	status	verification_reference	revision
 В97	A6	partial	E-183, E-185, E-347	728ac72c, 509044e1
 В98	A0, A6	partial	E-07, E-08, E-18, E-20, E-44, E-436	34844aa5
 В99	A6	partial	E-199, E-202, E-239	dcd05fb
-В100	A0, A6	partial	E-199, E-202, E-205, E-209, E-225, E-228, E-230, E-245, E-460, acceptance: reply history and local removal	01f5427, 722c9b0, ebbc811, 86f77fa, d578fdf, d0b7ffd, 6b7c58b1
-В101	A6	partial	E-286, E-346, E-663	681c3da2, 14777266
+В100	A0, A6	partial	E-199, E-202, E-205, E-209, E-225, E-228, E-230, E-245, E-460, acceptance: reply history and local removal, native author edit and removal for everyone	01f5427, 722c9b0, ebbc811, 86f77fa, d578fdf, d0b7ffd, 6b7c58b1, fe1d9b92
+В101	A6	partial	E-286, E-346, E-663, acceptance: voting and poll creation after resume in Chromium	681c3da2, 14777266, 66528bbe
 В102	A6	partial	E-187, E-213, E-215	1922f14, 1c8c4bb
 В103	A6	partial	E-347, E-348	8c6ee387, 2740971b
 В104	A6	partial	E-192, E-470, E-475, E-477, acceptance: original from shared pins in Chromium and native Paw	a81b2b8, 1c97f29, a6db85f, b0cdfc7, 7637d683, 6d104d41
 В105	A6	implemented-local	E-189	c05fe11
-В106	A6	partial	E-190, E-191, E-205	6f6f711
+В106	A6	partial	E-190, E-191, E-205, acceptance: native Shift removal and immediate quote redaction	6f6f711, 09596327
 В107	A6	partial	E-183, E-184, E-202, E-223, E-450, acceptance: Windows notification history and badge	a48095a, fc56721, 42e2c40f
 В108	A6	partial	E-193, E-450	f7882e9, fc56721
 В109	A6	partial	E-193, E-194, E-450	f7882e9, fd1e343, fc56721
 В110	A6	partial	E-450, acceptance: notification navigation in the active Windows client	fc56721, 42e2c40f, 0d4fab1a
 В111	A5, A6	partial	E-349, E-351	167677dd
 В112	A5, A6	partial	E-209, E-590, E-591, acceptance: explicit link selection and older native recipient	623ba25c
-В113	A5, A6	implemented-local	E-186	b509159
+В113	A5, A6	implemented-local	E-186, acceptance: native attachment draft after process termination on the development diff	b509159, d2e73204 + draft diff
 В114	A6	partial	E-399, E-402, E-407	-
 В115	A6, A7	partial	E-396, E-435, E-439, E-444	91087f80, 8f74b1c6, cf00fbe
 В116	A3, A7	open	-	-
@@ -131,7 +131,7 @@ requirement	dag_area	status	verification_reference	revision
 В130	A3, A4	partial	E-25, E-27, E-33, E-484, E-486, E-495, E-498	099713c, aae00544, 31f5773a
 В131	A2, A7	partial	E-22, E-23, E-31, E-32, E-42	-
 В132	A2, A7	partial	E-404, E-405, E-406, E-435, E-439, E-444, E-449, E-455, E-462, E-465, E-468, E-476	91087f80, 8f74b1c6, cf00fbe, 857a07a, 11e48b5, a09a63d, aab081a4, 9dd84a4c, d01f8de
-В133	A2, A7	partial	E-453, E-456, E-490, E-500	93decee, 706675e, 6e92d960, b1b5d776
+В133	A2, A7	partial	E-453, E-456, E-490, E-500, acceptance: confirmed runtime and authority revision in terminal Manager	93decee, 706675e, 6e92d960, b1b5d776, aa942191
 В134	A7	partial	E-492, E-493, E-496	bbf8a307, 365de53d, 2c8a53c7, e4d1528a
 В135	A7	partial	E-435, E-439, E-447, E-448, E-481, E-487, E-490, acceptance: current operator guidance	91087f80, 8f74b1c6, b408989, c7152fe, e79ec6b, f5b2883c, 6e92d960, 273b219c, f7795f92
 В136	A3, A8	partial	E-28, E-38, E-46	-
