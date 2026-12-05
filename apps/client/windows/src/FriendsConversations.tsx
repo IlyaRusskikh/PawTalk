@@ -1565,8 +1565,15 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
           return;
         }
         setReplyDraft(previous => previous && (!target || historyKey(previous.target) === historyKey(target)) ? null : previous);
-        const items = target ? view.items.filter(item => item.direction !== target.direction || item.messageId !== target.messageId)
-          : clearMixed ? [] : view.items.filter(item => item.direction === 'outgoing');
+        const removedKey = target ? historyKey(target) : null;
+        const wasRemoved = (item: Parameters<typeof historyKey>[0]) => removedKey ? historyKey(item) === removedKey
+          : clearMixed || item.direction !== 'outgoing';
+        const items = view.items.filter(item => !wasRemoved(item)).map(item => {
+          const reply = item.replyTo;
+          if (!reply || reply.status !== 'available' || !wasRemoved(reply)) return item;
+          const unavailable: FriendsReplyPreview = { messageId: reply.messageId, direction: reply.direction, status: 'unavailable' };
+          return { ...item, replyTo: unavailable };
+        });
         refreshed = { ...view, cursor: null, readToken: undefined, items };
         setView({ ...refreshed, status: 'loading' });
         if (!immediateTrigger) setRemoval({ target: target && { ...target, text: '' }, status: 'refreshing' });

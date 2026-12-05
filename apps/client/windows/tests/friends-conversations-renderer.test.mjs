@@ -3332,7 +3332,9 @@ async function run() {
   const replyDraftToken = 'reply-draft-token';
   const replySendToken = 'reply-send-token';
   const quotedIncoming = { messageId:'4'.repeat(64), sequence:2, text:'Incoming target ||private spoiler text||' };
-  const quotedOutgoing = { ...ownItem, messageId:'8'.repeat(64), text:'Earlier outgoing target' };
+  const removedQuotePreview = 'Private quoted excerpt';
+  const quotedOutgoing = { ...ownItem, messageId:'8'.repeat(64), text:'Earlier outgoing target',
+    replyTo:{ messageId:quotedIncoming.messageId, direction:'incoming', status:'available', preview:removedQuotePreview } };
   const replyBody = '**Reply text** stays editable ||private preview text|| https://preview-privacy.invalid/demo.gif';
   const replyReplacement = 'New draft while reply is committing';
   (await request(opens, replyOpen, [peerId, null])).resolve({ ...firstMessage, peerId, outgoingHistory:true, canReply:true,
@@ -3435,11 +3437,16 @@ async function run() {
   const rejectedFast = await request(removals, nextFastRemoval, [peerId, quotedIncoming.messageId]);
   check(!removalDialog(), 'Shift-click displayed the normal confirmation');
   rejectedFast.resolve({ status:'unavailable' });
-  await until(() => shown('Не удалось удалить сообщение. Попробуйте ещё раз.') && replyContext(), 'Failed Shift-click hid the error or lost the quote');
+  await until(() => shown('Не удалось удалить сообщение. Попробуйте ещё раз.') && replyContext() && shown(removedQuotePreview),
+    'Failed Shift-click hid the error or lost the quote');
   fastDelete();
   (await request(removals, nextFastRemoval + 1, [peerId, quotedIncoming.messageId])).resolve({ status:'removed' });
-  (await request(opens, replyOpen + 1, [peerId, null])).resolve({ ...firstMessage, peerId, outgoingHistory:true, canReply:true,
-    items:[quotedOutgoing], draft:replyReplacement, draftToken:'reply-new-draft-token', sendToken:'reply-new-send-token' });
+  const afterFastDeletion = await request(opens, replyOpen + 1, [peerId, null]);
+  await until(() => !shown('Incoming target') && !shown(removedQuotePreview) && shown('Исходное сообщение уже недоступно.'),
+    'Confirmed local deletion left the removed text visible in a reply while history reloaded');
+  const redactedReply = { ...quotedOutgoing, replyTo:{ messageId:quotedIncoming.messageId, direction:'incoming', status:'unavailable' } };
+  afterFastDeletion.resolve({ ...firstMessage, peerId, outgoingHistory:true, canReply:true,
+    items:[redactedReply], draft:replyReplacement, draftToken:'reply-new-draft-token', sendToken:'reply-new-send-token' });
   await until(() => !replyContext() && exactDraft(replyReplacement) && !removalDialog(), 'Fast deletion did not clear only the deleted quote');
   await until(() => !shown('Incoming target') && removeButton(quotedOutgoing.text)?.getAttribute('aria-disabled') === null,
     'Shift-delete did not finish reloading the protected conversation');
