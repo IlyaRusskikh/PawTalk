@@ -257,6 +257,12 @@ On `a6c1441a`, two Windows clients retained their protected voice session and th
 
 On `f0983a72`, the same co-resident setup used persistent Relay with file-backed JetStream. During six seconds of injected pressure it rejected 12 new attachment reservations and returned the exact bytes for 12 reads of a previously accepted envelope. A new reservation succeeded after recovery. LiveKit decoded 134 synthetic video frames on the same protected track during pressure and recovery, with no signaling reconnect. The run used production handlers on loopback with fixture authority. Sustained hardware load, physical media and wide-area network acceptance remain open.
 
+## Opening a Friends notification in the active Windows client
+
+After the live notification target passes the protected history check, Paw opens the addressed incoming message. It can read up to four additional local history pages, reuses the loaded conversation when available and preserves its draft. An outgoing row with the same ID cannot take focus. Clearing protected history or losing authorized foreground invalidates the lookup. The Windows taskbar description uses the same `99+` display threshold as the overlay icon. The renderer fixture covers live activation and late results through test IPC. Installed Action Center activation and operating-system notification policy require a separate interactive Windows session.
+
+Separate native Windows Electron and Go HTTPS runs verified notification policy against protected SQLCipher history and delivery of read receipts using libsignal. These runs used fixture authorizations over loopback.
+
 ## Local removal of a quoted message on Windows
 
 On `d0b7ffde`, a native Windows Electron test sent an encrypted reply through Go HTTPS and JetStream and verified its device receipt. The original was a test incoming row in a migrated SQLCipher profile. The protected preload removed that row from local history. The reply displayed an unavailable quote without its preview immediately and after a separate Electron launch. The reply kept its logical ID and delivered status, and the original send still had exactly two byte-identical submissions after an injected lost response. The run covered the protected history operation. The Shift shortcut and jumping to an older quote were covered separately in Chromium with fixture IPC.

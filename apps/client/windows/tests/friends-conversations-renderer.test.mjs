@@ -5243,16 +5243,27 @@ async function runNotificationTargetNavigation() {
     render(first);
     const opening = await request(opens, 0, [peerId, null]);
     render(undefined);
-    opening.resolve({ ...history('4', 'Synthetic selected notification'), peerId });
-    await until(() => host.textContent.includes('Synthetic selected notification'), 'Notification did not open the exact conversation');
+    opening.resolve({ status:'ready', peerId, nextCursor:'notification-older-page', items:[{
+      messageId:first.messageId, text:'Same ID in outgoing history', direction:'outgoing', sequence:null,
+      sentAtMs:500, deliveryStatus:'device-delivered',
+    }] });
+    (await request(opens, 1, [peerId, 'notification-older-page'])).resolve({
+      ...history('4', 'Synthetic selected notification'), peerId,
+    });
+    await until(() => host.contains(document.activeElement) &&
+      document.activeElement.textContent.includes('Synthetic selected notification'),
+      'Notification did not focus the exact incoming message on an older page');
     render(second);
-    const pending = await request(opens, 1, [secondPeer, null]);
+    (await request(opens, 2, [secondPeer, null])).resolve({
+      ...history('6', 'Synthetic current notification conversation', 'notification-pending-page'), peerId:secondPeer,
+    });
+    const pending = await request(opens, 3, [secondPeer, 'notification-pending-page']);
     render(undefined);
     for (const clear of clearCallbacks) clear();
     pending.resolve({ ...history('5', 'Synthetic stale notification'), peerId: secondPeer });
     await delay(65);
     check(JSON.stringify(handled) === JSON.stringify([first.messageId, second.messageId]) &&
-      opens.length === 2 && !host.textContent.includes('Synthetic stale notification'),
+      opens.length === 4 && !host.textContent.includes('Synthetic stale notification'),
       'Notification routing repeated an activation or revealed it after foreground loss');
   } finally {
     flushSync(() => renderer.unmount());

@@ -103,7 +103,7 @@ function updateTaskbarBadge(count = notificationCount) {
   notificationCount = count;
   if (process.platform === 'win32' && win && !win.isDestroyed() && (win.isVisible() || win.isMinimized())) {
     const combined = count + friendsNotificationCount;
-    const label = friendsNotificationCount === 100 ? '99+' : combined;
+    const label = combined > 99 ? '99+' : combined;
     win.setOverlayIcon(taskbarBadge(nativeImage, combined), combined ? t('Новых сообщений: {0}', label) : '');
   }
 }

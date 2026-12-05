@@ -404,6 +404,14 @@ function updatedHistory(previous: HistoryView, page: Extract<FriendsHistoryPage,
   };
 }
 
+type HistoryJumpPage = { page: Extract<FriendsHistoryPage, { status: 'ready' }>; confirmed?: ConfirmedHistoryPage };
+
+function appendHistoryJump(view: HistoryView, pages: HistoryJumpPage[]): HistoryView {
+  const updated = pages.reduce((current, { page, confirmed }) => updatedHistory(current, page, confirmed), view);
+  // Browsing older history does not authorize acknowledging the newly loaded range.
+  return { ...updated, readToken: view.readToken, liveReadToken: view.liveReadToken };
+}
+
 type RelayDiagnosticsScope = {
   peerId: string;
   draftToken: string;
@@ -1327,7 +1335,18 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
           showFailure(page.status);
           return;
         }
-        setView(updatedHistory(next, page, confirmed));
+        const history = updatedHistory(next, page, confirmed);
+        if (next.kind === 'conversation' && next.cursor === null && next.searchTarget) {
+          const result = await readHistoryJump(history, next.searchTarget, mayDisplay);
+          if (!mayDisplay()) return;
+          if (result.status !== 'ready') {
+            close();
+            return;
+          }
+          setView(appendHistoryJump(history, result.pages));
+        } else {
+          setView(history);
+        }
       }
     } catch {
       if (mayDisplay()) showFailure('unavailable');
@@ -1342,7 +1361,12 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
     const { peerId, messageId } = notificationTarget;
     onNotificationHandled?.(messageId);
     setCheckingResume(false);
-    void load({ kind: 'conversation', peerId, items: [], cursor: null, status: 'loading' });
+    const target = { messageId, direction: 'incoming' as const };
+    if (view?.kind === 'conversation' && view.status === 'ready' && view.peerId === peerId) {
+      openHistoryMessage(target);
+    } else {
+      void load({ kind: 'conversation', peerId, searchTarget: target, items: [], cursor: null, status: 'loading' });
+    }
   }, [notificationTarget, onNotificationHandled, open, searching, view?.status, writingConversation]);
 
   function showList() {
@@ -2430,26 +2454,43 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
     if (bookmarksOpen) openHistoryMessage(target, true);
   }
 
+  async function readHistoryJump(selected: HistoryView, target: FriendsReplyTarget, current: () => boolean) {
+    const targetKey = historyKey(target);
+    const pages: HistoryJumpPage[] = [];
+    if (selected.items.some(item => historyKey(item) === targetKey)) return { status: 'ready' as const, pages };
+    const seen = new Set<string>();
+    let cursor = selected.cursor;
+    while (cursor !== null && pages.length < historyJumpPageLimit && !seen.has(cursor)) {
+      if (!current()) return { status: 'locked' as const };
+      seen.add(cursor);
+      const livePage = selected.kind === 'conversation' ? await open?.(selected.peerId, cursor) : undefined;
+      const reply = selected.kind === 'conversation' ? livePage : await read(selected.peerId, cursor);
+      if (reply?.status === 'locked' || reply?.status === 'identity-required' || reply?.status === 'none') return reply;
+      if (reply?.status !== 'ready' || (livePage?.status === 'ready' && livePage.peerId !== selected.peerId) ||
+          (reply.nextCursor !== null && seen.has(reply.nextCursor))) break;
+      pages.push({ page: reply, ...(livePage?.status === 'ready' && { confirmed: livePage }) });
+      if (reply.items.some(item => historyKey(item) === targetKey)) break;
+      cursor = reply.nextCursor;
+    }
+    return { status: 'ready' as const, pages };
+  }
+
   function openHistoryMessage(target: FriendsReplyTarget, fromBookmarks = false) {
     if (!view || view.kind === 'list' || view.status !== 'ready' ||
         pending.current || writeInFlight.current || searchInFlight.current || document.hidden || !document.hasFocus()) return;
     const selected = view;
     const targetKey = historyKey(target);
     const epoch = liveEpoch.current;
-    type ReadPage = { page: Extract<FriendsHistoryPage, { status: 'ready' }>; confirmed?: ConfirmedHistoryPage };
     if (fromBookmarks) {
       restoreBookmarksFocus.current = false;
       setBookmarksOpen(false);
     }
 
-    function reveal(pages: ReadPage[]) {
+    function reveal(pages: HistoryJumpPage[]) {
       setView(previous => {
         if (previous?.kind !== selected.kind || previous.peerId !== selected.peerId ||
             previous.status !== 'ready' || previous.cursor !== selected.cursor) return previous;
-        const next = pages.reduce<HistoryView>((current, { page, confirmed }) => updatedHistory(current, page, confirmed),
-          { ...previous, searchTarget: target });
-        // Opening older history does not acknowledge newly loaded unread coverage.
-        return { ...next, readToken: previous.readToken, liveReadToken: previous.liveReadToken };
+        return appendHistoryJump({ ...previous, searchTarget: target }, pages);
       });
     }
 
@@ -2459,24 +2500,8 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
     }
 
     if (fromBookmarks) restoreBookmarksFocus.current = true;
-    void runHistoryOperation(async () => {
-      const pages: ReadPage[] = [];
-      const seen = new Set<string>();
-      let cursor: string | null = selected.cursor;
-      while (cursor !== null && pages.length < historyJumpPageLimit && !seen.has(cursor)) {
-        if (epoch !== liveEpoch.current || document.hidden || !document.hasFocus()) return { status: 'locked' as const };
-        seen.add(cursor);
-        const livePage = selected.kind === 'conversation' ? await open?.(selected.peerId, cursor) : undefined;
-        const reply = selected.kind === 'conversation' ? livePage : await read(selected.peerId, cursor);
-        if (reply?.status === 'locked' || reply?.status === 'identity-required' || reply?.status === 'none') return reply;
-        if (reply?.status !== 'ready' || (livePage?.status === 'ready' && livePage.peerId !== selected.peerId) ||
-            (reply.nextCursor !== null && seen.has(reply.nextCursor))) break;
-        pages.push({ page: reply, ...(livePage?.status === 'ready' && { confirmed: livePage }) });
-        if (reply.items.some(item => historyKey(item) === targetKey)) break;
-        cursor = reply.nextCursor;
-      }
-      return { status: 'ready' as const, pages };
-    }, result => {
+    void runHistoryOperation(() => readHistoryJump(selected, target,
+      () => epoch === liveEpoch.current && !document.hidden && document.hasFocus()), result => {
       if (result.status === 'none') close();
       else reveal(result.status === 'ready' ? result.pages : []);
     });
