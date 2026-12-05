@@ -253,6 +253,26 @@ MESSAGES = {
  'tui_relay_guide_checkpoint':('Если Relay нужен сейчас, попросите администратора хоста отдельно проверить его работу.','If Relay is needed now, ask the host administrator to check it separately.'),
  'tui_relay_guide_register':('Если вам нужен Relay, зарегистрируйте его службу из обзора. После регистрации можно запустить её отдельным действием.',
                              'If you need Relay, register its service from the overview. You can then start it as a separate action.'),
+ 'tui_relay_guide_broker':('Проверьте журнал Server и состояние брокера Relay. После устранения сбоя обновите обзор.',
+                           'Check the Server log and Relay broker. Refresh the overview after recovery.'),
+ 'tui_relay_guide_disk':('Проверьте свободное место на томе Relay. Освободите постороннее место или увеличьте том, сохранив данные Relay.',
+                         'Check free space on the Relay volume. Free unrelated space or extend the volume while retaining Relay data.'),
+ 'tui_relay_guide_pressure':('Проверьте счётчики и журнал Relay. Обновите обзор после снижения нагрузки.',
+                             'Check Relay counters and the journal. Refresh the overview after the load falls.'),
+ 'tui_relay_guide_compatibility':('Оставьте Relay в карантине. Сверьте версии Server и Manager с оператором хоста.',
+                                  'Leave Relay in quarantine. Verify the Server and Manager versions with the host operator.'),
+ 'tui_relay_guide_storage':('Оставьте Relay в карантине. Попросите оператора хоста проверить хранилище и подтверждённую копию.',
+                           'Leave Relay in quarantine. Ask the host operator to check storage and the verified backup.'),
+ 'tui_relay_guide_wait':('Дождитесь подтверждённого режима. Если статус не обновится, проверьте журнал Relay и диагностику.',
+                        'Wait for a confirmed mode. Check the Relay journal and diagnostics if the status does not update.'),
+ 'tui_relay_guide_paused':('Проверьте причину паузы. Возобновите приём, когда это безопасно и команда доступна.',
+                          'Check the reason for the pause. Resume intake when it is safe and the action is available.'),
+ 'tui_relay_guide_running':('Проверьте журнал Relay, если нужно посмотреть недавние события.',
+                           'Check the Relay journal to see recent events.'),
+ 'tui_relay_guide_wiping':('Проверьте ход очистки. Продолжайте только ранее подтверждённую операцию.',
+                          'Check wipe progress. Resume only the previously confirmed operation.'),
+ 'tui_relay_guide_disabled':('Relay отключён после очистки. Для нового запуска обратитесь к администратору хоста.',
+                            'Relay was disabled after wiping. Contact the host administrator to start it again.'),
  'tui_relay_diagnostic_code':('Источник: локальная запись Manager\nКод состояния: {state}','Source: local Manager record\nState code: {state}'),
  'tui_relay_progress':('Ход восстановления','Recovery progress'),
  'tui_relay_progress_unavailable':('Записи о восстановлении недоступны. Исход операций неизвестен.','Recovery records unavailable. Operation outcomes are unknown.'),
@@ -863,6 +883,17 @@ def _tui_relay_observation_fresh(observation):
             and 0 <= time.time_ns() // 1_000_000 - observation['observedAtMs'] < _TUI_RELAY_OBSERVATION_LIFETIME_MS)
 
 
+def _tui_relay_expiry_delay(observation):
+    if not _tui_relay_observation_fresh(observation):
+        return None
+    now = time.time_ns() // 1_000_000
+    expires = observation['observedAtMs'] + _TUI_RELAY_OBSERVATION_LIFETIME_MS
+    disk = observation.get('disk')
+    if disk is not None and now < disk['expiresAtMs']:
+        expires = min(expires, disk['expiresAtMs'])
+    return max(0, (expires - now) / 1000)
+
+
 _RELAY_WARNINGS_MAX = {'profilePercent': 100, 'loadPercent': 100, 'diskFreeMiB': (2**53 - 1) // 2**20}
 _RELAY_WARNINGS_DEFAULTS = dict.fromkeys(_RELAY_WARNINGS_MAX, 0)
 
@@ -960,6 +991,32 @@ def _tui_relay_runtime_state(observation, lang):
     condition = ' · '.join(text(f'tui_relay_{key}_{state[key]}', lang)
                            for key in ('health', 'pressure') if state[key] != 'unknown')
     return (modes, *((condition,) if condition else ()), text('tui_relay_delivery_unconfirmed', lang))
+
+
+def _tui_relay_guide(state, service, actions, observation, lang):
+    if service == 'unsupported' and WINDOWS:
+        return text('tui_relay_reset_windows' if state == 'quarantined' else 'tui_relay_guide_windows', lang)
+    reason = 'register' if 'register' in actions else state.replace('-', '_')
+    if state == 'checkpoint' and service == 'active' and _tui_relay_observation_fresh(observation):
+        runtime = observation.get('state', {})
+        health, fault = runtime.get('health'), runtime.get('reason')
+        disk = observation.get('disk')
+        disk_low = bool(disk and time.time_ns() // 1_000_000 < disk['expiresAtMs'] and disk['freeBytes'] <= disk['minimum'])
+        if health == 'quarantined':
+            reason = {'unsupported-schema': 'compatibility', 'storage-integrity': 'storage'}.get(fault, 'quarantined')
+        elif health == 'degraded' and fault == 'broker':
+            reason = 'broker'
+        elif disk_low or health == 'degraded' and fault == 'disk-pressure':
+            reason = 'disk'
+        elif health == 'degraded' and fault == 'recovering':
+            reason = 'wait'
+        elif runtime.get('pressure') in ('constrained', 'over-limit'):
+            reason = 'pressure'
+        elif health == 'healthy' and runtime.get('appliedMode') == runtime.get('desiredMode'):
+            reason = {'paused-ingress': 'paused', 'running': 'running'}.get(runtime.get('appliedMode'), reason)
+        elif runtime.get('appliedMode') is not None and runtime.get('desiredMode') != runtime.get('appliedMode'):
+            reason = 'wait'
+    return text(f'tui_relay_guide_{reason}', lang)
 
 
 def _tui_relay_operations(execute, lang):
@@ -1250,14 +1307,8 @@ def tui_relay_overview(execute, ui, warning_preferences=None):
         if choose_timed is None:
             choice = ui.choose(text('tui_relay',lang), items, status=details, selected=selected)
         else:
-            interval = 10
-            if _tui_relay_observation_fresh(observation):
-                expires = observation['observedAtMs'] + _TUI_RELAY_OBSERVATION_LIFETIME_MS
-                disk = observation.get('disk')
-                now = time.time_ns() // 1_000_000
-                if disk is not None and now < disk['expiresAtMs']:
-                    expires = min(expires, disk['expiresAtMs'])
-                interval = max(0, min(3, (expires - now) / 1000))
+            delay = _tui_relay_expiry_delay(observation)
+            interval = 10 if delay is None else min(3, delay)
             choice = choose_timed(text('tui_relay',lang), items, status=details, selected=selected, interval=interval)
             if isinstance(choice, tuple):
                 refreshed_selection = [*items, back][choice[0]]
@@ -1273,14 +1324,23 @@ def tui_relay_overview(execute, ui, warning_preferences=None):
             if service == 'unsupported' and not WINDOWS:
                 ui.show(guide_label,text('tui_relay_guide_unsupported',lang))
                 continue
-            if service == 'unsupported':
-                guide = text('tui_relay_reset_windows' if state == 'quarantined' else 'tui_relay_guide_windows',lang)
-            else:
-                guide = text('tui_relay_guide_register' if 'register' in actions else f'tui_relay_guide_{suffix}',lang)
             help_items = [diagnostics, journal]
             if state == 'checkpoint' and (WINDOWS or service == 'active'):
                 help_items.append(text('tui_relay_inventory', lang))
-            while (action := ui.choose(guide_label,help_items,status=(guide,))) is not None:
+            help_selected = 0
+            while True:
+                guide_status = (_tui_relay_guide(state, service, actions, observation, lang),)
+                delay = _tui_relay_expiry_delay(observation) if not WINDOWS else None
+                if choose_timed is not None and delay is not None:
+                    action = choose_timed(guide_label, help_items, status=guide_status, selected=help_selected, interval=delay)
+                else:
+                    action = ui.choose(guide_label, help_items, status=guide_status, selected=help_selected)
+                if isinstance(action, tuple):
+                    help_selected = action[0]
+                    continue
+                if action is None:
+                    break
+                help_selected = action
                 if action == 2:
                     _tui_relay_grant_inventory(execute, ui)
                     continue

@@ -397,6 +397,87 @@ raise SystemExit(fullscreen_tui('en',execute))
                 self.assertNotIn('internal systemd details',rendered)
                 self.assertEqual(commands.count(('tui-relay-overview',)),2)
 
+    def test_relay_guide_uses_only_current_confirmed_faults(self):
+        now = 1796000000000
+        states = (
+            ({'health': 'degraded', 'reason': 'broker'}, 'broker'),
+            ({'health': 'degraded', 'reason': 'disk-pressure'}, 'disk'),
+            ({'health': 'quarantined', 'reason': 'storage-integrity'}, 'storage'),
+            ({'health': 'quarantined', 'reason': 'unsupported-schema'}, 'compatibility'),
+            ({'health': 'degraded', 'reason': 'recovering'}, 'wait'),
+            ({'pressure': 'over-limit'}, 'pressure'),
+            ({'health': 'healthy', 'desiredMode': 'paused-ingress', 'appliedMode': 'paused-ingress'}, 'paused'),
+        )
+        with patch.object(cli, 'WINDOWS', False):
+            for lang in ('ru', 'en'):
+                for runtime, reason in states:
+                    with self.subTest(lang=lang, reason=reason), patch.object(cli.time, 'time_ns', return_value=now * 1000000):
+                        observation = {'observedAtMs': now, 'state': runtime}
+                        guide = cli._tui_relay_guide('checkpoint', 'active', (), observation, lang)
+                        self.assertEqual(guide, cli.text('tui_relay_guide_' + reason, lang))
+                        expired = {**observation, 'observedAtMs': now - 5000}
+                        self.assertEqual(cli._tui_relay_guide('checkpoint', 'active', (), expired, lang),
+                                         cli.text('tui_relay_guide_checkpoint', lang))
+                        self.assertEqual(cli._tui_relay_guide('quarantined', 'active', (), observation, lang),
+                                         cli.text('tui_relay_guide_quarantined', lang))
+
+    def test_relay_guide_rechecks_freshness_when_returning_from_diagnostics(self):
+        now = 1796000000000
+        choices = iter((1, 0, None, None))
+        guidance = []
+        clock = [now]
+
+        def choose(heading, _items, *, status, selected=0):
+            if heading == cli.text('tui_relay_guide', 'en'):
+                guidance.extend(status)
+            return next(choices)
+
+        def show(heading, _body):
+            self.assertEqual(heading, cli.text('tui_relay_diagnostics', 'en'))
+            clock[0] += 5000
+
+        snapshot = ('checkpoint', 'active', False, False)
+        observed = {'observedAtMs': now, 'metrics': {}, 'state': {
+            'health': 'degraded', 'reason': 'broker', 'pressure': 'unknown', 'desiredMode': 'running', 'appliedMode': None,
+        }}
+        ui = SimpleNamespace(lang='en', choose=choose, show=show)
+        with (patch.object(cli, 'WINDOWS', False),
+              patch.object(cli, '_tui_relay_supervisor_read', return_value=(snapshot, observed, None)),
+              patch.object(cli.time, 'time_ns', side_effect=lambda: clock[0] * 1000000)):
+            cli.tui_relay_overview(lambda *_: (1, ''), ui)
+        self.assertEqual(guidance, [cli.text('tui_relay_guide_broker', 'en'), cli.text('tui_relay_guide_checkpoint', 'en')])
+
+    def test_idle_relay_guide_expires_the_fault_and_keeps_focus(self):
+        now = 1796000000000
+        clock = [now]
+        snapshot = ('checkpoint', 'active', False, False)
+        observation = {'observedAtMs': now, 'metrics': {}, 'state': {
+            'health': 'degraded', 'reason': 'broker', 'pressure': 'unknown', 'desiredMode': 'running', 'appliedMode': None,
+        }}
+        guide = cli.text('tui_relay_guide', 'en')
+        shown = []
+
+        def timed(heading, _items, *, status, selected, interval):
+            if heading != guide:
+                return 1 if not shown else None
+            shown.append((status[0], selected))
+            self.assertEqual(interval, 5)
+            clock[0] += 5000
+            return (1,)
+
+        def plain(heading, _items, *, status, selected):
+            self.assertEqual(heading, guide)
+            shown.append((status[0], selected))
+            return None
+
+        ui = SimpleNamespace(lang='en', choose_timed=timed, choose=plain)
+        with (patch.object(cli, 'WINDOWS', False),
+              patch.object(cli, '_tui_relay_supervisor_read', return_value=(snapshot, observation, None)),
+              patch.object(cli.time, 'time_ns', side_effect=lambda: clock[0] * 1000000)):
+            cli.tui_relay_overview(lambda *_: (1, ''), ui)
+        self.assertEqual(shown, [(cli.text('tui_relay_guide_broker', 'en'), 0),
+                                 (cli.text('tui_relay_guide_checkpoint', 'en'), 1)])
+
     def test_relay_overview_malformed_data_does_not_replace_status_with_output(self):
         for code, output in ((1,'private error'), (0,'not JSON'), (0,'{"hostState":"working"}'),
                              (0,'{"hostState":[]}'), (0,'{"hostState":"checkpoint","mode":"running"}')):
