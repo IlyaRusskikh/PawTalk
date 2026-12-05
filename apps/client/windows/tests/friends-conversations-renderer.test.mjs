@@ -1944,6 +1944,7 @@ async function run() {
   const openBookmarkLabel = 'Открыть сообщение в истории';
   const savedBookmark = { ...history('a', 'Synthetic message to bookmark').items[0], bookmarked:true };
   const olderBookmark = { ...history('c', 'Second synthetic bookmark').items[0], bookmarked:true };
+  const earlierOriginal = history('e', 'Protected original on a later page').items[0];
   const sameIdOutgoing = { messageId:olderBookmark.messageId, text:'Same ID in the other direction',
     direction:'outgoing', sequence:null, sentAtMs:500, deliveryStatus:'device-delivered', canBookmark:true };
 
@@ -2021,7 +2022,8 @@ async function run() {
   (await until(() => bookmarkDialogControl('Закрыть'), 'Missing private bookmark close after outgoing removal')).click();
   await until(() => !bookmarkDialog() && document.activeElement === bookmarkOpener, 'Bookmark dialog did not restore focus');
 
-  const distantBookmark = { ...history('f', 'Synthetic distant bookmark').items[0], bookmarked:true };
+  const distantBookmark = { ...history('f', 'Synthetic distant bookmark').items[0], bookmarked:true,
+    replyTo:{ messageId:earlierOriginal.messageId, direction:'incoming', status:'available', preview:'Earlier quote' } };
   const distantList = bookmarkLists.length;
   const distantOpen = opens.length;
   bookmarkOpener.click();
@@ -2036,9 +2038,23 @@ async function run() {
   check(opens.length === distantOpen + 4, 'Bookmark automatically loaded beyond its page budget');
   await click(labels.more);
   (await request(opens, distantOpen + 4, [peerId, 'bookmark-scan-cursor-4'])).resolve({ status:'ready', peerId,
-    items:[distantBookmark], nextCursor:null });
+    items:[distantBookmark], nextCursor:'earlier-quote-cursor' });
   await until(() => document.activeElement?.matches('.friends-conversations-messages li') &&
     document.activeElement.textContent.includes(distantBookmark.text), 'Manual continuation lost the selected bookmark target');
+
+  const quoteOpen = opens.length;
+  const marksBeforeQuote = marks.length;
+  const earlierQuote = document.activeElement.querySelector('button[aria-label="К исходному сообщению"]');
+  check(earlierQuote, 'An available quote on a later page was inert');
+  earlierQuote.click();
+  (await request(opens, quoteOpen, [peerId, 'earlier-quote-cursor'])).resolve({ status:'ready', peerId,
+    items:[{ ...sameIdOutgoing, messageId:earlierOriginal.messageId }], nextCursor:'earlier-original-cursor' });
+  (await request(opens, quoteOpen + 1, [peerId, 'earlier-original-cursor'])).resolve({ status:'ready', peerId,
+    items:[earlierOriginal], nextCursor:null, unreadFrom:earlierOriginal.sequence, readToken:'quote-unused-read-token' });
+  await until(() => document.activeElement?.matches('li:not(.friends-outgoing-message)') &&
+    document.activeElement.textContent.includes(earlierOriginal.text), 'Quote navigation did not focus the original across pages');
+  check(exactDraft('Retained bookmark fixture draft') && shown(savedBookmark.text) && marks.length === marksBeforeQuote,
+    'Quote navigation reset the draft, replaced history, or acknowledged newly loaded unread messages');
 
   await enterFriends([]);
   const bookmarkArchiveList = lists.length;

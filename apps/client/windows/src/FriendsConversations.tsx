@@ -123,7 +123,7 @@ const deliveryPollLimit = 20;
 const updateRetryDelayMs = 50;
 const attachmentUpdateLimit = 20;
 const nearLatestPixels = 12;
-const bookmarkJumpPageLimit = 4;
+const historyJumpPageLimit = 4;
 type AliasEditor = { draft: string; status: 'editing' | 'saving' | 'error' };
 type ConversationPreference = 'favorite' | 'hidden';
 type Removal = {
@@ -322,13 +322,13 @@ function focusHistoryRow(row: HTMLElement | null) {
   row?.scrollIntoView({ block: 'nearest' });
 }
 
-function FriendsReplyQuote({ reply, targetId, attachmentName }: { reply: FriendsReplyPreview; targetId?: string; attachmentName?: string }) {
+function FriendsReplyQuote({ reply, onOpen, attachmentName }: { reply: FriendsReplyPreview; onOpen?: () => void; attachmentName?: string }) {
   const text = reply.status === 'available'
     ? attachmentName ?? (reply.attachment ? reply.preview : messagePreview(reply.preview, t('Спойлер')))
     : t('Исходное сообщение уже недоступно.');
   const content = <><Icon name="reply" size={13}/><span className="chat-reply-text" dir="auto">{text}</span></>;
-  return targetId ? <button type="button" className="member-reply chat-reply-quote" aria-label={t('К исходному сообщению')}
-    onClick={() => focusHistoryRow(document.getElementById(targetId))}>{content}</button> :
+  return onOpen ? <button type="button" className="member-reply chat-reply-quote" aria-label={t('К исходному сообщению')}
+    onClick={onOpen}>{content}</button> :
     <div className="chat-reply-quote">{content}</div>;
 }
 
@@ -2427,14 +2427,20 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
   }
 
   function openBookmarkedMessage(target: FriendsReplyTarget) {
-    if (!bookmarksOpen || !view || view.kind === 'list' || view.status !== 'ready' ||
+    if (bookmarksOpen) openHistoryMessage(target, true);
+  }
+
+  function openHistoryMessage(target: FriendsReplyTarget, fromBookmarks = false) {
+    if (!view || view.kind === 'list' || view.status !== 'ready' ||
         pending.current || writeInFlight.current || searchInFlight.current || document.hidden || !document.hasFocus()) return;
     const selected = view;
     const targetKey = historyKey(target);
     const epoch = liveEpoch.current;
     type ReadPage = { page: Extract<FriendsHistoryPage, { status: 'ready' }>; confirmed?: ConfirmedHistoryPage };
-    restoreBookmarksFocus.current = false;
-    setBookmarksOpen(false);
+    if (fromBookmarks) {
+      restoreBookmarksFocus.current = false;
+      setBookmarksOpen(false);
+    }
 
     function reveal(pages: ReadPage[]) {
       setView(previous => {
@@ -2442,7 +2448,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
             previous.status !== 'ready' || previous.cursor !== selected.cursor) return previous;
         const next = pages.reduce<HistoryView>((current, { page, confirmed }) => updatedHistory(current, page, confirmed),
           { ...previous, searchTarget: target });
-        // Opening older bookmarked history does not acknowledge newly loaded unread coverage.
+        // Opening older history does not acknowledge newly loaded unread coverage.
         return { ...next, readToken: previous.readToken, liveReadToken: previous.liveReadToken };
       });
     }
@@ -2452,12 +2458,12 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
       return;
     }
 
-    restoreBookmarksFocus.current = true;
+    if (fromBookmarks) restoreBookmarksFocus.current = true;
     void runHistoryOperation(async () => {
       const pages: ReadPage[] = [];
       const seen = new Set<string>();
       let cursor: string | null = selected.cursor;
-      while (cursor !== null && pages.length < bookmarkJumpPageLimit && !seen.has(cursor)) {
+      while (cursor !== null && pages.length < historyJumpPageLimit && !seen.has(cursor)) {
         if (epoch !== liveEpoch.current || document.hidden || !document.hasFocus()) return { status: 'locked' as const };
         seen.add(cursor);
         const livePage = selected.kind === 'conversation' ? await open?.(selected.peerId, cursor) : undefined;
@@ -2719,9 +2725,11 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
               const reference = item.replyTo;
               const referenceKey = reference && historyKey(reference);
               const referencedItem = referenceKey ? timelineItems?.get(referenceKey) : undefined;
-              const targetId = reference?.status === 'available' && referenceKey !== key &&
-                referencedItem ? `${id}-${referenceKey}` : undefined;
-              const quote = reference && <FriendsReplyQuote reply={reference} targetId={targetId}
+              const openQuote = reference?.status === 'available' && referenceKey !== key
+                ? referencedItem ? () => focusHistoryRow(document.getElementById(`${id}-${referenceKey}`))
+                  : view.status === 'ready' && view.cursor !== null ? () => openHistoryMessage(reference) : undefined
+                : undefined;
+              const quote = reference && <FriendsReplyQuote reply={reference} onOpen={openQuote}
                 attachmentName={referencedItem?.attachment?.name}/>;
               const sharedPin = sharedPins.states?.get(key) === true && <span className="chat-message-pinned" role="img"
                 aria-label={t('Закреплённое сообщение')} title={t('Закреплённое сообщение')}>
