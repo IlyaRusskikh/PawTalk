@@ -483,7 +483,11 @@ func testTemporarySiblingConsentHTTPS(t *testing.T, revokeBeforeCommit, alternat
 		case <-ctx.Done():
 			t.Fatal(ctx.Err())
 		}
+		// Check the expired allocation with fresh mailbox credentials, including
+		// the former peer whose otherwise-expired bearer would also yield 403.
 		retainedPeer = openMailbox(retainedActor, retained.device, retainedProof, false)
+		siblingPeer = openMailbox(siblingActor, sibling, originalProof, false)
+		originalPeer = openMailbox(originalActor, original.device, originalProof, false)
 		checkNullClaim(true)
 		checkNullClaim(true)
 		assertReactivationEligible(retainedPeer)
@@ -514,8 +518,12 @@ func testTemporarySiblingConsentHTTPS(t *testing.T, revokeBeforeCommit, alternat
 			spentID == fresh.ECPreKeyID {
 			t.Fatalf("expired retry replaced the spent key: %d, %v", spentID, err)
 		}
-		originalPeer = openMailbox(originalActor, original.device, originalProof, false)
 		siblingPeer = openMailbox(siblingActor, sibling, originalProof, false)
+	}
+	if expireVote != "" || exerciseReceipt {
+		// The former peer has been idle across the expiry wait. Refresh its
+		// mailbox session so revocation tests the consent, not the bearer TTL.
+		originalPeer = openMailbox(originalActor, original.device, originalProof, false)
 	}
 	send(originalPeer, invalidate, http.StatusOK, nil)
 	send(siblingPeer, map[string]any{"op": "lookupDirectConsent", "digest": offer.Digest}, http.StatusOK, &status)
