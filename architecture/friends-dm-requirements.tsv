@@ -14,7 +14,7 @@ requirement	dag_area	status	verification_reference	revision
 В13	A4, A5	partial	Reviewed multi-page native archive	9c6f5a43
 В14	A6	partial	acceptance: supported chat features in protected native and Chromium scenarios	fe1d9b92, 66528bbe
 В15	A0, A6	partial	E-07, E-08, E-18, E-20, E-44, E-436	34844aa5
-В16	A4, A6	open	-	-
+В16	A4, A6	partial	acceptance: native isolation of separate profile pairs	cf7bf19b
 В17	A1	partial	E-29, E-30, E-39	-
 В18	A4	partial	E-407	-
 В19	A4	partial	E-409	02b8d4e6
@@ -36,7 +36,7 @@ requirement	dag_area	status	verification_reference	revision
 В35	A4	partial	E-195	466b713
 В36	A4	partial	E-45	-
 В37	A3, A4	partial	acceptance: scoped addresses and metadata-only queue records	b059482a
-В38	A4	open	-	-
+В38	A4	open	acceptance: EAR-13 pending proof, consent and freshness	-
 В39	A3	partial	E-28, E-38, E-46	-
 В40	A3, A7	partial	E-28, E-38, E-46	-
 В41	A3	partial	E-28, E-38, E-46	-
@@ -53,7 +53,7 @@ requirement	dag_area	status	verification_reference	revision
 В52	A2, A5	partial	E-22, E-23, E-31, E-32, E-42, E-226, E-227, E-229, E-231, E-233, E-235, E-237, E-238, E-240, E-243, E-256, E-260	050f94e, 9bdae54, b0c8473, ed39800, 394fa08, 7392e2b, f4a2e33, 53d8d09, 3dada71, 86f77fa, 48b2d5d
 В53	A4, A6	partial	E-440, E-484	31a82a3, 099713c
 В54	A3, A4	partial	E-28, E-38, E-46	-
-В55	A3, A4	open	-	-
+В55	A3, A4	partial	acceptance: periodic signed capability and separately approved standby	edf0401c
 В56	A1, A5	partial	E-35, E-43	-
 В57	A1, A5	partial	E-35, E-43	-
 В58	A1, A5	partial	E-35, E-43	-
@@ -72,7 +72,7 @@ requirement	dag_area	status	verification_reference	revision
 В71	A1, A5	partial	E-36, E-41	-
 В72	A1, A5	partial	E-406	-
 В73	A1, A5	partial	E-194	fd1e343
-В74	A1, A5	open	-	-
+В74	A1, A5	partial	acceptance: clean identity creation and Community credential isolation	36c30b47
 В75	A3	partial	E-28, E-38, E-46	-
 В76	A3	partial	E-28, E-38, E-46	-
 В77	A3	partial	E-499, E-527, acceptance: inactivity drain and exact grant basis	ef483b9f, 2727a1a4, 8724ff67, b059482a
@@ -149,11 +149,11 @@ requirement	dag_area	status	verification_reference	revision
 В148	A1, A8	partial	E-35, E-43, E-458	-
 В149	A1, A8	partial	E-139, E-427, E-433, E-436, E-444, E-447, E-449, E-450	27c1628
 В150	A0, A6, A8	partial	E-07, E-08, E-18, E-20, E-44, E-436, E-446, E-467, E-469, E-480, E-485	34844aa5, ee96683c, dafbb8b1, 6c640997, 788dcf76
-В151	A0, A8	partial	-	-
-В152	A0, A8	partial	-	-
-В153	A0, A8	partial	-	-
-В154	A0, A8	partial	-	-
-В155	A0, A8	partial	E-649, E-657, E-660, E-661, E-662	192ccfd, fbc0d381, b0339267
+В151	A0, A8, A9	partial	acceptance: work ownership DAG and staged component gates	-
+В152	A0, A8, A9	partial	acceptance: external architecture reviews and owner decisions	-
+В153	A0, A8, A9	partial	implementation ledger: development branch and separate publication decisions	-
+В154	A0, A8, A9	partial	acceptance: bilingual evidence and numbered requirement index	-
+В155	A0, A8	partial	E-649, E-657, E-660, E-661, E-662, acceptance: same-process Windows media under persistent Relay pressure	192ccfd, fbc0d381, b0339267, 343074f6
 В156	A0	partial	E-07, E-08, E-18, E-20, E-44	-
 В157	A0	partial	E-07, E-08, E-18, E-20, E-44	-
 В158	A0	partial	E-07, E-08, E-18, E-20, E-44	-
