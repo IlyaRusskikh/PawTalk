@@ -3389,6 +3389,7 @@ test('native consent provider opens TLS only for the exact selected Relay revisi
   }
   const local = participant();
   const peer = participant();
+  const otherPeer = participant();
   const fixtureKeys = new Map([
     ['pawtalk:friends:root:v1', local.root.privateKey.export({ type: 'pkcs8', format: 'der' }).toString('base64url')],
     [`pawtalk:friends:device:v1:${local.profileId}`, JSON.stringify({ version: 1, profileId: local.profileId,
@@ -3396,7 +3397,7 @@ test('native consent provider opens TLS only for the exact selected Relay revisi
   ]);
   const credentials = { async load(slot) { return fixtureKeys.get(slot) ?? null; }, async save(slot, value) { fixtureKeys.set(slot, value); } };
   const rosters = new DMRosterReader(new DMRosterCheckpointStore(credentials));
-  for (const participant of [local, peer]) {
+  for (const participant of [local, peer, otherPeer]) {
     assert.equal((await rosters.observe({ localProfileId: local.profileId, pinnedRoot: participant.proof.root,
       proof: participant.proof, nowMs: at })).decision, 'accepted');
   }
@@ -3408,6 +3409,11 @@ test('native consent provider opens TLS only for the exact selected Relay revisi
   await storage.transaction(tx => pairStore.compareAndSetPairFromTransaction(tx, local.profileId, peer.profileId, null, {
     peerRoot: peer.proof.root, peerTrust: 'tofu', pair: { localProfileId: local.profileId, peerProfileId: peer.profileId,
       blocked: false, closedThroughMs: 0, revision: 1, changedAtMs: friendSinceMs, friendSinceMs, requests: [request] },
+  }));
+  await storage.transaction(tx => pairStore.compareAndSetPairFromTransaction(tx, local.profileId, otherPeer.profileId, null, {
+    peerRoot: otherPeer.proof.root, peerTrust: 'tofu', pair: { localProfileId: local.profileId, peerProfileId: otherPeer.profileId,
+      blocked: false, closedThroughMs: 0, revision: 1, changedAtMs: friendSinceMs, friendSinceMs,
+      requests: [{ ...request, requestId: hexId('c'), requestDigest: hexId('d'), recipientProfileId: otherPeer.profileId }] },
   }));
   const peerApproval = friendsRosterWriterFrame(peer.proof.root, peer.proof.approval);
   const peerAuthority = createHash('sha256').update(peerApproval)
@@ -3441,8 +3447,16 @@ test('native consent provider opens TLS only for the exact selected Relay revisi
   });
   const route = { origin: 'https://relay.pawtalk.net', relayId: relay.expected.relayId, generationId: relay.expected.generationId,
     tlsFingerprint: relay.expected.fingerprint };
+  const dial = relay.options({ origin: route.origin }).openTLS;
+  let failNextDial = false;
   const provider = createFriendsNativeConsentProvider({ credentials, friendsIdentity: new FriendsIdentity(credentials),
-    now: () => at, openTLS: relay.options({ origin: route.origin }).openTLS });
+    now: () => at, openTLS(...args) {
+      if (failNextDial) {
+        failNextDial = false;
+        throw new Error('test dial failed');
+      }
+      return dial(...args);
+    } });
   const controller = new AbortController();
   t.after(() => controller.abort());
   const requireCurrent = () => !controller.signal.aborted;
@@ -3454,6 +3468,7 @@ test('native consent provider opens TLS only for the exact selected Relay revisi
   const store = new FriendsRelaySelections({ storage, localProfileId: local.profileId });
   const selection = { localDeviceId: local.deviceId, peerProfileId: peer.profileId };
   await store.select({ ...selection, route, expectedRevision: 0, requireCurrent });
+  await store.select({ ...selection, peerProfileId: otherPeer.profileId, route, expectedRevision: 0, requireCurrent });
   assert.equal(await provider.authorize(input), null, 'a selected Relay still requires an authenticated local admission');
   const admissions = new FriendsRelayAdmissions({ storage, profileId: local.profileId, clock: () => at });
   const grant = { origin: route.origin, relayId: route.relayId, generationId: route.generationId, fingerprint: route.tlsFingerprint,
@@ -3473,7 +3488,14 @@ test('native consent provider opens TLS only for the exact selected Relay revisi
   assert.equal(offline.mailbox, undefined);
   assert.equal(await offline.withCurrent(() => true), true);
   assert.equal(relay.counts().connects, 0);
-  const lease = await provider.authorize({ ...input, expectedAuthority });
+  const other = { ...input, binding: hexId('7'), context: { ...input.context,
+    peerProfileId: otherPeer.profileId, peerDeviceId: otherPeer.deviceId },
+    expectedAuthority: { ...expectedAuthority, peerRosterHead: otherPeer.rosterHead } };
+  const [lease, otherLease] = await Promise.all([provider.authorize({ ...input, expectedAuthority }), provider.authorize(other)]);
+  assert.equal(relay.counts().connects, 1, 'concurrent authorized peers must share one TLS handshake in the same pool');
+  assert.equal(otherLease.mailbox, lease.mailbox);
+  assert.deepEqual(otherLease.authority, other.expectedAuthority);
+  assert.equal(otherLease.binding, other.binding);
   assert.deepEqual(lease.authority, expectedAuthority);
   assert.equal(lease.expiresAtMs, at + 25_000);
   assert.equal((await provider.authorize(input)).mailbox, lease.mailbox);
@@ -3507,6 +3529,24 @@ test('native consent provider opens TLS only for the exact selected Relay revisi
   assert.equal(await provider.authorize(input), null);
   assert.equal((await provider.authorize({ ...input, context: { ...input.context, selectionRevision: 3 } })).mailbox, renewed.mailbox);
   assert.deepEqual(relay.seen.map(({ op }) => op), ['begin', 'finish', 'lookupDirectConsent', 'getDirectConsentRefreshRoster', 'getDirectConsentRefreshRoster', 'begin', 'finish']);
+
+  const retryController = new AbortController();
+  t.after(() => retryController.abort());
+  const retryPrimary = { ...input, context: { ...input.context, selectionRevision: 3 }, signal: retryController.signal };
+  const retryOther = { ...other, expectedAuthority: undefined, signal: retryController.signal };
+  const connects = relay.counts().connects;
+  failNextDial = true;
+  const retried = await Promise.allSettled([provider.authorize(retryPrimary), provider.authorize(retryOther)]);
+  assert.deepEqual(retried.map(result => result.status).sort(), ['fulfilled', 'rejected']);
+  const recovered = retried.find(result => result.status === 'fulfilled').value;
+  assert.ok(recovered?.mailbox, 'an authorized waiter can open a fresh connection after the first dial fails');
+  assert.equal(relay.counts().connects, connects + 1);
+  const retriedOther = await provider.authorize(retryOther);
+  assert.equal(retriedOther.mailbox, recovered.mailbox);
+  assert.equal((await store.revoke({ ...selection, peerProfileId: otherPeer.profileId, expectedRevision: 1, requireCurrent })).status, 'revoked');
+  assert.equal(await retriedOther.withCurrent(() => assert.fail('the cached connection revived the retired peer')), null);
+  assert.equal(await provider.authorize(retryOther), null);
+  assert.equal((await provider.authorize(retryPrimary)).mailbox, recovered.mailbox);
 });
 
 test('accepted consent reauthorizes selection after the Relay offers or reports an active route', async t => {

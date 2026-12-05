@@ -327,21 +327,40 @@ function createFriendsNativeConsentProvider({ credentials, friendsIdentity, trac
     }
     const key = JSON.stringify([route.origin, route.tlsFingerprint, route.relayId, route.generationId,
       localProfileId, localDeviceId, localRoster.rosterHead, grant.grantId, admission.admission.revision]);
-    let mailbox = pool.get(key);
-    if (mailbox && !mailboxMatches(mailbox, local, route)) {
-      mailbox.close();
-      pool.delete(key);
-      mailbox = undefined;
-    }
-    if (!mailbox) {
-      mailbox = await openRelayMailbox(transferOptions);
-      if (!current() || !mailboxMatches(mailbox, local, route)) {
+    while (current()) {
+      const existing = pool.get(key);
+      if (existing) {
+        const mailbox = await existing.catch(() => null);
+        if (!current()) return null;
+        if (mailbox && mailboxMatches(mailbox, local, route)) {
+          return Object.freeze({ ...scoped, mailbox, transferOptions });
+        }
+        if (pool.get(key) === existing) {
+          pool.delete(key);
+          mailbox?.close();
+        }
+        continue;
+      }
+
+      // Share the authenticated local-device connection, including its
+      // handshake. The initiating and waiting peers keep their own guards.
+      const opening = Promise.resolve().then(async () => {
+        if (!current()) return null;
+        const mailbox = await openRelayMailbox(transferOptions);
+        if (current() && mailboxMatches(mailbox, local, route)) return mailbox;
         mailbox.close();
         return null;
+      });
+      pool.set(key, opening);
+      let mailbox;
+      try {
+        mailbox = await opening;
+        return mailbox && current() ? Object.freeze({ ...scoped, mailbox, transferOptions }) : null;
+      } finally {
+        if (!mailbox && pool.get(key) === opening) pool.delete(key);
       }
-      pool.set(key, mailbox);
     }
-    return current() ? Object.freeze({ ...scoped, mailbox, transferOptions }) : null;
+    return null;
   }
 
   async function revoke({ context, storage, signal, requireCurrent }) {
