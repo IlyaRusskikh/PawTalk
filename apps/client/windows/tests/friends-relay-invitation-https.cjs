@@ -40,7 +40,9 @@ async function run(input, electron) {
   const actions = createProtectedRelayOperatorActions({ client: member, getConnection: () => connection,
     authorize() {}, copyInvite(code) { clipboard = code; } });
   const call = (action, fields = {}) => actions['relay.operator.' + action]({ serverId: input.serverId, ...fields }, {});
-  assert.deepEqual(await call('access'), { canList: false, canManageInvites: true, canViewHealth: true });
+  const { viewId, ...access } = await call('access');
+  assert.match(viewId, /^[0-9a-f]{32}$/);
+  assert.deepEqual(access, { canList: false, canManageInvites: true, canViewHealth: true });
 
   const credentialKey = Buffer.from(input.fixtureKey, 'base64');
   try {
