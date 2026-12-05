@@ -145,6 +145,7 @@
   "Не удалось расшифровать сообщение.": "Could not decrypt this message.",
   "Повторить": "Retry",
   "Повторить отправку": "Retry sending",
+  "Повтор будет доступен после подтверждения маршрутов.": "You can retry once the delivery routes are confirmed.",
   "Вернуть в черновик": "Move to draft",
   "Чтобы вернуть сообщение, освободите черновик.": "Clear the current draft before moving this message.",
   "Не удалось вернуть сообщение в черновик.": "Could not move the message to the draft.",

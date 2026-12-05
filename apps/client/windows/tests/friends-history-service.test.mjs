@@ -2447,7 +2447,14 @@ test('delivery status reads are bounded and scoped without rotating the conversa
   const other = setup.peer();
   await setup.setFriend(peer, 40);
   await setup.setFriend(other, 50);
-  const service = setup.start({ stage: async () => ({ status: 'staged' }) });
+  let ready = false;
+  const readiness = t.mock.fn(async ({ storage, peerId, friendSinceMs, expectedPairRevision, requireCurrent }) => {
+    assert.equal(peerId, peer.id);
+    assert.equal(friendSinceMs, 40);
+    assert.equal(Number.isSafeInteger(expectedPairRevision), true);
+    return storage.transaction(() => ready && requireCurrent());
+  });
+  const service = setup.start({ stage: async () => ({ status: 'staged' }), textRetryRoutesReady: readiness });
   const first = await service.conversation({ peerId: peer.id });
   const args = { peerId: peer.id, token: first.deliveryToken, messageIds: [id('8'), existing] };
   assert.match(first.deliveryToken, /^[a-f0-9]{32}$/);
@@ -2464,6 +2471,15 @@ test('delivery status reads are bounded and scoped without rotating the conversa
     facts = exact;
     assert.deepEqual(await service.deliveryStatuses(args), { status: 'ready', items: [{ messageId: existing, ...exact }] });
   }
+  assert.equal(readiness.mock.callCount(), 0);
+  facts = { deliveryStatus: 'expired', canRetryText: true };
+  for (const routesReady of [false, true]) {
+    ready = routesReady;
+    assert.deepEqual(await service.deliveryStatuses(args), {
+      status: 'ready', items: [{ messageId: existing, ...facts }], retryRoutesReady: routesReady,
+    });
+  }
+  assert.equal(readiness.mock.callCount(), 2);
   assert.equal(setup.page.mock.callCount(), 1);
   assert.deepEqual(await service.saveConversationDraft({ peerId: peer.id, token: first.draftToken, text: 'preserved editor' }), { status: 'saved' });
   assert.equal((await service.sendConversation({ peerId: peer.id, token: first.sendToken, text: 'preserved sender' })).status, 'queued');

@@ -249,7 +249,7 @@ type FriendsConversationUpdatesResult = {
   readToken?: string;
   unreadFrom?: number;
 } | { status: 'none' } | Exclude<FriendsHistoryPage, { status: 'ready' }>;
-type FriendsConversationDeliveryResult = { status: 'ready'; items: Pick<FriendsOutgoingMessage,
+type FriendsConversationDeliveryResult = { status: 'ready'; retryRoutesReady?: boolean; items: Pick<FriendsOutgoingMessage,
   'messageId' | 'deliveryStatus' | 'galleryDelivery' | 'relayStorage' | 'canRetryText' | 'canRestoreDraft' | 'waitingForDevices' | 'relayWasAccepted'>[] }
   | { status: 'none' } | Exclude<FriendsHistoryPage, { status: 'ready' }>;
 type FriendsConversationPage = { status: 'ready'; peers: string[]; nextCursor: string | null; outgoingHistory?: true }

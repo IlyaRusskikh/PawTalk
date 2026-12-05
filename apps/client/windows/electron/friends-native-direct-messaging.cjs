@@ -1077,6 +1077,10 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
     ...(alternateDevices && { withAlternateSendTarget: alternateDevices.withSendTarget }),
     ...(typeof consent.resolveTextRoster === 'function' && { resolveTextRecipients }),
     ...(typeof consent.withTextRoster === 'function' && { withTextRecipients }) });
+  async function textRetryRoutesReady(input) {
+    return await withTextRecipients({ ...input, reconcileMissing: false }, scope =>
+      input.storage.transaction(tx => scope.verifyTargets(tx))) === true;
+  }
   const primaryInbox = createNativeFriendsDirectInbox({ api, devices, acquireRoute, subscribeRoutes, clock,
     attachments: files?.incoming, interactive, profileExchange, textMutations, sharedPins, routeDisclosure });
   const deliveryWorkers = bindFriendsStandbyDelivery({ outbox: primaryOutbox, inbox: primaryInbox, standby });
@@ -1091,6 +1095,7 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
     ...(requestSiblingConsent && { trackSiblingConsentRequests: true }),
     ...(enableSiblingReceiptRecovery && { recoverSiblingReceipts: true }) }),
     ...textPort, ...deliveryWorkers,
+    ...(textPort.retryExpiredText && { textRetryRoutesReady }),
     ...(files && { fileOutbox: Object.freeze({ ...files.fileOutbox,
       ...(typeof consent.withTextRoster === 'function' && {
         withGalleryAudience: (input, work) => consent.withTextRoster(input, work),

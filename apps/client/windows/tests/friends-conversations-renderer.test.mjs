@@ -6128,6 +6128,49 @@ async function runFriendsAttachmentGroupHistory() {
   }
 }
 
+async function runFriendsTextRetryReadiness() {
+  const host = document.body.appendChild(document.createElement('div'));
+  const renderer = createRoot(host);
+  const opens = [], reads = [], retries = [];
+  const activity = new Set();
+  const originalTimeout = window.setTimeout;
+  window.setTimeout = (callback, ms, ...args) => originalTimeout(callback, ms === 3000 ? 35 : ms, ...args);
+  const token = '2'.repeat(32), messageId = 'a'.repeat(64);
+  const fact = { messageId, deliveryStatus:'expired', canRetryText:true };
+  const props = { list:() => { throw Error('Text retry opened an unrelated list'); },
+    read:() => { throw Error('Text retry opened unrelated history'); }, open:(...args) => deferred(opens,args),
+    readDelivery:(...args) => deferred(reads,args), retryText:(...args) => deferred(retries,args),
+    onActivity(callback) { activity.add(callback); return () => activity.delete(callback); },
+    onClear: () => () => {}, runConversationOperation: operation => operation() };
+  const render = notificationTarget => renderer.render(createElement(FriendsConversations, { ...props, notificationTarget }));
+  const retry = () => [...host.querySelectorAll('button')].find(button => button.textContent.trim() === 'Повторить отправку');
+  const disabled = () => retry()?.getAttribute('aria-disabled') === 'true';
+  try {
+    render({ peerId, messageId });
+    const opening = await request(opens, 0, [peerId, null]);
+    render();
+    opening.resolve({ status:'ready', peerId, deliveryToken:token, nextCursor:null, items:[
+      { ...fact, direction:'outgoing', sentAtMs:10, sequence:null, text:'Retry after route recovery' },
+    ] });
+    await until(disabled, 'Text retry enabled before route readiness was known');
+    retry().click();
+    for (const update of activity) update();
+    (await request(reads, 0, [peerId, token, [messageId]])).resolve({ status:'busy' });
+    (await request(reads, 1, [peerId, token, [messageId]])).resolve({ status:'ready', items:[fact], retryRoutesReady:false });
+    for (const [index, ready] of [true, false, true].entries()) {
+      (await request(reads, index + 2, [peerId, token, [messageId]])).resolve({ status:'ready', items:[fact], retryRoutesReady:ready });
+      await until(() => retry() && disabled() === !ready, 'Text retry did not follow the latest route readiness');
+    }
+    check(retries.length === 0 && opens.length === 1, 'Route readiness handed off text or reopened the conversation');
+    retry().click();
+    (await request(retries, 0, [{ peerId, messageId, token }])).resolve({ status:'unavailable' });
+  } finally {
+    flushSync(() => renderer.unmount());
+    window.setTimeout = originalTimeout;
+    host.remove();
+  }
+}
+
 async function runFriendsGalleryDeliveryStatus() {
   const host = document.body.appendChild(document.createElement('div'));
   const renderer = createRoot(host);
@@ -6564,7 +6607,7 @@ async function runUnreadDirectoryPagination() {
 }
 
 const result = document.getElementById('test-result');
-run().then(runUnreadDirectoryPagination).then(runInteractiveCardActions).then(runInteractiveCreationForms).then(runFirstContactActions).then(runOwnInvitationActions).then(runPeerProfileActions).then(runFirstDeviceUnavailable).then(runIdentityRecovery).then(runNotificationTargetNavigation).then(runWindowsNotificationAvailability).then(runAuthenticatedTextMutationActions).then(runFriendsTypingLifecycle).then(runSharedPinsActions).then(runFriendsVoiceActions).then(runFriendsVideoActions).then(runFriendsAttachmentGroupHistory).then(runFriendsAttachmentGroupUnreadBoundary).then(runFriendsGalleryDeliveryStatus).then(runFriendsGalleryComposer).then(runFriendsLinkPreviewActions).then(() => {
+run().then(runUnreadDirectoryPagination).then(runInteractiveCardActions).then(runInteractiveCreationForms).then(runFirstContactActions).then(runOwnInvitationActions).then(runPeerProfileActions).then(runFirstDeviceUnavailable).then(runIdentityRecovery).then(runNotificationTargetNavigation).then(runWindowsNotificationAvailability).then(runAuthenticatedTextMutationActions).then(runFriendsTypingLifecycle).then(runSharedPinsActions).then(runFriendsVoiceActions).then(runFriendsVideoActions).then(runFriendsAttachmentGroupHistory).then(runFriendsAttachmentGroupUnreadBoundary).then(runFriendsTextRetryReadiness).then(runFriendsGalleryDeliveryStatus).then(runFriendsGalleryComposer).then(runFriendsLinkPreviewActions).then(() => {
   result.textContent = 'FRIENDS_RENDERER_PASS';
 }, error => {
   result.textContent = 'FRIENDS_RENDERER_FAIL: ' + error.message;

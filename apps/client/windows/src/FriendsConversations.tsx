@@ -108,6 +108,7 @@ type HistoryView = Page & {
   identityConfirmed?: true;
   acceptanceQueued?: true;
   deliveryToken?: string;
+  retryRoutesReady?: boolean;
   updateCursor?: string;
   awaitingTimeline?: string[];
   outgoingHistory?: true;
@@ -392,6 +393,7 @@ function updatedHistory(previous: HistoryView, page: Extract<FriendsHistoryPage,
     profileExchange: firstPage ? confirmed?.profileExchange : previous.profileExchange,
     identityConfirmed: firstPage ? confirmed?.identityConfirmed : previous.identityConfirmed,
     deliveryToken: firstPage ? confirmed?.deliveryToken : previous.deliveryToken,
+    retryRoutesReady: firstPage ? undefined : previous.retryRoutesReady,
     updateCursor: firstPage ? confirmed?.updateCursor : previous.updateCursor,
     awaitingTimeline: firstPage ? undefined : previous.awaitingTimeline,
     outgoingHistory: page.outgoingHistory ?? previous.outgoingHistory,
@@ -661,7 +663,9 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
           watchedGalleries.add(groupKey);
           return true;
         }
-        return item.deliveryStatus === 'queued' || item.deliveryStatus === 'authorization-required' || item.deliveryStatus === 'relay-accepted';
+        return item.deliveryStatus === 'queued' || item.deliveryStatus === 'authorization-required' ||
+          item.deliveryStatus === 'relay-accepted' || (item.deliveryStatus === 'expired' && item.canRetryText === true &&
+            !view.temporaryTextOnly && !view.deliveryRouteMissing && Boolean(retryText));
       }).map(item => item.messageId).join(',') : '';
   const expiredDeliveryIds = deliveryToken && view?.kind === 'conversation'
     ? view.items.filter(item => item.direction === 'outgoing' && !item.attachment &&
@@ -920,9 +924,11 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
         if (!batch.length) return;
         const epoch = request.current;
         deliveryInFlight.current = true;
+        let busy = false;
         try {
           const reply = await query(batch);
           if (!active || !foreground()) return;
+          busy = reply.status === 'busy';
           if (reply.status === 'locked' || reply.status === 'identity-required' ||
               reply.status === 'invalid-request' || reply.status === 'none') return;
           if (reply.status === 'ready' && epoch === request.current) {
@@ -957,13 +963,15 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
                 changed = true;
                 return { ...item, ...details, deliveryStatus, galleryDelivery };
               });
-              return changed ? { ...previous, items } : previous;
+              const retryRoutesReady = reply.retryRoutesReady ?? previous.retryRoutesReady;
+              return changed || retryRoutesReady !== previous.retryRoutesReady
+                ? { ...previous, items, retryRoutesReady } : previous;
             });
           }
         } catch {
           // A brief IPC failure leaves the last confirmed status visible.
         } finally {
-          if (recovering && activity === activityRevision) expiredNext += batch.length;
+          if (recovering && !busy && activity === activityRevision) expiredNext += batch.length;
           deliveryInFlight.current = false;
         }
       }
@@ -2122,7 +2130,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
 
   async function retryCurrentText(messageId: string, rowId: string, trigger: HTMLButtonElement) {
     if (!retryText || !open || view?.kind !== 'conversation' || view.status !== 'ready' || !view.deliveryToken ||
-        view.temporaryTextOnly || view.deliveryRouteMissing ||
+        view.temporaryTextOnly || view.deliveryRouteMissing || view.retryRoutesReady !== true ||
         pending.current || writeInFlight.current || searchInFlight.current || document.hidden || !document.hasFocus()) return;
     const item = timelineItems?.get(historyKey({ messageId, direction: 'outgoing' }));
     if (item?.direction !== 'outgoing' || item.attachment || item.deliveryStatus !== 'expired' || item.canRetryText !== true ||
@@ -2888,11 +2896,13 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
                     </Button>}
                   {!item.attachment && item.deliveryStatus === 'expired' && item.canRetryText && !canRestoreOutgoingTextDraft(item) &&
                     view.status === 'ready' && !view.temporaryTextOnly && !view.deliveryRouteMissing &&
-                    view.deliveryToken && retryText && open && <Button type="button"
-                      aria-disabled={writingConversation || searching || undefined}
-                      onClick={event => void retryCurrentText(item.messageId, rowId, event.currentTarget)}>
-                      {t('Повторить отправку')}
-                    </Button>}
+                    view.deliveryToken && retryText && open && <>
+                      <Button type="button" aria-disabled={view.retryRoutesReady !== true || writingConversation || searching || undefined}
+                        onClick={event => void retryCurrentText(item.messageId, rowId, event.currentTarget)}>
+                        {t('Повторить отправку')}
+                      </Button>
+                      {view.retryRoutesReady !== true && <small>{t('Повтор будет доступен после подтверждения маршрутов.')}</small>}
+                    </>}
                   {canRestoreOutgoingTextDraft(item) && view.status === 'ready' &&
                     view.deliveryToken && view.draftToken && restorePendingTextDraft && saveDraft && open && <Button type="button"
                       aria-disabled={writingConversation || searching || undefined}

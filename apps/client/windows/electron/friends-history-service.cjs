@@ -3065,13 +3065,14 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     return undefined;
   }
 
-  async function readDeliveryStatuses(store, profileId, request, epoch) {
+  async function readDeliveryStatuses(lease, request, epoch) {
+    const { store, profileId } = lease;
     const scope = deliverySlot;
     if (!scope || scope.token !== request.token || scope.peerId !== request.peerId || scope.profileId !== profileId) {
       return { status: 'invalid-request' };
     }
     const pairs = new FriendsPairStore({ storage: store, localProfileId: profileId });
-    return store.transaction(async tx => {
+    const page = await store.transaction(async tx => {
       if (!allowed(epoch) || deliverySlot !== scope) return { status: 'locked' };
       const pair = await readCurrentFriend(tx, pairs, profileId, scope.peerId);
       if (!pair || pair.friendSinceMs !== scope.friendSinceMs || pair.revision !== scope.pairRevision) return { status: 'none' };
@@ -3090,6 +3091,13 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       }
       return allowed(epoch) ? { status: 'ready', items } : { status: 'locked' };
     });
+    if (page.status !== 'ready' || !page.items.some(item => item.canRetryText) ||
+        typeof messaging?.textRetryRoutesReady !== 'function') return page;
+    const live = () => current === lease && deliverySlot === scope && allowed(epoch);
+    const retryRoutesReady = await runRequestJob(lease, epoch, ({ store: storage, signal, requireCurrent }) =>
+      messaging.textRetryRoutesReady({ storage, profileId, peerId: scope.peerId, expectedPairRevision: scope.pairRevision,
+        friendSinceMs: scope.friendSinceMs, signal, requireCurrent: () => live() && requireCurrent() })).catch(() => false);
+    return live() ? { ...page, retryRoutesReady: retryRoutesReady === true } : { status: 'locked' };
   }
 
   function issueReadToken(profileId, peerId, friendSinceMs, through) {
@@ -3741,7 +3749,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       } else if (operation === 'send') {
         page = await sendConversation(current.store, profileId, request, epoch);
       } else if (operation === 'delivery-status') {
-        page = await readDeliveryStatuses(current.store, profileId, request, epoch);
+        page = await readDeliveryStatuses(readLease, request, epoch);
       } else if (operation === 'conversation-updates') {
         page = await readConversationUpdates(current.store, profileId, request, epoch);
       } else if (removal || operation === 'bookmark') {
