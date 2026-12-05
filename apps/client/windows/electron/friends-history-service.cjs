@@ -842,7 +842,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     if (!provider || lease[lane] || (file && !attachmentWorkerEnabled())) return;
     const controller = new AbortController();
     const { signal } = controller;
-    const lifecycle = { controller };
+    const lifecycle = { controller, transmissions: new Set() };
     lease[lane] = lifecycle;
     const { profileId, store } = lease;
     const mayProceed = () => !signal.aborted && current === lease && allowed(epoch);
@@ -878,6 +878,19 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       }
       const workerOptions = { local: { profileId, deviceId }, mayProceed, now,
         storage,
+        ...(!interactive && { onTransmit(attempt) {
+          if (!mayProceed()) return;
+          const relevant = () => mayProceed() && deliverySlot?.profileId === profileId &&
+            deliverySlot.peerId === attempt.peerId && deliverySlot.pairRevision === attempt.pairRevision;
+          const announce = () => {
+            if (onTimelineChanged && relevant()) void Promise.resolve().then(() => {
+              if (relevant()) return onTimelineChanged();
+            }).catch(() => {});
+          };
+          lifecycle.transmissions.add(attempt);
+          announce();
+          return () => { if (lifecycle.transmissions.delete(attempt)) announce(); };
+        } }),
         async resolveRoute(address, operationSignal) {
           if (file) return null;
           await requireIdentity();
@@ -3087,7 +3100,12 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         if (item === null) continue;
         if (item?.messageId !== messageId) throw new Error('Invalid outgoing Friends delivery status');
         const galleryDelivery = typeof tx.getState === 'function' && await readDMOutgoingGalleryDelivery(tx, { profileId, peerId: scope.peerId, messageId });
-        items.push({ messageId, ...projectDeliveryFacts(item), ...(galleryDelivery && { galleryDelivery }) });
+        const sending = item.deliveryStatus === 'queued' && !item.waitingForDevices &&
+          [lease.outbox?.transmissions, lease.fileOutbox?.transmissions].some(transmissions => transmissions &&
+            [...transmissions].some(attempt => attempt.peerId === scope.peerId && attempt.messageId === messageId &&
+              attempt.pairRevision === scope.pairRevision && attempt.requireCurrent() === true));
+        items.push({ messageId, ...projectDeliveryFacts(item), ...(galleryDelivery && { galleryDelivery }),
+          ...(sending && { sending: true }) });
       }
       return allowed(epoch) ? { status: 'ready', items } : { status: 'locked' };
     });

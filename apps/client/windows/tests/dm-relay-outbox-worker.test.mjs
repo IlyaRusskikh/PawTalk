@@ -99,14 +99,16 @@ test('a trusted resume advances one blocked retry and retains the backoff for re
 test('revocation aborts the active run and ignores its late cursor', async t => {
   const released = Promise.withResolvers();
   const passes = [];
+  const onTransmit = () => () => {};
   const worker = fixture(t, async input => {
     passes.push(input);
     await released.promise;
     return { ...finished, nextCursor: 'old' };
-  });
+  }, { onTransmit });
   let stopping;
   try {
     await until(() => passes.length === 1);
+    assert.equal(passes[0].onTransmit, onTransmit);
     stopping = worker.stop();
     assert.equal(passes[0].signal.aborted, true);
     assert.equal(passes[0].mayProceed(), false);

@@ -3959,6 +3959,9 @@ test('sealed outbox reserves, resumes and submits exact bytes through authentica
   const sealedBytes = await fs.readFile(path.join(directory, `${fileId}.sealed`));
   const reservations = [];
   const submissions = [];
+  const transmissions = [];
+  const firstUpload = Promise.withResolvers();
+  const releaseUpload = Promise.withResolvers();
   let offset = 0;
   let state = 'reserved';
   const routeRevision = 81;
@@ -3972,6 +3975,7 @@ test('sealed outbox reserves, resumes and submits exact bytes through authentica
         break;
       case 'attachmentUploadOffset':
         assert.equal(request.objectId, objectId);
+        if (offset === 0) assert.deepEqual(transmissions, [], 'an offset probe is not a file transmission');
         reply(response, 200, progress());
         break;
       case 'finishAttachmentUpload':
@@ -4000,7 +4004,11 @@ test('sealed outbox reserves, resumes and submits exact bytes through authentica
     assert.deepEqual(chunk, sealedBytes.subarray(offset, offset + chunk.length));
     const firstChunk = offset === 0;
     offset += chunk.length;
-    if (firstChunk) response.destroy();
+    if (firstChunk) {
+      firstUpload.resolve();
+      await releaseUpload.promise;
+      response.destroy();
+    }
     else reply(response, 200, progress());
   }, '1', '1');
   let encryptions = 0;
@@ -4015,6 +4023,11 @@ test('sealed outbox reserves, resumes and submits exact bytes through authentica
   let selectedRevision = routeRevision;
   let clock = nowMs;
   const dispatch = () => processFriendsFileOutboxPage({ storage: raw, local, directory, now: () => clock, mayProceed: () => true,
+    onTransmit(scope) {
+      const observed = { ...scope, finished: 0 };
+      transmissions.push(observed);
+      return () => { observed.finished++; };
+    },
     resolveTargets: scope => {
       assert.equal(scope.originAuthorization, originAuthorization);
       assert.equal(scope.messageId, messageId);
@@ -4023,17 +4036,36 @@ test('sealed outbox reserves, resumes and submits exact bytes through authentica
     } });
   assert.equal((await dispatch()).deferred, 1);
   assert.equal(encryptions, 0);
+  assert.deepEqual(transmissions, [], 'reservation alone did not start a file transmission');
   await raw.close();
   raw = resolutionStorage(t, local.profileId, true, disk);
-  assert.equal((await dispatch()).deferred, 1);
+  const firstDispatch = dispatch();
+  try {
+    const reached = await Promise.race([firstUpload.promise.then(() => true), firstDispatch.then(() => false)]);
+    assert.equal(reached, true, 'the staged file reached its first upload');
+    assert.equal(transmissions.length, 1);
+    const [transmission] = transmissions;
+    assert.deepEqual([transmission.peerId, transmission.messageId, transmission.pairRevision, transmission.finished],
+      [peer.profileId, messageId, 1, 0]);
+    assert.equal(transmission.requireCurrent(), true);
+    authorized = false;
+    assert.equal(transmission.requireCurrent(), false);
+    authorized = true;
+  } finally {
+    releaseUpload.resolve();
+  }
+  assert.equal((await firstDispatch).deferred, 1);
+  assert.deepEqual(transmissions.map(({ finished, requireCurrent }) => [finished, requireCurrent()]), [[1, false]]);
   assert.equal(encryptions, 1);
   assert.equal(offset, sealedBytes.length);
   authorized = false;
   const requests = relay.seen.length;
   assert.equal((await dispatch()).deferred, 1);
   assert.equal(relay.seen.length, requests);
+  assert.equal(transmissions.length, 1, 'a revoked route did not report a new file transmission');
   authorized = true;
   assert.equal((await dispatch()).accepted, 1);
+  assert.deepEqual(transmissions.map(({ finished, requireCurrent }) => [finished, requireCurrent()]), [[1, false], [1, false]]);
   const { envelopeId } = reservations[0];
   assert.deepEqual(reservations, Array(2).fill({ op: 'reserveAttachmentV2', requestId: envelopeId,
     recipientId: peer.profileId, recipientDeviceId: peer.deviceId, envelopeId, expiresAtMs,
@@ -4666,13 +4698,19 @@ test('ordinary DM submission reuses the staged bytes and fences the network hand
   const outgoing = { senderProfileId: local.profileId, senderDeviceId: local.deviceId,
     recipientProfileId: peer.profileId, recipientDeviceId: peer.deviceId, envelopeId: hexId('c') };
   const otherOutgoing = { ...outgoing, envelopeId: hexId('e') };
+  const firstHandoff = Promise.withResolvers();
+  const releaseHandoff = Promise.withResolvers();
   let submissions = 0;
   let pairs;
   const relay = await fixture(t, async (input, response, reply) => {
     assert.deepEqual(input, { op: 'submit', recipientId: peer.profileId, recipientDeviceId: peer.deviceId,
       envelopeId: outgoing.envelopeId, expiresAtMs, ciphertext: bytes.toString('base64') });
     assert.equal((await pairs.readPair(local.profileId, peer.profileId)).pair.blocked, false);
-    if (++submissions === 1) response.destroy();
+    if (++submissions === 1) {
+      firstHandoff.resolve();
+      await releaseHandoff.promise;
+      response.destroy();
+    }
     else if (submissions === 2) reply(response, 503, { error: 'unavailable' });
     else reply(response, 200, { sequence: '18' });
     return true;
@@ -4746,20 +4784,47 @@ test('ordinary DM submission reuses the staged bytes and fences the network hand
     if (options?.headers?.Authorization) protectedHandoffs.push(Boolean(transactionScope.getStore()));
     return request.call(this, url, options, callback);
   });
+  const transmissions = [];
+  let routeLive = true;
+  const onTransmit = scope => {
+    const observation = { ...scope, finished: 0 };
+    transmissions.push(observation);
+    if (transmissions.length === 2) throw new Error('test observer failure');
+    return () => {
+      observation.finished++;
+      if (transmissions.length === 3) throw new Error('test finalizer failure');
+    };
+  };
   const submit = (connection, withCurrent = callback => callback(), address = outgoing) => submitStagedRelayDMText({
-    storage, mailbox: connection, address, withCurrent, requireCurrent: () => true, now: () => nowMs,
+    storage, mailbox: connection, address, withCurrent, requireCurrent: () => true, now: () => nowMs, onTransmit,
   });
-  const batch = { storage, local, mayProceed: () => true, now: () => nowMs };
+  const batch = { storage, local, mayProceed: () => true, now: () => nowMs, onTransmit };
   const observed = [];
   let released = 0;
   const release = async () => { released++; };
   const resolveRoute = connection => address => {
     observed.push(address.envelopeId);
     return address.envelopeId === outgoing.envelopeId
-      ? { mailbox: connection, withCurrent: callback => callback(), requireCurrent: () => true, release } : null;
+      ? { mailbox: connection, withCurrent: callback => callback(), requireCurrent: () => routeLive, release } : null;
   };
-  assert.deepEqual(await processRelayOutboxPage({ ...batch, resolveRoute: resolveRoute(mailbox) }),
+  const firstSend = processRelayOutboxPage({ ...batch, resolveRoute: resolveRoute(mailbox) });
+  try {
+    const reached = await Promise.race([firstHandoff.promise.then(() => true), firstSend.then(() => false)]);
+    assert.equal(reached, true, 'the staged text reached authenticated handoff');
+    assert.equal(transmissions.length, 1);
+    const [transmission] = transmissions;
+    assert.deepEqual([transmission.peerId, transmission.messageId, transmission.pairRevision, transmission.finished],
+      [peer.profileId, sent.messageId, transition.nextState.revision, 0]);
+    assert.equal(transmission.requireCurrent(), true);
+    routeLive = false;
+    assert.equal(transmission.requireCurrent(), false);
+    routeLive = true;
+  } finally {
+    releaseHandoff.resolve();
+  }
+  assert.deepEqual(await firstSend,
     { accepted: 0, delivered: 0, deferred: 2, failed: 0, nextCursor: null });
+  assert.deepEqual(transmissions.map(({ finished, requireCurrent }) => [finished, requireCurrent()]), [[1, false]]);
   assert.deepEqual(await deliveryStatuses(sent.messageId), { status: 'ready', items: [{ messageId: sent.messageId, deliveryStatus: 'queued' }] });
   const reconnected = await relay.open({ origin: route.origin });
   assert.deepEqual(await processRelayOutboxPage({ ...batch, resolveRoute: resolveRoute(reconnected) }),
@@ -4767,6 +4832,8 @@ test('ordinary DM submission reuses the staged bytes and fences the network hand
   assert.deepEqual(await deliveryStatuses(sent.messageId), { status: 'ready', items: [{ messageId: sent.messageId, deliveryStatus: 'queued' }] });
   assert.deepEqual(await processRelayOutboxPage({ ...batch, resolveRoute: resolveRoute(reconnected) }),
     { accepted: 1, delivered: 0, deferred: 1, failed: 0, nextCursor: null });
+  assert.deepEqual(transmissions.map(({ finished, requireCurrent }) => [finished, requireCurrent()]),
+    [[1, false], [0, false], [1, false]], 'observer errors do not change transport results or retain a live observation');
   assert.equal(await activity(), 3);
   assert.deepEqual(await deliveryStatuses(sent.messageId), { status: 'ready', items: [{ messageId: sent.messageId, deliveryStatus: 'relay-accepted', relayStorage: 'volatile' }] });
   assert.equal((await storage.transaction(tx => tx.getOutgoing(outgoing))).receiptDigest, null);

@@ -361,7 +361,7 @@ On `343074f6`, six Linux Go scenarios passed with race detection and a real Pyth
 
 The separate full Linux race run on the same revision exited with two integration failures. The invitation fixture expected an older protected view shape. In the addressed friend cleanup case the revoke outcome was indeterminate. The internal packages passed and the output contained no race report. These results leave the full Server check open.
 
-At `294ddaa9`, the invitation fixture validates the protected view ID and still checks the exact permissions. The invitation and addressed cleanup tests passed five times each under Linux race detection. Cleanup also passed twice with CPU constrained. The cause of the one full-run cleanup failure remains unconfirmed. The full suite is being repeated on `294ddaa9`.
+At `294ddaa9`, the invitation fixture validates the protected view ID and still checks the exact permissions. The invitation and addressed cleanup tests passed five times each under Linux race detection. Cleanup also passed twice with CPU constrained. The full Linux repeat on the exact revision passed both scenarios and all three Go packages. The run reported 599 top-level passes, 44 skips and no race reports. Go vet passed. The cause of the earlier cleanup failure remains unconfirmed.
 
 On `aa942191`, the isolated Debian WSL2 systemd fixture used the exact Manager and a test-qualified Relay v2 image. It paused against the observed authority revision and resumed against the next revision. Repeating Pause with the initial revision failed while the same supervisor and Relay container remained active. The authority revision and host record stayed byte-identical after refusal. Legacy status retained its original response fields and both Community and Relay answered the pinned readiness probes. The initial fixture attempt reached systemd readiness before the replacement HTTPS listener bound. The successful run waited for the pinned readiness probes before applying the same assertions.
 
@@ -382,6 +382,10 @@ On `b059482a`, the native Paw window used its ordinary Main process and sandboxe
 Before the background route worker had recovered both signed recipient routes, the native retry action returned unavailable and staged no packets. After the ordinary worker recovered both routes, Retry sending returned queued for the same logical message. The Go and Electron fixture checked two new addressed attempts, the original ciphertexts, and both authenticated device receipts. The new attempts came from an explicit user action. The test used disposable profiles and fixture authority over pinned loopback HTTPS.
 
 On the follow-up Windows run, Retry sending stayed disabled until the worker recovered the exact recipient routes. A local status check enabled Retry in the same conversation about three seconds after the route check began. The renderer keeps checking a retryable row when a read returns busy or the routes are still incomplete. The cold click and background recovery submitted no retry. One explicit click queued the same logical message, and the two devices returned authenticated receipts for their new packets. Move to draft was available during the wait. The test used the native development fixture with disposable profiles and pinned Go HTTPS.
+
+## Active delivery status
+
+In an open conversation, Sending follows the current authorized network attempt for the exact queued message. A queued file starts showing Sending when its encrypted bytes or final message begin transferring. The indicator clears when the attempt ends or the status becomes unavailable. Durable queue state, Relay acceptance and device receipts retain their own meanings. The pinned HTTPS worker fixture held a response during transfer and checked cleanup after response loss and success. The Chromium fixture checked the same history row and its open status dialog.
 
 ## Local removal of a quoted message on Windows
 

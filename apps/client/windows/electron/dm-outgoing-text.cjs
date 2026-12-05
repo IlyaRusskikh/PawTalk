@@ -241,11 +241,15 @@ async function stageOutgoingDMPacket({ storage, address, key, messageId, plainte
   }
 }
 
-async function readStagedOutgoingDMTextFromTransaction(tx, { storage, address: input, nowMs }) {
+async function readStagedOutgoingDMTextFromTransaction(tx, { storage, address: input, nowMs, includeLogicalText = false }) {
   if (!isPositiveInteger(nowMs)) return null;
   const { address, key } = addressScope(input);
   const prepared = await readPrepared(tx, storage, address, key, nowMs);
-  return prepared ? { ...prepared.packet, expiresAtMs: prepared.staged.expiresAtMs } : null;
+  if (!prepared) return null;
+  const { staged } = prepared;
+  const logicalText = includeLogicalText && staged.marker[0] === markerVersion
+    ? { messageId: staged.marker.toString('hex', 1, digestOffset), pairRevision: staged.revision } : undefined;
+  return { ...prepared.packet, expiresAtMs: staged.expiresAtMs, ...(logicalText && { logicalText }) };
 }
 
 // The index carries exact addresses. Ciphertext and authorization are resolved

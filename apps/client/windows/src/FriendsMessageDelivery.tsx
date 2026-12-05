@@ -49,11 +49,16 @@ export function FriendsRelayDiagnosticsDialog({ result, onRefresh, onClose }: {
   </Modal>;
 }
 
-const stages = ['queued', 'relay-accepted', 'device-delivered', 'read'] as const;
-type Stage = FriendsOutgoingMessage['deliveryStatus'];
+const stages = ['queued', 'sending', 'relay-accepted', 'device-delivered', 'read'] as const;
+type Stage = FriendsOutgoingMessage['deliveryStatus'] | 'sending';
+
+function displayStage(status: FriendsOutgoingMessage['deliveryStatus'], sending?: true): Stage {
+  return status === 'queued' && sending ? 'sending' : status;
+}
 
 const messages = {
   queued: ['clock', 'В очереди', 'Сообщение сохранено на этом устройстве и ждёт отправки.'],
+  sending: ['clock', 'Отправляется', 'Paw передаёт сообщение узлу доставки.'],
   'authorization-required': ['clock', 'Нужно подтвердить устройство', 'Узел сообщил, что одноразовый ключ истёк. Сообщение сохранено в очереди. Для нового маршрута потребуются подтверждения обоих устройств.'],
   'relay-accepted': ['check', 'Принято узлом', 'Узел подтвердил приём. Теперь ждём квитанцию устройства получателя.'],
   'device-delivered': ['checks', 'Доставлено', 'Устройство получателя подтвердило доставку.'],
@@ -69,14 +74,16 @@ function deliveryMessage(status: Stage, waitingForDevices?: true) {
   return status === 'queued' && waitingForDevices ? waitingForDevicesMessage : messages[status];
 }
 
-export function FriendsDeliveryButton({ status, waitingForDevices, onClick }: {
+export function FriendsDeliveryButton({ status, sending, waitingForDevices, onClick }: {
   status: FriendsOutgoingMessage['deliveryStatus'];
+  sending?: true;
   waitingForDevices?: true;
   onClick(button: HTMLButtonElement): void;
 }) {
-  const [icon, label] = deliveryMessage(status, waitingForDevices);
+  const stage = displayStage(status, sending);
+  const [icon, label] = deliveryMessage(stage, waitingForDevices);
   return <button type="button" className="icon-button friends-delivery-indicator" title={t(label)}
-    data-delivery-status={status} aria-label={t(label)} aria-haspopup="dialog" onClick={event => onClick(event.currentTarget)}>
+    data-delivery-status={stage} aria-label={t(label)} aria-haspopup="dialog" onClick={event => onClick(event.currentTarget)}>
     <Icon name={icon} size={16}/>
   </button>;
 }
@@ -95,7 +102,7 @@ export function FriendsDeliveryDialog({ message, peer, openRelayNodes, onClose }
   onClose(): void;
 }) {
   const language = useLanguage();
-  const status = message.deliveryStatus;
+  const status = displayStage(message.deliveryStatus, message.sending);
   const currentIndex = status === 'authorization-required' ? 1 : stages.findIndex(stage => stage === status);
   const steps: readonly Stage[] = status === 'authorization-required' ? ['queued', status]
     : currentIndex === -1 ? [...stages, status] : stages;

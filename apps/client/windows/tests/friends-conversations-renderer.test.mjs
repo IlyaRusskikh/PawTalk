@@ -6158,6 +6158,51 @@ async function runFriendsAttachmentGroupHistory() {
   }
 }
 
+async function runFriendsTransientSending() {
+  const host = document.body.appendChild(document.createElement('div'));
+  const renderer = createRoot(host);
+  const opens = [], reads = [];
+  const originalTimeout = window.setTimeout;
+  window.setTimeout = (callback, ms, ...args) => originalTimeout(callback, ms === 3000 ? 35 : ms, ...args);
+  const token = '3'.repeat(32), messageId = 'c'.repeat(64);
+  const fact = { messageId, deliveryStatus:'queued' };
+  const props = { list:() => { throw Error('Sending status reopened the list'); },
+    read:() => { throw Error('Sending status opened local history'); }, open:(...args) => deferred(opens,args),
+    readDelivery:(...args) => deferred(reads,args), onClear: () => () => {}, runConversationOperation: operation => operation() };
+  const render = notificationTarget => renderer.render(createElement(FriendsConversations, { ...props, notificationTarget }));
+  const indicator = () => host.querySelector('button.friends-delivery-indicator');
+  const currentStep = () => document.querySelector('dialog[open][aria-label="Статус сообщения"] [aria-current="step"]');
+  try {
+    render({ peerId, messageId });
+    const opening = await request(opens, 0, [peerId, null]);
+    render();
+    opening.resolve({ status:'ready', peerId, deliveryToken:token, nextCursor:null, items:[
+      { ...fact, direction:'outgoing', sentAtMs:10, sequence:null, text:'Sending handoff fixture' },
+    ] });
+    await until(() => indicator()?.getAttribute('aria-label') === 'В очереди', 'A saved row should start queued');
+    const exactIndicator = indicator();
+    exactIndicator.click();
+    (await request(reads, 0, [peerId, token, [messageId]])).resolve({ status:'ready', items:[{ ...fact, sending:true }] });
+    await until(() => currentStep()?.dataset.deliveryStatus === 'sending' && indicator()?.getAttribute('aria-label') === 'Отправляется',
+      'The automatic attempt did not show Sending on the row and dialog');
+    (await request(reads, 1, [peerId, token, [messageId]])).resolve({ status:'ready', items:[fact] });
+    await until(() => currentStep()?.dataset.deliveryStatus === 'queued', 'A failed attempt did not return to queued');
+    (await request(reads, 2, [peerId, token, [messageId]])).resolve({ status:'ready', items:[{ ...fact, sending:true }] });
+    await until(() => currentStep()?.dataset.deliveryStatus === 'sending', 'A new attempt did not show Sending');
+    (await request(reads, 3, [peerId, token, [messageId]])).resolve({ status:'unavailable' });
+    await until(() => currentStep()?.dataset.deliveryStatus === 'queued', 'Unavailable status left Sending visible');
+    (await request(reads, 4, [peerId, token, [messageId]])).resolve({ status:'ready', items:[
+      { ...fact, deliveryStatus:'relay-accepted', sending:true },
+    ] });
+    await until(() => currentStep()?.dataset.deliveryStatus === 'relay-accepted', 'A late activity indicator hid the Relay acceptance');
+    check(indicator() === exactIndicator && opens.length === 1, 'Sending replaced the indicator or reopened the conversation');
+  } finally {
+    flushSync(() => renderer.unmount());
+    window.setTimeout = originalTimeout;
+    host.remove();
+  }
+}
+
 async function runFriendsTextRetryReadiness() {
   const host = document.body.appendChild(document.createElement('div'));
   const renderer = createRoot(host);
@@ -6637,7 +6682,7 @@ async function runUnreadDirectoryPagination() {
 }
 
 const result = document.getElementById('test-result');
-run().then(runUnreadDirectoryPagination).then(runInteractiveCardActions).then(runInteractiveCreationForms).then(runFirstContactActions).then(runOwnInvitationActions).then(runPeerProfileActions).then(runFirstDeviceUnavailable).then(runIdentityRecovery).then(runNotificationTargetNavigation).then(runWindowsNotificationAvailability).then(runAuthenticatedTextMutationActions).then(runFriendsTypingLifecycle).then(runSharedPinsActions).then(runFriendsVoiceActions).then(runFriendsVideoActions).then(runFriendsAttachmentGroupHistory).then(runFriendsAttachmentGroupUnreadBoundary).then(runFriendsTextRetryReadiness).then(runFriendsGalleryDeliveryStatus).then(runFriendsGalleryComposer).then(runFriendsLinkPreviewActions).then(() => {
+run().then(runUnreadDirectoryPagination).then(runInteractiveCardActions).then(runInteractiveCreationForms).then(runFirstContactActions).then(runOwnInvitationActions).then(runPeerProfileActions).then(runFirstDeviceUnavailable).then(runIdentityRecovery).then(runNotificationTargetNavigation).then(runWindowsNotificationAvailability).then(runAuthenticatedTextMutationActions).then(runFriendsTypingLifecycle).then(runSharedPinsActions).then(runFriendsVoiceActions).then(runFriendsVideoActions).then(runFriendsAttachmentGroupHistory).then(runFriendsAttachmentGroupUnreadBoundary).then(runFriendsTransientSending).then(runFriendsTextRetryReadiness).then(runFriendsGalleryDeliveryStatus).then(runFriendsGalleryComposer).then(runFriendsLinkPreviewActions).then(() => {
   result.textContent = 'FRIENDS_RENDERER_PASS';
 }, error => {
   result.textContent = 'FRIENDS_RENDERER_FAIL: ' + error.message;

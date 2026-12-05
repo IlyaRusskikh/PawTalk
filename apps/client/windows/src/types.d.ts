@@ -115,6 +115,7 @@ type FriendsOutgoingMessage = {
   galleryDelivery?: FriendsGalleryDelivery;
   relayStorage?: 'volatile' | 'persistent';
   waitingForDevices?: true;
+  sending?: true;
   relayWasAccepted?: true;
   canRetryText?: true;
   canRestoreDraft?: true;
@@ -124,9 +125,9 @@ type FriendsOutgoingMessage = {
   replyTo?: FriendsReplyPreview;
 } & FriendsHistoryContent;
 type FriendsArchivedOutgoingMessage = Omit<FriendsOutgoingMessage, 'deliveryStatus' | 'galleryDelivery' | 'relayStorage' | 'canRetryText' |
-  'canRestoreDraft' | 'canMutateText' | 'waitingForDevices' | 'relayWasAccepted'> & {
+  'canRestoreDraft' | 'canMutateText' | 'waitingForDevices' | 'relayWasAccepted' | 'sending'> & {
   deliveryStatus?: never; galleryDelivery?: never; relayStorage?: never; canRetryText?: never; canRestoreDraft?: never; canMutateText?: never;
-  waitingForDevices?: never; relayWasAccepted?: never;
+  waitingForDevices?: never; relayWasAccepted?: never; sending?: never;
 };
 type FriendsHistoryPage = {
   status: 'ready';
@@ -250,7 +251,7 @@ type FriendsConversationUpdatesResult = {
   unreadFrom?: number;
 } | { status: 'none' } | Exclude<FriendsHistoryPage, { status: 'ready' }>;
 type FriendsConversationDeliveryResult = { status: 'ready'; retryRoutesReady?: boolean; items: Pick<FriendsOutgoingMessage,
-  'messageId' | 'deliveryStatus' | 'galleryDelivery' | 'relayStorage' | 'canRetryText' | 'canRestoreDraft' | 'waitingForDevices' | 'relayWasAccepted'>[] }
+  'messageId' | 'deliveryStatus' | 'galleryDelivery' | 'relayStorage' | 'canRetryText' | 'canRestoreDraft' | 'waitingForDevices' | 'relayWasAccepted' | 'sending'>[] }
   | { status: 'none' } | Exclude<FriendsHistoryPage, { status: 'ready' }>;
 type FriendsConversationPage = { status: 'ready'; peers: string[]; nextCursor: string | null; outgoingHistory?: true }
   | Exclude<FriendsHistoryPage, { status: 'ready' }>;

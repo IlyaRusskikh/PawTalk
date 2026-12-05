@@ -9,7 +9,7 @@ const maxAccepted = 128;
 
 // One worker belongs to a local trusted device and its currently available
 // route scope. Recreate it on profile, device or route authority replacement.
-function createRelayOutboxWorker({ storage, local, resolveRoute, mayProceed, now = Date.now,
+function createRelayOutboxWorker({ storage, local, resolveRoute, mayProceed, onTransmit, now = Date.now,
   processPage = processRelayOutboxPage, pageDelayMs = 100, retryDelayMs = 5000, maxDelayMs = 30000 }) {
   if (typeof storage?.transaction !== 'function' || typeof resolveRoute !== 'function' || typeof mayProceed !== 'function' ||
       typeof processPage !== 'function' || typeof now !== 'function' ||
@@ -64,7 +64,7 @@ function createRelayOutboxWorker({ storage, local, resolveRoute, mayProceed, now
       const time = now();
       for (const [address, expiresAtMs] of accepted) if (expiresAtMs <= time) accepted.delete(address);
       const page = await processPage({ storage, local: device, cursor, resolveRoute, now, signal, mayProceed: live,
-        shouldAttempt: address => !accepted.has(key(address)), onAccepted });
+        shouldAttempt: address => !accepted.has(key(address)), onAccepted, ...(onTransmit && { onTransmit }) });
       retry ||= page.deferred > 0 || page.failed > 0;
       cursor = page.nextCursor;
       if (cursor !== null) delay = pageDelayMs;

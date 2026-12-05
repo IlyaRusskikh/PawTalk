@@ -356,7 +356,7 @@ function canRestoreOutgoingTextDraft(message: Pick<FriendsOutgoingMessage | Frie
 }
 
 type DeliveryDetails = Pick<FriendsOutgoingMessage,
-  'waitingForDevices' | 'relayWasAccepted' | 'relayStorage' | 'canRetryText' | 'canRestoreDraft'>;
+  'waitingForDevices' | 'relayWasAccepted' | 'relayStorage' | 'canRetryText' | 'canRestoreDraft' | 'sending'>;
 
 function mergeDeliveryDetails(deliveryStatus: DeliveryStatus, previous: DeliveryDetails & { deliveryStatus?: DeliveryStatus },
   next?: DeliveryDetails): DeliveryDetails {
@@ -365,7 +365,8 @@ function mergeDeliveryDetails(deliveryStatus: DeliveryStatus, previous: Delivery
     (previous.deliveryStatus === 'relay-accepted' || previous.relayWasAccepted || next?.relayWasAccepted) ? true : undefined;
   const relayStorage = relayWasAccepted ? next?.relayStorage ?? previous.relayStorage : (next ?? previous).relayStorage;
   const canRestoreDraft = deliveryStatus === 'expired' ? (next ?? previous).canRestoreDraft : undefined;
-  return { waitingForDevices, relayWasAccepted, relayStorage, canRestoreDraft,
+  const sending = deliveryStatus === 'queued' && !waitingForDevices ? (next ?? previous).sending : undefined;
+  return { waitingForDevices, relayWasAccepted, relayStorage, canRestoreDraft, sending,
     canRetryText: deliveryStatus === 'expired' && !canRestoreDraft ? (next ?? previous).canRetryText : undefined };
 }
 
@@ -913,6 +914,15 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
     let expiredNext = 0;
     let activityRevision = 0;
     let timer: number;
+    function clearSending(batch: string[], epoch: number) {
+      setView(previous => {
+        if (!active || !foreground() || epoch !== request.current || previous?.kind !== 'conversation' ||
+            previous.peerId !== deliveryPeer || previous.deliveryToken !== deliveryToken) return previous;
+        const items = previous.items.map(item => item.direction === 'outgoing' && item.sending && batch.includes(item.messageId)
+          ? { ...item, sending: undefined } : item);
+        return items.some((item, index) => item !== previous.items[index]) ? { ...previous, items } : previous;
+      });
+    }
     async function refresh() {
       if (!active || !foreground()) return;
       if (!deliveryInFlight.current && !pending.current && !writeInFlight.current && !searchInFlight.current) {
@@ -929,6 +939,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
           const reply = await query(batch);
           if (!active || !foreground()) return;
           busy = reply.status === 'busy';
+          if (!busy && reply.status !== 'ready') clearSending(batch, epoch);
           if (reply.status === 'locked' || reply.status === 'identity-required' ||
               reply.status === 'invalid-request' || reply.status === 'none') return;
           if (reply.status === 'ready' && epoch === request.current) {
@@ -954,10 +965,11 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
                 const deliveryStatus = mergeConfirmedDelivery(item.deliveryStatus, fact?.deliveryStatus, !item.attachment);
                 if (!deliveryStatus) return item;
                 const details = mergeDeliveryDetails(deliveryStatus, item, fact);
+                if (!fact && requested.has(item.messageId)) details.sending = undefined;
                 const groupKey = attachmentGroupKey(item);
                 const galleryDelivery = groupKey && groupStatuses.has(groupKey) ? groupStatuses.get(groupKey) : item.galleryDelivery;
                 if (item.deliveryStatus === deliveryStatus && item.canRetryText === details.canRetryText &&
-                    item.canRestoreDraft === details.canRestoreDraft &&
+                    item.canRestoreDraft === details.canRestoreDraft && item.sending === details.sending &&
                     item.galleryDelivery === galleryDelivery && item.relayStorage === details.relayStorage &&
                     item.waitingForDevices === details.waitingForDevices && item.relayWasAccepted === details.relayWasAccepted) return item;
                 changed = true;
@@ -969,7 +981,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
             });
           }
         } catch {
-          // A brief IPC failure leaves the last confirmed status visible.
+          clearSending(batch, epoch);
         } finally {
           if (recovering && !busy && activity === activityRevision) expiredNext += batch.length;
           deliveryInFlight.current = false;
@@ -2885,7 +2897,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
                 {view.kind === 'conversation' && <div className="friends-outgoing-actions">
                   {bookmarkAction}
                   {replyAction}
-                  {item.deliveryStatus && <FriendsDeliveryButton status={item.deliveryStatus} waitingForDevices={item.waitingForDevices} onClick={button => {
+                  {item.deliveryStatus && <FriendsDeliveryButton status={item.deliveryStatus} sending={item.sending} waitingForDevices={item.waitingForDevices} onClick={button => {
                     deliveryTrigger.current = button;
                     setDeliveryId(item.messageId);
                   }}/>}

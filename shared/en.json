@@ -1425,6 +1425,8 @@
   "Не удалось ответить на запрос.": "Could not respond to the request.",
   "Статус сообщения": "Message status",
   "В очереди": "Queued",
+  "Отправляется": "Sending",
+  "Paw передаёт сообщение узлу доставки.": "Paw is sending the message to the relay.",
   "Сообщение сохранено на этом устройстве и ждёт отправки.": "The message is stored on this device and waiting to be sent.",
   "Зашифрованное сообщение сохранено на этом устройстве и ждёт отправки.": "The encrypted message is stored on this device and waiting to be sent.",
   "Принято узлом": "Accepted by relay",

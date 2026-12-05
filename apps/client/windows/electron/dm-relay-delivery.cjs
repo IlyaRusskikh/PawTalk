@@ -19,10 +19,26 @@ const hexID = /^[a-f0-9]{64}$/;
 class OutgoingAuthorityLost extends Error {}
 class OutgoingAlreadyDelivered extends Error {}
 
+// Observer state describes one live handoff. Its callbacks cannot affect delivery.
+function observeRelayTransmit(onTransmit, { peerId, messageId, pairRevision }, requireCurrent) {
+  let active = true;
+  let finish;
+  try {
+    finish = onTransmit({ peerId, messageId, pairRevision, requireCurrent() {
+      try { return active && requireCurrent() === true; } catch { return false; }
+    } });
+  } catch { /* The protected send has already started. */ }
+  return () => {
+    if (!active) return;
+    active = false;
+    try { if (typeof finish === 'function') finish(); } catch { /* Delivery is independent of the observer. */ }
+  };
+}
+
 // Main obtains a current route lease first. The protected store owns the
 // relationship check, including at the synchronous HTTPS handoff.
 async function submitStagedRelayDMText({ storage, mailbox, address, withCurrent, requireCurrent, checkRouteBinding, routeRevision,
-  standbyDigest, signal, now = Date.now }) {
+  standbyDigest, signal, onTransmit, now = Date.now }) {
   const target = copyDMAddress(address);
   if (typeof withCurrent !== 'function' || typeof requireCurrent !== 'function' || typeof now !== 'function' ||
       (standbyDigest !== undefined && (!validStandbyDigest(standbyDigest) || typeof checkRouteBinding !== 'function'))) {
@@ -40,10 +56,12 @@ async function submitStagedRelayDMText({ storage, mailbox, address, withCurrent,
   }
   async function readPrepared(tx) {
     if (await readStandbyPacketDigest(tx, target) !== (standbyDigest ?? null)) return null;
-    const prepared = await readStagedOutgoingDMTextFromTransaction(tx, { storage, address: target, nowMs: liveTime() });
+    const prepared = await readStagedOutgoingDMTextFromTransaction(tx, { storage, address: target, nowMs: liveTime(),
+      includeLogicalText: typeof onTransmit === 'function' });
     if (prepared && checkRouteBinding && !await checkRouteBinding(tx, prepared.expiresAtMs)) return null;
     return prepared;
   }
+  let finishTransmit;
   try {
     const storageClass = readAuthenticatedDirectMailboxStorage(mailbox, target.senderProfileId, target.senderDeviceId);
     const prepared = await withCurrent(() => storage.transaction(readPrepared));
@@ -69,8 +87,15 @@ async function submitStagedRelayDMText({ storage, mailbox, address, withCurrent,
       }));
       if (recorded !== true) throw new OutgoingAuthorityLost();
       const handedOff = await withCurrent(() => storage.transaction(async tx => {
-        if (!checkExact(await readPrepared(tx))) return false;
+        const current = await readPrepared(tx);
+        if (!checkExact(current)) return false;
         start();
+        if (typeof onTransmit === 'function' && current.logicalText) {
+          finishTransmit ??= observeRelayTransmit(onTransmit, { peerId: target.recipientProfileId, ...current.logicalText }, () => {
+            const at = now();
+            return !signal?.aborted && Number.isSafeInteger(at) && at >= lastObserved && at < current.expiresAtMs && requireCurrent() === true;
+          });
+        }
         return true;
       }));
       if (handedOff !== true) throw new OutgoingAuthorityLost();
@@ -84,11 +109,13 @@ async function submitStagedRelayDMText({ storage, mailbox, address, withCurrent,
     }
     if (['DM_RELAY_MAILBOX_CLOSED', 'DM_RELAY_MAILBOX_BUSY'].includes(error?.code) && !signal?.aborted) return { status: 'retry' };
     throw error;
+  } finally {
+    finishTransmit?.();
   }
 }
 
 async function processRelayOutboxPage({ storage, local, cursor = null, resolveRoute, signal, mayProceed,
-  shouldAttempt = () => true, onAccepted, now = Date.now }) {
+  shouldAttempt = () => true, onAccepted, onTransmit, now = Date.now }) {
   if (typeof resolveRoute !== 'function' || typeof mayProceed !== 'function') {
     throw new TypeError('Trusted DM outbox route authority is required');
   }
@@ -115,7 +142,7 @@ async function processRelayOutboxPage({ storage, local, cursor = null, resolveRo
         withCurrent: callback => route.withCurrent(callback),
         ...(route.checkRouteBinding && { checkRouteBinding: (tx, expiresAtMs) => route.checkRouteBinding(tx, expiresAtMs) }),
         routeRevision: route.routeRevision, standbyDigest: route.standbyDigest,
-        requireCurrent: () => mayProceed() === true && route.requireCurrent() === true, signal, now });
+        requireCurrent: () => mayProceed() === true && route.requireCurrent() === true, signal, onTransmit, now });
       checkCurrent();
       if (result.status === 'relay-accepted') {
         summary.accepted++;
@@ -447,4 +474,4 @@ async function readRelayInboxPage(inbox, profileId, deviceId, cursor, selected, 
   return summary;
 }
 
-module.exports = { submitStagedRelayDMText, processRelayOutboxPage, receiveRelayDMText, receiveRelayDMReceipt, retryRelayDMReceipt, processRelayInboxPage };
+module.exports = { observeRelayTransmit, submitStagedRelayDMText, processRelayOutboxPage, receiveRelayDMText, receiveRelayDMReceipt, retryRelayDMReceipt, processRelayInboxPage };

@@ -14,7 +14,7 @@ const acceptedRetryDelayMs = 30_000;
 // Each target owns the proof, pinned Relay and exact crypto binding. The
 // protected intent remains viable across process exits and offline periods.
 async function processFriendsFileOutboxPage({ storage, local, directory, cursor = null, resolveTargets,
-  observeGalleryDelivery, signal, mayProceed, now = Date.now, deliver = deliverRelayDMFile }) {
+  observeGalleryDelivery, onTransmit, signal, mayProceed, now = Date.now, deliver = deliverRelayDMFile }) {
   const { profileId, deviceId } = local;
   const active = () => mayProceed() === true && !signal?.aborted;
   function check() {
@@ -156,7 +156,8 @@ async function processFriendsFileOutboxPage({ storage, local, directory, cursor 
           recipientAuthorization: attempt.recipientAuthorization, expiresAtMs: attempt.expiresAtMs, relay,
           ...(group && { group }), ...(target.preview && { preview: target.preview }),
           ...(target.routeRevision !== undefined && { routeRevision: target.routeRevision }),
-          withCurrent: work => target.withCurrent(work), requireCurrent: isCurrent, supportsRecipient, trackHistory: true, signal, now });
+          withCurrent: work => target.withCurrent(work), requireCurrent: isCurrent, supportsRecipient, trackHistory: true, signal, now,
+          ...(onTransmit && { onTransmit, pairRevision }) });
         check();
         if (result.status === 'delivered') deliveredAddresses.push(address);
         else if (result.status === 'relay-accepted') {

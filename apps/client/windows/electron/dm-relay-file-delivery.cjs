@@ -5,6 +5,7 @@ const { readDMFileGallery, dmFileGalleryDigest } = require('./dm-file-envelope.c
 const { maxDMFilePreviewJPEGBytes } = require('./dm-file-preview-envelope.cjs');
 const { readStagedOutgoingDMFileFromTransaction, stageOutgoingDMFile } = require('./dm-outgoing-file.cjs');
 const { uploadResumableRelayAttachment } = require('./dm-relay-attachment-upload.cjs');
+const { observeRelayTransmit } = require('./dm-relay-delivery.cjs');
 const { openRelayMailbox, requireDirectMailbox, readAuthenticatedDirectMailboxStorage } = require('./dm-relay-mailbox.cjs');
 const { FriendsPairStore } = require('./friends-pair-store.cjs');
 const { readFriendsSealedManifestFromTransaction, verifyFriendsSealedFile,
@@ -21,7 +22,7 @@ const positive = value => Number.isSafeInteger(value) && value > 0;
 // its lock before awaiting the Relay response, like the text outbox.
 async function deliverRelayDMFile({ storage, directory, address: input, fileId, originAuthorization, recipientAuthorization,
   expiresAtMs, relay, routeRevision: expectedRouteRevision, withCurrent, requireCurrent, supportsRecipient,
-  trackHistory = false, group: rawGroup, preview, signal, now = Date.now }) {
+  trackHistory = false, group: rawGroup, preview, onTransmit, pairRevision, signal, now = Date.now }) {
   const address = copyDMAddress(input);
   const expected = Object.freeze({ ...relay?.expected });
   const { relayId, generationId } = expected;
@@ -74,18 +75,20 @@ async function deliverRelayDMFile({ storage, directory, address: input, fileId, 
     if (receiptDigest !== null) throw new FileAlreadyDelivered();
     return packet;
   }
-  function sendGuard(check) {
+  function sendGuard(check, afterStart) {
     return { signal: lifetime, async withSend(start) {
       const started = await withCurrent(() => storage.transaction(async tx => {
         await check(tx);
         liveTime();
         start();
+        afterStart?.();
         return true;
       }));
       if (started !== true) throw new FileSendUnavailable();
     } };
   }
   let mailbox;
+  let finishTransmit;
   async function openFileMailbox() {
     mailbox = await openRelayMailbox(mailboxOptions);
     requireDirectMailbox(mailbox, address.senderProfileId, address.senderDeviceId, 'send');
@@ -149,14 +152,24 @@ async function deliverRelayDMFile({ storage, directory, address: input, fileId, 
         if (packet.descriptor.reference.routeRevision !== routeRevision) throw new FileSendUnavailable();
       }
       const { objectId, routeRevision } = packet.descriptor.reference;
-      const guard = sendGuard(async tx => {
+      const checkExact = async tx => {
         const current = checkPacket(await readPacket(tx), manifest, objectId);
         if (current.descriptor.reference.routeRevision !== routeRevision || !current.ciphertext.equals(packet.ciphertext)) {
           throw new FileSendUnavailable();
         }
-      });
+      };
+      const guard = sendGuard(checkExact);
+      const transmitGuard = trackHistory && typeof onTransmit === 'function' && positive(pairRevision) ? sendGuard(checkExact, () => {
+        finishTransmit ??= observeRelayTransmit(onTransmit, {
+          peerId: address.recipientProfileId, messageId: manifest.file.messageId, pairRevision,
+        }, () => {
+          const at = now();
+          return !lifetime?.aborted && positive(at) && at >= observedAt && at < expiresAtMs &&
+            requireCurrent(scope) === true && supportsRecipient(scope) === true;
+        });
+      }) : guard;
       return uploadResumableRelayAttachment({ relay: mailboxOptions, objectId,
-        ciphertextBytes: manifest.ciphertextBytes, openSource, guard,
+        ciphertextBytes: manifest.ciphertextBytes, openSource, guard, transmitGuard,
         async submitPublished(uploadMailbox, sendGuard) {
           const storageClass = readAuthenticatedDirectMailboxStorage(uploadMailbox, address.senderProfileId, address.senderDeviceId);
           if (packet.preview && (storageClass !== 'persistent' || uploadMailbox.supportsFilePreviewCapability !== true)) {
@@ -181,6 +194,7 @@ async function deliverRelayDMFile({ storage, directory, address: input, fileId, 
     }
     throw error;
   } finally {
+    finishTransmit?.();
     mailbox?.close();
   }
 }

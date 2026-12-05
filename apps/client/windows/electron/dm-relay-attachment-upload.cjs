@@ -13,18 +13,20 @@ function uploadError(reason, cause) {
 
 // The caller owns the immutable staged ciphertext and the current send fence.
 // A fresh mailbox always uses the same pinned route and device claim.
-async function uploadResumableRelayAttachment({ relay, objectId, ciphertextBytes, openSource, guard, submitPublished }) {
+async function uploadResumableRelayAttachment({ relay, objectId, ciphertextBytes, openSource, guard, transmitGuard = guard, submitPublished }) {
   const withSend = guard?.withSend;
   if (!relay?.expected || typeof objectId !== 'string' || !/^[a-f0-9]{64}$/.test(objectId) || !Number.isSafeInteger(ciphertextBytes)
       || ciphertextBytes < 1 || typeof openSource !== 'function' || typeof withSend !== 'function' || guard.beforeSend !== undefined
+      || typeof transmitGuard?.withSend !== 'function' || transmitGuard.beforeSend !== undefined
       || (submitPublished !== undefined && typeof submitPublished !== 'function')) {
     throw uploadError('INVALID');
   }
   const expected = { ...relay.expected };
-  const signals = [relay.signal, guard.signal].filter(Boolean);
+  const signals = [relay.signal, guard.signal, transmitGuard.signal].filter(Boolean);
   const signal = signals.length ? AbortSignal.any(signals) : new AbortController().signal;
   const mailboxOptions = { ...relay, expected, signal };
   const sendGuard = { withSend, signal };
+  const transferGuard = { withSend: transmitGuard.withSend, signal };
   const attachment = { objectId, ciphertextBytes };
   let confirmed;
   let offered;
@@ -58,7 +60,7 @@ async function uploadResumableRelayAttachment({ relay, objectId, ciphertextBytes
         });
         try {
           offered = confirmed + length;
-          progress = await mailbox.uploadAttachmentChunk({ ...attachment, offset: confirmed, length, source }, sendGuard);
+          progress = await mailbox.uploadAttachmentChunk({ ...attachment, offset: confirmed, length, source }, transferGuard);
           confirmed = progress.offset;
         } catch (error) {
           if (sourceFailure) throw uploadError('SOURCE', sourceFailure);
@@ -70,7 +72,7 @@ async function uploadResumableRelayAttachment({ relay, objectId, ciphertextBytes
       if (progress.state !== 'published') progress = await mailbox.finishAttachmentUpload(attachment, sendGuard);
       // The exact attached packet can use the live upload session. If its
       // reply was lost, a fresh pinned session can submit the same packet.
-      return submitPublished ? await submitPublished(mailbox, sendGuard) : progress;
+      return submitPublished ? await submitPublished(mailbox, transferGuard) : progress;
     } catch (error) {
       if (attempt || signal.aborted || error?.code !== 'DM_RELAY_MAILBOX_CLOSED') throw error;
     } finally {
