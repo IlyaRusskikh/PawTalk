@@ -1362,10 +1362,13 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
     onNotificationHandled?.(messageId);
     setCheckingResume(false);
     const target = { messageId, direction: 'incoming' as const };
-    if (view?.kind === 'conversation' && view.status === 'ready' && view.peerId === peerId) {
+    const same = view?.kind === 'conversation' && view.status === 'ready' && view.peerId === peerId ? view : undefined;
+    if (same?.items.some(item => historyKey(item) === historyKey(target))) {
       openHistoryMessage(target);
     } else {
-      void load({ kind: 'conversation', peerId, searchTarget: target, items: [], cursor: null, status: 'loading' });
+      // The toast can arrive before the current conversation receives its next live update.
+      void load({ ...same, kind: 'conversation', peerId, searchTarget: target, items: same?.items ?? [],
+        cursor: null, status: 'loading' });
     }
   }, [notificationTarget, onNotificationHandled, open, searching, view?.status, writingConversation]);
 

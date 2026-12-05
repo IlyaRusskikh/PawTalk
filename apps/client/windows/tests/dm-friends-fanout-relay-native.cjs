@@ -322,7 +322,13 @@ async function runNativeTextFanout({ api, fixture, sender, recipients, route: in
     const waiting = await history.sendConversation({ ...expect, token: initial.sendToken, text });
     assert.equal(waiting.status, 'queued');
     messageId = waiting.messageId;
-    assert.deepEqual((await history.conversation(expect)).items, [], 'the local intent is not a partially staged message');
+    const queued = await history.conversation(expect);
+    assert.equal(queued.status, 'ready');
+    assert.deepEqual(queued.items.map(item => [item.messageId, item.text, item.deliveryStatus, item.waitingForDevices]),
+      [[messageId, text, 'queued', true]]);
+    assert.deepEqual(await listStagedOutgoingDMText({ storage: sender.storage, senderProfileId: sender.local.profileId,
+      senderDeviceId: sender.local.deviceId, nowMs: clock() }), { items: [], nextCursor: null },
+    'The visible waiting intent must not have any partially staged ciphertext');
     await stopHistory(sender);
     sender.storage = sender.open('open');
 

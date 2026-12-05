@@ -5224,6 +5224,7 @@ async function runNotificationTargetNavigation() {
   const handled = [];
   const clearCallbacks = new Set();
   const first = { peerId, messageId: '4'.repeat(64) };
+  const recent = { peerId, messageId: '7'.repeat(64) };
   const second = { peerId: secondPeer, messageId: '5'.repeat(64) };
   const callbacks = {
     list: () => { throw new Error('Notification routing opened an unrelated list'); },
@@ -5253,17 +5254,24 @@ async function runNotificationTargetNavigation() {
     await until(() => host.contains(document.activeElement) &&
       document.activeElement.textContent.includes('Synthetic selected notification'),
       'Notification did not focus the exact incoming message on an older page');
+    render(recent);
+    const refresh = await request(opens, 2, [peerId, null]);
+    render(undefined);
+    refresh.resolve({ ...history('7', 'Synthetic newer notification before live update'), peerId });
+    await until(() => host.contains(document.activeElement) &&
+      document.activeElement.textContent.includes('Synthetic newer notification before live update'),
+      'Notification to an already open conversation did not refresh its newest page');
     render(second);
-    (await request(opens, 2, [secondPeer, null])).resolve({
+    (await request(opens, 3, [secondPeer, null])).resolve({
       ...history('6', 'Synthetic current notification conversation', 'notification-pending-page'), peerId:secondPeer,
     });
-    const pending = await request(opens, 3, [secondPeer, 'notification-pending-page']);
+    const pending = await request(opens, 4, [secondPeer, 'notification-pending-page']);
     render(undefined);
     for (const clear of clearCallbacks) clear();
     pending.resolve({ ...history('5', 'Synthetic stale notification'), peerId: secondPeer });
     await delay(65);
-    check(JSON.stringify(handled) === JSON.stringify([first.messageId, second.messageId]) &&
-      opens.length === 4 && !host.textContent.includes('Synthetic stale notification'),
+    check(JSON.stringify(handled) === JSON.stringify([first.messageId, recent.messageId, second.messageId]) &&
+      opens.length === 5 && !host.textContent.includes('Synthetic stale notification'),
       'Notification routing repeated an activation or revealed it after foreground loss');
   } finally {
     flushSync(() => renderer.unmount());

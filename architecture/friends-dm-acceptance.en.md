@@ -267,6 +267,8 @@ After the live notification target passes the protected history check, Paw opens
 
 Separate native Windows Electron and Go HTTPS runs verified notification policy against protected SQLCipher history and delivery of read receipts using libsignal. These runs used fixture authorizations over loopback.
 
+A notification for an already open conversation refreshes the newest page if the incoming row has yet to reach the live timeline. The Chromium fixture covers this ordering with no older cursor available.
+
 ## Local removal of a quoted message on Windows
 
 On `d0b7ffde`, a native Windows Electron test sent an encrypted reply through Go HTTPS and JetStream and verified its device receipt. The original was a test incoming row in a migrated SQLCipher profile. The protected preload removed that row from local history. The reply displayed an unavailable quote without its preview immediately and after a separate Electron launch. The reply kept its logical ID and delivered status, and the original send still had exactly two byte-identical submissions after an injected lost response. The run covered the protected history operation. The Shift shortcut and jumping to an older quote were covered separately in Chromium with fixture IPC.
