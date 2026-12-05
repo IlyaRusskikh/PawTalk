@@ -1,17 +1,23 @@
 """Exercise the separate root-only operator socket with a pinned peer."""
 
 import os
+import hashlib
 import json
+import socket
 import sys
 import tempfile
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from pawtalk_manager import relay_checkpoint_operator as relay_operator
+from pawtalk_manager.config import lock
+from pawtalk_manager.relay_operations import read_relay_operations, record_relay_operations
 from pawtalk_manager.relay_checkpoint_operator import (
     RelayCheckpointOperator, observe_relay_checkpoint_operator, observe_relay_grant_inventory, request_relay_checkpoint,
 )
@@ -47,6 +53,104 @@ class LinuxRelayCheckpointOperatorTest(unittest.TestCase):
                 finally:
                     cancellation.set()
                     running.result(timeout=3)
+
+    def test_due_operations_sample_precedes_a_queued_operator_request(self):
+        with tempfile.TemporaryDirectory() as runtime, socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as queued:
+            root = Path(runtime)
+            operator = RelayCheckpointOperator(SimpleNamespace(directory=root), root)
+            cancellation = Event()
+            binding = {'runtimeId': 'b' * 32}
+            status_listener = object()
+            calls = []
+            clock = [0]
+
+            def read_status():
+                if not calls:
+                    queued.connect(str(root / 'checkpoint-operator.sock'))
+                    queued.sendall(relay_operator._STATUS)
+                    clock[0] = 181
+                calls.append('status')
+
+            process = SimpleNamespace(require_live=read_status)
+            with (patch.object(relay_operator, 'time', SimpleNamespace(monotonic=lambda: clock[0])),
+                  patch.object(operator, '_collect_operations', side_effect=lambda *_, **__: calls.append('collect')) as collect,
+                  ThreadPoolExecutor(max_workers=1) as worker):
+                running = worker.submit(operator.serve, object(), process, binding, b'', '', cancellation,
+                                        status_listener=status_listener)
+                try:
+                    operator.require_ready()
+                    self.assertEqual(observe_relay_checkpoint_operator(root, os.getpid()), binding['runtimeId'])
+                    queued.settimeout(1)
+                    self.assertEqual(queued.recv(64), binding['runtimeId'].encode())
+                    self.assertEqual(calls, ['status', 'collect', 'status'])
+                    collect.assert_called_once_with(status_listener, process, binding, b'', '', cancellation,
+                                                    timeout=relay_operator._AUTOMATIC_OPERATIONS_TIMEOUT)
+                finally:
+                    cancellation.set()
+                    running.result(timeout=3)
+
+    def test_operations_commit_exact_head_and_current_process_without_waiting(self):
+        now = 1800000000000
+        binding = {'project': 'pawtalk-' + '1' * 12, 'relayId': '2' * 64, 'generation': '3' * 64, 'runtimeId': '4' * 32}
+        head = {'revision': 1, 'operation': '5' * 64, 'digest': '6' * 64}
+        raw = json.dumps({'version': 1, 'observedAtMs': now, 'coverageStartedAtMs': now, 'metrics': {},
+                          'earlierWindowsUnavailable': False,
+                          'windows': [{'startMs': now, 'partial': True, 'counts': {'started': 1}}]}).encode()
+
+        for case in ('committed', 'automatic-committed', 'changed-head', 'retired-process', 'cancelled-before-save',
+                     'expired-before-save', 'busy-authority', 'busy-journal'):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as runtime, ExitStack() as stack:
+                root = Path(runtime)
+                cancellation = Event()
+                clock = [0.0]
+                timeout = relay_operator._AUTOMATIC_OPERATIONS_TIMEOUT if case in (
+                    'automatic-committed', 'expired-before-save') else None
+                host_lock = root / 'host.lock'
+                installed = root / 'installed.json'
+                installed.write_bytes(b'{}')
+                state_binding = hashlib.sha256(installed.read_bytes()).hexdigest()
+                authority = {'relayId': binding['relayId'], 'generation': binding['generation'],
+                             'pending': None, 'committed': head if case != 'changed-head' else head | {'revision': 2}}
+                controller = SimpleNamespace(directory=root, state_file=installed,
+                                             relay_recovery=SimpleNamespace(lock_file=host_lock),
+                                             _qualified_relay_authority_locked=lambda **_: (binding, authority))
+                operator = RelayCheckpointOperator(controller, root)
+                if case == 'busy-authority':
+                    stack.enter_context(lock(host_lock))
+                if case == 'busy-journal':
+                    stack.enter_context(lock(root / 'relay-operations.lock'))
+
+                def require_live():
+                    if case == 'retired-process':
+                        raise ValueError('Retired process')
+
+                def record(*args, **kwargs):
+                    if case == 'cancelled-before-save':
+                        cancellation.set()
+                    if case == 'expired-before-save':
+                        clock[0] += 1.0
+                    self.assertEqual(kwargs['lock_timeout'], 0)
+                    return record_relay_operations(*args, **kwargs)
+
+                process = SimpleNamespace(require_live=require_live)
+                def remaining(deadline, purpose):
+                    self.assertEqual(purpose, 'automatic operations collection')
+                    self.assertEqual(deadline, timeout)
+                    if clock[0] >= deadline:
+                        raise ValueError('Expired sample')
+                    return deadline - clock[0]
+
+                committed = case in ('committed', 'automatic-committed')
+                with (patch.object(relay_operator, 'time', SimpleNamespace(monotonic=lambda: clock[0], time_ns=lambda: now * 1000000)),
+                      patch.object(relay_operator, '_remaining_relay_host_window', side_effect=remaining),
+                      patch.object(operator, '_observe', return_value=(raw, head)),
+                      patch('pawtalk_manager.relay_operations.record_relay_operations', side_effect=record)):
+                    self.assertEqual(operator._collect_operations(object(), process, binding, b'', state_binding, cancellation,
+                                                                 timeout=timeout), committed)
+                if committed:
+                    self.assertEqual(read_relay_operations(root, now_ms=now)[0]['counts'], {'started': 1})
+                else:
+                    self.assertFalse((root / 'relay-operations.json').exists())
 
     def test_wrong_supervisor_pid_does_not_trigger_a_capture(self):
         with tempfile.TemporaryDirectory() as runtime:

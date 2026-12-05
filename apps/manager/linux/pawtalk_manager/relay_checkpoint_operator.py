@@ -36,6 +36,8 @@ _OPERATOR_INTENT_LIMIT = 512
 _MAX_RESPONSE = 256
 _MAX_RUNTIME_STATUS = 4096
 _RUNTIME_STATUS_TIMEOUT = 2
+_OPERATIONS_INTERVAL = 60
+_AUTOMATIC_OPERATIONS_TIMEOUT = 0.5
 _ARCHIVE_LIMIT = 64 * 1024**3
 _TIMEOUT = 300
 _SERVER_UID = 65532
@@ -197,8 +199,9 @@ def _control_current_operator(listener_factory, process, binding, secret, read_h
 
 
 def _observe_current_runtime(listener_factory, process, binding, secret, read_head, cancellation, *,
-                             operations=False, inventory_cursor=None):
-    deadline = time.monotonic() + _RUNTIME_STATUS_TIMEOUT
+                             operations=False, inventory_cursor=None, deadline=None):
+    if deadline is None:
+        deadline = time.monotonic() + _RUNTIME_STATUS_TIMEOUT
     requested_at = time.time_ns() // 1_000_000
     process.require_live()
     head = read_head(deadline)
@@ -246,7 +249,9 @@ def _observe_current_runtime(listener_factory, process, binding, secret, read_he
     if cancellation.is_set() or read_head(deadline) != head or (not inventory_cursor and projection['observedAtMs'] < requested_at):
         raise ValueError('Relay runtime authority changed during observation')
     process.require_live()
-    if inventory or operations:
+    if operations:
+        return raw, head
+    if inventory:
         return raw
     return validate_runtime_projection(projection, now_ms=time.time_ns() // 1_000_000)
 
@@ -339,14 +344,17 @@ class RelayCheckpointOperator:
                 listener.listen(1)
                 listener.settimeout(0.25)
                 self.ready.set()
-                next_collection = time.monotonic() + 60
+                next_collection = time.monotonic() + _OPERATIONS_INTERVAL
                 while not cancellation.is_set():
+                    if status_listener is not None and time.monotonic() >= next_collection:
+                        self._collect_operations(status_listener, process, binding, secret, state_binding, cancellation,
+                                                 timeout=_AUTOMATIC_OPERATIONS_TIMEOUT)
+                        next_collection = time.monotonic() + _OPERATIONS_INTERVAL
+                        if cancellation.is_set():
+                            return
                     try:
                         channel, _ = listener.accept()
                     except TimeoutError:
-                        if status_listener is not None and time.monotonic() >= next_collection:
-                            next_collection = time.monotonic() + 60
-                            self._collect_operations(status_listener, process, binding, secret, state_binding, cancellation)
                         continue
                     with channel:
                         channel.settimeout(1)
@@ -372,7 +380,7 @@ class RelayCheckpointOperator:
                                 collected = status_listener is not None and self._collect_operations(
                                     status_listener, process, binding, secret, state_binding, cancellation)
                                 if collected:
-                                    next_collection = time.monotonic() + 60
+                                    next_collection = time.monotonic() + _OPERATIONS_INTERVAL
                                 channel.sendall(b'OK' if collected else b'NO')
                                 continue
                             if request.startswith(_GRANT_INVENTORY):
@@ -438,21 +446,14 @@ class RelayCheckpointOperator:
                 os.unlink(_SOCKET, dir_fd=descriptor)
 
     def _observe(self, listener_factory, process, binding, secret, state_binding, cancellation, *,
-                 operations=False, inventory_cursor=None, intake_action=None, intake_head_token=None, operator_intent=None):
+                 operations=False, inventory_cursor=None, intake_action=None, intake_head_token=None, operator_intent=None,
+                 deadline=None):
         controller = self.controller
 
         def exact_head(deadline):
-            with lock(controller.relay_recovery.lock_file, timeout=_remaining_relay_host_window(deadline, 'runtime status')):
-                process.require_live()
-                state, authority = controller._qualified_relay_authority_locked(relay_id=binding['relayId'])
-                installed = _read_relay_file(controller.state_file, 4 * 1024 * 1024, 'installed Server state')
-                if (state['project'] != binding['project'] or authority['generation'] != binding['generation']
-                        or authority.get('relayId') != binding['relayId'] or authority['pending'] is not None
-                        or authority.get('genesisAvailable') is True or authority.get('quarantined') is True
-                        or authority.get('reset') is not None or installed is None
-                        or hashlib.sha256(installed).hexdigest() != state_binding):
-                    raise ValueError('Relay runtime status authority is unavailable')
-                return _relay_authority_head(authority['committed'])
+            remaining = _remaining_relay_host_window(deadline, 'runtime status')
+            with lock(controller.relay_recovery.lock_file, timeout=0 if operations else remaining):
+                return self._current_observation_head_locked(process, binding, state_binding)
 
         try:
             if operator_intent is not None:
@@ -461,20 +462,54 @@ class RelayCheckpointOperator:
                 return _control_current_intake(listener_factory, process, binding, secret, exact_head, cancellation,
                                                intake_action, intake_head_token)
             return _observe_current_runtime(listener_factory, process, binding, secret, exact_head, cancellation,
-                                            operations=operations, inventory_cursor=inventory_cursor)
+                                            operations=operations, inventory_cursor=inventory_cursor, deadline=deadline)
         except (ImportError, OSError, ValueError, RuntimeError, RecursionError):
             return None
 
-    def _collect_operations(self, listener_factory, process, binding, secret, state_binding, cancellation):
+    def _current_observation_head_locked(self, process, binding, state_binding):
+        controller = self.controller
+        process.require_live()
+        state, authority = controller._qualified_relay_authority_locked(relay_id=binding['relayId'])
+        installed = _read_relay_file(controller.state_file, 4 * 1024 * 1024, 'installed Server state')
+        if (state['project'] != binding['project'] or authority['generation'] != binding['generation']
+                or authority.get('relayId') != binding['relayId'] or authority['pending'] is not None
+                or authority.get('genesisAvailable') is True or authority.get('quarantined') is True
+                or authority.get('reset') is not None or installed is None
+                or hashlib.sha256(installed).hexdigest() != state_binding):
+            raise ValueError('Relay runtime status authority is unavailable')
+        return _relay_authority_head(authority['committed'])
+
+    def _collect_operations(self, listener_factory, process, binding, secret, state_binding, cancellation, *, timeout=None):
         if cancellation.is_set():
             return False
         try:
             from .relay_operations import record_relay_operations
-            raw = self._observe(listener_factory, process, binding, secret, state_binding, cancellation, operations=True)
-            if raw is None or cancellation.is_set():
+            deadline = None if timeout is None else time.monotonic() + timeout
+            observation = self._observe(listener_factory, process, binding, secret, state_binding, cancellation,
+                                        operations=True, deadline=deadline)
+            if observation is None or cancellation.is_set():
                 return False
+            raw, head = observation
             scope = _relay_host_binding_scope(binding, 'operations')
-            record_relay_operations(self.controller.directory, scope, raw, now_ms=time.time_ns() // 1_000_000)
+
+            def require_live():
+                if cancellation.is_set():
+                    raise ValueError('Relay operations collection was cancelled')
+                process.require_live()
+
+            def before_save():
+                require_live()
+                if deadline is not None:
+                    _remaining_relay_host_window(deadline, 'automatic operations collection')
+
+            # Keep the verified head fixed through the durable write. Diagnostics
+            # never wait behind a Host transition or another journal writer.
+            with lock(self.controller.relay_recovery.lock_file, timeout=0):
+                if self._current_observation_head_locked(process, binding, state_binding) != head:
+                    return False
+                record_relay_operations(self.controller.directory, scope, raw, now_ms=time.time_ns() // 1_000_000,
+                                        lock_timeout=0, require_live=before_save)
+                require_live()
         except (ImportError, OSError, RuntimeError, ValueError, RecursionError):
             return False
         return True

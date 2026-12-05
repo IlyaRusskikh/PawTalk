@@ -33,7 +33,7 @@ class RelayRuntimeStatusTests(unittest.TestCase):
 
     def run_observation(self, *, changed_scope=False, changed_head=False, wrong_peer=False, stale=False,
                         responder=True, legacy=False, partial=False, stale_disk=False, invalid_disk=False,
-                        operations=False, unsupported=False, wrong_purpose=False):
+                        operations=False, unsupported=False, wrong_purpose=False, deadline=None, runtime_timeout=.25):
         directory = Path(tempfile.mkdtemp(dir=self.tmp.name))
         listening = Queue()
         self.offers = []
@@ -103,9 +103,9 @@ class RelayRuntimeStatusTests(unittest.TestCase):
                 thread = threading.Thread(target=reply, daemon=True)
                 thread.start()
                 cleanup.callback(thread.join, 2)
-            with patch.object(operator, '_RUNTIME_STATUS_TIMEOUT', .25):
+            with patch.object(operator, '_RUNTIME_STATUS_TIMEOUT', runtime_timeout):
                 return operator._observe_current_runtime(listen, process, self.binding, self.secret, exact_head, self.cancel,
-                                                         operations=operations)
+                                                         operations=operations, deadline=deadline)
 
     def test_private_status_round_trip_projects_mode_separately_from_counters(self):
         status = self.run_observation()
@@ -190,7 +190,9 @@ class RelayRuntimeStatusTests(unittest.TestCase):
                                             lambda _: current, self.cancel, 'resume', old_token)
 
     def test_operations_uses_its_own_authenticated_purpose_without_fallback(self):
-        observations = json.loads(self.run_observation(operations=True))
+        raw, head = self.run_observation(operations=True)
+        self.assertEqual(head, self.head)
+        observations = json.loads(raw)
         self.assertEqual(observations['windows'][0]['counts'], {'started': 1})
         self.assertEqual(self.offers, [b'\x03'])
         with self.assertRaisesRegex(ValueError, 'authenticate this request'):
@@ -199,6 +201,23 @@ class RelayRuntimeStatusTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.run_observation(operations=True, unsupported=True)
         self.assertEqual(self.offers, [b'\x03'])
+
+    def test_automatic_operations_use_the_shorter_budget_through_the_entire_exchange(self):
+        for timeout, expected in ((operator._AUTOMATIC_OPERATIONS_TIMEOUT, operator._AUTOMATIC_OPERATIONS_TIMEOUT), (None, 2)):
+            with self.subTest(timeout=timeout):
+                started = time.monotonic()
+                clock = SimpleNamespace(monotonic=lambda: started, time_ns=time.time_ns)
+                with (patch.object(operator, 'time', clock),
+                      patch.object(operator, 'accept_relay_checkpoint_peer', wraps=operator.accept_relay_checkpoint_peer) as accept,
+                      patch.object(operator, '_send_frame', wraps=operator._send_frame) as send,
+                      patch.object(operator, '_read_frame', wraps=operator._read_frame) as receive):
+                    self.run_observation(operations=True, deadline=None if timeout is None else started + timeout,
+                                         runtime_timeout=2)
+                deadline = started + expected
+                for exchange in (accept, send, receive):
+                    exchange.assert_called_once()
+                    self.assertEqual(exchange.call_args.args[-1], deadline)
+        self.assertLess(operator._AUTOMATIC_OPERATIONS_TIMEOUT, 1)
 
     def test_only_clean_pre_response_close_falls_back_to_legacy(self):
         observed = self.run_observation(legacy=True)
