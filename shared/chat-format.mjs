@@ -117,16 +117,29 @@ export function messagePreview(text, spoiler = '•••') {
   return messageMarkdown(text).map(node => flatten([node])).join(' ').replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ').replace(/\s+/g, ' ').trim();
 }
 
-// Project the selected source span without revealing spoilers that cross its edges.
-export function messageExcerpt(text, from, to) {
+function maskSpoilersInExcerpt(text, from, to, replaceSpoiler) {
   if (!text.includes('||')) return text.slice(from, to);
   let cursor = from;
   let excerpt = '';
   messageMarkdown(text, undefined, (start, end) => {
     if (end <= from || start >= to) return;
     if (start > cursor) excerpt += text.slice(cursor, start);
-    excerpt += '•••';
+    excerpt += replaceSpoiler(Math.max(start, from), Math.min(end, to));
     cursor = end;
   });
   return excerpt + (cursor < to ? text.slice(cursor, to) : '');
+}
+
+// Project the selected source span without revealing spoilers that cross its edges.
+export function messageExcerpt(text, from, to) {
+  return maskSpoilersInExcerpt(text, from, to, () => '•••');
+}
+
+export function messageQuotePreview(text, literal = false) {
+  const preview = Array.from(text.slice(0, 480)).slice(0, 240).join('');
+  if (literal) return preview;
+  // Keep the existing Markdown spoiler affordance where it fits in the
+  // clipped range. Even a one-character overlap must omit the hidden text.
+  return maskSpoilersInExcerpt(text, 0, preview.length, (from, to) =>
+    Array.from(text.slice(from, to)).length >= 5 ? '||…||' : '…');
 }

@@ -239,13 +239,15 @@ test('the historical destination uses normal timeline and directory reads with i
   const scope = { profileId, peerId, nowMs: 500 };
   const saved = [
     { direction: 'outgoing', messageId: id('4'), text: 'Old reply', timeMs: 50, replyTo: { direction: 'incoming', messageId: id('3') } },
-    { direction: 'incoming', messageId: id('3'), text: 'Old message', timeMs: null },
+    { direction: 'incoming', messageId: id('3'), text: 'Old message ||' + 'private'.repeat(50) + '||', timeMs: null },
   ];
   const load = () => storage.transaction(tx => tx.readConversationTimeline(scope));
   const restore = rows => storage.transaction(tx => tx.importFriendsHistoryText({ profileId, peerId, rows }));
   assert.equal(await restore(saved), 2);
   assert.equal(await restore(saved), 0);
-  assert.equal((await load()).items[0].replyTo.preview, 'Old message');
+  const imported = (await load()).items;
+  assert.equal(imported[0].replyTo.preview, 'Old message ||…||');
+  assert.equal(imported[1].text, saved[1].text);
   assert.deepEqual(await storage.listIncomingConversations({ profileId }), { peers: [peerId], nextCursor: null });
   assert.deepEqual(await storage.transaction(tx => tx.readIncomingUnread(scope)), { head: 0, readThrough: 0 });
   assert.equal(await storage.transaction(tx => tx.readOutgoingHistory({ ...scope, messageId: id('4') })), null);

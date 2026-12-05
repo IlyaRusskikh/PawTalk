@@ -758,7 +758,8 @@ test('reply send uses explicit v2 opt-in, exact pair-local direction and no prev
   assert.deepEqual(await f.stage({ replyTo: target, allowReplyV2: true }), { status: 'unavailable' });
   assert.equal(f.attempts(), 0);
   assert.deepEqual(await list(f.raw), { items: [], nextCursor: null });
-  const quoteText = '😀'.repeat(250) + 'private ending';
+  const quotePrefix = '😀'.repeat(230);
+  const quoteText = quotePrefix + ' ||private ending' + ' hidden'.repeat(30) + '||';
   await f.raw.transaction(tx => tx.saveIncoming(targetAddress, { messageId: targetId, text: quoteText,
     digest: id('1'), receipt: Buffer.of(1) }));
   await assert.rejects(f.stage({ replyTo: { messageId, author: 'sender' }, allowReplyV2: true }), /Invalid DM reply reference/);
@@ -769,7 +770,7 @@ test('reply send uses explicit v2 opt-in, exact pair-local direction and no prev
   assert.deepEqual(await f.stage(), { status: 'unavailable' });
   const options = { ...historyScope, messageId, nowMs: now };
   const read = () => f.raw.transaction(tx => tx.readOutgoingHistory(options));
-  assert.deepEqual((await read()).replyTo, { messageId: targetId, direction: 'incoming', status: 'available', preview: '😀'.repeat(240) });
+  assert.deepEqual((await read()).replyTo, { messageId: targetId, direction: 'incoming', status: 'available', preview: quotePrefix + ' ||…||' });
   assert.equal(await f.raw.transaction(tx => tx.removeIncomingHistory({ ...historyScope, messageId: targetId })), true);
   assert.deepEqual((await read()).replyTo, { messageId: targetId, direction: 'incoming', status: 'unavailable' });
   assert.deepEqual(await f.stage({ replyTo: target, allowReplyV2: true }), { status: 'already-staged' });

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent } from 'react';
 import { flushSync } from 'react-dom';
-import { messagePreview } from '../../../../shared/chat-format.mjs';
+import { messagePreview, messageQuotePreview } from '../../../../shared/chat-format.mjs';
 import { isFriendsGIFFile, maxLocalFriendsGIFBytes } from '../../../../shared/friends-local-gif.mjs';
 import { ContextMenu, type MenuItem } from './ContextMenu';
 import { ChecklistDialog } from './Checklist';
@@ -1156,7 +1156,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
               const replyTo = reference && removed.has(historyKey(reference))
                 ? { messageId: reference.messageId, direction: reference.direction, status: 'unavailable' as const }
                 : reference?.status === 'available' && quoted?.edited && !quoted.attachment
-                  ? { ...reference, preview: Array.from(quoted.text.slice(0, 480)).slice(0, 240).join('') } : reference;
+                  ? { ...reference, preview: messageQuotePreview(quoted.text) } : reference;
               if (!changed) return replyTo !== reference ? { ...item, replyTo } : item;
               const status = item.direction === 'outgoing' && changed.direction === 'outgoing'
                 ? mergeConfirmedDelivery(item.deliveryStatus, changed.deliveryStatus, !item.attachment) : undefined;

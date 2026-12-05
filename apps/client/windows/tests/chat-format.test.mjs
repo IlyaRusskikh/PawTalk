@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { trimMessage } from '../src/trimMessage.ts';
-import { inlineMarkdown, messageExcerpt, messageMarkdown, messagePreview } from '../../../../shared/chat-format.mjs';
+import { inlineMarkdown, messageExcerpt, messageMarkdown, messagePreview, messageQuotePreview } from '../../../../shared/chat-format.mjs';
 import { appendFriendsDraftLinkPreview, listFriendsDraftPreviewLinks, readFriendsDraftPreviewSuffix } from '../../../../shared/friends-link-preview.mjs';
 
 test('Friends link preview appends a single literal ordinary Markdown link without changing the existing draft', () => {
@@ -66,6 +66,19 @@ test('a source excerpt hides spoilers across its boundaries and retains literal 
   assert.equal(messageExcerpt(text, from, to), '••• after');
   assert.equal(messageExcerpt(text, 0, from + 1), '# **before •••');
   assert.equal(messageExcerpt(text, 0, text.length), text.replace('||private 🐈||', '•••'));
+});
+
+test('bounded quote previews hide full or clipped spoilers and preserve literal attachment names', () => {
+  const beginning = '🦊'.repeat(232);
+  const clipped = beginning + ' ||private' + ' value'.repeat(100) + '|| after';
+  assert.equal(messageQuotePreview(clipped), beginning + ' ||…||');
+  assert.equal(messagePreview(messageQuotePreview(clipped), '[spoiler]'), beginning + ' [spoiler]');
+  const boundary = 'x'.repeat(239) + '||private||';
+  assert.equal(messageQuotePreview(boundary), 'x'.repeat(239) + '…');
+  assert.equal(Array.from(messageQuotePreview(boundary)).length, 240);
+  assert.equal(messageQuotePreview('||Literal||.zip', true), '||Literal||.zip');
+  assert.equal(messageQuotePreview('😀'.repeat(250)), '😀'.repeat(240));
+  assert.equal(messageQuotePreview('**hello** ||private|| `||code||`'), '**hello** ||…|| `||code||`');
 });
 
 test('Discord-style formatting preserves nested emphasis, escapes and literal code', () => {

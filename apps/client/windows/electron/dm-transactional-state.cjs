@@ -2,6 +2,7 @@
 
 const { AsyncLocalStorage } = require('node:async_hooks');
 const { createHash } = require('node:crypto');
+const { messageQuotePreview } = require('../../../../shared/chat-format.mjs');
 const { setImmediate: yieldToEventLoop } = require('node:timers/promises');
 const { readOutgoingHistoryRecord, addOutgoingHistoryTransfer, outgoingAcceptanceKey, projectOutgoingDelivery, outgoingRelayStorageNamespace, readOutgoingRelayStorage,
   createOutgoingFileHistoryRecord, addOutgoingFileHistoryTransfer, outgoingFileHistoryHasRetryCapacity, outgoingHistoryBody,
@@ -338,7 +339,7 @@ function openTransaction(connection, profileId) {
     const reference = decodeStoredReplyReference(raw, item.messageId, outgoing);
     const body = await replyTargetBody(timeline ?? timelineKeys(owner, peerId), owner, peerId, reference);
     const replyTo = body === null ? { ...reference, status: 'unavailable' }
-      : { ...reference, status: 'available', preview: Array.from(body.text.slice(0, 480)).slice(0, 240).join(''),
+      : { ...reference, status: 'available', preview: messageQuotePreview(body.text, Boolean(body.attachment)),
         ...(body.attachment && { attachment: true }) };
     return { ...item, replyTo };
   }
@@ -416,7 +417,7 @@ function openTransaction(connection, profileId) {
       const { direction: parentDirection, messageId: parentId } = record.replyTo;
       const parent = await replyTargetBody(timeline, owner, peerId, record.replyTo) ??
         await readVisibleImportedHistory(timeline, parentDirection, parentId);
-      item.replyTo = parent ? { ...record.replyTo, status: 'available', preview: Array.from(parent.text.slice(0, 480)).slice(0, 240).join(''),
+      item.replyTo = parent ? { ...record.replyTo, status: 'available', preview: messageQuotePreview(parent.text, Boolean(parent.attachment)),
         ...(parent.attachment && { attachment: true }) } : { ...record.replyTo, status: 'unavailable' };
     }
     return direction === 'outgoing' ? projectOutgoingBookmark(timeline, messageId, item)

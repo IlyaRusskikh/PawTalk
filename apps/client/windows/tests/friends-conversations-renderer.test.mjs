@@ -5417,7 +5417,7 @@ async function runAuthenticatedTextMutationActions() {
   const host = document.createElement('div');
   document.body.append(host);
   const renderer = createRoot(host);
-  const opens = [], mutations = [];
+  const opens = [], mutations = [], deltas = [];
   const clearCallbacks = new Set();
   const token = '9'.repeat(32);
   const messageId = '8'.repeat(64);
@@ -5426,6 +5426,8 @@ async function runAuthenticatedTextMutationActions() {
     list: () => { throw new Error('Text mutation unexpectedly reopened the list'); },
     read: () => { throw new Error('Text mutation unexpectedly opened local-only history'); },
     open: (...args) => deferred(opens, args),
+    readUpdates: (...args) => deferred(deltas, args),
+    onActivity: () => () => {},
     mutateText: (...args) => deferred(mutations, args),
     removeMessage: () => { throw new Error('Remote deletion used local history removal'); },
     onClear(callback) { clearCallbacks.add(callback); return () => clearCallbacks.delete(callback); },
@@ -5445,17 +5447,26 @@ async function runAuthenticatedTextMutationActions() {
     render(target);
     const opening = await request(opens, 0, [peerId, null]);
     render(undefined);
+    const original = { messageId, direction:'outgoing', sequence:null, text:'Original text', canMutateText:true,
+      sentAtMs:1000, deliveryStatus:'device-delivered' };
+    const response = { messageId:'7'.repeat(64), sequence:1, text:'An incoming reply',
+      replyTo:{ messageId, direction:'outgoing', status:'available', preview:original.text } };
     opening.resolve({ status:'ready', peerId, deliveryToken:token, canMutateText:true, nextCursor:null, outgoingHistory:true,
-      items:[{ messageId, direction:'outgoing', sequence:null, text:'Original text', canMutateText:true,
-        sentAtMs:1000, deliveryStatus:'device-delivered' }] });
-    await until(() => host.querySelector('.friends-outgoing-message'), 'Original text missing for author edit');
+      updateCursor:'live-quote-start', items:[original, response] });
+    const quote = () => host.querySelector('.chat-reply-quote .chat-reply-text');
+    await until(() => quote()?.textContent === original.text, 'Original quote missing for author edit');
+    const changed = 'Changed quote ||private update' + ' secret'.repeat(50) + '||';
+    (await request(deltas, 0, [peerId, token, 'live-quote-start'])).resolve({ status:'ready', items:[],
+      changedItems:[{ ...original, text:changed, edited:true }], updateCursor:'live-quote-next', hasMore:false });
+    await until(() => quote()?.textContent === 'Changed quote Спойлер', 'Live edit exposed or lost the quote spoiler');
+    check(!quote().textContent.includes('private update'), 'The reply preview retained the hidden part of the edit');
     rowMenu();
     const edit = await until(() => menuItem('Редактировать сообщение'), 'Author edit not exposed');
     check(menuItem('Удалить у всех') && menuItem('Удалить сообщение'), 'Remote and local removal were conflated');
     edit.click();
     const editDialog = await until(() => dialog('Редактировать сообщение'), 'Author confirmation did not open');
     const textarea = editDialog.querySelector('textarea');
-    check(textarea.value === 'Original text', 'Author editor used stale or unbound text');
+    check(textarea.value === changed, 'Author editor used stale or unbound text');
     Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(textarea, 'Updated text');
     textarea.dispatchEvent(new Event('input', { bubbles:true }));
     editDialog.querySelector('button[type=submit]').click();
@@ -5471,7 +5482,7 @@ async function runAuthenticatedTextMutationActions() {
     for (const clear of clearCallbacks) clear();
     pending.resolve({ status:'queued' });
     await delay(65);
-    check(!dialog('Удалить у всех') && !host.textContent.includes('Original text'), 'Locked conversation retained a pending deletion');
+    check(!dialog('Удалить у всех') && !host.textContent.includes('Changed quote'), 'Locked conversation retained a pending deletion');
   } finally {
     flushSync(() => renderer.unmount());
     host.remove();
