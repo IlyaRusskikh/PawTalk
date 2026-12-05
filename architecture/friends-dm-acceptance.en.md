@@ -339,6 +339,12 @@ A native run using the real Main and preload found that six conversation IPC act
 
 On `fe1d9b92`, an isolated native Paw author edited a sent message through the row menu, saw the updated text and Edited marker, and then used Delete for everyone. Both independently authorized recipient devices applied both mutations and returned exact authenticated receipts. The test denied deletion by a recipient. The author window used the packaged renderer, production Main and preload with a disposable protected profile and pinned Go Relay.
 
+## Retry and Move to draft in native Paw
+
+On `b059482a`, the native Paw window used its ordinary Main process and sandboxed preload for both outgoing actions. Move to draft restored the exact text of an expired message for which no packet had been prepared. The original row was removed, and the draft and removal record survived reopening SQLCipher. The fixture used the production storage APIs to create that never-prepared origin.
+
+Before the background route worker had recovered both signed recipient routes, the native retry action returned unavailable and staged no packets. After the ordinary worker recovered both routes, Retry sending returned queued for the same logical message. The Go and Electron fixture checked two new addressed attempts, the original ciphertexts, and both authenticated device receipts. The new attempts came from an explicit user action. The test used disposable profiles and fixture authority over pinned loopback HTTPS.
+
 ## Local removal of a quoted message on Windows
 
 On `d0b7ffde`, a native Windows Electron test sent an encrypted reply through Go HTTPS and JetStream and verified its device receipt. The original was a test incoming row in a migrated SQLCipher profile. The protected preload removed that row from local history. The reply displayed an unavailable quote without its preview immediately and after a separate Electron launch. The reply kept its logical ID and delivered status, and the original send still had exactly two byte-identical submissions after an injected lost response. The run covered the protected history operation. The Shift shortcut and jumping to an older quote were covered separately in Chromium with fixture IPC.

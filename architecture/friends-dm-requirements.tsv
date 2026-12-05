@@ -80,7 +80,7 @@ requirement	dag_area	status	verification_reference	revision
 В79	A4	partial	E-11	-
 В80	A4	partial	E-11	-
 В81	A2, A5	partial	E-197, E-301, E-302, E-441, E-456, E-664	941f5b8, 8ca3b80e, 467778fd, 21e20f0, 706675e, 77b251a2
-В82	A5	partial	E-35, E-43	-
+В82	A5	partial	E-35, E-43, acceptance: native Paw retry and draft recovery	-, b059482a
 В83	A5	partial	E-313	-
 В84	A2, A5	partial	E-201, E-202	-
 В85	A5	partial	E-201, E-202, E-441	21e20f0
@@ -111,7 +111,7 @@ requirement	dag_area	status	verification_reference	revision
 В110	A6	partial	E-450, acceptance: notification navigation in the active Windows client	fc56721, 42e2c40f, 0d4fab1a
 В111	A5, A6	partial	E-349, E-351	167677dd
 В112	A5, A6	partial	E-209, E-590, E-591, acceptance: explicit link selection and older native recipient	623ba25c
-В113	A5, A6	implemented-local	E-186, acceptance: native attachment draft after process termination on the development diff	b509159, d2e73204 + draft diff
+В113	A5, A6	implemented-local	E-186, acceptance: native attachment draft after process termination on the development diff, acceptance: native Paw retry and draft recovery	b509159, d2e73204 + draft diff, b059482a
 В114	A6	partial	E-399, E-402, E-407	-
 В115	A6, A7	partial	E-396, E-435, E-439, E-444	91087f80, 8f74b1c6, cf00fbe
 В116	A3, A7	partial	E-516, E-517, E-520, E-525, acceptance: refresh an open Relay administration tab	cd2e82a, 3e8e99f, ac79aa73, a59e973
