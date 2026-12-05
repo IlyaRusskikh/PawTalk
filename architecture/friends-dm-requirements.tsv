@@ -79,7 +79,7 @@ requirement	dag_area	status	verification_reference	revision
 В78	A3	partial	E-28, E-38, E-46	-
 В79	A4	partial	E-11	-
 В80	A4	partial	E-11	-
-В81	A2, A5	partial	E-197, E-301, E-302, E-441, E-456, E-664, acceptance: scoped live sending indicator with pinned HTTPS and Chromium	941f5b8, 8ca3b80e, 467778fd, 21e20f0, 706675e, 77b251a2
+В81	A2, A5	partial	E-197, E-301, E-302, E-441, E-456, E-664, acceptance: scoped live sending through Windows Electron and Go Relay, acceptance: final Chromium renderer	941f5b8, 8ca3b80e, 467778fd, 21e20f0, 706675e, 77b251a2, 874b0191
 В82	A5	partial	E-35, E-43, acceptance: native Paw retry and draft recovery	-, b059482a
 В83	A5	partial	E-313	-
 В84	A2, A5	partial	E-201, E-202	-
