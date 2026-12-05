@@ -269,6 +269,10 @@ Separate native Windows Electron and Go HTTPS runs verified notification policy 
 
 A notification for an already open conversation refreshes the newest page if the incoming row has yet to reach the live timeline. The Chromium fixture covers this ordering with no older cursor available.
 
+## Starting and restoring Relay v2 through systemd
+
+With the Manager at `0d4fab1a`, a disposable Debian WSL2 guest ran the stock `pawtalk-relay-authority.service` under systemd with a private Docker engine. A locally signed test image supplied the qualified v2 server owner. Systemd confirmed `Type=notify` readiness and the Manager independently observed the running authority. Two Friends devices associated with one protected Community exchanged an addressed test envelope after bilateral consent. Stopping the service denied the existing Relay sessions while Community stayed on the same container and TLS identity. A new systemd invocation reopened the same generation and returned identical envelope bytes at the original JetStream sequence. The terminal checkpoint retired the writer. Selecting a detached restore volume preserved protected Community and refused Relay startup in quarantine. The run used loopback, fixture credentials and synthetic envelope bytes. Stock image qualification, authenticated v3 startup after reset, and physical power-loss acceptance remain open.
+
 ## Local removal of a quoted message on Windows
 
 On `d0b7ffde`, a native Windows Electron test sent an encrypted reply through Go HTTPS and JetStream and verified its device receipt. The original was a test incoming row in a migrated SQLCipher profile. The protected preload removed that row from local history. The reply displayed an unavailable quote without its preview immediately and after a separate Electron launch. The reply kept its logical ID and delivered status, and the original send still had exactly two byte-identical submissions after an injected lost response. The run covered the protected history operation. The Shift shortcut and jumping to an older quote were covered separately in Chromium with fixture IPC.
