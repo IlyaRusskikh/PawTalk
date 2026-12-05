@@ -5515,14 +5515,15 @@ async function runSharedPinsActions() {
   const menuItem = text => [...document.querySelectorAll('[role=menuitem]')].find(item => item.textContent.trim() === text);
   const pinned = () => host.querySelector('.chat-message-pinned');
   function rowMenu() {
-    host.querySelector('.friends-conversations-messages li').dispatchEvent(new MouseEvent('contextmenu',
+    [...host.querySelectorAll('.friends-conversations-messages li')].find(row => row.textContent.includes('Shared pin fixture text'))
+      .dispatchEvent(new MouseEvent('contextmenu',
       { clientX:20, clientY:20, bubbles:true, cancelable:true }));
   }
   try {
     render({ peerId, messageId });
     const opening = await request(opens, 0, [peerId, null]);
     render();
-    opening.resolve({ status:'ready', peerId, deliveryToken:token, canSharePins:true, nextCursor:null, outgoingHistory:true,
+    opening.resolve({ status:'ready', peerId, deliveryToken:token, canSharePins:true, nextCursor:'pin-history-page', outgoingHistory:true,
       items:[{ ...reference, text:'Shared pin fixture text', sequence:1, bookmarked:true }] });
     (await request(reads, 0, [selection])).resolve({ status:'ready', items:[{ ...reference, pinned:false }] });
     check(host.querySelector('.friends-message-bookmark.is-bookmarked'), 'Shared-pin projection changed a personal bookmark');
@@ -5543,19 +5544,46 @@ async function runSharedPinsActions() {
       'A sparse pin page omitted its exact next page');
     check(!dialog.textContent.includes('В этом диалоге пока нет закреплённых сообщений.'), 'The sparse scan produced a false empty state');
     more.click();
-    (await request(listing, 1, [{ ...listSelection, cursor:opaque }])).resolve({ status:'ready', nextCursor:null,
-      items:[{ ...reference, text:'Older shared pin outside loaded history' }] });
+    const olderPin = { ...reference, direction:'outgoing', text:'Older shared pin outside loaded history' };
+    (await request(listing, 1, [{ ...listSelection, cursor:opaque }])).resolve({ status:'ready', nextCursor:null, items:[olderPin] });
     await until(() => dialog.textContent.includes('Older shared pin outside loaded history'), 'The shared list lost an older pinned text');
     [...dialog.querySelectorAll('button')].find(button => button.textContent.trim() === 'Закрыть').click();
     await until(() => !dialog.isConnected && document.activeElement === pinsButton, 'Closing shared pins did not return focus');
+    pinsButton.click();
+    (await request(listing, 2, [listSelection])).resolve({ status:'ready', nextCursor:null, items:[olderPin] });
+    const jump = await until(() => [...host.querySelectorAll('dialog[open] button')].find(button =>
+      button.textContent.trim() === 'Открыть сообщение в истории'), 'An older shared pin did not offer navigation');
+    jump.click();
+    (await request(opens, 1, [peerId, 'pin-history-page'])).resolve({ status:'ready', peerId, nextCursor:null, outgoingHistory:true,
+      items:[{ ...olderPin, sequence:null, sentAtMs:500, deliveryStatus:'device-delivered' }] });
+    (await request(reads, 2, [{ ...selection, messages:[reference, { messageId, direction:'outgoing' }] }]))
+      .resolve({ status:'ready', items:[{ ...reference, pinned:true }, { messageId, direction:'outgoing', pinned:true }] });
+    await until(() => document.activeElement?.classList.contains('friends-outgoing-message') &&
+      document.activeElement.textContent.includes(olderPin.text), 'Shared pin opened a same-ID incoming row or lost focus');
     rowMenu();
     (await until(() => menuItem('Открепить для обоих'), 'The shared unpin action was unavailable')).click();
     const pending = await request(changes, 1, [{ peerId, token, ...reference, pinned:false }]);
     for (const clear of clears) clear();
     pending.resolve({ status:'queued' });
     await delay(65);
-    check(!pinned() && !host.textContent.includes('Shared pin fixture text') && reads.length === 2,
+    check(!pinned() && !host.textContent.includes('Shared pin fixture text') && reads.length === 3,
       'An old shared pin action refreshed a locked conversation');
+
+    render({ peerId, messageId });
+    const restored = await request(opens, 2, [peerId, null]);
+    render();
+    restored.resolve({ status:'ready', peerId, deliveryToken:token, canSharePins:true, nextCursor:'pin-after-clear-page',
+      items:[{ ...reference, text:'Shared pin fixture text', sequence:1 }] });
+    (await request(reads, 3, [selection])).resolve({ status:'ready', items:[{ ...reference, pinned:false }] });
+    (await until(() => [...host.querySelectorAll('button')].find(button => button.textContent.trim() === 'Закреплённые сообщения'),
+      'Shared pins could not be opened in a newly confirmed history view')).click();
+    (await request(listing, 3, [listSelection])).resolve({ status:'ready', nextCursor:null, items:[olderPin] });
+    const stale = await until(() => [...host.querySelectorAll('dialog[open] button')].find(button =>
+      button.textContent.trim() === 'Открыть сообщение в истории' && !button.disabled), 'Missing live shared-pin row');
+    for (const clear of [...clears]) clear();
+    stale.click();
+    await until(() => !host.querySelector('dialog[open]'), 'Protective clear did not close the shared-pin list');
+    check(opens.length === 3, 'A retired shared-pin row requested protected history after clear');
   } finally {
     flushSync(() => renderer.unmount());
     host.remove();

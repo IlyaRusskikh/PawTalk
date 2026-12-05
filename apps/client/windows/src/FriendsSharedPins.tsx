@@ -10,9 +10,10 @@ type Message = { messageId: string; direction?: 'incoming' | 'outgoing'; history
 
 type PinPage = Extract<Awaited<ReturnType<NonNullable<Desktop['listFriendsSharedPins']>>>, { status: 'ready' }>;
 
-export function FriendsSharedPinList({ list, onClear, onClose }: {
+export function FriendsSharedPinList({ list, onClear, onOpen, onClose }: {
   list(cursor: string | null): Promise<Awaited<ReturnType<NonNullable<Desktop['listFriendsSharedPins']>>>>;
   onClear(callback: () => void): () => void;
+  onOpen(target: FriendsReplyTarget): void;
   onClose(): void;
 }) {
   const [page, setPage] = useState<PinPage>();
@@ -69,7 +70,17 @@ export function FriendsSharedPinList({ list, onClear, onClose }: {
     error={failed ? t('Не удалось загрузить закреплённые сообщения.') : undefined}>
     {loading && <p role="status">{t('Загружаем закреплённые сообщения…')}</p>}
     {page?.items.length ? <ol className="friends-bookmark-items">{page.items.map(item =>
-      <li key={item.direction + ':' + item.messageId}><p dir="auto">{messagePreview(item.text, t('Спойлер'))}</p></li>,
+      <li key={item.direction + ':' + item.messageId}>
+        <p dir="auto">{messagePreview(item.text, t('Спойлер'))}</p>
+        <Button type="button" disabled={loading} onClick={() => {
+          const lease = live.current;
+          if (lease && !lease.signal.aborted && !reading.current && !document.hidden && document.hasFocus()) {
+            onOpen({ messageId: item.messageId, direction: item.direction });
+          }
+        }}>
+          {t('Открыть сообщение в истории')}
+        </Button>
+      </li>,
     )}</ol> : null}
     {page?.nextCursor === null && !page.items.length && !loading && !failed &&
       <p role="status">{t('В этом диалоге пока нет закреплённых сообщений.')}</p>}

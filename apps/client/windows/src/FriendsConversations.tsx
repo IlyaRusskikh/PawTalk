@@ -846,14 +846,14 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
   }, [searchOpen]);
 
   useEffect(() => {
-    if (!resultKey || searchOpen || bookmarksOpen || !view || view.kind === 'list' || view.status !== 'ready' ||
+    if (!resultKey || searchOpen || bookmarksOpen || pinListOpen || !view || view.kind === 'list' || view.status !== 'ready' ||
         document.hidden || !document.hasFocus()) return;
     const row = document.getElementById(`${id}-${resultKey}`);
     if (!row) return;
     focusHistoryRow(row);
     setView(previous => previous && previous.kind !== 'list' && previous.peerId === view.peerId &&
       previous.searchTarget === view.searchTarget ? { ...previous, searchTarget: undefined } : previous);
-  }, [bookmarksOpen, id, resultKey, searchOpen, view]);
+  }, [bookmarksOpen, id, pinListOpen, resultKey, searchOpen, view]);
 
   useEffect(() => {
     if (removalOpen) return;
@@ -2454,7 +2454,11 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
   }
 
   function openBookmarkedMessage(target: FriendsReplyTarget) {
-    if (bookmarksOpen) openHistoryMessage(target, true);
+    if (!bookmarksOpen) return;
+    openHistoryMessage(target, paging => {
+      restoreBookmarksFocus.current = paging;
+      setBookmarksOpen(false);
+    });
   }
 
   async function readHistoryJump(selected: HistoryView, target: FriendsReplyTarget, current: () => boolean) {
@@ -2478,16 +2482,14 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
     return { status: 'ready' as const, pages };
   }
 
-  function openHistoryMessage(target: FriendsReplyTarget, fromBookmarks = false) {
+  function openHistoryMessage(target: FriendsReplyTarget, onJump?: (paging: boolean) => void) {
     if (!view || view.kind === 'list' || view.status !== 'ready' ||
         pending.current || writeInFlight.current || searchInFlight.current || document.hidden || !document.hasFocus()) return;
     const selected = view;
     const targetKey = historyKey(target);
     const epoch = liveEpoch.current;
-    if (fromBookmarks) {
-      restoreBookmarksFocus.current = false;
-      setBookmarksOpen(false);
-    }
+    const paging = selected.cursor !== null && !selected.items.some(item => historyKey(item) === targetKey);
+    onJump?.(paging);
 
     function reveal(pages: HistoryJumpPage[]) {
       setView(previous => {
@@ -2497,12 +2499,11 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
       });
     }
 
-    if (selected.cursor === null || selected.items.some(item => historyKey(item) === targetKey)) {
+    if (!paging) {
       reveal([]);
       return;
     }
 
-    if (fromBookmarks) restoreBookmarksFocus.current = true;
     void runHistoryOperation(() => readHistoryJump(selected, target,
       () => epoch === liveEpoch.current && !document.hidden && document.hasFocus()), result => {
       if (result.status === 'none') close();
@@ -3069,6 +3070,10 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
           ...(item.direction === 'incoming' && saveAttachment && { downloadOriginal: () => saveVisual(item) }) }))}/>}
       {listSharedPins && pinListOpen && <FriendsSharedPinList key={pinListOpen.token} onClear={onClear}
         list={cursor => listSharedPins({ peerId: pinListOpen.peerId, token: pinListOpen.token, cursor })}
+        onOpen={target => openHistoryMessage(target, paging => {
+          restorePinListFocus.current = paging ? pinListOpen.trigger : null;
+          setPinList(undefined);
+        })}
         onClose={() => {
           restorePinListFocus.current = pinListOpen.trigger;
           setPinList(undefined);
