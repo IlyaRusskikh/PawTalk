@@ -2357,6 +2357,15 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
     }
   }
 
+  const openMissingRelaySelection = openRelayNodes && view?.kind === 'conversation' && view.status === 'ready' &&
+    view.deliveryRouteMissing === true ? () => {
+    if (pending.current || writeInFlight.current || searchInFlight.current || document.hidden || !document.hasFocus()) return;
+    if (liveView.current?.kind !== 'conversation' || liveView.current.peerId !== view.peerId ||
+        liveView.current.status !== 'ready' || !liveView.current.deliveryRouteMissing) return;
+    setDeliveryId(null);
+    openRelayNodes();
+  } : undefined;
+
   function openRelayDiagnostics(trigger: HTMLButtonElement) {
     if (!readRelayDiagnostics || relayDiagnosticsScope.current ||
         view?.kind !== 'conversation' || view.status !== 'ready' || !view.draftToken ||
@@ -2967,10 +2976,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
             temporaryTextOnly={view.temporaryTextOnly === true}
             deliveryDiagnostics={readRelayDiagnostics && view.status === 'ready' && view.deliveryRouteMissing === true
               ? { open: openRelayDiagnostics, disabled: writingConversation || searching } : undefined}
-            openRelayNodes={openRelayNodes && view.deliveryRouteMissing === true && view.status === 'ready' ? () => {
-              if (pending.current || writeInFlight.current || searchInFlight.current || document.hidden || !document.hasFocus()) return;
-              openRelayNodes();
-            } : undefined}
+            openRelayNodes={openMissingRelaySelection}
             queueAttachment={!view.temporaryTextOnly && queueAttachment && open ? queueCurrentAttachment : undefined}
             attachmentToken={view.temporaryTextOnly ? undefined : view.attachmentToken}
             gallery={view.status === 'ready' && !view.temporaryTextOnly && view.canSendGallery && gallery
@@ -2991,7 +2997,9 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
         {editor?.kind === 'checklist' && <ChecklistDialog key={editor.token} friends={{ commit: commitInteractiveCreation }}
           onPosted={() => {}} onClose={() => setInteractiveEditor(current => current === editor ? undefined : current)}/>}
         {deliveryMessage && view.kind === 'conversation' && <FriendsDeliveryDialog message={deliveryMessage}
-          peer={view.alias ?? view.peerId} onClose={() => setDeliveryId(null)}/>}
+          peer={view.alias ?? view.peerId} onClose={() => setDeliveryId(null)}
+          openRelayNodes={deliveryMessage.deliveryStatus === 'queued' && deliveryMessage.waitingForDevices
+            ? openMissingRelaySelection : undefined}/>}
         {view.kind === 'conversation' && view.status === 'ready' && identityReview?.peerId === view.peerId && <Modal title={t('Сверка отпечатка друга')}
           onClose={() => { if (identityReview.status !== 'saving') closeIdentityReview(); }}
           error={identityReview.status === 'mismatch' ? t('Отпечатки не совпадают.') :

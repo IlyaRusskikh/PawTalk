@@ -929,6 +929,7 @@
   "Не удалось выполнить поиск.": "Could not complete the search.",
   "Черновик сообщения": "Message draft",
   "Отправка пока недоступна. Черновик сохраняется на этом устройстве.": "Sending is unavailable. Your draft is saved on this device.",
+  "Для этого контакта не выбран узел доставки.": "No delivery Relay is selected for this contact.",
   "Для этого контакта не выбран узел доставки. Черновик сохраняется на этом устройстве.": "No delivery Relay is selected for this contact. Your draft is saved on this device.",
   "Через временный Relay можно отправлять только текстовые сообщения.": "This temporary Relay supports text messages only.",
   "Узлы": "Relays",

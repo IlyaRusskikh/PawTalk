@@ -2353,6 +2353,7 @@ async function run() {
     'The status dialog did not select authenticated device delivery');
   check(statusDialog().querySelector('.is-future')?.textContent.includes('Прочитано'),
     'Transport delivery was mistaken for a read receipt');
+  check(!statusDialog().textContent.includes('Открыть узлы'), 'A delivered message offered route setup');
   statusDialog().querySelector('button[aria-label="Закрыть"]').click();
   await until(() => !statusDialog() && document.activeElement === deliveredButton, 'Closing status did not restore indicator focus');
   const pendingButton = messages().querySelector('[aria-label="Ожидает подготовки к отправке"]');
@@ -2864,9 +2865,17 @@ async function run() {
   const relayOpen = opens.length;
   await click(peerId);
   const preservedRelayDraft = 'Draft preserved through Relays';
-  const relayConversation = { ...firstMessage, peerId, draft:preservedRelayDraft, draftToken:'relay-draft', sendToken:'relay-send', deliveryRouteMissing:true };
+  const relayConversation = { ...firstMessage, peerId, draft:preservedRelayDraft, draftToken:'relay-draft',
+    sendToken:'relay-send', deliveryRouteMissing:true, items:[pendingOutgoing, ...firstMessage.items] };
   (await request(opens, relayOpen, [peerId, null])).resolve(relayConversation);
-  await click('Открыть узлы');
+  const sendsBeforeRelayNavigation = conversationSends.length;
+  (await until(() => messages()?.querySelector('[aria-label="Ожидает подготовки к отправке"]'),
+    'The saved waiting message did not appear')).click();
+  const openMissingRelay = await until(() => [...(statusDialog()?.querySelectorAll('button') ?? [])]
+    .find(control => control.textContent.trim() === 'Открыть узлы'), 'The message status did not offer Relay setup');
+  check(statusDialog().textContent.includes('Для этого контакта не выбран узел доставки.'),
+    'The dialog did not explain the missing selected route');
+  openMissingRelay.click();
   (await request(relayLists, 0, [null])).resolve({ status:'ready', items:[], nextCursor:'bounded-choices-page' });
   await until(() => shown('Показана часть выбранных маршрутов.'), 'Incomplete Relay pages were not identified');
   check(!profile().querySelector('.friends-relay-count'), 'An incomplete Relay page claimed a total');
@@ -3049,7 +3058,10 @@ async function run() {
   const relayResume = resumes.length;
   await click('Назад');
   (await request(resumes, relayResume, [])).resolve(relayConversation);
-  await until(() => exactDraft(preservedRelayDraft), 'Returning from Relays did not restore the saved draft');
+  await until(() => exactDraft(preservedRelayDraft) && messages()?.querySelector('[aria-label="Ожидает подготовки к отправке"]'),
+    'Returning from Relays did not restore the saved draft and waiting message');
+  check(!statusDialog() && conversationSends.length === sendsBeforeRelayNavigation,
+    'Opening route setup resumed a send or reopened the old status dialog');
   await click('Открыть узлы');
   (await request(relayLists, 5, [null])).resolve({ status:'ready', items:[node], nextCursor:null });
   await click('Заблокировать Relay');
@@ -3099,6 +3111,32 @@ async function run() {
     items:[node, { ...otherNode, route:replacementRoute }, blockedNode], nextCursor:null });
   await until(() => shown('Не проверен') && !shown('Заблокированные Relay'), 'Allowing the exact Relay revived old reachability or lost its choice');
   const checkShown = button('Проверить показанные маршруты');
+  const previousRelayTimeout = window.setTimeout;
+  const previousRelayClearTimeout = window.clearTimeout;
+  const previousRelayClock = performance.now;
+  let relayClockAdvance = 0;
+  let observationTimer;
+  let expireObservation;
+  window.clearTimeout = timer => {
+    if (timer === observationTimer) {
+      observationTimer = undefined;
+      expireObservation = undefined;
+    }
+    previousRelayClearTimeout(timer);
+  };
+  performance.now = () => previousRelayClock.call(performance) + relayClockAdvance;
+  window.setTimeout = (callback, ms, ...args) => {
+    const timer = previousRelayTimeout(callback, ms, ...args);
+    if (ms > 59_000 && ms <= 60_000) {
+      observationTimer = timer;
+      expireObservation = () => {
+        window.clearTimeout(timer);
+        relayClockAdvance += ms + 100;
+        callback(...args);
+      };
+    }
+    return timer;
+  };
   check(nodeCount().textContent.trim() === '0/2', 'A blocked node entered the selected count');
   checkShown.focus();
   checkShown.click();
@@ -3106,17 +3144,42 @@ async function run() {
   checkShown.click();
   check(relayProbes.length === 4 && document.activeElement === checkShown, 'Batch checks overlapped or lost focus');
   firstBatch.resolve({ status:'ready', availability:'reachable', roundTripMs:22 });
-  (await request(relayProbes, 4, [secondPeer, replacementRoute])).resolve({ status:'ready', availability:'unavailable', roundTripMs:null });
+  (await request(relayProbes, 4, [secondPeer, replacementRoute])).resolve({
+    status:'ready', availability:'unavailable', roundTripMs:null, issue:'relay-unavailable' });
   await until(() => nodeCount().textContent.trim() === '1/2' && !checkShown.hasAttribute('aria-disabled'),
     'The batch did not report both exact selected routes');
   check(relayProbes.length === 5 && shown('Доступен · 22 мс'), 'The batch checked a blocked node or lost a selected result');
+  (await until(() => expireObservation, 'No Relay observation expiry was scheduled'))();
+  (await request(relayProbes, 5, [secondPeer, replacementRoute])).resolve({
+    status:'ready', availability:'reachable', roundTripMs:31 });
+  await until(() => nodeCount().textContent.trim() === '1/2' && shown('Доступен · 31 мс') &&
+    !checkShown.hasAttribute('aria-disabled'), 'The bounded recheck did not update only the recovered selected route');
+  check(relayProbes.length === 6 && relayChanges.length === 1,
+    'The recovered observation repeated another route or changed a selection');
+  checkConnection(otherNode.alias).click();
+  (await request(relayProbes, 6, [secondPeer, replacementRoute])).resolve({
+    status:'ready', availability:'unavailable', roundTripMs:null, issue:'relay-unavailable' });
+  await until(() => nodeRow(otherNode.alias).textContent.includes('Недоступен') && expireObservation,
+    'The newly unavailable selected route did not schedule a recheck');
+  expireObservation();
+  (await request(relayProbes, 7, [secondPeer, replacementRoute])).resolve({
+    status:'ready', availability:'unavailable', roundTripMs:null, issue:'relay-unavailable' });
+  await until(() => nodeRow(otherNode.alias).textContent.includes('Недоступен') && expireObservation,
+    'The failed automatic observation did not appear');
+  expireObservation();
+  await until(() => nodeRow(otherNode.alias).textContent.includes('Не проверен'), 'The one retry did not expire normally');
+  check(relayProbes.length === 8, 'A failed automatic recheck silently started recurring probes');
+
   checkShown.click();
-  const lateRelayProbe = await request(relayProbes, 5, [peerId, route]);
+  const lateRelayProbe = await request(relayProbes, 8, [peerId, route]);
   for (const listener of listeners) listener();
   lateRelayProbe.resolve({ status:'ready', availability:'reachable', roundTripMs:971 });
   await delay(30);
-  check(relayProbes.length === 6 && !shown(node.route.origin) && !shown(node.alias) && !shown('Доступен · 971 мс'),
-    'A late result restored Relay data or started another check after privacy clear');
+  check(relayProbes.length === 9 && !shown(node.route.origin) && !shown(node.alias) && !shown('Доступен · 971 мс') &&
+    !expireObservation, 'A late result restored Relay data or started another check after privacy clear');
+  window.setTimeout = previousRelayTimeout;
+  window.clearTimeout = previousRelayClearTimeout;
+  performance.now = previousRelayClock;
   for (const [key, previous] of Object.entries(relayMethods)) {
     if (previous === undefined) delete window.desktop[key];
     else window.desktop[key] = previous;

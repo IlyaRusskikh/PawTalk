@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useLayoutEffect, useRef, useState } from 'react';
 import { FriendsContactCardVerifier, sameRelayRoute, type FriendsRelayChoiceAccess } from './FriendsContactCardDialog';
 import { Toggle } from './Controls';
 import { t } from './i18n';
@@ -14,7 +14,7 @@ type CopyReport = NonNullable<Desktop['copyFriendsRelayReport']>;
 export type FriendsRelayDenylistAccess = { read: NonNullable<Desktop['readFriendsRelayDenylist']>;
   change: NonNullable<Desktop['changeFriendsRelayDenylist']>; setAutoAdd?: Desktop['setFriendsRelayAutoAdd'] };
 type Ready = Extract<FriendsRelaySelectionPage, { status: 'ready' }>;
-type Probe = { row: FriendsRelaySelectionRow; result: FriendsRelaySelectionProbeResult; expiresAt: number };
+type Probe = { row: FriendsRelaySelectionRow; result: FriendsRelaySelectionProbeResult; expiresAt: number; retryAtExpiry: boolean };
 const probeFreshnessMs = 60_000;
 
 function nodeKey({ origin, relayId, generationId, tlsFingerprint }: Ready['items'][number]['route']) {
@@ -154,16 +154,6 @@ export function FriendsRelayNodes({ list, inspect, choices, probe, denylist, cop
     };
   }, [onClear, refresh]);
 
-  useEffect(() => {
-    if (!observations.size) return;
-    const deadline = Math.min(...Array.from(observations.values(), observation => observation.expiresAt));
-    const timer = window.setTimeout(() => setObservations(previous => {
-      const now = performance.now();
-      return new Map([...previous].filter(([, observation]) => observation.expiresAt > now));
-    }), Math.max(0, Math.ceil(deadline - performance.now())));
-    return () => window.clearTimeout(timer);
-  }, [observations]);
-
   useLayoutEffect(() => {
     if (showCard || working || !restoreAddFocus.current) return;
     restoreAddFocus.current = false;
@@ -213,7 +203,7 @@ export function FriendsRelayNodes({ list, inspect, choices, probe, denylist, cop
     });
   }
 
-  async function measureRoute(row: FriendsRelaySelectionRow, mayDisplay: () => boolean) {
+  const measureRoute = useCallback(async (row: FriendsRelaySelectionRow, mayDisplay: () => boolean, mayScheduleRetry = true) => {
     if (!probe || row.blocked || !mayDisplay()) return false;
     setChecking(row.peerProfileId);
     const result = await probe(row.peerProfileId, row.route).catch(() => ({ status: 'unavailable' as const }));
@@ -221,11 +211,29 @@ export function FriendsRelayNodes({ list, inspect, choices, probe, denylist, cop
     setObservations(previous => {
       const next = new Map(previous);
       if (result.status === 'locked') next.delete(row.peerProfileId);
-      else next.set(row.peerProfileId, { row, result, expiresAt: performance.now() + probeFreshnessMs });
+      else next.set(row.peerProfileId, { row, result, expiresAt: performance.now() + probeFreshnessMs,
+        retryAtExpiry: mayScheduleRetry && result.status === 'ready' && result.availability === 'unavailable' &&
+          result.issue === 'relay-unavailable' });
       return next;
     });
     return result.status !== 'locked';
-  }
+  }, [probe]);
+
+  useLayoutEffect(() => {
+    const currentAccess = access.current;
+    if (!currentAccess || !observations.size) return;
+    const deadline = Math.min(...Array.from(observations.values(), observation => observation.expiresAt));
+    const timer = window.setTimeout(() => {
+      const now = performance.now();
+      const expired = [...observations.values()].filter(observation => observation.expiresAt <= now);
+      setObservations(previous => new Map([...previous].filter(([, observation]) => observation.expiresAt > now)));
+      if (access.current !== currentAccess || showCard || showInvitation || report || candidateDialog) return;
+      const retry = expired.find(observation => observation.retryAtExpiry && page?.items.some(row =>
+        !row.blocked && row.peerProfileId === observation.row.peerProfileId && sameRelayRoute(row.route, observation.row.route)));
+      if (retry) void operate(async mayDisplay => { await measureRoute(retry.row, mayDisplay, false); });
+    }, Math.max(0, Math.ceil(deadline - performance.now())));
+    return () => window.clearTimeout(timer);
+  }, [observations, page, showCard, showInvitation, report, candidateDialog, operate, measureRoute]);
 
   function checkRoute(row: FriendsRelaySelectionRow) {
     void operate(async mayDisplay => { await measureRoute(row, mayDisplay); });

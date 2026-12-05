@@ -88,9 +88,10 @@ export function FriendsDeliveryIcon({ status, waitingForDevices }: { status: Fri
   </span>;
 }
 
-export function FriendsDeliveryDialog({ message, peer, onClose }: {
+export function FriendsDeliveryDialog({ message, peer, openRelayNodes, onClose }: {
   message: FriendsOutgoingMessage;
   peer: string;
+  openRelayNodes?(): void;
   onClose(): void;
 }) {
   const language = useLanguage();
@@ -100,7 +101,10 @@ export function FriendsDeliveryDialog({ message, peer, onClose }: {
     : currentIndex === -1 ? [...stages, status] : stages;
   const sentAt = new Date(message.sentAtMs);
   return <Modal title={t('Статус сообщения')} onClose={onClose}
-    footer={<Button type="button" onClick={onClose}>{t('Закрыть')}</Button>}>
+    footer={<div className="modal-actions">
+      <Button type="button" onClick={onClose}>{t('Закрыть')}</Button>
+      {openRelayNodes && <Button type="button" variant="primary" onClick={openRelayNodes}>{t('Открыть узлы')}</Button>}
+    </div>}>
     <p className="friends-delivery-meta"><bdi>{peer}</bdi>{!Number.isNaN(sentAt.getTime()) && <>
       {' · '}<time dateTime={sentAt.toISOString()}>{sentAt.toLocaleString(language)}</time>
     </>}</p>
@@ -121,5 +125,6 @@ export function FriendsDeliveryDialog({ message, peer, onClose }: {
         </li>;
       })}
     </ol>
+    {openRelayNodes && <p>{t('Для этого контакта не выбран узел доставки.')}</p>}
   </Modal>;
 }
