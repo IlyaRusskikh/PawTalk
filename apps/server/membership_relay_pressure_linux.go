@@ -17,6 +17,9 @@ func readRelayPressureCounters(paths []string) (relayPressureCounters, error) {
 	if err := readRelayMemoryCounters(&counters); err != nil {
 		return counters, err
 	}
+	if err := readRelayCgroupMemoryPressure(&counters); err != nil {
+		return counters, err
+	}
 	for index, path := range paths {
 		var disk unix.Statfs_t
 		if err := unix.Statfs(path, &disk); err != nil {

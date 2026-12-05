@@ -122,7 +122,7 @@ requirement	dag_area	status	verification_reference	revision
 В121	A3, A7	partial	E-459, E-481	920f1a3, e79ec6b
 В122	A3, A7	partial	E-447, E-459, E-467	b408989, 920f1a3, dafbb8b1
 В123	A3, A7	partial	E-447, E-459, E-467	b408989, 920f1a3, dafbb8b1
-В124	A3, A7	partial	E-472	c73a54b
+В124	A3, A7	partial	E-472, acceptance: qualified memory pressure in real constrained Linux cgroup v2 containers	c73a54b
 В125	A3, A7	partial	E-28, E-38, E-46, E-447	b408989
 В126	A3	partial	E-482	c5baafc
 В127	A3	partial	E-482	c5baafc
