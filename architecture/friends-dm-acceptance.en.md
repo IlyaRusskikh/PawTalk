@@ -2,7 +2,7 @@
 
 [Русский](friends-dm-acceptance.ru.md) · [Approved specification](friends-dm-spec.en.md) · [Implementation ledger](friends-dm-implementation.en.md) · [Numbered requirements](friends-dm-requirements.tsv)
 
-The requirement index covers В1–В180. Its baseline is the checked working tree through `34844aa5`. It links each requirement to an accountable work area and references local evidence where the verification ledger identifies it. Consult the bilingual implementation ledger for the environment and limits of a result. EAR is tracked below in addition to the numbered requirements.
+The requirement index covers В1–В180. Its initial evidence baseline is the checked working tree through `34844aa5`. Later evidence is recorded under the revision in each updated row. The index links each requirement to an accountable work area and references checks where the acceptance or implementation ledger identifies them. Both ledgers describe the environment and limits of each result. EAR is tracked below in addition to the numbered requirements.
 
 | Index status | Meaning |
 | --- | --- |
