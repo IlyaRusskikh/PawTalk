@@ -18,6 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'apps/manager/linux
 from pawtalk_manager import cli, relay_checkpoint_operator as operator
 from pawtalk_manager.controller import _relay_host_mac
 from pawtalk_manager.relay_checkpoint_wire import _read_frame, _send_frame
+from pawtalk_manager.relay_status import relay_intake_head_token
 
 
 @unittest.skipUnless(sys.platform == 'linux', 'private Linux authority transport')
@@ -116,7 +117,7 @@ class RelayRuntimeStatusTests(unittest.TestCase):
                          {'freeBytes': 0, 'minimum': 20, 'recovery': 40})
 
     def test_intake_waits_for_exact_successor_and_never_uses_legacy_fallback(self):
-        for scenario in ('confirmed', 'old-server', 'stale-head'):
+        for scenario in ('confirmed', 'bound-status', 'old-server', 'stale-head'):
             with self.subTest(scenario=scenario), ExitStack() as cleanup:
                 queue = Queue()
                 pending = Queue()
@@ -147,10 +148,11 @@ class RelayRuntimeStatusTests(unittest.TestCase):
                         if scenario == 'old-server':
                             return
                         operation = command[106:138].hex()
-                        successor = dict(revision=head['revision'] + 1, operation=operation, digest='7' * 64)
-                        raw = json.dumps(dict(mode='paused-ingress', operation=operation, changed=True,
-                            revision=successor['revision'], headOperation=operation, digest=successor['digest'])).encode()
-                        fields = (*self.binding.values(), str(successor['revision']), operation, successor['digest'],
+                        status = scenario == 'bound-status'
+                        successor = dict(head) if status else dict(revision=head['revision'] + 1, operation=operation, digest='7' * 64)
+                        raw = json.dumps(dict(mode='running' if status else 'paused-ingress', operation=operation, changed=not status,
+                            revision=successor['revision'], headOperation=successor['operation'], digest=successor['digest'])).encode()
+                        fields = (*self.binding.values(), str(successor['revision']), successor['operation'], successor['digest'],
                                   command.hex(), hashlib.sha256(raw).hexdigest())
                         digest = _relay_host_mac(self.secret, 'pawtalk-relay-intake-control-reply-v1', fields)
                         if scenario == 'confirmed':
@@ -160,16 +162,32 @@ class RelayRuntimeStatusTests(unittest.TestCase):
                 thread = threading.Thread(target=peer, daemon=True)
                 thread.start()
                 cleanup.callback(thread.join, 2)
+                action = 'status' if scenario == 'bound-status' else 'pause'
+                token = 'current' if action == 'status' else relay_intake_head_token(head) if scenario == 'confirmed' else None
                 control = lambda: operator._control_current_intake(
-                    listen, process, self.binding, self.secret, lambda _: dict(head), self.cancel, 'pause')
+                    listen, process, self.binding, self.secret, lambda _: dict(head), self.cancel, action, token)
                 if scenario == 'confirmed':
                     self.assertEqual(control(), {'mode': 'paused-ingress', 'changed': True})
+                elif scenario == 'bound-status':
+                    self.assertEqual(control(), {'mode': 'running', 'changed': False, 'headToken': relay_intake_head_token(head)})
                 else:
                     with self.assertRaises((OSError, ValueError)):
                         control()
                 command = pending.get(timeout=1)
-                self.assertEqual((len(command), command[0], command[33]), (170, 5, 1))
+                self.assertEqual((len(command), command[0], command[33]), (170, 5, 2 if action == 'status' else 1))
                 self.assertTrue(queue.empty())
+
+    def test_confirmed_intake_rejects_replaced_head_before_opening_server_channel(self):
+        old_token = relay_intake_head_token(self.head)
+        current = self.head | {'revision': self.head['revision'] + 2, 'operation': '8' * 64}
+        process = SimpleNamespace(require_live=lambda: None)
+
+        def listen():
+            self.fail('stale confirmation opened an operator connection')
+
+        with self.assertRaisesRegex(ValueError, 'fresh authority observation'):
+            operator._control_current_intake(listen, process, self.binding, self.secret,
+                                            lambda _: current, self.cancel, 'resume', old_token)
 
     def test_operations_uses_its_own_authenticated_purpose_without_fallback(self):
         observations = json.loads(self.run_observation(operations=True))

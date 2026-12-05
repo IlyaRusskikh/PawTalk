@@ -1217,17 +1217,20 @@ def tui_relay_reset_progress(lang,execute):
 
 
 def _tui_relay_intake_action(execute):
-    code, output = execute('relay-intake', 'status')
+    code, output = execute('relay-intake', 'status', '--head', 'current')
     if code != 0:
         return None
     try:
         result = json.loads(output)
     except (ValueError, RecursionError):
         return None
-    if (not isinstance(result, dict) or set(result) != {'mode', 'runtimeId', 'changed'} or result['changed'] is not False
-            or result['mode'] not in ('running', 'paused-ingress') or not valid_checkpoint_id(result['runtimeId'])):
+    from .relay_status import _nonzero_hex
+
+    if (not isinstance(result, dict) or set(result) != {'mode', 'runtimeId', 'changed', 'headToken'} or result['changed'] is not False
+            or result['mode'] not in ('running', 'paused-ingress') or not valid_checkpoint_id(result['runtimeId'])
+            or not _nonzero_hex(result['headToken'], 64)):
         return None
-    return ('resume' if result['mode'] == 'paused-ingress' else 'pause'), result['runtimeId']
+    return ('resume' if result['mode'] == 'paused-ingress' else 'pause'), result['runtimeId'], result['headToken']
 
 
 def _tui_relay_wipe_action(result, state, service):
@@ -1380,7 +1383,8 @@ def tui_relay_overview(execute, ui, warning_preferences=None):
                 continue
             if intake is not None and action == 'intake_' + intake[0]:
                 if ui.approve(label, text(f'tui_relay_{action}_confirm', lang)):
-                    code, _ = execute('relay-intake', intake[0], '--runtime', intake[1])
+                    direction, runtime, head_token = intake
+                    code, _ = execute('relay-intake', direction, '--runtime', runtime, '--head', head_token)
                     message = f'tui_relay_{action}_applied' if code == 0 else 'tui_relay_intake_unconfirmed'
                     ui.show(label, text(message, lang))
                     selected = 0
@@ -2047,11 +2051,25 @@ def _windows_relay_intake(controller, action, expected_runtime=None, expected_he
     return control_windows_relay_intake(controller, action, call, expected_runtime, expected_head_token)
 
 
-def relay_intake_command(controller, action, expected_runtime=None):
+def relay_intake_command(controller, action, expected_runtime=None, head_token=None):
+    from .relay_status import relay_intake_head_token, valid_relay_intake_request
+
     if expected_runtime is not None and not valid_checkpoint_id(expected_runtime):
         raise ValueError('Invalid Relay runtime identity')
+    observe_head = action == 'status' and head_token == 'current'
+    if not valid_relay_intake_request(action, head_token) or (head_token is not None and not observe_head and expected_runtime is None):
+        raise ValueError('Invalid Relay intake authority observation')
     if WINDOWS:
-        result = _windows_relay_intake(controller, action, expected_runtime)
+        if observe_head:
+            from .controller import read_windows_relay_control_scope
+
+            scope = read_windows_relay_control_scope(controller.directory)
+            if scope is None:
+                raise ValueError('The local Relay supervisor is unavailable')
+            head_token = relay_intake_head_token(scope['head'])
+        result = _windows_relay_intake(controller, action, expected_runtime, head_token)
+        if observe_head:
+            result = result | {'headToken': head_token}
         print(json.dumps(result, separators=(',', ':')))
         return 0
     _require_relay_host_manager(controller)
@@ -2065,7 +2083,7 @@ def relay_intake_command(controller, action, expected_runtime=None):
     runtime_id = observe_relay_checkpoint_operator(_RELAY_SUPERVISOR_RUNTIME, pid)
     if expected_runtime is not None and expected_runtime != runtime_id:
         raise ValueError('The Relay runtime changed. Read its current state before retrying.')
-    result = request_relay_intake(_RELAY_SUPERVISOR_RUNTIME, pid, runtime_id, action)
+    result = request_relay_intake(_RELAY_SUPERVISOR_RUNTIME, pid, runtime_id, action, head_token)
     if _relay_supervisor_main_pid() != pid:
         raise ValueError('Relay intake change was not confirmed. Read its current state before retrying.')
     print(json.dumps(result | {'runtimeId': runtime_id}, separators=(',', ':')))
@@ -2316,6 +2334,7 @@ def arguments(argv):
     intake = sub.add_parser('relay-intake', help='Control intake on the active qualified local Relay')
     intake.add_argument('action', choices=('status', 'pause', 'resume'))
     intake.add_argument('--runtime')
+    intake.add_argument('--head', help='Use current with status or pass its head token to pause or resume')
     operator = sub.add_parser('relay-operator', help='Read or change explicit Relay scopes for a protected device on this host')
     operator.add_argument('action', choices=('show', 'set', 'revoke'))
     operator.add_argument('device', help='Exact protected Community device ID')
@@ -2680,7 +2699,7 @@ def main(argv=None):
         if args.command == 'relay-grant-inventory':
             return relay_grant_inventory_command(Controller(args.root), args.cursor)
         if args.command == 'relay-intake':
-            return relay_intake_command(Controller(args.root), args.action, args.runtime)
+            return relay_intake_command(Controller(args.root), args.action, args.runtime, args.head)
         if args.command == 'relay-operator':
             return relay_operator_command(Controller(args.root), args)
         if WINDOWS:

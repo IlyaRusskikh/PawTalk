@@ -117,37 +117,43 @@ def observe_relay_grant_inventory(runtime_root, supervisor_pid, cursor=''):
     return decode_relay_grant_inventory(data, now_ms=time.time_ns() // 1_000_000, continuation=bool(cursor))
 
 
-def request_relay_intake(runtime_root, supervisor_pid, runtime_id, action):
-    from .relay_status import INTAKE_MODES
+def request_relay_intake(runtime_root, supervisor_pid, runtime_id, action, head_token=None):
+    from .relay_status import _nonzero_hex, valid_relay_intake_request
 
-    if not valid_checkpoint_id(runtime_id) or action not in INTAKE_MODES:
+    if not valid_checkpoint_id(runtime_id) or not valid_relay_intake_request(action, head_token):
         raise ValueError('Invalid Relay intake command')
     with _operator_channel(runtime_root, supervisor_pid) as channel:
         channel.settimeout(_RUNTIME_STATUS_TIMEOUT + 1)
-        channel.sendall(_INTAKE_CONTROL + runtime_id.encode('ascii') + b':' + action.encode('ascii'))
+        parts = (runtime_id, action) if head_token is None else (runtime_id, action, head_token)
+        channel.sendall(_INTAKE_CONTROL + ':'.join(parts).encode('ascii'))
         data, _, flags, _ = channel.recvmsg(_MAX_RESPONSE)
     if not data or data == b'null' or flags & socket.MSG_TRUNC:
         raise ValueError('Relay intake change was not confirmed. Read its current state before retrying.')
     result = json.loads(data)
-    if (not isinstance(result, dict) or set(result) != {'mode', 'changed'} or type(result['changed']) is not bool
-            or result['mode'] not in ('running', 'paused-ingress')):
+    fields = {'mode', 'changed', 'headToken'} if head_token == 'current' else {'mode', 'changed'}
+    if (not isinstance(result, dict) or set(result) != fields or type(result['changed']) is not bool
+            or result['mode'] not in ('running', 'paused-ingress')
+            or (head_token == 'current' and not _nonzero_hex(result['headToken'], 64))):
         raise ValueError('Invalid Relay intake result')
     return result
 
 
-def _control_current_intake(listener_factory, process, binding, secret, read_head, cancellation, action):
-    from .relay_status import authenticate_relay_intake_reply, build_relay_intake_command
+def _control_current_intake(listener_factory, process, binding, secret, read_head, cancellation, action, head_token=None):
+    from .relay_status import authenticate_relay_intake_reply, build_relay_intake_command, relay_intake_head_token
 
     deadline = time.monotonic() + _RUNTIME_STATUS_TIMEOUT
     process.require_live()
     predecessor = read_head(deadline)
+    if head_token not in (None, 'current') and relay_intake_head_token(predecessor) != head_token:
+        raise ValueError('Relay intake requires a fresh authority observation')
     command, operation = build_relay_intake_command(action, binding, predecessor, secret)
     frame = _exchange_relay_control(listener_factory, process, command, deadline)
     result, successor = authenticate_relay_intake_reply(frame, command, secret, binding, action, operation, predecessor)
     if cancellation.is_set() or read_head(deadline) != successor:
         raise ValueError('Relay intake authority changed during the operation')
     process.require_live()
-    return {'mode': result['mode'], 'changed': result['changed']}
+    return {'mode': result['mode'], 'changed': result['changed'],
+            **({'headToken': relay_intake_head_token(successor)} if head_token == 'current' else {})}
 
 
 def _exchange_relay_control(listener_factory, process, command, deadline):
@@ -382,15 +388,16 @@ class RelayCheckpointOperator:
                                 channel.sendall(page if page is not None else b'null')
                                 continue
                             if request.startswith(_INTAKE_CONTROL):
-                                from .relay_status import INTAKE_MODES
+                                from .relay_status import valid_relay_intake_request
 
                                 runtime_id, _, name = request[len(_INTAKE_CONTROL):].partition(b':')
-                                action = name.decode('ascii')
+                                name, delimiter, token = name.partition(b':')
+                                action, head_token = name.decode('ascii'), token.decode('ascii') if delimiter else None
                                 result = None
-                                if (runtime_id == current and action in INTAKE_MODES and status_listener is not None
+                                if (runtime_id == current and valid_relay_intake_request(action, head_token) and status_listener is not None
                                         and not cancellation.is_set()):
                                     result = self._observe(status_listener, process, binding, secret, state_binding,
-                                                           cancellation, intake_action=action)
+                                                           cancellation, intake_action=action, intake_head_token=head_token)
                                 channel.sendall(json.dumps(result, separators=(',', ':')).encode('ascii'))
                                 continue
                             if request.startswith(_OPERATOR_ASSIGNMENT):
@@ -431,7 +438,7 @@ class RelayCheckpointOperator:
                 os.unlink(_SOCKET, dir_fd=descriptor)
 
     def _observe(self, listener_factory, process, binding, secret, state_binding, cancellation, *,
-                 operations=False, inventory_cursor=None, intake_action=None, operator_intent=None):
+                 operations=False, inventory_cursor=None, intake_action=None, intake_head_token=None, operator_intent=None):
         controller = self.controller
 
         def exact_head(deadline):
@@ -451,7 +458,8 @@ class RelayCheckpointOperator:
             if operator_intent is not None:
                 return _control_current_operator(listener_factory, process, binding, secret, exact_head, cancellation, operator_intent)
             if intake_action is not None:
-                return _control_current_intake(listener_factory, process, binding, secret, exact_head, cancellation, intake_action)
+                return _control_current_intake(listener_factory, process, binding, secret, exact_head, cancellation,
+                                               intake_action, intake_head_token)
             return _observe_current_runtime(listener_factory, process, binding, secret, exact_head, cancellation,
                                             operations=operations, inventory_cursor=inventory_cursor)
         except (ImportError, OSError, ValueError, RuntimeError, RecursionError):

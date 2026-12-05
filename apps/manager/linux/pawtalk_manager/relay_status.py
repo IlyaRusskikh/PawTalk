@@ -267,6 +267,14 @@ INTAKE_MODES = {'resume': 0, 'pause': 1, 'status': 2}
 INTAKE_RESULT_MODES = {'resume': 'running', 'pause': 'paused-ingress'}
 
 
+def valid_relay_intake_request(action, head_token):
+    if action not in INTAKE_MODES:
+        return False
+    if head_token is None:
+        return True
+    return head_token == 'current' if action == 'status' else _nonzero_hex(head_token, 64)
+
+
 def build_relay_intake_command(action, binding, head, secret):
     scope = _relay_host_binding_scope(binding, 'intake control')
     head = _relay_authority_head(head)

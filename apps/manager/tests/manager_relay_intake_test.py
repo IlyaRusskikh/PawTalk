@@ -1,5 +1,7 @@
 import hashlib
+import io
 import json
+from contextlib import redirect_stdout
 from pathlib import Path
 import sys
 import time
@@ -16,6 +18,25 @@ class RelayIntakeTests(unittest.TestCase):
     binding = {'project': 'pawtalk-' + '1' * 12, 'relayId': '2' * 64, 'generation': '3' * 64, 'runtimeId': '4' * 32}
     head = {'revision': 7, 'operation': '5' * 64, 'digest': '6' * 64}
     secret = b'k' * 32
+
+    def test_windows_cli_status_offers_the_exact_head_and_bound_change_requires_runtime(self):
+        controller = SimpleNamespace(directory=Path('fixture'))
+        token = relay_intake.relay_intake_head_token(self.head)
+        runtime = self.binding['runtimeId']
+        status = {'mode': 'running', 'runtimeId': runtime, 'changed': False}
+        output = io.StringIO()
+        with (patch.object(cli, 'WINDOWS', True),
+              patch('pawtalk_manager.controller.read_windows_relay_control_scope', return_value={'head': self.head}),
+              patch.object(cli, '_windows_relay_intake', return_value=status) as control, redirect_stdout(output)):
+            self.assertEqual(cli.relay_intake_command(controller, 'status', head_token='current'), 0)
+            control.assert_called_once_with(controller, 'status', None, token)
+            self.assertEqual(json.loads(output.getvalue()), status | {'headToken': token})
+            control.reset_mock()
+            with self.assertRaisesRegex(ValueError, 'authority observation'):
+                cli.relay_intake_command(controller, 'pause', head_token=token)
+            control.assert_not_called()
+            self.assertEqual(cli.relay_intake_command(controller, 'pause', runtime, token), 0)
+            control.assert_called_once_with(controller, 'pause', runtime, token)
 
     def test_exact_intake_wire_refuses_other_domains_modes_and_predecessors(self):
         command, operation = relay_intake.build_relay_intake_command('pause', self.binding, self.head, self.secret)

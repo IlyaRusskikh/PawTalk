@@ -40,7 +40,7 @@ class TerminalMenuTests(unittest.TestCase):
               patch.object(cli, 'tui_status', return_value='community'),
               patch.object(cli, 'tui_relay_archive_actions', return_value={}),
               patch.object(cli, 'tui_relay_reset_action', return_value=None),
-              patch.object(cli, '_tui_relay_intake_action', return_value=('pause', 'a' * 32))):
+              patch.object(cli, '_tui_relay_intake_action', return_value=('pause', 'a' * 32, 'b' * 64))):
             cli.tui_relay_overview(None, ui)
 
         self.assertEqual([frame[3] for frame in calls], [3, 10, 3])
@@ -64,23 +64,26 @@ class TerminalMenuTests(unittest.TestCase):
 
     def test_relay_intake_accepts_only_a_confirmed_current_runtime(self):
         runtime = 'a' * 32
+        head = 'b' * 64
         for mode, action in (('running', 'pause'), ('paused-ingress', 'resume')):
-            valid = {'runtimeId': runtime, 'mode': mode, 'changed': False}
-            self.assertEqual(cli._tui_relay_intake_action(lambda *args: (0, json.dumps(valid))), (action, runtime))
-            for invalid in (valid | {'changed': True}, valid | {'runtimeId': '0' * 32}, valid | {'mode': 'stopped'}):
+            valid = {'runtimeId': runtime, 'mode': mode, 'changed': False, 'headToken': head}
+            self.assertEqual(cli._tui_relay_intake_action(lambda *args: (0, json.dumps(valid))), (action, runtime, head))
+            for invalid in (valid | {'changed': True}, valid | {'runtimeId': '0' * 32}, valid | {'mode': 'stopped'},
+                            valid | {'headToken': 'b' * 32}, {key: value for key, value in valid.items() if key != 'headToken'}):
                 self.assertIsNone(cli._tui_relay_intake_action(lambda *args: (0, json.dumps(invalid))))
         self.assertIsNone(cli._tui_relay_intake_action(lambda *args: (1, 'unsupported')))
 
     def test_relay_intake_menu_confirms_the_observed_runtime_and_localizes_result(self):
         runtime = 'd' * 32
+        head = 'b' * 64
         for lang in ('ru', 'en'):
             calls, messages = [], []
 
             def execute(*args):
                 calls.append(args)
-                if args == ('relay-intake', 'status'):
-                    return 0, json.dumps({'mode': 'running', 'runtimeId': runtime, 'changed': False})
-                self.assertEqual(args, ('relay-intake', 'pause', '--runtime', runtime))
+                if args == ('relay-intake', 'status', '--head', 'current'):
+                    return 0, json.dumps({'mode': 'running', 'runtimeId': runtime, 'changed': False, 'headToken': head})
+                self.assertEqual(args, ('relay-intake', 'pause', '--runtime', runtime, '--head', head))
                 return 0, json.dumps({'mode': 'paused-ingress', 'runtimeId': runtime, 'changed': True})
 
             label = cli.text('tui_relay_intake_pause', lang)
@@ -96,7 +99,7 @@ class TerminalMenuTests(unittest.TestCase):
                   patch.object(cli, 'tui_relay_archive_actions', return_value={}),
                   patch.object(cli, 'tui_relay_reset_action', return_value=None)):
                 cli.tui_relay_overview(execute, ui)
-            self.assertIn(('relay-intake', 'pause', '--runtime', runtime), calls)
+            self.assertIn(('relay-intake', 'pause', '--runtime', runtime, '--head', head), calls)
             self.assertEqual(messages, [(label, cli.text('tui_relay_intake_pause_applied', lang))])
 
     def test_restore_confirmation_shows_the_rollback_detection_limit(self):
@@ -184,7 +187,7 @@ def execute(*command):
         return 0, '{"hostState":"quarantined","supervisorState":"active","startAllowed":false,"mailboxReadiness":"unverified"}'
     if command == ('relay-authority','archive-status'):
         return 0, '{"captureRuntime":null,"retryOperation":null}'
-    if command == ('relay-intake','status'):
+    if command == ('relay-intake','status','--head','current'):
         return 1, 'This older fixture has no intake control'
     return 0, {'status':'{"installed":false}', 'doctor':'KEYBOARD_ACTION_RESULT',
                'logs':'MOUSE_ACTION_RESULT', 'tui-relay-overview':'{"hostState":"quarantined"}'}[command[0]]
