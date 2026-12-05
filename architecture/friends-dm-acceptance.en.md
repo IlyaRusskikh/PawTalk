@@ -283,11 +283,21 @@ On `a6c1441a`, two Windows clients retained their protected voice session and th
 
 On `f0983a72`, the same co-resident setup used persistent Relay with file-backed JetStream. During six seconds of injected pressure it rejected 12 new attachment reservations and returned the exact bytes for 12 reads of a previously accepted envelope. A new reservation succeeded after recovery. LiveKit decoded 134 synthetic video frames on the same protected track during pressure and recovery, with no signaling reconnect. The run used production handlers on loopback with fixture authority. Sustained hardware load, physical media and wide-area network acceptance remain open.
 
+On `63202f42`, the Windows fixture admitted two real clients to a protected API 3 Community under strict loopback-only socket checks. Both a direct UDP mux and an embedded TURN trial failed to establish WebRTC before WGC. The earlier `788dcf76` WGC pass used different listener settings and did not record the selected ICE pair. These trials leave the current media regression check open.
+
 ## Explicit selection in a draft with several links
 
 When a Friends text draft contains several eligible HTTPS links, Paw lets the author choose one. Selecting it leaves the network idle until the author activates Add link preview. The main process requires the exact selected URL in the current saved draft. The preview remains a single ordinary Markdown quote in the encrypted text message. Chromium verified the chooser and exact saved draft through test IPC. Local TLS and protected history tests covered the existing fetch constraints and selected URL validation.
 
 A Windows Electron mixed-version run on Client `f7795f92` selected the second of two links and verified one metadata lookup through a fixture resolver. Go Relay from `73782ccc` dropped the first submission response. The retry kept identical ciphertext, request bytes and JetStream sequence. Paw `9dfca9a0` reopened the exact text from SQLCipher, rendered the selected title as literal text and handed off the URL only on explicit click to an intercepted opener. The run used libsignal, loopback and fixture authorization. The current installed Client and a real external metadata destination were outside this run.
+
+## Reading Friends messages with an open dialog
+
+Paw marks a current conversation read only when its timeline is accessible. An open modal blocks a scheduled read, even if Windows still reports keyboard focus. After the last modal closes, Paw checks the exact protected view and the real scroll position before using the pending token. Chromium exercised the real gallery, an additional native dialog, removal of both dialogs and loss of protected access before closing.
+
+## Refreshing an open Relay administration tab
+
+The protected Community settings check Relay permissions on entry and every 15 seconds while the Relay tab is in the foreground. An exact identity or scope change replaces the view and discards old lists and confirmations. Losing grant management while retaining grant viewing replaces the controls with a read-only list. An ordinary change to the authority head preserves the view, while every submitted operation still checks its own authority and revision. RU and EN Electron fixtures verified privilege reduction, a stale confirmation, foreground and tab-exit limits, and full revocation.
 
 ## Opening a Friends notification in the active Windows client
 

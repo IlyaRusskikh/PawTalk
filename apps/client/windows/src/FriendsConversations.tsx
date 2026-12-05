@@ -1211,7 +1211,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
   }, [close, onActivity, readUpdates, updatePeer, updateToken]);
 
   useEffect(() => {
-    if (!markRead || writingConversation || editingAlias || identityReview || searchOpen || searching || removalOpen || bookmarksOpen || pinListOpen || notificationsOpen || deliveryId || relationshipAction ||
+    if (!markRead || writingConversation || editingAlias || identityReview || searchOpen || searching || removalOpen || bookmarksOpen || pinListOpen || notificationsOpen || deliveryId || relationshipAction || visualGallery ||
         view?.kind !== 'conversation' || view.status !== 'ready' ||
         !view.readToken || view.unreadFrom === undefined || !view.items.some(item => item.sequence === view.unreadFrom)) return;
     const currentView = view;
@@ -1221,10 +1221,26 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
     const liveOnly = token === view.liveReadToken;
     const scroller = liveOnly ? archive.current?.closest<HTMLElement>('.friends-workspace, .home-screen') : null;
     let frame: number | undefined;
+    let modalObserver: MutationObserver | undefined;
     async function applyRead() {
       frame = undefined;
-      if (current !== request.current || pending.current || writeInFlight.current || searchInFlight.current ||
+      if (current !== request.current || liveView.current !== currentView || pending.current || writeInFlight.current || searchInFlight.current ||
           document.hidden || !document.hasFocus()) return;
+      if (activeVisual.current) return;
+      const coveringDialog = document.querySelector('dialog:modal');
+      if (coveringDialog) {
+        if (!modalObserver) {
+          // A React modal can be removed before its native close event reaches the document.
+          modalObserver = new MutationObserver(() => {
+            if (coveringDialog.isConnected && coveringDialog.matches(':modal')) return;
+            modalObserver?.disconnect();
+            modalObserver = undefined;
+            scheduleRead();
+          });
+          modalObserver.observe(document.documentElement, { subtree: true, childList: true, attributes: true, attributeFilter: ['open'] });
+        }
+        return;
+      }
       if (liveOnly && (!scroller || scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop > nearLatestPixels)) return;
       pending.current = true;
       writeInFlight.current = true;
@@ -1251,9 +1267,10 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
     scroller?.addEventListener('scroll', scheduleRead, { passive: true });
     return () => {
       if (frame !== undefined) cancelAnimationFrame(frame);
+      modalObserver?.disconnect();
       scroller?.removeEventListener('scroll', scheduleRead);
     };
-  }, [bookmarksOpen, close, deliveryId, editingAlias, identityReview, markRead, notificationsOpen, pinListOpen, relationshipAction, removalOpen, searchOpen, searching, view, writingConversation]);
+  }, [bookmarksOpen, close, deliveryId, editingAlias, identityReview, markRead, notificationsOpen, pinListOpen, relationshipAction, removalOpen, searchOpen, searching, view, visualGallery, writingConversation]);
 
   async function load(next: View, provision?: FriendsHistoryAccess['initialize']) {
     if (pending.current || writeInFlight.current || searchInFlight.current || document.hidden || !document.hasFocus()) return;

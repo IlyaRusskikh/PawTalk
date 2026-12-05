@@ -14,6 +14,8 @@ const makeId = () => randomBytes(16).toString('hex');
 function fail(code) { throw Object.assign(Error(code), { code, local: true }); }
 
 function createProtectedRelayOperatorActions({ client, getConnection, authorize, copyInvite, clock = Date.now }) {
+  const observations = new WeakMap();
+  const observationRequests = new WeakMap();
   const sessions = new WeakMap();
   const policyViews = new WeakMap();
   function selectPage(connection, input) {
@@ -160,13 +162,28 @@ function createProtectedRelayOperatorActions({ client, getConnection, authorize,
   const actions = {
     ...createInvitationOperatorActions({ client, copyInvite, clock }),
     async 'relay.operator.access'(connection, input, current) {
-      const access = await client.readProtectedRelayOperator(connection, current);
-      if (!current()) fail('NOT_CONNECTED');
-      return access ? { canList: hasScope(access, readScope),
+      const request = {};
+      observationRequests.set(connection, request);
+      const live = () => current() && observationRequests.get(connection) === request;
+      const access = await client.readProtectedRelayOperator(connection, live);
+      if (!live()) fail('NOT_CONNECTED');
+      if (!access) {
+        observations.delete(connection);
+        return null;
+      }
+      const view = { canList: hasScope(access, readScope),
         ...(access.grantPolicy && hasScope(access, relayOperatorPolicyScopes) && { canManageGrantPolicy: true }),
         ...(access.invitations === true && hasScope(access, invitationScopes) && { canManageInvites: true }),
         ...(access.observations.includes('health') && { canViewHealth: true }),
-        ...(hasScope(access, relayOperatorAuditView) && access.observations.includes('audit') && { canViewAudit: true }) } : null;
+        ...(hasScope(access, relayOperatorAuditView) && access.observations.includes('audit') && { canViewAudit: true }) };
+      const previous = observations.get(connection);
+      const features = JSON.stringify([view, access.mutations === true, access.profileDetails === true]);
+      // Keep the renderer's view stable across ordinary authority-head updates.
+      // Scope or identity changes invalidate the old pages and reviews in the UI.
+      const viewId = previous && sameRelayOperator(previous.access, access) && previous.access.scopes === access.scopes &&
+        previous.features === features ? previous.viewId : makeId();
+      observations.set(connection, { access, features, viewId });
+      return { ...view, viewId };
     },
     'relay.operator.health': (connection, input, current) => client.readProtectedRelayObservation(connection, 'health', current),
     'relay.operator.audit': (connection, input, current) => client.readProtectedRelayObservation(connection, 'audit', current),

@@ -68,12 +68,67 @@ async function fixture() {
   const preview = (page, grant = target) => call('previewExpiry', { pageId: page.pageId, profileId: grant.profileId, grantId: grant.grantId, expiresAtMs: expiry });
   const replaceVisit = handler => { const previous = visit; visit = request => handler(request, previous); };
   return { call, local, view, requests, start, preview, replaceVisit, renew: () => { current = { ...connection }; }, blur: () => { authorized = false; },
+    reconnect: async () => { current = await client.openProtectedRuntimeSession(serverId, cutoverDigest); },
     shiftClock: value => { shiftedByMs = value; } };
 }
 
+function assertAccess({ viewId, ...projection }, expected) {
+  assert.match(viewId, /^[0-9a-f]{32}$/);
+  assert.deepEqual(projection, expected);
+  return viewId;
+}
+
+test('Relay presentation identity changes with operator scope but not unrelated authority writes', async () => {
+  const { call, view, start, preview, replaceVisit, reconnect } = await fixture();
+  let scopes = 7;
+  let nextHead = head;
+  let denied = false;
+  replaceVisit((request, previous) => {
+    if (request.path === '/grants/list') return Response.json({
+      head: nextHead, grants: { version: 1, observedAtMs: now, entries: [target, legacy] },
+    });
+    if (request.path !== '/access') return previous(request);
+    if (denied) return Response.json({ error: { code: 'RELAY_OPERATOR_DENIED' } }, { status: 403 });
+    return Response.json({ ...view, scopes, head: nextHead });
+  });
+  const first = assertAccess(await call('access'), { canList: true });
+  assert.equal(assertAccess(await call('access'), { canList: true }), first);
+  const oldPage = await start();
+  assert.equal(oldPage.canEdit, true);
+  nextHead = { ...head, revision: head.revision + 1 };
+  assert.equal(assertAccess(await call('access'), { canList: true }), first);
+
+  scopes = 3;
+  const readOnly = assertAccess(await call('access'), { canList: true });
+  assert.notEqual(readOnly, first);
+  await assert.rejects(preview(oldPage), { code: 'RELAY_OPERATOR_DENIED' });
+  assert.equal((await start()).canEdit, false);
+
+  await reconnect();
+  const rebound = assertAccess(await call('access'), { canList: true });
+  assert.notEqual(rebound, readOnly);
+  const delayed = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  let holdNext = true;
+  replaceVisit((request, previous) => {
+    if (request.path !== '/access' || !holdNext) return previous(request);
+    holdNext = false;
+    started.resolve();
+    return delayed.promise;
+  });
+  const obsolete = assert.rejects(call('access'), { code: 'NOT_CONNECTED' });
+  await started.promise;
+  assert.equal(assertAccess(await call('access'), { canList: true }), rebound);
+  delayed.resolve(Response.json({ error: { code: 'RELAY_OPERATOR_DENIED' } }, { status: 403 }));
+  await obsolete;
+  assert.equal(assertAccess(await call('access'), { canList: true }), rebound);
+  denied = true;
+  assert.equal(await call('access'), null);
+});
+
 test('current linked Community device signs exact Relay expiry and only the Main preview target can commit', async () => {
   const { call, local, view, requests, start, preview } = await fixture();
-  assert.deepEqual(await call('access'), { canList: true });
+  assertAccess(await call('access'), { canList: true });
   const page = await start();
   assert.deepEqual(page.entries, [target, legacy]);
   assert.deepEqual(requests.at(-1), { path: '/grants/list', body: { cursor: '' } });
@@ -111,7 +166,7 @@ test('Relay policy-only actor signs one exact duration with short-lived Main con
     if (request.path === '/policy/grant-lifetime/set') return Response.json({ revision: 4, operation: request.body.operationId, digest: '9'.repeat(64) });
     return previous(request);
   });
-  assert.deepEqual(await call('access'), { canList: false, canManageGrantPolicy: true });
+  assertAccess(await call('access'), { canList: false, canManageGrantPolicy: true });
   await assert.rejects(call('list'), { code: 'RELAY_OPERATOR_DENIED' });
   const { viewId, ...projection } = await call('grantPolicy.read');
   assert.deepEqual(projection, { hostMaxGrantLifetimeMs, configuredMaxGrantLifetimeMs: 0, effectiveMaxGrantLifetimeMs: hostMaxGrantLifetimeMs });
@@ -148,11 +203,11 @@ test('Relay lifetime policy refuses legacy capability, inherited rights, malform
     if (request.path === '/policy/grant-lifetime') return Response.json(observed);
     return previous(request);
   });
-  assert.deepEqual(await call('access'), { canList: false });
+  assertAccess(await call('access'), { canList: false });
   await assert.rejects(call('grantPolicy.read'), { code: 'RELAY_OPERATOR_DENIED' });
   headers = grantPolicyHeader;
   scopes = 7;
-  assert.deepEqual(await call('access'), { canList: true });
+  assertAccess(await call('access'), { canList: true });
   await assert.rejects(call('grantPolicy.read'), { code: 'RELAY_OPERATOR_DENIED' });
   assert.equal(requests.some(({ path }) => path === '/policy/grant-lifetime'), false);
   scopes = 17;
@@ -182,7 +237,7 @@ test('absent old wire, isolated view right and malformed projections fail closed
   assert.equal(await old.call('access'), null);
   const limited = await fixture();
   limited.view.scopes = 1;
-  assert.deepEqual(await limited.call('access'), { canList: false });
+  assertAccess(await limited.call('access'), { canList: false });
   await assert.rejects(limited.start(), { code: 'RELAY_OPERATOR_DENIED' });
   assert.ok(limited.requests.every(({ path }) => path === '/access'));
   const malformed = await fixture();
@@ -332,7 +387,7 @@ test('measured Relay health and audit require independent scope and never expose
     assert.fail(`Unexpected operation ${path}`);
   });
   view.scopes = 1;
-  assert.deepEqual(await call('access'), { canList: false, canViewHealth: true });
+  assertAccess(await call('access'), { canList: false, canViewHealth: true });
   await assert.rejects(call('audit'), { code: 'RELAY_OPERATOR_DENIED' });
   assert.ok(requests.every(({ path }) => path !== '/audit'));
   const sample = await call('health');
@@ -349,7 +404,7 @@ test('measured Relay health and audit require independent scope and never expose
   await assert.rejects(call('health'), { code: 'INVALID_API_RESPONSE' });
   health.brokerObservation = 'failed';
   view.scopes |= 32;
-  assert.deepEqual(await call('access'), { canList: false, canViewHealth: true, canViewAudit: true });
+  assertAccess(await call('access'), { canList: false, canViewHealth: true, canViewAudit: true });
   const output = await call('audit');
   assert.deepEqual(output.windows, audit.windows);
   assert.equal(output.earlierWindowsUnavailable, true);
@@ -362,10 +417,10 @@ test('measured Relay health and audit require independent scope and never expose
   audit.head = { ...head, revision: 4 };
   await assert.rejects(call('audit'), { code: 'RELAY_OPERATOR_HEAD_CHANGED' });
   advertisement = 'audit';
-  assert.deepEqual(await call('access'), { canList: false, canViewAudit: true });
+  assertAccess(await call('access'), { canList: false, canViewAudit: true });
   await assert.rejects(call('health'), { code: 'RELAY_OPERATOR_DENIED' });
   advertisement = 'health,unknown';
-  assert.deepEqual(await call('access'), { canList: false });
+  assertAccess(await call('access'), { canList: false });
 });
 
 test('Relay profile details require a current scoped page and preserve zero while redacting the authority head', async () => {

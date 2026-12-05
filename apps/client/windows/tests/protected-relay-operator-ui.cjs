@@ -39,11 +39,17 @@ app.whenReady().then(async () => {
       let staged;
       let policyLimit = 0;
       let policyReview;
+      const schedule = window.setInterval;
+      window.setInterval = (callback, delay, ...args) => {
+        if (delay === 15_000) window.recheckRelay = callback;
+        return schedule(callback, delay, ...args);
+      };
       window.relayCalls = [];
       window.desktop.membership = async (action, input) => {
         if (!action.startsWith('relay.operator.')) return saved(action, input);
         window.relayCalls.push({ action, input });
-        if (action.endsWith('.access')) return { value: role === 'community' ? null : {
+        if (action.endsWith('.access')) return { value: role === 'community' || window.relayAccessRevoked ? null : {
+          viewId: (window.relayReadOnly ? 'd' : 'c').repeat(32),
           canList: !['view', 'observe', 'invites', 'policy'].includes(role), ...(role === 'invites' && { canManageInvites: true }),
           ...(role === 'observe' && { canViewHealth: true, canViewAudit: true }), ...(role === 'policy' && { canManageGrantPolicy: true, canViewHealth: true }),
         } };
@@ -99,7 +105,7 @@ app.whenReady().then(async () => {
           return { value: { observedAtMs: now, coverageStartedAtMs: start - 240_000, earlierWindowsUnavailable: true,
             windows: [{ startMs: start - 60_000, partial: false, counts: { grantIssued: 2 } }, { startMs: start, partial: true, counts: {} }] } };
         }
-        if (action.endsWith('.list')) return { value: { pageId: 'a'.repeat(32), hasMore: !input.pageId, canEdit: role === 'manage' || role === 'mutate',
+        if (action.endsWith('.list')) return { value: { pageId: 'a'.repeat(32), hasMore: !input.pageId, canEdit: !window.relayReadOnly && (role === 'manage' || role === 'mutate'),
           ...(role === 'mutate' && { canReadProfileStatus: true, canMutate: true }),
           ...(role === 'details' && { canReadProfileStatus: true, canReadProfileDetails: true }), entries: [
           { profileId: profile, grantId: 'grant-1', source: 1, issuedAtMs: now, expiresAtMs: expiry },
@@ -195,6 +201,39 @@ app.whenReady().then(async () => {
       await until(`document.querySelector(${JSON.stringify(content + ' [role=alert]')})?.textContent.includes(${JSON.stringify(changed)})`, 'Stale commit clears the list and asks for refresh');
       assert.equal(await run(`!!${button(edit)}`), false);
       assert.equal(await run("window.relayCalls.filter(call => call.action.endsWith('.commitExpiry')).length"), 1);
+      await openFixture(language, 'manage');
+      await run(`Object.defineProperty(document, 'hidden', { value: false });
+        document.hasFocus = () => true;
+        window.recheckRelay();`);
+      assert.equal(await run("window.relayCalls.filter(call => call.action.endsWith('.access')).length"), 1);
+      await until(`!!${button('Relay', nav)}`, 'Relay scope is known before foreground recheck');
+      await click('Relay', nav);
+      await until(`!!${button(edit)}`, 'Management actions are available before reassignment');
+      await click(edit);
+      await enterDate();
+      await click(review);
+      await until(`!!${button(confirm)}`, 'An uncommitted management preview is visible');
+      await until("window.relayCalls.filter(call => call.action.endsWith('.access')).length === 2", 'Entering Relay rechecks access');
+      await run('document.hasFocus = () => false; window.recheckRelay();');
+      assert.equal(await run("window.relayCalls.filter(call => call.action.endsWith('.access')).length"), 2);
+      await run('document.hasFocus = () => true; window.recheckRelay();');
+      await until("window.relayCalls.filter(call => call.action.endsWith('.access')).length === 3", 'Active tab refreshes access');
+      assert.ok(await run(`!!${button(confirm)}`), 'Unchanged scope discarded the current confirmation');
+      await run('window.relayReadOnly = true; window.recheckRelay();');
+      await until(`!${button(confirm)} && document.querySelector(${JSON.stringify(content)}).textContent.includes('old_profile')`,
+        'Losing UsersManage clears the preview but retains UsersView');
+      assert.equal(await run(`!!${button(edit)}`), false);
+      assert.equal(await run("window.relayCalls.some(call => call.action.endsWith('.commitExpiry'))"), false);
+      await click(word('Профиль сервера', 'Server profile'), nav);
+      await until(`!${button('Relay', nav)}.getAttribute('aria-current') && !document.querySelector(${JSON.stringify(content)}).textContent.includes('old_profile')`,
+        'Leaving Relay hides the grant list');
+      const checks = await run("window.relayCalls.filter(call => call.action.endsWith('.access')).length");
+      await run('window.relayAccessRevoked = true; window.recheckRelay();');
+      assert.equal(await run("window.relayCalls.filter(call => call.action.endsWith('.access')).length"), checks);
+      await click('Relay', nav);
+      await until(`!${button('Relay', nav)} && !document.querySelector(${JSON.stringify(content)}).textContent.includes('old_profile')`,
+        'Reentering discovers loss of all scopes and removes the Relay tab');
+
       await openFixture(language, 'mutate');
       await until(`!!${button('Relay', nav)}`, 'Expanded Relay panel appears');
       await click('Relay', nav);

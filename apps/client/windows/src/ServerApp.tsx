@@ -1092,7 +1092,8 @@ export function ServerApp() {
     return items;
   }
   const relayAccess = useProtectedRelayAccess(selected, protectedState?.profileId, !!selected && serverSettings?.serverId === selected &&
-    !!protectedState?.profileId && !protectedState.joinPending && !protectedOffline && record?.status === 'online' && !activeRoleView);
+    !!protectedState?.profileId && !protectedState.joinPending && !protectedOffline && record?.status === 'online' && !activeRoleView,
+    serverSettings?.tab === 'relay');
   const settingsTabs: ServerSettingsTab[] = [];
   if (protectedState?.community || record) settingsTabs.push('profile');
   if (protectedState?.canListMembers) settingsTabs.push('members');
@@ -1798,7 +1799,7 @@ export function ServerApp() {
               serverId={selected} profileId={protectedState.profileId} ownAvatar={ownAvatar}
               canListMembers={protectedState.canListMembers} textChannelId={protectedText?.id}
               onClose={() => setServerSettings(undefined)}/>}
-            {serverSettingsTab === 'relay' && relayAccess && <ProtectedRelayAccessPanel key={`${selected}:${protectedState.profileId}`} serverId={selected} access={relayAccess}/>}
+            {serverSettingsTab === 'relay' && relayAccess && <ProtectedRelayAccessPanel key={`${selected}:${protectedState.profileId}:${relayAccess.viewId ?? ''}`} serverId={selected} access={relayAccess}/>}
             {serverSettingsTab === 'audit' && <ProtectedAuditDialog inline key={selected} serverId={selected}
               channelNames={Object.fromEntries(protectedChannels.map(channel => [channel.id, channel.name ?? channel.id]))}
               onClose={() => setServerSettings(undefined)}/>}

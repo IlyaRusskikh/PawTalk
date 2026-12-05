@@ -28,11 +28,16 @@ async function run() {
   const connection = await client.openProtectedRuntimeSession(data.serverId, data.cutoverDigest);
   const actions = createProtectedRelayOperatorActions({ client, getConnection: () => connection, authorize() {} });
   const call = (action, input = {}) => actions['relay.operator.' + action]({ serverId: data.serverId, ...input }, {});
+  async function checkAccess(expected) {
+    const { viewId, ...projection } = await call('access');
+    assert.match(viewId, /^[0-9a-f]{32}$/);
+    assert.deepEqual(projection, expected);
+  }
   if (data.mode === 'denied') {
     assert.equal(await call('access'), null);
     await assert.rejects(call('list'), { code: 'RELAY_OPERATOR_DENIED' });
   } else if (data.mode === 'observe-view') {
-    assert.deepEqual(await call('access'), { canList: false, canViewHealth: true });
+    await checkAccess({ canList: false, canViewHealth: true });
     await assert.rejects(call('grantPolicy.read'), { code: 'RELAY_OPERATOR_DENIED' });
     const health = await call('health');
     assert.deepEqual(health.metrics.profiles, { value: 1, limit: 4 });
@@ -45,7 +50,7 @@ async function run() {
     await assert.rejects(call('audit'), { code: 'RELAY_OPERATOR_DENIED' });
     await assert.rejects(call('list'), { code: 'RELAY_OPERATOR_DENIED' });
   } else if (data.mode === 'observe-audit') {
-    assert.deepEqual(await call('access'), { canList: false, canViewHealth: true, canViewAudit: true });
+    await checkAccess({ canList: false, canViewHealth: true, canViewAudit: true });
     const audit = await call('audit');
     assert.equal(audit.windows.length, 2);
     assert.equal(audit.windows[1].partial, true);
@@ -64,7 +69,7 @@ async function run() {
     assert.equal(actual.connections, 0);
     assert.equal(actual.profileId, data.profileId);
   } else if (data.mode === 'grant-policy') {
-    assert.deepEqual(await call('access'), { canList: false, canManageGrantPolicy: true, canViewHealth: true });
+    await checkAccess({ canList: false, canManageGrantPolicy: true, canViewHealth: true });
     await assert.rejects(call('list'), { code: 'RELAY_OPERATOR_DENIED' });
     const policy = await call('grantPolicy.read');
     assert.deepEqual(Object.keys(policy).sort(), ['configuredMaxGrantLifetimeMs', 'effectiveMaxGrantLifetimeMs', 'hostMaxGrantLifetimeMs', 'viewId']);
@@ -78,7 +83,7 @@ async function run() {
     assert.equal(current.configuredMaxGrantLifetimeMs, data.maxGrantLifetimeMs);
     assert.equal(current.effectiveMaxGrantLifetimeMs, data.maxGrantLifetimeMs);
   } else {
-    assert.deepEqual(await call('access'), { canList: true, canViewHealth: true });
+    await checkAccess({ canList: true, canViewHealth: true });
     const page = await call('list');
     assert.equal(page.canEdit, true);
     assert.equal(page.entries.length, 1);

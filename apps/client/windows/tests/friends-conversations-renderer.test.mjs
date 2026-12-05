@@ -3292,6 +3292,8 @@ async function run() {
   const liveReads = [];
   window.desktop.readFriendsConversationUpdates = (...args) => deferred(liveReads, args);
   window.desktop.readFriendsDeliveryStatuses = undefined;
+  const previousLivePreview = window.desktop.previewFriendsAttachment;
+  window.desktop.previewFriendsAttachment = async () => ({ status:'unavailable' });
   const scroller = document.getElementById('root');
   scroller.classList.add('friends-workspace');
   scroller.style.cssText = 'height: 240px; overflow: auto';
@@ -3309,6 +3311,7 @@ async function run() {
   const replacementDraft = 'Keep writing this draft';
   const pastRows = Array.from({ length: 18 }, (_, offset) => ({ messageId: (offset + 21).toString(16).padStart(64, '0'),
     sequence:18 - offset, text:'Earlier visible row ' + offset }));
+  pastRows[0].attachment = { name:'Already downloaded.png', bytes:64, kind:'image', mediaType:'image/png' };
   (await request(opens, initialLiveOpen, [peerId, null])).resolve({ ...firstMessage, peerId, outgoingHistory:true,
     items:pastRows, nextCursor:olderCursor, deliveryToken:liveDeliveryToken, updateCursor:firstCursor,
     draft:textToSend, draftToken:liveDraftToken, sendToken:liveSendToken });
@@ -3372,20 +3375,61 @@ async function run() {
     'Catch-up changed the draft, moved editor focus or reopened the conversation');
   check(scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop <= 12, 'Catch-up moved away from the latest rows');
   await until(() => animationFrames.size, 'Live unread boundary did not queue a visible-frame mark');
+  const openLiveGallery = [...messages().querySelectorAll('button')].find(control =>
+    control.textContent.trim() === 'Просмотр изображения');
+  check(openLiveGallery, 'The downloaded picture did not offer its normal gallery');
+  openLiveGallery.click();
+  repaint();
+  check(marks.length === firstLiveMark, 'Opening the gallery used a frame queued before its native modal appeared');
+  const liveGalleryDialog = await until(() => document.querySelector('dialog.video-dialog:modal'),
+    'The existing gallery did not cover the conversation');
+  const nextDialog = document.createElement('dialog');
+  document.body.append(nextDialog);
+  nextDialog.showModal();
+  repaint();
+  await delay(30);
+  check(marks.length === firstLiveMark && unreadBoundary()?.nextElementSibling?.textContent.includes(finalLiveIncoming.text),
+    'A frame scheduled before opening the gallery marked its covered conversation read');
+  nextDialog.close();
+  nextDialog.remove();
+  await delay(30);
+  repaint();
+  check(marks.length === firstLiveMark, 'Closing a nested dialog marked messages read behind the gallery');
+  liveGalleryDialog.querySelector('button[aria-label="Закрыть"]').click();
+  await until(() => !liveGalleryDialog.isConnected && animationFrames.size, 'Unmounting the gallery did not recheck the waiting read');
+  check(exactDraft(replacementDraft), 'Closing the gallery lost the current draft');
   repaint();
   (await request(marks, firstLiveMark, ['live-unread-proof'])).resolve({ status:'marked' });
   await click(labels.more);
   (await request(opens, initialLiveOpen + 1, [peerId, olderCursor])).resolve({ ...history('3', 'Older cursor stayed valid'), peerId });
   await until(() => shown('Older cursor stayed valid') && shown(finalLiveIncoming.text), 'Loading older history discarded the live rows');
 
+  const revokeMarkCount = marks.length;
+  const coveringDialog = document.createElement('dialog');
+  document.body.append(coveringDialog);
+  coveringDialog.showModal();
+  scroller.scrollTop = scroller.scrollHeight;
   publishDirectoryChange();
-  const staleLive = await request(liveReads, 3, [peerId, liveDeliveryToken, latestCursor]);
+  const blockedLive = await request(liveReads, 3, [peerId, liveDeliveryToken, latestCursor]);
+  const blockedIncoming = { messageId:'9'.repeat(64), sequence:21, text:'Unread under modal before revoke' };
+  blockedLive.resolve({ status:'ready', items:[blockedIncoming], updateCursor:'live-before-revoke', hasMore:true,
+    unreadFrom:21, readToken:'live-waiting-for-modal-before-revoke' });
+  await until(() => messages()?.textContent.includes(blockedIncoming.text) && animationFrames.size,
+    'Live unread beneath the modal did not schedule its visibility check');
+  repaint();
+  check(marks.length === revokeMarkCount, 'A covered incoming message was marked before revoke');
+  const staleLive = await request(liveReads, 4, [peerId, liveDeliveryToken, 'live-before-revoke']);
   for (const listener of listeners) listener();
-  staleLive.resolve({ status:'ready', items:[{ messageId:'a'.repeat(64), sequence:21, text:'Private stale live row' }],
-    updateCursor:'stale-live-cursor', hasMore:true });
   await until(() => !draftEditor(), 'Lock did not close the live conversation');
+  coveringDialog.close();
+  coveringDialog.remove();
+  staleLive.resolve({ status:'ready', items:[{ messageId:'a'.repeat(64), sequence:22, text:'Private stale live row' }],
+    updateCursor:'stale-live-cursor', hasMore:true });
   await delay(80);
-  check(!shown('Private stale live row') && liveReads.length === 4, 'Revoked live read rendered or continued loading');
+  repaint();
+  check(!shown('Private stale live row') && liveReads.length === 5 && marks.length === revokeMarkCount,
+    'Revoked live read rendered, continued loading or filed a stale read mark after closing the modal');
+  window.desktop.previewFriendsAttachment = previousLivePreview;
   scroller.classList.remove('friends-workspace');
   scroller.removeAttribute('style');
 

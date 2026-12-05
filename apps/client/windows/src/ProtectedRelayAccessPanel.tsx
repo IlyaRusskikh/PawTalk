@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { t, useLanguage } from './i18n';
 import { membership } from './membership';
 import { Button } from './ui/Button';
@@ -6,7 +6,7 @@ import { ProtectedRelayObservations } from './ProtectedRelayObservations';
 import { ProtectedRelayInvitations } from './ProtectedRelayInvitations';
 import { ProtectedRelayGrantPolicy } from './ProtectedRelayGrantPolicy';
 
-type RelayView = { canList: boolean; canViewHealth?: boolean; canViewAudit?: boolean; canManageInvites?: boolean; canManageGrantPolicy?: boolean };
+type RelayView = { viewId?: string; canList: boolean; canViewHealth?: boolean; canViewAudit?: boolean; canManageInvites?: boolean; canManageGrantPolicy?: boolean };
 type Grant = { profileId: string; grantId: string; source: 1 | 2 | 3; issuedAtMs: number; expiresAtMs: number };
 type GrantPage = { pageId: string; entries: Grant[]; hasMore: boolean; canEdit: boolean; canReadProfileStatus?: boolean; canReadProfileDetails?: boolean; canMutate?: boolean };
 type Mutation = 'expiry' | 'issue' | 'revoke' | 'ban' | 'lift';
@@ -26,7 +26,15 @@ const results: Record<Mutation, string> = {
 const validProfile = (value: string) => /^[0-9a-f]{64}$/.test(value);
 const requiresDate = (kind: Mutation) => kind === 'expiry' || kind === 'issue';
 
-export function useProtectedRelayAccess(serverId: string, profileId: string | undefined, enabled: boolean) {
+const relayAccessRefreshMs = 15_000;
+
+export function useProtectedRelayAccess(serverId: string, profileId: string | undefined, enabled: boolean, observing: boolean) {
+  const observingRef = useRef(observing);
+  const refreshActive = useRef<() => void>(undefined);
+  useLayoutEffect(() => {
+    observingRef.current = observing;
+    if (observing) refreshActive.current?.();
+  }, [observing]);
   const [revision, invalidate] = useState(0);
   const [result, setResult] = useState<{ serverId: string; profileId: string; revision: number; view: RelayView }>();
   useEffect(() => {
@@ -44,11 +52,37 @@ export function useProtectedRelayAccess(serverId: string, profileId: string | un
   useEffect(() => {
     setResult(undefined);
     if (!enabled || !profileId) return;
+    const currentProfile = profileId;
     let current = true;
-    void membership<RelayView | null>('relay.operator.access', { serverId }).then(view => {
-      if (current && view) setResult({ serverId, profileId, revision, view });
-    }).catch(() => {});
-    return () => { current = false; };
+    let pending = false;
+    let hasAccess = false;
+    async function refresh() {
+      if (!current || pending) return;
+      pending = true;
+      try {
+        const view = await membership<RelayView | null>('relay.operator.access', { serverId });
+        hasAccess = !!view;
+        if (current) setResult(view ? { serverId, profileId: currentProfile, revision, view } : undefined);
+      } catch {
+        hasAccess = false;
+        if (current) setResult(undefined);
+      } finally {
+        pending = false;
+      }
+    }
+    function refreshVisible() {
+      if (hasAccess && observingRef.current && !document.hidden && document.hasFocus()) void refresh();
+    }
+    refreshActive.current = refreshVisible;
+    void refresh();
+    const timer = window.setInterval(refreshVisible, relayAccessRefreshMs);
+    window.addEventListener('focus', refreshVisible);
+    return () => {
+      current = false;
+      refreshActive.current = undefined;
+      window.clearInterval(timer);
+      window.removeEventListener('focus', refreshVisible);
+    };
   }, [enabled, profileId, revision, serverId]);
   return enabled && result?.serverId === serverId && result.profileId === profileId && result.revision === revision ? result.view : undefined;
 }
