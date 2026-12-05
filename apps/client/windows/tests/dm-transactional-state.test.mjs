@@ -368,6 +368,50 @@ test('native SQLCipher commits and reopens a database with a long Windows path',
     }
   });
 
+test('native SQLCipher point reads follow the current key and transaction across rollback and close',
+  { skip: !nativeStoragePath }, async t => {
+    const native = createRequire(import.meta.url)(nativeStoragePath);
+    const directory = await mkdtemp(join(tmpdir(), 'pawtalk-storage-point-read-'));
+    t.after(() => rm(directory, { recursive: true, force: true }));
+    const database = join(directory, 'messenger.db');
+    const key = Buffer.alloc(32, 18);
+    const first = Buffer.from('committed first value');
+    const temporary = Buffer.from('uncommitted value');
+    const writer = native.open(database, key, 'initialize');
+    try {
+      writer.begin();
+      writer.put('first', first, true);
+      writer.put('empty', Buffer.alloc(0), true);
+      assert.deepEqual(writer.get('first'), first);
+      assert.deepEqual(writer.get('empty'), Buffer.alloc(0));
+      assert.equal(writer.get('missing'), null);
+      writer.commit();
+
+      writer.begin();
+      writer.put('first', temporary, false);
+      assert.deepEqual(writer.get('first'), temporary);
+      writer.rollback();
+
+      writer.begin();
+      assert.equal(writer.get('missing'), null);
+      assert.deepEqual(writer.get('first'), first);
+      writer.put('first', temporary, false);
+      assert.deepEqual(writer.get('first'), temporary);
+    } finally {
+      writer.close();
+    }
+
+    const reopened = native.open(database, key, 'open');
+    try {
+      reopened.begin();
+      assert.deepEqual(reopened.get('first'), first);
+      assert.deepEqual(reopened.get('empty'), Buffer.alloc(0));
+      reopened.commit();
+    } finally {
+      reopened.close();
+    }
+  });
+
 test('native SQLCipher preserves exact read authorization across reopen without reviving previously disabled copies',
   { skip: !nativeStoragePath }, async t => {
     const native = createRequire(import.meta.url)(nativeStoragePath);

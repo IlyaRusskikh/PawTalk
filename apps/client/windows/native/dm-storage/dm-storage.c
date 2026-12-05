@@ -37,6 +37,7 @@ enum inbox_row_kind { inbox_recent, inbox_legacy, inbox_bookmark, conversation_t
 
 typedef struct {
     sqlite3 *db;
+    sqlite3_stmt *get_record;
 } storage_handle;
 
 static const napi_type_tag storage_tag = { UINT64_C(0x53b9d057729e4628), UINT64_C(0xafaac46b9703fd42) };
@@ -339,6 +340,13 @@ static int prepare_record(sqlite3 *db, const char *sql, const char *key, int len
     return rc;
 }
 
+static int release_handle(storage_handle *handle) {
+    const int finalized = sqlite3_finalize(handle->get_record);
+    handle->get_record = NULL;
+    const int closed = release_database(&handle->db);
+    return finalized == SQLITE_OK ? closed : finalized;
+}
+
 static napi_value get(napi_env env, napi_callback_info callback) {
     napi_value values[4], receiver;
     char key[record_key_limit + 1];
@@ -346,8 +354,11 @@ static napi_value get(napi_env env, napi_callback_info callback) {
     if (!arguments(env, callback, 1, values, &receiver) || !record_key(env, values[0], key, &length)) return invalid(env);
     storage_handle *handle = unwrap(env, receiver);
     if (!in_transaction(handle)) return invalid_state(env);
-    sqlite3_stmt *statement = NULL;
-    int rc = prepare_record(handle->db, "SELECT value FROM dm_storage_records WHERE record_key = ?", key, length, &statement);
+    if (!handle->get_record &&
+        sqlite3_prepare_v3(handle->db, "SELECT value FROM dm_storage_records WHERE record_key = ?", -1,
+                           SQLITE_PREPARE_PERSISTENT, &handle->get_record, NULL) != SQLITE_OK) return database_error(env);
+    sqlite3_stmt *statement = handle->get_record;
+    int rc = sqlite3_bind_text(statement, 1, key, length, SQLITE_TRANSIENT);
     if (rc == SQLITE_OK) rc = sqlite3_step(statement);
     napi_value result = NULL;
     if (rc == SQLITE_DONE) {
@@ -358,7 +369,13 @@ static napi_value get(napi_env env, napi_callback_info callback) {
         if (size >= 0 && size <= record_blob_limit && (size == 0 || data) &&
             napi_create_buffer_copy(env, (size_t) size, size == 0 ? "" : data, NULL, &result) != napi_ok) result = NULL;
     }
-    if (sqlite3_finalize(statement) != SQLITE_OK || !result) return database_error(env);
+    const int reset = sqlite3_reset(statement);
+    const int cleared = sqlite3_clear_bindings(statement);
+    if (cleared != SQLITE_OK) {
+        sqlite3_finalize(statement);
+        handle->get_record = NULL;
+    }
+    if (reset != SQLITE_OK || cleared != SQLITE_OK || !result) return database_error(env);
     return result;
 }
 
@@ -791,14 +808,14 @@ static napi_value close_database(napi_env env, napi_callback_info callback) {
     if (!arguments(env, callback, 0, values, &receiver)) return invalid(env);
     storage_handle *handle = unwrap(env, receiver);
     if (!handle) return invalid_state(env);
-    return release_database(&handle->db) == SQLITE_OK ? undefined(env) : database_error(env);
+    return release_handle(handle) == SQLITE_OK ? undefined(env) : database_error(env);
 }
 
 static void finalize_handle(napi_env env, void *data, void *hint) {
     (void) env;
     (void) hint;
     storage_handle *handle = data;
-    release_database(&handle->db);
+    release_handle(handle);
     free(handle);
 }
 
@@ -841,6 +858,7 @@ static napi_value open_storage(napi_env env, napi_callback_info callback) {
         return database_error(env);
     }
     handle->db = db;
+    handle->get_record = NULL;
     const napi_property_descriptor methods[] = {
         { .utf8name = "begin", .method = begin },
         { .utf8name = "commit", .method = commit },

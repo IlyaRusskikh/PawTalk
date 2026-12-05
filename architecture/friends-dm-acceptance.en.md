@@ -33,6 +33,8 @@ In the Windows native own-device history fixture, the approved transfer preserve
 
 The protected text-transfer adapter can now bind a transfer to an exact reviewed selection. It checks the original rows before staging and sending and verifies the approved digest, row count and expiry before final import. Reopening either store requires the same review to resume the transfer or replay its receipt. A native test exercised these checks over the existing Relay and Signal formats. The test supplies trusted approval in its fixture. The installed client still needs a user-facing approval flow for each transfer.
 
+The Windows SQLCipher addon reuses its prepared point-read statement within one connection. Each read resets it and clears the bound key. The schema, transaction boundaries and chronological order stay the same. In the native mixed-history fixture, after importing 32 rows, the median page time at 12,000 ordinary rows was 668 ms compared with 846 ms in the preceding run. Each run checked eight exact pages of 25 entries. The chronological path still scans the ordinary index for each archive page. A separate native regression checks reading different keys, an empty BLOB, a missing key, rollback and close with an unfinished transaction.
+
 The trusted review can select specific text rows. It requires the complete selection to remain readable and verifies that the encoded rows fit the existing page and transfer limits before returning a review. An oversized selection requires a new, smaller selection.
 
 | Path | Evidence at this revision | Outstanding acceptance |
