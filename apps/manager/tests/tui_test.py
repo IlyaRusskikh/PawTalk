@@ -411,18 +411,23 @@ raise SystemExit(fullscreen_tui('en',execute))
             ({'pressure': 'over-limit'}, 'pressure'),
             ({'health': 'healthy', 'desiredMode': 'paused-ingress', 'appliedMode': 'paused-ingress'}, 'paused'),
         )
-        with patch.object(cli, 'WINDOWS', False):
-            for lang in ('ru', 'en'):
-                for runtime, reason in states:
-                    with self.subTest(lang=lang, reason=reason), patch.object(cli.time, 'time_ns', return_value=now * 1000000):
-                        observation = {'observedAtMs': now, 'state': runtime}
-                        guide = cli._tui_relay_guide('checkpoint', 'active', (), observation, lang)
-                        self.assertEqual(guide, cli.text('tui_relay_guide_' + reason, lang))
-                        expired = {**observation, 'observedAtMs': now - 5000}
-                        self.assertEqual(cli._tui_relay_guide('checkpoint', 'active', (), expired, lang),
-                                         cli.text('tui_relay_guide_checkpoint', lang))
-                        self.assertEqual(cli._tui_relay_guide('quarantined', 'active', (), observation, lang),
-                                         cli.text('tui_relay_guide_quarantined', lang))
+        for windows, service, fallback, quarantine in (
+            (False, 'active', 'tui_relay_guide_checkpoint', 'tui_relay_guide_quarantined'),
+            (True, 'unsupported', 'tui_relay_guide_windows', 'tui_relay_reset_windows'),
+        ):
+            with patch.object(cli, 'WINDOWS', windows):
+                for lang in ('ru', 'en'):
+                    for runtime, reason in states:
+                        with (self.subTest(windows=windows, lang=lang, reason=reason),
+                              patch.object(cli.time, 'time_ns', return_value=now * 1000000)):
+                            observation = {'observedAtMs': now, 'state': runtime}
+                            self.assertEqual(cli._tui_relay_guide('checkpoint', service, (), observation, lang),
+                                             cli.text('tui_relay_guide_' + reason, lang))
+                            expired = {**observation, 'observedAtMs': now - 5000}
+                            self.assertEqual(cli._tui_relay_guide('checkpoint', service, (), expired, lang),
+                                             cli.text(fallback, lang))
+                            self.assertEqual(cli._tui_relay_guide('quarantined', service, (), observation, lang),
+                                             cli.text(quarantine, lang))
 
     def test_relay_guide_rechecks_freshness_when_returning_from_diagnostics(self):
         now = 1796000000000
@@ -453,7 +458,6 @@ raise SystemExit(fullscreen_tui('en',execute))
     def test_idle_relay_guide_expires_the_fault_and_keeps_focus(self):
         now = 1796000000000
         clock = [now]
-        snapshot = ('checkpoint', 'active', False, False)
         observation = {'observedAtMs': now, 'metrics': {}, 'state': {
             'health': 'degraded', 'reason': 'broker', 'pressure': 'unknown', 'desiredMode': 'running', 'appliedMode': None,
         }}
@@ -474,12 +478,18 @@ raise SystemExit(fullscreen_tui('en',execute))
             return None
 
         ui = SimpleNamespace(lang='en', choose_timed=timed, choose=plain)
-        with (patch.object(cli, 'WINDOWS', False),
-              patch.object(cli, '_tui_relay_supervisor_read', return_value=(snapshot, observation, None)),
-              patch.object(cli.time, 'time_ns', side_effect=lambda: clock[0] * 1000000)):
-            cli.tui_relay_overview(lambda *_: (1, ''), ui)
-        self.assertEqual(shown, [(cli.text('tui_relay_guide_broker', 'en'), 0),
-                                 (cli.text('tui_relay_guide_checkpoint', 'en'), 1)])
+        for windows, service, fallback in (
+            (False, 'active', 'tui_relay_guide_checkpoint'),
+            (True, 'unsupported', 'tui_relay_guide_windows'),
+        ):
+            snapshot = ('checkpoint', service, False, False)
+            shown.clear()
+            clock[0] = now
+            with (self.subTest(windows=windows), patch.object(cli, 'WINDOWS', windows),
+                  patch.object(cli, '_tui_relay_supervisor_read', return_value=(snapshot, observation, None)),
+                  patch.object(cli.time, 'time_ns', side_effect=lambda: clock[0] * 1000000)):
+                cli.tui_relay_overview(lambda *_: (1, ''), ui)
+                self.assertEqual(shown, [(cli.text('tui_relay_guide_broker', 'en'), 0), (cli.text(fallback, 'en'), 1)])
 
     def test_relay_overview_malformed_data_does_not_replace_status_with_output(self):
         for code, output in ((1,'private error'), (0,'not JSON'), (0,'{"hostState":"working"}'),

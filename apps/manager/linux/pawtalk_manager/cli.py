@@ -994,10 +994,11 @@ def _tui_relay_runtime_state(observation, lang):
 
 
 def _tui_relay_guide(state, service, actions, observation, lang):
-    if service == 'unsupported' and WINDOWS:
-        return text('tui_relay_reset_windows' if state == 'quarantined' else 'tui_relay_guide_windows', lang)
-    reason = 'register' if 'register' in actions else state.replace('-', '_')
-    if state == 'checkpoint' and service == 'active' and _tui_relay_observation_fresh(observation):
+    windows_terminal = WINDOWS and service == 'unsupported'
+    if windows_terminal and state == 'quarantined':
+        return text('tui_relay_reset_windows', lang)
+    reason = 'windows' if windows_terminal else 'register' if 'register' in actions else state.replace('-', '_')
+    if state == 'checkpoint' and (windows_terminal or service == 'active') and _tui_relay_observation_fresh(observation):
         runtime = observation.get('state', {})
         health, fault = runtime.get('health'), runtime.get('reason')
         disk = observation.get('disk')
@@ -1333,7 +1334,7 @@ def tui_relay_overview(execute, ui, warning_preferences=None):
             help_selected = 0
             while True:
                 guide_status = (_tui_relay_guide(state, service, actions, observation, lang),)
-                delay = _tui_relay_expiry_delay(observation) if not WINDOWS else None
+                delay = _tui_relay_expiry_delay(observation)
                 if choose_timed is not None and delay is not None:
                     action = choose_timed(guide_label, help_items, status=guide_status, selected=help_selected, interval=delay)
                 else:
