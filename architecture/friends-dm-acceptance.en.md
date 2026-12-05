@@ -389,6 +389,8 @@ On `04257141`, the native Paw renderer used trusted Chromium input to open the e
 
 Quoted history previews now identify spoilers from the complete source and redact any hidden text inside the bounded excerpt. The same projection applies to ordinary protected history, imported history and live edits. When a clipped spoiler has space for the standard label, Paw shows that label. At the final few characters it shows an ellipsis. Attachment names retain their literal text. The original, its navigable direction and ID, and the reply sent over the wire stay unchanged.
 
+The native Windows fixture for the `9b21ddc9` changes stored a long spoiler in the original message and sent the reply through pinned Go HTTPS. The protected history IPC and the Paw window withheld the spoiler from the quote. Clicking the quote opened the exact older original. Shift-delete redacted the quote before a held history refresh and stayed in effect after restart. The reply used the same encrypted bytes on retry and retained its device receipt. This was an isolated development fixture with a test-seeded original.
+
 On `09596327`, a second native Windows run held the real history reload request immediately after protected removal. The production renderer hid the quoted text and made the quote noninteractive while that response was pending. Releasing the response restored the ready conversation, and a separate process reopened the same delivered reply with the quote still unavailable. The test used trusted Shift input and a seeded original. The reply and its receipt again crossed the pinned Go Relay with exact ciphertext retry.
 
 ## Windows attachment drafts across process termination
