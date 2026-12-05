@@ -150,6 +150,10 @@ A gallery member can reserve all outstanding device addresses together on a seco
 
 Use the matching test profile for this development capability. An older client can reject a queued group written by a later client to the same protected database.
 
+## Relay consent, metadata and inactivity
+
+At `b059482a` twelve Go checks ran across the Server and Relay policy. First-contact addresses and mailbox entries were restricted to the exact authorized scopes. Their queue ledgers retained metadata with separate opaque payload storage. The checks verified bilateral device consent, live grants, expiry, replay evidence, and fresh allocations during the inactivity drain. Existing accepted work retained its settlement path. An inactive basis could be retired without treating a different valid grant or passive inbound traffic as activity for that basis. These checks cover isolated fixtures and do not establish stock activation or the absence of all transport metadata.
+
 ## Platform boundaries for Friends (В143–В144)
 
 The shared friendship transition, route selection and delivery-status rules run without Electron. Previous local browser notes report that an ordinary Chrome page imported the modules and checked a local block, refusal to select a denied primary route, and the distinction between Relay acceptance and device delivery. The Windows main process supplies the protected stores, cryptographic provider, pinned transport, delivery workers and Windows notifications. Renderer IPC controls local capabilities. It does not define the Relay request formats. Route consent, synchronization and wire compatibility still require an end-to-end check for every future platform.

@@ -1,18 +1,18 @@
 requirement	dag_area	status	verification_reference	revision
-В1	A4	open	-	-
-В2	A4	open	-	-
-В3	A4	open	-	-
-В4	A4	open	-	-
-В5	A3	open	-	-
+В1	A4	partial	acceptance: packaged native Friends on Go HTTPS and JetStream	b0339267
+В2	A4	partial	acceptance: native signed contact card and separate contact code	8d936294
+В3	A4	partial	acceptance: two exact current device consents and first-contact address scope	b059482a
+В4	A4	partial	E-516, acceptance: independent reserve route while the primary is unavailable	cd2e82a, 870bb337
+В5	A3	partial	E-28, E-38, E-46, E-516, E-517	cd2e82a, 3e8e99f
 В6	A2, A5	partial	E-22, E-23, E-31, E-32, E-42, E-573, E-664, E-666, E-667	77b251a2, 6cf36212
 В7	A4	partial	E-11	-
 В8	A4	partial	E-11	-
 В9	A4	partial	E-497, E-502	1e832762, d9afb140, 3fc0fc42
-В10	A5	open	-	-
-В11	A5	open	-	-
+В10	A5	partial	acceptance: durable client history after reopening and metadata-only mailbox ledger	b0339267, b059482a
+В11	A5	partial	acceptance: request expiry and durable replay evidence plus retained native outbox	b059482a, 31258b45
 В12	A1, A5	partial	E-35, E-43	-
 В13	A4, A5	partial	Reviewed multi-page native archive	9c6f5a43
-В14	A6	open	-	-
+В14	A6	partial	acceptance: supported chat features in protected native and Chromium scenarios	fe1d9b92, 66528bbe
 В15	A0, A6	partial	E-07, E-08, E-18, E-20, E-44, E-436	34844aa5
 В16	A4, A6	open	-	-
 В17	A1	partial	E-29, E-30, E-39	-
@@ -35,7 +35,7 @@ requirement	dag_area	status	verification_reference	revision
 В34	A4	partial	E-195, E-215	466b713
 В35	A4	partial	E-195	466b713
 В36	A4	partial	E-45	-
-В37	A3, A4	open	-	-
+В37	A3, A4	partial	acceptance: scoped addresses and metadata-only queue records	b059482a
 В38	A4	open	-	-
 В39	A3	partial	E-28, E-38, E-46	-
 В40	A3, A7	partial	E-28, E-38, E-46	-
@@ -46,7 +46,7 @@ requirement	dag_area	status	verification_reference	revision
 В45	A3, A4	partial	E-321, E-495, E-498	31f5773a
 В46	A3, A4	partial	E-25, E-27, E-33, E-484	099713c
 В47	A3, A4	partial	E-28, E-38, E-46	-
-В48	A4, A5	open	-	-
+В48	A4, A5	partial	acceptance: retained native text and exact retry on an independently approved reserve	870bb337
 В49	A2	partial	E-22, E-23, E-31, E-32, E-42	-
 В50	A2	partial	E-22, E-23, E-31, E-32, E-42	-
 В51	A2, A5	partial	E-22, E-23, E-31, E-32, E-42	-
@@ -75,7 +75,7 @@ requirement	dag_area	status	verification_reference	revision
 В74	A1, A5	open	-	-
 В75	A3	partial	E-28, E-38, E-46	-
 В76	A3	partial	E-28, E-38, E-46	-
-В77	A3	partial	E-499	ef483b9f
+В77	A3	partial	E-499, E-527, acceptance: inactivity drain and exact grant basis	ef483b9f, 2727a1a4, 8724ff67, b059482a
 В78	A3	partial	E-28, E-38, E-46	-
 В79	A4	partial	E-11	-
 В80	A4	partial	E-11	-
@@ -141,8 +141,8 @@ requirement	dag_area	status	verification_reference	revision
 В140	A0, A6, A8	partial	E-29, E-30, E-39	-
 В141	A0, A7, A8	partial	E-28, E-38, E-46	-
 В142	A0, A7, A8	partial	E-439, E-444, E-445, E-446, E-660, E-661, E-662	8f74b1c6, cf00fbe, ee96683c, b0339267
-В143	A4, A8	open	-	-
-В144	A4, A8	open	-	-
+В143	A4, A8	partial	acceptance: platform boundaries for Friends shared rules and Windows adapters	251c8bbe, b059482a
+В144	A4, A8	partial	acceptance: Chrome endpoint identity, storage and background limits	b059482a
 В145	A1, A8	partial	E-35, E-43, E-452, E-458	-
 В146	A2, A8	partial	E-412, E-414, E-459	920f1a3
 В147	A2, A5, A7, A8	partial	E-412, E-413, E-414	-
