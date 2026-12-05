@@ -263,7 +263,9 @@ On `f0983a72`, the same co-resident setup used persistent Relay with file-backed
 
 ## Explicit selection in a draft with several links
 
-When a Friends text draft contains several eligible HTTPS links, Paw lets the author choose one. Selecting it leaves the network idle until the author activates Add link preview. The main process requires the exact selected URL in the current saved draft. The preview remains a single ordinary Markdown quote in the encrypted text message. Chromium verified the chooser and exact saved draft through test IPC. Local TLS and protected history tests covered the existing fetch constraints and selected URL validation. Earlier native mixed-version testing covered an unchanged encrypted payload with a single draft link.
+When a Friends text draft contains several eligible HTTPS links, Paw lets the author choose one. Selecting it leaves the network idle until the author activates Add link preview. The main process requires the exact selected URL in the current saved draft. The preview remains a single ordinary Markdown quote in the encrypted text message. Chromium verified the chooser and exact saved draft through test IPC. Local TLS and protected history tests covered the existing fetch constraints and selected URL validation.
+
+A Windows Electron mixed-version run on Client `f7795f92` selected the second of two links and verified one metadata lookup through a fixture resolver. Go Relay from `73782ccc` dropped the first submission response. The retry kept identical ciphertext, request bytes and JetStream sequence. Paw `9dfca9a0` reopened the exact text from SQLCipher, rendered the selected title as literal text and handed off the URL only on explicit click to an intercepted opener. The run used libsignal, loopback and fixture authorization. The current installed Client and a real external metadata destination were outside this run.
 
 ## Opening a Friends notification in the active Windows client
 
