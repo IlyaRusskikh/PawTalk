@@ -275,6 +275,10 @@ Production dependencies, PR, merge, tags and publication each retain their exist
 
 On `e856de00`, two isolated Windows clients used protected Community API 3 and the same LiveKit session. The receiving client continued to decode new frames from the same screen-sharing track during navigation to Paw and back. In that session, both clients observed message creation, edit and Shift-delete. Canceling ordinary deletion issued no request. Shift-delete issued exactly one deletion request. The test used a synthetic microphone and window on an isolated desktop. Installed, physical-device and external-network acceptance remain open.
 
+## Linux Community load regression
+
+An isolated Linux run on exact `874b0191` enabled three opt-in Community checks. The API 2 WebSocket and authenticated history burst passed at 100, 500 and 1,000 sessions. At 1,000, event and history p95 were about 743 ms and 828 ms respectively over local TCP. The protected archive fixture covered 10,000 key generations over TLS. After verification stopped at an invalid archive link, the reader kept the verified prefix and resumed from it. The protected policy fixture covered 240 device sessions across 12 channels, retained authorized writes during revocation, denied 4,896 replacement-package reads after revocation and recorded 161 durable messages. All three top-level tests passed with local synthetic clients. Production capacity, external networks, media and power-loss durability require separate verification.
+
 ## Local package and service qualification
 
 On `3707fe00`, the full Linux Server suite passed in isolated Docker with Go 1.27.4 and cached modules. The log contains 599 passing top-level tests and 44 skips, including disabled Windows-only fixtures. `go vet` passed for all three packages. The preceding full run had failed two cases. The reset fixture now provisions the original installation before selecting a restored volume and passes all four cases. Addressed friend request cleanup passed on the full rerun and in 15 isolated repetitions. Its original failure did not recur, so its cause remains undetermined.
