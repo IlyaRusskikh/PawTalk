@@ -129,7 +129,12 @@ function fixture(read = async () => page, mayReply = () => true,
       queueAttachment: attachment.queue,
       queueVoiceAttachment: attachment.queueVoice,
       retryAttachment: attachment.retry,
+      retryText: attachment.retryText,
       restorePendingTextDraft: attachment.restorePendingTextDraft,
+      mutateText: attachment.mutateText,
+      setSharedPin: attachment.setSharedPin,
+      readSharedPins: attachment.readSharedPins,
+      listSharedPins: attachment.listSharedPins,
       previewAttachment: attachment.preview,
       prepareLinkPreview: attachment.prepareLinkPreview,
       async initialize(...args) {
@@ -305,7 +310,7 @@ function fixture(read = async () => page, mayReply = () => true,
     queueVoice: (...args) => handlers.get(queueVoiceChannel)(event, ...args),
     prepareLinkPreview: (...args) => handlers.get(linkPreviewChannel)(event, ...args),
     retryAttachment: (...args) => handlers.get(retryAttachmentChannel)(event, ...args),
-    restorePendingTextDraft: (...args) => handlers.get(restoreDraftChannel)(event, ...args),
+    conversationAction: (action, ...args) => handlers.get(action)(event, ...args),
     previewAttachment: (...args) => handlers.get(previewAttachmentChannel)(event, ...args),
     search: (...args) => Promise.resolve().then(() => handlers.get(searchChannel)(event, ...args)),
     remove: (...args) => Promise.resolve().then(() => handlers.get(removeChannel)(event, ...args)),
@@ -956,30 +961,45 @@ test('read receipt preference IPC fences protected settings and requires one req
   assert.deepEqual(await setReceiptPreferences(write), { status: 'locked' });
 });
 
-test('recovering a pending draft passes the captured document guard and hides the result after revocation', async () => {
-  const started = Promise.withResolvers();
-  const finished = Promise.withResolvers();
-  let current = true;
-  const confirm = () => current;
-  const input = { peerId: request.peerId, messageId: 'b'.repeat(64), token: 'c'.repeat(32), draftToken: 'd'.repeat(32) };
-  const { event, denied, restorePendingTextDraft } = fixture(undefined, undefined, undefined, {
-    capture: () => confirm,
-    async restorePendingTextDraft(received, guard) {
-      assert.equal(received, input);
-      assert.equal(guard, confirm);
-      started.resolve();
-      return finished.promise;
-    },
-  });
-  assert.deepEqual(await restorePendingTextDraft(input, undefined), { status: 'invalid-request' });
-  event.allowed = false;
-  await assert.rejects(restorePendingTextDraft(input), error => error === denied);
-  event.allowed = true;
-  const pending = restorePendingTextDraft(input);
-  await started.promise;
-  current = false;
-  finished.resolve({ status: 'restored', draft: 'private draft' });
-  assert.deepEqual(await pending, { status: 'locked' });
+test('conversation actions use the Main document lease and suppress revoked results', async () => {
+  const selection = { peerId: request.peerId, messageId: 'b'.repeat(64), token: 'c'.repeat(32) };
+  for (const [action, method, input] of [
+    ['friends-conversation-retry-text', 'retryText', selection],
+    [restoreDraftChannel, 'restorePendingTextDraft', { ...selection, draftToken: 'd'.repeat(32) }],
+    ['friends-conversation-mutate-text', 'mutateText', { ...selection, action: 'edit', text: 'synthetic change' }],
+    ['friends-conversation-set-pin', 'setSharedPin', { ...selection, direction: 'incoming', pinned: true }],
+    ['friends-conversation-read-pins', 'readSharedPins', { peerId: selection.peerId, token: selection.token, messages: [] }],
+    ['friends-conversation-list-pins', 'listSharedPins', { peerId: selection.peerId, token: selection.token, cursor: null }],
+  ]) {
+    let documentCurrent = false;
+    let historyCurrent = true;
+    let live;
+    let blocked;
+    const result = { status: 'ready', payload: 'synthetic protected result' };
+    const { event, denied, conversationAction } = fixture(undefined, () => historyCurrent, undefined, {
+      capture: () => ({ confirm: () => documentCurrent, notify: () => assert.fail('conversation actions use inline status') }),
+      [method](received, guard) {
+        assert.equal(received, input);
+        assert.equal(guard(), true);
+        live = guard;
+        return blocked?.promise ?? result;
+      },
+    });
+    assert.deepEqual(await conversationAction(action, input, undefined), { status: 'invalid-request' });
+    event.allowed = false;
+    await assert.rejects(conversationAction(action, input), error => error === denied);
+    event.allowed = true;
+    assert.deepEqual(await conversationAction(action, input), { status: 'locked' });
+    assert.equal(live, undefined);
+    documentCurrent = true;
+    assert.deepEqual(await conversationAction(action, input), result);
+    blocked = Promise.withResolvers();
+    const pending = conversationAction(action, input);
+    historyCurrent = false;
+    assert.equal(live(), false);
+    blocked.resolve(result);
+    assert.deepEqual(await pending, { status: 'locked' });
+  }
 });
 
 test('missing or extra history arguments never reach the private history service', async () => {

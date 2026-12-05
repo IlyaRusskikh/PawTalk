@@ -4834,49 +4834,26 @@ function registerFriendsHistoryIPC({ ipcMain, authorized, history, clipboard, ca
     authorized(event);
     return document.confirm() ? result : { status: 'locked' };
   });
-  ipcMain.handle('friends-conversation-retry-text', async (event, ...args) => {
-    authorized(event);
-    if (args.length !== 1) return { status: 'invalid-request' };
-    if (!captureAttachmentDocument) return { status: 'unavailable' };
-    let document;
-    try { document = captureAttachmentDocument(event); } catch { return { status: 'locked' }; }
-    const result = await history.retryText(args[0], document);
-    authorized(event);
-    return document() ? result : { status: 'locked' };
-  });
-  ipcMain.handle('friends-conversation-restore-pending-draft', async (event, ...args) => {
-    authorized(event);
-    if (args.length !== 1) return { status: 'invalid-request' };
-    if (!captureAttachmentDocument) return { status: 'unavailable' };
-    let document;
-    try { document = captureAttachmentDocument(event); } catch { return { status: 'locked' }; }
-    const result = await history.restorePendingTextDraft(args[0], document);
-    authorized(event);
-    return document() ? result : { status: 'locked' };
-  });
-  ipcMain.handle('friends-conversation-mutate-text', async (event, ...args) => {
-    authorized(event);
-    if (args.length !== 1) return { status: 'invalid-request' };
-    if (!captureAttachmentDocument) return { status: 'unavailable' };
-    let document;
-    try { document = captureAttachmentDocument(event); } catch { return { status: 'locked' }; }
-    const result = await history.mutateText(args[0], document);
-    authorized(event);
-    return document() ? result : { status: 'locked' };
-  });
   for (const [channel, method] of [
+    ['friends-conversation-retry-text', 'retryText'],
+    ['friends-conversation-restore-pending-draft', 'restorePendingTextDraft'],
+    ['friends-conversation-mutate-text', 'mutateText'],
     ['friends-conversation-set-pin', 'setSharedPin'], ['friends-conversation-read-pins', 'readSharedPins'],
     ['friends-conversation-list-pins', 'listSharedPins'],
   ]) {
     ipcMain.handle(channel, async (event, ...args) => {
       authorized(event);
       if (args.length !== 1) return { status: 'invalid-request' };
-      if (!captureAttachmentDocument) return { status: 'unavailable' };
-      let document;
-      try { document = captureAttachmentDocument(event); } catch { return { status: 'locked' }; }
-      const result = await history[method](args[0], document);
+      if (typeof captureAttachmentDocument !== 'function' || typeof history[method] !== 'function') return { status: 'unavailable' };
+      let confirm;
+      try { ({ confirm } = captureAttachmentDocument(event)); } catch { return { status: 'locked' }; }
+      if (typeof confirm !== 'function') return { status: 'locked' };
+      const mayReply = history.guardReply();
+      const live = () => mayReply() && confirm();
+      if (!live()) return { status: 'locked' };
+      const result = await history[method](args[0], live);
       authorized(event);
-      return document() ? result : { status: 'locked' };
+      return live() ? result : { status: 'locked' };
     });
   }
   for (const [channel, method, sendsText] of [
