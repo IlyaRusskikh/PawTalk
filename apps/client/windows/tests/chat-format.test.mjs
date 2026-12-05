@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { trimMessage } from '../src/trimMessage.ts';
-import { inlineMarkdown, messageMarkdown, messagePreview } from '../../../../shared/chat-format.mjs';
+import { inlineMarkdown, messageExcerpt, messageMarkdown, messagePreview } from '../../../../shared/chat-format.mjs';
 import { appendFriendsDraftLinkPreview, listFriendsDraftPreviewLinks, readFriendsDraftPreviewSuffix } from '../../../../shared/friends-link-preview.mjs';
 
 test('Friends link preview appends a single literal ordinary Markdown link without changing the existing draft', () => {
@@ -57,6 +57,15 @@ test('notification previews remove formatting, preserve literals and hide spoile
   assert.equal(messagePreview('\\*literal\\* `**code**`'),'*literal* **code**');
   assert.equal(messagePreview('before ||secret|| after','[spoiler]'),'before [spoiler] after');
   assert.equal(messagePreview('# Heading\n> Quote\n- Item\n```js\nconst x = 1;\n```'),'Heading Quote Item const x = 1;');
+});
+
+test('a source excerpt hides spoilers across its boundaries and retains literal code and escapes', () => {
+  const text = '# **before ||private 🐈|| after**\n`||inline||` \\||escaped\\||\n```\n||fenced||\n```';
+  const from = text.indexOf('private');
+  const to = text.indexOf('after') + 'after'.length;
+  assert.equal(messageExcerpt(text, from, to), '••• after');
+  assert.equal(messageExcerpt(text, 0, from + 1), '# **before •••');
+  assert.equal(messageExcerpt(text, 0, text.length), text.replace('||private 🐈||', '•••'));
 });
 
 test('Discord-style formatting preserves nested emphasis, escapes and literal code', () => {

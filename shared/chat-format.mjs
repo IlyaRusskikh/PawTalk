@@ -23,7 +23,7 @@ function literalText(text, mentions, offset) {
   return nodes;
 }
 
-export function inlineMarkdown(text, depth = 0, mentions, offset = 0) {
+export function inlineMarkdown(text, depth = 0, mentions, offset = 0, reportSpoiler) {
   if (depth > 12) return [text];
   const nodes = [];
   const add = value => { if (typeof value === 'string' && typeof nodes.at(-1) === 'string') nodes[nodes.length - 1] += value; else nodes.push(value); };
@@ -54,7 +54,9 @@ export function inlineMarkdown(text, depth = 0, mentions, offset = 0) {
       while (end >= 0 && text[end - 1] === '\\') end = text.indexOf(mark, end + mark.length);
       if (end <= i + mark.length) continue;
       if (mark === '**' || mark === '__') while (text[end + mark.length] === mark[0]) end++;
-      add({ type, children: inlineMarkdown(text.slice(i + mark.length, end), depth + 1, mentions, offset + i + mark.length) });
+      if (type === 'spoiler') reportSpoiler?.(offset + i, offset + end + mark.length);
+      add({ type, children: inlineMarkdown(text.slice(i + mark.length, end), depth + 1, mentions, offset + i + mark.length,
+        type === 'spoiler' ? undefined : reportSpoiler) });
       i = end + mark.length; matched = true; break;
     }
     if (!matched) add(text[i++]);
@@ -62,7 +64,7 @@ export function inlineMarkdown(text, depth = 0, mentions, offset = 0) {
   return nodes;
 }
 
-export function messageMarkdown(text, verifiedMentions) {
+export function messageMarkdown(text, verifiedMentions, reportSpoiler) {
   const lines = text.split('\n'), nodes = [];
   const mentions = verifiedMentions?.length ? new Map(verifiedMentions.map(span => [span.start, span])) : undefined;
   let cursor = 0;
@@ -84,7 +86,7 @@ export function messageMarkdown(text, verifiedMentions) {
         const trimmed = row.trim();
         let cellOffset = rowOffset + row.length - row.trimStart().length + Number(trimmed.startsWith('|'));
         return trimmed.replace(/^\||\|$/g, '').split('|').map(cell => {
-          const children = inlineMarkdown(cell.trim(), 0, mentions, cellOffset + cell.length - cell.trimStart().length);
+          const children = inlineMarkdown(cell.trim(), 0, mentions, cellOffset + cell.length - cell.trimStart().length, reportSpoiler);
           cellOffset += cell.length + 1;
           return { type: 'cell', children };
         });
@@ -102,7 +104,7 @@ export function messageMarkdown(text, verifiedMentions) {
     const list = line.match(/^([-*]|\d+\.)\s+(.+)$/);
     const body = heading?.[2] ?? quote?.[1] ?? list?.[2] ?? line;
     nodes.push({ type: heading ? 'heading' : quote ? 'quote' : list ? 'item' : 'line', level: heading?.[1].length, marker: list?.[1],
-      children: inlineMarkdown(body, 0, mentions, offsets[i] + line.length - body.length) });
+      children: inlineMarkdown(body, 0, mentions, offsets[i] + line.length - body.length, reportSpoiler) });
   }
   return nodes;
 }
@@ -113,4 +115,18 @@ export function messagePreview(text, spoiler = '•••') {
   const flatten = nodes => nodes.map(node => typeof node === 'string' ? node :
     node.type === 'spoiler' ? spoiler : node.children ? flatten(node.children) : node.text || '').join('');
   return messageMarkdown(text).map(node => flatten([node])).join(' ').replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ').replace(/\s+/g, ' ').trim();
+}
+
+// Project the selected source span without revealing spoilers that cross its edges.
+export function messageExcerpt(text, from, to) {
+  if (!text.includes('||')) return text.slice(from, to);
+  let cursor = from;
+  let excerpt = '';
+  messageMarkdown(text, undefined, (start, end) => {
+    if (end <= from || start >= to) return;
+    if (start > cursor) excerpt += text.slice(cursor, start);
+    excerpt += '•••';
+    cursor = end;
+  });
+  return excerpt + (cursor < to ? text.slice(cursor, to) : '');
 }

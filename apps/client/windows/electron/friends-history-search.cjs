@@ -1,5 +1,7 @@
 'use strict';
 
+const { messageExcerpt } = require('../../../../shared/chat-format.mjs');
+
 const maxQueryUnits = 160;
 const maxSnippetPoints = 200;
 const maxResults = 20;
@@ -50,29 +52,34 @@ function firstHttpLink(text) {
   return null;
 }
 
-function clipPoints(points, start, end) {
-  if (points.length <= maxSnippetPoints) return points.join('');
+const literalExcerpt = (text, from, to) => text.slice(from, to);
+
+function clipPoints(text, points, start, end, excerpt) {
+  if (points.length <= maxSnippetPoints) return excerpt(text, 0, text.length);
   const context = Math.min(60, Math.max(0, maxSnippetPoints - (end - start)));
   const from = Math.min(Math.max(0, start - context), points.length - maxSnippetPoints);
   const to = from + maxSnippetPoints;
-  return (from > 0 ? '…' : '') + points.slice(from, to).join('') + (to < points.length ? '…' : '');
+  const fromUnit = points.slice(0, from).join('').length;
+  const toUnit = fromUnit + points.slice(from, to).join('').length;
+  const visible = Array.from(excerpt(text, fromUnit, toUnit)).slice(0, maxSnippetPoints).join('');
+  return (from > 0 ? '…' : '') + visible + (to < points.length ? '…' : '');
 }
 
-function filterSnippet(text, link) {
-  if (text.length <= maxSnippetPoints) return text;
-  if (!link) return clipPoints(Array.from(text), 0, 0);
+function filterSnippet(text, link, excerpt) {
+  if (text.length <= maxSnippetPoints) return excerpt(text, 0, text.length);
+  if (!link) return clipPoints(text, Array.from(text), 0, 0, excerpt);
   const start = Array.from(text.slice(0, link.index)).length;
   const length = Array.from(text.slice(link.index, link.index + link.length)).length;
-  return clipPoints(Array.from(text), start, start + length);
+  return clipPoints(text, Array.from(text), start, start + length, excerpt);
 }
 
-function matchSnippet(text, query) {
+function matchSnippet(text, query, excerpt) {
   const normalized = text.normalize('NFC');
   const match = normalized.toLowerCase().indexOf(query);
   if (match < 0) return null;
-  if (normalized.length <= maxSnippetPoints) return normalized;
+  if (normalized.length <= maxSnippetPoints) return excerpt(normalized, 0, normalized.length);
   const points = Array.from(normalized);
-  if (points.length <= maxSnippetPoints) return normalized;
+  if (points.length <= maxSnippetPoints) return excerpt(normalized, 0, normalized.length);
 
   // Case conversion can expand a single code point, for example capital dotted I.
   // Use folded offsets to locate the matching span in the actual text.
@@ -86,7 +93,7 @@ function matchSnippet(text, query) {
     if (offset <= match) start++;
     end++;
   }
-  return clipPoints(points, start, end);
+  return clipPoints(normalized, points, start, end, excerpt);
 }
 
 async function scanHistory({ localProfileId, peerId, query, filters, cursor, mayRead, listPeers, readHistory, readCaption }) {
@@ -104,10 +111,10 @@ async function scanHistory({ localProfileId, peerId, query, filters, cursor, may
   const items = [];
   let peerPages = 0;
   let historyPages = 0;
-  function searchText(text) {
+  function searchText(text, excerpt) {
     const link = filters.linksOnly ? firstHttpLink(text) : null;
     if (filters.linksOnly && !link) return null;
-    return query ? matchSnippet(text, query) : filterSnippet(text, link);
+    return query ? matchSnippet(text, query, excerpt) : filterSnippet(text, link, excerpt);
   }
   while (items.length < maxResults && historyPages < maxHistoryPages) {
     if (!mayRead()) return null;
@@ -139,11 +146,11 @@ async function scanHistory({ localProfileId, peerId, query, filters, cursor, may
       const timestamp = outgoing ? sentAtMs : receivedAtMs;
       if ((filters.fromMs !== null && (timestamp === undefined || timestamp < filters.fromMs)) ||
           (filters.toMs !== null && (timestamp === undefined || timestamp >= filters.toMs))) continue;
-      let snippet = searchText(text);
+      let snippet = searchText(text, attachment ? literalExcerpt : messageExcerpt);
       if (snippet === null && readCaption && (attachment?.kind === 'image' || attachment?.kind === 'video')) {
         const caption = await readCaption(position.peerId, row);
         if (!mayRead()) return null;
-        if (caption) snippet = searchText(caption);
+        if (caption) snippet = searchText(caption, messageExcerpt);
       }
       if (snippet === null) continue;
       const hit = { peerId: position.peerId, messageId, sequence, text: snippet };

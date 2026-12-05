@@ -61,6 +61,33 @@ test('sender filter uses the trusted profile and preserves an addressed conversa
     filters: { ...defaultFilters, incomingOnly: true } })).items, [{ ...incoming, peerId: peer }]);
 });
 
+test('protected search matches original spoilers but never includes their text in excerpts', async t => {
+  const hiddenLink = 'https://pawtalk.invalid/hidden';
+  const ordinary = { ...incoming, text: 'Public words ||private ' + hiddenLink + ' || at end' };
+  const secret = '🦊'.repeat(250) + ' unique hidden match ' + '🦝'.repeat(250);
+  const extended = { ...outgoing, text: 'Older ||' + secret + '|| visible outcome' };
+  const filename = '||literal||.zip';
+  const file = { ...outgoing, messageId: id('3'), text: filename,
+    attachment: { name: filename, bytes: 15, mediaType: 'application/zip', kind: 'file' } };
+  const { service } = setup(t, new Map([[peer, [ordinary, extended, file]]]));
+  const search = (query, filters = {}) => service.search({ peerId: peer, query, cursor: null,
+    filters: { ...defaultFilters, ...filters } });
+
+  for (const [query, filters] of [['public', {}], ['private', {}], ['', { linksOnly: true }]]) {
+    assert.deepEqual((await search(query, filters)).items, [{ ...incoming, peerId: peer, text: 'Public words ••• at end' }]);
+  }
+  for (const query of ['unique hidden match', 'visible outcome', 'older']) {
+    const [hit, ...others] = (await search(query)).items;
+    assert.deepEqual({ ...hit, text: undefined }, { ...extended, peerId: peer, text: undefined });
+    assert.equal(others.length, 0);
+    assert.ok(hit.text.includes('•••'));
+    assert.doesNotMatch(hit.text, /hidden|🦊|🦝/u);
+    assert.ok(Array.from(hit.text).length <= 202);
+    if (query === 'visible outcome') assert.ok(hit.text.includes(query));
+  }
+  assert.deepEqual((await search('literal')).items.map(item => [item.messageId, item.text]), [[file.messageId, filename]]);
+});
+
 test('sender selection belongs to the opaque cursor and rejects mixed legacy filters', async t => {
   const outgoingRows = Array.from({ length: 21 }, (_, i) => ({ ...outgoing, messageId: i.toString(16).padStart(64, '0') }));
   const { service } = setup(t, new Map([[peer, outgoingRows]]));
@@ -135,12 +162,14 @@ test('gallery caption search uses the exact protected lead row and retains filen
 });
 
 test('search includes an imported protected gallery caption in the incoming lead row', async t => {
-  const caption = 'Imported gallery caption';
+  const caption = 'Imported gallery caption ||hidden note||';
   const row = { ...incoming, text: 'Archive.png', historyImported: true,
     attachment: { name: 'Archive.png', bytes: 10, mediaType: 'image/png', kind: 'image' },
     attachmentGroup: { groupId: id('e'), index: 0, count: 2, caption } };
   const { service } = setup(t, new Map([[peer, [row]]]));
-  const page = await service.search({ peerId: peer, query: 'gallery caption', cursor: null,
-    filters: { ...defaultFilters, senderId: peer, attachmentKind: 'image' } });
-  assert.deepEqual(page, { status: 'ready', items: [{ ...incoming, text: caption, peerId: peer }], nextCursor: null });
+  for (const query of ['gallery caption', 'hidden note']) {
+    const page = await service.search({ peerId: peer, query, cursor: null,
+      filters: { ...defaultFilters, senderId: peer, attachmentKind: 'image' } });
+    assert.deepEqual(page, { status: 'ready', items: [{ ...incoming, text: 'Imported gallery caption •••', peerId: peer }], nextCursor: null });
+  }
 });

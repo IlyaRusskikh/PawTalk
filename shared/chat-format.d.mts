@@ -2,3 +2,4 @@ export type MarkdownNode = string | { type: string; text?: string; url?: string;
 export function inlineMarkdown(text: string, depth?: number): MarkdownNode[];
 export function messageMarkdown(text: string, verifiedMentions?: readonly { start: number; end: number; color?: string }[]): MarkdownNode[];
 export function messagePreview(text: string, spoiler?: string): string;
+export function messageExcerpt(text: string, from: number, to: number): string;
