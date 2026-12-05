@@ -281,11 +281,15 @@ After the live notification target passes the protected history check, Paw opens
 
 Separate native Windows Electron and Go HTTPS runs verified notification policy against protected SQLCipher history and delivery of read receipts using libsignal. These runs used fixture authorizations over loopback.
 
+An isolated native Windows Electron 45.2.1 process confirmed the inline reply property and the global activation callback without displaying a notification. Paw currently opens and marks a live notification through protected session checks. The OS reply input, installed Action Center activation and cold start require a separate native qualification before a reply can reach the protected send queue. [Electron Notification API for the pinned version](https://github.com/electron/electron/blob/v45.2.1/docs/api/notification.md#event-reply-macos-windows)
+
 A notification for an already open conversation refreshes the newest page if the incoming row has yet to reach the live timeline. The Chromium fixture covers this ordering with no older cursor available.
 
 ## Starting and restoring Relay v2 through systemd
 
 With the Manager at `0d4fab1a`, a disposable Debian WSL2 guest ran the stock `pawtalk-relay-authority.service` under systemd with a private Docker engine. A locally signed test image supplied the qualified v2 server owner. Systemd confirmed `Type=notify` readiness and the Manager independently observed the running authority. Two Friends devices associated with one protected Community exchanged an addressed test envelope after bilateral consent. Stopping the service denied the existing Relay sessions while Community stayed on the same container and TLS identity. A new systemd invocation reopened the same generation and returned identical envelope bytes at the original JetStream sequence. The terminal checkpoint retired the writer. Selecting a detached restore volume preserved protected Community and refused Relay startup in quarantine. The run used loopback, fixture credentials and synthetic envelope bytes. Stock image qualification, authenticated v3 startup after reset, and physical power-loss acceptance remain open.
+
+On `7637d683`, a separate disposable Debian WSL2 guest installed the locally signed Manager package with its normal systemd configuration. The unchanged health timer triggered its service. The service exited with status `0` and recorded `healthy`. The opt-out update timer remained disabled and its service did not run. The same protected API 3 Community container, installed selection and TLS pin survived the check. The Relay endpoint remained closed. This verifies scheduled health checks for the packaged Manager against the isolated test Server.
 
 ## Opening an original from the shared pins list
 
