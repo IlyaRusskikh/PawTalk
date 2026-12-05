@@ -44,7 +44,10 @@ installed_state = dict(project=scope['project'], image=release.IMAGE + '@' + ima
                        volume=volume, identity='synthetic Community room')
 if restore_operation:
     installed_state['relayRoomRestoreOperation'] = restore_operation
-save(manager.state_file, installed_state)
+# Provision the original installation before introducing any restore evidence.
+initial_installation = dict(installed_state, volume=scope['project'])
+initial_installation.pop('relayRoomRestoreOperation', None)
+save(manager.state_file, initial_installation)
 
 def exchange_worker(config, manager_drive=None):
     env = dict(os.environ, PAWTALK_DATA_DIR=fixture['room'], PAWTALK_TEST_RELAY_RESET_WORKER='1')
@@ -194,6 +197,8 @@ with patch.object(controller, 'admin', return_value=True), patch.object(
         authority._provision_locked(installed, base['previousGeneration'], 2, fixture['previousHead'],
                                     relay_id=base['previousRelayId'])
         authority._quarantine_restore_locked()
+        if restore_operation:
+            save(manager.state_file, installed_state)
     if fixture.get('managed'):
         run_managed_reset()
     else:
