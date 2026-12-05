@@ -22,14 +22,17 @@ test('Friends link preview appends a single literal ordinary Markdown link witho
   assert.equal(appendFriendsDraftLinkPreview(draft, href, { href: 'https://other.test/', title: 'Wrong URL' }), null);
 });
 
-test('Friends preview selection omits hidden, code, and unsupported links and refuses ambiguous drafts', () => {
+test('Friends preview selection omits hidden, code, and unsupported links and honors the explicit draft URL', () => {
   const href = 'https://preview-fixture.pawtalk.com/page';
   assert.deepEqual(listFriendsDraftPreviewLinks('||' + href + '||\n`' + href + '`\n```\n' + href + '\n```'), []);
   assert.deepEqual(listFriendsDraftPreviewLinks('http://fixture.pawtalk.com/page https://fixture.pawtalk.com:444/page'), []);
   assert.deepEqual(listFriendsDraftPreviewLinks('https://localhost/a https://127.0.0.1/a https://[::1]/a https://node.internal/a https://example.com'), []);
-  const draft = href + ' https://other-fixture.pawtalk.com/page';
-  assert.equal(listFriendsDraftPreviewLinks(draft).length, 2);
-  assert.equal(appendFriendsDraftLinkPreview(draft, href, { href, title: 'Ambiguous' }), null);
+  const second = 'https://other-fixture.pawtalk.com/page';
+  const draft = href + ' ' + second;
+  assert.deepEqual(listFriendsDraftPreviewLinks(draft), [href, second]);
+  assert.equal(appendFriendsDraftLinkPreview(draft, second, { href: second, title: 'Selected' }),
+    draft + '\n\n> [Selected — other-fixture.pawtalk.com](' + second + ')');
+  assert.equal(appendFriendsDraftLinkPreview(draft, second, { href, title: 'Wrong URL' }), null);
 });
 
 test('outgoing messages trim outer whitespace and keep at most three consecutive line breaks', () => {

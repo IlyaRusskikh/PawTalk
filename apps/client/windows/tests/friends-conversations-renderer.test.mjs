@@ -6248,10 +6248,18 @@ async function runFriendsLinkPreviewActions() {
     edit(hiddenLink);
     (await save(3, hiddenLink)).resolve({ status:'saved' });
     await until(() => field().value === hiddenLink && !add(), 'Code block URL got a network preparation control');
-    const multiple = initial + ' and https://other-preview-fixture.pawtalk.com/another';
+    const secondHref = 'https://other-preview-fixture.pawtalk.com/another';
+    const multiple = initial + ' and ' + secondHref;
     edit(multiple);
     (await save(4, multiple)).resolve({ status:'saved' });
-    await until(() => field().value === multiple && !add(), 'A draft with distinct HTTPS links offered preparation');
+    const select = await until(() => host.querySelector('select[aria-label="Ссылка для предпросмотра"]'),
+      'A draft with distinct HTTPS links lacked the preview selector');
+    check(field().value === multiple && select.value === '' && !add() && preparations.length === 1,
+      'A multi-link draft implicitly selected or requested a URL');
+    select.value = secondHref;
+    select.dispatchEvent(new Event('change', { bubbles:true }));
+    await until(add, 'Choosing the second link did not expose explicit preparation');
+    check(preparations.length === 1, 'Selecting a link performed a lookup without confirmation');
 
     const newText = 'Uncommitted but eligible ' + href;
     edit(newText);
@@ -6293,6 +6301,19 @@ async function runFriendsLinkPreviewActions() {
     (await save(7, latest)).resolve({ status:'saved' });
     await until(() => field().value === latest && add(), 'Reopening and removing did not preserve the body');
     check(preparations.length === 4, 'Reopening a saved preview started another lookup');
+
+    edit(multiple);
+    (await save(8, multiple)).resolve({ status:'saved' });
+    const reopenedSelect = await until(() => host.querySelector('select[aria-label="Ссылка для предпросмотра"]'),
+      'Reopened multi-link draft lost the preview selector');
+    check(reopenedSelect.value === '' && !add(), 'A previous draft retained an approved URL selection');
+    reopenedSelect.value = secondHref;
+    reopenedSelect.dispatchEvent(new Event('change', { bubbles:true }));
+    (await until(add, 'Selected URL could not be confirmed')).click();
+    const secondSuffix = String.fromCharCode(10, 10) + '> [Second title — other-preview-fixture.pawtalk.com](' + secondHref + ')';
+    (await prepare(4, multiple, secondHref)).resolve({ status:'ready', text:multiple + secondSuffix });
+    (await save(9, multiple + secondSuffix)).resolve({ status:'saved' });
+    await until(() => remove() && field().value === multiple + secondSuffix, 'The selected second preview was not saved');
   } finally {
     flushSync(() => renderer.unmount());
     window.desktop = originalDesktop;

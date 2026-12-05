@@ -83,6 +83,7 @@ export function FriendsDraftEditor({ peerId, token, initialText, save, send, sen
   const [showPreview, setShowPreview] = useState(false);
   const [linkPreviewStatus, setLinkPreviewStatus] = useState<'idle' | 'checking' | 'added' | 'failed'>('idle');
   const [linkPreviewSuffix, setLinkPreviewSuffix] = useState(() => readFriendsDraftPreviewSuffix(initialText));
+  const [selectedPreview, setSelectedPreview] = useState<{ text: string; href: string }>();
   const linkPreviewRequest = useRef<object>(undefined);
   const [alternateChoice, setAlternateChoice] = useState<FriendsAddressedSendTarget>();
   const alternateButton = useRef<HTMLButtonElement>(null);
@@ -122,11 +123,14 @@ export function FriendsDraftEditor({ peerId, token, initialText, save, send, sen
   const recording = canRecord && !!voice && voice.peerId === peerId && voice.attachmentToken === attachmentToken;
   const canSendAlternate = canSend && !!alternateSend && !reply && !galleryBlocksText;
   const showAlternateConfirm = canSendAlternate && alternateChoice !== undefined && alternateSend?.targets.includes(alternateChoice);
-  const previewHref = useMemo(() => {
-    if (!prepareLinkPreview || linkPreviewSuffix || reply || recording || galleryBlocksText) return;
-    const links = listFriendsDraftPreviewLinks(text);
-    if (links.length === 1) return links[0];
+  const previewLinks = useMemo(() => {
+    if (!prepareLinkPreview || linkPreviewSuffix || reply || recording || galleryBlocksText) return [];
+    return listFriendsDraftPreviewLinks(text);
   }, [prepareLinkPreview, linkPreviewSuffix, reply, recording, text, galleryBlocksText]);
+  const previewHref = previewLinks.length === 1 ? previewLinks[0] :
+    selectedPreview?.text === text && previewLinks.includes(selectedPreview.href) ? selectedPreview.href : undefined;
+  const choosingPreview = previewLinks.length > 1;
+  const previewBusy = linkPreviewStatus === 'checking' || sendStatus === 'sending' || attachmentStatus === 'selecting';
 
   const readGallery = gallery?.get;
   const watchGallery = gallery?.onChanged;
@@ -242,6 +246,7 @@ export function FriendsDraftEditor({ peerId, token, initialText, save, send, sen
     generation.current++;
     scope.current++;
     linkPreviewRequest.current = undefined;
+    setSelectedPreview(undefined);
     setLinkPreviewStatus('idle');
     persistedDraft.current = initialText === text ? { token, value: draft.current } : undefined;
     if (initialText === text) setLinkPreviewSuffix(readFriendsDraftPreviewSuffix(initialText));
@@ -344,6 +349,7 @@ export function FriendsDraftEditor({ peerId, token, initialText, save, send, sen
     if (!linkPreviewSuffix || !current.endsWith(linkPreviewSuffix) || sendPending.current ||
         !active.current || document.hidden || !document.hasFocus()) return;
     setLinkPreviewSuffix(undefined);
+    setSelectedPreview(undefined);
     setLinkPreviewStatus('idle');
     if (showPreview) previewButton.current?.focus();
     else input.current?.focus();
@@ -677,12 +683,18 @@ export function FriendsDraftEditor({ peerId, token, initialText, save, send, sen
           }}/>
       </div>
     </div>
-    {!recording && (previewHref || linkPreviewSuffix) && <div className="friends-draft-send-actions">
+    {!recording && (previewLinks.length > 0 || linkPreviewSuffix) && <div className="friends-draft-send-actions">
+      {choosingPreview && <select className="friends-link-preview-choice" dir="ltr"
+        aria-label={t('Ссылка для предпросмотра')} disabled={previewBusy} value={previewHref ?? ''}
+        onChange={event => setSelectedPreview({ text, href: event.currentTarget.value })}>
+        <option value="">{t('Выберите ссылку')}</option>
+        {previewLinks.map(href => <option key={href} value={href}>{href}</option>)}
+      </select>}
       {linkPreviewSuffix
         ? <Button type="button" disabled={sendStatus === 'sending'} onClick={removeLinkPreview}>
           {t('Удалить предпросмотр ссылки')}
         </Button>
-        : <Button type="button" disabled={linkPreviewStatus === 'checking' || sendStatus === 'sending' || attachmentStatus === 'selecting'}
+        : <Button type="button" disabled={!previewHref || previewBusy}
           onClick={() => void requestLinkPreview()}>{t('Добавить предпросмотр ссылки')}</Button>}
     </div>}
     {linkPreviewStatus === 'checking' && <p role="status">{t('Проверяем ссылку…')}</p>}

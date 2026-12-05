@@ -188,6 +188,7 @@
 .friends-conversations-unread { border-top: 1px solid var(--accent); color: var(--accent); margin-bottom: 8px; padding-top: 4px; font-weight: 600; }
 .friends-draft-editor { margin-block-start: 20px; }
 .friends-draft-send-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
+.friends-link-preview-choice { min-width: 0; max-width: 100%; }
 .friends-relay-nodes { display: grid; gap: 12px; }
 .friends-relay-nodes > .modal-actions { flex-wrap: wrap; margin-top: 0; }
 .friends-relay-overview { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 12px; }

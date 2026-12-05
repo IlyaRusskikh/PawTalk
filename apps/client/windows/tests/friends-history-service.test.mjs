@@ -2103,7 +2103,7 @@ test('one saved active Friends draft can prepare a literal link quote and editin
   });
   const service = setup.start(undefined, undefined, undefined, undefined, undefined, fetchLinkPreview);
   const view = await service.conversation({ peerId: contact.id });
-  const draft = { peerId: contact.id, token: view.draftToken, text: 'Read ' + href };
+  const draft = { peerId: contact.id, token: view.draftToken, text: 'Read https://other-preview-fixture.pawtalk.com/page or ' + href };
   const request = { ...draft, href };
   assert.deepEqual(await service.prepareLinkPreview(request, () => true), { status: 'unavailable' });
   assert.equal(fetchLinkPreview.mock.callCount(), 0, 'the URL must be in the actual saved draft');

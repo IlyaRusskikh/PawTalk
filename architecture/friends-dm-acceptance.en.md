@@ -257,6 +257,10 @@ On `a6c1441a`, two Windows clients retained their protected voice session and th
 
 On `f0983a72`, the same co-resident setup used persistent Relay with file-backed JetStream. During six seconds of injected pressure it rejected 12 new attachment reservations and returned the exact bytes for 12 reads of a previously accepted envelope. A new reservation succeeded after recovery. LiveKit decoded 134 synthetic video frames on the same protected track during pressure and recovery, with no signaling reconnect. The run used production handlers on loopback with fixture authority. Sustained hardware load, physical media and wide-area network acceptance remain open.
 
+## Explicit selection in a draft with several links
+
+When a Friends text draft contains several eligible HTTPS links, Paw lets the author choose one. Selecting it leaves the network idle until the author activates Add link preview. The main process requires the exact selected URL in the current saved draft. The preview remains a single ordinary Markdown quote in the encrypted text message. Chromium verified the chooser and exact saved draft through test IPC. Local TLS and protected history tests covered the existing fetch constraints and selected URL validation. Earlier native mixed-version testing covered an unchanged encrypted payload with a single draft link.
+
 ## Opening a Friends notification in the active Windows client
 
 After the live notification target passes the protected history check, Paw opens the addressed incoming message. It can read up to four additional local history pages, reuses the loaded conversation when available and preserves its draft. An outgoing row with the same ID cannot take focus. Clearing protected history or losing authorized foreground invalidates the lookup. The Windows taskbar description uses the same `99+` display threshold as the overlay icon. The renderer fixture covers live activation and late results through test IPC. Installed Action Center activation and operating-system notification policy require a separate interactive Windows session.

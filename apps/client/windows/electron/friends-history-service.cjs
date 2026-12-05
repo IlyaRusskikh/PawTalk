@@ -246,8 +246,7 @@ function readLinkPreviewRequest(input) {
   const { peerId, token, text, href } = input;
   const draft = readDraftRequest({ peerId, token, text });
   if (!draft || typeof href !== 'string' || href.length > 2048) return null;
-  const urls = listFriendsDraftPreviewLinks(text);
-  return urls.length === 1 && urls[0] === href ? { ...draft, href } : null;
+  return listFriendsDraftPreviewLinks(text).includes(href) ? { ...draft, href } : null;
 }
 
 function readSendRequest(request) {

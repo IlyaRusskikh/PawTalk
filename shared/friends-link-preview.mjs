@@ -56,8 +56,7 @@ export function readFriendsDraftPreviewSuffix(draft) {
 }
 
 export function appendFriendsDraftLinkPreview(draft, selected, preview) {
-  const links = listFriendsDraftPreviewLinks(draft);
-  if (links.length !== 1 || links[0] !== selected) return null;
+  if (!listFriendsDraftPreviewLinks(draft).includes(selected)) return null;
   const url = previewURL(selected);
   if (!url || preview?.href !== url.href || typeof preview.title !== 'string' || preview.title.length > titleLimit) return null;
   const title = preview.title.normalize('NFC').replace(/[\p{C}\p{Z}]/gu, ' ').replace(/\s+/gu, ' ').trim()
