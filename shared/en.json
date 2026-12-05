@@ -1384,6 +1384,8 @@
   "Текущий маршрут": "Current route",
   "Основной маршрут": "Primary route",
   "Резервный маршрут": "Backup route",
+  "Не подтверждён": "Unconfirmed",
+  "Резерв разрешён для новых текстовых сообщений. Измерения относятся к текущему маршруту.": "The backup is authorized for new text messages. Measurements apply to the current route.",
   "Доступность Relay": "Relay availability",
   "Не настроен": "Not configured",
   "Не проверен": "Not checked",

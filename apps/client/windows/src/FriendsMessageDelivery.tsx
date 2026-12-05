@@ -35,13 +35,14 @@ export function FriendsRelayDiagnosticsDialog({ result, onRefresh, onClose }: {
       {result?.status === 'ready' && <>
         <dl className="friends-relay-diagnostics">
           <div><dt>{t('Текущий маршрут')}</dt><dd>{result.currentRoute ? <bdi>{result.currentRoute}</bdi> : t('Не настроен')}</dd></div>
-          <div><dt>{t('Резервный маршрут')}</dt><dd>{result.backupRoute ? <bdi>{result.backupRoute}</bdi> : t('Не настроен')}</dd></div>
+          <div><dt>{t('Резервный маршрут')}</dt><dd>{result.backupRoute ? <bdi>{result.backupRoute}</bdi> : t('Не подтверждён')}</dd></div>
           <div><dt>{t('Доступность Relay')}</dt><dd>{t(relayAvailability[result.availability] ?? 'Не проверен')}</dd></div>
           <div><dt>{t('Время ответа Relay')}</dt><dd>{result.roundTripMs === null
             ? t('Не измерено') : t('{0} мс', numbers.format(result.roundTripMs))}</dd></div>
           <div><dt>{t('Тексты в ожидании')}</dt><dd>{numbers.format(result.pendingTexts)}</dd></div>
           <div><dt>{t('Подготовленные пакеты для устройств')}</dt><dd>{numbers.format(result.preparedPackets)}</dd></div>
         </dl>
+        {result.backupRoute && <p>{t('Резерв разрешён для новых текстовых сообщений. Измерения относятся к текущему маршруту.')}</p>}
         {result.issue && relayIssues[result.issue] && <p role="status">{t(relayIssues[result.issue])}</p>}
       </>}
     </div>

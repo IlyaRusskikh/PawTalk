@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { generateKeyPairSync } from 'node:crypto';
 import test from 'node:test';
 import diagnostics from '../electron/friends-relay-diagnostics.cjs';
+import standbyText from '../electron/friends-relay-standby-text.cjs';
 import pairs from '../electron/friends-pair-store.cjs';
 import roots from '../electron/friends-root-public.cjs';
 import choices from '../electron/friends-relay-selections.cjs';
@@ -141,4 +142,76 @@ test('Relay diagnostics time only the guarded lookup and withhold a result after
   denied = false;
   invalidateSelection = true;
   assert.equal(await inspect(exactInput), null);
+});
+
+test('Relay diagnostics show only the locally authorized standby text route for the current friend', async () => {
+  const setup = await fixture();
+  await setup.select();
+  const backup = { ...route, origin: 'https://backup.pawtalk.net', relayId: id('a'), generationId: id('b') };
+  const approved = { route: backup, expiresAtMs: now + 100, localDeviceId: deviceId, deviceId: id('7'), digest };
+  let offered = approved;
+  let lookups = 0;
+  let duringLookup;
+  const inspect = diagnostics.createFriendsRelayDiagnostics({ ...setup.options,
+    async listStandbyTarget(input, verifyPrimary) {
+      lookups++;
+      assert.deepEqual({ ...input, requireCurrent: setup.input.requireCurrent }, setup.input);
+      assert.equal(input.requireCurrent(), true);
+      if (duringLookup) await duringLookup();
+      return await input.storage.transaction(verifyPrimary) ? offered : null;
+    } });
+  const ready = await inspect(setup.input);
+  assert.equal(ready.currentRoute, route.origin);
+  assert.equal(ready.backupRoute, backup.origin);
+  assert.equal(ready.availability, 'unverified');
+  assert.equal(ready.roundTripMs, null);
+  assert.equal(await inspect({ ...setup.input, expectedRoute: route }), null);
+  assert.equal(lookups, 1, 'pinned primary route probes do not inspect the standby');
+  for (const invalid of [null, { ...approved, expiresAtMs: now }, { ...approved, localDeviceId: id('0') },
+    { ...approved, route: { ...backup, origin: route.origin } }, { ...approved, route: { ...backup, tlsFingerprint: 'bad' } }]) {
+    offered = invalid;
+    assert.equal((await inspect(setup.input)).backupRoute, null);
+  }
+  duringLookup = async () => { throw new Error('standby read failed'); };
+  assert.equal((await inspect(setup.input)).backupRoute, null);
+  offered = approved;
+  duringLookup = setup.deselect;
+  assert.equal(await inspect(setup.input), null, 'the old route cannot be reported after a concurrent selection change');
+});
+
+test('primary evidence and signed standby are verified in the same local transaction', async () => {
+  const setup = await fixture();
+  const { profileId, peerId, friendSinceMs, pairRevision, signal } = setup.input;
+  const backup = { ...route, origin: 'https://backup.pawtalk.net' };
+  let active = true;
+  let observedPrimary;
+  const lease = {
+    route: backup, expiresAtMs: now + 100, routeBinding: { digest }, signal,
+    requireCurrent: () => true, withCurrent: work => work(),
+    carrier: { context: { localProfileId: profileId, localDeviceId: deviceId, peerProfileId: peerId,
+      peerDeviceId: id('7'), friendSinceMs, pairRevision }, peerDevice: { deviceId: id('7') }, peerDeviceCount: 1 },
+    async verify(tx) {
+      if (observedPrimary) assert.equal(tx, observedPrimary, 'standby must use the exact primary transaction');
+      return active;
+    },
+  };
+  const provider = standbyText.createFriendsRelayStandbyText({ candidateConsent: {
+    async listAnchors() { return [{ peerId, peerDeviceId: id('7'), digest, route: backup }]; },
+    async withActiveScope(_input, work) { return work(lease); },
+    withActiveMailbox() { assert.fail('receiver diagnostics must not dial the standby'); },
+  }, devices: setup.options.devices, supportsPeer: () => true,
+  async prepareCapability(scope) {
+    assert.equal(scope.localOnly, true);
+    return { expiresAtMs: now + 100, async verify(tx) { assert.equal(tx, observedPrimary); return true; } };
+  }, clock: () => now });
+  const target = await provider.listSendTarget(setup.input, async tx => {
+    observedPrimary = tx;
+    return true;
+  });
+  assert.equal(target.route.origin, backup.origin);
+  assert.equal(await provider.listSendTarget(setup.input, async tx => {
+    observedPrimary = tx;
+    active = false;
+    return true;
+  }), null, 'the primary check cannot admit a retired standby');
 });

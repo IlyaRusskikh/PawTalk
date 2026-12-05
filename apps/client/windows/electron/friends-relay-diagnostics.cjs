@@ -5,6 +5,7 @@ const { readFriendsRelaySelectionFromTransaction } = require('./friends-relay-se
 const { listFriendsDirectRoutesFromTransaction, readFriendsDirectRouteFromTransaction } = require('./friends-consent-revocations.cjs');
 const { listPendingFriendsTextFromTransaction } = require('./friends-pending-text.cjs');
 const { countPendingOutgoingDMTextFromTransaction } = require('./dm-outgoing-text.cjs');
+const { readProposedRelayRoute } = require('./dm-relay-route-proposal.cjs');
 
 const routeFields = ['origin', 'relayId', 'generationId', 'tlsFingerprint'];
 const probeTimeoutMs = 4000;
@@ -23,7 +24,7 @@ async function isFriendsRelaySelectionMissing(tx, { device, profileId, peerId, r
   return requireCurrent() && selected.route === null;
 }
 
-function createFriendsRelayDiagnostics({ devices, consent, clock = Date.now, elapsedTime = () => performance.now() }) {
+function createFriendsRelayDiagnostics({ devices, consent, listStandbyTarget, clock = Date.now, elapsedTime = () => performance.now() }) {
   return async ({ storage, profileId, peerId, friendSinceMs, pairRevision, expectedRoute, signal, requireCurrent }) => {
     const live = () => !signal.aborted && requireCurrent() === true;
     if (!live() || (expectedRoute && typeof consent?.authorize !== 'function')) return null;
@@ -68,6 +69,25 @@ function createFriendsRelayDiagnostics({ devices, consent, clock = Date.now, ela
       const latest = await readSelection(tx);
       return live() && selected.revision === latest.revision && sameRoute(selected.route, latest.route);
     };
+    async function present(result, verify = selectionCurrent) {
+      if (expectedRoute || typeof listStandbyTarget !== 'function') return live() ? result : null;
+      if (!live()) return null;
+      // The standby provider checks a local, exact text capability. This is
+      // neither a network probe nor permission to reuse a primary packet on B.
+      let target;
+      try {
+        target = await listStandbyTarget({ storage, profileId, peerId, friendSinceMs, pairRevision, signal, requireCurrent: live }, verify);
+      } catch {
+        // A standby read can fail independently of the primary observation.
+      }
+      if (!live()) return null;
+      const standby = readProposedRelayRoute(target?.route);
+      if (standby && standby.origin !== selected.route.origin && target.localDeviceId === localDeviceId &&
+          isId(target.digest) && isId(target.deviceId) && Number.isSafeInteger(target.expiresAtMs) && clock() < target.expiresAtMs) {
+        return { ...result, backupRoute: standby.origin };
+      }
+      return await storage.transaction(verify) && live() ? result : null;
+    }
     if (!selected.route) return await storage.transaction(selectionCurrent) ? view : null;
     const record = candidates.length && typeof consent?.withTextRoster === 'function'
       ? await consent.withTextRoster({ storage, profileId, peerId, expectedPairRevision: pairRevision, friendSinceMs, signal, requireCurrent: live },
@@ -75,7 +95,7 @@ function createFriendsRelayDiagnostics({ devices, consent, clock = Date.now, ela
           ['grantId', 'grantRevision', 'localRosterHead', 'peerRosterHead'].every(field => item.direct.authority[field] === authority[field])))
       : candidates[0];
     if (!record || typeof consent?.authorize !== 'function') {
-      return await storage.transaction(selectionCurrent) ? { ...view, issue: 'consent-missing' } : null;
+      return await storage.transaction(selectionCurrent) ? present({ ...view, issue: 'consent-missing' }) : null;
     }
 
     const probe = new AbortController();
@@ -115,7 +135,7 @@ function createFriendsRelayDiagnostics({ devices, consent, clock = Date.now, ela
         const active = reply.active && reply.sendRevision === record.active.sendRevision &&
           reply.receiveRevision === record.active.receiveRevision;
         result = { availability: 'reachable', roundTripMs, ...(!active && { issue: 'route-inactive' }) };
-        return await authorized.withCurrent(() => storage.transaction(exactRoute)) ? { ...view, ...result } : null;
+        return await authorized.withCurrent(() => storage.transaction(exactRoute)) ? present({ ...view, ...result }, exactRoute) : null;
       }
     } catch (error) {
       if (error instanceof DiagnosticScopeLost || !live()) return null;
@@ -129,7 +149,7 @@ function createFriendsRelayDiagnostics({ devices, consent, clock = Date.now, ela
       context: { ...context, expiresAtMs: record.active.expiresAtMs }, binding, expectedAuthority,
       storage, signal, localOnly: true, requireCurrent: live });
     if (currentAuthority?.binding !== binding || !currentAuthority.requireCurrent()) return null;
-    return await currentAuthority.withCurrent(() => storage.transaction(exactRoute)) ? { ...view, ...result } : null;
+    return await currentAuthority.withCurrent(() => storage.transaction(exactRoute)) ? present({ ...view, ...result }, exactRoute) : null;
   };
 }
 

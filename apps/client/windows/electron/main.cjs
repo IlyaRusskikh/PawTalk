@@ -410,7 +410,8 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
     messaging: protectedMessaging,
     fetchLinkPreview: createFriendsLinkPreviewFetcher(),
     readOwnProfileDetails: profileId => loadFriendsProfileDetails(credentials, profileId),
-    readRelayDiagnostics: createFriendsRelayDiagnostics({ devices: relayDevice, consent: consent ?? protectedMessaging?.acceptedConsent }),
+    readRelayDiagnostics: createFriendsRelayDiagnostics({ devices: relayDevice, consent: consent ?? protectedMessaging?.acceptedConsent,
+      listStandbyTarget: direct?.standbyText?.listSendTarget }),
     readRelaySelectionDevice: profileId => relayDevice.get(profileId),
     async readRelaySelectionMissing(tx, scope) {
       if (!await isFriendsRelaySelectionMissing(tx, scope)) return false;

@@ -2732,7 +2732,7 @@ async function run() {
     pendingTexts:2, preparedPackets:7, issue:'consent-missing',
   });
   await until(() => diagnosticValue('Доступность Relay') === 'Не проверен', 'Unverified Relay status was absent');
-  check(diagnosticValue('Резервный маршрут') === 'Не настроен' && diagnosticValue('Время ответа Relay') === 'Не измерено' &&
+  check(diagnosticValue('Резервный маршрут') === 'Не подтверждён' && diagnosticValue('Время ответа Relay') === 'Не измерено' &&
     diagnosticValue('Тексты в ожидании') === '2' && diagnosticValue('Подготовленные пакеты для устройств') === '7' &&
     diagnosticValue('Текущий маршрут') === 'https://verified.example <img src=x>' &&
     diagnosticDialog().textContent.includes('Для доставки нужно согласие устройств.') &&
@@ -2749,6 +2749,7 @@ async function run() {
   });
   await until(() => diagnosticValue('Время ответа Relay') === '18 мс', 'Measured authenticated response time was not displayed');
   check(diagnosticValue('Доступность Relay') === 'Доступен' && diagnosticValue('Резервный маршрут') === 'https://backup.example' &&
+    diagnosticDialog().textContent.includes('Резерв разрешён для новых текстовых сообщений. Измерения относятся к текущему маршруту.') &&
     diagnosticValue('Тексты в ожидании') === '0' && diagnosticValue('Подготовленные пакеты для устройств') === '1',
     'Diagnostic refresh failed to replace its snapshot');
   const originalDiagnosticLanguage = window.desktop.getLanguage;
@@ -2756,7 +2757,8 @@ async function run() {
   await initializeLanguage();
   await until(() => diagnosticDialog()?.getAttribute('aria-label') === 'Delivery diagnostics' &&
     diagnosticValue('Relay response time') === '18 ms', 'Diagnostic enum or measurement was not localized into English');
-  check(diagnosticValue('Relay availability') === 'Reachable' && diagnosticValue('Prepared device packets') === '1',
+  check(diagnosticValue('Relay availability') === 'Reachable' && diagnosticValue('Prepared device packets') === '1' &&
+    diagnosticDialog().textContent.includes('The backup is authorized for new text messages. Measurements apply to the current route.'),
     'English diagnostics omitted meaningful labels');
   window.desktop.getLanguage = originalDiagnosticLanguage;
   await initializeLanguage();

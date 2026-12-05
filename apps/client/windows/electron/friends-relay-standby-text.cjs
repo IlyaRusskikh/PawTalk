@@ -19,7 +19,7 @@ function createFriendsRelayStandbyText({ candidateConsent, api, devices, textTTL
     throw new TypeError('Trusted standby text inputs required');
   }
 
-  async function withLease(input, work, { singleRecipient = false, localOnly = false } = {}) {
+  async function withLease(input, work, { singleRecipient = false, localOnly = false, verifyLocal } = {}) {
     if (!validId(input?.peerDeviceId)) return unavailable;
     const use = localOnly ? candidateConsent.withActiveScope : candidateConsent.withActiveMailbox;
     return use(input, async lease => {
@@ -34,7 +34,8 @@ function createFriendsRelayStandbyText({ candidateConsent, api, devices, textTTL
       const current = () => lease.requireCurrent() && clock() < expiresAtMs;
       const verify = async (tx, until = expiresAtMs) => current() && until <= expiresAtMs && await lease.verify(tx) === true &&
         (!feature || await feature.verify(tx, until) === true) && current();
-      if (!current() || (feature && await lease.withCurrent(() => input.storage.transaction(tx => verify(tx))) !== true)) return unavailable;
+      if (!current() || (feature && await lease.withCurrent(() => input.storage.transaction(async tx =>
+        (!verifyLocal || await verifyLocal(tx) === true) && await verify(tx))) !== true)) return unavailable;
       const directLease = Object.freeze({ ...lease, context, pin, peerDevice, expiresAtMs, requireCurrent: current,
         standby: Object.freeze({ digest: lease.routeBinding.digest, verify }),
         withHandoff: start => lease.withHandoff(() => { if (current()) start(); }, verify),
@@ -82,7 +83,7 @@ function createFriendsRelayStandbyText({ candidateConsent, api, devices, textTTL
       route: lease.route, targets: [{ peerDeviceId, pin, routeBinding, expiresAtMs }], requireCurrent, verifyTargets: verify }));
   }
 
-  async function listSendTarget(input) {
+  async function listSendTarget(input, verifyPrimary) {
     if (!prepareCapability) return null;
     const local = await devices.get(input.profileId);
     if (local?.profileId !== input.profileId || !validId(local.deviceId) || input.requireCurrent() !== true) return null;
@@ -94,7 +95,7 @@ function createFriendsRelayStandbyText({ candidateConsent, api, devices, textTTL
       if (lease.context.friendSinceMs !== input.friendSinceMs || lease.context.pairRevision !== input.pairRevision) return null;
       return { digest, deviceId: peerDeviceId, localDeviceId: local.deviceId, expiresAtMs: lease.expiresAtMs, route,
         label: new URL(route.origin).host };
-    }, { singleRecipient: true, localOnly: true });
+    }, { singleRecipient: true, localOnly: true, verifyLocal: verifyPrimary });
     return target?.digest ? target : null;
   }
 

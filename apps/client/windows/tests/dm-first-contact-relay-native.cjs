@@ -26,6 +26,7 @@ const { listFirstContactIntents } = require('../electron/friends-first-contact-i
 const { loadFirstContactResolutionState } = require('../electron/friends-first-contact-resolution-inbox.cjs');
 const { loadFirstContactReturn } = require('../electron/friends-first-contact-return.cjs');
 const { createFriendsHistoryService } = require('../electron/friends-history-service.cjs');
+const { createFriendsRelayDiagnostics } = require('../electron/friends-relay-diagnostics.cjs');
 const { FriendsIdentity } = require('../electron/friends-identity.cjs');
 const { createFriendsNativeConsentProvider } = require('../electron/friends-native-consent-provider.cjs');
 const { createNativeFriendsFirstContactReceiver } = require('../electron/friends-native-first-contact-receiver.cjs');
@@ -640,12 +641,14 @@ async function acceptNativeRequest({ api, sender, recipient, route, requestId, s
       } },
       inbox: { ...messaging.inbox, subscribeRoutes({ storage: _storage, ...input }) { return messaging.inbox.subscribeRoutes(input); } },
     } : {};
+    const readRelayDiagnostics = normalStandby && createFriendsRelayDiagnostics({ devices: party.devices, consent, clock,
+      listStandbyTarget: messaging.standbyText.listSendTarget });
     return openNativeHistory(party, { requestActions, ...messaging, ...historyDelivery, acceptedConsent,
       ...(normalStandby && { stageStandby(input) {
         const { target, ...scope } = input;
         return messaging.standbyText.stage(scope, { ...target, digest: target.authorizationDigest });
       } }),
-      ...(interactiveOutbox && { interactiveOutbox }) }, attachment?.files, undefined, readOwnProfileDetails);
+      ...(interactiveOutbox && { interactiveOutbox }) }, attachment?.files, readRelayDiagnostics || undefined, readOwnProfileDetails);
   }
   const senderActions = createActions(sender);
   let received;
@@ -1037,7 +1040,16 @@ async function acceptNativeRequest({ api, sender, recipient, route, requestId, s
               if (normalStandby) {
                 const peerId = recipient.local.profileId;
                 assert.deepEqual(await packet(historyMessage.messageId), original);
-                const choice = await qualifyUntil(() => sendChoice(senderHistory, peerId), 'Reopened History lost its signed B standby target');
+                await qualifyUntil(() => sendChoice(senderHistory, peerId), 'Reopened History lost its signed B standby target');
+                const diagnosticView = await senderHistory.conversation({ peerId });
+                const diagnostic = await senderHistory.relayDiagnostics({ peerId, token: diagnosticView.draftToken }, requireCurrent);
+                assert.equal(diagnostic.status, 'ready');
+                assert.equal(diagnostic.currentRoute, route.origin);
+                assert.equal(diagnostic.backupRoute, candidate.origin);
+                assert.equal(diagnostic.availability, 'unverified');
+                assert.equal(diagnostic.roundTripMs, null);
+                console.error('NORMAL_PAW_STANDBY_DIAGNOSTICS_READY');
+                const choice = await senderHistory.listStandbySendTarget({ peerId, token: diagnosticView.sendToken }, requireCurrent);
                 assert.deepEqual(Object.keys(choice).sort(), ['label', 'status', 'token']);
                 assert.equal(choice.label, new URL(candidate.origin).host);
                 const text = 'Fresh protected Paw History message on signed standby Relay B';
