@@ -25,10 +25,10 @@ requirement	dag_area	status	verification_reference	revision
 В24	A4, A5	partial	E-69, E-302	467778fd
 В25	A4, A5	partial	E-69, E-641, E-644, E-649, E-657, E-663	fbc0d381, 14777266
 В26	A1, A4	partial	E-71, E-74	-
-В27	A4	partial	E-407, E-489	-
-В28	A4	partial	E-489	-
+В27	A4	partial	E-407, E-489, acceptance: joined own-device activity and contact presence under confirmed privacy	89bf0bb8, fe5ef93a
+В28	A4	partial	E-489, acceptance: joined own-device activity and contact presence under confirmed privacy	89bf0bb8, fe5ef93a
 В29	A4	partial	E-407	-
-В30	A4	partial	E-407, E-489	-
+В30	A4	partial	E-407, E-489, acceptance: joined own-device activity and contact presence under confirmed privacy	89bf0bb8, fe5ef93a
 В31	A4, A6	partial	E-195, E-431	466b713
 В32	A4, A6	implemented-local	E-431	-
 В33	A4, A6	implemented-local	E-182	881ff9a
@@ -63,7 +63,7 @@ requirement	dag_area	status	verification_reference	revision
 В62	A1, A5	partial	E-35, E-43	-
 В63	A1, A5	implemented-local	E-417	-
 В64	A0, A1, A5	partial	E-417, E-424, E-425	-
-В65	A1, A5	partial	E-415, E-426, E-434, E-438, E-489	50d167ac
+В65	A1, A5	partial	E-415, E-426, E-434, E-438, E-489, acceptance: joined own-device activity and contact presence under confirmed privacy	50d167ac, 89bf0bb8, fe5ef93a
 В66	A1, A5	partial	E-426, E-429, reviewed native archive, native device pairing	9c6f5a43
 В67	A1, A5	partial	E-417, E-420	-
 В68	A1, A5	partial	E-416, E-417, E-419, E-420, E-423, E-427, E-433	-
