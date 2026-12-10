@@ -127,23 +127,70 @@ function nativeStorage(api, local, peer) {
     publicKey: api.PublicKey.deserialize(Buffer.from(peer.proof.signalPublicKey, 'base64url')) } }));
 }
 
-async function sealMember(directory, sources, sender, recipient, originAuthorization, index, { width = 96, height = 64, noisy = false } = {}) {
-  const bitmap = Buffer.alloc(width * height * 4, index === 0 ? 23 : 215);
-  let seed = 0x5eed1234;
-  if (noisy) for (let offset = 0; offset < bitmap.length; offset += 4) {
-    for (let channel = 0; channel < 3; channel++) {
-      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
-      bitmap[offset + channel] = channel === 2 ? 128 : 124 + ((seed >>> 24) & 7);
+async function recordVideoFixture() {
+  async function record() {
+    const canvas = document.createElement('canvas');
+    canvas.width = 320;
+    canvas.height = 180;
+    const context = canvas.getContext('2d');
+    const stream = canvas.captureStream(20);
+    const recorder = new MediaRecorder(stream, { mimeType: 'video/webm;codecs=vp8' });
+    const chunks = [];
+    recorder.addEventListener('dataavailable', event => chunks.push(event.data));
+    const done = new Promise((resolve, reject) => {
+      recorder.addEventListener('stop', () => resolve(new Blob(chunks)), { once: true });
+      recorder.addEventListener('error', event => reject(event.error), { once: true });
+    });
+    let step = 0;
+    const draw = () => {
+      context.fillStyle = '#db9650';
+      context.fillRect(0, 0, canvas.width, canvas.height);
+      context.fillStyle = '#2259b3';
+      context.fillRect(step++ * 4, 20, 72, 96);
+    };
+    draw();
+    recorder.start();
+    const ticker = setInterval(draw, 50);
+    try {
+      await new Promise(resolve => setTimeout(resolve, 600));
+      recorder.stop();
+      return new Uint8Array(await (await done).arrayBuffer()).toBase64();
+    } finally {
+      clearInterval(ticker);
+      stream.getTracks().forEach(track => track.stop());
     }
   }
-  for (let offset = 3; offset < bitmap.length; offset += 4) bitmap[offset] = 255;
-  const image = nativeImage.createFromBitmap(bitmap, { width, height });
-  bitmap.fill(0);
-  const original = image.toPNG();
-  const sourcePath = path.join(sources, `original-${index}.png`);
+  const source = new BrowserWindow({ show: false, webPreferences: {
+    sandbox: true, contextIsolation: true, nodeIntegration: false, backgroundThrottling: false,
+  } });
+  try {
+    await source.loadURL('data:text/html,<title>Friends video fixture</title>');
+    return Buffer.from(await source.webContents.executeJavaScript(`(${record})()`), 'base64');
+  } finally { source.destroy(); }
+}
+
+async function sealMember(directory, sources, sender, recipient, originAuthorization, index,
+  { width = 96, height = 64, noisy = false, sourceBytes, kind = 'image', mediaType = 'image/png' } = {}) {
+  let original;
+  if (sourceBytes) original = Buffer.from(sourceBytes);
+  else {
+    const bitmap = Buffer.alloc(width * height * 4, index === 0 ? 23 : 215);
+    let seed = 0x5eed1234;
+    if (noisy) for (let offset = 0; offset < bitmap.length; offset += 4) {
+      for (let channel = 0; channel < 3; channel++) {
+        seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+        bitmap[offset + channel] = channel === 2 ? 128 : 124 + ((seed >>> 24) & 7);
+      }
+    }
+    for (let offset = 3; offset < bitmap.length; offset += 4) bitmap[offset] = 255;
+    const image = nativeImage.createFromBitmap(bitmap, { width, height });
+    bitmap.fill(0);
+    original = image.toPNG();
+  }
+  const sourcePath = path.join(sources, `original-${index}.${kind === 'video' ? 'webm' : 'png'}`);
   const file = { fileId: id(), messageId: id(), originProfileId: sender.local.profileId, originDeviceId: sender.local.deviceId,
     originAuthorization, peerProfileId: recipient.local.profileId, plaintextBytes: original.length,
-    kind: 'image', mediaType: 'image/png', originalName: path.basename(sourcePath) };
+    kind, mediaType, originalName: path.basename(sourcePath) };
   await fs.writeFile(sourcePath, original, { flag: 'wx' });
   const source = await fs.open(sourcePath, 'r');
   try {
@@ -476,7 +523,7 @@ async function verifyStockWindows(input, sender, qualified, copy, previewDigest,
     const control = path.join(input.directory, 'stock-' + role + '-' + randomBytes(8).toString('hex') + '.json');
     const payload = { home: party.stockHome, role, ownProfileId: party.local.profileId, ownDeviceId: party.local.deviceId,
       peerProfileId: peer.local.profileId, messageId: copy.member.manifest.file.messageId,
-      ...(role === 'qualified' && { previewDigest }),
+      ...(role === 'qualified' && { previewDigest, previewSize: copy.member.manifest.file.kind === 'video' ? [288, 162] : [96, 64] }),
       seed: { rootKey: role === 'sender' ? input.senderRootKey : input.recipientRootKey,
         deviceKey: input.primary[role].deviceKey, storageKey: party.key.toString('base64url'),
         ownRoster: role === 'sender' ? input.senderRoster : input.recipientRoster,
@@ -701,6 +748,7 @@ async function verifyPendingThumbnailIPC({ sender, peer, sibling, directory, cop
     assert.equal(await history.markNotificationRead(target, active), false);
     const preview = await invoke('thumbnail', selection);
     if (pending.preview) {
+      const expectedSize = copy.member.manifest.file.kind === 'video' ? [288, 162] : [96, 64];
       assert.equal(preview.status, 'ready');
       assert.equal(preview.mediaType, 'image/jpeg');
       assert.deepEqual(Object.keys(preview).sort(), ['bytes', 'mediaType', 'status']);
@@ -709,7 +757,7 @@ async function verifyPendingThumbnailIPC({ sender, peer, sibling, directory, cop
         const { bytes, mediaType } = await window.previewFixture.thumbnail(${JSON.stringify(selection)});
         const image = await createImageBitmap(new Blob([bytes], { type: mediaType }));
         try { return [image.width, image.height]; } finally { image.close(); }
-      })()`), [96, 64]);
+      })()`), expectedSize);
       assert.deepEqual(await invoke('thumbnail', { peerId, messageId }), { status: 'none' });
       assert.deepEqual(await invoke('thumbnail', { ...selection, peerId: id() }), { status: 'none' });
       documentCurrent = false;
@@ -782,9 +830,15 @@ app.whenReady().then(async () => {
       sender.local.deviceId, recipients[0].local.profileId));
     const sealed = path.join(input.directory, 'sender-sealed');
     await fs.mkdir(sealed, { recursive: true });
-    const members = [];
-    for (const index of [0, 1]) members.push(await sealMember(sealed, input.directory, sender, recipients[0], originAuthorization, index));
+    const members = [await sealMember(sealed, input.directory, sender, recipients[0], originAuthorization, 0)];
+    const video = await recordVideoFixture();
+    try {
+      assert.ok(video.length > 0 && video.length <= 2 * 1024 * 1024);
+      members.push(await sealMember(sealed, input.directory, sender, recipients[0], originAuthorization, 1,
+        { sourceBytes: video, kind: 'video', mediaType: 'video/webm' }));
+    } finally { video.fill(0); }
     physicalMarkers.push(Buffer.from(members[0].original.subarray(8, Math.min(members[0].original.length, 136))));
+    physicalMarkers.push(Buffer.from(members[1].original.subarray(8, Math.min(members[1].original.length, 136))));
     await assertNoOriginalInSealedMedia(sealed, members.map(member => member.original));
     const sealedNames = (await fs.readdir(sealed)).sort();
     const controller = new AbortController();
@@ -917,13 +971,21 @@ contextBridge.exposeInMainWorld('previewFixture', {
       assert.equal(!!pending.preview, target.peer.name === 'qualified');
       if (pending.preview) {
         const jpeg = Buffer.from(pending.preview.bytes, 'base64');
-        if (target.peer.name === 'qualified' && copy.group.index === 0) physicalMarkers.push(Buffer.from(jpeg));
-        if (target.peer.name === 'qualified' && copy.group.index === 0) stockPreviewDigest = hash(jpeg);
+        if (target.peer.name === 'qualified') physicalMarkers.push(Buffer.from(jpeg));
+        if (target.peer.name === 'qualified' && copy.group.index === 1) stockPreviewDigest = hash(jpeg);
         const image = nativeImage.createFromBuffer(jpeg);
         assert.ok(jpeg.length <= 12 * 1024 && !image.isEmpty());
-        assert.deepEqual(image.getSize(), { width: 96, height: 64 });
-        const source = nativeImage.createFromBuffer(copy.member.original).toBitmap();
-        assert.ok(Math.abs(source[0] - image.toBitmap()[0]) <= 3);
+        if (copy.member.manifest.file.kind === 'video') {
+          assert.deepEqual(image.getSize(), { width: 288, height: 162 });
+          const bitmap = image.toBitmap();
+          const colors = new Set();
+          for (let offset = 0; offset < bitmap.length; offset += 64) colors.add(bitmap.readUInt32LE(offset));
+          assert.ok(colors.size >= 2, 'The authenticated video poster is not a blank frame');
+        } else {
+          assert.deepEqual(image.getSize(), { width: 96, height: 64 });
+          const source = nativeImage.createFromBuffer(copy.member.original).toBitmap();
+          assert.ok(Math.abs(source[0] - image.toBitmap()[0]) <= 3);
+        }
       }
       const notices = noticesByDevice.get(target.peer.local.deviceId);
       const notice = notices.find(item => item.messageId === copy.member.manifest.file.messageId);
@@ -934,8 +996,8 @@ contextBridge.exposeInMainWorld('previewFixture', {
     let stockProof;
     if (qualifyStockWindows) {
       const qualified = recipients.find(peer => peer.name === 'qualified');
-      const first = alternateCopies.find(copy => copy.address.recipientDeviceId === qualified.local.deviceId && copy.group.index === 0);
-      assert.ok(first && first.packet.preview === true);
+      const first = alternateCopies.find(copy => copy.address.recipientDeviceId === qualified.local.deviceId && copy.group.index === 1);
+      assert.ok(first && first.member.manifest.file.kind === 'video' && first.packet.preview === true);
       await Promise.all([sender.storage.close(), qualified.storage.close()]);
       const cleanup = { verified: false };
       try { await verifyStockWindows(input, sender, qualified, first, stockPreviewDigest, cleanup); }

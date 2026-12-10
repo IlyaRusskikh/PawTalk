@@ -18,7 +18,7 @@ const { fixtureTLS } = require('./dm-relay-roster-publication-client.cjs');
 async function main() {
   const control = process.env.PAWTALK_PREVIEW_STOCK_CONTROL;
   assert.ok(path.isAbsolute(control));
-  const { home, role, ownProfileId, ownDeviceId, peerProfileId, messageId, previewDigest, seed, liveSender } = JSON.parse(readFileSync(0, 'utf8'));
+  const { home, role, ownProfileId, ownDeviceId, peerProfileId, messageId, previewDigest, previewSize, seed, liveSender } = JSON.parse(readFileSync(0, 'utf8'));
   assert.ok(role === 'sender' || role === 'qualified');
   for (const value of [ownProfileId, ownDeviceId, peerProfileId, messageId]) assert.match(value, /^[0-9a-f]{64}$/);
   assert.ok(path.isAbsolute(home));
@@ -155,6 +155,9 @@ async function main() {
         'Stock Paw did not queue selected file', 18_000);
     }
     if (role === 'qualified') {
+      assert.deepEqual(previewSize === undefined ? [96, 64] : previewSize,
+        previewSize?.[0] === 288 ? [288, 162] : [96, 64]);
+      const [expectedWidth, expectedHeight] = previewSize ?? [96, 64];
       const row = '[...document.querySelectorAll(".friends-conversations-messages li")].find(el=>el.id.endsWith(' +
         JSON.stringify('-incoming:' + messageId) + '))';
       await until(row, 'Exact authenticated file missing from stock timeline');
@@ -162,12 +165,12 @@ async function main() {
         'Pending preview control missing');
       await run('(()=>{const button=[...document.querySelectorAll("button")].find(el=>el.textContent.trim()==="Миниатюры фото и видео");' +
         'if(button.getAttribute("aria-pressed")!=="true") button.click(); return true})()');
-      await until('(' + row + ')?.querySelector("img.friends-attachment-thumbnail")?.naturalWidth === 96',
+      await until('(' + row + ')?.querySelector("img.friends-attachment-thumbnail")?.naturalWidth === ' + expectedWidth,
         'Stock Paw did not render the pending JPEG thumbnail');
       const image = await run('(()=>{const img=(' + row + ').querySelector("img.friends-attachment-thumbnail");' +
         'return {width:img.naturalWidth,height:img.naturalHeight,complete:img.complete,src:img.currentSrc}})()');
       assert.deepEqual({ width: image.width, height: image.height, complete: image.complete },
-        { width: 96, height: 64, complete: true });
+        { width: expectedWidth, height: expectedHeight, complete: true });
       assert.ok(image.src.startsWith('data:image/jpeg;base64,'));
       assert.equal(createHash('sha256').update(Buffer.from(image.src.slice('data:image/jpeg;base64,'.length), 'base64')).digest('hex'),
         previewDigest, 'Stock renderer must show the exact authenticated pending JPEG');
