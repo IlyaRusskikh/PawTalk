@@ -6,6 +6,7 @@ import json
 import os
 import re
 import tempfile
+import threading
 import time
 from pathlib import Path
 from .platforms import WINDOWS, sync_directory, secure
@@ -13,6 +14,14 @@ if WINDOWS:
     import msvcrt
 else:
     import fcntl
+
+
+_HELD_LOCKS = threading.local()
+
+
+def lock_held_by_current_thread(file):
+    """Whether this thread still owns the exact Manager file lock."""
+    return str(Path(file).resolve()) in getattr(_HELD_LOCKS, 'paths', ())
 
 
 def valid_checkpoint_id(value):
@@ -98,6 +107,7 @@ def remove(file):
 @contextlib.contextmanager
 def lock(file,timeout=0):
     Path(file).parent.mkdir(parents=True,exist_ok=True,mode=0o700)
+    lock_path = str(Path(file).resolve())
     with open(file,'a+b') as stream:
         secure(file)
         os.chmod(file,0o600)
@@ -121,16 +131,22 @@ def lock(file,timeout=0):
                     raise ValueError('Another PawTalk operation is running') from None
                 time.sleep(min(0.05,remaining))
         locked = True
+        owned = getattr(_HELD_LOCKS, 'paths', None)
+        if owned is None:
+            owned = set()
+            _HELD_LOCKS.paths = owned
+        owned.add(lock_path)
         def release_lock():
             nonlocal locked
             if not locked:
                 return
+            locked = False
+            owned.discard(lock_path)
             if WINDOWS:
                 stream.seek(0)
                 msvcrt.locking(stream.fileno(),msvcrt.LK_UNLCK,1)
             else:
                 fcntl.flock(stream,fcntl.LOCK_UN)
-            locked = False
         try:
             yield release_lock
         finally:

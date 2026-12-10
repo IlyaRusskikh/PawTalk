@@ -809,20 +809,44 @@ class RecoveryFloorTests(unittest.TestCase):
                   patch.object(compose, 'relay_reset_daemon', side_effect=nullcontext),
                   patch.object(compose, 'compose', side_effect=RuntimeError('qualified launch reached Compose')) as launch,
                   patch.object(controller, 'admin', return_value=True)):
-                with self.assertRaisesRegex(RuntimeError, 'qualified launch reached Compose'):
+                operation = self.control / 'operation.lock'
+                with self.assertRaisesRegex(ValueError, 'requires the Host operation lock'):
                     compose.start_relay(self.state, {}, directory, binding)
+                with config.lock(self.root / 'other-manager' / 'operation.lock'):
+                    with self.assertRaisesRegex(ValueError, 'requires the Host operation lock'):
+                        compose.start_relay(self.state, {}, directory, binding)
+                with config.lock(operation):
+                    with ThreadPoolExecutor(max_workers=1) as pool:
+                        future = pool.submit(compose.start_relay, self.state, {}, directory, binding)
+                        with self.assertRaisesRegex(ValueError, 'requires the Host operation lock'):
+                            future.result(timeout=3)
+                    with self.assertRaisesRegex(RuntimeError, 'qualified launch reached Compose'):
+                        compose.start_relay(self.state, {}, directory, binding)
+                    self.assertEqual(launch.call_count, 1)
+                    for missing in (recovery.RELAY_DENY_POLICY_MARKER, recovery.RELAY_DENY_POLICY_FILE,
+                                    recovery.RELAY_DENY_POLICY_KEY):
+                        with self.subTest(missing=missing):
+                            path = self.control / missing
+                            original = path.read_bytes()
+                            path.unlink()
+                            try:
+                                with self.assertRaises(ValueError):
+                                    compose.start_relay(self.state, {}, directory, binding)
+                            finally:
+                                path.write_bytes(original)
+                with config.lock(operation) as release_lock:
+                    release_lock()
+                    with self.assertRaisesRegex(ValueError, 'requires the Host operation lock'):
+                        compose.start_relay(self.state, {}, directory, binding)
                 self.assertEqual(launch.call_count, 1)
-                for missing in (recovery.RELAY_DENY_POLICY_MARKER, recovery.RELAY_DENY_POLICY_FILE,
-                                recovery.RELAY_DENY_POLICY_KEY):
-                    with self.subTest(missing=missing):
-                        path = self.control / missing
-                        original = path.read_bytes()
-                        path.unlink()
-                        try:
-                            with self.assertRaises(ValueError):
-                                compose.start_relay(self.state, {}, directory, binding)
-                        finally:
-                            path.write_bytes(original)
+                higher = recovery.read_relay_recovery_floor(self.control)
+                higher['minimumProtocol'] = 4
+                config.save(self.floor, higher)
+                with config.lock(operation), patch.object(recovery, 'RELAY_RECOVERY_ARTIFACTS',
+                                                        {'compose': {self.digest: 4}, 'windows': {}}):
+                    with self.assertRaisesRegex(ValueError, 'Unsupported Relay deny policy startup protocol'):
+                        compose.start_relay(self.state, {}, directory, binding)
+                config.save(self.floor, floor)
                 self.assertEqual(launch.call_count, 1)
             with (patch.object(recovery, 'RELAY_RECOVERY_ARTIFACTS', {'compose': {}, 'windows': {}}),
                   patch.object(compose, 'pinned_image'), patch.object(compose, 'compose') as denied):

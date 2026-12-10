@@ -13,7 +13,7 @@ from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
-from .config import lock
+from .config import lock, lock_held_by_current_thread
 from .release import (DIGEST, IMAGE, RELAY_DENY_POLICY_PROTOCOL, loads, read_relay_installation,
                       read_relay_recovery_floor, require_compatible_relay_server, require_legacy_relay_authority,
                       require_relay_recovery_artifact)
@@ -1175,6 +1175,8 @@ class Runtime:
             raise ValueError('Missing matching Relay recovery authority')
         require_relay_recovery_artifact(floor, state, windows=False)
         if floor['minimumProtocol'] >= RELAY_DENY_POLICY_PROTOCOL:
+            if not lock_held_by_current_thread(self.control / 'operation.lock'):
+                raise ValueError('Relay deny policy startup requires the Host operation lock')
             if genesis_operation is not None:
                 raise ValueError('Relay deny policy startup forbids legacy genesis')
             from .controller import RelayRecoveryAuthority
