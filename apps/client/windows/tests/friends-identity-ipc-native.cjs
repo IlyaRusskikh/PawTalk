@@ -57,35 +57,56 @@ const client = new Promise(resolve => {
     window.webContents.once('did-finish-load', () => resolve(window));
   });
 });
+const withQualifiedPreview = process.argv.includes('--with-qualified-preview');
+const withNativeAttachments = process.argv.includes('--with-native-attachments') || withQualifiedPreview;
+let qualifiedPreviewScope;
+if (withNativeAttachments) {
+  const direct = require('../electron/friends-native-direct-messaging.cjs');
+  const original = direct.createNativeFriendsDirectMessaging;
+  direct.createNativeFriendsDirectMessaging = options => {
+    qualifiedPreviewScope = options.attachments?.previewQualification;
+    return original(options);
+  };
+}
 const main = require('../electron/main.cjs');
 const withStandbyScope = process.argv.includes('--with-standby-scope');
 const withPresenceAssignment = process.argv.includes('--with-presence-assignment');
 const withSetupPolicy = withStandbyScope || withPresenceAssignment || process.argv.includes('--with-first-device-policy');
 const withOwnInvites = process.argv.includes('--with-own-invites');
-const withNativeAttachments = process.argv.includes('--with-native-attachments');
 const withNativeInteractive = process.argv.includes('--with-native-interactive');
 const withNativeWorker = withStandbyScope || withPresenceAssignment || withNativeAttachments || withNativeInteractive ||
   process.argv.includes('--with-native-first-contact');
 const withNativeTarget = withNativeWorker || process.argv.includes('--with-native-target');
-if (withSetupPolicy || withOwnInvites || withNativeTarget) main.configureDevelopmentFriendsMessaging({
-  ...(withSetupPolicy && { readFirstDeviceRosterPolicy: () => ({ rosterLifetimeMs: 60_000, writerLifetimeMs: 120_000 }) }),
-  ...(withOwnInvites && { enableOwnInvites: true }),
-  ...(withNativeTarget && { firstContactRequests: withNativeWorker ? { nativeSignal: {
-    api: require(path.resolve(process.env.PAWTALK_TEST_LIBSIGNAL_PACKAGE)), policy: 'community-members', maximumRequests: 8,
-    directTextTTL: 15_000,
-    ...(withStandbyScope && {
-      standbyText: { supportsPeer: () => false },
-      routeDisclosure: { ttlMs: 15_000, supportsPeer: () => false, mayDisclose: () => false,
-        candidateConsent: { ttlMs: 10_000, supportsPeer: () => false } },
-    }),
-    ...(withPresenceAssignment && { ownDeviceSync: { packetTTL: 15_000, preKeyTTL: 30_000,
-      presence: { requestTTL: 7500, assignmentTTL: 30_000 } } }),
-    ...(withNativeAttachments && { attachments: { fileTTL: 60_000, supportsPeer: () => false } }),
-    ...(withNativeInteractive && { interactive: { ttl: 30_000, pageLimit: 8, supportsPeer: () => false,
-      limits: { maxPayloadBytes: 8192, maxPendingEnvelopes: 16, maxEnvelopeRecords: 32, maxAdmissionBytes: 64 * 1024,
-        journal: { maxEventBytes: 4096, maxEvents: 32, maxJournalBytes: 64 * 1024 } } } }),
-  } } : { openWorker: () => assert.fail('fresh profile has no request to resume') } }),
-});
+if (withSetupPolicy || withOwnInvites || withNativeTarget) {
+  const developmentMessaging = {
+    ...(withSetupPolicy && { readFirstDeviceRosterPolicy: () => ({ rosterLifetimeMs: 60_000, writerLifetimeMs: 120_000 }) }),
+    ...(withOwnInvites && { enableOwnInvites: true }),
+    ...(withNativeTarget && { firstContactRequests: withNativeWorker ? { nativeSignal: {
+      api: require(path.resolve(process.env.PAWTALK_TEST_LIBSIGNAL_PACKAGE)), policy: 'community-members', maximumRequests: 8,
+      directTextTTL: 15_000,
+      ...(withStandbyScope && {
+        standbyText: { supportsPeer: () => false },
+        routeDisclosure: { ttlMs: 15_000, supportsPeer: () => false, mayDisclose: () => false,
+          candidateConsent: { ttlMs: 10_000, supportsPeer: () => false } },
+      }),
+      ...(withPresenceAssignment && { ownDeviceSync: { packetTTL: 15_000, preKeyTTL: 30_000,
+        presence: { requestTTL: 7500, assignmentTTL: 30_000 } } }),
+      ...(withNativeAttachments && { attachments: { fileTTL: 60_000, supportsPeer: () => false,
+        ...(withQualifiedPreview && { previewQualification: true }) } }),
+      ...(withNativeInteractive && { interactive: { ttl: 30_000, pageLimit: 8, supportsPeer: () => false,
+        limits: { maxPayloadBytes: 8192, maxPendingEnvelopes: 16, maxEnvelopeRecords: 32, maxAdmissionBytes: 64 * 1024,
+          journal: { maxEventBytes: 4096, maxEvents: 32, maxJournalBytes: 64 * 1024 } } } }),
+    } } : { openWorker: () => assert.fail('fresh profile has no request to resume') } }),
+  };
+  if (withQualifiedPreview) {
+    const native = developmentMessaging.firstContactRequests.nativeSignal;
+    assert.throws(() => main.configureDevelopmentFriendsMessaging({ ...developmentMessaging,
+      firstContactRequests: { nativeSignal: { ...native,
+        attachments: { ...native.attachments, previewQualification: {} } } } }),
+    /Development Friends first-contact requests cannot be configured/);
+  }
+  main.configureDevelopmentFriendsMessaging(developmentMessaging);
+}
 const verifiedCard = profileId => ({ status: 'verified-card', profileId,
   ...(withNativeTarget && { canQueueFirstContact: true }) });
 
@@ -103,6 +124,12 @@ client.then(async window => {
   const before = await credentialNames();
   assert.deepEqual(before, [], 'the fresh profile has no saved credentials');
   assert.equal(await run('window.desktop.getFriendsSystemAccess()'), 'available');
+  if (withQualifiedPreview) {
+    assert.equal(qualifiedPreviewScope?.BrowserWindow, BrowserWindow);
+    assert.equal(qualifiedPreviewScope?.nativeImage, require('electron').nativeImage);
+    assert.equal(typeof qualifiedPreviewScope?.allowsIncoming, 'function');
+  } else if (withNativeAttachments) assert.equal(qualifiedPreviewScope, undefined,
+    'ordinary development files do not activate v5 previews');
   assert.equal(await run('window.desktop.getFriendsIdentity()'), null);
   assert.deepEqual(await credentialNames(), before, 'reading the missing root must not write');
 
@@ -178,6 +205,7 @@ client.then(async window => {
   let focused = true;
   window.isVisible = () => true;
   window.isFocused = () => focused;
+  if (withQualifiedPreview) assert.equal(qualifiedPreviewScope.allowsIncoming(), true);
   const message = '🐾'.repeat(16384);
   const attachment = { peerId: '7'.repeat(64), messageId: '8'.repeat(64) };
   const saveAttachment = input => 'window.desktop.saveFriendsAttachment(' + JSON.stringify(input) + ')';
@@ -218,6 +246,8 @@ client.then(async window => {
   assert.deepEqual(await run(saveAttachment({ ...attachment, path: 'renderer-supplied path' })), { status: 'unavailable' });
   assert.deepEqual(await run(previewAttachment({ ...attachment, path: 'renderer-supplied path' })), { status: 'unavailable' });
   assert.deepEqual(await run(previewAttachment({ ...attachment, direction: 'incoming' })), { status: 'unavailable' });
+  if (withQualifiedPreview) assert.deepEqual(await run(previewAttachment({ ...attachment, thumbnail: true })),
+    { status: 'none' }, 'a renderer request cannot turn the development v5 gate into file access');
   assert.deepEqual(await run(queueAttachment({ ...queueTarget, sourcePath: 'renderer-supplied path' })), { status: 'unavailable' });
   assert.deepEqual(await run(queueAttachment(queueTarget)), { status: 'unavailable' });
   assert.equal(copiedCard, message, 'clipboard must receive the exact protected text beyond the Community byte limit');
@@ -286,6 +316,7 @@ client.then(async window => {
 
   focused = false;
   window.emit('blur');
+  if (withQualifiedPreview) assert.equal(qualifiedPreviewScope.allowsIncoming(), false);
   assert.equal(await run(rejected(copy('synthetic blurred clipboard text'), 'FRIENDS_MESSAGE_COPY_UNAVAILABLE')), true);
   assert.equal(await run(rejected(showOwn, 'FRIENDS_CONTACT_CARD_UNAVAILABLE')), true);
   assert.equal(await run(rejected(copyShown, 'FRIENDS_CONTACT_CARD_UNAVAILABLE')), true);
@@ -294,6 +325,7 @@ client.then(async window => {
   assert.deepEqual(await run(previewAttachment({ ...attachment, direction: 'outgoing' })), { status: 'locked' });
   focused = true;
   powerMonitor.emit('lock-screen');
+  if (withQualifiedPreview) assert.equal(qualifiedPreviewScope.allowsIncoming(), false);
   assert.equal(await run(rejected(copy('synthetic locked clipboard text'), 'FRIENDS_MESSAGE_COPY_UNAVAILABLE')), true);
   assert.deepEqual(await run(saveAttachment(attachment)), { status: 'locked' });
   assert.deepEqual(await run(previewAttachment(attachment)), { status: 'locked' });

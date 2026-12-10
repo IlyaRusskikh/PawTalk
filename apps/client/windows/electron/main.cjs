@@ -173,6 +173,8 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
   const nativeSignal = firstContact?.nativeSignal;
   const enableTemporaryFirstContact = messaging?.enableOwnInvites === true && Boolean(nativeSignal?.ordinaryPreKeys);
   const nativeAttachments = messaging?.fileOutbox ? undefined : nativeSignal?.attachments;
+  const nativePreviewQualification = nativeAttachments?.previewQualification === true
+    ? Object.freeze({ BrowserWindow, nativeImage, allowsIncoming: mayRead }) : undefined;
   const nativeInteractive = nativeSignal?.interactive;
   const textMutations = nativeSignal?.textMutations;
   const sharedPins = nativeSignal?.sharedPins;
@@ -197,7 +199,9 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
     enableSiblingReceiptRecovery: nativeSignal.requireCompleteTextRoster === true,
     enableReadReceipts: true,
     probeRelayCandidate: probeFriendsRelayCapabilities,
-    ...(nativeAttachments && { attachments: { ...nativeAttachments, directory: attachmentDirectory, deferOriginals: true } }),
+    ...(nativeAttachments && { attachments: { ...nativeAttachments,
+      ...(nativePreviewQualification && { previewQualification: nativePreviewQualification }),
+      directory: attachmentDirectory, deferOriginals: true } }),
     ...(nativeInteractive && { interactive: nativeInteractive }),
     ...(textMutations && { textMutations }),
     ...(sharedPins && { sharedPins }),
@@ -1316,6 +1320,7 @@ module.exports = Object.freeze({
         attachments.fileTTL > 0 && typeof attachments.supportsPeer === 'function' &&
         (attachments.acceptRecoveryRequests === undefined || typeof attachments.acceptRecoveryRequests === 'boolean') &&
         (attachments.relayGalleryCapability === undefined || typeof attachments.relayGalleryCapability === 'boolean') &&
+        (attachments.previewQualification === undefined || typeof attachments.previewQualification === 'boolean') &&
         (attachments.readGalleryCapability === undefined || typeof attachments.readGalleryCapability === 'function') &&
         (attachments.supportsRecoveryPeer === undefined || typeof attachments.supportsRecoveryPeer === 'function'))) &&
       (ordinaryPreKeys === undefined || (Number.isSafeInteger(ordinaryPreKeys?.lifetimeMs) && ordinaryPreKeys.lifetimeMs > 0 &&
@@ -1395,6 +1400,7 @@ module.exports = Object.freeze({
           attachments: attachments && Object.freeze({ fileTTL: attachments.fileTTL,
             supportsPeer: attachments.supportsPeer.bind(attachments), acceptRecoveryRequests: attachments.acceptRecoveryRequests === true,
             ...(attachments.relayGalleryCapability === true && { relayGalleryCapability: true }),
+            ...(attachments.previewQualification === true && { previewQualification: true }),
             ...(attachments.readGalleryCapability && { readGalleryCapability: attachments.readGalleryCapability.bind(attachments) }),
             ...(attachments.supportsRecoveryPeer && { supportsRecoveryPeer: attachments.supportsRecoveryPeer.bind(attachments) }) }),
           ordinaryPreKeys: ordinaryPreKeys && Object.freeze({ lifetimeMs: ordinaryPreKeys.lifetimeMs, pairsPerRelay: ordinaryPreKeys.pairsPerRelay }),
