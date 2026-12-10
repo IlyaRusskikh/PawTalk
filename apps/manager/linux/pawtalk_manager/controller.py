@@ -1656,7 +1656,7 @@ class Controller:
 
     def serve_relay_authority(self, runtime_root, relay_id, *, preserve_mount=False, on_ready=None,
                               checkpoint_stage=None, checkpoint_job=None, terminal_checkpoint=False,
-                              operator_checkpoint=False):
+                              operator_checkpoint=False, launch_guard=None):
         """Run one supervised Relay launch and an optional trusted checkpoint job.
 
         The paired stage factory receives the fresh runtime binding and owns
@@ -1699,6 +1699,8 @@ class Controller:
                         stage_options['terminal_checkpoint'] = True
                 run_directory, listener, secret = resources.enter_context(
                     self.relay_recovery.runtime_socket(runtime_root, 65532, preserve_mount=preserve_mount))
+                if launch_guard is not None:
+                    launch_guard()
                 _invalidate_checkpoint_for_writer_launch_locked(self, monotonic() + 5)
                 self.runtime.start_relay(state, config, run_directory, binding, **bootstrap, **stage_options)
             attachment_options = dict(stage_options, checkpoint_binding=dict(binding)) if stage_options else {}

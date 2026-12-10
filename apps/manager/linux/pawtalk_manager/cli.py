@@ -20,7 +20,7 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 from . import bundles, preflight, release
-from .config import DEFAULTS, atomic, lock, read_config, write_config, save, validate, source_file, valid_checkpoint_id
+from .config import DEFAULTS, atomic, lock, read_config, write_config, save, remove, validate, source_file, valid_checkpoint_id
 from .controller import Controller, RelayResetProposalChanged, read_relay_overview, read_relay_reset_progress, read_windows_relay_overview
 from .native import WindowsBackupCheckpointError
 from .runtime import run
@@ -2292,7 +2292,8 @@ def relay_authority_command(controller, args):
     try:
         controller.serve_relay_authority(_RELAY_SUPERVISOR_RUNTIME, relay_id, preserve_mount=True, on_ready=ready,
                                          checkpoint_stage=operator.prepare_stage, checkpoint_job=operator.serve,
-                                         operator_checkpoint=True)
+                                         operator_checkpoint=True,
+                                         launch_guard=lambda: _linux_require_no_stop_intent(controller))
     finally:
         signal.signal(signal.SIGTERM, previous)
         operator.close()
@@ -2675,6 +2676,49 @@ def desktop_main(root,action):
         print(json.dumps(dict(error=code))); return 1
 
 
+def _linux_stop_intent_path(controller):
+    return controller.directory / 'community-stop-intent.json'
+
+
+def _linux_stop_digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':'),
+                                     ensure_ascii=True).encode('ascii')).hexdigest()
+
+
+def _linux_stop_intent(controller):
+    if WINDOWS:
+        return None
+    path = _linux_stop_intent_path(controller)
+    try:
+        raw = path.read_bytes()
+    except FileNotFoundError:
+        return None
+    if len(raw) > 1024:
+        raise ValueError('Invalid pending Community stop intent')
+    value = json.loads(raw)
+    if (not isinstance(value, dict) or set(value) != {'schema', 'operation', 'state', 'config'}
+            or value['schema'] != 1 or any(not isinstance(value[key], str) or
+            re.fullmatch(r'[a-f0-9]{32}' if key == 'operation' else r'[a-f0-9]{64}', value[key]) is None
+            for key in ('operation', 'state', 'config'))):
+        raise ValueError('Invalid pending Community stop intent')
+    return value
+
+
+def _linux_stop_snapshot(controller, state, config):
+    return {'state': _linux_stop_digest(state), 'config': _linux_stop_digest(config)}
+
+
+def _linux_require_no_stop_intent(controller):
+    if _linux_stop_intent(controller) is not None:
+        raise ValueError('Complete the pending Community stop with an explicit stop retry')
+
+
+def _linux_stop_lease(controller, command):
+    if WINDOWS or command != 'stop':
+        return contextlib.nullcontext()
+    return lock(controller.directory / 'community-stop-lease.lock', timeout=0)
+
+
 def main(argv=None):
     args = arguments(argv)
     lang,source = args.lang or 'ru',Path(__file__).resolve().parent.parent
@@ -2726,8 +2770,11 @@ def main(argv=None):
         if args.command == 'relay-grant-inventory':
             return relay_grant_inventory_command(Controller(args.root), args.cursor)
         if args.command == 'relay-intake':
+            if args.action != 'status':
+                _linux_require_no_stop_intent(Controller(args.root))
             return relay_intake_command(Controller(args.root), args.action, args.runtime, args.head)
         if args.command == 'relay-operator':
+            _linux_require_no_stop_intent(Controller(args.root))
             return relay_operator_command(Controller(args.root), args)
         if WINDOWS:
             protect(args.root)
@@ -2735,6 +2782,8 @@ def main(argv=None):
         if args.command == 'relay-operations':
             return relay_operations_command(controller)
         if args.command == 'relay-authority':
+            if args.action not in ('status', 'supervise'):
+                _linux_require_no_stop_intent(controller)
             return relay_authority_command(controller, args)
         if args.command == 'tui':
             return tui_main(args,lang,controller)
@@ -2754,7 +2803,15 @@ def main(argv=None):
         # The freshly started maintenance service may briefly own this lock.
         # Let the interactive invitation request wait; watchdog/mutations remain
         # nonblocking so stopping maintenance from a foreground operation cannot deadlock.
-        with lock(controller.directory/'operation.lock',timeout=10 if args.command in ('initial-admin','settings') else 0) as release_lock:
+        with (_linux_stop_lease(controller, args.command),
+              lock(controller.directory/'operation.lock',timeout=10 if args.command in ('initial-admin','settings') else 0) as release_lock):
+            pending_stop = _linux_stop_intent(controller)
+            if pending_stop is not None:
+                if args.command != 'stop':
+                    raise ValueError('Complete the pending Community stop with an explicit stop retry')
+                if args.command == 'stop' and _linux_stop_snapshot(controller, controller.state(), controller.config()) != {
+                        key: pending_stop[key] for key in ('state', 'config')}:
+                    raise ValueError('Pending Community stop belongs to a different installation')
             if ((args.command == 'install' or args.command == 'backup' and args.action == 'restore')
                     and not controller.state_file.exists()
                     and release.has_relay_recovery_evidence(controller.directory)):
@@ -2944,11 +3001,27 @@ def main(argv=None):
                 confirm(text('stop',lang),args.yes,lang)
                 controller.cancel_relay_reset_community_resume()
                 controller.require_no_stranded_relay_reset()
-            recovered = controller.recover()
+            recovered = False if pending_stop is not None else controller.recover()
             config = controller.config()
             if args.command in ('start','stop'):
                 if args.command == 'stop':
-                    controller.runtime.stop(controller.state(),config)
+                    state = controller.state()
+                    snapshot = _linux_stop_snapshot(controller, state, config) if not WINDOWS else None
+                    if snapshot is not None:
+                        intent = _linux_stop_intent(controller)
+                        if intent is None:
+                            intent = dict(schema=1, operation=os.urandom(16).hex(), **snapshot)
+                            save(_linux_stop_intent_path(controller), intent)
+                        elif {key: intent[key] for key in snapshot} != snapshot:
+                            raise ValueError('Pending Community stop belongs to a different installation')
+                        release_lock()
+                    controller.runtime.stop(state,config)
+                    if snapshot is not None:
+                        with lock(controller.directory/'operation.lock', timeout=10):
+                            if (_linux_stop_intent(controller) != intent or
+                                    _linux_stop_snapshot(controller, controller.state(), controller.config()) != snapshot):
+                                raise ValueError('Community stop installation changed before completion')
+                            remove(_linux_stop_intent_path(controller))
                 elif not recovered or controller.resume_interrupted_relay_community(explicit=True) is None:
                     controller.runtime.start(controller.state(),config)
                 print(text('changed',lang))

@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"log"
 	"path/filepath"
 	"time"
 
@@ -412,7 +413,9 @@ func prepareStandaloneRelayWithStartup(runtimeCtx, ctx context.Context, store *m
 		stopMaintenance()
 		if gate.grantInactivity != nil {
 			closing, finish := context.WithTimeout(context.WithoutCancel(runtimeCtx), relayMaintenanceTimeout)
-			_ = gate.closeGrantInactivity(closing)
+			if err := gate.closeGrantInactivity(closing); err != nil {
+				log.Printf("DM Relay clean inactivity coverage close failed: %v", err)
+			}
 			finish()
 		}
 		stop()

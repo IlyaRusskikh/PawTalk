@@ -397,11 +397,12 @@ class RelaySupervisorCommandTests(unittest.TestCase):
             operator = stack.enter_context(patch.object(relay_checkpoint_operator, 'RelayCheckpointOperator')).return_value
 
             def terminate_fixture(runtime_root, relay_id, *, preserve_mount, on_ready, checkpoint_stage, checkpoint_job,
-                                  operator_checkpoint):
+                                  operator_checkpoint, launch_guard):
                 self.assertEqual((runtime_root, relay_id), (Path('/run/pawtalk-relay-authority'), self.relay_id))
                 self.assertIs(preserve_mount, True)
                 self.assertIs(operator_checkpoint, True)
                 self.assertEqual((checkpoint_stage, checkpoint_job), (operator.prepare_stage, operator.serve))
+                self.assertTrue(callable(launch_guard))
                 on_ready()
                 sig, handler = signal.call_args.args
                 self.assertEqual(sig, cli.signal.SIGTERM)
@@ -419,6 +420,30 @@ class RelaySupervisorCommandTests(unittest.TestCase):
         self.assertEqual(signal.call_args.args, (cli.signal.SIGTERM, previous))
         atomic.assert_not_called()
         run.assert_not_called()
+
+    def test_supervisor_launch_rechecks_stop_intent_after_command_preflight(self):
+        stack, atomic, run = self.host_operations()
+        with tempfile.TemporaryDirectory() as temporary, stack:
+            self.controller.directory = Path(temporary)
+            stack.enter_context(patch.object(cli, '_registered_relay_unit', return_value=(self.unit_path, cli.RELAY_SUPERVISOR_UNIT)))
+            stack.enter_context(patch.object(cli, '_relay_supervisor_notify_address', return_value='\0/relay-testing'))
+            stack.enter_context(patch.object(cli.signal, 'signal', return_value=None))
+            operator = stack.enter_context(patch.object(relay_checkpoint_operator, 'RelayCheckpointOperator')).return_value
+
+            def intent_before_locked_launch(_runtime_root, _relay_id, **options):
+                # The command preflight ran before stop persisted its intent.
+                cli.save(cli._linux_stop_intent_path(self.controller), {
+                    'schema': 1, 'operation': 'a' * 32, 'state': 'b' * 64, 'config': 'c' * 64,
+                })
+                options['launch_guard']()  # Called by Controller while operation.lock is held.
+
+            self.controller.serve_relay_authority.side_effect = intent_before_locked_launch
+            with self.assertRaisesRegex(ValueError, 'pending Community stop'):
+                cli.relay_authority_command(self.controller, self.arguments('supervise'))
+            self.controller.serve_relay_authority.assert_called_once()
+            operator.close.assert_called_once()
+            atomic.assert_not_called()
+            run.assert_not_called()
 
     def test_checkpoint_targets_active_supervisor_and_reports_partial_outcome(self):
         for active, result, expected in (

@@ -457,7 +457,14 @@ class RelayRecoveryAuthorityTests(unittest.TestCase):
         runtime_root.mkdir(mode=0o700)
         launches = []
         served = []
+        guarded = []
         process = object()
+
+        def launch_guard():
+            with self.assertRaisesRegex(ValueError, 'Another PawTalk operation'):
+                with controller.lock(self.authority.lock_file, timeout=0):
+                    self.fail('supervisor launch guard ran without operation.lock')
+            guarded.append(True)
 
         def start(state, config, run_directory, binding, **bootstrap):
             self.assertEqual(state['project'], self.project)
@@ -491,8 +498,8 @@ class RelayRecoveryAuthorityTests(unittest.TestCase):
                 self.manager.runtime, 'start_relay', side_effect=start, create=True) as started, patch.object(
                     self.manager.runtime, 'relay_process', side_effect=pin), patch.object(
                         self.authority, 'serve_runtime_process', side_effect=serve):
-            self.manager.serve_relay_authority(runtime_root, relay_id)
-            self.manager.serve_relay_authority(runtime_root, relay_id)
+            self.manager.serve_relay_authority(runtime_root, relay_id, launch_guard=launch_guard)
+            self.manager.serve_relay_authority(runtime_root, relay_id, launch_guard=launch_guard)
             self.assertEqual(started.call_count, 2)
             with self.assertRaisesRegex(ValueError, 'different Relay identity'):
                 self.manager.serve_relay_authority(runtime_root, 'e' * 64)
@@ -502,9 +509,10 @@ class RelayRecoveryAuthorityTests(unittest.TestCase):
                 self.manager.serve_relay_authority(runtime_root, relay_id)
             self.assertEqual(started.call_count, 2)
             self.authority.finalize(self.project, self.generation, self.next)
-            self.manager.serve_relay_authority(runtime_root, relay_id)
+            self.manager.serve_relay_authority(runtime_root, relay_id, launch_guard=launch_guard)
             self.assertEqual(started.call_count, 3)
         self.assertEqual(len(set(served)), 3)
+        self.assertEqual(guarded, [True] * 3)
         self.assertEqual([launch[3] for launch in launches], [
             {'genesis_operation': self.first['operation']}, {}, {},
         ])
