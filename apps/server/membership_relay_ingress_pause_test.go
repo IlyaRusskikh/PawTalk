@@ -101,7 +101,7 @@ func TestStandaloneRelayPausedIngressDrainsAcceptedPackets(t *testing.T) {
 		if pressureHigh.Load() {
 			cpu = 92
 		}
-		return relayPressureSample{cpuUsedPercent: cpu, memoryUsedPercent: 50, diskFreeBytes: 500}, nil
+		return relayPressureSample{cpuUsedPercent: cpu, memoryUsedPercent: 50, diskFreeBytes: 500, diskMeasured: true}, nil
 	}
 	withPressure := policy
 	withPressure.resourcePressure = &pressurePolicy

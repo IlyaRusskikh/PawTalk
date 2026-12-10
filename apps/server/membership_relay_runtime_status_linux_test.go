@@ -114,13 +114,22 @@ func TestRelayOperationsAndGrantInventoryUnixOffersBindExactPeerHeadAndPurpose(t
 		!snapshot.Windows[0].Partial || len(snapshot.Metrics) != 4 {
 		t.Fatalf("unexpected exact operational projection: %+v", snapshot)
 	}
+	gate.resourcePressure = &relayPressureState{maxSampleAge: 3 * time.Second}
+	gate.resourcePressure.observe(gate.clock(), testRelayPressurePolicy(),
+		relayPressureSample{diskFreeBytes: 300, diskMeasured: true}, errRelayResourcePressure)
 	frame, err = offer(0, true)
-	if err != nil || !verify(frame, host.confirmed, 0, statusDomain) || strings.Contains(string(frame[32:]), "coverageStartedAtMs") {
+	if err != nil || !verify(frame, host.confirmed, 0, statusDomain) ||
+		strings.Contains(string(frame[32:]), "coverageStartedAtMs") || strings.Contains(string(frame[32:]), `"disk"`) {
 		t.Fatal("default status offer changed its established wire", err)
 	}
 	frame, err = offer(relayRuntimeStatusDiskOffer, true)
 	if err != nil || !verify(frame, host.confirmed, relayRuntimeStatusDiskOffer, statusDomain) || strings.Contains(string(frame[32:]), "entries") {
 		t.Fatal("disk status offer changed its established wire", err)
+	}
+	var status relayRuntimeStatus
+	if json.Unmarshal(frame[32:], &status) != nil || status.Disk == nil || status.Disk.FreeBytes != 300 ||
+		!gate.resourcePressure.constrained(gate.clock()) {
+		t.Fatalf("verified disk offer lost the partial measurement or reopened ingress: %+v", status)
 	}
 	const inventoryDomain = "pawtalk-relay-grant-inventory-reply-v1"
 	frame, err = offer(relayGrantInventoryOffer, true)
@@ -338,7 +347,7 @@ func TestRelayRuntimeStatusDiskSampleIsOptionalAndIndependentlyFresh(t *testing.
 	if (*relayPressureState)(nil).diskObservation(now) != nil || state.diskObservation(now) != nil {
 		t.Fatal("unobserved disk space supplied a value")
 	}
-	state.observe(now, policy, relayPressureSample{cpuUsedPercent: 99, diskFreeBytes: 0}, nil)
+	state.observe(now, policy, relayPressureSample{cpuUsedPercent: 99, diskFreeBytes: 0, diskMeasured: true}, nil)
 	disk := state.diskObservation(now)
 	if disk == nil || disk.ObservedAtMS != now.UnixMilli() || disk.ExpiresAtMS != now.Add(3*time.Second).UnixMilli() ||
 		disk.FreeBytes != 0 || disk.Minimum != 12 || disk.Recovery != 20 {
@@ -347,8 +356,15 @@ func TestRelayRuntimeStatusDiskSampleIsOptionalAndIndependentlyFresh(t *testing.
 	if state.diskObservation(now.Add(3*time.Second)) != nil || state.diskObservation(now.Add(-time.Millisecond)) != nil {
 		t.Fatal("an expired or future measurement remained current")
 	}
-	state.observe(now.Add(time.Second), policy, relayPressureSample{}, errRelayResourcePressure)
-	if state.diskObservation(now.Add(time.Second)) != nil {
-		t.Fatal("failed resource measurement retained a disk snapshot")
+	partialAt := now.Add(time.Second)
+	state.observe(partialAt, policy, relayPressureSample{diskFreeBytes: 30, diskMeasured: true}, errRelayResourcePressure)
+	partial := state.diskObservation(partialAt)
+	if partial == nil || partial.ObservedAtMS != partialAt.UnixMilli() || partial.FreeBytes != 30 || !state.constrained(partialAt) {
+		t.Fatalf("disk observation was lost or incomplete pressure reopened ingress: %+v", partial)
+	}
+	missingAt := partialAt.Add(time.Second)
+	state.observe(missingAt, policy, relayPressureSample{}, errRelayResourcePressure)
+	if state.diskObservation(missingAt) != nil {
+		t.Fatal("failed disk measurement retained a previous disk snapshot")
 	}
 }

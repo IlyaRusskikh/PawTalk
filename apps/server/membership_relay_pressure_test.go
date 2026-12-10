@@ -20,8 +20,8 @@ func TestRelayResourcePressureWatermarksAndStaleSamples(t *testing.T) {
 	policy := testRelayPressurePolicy()
 	state := &relayPressureState{maxSampleAge: 3 * time.Second}
 	now := time.Now()
-	low := relayPressureSample{cpuUsedPercent: 25, memoryUsedPercent: 30, diskFreeBytes: 300}
-	mid := relayPressureSample{cpuUsedPercent: 85, memoryUsedPercent: 80, diskFreeBytes: 150}
+	low := relayPressureSample{cpuUsedPercent: 25, memoryUsedPercent: 30, diskFreeBytes: 300, diskMeasured: true}
+	mid := relayPressureSample{cpuUsedPercent: 85, memoryUsedPercent: 80, diskFreeBytes: 150, diskMeasured: true}
 	step := func(sample relayPressureSample, err error, want bool) {
 		t.Helper()
 		now = now.Add(time.Second)
@@ -42,9 +42,10 @@ func TestRelayResourcePressureWatermarksAndStaleSamples(t *testing.T) {
 	openAfterLow()
 	step(mid, nil, false)
 	for _, sample := range []relayPressureSample{
-		{cpuUsedPercent: 90, memoryUsedPercent: 30, diskFreeBytes: 300},
-		{cpuUsedPercent: 25, memoryUsedPercent: 90, diskFreeBytes: 300},
-		{cpuUsedPercent: 25, memoryUsedPercent: 30, diskFreeBytes: 100},
+		{cpuUsedPercent: 90, memoryUsedPercent: 30, diskFreeBytes: 300, diskMeasured: true},
+		{cpuUsedPercent: 25, memoryUsedPercent: 90, diskFreeBytes: 300, diskMeasured: true},
+		{cpuUsedPercent: 25, memoryUsedPercent: 30, diskFreeBytes: 100, diskMeasured: true},
+		{cpuUsedPercent: 25, memoryUsedPercent: 30, diskFreeBytes: 300},
 	} {
 		step(sample, nil, true)
 		step(low, nil, true)
@@ -68,7 +69,7 @@ func TestRelayResourcePressureWatermarksAndStaleSamples(t *testing.T) {
 func TestRelayLocalPressureSampling(t *testing.T) {
 	directory := t.TempDir()
 	stats, err := readRelayPressureCounters([]string{directory})
-	if err != nil || stats.cpuTotal == 0 || stats.cpuIdle > stats.cpuTotal ||
+	if err != nil || !stats.diskMeasured || stats.cpuTotal == 0 || stats.cpuIdle > stats.cpuTotal ||
 		stats.memoryTotal == 0 || stats.memoryFree > stats.memoryTotal || stats.diskFree == 0 {
 		t.Fatalf("invalid OS counters: %+v, %v", stats, err)
 	}
@@ -83,14 +84,14 @@ func TestRelayLocalPressureSampling(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := sample(); !errors.Is(err, errRelayResourcePressure) {
-		t.Fatalf("first observation has no CPU delta: %v", err)
+	if observed, err := sample(); !errors.Is(err, errRelayResourcePressure) || !observed.diskMeasured || observed.diskFreeBytes == 0 {
+		t.Fatalf("first observation should have a disk sample even without a CPU delta: %+v, %v", observed, err)
 	}
 	deadline := time.Now().Add(time.Second)
 	for time.Now().Before(deadline) {
 		time.Sleep(10 * time.Millisecond)
 		observed, err := sample()
-		if err == nil && observed.diskFreeBytes > 0 && observed.cpuUsedPercent <= 100 && observed.memoryUsedPercent <= 100 {
+		if err == nil && observed.diskMeasured && observed.diskFreeBytes > 0 && observed.cpuUsedPercent <= 100 && observed.memoryUsedPercent <= 100 {
 			return
 		}
 	}

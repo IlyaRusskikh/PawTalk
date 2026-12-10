@@ -714,6 +714,8 @@ Operators with the additional user-view permission can inspect an admitted Frien
 
 Windows Manager Desktop and TUI can read the same counters from a managed Server. The private named-pipe exchange verifies the running child in the Manager job, the current host authority record and a fresh challenge. The staged Windows runtime test exercised the real process job, Server and JetStream and verified the projection through the Manager. The interfaces show unavailable values when the check fails and keep delivery readiness separate. Elevated installed SCM and power-loss tests remain open.
 
+A fresh disk observation remains available through the existing authenticated disk status offer when CPU or memory pressure is unknown. The Server publishes the minimum of the verified volume readings only after every required volume was measured within the sampling interval. Missing CPU, memory or disk data still constrains new Relay work under the qualified pressure policy.
+
 Manager TUI’s Resources section lets operators set warning thresholds for measured profile quotas, sessions, queue and attachment bytes, and available disk space. Manager keeps the preferences locally. The overview groups current warnings and omits unavailable or stale measurements. The thresholds affect warning display only.
 
 In Windows Manager TUI, the Relay help screen now uses the fresh verified runtime observation to choose guidance for a broker fault, low disk space, resource pressure, or storage and version problems. When the observation expires, the screen returns to general guidance and keeps the selected item. Test coverage uses the supported Windows and Linux Python paths, with simulated observations and selection timers for Windows.

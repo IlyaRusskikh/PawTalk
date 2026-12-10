@@ -20,6 +20,20 @@ type relayWindowsMemoryStatus struct {
 
 func readRelayPressureCounters(paths []string) (relayPressureCounters, error) {
 	var counters relayPressureCounters
+	for index, path := range paths {
+		name, err := windows.UTF16PtrFromString(path)
+		if err != nil {
+			return counters, err
+		}
+		var free uint64
+		if err := windows.GetDiskFreeSpaceEx(name, &free, nil, nil); err != nil {
+			return counters, err
+		}
+		if index == 0 || free < counters.diskFree {
+			counters.diskFree = free
+		}
+	}
+	counters.diskMeasured = len(paths) > 0
 	var idle, kernel, user windows.Filetime
 	result, _, err := relayPressureGetSystemTimes.Call(
 		uintptr(unsafe.Pointer(&idle)), uintptr(unsafe.Pointer(&kernel)), uintptr(unsafe.Pointer(&user)))
@@ -42,19 +56,6 @@ func readRelayPressureCounters(paths []string) (relayPressureCounters, error) {
 		return counters, err
 	}
 	counters.memoryTotal, counters.memoryFree = memory.physicalTotal, memory.physicalAvailable
-	for index, path := range paths {
-		name, err := windows.UTF16PtrFromString(path)
-		if err != nil {
-			return counters, err
-		}
-		var free uint64
-		if err := windows.GetDiskFreeSpaceEx(name, &free, nil, nil); err != nil {
-			return counters, err
-		}
-		if index == 0 || free < counters.diskFree {
-			counters.diskFree = free
-		}
-	}
 	return counters, nil
 }
 

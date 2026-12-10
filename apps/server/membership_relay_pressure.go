@@ -16,6 +16,7 @@ type relayPressureSample struct {
 	cpuUsedPercent    uint8
 	memoryUsedPercent uint8
 	diskFreeBytes     uint64
+	diskMeasured      bool
 }
 
 // Only the qualified launch owner supplies this policy and its local source.
@@ -69,14 +70,14 @@ func (state *relayPressureState) observe(now time.Time, policy relayPressurePoli
 	state.lastObserved = now
 	var disk *relayRuntimeDiskObservation
 	expires := now.Add(state.maxSampleAge).UnixMilli()
-	if err == nil && sample.cpuUsedPercent <= 100 && sample.memoryUsedPercent <= 100 &&
+	if sample.diskMeasured &&
 		sample.diskFreeBytes <= relayHostSafeInteger && policy.diskLow < policy.diskHigh &&
 		policy.diskLow > 0 && policy.diskHigh <= relayHostSafeInteger && now.UnixMilli() > 0 && expires <= relayHostSafeInteger {
 		disk = &relayRuntimeDiskObservation{ObservedAtMS: now.UnixMilli(), ExpiresAtMS: expires,
 			FreeBytes: int64(sample.diskFreeBytes), Minimum: int64(policy.diskLow), Recovery: int64(policy.diskHigh)}
 	}
 	state.disk.Store(disk)
-	if err != nil || sample.cpuUsedPercent > 100 || sample.memoryUsedPercent > 100 ||
+	if err != nil || !sample.diskMeasured || sample.cpuUsedPercent > 100 || sample.memoryUsedPercent > 100 ||
 		sample.cpuUsedPercent >= policy.cpuHigh || sample.memoryUsedPercent >= policy.memoryHigh ||
 		sample.diskFreeBytes <= policy.diskLow {
 		state.lastAllowed.Store(nil)
@@ -102,6 +103,7 @@ type relayPressureCounters struct {
 	cpuTotal, cpuIdle       uint64
 	memoryTotal, memoryFree uint64
 	diskFree                uint64
+	diskMeasured            bool
 }
 
 type relayAttachmentPressureSource interface {
@@ -121,36 +123,35 @@ func newRelayLocalPressureSampler(paths []string, attachmentFree func() (uint64,
 	var prior relayPressureCounters
 	return func() (relayPressureSample, error) {
 		current, err := readRelayPressureCounters(paths)
-		if err != nil {
-			prior = relayPressureCounters{}
-			return relayPressureSample{}, err
-		}
-		if attachmentFree != nil {
-			free, err := attachmentFree()
-			if err != nil {
+		if current.diskMeasured && attachmentFree != nil {
+			free, diskErr := attachmentFree()
+			if diskErr != nil {
 				prior = relayPressureCounters{}
-				return relayPressureSample{}, err
+				return relayPressureSample{}, diskErr
 			}
 			current.diskFree = min(current.diskFree, free)
+		}
+		sample := relayPressureSample{diskFreeBytes: current.diskFree, diskMeasured: current.diskMeasured}
+		if err != nil {
+			prior = relayPressureCounters{}
+			return sample, err
 		}
 		previous := prior
 		prior = current
 		if previous.cpuTotal == 0 || current.cpuTotal <= previous.cpuTotal || current.cpuIdle < previous.cpuIdle ||
 			current.memoryTotal == 0 || current.memoryFree > current.memoryTotal {
-			return relayPressureSample{}, errRelayResourcePressure
+			return sample, errRelayResourcePressure
 		}
 		total, idle := current.cpuTotal-previous.cpuTotal, current.cpuIdle-previous.cpuIdle
 		if idle > total {
-			return relayPressureSample{}, errRelayResourcePressure
+			return sample, errRelayResourcePressure
 		}
 		percent := func(used, available uint64) uint8 {
 			return uint8(math.Ceil(100 * (float64(used) / float64(available))))
 		}
-		return relayPressureSample{
-			cpuUsedPercent:    percent(total-idle, total),
-			memoryUsedPercent: percent(current.memoryTotal-current.memoryFree, current.memoryTotal),
-			diskFreeBytes:     current.diskFree,
-		}, nil
+		sample.cpuUsedPercent = percent(total-idle, total)
+		sample.memoryUsedPercent = percent(current.memoryTotal-current.memoryFree, current.memoryTotal)
+		return sample, nil
 	}, nil
 }
 
@@ -171,6 +172,7 @@ func startRelayPressureMonitor(ctx context.Context, policy *relayPressurePolicy,
 				return
 			}
 			if time.Since(started) > policy.interval {
+				sample.diskMeasured = false
 				err = errRelayResourcePressure
 			}
 			state.observe(started, *policy, sample, err)

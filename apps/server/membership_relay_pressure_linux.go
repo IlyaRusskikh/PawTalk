@@ -11,15 +11,6 @@ import (
 
 func readRelayPressureCounters(paths []string) (relayPressureCounters, error) {
 	var counters relayPressureCounters
-	if err := readRelayCPUCounters(&counters); err != nil {
-		return counters, err
-	}
-	if err := readRelayMemoryCounters(&counters); err != nil {
-		return counters, err
-	}
-	if err := readRelayCgroupMemoryPressure(&counters); err != nil {
-		return counters, err
-	}
 	for index, path := range paths {
 		var disk unix.Statfs_t
 		if err := unix.Statfs(path, &disk); err != nil {
@@ -33,7 +24,15 @@ func readRelayPressureCounters(paths []string) (relayPressureCounters, error) {
 			counters.diskFree = free
 		}
 	}
-	return counters, nil
+	counters.diskMeasured = len(paths) > 0
+	if err := readRelayCPUCounters(&counters); err != nil {
+		return counters, err
+	}
+	if err := readRelayMemoryCounters(&counters); err != nil {
+		return counters, err
+	}
+	err := readRelayCgroupMemoryPressure(&counters)
+	return counters, err
 }
 
 func relayLinuxDiskFree(disk unix.Statfs_t) (uint64, error) {
