@@ -604,12 +604,14 @@ async function verifyStockWindows(input, sender, qualified, copy, previewDigest,
   }
 }
 
-async function sendFromStockPaw(input, sender, qualified, sourceBytes, existingEnvelopes) {
+async function sendFromStockPaw(input, sender, qualified, member, existingEnvelopes) {
   // Transfer ownership of the one writable sender database. A second active
   // Signal writer must never run from a copied SQLCipher snapshot.
   const home = sender.stockHome;
   const target = path.join(home, 'messenger', sender.local.profileId);
-  const sourcePath = path.join(input.directory, 'stock-sender-original.png');
+  assert.equal(member.manifest.file.kind, 'video');
+  assert.equal(member.manifest.file.mediaType, 'video/webm');
+  const sourcePath = path.join(input.directory, 'stock-sender-original.webm');
   const control = path.join(input.directory, 'stock-live-' + randomBytes(8).toString('hex') + '.json');
   const moved = [];
   let child, closed, workError, packet, freshAddress;
@@ -617,7 +619,7 @@ async function sendFromStockPaw(input, sender, qualified, sourceBytes, existingE
   await sender.storage.close();
   try {
     await fs.mkdir(target, { recursive: true });
-    await fs.writeFile(sourcePath, sourceBytes, { flag: 'wx' });
+    await fs.writeFile(sourcePath, member.original, { flag: 'wx' });
     for (const suffix of ['', '-wal', '-shm']) {
       try {
         const from = sender.db + suffix;
@@ -1008,7 +1010,7 @@ contextBridge.exposeInMainWorld('previewFixture', {
         }
       }
       await stageStockConsent(input.alternate, 'alternate', sender, qualified, friendship);
-      const live = await sendFromStockPaw(input, sender, qualified, members[0].original,
+      const live = await sendFromStockPaw(input, sender, qualified, members[1],
         new Set(alternateCopies.map(copy => copy.address.envelopeId)));
       assert.ok(live.packet.ciphertext.length > 0, 'Stock Paw must upload an authenticated packet');
       const target = alternate.targets.find(item => item.peer === qualified);
@@ -1034,7 +1036,8 @@ contextBridge.exposeInMainWorld('previewFixture', {
       assert.ok(pending.preview?.bytes, 'Qualified device must decode a preview without original download');
       const presentation = await qualified.storage.transaction(tx => readStoredDMIncomingFilePresentation(tx, selection));
       assert.ok(presentation?.thumbnail?.manifest);
-      stockCopy.member = { manifest: presentation.thumbnail.manifest, original: members[0].original };
+      assert.equal(presentation.thumbnail.manifest.file.kind, 'video');
+      stockCopy.member = { manifest: presentation.thumbnail.manifest, original: members[1].original };
       const jpegDigest = hash(Buffer.from(pending.preview.bytes, 'base64'));
       await qualified.storage.close();
       const previewCleanup = { verified: false };
@@ -1052,7 +1055,7 @@ contextBridge.exposeInMainWorld('previewFixture', {
       assert.ok(saved?.manifest && saved?.address);
       const original = await previewReceivedFriendsFile({ directory, address: saved.address,
         manifest: saved.manifest, requireCurrent: active, signal });
-      assert.deepEqual(Buffer.from(original.bytes), members[0].original);
+      assert.deepEqual(Buffer.from(original.bytes), members[1].original);
       const reverse = { senderProfileId: stockCopy.address.recipientProfileId,
         senderDeviceId: stockCopy.address.recipientDeviceId, recipientProfileId: stockCopy.address.senderProfileId,
         recipientDeviceId: stockCopy.address.senderDeviceId, envelopeId: stockCopy.address.envelopeId };
