@@ -8,11 +8,12 @@ import unittest
 from unittest.mock import patch
 from contextlib import redirect_stdout,redirect_stderr
 from pathlib import Path
+from types import SimpleNamespace
 import sys
 sys.path.insert(0,str(Path(__file__).resolve().parents[3]/'apps/manager/linux'))
 from pawtalk_manager.config import read_config, write_config, save, validate, lock
 from pawtalk_manager.controller import Controller
-from pawtalk_manager import release, bundles, cli
+from pawtalk_manager import release, bundles, cli, controller as manager_controller
 
 
 class PowerLoss(BaseException):
@@ -78,6 +79,44 @@ class ControllerTests(unittest.TestCase):
         self.c.install({'PAWTALK_PUBLIC_IP':'203.0.113.10'},self.manifest,template,'0.1.0')
 
     def tearDown(self): self.temp.cleanup()
+
+    def test_manager_timer_snapshot_rejects_uncertain_systemd_state(self):
+        response = lambda code, output: SimpleNamespace(returncode=code, stdout=output)
+        with patch.object(manager_controller.subprocess, 'run', side_effect=[
+            response(1, b''), response(3, b'inactive'),
+            response(0, b'enabled\n'), response(0, b'active\n'),
+        ]):
+            self.assertEqual(manager_controller._manager_timer_snapshot(), {
+                'pawtalk-health.timer': {'enabled': 'missing', 'active': False},
+                'pawtalk-update.timer': {'enabled': 'enabled', 'active': True},
+            })
+        with patch.object(manager_controller.subprocess, 'run', side_effect=[
+            response(0, b'enabled\n'), response(3, b'failed\n'),
+        ]):
+            with self.assertRaisesRegex(ValueError, 'timer activity'):
+                manager_controller._manager_timer_snapshot()
+        with patch.object(manager_controller, 'run') as run_systemd:
+            with self.assertRaisesRegex(ValueError, 'Invalid saved Manager timer state'):
+                manager_controller._quiesce_manager_timers({
+                    'pawtalk-health.timer': {'enabled': 'missing', 'active': False},
+                })
+            run_systemd.assert_not_called()
+
+    def test_manager_timer_recovery_waits_for_original_systemd_host(self):
+        state, config = self.c.state(), self.c.config()
+        save(self.c.etc/'trust.json', {'server': {}, 'manager': {}})
+        entry = self.c.transaction(state, config, 'manager-update')
+        entry['timerStates'] = {
+            'pawtalk-health.timer': {'enabled': 'missing', 'active': False},
+            'pawtalk-update.timer': {'enabled': 'missing', 'active': False},
+        }
+        save(self.c.journal, entry)
+        old_template = self.c.template.read_bytes()
+        with self.assertRaisesRegex(RuntimeError, 'requires the original systemd host'):
+            self.c.recover()
+        self.assertEqual(self.c.state(), state)
+        self.assertEqual(self.c.template.read_bytes(), old_template)
+        self.assertEqual(json.loads(self.c.journal.read_text()), entry)
 
     def migration_command(self,state,config,*args,archive=None):
         server_id = 'a'*32

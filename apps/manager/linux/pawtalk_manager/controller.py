@@ -35,6 +35,66 @@ _MANAGER_UNIT_NAMES = frozenset({
     'pawtalk-update.service', 'pawtalk-update.timer',
     'pawtalk-health.service', 'pawtalk-health.timer',
 })
+_MANAGER_TIMER_NAMES = ('pawtalk-health.timer', 'pawtalk-update.timer')
+
+
+def _manager_timer_snapshot():
+    """Record host timer state before an update mutates systemd."""
+    snapshot = {}
+    for name in _MANAGER_TIMER_NAMES:
+        enabled = subprocess.run(['systemctl', 'is-enabled', name], capture_output=True, timeout=10)
+        active = subprocess.run(['systemctl', 'is-active', name], capture_output=True, timeout=10)
+        if enabled.returncode == 0 and enabled.stdout.strip() == b'enabled':
+            state = 'enabled'
+        elif enabled.returncode == 1 and enabled.stdout.strip() == b'disabled':
+            state = 'disabled'
+        elif enabled.returncode == 1 and enabled.stdout.strip() in (b'', b'not-found'):
+            state = 'missing'
+        else:
+            raise ValueError('Unable to verify Manager timer enablement')
+        if active.returncode == 0 and active.stdout.strip() == b'active':
+            running = True
+        elif active.returncode == 3 and active.stdout.strip() == b'inactive':
+            running = False
+        else:
+            raise ValueError('Unable to verify Manager timer activity')
+        snapshot[name] = {'enabled': state, 'active': running}
+    return snapshot
+
+
+def _validate_manager_timer_snapshot(snapshot):
+    if (type(snapshot) is not dict or set(snapshot) != set(_MANAGER_TIMER_NAMES)
+            or any(type(value) is not dict or set(value) != {'enabled', 'active'}
+                   or value['enabled'] not in ('enabled', 'disabled', 'missing')
+                   or type(value['active']) is not bool for value in snapshot.values())):
+        raise ValueError('Invalid saved Manager timer state')
+
+
+def _quiesce_manager_timers(snapshot):
+    _validate_manager_timer_snapshot(snapshot)
+    for name in _MANAGER_TIMER_NAMES:
+        # Stop the newly installed timer while its unit file still exists.
+        # Once the old snapshot removes that file, systemctl disable may fail.
+        if (Path('/etc/systemd/system')/name).exists():
+            run(['systemctl', 'stop', name])
+            if snapshot[name]['enabled'] != 'enabled':
+                run(['systemctl', 'disable', name])
+
+
+def _restore_manager_timers(snapshot):
+    _validate_manager_timer_snapshot(snapshot)
+    for name in _MANAGER_TIMER_NAMES:
+        state = snapshot[name]
+        if state['enabled'] == 'enabled':
+            run(['systemctl', 'enable', name])
+        if state['active']:
+            run(['systemctl', 'start', name])
+        else:
+            # A unit with no recorded failure may return nonzero here. The
+            # final authoritative snapshot decides whether recovery succeeded.
+            subprocess.run(['systemctl', 'reset-failed', name], capture_output=True, timeout=10)
+    if _manager_timer_snapshot() != snapshot:
+        raise RuntimeError('Manager timer state changed during recovery')
 
 
 def checksum(file):
@@ -1708,6 +1768,8 @@ class Controller:
             units = self.root/'etc/systemd/system'
             entry['units'] = {p.name:base64.b64encode(p.read_bytes()).decode()
                               for p in units.glob('pawtalk-*') if p.name in _MANAGER_UNIT_NAMES}
+            if self.root == Path('/') and Path('/run/systemd/system').is_dir():
+                entry['timerStates'] = _manager_timer_snapshot()
         save(self.journal,entry)
         return entry
 
@@ -1916,6 +1978,10 @@ class Controller:
         if entry['phase'] == 'committed':
             remove(self.journal)
             return True
+        if entry['kind'] == 'manager-update' and 'timerStates' in entry:
+            if self.root != Path('/') or not Path('/run/systemd/system').is_dir():
+                raise RuntimeError('Manager timer recovery requires the original systemd host')
+            _quiesce_manager_timers(entry['timerStates'])
         if entry['kind'] == 'backup':
             self._require_backup_checkpoint()
         state,config = entry['previous'],entry['config']
@@ -1972,6 +2038,8 @@ class Controller:
                         remove(path)
             if self.root == Path('/') and Path('/run/systemd/system').is_dir():
                 run(['systemctl','daemon-reload'])
+                if 'timerStates' in entry:
+                    _restore_manager_timers(entry['timerStates'])
         # A killed exporter cannot finalize its temporary snapshot. The shared
         # operation lock excludes active backups; remove only our exact private names.
         for partial in self.backups.glob('.backup-*'):
