@@ -2660,6 +2660,9 @@ test('queueing text requires the current conversation and returns only a durable
   const first = await service.conversation(address);
   assert.match(first.sendToken, /^[a-f0-9]{32}$/);
   assert.notEqual(first.sendToken, first.draftToken);
+  assert.deepEqual(await service.sendConversation({ ...address, text: 'qa17' }), { status: 'invalid-request' },
+    'Raw Windows notification text cannot use the ordinary send path without a conversation token');
+  assert.equal(stage.mock.callCount(), 0);
   assert.equal((await service.conversation({ ...address, cursor: first.nextCursor })).sendToken, undefined);
   assert.deepEqual(await service.saveConversationDraft({ ...address, text: 'draft text', token: first.draftToken }), { status: 'saved' });
   const intent = { ...address, text: 'private', token: first.sendToken };

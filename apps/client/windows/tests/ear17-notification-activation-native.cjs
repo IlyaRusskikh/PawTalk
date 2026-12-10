@@ -21,7 +21,7 @@ function finish(code) {
 
 app.whenReady().then(async () => {
   try {
-    assert.ok(['live', 'cold', 'unsupported'].includes(mode));
+    assert.ok(['live', 'cold', 'unsupported', 'os-live'].includes(mode));
     assert.equal(process.versions.electron, '45.2.1');
     const canReply = Native => process.platform === 'win32' && Native?.isSupported?.() === true &&
       typeof Native.handleActivation === 'function';
@@ -43,6 +43,7 @@ app.whenReady().then(async () => {
     let currentRevision = 1;
     const targets = new Map();
     const accepted = [];
+    let onAccepted;
     function claim(token, reply) {
       if (typeof token !== 'string' || !/^[a-f0-9]{32}$/.test(token) ||
           typeof reply !== 'string' || reply.length === 0 || reply.length > 256 ||
@@ -51,6 +52,7 @@ app.whenReady().then(async () => {
       if (!target || target.revision !== currentRevision) return false;
       targets.delete(token); // Claim before any async work; duplicate sources cannot act twice.
       accepted.push({ target, reply });
+      onAccepted?.();
       return true;
     }
     const activationHandler = details => {
@@ -78,7 +80,7 @@ app.whenReady().then(async () => {
     assert.equal(toast.body, 'New direct message');
     assert.equal(toast.hasReply, true);
     assert.equal(toast.replyPlaceholder, 'Reply');
-    toast.on('reply', details => claim(token, details?.reply));
+    toast.on('reply', (details, deprecatedReply) => claim(token, details?.reply ?? deprecatedReply));
     const shown = new Promise(resolve => {
       const timer = setTimeout(() => resolve(false), 3000);
       toast.once('show', () => { clearTimeout(timer); resolve(true); });
@@ -87,6 +89,22 @@ app.whenReady().then(async () => {
     toast.show();
     const osShow = await shown;
     assert.equal(osShow, true, 'Windows did not show the QA reply toast');
+    if (mode === 'os-live') {
+      // Run only under an explicit interactive QA command. No synthetic reply
+      // event is emitted here; the user must enter the harmless text "qa17".
+      const observed = await Promise.race([
+        new Promise(resolve => { onAccepted = () => resolve(true); }),
+        new Promise(resolve => setTimeout(() => resolve(false), 45_000)),
+      ]);
+      assert.equal(observed, true, 'No real Windows reply callback arrived');
+      assert.equal(accepted.length, 1);
+      assert.equal(accepted[0].reply, 'qa17');
+      assert.deepEqual(accepted[0].target, target);
+      toast.close();
+      console.log('PASS real Windows reply callback entered test-only Main; exact token claimed once; no send');
+      finish(0);
+      return;
+    }
     // Model both callbacks for one OS action. This tests claim idempotency;
     // it does not pretend that Action Center delivered either callback.
     toast.emit('reply', { reply: 'synthetic input' });
