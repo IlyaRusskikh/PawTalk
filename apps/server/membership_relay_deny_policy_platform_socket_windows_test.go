@@ -11,3 +11,6 @@ func managerDenyPostResetTransport(*testing.T, string, relayHostBinding, [32]byt
 func verifyPostResetPeerAndLoss(*testing.T, string, *relayAuthorityGate, relayDenyPolicyTestHost,
 	relayHostBinding, [32]byte) {
 }
+
+func verifyPostResetPidfdRuntime(*testing.T, string, relayHostBinding, [32]byte, relayAuthorityDatabase) {
+}

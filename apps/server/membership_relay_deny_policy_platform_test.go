@@ -35,7 +35,7 @@ import time
 from unittest.mock import patch
 
 sys.path.insert(0, sys.argv[1])
-from pawtalk_manager import config, controller, relay_deny_policy_bootstrap, release
+from pawtalk_manager import config, controller, relay_deny_policy_bootstrap, release, runtime
 
 fixture = json.loads(sys.stdin.readline())
 manager = controller.Controller(Path(sys.argv[2]))
@@ -49,10 +49,22 @@ with patch.object(controller, 'admin', return_value=True), patch.object(config, 
     listener.bind(fixture['path'])
     listener.listen(4)
     print('ready', flush=True)
-    while True:
-        connection, _ = listener.accept()
-        manager.relay_recovery.serve_runtime_connection(connection, binding,
-            bytes.fromhex(fixture['secret']), tuple(fixture['expectedPeer']))
+    if 'trackedPID' in fixture:
+        process = runtime.RelayRuntimeProcess(fixture['trackedPID'])
+        # Isolated QA runs the Go test binary as the invoking uid, rather than
+        # the production 65532 service account. pidfd and SO_PEERCRED remain real.
+        process._peer = tuple(fixture['expectedPeer'])
+        try:
+            manager.relay_recovery.serve_runtime_process(listener, binding,
+                bytes.fromhex(fixture['secret']), process)
+        finally:
+            process.close()
+            listener.close()
+    else:
+        while True:
+            connection, _ = listener.accept()
+            manager.relay_recovery.serve_runtime_connection(connection, binding,
+                bytes.fromhex(fixture['secret']), tuple(fixture['expectedPeer']))
 `
 
 func TestRelayDenyPolicyPlatformStoppedWorkerNegotiation(t *testing.T) {
@@ -212,6 +224,7 @@ func TestRelayDenyPolicyPlatformStoppedWorkerNegotiation(t *testing.T) {
 					if _, _, err := gate.observeCurrent(ctx); err != nil {
 						t.Fatalf("fresh grant did not reach a clean v3 head: %v", err)
 					}
+					verifyPostResetPidfdRuntime(t, host, binding, secret, gate.authority)
 					streamID, err := relaypolicy.DeviceMailboxBrokerStreamID(scope)
 					if err != nil {
 						t.Fatal(err)
