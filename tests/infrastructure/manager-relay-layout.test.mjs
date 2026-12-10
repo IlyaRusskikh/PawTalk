@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { access, mkdtemp, rm, unlink } from 'node:fs/promises';
+import { access, copyFile, mkdtemp, rm, unlink } from 'node:fs/promises';
 import { execFileSync } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
@@ -82,6 +82,111 @@ print('PASS Linux build/updater legacy, expanded, and partial layouts')
   } finally {
     assert.equal(path.dirname(destination), path.resolve(os.tmpdir()));
     assert.ok(path.basename(destination).startsWith('pawtalk-manager-layout-roundtrip-'));
+    await rm(destination, { recursive: true, force: true });
+  }
+});
+
+test('tagged Manager updaters accept the legacy bridge before EAR-09 expansion', {
+  skip: process.platform !== 'linux' && 'Tagged Linux updater contract requires Linux',
+}, async t => {
+  const peers = [
+    ['manager-v0.7.2', 'apps/manager/linux', '1421d53d15cf4c6569f1f4f08cbcffac886996a3'],
+    ['manager-v0.5.1', 'manager', '53452e905f860710a3df21d126b00b82ad10d4d7'],
+  ];
+  const git = ['-c', `safe.directory=${root}`];
+  const archivedPeers = process.env.PAWTALK_TAGGED_UPDATER_TARS;
+  if (!archivedPeers) {
+    try {
+      for (const [tag] of peers) {
+        execFileSync('git', [...git, 'rev-parse', '--verify', `${tag}^{commit}`], {
+          cwd: root, stdio: 'ignore', windowsHide: true,
+        });
+      }
+    } catch {
+      t.skip('Exact Manager peer tags are unavailable in this checkout');
+      return;
+    }
+  }
+  const destination = await mkdtemp(path.join(os.tmpdir(), 'pawtalk-manager-tagged-bridge-'));
+  try {
+    await stageManagerSource(root, path.join(destination, 'legacy'));
+    await stageManagerSource(root, path.join(destination, 'expanded'), { linuxRelayBootstrap: true });
+    const python = process.env.PAWTALK_PYTHON || 'python3';
+    const probe = String.raw`
+import hashlib, io, pathlib, sys, tarfile
+base = pathlib.Path(sys.argv[1])
+prefix = sys.argv[2]
+tag = sys.argv[3]
+expected_blob = sys.argv[4]
+old_root = base / (tag + '-source')
+with tarfile.open(base / (tag + '.tar'), 'r:') as archive:
+    for item in archive:
+        if item.isdir():
+            continue
+        parts = pathlib.PurePosixPath(item.name).parts
+        if not item.isfile() or not parts or any(part in ('', '.', '..') for part in parts):
+            raise AssertionError('unsafe tagged source path')
+        target = old_root.joinpath(*parts)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with archive.extractfile(item) as source:
+            target.write_bytes(source.read())
+old_updater = (old_root / prefix / 'pawtalk_manager' / 'bundles.py').read_bytes()
+actual_blob = hashlib.sha1(b'blob ' + str(len(old_updater)).encode() + b'\0' + old_updater).hexdigest()
+if actual_blob != expected_blob:
+    raise AssertionError('tagged updater source does not match pinned Git blob')
+def archive_layout(name):
+    source = base / name
+    output = base / (name + '.tar.gz')
+    with tarfile.open(output, 'w:gz') as archive:
+        for path in sorted(source.rglob('*')):
+            if path.is_file():
+                data = path.read_bytes()
+                item = tarfile.TarInfo(path.relative_to(source).as_posix())
+                item.size = len(data)
+                archive.addfile(item, io.BytesIO(data))
+    return output
+legacy = archive_layout('legacy')
+expanded = archive_layout('expanded')
+sys.path.insert(0, str(old_root / prefix))
+from pawtalk_manager import bundles as old
+try:
+    old.unpack(expanded, base / (tag + '-direct-full'))
+except ValueError as error:
+    if 'Unexpected/unsafe Manager archive entry' not in str(error):
+        raise
+else:
+    raise AssertionError('tagged updater accepted a direct EAR-09 expanded bundle')
+intermediate = base / (tag + '-intermediate')
+old.unpack(legacy, intermediate)
+old.self_test(intermediate)
+for name in list(sys.modules):
+    if name == 'pawtalk_manager' or name.startswith('pawtalk_manager.'):
+        del sys.modules[name]
+sys.path[0] = str(intermediate / 'manager')
+from pawtalk_manager import bundles as current
+if not hasattr(current, 'LINUX_RELAY_BOOTSTRAP_FILES'):
+    raise AssertionError('legacy-layout intermediate lacks expanded updater')
+current.unpack(expanded, base / (tag + '-full'))
+current.self_test(base / (tag + '-full'))
+print('PASS ' + tag + ' legacy bridge then complete EAR-09 bundle')
+`;
+    for (const [tag, prefix, blob] of peers) {
+      if (archivedPeers) {
+        await copyFile(path.join(archivedPeers, tag + '.tar'), path.join(destination, tag + '.tar'));
+      } else {
+        execFileSync('git', [...git, 'archive', '--format=tar',
+          `--output=${path.join(destination, tag + '.tar')}`, tag, `${prefix}/pawtalk_manager`], {
+          cwd: root, timeout: 30000, windowsHide: true,
+        });
+      }
+      const output = execFileSync(python, ['-B', '-X', 'utf8', '-c', probe, destination, prefix, tag, blob], {
+        cwd: root, encoding: 'utf8', timeout: 60000, windowsHide: true,
+      });
+      assert.match(output, new RegExp(`PASS ${tag} legacy bridge then complete EAR-09 bundle`));
+    }
+  } finally {
+    assert.equal(path.dirname(destination), path.resolve(os.tmpdir()));
+    assert.ok(path.basename(destination).startsWith('pawtalk-manager-tagged-bridge-'));
     await rm(destination, { recursive: true, force: true });
   }
 });
