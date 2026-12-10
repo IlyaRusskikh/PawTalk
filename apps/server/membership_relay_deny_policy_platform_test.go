@@ -12,7 +12,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -22,14 +21,15 @@ import (
 	"pawtalk/server/internal/relaypolicy"
 )
 
-// Test-only subprocess uses the same Manager dispatcher and persisted reset
-// state. The production OS root-owner check is covered by Manager tests; CI
-// may run this Linux integration under an unprivileged user.
+// Test-only socket server uses the same Manager dispatcher and persisted reset
+// state. Unprivileged CI has to replace only the root-owned key reader; the
+// root container run uses the production key reader and exact Unix peer check.
 const managerDenyPostResetRuntimeFixture = `
 from contextlib import nullcontext
 import json
 import os
 from pathlib import Path
+import socket
 import sys
 import time
 from unittest.mock import patch
@@ -37,7 +37,7 @@ from unittest.mock import patch
 sys.path.insert(0, sys.argv[1])
 from pawtalk_manager import config, controller, relay_deny_policy_bootstrap, release
 
-fixture = json.load(sys.stdin)
+fixture = json.loads(sys.stdin.readline())
 manager = controller.Controller(Path(sys.argv[2]))
 binding = fixture['binding']
 key = bytes(reversed(range(32)))
@@ -45,28 +45,15 @@ key_guard = nullcontext() if os.geteuid() == 0 else patch.object(
     relay_deny_policy_bootstrap, 'read_key', return_value=key)
 with patch.object(controller, 'admin', return_value=True), patch.object(config, 'secure'), patch.object(
         release, 'RELAY_RECOVERY_ARTIFACTS', {'compose': {'sha256:' + 'a' * 64: 3}, 'windows': {'b' * 64: 3}}), key_guard:
-    sys.stdout.buffer.write(manager.relay_recovery.handle_runtime_request(
-        fixture['wire'].encode(), binding, bytes.fromhex(fixture['secret']), time.monotonic() + 4))
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    listener.bind(fixture['path'])
+    listener.listen(4)
+    print('ready', flush=True)
+    while True:
+        connection, _ = listener.accept()
+        manager.relay_recovery.serve_runtime_connection(connection, binding,
+            bytes.fromhex(fixture['secret']), tuple(fixture['expectedPeer']))
 `
-
-func managerDenyPostResetExchange(t *testing.T, root string, binding relayHostBinding, secret [32]byte) exchangeRelayDenyPolicy {
-	t.Helper()
-	executable, source := relayManagerPython(t)
-	return func(ctx context.Context, wire []byte) ([]byte, error) {
-		input, err := json.Marshal(map[string]any{"binding": binding, "secret": hex.EncodeToString(secret[:]),
-			"wire": string(wire)})
-		if err != nil {
-			return nil, err
-		}
-		child := exec.CommandContext(ctx, executable, "-B", "-I", "-c", managerDenyPostResetRuntimeFixture, source, root)
-		child.Stdin = bytes.NewReader(input)
-		result, err := child.Output()
-		if failure, ok := err.(*exec.ExitError); ok {
-			return nil, fmt.Errorf("post-reset Manager: %w\n%s", err, failure.Stderr)
-		}
-		return bytes.TrimSpace(result), err
-	}
-}
 
 func TestRelayDenyPolicyPlatformStoppedWorkerNegotiation(t *testing.T) {
 	for _, downgrade := range []bool{false, true} {
@@ -171,7 +158,7 @@ func TestRelayDenyPolicyPlatformStoppedWorkerNegotiation(t *testing.T) {
 				if runtime.GOOS == "linux" {
 					// The same persisted Manager files now authorize the real
 					// Server's current SQL head and deny-policy digest.
-					exchange := managerDenyPostResetExchange(t, host, binding, secret)
+					transport := managerDenyPostResetTransport(t, host, binding, secret)
 					authority := startupRelayAuthority(verified, binding)
 					limits := relaySessionLimits{MaxPending: 4, MaxActive: 4,
 						ChallengeTTL: 30 * time.Second, SessionTTL: 2 * time.Minute}
@@ -186,7 +173,7 @@ func TestRelayDenyPolicyPlatformStoppedWorkerNegotiation(t *testing.T) {
 					defer session.stop()
 					gate := &relayAuthorityGate{authority: authority, runtime: session, project: binding.Project,
 						secret: secret, clock: time.Now}
-					qualified, err := qualifyRelayDenyPolicyStartup(ctx, gate, relayDenyPolicyTestHost{exchange}, "")
+					qualified, err := qualifyRelayDenyPolicyStartup(ctx, gate, transport, "")
 					if err != nil || !qualified || gate.denyPolicy == nil {
 						t.Fatalf("positive v3 restart failed: qualified=%t err=%v", qualified, err)
 					}
@@ -251,6 +238,7 @@ func TestRelayDenyPolicyPlatformStoppedWorkerNegotiation(t *testing.T) {
 					if err != nil || delivery == nil || !bytes.Equal(delivery.Ciphertext, ciphertext) {
 						t.Fatalf("new-generation JetStream bytes changed: %v", err)
 					}
+					verifyPostResetPeerAndLoss(t, host, gate, transport, binding, secret)
 				}
 			}
 		})
