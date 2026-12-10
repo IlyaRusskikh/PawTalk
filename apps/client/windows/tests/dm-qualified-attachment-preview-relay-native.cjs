@@ -572,8 +572,16 @@ async function sendFromStockPaw(input, sender, qualified, sourceBytes, existingE
     let restoreError;
     if (!child || child.exitCode !== null || child.signalCode !== null) {
       try {
+        const fixtureRoot = await fs.realpath(input.directory);
+        const expected = path.join(fixtureRoot, 'stock-sender');
+        assert.equal(path.resolve(home), path.join(path.resolve(input.directory), 'stock-sender'),
+          'Refusing to remove a non-fixture live stock home');
+        assert.equal(await fs.realpath(home), expected, 'Refusing to remove a redirected live stock home');
         for (const item of moved.reverse()) await fs.rename(item.to, item.from);
-        await fs.rm(home, { recursive: true });
+        for (const suffix of ['', '-wal', '-shm']) {
+          await assert.rejects(fs.lstat(path.join(target, 'messenger.db' + suffix)), { code: 'ENOENT' });
+        }
+        await fs.rm(expected, { recursive: true });
         await assert.rejects(fs.lstat(home), { code: 'ENOENT' });
         await fs.rm(sourcePath, { force: true });
         sender.storage = sender.open('open');
