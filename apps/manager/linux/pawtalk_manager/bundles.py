@@ -53,7 +53,7 @@ def has_required_linux_relay_modules(controller, package=None):
     if (has_relay_deny_policy_evidence(controller.directory)
             or floor is not None and floor['minimumProtocol'] >= RELAY_DENY_POLICY_PROTOCOL):
         return all((package/f'{module}.py').is_file() for module in
-                   {'relay_operations'} | LINUX_RELAY_DENY_POLICY_MODULES)
+                   {'relay_operations'} | LINUX_RELAY_BOOTSTRAP_MODULES)
     return True
 
 

@@ -194,6 +194,7 @@ assert tui_relay_archive_actions(lambda *_: (1, ''), ('checkpoint', 'active', Fa
             self.assertEqual((installed/'manager-manifest.json').read_bytes(), manifest['_signed'].encode())
             self.assertEqual((installed/'verified-bundle.tar.gz').read_bytes(), archive.read_bytes())
             self.assertTrue((installed/'manager/pawtalk_manager/relay_deny_policy_commit.py').is_file())
+            legacy_policy_archive, legacy_policy_manifest = archive, manifest
 
             bootstrap_archive, bootstrap_manifest = signed_archive(
                 'deny-bootstrap', bundles.LINUX_RELAY_BOOTSTRAP_FILES)
@@ -229,6 +230,18 @@ assert tui_relay_archive_actions(lambda *_: (1, ''), ('checkpoint', 'active', Fa
             self.assertEqual(older_controller.state()['managerVersion'], '0.1.0')
             self.assertEqual(marker.read_bytes(), b'retained policy evidence')
 
+            legacy_root = root/'legacy-policy-host'
+            legacy_controller = controller_test.Controller(legacy_root)
+            save(legacy_controller.state_file, {'managerVersion': '0.1.0'})
+            legacy_marker = legacy_controller.directory/release.RELAY_DENY_POLICY_MARKER
+            legacy_marker.write_bytes(b'retained policy evidence')
+            with patch.object(legacy_controller, 'config', return_value={}):
+                with self.assertRaisesRegex(ValueError, 'requires a Manager package with Linux Relay support'):
+                    bundles.activate(legacy_controller, legacy_policy_manifest, keys, file=legacy_policy_archive)
+            self.assertFalse((legacy_root/'opt/pawtalk-manager/current').exists())
+            self.assertEqual(legacy_controller.state()['managerVersion'], '0.1.0')
+            self.assertEqual(legacy_marker.read_bytes(), b'retained policy evidence')
+
             # A lost marker is not a downgrade signal when the independent
             # compatibility floor still requires protocol 3.
             marker.unlink()
@@ -237,8 +250,10 @@ assert tui_relay_archive_actions(lambda *_: (1, ''), ('checkpoint', 'active', Fa
                   'minimumProtocol': release.RELAY_DENY_POLICY_PROTOCOL})
             self.assertFalse(bundles.has_required_linux_relay_modules(
                 older_controller, older_root/'opt/pawtalk-manager/versions'/version/'manager/pawtalk_manager'))
-            self.assertTrue(bundles.has_required_linux_relay_modules(
+            self.assertFalse(bundles.has_required_linux_relay_modules(
                 older_controller, installed/'manager/pawtalk_manager'))
+            self.assertTrue(bundles.has_required_linux_relay_modules(
+                older_controller, bootstrap_installed/'manager/pawtalk_manager'))
             policy_module = installed/'manager/pawtalk_manager/relay_deny_policy_commit.py'
             policy_module.unlink()
             with self.assertRaisesRegex(ValueError, 'self-test failed'):
