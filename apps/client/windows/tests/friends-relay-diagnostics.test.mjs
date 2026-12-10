@@ -92,7 +92,7 @@ test('Relay diagnostics report local selection and exact live text count before 
     consent: { authorize() { assert.fail('there is no current consent to probe'); } } });
   const empty = { status: 'ready', currentRoute: null, backupRoute: null, availability: 'not-configured',
     roundTripMs: null, pendingTexts: 0, preparedPackets: 0,
-    newTextReadiness: { primary: 'unverified', standby: 'unconfirmed', existing: 'clear' } };
+    newTextReadiness: { primary: 'unverified', standby: 'unconfirmed', pairMatch: 'unconfirmed', existing: 'clear' } };
   assert.deepEqual(await inspect(setup.input), empty);
   assert.equal((await setup.select()).status, 'selected');
   await setup.stagePending();
@@ -129,16 +129,18 @@ test('Relay diagnostics time only the guarded lookup and withhold a result after
   const inspect = diagnostics.createFriendsRelayDiagnostics({ ...setup.options, consent, elapsedTime: () => elapsed });
   const online = { status: 'ready', currentRoute: route.origin, backupRoute: null, availability: 'reachable',
     roundTripMs: 37, pendingTexts: 0, preparedPackets: 0,
-    newTextReadiness: { primary: 'unverified', standby: 'unconfirmed', existing: 'clear' } };
+    newTextReadiness: { primary: 'verified', standby: 'unconfirmed', pairMatch: 'unconfirmed', existing: 'clear' } };
   const blockedElapsed = elapsed;
   assert.equal(await inspect({ ...setup.input, expectedRoute: { ...route, tlsFingerprint: id('0') } }), null);
   assert.equal(elapsed, blockedElapsed, 'a different pin on the same origin must not call transport authorization');
   const exactInput = { ...setup.input, expectedRoute: { ...route } };
   assert.deepEqual(await inspect(exactInput), online);
   currentReply = { active: false };
-  assert.deepEqual(await inspect(setup.input), { ...online, issue: 'route-inactive' });
+  assert.deepEqual(await inspect(setup.input), { ...online, issue: 'route-inactive',
+    newTextReadiness: { ...online.newTextReadiness, primary: 'unverified' } });
   denied = true;
-  assert.deepEqual(await inspect(setup.input), { ...online, availability: 'unavailable', roundTripMs: null, issue: 'relay-denied' });
+  assert.deepEqual(await inspect(setup.input), { ...online, availability: 'unavailable', roundTripMs: null, issue: 'relay-denied',
+    newTextReadiness: { ...online.newTextReadiness, primary: 'unverified' } });
   localAuthorityGone = true;
   assert.equal(await inspect(setup.input), null);
   localAuthorityGone = false;
@@ -147,7 +149,7 @@ test('Relay diagnostics time only the guarded lookup and withhold a result after
   assert.equal(await inspect(exactInput), null);
 });
 
-test('primary readiness is verified only for the same exact device as the authorized standby', async () => {
+test('primary device check and exact standby pair match remain separate readiness facts', async () => {
   const setup = await fixture();
   await setup.select();
   const binding = await setup.recordConsent();
@@ -170,10 +172,10 @@ test('primary readiness is verified only for the same exact device as the author
     elapsedTime: (() => { let time = 0; return () => time += 1; })(),
   });
   assert.deepEqual((await inspect(setup.input)).newTextReadiness,
-    { primary: 'verified', standby: 'locally-authorized', existing: 'clear' });
+    { primary: 'verified', standby: 'locally-authorized', pairMatch: 'same-device', existing: 'clear' });
   standbyDeviceId = id('8');
   assert.deepEqual((await inspect(setup.input)).newTextReadiness,
-    { primary: 'unverified', standby: 'locally-authorized', existing: 'clear' });
+    { primary: 'verified', standby: 'locally-authorized', pairMatch: 'different-device', existing: 'clear' });
 });
 
 test('Relay diagnostics show only the locally authorized standby text route for the current friend', async () => {
@@ -195,7 +197,8 @@ test('Relay diagnostics show only the locally authorized standby text route for 
   const ready = await inspect(setup.input);
   assert.equal(ready.currentRoute, route.origin);
   assert.equal(ready.backupRoute, backup.origin);
-  assert.deepEqual(ready.newTextReadiness, { primary: 'unverified', standby: 'locally-authorized', existing: 'clear' });
+  assert.deepEqual(ready.newTextReadiness, { primary: 'unverified', standby: 'locally-authorized',
+    pairMatch: 'unconfirmed', existing: 'clear' });
   assert.equal(ready.availability, 'unverified');
   assert.equal(ready.roundTripMs, null);
   assert.equal(await inspect({ ...setup.input, expectedRoute: route }), null);
@@ -231,7 +234,7 @@ test('new-text readiness retains an ambiguous intent fence without moving the pr
   } });
   assert.equal(observed, 2, 'the intent is rechecked with the standby authority before projection');
   assert.deepEqual(snapshot.newTextReadiness, {
-    primary: 'unverified', standby: 'locally-authorized', existing: 'ambiguous',
+    primary: 'unverified', standby: 'locally-authorized', pairMatch: 'unconfirmed', existing: 'ambiguous',
   });
   assert.equal((await setup.input.storage.transaction(tx => choices.readFriendsRelaySelectionFromTransaction(tx, {
     localProfileId: profileId, localDeviceId: deviceId, peerProfileId: setup.input.peerId,

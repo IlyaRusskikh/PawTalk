@@ -237,6 +237,7 @@ type FriendsRelayDiagnostics = {
   newTextReadiness?: {
     primary: 'verified' | 'unverified';
     standby: 'locally-authorized' | 'unconfirmed';
+    pairMatch: 'same-device' | 'different-device' | 'unconfirmed';
     existing: 'clear' | 'prepared' | 'ambiguous';
   };
   issue?: 'consent-missing' | 'route-inactive' | 'relay-denied' | 'relay-unavailable';

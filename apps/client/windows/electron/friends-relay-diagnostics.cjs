@@ -68,9 +68,11 @@ function createFriendsRelayDiagnostics({ devices, consent, listStandbyTarget, cl
       availability: selected.route ? 'unverified' : 'not-configured', roundTripMs: null, pendingTexts, preparedPackets };
     let probedPeerDeviceId = null;
     const readiness = (result, standbyDeviceId) => ({ ...result, newTextReadiness: {
-      primary: standbyDeviceId && probedPeerDeviceId === standbyDeviceId && result.availability === 'reachable' && !result.issue
+      primary: probedPeerDeviceId && result.availability === 'reachable' && !result.issue
         ? 'verified' : 'unverified',
       standby: result.backupRoute ? 'locally-authorized' : 'unconfirmed',
+      pairMatch: result.backupRoute && probedPeerDeviceId
+        ? probedPeerDeviceId === standbyDeviceId ? 'same-device' : 'different-device' : 'unconfirmed',
       existing: ambiguousIntent ? 'ambiguous' : pendingTexts || preparedPackets ? 'prepared' : 'clear',
     } });
     const selectionCurrent = async tx => {

@@ -18,10 +18,12 @@ const relayIssues = {
 } satisfies Record<NonNullable<FriendsRelayDiagnostics['issue']>, string>;
 
 type NewTextReadiness = NonNullable<FriendsRelayDiagnostics['newTextReadiness']>;
-const primaryReadiness = { verified: 'Подтверждён сейчас', unverified: 'Не подтверждён' } satisfies
+const primaryReadiness = { verified: 'Подтверждён для проверенного устройства', unverified: 'Не подтверждён' } satisfies
   Record<NewTextReadiness['primary'], string>;
 const standbyReadiness = { 'locally-authorized': 'Разрешён локально, доступность не проверена', unconfirmed: 'Не подтверждён' } satisfies
   Record<NewTextReadiness['standby'], string>;
+const pairMatchReadiness = { 'same-device': 'Одно и то же устройство', 'different-device': 'Разные устройства',
+  unconfirmed: 'Не подтверждено' } satisfies Record<NewTextReadiness['pairMatch'], string>;
 const existingReadiness = { ambiguous: 'Есть отправка с неясным результатом', prepared: 'Сохранены на прежнем маршруте', clear: 'Нет' } satisfies
   Record<NewTextReadiness['existing'], string>;
 
@@ -50,8 +52,10 @@ export function FriendsRelayDiagnosticsDialog({ result, onRefresh, onClose }: {
           <div><dt>{t('Тексты в ожидании')}</dt><dd>{numbers.format(result.pendingTexts)}</dd></div>
           <div><dt>{t('Подготовленные пакеты для устройств')}</dt><dd>{numbers.format(result.preparedPackets)}</dd></div>
           {result.newTextReadiness && <>
-            <div><dt>{t('Новый текст через текущий Relay')}</dt><dd>{t(primaryReadiness[result.newTextReadiness.primary])}</dd></div>
+            <div><dt>{t('Проверка текущего Relay')}</dt><dd>{t(primaryReadiness[result.newTextReadiness.primary])}</dd></div>
             <div><dt>{t('Новый текст через резервный Relay')}</dt><dd>{t(standbyReadiness[result.newTextReadiness.standby])}</dd></div>
+            {result.newTextReadiness.standby === 'locally-authorized' &&
+              <div><dt>{t('Устройства двух маршрутов')}</dt><dd>{t(pairMatchReadiness[result.newTextReadiness.pairMatch])}</dd></div>}
             <div><dt>{t('Ранее подготовленные отправки')}</dt><dd>{t(existingReadiness[result.newTextReadiness.existing])}</dd></div>
           </>}
         </dl>

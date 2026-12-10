@@ -5468,14 +5468,16 @@ test('Relay readiness projects only an ambiguous addressed intent status after a
       textDigest: id('8'), friendSinceMs: scope.friendSinceMs, pairRevision: scope.pairRevision }));
     await scope.storage.transaction(tx => tx.putState('friends-alt-text-intent', key, raw));
     assert.equal(await scope.storage.transaction(scope.readAmbiguousIntent), true);
-    return { ...routeView, newTextReadiness: { primary: 'unverified', standby: 'locally-authorized', existing: 'ambiguous' },
+    return { ...routeView, newTextReadiness: { primary: 'unverified', standby: 'locally-authorized',
+      pairMatch: 'unconfirmed', existing: 'ambiguous' },
       secret: 'must not reach renderer' };
   };
   const service = setup.start(undefined, undefined, undefined, inspect);
   const opened = await service.conversation({ peerId: friend.id });
   const view = await service.relayDiagnostics({ peerId: friend.id, token: opened.draftToken }, () => true);
   assert.deepEqual(view, { ...routeView,
-    newTextReadiness: { primary: 'unverified', standby: 'locally-authorized', existing: 'ambiguous' } });
+    newTextReadiness: { primary: 'unverified', standby: 'locally-authorized',
+      pairMatch: 'unconfirmed', existing: 'ambiguous' } });
 });
 
 test('Relay selection probe needs a current friendship, strips diagnostics details, and rejects a late response', async t => {
