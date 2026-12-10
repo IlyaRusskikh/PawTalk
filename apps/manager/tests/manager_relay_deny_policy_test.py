@@ -189,6 +189,51 @@ class RelayDenyPolicyTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'different installation or generation'):
             self.store.current(self.generation, self.third)
 
+    def test_completed_v3_reset_worker_head_requires_exact_retained_policy(self):
+        self.ban_and_finalize()
+        # This path must reject the real legacy guard; the class-wide seam
+        # would otherwise let an unconditional legacy call pass unnoticed.
+        def confirm(head):
+            with patch.object(controller, 'require_legacy_relay_authority',
+                              release.require_legacy_relay_authority):
+                self.anchor._confirm_reset_worker_head(self.project, self.relay_id, self.generation, head)
+        state = json.loads(self.anchor.path.read_bytes())
+        state['minimumProtocol'] = 3
+        config.save(self.anchor.path, state)
+        installed = json.loads((self.directory / 'installed.json').read_bytes())
+        release.RELAY_RECOVERY_ARTIFACTS['compose'][installed['image'].split('@', 1)[1]] = 3
+        config.atomic(self.directory / 'relay-deny-policy-key-v1', self.key.hex().encode('ascii'))
+        confirm(self.second)
+        state['minimumProtocol'] = 4
+        config.save(self.anchor.path, state)
+        with self.assertRaisesRegex(ValueError, 'Server does not meet the Relay recovery protocol floor'):
+            confirm(self.second)
+        state['minimumProtocol'] = 3
+        config.save(self.anchor.path, state)
+
+        with self.assertRaisesRegex(ValueError, 'committed and clean'):
+            confirm(self.first)
+        with self.assertRaisesRegex(ValueError, 'key is missing'):
+            key = self.directory / 'relay-deny-policy-key-v1'
+            key.unlink()
+            confirm(self.second)
+        config.atomic(key, self.key.hex().encode('ascii'))
+        protected = self.policy_file.read_bytes()
+        self.policy_file.unlink()
+        with self.assertRaisesRegex(ValueError, 'evidence unavailable'):
+            confirm(self.second)
+        config.atomic(self.policy_file, b'corrupt')
+        with self.assertRaisesRegex(ValueError, 'evidence unavailable'):
+            confirm(self.second)
+        config.atomic(self.policy_file, protected)
+
+        self.anchor.prepare(self.project, self.generation, self.second, self.third)
+        with self.assertRaisesRegex(ValueError, 'quarantined|committed and clean'):
+            confirm(self.second)
+        self.anchor.finalize(self.project, self.generation, self.third)
+        with self.assertRaisesRegex(ValueError, 'exact reconciled evidence'):
+            confirm(self.third)
+
     def test_failed_publication_preserves_exact_retry_or_requires_recovery(self):
         self.establish()
         before = self.policy_file.read_bytes()

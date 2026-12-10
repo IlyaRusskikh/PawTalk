@@ -1012,11 +1012,18 @@ class RelayRecoveryAuthority:
 
     def _require_reset_worker_head_locked(self, project, relay_id, generation, head):
         record = self._read(project, generation, require_artifact=True, relay_id=relay_id)
-        require_legacy_relay_authority(self.directory, record)
         authority = record['authority']
         if (authority.get('relayId') != relay_id or authority['committed'] != head
                 or authority['pending'] is not None or authority.get('genesisAvailable') is True):
             raise ValueError('Relay reset worker head is not committed and clean')
+        if record['minimumProtocol'] >= RELAY_DENY_POLICY_PROTOCOL:
+            state = read_relay_installation(self.directory)
+            if state is None:
+                raise ValueError('Relay reset worker has no matching installed Server')
+            self.require_deny_policy_startup(state, {'project': project, 'relayId': relay_id,
+                                                      'generation': generation}, record)
+        else:
+            require_legacy_relay_authority(self.directory, record)
 
     def deny_policy_runtime(self, operation, binding, request, secret, deadline, require_live=None):
         """Serve the negotiated bridge only with exact protected policy evidence."""
