@@ -1,5 +1,6 @@
 """Shared host CLI. Windows checks Manager availability independently of auto-install."""
 import argparse
+import importlib
 import contextlib
 import hashlib
 import io
@@ -2684,11 +2685,21 @@ def main(argv=None):
         package = source/'pawtalk_manager'
         if not WINDOWS:
             receipt = source.parent/'verified.json'
-            installed_relay = receipt.is_file() and json.loads(receipt.read_text(encoding='utf-8')).get('linuxRelay') is True
+            installed = json.loads(receipt.read_text(encoding='utf-8')) if receipt.is_file() else {}
+            installed_relay = installed.get('linuxRelay') is True
             if installed_relay or any((package/f'{module}.py').exists() for module in bundles.LINUX_RELAY_MODULES):
                 modules = modules | bundles.LINUX_RELAY_MODULES
+            if installed.get('linuxRelayPolicy') is True:
+                modules = modules | bundles.LINUX_RELAY_DENY_POLICY_MODULES | {'relay_operations'}
+            # During staging there is no receipt yet. Compile every optional
+            # module present in the exact archive before it becomes executable.
+            modules = modules | {name for name in ({'relay_operations'} | bundles.LINUX_RELAY_DENY_POLICY_MODULES)
+                                 if (package/f'{name}.py').exists()}
         for module in modules:
             compile((package/f'{module}.py').read_text(encoding='utf-8'),module,'exec')
+        if not WINDOWS:
+            for module in sorted(modules & ({'relay_operations'} | bundles.LINUX_RELAY_DENY_POLICY_MODULES)):
+                importlib.import_module('.'+module, __package__)
         release.semver((source_file(source, 'VERSION')).read_text().strip())
         if not (source_file(source, 'compose.server.yaml')).is_file():
             return 1
@@ -2744,16 +2755,16 @@ def main(argv=None):
         # Let the interactive invitation request wait; watchdog/mutations remain
         # nonblocking so stopping maintenance from a foreground operation cannot deadlock.
         with lock(controller.directory/'operation.lock',timeout=10 if args.command in ('initial-admin','settings') else 0) as release_lock:
-            if (not WINDOWS and not bundles.has_linux_relay_modules()
-                    and bundles.linux_relay_state_present(controller)
-                    and args.command not in ('status', 'doctor')):
-                if (args.command != 'manager' or args.action != 'now' or not args.manifest
-                        or controller.journal.exists()):
-                    raise ValueError('Restore a verified Manager package with Linux Relay support before changing this installation')
             if ((args.command == 'install' or args.command == 'backup' and args.action == 'restore')
                     and not controller.state_file.exists()
                     and release.has_relay_recovery_evidence(controller.directory)):
                 raise ValueError('Recover the verified Host installation state before reinstalling or restoring this room')
+            if (not WINDOWS and args.command not in ('status', 'doctor')
+                    and bundles.linux_relay_state_present(controller)
+                    and not bundles.has_required_linux_relay_modules(controller)):
+                if (args.command != 'manager' or args.action != 'now' or not args.manifest
+                        or controller.journal.exists()):
+                    raise ValueError('Restore a verified Manager package with Linux Relay support before changing this installation')
             if (not WINDOWS and args.command not in ('status', 'doctor', 'health', 'start', 'stop')
                     and controller.relay_recovery.reset_lock_file.exists()):
                 # Holding operation.lock also fences reset startup after this probe.
@@ -2803,7 +2814,8 @@ def main(argv=None):
                 if existing:
                     directory = controller.root/'opt/pawtalk-manager/versions'/controller.state()['managerVersion']
                     if (not WINDOWS and bundles.linux_relay_state_present(controller)
-                            and not bundles.has_linux_relay_modules(directory/'manager/pawtalk_manager')):
+                            and not bundles.has_required_linux_relay_modules(
+                                controller, directory/'manager/pawtalk_manager')):
                         raise ValueError('Restore a verified Manager package with Linux Relay support before changing this installation')
                     bundles.self_test(directory)
                     if not WINDOWS and source.resolve() != (directory/'manager').resolve():

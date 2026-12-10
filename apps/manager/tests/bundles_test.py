@@ -152,12 +152,14 @@ assert tui_relay_archive_actions(lambda *_: (1, ''), ('checkpoint', 'active', Fa
             trust = json.loads(bundle_source('manager/trust.json').read_text())
             trust['manager']['test'] = public
 
-            def signed_archive(label, members):
+            def signed_archive(label, members, changes=None):
                 archive = root/f'{label}.tar.gz'
                 with tarfile.open(archive, 'w:gz') as output:
                     for name in sorted(members):
                         data = (json.dumps(trust).encode() if name == 'manager/trust.json'
                                 else bundle_source(name).read_bytes())
+                        if changes and name in changes:
+                            data = changes[name]
                         item = tarfile.TarInfo(name)
                         item.size = len(data)
                         output.addfile(item, io.BytesIO(data))
@@ -178,10 +180,53 @@ assert tui_relay_archive_actions(lambda *_: (1, ''), ('checkpoint', 'active', Fa
             archive, manifest = signed_archive('complete', bundles.LINUX_RELAY_DENY_POLICY_FILES)
             installed = bundles.stage(root/'complete-host', manifest, keys, file=archive)
             self.assertEqual(json.loads((installed/'verified.json').read_text()),
-                             {'sha256': manifest['sha256'], 'version': version, 'linuxRelay': True})
+                             {'sha256': manifest['sha256'], 'version': version,
+                              'linuxRelay': True, 'linuxRelayPolicy': True})
             self.assertEqual((installed/'manager-manifest.json').read_bytes(), manifest['_signed'].encode())
             self.assertEqual((installed/'verified-bundle.tar.gz').read_bytes(), archive.read_bytes())
             self.assertTrue((installed/'manager/pawtalk_manager/relay_deny_policy_commit.py').is_file())
+
+            # A valid older Relay bundle may stage, but it cannot become the
+            # active Manager after the Host has retained v3 policy evidence.
+            older_archive, older_manifest = signed_archive('older-relay', bundles.LINUX_RELAY_FILES)
+            older_root = root/'older-host'
+            older_controller = controller_test.Controller(older_root)
+            save(older_controller.state_file, {'managerVersion': '0.1.0'})
+            marker = older_controller.directory/release.RELAY_DENY_POLICY_MARKER
+            marker.write_bytes(b'retained policy evidence')
+            with patch.object(older_controller, 'config', return_value={}):
+                with self.assertRaisesRegex(ValueError, 'requires a Manager package with Linux Relay support'):
+                    bundles.activate(older_controller, older_manifest, keys, file=older_archive)
+            self.assertTrue((older_root/'opt/pawtalk-manager/versions'/version).is_dir())
+            self.assertFalse((older_root/'opt/pawtalk-manager/current').exists())
+            self.assertEqual(older_controller.state()['managerVersion'], '0.1.0')
+            self.assertEqual(marker.read_bytes(), b'retained policy evidence')
+
+            # A lost marker is not a downgrade signal when the independent
+            # compatibility floor still requires protocol 3.
+            marker.unlink()
+            save(older_controller.directory/release.FLOOR_FILE,
+                 {'schema': 1, 'project': 'pawtalk-'+'a'*12,
+                  'minimumProtocol': release.RELAY_DENY_POLICY_PROTOCOL})
+            self.assertFalse(bundles.has_required_linux_relay_modules(
+                older_controller, older_root/'opt/pawtalk-manager/versions'/version/'manager/pawtalk_manager'))
+            self.assertTrue(bundles.has_required_linux_relay_modules(
+                older_controller, installed/'manager/pawtalk_manager'))
+            policy_module = installed/'manager/pawtalk_manager/relay_deny_policy_commit.py'
+            policy_module.unlink()
+            with self.assertRaisesRegex(ValueError, 'self-test failed'):
+                bundles.self_test(installed)
+
+            malformed, signed_malformed = signed_archive('malformed', bundles.LINUX_RELAY_DENY_POLICY_FILES,
+                {'manager/pawtalk_manager/relay_deny_policy_commit.py': b'def malformed(:\n'})
+            with self.assertRaisesRegex(ValueError, 'self-test failed'):
+                bundles.stage(root/'malformed-host', signed_malformed, keys, file=malformed)
+            self.assertFalse((root/'malformed-host/opt/pawtalk-manager/versions'/version).exists())
+            broken_import, signed_broken_import = signed_archive('broken-import', bundles.LINUX_RELAY_DENY_POLICY_FILES,
+                {'manager/pawtalk_manager/relay_deny_policy_commit.py': b'from .absent_policy_module import run\n'})
+            with self.assertRaisesRegex(ValueError, 'self-test failed'):
+                bundles.stage(root/'broken-import-host', signed_broken_import, keys, file=broken_import)
+            self.assertFalse((root/'broken-import-host/opt/pawtalk-manager/versions'/version).exists())
 
             missing = bundles.LINUX_RELAY_DENY_POLICY_FILES - {
                 'manager/pawtalk_manager/relay_deny_policy_commit.py'}
@@ -327,11 +372,13 @@ assert tui_relay_archive_actions(lambda *_: (1, ''), ('checkpoint', 'active', Fa
             save(controller.state_file, {'managerVersion': '0.1.0'})
             destination = root/'opt/pawtalk-manager/versions/0.1.0'
             copy_manager(destination)
+            for name in bundles.LINUX_RELAY_FILES - bundles.FILES:
+                target = destination/name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(bundle_source(name).read_bytes())
             marker = controller.directory/release.RELAY_DENY_POLICY_MARKER
             marker.write_bytes(b'retained')
-            has_modules = bundles.has_linux_relay_modules
             with (patch.object(cli, 'admin', return_value=True), patch.object(cli, 'Controller', return_value=controller),
-                  patch.object(bundles, 'has_linux_relay_modules', side_effect=lambda package=None: package is None or has_modules(package)),
                   patch.object(bundles, 'self_test') as self_test,
                   patch.object(cli, 'handoff') as handoff, redirect_stderr(io.StringIO()) as errors):
                 self.assertEqual(cli.main(['--root', directory, '--lang', 'en', 'install']), 1)

@@ -11,7 +11,8 @@ import tempfile
 from pathlib import Path
 from .config import atomic, save
 from .controller import checksum
-from .release import REPO, fetch, has_relay_recovery_evidence, semver
+from .release import (REPO, RELAY_DENY_POLICY_PROTOCOL, fetch, has_relay_deny_policy_evidence,
+                      has_relay_recovery_evidence, read_relay_recovery_floor, semver)
 from .platforms import WINDOWS, host, sync_directory, admin, protect, secure
 
 FILES = {'manager/VERSION','manager/trust.json','manager/compose.server.yaml','manager/launcher','manager/pawtalkctl',
@@ -25,9 +26,9 @@ LINUX_RELAY_MODULES = {
 }
 LINUX_RELAY_LEGACY_FILES = FILES | {'manager/pawtalk_manager/'+name+'.py' for name in LINUX_RELAY_MODULES}
 LINUX_RELAY_FILES = LINUX_RELAY_LEGACY_FILES | {'manager/pawtalk_manager/relay_operations.py'}
+LINUX_RELAY_DENY_POLICY_MODULES = {'relay_deny_policy', 'relay_deny_policy_reset', 'relay_deny_policy_commit'}
 LINUX_RELAY_DENY_POLICY_FILES = LINUX_RELAY_FILES | {
-    'manager/pawtalk_manager/'+name+'.py' for name in (
-        'relay_deny_policy', 'relay_deny_policy_reset', 'relay_deny_policy_commit')
+    'manager/pawtalk_manager/'+name+'.py' for name in LINUX_RELAY_DENY_POLICY_MODULES
 }
 
 
@@ -35,6 +36,21 @@ def has_linux_relay_modules(package=None):
     if package is None:
         package = Path(__file__).resolve().parent
     return all((package/f'{module}.py').is_file() for module in LINUX_RELAY_MODULES)
+
+
+def has_required_linux_relay_modules(controller, package=None):
+    """A retained v3 policy cannot run under a v1/v2 Relay Manager bundle."""
+    if package is None:
+        package = Path(__file__).resolve().parent
+    package = Path(package)
+    if not has_linux_relay_modules(package):
+        return False
+    floor = read_relay_recovery_floor(controller.directory)
+    if (has_relay_deny_policy_evidence(controller.directory)
+            or floor is not None and floor['minimumProtocol'] >= RELAY_DENY_POLICY_PROTOCOL):
+        return all((package/f'{module}.py').is_file() for module in
+                   {'relay_operations'} | LINUX_RELAY_DENY_POLICY_MODULES)
+    return True
 
 
 def linux_relay_state_present(controller):
@@ -117,6 +133,9 @@ def stage(root,manifest,keys,file=None,get=fetch):
         receipt = dict(sha256=manifest['sha256'], version=manifest['version'])
         if not WINDOWS and has_linux_relay_modules(content/'manager/pawtalk_manager'):
             receipt['linuxRelay'] = True
+        if not WINDOWS and all((content/'manager/pawtalk_manager'/f'{module}.py').is_file()
+                               for module in LINUX_RELAY_DENY_POLICY_MODULES):
+            receipt['linuxRelayPolicy'] = True
         save(content/'verified.json',receipt)
         if '_signed' not in manifest:
             raise ValueError('Verified Manager signature receipt required')
@@ -185,7 +204,7 @@ def activate(controller,manifest,keys,file=None,no_systemd=False):
         if has_relay_recovery_evidence(controller.directory):
             raise ValueError('Retained Relay state requires a verified Windows Manager installer')
     relay_state = not WINDOWS and linux_relay_state_present(controller)
-    bridge_repair = relay_state and not has_linux_relay_modules()
+    bridge_repair = relay_state and not has_required_linux_relay_modules(controller)
     if bridge_repair and semver(manifest['version']) <= semver(state['managerVersion']):
         raise ValueError('Relay Manager repair needs a newer signed expanded package or verified maintenance')
     if semver(manifest['version']) == semver(state['managerVersion']):
@@ -195,7 +214,7 @@ def activate(controller,manifest,keys,file=None,no_systemd=False):
     if semver(manifest['version']) <= semver(state['managerVersion']):
         return False
     destination = stage(root,manifest,keys,file)
-    if relay_state and not has_linux_relay_modules(destination/'manager/pawtalk_manager'):
+    if relay_state and not has_required_linux_relay_modules(controller, destination/'manager/pawtalk_manager'):
         raise ValueError('Installed DM Relay state requires a Manager package with Linux Relay support')
     # Compose comments/formatting changes do not cause a server restart.
     from .runtime import Runtime
