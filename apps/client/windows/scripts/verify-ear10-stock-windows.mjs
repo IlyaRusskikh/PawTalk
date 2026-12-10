@@ -14,6 +14,7 @@ const electron = process.env.PAWTALK_TEST_SIGNAL_RELAY_ELECTRON;
 const libsignal = process.env.PAWTALK_TEST_LIBSIGNAL_PACKAGE;
 const addon = process.env.PAWTALK_TEST_DM_STORAGE_NATIVE;
 const go = process.env.PAWTALK_TEST_GO_EXE;
+const onlyV5 = process.argv.includes('--only-v5');
 assert.equal(process.platform, 'win32');
 assert.equal(process.arch, 'x64');
 for (const [label, value] of Object.entries({ electron, libsignal, addon, go })) {
@@ -42,10 +43,11 @@ try {
   await copyFile(addon, localAddon, constants.COPYFILE_EXCL);
   created = true;
   assert.equal(await digest(localAddon), expectedAddonSHA);
-  for (const [name, test, gate] of [
+  const scenarios = [
     ['v4-two-paw', 'TestRelayCombinedBrokerFirstContactElectronNativeHTTPS', 'PAWTALK_QUALIFY_TWO_SIDED_PAW'],
     ['v5-pending-preview', 'TestRelayQualifiedAttachmentPreviewElectronNativeHTTPS', 'PAWTALK_QUALIFY_PREVIEW_STOCK_WINDOWS'],
-  ]) {
+  ].filter(([name]) => !onlyV5 || name === 'v5-pending-preview');
+  for (const [name, test, gate] of scenarios) {
     const stdout = path.join(output, name + '.stdout.log');
     const stderr = path.join(output, name + '.stderr.log');
     const out = await open(stdout, 'wx');
@@ -79,4 +81,4 @@ try {
     go, libsignal, results }, null, 2) + '\n', { flag: 'wx' });
 }
 console.log(`EAR-10 stock windows: ${JSON.stringify(results.map(({ name, exitCode, passed }) => ({ name, exitCode, passed })))}\nEvidence: ${output}`);
-if (results.length !== 2 || results.some(result => !result.passed)) process.exitCode = 1;
+if (results.length !== (onlyV5 ? 1 : 2) || results.some(result => !result.passed)) process.exitCode = 1;

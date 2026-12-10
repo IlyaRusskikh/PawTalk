@@ -28,7 +28,8 @@ const { saveFriendsRelationshipRequestFromTransaction,
 const { createFriendsHistoryService, registerFriendsHistoryIPC } = require('../electron/friends-history-service.cjs');
 const { createDMSignalBinding } = require('../electron/dm-signal-binding.cjs');
 const { readStagedOutgoingDMFileFromTransaction } = require('../electron/dm-outgoing-file.cjs');
-const { createDMIncomingFileReceiver, readStoredDMIncomingFile } = require('../electron/dm-incoming-file.cjs');
+const { createDMIncomingFileReceiver, readStoredDMIncomingFile, readStoredDMIncomingFilePresentation,
+  readPendingDMIncomingFileTransfer } = require('../electron/dm-incoming-file.cjs');
 const { acceptDiscoveredDMEnvelope } = require('../electron/dm-message-delivery.cjs');
 const { openRelayMailbox } = require('../electron/dm-relay-mailbox.cjs');
 const { deliverRelayDMFile } = require('../electron/dm-relay-file-delivery.cjs');
@@ -382,7 +383,7 @@ function receiveCopy(api, sender, target, copy, directory) {
     ...attachment(), signal, requireCurrent: active,
     resolveReference: objectId => mailbox.fetchAttachmentReference({ ...wire, objectId }, guard),
     persist: context => persistReceivedFriendsFile({ directory, ...context,
-      download: ({ offset, ciphertextBytes, consume }) => mailbox.downloadAttachment({ ...wire, objectId: reference.objectId,
+      download: ({ offset, ciphertextBytes, consume }) => mailbox.downloadAttachment({ ...wire, objectId: context.reference.objectId,
         offset, ciphertextBytes, consume }, guard) }),
   });
   const process = (ordinary = false) => processRelayInboxPage({ inbox: mailbox, local: peer.local, signal, mayProceed: active,
@@ -404,9 +405,10 @@ function proofResult(copy, receipt) {
     preview: copy.packet.preview === true, ...(receipt && { receiptDigest: hash(receipt) }) };
 }
 
-async function verifyStockWindows(input, sender, qualified, copy, previewDigest, cleanup) {
+async function verifyStockWindows(input, sender, qualified, copy, previewDigest, cleanup, qualifiedOnly = false) {
   const script = path.join(__dirname, 'paw-preview-stock-window.cjs');
   const windows = [];
+  const participants = qualifiedOnly ? [qualified] : [sender, qualified];
   assert.match(previewDigest, /^[a-f0-9]{64}$/);
   function launch(role, party, peer) {
     const control = path.join(input.directory, 'stock-' + role + '-' + randomBytes(8).toString('hex') + '.json');
@@ -442,7 +444,7 @@ async function verifyStockWindows(input, sender, qualified, copy, previewDigest,
   }
   let workError;
   try {
-    for (const party of [sender, qualified]) {
+    for (const party of participants) {
       const target = path.join(party.stockHome, 'messenger', party.local.profileId);
       await fs.mkdir(target, { recursive: true });
       for (const suffix of ['', '-wal', '-shm']) {
@@ -452,7 +454,8 @@ async function verifyStockWindows(input, sender, qualified, copy, previewDigest,
       // The stock Paw has no development transport configured. This is a
       // read-only UI qualification snapshot; it never sends or advances Signal.
     }
-    await Promise.race([Promise.all([launch('sender', sender, qualified), launch('qualified', qualified, sender)]),
+    await Promise.race([Promise.all(participants.map(party => launch(party.name, party,
+      party === sender ? qualified : sender))),
       delay(25_000).then(() => assert.fail('Timed out waiting for stock Paw windows'))]);
   } catch (error) {
     workError = error;
@@ -467,7 +470,7 @@ async function verifyStockWindows(input, sender, qualified, copy, previewDigest,
     let rootError;
     try { fixtureRoot = await fs.realpath(input.directory); }
     catch (error) { rootError = error; }
-    const removed = await Promise.allSettled([sender, qualified].map(async party => {
+    const removed = await Promise.allSettled(participants.map(async party => {
       if (rootError) throw rootError;
       const expected = path.join(fixtureRoot, 'stock-' + party.name);
       assert.equal(path.resolve(party.stockHome), path.join(path.resolve(input.directory), 'stock-' + party.name),
@@ -490,6 +493,98 @@ async function verifyStockWindows(input, sender, qualified, copy, previewDigest,
     if (errors.length) throw new AggregateError(errors,
       'Stock Paw snapshot verification or cleanup failed:\n' + errors.map(error => error.stack || String(error)).join('\n'));
   }
+}
+
+async function sendFromStockPaw(input, sender, qualified, sourceBytes, existingEnvelopes) {
+  // Transfer ownership of the one writable sender database. A second active
+  // Signal writer must never run from a copied SQLCipher snapshot.
+  const home = sender.stockHome;
+  const target = path.join(home, 'messenger', sender.local.profileId);
+  const sourcePath = path.join(input.directory, 'stock-sender-original.png');
+  const control = path.join(input.directory, 'stock-live-' + randomBytes(8).toString('hex') + '.json');
+  const moved = [];
+  let child, closed, workError, packet, freshAddress;
+  const trace = [];
+  await sender.storage.close();
+  try {
+    await fs.mkdir(target, { recursive: true });
+    await fs.writeFile(sourcePath, sourceBytes, { flag: 'wx' });
+    for (const suffix of ['', '-wal', '-shm']) {
+      try {
+        const from = sender.db + suffix;
+        const to = path.join(target, 'messenger.db' + suffix);
+        await fs.rename(from, to);
+        moved.push({ from, to });
+      } catch (error) { if (suffix === '' || error.code !== 'ENOENT') throw error; }
+    }
+    const relay = input.alternate;
+    const payload = { home, role: 'sender', ownProfileId: sender.local.profileId, ownDeviceId: sender.local.deviceId,
+      peerProfileId: qualified.local.profileId, messageId: id(),
+      seed: { rootKey: input.senderRootKey, deviceKey: input.primary.sender.deviceKey,
+        storageKey: sender.key.toString('base64url'), ownRoster: input.senderRoster, peerRoster: input.recipientRoster },
+      liveSender: { sourcePath, recipientDeviceId: qualified.local.deviceId,
+        relay: { origin: relay.origin, certPem: relay.certPem, expected: relay.sender.expected } } };
+    child = spawn(process.execPath, [path.join(__dirname, 'paw-preview-stock-window.cjs')], { windowsHide: true,
+      env: { ...process.env, PAWTALK_PREVIEW_STOCK_CONTROL: control }, stdio: ['pipe', 'pipe', 'pipe'] });
+    child.stdin.end(JSON.stringify(payload));
+    let markerSeen = false;
+    const sent = new Promise((resolve, reject) => {
+      createInterface({ input: child.stdout, crlfDelay: Infinity }).on('line', line => {
+        if (line === 'PAW_PREVIEW_STOCK_SENDER_SENT') { markerSeen = true; resolve(); }
+      });
+      child.stderr.on('data', data => {
+        trace.push(data.toString('utf8'));
+        if (trace.length > 12) trace.shift();
+      });
+      child.once('error', reject);
+    });
+    closed = new Promise((resolve, reject) => child.once('close', code => code === 0 && markerSeen ? resolve()
+      : reject(new Error('Live stock Paw exit ' + code + ', marker=' + markerSeen + '\n' + trace.join('')))));
+    closed.catch(() => {});
+    await Promise.race([sent, closed.then(() => assert.fail('Live stock Paw closed before queueing')),
+      delay(30_000).then(() => assert.fail('Timed out waiting for live stock Paw send'))]);
+    const receiver = await openRelayMailbox(mailboxOptions(relay, 'alternate', qualified));
+    try {
+      const deadline = Date.now() + 18_000;
+      while (Date.now() < deadline) {
+        const page = await receiver.pending(null, guard);
+        const fresh = page.items.find(item => item.senderId === sender.local.profileId &&
+          item.senderDeviceId === sender.local.deviceId && !existingEnvelopes.has(item.envelopeId));
+        if (fresh) { freshAddress = fresh; packet = await receiver.fetch(fresh, guard); break; }
+        await delay(100);
+      }
+    } finally { receiver.close(); }
+    assert.ok(packet, 'Stock Paw queued the file but Go Relay did not receive its ciphertext');
+  } catch (error) { workError = error; }
+  finally {
+    let closeError;
+    if (child) {
+      try {
+        await fs.writeFile(control + '.close', '1', { flag: 'wx' });
+        const timer = setTimeout(() => child.kill(), 3_000);
+        try { await closed; } finally { clearTimeout(timer); }
+      } catch (error) {
+        child.kill();
+        await Promise.race([closed.catch(() => {}), delay(3_000)]);
+        closeError = error;
+      }
+    }
+    let restoreError;
+    if (!child || child.exitCode !== null || child.signalCode !== null) {
+      try {
+        for (const item of moved.reverse()) await fs.rename(item.to, item.from);
+        await fs.rm(home, { recursive: true });
+        await assert.rejects(fs.lstat(home), { code: 'ENOENT' });
+        await fs.rm(sourcePath, { force: true });
+        sender.storage = sender.open('open');
+      } catch (error) { restoreError = error; }
+    }
+    const errors = [workError, closeError, restoreError].filter(Boolean);
+    if (errors.length) throw new AggregateError(errors,
+      'Live stock sender or exclusive database handoff failed:\n' + errors.map(error => error.stack || String(error)).join('\n') +
+      '\nChild trace:\n' + trace.join(''));
+  }
+  return { address: freshAddress, packet };
 }
 
 async function verifyPendingThumbnailIPC({ sender, peer, sibling, directory, copy, pending, notice, preload }) {
@@ -703,6 +798,7 @@ contextBridge.exposeInMainWorld('previewFixture', {
       await verifyPendingThumbnailIPC({ sender, peer: target.peer, sibling: recipients.find(peer => peer !== target.peer),
         directory: incoming.directory, copy, pending, notice, preload });
     }
+    let stockProof;
     if (qualifyStockWindows) {
       const qualified = recipients.find(peer => peer.name === 'qualified');
       const first = alternateCopies.find(copy => copy.address.recipientDeviceId === qualified.local.deviceId && copy.group.index === 0);
@@ -717,6 +813,59 @@ contextBridge.exposeInMainWorld('previewFixture', {
         }
       }
       await stageStockConsent(input.alternate, 'alternate', sender, qualified, friendship);
+      const live = await sendFromStockPaw(input, sender, qualified, members[0].original,
+        new Set(alternateCopies.map(copy => copy.address.envelopeId)));
+      assert.ok(live.packet.ciphertext.length > 0, 'Stock Paw must upload an authenticated packet');
+      const target = alternate.targets.find(item => item.peer === qualified);
+      const stockCopy = { address: { senderProfileId: live.address.senderId,
+        senderDeviceId: live.address.senderDeviceId, recipientProfileId: qualified.local.profileId,
+        recipientDeviceId: qualified.local.deviceId, envelopeId: live.address.envelopeId },
+      packet: { ciphertext: live.packet.ciphertext }, reference: {} };
+      const directory = path.join(input.directory, 'stock-received');
+      await fs.mkdir(directory, { recursive: true });
+      const incoming = receiveCopy(api, sender, target, stockCopy, directory);
+      await incoming.process(true);
+      const notice = incoming.notices.find(item => item.kind === 'attachment');
+      assert.ok(notice?.messageId, 'Qualified device must authenticate the stock Paw file');
+      const selection = { profileId: qualified.local.profileId, peerId: sender.local.profileId,
+        deviceId: qualified.local.deviceId, messageId: notice.messageId };
+      const pendingTransfer = await qualified.storage.transaction(tx => readPendingDMIncomingFileTransfer(tx, selection));
+      assert.ok(pendingTransfer && pendingTransfer.envelopeId === live.address.envelopeId,
+        'Protected pending transfer must bind the exact stock Paw envelope');
+      Object.assign(stockCopy.reference, pendingTransfer);
+      stockCopy.packet.preview = true;
+      const pending = await incoming.receiver().finish(hash(live.packet.ciphertext));
+      assert.equal(pending.pending, true);
+      assert.ok(pending.preview?.bytes, 'Qualified device must decode a preview without original download');
+      const presentation = await qualified.storage.transaction(tx => readStoredDMIncomingFilePresentation(tx, selection));
+      assert.ok(presentation?.thumbnail?.manifest);
+      stockCopy.member = { manifest: presentation.thumbnail.manifest, original: members[0].original };
+      const jpegDigest = hash(Buffer.from(pending.preview.bytes, 'base64'));
+      await qualified.storage.close();
+      const previewCleanup = { verified: false };
+      try { await verifyStockWindows(input, sender, qualified, stockCopy, jpegDigest, previewCleanup, true); }
+      finally {
+        if (previewCleanup.verified) qualified.storage = qualified.open('open');
+      }
+      await fs.writeFile(input.metadataOK, Buffer.of(1), { flag: 'wx' });
+      incoming.downloadOriginal();
+      const completed = await incoming.process();
+      assert.equal(completed.processed, 1, 'Qualified device must publish one exact receipt after explicit original download');
+      const received = await incoming.receiver().finish(hash(live.packet.ciphertext));
+      assert.ok(received.receipt?.length && received.duplicate === true);
+      const saved = await qualified.storage.transaction(tx => readStoredDMIncomingFile(tx, selection));
+      assert.ok(saved?.manifest && saved?.address);
+      const original = await previewReceivedFriendsFile({ directory, address: saved.address,
+        manifest: saved.manifest, requireCurrent: active, signal });
+      assert.deepEqual(Buffer.from(original.bytes), members[0].original);
+      const reverse = { senderProfileId: stockCopy.address.recipientProfileId,
+        senderDeviceId: stockCopy.address.recipientDeviceId, recipientProfileId: stockCopy.address.senderProfileId,
+        recipientDeviceId: stockCopy.address.senderDeviceId, envelopeId: stockCopy.address.envelopeId };
+      const receipt = await alternate.senderBox.fetch(wireAddress(reverse), guard);
+      assert.deepEqual(receipt.ciphertext, received.receipt);
+      assert.deepEqual(await acceptDiscoveredDMEnvelope({ address: reverse, ciphertext: receipt.ciphertext,
+        storage: nativeStorage(api, sender, qualified), requireCurrent: active }), { kind: 'receipt', duplicate: false });
+      stockProof = proofResult(stockCopy, received.receipt);
     }
     assert.deepEqual((await fs.readdir(sealed)).sort(), sealedNames);
     await alternate.targets.find(target => target.peer.name === 'qualified').withdraw();
@@ -725,7 +874,7 @@ contextBridge.exposeInMainWorld('previewFixture', {
       assert.equal(pending.pending, true);
       assert.equal(pending.preview, undefined);
     }
-    await fs.writeFile(input.metadataOK, Buffer.of(1), { flag: 'wx' });
+    if (!qualifyStockWindows) await fs.writeFile(input.metadataOK, Buffer.of(1), { flag: 'wx' });
 
     const receipts = [];
     for (const { copy, target, incoming, fetched } of receive) {
@@ -750,7 +899,8 @@ contextBridge.exposeInMainWorld('previewFixture', {
       receipts.push(proofResult(copy, result.receipt));
     }
     assert.equal(receive.flatMap(({ incoming }) => incoming.notices).length, 4, 'replays and download do not offer again');
-    console.log(JSON.stringify({ primary: primaryCopies.map(copy => proofResult(copy)), alternate: receipts,
+    console.log(JSON.stringify({ primary: primaryCopies.map(copy => proofResult(copy)),
+      alternate: stockProof ? [...receipts, stockProof] : receipts,
       ...(qualifyStockWindows && { stockWindows: true }) }));
   } finally {
     https.request = originalRequest;

@@ -7,17 +7,18 @@ const { createHash } = require('node:crypto');
 const { existsSync, readFileSync, writeFileSync } = require('node:fs');
 const path = require('node:path');
 const { setTimeout: delay } = require('node:timers/promises');
-const { app, clipboard, powerMonitor, safeStorage } = require('electron');
+const { app, clipboard, dialog, powerMonitor, safeStorage } = require('electron');
 const { CredentialStore } = require('../electron/credentials.cjs');
 const { FriendsIdentity } = require('../electron/friends-identity.cjs');
 const { FriendsDeviceIdentity } = require('../electron/friends-device-identity.cjs');
 const { DMRosterCheckpointStore } = require('../electron/dm-roster-checkpoint-store.cjs');
 const { DMRosterReader } = require('../electron/dm-roster-reader.cjs');
+const { fixtureTLS } = require('./dm-relay-roster-publication-client.cjs');
 
 async function main() {
   const control = process.env.PAWTALK_PREVIEW_STOCK_CONTROL;
   assert.ok(path.isAbsolute(control));
-  const { home, role, ownProfileId, ownDeviceId, peerProfileId, messageId, previewDigest, seed } = JSON.parse(readFileSync(0, 'utf8'));
+  const { home, role, ownProfileId, ownDeviceId, peerProfileId, messageId, previewDigest, seed, liveSender } = JSON.parse(readFileSync(0, 'utf8'));
   assert.ok(role === 'sender' || role === 'qualified');
   for (const value of [ownProfileId, ownDeviceId, peerProfileId, messageId]) assert.match(value, /^[0-9a-f]{64}$/);
   assert.ok(path.isAbsolute(home));
@@ -32,6 +33,18 @@ async function main() {
   const idle = powerMonitor.getSystemIdleState;
   powerMonitor.getSystemIdleState = () => 'active';
   clipboard.readText = clipboard.writeText = () => assert.fail('Disposable stock window must not touch the desktop clipboard');
+  if (liveSender) {
+    assert.equal(role, 'sender');
+    assert.ok(path.isAbsolute(liveSender.sourcePath));
+    assert.match(liveSender.recipientDeviceId, /^[0-9a-f]{64}$/);
+    const originalPicker = dialog.showOpenDialog;
+    dialog.showOpenDialog = async (_window, settings) => {
+      assert.ok(JSON.stringify(settings.properties) === JSON.stringify(['openFile']) ||
+        JSON.stringify(settings.properties) === JSON.stringify(['openFile', 'multiSelections']));
+      return { canceled: false, filePaths: [liveSender.sourcePath] };
+    };
+    app.once('before-quit', () => { dialog.showOpenDialog = originalPicker; });
+  }
   await app.whenReady();
   assert.equal(await safeStorage.isAsyncEncryptionAvailable(), true);
   const credentials = new CredentialStore(path.join(home, 'credentials'), {
@@ -62,7 +75,34 @@ async function main() {
   } finally { root.fill(0); device.fill(0); key.fill(0); seed.rootKey = seed.deviceKey = seed.storageKey = null; }
   const loaded = new Promise(resolve => app.once('browser-window-created', (_event, window) =>
     window.webContents.once('did-finish-load', () => resolve(window))));
-  require('../electron/main.cjs');
+  let stockRouteReady = false;
+  if (liveSender) {
+    const direct = require('../electron/friends-native-direct-messaging.cjs');
+    const original = direct.createNativeFriendsDirectMessaging;
+    direct.createNativeFriendsDirectMessaging = options => {
+      const messaging = original(options);
+      const consent = messaging.acceptedConsent;
+      return Object.freeze({ ...messaging, acceptedConsent: Object.freeze({ ...consent,
+        async onActiveSnapshot(input) {
+          const result = await consent.onActiveSnapshot(input);
+          if (input.snapshot?.context?.peerProfileId === peerProfileId && result === true) stockRouteReady = true;
+          return result;
+        } }) });
+    };
+  }
+  const main = require('../electron/main.cjs');
+  if (liveSender) {
+    const api = require(process.env.PAWTALK_TEST_LIBSIGNAL_PACKAGE);
+    const { relay } = liveSender;
+    const approvedOrigin = 'https://preview-alternate.pawtalk.net';
+    main.configureDevelopmentFriendsMessaging({ firstContactRequests: { nativeSignal: {
+      api, policy: 'community-members', maximumRequests: 8, directTextTTL: 15_000,
+      openTLS: fixtureTLS(relay, approvedOrigin, relay.expected.fingerprint, { pinOnly: true }),
+      attachments: { fileTTL: 60_000, relayGalleryCapability: true, previewQualification: true,
+        supportsPeer: scope => scope.localProfileId === ownProfileId && scope.localDeviceId === ownDeviceId &&
+          scope.peerProfileId === peerProfileId && scope.peerDeviceId === liveSender.recipientDeviceId },
+    } } });
+  }
   const window = await Promise.race([loaded, delay(8_000).then(() => assert.fail('Stock Paw window did not load'))]);
   let focused = true;
   try {
@@ -104,6 +144,16 @@ async function main() {
       'Exact peer ' + peerProfileId + ' missing in stock Friends list');
     if (!await run(currentPeer)) await run('(' + conversation + ').click(); true');
     await until(currentPeer, 'Stock Paw opened the wrong peer');
+    if (liveSender) {
+      const deadline = Date.now() + 15_000;
+      while (!stockRouteReady && Date.now() < deadline) await delay(50);
+      assert.equal(stockRouteReady, true, 'Stock Main did not install the verified active consent route');
+      await until(select('.chat-attach') + ' && ' + select('.chat-attach') + '.getClientRects().length',
+        'Stock Paw attachment control unavailable', 18_000);
+      await run(select('.chat-attach') + '.click(); true');
+      await until('document.querySelector(".friends-workspace")?.innerText.includes("Файл добавлен в очередь.")',
+        'Stock Paw did not queue selected file', 18_000);
+    }
     if (role === 'qualified') {
       const row = '[...document.querySelectorAll(".friends-conversations-messages li")].find(el=>el.id.endsWith(' +
         JSON.stringify('-incoming:' + messageId) + '))';
@@ -122,7 +172,7 @@ async function main() {
       assert.equal(createHash('sha256').update(Buffer.from(image.src.slice('data:image/jpeg;base64,'.length), 'base64')).digest('hex'),
         previewDigest, 'Stock renderer must show the exact authenticated pending JPEG');
     }
-    process.stdout.write('PAW_PREVIEW_STOCK_' + role.toUpperCase() + '_READY\n');
+    process.stdout.write('PAW_PREVIEW_STOCK_' + role.toUpperCase() + (liveSender ? '_SENT' : '_READY') + '\n');
     while (!existsSync(control + '.close')) await delay(50);
   } finally {
     focused = false;

@@ -179,9 +179,13 @@ func openPreviewFixtureRelay(t *testing.T, ctx context.Context, scope relaypolic
 		limits: relayDirectConsentLimits{maxPairs: 2, challengeTTL: 15 * time.Second, maxLease: 2 * time.Minute, policy: strings.Repeat("b", 64)}}
 	authorize := authorizeConsentManagedRelayDirectRoute(policy.limits.policy)
 	lease, _ := openManagedAttachmentTestLease(t, t.TempDir(), scope)
+	reservationSlots := int64(4)
+	if os.Getenv("PAWTALK_QUALIFY_PREVIEW_STOCK_WINDOWS") == "1" && !primary {
+		reservationSlots++ // One additional stock Paw file after the native baseline.
+	}
 	attachments, err := newRelayAttachmentMailbox(gate, lease, authorize, relaypolicy.AttachmentLimits{MaxAttachmentBytes: 2 << 20,
-		MaxReservedBytes: 8 << 20, MaxReservations: 4, MaxRetainedReservations: 8, MaxSenderReservedBytes: 8 << 20,
-		MaxSenderReservations: 4, MaxSenderRetained: 8, MaxTTL: time.Minute})
+		MaxReservedBytes: 8 << 20, MaxReservations: reservationSlots, MaxRetainedReservations: 8, MaxSenderReservedBytes: 8 << 20,
+		MaxSenderReservations: reservationSlots, MaxSenderRetained: 8, MaxTTL: time.Minute})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -282,8 +286,15 @@ func TestRelayQualifiedAttachmentPreviewElectronNativeHTTPS(t *testing.T) {
 		t.Fatalf("qualified attachment preview failed: %v\n%s\n%s", err, stdout, diagnostics.String())
 	}
 	var result previewFixtureResult
-	if err := json.Unmarshal(bytes.TrimSpace(stdout), &result); err != nil || len(result.Primary) != 4 || len(result.Alternate) != 4 {
+	if err := json.Unmarshal(bytes.TrimSpace(stdout), &result); err != nil {
 		t.Fatalf("invalid native attachment preview result: %v\n%s", err, stdout)
+	}
+	expectedAlternate := 4
+	if result.StockWindows {
+		expectedAlternate++
+	}
+	if len(result.Primary) != 4 || len(result.Alternate) != expectedAlternate {
+		t.Fatalf("invalid native attachment preview result: expected 4 primary and %d alternate copies\n%s", expectedAlternate, stdout)
 	}
 	if os.Getenv("PAWTALK_QUALIFY_PREVIEW_STOCK_WINDOWS") == "1" && !result.StockWindows {
 		t.Fatal("two ordinary Paw Main/preload/renderer windows did not show the pending qualified preview")
@@ -291,8 +302,16 @@ func TestRelayQualifiedAttachmentPreviewElectronNativeHTTPS(t *testing.T) {
 	if result.StockWindows {
 		t.Log("two ordinary Paw windows opened exact friend history; qualified recipient rendered the pending JPEG before the original-fetch barrier")
 	}
-	verifyPreviewFixtureRelay(t, ctx, observedA, brokerA, result.Primary, 12, 4, 0)
-	verifyPreviewFixtureRelay(t, ctx, observedB, brokerB, result.Alternate, 4, 8, 4)
+	verifyPreviewFixtureRelay(t, ctx, observedA, brokerA, result.Primary, 12, 4, 0, false)
+	stockSent := result.StockWindows
+	alternatePackets, alternateDownloads, alternateAttempts := 8, 4, 4
+	if stockSent {
+		alternatePackets += 2 // Addressed attachment packet and authenticated device receipt.
+		alternateDownloads += 1
+		alternateAttempts += 1
+	}
+	verifyPreviewFixtureRelay(t, ctx, observedB, brokerB, result.Alternate,
+		alternateAttempts, alternatePackets, alternateDownloads, stockSent)
 	for i, old := range result.Primary {
 		current := result.Alternate[i]
 		if old.SealedDigest != current.SealedDigest || old.RecipientDeviceID != current.RecipientDeviceID ||
@@ -304,7 +323,7 @@ func TestRelayQualifiedAttachmentPreviewElectronNativeHTTPS(t *testing.T) {
 }
 
 func verifyPreviewFixtureRelay(t *testing.T, ctx context.Context, observer *previewFixtureObserver, broker relaySignalQualificationBroker,
-	copies []previewFixtureCopy, attempts, packets, downloads int,
+	copies []previewFixtureCopy, attempts, packets, downloads int, stockSent bool,
 ) {
 	t.Helper()
 	brokerPackets, err := broker.verifiedPackets(ctx)
@@ -314,21 +333,30 @@ func verifyPreviewFixtureRelay(t *testing.T, ctx context.Context, observer *prev
 	observer.mu.Lock()
 	defer observer.mu.Unlock()
 	previewLookups := 8
+	previewPublications := 2
 	if observer.primary {
 		previewLookups = 9
+	} else if stockSent {
+		previewLookups++
+		previewPublications++
 	}
-	if observer.early != 0 || observer.droppedWithdrawal != observer.primary || len(observer.published) != 4 || len(observer.submissions) != 4 ||
+	if observer.early != 0 || observer.droppedWithdrawal != observer.primary || len(observer.published) != len(copies) ||
+		len(observer.submissions) != len(copies) ||
 		observer.counts["submitWithAttachments"] != attempts || observer.counts["fetchAttachment"] != downloads ||
 		observer.counts["getFileGalleryCapability"] != 2 || observer.counts["submit"] != downloads ||
-		observer.counts["publishFilePreviewCapability"] != 2 || observer.counts["getFilePreviewCapability"] != previewLookups ||
+		observer.counts["publishFilePreviewCapability"] != previewPublications || observer.counts["getFilePreviewCapability"] != previewLookups ||
 		(!observer.primary && observer.counts["fetchAttachmentReference"] < 4) {
 		t.Fatalf("unexpected fixture Relay order/counts: early=%d published=%d addressed=%d counts=%v",
 			observer.early, len(observer.published), len(observer.submissions), observer.counts)
 	}
 	seen := make(map[string]bool, packets)
-	for _, copy := range copies {
+	for i, copy := range copies {
 		tried := observer.submissions[copy.EnvelopeID]
-		if len(tried) != attempts/4 || slices.ContainsFunc(tried, func(attempt previewFixtureAttempt) bool { return attempt != tried[0] }) ||
+		expectedTries := attempts / 4
+		if stockSent && !observer.primary && i == len(copies)-1 {
+			expectedTries = 1
+		}
+		if len(tried) != expectedTries || slices.ContainsFunc(tried, func(attempt previewFixtureAttempt) bool { return attempt != tried[0] }) ||
 			!validHexID(copy.SealedDigest, 64) ||
 			observer.objects[copy.EnvelopeID] != copy.SealedDigest || seen[copy.PacketDigest] || countRelayPacketDigest(brokerPackets, copy.PacketDigest) != 1 {
 			t.Fatal("attachment copy or same-address retry differs from persistent Relay evidence")
