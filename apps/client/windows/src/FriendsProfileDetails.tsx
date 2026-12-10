@@ -39,6 +39,8 @@ export function FriendsProfileDetails({ profileId, get, set, onClear }: FriendsP
   const [checkingPresence, setCheckingPresence] = useState(false);
   const [avatarFile, setAvatarFile] = useState<File>();
   const picker = useRef<HTMLInputElement>(null);
+  const region = useRef<HTMLElement>(null);
+  const focusAfterOperation = useRef<'read' | 'save' | null>(null);
   const pendingAvatar = useRef<File | undefined>(undefined);
   const operation = useRef(0);
   const pendingSave = useRef(false);
@@ -63,6 +65,7 @@ export function FriendsProfileDetails({ profileId, get, set, onClear }: FriendsP
     setCheckingPresence(false);
     function clear() {
       operation.current++;
+      focusAfterOperation.current = null;
       presenceRequest.current = null;
       setCheckingPresence(false);
       pendingAvatar.current = undefined;
@@ -83,6 +86,17 @@ export function FriendsProfileDetails({ profileId, get, set, onClear }: FriendsP
       document.removeEventListener('visibilitychange', visibility);
     };
   }, [onClear, read]);
+
+  useLayoutEffect(() => {
+    const request = focusAfterOperation.current;
+    if (!request || !foreground() || saving || editor.status === 'loading' || editor.status === 'hidden') return;
+    const target = request === 'read' && editor.status === 'ready'
+      ? region.current?.querySelector<HTMLElement>('input[maxlength="64"]')
+      : region.current?.querySelector<HTMLElement>('[data-profile-result]');
+    if (!target) return;
+    focusAfterOperation.current = null;
+    target.focus();
+  }, [editor, saving]);
 
   const dirty = editor.status === 'ready' && (Object.keys(editor.draft) as (keyof FriendsLocalProfileDetails)[])
     .some(key => editor.draft[key] !== editor.saved[key]);
@@ -153,14 +167,18 @@ export function FriendsProfileDetails({ profileId, get, set, onClear }: FriendsP
     }
   }
 
-  return <section className="friends-profile-details form-fields" aria-labelledby={heading}>
+  return <section ref={region} className="friends-profile-details form-fields" aria-labelledby={heading}>
     <h2 id={heading}>{t('Сведения и приватность Paw')}</h2>
     <p>{t('Эти настройки хранятся в защищённом хранилище на этом устройстве. Сохранение само по себе не отправляет сведения друзьям.')}</p>
     <input hidden type="file" ref={picker} accept="image/png,image/jpeg,image/webp" onChange={event => {
       pickAvatar(event.target.files?.[0]);
       event.target.value = '';
     }}/>
-    {editor.status === 'ready' ? <form className="form-fields" onSubmit={event => { event.preventDefault(); void save(); }}>
+    {editor.status === 'ready' ? <form className="form-fields" onSubmit={event => {
+      event.preventDefault();
+      if (dirty) focusAfterOperation.current = 'save';
+      void save();
+    }}>
       <div className="member-profile-preview">
         <Avatar name={editor.draft.nickname || t('Личный профиль PawTalk')} image={editor.draft.avatar ?? undefined}/>
         <Button type="button" disabled={saving} onClick={() => picker.current?.click()}>{t('Изменить аватар')}</Button>
@@ -189,14 +207,17 @@ export function FriendsProfileDetails({ profileId, get, set, onClear }: FriendsP
       <Button type="submit" variant="primary" disabled={saving || checkingPresence || !dirty}>
         {t(saving ? 'Сохраняем…' : 'Сохранить сведения Paw')}
       </Button>
-      {editor.notice === 'saved' && <p role="status">{t('Сведения Paw сохранены.')}</p>}
-      {editor.notice === 'invalid' && <p className="text-error" role="alert">{t('Проверьте текст профиля и повторите сохранение.')}</p>}
-      {editor.notice === 'unavailable' && <p className="text-error" role="alert">{t('Не удалось сохранить сведения Paw.')}</p>}
+      {editor.notice === 'saved' && <p data-profile-result tabIndex={-1} role="status">{t('Сведения Paw сохранены.')}</p>}
+      {editor.notice === 'invalid' && <p data-profile-result tabIndex={-1} className="text-error" role="alert">{t('Проверьте текст профиля и повторите сохранение.')}</p>}
+      {editor.notice === 'unavailable' && <p data-profile-result tabIndex={-1} className="text-error" role="alert">{t('Не удалось сохранить сведения Paw.')}</p>}
     </form> : <>
       {editor.status === 'loading' && <p role="status">{t('Загружаем сведения Paw…')}</p>}
-      {editor.status === 'locked' && <p role="status">{t('Хранилище заблокировано')}</p>}
-      {editor.status === 'unavailable' && <p role="status">{t('Сведения Paw недоступны.')}</p>}
-      {editor.status !== 'loading' && <Button type="button" disabled={saving} onClick={() => void read()}>
+      {editor.status === 'locked' && <p data-profile-result tabIndex={-1} role="status">{t('Хранилище заблокировано')}</p>}
+      {editor.status === 'unavailable' && <p data-profile-result tabIndex={-1} role="status">{t('Сведения Paw недоступны.')}</p>}
+      {editor.status !== 'loading' && <Button type="button" disabled={saving} onClick={() => {
+        focusAfterOperation.current = 'read';
+        void read();
+      }}>
         {t(editor.status === 'hidden' ? 'Показать сведения Paw' : 'Повторить')}
       </Button>}
     </>}

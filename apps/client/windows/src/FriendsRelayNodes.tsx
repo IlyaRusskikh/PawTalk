@@ -64,6 +64,8 @@ export function FriendsRelayNodes({ list, inspect, choices, probe, denylist, cop
   const restoreReportFocus = useRef<HTMLButtonElement>(null);
   const restoreCandidateFocus = useRef<HTMLButtonElement>(null);
   const readDenylist = denylist?.read;
+  const overview = useRef<HTMLDivElement>(null);
+  const focusAfterOperation = useRef<HTMLElement | null>(null);
 
   const operate = useCallback(async (work: (mayDisplay: () => boolean) => Promise<void>) => {
     if (!access.current || active.current || document.hidden || !document.hasFocus()) return;
@@ -116,6 +118,7 @@ export function FriendsRelayNodes({ list, inspect, choices, probe, denylist, cop
     function clear() {
       access.current = null;
       active.current = null;
+      focusAfterOperation.current = null;
       setPage(null);
       setWorking(false);
       setFailed(false);
@@ -153,6 +156,13 @@ export function FriendsRelayNodes({ list, inspect, choices, probe, denylist, cop
       document.removeEventListener('visibilitychange', visibility);
     };
   }, [onClear, refresh]);
+
+  useLayoutEffect(() => {
+    const origin = focusAfterOperation.current;
+    if (!origin || working || !access.current || document.hidden || !document.hasFocus()) return;
+    focusAfterOperation.current = null;
+    (origin.isConnected && !origin.matches(':disabled') ? origin : overview.current)?.focus();
+  }, [working, page, failed]);
 
   useLayoutEffect(() => {
     if (showCard || working || !restoreAddFocus.current) return;
@@ -289,7 +299,7 @@ export function FriendsRelayNodes({ list, inspect, choices, probe, denylist, cop
   const allUnavailable = enabled.length > 0 && enabled.every(item => item.availability === 'unavailable');
   const countLabel = t('Подтверждена связь с {0} из {1} выбранных узлов', reachableNodes, selectedNodes);
   return <div className="friends-relay-nodes" aria-busy={working || undefined}>
-    <div className="friends-relay-overview">
+    <div ref={overview} className="friends-relay-overview" tabIndex={-1} role="group" aria-label={t('Узлы')}>
       <p>{t('Здесь показаны узлы, выбранные на этом устройстве для подтверждённых контактов.')}</p>
       {next === null && <output className="friends-relay-count" aria-label={countLabel} title={countLabel}>
         {reachableNodes}/{selectedNodes}
@@ -301,7 +311,10 @@ export function FriendsRelayNodes({ list, inspect, choices, probe, denylist, cop
     {autoAddFailed && <p role="alert" className="text-error">{t('Не удалось сохранить настройку выбора Relay.')}</p>}
     <div className="modal-actions">
       {onBack && <Button type="button" onClick={onBack}>{t('Назад')}</Button>}
-      <Button type="button" disabled={working || !access.current} onClick={() => void refresh()}>{t('Обновить')}</Button>
+      <Button type="button" disabled={working || !access.current} onClick={event => {
+        focusAfterOperation.current = event.currentTarget;
+        void refresh();
+      }}>{t('Обновить')}</Button>
       {probe && <Button type="button" disabled={!access.current || enabled.length === 0} aria-disabled={working || undefined}
         onClick={checkVisibleRoutes}>{t('Проверить показанные маршруты')}</Button>}
       {inspect && choices && <Button type="button" aria-haspopup="dialog" disabled={working || !access.current}
@@ -328,9 +341,15 @@ export function FriendsRelayNodes({ list, inspect, choices, probe, denylist, cop
             {probe && !row.blocked && <Button type="button" aria-disabled={working || undefined} onClick={() => checkRoute(row)}>
               {t('Проверить связь')}
             </Button>}
-            {choices && <Button type="button" disabled={working} onClick={() => revoke(row)}>{t('Отключить для контакта')}</Button>}
+            {choices && <Button type="button" disabled={working} onClick={event => {
+              focusAfterOperation.current = event.currentTarget;
+              revoke(row);
+            }}>{t('Отключить для контакта')}</Button>}
             {denylist && !row.blocked && <Button type="button" disabled={working || !deniedRelayIds}
-              onClick={() => updateDenylist({ relayId: row.route.relayId, peerProfileId: row.peerProfileId, denied: true })}>{t('Заблокировать Relay')}</Button>}
+              onClick={event => {
+                focusAfterOperation.current = event.currentTarget;
+                updateDenylist({ relayId: row.route.relayId, peerProfileId: row.peerProfileId, denied: true });
+              }}>{t('Заблокировать Relay')}</Button>}
             {copyReport && <Button type="button" aria-haspopup="dialog" disabled={working}
               onClick={event => setReport({ row, trigger: event.currentTarget })}>{t('Подготовить жалобу')}</Button>}
             {candidates && autoAdd !== false && !row.blocked && <Button type="button" aria-haspopup="dialog" disabled={working}
@@ -345,7 +364,10 @@ export function FriendsRelayNodes({ list, inspect, choices, probe, denylist, cop
       <h3>{t('Заблокированные Relay')}</h3>
       <ul>{deniedRelayIds.map(relayId => <li key={relayId}>
         <bdi title={relayId}>{rows.find(({ route }) => route.relayId === relayId)?.route.origin ?? relayId}</bdi>{' '}
-        <Button type="button" disabled={working} onClick={() => updateDenylist({ relayId, denied: false })}>{t('Разблокировать Relay')}</Button>
+        <Button type="button" disabled={working} onClick={event => {
+          focusAfterOperation.current = event.currentTarget;
+          updateDenylist({ relayId, denied: false });
+        }}>{t('Разблокировать Relay')}</Button>
       </li>)}</ul>
     </section>}
     {showCard && inspect && choices && <FriendsContactCardVerifier inspect={inspect} relayChoices={choices} onClear={onClear}

@@ -40,6 +40,9 @@ export function FriendsNotificationDialog({ peerId, get, set, readReceipts, onCl
   const active = useRef(false);
   const pending = useRef(false);
   const epoch = useRef(0);
+  const pendingFocus = useRef<'load' | 'save' | 'receipt' | null>(null);
+  const modeControl = useRef<HTMLSelectElement>(null);
+  const receiptControl = useRef<HTMLSelectElement>(null);
   const language = useLanguage();
   const changed = stored && (mode !== stored.mode || preview !== stored.preview || mute !== 'keep');
   const peerScope = peerId !== null;
@@ -70,6 +73,7 @@ export function FriendsNotificationDialog({ peerId, get, set, readReceipts, onCl
     active.current = true;
     function invalidate() {
       active.current = false;
+      pendingFocus.current = null;
       epoch.current++;
     }
     function dismiss() {
@@ -96,6 +100,7 @@ export function FriendsNotificationDialog({ peerId, get, set, readReceipts, onCl
 
   function dismissForPrivacy() {
     active.current = false;
+    pendingFocus.current = null;
     epoch.current++;
     onPrivacyDismiss();
   }
@@ -134,7 +139,10 @@ export function FriendsNotificationDialog({ peerId, get, set, readReceipts, onCl
     try {
       const result = await set(peerId, mode, preview, mute);
       if (!mayDisplay(current)) return;
-      if (result.status === 'updated') onClose();
+      if (result.status === 'updated') {
+        pendingFocus.current = null;
+        onClose();
+      }
       else if (result.status === 'locked' || result.status === 'identity-required') dismissForPrivacy();
       else setError('save');
     } catch {
@@ -187,16 +195,35 @@ export function FriendsNotificationDialog({ peerId, get, set, readReceipts, onCl
     return () => { entered = false; };
   }, [getWindowsCapabilities]);
 
+  useLayoutEffect(() => {
+    const request = pendingFocus.current;
+    if (!request || !active.current || document.hidden || !document.hasFocus()) return;
+    if (request === 'load' && activity !== null) return;
+    if (request === 'save' && activity !== null) return;
+    if (request === 'receipt' && receiptActivity !== null) return;
+    const target = request === 'receipt' ? receiptControl.current : request === 'load' && stored
+      ? modeControl.current : document.querySelector<HTMLDialogElement>('dialog.friends-notification-preferences[open]')
+        ?.querySelector<HTMLElement>('.modal-error');
+    if (!target) return;
+    pendingFocus.current = null;
+    if (target.classList.contains('modal-error')) target.tabIndex = -1;
+    target.focus();
+  }, [activity, error, stored, receiptActivity, receiptError, receiptPreferences]);
+
   return <Modal className="friends-notification-preferences" title={t(peerScope ? 'Уведомления диалога' : 'Личные уведомления')}
     onClose={() => { if (!saving) onClose(); }}
     error={error === 'load' ? t('Не удалось загрузить настройки уведомлений.') :
       error === 'save' ? t('Не удалось сохранить настройки уведомлений.') : undefined}>
-    <form onSubmit={event => { event.preventDefault(); void save(); }}>
+    <form onSubmit={event => {
+      event.preventDefault();
+      if (changed) pendingFocus.current = 'save';
+      void save();
+    }}>
       {activity === 'loading' && <p role="status">{t('Загружаем настройки уведомлений…')}</p>}
       <div className="form-fields">
         {stored && <>
           <label>{t('Режим уведомлений')}
-            <select value={mode} disabled={activity === 'saving'} onChange={event => setMode(event.target.value as typeof mode)}>
+            <select ref={modeControl} value={mode} disabled={activity === 'saving'} onChange={event => setMode(event.target.value as typeof mode)}>
               {rawModes.map(value => <option value={value} key={value}>{t(modeLabels[value])}</option>)}
             </select>
           </label>
@@ -221,8 +248,11 @@ export function FriendsNotificationDialog({ peerId, get, set, readReceipts, onCl
           {windowsNotices && windowsCapabilities?.markRead && <p>{t('Пока Paw разблокирован и активен, первое непрочитанное сообщение можно пометить прочитанным из уведомления, если это текст.')}</p>}
         </>}
         {receiptPreferences && <label>{t('Квитанции прочтения')}
-          <select className="friends-read-receipt-mode" value={receiptPreferences.mode} disabled={saving}
-            onChange={event => void applyReceiptPreference(event.target.value as FriendsReadReceiptMode)}>
+          <select ref={receiptControl} className="friends-read-receipt-mode" value={receiptPreferences.mode} disabled={saving}
+            onChange={event => {
+              pendingFocus.current = 'receipt';
+              void applyReceiptPreference(event.target.value as FriendsReadReceiptMode);
+            }}>
             {receiptModes.map(value => <option value={value} key={value}>{t(receiptLabels[value])}</option>)}
           </select>
           <small>{t('Эта настройка сохраняется сразу.')}</small>
@@ -242,7 +272,10 @@ export function FriendsNotificationDialog({ peerId, get, set, readReceipts, onCl
       {activity === 'saving' && <p role="status">{t('Сохраняем…')}</p>}
       <div className="modal-actions">
         <Button type="button" disabled={saving} onClick={onClose}>{t('Отмена')}</Button>
-        {error === 'load' ? <Button type="button" disabled={receiptActivity !== null} onClick={() => void load()}>{t('Повторить')}</Button> :
+        {error === 'load' ? <Button type="button" disabled={receiptActivity !== null} onClick={() => {
+          pendingFocus.current = 'load';
+          void load();
+        }}>{t('Повторить')}</Button> :
           <Button type="submit" variant="primary" disabled={!changed || activity !== null || receiptActivity !== null}>{t('Сохранить')}</Button>}
       </div>
     </form>

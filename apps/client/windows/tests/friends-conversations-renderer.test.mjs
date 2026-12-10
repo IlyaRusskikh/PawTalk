@@ -29,7 +29,7 @@ import { FriendsDirectory } from '/src/FriendsDirectory.tsx';
 import { FriendsDeviceLinkDialog } from '/src/FriendsDeviceLinkDialog.tsx';
 import { FriendsNotificationDialog } from '/src/FriendsNotificationDialog.tsx';
 import { initializeLanguage } from '/src/i18n.ts';
-import { applyTheme, defaultTheme } from '/src/theme.ts';
+import { applyTheme, defaultTheme, themePresets } from '/src/theme.ts';
 import '/src/home.css';
 import '/src/style.css';
 import '/src/interface.css';
@@ -688,6 +688,18 @@ async function run() {
   const detailsPanel = () => profile()?.querySelector('.friends-profile-details');
   const detailsForm = () => detailsPanel()?.querySelector('form');
   const nicknameField = await until(() => detailsForm()?.querySelector('input[maxlength="64"]'), 'Profile editor did not load');
+  for (const palette of [defaultTheme, themePresets[5]]) {
+    for (const fontSize of [12, 18]) {
+      applyTheme({ ...palette, fontSize });
+      const bounds = profile().getBoundingClientRect();
+      check(bounds.width <= innerWidth && detailsPanel().scrollWidth <= detailsPanel().clientWidth + 1,
+        'Friends Settings overflowed the viewport at ' + fontSize + 'px in ' + palette.background);
+      check(getComputedStyle(profile()).backgroundColor === (palette === defaultTheme ? 'rgb(36, 39, 49)' : 'rgb(255, 255, 255)') &&
+        getComputedStyle(profile().querySelector('h1')).fontSize === (fontSize + 7) + 'px',
+        'Friends Settings ignored the selected palette or text size');
+    }
+  }
+  applyTheme(defaultTheme);
   const bioField = detailsForm().querySelector('textarea');
   const statusField = detailsForm().querySelector('input[maxlength="96"]');
   const presenceField = detailsForm().querySelector('select');
@@ -714,6 +726,8 @@ async function run() {
   await click('Показать сведения Paw');
   (await request(detailReads, 2, [profileId])).resolve({ status:'ready', details:defaultDetails });
   await until(() => detailsForm()?.querySelector('input[maxlength="64"]'), 'Profile failed to reload after clear');
+  check(document.activeElement === detailsForm().querySelector('input[maxlength="64"]'),
+    'Reloading protected profile details did not return focus to the editor');
   check(!detailsForm().querySelector('input[maxlength="64"]').value && !shown('Сведения Paw сохранены.'), 'A late save restored profile data');
 
   const sampleCanvas = document.createElement('canvas');
@@ -753,6 +767,8 @@ async function run() {
   await click('Сохранить сведения Paw');
   (await request(detailWrites, 1, [profileId, { ...defaultDetails, avatar }])).resolve({ status:'ready', details:{ ...defaultDetails, avatar } });
   await until(() => shown('Сведения Paw сохранены.'), 'Profile save did not confirm persisted avatar');
+  check(document.activeElement === detailsPanel().querySelector('[data-profile-result][role="status"]'),
+    'Saved profile details did not focus the exact result after disabling Submit');
   const savedInvisible = { ...defaultDetails, avatar, presence:'invisible', shareLastActivity:false };
   enterDetails(detailsForm().querySelector('select'), 'invisible');
   detailsForm().querySelector('input[type=checkbox]').click();
@@ -792,6 +808,12 @@ async function run() {
   await until(() => shown(confirmedPresence), 'Exact designated-device confirmation was missing');
   check(detailsForm().querySelector('input[maxlength="64"]').value === 'Unsaved name' && detailsForm().querySelector('select').value === 'dnd',
     'An exact confirmation applied the newly typed but unsaved fields');
+  await click('Сохранить сведения Paw');
+  (await request(detailWrites, 3, [profileId, { ...savedInvisible, nickname:'Unsaved name', presence:'dnd' }]))
+    .resolve({ status:'unavailable' });
+  await until(() => shown('Не удалось сохранить сведения Paw.'), 'Failed profile save hid its result');
+  check(document.activeElement === detailsPanel().querySelector('[data-profile-result][role="alert"]'),
+    'Failed profile save did not focus the exact error while preserving the draft');
   await click(refreshPresence);
   const latePresence = await request(detailReads, 7, [profileId]);
   for (const listener of listeners) listener();
@@ -2326,21 +2348,26 @@ async function run() {
     'An elapsed mute deadline stayed visible in the open dialog');
   selectNotification(0, 'silent');
   selectNotification(2, 'hour');
+  receiptPreference().focus();
   selectReceiptPreference('off');
   (await request(receiptPreferenceWrites, 0, [null, 'off'])).resolve({ status:'unavailable' });
   await until(() => receiptPreference()?.value === 'on' &&
     notificationDialog()?.textContent.includes('Не удалось сохранить настройку квитанций.'),
     'Failed receipt update lost the confirmed setting or hid the error');
+  check(document.activeElement === receiptPreference(), 'Failed read-receipt update lost focus on its exact control');
   check(notificationControls()[0].value === 'silent' && notificationControls()[2].value === 'hour' &&
     notificationWrites.length === 0, 'Receipt setting applied or reset unsaved notification options');
   selectReceiptPreference('off');
   (await request(receiptPreferenceWrites, 1, [null, 'off'])).resolve({ status:'updated', mode:'off', effective:false });
   await until(() => receiptPreference()?.value === 'off', 'Global receipt update did not display its result');
+  check(document.activeElement === receiptPreference(), 'Successful read-receipt update lost focus on its exact control');
   (await until(() => !notificationButton('Сохранить')?.disabled && notificationButton('Сохранить'),
     'Global notification settings did not allow explicit save')).click();
   (await request(notificationWrites, 0, [null, 'silent', 'generic', 'hour'])).resolve({ status:'unavailable' });
   await until(() => notificationDialog()?.textContent.includes('Не удалось сохранить настройки уведомлений.') &&
     notificationControls()[2].value === 'hour', 'Failed save lost selected settings or omitted retry');
+  check(document.activeElement === notificationDialog()?.querySelector('.modal-error[role="alert"]'),
+    'Failed notification save did not focus the exact error');
   notificationButton('Сохранить').click();
   (await request(notificationWrites, 1, [null, 'silent', 'generic', 'hour'])).resolve({
     status:'updated', preferences: { ...globalNotification, mode:'silent', muteUntilMs:Date.now() + 3_600_000 },
@@ -2419,6 +2446,20 @@ async function run() {
   await delay(40);
   check(!notificationDialog() && !shown('Receipt protected draft') && notificationWrites.length === 3 &&
     receiptPreferenceWrites.length === 5, 'Late receipt result reopened a protected setting or changed other preferences');
+  showPage('profile');
+  await click(globalNotificationLabel);
+  (await request(notificationReads, 4, [null])).resolve({ status:'unavailable' });
+  (await request(receiptPreferenceReads, 3, [null])).resolve({ status:'ready', mode:'on', effective:true });
+  const retryNotificationLoad = await until(() => !notificationButton('Повторить')?.disabled && notificationButton('Повторить'),
+    'Failed notification load had no enabled retry');
+  retryNotificationLoad.focus();
+  retryNotificationLoad.click();
+  (await request(notificationReads, 5, [null])).resolve({ status:'ready', preferences:globalNotification });
+  await until(() => notificationControls()[0]?.value === 'all', 'Notification retry did not reload preferences');
+  check(document.activeElement === notificationControls()[0],
+    'Successful notification retry did not focus the first setting after removing Retry');
+  notificationDialog().dispatchEvent(new Event('cancel', { cancelable:true }));
+  await until(() => !notificationDialog(), 'Notification retry dialog did not close');
   delete window.desktop.getFriendsReadReceiptPreferences;
   delete window.desktop.setFriendsReadReceiptPreferences;
 
@@ -3234,12 +3275,15 @@ async function run() {
     'Refreshing the same selected route discarded a fresh observation or started an unsolicited probe');
   check(nodeRow(otherNode.alias).textContent.includes('Не проверен') && nodeCount().textContent.trim() === '0/2',
     'A replaced Relay generation inherited a prior observation or was counted as the same node');
-  await click('Отключить для контакта');
+  const staleRevokeAction = button('Отключить для контакта');
+  staleRevokeAction.focus();
+  staleRevokeAction.click();
   (await request(relayPreviews, 0, [peerId])).resolve({ status:'ready', peerProfileId:peerId,
     choices:[{ token:'changed-selection', route:{ ...route, generationId:'d'.repeat(64) } }] });
   (await request(relayLists, 3, [null])).resolve({ status:'ready', items:[node], nextCursor:null });
   await until(() => shown('Не удалось обновить список узлов. Проверьте его ещё раз.'), 'Changed route was not treated as stale');
   check(relayChanges.length === 0, 'The changed route reached native confirmation');
+  check(document.activeElement === staleRevokeAction, 'Stale Relay revoke did not return focus to the retained action');
   await click('Отключить для контакта');
   (await request(relayPreviews, 1, [peerId])).resolve({ status:'ready', peerProfileId:peerId,
     choices:[{ token:'exact-selection', route }] });
@@ -3247,6 +3291,8 @@ async function run() {
   (await request(relayLists, 4, [null])).resolve({ status:'ready', items:[], nextCursor:null });
   await until(() => shown('Для подтверждённых контактов пока не выбраны узлы.') && !shown(node.route.origin), 'Confirmed revoke did not refresh the list');
   check(nodeCount().textContent.trim() === '0/0', 'Revoked selection remained in the displayed count');
+  check(document.activeElement === profile()?.querySelector('.friends-relay-overview'),
+    'Removing a Relay selection left focus on its detached row action');
   const relayResume = resumes.length;
   await click('Назад');
   (await request(resumes, relayResume, [])).resolve(relayConversation);
@@ -3256,12 +3302,16 @@ async function run() {
     'Opening route setup resumed a send or reopened the old status dialog');
   await click('Открыть узлы');
   (await request(relayLists, 5, [null])).resolve({ status:'ready', items:[node], nextCursor:null });
-  await click('Заблокировать Relay');
+  const blockRelayAction = await until(() => button('Заблокировать Relay'), 'Relay block action did not load');
+  blockRelayAction.focus();
+  blockRelayAction.click();
   deniedRelays = [route.relayId];
   (await request(denyChanges, 0, [{ relayId:route.relayId, peerProfileId:peerId, denied:true }])).resolve({ status:'updated' });
   (await request(relayLists, 6, [null])).resolve({ status:'ready', items:[{ ...node, blocked:true }], nextCursor:null });
   await until(() => shown('Заблокирован на этом устройстве') && shown('Заблокированные Relay') && button('Разблокировать Relay'),
     'A locally blocked Relay lost its selected contact or did not enter the denylist');
+  check(document.activeElement === profile()?.querySelector('.friends-relay-overview'),
+    'Blocking a Relay left focus on its removed row action');
   check(shown(node.alias) && !button('Проверить связь') && relayProbes.length === 3 && relayChanges.length === 1,
     'Blocking a Relay probed it or removed the preserved selected contact');
   const disabledBatch = [...profile().querySelectorAll('button')]
