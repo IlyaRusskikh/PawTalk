@@ -2435,5 +2435,14 @@
   "Вернуть в список друзей": "Return to Friends list",
   "Не удалось изменить видимость диалога. Попробуйте ещё раз.": "Could not change the conversation’s visibility. Try again.",
   "Не удалось изменить избранное. Попробуйте ещё раз.": "Could not update favorites. Try again.",
-  "Избранное": "Favorites"
+  "Избранное": "Favorites",
+  "Что дальше": "What next",
+  "Paw продолжит отправку автоматически, когда будут доступны ключи и маршрут.": "Paw will continue sending automatically when the keys and route are available.",
+  "Дождитесь ответа узла доставки.": "Wait for the delivery relay to respond.",
+  "Подтвердите новый маршрут на обоих устройствах.": "Confirm the new route on both devices.",
+  "Дождитесь квитанции устройства получателя.": "Wait for the recipient device’s receipt.",
+  "Сообщение доставлено. Подтверждение прочтения придёт отдельно, если оно включено.": "The message was delivered. A read receipt will arrive separately if enabled.",
+  "Сообщение прочитано. Дополнительных действий не требуется.": "The message was read. No further action is needed.",
+  "Автоматические повторы остановлены. Проверьте доступные действия для этого сообщения.": "Automatic retries have stopped. Check the available actions for this message.",
+  "Paw не отправит этот текст повторно: прежний пакет мог дойти.": "Paw will not resend this text: the previous packet may have arrived."
 }

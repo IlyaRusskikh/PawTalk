@@ -66,7 +66,7 @@ export function FriendsRelayDiagnosticsDialog({ result, onRefresh, onClose }: {
   </Modal>;
 }
 
-const stages = ['queued', 'sending', 'relay-accepted', 'device-delivered', 'read'] as const;
+const stages = ['queued', 'relay-accepted', 'device-delivered', 'read'] as const;
 type Stage = FriendsOutgoingMessage['deliveryStatus'] | 'sending';
 
 function displayStage(status: FriendsOutgoingMessage['deliveryStatus'], sending?: true): Stage {
@@ -90,6 +90,17 @@ const waitingForDevicesMessage = ['clock', 'Ожидает подготовки 
 function deliveryMessage(status: Stage, waitingForDevices?: true) {
   return status === 'queued' && waitingForDevices ? waitingForDevicesMessage : messages[status];
 }
+
+const nextAction = {
+  queued: 'Paw продолжит отправку автоматически, когда будут доступны ключи и маршрут.',
+  sending: 'Дождитесь ответа узла доставки.',
+  'authorization-required': 'Подтвердите новый маршрут на обоих устройствах.',
+  'relay-accepted': 'Дождитесь квитанции устройства получателя.',
+  'device-delivered': 'Сообщение доставлено. Подтверждение прочтения придёт отдельно, если оно включено.',
+  read: 'Сообщение прочитано. Дополнительных действий не требуется.',
+  expired: 'Автоматические повторы остановлены. Проверьте доступные действия для этого сообщения.',
+  'delivery-uncertain': 'Paw не отправит этот текст повторно: прежний пакет мог дойти.',
+} satisfies Record<Stage, string>;
 
 export function FriendsDeliveryButton({ status, sending, waitingForDevices, onClick }: {
   status: FriendsOutgoingMessage['deliveryStatus'];
@@ -120,9 +131,10 @@ export function FriendsDeliveryDialog({ message, peer, openRelayNodes, onClose }
 }) {
   const language = useLanguage();
   const status = displayStage(message.deliveryStatus, message.sending);
-  const currentIndex = status === 'authorization-required' ? 1 : stages.findIndex(stage => stage === status);
-  const steps: readonly Stage[] = status === 'authorization-required' ? ['queued', status]
-    : currentIndex === -1 ? [...stages, status] : stages;
+  const exceptional = status === 'sending' || status === 'authorization-required' || status === 'expired' || status === 'delivery-uncertain';
+  const currentStep = exceptional ? null : status;
+  const currentIndex = currentStep === null ? -1 : stages.findIndex(step => step === currentStep);
+  const knownIndex = exceptional ? message.relayWasAccepted ? 1 : 0 : currentIndex;
   const sentAt = new Date(message.sentAtMs);
   return <Modal title={t('Статус сообщения')} onClose={onClose}
     footer={<div className="modal-actions">
@@ -133,13 +145,11 @@ export function FriendsDeliveryDialog({ message, peer, openRelayNodes, onClose }
       {' · '}<time dateTime={sentAt.toISOString()}>{sentAt.toLocaleString(language)}</time>
     </>}</p>
     <ol className="friends-delivery-steps">
-      {steps.map((step, index) => {
-        const current = step === status;
+      {stages.map((step, index) => {
+        const current = step === currentStep;
         const [icon, label, description] = deliveryMessage(step, current ? message.waitingForDevices : undefined);
-        const knownAcceptance = status === 'delivery-uncertain' && message.relayWasAccepted &&
-          (step === 'queued' || step === 'relay-accepted');
         return <li key={step} data-delivery-status={step} aria-current={current ? 'step' : undefined}
-          className={current ? 'is-current' : !knownAcceptance && (currentIndex < 0 || index > currentIndex) ? 'is-future' : undefined}>
+          className={current ? 'is-current' : index > knownIndex ? 'is-future' : undefined}>
           <Icon name={icon} size={16}/>
           <div><strong>{t(label)}</strong>{current && <span>{t('Сейчас')}</span>}
             <p>{t(current && step === 'read' ? 'Получена квитанция прочтения.' : description)}</p>
@@ -149,6 +159,11 @@ export function FriendsDeliveryDialog({ message, peer, openRelayNodes, onClose }
         </li>;
       })}
     </ol>
+    {exceptional && <div className="friends-delivery-exception is-current" data-delivery-status={status} aria-current="step" role="status">
+      <strong>{t(deliveryMessage(status)[1])}</strong><span>{t('Сейчас')}</span>
+      <p>{t(deliveryMessage(status)[2])}</p>
+    </div>}
+    <p className="friends-delivery-next"><strong>{t('Что дальше')}</strong>{' '}{t(nextAction[status])}</p>
     {openRelayNodes && <p>{t('Для этого контакта не выбран узел доставки.')}</p>}
   </Modal>;
 }

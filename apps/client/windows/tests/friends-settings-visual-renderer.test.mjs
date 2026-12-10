@@ -19,6 +19,7 @@ import { createRoot } from 'react-dom/client';
 import { FriendsProfileDetails } from '/src/FriendsProfileDetails.tsx';
 import { FriendsRelayNodes } from '/src/FriendsRelayNodes.tsx';
 import { FriendsNotificationDialog } from '/src/FriendsNotificationDialog.tsx';
+import { FriendsDeliveryDialog } from '/src/FriendsMessageDelivery.tsx';
 import { initializeLanguage, t } from '/src/i18n.ts';
 import { applyTheme, defaultTheme, themePresets } from '/src/theme.ts';
 import '/src/home.css';
@@ -43,7 +44,7 @@ async function until(probe, message) {
   throw new Error(message);
 }
 function check(condition, message) { if (!condition) throw new Error(message); }
-function App({ notification }) {
+function App({ notification, delivery }) {
   return createElement('section', { className:'home-friends-profile' },
     createElement('h1', null, t('Личный профиль PawTalk')),
     createElement(FriendsProfileDetails, { profileId, get:async () => ({ status:'ready', details }),
@@ -53,7 +54,8 @@ function App({ notification }) {
     }], nextCursor:null }), onClear, onBack() {} }),
     notification && createElement(FriendsNotificationDialog, { peerId:null,
       get:async () => ({ status:'ready', preferences:{ mode:'all', preview:'generic', muteUntilMs:null } }),
-      set:async () => ({ status:'updated' }), onClear, onClose() {}, onPrivacyDismiss() {} }));
+      set:async () => ({ status:'updated' }), onClear, onClose() {}, onPrivacyDismiss() {} }),
+    delivery && createElement(FriendsDeliveryDialog, { message:delivery, peer:profileId, onClose() {} }));
 }
 const rgb = hex => 'rgb(' + hex.slice(1).match(/../g).map(part => parseInt(part, 16)).join(', ') + ')';
 function inspectControls(scope, name) {
@@ -116,6 +118,42 @@ async function run() {
     check(document.activeElement === dialog, 'Notification control could not receive focus');
     root.render(createElement(App, { notification:false }));
     await until(() => !document.querySelector('dialog.friends-notification-preferences[open]'), 'Notification Settings did not close');
+    for (const palette of [defaultTheme, themePresets[5]]) {
+      applyTheme({ ...palette, fontSize:18 });
+      for (const status of ['queued', 'sending', 'relay-accepted', 'device-delivered', 'read',
+        'authorization-required', 'expired', 'delivery-uncertain']) {
+        const message = { messageId:'f'.repeat(64), direction:'outgoing', text:'QA', sentAtMs:Date.now(),
+          deliveryStatus: status === 'sending' ? 'queued' : status,
+          ...(status === 'sending' && { sending:true }),
+          ...(status === 'delivery-uncertain' && { relayWasAccepted:true, relayStorage:'volatile' }) };
+        root.render(createElement(App, { notification:false, delivery:message }));
+        const dialog = await until(() => {
+          const current = document.querySelector('dialog[open][aria-label="' + t('Статус сообщения') + '"]');
+          return current?.querySelector('[aria-current="step"]')?.dataset.deliveryStatus === status ? current : null;
+        }, 'Delivery status dialog did not render ' + status);
+        const steps = [...dialog.querySelectorAll('.friends-delivery-steps > li')];
+        check(steps.length === 4 && steps.map(row => row.dataset.deliveryStatus).join(',') ===
+          'queued,relay-accepted,device-delivered,read', 'Delivery legend changed with ' + status);
+        check(dialog.querySelectorAll('[aria-current="step"]').length === 1 &&
+          dialog.querySelector('.friends-delivery-next')?.textContent.includes(t('Что дальше')),
+          'Delivery status lost its exact current state or next action: ' + status);
+        if (['sending', 'authorization-required', 'expired', 'delivery-uncertain'].includes(status)) {
+          check(dialog.querySelector('.friends-delivery-exception[aria-current="step"]')?.dataset.deliveryStatus === status,
+            'Exceptional delivery status claimed a regular receipt: ' + status);
+        }
+        if (status === 'delivery-uncertain') {
+          check(!dialog.querySelector('[data-delivery-status="device-delivered"]:not(.is-future)') &&
+            !dialog.querySelector('[data-delivery-status="read"]:not(.is-future)'),
+          'Unknown delivery was presented as a device or read receipt');
+        }
+        inspectControls(dialog, 'Delivery status ' + nextLanguage + '/' + status);
+        dialog.focus();
+        check(document.activeElement === dialog, 'Delivery dialog could not receive keyboard focus');
+      }
+      root.render(createElement(App, { notification:false }));
+      await until(() => !document.querySelector('dialog[open][aria-label="' + t('Статус сообщения') + '"]'),
+        'Delivery dialog did not close');
+    }
   }
   return { width, reduced };
 }
@@ -200,7 +238,8 @@ test('Friends Settings respect viewport, language, theme and OS motion in Chromi
   const { port } = server.httpServer.address();
   const results = [];
   try {
-    for (const scenario of [{ width:1280, height:800, reduced:false }, { width:820, height:640, reduced:true }]) {
+    for (const scenario of [{ width:1280, height:800, reduced:false }, { width:820, height:640, reduced:true },
+      { width:520, height:720, reduced:true }]) {
       const directory = await mkdtemp(path.join(tmpdir(), 'pawtalk-friends-visual-'));
       assert.equal(path.dirname(directory), tmpdir());
       const profile = path.join(directory, 'chrome-profile');

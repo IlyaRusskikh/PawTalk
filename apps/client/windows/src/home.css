@@ -185,6 +185,10 @@
 .friends-delivery-steps .is-current { border-color: var(--accent); background: var(--accent-soft); }
 .friends-delivery-steps .is-current span { margin-inline-start: 8px; color: var(--muted); }
 .friends-delivery-steps .is-future { color: var(--muted); }
+.friends-delivery-exception { margin-block-start: 12px; padding: 10px; border: 1px solid var(--accent); border-radius: 6px; background: var(--accent-soft); }
+.friends-delivery-exception span { margin-inline-start: 8px; color: var(--muted); }
+.friends-delivery-exception p { margin: 4px 0 0; }
+.friends-delivery-next { margin-block: 12px 0; }
 .friends-conversations-unread { border-top: 1px solid var(--accent); color: var(--accent); margin-bottom: 8px; padding-top: 4px; font-weight: 600; }
 .friends-draft-editor { margin-block-start: 20px; }
 .friends-draft-send-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }

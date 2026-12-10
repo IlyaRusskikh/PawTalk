@@ -2584,11 +2584,15 @@ async function run() {
   const statusDialog = () => document.querySelector('dialog[open][aria-label="Статус сообщения"]');
   await until(() => statusDialog()?.querySelector('[aria-current="step"]')?.textContent.includes('Доставлено'),
     'The status dialog did not select authenticated device delivery');
+  check(statusDialog().querySelectorAll('.friends-delivery-steps > li').length === 4 &&
+    statusDialog().querySelector('.friends-delivery-next')?.textContent.includes('Что дальше'),
+    'Delivery status did not show one four-step legend and a next action');
   check(statusDialog().querySelector('.is-future')?.textContent.includes('Прочитано'),
     'Transport delivery was mistaken for a read receipt');
   check(!statusDialog().textContent.includes('Открыть узлы'), 'A delivered message offered route setup');
-  statusDialog().querySelector('button[aria-label="Закрыть"]').click();
-  await until(() => !statusDialog() && document.activeElement === deliveredButton, 'Closing status did not restore indicator focus');
+  statusDialog().dispatchEvent(new Event('cancel', { bubbles:true, cancelable:true }));
+  await until(() => !statusDialog() && document.activeElement === deliveredButton,
+    'Escape/cancel did not close status and restore indicator focus');
   const pendingButton = messages().querySelector('[aria-label="Ожидает подготовки к отправке"]');
   pendingButton.focus();
   pendingButton.click();
@@ -2603,6 +2607,8 @@ async function run() {
   });
   const laterPoll = await request(deliveryReads, 2, [peerId, deliveryToken, [oldPendingId]]);
   check(statusDialog()?.querySelector('[aria-current="step"]')?.textContent.includes('Доставка не подтверждена') &&
+    statusDialog()?.querySelectorAll('.friends-delivery-steps > li').length === 4 &&
+    statusDialog()?.querySelector('.friends-delivery-exception[aria-current="step"]') &&
     statusDialog()?.querySelector('[data-delivery-status="relay-accepted"]:not(.is-future)')?.textContent.includes('временном хранении') &&
     !pendingButton.closest('li').textContent.includes('Повторить отправку'),
     'A closed route did not report uncertainty with retained Relay evidence and no resend');
@@ -6438,6 +6444,8 @@ async function runFriendsTransientSending() {
     (await request(reads, 0, [peerId, token, [messageId]])).resolve({ status:'ready', items:[{ ...fact, sending:true }] });
     await until(() => currentStep()?.dataset.deliveryStatus === 'sending' && indicator()?.getAttribute('aria-label') === 'Отправляется',
       'The automatic attempt did not show Sending on the row and dialog');
+    check(document.querySelectorAll('dialog[open][aria-label="Статус сообщения"] .friends-delivery-steps > li').length === 4,
+      'Transient sending added an extra delivery step');
     (await request(reads, 1, [peerId, token, [messageId]])).resolve({ status:'ready', items:[fact] });
     await until(() => currentStep()?.dataset.deliveryStatus === 'queued', 'A failed attempt did not return to queued');
     (await request(reads, 2, [peerId, token, [messageId]])).resolve({ status:'ready', items:[{ ...fact, sending:true }] });
