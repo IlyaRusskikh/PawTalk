@@ -78,6 +78,7 @@ type temporarySiblingNativeTrace struct {
 	rejected                        map[string]int
 	devices                         map[string]string
 	sends                           map[siblingNativeWireKey]byte
+	submitCounts                    map[siblingNativeWireKey]int
 	fetches                         map[siblingNativeWireKey]bool
 	acks                            map[siblingNativeWireKey]bool
 	prekeys                         int
@@ -86,6 +87,8 @@ type temporarySiblingNativeTrace struct {
 	receiptSender, receiptRecipient string
 	reactivationOrder               string
 	reactivationReplyDropped        bool
+	predecessorSubmitReplyDropped   bool
+	predecessorSubmitAttempts       int
 	votes                           []siblingNativeVote
 	claims                          map[string]relaySignalPreKeyProof
 	sendRevisions                   map[siblingNativeWireKey]uint64
@@ -94,7 +97,8 @@ type temporarySiblingNativeTrace struct {
 func newTemporarySiblingNativeTrace() *temporarySiblingNativeTrace {
 	return &temporarySiblingNativeTrace{accepted: make(map[string]int), rejected: make(map[string]int),
 		devices: make(map[string]string), sends: make(map[siblingNativeWireKey]byte),
-		fetches: make(map[siblingNativeWireKey]bool), acks: make(map[siblingNativeWireKey]bool),
+		submitCounts: make(map[siblingNativeWireKey]int),
+		fetches:      make(map[siblingNativeWireKey]bool), acks: make(map[siblingNativeWireKey]bool),
 		claims: make(map[string]relaySignalPreKeyProof), sendRevisions: make(map[siblingNativeWireKey]uint64)}
 }
 
@@ -135,6 +139,42 @@ func (trace *temporarySiblingNativeTrace) wrap(handler http.Handler) http.Handle
 		}
 		trace.mu.Unlock()
 		request.Body = io.NopCloser(bytes.NewReader(raw))
+		if trace.reactivationOrder != "" && wire.Op == "submit" && len(wire.Ciphertext) >= 4 {
+			head, decodeErr := base64.StdEncoding.DecodeString(wire.Ciphertext[:4])
+			trace.mu.Lock()
+			device := trace.devices[request.RemoteAddr]
+			predecessorWhisper := decodeErr == nil && len(head) > 0 && head[0] == 2 &&
+				device == trace.receiptRecipient && wire.RecipientDeviceID == trace.receiptSender
+			if predecessorWhisper {
+				trace.predecessorSubmitAttempts++
+			}
+			oldWhisper := predecessorWhisper && !trace.predecessorSubmitReplyDropped
+			trace.mu.Unlock()
+			if oldWhisper {
+				// The real Go handler commits the predecessor ciphertext. Lose only
+				// its HTTP reply; the sender must retain an uncertain outcome.
+				actual := &bufferedSiblingNativeResponse{ResponseRecorder: httptest.NewRecorder(), downstream: writer}
+				handler.ServeHTTP(actual, request)
+				if actual.Code == http.StatusOK {
+					key := siblingNativeWireKey{device, wire.RecipientDeviceID, wire.EnvelopeID}
+					trace.mu.Lock()
+					trace.predecessorSubmitReplyDropped = true
+					trace.accepted[wire.Op]++
+					trace.sends[key] = head[0]
+					trace.submitCounts[key]++
+					trace.sendRevisions[key] = wire.RouteRevision
+					trace.mu.Unlock()
+					_ = writeRelayMailboxHTTP(writer, http.StatusServiceUnavailable, map[string]string{"error": "unavailable"})
+					return
+				}
+				for name, values := range actual.Header() {
+					writer.Header()[name] = values
+				}
+				writer.WriteHeader(actual.Code)
+				_, _ = writer.Write(actual.Body.Bytes())
+				return
+			}
+		}
 		if trace.reactivationOrder != "" && wire.Op == "confirmTemporarySiblingReactivation" {
 			// Run the actual handler and persist its result before simulating a
 			// lost committed response. The client must recover from Relay state.
@@ -189,6 +229,7 @@ func (trace *temporarySiblingNativeTrace) wrap(handler http.Handler) http.Handle
 				if err == nil && len(head) > 0 {
 					key := siblingNativeWireKey{device, wire.RecipientDeviceID, wire.EnvelopeID}
 					trace.sends[key] = head[0]
+					trace.submitCounts[key]++
 					trace.sendRevisions[key] = wire.RouteRevision
 				}
 			}
@@ -371,7 +412,7 @@ func runTemporarySiblingNativeHTTPS(t *testing.T, ctx context.Context, electron,
 
 func assertTemporarySiblingNativeReactivation(t *testing.T, contactID, siblingID string, trace *temporarySiblingNativeTrace) {
 	t.Helper()
-	if !trace.reactivationReplyDropped || len(trace.votes) < 2 {
+	if !trace.reactivationReplyDropped || !trace.predecessorSubmitReplyDropped || trace.predecessorSubmitAttempts != 1 || len(trace.votes) < 2 {
 		t.Fatalf("missing a committed vote followed by response loss: %+v", trace.votes)
 	}
 	first, second := trace.votes[0], trace.votes[1]
@@ -389,10 +430,17 @@ func assertTemporarySiblingNativeReactivation(t *testing.T, contactID, siblingID
 		t.Fatal("successor did not claim a fresh ordinary EC/PQ pair for the exact peer")
 	}
 	var low, high uint64
-	var forward, reverse int
+	var forward, reverse, predecessorWhisper int
 	for packet, kind := range trace.sends {
 		switch {
 		case packet.sender == contactID && packet.recipient == siblingID:
+			if kind == 2 {
+				if trace.submitCounts[packet] != 1 || trace.fetches[packet] || trace.acks[packet] {
+					t.Fatal("the accepted predecessor packet was retried, fetched, or acknowledged")
+				}
+				predecessorWhisper++
+				continue
+			}
 			if kind != 3 || !trace.fetches[packet] || !trace.acks[packet] {
 				t.Fatal("an old prepared packet was forwarded, or a fresh PreKey message failed to settle")
 			}
@@ -410,8 +458,8 @@ func assertTemporarySiblingNativeReactivation(t *testing.T, contactID, siblingID
 			}
 		}
 	}
-	if forward != 2 || reverse != 2 || low == 0 || high != low+1 {
-		t.Fatalf("expected two acknowledged Signal PreKey deliveries one route revision apart and two Whisper receipts; forward=%d reverse=%d revisions=%d,%d",
-			forward, reverse, low, high)
+	if forward != 2 || reverse != 2 || predecessorWhisper != 1 || low == 0 || high != low+1 {
+		t.Fatalf("expected one accepted uncertain predecessor and two acknowledged PreKey deliveries one route revision apart; old=%d forward=%d reverse=%d revisions=%d,%d",
+			predecessorWhisper, forward, reverse, low, high)
 	}
 }

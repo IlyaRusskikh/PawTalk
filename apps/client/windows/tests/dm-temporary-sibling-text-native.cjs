@@ -466,7 +466,7 @@ async function exerciseText({ c, p1, p2, api, closers, scopeFor, signal, require
   console.log('PASS real P1 Whisper and P2 first PreKey with two authenticated Whisper device receipts');
   assert.deepEqual(await p2.storage.transaction(readSessions), [false, true, false], 'same endpoints under another consent cannot load the established ratchet');
   if (renewal) {
-    await exerciseReactivation({ c, p1, p2, api, priorBinding, signalBinding, signal, requireCurrent, stage, queue, first, round, renewal,
+    await exerciseReactivation({ c, p1, p2, api, priorBinding, signalBinding, signal, requireCurrent, stage, queue, outbox, first, round, renewal,
       reopenVoter: async party => {
         pollers[0].stop();
         pollers[2].stop();
@@ -487,7 +487,7 @@ async function exerciseText({ c, p1, p2, api, closers, scopeFor, signal, require
   console.log('PASS native strict temporary fan-out: independent P1 Whisper and P2 PreKey, two authenticated Whisper receipts, subsequent Whisper and protected reopen');
 }
 
-async function exerciseReactivation({ c, p1, p2, api, priorBinding, signalBinding, signal, requireCurrent, stage, queue, first, round, renewal,
+async function exerciseReactivation({ c, p1, p2, api, priorBinding, signalBinding, signal, requireCurrent, stage, queue, outbox, first, round, renewal,
   reopenVoter, refreshInbox }) {
   const messageId = id();
   const committedAddress = first.get(p2.local.deviceId);
@@ -505,6 +505,14 @@ async function exerciseReactivation({ c, p1, p2, api, priorBinding, signalBindin
   const oldPacket = await readOutgoing(old.address);
   assert.equal(oldPacket.ciphertext[0], api.CiphertextMessageType.Whisper);
   assert.equal(oldPacket.receiptDigest, null);
+  const predecessorSubmit = await processRelayOutboxPage({ storage: c.storage, local: c.local, signal, mayProceed: requireCurrent,
+    shouldAttempt: address => address.envelopeId === old.address.envelopeId && address.recipientDeviceId === p2.local.deviceId,
+    resolveRoute: (address, operationSignal) => outbox.outbox.resolveRoute(address, operationSignal,
+      { storage: c.storage, requireCurrent }), now: clock });
+  assert.equal(predecessorSubmit.accepted, 0, 'the Relay committed the old packet but its response was lost');
+  assert.equal(predecessorSubmit.failed + predecessorSubmit.deferred, 1);
+  const submittedOldPacket = await readOutgoing(old.address);
+  assert.deepEqual(submittedOldPacket.ciphertext, oldPacket.ciphertext, 'lost HTTP reply cannot re-encrypt the old packet');
 
   const remaining = renewal.allocationExpiresBy - clock();
   if (remaining >= 0) await delay(remaining + 25, undefined, { signal });
@@ -590,6 +598,12 @@ async function exerciseReactivation({ c, p1, p2, api, priorBinding, signalBindin
   assert.deepEqual((await queue()).items, [unaffected]);
   assert.equal(await c.storage.transaction(tx => readStagedOutgoingDMTextFromTransaction(tx,
     { storage: c.storage, address: old.address, nowMs: clock() })), null);
+  const afterCutSubmit = await processRelayOutboxPage({ storage: c.storage, local: c.local, signal, mayProceed: requireCurrent,
+    shouldAttempt: address => address.envelopeId === old.address.envelopeId && address.recipientDeviceId === p2.local.deviceId,
+    resolveRoute: (address, operationSignal) => outbox.outbox.resolveRoute(address, operationSignal,
+      { storage: c.storage, requireCurrent }), now: clock });
+  assert.equal(afterCutSubmit.accepted + afterCutSubmit.failed + afterCutSubmit.deferred, 0,
+    'the successor cannot resubmit the published predecessor packet');
   const afterExpiry = Math.max(old.expiresAtMs, unaffected.expiresAtMs) + 1;
   const history = await c.storage.transaction(tx => tx.readConversationTimeline({ profileId: c.local.profileId,
     peerId: p2.local.profileId, nowMs: afterExpiry }));
@@ -606,10 +620,10 @@ async function exerciseReactivation({ c, p1, p2, api, priorBinding, signalBindin
   assert.notEqual(fresh.get(p2.local.deviceId).envelopeId, old.address.envelopeId);
   assert.deepEqual(await p2.storage.transaction(sessions), [true, true]);
   assert.equal(await p2.storage.transaction(tx => tx.getIncoming(old.address)), null);
-  assert.deepEqual(await readOutgoing(old.address), oldPacket, 'the queued predecessor ciphertext was neither remade nor submitted');
+  assert.deepEqual(await readOutgoing(old.address), submittedOldPacket, 'the published predecessor ciphertext and uncertain send state are unchanged');
   assert.deepEqual(await readOutgoing(committedAddress), committedPacket, 'previously acknowledged outgoing ciphertext and receipt digest are unchanged');
   assert.deepEqual((await p2.storage.transaction(tx => tx.getIncoming(committedAddress))).receipt, savedReceipt);
-  console.log('PASS real Go two-vote successor, committed reply loss and protected reopen, old delivery evidence intact, fresh Signal PreKey scope');
+  console.log('PASS real Go accepted predecessor with lost reply, two-vote successor, no old retry, old delivery uncertain and fresh Signal PreKey scope');
 }
 
 app.whenReady().then(exercise).finally(async () => {
