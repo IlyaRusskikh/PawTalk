@@ -11,9 +11,10 @@ from .config import atomic
 from .controller import (_relay_authority_head, _relay_host_binding_scope, _relay_host_mac,
                          _require_relay_host_secret)
 from .relay_deny_policy import RelayDenyPolicy, _MAX_ROWS, _rows, deny_policy_digest
+from .release import RELAY_DENY_POLICY_KEY
 
 
-KEY_FILE = 'relay-deny-policy-key-v1'
+KEY_FILE = RELAY_DENY_POLICY_KEY
 FRAME_LIMIT = 16 << 20
 _REQUEST_DOMAIN = 'pawtalk-relay-deny-policy-bootstrap-request-v1'
 _RESPONSE_DOMAIN = 'pawtalk-relay-deny-policy-bootstrap-response-v1'

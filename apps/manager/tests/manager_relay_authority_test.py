@@ -541,7 +541,9 @@ class RelayRecoveryAuthorityTests(unittest.TestCase):
                     self.assertEqual(self.manager.registered_relay_id(), relay_id)
                     with self.assertRaisesRegex(ValueError, 'requires the negotiated deny policy bridge'):
                         self.manager.registered_relay_id(legacy_launch=True)
-                    with self.assertRaisesRegex(ValueError, 'requires the negotiated deny policy bridge'):
+                    expected = ('clean registered Host Anchor' if floor == 3
+                                else 'requires the negotiated deny policy bridge')
+                    with self.assertRaisesRegex(ValueError, expected):
                         self.manager.serve_relay_authority(root, relay_id)
                     self.assertEqual(self.authority.path.read_bytes(), before)
             config.assert_not_called()

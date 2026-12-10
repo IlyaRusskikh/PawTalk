@@ -2,6 +2,7 @@
 
 from contextlib import nullcontext
 from pathlib import Path
+import os
 import time
 import sys
 from tempfile import TemporaryDirectory
@@ -35,7 +36,8 @@ class DenyBootstrapTests(unittest.TestCase):
         self.mutate = None
         self.enterContext(patch.object(config, 'secure'))
         # Windows test files do not model POSIX owner-only mode bits.
-        self.enterContext(patch.object(bootstrap.stat, 'S_IMODE', return_value=0o600))
+        if os.name == 'nt':
+            self.enterContext(patch.object(bootstrap.stat, 'S_IMODE', return_value=0o600))
         self.enterContext(patch.object(controller, 'admin', return_value=True))
         self.enterContext(patch.object(controller.sys, 'platform', 'linux'))
         self.enterContext(patch.object(controller.os, 'geteuid', return_value=0, create=True))
@@ -74,6 +76,85 @@ class DenyBootstrapTests(unittest.TestCase):
                          max_rows=100_000).current(self.generation, self.head)['rows'], self.rows)
         with self.assertRaisesRegex(ValueError, 'clean v2 Host authority'):
             self.manager.establish_relay_deny_policy()
+
+    def test_v3_launch_requires_exact_retained_policy_and_current_host_head(self):
+        self.manager.establish_relay_deny_policy()
+        floor = release.read_relay_recovery_floor(self.directory)
+        require = self.manager.relay_recovery.require_deny_policy_startup
+        self.assertEqual(require(self.installed, self.binding, floor), self.head)
+
+        for missing in (release.RELAY_DENY_POLICY_MARKER, release.RELAY_DENY_POLICY_FILE,
+                        bootstrap.KEY_FILE):
+            with self.subTest(missing=missing):
+                path = self.directory / missing
+                original = path.read_bytes()
+                path.unlink()
+                try:
+                    with self.assertRaises(ValueError):
+                        require(self.installed, self.binding, floor)
+                finally:
+                    path.write_bytes(original)
+
+        for change in (
+                lambda record: record['authority'].update(pending={
+                    'revision': 2, 'operation': 'a' * 64, 'digest': 'b' * 64}),
+                lambda record: record['authority']['committed'].update(digest='b' * 64),
+                lambda record: record['authority'].update(genesisAvailable=True),
+                lambda record: record['authority'].update(quarantined=True),
+                lambda record: record['authority'].update(reset={'phase': 'ready'}),
+                lambda record: record.update(minimumProtocol=2),
+        ):
+            with self.subTest(change=change):
+                altered = release.read_relay_recovery_floor(self.directory)
+                change(altered)
+                config.save(self.manager.relay_recovery.path, altered)
+                try:
+                    with self.assertRaises(ValueError):
+                        require(self.installed, self.binding, floor)
+                finally:
+                    config.save(self.manager.relay_recovery.path, floor)
+
+    def test_key_only_partial_publication_closes_legacy_launch(self):
+        (self.directory / bootstrap.KEY_FILE).write_bytes(b'0' * 64)
+        floor = release.read_relay_recovery_floor(self.directory)
+        self.assertTrue(release.has_relay_deny_policy_evidence(self.directory))
+        with self.assertRaisesRegex(ValueError, 'negotiated deny policy bridge'):
+            release.require_legacy_relay_authority(self.directory, floor)
+
+    @unittest.skipUnless(sys.platform == 'linux' and getattr(__import__('os'), 'geteuid', lambda: -1)() == 0,
+                         'Linux root is required for the exact Relay socket')
+    def test_v3_supervisor_holds_host_lock_through_qualified_launch(self):
+        self.manager.establish_relay_deny_policy()
+        runtime_root = self.root / 'run'
+        runtime_root.mkdir(mode=0o700)
+        runtime_root.chmod(0o700)
+        self.assertEqual((runtime_root.stat().st_uid, runtime_root.stat().st_mode & 0o777), (0, 0o700))
+        observed = []
+
+        def launch(state, _config, directory, binding, **options):
+            self.assertEqual(state, self.installed)
+            self.assertEqual(binding['relayId'], self.relay_id)
+            self.assertEqual(options, {})
+            self.assertTrue((directory / 'authority.sock').is_socket())
+            with self.assertRaises(ValueError):
+                with config.lock(self.manager.relay_recovery.lock_file, timeout=0):
+                    self.fail('supervisor released Host lock before launch')
+            observed.append(binding['runtimeId'])
+
+        with (patch.object(self.manager.runtime, 'start_relay', side_effect=launch, create=True),
+              patch.object(self.manager.runtime, 'relay_process', return_value=nullcontext(object()), create=True),
+              patch.object(self.manager.relay_recovery, 'serve_runtime_process')):
+            self.manager.serve_relay_authority(runtime_root, self.relay_id)
+        self.assertEqual(len(observed), 1)
+        self.assertEqual(list(runtime_root.iterdir()), [])
+        marker = self.directory / release.RELAY_DENY_POLICY_MARKER
+        marker.unlink()
+        with (patch.object(self.manager.runtime, 'start_relay', side_effect=launch, create=True) as denied,
+              patch.object(self.manager.relay_recovery, 'runtime_socket') as socket):
+            with self.assertRaises(ValueError):
+                self.manager.serve_relay_authority(runtime_root, self.relay_id)
+            socket.assert_not_called()
+            denied.assert_not_called()
 
     def test_stale_host_head_or_corrupt_proof_does_not_activate(self):
         def move_head(_request):

@@ -1174,7 +1174,13 @@ class Runtime:
         if floor is None or floor['schema'] != 2 or floor['authority'].get('generation') != binding['generation']:
             raise ValueError('Missing matching Relay recovery authority')
         require_relay_recovery_artifact(floor, state, windows=False)
-        require_legacy_relay_authority(self.control, floor)
+        if floor['minimumProtocol'] >= RELAY_DENY_POLICY_PROTOCOL:
+            if genesis_operation is not None:
+                raise ValueError('Relay deny policy startup forbids legacy genesis')
+            from .controller import RelayRecoveryAuthority
+            RelayRecoveryAuthority(self.control).require_deny_policy_startup(state, binding, floor)
+        else:
+            require_legacy_relay_authority(self.control, floor)
         authority = floor['authority']
         if 'wipe' in authority:
             raise ValueError('Relay is disabled by the confirmed Host wipe')

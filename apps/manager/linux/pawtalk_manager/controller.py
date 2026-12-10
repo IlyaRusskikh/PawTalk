@@ -1331,6 +1331,40 @@ class RelayRecoveryAuthority:
             _require_relay_successor(committed, _relay_authority_head(authority['pending']))
         return record
 
+    def require_deny_policy_startup(self, state, binding, floor):
+        """Verify activated policy against the current Host head before launch.
+
+        The supervisor holds lock_file across this check and the Compose launch.
+        This method deliberately does not acquire that lock a second time.
+        """
+        from .relay_deny_policy import RelayDenyPolicy, _MAX_ROWS
+        from .relay_deny_policy_bootstrap import read_key
+
+        self._require_admin()
+        if floor['minimumProtocol'] != RELAY_DENY_POLICY_PROTOCOL:
+            raise ValueError('Unsupported Relay deny policy startup protocol')
+        project, relay_id, generation = (binding[field] for field in ('project', 'relayId', 'generation'))
+        if state.get('project') != project:
+            raise ValueError('Relay deny policy startup project changed')
+        current = self._read(project, generation, require_artifact=True, relay_id=relay_id)
+        if current != floor:
+            raise ValueError('Relay deny policy startup Host floor changed')
+        authority = current['authority']
+        if (authority.get('relayId') != relay_id or authority['pending'] is not None
+                or authority.get('genesisAvailable') is True):
+            raise ValueError('Relay deny policy startup requires a clean registered Host Anchor')
+        key = read_key(self.directory)
+        if key is None:
+            raise ValueError('Relay deny policy startup key is missing')
+        policy = RelayDenyPolicy(self.directory, project, relay_id, key, max_rows=_MAX_ROWS)
+        protected = policy._read()
+        head = authority['committed']
+        policy._require_confirmed_anchor(generation, head)
+        if (protected['generation'] != generation or protected['head'] != head
+                or protected['pending'] is not None):
+            raise ValueError('Relay deny policy startup requires exact reconciled evidence')
+        return head
+
     @staticmethod
     def _require_admin():
         if not admin():
@@ -1857,7 +1891,14 @@ class Controller:
 
         with lock(self.directory / 'relay-supervisor.lock', timeout=0), ExitStack() as resources:
             with lock(self.directory / _LOCK_FILE, timeout=5), lock(self.relay_recovery.lock_file, timeout=5):
-                state, authority = self._qualified_relay_authority_locked(relay_id=relay_id, legacy_launch=True)
+                state, authority = self._qualified_relay_authority_locked(relay_id=relay_id)
+                floor = read_relay_recovery_floor(self.directory)
+                if floor['minimumProtocol'] >= RELAY_DENY_POLICY_PROTOCOL:
+                    self.relay_recovery.require_deny_policy_startup(state, {
+                        'project': state['project'], 'relayId': relay_id,
+                        'generation': authority['generation']}, floor)
+                else:
+                    require_legacy_relay_authority(self.directory, floor)
                 binding = {'project': state['project'], 'relayId': relay_id, 'generation': authority['generation'],
                            'runtimeId': secrets.token_hex(16)}
                 config = self.config()

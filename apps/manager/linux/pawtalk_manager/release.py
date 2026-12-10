@@ -63,6 +63,7 @@ FLOOR_FILE = 'relay-recovery-floor.json'
 RELAY_PROVISIONED_FILE = 'relay-recovery-provisioned.json'
 RELAY_DENY_POLICY_FILE = 'relay-deny-policy-v1.json'
 RELAY_DENY_POLICY_MARKER = 'relay-deny-policy-activated-v1.json'
+RELAY_DENY_POLICY_KEY = 'relay-deny-policy-key-v1'
 RELAY_DENY_POLICY_PROTOCOL = 3
 _FLOOR_LIMIT = 4096
 
@@ -134,7 +135,7 @@ def read_relay_provisioning_marker(directory):
 def has_relay_deny_policy_evidence(directory):
     # Even a partial publication requires recovery. Existence tightens the
     # launcher fence and supplies no authority to open Relay.
-    for name in (RELAY_DENY_POLICY_MARKER, RELAY_DENY_POLICY_FILE):
+    for name in (RELAY_DENY_POLICY_MARKER, RELAY_DENY_POLICY_FILE, RELAY_DENY_POLICY_KEY):
         try:
             (directory / name).lstat()
         except FileNotFoundError:

@@ -18,7 +18,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'apps/manager/linux'))
-from pawtalk_manager import cli, controller, native, relay_host_worker, release as recovery, runtime
+from pawtalk_manager import cli, config, controller, native, relay_deny_policy, relay_deny_policy_bootstrap, relay_host_worker, release as recovery, runtime
 from pawtalk_manager.release import IMAGE
 
 
@@ -97,7 +97,8 @@ class RecoveryFloorTests(unittest.TestCase):
     def test_retained_deny_policy_prevents_ordinary_launch_below_its_protocol(self):
         artifacts = {'compose': {self.digest: 2}, 'windows': {self.archive: 2}}
         with patch.object(recovery, 'RELAY_RECOVERY_ARTIFACTS', artifacts):
-            for name in (recovery.RELAY_DENY_POLICY_MARKER, recovery.RELAY_DENY_POLICY_FILE):
+            for name in (recovery.RELAY_DENY_POLICY_MARKER, recovery.RELAY_DENY_POLICY_FILE,
+                         recovery.RELAY_DENY_POLICY_KEY):
                 evidence = self.control / name
                 evidence.write_bytes(b'partial or restored policy evidence')
                 try:
@@ -782,11 +783,52 @@ class RecoveryFloorTests(unittest.TestCase):
                         self.write_floor(protocol=protocol, schema=2, authority=floor['authority'])
                         if protocol == 2:
                             marker.write_bytes(b'preserved policy evidence')
-                        with self.assertRaisesRegex(ValueError, 'requires the negotiated deny policy bridge'):
+                        with self.assertRaises(ValueError):
                             compose.start_relay(self.state, {}, directory, binding)
                         self.assertTrue(recovery.require_compatible_relay_server(self.control, self.state, windows=False))
                 docker.assert_not_called()
                 launch.assert_not_called()
+
+    @requires_linux_root
+    def test_v3_compose_launch_requires_exact_protected_policy_before_docker(self):
+        with self.relay_launch_fixture() as (compose, directory, binding, _secret):
+            config.save(self.control / 'installed.json', self.state)
+            floor = recovery.read_relay_recovery_floor(self.control)
+            floor['authority']['relayId'] = binding['relayId']
+            config.save(self.floor, floor)
+            head = floor['authority']['committed']
+            rows = [['7' * 64, True, 1, 1000]]
+            projection = {'rows': rows, 'policyDigest': relay_deny_policy.deny_policy_digest(rows)}
+            with patch.object(controller, 'admin', return_value=True):
+                relay_deny_policy_bootstrap.establish_verified(
+                    self.control, self.project, binding['relayId'], binding['generation'], head, projection)
+            floor['minimumProtocol'] = 3
+            config.save(self.floor, floor)
+            with (patch.object(recovery, 'RELAY_RECOVERY_ARTIFACTS', {'compose': {self.digest: 3}, 'windows': {}}),
+                  patch.object(compose, 'pinned_image'), patch.object(compose, '_check_managed_start'),
+                  patch.object(compose, 'relay_reset_daemon', side_effect=nullcontext),
+                  patch.object(compose, 'compose', side_effect=RuntimeError('qualified launch reached Compose')) as launch,
+                  patch.object(controller, 'admin', return_value=True)):
+                with self.assertRaisesRegex(RuntimeError, 'qualified launch reached Compose'):
+                    compose.start_relay(self.state, {}, directory, binding)
+                self.assertEqual(launch.call_count, 1)
+                for missing in (recovery.RELAY_DENY_POLICY_MARKER, recovery.RELAY_DENY_POLICY_FILE,
+                                recovery.RELAY_DENY_POLICY_KEY):
+                    with self.subTest(missing=missing):
+                        path = self.control / missing
+                        original = path.read_bytes()
+                        path.unlink()
+                        try:
+                            with self.assertRaises(ValueError):
+                                compose.start_relay(self.state, {}, directory, binding)
+                        finally:
+                            path.write_bytes(original)
+                self.assertEqual(launch.call_count, 1)
+            with (patch.object(recovery, 'RELAY_RECOVERY_ARTIFACTS', {'compose': {}, 'windows': {}}),
+                  patch.object(compose, 'pinned_image'), patch.object(compose, 'compose') as denied):
+                with self.assertRaisesRegex(ValueError, 'protocol floor'):
+                    compose.start_relay(self.state, {}, directory, binding)
+                denied.assert_not_called()
 
     @requires_linux_root
     def test_relay_start_never_reports_raw_compose_output_on_failure_or_timeout(self):
