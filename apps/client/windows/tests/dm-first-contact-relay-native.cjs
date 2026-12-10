@@ -1255,7 +1255,7 @@ async function acceptNativeRequest({ api, sender, recipient, route, requestId, s
 function recipientUIRunner({fixture, route, sender, recipient, signal}) {
   const script = path.join(__dirname, 'paw-recipient-two-sided-window.cjs');
   let active;
-  function launch(mode, message, peerProof) {
+  function launch(mode, message, peerProof, expectedPresenceAtMs) {
     assert.equal(active, undefined);
     signal.throwIfAborted();
     const control = path.join(temporary, 'paw-window-' + randomBytes(8).toString('hex') + '.json');
@@ -1263,6 +1263,7 @@ function recipientUIRunner({fixture, route, sender, recipient, signal}) {
       mode, partyProfileDirectory:recipient.partyProfileDirectory, peerProfileId:sender.local.profileId, peerDeviceId:sender.local.deviceId,
       ownProfileId:recipient.local.profileId, ownDeviceId:recipient.local.deviceId,
       ...(message && { text:message.text, historyMessageId:message.messageId }),
+      ...(expectedPresenceAtMs && { expectedPresenceAtMs }),
       tls:{dialOrigin:fixture.origin, certPem:fixture.certPem, origin:route.origin, pin:route.tlsFingerprint},
       ...(mode === 'accept' && { seed:{
         rootKey:fixture.recipientAuthority.rootKey, deviceKey:fixture.recipient.deviceKey,
@@ -1278,8 +1279,9 @@ function recipientUIRunner({fixture, route, sender, recipient, signal}) {
       if (trace.length>40) trace.shift();
     });
     let markerSeen = false;
-    let stopAllowed = mode === 'read';
-    const expected = mode === 'accept' ? 'PAW_RECIPIENT_ACCEPTED_UI' : 'PAW_RECIPIENT_HISTORY_UI';
+    let stopAllowed = mode !== 'accept';
+    const expected = mode === 'accept' ? 'PAW_RECIPIENT_ACCEPTED_UI' :
+      mode === 'presence' ? 'PAW_RECIPIENT_PRESENCE_UI' : 'PAW_RECIPIENT_HISTORY_UI';
     let markerAccept;
     let markerReject;
     const marker = new Promise((resolve, reject) => { markerAccept=resolve; markerReject=reject; });
@@ -1323,10 +1325,13 @@ function recipientUIRunner({fixture, route, sender, recipient, signal}) {
       }
     },
     async read(message){ const child=launch('read', message); await child.marker; await child.closed; },
+    async presence(expectedPresenceAtMs){ const child=launch('presence', undefined, undefined, expectedPresenceAtMs);
+      await child.marker; await child.closed; },
   };
 }
 async function exercise(fixture, api, native) {
-  const signal = AbortSignal.timeout(qualifyPaw || fixture.historyProfile || process.env.PAWTALK_QUALIFY_TEXT_RETRY === '1' ||
+  const signal = AbortSignal.timeout(qualifyPaw && process.env.PAWTALK_TEST_CONTACT_AGGREGATE_JOINED === '1' ? 120_000 :
+    qualifyPaw || fixture.historyProfile || process.env.PAWTALK_QUALIFY_TEXT_RETRY === '1' ||
       process.env.PAWTALK_QUALIFY_TEXT_MUTATION === '1' || process.env.PAWTALK_QUALIFY_SHARED_PINS === '1' ? 85_000
     : (fixture.historyFiles || fixture.historyInteractive || fixture.historyFanout || fixture.retryResolution)
       ? 45_000 : fixture.historyRecovery ? 30_000 : 20_000);
