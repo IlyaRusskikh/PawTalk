@@ -288,9 +288,10 @@ function proofResult(copy, receipt) {
     preview: copy.packet.preview === true, ...(receipt && { receiptDigest: hash(receipt) }) };
 }
 
-async function verifyStockWindows(input, sender, qualified, copy) {
+async function verifyStockWindows(input, sender, qualified, copy, previewDigest) {
   const script = path.join(__dirname, 'paw-preview-stock-window.cjs');
   const windows = [];
+  assert.match(previewDigest, /^[a-f0-9]{64}$/);
   for (const party of [sender, qualified]) {
     const target = path.join(party.stockHome, 'messenger', party.local.profileId);
     await fs.mkdir(target, { recursive: true });
@@ -305,6 +306,7 @@ async function verifyStockWindows(input, sender, qualified, copy) {
     const control = path.join(input.directory, 'stock-' + role + '-' + randomBytes(8).toString('hex') + '.json');
     const payload = { home: party.stockHome, role, ownProfileId: party.local.profileId, ownDeviceId: party.local.deviceId,
       peerProfileId: peer.local.profileId, messageId: copy.member.manifest.file.messageId,
+      ...(role === 'qualified' && { previewDigest }),
       seed: { rootKey: role === 'sender' ? input.senderRootKey : input.recipientRootKey,
         deviceKey: input.primary[role].deviceKey, storageKey: party.key.toString('base64url'),
         ownRoster: role === 'sender' ? input.senderRoster : input.recipientRoster,
@@ -336,12 +338,23 @@ async function verifyStockWindows(input, sender, qualified, copy) {
     await Promise.race([Promise.all([launch('sender', sender, qualified), launch('qualified', qualified, sender)]),
       delay(25_000).then(() => assert.fail('Timed out waiting for stock Paw windows'))]);
   } finally {
-    await Promise.all(windows.map(async window => {
-      try { await fs.writeFile(window.control + '.close', '1', { flag: 'wx' }); }
-      catch { window.child.kill(); }
-      const timer = setTimeout(() => window.child.kill(), 3_000);
-      try { await window.closed; } finally { clearTimeout(timer); }
-    }));
+    try {
+      await Promise.all(windows.map(async window => {
+        try { await fs.writeFile(window.control + '.close', '1', { flag: 'wx' }); }
+        catch { window.child.kill(); }
+        const timer = setTimeout(() => window.child.kill(), 3_000);
+        try { await window.closed; } finally { clearTimeout(timer); }
+      }));
+    } finally {
+      const fixtureRoot = await fs.realpath(input.directory);
+      for (const party of [sender, qualified]) {
+        const actual = await fs.realpath(party.stockHome);
+        assert.ok(actual.startsWith(fixtureRoot + path.sep) &&
+          path.basename(actual) === 'stock-' + party.name, 'Refusing to remove a non-fixture stock snapshot');
+        await fs.rm(actual, { recursive: true });
+        await assert.rejects(fs.stat(actual), { code: 'ENOENT' });
+      }
+    }
   }
 }
 
@@ -527,6 +540,7 @@ contextBridge.exposeInMainWorld('previewFixture', {
   conversation: input => ipcRenderer.invoke('friends-conversation-open', input),
   thumbnail: input => ipcRenderer.invoke('friends-attachment-preview', input),
 });`, { flag: 'wx' });
+    let stockPreviewDigest;
     for (const { copy, target, incoming, fetched } of receive) {
       assert.deepEqual(await incoming.process(), { processed: 0, deferred: 1, skipped: 0, failed: 0, nextCursor: null });
       const pending = await incoming.receiver().finish(hash(fetched.ciphertext));
@@ -535,6 +549,7 @@ contextBridge.exposeInMainWorld('previewFixture', {
       assert.equal(!!pending.preview, target.peer.name === 'qualified');
       if (pending.preview) {
         const jpeg = Buffer.from(pending.preview.bytes, 'base64');
+        if (target.peer.name === 'qualified' && copy.group.index === 0) stockPreviewDigest = hash(jpeg);
         const image = nativeImage.createFromBuffer(jpeg);
         assert.ok(jpeg.length <= 12 * 1024 && !image.isEmpty());
         assert.deepEqual(image.getSize(), { width: 96, height: 64 });
@@ -552,7 +567,7 @@ contextBridge.exposeInMainWorld('previewFixture', {
       const first = alternateCopies.find(copy => copy.address.recipientDeviceId === qualified.local.deviceId && copy.group.index === 0);
       assert.ok(first && first.packet.preview === true);
       await Promise.all([sender.storage.close(), qualified.storage.close()]);
-      try { await verifyStockWindows(input, sender, qualified, first); }
+      try { await verifyStockWindows(input, sender, qualified, first, stockPreviewDigest); }
       finally {
         sender.storage = sender.open('open');
         qualified.storage = qualified.open('open');

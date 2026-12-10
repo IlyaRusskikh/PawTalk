@@ -3,6 +3,7 @@
 // Test-only ordinary Paw Main/preload/renderer window over a disposable,
 // already authenticated SQLCipher history profile.
 const assert = require('node:assert/strict');
+const { createHash } = require('node:crypto');
 const { existsSync, readFileSync, writeFileSync } = require('node:fs');
 const path = require('node:path');
 const { setTimeout: delay } = require('node:timers/promises');
@@ -16,7 +17,7 @@ const { DMRosterReader } = require('../electron/dm-roster-reader.cjs');
 async function main() {
   const control = process.env.PAWTALK_PREVIEW_STOCK_CONTROL;
   assert.ok(path.isAbsolute(control));
-  const { home, role, ownProfileId, ownDeviceId, peerProfileId, messageId, seed } = JSON.parse(readFileSync(0, 'utf8'));
+  const { home, role, ownProfileId, ownDeviceId, peerProfileId, messageId, previewDigest, seed } = JSON.parse(readFileSync(0, 'utf8'));
   assert.ok(role === 'sender' || role === 'qualified');
   for (const value of [ownProfileId, ownDeviceId, peerProfileId, messageId]) assert.match(value, /^[0-9a-f]{64}$/);
   assert.ok(path.isAbsolute(home));
@@ -114,8 +115,12 @@ async function main() {
       await until('(' + row + ')?.querySelector("img.friends-attachment-thumbnail")?.naturalWidth === 96',
         'Stock Paw did not render the pending JPEG thumbnail');
       const image = await run('(()=>{const img=(' + row + ').querySelector("img.friends-attachment-thumbnail");' +
-        'return {width:img.naturalWidth,height:img.naturalHeight,complete:img.complete,src:img.currentSrc.startsWith("data:image/jpeg;base64,")}})()');
-      assert.deepEqual(image, { width: 96, height: 64, complete: true, src: true });
+        'return {width:img.naturalWidth,height:img.naturalHeight,complete:img.complete,src:img.currentSrc}})()');
+      assert.deepEqual({ width: image.width, height: image.height, complete: image.complete },
+        { width: 96, height: 64, complete: true });
+      assert.ok(image.src.startsWith('data:image/jpeg;base64,'));
+      assert.equal(createHash('sha256').update(Buffer.from(image.src.slice('data:image/jpeg;base64,'.length), 'base64')).digest('hex'),
+        previewDigest, 'Stock renderer must show the exact authenticated pending JPEG');
     }
     process.stdout.write('PAW_PREVIEW_STOCK_' + role.toUpperCase() + '_READY\n');
     while (!existsSync(control + '.close')) await delay(50);
