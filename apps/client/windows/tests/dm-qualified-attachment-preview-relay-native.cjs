@@ -15,6 +15,7 @@ const { exchangeFixturePreKeys } = require('./dm-friends-fanout-relay-native.cjs
 const { fixtureTLS } = require('./dm-relay-roster-publication-client.cjs');
 const { signatureFrame } = require('../../../../shared/framing.mjs');
 const { persistFriendsSealedFile } = require('../electron/friends-sealed-file-store.cjs');
+const { outgoingFriendsMediaDescriptor } = require('../electron/friends-media-descriptor.cjs');
 const { dmFileManifestDigest, dmFileCaptionDigest } = require('../electron/dm-file-envelope.cjs');
 const { FriendsPairStore } = require('../electron/friends-pair-store.cjs');
 const { FriendsIdentity } = require('../electron/friends-identity.cjs');
@@ -126,10 +127,17 @@ function nativeStorage(api, local, peer) {
     publicKey: api.PublicKey.deserialize(Buffer.from(peer.proof.signalPublicKey, 'base64url')) } }));
 }
 
-async function sealMember(directory, sources, sender, recipient, originAuthorization, index) {
-  const bitmap = Buffer.alloc(96 * 64 * 4, index === 0 ? 23 : 215);
+async function sealMember(directory, sources, sender, recipient, originAuthorization, index, { width = 96, height = 64, noisy = false } = {}) {
+  const bitmap = Buffer.alloc(width * height * 4, index === 0 ? 23 : 215);
+  let seed = 0x5eed1234;
+  if (noisy) for (let offset = 0; offset < bitmap.length; offset += 4) {
+    for (let channel = 0; channel < 3; channel++) {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      bitmap[offset + channel] = channel === 2 ? 128 : 124 + ((seed >>> 24) & 7);
+    }
+  }
   for (let offset = 3; offset < bitmap.length; offset += 4) bitmap[offset] = 255;
-  const image = nativeImage.createFromBitmap(bitmap, { width: 96, height: 64 });
+  const image = nativeImage.createFromBitmap(bitmap, { width, height });
   bitmap.fill(0);
   const original = image.toPNG();
   const sourcePath = path.join(sources, `original-${index}.png`);
@@ -161,6 +169,45 @@ async function assertNoOriginalInSealedMedia(directory, originals) {
         'Sealed media contains a plaintext PNG segment');
     }
   }
+}
+
+async function assertNoPlaintextInFixture(root, markers) {
+  assert.ok(markers.length > 0 && markers.every(marker => Buffer.isBuffer(marker) && marker.length >= 64));
+  async function containsMarker(file) {
+    const bytes = await fs.readFile(file);
+    try { return markers.some(marker => bytes.includes(marker)); }
+    finally { bytes.fill(0); }
+  }
+  const control = path.join(root, 'plaintext-scan-positive-control');
+  await fs.writeFile(control, markers[0], { flag: 'wx' });
+  try {
+    assert.equal(await containsMarker(control), true, 'The physical scan must detect a plaintext control');
+  } finally { await fs.unlink(control); }
+  let scanned = 0;
+  const unreadable = [];
+  async function visit(directory) {
+    for (const entry of await fs.readdir(directory, { withFileTypes: true })) {
+      const file = path.join(directory, entry.name);
+      if (entry.isDirectory()) { await visit(file); continue; }
+      assert.equal(entry.isFile(), true, 'Fixture scan refuses a non-file or redirected path');
+      let found;
+      try { found = await containsMarker(file); }
+      catch (error) {
+        if (error.code !== 'EBUSY') throw error;
+        const held = await fs.lstat(file);
+        assert.ok(entry.name === 'LOCK' && held.isFile() && held.size === 0,
+          'A content-bearing fixture file is unreadable during physical inspection');
+        unreadable.push(path.relative(root, file));
+        continue;
+      }
+      assert.equal(found, false, `Disposable fixture retained plaintext in ${path.relative(root, file)}`);
+      scanned++;
+    }
+  }
+  await visit(root);
+  assert.ok(scanned >= 3, 'Physical scan did not cover the expected fixture files');
+  assert.ok(unreadable.length <= 3, 'Unexpected number of empty live browser locks');
+  return { scanned, unreadable };
 }
 
 function rosterDevice(party) {
@@ -714,6 +761,8 @@ app.whenReady().then(async () => {
   const native = require(process.env.PAWTALK_TEST_DM_STORAGE_NATIVE);
   const parties = [];
   let primary, alternate;
+  const physicalMarkers = [];
+  let physicalScan;
   try {
     for (const name of ['sender', 'qualified', 'legacy']) parties.push(await party(input, name, api, native));
     const [sender, ...recipients] = parties;
@@ -735,6 +784,7 @@ app.whenReady().then(async () => {
     await fs.mkdir(sealed, { recursive: true });
     const members = [];
     for (const index of [0, 1]) members.push(await sealMember(sealed, input.directory, sender, recipients[0], originAuthorization, index));
+    physicalMarkers.push(Buffer.from(members[0].original.subarray(8, Math.min(members[0].original.length, 136))));
     await assertNoOriginalInSealedMedia(sealed, members.map(member => member.original));
     const sealedNames = (await fs.readdir(sealed)).sort();
     const controller = new AbortController();
@@ -747,22 +797,56 @@ app.whenReady().then(async () => {
     assert.ok(activeChecks >= 5, 'Cancellation was checked repeatedly during preview processing');
     assert.deepEqual((await fs.readdir(sealed)).sort(), sealedNames);
     await assertNoOriginalInSealedMedia(sealed, members.map(member => member.original));
+    const stress = await sealMember(sealed, input.directory, sender, recipients[0], originAuthorization, 2,
+      { width: 1536, height: 1024, noisy: true });
+    assert.ok(stress.original.length > 1024 * 1024 && stress.original.length <= 2 * 1024 * 1024,
+      'The stress PNG must exercise the bounded thumbnail source near its 2 MiB limit');
+    const stressFile = path.join(sealed, outgoingFriendsMediaDescriptor(stress.manifest).name);
+    const cancelAfterRead = new AbortController();
+    const originalOpen = fs.open;
+    let verifiedReadBytes = 0;
+    try {
+      fs.open = async function(file, ...args) {
+        const handle = await originalOpen.call(this, file, ...args);
+        if (path.resolve(file) === path.resolve(stressFile)) {
+          const originalRead = handle.read.bind(handle);
+          handle.read = async (...readArgs) => {
+            const result = await originalRead(...readArgs);
+            if (result.bytesRead > 0 && !verifiedReadBytes) {
+              verifiedReadBytes = result.bytesRead;
+              cancelAfterRead.abort();
+            }
+            return result;
+          };
+        }
+        return handle;
+      };
+      await assert.rejects(encodeFriendsOutgoingFilePreview({ ...previewQualification, directory: sealed,
+        manifest: stress.manifest, signal: cancelAfterRead.signal, requireCurrent: active }), { name: 'AbortError' });
+    } finally { fs.open = originalOpen; }
+    assert.ok(verifiedReadBytes > 0, 'Cancellation followed a real encrypted-file read');
+    physicalMarkers.push(Buffer.from(stress.original.subarray(8, 136)));
+    assert.deepEqual((await fs.readdir(sealed)).sort(), [...sealedNames, path.basename(stressFile)].sort());
     const previewRSSBefore = process.memoryUsage().rss;
     let previewRSSPeak = previewRSSBefore;
     for (let attempt = 0; attempt < 8; attempt++) {
       const jpeg = await encodeFriendsOutgoingFilePreview({ ...previewQualification, directory: sealed,
-        manifest: members[0].manifest, signal, requireCurrent: active });
+        manifest: attempt < 4 ? members[0].manifest : stress.manifest, signal, requireCurrent: active });
       assert.ok(jpeg?.length > 0 && jpeg.length <= 12 * 1024);
       previewRSSPeak = Math.max(previewRSSPeak, process.memoryUsage().rss);
       jpeg.fill(0);
     }
     assert.ok(previewRSSPeak - previewRSSBefore < 128 * 1024 * 1024,
-      `Repeated 96x64 native previews grew main-process RSS by ${previewRSSPeak - previewRSSBefore} bytes`);
+      `Repeated small and near-limit native previews grew main-process RSS by ${previewRSSPeak - previewRSSBefore} bytes`);
+    await assertNoOriginalInSealedMedia(sealed, [stress.original]);
+    stress.original.fill(0);
+    await fs.unlink(stressFile);
     if (process.env.PAWTALK_TEST_PREVIEW_RESOURCE_METRICS) {
       await fs.writeFile(process.env.PAWTALK_TEST_PREVIEW_RESOURCE_METRICS, JSON.stringify({
-        previewCount: 8, originalBytes: members[0].original.length,
+        previewCount: 8, originalBytes: members[0].original.length, largeSourceBytes: stress.manifest.file.plaintextBytes,
         mainRSSBefore: previewRSSBefore, mainRSSPeak: previewRSSPeak,
-        cancelledCurrentChecks: activeChecks, scannedSealedFiles: sealedNames.length,
+        cancelledCurrentChecks: activeChecks, cancelledAfterRealReadBytes: verifiedReadBytes,
+        scannedSealedFiles: sealedNames.length + 1,
       }, null, 2) + '\n', { flag: 'wx' });
     }
     const groupId = id();
@@ -833,6 +917,7 @@ contextBridge.exposeInMainWorld('previewFixture', {
       assert.equal(!!pending.preview, target.peer.name === 'qualified');
       if (pending.preview) {
         const jpeg = Buffer.from(pending.preview.bytes, 'base64');
+        if (target.peer.name === 'qualified' && copy.group.index === 0) physicalMarkers.push(Buffer.from(jpeg));
         if (target.peer.name === 'qualified' && copy.group.index === 0) stockPreviewDigest = hash(jpeg);
         const image = nativeImage.createFromBuffer(jpeg);
         assert.ok(jpeg.length <= 12 * 1024 && !image.isEmpty());
@@ -956,6 +1041,15 @@ contextBridge.exposeInMainWorld('previewFixture', {
     primary?.close();
     alternate?.close();
     for (const device of parties) { await device.storage.close(); device.key.fill(0); }
+    if (physicalMarkers.length) physicalScan = await assertNoPlaintextInFixture(input.directory, physicalMarkers);
+    for (const marker of physicalMarkers) marker.fill(0);
+  }
+  if (process.env.PAWTALK_TEST_PREVIEW_RESOURCE_METRICS) {
+    const metricsPath = process.env.PAWTALK_TEST_PREVIEW_RESOURCE_METRICS;
+    const metrics = JSON.parse(await fs.readFile(metricsPath, 'utf8'));
+    metrics.scannedFixtureFiles = physicalScan?.scanned ?? 0;
+    metrics.unreadableFixtureFiles = physicalScan?.unreadable ?? [];
+    await fs.writeFile(metricsPath, JSON.stringify(metrics, null, 2) + '\n');
   }
 }).then(() => app.exit(0), error => {
   console.error(error.stack);

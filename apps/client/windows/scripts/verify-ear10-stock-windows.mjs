@@ -20,7 +20,7 @@ assert.equal(process.arch, 'x64');
 for (const [label, value] of Object.entries({ electron, libsignal, addon, go })) {
   assert.ok(path.isAbsolute(value ?? ''), `Set an absolute ${label} path`);
 }
-const expectedAddonSHA = '1a039dabb69901b46fe1fe20eb4aba8063349b78fd33abbdaf5336c186179575';
+const expectedAddonSHA = 'f69db5bbc273333eeaeb1be5dc8d25df70d3a8b44ad58d9c51f9beaeb1c74cb6';
 const expectedElectronSHA = '32e357fc856feadd1e51531f47811d2621483e5a58815eb4999154d7c9baea3b';
 const localAddon = path.join(root, 'apps/client/windows/native/dm-storage/build/Release/pawtalk_dm_storage.node');
 
@@ -73,10 +73,16 @@ try {
     if (name === 'v5-pending-preview' && exitCode === 0) {
       resourceMetrics = JSON.parse(await readFile(path.join(output, 'v5-resource-metrics.json'), 'utf8'));
       assert.equal(resourceMetrics.previewCount, 8);
+      assert.ok(resourceMetrics.largeSourceBytes > 1024 * 1024 && resourceMetrics.largeSourceBytes <= 2 * 1024 * 1024);
       assert.ok(resourceMetrics.mainRSSPeak >= resourceMetrics.mainRSSBefore);
       assert.ok(resourceMetrics.mainRSSPeak - resourceMetrics.mainRSSBefore < 128 * 1024 * 1024);
       assert.ok(resourceMetrics.cancelledCurrentChecks >= 5);
-      assert.ok(resourceMetrics.scannedSealedFiles >= 2);
+      assert.ok(resourceMetrics.cancelledAfterRealReadBytes > 0);
+      assert.ok(resourceMetrics.scannedSealedFiles >= 3);
+      assert.ok(resourceMetrics.scannedFixtureFiles >= 3);
+      assert.ok(Array.isArray(resourceMetrics.unreadableFixtureFiles));
+      assert.ok(resourceMetrics.unreadableFixtureFiles.length <= 3 &&
+        resourceMetrics.unreadableFixtureFiles.every(file => path.basename(file) === 'LOCK'));
     }
     const passed = exitCode === 0 && transcript.includes('--- PASS: ' + test) && transcript.includes('\nPASS\n');
     results.push({ name, test, exitCode, passed, stdout, stderr, ...(resourceMetrics && { resourceMetrics }) });
