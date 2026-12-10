@@ -30,6 +30,10 @@ LINUX_RELAY_DENY_POLICY_MODULES = {'relay_deny_policy', 'relay_deny_policy_reset
 LINUX_RELAY_DENY_POLICY_FILES = LINUX_RELAY_FILES | {
     'manager/pawtalk_manager/'+name+'.py' for name in LINUX_RELAY_DENY_POLICY_MODULES
 }
+LINUX_RELAY_BOOTSTRAP_MODULES = LINUX_RELAY_DENY_POLICY_MODULES | {'relay_deny_policy_bootstrap'}
+LINUX_RELAY_BOOTSTRAP_FILES = LINUX_RELAY_FILES | {
+    'manager/pawtalk_manager/'+name+'.py' for name in LINUX_RELAY_BOOTSTRAP_MODULES
+}
 
 
 def has_linux_relay_modules(package=None):
@@ -67,7 +71,7 @@ def linux_relay_state_present(controller):
 
 def unpack(file,destination):
     seen,total = set(),0
-    allowed = FILES if WINDOWS else LINUX_RELAY_DENY_POLICY_FILES
+    allowed = FILES if WINDOWS else LINUX_RELAY_BOOTSTRAP_FILES
     with tarfile.open(file,'r:gz') as contents:
         for item in contents:
             if item.name not in allowed or item.name in seen or not item.isfile() or not 0 <= item.size <= 4*1024*1024:
@@ -82,7 +86,8 @@ def unpack(file,destination):
             with contents.extractfile(item) as source:
                 atomic(output,source.read(),0o700 if item.name in ('manager/launcher','manager/pawtalkctl') else 0o600)
     layouts = (FILES,) if WINDOWS else (
-        FILES, LINUX_RELAY_LEGACY_FILES, LINUX_RELAY_FILES, LINUX_RELAY_DENY_POLICY_FILES)
+        FILES, LINUX_RELAY_LEGACY_FILES, LINUX_RELAY_FILES,
+        LINUX_RELAY_DENY_POLICY_FILES, LINUX_RELAY_BOOTSTRAP_FILES)
     if seen not in layouts:
         raise ValueError('Incomplete Manager bundle')
 
@@ -136,6 +141,9 @@ def stage(root,manifest,keys,file=None,get=fetch):
         if not WINDOWS and all((content/'manager/pawtalk_manager'/f'{module}.py').is_file()
                                for module in LINUX_RELAY_DENY_POLICY_MODULES):
             receipt['linuxRelayPolicy'] = True
+        if not WINDOWS and all((content/'manager/pawtalk_manager'/f'{module}.py').is_file()
+                               for module in LINUX_RELAY_BOOTSTRAP_MODULES):
+            receipt['linuxRelayDenyBootstrap'] = True
         save(content/'verified.json',receipt)
         if '_signed' not in manifest:
             raise ValueError('Verified Manager signature receipt required')

@@ -31,10 +31,20 @@ const linuxRelayBundleFiles = {
   ...Object.fromEntries([...sharedRelayModules, 'relay_checkpoint_operator', 'relay_status'].map(name =>
     ['manager/pawtalk_manager/' + name + '.py', 'apps/manager/linux/pawtalk_manager/' + name + '.py'])),
 };
+const linuxRelayBootstrapFiles = {
+  ...linuxRelayBundleFiles,
+  ...Object.fromEntries(['relay_deny_policy', 'relay_deny_policy_reset', 'relay_deny_policy_commit',
+    'relay_deny_policy_bootstrap'].map(name =>
+    ['manager/pawtalk_manager/' + name + '.py', 'apps/manager/linux/pawtalk_manager/' + name + '.py'])),
+};
 
-export async function stageManagerSource(root, destination, { windowsBootstrap = false, linuxRelayBundle = false } = {}) {
-  if (windowsBootstrap && linuxRelayBundle) throw new Error('Choose one Manager source layout');
-  const files = windowsBootstrap ? windowsBootstrapFiles : linuxRelayBundle ? linuxRelayBundleFiles : managerSourceFiles;
+export async function stageManagerSource(root, destination, { windowsBootstrap = false, linuxRelayBundle = false,
+  linuxRelayBootstrap = false } = {}) {
+  if ([windowsBootstrap, linuxRelayBundle, linuxRelayBootstrap].filter(Boolean).length > 1) {
+    throw new Error('Choose one Manager source layout');
+  }
+  const files = windowsBootstrap ? windowsBootstrapFiles : linuxRelayBootstrap ? linuxRelayBootstrapFiles :
+    linuxRelayBundle ? linuxRelayBundleFiles : managerSourceFiles;
   for (const [installed, source] of Object.entries(files)) {
     const output = path.join(destination, installed);
     await mkdir(path.dirname(output), { recursive: true });

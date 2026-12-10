@@ -2735,14 +2735,16 @@ def main(argv=None):
                 modules = modules | bundles.LINUX_RELAY_MODULES
             if installed.get('linuxRelayPolicy') is True:
                 modules = modules | bundles.LINUX_RELAY_DENY_POLICY_MODULES | {'relay_operations'}
+            if installed.get('linuxRelayDenyBootstrap') is True:
+                modules = modules | bundles.LINUX_RELAY_BOOTSTRAP_MODULES
             # During staging there is no receipt yet. Compile every optional
             # module present in the exact archive before it becomes executable.
-            modules = modules | {name for name in ({'relay_operations'} | bundles.LINUX_RELAY_DENY_POLICY_MODULES)
+            modules = modules | {name for name in ({'relay_operations'} | bundles.LINUX_RELAY_BOOTSTRAP_MODULES)
                                  if (package/f'{name}.py').exists()}
         for module in modules:
             compile((package/f'{module}.py').read_text(encoding='utf-8'),module,'exec')
         if not WINDOWS:
-            for module in sorted(modules & ({'relay_operations'} | bundles.LINUX_RELAY_DENY_POLICY_MODULES)):
+            for module in sorted(modules & ({'relay_operations'} | bundles.LINUX_RELAY_BOOTSTRAP_MODULES)):
                 importlib.import_module('.'+module, __package__)
         release.semver((source_file(source, 'VERSION')).read_text().strip())
         if not (source_file(source, 'compose.server.yaml')).is_file():

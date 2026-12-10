@@ -79,8 +79,10 @@ class BundleTests(unittest.TestCase):
     def test_relay_archive_bridge_requires_one_complete_layout(self):
         extension = bundles.LINUX_RELAY_FILES - bundles.FILES
         deny_extension = bundles.LINUX_RELAY_DENY_POLICY_FILES - bundles.LINUX_RELAY_FILES
+        bootstrap_extension = bundles.LINUX_RELAY_BOOTSTRAP_FILES - bundles.LINUX_RELAY_DENY_POLICY_FILES
         self.assertTrue(extension)
         self.assertEqual(len(deny_extension), 3)
+        self.assertEqual(bootstrap_extension, {'manager/pawtalk_manager/relay_deny_policy_bootstrap.py'})
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             for label, members in (
@@ -88,22 +90,24 @@ class BundleTests(unittest.TestCase):
                 ('legacy-relay', bundles.LINUX_RELAY_LEGACY_FILES),
                 ('expanded', bundles.LINUX_RELAY_FILES),
                 ('deny-policy', bundles.LINUX_RELAY_DENY_POLICY_FILES),
+                ('deny-bootstrap', bundles.LINUX_RELAY_BOOTSTRAP_FILES),
                 ('journal-only', bundles.FILES | (bundles.LINUX_RELAY_FILES - bundles.LINUX_RELAY_LEGACY_FILES)),
                 ('partial', bundles.FILES | {min(extension)}),
                 ('partial-deny-policy', bundles.LINUX_RELAY_FILES | {min(deny_extension)}),
+                ('partial-deny-bootstrap', bundles.LINUX_RELAY_FILES | bootstrap_extension),
                 ('deny-policy-without-journal', bundles.LINUX_RELAY_LEGACY_FILES | deny_extension),
-                ('foreign', bundles.LINUX_RELAY_DENY_POLICY_FILES | {'manager/pawtalk_manager/extra.py'}),
+                ('foreign', bundles.LINUX_RELAY_BOOTSTRAP_FILES | {'manager/pawtalk_manager/extra.py'}),
             ):
                 with self.subTest(label=label):
                     archive = root/f'{label}.tar.gz'
                     destination = root/label
                     with tarfile.open(archive, 'w:gz') as output:
                         for name in sorted(members):
-                            data = bundle_source(name).read_bytes() if name in bundles.LINUX_RELAY_DENY_POLICY_FILES else b''
+                            data = bundle_source(name).read_bytes() if name in bundles.LINUX_RELAY_BOOTSTRAP_FILES else b''
                             item = tarfile.TarInfo(name)
                             item.size = len(data)
                             output.addfile(item, io.BytesIO(data))
-                    if label in ('partial', 'foreign', 'journal-only', 'partial-deny-policy',
+                    if label in ('partial', 'foreign', 'journal-only', 'partial-deny-policy', 'partial-deny-bootstrap',
                                  'deny-policy-without-journal'):
                         with self.assertRaises(ValueError):
                             bundles.unpack(archive, destination)
@@ -112,7 +116,7 @@ class BundleTests(unittest.TestCase):
                         bundles.self_test(destination)
                         package = destination/'manager/pawtalk_manager'
                         self.assertEqual(bundles.has_linux_relay_modules(package),
-                                         label in ('expanded', 'legacy-relay', 'deny-policy'))
+                                         label in ('expanded', 'legacy-relay', 'deny-policy', 'deny-bootstrap'))
                         if label == 'legacy-relay':
                             subprocess.run([sys.executable, '-B', '-I', '-c',
                                             'import sys; sys.path.insert(0, sys.argv[1]); '
@@ -122,6 +126,11 @@ class BundleTests(unittest.TestCase):
                             subprocess.run([sys.executable, '-B', '-I', '-c',
                                             'import sys; sys.path.insert(0, sys.argv[1]); '
                                             'from pawtalk_manager.relay_deny_policy_commit import drive_relay_deny_policy_reset',
+                                            str(package.parent)], check=True, capture_output=True)
+                        if label == 'deny-bootstrap':
+                            subprocess.run([sys.executable, '-B', '-I', '-c',
+                                            'import sys; sys.path.insert(0, sys.argv[1]); '
+                                            'from pawtalk_manager.relay_deny_policy_bootstrap import make_request',
                                             str(package.parent)], check=True, capture_output=True)
                         if label in ('expanded', 'deny-policy'):
                             save(destination/'verified.json', {'linuxRelay': True})
@@ -185,6 +194,21 @@ assert tui_relay_archive_actions(lambda *_: (1, ''), ('checkpoint', 'active', Fa
             self.assertEqual((installed/'manager-manifest.json').read_bytes(), manifest['_signed'].encode())
             self.assertEqual((installed/'verified-bundle.tar.gz').read_bytes(), archive.read_bytes())
             self.assertTrue((installed/'manager/pawtalk_manager/relay_deny_policy_commit.py').is_file())
+
+            bootstrap_archive, bootstrap_manifest = signed_archive(
+                'deny-bootstrap', bundles.LINUX_RELAY_BOOTSTRAP_FILES)
+            bootstrap_installed = bundles.stage(root/'bootstrap-host', bootstrap_manifest, keys, file=bootstrap_archive)
+            self.assertEqual(json.loads((bootstrap_installed/'verified.json').read_text()),
+                             {'sha256': bootstrap_manifest['sha256'], 'version': version,
+                              'linuxRelay': True, 'linuxRelayPolicy': True, 'linuxRelayDenyBootstrap': True})
+            self.assertTrue((bootstrap_installed/'manager/pawtalk_manager/relay_deny_policy_bootstrap.py').is_file())
+            malformed_bootstrap, signed_malformed_bootstrap = signed_archive(
+                'malformed-bootstrap', bundles.LINUX_RELAY_BOOTSTRAP_FILES,
+                {'manager/pawtalk_manager/relay_deny_policy_bootstrap.py': b'def malformed(:\n'})
+            with self.assertRaisesRegex(ValueError, 'self-test failed'):
+                bundles.stage(root/'malformed-bootstrap-host', signed_malformed_bootstrap, keys,
+                              file=malformed_bootstrap)
+            self.assertFalse((root/'malformed-bootstrap-host/opt/pawtalk-manager/versions'/version).exists())
 
             # A valid older Relay bundle may stage, but it cannot become the
             # active Manager after the Host has retained v3 policy evidence.
