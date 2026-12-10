@@ -148,6 +148,21 @@ async function sealMember(directory, sources, sender, recipient, originAuthoriza
   }
 }
 
+async function assertNoOriginalInSealedMedia(directory, originals) {
+  const entries = await fs.readdir(directory, { withFileTypes: true });
+  assert.ok(entries.length > 0, 'Expected encrypted attachment files');
+  for (const entry of entries) {
+    assert.equal(entry.isFile(), true, 'Sealed media contains an unexpected non-file');
+    const bytes = await fs.readFile(path.join(directory, entry.name));
+    for (const original of originals) {
+      assert.equal(bytes.includes(original), false, 'Sealed media contains an original PNG');
+      // Include a compressed PNG segment so a truncated source is also caught.
+      assert.equal(bytes.includes(original.subarray(8, Math.min(original.length, 72))), false,
+        'Sealed media contains a plaintext PNG segment');
+    }
+  }
+}
+
 function rosterDevice(party) {
   return { ...party.rosterProof.record.devices.find(entry => entry.deviceId === party.local.deviceId),
     expiresAtMs: party.rosterProof.record.expiresAtMs, peerProfileId: party.local.profileId, rosterHead: party.rosterHead };
@@ -720,11 +735,36 @@ app.whenReady().then(async () => {
     await fs.mkdir(sealed, { recursive: true });
     const members = [];
     for (const index of [0, 1]) members.push(await sealMember(sealed, input.directory, sender, recipients[0], originAuthorization, index));
+    await assertNoOriginalInSealedMedia(sealed, members.map(member => member.original));
     const sealedNames = (await fs.readdir(sealed)).sort();
     const controller = new AbortController();
     await assert.rejects(encodeFriendsOutgoingFilePreview({ ...previewQualification, directory: sealed, manifest: members[0].manifest,
       signal: controller.signal, requireCurrent() { controller.abort(); return false; } }), { code: 'DM_FILE_STORAGE_UNAVAILABLE' });
     assert.deepEqual((await fs.readdir(sealed)).sort(), sealedNames);
+    let activeChecks = 0;
+    await assert.rejects(encodeFriendsOutgoingFilePreview({ ...previewQualification, directory: sealed, manifest: members[0].manifest,
+      signal: new AbortController().signal, requireCurrent() { return ++activeChecks < 5; } }), { code: 'DM_FILE_STORAGE_UNAVAILABLE' });
+    assert.ok(activeChecks >= 5, 'Cancellation was checked repeatedly during preview processing');
+    assert.deepEqual((await fs.readdir(sealed)).sort(), sealedNames);
+    await assertNoOriginalInSealedMedia(sealed, members.map(member => member.original));
+    const previewRSSBefore = process.memoryUsage().rss;
+    let previewRSSPeak = previewRSSBefore;
+    for (let attempt = 0; attempt < 8; attempt++) {
+      const jpeg = await encodeFriendsOutgoingFilePreview({ ...previewQualification, directory: sealed,
+        manifest: members[0].manifest, signal, requireCurrent: active });
+      assert.ok(jpeg?.length > 0 && jpeg.length <= 12 * 1024);
+      previewRSSPeak = Math.max(previewRSSPeak, process.memoryUsage().rss);
+      jpeg.fill(0);
+    }
+    assert.ok(previewRSSPeak - previewRSSBefore < 128 * 1024 * 1024,
+      `Repeated 96x64 native previews grew main-process RSS by ${previewRSSPeak - previewRSSBefore} bytes`);
+    if (process.env.PAWTALK_TEST_PREVIEW_RESOURCE_METRICS) {
+      await fs.writeFile(process.env.PAWTALK_TEST_PREVIEW_RESOURCE_METRICS, JSON.stringify({
+        previewCount: 8, originalBytes: members[0].original.length,
+        mainRSSBefore: previewRSSBefore, mainRSSPeak: previewRSSPeak,
+        cancelledCurrentChecks: activeChecks, scannedSealedFiles: sealedNames.length,
+      }, null, 2) + '\n', { flag: 'wx' });
+    }
     const groupId = id();
     const commitments = members.map(({ manifest }) => ({ messageId: manifest.file.messageId, manifestDigest: dmFileManifestDigest(manifest) }));
     const submitGallery = async (route, primary) => {
@@ -909,6 +949,7 @@ contextBridge.exposeInMainWorld('previewFixture', {
     assert.equal(receive.flatMap(({ incoming }) => incoming.notices).length, 4, 'replays and download do not offer again');
     console.log(JSON.stringify({ primary: primaryCopies.map(copy => proofResult(copy)),
       alternate: stockProof ? [...receipts, stockProof] : receipts,
+      previewMainRSS: { baseline: previewRSSBefore, peak: previewRSSPeak },
       ...(qualifyStockWindows && { stockWindows: true }) }));
   } finally {
     https.request = originalRequest;

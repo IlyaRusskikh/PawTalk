@@ -58,6 +58,7 @@ try {
         const env = { ...process.env, PAWTALK_TEST_SIGNAL_RELAY_ELECTRON: electron,
           PAWTALK_TEST_LIBSIGNAL_PACKAGE: libsignal, PAWTALK_TEST_DM_STORAGE_NATIVE: addon,
           GOPROXY: 'off', GOSUMDB: 'off' };
+        if (name === 'v5-pending-preview') env.PAWTALK_TEST_PREVIEW_RESOURCE_METRICS = path.join(output, 'v5-resource-metrics.json');
         delete env.PAWTALK_QUALIFY_TWO_SIDED_PAW;
         delete env.PAWTALK_QUALIFY_PREVIEW_STOCK_WINDOWS;
         env[gate] = '1';
@@ -68,8 +69,17 @@ try {
       });
     } finally { await Promise.all([out.close(), err.close()]); }
     const transcript = await readFile(stdout, 'utf8');
+    let resourceMetrics;
+    if (name === 'v5-pending-preview' && exitCode === 0) {
+      resourceMetrics = JSON.parse(await readFile(path.join(output, 'v5-resource-metrics.json'), 'utf8'));
+      assert.equal(resourceMetrics.previewCount, 8);
+      assert.ok(resourceMetrics.mainRSSPeak >= resourceMetrics.mainRSSBefore);
+      assert.ok(resourceMetrics.mainRSSPeak - resourceMetrics.mainRSSBefore < 128 * 1024 * 1024);
+      assert.ok(resourceMetrics.cancelledCurrentChecks >= 5);
+      assert.ok(resourceMetrics.scannedSealedFiles >= 2);
+    }
     const passed = exitCode === 0 && transcript.includes('--- PASS: ' + test) && transcript.includes('\nPASS\n');
-    results.push({ name, test, exitCode, passed, stdout, stderr });
+    results.push({ name, test, exitCode, passed, stdout, stderr, ...(resourceMetrics && { resourceMetrics }) });
     if (!passed) break;
   }
 } finally {
