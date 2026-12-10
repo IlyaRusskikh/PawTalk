@@ -237,6 +237,108 @@ assert tui_relay_archive_actions(lambda *_: (1, ''), ('checkpoint', 'active', Fa
             with self.assertRaisesRegex(ValueError, 'hash/size mismatch'):
                 bundles.stage(root/'tampered-host', manifest, keys, file=partial)
 
+            fixture = controller_test.ControllerTests()
+            fixture.setUp()
+            try:
+                controller = fixture.c
+                agent = controller.root/'opt/pawtalk-manager'
+                previous = agent/'versions/0.1.0'
+                copy_manager(previous)
+                (agent/'current').symlink_to('versions/0.1.0')
+                policy_marker = controller.directory/release.RELAY_DENY_POLICY_MARKER
+                policy_marker.write_bytes(b'retained host policy evidence')
+                save(controller.etc/'trust.json', keys)
+                old_template = controller.template.read_bytes()
+                old_state = controller.state()
+                with (patch.object(controller.runtime, 'compose', return_value='{"services":{}}'),
+                      patch('pawtalk_manager.runtime.Runtime', return_value=controller.runtime)):
+                    self.assertTrue(bundles.activate(controller, manifest, keys, file=archive, no_systemd=True))
+                self.assertEqual(controller.state()['managerVersion'], version)
+                self.assertEqual(os.readlink(agent/'current'), 'versions/'+version)
+                self.assertEqual(os.readlink(agent/'previous'), 'versions/0.1.0')
+                self.assertEqual(policy_marker.read_bytes(), b'retained host policy evidence')
+                self.assertEqual(controller.template.read_bytes(), bundle_source('manager/compose.server.yaml').read_bytes())
+                self.assertFalse(controller.journal.exists())
+                self.assertEqual(json.loads((controller.directory/'last-operation.json').read_text())['kind'],
+                                 'manager-update')
+                self.assertNotEqual(old_template, controller.template.read_bytes())
+                self.assertEqual(old_state['version'], controller.state()['version'])
+                bundles.self_test(agent/'current')
+            finally:
+                fixture.tearDown()
+
+            interrupted = controller_test.ControllerTests()
+            interrupted.setUp()
+            try:
+                controller = interrupted.c
+                agent = controller.root/'opt/pawtalk-manager'
+                copy_manager(agent/'versions/0.1.0')
+                (agent/'current').symlink_to('versions/0.1.0')
+                policy_marker = controller.directory/release.RELAY_DENY_POLICY_MARKER
+                policy_marker.write_bytes(b'retained host policy evidence')
+                save(controller.etc/'trust.json', keys)
+                old_unit = controller.root/'etc/systemd/system/pawtalk-health.service'
+                old_unit.parent.mkdir(parents=True, exist_ok=True)
+                old_unit.write_bytes(b'original local health unit')
+                bundles.stage(controller.root, manifest, keys, file=archive)
+                old_template = controller.template.read_bytes()
+                old_state = controller.state()
+                old_trust = (controller.etc/'trust.json').read_bytes()
+
+                def fail_after_switch(path, value):
+                    if Path(path) == controller.state_file:
+                        raise OSError('injected state write after pointer switch')
+                    return save(path, value)
+
+                with (patch.object(controller.runtime, 'compose', return_value='{"services":{}}'),
+                      patch('pawtalk_manager.runtime.Runtime', return_value=controller.runtime),
+                      patch.object(controller, 'require_compatible_server'),
+                      patch.object(bundles, 'save', side_effect=fail_after_switch)):
+                    with self.assertRaisesRegex(OSError, 'injected state write'):
+                        bundles.activate(controller, manifest, keys, no_systemd=True)
+                self.assertEqual(controller.state(), old_state)
+                self.assertEqual(os.readlink(agent/'current'), 'versions/0.1.0')
+                self.assertFalse((agent/'previous').is_symlink())
+                self.assertEqual(controller.template.read_bytes(), old_template)
+                self.assertEqual((controller.etc/'trust.json').read_bytes(), old_trust)
+                self.assertEqual(policy_marker.read_bytes(), b'retained host policy evidence')
+                self.assertFalse(controller.journal.exists())
+                self.assertEqual(list((controller.root/'etc/systemd/system').glob('pawtalk-*')), [old_unit])
+                self.assertEqual(old_unit.read_bytes(), b'original local health unit')
+            finally:
+                interrupted.tearDown()
+
+            early = controller_test.ControllerTests()
+            early.setUp()
+            try:
+                controller = early.c
+                agent = controller.root/'opt/pawtalk-manager'
+                copy_manager(agent/'versions/0.1.0')
+                (agent/'current').symlink_to('versions/0.1.0')
+                marker = controller.directory/release.RELAY_DENY_POLICY_MARKER
+                marker.write_bytes(b'retained host policy evidence')
+                save(controller.etc/'trust.json', keys)
+                bundles.stage(controller.root, manifest, keys, file=archive)
+                units = controller.root/'etc/systemd/system'
+                self.assertFalse(units.exists())
+                old_state = controller.state()
+                old_template = controller.template.read_bytes()
+                with (patch.object(controller.runtime, 'compose', return_value='{"services":{}}'),
+                      patch('pawtalk_manager.runtime.Runtime', return_value=controller.runtime),
+                      patch.object(controller, 'require_compatible_server'),
+                      patch.object(bundles, 'install_units', side_effect=OSError('injected before units'))):
+                    with self.assertRaisesRegex(OSError, 'injected before units'):
+                        bundles.activate(controller, manifest, keys, no_systemd=True)
+                self.assertEqual(controller.state(), old_state)
+                self.assertEqual(controller.template.read_bytes(), old_template)
+                self.assertEqual(os.readlink(agent/'current'), 'versions/0.1.0')
+                self.assertFalse((agent/'previous').is_symlink())
+                self.assertFalse(units.exists())
+                self.assertEqual(marker.read_bytes(), b'retained host policy evidence')
+                self.assertFalse(controller.journal.exists())
+            finally:
+                early.tearDown()
+
     def test_unsupported_os_and_architecture_fail(self):
         with tempfile.TemporaryDirectory() as directory:
             file = Path(directory)/'os-release'

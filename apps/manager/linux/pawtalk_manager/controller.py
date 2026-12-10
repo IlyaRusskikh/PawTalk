@@ -31,6 +31,12 @@ from .runtime import Runtime, run
 from .platforms import WINDOWS, admin, secure, sync_directory
 
 
+_MANAGER_UNIT_NAMES = frozenset({
+    'pawtalk-update.service', 'pawtalk-update.timer',
+    'pawtalk-health.service', 'pawtalk-health.timer',
+})
+
+
 def checksum(file):
     with open(file,'rb') as stream:
         return hashlib.file_digest(stream,'sha256').hexdigest()
@@ -1700,7 +1706,8 @@ class Controller:
                                  {name:os.readlink(agent/name) for name in ['current','previous'] if (agent/name).is_symlink()})
             entry['trust'] = base64.b64encode((self.etc/'trust.json').read_bytes()).decode()
             units = self.root/'etc/systemd/system'
-            entry['units'] = {p.name:base64.b64encode(p.read_bytes()).decode() for p in units.glob('pawtalk-*') if p.name in ['pawtalk-update.service','pawtalk-update.timer','pawtalk-health.service','pawtalk-health.timer']}
+            entry['units'] = {p.name:base64.b64encode(p.read_bytes()).decode()
+                              for p in units.glob('pawtalk-*') if p.name in _MANAGER_UNIT_NAMES}
         save(self.journal,entry)
         return entry
 
@@ -1932,22 +1939,37 @@ class Controller:
                 self.runtime.prepare(state,config)
             save(self.state_file,state)
         if entry['kind'] == 'manager-update':
-            for name,target in entry.get('pointers',{}).items():
+            pointers = entry.get('pointers')
+            if pointers is not None and (type(pointers) is not dict or any(name not in ('current', 'previous') for name in pointers)):
+                raise ValueError('Invalid saved Manager pointers')
+            for name in ('previous', 'current') if pointers is not None else ():
+                pointer = self.root/'opt/pawtalk-manager'/(name+'.json' if WINDOWS else name)
+                if name not in pointers:
+                    remove(pointer)
+                    continue
+                target = pointers[name]
                 if WINDOWS:
                     from .release import semver
                     semver(target['version'])
-                    save(self.root/'opt/pawtalk-manager'/(name+'.json'),target)
+                    save(pointer,target)
                     continue
                 if not re.fullmatch(r'versions/[0-9A-Za-z.-]+',target):
                     raise ValueError('Unsafe recovery pointer')
-                pointer = self.root/'opt/pawtalk-manager'/name
                 temporary = pointer.with_name('.recovery-'+name)
                 temporary.unlink(missing_ok=True)
                 temporary.symlink_to(target)
                 os.replace(temporary,pointer)
             atomic(self.etc/'trust.json',base64.b64decode(entry['trust'],validate=True))
-            for name,data in entry.get('units',{}).items():
-                atomic(self.root/'etc/systemd/system'/name,base64.b64decode(data,validate=True),0o644)
+            if 'units' in entry:
+                units = entry['units']
+                if type(units) is not dict or any(name not in _MANAGER_UNIT_NAMES for name in units):
+                    raise ValueError('Invalid saved Manager units')
+                for name in sorted(_MANAGER_UNIT_NAMES):
+                    path = self.root/'etc/systemd/system'/name
+                    if name in units:
+                        atomic(path,base64.b64decode(units[name],validate=True),0o644)
+                    elif not WINDOWS and path.parent.is_dir():
+                        remove(path)
             if self.root == Path('/') and Path('/run/systemd/system').is_dir():
                 run(['systemctl','daemon-reload'])
         # A killed exporter cannot finalize its temporary snapshot. The shared
