@@ -270,6 +270,22 @@ test('qualified libsignal consumes a published pair and the native store never r
   assert.deepEqual(await receiving.transaction(tx => bind(receiver, sender)(tx).decryptMessage(address, ciphertext)), text);
   await receiving.close();
   receiving = openReceiver('open');
+  const secondSender = { profileId: id('9'), deviceId: id('a') };
+  const secondSending = openSQLite(':memory:', secondSender.profileId);
+  t.after(() => secondSending.close());
+  Object.assign(secondSender, await ensureFriendsSignalIdentity({ api, storage: secondSending,
+    ...secondSender, requireCurrent, allowCreate: true }));
+  const secondAddress = { ...address, senderProfileId: secondSender.profileId,
+    senderDeviceId: secondSender.deviceId, envelopeId: id('8') };
+  const reissued = await secondSending.transaction(async tx => {
+    const senderBinding = bind(secondSender, receiver)(tx);
+    await senderBinding.prepareSession(bundle);
+    return senderBinding.encryptMessage(secondAddress, text);
+  });
+  await assert.rejects(receiving.transaction(tx => bind(receiver, secondSender)(tx)
+    .decryptMessage(secondAddress, reissued)), /prekey|decryption/i,
+  'a different initiator cannot consume the same pair after reopening the protected store');
+  assert.equal(await receiving.transaction(tx => bind(receiver, secondSender)(tx).hasCurrentSession()), false);
   const replacement = await prepare();
   assert.equal(replacement.published, false);
   assert(replacement.fields.ecPreKeyId > fields.pqPreKeyId);
