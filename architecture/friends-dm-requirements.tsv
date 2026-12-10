@@ -136,8 +136,8 @@ requirement	dag_area	status	verification_reference	revision
 В135	A7	partial	E-435, E-439, E-447, E-448, E-481, E-487, E-490, acceptance: current operator guidance and stale observation expiry in Windows TUI, acceptance: authenticated disk status during incomplete pressure	91087f80, 8f74b1c6, b408989, c7152fe, e79ec6b, f5b2883c, 6e92d960, 273b219c, f7795f92, e613b76f
 В136	A3, A8	partial	E-28, E-38, E-46	-
 В137	A0, A8	partial	E-07, E-08, E-18, E-20, E-44	-
-В138	A0, A8	partial	E-07, E-08, E-18, E-20, E-44	-
-В139	A0, A7, A8	partial	E-28, E-38, E-46	-
+В138	A0, A8	partial	E-07, E-08, E-18, E-20, E-44, acceptance: older Windows QA Client connects to current stock Linux Server with Community API2	ede20094, d95ae78f
+В139	A0, A7, A8	partial	E-28, E-38, E-46, acceptance: byte-preserved stopped Community source and exact client identity/history after opening detached copy	d95ae78f
 В140	A0, A6, A8	partial	E-29, E-30, E-39	-
 В141	A0, A7, A8	partial	E-28, E-38, E-46	-
 В142	A0, A7, A8	partial	E-439, E-444, E-445, E-446, E-660, E-661, E-662	8f74b1c6, cf00fbe, ee96683c, b0339267
