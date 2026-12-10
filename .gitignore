@@ -49,6 +49,7 @@ Desktop.ini
 /apps/client/windows/src/dev-streams/
 /apps/client/windows/dist/
 /apps/client/windows/native/build/
+/apps/client/windows/native/dm-storage/build/
 /apps/manager/generated/
 /apps/manager/windows/desktop/dist/
 /apps/manager/windows/desktop/icons/
