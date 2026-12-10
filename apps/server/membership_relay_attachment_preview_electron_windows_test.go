@@ -215,8 +215,9 @@ func openPreviewFixtureRelay(t *testing.T, ctx context.Context, scope relaypolic
 }
 
 type previewFixtureResult struct {
-	Primary   []previewFixtureCopy `json:"primary"`
-	Alternate []previewFixtureCopy `json:"alternate"`
+	Primary      []previewFixtureCopy `json:"primary"`
+	Alternate    []previewFixtureCopy `json:"alternate"`
+	StockWindows bool                 `json:"stockWindows"`
 }
 
 type previewFixtureCopy struct {
@@ -240,8 +241,21 @@ func TestRelayQualifiedAttachmentPreviewElectronNativeHTTPS(t *testing.T) {
 	left.grant, right.grant = "preview-alternate-sender", "preview-alternate-recipient"
 	alternate, observedB, brokerB := openPreviewFixtureRelay(t, ctx, relaypolicy.FriendCodeScope{RelayID: strings.Repeat("6", 64),
 		GenerationID: strings.Repeat("7", 64)}, now, left, right, sibling, false, metadataOK)
-	input, err := json.Marshal(map[string]any{"primary": primary, "alternate": alternate, "senderRoster": left.proof,
-		"recipientRoster": right.proof, "directory": directory, "metadataOK": metadataOK})
+	fixtureInput := map[string]any{"primary": primary, "alternate": alternate, "senderRoster": left.proof,
+		"recipientRoster": right.proof, "directory": directory, "metadataOK": metadataOK}
+	if os.Getenv("PAWTALK_QUALIFY_PREVIEW_STOCK_WINDOWS") == "1" {
+		rootDER := func(key ed25519.PrivateKey) []byte {
+			der, err := x509.MarshalPKCS8PrivateKey(key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { clear(der) })
+			return der
+		}
+		fixtureInput["senderRootKey"] = rootDER(sender.root)
+		fixtureInput["recipientRootKey"] = rootDER(recipient.root)
+	}
+	input, err := json.Marshal(fixtureInput)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -269,6 +283,12 @@ func TestRelayQualifiedAttachmentPreviewElectronNativeHTTPS(t *testing.T) {
 	var result previewFixtureResult
 	if err := json.Unmarshal(bytes.TrimSpace(stdout), &result); err != nil || len(result.Primary) != 4 || len(result.Alternate) != 4 {
 		t.Fatalf("invalid native attachment preview result: %v\n%s", err, stdout)
+	}
+	if os.Getenv("PAWTALK_QUALIFY_PREVIEW_STOCK_WINDOWS") == "1" && !result.StockWindows {
+		t.Fatal("two ordinary Paw Main/preload/renderer windows did not show the pending qualified preview")
+	}
+	if result.StockWindows {
+		t.Log("two ordinary Paw windows opened exact friend history; qualified recipient rendered the pending JPEG before the original-fetch barrier")
 	}
 	verifyPreviewFixtureRelay(t, ctx, observedA, brokerA, result.Primary, 12, 4, 0)
 	verifyPreviewFixtureRelay(t, ctx, observedB, brokerB, result.Alternate, 4, 8, 4)

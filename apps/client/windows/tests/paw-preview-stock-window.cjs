@@ -1,0 +1,128 @@
+'use strict';
+
+// Test-only ordinary Paw Main/preload/renderer window over a disposable,
+// already authenticated SQLCipher history profile.
+const assert = require('node:assert/strict');
+const { existsSync, readFileSync, writeFileSync } = require('node:fs');
+const path = require('node:path');
+const { setTimeout: delay } = require('node:timers/promises');
+const { app, clipboard, powerMonitor, safeStorage } = require('electron');
+const { CredentialStore } = require('../electron/credentials.cjs');
+const { FriendsIdentity } = require('../electron/friends-identity.cjs');
+const { FriendsDeviceIdentity } = require('../electron/friends-device-identity.cjs');
+const { DMRosterCheckpointStore } = require('../electron/dm-roster-checkpoint-store.cjs');
+const { DMRosterReader } = require('../electron/dm-roster-reader.cjs');
+
+async function main() {
+  const control = process.env.PAWTALK_PREVIEW_STOCK_CONTROL;
+  assert.ok(path.isAbsolute(control));
+  const { home, role, ownProfileId, ownDeviceId, peerProfileId, messageId, seed } = JSON.parse(readFileSync(0, 'utf8'));
+  assert.ok(role === 'sender' || role === 'qualified');
+  for (const value of [ownProfileId, ownDeviceId, peerProfileId, messageId]) assert.match(value, /^[0-9a-f]{64}$/);
+  assert.ok(path.isAbsolute(home));
+  app.setPath('userData', home);
+  app.disableHardwareAcceleration();
+  app.commandLine.appendSwitch('disable-background-networking');
+  app.commandLine.appendSwitch('disable-gpu-shader-disk-cache');
+  delete process.env.PAWTALK_DEV_URL;
+  process.argv.push('--smoke', '--offscreen-smoke');
+  writeFileSync(path.join(home, 'language.json'), '{"language":"ru"}');
+  writeFileSync(path.join(home, 'update-settings.json'), '{"enabled":false}');
+  const idle = powerMonitor.getSystemIdleState;
+  powerMonitor.getSystemIdleState = () => 'active';
+  clipboard.readText = clipboard.writeText = () => assert.fail('Disposable stock window must not touch the desktop clipboard');
+  await app.whenReady();
+  assert.equal(await safeStorage.isAsyncEncryptionAvailable(), true);
+  const credentials = new CredentialStore(path.join(home, 'credentials'), {
+    isEncryptionAvailable: () => safeStorage.isAsyncEncryptionAvailable(),
+    encryptString: value => safeStorage.encryptStringAsync(value),
+    decryptString: async bytes => (await safeStorage.decryptStringAsync(bytes)).result,
+  });
+  const root = Buffer.from(seed.rootKey, 'base64');
+  const device = Buffer.from(seed.deviceKey, 'base64');
+  const key = Buffer.from(seed.storageKey, 'base64url');
+  try {
+    assert.equal(key.length, 32);
+    await credentials.save('pawtalk:friends:root:v1', root.toString('base64url'));
+    await credentials.save('pawtalk:friends:device:v1:' + ownProfileId,
+      JSON.stringify({ version: 1, profileId: ownProfileId, privateKey: device.toString('base64url') }));
+    const identity = new FriendsIdentity(credentials);
+    assert.equal((await identity.get()).profileId, ownProfileId);
+    assert.equal((await new FriendsDeviceIdentity({ credentials, friendsIdentity: identity }).get(ownProfileId)).deviceId, ownDeviceId);
+    const rosters = new DMRosterReader(new DMRosterCheckpointStore(credentials));
+    assert.equal((await rosters.observe({ localProfileId: ownProfileId, pinnedRoot: seed.ownRoster.root,
+      proof: seed.ownRoster, nowMs: Date.now() })).decision, 'accepted');
+    assert.equal((await rosters.observe({ localProfileId: ownProfileId, pinnedRoot: seed.peerRoster.root,
+      proof: seed.peerRoster, nowMs: Date.now() })).decision, 'accepted');
+    const plain = JSON.stringify({ version: 1, profileId: ownProfileId, key: key.toString('base64url') });
+    const wrapped = await safeStorage.encryptStringAsync(plain);
+    assert.equal((await safeStorage.decryptStringAsync(wrapped)).result, plain);
+    writeFileSync(path.join(home, 'messenger', ownProfileId, 'storage.key'), wrapped, { flag: 'wx', flush: true });
+  } finally { root.fill(0); device.fill(0); key.fill(0); seed.rootKey = seed.deviceKey = seed.storageKey = null; }
+  const loaded = new Promise(resolve => app.once('browser-window-created', (_event, window) =>
+    window.webContents.once('did-finish-load', () => resolve(window))));
+  require('../electron/main.cjs');
+  const window = await Promise.race([loaded, delay(8_000).then(() => assert.fail('Stock Paw window did not load'))]);
+  let focused = true;
+  try {
+    window.isVisible = () => true;
+    window.isFocused = () => focused;
+    window.webContents.debugger.attach('1.3');
+    await window.webContents.debugger.sendCommand('Emulation.setFocusEmulationEnabled', { enabled: true });
+    window.emit('focus');
+    const run = script => window.webContents.executeJavaScript(script);
+    assert.deepEqual([app.isPackaged, window.webContents.getLastWebPreferences().sandbox,
+      window.webContents.getLastWebPreferences().contextIsolation, window.webContents.getLastWebPreferences().nodeIntegration],
+    [false, true, true, false]);
+    await run('localStorage.setItem("pawtalk.onboarding","complete"); localStorage.setItem("pawtalk.nickname","Preview QA");');
+    const reloaded = new Promise(resolve => window.webContents.once('did-finish-load', resolve));
+    window.reload();
+    await reloaded;
+    async function until(expression, label, timeout = 12_000) {
+      const deadline = Date.now() + timeout;
+      while (Date.now() < deadline) {
+        if (await run('Boolean(' + expression + ')')) return;
+        await delay(50);
+      }
+      const view = await run('({text:document.querySelector(".friends-workspace")?.innerText.slice(0,500),' +
+        'peer:document.querySelector(".friends-conversations-peer")?.textContent,' +
+        'rows:[...document.querySelectorAll(".friends-directory-conversation")].map(el=>el.getAttribute("aria-label"))})');
+      throw new Error(label + ' ' + JSON.stringify(view));
+    }
+    const select = selector => 'document.querySelector(' + JSON.stringify(selector) + ')';
+    await until('document.hasFocus() && !document.hidden', 'Stock Paw did not gain foreground');
+    assert.equal((await run('window.desktop.getFriendsIdentity()')).profileId, ownProfileId);
+    await until(select('.member-home'), 'Stock Paw home missing');
+    await run(select('.member-home') + '.click(); true');
+    await until(select('.friends-nav-friends'), 'Stock Friends navigation missing');
+    await run(select('.friends-nav-friends') + '.click(); true');
+    const currentPeer = select('.friends-conversations-peer') + '?.textContent?.trim() === ' + JSON.stringify(peerProfileId);
+    const conversation = '[...document.querySelectorAll(".friends-directory-conversation")].find(el=>el.getAttribute("aria-label")===' +
+      JSON.stringify(peerProfileId) + ')';
+    await until('(' + currentPeer + ') || (' + conversation + ')',
+      'Exact peer ' + peerProfileId + ' missing in stock Friends list');
+    if (!await run(currentPeer)) await run('(' + conversation + ').click(); true');
+    await until(currentPeer, 'Stock Paw opened the wrong peer');
+    if (role === 'qualified') {
+      const row = '[...document.querySelectorAll(".friends-conversations-messages li")].find(el=>el.id.endsWith(' +
+        JSON.stringify('-incoming:' + messageId) + '))';
+      await until(row, 'Exact authenticated file missing from stock timeline');
+      await until('[...document.querySelectorAll("button")].some(el=>el.textContent.trim()==="Миниатюры фото и видео")',
+        'Pending preview control missing');
+      await run('(()=>{const button=[...document.querySelectorAll("button")].find(el=>el.textContent.trim()==="Миниатюры фото и видео");' +
+        'if(button.getAttribute("aria-pressed")!=="true") button.click(); return true})()');
+      await until('(' + row + ')?.querySelector("img.friends-attachment-thumbnail")?.naturalWidth === 96',
+        'Stock Paw did not render the pending JPEG thumbnail');
+      const image = await run('(()=>{const img=(' + row + ').querySelector("img.friends-attachment-thumbnail");' +
+        'return {width:img.naturalWidth,height:img.naturalHeight,complete:img.complete,src:img.currentSrc.startsWith("data:image/jpeg;base64,")}})()');
+      assert.deepEqual(image, { width: 96, height: 64, complete: true, src: true });
+    }
+    process.stdout.write('PAW_PREVIEW_STOCK_' + role.toUpperCase() + '_READY\n');
+    while (!existsSync(control + '.close')) await delay(50);
+  } finally {
+    focused = false;
+    window.emit('blur');
+    powerMonitor.getSystemIdleState = idle;
+  }
+}
+main().then(() => app.quit()).catch(error => process.stderr.write(error.stack + '\n', () => app.exit(1)));

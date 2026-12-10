@@ -2,6 +2,8 @@
 
 // Opt-in native Windows Electron qualification driven by disposable Go TLS.
 const assert = require('node:assert/strict');
+const { spawn } = require('node:child_process');
+const { createInterface } = require('node:readline');
 const { createHash, randomBytes } = require('node:crypto');
 const { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } = require('node:fs');
 const { setTimeout: delay } = require('node:timers/promises');
@@ -14,6 +16,7 @@ const { createRelayInboxWorker } = require('../electron/dm-relay-inbox-worker.cj
 const { readStandbyPacketDigest } = require('../electron/dm-standby-packet.cjs');
 const { DMRosterCheckpointStore } = require('../electron/dm-roster-checkpoint-store.cjs');
 const { DMRosterReader } = require('../electron/dm-roster-reader.cjs');
+const { DMStorageKeyProvider } = require('../electron/dm-storage-keys.cjs');
 const { DMTransactionalState } = require('../electron/dm-transactional-state.cjs');
 const { createDMSignalBinding } = require('../electron/dm-signal-binding.cjs');
 const { queueFriendsFileIntent } = require('../electron/dm-outgoing-file-intent.cjs');
@@ -56,13 +59,17 @@ const clock = () => Date.now() + clockOffsetMs;
 const requireCurrent = () => true;
 const policy = 'community-members';
 const maximumRequests = 8;
+const qualifyPaw = process.env.PAWTALK_QUALIFY_TWO_SIDED_PAW === '1';
 const publicOrigin = 'https://relay.pawtalk.net';
 
 async function firstContactParty(fixture, name, api, native) {
   const source = fixture[name];
   const authority = fixture[`${name}Authority`];
   const { profileId, deviceId, relayId, generationId, fingerprint, rosterHead } = source.expected;
-  const credentials = new CredentialStore(path.join(temporary, `${name}-credentials`), safeStorage);
+  const normalPaw = qualifyPaw && name === 'sender';
+  const partyProfileDirectory = name === 'sender' ? app.getPath('userData') : path.join(temporary, 'electron-' + name);
+  const credentials = new CredentialStore(normalPaw ? path.join(partyProfileDirectory, 'credentials')
+    : path.join(temporary, `${name}-credentials`), safeStorage);
   const rootBytes = Buffer.from(authority.rootKey, 'base64');
   const deviceBytes = Buffer.from(source.deviceKey, 'base64');
   try {
@@ -91,10 +98,20 @@ async function firstContactParty(fixture, name, api, native) {
     proof: authority.roster, ...(initialRoster && { headProof: initialRoster }), nowMs: clock() });
   assert.equal(observed.decision, 'accepted');
   assert.equal(observed.head.digest, rosterHead);
-  const database = path.join(temporary, `${name}.db`);
-  const storageKey = Buffer.from(fixture[`${name}StorageKey`], 'base64url');
+  const separatePawDatabase = qualifyPaw && name === 'recipient';
+  const separatePawStore = path.join(partyProfileDirectory, 'messenger', profileId);
+  if (separatePawDatabase) mkdirSync(separatePawStore, {recursive:true, mode:0o700});
+  let database = separatePawDatabase ? path.join(separatePawStore, 'messenger.db') : path.join(temporary, `${name}.db`);
+  let storageKey;
   const open = mode => new DMTransactionalState(native.open(database, storageKey, mode), profileId);
-  const storage = open('initialize');
+  const storage = normalPaw
+    ? await new DMStorageKeyProvider({ root: path.join(partyProfileDirectory, 'messenger'), safeStorage })
+      .initialize(profileId, ({ databasePath, key }) => {
+        database = databasePath;
+        storageKey = Buffer.from(key);
+        return open('initialize');
+      })
+    : (storageKey = Buffer.from(fixture[`${name}StorageKey`], 'base64url'), open('initialize'));
   try {
     const admissions = new FriendsRelayAdmissions({ storage, profileId, clock });
     const grant = { origin: publicOrigin, relayId, generationId, fingerprint, grantId: authority.grantId,
@@ -104,7 +121,7 @@ async function firstContactParty(fixture, name, api, native) {
     assert.equal(signal.status, 'ready');
     assert.ok(Number.isInteger(signal.registrationId) && signal.registrationId >= 0 && signal.registrationId <= 0x3fff);
     assert.equal(/^[A-Za-z0-9_-]{44}$/.test(signal.signalPublicKey), true);
-    const party = { credentials, identity, devices, rosters, root, storage, open, storageKey, expected: source.expected,
+    const party = { credentials, identity, devices, rosters, root, storage, open, storageKey, partyProfileDirectory, expected: source.expected,
       signal, local: { profileId, deviceId, registrationId: signal.registrationId } };
     await assertProtectedSignalIdentity(api, party);
     return party;
@@ -475,7 +492,7 @@ async function verifySharedProfile({ sender, recipient, senderHistory, recipient
 
 async function acceptNativeRequest({ api, sender, recipient, route, requestId, signal, openTLS, bilateralConsent, revokeConsent,
   selectionRevocation, historyDirect, historyRecovery, historyFiles, recoverAfterExpiry, historyInteractive, historyProfile,
-  clockAdvanceMs, returnSelectionMode, candidateRelay }) {
+  clockAdvanceMs, returnSelectionMode, candidateRelay, recipientUI }) {
   const createActions = party => createNativeFriendsRequestActions({ identity: party.identity, devices: party.devices,
     rosters: party.rosters, api, policy, maximumRequests, clock, openTLS,
     requireSelectedConsentRoute: bilateralConsent || !!returnSelectionMode });
@@ -671,12 +688,23 @@ async function acceptNativeRequest({ api, sender, recipient, route, requestId, s
     localDeviceId: sender.local.deviceId, peerProfileId: recipient.local.profileId, peerDeviceId: recipient.local.deviceId,
     requestId, envelopeId: requestId, route, now: clock });
   try {
-    const page = await recipientHistory.requests({ cursor: null });
-    assert.equal(page.status, 'ready');
-    const row = page.rows.find(item => item.peerId === sender.local.profileId);
-    assert.ok(row?.actionToken, 'pending inbound request must offer a scoped accept action');
-    assert.deepEqual(await recipientHistory.resolveRequest({ peerId: row.peerId, token: row.actionToken, kind: 'accept' }),
-      { status: 'queued' });
+    if (recipientUI) {
+      await recipientHistory.close();
+      await recipient.storage.close();
+      await recipientUI.start();
+      assert.equal((await senderHistory.requests({ cursor: null })).status, 'ready');
+      while (!received) await recipientUI.progress();
+      await recipientUI.close();
+      recipient.storage = recipient.open('open');
+      recipientHistory = createHistory(recipient, createActions(recipient));
+    } else {
+      const page = await recipientHistory.requests({ cursor: null });
+      assert.equal(page.status, 'ready');
+      const row = page.rows.find(item => item.peerId === sender.local.profileId);
+      assert.ok(row?.actionToken, 'pending inbound request must offer a scoped accept action');
+      assert.deepEqual(await recipientHistory.resolveRequest({ peerId: row.peerId, token: row.actionToken, kind: 'accept' }),
+        { status: 'queued' });
+    }
     if (bilateralConsent || returnSelectionMode) {
       const { profileId: localProfileId, deviceId: localDeviceId } = recipient.local;
       const slot = { localDeviceId, peerProfileId: sender.local.profileId };
@@ -1157,6 +1185,7 @@ async function acceptNativeRequest({ api, sender, recipient, route, requestId, s
       }
     }
   } finally {
+    await recipientUI?.dispose();
     await Promise.all([senderHistory.close(), recipientHistory.close()]);
   }
 
@@ -1215,12 +1244,89 @@ async function acceptNativeRequest({ api, sender, recipient, route, requestId, s
       }
     }
   }
-  return { resolutionDigest: receipt.digest, directDigest, ...(attachment && { attachmentBytes: attachment.metadata.bytes }),
+  if (recipientUI) {
+    assert.ok(historyMessage);
+    await recipientUI.read(historyMessage);
+  }
+  return { resolutionDigest: receipt.digest, directDigest, ...(recipientUI && { twoSidedPaw: true }), ...(attachment && { attachmentBytes: attachment.metadata.bytes }),
     ...(historyInteractive && { interactiveObjects: 2, interactiveReceipts }) };
 }
 
+function recipientUIRunner({fixture, route, sender, recipient, signal}) {
+  const script = path.join(__dirname, 'paw-recipient-two-sided-window.cjs');
+  let active;
+  function launch(mode, message, peerProof) {
+    assert.equal(active, undefined);
+    signal.throwIfAborted();
+    const control = path.join(temporary, 'paw-window-' + randomBytes(8).toString('hex') + '.json');
+    const payload = {
+      mode, partyProfileDirectory:recipient.partyProfileDirectory, peerProfileId:sender.local.profileId, peerDeviceId:sender.local.deviceId,
+      ownProfileId:recipient.local.profileId, ownDeviceId:recipient.local.deviceId,
+      ...(message && { text:message.text, historyMessageId:message.messageId }),
+      tls:{dialOrigin:fixture.origin, certPem:fixture.certPem, origin:route.origin, pin:route.tlsFingerprint},
+      ...(mode === 'accept' && { seed:{
+        rootKey:fixture.recipientAuthority.rootKey, deviceKey:fixture.recipient.deviceKey,
+        roster:fixture.recipientAuthority.roster, storageKey:fixture.recipientStorageKey, peerProof, peerRoot:sender.root.profileKey,
+      } }),
+    };
+    const child = spawn(process.execPath, [script], { windowsHide:true, stdio:['pipe','pipe','pipe'],
+      env:{...process.env, PAWTALK_TWO_SIDED_WINDOW_CONTROL:control} });
+    child.stdin.end(JSON.stringify(payload));
+    const trace = [];
+    child.stderr.on('data', data => {
+      trace.push(data.toString('utf8'));
+      if (trace.length>40) trace.shift();
+    });
+    let markerSeen = false;
+    let stopAllowed = mode === 'read';
+    const expected = mode === 'accept' ? 'PAW_RECIPIENT_ACCEPTED_UI' : 'PAW_RECIPIENT_HISTORY_UI';
+    let markerAccept;
+    let markerReject;
+    const marker = new Promise((resolve, reject) => { markerAccept=resolve; markerReject=reject; });
+    const lines = createInterface({input:child.stdout,crlfDelay:Infinity});
+    lines.on('line', line => {
+      if (line===expected) {
+        markerSeen=true;
+        markerAccept();
+      }
+    });
+    const abort = () => child.kill();
+    signal.addEventListener('abort',abort,{once:true});
+    const closed = new Promise((resolve,reject) => {
+      child.once('error', reject);
+      child.once('close', (code) => {
+        signal.removeEventListener('abort',abort);
+        const error = new Error('Recipient window mode ' + mode + ' exit=' + code + ' marker=' + markerSeen + '\n' + trace.join(''));
+        if (code===0 && markerSeen && stopAllowed) resolve();
+        else reject(error);
+        if (!markerSeen) markerReject(error);
+      });
+    });
+    closed.catch(()=>{});
+    return {marker,closed,abort, close(){ stopAllowed=true; writeFileSync(control + '.close', '1', {flag:'wx'}); return closed; }};
+  }
+  return {
+    async start(){
+      const peerProof = await recipient.rosters.readStoredProof({localProfileId:recipient.local.profileId,
+        pinnedRoot:sender.root.profileKey,nowMs:clock()});
+      assert.ok(peerProof, 'Missing the verified checkpoint committed by the actual incoming first-contact worker');
+      active=launch('accept',undefined,peerProof);
+      await active.marker;
+    },
+    async progress(){ await Promise.race([active.closed.then(()=>assert.fail('Recipient closed before sender accepted the request')),delay(50,undefined,{signal})]); },
+    async close(){ await active.close(); active=undefined; },
+    async dispose(){
+      if (active) {
+        active.abort();
+        await active.closed.catch(()=>{});
+        active=undefined;
+      }
+    },
+    async read(message){ const child=launch('read', message); await child.marker; await child.closed; },
+  };
+}
 async function exercise(fixture, api, native) {
-  const signal = AbortSignal.timeout(fixture.historyProfile || process.env.PAWTALK_QUALIFY_TEXT_RETRY === '1' ||
+  const signal = AbortSignal.timeout(qualifyPaw || fixture.historyProfile || process.env.PAWTALK_QUALIFY_TEXT_RETRY === '1' ||
       process.env.PAWTALK_QUALIFY_TEXT_MUTATION === '1' || process.env.PAWTALK_QUALIFY_SHARED_PINS === '1' ? 85_000
     : (fixture.historyFiles || fixture.historyInteractive || fixture.historyFanout || fixture.retryResolution)
       ? 45_000 : fixture.historyRecovery ? 30_000 : 20_000);
@@ -1266,17 +1372,27 @@ async function exercise(fixture, api, native) {
     assert.equal(card.status, 'issued-card');
     const scope = () => ({ profileId: sender.local.profileId, localDeviceId: sender.local.deviceId,
       storage: sender.storage, signal, requireCurrent });
-    const selection = new FriendsRelaySelections({ storage: sender.storage, localProfileId: sender.local.profileId });
-    assert.equal((await selection.select({ localDeviceId: sender.local.deviceId, peerProfileId: recipient.local.profileId,
-      route, expectedRevision: 0, requireCurrent })).status, 'selected');
     const dependencies = { identity: sender.identity, devices: sender.devices, rosters: sender.rosters, clock, openTLS };
-    const dispatch = createFriendsFirstContactDispatch({ identity: sender.identity,
-      resolveAdmission: createNativeFriendsTargetLookup(dependencies), readOwnDevice: profileId => sender.devices.get(profileId), now: clock });
-    const preview = await dispatch.preview({ scope: scope(), text: serializeContactCard(card.card), friendCode: issued.friendCode, requireCurrent });
-    assert.equal(preview.status, 'ready');
-    const queued = await dispatch.queue({ scope: scope(), draft: preview.draft, requireCurrent, signal });
-    assert.equal(queued.status, 'queued');
-    const { requestId } = queued;
+    let requestId;
+    if (qualifyPaw) {
+      await sender.storage.close();
+      const { queueThroughPawWindow } = require('./paw-first-trust-window.cjs');
+      requestId = await queueThroughPawWindow({ sender, peerId: recipient.local.profileId, peerRoot: recipient.root.profileKey,
+        route, text: serializeContactCard(card.card), friendCode: issued.friendCode,
+        resolveAdmission: createNativeFriendsTargetLookup(dependencies) });
+      sender.storage = sender.open('open');
+    } else {
+      const selection = new FriendsRelaySelections({ storage: sender.storage, localProfileId: sender.local.profileId });
+      assert.equal((await selection.select({ localDeviceId: sender.local.deviceId, peerProfileId: recipient.local.profileId,
+        route, expectedRevision: 0, requireCurrent })).status, 'selected');
+      const dispatch = createFriendsFirstContactDispatch({ identity: sender.identity,
+        resolveAdmission: createNativeFriendsTargetLookup(dependencies), readOwnDevice: profileId => sender.devices.get(profileId), now: clock });
+      const preview = await dispatch.preview({ scope: scope(), text: serializeContactCard(card.card), friendCode: issued.friendCode, requireCurrent });
+      assert.equal(preview.status, 'ready');
+      const queued = await dispatch.queue({ scope: scope(), draft: preview.draft, requireCurrent, signal });
+      assert.equal(queued.status, 'queued');
+      requestId = queued.requestId;
+    }
     const [intent] = await listFirstContactIntents({ storage: sender.storage, localProfileId: sender.local.profileId });
     assert.equal(intent.requestId, requestId);
     assert.ok(intent.expiresAtMs <= clock() + fixture.requestTTLMillis);
@@ -1351,7 +1467,8 @@ async function exercise(fixture, api, native) {
       selectionRevocation: fixture.selectionRevocation, historyRecovery: fixture.historyRecovery, historyFiles: fixture.historyFiles,
       recoverAfterExpiry: fixture.recoverAfterExpiry,
       historyInteractive: fixture.historyInteractive, historyProfile: fixture.historyProfile, clockAdvanceMs: fixture.clockAdvanceMs,
-      returnSelectionMode, candidateRelay: fixture.candidateRelay });
+            returnSelectionMode, candidateRelay: fixture.candidateRelay,
+      ...(qualifyPaw && { recipientUI: recipientUIRunner({fixture, route, sender, recipient, signal}) }) });
     return { requestId, receiptDigest: receipt.digest, ...exchange };
   } finally {
     mailbox?.close();
@@ -1373,6 +1490,7 @@ app.whenReady().then(async () => {
   const api = require(signalPackage);
   const native = require(path.resolve(process.env.PAWTALK_TEST_DM_STORAGE_NATIVE));
   const result = await exercise(JSON.parse(readFileSync(0, 'utf8')), api, native);
+  if (qualifyPaw) process.stdout.write('PAW_TWO_SIDED_RESULT ');
   process.stdout.write(`${JSON.stringify(result)}\n`, () => app.exit(0));
 }).catch(error => {
   process.stderr.write(`${error.stack}\n`, () => app.exit(1));

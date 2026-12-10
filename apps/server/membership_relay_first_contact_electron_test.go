@@ -517,12 +517,29 @@ func runRelayFirstContactElectronNativeHTTPS(t *testing.T, ctx context.Context, 
 		t.Fatalf("native first-contact Relay sender failed: %v (confirmations=%v, submits=%v, invalidations=%v, restored=%d, offline=%d)\n%s",
 			err, lost.consentReplies, lost.directSubmits, lost.invalidateStatus, len(lost.recoveryLookups), lost.offlineRequests, diagnostics.String())
 	}
+	if os.Getenv("PAWTALK_QUALIFY_TWO_SIDED_PAW") == "1" {
+		prefix := []byte("PAW_TWO_SIDED_RESULT ")
+		var framed []byte
+		for _, line := range bytes.Split(output, []byte{10}) {
+			if result, ok := bytes.CutPrefix(line, prefix); ok {
+				if framed != nil {
+					t.Fatal("duplicate asserted Paw first-trust result")
+				}
+				framed = result
+			}
+		}
+		if framed == nil {
+			t.Fatal("missing asserted Paw first-trust result")
+		}
+		output = framed
+	}
 	var result struct {
 		RequestID           string                          `json:"requestId"`
 		ReceiptDigest       string                          `json:"receiptDigest"`
 		ResolutionDigest    string                          `json:"resolutionDigest"`
 		DirectDigest        string                          `json:"directDigest"`
 		AttachmentBytes     int64                           `json:"attachmentBytes"`
+		TwoSidedPaw         bool                            `json:"twoSidedPaw"`
 		InteractiveObjects  int                             `json:"interactiveObjects"`
 		InteractiveReceipts []relayNativeInteractiveReceipt `json:"interactiveReceipts"`
 	}
@@ -530,6 +547,12 @@ func runRelayFirstContactElectronNativeHTTPS(t *testing.T, ctx context.Context, 
 		!validHexID(result.ReceiptDigest, 64) || !validHexID(result.ResolutionDigest, 64) ||
 		result.ReceiptDigest == result.ResolutionDigest {
 		t.Fatal("native first-contact receipt did not bind the committed ciphertext")
+	}
+	if os.Getenv("PAWTALK_QUALIFY_TWO_SIDED_PAW") == "1" {
+		if !result.TwoSidedPaw {
+			t.Fatal("joined two-sided Paw scope was not exercised")
+		}
+		t.Log("ordinary sender Paw verified card and explicitly queued, ordinary recipient Paw accepted exact request and later reopened the verified first text")
 	}
 	lost.mu.Lock()
 	attempts := append([]relayNativeFirstContactAttempt(nil), lost.attempts...)

@@ -1,7 +1,10 @@
 'use strict';
 
 const assert = require('node:assert/strict');
+const { spawn } = require('node:child_process');
 const { createHash, createPrivateKey, createPublicKey, randomBytes } = require('node:crypto');
+const { createInterface } = require('node:readline');
+const { setTimeout: delay } = require('node:timers/promises');
 const { readFileSync } = require('node:fs');
 const fs = require('node:fs/promises');
 const https = require('node:https');
@@ -37,6 +40,7 @@ const active = () => !signal.aborted;
 const guard = { signal, withSend(start) { signal.throwIfAborted(); start(); } };
 const caption = 'Квалификационная галерея 🐾';
 const previewQualification = Object.freeze({ BrowserWindow, nativeImage });
+const qualifyStockWindows = process.env.PAWTALK_QUALIFY_PREVIEW_STOCK_WINDOWS === '1';
 
 async function party(input, name, api, native) {
   const { expected, deviceKey } = input.primary[name];
@@ -46,6 +50,7 @@ async function party(input, name, api, native) {
   const profile = { profileId: expected.profileId, profileKey: proof.root };
   const result = await initializeParty({ name, native, api, device, profile, proof, clock });
   assert.equal(result.rosterHead, expected.rosterHead);
+  if (qualifyStockWindows && name !== 'legacy') result.stockHome = path.join(input.directory, 'stock-' + name);
   return { ...result, name, profile, privateKey, rosterProof: proof, async reopen() {
     await this.storage.close();
     this.storage = this.open('open');
@@ -283,6 +288,63 @@ function proofResult(copy, receipt) {
     preview: copy.packet.preview === true, ...(receipt && { receiptDigest: hash(receipt) }) };
 }
 
+async function verifyStockWindows(input, sender, qualified, copy) {
+  const script = path.join(__dirname, 'paw-preview-stock-window.cjs');
+  const windows = [];
+  for (const party of [sender, qualified]) {
+    const target = path.join(party.stockHome, 'messenger', party.local.profileId);
+    await fs.mkdir(target, { recursive: true });
+    for (const suffix of ['', '-wal', '-shm']) {
+      try { await fs.copyFile(party.db + suffix, path.join(target, 'messenger.db' + suffix)); }
+      catch (error) { if (suffix === '' || error.code !== 'ENOENT') throw error; }
+    }
+    // The stock Paw has no development transport configured. This is a
+    // read-only UI qualification snapshot; it never sends or advances Signal.
+  }
+  function launch(role, party, peer) {
+    const control = path.join(input.directory, 'stock-' + role + '-' + randomBytes(8).toString('hex') + '.json');
+    const payload = { home: party.stockHome, role, ownProfileId: party.local.profileId, ownDeviceId: party.local.deviceId,
+      peerProfileId: peer.local.profileId, messageId: copy.member.manifest.file.messageId,
+      seed: { rootKey: role === 'sender' ? input.senderRootKey : input.recipientRootKey,
+        deviceKey: input.primary[role].deviceKey, storageKey: party.key.toString('base64url'),
+        ownRoster: role === 'sender' ? input.senderRoster : input.recipientRoster,
+        peerRoster: role === 'sender' ? input.recipientRoster : input.senderRoster } };
+    const expected = 'PAW_PREVIEW_STOCK_' + role.toUpperCase() + '_READY';
+    const trace = [];
+    const ready = new Promise((resolve, reject) => {
+        const child = spawn(process.execPath, [script], { windowsHide: true,
+          env: { ...process.env, PAWTALK_PREVIEW_STOCK_CONTROL: control }, stdio: ['pipe', 'pipe', 'pipe'] });
+        child.stdin.end(JSON.stringify(payload));
+        const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
+        let markerSeen = false;
+        lines.on('line', line => { if (line === expected) { markerSeen = true; resolve(); } });
+        child.stderr.on('data', data => {
+          trace.push(data.toString('utf8'));
+          if (trace.length > 12) trace.shift();
+        });
+        const closed = new Promise((settle, fail) => {
+          child.once('error', fail);
+          child.once('close', code => code === 0 && markerSeen ? settle()
+            : fail(new Error(role + ' stock Paw exit ' + code + ', marker=' + markerSeen + '\n' + trace.join(''))));
+        });
+        closed.catch(reject);
+        windows.push({ child, closed, control });
+    });
+    return ready;
+  }
+  try {
+    await Promise.race([Promise.all([launch('sender', sender, qualified), launch('qualified', qualified, sender)]),
+      delay(25_000).then(() => assert.fail('Timed out waiting for stock Paw windows'))]);
+  } finally {
+    await Promise.all(windows.map(async window => {
+      try { await fs.writeFile(window.control + '.close', '1', { flag: 'wx' }); }
+      catch { window.child.kill(); }
+      const timer = setTimeout(() => window.child.kill(), 3_000);
+      try { await window.closed; } finally { clearTimeout(timer); }
+    }));
+  }
+}
+
 async function verifyPendingThumbnailIPC({ sender, peer, sibling, directory, copy, pending, notice, preload }) {
   let localProfileId = peer.local.profileId;
   let localDeviceId = peer.local.deviceId;
@@ -485,6 +547,17 @@ contextBridge.exposeInMainWorld('previewFixture', {
       await verifyPendingThumbnailIPC({ sender, peer: target.peer, sibling: recipients.find(peer => peer !== target.peer),
         directory: incoming.directory, copy, pending, notice, preload });
     }
+    if (qualifyStockWindows) {
+      const qualified = recipients.find(peer => peer.name === 'qualified');
+      const first = alternateCopies.find(copy => copy.address.recipientDeviceId === qualified.local.deviceId && copy.group.index === 0);
+      assert.ok(first && first.packet.preview === true);
+      await Promise.all([sender.storage.close(), qualified.storage.close()]);
+      try { await verifyStockWindows(input, sender, qualified, first); }
+      finally {
+        sender.storage = sender.open('open');
+        qualified.storage = qualified.open('open');
+      }
+    }
     assert.deepEqual((await fs.readdir(sealed)).sort(), sealedNames);
     await alternate.targets.find(target => target.peer.name === 'qualified').withdraw();
     for (const { incoming, fetched } of receive) {
@@ -517,7 +590,8 @@ contextBridge.exposeInMainWorld('previewFixture', {
       receipts.push(proofResult(copy, result.receipt));
     }
     assert.equal(receive.flatMap(({ incoming }) => incoming.notices).length, 4, 'replays and download do not offer again');
-    console.log(JSON.stringify({ primary: primaryCopies.map(copy => proofResult(copy)), alternate: receipts }));
+    console.log(JSON.stringify({ primary: primaryCopies.map(copy => proofResult(copy)), alternate: receipts,
+      ...(qualifyStockWindows && { stockWindows: true }) }));
   } finally {
     https.request = originalRequest;
     primary?.close();
