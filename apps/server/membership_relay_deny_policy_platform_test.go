@@ -48,12 +48,12 @@ with patch.object(controller, 'admin', return_value=True), patch.object(config, 
     listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     listener.bind(fixture['path'])
     listener.listen(4)
+    if 'trackedPID' in fixture:
+        os.chown(fixture['path'], 0, 65532)
+        os.chmod(fixture['path'], 0o660)
     print('ready', flush=True)
     if 'trackedPID' in fixture:
         process = runtime.RelayRuntimeProcess(fixture['trackedPID'])
-        # Isolated QA runs the Go test binary as the invoking uid, rather than
-        # the production 65532 service account. pidfd and SO_PEERCRED remain real.
-        process._peer = tuple(fixture['expectedPeer'])
         try:
             manager.relay_recovery.serve_runtime_process(listener, binding,
                 bytes.fromhex(fixture['secret']), process)

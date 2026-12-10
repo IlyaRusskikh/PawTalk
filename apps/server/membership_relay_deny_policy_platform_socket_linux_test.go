@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -32,6 +33,9 @@ func TestRelayDenyPolicyPidfdGoChild(t *testing.T) {
 	if os.Getenv("PAWTALK_EAR09_PIDFD_CHILD") != "1" {
 		return
 	}
+	if os.Geteuid() != 65532 || os.Getegid() != 65532 {
+		t.Fatal("Go Relay QA peer did not run under the Compose service identity")
+	}
 	var setup denyPidfdChildSetup
 	if err := json.NewDecoder(os.Stdin).Decode(&setup); err != nil {
 		t.Fatal(err)
@@ -43,7 +47,7 @@ func TestRelayDenyPolicyPidfdGoChild(t *testing.T) {
 	var secret [32]byte
 	copy(secret[:], secretBytes)
 	transport := relayHostUnixTransport{path: setup.Socket, peer: relayHostUnixPeer{
-		pid: int32(setup.ManagerPID), uid: uint32(os.Geteuid()), gid: uint32(os.Getegid())}}
+		pid: int32(setup.ManagerPID), uid: 0, gid: 0}}
 	capability, err := queryRelayDenyPolicyCapability(t.Context(), setup.Binding, setup.Head,
 		secret, time.Now, transport.exchangeDenyPolicy)
 	if err != nil || !capability.Available {
@@ -56,17 +60,52 @@ func TestRelayDenyPolicyPidfdGoChild(t *testing.T) {
 func verifyPostResetPidfdRuntime(t *testing.T, root string, binding relayHostBinding,
 	secret [32]byte, authority relayAuthorityDatabase) {
 	t.Helper()
+	if os.Geteuid() != 0 {
+		t.Log("exact 65532:65532 pidfd qualification requires an isolated root QA container")
+		return
+	}
 	head, err := authority.readStartupHead(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
 	executable, source := relayManagerPython(t)
-	path := filepath.Join(t.TempDir(), "pidfd.sock")
+	// The disposable QA process uses the same service identity as Compose.
+	// Its executable and socket must be reachable without root privileges.
+	publicDir, err := os.MkdirTemp("", "pawtalk-ear09-pidfd-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(publicDir) })
+	if err := os.Chmod(publicDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(publicDir, "pidfd.sock")
 	if len(path) >= 100 {
 		t.Fatal("pidfd socket path too long")
 	}
-	goChild := exec.Command(os.Args[0], "-test.run=^TestRelayDenyPolicyPidfdGoChild$")
+	publicBinary := filepath.Join(publicDir, "go-relay-qa")
+	binaryInput, err := os.Open(os.Args[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer binaryInput.Close()
+	copyFile, err := os.OpenFile(publicBinary, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0700)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.Copy(copyFile, binaryInput); err != nil {
+		_ = copyFile.Close()
+		t.Fatal(err)
+	}
+	if err := copyFile.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(publicBinary, 0755); err != nil {
+		t.Fatal(err)
+	}
+	goChild := exec.Command(publicBinary, "-test.run=^TestRelayDenyPolicyPidfdGoChild$")
 	goChild.Env = append(os.Environ(), "PAWTALK_EAR09_PIDFD_CHILD=1")
+	goChild.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: 65532, Gid: 65532}}
 	goInput, err := goChild.StdinPipe()
 	if err != nil {
 		t.Fatal(err)
@@ -97,7 +136,7 @@ func verifyPostResetPidfdRuntime(t *testing.T, root string, binding relayHostBin
 	}
 	t.Cleanup(func() { _ = manager.Process.Kill(); _ = manager.Wait() })
 	fixture, err := json.Marshal(map[string]any{"binding": binding, "secret": hex.EncodeToString(secret[:]),
-		"path": path, "expectedPeer": []int{goChild.Process.Pid, os.Geteuid(), os.Getegid()},
+		"path": path, "expectedPeer": []int{goChild.Process.Pid, 65532, 65532},
 		"trackedPID": goChild.Process.Pid})
 	if err != nil {
 		t.Fatal(err)
@@ -118,13 +157,16 @@ func verifyPostResetPidfdRuntime(t *testing.T, root string, binding relayHostBin
 	if _, err := goInput.Write(append(setup, '\n')); err != nil {
 		t.Fatal(err)
 	}
-	ready, err = bufio.NewReader(goOutput).ReadString('\n')
+	goReader := bufio.NewReader(goOutput)
+	ready, err = goReader.ReadString('\n')
 	if err != nil || ready != "pidfd-ready\n" {
-		t.Fatalf("live Go peer failed: %q, %v, %s", ready, err, goErrors.String())
+		rest, _ := io.ReadAll(goReader)
+		t.Fatalf("live Go peer failed: %q, %v, %s, %s, Manager: %s", ready, err, rest, goErrors.String(), managerErrors.String())
 	}
 	// An unrelated process cannot impersonate the pinned Go process while it lives.
 	foreign := func(ctx context.Context, wire []byte) ([]byte, error) {
 		child := exec.CommandContext(ctx, executable, "-B", "-I", "-c", foreignDenyHostClient, path)
+		child.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: 65532, Gid: 65532}}
 		child.Stdin = bytes.NewReader(wire)
 		denied, err := child.CombinedOutput()
 		if err != nil || string(denied) != "denied\n" {
@@ -138,9 +180,14 @@ func verifyPostResetPidfdRuntime(t *testing.T, root string, binding relayHostBin
 	if after, err := authority.readStartupHead(t.Context()); err != nil || after != head {
 		t.Fatalf("foreign peer changed SQL authority head: %#v %v", after, err)
 	}
+	if err := goChild.Process.Kill(); err != nil {
+		t.Fatalf("cannot terminate pinned Go peer: %v", err)
+	}
 	_ = goInput.Close()
-	if err := goChild.Wait(); err != nil {
-		t.Fatalf("Go peer failed: %v, %s", err, goErrors.String())
+	_ = goChild.Wait()
+	status, ok := goChild.ProcessState.Sys().(syscall.WaitStatus)
+	if !ok || !status.Signaled() || status.Signal() != syscall.SIGKILL {
+		t.Fatalf("pinned Go peer did not die by SIGKILL: %v, %s", goChild.ProcessState, goErrors.String())
 	}
 	finished := make(chan error, 1)
 	go func() { finished <- manager.Wait() }()
