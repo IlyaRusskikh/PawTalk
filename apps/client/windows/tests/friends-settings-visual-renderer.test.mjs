@@ -294,7 +294,9 @@ test('Friends Settings respect viewport, language, theme and OS motion in Chromi
         socket?.close();
         child.kill();
         await closed;
-        await rm(directory, { recursive:true, force:true });
+        // Chrome may release its Network/Cookies handle after the browser
+        // process has closed on Windows. Bound retries to that teardown only.
+        await rm(directory, { recursive:true, force:true, maxRetries:10, retryDelay:100 });
       }
     }
     assert.ok(results[0].width > results[1].width + 200, 'Chromium did not apply distinct viewport sizes');
