@@ -112,7 +112,7 @@ requirement	dag_area	status	verification_reference	revision
 В111	A5, A6	partial	E-349, E-351	167677dd
 В112	A5, A6	partial	E-209, E-590, E-591, acceptance: explicit link selection and older native recipient	623ba25c
 В113	A5, A6	implemented-local	E-186, acceptance: native attachment draft after process termination on the development diff, acceptance: native Paw retry and draft recovery	b509159, d2e73204 + draft diff, b059482a
-В114	A6	partial	E-399, E-402, E-407, acceptance: device roster keyboard focus across refresh and action changes	f7d9038e
+В114	A6	partial	E-399, E-402, E-407, acceptance: device roster keyboard focus across refresh and action changes, acceptance: Friends profile notification and Relay settings focus with two themes and text sizes	f7d9038e, 5f685649
 В115	A6, A7	partial	E-396, E-435, E-439, E-444	91087f80, 8f74b1c6, cf00fbe
 В116	A3, A7	partial	E-516, E-517, E-520, E-525, acceptance: refresh an open Relay administration tab	cd2e82a, 3e8e99f, ac79aa73, a59e973
 В117	A3, A7	partial	E-435, E-439, E-447, E-487	91087f80, 8f74b1c6, b408989, f5b2883c
