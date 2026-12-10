@@ -139,7 +139,7 @@ func (trace *temporarySiblingNativeTrace) wrap(handler http.Handler) http.Handle
 		}
 		trace.mu.Unlock()
 		request.Body = io.NopCloser(bytes.NewReader(raw))
-		if trace.reactivationOrder != "" && wire.Op == "submit" && len(wire.Ciphertext) >= 4 {
+		if trace.reactivationOrder != "" && !trace.dropFirstReceipt && wire.Op == "submit" && len(wire.Ciphertext) >= 4 {
 			head, decodeErr := base64.StdEncoding.DecodeString(wire.Ciphertext[:4])
 			trace.mu.Lock()
 			device := trace.devices[request.RemoteAddr]
@@ -341,7 +341,7 @@ func runTemporarySiblingNativeHTTPS(t *testing.T, ctx context.Context, electron,
 	command := exec.CommandContext(ctx, electron, script)
 	command.Stdin = bytes.NewReader(manifest)
 	trace.mu.Lock()
-	trace.dropFirstReceipt = trace.reactivationOrder == "" && os.Getenv("PAWTALK_QUALIFY_TEMPORARY_SIBLING_RECEIPT_RECOVERY") == "1"
+	trace.dropFirstReceipt = os.Getenv("PAWTALK_QUALIFY_TEMPORARY_SIBLING_RECEIPT_RECOVERY") == "1"
 	trace.receiptSender = sibling.actor.Device.DeviceID
 	trace.receiptRecipient = retained.actor.Device.DeviceID
 	trace.active = true
@@ -412,7 +412,10 @@ func runTemporarySiblingNativeHTTPS(t *testing.T, ctx context.Context, electron,
 
 func assertTemporarySiblingNativeReactivation(t *testing.T, contactID, siblingID string, trace *temporarySiblingNativeTrace) {
 	t.Helper()
-	if !trace.reactivationReplyDropped || !trace.predecessorSubmitReplyDropped || trace.predecessorSubmitAttempts != 1 || len(trace.votes) < 2 {
+	predecessorReplyLost := trace.predecessorSubmitReplyDropped && trace.predecessorSubmitAttempts == 1
+	recipientReceiptLost := trace.dropFirstReceipt && trace.receiptDropped &&
+		!trace.predecessorSubmitReplyDropped && trace.predecessorSubmitAttempts == 0
+	if !trace.reactivationReplyDropped || !(predecessorReplyLost || recipientReceiptLost) || len(trace.votes) < 2 {
 		t.Fatalf("missing a committed vote followed by response loss: %+v", trace.votes)
 	}
 	first, second := trace.votes[0], trace.votes[1]
@@ -430,7 +433,8 @@ func assertTemporarySiblingNativeReactivation(t *testing.T, contactID, siblingID
 		t.Fatal("successor did not claim a fresh ordinary EC/PQ pair for the exact peer")
 	}
 	var low, high uint64
-	var forward, reverse, predecessorWhisper int
+	var forward, reverse, predecessorWhisper, unackedForward int
+	var unackedRevision uint64
 	for packet, kind := range trace.sends {
 		switch {
 		case packet.sender == contactID && packet.recipient == siblingID:
@@ -441,10 +445,15 @@ func assertTemporarySiblingNativeReactivation(t *testing.T, contactID, siblingID
 				predecessorWhisper++
 				continue
 			}
-			if kind != 3 || !trace.fetches[packet] || !trace.acks[packet] {
+			if kind != 3 || trace.submitCounts[packet] != 1 || !trace.fetches[packet] ||
+				(!trace.acks[packet] && !recipientReceiptLost) {
 				t.Fatal("an old prepared packet was forwarded, or a fresh PreKey message failed to settle")
 			}
 			revision := trace.sendRevisions[packet]
+			if !trace.acks[packet] {
+				unackedForward++
+				unackedRevision = revision
+			}
 			if forward == 0 || revision < low {
 				low = revision
 			}
@@ -458,8 +467,13 @@ func assertTemporarySiblingNativeReactivation(t *testing.T, contactID, siblingID
 			}
 		}
 	}
-	if forward != 2 || reverse != 2 || predecessorWhisper != 1 || low == 0 || high != low+1 {
-		t.Fatalf("expected one accepted uncertain predecessor and two acknowledged PreKey deliveries one route revision apart; old=%d forward=%d reverse=%d revisions=%d,%d",
-			predecessorWhisper, forward, reverse, low, high)
+	wantReverse, wantPredecessor := 2, 1
+	if recipientReceiptLost {
+		wantReverse, wantPredecessor = 1, 0
+	}
+	if forward != 2 || reverse != wantReverse || predecessorWhisper != wantPredecessor || low == 0 || high != low+1 ||
+		(recipientReceiptLost && (unackedForward != 1 || unackedRevision != low)) || (!recipientReceiptLost && unackedForward != 0) {
+		t.Fatalf("unexpected predecessor and successor delivery trace; old=%d forward=%d reverse=%d unacked=%d revisions=%d,%d",
+			predecessorWhisper, forward, reverse, unackedForward, low, high)
 	}
 }

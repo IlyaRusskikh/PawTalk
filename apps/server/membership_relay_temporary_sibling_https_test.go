@@ -42,6 +42,14 @@ func TestTemporarySiblingReactivationNativeElectronHTTPS(t *testing.T) {
 	}
 }
 
+func TestTemporarySiblingReactivationLostReceiptNativeElectronHTTPS(t *testing.T) {
+	t.Setenv("PAWTALK_QUALIFY_TEMPORARY_SIBLING_RECEIPT_RECOVERY", "1")
+	electron := nativeRelayElectron(t)
+	for _, order := range []string{"contact-first", "sibling-first"} {
+		t.Run(order, func(t *testing.T) { testTemporarySiblingConsentHTTPS(t, false, false, false, "", electron, order) })
+	}
+}
+
 func testTemporarySiblingConsentHTTPS(t *testing.T, revokeBeforeCommit, alternate, exerciseReceipt bool, expireVote, electron, reactivationOrder string) {
 	t.Helper()
 	timeout := 30 * time.Second
