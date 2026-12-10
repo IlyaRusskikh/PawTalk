@@ -11,7 +11,7 @@ const fsp = require('node:fs/promises');
 const path = require('node:path');
 
 const profileId = 'a'.repeat(64);
-const expectedAddonSha = '1a039dabb69901b46fe1fe20eb4aba8063349b78fd33abbdaf5336c186179575';
+const expectedAddonSha = 'f69db5bbc273333eeaeb1be5dc8d25df70d3a8b44ad58d9c51f9beaeb1c74cb6';
 const marker = process.env.PAWTALK_PHYSICAL_MARKER;
 const root = process.env.PAWTALK_PHYSICAL_ROOT;
 const addonPath = process.env.PAWTALK_TEST_DM_STORAGE_NATIVE;
