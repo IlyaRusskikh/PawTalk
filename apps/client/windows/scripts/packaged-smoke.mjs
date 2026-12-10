@@ -68,6 +68,12 @@ try {
     await new Promise(resolve => setTimeout(resolve, 100));
   }
   assert.ok(bridgeReady, 'packaged preload exposes the desktop bridge');
+  const until=async(expression,label)=>{for(let i=0;i<300;i++){if(await evaluate(expression))return;await new Promise(resolve=>setTimeout(resolve,100));}throw Error(label);};
+  // Protected Paw content waits for a foreground document. A packaged smoke
+  // launched from another desktop window must bring its own target forward.
+  await rpc('Page.bringToFront');
+  await evaluate('window.focus()');
+  await until('document.hasFocus()', 'packaged Paw has foreground access');
   const info = await evaluate('window.desktop.capabilities()');
   assert.equal(info.native, true); assert.equal(info.packaged, true);
   assert.equal(await evaluate('typeof window.require'), 'undefined');
@@ -79,7 +85,6 @@ try {
     assert.ok(sound.channels >= 1 && sound.channels <= 2);
     assert.ok(sound.seconds > .3 && sound.seconds < 4);
   }
-  const until=async(expression,label)=>{for(let i=0;i<300;i++){if(await evaluate(expression))return;await new Promise(resolve=>setTimeout(resolve,100));}throw Error(label);};
   await until("!!document.querySelector('.friends-workspace')",'packaged home');
   await evaluate("document.querySelector('.onboarding-actions .quiet')?.click()");
   await until("!document.querySelector('.onboarding-modal')",'setup dismissed');
