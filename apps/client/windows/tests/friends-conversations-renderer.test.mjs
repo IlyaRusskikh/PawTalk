@@ -3198,9 +3198,9 @@ async function run() {
     const timer = previousRelayTimeout(callback, ms, ...args);
     if (ms > 59_000 && ms <= 60_000) {
       observationTimer = timer;
-      expireObservation = () => {
+      expireObservation = (slack = 100) => {
         window.clearTimeout(timer);
-        relayClockAdvance += ms + 100;
+        relayClockAdvance += ms + slack;
         callback(...args);
       };
     }
@@ -3239,12 +3239,32 @@ async function run() {
   await until(() => nodeRow(otherNode.alias).textContent.includes('Не проверен'), 'The one retry did not expire normally');
   check(relayProbes.length === 8, 'A failed automatic recheck silently started recurring probes');
 
+  const unavailableProbe = { status:'ready', availability:'unavailable', roundTripMs:null, issue:'relay-unavailable' };
+  checkShown.focus();
   checkShown.click();
-  const lateRelayProbe = await request(relayProbes, 8, [peerId, route]);
+  (await request(relayProbes, 8, [peerId, route])).resolve(unavailableProbe);
+  (await request(relayProbes, 9, [secondPeer, replacementRoute])).resolve(unavailableProbe);
+  await until(() => [node.alias, otherNode.alias].every(alias => nodeRow(alias).textContent.includes('Недоступен')) &&
+    !checkShown.hasAttribute('aria-disabled') && expireObservation, 'Both unavailable selected routes did not schedule expiry');
+  expireObservation(1_000);
+  const firstAutomaticRetry = await request(relayProbes, 10, [peerId, route]);
+  check(relayProbes.length === 11 && document.activeElement === checkShown, 'Automatic retries overlapped or moved focus');
+  firstAutomaticRetry.resolve({ status:'ready', availability:'reachable', roundTripMs:42 });
+  (await request(relayProbes, 11, [secondPeer, replacementRoute])).resolve(unavailableProbe);
+  await until(() => nodeRow(node.alias).textContent.includes('Доступен · 42 мс') &&
+    nodeRow(otherNode.alias).textContent.includes('Недоступен') && !checkShown.hasAttribute('aria-disabled') && expireObservation,
+    'Simultaneous expiry lost a selected route recheck or its result');
+  expireObservation(1_000);
+  await until(() => [node.alias, otherNode.alias].every(alias => nodeRow(alias).textContent.includes('Не проверен')),
+    'The two automatically rechecked observations did not expire');
+  check(relayProbes.length === 12, 'A simultaneous expiry started a recurring check');
+
+  checkShown.click();
+  const lateRelayProbe = await request(relayProbes, 12, [peerId, route]);
   for (const listener of listeners) listener();
   lateRelayProbe.resolve({ status:'ready', availability:'reachable', roundTripMs:971 });
   await delay(30);
-  check(relayProbes.length === 9 && !shown(node.route.origin) && !shown(node.alias) && !shown('Доступен · 971 мс') &&
+  check(relayProbes.length === 13 && !shown(node.route.origin) && !shown(node.alias) && !shown('Доступен · 971 мс') &&
     !expireObservation, 'A late result restored Relay data or started another check after privacy clear');
   window.setTimeout = previousRelayTimeout;
   window.clearTimeout = previousRelayClearTimeout;

@@ -228,9 +228,13 @@ export function FriendsRelayNodes({ list, inspect, choices, probe, denylist, cop
       const expired = [...observations.values()].filter(observation => observation.expiresAt <= now);
       setObservations(previous => new Map([...previous].filter(([, observation]) => observation.expiresAt > now)));
       if (access.current !== currentAccess || showCard || showInvitation || report || candidateDialog) return;
-      const retry = expired.find(observation => observation.retryAtExpiry && page?.items.some(row =>
+      const retries = expired.filter(observation => observation.retryAtExpiry && page?.items.some(row =>
         !row.blocked && row.peerProfileId === observation.row.peerProfileId && sameRelayRoute(row.route, observation.row.route)));
-      if (retry) void operate(async mayDisplay => { await measureRoute(retry.row, mayDisplay, false); });
+      if (retries.length) void operate(async mayDisplay => {
+        for (const { row } of retries) {
+          if (!await measureRoute(row, mayDisplay, false)) break;
+        }
+      });
     }, Math.max(0, Math.ceil(deadline - performance.now())));
     return () => window.clearTimeout(timer);
   }, [observations, page, showCard, showInvitation, report, candidateDialog, operate, measureRoute]);
