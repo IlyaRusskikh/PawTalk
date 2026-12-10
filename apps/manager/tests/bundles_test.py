@@ -75,40 +75,52 @@ class BundleTests(unittest.TestCase):
     @unittest.skipUnless(sys.platform == 'linux', 'Expanded bundles are for Linux Manager')
     def test_relay_archive_bridge_requires_one_complete_layout(self):
         extension = bundles.LINUX_RELAY_FILES - bundles.FILES
+        deny_extension = bundles.LINUX_RELAY_DENY_POLICY_FILES - bundles.LINUX_RELAY_FILES
         self.assertTrue(extension)
+        self.assertEqual(len(deny_extension), 3)
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             for label, members in (
                 ('legacy', bundles.FILES),
                 ('legacy-relay', bundles.LINUX_RELAY_LEGACY_FILES),
                 ('expanded', bundles.LINUX_RELAY_FILES),
+                ('deny-policy', bundles.LINUX_RELAY_DENY_POLICY_FILES),
                 ('journal-only', bundles.FILES | (bundles.LINUX_RELAY_FILES - bundles.LINUX_RELAY_LEGACY_FILES)),
                 ('partial', bundles.FILES | {min(extension)}),
-                ('foreign', bundles.LINUX_RELAY_FILES | {'manager/pawtalk_manager/extra.py'}),
+                ('partial-deny-policy', bundles.LINUX_RELAY_FILES | {min(deny_extension)}),
+                ('deny-policy-without-journal', bundles.LINUX_RELAY_LEGACY_FILES | deny_extension),
+                ('foreign', bundles.LINUX_RELAY_DENY_POLICY_FILES | {'manager/pawtalk_manager/extra.py'}),
             ):
                 with self.subTest(label=label):
                     archive = root/f'{label}.tar.gz'
                     destination = root/label
                     with tarfile.open(archive, 'w:gz') as output:
                         for name in sorted(members):
-                            data = bundle_source(name).read_bytes() if name in bundles.LINUX_RELAY_FILES else b''
+                            data = bundle_source(name).read_bytes() if name in bundles.LINUX_RELAY_DENY_POLICY_FILES else b''
                             item = tarfile.TarInfo(name)
                             item.size = len(data)
                             output.addfile(item, io.BytesIO(data))
-                    if label in ('partial', 'foreign', 'journal-only'):
+                    if label in ('partial', 'foreign', 'journal-only', 'partial-deny-policy',
+                                 'deny-policy-without-journal'):
                         with self.assertRaises(ValueError):
                             bundles.unpack(archive, destination)
                     else:
                         bundles.unpack(archive, destination)
                         bundles.self_test(destination)
                         package = destination/'manager/pawtalk_manager'
-                        self.assertEqual(bundles.has_linux_relay_modules(package), label in ('expanded', 'legacy-relay'))
+                        self.assertEqual(bundles.has_linux_relay_modules(package),
+                                         label in ('expanded', 'legacy-relay', 'deny-policy'))
                         if label == 'legacy-relay':
                             subprocess.run([sys.executable, '-B', '-I', '-c',
                                             'import sys; sys.path.insert(0, sys.argv[1]); '
                                             'from pawtalk_manager.relay_checkpoint_operator import RelayCheckpointOperator',
                                             str(package.parent)], check=True, capture_output=True)
-                        if label == 'expanded':
+                        if label == 'deny-policy':
+                            subprocess.run([sys.executable, '-B', '-I', '-c',
+                                            'import sys; sys.path.insert(0, sys.argv[1]); '
+                                            'from pawtalk_manager.relay_deny_policy_commit import drive_relay_deny_policy_reset',
+                                            str(package.parent)], check=True, capture_output=True)
+                        if label in ('expanded', 'deny-policy'):
                             save(destination/'verified.json', {'linuxRelay': True})
                             for name in extension:
                                 (destination/name).unlink()

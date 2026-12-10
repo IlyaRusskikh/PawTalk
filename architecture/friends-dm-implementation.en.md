@@ -94,6 +94,8 @@ When a qualified Linux Manager restores a backup into a fresh room volume, it re
 
 In the Paw personal space, the Windows Client can read or explicitly create a Friends profile through the existing protected credential storage. The built Electron renderer test verified no credential on initial read, one credential on explicit creation, and the same public ID after reload. RU/EN loading, error, retry and controls were also tested with simulated IPC.
 
+The development Linux Manager updater now recognizes a fourth exact archive layout containing the three EAR-09 deny-policy modules in addition to the complete Relay layout. It still accepts the three earlier exact layouts and rejects partial or foreign additions. The ordinary Manager source archive remains on its previous layout; this is an updater compatibility bridge, not an installed EAR-09 reset or permission to start Relay after a reset. Packaging the expanded archive and qualifying its live authorization remain separate gates.
+
 ### Managed Server compatibility and protected roster state
 
 The Manager checks an independent local compatibility floor before managed start, restart, update and restore. A selected release must match an exact qualified artifact, and Compose start or restart must also match the existing container image. The Windows SCM child rechecks the floor and prior activation before spawning Server. Existing Community installations without Relay activation can start without a floor. The floor is outside Server backup data.

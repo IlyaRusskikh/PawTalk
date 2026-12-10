@@ -25,6 +25,10 @@ LINUX_RELAY_MODULES = {
 }
 LINUX_RELAY_LEGACY_FILES = FILES | {'manager/pawtalk_manager/'+name+'.py' for name in LINUX_RELAY_MODULES}
 LINUX_RELAY_FILES = LINUX_RELAY_LEGACY_FILES | {'manager/pawtalk_manager/relay_operations.py'}
+LINUX_RELAY_DENY_POLICY_FILES = LINUX_RELAY_FILES | {
+    'manager/pawtalk_manager/'+name+'.py' for name in (
+        'relay_deny_policy', 'relay_deny_policy_reset', 'relay_deny_policy_commit')
+}
 
 
 def has_linux_relay_modules(package=None):
@@ -47,7 +51,7 @@ def linux_relay_state_present(controller):
 
 def unpack(file,destination):
     seen,total = set(),0
-    allowed = FILES if WINDOWS else LINUX_RELAY_FILES
+    allowed = FILES if WINDOWS else LINUX_RELAY_DENY_POLICY_FILES
     with tarfile.open(file,'r:gz') as contents:
         for item in contents:
             if item.name not in allowed or item.name in seen or not item.isfile() or not 0 <= item.size <= 4*1024*1024:
@@ -61,7 +65,8 @@ def unpack(file,destination):
             secure(output.parent)
             with contents.extractfile(item) as source:
                 atomic(output,source.read(),0o700 if item.name in ('manager/launcher','manager/pawtalkctl') else 0o600)
-    layouts = (FILES,) if WINDOWS else (FILES, LINUX_RELAY_LEGACY_FILES, LINUX_RELAY_FILES)
+    layouts = (FILES,) if WINDOWS else (
+        FILES, LINUX_RELAY_LEGACY_FILES, LINUX_RELAY_FILES, LINUX_RELAY_DENY_POLICY_FILES)
     if seen not in layouts:
         raise ValueError('Incomplete Manager bundle')
 
