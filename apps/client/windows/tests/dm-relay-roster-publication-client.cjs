@@ -54,7 +54,7 @@ function fixtureAdmissionStorage(credentials) {
   } };
 }
 
-function fixtureTLS({ origin: dialOrigin, certPem }, approvedOrigin, pin, { pinOnly = false } = {}) {
+function fixtureTLS({ origin: dialOrigin, certPem }, approvedOrigin, pin, { pinOnly = false, allowNoALPN = false } = {}) {
   const endpoint = new URL(dialOrigin);
   return async function openTLS(origin, fingerprint, { signal }) {
     assert.equal(origin, approvedOrigin);
@@ -68,7 +68,7 @@ function fixtureTLS({ origin: dialOrigin, certPem }, approvedOrigin, pin, { pinO
       if (!pinOnly) assert.equal(socket.authorized, true);
       assertRelayTLSPin(socket, pin);
       assert.equal(socket.getProtocol(), 'TLSv1.3');
-      assert.equal(socket.alpnProtocol, 'http/1.1');
+      assert.ok(socket.alpnProtocol === 'http/1.1' || (allowNoALPN && !socket.alpnProtocol));
       return { socket, origin };
     } catch (error) {
       socket.destroy();
