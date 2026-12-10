@@ -517,6 +517,17 @@ func runRelayFirstContactElectronNativeHTTPS(t *testing.T, ctx context.Context, 
 		t.Fatalf("native first-contact Relay sender failed: %v (confirmations=%v, submits=%v, invalidations=%v, restored=%d, offline=%d)\n%s",
 			err, lost.consentReplies, lost.directSubmits, lost.invalidateStatus, len(lost.recoveryLookups), lost.offlineRequests, diagnostics.String())
 	}
+	if os.Getenv("PAWTALK_QUALIFY_AUTO_STANDBY_TEXT") == "1" {
+		for _, marker := range [][]byte{
+			[]byte("EAR15_TEST_ONLY_SELECTED_B_AFTER_A_DOWN"),
+			[]byte("EAR15_TEST_ONLY_STALE_A_RECOVERY_DENIED"),
+		} {
+			if !bytes.Contains(diagnostics.Bytes(), marker) {
+				t.Fatalf("test-only standby selector phase was not observed: %s", marker)
+			}
+		}
+		t.Log("test-only selector chose exact authorized B after A failed and refused stale A after transport recovered")
+	}
 	if os.Getenv("PAWTALK_QUALIFY_TWO_SIDED_PAW") == "1" {
 		prefix := []byte("PAW_TWO_SIDED_RESULT ")
 		var framed []byte

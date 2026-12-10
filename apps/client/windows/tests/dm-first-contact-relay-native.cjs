@@ -511,6 +511,8 @@ async function acceptNativeRequest({ api, sender, recipient, route, requestId, s
   const candidateTLS = candidateRelay && fixtureTLS(candidateRelay, candidate.origin, candidate.tlsFingerprint, { pinOnly: true });
   const candidateConsentTTL = candidateRelay ? 30_000 : 12_000;
   const normalStandby = candidateRelay && process.env.PAWTALK_QUALIFY_NORMAL_STANDBY === '1';
+  const autoStandby = normalStandby && process.env.PAWTALK_QUALIFY_AUTO_STANDBY_TEXT === '1';
+  const selectTestRoute = autoStandby ? (await import('../../../../shared/dm-route-selection.mjs')).selectDMRoute : null;
   const publishedA = new Set();
   const loadedB = new Set();
   async function qualifyUntil(read, description, ttl = 9_000) {
@@ -1080,6 +1082,24 @@ async function acceptNativeRequest({ api, sender, recipient, route, requestId, s
                 const choice = await senderHistory.listStandbySendTarget({ peerId, token: diagnosticView.sendToken }, requireCurrent);
                 assert.deepEqual(Object.keys(choice).sort(), ['label', 'status', 'token']);
                 assert.equal(choice.label, new URL(candidate.origin).host);
+                if (autoStandby) {
+                  assert.equal(choice.status, 'ready');
+                  assert.equal(approvals[0].peerDeviceId, recipient.local.deviceId);
+                  assert.equal(approvals[1].peerDeviceId, sender.local.deviceId);
+                  assert.equal(existsSync(outage), true);
+                  assert.equal(existsSync(path.join(temporary, 'offline-hit')), true);
+                  const decision = selectTestRoute({
+                    routes: [
+                      { id: route.relayId, compatible: true, identityVerified: true, authorized: false, health: 'down', queue: 'ready' },
+                      { id: candidate.relayId, compatible: true, identityVerified: true, authorized: true, health: 'healthy',
+                        queue: 'ready', storage: 'persistent', delivery: 'reliable' },
+                    ],
+                    preferredId: route.relayId, previous: { selectedId: route.relayId }, nowMs: Math.floor(performance.now()),
+                  });
+                  assert.equal(decision.selectedId, candidate.relayId, 'Test-only selection must choose exact authorized B for new text');
+                  assert.deepEqual((await selectedRoute()).route, route, 'Test-only selection must not write the stored A preference');
+                  console.error('EAR15_TEST_ONLY_SELECTED_B_AFTER_A_DOWN');
+                }
                 const text = 'Fresh protected Paw History message on signed standby Relay B';
                 assert.deepEqual(await senderHistory.sendStandbyText({ peerId, token: choice.token, text }, () => false), { status: 'locked' });
                 const queued = await senderHistory.sendStandbyText({ peerId, token: choice.token, text }, requireCurrent);
@@ -1114,6 +1134,23 @@ async function acceptNativeRequest({ api, sender, recipient, route, requestId, s
                 assert.deepEqual((await selectedRoute()).route, route);
                 assert.equal(existsSync(outage), true);
                 unlinkSync(outage);
+                if (autoStandby) {
+                  assert.ok(clock() > primaryExpiry, 'A transport recovered without renewing its expired signed authorization');
+                  const stillReady = await sendChoice(senderHistory, peerId);
+                  assert.ok(stillReady, 'B must remain independently authorized after A transport recovers');
+                  const decision = selectTestRoute({
+                    routes: [
+                      { id: route.relayId, compatible: true, identityVerified: true, authorized: false, health: 'healthy',
+                        queue: 'ready' },
+                      { id: candidate.relayId, compatible: true, identityVerified: true, authorized: true, health: 'healthy',
+                        queue: 'ready', storage: 'persistent', delivery: 'reliable' },
+                    ],
+                    preferredId: route.relayId, previous: { selectedId: candidate.relayId }, nowMs: Math.floor(performance.now()),
+                  });
+                  assert.equal(decision.selectedId, candidate.relayId, 'Recovered transport must not revive stale A authorization');
+                  assert.deepEqual((await selectedRoute()).route, route, 'Stored A preference must remain unchanged after recovery');
+                  console.error('EAR15_TEST_ONLY_STALE_A_RECOVERY_DENIED');
+                }
                 standbyHistoryMessage = { messageId: queued.messageId, text };
                 console.error('NORMAL_PAW_STANDBY_HISTORY_READY');
               } else {
