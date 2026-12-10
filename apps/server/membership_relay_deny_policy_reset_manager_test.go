@@ -80,6 +80,9 @@ with patch.object(controller, 'admin', return_value=True), patch.object(config, 
     config.save(manager.directory / release.RELAY_PROVISIONED_FILE, {'schema': 1, 'project': project})
     floor['authority'] = {'relayId': relay_id, 'generation': previous, 'committed': fixture['previousHead'], 'pending': None}
     config.save(manager.relay_recovery.path, floor)
+    # Production bootstrap already retained this protected key before reset.
+    # Keep the isolated worker fixture equivalent for post-reset runtime proof.
+    config.atomic(manager.directory / 'relay-deny-policy-key-v1', key.hex().encode('ascii'))
     policy = relay_deny_policy.RelayDenyPolicy(manager.directory, project, relay_id, key, max_rows=128)
     policy.establish_verified(previous, fixture['previousHead'], fixture['rows'], policy_digest)
     floor['authority']['quarantined'] = True

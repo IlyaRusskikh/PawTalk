@@ -5,18 +5,68 @@ package main
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 	"time"
 
 	"pawtalk/server/internal/relaypolicy"
 )
+
+// Test-only subprocess uses the same Manager dispatcher and persisted reset
+// state. The production OS root-owner check is covered by Manager tests; CI
+// may run this Linux integration under an unprivileged user.
+const managerDenyPostResetRuntimeFixture = `
+from contextlib import nullcontext
+import json
+import os
+from pathlib import Path
+import sys
+import time
+from unittest.mock import patch
+
+sys.path.insert(0, sys.argv[1])
+from pawtalk_manager import config, controller, relay_deny_policy_bootstrap, release
+
+fixture = json.load(sys.stdin)
+manager = controller.Controller(Path(sys.argv[2]))
+binding = fixture['binding']
+key = bytes(reversed(range(32)))
+key_guard = nullcontext() if os.geteuid() == 0 else patch.object(
+    relay_deny_policy_bootstrap, 'read_key', return_value=key)
+with patch.object(controller, 'admin', return_value=True), patch.object(config, 'secure'), patch.object(
+        release, 'RELAY_RECOVERY_ARTIFACTS', {'compose': {'sha256:' + 'a' * 64: 3}, 'windows': {'b' * 64: 3}}), key_guard:
+    sys.stdout.buffer.write(manager.relay_recovery.handle_runtime_request(
+        fixture['wire'].encode(), binding, bytes.fromhex(fixture['secret']), time.monotonic() + 4))
+`
+
+func managerDenyPostResetExchange(t *testing.T, root string, binding relayHostBinding, secret [32]byte) exchangeRelayDenyPolicy {
+	t.Helper()
+	executable, source := relayManagerPython(t)
+	return func(ctx context.Context, wire []byte) ([]byte, error) {
+		input, err := json.Marshal(map[string]any{"binding": binding, "secret": hex.EncodeToString(secret[:]),
+			"wire": string(wire)})
+		if err != nil {
+			return nil, err
+		}
+		child := exec.CommandContext(ctx, executable, "-B", "-I", "-c", managerDenyPostResetRuntimeFixture, source, root)
+		child.Stdin = bytes.NewReader(input)
+		result, err := child.Output()
+		if failure, ok := err.(*exec.ExitError); ok {
+			return nil, fmt.Errorf("post-reset Manager: %w\n%s", err, failure.Stderr)
+		}
+		return bytes.TrimSpace(result), err
+	}
+}
 
 func TestRelayDenyPolicyPlatformStoppedWorkerNegotiation(t *testing.T) {
 	for _, downgrade := range []bool{false, true} {
@@ -114,6 +164,93 @@ func TestRelayDenyPolicyPlatformStoppedWorkerNegotiation(t *testing.T) {
 				want := relaypolicy.ProfileBan{Banned: true, Revision: 2}
 				if got, err := relaypolicy.ReadProfileBan(ctx, verification, banned); err != nil || got != want {
 					t.Fatalf("verified Host ban was not seeded: %#v %v", got, err)
+				}
+				if err := verification.Rollback(); err != nil {
+					t.Fatal(err)
+				}
+				if runtime.GOOS == "linux" {
+					// The same persisted Manager files now authorize the real
+					// Server's current SQL head and deny-policy digest.
+					exchange := managerDenyPostResetExchange(t, host, binding, secret)
+					authority := startupRelayAuthority(verified, binding)
+					limits := relaySessionLimits{MaxPending: 4, MaxActive: 4,
+						ChallengeTTL: 30 * time.Second, SessionTTL: 2 * time.Minute}
+					session, err := newManagedRelaySessionRuntime(verified, binding, limits, time.Now,
+						func(context.Context, membershipIdentityQuery, relaypolicy.FriendCodeScope,
+							relaySessionClaim, relayRequestScope, time.Time) (relaySessionAuthority, error) {
+							return relaySessionAuthority{}, errRelaySessionDenied
+						})
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer session.stop()
+					gate := &relayAuthorityGate{authority: authority, runtime: session, project: binding.Project,
+						secret: secret, clock: time.Now}
+					qualified, err := qualifyRelayDenyPolicyStartup(ctx, gate, relayDenyPolicyTestHost{exchange}, "")
+					if err != nil || !qualified || gate.denyPolicy == nil {
+						t.Fatalf("positive v3 restart failed: qualified=%t err=%v", qualified, err)
+					}
+					if _, _, err := gate.observeCurrent(ctx); err != nil {
+						t.Fatalf("post-reset v3 observation failed: %v", err)
+					}
+					var oldGrants int
+					if err := verified.db.QueryRowContext(ctx,
+						"SELECT COUNT(*) FROM relay_admission_grants WHERE grant_id = 'membership-basis'").Scan(&oldGrants); err != nil || oldGrants != 0 {
+						t.Fatalf("old grant survived reset: %d %v", oldGrants, err)
+					}
+					fresh := strings.Repeat("d", 64)
+					policy := testRelayAdmissionPolicy(relaypolicy.Capacity{TotalProfiles: 4})
+					issued := time.Now()
+					if _, err := gate.change(ctx, strings.Repeat("f", 64), func(ctx context.Context, tx *sql.Tx) error {
+						return relaypolicy.IssueGrant(ctx, tx, issued, policy, relaypolicy.GrantRequest{
+							ID: "forbidden-after-reset", ProfileID: banned, Source: relaypolicy.OperatorGrant,
+							ExpiresAt: issued.Add(time.Hour),
+						})
+					}); !errors.Is(err, relaypolicy.ErrRelayProfileBanned) {
+						t.Fatalf("retained ban did not block a new grant: %v", err)
+					}
+					if _, err := gate.change(ctx, strings.Repeat("e", 64), func(ctx context.Context, tx *sql.Tx) error {
+						return relaypolicy.IssueGrant(ctx, tx, issued, policy, relaypolicy.GrantRequest{
+							ID: "fresh-after-reset", ProfileID: fresh, Source: relaypolicy.OperatorGrant,
+							ExpiresAt: issued.Add(time.Hour),
+						})
+					}); err != nil {
+						t.Fatalf("fresh v3 admission failed: %v", err)
+					}
+					var newGrants int
+					if err := verified.db.QueryRowContext(ctx,
+						"SELECT COUNT(*) FROM relay_admission_grants WHERE grant_id = 'fresh-after-reset'").Scan(&newGrants); err != nil || newGrants != 1 {
+						t.Fatalf("fresh grant not durable: %d %v", newGrants, err)
+					}
+					if _, _, err := gate.observeCurrent(ctx); err != nil {
+						t.Fatalf("fresh grant did not reach a clean v3 head: %v", err)
+					}
+					streamID, err := relaypolicy.DeviceMailboxBrokerStreamID(scope)
+					if err != nil {
+						t.Fatal(err)
+					}
+					budget := relaypolicy.DeviceMailboxBrokerBudget{StreamID: streamID, MaxRecords: 2,
+						MaxBytes: 128 << 10, PayloadOverheadBytes: relayBrokerMinPayloadCharge,
+						MarkerBytes: relayBrokerMinMarkerCharge}
+					broker, err := openEmbeddedRelayBroker(ctx, t.TempDir(), scope, budget, 4096, true)
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer broker.Close()
+					key := relayJetStreamTestKey("post-reset exact ciphertext")
+					ciphertext := []byte("synthetic post-reset opaque ciphertext")
+					expires := time.Now().Add(time.Minute).Truncate(time.Millisecond)
+					if err := broker.PutIfAbsent(ctx, key, ciphertext, expires); err != nil {
+						t.Fatalf("new-generation JetStream publish failed: %v", err)
+					}
+					row, err := broker.Lookup(ctx, key)
+					if err != nil || row == nil {
+						t.Fatalf("new-generation JetStream record missing: %v", err)
+					}
+					delivery, err := broker.Get(ctx, key, row.Sequence, int64(len(ciphertext)))
+					if err != nil || delivery == nil || !bytes.Equal(delivery.Ciphertext, ciphertext) {
+						t.Fatalf("new-generation JetStream bytes changed: %v", err)
+					}
 				}
 			}
 		})
