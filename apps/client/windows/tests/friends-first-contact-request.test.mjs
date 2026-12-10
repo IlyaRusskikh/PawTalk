@@ -18,7 +18,7 @@ import transactional from '../electron/dm-transactional-state.cjs';
 
 const { preparePrivateContactCard } = cardProtocol;
 const { createFirstContactRequestWorker, queueFirstContactRequest } = firstContact;
-const { listFirstContactIntents, clearFirstContactIntent } = intentStore;
+const { listFirstContactIntents, clearFirstContactIntent, cancelUnstagedFirstContactIntent } = intentStore;
 const { FriendsPairStore } = pairStore;
 const { loadFirstContactReturn, saveFirstContactReturnFromTransaction } = returnStore;
 const { FriendsRelayAdmissions } = admissionStore;
@@ -284,6 +284,9 @@ function transport(setup, native = false, injectedPriorAuthority = true) {
     mismatchRoster: () => { rosterMismatch = true; }, advanceRoster: () => { rosterAdvanced = true; },
     failSeal: () => { failSeal = true; },
     clearBeforeClaim: () => { beforeClaim = storage => clearFirstContactIntent({ storage, intent }); },
+    cancelBeforeClaim: () => { beforeClaim = storage => cancelUnstagedFirstContactIntent({ storage,
+      localProfileId: intent.localProfileId, localDeviceId: intent.localDeviceId,
+      peerProfileId: intent.peerProfileId, requestId: intent.proof.requestId }); },
     clearBeforeLookup(storage) { beforeLookup = () => clearFirstContactIntent({ storage, intent }); },
     setLookupExpiry(value) { lookupExpiry = value; },
     retireBeforeCommit(callback) { beforeLocalCommit = callback; },
@@ -486,7 +489,7 @@ test('a changed roster head cannot replay the saved ciphertext on the renewed au
   }
 });
 
-test('clearing a loaded request before handoff prevents reserving any keys', async () => {
+test('cancelling an unstaged loaded request before handoff prevents reserving any keys', async () => {
   const setup = example();
   const { intent } = setup;
   const requestId = intent.proof.requestId;
@@ -494,11 +497,12 @@ test('clearing a loaded request before handoff prevents reserving any keys', asy
   const relay = transport(setup);
   try {
     await queueFirstContactRequest({ storage, intent, now: () => now + 1 });
-    relay.clearBeforeClaim();
+    relay.cancelBeforeClaim();
     assert.deepEqual(await relay.worker(storage).resume({ requestId }), { status: 'authority-expired' });
     assert.equal(relay.counts.claim, 0);
     assert.equal(relay.counts.seal, 0);
     assert.equal(relay.counts.submit, 0);
+    assert.deepEqual(await listFirstContactIntents({ storage, localProfileId: intent.localProfileId }), []);
   } finally {
     await storage.close();
   }
