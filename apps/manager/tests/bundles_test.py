@@ -209,6 +209,9 @@ assert tui_relay_archive_actions(lambda *_: (1, ''), ('checkpoint', 'active', Fa
                 bundles.stage(root/'malformed-bootstrap-host', signed_malformed_bootstrap, keys,
                               file=malformed_bootstrap)
             self.assertFalse((root/'malformed-bootstrap-host/opt/pawtalk-manager/versions'/version).exists())
+            # The complete bootstrap package must also survive the actual
+            # retained-policy switch and its injected rollback boundaries.
+            archive, manifest = bootstrap_archive, bootstrap_manifest
 
             # A valid older Relay bundle may stage, but it cannot become the
             # active Manager after the Host has retained v3 policy evidence.
@@ -278,6 +281,7 @@ assert tui_relay_archive_actions(lambda *_: (1, ''), ('checkpoint', 'active', Fa
                       patch('pawtalk_manager.runtime.Runtime', return_value=controller.runtime)):
                     self.assertTrue(bundles.activate(controller, manifest, keys, file=archive, no_systemd=True))
                 self.assertEqual(controller.state()['managerVersion'], version)
+                self.assertTrue(json.loads((agent/'current/verified.json').read_text())['linuxRelayDenyBootstrap'])
                 self.assertEqual(os.readlink(agent/'current'), 'versions/'+version)
                 self.assertEqual(os.readlink(agent/'previous'), 'versions/0.1.0')
                 self.assertEqual(policy_marker.read_bytes(), b'retained host policy evidence')
