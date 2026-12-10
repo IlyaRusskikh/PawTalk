@@ -61,7 +61,9 @@ func main(){k,_:=rsa.GenerateKey(rand.Reader,2048);c:=&x509.Certificate{SerialNu
         await listen(tcp, port + 1);
         break;
       } catch (error) {
-        if (error?.code !== 'EADDRINUSE') throw error;
+        // Windows can report an adjacent port held by another process as
+        // EACCES, even when the first ephemeral port is available.
+        if (error?.code !== 'EADDRINUSE' && error?.code !== 'EACCES') throw error;
       }
     }
     await new Promise(resolve => web.close(resolve));

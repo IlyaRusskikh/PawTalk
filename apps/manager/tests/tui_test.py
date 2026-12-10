@@ -371,7 +371,8 @@ raise SystemExit(fullscreen_tui('en',execute))
         for lang in ('ru', 'en'):
             with self.subTest(lang=lang):
                 commands = []
-                states = iter(({'hostState': 'checkpoint'}, {'hostState': 'quarantined'}))
+                states = iter(({'hostState': 'checkpoint'}, {'hostState': 'quarantined'},
+                               {'hostState': 'quarantined'}))
 
                 def execute(*command):
                     commands.append(command)
@@ -398,7 +399,7 @@ raise SystemExit(fullscreen_tui('en',execute))
                 self.assertIn(cli.text('tui_relay_live',lang),rendered)
                 self.assertIn(cli.text('tui_relay_diagnostic_code',lang).format(state='quarantined'),rendered)
                 self.assertNotIn('internal systemd details',rendered)
-                self.assertEqual(commands.count(('tui-relay-overview',)),2)
+                self.assertEqual(commands.count(('tui-relay-overview',)),3)
 
     def test_relay_guide_uses_only_current_confirmed_faults(self):
         now = 1796000000000
@@ -468,16 +469,13 @@ raise SystemExit(fullscreen_tui('en',execute))
             if heading != guide:
                 return 1 if not shown else None
             shown.append((status[0], selected))
-            self.assertEqual(interval, 5)
-            clock[0] += 5000
-            return (1,)
-
-        def plain(heading, _items, *, status, selected):
-            self.assertEqual(heading, guide)
-            shown.append((status[0], selected))
+            self.assertEqual(interval, 5 if len(shown) == 1 else 10)
+            if len(shown) == 1:
+                clock[0] += 5000
+                return (1,)
             return None
 
-        ui = SimpleNamespace(lang='en', choose_timed=timed, choose=plain)
+        ui = SimpleNamespace(lang='en', choose_timed=timed)
         for windows, service, fallback in (
             (False, 'active', 'tui_relay_guide_checkpoint'),
             (True, 'unsupported', 'tui_relay_guide_windows'),
@@ -490,6 +488,60 @@ raise SystemExit(fullscreen_tui('en',execute))
                   patch.object(cli.time, 'time_ns', side_effect=lambda: clock[0] * 1000000)):
                 cli.tui_relay_overview(lambda *_: (1, ''), ui)
                 self.assertEqual(shown, [(cli.text('tui_relay_guide_broker', 'en'), 0), (cli.text(fallback, 'en'), 1)])
+
+    def test_idle_relay_guide_rechecks_host_and_withdraws_stale_inventory(self):
+        guide = cli.text('tui_relay_guide', 'en')
+        choices = iter((1, (2,), 0, None, None))
+        observed = []
+        diagnostics = []
+        overviews = []
+
+        def choose(heading, items, *, status, selected, interval):
+            if heading == guide:
+                observed.append((tuple(items), status[0], selected, interval))
+            else:
+                overviews.append(tuple(status))
+            return next(choices)
+
+        initial = ('checkpoint', 'active', False, False)
+        changed = ('quarantined', 'inactive', False, False)
+        snapshots = [(initial, None, None), (changed, None, None), (changed, None, None)]
+        ui = SimpleNamespace(lang='en', choose_timed=choose, show=lambda heading, body: diagnostics.append((heading, body)))
+        with (patch.object(cli, 'WINDOWS', False),
+              patch.object(cli, '_tui_relay_supervisor_read', side_effect=snapshots) as read):
+            cli.tui_relay_overview(lambda *_: (1, ''), ui)
+
+        self.assertEqual(read.call_count, 3)
+        self.assertEqual(observed[0][0], (cli.text('tui_relay_diagnostics', 'en'),
+                                          cli.text('tui_relay_journal', 'en'), cli.text('tui_relay_inventory', 'en')))
+        self.assertEqual(observed[0][3], 10)
+        self.assertEqual(observed[1][0], observed[0][0][:2])
+        self.assertEqual(observed[1][2], 0)
+        self.assertIn(cli.text('tui_relay_quarantined', 'en'), diagnostics[0][1])
+        self.assertIn(cli.text('tui_relay_service_inactive', 'en'), diagnostics[0][1])
+        self.assertIn(cli.text('tui_relay_quarantined', 'en'), ' '.join(overviews[1]))
+
+    def test_idle_relay_guide_preserves_back_focus_after_host_change(self):
+        guide = cli.text('tui_relay_guide', 'en')
+        choices = iter((1, (3,), None, None))
+        guide_focus = []
+
+        def choose(heading, items, *, status, selected, interval):
+            if heading == guide:
+                guide_focus.append((tuple(items), selected))
+            return next(choices)
+
+        snapshots = [(('checkpoint', 'active', False, False), None, None),
+                     (('quarantined', 'inactive', False, False), None, None),
+                     (('quarantined', 'inactive', False, False), None, None)]
+        ui = SimpleNamespace(lang='en', choose_timed=choose)
+        with (patch.object(cli, 'WINDOWS', False),
+              patch.object(cli, '_tui_relay_supervisor_read', side_effect=snapshots)):
+            cli.tui_relay_overview(lambda *_: (1, ''), ui)
+
+        self.assertEqual(len(guide_focus[0][0]), 3)
+        self.assertEqual(len(guide_focus[1][0]), 2)
+        self.assertEqual(guide_focus[1][1], 2)
 
     def test_relay_overview_malformed_data_does_not_replace_status_with_output(self):
         for code, output in ((1,'private error'), (0,'not JSON'), (0,'{"hostState":"working"}'),

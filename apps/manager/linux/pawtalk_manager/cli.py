@@ -1335,12 +1335,26 @@ def tui_relay_overview(execute, ui, warning_preferences=None):
             while True:
                 guide_status = (_tui_relay_guide(state, service, actions, observation, lang),)
                 delay = _tui_relay_expiry_delay(observation)
-                if choose_timed is not None and delay is not None:
-                    action = choose_timed(guide_label, help_items, status=guide_status, selected=help_selected, interval=delay)
+                if choose_timed is not None:
+                    action = choose_timed(guide_label, help_items, status=guide_status, selected=help_selected,
+                                          interval=10 if delay is None else min(10, delay))
                 else:
                     action = ui.choose(guide_label, help_items, status=guide_status, selected=help_selected)
                 if isinstance(action, tuple):
-                    help_selected = action[0]
+                    prior_choices = [*help_items, back]
+                    previous = prior_choices[action[0]] if 0 <= action[0] < len(prior_choices) else None
+                    snapshot, observation, _ = _tui_relay_supervisor_read(execute)
+                    state, service, _, _ = snapshot
+                    actions = tui_relay_supervisor_actions(snapshot)
+                    suffix = state.replace('-', '_')
+                    host = text('tui_relay_host',lang).format(status=text(f'tui_relay_{suffix}',lang))
+                    status_key = service if service in ('active', 'inactive', 'failed', 'unregistered', 'unavailable', 'unsupported') else 'changing'
+                    supervisor = text('tui_relay_supervisor',lang).format(status=text(f'tui_relay_service_{status_key}',lang))
+                    help_items = [diagnostics, journal]
+                    if state == 'checkpoint' and (WINDOWS or service == 'active'):
+                        help_items.append(text('tui_relay_inventory', lang))
+                    current_choices = [*help_items, back]
+                    help_selected = current_choices.index(previous) if previous in current_choices else 0
                     continue
                 if action is None:
                     break
@@ -1354,6 +1368,7 @@ def tui_relay_overview(execute, ui, warning_preferences=None):
                 body = text('tui_relay_diagnostic_code',lang).format(state=state)
                 status = '\n'.join(_tui_relay_runtime_state(observation, lang))
                 ui.show(diagnostics,f'{body}\n{host}\n{supervisor}\n\n{status}')
+            refresh = True
         elif choice == capacity_index:
             if warning_preferences is None:
                 current = observation if _tui_relay_observation_fresh(observation) else None
