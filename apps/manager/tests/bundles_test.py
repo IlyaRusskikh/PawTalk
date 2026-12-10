@@ -1,5 +1,7 @@
 from source_layout import bundle_source, copy_manager
 from contextlib import redirect_stderr
+import base64
+import hashlib
 import io
 import json
 import os
@@ -8,6 +10,7 @@ import socket
 import sys
 import tarfile
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -135,6 +138,59 @@ assert tui_relay_archive_actions(lambda *_: (1, ''), ('checkpoint', 'active', Fa
 '''
                             subprocess.run([sys.executable, '-B', '-I', '-c', script, str(package.parent)],
                                            check=True, timeout=15)
+
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux signed Manager bundles')
+    def test_signed_deny_policy_bundle_stages_only_complete_layout(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            private = root/'manager-key.pem'
+            subprocess.run(['openssl', 'genpkey', '-algorithm', 'ED25519', '-out', str(private)],
+                           check=True, capture_output=True)
+            public = subprocess.check_output(['openssl', 'pkey', '-in', str(private), '-pubout']).decode()
+            keys = {'server': {}, 'manager': {'test': public}}
+            version = bundle_source('manager/VERSION').read_text().strip()
+            trust = json.loads(bundle_source('manager/trust.json').read_text())
+            trust['manager']['test'] = public
+
+            def signed_archive(label, members):
+                archive = root/f'{label}.tar.gz'
+                with tarfile.open(archive, 'w:gz') as output:
+                    for name in sorted(members):
+                        data = (json.dumps(trust).encode() if name == 'manager/trust.json'
+                                else bundle_source(name).read_bytes())
+                        item = tarfile.TarInfo(name)
+                        item.size = len(data)
+                        output.addfile(item, io.BytesIO(data))
+                payload = root/f'{label}.json'
+                now = int(time.time())
+                payload.write_text(json.dumps(dict(
+                    schema=1, component='manager', repository=release.REPO, version=version,
+                    channel='preview', publishedAt=now, expiresAt=now+3600, apiProtocol=2, dataSchema=2,
+                    bundle=f'PawTalk.Manager.{version}.tar.gz', size=archive.stat().st_size,
+                    sha256=hashlib.sha256(archive.read_bytes()).hexdigest(), launcherProtocol=1,
+                    configSchema=1)))
+                signature = subprocess.check_output(['openssl', 'pkeyutl', '-sign', '-rawin',
+                                                     '-inkey', str(private), '-in', str(payload)])
+                envelope = json.dumps(dict(keyId='test', payload=base64.b64encode(payload.read_bytes()).decode(),
+                                           signature=base64.b64encode(signature).decode())).encode()
+                return archive, release.verify(envelope, 'manager', keys)
+
+            archive, manifest = signed_archive('complete', bundles.LINUX_RELAY_DENY_POLICY_FILES)
+            installed = bundles.stage(root/'complete-host', manifest, keys, file=archive)
+            self.assertEqual(json.loads((installed/'verified.json').read_text()),
+                             {'sha256': manifest['sha256'], 'version': version, 'linuxRelay': True})
+            self.assertEqual((installed/'manager-manifest.json').read_bytes(), manifest['_signed'].encode())
+            self.assertEqual((installed/'verified-bundle.tar.gz').read_bytes(), archive.read_bytes())
+            self.assertTrue((installed/'manager/pawtalk_manager/relay_deny_policy_commit.py').is_file())
+
+            missing = bundles.LINUX_RELAY_DENY_POLICY_FILES - {
+                'manager/pawtalk_manager/relay_deny_policy_commit.py'}
+            partial, signed_partial = signed_archive('partial', missing)
+            with self.assertRaisesRegex(ValueError, 'Incomplete Manager bundle'):
+                bundles.stage(root/'partial-host', signed_partial, keys, file=partial)
+            self.assertFalse((root/'partial-host/opt/pawtalk-manager/versions'/version).exists())
+            with self.assertRaisesRegex(ValueError, 'hash/size mismatch'):
+                bundles.stage(root/'tampered-host', manifest, keys, file=partial)
 
     def test_unsupported_os_and_architecture_fail(self):
         with tempfile.TemporaryDirectory() as directory:
