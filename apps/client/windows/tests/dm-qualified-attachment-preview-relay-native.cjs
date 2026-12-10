@@ -288,20 +288,10 @@ function proofResult(copy, receipt) {
     preview: copy.packet.preview === true, ...(receipt && { receiptDigest: hash(receipt) }) };
 }
 
-async function verifyStockWindows(input, sender, qualified, copy, previewDigest) {
+async function verifyStockWindows(input, sender, qualified, copy, previewDigest, cleanup) {
   const script = path.join(__dirname, 'paw-preview-stock-window.cjs');
   const windows = [];
   assert.match(previewDigest, /^[a-f0-9]{64}$/);
-  for (const party of [sender, qualified]) {
-    const target = path.join(party.stockHome, 'messenger', party.local.profileId);
-    await fs.mkdir(target, { recursive: true });
-    for (const suffix of ['', '-wal', '-shm']) {
-      try { await fs.copyFile(party.db + suffix, path.join(target, 'messenger.db' + suffix)); }
-      catch (error) { if (suffix === '' || error.code !== 'ENOENT') throw error; }
-    }
-    // The stock Paw has no development transport configured. This is a
-    // read-only UI qualification snapshot; it never sends or advances Signal.
-  }
   function launch(role, party, peer) {
     const control = path.join(input.directory, 'stock-' + role + '-' + randomBytes(8).toString('hex') + '.json');
     const payload = { home: party.stockHome, role, ownProfileId: party.local.profileId, ownDeviceId: party.local.deviceId,
@@ -334,27 +324,55 @@ async function verifyStockWindows(input, sender, qualified, copy, previewDigest)
     });
     return ready;
   }
+  let workError;
   try {
+    for (const party of [sender, qualified]) {
+      const target = path.join(party.stockHome, 'messenger', party.local.profileId);
+      await fs.mkdir(target, { recursive: true });
+      for (const suffix of ['', '-wal', '-shm']) {
+        try { await fs.copyFile(party.db + suffix, path.join(target, 'messenger.db' + suffix)); }
+        catch (error) { if (suffix === '' || error.code !== 'ENOENT') throw error; }
+      }
+      // The stock Paw has no development transport configured. This is a
+      // read-only UI qualification snapshot; it never sends or advances Signal.
+    }
     await Promise.race([Promise.all([launch('sender', sender, qualified), launch('qualified', qualified, sender)]),
       delay(25_000).then(() => assert.fail('Timed out waiting for stock Paw windows'))]);
+  } catch (error) {
+    workError = error;
   } finally {
-    try {
-      await Promise.all(windows.map(async window => {
-        try { await fs.writeFile(window.control + '.close', '1', { flag: 'wx' }); }
-        catch { window.child.kill(); }
-        const timer = setTimeout(() => window.child.kill(), 3_000);
-        try { await window.closed; } finally { clearTimeout(timer); }
-      }));
-    } finally {
-      const fixtureRoot = await fs.realpath(input.directory);
-      for (const party of [sender, qualified]) {
-        const actual = await fs.realpath(party.stockHome);
-        assert.ok(actual.startsWith(fixtureRoot + path.sep) &&
-          path.basename(actual) === 'stock-' + party.name, 'Refusing to remove a non-fixture stock snapshot');
-        await fs.rm(actual, { recursive: true });
-        await assert.rejects(fs.stat(actual), { code: 'ENOENT' });
+    const closed = await Promise.allSettled(windows.map(async window => {
+      try { await fs.writeFile(window.control + '.close', '1', { flag: 'wx' }); }
+      catch { window.child.kill(); }
+      const timer = setTimeout(() => window.child.kill(), 3_000);
+      try { await window.closed; } finally { clearTimeout(timer); }
+    }));
+    let fixtureRoot;
+    let rootError;
+    try { fixtureRoot = await fs.realpath(input.directory); }
+    catch (error) { rootError = error; }
+    const removed = await Promise.allSettled([sender, qualified].map(async party => {
+      if (rootError) throw rootError;
+      const expected = path.join(fixtureRoot, 'stock-' + party.name);
+      assert.equal(path.resolve(party.stockHome), path.join(path.resolve(input.directory), 'stock-' + party.name),
+        'Refusing to remove a non-fixture stock snapshot');
+      let actual;
+      try { actual = await fs.realpath(party.stockHome); }
+      catch (error) {
+        if (error.code !== 'ENOENT') throw error;
+        await assert.rejects(fs.lstat(party.stockHome), { code: 'ENOENT' });
+        return;
       }
-    }
+      assert.equal(actual, expected, 'Refusing to remove a redirected stock snapshot');
+      await fs.rm(actual, { recursive: true });
+      await assert.rejects(fs.lstat(party.stockHome), { code: 'ENOENT' });
+    }));
+    cleanup.verified = closed.every(result => result.status === 'fulfilled') &&
+      removed.every(result => result.status === 'fulfilled');
+    const errors = [workError, ...closed.filter(result => result.status === 'rejected').map(result => result.reason),
+      ...removed.filter(result => result.status === 'rejected').map(result => result.reason)].filter(Boolean);
+    if (errors.length) throw new AggregateError(errors,
+      'Stock Paw snapshot verification or cleanup failed:\n' + errors.map(error => error.stack || String(error)).join('\n'));
   }
 }
 
@@ -567,10 +585,13 @@ contextBridge.exposeInMainWorld('previewFixture', {
       const first = alternateCopies.find(copy => copy.address.recipientDeviceId === qualified.local.deviceId && copy.group.index === 0);
       assert.ok(first && first.packet.preview === true);
       await Promise.all([sender.storage.close(), qualified.storage.close()]);
-      try { await verifyStockWindows(input, sender, qualified, first, stockPreviewDigest); }
+      const cleanup = { verified: false };
+      try { await verifyStockWindows(input, sender, qualified, first, stockPreviewDigest, cleanup); }
       finally {
-        sender.storage = sender.open('open');
-        qualified.storage = qualified.open('open');
+        if (cleanup.verified) {
+          sender.storage = sender.open('open');
+          qualified.storage = qualified.open('open');
+        }
       }
     }
     assert.deepEqual((await fs.readdir(sealed)).sort(), sealedNames);
