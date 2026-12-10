@@ -18,7 +18,7 @@ requirement	dag_area	status	verification_reference	revision
 В17	A1	partial	E-29, E-30, E-39	-
 В18	A4	partial	E-407	-
 В19	A4	partial	E-409	02b8d4e6
-В20	A4	partial	E-29, E-30, E-39	-
+В20	A4	partial	E-29, E-30, E-39; Chromium short-ID navigation, full copy/search and privacy	e8f6d4fa
 В21	A4, A6	partial	E-232, E-289	1e378e8, 1b68c1e1
 В22	A4	partial	E-72, E-74, E-232, E-290, E-291, E-292	1e378e8, 3a5cbd7c, 164feef4, 1a8905d9
 В23	A4, A5	partial	E-76, E-81, E-293, E-294, E-295, E-296, E-297	2fb15225, ac3f37c4, 0f0b45b1, 4101a2ba, ff9d1700
