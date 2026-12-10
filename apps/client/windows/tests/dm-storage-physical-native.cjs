@@ -93,8 +93,13 @@ async function filesUnder(directory) {
   const found = [];
   for (const entry of await fsp.readdir(directory, { withFileTypes: true })) {
     const name = path.join(directory, entry.name);
+    const observed = await fsp.lstat(name);
+    if (entry.isSymbolicLink() || observed.isSymbolicLink()) {
+      throw new Error('Physical scan cannot follow a link or reparse entry: ' + name);
+    }
     if (entry.isDirectory()) found.push(...await filesUnder(name));
     else if (entry.isFile()) found.push(name);
+    else throw new Error('Physical scan cannot inspect an unknown entry: ' + name);
   }
   return found;
 }
@@ -196,6 +201,11 @@ async function parent() {
     write.child.kill('SIGKILL');
     if (write.child.exitCode === null) await new Promise(resolve => write.child.once('exit', resolve));
     const afterKill = await scan(path.join(currentRoot, 'userData'), [[], [], []], currentMarker);
+    const shm = path.join('messenger', profileId, 'messenger.db-shm');
+    for (const locked of liveFiles.filter(file => !file.inspected)) {
+      assert.equal(locked.path, shm, 'only the live SQLCipher SHM may be locked');
+      assert.ok(afterKill.some(file => file.path === locked.path && file.inspected), 'locked live SHM must be inspected after termination');
+    }
     await scan(path.join(currentRoot, 'temp'), [[], [], []], currentMarker);
     const reopen = launch(exe, currentRoot, currentMarker, addonPath, 'reopen');
     await reopen.ready;
