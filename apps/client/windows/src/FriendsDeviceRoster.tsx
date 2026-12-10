@@ -23,6 +23,11 @@ export type FriendsDeviceRosterAccess = {
   onClear(callback: () => void): () => void;
 };
 
+type PendingFocus =
+  | { kind: 'revoke-result' | 'rename-error' | 'transfer-result' | 'roster-expired' | 'transfer-expired' }
+  | { kind: 'device-action'; action: 'revoke' | 'rename' | 'transfer'; deviceId: string }
+  | { kind: 'rename-input' | 'transfer-input' | 'transfer-code' };
+
 export function FriendsDeviceRoster({ profileId, list, rename, revoke, publish, refreshRoster, issueTransfer, acceptTransfer, listRelays, applyRelay, presenceReview, presenceAssignment, onClear }:
   FriendsDeviceRosterAccess & { profileId: string }) {
   const [open, setOpen] = useState(false);
@@ -35,7 +40,7 @@ export function FriendsDeviceRoster({ profileId, list, rename, revoke, publish, 
   const [checking, setChecking] = useState(false);
   const [checkResult, setCheckResult] = useState<FriendsRosterRefreshResult>();
   const [transferEntry, setTransferEntry] = useState<{ rosterHead: string; text: string }>();
-  const [transferCode, setTransferCode] = useState<Extract<FriendsRosterTransferIssueResult, { status: 'issued' }>>();
+  const [transferCode, setTransferCode] = useState<Extract<FriendsRosterTransferIssueResult, { status: 'issued' }> & { rosterHead: string }>();
   const [transferring, setTransferring] = useState(false);
   const [transferNotice, setTransferNotice] = useState<'accepted' | 'unavailable' | 'expired'>();
   const [nameDraft, setNameDraft] = useState<{ deviceId: string; rosterHead: string; name: string }>();
@@ -54,12 +59,22 @@ export function FriendsDeviceRoster({ profileId, list, rename, revoke, publish, 
   const restoreFocus = useRef(false);
   const relayTrigger = useRef<HTMLButtonElement | null>(null);
   const restoreRelayFocus = useRef(false);
+  const pendingFocus = useRef<PendingFocus | null>(null);
+  const deviceList = useRef<HTMLUListElement>(null);
+  const revokeStatus = useRef<HTMLParagraphElement>(null);
+  const renameStatus = useRef<HTMLParagraphElement>(null);
+  const transferStatus = useRef<HTMLParagraphElement>(null);
+  const rosterStatus = useRef<HTMLParagraphElement>(null);
+  const renameInput = useRef<HTMLInputElement>(null);
+  const transferInput = useRef<HTMLTextAreaElement>(null);
+  const transferCodeInput = useRef<HTMLTextAreaElement>(null);
   const language = useLanguage();
 
   const dismissRoster = useCallback((restoreEntryFocus = false) => {
     restoreFocus.current = restoreEntryFocus;
     restoreRelayFocus.current = false;
     relayTrigger.current = null;
+    pendingFocus.current = null;
     session.current = null;
     setRoster(undefined);
     setNameDraft(undefined);
@@ -89,6 +104,35 @@ export function FriendsDeviceRoster({ profileId, list, rename, revoke, publish, 
   }, [relayDevice]);
 
   useLayoutEffect(() => {
+    const request = pendingFocus.current;
+    if (!request || !open || relayApplying || document.hidden || !document.hasFocus()) return;
+    if (!roster && request.kind === 'device-action') {
+      rosterStatus.current?.focus();
+      return;
+    }
+    if (!roster && request.kind === 'transfer-code') {
+      rosterStatus.current?.focus();
+      return;
+    }
+    let target: HTMLElement | null | undefined;
+    if (request.kind === 'device-action') {
+      target = [...(deviceList.current?.querySelectorAll<HTMLButtonElement>('button[data-roster-action]') ?? [])]
+        .find(button => button.dataset.rosterAction === request.action && button.dataset.deviceId === request.deviceId);
+    } else if (request.kind === 'revoke-result') target = revokeStatus.current;
+    else if (request.kind === 'rename-error') target = renameStatus.current;
+    else if (request.kind === 'transfer-result' || request.kind === 'transfer-expired') target = transferStatus.current;
+    else if (request.kind === 'roster-expired') target = rosterStatus.current;
+    else if (request.kind === 'rename-input') target = renameInput.current;
+    else if (request.kind === 'transfer-input') target = transferInput.current;
+    else target = transferCodeInput.current;
+    if (!target && roster?.status === 'ready') target = deviceList.current;
+    if (!target && roster && roster.status !== 'ready') target = rosterStatus.current;
+    if (!target) return;
+    pendingFocus.current = null;
+    target.focus();
+  }, [open, relayApplying, roster, notice, nameNotice, nameDraft, transferNotice, transferCode, pending, savingName, transferring]);
+
+  useLayoutEffect(() => {
     if (!transferCode) return;
     let timer: number | undefined;
     function checkExpiry() {
@@ -96,6 +140,7 @@ export function FriendsDeviceRoster({ profileId, list, rename, revoke, publish, 
       const remaining = transferCode.expiresAtMs - Date.now();
       if (remaining > 0) timer = window.setTimeout(checkExpiry, Math.min(remaining, 86_400_000));
       else {
+        pendingFocus.current = { kind: 'transfer-expired' };
         setTransferCode(undefined);
         setTransferNotice('expired');
       }
@@ -126,6 +171,7 @@ export function FriendsDeviceRoster({ profileId, list, rename, revoke, publish, 
       if (!active) return;
       const remaining = expiresAtMs - Date.now();
       if (remaining <= 0) {
+        pendingFocus.current = { kind: 'roster-expired' };
         setRoster({ status: 'roster-expired' });
         setNameDraft(undefined);
         setRelayDevice(undefined);
@@ -150,6 +196,7 @@ export function FriendsDeviceRoster({ profileId, list, rename, revoke, publish, 
           result.devices.some(device => device.deviceId === draft.deviceId) ? draft : undefined);
         setTransferEntry(draft => result.status === 'ready' && result.transfer?.canAccept &&
           draft?.rosterHead === result.rosterHead ? draft : undefined);
+        setTransferCode(code => result.status === 'ready' && code?.rosterHead === result.rosterHead ? code : undefined);
         setRoster(result);
         if (result.status === 'ready') {
           checkExpiry(result.expiresAtMs);
@@ -171,7 +218,10 @@ export function FriendsDeviceRoster({ profileId, list, rename, revoke, publish, 
           }
         }
       } catch {
-        if (active && !document.hidden && document.hasFocus()) setRoster({ status: 'unavailable' });
+        if (active && !document.hidden && document.hasFocus()) {
+          setTransferCode(undefined);
+          setRoster({ status: 'unavailable' });
+        }
       }
     })();
     return () => {
@@ -251,6 +301,8 @@ export function FriendsDeviceRoster({ profileId, list, rename, revoke, publish, 
       setOpen(false);
       return;
     }
+    pendingFocus.current = reply.status === 'cancelled'
+      ? { kind: 'device-action', action: 'revoke', deviceId } : { kind: 'revoke-result' };
     if (reply.status !== 'cancelled') setNotice(reply.status);
     setRefresh(value => value + 1);
   }
@@ -339,14 +391,25 @@ export function FriendsDeviceRoster({ profileId, list, rename, revoke, publish, 
       return;
     }
     if (outcome.status === 'issued') {
-      if (outcome.expiresAtMs > Date.now()) setTransferCode(outcome);
-      else setTransferNotice('expired');
+      if (outcome.expiresAtMs > Date.now()) {
+        pendingFocus.current = { kind: 'transfer-code' };
+        setTransferCode({ ...outcome, rosterHead });
+      } else {
+        pendingFocus.current = { kind: 'transfer-expired' };
+        setTransferNotice('expired');
+      }
     }
     if (outcome.status === 'accepted') setTransferEntry(undefined);
-    if (outcome.status === 'accepted' || outcome.status === 'unavailable') setTransferNotice(outcome.status);
+    if (outcome.status === 'accepted' || outcome.status === 'unavailable') {
+      pendingFocus.current = { kind: 'transfer-result' };
+      setTransferNotice(outcome.status);
+    }
+    if (outcome.status === 'cancelled') pendingFocus.current = deviceId
+      ? { kind: 'device-action', action: 'transfer', deviceId } : { kind: 'transfer-input' };
     if (outcome.status !== 'cancelled') {
       setPublication(undefined);
       setCheckResult(undefined);
+      setRoster(undefined);
       setRefresh(value => value + 1);
     }
   }
@@ -369,11 +432,18 @@ export function FriendsDeviceRoster({ profileId, list, rename, revoke, publish, 
       return;
     }
     if (reply.status === 'invalid') {
+      pendingFocus.current = { kind: 'rename-input' };
       setNameNotice('invalid');
       return;
     }
-    if (reply.status === 'unavailable') setNameNotice('unavailable');
+    if (reply.status === 'unavailable') {
+      pendingFocus.current = { kind: 'rename-error' };
+      setNameNotice('unavailable');
+    } else pendingFocus.current = { kind: 'device-action', action: 'rename', deviceId: nameDraft.deviceId };
     setNameDraft(undefined);
+    // Discard the old action before requesting a fresh roster. Otherwise the
+    // pending focus can settle on a button that the new roster removes.
+    setRoster(undefined);
     setRefresh(value => value + 1);
   }
 
@@ -408,20 +478,20 @@ export function FriendsDeviceRoster({ profileId, list, rename, revoke, publish, 
     {open && <Modal title={t('Мои устройства Paw')} className="friends-device-roster" onClose={() => dismissRoster(true)}>
       {relayApplying && <p role="status">{t('Проверяем выбор Relay…')}</p>}
       <div className="friends-device-roster-body" hidden={relayApplying}>
-      {notice && <p role="status">{t(notice === 'revoked'
+      {notice && <p ref={revokeStatus} tabIndex={-1} role="status">{t(notice === 'revoked'
         ? 'Устройство отозвано в локальном реестре Paw.' : 'Не удалось отозвать устройство.')}</p>}
-      {transferNotice && <p role="status">{t(transferNotice === 'accepted' ? 'Это устройство теперь может обновлять реестр Paw.'
+      {transferNotice && <p ref={transferStatus} tabIndex={-1} role="status">{t(transferNotice === 'accepted' ? 'Это устройство теперь может обновлять реестр Paw.'
         : transferNotice === 'expired' ? 'Срок действия кода передачи реестра истёк.'
         : 'Не удалось передать право обновлять реестр. Проверьте код и текущую ревизию.')}</p>}
       {assignmentNotice && <p role="status">{t(assignmentNotice === 'assigned'
         ? 'Назначение устройства для статуса сохранено.' : 'Не удалось назначить устройство для статуса.')}</p>}
-      {nameNotice && <p role="status">{t(nameNotice === 'invalid' ? 'Проверьте имя устройства.' : 'Имя устройства не удалось сохранить.')}</p>}
+      {nameNotice && <p ref={renameStatus} tabIndex={-1} role="status">{t(nameNotice === 'invalid' ? 'Проверьте имя устройства.' : 'Имя устройства не удалось сохранить.')}</p>}
       {transferring ? <p role="status">{t('Ожидаем подтверждения передачи…')}</p>
         : pending ? <p role="status">{t('Ожидаем подтверждения отзыва…')}</p> : roster?.status === 'ready' ? <>
         <p>{t('Реестр устройств действует до')} <time dateTime={new Date(roster.expiresAtMs).toISOString()}>
           {new Date(roster.expiresAtMs).toLocaleString(language === 'ru' ? 'ru-RU' : 'en-US')}</time></p>
         {rename && <p>{t('Имена устройств видны только на этом компьютере.')}</p>}
-        <ul className="form-fields">
+        <ul ref={deviceList} tabIndex={-1} aria-label={t('Мои устройства Paw')} className="form-fields">
           {roster.devices.map(({ deviceId, current, name, activity }) => <li key={deviceId}>
             <strong>{name || t(current ? 'Это устройство' : 'Подтверждённое устройство')}</strong>
             {name && current && <> · {t('Это устройство')}</>}<br/>
@@ -464,14 +534,17 @@ export function FriendsDeviceRoster({ profileId, list, rename, revoke, publish, 
             {(rename || (!current && ((revoke && roster.canRevoke) || (issueTransfer && (roster.transfer?.canIssue ||
               roster.transfer?.retryTargetDeviceId === deviceId))))) && <div>
               {rename && nameDraft?.deviceId !== deviceId && <Button type="button" variant="quiet"
+                data-roster-action="rename" data-device-id={deviceId}
                 aria-label={`${t('Изменить имя устройства')} ${deviceId}`} disabled={savingName || publishing || checking || transferring}
                 onClick={() => {
                   setNameNotice(undefined);
                   setNameDraft({ deviceId, rosterHead: roster.rosterHead, name: name ?? '' });
                 }}>{t('Изменить имя устройства')}</Button>}
-              {!current && revoke && roster.canRevoke && <Button type="button" variant="quiet" disabled={savingName || publishing || checking || transferring} aria-label={`${t('Отозвать устройство')} ${deviceId}`}
+              {!current && revoke && roster.canRevoke && <Button type="button" variant="quiet" disabled={savingName || publishing || checking || transferring}
+                data-roster-action="revoke" data-device-id={deviceId} aria-label={`${t('Отозвать устройство')} ${deviceId}`}
                 onClick={() => void revokeDevice(deviceId)}>{t('Отозвать устройство')}</Button>}
               {!current && issueTransfer && (roster.transfer?.canIssue || roster.transfer?.retryTargetDeviceId === deviceId) && <Button type="button"
+                data-roster-action="transfer" data-device-id={deviceId}
                 variant="quiet" disabled={savingName || publishing || checking || transferring} aria-label={`${t(roster.transfer.fenced
                   ? 'Повторно показать код передачи' : 'Передать право обновлять реестр')} ${deviceId}`}
                 onClick={() => void transferWriter(deviceId)}>{t(roster.transfer.fenced ? 'Повторно показать код передачи'
@@ -481,7 +554,7 @@ export function FriendsDeviceRoster({ profileId, list, rename, revoke, publish, 
               event.preventDefault();
               void saveName();
             }}>
-              <label>{t('Имя устройства')}<input type="text" maxLength={64} autoComplete="off" value={nameDraft.name}
+              <label>{t('Имя устройства')}<input ref={renameInput} type="text" maxLength={64} autoComplete="off" value={nameDraft.name}
                 disabled={savingName} onChange={event => setNameDraft({ ...nameDraft, name: event.target.value })}/></label>
               <div>
                 <Button type="submit" variant="primary" disabled={savingName || publishing || checking || transferring}>{t('Сохранить')}</Button>
@@ -495,7 +568,7 @@ export function FriendsDeviceRoster({ profileId, list, rename, revoke, publish, 
         {roster.transfer?.fenced && !transferCode && <p role="status">{t('Передача начата. Это устройство больше не обновляет реестр.')}</p>}
         {transferCode && <div className="form-fields">
           <p>{t('Передайте код выбранному устройству и сравните код сверки.')}</p>
-          <label>{t('Код передачи реестра')}<textarea rows={3} readOnly spellCheck={false} value={transferCode.code}
+          <label>{t('Код передачи реестра')}<textarea ref={transferCodeInput} rows={3} readOnly spellCheck={false} value={transferCode.code}
             onFocus={event => event.currentTarget.select()}/></label>
           <label>{t('Код сверки устройств')}<textarea rows={2} readOnly spellCheck={false} value={transferCode.fingerprint.match(/.{8}/g)?.join(' ') ?? transferCode.fingerprint}
             onFocus={event => event.currentTarget.select()}/></label>
@@ -504,7 +577,7 @@ export function FriendsDeviceRoster({ profileId, list, rename, revoke, publish, 
           event.preventDefault();
           void transferWriter();
         }}>
-          <label>{t('Код передачи реестра')}<textarea rows={3} maxLength={12288} spellCheck={false}
+          <label>{t('Код передачи реестра')}<textarea ref={transferInput} rows={3} maxLength={12288} spellCheck={false}
             value={transferEntry?.rosterHead === roster.rosterHead ? transferEntry.text : ''} disabled={transferring}
             onChange={event => setTransferEntry({ rosterHead: roster.rosterHead, text: event.target.value })}/></label>
           <Button type="submit" variant="quiet" disabled={transferEntry?.rosterHead !== roster.rosterHead ||
@@ -512,7 +585,7 @@ export function FriendsDeviceRoster({ profileId, list, rename, revoke, publish, 
             {t('Проверить код передачи')}</Button>
         </form>}
         {(publishing || publication) && <p role="status">{publicationMessage()}</p>}
-      </> : <p role="status">{t(roster?.status === 'roster-expired' ? 'Срок действия реестра устройств истёк.'
+      </> : <p ref={rosterStatus} tabIndex={-1} role="status">{t(roster?.status === 'roster-expired' ? 'Срок действия реестра устройств истёк.'
         : roster ? 'Реестр устройств Paw недоступен.' : 'Загружаем список устройств…')}</p>}
       {!pending && refreshRoster && roster && <Button type="button" variant="quiet" disabled={savingName || checking || publishing || transferring}
         onClick={() => void checkRoster()}>{t('Проверить реестр на моих Relay')}</Button>}

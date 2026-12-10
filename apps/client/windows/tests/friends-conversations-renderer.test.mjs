@@ -90,6 +90,8 @@ const button = label => [...(profile()?.querySelectorAll('button') ?? [])]
       && element.getAttribute('aria-disabled') !== 'true';
   });
 const shown = text => (profile()?.textContent ?? '').includes(text);
+const focusedStatus = text => [...(profile()?.querySelectorAll('p[role="status"][tabindex="-1"]') ?? [])]
+  .some(element => element.textContent.includes(text) && document.activeElement === element);
 const ready = (peers, nextCursor = null) => ({ status:'ready', peers, nextCursor });
 const history = (id, text, nextCursor = null) => ({ status:'ready', nextCursor,
   items: [{ messageId:id.repeat(64), text, sequence:1 }] });
@@ -377,6 +379,7 @@ async function run() {
   (await request(ownDeviceReads, 2, [profileId])).resolve(deviceRoster);
   const revokeButton = await until(() => button('Отозвать устройство'), 'Device revoke action did not appear');
   check(revokeButton.getAttribute('aria-label').includes(linkedDevice), 'Revoke button could target this device');
+  revokeButton.focus();
   revokeButton.click();
   const revoking = await request(ownDeviceRevokes, 0, [profileId, linkedDevice, deviceRoster.rosterHead]);
   for (const listener of listeners) listener();
@@ -387,6 +390,8 @@ async function run() {
     devices:[{ deviceId:selfDevice, current:true }] });
   await until(() => shown('Устройство отозвано в локальном реестре Paw.') && !button('Отозвать устройство'),
     'Verified roster was not refreshed after local revocation');
+  check(focusedStatus('Устройство отозвано в локальном реестре Paw.'),
+    'Device revocation left keyboard focus on a removed action');
   await click('Обновить реестр на моих Relay');
   (await request(ownDevicePublications, 0, [profileId, '5'.repeat(64)])).resolve({
     status:'checked', accepted:2, pending:1, quarantined:1,
@@ -424,17 +429,21 @@ async function run() {
     !button('Обновить реестр на моих Relay') &&
     [...transferDialog().querySelectorAll('button')].filter(item => item.textContent.trim() === 'Повторно показать код передачи').length === 1,
     'Fenced writer exposed another transfer or a superseded author action');
+  showAgain.focus();
   showAgain.click();
   (await request(rosterTransferIssues, 1, [profileId, linkedDevice, deviceRoster.rosterHead])).resolve({
     ...transferResult, expiresAtMs:Date.now() + 1000,
   });
   (await request(ownDeviceReads, 7, [profileId])).resolve(fencedRoster);
   const transferOutput = await until(() => transferDialog()?.querySelector('textarea[readonly]'), 'Transfer code was not shown');
+  check(document.activeElement === transferOutput, 'Issued transfer code did not receive keyboard focus');
   check(transferOutput.value === transferResult.code && [...transferDialog().querySelectorAll('textarea[readonly]')][1].value
     .replace(/ /g, '') === transferResult.fingerprint, 'Issued code and exact fingerprint did not render together');
   await until(() => shown('Срок действия кода передачи реестра истёк.') &&
     !transferDialog()?.querySelector('textarea[readonly]') && !!button('Повторно показать код передачи'),
     'Expiry left the transfer code visible or removed the fenced writer recovery action');
+  check(focusedStatus('Срок действия кода передачи реестра истёк.'),
+    'Expired transfer code left focus on a removed secret field');
   window.dispatchEvent(new Event('blur'));
   await until(() => !transferDialog() && !document.querySelector('textarea[readonly]'), 'Blur left the transfer code visible');
 
@@ -443,16 +452,21 @@ async function run() {
   const transferInput = await until(() => transferDialog()?.querySelector('textarea:not([readonly])'), 'Linked reader cannot enter a transfer code');
   Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(transferInput, transferResult.code);
   transferInput.dispatchEvent(new Event('input', { bubbles:true }));
+  transferInput.focus();
   await click('Проверить код передачи');
   (await request(rosterTransferAccepts, 0, [profileId, transferResult.code])).resolve({ status:'cancelled' });
   await until(() => transferDialog()?.querySelector('textarea:not([readonly])')?.value === transferResult.code && button('Проверить код передачи'),
     'Cancelling native confirmation discarded the pasted transfer code');
+  check(document.activeElement === transferDialog()?.querySelector('textarea:not([readonly])'),
+    'Cancelled writer transfer did not return focus to the entered code');
   await click('Проверить код передачи');
   (await request(rosterTransferAccepts, 1, [profileId, transferResult.code])).resolve({ status:'accepted' });
   (await request(ownDeviceReads, 9, [profileId])).resolve({ ...deviceRoster, rosterHead:'7'.repeat(64),
     transfer:{ canIssue:false, canAccept:false, fenced:false, retryTargetDeviceId:null } });
   await until(() => shown('Это устройство теперь может обновлять реестр Paw.') && button('Отозвать устройство'),
     'Accepted authority did not expose current author actions');
+  check(focusedStatus('Это устройство теперь может обновлять реестр Paw.'),
+    'Accepted writer transfer left keyboard focus on a removed action');
   transferDialog().dispatchEvent(new Event('cancel', { cancelable:true }));
   await until(() => !transferDialog(), 'Transfer roster did not close');
 
@@ -477,15 +491,89 @@ async function run() {
   check(renderedRow(selfDevice).includes('Paw открыт на этом устройстве') && renderedRow(linkedDevice).includes('Активность неизвестна') &&
     !renderedRow(linkedDevice).includes('Paw открыт на этом устройстве'), 'Remote activity was inferred from roster membership');
   await enterName('Hotel laptop');
-  (await request(deviceNameEdits, 0, [profileId, linkedDevice, namesRoster.rosterHead, 'Hotel laptop'])).resolve({ status:'saved' });
+  (await request(deviceNameEdits, 0, [profileId, linkedDevice, namesRoster.rosterHead, 'Hotel laptop'])).resolve({ status:'invalid' });
+  await until(() => shown('Проверьте имя устройства.'), 'Invalid device name was not announced');
+  check(document.activeElement === transferDialog()?.querySelector('input[type=text]'),
+    'Invalid device name did not return keyboard focus to the editable field');
+  await click('Сохранить');
+  (await request(deviceNameEdits, 1, [profileId, linkedDevice, namesRoster.rosterHead, 'Hotel laptop'])).resolve({ status:'saved' });
   (await request(ownDeviceReads, 11, [profileId])).resolve({ ...namesRoster, devices:[namesRoster.devices[0],
     { ...namesRoster.devices[1], name:'Hotel laptop' }] });
   await until(() => shown('Hotel laptop') && !shown('Travel Paw'), 'Saved private name was not reread');
+  check(document.activeElement === renameAction(), 'Saving a device name did not restore its edit action');
   await enterName('Dismissed name');
-  const lateName = await request(deviceNameEdits, 1, [profileId, linkedDevice, namesRoster.rosterHead, 'Dismissed name']);
+  const lateName = await request(deviceNameEdits, 2, [profileId, linkedDevice, namesRoster.rosterHead, 'Dismissed name']);
   window.dispatchEvent(new Event('blur'));
   lateName.resolve({ status:'saved' });
   await until(() => !transferDialog() && !shown('Hotel laptop') && !shown('Dismissed name'), 'Blur left a private device name or late reply visible');
+  await click('Мои устройства Paw');
+  (await request(ownDeviceReads, 12, [profileId])).resolve(namesRoster);
+  await until(renameAction, 'Linked-device rename action did not return after reopening roster');
+  await enterName('Disappeared device');
+  (await request(deviceNameEdits, 3, [profileId, linkedDevice, namesRoster.rosterHead, 'Disappeared device'])).resolve({ status:'saved' });
+  const removedDeviceRead = await request(ownDeviceReads, 13, [profileId]);
+  check(!renameAction(), 'Rename success retained the stale device action while the fresh roster was pending');
+  removedDeviceRead.resolve({ ...namesRoster, devices:[namesRoster.devices[0]] });
+  const refreshedDeviceList = await until(() => transferDialog()?.querySelector('ul[aria-label="Мои устройства Paw"]') &&
+    !shown('Travel Paw') && !shown('Disappeared device') && !renameAction() && transferDialog().querySelector('ul[aria-label="Мои устройства Paw"]'),
+    'Fresh roster did not remove the renamed device');
+  check(document.activeElement === refreshedDeviceList,
+    'Rename success did not move focus to the refreshed list after its target disappeared');
+  transferDialog().dispatchEvent(new Event('cancel', { cancelable:true }));
+  await until(() => !transferDialog(), 'Removed-device roster did not close');
+
+  await click('Мои устройства Paw');
+  (await request(ownDeviceReads, 14, [profileId])).resolve(namesRoster);
+  const cancelledRevokeAction = await until(() => button('Отозвать устройство'), 'Revoke cancellation action did not appear');
+  cancelledRevokeAction.focus();
+  cancelledRevokeAction.click();
+  (await request(ownDeviceRevokes, 1, [profileId, linkedDevice, namesRoster.rosterHead])).resolve({ status:'cancelled' });
+  const cancelledRevokeRefresh = await request(ownDeviceReads, 15, [profileId]);
+  check(focusedStatus('Загружаем список устройств…'),
+    'Cancelled revoke left focus detached while the fresh roster was pending');
+  cancelledRevokeRefresh.resolve({ ...namesRoster, devices:[namesRoster.devices[0]] });
+  const cancelledRevokeList = await until(() => transferDialog()?.querySelector('ul[aria-label="Мои устройства Paw"]') &&
+    !button('Отозвать устройство') && transferDialog().querySelector('ul[aria-label="Мои устройства Paw"]'),
+    'Cancelled revoke did not load the changed roster');
+  check(document.activeElement === cancelledRevokeList,
+    'Cancelled revoke did not focus the refreshed list when its action disappeared');
+  transferDialog().dispatchEvent(new Event('cancel', { cancelable:true }));
+  await until(() => !transferDialog(), 'Cancelled-revoke roster did not close');
+
+  await click('Мои устройства Paw');
+  (await request(ownDeviceReads, 16, [profileId])).resolve(writableRoster);
+  await click('Передать право обновлять реестр');
+  (await request(rosterTransferIssues, 2, [profileId, linkedDevice, writableRoster.rosterHead])).resolve(transferResult);
+  const unavailableTransferRefresh = await request(ownDeviceReads, 17, [profileId]);
+  check(focusedStatus('Загружаем список устройств…') && !transferDialog()?.querySelector('textarea[readonly]'),
+    'Issued transfer code appeared against a stale roster or left focus detached during refresh');
+  unavailableTransferRefresh.resolve({ status:'unavailable' });
+  await until(() => shown('Реестр устройств Paw недоступен.'), 'Invalid transfer refresh did not show roster error');
+  check(focusedStatus('Реестр устройств Paw недоступен.') && !transferDialog()?.querySelector('textarea[readonly]'),
+    'Invalid transfer refresh left the code visible or focus outside the current status');
+  transferDialog().dispatchEvent(new Event('cancel', { cancelable:true }));
+  await until(() => !transferDialog(), 'Unavailable-transfer roster did not close');
+
+  await click('Мои устройства Paw');
+  const expiringRelayRoster = { ...deviceRoster, rosterHead:'8'.repeat(64), expiresAtMs:Date.now() + 1000 };
+  (await request(ownDeviceReads, 18, [profileId])).resolve(expiringRelayRoster);
+  await click('Relay для синхронизации устройства');
+  (await request(ownRelayChoices, 5, [profileId, linkedDevice, expiringRelayRoster.rosterHead, null])).resolve(ownRelayPage);
+  const expiryRelayChoice = await until(() => button('Выбрать Relay'), 'Expiring roster did not show Relay choice');
+  expiryRelayChoice.focus();
+  expiryRelayChoice.click();
+  const expiryRelayApply = await request(ownRelayActions, 2, ['choice-one']);
+  await until(() => transferDialog()?.querySelector('.friends-device-roster-body')?.hidden &&
+    transferDialog()?.textContent.includes('Срок действия реестра устройств истёк.'),
+    'Roster expiry did not occur during the pending Relay choice');
+  check(!focusedStatus('Срок действия реестра устройств истёк.'),
+    'Roster expiry focused a status hidden behind native Relay confirmation');
+  expiryRelayApply.resolve({ status:'selected' });
+  await until(() => !transferDialog()?.querySelector('.friends-device-roster-body')?.hidden &&
+    focusedStatus('Срок действия реестра устройств истёк.'),
+    'Roster expiry did not restore focus to visible status after Relay confirmation');
+  transferDialog().dispatchEvent(new Event('cancel', { cancelable:true }));
+  await until(() => !transferDialog(), 'Expired Relay-choice roster did not close');
   delete window.desktop.listFriendsOwnDevices;
   delete window.desktop.renameFriendsOwnDevice;
   delete window.desktop.revokeFriendsOwnDevice;
