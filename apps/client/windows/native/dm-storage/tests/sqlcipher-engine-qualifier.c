@@ -122,6 +122,11 @@ static void qualify_wal(bool encrypted) {
   put(db, "INSERT INTO messages_fts(body) VALUES(?)", marker);
   sql(db, "PRAGMA wal_checkpoint(TRUNCATE)");
   put(db, "INSERT INTO messages(body) VALUES(?)", marker);
+  if (!encrypted) {
+    need(contains("plain-wal.db"), "plaintext WAL control DB marker");
+    need(contains("plain-wal.db-wal"), "plaintext WAL control live journal marker");
+    puts("PASS named plaintext WAL controls: DB and live WAL contain marker");
+  }
   scan(encrypted ? "cipher-wal" : "plain-wal", !encrypted);
   need(number(db, "SELECT count(*) FROM messages_fts WHERE messages_fts MATCH '\xD1\x91\xD0\xB6\xD0\xB8\xD0\xBA'") == 1,
        "Unicode FTS5 search");
@@ -149,6 +154,11 @@ static void qualify_rollback(bool encrypted) {
   need(number(db, "PRAGMA synchronous") == 3, "rollback synchronous EXTRA");
   put(db, "INSERT INTO items(slot,body) VALUES(1,?)", marker);
   sql(db, "BEGIN IMMEDIATE; UPDATE items SET body='temporary',slot=2 WHERE id=1");
+  if (!encrypted) {
+    need(contains("plain-rollback.db"), "plaintext rollback control DB marker");
+    need(contains("plain-rollback.db-journal"), "plaintext rollback control live journal marker");
+    puts("PASS named plaintext rollback controls: DB and live journal contain marker");
+  }
   scan(encrypted ? "cipher-rollback" : "plain-rollback", !encrypted);
   sql(db, "ROLLBACK");
   need(number(db, "SELECT count(*) FROM items WHERE slot=1") == 1, "rollback original row");
