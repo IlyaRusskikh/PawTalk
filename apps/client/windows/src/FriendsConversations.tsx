@@ -18,6 +18,7 @@ import { FriendsPeerProfileDialog, type FriendsPeerProfileAccess } from './Frien
 import { FriendsRelationshipDialog, type FriendsRelationshipAccess, type RelationshipAction } from './FriendsRelationshipDialog';
 import { FriendsTypingIndicator, useFriendsTyping, type FriendsTypingAccess } from './FriendsTyping';
 import { FriendsSharedPinList, useFriendsSharedPins } from './FriendsSharedPins';
+import { shortFriendsId } from './friendsDisplayId';
 import { t } from './i18n';
 import { MessageText } from './MessageText';
 import { Modal } from './Modal';
@@ -2747,7 +2748,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
           {view.peers.map(peerId => <li key={peerId}>
             <Button type="button" aria-disabled={view.status === 'loading' || undefined} onClick={() => void load({
               kind: 'history', peerId, items: [], cursor: null, status: 'loading',
-            })}>{peerId}</Button>
+            })} title={peerId} aria-label={peerId}>{shortFriendsId(peerId)}</Button>
           </li>)}
         </ul>}
         {view.kind !== 'list' && <>

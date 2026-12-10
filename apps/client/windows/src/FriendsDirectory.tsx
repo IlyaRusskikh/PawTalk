@@ -2,6 +2,7 @@ import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type 
 import { Avatar } from './Avatar';
 import { Icon } from './Controls';
 import { FriendsDeliveryIcon } from './FriendsMessageDelivery';
+import { shortFriendsId } from './friendsDisplayId';
 import { t, useLanguage } from './i18n';
 import { Button } from './ui/Button';
 
@@ -346,7 +347,6 @@ export function FriendsDirectory({ kind, list, onClear, onChanged, onOpen, unrea
         const unreadBadge = countId && <span id={countId} className="friends-directory-unread" role="img"
           aria-label={t('Непрочитанных сообщений: {0}', unread)}>{unread > 99 ? '99+' : unread}</span>;
         if (kind === 'friends' && onOpen) {
-          const nameId = id + '-name-' + row.peerId;
           const preview = 'preview' in row ? row.preview : undefined;
           const date = preview?.atMs === undefined ? undefined : new Date(preview.atMs);
           const timestamp = date && !Number.isNaN(date.getTime()) ? date : undefined;
@@ -355,15 +355,17 @@ export function FriendsDirectory({ kind, list, onClear, onChanged, onOpen, unrea
           const description = [bodyId, timeId, favoriteId, countId].filter(Boolean).join(' ') || undefined;
           return <li key={row.peerId}>
             <Button type="button" className="friends-directory-conversation" disabled={loadingMore}
-              aria-labelledby={nameId} aria-describedby={description} data-friends-conversation
+              aria-label={alias ? alias + ', ' + row.peerId : row.peerId}
+              aria-describedby={description} data-friends-conversation
               onClick={() => onOpen(row.peerId)}>
-              <Avatar name={alias || row.peerId}/>
-              <bdi id={nameId} dir={alias ? 'auto' : 'ltr'} title={alias || row.peerId}
-                className={alias ? 'friends-directory-name friends-directory-alias' : 'friends-directory-name'}>{alias || row.peerId}</bdi>
+              <Avatar name={alias || shortFriendsId(row.peerId)}/>
+              <bdi dir={alias ? 'auto' : 'ltr'} title={alias || row.peerId}
+                className={alias ? 'friends-directory-name friends-directory-alias' : 'friends-directory-name'}>{alias || shortFriendsId(row.peerId)}</bdi>
               {preview ? <span id={bodyId} className="friends-directory-preview">
                 {preview.deliveryStatus && <FriendsDeliveryIcon status={preview.deliveryStatus} waitingForDevices={preview.waitingForDevices}/>}
                 <bdi dir="auto">{preview.text || t('Сообщение')}</bdi>
-              </span> : alias && <bdi id={bodyId} dir="ltr" title={row.peerId} className="friends-directory-profile">{row.peerId}</bdi>}
+              </span> : alias && <bdi id={bodyId} dir="ltr" title={row.peerId}
+                className="friends-directory-profile">{shortFriendsId(row.peerId)}</bdi>}
               {favoriteBadge}
               {timestamp && <time id={timeId} className="friends-directory-time" dateTime={timestamp.toISOString()}
                 title={timestamp.toLocaleString(language)}>{timestamp.toDateString() === new Date(now).toDateString()

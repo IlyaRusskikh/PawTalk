@@ -37,6 +37,7 @@ import '/src/interface.css';
 const profileId = 'a'.repeat(64);
 const peerId = 'b'.repeat(64);
 const secondPeer = 'c'.repeat(64);
+const shortId = id => /^[0-9a-f]{64}$/.test(id) ? id.slice(0, 8) + '…' + id.slice(-8) : id;
 const listCursor = 'list-page-token';
 const historyCursor = 'history-page-token';
 const lists = [];
@@ -53,6 +54,7 @@ const searches = [];
 const hiddenActions = [];
 const removals = [];
 const clipboardCopies = [];
+const profileCopies = [];
 let clipboardUnavailable = false;
 const directoryListeners = new Set();
 const initializations = [];
@@ -64,6 +66,7 @@ window.desktop = {
   getLanguage: async () => 'ru',
   getFriendsIdentity: async () => ({ profileId }),
   createFriendsIdentity: () => { throw new Error('Unexpected profile creation'); },
+  copyFriendsProfileId: async id => { profileCopies.push(id); },
   copyChatText() { throw new Error('Paw messages must use the foreground-bound clipboard bridge'); },
   copyFriendsMessageText: async text => {
     clipboardCopies.push(text);
@@ -81,8 +84,11 @@ const labels = { open:'Личные диалоги', more:'Показать ещ
   close:'Закрыть', retry:'Повторить', setup:'Создать хранилище' };
 const profile = () => document.querySelector('.home-friends-profile');
 const button = label => [...(profile()?.querySelectorAll('button') ?? [])]
-  .find(element => (element.querySelector('.friends-directory-name') ?? element).textContent.trim() === label && !element.disabled
-    && element.getAttribute('aria-disabled') !== 'true');
+  .find(element => {
+    const text = (element.querySelector('.friends-directory-name') ?? element).textContent.trim();
+    return (text === label || shortId(text) === label || text === shortId(label)) && !element.disabled
+      && element.getAttribute('aria-disabled') !== 'true';
+  });
 const shown = text => (profile()?.textContent ?? '').includes(text);
 const ready = (peers, nextCursor = null) => ({ status:'ready', peers, nextCursor });
 const history = (id, text, nextCursor = null) => ({ status:'ready', nextCursor,
@@ -126,7 +132,10 @@ async function run() {
   await openPeers(0,[peerId],listCursor);
   await click(labels.more);
   (await request(lists,1,[listCursor])).resolve(ready([secondPeer]));
-  await until(() => button(peerId) && button(secondPeer), 'IDs or prior list page lost');
+  await until(() => button(shortId(peerId)) && button(shortId(secondPeer)), 'IDs or prior list page lost');
+  check(button(shortId(peerId)).textContent.trim() === shortId(peerId) &&
+    button(shortId(peerId)).title === peerId && button(shortId(peerId)).getAttribute('aria-label') === peerId,
+  'Archive displayed a full ID or lost its exact accessible/copyable identity');
   await click(peerId);
   (await request(reads,0,[peerId,null])).resolve({ status:'busy' });
   await click(labels.retry);
@@ -138,7 +147,7 @@ async function run() {
   await until(() => shown('Synthetic older message') && shown('Synthetic newest message'), 'History paging lost messages');
   await click(labels.back);
   (await request(lists,2,[null])).resolve(ready([peerId]));
-  await until(() => button(peerId) && !shown('Synthetic newest message'), 'Back did not return to private list');
+  await until(() => button(shortId(peerId)) && !shown('Synthetic newest message'), 'Back did not return to private list');
 
   await click(peerId);
   (await request(reads,3,[peerId,null])).resolve(history('f','Synthetic visible before IPC clear'));
@@ -171,7 +180,7 @@ async function run() {
   await click(peerId);
   const closedRead = await request(reads,6,[peerId,null]);
   await click(labels.close);
-  await until(() => button(labels.open) === document.activeElement && !shown(peerId), 'Close retained the view or lost entry focus');
+  await until(() => button(labels.open) === document.activeElement && !shown(shortId(peerId)) && !shown(peerId), 'Close retained the view or lost entry focus');
   closedRead.resolve(history('f','Synthetic late closed response'));
   await delay(50);
   check(!shown('Synthetic late closed response') && button(labels.open)?.getAttribute('aria-expanded') === 'false',
@@ -184,7 +193,7 @@ async function run() {
   await click(labels.more);
   (await request(reads,8,[peerId,historyCursor])).resolve({ status:'unavailable' });
   await until(() => shown('Локальная история недоступна.') && !shown('Synthetic text before terminal failure')
-    && !shown(peerId), 'Terminal failure retained private data or lacked status');
+    && !shown(shortId(peerId)) && !shown(peerId), 'Terminal failure retained private data or lacked status');
   check(!shown(labels.setup) && initializations.length === 0, 'Generic unavailable offered or started storage setup');
   await click(labels.retry);
   (await request(lists,7,[null])).resolve(ready([]));
@@ -200,7 +209,7 @@ async function run() {
   check(lists.length === 9, 'The list reloaded before storage setup finished');
   setup.resolve({ status:'initialized' });
   (await request(lists,9,[null])).resolve(ready([secondPeer]));
-  await until(() => button(secondPeer) && !shown(labels.setup), 'Successful setup did not load the list');
+  await until(() => button(shortId(secondPeer)) && !shown(labels.setup), 'Successful setup did not load the list');
 
   await click(labels.close);
   await click(labels.open);
@@ -211,7 +220,7 @@ async function run() {
   await until(() => button(labels.open)?.getAttribute('aria-expanded') === 'false', 'IPC clear retained setup');
   clearedSetup.resolve({ status:'initialized' });
   await delay(50);
-  check(lists.length === 11 && initializations.length === 2 && !shown(secondPeer) && !shown(labels.setup)
+  check(lists.length === 11 && initializations.length === 2 && !shown(shortId(secondPeer)) && !shown(secondPeer) && !shown(labels.setup)
     && button(labels.open)?.getAttribute('aria-expanded') === 'false', 'Late setup completion reloaded or reopened history');
   window.desktop.listFriendsContacts = () => { throw new Error('Unexpected contact list'); };
   window.desktop.listFriendsRequests = cursor => deferred(requests, [cursor]);
@@ -229,7 +238,7 @@ async function run() {
   await until(() => shown(peerId) && shown('Входящий запрос'), 'Pending request did not appear');
   check(!shown('Private request injection') && !button('Изменить псевдоним'), 'Requests revealed a private alias');
   check(!profile()?.querySelector('.friends-directory-unread'), 'Requests revealed a private unread count');
-  await until(() => !shown(peerId) && shown('Активных запросов пока нет.'), 'Expired request stayed visible');
+  await until(() => !shown(peerId) && !shown(shortId(peerId)) && shown('Активных запросов пока нет.'), 'Expired request stayed visible');
   window.dispatchEvent(new Event('blur'));
   await click('Обновить список');
   const late = await request(requests, 2, [null]);
@@ -238,7 +247,7 @@ async function run() {
     status: 'ready', rows: [{ peerId: secondPeer, direction: 'outgoing', expiresAtMs: Date.now() + 60_000 }], nextCursor: null,
   });
   await until(() => button('Обновить список'), 'Directory invalidation did not clear the view');
-  check(!shown(secondPeer), 'An invalidated directory response appeared');
+  check(!shown(secondPeer) && !shown(shortId(secondPeer)), 'An invalidated directory response appeared');
 
   window.desktop.listFriendsContacts = (...args) => deferred(contacts, args);
   window.desktop.openFriendsConversation = (...args) => deferred(opens, args);
@@ -259,7 +268,7 @@ async function run() {
   initialResume.resolve({ status:'none' });
   (await request(contacts, 0, [null])).resolve({ status:'ready',
     rows:[{ peerId }, { peerId:secondPeer, alias:'Second contact' }], nextCursor:null });
-  const firstRow = await until(() => button(peerId), 'Missing first conversation');
+  const firstRow = await until(() => button(shortId(peerId)), 'Missing first conversation');
   const secondRow = await until(() => button('Second contact'), 'Missing another conversation');
   const navigation = (row, key, options = {}) => row.dispatchEvent(new KeyboardEvent('keydown', {
     key, bubbles:true, cancelable:true, ...options,
@@ -279,11 +288,23 @@ async function run() {
     'Conversation did not receive heading focus or left the archive button visible');
   await click('Друзья');
   (await request(contacts, 1, [null])).resolve(directoryPage(peerId));
-  await until(() => button(peerId) && !shown('Входящие сообщения'), 'Back did not restore the Friends list');
+  await until(() => button(shortId(peerId)) && !shown('Входящие сообщения'), 'Back did not restore the Friends list');
   check(resumes.length === 1, 'Returning to the list unexpectedly resumed history');
 
   showPage('profile');
   await until(() => shown('Личный профиль PawTalk'), 'Profile navigation did not leave Friends');
+  const ownShort = await until(() => profile().querySelector('code[title="' + profileId + '"]'),
+    'Own profile did not show a short ID with the exact full identity');
+  const ownFull = profile().querySelector('details input[readonly]');
+  check(ownShort.textContent === shortId(profileId) &&
+    ownFull?.value === profileId && !ownFull.closest('details').open,
+  'Own profile shortened or hid the canonical copy value incorrectly');
+  await click('Скопировать ID профиля');
+  await until(() => profileCopies.length === 1 && profileCopies[0] === profileId,
+    'Copying the shortened own ID lost the full cryptographic ID');
+  ownFull.closest('details').querySelector('summary').click();
+  check(ownFull.closest('details').open && ownFull.value === profileId,
+    'Keyboard-accessible full ID disclosure did not reveal the canonical value');
   const ownDeviceReads = [], ownDeviceRevokes = [], ownDevicePublications = [], ownDeviceChecks = [];
   const rosterTransferIssues = [], rosterTransferAccepts = [], deviceNameEdits = [];
   const ownRelayChoices = [], ownRelayActions = [];
@@ -305,7 +326,8 @@ async function run() {
     devices:[{ deviceId:selfDevice, current:true }, { deviceId:linkedDevice, current:false }] };
   (await request(ownDeviceReads, 0, [profileId])).resolve(deviceRoster);
   await until(() => rosterDialog.textContent.includes(linkedDevice), 'Checked linked device was missing');
-  check(rosterDialog.textContent.includes(selfDevice) && rosterDialog.textContent.includes('Это устройство'), 'Local device is not recognizable');
+  check(rosterDialog.textContent.includes(selfDevice) && rosterDialog.textContent.includes('Это устройство'),
+    'Local device is not recognizable or the linked device lost its exact ID');
   check(rosterDialog.querySelectorAll('button[aria-label^="Relay для синхронизации устройства"]').length === 1,
     'Only the other verified device should expose its Relay preference');
   await click('Relay для синхронизации устройства');
@@ -350,7 +372,7 @@ async function run() {
   const lateRoster = await request(ownDeviceReads, 1, [profileId]);
   window.dispatchEvent(new Event('blur'));
   lateRoster.resolve(deviceRoster);
-  await until(() => !document.querySelector('dialog.friends-device-roster') && !shown(linkedDevice), 'Privacy loss left the device roster visible');
+  await until(() => !document.querySelector('dialog.friends-device-roster') && !shown(shortId(linkedDevice)) && !shown(linkedDevice), 'Privacy loss left the device roster visible');
   await click('Мои устройства Paw');
   (await request(ownDeviceReads, 2, [profileId])).resolve(deviceRoster);
   const revokeButton = await until(() => button('Отозвать устройство'), 'Device revoke action did not appear');
@@ -359,7 +381,7 @@ async function run() {
   const revoking = await request(ownDeviceRevokes, 0, [profileId, linkedDevice, deviceRoster.rosterHead]);
   for (const listener of listeners) listener();
   await until(() => shown('Ожидаем подтверждения отзыва…'), 'Roster stayed visible during native revocation confirmation');
-  check(!shown(linkedDevice), 'Device ID remained visible during native confirmation');
+  check(!shown(shortId(linkedDevice)) && !shown(linkedDevice), 'Device ID remained visible during native confirmation');
   revoking.resolve({ status:'revoked' });
   (await request(ownDeviceReads, 3, [profileId])).resolve({ ...deviceRoster, rosterHead:'5'.repeat(64),
     devices:[{ deviceId:selfDevice, current:true }] });
@@ -390,7 +412,7 @@ async function run() {
   await click('Передать право обновлять реестр');
   const lateTransfer = await request(rosterTransferIssues, 0, [profileId, linkedDevice, deviceRoster.rosterHead]);
   for (const listener of listeners) listener();
-  await until(() => shown('Ожидаем подтверждения передачи…') && !shown(linkedDevice), 'Transfer exposed roster during native confirmation');
+  await until(() => shown('Ожидаем подтверждения передачи…') && !shown(shortId(linkedDevice)) && !shown(linkedDevice), 'Transfer exposed roster during native confirmation');
   transferDialog().dispatchEvent(new Event('cancel', { cancelable:true }));
   lateTransfer.resolve(transferResult);
   await until(() => !transferDialog(), 'Late handoff response reopened a dismissed dialog');
@@ -749,7 +771,10 @@ async function run() {
   async function enterConfirmed(alias) {
     await enterFriends([{ peerId, ...(alias === undefined ? {} : { alias }) }]);
     const choice = alias ?? peerId;
-    await until(() => button(choice) && shown(peerId), 'Confirmed list did not show the alias and full public ID');
+    await until(() => button(choice) && shown(shortId(peerId)), 'Confirmed list did not show the alias and short public ID');
+    check([...profile().querySelectorAll('.friends-directory-conversation')]
+      .some(item => item.getAttribute('aria-label') === (alias ? alias + ', ' + peerId : peerId) &&
+        item.textContent.includes(shortId(peerId))), 'Directory lost the exact ID behind its short display');
     const openIndex = opens.length;
     await click(choice);
     (await request(opens, openIndex, [peerId, null])).resolve({
@@ -871,8 +896,8 @@ async function run() {
     { peerId:'9'.repeat(64), alias:wideAlias, favorite:true, unread:103, preview }]);
   const badge = await until(unreadBadge, 'Confirmed Friends unread count was not visible');
   check(badge.textContent.trim() === '3' && badge.getAttribute('aria-label') === 'Непрочитанных сообщений: 3'
-    && profile().querySelectorAll('.friends-directory-unread').length === 2 && button(secondPeer) &&
-    !button(secondPeer)?.querySelector('.friends-directory-unread'), 'Unread badge was missing, inaccessible, or shown for zero');
+    && profile().querySelectorAll('.friends-directory-unread').length === 2 && button(shortId(secondPeer)) &&
+    !button(shortId(secondPeer))?.querySelector('.friends-directory-unread'), 'Unread badge was missing, inaccessible, or shown for zero');
   const wideRow = button(wideAlias);
   const name = wideRow.querySelector('.friends-directory-name');
   const body = wideRow.querySelector('.friends-directory-preview');
@@ -880,7 +905,7 @@ async function run() {
   const timestamp = wideRow.querySelector('time');
   const unread = wideRow.querySelector('.friends-directory-unread');
   const favorite = wideRow.querySelector('.friends-directory-favorite');
-  check(wideRow.getAttribute('aria-labelledby') === name.id &&
+  check(wideRow.getAttribute('aria-label') === wideAlias + ', ' + '9'.repeat(64) &&
     wideRow.getAttribute('aria-describedby').split(' ').join(',') === [body.id, timestamp.id, favorite.id, unread.id].join(',') &&
     unread.getAttribute('aria-label') === 'Непрочитанных сообщений: 103' && unread.textContent.trim() === '99+' &&
     wideRow.querySelector('.avatar[aria-hidden=true]') && fragment.textContent === preview.text &&
@@ -891,12 +916,12 @@ async function run() {
   check(name.scrollWidth > name.clientWidth && fragment.scrollWidth > fragment.clientWidth &&
     getComputedStyle(name).textOverflow === 'ellipsis' && getComputedStyle(fragment).textOverflow === 'ellipsis' &&
     name.getBoundingClientRect().right <= unread.getBoundingClientRect().left &&
-    name.getBoundingClientRect().width === button(secondPeer).querySelector('.friends-directory-name').getBoundingClientRect().width &&
+    name.getBoundingClientRect().width === button(shortId(secondPeer)).querySelector('.friends-directory-name').getBoundingClientRect().width &&
     timestamp.getBoundingClientRect().right === unread.getBoundingClientRect().right,
     'Narrow conversation rows did not reserve a right column and truncate both labels');
   narrowList.style.removeProperty('inline-size');
   await click('Только непрочитанные');
-  await until(() => !button(secondPeer) && button('Только непрочитанные')?.getAttribute('aria-pressed') === 'true',
+  await until(() => !button(shortId(secondPeer)) && button('Только непрочитанные')?.getAttribute('aria-pressed') === 'true',
     'Unread filter did not hide the read friend');
   const unreadOpen = opens.length;
   await click(originalAlias);
@@ -1027,6 +1052,16 @@ async function run() {
   const directorySearch = profile().querySelector('.friends-directory-search');
   const contactField = directorySearch.querySelector('input');
   const setContactQuery = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+  setContactQuery.call(contactField, peerId);
+  contactField.dispatchEvent(new Event('input', { bubbles:true }));
+  const exactIdQuery = contacts.length;
+  directorySearch.requestSubmit();
+  (await request(contacts, exactIdQuery, [null, undefined, peerId])).resolve(favoritePage([rankedPeer]));
+  await until(() => button(rankedAlias) && contactField.value === peerId,
+    'Full-ID search was replaced with the short display label');
+  await click('Сбросить поиск');
+  (await request(contacts, exactIdQuery + 1, [null])).resolve(favoritePage([rankedPeer, target]));
+  await until(() => button(originalAlias) && contactField.value === '', 'Full-ID search did not restore the list');
   setContactQuery.call(contactField, 'Ranked');
   contactField.dispatchEvent(new Event('input', { bubbles:true }));
   const directoryQuery = contacts.length;
@@ -2328,7 +2363,7 @@ async function run() {
   (await until(() => relationshipButton('Подтвердить'), 'Block confirmation did not authorize the action')).click();
   (await request(relationshipChanges, 0, [peerId, 'block', 'block-fixture'])).resolve({ status:'updated' });
   (await request(contacts, afterBlockContacts, [null])).resolve({ status:'ready', rows:[{ peerId:secondPeer }], nextCursor:null });
-  await until(() => !relationshipDialog() && button(secondPeer) && !shown('Synthetic history before block'),
+  await until(() => !relationshipDialog() && button(shortId(secondPeer)) && !shown('Synthetic history before block'),
     'Blocking did not close the confirmed conversation and refresh contacts');
   await click(secondPeer);
   (await request(opens, relationshipOpen + 1, [secondPeer, null])).resolve({
@@ -4638,7 +4673,7 @@ async function runNavigationBadges() {
     const lateCard = await request(cardChecks, 0, ['fixture signed contact card']);
     for (const clear of listeners) clear();
     lateCard.resolve({ status:'verified-card', profileId:secondPeer });
-    await until(() => cardField.value === '' && !shown(secondPeer), 'Privacy clear left a visible card or its draft');
+    await until(() => cardField.value === '' && !shown(shortId(secondPeer)) && !shown(secondPeer), 'Privacy clear left a visible card or its draft');
     await delay(25);
     check(!shown('Подпись карточки действительна') && !profile()?.querySelector('input[readonly]'),
       'A revoked check showed a late verified result');
@@ -4692,7 +4727,7 @@ async function runNavigationBadges() {
     (await request(relayApplies, 1, ['5'.repeat(32)])).resolve({ status:'revoked' });
     await until(() => shown('Выбор Relay отозван.'), 'Route revocation did not show its result');
     publishSystemAccess('locked');
-    await until(() => !addContactTab() && !cardField.isConnected && !shown(secondPeer), 'Windows lock retained the Add contact page');
+    await until(() => !addContactTab() && !cardField.isConnected && !shown(shortId(secondPeer)) && !shown(secondPeer), 'Windows lock retained the Add contact page');
     publishSystemAccess('available');
     await until(() => addContactTab()?.getAttribute('aria-current') === 'page' && document.activeElement?.id === 'home-friends-title',
       'Unlock did not restore Add contact navigation and focus');

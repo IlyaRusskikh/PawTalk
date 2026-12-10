@@ -12,6 +12,7 @@ import { FriendsRelayNodes, type FriendsRelayDenylistAccess } from './FriendsRel
 import type { FriendsRelayInvitationAccess } from './FriendsRelayInvitationDialog';
 import type { FriendsRelayCandidateAccess } from './FriendsRelayCandidateDialog';
 import { FriendsRelationshipDialog, type FriendsRelationshipAccess } from './FriendsRelationshipDialog';
+import { shortFriendsId } from './friendsDisplayId';
 import { t } from './i18n';
 import { Button } from './ui/Button';
 
@@ -221,6 +222,7 @@ export function FriendsProfile({ load, create, recovery, copy, copyContactCard, 
   const [recoveryError, setRecoveryError] = useState<string>();
   const copyPending = useRef(false);
   const profileInput = useRef<HTMLInputElement>(null);
+  const fullProfileId = useRef<HTMLDetailsElement>(null);
   const inspectButton = useRef<HTMLButtonElement>(null);
   const restoreInspectFocus = useRef(false);
   const ownCardTrigger = useRef<HTMLButtonElement | null>(null);
@@ -327,6 +329,7 @@ export function FriendsProfile({ load, create, recovery, copy, copyContactCard, 
 
   useLayoutEffect(() => {
     if ((state.status === 'ready' || state.status === 'recovered') && state.focusId) {
+      if (state.status === 'ready') fullProfileId.current?.setAttribute('open', '');
       profileInput.current?.focus();
       profileInput.current?.select();
     }
@@ -381,6 +384,7 @@ export function FriendsProfile({ load, create, recovery, copy, copyContactCard, 
       await copyValue(profileId);
       setCopyStatus({ status: 'copied' });
     } catch {
+      if (target === 'id') fullProfileId.current?.setAttribute('open', '');
       setCopyStatus({ status: 'error', target });
     } finally {
       copyPending.current = false;
@@ -427,11 +431,13 @@ export function FriendsProfile({ load, create, recovery, copy, copyContactCard, 
         </Button>}
       {recoveryError && <p className="text-error" role="alert">{t(recoveryError)}</p>}
       {state.status === 'ready' && page === 'profile' && <>
-        <label>
-          {t('ID профиля')}
-          <input ref={profileInput} value={state.profileId} readOnly
-            onFocus={event => event.currentTarget.select()}/>
-        </label>
+        <p>{t('Короткий ID профиля')} <code title={state.profileId}>
+          {shortFriendsId(state.profileId)}</code></p>
+        <details ref={fullProfileId}>
+          <summary>{t('Показать полный ID профиля')}</summary>
+          <label>{t('Полный ID профиля')}<input ref={profileInput} value={state.profileId} readOnly
+            onFocus={event => event.currentTarget.select()}/></label>
+        </details>
         {firstDevice && <FriendsFirstDeviceControl key={state.profileId} profileId={state.profileId}
           {...firstDevice} onClear={onPrivacyClear}/>}
         {deviceRoster && <FriendsDeviceRoster key={state.profileId} profileId={state.profileId} {...deviceRoster}/>}
