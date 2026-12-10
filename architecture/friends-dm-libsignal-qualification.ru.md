@@ -21,6 +21,8 @@
 
 В исходниках upstream Triple Ratchet объединяет ключи Double Ratchet с результатом SPQR в `rust/protocol/src/triple_ratchet.rs`; PQXDH инициализирует PQ ratchet в `rust/protocol/src/pqxdh.rs`. Проверенный тест выполняет этот код. Транзакция SQLCipher в PawTalk, авторизация маршрута, свежесть реестра устройств, уникальность prekeys между независимыми Relay и защита от отката — отдельные гарантии; upstream-тест их не устанавливает.
 
+Те же 15/15 тестов prekeys и привязки прошли в закреплённом Windows Electron 45.2.1 с `ELECTRON_RUN_AS_NODE=1`, тем же пакетом libsignal 0.108.7 и QA-модулем SQLCipher. Ожидаемый дочерний процесс завершился с кодом 0; stdout сохранён в `plans/friends-dm/a1-prekey-race-current/electron-prekey-stdout.log`, SHA-256 `74fcda8bedfea3fe3162651261eacd65d9a92cf6e95576c5b5bb358579f682e4`. Это проверка нативной привязки Electron, а не упакованного или установленного Client.
+
 ## Незакрытые обязательные проверки
 
 - В закреплённом upstream не найден полный независимый эталонный набор транскриптов PQXDH/Triple Ratchet; существующий сгенерированный транскрипт им не является. Проверка злоумышленного interop и полный upstream regression на финальной Windows-привязке остаются открытыми.

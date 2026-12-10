@@ -21,6 +21,8 @@ The runtime storage input was the **current-source MinGW QA** `dm-storage-compat
 
 The upstream source implements Triple Ratchet by combining Double Ratchet message keys with SPQR output in `rust/protocol/src/triple_ratchet.rs`, and PQXDH initializes the PQ ratchet in `rust/protocol/src/pqxdh.rs`. The observed test exercises that code. PawTalk's SQLCipher transaction, route authorization, device roster freshness, prekey uniqueness across independent Relays, and rollback policy are separate guarantees; passing an upstream test does not establish them.
 
+The same 15/15 prekey and binding tests also ran under the pinned Windows Electron 45.2.1 binary with `ELECTRON_RUN_AS_NODE=1`, the same libsignal 0.108.7 package and SQLCipher QA addon. The waited child exited 0; its stdout log is `plans/friends-dm/a1-prekey-race-current/electron-prekey-stdout.log`, SHA-256 `74fcda8bedfea3fe3162651261eacd65d9a92cf6e95576c5b5bb358579f682e4`. This checks the Electron native binding, not a packaged or installed Client.
+
 ## Open mandatory gates
 
 - No independently authoritative complete PQXDH/Triple Ratchet known-answer transcript corpus was found in the pinned source; the existing generated transcript is not such a vector. Adversarial interop and full upstream regression on the final Windows binding remain open.
