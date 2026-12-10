@@ -51,7 +51,7 @@ requirement	dag_area	status	verification_reference	revision
 В50	A2	partial	E-22, E-23, E-31, E-32, E-42	-
 В51	A2, A5	partial	E-22, E-23, E-31, E-32, E-42	-
 В52	A2, A5	partial	E-22, E-23, E-31, E-32, E-42, E-226, E-227, E-229, E-231, E-233, E-235, E-237, E-238, E-240, E-243, E-256, E-260	050f94e, 9bdae54, b0c8473, ed39800, 394fa08, 7392e2b, f4a2e33, 53d8d09, 3dada71, 86f77fa, 48b2d5d
-В53	A4, A6	partial	E-440, E-484, acceptance: serial one-time recheck of selected unavailable routes after simultaneous observation expiry	31a82a3, 099713c, 63202f42
+В53	A4, A6	partial	E-440, E-484, acceptance: serial one-time recheck of selected unavailable routes after simultaneous observation expiry, acceptance: native route probe and no-route status navigation	31a82a3, 099713c, 63202f42, 119f973d
 В54	A3, A4	partial	E-28, E-38, E-46	-
 В55	A3, A4	partial	acceptance: periodic signed capability and separately approved standby	edf0401c
 В56	A1, A5	partial	E-35, E-43	-
@@ -144,7 +144,7 @@ requirement	dag_area	status	verification_reference	revision
 В143	A4, A8	partial	acceptance: platform boundaries for Friends shared rules and Windows adapters	251c8bbe, b059482a
 В144	A4, A8	partial	acceptance: Chrome endpoint identity, storage and background limits	b059482a
 В145	A1, A8	partial	E-35, E-43, E-452, E-458	-
-В146	A2, A8	partial	E-412, E-414, E-459	920f1a3
+В146	A2, A8	partial	E-412, E-414, E-459, acceptance: integrated Linux arm64 emulated broker cases with resource-sampling failure recorded	920f1a3, d45e5d32
 В147	A2, A5, A7, A8	partial	E-412, E-413, E-414	-
 В148	A1, A8	partial	E-35, E-43, E-458	-
 В149	A1, A8	partial	E-139, E-427, E-433, E-436, E-444, E-447, E-449, E-450	27c1628
