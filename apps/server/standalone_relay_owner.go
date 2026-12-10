@@ -285,9 +285,15 @@ func prepareStandaloneRelayWithStartup(runtimeCtx, ctx context.Context, store *m
 			!mailbox.consentPreKeyHTTPEnabled() || !mailbox.consentReceiptHTTPEnabled()) {
 		return nil, nil, errRelayHostObservationDenied
 	}
-	if err := verifyOrInitializeRelayStartup(ctx, store, binding, genesis, secret,
-		time.Now, transport.observe, transport.genesis); err != nil {
-		return nil, nil, fmt.Errorf("verify Relay Host authority: %w", err)
+	v3, err := qualifyRelayDenyPolicyStartup(ctx, gate, transport, genesis)
+	if err != nil {
+		return nil, nil, fmt.Errorf("verify Relay deny policy: %w", err)
+	}
+	if !v3 {
+		if err := verifyOrInitializeRelayStartup(ctx, store, binding, genesis, secret,
+			time.Now, transport.observe, transport.genesis); err != nil {
+			return nil, nil, fmt.Errorf("verify Relay Host authority: %w", err)
+		}
 	}
 	if err := gate.loadRelayIntakeMode(ctx); err != nil {
 		return nil, nil, fmt.Errorf("verify Relay intake mode: %w", err)

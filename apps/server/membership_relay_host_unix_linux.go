@@ -45,23 +45,36 @@ func (transport relayHostUnixTransport) transition(ctx context.Context, request 
 }
 
 func (transport relayHostUnixTransport) exchange(ctx context.Context, operation string, request any) (relayHostObservationResponse, error) {
-	denied := relayHostObservationResponse{}
-	if !filepath.IsAbs(transport.path) || !transport.validPeerPolicy() {
-		return denied, errRelayHostObservationDenied
-	}
 	body, err := json.Marshal(struct {
 		Operation string `json:"operation"`
 		Request   any    `json:"request"`
 	}{operation, request})
-	if err != nil || len(body) > relayHostUnixFrameLimit {
-		return denied, errRelayHostObservationDenied
+	if err != nil {
+		return relayHostObservationResponse{}, errRelayHostObservationDenied
+	}
+	reply, err := transport.exchangeFrame(ctx, body)
+	if err != nil {
+		return relayHostObservationResponse{}, err
+	}
+	return decodeRelayHostReply(reply)
+}
+
+// The deny-policy bridge returns a versioned response rather than the legacy
+// mac-only object. It shares the same authenticated, one-frame Host transport.
+func (transport relayHostUnixTransport) exchangeDenyPolicy(ctx context.Context, wire []byte) ([]byte, error) {
+	return transport.exchangeFrame(ctx, wire)
+}
+
+func (transport relayHostUnixTransport) exchangeFrame(ctx context.Context, body []byte) ([]byte, error) {
+	if !filepath.IsAbs(transport.path) || !transport.validPeerPolicy() || len(body) == 0 || len(body) > relayHostUnixFrameLimit {
+		return nil, errRelayHostObservationDenied
 	}
 
 	callCtx, cancel := context.WithTimeout(ctx, relayHostObservationMaxMillis*time.Millisecond)
 	defer cancel()
 	connection, err := transport.open(callCtx)
 	if err != nil {
-		return denied, errRelayHostObservationDenied
+		return nil, errRelayHostObservationDenied
 	}
 	defer connection.Close()
 	stop := context.AfterFunc(callCtx, func() { _ = connection.SetDeadline(time.Now()) })
@@ -70,26 +83,26 @@ func (transport relayHostUnixTransport) exchange(ctx context.Context, operation 
 	frame := binary.BigEndian.AppendUint32(make([]byte, 0, 4+len(body)), uint32(len(body)))
 	frame = append(frame, body...)
 	if written, err := connection.Write(frame); err != nil || written != len(frame) || connection.CloseWrite() != nil {
-		return denied, errRelayHostObservationDenied
+		return nil, errRelayHostObservationDenied
 	}
 	var size [4]byte
 	if _, err := io.ReadFull(connection, size[:]); err != nil {
-		return denied, errRelayHostObservationDenied
+		return nil, errRelayHostObservationDenied
 	}
 	length := binary.BigEndian.Uint32(size[:])
 	if length == 0 || length > relayHostUnixFrameLimit {
-		return denied, errRelayHostObservationDenied
+		return nil, errRelayHostObservationDenied
 	}
 	reply := make([]byte, length)
 	if _, err := io.ReadFull(connection, reply); err != nil {
-		return denied, errRelayHostObservationDenied
+		return nil, errRelayHostObservationDenied
 	}
 	// One response per connection. A valid proof followed by another frame or
 	// more bytes is a protocol error.
 	if _, err := io.ReadFull(connection, size[:1]); err != io.EOF || callCtx.Err() != nil {
-		return denied, errRelayHostObservationDenied
+		return nil, errRelayHostObservationDenied
 	}
-	return decodeRelayHostReply(reply)
+	return reply, nil
 }
 
 func (transport relayHostUnixTransport) open(ctx context.Context) (*net.UnixConn, error) {

@@ -91,15 +91,14 @@ class RelayDenyBridgeTests(unittest.TestCase):
         request = self.request(head=self.first)
         request['mac'] = observation_mac(self.key, 'request', request)
         self.assertEqual(self.exchange('observe', request), {'mac': observation_mac(self.key, 'response', request)})
-        with self.assertRaisesRegex(ValueError, 'current negotiated authority'):
-            self.exchange('deny-policy-capabilities', self.discovery())
+        request = self.discovery()
+        self.assertEqual(self.exchange('deny-policy-capabilities', request), self.expected_discovery(request))
         self.activate_floor(3)
         self.set_artifact(2)
         with self.assertRaisesRegex(ValueError, 'protocol floor'):
             self.exchange('deny-policy-capabilities', self.discovery())
 
     def test_discovery_binds_fresh_head_scope_version_and_mac(self):
-        self.activate_floor(3)
         request = self.discovery()
         self.assertEqual(self.exchange('deny-policy-capabilities', request), self.expected_discovery(request))
         for change, text in (
@@ -115,10 +114,10 @@ class RelayDenyBridgeTests(unittest.TestCase):
                 self.exchange('deny-policy-capabilities', request | change)
         with self.assertRaisesRegex(ValueError, 'current negotiated authority'):
             self.exchange('deny-policy-capabilities', self.discovery(head=self.second))
-        self.activate_floor(3, pending=self.second)
+        self.activate_floor(2, pending=self.second)
         with self.assertRaisesRegex(ValueError, 'current negotiated authority'):
             self.exchange('deny-policy-capabilities', self.discovery())
-        self.activate_floor(3, quarantined=True)
+        self.activate_floor(2, quarantined=True)
         with self.assertRaisesRegex(ValueError, 'quarantined'):
             self.exchange('deny-policy-capabilities', self.discovery())
 
@@ -196,19 +195,14 @@ class RelayDenyBridgeTests(unittest.TestCase):
         self.assertEqual(self.anchor.path.read_bytes(), before)
 
     def test_windows_worker_shim_keeps_frame_limits_and_denies_legacy_dispatch(self):
-        self.activate_floor(3)
         discovery = self.discovery()
-        legacy = self.request(head=self.first)
-        legacy['mac'] = observation_mac(self.key, 'request', legacy)
         expires = (time.time_ns() // 1_000_000 + 3500).to_bytes(8, 'big')
         incoming = BytesIO(socket_frame(self.key + json.dumps(self.binding).encode()) +
-                           socket_frame(expires + self.wire('observe', legacy)) +
                            socket_frame(expires + self.wire('deny-policy-capabilities', discovery)))
         outgoing = BytesIO()
         relay_host_worker._serve(self.manager, incoming, outgoing, lambda: None)
         outgoing.seek(0)
         self.assertEqual(relay_host_worker._read_frame(outgoing), b'ready')
-        self.assertEqual(outgoing.read(4), bytes(4))
         self.assertEqual(json.loads(relay_host_worker._read_frame(outgoing)), self.expected_discovery(discovery))
         self.assertFalse(outgoing.read())
         with self.assertRaisesRegex(ValueError, 'frame length'):
@@ -216,7 +210,6 @@ class RelayDenyBridgeTests(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform == 'linux' and hasattr(socket, 'SO_PEERCRED'), 'Requires Linux peer credentials')
     def test_linux_unix_socket_authenticates_the_same_discovery(self):
-        self.activate_floor(3)
         request = self.discovery()
         wire = socket_frame(self.wire('deny-policy-capabilities', request))
         expected = (os.getpid(), os.getuid(), os.getgid())

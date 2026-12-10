@@ -98,6 +98,7 @@ type relayAuthorityGate struct {
 	clock            func() time.Time
 	observe          exchangeRelayHostObservation
 	transition       exchangeRelayHostTransition
+	denyPolicy       exchangeRelayDenyPolicy      // non-nil only after signed v3 startup qualification
 	pausedIngress    *relayIngressPausePolicy     // read and changed only under the room effect fence
 	intakeControl    *relayIngressPausePolicy     // immutable bound selected by the qualified launch owner
 	operatorAccess   *relaypolicy.AdmissionPolicy // immutable policy selected by the qualified launch owner
@@ -111,6 +112,7 @@ type relayAuthorityGate struct {
 func (gate *relayAuthorityGate) observeCurrent(ctx context.Context) (relayHostAuthorityHead, verifiedRelayHostObservation, error) {
 	var head relayHostAuthorityHead
 	var observation verifiedRelayHostObservation
+	var localPolicyDigest string
 	if gate.runtime.authorityUncertain || gate.runtime.store.db != gate.authority.db ||
 		gate.runtime.scope != gate.authority.scope || !gate.authority.valid() {
 		return head, observation, errRelayHostObservationDenied
@@ -118,13 +120,36 @@ func (gate *relayAuthorityGate) observeCurrent(ctx context.Context) (relayHostAu
 	err := gate.authorityTransaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		var err error
 		head, err = gate.authority.current(ctx, tx)
+		if err == nil && gate.denyPolicy != nil {
+			_, localPolicyDigest, err = readRelayDenyPolicyRows(ctx, tx, gate.authority.maxRows)
+		}
 		return err
 	})
 	if err != nil {
 		return head, observation, err
 	}
-	observation, err = queryRelayHostObservation(ctx, gate.runtime.hostBinding(gate.project), head,
-		gate.secret, gate.clock, gate.observe)
+	if gate.denyPolicy == nil {
+		observation, err = queryRelayHostObservation(ctx, gate.runtime.hostBinding(gate.project), head,
+			gate.secret, gate.clock, gate.observe)
+	} else {
+		capability, queryErr := queryRelayDenyPolicyCapability(ctx, gate.runtime.hostBinding(gate.project), head,
+			gate.secret, gate.clock, gate.denyPolicy)
+		if queryErr != nil || !capability.Available || capability.PolicyDigest != localPolicyDigest {
+			return head, observation, errRelayDenyPolicyWire
+		}
+		observation = capability.observation
+		err = gate.authorityTransaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
+			current, checkErr := gate.authority.current(ctx, tx)
+			if checkErr != nil || current != head {
+				return errRelayServerAuthorityMismatch
+			}
+			_, digest, checkErr := readRelayDenyPolicyRows(ctx, tx, gate.authority.maxRows)
+			if checkErr != nil || digest != localPolicyDigest {
+				return errRelayDenyPolicyWire
+			}
+			return nil
+		})
+	}
 	if err == nil && !gate.runtime.matchesHostObservation(gate.project, head, observation) {
 		err = errRelayHostObservationDenied
 	}
@@ -222,12 +247,37 @@ func (gate *relayAuthorityGate) change(ctx context.Context, operation string, mu
 // Stay fenced through any subsequent effect that depends on the new head.
 func (gate *relayAuthorityGate) changeObserved(ctx context.Context, observation verifiedRelayHostObservation,
 	operation string, mutate relayAuthorityMutation) (relayHostAuthorityHead, error) {
+	return gate.changeObservedWithDeny(ctx, observation, operation, mutate, nil)
+}
+
+func (gate *relayAuthorityGate) changeObservedWithDeny(ctx context.Context, observation verifiedRelayHostObservation,
+	operation string, mutate relayAuthorityMutation, change *relayDenyPolicyChange) (relayHostAuthorityHead, error) {
 	predecessor := observation.head
+	var nextPolicyDigest string
+	if gate.denyPolicy != nil {
+		var err error
+		nextPolicyDigest, err = gate.nextDenyPolicyDigest(ctx, predecessor, change)
+		if err != nil {
+			return relayHostAuthorityHead{}, err
+		}
+		original := mutate
+		mutate = func(ctx context.Context, tx *sql.Tx) error {
+			if err := original(ctx, tx); err != nil {
+				return err
+			}
+			_, digest, err := readRelayDenyPolicyRows(ctx, tx, gate.authority.maxRows)
+			if err != nil || digest != nextPolicyDigest {
+				return errRelayDenyPolicyWire
+			}
+			return nil
+		}
+	}
 	successor, err := gate.authority.plan(ctx, predecessor, operation, mutate)
 	if err != nil {
 		return relayHostAuthorityHead{}, err
 	}
-	if gate.transition == nil || !gate.runtime.matchesHostObservation(gate.project, predecessor, observation) {
+	if (gate.transition == nil && gate.denyPolicy == nil) ||
+		!gate.runtime.matchesHostObservation(gate.project, predecessor, observation) {
 		return relayHostAuthorityHead{}, errRelayHostObservationDenied
 	}
 
@@ -240,8 +290,15 @@ func (gate *relayAuthorityGate) changeObserved(ctx context.Context, observation 
 		}
 	}()
 	binding := gate.runtime.hostBinding(gate.project)
-	if err := queryRelayHostTransition(ctx, binding, relayHostPrepare, predecessor, successor,
-		gate.secret, gate.clock, gate.transition); err != nil {
+	transition := func(action string) error {
+		if gate.denyPolicy != nil {
+			return queryRelayDenyPolicyTransition(ctx, binding, action, predecessor, successor,
+				nextPolicyDigest, change, gate.secret, gate.clock, gate.denyPolicy)
+		}
+		return queryRelayHostTransition(ctx, binding, action, predecessor, successor,
+			gate.secret, gate.clock, gate.transition)
+	}
+	if err := transition(relayHostPrepare); err != nil {
 		return relayHostAuthorityHead{}, err
 	}
 	if !gate.runtime.matchesHostObservation(gate.project, predecessor, observation) {
@@ -250,11 +307,24 @@ func (gate *relayAuthorityGate) changeObserved(ctx context.Context, observation 
 	if err := gate.authority.commitPrepared(ctx, predecessor, successor, mutate); err != nil {
 		return relayHostAuthorityHead{}, err
 	}
-	if err := queryRelayHostTransition(ctx, binding, relayHostFinalize, predecessor, successor,
-		gate.secret, gate.clock, gate.transition); err != nil {
-		return relayHostAuthorityHead{}, err
+	finalizeErr := transition(relayHostFinalize)
+	if finalizeErr != nil && gate.denyPolicy == nil {
+		return relayHostAuthorityHead{}, finalizeErr
 	}
-	finalized, err := queryRelayHostObservation(ctx, binding, successor, gate.secret, gate.clock, gate.observe)
+	var finalized verifiedRelayHostObservation
+	if gate.denyPolicy == nil {
+		finalized, err = queryRelayHostObservation(ctx, binding, successor, gate.secret, gate.clock, gate.observe)
+	} else {
+		capability, queryErr := queryRelayDenyPolicyCapability(ctx, binding, successor,
+			gate.secret, gate.clock, gate.denyPolicy)
+		if queryErr != nil || !capability.Available || capability.PolicyDigest != nextPolicyDigest {
+			if finalizeErr != nil {
+				return relayHostAuthorityHead{}, finalizeErr
+			}
+			return relayHostAuthorityHead{}, errRelayDenyPolicyWire
+		}
+		finalized = capability.observation
+	}
 	if err != nil {
 		return relayHostAuthorityHead{}, err
 	}

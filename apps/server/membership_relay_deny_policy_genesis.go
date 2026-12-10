@@ -38,6 +38,45 @@ func relayDenyPolicyRowsDigest(rows []relayDenyPolicyRow, limit int) (string, er
 	return hex.EncodeToString(digest.Sum(nil)), nil
 }
 
+// Read the complete moderation projection from the same SQL snapshot as the
+// authority head. An absent additive table is the verified empty v2 policy.
+func readRelayDenyPolicyRows(ctx context.Context, tx *sql.Tx, limit int) ([]relayDenyPolicyRow, string, error) {
+	if tx == nil || limit < 1 || limit > relayStartupMaxAuthorityRows {
+		return nil, "", errRelayDenyPolicyWire
+	}
+	present, err := relayStrictRouteTablePresent(ctx, tx, relaypolicy.ProfileBanTable)
+	if err != nil {
+		return nil, "", err
+	}
+	projection := make([]relayDenyPolicyRow, 0)
+	if present {
+		rows, err := tx.QueryContext(ctx, `SELECT profile_id,banned,revision,changed_at_ms
+			FROM main.relay_admission_profile_bans ORDER BY profile_id`)
+		if err != nil {
+			return nil, "", err
+		}
+		for rows.Next() {
+			var row relayDenyPolicyRow
+			if err := rows.Scan(&row.ProfileID, &row.Banned, &row.Revision, &row.ChangedAtMS); err != nil {
+				rows.Close()
+				return nil, "", err
+			}
+			projection = append(projection, row)
+			if len(projection) > limit {
+				rows.Close()
+				return nil, "", errRelayDenyPolicyWire
+			}
+		}
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
+			return nil, "", err
+		}
+	}
+	digest, err := relayDenyPolicyRowsDigest(projection, limit)
+	return projection, digest, err
+}
+
 // Planning operates only in memory. Matching a plan's digest never establishes
 // the authority to seed a stopped Server volume.
 func planRelayDenyPolicyGenesis(ctx context.Context, scope relaypolicy.FriendCodeScope, operation, policyDigest string,

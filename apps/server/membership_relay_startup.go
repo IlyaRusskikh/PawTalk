@@ -57,6 +57,56 @@ func startupRelayAuthority(store *membershipStore, binding relayHostBinding) rel
 	return relayAuthorityDatabase{db: store.db, scope: scope, maxRows: relayStartupMaxAuthorityRows}
 }
 
+type relayDenyPolicyRuntimeTransport interface {
+	exchangeDenyPolicy(context.Context, []byte) ([]byte, error)
+}
+
+// V3 is selected only by an authenticated current-head capability whose
+// policy digest agrees with the exact SQL snapshot. A legacy host may not
+// implement this exchange; its ordinary Host observation remains required.
+func qualifyRelayDenyPolicyStartup(ctx context.Context, gate *relayAuthorityGate,
+	transport standaloneRelayHostTransport, genesis string) (bool, error) {
+	if gate == nil || gate.runtime == nil || genesis != "" {
+		return false, nil
+	}
+	v3, ok := transport.(relayDenyPolicyRuntimeTransport)
+	if !ok {
+		return false, nil
+	}
+	head, err := gate.authority.readStartupHead(ctx)
+	if err != nil {
+		// The legacy initialization path diagnoses missing or corrupt genesis.
+		return false, nil
+	}
+	binding := gate.runtime.hostBinding(gate.project)
+	capability, err := queryRelayDenyPolicyCapability(ctx, binding, head, gate.secret, gate.clock,
+		v3.exchangeDenyPolicy)
+	if err != nil {
+		// An older host has no discovery operation. A v3 Host refuses legacy
+		// observation, so this cannot open a partially activated v3 Relay.
+		return false, nil
+	}
+	if !capability.Available {
+		return false, nil
+	}
+	tx, err := gate.authority.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	current, err := gate.authority.current(ctx, tx)
+	if err != nil || current != head {
+		return false, errRelayServerAuthorityMismatch
+	}
+	_, digest, err := readRelayDenyPolicyRows(ctx, tx, gate.authority.maxRows)
+	if err != nil || digest != capability.PolicyDigest ||
+		!capability.observation.matches(binding, gate.authority.scope, head, gate.clock()) {
+		return false, errRelayDenyPolicyWire
+	}
+	gate.denyPolicy = v3.exchangeDenyPolicy
+	return true, nil
+}
+
 func (authority relayAuthorityDatabase) readStartupHead(ctx context.Context) (relayHostAuthorityHead, error) {
 	tx, err := authority.db.BeginTx(ctx, nil)
 	if err != nil {

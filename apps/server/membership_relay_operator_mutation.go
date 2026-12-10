@@ -37,7 +37,8 @@ type relayOperatorMutationIntent struct {
 
 func (gate *relayAuthorityGate) changeRelayOperatorAuthority(ctx context.Context, intent relayOperatorMutationIntent,
 	authorize func(context.Context, *sql.Tx) error) (relayHostAuthorityHead, error) {
-	if gate == nil || gate.runtime == nil || gate.operatorAccess == nil || gate.clock == nil || gate.transition == nil || authorize == nil ||
+	if gate == nil || gate.runtime == nil || gate.operatorAccess == nil || gate.clock == nil ||
+		(gate.transition == nil && gate.denyPolicy == nil) || authorize == nil ||
 		gate.authority.scope != intent.scope || !intent.expectedHead.valid() || !validHexID(intent.operation, 64) ||
 		intent.operation == intent.expectedHead.Operation || !validHexID(intent.profile, 64) {
 		return relayHostAuthorityHead{}, errRelayHostObservationDenied
@@ -68,7 +69,12 @@ func (gate *relayAuthorityGate) changeRelayOperatorAuthority(ctx context.Context
 		}
 	}
 	var revoked []string
-	successor, err := gate.changeObserved(held, observation, intent.operation, func(ctx context.Context, tx *sql.Tx) error {
+	var denyChange *relayDenyPolicyChange
+	if intent.kind == relayOperatorSetBan {
+		denyChange = &relayDenyPolicyChange{ProfileID: intent.profile, ExpectedRevision: intent.banRevision,
+			Banned: intent.banned, ChangedAtMS: stamp.UnixMilli()}
+	}
+	successor, err := gate.changeObservedWithDeny(held, observation, intent.operation, func(ctx context.Context, tx *sql.Tx) error {
 		if err := verifyRelayWriteBoundary(ctx, tx,
 			[]string{"relay_admission_grants", relaypolicy.ProfileBanTable, "relay_server_authority"}, true); err != nil {
 			return err
@@ -79,7 +85,7 @@ func (gate *relayAuthorityGate) changeRelayOperatorAuthority(ctx context.Context
 		ids, err := gate.applyRelayOperatorMutation(ctx, tx, intent, stamp)
 		revoked = ids
 		return err
-	})
+	}, denyChange)
 	if errors.Is(err, errRelayOperatorMutationUnchanged) && !gate.runtime.authorityUncertain {
 		return observation.head, nil
 	}

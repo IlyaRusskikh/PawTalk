@@ -28,7 +28,7 @@ func (gate *relayAuthorityGate) ensureRelayProfileBanSchema(ctx context.Context)
 // does not grant that authority.
 func (gate *relayAuthorityGate) setRelayProfileBan(ctx context.Context, scope relaypolicy.FriendCodeScope,
 	operation, profile string, expected int64, banned bool) (relaypolicy.ProfileBan, error) {
-	if gate == nil || gate.clock == nil || gate.transition == nil || gate.authority.scope != scope ||
+	if gate == nil || gate.clock == nil || (gate.transition == nil && gate.denyPolicy == nil) || gate.authority.scope != scope ||
 		!validHexID(operation, 64) || !validHexID(profile, 64) {
 		return relaypolicy.ProfileBan{}, errRelayHostObservationDenied
 	}
@@ -40,7 +40,9 @@ func (gate *relayAuthorityGate) setRelayProfileBan(ctx context.Context, scope re
 	now := gate.clock()
 	var result relaypolicy.ProfileBan
 	var grants []string
-	_, err = gate.changeObserved(held, observation, operation, func(ctx context.Context, tx *sql.Tx) error {
+	change := &relayDenyPolicyChange{ProfileID: profile, ExpectedRevision: expected,
+		Banned: banned, ChangedAtMS: now.UnixMilli()}
+	_, err = gate.changeObservedWithDeny(held, observation, operation, func(ctx context.Context, tx *sql.Tx) error {
 		if err := verifyRelayWriteBoundary(ctx, tx,
 			[]string{relaypolicy.ProfileBanTable, "relay_admission_grants", "relay_server_authority"}, true); err != nil {
 			return err
@@ -51,7 +53,7 @@ func (gate *relayAuthorityGate) setRelayProfileBan(ctx context.Context, scope re
 			return errRelayProfileBanUnchanged
 		}
 		return err
-	})
+	}, change)
 	if err != nil && !errors.Is(err, errRelayProfileBanUnchanged) {
 		return relaypolicy.ProfileBan{}, err
 	}

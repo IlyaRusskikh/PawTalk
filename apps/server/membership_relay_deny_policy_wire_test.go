@@ -38,7 +38,7 @@ wire = fixture['wire'].encode()
 operation, request = controller._decode_relay_host_request(wire)
 image, binary = 'sha256:' + 'a' * 64, 'b' * 64
 key = bytes(reversed(range(32)))
-floor = {'schema': 2, 'project': binding['project'], 'minimumProtocol': 3}
+floor = {'schema': 2, 'project': binding['project'], 'minimumProtocol': 2}
 previous = fixture['previousGeneration']
 
 with patch.object(controller, 'admin', return_value=True), patch.object(config, 'secure'), patch.object(
@@ -150,6 +150,108 @@ func TestRelayDenyPolicyDiscoveryWithRealManager(t *testing.T) {
 	if err := verifyUnavailableRelayDenyPolicyBridge(t.Context(), plan.Binding, plan.Head, secret, time.Now,
 		func(context.Context, []byte) ([]byte, error) { return first, nil }); !errors.Is(err, errRelayDenyPolicyWire) {
 		t.Fatalf("replayed discovery response was accepted: %v", err)
+	}
+}
+
+func TestRelayDenyPolicyAvailableCapabilityRequiresExactProof(t *testing.T) {
+	plan := testRelayDenyPolicyPlan()
+	secret := [32]byte{4, 5}
+	digest := strings.Repeat("d", 64)
+	respond := func(mode string) exchangeRelayDenyPolicy {
+		return func(_ context.Context, wire []byte) ([]byte, error) {
+			var envelope struct {
+				Operation string `json:"operation"`
+				Request   struct {
+					relayDenyPolicyRequest
+					Head relayHostAuthorityHead `json:"head"`
+				} `json:"request"`
+			}
+			if json.Unmarshal(wire, &envelope) != nil || envelope.Operation != relayDenyPolicyDiscovery ||
+				envelope.Request.Head != plan.Head {
+				return nil, errRelayDenyPolicyWire
+			}
+			fields := appendRelayDenyHead(envelope.Request.relayDenyPolicyRequest.fields(), plan.Head)
+			mac, err := relayDenyPolicyMAC(secret, relayDenyPolicyDiscovery, "response", append(fields, "available", digest))
+			if err != nil {
+				return nil, err
+			}
+			if mode == "forged" {
+				mac[0] ^= 0xff
+			}
+			response := map[string]any{"version": 1, "status": "available", "policyDigest": digest, "mac": hex.EncodeToString(mac)}
+			if mode == "missing-digest" {
+				delete(response, "policyDigest")
+			}
+			return json.Marshal(response)
+		}
+	}
+	result, err := queryRelayDenyPolicyCapability(t.Context(), plan.Binding, plan.Head, secret, time.Now, respond("valid"))
+	if err != nil || !result.Available || result.PolicyDigest != digest {
+		t.Fatalf("valid v3 capability refused: %+v %v", result, err)
+	}
+	for _, mode := range []string{"forged", "missing-digest"} {
+		if result, err := queryRelayDenyPolicyCapability(t.Context(), plan.Binding, plan.Head, secret, time.Now,
+			respond(mode)); !errors.Is(err, errRelayDenyPolicyWire) || result.Available {
+			t.Fatalf("accepted %s v3 capability: %+v %v", mode, result, err)
+		}
+	}
+	if err := verifyUnavailableRelayDenyPolicyBridge(t.Context(), plan.Binding, plan.Head, secret, time.Now,
+		respond("valid")); !errors.Is(err, errRelayDenyPolicyWire) {
+		t.Fatalf("legacy caller accepted v3 availability: %v", err)
+	}
+}
+
+func TestRelayDenyPolicyTransitionRequiresExactStatusAndMAC(t *testing.T) {
+	plan := testRelayDenyPolicyPlan()
+	secret := [32]byte{4, 5}
+	successor := relayHostAuthorityHead{Revision: plan.Head.Revision + 1,
+		Operation: strings.Repeat("4", 64), Digest: strings.Repeat("5", 64)}
+	digest := strings.Repeat("6", 64)
+	change := &relayDenyPolicyChange{ProfileID: strings.Repeat("7", 64), ExpectedRevision: 0,
+		Banned: true, ChangedAtMS: time.Now().UnixMilli()}
+	for _, action := range []string{relayHostPrepare, relayHostFinalize} {
+		for _, mode := range []string{"valid", "wrong-status", "forged"} {
+			t.Run(action+"/"+mode, func(t *testing.T) {
+				exchange := func(_ context.Context, wire []byte) ([]byte, error) {
+					var envelope struct {
+						Operation string                           `json:"operation"`
+						Request   relayDenyPolicyTransitionRequest `json:"request"`
+					}
+					if json.Unmarshal(wire, &envelope) != nil || envelope.Operation != relayDenyPolicyTransition ||
+						envelope.Request.Action != action || envelope.Request.Predecessor != plan.Head ||
+						envelope.Request.Successor != successor {
+						return nil, errRelayDenyPolicyWire
+					}
+					fields := append(envelope.Request.relayDenyPolicyRequest.fields(), digest, action)
+					fields = appendRelayDenyHead(fields, plan.Head)
+					fields = appendRelayDenyHead(fields, successor)
+					changeFields, err := change.fields()
+					if err != nil {
+						return nil, err
+					}
+					fields = append(fields, changeFields...)
+					status := "prepared"
+					if action == relayHostFinalize {
+						status = "finalized"
+					}
+					mac, err := relayDenyPolicyMAC(secret, relayDenyPolicyTransition, "response", append(fields, status))
+					if err != nil {
+						return nil, err
+					}
+					if mode == "wrong-status" {
+						status = "available"
+					} else if mode == "forged" {
+						mac[0] ^= 0xff
+					}
+					return json.Marshal(map[string]any{"version": 1, "status": status, "mac": hex.EncodeToString(mac)})
+				}
+				err := queryRelayDenyPolicyTransition(t.Context(), plan.Binding, action, plan.Head,
+					successor, digest, change, secret, time.Now, exchange)
+				if mode == "valid" && err != nil || mode != "valid" && !errors.Is(err, errRelayDenyPolicyWire) {
+					t.Fatalf("%s result: %v", mode, err)
+				}
+			})
+		}
 	}
 }
 

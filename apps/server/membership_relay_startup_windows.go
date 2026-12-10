@@ -125,45 +125,56 @@ func (transport relayWindowsHostTransport) connect(ctx context.Context) (windows
 }
 
 func (transport relayWindowsHostTransport) exchange(ctx context.Context, operation string, request any) (relayHostObservationResponse, error) {
-	denied := relayHostObservationResponse{}
-	if ctx.Err() != nil || !transport.alive() {
-		return denied, errRelayHostObservationDenied
-	}
 	body, err := json.Marshal(struct {
 		Operation string `json:"operation"`
 		Request   any    `json:"request"`
 	}{operation, request})
-	if err != nil || len(body) > relayWindowsFrameLimit {
-		return denied, errRelayHostObservationDenied
+	if err != nil {
+		return relayHostObservationResponse{}, errRelayHostObservationDenied
+	}
+	reply, err := transport.exchangeFrame(ctx, body)
+	if err != nil {
+		return relayHostObservationResponse{}, err
+	}
+	return decodeRelayHostReply(reply)
+}
+
+func (transport relayWindowsHostTransport) exchangeDenyPolicy(ctx context.Context, wire []byte) ([]byte, error) {
+	return transport.exchangeFrame(ctx, wire)
+}
+
+func (transport relayWindowsHostTransport) exchangeFrame(ctx context.Context, body []byte) ([]byte, error) {
+	if ctx.Err() != nil || !transport.alive() || len(body) == 0 || len(body) > relayWindowsFrameLimit {
+		return nil, errRelayHostObservationDenied
 	}
 	call, cancel := context.WithTimeout(ctx, relayHostObservationMaxMillis*time.Millisecond)
 	defer cancel()
 	pipe, err := transport.connect(call)
 	if err != nil {
-		return denied, errRelayHostObservationDenied
+		return nil, errRelayHostObservationDenied
 	}
 	stream := os.NewFile(uintptr(pipe), transport.name)
 	defer stream.Close()
 	mode := uint32(windows.PIPE_READMODE_MESSAGE)
 	if !transport.matchesPeer(pipe) || windows.SetNamedPipeHandleState(pipe, &mode, nil, nil) != nil {
-		return denied, errRelayHostObservationDenied
+		return nil, errRelayHostObservationDenied
 	}
 	deadline, _ := call.Deadline()
 	if stream.SetDeadline(deadline) != nil || call.Err() != nil {
-		return denied, errRelayHostObservationDenied
+		return nil, errRelayHostObservationDenied
 	}
 	stop := context.AfterFunc(call, func() { _ = stream.SetDeadline(time.Now()) })
 	defer stop()
 	frame := binary.BigEndian.AppendUint32(make([]byte, 0, len(body)+4), uint32(len(body)))
 	frame = append(frame, body...)
 	if n, err := stream.Write(frame); err != nil || n != len(frame) {
-		return denied, errRelayHostObservationDenied
+		return nil, errRelayHostObservationDenied
 	}
 	var reply [relayWindowsFrameLimit + 5]byte
 	n, err := stream.Read(reply[:])
 	if err != nil || n <= 4 || n > relayWindowsFrameLimit+4 || binary.BigEndian.Uint32(reply[:4]) != uint32(n-4) ||
 		call.Err() != nil || !transport.matchesPeer(pipe) {
-		return denied, errRelayHostObservationDenied
+		return nil, errRelayHostObservationDenied
 	}
-	return decodeRelayHostReply(reply[4:n])
+	return reply[4:n], nil
 }

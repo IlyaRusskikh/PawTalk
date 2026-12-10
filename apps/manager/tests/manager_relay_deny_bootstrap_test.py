@@ -1,0 +1,208 @@
+"""Stopped v2 Host proof is required before activating retained deny evidence."""
+
+from contextlib import nullcontext
+from pathlib import Path
+import time
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'apps/manager/linux'))
+from pawtalk_manager import config, controller, relay_deny_policy, relay_deny_policy_bootstrap as bootstrap, release
+
+
+class DenyBootstrapTests(unittest.TestCase):
+    def setUp(self):
+        temporary = TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.manager = controller.Controller(self.root, runtime=self)
+        self.directory = self.manager.directory
+        self.directory.mkdir(parents=True)
+        self.project = 'pawtalk-' + '1' * 12
+        self.relay_id = '2' * 64
+        self.generation = '3' * 64
+        self.head = {'revision': 1, 'operation': '4' * 64, 'digest': '5' * 64}
+        self.binding = {'project': self.project, 'relayId': self.relay_id, 'generation': self.generation,
+                        'runtimeId': '6' * 32}
+        self.secret = bytes(range(32))
+        self.rows = [['7' * 64, True, 1, 1000], ['8' * 64, False, 2, 2000]]
+        self.installed = {'project': self.project, 'volume': self.project + '-data',
+                          'image': release.IMAGE + '@sha256:' + 'a' * 64,
+                          'windows': {'sha256': 'b' * 64}}
+        self.calls = 0
+        self.mutate = None
+        self.enterContext(patch.object(config, 'secure'))
+        # Windows test files do not model POSIX owner-only mode bits.
+        self.enterContext(patch.object(bootstrap.stat, 'S_IMODE', return_value=0o600))
+        self.enterContext(patch.object(controller, 'admin', return_value=True))
+        self.enterContext(patch.object(controller.sys, 'platform', 'linux'))
+        self.enterContext(patch.object(controller.os, 'geteuid', return_value=0, create=True))
+        self.enterContext(patch.object(release, 'RELAY_RECOVERY_ARTIFACTS',
+                               {'compose': {'sha256:' + 'a' * 64: 3}, 'windows': {'b' * 64: 3}}))
+        self.enterContext(patch.object(self.manager, 'config', return_value={'fixture': True}))
+        config.save(self.manager.state_file, self.installed)
+        config.save(self.directory / release.RELAY_PROVISIONED_FILE, {'schema': 1, 'project': self.project})
+        config.save(self.manager.relay_recovery.path, {'schema': 2, 'project': self.project, 'minimumProtocol': 2,
+                    'authority': {'relayId': self.relay_id, 'generation': self.generation,
+                                  'committed': self.head, 'pending': None}})
+
+    def relay_reset_daemon(self):
+        return nullcontext()
+
+    def run_relay_deny_bootstrap_worker(self, state, request):
+        self.calls += 1
+        self.assertEqual(state, self.installed)
+        if self.mutate:
+            self.mutate(request)
+        rows = [row.copy() for row in self.rows]
+        digest = relay_deny_policy.deny_policy_digest(rows)
+        fields = bootstrap._fields(request['binding'], request['head'], request['nonce'])
+        return {'version': 1, 'binding': request['binding'], 'head': request['head'], 'nonce': request['nonce'],
+                'policyDigest': digest, 'rows': rows,
+                'mac': controller._relay_host_mac(bytes.fromhex(request['key']), bootstrap._RESPONSE_DOMAIN,
+                                                  (*fields, digest))}
+
+    def test_exact_stopped_projection_promotes_floor_and_preserves_rows(self):
+        result = self.manager.establish_relay_deny_policy()
+        self.assertEqual(result['status'], 'activated')
+        self.assertEqual(self.calls, 1)
+        self.assertEqual(release.read_relay_recovery_floor(self.directory)['minimumProtocol'], 3)
+        key = bootstrap.read_key(self.directory)
+        self.assertEqual(relay_deny_policy.RelayDenyPolicy(self.directory, self.project, self.relay_id, key,
+                         max_rows=100_000).current(self.generation, self.head)['rows'], self.rows)
+        with self.assertRaisesRegex(ValueError, 'clean v2 Host authority'):
+            self.manager.establish_relay_deny_policy()
+
+    def test_stale_host_head_or_corrupt_proof_does_not_activate(self):
+        def move_head(_request):
+            record = release.read_relay_recovery_floor(self.directory)
+            record['authority']['pending'] = {'revision': 2, 'operation': '9' * 64, 'digest': 'a' * 64}
+            config.save(self.manager.relay_recovery.path, record)
+        self.mutate = move_head
+        with self.assertRaisesRegex(ValueError, 'changed during deny policy bootstrap'):
+            self.manager.establish_relay_deny_policy()
+        self.assertFalse((self.directory / release.RELAY_DENY_POLICY_MARKER).exists())
+        self.assertFalse((self.directory / bootstrap.KEY_FILE).exists())
+
+    def test_exact_published_policy_resumes_floor_promotion_without_worker(self):
+        self.manager.establish_relay_deny_policy()
+        record = release.read_relay_recovery_floor(self.directory)
+        record['minimumProtocol'] = 2
+        config.save(self.manager.relay_recovery.path, record)
+        self.assertEqual(self.manager.establish_relay_deny_policy()['status'], 'resumed')
+        self.assertEqual(self.calls, 1)
+        self.assertEqual(release.read_relay_recovery_floor(self.directory)['minimumProtocol'], 3)
+
+    def test_partial_activation_marker_without_key_fails_closed(self):
+        (self.directory / release.RELAY_DENY_POLICY_MARKER).write_text('partial')
+        with self.assertRaisesRegex(ValueError, 'key is missing'):
+            self.manager.establish_relay_deny_policy()
+        self.assertEqual(self.calls, 0)
+        self.assertEqual(release.read_relay_recovery_floor(self.directory)['minimumProtocol'], 2)
+
+    def test_response_rejects_tamper_and_unordered_rows(self):
+        request = bootstrap.make_request(self.binding, self.head, self.secret, nonce='a' * 64)
+        response = self.run_relay_deny_bootstrap_worker(self.installed, request)
+        self.assertEqual(bootstrap.verify_response(request, response, self.secret)['rows'], self.rows)
+        for altered in (response | {'mac': '0' * 64}, response | {'rows': list(reversed(self.rows))},
+                        response | {'head': self.head | {'digest': 'f' * 64}},
+                        response | {'policyDigest': '0' * 64}):
+            with self.assertRaises(ValueError):
+                bootstrap.verify_response(request, altered, self.secret)
+
+    def _runtime_request(self, operation, **extra):
+        now = time.time_ns() // 1_000_000
+        request = dict(self.binding, nonce='a' * 64, issuedAtMs=now, expiresAtMs=now + 4000,
+                       version=1, **extra)
+        fields = (*self.binding.values(), request['nonce'], '1', str(now), str(now + 4000))
+        if operation == 'deny-policy-capabilities':
+            fields += controller._relay_deny_head_fields(request['head'])
+        else:
+            fields += (request['policyDigest'], request['action'],
+                       *controller._relay_deny_head_fields(request['predecessor']),
+                       *controller._relay_deny_head_fields(request['successor']),
+                       *controller._relay_deny_change_fields(request['change']))
+        request['mac'] = controller._relay_host_mac(
+            self.secret, f'pawtalk-relay-host-{operation}-request-v1', fields)
+        return request
+
+    def _runtime_exchange(self, operation, request):
+        return self.manager.relay_recovery.deny_policy_runtime(
+            operation, self.binding, request, self.secret, time.monotonic() + 4)
+
+    def test_positive_discovery_transition_and_exact_crash_retry(self):
+        self.manager.establish_relay_deny_policy()
+        first = self._runtime_request('deny-policy-capabilities', head=self.head)
+        available = self._runtime_exchange('deny-policy-capabilities', first)
+        self.assertEqual(available['status'], 'available')
+        self.assertEqual(available['policyDigest'], relay_deny_policy.deny_policy_digest(self.rows))
+        self.assertEqual(available['mac'], controller._relay_host_mac(
+            self.secret, 'pawtalk-relay-host-deny-policy-capabilities-response-v1',
+            (*self.binding.values(), first['nonce'], '1', str(first['issuedAtMs']),
+             str(first['expiresAtMs']), *controller._relay_deny_head_fields(self.head),
+             'available', available['policyDigest'])))
+        change = {'profileId': '8' * 64, 'expectedRevision': 2, 'banned': True, 'changedAtMs': 3000}
+        changed_rows = [self.rows[0], ['8' * 64, True, 3, 3000]]
+        digest = relay_deny_policy.deny_policy_digest(changed_rows)
+        successor = {'revision': 2, 'operation': '9' * 64, 'digest': 'a' * 64}
+        prepared = self._runtime_request('deny-policy-transition', policyDigest=digest, action='prepare',
+                                         predecessor=self.head, successor=successor, change=change)
+        self.assertEqual(self._runtime_exchange('deny-policy-transition', prepared)['status'], 'prepared')
+        self.assertEqual(self._runtime_exchange('deny-policy-transition', prepared)['status'], 'prepared')
+        with self.assertRaises(ValueError):
+            self._runtime_exchange('deny-policy-capabilities', first)
+        self.assertEqual(release.read_relay_recovery_floor(self.directory)['authority']['pending'], successor)
+        finalized = self._runtime_request('deny-policy-transition', policyDigest=digest, action='finalize',
+                                          predecessor=self.head, successor=successor, change=change)
+        with patch.object(relay_deny_policy.RelayDenyPolicy, 'reconcile_committed', side_effect=OSError('crash')):
+            with self.assertRaisesRegex(OSError, 'crash'):
+                self._runtime_exchange('deny-policy-transition', finalized)
+        with self.assertRaises(ValueError):
+            self._runtime_exchange('deny-policy-capabilities',
+                                   self._runtime_request('deny-policy-capabilities', head=successor))
+        self.assertEqual(self._runtime_exchange('deny-policy-transition', finalized)['status'], 'finalized')
+        with self.assertRaisesRegex(ValueError, 'FINALIZE evidence changed'):
+            self._runtime_exchange('deny-policy-transition', finalized)
+        forged = self._runtime_request('deny-policy-transition', policyDigest=digest, action='finalize',
+                                       predecessor=self.head | {'operation': 'b' * 64},
+                                       successor=successor, change=change | {'changedAtMs': 4000})
+        with self.assertRaisesRegex(ValueError, 'FINALIZE evidence changed'):
+            self._runtime_exchange('deny-policy-transition', forged)
+        self.assertEqual(self._runtime_exchange('deny-policy-capabilities',
+                         self._runtime_request('deny-policy-capabilities', head=successor))['policyDigest'], digest)
+
+    def test_partial_activation_cannot_stage_a_policy_transition(self):
+        self.manager.establish_relay_deny_policy()
+        record = release.read_relay_recovery_floor(self.directory)
+        record['minimumProtocol'] = 2
+        config.save(self.manager.relay_recovery.path, record)
+        successor = {'revision': 2, 'operation': '9' * 64, 'digest': 'a' * 64}
+        request = self._runtime_request('deny-policy-transition',
+                                        policyDigest=relay_deny_policy.deny_policy_digest(self.rows),
+                                        action='prepare', predecessor=self.head, successor=successor, change=None)
+        with self.assertRaisesRegex(ValueError, 'not activated'):
+            self._runtime_exchange('deny-policy-transition', request)
+        key = bootstrap.read_key(self.directory)
+        policy = relay_deny_policy.RelayDenyPolicy(self.directory, self.project, self.relay_id, key,
+                                                  max_rows=100_000)
+        self.assertEqual(policy.current(self.generation, self.head)['rows'], self.rows)
+
+    def test_activated_floor_denies_missing_policy_evidence(self):
+        self.manager.establish_relay_deny_policy()
+        names = (release.RELAY_DENY_POLICY_MARKER, release.RELAY_DENY_POLICY_FILE, bootstrap.KEY_FILE)
+        saved = {name: (self.directory / name).read_bytes() for name in names}
+        request = self._runtime_request('deny-policy-capabilities', head=self.head)
+        for missing in ((names[0],), (names[1],), (names[2],), names[:2]):
+            with self.subTest(missing=missing):
+                for name in names:
+                    config.atomic(self.directory / name, saved[name])
+                for name in missing:
+                    (self.directory / name).unlink()
+                with self.assertRaises(ValueError):
+                    self._runtime_exchange('deny-policy-capabilities', request)
+
+
+if __name__ == '__main__':
+    unittest.main()

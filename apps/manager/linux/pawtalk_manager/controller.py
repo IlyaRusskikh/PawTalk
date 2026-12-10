@@ -1019,15 +1019,48 @@ class RelayRecoveryAuthority:
             raise ValueError('Relay reset worker head is not committed and clean')
 
     def deny_policy_runtime(self, operation, binding, request, secret, deadline, require_live=None):
-        """Only authenticated, current bridge discovery is enabled."""
+        """Serve the negotiated bridge only with exact protected policy evidence."""
+        from .relay_deny_policy import RelayDenyPolicy, _MAX_ROWS, deny_policy_digest
+        from .relay_deny_policy_bootstrap import read_key
+        from .release import has_relay_deny_policy_evidence
+
         self._require_admin()
         started = monotonic()
         scope, fields, remaining_ms = _verify_relay_deny_policy_request(
             operation, binding, request, secret, time.time_ns() // 1_000_000)
-        if operation != 'deny-policy-capabilities':
-            raise ValueError('Relay deny policy bridge is unavailable')
         deadline = min(deadline, started + remaining_ms / 1000)
         project, relay_id, generation, _ = scope
+        if not has_relay_deny_policy_evidence(self.directory):
+            if operation != 'deny-policy-capabilities':
+                raise ValueError('Relay deny policy bridge is unavailable')
+            with lock(self.lock_file, timeout=_remaining_relay_host_window(deadline, 'deny policy discovery')):
+                if require_live is not None:
+                    require_live()
+                record = self._read(project, generation, require_artifact=True, relay_id=relay_id)
+                authority = record['authority']
+                # The floor is advanced to v3 only after protected publication.
+                # Missing evidence after that point is loss, never negotiation.
+                if record['minimumProtocol'] >= RELAY_DENY_POLICY_PROTOCOL:
+                    raise ValueError('Activated Relay deny policy evidence is missing')
+                if (authority.get('relayId') != relay_id or authority['pending'] is not None
+                        or authority['committed'] != request['head'] or authority.get('genesisAvailable') is True):
+                    raise ValueError('Relay deny policy discovery does not match the current negotiated authority')
+                mac = _relay_host_mac(secret, 'pawtalk-relay-host-deny-policy-capabilities-response-v1',
+                                      (*fields, 'unavailable'))
+                if require_live is not None:
+                    require_live()
+                _remaining_relay_host_window(deadline, 'deny policy discovery')
+                return {'version': _DENY_POLICY_VERSION, 'status': 'unavailable', 'mac': mac}
+
+        key = read_key(self.directory)
+        if key is None:
+            raise ValueError('Relay deny policy activation key is missing')
+        policy = RelayDenyPolicy(self.directory, project, relay_id, key, max_rows=_MAX_ROWS)
+        if operation == 'deny-policy-reset-page':
+            raise ValueError('Relay deny policy reset page requires the isolated reset worker')
+        if operation == 'deny-policy-transition':
+            return self._deny_policy_transition_runtime(policy, request, secret, fields, project, relay_id,
+                                                        generation, deadline, require_live)
         with lock(self.lock_file, timeout=_remaining_relay_host_window(deadline, 'deny policy discovery')):
             if require_live is not None:
                 require_live()
@@ -1037,12 +1070,79 @@ class RelayRecoveryAuthority:
                     or authority['pending'] is not None or authority['committed'] != request['head']
                     or authority.get('genesisAvailable') is True):
                 raise ValueError('Relay deny policy discovery does not match the current negotiated authority')
+            state = policy._read()
+            policy._require_confirmed_anchor(generation, request['head'])
+            if (state['generation'] != generation or state['head'] != request['head'] or state['pending'] is not None):
+                raise ValueError('Relay deny policy requires reconciliation')
+            policy_digest = deny_policy_digest(state['rows'])
             mac = _relay_host_mac(secret, 'pawtalk-relay-host-deny-policy-capabilities-response-v1',
-                                  (*fields, 'unavailable'))
+                                  (*fields, 'available', policy_digest))
             if require_live is not None:
                 require_live()
             _remaining_relay_host_window(deadline, 'deny policy discovery')
-            return {'version': _DENY_POLICY_VERSION, 'status': 'unavailable', 'mac': mac}
+            return {'version': _DENY_POLICY_VERSION, 'status': 'available', 'policyDigest': policy_digest, 'mac': mac}
+
+    def _deny_policy_transition_runtime(self, policy, request, secret, fields, project, relay_id,
+                                        generation, deadline, require_live):
+        """Stage policy before Host PREPARE and reconcile only after exact Host FINALIZE."""
+        predecessor, successor = request['predecessor'], request['successor']
+        action = request['action']
+        if require_live is not None:
+            require_live()
+        _remaining_relay_host_window(deadline, 'deny policy transition')
+        if action == 'prepare':
+            # A partial first publication has a marker but still retains the
+            # v2 floor. Never stage policy before that promotion completes.
+            with lock(self.lock_file, timeout=_remaining_relay_host_window(deadline, 'deny policy transition')):
+                record = self._read(project, generation, require_artifact=True, relay_id=relay_id)
+                if record['minimumProtocol'] < RELAY_DENY_POLICY_PROTOCOL:
+                    raise ValueError('Relay deny policy transition is not activated')
+            policy.prepare(generation, predecessor, successor, request['policyDigest'], change=request['change'])
+        with lock(self.lock_file, timeout=_remaining_relay_host_window(deadline, 'deny policy transition')):
+            if require_live is not None:
+                require_live()
+            record = self._read(project, generation, require_artifact=True, relay_id=relay_id)
+            authority = record['authority']
+            state = policy._read()
+            expected = {'generation': generation, 'head': successor,
+                        'policyDigest': request['policyDigest'], 'change': request['change']}
+            if (record['minimumProtocol'] < RELAY_DENY_POLICY_PROTOCOL or authority.get('relayId') != relay_id
+                    or authority.get('genesisAvailable') is True or state['project'] != project
+                    or state['relayId'] != relay_id):
+                raise ValueError('Relay deny policy transition scope changed')
+            if action == 'prepare':
+                if (state['generation'] != generation or state['head'] != predecessor
+                        or state['pending'] != expected or authority['committed'] != predecessor
+                        or authority['pending'] not in (None, successor)):
+                    raise ValueError('Relay deny policy PREPARE evidence changed')
+                if authority['pending'] is None:
+                    authority['pending'] = successor
+                    if require_live is not None:
+                        require_live()
+                    save(self.path, record)
+                status = 'prepared'
+            else:
+                if (state['generation'] != generation or state['head'] != predecessor
+                        or state['pending'] != expected):
+                    # The clean projection no longer records the predecessor or
+                    # change. Discovery at the successor is the retry receipt.
+                    raise ValueError('Relay deny policy FINALIZE evidence changed')
+                elif authority['committed'] == predecessor and authority['pending'] == successor:
+                    authority.update(committed=successor, pending=None)
+                    if require_live is not None:
+                        require_live()
+                    save(self.path, record)
+                elif authority['committed'] != successor or authority['pending'] is not None:
+                    raise ValueError('Relay deny policy Host successor is not committed')
+                status = 'finalized'
+            _remaining_relay_host_window(deadline, 'deny policy transition')
+        if action == 'finalize':
+            policy.reconcile_committed(generation, successor)
+        if require_live is not None:
+            require_live()
+        _remaining_relay_host_window(deadline, 'deny policy transition')
+        mac = _relay_host_mac(secret, 'pawtalk-relay-host-deny-policy-transition-response-v1', (*fields, status))
+        return {'version': _DENY_POLICY_VERSION, 'status': status, 'mac': mac}
 
     def handle_runtime_request(self, data, binding, secret, deadline, require_live=None):
         """Dispatch one bounded request after the transport has checked its caller."""
@@ -1266,6 +1366,84 @@ class Controller:
 
     def config(self):
         return read_config(self.etc/'config.env')
+
+    def establish_relay_deny_policy(self):
+        """Promote a stopped, clean v2 Relay using its verified ban projection.
+
+        This intentionally has no ordinary CLI entry point until the stopped
+        Server export and positive protocol-3 runtime have passed together.
+        """
+        from .relay_deny_policy import RelayDenyPolicy, _MAX_ROWS
+        from .relay_deny_policy_bootstrap import establish_verified, make_request, read_key, verify_response
+        from .release import has_relay_deny_policy_evidence
+
+        self.relay_recovery._require_admin()
+        if sys.platform != 'linux' or os.geteuid() != 0:
+            raise PermissionError('Relay deny policy bootstrap requires the local Linux Manager')
+        recovery = self.relay_recovery
+        with (recovery.reset_runtime_lease(), lock(self.directory / 'relay-supervisor.lock', timeout=0),
+              self.runtime.relay_reset_daemon()):
+            with lock(recovery.lock_file, timeout=5):
+                state = read_relay_installation(self.directory)
+                retained = read_relay_recovery_floor(self.directory)
+                if state is None or retained is None or retained['schema'] != 2:
+                    raise ValueError('Missing installed Relay for deny policy bootstrap')
+                registered = retained['authority']
+                floor = recovery._read(state['project'], registered['generation'], require_artifact=True,
+                                       relay_id=registered['relayId'])
+                authority = floor['authority']
+                activated = has_relay_deny_policy_evidence(self.directory)
+                if (floor['minimumProtocol'] != 2 or authority['pending'] is not None
+                        or authority.get('genesisAvailable') is True
+                        or self.journal.exists() or self.relay_reset_journal.exists()):
+                    raise ValueError('Relay deny policy bootstrap requires a clean v2 Host authority')
+                if not activated:
+                    require_legacy_relay_authority(self.directory, floor)
+                head = dict(authority['committed'])
+                config = self.config()
+            if activated:
+                key = read_key(self.directory)
+                if key is None:
+                    raise ValueError('Relay deny policy activation key is missing')
+                policy = RelayDenyPolicy(self.directory, state['project'], registered['relayId'], key,
+                                         max_rows=_MAX_ROWS)
+                projection = policy.current(registered['generation'], head)
+                with lock(recovery.lock_file, timeout=5):
+                    current = recovery._read(state['project'], registered['generation'], require_artifact=True,
+                                             relay_id=registered['relayId'])
+                    if (read_relay_installation(self.directory) != state or current != floor or self.config() != config):
+                        raise ValueError('Relay Host evidence changed before deny policy reconciliation')
+                    current['minimumProtocol'] = RELAY_DENY_POLICY_PROTOCOL
+                    save(recovery.path, current)
+                return {'status': 'resumed', 'generation': registered['generation'], 'head': head,
+                        'policyDigest': projection['policyDigest']}
+            binding = {'project': state['project'], 'relayId': registered['relayId'], 'generation': registered['generation'],
+                       'runtimeId': secrets.token_hex(16)}
+            secret = secrets.token_bytes(32)
+            request = make_request(binding, head, secret)
+            proof = self.runtime.run_relay_deny_bootstrap_worker(state, request)
+            projection = verify_response(request, proof, secret)
+            with lock(recovery.lock_file, timeout=5):
+                current = recovery._read(state['project'], registered['generation'], require_artifact=True,
+                                         relay_id=registered['relayId'])
+                require_legacy_relay_authority(self.directory, current)
+                if (read_relay_installation(self.directory) != state or current != floor or self.config() != config
+                        or current['authority']['pending'] is not None or self.journal.exists()
+                        or self.relay_reset_journal.exists()):
+                    raise ValueError('Relay Host evidence changed during deny policy bootstrap')
+            policy = establish_verified(self.directory, state['project'], registered['relayId'], registered['generation'], head,
+                                        projection)
+            policy.current(registered['generation'], head)
+            with lock(recovery.lock_file, timeout=5):
+                current = recovery._read(state['project'], registered['generation'], require_artifact=True,
+                                         relay_id=registered['relayId'])
+                if (read_relay_installation(self.directory) != state or current != floor
+                        or current['authority']['pending'] is not None):
+                    raise ValueError('Relay Host evidence changed before deny policy activation')
+                current['minimumProtocol'] = RELAY_DENY_POLICY_PROTOCOL
+                save(recovery.path, current)
+            return {'status': 'activated', 'generation': registered['generation'], 'head': head,
+                    'policyDigest': projection['policyDigest']}
 
     def provision_relay_authority(self, relay_id, generation):
         """Record the initial head derived by the current verified Server, without activating it."""

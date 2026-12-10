@@ -22,6 +22,7 @@ const (
 	relayDenyPolicyDiscovery    = "deny-policy-capabilities"
 	relayDenyPolicyResetPage    = "deny-policy-reset-page"
 	relayDenyPolicyUnavailable  = "unavailable"
+	relayDenyPolicyAvailable    = "available"
 	relayDenyPolicyDomainPrefix = "pawtalk-relay-host-"
 )
 
@@ -67,20 +68,27 @@ func newRelayDenyPolicyRequest(binding relayHostBinding, clock func() time.Time)
 
 // Verify the deployed Manager's authenticated "unavailable" response. This
 // is compatibility evidence only and deliberately cannot authorize reset.
-func verifyUnavailableRelayDenyPolicyBridge(ctx context.Context, binding relayHostBinding, head relayHostAuthorityHead,
+type relayDenyPolicyCapability struct {
+	Available    bool
+	PolicyDigest string
+	observation  verifiedRelayHostObservation
+}
+
+func queryRelayDenyPolicyCapability(ctx context.Context, binding relayHostBinding, head relayHostAuthorityHead,
 	secret [32]byte, clock func() time.Time, exchange exchangeRelayDenyPolicy,
-) error {
+) (relayDenyPolicyCapability, error) {
+	denied := relayDenyPolicyCapability{}
 	if !binding.valid() || !head.valid() || secret == [32]byte{} || clock == nil || exchange == nil || ctx.Err() != nil {
-		return errRelayDenyPolicyWire
+		return denied, errRelayDenyPolicyWire
 	}
 	request, err := newRelayDenyPolicyRequest(binding, clock)
 	if err != nil {
-		return err
+		return denied, err
 	}
 	fields := appendRelayDenyHead(request.fields(), head)
 	mac, err := relayDenyPolicyMAC(secret, relayDenyPolicyDiscovery, "request", fields)
 	if err != nil {
-		return err
+		return denied, err
 	}
 	request.MAC = hex.EncodeToString(mac)
 	body := struct {
@@ -89,21 +97,57 @@ func verifyUnavailableRelayDenyPolicyBridge(ctx context.Context, binding relayHo
 	}{request, head}
 	reply, err := callRelayDenyPolicy(ctx, request, relayDenyPolicyDiscovery, body, clock, exchange)
 	if err != nil {
-		return err
+		return denied, err
 	}
 	object, err := decodeRelayDenyPolicyObject(reply, "version", "status", "mac")
 	if err != nil {
-		return err
+		object, err = decodeRelayDenyPolicyObject(reply, "version", "status", "policyDigest", "mac")
+		if err != nil {
+			return denied, err
+		}
 	}
 	var status string
-	if !bytes.Equal(object["version"], []byte("1")) || json.Unmarshal(object["status"], &status) != nil ||
-		status != relayDenyPolicyUnavailable {
-		return errRelayDenyPolicyWire
+	if !bytes.Equal(object["version"], []byte("1")) || json.Unmarshal(object["status"], &status) != nil {
+		return denied, errRelayDenyPolicyWire
 	}
-	if err := verifyRelayDenyPolicyMAC(secret, relayDenyPolicyDiscovery, append(fields, status), object["mac"]); err != nil {
-		return err
+	switch status {
+	case relayDenyPolicyUnavailable:
+		if object["policyDigest"] != nil {
+			return denied, errRelayDenyPolicyWire
+		}
+	case relayDenyPolicyAvailable:
+		if json.Unmarshal(object["policyDigest"], &denied.PolicyDigest) != nil ||
+			!validHexID(denied.PolicyDigest, 64) {
+			return relayDenyPolicyCapability{}, errRelayDenyPolicyWire
+		}
+		denied.Available = true
+		fields = append(fields, status, denied.PolicyDigest)
+	default:
+		return relayDenyPolicyCapability{}, errRelayDenyPolicyWire
+	}
+	if !denied.Available {
+		fields = append(fields, status)
+	}
+	if err := verifyRelayDenyPolicyMAC(secret, relayDenyPolicyDiscovery, fields, object["mac"]); err != nil {
+		return relayDenyPolicyCapability{}, err
 	}
 	if !request.current(ctx, clock) {
+		return relayDenyPolicyCapability{}, errRelayDenyPolicyWire
+	}
+	if denied.Available {
+		denied.observation = verifiedRelayHostObservation{binding: binding, head: head,
+			issuedAtMS: request.IssuedAtMS, expiresAtMS: request.ExpiresAtMS, deadline: request.deadline}
+	}
+	return denied, nil
+}
+
+// Legacy deployment evidence remains explicit; an available v3 answer must
+// never be silently accepted by a caller that cannot enforce the v3 protocol.
+func verifyUnavailableRelayDenyPolicyBridge(ctx context.Context, binding relayHostBinding, head relayHostAuthorityHead,
+	secret [32]byte, clock func() time.Time, exchange exchangeRelayDenyPolicy,
+) error {
+	result, err := queryRelayDenyPolicyCapability(ctx, binding, head, secret, clock, exchange)
+	if err != nil || result.Available {
 		return errRelayDenyPolicyWire
 	}
 	return nil
