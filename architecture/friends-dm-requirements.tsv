@@ -75,7 +75,7 @@ requirement	dag_area	status	verification_reference	revision
 В74	A1, A5	partial	acceptance: clean identity creation and Community credential isolation	36c30b47
 В75	A3	partial	E-28, E-38, E-46	-
 В76	A3	partial	E-28, E-38, E-46	-
-В77	A3	partial	E-499, E-527, acceptance: inactivity drain, exact grant basis and managed Linux clean stop	ef483b9f, 2727a1a4, 8724ff67, b059482a, eeb1675
+В77	A3	partial	E-499, E-527, acceptance: inactivity drain, exact grant basis and managed Linux clean stop, acceptance: full disposable WSL systemd recovery and quarantine run	ef483b9f, 2727a1a4, 8724ff67, b059482a, eeb1675 + 2026-12-11 QA
 В78	A3	partial	E-28, E-38, E-46	-
 В79	A4	partial	E-11	-
 В80	A4	partial	E-11	-
