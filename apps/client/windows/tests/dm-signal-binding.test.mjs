@@ -20,7 +20,7 @@ const wire = Buffer.from([3, 9]);
 const plaintext = Buffer.from('decoded fixture');
 const signalPath = process.env.PAWTALK_TEST_LIBSIGNAL_PACKAGE;
 
-test('native Signal opens a simultaneous session continuation without accessing prekeys and rejects a fresh pinned initiation',
+test('native Signal continues simultaneous sessions without prekeys and consumes a reissued pair for only one initiator',
   { skip: !signalPath }, async t => {
     const api = createRequire(import.meta.url)(resolve(signalPath));
     const id = digit => digit.repeat(64);
@@ -115,6 +115,39 @@ test('native Signal opens a simultaneous session continuation without accessing 
       'denial leaves the session and all protected prekey records unchanged');
     assert.deepEqual(first.prekeyAccesses, []);
     assert.deepEqual(second.prekeyAccesses, []);
+
+    // Two unrelated initiators can be handed the same bundle by a faulty or
+    // malicious Relay. The recipient serializes their writes and only one
+    // independent session may consume the ordinary EC/PQ pair.
+    const raceRecipient = await device({ profileId: id('1'), deviceId: id('a'), registrationId: 44 });
+    const raceFirst = await device({ profileId: id('2'), deviceId: id('b'), registrationId: 45 });
+    const raceSecond = await device({ profileId: id('3'), deviceId: id('c'), registrationId: 46 });
+    const raceThird = await device({ profileId: id('4'), deviceId: id('d'), registrationId: 47 });
+    const sharedBundle = await oneTime(raceRecipient);
+    const spareBundle = await oneTime(raceRecipient, 1);
+    assert.notEqual(sharedBundle.preKeyId(), spareBundle.preKeyId());
+    assert.notEqual(sharedBundle.kyberPreKeyId(), spareBundle.kyberPreKeyId());
+    const racePackets = await Promise.all([
+      send(raceFirst, raceRecipient, 'd', sharedBundle),
+      send(raceSecond, raceRecipient, 'e', sharedBundle),
+    ]);
+    assert.deepEqual(racePackets.map(packet => packet.wire[0]), [PreKey, PreKey]);
+    const settled = await Promise.allSettled(racePackets.map((packet, index) =>
+      receive(raceRecipient, index === 0 ? raceFirst : raceSecond, packet)));
+    assert.equal(settled.filter(result => result.status === 'fulfilled').length, 1);
+    assert.equal(settled.filter(result => result.status === 'rejected').length, 1);
+    const rejection = settled.find(result => result.status === 'rejected').reason;
+    assert.match(String(rejection), /prekey|PreKey|decryption/i);
+    const sparePacket = await send(raceThird, raceRecipient, 'f', spareBundle);
+    assert.equal(sparePacket.wire[0], PreKey);
+    assert.ok((await receive(raceRecipient, raceThird, sparePacket)).equals(synthetic));
+    const spent = raceRecipient.state();
+    for (const [namespace, prekeyId] of [['prekey-ec', sharedBundle.preKeyId()],
+      ['prekey-pq', sharedBundle.kyberPreKeyId()]]) {
+      const stateKey = `state.${namespace}.${raceRecipient.identity.profileId}.${raceRecipient.identity.deviceId}:${prekeyId}`;
+      assert.equal(spent.has(stateKey), false);
+      assert.deepEqual(spent.get(stateKey.replace(`.${namespace}.`, `.${namespace}-spent.`)), Buffer.of(1));
+    }
   });
 
 test('Signal registration needs a local key and exact stored bytes which are wiped after use', async () => {
