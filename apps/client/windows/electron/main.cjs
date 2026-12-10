@@ -190,7 +190,8 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
   const nativeContext = { ...nativeSignal, identity, devices: relayDevice, rosters: rosterReader };
   const publishStandbyCapability = (feature, scope) => publishNativeStandbyCapability({ ...nativeContext, ...scope, feature });
   const openStandbyCapability = (feature, scope) => openNativeStandbyCapability({ ...scope, feature });
-  const consent = nativeSignal && createFriendsNativeConsentProvider({ credentials, friendsIdentity: identity, trackRevocations: true });
+  const consent = nativeSignal && createFriendsNativeConsentProvider({ credentials, friendsIdentity: identity,
+    trackRevocations: true, ...(nativeSignal.openTLS && { openTLS: nativeSignal.openTLS }) });
   const direct = nativeSignal?.directTextTTL && createNativeFriendsDirectMessaging({
     api: nativeSignal.api, devices: relayDevice, consent, textTTL: nativeSignal.directTextTTL,
     requireCompleteTextRoster: nativeSignal.requireCompleteTextRoster,
@@ -1314,6 +1315,7 @@ module.exports = Object.freeze({
       Number.isSafeInteger(nativeSignal.maximumRequests) && nativeSignal.maximumRequests > 0 &&
       (nativeSignal.verifyPending === undefined || typeof nativeSignal.verifyPending === 'function') &&
       (nativeSignal.authorizePending === undefined || typeof nativeSignal.authorizePending === 'function') &&
+      (nativeSignal.openTLS === undefined || typeof nativeSignal.openTLS === 'function') &&
       (directTextTTL === undefined || (Number.isSafeInteger(directTextTTL) && directTextTTL > 0)) &&
       (requireCompleteTextRoster === undefined || (typeof requireCompleteTextRoster === 'boolean' && directTextTTL !== undefined)) &&
       (attachments === undefined || (directTextTTL !== undefined && Number.isSafeInteger(attachments?.fileTTL) &&
@@ -1386,6 +1388,7 @@ module.exports = Object.freeze({
       ...(firstContactRequests && { firstContactRequests: Object.freeze({ resolveAdmission: firstContactRequests.resolveAdmission?.bind(firstContactRequests),
         ...(nativeSignal ? { nativeSignal: Object.freeze({ api: nativeSignal.api, policy: nativeSignal.policy,
           maximumRequests: nativeSignal.maximumRequests, directTextTTL, requireCompleteTextRoster,
+          ...(nativeSignal.openTLS && { openTLS: nativeSignal.openTLS }),
           verifyPending: nativeSignal.verifyPending?.bind(nativeSignal),
           authorizePending: nativeSignal.authorizePending?.bind(nativeSignal),
           interactive: nativeInteractive,

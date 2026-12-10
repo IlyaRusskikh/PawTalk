@@ -17,6 +17,14 @@ const { signatureFrame } = require('../../../../shared/framing.mjs');
 const { persistFriendsSealedFile } = require('../electron/friends-sealed-file-store.cjs');
 const { dmFileManifestDigest, dmFileCaptionDigest } = require('../electron/dm-file-envelope.cjs');
 const { FriendsPairStore } = require('../electron/friends-pair-store.cjs');
+const { FriendsIdentity } = require('../electron/friends-identity.cjs');
+const { FriendsRelayAdmissions } = require('../electron/friends-relay-admissions.cjs');
+const { FriendsRelaySelections } = require('../electron/friends-relay-selections.cjs');
+const { stageAcceptedConsentFromTransaction, listPendingAcceptedConsentsFromTransaction } = require('../electron/friends-accepted-consent.cjs');
+const { saveFirstContactReturnFromTransaction, readFirstContactReturnFromTransaction } = require('../electron/friends-first-contact-return.cjs');
+const { verifyPrivateFriendRequest } = require('../electron/friends-request-proof.cjs');
+const { saveFriendsRelationshipRequestFromTransaction,
+  saveFriendsRelationshipAcceptanceFromTransaction } = require('../electron/friends-relationship-proof.cjs');
 const { createFriendsHistoryService, registerFriendsHistoryIPC } = require('../electron/friends-history-service.cjs');
 const { createDMSignalBinding } = require('../electron/dm-signal-binding.cjs');
 const { readStagedOutgoingDMFileFromTransaction } = require('../electron/dm-outgoing-file.cjs');
@@ -50,6 +58,13 @@ async function party(input, name, api, native) {
   const profile = { profileId: expected.profileId, profileKey: proof.root };
   const result = await initializeParty({ name, native, api, device, profile, proof, clock });
   assert.equal(result.rosterHead, expected.rosterHead);
+  if (qualifyStockWindows) {
+    const root = Buffer.from(name === 'sender' ? input.senderRootKey : input.recipientRootKey, 'base64');
+    try { await result.credentials.save('pawtalk:friends:root:v1', root.toString('base64url')); }
+    finally { root.fill(0); }
+    result.identity = new FriendsIdentity(result.credentials);
+    assert.equal((await result.identity.get()).profileId, profile.profileId);
+  }
   if (qualifyStockWindows && name !== 'legacy') result.stockHome = path.join(input.directory, 'stock-' + name);
   return { ...result, name, profile, privateKey, rosterProof: proof, async reopen() {
     await this.storage.close();
@@ -57,7 +72,43 @@ async function party(input, name, api, native) {
   } };
 }
 
-async function seedFriendship(sender, recipient) {
+async function signedFriendship(sender, recipient, requestId) {
+  const issuedAtMs = clock() - 2_000;
+  const acceptedAtMs = issuedAtMs + 1_000;
+  const issued = await sender.identity.issuePrivateFriendRequest({ expectedProfileId: sender.local.profileId,
+    recipientProfileId: recipient.local.profileId, requestId, issuedAtMs, expiresAtMs: issuedAtMs + 60_000 });
+  assert.equal(issued.status, 'issued-request');
+  const checked = await verifyPrivateFriendRequest({ proof: issued.proof,
+    expectedSenderProfileId: sender.local.profileId, expectedRecipientProfileId: recipient.local.profileId,
+    pinnedSenderRoot: sender.profile.profileKey, nowMs: acceptedAtMs });
+  assert.equal(checked.status, 'verified');
+  const accepted = await recipient.identity.issuePrivateFriendResolution({ expectedProfileId: recipient.local.profileId,
+    request: checked.request, kind: 'accept', issuedAtMs: acceptedAtMs });
+  assert.equal(accepted.status, 'issued-resolution');
+  return { request: issued.proof, acceptance: accepted.proof, row: {
+    requestId: checked.request.requestId, requestDigest: checked.request.requestDigest,
+    senderProfileId: sender.local.profileId, recipientProfileId: recipient.local.profileId,
+    issuedAtMs, expiresAtMs: checked.request.expiresAtMs, status: 'accepted',
+  }, friendSinceMs: acceptedAtMs };
+}
+
+async function seedFriendship(sender, recipient, signed) {
+  const { profileId: localProfileId } = sender.local;
+  const { profileId: peerProfileId } = recipient.local;
+  const now = signed.friendSinceMs;
+  const pairs = new FriendsPairStore({ storage: sender.storage, localProfileId });
+  const pair = { localProfileId, peerProfileId, blocked: false, closedThroughMs: 0, revision: 1, changedAtMs: now, friendSinceMs: now,
+    requests: [signed.row] };
+  await sender.storage.transaction(async tx => {
+    assert.equal(await pairs.compareAndSetPairFromTransaction(tx, localProfileId, peerProfileId, null,
+      { peerRoot: recipient.profile.profileKey, peerTrust: 'tofu', pair }), true);
+    const scope = { localProfileId, peerProfileId, pair, nowMs: clock() };
+    assert.equal(await saveFriendsRelationshipRequestFromTransaction(tx, { ...scope, proof: signed.request }), true);
+    assert.equal(await saveFriendsRelationshipAcceptanceFromTransaction(tx, { ...scope, proof: signed.acceptance }), true);
+  });
+}
+
+async function seedSyntheticFriendship(sender, recipient) {
   const { profileId: localProfileId } = sender.local;
   const { profileId: peerProfileId } = recipient.local;
   const now = clock();
@@ -65,7 +116,8 @@ async function seedFriendship(sender, recipient) {
   const pair = { localProfileId, peerProfileId, blocked: false, closedThroughMs: 0, revision: 1, changedAtMs: now, friendSinceMs: now,
     requests: [{ requestId: id(), requestDigest: id(), senderProfileId: localProfileId, recipientProfileId: peerProfileId,
       issuedAtMs: now - 1, expiresAtMs: now + 60_000, status: 'accepted' }] };
-  assert.equal(await pairs.compareAndSetPair(localProfileId, peerProfileId, null, { peerRoot: recipient.profile.profileKey, peerTrust: 'tofu', pair }), true);
+  assert.equal(await pairs.compareAndSetPair(localProfileId, peerProfileId, null,
+    { peerRoot: recipient.profile.profileKey, peerTrust: 'tofu', pair }), true);
 }
 
 function nativeStorage(api, local, peer) {
@@ -105,6 +157,70 @@ function mailboxOptions(relay, name, party) {
   const { expected } = relay[party.name];
   return { origin, expected, signal, openTLS: fixtureTLS(relay, origin, expected.fingerprint, { pinOnly: true }),
     signChallenge: challenge => party.devices.signRelayChallenge({ ...challenge, clock }), withHandshakeSend: guard.withSend };
+}
+
+async function confirmRouteOffers(relay, name, sender, recipients) {
+  const senderBox = await openRelayMailbox(mailboxOptions(relay, name, sender));
+  try {
+    for (const consent of relay.consents) {
+      const peer = recipients.find(item => item.local.deviceId === consent.deviceId);
+      assert.ok(peer, 'Consent must address an exact recipient device');
+      const peerBox = await openRelayMailbox(mailboxOptions(relay, name, peer));
+      try {
+        const request = { digest: consent.digest };
+        assert.deepEqual(await senderBox.lookupDirectConsent(request, guard), { active: false });
+        assert.deepEqual(await senderBox.confirmDirectConsent(request, guard), { committed: false });
+        assert.deepEqual(await peerBox.lookupDirectConsent(request, guard), { active: false });
+        assert.deepEqual(await peerBox.confirmDirectConsent(request, guard), { committed: true });
+        assert.equal((await senderBox.lookupDirectConsent(request, guard)).active, true);
+        assert.equal((await peerBox.lookupDirectConsent(request, guard)).active, true);
+      } finally { peerBox.close(); }
+    }
+  } finally { senderBox.close(); }
+}
+
+async function stageStockConsent(relay, name, local, peer, signed) {
+  const consent = relay.consents.find(item => item.deviceId === peer.local.deviceId);
+  assert.ok(consent && consent.requestId === signed.row.requestId);
+  const options = mailboxOptions(relay, name, local);
+  const route = { origin: options.origin, relayId: options.expected.relayId,
+    generationId: options.expected.generationId, tlsFingerprint: options.expected.fingerprint };
+  const mailbox = await openRelayMailbox(options);
+  let observed;
+  try { observed = await mailbox.lookupDirectConsent({ digest: consent.digest }, guard); }
+  finally { mailbox.close(); }
+  assert.equal(observed.active, true);
+  const { profileId: localProfileId, deviceId: localDeviceId } = local.local;
+  const { profileId: peerProfileId, deviceId: peerDeviceId } = peer.local;
+  const admissions = new FriendsRelayAdmissions({ storage: local.storage, profileId: localProfileId, clock });
+  const saved = await admissions.save({ expectedRevision: 0, requireCurrent: active,
+    result: { origin: route.origin, relayId: route.relayId, generationId: route.generationId,
+      fingerprint: route.tlsFingerprint, grantId: relay.grants[local.name], profileId: localProfileId,
+      deviceId: localDeviceId, expiresAtMs: Math.min(observed.expiresAtMs, clock() + 60_000) } });
+  assert.equal(saved.status, 'saved');
+  const selection = new FriendsRelaySelections({ storage: local.storage, localProfileId, clock });
+  assert.equal((await selection.select({ localDeviceId, peerProfileId, route, expectedRevision: 0,
+    requireCurrent: active })).status, 'selected');
+  const locator = { direction: local.name === 'sender' ? 'outgoing' : 'incoming',
+    localProfileId, localDeviceId, peerProfileId, peerDeviceId, requestId: signed.row.requestId,
+    requestDigest: signed.row.requestDigest, expiresAtMs: Math.min(observed.expiresAtMs, signed.row.expiresAtMs),
+    peerRoot: peer.profile.profileKey, peerSignalPublicKey: peer.proof.signalPublicKey, route };
+  const pair = (await new FriendsPairStore({ storage: local.storage, localProfileId })
+    .readPair(localProfileId, peerProfileId)).pair;
+  await local.storage.transaction(async tx => {
+    assert.equal(await saveFirstContactReturnFromTransaction(tx, locator), true);
+    const storedLocator = await readFirstContactReturnFromTransaction(tx, locator, clock());
+    assert.ok(storedLocator);
+    await stageAcceptedConsentFromTransaction(tx, { requireSelectedConsentRoute: true, locator: storedLocator,
+      proof: signed.acceptance, pair, nowMs: clock(), expiresAtMs: storedLocator.expiresAtMs });
+    const raw = await tx.getState('friends-accepted-consent', localProfileId);
+    assert.ok(raw, 'Signed acceptance must stage a protected consent job');
+    raw.fill(0);
+    const jobs = await listPendingAcceptedConsentsFromTransaction(tx, { storage: local.storage,
+      localProfileId, peerProfileId, nowMs: clock() });
+    assert.equal(jobs.length, 1);
+    assert.equal(jobs[0].requestDigest, signed.row.requestDigest);
+  });
 }
 
 async function openRoute(api, relay, name, sender, recipients) {
@@ -483,9 +599,16 @@ app.whenReady().then(async () => {
   try {
     for (const name of ['sender', 'qualified', 'legacy']) parties.push(await party(input, name, api, native));
     const [sender, ...recipients] = parties;
-    await seedFriendship(sender, recipients[0]);
+    if (qualifyStockWindows) {
+      await confirmRouteOffers(input.primary, 'primary', sender, recipients);
+      await confirmRouteOffers(input.alternate, 'alternate', sender, recipients);
+    }
+    const friendship = qualifyStockWindows ? await signedFriendship(sender, recipients[0], input.alternate.consents[0].requestId) : null;
+    if (friendship) await seedFriendship(sender, recipients[0], friendship);
+    else await seedSyntheticFriendship(sender, recipients[0]);
     for (const recipient of recipients) {
-      await seedFriendship(recipient, sender);
+      if (friendship) await seedFriendship(recipient, sender, friendship);
+      else await seedSyntheticFriendship(recipient, sender);
       await exchangeFixturePreKeys({ api, sender, recipient, senderPin: sender.proof.signalPublicKey, recipientPin: recipient.proof.signalPublicKey, clock });
     }
     const originAuthorization = hash(signatureFrame('pawtalk-friends-file-origin-v1', sender.local.profileId,
@@ -593,6 +716,7 @@ contextBridge.exposeInMainWorld('previewFixture', {
           qualified.storage = qualified.open('open');
         }
       }
+      await stageStockConsent(input.alternate, 'alternate', sender, qualified, friendship);
     }
     assert.deepEqual((await fs.readdir(sealed)).sort(), sealedNames);
     await alternate.targets.find(target => target.peer.name === 'qualified').withdraw();

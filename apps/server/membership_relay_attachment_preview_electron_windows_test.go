@@ -193,8 +193,9 @@ func openPreviewFixtureRelay(t *testing.T, ctx context.Context, scope relaypolic
 	mailbox.broker = broker.(*relayNativeCombinedFirstContactBroker).embeddedRelayBroker
 	publisher := relayDirectConsentPublisher{gate: gate, limits: policy.limits}
 	sender, qualified, legacy := left.participant(t, left.signer.device), right.participant(t, right.signer.device), right.participant(t, sibling)
-	consents := []relayFanoutConsent{seedRelayFanoutConsent(t, ctx, publisher, sender, qualified, 0),
-		seedRelayFanoutConsent(t, ctx, publisher, sender, legacy, 1)}
+	confirmInFixture := os.Getenv("PAWTALK_QUALIFY_PREVIEW_STOCK_WINDOWS") != "1"
+	consents := []relayFanoutConsent{seedRelayFanoutOffer(t, ctx, publisher, sender, qualified, 0, confirmInFixture),
+		seedRelayFanoutOffer(t, ctx, publisher, sender, legacy, 1, confirmInFixture)}
 	observer := &previewFixtureObserver{next: newRelayMailboxHTTPHandler(mailbox, 8), primary: primary, metadataOK: metadataOK,
 		objects: map[string]string{}, published: map[string]bool{}, submissions: map[string][]previewFixtureAttempt{}, counts: map[string]int{}}
 	server, cert := newRelayAttachmentHTTPTestServer(t, observer)
@@ -211,7 +212,7 @@ func openPreviewFixtureRelay(t *testing.T, ctx context.Context, scope relaypolic
 	}
 	return map[string]any{"origin": server.URL, "certPem": string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Certificate[0]})),
 		"sender": device(sender, left.signer.device), "qualified": device(qualified, right.signer.device), "legacy": device(legacy, sibling),
-		"consents": consents}, observer, broker
+		"consents": consents, "grants": map[string]string{"sender": left.grant, "qualified": right.grant, "legacy": right.grant}}, observer, broker
 }
 
 type previewFixtureResult struct {

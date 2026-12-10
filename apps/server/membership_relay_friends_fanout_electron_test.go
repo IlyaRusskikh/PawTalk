@@ -104,6 +104,12 @@ type relayFanoutConsent struct {
 func seedRelayFanoutConsent(t *testing.T, ctx context.Context, publisher relayDirectConsentPublisher,
 	sender, reader relayDirectRoutePairParticipant, index int,
 ) relayFanoutConsent {
+	return seedRelayFanoutOffer(t, ctx, publisher, sender, reader, index, true)
+}
+
+func seedRelayFanoutOffer(t *testing.T, ctx context.Context, publisher relayDirectConsentPublisher,
+	sender, reader relayDirectRoutePairParticipant, index int, confirm bool,
+) relayFanoutConsent {
 	t.Helper()
 	now := publisher.gate.clock().Truncate(time.Millisecond)
 	first, second := sender, reader
@@ -131,11 +137,13 @@ func seedRelayFanoutConsent(t *testing.T, ctx context.Context, publisher relayDi
 	}); err != nil {
 		t.Fatal(err)
 	}
-	for index, participant := range []relayDirectRoutePairParticipant{sender, reader} {
-		committed, err := publisher.confirm(ctx, terms, participant.Device,
-			func(context.Context, *sql.Tx) (relayDirectRoutePairParticipant, error) { return participant, nil })
-		if err != nil || committed != (index == 1) {
-			t.Fatalf("fanout fixture consent half %d: committed=%t, %v", index+1, committed, err)
+	if confirm {
+		for index, participant := range []relayDirectRoutePairParticipant{sender, reader} {
+			committed, err := publisher.confirm(ctx, terms, participant.Device,
+				func(context.Context, *sql.Tx) (relayDirectRoutePairParticipant, error) { return participant, nil })
+			if err != nil || committed != (index == 1) {
+				t.Fatalf("fanout fixture consent half %d: committed=%t, %v", index+1, committed, err)
+			}
 		}
 	}
 	return relayFanoutConsent{reader.Device.DeviceID, key.RequestID, digest}

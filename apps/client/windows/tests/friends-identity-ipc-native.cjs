@@ -60,6 +60,16 @@ const client = new Promise(resolve => {
 const withQualifiedPreview = process.argv.includes('--with-qualified-preview');
 const withNativeAttachments = process.argv.includes('--with-native-attachments') || withQualifiedPreview;
 let qualifiedPreviewScope;
+const trustedOpenTLS = () => assert.fail('No Relay dial in the identity smoke');
+let consentOpenTLS;
+if (withQualifiedPreview) {
+  const consent = require('../electron/friends-native-consent-provider.cjs');
+  const original = consent.createFriendsNativeConsentProvider;
+  consent.createFriendsNativeConsentProvider = options => {
+    consentOpenTLS = options.openTLS;
+    return original(options);
+  };
+}
 if (withNativeAttachments) {
   const direct = require('../electron/friends-native-direct-messaging.cjs');
   const original = direct.createNativeFriendsDirectMessaging;
@@ -84,6 +94,7 @@ if (withSetupPolicy || withOwnInvites || withNativeTarget) {
     ...(withNativeTarget && { firstContactRequests: withNativeWorker ? { nativeSignal: {
       api: require(path.resolve(process.env.PAWTALK_TEST_LIBSIGNAL_PACKAGE)), policy: 'community-members', maximumRequests: 8,
       directTextTTL: 15_000,
+      ...(withQualifiedPreview && { openTLS: trustedOpenTLS }),
       ...(withStandbyScope && {
         standbyText: { supportsPeer: () => false },
         routeDisclosure: { ttlMs: 15_000, supportsPeer: () => false, mayDisclose: () => false,
@@ -100,6 +111,9 @@ if (withSetupPolicy || withOwnInvites || withNativeTarget) {
   };
   if (withQualifiedPreview) {
     const native = developmentMessaging.firstContactRequests.nativeSignal;
+    assert.throws(() => main.configureDevelopmentFriendsMessaging({ ...developmentMessaging,
+      firstContactRequests: { nativeSignal: { ...native, openTLS: true } } }),
+    /Development Friends first-contact requests cannot be configured/);
     assert.throws(() => main.configureDevelopmentFriendsMessaging({ ...developmentMessaging,
       firstContactRequests: { nativeSignal: { ...native,
         attachments: { ...native.attachments, previewQualification: {} } } } }),
@@ -125,6 +139,7 @@ client.then(async window => {
   assert.deepEqual(before, [], 'the fresh profile has no saved credentials');
   assert.equal(await run('window.desktop.getFriendsSystemAccess()'), 'available');
   if (withQualifiedPreview) {
+    assert.equal(consentOpenTLS, trustedOpenTLS, 'Main must pass only the trusted development TLS dialer to consent');
     assert.equal(qualifiedPreviewScope?.BrowserWindow, BrowserWindow);
     assert.equal(qualifiedPreviewScope?.nativeImage, require('electron').nativeImage);
     assert.equal(typeof qualifiedPreviewScope?.allowsIncoming, 'function');
