@@ -810,15 +810,25 @@ class RecoveryFloorTests(unittest.TestCase):
                   patch.object(compose, 'compose', side_effect=RuntimeError('qualified launch reached Compose')) as launch,
                   patch.object(controller, 'admin', return_value=True)):
                 operation = self.control / 'operation.lock'
-                with self.assertRaisesRegex(ValueError, 'requires the Host operation lock'):
+                supervisor = self.control / 'relay-supervisor.lock'
+                with self.assertRaisesRegex(ValueError, 'requires the supervisor lock'):
                     compose.start_relay(self.state, {}, directory, binding)
-                with config.lock(self.root / 'other-manager' / 'operation.lock'):
+                with config.lock(operation):
+                    with self.assertRaisesRegex(ValueError, 'requires the supervisor lock'):
+                        compose.start_relay(self.state, {}, directory, binding)
+                with config.lock(supervisor):
                     with self.assertRaisesRegex(ValueError, 'requires the Host operation lock'):
                         compose.start_relay(self.state, {}, directory, binding)
-                with config.lock(operation):
+                with config.lock(self.root / 'other-manager' / 'relay-supervisor.lock'), config.lock(operation):
+                    with self.assertRaisesRegex(ValueError, 'requires the supervisor lock'):
+                        compose.start_relay(self.state, {}, directory, binding)
+                with config.lock(supervisor), config.lock(self.root / 'other-manager' / 'operation.lock'):
+                    with self.assertRaisesRegex(ValueError, 'requires the Host operation lock'):
+                        compose.start_relay(self.state, {}, directory, binding)
+                with config.lock(supervisor), config.lock(operation):
                     with ThreadPoolExecutor(max_workers=1) as pool:
                         future = pool.submit(compose.start_relay, self.state, {}, directory, binding)
-                        with self.assertRaisesRegex(ValueError, 'requires the Host operation lock'):
+                        with self.assertRaisesRegex(ValueError, 'requires the supervisor lock'):
                             future.result(timeout=3)
                     with self.assertRaisesRegex(RuntimeError, 'qualified launch reached Compose'):
                         compose.start_relay(self.state, {}, directory, binding)
@@ -834,15 +844,19 @@ class RecoveryFloorTests(unittest.TestCase):
                                     compose.start_relay(self.state, {}, directory, binding)
                             finally:
                                 path.write_bytes(original)
-                with config.lock(operation) as release_lock:
+                with config.lock(supervisor), config.lock(operation) as release_lock:
                     release_lock()
                     with self.assertRaisesRegex(ValueError, 'requires the Host operation lock'):
+                        compose.start_relay(self.state, {}, directory, binding)
+                with config.lock(supervisor) as release_lock, config.lock(operation):
+                    release_lock()
+                    with self.assertRaisesRegex(ValueError, 'requires the supervisor lock'):
                         compose.start_relay(self.state, {}, directory, binding)
                 self.assertEqual(launch.call_count, 1)
                 higher = recovery.read_relay_recovery_floor(self.control)
                 higher['minimumProtocol'] = 4
                 config.save(self.floor, higher)
-                with config.lock(operation), patch.object(recovery, 'RELAY_RECOVERY_ARTIFACTS',
+                with config.lock(supervisor), config.lock(operation), patch.object(recovery, 'RELAY_RECOVERY_ARTIFACTS',
                                                         {'compose': {self.digest: 4}, 'windows': {}}):
                     with self.assertRaisesRegex(ValueError, 'Unsupported Relay deny policy startup protocol'):
                         compose.start_relay(self.state, {}, directory, binding)

@@ -1175,6 +1175,8 @@ class Runtime:
             raise ValueError('Missing matching Relay recovery authority')
         require_relay_recovery_artifact(floor, state, windows=False)
         if floor['minimumProtocol'] >= RELAY_DENY_POLICY_PROTOCOL:
+            if not lock_held_by_current_thread(self.control / 'relay-supervisor.lock'):
+                raise ValueError('Relay deny policy startup requires the supervisor lock')
             if not lock_held_by_current_thread(self.control / 'operation.lock'):
                 raise ValueError('Relay deny policy startup requires the Host operation lock')
             if genesis_operation is not None:
