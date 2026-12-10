@@ -1,6 +1,11 @@
 FROM --platform=$BUILDPLATFORM golang:1.27.4-alpine AS build
 WORKDIR /src
 COPY apps/server/ ./
+# Two cross-component wire tests read Client golden vectors. Keep these
+# test-only inputs in the builder; the runtime image receives only /out/pawtalk.
+COPY apps/client/windows/tests/friends-permanent-own-device-pair.golden.json \
+     apps/client/windows/tests/friends-temporary-sibling-reactivation.golden.json \
+     /client/windows/tests/
 # Test on the builder before the target-specific compile. CI also tests both Linux architectures natively.
 RUN go test ./...
 ARG TARGETOS
