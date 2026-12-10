@@ -4,6 +4,7 @@ const { readPrivateContactCardRoutes } = require('./friends-contact-card.cjs');
 const { contactCardLifetimeMs } = require('./friends-contact-exchange.cjs');
 const { preparePrivateFriendRequest } = require('./friends-request-proof.cjs');
 const { friendsProfileIdForRoot } = require('./friends-root-public.cjs');
+const { hasPreparedFriendRequestFromTransaction } = require('./friends-proof-outbox.cjs');
 
 const namespace = 'friends-first-contact-intent';
 const temporaryNamespace = 'friends-temp-contact-intent';
@@ -206,5 +207,33 @@ async function clearFirstContactIntent({ storage, intent: input }) {
   });
 }
 
+// Main may cancel only an exact intent which has never produced a durable
+// packet. Once the outbox key exists, an HTTP reply can be lost after Relay
+// acceptance, so deleting the local intent cannot represent withdrawal.
+async function cancelUnstagedFirstContactIntent({ storage, localProfileId, localDeviceId, peerProfileId, requestId }) {
+  if (![localProfileId, localDeviceId, peerProfileId, requestId].every(isId) || localProfileId === peerProfileId) {
+    throw invalidIntent();
+  }
+  return storage.transaction(async tx => {
+    const publicIntents = await readProfile(tx, localProfileId);
+    const temporaryIntents = await readProfile(tx, localProfileId, true);
+    const publicIndex = publicIntents.findIndex(record => record.proof.requestId === requestId);
+    const temporaryIndex = temporaryIntents.findIndex(record => record.proof.requestId === requestId);
+    if (publicIndex !== -1 && temporaryIndex !== -1) throw invalidIntent();
+    const temporary = temporaryIndex !== -1;
+    const intents = temporary ? temporaryIntents : publicIntents;
+    const index = temporary ? temporaryIndex : publicIndex;
+    if (index === -1) return { status: 'none' };
+    const intent = intents[index];
+    if (intent.localDeviceId !== localDeviceId || intent.peerProfileId !== peerProfileId) return { status: 'none' };
+    if (await hasPreparedFriendRequestFromTransaction(tx, { localProfileId, peerProfileId, requestId })) {
+      return { status: 'already-prepared' };
+    }
+    intents.splice(index, 1);
+    await writeProfile(tx, localProfileId, intents, temporary);
+    return { status: 'cancelled' };
+  });
+}
+
 module.exports = { saveFirstContactIntent, loadFirstContactIntent, listFirstContactIntents, clearFirstContactIntent,
-  readFirstContactIntentFromTransaction };
+  cancelUnstagedFirstContactIntent, readFirstContactIntentFromTransaction };

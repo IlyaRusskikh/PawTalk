@@ -9,7 +9,8 @@ import firstContact from '../electron/friends-first-contact-intent.cjs';
 import publicIdentity from '../electron/friends-root-public.cjs';
 import transactional from '../electron/dm-transactional-state.cjs';
 
-const { saveFirstContactIntent, loadFirstContactIntent, listFirstContactIntents, clearFirstContactIntent } = firstContact;
+const { saveFirstContactIntent, loadFirstContactIntent, listFirstContactIntents, clearFirstContactIntent,
+  cancelUnstagedFirstContactIntent, readFirstContactIntentFromTransaction } = firstContact;
 const { friendsProfileIdForRoot } = publicIdentity;
 const { DMTransactionalState } = transactional;
 const namespace = 'friends-first-contact-intent';
@@ -161,6 +162,71 @@ test('concurrent exact repeats converge and a conflict cannot clear a saved requ
   assert.equal(await clearFirstContactIntent({ storage, intent }), false);
   assert.equal(await loadFirstContactIntent({ storage, localProfileId, requestId }), null);
   assert.deepEqual(await listFirstContactIntents({ storage, localProfileId }), []);
+});
+
+test('only an exact unprepared first-contact intent can be cancelled across reopen', async t => {
+  const intent = intentFixture();
+  const { localProfileId, localDeviceId, peerProfileId, proof: { requestId } } = intent;
+  const directory = mkdtempSync(join(tmpdir(), 'pawtalk-first-contact-cancel-'));
+  const path = join(directory, 'test.sqlite');
+  const first = fixture(t, localProfileId, path);
+  const cancel = { storage: first.storage, localProfileId, localDeviceId, peerProfileId, requestId };
+  let reopened;
+  try {
+    await saveFirstContactIntent({ storage: first.storage, intent });
+    assert.deepEqual(await cancelUnstagedFirstContactIntent({ ...cancel, localDeviceId: id(90) }), { status: 'none' });
+    assert.deepEqual(await cancelUnstagedFirstContactIntent({ ...cancel, peerProfileId: id(91) }), { status: 'none' });
+    assert.deepEqual(await cancelUnstagedFirstContactIntent(cancel), { status: 'cancelled' });
+    assert.deepEqual(await cancelUnstagedFirstContactIntent(cancel), { status: 'none' });
+    await first.storage.close();
+    reopened = fixture(t, localProfileId, path);
+    assert.equal(await loadFirstContactIntent({ storage: reopened.storage, localProfileId, requestId }), null);
+    assert.deepEqual(await listFirstContactIntents({ storage: reopened.storage, localProfileId }), []);
+  } finally {
+    await first.storage.close();
+    await reopened?.storage.close();
+    unlinkSync(path);
+    rmdirSync(directory);
+  }
+});
+
+test('cancel and packet preparation serialize, and a prepared packet cannot be presented as withdrawn', async t => {
+  const intent = intentFixture();
+  const { localProfileId, localDeviceId, peerProfileId, proof: { requestId } } = intent;
+  const { storage, fail, recover } = fixture(t, localProfileId);
+  const cancel = { storage, localProfileId, localDeviceId, peerProfileId, requestId };
+  const outboxKey = [localProfileId, peerProfileId, 'request', requestId].join('.');
+  await saveFirstContactIntent({ storage, intent });
+  const [cancelled, prepared] = await Promise.all([
+    cancelUnstagedFirstContactIntent(cancel),
+    storage.transaction(async tx => {
+      if (!await readFirstContactIntentFromTransaction(tx, { localProfileId, requestId })) return false;
+      await tx.putState('friends-proof-outbox', outboxKey, Buffer.from('prepared'));
+      return true;
+    }),
+  ]);
+  assert.equal(cancelled.status === 'cancelled', !prepared);
+  if (prepared) {
+    assert.deepEqual(cancelled, { status: 'already-prepared' });
+    assert.deepEqual(await cancelUnstagedFirstContactIntent(cancel), { status: 'already-prepared' });
+    assert.ok(await loadFirstContactIntent({ storage, localProfileId, requestId }));
+  } else {
+    assert.deepEqual(cancelled, { status: 'cancelled' });
+    assert.equal(await storage.transaction(tx => tx.getState('friends-proof-outbox', outboxKey)), null);
+  }
+  const second = structuredClone(intent);
+  second.proof.requestId = id(7);
+  await saveFirstContactIntent({ storage, intent: second });
+  const secondOutboxKey = [localProfileId, peerProfileId, 'request', id(7)].join('.');
+  await storage.transaction(tx => tx.putState('friends-proof-outbox', secondOutboxKey, Buffer.from('prepared')));
+  assert.deepEqual(await cancelUnstagedFirstContactIntent({ ...cancel, requestId: id(7) }), { status: 'already-prepared' });
+  const third = structuredClone(intent);
+  third.proof.requestId = id(8);
+  await saveFirstContactIntent({ storage, intent: third });
+  fail();
+  await assert.rejects(cancelUnstagedFirstContactIntent({ ...cancel, requestId: id(8) }), /protected writer failure/);
+  recover();
+  assert.ok(await loadFirstContactIntent({ storage, localProfileId, requestId: id(8) }));
 });
 
 test('failed writes roll back restart discovery and per-profile capacity stays bounded', async t => {

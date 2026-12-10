@@ -280,6 +280,13 @@ async function readOutgoingFriendPacket(args) {
   return args.storage.transaction(tx => readOutgoingFriendPacketFromTransaction(tx, args));
 }
 
+async function hasPreparedFriendRequestFromTransaction(tx, { localProfileId, peerProfileId, requestId }) {
+  const raw = await tx.getState(namespace, outboxKey({ localProfileId, peerProfileId, type: 'request', requestId }));
+  if (raw === null) return false;
+  raw.fill(0);
+  return true;
+}
+
 function resolutionAcceptanceMarker(record) {
   return Buffer.from(record.proofDigest + record.routeBinding, 'hex');
 }
@@ -360,4 +367,4 @@ async function markFriendResolutionRelayAccepted({ storage, localProfileId, peer
 }
 
 module.exports = { stageOutgoingFriendProof, stageCrossedFriendResolution, readOutgoingFriendPacket, readOutgoingFriendPacketFromTransaction,
-  listPendingFriendResolutions, markFriendResolutionRelayAccepted };
+  hasPreparedFriendRequestFromTransaction, listPendingFriendResolutions, markFriendResolutionRelayAccepted };
