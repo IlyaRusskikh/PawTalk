@@ -25,7 +25,8 @@ async function isFriendsRelaySelectionMissing(tx, { device, profileId, peerId, r
 }
 
 function createFriendsRelayDiagnostics({ devices, consent, listStandbyTarget, clock = Date.now, elapsedTime = () => performance.now() }) {
-  return async ({ storage, profileId, peerId, friendSinceMs, pairRevision, expectedRoute, signal, requireCurrent }) => {
+  return async ({ storage, profileId, peerId, friendSinceMs, pairRevision, expectedRoute, signal, requireCurrent,
+    readAmbiguousIntent }) => {
     const live = () => !signal.aborted && requireCurrent() === true;
     if (!live() || (expectedRoute && typeof consent?.authorize !== 'function')) return null;
     const device = await devices.get(profileId);
@@ -44,7 +45,7 @@ function createFriendsRelayDiagnostics({ devices, consent, listStandbyTarget, cl
       const selected = await readSelection(tx);
       if (expectedRoute && !sameRoute(expectedRoute, selected.route)) return null;
       const nowMs = clock();
-      let pendingTexts = 0, preparedPackets = 0;
+      let pendingTexts = 0, preparedPackets = 0, ambiguousIntent = false;
       if (!expectedRoute) {
         const waiting = await listPendingFriendsTextFromTransaction(tx, { localProfileId: profileId, localDeviceId });
         pendingTexts = waiting.filter(item => item.peerProfileId === peerId && item.friendSinceMs === friendSinceMs &&
@@ -52,25 +53,48 @@ function createFriendsRelayDiagnostics({ devices, consent, listStandbyTarget, cl
         preparedPackets = await countPendingOutgoingDMTextFromTransaction(tx, {
           storage, senderProfileId: profileId, senderDeviceId: localDeviceId, recipientProfileId: peerId, nowMs,
         });
+        ambiguousIntent = typeof readAmbiguousIntent === 'function' && await readAmbiguousIntent(tx) === true;
       }
       const records = selected.route ? await listFriendsDirectRoutesFromTransaction(tx, { localProfileId: profileId, nowMs }) : [];
       const candidates = records.filter(item => item.active && item.localDeviceId === localDeviceId && item.peerProfileId === peerId &&
         sameRoute(item.route, selected.route) && item.direct.context.selectionRevision === selected.revision &&
         item.direct.context.friendSinceMs === friendSinceMs && item.direct.context.pairRevision === pairRevision);
-      return { selected, pendingTexts, preparedPackets, candidates };
+      return { selected, pendingTexts, preparedPackets, ambiguousIntent, candidates };
     });
     if (!snapshot || !live()) return null;
 
-    const { selected, pendingTexts, preparedPackets, candidates } = snapshot;
+    const { selected, pendingTexts, preparedPackets, ambiguousIntent, candidates } = snapshot;
     const view = { status: 'ready', currentRoute: selected.route?.origin ?? null, backupRoute: null,
       availability: selected.route ? 'unverified' : 'not-configured', roundTripMs: null, pendingTexts, preparedPackets };
+    let probedPeerDeviceId = null;
+    const readiness = (result, standbyDeviceId) => ({ ...result, newTextReadiness: {
+      primary: standbyDeviceId && probedPeerDeviceId === standbyDeviceId && result.availability === 'reachable' && !result.issue
+        ? 'verified' : 'unverified',
+      standby: result.backupRoute ? 'locally-authorized' : 'unconfirmed',
+      existing: ambiguousIntent ? 'ambiguous' : pendingTexts || preparedPackets ? 'prepared' : 'clear',
+    } });
     const selectionCurrent = async tx => {
       if (!await readPair(tx)) return false;
       const latest = await readSelection(tx);
       return live() && selected.revision === latest.revision && sameRoute(selected.route, latest.route);
     };
-    async function present(result, verify = selectionCurrent) {
-      if (expectedRoute || typeof listStandbyTarget !== 'function') return live() ? result : null;
+    const snapshotCurrent = async tx => {
+      if (!await selectionCurrent(tx)) return false;
+      if (expectedRoute) return true;
+      const nowMs = clock();
+      const waiting = await listPendingFriendsTextFromTransaction(tx, { localProfileId: profileId, localDeviceId });
+      const pending = waiting.filter(item => item.peerProfileId === peerId && item.friendSinceMs === friendSinceMs &&
+        item.pairRevision === pairRevision && item.expiresAtMs > nowMs).length;
+      const prepared = await countPendingOutgoingDMTextFromTransaction(tx, {
+        storage, senderProfileId: profileId, senderDeviceId: localDeviceId, recipientProfileId: peerId, nowMs,
+      });
+      const ambiguous = typeof readAmbiguousIntent === 'function' && await readAmbiguousIntent(tx) === true;
+      return live() && pending === pendingTexts && prepared === preparedPackets && ambiguous === ambiguousIntent;
+    };
+    async function present(result, verify = snapshotCurrent) {
+      if (expectedRoute || typeof listStandbyTarget !== 'function') {
+        return await storage.transaction(verify) && live() ? readiness(result) : null;
+      }
       if (!live()) return null;
       // The standby provider checks a local, exact text capability. This is
       // neither a network probe nor permission to reuse a primary packet on B.
@@ -84,16 +108,17 @@ function createFriendsRelayDiagnostics({ devices, consent, listStandbyTarget, cl
       const standby = readProposedRelayRoute(target?.route);
       if (standby && standby.origin !== selected.route.origin && target.localDeviceId === localDeviceId &&
           isId(target.digest) && isId(target.deviceId) && Number.isSafeInteger(target.expiresAtMs) && clock() < target.expiresAtMs) {
-        return { ...result, backupRoute: standby.origin };
+        return readiness({ ...result, backupRoute: standby.origin }, target.deviceId);
       }
-      return await storage.transaction(verify) && live() ? result : null;
+      return await storage.transaction(verify) && live() ? readiness(result) : null;
     }
-    if (!selected.route) return await storage.transaction(selectionCurrent) ? view : null;
+    if (!selected.route) return await storage.transaction(snapshotCurrent) ? readiness(view) : null;
     const record = candidates.length && typeof consent?.withTextRoster === 'function'
       ? await consent.withTextRoster({ storage, profileId, peerId, expectedPairRevision: pairRevision, friendSinceMs, signal, requireCurrent: live },
         ({ authority, deviceIds }) => candidates.find(item => deviceIds.includes(item.peerDeviceId) &&
           ['grantId', 'grantRevision', 'localRosterHead', 'peerRosterHead'].every(field => item.direct.authority[field] === authority[field])))
       : candidates[0];
+    probedPeerDeviceId = record?.peerDeviceId ?? null;
     if (!record || typeof consent?.authorize !== 'function') {
       return await storage.transaction(selectionCurrent) ? present({ ...view, issue: 'consent-missing' }) : null;
     }
@@ -103,7 +128,7 @@ function createFriendsRelayDiagnostics({ devices, consent, listStandbyTarget, cl
     const requireProbe = () => live() && !probeSignal.aborted;
     const { context, binding, authority: expectedAuthority } = record.direct;
     const exactRoute = async tx => {
-      if (!await selectionCurrent(tx)) return false;
+      if (!await snapshotCurrent(tx)) return false;
       const latest = await readFriendsDirectRouteFromTransaction(tx, { localProfileId: profileId, digest: record.digest, nowMs: clock() });
       return live() && latest?.direct.binding === binding && latest.active?.sendRevision === record.active.sendRevision &&
         latest.active.receiveRevision === record.active.receiveRevision;

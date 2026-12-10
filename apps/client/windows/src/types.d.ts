@@ -234,6 +234,11 @@ type FriendsRelayDiagnostics = {
   roundTripMs: number | null;
   pendingTexts: number;
   preparedPackets: number;
+  newTextReadiness?: {
+    primary: 'verified' | 'unverified';
+    standby: 'locally-authorized' | 'unconfirmed';
+    existing: 'clear' | 'prepared' | 'ambiguous';
+  };
   issue?: 'consent-missing' | 'route-inactive' | 'relay-denied' | 'relay-unavailable';
 };
 type FriendsRelayDiagnosticsResult = FriendsRelayDiagnostics | { status: 'unavailable' | 'locked' };

@@ -4224,12 +4224,23 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         const usable = () => requireCurrent() && live();
         if (!usable()) return { status: 'locked' };
         const { peerId, friendSinceMs, pairRevision } = slot;
+        const key = profileId + '.' + peerId;
         const result = await readRelayDiagnostics({ storage: store, profileId, peerId, friendSinceMs, pairRevision,
-          signal: AbortSignal.any([signal, controller.signal]), requireCurrent: usable });
+          signal: AbortSignal.any([signal, controller.signal]), requireCurrent: usable,
+          async readAmbiguousIntent(tx) {
+            if (!usable()) return true;
+            const volatile = sendIntents.get(key);
+            if (sending || (volatile?.friendSinceMs === friendSinceMs && volatile.pairRevision === pairRevision &&
+                volatile.contentDigest !== undefined && !volatile.queued)) return true;
+            const durable = await readAlternateTextIntent(tx, { key, peerId, friendSinceMs, pairRevision });
+            return !!durable;
+          } });
         if (!usable()) return { status: 'locked' };
         if (!result) return { status: 'unavailable' };
-        const { currentRoute, backupRoute, availability, roundTripMs, pendingTexts, preparedPackets, issue } = result;
+        const { currentRoute, backupRoute, availability, roundTripMs, pendingTexts, preparedPackets, issue,
+          newTextReadiness } = result;
         return { status: 'ready', currentRoute, backupRoute, availability, roundTripMs, pendingTexts, preparedPackets,
+          ...(newTextReadiness && { newTextReadiness }),
           ...(issue && { issue }) };
       }));
     } catch {

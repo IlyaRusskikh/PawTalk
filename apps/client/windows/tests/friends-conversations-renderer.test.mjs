@@ -2980,11 +2980,13 @@ async function run() {
   firstDiagnostic.resolve({
     status:'ready', currentRoute:'https://verified.example <img src=x>', backupRoute:null, availability:'unverified', roundTripMs:null,
     pendingTexts:2, preparedPackets:7, issue:'consent-missing',
+    newTextReadiness:{ primary:'unverified', standby:'unconfirmed', existing:'ambiguous' },
   });
   await until(() => diagnosticValue('Доступность Relay') === 'Не проверен', 'Unverified Relay status was absent');
   check(diagnosticValue('Резервный маршрут') === 'Не подтверждён' && diagnosticValue('Время ответа Relay') === 'Не измерено' &&
     diagnosticValue('Тексты в ожидании') === '2' && diagnosticValue('Подготовленные пакеты для устройств') === '7' &&
     diagnosticValue('Текущий маршрут') === 'https://verified.example <img src=x>' &&
+    diagnosticValue('Ранее подготовленные отправки') === 'Есть отправка с неясным результатом' &&
     diagnosticDialog().textContent.includes('Для доставки нужно согласие устройств.') &&
     !diagnosticDialog().querySelector('a,img') && !diagnosticDialog().outerHTML.includes(diagnosticDraftToken),
     'Diagnostic conflated queue counts, fabricated a measurement, or exposed route markup or a token');
@@ -2996,10 +2998,14 @@ async function run() {
   (await request(diagnosticReads, 1, [peerId, diagnosticDraftToken])).resolve({
     status:'ready', currentRoute:'https://verified.example', backupRoute:'https://backup.example', availability:'reachable',
     roundTripMs:18, pendingTexts:0, preparedPackets:1,
+    newTextReadiness:{ primary:'verified', standby:'locally-authorized', existing:'prepared' },
   });
   await until(() => diagnosticValue('Время ответа Relay') === '18 мс', 'Measured authenticated response time was not displayed');
   check(diagnosticValue('Доступность Relay') === 'Доступен' && diagnosticValue('Резервный маршрут') === 'https://backup.example' &&
     diagnosticDialog().textContent.includes('Резерв разрешён для новых текстовых сообщений. Измерения относятся к текущему маршруту.') &&
+    diagnosticValue('Новый текст через текущий Relay') === 'Подтверждён сейчас' &&
+    diagnosticValue('Новый текст через резервный Relay') === 'Разрешён локально, доступность не проверена' &&
+    diagnosticValue('Ранее подготовленные отправки') === 'Сохранены на прежнем маршруте' &&
     diagnosticValue('Тексты в ожидании') === '0' && diagnosticValue('Подготовленные пакеты для устройств') === '1',
     'Diagnostic refresh failed to replace its snapshot');
   const originalDiagnosticLanguage = window.desktop.getLanguage;
@@ -3008,6 +3014,9 @@ async function run() {
   await until(() => diagnosticDialog()?.getAttribute('aria-label') === 'Delivery diagnostics' &&
     diagnosticValue('Relay response time') === '18 ms', 'Diagnostic enum or measurement was not localized into English');
   check(diagnosticValue('Relay availability') === 'Reachable' && diagnosticValue('Prepared device packets') === '1' &&
+    diagnosticValue('New text via current Relay') === 'Currently verified' &&
+    diagnosticValue('New text via backup Relay') === 'Locally authorized; reachability not checked' &&
+    diagnosticValue('Earlier prepared sends') === 'Saved on their original route' &&
     diagnosticDialog().textContent.includes('The backup is authorized for new text messages. Measurements apply to the current route.'),
     'English diagnostics omitted meaningful labels');
   window.desktop.getLanguage = originalDiagnosticLanguage;

@@ -5431,6 +5431,7 @@ test('Relay diagnostics use the current draft capability without starting an ord
     assert.equal(scope.peerId, friend.id);
     assert.equal(scope.friendSinceMs, 40);
     assert.equal(scope.requireCurrent(), true);
+    assert.equal(await scope.storage.transaction(scope.readAmbiguousIntent), false);
     if (++calls === 2) {
       entered.resolve(scope);
       await release.promise;
@@ -5453,6 +5454,28 @@ test('Relay diagnostics use the current draft capability without starting an ord
   release.resolve();
   assert.deepEqual(await reading, { status: 'locked' });
   assert.deepEqual(await service.relayDiagnostics(request, () => true), { status: 'unavailable' });
+});
+
+test('Relay readiness projects only an ambiguous addressed intent status after a lost writer response', async t => {
+  const setup = conversationFixture(t);
+  const friend = setup.peer();
+  await setup.setFriend(friend, 40);
+  const routeView = { status: 'ready', currentRoute: 'https://relay.pawtalk.net', backupRoute: 'https://backup.pawtalk.net',
+    availability: 'unverified', roundTripMs: null, pendingTexts: 0, preparedPackets: 0 };
+  const inspect = async scope => {
+    const key = scope.profileId + '.' + scope.peerId;
+    const raw = Buffer.from(JSON.stringify({ targetDigest: id('5'), messageId: id('6'), contentDigest: id('7'),
+      textDigest: id('8'), friendSinceMs: scope.friendSinceMs, pairRevision: scope.pairRevision }));
+    await scope.storage.transaction(tx => tx.putState('friends-alt-text-intent', key, raw));
+    assert.equal(await scope.storage.transaction(scope.readAmbiguousIntent), true);
+    return { ...routeView, newTextReadiness: { primary: 'unverified', standby: 'locally-authorized', existing: 'ambiguous' },
+      secret: 'must not reach renderer' };
+  };
+  const service = setup.start(undefined, undefined, undefined, inspect);
+  const opened = await service.conversation({ peerId: friend.id });
+  const view = await service.relayDiagnostics({ peerId: friend.id, token: opened.draftToken }, () => true);
+  assert.deepEqual(view, { ...routeView,
+    newTextReadiness: { primary: 'unverified', standby: 'locally-authorized', existing: 'ambiguous' } });
 });
 
 test('Relay selection probe needs a current friendship, strips diagnostics details, and rejects a late response', async t => {

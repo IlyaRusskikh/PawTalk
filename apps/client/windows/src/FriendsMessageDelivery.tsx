@@ -17,6 +17,14 @@ const relayIssues = {
   'relay-unavailable': 'Не удалось связаться с Relay.',
 } satisfies Record<NonNullable<FriendsRelayDiagnostics['issue']>, string>;
 
+type NewTextReadiness = NonNullable<FriendsRelayDiagnostics['newTextReadiness']>;
+const primaryReadiness = { verified: 'Подтверждён сейчас', unverified: 'Не подтверждён' } satisfies
+  Record<NewTextReadiness['primary'], string>;
+const standbyReadiness = { 'locally-authorized': 'Разрешён локально, доступность не проверена', unconfirmed: 'Не подтверждён' } satisfies
+  Record<NewTextReadiness['standby'], string>;
+const existingReadiness = { ambiguous: 'Есть отправка с неясным результатом', prepared: 'Сохранены на прежнем маршруте', clear: 'Нет' } satisfies
+  Record<NewTextReadiness['existing'], string>;
+
 export function FriendsRelayDiagnosticsDialog({ result, onRefresh, onClose }: {
   result?: FriendsRelayDiagnosticsResult;
   onRefresh(): void;
@@ -41,6 +49,11 @@ export function FriendsRelayDiagnosticsDialog({ result, onRefresh, onClose }: {
             ? t('Не измерено') : t('{0} мс', numbers.format(result.roundTripMs))}</dd></div>
           <div><dt>{t('Тексты в ожидании')}</dt><dd>{numbers.format(result.pendingTexts)}</dd></div>
           <div><dt>{t('Подготовленные пакеты для устройств')}</dt><dd>{numbers.format(result.preparedPackets)}</dd></div>
+          {result.newTextReadiness && <>
+            <div><dt>{t('Новый текст через текущий Relay')}</dt><dd>{t(primaryReadiness[result.newTextReadiness.primary])}</dd></div>
+            <div><dt>{t('Новый текст через резервный Relay')}</dt><dd>{t(standbyReadiness[result.newTextReadiness.standby])}</dd></div>
+            <div><dt>{t('Ранее подготовленные отправки')}</dt><dd>{t(existingReadiness[result.newTextReadiness.existing])}</dd></div>
+          </>}
         </dl>
         {result.backupRoute && <p>{t('Резерв разрешён для новых текстовых сообщений. Измерения относятся к текущему маршруту.')}</p>}
         {result.issue && relayIssues[result.issue] && <p role="status">{t(relayIssues[result.issue])}</p>}
