@@ -4,6 +4,7 @@ const assert = require('node:assert/strict');
 const { createHash, createPrivateKey, createPublicKey, randomBytes } = require('node:crypto');
 const { readFileSync } = require('node:fs');
 const fs = require('node:fs/promises');
+const https = require('node:https');
 const path = require('node:path');
 const { app, BrowserWindow, ipcMain, nativeImage } = require('electron');
 const { initializeParty } = require('./dm-own-device-sync-native.cjs');
@@ -366,6 +367,22 @@ async function verifyPendingThumbnailIPC({ sender, peer, sibling, directory, cop
 
 app.whenReady().then(async () => {
   const input = JSON.parse(readFileSync(0, 'utf8'));
+  const attachedRequests = [];
+  const originalRequest = https.request;
+  https.request = function(url, options, ...args) {
+    const request = originalRequest.call(this, url, options, ...args);
+    const originalEnd = request.end;
+    request.end = function(body, ...rest) {
+      if (Buffer.isBuffer(body) && body[0] === 0x7b) {
+        const payload = JSON.parse(body.toString('utf8'));
+        if (payload.op === 'submitWithAttachments') {
+          attachedRequests.push({ route: new URL(url).hostname, bytes: body.length });
+        }
+      }
+      return originalEnd.call(this, body, ...rest);
+    };
+    return request;
+  };
   const api = require(process.env.PAWTALK_TEST_LIBSIGNAL_PACKAGE);
   const native = require(process.env.PAWTALK_TEST_DM_STORAGE_NATIVE);
   const parties = [];
@@ -412,6 +429,18 @@ app.whenReady().then(async () => {
       await assert.rejects(alternate.senderBox.lookupDirectConsent({ digest: consent.digest }, guard), { code: 'DM_RELAY_MAILBOX_DENIED' });
     }
     const alternateCopies = await submitGallery(alternate);
+    for (const [name, expected] of [['primary', 12], ['alternate', 4]]) {
+      const observed = attachedRequests.filter(item => item.route === `preview-${name}.pawtalk.net`);
+      assert.equal(observed.length, expected, `${name} complete attachment submission count`);
+      assert.ok(observed.every(item => item.bytes <= 64 * 1024), `${name} complete attachment request exceeded 64 KiB`);
+    }
+    if (process.env.PAWTALK_TEST_PREVIEW_WIRE_METRICS) {
+      await fs.writeFile(process.env.PAWTALK_TEST_PREVIEW_WIRE_METRICS, JSON.stringify(Object.fromEntries(
+        ['primary', 'alternate'].map(name => [name, {
+          count: attachedRequests.filter(item => item.route === `preview-${name}.pawtalk.net`).length,
+          maximumBytes: Math.max(...attachedRequests.filter(item => item.route === `preview-${name}.pawtalk.net`).map(item => item.bytes)),
+        }]))), { flag: 'wx' });
+    }
     const receive = [];
     const noticesByDevice = new Map();
     for (const copy of alternateCopies) {
@@ -490,6 +519,7 @@ contextBridge.exposeInMainWorld('previewFixture', {
     assert.equal(receive.flatMap(({ incoming }) => incoming.notices).length, 4, 'replays and download do not offer again');
     console.log(JSON.stringify({ primary: primaryCopies.map(copy => proofResult(copy)), alternate: receipts }));
   } finally {
+    https.request = originalRequest;
     primary?.close();
     alternate?.close();
     for (const device of parties) { await device.storage.close(); device.key.fill(0); }
