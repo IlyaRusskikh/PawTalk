@@ -41,6 +41,27 @@ type standaloneRelayPolicy struct {
 	grantInactivity     *relayGrantInactivityPolicy
 }
 
+// V11 bounds the operator-selected lifetime of persistent Relay ciphertext.
+// A shorter policy may be supplied by a qualified launch owner. The temporary
+// selfhost owner has its own two-minute lifetime and remains subject to this cap.
+const relayMaximumRetention = 30 * 24 * time.Hour
+
+func (policy standaloneRelayPolicy) validRetention() bool {
+	if policy.maxTTL < time.Millisecond || policy.maxTTL > relayMaximumRetention ||
+		policy.maxTTL%time.Millisecond != 0 {
+		return false
+	}
+	if policy.friendRequest != nil && (policy.friendRequest.maxTTL < time.Millisecond ||
+		policy.friendRequest.maxTTL > relayMaximumRetention || policy.friendRequest.maxTTL%time.Millisecond != 0) {
+		return false
+	}
+	if policy.attachments != nil && (policy.attachments.limits.MaxTTL < time.Millisecond ||
+		policy.attachments.limits.MaxTTL > policy.maxTTL || policy.attachments.limits.MaxTTL%time.Millisecond != 0) {
+		return false
+	}
+	return true
+}
+
 type standaloneRelayDirectConsentPolicy struct {
 	limits                relayDirectConsentLimits
 	maxOffers             int
@@ -158,7 +179,7 @@ func prepareStandaloneRelay(ctx context.Context, store *membershipStore, binding
 
 func prepareStandaloneRelayWithStartup(runtimeCtx, ctx context.Context, store *membershipStore, binding relayHostBinding, genesis string,
 	secret [32]byte, transport standaloneRelayHostTransport, policy standaloneRelayPolicy) (*relayMailboxHTTPHandler, func(), error) {
-	if transport == nil || policy.maxTTL <= 0 || policy.maxInFlight <= 0 ||
+	if transport == nil || !policy.validRetention() || policy.maxInFlight <= 0 ||
 		policy.queue.MaxEnvelopeBytes <= 0 || policy.queue.MaxReservedBytes <= 0 || policy.queue.MaxReservations <= 0 {
 		return nil, nil, errRelayHostObservationDenied
 	}

@@ -68,6 +68,48 @@ func standaloneConsentFixturePolicy() standaloneRelayPolicy {
 	}
 }
 
+func TestStandaloneRelayRetentionIsBoundedBeforeHostStartup(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(*standaloneRelayPolicy)
+		valid  bool
+	}{
+		{"standard thirty days", func(p *standaloneRelayPolicy) { p.maxTTL = relayMaximumRetention }, true},
+		{"short operator policy", func(p *standaloneRelayPolicy) { p.maxTTL = 24 * time.Hour }, true},
+		{"missing policy", func(p *standaloneRelayPolicy) { p.maxTTL = 0 }, false},
+		{"over thirty days", func(p *standaloneRelayPolicy) { p.maxTTL = relayMaximumRetention + time.Millisecond }, false},
+		{"sub-millisecond policy", func(p *standaloneRelayPolicy) { p.maxTTL = time.Microsecond }, false},
+		{"fractional millisecond policy", func(p *standaloneRelayPolicy) { p.maxTTL += time.Microsecond }, false},
+		{"overlong friend request", func(p *standaloneRelayPolicy) { p.friendRequest.maxTTL = relayMaximumRetention + time.Millisecond }, false},
+		{"overlong attachment", func(p *standaloneRelayPolicy) {
+			p.attachments = &standaloneRelayAttachmentPolicy{
+				limits: relaypolicy.AttachmentLimits{MaxTTL: p.maxTTL + time.Millisecond},
+			}
+		}, false},
+		{"bounded attachment", func(p *standaloneRelayPolicy) {
+			p.attachments = &standaloneRelayAttachmentPolicy{
+				limits: relaypolicy.AttachmentLimits{MaxTTL: p.maxTTL},
+			}
+		}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			policy := standaloneConsentFixturePolicy()
+			tc.change(&policy)
+			if got := policy.validRetention(); got != tc.valid {
+				t.Fatalf("validRetention() = %v, want %v", got, tc.valid)
+			}
+			if tc.valid {
+				return
+			}
+			binding, _, _, _ := relayHostObservationFixture()
+			_, _, err := prepareStandaloneRelay(t.Context(), nil, binding, "", [32]byte{}, &standaloneConsentFixtureHost{}, policy)
+			if !errors.Is(err, errRelayHostObservationDenied) {
+				t.Fatalf("invalid retention reached Host startup: %v", err)
+			}
+		})
+	}
+}
+
 func TestStandaloneRelayOwnerRejectsInvalidConsentPolicyBeforeStartup(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
