@@ -192,7 +192,7 @@ async function processFirstContactInboxPage({ mailbox, local, localRoot, storage
       },
     }));
     if (result?.status === 'committed' || result?.status === 'duplicate') {
-      if (result.status === 'committed' && onCommitted) {
+      if (result.status === 'committed' && result.decision !== 'withdrawn' && onCommitted) {
         try { await onCommitted(); } catch { /* A failed notice cannot undo a durable commit. */ }
       }
       return settle(address, createHash('sha256').update(ciphertext).digest('hex'), expiresAtMs, result.status);

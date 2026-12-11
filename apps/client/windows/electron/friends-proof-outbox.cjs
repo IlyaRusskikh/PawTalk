@@ -10,6 +10,7 @@ const { FriendsPairStore } = require('./friends-pair-store.cjs');
 const { planPrivateFriendProof } = require('./friends-proof-service.cjs');
 const { saveFriendsRelationshipAcceptanceFromTransaction } = require('./friends-relationship-proof.cjs');
 const { verifyPrivateFriendResolution } = require('./friends-request-proof.cjs');
+const { readPendingWithdrawalFromTransaction } = require('./friends-request-withdraw-pending.cjs');
 
 const namespace = 'friends-proof-outbox';
 const relayAcceptedNamespace = 'friends-resolution-accepted';
@@ -269,6 +270,13 @@ async function readOutgoingFriendPacketFromTransaction(tx, { storage, scope, env
   const store = new FriendsPairStore({ storage, localProfileId });
   const record = readRecord(await tx.getState(namespace, key));
   if (!record || record.envelopeId !== envelopeId || record.routeBinding !== routeBinding) return null;
+  if (scope.type === 'request') {
+    const withdrawing = await readPendingWithdrawalFromTransaction(tx, scope);
+    if (withdrawing) {
+      if (withdrawing.requestDigest !== record.requestDigest) throw new Error('Conflicting Friends withdrawal marker');
+      return null;
+    }
+  }
   const snapshot = await store.readPairFromTransaction(tx, localProfileId, peerProfileId);
   const expiresAtMs = packetDeadline(record, snapshot, scope, now());
   if (expiresAtMs === null) return null;

@@ -11,6 +11,8 @@ import intentStore from '../electron/friends-first-contact-intent.cjs';
 import pairStore from '../electron/friends-pair-store.cjs';
 import returnStore from '../electron/friends-first-contact-return.cjs';
 import { readFriendsRelationshipRequestFromTransaction } from '../electron/friends-relationship-proof.cjs';
+import { stagePendingFriendWithdrawal, readPendingWithdrawalFromTransaction } from '../electron/friends-request-withdraw-pending.cjs';
+import { readOutgoingFriendPacket } from '../electron/friends-proof-outbox.cjs';
 import admissionStore from '../electron/friends-relay-admissions.cjs';
 import requestProtocol from '../electron/friends-request-proof.cjs';
 import publicIdentity from '../electron/friends-root-public.cjs';
@@ -68,7 +70,7 @@ function example(temporary = false) {
   };
   const device = { peerProfileId: recipient.profileId, deviceId: intent.peerDeviceId,
     rosterHead: id(7), deviceKey: recipient.root, expiresAtMs: now + 30_000 };
-  return { intent, route, local, device, senderCard };
+  return { intent, route, local, device, senderCard, senderPrivateKey: sender.keys.privateKey };
 }
 
 function openStorage(profileId, path) {
@@ -418,6 +420,60 @@ test('persisted waiting can resume after a temporary hold and lost Relay ACK wit
     unlinkSync(path);
     rmdirSync(directory);
   }
+});
+
+test('a prepared sender cancellation persists a signed local pending marker and suppresses exact retries', async t => {
+  const setup = example();
+  const { intent, senderPrivateKey } = setup;
+  const directory = mkdtempSync(join(tmpdir(), 'pawtalk-withdraw-pending-'));
+  const path = join(directory, 'test.sqlite');
+  let storage = openStorage(intent.localProfileId, path);
+  t.after(async () => { await storage.close(); unlinkSync(path); rmdirSync(directory); });
+  const relay = transport(setup);
+  relay.publish();
+  relay.loseAck();
+  const requestId = intent.proof.requestId;
+  await queueFirstContactRequest({ storage, intent, now: () => now + 1 });
+  await assert.rejects(relay.worker(storage).resume({ requestId }), /lost Relay acknowledgment/);
+  const scope = { localProfileId: intent.localProfileId, peerProfileId: intent.peerProfileId,
+    type: 'request', requestId };
+  const routeBinding = await storage.transaction(async tx => {
+    const raw = await tx.getState('friends-proof-outbox', [scope.localProfileId, scope.peerProfileId,
+      scope.type, scope.requestId].join('.'));
+    assert.ok(raw);
+    const value = JSON.parse(raw.toString('utf8'));
+    raw.fill(0);
+    return value.routeBinding;
+  });
+  const prepared = await readOutgoingFriendPacket({ storage, scope, envelopeId: requestId,
+    routeBinding, now: () => now + 2 });
+  assert.ok(prepared?.ciphertext);
+  const result = await stagePendingFriendWithdrawal({ storage, localProfileId: intent.localProfileId,
+    localRoot: intent.proof.senderRoot, peerProfileId: intent.peerProfileId, requestId,
+    requireCurrent: () => true, now: () => now + 2,
+    issueResolution({ request, kind, issuedAtMs }) {
+      const signed = requestProtocol.preparePrivateFriendResolution({ request, kind,
+        actorProfileId: intent.localProfileId, actorRoot: intent.proof.senderRoot, issuedAtMs });
+      assert.ok(signed);
+      return { status: 'issued-resolution', proof: { ...signed.proof,
+        signature: sign(null, signed.frame, senderPrivateKey).toString('base64url') } };
+    },
+  });
+  assert.deepEqual(result, { status: 'cancelling', requestId });
+  await storage.close();
+  storage = openStorage(intent.localProfileId, path);
+  assert.equal(await readOutgoingFriendPacket({ storage, scope, envelopeId: requestId, routeBinding,
+    now: () => now + 2 }), null);
+  const marker = await storage.transaction(tx => readPendingWithdrawalFromTransaction(tx, scope));
+  assert.equal(marker.withdrawalProof.kind, 'withdraw');
+  assert.equal(marker.requestProof.requestId, requestId);
+  assert.equal(marker.requestDigest, marker.withdrawalProof.requestDigest);
+  assert.equal(relay.packets.length, 1);
+  await storage.transaction(tx => tx.putState('friends-withdraw-pending',
+    [scope.localProfileId, scope.peerProfileId, requestId].join('.'), Buffer.from(JSON.stringify({ ...marker,
+      withdrawalProof: { ...marker.withdrawalProof, signature: 'A'.repeat(86) } }))));
+  await assert.rejects(readOutgoingFriendPacket({ storage, scope, envelopeId: requestId,
+    routeBinding, now: () => now + 2 }), /Invalid protected Friends withdrawal state/);
 });
 
 test('route and roster checks run before requesting a prekey or touching Signal state', async () => {

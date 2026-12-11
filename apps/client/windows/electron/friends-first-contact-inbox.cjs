@@ -7,6 +7,7 @@ const { FriendsPairStore } = require('./friends-pair-store.cjs');
 const { firstContactReturnBinding, saveFirstContactReturnFromTransaction } = require('./friends-first-contact-return.cjs');
 const { saveFriendsRelationshipRequestFromTransaction } = require('./friends-relationship-proof.cjs');
 const { planPrivateFriendProof } = require('./friends-proof-service.cjs');
+const { readReceivedFriendWithdrawalFromTransaction } = require('./friends-request-withdraw-pending.cjs');
 const { readCrossedRequestDeadline } = require('./friends-crossed-request-authority.cjs');
 const { friendsProfileIdForRoot } = require('./friends-root-public.cjs');
 
@@ -150,6 +151,16 @@ async function commitFirstContactPacket({
       if (!packet || packet.proof.requestId !== requestId || packet.proof.senderRoot !== senderRoot ||
           packet.senderCard.profileRoot !== senderRoot) {
         throw new RejectedFirstContactPacket({ status: 'invalid-packet' });
+      }
+      const withdrawal = await readReceivedFriendWithdrawalFromTransaction(tx, { localProfileId,
+        senderProfileId, senderRoot, requestProof: packet.proof, nowMs: requireLive() });
+      if (withdrawal) {
+        // The signed cancellation was checked before this first request could
+        // become visible. Retain the exact delivery receipt without creating a
+        // pending row or affecting an independently accepted friendship.
+        await tx.insertState(namespace, key, encodeReceipt({ localDeviceId, senderDeviceId, digest, temporaryScope }));
+        requireLive();
+        return { status: 'committed', decision: 'withdrawn' };
       }
       async function authorizeCrossing(pending) {
         if (temporaryRoom) return false;

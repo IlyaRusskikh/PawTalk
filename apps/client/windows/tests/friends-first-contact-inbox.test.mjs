@@ -14,6 +14,7 @@ import service from '../electron/friends-proof-service.cjs';
 import requests from '../electron/friends-request-proof.cjs';
 import returnState from '../electron/friends-first-contact-return.cjs';
 import { readFriendsRelationshipRequestFromTransaction } from '../electron/friends-relationship-proof.cjs';
+import withdrawalState from '../electron/friends-request-withdraw-pending.cjs';
 import identity from '../electron/friends-root-public.cjs';
 import transactional from '../electron/dm-transactional-state.cjs';
 
@@ -21,7 +22,8 @@ const { preparePrivateContactCard } = cards;
 const { commitFirstContactPacket, loadFirstContactReceipt } = inbox;
 const { FriendsPairStore } = pairs;
 const { planPrivateFriendProof } = service;
-const { preparePrivateFriendRequest } = requests;
+const { preparePrivateFriendRequest, preparePrivateFriendResolution, verifyPrivateFriendRequest } = requests;
+const { rememberReceivedFriendWithdrawalFromTransaction, readReceivedFriendWithdrawalFromTransaction } = withdrawalState;
 const { readFirstContactReturnFromTransaction, saveFirstContactReturnFromTransaction } = returnState;
 const { FriendsRelayAdmissions } = admissions;
 const { FriendsRelaySelections } = selections;
@@ -66,7 +68,18 @@ function fixture() {
   const input = { localProfileId: local.profile, localRoot: local.root, localDeviceId: id(1), senderProfileId: sender.profile,
     senderRoot: sender.root, senderDeviceId: id(2), requestId, ciphertext: Buffer.alloc(12, 7), expiresAtMs: nowMs + 30_000,
     now: () => nowMs, requireCurrent: () => true, policy: 'community-members', maximumRequests: 8 };
-  return { packet, input, makeCard };
+  return { packet, input, makeCard, senderPrivateKey: sender.privateKey, localPrivateKey: local.privateKey };
+}
+
+async function signedWithdrawal({ packet, input, senderPrivateKey }, issuedAtMs = nowMs - 1000) {
+  const verified = await verifyPrivateFriendRequest({ proof: packet.proof,
+    expectedSenderProfileId: input.senderProfileId, expectedRecipientProfileId: input.localProfileId,
+    pinnedSenderRoot: input.senderRoot, nowMs });
+  assert.equal(verified.status, 'verified');
+  const prepared = preparePrivateFriendResolution({ request: verified.request, kind: 'withdraw',
+    actorProfileId: input.senderProfileId, actorRoot: input.senderRoot, issuedAtMs });
+  assert.ok(prepared);
+  return { ...prepared.proof, signature: sign(null, prepared.frame, senderPrivateKey).toString('base64url') };
 }
 
 function storeFixture(t, profileId, path = ':memory:') {
@@ -174,6 +187,101 @@ test('a delayed sender card authenticates the queued request and exact replay su
     unlinkSync(path);
     rmdirSync(directory);
   }
+});
+
+test('signed withdraw received before request leaves a durable exact tombstone and no pending friendship', async t => {
+  const setup = fixture();
+  const { packet, input } = setup;
+  const withdrawalProof = await signedWithdrawal(setup);
+  const directory = mkdtempSync(join(tmpdir(), 'pawtalk-withdraw-first-'));
+  const path = join(directory, 'test.sqlite');
+  const first = storeFixture(t, input.localProfileId, path);
+  let reopened;
+  const remember = storage => storage.transaction(tx => rememberReceivedFriendWithdrawalFromTransaction(tx, {
+    storage, localProfileId: input.localProfileId, localRoot: input.localRoot,
+    senderProfileId: input.senderProfileId, senderRoot: input.senderRoot,
+    requestProof: packet.proof, withdrawalProof, nowMs, policy: input.policy, maximumRequests: input.maximumRequests,
+  }));
+  try {
+    assert.deepEqual(await remember(first.storage), { status: 'tombstoned' });
+    assert.deepEqual(await remember(first.storage), { status: 'duplicate' });
+    await first.storage.close();
+    reopened = storeFixture(t, input.localProfileId, path);
+    const { storage } = reopened;
+    const exact = await storage.transaction(tx => readReceivedFriendWithdrawalFromTransaction(tx, {
+      localProfileId: input.localProfileId, senderProfileId: input.senderProfileId, senderRoot: input.senderRoot,
+      requestProof: packet.proof, nowMs,
+    }));
+    assert.deepEqual(exact.withdrawalProof, withdrawalProof);
+    const spy = opener(input, packet);
+    assert.deepEqual(await commitFirstContactPacket({ ...input, storage, openPacket: spy.openPacket }),
+      { status: 'committed', decision: 'withdrawn' });
+    assert.equal(spy.calls(), 1);
+    assert.equal(spy.wiped(), true);
+    assert.equal(await new FriendsPairStore({ storage, localProfileId: input.localProfileId })
+      .readPair(input.localProfileId, input.senderProfileId), null);
+    assert.deepEqual(await commitFirstContactPacket({ ...input, storage,
+      openPacket() { assert.fail('receipt replay must not decrypt'); } }), { status: 'duplicate' });
+    await assert.rejects(storage.transaction(tx => readReceivedFriendWithdrawalFromTransaction(tx, {
+      localProfileId: input.localProfileId, senderProfileId: input.senderProfileId, senderRoot: input.senderRoot,
+      requestProof: { ...packet.proof, signature: 'A'.repeat(86) }, nowMs,
+    })), /Invalid protected Friends withdrawal state/);
+  } finally {
+    await first.storage.close();
+    await reopened?.storage.close();
+    unlinkSync(path);
+    rmdirSync(directory);
+  }
+});
+
+test('signed withdrawal closes only a pending exact request and cannot undo accepted friendship', async t => {
+  const setup = fixture();
+  const { packet, input } = setup;
+  const { storage } = storeFixture(t, input.localProfileId);
+  const proof = await signedWithdrawal(setup);
+  assert.deepEqual(await commitFirstContactPacket({ ...input, storage,
+    openPacket: opener(input, packet).openPacket }), { status: 'committed', decision: 'pending' });
+  const apply = withdrawalProof => storage.transaction(tx => rememberReceivedFriendWithdrawalFromTransaction(tx, {
+    storage, localProfileId: input.localProfileId, localRoot: input.localRoot,
+    senderProfileId: input.senderProfileId, senderRoot: input.senderRoot, requestProof: packet.proof,
+    withdrawalProof, nowMs, policy: input.policy, maximumRequests: input.maximumRequests,
+  }));
+  assert.deepEqual(await apply({ ...proof, signature: 'A'.repeat(86) }), { status: 'invalid-proof' });
+  assert.deepEqual(await apply(proof), { status: 'withdrawn-locally' });
+  const pair = await new FriendsPairStore({ storage, localProfileId: input.localProfileId })
+    .readPair(input.localProfileId, input.senderProfileId);
+  assert.deepEqual(pair.pair.requests.map(row => row.status), ['withdrawn']);
+  assert.deepEqual(await apply(proof), { status: 'duplicate' });
+});
+
+test('an accepted episode remains accepted when the original sender withdraws later', async t => {
+  const setup = fixture();
+  const { packet, input, localPrivateKey } = setup;
+  const { storage } = storeFixture(t, input.localProfileId);
+  assert.deepEqual(await commitFirstContactPacket({ ...input, storage,
+    openPacket: opener(input, packet).openPacket }), { status: 'committed', decision: 'pending' });
+  const store = new FriendsPairStore({ storage, localProfileId: input.localProfileId });
+  const before = await store.readPair(input.localProfileId, input.senderProfileId);
+  const prepared = preparePrivateFriendResolution({ request: before.pair.requests[0], kind: 'accept',
+    actorProfileId: input.localProfileId, actorRoot: input.localRoot, issuedAtMs: nowMs });
+  assert.ok(prepared);
+  const acceptance = { ...prepared.proof,
+    signature: sign(null, prepared.frame, localPrivateKey).toString('base64url') };
+  const planned = await planPrivateFriendProof({ store, localProfileId: input.localProfileId,
+    localRoot: input.localRoot, peerProfileId: input.senderProfileId, actorProfileId: input.localProfileId,
+    nowMs, policy: input.policy, maximumRequests: input.maximumRequests, type: 'resolution', proof: acceptance,
+    authorizePending: async () => true });
+  assert.equal(planned.status, 'friends');
+  assert.equal(await store.compareAndSetPair(input.localProfileId, input.senderProfileId,
+    planned.transition.previous, planned.transition.next), true);
+  const withdrawalProof = await signedWithdrawal(setup);
+  assert.deepEqual(await storage.transaction(tx => rememberReceivedFriendWithdrawalFromTransaction(tx, {
+    storage, localProfileId: input.localProfileId, localRoot: input.localRoot,
+    senderProfileId: input.senderProfileId, senderRoot: input.senderRoot,
+    requestProof: packet.proof, withdrawalProof, nowMs, policy: input.policy, maximumRequests: input.maximumRequests,
+  })), { status: 'accepted' });
+  const after = await store.readPair(input.localProfileId, input.senderProfileId);
+  assert.deepEqual(after, planned.transition.next);
 });
 
 test('a temporary incoming request stores only opaque room authority and settles only its exact receipt', async t => {
