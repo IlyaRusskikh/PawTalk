@@ -5,7 +5,8 @@
 const intervals = new Set([1, 5, 15, 30, null]);
 const profilePattern = /^[a-f0-9]{64}$/;
 
-function createPawLockController({ adapter, clock = Date.now, idleSeconds, systemAccess, onRevoke = () => {} }) {
+function createPawLockController({ adapter, clock = Date.now, idleSeconds, systemAccess,
+  onRevoke = () => {}, setTimer = setTimeout, clearTimer = clearTimeout }) {
   if (!adapter || typeof adapter.verify !== 'function' || typeof adapter.availability !== 'function') {
     throw new TypeError('A qualified Windows Hello adapter is required');
   }
@@ -17,9 +18,13 @@ function createPawLockController({ adapter, clock = Date.now, idleSeconds, syste
   let interval = 5;
   let grant = null;
   let pending = null;
+  let nativeInFlight = false;
+  let idleTimer = null;
   let disposed = false;
 
   function revoke() {
+    if (idleTimer !== null) clearTimer(idleTimer);
+    idleTimer = null;
     epoch++;
     grant = null;
     pending = null;
@@ -27,13 +32,29 @@ function createPawLockController({ adapter, clock = Date.now, idleSeconds, syste
   }
 
   function current() {
-    return !disposed && systemAccess.status() === 'available' &&
-      profileId !== null && windowId !== null && sessionId !== null;
+    if (disposed || profileId === null || windowId === null || sessionId === null) return false;
+    try { return systemAccess.status() === 'available'; } catch { return false; }
   }
 
   function idleExpired() {
     if (interval === null) return false;
-    try { return idleSeconds() >= interval * 60; } catch { return true; }
+    try {
+      const seconds = idleSeconds();
+      return !Number.isFinite(seconds) || seconds < 0 || seconds >= interval * 60;
+    } catch { return true; }
+  }
+
+  function scheduleIdleCheck() {
+    if (!grant || interval === null || disposed) return;
+    try {
+      idleTimer = setTimer(() => {
+        idleTimer = null;
+        if (!grant || disposed) return;
+        if (idleExpired()) revoke();
+        else scheduleIdleCheck();
+      }, 1000);
+      idleTimer?.unref?.();
+    } catch { revoke(); }
   }
 
   function allowed() {
@@ -56,7 +77,8 @@ function createPawLockController({ adapter, clock = Date.now, idleSeconds, syste
     sessionId = typeof session === 'string' && session.length ? session : null;
     // Missing/corrupt state cannot silently become disabled. A migration must
     // explicitly establish `off` after proving this profile never used EAR-16.
-    setting = savedSetting === 'on' || savedSetting === 'off' ? savedSetting : 'unknown';
+    setting = intervals.has(idleMinutes) && (savedSetting === 'on' || savedSetting === 'off')
+      ? savedSetting : 'unknown';
     interval = intervals.has(idleMinutes) ? idleMinutes : 5;
     return status();
   }
@@ -64,7 +86,7 @@ function createPawLockController({ adapter, clock = Date.now, idleSeconds, syste
   function status() {
     const access = allowed();
     return Object.freeze({ setting, locked: setting !== 'off' && !access,
-      access, pending: pending !== null });
+      access, pending: pending !== null || nativeInFlight });
   }
 
   function capture() {
@@ -78,7 +100,7 @@ function createPawLockController({ adapter, clock = Date.now, idleSeconds, syste
   async function verify({ purpose, window, profile, session, focused, waitForFocus }) {
     if (!['enable', 'unlock', 'disable', 'weaken'].includes(purpose) ||
         !current() || profile !== profileId || window !== windowId || session !== sessionId ||
-        typeof focused !== 'function' || !focused() || pending) {
+        typeof focused !== 'function' || !focused() || pending || nativeInFlight) {
       return 'unavailable';
     }
     if ((purpose === 'unlock' || purpose === 'disable' || purpose === 'weaken') && setting !== 'on') return 'unavailable';
@@ -94,7 +116,9 @@ function createPawLockController({ adapter, clock = Date.now, idleSeconds, syste
       else {
         confirmSystem();
         // The adapter owns the HWND and system dialog. No personal data is passed.
-        result = await adapter.verify({ windowId, message: 'Confirm access to Paw' });
+        nativeInFlight = true;
+        try { result = await adapter.verify({ windowId, message: 'Confirm access to Paw' }); }
+        finally { nativeInFlight = false; }
       }
     } catch { result = 'error'; }
     if (pending !== request || epoch !== request.epoch || !current() ||
@@ -110,7 +134,11 @@ function createPawLockController({ adapter, clock = Date.now, idleSeconds, syste
     // The system dialog may temporarily take focus. Never grant access while
     // unfocused; the caller can retry an explicit user action after focus returns.
     if (!focused()) return 'focus-required';
-    if (purpose === 'unlock') grant = { epoch, profileId, windowId, sessionId, confirmSystem };
+    if (purpose === 'unlock') {
+      grant = { epoch, profileId, windowId, sessionId, confirmSystem };
+      scheduleIdleCheck();
+      if (!grant) return 'error';
+    }
     return 'verified';
   }
 

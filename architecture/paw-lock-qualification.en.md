@@ -4,8 +4,8 @@ This development tree contains an isolated Main-side controller prototype in
 `apps/client/windows/electron/paw-lock-controller.cjs`. Main does not import it,
 the renderer cannot call it, and no setting is exposed. Paw Lock is **not enabled**
 in production or installed clients. The prototype tests access generations,
-profile/window/session binding, idle revocation, late results, duplicate requests,
-and the system-dialog focus transition using a synthetic adapter.
+profile/window/session binding, timer-driven idle revocation, late results,
+duplicate requests and the system-dialog focus transition using a synthetic adapter.
 
 The approved product direction is optional Windows Hello verification on Windows
 build 22000 or newer, off by default, with no Paw PIN. Windows Hello returns a
@@ -27,8 +27,13 @@ must not load a test adapter in production.
 Main must own one active request per window and retain the request ID, profile,
 window, Windows session, purpose and access generation. An OS lock, suspend,
 session change, profile switch, window destruction or newer generation revokes
-the request. The system prompt may take focus; Main must wait for focus to return
-to the same window before granting access, without reviving an old grant.
+the request. Revocation does not prove that the native dialog has finished: a
+separate in-flight guard blocks another prompt until the adapter promise settles
+or the native adapter confirms cancellation. The system prompt may take focus;
+Main must wait for focus to return to the same window before granting access,
+without reviving an old grant. A Main-owned timer must poll Windows session idle
+time and revoke the grant promptly without waiting for renderer status reads.
+The synchronous access gate must also check idle time on every protected call.
 
 ## Remaining integration gate
 
