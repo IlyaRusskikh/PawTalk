@@ -3,7 +3,9 @@
 const { readAuthenticatedDirectMailboxRoute } = require('./dm-relay-mailbox.cjs');
 const { listPendingAcceptedConsentsFromTransaction } = require('./friends-accepted-consent.cjs');
 const { firstContactReturnBinding, readFirstContactReturnFromTransaction } = require('./friends-first-contact-return.cjs');
-const { acceptedConsentBinding, noteFriendsDirectRouteFromTransaction, trackFriendsConsentFromTransaction } =
+const { FriendsPairStore } = require('./friends-pair-store.cjs');
+const { acceptedConsentBinding, captureFriendsReauthPredecessorFromTransaction,
+  noteFriendsDirectRouteFromTransaction, trackFriendsConsentFromTransaction } =
   require('./friends-consent-revocations.cjs');
 
 const isId = value => typeof value === 'string' && value.length === 64 && !/[^a-f0-9]/.test(value);
@@ -124,6 +126,8 @@ async function processPendingAcceptedConsents({ storage, localProfileId, signal,
             const observedAtMs = readTime();
             if (trackRevocations && !await noteFriendsDirectRouteFromTransaction(tx, { localProfileId, digest: lookup.digest,
               binding, sendRevision, receiveRevision, expiresAtMs: relayExpiresAtMs, observedAtMs })) return null;
+            if (trackRevocations) await captureFriendsReauthPredecessorFromTransaction(tx, { localProfileId,
+              digest: lookup.digest, nowMs: observedAtMs, pairStore: new FriendsPairStore({ storage, localProfileId }) });
             // Timestamp the exact protected read. The result is an observation.
             return observedAtMs < expiresAtMs ? Object.freeze({ status: 'active-snapshot', context, binding,
               sendRevision, receiveRevision, observedAtMs, expiresAtMs,

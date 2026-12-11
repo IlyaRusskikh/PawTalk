@@ -47,6 +47,8 @@ const { stageFirstContactResolution } = require('../electron/friends-first-conta
 const { readFirstContactReturnFromTransaction, saveFirstContactReturnFromTransaction } = require('../electron/friends-first-contact-return.cjs');
 const { stageAcceptedConsentFromTransaction } = require('../electron/friends-accepted-consent.cjs');
 const { acceptedConsentBinding, processPendingAcceptedConsents } = require('../electron/friends-accepted-consent-worker.cjs');
+const { readFriendsReauthPredecessorFromTransaction, readFriendsDirectRouteFromTransaction } =
+  require('../electron/friends-consent-revocations.cjs');
 const { issueAcceptedConsentOffer } = require('../electron/friends-accepted-consent-offer.cjs');
 const { preparePrivateFriendRequest, preparePrivateFriendResolution, verifyPrivateFriendRequest } = require('../electron/friends-request-proof.cjs');
 const { acceptedFriendsEpisode } = require('../electron/friends-accepted-episode.cjs');
@@ -3277,7 +3279,8 @@ async function acceptedConsentWorkerFixture(t, onOperation, direction = 'outgoin
     origin: 'https://relay.pawtalk.net', tlsFingerprint: relay.expected.fingerprint };
   const open = origin => relay.open({ origin: origin ?? route.origin });
   const mailbox = await open();
-  const storage = resolutionStorage(t, localProfileId);
+  const persisted = new Map();
+  const storage = resolutionStorage(t, localProfileId, false, persisted);
   const pairStore = new FriendsPairStore({ storage, localProfileId });
   const [requester, accepter] = direction === 'incoming' ? [peer, local] : [local, peer];
   const request = { recipientProfileId: accepter.profileId, senderProfileId: requester.profileId, requestId: hexId('b'),
@@ -3290,6 +3293,9 @@ async function acceptedConsentWorkerFixture(t, onOperation, direction = 'outgoin
     peerRoot: peer.root, peerSignalPublicKey: Buffer.concat([Buffer.of(5), Buffer.alloc(32, 24)]).toString('base64url'), route };
   const pair = { localProfileId, peerProfileId: peer.profileId, blocked: false, closedThroughMs: 0, revision: 2,
     changedAtMs: nowMs, friendSinceMs: nowMs, requests: [{ ...request, status: 'accepted' }] };
+  const selections = new FriendsRelaySelections({ storage, localProfileId });
+  assert.equal((await selections.select({ localDeviceId: local.deviceId, peerProfileId: peer.profileId, route,
+    expectedRevision: 0, requireCurrent: () => true })).status, 'selected');
   await storage.transaction(async tx => {
     assert.ok(await saveFirstContactReturnFromTransaction(tx, locator));
     const previous = { peerRoot: peer.root, peerTrust: 'tofu',
@@ -3297,7 +3303,8 @@ async function acceptedConsentWorkerFixture(t, onOperation, direction = 'outgoin
     assert.ok(await pairStore.compareAndSetPairFromTransaction(tx, localProfileId, peer.profileId, null, previous));
     assert.ok(await pairStore.compareAndSetPairFromTransaction(tx, localProfileId, peer.profileId, previous, { ...previous, pair }));
     const storedLocator = await readFirstContactReturnFromTransaction(tx, locator, nowMs);
-    await stageAcceptedConsentFromTransaction(tx, { selectedRoute: route, locator: storedLocator, proof, pair, nowMs, expiresAtMs });
+    await stageAcceptedConsentFromTransaction(tx, { selectedRoute: route, requireSelectedConsentRoute: true,
+      locator: storedLocator, proof, pair, nowMs, expiresAtMs });
   });
   const controller = new AbortController();
   const requireCurrent = () => !controller.signal.aborted;
@@ -3322,9 +3329,91 @@ async function acceptedConsentWorkerFixture(t, onOperation, direction = 'outgoin
       event: { kind: 'remove', actorProfileId: localProfileId, expectedRevision: 2 }, nowMs, maximumRequests: 8 });
     assert.ok(await pairStore.compareAndSetPairFromTransaction(tx, localProfileId, peer.profileId, previous, { ...previous, pair: nextState }));
   });
-  return { relay, mailbox, open, storage, consentDigest, controller, process, authorized, removeFriend, nowMs, issue, peer,
+  return { relay, mailbox, open, storage, pairStore, persisted, localProfileId, consentDigest, controller, process, authorized, removeFriend, nowMs, issue, peer,
+    reopen: async () => { await storage.close(); return resolutionStorage(t, localProfileId, false, persisted); },
     requesterId: requester.profileId, requestId: request.requestId };
 }
+
+test('accepted direct consent captures the exact predecessor in both requester roles without preparing delivery', async t => {
+  for (const direction of ['incoming', 'outgoing']) {
+    await t.test(direction, async subtest => {
+      const f = await acceptedConsentWorkerFixture(subtest, (input, response, reply) => {
+        if (input.op === 'confirmDirectConsent') reply(response, 200, { committed: true });
+        else if (input.op === 'lookupDirectConsent') reply(response, 200,
+          { active: true, sendRevision: 3, receiveRevision: 4, expiresAtMs: f.nowMs + 30_000 });
+        else assert.fail('Unexpected Relay operation');
+        return true;
+      }, direction);
+      const authority = { grantId: 'admission-42', grantRevision: 6,
+        localRosterHead: hexId('5'), peerRosterHead: hexId('8') };
+      const before = new Map(f.persisted);
+      const result = await f.process({ trackRevocations: true, authorize(scope) {
+        return { ...f.authorized(scope), routeExpiresAtMs: f.nowMs + 40_000, authority };
+      } });
+      assert.equal(result.activeSnapshots.length, 1);
+      const observed = await f.storage.transaction(async tx => {
+        const predecessor = await readFriendsReauthPredecessorFromTransaction(tx,
+          { localProfileId: f.localProfileId, digest: f.consentDigest, nowMs: f.nowMs + 1 });
+        const route = await readFriendsDirectRouteFromTransaction(tx,
+          { localProfileId: f.localProfileId, digest: f.consentDigest, nowMs: f.nowMs + 1 });
+        return { predecessor, route, pair: (await f.pairStore.readPairFromTransaction(tx, f.localProfileId, f.peer.profileId)).pair,
+          outbox: await tx.getState('friends-direct-outbox', f.localProfileId),
+          sessions: await tx.getState('dm-signal-sessions', f.localProfileId) };
+      });
+      assert.equal(observed.predecessor.state, 'captured');
+      assert.equal(observed.predecessor.episodeId,
+        acceptedFriendsEpisode(observed.pair, f.localProfileId, f.peer.profileId));
+      assert.equal(observed.predecessor.entry.active.sendRevision, 3);
+      assert.equal(observed.predecessor.entry.active.receiveRevision, 4);
+      assert.equal(observed.route.digest, f.consentDigest);
+      assert.equal(observed.outbox, null);
+      assert.equal(observed.sessions, null);
+      const changedKeys = [...f.persisted].filter(([key, value]) => !before.get(key)?.equals(value)).map(([key]) => key).sort();
+      assert.deepEqual(changedKeys, [
+        `state.friends-consent-revocations.${f.localProfileId}`,
+        `state.friends-reauth-predecessors.${f.localProfileId}`,
+      ]);
+      const reopened = await f.reopen();
+      const persisted = await reopened.transaction(tx => readFriendsReauthPredecessorFromTransaction(tx,
+        { localProfileId: f.localProfileId, digest: f.consentDigest, nowMs: f.nowMs + 60_000 }));
+      assert.equal(persisted.entry.digest, f.consentDigest);
+      assert.equal(persisted.entry.active.sendRevision, 3);
+      assert.deepEqual(f.relay.seen.slice(2).map(item => item.op), ['confirmDirectConsent', 'lookupDirectConsent']);
+    });
+  }
+});
+
+test('accepted direct consent rolls back the active observation and predecessor together before commit', async t => {
+  const f = await acceptedConsentWorkerFixture(t, (input, response, reply) => {
+    if (input.op === 'confirmDirectConsent') reply(response, 200, { committed: true });
+    else if (input.op === 'lookupDirectConsent') reply(response, 200,
+      { active: true, sendRevision: 3, receiveRevision: 4, expiresAtMs: f.nowMs + 30_000 });
+    else assert.fail('Unexpected Relay operation');
+    return true;
+  });
+  const authority = { grantId: 'admission-42', grantRevision: 6,
+    localRosterHead: hexId('5'), peerRosterHead: hexId('8') };
+  const authorize = scope => ({ ...f.authorized(scope), routeExpiresAtMs: f.nowMs + 40_000, authority });
+  const storage = { transaction(work, beforeCommit) {
+    return f.storage.transaction(async tx => {
+      const result = await work(tx);
+      if (await tx.getState('friends-reauth-predecessors', f.localProfileId)) throw new Error('injected writer crash');
+      return result;
+    }, beforeCommit);
+  } };
+  await assert.rejects(f.process({ storage, trackRevocations: true, authorize }), /injected writer crash/);
+  assert.equal(await f.storage.transaction(tx => readFriendsReauthPredecessorFromTransaction(tx,
+    { localProfileId: f.localProfileId, digest: f.consentDigest, nowMs: f.nowMs + 1 })), null);
+  assert.equal(await f.storage.transaction(tx => readFriendsDirectRouteFromTransaction(tx,
+    { localProfileId: f.localProfileId, digest: f.consentDigest, nowMs: f.nowMs + 1 })).active, undefined);
+  const restarted = await f.reopen();
+  const result = await processPendingAcceptedConsents({ storage: restarted, localProfileId: f.localProfileId,
+    signal: f.controller.signal, requireCurrent: () => !f.controller.signal.aborted, authorize,
+    trackRevocations: true, now: () => f.nowMs });
+  assert.equal(result.activeSnapshots.length, 1);
+  assert.equal((await restarted.transaction(tx => readFriendsReauthPredecessorFromTransaction(tx,
+    { localProfileId: f.localProfileId, digest: f.consentDigest, nowMs: f.nowMs + 1 }))).state, 'captured');
+});
 
 test('accepted consent offer follows the original requester in both directions without holding the writer', async t => {
   for (const direction of ['incoming', 'outgoing']) {

@@ -1,9 +1,10 @@
 'use strict';
 
 const { createHash, randomBytes } = require('node:crypto');
-const { maxFriendsDirectRoutes, listFriendsConsentRefreshAnchorsFromTransaction, readFriendsConsentReceiptOriginFromTransaction, listFriendsDirectRoutes, noteFriendsDirectRouteFromTransaction, readFriendsDirectRouteFromTransaction,
+const { maxFriendsDirectRoutes, captureFriendsReauthPredecessorFromTransaction, listFriendsConsentRefreshAnchorsFromTransaction, readFriendsConsentReceiptOriginFromTransaction, listFriendsDirectRoutes, noteFriendsDirectRouteFromTransaction, readFriendsDirectRouteFromTransaction,
   retireFriendsDirectRouteFromTransaction, siblingConsentBinding, trackFriendsConsentFromTransaction } = require('./friends-consent-revocations.cjs');
 const { createNativeFriendsDirectInbox } = require('./friends-native-direct-inbox.cjs');
+const { FriendsPairStore } = require('./friends-pair-store.cjs');
 const { createNativeFriendsDirectOutbox } = require('./friends-native-direct-outbox.cjs');
 const { createNativeFriendsDirectFiles } = require('./friends-native-direct-files.cjs');
 const { publishFriendsFilePreview } = require('./friends-file-preview-publication.cjs');
@@ -520,6 +521,8 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
         !await saveSiblingBootstrap(tx, input.profileId, verified) ||
         !await noteFriendsDirectRouteFromTransaction(tx, { localProfileId: input.profileId, digest, binding,
           sendRevision, receiveRevision, expiresAtMs: activeExpiresAtMs, observedAtMs })) throw new SiblingIntentAuthorityLost();
+      await captureFriendsReauthPredecessorFromTransaction(tx, { localProfileId: input.profileId, digest,
+        nowMs: observedAtMs, pairStore: new FriendsPairStore({ storage: input.storage, localProfileId: input.profileId }) });
       return { status: 'active-snapshot', context, binding, digest, sendRevision, receiveRevision, observedAtMs, expiresAtMs: activeExpiresAtMs };
     });
   }

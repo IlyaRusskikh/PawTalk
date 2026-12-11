@@ -4,8 +4,9 @@ const { openRelayMailbox, readAuthenticatedDirectMailboxRoute } = require('./dm-
 const { validRelayPublicationGrant } = require('./dm-relay-session.cjs');
 const { acquireNativeFriendsRequestRoute } = require('./friends-native-request-route.cjs');
 const { readDirectConsentRoute } = require('./friends-sibling-consent-intent-store.cjs');
-const { noteFriendsDirectRouteFromTransaction, siblingConsentBinding,
+const { captureFriendsReauthPredecessorFromTransaction, noteFriendsDirectRouteFromTransaction, siblingConsentBinding,
   readFriendsTrackedConsentFromTransaction, trackFriendsConsentFromTransaction } = require('./friends-consent-revocations.cjs');
+const { FriendsPairStore } = require('./friends-pair-store.cjs');
 const { verifyFriendsSignalIdentityProof } = require('./friends-signal-identity.cjs');
 
 const isId = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
@@ -403,6 +404,8 @@ function createFriendsConsentReceiver({ identity, devices, rosters, consent, api
       const observed = await noteFriendsDirectRouteFromTransaction(tx, { localProfileId: input.profileId,
         digest: offer.digest, binding, sendRevision, receiveRevision, expiresAtMs, observedAtMs: at });
       if (!observed || (savePromotion && !await savePromotion(tx, authority, at))) throw new SiblingReceiverAuthorityLost();
+      await captureFriendsReauthPredecessorFromTransaction(tx, { localProfileId: input.profileId,
+        digest: offer.digest, nowMs: at, pairStore: new FriendsPairStore({ storage: input.storage, localProfileId: input.profileId }) });
       return Object.freeze({ status: 'active-snapshot', context, binding, digest: offer.digest,
         sendRevision, receiveRevision, expiresAtMs, observedAtMs: at });
     }, at => (expiresAtMs === undefined || at < expiresAtMs) && peer.requireCurrent());

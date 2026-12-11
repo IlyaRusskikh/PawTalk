@@ -2,11 +2,12 @@
 
 const { randomBytes } = require('node:crypto');
 const { isDeepStrictEqual } = require('node:util');
-const { listFriendsConsentRefreshAnchorsFromTransaction, readFriendsConsentRefreshAnchorFromTransaction,
+const { captureFriendsReauthPredecessorFromTransaction, listFriendsConsentRefreshAnchorsFromTransaction, readFriendsConsentRefreshAnchorFromTransaction,
   noteFriendsDirectRouteFromTransaction, readFriendsDirectRouteFromTransaction, readFriendsTrackedConsentFromTransaction,
   siblingConsentBinding, trackFriendsConsentFromTransaction } =
   require('./friends-consent-revocations.cjs');
 const { createFriendsSignalPreKeyBundle } = require('./friends-signal-prekey-bundle.cjs');
+const { FriendsPairStore } = require('./friends-pair-store.cjs');
 const { verifyFriendsSignalIdentityProof } = require('./friends-signal-identity.cjs');
 const { saveSiblingBootstrap } = require('./friends-sibling-bootstrap-state.cjs');
 
@@ -367,6 +368,8 @@ function createFriendsAlternateDeviceRequests({ consent, api, clock = Date.now }
             !await saveSiblingBootstrap(tx, profileId, { digest, expiresAtMs: deadline, identityProof, preKeyProof, peerDevice }) ||
             !await noteFriendsDirectRouteFromTransaction(tx, { localProfileId: profileId, digest, binding, sendRevision: status.sendRevision,
               receiveRevision: status.receiveRevision, expiresAtMs: status.expiresAtMs, observedAtMs })) throw new AlternateAuthorityLost();
+        await captureFriendsReauthPredecessorFromTransaction(tx, { localProfileId: profileId, digest,
+          nowMs: observedAtMs, pairStore: new FriendsPairStore({ storage, localProfileId: profileId }) });
         await writeAttempt(tx, key, { ...saved, promoted: true });
         return { committed: 1 };
       }) ?? noProgress;
