@@ -781,3 +781,7 @@ Go and Manager tests cover exact MAC framing, stale heads, tampered rows, empty 
 ## Friends outgoing status dialog
 
 The outgoing status dialog keeps four fixed milestones: queued, Relay accepted, device delivered, and read. The first label is “Queued” because waiting can involve keys, permissions, or a route; “waiting for keys” alone would misstate some messages. Sending, authorization required, expiry, and uncertain delivery appear as separate current states without claiming a completed receipt. “Read” requires a separate read receipt, and uncertain delivery never offers automatic replay of a packet that may already have arrived. Each state includes a short next-action explanation.
+
+## Keyboard access to protected message actions
+
+An outgoing text row remains keyboard focusable when its only available actions are protected author edit and delete. Context Menu or Shift+F10 opens the existing menu; it offers those actions only when the current conversation and exact message both carry mutation capability. The menu does not infer a local removal right from remote mutation. A Chromium renderer test covers the capability-only path through the existing mutation callback and a refused result.

@@ -5748,6 +5748,44 @@ async function runAuthenticatedTextMutationActions() {
   }
 }
 
+async function runMutationOnlyMessageMenu() {
+  const host = document.body.appendChild(document.createElement('div'));
+  const renderer = createRoot(host);
+  const opens = [], mutations = [];
+  const messageId = 'c'.repeat(64), token = '6'.repeat(32);
+  const callbacks = { list:() => { throw Error('Mutation-only action opened the list'); },
+    read:() => { throw Error('Mutation-only action opened local history'); },
+    open:(...args) => deferred(opens,args), mutateText:(...args) => deferred(mutations,args),
+    onClear:() => () => {}, runConversationOperation:operation => operation() };
+  try {
+    renderer.render(createElement(FriendsConversations, { ...callbacks, notificationTarget:{ peerId, messageId } }));
+    const opening = await request(opens, 0, [peerId, null]);
+    renderer.render(createElement(FriendsConversations, callbacks));
+    opening.resolve({ status:'ready', peerId, deliveryToken:token, canMutateText:true, nextCursor:null, items:[{
+      messageId, direction:'outgoing', sequence:null, text:'Author text', sentAtMs:1000, canMutateText:true,
+    }] });
+    const row = await until(() => host.querySelector('.friends-outgoing-message'), 'Mutation-only row missing');
+    check(row.tabIndex === 0, 'Mutation-only message cannot receive keyboard focus');
+    row.focus();
+    row.dispatchEvent(new KeyboardEvent('keydown', { key:'ContextMenu', bubbles:true, cancelable:true }));
+    const action = await until(() => [...host.querySelectorAll('[role=menuitem]')]
+      .find(button => button.textContent.trim() === 'Удалить у всех'), 'Protected mutation menu is inaccessible by keyboard');
+    check(host.querySelectorAll('[role=menuitem]').length === 2 &&
+      ![...host.querySelectorAll('[role=menuitem]')].some(button => button.textContent.includes('Удалить сообщение')),
+    'Mutation-only menu offered unrelated local removal or omitted edit');
+    action.click();
+    const dialog = await until(() => host.querySelector('dialog[open][aria-label="Удалить у всех"]'),
+      'Mutation-only delete did not open its confirmation');
+    dialog.querySelector('button[type=submit]').click();
+    (await request(mutations, 0, [{ peerId, token, messageId, action:'delete' }])).resolve({ status:'unavailable' });
+    await until(() => dialog.textContent.includes('Не удалось отправить изменение сообщения.'),
+      'Protected refusal was shown as successful');
+  } finally {
+    flushSync(() => renderer.unmount());
+    host.remove();
+  }
+}
+
 async function runWindowsNotificationAvailability() {
   const host = document.createElement('div');
   document.body.append(host);
@@ -6943,7 +6981,7 @@ async function runUnreadDirectoryPagination() {
 }
 
 const result = document.getElementById('test-result');
-run().then(runUnreadDirectoryPagination).then(runInteractiveCardActions).then(runInteractiveCreationForms).then(runFirstContactActions).then(runOwnInvitationActions).then(runPeerProfileActions).then(runFirstDeviceUnavailable).then(runIdentityRecovery).then(runNotificationTargetNavigation).then(runWindowsNotificationAvailability).then(runAuthenticatedTextMutationActions).then(runFriendsTypingLifecycle).then(runSharedPinsActions).then(runFriendsVoiceActions).then(runFriendsVideoActions).then(runFriendsAttachmentGroupHistory).then(runFriendsAttachmentGroupUnreadBoundary).then(runFriendsTransientSending).then(runFriendsTextRetryReadiness).then(runFriendsGalleryDeliveryStatus).then(runFriendsGalleryComposer).then(runFriendsLinkPreviewActions).then(() => {
+run().then(runUnreadDirectoryPagination).then(runInteractiveCardActions).then(runInteractiveCreationForms).then(runFirstContactActions).then(runOwnInvitationActions).then(runPeerProfileActions).then(runFirstDeviceUnavailable).then(runIdentityRecovery).then(runNotificationTargetNavigation).then(runWindowsNotificationAvailability).then(runAuthenticatedTextMutationActions).then(runMutationOnlyMessageMenu).then(runFriendsTypingLifecycle).then(runSharedPinsActions).then(runFriendsVoiceActions).then(runFriendsVideoActions).then(runFriendsAttachmentGroupHistory).then(runFriendsAttachmentGroupUnreadBoundary).then(runFriendsTransientSending).then(runFriendsTextRetryReadiness).then(runFriendsGalleryDeliveryStatus).then(runFriendsGalleryComposer).then(runFriendsLinkPreviewActions).then(() => {
   result.textContent = 'FRIENDS_RENDERER_PASS';
 }, error => {
   result.textContent = 'FRIENDS_RENDERER_FAIL: ' + error.message;

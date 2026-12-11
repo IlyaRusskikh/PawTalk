@@ -1669,7 +1669,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
   function openMessageMenu(item: HistoryItem, anchor: HTMLElement, x: number, y: number) {
     if (!view || view.kind === 'list' || view.status !== 'ready' || document.hidden || !document.hasFocus()) return false;
     if (!(copyText && item.text) && !canReply && !canRemoveMessage(view, item) &&
-        !(setSharedPin && sharedPins.states?.has(historyKey(item)))) return false;
+        !canMutateOwnText(view, item) && !(setSharedPin && sharedPins.states?.has(historyKey(item)))) return false;
     setMessageMenu({ key: historyKey(item), epoch: request.current, x, y, anchor });
     setCopyError(false);
     return true;
@@ -1678,6 +1678,11 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
   function canRemoveMessage(history: HistoryView, item: HistoryItem) {
     return Boolean(removeMessage && history.status === 'ready' &&
       (item.direction !== 'outgoing' || (history.kind === 'conversation' && history.outgoingHistory)));
+  }
+
+  function canMutateOwnText(history: HistoryView, item: HistoryItem) {
+    return Boolean(mutateText && history.kind === 'conversation' && history.status === 'ready' && history.canMutateText &&
+      item.direction === 'outgoing' && item.canMutateText && !item.attachment && !item.interactive);
   }
 
   async function copyMessageText(text: string, epoch: number) {
@@ -2602,8 +2607,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
       action: () => afterMenuClose(() => selectReply(target)) });
     if (copyText && menuItem.text) messageActions.push({ icon: 'copy', label: t('Скопировать текст'),
       action: () => void copyMessageText(menuItem.text, messageMenu.epoch) });
-    if (mutateText && view.kind === 'conversation' && view.canMutateText && menuItem.direction === 'outgoing' &&
-        menuItem.canMutateText && !menuItem.attachment && !menuItem.interactive) {
+    if (canMutateOwnText(view, menuItem)) {
       messageActions.push({ icon: 'edit', label: t('Редактировать сообщение'), disabled: busy,
         action: () => afterMenuClose(() => requestTextMutation(menuItem.messageId, 'edit', messageMenu.anchor)) });
       messageActions.push({ icon: 'trash', label: t('Удалить у всех'), disabled: busy, danger: true,
@@ -2782,7 +2786,8 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
                 canDownload || canRecoverAttachment || canSaveAttachment || canPreview || canViewVideo || canReply ||
                   (setBookmark && view.status === 'ready') || canRemoveMessage(view, item);
               const contextHandlers = {
-                tabIndex: ((copyText && item.text) || (setSharedPin && pinScope?.canSharePins && sharedPins.states?.has(key))) &&
+                tabIndex: ((copyText && item.text) || canMutateOwnText(view, item) ||
+                  (setSharedPin && pinScope?.canSharePins && sharedPins.states?.has(key))) &&
                   view.status === 'ready' && !rowHasActions ? 0 : -1,
                 onContextMenu(event: MouseEvent<HTMLLIElement>) {
                   if (!event.defaultPrevented && openMessageMenu(item, event.currentTarget, event.clientX, event.clientY)) {
