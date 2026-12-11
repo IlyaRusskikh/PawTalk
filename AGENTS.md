@@ -20,6 +20,10 @@ before broad search; verify descriptive docs against code.
   Working-branch pushes are allowed within the task after final checks. Merge,
   tag and publication each need separate explicit owner permission. Default
   merge is squash, then delete branch.
+- After a temporary task branch has been used, transfer its required changes to
+  the current integration working branch and verify them there. Once the task
+  worktree is clean and no needed commits remain only on that branch, remove
+  the temporary worktree and branch. Never remove an active or user-owned branch.
 - Preserve AGPL-3.0-only, third-party notices, architecture and independent
   Client/Server/Manager contracts. No secrets, live invitations, personal data,
   CONTINUE.md, generated files, downloaded tools or build output in Git. No new production

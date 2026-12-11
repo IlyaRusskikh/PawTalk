@@ -8,6 +8,14 @@ Start each new branch as `rename-me-before-pr`. If the name is already in use,
 add a numeric suffix, starting with `rename-me-before-pr-2`. Before opening a PR,
 review the final diff and rename the branch to describe the changes it contains.
 
+For parallel task worktrees, integrate the needed commits into the current
+integration working branch and run the affected checks on that integrated tree.
+Then verify the temporary worktree is clean and no needed commit exists only on
+its branch; remove that worktree and delete its branch. Do not retain finished
+task branches as alternate product lines. Do not delete active, unintegrated or
+user-owned worktrees/branches. This cleanup is separate from the post-PR merge
+boundary and never authorizes a merge into `main`.
+
 Use `work/{service}-v{version}` as the final name for single-component release
 branches. For multi-component releases, use
 `work/client-vX.Y.Z__server-vX.Y.Z`. Other work uses `work/docs-*`, `work/ci-*`,
