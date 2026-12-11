@@ -3082,11 +3082,14 @@ async function openDMTransactionalState({ keyProvider, native, profileId, initia
     throw new TypeError('Messenger native storage is unavailable');
   }
   let connection;
-  const openDatabase = async ({ databasePath, key }) => {
-    connection = await native.open(databasePath, key, initialize ? 'initialize' : 'open');
+  const openDatabase = async ({ databasePath, key }, mode = initialize ? 'initialize' : 'open') => {
+    connection = await native.open(databasePath, key, mode);
   };
   try {
-    if (initialize) await keyProvider.initialize(profileId, openDatabase);
+    if (initialize) await keyProvider.initialize(profileId, openDatabase, {
+      verifyDatabase: ({ databasePath, key }) => native.open(databasePath, key, 'verify'),
+      resumeDatabase: scope => openDatabase(scope, 'open'),
+    });
     else await keyProvider.open(profileId, openDatabase, {
       verifyDatabase: ({ databasePath, key }) => native.open(databasePath, key, 'verify'),
     });

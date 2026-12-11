@@ -4,20 +4,31 @@ const path = require('node:path');
 const { createHash } = require('node:crypto');
 // One OS-encrypted secret per normalized server origin. Never put passwords in renderer storage.
 class CredentialStore {
-  constructor(directory, encryption) { this.directory = directory; this.encryption = encryption; this.queue = Promise.resolve(); }
+  constructor(directory, encryption, { encryptionFor } = {}) {
+    if (encryptionFor !== undefined && typeof encryptionFor !== 'function') throw new TypeError('Invalid credential protection selector');
+    this.directory = directory; this.encryption = encryption; this.encryptionFor = encryptionFor;
+    this.queue = Promise.resolve();
+  }
+  provider(origin, existing) { return this.encryptionFor?.(origin, existing) ?? this.encryption; }
   file(origin) { return path.join(this.directory, createHash('sha256').update(origin).digest('hex') + '.secret'); }
   async load(origin, options) {
     return (await this.loadMany([origin], options))[0];
   }
   loadMany(origins, { required = false } = {}) {
     const operation = this.queue.catch(() => {}).then(async () => {
-      if (!await this.encryption.isEncryptionAvailable()) {
-        if (required) throw Object.assign(new Error('SECURE_STORAGE_UNAVAILABLE'), { code: 'SECURE_STORAGE_UNAVAILABLE' });
-        return origins.map(() => null);
-      }
       return Promise.all(origins.map(async origin => {
-        try { return await this.encryption.decryptString(await fs.readFile(this.file(origin))); }
-        catch (error) { if (error.code === 'ENOENT') return null; throw new Error(t("Не удалось прочитать сохранённый пароль")); }
+        const provider = this.provider(origin);
+        if (!await provider.isEncryptionAvailable()) {
+          if (required) throw Object.assign(new Error('SECURE_STORAGE_UNAVAILABLE'), { code: 'SECURE_STORAGE_UNAVAILABLE' });
+          return null;
+        }
+        try { return await provider.decryptString(await fs.readFile(this.file(origin))); }
+        catch (error) {
+          if (error.code === 'ENOENT') return null;
+          if (origin.startsWith('pawtalk:friends:') &&
+              (error.code?.startsWith('FRIENDS_DPAPI_') || error.code === 'FRIENDS_LEGACY_UNAVAILABLE')) throw error;
+          throw new Error(t("Не удалось прочитать сохранённый пароль"));
+        }
       }));
     });
     this.queue = operation.catch(() => {});
@@ -41,8 +52,15 @@ class CredentialStore {
       // Encrypt the whole pair before publishing either member. Reads share
       // this queue, so preview/login cannot observe a password without its key.
       for (const [origin,password] of entries) {
-        if (password !== null && !await this.encryption.isEncryptionAvailable()) throw new Error(t("Защищённое сохранение пароля недоступно"));
-        prepared.push([this.file(origin), password === null ? null : await this.encryption.encryptString(password)]);
+        let existing;
+        if (password !== null && this.encryptionFor && origin.startsWith('pawtalk:friends:')) {
+          try { existing = await fs.readFile(this.file(origin)); }
+          catch (error) { if (error.code !== 'ENOENT') throw error; existing = null; }
+        }
+        const provider = this.provider(origin, existing);
+        if (existing && origin.startsWith('pawtalk:friends:')) await provider.decryptString(existing);
+        if (password !== null && !await provider.isEncryptionAvailable()) throw new Error(t("Защищённое сохранение пароля недоступно"));
+        prepared.push([this.file(origin), password === null ? null : await provider.encryptString(password)]);
       }
       for (const [target,encrypted] of prepared) {
         requireScope();

@@ -88,6 +88,7 @@ const { createFriendsSystemAccess, registerFriendsSystemAccessIPC } = require('.
 const { registerFriendsProfileDetailsIPC, loadFriendsProfileDetails } = require('./friends-profile-details.cjs');
 const { dmProfilePayloadCeiling } = require('./dm-profile-envelope.cjs');
 const { DMStorageKeyProvider, reauthorizedDMStorageId } = require('./dm-storage-keys.cjs');
+const { createFriendsProtection, friendsContainerKind } = require('./friends-protection.cjs');
 const { openDMTransactionalState } = require('./dm-transactional-state.cjs');
 const { Updater } = require('./updater.cjs');
 const { UpdatePreferences } = require('./update-settings.cjs');
@@ -148,6 +149,12 @@ function certificateFingerprint(certificate) {
 let win, tray, native, quitting = false, duckTimer;
 let keyConfig = { ptt: 0x05, mute: '', deafen: '' };
 try { native = require(app.isPackaged ? path.join(process.resourcesPath, 'pawtalk.node') : '../native/build/Release/pawtalk.node'); } catch {}
+let friendsDPAPI;
+try { friendsDPAPI = require(app.isPackaged ? path.join(process.resourcesPath, 'pawtalk_friends_dpapi.node')
+  : '../native/friends-protection/build/Release/pawtalk_friends_dpapi.node'); } catch {}
+function friendsProtection(scope) {
+  return createFriendsProtection({ native: friendsDPAPI, legacy: safeStorage, scope });
+}
 const devURL = process.env.PAWTALK_DEV_URL;
 if (devURL && devURL !== 'http://127.0.0.1:5173') throw new Error('Invalid development URL');
 function send(name, value) { if (win && !win.isDestroyed()) win.webContents.send(name, value); }
@@ -161,7 +168,6 @@ function authorized(event) {
 
 function configureFriendsHistory(identity, documentUrl, messaging) {
   const messengerRoot = path.join(app.getPath('userData'), 'messenger');
-  const keyProvider = new DMStorageKeyProvider({ root: messengerRoot, safeStorage });
   const reauthorizedDirectories = new Map();
   const nativePath = app.isPackaged
     ? path.join(process.resourcesPath, 'pawtalk_dm_storage.node')
@@ -308,14 +314,16 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
   const openStore = async (profileId, initialize) => {
     if (process.platform !== 'win32' || !fs.existsSync(nativePath)) return null;
     const linkedDeviceId = await identity.readReauthorizedDevice(profileId);
-    let selectedKeys = keyProvider;
+    let directoryId = null;
     if (linkedDeviceId) {
-      const directoryId = reauthorizedDMStorageId(profileId, linkedDeviceId);
+      directoryId = reauthorizedDMStorageId(profileId, linkedDeviceId);
       reauthorizedDirectories.set(profileId, directoryId);
-      selectedKeys = new DMStorageKeyProvider({ root: messengerRoot, safeStorage, directoryId });
     } else {
       reauthorizedDirectories.delete(profileId);
     }
+    const selectedKeys = new DMStorageKeyProvider({ root: messengerRoot,
+      safeStorage: friendsProtection(`storage:${profileId}${directoryId ? `:${directoryId}` : ''}`),
+      directoryId, newProtection: true });
     return openDMTransactionalState({ keyProvider: selectedKeys, native: require(nativePath), profileId, initialize });
   };
   function mayRead() {
@@ -1481,7 +1489,14 @@ else {
       isEncryptionAvailable: () => safeStorage.isAsyncEncryptionAvailable(),
       encryptString: value => safeStorage.encryptStringAsync(value),
       decryptString: async value => (await safeStorage.decryptStringAsync(value)).result,
-    });
+    }, { encryptionFor(origin, existing) {
+      if (typeof origin !== 'string' || !origin.startsWith('pawtalk:friends:')) return null;
+      if (existing !== undefined && friendsContainerKind(existing) === 'legacy') return null;
+      const selected = friendsProtection(`credential:${origin}`);
+      return { isEncryptionAvailable: () => selected.isAsyncEncryptionAvailable(),
+        encryptString: value => selected.encryptStringAsync(value),
+        decryptString: async value => (await selected.decryptStringAsync(value)).result };
+    } });
     membershipClient=new MembershipClient({credentials,fetcher:memberFetch,verify:address=>serverCertificate(address),trust:address=>trustInvitation(address),allowLoopback:!app.isPackaged,
       // diagnostics: clientPerformance(path.join(app.getPath('userData'), 'diagnostics')),
       protectedOnly: process.env.PAWTALK_REVIEW_API3_ONLY === 'true'});

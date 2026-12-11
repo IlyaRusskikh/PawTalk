@@ -18,11 +18,17 @@ import { Button } from './ui/Button';
 
 type ProfileState =
   | { status: 'loading' | 'missing' | 'creating' }
-  | { status: 'load-error' | 'create-error'; storageUnavailable: boolean }
+  | { status: 'load-error' | 'create-error'; protectionIssue: 'unavailable' | 'format' | 'recovery' | null }
   | { status: 'ready' | 'recovered'; profileId: string; focusId: boolean };
 
-function storageUnavailable(error: unknown) {
-  return error instanceof Error && error.message.includes('SECURE_STORAGE_UNAVAILABLE');
+function protectionIssue(error: unknown): 'unavailable' | 'format' | 'recovery' | null {
+  const message = error instanceof Error ? error.message : '';
+  if (message.includes('FRIENDS_DPAPI_VERSION')) return 'format';
+  if (message.includes('FRIENDS_DPAPI_CORRUPT') || message.includes('FRIENDS_DPAPI_UNSEAL_FAILED') ||
+      message.includes('FRIENDS_ROOT_INVALID')) return 'recovery';
+  if (message.includes('SECURE_STORAGE_UNAVAILABLE') || message.includes('FRIENDS_DPAPI_UNAVAILABLE') ||
+      message.includes('FRIENDS_LEGACY_UNAVAILABLE')) return 'unavailable';
+  return null;
 }
 
 type FriendsProfileAccess = {
@@ -326,7 +332,7 @@ export function FriendsProfile({ load, create, recovery, copy, copyContactCard, 
         ? { status: identity.recoveryRequired ? 'recovered' : 'ready', profileId: identity.profileId, focusId: false }
         : { status: 'missing' });
     }, error => {
-      if (active) setState({ status: 'load-error', storageUnavailable: storageUnavailable(error) });
+      if (active) setState({ status: 'load-error', protectionIssue: protectionIssue(error) });
     });
     return () => { active = false; };
   }, [load, attempt]);
@@ -349,7 +355,7 @@ export function FriendsProfile({ load, create, recovery, copy, copyContactCard, 
       setState({ status: recoveryRequired ? 'recovered' : 'ready', profileId, focusId });
       if (focusId) onCreated();
     } catch (error) {
-      setState({ status: 'create-error', storageUnavailable: storageUnavailable(error) });
+      setState({ status: 'create-error', protectionIssue: protectionIssue(error) });
     } finally {
       createPending.current = false;
     }
@@ -405,9 +411,14 @@ export function FriendsProfile({ load, create, recovery, copy, copyContactCard, 
     <div className="form-fields">
       {state.status === 'loading' && <p role="status">{t('Загружаем личный профиль…')}</p>}
       {(state.status === 'load-error' || state.status === 'create-error') &&
-        <p className="text-error" role="alert">{state.storageUnavailable ? t('Защищённое хранилище недоступно.') :
-          t(state.status === 'load-error' ? 'Не удалось загрузить личный профиль.' : 'Не удалось создать личный профиль.')}</p>}
-      {state.status === 'load-error' && <Button type="button" onClick={() => {
+        <p className="text-error" role="alert">{state.protectionIssue === 'unavailable'
+          ? t('Защита личного профиля недоступна на этом устройстве. Повторите после восстановления приложения.')
+          : state.protectionIssue === 'format'
+            ? t('Формат защищённого личного профиля не поддерживается этой версией PawTalk. Обновите приложение.')
+            : state.protectionIssue === 'recovery'
+              ? t('Не удалось открыть защищённый личный профиль. Данные сохранены; обратитесь к восстановлению.')
+              : t(state.status === 'load-error' ? 'Не удалось загрузить личный профиль.' : 'Не удалось создать личный профиль.')}</p>}
+      {state.status === 'load-error' && (state.protectionIssue === null || state.protectionIssue === 'unavailable') && <Button type="button" onClick={() => {
         setState({ status: 'loading' });
         setAttempt(value => value + 1);
       }}>{t('Повторить')}</Button>}

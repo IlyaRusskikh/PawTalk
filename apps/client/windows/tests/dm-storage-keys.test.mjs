@@ -5,8 +5,10 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import provider from '../electron/dm-storage-keys.cjs';
+import protection from '../electron/friends-protection.cjs';
 
 const { DMStorageKeyProvider, reauthorizedDMStorageId } = provider;
+const { createFriendsProtection } = protection;
 const profile = 'a'.repeat(64);
 const otherProfile = 'b'.repeat(64);
 const mark = Buffer.from('synthetic database');
@@ -100,6 +102,81 @@ test('initialization publishes a protected stable key and wipes each borrowed Bu
   assert.deepEqual(original, Buffer.alloc(32));
   assert.deepEqual(await fs.readFile(f.keyPath), protectedBefore);
   initialKey.fill(0);
+});
+
+test('versioned Friends key resumes only protected initializing phase with no database', async t => {
+  const f = await fixture(t);
+  const current = new DMStorageKeyProvider({ root: f.root, safeStorage: f.safeStorage, newProtection: true });
+  let firstKey;
+  await assert.rejects(current.initialize(profile, async ({ key }) => {
+    firstKey = Buffer.from(key);
+    throw new Error('simulated stop before database');
+  }), /simulated stop/);
+  const pending = await fs.readFile(f.keyPath);
+  await assert.rejects(current.open(profile, noCallback), { code: 'DM_STORAGE_UNINITIALIZED' });
+  const reopened = new DMStorageKeyProvider({ root: f.root, safeStorage: f.safeStorage, newProtection: true });
+  await reopened.initialize(profile, async scope => {
+    assert.deepEqual(scope.key, firstKey);
+    await createMarker(scope);
+  });
+  assert.notDeepEqual(await fs.readFile(f.keyPath), pending);
+  await reopened.open(profile, async ({ key }) => assert.deepEqual(key, firstKey));
+  await fs.rm(f.databasePath);
+  await assert.rejects(reopened.initialize(profile, noCallback), { code: 'DM_STORAGE_RECOVERY_REQUIRED' });
+  firstKey.fill(0);
+});
+
+test('versioned Friends key verifies database before completing interrupted ready transition', async t => {
+  const f = await fixture(t);
+  const current = new DMStorageKeyProvider({ root: f.root, safeStorage: f.safeStorage, newProtection: true });
+  let firstKey;
+  await assert.rejects(current.initialize(profile, async scope => {
+    firstKey = Buffer.from(scope.key);
+    await createMarker(scope);
+    f.safeStorage.failEncrypt = true;
+  }), { code: 'DM_STORAGE_UNAVAILABLE' });
+  const pending = await fs.readFile(f.keyPath);
+  f.safeStorage.failEncrypt = false;
+  const reopened = new DMStorageKeyProvider({ root: f.root, safeStorage: f.safeStorage, newProtection: true });
+  await assert.rejects(reopened.initialize(profile, noCallback, { verifyDatabase: async () => {
+    throw new Error('verification refused');
+  }, resumeDatabase: noCallback }), /verification refused/);
+  assert.deepEqual(await fs.readFile(f.keyPath), pending);
+  let verified = 0;
+  await reopened.initialize(profile, noCallback, {
+    verifyDatabase: async ({ databasePath, key }) => {
+      assert.deepEqual(key, firstKey);
+      assert.deepEqual(await fs.readFile(databasePath), mark);
+      verified++;
+    },
+    resumeDatabase: async ({ key }) => assert.deepEqual(key, firstKey),
+  });
+  assert.equal(verified, 1);
+  assert.notDeepEqual(await fs.readFile(f.keyPath), pending);
+  await reopened.open(profile, async ({ key }) => assert.deepEqual(key, firstKey));
+  firstKey.fill(0);
+});
+
+test('missing native user protector preserves a direct key and reports unavailable, then reopens', async t => {
+  const f = await fixture(t);
+  const native = {
+    protect(plaintext, entropy) { return Buffer.concat([entropy, plaintext]); },
+    unprotect(ciphertext, entropy) {
+      if (!ciphertext.subarray(0, 32).equals(entropy)) throw new Error('wrong scope');
+      return Buffer.from(ciphertext.subarray(32));
+    },
+  };
+  const scope = `storage:${profile}`;
+  const present = new DMStorageKeyProvider({ root: f.root, newProtection: true,
+    safeStorage: createFriendsProtection({ native, legacy: f.safeStorage, scope }) });
+  await present.initialize(profile, createMarker);
+  const exact = await fs.readFile(f.keyPath);
+  const absent = new DMStorageKeyProvider({ root: f.root, newProtection: true,
+    safeStorage: createFriendsProtection({ native: null, legacy: f.safeStorage, scope }) });
+  await assert.rejects(absent.open(profile, noCallback), { code: 'DM_STORAGE_UNAVAILABLE' });
+  assert.deepEqual(await fs.readFile(f.keyPath), exact);
+  await present.open(profile, async ({ databasePath }) => assert.deepEqual(await fs.readFile(databasePath), mark));
+  assert.deepEqual(await fs.readFile(f.keyPath), exact);
 });
 
 test('concurrent initialization through separate provider instances commits a single key', async t => {

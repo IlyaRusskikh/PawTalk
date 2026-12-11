@@ -122,7 +122,10 @@ function registerFriendsSystemAccessIPC({ ipcMain, authorized, access, identity,
         authorized(event);
         confirm();
         const code = error?.code;
-        if (code === 'SECURE_STORAGE_UNAVAILABLE' || code === 'FRIENDS_ROOT_INVALID') throw new Error(code);
+        if (code === 'SECURE_STORAGE_UNAVAILABLE' || code === 'FRIENDS_ROOT_INVALID' ||
+            code === 'FRIENDS_DPAPI_UNAVAILABLE' || code === 'FRIENDS_DPAPI_VERSION' ||
+            code === 'FRIENDS_DPAPI_CORRUPT' || code === 'FRIENDS_DPAPI_UNSEAL_FAILED' ||
+            code === 'FRIENDS_LEGACY_UNAVAILABLE') throw new Error(code);
         throw new Error('FRIENDS_IDENTITY_UNAVAILABLE');
       }
       authorized(event);

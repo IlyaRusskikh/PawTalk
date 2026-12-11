@@ -19,7 +19,10 @@ app.whenReady().then(async () => {
   }
   async function load(lang, mode = '') {
     await win.loadURL(`${process.env.PAWTALK_UI_TEST_URL}/tests/friends-onboarding.html?lang=${lang}&mode=${mode}&theme=${lang === 'en' ? 'light' : 'dark'}`);
+    win.show();
+    win.focus();
     await until("!!document.querySelector('.home-screen')");
+    await until('document.hasFocus()');
   }
   async function text(selector, expected) {
     await until(`document.querySelector(${JSON.stringify(selector)})?.textContent.trim() === ${JSON.stringify(expected)}`);
@@ -108,6 +111,18 @@ app.whenReady().then(async () => {
     for (const lang of ['ru', 'en']) {
       const english = lang === 'en';
       await load(lang);
+      await until('window.friendsFixture.reads.length === 1');
+      await run("window.friendsFixture.rejectRead(0, 'FRIENDS_DPAPI_VERSION')");
+      await text(main + ' [role=alert]', english ? 'This PawTalk version cannot read the protected personal profile format. Update the app.' :
+        'Формат защищённого личного профиля не поддерживается этой версией PawTalk. Обновите приложение.');
+      assert.equal(await run(`!!document.querySelector('${main} button')`), false, 'unsupported format has no futile retry');
+      await load(lang);
+      await until('window.friendsFixture.reads.length === 1');
+      await run("window.friendsFixture.rejectRead(0, 'FRIENDS_DPAPI_CORRUPT')");
+      await text(main + ' [role=alert]', english ? 'The protected personal profile could not be opened. Your data was kept; use recovery support.' :
+        'Не удалось открыть защищённый личный профиль. Данные сохранены; обратитесь к восстановлению.');
+      assert.equal(await run(`!!document.querySelector('${main} button')`), false, 'damaged record has no futile retry');
+      await load(lang);
       await text(main + ' h1', english ? 'PawTalk personal profile' : 'Личный профиль PawTalk');
       await text(main + ' [role=status]', english ? 'Loading your personal profile…' : 'Загружаем личный профиль…');
       await until('window.friendsFixture.reads.length === 1');
@@ -115,7 +130,8 @@ app.whenReady().then(async () => {
       assert.equal(await run('window.friendsFixture.creates.length'), 0);
 
       await run("window.friendsFixture.rejectRead(0, 'SECURE_STORAGE_UNAVAILABLE')");
-      await text(main + ' [role=alert]', english ? 'Secure storage is unavailable.' : 'Защищённое хранилище недоступно.');
+      await text(main + ' [role=alert]', english ? 'Personal profile protection is unavailable on this device. Try again after repairing the app.' :
+        'Защита личного профиля недоступна на этом устройстве. Повторите после восстановления приложения.');
       await text(main + ' button', english ? 'Retry' : 'Повторить');
       await run(`document.querySelector('${main} button').click()`);
       await until('window.friendsFixture.reads.length === 2');
