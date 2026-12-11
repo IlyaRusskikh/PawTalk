@@ -153,6 +153,19 @@ class RelayDenyBridgeTests(unittest.TestCase):
         self.assertFalse((self.manager.directory / release.RELAY_DENY_POLICY_FILE).exists())
         self.assertFalse((self.manager.directory / release.RELAY_DENY_POLICY_MARKER).exists())
 
+    def test_unversioned_lifecycle_command_and_floor_extension_fail_closed(self):
+        self.activate_floor(3)
+        before = self.anchor.path.read_bytes()
+        request = self.request(version=1, head=self.first, commandId='8' * 64, action='reopen')
+        with self.assertRaisesRegex(ValueError, 'envelope'):
+            self.exchange('lifecycle-poll', request)
+        self.assertEqual(self.anchor.path.read_bytes(), before)
+        record = release.read_relay_recovery_floor(self.manager.directory)
+        record['lifecycle'] = {'revision': 1, 'commandId': '8' * 64, 'action': 'reopen'}
+        config.save(self.anchor.path, record)
+        with self.assertRaisesRegex(ValueError, 'Invalid Relay recovery floor'):
+            release.read_relay_recovery_floor(self.manager.directory)
+
     def test_legacy_cannot_advance_floor_after_policy_files_are_removed(self):
         self.activate_floor(3)
         for name in (release.RELAY_DENY_POLICY_FILE, release.RELAY_DENY_POLICY_MARKER):
