@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/base64"
 	"errors"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -371,4 +372,100 @@ func TestOpaqueFriendPrototypePublishRechecksFreshTimeAndPublishedRetryAuthority
 			t.Fatalf("duplicate retry republished bytes: puts=%d", broker.puts)
 		}
 	})
+}
+
+func TestOpaqueFriendPrototypePublishWriterWaitRechecksExpiry(t *testing.T) {
+	for _, alreadyPublished := range []bool{false, true} {
+		name := "new publication"
+		if alreadyPublished {
+			name = "published duplicate"
+		}
+		t.Run(name, func(t *testing.T) {
+			db, now, scope, limits, env := opaquePrototypeFixture(t)
+			if _, _, err := reserveOpaqueFixture(t, db, scope, now, limits, env); err != nil {
+				t.Fatal(err)
+			}
+			broker := &publicationTestBroker{}
+			if alreadyPublished {
+				if _, err := PublishOpaqueFriendPrototypeEvent(t.Context(), db, broker, scope,
+					opaqueFixedClock(now), env.EventID, env.Ciphertext); err != nil {
+					t.Fatal(err)
+				}
+				broker.lookups = 0
+			}
+			locked := make(chan struct{})
+			released := make(chan struct{})
+			earlyClock := make(chan struct{}, 1)
+			var writer *sql.Tx
+			broker.firstLookup = func(context.Context) error {
+				var err error
+				writer, err = db.BeginTx(t.Context(), nil)
+				if err == nil {
+					close(locked)
+				}
+				return err
+			}
+			var clockCalls atomic.Int32
+			clock := func() time.Time {
+				if clockCalls.Add(1) == 1 {
+					return now
+				}
+				select {
+				case <-released:
+					return env.ExpiresAt.Add(time.Millisecond)
+				default:
+					select {
+					case earlyClock <- struct{}{}:
+					default:
+					}
+					return now
+				}
+			}
+			finished := make(chan error, 1)
+			go func() {
+				_, err := PublishOpaqueFriendPrototypeEvent(t.Context(), db, broker, scope,
+					clock, env.EventID, env.Ciphertext)
+				finished <- err
+			}()
+			select {
+			case <-locked:
+			case <-time.After(5 * time.Second):
+				t.Fatal("broker did not acquire blocking writer")
+			}
+			early := false
+			select {
+			case <-earlyClock:
+				early = true
+			case <-time.After(200 * time.Millisecond):
+			}
+			close(released)
+			if err := writer.Commit(); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case err := <-finished:
+				if !errors.Is(err, ErrOpaqueFriendDenied) {
+					t.Fatalf("expired while waiting for writer=%v", err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("publish did not finish after releasing writer")
+			}
+			var sequence int64
+			if err := db.QueryRowContext(t.Context(), `SELECT broker_sequence FROM relay_friend_opaque_events
+				WHERE relay_id=? AND generation_id=? AND event_id=?`, scope.RelayID,
+				scope.GenerationID, env.EventID).Scan(&sequence); err != nil {
+				t.Fatal(err)
+			}
+			want := int64(0)
+			if alreadyPublished {
+				want = 41
+			}
+			if sequence != want {
+				t.Fatalf("expired writer wait changed publication: sequence=%d want=%d", sequence, want)
+			}
+			if early {
+				t.Fatal("final clock was read before acquiring the writer")
+			}
+		})
+	}
 }

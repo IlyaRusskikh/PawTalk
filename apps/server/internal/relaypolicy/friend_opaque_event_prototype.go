@@ -431,13 +431,8 @@ func PublishOpaqueFriendPrototypeEvent(ctx context.Context, db *sql.DB, broker F
 		(row.Sequence != 0 && row.Sequence != stored.Sequence) {
 		return 0, ErrOpaqueFriendConflict
 	}
-	// A broker lookup or publication may block while the grant, capability, or
-	// event expires or is revoked. This check also applies to an already-published
-	// exact retry; a broker match alone never authorizes a successful response.
-	fresh := clock()
-	if fresh.UnixMilli() <= 0 || fresh.Before(now) {
-		return 0, ErrOpaqueFriendDenied
-	}
+	// The final writer may wait behind another SQLite writer after broker I/O.
+	// Read the trusted clock only after that wait and the exact row read.
 	tx, err = db.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, err
@@ -447,29 +442,42 @@ func PublishOpaqueFriendPrototypeEvent(ctx context.Context, db *sql.DB, broker F
 	if err != nil || current != row {
 		return 0, ErrOpaqueFriendJournal
 	}
-	if !current.ExpiresAt.After(fresh) {
-		return 0, ErrOpaqueFriendDenied
+	last := now
+	checkCurrent := func() error {
+		fresh := clock()
+		if fresh.UnixMilli() <= 0 || fresh.Before(last) || !current.ExpiresAt.After(fresh) {
+			return ErrOpaqueFriendDenied
+		}
+		last = fresh
+		return opaqueFriendPrototypeAuthorized(ctx, tx, scope, fresh, current)
 	}
-	if err := opaqueFriendPrototypeAuthorized(ctx, tx, scope, fresh, current); err != nil {
+	if err := checkCurrent(); err != nil {
 		return 0, err
 	}
-	if row.Sequence != 0 {
-		if err := tx.Commit(); err != nil {
+	if row.Sequence == 0 {
+		result, err := tx.ExecContext(ctx, `UPDATE relay_friend_opaque_events SET broker_sequence=?
+			WHERE relay_id=? AND generation_id=? AND event_id=? AND broker_sequence=0`,
+			stored.Sequence, scope.RelayID, scope.GenerationID, eventID)
+		if err != nil {
 			return 0, err
 		}
-		return row.Sequence, nil
+		if changed, err := result.RowsAffected(); err != nil || changed != 1 {
+			return 0, ErrOpaqueFriendJournal
+		}
 	}
-	result, err := tx.ExecContext(ctx, `UPDATE relay_friend_opaque_events SET broker_sequence=?
-		WHERE relay_id=? AND generation_id=? AND event_id=? AND broker_sequence=0`,
-		stored.Sequence, scope.RelayID, scope.GenerationID, eventID)
-	if err != nil {
+	if err := checkCurrent(); err != nil {
 		return 0, err
-	}
-	if changed, err := result.RowsAffected(); err != nil || changed != 1 {
-		return 0, ErrOpaqueFriendJournal
 	}
 	if err := tx.Commit(); err != nil {
 		return 0, err
+	}
+	// Commit can itself stall on storage. An expired result is never reported as
+	// successful even if SQLite committed just before this final clock read.
+	// The caller must treat that result as ambiguous and retry only the same
+	// event ID and ciphertext; it must not create another logical event.
+	finished := clock()
+	if finished.UnixMilli() <= 0 || finished.Before(last) || !current.ExpiresAt.After(finished) {
+		return 0, ErrOpaqueFriendDenied
 	}
 	return stored.Sequence, nil
 }
