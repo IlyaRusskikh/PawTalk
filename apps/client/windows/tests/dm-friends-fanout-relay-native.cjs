@@ -293,6 +293,38 @@ async function runNativeTextFanout({ api, fixture, sender, recipients, route: in
     const authored = findPoll(page, 'open');
     assert.ok(authored?.interactive.canClose);
     assert.deepEqual(received.map(row => row.messageId), [authored.messageId, authored.messageId]);
+    if (fixture.fanoutMultiDevice) {
+      const cast = async (history, option) => {
+        const view = await history.conversation(from);
+        const poll = findPoll(view, 'open');
+        assert.equal(poll?.messageId, authored.messageId);
+        assert.equal(poll.interactive.canClose, undefined, 'a peer device must never close the author poll');
+        return history.actOnInteractiveMessage({ ...from, direction: 'incoming', token: view.deliveryToken,
+          messageId: poll.messageId, action: { kind: 'vote', choiceId: poll.interactive.options[option].id } });
+      };
+      assert.deepEqual(await cast(recipientHistories[0], 0), { status: 'queued' });
+      await waitFor(async () => findPoll(await senderHistory.conversation(to), 'open')?.interactive?.tally?.votingProfiles === 1,
+        'the first same-profile vote did not reach the author');
+      assert.deepEqual(await cast(recipientHistories[1], 1), { status: 'queued' });
+      await waitFor(async () => findPoll(await senderHistory.conversation(to), 'open')?.interactive?.tally?.conflictingProfiles === 1,
+        'concurrent same-profile votes did not expose a conflict');
+      // The first device has no sibling event head in its protected journal.
+      // Its ordinary vote action cannot name that head as a predecessor.
+      const firstView = await recipientHistories[0].conversation(from);
+      assert.equal(findPoll(firstView, 'open')?.interactive?.own?.status, 'choice');
+      assert.deepEqual(await cast(recipientHistories[0], 1), { status: 'queued' });
+      await waitFor(async () => {
+        const current = findPoll(await senderHistory.conversation(to), 'open')?.interactive;
+        return current?.tally?.conflictingProfiles === 1 && current?.own === undefined;
+      }, 'a vote without the sibling predecessor must not resolve the conflict');
+      await Promise.all(parties.map(stopHistory));
+      for (const party of parties) party.storage = party.open('open');
+      const reopenedAuthor = await startHistory(sender);
+      const reopened = findPoll(await reopenedAuthor.conversation(to), 'open');
+      assert.equal(reopened?.interactive?.tally?.conflictingProfiles, 1,
+        'the unresolved conflict must survive protected SQLCipher reopen');
+      return { fanoutMessageId: authored.messageId, fanoutMultiDeviceConflict: true };
+    }
     assert.deepEqual(await senderHistory.actOnInteractiveMessage({ ...to, direction: 'outgoing', token: page.deliveryToken,
       messageId: authored.messageId, action: { kind: 'close' } }), { status: 'queued' });
     const closeReceipts = await settled(2, new Set(rootReceipts.map(receipt => receipt.envelopeId)));

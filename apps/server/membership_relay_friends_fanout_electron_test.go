@@ -52,6 +52,11 @@ func TestRelayFriendsInteractiveFanoutElectronNativeHTTPS(t *testing.T) {
 	testRelayMailboxClientHTTPSWithConsent(t, false, "", nativeRelayElectron(t), true, "", "fanout-interactive")
 }
 
+func TestRelayFriendsInteractiveMultiDeviceConflictElectronNativeHTTPS(t *testing.T) {
+	t.Setenv("PAWTALK_QUALIFY_EAR05_MULTIDEVICE", "1")
+	testRelayMailboxClientHTTPSWithConsent(t, false, "", nativeRelayElectron(t), true, "", "fanout-interactive")
+}
+
 func TestRelayFriendsReadReceiptsElectronNativeHTTPS(t *testing.T) {
 	testRelayMailboxClientHTTPSWithConsent(t, false, "", nativeRelayElectron(t), true, "", "fanout-read-receipts")
 }
@@ -259,6 +264,7 @@ func runRelayFriendsFanoutFixture(t *testing.T, ctx context.Context, electron st
 		"historyFanout": true, "fanoutCollectSibling": collectSibling, "origin": server.URL, "fanoutConsents": consents,
 		"fanoutRecoverReceipt": recoverReceipt,
 		"fanoutInteractive":    interactive,
+		"fanoutMultiDevice":    interactive && os.Getenv("PAWTALK_QUALIFY_EAR05_MULTIDEVICE") == "1",
 		"fanoutReadReceipts":   readReceipts,
 		"certPem":              string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certificate.Certificate[0]})),
 		"sender":               senderDTO, "recipient": receiverDTO, "sibling": siblingDTO,
@@ -288,6 +294,23 @@ func runRelayFriendsFanoutFixture(t *testing.T, ctx context.Context, electron st
 		return
 	}
 	if interactive {
+		if os.Getenv("PAWTALK_QUALIFY_EAR05_MULTIDEVICE") == "1" {
+			if !result.MultiDeviceConflict {
+				t.Fatal("native same-profile devices did not expose the unresolved vote conflict")
+			}
+			observed.mu.Lock()
+			packetCount := len(observed.historyPackets)
+			observed.mu.Unlock()
+			if packetCount < 7 {
+				t.Fatalf("expected root fanout and three signed vote submissions, saw %d HTTPS packets", packetCount)
+			}
+			packets, err := broker.verifiedPackets(ctx)
+			if err != nil || len(packets) < 7 {
+				t.Fatalf("expected retained authenticated root/vote ciphertext: count=%d, err=%v", len(packets), err)
+			}
+			t.Log("same-profile vote conflict remained after one device cast a resolving vote without the sibling's event head")
+			return
+		}
 		verifyRelayInteractiveFanout(t, ctx, sending.Device, receiving.Device, siblingDevice.Device, observed, broker, result)
 		return
 	}
@@ -353,6 +376,7 @@ type relayFanoutNativeResult struct {
 	MessageID                   string                       `json:"fanoutMessageId"`
 	Receipts                    []relayFanoutNativeReceipt   `json:"fanoutReceipts"`
 	InteractiveReceipts         [][]relayFanoutNativeReceipt `json:"fanoutInteractiveReceipts"`
+	MultiDeviceConflict         bool                         `json:"fanoutMultiDeviceConflict"`
 	ReadReceipt                 *relayFanoutReadReceipt      `json:"fanoutReadReceipt"`
 	TextRetryReceipts           []relayFanoutNativeReceipt   `json:"textRetryReceipts"`
 	TextMutationReceipts        [][]relayFanoutNativeReceipt `json:"textMutationReceipts"`
