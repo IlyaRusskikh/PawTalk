@@ -37,6 +37,16 @@ The synchronous access gate must also check idle time on every protected call.
 
 ## Remaining integration gate
 
+The isolated `paw-lock-settings.cjs` store now provides an explicit profile-scoped
+migration marker and a separate versioned setting, written through flushed temp
+files and same-directory rename. A crash after the marker but before the first
+setting leaves `unknown`; missing or corrupt state after migration remains closed.
+Only a caller that has verified a genuine legacy/new profile may initialize
+`off`, and later writes cannot initialize or repair unknown state. Process-fault
+tests cover the marker/setting boundary and replacement of an existing `on`
+setting. This store is not yet wired to Main, and its files do not provide
+protection against manual local modification or a full filesystem rollback.
+
 Before exposing the option, implement a versioned atomic per-profile setting and
 an explicit migration marker. Missing or corrupt state after migration must close
 Paw; a profile that predates EAR-16 may be initialized off only through the
