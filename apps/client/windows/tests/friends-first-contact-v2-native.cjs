@@ -17,12 +17,14 @@ const addonPath = path.resolve(process.env.PAWTALK_TEST_DM_STORAGE_NATIVE ||
   path.join(__dirname, '../../../../plans/friends-dm/current-source-sqlcipher-addon/dm-storage-compat.node'));
 const id = value => String(value).padStart(64, '0');
 
-async function worker(home) {
+async function worker(home, mode) {
   const { app } = require('electron');
   const { DMTransactionalState } = require('../electron/dm-transactional-state.cjs');
   const { createDMSignalBinding, provisionDMSignalIdentity, provisionDMSignalPreKeys } =
     require('../electron/dm-signal-binding.cjs');
-  const { stageOpaqueWithdrawal, commitOpaqueWithdrawalPair } = require('../electron/friends-first-contact-v2-inbox.cjs');
+  const { stageOpaqueWithdrawal, commitOpaqueWithdrawalPair, commitOpaqueWithdrawalAfterRequest } =
+    require('../electron/friends-first-contact-v2-inbox.cjs');
+  const { commitFirstContactPacket } = require('../electron/friends-first-contact-inbox.cjs');
   const { preparePrivateFriendRequest, preparePrivateFriendResolution, verifyPrivateFriendRequest } =
     require('../electron/friends-request-proof.cjs');
   const { preparePrivateContactCard } = require('../electron/friends-contact-card.cjs');
@@ -34,6 +36,7 @@ async function worker(home) {
   assert.equal(process.versions.electron, '45.2.1');
   assert.equal(path.dirname(home), path.resolve(os.tmpdir()));
   assert.match(path.basename(home), /^pawtalk-ear18-v2-/);
+  assert.ok(['withdraw-first', 'request-first'].includes(mode));
   app.setPath('userData', path.join(home, 'electron'));
   app.disableHardwareAcceleration();
   app.commandLine.appendSwitch('disable-background-networking');
@@ -115,10 +118,89 @@ async function worker(home) {
       senderProfileId: sender.profileId, senderRoot: roots[1].root, senderDeviceId: sender.deviceId,
       eventId: withdrawalEventId, expiresAtMs: nowMs + 30_000,
       requireCurrent: () => true, now: Date.now, policy: 'community-members', maximumRequests: 8 };
+    if (mode === 'request-first') {
+      let activeTx;
+      let binding;
+      const openPacket = ({ tx, address, ciphertext }) => {
+        if (tx !== activeTx) {
+          activeTx = tx;
+          binding = createDMSignalBinding({ api, local: recipient,
+            peer: { ...sender, publicKey: identities[1].getPublicKey() } })(tx);
+        }
+        return binding.decryptMessage(address, ciphertext);
+      };
+      assert.deepEqual(await commitFirstContactPacket({ storage: receiving,
+        localProfileId: recipient.profileId, localRoot: roots[0].root, localDeviceId: recipient.deviceId,
+        senderProfileId: sender.profileId, senderRoot: roots[1].root, senderDeviceId: sender.deviceId,
+        requestId: requestEventId, expiresAtMs: input.expiresAtMs, ciphertext: wires[0],
+        openPacket, requireCurrent: input.requireCurrent, now: input.now,
+        policy: input.policy, maximumRequests: input.maximumRequests, deferOnOpaqueStage: true,
+      }), { status: 'committed', decision: 'pending' });
+      await receiving.close();
+      receiving = open(0, 'open');
+      const localName = `${recipient.profileId}.${recipient.deviceId}`;
+      const remoteName = `${sender.profileId}.${sender.deviceId}`;
+      const sessionKey = `${localName}:${remoteName}`;
+      const before = await receiving.transaction(tx => tx.getState('session', sessionKey));
+      assert.ok(before);
+      const forged = { ...withdrawalProof, signature: 'A'.repeat(86) };
+      const forgedEventId = createHash('sha256').update(JSON.stringify(forged)).digest('hex');
+      const forgedPlaintext = Buffer.from(JSON.stringify({ version: 2, kind: 'friend-withdraw',
+        requestProof, withdrawalProof: forged }));
+      const forgedWire = await sending.transaction(async tx => {
+        const signal = createDMSignalBinding({ api, local: sender,
+          peer: { ...recipient, publicKey: identities[0].getPublicKey() } })(tx);
+        return signal.encryptMessage({ senderProfileId: sender.profileId, senderDeviceId: sender.deviceId,
+          recipientProfileId: recipient.profileId, recipientDeviceId: recipient.deviceId,
+          envelopeId: forgedEventId }, forgedPlaintext);
+      });
+      forgedPlaintext.fill(0);
+      await assert.rejects(commitOpaqueWithdrawalAfterRequest({ ...input, eventId: forgedEventId,
+        storage: receiving, requestEventId, ciphertext: forgedWire, openPacket }), /invalid-proof/);
+      const after = await receiving.transaction(tx => tx.getState('session', sessionKey));
+      assert.deepEqual(after, before);
+      before.fill(0); after.fill(0); forgedWire.fill(0);
+      await receiving.close();
+      receiving = open(0, 'open');
+      assert.deepEqual(await commitOpaqueWithdrawalAfterRequest({ ...input, storage: receiving,
+        requestEventId, ciphertext: wires[1], openPacket }),
+      { status: 'committed', decision: 'withdrawn-locally' });
+      await receiving.close();
+      receiving = open(0, 'open');
+      const row = await new FriendsPairStore({ storage: receiving, localProfileId: recipient.profileId })
+        .readPair(recipient.profileId, sender.profileId);
+      assert.equal(row.pair.requests.find(request => request.requestId === requestEventId).status, 'withdrawn');
+      await receiving.transaction(async tx => {
+        assert.ok(await tx.getState('session', sessionKey));
+        assert.deepEqual(await tx.getState('prekey-ec-spent', `${localName}:21`), Buffer.of(1));
+      });
+      assert.deepEqual(await commitOpaqueWithdrawalAfterRequest({ ...input, storage: receiving,
+        requestEventId, ciphertext: wires[1],
+        openPacket() { throw new Error('DUPLICATE_ENTERED_SIGNAL'); } }), { status: 'duplicate' });
+      process.stdout.write('EAR18_V2_NATIVE_REQUEST_FIRST_PASS\n', () => app.exit(0));
+      return;
+    }
+    assert.deepEqual(await stageOpaqueWithdrawal({ ...input, storage: receiving, ciphertext: wires[1] }),
+      { status: 'staged' });
+    const sentinel = new Error('ROLLBACK_SECOND_ALONE');
+    await assert.rejects(receiving.transaction(async tx => {
+      await tx.removeState('friends-first-contact-v2-stage',
+        [recipient.profileId, recipient.deviceId, sender.profileId].join('.'));
+      await tx.removeState('friends-first-contact-v2-index',
+        [recipient.profileId, recipient.deviceId].join('.'));
+      throw sentinel;
+    }), error => error === sentinel);
+    await receiving.close();
+    receiving = open(0, 'open');
+    await receiving.transaction(async tx => {
+      assert.ok(await tx.getState('friends-first-contact-v2-stage',
+        [recipient.profileId, recipient.deviceId, sender.profileId].join('.')));
+      assert.ok(await tx.getState('friends-first-contact-v2-index',
+        [recipient.profileId, recipient.deviceId].join('.')));
+    });
     assert.deepEqual(await stageOpaqueWithdrawal({ ...input, storage: receiving, ciphertext: wires[1] }),
       { status: 'staged' });
     let secondAlone = false;
-    const sentinel = new Error('ROLLBACK_SECOND_ALONE');
     try {
       await receiving.transaction(async tx => {
         const binding = createDMSignalBinding({ api, local: recipient,
@@ -191,33 +273,36 @@ async function worker(home) {
 }
 
 async function parent() {
-  const home = await fs.mkdtemp(path.join(os.tmpdir(), 'pawtalk-ear18-v2-'));
-  try {
-    const env = { ...process.env };
-    delete env.ELECTRON_RUN_AS_NODE;
-    const child = spawn(electronPath, [__filename, home], { env, windowsHide: true,
-      stdio: ['ignore', 'pipe', 'pipe'] });
-    let stdout = '';
-    let error = '';
-    child.stdout.on('data', chunk => { stdout += chunk.toString(); });
-    child.stderr.on('data', chunk => { if (!error) error = chunk.toString().split(/\r?\n/, 1)[0].slice(0, 120); });
-    let timer;
+  for (const mode of ['withdraw-first', 'request-first']) {
+    const home = await fs.mkdtemp(path.join(os.tmpdir(), 'pawtalk-ear18-v2-'));
     try {
-      const result = await Promise.race([
-        new Promise((resolve, reject) => {
-          child.once('close', (code, signal) => resolve({ code, signal }));
-          child.once('error', reject);
-        }),
-        new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('Native v2 timeout')), 45_000); }),
-      ]);
-      assert.equal(result.code, 0, `Native v2 exit: ${error}`);
-      assert.equal(stdout.trim(), 'EAR18_V2_NATIVE_PASS');
-      process.stdout.write('EAR18_V2_NATIVE_PASS\n');
-    } finally { clearTimeout(timer); if (child.exitCode === null) child.kill('SIGKILL'); }
-  } finally { await fs.rm(home, { recursive: true, force: true }); }
+      const env = { ...process.env };
+      delete env.ELECTRON_RUN_AS_NODE;
+      const child = spawn(electronPath, [__filename, home, mode], { env, windowsHide: true,
+        stdio: ['ignore', 'pipe', 'pipe'] });
+      let stdout = '';
+      let error = '';
+      child.stdout.on('data', chunk => { stdout += chunk.toString(); });
+      child.stderr.on('data', chunk => { if (!error) error = chunk.toString().split(/\r?\n/, 1)[0].slice(0, 120); });
+      let timer;
+      try {
+        const result = await Promise.race([
+          new Promise((resolve, reject) => {
+            child.once('close', (code, signal) => resolve({ code, signal }));
+            child.once('error', reject);
+          }),
+          new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('Native v2 timeout')), 45_000); }),
+        ]);
+        assert.equal(result.code, 0, `Native v2 ${mode} exit: ${error}`);
+        assert.equal(stdout.trim(), mode === 'withdraw-first' ? 'EAR18_V2_NATIVE_PASS' :
+          'EAR18_V2_NATIVE_REQUEST_FIRST_PASS');
+        process.stdout.write(`EAR18_V2_NATIVE_${mode.toUpperCase().replace('-', '_')}_PASS\n`);
+      } finally { clearTimeout(timer); if (child.exitCode === null) child.kill('SIGKILL'); }
+    } finally { await fs.rm(home, { recursive: true, force: true }); }
+  }
 }
 
-if (process.versions.electron) worker(process.argv[2]).catch(error => {
+if (process.versions.electron) worker(process.argv[2], process.argv[3]).catch(error => {
   const firstFrame = String(error?.stack || '').match(/friends-first-contact-v2-native\.cjs:(\d+:\d+)/)?.[1] || '';
   process.stderr.write((error?.code || error?.name || 'NATIVE_FAILURE') + ' ' + firstFrame + '\n');
   require('electron').app.exit(1);
