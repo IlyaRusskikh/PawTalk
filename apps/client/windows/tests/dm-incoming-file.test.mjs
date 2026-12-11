@@ -16,7 +16,8 @@ import fileCrypto from '../electron/friends-file-crypto.cjs';
 import receivedStore from '../electron/friends-received-file-store.cjs';
 import state from '../electron/dm-transactional-state.cjs';
 
-const { createDMIncomingFileReceiver, readStoredDMIncomingFile, readStoredDMIncomingFileGroup, readPendingDMIncomingFileTransfer } = incomingFile;
+const { createDMIncomingFileReceiver, readStoredDMIncomingFile, readStoredDMIncomingFileGroup,
+  readStoredDMIncomingFilePresentation, readPendingDMIncomingFileTransfer } = incomingFile;
 const { stageDMIncomingFileGroup, verifyDMIncomingFileGroup } = incomingGroup;
 const { acceptDiscoveredDMEnvelope, encodeDMReceipt, encodeDMText } = delivery;
 const { encodeDMFileEnvelope, dmFileManifestDigest, dmFileCaptionDigest } = outboxEnvelope;
@@ -190,6 +191,14 @@ async function qualifiedPreviewAndReopen(t, native) {
   f.setResolvedReference(undefined);
   const pending = await resumed.finish();
   assert.deepEqual(pending, { pending: true, duplicate: false, preview: JSON.parse(wire).preview });
+  const addressed = await f.tx(tx => readStoredDMIncomingFilePresentation(tx,
+    { ...query, deviceId: address.recipientDeviceId }));
+  assert.equal(addressed?.hasThumbnail, true);
+  assert.ok(addressed.thumbnail);
+  const otherDevice = await f.tx(tx => readStoredDMIncomingFilePresentation(tx,
+    { ...query, deviceId: id('9') }));
+  assert.equal(otherDevice?.hasThumbnail, false);
+  assert.equal(otherDevice?.thumbnail, undefined);
   assert.deepEqual(f.counts(), { decryptions: 2, receipts: 0, persists: 0 });
   live = false;
   assert.deepEqual(await resumed.finish(), { pending: true, duplicate: true });

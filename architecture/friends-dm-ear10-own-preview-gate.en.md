@@ -1,6 +1,6 @@
 # EAR-10 own-device preview: activation gate
 
-The live addressed v5 path already displays an authenticated bounded JPEG before original download. `friends-history-service.cjs` reads the preview from the exact recipient-device presentation and returns those bytes to the sandboxed renderer without calling the original-file fetch. The stock Go HTTPS/Electron scenario and renderer checks are recorded in `friends-dm-acceptance.en.md`.
+The live addressed v5 path already displays an authenticated bounded JPEG before original download. `friends-history-service.cjs` reads the preview from the exact recipient-device presentation and returns those bytes to the sandboxed renderer without calling the original-file fetch. History advertises thumbnail availability only when the current local device matches that address; another device cannot use the availability flag as a claim that it has the preview. The stock Go HTTPS/Electron scenario and renderer checks are recorded in `friends-dm-acceptance.en.md`.
 
 The separate own-device preview transfer is still closed. `friends-history-transfer.cjs` excludes attachment rows from text transfer. `dm-own-device-sync.cjs` has no preview category. Its existing attachment category imports a verified history row, manifest and sealed original, and `dm-transactional-state.cjs` rejects a preview-only archive without that original. The native SQLCipher regression verifies the rejection before and after reopening the receiving database.
 

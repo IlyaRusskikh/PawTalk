@@ -1036,6 +1036,10 @@ contextBridge.exposeInMainWorld('previewFixture', {
       assert.ok(pending.preview?.bytes, 'Qualified device must decode a preview without original download');
       const presentation = await qualified.storage.transaction(tx => readStoredDMIncomingFilePresentation(tx, selection));
       assert.ok(presentation?.thumbnail?.manifest);
+      const otherDevice = await qualified.storage.transaction(tx => readStoredDMIncomingFilePresentation(tx,
+        { ...selection, deviceId: sender.local.deviceId }));
+      assert.equal(otherDevice?.hasThumbnail, false, 'a different device must not advertise this thumbnail');
+      assert.equal(otherDevice?.thumbnail, undefined);
       assert.equal(presentation.thumbnail.manifest.file.kind, 'video');
       stockCopy.member = { manifest: presentation.thumbnail.manifest, original: members[1].original };
       const jpegDigest = hash(Buffer.from(pending.preview.bytes, 'base64'));

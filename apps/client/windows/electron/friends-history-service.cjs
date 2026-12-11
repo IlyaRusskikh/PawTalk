@@ -3258,7 +3258,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     return cursor;
   }
 
-  function readConversationUpdates(store, profileId, request, epoch) {
+  function readConversationUpdates(store, profileId, request, epoch, deviceId) {
     const scope = deliverySlot;
     if (!scope || scope.token !== request.token || scope.peerId !== request.peerId || scope.profileId !== profileId) {
       return { status: 'invalid-request' };
@@ -3282,7 +3282,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         throw new Error('Invalid Friends conversation update');
       }
       const projected = projectPage({ items: delta.items, nextCursor: null }, false, 'delivery', canRequestAttachmentRecovery());
-      const { payload } = await includeProtectedHistory(tx, { profileId, peerId, epoch }, projected);
+      const { payload } = await includeProtectedHistory(tx, { profileId, peerId, epoch, deviceId }, projected);
       let interactiveAfter = position.interactiveAfter;
       let interactiveHasMore = false;
       let receiptAfter = position.receiptAfter;
@@ -3300,7 +3300,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
           throw new Error('Invalid Friends interactive history revision');
         }
         const changed = projectPage({ items: changes.items, nextCursor: null }, false, 'delivery');
-        await includeProtectedHistory(tx, { profileId, peerId, epoch }, changed);
+        await includeProtectedHistory(tx, { profileId, peerId, epoch, deviceId }, changed);
         changedItems = changed.payload.items;
         interactiveAfter = changes.through;
         interactiveHasMore = changes.hasMore;
@@ -3336,7 +3336,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
           if (item) attachmentUpdates.push(item);
         }
         const page = projectPage({ items: attachmentUpdates, nextCursor: null }, false, false, canRequestAttachmentRecovery());
-        const { payload: attachments } = await includeProtectedHistory(tx, { profileId, peerId, epoch }, page);
+        const { payload: attachments } = await includeProtectedHistory(tx, { profileId, peerId, epoch, deviceId }, page);
         changedItems = [...(changedItems ?? []), ...attachments.items];
       }
       if (!Array.isArray(delta.coverage)) throw new Error('Missing Friends conversation update coverage');
@@ -3522,15 +3522,20 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     }
   }
 
+  async function readHistoryDevice(profileId, epoch) {
+    if (typeof readRelaySelectionDevice !== 'function') return null;
+    try {
+      const device = await readRelaySelectionDevice(profileId);
+      return allowed(epoch) && device?.profileId === profileId &&
+        typeof device.deviceId === 'string' && profilePattern.test(device.deviceId) ? device : null;
+    } catch { return null; }
+  }
+
   async function readConfirmedConversation(store, options, request, seek, epoch, resume) {
     const { profileId } = options;
-    let device;
-    if (!seek && typeof messaging?.stage === 'function' && typeof readRelaySelectionMissing === 'function' &&
-        typeof readRelaySelectionDevice === 'function') {
-      // Relay signing can hold the device credential gate while it checks
-      // this database. Never acquire that credential gate from the writer.
-      try { device = await readRelaySelectionDevice(profileId); } catch { /* Local history does not require the device. */ }
-    }
+    // Relay signing can hold the device credential gate while it checks this
+    // database. Resolve the local device before the protected writer opens.
+    const device = await readHistoryDevice(profileId, epoch);
     if (!allowed(epoch)) return { status: 'locked' };
     const pairs = new FriendsPairStore({ storage: store, localProfileId: profileId });
     return store.transaction(async tx => {
@@ -3594,7 +3599,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       if (usesTimelineCursor(options.cursor) && !timeline) throw new Error('Friends conversation timeline is unavailable');
       const page = timeline ?? await tx.readIncomingHistory({ ...options, peerId, nowMs: now(), downloadPair, includeCoverage: true });
       const projected = projectPage(page, false, timeline === null ? false : 'delivery', canRequestAttachmentRecovery());
-      const { payload, cursor } = await includeProtectedHistory(tx, { profileId, peerId, epoch }, projected);
+      const { payload, cursor } = await includeProtectedHistory(tx, { profileId, peerId, epoch, deviceId: device?.deviceId }, projected);
       if (!allowed(epoch)) return { status: 'locked' };
       const draft = seek ? null : await pairs.readDraftFromTransaction(tx, profileId, peerId, friendSinceMs);
       if (!allowed(epoch)) return { status: 'locked' };
@@ -3655,25 +3660,25 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     return projectPage(await tx.readIncomingHistory(input), includeReceivedAt, mixed ? 'local' : false);
   }
 
-  async function readHistoryAttachmentPresentation(tx, { profileId, peerId }, row) {
+  async function readHistoryAttachmentPresentation(tx, { profileId, peerId, deviceId }, row) {
     if (row.attachmentGroup) return { group: row.attachmentGroup };
     if (typeof tx.getState !== 'function' || (row.attachment?.kind !== 'image' && row.attachment?.kind !== 'video')) return {};
-    const selection = { profileId, peerId, messageId: row.messageId };
+    const selection = { profileId, peerId, messageId: row.messageId, deviceId };
     const incoming = row.direction !== 'outgoing' && typeof tx.readIncomingFileLocator === 'function'
       ? await readStoredDMIncomingFilePresentation(tx, selection) : null;
     const group = row.direction === 'outgoing' ? await readStoredDMOutgoingFileGroup(tx, selection) : incoming?.group;
     return { hasThumbnail: incoming?.hasThumbnail === true, group: group && projectFriendsGalleryDescriptor(group) };
   }
 
-  async function includeProtectedHistory(tx, { profileId, peerId, epoch }, page) {
+  async function includeProtectedHistory(tx, { profileId, peerId, epoch, deviceId }, page) {
     if (typeof tx.getState !== 'function') return page;
     const includeInteractive = interactiveHistoryLimits && typeof tx.readInboxActivityHead === 'function';
     const requireCurrent = () => allowed(epoch);
     for (const row of page.payload.items) {
       if (!requireCurrent()) break;
       if (row.attachment?.kind === 'image' || row.attachment?.kind === 'video') {
-        const { group: attachmentGroup, hasThumbnail } = await readHistoryAttachmentPresentation(tx, { profileId, peerId }, row);
-        if (hasThumbnail && typeof readRelaySelectionDevice === 'function' && requireCurrent()) row.attachmentThumbnailAvailable = true;
+        const { group: attachmentGroup, hasThumbnail } = await readHistoryAttachmentPresentation(tx, { profileId, peerId, deviceId }, row);
+        if (hasThumbnail && requireCurrent()) row.attachmentThumbnailAvailable = true;
         if (attachmentGroup && requireCurrent()) {
           row.attachmentGroup = attachmentGroup;
           if (row.direction === 'outgoing' && row.deliveryStatus !== undefined) {
@@ -3850,6 +3855,9 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       const readAt = directory ? now() : null;
       const readLease = current;
       const deliveryScope = deliverySlot;
+      const historyDevice = operation === 'conversation-updates' || operation === 'read'
+        ? await readHistoryDevice(profileId, epoch) : null;
+      if (!allowed(epoch)) return revokedStatus(epoch);
       let page;
       let onlineLease;
       if (contactUpdate) {
@@ -3895,7 +3903,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       } else if (operation === 'delivery-status') {
         page = await readDeliveryStatuses(readLease, request, epoch);
       } else if (operation === 'conversation-updates') {
-        page = await readConversationUpdates(current.store, profileId, request, epoch);
+        page = await readConversationUpdates(current.store, profileId, request, epoch, historyDevice?.deviceId);
       } else if (removal || operation === 'bookmark') {
         page = await changeHistory(current.store, profileId, request, epoch, operation);
         if (page.status === 'removed' || page.status === 'cleared') {
@@ -4010,7 +4018,8 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         const input = { ...options, peerId: request.peerId };
         page = await store.transaction?.(async tx => {
           if (typeof tx.readConversationTimeline !== 'function') return null;
-          const archived = await includeProtectedHistory(tx, { profileId, peerId: request.peerId, epoch },
+          const archived = await includeProtectedHistory(tx, { profileId, peerId: request.peerId, epoch,
+            deviceId: historyDevice?.deviceId },
             await readLocalHistory(tx, { ...input, mayRead: () => allowed(epoch) }));
           archived.payload.outgoingHistory = true;
           return archived;

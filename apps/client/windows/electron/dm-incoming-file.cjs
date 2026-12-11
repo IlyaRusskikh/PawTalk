@@ -88,8 +88,9 @@ async function readStoredDMIncomingFilePresentation(tx, selection) {
   const record = await readStoredDMIncomingFileRecord(tx, selection);
   if (!record) return null;
   const { address, manifest, group, preview, packetDigest } = record;
-  return { group, hasThumbnail: preview !== undefined,
-    ...(preview && address.recipientDeviceId === selection.deviceId && { thumbnail: { address, manifest, preview, packetDigest } }) };
+  const addressedPreview = preview !== undefined && address.recipientDeviceId === selection.deviceId;
+  return { group, hasThumbnail: addressedPreview,
+    ...(addressedPreview && { thumbnail: { address, manifest, preview, packetDigest } }) };
 }
 
 async function readPendingDMIncomingFileTransfer(tx, selection) {
