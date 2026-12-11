@@ -155,6 +155,8 @@ async function inspectWindow(seed) {
     await run(`[...${rows}].find(row => row.textContent.includes(${JSON.stringify(peerAlias[1])})).click()`);
     await until(`${profile}?.querySelector('.friends-conversation-heading bdi')?.textContent === ${JSON.stringify(peerAlias[1])}`,
       'Themed conversation did not restore its peer heading');
+    await until(`${composer}?.value === ${JSON.stringify(draftText[1])}`,
+      'Protected second draft did not survive themed window reload');
     await run(`(() => { const divider=document.querySelector('.member-sidebar-divider'); divider.focus();
       divider.dispatchEvent(new KeyboardEvent('keydown',{key:'Home',bubbles:true})); ${profile}.style.width='320px'; })()`);
     await until(`Math.round(document.querySelector('.member-channels').getBoundingClientRect().width) === 220`,
@@ -200,11 +202,13 @@ async function inspectWindow(seed) {
   await run(`${profile}.style.width=''`);
   const communityServerCount = await run(`document.querySelectorAll('.member-server-list .member-orb').length`);
   powerMonitor.emit('lock-screen');
+  assert.equal(await run('window.desktop.getFriendsSystemAccess()'), 'locked');
   await until(`!document.body.textContent.includes(${JSON.stringify(peerAlias[0])}) &&
     !document.body.textContent.includes(${JSON.stringify(peerAlias[1])}) &&
     !document.body.textContent.includes(${JSON.stringify(draftText[0])}) &&
     !document.body.textContent.includes(${JSON.stringify(draftText[1])}) &&
-    !document.querySelector('.friends-rail-dialogs')`,
+    !document.querySelector('.friends-rail-dialogs') &&
+    document.body.textContent.includes('Хранилище заблокировано')`,
     'Windows lock left private contacts visible');
   return { result:'PASS', profileId:seed.profileId, protectedPeers:2, drafts:2, geometry,
     communityServerCount, runtime:process.versions.electron, packaged:false, seededPairs:'test-only' };
