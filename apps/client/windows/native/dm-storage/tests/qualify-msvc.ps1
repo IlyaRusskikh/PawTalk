@@ -62,7 +62,9 @@ $flags = @(
 ) -join ' '
 Push-Location $sqlcipher
 try {
-  Invoke-Checked nmake.exe @('/f', 'Makefile.msc', 'USE_CRT_DLL=1', 'NO_TCL=1', "OPTS=$flags", 'libsqlite3.lib')
+  # This upstream makefile unconditionally excludes msvcrt for its build tools.
+  # Its /MD path needs the normal CRT while generating the amalgamation.
+  Invoke-Checked nmake.exe @('/f', 'Makefile.msc', 'USE_CRT_DLL=1', 'NO_TCL=1', 'LDFLAGS=', "OPTS=$flags", 'libsqlite3.lib')
 } finally { Pop-Location }
 $sqliteLibrary = Join-Path $sqlcipher 'libsqlite3.lib'
 if (-not (Test-Path -LiteralPath $sqliteLibrary) -or
