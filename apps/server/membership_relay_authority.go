@@ -152,8 +152,9 @@ var relayOptionalAuthorityProjection = []struct {
 		ORDER BY first_profile,first_device,second_profile,second_device,consent_digest`, true}},
 	{relayDirectPairReauthTable, relayAuthorityRows{"direct-pair-reauthorizations", `
 		SELECT json_array(operation_id,first_profile,first_device,second_profile,second_device,
-			predecessor_digest,predecessor_fence,first_revision,second_revision,terms_digest,
-			challenge_expires_at_ms,confirmations,status,committed_digest)
+			predecessor_digest,predecessor_fence,first_revision,second_revision,
+			first_grant,second_grant,first_roster,second_roster,scope,policy_digest,challenge,
+			terms_digest,challenge_expires_at_ms,lease_expires_at_ms,confirmations,status,committed_digest)
 		FROM main.relay_direct_pair_reauthorizations WHERE relay_id=? AND generation_id=?
 		ORDER BY operation_id`, true}},
 	{relayDirectConsentContactTable, relayAuthorityRows{"direct-consent-contact-fences", `

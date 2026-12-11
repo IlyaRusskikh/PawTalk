@@ -46,10 +46,13 @@ func TestRelayDirectPairReauthorizationProjectionAndReset(t *testing.T) {
 	}
 	_, err = tx.ExecContext(ctx, `INSERT INTO main.relay_direct_pair_reauthorizations
 		(relay_id,generation_id,operation_id,first_profile,first_device,second_profile,second_device,
-		predecessor_digest,predecessor_fence,first_revision,second_revision,terms_digest,
-		challenge_expires_at_ms,confirmations,status,committed_digest)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,0,'pending','')`, fixture.scope.RelayID, fixture.scope.GenerationID,
-		key("1"), "alice", "a1", "bob", "b1", key("a"), 4, 7, 9, key("2"), 1200)
+		predecessor_digest,predecessor_fence,first_revision,second_revision,
+		first_grant,second_grant,first_roster,second_roster,scope,policy_digest,challenge,
+		terms_digest,challenge_expires_at_ms,lease_expires_at_ms,confirmations,status,committed_digest)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,'pending','')`, fixture.scope.RelayID, fixture.scope.GenerationID,
+		key("1"), "alice", "a1", "bob", "b1", key("a"), 4, 7, 9,
+		key("c"), key("d"), key("e"), key("f"), "direct-text", key("4"), key("5"),
+		key("2"), 1200, 2000)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -57,6 +60,14 @@ func TestRelayDirectPairReauthorizationProjectionAndReset(t *testing.T) {
 	if pending == predecessor {
 		t.Fatal("pending operation was omitted from the authority head")
 	}
+	if _, err := tx.ExecContext(ctx, `UPDATE main.relay_direct_pair_reauthorizations
+		SET policy_digest=? WHERE operation_id=?`, key("6"), key("1")); err != nil {
+		t.Fatal(err)
+	}
+	if digest() == pending {
+		t.Fatal("operation policy was omitted from the authority head")
+	}
+	pending = digest()
 	if _, err := tx.ExecContext(ctx, `UPDATE main.relay_direct_pair_reauthorizations
 		SET confirmations=3,status='committed',committed_digest=? WHERE operation_id=?`, key("3"), key("1")); err != nil {
 		t.Fatal(err)

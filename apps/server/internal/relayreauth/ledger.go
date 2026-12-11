@@ -35,7 +35,11 @@ CREATE TABLE main.relay_direct_pair_reauthorizations (
 	predecessor_digest TEXT NOT NULL, predecessor_fence INTEGER NOT NULL CHECK (predecessor_fence >= 0),
 	first_revision INTEGER NOT NULL CHECK (first_revision >= 0),
 	second_revision INTEGER NOT NULL CHECK (second_revision >= 0),
+	first_grant TEXT NOT NULL, second_grant TEXT NOT NULL,
+	first_roster TEXT NOT NULL, second_roster TEXT NOT NULL,
+	scope TEXT NOT NULL, policy_digest TEXT NOT NULL, challenge TEXT NOT NULL,
 	terms_digest TEXT NOT NULL, challenge_expires_at_ms INTEGER NOT NULL CHECK (challenge_expires_at_ms > 0),
+	lease_expires_at_ms INTEGER NOT NULL CHECK (lease_expires_at_ms > 0),
 	confirmations INTEGER NOT NULL CHECK (confirmations BETWEEN 0 AND 3),
 	status TEXT NOT NULL CHECK (status IN ('pending','expired','invalidated','committed')),
 	committed_digest TEXT NOT NULL,
@@ -54,14 +58,17 @@ var hex64 = regexp.MustCompile(`^[0-9a-f]{64}$`)
 // transaction has derived and verified them. The digest commits to its full
 // canonical offer, including grants, roster heads, scope, policy and lease.
 type Terms struct {
-	RelayID, GenerationID, OperationID string
-	FirstProfile, FirstDevice          string
-	SecondProfile, SecondDevice        string
-	PredecessorDigest                  string
-	PredecessorFence                   int64
-	FirstRevision, SecondRevision      int64
-	TermsDigest                        string
-	ChallengeExpiresAtMS               int64
+	RelayID, GenerationID, OperationID     string
+	FirstProfile, FirstDevice              string
+	SecondProfile, SecondDevice            string
+	PredecessorDigest                      string
+	PredecessorFence                       int64
+	FirstRevision, SecondRevision          int64
+	FirstGrant, SecondGrant                string
+	FirstRoster, SecondRoster              string
+	Scope, PolicyDigest, Challenge         string
+	TermsDigest                            string
+	ChallengeExpiresAtMS, LeaseExpiresAtMS int64
 }
 
 // Predecessor is captured while the confirmed consent, its canonical offer
@@ -145,10 +152,14 @@ func CapturePredecessor(ctx context.Context, tx *sql.Tx, p Predecessor, nowMS in
 func (t Terms) valid() bool {
 	return hex64.MatchString(t.RelayID) && hex64.MatchString(t.GenerationID) &&
 		hex64.MatchString(t.OperationID) && hex64.MatchString(t.PredecessorDigest) &&
-		hex64.MatchString(t.TermsDigest) && t.FirstProfile != "" && t.FirstDevice != "" &&
+		hex64.MatchString(t.FirstGrant) && hex64.MatchString(t.SecondGrant) &&
+		hex64.MatchString(t.FirstRoster) && hex64.MatchString(t.SecondRoster) &&
+		hex64.MatchString(t.PolicyDigest) && hex64.MatchString(t.Challenge) &&
+		hex64.MatchString(t.TermsDigest) && t.Scope != "" &&
+		t.FirstProfile != "" && t.FirstDevice != "" &&
 		t.SecondProfile != "" && t.SecondDevice != "" && t.FirstProfile < t.SecondProfile &&
 		t.PredecessorFence >= 0 && t.FirstRevision >= 0 && t.SecondRevision >= 0 &&
-		t.ChallengeExpiresAtMS > 0
+		t.ChallengeExpiresAtMS > 0 && t.LeaseExpiresAtMS > t.ChallengeExpiresAtMS
 }
 
 // State represents a durable ledger row. A committed result can be historical;
@@ -170,11 +181,14 @@ func Load(ctx context.Context, tx *sql.Tx, t Terms) (State, error) {
 	}
 	err := tx.QueryRowContext(ctx, `SELECT relay_id,generation_id,operation_id,first_profile,first_device,
 		second_profile,second_device,predecessor_digest,predecessor_fence,first_revision,second_revision,
-		terms_digest,challenge_expires_at_ms,confirmations,status,committed_digest
+		first_grant,second_grant,first_roster,second_roster,scope,policy_digest,challenge,
+		terms_digest,challenge_expires_at_ms,lease_expires_at_ms,confirmations,status,committed_digest
 		FROM main.relay_direct_pair_reauthorizations WHERE relay_id=? AND generation_id=? AND operation_id=?`,
 		key(t)...).Scan(&s.RelayID, &s.GenerationID, &s.OperationID, &s.FirstProfile, &s.FirstDevice,
 		&s.SecondProfile, &s.SecondDevice, &s.PredecessorDigest, &s.PredecessorFence,
-		&s.FirstRevision, &s.SecondRevision, &s.TermsDigest, &s.ChallengeExpiresAtMS,
+		&s.FirstRevision, &s.SecondRevision, &s.FirstGrant, &s.SecondGrant,
+		&s.FirstRoster, &s.SecondRoster, &s.Scope, &s.PolicyDigest, &s.Challenge,
+		&s.TermsDigest, &s.ChallengeExpiresAtMS, &s.LeaseExpiresAtMS,
 		&s.Confirmations, &s.Status, &s.CommittedDigest)
 	if err != nil {
 		return State{}, err
@@ -210,9 +224,11 @@ func Create(ctx context.Context, tx *sql.Tx, t Terms, maxRows int,
 	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM main.relay_direct_pair_predecessors
 		WHERE relay_id=? AND generation_id=? AND first_profile=? AND first_device=?
 		AND second_profile=? AND second_device=? AND consent_digest=? AND consent_fence=?
-		AND first_revision=? AND second_revision=?`,
+		AND first_revision=? AND second_revision=? AND first_grant=? AND second_grant=?
+		AND first_roster=? AND second_roster=?`,
 		t.RelayID, t.GenerationID, t.FirstProfile, t.FirstDevice, t.SecondProfile, t.SecondDevice,
-		t.PredecessorDigest, t.PredecessorFence, t.FirstRevision, t.SecondRevision).Scan(&snapshotCount); err != nil {
+		t.PredecessorDigest, t.PredecessorFence, t.FirstRevision, t.SecondRevision,
+		t.FirstGrant, t.SecondGrant, t.FirstRoster, t.SecondRoster).Scan(&snapshotCount); err != nil {
 		return State{}, err
 	}
 	if snapshotCount != 1 {
@@ -223,13 +239,16 @@ func Create(ctx context.Context, tx *sql.Tx, t Terms, maxRows int,
 	}
 	result, err := tx.ExecContext(ctx, `INSERT INTO main.relay_direct_pair_reauthorizations
 		(relay_id,generation_id,operation_id,first_profile,first_device,second_profile,second_device,
-		 predecessor_digest,predecessor_fence,first_revision,second_revision,terms_digest,
-		 challenge_expires_at_ms,confirmations,status,committed_digest)
-		SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,0,'pending','' WHERE
+		 predecessor_digest,predecessor_fence,first_revision,second_revision,
+		 first_grant,second_grant,first_roster,second_roster,scope,policy_digest,challenge,
+		 terms_digest,challenge_expires_at_ms,lease_expires_at_ms,confirmations,status,committed_digest)
+		SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,'pending','' WHERE
 		(SELECT count(*) FROM main.relay_direct_pair_reauthorizations WHERE relay_id=? AND generation_id=?) < ?`,
 		t.RelayID, t.GenerationID, t.OperationID, t.FirstProfile, t.FirstDevice,
 		t.SecondProfile, t.SecondDevice, t.PredecessorDigest, t.PredecessorFence,
-		t.FirstRevision, t.SecondRevision, t.TermsDigest, t.ChallengeExpiresAtMS,
+		t.FirstRevision, t.SecondRevision, t.FirstGrant, t.SecondGrant,
+		t.FirstRoster, t.SecondRoster, t.Scope, t.PolicyDigest, t.Challenge,
+		t.TermsDigest, t.ChallengeExpiresAtMS, t.LeaseExpiresAtMS,
 		t.RelayID, t.GenerationID, maxRows)
 	if err != nil {
 		return State{}, fmt.Errorf("create reauthorization: %w", err)

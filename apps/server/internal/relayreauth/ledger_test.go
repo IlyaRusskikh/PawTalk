@@ -14,7 +14,10 @@ func testTerms(id string) Terms {
 		RelayID: h('a'), GenerationID: h('b'), OperationID: id,
 		FirstProfile: "alice", FirstDevice: "a1", SecondProfile: "bob", SecondDevice: "b1",
 		PredecessorDigest: h('c'), PredecessorFence: 5,
-		FirstRevision: 7, SecondRevision: 9, TermsDigest: h('d'), ChallengeExpiresAtMS: 1000,
+		FirstRevision: 7, SecondRevision: 9,
+		FirstGrant: h('1'), SecondGrant: h('2'), FirstRoster: h('3'), SecondRoster: h('4'),
+		Scope: "direct-text", PolicyDigest: h('5'), Challenge: h('6'),
+		TermsDigest: h('d'), ChallengeExpiresAtMS: 1000, LeaseExpiresAtMS: 2000,
 	}
 }
 
@@ -160,6 +163,16 @@ func TestTwoVotesAndTransactionalRollback(t *testing.T) {
 		changed.TermsDigest = h('f')
 		if _, err := Create(ctx, tx, changed, 2, validate); !errors.Is(err, ErrDenied) {
 			t.Fatalf("changed retry: %v", err)
+		}
+		changed = terms
+		changed.PolicyDigest = h('f')
+		if _, err := Create(ctx, tx, changed, 2, validate); !errors.Is(err, ErrDenied) {
+			t.Fatalf("changed policy retry: %v", err)
+		}
+		changed = terms
+		changed.LeaseExpiresAtMS++
+		if _, err := Create(ctx, tx, changed, 2, validate); !errors.Is(err, ErrDenied) {
+			t.Fatalf("changed lease retry: %v", err)
 		}
 		if _, err := Vote(ctx, tx, terms, "alice", "a1", 900, validate, install); !errors.Is(err, ErrDenied) {
 			t.Fatalf("committed vote: %v", err)
