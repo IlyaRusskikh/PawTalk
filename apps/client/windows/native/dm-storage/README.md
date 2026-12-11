@@ -18,6 +18,16 @@ The gyp target uses node-gyp's Windows Electron delay-load hook. The isolated
 MinGW qualification objects are separate from the MSVC inputs. This target is
 independent of packaging and supplies neither an installer nor prebuilt assets.
 
+Run the existing `check.yml` workflow manually with `component=client` on the
+working branch to build the pinned source archives on official Windows MSVC/WinSDK
+runners. It verifies source SHA-256, builds static OpenSSL and SQLCipher,
+rebuilds this Node-API target against the checked-in Electron version, checks
+native dependencies, and exercises keyed reopen, wrong-key rejection,
+transaction rollback and a physical plaintext scan in Electron. The workflow
+does not upload a production artifact or activate Friends in the normal Client.
+Its success does not replace installed NSIS, upgrade/downgrade, power-loss or
+two-client delivery qualification.
+
 Call `open(absolutePath, key, mode)` with a 32-byte Node Buffer. Explicit
 `initialize` creates an absent database and writes schema version 1. `open`
 requires an existing keyed version-1 database. `verify` opens the existing

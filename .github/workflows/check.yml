@@ -322,6 +322,16 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node apps/client/windows/scripts/friends-dpapi-msvc-smoke.cjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Qualify pinned Friends SQLCipher and OpenSSL with MSVC
+        if: github.event_name == 'workflow_dispatch' && inputs.component == 'client'
+        shell: cmd
+        timeout-minutes: 90
+        run: |
+          for /f "delims=" %%i in ('"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath') do set "PAWTALK_VS=%%i"
+          if not defined PAWTALK_VS exit /b 1
+          call "%PAWTALK_VS%\Common7\Tools\VsDevCmd.bat" -no_logo -arch=amd64
+          if errorlevel 1 exit /b 1
+          pwsh -NoProfile -File apps/client/windows/native/dm-storage/tests/qualify-msvc.ps1 -WorkRoot "%RUNNER_TEMP%\pawtalk-friends-native"
       - name: Build Client renderer
         if: steps.scope.outputs.client == 'true'
         run: npm run build
