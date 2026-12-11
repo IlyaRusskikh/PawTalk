@@ -143,6 +143,70 @@ func TestStandaloneRelayLifecycleTimeoutRetainsClosedLease(t *testing.T) {
 	}
 }
 
+func TestStandaloneRelayLifecycleReleaseDeadlineRetainsClosedGeneration(t *testing.T) {
+	releaseEntered, releaseResume := make(chan struct{}), make(chan struct{})
+	lifecycle := newRelayLifecycleHTTP(http.NotFoundHandler())
+	var releases atomic.Int32
+	if !lifecycle.installPrepared(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusAccepted)
+	}), func() {
+		releases.Add(1)
+		close(releaseEntered)
+		<-releaseResume
+	}) {
+		t.Fatal("initial Relay refused")
+	}
+	defer func() {
+		select {
+		case <-releaseResume:
+		default:
+			close(releaseResume)
+		}
+	}()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	finished := make(chan error, 1)
+	go func() { finished <- lifecycle.drain(ctx) }()
+	select {
+	case <-releaseEntered:
+	case <-time.After(time.Second):
+		t.Fatal("release did not start after draining requests")
+	}
+	cancel()
+	select {
+	case err := <-finished:
+		if err != context.Canceled {
+			t.Fatalf("drain = %v, want cancellation", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("blocked release outlived drain cancellation")
+	}
+	response := httptest.NewRecorder()
+	lifecycle.ServeHTTP(response, httptest.NewRequest(http.MethodPost, relayMailboxHTTPPath, nil))
+	if response.Code != http.StatusNotFound {
+		t.Fatalf("Relay admitted a request during blocked release: %d", response.Code)
+	}
+	if lifecycle.installPrepared(http.NotFoundHandler(), func() {}) ||
+		lifecycle.publishPreparedAtEpoch(lifecycle.epoch, http.NotFoundHandler(), func() {}) {
+		t.Fatal("second generation installed before old release completed")
+	}
+	secondCtx, secondCancel := context.WithTimeout(t.Context(), 30*time.Millisecond)
+	defer secondCancel()
+	if err := lifecycle.drain(secondCtx); err != context.DeadlineExceeded || releases.Load() != 1 {
+		t.Fatalf("concurrent drain = %v, releases = %d", err, releases.Load())
+	}
+	close(releaseResume)
+	if err := lifecycle.drain(t.Context()); err != nil {
+		t.Fatalf("release completion = %v", err)
+	}
+	if !lifecycle.installPrepared(http.NotFoundHandler(), func() {}) {
+		t.Fatal("new generation refused after old release completed")
+	}
+	if err := lifecycle.drain(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestStandaloneRelayLifecycleDoesNotNormalizeMailboxOrDepartureAliases(t *testing.T) {
 	var active atomic.Int32
 	lifecycle := newRelayLifecycleHTTP(http.NotFoundHandler())

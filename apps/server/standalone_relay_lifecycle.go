@@ -179,12 +179,22 @@ func (l *relayLifecycleHTTP) drain(ctx context.Context) error {
 	}
 	instance.releasing = true
 	l.mu.Unlock()
-	instance.release()
-	l.mu.Lock()
-	if l.active == instance {
-		l.active = nil
+	// Resource release can wait for an embedded broker shutdown. Keep this
+	// generation closed and installed until release really completes; a caller's
+	// deadline must not make a new generation eligible in the meantime.
+	go func() {
+		instance.release()
+		l.mu.Lock()
+		if l.active == instance {
+			l.active = nil
+		}
+		close(instance.released)
+		l.mu.Unlock()
+	}()
+	select {
+	case <-instance.released:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
 	}
-	close(instance.released)
-	l.mu.Unlock()
-	return nil
 }
