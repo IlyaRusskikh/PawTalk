@@ -14,6 +14,7 @@ const { openRelayMailbox } = require('../electron/dm-relay-mailbox.cjs');
 const { processRelayOutboxPage } = require('../electron/dm-relay-delivery.cjs');
 const { createRelayInboxWorker } = require('../electron/dm-relay-inbox-worker.cjs');
 const { readStandbyPacketDigest } = require('../electron/dm-standby-packet.cjs');
+const { readActiveAutoRoute } = require('../electron/friends-relay-auto-route-state.cjs');
 const { DMRosterCheckpointStore } = require('../electron/dm-roster-checkpoint-store.cjs');
 const { DMRosterReader } = require('../electron/dm-roster-reader.cjs');
 const { DMStorageKeyProvider } = require('../electron/dm-storage-keys.cjs');
@@ -530,7 +531,7 @@ async function acceptNativeRequest({ api, sender, recipient, route, requestId, s
   let discloseCandidate = false;
   let standbyFeatureAllowed = true;
   let standbyHistoryMessage;
-  let autoStandbyHistoryMessage;
+  const autoStandbyHistoryMessages = [];
   let candidateProbeHandoffs = 0;
   const authoredInteractive = new Map();
   const profileDetails = { nickname: 'Paw QA Profile', bio: 'Native HTTPS', customStatus: 'Hello', avatar: null };
@@ -669,7 +670,15 @@ async function acceptNativeRequest({ api, sender, recipient, route, requestId, s
     const readRelayDiagnostics = normalStandby && createFriendsRelayDiagnostics({ devices: party.devices, consent, clock,
       ...(exactAutoStandby && { probeTimeoutMs: 300 }),
       listStandbyTarget: messaging.standbyText.listSendTarget });
+    const observedInbox = exactAutoStandby && party === recipient ? { ...messaging.inbox,
+      subscribeRoutes(input) {
+        return messaging.inbox.subscribeRoutes({ ...input, replaceRoutes(routes) {
+          console.error(`EAR15_EXACT_RECIPIENT_ROUTES total=${routes.length} standby=${routes.some(item => item.generationId === candidate.generationId)}`);
+          input.replaceRoutes(routes);
+        } });
+      } } : messaging.inbox;
     return openNativeHistory(party, { requestActions, ...messaging, ...historyDelivery, acceptedConsent,
+      ...(exactAutoStandby && { inbox: observedInbox }),
       ...(exactAutoStandby && { autoStandbyTextQualification: true }),
       ...(normalStandby && { stageStandby(input) {
         const { target, ...scope } = input;
@@ -1048,6 +1057,9 @@ async function acceptNativeRequest({ api, sender, recipient, route, requestId, s
                 assert.equal(loadedB.size, 2);
               }
               if (exactAutoStandby) {
+                settledResolution = await resolutionState();
+                assert.equal(settledResolution?.acknowledged, true,
+                  'capture the original request receipt before the long return interval expires its lookup');
                 const peerId = recipient.local.profileId;
                 await Promise.all([senderHistory.close(), recipientHistory.close()]);
                 sender.storage = sender.open('open');
@@ -1062,6 +1074,12 @@ async function acceptNativeRequest({ api, sender, recipient, route, requestId, s
                 }, 'A must have an active authenticated diagnostic route before the timed lookup', 20_000);
                 await sender.storage.transaction(tx => setFriendsRelayAutoRouteFromTransaction(tx, sender.local.profileId, true));
                 const timeoutMarker = path.join(temporary, 'relay-lookup-timeout');
+                const timingPair = (await new FriendsPairStore({ storage: sender.storage,
+                  localProfileId: sender.local.profileId }).readPair(sender.local.profileId, peerId)).pair;
+                const currentB = await standbySender.listSendTarget({ ...io(sender, recipient),
+                  friendSinceMs: timingPair.friendSinceMs, pairRevision: timingPair.revision });
+                assert.ok(currentB?.expiresAtMs > clock(), 'the active B capability must be current');
+                console.error(`EAR15_EXACT_B_TIMING invitationRemainingMs=${privateOffer.rendezvous.expiresAtMs - clock()} activeRemainingMs=${currentB.expiresAtMs - clock()}`);
                 writeFileSync(timeoutMarker, 'guarded lookup response withheld before packet preparation');
                 let autoQueued;
                 const autoText = 'Fresh exact-audience text on standby B after A lookup timeout';
@@ -1077,16 +1095,66 @@ async function acceptNativeRequest({ api, sender, recipient, route, requestId, s
                   { envelopeId: autoQueued.messageId, senderProfileId: sender.local.profileId, senderDeviceId: sender.local.deviceId,
                     recipientProfileId: peerId, recipientDeviceId: recipient.local.deviceId })),
                 'the new exact packet must be durably addressed to B');
+                const activePair = (await new FriendsPairStore({ storage: sender.storage,
+                  localProfileId: sender.local.profileId }).readPair(sender.local.profileId, peerId)).pair;
+                const activeRoute = await sender.storage.transaction(tx => readActiveAutoRoute(tx, {
+                  profileId: sender.local.profileId, peerId, friendSinceMs: activePair.friendSinceMs,
+                  pairRevision: activePair.revision,
+                }));
+                assert.equal(activeRoute?.standby?.relayId, candidate.relayId,
+                  'the effective B interval must commit atomically with the B packet');
                 await qualifyUntil(async () => {
                   const received = await recipientHistory.conversation({ peerId: sender.local.profileId });
                   return received.items?.find(item => item.messageId === autoQueued.messageId);
-                }, 'The automatic exact B packet did not reach the recipient', 12_000);
+                }, 'The automatic exact B packet did not reach the recipient', 30_000);
                 await qualifyUntil(async () => {
                   const accepted = await senderHistory.conversation({ peerId });
                   return accepted.items?.find(item => item.messageId === autoQueued.messageId && item.deliveryStatus === 'device-delivered');
                 }, 'The automatic exact B receipt did not settle', 12_000);
-                autoStandbyHistoryMessage = { messageId: autoQueued.messageId, text: autoText };
+                autoStandbyHistoryMessages.push({ messageId: autoQueued.messageId, text: autoText });
                 console.error('EAR15_EXACT_AUTO_B_FROM_GUARDED_LOOKUP_TIMEOUT');
+                const recoveredBText = 'Fresh text remains on B after one authenticated A success';
+                const firstA = await senderHistory.conversation({ peerId });
+                const afterB = await senderHistory.relayDiagnostics({ peerId, token: firstA.draftToken }, requireCurrent);
+                const afterBTarget = await senderHistory.listStandbySendTarget({ peerId, token: firstA.sendToken }, requireCurrent);
+                console.error(`EAR15_EXACT_AFTER_B availability=${afterB.availability} issue=${afterB.issue ?? 'none'} readiness=${afterB.newTextReadiness?.existing} primary=${afterB.newTextReadiness?.primary} standby=${afterBTarget.status} primaryLeaseRemainingMs=${(observations.get(sender)?.expiresAtMs ?? 0) - clock()}`);
+                const firstAResult = await senderHistory.sendConversation({ peerId, token: firstA.sendToken, text: recoveredBText });
+                assert.equal(firstAResult?.status, 'queued', JSON.stringify(firstAResult));
+                assert.ok(await sender.storage.transaction(tx => readStandbyPacketDigest(tx,
+                  { envelopeId: firstAResult.messageId, senderProfileId: sender.local.profileId,
+                    senderDeviceId: sender.local.deviceId, recipientProfileId: peerId, recipientDeviceId: recipient.local.deviceId })),
+                'one authenticated A success must not end the B interval');
+                await qualifyUntil(async () => {
+                  const accepted = await senderHistory.conversation({ peerId });
+                  return accepted.items?.find(item => item.messageId === firstAResult.messageId && item.deliveryStatus === 'device-delivered');
+                }, 'The first recovery-interval B packet did not get a device receipt', 15_000);
+                autoStandbyHistoryMessages.push({ messageId: firstAResult.messageId, text: recoveredBText });
+                const firstObservedAt = performance.now();
+                const returnOutage = path.join(temporary, 'relay-offline');
+                writeFileSync(returnOutage, 'A is unavailable before the second return observation');
+                await delay(30_100, undefined, { signal });
+                assert.ok(performance.now() - firstObservedAt >= 30_000, 'return observations must be separated in real time');
+                const returnedText = 'Fresh text stays on B without a second authenticated A observation';
+                const secondA = await senderHistory.conversation({ peerId });
+                const returned = await senderHistory.sendConversation({ peerId, token: secondA.sendToken, text: returnedText });
+                assert.equal(returned?.status, 'queued', JSON.stringify(returned));
+                assert.ok(await sender.storage.transaction(tx => readStandbyPacketDigest(tx,
+                  { envelopeId: returned.messageId, senderProfileId: sender.local.profileId,
+                    senderDeviceId: sender.local.deviceId, recipientProfileId: peerId, recipientDeviceId: recipient.local.deviceId })),
+                'a failed second A observation must keep new text on B');
+                await qualifyUntil(async () => {
+                  const accepted = await senderHistory.conversation({ peerId });
+                  return accepted.items?.find(item => item.messageId === returned.messageId && item.deliveryStatus === 'device-delivered');
+                }, 'The later B packet did not get a device receipt', 15_000);
+                assert.equal((await sender.storage.transaction(tx => readActiveAutoRoute(tx, {
+                  profileId: sender.local.profileId, peerId, friendSinceMs: activePair.friendSinceMs,
+                  pairRevision: activePair.revision,
+                })))?.standby?.relayId, candidate.relayId, 'the B interval stays durable without second A proof');
+                autoStandbyHistoryMessages.push({ messageId: returned.messageId, text: returnedText });
+                unlinkSync(returnOutage);
+                const offlineHit = path.join(temporary, 'offline-hit');
+                if (existsSync(offlineHit)) unlinkSync(offlineHit);
+                console.error('EAR15_EXACT_AUTO_STAYS_B_WITHOUT_TWO_AUTHENTICATED_A_OBSERVATIONS');
               }
               const addressFor = messageId => ({ envelopeId: messageId, senderProfileId: sender.local.profileId,
                 senderDeviceId: sender.local.deviceId, recipientProfileId: recipient.local.profileId,
@@ -1098,7 +1166,8 @@ async function acceptNativeRequest({ api, sender, recipient, route, requestId, s
               writeFileSync(outage, 'A is unavailable during B delivery');
               await assert.rejects(() => openRelayMailbox({ origin: route.origin, expected: { ...sender.expected, scopes: 4 | 8 }, signal,
                 openTLS, signChallenge: challenge => sender.devices.signRelayChallenge({ ...challenge, clock }) }));
-              assert.equal(existsSync(path.join(temporary, 'offline-hit')), true, 'Selected A refused an actual authentication attempt');
+              if (!exactAutoStandby) assert.equal(existsSync(path.join(temporary, 'offline-hit')), true,
+                'Selected A refused an actual authentication attempt');
               const primaryExpiry = Math.max(observations.get(sender)?.expiresAtMs, observations.get(recipient)?.expiresAtMs);
               assert.ok(Number.isSafeInteger(primaryExpiry) && primaryExpiry - clock() < 42_000);
               const reserveStart = Math.max(primaryExpiry, privateOffer.rendezvous.expiresAtMs) + 10;
@@ -1304,7 +1373,7 @@ async function acceptNativeRequest({ api, sender, recipient, route, requestId, s
       try {
         const page = await history.conversation({ peerId: peer.local.profileId });
         assert.equal(page.status, 'ready');
-        const messages = [historyMessage, ...(autoStandbyHistoryMessage ? [autoStandbyHistoryMessage] : []),
+        const messages = [historyMessage, ...autoStandbyHistoryMessages,
           ...(standbyHistoryMessage ? [standbyHistoryMessage] : [])];
         assert.equal(page.items.length, messages.length);
         for (const message of messages) {

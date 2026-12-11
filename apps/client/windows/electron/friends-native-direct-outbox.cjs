@@ -188,7 +188,7 @@ function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTe
 
   async function stageRecipientSet({ store, profileId, peerId, messageId, text, pending, friendSinceMs, expectedPairRevision, onAlternateAnchor,
     mutation, sharedPin, addressed = false, retryExpired = false, standbyDigest, temporaryRoom: requestedRoom,
-    verifyTemporaryRoom, markAuthorizationRequired = false }, scope, onMissingBootstrap) {
+    verifyTemporaryRoom, markAuthorizationRequired = false, onStandbyStaged }, scope, onMissingBootstrap) {
     const { localDeviceId, rosterHead, requireCurrent: rosterCurrent, verifyTargets } = scope;
     if (!isId(localDeviceId) || !isId(rosterHead) || !Array.isArray(scope.targets) || !scope.targets.length ||
         scope.targets.length > maxRecipientDevices || typeof rosterCurrent !== 'function' ||
@@ -497,6 +497,8 @@ function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTe
       if (pending && !await consumePendingFriendsTextFromTransaction(tx, { localProfileId: profileId, intent: pending })) {
         throw new DirectOutboxAuthorityLost();
       }
+      if (expectedStatus === 'staged' && onStandbyStaged &&
+          (!standbyDigest || !addressed || await onStandbyStaged(tx) !== true)) throw new DirectOutboxAuthorityLost();
       return { status: expectedStatus };
     }, () => {
       if (!requireCurrent() || readClock() >= commitBefore) throw new DirectOutboxAuthorityLost();
@@ -840,13 +842,14 @@ function createNativeFriendsDirectOutbox({ api, devices, acquireRoute, resolveTe
     }
   }
 
-  async function stageStandby({ store, profileId, peerId, friendSinceMs, messageId, text }, scope) {
+  async function stageStandby({ store, profileId, peerId, friendSinceMs, messageId, text, onStandbyStaged }, scope) {
     const standbyDigest = scope?.targets?.[0]?.routeBinding?.digest;
     if (!enableStandbyText || ![profileId, peerId, messageId].every(isId) || profileId === peerId || !isTime(friendSinceMs) ||
         typeof text !== 'string' || !text.length || scope?.targets?.length !== 1 || !validStandbyDigest(standbyDigest) ||
         typeof store?.transaction !== 'function' || typeof store.delivery !== 'function') return unavailable;
     try {
-      return await stageRecipientSet({ store, profileId, peerId, messageId, text, friendSinceMs, addressed: true, standbyDigest }, scope);
+      return await stageRecipientSet({ store, profileId, peerId, messageId, text, friendSinceMs, addressed: true,
+        standbyDigest, onStandbyStaged }, scope);
     } catch (error) {
       if (error instanceof DirectOutboxAuthorityLost) return unavailable;
       throw error;

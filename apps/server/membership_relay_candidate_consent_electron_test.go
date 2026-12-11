@@ -198,7 +198,9 @@ func newNativeDisclosedCandidateRelay(t *testing.T, ctx context.Context, now tim
 				response: sha256.Sum256(response.body.Bytes()), status: response.status})
 			mu.Unlock()
 		}
-		if requests.Add(1) <= 16 || request.op == "submit" {
+		if requests.Add(1) <= 16 || request.op == "submit" ||
+			(os.Getenv("PAWTALK_QUALIFY_EXACT_AUTO_STANDBY_TEXT") == "1" &&
+				(request.op == "pending" || request.op == "fetch" || request.op == "acknowledge")) {
 			t.Logf("Relay B operation %s returned HTTP %d", request.op, response.status)
 		}
 		if response.discard {
@@ -222,12 +224,23 @@ func newNativeDisclosedCandidateRelay(t *testing.T, ctx context.Context, now tim
 		handoffs := append([]relayNativeResolutionTransfer(nil), submissions...)
 		mu.Unlock()
 		stored, err := broker.verifiedPackets(check)
-		if err != nil || len(stored) != 2 || len(handoffs) != 3 || !dropped.Load() {
+		exactAuto := os.Getenv("PAWTALK_QUALIFY_EXACT_AUTO_STANDBY_TEXT") == "1"
+		wantPackets, wantSubmits := 2, 3
+		if exactAuto {
+			wantPackets, wantSubmits = 6, 7
+		}
+		if err != nil || len(stored) != wantPackets || len(handoffs) != wantSubmits || !dropped.Load() {
 			t.Errorf("B holds %d ciphertexts after %d submits and one lost response: %v", len(stored), len(handoffs), err)
 			return
 		}
 		if handoffs[0] != handoffs[1] || handoffs[0].status != http.StatusOK || handoffs[2].status != http.StatusOK || handoffs[2] == handoffs[0] {
 			t.Error("B must receive an exact message retry and a distinct authenticated device receipt")
+		}
+		if exactAuto && (handoffs[3].status != http.StatusOK || handoffs[4].status != http.StatusOK ||
+			handoffs[5].status != http.StatusOK || handoffs[6].status != http.StatusOK ||
+			handoffs[3] == handoffs[0] || handoffs[4] == handoffs[3] ||
+			handoffs[5] == handoffs[3] || handoffs[6] == handoffs[5]) {
+			t.Error("B follow-ups must have two distinct new messages and authenticated receipts")
 		}
 		if continued.Load() == 0 {
 			t.Error("B inbox never followed its real same-TLS cursor after the filtered page")

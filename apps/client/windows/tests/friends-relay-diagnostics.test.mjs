@@ -134,13 +134,19 @@ test('Relay diagnostics time only the guarded lookup and withhold a result after
   assert.equal(await inspect({ ...setup.input, expectedRoute: { ...route, tlsFingerprint: id('0') } }), null);
   assert.equal(elapsed, blockedElapsed, 'a different pin on the same origin must not call transport authorization');
   const exactInput = { ...setup.input, expectedRoute: { ...route } };
-  assert.deepEqual(await inspect(exactInput), online);
+  const authenticated = [];
+  assert.deepEqual(await inspect({ ...exactInput, onAuthenticatedPrimary: proof => authenticated.push(proof) }), online);
+  assert.equal(authenticated.length, 1);
+  assert.equal(authenticated[0].route.generationId, route.generationId);
+  assert.equal(authenticated[0].binding, binding);
   currentReply = { active: false };
-  assert.deepEqual(await inspect(setup.input), { ...online, issue: 'route-inactive',
+  assert.deepEqual(await inspect({ ...setup.input, onAuthenticatedPrimary: proof => authenticated.push(proof) }), { ...online, issue: 'route-inactive',
     newTextReadiness: { ...online.newTextReadiness, primary: 'unverified' } });
+  assert.equal(authenticated.length, 1, 'inactive route is not an authenticated success for return');
   denied = true;
-  assert.deepEqual(await inspect(setup.input), { ...online, availability: 'unavailable', roundTripMs: null, issue: 'relay-denied',
+  assert.deepEqual(await inspect({ ...setup.input, onAuthenticatedPrimary: proof => authenticated.push(proof) }), { ...online, availability: 'unavailable', roundTripMs: null, issue: 'relay-denied',
     newTextReadiness: { ...online.newTextReadiness, primary: 'unverified' } });
+  assert.equal(authenticated.length, 1);
   localAuthorityGone = true;
   assert.equal(await inspect(setup.input), null);
   localAuthorityGone = false;

@@ -229,6 +229,29 @@ test('one-pair standby writer binds B digest under the already held roster gate'
   assert.equal(await f.db.transaction(tx => readStandbyPacketDigest(tx, address)), f.state.routeBinding.digest);
 });
 
+test('effective-route record commits with B packet and rejection rolls back packet and Signal state', async t => {
+  for (const allow of [false, true]) {
+    await t.test(String(allow), async child => {
+      const f = await fixture(child, { standby: true });
+      const { stageStandby } = createNativeFriendsDirectOutbox({ ...f.deps, enableStandbyText: true });
+      const result = await f.guarded({}, scope => stageStandby({ store: f.store, profileId, peerId, messageId,
+        friendSinceMs, text: 'обычный текст', async onStandbyStaged(tx) {
+          assert.equal(await readStandbyPacketDigest(tx, address), f.state.routeBinding.digest);
+          if (!allow) return false;
+          await tx.putState('fixture-effective-route', messageId, Buffer.from('B'));
+          return true;
+        } }, { ...scope, route: relayRoute, targets: [scope.targets[0]] }));
+      assert.equal(result.status, allow ? 'staged' : 'unavailable');
+      assert.equal(Boolean(await f.read()), allow);
+      assert.deepEqual(await f.readSession(), Buffer.of(allow ? 8 : 7));
+      assert.equal(await f.db.transaction(tx => readStandbyPacketDigest(tx, address)),
+        allow ? f.state.routeBinding.digest : null);
+      assert.equal((await f.db.transaction(tx => tx.getState('fixture-effective-route', messageId)))?.toString() ?? null,
+        allow ? 'B' : null);
+    });
+  }
+});
+
 async function announceRecoveryFixture(f) {
   const { messageId, manifestDigest } = recoverySource;
   await f.db.transaction(async tx => {

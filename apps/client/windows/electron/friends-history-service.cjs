@@ -44,6 +44,8 @@ const { FriendsPairStore, normalizeContactAlias, normalizeFriendsDirectoryQuery,
 const { readPrivateContactCardRoutes } = require('./friends-contact-card.cjs');
 const { readProposedRelayRoute, sameProposalRoute } = require('./dm-relay-route-proposal.cjs');
 const { readFriendsRelayAutoRouteFromTransaction } = require('./friends-relay-policy.cjs');
+const { readActiveAutoRoute, markActiveAutoRoute, clearActiveAutoRoute } = require('./friends-relay-auto-route-state.cjs');
+const { advanceAutoRouteReturn } = require('./friends-relay-auto-route-return.cjs');
 const { readNotificationRequest, readNotificationPreferences, writeNotificationPreferences } =
   require('./friends-notification-preferences.cjs');
 const { resolveFriendsNotificationPreferences } = require('./friends-notification-policy.cjs');
@@ -722,6 +724,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
   const requestTokens = new Map();
   const localRequestTokens = new Map();
   const sendIntents = new Map();
+  const autoRouteSuccesses = new Map();
   const alternateDeviceTokens = new Map();
   const relayCandidateTokens = new Map();
   let relayDiagnosticsSlot;
@@ -1190,6 +1193,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
 
   function revoke(preserveGallery = false) {
     revision++;
+    autoRouteSuccesses.clear();
     cursors.clear();
     searchCursors.clear();
     bookmarkCursors.clear();
@@ -2934,13 +2938,27 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     });
     async function chooseQualifiedStandby(intent, previousDigest) {
       const standby = messaging?.standbyText;
+      if (addressed || replyTo || slot.temporaryTextOnly || !requireCurrent()) return null;
+      const { enabled, activeRoute } = await scopedStore.transaction(async tx => ({
+        enabled: await readFriendsRelayAutoRouteFromTransaction(tx, profileId),
+        activeRoute: await readActiveAutoRoute(tx, { profileId, peerId: slot.peerId,
+          friendSinceMs: slot.friendSinceMs, pairRevision: slot.pairRevision }),
+      }));
+      if (!requireCurrent()) return null;
+      if (activeRoute?.invalid) return { blockPrimary: true };
+      if (previousDigest !== undefined || intent.recovered) return activeRoute ? { blockPrimary: true } : null;
+      if (activeRoute && (messaging?.autoStandbyTextQualification !== true ||
+          typeof standby?.stageExactNewText !== 'function' || typeof standby.listSendTarget !== 'function' ||
+          typeof readRelayDiagnostics !== 'function')) return { blockPrimary: true };
       if (messaging?.autoStandbyTextQualification !== true || typeof standby?.stageExactNewText !== 'function' ||
-          typeof standby.listSendTarget !== 'function' || typeof readRelayDiagnostics !== 'function' ||
-          addressed || replyTo || slot.temporaryTextOnly || previousDigest !== undefined || intent.recovered || !requireCurrent()) return null;
-      const enabled = await scopedStore.transaction(tx => readFriendsRelayAutoRouteFromTransaction(tx, profileId));
-      if (enabled !== true || !requireCurrent()) return null;
+          typeof standby.listSendTarget !== 'function' || typeof readRelayDiagnostics !== 'function') return null;
+      if (enabled !== true) return activeRoute ? { blockPrimary: true } : null;
+      const successKey = profileId + '.' + slot.peerId;
+      const previous = autoRouteSuccesses.get(successKey);
+      let authenticatedPrimary;
       const observation = await readRelayDiagnostics({ storage: scopedStore, profileId, peerId: slot.peerId,
         friendSinceMs: slot.friendSinceMs, pairRevision: slot.pairRevision, signal: controller.signal, requireCurrent,
+        onAuthenticatedPrimary(proof) { authenticatedPrimary = proof; },
         async readAmbiguousIntent(tx) {
           if (!requireCurrent()) return true;
           const prior = await tx.hasCommittedOutgoingIntent?.({ profileId, peerId: slot.peerId, messageId: intent.messageId,
@@ -2948,14 +2966,34 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
           const alternate = await readAlternateTextIntent(tx, slot);
           return prior !== false || alternate !== null;
         } });
-      if (observation?.technicalTimeout !== true || observation.newTextReadiness?.existing !== 'clear' ||
-          !requireCurrent()) return null;
+      if (!requireCurrent()) return null;
+      if (activeRoute && observation?.newTextReadiness?.existing !== 'clear') {
+        autoRouteSuccesses.delete(successKey);
+        return { blockPrimary: true };
+      }
+      const returnStep = activeRoute && advanceAutoRouteReturn(previous, {
+        route: activeRoute, proof: authenticatedPrimary, primaryVerified: observation?.newTextReadiness?.primary === 'verified',
+        existing: observation?.newTextReadiness?.existing,
+        nowMs: performance.now(),
+      });
+      if (activeRoute) {
+        if (returnStep?.next) autoRouteSuccesses.set(successKey, returnStep.next);
+        else autoRouteSuccesses.delete(successKey);
+        if (returnStep?.returnPrimary) return { returnPrimary: activeRoute };
+      } else autoRouteSuccesses.delete(successKey);
+      if (observation?.newTextReadiness?.existing !== 'clear') return null;
+      if (!activeRoute && observation?.technicalTimeout !== true) return null;
       const target = await standby.listSendTarget({ storage: scopedStore, profileId, peerId: slot.peerId,
         friendSinceMs: slot.friendSinceMs, pairRevision: slot.pairRevision, signal: controller.signal,
         requireCurrent }, async tx => await readFriendsRelayAutoRouteFromTransaction(tx, profileId) === true &&
           await tx.hasCommittedOutgoingIntent?.({ profileId, peerId: slot.peerId, messageId: intent.messageId,
             textDigest: intent.textDigest }) === false);
-      return target && requireCurrent() ? target : null;
+      if (!target || !requireCurrent()) return activeRoute ? { blockPrimary: true } : null;
+      if (activeRoute && (!sameProposalRoute(target.route, activeRoute.standby) ||
+          target.localDeviceId !== activeRoute.localDeviceId || target.deviceId !== activeRoute.peerDeviceId)) {
+        return { blockPrimary: true };
+      }
+      return { target, activeRoute };
     }
     function markQueued(intent, recovered = false) {
       intent.queued = true;
@@ -3065,8 +3103,13 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         let alternateAnchorDigest;
         try {
           const autoTarget = await chooseQualifiedStandby(intent, previousDigest);
-          const selectedStage = autoTarget ? (input => messaging.standbyText.stageExactNewText({ ...input,
-            verifyLocal: tx => readFriendsRelayAutoRouteFromTransaction(tx, profileId) }, autoTarget)) : stage;
+          if (autoTarget?.blockPrimary) return { status: 'unavailable' };
+          const selectedStage = autoTarget?.target ? (input => messaging.standbyText.stageExactNewText({ ...input,
+            verifyLocal: tx => readFriendsRelayAutoRouteFromTransaction(tx, profileId),
+            ...(!autoTarget.activeRoute && { onStandbyStaged: (tx, proof) => markActiveAutoRoute(tx, {
+              profileId, peerId: slot.peerId, ...proof,
+            }) }),
+          }, autoTarget.target)) : stage;
           result = await selectedStage({
             store: scopedStore, profileId, peerId: slot.peerId, friendSinceMs: slot.friendSinceMs,
             expectedPairRevision: slot.pairRevision, messageId: intent.messageId, text: request.text,
@@ -3076,6 +3119,11 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
               onAlternateAnchor(digest) { if (profilePattern.test(digest)) alternateAnchorDigest = digest; },
             }),
           });
+          if (autoTarget?.returnPrimary && result?.status === 'staged') {
+            await scopedStore.transaction(tx => clearActiveAutoRoute(tx, { profileId, peerId: slot.peerId,
+              friendSinceMs: slot.friendSinceMs, pairRevision: slot.pairRevision }, autoTarget.returnPrimary));
+            autoRouteSuccesses.delete(profileId + '.' + slot.peerId);
+          }
         } catch (error) {
           if (!sendCurrent() || error instanceof ConversationSendRevoked) throw error;
           if (await observeIntent(intent, !addressed) !== true) throw error;
@@ -3704,6 +3752,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         requestTokens.clear();
         localRequestTokens.clear();
         sendIntents.clear();
+        autoRouteSuccesses.clear();
         discardPendingDraft();
         revokeSend();
         clearAttachmentAudience();

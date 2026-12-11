@@ -15,10 +15,10 @@ const refreshAnchorsMs = 5_000;
 // Qualified peers explicitly opt into the B-bound encrypted text frame. This
 // provider has no primary selection write or ordinary outbox fallback.
 function createFriendsRelayStandbyText({ candidateConsent, api, devices, textTTL, supportsPeer, prepareCapability,
-  withTextRecipients, clock = Date.now }) {
+  withSignedAudience, clock = Date.now }) {
   if ([candidateConsent?.withActiveMailbox, candidateConsent?.withActiveScope, candidateConsent?.listAnchors, supportsPeer]
       .some(method => typeof method !== 'function') || (prepareCapability !== undefined && typeof prepareCapability !== 'function') ||
-      (withTextRecipients !== undefined && typeof withTextRecipients !== 'function')) {
+      (withSignedAudience !== undefined && typeof withSignedAudience !== 'function')) {
     throw new TypeError('Trusted standby text inputs required');
   }
 
@@ -117,11 +117,11 @@ function createFriendsRelayStandbyText({ candidateConsent, api, devices, textTTL
   // B in its transaction, without reentering B's checkpoint gate.
   async function stageExactNewText(input, target) {
     const storage = input?.storage ?? input?.store;
-    if (!prepareCapability || !withTextRecipients || !target?.route || !validId(target.digest) ||
+    if (!prepareCapability || !withSignedAudience || !target?.route || !validId(target.digest) ||
         !validId(target.deviceId) || !validId(target.localDeviceId)) return unavailable;
     return await withLease({ ...input, storage, deviceId: target.localDeviceId, peerDeviceId: target.deviceId,
       route: target.route, expectedDigest: target.digest }, lease => stageExactStandbyAudience({ ...input, storage }, lease,
-      withTextRecipients, (request, scope) => outbox(lease).stageStandby(request, scope)),
+      withSignedAudience, (request, scope) => outbox(lease).stageStandby(request, scope)),
     { singleRecipient: true, localOnly: true }) ?? unavailable;
   }
 
@@ -253,7 +253,7 @@ function createFriendsRelayStandbyText({ candidateConsent, api, devices, textTTL
     return stop;
   }
 
-  return Object.freeze({ listSendTarget, stage, ...(withTextRecipients && { stageExactNewText }),
+  return Object.freeze({ listSendTarget, stage, ...(withSignedAudience && { stageExactNewText }),
     resolveOutboxRoute, send, receive, subscribeRoutes });
 }
 

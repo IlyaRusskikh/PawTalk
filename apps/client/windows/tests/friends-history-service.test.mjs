@@ -5699,3 +5699,22 @@ test('ordinary send retains A until a protected opt-in and a classified pre-prep
     });
   }
 });
+
+test('corrupt persisted effective route fails closed before any ordinary packet preparation', async t => {
+  const setup = conversationFixture(t, undefined, undefined, { async hasCommittedOutgoingIntent() { return false; } });
+  const friend = setup.peer();
+  await setup.setFriend(friend, 40);
+  await setup.store.transaction(async tx => {
+    await relayPolicy.setFriendsRelayAutoRouteFromTransaction(tx, profileId, true);
+    await tx.putState('friends-relay-auto-route-state', profileId + '.' + friend.id, Buffer.from('{broken'));
+  });
+  const stage = t.mock.fn(async () => ({ status: 'staged' }));
+  const service = setup.start({ stage, autoStandbyTextQualification: true,
+    standbyText: { listSendTarget: async () => null, stageExactNewText: async () => ({ status: 'unavailable' }) } },
+  undefined, undefined, async () => ({ status: 'ready', availability: 'unavailable', technicalTimeout: true,
+    newTextReadiness: { existing: 'clear' } }));
+  const { sendToken } = await service.conversation({ peerId: friend.id });
+  assert.deepEqual(await service.sendConversation({ peerId: friend.id, token: sendToken, text: 'fresh text' }),
+    { status: 'unavailable' });
+  assert.equal(stage.mock.callCount(), 0);
+});

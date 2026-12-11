@@ -18,9 +18,10 @@ function fixture({ targets = [peerDeviceId], rosterHead = id('c'), localRosterHe
   let staged = 0;
   const tx = {};
   const storage = { transaction: async work => work(tx), delivery: () => ({}) };
-  const audience = { localDeviceId, rosterHead, localRosterHead, route: primary, selectionRevision: 7,
-    friendSinceMs: 100, pairRevision: 3, targets: targets.map(peerDeviceId => ({ peerDeviceId, pin: 'qualified-pin' })),
-    requireCurrent: () => gateOpen, verifyTargets: async seen => {
+  const audience = { localDeviceId, rosterHead, authority: { localRosterHead, peerRosterHead: rosterHead },
+    route: primary, selectionRevision: 7,
+    friendSinceMs: 100, pairRevision: 3, deviceIds: targets,
+    requireCurrent: () => gateOpen, verifyPair: async seen => {
       assert.equal(seen, tx);
       return primaryValid && gateOpen;
     } };
@@ -33,7 +34,7 @@ function fixture({ targets = [peerDeviceId], rosterHead = id('c'), localRosterHe
     withAuthority() { assert.fail('the B roster gate must not be reentered while A is held'); } };
   const withTextRecipients = async (scope, work) => {
     assert.equal(scope.storage, storage);
-    assert.equal(scope.reconcileMissing, false);
+    assert.equal(scope.expectedPairRevision, 3);
     assert.equal(gateOpen, false);
     gateOpen = true;
     try { return await work(audience); } finally { gateOpen = false; }

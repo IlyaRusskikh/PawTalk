@@ -30,7 +30,7 @@ function createFriendsRelayDiagnostics({ devices, consent, listStandbyTarget, cl
     throw new TypeError('Invalid Relay diagnostic timeout');
   }
   return async ({ storage, profileId, peerId, friendSinceMs, pairRevision, expectedRoute, signal, requireCurrent,
-    readAmbiguousIntent }) => {
+    readAmbiguousIntent, onAuthenticatedPrimary }) => {
     const live = () => !signal.aborted && requireCurrent() === true;
     if (!live() || (expectedRoute && typeof consent?.authorize !== 'function')) return null;
     const device = await devices.get(profileId);
@@ -167,7 +167,13 @@ function createFriendsRelayDiagnostics({ devices, consent, listStandbyTarget, cl
         const active = reply.active && reply.sendRevision === record.active.sendRevision &&
           reply.receiveRevision === record.active.receiveRevision;
         result = { availability: 'reachable', roundTripMs, ...(!active && { issue: 'route-inactive' }) };
-        return await authorized.withCurrent(() => storage.transaction(exactRoute)) ? present({ ...view, ...result }, exactRoute) : null;
+        if (!await authorized.withCurrent(() => storage.transaction(exactRoute))) return null;
+        const shown = await present({ ...view, ...result }, exactRoute);
+        if (shown?.availability === 'reachable' && !shown.issue && typeof onAuthenticatedPrimary === 'function') {
+          onAuthenticatedPrimary({ route: selected.route, localDeviceId, peerDeviceId: record.peerDeviceId,
+            binding, authority: expectedAuthority, recordDigest: record.digest });
+        }
+        return shown;
       }
     } catch (error) {
       if (error instanceof DiagnosticScopeLost || !live()) return null;

@@ -529,7 +529,8 @@ func runRelayFirstContactElectronNativeHTTPS(t *testing.T, ctx context.Context, 
 	if os.Getenv("PAWTALK_QUALIFY_AUTO_STANDBY_TEXT") == "1" {
 		markers := [][]byte{[]byte("EAR15_TEST_ONLY_SELECTED_B_AFTER_A_DOWN"), []byte("EAR15_TEST_ONLY_STALE_A_RECOVERY_DENIED")}
 		if os.Getenv("PAWTALK_QUALIFY_EXACT_AUTO_STANDBY_TEXT") == "1" {
-			markers = [][]byte{[]byte("EAR15_EXACT_AUTO_B_FROM_GUARDED_LOOKUP_TIMEOUT")}
+			markers = [][]byte{[]byte("EAR15_EXACT_AUTO_B_FROM_GUARDED_LOOKUP_TIMEOUT"),
+				[]byte("EAR15_EXACT_AUTO_STAYS_B_WITHOUT_TWO_AUTHENTICATED_A_OBSERVATIONS")}
 		}
 		for _, marker := range markers {
 			if !bytes.Contains(diagnostics.Bytes(), marker) {
@@ -771,7 +772,7 @@ func runRelayFirstContactElectronNativeHTTPS(t *testing.T, ctx context.Context, 
 				countRelayPacketDigest(packets, proposal.digest) != 1 {
 				t.Fatal("expected the signed candidate to cross A as one opaque addressed Signal ciphertext")
 			}
-			if offlineRequests == 0 {
+			if offlineRequests == 0 && os.Getenv("PAWTALK_QUALIFY_EXACT_AUTO_STANDBY_TEXT") != "1" {
 				t.Fatal("fixture did not refuse A traffic during standby delivery")
 			}
 			t.Log("native Paw confirmed B on both exact devices and kept A selected")

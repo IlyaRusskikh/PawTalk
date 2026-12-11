@@ -114,7 +114,8 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
     : null;
   const standby = candidateConsent && standbyText && createFriendsRelayStandbyText({ candidateConsent, api, devices, textTTL,
     supportsPeer: standbyText.supportsPeer, prepareCapability: standbyText.prepareCapability,
-    ...(requireCompleteTextRoster && typeof consent.withTextRoster === 'function' && { withTextRecipients }), clock });
+    ...(requireCompleteTextRoster && typeof consent.withTextRoster === 'function' &&
+      { withSignedAudience: consent.withTextRoster }), clock });
   const requestSiblingConsent = requireCompleteTextRoster && typeof consent.withTextRoster === 'function'
     ? createFriendsSiblingConsentRequestWorker({ consent, clock, confirmTransport: consent.trackRevocations === true }) : null;
   const withSiblingBundle = enableSiblingBootstrap && requestSiblingConsent && consent.trackRevocations === true
