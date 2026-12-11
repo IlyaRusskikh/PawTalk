@@ -21,3 +21,23 @@ docker run --rm --network none -v "${PWD}:/src" -v pawtalk-go-mod:/go/pkg/mod -v
 The retained full targeted stdout has SHA-256 `D013BEFB0666E7AF560FAF66EC009C94A5BC8C53684913F06506994F5F2342CD`. A scoped session regression and `go vet .` also passed. A broad `go test ./... -count=1 -timeout=300s` run **did not pass**: the server package reached its five-minute package timeout during the pre-existing temporary sibling HTTPS test, while `internal/access` and `internal/relaypolicy` passed. This timeout has not been attributed to the new test. Container evidence is not Windows-native, installed-Server, power-loss or external-network evidence.
 
 Before a production owner can select these numbers, measure actual connections and simultaneous HTTP requests; active and retained queue/attachment budgets; per-file, sender and physical disk ceilings; CPU/RSS and latency under message/attachment fanout; recovery after process kill and power loss; and Community continuity. The owner must decide missing values and approve the pinned NATS dependencies and final artifacts. Stock permanent Relay activation remains closed.
+
+## Bounded pinned HTTPS and persistent broker follow-up
+
+An opt-in Linux test now holds 25, 100 and 500 **real local TCP/TLS 1.3 connections** open. Every peer pins the generated certificate, completes the signed Relay session challenge and receives a credential under the existing synthetic Host observation and SQLite route/grant authority. The first 25 connections submit four 32 KiB opaque packets over authenticated HTTPS to the file-backed embedded JetStream. A fifth unique packet is denied at the exact pinned four-record queue boundary. With 500 authenticated connections still open, the recipient fetches and verifies one original packet. The broker has no network listener. The test stops if measured process heap exceeds 256 MiB or peak RSS exceeds 512 MiB; the Docker container additionally has a 768 MiB memory limit and two CPUs.
+
+Run only when local resources are available, from the repository root with the pre-populated pinned Go module volume:
+
+```powershell
+docker run --rm --network none --memory 768m --cpus 2 -e PAWTALK_RELAY_EAR09_HTTPS_LOAD=1 -v "${PWD}:/src" -v pawtalk-go-mod:/go/pkg/mod -v pawtalk-ear09-go-cache:/root/.cache/go-build -w /src/apps/server golang:1.27.4-alpine sh -c 'GOPROXY=off go test . -run "^TestRelayCandidatePinnedHTTPSAndBrokerLoad$" -count=1 -v -timeout=120s'
+```
+
+The 11 December 2026 run passed with exit code 0; retained stdout SHA-256 `E4A985E8B90F6FC881ACB86CE4078B64C96078528F1F255358A6E568ADE55957`:
+
+| Open authenticated TLS connections | Elapsed from start | Process CPU from start | TLS handshake + signed auth p95 | Heap allocated | Peak process RSS |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 25 | 0.408 s | 0.436 s | 29.211 ms | 2.41 MB | 38.8 MiB |
+| 100 | 1.904 s | 1.635 s | 25.851 ms | 4.70 MB | 43.6 MiB |
+| 500 | 5.279 s | 5.407 s | 19.286 ms | 29.64 MB | 71.1 MiB |
+
+The four accepted submissions took 142.821, 95.263, 110.801 and 139.970 ms; the denied fifth took 6.157 ms. Fetching 32 KiB with 500 connections open took 18.307 ms. These are one local container run, not stable capacity guarantees. The elapsed/CPU values after 25 connections include the four submissions; the 500 peers reuse one authenticated sender device and one recipient, so this is not 500 independent profiles or ten-device fanout. The test has no actual Manager service, Community/LiveKit router, attachments, simultaneous 500-request burst, 128 MiB queue, process kill or power-loss recovery. It does not qualify whole V121 presets, Windows-native behavior or Community continuity.
