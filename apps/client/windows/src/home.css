@@ -65,6 +65,16 @@
 }
 .member-home .friends-navigation-badge { position: absolute; inset-block-start: -4px; inset-inline-end: -4px; }
 .friends-nav-requests .friends-navigation-badge { margin-inline-start: auto; }
+.friends-rail-dialogs-host { min-width: 0; }
+.friends-rail-dialogs { min-width: 0; border-top: 1px solid var(--line); margin-top: 12px; padding-top: 12px; }
+.friends-rail-dialogs h2 { margin: 0 8px 8px; color: var(--muted); font-size: calc(var(--ui-font-size, 13px) - 2px); font-weight: 650; }
+.friends-rail-dialogs .friends-hidden-toggle { margin: 0 0 8px; }
+.friends-rail-dialogs .friends-directory-search { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.friends-rail-dialogs .friends-directory-search input { grid-column: 1 / -1; width: 100%; }
+.friends-rail-dialogs .friends-directory-rows { gap: 2px; margin: 8px 0 0; }
+.friends-rail-dialogs .friends-directory-rows li { min-width: 0; }
+.friends-rail-dialogs .friends-directory-conversation { grid-template-columns: 2.25em minmax(0, 1fr) 1em 6ch; column-gap: .35em; padding: 6px; font-size: .92em; }
+.friends-rail-dialogs .friends-directory-conversation[aria-current=page] { background: var(--raised); color: var(--text); }
 .home-friends-profile { max-width: 760px; padding: 20px; border: 1px solid var(--line); border-radius: var(--ui-radius); background: var(--surface); }
 .home-friends-profile h1 { margin: 0 0 16px; font-size: calc(var(--ui-font-size, 13px) + 7px); font-weight: 600; }
 .home-friends-profile h1:focus-visible { outline: 2px solid var(--accent); outline-offset: 4px; }

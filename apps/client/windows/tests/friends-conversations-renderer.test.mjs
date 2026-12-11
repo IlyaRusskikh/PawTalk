@@ -4658,6 +4658,8 @@ async function runNavigationBadges() {
   const enrollmentPreviews = [];
   const enrollmentApplies = [];
   const settingsNodesReads = [];
+  const sidebarOpens = [];
+  const sidebarDrafts = new Map();
   const windowActiveListeners = new Set();
   const noSubscription = () => () => {};
   const community = { serverId:'fixture-community', address:'https://fixture.invalid',
@@ -4674,7 +4676,10 @@ async function runNavigationBadges() {
   };
   window.desktop = {
     ...window.desktop,
-    listFriendsContacts: async () => ({ status:'ready', rows:[], nextCursor:null }),
+    listFriendsContacts: async () => ({ status:'ready', rows:[
+      { peerId, alias:'Sidebar first', unread:3, preview:{ text:'First protected preview', atMs:Date.now() } },
+      { peerId:secondPeer, alias:'Sidebar second', preview:{ text:'Second protected preview', atMs:Date.now() } },
+    ], nextCursor:null }),
     listFriendsRequests: async () => ({ status:'ready', rows:[], nextCursor:null }),
     listFriendsRelaySelections: (...args) => deferred(settingsNodesReads, args),
     inspectFriendsContactCard: (...args) => deferred(cardChecks, args),
@@ -4684,6 +4689,8 @@ async function runNavigationBadges() {
     friendsRelayEnrollmentPreview: (...args) => deferred(enrollmentPreviews, args),
     friendsRelayEnrollmentApply: (...args) => deferred(enrollmentApplies, args),
     resumeFriendsConversation: async () => ({ status:'none' }),
+    openFriendsConversation: (...args) => deferred(sidebarOpens, args),
+    saveFriendsDraft: async (target, text) => { sidebarDrafts.set(target, text); return { status:'saved' }; },
     capabilities: async () => ({ native:false }),
     configureKeys: async () => ({ failed:[] }),
     onInvitation: noSubscription,
@@ -4869,6 +4876,90 @@ async function runNavigationBadges() {
     paw().click();
     await until(() => requestsTab()?.getAttribute('aria-current') === 'page' && noBadges(),
       'Returning to Paw did not restore Requests or displayed a stale private count');
+    const friendsTab = () => document.querySelector('.friends-nav-friends');
+    friendsTab().click();
+    const sidebarRows = () => [...document.querySelectorAll('.friends-rail-dialogs .friends-directory-conversation')];
+    await until(() => sidebarRows().length === 2, 'The Paw rail did not load the protected conversation list');
+    check(!profile()?.querySelector('.friends-directory') &&
+      profile()?.textContent.includes('Выберите диалог в боковой панели.') &&
+      document.querySelector('.friends-rail-dialogs')?.textContent.includes('First protected preview') &&
+      sidebarRows()[0].querySelector('.friends-directory-unread')?.textContent === '3',
+    'The conversation list duplicated in the main view or lost its preview and unread count');
+    const friendsSidebar = document.getElementById('server-channels');
+    const savedSidebarWidth = friendsSidebar.style.width;
+    friendsSidebar.style.width = '220px';
+    window.sidebarGeometry = [];
+    for (const palette of [defaultTheme, themePresets[5]]) {
+      applyTheme({ ...palette, fontSize:18 });
+      const scroller = friendsSidebar.querySelector('.member-channel-scroll');
+      const sidebarBox = friendsSidebar.getBoundingClientRect();
+      check(scroller.scrollWidth <= scroller.clientWidth + 1, 'The narrow Friends sidebar overflows horizontally');
+      for (const row of sidebarRows()) {
+        row.scrollIntoView({ block:'nearest' });
+        const box = row.getBoundingClientRect();
+        check(box.width > 0 && box.left >= sidebarBox.left - 1 && box.right <= sidebarBox.right + 1 &&
+          box.height > 0 && box.top >= scroller.getBoundingClientRect().top - 1 &&
+          box.bottom <= scroller.getBoundingClientRect().bottom + 1,
+        'A protected conversation row is clipped in the narrow sidebar');
+      }
+      window.sidebarGeometry.push({ theme:palette === defaultTheme ? 'dark' : 'light',
+        sidebarWidth:Math.round(sidebarBox.width), scrollWidth:scroller.scrollWidth,
+        clientWidth:scroller.clientWidth, rowWidths:sidebarRows().map(row => Math.round(row.getBoundingClientRect().width)),
+        background:getComputedStyle(friendsSidebar).backgroundColor });
+    }
+    check(window.sidebarGeometry[0].background !== window.sidebarGeometry[1].background,
+      'The Friends sidebar ignored the selected theme');
+    friendsSidebar.style.width = savedSidebarWidth;
+    applyTheme(defaultTheme);
+    sidebarRows()[0].focus();
+    sidebarRows()[0].dispatchEvent(new KeyboardEvent('keydown', { key:'ArrowDown', bubbles:true }));
+    check(document.activeElement === sidebarRows()[1], 'The sidebar list lost ArrowDown navigation');
+    sidebarRows()[1].dispatchEvent(new KeyboardEvent('keydown', { key:'Home', bubbles:true }));
+    check(document.activeElement === sidebarRows()[0], 'The sidebar list lost Home navigation');
+    sidebarRows()[0].click();
+    (await request(sidebarOpens, 0, [peerId, null])).resolve({ ...history('s', 'First sidebar conversation'), peerId,
+      draftToken:'sidebar-first-draft' });
+    await until(() => profile()?.textContent.includes('First sidebar conversation') &&
+      sidebarRows()[0]?.getAttribute('aria-current') === 'page', 'Opening a sidebar row did not select its conversation');
+    check(sidebarRows().length === 2 && !profile().querySelector('.friends-directory'),
+      'Opening a conversation removed or duplicated the sidebar list');
+    const sidebarComposer = () => profile()?.querySelector('.friends-draft-editor textarea');
+    const typeSidebarDraft = value => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(sidebarComposer(), value);
+      sidebarComposer().dispatchEvent(new Event('input', { bubbles:true }));
+    };
+    await until(sidebarComposer, 'The first sidebar conversation has no draft editor');
+    typeSidebarDraft('First saved sidebar draft');
+    await until(() => sidebarDrafts.get(peerId) === 'First saved sidebar draft', 'The first sidebar draft was not saved');
+    sidebarRows()[1].click();
+    (await request(sidebarOpens, 1, [secondPeer, null])).resolve({ ...history('t', 'Second sidebar conversation'), peerId:secondPeer,
+      draftToken:'sidebar-second-draft' });
+    await until(() => profile()?.textContent.includes('Second sidebar conversation') &&
+      sidebarRows()[1]?.getAttribute('aria-current') === 'page', 'Switching sidebar conversations failed');
+    await until(sidebarComposer, 'The second sidebar conversation has no draft editor');
+    typeSidebarDraft('Second saved sidebar draft');
+    await until(() => sidebarDrafts.get(secondPeer) === 'Second saved sidebar draft', 'The second sidebar draft was not saved');
+    sidebarRows()[0].click();
+    (await request(sidebarOpens, 2, [peerId, null])).resolve({ ...history('s', 'First sidebar conversation'), peerId,
+      draft:'First saved sidebar draft', draftToken:'sidebar-first-draft' });
+    await until(() => sidebarComposer()?.value === 'First saved sidebar draft' &&
+      sidebarRows()[0]?.getAttribute('aria-current') === 'page', 'Switching back did not restore the first saved draft');
+    communityButton.click();
+    await until(() => selectedCommunity() && !document.querySelector('.friends-rail-dialogs') &&
+      !document.body.textContent.includes('First protected preview'),
+    'Leaving Paw for Community retained a private sidebar preview');
+    paw().click();
+    await until(() => sidebarRows().length === 2 && friendsTab()?.getAttribute('aria-current') === 'page',
+      'Returning to Paw did not restore the protected conversation list');
+    publishSystemAccess('locked');
+    await until(() => !document.querySelector('.friends-rail-dialogs') && !document.body.textContent.includes('Second protected preview'),
+      'Windows lock left protected sidebar previews visible');
+    publishSystemAccess('available');
+    await until(() => sidebarRows().length === 2 && friendsTab()?.getAttribute('aria-current') === 'page',
+      'Unlock did not restore the protected Friends page');
+    requestsTab().click();
+    await until(() => requestsTab()?.getAttribute('aria-current') === 'page' && !document.querySelector('.friends-rail-dialogs'),
+      'Leaving Friends retained its protected sidebar list');
     (await openGeneral()).click();
     (await until(nodesDialog, 'Settings Relay did not open from Paw')).querySelector('.modal-heading > button').click();
     await until(() => !nodesDialog() && settingsDialog(), 'Relay Close did not return to Settings in Paw');
@@ -7204,6 +7295,9 @@ test('Friends renderer only shows current list and addressed history while open'
       }
     }
     assert.equal(result, 'FRIENDS_RENDERER_PASS');
+    const geometry = await evaluateDevTools(socket, 1000, 'window.sidebarGeometry', signal);
+    assert.equal(geometry?.length, 2);
+    console.log('Friends sidebar geometry:', JSON.stringify(geometry));
     passed = true;
   } catch (error) {
     let dom = 'No fixture DOM was available from Chromium.';

@@ -137,6 +137,7 @@ export function ServerApp() {
   const [friendsNotificationTarget, setFriendsNotificationTarget] = useState<{ peerId: string; messageId: string }>();
   const returnFromRelayNodes = useRef<FriendsPage>('friends');
   const [friendsRailSearchHost, setFriendsRailSearchHost] = useState<HTMLDivElement | null>(null);
+  const [friendsRailDirectoryHost, setFriendsRailDirectoryHost] = useState<HTMLDivElement | null>(null);
   const { access: friendsSystemAccess, retry: retryFriendsAccess } = useFriendsSystemAccess();
   const friendsAvailable = friendsSystemAccess === 'available';
   const friendsBadges = useFriendsBadges(friendsAvailable);
@@ -1618,6 +1619,8 @@ export function ServerApp() {
         <button type="button" className="member-channel friends-nav-profile" aria-current={friendsPage === 'profile' ? 'page' : undefined}
           onClick={() => openFriendsPage('profile')}><Icon name="invite"/><span>{t('Моя карточка профиля')}</span></button>
         {showFriends.history?.search && <div ref={setFriendsRailSearchHost} style={{ display: 'contents' }}/>}
+        {showFriends.history && showFriends.directory && friendsPage === 'friends' &&
+          <div ref={setFriendsRailDirectoryHost} className="friends-rail-dialogs-host"/>}
       </nav> : pawRestricted ? friendsSystemAccess !== 'loading' && <p className="member-empty">
         {t(friendsSystemAccess === 'locked' ? 'Хранилище заблокировано' : 'Хранилище недоступно')}
       </p> : <div className="member-home-navigation">
@@ -1726,6 +1729,7 @@ export function ServerApp() {
       </> : <p>{t('Ожидаем соединения с сервером…')}</p>}
     </div> : showFriends ? <div className="friends-workspace">
       <FriendsProfile {...showFriends} page={friendsPage} headingRef={friendsHeading} railSearchHost={friendsRailSearchHost}
+        railDirectoryHost={friendsRailDirectoryHost}
         notificationTarget={friendsNotificationTarget}
         onNotificationHandled={messageId => setFriendsNotificationTarget(target => target?.messageId === messageId ? undefined : target)}
         onCreated={() => setFriendsPage('profile')} onOpenFriends={() => openFriendsPage('friends')}

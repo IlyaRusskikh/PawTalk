@@ -200,10 +200,11 @@ export type FriendsPage = 'friends' | 'requests' | 'add-contact' | 'blocked' | '
 
 export function FriendsProfile({ load, create, recovery, copy, copyContactCard, inspectContactCard, showContactCard, copyShownContactCard, ownInvites, onPrivacyClear, relayChoices, relayNodes, firstContact, firstDevice,
   probeRelayNode, relayDenylist, copyRelayReport, relayInvitation, relayCandidates, details, deviceRoster, linkDevice, history, directory, blocked, page, headingRef, onCreated, onOpenFriends,
-  onOpenRelayNodes, onLeaveRelayNodes, railSearchHost, notificationTarget, onNotificationHandled }: FriendsProfileAccess & {
+  onOpenRelayNodes, onLeaveRelayNodes, railSearchHost, railDirectoryHost, notificationTarget, onNotificationHandled }: FriendsProfileAccess & {
   page: FriendsPage;
   headingRef?: Ref<HTMLHeadingElement>;
   railSearchHost?: HTMLElement | null;
+  railDirectoryHost?: HTMLElement | null;
   notificationTarget?: { peerId: string; messageId: string };
   onNotificationHandled?(messageId: string): void;
   onCreated(): void;
@@ -545,6 +546,7 @@ export function FriendsProfile({ load, create, recovery, copy, copyContactCard, 
         openRelayNodes={relayNodes ? onOpenRelayNodes : undefined}
         setFavorite={persistFavorite ? setFavorite : undefined} setHidden={persistHidden ? setHidden : undefined}
         railSearchHost={railSearchHost}
+        railDirectoryHost={railDirectoryHost}
         search={searchHistory ? search : undefined}
         runConversationOperation={runConversationOperation}
         contacts={directory && { list: directory.contacts, onClear: directory.onClear, onChanged: directory.onChanged }}/>

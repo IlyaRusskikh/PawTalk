@@ -42,10 +42,11 @@ function navigateConversationRows(event: KeyboardEvent<HTMLUListElement>) {
   buttons[next]?.focus();
 }
 
-export function FriendsDirectory({ kind, list, onClear, onChanged, onOpen, unreadOnly, onUnreadOnlyChange,
+export function FriendsDirectory({ kind, list, onClear, onChanged, onOpen, selectedPeerId, unreadOnly, onUnreadOnlyChange,
   hiddenOnly, refreshPaused = false, onUnblock, onResolve, onCancelLocal, onAccepted }: FriendsDirectoryAccess & {
   kind: 'friends' | 'requests' | 'blocked';
   onOpen?(peerId: string): void;
+  selectedPeerId?: string;
   onUnblock?(peerId: string, trigger: HTMLButtonElement): void;
   onResolve?(peerId: string, token: string, kind: 'accept' | 'decline'): Promise<FriendsRequestResolution>;
   onCancelLocal?(peerId: string, token: string): Promise<FriendsLocalRequestCancellation>;
@@ -409,6 +410,7 @@ export function FriendsDirectory({ kind, list, onClear, onChanged, onOpen, unrea
           const description = [bodyId, timeId, favoriteId, countId].filter(Boolean).join(' ') || undefined;
           return <li key={row.peerId}>
             <Button type="button" className="friends-directory-conversation" disabled={loadingMore}
+              aria-current={selectedPeerId === row.peerId ? 'page' : undefined}
               aria-label={alias ? alias + ', ' + row.peerId : row.peerId}
               aria-describedby={description} data-friends-conversation
               onClick={() => onOpen(row.peerId)}>

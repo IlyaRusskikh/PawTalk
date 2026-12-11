@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent } from 'react';
-import { flushSync } from 'react-dom';
+import { createPortal, flushSync } from 'react-dom';
 import { messagePreview, messageQuotePreview } from '../../../../shared/chat-format.mjs';
 import { isFriendsGIFFile, maxLocalFriendsGIFBytes } from '../../../../shared/friends-local-gif.mjs';
 import { ContextMenu, type MenuItem } from './ContextMenu';
@@ -430,9 +430,10 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
   removeMessage, clearHistory, copyText, saveAttachment, previewAttachment, downloadAttachment, queueAttachment, gallery, retryAttachment, retryText, restorePendingTextDraft, mutateText,
   setBookmark, listBookmarks, setSharedPin, readSharedPins, listSharedPins,
   notifications, typing, peerProfile, relationship, initialize, onClear, contacts,
-  runConversationOperation, railSearchHost, acceptedPeer, notificationTarget, onNotificationHandled, openRelayNodes }: FriendsHistoryAccess & {
+  runConversationOperation, railSearchHost, railDirectoryHost, acceptedPeer, notificationTarget, onNotificationHandled, openRelayNodes }: FriendsHistoryAccess & {
   contacts?: FriendsDirectoryAccess;
   railSearchHost?: HTMLElement | null;
+  railDirectoryHost?: HTMLElement | null;
   acceptedPeer?: string;
   notificationTarget?: { peerId: string; messageId: string };
   onNotificationHandled?(messageId: string): void;
@@ -2628,22 +2629,32 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
     }
   }
 
-  return <>
-    {search && railSearchHost && <FriendsRailSearchButton host={railSearchHost}
-      busy={checkingResume || writingConversation || searching || readingContacts || view?.status === 'loading'}
-      onOpen={button => openSearch(button, null)}/>}
-    {!view && contacts && setHidden && <Button type="button" className="friends-hidden-toggle" aria-pressed={hiddenOnly}
+  const directoryContent = contacts && <>
+    {setHidden && <Button type="button" className="friends-hidden-toggle" aria-pressed={hiddenOnly}
       aria-disabled={writingConversation || searching || readingContacts || undefined}
       onClick={() => {
         if (!writeInFlight.current && !searchInFlight.current && !directoryReads.current) setHiddenOnly(value => !value);
       }}>{t('Скрытые диалоги')}</Button>}
-    {!view && contacts && (writingConversation || searching && !searchOpen) && <p role="status">{t('Загружаем список…')}</p>}
-    {!view && contacts && !writingConversation && (!searching || searchOpen) && <FriendsDirectory kind="friends"
-      key={hiddenOnly ? 'hidden' : 'visible'} list={readContacts} onClear={contacts.onClear} onChanged={contacts.onChanged}
-      hiddenOnly={hiddenOnly} refreshPaused={searchOpen || searching}
+    {(writingConversation || searching && !searchOpen) && <p role="status">{t('Загружаем список…')}</p>}
+    <FriendsDirectory kind="friends" key={hiddenOnly ? 'hidden' : 'visible'} list={readContacts}
+      onClear={contacts.onClear} onChanged={contacts.onChanged} hiddenOnly={hiddenOnly}
+      refreshPaused={searchOpen || searching || writingConversation}
       unreadOnly={markRead ? unreadOnly : undefined} onUnreadOnlyChange={markRead ? setUnreadOnly : undefined}
-      onOpen={open && (peerId => void load({ kind: 'conversation', peerId, items: [], cursor: null, status: 'loading' }))}/>}
+      selectedPeerId={view?.kind === 'conversation' ? view.peerId : undefined}
+      onOpen={open && (peerId => void load({ kind: 'conversation', peerId, items: [], cursor: null, status: 'loading' }))}/>
+  </>;
+
+  return <>
+    {search && railSearchHost && <FriendsRailSearchButton host={railSearchHost}
+      busy={checkingResume || writingConversation || searching || readingContacts || view?.status === 'loading'}
+      onOpen={button => openSearch(button, null)}/>}
+    {railDirectoryHost === undefined ? !view && !writingConversation && (!searching || searchOpen) && directoryContent :
+      railDirectoryHost && directoryContent &&
+      createPortal(<section className="friends-rail-dialogs" aria-label={t('Личные диалоги')}>
+        <h2>{t('Личные диалоги')}</h2>{directoryContent}
+      </section>, railDirectoryHost)}
     <div className="friends-conversations" ref={archive}>
+      {!view && railDirectoryHost && contacts && <p>{t('Выберите диалог в боковой панели.')}</p>}
       {screen !== 'conversation' && <Button type="button" aria-expanded={view !== null} aria-controls={view ? id : undefined}
         aria-disabled={writingConversation || searching || undefined}
         onClick={() => {
