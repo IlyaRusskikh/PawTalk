@@ -314,6 +314,14 @@ jobs:
         if: steps.scope.outputs.client == 'true'
       - run: node apps/client/windows/scripts/native-smoke.cjs
         if: steps.scope.outputs.client == 'true'
+      - name: Build and verify Friends DPAPI with MSVC and Electron headers
+        if: steps.scope.outputs.client == 'true'
+        run: |
+          $version = (Get-Content package.json -Raw | ConvertFrom-Json).devDependencies.electron
+          node node_modules/node-gyp/bin/node-gyp.js rebuild --directory apps/client/windows/native/friends-protection --target=$version --arch=x64 --dist-url=https://electronjs.org/headers
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node apps/client/windows/scripts/friends-dpapi-msvc-smoke.cjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Build Client renderer
         if: steps.scope.outputs.client == 'true'
         run: npm run build
