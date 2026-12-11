@@ -104,6 +104,16 @@ test('unopened Signal packet survives restart; request and withdrawal commit wit
     .readPair(f.local.profileId, f.sender.profileId), null);
   await store.close();
   store = openStore(file, f.local.profileId);
+  assert.deepEqual(await commitFirstContactPacket({ storage: store,
+    localProfileId: f.input.localProfileId, localRoot: f.input.localRoot,
+    localDeviceId: f.input.localDeviceId, senderProfileId: f.input.senderProfileId,
+    senderDeviceId: f.input.senderDeviceId, senderRoot: f.input.senderRoot,
+    requestId: f.requestEventId, expiresAtMs: f.input.expiresAtMs,
+    ciphertext: Buffer.from([1, 7]), requireCurrent: f.input.requireCurrent, now: f.input.now,
+    deferOnOpaqueStage: true,
+    openPacket() { assert.fail('staged withdrawal must block visible request and Signal advance'); },
+  }), { status: 'opaque-stage-pending' });
+  await store.transaction(async tx => assert.equal(await tx.getState('fixture-signal', 'session'), null));
   const bad = mockOpen(f, true);
   await assert.rejects(commitOpaqueWithdrawalPair({ ...f.input, storage: store,
     requestEventId: f.requestEventId, requestCiphertext: Buffer.from([1, 7]), openPacket: bad.openPacket }),

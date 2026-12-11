@@ -91,6 +91,7 @@ async function commitFirstContactPacket({
   storage, localProfileId, localRoot, localDeviceId, senderProfileId, senderDeviceId, senderRoot,
   requestId, expiresAtMs, ciphertext, openPacket, requireCurrent, now = Date.now, policy, maximumRequests, authorizePending,
   returnRoute, temporaryRoom: requestedRoom, peerSignalPublicKey, establishedPacket = false,
+  deferOnOpaqueStage = false,
 }) {
   const temporaryRoom = readTemporaryIncomingRoom(requestedRoom);
   const temporaryScope = temporaryRoom ? firstContactReturnBinding(temporaryRoom) : undefined;
@@ -130,6 +131,17 @@ async function commitFirstContactPacket({
       if (prior) {
         return { status: prior.localDeviceId === localDeviceId && prior.senderDeviceId === senderDeviceId &&
           prior.digest === digest && prior.temporaryScope === temporaryScope ? 'duplicate' : 'packet-conflict' };
+      }
+      // The v2 caller must not publish the request while an unopened control
+      // packet is already staged for this local device. Both writers serialize
+      // on the protected store; whichever commits first defines the order.
+      if (deferOnOpaqueStage) {
+        const staged = await tx.getState('friends-first-contact-v2-stage', localProfileId + '.' + localDeviceId);
+        if (staged !== null) {
+          staged.fill(0);
+          requireLive();
+          return { status: 'opaque-stage-pending' };
+        }
       }
       const snapshot = await pairs.readPairFromTransaction(tx, localProfileId, senderProfileId);
       requireLive();
