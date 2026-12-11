@@ -47,7 +47,7 @@ async function fixture() {
     signature: sign(null, resolution.frame, sender.privateKey).toString('base64url') };
   const withdrawalEventId = createHash('sha256').update(JSON.stringify(withdrawalProof)).digest('hex');
   const preparedCard = preparePrivateContactCard({ profileId: sender.profileId, profileRoot: sender.root,
-    purpose: 'identity-only', routes: [], expiresAtMs: nowMs + 10_000,
+    purpose: 'identity-only', routes: [], expiresAtMs: nowMs + 50_000,
     maxLifetimeMs: 24 * 60 * 60 * 1000, clock: () => nowMs - 1000 });
   assert.equal(preparedCard.status, 'prepared-card');
   const senderCard = { ...preparedCard.card,
@@ -144,6 +144,31 @@ test('unopened Signal packet survives restart; request and withdrawal commit wit
       [f.input.localProfileId, f.input.localDeviceId].join('.')), null);
   });
   await store.close();
+});
+
+test('expired unopened control is removed in the protected request writer before a still-valid request becomes visible', async () => {
+  const f = await fixture();
+  const store = openStore(':memory:', f.local.profileId);
+  try {
+    assert.deepEqual(await stageOpaqueWithdrawal({ ...f.input, storage: store, ciphertext: Buffer.from([2, 8]) }),
+      { status: 'staged' });
+    const opened = mockOpen(f);
+    const result = await commitFirstContactPacket({ storage: store,
+      localProfileId: f.input.localProfileId, localRoot: f.input.localRoot,
+      localDeviceId: f.input.localDeviceId, senderProfileId: f.input.senderProfileId,
+      senderDeviceId: f.input.senderDeviceId, senderRoot: f.input.senderRoot,
+      requestId: f.requestEventId, expiresAtMs: nowMs + 60_000,
+      ciphertext: Buffer.from([1, 7]), requireCurrent: f.input.requireCurrent, now: () => nowMs + 31_000,
+      policy: f.input.policy, maximumRequests: f.input.maximumRequests,
+      deferOnOpaqueStage: true, openPacket: opened.openPacket,
+    });
+    assert.deepEqual(result, { status: 'committed', decision: 'pending' });
+    assert.equal(opened.calls(), 1);
+    assert.equal((await new FriendsPairStore({ storage: store, localProfileId: f.local.profileId })
+      .readPair(f.local.profileId, f.sender.profileId)).pair.requests[0].status, 'pending');
+    await store.transaction(async tx => assert.equal(await tx.getState('friends-first-contact-v2-stage',
+      f.input.localProfileId + '.' + f.input.localDeviceId), null));
+  } finally { await store.close(); }
 });
 
 test('conflicting unopened event cannot overwrite the exact staged ciphertext', async () => {

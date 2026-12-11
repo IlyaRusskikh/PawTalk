@@ -202,4 +202,6 @@ async function commitOpaqueWithdrawalPair({ storage, requestCiphertext, requestE
   } finally { request.fill(0); }
 }
 
-module.exports = { stageOpaqueWithdrawal, commitOpaqueWithdrawalPair };
+// Used only by the opt-in v2 request writer. Invalid protected state is never
+// treated as an expired event or silently discarded.
+module.exports = { stageOpaqueWithdrawal, commitOpaqueWithdrawalPair, readStage };

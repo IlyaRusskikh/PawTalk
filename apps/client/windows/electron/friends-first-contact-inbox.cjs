@@ -138,9 +138,15 @@ async function commitFirstContactPacket({
       if (deferOnOpaqueStage) {
         const staged = await tx.getState('friends-first-contact-v2-stage', localProfileId + '.' + localDeviceId);
         if (staged !== null) {
-          staged.fill(0);
-          requireLive();
-          return { status: 'opaque-stage-pending' };
+          const { readStage } = require('./friends-first-contact-v2-inbox.cjs');
+          const event = readStage(staged);
+          try {
+            const currentMs = requireLive();
+            if (currentMs < event.observedAtMs) return { status: 'clock-rollback' };
+            if (currentMs < event.expiresAtMs) return { status: 'opaque-stage-pending' };
+            await tx.removeState('friends-first-contact-v2-stage', localProfileId + '.' + localDeviceId);
+            requireLive();
+          } finally { event.ciphertext.fill(0); }
         }
       }
       const snapshot = await pairs.readPairFromTransaction(tx, localProfileId, senderProfileId);
