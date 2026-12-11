@@ -5,6 +5,7 @@ import json
 import os
 import secrets
 import stat
+import sys
 from pathlib import Path
 
 from .config import atomic
@@ -60,6 +61,23 @@ def verify_response(request, response, secret):
 
 def read_key(directory):
     path = Path(directory) / KEY_FILE
+    if sys.platform == 'win32':
+        # Windows has no POSIX owner/mode contract. Pin the exact local NTFS
+        # file and every protected Manager ancestor while checking the
+        # System/Administrators/LocalService owner and DACL contract.
+        from .windows_relay_archive_handles import open_windows_relay_evidence
+        try:
+            with open_windows_relay_evidence(directory, (KEY_FILE,)) as stream:
+                raw = stream.read(65)
+        except FileNotFoundError:
+            return None
+        except (OSError, ValueError) as error:
+            raise ValueError('Relay deny policy key unavailable') from error
+        if len(raw) != 64 or any(c not in b'0123456789abcdef' for c in raw):
+            raise ValueError('Invalid Relay deny policy key')
+        key = bytes.fromhex(raw.decode('ascii'))
+        _require_relay_host_secret(key, 'deny policy')
+        return key
     try:
         details = path.lstat()
     except FileNotFoundError:

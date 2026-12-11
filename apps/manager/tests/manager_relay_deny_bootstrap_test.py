@@ -11,6 +11,56 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'apps/manager/linux'))
 from pawtalk_manager import config, controller, relay_deny_policy, relay_deny_policy_bootstrap as bootstrap, release
+from pawtalk_manager import windows_relay_archive_handles
+
+
+@unittest.skipUnless(sys.platform == 'win32', 'requires native NTFS handles')
+class WindowsDenyKeyHandleTests(unittest.TestCase):
+    def setUp(self):
+        self.control = Path(self.enterContext(TemporaryDirectory())).resolve() / 'manager'
+        self.control.mkdir()
+        self.path = self.control / bootstrap.KEY_FILE
+        self.key = bytes(range(32))
+        self.path.write_bytes(self.key.hex().encode('ascii'))
+
+    def test_key_requires_protected_acl_and_exact_pinned_file(self):
+        with self.assertRaisesRegex(ValueError, 'unavailable'):
+            bootstrap.read_key(self.control)
+        with patch.object(windows_relay_archive_handles, '_protected_manager_acl', return_value=True) as acl:
+            self.assertEqual(bootstrap.read_key(self.control), self.key)
+            self.assertEqual(acl.call_count, 2)
+            hardlink = self.path.with_suffix('.hardlink')
+            os.link(self.path, hardlink)
+            with self.assertRaisesRegex(ValueError, 'unavailable'):
+                bootstrap.read_key(self.control)
+
+    def test_missing_and_invalid_key_fail_closed(self):
+        self.path.unlink()
+        with patch.object(windows_relay_archive_handles, '_protected_manager_acl', return_value=True):
+            self.assertIsNone(bootstrap.read_key(self.control))
+            self.path.write_bytes(b'0' * 64)
+            with self.assertRaises(ValueError):
+                bootstrap.read_key(self.control)
+            self.path.write_bytes(self.key.hex().encode('ascii') + b'x')
+            with self.assertRaisesRegex(ValueError, 'Invalid'):
+                bootstrap.read_key(self.control)
+
+    def test_manager_path_alias_is_rejected(self):
+        with patch.object(windows_relay_archive_handles, '_protected_manager_acl', return_value=True):
+            with self.assertRaisesRegex(ValueError, 'unavailable'):
+                bootstrap.read_key(self.control / '..' / 'manager')
+
+    def test_reparse_key_is_rejected(self):
+        target = self.control / 'target.hex'
+        target.write_bytes(self.key.hex().encode('ascii'))
+        self.path.unlink()
+        try:
+            self.path.symlink_to(target)
+        except OSError as error:
+            self.skipTest(f'creating a Windows file reparse point is unavailable: {error.winerror}')
+        with patch.object(windows_relay_archive_handles, '_protected_manager_acl', return_value=True):
+            with self.assertRaisesRegex(ValueError, 'unavailable'):
+                bootstrap.read_key(self.control)
 
 
 class DenyBootstrapTests(unittest.TestCase):
