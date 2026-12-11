@@ -93,6 +93,13 @@ func serveStandaloneRuntime(ctx context.Context, runtime *protectedRuntime, stat
 		defer listener.Close()
 	}
 	var relay *relayMailboxHTTPHandler
+	var releaseRelay func()
+	relayOwned := false
+	defer func() {
+		if releaseRelay != nil && !relayOwned {
+			releaseRelay()
+		}
+	}()
 	if relayOwner == nil {
 		if options.requireRelay {
 			return errRelayHostObservationDenied
@@ -100,16 +107,13 @@ func serveStandaloneRuntime(ctx context.Context, runtime *protectedRuntime, stat
 		stopRelayCheck := startStandaloneRelayAuthorityCheck(ctx, runtime.store)
 		defer stopRelayCheck()
 	} else {
-		var release func()
 		var err error
-		relay, release, err = prepareStandaloneRelayForOwner(ctx, runtime.store, roomDir, relayOwner)
+		relay, releaseRelay, err = prepareStandaloneRelayForOwner(ctx, runtime.store, roomDir, relayOwner)
 		if err != nil {
 			if options.requireRelay {
 				return err
 			}
 			log.Print("DM Relay standalone authority is unavailable.")
-		} else {
-			defer release()
 		}
 	}
 	media, err := startStandaloneMediaInDirectory(ctx, state, options.mediaTempDirectory)
@@ -128,7 +132,24 @@ func serveStandaloneRuntime(ctx context.Context, runtime *protectedRuntime, stat
 	}
 	stopWorkers := runtime.startWorkers(ctx, cfg)
 	defer stopWorkers()
-	server := standaloneHTTPServer(protectedStandaloneHTTPHandler(runtime, cfg, target, relay), certificate)
+	community := runtime.handlerWithVoice(cfg, target)
+	lifecycle := newRelayLifecycleHTTP(community)
+	if relay != nil {
+		if !lifecycle.installPrepared(protectedStandaloneHTTPHandlerWithCommunity(runtime, community, relay), releaseRelay) {
+			return errRelayHostObservationDenied
+		}
+		relayOwned = true
+	}
+	defer func() {
+		// Attachment handlers have their own bounded two-minute deadline. If
+		// one outlives that bound, keep its generation closed and unreleased.
+		closing, cancel := context.WithTimeout(context.Background(), relayAttachmentHTTPTimeout+5*time.Second)
+		defer cancel()
+		if err := lifecycle.drain(closing); err != nil {
+			log.Printf("DM Relay shutdown drain did not complete: %v", err)
+		}
+	}()
+	server := standaloneHTTPServer(lifecycle, certificate)
 	if listener != nil {
 		return serveStandaloneTLSListener(ctx, server, "PawTalk protected API 3 ready.", media.done, listener)
 	}
@@ -136,7 +157,10 @@ func serveStandaloneRuntime(ctx context.Context, runtime *protectedRuntime, stat
 }
 
 func protectedStandaloneHTTPHandler(runtime *protectedRuntime, cfg config, target *url.URL, relay *relayMailboxHTTPHandler) http.Handler {
-	community := runtime.handlerWithVoice(cfg, target)
+	return protectedStandaloneHTTPHandlerWithCommunity(runtime, runtime.handlerWithVoice(cfg, target), relay)
+}
+
+func protectedStandaloneHTTPHandlerWithCommunity(runtime *protectedRuntime, community http.Handler, relay *relayMailboxHTTPHandler) http.Handler {
 	if relay == nil {
 		return community
 	}

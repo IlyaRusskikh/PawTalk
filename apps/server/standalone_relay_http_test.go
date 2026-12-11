@@ -45,12 +45,14 @@ func TestProtectedStandaloneRelaySharesRoomWriterAndKeepsCommunityRoutes(t *test
 	tests := []struct {
 		name            string
 		inject          bool
+		lifecycle       bool
 		authorityStore  *membershipStore
 		sessionStore    *membershipStore
 		wantMailboxCode int
 	}{
 		{name: "normal startup", wantMailboxCode: http.StatusNotFound},
 		{name: "same writer and fence", inject: true, authorityStore: store, sessionStore: store, wantMailboxCode: http.StatusForbidden},
+		{name: "lifecycle same writer and fence", inject: true, lifecycle: true, authorityStore: store, sessionStore: store, wantMailboxCode: http.StatusForbidden},
 		{name: "foreign authority database", inject: true, authorityStore: otherStore, sessionStore: store, wantMailboxCode: http.StatusNotFound},
 		{name: "foreign session writer", inject: true, authorityStore: store, sessionStore: otherStore, wantMailboxCode: http.StatusNotFound},
 		{name: "split authority fence", inject: true, authorityStore: store, sessionStore: splitFence, wantMailboxCode: http.StatusNotFound},
@@ -64,7 +66,16 @@ func TestProtectedStandaloneRelaySharesRoomWriterAndKeepsCommunityRoutes(t *test
 					runtime:   &relaySessionRuntime{store: test.sessionStore},
 				}}, 1).(*relayMailboxHTTPHandler)
 			}
-			handler := protectedStandaloneHTTPHandler(runtime, cfg, target, relay)
+			var handler http.Handler = protectedStandaloneHTTPHandler(runtime, cfg, target, relay)
+			if test.lifecycle {
+				community := runtime.handlerWithVoice(cfg, target)
+				live := newRelayLifecycleHTTP(community)
+				if !live.installPrepared(protectedStandaloneHTTPHandlerWithCommunity(runtime, community, relay), func() {}) {
+					t.Fatal("qualified fixture Relay was not installed")
+				}
+				t.Cleanup(func() { _ = live.drain(context.Background()) })
+				handler = live
+			}
 			settings := standaloneHTTPServer(handler, certificate)
 			server := httptest.NewUnstartedServer(handler)
 			server.TLS = settings.TLSConfig
