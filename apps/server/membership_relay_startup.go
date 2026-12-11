@@ -149,7 +149,9 @@ func startStandaloneRelayAuthorityCheck(ctx context.Context, store *membershipSt
 		defer retry.Stop()
 		for checkCtx.Err() == nil {
 			if err := verifyConfiguredStandaloneRelayAuthority(checkCtx, store, binding, operation); err == nil {
-				log.Print("DM Relay startup authority verified.")
+				// This diagnostic runs only when standalone has no compiled Relay
+				// owner. A matching Host head is not permission to serve a mailbox.
+				log.Print("DM Relay Host authority head verified; Relay remains unavailable without a qualified launch owner.")
 				return
 			}
 			select {

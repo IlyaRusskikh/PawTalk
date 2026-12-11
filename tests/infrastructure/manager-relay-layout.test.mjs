@@ -1,12 +1,41 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { access, copyFile, mkdtemp, rm, unlink } from 'node:fs/promises';
+import { access, copyFile, mkdtemp, readdir, rm, unlink } from 'node:fs/promises';
 import { execFileSync } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
 import { stageManagerSource } from '../../tooling/build/manager-layout.mjs';
 
 const root = path.resolve(import.meta.dirname, '../..');
+
+test('Windows installer bootstrap stages the complete EAR-09 Host modules without changing the legacy tar layout', async () => {
+  const destination = await mkdtemp(path.join(os.tmpdir(), 'pawtalk-manager-windows-layout-'));
+  try {
+    const installed = path.join(destination, 'bootstrap');
+    const legacy = path.join(destination, 'legacy');
+    await stageManagerSource(root, installed, { windowsBootstrap: true });
+    await stageManagerSource(root, legacy);
+    const modules = new Set((await readdir(path.join(installed, 'manager/pawtalk_manager')))
+      .filter(name => name.endsWith('.py')));
+    const legacyModules = new Set((await readdir(path.join(legacy, 'manager/pawtalk_manager')))
+      .filter(name => name.endsWith('.py')));
+    for (const name of [
+      'relay_deny_policy.py', 'relay_deny_policy_reset.py', 'relay_deny_policy_commit.py',
+      'relay_deny_policy_bootstrap.py',
+    ]) {
+      assert.ok(modules.has(name), `installed Windows bootstrap lacks ${name}`);
+      assert.ok(!legacyModules.has(name), `legacy transitional tar unexpectedly contains ${name}`);
+    }
+    assert.ok(modules.has('windows_relay_recovery.py'));
+    assert.ok(!legacyModules.has('windows_relay_recovery.py'));
+    assert.ok(!modules.has('relay_checkpoint_operator.py'), 'Linux-only operator leaked into Windows bootstrap');
+    assert.equal(modules.size, 11 + 13 + 4);
+  } finally {
+    assert.equal(path.dirname(destination), path.resolve(os.tmpdir()));
+    assert.ok(path.basename(destination).startsWith('pawtalk-manager-windows-layout-'));
+    await rm(destination, { recursive: true, force: true });
+  }
+});
 
 test('expanded Linux Manager layout includes the stopped deny bootstrap worker contract', async () => {
   const destination = await mkdtemp(path.join(os.tmpdir(), 'pawtalk-manager-relay-layout-'));

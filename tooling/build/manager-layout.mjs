@@ -21,9 +21,15 @@ const sharedRelayModules = [
 ];
 const windowsRelayModules = [...sharedRelayModules, 'relay_status', 'windows_relay_archive_handles', 'windows_relay_checkpoint',
   'windows_relay_pair_export', 'windows_relay_recovery'];
+// The installed Windows bootstrap is replaced by a signed installer, not by
+// the legacy protocol 1 tar updater. Stage the complete Host deny-policy
+// implementation without selecting an installed Relay launch policy.
+const windowsDenyPolicyModules = ['relay_deny_policy', 'relay_deny_policy_reset', 'relay_deny_policy_commit',
+  'relay_deny_policy_bootstrap'];
 const windowsBootstrapFiles = {
   ...managerSourceFiles,
-  ...Object.fromEntries(windowsRelayModules.map(name => ['manager/pawtalk_manager/' + name + '.py', 'apps/manager/linux/pawtalk_manager/' + name + '.py'])),
+  ...Object.fromEntries([...windowsRelayModules, ...windowsDenyPolicyModules].map(name =>
+    ['manager/pawtalk_manager/' + name + '.py', 'apps/manager/linux/pawtalk_manager/' + name + '.py'])),
 };
 
 const linuxRelayBundleFiles = {
