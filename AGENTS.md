@@ -14,9 +14,11 @@ before broad search; verify descriptive docs against code.
   For significant changes, record the affected behavior and obtain independent
   review. Follow [autonomous development](agents/rules/autonomous-development.md)
   for coordination, checkpoints, owner decisions and external consultation.
-- Work in branches from current main; never commit directly to main. Start new
-  branches as `rename-me-before-pr` and rename them to match the final diff before
-  opening a PR. Follow [Git/development rules](agents/rules/development.md).
+- Work in branches from current main; never commit directly to main. Parallel
+  task branches for an active integration branch may start from its current HEAD
+  and must be integrated and removed as described below. Start new branches as
+  `rename-me-before-pr` and rename them to match the final diff before opening
+  a PR. Follow [Git/development rules](agents/rules/development.md).
   Working-branch pushes are allowed within the task after final checks. Merge,
   tag and publication each need separate explicit owner permission. Default
   merge is squash, then delete branch.

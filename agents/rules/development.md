@@ -2,8 +2,10 @@
 
 ## Git and approval boundaries
 
-Fetch current `main`, inspect status, preserve unrelated user work. All edits use
-working branches from main; direct main commits and force pushes to main are forbidden.
+Fetch current `main`, inspect status, preserve unrelated user work. Primary edits
+use working branches from main; direct main commits and force pushes to main are
+forbidden. Disposable parallel task branches for an active integration working
+branch may start from its current HEAD and must be folded back into that branch.
 Start each new branch as `rename-me-before-pr`. If the name is already in use,
 add a numeric suffix, starting with `rename-me-before-pr-2`. Before opening a PR,
 review the final diff and rename the branch to describe the changes it contains.
