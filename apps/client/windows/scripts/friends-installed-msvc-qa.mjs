@@ -1,0 +1,170 @@
+import assert from 'node:assert/strict';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
+import { cp, mkdir, readFile, stat, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+
+// Manual, unpublished Windows qualification. The stock installer and its
+// production dependency manifest are never modified by this script.
+assert.equal(process.platform, 'win32', 'Windows MSVC qualification only');
+const root = path.resolve(import.meta.dirname, '../../../..');
+const work = path.join(os.tmpdir(), 'pawtalk-friends-installed-' + randomUUID().replaceAll('-', ''));
+const project = path.join(work, 'project');
+const output = path.join(work, 'output');
+const installed = path.join(work, 'installed');
+const run = (file, args, cwd = root) => execFileSync(file, args, {
+  cwd, stdio: 'pipe', encoding: 'utf8', maxBuffer: 16 * 1024 * 1024,
+});
+const digest = async file => createHash('sha256').update(await readFile(file)).digest('hex');
+const sourceHead = run('git', ['rev-parse', 'HEAD']).trim();
+assert.match(sourceHead, /^[a-f0-9]{40}$/);
+const selected = ['apps/client/windows/src', 'apps/client/windows/electron',
+  'apps/client/windows/assets', 'apps/client/windows/public', 'apps/client/windows/vite.config.ts',
+  'shared', 'vite.config.ts', 'package.json', 'THIRD_PARTY_NOTICES.md', 'licenses',
+  'LICENSE', 'apps/server/internal/access/catalog.json'];
+assert.equal(run('git', ['diff', '--name-only', 'HEAD', '--', ...selected]).trim(), '',
+  'QA source inputs must match HEAD');
+
+const native = {
+  ordinary: path.join(root, 'apps/client/windows/native/build/Release/pawtalk.node'),
+  dpapi: path.join(root, 'apps/client/windows/native/friends-protection/build/Release/pawtalk_friends_dpapi.node'),
+  storage: path.join(root, 'apps/client/windows/native/dm-storage/build/Release/pawtalk_dm_storage.node'),
+};
+for (const file of Object.values(native)) assert.ok((await stat(file)).size > 0, `Missing ${file}`);
+const server = path.join(root, 'resources/server');
+assert.ok((await stat(path.join(server, 'bundled-server.json'))).size > 0);
+await mkdir(project, { recursive: true });
+const archive = path.join(work, 'source.tar');
+run('git', ['archive', '-o', archive, sourceHead, ...selected]);
+run('tar.exe', ['-xf', archive, '-C', project]);
+run('cmd.exe', ['/d', '/s', '/c', 'npm run build']);
+assert.equal(run('git', ['diff', '--name-only', 'HEAD', '--', ...selected]).trim(), '',
+  'QA inputs changed during renderer build');
+await cp(path.join(root, 'apps/client/windows/dist'), path.join(project, 'apps/client/windows/dist'),
+  { recursive: true });
+await cp(path.join(root, 'node_modules'), path.join(project, 'node_modules'), { recursive: true });
+
+const signalPackages = [
+  ['@signalapp/libsignal-client',
+    'sha512-MMpZQi0shs7xEdMOgFjyJDDJZKxilE5S27RdRbT0QCxstbgScLj3l4k4bTFB+u3JKwLH/MI949DV7MyWP2TiYQ=='],
+  ['@signalapp/libsignal-client-win32',
+    'sha512-NiT+b41kBb7D8V/mRWaoKD+KZk8MSdE7Lt16ovWs16//Xmv2C8kJbRig3yaCfj2qar/PzE+UEnYUpBzHCu+Saw=='],
+];
+for (const [name, integrity] of signalPackages) {
+  const [pack] = JSON.parse(run('cmd.exe', ['/d', '/s', '/c',
+    `npm pack ${name}@0.108.7 --json --pack-destination .`], work));
+  assert.equal(pack.integrity, integrity, `${name} tarball changed`);
+  const destination = path.join(project, 'node_modules', ...name.split('/'));
+  await assert.rejects(stat(destination), { code: 'ENOENT' },
+    `${name} must not be inherited from the stock dependency tree`);
+  await mkdir(destination, { recursive: true });
+  run('tar.exe', ['-xzf', path.join(work, pack.filename), '-C', destination,
+    '--strip-components=1']);
+  assert.equal(JSON.parse(await readFile(path.join(destination, 'package.json'), 'utf8')).version, '0.108.7');
+}
+const signal = path.join(project, 'node_modules/@signalapp/libsignal-client-win32/prebuilds/win32-x64',
+  '@signalapp+libsignal-client.node');
+assert.equal(await digest(signal), '674b1d4c9b8c2b89d6fe4d0d59be520c37145e99421be10b7ada070b5fd728b3');
+
+const currentManifest = JSON.parse(await readFile(path.join(root, 'package.json'), 'utf8'));
+await writeFile(path.join(project, 'package.json'), JSON.stringify({
+  name: 'pawtalk-friends-installed-qa', productName: 'PawTalk Friends Installed QA',
+  version: '0.0.1', private: true, type: 'module', license: 'AGPL-3.0-only',
+  main: 'apps/client/windows/electron/main.cjs',
+  dependencies: { ...currentManifest.dependencies,
+    '@signalapp/libsignal-client': '0.108.7', '@signalapp/libsignal-client-win32': '0.108.7' },
+}, null, 2));
+const resources = path.join(project, 'qa-resources');
+await mkdir(resources);
+await cp(server, path.join(resources, 'server'), { recursive: true });
+await cp(native.ordinary, path.join(resources, 'pawtalk.node'));
+await cp(native.dpapi, path.join(resources, 'pawtalk_friends_dpapi.node'));
+await cp(native.storage, path.join(resources, 'pawtalk_dm_storage.node'));
+await cp(path.join(root, 'apps/client/windows/scripts/check-selfhost.ps1'),
+  path.join(resources, 'check-selfhost.ps1'));
+await cp(path.join(root, 'apps/client/windows/scripts/install-update.ps1'),
+  path.join(resources, 'install-update.ps1'));
+const config = {
+  appId: 'local.pawtalk.friends.installed.qa', productName: 'PawTalk Friends Installed QA',
+  electronVersion: '45.2.1', electronDist: path.join(root, 'node_modules/electron/dist'),
+  directories: { output },
+  files: ['apps/client/windows/dist/**/*', 'apps/client/windows/electron/**/*',
+    'apps/server/internal/access/catalog.json', 'apps/client/windows/assets/**/*', 'shared/**/*',
+    'package.json', 'LICENSE', 'THIRD_PARTY_NOTICES.md', 'licenses/**/*'],
+  extraResources: [
+    ['pawtalk.node', 'pawtalk.node'], ['pawtalk_friends_dpapi.node', 'pawtalk_friends_dpapi.node'],
+    ['pawtalk_dm_storage.node', 'pawtalk_dm_storage.node'], ['server', 'server'],
+    ['check-selfhost.ps1', 'diagnostics/check-selfhost.ps1'],
+    ['install-update.ps1', 'updates/install-update.ps1'],
+  ].map(([from, to]) => ({ from: 'qa-resources/' + from, to })),
+  asar: true, asarUnpack: ['**/*.node'], npmRebuild: false,
+  win: { target: 'nsis', icon: path.join(root, 'apps/client/windows/assets/pawtalk.ico'),
+    signAndEditExecutable: false, signExecutable: false },
+  nsis: { oneClick: false, allowToChangeInstallationDirectory: true,
+    deleteAppDataOnUninstall: false, perMachine: false },
+};
+const builder = path.join(work, 'builder.cjs');
+await writeFile(builder, 'module.exports = ' + JSON.stringify(config, null, 2) + ';\n');
+run(process.execPath, [path.join(root, 'node_modules/electron-builder/cli.js'),
+  '--projectDir', project, '--config', builder, '--win', 'nsis', '--x64', '--publish', 'never']);
+const installer = path.join(output, 'PawTalk Friends Installed QA Setup 0.0.1.exe');
+assert.ok((await stat(installer)).size > 0);
+const installResult = spawnSync(installer, ['/S', `/D=${installed}`], {
+  cwd: work, windowsHide: true, timeout: 120000, encoding: 'utf8', maxBuffer: 1024 * 1024,
+});
+if (installResult.error) throw installResult.error;
+assert.equal(installResult.status, 0, `QA NSIS install failed: ${installResult.stderr}`);
+const exe = path.join(installed, 'PawTalk Friends Installed QA.exe');
+assert.ok((await stat(exe)).size > 0, 'QA application was not installed');
+const installedResources = path.join(installed, 'resources');
+const hashes = {
+  ordinary: await digest(native.ordinary), dpapi: await digest(native.dpapi),
+  storage: await digest(native.storage), signal: await digest(signal),
+};
+for (const [name, file] of [
+  ['ordinary', 'pawtalk.node'], ['dpapi', 'pawtalk_friends_dpapi.node'],
+  ['storage', 'pawtalk_dm_storage.node'],
+]) assert.equal(await digest(path.join(installedResources, file)), hashes[name]);
+const installedSignal = path.join(installedResources, 'app.asar.unpacked', 'node_modules', '@signalapp',
+  'libsignal-client-win32', 'prebuilds', 'win32-x64', '@signalapp+libsignal-client.node');
+assert.equal(await digest(installedSignal), hashes.signal);
+const probe = `
+  const assert = require('node:assert/strict');
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const path = require('node:path');
+  const native = require(process.argv[1]);
+  const storage = require(process.argv[2]);
+  const signal = require(process.argv[3]);
+  assert.ok(Object.keys(signal).length > 0);
+  const scope = Buffer.alloc(32, 3);
+  const input = Buffer.from('qa synthetic DPAPI check');
+  const sealed = native.protect(input, scope);
+  assert.deepEqual(native.unprotect(sealed, scope), input);
+  assert.throws(() => native.unprotect(sealed, Buffer.alloc(32, 4)));
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'pawtalk-qa-db-'));
+  try {
+    const db = path.join(scratch, 'test.db');
+    const key = Buffer.alloc(32, 5);
+    storage.open(db, key, 'initialize').close();
+    storage.open(db, key, 'verify').close();
+    assert.throws(() => storage.open(db, Buffer.alloc(32, 6), 'verify'));
+    key.fill(0);
+  } finally { fs.rmSync(scratch, {recursive:true}); }
+  process.stdout.write(JSON.stringify({electron:process.versions.electron, qa:true})+'\\n');
+`;
+const probeResult = spawnSync(exe, ['-e', probe,
+  path.join(installedResources, 'pawtalk_friends_dpapi.node'),
+  path.join(installedResources, 'pawtalk_dm_storage.node'), installedSignal], {
+  cwd: installed, env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+  windowsHide: true, timeout: 60000, encoding: 'utf8', maxBuffer: 1024 * 1024,
+});
+if (probeResult.error) throw probeResult.error;
+assert.equal(probeResult.status, 0, `Installed QA Electron failed: ${probeResult.stderr}`);
+assert.deepEqual(JSON.parse(probeResult.stdout.trim()), { electron: '45.2.1', qa: true });
+const report = { result: 'INSTALLED_QA_NATIVE_PASS', sourceHead, electron: '45.2.1',
+  installerSha256: await digest(installer), nativeSha256: hashes,
+  work, installed, noProductionActivation: true };
+await writeFile(path.join(work, 'manifest.json'), JSON.stringify(report, null, 2) + '\n');
+console.log(JSON.stringify(report));

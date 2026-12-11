@@ -406,6 +406,14 @@ jobs:
       - name: Verify packaged Client, shared core and receipt
         if: steps.scope.outputs.client == 'true'
         run: node apps/client/windows/scripts/packaged-smoke.mjs
+      - name: Qualify isolated installed Friends QA Client with MSVC modules
+        if: github.event_name == 'workflow_dispatch' && inputs.component == 'client'
+        timeout-minutes: 35
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ELECTRON_BUILDER_CACHE: ${{ runner.temp }}\electron-builder-cache
+          ELECTRON_BUILDER_BINARIES_MIRROR: https://npmmirror.com/mirrors/electron-builder-binaries/
+        run: node apps/client/windows/scripts/friends-installed-msvc-qa.mjs
       - name: Prepare release files
         if: steps.scope.outputs.client == 'true'
         shell: pwsh
