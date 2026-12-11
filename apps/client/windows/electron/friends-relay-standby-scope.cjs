@@ -63,7 +63,8 @@ async function acquireFriendsRelayStandby({ storage, profileId, deviceId, peerId
     route: anchor.primary, selectionRevision: anchor.primaryRevision, pairRevision: anchor.pairRevision,
     friendSinceMs: anchor.friendSinceMs });
   return Object.freeze({ binding, proof: anchor.proof, anchor, expiresAtMs, signal: lifetime,
-    carrier: Object.freeze({ context, pin: anchor.pin, peerDevice: identity.peerDevice, peerDeviceCount: identity.peerDeviceCount }),
+    carrier: Object.freeze({ context, pin: anchor.pin, localRosterHead: anchor.localRosterHead,
+      peerDevice: identity.peerDevice, peerDeviceCount: identity.peerDeviceCount }),
     withCurrent, withAuthority, verify });
 }
 

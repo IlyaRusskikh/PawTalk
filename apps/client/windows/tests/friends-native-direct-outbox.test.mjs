@@ -18,6 +18,7 @@ import pendingText from '../electron/friends-pending-text.cjs';
 import ownSharedUnpinJobs from '../electron/friends-own-shared-unpin-jobs.cjs';
 import acceptedEpisode from '../electron/friends-accepted-episode.cjs';
 import sharedPinState from '../electron/dm-shared-pin-state.cjs';
+import standbyPacket from '../electron/dm-standby-packet.cjs';
 import { temporarySiblingSignalState } from '../electron/friends-temporary-sibling-signal.cjs';
 
 const { createNativeFriendsDirectOutbox, readTemporaryTextPacketBindingFromTransaction } = directOutbox;
@@ -27,6 +28,7 @@ const { FriendsPairStore } = pairStore;
 const { friendsProfileIdForRoot } = identity;
 const { provisionDMSignalIdentity } = binding;
 const { DMTransactionalState } = transactional;
+const { readStandbyPacketDigest } = standbyPacket;
 const id = value => value.repeat(64);
 const profileId = id('1');
 const localDeviceId = id('2');
@@ -61,7 +63,7 @@ class Record {
 }
 
 async function fixture(t, { withSession = true, packetType = 2, expiresAtMs = baseTime + 40_000, multi = false, missingSiblingSession = false,
-  fileRecovery = false, native, temporary = false, sharedPin = false } = {}) {
+  fileRecovery = false, native, temporary = false, sharedPin = false, standby = false } = {}) {
   let saved = new Map();
   let pending;
   let failUnpinWrite = false;
@@ -150,8 +152,9 @@ async function fixture(t, { withSession = true, packetType = 2, expiresAtMs = ba
       } else {
         const temporaryPacket = temporary && !state.retrying;
         const temporaryBinding = multi ? guardedSet.targets.find(item => item.peerDeviceId === target) : state;
-        assert.deepEqual(decoded, { version: temporaryPacket ? 4 : 1, kind: 'text', ...address, recipientDeviceId: target,
+        assert.deepEqual(decoded, { version: temporaryPacket ? 4 : standby ? 3 : 1, kind: 'text', ...address, recipientDeviceId: target,
           envelopeId: multi || state.retrying ? decoded.envelopeId : messageId, messageId, text: 'обычный текст',
+          ...(standby && { standbyDigest: state.routeBinding.digest }),
           ...(temporaryPacket && { temporaryWireDigest: temporaryTextWireDigest(temporaryBinding) }) });
       }
       await sessions.saveSession(remote, new Record(Buffer.of(8)));
@@ -214,6 +217,17 @@ async function fixture(t, { withSession = true, packetType = 2, expiresAtMs = ba
     guarded, guardedSet,
     encryptions: () => api.signalEncrypt.mock.callCount() };
 }
+
+test('one-pair standby writer binds B digest under the already held roster gate', async t => {
+  const f = await fixture(t, { standby: true });
+  const { stageStandby } = createNativeFriendsDirectOutbox({ ...f.deps, enableStandbyText: true });
+  const result = await f.guarded({}, scope => stageStandby({ store: f.store, profileId, peerId, messageId,
+    friendSinceMs, text: 'обычный текст' }, { ...scope, route: relayRoute, targets: [scope.targets[0]] }));
+  assert.equal(result.status, 'staged');
+  assert.equal(f.encryptions(), 1);
+  assert(await f.read());
+  assert.equal(await f.db.transaction(tx => readStandbyPacketDigest(tx, address)), f.state.routeBinding.digest);
+});
 
 async function announceRecoveryFixture(f) {
   const { messageId, manifestDigest } = recoverySource;

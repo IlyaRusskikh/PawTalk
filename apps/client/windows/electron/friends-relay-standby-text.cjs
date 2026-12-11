@@ -5,6 +5,7 @@ const { createNativeFriendsDirectInbox } = require('./friends-native-direct-inbo
 const { createNativeFriendsDirectOutbox } = require('./friends-native-direct-outbox.cjs');
 const { processRelayInboxPage, submitStagedRelayDMText } = require('./dm-relay-delivery.cjs');
 const { sameProposalRoute } = require('./dm-relay-route-proposal.cjs');
+const { stageExactStandbyAudience } = require('./friends-standby-exact-audience.cjs');
 
 const unavailable = Object.freeze({ status: 'unavailable' });
 const validId = value => typeof value === 'string' && value.length === 64 && !/[^0-9a-f]/.test(value);
@@ -13,9 +14,11 @@ const refreshAnchorsMs = 5_000;
 
 // Qualified peers explicitly opt into the B-bound encrypted text frame. This
 // provider has no primary selection write or ordinary outbox fallback.
-function createFriendsRelayStandbyText({ candidateConsent, api, devices, textTTL, supportsPeer, prepareCapability, clock = Date.now }) {
+function createFriendsRelayStandbyText({ candidateConsent, api, devices, textTTL, supportsPeer, prepareCapability,
+  withTextRecipients, clock = Date.now }) {
   if ([candidateConsent?.withActiveMailbox, candidateConsent?.withActiveScope, candidateConsent?.listAnchors, supportsPeer]
-      .some(method => typeof method !== 'function') || (prepareCapability !== undefined && typeof prepareCapability !== 'function')) {
+      .some(method => typeof method !== 'function') || (prepareCapability !== undefined && typeof prepareCapability !== 'function') ||
+      (withTextRecipients !== undefined && typeof withTextRecipients !== 'function')) {
     throw new TypeError('Trusted standby text inputs required');
   }
 
@@ -105,6 +108,20 @@ function createFriendsRelayStandbyText({ candidateConsent, api, devices, textTTL
         typeof input.text !== 'string' || !input.text.length) return unavailable;
     return await withLease({ ...input, storage, deviceId: target.localDeviceId, peerDeviceId: target.deviceId,
       route: target.route, expectedDigest: target.digest }, lease => stageText({ ...input, storage }, lease),
+    { singleRecipient: true, localOnly: true }) ?? unavailable;
+  }
+
+  // Internal prerequisite only. No UI/IPC auto-route entry point calls this.
+  // B's local capability is acquired before the ordinary roster gate. The
+  // writer below uses the already-held A roster gate and rechecks both A and
+  // B in its transaction, without reentering B's checkpoint gate.
+  async function stageExactNewText(input, target) {
+    const storage = input?.storage ?? input?.store;
+    if (!prepareCapability || !withTextRecipients || !target?.route || !validId(target.digest) ||
+        !validId(target.deviceId) || !validId(target.localDeviceId)) return unavailable;
+    return await withLease({ ...input, storage, deviceId: target.localDeviceId, peerDeviceId: target.deviceId,
+      route: target.route, expectedDigest: target.digest }, lease => stageExactStandbyAudience({ ...input, storage }, lease,
+      withTextRecipients, (request, scope) => outbox(lease).stageStandby(request, scope)),
     { singleRecipient: true, localOnly: true }) ?? unavailable;
   }
 
@@ -236,7 +253,8 @@ function createFriendsRelayStandbyText({ candidateConsent, api, devices, textTTL
     return stop;
   }
 
-  return Object.freeze({ listSendTarget, stage, resolveOutboxRoute, send, receive, subscribeRoutes });
+  return Object.freeze({ listSendTarget, stage, ...(withTextRecipients && { stageExactNewText }),
+    resolveOutboxRoute, send, receive, subscribeRoutes });
 }
 
 module.exports = { createFriendsRelayStandbyText };
