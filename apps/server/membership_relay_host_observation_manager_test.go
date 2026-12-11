@@ -45,11 +45,19 @@ import sys
 from unittest.mock import patch
 
 sys.path.insert(0, sys.argv[1])
-from pawtalk_manager import controller, release
+from pawtalk_manager import controller, platforms, release
 from pawtalk_manager.config import save
+from types import SimpleNamespace
 
 fixture = json.load(sys.stdin)
 manager = controller.Controller(Path(sys.argv[2]))
+fixture_root = manager.root.resolve()
+def fixture_host(operation, path):
+    # This child tests Manager authority state, not the installed ACL broker.
+    # Permit only the expected secure-tree call inside its isolated temp root.
+    if operation != 'secure-tree' or not Path(path).resolve().is_relative_to(fixture_root):
+        raise AssertionError('unexpected host operation or path in Manager fixture')
+    return SimpleNamespace(returncode=0)
 scope = fixture['binding']
 phase = fixture['phase']
 digest = 'sha256:' + 'a' * 64
@@ -57,6 +65,7 @@ windows = 'b' * 64
 authority = manager.relay_recovery
 
 with patch.object(controller, 'admin', return_value=True), patch.object(
+        platforms, 'host', side_effect=fixture_host), patch.object(
         release, 'RELAY_RECOVERY_ARTIFACTS', {'compose': {digest: 2}, 'windows': {windows: 2}}):
     if phase in ('clean', 'pending', 'advanced', 'provision', 'genesis-provision'):
         manager.directory.mkdir(parents=True, exist_ok=True)

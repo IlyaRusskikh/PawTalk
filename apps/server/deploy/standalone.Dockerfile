@@ -1,6 +1,9 @@
+FROM --platform=$BUILDPLATFORM livekit/livekit-server:v1.13.11 AS media-test
+
 FROM --platform=$BUILDPLATFORM golang:1.27.4-alpine AS build
 WORKDIR /src
 COPY apps/server/ ./
+COPY --from=media-test /livekit-server /livekit-server
 # Two cross-component wire tests read Client golden vectors. Keep these
 # test-only inputs in the builder; the runtime image receives only /out/pawtalk.
 COPY apps/client/windows/tests/friends-permanent-own-device-pair.golden.json \
