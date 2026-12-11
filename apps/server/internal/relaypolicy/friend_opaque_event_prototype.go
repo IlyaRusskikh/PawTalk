@@ -58,6 +58,7 @@ type OpaqueFriendRecord struct {
 	CiphertextBytes                                          int64
 	ExpiresAt                                                time.Time
 	Sequence                                                 uint64
+	Acknowledged                                             bool
 }
 
 // InstallOpaqueFriendPrototypeSchema is called only by isolated QA. A future
@@ -81,6 +82,7 @@ func InstallOpaqueFriendPrototypeSchema(ctx context.Context, tx *sql.Tx) error {
 			recipient_id TEXT NOT NULL, recipient_device_id TEXT NOT NULL,
 			ciphertext_digest BLOB NOT NULL, ciphertext_bytes INTEGER NOT NULL,
 			expires_at_ms INTEGER NOT NULL, broker_sequence INTEGER NOT NULL DEFAULT 0,
+			acknowledged INTEGER NOT NULL DEFAULT 0 CHECK (acknowledged IN (0,1)),
 			PRIMARY KEY (relay_id, generation_id, event_id),
 			FOREIGN KEY (relay_id, generation_id, secret_digest)
 				REFERENCES relay_friend_opaque_capabilities (relay_id, generation_id, secret_digest),
@@ -155,21 +157,24 @@ func readOpaqueFriendRecord(ctx context.Context, tx *sql.Tx, scope FriendCodeSco
 	eventID string) (OpaqueFriendRecord, error) {
 	var row OpaqueFriendRecord
 	var digest, secret []byte
-	var expiresMS, sequence int64
+	var expiresMS, sequence, acknowledged int64
 	err := tx.QueryRowContext(ctx, `SELECT sender_id,sender_device_id,recipient_id,recipient_device_id,
-		secret_digest,ciphertext_digest,ciphertext_bytes,expires_at_ms,broker_sequence
+		secret_digest,ciphertext_digest,ciphertext_bytes,expires_at_ms,broker_sequence,acknowledged
 		FROM relay_friend_opaque_events WHERE relay_id=? AND generation_id=? AND event_id=?`,
 		scope.RelayID, scope.GenerationID, eventID).Scan(&row.SenderID, &row.SenderDeviceID,
-		&row.RecipientID, &row.RecipientDeviceID, &secret, &digest, &row.CiphertextBytes, &expiresMS, &sequence)
+		&row.RecipientID, &row.RecipientDeviceID, &secret, &digest, &row.CiphertextBytes, &expiresMS, &sequence,
+		&acknowledged)
 	if err != nil {
 		return row, err
 	}
-	if len(secret) != 32 || len(digest) != 32 || sequence < 0 || row.CiphertextBytes <= 0 {
+	if len(secret) != 32 || len(digest) != 32 || sequence < 0 || row.CiphertextBytes <= 0 ||
+		(acknowledged != 0 && acknowledged != 1) {
 		return OpaqueFriendRecord{}, ErrOpaqueFriendJournal
 	}
 	copy(row.Digest[:], digest)
 	row.CapabilityDigest = hex.EncodeToString(secret)
 	row.EventID, row.ExpiresAt, row.Sequence = eventID, time.UnixMilli(expiresMS), uint64(sequence)
+	row.Acknowledged = acknowledged == 1
 	return row, nil
 }
 
