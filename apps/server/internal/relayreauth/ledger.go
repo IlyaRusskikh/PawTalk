@@ -205,14 +205,17 @@ func sameTerms(a, b Terms) bool { return a == b }
 // operation IDs remain tombstones; the cap never recycles them. The caller must
 // verify the protected predecessor and current authority in this transaction.
 // A historical retry returns its old status, not new route authority.
-func Create(ctx context.Context, tx *sql.Tx, t Terms, maxRows int,
+func Create(ctx context.Context, tx *sql.Tx, t Terms, nowMS int64, maxRows int,
 	validate func(context.Context, *sql.Tx, Terms) error) (State, error) {
-	if tx == nil || !t.valid() || maxRows <= 0 || validate == nil {
+	if tx == nil || !t.valid() || nowMS <= 0 || maxRows <= 0 || validate == nil {
 		return State{}, ErrDenied
 	}
 	prior, err := Load(ctx, tx, t)
 	if err == nil {
 		if sameTerms(prior.Terms, t) {
+			if prior.Status == "pending" && nowMS >= t.ChallengeExpiresAtMS {
+				return State{}, ErrDenied
+			}
 			return prior, nil
 		}
 		return State{}, ErrDenied
@@ -220,19 +223,23 @@ func Create(ctx context.Context, tx *sql.Tx, t Terms, maxRows int,
 	if !errors.Is(err, sql.ErrNoRows) {
 		return State{}, err
 	}
-	var snapshotCount int
-	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM main.relay_direct_pair_predecessors
+	if nowMS >= t.ChallengeExpiresAtMS || nowMS >= t.LeaseExpiresAtMS {
+		return State{}, ErrDenied
+	}
+	var predecessorExpiresAtMS int64
+	err = tx.QueryRowContext(ctx, `SELECT expires_at_ms FROM main.relay_direct_pair_predecessors
 		WHERE relay_id=? AND generation_id=? AND first_profile=? AND first_device=?
 		AND second_profile=? AND second_device=? AND consent_digest=? AND consent_fence=?
 		AND first_revision=? AND second_revision=? AND first_grant=? AND second_grant=?
 		AND first_roster=? AND second_roster=?`,
 		t.RelayID, t.GenerationID, t.FirstProfile, t.FirstDevice, t.SecondProfile, t.SecondDevice,
 		t.PredecessorDigest, t.PredecessorFence, t.FirstRevision, t.SecondRevision,
-		t.FirstGrant, t.SecondGrant, t.FirstRoster, t.SecondRoster).Scan(&snapshotCount); err != nil {
-		return State{}, err
-	}
-	if snapshotCount != 1 {
+		t.FirstGrant, t.SecondGrant, t.FirstRoster, t.SecondRoster).Scan(&predecessorExpiresAtMS)
+	if errors.Is(err, sql.ErrNoRows) || nowMS < predecessorExpiresAtMS {
 		return State{}, ErrDenied
+	}
+	if err != nil {
+		return State{}, err
 	}
 	if err := validate(ctx, tx, t); err != nil {
 		return State{}, err

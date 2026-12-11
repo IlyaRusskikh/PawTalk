@@ -102,7 +102,7 @@ func TestTwoVotesAndTransactionalRollback(t *testing.T) {
 	ctx := context.Background()
 	terms := testTerms(h('1'))
 	capture(t, db, terms)
-	inTx(t, db, func(tx *sql.Tx) error { _, err := Create(ctx, tx, terms, 2, validate); return err })
+	inTx(t, db, func(tx *sql.Tx) error { _, err := Create(ctx, tx, terms, 900, 2, validate); return err })
 	inTx(t, db, func(tx *sql.Tx) error {
 		s, err := Vote(ctx, tx, terms, "bob", "b1", 900, validate, install)
 		if err != nil {
@@ -152,7 +152,7 @@ func TestTwoVotesAndTransactionalRollback(t *testing.T) {
 		return nil
 	})
 	inTx(t, db, func(tx *sql.Tx) error {
-		s, err := Create(ctx, tx, terms, 2, validate)
+		s, err := Create(ctx, tx, terms, 1100, 2, validate)
 		if err != nil {
 			return err
 		}
@@ -161,17 +161,17 @@ func TestTwoVotesAndTransactionalRollback(t *testing.T) {
 		}
 		changed := terms
 		changed.TermsDigest = h('f')
-		if _, err := Create(ctx, tx, changed, 2, validate); !errors.Is(err, ErrDenied) {
+		if _, err := Create(ctx, tx, changed, 1100, 2, validate); !errors.Is(err, ErrDenied) {
 			t.Fatalf("changed retry: %v", err)
 		}
 		changed = terms
 		changed.PolicyDigest = h('f')
-		if _, err := Create(ctx, tx, changed, 2, validate); !errors.Is(err, ErrDenied) {
+		if _, err := Create(ctx, tx, changed, 1100, 2, validate); !errors.Is(err, ErrDenied) {
 			t.Fatalf("changed policy retry: %v", err)
 		}
 		changed = terms
 		changed.LeaseExpiresAtMS++
-		if _, err := Create(ctx, tx, changed, 2, validate); !errors.Is(err, ErrDenied) {
+		if _, err := Create(ctx, tx, changed, 1100, 2, validate); !errors.Is(err, ErrDenied) {
 			t.Fatalf("changed lease retry: %v", err)
 		}
 		if _, err := Vote(ctx, tx, terms, "alice", "a1", 900, validate, install); !errors.Is(err, ErrDenied) {
@@ -187,20 +187,20 @@ func TestCompetingPendingAndGenerationCap(t *testing.T) {
 	a, b := testTerms(h('1')), testTerms(h('2'))
 	capture(t, db, a)
 	inTx(t, db, func(tx *sql.Tx) error {
-		if _, err := Create(ctx, tx, a, 1, validate); err != nil {
+		if _, err := Create(ctx, tx, a, 900, 1, validate); err != nil {
 			return err
 		}
-		if _, err := Create(ctx, tx, b, 2, validate); err == nil {
+		if _, err := Create(ctx, tx, b, 900, 2, validate); err == nil {
 			t.Fatal("competing pending proposal accepted")
 		}
 		return nil
 	})
 	inTx(t, db, func(tx *sql.Tx) error { return Terminalize(ctx, tx, a) })
 	inTx(t, db, func(tx *sql.Tx) error {
-		if _, err := Create(ctx, tx, b, 1, validate); !errors.Is(err, ErrDenied) {
+		if _, err := Create(ctx, tx, b, 900, 1, validate); !errors.Is(err, ErrDenied) {
 			t.Fatalf("terminal tombstone recycled: %v", err)
 		}
-		if _, err := Create(ctx, tx, b, 2, validate); err != nil {
+		if _, err := Create(ctx, tx, b, 900, 2, validate); err != nil {
 			return err
 		}
 		if _, err := Vote(ctx, tx, a, "alice", "a1", 900, validate, install); !errors.Is(err, ErrDenied) {
@@ -215,7 +215,7 @@ func TestExpiryAndInvalidAuthority(t *testing.T) {
 	ctx := context.Background()
 	a := testTerms(h('1'))
 	capture(t, db, a)
-	inTx(t, db, func(tx *sql.Tx) error { _, err := Create(ctx, tx, a, 2, validate); return err })
+	inTx(t, db, func(tx *sql.Tx) error { _, err := Create(ctx, tx, a, 900, 2, validate); return err })
 	inTx(t, db, func(tx *sql.Tx) error {
 		if _, err := Vote(ctx, tx, a, "mallory", "x", 900, validate, install); !errors.Is(err, ErrDenied) {
 			t.Fatalf("foreign vote: %v", err)
@@ -240,12 +240,41 @@ func TestExpiryAndInvalidAuthority(t *testing.T) {
 	})
 }
 
+func TestCreateRequiresExpiredPredecessorAndLiveOffer(t *testing.T) {
+	db := setup(t)
+	ctx := context.Background()
+	a := testTerms(h('8'))
+	capture(t, db, a) // The retained predecessor expires at 800 ms.
+	inTx(t, db, func(tx *sql.Tx) error {
+		if _, err := Create(ctx, tx, a, 799, 2, validate); !errors.Is(err, ErrDenied) {
+			t.Fatalf("pre-expiry operation: %v", err)
+		}
+		if _, err := Create(ctx, tx, a, 1000, 2, validate); !errors.Is(err, ErrDenied) {
+			t.Fatalf("expired challenge: %v", err)
+		}
+		return nil
+	})
+	inTx(t, db, func(tx *sql.Tx) error {
+		s, err := Create(ctx, tx, a, 800, 2, validate)
+		if err != nil || s.Status != "pending" {
+			t.Fatalf("first eligible instant: %+v, %v", s, err)
+		}
+		return nil
+	})
+	inTx(t, db, func(tx *sql.Tx) error {
+		if _, err := Create(ctx, tx, a, 1100, 2, validate); !errors.Is(err, ErrDenied) {
+			t.Fatalf("expired pending retry: %v", err)
+		}
+		return nil
+	})
+}
+
 func TestMissingPreExpirySnapshotFailsClosed(t *testing.T) {
 	db := setup(t)
 	ctx := context.Background()
 	a := testTerms(h('5'))
 	inTx(t, db, func(tx *sql.Tx) error {
-		if _, err := Create(ctx, tx, a, 2, validate); !errors.Is(err, ErrDenied) {
+		if _, err := Create(ctx, tx, a, 900, 2, validate); !errors.Is(err, ErrDenied) {
 			t.Fatalf("no snapshot: %v", err)
 		}
 		p := Predecessor{

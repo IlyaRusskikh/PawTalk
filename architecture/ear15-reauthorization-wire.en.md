@@ -1,6 +1,6 @@
 # EAR-15: exact-pair reauthorization contract (review draft)
 
-Status: reviewed contract for an isolated, disabled prototype only. `apps/server/internal/relayreauth` exercises a prospective SQL ledger. Its operation row retains the exact grants, roster heads, scope, policy digest, challenge and lease deadline alongside the offer digest; the Server authority projection covers these fields in both optional prototype tables and rejects a partial pair. Generation reset clears them. No wire operation, database migration or production return to A is enabled. The owner approved explicit bilateral reauthorization after expiry, with friendship and saved queue unchanged. Automatic renewal is a separate decision.
+Status: reviewed contract for an isolated, disabled prototype only. `apps/server/internal/relayreauth` exercises a prospective SQL ledger. Its operation row retains the exact grants, roster heads, scope, policy digest, challenge and lease deadline alongside the offer digest; the Server authority projection covers both optional prototype tables, including these fields, and rejects a partial pair. The ledger rejects creation before the retained predecessor expires or after the new challenge expires. Generation reset clears the tables. No wire operation, database migration or production return to A is enabled. The owner approved explicit bilateral reauthorization after expiry, with friendship and saved queue unchanged. Automatic renewal is a separate decision.
 
 ## Version and authority
 
