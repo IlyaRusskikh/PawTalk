@@ -3347,7 +3347,7 @@ test('accepted direct consent captures the exact predecessor in both requester r
       const authority = { grantId: 'admission-42', grantRevision: 6,
         localRosterHead: hexId('5'), peerRosterHead: hexId('8') };
       const before = new Map(f.persisted);
-      const result = await f.process({ trackRevocations: true, authorize(scope) {
+      const result = await f.process({ trackRevocations: true, enableReauthPredecessorCapture: true, authorize(scope) {
         return { ...f.authorized(scope), routeExpiresAtMs: f.nowMs + 40_000, authority };
       } });
       assert.equal(result.activeSnapshots.length, 1);
@@ -3401,7 +3401,7 @@ test('accepted direct consent rolls back the active observation and predecessor 
       return result;
     }, beforeCommit);
   } };
-  await assert.rejects(f.process({ storage, trackRevocations: true, authorize }), /injected writer crash/);
+  await assert.rejects(f.process({ storage, trackRevocations: true, enableReauthPredecessorCapture: true, authorize }), /injected writer crash/);
   assert.equal(await f.storage.transaction(tx => readFriendsReauthPredecessorFromTransaction(tx,
     { localProfileId: f.localProfileId, digest: f.consentDigest, nowMs: f.nowMs + 1 })), null);
   assert.equal(await f.storage.transaction(tx => readFriendsDirectRouteFromTransaction(tx,
@@ -3409,10 +3409,31 @@ test('accepted direct consent rolls back the active observation and predecessor 
   const restarted = await f.reopen();
   const result = await processPendingAcceptedConsents({ storage: restarted, localProfileId: f.localProfileId,
     signal: f.controller.signal, requireCurrent: () => !f.controller.signal.aborted, authorize,
-    trackRevocations: true, now: () => f.nowMs });
+    trackRevocations: true, enableReauthPredecessorCapture: true, now: () => f.nowMs });
   assert.equal(result.activeSnapshots.length, 1);
   assert.equal((await restarted.transaction(tx => readFriendsReauthPredecessorFromTransaction(tx,
     { localProfileId: f.localProfileId, digest: f.consentDigest, nowMs: f.nowMs + 1 }))).state, 'captured');
+});
+
+test('ordinary accepted activation never reads the disabled predecessor store', async t => {
+  const f = await acceptedConsentWorkerFixture(t, (input, response, reply) => {
+    if (input.op === 'confirmDirectConsent') reply(response, 200, { committed: true });
+    else if (input.op === 'lookupDirectConsent') reply(response, 200,
+      { active: true, sendRevision: 3, receiveRevision: 4, expiresAtMs: f.nowMs + 30_000 });
+    else assert.fail('Unexpected Relay operation');
+    return true;
+  });
+  const corrupt = Buffer.from('{"version":999,"entries":[]}');
+  await f.storage.transaction(tx => tx.putState('friends-reauth-predecessors', f.localProfileId, corrupt));
+  const authority = { grantId: 'admission-42', grantRevision: 6,
+    localRosterHead: hexId('5'), peerRosterHead: hexId('8') };
+  const result = await f.process({ trackRevocations: true, authorize(scope) {
+    return { ...f.authorized(scope), routeExpiresAtMs: f.nowMs + 40_000, authority };
+  } });
+  assert.equal(result.activeSnapshots.length, 1);
+  assert.equal((await f.storage.transaction(tx => tx.getState('friends-reauth-predecessors', f.localProfileId))).equals(corrupt), true);
+  assert.equal((await f.storage.transaction(tx => readFriendsDirectRouteFromTransaction(tx,
+    { localProfileId: f.localProfileId, digest: f.consentDigest, nowMs: f.nowMs + 1 }))).active.sendRevision, 3);
 });
 
 test('accepted consent offer follows the original requester in both directions without holding the writer', async t => {

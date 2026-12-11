@@ -18,7 +18,7 @@ const isTime = value => Number.isSafeInteger(value) && value > 0;
 const noProgress = Object.freeze({ committed: 0 });
 class AlternateAuthorityLost extends Error {}
 
-function createFriendsAlternateDeviceRequests({ consent, api, clock = Date.now }) {
+function createFriendsAlternateDeviceRequests({ consent, api, clock = Date.now, enableReauthPredecessorCapture = false }) {
   const bindContext = record => ({ ...record.direct.context, expiresAtMs: record.routeExpiresAtMs });
 
   async function verifyAnchor(tx, record) {
@@ -368,8 +368,9 @@ function createFriendsAlternateDeviceRequests({ consent, api, clock = Date.now }
             !await saveSiblingBootstrap(tx, profileId, { digest, expiresAtMs: deadline, identityProof, preKeyProof, peerDevice }) ||
             !await noteFriendsDirectRouteFromTransaction(tx, { localProfileId: profileId, digest, binding, sendRevision: status.sendRevision,
               receiveRevision: status.receiveRevision, expiresAtMs: status.expiresAtMs, observedAtMs })) throw new AlternateAuthorityLost();
-        await captureFriendsReauthPredecessorFromTransaction(tx, { localProfileId: profileId, digest,
-          nowMs: observedAtMs, pairStore: new FriendsPairStore({ storage, localProfileId: profileId }) });
+        if (enableReauthPredecessorCapture === true) await captureFriendsReauthPredecessorFromTransaction(tx,
+          { localProfileId: profileId, digest, nowMs: observedAtMs,
+            pairStore: new FriendsPairStore({ storage, localProfileId: profileId }) });
         await writeAttempt(tx, key, { ...saved, promoted: true });
         return { committed: 1 };
       }) ?? noProgress;

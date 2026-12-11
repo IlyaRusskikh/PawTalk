@@ -2685,6 +2685,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         }
         const result = await processPendingAcceptedConsents({ storage: store, localProfileId: profileId, signal: passSignal,
           requireCurrent, now, trackRevocations: provider.trackRevocations === true,
+          enableReauthPredecessorCapture: provider.enableReauthPredecessorCapture === true,
           async authorize(input) {
             if (!await profileIsCurrent(requireCurrent)) return null;
             const authority = await acquire(input);

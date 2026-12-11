@@ -37,7 +37,7 @@ function requireExactMailbox(mailbox, localProfileId, { localDeviceId, route }) 
 // terms against this exact context and holds current consent and device authority
 // through withCurrent. The local binding is not the issuer's challenge digest.
 async function processPendingAcceptedConsents({ storage, localProfileId, signal, requireCurrent, authorize,
-  trackRevocations = false, now = Date.now }) {
+  trackRevocations = false, enableReauthPredecessorCapture = false, now = Date.now }) {
   if (!isId(localProfileId) || typeof storage?.transaction !== 'function' || typeof requireCurrent !== 'function' ||
       typeof authorize !== 'function' || typeof now !== 'function') throw new Error('Invalid Friends consent worker options');
   const live = () => !signal?.aborted && requireCurrent() === true;
@@ -126,7 +126,7 @@ async function processPendingAcceptedConsents({ storage, localProfileId, signal,
             const observedAtMs = readTime();
             if (trackRevocations && !await noteFriendsDirectRouteFromTransaction(tx, { localProfileId, digest: lookup.digest,
               binding, sendRevision, receiveRevision, expiresAtMs: relayExpiresAtMs, observedAtMs })) return null;
-            if (trackRevocations) await captureFriendsReauthPredecessorFromTransaction(tx, { localProfileId,
+            if (enableReauthPredecessorCapture === true && trackRevocations) await captureFriendsReauthPredecessorFromTransaction(tx, { localProfileId,
               digest: lookup.digest, nowMs: observedAtMs, pairStore: new FriendsPairStore({ storage, localProfileId }) });
             // Timestamp the exact protected read. The result is an observation.
             return observedAtMs < expiresAtMs ? Object.freeze({ status: 'active-snapshot', context, binding,

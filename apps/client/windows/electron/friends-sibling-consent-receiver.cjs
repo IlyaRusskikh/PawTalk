@@ -129,7 +129,8 @@ async function saveRecovery(tx, namespace, input, snapshot, items) {
 // This receiver is called by trusted main code with current protected profile
 // access. It discovers and accepts a collector invitation for an existing
 // friend. Acceptance yields a peer-bound offer hint, never a delivery grant.
-function createFriendsConsentReceiver({ identity, devices, rosters, consent, api, clock = Date.now, openTLS }, alternate) {
+function createFriendsConsentReceiver({ identity, devices, rosters, consent, api, clock = Date.now, openTLS,
+  enableReauthPredecessorCapture = false }, alternate) {
   if (typeof identity?.get !== 'function' || typeof devices?.get !== 'function' || typeof rosters?.readStoredProof !== 'function' ||
       typeof consent?.withTextRoster !== 'function' || typeof clock !== 'function') {
     throw new TypeError('Trusted sibling consent receipt authority is required');
@@ -404,8 +405,9 @@ function createFriendsConsentReceiver({ identity, devices, rosters, consent, api
       const observed = await noteFriendsDirectRouteFromTransaction(tx, { localProfileId: input.profileId,
         digest: offer.digest, binding, sendRevision, receiveRevision, expiresAtMs, observedAtMs: at });
       if (!observed || (savePromotion && !await savePromotion(tx, authority, at))) throw new SiblingReceiverAuthorityLost();
-      await captureFriendsReauthPredecessorFromTransaction(tx, { localProfileId: input.profileId,
-        digest: offer.digest, nowMs: at, pairStore: new FriendsPairStore({ storage: input.storage, localProfileId: input.profileId }) });
+      if (enableReauthPredecessorCapture === true) await captureFriendsReauthPredecessorFromTransaction(tx,
+        { localProfileId: input.profileId, digest: offer.digest, nowMs: at,
+          pairStore: new FriendsPairStore({ storage: input.storage, localProfileId: input.profileId }) });
       return Object.freeze({ status: 'active-snapshot', context, binding, digest: offer.digest,
         sendRevision, receiveRevision, expiresAtMs, observedAtMs: at });
     }, at => (expiresAtMs === undefined || at < expiresAtMs) && peer.requireCurrent());

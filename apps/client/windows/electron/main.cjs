@@ -198,6 +198,8 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
   const openStandbyCapability = (feature, scope) => openNativeStandbyCapability({ ...scope, feature });
   const consent = nativeSignal && createFriendsNativeConsentProvider({ credentials, friendsIdentity: identity,
     trackRevocations: true, ...(nativeSignal.openTLS && { openTLS: nativeSignal.openTLS }) });
+  // Qualification only. No user or Relay input may enable predecessor writes.
+  const enableReauthPredecessorCapture = false;
   const direct = nativeSignal?.directTextTTL && createNativeFriendsDirectMessaging({
     api: nativeSignal.api, devices: relayDevice, consent, textTTL: nativeSignal.directTextTTL,
     requireCompleteTextRoster: nativeSignal.requireCompleteTextRoster,
@@ -205,6 +207,7 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
     enableSiblingBootstrap: nativeSignal.requireCompleteTextRoster === true,
     enableSiblingReceiptRecovery: nativeSignal.requireCompleteTextRoster === true,
     enableReadReceipts: true,
+    enableReauthPredecessorCapture,
     probeRelayCandidate: probeFriendsRelayCapabilities,
     ...(nativeAttachments && { attachments: { ...nativeAttachments,
       ...(nativePreviewQualification && { previewQualification: nativePreviewQualification }),
@@ -250,7 +253,8 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
     temporaryInbox: createTemporaryFriendsDirectInbox({ api: nativeSignal.api, devices: relayDevice, acquireRoute: temporaryDirect.acquireRoute }),
   });
   const openAlternateConsentReceiver = () =>
-    createFriendsAlternateConsentReceiver({ api: nativeSignal.api, identity, devices: relayDevice, rosters: rosterReader, consent });
+    createFriendsAlternateConsentReceiver({ api: nativeSignal.api, identity, devices: relayDevice, rosters: rosterReader, consent,
+      enableReauthPredecessorCapture });
   const protectedMessaging = nativeSignal ? {
     ...direct,
     ...messaging,
@@ -272,7 +276,8 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
     } }),
     ...(nativeSignal.requireCompleteTextRoster && {
       openSiblingConsentReceiver: () =>
-        createFriendsSiblingConsentReceiver({ api: nativeSignal.api, identity, devices: relayDevice, rosters: rosterReader, consent }),
+        createFriendsSiblingConsentReceiver({ api: nativeSignal.api, identity, devices: relayDevice, rosters: rosterReader, consent,
+          enableReauthPredecessorCapture }),
       openAlternateConsentReceiver,
       openAlternateConsentWorker: openAlternateConsentReceiver,
     }),

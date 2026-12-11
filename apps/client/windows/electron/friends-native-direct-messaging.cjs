@@ -60,6 +60,7 @@ class SiblingIntentAuthorityLost extends Error {}
 function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, attachments, interactive, profileExchange, textMutations, sharedPins, ownSharedUnpins,
   routeDisclosure, probeRelayCandidate, standbyText,
   requireCompleteTextRoster = false, enablePendingText = false, enableSiblingBootstrap = false,
+  enableReauthPredecessorCapture = false,
   enableSiblingReceiptRecovery = false, enableReadReceipts = false, clock = Date.now,
   monotonicClock = () => performance.now() }) {
   const tick = () => Math.floor(monotonicClock());
@@ -521,8 +522,9 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
         !await saveSiblingBootstrap(tx, input.profileId, verified) ||
         !await noteFriendsDirectRouteFromTransaction(tx, { localProfileId: input.profileId, digest, binding,
           sendRevision, receiveRevision, expiresAtMs: activeExpiresAtMs, observedAtMs })) throw new SiblingIntentAuthorityLost();
-      await captureFriendsReauthPredecessorFromTransaction(tx, { localProfileId: input.profileId, digest,
-        nowMs: observedAtMs, pairStore: new FriendsPairStore({ storage: input.storage, localProfileId: input.profileId }) });
+      if (enableReauthPredecessorCapture === true) await captureFriendsReauthPredecessorFromTransaction(tx,
+        { localProfileId: input.profileId, digest, nowMs: observedAtMs,
+          pairStore: new FriendsPairStore({ storage: input.storage, localProfileId: input.profileId }) });
       return { status: 'active-snapshot', context, binding, digest, sendRevision, receiveRevision, observedAtMs, expiresAtMs: activeExpiresAtMs };
     });
   }
@@ -1021,7 +1023,8 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
     : createNativeFriendsInteractiveOutbox({ api, devices, acquireRoute, interactive, clock,
       ...(requireCompleteTextRoster && { withRecipients: (input, work) => typeof consent.withTextRoster === 'function'
         ? withTextRecipients({ ...input, reconcileMissing: false }, work) : null }) });
-  const alternateDevices = typeof consent.authorizeAlternate === 'function' ? createFriendsAlternateDeviceRequests({ api, consent, clock }) : null;
+  const alternateDevices = typeof consent.authorizeAlternate === 'function' ? createFriendsAlternateDeviceRequests({
+    api, consent, clock, enableReauthPredecessorCapture }) : null;
   async function readPeerProfile(input) {
     const { storage, profileId, peerId, pairRevision, friendSinceMs, requireCurrent } = input;
     return withTextRecipients({ ...input, expectedPairRevision: pairRevision, reconcileMissing: false }, roster => storage.transaction(async tx => {
@@ -1094,6 +1097,7 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
   return Object.freeze({ ...(alternateDevices && { alternateDevices: Object.freeze({
     list: alternateDevices.list, request: alternateDevices.request, advance: alternateDevices.advance, listSendTarget: alternateDevices.listSendTarget,
   }) }), acceptedConsent: Object.freeze({ ...consent, onActiveSnapshot, refreshActiveRoutes,
+    enableReauthPredecessorCapture,
     ...(contactPresenceOutbox && { subscribeChanges: subscribeContactActivity }),
     ...(enableReadReceipts && { sendReadReceipts: true }),
     ...((attachments?.relayGalleryCapability === true || attachments?.previewQualification) && { publishGalleryCapability: true }),
