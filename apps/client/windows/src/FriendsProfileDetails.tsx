@@ -202,8 +202,6 @@ export function FriendsProfileDetails({ profileId, get, set, onClear }: FriendsP
           {t('Обновить статус подтверждения')}
         </Button></div>
       </div>}
-      <Toggle label={t('Разрешить показ общих Community')} checked={editor.draft.showSharedCommunity}
-        onChange={value => change('showSharedCommunity', value)} disabled={saving}/>
       <Button type="submit" variant="primary" disabled={saving || checkingPresence || !dirty}>
         {t(saving ? 'Сохраняем…' : 'Сохранить сведения Paw')}
       </Button>

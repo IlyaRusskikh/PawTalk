@@ -87,6 +87,9 @@ async function run() {
     const heading = profile.querySelector('.friends-profile-details h2');
     check(heading.textContent === expectedHeading,
       'Profile Settings heading did not use the selected language');
+    check(![...profile.querySelectorAll('.friends-profile-details label')].some(label =>
+      label.textContent?.includes(t('Разрешить показ общих Community'))),
+    'Unqualified shared-Community disclosure control was visible');
     for (const palette of [defaultTheme, themePresets[5]]) {
       for (const fontSize of [12, 18]) {
         applyTheme({ ...palette, fontSize });
