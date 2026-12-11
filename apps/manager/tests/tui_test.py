@@ -454,7 +454,60 @@ raise SystemExit(fullscreen_tui('en',execute))
               patch.object(cli, '_tui_relay_supervisor_read', return_value=(snapshot, observed, None)),
               patch.object(cli.time, 'time_ns', side_effect=lambda: clock[0] * 1000000)):
             cli.tui_relay_overview(lambda *_: (1, ''), ui)
-        self.assertEqual(guidance, [cli.text('tui_relay_guide_broker', 'en'), cli.text('tui_relay_guide_checkpoint', 'en')])
+        self.assertEqual(guidance[::4], [cli.text('tui_relay_guide_broker', 'en'),
+                                          cli.text('tui_relay_guide_checkpoint', 'en')])
+        self.assertEqual(guidance[1::4], [cli.text('tui_relay_participation_recommended', 'en')] * 2)
+        self.assertEqual(guidance[2::4], [cli.text('tui_relay_guide_view_only', 'en')] * 2)
+        self.assertEqual(guidance[3::4], [cli.text('tui_relay_guide_expected', 'en')] * 2)
+
+    def test_relay_operator_guidance_never_treats_stale_or_unknown_runtime_as_healthy(self):
+        now = 1796000000000
+        healthy = {'observedAtMs': now, 'state': {'health': 'healthy', 'desiredMode': 'running',
+                   'appliedMode': 'running'}}
+        quarantined = {'observedAtMs': now, 'state': {'health': 'quarantined', 'desiredMode': 'running',
+                       'appliedMode': None}}
+        with patch.object(cli.time, 'time_ns', return_value=now * 1000000):
+            for lang in ('ru', 'en'):
+                with self.subTest(lang=lang):
+                    involvement = lambda state, service, observation: cli._tui_relay_participation(
+                        state, service, observation, lang)
+                    self.assertEqual(involvement('checkpoint', 'active', healthy),
+                                     cli.text('tui_relay_participation_none', lang))
+                    self.assertEqual(involvement('checkpoint', 'active', quarantined),
+                                     cli.text('tui_relay_participation_required', lang))
+                    self.assertEqual(involvement('quarantined', 'inactive', healthy),
+                                     cli.text('tui_relay_participation_required', lang))
+                    self.assertEqual(involvement('checkpoint', 'inactive', healthy),
+                                     cli.text('tui_relay_participation_recommended', lang))
+                    self.assertEqual(involvement('checkpoint', 'active', {**healthy, 'state': {
+                        **healthy['state'], 'pressure': 'constrained'}}),
+                                     cli.text('tui_relay_participation_recommended', lang))
+                    self.assertEqual(involvement('disabled', 'inactive', None),
+                                     cli.text('tui_relay_participation_recommended', lang))
+                    self.assertEqual(involvement('checkpoint', 'active', {**healthy, 'observedAtMs': now - 5000}),
+                                     cli.text('tui_relay_participation_recommended', lang))
+                    self.assertEqual(involvement('unavailable', 'unavailable', None),
+                                     cli.text('tui_relay_participation_recommended', lang))
+
+    def test_relay_diagnostics_separates_verified_server_fact_from_stale_or_missing_data(self):
+        now = 1796000000000
+        observed = {'observedAtMs': now, 'state': {'health': 'degraded', 'reason': 'broker',
+                    'desiredMode': 'running', 'appliedMode': None, 'pressure': 'unknown'}}
+        with patch.object(cli.time, 'time_ns', return_value=now * 1000000):
+            for lang in ('ru', 'en'):
+                with self.subTest(lang=lang):
+                    args = ('checkpoint', 'host', 'service')
+                    fresh = cli._tui_relay_diagnostic_details(*args, observed, lang)
+                    self.assertIn(cli.text('tui_relay_diagnostic_reason', lang).format(reason='broker'), fresh)
+                    self.assertIn('2026-', fresh)
+                    self.assertNotIn(cli.text('tui_relay_diagnostic_missing', lang), fresh)
+                    stale = cli._tui_relay_diagnostic_details(*args,
+                        {**observed, 'observedAtMs': now - 5000}, lang)
+                    self.assertIn(cli.text('tui_relay_diagnostic_expired', lang), stale)
+                    self.assertNotIn(cli.text('tui_relay_diagnostic_reason', lang).format(reason='broker'), stale)
+                    missing = cli._tui_relay_diagnostic_details(*args, None, lang)
+                    self.assertIn(cli.text('tui_relay_diagnostic_missing', lang), missing)
+                    self.assertNotIn(cli.text('tui_relay_diagnostic_observed', lang).split(':')[0], missing)
 
     def test_idle_relay_guide_expires_the_fault_and_keeps_focus(self):
         now = 1796000000000

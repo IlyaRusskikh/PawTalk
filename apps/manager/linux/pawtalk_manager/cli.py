@@ -228,6 +228,16 @@ MESSAGES = {
  'tui_relay_warning_settings_saved':('Пороги предупреждений сохранены.','Warning thresholds saved.'),
  'tui_relay_resource_reference':('Справочные пресеты','Reference presets'),
  'tui_relay_guide':('Что делать','What to do'),
+ 'tui_relay_participation_none':('Участие оператора: по подтверждённым данным сейчас не требуется.',
+                                  'Operator involvement: not required by the currently confirmed data.'),
+ 'tui_relay_participation_recommended':('Участие оператора: рекомендуется проверить состояние, если Relay нужен сейчас.',
+                                         'Operator involvement: check the state if Relay is needed now.'),
+ 'tui_relay_participation_required':('Участие оператора: требуется для восстановления DM Relay.',
+                                      'Operator involvement: required to restore DM Relay.'),
+ 'tui_relay_guide_view_only':('Просмотр и обновление экрана не запускают восстановление и не подтверждают доставку.',
+                                'Viewing and refreshing this screen do not start recovery or confirm delivery.'),
+ 'tui_relay_guide_expected':('После изменения условий обновите обзор и проверьте отдельно запись хоста, службу и режим Relay.',
+                               'After conditions change, refresh the overview and verify the host record, service and Relay mode separately.'),
  'tui_relay_diagnostics':('Техническая диагностика','Technical diagnostics'),
  'tui_relay_not_installed':('Сервер не установлен','Server is not installed'),
  'tui_relay_not_configured':('Запись DM Relay не настроена','DM Relay record is not configured'),
@@ -272,6 +282,13 @@ MESSAGES = {
  'tui_relay_guide_disabled':('Relay отключён после очистки. Для нового запуска обратитесь к администратору хоста.',
                             'Relay was disabled after wiping. Contact the host administrator to start it again.'),
  'tui_relay_diagnostic_code':('Источник: локальная запись Manager\nКод состояния: {state}','Source: local Manager record\nState code: {state}'),
+ 'tui_relay_diagnostic_observed':('Подтверждённое наблюдение Server: {date}',
+                                   'Verified Server observation: {date}'),
+ 'tui_relay_diagnostic_expired':('Наблюдение устарело; текущий режим Relay не подтверждён.',
+                                  'Observation expired; the current Relay mode is unconfirmed.'),
+ 'tui_relay_diagnostic_missing':('Актуальное наблюдение Server недоступно; статус службы не доказывает доставку.',
+                                  'Current Server observation is unavailable; service status does not prove delivery.'),
+ 'tui_relay_diagnostic_reason':('Код причины Server: {reason}', 'Server reason code: {reason}'),
  'tui_relay_progress':('Ход восстановления','Recovery progress'),
  'tui_relay_progress_unavailable':('Записи о восстановлении недоступны. Исход операций неизвестен.','Recovery records unavailable. Operation outcomes are unknown.'),
  'tui_relay_progress_current':('Текущая запись восстановления','Current recovery record'),
@@ -1018,6 +1035,44 @@ def _tui_relay_guide(state, service, actions, observation, lang):
     return text(f'tui_relay_guide_{reason}', lang)
 
 
+def _tui_relay_participation(state, service, observation, lang):
+    # A missing or stale observation cannot establish that the Relay is safe or
+    # that an operator has no work. Keep this advisory separate from authority.
+    if state in ('not-installed', 'not-configured', 'quarantined'):
+        level = 'required'
+    elif state == 'checkpoint' and _tui_relay_observation_fresh(observation):
+        runtime = observation.get('state', {})
+        if runtime.get('health') == 'quarantined':
+            level = 'required'
+        elif (service in ('active', 'unsupported') and runtime.get('health') == 'healthy'
+              and runtime.get('appliedMode') in ('running', 'paused-ingress')
+              and runtime.get('appliedMode') == runtime.get('desiredMode')
+              and runtime.get('pressure') not in ('constrained', 'over-limit')):
+            level = 'none'
+        else:
+            level = 'recommended'
+    else:
+        level = 'recommended'
+    return text('tui_relay_participation_' + level, lang)
+
+
+def _tui_relay_diagnostic_details(state, host, supervisor, observation, lang):
+    rows = [text('tui_relay_diagnostic_code', lang).format(state=state), host, supervisor]
+    if observation is None:
+        rows.append(text('tui_relay_diagnostic_missing', lang))
+    else:
+        observed_at = time.strftime('%Y-%m-%d %H:%M:%S UTC', time.gmtime(observation['observedAtMs'] // 1000))
+        rows.append(text('tui_relay_diagnostic_observed', lang).format(date=observed_at))
+        if _tui_relay_observation_fresh(observation):
+            runtime = observation.get('state', {})
+            if runtime.get('reason') is not None:
+                rows.append(text('tui_relay_diagnostic_reason', lang).format(reason=runtime['reason']))
+            rows.extend(_tui_relay_runtime_state(observation, lang))
+        else:
+            rows.append(text('tui_relay_diagnostic_expired', lang))
+    return '\n'.join(rows)
+
+
 def _tui_relay_operations(execute, lang):
     unavailable = text('tui_relay_journal_unavailable', lang)
     code, output = execute('relay-operations')
@@ -1283,7 +1338,7 @@ def tui_relay_overview(execute, ui, warning_preferences=None):
         items.extend(text(f'tui_relay_{action}',lang) for action in available)
         capacity_index = len(items)
         items.append(capacity)
-        details = (community, host, supervisor)
+        details = (community, host, supervisor, _tui_relay_participation(state, service, observation, lang))
         if state not in ('wiping', 'disabled'):
             details += _tui_relay_runtime_state(observation, lang)
             details += _tui_relay_warnings(observation, thresholds, lang)
@@ -1328,7 +1383,9 @@ def tui_relay_overview(execute, ui, warning_preferences=None):
                 help_items.append(text('tui_relay_inventory', lang))
             help_selected = 0
             while True:
-                guide_status = (_tui_relay_guide(state, service, actions, observation, lang),)
+                guide_status = (_tui_relay_guide(state, service, actions, observation, lang),
+                                _tui_relay_participation(state, service, observation, lang),
+                                text('tui_relay_guide_view_only', lang), text('tui_relay_guide_expected', lang))
                 delay = _tui_relay_expiry_delay(observation)
                 if choose_timed is not None:
                     action = choose_timed(guide_label, help_items, status=guide_status, selected=help_selected,
@@ -1360,9 +1417,7 @@ def tui_relay_overview(execute, ui, warning_preferences=None):
                 if action == 1:
                     ui.show(journal, _tui_relay_operations(execute, lang))
                     continue
-                body = text('tui_relay_diagnostic_code',lang).format(state=state)
-                status = '\n'.join(_tui_relay_runtime_state(observation, lang))
-                ui.show(diagnostics,f'{body}\n{host}\n{supervisor}\n\n{status}')
+                ui.show(diagnostics, _tui_relay_diagnostic_details(state, host, supervisor, observation, lang))
             refresh = True
         elif choice == capacity_index:
             if warning_preferences is None:

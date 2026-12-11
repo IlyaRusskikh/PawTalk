@@ -13,6 +13,14 @@ go back. Basic terminals show a numbered menu.
 Choose Overview, Network, Security and history, Updates, Backups, or Diagnostics
 to open the actions for that section. Use Back or Esc to return to the section list.
 
+In development builds with a DM Relay, its separate menu shows Community and
+Relay status independently. **What to do** states whether a host operator needs
+to act based on the currently confirmed record. **Technical diagnostics** shows
+the source, status code and time of a verified Server observation. When that
+observation expires or is unavailable, the menu does not infer a live Relay mode
+from the service status. Viewing or refreshing these screens does not start
+recovery or confirm message delivery.
+
 The menu shows the server status, address, versions, recent logs and diagnostics.
 It can start or stop the server, show the first administrator link until setup is
 complete, change the address and base port, adjust the chat history limit, and
