@@ -56,7 +56,9 @@ try {
   const qa = marker ? JSON.parse(marker.slice('PAW_NATIVE_UI_RESULT '.length)) : null;
   const result = { exit, qa, electronSha256:expectedElectron, addonSha256:expectedAddon,
     stdoutSha256:await digest(stdout), stderrSha256:await digest(stderr),
-    sourceHead:execFileSync('git', ['rev-parse','HEAD'], { cwd:root, encoding:'utf8' }).trim() };
+    sourceHead:execFileSync('git', ['rev-parse','HEAD'], { cwd:root, encoding:'utf8' }).trim(),
+    sourceWorktreeClean:execFileSync('git', ['status','--porcelain','--untracked-files=normal'],
+      { cwd:root, encoding:'utf8' }).trim() === '' };
   await writeFile(path.join(run, 'result.json'), JSON.stringify(result, null, 2) + '\n', { flag:'wx' });
   assert.deepEqual(exit, { code:0, signal:null }, 'Native UI probe failed; see retained stderr.log');
   assert.equal(qa?.result, 'PASS');
