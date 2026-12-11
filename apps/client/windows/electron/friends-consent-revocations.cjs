@@ -5,8 +5,11 @@ const { signatureFrame } = require('../../../../shared/framing.mjs');
 const { validRelayPublicationGrant } = require('./dm-relay-session.cjs');
 const { readPrivateContactCardRoutes } = require('./friends-contact-card.cjs');
 const { consumeSiblingIntentFromTransaction } = require('./friends-sibling-consent-intent-store.cjs');
+const { acceptedFriendsEpisode } = require('./friends-accepted-episode.cjs');
 
 const namespace = 'friends-consent-revocations';
+// Disabled EAR-15 prototype evidence. This record never authorizes a route.
+const predecessorNamespace = 'friends-reauth-predecessors';
 const maxEntries = 128;
 const maxRecordBytes = 512 * 1024;
 const isId = value => typeof value === 'string' && value.length === 64 && !/[^0-9a-f]/.test(value);
@@ -131,6 +134,101 @@ function encode(entries) {
   return Buffer.from(JSON.stringify({ version: 1, entries }), 'utf8');
 }
 
+function predecessorInvalid() { return new Error('Invalid protected Friends reauthorization predecessor'); }
+
+function normalizePredecessor(localProfileId, input) {
+  const { entry, episodeId, pairRevision, capturedAtMs, state, revokedAtMs } = input ?? {};
+  let normalized;
+  try { normalized = normalizeEntry(localProfileId, entry); } catch { throw predecessorInvalid(); }
+  if (!isId(episodeId) || !isTime(pairRevision) || !isTime(capturedAtMs) ||
+      normalized.direct?.context.pairRevision !== pairRevision ||
+      normalized.direct.context.friendSinceMs > capturedAtMs ||
+      normalized.direct.context.expiresAtMs <= capturedAtMs ||
+      normalized.routeExpiresAtMs <= capturedAtMs || normalized.active?.expiresAtMs <= capturedAtMs ||
+      !normalized.active || normalized.pending || normalized.retired || normalized.superseded ||
+      (normalized.direct.context.episodeId !== undefined && normalized.direct.context.episodeId !== episodeId) ||
+      !['captured', 'revoked'].includes(state) ||
+      (state === 'captured' && revokedAtMs !== undefined) ||
+      (state === 'revoked' && (!isTime(revokedAtMs) || revokedAtMs < capturedAtMs))) throw predecessorInvalid();
+  return { entry: normalized, episodeId, pairRevision, capturedAtMs, state,
+    ...(state === 'revoked' && { revokedAtMs }) };
+}
+
+function encodePredecessors(entries) { return Buffer.from(JSON.stringify({ version: 1, entries }), 'utf8'); }
+
+async function readPredecessors(tx, localProfileId) {
+  await tx.readInboxActivityHead({ profileId: localProfileId });
+  const raw = await tx.getState(predecessorNamespace, localProfileId);
+  if (raw === null) return [];
+  let canonical;
+  try {
+    if (!Buffer.isBuffer(raw) || raw.length > maxRecordBytes) throw predecessorInvalid();
+    const data = JSON.parse(raw.toString('utf8'));
+    if (data.version !== 1 || !Array.isArray(data.entries) || !data.entries.length || data.entries.length > maxEntries) throw predecessorInvalid();
+    const entries = data.entries.map(item => normalizePredecessor(localProfileId, item));
+    canonical = encodePredecessors(entries);
+    if (!raw.equals(canonical) || entries.some((item, index) => index > 0 && entries[index - 1].entry.digest >= item.entry.digest)) throw predecessorInvalid();
+    return entries;
+  } catch { throw predecessorInvalid(); }
+  finally { if (Buffer.isBuffer(raw)) raw.fill(0); canonical?.fill(0); }
+}
+
+async function writePredecessors(tx, localProfileId, entries) {
+  const raw = encodePredecessors(entries.map(item => normalizePredecessor(localProfileId, item)));
+  try {
+    if (entries.length > maxEntries || raw.length > maxRecordBytes) throw predecessorInvalid();
+    await tx.putState(predecessorNamespace, localProfileId, raw);
+  } finally { raw.fill(0); }
+}
+
+// Call only from the same protected writer as the authenticated active route.
+// Pair state is checked there, before the ordinary consent index may prune it.
+async function captureFriendsReauthPredecessorFromTransaction(tx, { localProfileId, digest, nowMs, pairStore }) {
+  checkScope(localProfileId, nowMs);
+  if (!isId(digest) || typeof pairStore?.readPairFromTransaction !== 'function') throw new TypeError('Invalid Friends predecessor capture');
+  const entry = (await readEntries(tx, localProfileId)).find(item => item.digest === digest);
+  if (!canReadDirect(entry, nowMs) || !entry.active || entry.active.expiresAtMs <= nowMs ||
+      entry.direct.context.expiresAtMs <= nowMs) return false;
+  const pair = (await pairStore.readPairFromTransaction(tx, localProfileId, entry.peerProfileId))?.pair;
+  const episodeId = pair && acceptedFriendsEpisode(pair, localProfileId, entry.peerProfileId);
+  if (!episodeId || pair.revision !== entry.direct.context.pairRevision ||
+      pair.friendSinceMs !== entry.direct.context.friendSinceMs ||
+      (entry.direct.context.episodeId !== undefined && entry.direct.context.episodeId !== episodeId)) return false;
+  const stored = await readPredecessors(tx, localProfileId);
+  const existing = stored.find(item => item.entry.digest === digest);
+  if (existing) return existing.state === 'captured' && existing.episodeId === episodeId &&
+    JSON.stringify(existing.entry) === JSON.stringify(entry);
+  if (stored.length >= maxEntries) return false;
+  stored.push(normalizePredecessor(localProfileId, { entry, episodeId, pairRevision: pair.revision,
+    capturedAtMs: nowMs, state: 'captured' }));
+  stored.sort((a, b) => a.entry.digest < b.entry.digest ? -1 : 1);
+  await writePredecessors(tx, localProfileId, stored);
+  return true;
+}
+
+async function readFriendsReauthPredecessorFromTransaction(tx, { localProfileId, digest, nowMs }) {
+  checkScope(localProfileId, nowMs);
+  if (!isId(digest)) throw new TypeError('Invalid Friends predecessor digest');
+  const item = (await readPredecessors(tx, localProfileId)).find(value => value.entry.digest === digest);
+  return item?.state === 'captured' ? structuredClone(item) : null;
+}
+
+async function revokePredecessors(tx, { localProfileId, peerProfileId, localDeviceId, routeBinding, digest, nowMs }) {
+  const entries = await readPredecessors(tx, localProfileId);
+  let changed = false;
+  for (const item of entries) {
+    const entry = item.entry;
+    if (item.state === 'captured' && (digest === undefined || entry.digest === digest) &&
+        (peerProfileId === undefined || entry.peerProfileId === peerProfileId) &&
+        (localDeviceId === undefined || (entry.localDeviceId === localDeviceId && JSON.stringify(entry.route) === routeBinding))) {
+      item.state = 'revoked';
+      item.revokedAtMs = nowMs;
+      changed = true;
+    }
+  }
+  if (changed) await writePredecessors(tx, localProfileId, entries);
+}
+
 async function readEntries(tx, localProfileId) {
   await tx.readInboxActivityHead({ profileId: localProfileId });
   const raw = await tx.getState(namespace, localProfileId);
@@ -220,6 +318,8 @@ async function queueFriendsConsentRevocationsFromTransaction(tx, { localProfileI
     }
   }
   if (queued || entries.length !== stored.length) await writeEntries(tx, localProfileId, entries);
+  await revokePredecessors(tx, { localProfileId, peerProfileId, localDeviceId,
+    routeBinding, nowMs });
   return queued;
 }
 
@@ -467,6 +567,7 @@ async function retireFriendsDirectRouteFromTransaction(tx, { localProfileId, dig
   if (!canReadDirect(entry, nowMs) || !entry.active || entry.direct.binding !== binding) return false;
   entry.retired = true;
   await writeEntries(tx, localProfileId, entries);
+  await revokePredecessors(tx, { localProfileId, digest, nowMs });
   return true;
 }
 
@@ -477,4 +578,5 @@ module.exports = { maxFriendsDirectRoutes: maxEntries, acceptedConsentBinding, s
   readFriendsConsentRefreshAnchorFromTransaction, readFriendsConsentRefreshProposalFromTransaction,
   stageFriendsConsentRefreshFromTransaction, activateFriendsConsentRefreshFromTransaction,
   findFriendsConsentRefreshProposalFromTransaction, rememberHistoricalFriendsConsentRefreshFromTransaction,
-  readFriendsConsentReceiptOriginFromTransaction };
+  readFriendsConsentReceiptOriginFromTransaction, captureFriendsReauthPredecessorFromTransaction,
+  readFriendsReauthPredecessorFromTransaction };

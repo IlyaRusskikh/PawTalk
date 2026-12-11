@@ -25,6 +25,7 @@ const { trackFriendsConsentFromTransaction, queueFriendsConsentRevocationsFromTr
   stageFriendsConsentRefreshFromTransaction, activateFriendsConsentRefreshFromTransaction,
   findFriendsConsentRefreshProposalFromTransaction, rememberHistoricalFriendsConsentRefreshFromTransaction,
   readFriendsConsentReceiptOriginFromTransaction } = revocations;
+const { captureFriendsReauthPredecessorFromTransaction, readFriendsReauthPredecessorFromTransaction } = revocations;
 const { DMTransactionalState } = transactional;
 const { readPendingSiblingConsentIntentsFromTransaction, reconcileSiblingConsentIntentsFromTransaction } = acceptedConsent;
 const { createFriendsSiblingConsentRequestWorker } = siblingRequests;
@@ -441,6 +442,68 @@ function retire(storage, input, changes) {
     binding: input.direct.binding, nowMs: nowMs + 2, ...changes }));
 }
 
+test('EAR-15 predecessor is captured before expiry, survives pruning and reopen, and closes on revocation', async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'pawtalk-reauth-predecessor-'));
+  const path = join(directory, 'protected.sqlite');
+  let storage = openSQLite(path);
+  t.after(async () => { await storage.close(); rmSync(directory, { recursive: true }); });
+  const input = directOffer(91);
+  const pair = { localProfileId, peerProfileId, blocked: false, closedThroughMs: 0, revision: 3,
+    changedAtMs: nowMs - 100, friendSinceMs: nowMs - 100, requests: [{ requestId: id(80), requestDigest: id(81),
+      senderProfileId: localProfileId, recipientProfileId: peerProfileId, issuedAtMs: nowMs - 200,
+      expiresAtMs: nowMs + 1000, status: 'accepted' }] };
+  const pairStore = { async readPairFromTransaction() { return { pair }; } };
+  const readPredecessor = (now = nowMs + 1) => storage.transaction(tx => readFriendsReauthPredecessorFromTransaction(tx,
+    { localProfileId, digest: input.digest, nowMs: now }));
+  assert.equal(await track(storage, input), true);
+  assert.equal(await observe(storage, input), true);
+  await assert.rejects(storage.transaction(async tx => {
+    assert.equal(await captureFriendsReauthPredecessorFromTransaction(tx,
+      { localProfileId, digest: input.digest, nowMs: nowMs + 1, pairStore }), true);
+    throw new Error('injected crash before commit');
+  }), /injected crash/);
+  assert.equal(await readPredecessor(), null);
+  assert.equal(await storage.transaction(tx => captureFriendsReauthPredecessorFromTransaction(tx,
+    { localProfileId, digest: input.digest, nowMs: nowMs + 1, pairStore })), true);
+  const captured = await readPredecessor();
+  assert.equal(captured.episodeId, acceptedFriendsEpisode(pair, localProfileId, peerProfileId));
+  assert.equal(captured.entry.active.sendRevision, 11);
+  await storage.close();
+  storage = openSQLite(path);
+  assert.equal((await readPredecessor(nowMs + 10_001)).entry.digest, input.digest);
+  assert.deepEqual(await directRoutes(storage, nowMs + 10_001), []);
+  assert.deepEqual(await list(storage, { nowMs: nowMs + 10_001 }), []);
+  assert.equal((await readPredecessor(nowMs + 10_001)).state, 'captured');
+  await assert.rejects(storage.transaction(async tx => {
+    await queueFriendsConsentRevocationsFromTransaction(tx, { localProfileId, peerProfileId, nowMs: nowMs + 10_002 });
+    throw new Error('injected rollback after revocation');
+  }), /injected rollback/);
+  assert.equal((await readPredecessor(nowMs + 10_001)).state, 'captured');
+  await queue(storage, { nowMs: nowMs + 10_002 });
+  assert.equal(await readPredecessor(nowMs + 10_003), null);
+  const raw = await storage.transaction(tx => tx.getState('friends-reauth-predecessors', localProfileId));
+  assert.equal(JSON.parse(raw.toString('utf8')).entries[0].state, 'revoked');
+});
+
+test('EAR-15 predecessor fails closed for legacy expiry, changed pair, and malformed protected record', async t => {
+  const storage = openSQLite();
+  t.after(() => storage.close());
+  const input = directOffer(92);
+  const pairStore = { async readPairFromTransaction() { return null; } };
+  assert.equal(await track(storage, input), true);
+  assert.equal(await observe(storage, input), true);
+  assert.equal(await storage.transaction(tx => captureFriendsReauthPredecessorFromTransaction(tx,
+    { localProfileId, digest: input.digest, nowMs: nowMs + 1, pairStore })), false);
+  assert.equal(await storage.transaction(tx => captureFriendsReauthPredecessorFromTransaction(tx,
+    { localProfileId, digest: input.digest, nowMs: nowMs + 301, pairStore })), false);
+  assert.equal(await storage.transaction(tx => readFriendsReauthPredecessorFromTransaction(tx,
+    { localProfileId, digest: input.digest, nowMs: nowMs + 301 })), null);
+  await storage.transaction(tx => tx.putState('friends-reauth-predecessors', localProfileId,
+    Buffer.from('{"version":2,"entries":[]}')));
+  await assert.rejects(storage.transaction(tx => readFriendsReauthPredecessorFromTransaction(tx,
+    { localProfileId, digest: input.digest, nowMs: nowMs + 301 })), /Invalid protected Friends reauthorization predecessor/);
+});
+
 test('exact direct route provenance and observation survive reopening past first-contact expiry', async t => {
   const directory = mkdtempSync(join(tmpdir(), 'pawtalk-consent-direct-'));
   const path = join(directory, 'direct.sqlite');
@@ -541,6 +604,27 @@ function siblingOffer(number, bootstrapRole, requestId = id(number + 1000), over
     binding: siblingConsentBinding(job, bootstrapRole) };
   return { ...legacy, job, direct };
 }
+
+test('EAR-15 sibling predecessor requires the exact current friendship episode', async t => {
+  const storage = openSQLite();
+  t.after(() => storage.close());
+  const input = siblingOffer(93, 'initiator');
+  const pair = { localProfileId, peerProfileId, blocked: false, closedThroughMs: 0, revision: 3,
+    changedAtMs: nowMs - 100, friendSinceMs: nowMs - 100, requests: [{ requestId: id(82), requestDigest: id(83),
+      senderProfileId: localProfileId, recipientProfileId: peerProfileId, issuedAtMs: nowMs - 200,
+      expiresAtMs: nowMs + 1000, status: 'accepted' }] };
+  const pairStore = { async readPairFromTransaction() { return { pair }; } };
+  assert.equal(await track(storage, input), true);
+  assert.equal(await observe(storage, input), true);
+  assert.equal(await storage.transaction(tx => captureFriendsReauthPredecessorFromTransaction(tx,
+    { localProfileId, digest: input.digest, nowMs: nowMs + 1, pairStore })), true);
+  const captured = await storage.transaction(tx => readFriendsReauthPredecessorFromTransaction(tx,
+    { localProfileId, digest: input.digest, nowMs: nowMs + 10_001 }));
+  assert.equal(captured.episodeId, acceptedFriendsEpisode(pair, localProfileId, peerProfileId));
+  assert.equal(captured.entry.direct.context.kind, 'sibling');
+  assert.equal(await storage.transaction(tx => captureFriendsReauthPredecessorFromTransaction(tx,
+    { localProfileId, digest: input.digest, nowMs: nowMs + 10_001, pairStore })), false);
+});
 
 test('sibling promotion retains an exact durable role and attempt alongside unchanged first-contact provenance', async t => {
   const directory = mkdtempSync(join(tmpdir(), 'pawtalk-sibling-direct-'));
