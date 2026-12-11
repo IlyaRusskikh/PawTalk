@@ -60,6 +60,7 @@ const { signFriendsSignalPreKeyProof } = require('../electron/friends-signal-pre
 const { ensureFriendsSignalIdentity, readFriendsSignalIdentity } = require('../electron/friends-signal-local-setup.cjs');
 const { fixtureTLS } = require('./dm-relay-roster-publication-client.cjs');
 const { encodeDMFileEnvelope, dmFileManifestDigest, dmFileCaptionDigest } = require('../electron/dm-file-envelope.cjs');
+const { encodeDMFilePreviewEnvelope, decodeDMFilePreviewEnvelope } = require('../electron/dm-file-preview-envelope.cjs');
 const { stageDMIncomingFileGroup, verifyDMIncomingFileGroup } = require('../electron/dm-incoming-file-group.cjs');
 const { projectFriendsGalleryDescriptor } = require('../electron/friends-history-attachment-transfer.cjs');
 const { projectFileManifest } = require('../electron/dm-history-attachment.cjs');
@@ -2351,8 +2352,9 @@ async function exercise() {
       members: [{ messageId: fileQuery.messageId, manifestDigest: dmFileManifestDigest(fileManifest) },
         { messageId: id(), manifestDigest: id() }], captionDigest: dmFileCaptionDigest(caption), caption } : undefined;
     const originalFileReference = { relayId: id(), generationId: id(), objectId: id(), routeRevision: 7, expiresAtMs: clock() + 15_000 };
+    const recipientAuthorization = id();
     const originalEnvelope = encodeDMFileEnvelope(fileAddress, fileManifest,
-      { recipientAuthorization: id(), reference: originalFileReference, ...(group && { group }) });
+      { recipientAuthorization, reference: originalFileReference, ...(group && { group }) });
     const storedRecord = Buffer.from(JSON.stringify({ version: 1, packetDigest: id(),
       envelope: originalEnvelope.toString('base64url'), receipt: Buffer.of(1).toString('base64url') }));
     await persistReceivedFriendsFile({ directory: media, address: fileAddress, manifest: fileManifest, requireCurrent: () => active,
@@ -2364,6 +2366,29 @@ async function exercise() {
         manifestDigest: signedManifest, metadata: projectFileManifest(fileManifest) });
     });
     const fileSelection = { messageId: fileQuery.messageId, direction: 'incoming' };
+    if (galleryArchive) {
+      const { jpeg } = await import('./fixtures/dm-attachment-preview.mjs');
+      const expectedPreview = { originAuthorization: fileContext.originAuthorization, recipientAuthorization,
+        reference: originalFileReference };
+      const previewEnvelope = encodeDMFilePreviewEnvelope(fileAddress, originalEnvelope, expectedPreview, jpeg);
+      const preview = decodeDMFilePreviewEnvelope(fileAddress, previewEnvelope, expectedPreview).preview;
+      assert.equal(preview.digest, sha(jpeg), 'source v5 preview must be authenticated before the archive boundary');
+      assert.throws(() => decodeDMFilePreviewEnvelope({ ...fileAddress, recipientDeviceId: id() }, previewEnvelope, expectedPreview));
+      assert.throws(() => decodeDMFilePreviewEnvelope(fileAddress, previewEnvelope,
+        { ...expectedPreview, reference: { ...originalFileReference, generationId: id() } }));
+      const previewOnly = { row: { ...fileSelection, text: fileContext.originalName, timeMs: clock() },
+        manifest: fileManifest, preview };
+      const rejectPreviewOnly = () => replica.storage.transaction(tx => tx.importFriendsHistoryAttachment({
+        ...fileQuery, attachment: previewOnly, requireCurrent: () => true,
+      }));
+      await assert.rejects(rejectPreviewOnly(), /Invalid protected Friends attachment archive/);
+      assert.equal(await replica.storage.transaction(tx => tx.readImportedFriendsHistoryAttachment(fileQuery)), null);
+      await replica.storage.close();
+      replica.storage = replica.open('open');
+      await assert.rejects(rejectPreviewOnly(), /Invalid protected Friends attachment archive/);
+      assert.equal(await replica.storage.transaction(tx => tx.readImportedFriendsHistoryAttachment(fileQuery)), null);
+      console.log('PASS authenticated v5 preview-only archive is refused before and after SQLCipher reopen; wrong device and generation denied');
+    }
     const corruptedAttachment = await readFile(fixtureSealed);
     corruptedAttachment[0] ^= 1;
     await assert.rejects(replica.storage.transaction(tx => tx.importFriendsHistoryAttachment({ ...fileQuery, requireCurrent: () => true,
