@@ -6,10 +6,13 @@ const { createHash } = require('node:crypto');
 const { readPacket } = require('./friends-first-contact-inbox.cjs');
 const { rememberReceivedFriendWithdrawalFromTransaction } = require('./friends-request-withdraw-pending.cjs');
 const { verifyPrivateFriendRequest } = require('./friends-request-proof.cjs');
+const { readFriendsRelationshipRequestFromTransaction } = require('./friends-relationship-proof.cjs');
 const { friendsProfileIdForRoot } = require('./friends-root-public.cjs');
 
 const stagedNamespace = 'friends-first-contact-v2-stage';
 const receiptNamespace = 'friends-first-contact-v2-receipt';
+const indexNamespace = 'friends-first-contact-v2-index';
+const maximumStagedSenders = 8;
 const maximumCiphertextBytes = 40 * 1024;
 const maximumPlaintextBytes = 2048;
 const id = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
@@ -27,7 +30,8 @@ function scope(input) {
       localProfileId === senderProfileId) throw new TypeError('Invalid opaque first-contact scope');
   return [localProfileId, localDeviceId, senderProfileId, senderDeviceId].join('.');
 }
-function stagedKey(input) { return input.localProfileId + '.' + input.localDeviceId; }
+function indexKey(input) { return input.localProfileId + '.' + input.localDeviceId; }
+function stagedKey(input) { return [input.localProfileId, input.localDeviceId, input.senderProfileId].join('.'); }
 function digest(bytes) { return createHash('sha256').update(bytes).digest('hex'); }
 function readCanonical(raw, expected, limit) {
   if (!Buffer.isBuffer(raw) || raw.length < 1 || raw.length > limit) throw new Error('Invalid protected opaque event');
@@ -58,6 +62,36 @@ function readStage(raw) {
   }
   return { ...value, ciphertext };
 }
+function readIndex(raw) {
+  if (raw === null) return { version: 1, entries: [] };
+  const value = readCanonical(raw, ['version', 'entries'], 2048);
+  if (value.version !== 1 || !Array.isArray(value.entries) || value.entries.length > maximumStagedSenders ||
+      value.entries.some(entry => !id(entry) || value.entries.indexOf(entry) !== value.entries.lastIndexOf(entry)) ||
+      value.entries.some((entry, n) => n && value.entries[n - 1] >= entry)) throw new Error('Invalid opaque stage index');
+  return value;
+}
+async function writeIndex(tx, input, entries) {
+  if (!entries.length) return tx.removeState(indexNamespace, indexKey(input));
+  const raw = Buffer.from(JSON.stringify({ version: 1, entries: [...entries].sort() }));
+  try { await tx.putState(indexNamespace, indexKey(input), raw); }
+  finally { raw.fill(0); }
+}
+async function pruneStages(tx, input, nowMs) {
+  const index = readIndex(await tx.getState(indexNamespace, indexKey(input)));
+  const live = [];
+  for (const senderProfileId of index.entries) {
+    const key = [input.localProfileId, input.localDeviceId, senderProfileId].join('.');
+    const stage = readStage(await tx.getState(stagedNamespace, key));
+    if (!stage || stage.senderProfileId !== senderProfileId) throw new Error('Invalid opaque stage index');
+    try {
+      if (nowMs < stage.observedAtMs) throw new Error('Opaque stage clock rollback');
+      if (nowMs >= stage.expiresAtMs) await tx.removeState(stagedNamespace, key);
+      else live.push(senderProfileId);
+    } finally { stage.ciphertext.fill(0); }
+  }
+  if (live.length !== index.entries.length) await writeIndex(tx, input, live);
+  return live;
+}
 function readWithdrawal(plaintext) {
   if (!Buffer.isBuffer(plaintext) || plaintext.length < 1 || plaintext.length > maximumPlaintextBytes) return null;
   try {
@@ -78,6 +112,15 @@ function readReceipt(raw) {
   if (value.version !== 1 || !id(value.digest)) throw new Error('Invalid opaque receipt');
   return value.digest;
 }
+function readOriginalReceipt(raw, input) {
+  if (raw === null) return false;
+  const value = readCanonical(raw, ['version', 'localDeviceId', 'senderDeviceId', 'digest'], 384);
+  if (value.version !== 1 || value.localDeviceId !== input.localDeviceId ||
+      value.senderDeviceId !== input.senderDeviceId || !id(value.digest)) {
+    throw new Error('Invalid original request receipt');
+  }
+  return true;
+}
 function valid(input) {
   scope(input);
   if (friendsProfileIdForRoot(input.localRoot) !== input.localProfileId ||
@@ -93,7 +136,7 @@ function requireLive(input, prior = 0) {
   return nowMs;
 }
 
-// One unopened Signal packet per local device, including across sender pairs.
+// One unopened Signal packet per sender profile, at most eight senders per local device.
 // Libsignal may emit a second PreKey until the initiator receives a reply. A conflicting event is
 // deferred, never dropped or acknowledged. This is intentionally not an inbox
 // sweep or network handler while the v2 issuer and Host projection are open.
@@ -110,18 +153,22 @@ async function stageOpaqueWithdrawal({ storage, ciphertext, ...input }) {
       const observedAtMs = requireLive(input);
       const settled = readReceipt(await tx.getState(receiptNamespace, receiptKey(input, input.eventId)));
       if (settled) return { status: settled === eventDigest ? 'duplicate' : 'event-conflict' };
+      const live = await pruneStages(tx, input, observedAtMs);
       const prior = readStage(await tx.getState(stagedNamespace, key));
       try {
+        if (prior && !live.includes(input.senderProfileId)) throw new Error('Invalid opaque stage index');
         if (prior && observedAtMs < prior.observedAtMs) return { status: 'clock-rollback' };
         if (prior && observedAtMs < prior.expiresAtMs) return { status: prior.senderProfileId === input.senderProfileId &&
           prior.senderDeviceId === input.senderDeviceId && prior.eventId === input.eventId && prior.digest === eventDigest ?
           'staged' : 'capacity' };
+        if (!prior && live.length >= maximumStagedSenders) return { status: 'capacity' };
         if (prior) await tx.removeState(stagedNamespace, key);
         const record = Buffer.from(JSON.stringify({ version: 1, senderProfileId: input.senderProfileId,
           senderDeviceId: input.senderDeviceId, eventId: input.eventId,
           expiresAtMs: input.expiresAtMs, observedAtMs, digest: eventDigest, ciphertext: bytes.toString('base64url') }));
         try { await tx.insertState(stagedNamespace, key, record); }
         finally { record.fill(0); }
+        if (!prior) await writeIndex(tx, input, [...live, input.senderProfileId]);
         requireLive(input, observedAtMs);
         return { status: 'staged' };
       } finally { prior?.ciphertext.fill(0); }
@@ -194,6 +241,9 @@ async function commitOpaqueWithdrawalPair({ storage, requestCiphertext, requestE
             finally { receipt.fill(0); }
           }
           await tx.removeState(stagedNamespace, key);
+          const index = readIndex(await tx.getState(indexNamespace, indexKey(input)));
+          if (!index.entries.includes(input.senderProfileId)) throw new Error('Invalid opaque stage index');
+          await writeIndex(tx, input, index.entries.filter(sender => sender !== input.senderProfileId));
           requireLive(input, observedAtMs);
           return { status: 'committed', decision: result.status };
         } finally { opened?.fill(0); withdrawn?.fill(0); }
@@ -202,6 +252,61 @@ async function commitOpaqueWithdrawalPair({ storage, requestCiphertext, requestE
   } finally { request.fill(0); }
 }
 
+// Request-first path: the ordinary request writer has already committed the
+// original session advance, visible row, signed proof and exact local receipt.
+// This writer consumes only the later withdrawal, in the same protected
+// transaction as its tombstone and replay guard.
+async function commitOpaqueWithdrawalAfterRequest({ storage, requestEventId, ciphertext, openPacket, ...input }) {
+  valid(input);
+  if (!id(requestEventId) || requestEventId === input.eventId ||
+      !Buffer.isBuffer(ciphertext) || ciphertext.length < 2 || ciphertext.length > maximumCiphertextBytes ||
+      typeof openPacket !== 'function') return { status: 'invalid-event' };
+  const bytes = Buffer.from(ciphertext);
+  const eventDigest = digest(bytes);
+  try {
+    return await storage.transaction(async tx => {
+      const observedAtMs = requireLive(input);
+      const earlier = readReceipt(await tx.getState(receiptNamespace, receiptKey(input, input.eventId)));
+      if (earlier) return { status: earlier === eventDigest ? 'duplicate' : 'event-conflict' };
+      const requestReceiptKey = [input.localProfileId, input.senderProfileId, requestEventId].join('.');
+      if (!readOriginalReceipt(await tx.getState('friends-first-contact-inbox', requestReceiptKey), input)) {
+        return { status: 'deferred' };
+      }
+      const requestProof = await readFriendsRelationshipRequestFromTransaction(tx, {
+        localProfileId: input.localProfileId, peerProfileId: input.senderProfileId, requestId: requestEventId });
+      if (!requestProof || requestProof.senderRoot !== input.senderRoot) throw new Error('Invalid original request proof');
+      const verified = await verifyPrivateFriendRequest({ proof: requestProof,
+        expectedSenderProfileId: input.senderProfileId, expectedRecipientProfileId: input.localProfileId,
+        pinnedSenderRoot: input.senderRoot, nowMs: requireLive(input, observedAtMs) });
+      if (verified.status !== 'verified') throw new Error('Invalid original request signature');
+      let opened;
+      try {
+        opened = await openPacket({ tx, address: { senderProfileId: input.senderProfileId,
+          senderDeviceId: input.senderDeviceId, recipientProfileId: input.localProfileId,
+          recipientDeviceId: input.localDeviceId, envelopeId: input.eventId }, ciphertext: bytes });
+        const control = readWithdrawal(opened);
+        if (!control || JSON.stringify(control.requestProof) !== JSON.stringify(requestProof) ||
+            input.eventId !== digest(Buffer.from(JSON.stringify(control.withdrawalProof)))) {
+          throw new Error('Invalid opaque withdrawal binding');
+        }
+        const result = await rememberReceivedFriendWithdrawalFromTransaction(tx, { storage,
+          localProfileId: input.localProfileId, localRoot: input.localRoot, senderProfileId: input.senderProfileId,
+          senderRoot: input.senderRoot, requestProof, withdrawalProof: control.withdrawalProof,
+          nowMs: requireLive(input, observedAtMs), policy: input.policy, maximumRequests: input.maximumRequests });
+        if (!['tombstoned', 'withdrawn-locally', 'duplicate', 'accepted'].includes(result.status)) {
+          throw new Error('Opaque withdrawal rejected: ' + result.status);
+        }
+        const receipt = Buffer.from(JSON.stringify({ version: 1, digest: eventDigest }));
+        try { await tx.insertState(receiptNamespace, receiptKey(input, input.eventId), receipt); }
+        finally { receipt.fill(0); }
+        requireLive(input, observedAtMs);
+        return { status: 'committed', decision: result.status };
+      } finally { opened?.fill(0); }
+    }, () => requireLive(input) > 0);
+  } finally { bytes.fill(0); }
+}
+
 // Used only by the opt-in v2 request writer. Invalid protected state is never
 // treated as an expired event or silently discarded.
-module.exports = { stageOpaqueWithdrawal, commitOpaqueWithdrawalPair, readStage };
+module.exports = { stageOpaqueWithdrawal, commitOpaqueWithdrawalPair,
+  commitOpaqueWithdrawalAfterRequest, readStage, pruneStages };

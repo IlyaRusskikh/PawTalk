@@ -18,3 +18,11 @@ Open gates:
 - The test verifies transaction rollback and SQLCipher reopen, not process kill, power loss, installed Windows packaging, or live two-client Relay delivery.
 
 No new key agreement, cryptographic dependency, Signal session namespace, or Community behavior is introduced.
+
+## Follow-up: protected receive ordering and bounded staging
+
+The newer disabled prototype keeps one unopened Signal withdrawal per sender profile and at most eight senders per local device. A protected index and staged records change in one transaction. Other senders can be admitted while one sender has an unopened event. Full capacity defers the ninth sender without an application acknowledgement. The opt-in request guard checks only the matching sender and removes expired records through the same protected transaction.
+
+For request-first delivery, a separate writer checks the exact protected request receipt and original signed proof, decrypts only the subsequent withdrawal, and commits the existing tombstone, Signal advance and replay guard together. A forged control rolls back; a previously accepted friendship remains dominant. A withdrawal arriving after the original request expires is rejected before Signal opens: the expired request cannot be newly admitted, so this cannot reactivate it. This rejection is not a terminal remote cancellation receipt. Targeted synthetic SQLite tests cover both delivery orders, reopen, forged control rollback, expiry and staged capacity. The prior native fixture does not verify this newer index or request-first writer.
+
+The earlier single-slot and request-first bullets above describe the original experiment. Stock v2 network delivery remains disabled: exact dispatch and Host authority projection are still open. Protected replay receipts have no proven garbage-collection rule. Request expiry alone does not bound Relay replay or late transport delivery. Until a protocol replay horizon is accepted and tested, keep receipts durable and do not enable production v2 receive.

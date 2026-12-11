@@ -14,7 +14,7 @@ import v1 from '../electron/friends-first-contact-inbox.cjs';
 import proofService from '../electron/friends-proof-service.cjs';
 import transactional from '../electron/dm-transactional-state.cjs';
 
-const { stageOpaqueWithdrawal, commitOpaqueWithdrawalPair } = v2;
+const { stageOpaqueWithdrawal, commitOpaqueWithdrawalPair, commitOpaqueWithdrawalAfterRequest } = v2;
 const { preparePrivateFriendRequest, preparePrivateFriendResolution, verifyPrivateFriendRequest } = requests;
 const { preparePrivateContactCard } = cards;
 const { friendsProfileIdForRoot } = identity;
@@ -30,8 +30,7 @@ function rootKey() {
   const root = publicKey.export({ format: 'jwk' }).x;
   return { root, privateKey, profileId: friendsProfileIdForRoot(root) };
 }
-async function fixture() {
-  const local = rootKey();
+async function fixture(local = rootKey()) {
   const sender = rootKey();
   const requestEventId = id(1);
   const unsigned = preparePrivateFriendRequest({ requestId: requestEventId, senderProfileId: sender.profileId,
@@ -141,7 +140,7 @@ test('unopened Signal packet survives restart; request and withdrawal commit wit
   await store.transaction(async tx => {
     assert.deepEqual(await tx.getState('fixture-signal', 'session'), Buffer.of(2));
     assert.equal(await tx.getState('friends-first-contact-v2-stage',
-      [f.input.localProfileId, f.input.localDeviceId].join('.')), null);
+      [f.input.localProfileId, f.input.localDeviceId, f.input.senderProfileId].join('.')), null);
   });
   await store.close();
 });
@@ -167,7 +166,7 @@ test('expired unopened control is removed in the protected request writer before
     assert.equal((await new FriendsPairStore({ storage: store, localProfileId: f.local.profileId })
       .readPair(f.local.profileId, f.sender.profileId)).pair.requests[0].status, 'pending');
     await store.transaction(async tx => assert.equal(await tx.getState('friends-first-contact-v2-stage',
-      f.input.localProfileId + '.' + f.input.localDeviceId), null));
+      [f.input.localProfileId, f.input.localDeviceId, f.input.senderProfileId].join('.')), null));
   } finally { await store.close(); }
 });
 
@@ -239,7 +238,7 @@ test('a damaged withdrawal signature rolls back both decryptions and leaves the 
     await store.transaction(async tx => {
       assert.equal(await tx.getState('fixture-signal', 'session'), null);
       assert.ok(await tx.getState('friends-first-contact-v2-stage',
-        [changed.localProfileId, changed.localDeviceId].join('.')));
+        [changed.localProfileId, changed.localDeviceId, changed.senderProfileId].join('.')));
     });
   } finally { await store.close(); }
 });
@@ -275,5 +274,145 @@ test('an accepted friendship stays accepted after the same authenticated v2 with
       requestEventId: f.requestEventId, requestCiphertext: Buffer.from([1, 7]),
       openPacket: mockOpen(f).openPacket }), { status: 'committed', decision: 'accepted' });
     assert.deepEqual(await pairStore.readPair(f.local.profileId, f.sender.profileId), planned.transition.next);
+  } finally { await store.close(); }
+});
+
+test('request-first withdrawal commits with the original protected proof and survives reopen', async t => {
+  const f = await fixture();
+  const home = mkdtempSync(join(tmpdir(), 'pawtalk-opaque-first-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const file = join(home, 'protected.db');
+  let store = openStore(file, f.local.profileId);
+  const original = mockOpen(f);
+  const request = await commitFirstContactPacket({ storage: store,
+    localProfileId: f.input.localProfileId, localRoot: f.input.localRoot,
+    localDeviceId: f.input.localDeviceId, senderProfileId: f.input.senderProfileId,
+    senderDeviceId: f.input.senderDeviceId, senderRoot: f.input.senderRoot,
+    requestId: f.requestEventId, expiresAtMs: f.input.expiresAtMs,
+    ciphertext: Buffer.from([1, 7]), requireCurrent: f.input.requireCurrent, now: f.input.now,
+    policy: f.input.policy, maximumRequests: f.input.maximumRequests,
+    deferOnOpaqueStage: true, openPacket: original.openPacket });
+  assert.deepEqual(request, { status: 'committed', decision: 'pending' });
+  await store.close();
+  store = openStore(file, f.local.profileId);
+  const withdrawal = mockOpen(f);
+  const apply = () => commitOpaqueWithdrawalAfterRequest({ ...f.input, storage: store,
+    requestEventId: f.requestEventId, ciphertext: Buffer.from([2, 8]),
+    openPacket: withdrawal.openPacket });
+  assert.deepEqual(await apply(), { status: 'committed', decision: 'withdrawn-locally' });
+  assert.equal(withdrawal.calls(), 1);
+  assert.equal((await new FriendsPairStore({ storage: store, localProfileId: f.local.profileId })
+    .readPair(f.local.profileId, f.sender.profileId)).pair.requests[0].status, 'withdrawn');
+  await store.close();
+  store = openStore(file, f.local.profileId);
+  assert.deepEqual(await commitOpaqueWithdrawalAfterRequest({ ...f.input, storage: store,
+    requestEventId: f.requestEventId, ciphertext: Buffer.from([2, 8]),
+    openPacket() { assert.fail('exact replay entered Signal'); } }), { status: 'duplicate' });
+  await store.close();
+});
+
+test('request-first forged withdrawal rolls back Signal and preserves the pending request', async () => {
+  const f = await fixture();
+  const store = openStore(':memory:', f.local.profileId);
+  try {
+    assert.deepEqual((await commitFirstContactPacket({ storage: store,
+      localProfileId: f.input.localProfileId, localRoot: f.input.localRoot,
+      localDeviceId: f.input.localDeviceId, senderProfileId: f.input.senderProfileId,
+      senderDeviceId: f.input.senderDeviceId, senderRoot: f.input.senderRoot,
+      requestId: f.requestEventId, expiresAtMs: f.input.expiresAtMs,
+      ciphertext: Buffer.from([1, 7]), requireCurrent: f.input.requireCurrent, now: f.input.now,
+      policy: f.input.policy, maximumRequests: f.input.maximumRequests,
+      openPacket: mockOpen(f).openPacket })), { status: 'committed', decision: 'pending' });
+    const forged = JSON.parse(f.withdrawal.toString());
+    forged.withdrawalProof.signature = 'A'.repeat(86);
+    const badEventId = createHash('sha256').update(JSON.stringify(forged.withdrawalProof)).digest('hex');
+    await assert.rejects(commitOpaqueWithdrawalAfterRequest({ ...f.input, eventId: badEventId,
+      storage: store, requestEventId: f.requestEventId, ciphertext: Buffer.from([2, 8]),
+      openPacket: async ({ tx }) => { await tx.putState('fixture-signal', 'forged', Buffer.of(1));
+        return Buffer.from(JSON.stringify(forged)); } }), /invalid-proof/);
+    await store.transaction(async tx => assert.equal(await tx.getState('fixture-signal', 'forged'), null));
+    assert.equal((await new FriendsPairStore({ storage: store, localProfileId: f.local.profileId })
+      .readPair(f.local.profileId, f.sender.profileId)).pair.requests[0].status, 'pending');
+  } finally { await store.close(); }
+});
+
+test('withdrawal after original request expiry cannot advance Signal or reopen the request', async () => {
+  const f = await fixture();
+  const store = openStore(':memory:', f.local.profileId);
+  try {
+    assert.deepEqual(await commitFirstContactPacket({ storage: store,
+      localProfileId: f.input.localProfileId, localRoot: f.input.localRoot,
+      localDeviceId: f.input.localDeviceId, senderProfileId: f.input.senderProfileId,
+      senderDeviceId: f.input.senderDeviceId, senderRoot: f.input.senderRoot,
+      requestId: f.requestEventId, expiresAtMs: f.input.expiresAtMs,
+      ciphertext: Buffer.from([1, 7]), requireCurrent: f.input.requireCurrent, now: f.input.now,
+      policy: f.input.policy, maximumRequests: f.input.maximumRequests,
+      openPacket: mockOpen(f).openPacket }), { status: 'committed', decision: 'pending' });
+    await assert.rejects(commitOpaqueWithdrawalAfterRequest({ ...f.input, storage: store,
+      expiresAtMs: nowMs + 90_000, now: () => nowMs + 61_000,
+      requestEventId: f.requestEventId, ciphertext: Buffer.from([2, 8]),
+      openPacket() { assert.fail('expired original request entered Signal'); } }), /Invalid original request signature/);
+    assert.equal((await new FriendsPairStore({ storage: store, localProfileId: f.local.profileId })
+      .readPair(f.local.profileId, f.sender.profileId)).pair.requests[0].status, 'pending');
+  } finally { await store.close(); }
+});
+
+test('staged withdrawals are bounded globally while one sender cannot starve the others', async () => {
+  const f = await fixture();
+  const store = openStore(':memory:', f.local.profileId);
+  try {
+    const senders = Array.from({ length: 9 }, () => rootKey());
+    const staged = senders.map((sender, n) => ({ ...f.input,
+      senderProfileId: sender.profileId, senderRoot: sender.root,
+      senderDeviceId: id(n + 11), eventId: id(n + 21) }));
+    const outcomes = await Promise.all(staged.map((input, n) => stageOpaqueWithdrawal({ ...input,
+      storage: store, ciphertext: Buffer.from([n + 1, 8]) })));
+    assert.deepEqual(outcomes.map(result => result.status).sort(),
+      [...Array(8).fill('staged'), 'capacity'].sort());
+    const first = staged[outcomes.findIndex(result => result.status === 'staged')];
+    assert.equal((await stageOpaqueWithdrawal({ ...first, storage: store,
+      ciphertext: Buffer.from([staged.indexOf(first) + 1, 8]) })).status, 'staged');
+    await store.transaction(async tx => {
+      const raw = await tx.getState('friends-first-contact-v2-index', f.input.localProfileId + '.' + f.input.localDeviceId);
+      assert.equal(JSON.parse(raw.toString()).entries.length, 8);
+    });
+  } finally { await store.close(); }
+});
+
+test('one sender staged control does not block another sender request', async () => {
+  const first = await fixture();
+  const second = await fixture(first.local);
+  const store = openStore(':memory:', first.local.profileId);
+  try {
+    assert.equal((await stageOpaqueWithdrawal({ ...first.input, storage: store,
+      ciphertext: Buffer.from([2, 8]) })).status, 'staged');
+    const result = await commitFirstContactPacket({ storage: store,
+      localProfileId: second.input.localProfileId, localRoot: second.input.localRoot,
+      localDeviceId: second.input.localDeviceId, senderProfileId: second.input.senderProfileId,
+      senderDeviceId: second.input.senderDeviceId, senderRoot: second.input.senderRoot,
+      requestId: second.requestEventId, expiresAtMs: second.input.expiresAtMs,
+      ciphertext: Buffer.from([1, 7]), requireCurrent: second.input.requireCurrent, now: second.input.now,
+      policy: second.input.policy, maximumRequests: second.input.maximumRequests,
+      deferOnOpaqueStage: true, openPacket: mockOpen(second).openPacket });
+    assert.deepEqual(result, { status: 'committed', decision: 'pending' });
+    await store.transaction(async tx => assert.ok(await tx.getState('friends-first-contact-v2-stage',
+      [first.input.localProfileId, first.input.localDeviceId, first.input.senderProfileId].join('.'))));
+  } finally { await store.close(); }
+});
+
+test('corrupt protected stage index fails closed without consuming a request', async () => {
+  const f = await fixture();
+  const store = openStore(':memory:', f.local.profileId);
+  try {
+    await store.transaction(tx => tx.putState('friends-first-contact-v2-index',
+      f.input.localProfileId + '.' + f.input.localDeviceId, Buffer.from('{"version":1,"entries":["bad"]}')));
+    await assert.rejects(commitFirstContactPacket({ storage: store,
+      localProfileId: f.input.localProfileId, localRoot: f.input.localRoot,
+      localDeviceId: f.input.localDeviceId, senderProfileId: f.input.senderProfileId,
+      senderDeviceId: f.input.senderDeviceId, senderRoot: f.input.senderRoot,
+      requestId: f.requestEventId, expiresAtMs: f.input.expiresAtMs,
+      ciphertext: Buffer.from([1, 7]), requireCurrent: f.input.requireCurrent, now: f.input.now,
+      deferOnOpaqueStage: true, openPacket() { assert.fail('Signal opened with corrupt index'); } }),
+    /Invalid opaque stage index/);
   } finally { await store.close(); }
 });

@@ -136,16 +136,17 @@ async function commitFirstContactPacket({
       // packet is already staged for this local device. Both writers serialize
       // on the protected store; whichever commits first defines the order.
       if (deferOnOpaqueStage) {
-        const staged = await tx.getState('friends-first-contact-v2-stage', localProfileId + '.' + localDeviceId);
+        const { readStage, pruneStages } = require('./friends-first-contact-v2-inbox.cjs');
+        await pruneStages(tx, { localProfileId, localDeviceId }, requireLive());
+        const staged = await tx.getState('friends-first-contact-v2-stage',
+          [localProfileId, localDeviceId, senderProfileId].join('.'));
         if (staged !== null) {
-          const { readStage } = require('./friends-first-contact-v2-inbox.cjs');
           const event = readStage(staged);
           try {
             const currentMs = requireLive();
             if (currentMs < event.observedAtMs) return { status: 'clock-rollback' };
             if (currentMs < event.expiresAtMs) return { status: 'opaque-stage-pending' };
-            await tx.removeState('friends-first-contact-v2-stage', localProfileId + '.' + localDeviceId);
-            requireLive();
+            return { status: 'opaque-stage-pending' };
           } finally { event.ciphertext.fill(0); }
         }
       }
