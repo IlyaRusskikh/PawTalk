@@ -245,4 +245,5 @@ async function loadFirstContactReceipt({ storage, ...input }) {
   return scope ? storage.transaction(tx => readReceiptFromScope(tx, scope)) : null;
 }
 
-module.exports = { commitFirstContactPacket, loadFirstContactReceipt, readFirstContactReceiptFromTransaction, readTemporaryIncomingRoom };
+module.exports = { commitFirstContactPacket, loadFirstContactReceipt, readFirstContactReceiptFromTransaction,
+  readTemporaryIncomingRoom, readPacket };
