@@ -15,6 +15,7 @@ import gallery from '../electron/friends-gallery-draft.cjs';
 import fileEnvelope from '../electron/dm-file-envelope.cjs';
 import archiveAttachment from '../electron/friends-history-attachment-transfer.cjs';
 import diagnostics from '../electron/friends-relay-diagnostics.cjs';
+import relayPolicy from '../electron/friends-relay-policy.cjs';
 import selections from '../electron/friends-relay-selections.cjs';
 import pairs from '../electron/friends-pair-store.cjs';
 import publicIdentity from '../electron/friends-root-public.cjs';
@@ -5655,4 +5656,46 @@ test('backup Relay send token is bound to the conversation and route with its ow
   assert.equal(stageStandby.mock.callCount(), 1);
   assert.deepEqual(await service.saveConversationDraft({ peerId, token: opened.draftToken, text: '' }), { status: 'saved' });
   assert.deepEqual(await service.sendStandbyText(send, () => true), { status: 'invalid-request' });
+});
+
+test('ordinary send retains A until a protected opt-in and a classified pre-prepare timeout authorize exact B staging', async t => {
+  for (const [enabled, technicalTimeout, existing, expectedRoute] of [
+    [false, true, 'clear', 'primary'], ['corrupt', true, 'clear', 'primary'], [true, false, 'clear', 'primary'],
+    [true, true, 'ambiguous', 'primary'], [true, true, 'clear', 'standby'],
+  ]) {
+    await t.test(`${enabled}:${technicalTimeout}:${existing}`, async inner => {
+      const setup = conversationFixture(inner, undefined, undefined, {
+        async hasCommittedOutgoingIntent() { return false; },
+      });
+      const friend = setup.peer();
+      await setup.setFriend(friend, 40);
+      if (enabled) await setup.store.transaction(tx => relayPolicy.setFriendsRelayAutoRouteFromTransaction(tx, profileId, true));
+      if (enabled === 'corrupt') await setup.store.transaction(tx => tx.putState('friends-relay-auto-route', profileId, Buffer.from([1, 2])));
+      const selected = [];
+      const stage = inner.mock.fn(async input => {
+        selected.push('primary');
+        await input.store.transaction(tx => tx.putState('fixture-route', input.messageId, Buffer.from('primary')));
+        return { status: 'staged' };
+      });
+      const stageExactNewText = inner.mock.fn(async (input, target) => {
+        assert.equal(target.deviceId, id('5'));
+        assert.equal(await input.store.transaction(input.verifyLocal), true);
+        selected.push('standby');
+        await input.store.transaction(tx => tx.putState('fixture-route', input.messageId, Buffer.from('standby')));
+        return { status: 'staged' };
+      });
+      const observed = inner.mock.fn(async () => ({ status: 'ready', availability: 'unavailable',
+        issue: 'relay-unavailable', ...(technicalTimeout && { technicalTimeout: true }),
+        newTextReadiness: { existing } }));
+      const service = setup.start({ stage, autoStandbyTextQualification: true,
+        standbyText: { listSendTarget: async () => ({ deviceId: id('5') }), stageExactNewText } },
+      undefined, undefined, observed);
+      const { sendToken } = await service.conversation({ peerId: friend.id });
+      const result = await service.sendConversation({ peerId: friend.id, token: sendToken, text: 'exact fresh text' });
+      assert.equal(result.status, 'queued');
+      assert.deepEqual(selected, [expectedRoute]);
+      assert.equal(observed.mock.callCount(), enabled === true ? 1 : 0);
+      assert.deepEqual(await setup.store.transaction(tx => tx.getState('fixture-route', result.messageId)), Buffer.from(expectedRoute));
+    });
+  }
 });

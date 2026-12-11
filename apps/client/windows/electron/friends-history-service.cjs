@@ -43,6 +43,7 @@ const { validateFriendsInteractiveJournalLimits } = require('./friends-interacti
 const { FriendsPairStore, normalizeContactAlias, normalizeFriendsDirectoryQuery, validDraftText } = require('./friends-pair-store.cjs');
 const { readPrivateContactCardRoutes } = require('./friends-contact-card.cjs');
 const { readProposedRelayRoute, sameProposalRoute } = require('./dm-relay-route-proposal.cjs');
+const { readFriendsRelayAutoRouteFromTransaction } = require('./friends-relay-policy.cjs');
 const { readNotificationRequest, readNotificationPreferences, writeNotificationPreferences } =
   require('./friends-notification-preferences.cjs');
 const { resolveFriendsNotificationPreferences } = require('./friends-notification-policy.cjs');
@@ -2931,6 +2932,31 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         delivery: bind => Object.freeze(guard(store.delivery(bind))),
       }),
     });
+    async function chooseQualifiedStandby(intent, previousDigest) {
+      const standby = messaging?.standbyText;
+      if (messaging?.autoStandbyTextQualification !== true || typeof standby?.stageExactNewText !== 'function' ||
+          typeof standby.listSendTarget !== 'function' || typeof readRelayDiagnostics !== 'function' ||
+          addressed || replyTo || slot.temporaryTextOnly || previousDigest !== undefined || intent.recovered || !requireCurrent()) return null;
+      const enabled = await scopedStore.transaction(tx => readFriendsRelayAutoRouteFromTransaction(tx, profileId));
+      if (enabled !== true || !requireCurrent()) return null;
+      const observation = await readRelayDiagnostics({ storage: scopedStore, profileId, peerId: slot.peerId,
+        friendSinceMs: slot.friendSinceMs, pairRevision: slot.pairRevision, signal: controller.signal, requireCurrent,
+        async readAmbiguousIntent(tx) {
+          if (!requireCurrent()) return true;
+          const prior = await tx.hasCommittedOutgoingIntent?.({ profileId, peerId: slot.peerId, messageId: intent.messageId,
+            textDigest: intent.textDigest, replyTo: intent.replyTo });
+          const alternate = await readAlternateTextIntent(tx, slot);
+          return prior !== false || alternate !== null;
+        } });
+      if (observation?.technicalTimeout !== true || observation.newTextReadiness?.existing !== 'clear' ||
+          !requireCurrent()) return null;
+      const target = await standby.listSendTarget({ storage: scopedStore, profileId, peerId: slot.peerId,
+        friendSinceMs: slot.friendSinceMs, pairRevision: slot.pairRevision, signal: controller.signal,
+        requireCurrent }, async tx => await readFriendsRelayAutoRouteFromTransaction(tx, profileId) === true &&
+          await tx.hasCommittedOutgoingIntent?.({ profileId, peerId: slot.peerId, messageId: intent.messageId,
+            textDigest: intent.textDigest }) === false);
+      return target && requireCurrent() ? target : null;
+    }
     function markQueued(intent, recovered = false) {
       intent.queued = true;
       intent.recovered = recovered;
@@ -3038,7 +3064,10 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         let result;
         let alternateAnchorDigest;
         try {
-          result = await stage({
+          const autoTarget = await chooseQualifiedStandby(intent, previousDigest);
+          const selectedStage = autoTarget ? (input => messaging.standbyText.stageExactNewText({ ...input,
+            verifyLocal: tx => readFriendsRelayAutoRouteFromTransaction(tx, profileId) }, autoTarget)) : stage;
+          result = await selectedStage({
             store: scopedStore, profileId, peerId: slot.peerId, friendSinceMs: slot.friendSinceMs,
             expectedPairRevision: slot.pairRevision, messageId: intent.messageId, text: request.text,
             ...(replyTo && { replyTo, allowReplyV2: true }),

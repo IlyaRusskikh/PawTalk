@@ -4,6 +4,7 @@ const { randomBytes } = require('node:crypto');
 
 const namespace = 'friends-relay-local-policy';
 const autoAddNamespace = 'friends-relay-auto-add';
+const autoRouteNamespace = 'friends-relay-auto-route';
 const candidatePolicyNamespace = 'friends-relay-candidate-policy';
 const maxBytes = 256 * 1024;
 const pending = new Map();
@@ -66,6 +67,23 @@ async function readFriendsRelayAutoAddFromTransaction(tx, profileId) {
   try {
     return Buffer.isBuffer(raw) && raw.length === 2 && raw[0] === 1 && raw[1] <= 1 ? raw[1] === 1 : null;
   } finally { if (Buffer.isBuffer(raw)) raw.fill(0); }
+}
+
+// Qualification-only local preference. Missing legacy records stay disabled.
+async function readFriendsRelayAutoRouteFromTransaction(tx, profileId) {
+  if (!identifier(profileId)) throw invalid();
+  const raw = await tx.getState(autoRouteNamespace, profileId);
+  if (raw === null) return false;
+  try {
+    return Buffer.isBuffer(raw) && raw.length === 2 && raw[0] === 1 && raw[1] <= 1 ? raw[1] === 1 : null;
+  } finally { if (Buffer.isBuffer(raw)) raw.fill(0); }
+}
+
+async function setFriendsRelayAutoRouteFromTransaction(tx, profileId, enabled) {
+  if (!identifier(profileId) || typeof enabled !== 'boolean') throw invalid();
+  const raw = Buffer.from([1, Number(enabled)]);
+  try { await tx.putState(autoRouteNamespace, profileId, raw); }
+  finally { raw.fill(0); }
 }
 
 async function readFriendsRelayCandidatePolicyFromTransaction(tx, profileId) {
@@ -141,4 +159,5 @@ async function changeFriendsRelayDenylist({ storage, profileId, relayId, denied,
 }
 
 module.exports = { captureFriendsRelayPolicy, captureFriendsRelayCandidatePolicy, readFriendsRelayPolicyFromTransaction, friendsRelayDeniedFromTransaction,
-  readFriendsRelayAutoAddFromTransaction, readFriendsRelayCandidatePolicyFromTransaction, setFriendsRelayAutoAddFromTransaction, changeFriendsRelayDenylist };
+  readFriendsRelayAutoAddFromTransaction, readFriendsRelayAutoRouteFromTransaction, setFriendsRelayAutoRouteFromTransaction,
+  readFriendsRelayCandidatePolicyFromTransaction, setFriendsRelayAutoAddFromTransaction, changeFriendsRelayDenylist };

@@ -44,7 +44,7 @@ const { friendsStandbyProposalCapability, friendsStandbyTextCapability } = requi
 const { publishNativeStandbyCapability, openNativeStandbyCapability, loadNativeStandbyCapability } =
   require('../electron/friends-native-standby-capability.cjs');
 const { readCurrentFriendsRelayProposalFromTransaction } = require('../electron/friends-relay-route-proposals.cjs');
-const { setFriendsRelayAutoAddFromTransaction } = require('../electron/friends-relay-policy.cjs');
+const { setFriendsRelayAutoAddFromTransaction, setFriendsRelayAutoRouteFromTransaction } = require('../electron/friends-relay-policy.cjs');
 const { saveReceivedFriendsFile, previewReceivedFriendsFile, thumbnailReceivedFriendsFile } = require('../electron/friends-received-file-store.cjs');
 const { ensureFriendsSignalIdentity } = require('../electron/friends-signal-local-setup.cjs');
 const { fixtureTLS } = require('./dm-relay-roster-publication-client.cjs');
@@ -512,6 +512,8 @@ async function acceptNativeRequest({ api, sender, recipient, route, requestId, s
   const candidateConsentTTL = candidateRelay ? 30_000 : 12_000;
   const normalStandby = candidateRelay && process.env.PAWTALK_QUALIFY_NORMAL_STANDBY === '1';
   const autoStandby = normalStandby && process.env.PAWTALK_QUALIFY_AUTO_STANDBY_TEXT === '1';
+  const exactAutoStandby = autoStandby && process.env.PAWTALK_QUALIFY_EXACT_AUTO_STANDBY_TEXT === '1';
+  let exactAutoStageReady = false;
   const selectTestRoute = autoStandby ? (await import('../../../../shared/dm-route-selection.mjs')).selectDMRoute : null;
   const publishedA = new Set();
   const loadedB = new Set();
@@ -528,6 +530,7 @@ async function acceptNativeRequest({ api, sender, recipient, route, requestId, s
   let discloseCandidate = false;
   let standbyFeatureAllowed = true;
   let standbyHistoryMessage;
+  let autoStandbyHistoryMessage;
   let candidateProbeHandoffs = 0;
   const authoredInteractive = new Map();
   const profileDetails = { nickname: 'Paw QA Profile', bio: 'Native HTTPS', customStatus: 'Hello', avatar: null };
@@ -630,10 +633,13 @@ async function acceptNativeRequest({ api, sender, recipient, route, requestId, s
           permission.peerProfileId === peer.local.profileId && permission.peerDeviceId === peer.local.deviceId &&
           permission.route.relayId === candidate.relayId && permission.route.generationId === candidate.generationId;
       } } }),
-      textTTL: historyRecovery || recoverAfterExpiry || normalStandby ? 30_000 : 15_000, ...(attachment && { attachments: attachment.transport(party) }), clock });
+      textTTL: historyRecovery || recoverAfterExpiry || normalStandby ? 30_000 : 15_000,
+      ...(exactAutoStageReady && { requireCompleteTextRoster: true }),
+      ...(attachment && { attachments: attachment.transport(party) }), clock });
     if (messaging.routeProposals) proposalPorts.set(party, messaging.routeProposals);
     if (messaging.relayCandidates) candidatePorts.set(party, messaging.relayCandidates);
     if (messaging.standbyText) standbyPorts.set(party, messaging.standbyText);
+    if (exactAutoStageReady) assert.equal(typeof messaging.standbyText?.stageExactNewText, 'function');
     if (candidateRelay) deliveryPorts.set(party, { outbox: messaging.outbox, inbox: messaging.inbox });
     const acceptedConsent = { ...messaging.acceptedConsent, async onActiveSnapshot(input) {
       const installed = await messaging.acceptedConsent.onActiveSnapshot(input);
@@ -661,8 +667,10 @@ async function acceptNativeRequest({ api, sender, recipient, route, requestId, s
       inbox: { ...messaging.inbox, subscribeRoutes({ storage: _storage, ...input }) { return messaging.inbox.subscribeRoutes(input); } },
     } : {};
     const readRelayDiagnostics = normalStandby && createFriendsRelayDiagnostics({ devices: party.devices, consent, clock,
+      ...(exactAutoStandby && { probeTimeoutMs: 300 }),
       listStandbyTarget: messaging.standbyText.listSendTarget });
     return openNativeHistory(party, { requestActions, ...messaging, ...historyDelivery, acceptedConsent,
+      ...(exactAutoStandby && { autoStandbyTextQualification: true }),
       ...(normalStandby && { stageStandby(input) {
         const { target, ...scope } = input;
         return messaging.standbyText.stage(scope, { ...target, digest: target.authorizationDigest });
@@ -1039,6 +1047,47 @@ async function acceptNativeRequest({ api, sender, recipient, route, requestId, s
                   await sendChoice(recipientHistory, sender.local.profileId), 'Signed B advertisements did not seed both protected capability caches', 13_000);
                 assert.equal(loadedB.size, 2);
               }
+              if (exactAutoStandby) {
+                const peerId = recipient.local.profileId;
+                await Promise.all([senderHistory.close(), recipientHistory.close()]);
+                sender.storage = sender.open('open');
+                recipient.storage = recipient.open('open');
+                exactAutoStageReady = true;
+                senderHistory = createHistory(sender, createActions(sender));
+                recipientHistory = createHistory(recipient, createActions(recipient));
+                await qualifyUntil(async () => {
+                  const view = await senderHistory.conversation({ peerId });
+                  const diagnostic = await senderHistory.relayDiagnostics({ peerId, token: view.draftToken }, requireCurrent);
+                  return diagnostic.availability === 'reachable' && diagnostic.backupRoute === candidate.origin;
+                }, 'A must have an active authenticated diagnostic route before the timed lookup', 20_000);
+                await sender.storage.transaction(tx => setFriendsRelayAutoRouteFromTransaction(tx, sender.local.profileId, true));
+                const timeoutMarker = path.join(temporary, 'relay-lookup-timeout');
+                writeFileSync(timeoutMarker, 'guarded lookup response withheld before packet preparation');
+                let autoQueued;
+                const autoText = 'Fresh exact-audience text on standby B after A lookup timeout';
+                try {
+                  const view = await senderHistory.conversation({ peerId });
+                  autoQueued = await senderHistory.sendConversation({ peerId, token: view.sendToken,
+                    text: autoText });
+                } finally { unlinkSync(timeoutMarker); }
+                assert.equal(existsSync(path.join(temporary, 'relay-lookup-timeout-hit')), true,
+                  'the Go A Relay must observe the timed-out authenticated lookup');
+                assert.equal(autoQueued?.status, 'queued', JSON.stringify(autoQueued));
+                assert.ok(await sender.storage.transaction(tx => readStandbyPacketDigest(tx,
+                  { envelopeId: autoQueued.messageId, senderProfileId: sender.local.profileId, senderDeviceId: sender.local.deviceId,
+                    recipientProfileId: peerId, recipientDeviceId: recipient.local.deviceId })),
+                'the new exact packet must be durably addressed to B');
+                await qualifyUntil(async () => {
+                  const received = await recipientHistory.conversation({ peerId: sender.local.profileId });
+                  return received.items?.find(item => item.messageId === autoQueued.messageId);
+                }, 'The automatic exact B packet did not reach the recipient', 12_000);
+                await qualifyUntil(async () => {
+                  const accepted = await senderHistory.conversation({ peerId });
+                  return accepted.items?.find(item => item.messageId === autoQueued.messageId && item.deliveryStatus === 'device-delivered');
+                }, 'The automatic exact B receipt did not settle', 12_000);
+                autoStandbyHistoryMessage = { messageId: autoQueued.messageId, text: autoText };
+                console.error('EAR15_EXACT_AUTO_B_FROM_GUARDED_LOOKUP_TIMEOUT');
+              }
               const addressFor = messageId => ({ envelopeId: messageId, senderProfileId: sender.local.profileId,
                 senderDeviceId: sender.local.deviceId, recipientProfileId: recipient.local.profileId,
                 recipientDeviceId: recipient.local.deviceId });
@@ -1067,7 +1116,13 @@ async function acceptNativeRequest({ api, sender, recipient, route, requestId, s
               const recipientScope = { ...io(recipient, sender), deviceId: recipient.local.deviceId };
               assert.deepEqual(await candidatePorts.get(sender).list(senderScope), [], 'Reopened client has no live A candidate');
               assert.deepEqual(await candidatePorts.get(recipient).list(recipientScope), []);
-              if (normalStandby) {
+              if (exactAutoStandby) {
+                assert.deepEqual(await packet(historyMessage.messageId), original);
+                assert.deepEqual((await selectedRoute()).route, route,
+                  'Automatic B delivery must retain the saved A route after a cold reopen');
+                assert.equal(existsSync(outage), true);
+                unlinkSync(outage);
+              } else if (normalStandby) {
                 const peerId = recipient.local.profileId;
                 assert.deepEqual(await packet(historyMessage.messageId), original);
                 await qualifyUntil(() => sendChoice(senderHistory, peerId), 'Reopened History lost its signed B standby target');
@@ -1249,7 +1304,8 @@ async function acceptNativeRequest({ api, sender, recipient, route, requestId, s
       try {
         const page = await history.conversation({ peerId: peer.local.profileId });
         assert.equal(page.status, 'ready');
-        const messages = standbyHistoryMessage ? [historyMessage, standbyHistoryMessage] : [historyMessage];
+        const messages = [historyMessage, ...(autoStandbyHistoryMessage ? [autoStandbyHistoryMessage] : []),
+          ...(standbyHistoryMessage ? [standbyHistoryMessage] : [])];
         assert.equal(page.items.length, messages.length);
         for (const message of messages) {
           const item = page.items.find(row => row.messageId === message.messageId);

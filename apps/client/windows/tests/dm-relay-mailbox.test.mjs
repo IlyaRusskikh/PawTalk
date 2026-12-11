@@ -2382,6 +2382,32 @@ test('direct consent lookup requires the guarded digest and exact active or inac
   }
 });
 
+test('authenticated lookup marks only its own HTTPS timeout, never a TLS or authorization failure', async t => {
+  const offer = { digest: hexId('b') };
+  const relay = await fixture(t, async (input, response) => {
+    assert.deepEqual(input, { op: 'lookupDirectConsent', ...offer });
+    await new Promise(resolve => response.once('close', resolve));
+    return true;
+  }, undefined, { scopes: 12 }, true, false, undefined, undefined, undefined, undefined, '1');
+  const mailbox = await relay.open();
+  let handedOff = false;
+  await assert.rejects(mailbox.lookupDirectConsent(offer, { signal: AbortSignal.timeout(50), withSend(start) {
+    handedOff = true;
+    start();
+  } }), error => error?.code === 'DM_RELAY_MAILBOX_CLOSED' && error.operationTimedOut === true);
+  assert.equal(handedOff, true);
+  assert.deepEqual(relay.seen.at(-1), { op: 'lookupDirectConsent', ...offer });
+  mailbox.close();
+  await assert.rejects(relay.open({ async openTLS() { throw Object.assign(new Error('pin mismatch'), { code: 'DM_RELAY_TLS_PIN_MISMATCH' }); } }),
+    error => error?.operationTimedOut !== true);
+  const deniedRelay = await fixture(t, () => assert.fail('denied lookup must not reach network'),
+    undefined, { scopes: 12 }, true, false, undefined, undefined, undefined, undefined, undefined);
+  const deniedMailbox = await deniedRelay.open();
+  await assert.rejects(deniedMailbox.lookupDirectConsent(offer, { signal: AbortSignal.timeout(50), withSend: start => start() }),
+    error => error?.code === 'DM_RELAY_MAILBOX_DENIED' && error.operationTimedOut !== true);
+  deniedMailbox.close();
+});
+
 test('direct consent denies old and ambiguous Relay capabilities and sessions lacking either direct scope', async t => {
   for (const [header, scopes, advertised] of [[undefined, 12, false], [['1', '1'], 12, false], ['1', 4, true], ['1', 8, true]]) {
     const relay = await fixture(t, () => assert.fail('direct consent must not reach Relay'), undefined, { scopes },

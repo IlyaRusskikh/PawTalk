@@ -442,7 +442,8 @@ function createNativeFriendsDirectMessaging({ api, devices, consent, textTTL, at
       try {
         return await work(Object.freeze({ localDeviceId: roster.localDeviceId, rosterHead: roster.rosterHead, route: roster.route,
           localRosterHead: roster.authority.localRosterHead,
-          selectionRevision: roster.selectionRevision, friendSinceMs: roster.friendSinceMs, targets, requireCurrent,
+          selectionRevision: roster.selectionRevision, friendSinceMs: roster.friendSinceMs,
+          pairRevision: roster.pairRevision, targets, requireCurrent,
           verifyContactPresencePublisher: roster.verifyContactPresencePublisher,
           async verifyTargets(tx) {
             if (!requireCurrent() || !await roster.verifyPair(tx)) return false;

@@ -8,13 +8,6 @@ const metricLabels = {
   profiles: 'relayMetricProfiles', externalProfiles: 'relayMetricExternalProfiles', grantRecords: 'relayMetricGrantRecords',
   connections: 'relayMetricConnections', queueBytes: 'relayMetricQueueBytes', attachmentBytes: 'relayMetricAttachmentBytes',
 };
-const capacityReference = [
-  {label: 'relayPresetProfiles', values: [50, 200, 1000]},
-  {label: 'relayPresetConnections', values: [25, 100, 500]},
-  {label: 'relayPresetAttachments', values: [2, 10, 50]},
-  {label: 'relayPresetQueue', values: [128, 512, 2048]},
-  {label: 'relayPresetRetention', values: [14, 30, 30]},
-];
 type MetricName = keyof typeof metricLabels;
 const modeLabels = {
   running: 'relayModeRunning', 'paused-ingress': 'relayModePaused', stopped: 'relayModeStopped', disabled: 'relayModeDisabled',
@@ -333,20 +326,9 @@ export function RelayOverviewPage({communityStatus, blocked, language, t, openDi
         <details className="relay-capacity-reference">
           <summary>{t('relayCapacityReference')}</summary>
           <p>{t('relayCapacityPlanning')}</p>
-          <table>
-            <caption className="sr-only">{t('relayCapacityReference')}</caption>
-            <thead>
-              <tr><td></td>{['relayPresetHome', 'relayPresetStandard', 'relayPresetExtended'].map(name =>
-                <th scope="col" key={name}>{t(name)}</th>)}</tr>
-            </thead>
-            <tbody>
-              {capacityReference.map(({label, values}) =>
-                <tr key={label}>
-                  <th scope="row">{t(label)}</th>
-                  {values.map((value, index) => <td key={index}>{value}</td>)}
-                </tr>)}
-            </tbody>
-          </table>
+          {record?.hostState !== 'checkpoint' || !fresh || !metrics.length ?
+            <p>{t('relayRuntimeCountersUnavailable')}</p> :
+            <p>{t('relayCapacityEvidenceLocation')}</p>}
           {!metrics.some(metric => metric.name === 'connections') && <p>{t('relayConnectionsUnavailable')}</p>}
           {!currentDisk && <p>{t('relayDiskUnavailable')}</p>}
         </details>

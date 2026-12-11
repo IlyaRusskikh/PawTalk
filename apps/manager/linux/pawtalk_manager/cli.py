@@ -76,9 +76,9 @@ MESSAGES = {
  'tui_relay_service_unavailable':('нет подтверждённых сведений','no confirmed status'),
  'tui_relay_service_unsupported':('управление здесь недоступно','controls unavailable here'),
  'tui_relay_register':('Зарегистрировать службу Relay','Register Relay service'),
- 'tui_relay_start':('Запустить службу Relay','Start Relay service'),
- 'tui_relay_stop':('Остановить службу Relay','Stop Relay service'),
- 'tui_relay_restart':('Перезапустить службу Relay','Restart Relay service'),
+ 'tui_relay_start':('Запустить общий Server с Relay','Start shared Server with Relay'),
+ 'tui_relay_stop':('Остановить службу полномочий Relay','Stop Relay authority service'),
+ 'tui_relay_restart':('Перезапустить общий Server с Relay','Restart shared Server with Relay'),
  'tui_relay_checkpoint-room':('Остановить Server и создать архив','Stop Server and create recovery archive'),
  'tui_relay_publish-room-checkpoint':('Проверить или завершить публикацию архива','Verify or finish archive publication'),
  'tui_relay_prepare-room-candidate':('Подготовить отдельную копию Community','Prepare a separate Community copy'),
@@ -116,8 +116,10 @@ MESSAGES = {
                                'Manager will register the local Relay service. Starting it is a separate action.'),
  'tui_relay_start_confirm':('Manager перезапустит Server для подключения Relay. Текущие звонки могут прерваться.',
                             'Manager will restart Server to attach Relay. Active calls may disconnect.'),
- 'tui_relay_stop_confirm':('Manager остановит локальную службу Relay. Проверка состояния Community выполняется отдельно.',
-                           'Manager will stop the local Relay service. Community status is checked separately.'),
+ 'tui_relay_restart_confirm':('Manager пересоздаст общий Server с Relay. Community и звонки временно прервутся; доступность Relay проверяется отдельно. Продолжить?',
+                              'Manager will recreate the shared Server with Relay. Community and calls will be interrupted; Relay availability is verified separately. Continue?'),
+ 'tui_relay_stop_confirm':('Manager остановит службу полномочий Relay. Это не остановка общего Server; Relay должен закрыться при потере связи с Host. Доступность Community и Relay проверьте отдельно. Продолжить?',
+                           'Manager will stop the Relay authority service. This does not stop the shared Server; Relay must close when Host contact is lost. Check Community and Relay availability separately. Continue?'),
  'tui_relay_action_changed':('Условия изменились. Проверьте обновлённое состояние перед действием.',
                              'Conditions changed. Review the updated status before acting.'),
  'tui_relay_reset-generation':('Создать новое поколение Relay','Start a new Relay generation'),
@@ -199,14 +201,9 @@ MESSAGES = {
  'tui_relay_metric_connections':('действующие сеансы','authorized sessions'),
  'tui_relay_metric_queueBytes':('байты в брокере','broker bytes'),
  'tui_relay_metric_attachmentBytes':('байты резервов вложений','reserved attachment bytes'),
- 'tui_relay_capacity_reference':('Ресурсы и пресеты','Resources and presets'),
- 'tui_relay_capacity_planning':('Справочные значения для планирования нагрузки. Настройка лимитов через Manager недоступна.',
-                                 'Planning figures for capacity estimates. Limit configuration is unavailable in Manager.'),
- 'tui_relay_capacity_home':('Домашний','Home'),
- 'tui_relay_capacity_standard':('Стандартный','Standard'),
- 'tui_relay_capacity_extended':('Расширенный','Extended'),
- 'tui_relay_capacity_values':('Профили {profiles} · подключения {connections} · вложения {attachments} ГБ\nОчередь {queue} МБ · срок хранения {ttl} дн.',
-                               'Profiles {profiles} · connections {connections} · attachments {attachments} GB\nQueue {queue} MB · retention {ttl} days'),
+ 'tui_relay_capacity_reference':('Ресурсы и проверенные лимиты','Resources and verified limits'),
+ 'tui_relay_capacity_planning':('Показаны только свежие измерения и лимиты, подтверждённые работающим Relay. Настройка лимитов через Manager недоступна.',
+                                 'Only fresh measurements and limits reported by the running Relay are shown. Limit configuration is unavailable in Manager.'),
  'tui_relay_connections_unavailable':('Текущее число сеансов Relay недоступно.','Current Relay session count is unavailable.'),
  'tui_relay_disk_unavailable':('Свободное место на диске и его порог недоступны.','Free disk space and its threshold are unavailable.'),
  'tui_relay_disk_free':('Диск на {time}: {free} байт · порог {minimum} · восстановление {recovery}',
@@ -1089,16 +1086,13 @@ def _tui_relay_grant_inventory(execute, ui):
 
 
 def _tui_relay_capacity_reference(observation, lang):
-    presets = (
-        ('home', 50, 25, 2, 128, 14),
-        ('standard', 200, 100, 10, 512, 30),
-        ('extended', 1000, 500, 50, 2048, 30),
-    )
+    if not _tui_relay_observation_fresh(observation):
+        observation = None
     details = [text('tui_relay_capacity_planning', lang)]
-    for name, profiles, connections, attachments, queue, ttl in presets:
-        detail = text('tui_relay_capacity_values', lang).format(
-            profiles=profiles, connections=connections, attachments=attachments, queue=queue, ttl=ttl)
-        details.append(f"{text('tui_relay_capacity_' + name, lang)}\n{detail}")
+    if observation is not None and observation['metrics']:
+        details.append('\n'.join(_tui_relay_metrics(observation, lang)))
+    else:
+        details.append(text('tui_relay_metrics_unavailable', lang))
     disk = observation.get('disk') if observation is not None else None
     unknown = [] if disk is not None and time.time_ns() // 1_000_000 < disk['expiresAtMs'] else [text('tui_relay_disk_unavailable', lang)]
     if observation is None or 'connections' not in observation['metrics']:
@@ -1418,7 +1412,7 @@ def tui_relay_overview(execute, ui, warning_preferences=None):
                     selected = 0
                     refresh = True
                 continue
-            message = f'tui_relay_{action}_confirm' if action in ('register','stop',*archive_actions) else 'tui_relay_start_confirm'
+            message = f'tui_relay_{action}_confirm' if action in ('register','stop','restart',*archive_actions) else 'tui_relay_start_confirm'
             arguments = archive_actions.get(action, ())
             prompt = text(message,lang)
             candidate_action = action.endswith('-room-candidate')

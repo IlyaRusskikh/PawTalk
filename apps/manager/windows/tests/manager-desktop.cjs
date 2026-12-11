@@ -57,18 +57,16 @@ app.whenReady().then(async()=>{
    assert.ok(await run(relayText('relayDeliveryUnconfirmed')),'host evidence does not prove delivery');
    assert.ok(await run(relayText('relayCurrentOutcomeUnconfirmed')),'another operation does not confirm this outcome');
    assert.ok(await run(`document.querySelector('.relay-overview').textContent.includes('${currentId}')`));
-   const beforePresets=await run('window.managerFixture.calls().length');
+   const beforeCapacity=await run('window.managerFixture.calls().length');
    await run(`document.querySelector('.relay-capacity-reference summary').click()`);
    assert.ok(await run(`document.querySelector('.relay-capacity-reference').open`));
-   assert.ok(await run(relayText('relayCapacityPlanning')),'capacity presets are marked as planning figures');
+   assert.ok(await run(relayText('relayCapacityPlanning')),'capacity evidence is limited to verified observations');
    assert.ok(await run(relayText('relayDiskUnavailable')));
    assert.ok(await run(relayText('relayConnectionsUnavailable')));
-   assert.deepEqual(await run(`Array.from(document.querySelectorAll('.relay-capacity-reference th[scope="col"]'),cell=>cell.textContent)`),
-     [t('relayPresetHome'),t('relayPresetStandard'),t('relayPresetExtended')]);
-   assert.deepEqual(await run(`Array.from(document.querySelectorAll('.relay-capacity-reference tbody tr'),row=>Array.from(row.querySelectorAll('td'),cell=>Number(cell.textContent)))`),
-     [[50,200,1000],[25,100,500],[2,10,50],[128,512,2048],[14,30,30]]);
+   assert.equal(await run(`document.querySelectorAll('.relay-capacity-reference table').length`),0,
+     'unqualified numeric presets are not presented');
    assert.equal(await run(`document.querySelectorAll('.relay-capacity-reference button,.relay-capacity-reference input,.relay-capacity-reference select').length`),0);
-   assert.equal(await run('window.managerFixture.calls().length'),beforePresets,'opening the reference does not send an operation');
+   assert.equal(await run('window.managerFixture.calls().length'),beforeCapacity,'opening the evidence panel does not send an operation');
    const relayTimes=await run(`Array.from(document.querySelectorAll('.relay-overview time'),el=>el.dateTime)`);
    assert.equal(relayTimes.length,2,'last host read and recorded outcome have separate timestamps');
    assert.equal(relayTimes[1],new Date(lastConfirmed.recordedAtMs).toISOString(),'history shows the time of the saved result');

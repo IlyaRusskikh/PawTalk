@@ -38,6 +38,13 @@ func TestRelayTestOnlyStandbySelectionElectronNativeHTTPS(t *testing.T) {
 	testRelayMailboxClientHTTPSWithConsent(t, true, "", nativeRelayElectron(t), true, "", "profile-candidate-consent")
 }
 
+func TestRelayExactAutoStandbyTextElectronNativeHTTPS(t *testing.T) {
+	t.Setenv("PAWTALK_QUALIFY_NORMAL_STANDBY", "1")
+	t.Setenv("PAWTALK_QUALIFY_AUTO_STANDBY_TEXT", "1")
+	t.Setenv("PAWTALK_QUALIFY_EXACT_AUTO_STANDBY_TEXT", "1")
+	testRelayMailboxClientHTTPSWithConsent(t, true, "", nativeRelayElectron(t), true, "", "profile-candidate-consent")
+}
+
 func newNativeDisclosedCandidateRelay(t *testing.T, ctx context.Context, now time.Time, sender, recipient relayRosterProof) map[string]any {
 	t.Helper()
 	fixture := newRelayRosterTestFixture(t)

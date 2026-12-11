@@ -149,6 +149,38 @@ test('Relay diagnostics time only the guarded lookup and withhold a result after
   assert.equal(await inspect(exactInput), null);
 });
 
+test('only an actual pre-prepare timeout is classified for automatic route eligibility', async () => {
+  const setup = await fixture();
+  await setup.select();
+  const binding = await setup.recordConsent();
+  let securityFailure = false;
+  let delayedSecurityFailure = false;
+  const inspect = diagnostics.createFriendsRelayDiagnostics({ ...setup.options, probeTimeoutMs: 5,
+    consent: { async authorize(input) {
+      assert.equal(input.binding, binding);
+      if (input.localOnly) return { binding, requireCurrent: () => true, withCurrent: work => work() };
+      if (securityFailure) throw Object.assign(new Error('bad certificate'), { code: 'DM_RELAY_TLS_PIN_MISMATCH' });
+      return { binding, requireCurrent: () => !input.signal.aborted, withCurrent: work => work(),
+        mailbox: { async lookupDirectConsent(_request, options) {
+          await options.withSend(() => {});
+          await new Promise(resolve => input.signal.addEventListener('abort', resolve, { once: true }));
+          if (delayedSecurityFailure) throw Object.assign(new Error('bad certificate after deadline'), { code: 'DM_RELAY_TLS_PIN_MISMATCH' });
+          throw Object.assign(new Error('request timed out'), { code: 'DM_RELAY_MAILBOX_CLOSED', operationTimedOut: true });
+        } } };
+    } } });
+  const timeout = await inspect(setup.input);
+  assert.equal(timeout?.availability, 'unavailable');
+  assert.equal(timeout?.technicalTimeout, true);
+  securityFailure = true;
+  const denied = await inspect(setup.input);
+  assert.equal(denied?.issue, 'relay-unavailable');
+  assert.equal(denied?.technicalTimeout, undefined, 'TLS and authorization failures must not trigger automatic fallback');
+  securityFailure = false;
+  delayedSecurityFailure = true;
+  const delayed = await inspect(setup.input);
+  assert.equal(delayed?.technicalTimeout, undefined, 'a security failure reported after the deadline is still a security failure');
+});
+
 test('one primary device probe cannot prove the complete text audience matches standby', async () => {
   const setup = await fixture();
   await setup.select();

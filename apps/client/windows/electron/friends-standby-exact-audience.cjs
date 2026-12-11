@@ -10,10 +10,12 @@ const id = value => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
 // the supplied verifier and must not reenter B's roster authority or do I/O.
 async function stageExactStandbyAudience(input, lease, withTextRecipients, stagePacket) {
   const { storage, profileId, peerId, messageId, text, friendSinceMs, expectedPairRevision, signal, requireCurrent } = input ?? {};
+  const verifyLocal = input?.verifyLocal;
   if (![profileId, peerId, messageId].every(id) || profileId === peerId || typeof text !== 'string' || !text.length ||
       !Number.isSafeInteger(friendSinceMs) || friendSinceMs <= 0 || !Number.isSafeInteger(expectedPairRevision) ||
       expectedPairRevision <= 0 || typeof storage?.transaction !== 'function' || typeof storage?.delivery !== 'function' ||
       !(signal instanceof AbortSignal) || signal.aborted || typeof requireCurrent !== 'function' ||
+      (verifyLocal !== undefined && typeof verifyLocal !== 'function') ||
       typeof withTextRecipients !== 'function' || typeof stagePacket !== 'function' ||
       typeof lease?.verify !== 'function' || typeof lease.requireCurrent !== 'function' ||
       lease.carrier?.peerDeviceCount !== 1 || !id(lease.carrier?.localRosterHead)) return unavailable;
@@ -37,7 +39,8 @@ async function stageExactStandbyAudience(input, lease, withTextRecipients, stage
           audience.targets[0].peerDeviceId !== context.peerDeviceId || audience.targets[0].pin !== lease.pin ||
           typeof audience.verifyTargets !== 'function') return unavailable;
       const current = () => live() && audience.requireCurrent() === true;
-      const verifyTargets = async tx => current() && await audience.verifyTargets(tx) === true &&
+      const verifyTargets = async tx => current() && (!verifyLocal || await verifyLocal(tx) === true) &&
+        await audience.verifyTargets(tx) === true &&
         await lease.verify(tx) === true && current();
       if (!await storage.transaction(verifyTargets) || !current()) return unavailable;
       // The writer rechecks A and B in its own protected transaction. Its

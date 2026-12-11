@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 )
 
 type relayNativeFirstContactAttempt struct {
@@ -125,6 +126,14 @@ func (fixture *relayFirstContactLostReply) ServeHTTP(w http.ResponseWriter, r *h
 	request, err := readRelayMailboxHTTPRequest(bytes.NewReader(raw))
 	if err != nil {
 		fixture.next.ServeHTTP(w, r)
+		return
+	}
+	if request.op == "lookupDirectConsent" && fixture.markerExists("relay-lookup-timeout") {
+		_ = os.WriteFile(filepath.Join(fixture.directory, "relay-lookup-timeout-hit"), []byte{1}, 0o600)
+		select {
+		case <-r.Context().Done():
+		case <-time.After(2 * time.Second):
+		}
 		return
 	}
 	if fixture.historyFiles && (request.op == "fetchAttachment" || request.op == "submit" || request.op == "acknowledge") &&
@@ -518,15 +527,20 @@ func runRelayFirstContactElectronNativeHTTPS(t *testing.T, ctx context.Context, 
 			err, lost.consentReplies, lost.directSubmits, lost.invalidateStatus, len(lost.recoveryLookups), lost.offlineRequests, diagnostics.String())
 	}
 	if os.Getenv("PAWTALK_QUALIFY_AUTO_STANDBY_TEXT") == "1" {
-		for _, marker := range [][]byte{
-			[]byte("EAR15_TEST_ONLY_SELECTED_B_AFTER_A_DOWN"),
-			[]byte("EAR15_TEST_ONLY_STALE_A_RECOVERY_DENIED"),
-		} {
+		markers := [][]byte{[]byte("EAR15_TEST_ONLY_SELECTED_B_AFTER_A_DOWN"), []byte("EAR15_TEST_ONLY_STALE_A_RECOVERY_DENIED")}
+		if os.Getenv("PAWTALK_QUALIFY_EXACT_AUTO_STANDBY_TEXT") == "1" {
+			markers = [][]byte{[]byte("EAR15_EXACT_AUTO_B_FROM_GUARDED_LOOKUP_TIMEOUT")}
+		}
+		for _, marker := range markers {
 			if !bytes.Contains(diagnostics.Bytes(), marker) {
 				t.Fatalf("test-only standby selector phase was not observed: %s", marker)
 			}
 		}
-		t.Log("test-only selector chose exact authorized B after A failed and refused stale A after transport recovered")
+		if os.Getenv("PAWTALK_QUALIFY_EXACT_AUTO_STANDBY_TEXT") == "1" {
+			t.Log("Windows Electron staged exact new text on B after Go A timed out during guarded lookup")
+		} else {
+			t.Log("test-only selector chose exact authorized B after A failed and refused stale A after transport recovered")
+		}
 	}
 	if os.Getenv("PAWTALK_QUALIFY_TWO_SIDED_PAW") == "1" {
 		prefix := []byte("PAW_TWO_SIDED_RESULT ")

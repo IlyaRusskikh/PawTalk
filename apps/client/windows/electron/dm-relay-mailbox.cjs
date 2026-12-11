@@ -727,9 +727,10 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
       const reply = await new Promise((resolve, reject) => {
         const signals = [lifetime.signal, AbortSignal.timeout(finishUpload ? transferTimeoutMs : requestTimeoutMs)];
         if (operationSignal) signals.push(operationSignal);
+        const requestSignal = AbortSignal.any(signals);
         const request = https.request(url, {
           method: 'POST', agent, headers, maxHeaderSize: 8192,
-          signal: AbortSignal.any(signals),
+          signal: requestSignal,
         }, response => {
           if (payload.op === 'claimConsentPreKey') {
             consentPreKeyExpired = response.headersDistinct['pawtalk-consent-prekey-expired'];
@@ -808,7 +809,12 @@ async function openRelayMailbox({ origin, expected, signChallenge, signal, openT
         });
         request.once('upgrade', () => reject(mailboxError('PROTOCOL')));
         request.once('error', error => {
-          reject(mailboxError(error.code?.startsWith('HPE_') ? 'PROTOCOL' : 'CLOSED'));
+          const failure = mailboxError(error.code?.startsWith('HPE_') ? 'PROTOCOL' : 'CLOSED');
+          if (error?.name === 'AbortError' && operationSignal?.aborted &&
+              operationSignal.reason?.name === 'TimeoutError' && requestSignal.reason === operationSignal.reason) {
+            failure.operationTimedOut = true;
+          }
+          reject(failure);
         });
         request.end(body);
       });

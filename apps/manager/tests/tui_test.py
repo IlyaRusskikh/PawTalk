@@ -784,14 +784,25 @@ raise SystemExit(fullscreen_tui('en',execute))
                 self.assertEqual(len(displayed), 1)
                 self.assertEqual(displayed[0][0], resources)
                 body = displayed[0][1]
-                for name, profiles, connections, attachments, queue, ttl in (
-                    ('home', 50, 25, 2, 128, 14), ('standard', 200, 100, 10, 512, 30), ('extended', 1000, 500, 50, 2048, 30),
-                ):
-                    limits = cli.text('tui_relay_capacity_values', lang).format(
-                        profiles=profiles, connections=connections, attachments=attachments, queue=queue, ttl=ttl)
-                    self.assertIn(f"{cli.text('tui_relay_capacity_' + name, lang)}\n{limits}", body)
-                for key in ('tui_relay_capacity_planning', 'tui_relay_connections_unavailable', 'tui_relay_disk_unavailable'):
+                for key in ('tui_relay_capacity_planning', 'tui_relay_metrics_unavailable',
+                            'tui_relay_connections_unavailable', 'tui_relay_disk_unavailable'):
                     self.assertIn(cli.text(key, lang), body)
+
+    def test_relay_capacity_panel_uses_only_fresh_reported_metrics(self):
+        now = 1796000000000
+        observation = {'observedAtMs': now, 'metrics': {
+            'profiles': {'value': 8, 'limit': 10}, 'queueBytes': {'value': 512},
+        }}
+        with patch.object(cli.time, 'time_ns', return_value=now * 1000000):
+            for lang in ('ru', 'en'):
+                with self.subTest(lang=lang):
+                    body = cli._tui_relay_capacity_reference(observation, lang)
+                    self.assertIn(f"{cli.text('tui_relay_metric_profiles', lang)} 8 / 10", body)
+                    self.assertIn(f"{cli.text('tui_relay_metric_queueBytes', lang)} 512", body)
+                    self.assertNotIn(f"{cli.text('tui_relay_metric_queueBytes', lang)} 512 /", body)
+        with patch.object(cli.time, 'time_ns', return_value=(now + 5000) * 1000000):
+            self.assertIn(cli.text('tui_relay_metrics_unavailable', 'en'),
+                          cli._tui_relay_capacity_reference(observation, 'en'))
 
     def test_windows_tui_reads_relay_and_recovery_without_service_control(self):
         output = io.StringIO()
@@ -830,7 +841,7 @@ raise SystemExit(fullscreen_tui('en',execute))
                 quarantined = snapshot('quarantined','active',False)
                 stopped = snapshot('quarantined','inactive',False)
                 snapshots = iter((genesis,genesis,active,active,active,quarantined,quarantined,quarantined,stopped))
-                commands, shown = [], []
+                commands, shown, prompts = [], [], []
                 selections = iter((('start',),('stop','restart'),('stop','restart'),('stop',),()))
                 choices = iter((3,4,4,3,None))
 
@@ -850,13 +861,17 @@ raise SystemExit(fullscreen_tui('en',execute))
                     self.assertIn(cli.text('tui_relay_live',lang),status)
                     return next(choices)
 
-                ui = SimpleNamespace(lang=lang,choose=choose,approve=lambda *_: True,
+                ui = SimpleNamespace(lang=lang,choose=choose,approve=lambda _label, prompt: prompts.append(prompt) or True,
                                      run=lambda heading,command: commands.append(command),
                                      show=lambda heading,message: shown.append(message))
                 with patch.object(cli.sys,'platform','linux'), patch.object(cli,'WINDOWS',False):
                     cli.tui_relay_overview(execute,ui)
                 self.assertEqual(commands,[('relay-authority','start'),('relay-authority','restart'),('relay-authority','stop')])
                 self.assertEqual(shown,[cli.text('tui_relay_action_changed',lang)])
+                self.assertIn(cli.text('tui_relay_start_confirm', lang), prompts)
+                self.assertIn(cli.text('tui_relay_stop_confirm', lang), prompts)
+                self.assertIn(cli.text('tui_relay_restart_confirm', lang), prompts)
+                self.assertNotEqual(cli.text('tui_relay_restart_confirm', lang), cli.text('tui_relay_start_confirm', lang))
 
     def test_relay_registration_is_separate_from_start_and_rechecks_authority(self):
         ready = dict(hostState='checkpoint',supervisorState='unregistered',startAllowed=False,

@@ -8,7 +8,7 @@ const { countPendingOutgoingDMTextFromTransaction } = require('./dm-outgoing-tex
 const { readProposedRelayRoute } = require('./dm-relay-route-proposal.cjs');
 
 const routeFields = ['origin', 'relayId', 'generationId', 'tlsFingerprint'];
-const probeTimeoutMs = 4000;
+const maxProbeTimeoutMs = 4000;
 const isId = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 const sameRoute = (left, right) => left === right || (left && right && routeFields.every(field => left[field] === right[field]));
 
@@ -24,7 +24,11 @@ async function isFriendsRelaySelectionMissing(tx, { device, profileId, peerId, r
   return requireCurrent() && selected.route === null;
 }
 
-function createFriendsRelayDiagnostics({ devices, consent, listStandbyTarget, clock = Date.now, elapsedTime = () => performance.now() }) {
+function createFriendsRelayDiagnostics({ devices, consent, listStandbyTarget, clock = Date.now,
+  elapsedTime = () => performance.now(), probeTimeoutMs = maxProbeTimeoutMs }) {
+  if (!Number.isSafeInteger(probeTimeoutMs) || probeTimeoutMs < 1 || probeTimeoutMs > maxProbeTimeoutMs) {
+    throw new TypeError('Invalid Relay diagnostic timeout');
+  }
   return async ({ storage, profileId, peerId, friendSinceMs, pairRevision, expectedRoute, signal, requireCurrent,
     readAmbiguousIntent }) => {
     const live = () => !signal.aborted && requireCurrent() === true;
@@ -127,6 +131,7 @@ function createFriendsRelayDiagnostics({ devices, consent, listStandbyTarget, cl
 
     const probe = new AbortController();
     const probeSignal = AbortSignal.any([signal, probe.signal, AbortSignal.timeout(probeTimeoutMs)]);
+    const technicalTimeout = () => live() && probeSignal.aborted && probeSignal.reason?.name === 'TimeoutError';
     const requireProbe = () => live() && !probeSignal.aborted;
     const { context, binding, authority: expectedAuthority } = record.direct;
     const exactRoute = async tx => {
@@ -137,13 +142,13 @@ function createFriendsRelayDiagnostics({ devices, consent, listStandbyTarget, cl
     };
 
     let result;
+    let sentAt;
     try {
       const authorized = await consent.authorize({ operation: 'lookup', context: { ...context, expiresAtMs: record.active.expiresAtMs },
         binding, expectedAuthority, storage, signal: probeSignal, requireCurrent: requireProbe });
       if (!authorized?.mailbox || authorized.binding !== binding || !authorized.requireCurrent()) {
         result = probeSignal.aborted ? { availability: 'unavailable', issue: 'relay-unavailable' } : { issue: 'consent-missing' };
       } else {
-        let sentAt;
         const reply = await authorized.mailbox.lookupDirectConsent({ digest: record.digest }, {
           signal: probeSignal,
           async withSend(start) {
@@ -167,7 +172,9 @@ function createFriendsRelayDiagnostics({ devices, consent, listStandbyTarget, cl
     } catch (error) {
       if (error instanceof DiagnosticScopeLost || !live()) return null;
       result = { availability: 'unavailable',
-        issue: error?.code === 'DM_RELAY_MAILBOX_DENIED' ? 'relay-denied' : 'relay-unavailable' };
+        issue: error?.code === 'DM_RELAY_MAILBOX_DENIED' ? 'relay-denied' : 'relay-unavailable',
+        ...(sentAt !== undefined && error?.operationTimedOut === true && technicalTimeout() &&
+          { technicalTimeout: true }) };
     } finally {
       probe.abort();
     }

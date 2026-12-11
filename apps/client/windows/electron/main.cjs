@@ -255,6 +255,8 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
     ...direct,
     ...messaging,
     ...temporaryDelivery,
+    ...(nativeSignal.autoStandbyTextQualification === true && direct?.standbyText?.stageExactNewText &&
+      { autoStandbyTextQualification: true }),
     acceptedConsent: direct?.acceptedConsent ?? consent,
     ...(enableTemporaryFirstContact && { temporaryConsent: createNativeTemporaryFriendsConsent({ ...nativeContext, membership: membershipClient }) }),
     ...(temporarySibling && { openTemporarySiblingDispatcher: createTemporarySiblingDispatcher({
@@ -1254,6 +1256,11 @@ module.exports = Object.freeze({
     const profileExchange = nativeSignal?.profileExchange;
     const routeDisclosure = nativeSignal?.routeDisclosure;
     const standbyText = nativeSignal?.standbyText;
+    if (nativeSignal?.autoStandbyTextQualification !== undefined &&
+        (nativeSignal.autoStandbyTextQualification !== true || requireCompleteTextRoster !== true ||
+          !standbyText || !routeDisclosure?.candidateConsent || inbox !== undefined)) {
+      throw new Error('Development Friends automatic standby qualification cannot be configured');
+    }
     if (standbyText !== undefined && (!routeDisclosure?.candidateConsent || inbox !== undefined ||
         typeof standbyText?.supportsPeer !== 'function')) {
       throw new Error('Development Friends standby text cannot be configured');
@@ -1406,6 +1413,7 @@ module.exports = Object.freeze({
           sharedPins: sharedPins && Object.freeze({ supportsPeer: sharedPins.supportsPeer.bind(sharedPins) }),
           profileExchange: nativeProfileExchange,
           standbyText: standbyText && Object.freeze({ supportsPeer: standbyText.supportsPeer.bind(standbyText) }),
+          ...(nativeSignal.autoStandbyTextQualification === true && { autoStandbyTextQualification: true }),
           routeDisclosure: routeDisclosure && Object.freeze({ ttlMs: routeDisclosure.ttlMs,
             supportsPeer: routeDisclosure.supportsPeer.bind(routeDisclosure), mayDisclose: routeDisclosure.mayDisclose.bind(routeDisclosure),
             ...(routeDisclosure.candidateConsent && { candidateConsent: Object.freeze({ ttlMs: routeDisclosure.candidateConsent.ttlMs,
