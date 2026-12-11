@@ -87,6 +87,7 @@ await cp(path.join(root, 'apps/client/windows/scripts/install-update.ps1'),
   path.join(resources, 'install-update.ps1'));
 const config = {
   appId: 'local.pawtalk.friends.installed.qa', productName: 'PawTalk Friends Installed QA',
+  publish: null,
   electronVersion: '45.2.1', electronDist: path.join(root, 'node_modules/electron/dist'),
   directories: { output },
   files: ['apps/client/windows/dist/**/*', 'apps/client/windows/electron/**/*',
@@ -129,6 +130,8 @@ for (const [name, file] of [
 const installedSignal = path.join(installedResources, 'app.asar.unpacked', 'node_modules', '@signalapp',
   'libsignal-client-win32', 'prebuilds', 'win32-x64', '@signalapp+libsignal-client.node');
 assert.equal(await digest(installedSignal), hashes.signal);
+const installedSignalPackage = path.join(installedResources, 'app.asar', 'node_modules',
+  '@signalapp', 'libsignal-client');
 const probe = `
   const assert = require('node:assert/strict');
   const fs = require('node:fs');
@@ -137,7 +140,9 @@ const probe = `
   const native = require(process.argv[1]);
   const storage = require(process.argv[2]);
   const signal = require(process.argv[3]);
+  const signalApi = require(process.argv[4]);
   assert.ok(Object.keys(signal).length > 0);
+  assert.ok(Object.keys(signalApi).length > 0);
   const scope = Buffer.alloc(32, 3);
   const input = Buffer.from('qa synthetic DPAPI check');
   const sealed = native.protect(input, scope);
@@ -152,17 +157,20 @@ const probe = `
     assert.throws(() => storage.open(db, Buffer.alloc(32, 6), 'verify'));
     key.fill(0);
   } finally { fs.rmSync(scratch, {recursive:true}); }
-  process.stdout.write(JSON.stringify({electron:process.versions.electron, qa:true})+'\\n');
+  process.stdout.write(JSON.stringify({electron:process.versions.electron, qa:true,
+    libsignalJsLoaded:true})+'\\n');
 `;
 const probeResult = spawnSync(exe, ['-e', probe,
   path.join(installedResources, 'pawtalk_friends_dpapi.node'),
-  path.join(installedResources, 'pawtalk_dm_storage.node'), installedSignal], {
+  path.join(installedResources, 'pawtalk_dm_storage.node'), installedSignal,
+  installedSignalPackage], {
   cwd: installed, env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
   windowsHide: true, timeout: 60000, encoding: 'utf8', maxBuffer: 1024 * 1024,
 });
 if (probeResult.error) throw probeResult.error;
 assert.equal(probeResult.status, 0, `Installed QA Electron failed: ${probeResult.stderr}`);
-assert.deepEqual(JSON.parse(probeResult.stdout.trim()), { electron: '45.2.1', qa: true });
+assert.deepEqual(JSON.parse(probeResult.stdout.trim()), { electron: '45.2.1', qa: true,
+  libsignalJsLoaded: true });
 const report = { result: 'INSTALLED_QA_NATIVE_PASS', sourceHead, electron: '45.2.1',
   installerSha256: await digest(installer), nativeSha256: hashes,
   work, installed, noProductionActivation: true };

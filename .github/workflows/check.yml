@@ -410,7 +410,6 @@ jobs:
         if: github.event_name == 'workflow_dispatch' && inputs.component == 'client'
         timeout-minutes: 35
         env:
-          GH_TOKEN: ${{ github.token }}
           ELECTRON_BUILDER_CACHE: ${{ runner.temp }}\electron-builder-cache
           ELECTRON_BUILDER_BINARIES_MIRROR: https://npmmirror.com/mirrors/electron-builder-binaries/
         run: node apps/client/windows/scripts/friends-installed-msvc-qa.mjs
