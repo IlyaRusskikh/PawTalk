@@ -7,10 +7,10 @@ import (
 
 const relayComposeAuthorityDirectory = "/run/pawtalk/relay-authority"
 
-func verifyConfiguredStandaloneRelayAuthority(ctx context.Context, store *membershipStore, binding relayHostBinding, operation string) error {
+func verifyConfiguredStandaloneRelayAuthority(ctx context.Context, store *membershipStore, binding relayHostBinding) error {
 	transport, secret, err := newRelayComposeHostTransport(relayComposeAuthorityDirectory)
 	if err != nil {
 		return err
 	}
-	return verifyOrInitializeRelayStartup(ctx, store, binding, operation, secret, time.Now, transport.observe, transport.genesis)
+	return verifyStandaloneRelayAuthorityDiagnostic(ctx, store, binding, secret, time.Now, transport.observe)
 }

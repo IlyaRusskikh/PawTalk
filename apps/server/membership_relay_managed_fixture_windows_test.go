@@ -71,7 +71,7 @@ func runWindowsRelayStartupFixture(t *testing.T, inherited, rawBinding, genesis,
 	defer store.db.Close()
 	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 	defer cancel()
-	if err := verifyConfiguredStandaloneRelayAuthority(ctx, store, binding, genesis); !errors.Is(err, errRelayHostObservationDenied) {
+	if err := verifyConfiguredStandaloneRelayAuthority(ctx, store, binding); !errors.Is(err, errRelayHostObservationDenied) {
 		t.Fatal("ordinary Windows startup accepted Relay qualification")
 	}
 

@@ -47,6 +47,47 @@ func testRelayStartupBinding(fixture *relaySessionTestFixture) relayHostBinding 
 		Generation: fixture.scope.GenerationID, RuntimeID: strings.Repeat("3", 32)}
 }
 
+func TestStandaloneNoOwnerDiagnosticCannotInitializeGenesis(t *testing.T) {
+	fixture := newRelaySessionTestFixture(t)
+	binding := testRelayStartupBinding(fixture)
+	_, _, secret, _ := relayHostObservationFixture()
+	called := false
+	err := verifyStandaloneRelayAuthorityDiagnostic(t.Context(), fixture.store, binding, secret,
+		func() time.Time { return fixture.now },
+		func(context.Context, relayHostObservationRequest) (relayHostObservationResponse, error) {
+			called = true
+			return relayHostObservationResponse{}, nil
+		})
+	if err == nil || called {
+		t.Fatalf("no-owner diagnostic accepted missing authority or contacted Host: err=%v called=%v", err, called)
+	}
+	if count := relayGenesisTableCount(t, fixture); count != 0 {
+		t.Fatalf("no-owner diagnostic installed %d Relay tables", count)
+	}
+
+	// An existing checkpoint may be observed, but observation still cannot
+	// create a grant or revise the head.
+	roster := newRelayRosterTestFixture(t)
+	authority := relayAuthorityDatabase{db: roster.store.db, scope: roster.scope, maxRows: 16}
+	head := testRelayAuthorityGenesis(t, roster, authority)
+	binding = testRelayStartupBinding(roster)
+	called = false
+	err = verifyStandaloneRelayAuthorityDiagnostic(t.Context(), roster.store, binding, secret,
+		func() time.Time { return roster.now },
+		func(_ context.Context, request relayHostObservationRequest) (relayHostObservationResponse, error) {
+			called = true
+			if request.Head != head {
+				t.Fatal("diagnostic did not observe the exact existing head")
+			}
+			return validRelayHostTestResponse(t, secret, request), nil
+		})
+	if err != nil || !called {
+		t.Fatalf("existing head diagnostic = %v, contacted Host %v", err, called)
+	}
+	expectRelayAuthorityCurrent(t, roster, authority, head, nil)
+	expectRelayAuthorityGrantCount(t, roster, 0)
+}
+
 func TestRelayStartupAuthorityConfirmsExistingCheckpoint(t *testing.T) {
 	fixture := newRelayRosterTestFixture(t)
 	authority := relayAuthorityDatabase{db: fixture.store.db, scope: fixture.scope, maxRows: 16}

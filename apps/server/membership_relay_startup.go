@@ -131,8 +131,15 @@ func configuredStandaloneRelayIdentity() (relayHostBinding, string, bool, error)
 	return binding, operation, true, nil
 }
 
+// The no-owner check is strictly observational. Genesis is reserved for a
+// qualified Relay owner, never for a Community-only diagnostic.
+func verifyStandaloneRelayAuthorityDiagnostic(ctx context.Context, store *membershipStore, binding relayHostBinding,
+	secret [32]byte, clock func() time.Time, observe exchangeRelayHostObservation) error {
+	return verifyRelayStartupAuthority(ctx, store, binding, secret, clock, observe)
+}
+
 func startStandaloneRelayAuthorityCheck(ctx context.Context, store *membershipStore) func() {
-	binding, operation, present, err := configuredStandaloneRelayIdentity()
+	binding, _, present, err := configuredStandaloneRelayIdentity()
 	if !present {
 		return func() {}
 	}
@@ -148,7 +155,7 @@ func startStandaloneRelayAuthorityCheck(ctx context.Context, store *membershipSt
 		retry := time.NewTicker(250 * time.Millisecond)
 		defer retry.Stop()
 		for checkCtx.Err() == nil {
-			if err := verifyConfiguredStandaloneRelayAuthority(checkCtx, store, binding, operation); err == nil {
+			if err := verifyConfiguredStandaloneRelayAuthority(checkCtx, store, binding); err == nil {
 				// This diagnostic runs only when standalone has no compiled Relay
 				// owner. A matching Host head is not permission to serve a mailbox.
 				log.Print("DM Relay Host authority head verified; Relay remains unavailable without a qualified launch owner.")

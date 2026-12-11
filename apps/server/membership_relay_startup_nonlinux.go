@@ -4,6 +4,6 @@ package main
 
 import "context"
 
-func verifyConfiguredStandaloneRelayAuthority(context.Context, *membershipStore, relayHostBinding, string) error {
+func verifyConfiguredStandaloneRelayAuthority(context.Context, *membershipStore, relayHostBinding) error {
 	return errRelayHostObservationDenied
 }
