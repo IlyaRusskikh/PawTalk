@@ -47,10 +47,8 @@ tests cover the marker/setting boundary and replacement of an existing `on`
 setting. This store is not yet wired to Main, and its files do not provide
 protection against manual local modification or a full filesystem rollback.
 
-Before exposing the option, implement a versioned atomic per-profile setting and
-an explicit migration marker. Missing or corrupt state after migration must close
-Paw; a profile that predates EAR-16 may be initialized off only through the
-verified migration path. Enabling, disabling and weakening the idle policy require
+Before exposing the option, wire the settings store through a verified profile
+migration path. Enabling, disabling and weakening the idle policy require
 fresh interactive verification. Bind the controller to the existing
 `friends-system-access` gate and its IPC generation checks, then audit every Paw
 IPC, protected history/outbox, Relay receiver, drafts, badges, notifications,
