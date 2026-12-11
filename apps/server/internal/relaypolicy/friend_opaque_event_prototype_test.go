@@ -53,6 +53,8 @@ func opaqueDevice(c byte) string {
 	return string(data)
 }
 
+func opaqueFixedClock(now time.Time) func() time.Time { return func() time.Time { return now } }
+
 func reserveOpaqueFixture(t *testing.T, db *sql.DB, scope FriendCodeScope, now time.Time,
 	limits OpaqueFriendLimits, env OpaqueFriendEnvelope) (OpaqueFriendRecord, bool, error) {
 	t.Helper()
@@ -82,7 +84,7 @@ func TestOpaqueFriendPrototypeExactRetryCapacityAndLegacyIsolation(t *testing.T)
 		t.Fatalf("changed retry=%v", err)
 	}
 	broker := &publicationTestBroker{putError: errors.New("lost broker acknowledgement")}
-	seq, err := PublishOpaqueFriendPrototypeEvent(t.Context(), db, broker, scope, now, env.EventID, env.Ciphertext)
+	seq, err := PublishOpaqueFriendPrototypeEvent(t.Context(), db, broker, scope, opaqueFixedClock(now), env.EventID, env.Ciphertext)
 	if err != nil || seq != 41 || broker.puts != 1 {
 		t.Fatalf("ambiguous publish: seq=%d puts=%d err=%v", seq, broker.puts, err)
 	}
@@ -95,11 +97,11 @@ func TestOpaqueFriendPrototypeExactRetryCapacityAndLegacyIsolation(t *testing.T)
 		t.Fatal(err)
 	}
 	db = openGrantTestDB(t, databasePath)
-	seq, err = PublishOpaqueFriendPrototypeEvent(t.Context(), db, broker, scope, now, env.EventID, env.Ciphertext)
+	seq, err = PublishOpaqueFriendPrototypeEvent(t.Context(), db, broker, scope, opaqueFixedClock(now), env.EventID, env.Ciphertext)
 	if err != nil || seq != 41 || broker.puts != 1 {
 		t.Fatalf("restart retry: seq=%d puts=%d err=%v", seq, broker.puts, err)
 	}
-	if _, err = PublishOpaqueFriendPrototypeEvent(t.Context(), db, broker, scope, now, env.EventID, changed.Ciphertext); !errors.Is(err, ErrOpaqueFriendConflict) {
+	if _, err = PublishOpaqueFriendPrototypeEvent(t.Context(), db, broker, scope, opaqueFixedClock(now), env.EventID, changed.Ciphertext); !errors.Is(err, ErrOpaqueFriendConflict) {
 		t.Fatalf("changed publication=%v", err)
 	}
 	if err = grantTxn(t.Context(), db, func(tx *sql.Tx) error {
@@ -152,7 +154,7 @@ func TestOpaqueFriendPrototypeRejectsWrongScopeRevocationAndExpiry(t *testing.T)
 	}
 	revokeTestGrant(t, db, now.Add(time.Second), Revocation{GrantID: "recipient-grant"}, nil)
 	if _, err := PublishOpaqueFriendPrototypeEvent(context.Background(), db, &publicationTestBroker{}, scope,
-		now.Add(2*time.Second), env.EventID, env.Ciphertext); !errors.Is(err, ErrOpaqueFriendDenied) {
+		opaqueFixedClock(now.Add(2*time.Second)), env.EventID, env.Ciphertext); !errors.Is(err, ErrOpaqueFriendDenied) {
 		t.Fatalf("publish after revoke=%v", err)
 	}
 	if _, _, err := reserveOpaqueFixture(t, db, scope, now.Add(2*time.Second), limits, env); !errors.Is(err, ErrOpaqueFriendDenied) {
@@ -169,7 +171,7 @@ func TestOpaqueFriendPrototypeRevocationDuringBrokerWriteKeepsJournalClosed(t *t
 		revokeTestGrant(t, db, now.Add(time.Second), Revocation{GrantID: "sender-grant"}, nil)
 		return nil
 	}}
-	if _, err := PublishOpaqueFriendPrototypeEvent(t.Context(), db, broker, scope, now.Add(2*time.Second),
+	if _, err := PublishOpaqueFriendPrototypeEvent(t.Context(), db, broker, scope, opaqueFixedClock(now.Add(2*time.Second)),
 		env.EventID, env.Ciphertext); !errors.Is(err, ErrOpaqueFriendDenied) {
 		t.Fatalf("concurrent revoke must not finalize publication: %v", err)
 	}
@@ -213,7 +215,7 @@ func TestOpaqueFriendPrototypeCapabilityRetryAndExplicitRevocation(t *testing.T)
 		t.Fatal(err)
 	}
 	broker := &opaquePrototypeBroker{}
-	if _, err := PublishOpaqueFriendPrototypeEvent(t.Context(), db, broker, scope, now,
+	if _, err := PublishOpaqueFriendPrototypeEvent(t.Context(), db, broker, scope, opaqueFixedClock(now),
 		env.EventID, env.Ciphertext); err != nil {
 		t.Fatal(err)
 	}
@@ -239,7 +241,7 @@ func TestOpaqueFriendPrototypeCapabilityRetryAndExplicitRevocation(t *testing.T)
 	if _, _, err := reserveOpaqueFixture(t, db, scope, now.Add(2*time.Second), limits, env); !errors.Is(err, ErrOpaqueFriendDenied) {
 		t.Fatalf("reserve after revoke=%v", err)
 	}
-	if _, err := PublishOpaqueFriendPrototypeEvent(t.Context(), db, broker, scope, now.Add(2*time.Second),
+	if _, err := PublishOpaqueFriendPrototypeEvent(t.Context(), db, broker, scope, opaqueFixedClock(now.Add(2*time.Second)),
 		env.EventID, env.Ciphertext); !errors.Is(err, ErrOpaqueFriendDenied) {
 		t.Fatalf("publish after revoke=%v", err)
 	}
@@ -303,4 +305,70 @@ func TestOpaqueFriendPrototypeCapabilityRetryAndExplicitRevocation(t *testing.T)
 	}); !errors.Is(err, ErrOpaqueFriendDenied) {
 		t.Fatalf("reissued revoked bearer after reopen=%v", err)
 	}
+}
+
+func TestOpaqueFriendPrototypePublishRechecksFreshTimeAndPublishedRetryAuthority(t *testing.T) {
+	t.Run("expiry during broker operation", func(t *testing.T) {
+		db, now, scope, limits, env := opaquePrototypeFixture(t)
+		if _, _, err := reserveOpaqueFixture(t, db, scope, now, limits, env); err != nil {
+			t.Fatal(err)
+		}
+		fresh := now
+		broker := &publicationTestBroker{firstLookup: func(context.Context) error {
+			fresh = env.ExpiresAt.Add(time.Millisecond)
+			return nil
+		}}
+		if _, err := PublishOpaqueFriendPrototypeEvent(t.Context(), db, broker, scope,
+			func() time.Time { return fresh }, env.EventID, env.Ciphertext); !errors.Is(err, ErrOpaqueFriendDenied) {
+			t.Fatalf("expired broker handoff=%v", err)
+		}
+		if broker.puts != 1 {
+			t.Fatalf("expected ambiguous broker bytes, puts=%d", broker.puts)
+		}
+		var sequence int64
+		if err := db.QueryRowContext(t.Context(), `SELECT broker_sequence FROM relay_friend_opaque_events
+			WHERE relay_id=? AND generation_id=? AND event_id=?`, scope.RelayID,
+			scope.GenerationID, env.EventID).Scan(&sequence); err != nil || sequence != 0 {
+			t.Fatalf("expired publication finalized: sequence=%d err=%v", sequence, err)
+		}
+	})
+	t.Run("already published retry revoked during broker lookup", func(t *testing.T) {
+		db, now, scope, limits, env := opaquePrototypeFixture(t)
+		if _, _, err := reserveOpaqueFixture(t, db, scope, now, limits, env); err != nil {
+			t.Fatal(err)
+		}
+		broker := &publicationTestBroker{}
+		if _, err := PublishOpaqueFriendPrototypeEvent(t.Context(), db, broker, scope,
+			opaqueFixedClock(now), env.EventID, env.Ciphertext); err != nil {
+			t.Fatal(err)
+		}
+		secret, err := base64.RawURLEncoding.DecodeString(env.Capability)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cap := OpaqueFriendCapability{SenderID: env.SenderID, SenderDeviceID: env.SenderDeviceID,
+			SenderGrantID: env.SenderGrantID, RecipientID: env.RecipientID,
+			RecipientDeviceID: env.RecipientDeviceID, RecipientGrantID: "recipient-grant",
+			SecretDigest: sha256.Sum256(secret), ExpiresAt: now.Add(30 * time.Minute)}
+		fresh := now
+		broker.lookups = 0
+		broker.firstLookup = func(context.Context) error {
+			fresh = now.Add(2 * time.Second)
+			return grantTxn(t.Context(), db, func(tx *sql.Tx) error {
+				changed, err := RevokeOpaqueFriendPrototypeCapability(t.Context(), tx, scope,
+					now.Add(time.Second), cap)
+				if !changed || err != nil {
+					t.Fatalf("fixture revoke changed=%v err=%v", changed, err)
+				}
+				return nil
+			})
+		}
+		if _, err := PublishOpaqueFriendPrototypeEvent(t.Context(), db, broker, scope,
+			func() time.Time { return fresh }, env.EventID, env.Ciphertext); !errors.Is(err, ErrOpaqueFriendDenied) {
+			t.Fatalf("published retry after revoke=%v", err)
+		}
+		if broker.puts != 1 {
+			t.Fatalf("duplicate retry republished bytes: puts=%d", broker.puts)
+		}
+	})
 }

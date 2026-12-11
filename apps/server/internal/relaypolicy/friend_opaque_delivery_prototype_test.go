@@ -5,7 +5,9 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	"encoding/base64"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 )
@@ -67,7 +69,7 @@ func TestOpaqueFriendPrototypeOutOfOrderInboxFetchAckAndReopen(t *testing.T) {
 		if _, _, err := reserveOpaqueFixture(t, db, scope, now, limits, event); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := PublishOpaqueFriendPrototypeEvent(t.Context(), db, broker, scope, now, event.EventID, event.Ciphertext); err != nil {
+		if _, err := PublishOpaqueFriendPrototypeEvent(t.Context(), db, broker, scope, opaqueFixedClock(now), event.EventID, event.Ciphertext); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -153,7 +155,7 @@ func TestOpaqueFriendPrototypeFetchRechecksAfterBrokerAndRevokedAck(t *testing.T
 		t.Fatal(err)
 	}
 	broker := &opaquePrototypeBroker{}
-	if _, err := PublishOpaqueFriendPrototypeEvent(t.Context(), db, broker, scope, now, env.EventID, env.Ciphertext); err != nil {
+	if _, err := PublishOpaqueFriendPrototypeEvent(t.Context(), db, broker, scope, opaqueFixedClock(now), env.EventID, env.Ciphertext); err != nil {
 		t.Fatal(err)
 	}
 	target := FriendRequestDeliveryTarget{RequesterID: env.SenderID, RequestID: env.EventID,
@@ -184,7 +186,7 @@ func TestOpaqueFriendPrototypeConcurrentReserveDuringFetch(t *testing.T) {
 		t.Fatal(err)
 	}
 	broker := &opaquePrototypeBroker{}
-	if _, err := PublishOpaqueFriendPrototypeEvent(t.Context(), db, broker, scope, now, first.EventID, first.Ciphertext); err != nil {
+	if _, err := PublishOpaqueFriendPrototypeEvent(t.Context(), db, broker, scope, opaqueFixedClock(now), first.EventID, first.Ciphertext); err != nil {
 		t.Fatal(err)
 	}
 	second := first
@@ -195,7 +197,7 @@ func TestOpaqueFriendPrototypeConcurrentReserveDuringFetch(t *testing.T) {
 		broker.beforeGet = nil
 		_, _, concurrentErr = reserveOpaqueFixture(t, db, scope, now, limits, second)
 		if concurrentErr == nil {
-			_, concurrentErr = PublishOpaqueFriendPrototypeEvent(t.Context(), db, broker, scope, now, second.EventID, second.Ciphertext)
+			_, concurrentErr = PublishOpaqueFriendPrototypeEvent(t.Context(), db, broker, scope, opaqueFixedClock(now), second.EventID, second.Ciphertext)
 		}
 	}
 	target := FriendRequestDeliveryTarget{RequesterID: first.SenderID, RequestID: first.EventID,
@@ -220,5 +222,84 @@ func TestOpaqueFriendPrototypeConcurrentReserveDuringFetch(t *testing.T) {
 		return nil
 	}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestOpaqueFriendPrototypeInboxAdvancesPastRevokedSenderWithoutHidingLaterEvent(t *testing.T) {
+	db, now, scope, limits, first := opaquePrototypeFixture(t)
+	limits.MaxRetainedEvents = opaqueFriendPrototypeScanLimit + 2
+	limits.MaxEventsPerCapability = opaqueFriendPrototypeScanLimit + 1
+	limits.MaxReservedBytes = 8192
+	addFriendCodeGrant(t, db, now, "sender-b-grant", "sender-b")
+	secret := []byte("abcdef0123456789abcdef0123456789")
+	second := first
+	second.SenderID = "sender-b"
+	second.SenderDeviceID = opaqueDevice('c')
+	second.SenderGrantID = "sender-b-grant"
+	second.Capability = base64.RawURLEncoding.EncodeToString(secret)
+	second.EventID = "b-valid"
+	second.Ciphertext = []byte("opaque Signal packet b")
+	cap := OpaqueFriendCapability{SenderID: second.SenderID, SenderDeviceID: second.SenderDeviceID,
+		SenderGrantID: second.SenderGrantID, RecipientID: second.RecipientID,
+		RecipientDeviceID: second.RecipientDeviceID, RecipientGrantID: "recipient-grant",
+		SecretDigest: sha256.Sum256(secret), ExpiresAt: now.Add(30 * time.Minute)}
+	if err := grantTxn(t.Context(), db, func(tx *sql.Tx) error {
+		return RecordOpaqueFriendPrototypeCapability(t.Context(), tx, scope, now, limits, cap)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	broker := &opaquePrototypeBroker{}
+	for i := 0; i < opaqueFriendPrototypeScanLimit; i++ {
+		event := first
+		event.EventID = fmt.Sprintf("a-%02d", i)
+		event.Ciphertext = []byte(fmt.Sprintf("opaque Signal packet a-%02d", i))
+		if _, _, err := reserveOpaqueFixture(t, db, scope, now, limits, event); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := PublishOpaqueFriendPrototypeEvent(t.Context(), db, broker, scope,
+			opaqueFixedClock(now), event.EventID, event.Ciphertext); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, _, err := reserveOpaqueFixture(t, db, scope, now, limits, second); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := PublishOpaqueFriendPrototypeEvent(t.Context(), db, broker, scope,
+		opaqueFixedClock(now), second.EventID, second.Ciphertext); err != nil {
+		t.Fatal(err)
+	}
+	list := func(at time.Time, after OpaqueFriendPrototypeCursor) ([]OpaqueFriendPrototypeInboxItem, *OpaqueFriendPrototypeCursor) {
+		t.Helper()
+		var items []OpaqueFriendPrototypeInboxItem
+		var next *OpaqueFriendPrototypeCursor
+		if err := grantTxn(t.Context(), db, func(tx *sql.Tx) error {
+			var err error
+			items, next, err = ListOpaqueFriendPrototypeEventsForDevice(t.Context(), tx, scope,
+				at, first.RecipientID, first.RecipientDeviceID,
+				"recipient-grant", after)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return items, next
+	}
+	visible, visibleNext := list(now, OpaqueFriendPrototypeCursor{})
+	if len(visible) != OpaqueFriendPrototypePageLimit || visibleNext == nil ||
+		visibleNext.Sequence != OpaqueFriendPrototypePageLimit {
+		t.Fatalf("visible page boundary: count=%d next=%+v", len(visible), visibleNext)
+	}
+	visible, visibleNext = list(now, *visibleNext)
+	if len(visible) != OpaqueFriendPrototypePageLimit || visibleNext == nil ||
+		visibleNext.Sequence != 2*OpaqueFriendPrototypePageLimit {
+		t.Fatalf("second visible page boundary: count=%d next=%+v", len(visible), visibleNext)
+	}
+	revokeTestGrant(t, db, now.Add(time.Second), Revocation{GrantID: first.SenderGrantID}, nil)
+	items, next := list(now.Add(2*time.Second), OpaqueFriendPrototypeCursor{})
+	if len(items) != 0 || next == nil || next.Sequence != opaqueFriendPrototypeScanLimit {
+		t.Fatalf("bounded revoked-sender page: items=%d next=%+v", len(items), next)
+	}
+	items, next = list(now.Add(2*time.Second), *next)
+	if len(items) != 1 || items[0].EventID != second.EventID || items[0].SenderID != second.SenderID || next != nil {
+		t.Fatalf("later valid sender hidden: items=%+v next=%+v", items, next)
 	}
 }

@@ -6,10 +6,12 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
+	"errors"
 	"time"
 )
 
 const OpaqueFriendPrototypePageLimit = 16
+const opaqueFriendPrototypeScanLimit = 64
 
 type OpaqueFriendPrototypeInboxItem struct {
 	SenderID  string
@@ -35,10 +37,12 @@ func ListOpaqueFriendPrototypeEventsForDevice(ctx context.Context, tx *sql.Tx, s
 		(after.EventID != "" && !validGrantID(after.EventID)) {
 		return nil, nil, ErrOpaqueFriendDenied
 	}
-	if _, err := ActiveGrantExpiry(ctx, tx, now.UnixMilli(), recipientID, recipientGrantID); err != nil {
+	recipientUntil, err := ActiveGrantExpiry(ctx, tx, now.UnixMilli(), recipientID, recipientGrantID)
+	if err != nil {
 		return nil, nil, ErrOpaqueFriendDenied
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT e.event_id,e.broker_sequence FROM relay_friend_opaque_events e
+	rows, err := tx.QueryContext(ctx, `SELECT e.event_id,e.broker_sequence,c.sender_id,c.sender_grant_id
+		FROM relay_friend_opaque_events e
 		JOIN relay_friend_opaque_capabilities c USING (relay_id,generation_id,secret_digest)
 		WHERE e.relay_id=? AND e.generation_id=? AND e.recipient_id=? AND e.recipient_device_id=?
 		AND c.recipient_grant_id=? AND (e.broker_sequence>? OR
@@ -48,43 +52,65 @@ func ListOpaqueFriendPrototypeEventsForDevice(ctx context.Context, tx *sql.Tx, s
 		ORDER BY e.broker_sequence,e.event_id LIMIT ?`, scope.RelayID, scope.GenerationID, recipientID,
 		recipientDeviceID, recipientGrantID, after.Sequence, after.Sequence, after.EventID,
 		now.UnixMilli(), now.UnixMilli(),
-		OpaqueFriendPrototypePageLimit+1)
+		opaqueFriendPrototypeScanLimit+1)
 	if err != nil {
 		return nil, nil, err
 	}
-	var ids []OpaqueFriendPrototypeCursor
+	type candidate struct {
+		cursor                  OpaqueFriendPrototypeCursor
+		senderID, senderGrantID string
+	}
+	var candidates []candidate
 	for rows.Next() {
-		var id string
-		var sequence uint64
-		if err := rows.Scan(&id, &sequence); err != nil {
+		var entry candidate
+		if err := rows.Scan(&entry.cursor.EventID, &entry.cursor.Sequence,
+			&entry.senderID, &entry.senderGrantID); err != nil {
 			rows.Close()
 			return nil, nil, err
 		}
-		ids = append(ids, OpaqueFriendPrototypeCursor{Sequence: sequence, EventID: id})
+		candidates = append(candidates, entry)
 	}
 	err = rows.Err()
 	rows.Close()
 	if err != nil {
 		return nil, nil, err
 	}
-	var next *OpaqueFriendPrototypeCursor
-	if len(ids) > OpaqueFriendPrototypePageLimit {
-		ids = ids[:OpaqueFriendPrototypePageLimit]
-		cursor := ids[len(ids)-1]
-		next = &cursor
-	}
-	items := make([]OpaqueFriendPrototypeInboxItem, 0, len(ids))
-	for _, cursor := range ids {
-		row, err := readOpaqueFriendRecord(ctx, tx, scope, cursor.EventID)
+	items := make([]OpaqueFriendPrototypeInboxItem, 0, OpaqueFriendPrototypePageLimit)
+	processed := 0
+	for _, entry := range candidates {
+		if processed == opaqueFriendPrototypeScanLimit || len(items) == OpaqueFriendPrototypePageLimit {
+			break
+		}
+		processed++
+		row, err := readOpaqueFriendRecord(ctx, tx, scope, entry.cursor.EventID)
 		if err != nil || row.RecipientID != recipientID || row.RecipientDeviceID != recipientDeviceID ||
-			row.Sequence != cursor.Sequence || row.Acknowledged || !row.ExpiresAt.After(now) {
+			row.Sequence != entry.cursor.Sequence || row.Acknowledged || !row.ExpiresAt.After(now) ||
+			row.SenderID != entry.senderID {
 			return nil, nil, ErrOpaqueFriendJournal
+		}
+		// A revoked or shortened sender grant makes only this event
+		// ineligible. Advancing the cursor over it keeps later senders
+		// reachable without an unbounded scan in one request.
+		senderUntil, err := ActiveGrantExpiry(ctx, tx, now.UnixMilli(), entry.senderID, entry.senderGrantID)
+		if errors.Is(err, ErrGrantNotFound) {
+			continue
+		}
+		if err != nil {
+			return nil, nil, err
+		}
+		if row.ExpiresAt.UnixMilli() > senderUntil || row.ExpiresAt.UnixMilli() > recipientUntil {
+			continue
 		}
 		if err := opaqueFriendPrototypeAuthorized(ctx, tx, scope, now, row); err != nil {
 			return nil, nil, err
 		}
 		items = append(items, OpaqueFriendPrototypeInboxItem{SenderID: row.SenderID,
-			EventID: cursor.EventID, Sequence: row.Sequence, ExpiresAt: row.ExpiresAt})
+			EventID: entry.cursor.EventID, Sequence: row.Sequence, ExpiresAt: row.ExpiresAt})
+	}
+	var next *OpaqueFriendPrototypeCursor
+	if processed > 0 && processed < len(candidates) {
+		cursor := candidates[processed-1].cursor
+		next = &cursor
 	}
 	return items, next, nil
 }

@@ -91,7 +91,8 @@ func InstallOpaqueFriendPrototypeSchema(ctx context.Context, tx *sql.Tx) error {
 			CHECK (ciphertext_bytes > 0), CHECK (broker_sequence >= 0)
 		) STRICT, WITHOUT ROWID;
 		CREATE INDEX relay_friend_opaque_recipient ON relay_friend_opaque_events
-			(relay_id, generation_id, recipient_id, recipient_device_id, event_id);
+			(relay_id, generation_id, recipient_id, recipient_device_id, broker_sequence, event_id)
+			WHERE broker_sequence>0 AND acknowledged=0;
 	`)
 	return err
 }
@@ -379,8 +380,12 @@ func opaqueFriendPrototypeAuthorized(ctx context.Context, tx *sql.Tx, scope Frie
 // PublishOpaqueFriendPrototypeEvent checks broker readback before recording
 // PubAck. Ambiguous broker errors leave the reservation charged for exact retry.
 func PublishOpaqueFriendPrototypeEvent(ctx context.Context, db *sql.DB, broker FriendRequestBroker,
-	scope FriendCodeScope, now time.Time, eventID string, ciphertext []byte) (uint64, error) {
-	if db == nil || broker == nil || now.UnixMilli() <= 0 || len(ciphertext) == 0 {
+	scope FriendCodeScope, clock func() time.Time, eventID string, ciphertext []byte) (uint64, error) {
+	if db == nil || broker == nil || clock == nil || len(ciphertext) == 0 {
+		return 0, ErrOpaqueFriendDenied
+	}
+	now := clock()
+	if now.UnixMilli() <= 0 {
 		return 0, ErrOpaqueFriendDenied
 	}
 	key, err := OpaqueFriendPrototypeBrokerKey(scope, eventID)
@@ -426,8 +431,12 @@ func PublishOpaqueFriendPrototypeEvent(ctx context.Context, db *sql.DB, broker F
 		(row.Sequence != 0 && row.Sequence != stored.Sequence) {
 		return 0, ErrOpaqueFriendConflict
 	}
-	if row.Sequence != 0 {
-		return row.Sequence, nil
+	// A broker lookup or publication may block while the grant, capability, or
+	// event expires or is revoked. This check also applies to an already-published
+	// exact retry; a broker match alone never authorizes a successful response.
+	fresh := clock()
+	if fresh.UnixMilli() <= 0 || fresh.Before(now) {
+		return 0, ErrOpaqueFriendDenied
 	}
 	tx, err = db.BeginTx(ctx, nil)
 	if err != nil {
@@ -435,11 +444,20 @@ func PublishOpaqueFriendPrototypeEvent(ctx context.Context, db *sql.DB, broker F
 	}
 	defer tx.Rollback()
 	current, err := readOpaqueFriendRecord(ctx, tx, scope, eventID)
-	if err != nil || current != row || !current.ExpiresAt.After(now) {
+	if err != nil || current != row {
 		return 0, ErrOpaqueFriendJournal
 	}
-	if err := opaqueFriendPrototypeAuthorized(ctx, tx, scope, now, current); err != nil {
+	if !current.ExpiresAt.After(fresh) {
+		return 0, ErrOpaqueFriendDenied
+	}
+	if err := opaqueFriendPrototypeAuthorized(ctx, tx, scope, fresh, current); err != nil {
 		return 0, err
+	}
+	if row.Sequence != 0 {
+		if err := tx.Commit(); err != nil {
+			return 0, err
+		}
+		return row.Sequence, nil
 	}
 	result, err := tx.ExecContext(ctx, `UPDATE relay_friend_opaque_events SET broker_sequence=?
 		WHERE relay_id=? AND generation_id=? AND event_id=? AND broker_sequence=0`,
