@@ -22,6 +22,8 @@ const (
 	relayDeviceMailboxReleasedTable = "relay_device_mailbox_released"
 	relayDeviceMailboxSlotsTable    = "relay_device_mailbox_broker_slots"
 	relayDeviceMailboxBudgetTable   = "relay_device_mailbox_broker_budget"
+	relayDirectPairPredecessorTable = "relay_direct_pair_predecessors"
+	relayDirectPairReauthTable      = "relay_direct_pair_reauthorizations"
 )
 
 var relayOptionalMailboxTables = []string{
@@ -39,6 +41,8 @@ var relayOptionalMailboxTables = []string{
 	relayDirectConsentContactTable,
 	relaySiblingConsentCollectionTable,
 	relayDirectConsentRefreshTable,
+	relayDirectPairReauthTable,
+	relayDirectPairPredecessorTable,
 	relayCandidateConsentTable,
 	relayDirectConsentOfferTable,
 	relayDirectConsentTable,
@@ -83,6 +87,8 @@ var relayResetTables = []string{
 	relayDirectConsentContactTable,
 	relaySiblingConsentCollectionTable,
 	relayDirectConsentRefreshTable,
+	relayDirectPairReauthTable,
+	relayDirectPairPredecessorTable,
 	relayCandidateConsentTable,
 	relayDirectConsentOfferTable,
 	relayDirectConsentTable,
@@ -140,6 +146,8 @@ var relayScopedResetTables = []string{
 	relayDirectConsentContactTable,
 	relaySiblingConsentCollectionTable,
 	relayDirectConsentRefreshTable,
+	relayDirectPairReauthTable,
+	relayDirectPairPredecessorTable,
 	relayCandidateConsentTable,
 	relayDirectConsentOfferTable,
 	relayDirectConsentTable,

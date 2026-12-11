@@ -1,6 +1,6 @@
 # EAR-15: exact-pair reauthorization contract (review draft)
 
-Status: reviewed contract for an isolated, disabled prototype only. `apps/server/internal/relayreauth` exercises a prospective SQL ledger; no wire operation, database migration or production return to A is enabled. The owner approved explicit bilateral reauthorization after expiry, with friendship and saved queue unchanged. Automatic renewal is a separate decision.
+Status: reviewed contract for an isolated, disabled prototype only. `apps/server/internal/relayreauth` exercises a prospective SQL ledger. The existing Server authority projection now covers both optional prototype tables and rejects a partial pair; generation reset clears them. No wire operation, database migration or production return to A is enabled. The owner approved explicit bilateral reauthorization after expiry, with friendship and saved queue unchanged. Automatic renewal is a separate decision.
 
 ## Version and authority
 

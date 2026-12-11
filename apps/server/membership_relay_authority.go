@@ -141,6 +141,21 @@ var relayOptionalAuthorityProjection = []struct {
 		SELECT json_array(anchor_digest,terms_digest,confirmations)
 		FROM main.relay_direct_consent_refreshes WHERE relay_id=? AND generation_id=?
 		ORDER BY anchor_digest`, true}},
+	// These tables are installed together only after the Host protocol floor is
+	// raised. Include every retained predecessor and terminal operation in the
+	// authority head before the reauthorization API can be activated.
+	{relayDirectPairPredecessorTable, relayAuthorityRows{"direct-pair-predecessors", `
+		SELECT json_array(first_profile,first_device,second_profile,second_device,
+			consent_digest,consent_fence,offer_digest,first_revision,second_revision,
+			first_grant,second_grant,first_roster,second_roster,expires_at_ms)
+		FROM main.relay_direct_pair_predecessors WHERE relay_id=? AND generation_id=?
+		ORDER BY first_profile,first_device,second_profile,second_device,consent_digest`, true}},
+	{relayDirectPairReauthTable, relayAuthorityRows{"direct-pair-reauthorizations", `
+		SELECT json_array(operation_id,first_profile,first_device,second_profile,second_device,
+			predecessor_digest,predecessor_fence,first_revision,second_revision,terms_digest,
+			challenge_expires_at_ms,confirmations,status,committed_digest)
+		FROM main.relay_direct_pair_reauthorizations WHERE relay_id=? AND generation_id=?
+		ORDER BY operation_id`, true}},
 	{relayDirectConsentContactTable, relayAuthorityRows{"direct-consent-contact-fences", `
 		SELECT json_array(requester_id,request_id,first_profile,first_device,second_profile,second_device,fence)
 		FROM main.relay_direct_consent_contacts WHERE relay_id=? AND generation_id=?
@@ -271,6 +286,9 @@ func (authority relayAuthorityDatabase) authorityDigest(ctx context.Context, tx 
 	present, err := relayOptionalAuthorityTables(ctx, tx)
 	if err != nil {
 		return "", err
+	}
+	if present[relayDirectPairPredecessorTable] != present[relayDirectPairReauthTable] {
+		return "", errRelayServerAuthorityMismatch
 	}
 	// A full ordinary ledger cannot prevent the first revocation of a profile.
 	// The separate moderation ledger is bounded by the same configured ceiling.
