@@ -411,6 +411,8 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
   });
   const history = createFriendsHistoryService({
     readIdentity: () => identity.getMessagingIdentity(),
+    signLifecycleClosure: (entry, requireCurrent) => relayDevice.signLifecycleClosure(entry,
+      { rosters: rosterReader, requireCurrent }),
     openStore: profileId => openStore(profileId, false),
     initializeStore: profileId => openStore(profileId, true),
     mayRead,

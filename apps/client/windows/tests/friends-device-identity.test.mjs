@@ -1,14 +1,16 @@
 import assert from 'node:assert/strict';
-import { createHash, createPublicKey, generateKeyPairSync, verify, X509Certificate } from 'node:crypto';
+import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, sign, verify, X509Certificate } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { Socket } from 'node:net';
 import test from 'node:test';
 import { rootCertificates, TLSSocket } from 'node:tls';
 import { signatureFrame } from '../../../../shared/framing.mjs';
+import { friendsRosterWriterFrame, friendsRosterRecordFrame } from '../../../../shared/friends-device-roster.mjs';
 
 const require = createRequire(import.meta.url);
 const { FriendsDeviceIdentity } = require('../electron/friends-device-identity.cjs');
 const { FriendsIdentity } = require('../electron/friends-identity.cjs');
+const lifecycleJournal = require('../electron/friends-lifecycle-journal.cjs');
 
 const rootSlot = 'pawtalk:friends:root:v1';
 const communitySlot = 'pawtalk:identity:v2';
@@ -48,6 +50,45 @@ function deviceFixture(credentials = credentialFixture()) {
 function publicVerifier(deviceKey) {
   return createPublicKey({ format: 'jwk', key: { kty: 'OKP', crv: 'Ed25519', x: deviceKey } });
 }
+
+test('lifecycle closure signer uses only the current rostered device key and never grants freshness', async () => {
+  const credentials = credentialFixture();
+  const friendsIdentity = new FriendsIdentity(credentials);
+  const root = await friendsIdentity.create();
+  const device = new FriendsDeviceIdentity({ credentials, friendsIdentity });
+  const local = await device.create(root.profileId);
+  const rootSaved = JSON.parse(credentials.records.get(rootSlot));
+  const localSaved = JSON.parse(credentials.records.get(deviceSlot(root.profileId)));
+  const rootKey = createPrivateKey({ format: 'der', type: 'pkcs8', key: Buffer.from(rootSaved.privateKey, 'base64url') });
+  const deviceKey = createPrivateKey({ format: 'der', type: 'pkcs8', key: Buffer.from(localSaved.privateKey, 'base64url') });
+  const nowMs = 1_800_000_000_000;
+  const digest = (frame, signature) => createHash('sha256').update(frame).update(Buffer.from(signature, 'base64url')).digest('hex');
+  const approval = { writerDevice: local.deviceId, writerKey: local.deviceKey, afterRevision: 0,
+    afterDigest: null, formerAuthority: null, validUntilMs: nowMs + 2000 };
+  const approvalFrame = friendsRosterWriterFrame(root.profileKey, approval);
+  approval.signature = sign(null, approvalFrame, rootKey).toString('base64url');
+  const authorityId = digest(approvalFrame, approval.signature);
+  const record = { revision: 1, predecessor: null, expiresAtMs: nowMs + 1000,
+    devices: [{ deviceId: local.deviceId, deviceKey: local.deviceKey }] };
+  const recordFrame = friendsRosterRecordFrame(root.profileKey, authorityId, record);
+  record.signature = sign(null, recordFrame, deviceKey).toString('base64url');
+  const rosterHead = digest(recordFrame, record.signature);
+  let current = true;
+  const rosters = { async readStoredProof() { return current ? { version: 2, root: root.profileKey, approval, record } : null; } };
+  const options = { rosters, requireCurrent: () => current, clock: () => nowMs };
+  const input = { profileId: root.profileId, peerId: 'b'.repeat(64), episodeId: 'c'.repeat(64),
+    action: 'block', pairRevision: 4, changedAtMs: nowMs, sequence: 1, predecessor: null };
+  const preview = await device.signLifecycleClosure({ ...input, preview: true }, options);
+  assert.deepEqual(preview, { ...local, rosterHead });
+  const proof = await device.signLifecycleClosure({ ...input, ...preview }, options);
+  assert.ok(lifecycleJournal.verifiedEntry({ ...input, ...proof }));
+  assert.equal(verify(null, lifecycleJournal.closureFrame({ ...input, ...proof }), publicVerifier(root.profileKey),
+    Buffer.from(proof.signature, 'base64url')), false);
+  assert.equal(await device.signLifecycleClosure({ ...input, ...preview, rosterHead: 'd'.repeat(64) }, options), null);
+  current = false;
+  assert.equal(await device.signLifecycleClosure({ ...input, preview: true }, options), null);
+  assert.deepEqual(credentials.writes, [rootSlot, deviceSlot(root.profileId)]);
+});
 
 function syntheticChallenge(t, identity) {
   const issuedMs = 1_800_000_000_000;

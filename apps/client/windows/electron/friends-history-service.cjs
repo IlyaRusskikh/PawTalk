@@ -14,6 +14,7 @@ const { listFriendsConsentRevocations, queueFriendsConsentRevocationsFromTransac
   require('./friends-consent-revocations.cjs');
 const { clearFriendsRelationshipProofFromTransaction } = require('./friends-relationship-proof.cjs');
 const { recordLocalFriendsClosureFromTransaction } = require('./friends-relationship-closure.cjs');
+const { appendLocalSignedLifecycleClosureFromTransaction } = require('./friends-lifecycle-journal.cjs');
 const { acceptedFriendsEpisode } = require('./friends-accepted-episode.cjs');
 const { listTemporaryConsentsFromTransaction } = require('./friends-temporary-consent.cjs');
 const { listHistoricalTemporarySiblingRoutesFromTransaction } = require('./friends-temporary-sibling-route-store.cjs');
@@ -705,7 +706,7 @@ function projectConversations(page) {
 function createFriendsHistoryService({ readIdentity, openStore, initializeStore, mayRead, now = Date.now, onBadgeChanged, onTimelineChanged,
   onNotificationCandidate,
   readRelayDiagnostics, readRelaySelectionMissing, readRelaySelectionDevice, readOwnProfileDetails,
-  messaging, attachmentFiles, fetchLinkPreview }) {
+  messaging, attachmentFiles, fetchLinkPreview, signLifecycleClosure }) {
   const interactiveHistoryLimits = messaging?.interactiveHistoryLimits === undefined ? undefined
     : Object.freeze(validateFriendsInteractiveJournalLimits(messaging.interactiveHistoryLimits));
   const temporaryConsentPacing = messaging?.temporaryConsent && createTemporaryConsentPacing();
@@ -2177,6 +2178,12 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       if (written) {
         await recordLocalFriendsClosureFromTransaction(tx, { localProfileId: profileId, peerProfileId: peerId,
           previous: snapshot.pair, next: transition.nextState, action, temporaryRooms, nowMs: readAt });
+        if (action !== 'unblock' && typeof signLifecycleClosure === 'function') {
+          await appendLocalSignedLifecycleClosureFromTransaction(tx, { profileId, peerId,
+            episodeId: acceptedFriendsEpisode(snapshot.pair, profileId, peerId), action,
+            pairRevision: transition.nextState.revision, changedAtMs: readAt,
+            sign: entry => signLifecycleClosure(entry, () => allowed(epoch)) });
+        }
       }
       if (written && action !== 'unblock') {
         await clearFriendsRelationshipProofFromTransaction(tx, { localProfileId: profileId, peerProfileId: peerId });

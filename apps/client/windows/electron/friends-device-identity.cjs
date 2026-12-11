@@ -17,6 +17,7 @@ const { readTemporaryOwnDeviceConsentOffer, temporaryOwnDeviceConsentConfirmFram
 const { preparePermanentOwnDeviceConfirmation } = require('./friends-permanent-own-device-pair.cjs');
 const { readTemporarySiblingReactivationOffer, temporarySiblingReactivationVoteFrame } = require('./friends-temporary-sibling-reactivation.cjs');
 const { readDMLocalSignalPublicKey } = require('./dm-signal-binding.cjs');
+const { closureFrame } = require('./friends-lifecycle-journal.cjs');
 const { issueRosterWriterTransfer, acceptRosterWriterTransfer, rosterWriterAuthorityId, rosterWriterFenced } =
   require('./friends-roster-writer-transfer.cjs');
 
@@ -95,6 +96,31 @@ class FriendsDeviceIdentity {
 
   async get(profileId) {
     return this.#use(profileId, (_slot, key) => (key === null ? null : publicIdentity(profileId, key)));
+  }
+
+  // Evidence only. A signed local closure does not authorize a friendship
+  // freshness decision or prove that other lifecycle authors are current.
+  async signLifecycleClosure(input, { rosters, requireCurrent, clock = Date.now } = {}) {
+    const { profileId, preview } = input ?? {};
+    if (typeof rosters?.readStoredProof !== 'function' || typeof requireCurrent !== 'function' ||
+        typeof clock !== 'function' || requireCurrent() !== true) return null;
+    return this.#use(profileId, async (_slot, key) => {
+      if (!key || requireCurrent() !== true) return null;
+      const root = await this.#friendsIdentity.get();
+      const at = clock();
+      if (root?.profileId !== profileId || !Number.isSafeInteger(at) || at <= 0 || requireCurrent() !== true) return null;
+      const proof = await rosters.readStoredProof({ localProfileId: profileId, pinnedRoot: root.profileKey, nowMs: at });
+      const device = publicIdentity(profileId, key);
+      const retained = readSignedRosterDevice({ pinnedRoot: root.profileKey, proof, deviceId: device.deviceId, nowMs: at });
+      if (!retained || retained.deviceKey !== device.deviceKey || requireCurrent() !== true) return null;
+      const authority = Object.freeze({ ...device, rosterHead: retained.rosterHead });
+      if (preview === true) return authority;
+      if (input.deviceId !== authority.deviceId || input.deviceKey !== authority.deviceKey ||
+          input.rosterHead !== authority.rosterHead) return null;
+      const frame = closureFrame(input);
+      if (!frame || requireCurrent() !== true) return null;
+      return Object.freeze({ ...authority, signature: sign(null, frame, key).toString('base64url') });
+    });
   }
 
   async create(profileId) {

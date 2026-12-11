@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { generateKeyPairSync } from 'node:crypto';
+import { createHash, generateKeyPairSync, sign } from 'node:crypto';
 import { mkdtemp, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -10,6 +10,7 @@ import consentRevocations from '../electron/friends-consent-revocations.cjs';
 import firstContactIntents from '../electron/friends-first-contact-intent.cjs';
 import firstContactReturn from '../electron/friends-first-contact-return.cjs';
 import history from '../electron/friends-history-service.cjs';
+import lifecycleJournal from '../electron/friends-lifecycle-journal.cjs';
 import gallery from '../electron/friends-gallery-draft.cjs';
 import fileEnvelope from '../electron/dm-file-envelope.cjs';
 import archiveAttachment from '../electron/friends-history-attachment-transfer.cjs';
@@ -683,6 +684,7 @@ function conversationFixture(t, onBadgeChanged, readOutgoingHistoryDelivery, mix
   let storageRows = new Map();
   const mailboxes = new Map();
   let owner = profileId;
+  let lifecycleSigner;
   let foreground = true;
   const aliasWrite = t.mock.fn(async () => {});
   const identityConfirmationWrite = t.mock.fn(async () => {});
@@ -844,6 +846,7 @@ function conversationFixture(t, onBadgeChanged, readOutgoingHistoryDelivery, mix
       readRelaySelectionMissing,
       readRelaySelectionDevice,
       fetchLinkPreview,
+      signLifecycleClosure: lifecycleSigner,
     });
     t.after(() => service.close());
     return service;
@@ -873,6 +876,7 @@ function conversationFixture(t, onBadgeChanged, readOutgoingHistoryDelivery, mix
   return {
     start, peer, setFriend, page, aliasWrite, identityConfirmationWrite, markWrite, draftWrite, hiddenWrite, removalWrite, clearWrite, preferencesWrite, pairWrite,
     scanPairs, activityRead, openStore, store, indexedMessageId,
+    setLifecycleSigner(value) { lifecycleSigner = value; },
     switchProfile(value = otherProfileId) { owner = value; },
     setForeground(value) { foreground = value; },
     setTime(value) { now = value; },
@@ -3730,6 +3734,44 @@ test('local relationship actions close authorization while preserving archived i
   assert.equal((await service.read(address)).items.length, 25);
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(onBadgeChanged.mock.callCount(), 2);
+});
+
+test('local block commits signed non-authorizing lifecycle evidence with the protected pair', async t => {
+  const setup = conversationFixture(t);
+  const contact = setup.peer();
+  await setup.setFriend(contact, 10);
+  const { privateKey, publicKey } = generateKeyPairSync('ed25519');
+  const deviceKey = publicKey.export({ format: 'jwk' }).x;
+  const deviceId = createHash('sha256').update(Buffer.from(deviceKey, 'base64url')).digest('hex');
+  const authority = { deviceId, deviceKey, rosterHead: id('9') };
+  setup.setLifecycleSigner(async (entry, current) => {
+    if (!current()) return null;
+    return entry.preview === true ? authority : { ...authority,
+      signature: sign(null, lifecycleJournal.closureFrame(entry), privateKey).toString('base64url') };
+  });
+  const service = setup.start();
+  const selected = await service.getRelationship({ peerId: contact.id });
+  assert.deepEqual(await service.changeRelationship({ peerId: contact.id, action: 'block', token: selected.token }),
+    { status: 'updated' });
+  const entries = await setup.store.transaction(tx => lifecycleJournal.readSignedLifecycleClosuresFromTransaction(tx,
+    { profileId, deviceId, peerId: contact.id }));
+  assert.equal(entries.length, 1);
+  assert.equal(entries[0].action, 'block');
+  assert.equal(entries[0].pairRevision, 2);
+  assert.ok(lifecycleJournal.verifiedEntry(entries[0]));
+  assert.equal((await service.getRelationship({ peerId: contact.id })).relationship, 'blocked');
+});
+
+test('local offline removal remains available when optional lifecycle signing is unavailable', async t => {
+  const setup = conversationFixture(t);
+  const contact = setup.peer();
+  await setup.setFriend(contact, 10);
+  setup.setLifecycleSigner(async () => null);
+  const service = setup.start();
+  const selected = await service.getRelationship({ peerId: contact.id });
+  assert.deepEqual(await service.changeRelationship({ peerId: contact.id, action: 'remove', token: selected.token }),
+    { status: 'updated' });
+  assert.deepEqual(await service.getRelationship({ peerId: contact.id }), { status: 'none' });
 });
 
 test('relationship confirmations follow the exact pair revision and foreground generation', async t => {
