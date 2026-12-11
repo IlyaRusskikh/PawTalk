@@ -144,17 +144,19 @@ function createFriendsRelayDiagnostics({ devices, consent, listStandbyTarget, cl
     let result;
     let sentAt;
     try {
-      const authorized = await consent.authorize({ operation: 'lookup', context: { ...context, expiresAtMs: record.active.expiresAtMs },
+      const authorize = () => consent.authorize({ operation: 'lookup',
+        context: { ...context, expiresAtMs: record.active.expiresAtMs },
         binding, expectedAuthority, storage, signal: probeSignal, requireCurrent: requireProbe });
+      let authorized = await authorize();
       if (!authorized?.mailbox || authorized.binding !== binding || !authorized.requireCurrent()) {
         result = probeSignal.aborted ? { availability: 'unavailable', issue: 'relay-unavailable' } : { issue: 'consent-missing' };
       } else {
-        const reply = await authorized.mailbox.lookupDirectConsent({ digest: record.digest }, {
+        const lookup = scope => scope.mailbox.lookupDirectConsent({ digest: record.digest }, {
           signal: probeSignal,
           async withSend(start) {
-            const handedOff = await authorized.withCurrent(() => storage.transaction(async tx => {
-              if (!requireProbe() || !authorized.requireCurrent() || !await exactRoute(tx) ||
-                  !requireProbe() || !authorized.requireCurrent()) return false;
+            const handedOff = await scope.withCurrent(() => storage.transaction(async tx => {
+              if (!requireProbe() || !scope.requireCurrent() || !await exactRoute(tx) ||
+                  !requireProbe() || !scope.requireCurrent()) return false;
               sentAt = elapsedTime();
               start();
               return true;
@@ -162,6 +164,25 @@ function createFriendsRelayDiagnostics({ devices, consent, listStandbyTarget, cl
             if (handedOff !== true) throw new DiagnosticScopeLost();
           },
         });
+        let reply;
+        try {
+          reply = await lookup(authorized);
+        } catch (error) {
+          if (error?.code !== 'DM_RELAY_MAILBOX_DENIED' || !requireProbe() ||
+              typeof authorized.mailbox.close !== 'function') throw error;
+          // A Relay can reject an expired mailbox session while the signed
+          // route and direct consent are still valid. Recheck local authority,
+          // retire only that session, and perform one fresh signed handshake.
+          // This is a read-only lookup; no prepared message is retried.
+          if (!await authorized.withCurrent(() => storage.transaction(exactRoute))) throw new DiagnosticScopeLost();
+          const previousMailbox = authorized.mailbox;
+          previousMailbox.close();
+          sentAt = undefined;
+          authorized = await authorize();
+          if (!authorized?.mailbox || authorized.mailbox === previousMailbox || authorized.binding !== binding ||
+              !authorized.requireCurrent()) throw error;
+          reply = await lookup(authorized);
+        }
         const roundTripMs = Math.round(elapsedTime() - sentAt);
         if (!Number.isSafeInteger(roundTripMs) || roundTripMs < 0 || !requireProbe() || !authorized.requireCurrent()) return null;
         const active = reply.active && reply.sendRevision === record.active.sendRevision &&

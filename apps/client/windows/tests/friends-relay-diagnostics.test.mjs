@@ -155,6 +155,67 @@ test('Relay diagnostics time only the guarded lookup and withhold a result after
   assert.equal(await inspect(exactInput), null);
 });
 
+test('a denied expired mailbox gets one fresh authenticated lookup without treating denial as primary success', async () => {
+  const setup = await fixture();
+  await setup.select();
+  const binding = await setup.recordConsent();
+  let handshakes = 0;
+  let closed = 0;
+  const authenticated = [];
+  const inspect = diagnostics.createFriendsRelayDiagnostics({ ...setup.options,
+    consent: { async authorize(input) {
+      assert.equal(input.binding, binding);
+      if (input.localOnly) return { binding, requireCurrent: input.requireCurrent, withCurrent: work => work() };
+      const session = ++handshakes;
+      return { binding, requireCurrent: input.requireCurrent, withCurrent: work => work(), mailbox: {
+        close() { closed++; },
+        async lookupDirectConsent(_request, guard) {
+          await guard.withSend(() => {});
+          if (session === 1) throw Object.assign(new Error('session expired'), { code: 'DM_RELAY_MAILBOX_DENIED' });
+          return { active: true, sendRevision: 1, receiveRevision: 1 };
+        },
+      } };
+    } } });
+  const result = await inspect({ ...setup.input, onAuthenticatedPrimary: proof => authenticated.push(proof) });
+  assert.equal(result?.availability, 'reachable');
+  assert.equal(result?.newTextReadiness.primary, 'verified');
+  assert.equal(handshakes, 2);
+  assert.equal(closed, 1);
+  assert.equal(authenticated.length, 1, 'only the fresh active lookup proves primary recovery');
+});
+
+test('a denied mailbox cannot prove recovery after route or grant revocation or a second denial', async () => {
+  for (const cause of ['revoked-route', 'revoked-grant', 'second-denial']) {
+    const setup = await fixture();
+    await setup.select();
+    const binding = await setup.recordConsent();
+    let remoteAuthorizations = 0;
+    let closed = 0;
+    const authenticated = [];
+    const inspect = diagnostics.createFriendsRelayDiagnostics({ ...setup.options,
+      consent: { async authorize(input) {
+        assert.equal(input.binding, binding);
+        if (input.localOnly) return cause === 'revoked-grant' ? null :
+          { binding, requireCurrent: input.requireCurrent, withCurrent: work => work() };
+        remoteAuthorizations++;
+        if (remoteAuthorizations > 1 && cause === 'revoked-grant') return null;
+        return { binding, requireCurrent: input.requireCurrent, withCurrent: work => work(), mailbox: {
+          close() { closed++; },
+          async lookupDirectConsent(_request, guard) {
+            await guard.withSend(() => {});
+            if (cause === 'revoked-route') await setup.deselect();
+            throw Object.assign(new Error('session rejected'), { code: 'DM_RELAY_MAILBOX_DENIED' });
+          },
+        } };
+      } } });
+    const result = await inspect({ ...setup.input, onAuthenticatedPrimary: proof => authenticated.push(proof) });
+    assert.equal(cause === 'second-denial' ? result?.issue : result, cause === 'second-denial' ? 'relay-denied' : null);
+    assert.equal(remoteAuthorizations, cause === 'revoked-route' ? 1 : 2);
+    assert.equal(closed, cause === 'revoked-route' ? 0 : 1);
+    assert.equal(authenticated.length, 0);
+  }
+});
+
 test('only an actual pre-prepare timeout is classified for automatic route eligibility', async () => {
   const setup = await fixture();
   await setup.select();
