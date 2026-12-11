@@ -2451,6 +2451,10 @@
   "Пакет ещё не подготовлен": "Packet not yet prepared",
   "Отмена удалит только этот локальный запрос до отправки.": "Cancellation removes only this local request before sending.",
   "Отменить локальный запрос для {0}": "Cancel local request for {0}",
+  "Отменить локальный запрос {0} для {1}": "Cancel local request {0} for {1}",
+  "Подтвердить отмену локального запроса {0} для {1}": "Confirm cancellation of local request {0} for {1}",
+  "Принять запрос от {0}": "Accept request from {0}",
+  "Отклонить запрос от {0}": "Decline request from {0}",
   "Подтвердить локальную отмену": "Confirm local cancellation",
   "Отменить запрос": "Cancel request",
   "Оставить запрос": "Keep request"

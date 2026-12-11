@@ -3517,12 +3517,16 @@ async function run() {
   const requestResolutions = [];
   window.desktop.resolveFriendsRequest = (...args) => deferred(requestResolutions, args);
   const incomingRequest = { peerId, direction:'incoming', expiresAtMs:Date.now() + 60_000, actionToken:'request-proof-capability' };
+  const thirdPeer = 'd'.repeat(64);
+  const otherIncomingRequest = { ...incomingRequest, peerId:thirdPeer, actionToken:'other-request-proof-capability' };
   const outgoingRequest = { ...incomingRequest, peerId:secondPeer, direction:'outgoing' };
   const actionPage = requests.length;
   showPage('requests');
-  (await request(requests, actionPage, [null])).resolve(favoritePage([incomingRequest, outgoingRequest]));
+  (await request(requests, actionPage, [null])).resolve(favoritePage([incomingRequest, otherIncomingRequest, outgoingRequest]));
   await until(() => button('Принять запрос') && button('Отклонить запрос'), 'Authorized incoming request actions are missing');
-  check(profile().querySelectorAll('.friends-request-actions').length === 1,
+  check(profile().querySelectorAll('.friends-request-actions').length === 2 &&
+    profile().querySelector('button[aria-label="Принять запрос от ' + peerId + '"]') &&
+    profile().querySelector('button[aria-label="Отклонить запрос от ' + thirdPeer + '"]'),
     'An outgoing request was presented with incoming actions');
   await click('Принять запрос');
   const rejectedAction = await request(requestResolutions, 0, [peerId, incomingRequest.actionToken, 'accept']);
@@ -3612,6 +3616,41 @@ async function run() {
   (await request(requests, localPage + 4, [null])).resolve(favoritePage([]));
   await until(() => shown('Локальный запрос отменён до подготовки пакета.') && !button('Отменить запрос'),
     'Successful local cancellation did not refresh the scoped request');
+  showPage('profile');
+  await until(() => !shown('Локальный запрос отменён до подготовки пакета.'), 'Completed request view did not close');
+  showPage('requests');
+  const stalePage = requests.length;
+  (await request(requests, stalePage, [null])).resolve(favoritePage([otherIncomingRequest]));
+  await until(() => profile().querySelector('button[aria-label="Отклонить запрос от ' + thirdPeer + '"]'),
+    'Second exact incoming request was not accessible');
+  await click('Отклонить запрос');
+  (await request(requestResolutions, 4, [thirdPeer, otherIncomingRequest.actionToken, 'decline'])).resolve({ status:'none' });
+  (await request(requests, stalePage + 1, [null])).resolve(favoritePage([]));
+  await until(() => shown('Запрос больше недоступен.') &&
+    document.activeElement?.textContent === 'Запрос больше недоступен.',
+    'Stale incoming request left keyboard focus on a removed action');
+  showPage('profile');
+  await until(() => !shown('Запрос больше недоступен.'), 'Stale incoming request view did not close');
+  showPage('requests');
+  const localStalePage = requests.length;
+  (await request(requests, localStalePage, [null])).resolve(favoritePage([{ ...localRequest, cancelToken:'stale-local-token' }]));
+  await click('Отменить запрос');
+  await click('Подтвердить локальную отмену');
+  (await request(localCancels, 2, [secondPeer, 'stale-local-token'])).resolve({ status:'none' });
+  (await request(requests, localStalePage + 1, [null])).resolve(favoritePage([]));
+  await until(() => shown('Запрос больше недоступен.') &&
+    document.activeElement?.textContent === 'Запрос больше недоступен.',
+    'Stale local cancellation left keyboard focus on a removed action');
+  showPage('profile');
+  await until(() => !shown('Запрос больше недоступен.'), 'Stale local view did not close');
+  showPage('requests');
+  const localLockedPage = requests.length;
+  (await request(requests, localLockedPage, [null])).resolve(favoritePage([{ ...localRequest, cancelToken:'locked-local-token' }]));
+  await click('Отменить запрос');
+  await click('Подтвердить локальную отмену');
+  (await request(localCancels, 3, [secondPeer, 'locked-local-token'])).resolve({ status:'locked' });
+  await until(() => profile().querySelector('button[data-friends-locked-refresh]') === document.activeElement &&
+    !shown(secondPeer), 'Locked request action retained its peer or left focus on a removed button');
 
   const liveReads = [];
   window.desktop.readFriendsConversationUpdates = (...args) => deferred(liveReads, args);

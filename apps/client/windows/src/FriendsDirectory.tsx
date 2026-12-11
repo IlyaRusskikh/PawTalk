@@ -73,6 +73,8 @@ export function FriendsDirectory({ kind, list, onClear, onChanged, onOpen, unrea
   const continuationNeedsRetry = useRef(false);
   const resolvingRequest = useRef(false);
   const noticeRef = useRef<HTMLParagraphElement>(null);
+  const directoryRef = useRef<HTMLDivElement>(null);
+  const restoreLockedAction = useRef(false);
   const refreshQueued = useRef(false);
   const refreshBlocked = useRef(refreshPaused);
   const refreshForeground = useRef(false);
@@ -169,6 +171,7 @@ export function FriendsDirectory({ kind, list, onClear, onChanged, onOpen, unrea
       setResolving(false);
       setNotice(null);
       setConfirmingLocal(null);
+      restoreLockedAction.current = false;
       activeSearch.current = '';
       activeOnlineOnly.current = false;
       setSearchText('');
@@ -235,7 +238,10 @@ export function FriendsDirectory({ kind, list, onClear, onChanged, onOpen, unrea
     try {
       const result = await onResolve(peerId, token, kind);
       if (!mayDisplay()) return;
-      if (result.status === 'locked' || result.status === 'identity-required') setView({ status: 'locked' });
+      if (result.status === 'locked' || result.status === 'identity-required') {
+        restoreLockedAction.current = true;
+        setView({ status: 'locked' });
+      }
       else if (result.status === 'queued' && kind === 'accept' && onAccepted) {
         onAccepted(peerId);
         opening = true;
@@ -269,7 +275,10 @@ export function FriendsDirectory({ kind, list, onClear, onChanged, onOpen, unrea
     try {
       const result = await onCancelLocal(peerId, token);
       if (!mayDisplay()) return;
-      if (result.status === 'locked' || result.status === 'identity-required') setView({ status: 'locked' });
+      if (result.status === 'locked' || result.status === 'identity-required') {
+        restoreLockedAction.current = true;
+        setView({ status: 'locked' });
+      }
       else {
         setNotice(result.status === 'cancelled' ? 'local-cancelled' :
           result.status === 'already-prepared' ? 'local-prepared' :
@@ -286,8 +295,16 @@ export function FriendsDirectory({ kind, list, onClear, onChanged, onOpen, unrea
   }
 
   useEffect(() => {
-    if ((notice === 'queued' || notice === 'local-cancelled' || notice === 'local-prepared') && foreground()) noticeRef.current?.focus();
+    if ((notice === 'queued' || notice === 'stale' || notice === 'local-cancelled' || notice === 'local-prepared') && foreground())
+      noticeRef.current?.focus();
   }, [notice]);
+
+  useEffect(() => {
+    if (view.status === 'locked' && restoreLockedAction.current && foreground()) {
+      restoreLockedAction.current = false;
+      directoryRef.current?.querySelector<HTMLButtonElement>('button[data-friends-locked-refresh]')?.focus();
+    }
+  }, [view.status]);
 
   const rows = view.status === 'ready' ? view.rows.filter(row => rowDeadline(row) > now &&
     (!onlineOnly || 'onlineUntilMs' in row)) : [];
@@ -330,14 +347,14 @@ export function FriendsDirectory({ kind, list, onClear, onChanged, onOpen, unrea
     if (enabled && view.status === 'ready' && view.nextCursor !== null && !rows.some(isUnread)) void load(view);
   }
 
-  return <div className="friends-directory">
+  return <div ref={directoryRef} className="friends-directory">
     {notice === 'queued' && <p ref={noticeRef} tabIndex={-1} role="status">{t('Ответ на запрос добавлен в очередь.')}</p>}
-    {notice === 'stale' && <p role="status">{t('Запрос больше недоступен.')}</p>}
+    {notice === 'stale' && <p ref={noticeRef} tabIndex={-1} role="status">{t('Запрос больше недоступен.')}</p>}
     {notice === 'failed' && <p className="text-error" role="alert">{t('Не удалось ответить на запрос.')}</p>}
     {notice === 'local-cancelled' && <p ref={noticeRef} tabIndex={-1} role="status">{t('Локальный запрос отменён до подготовки пакета.')}</p>}
     {notice === 'local-prepared' && <p ref={noticeRef} tabIndex={-1} role="status">{t('Пакет уже подготовлен. Запрос мог быть доставлен; локальная отмена недоступна.')}</p>}
     {notice === 'local-failed' && <p className="text-error" role="alert">{t('Не удалось отменить локальный запрос.')}</p>}
-    {view.status === 'locked' && <Button type="button" onClick={() => void load()}>{t('Обновить список')}</Button>}
+    {view.status === 'locked' && <Button data-friends-locked-refresh type="button" onClick={() => void load()}>{t('Обновить список')}</Button>}
     {view.status === 'loading' && <p role="status">{t('Загружаем список…')}</p>}
     {view.status === 'unavailable' && <>
       <p role="status">{t('Список пока недоступен.')}</p>
@@ -371,7 +388,7 @@ export function FriendsDirectory({ kind, list, onClear, onChanged, onOpen, unrea
         onClick={toggleUnreadOnly}>{t('Только непрочитанные')}</Button>}
     {view.status === 'ready' && <>
       {visibleRows.length > 0 && <ul className="friends-directory-rows"
-        onKeyDown={kind === 'friends' && onOpen ? navigateConversationRows : undefined}>{visibleRows.map(row => {
+        onKeyDown={kind === 'friends' && onOpen ? navigateConversationRows : undefined}>{visibleRows.map((row, rowIndex) => {
         const alias = kind === 'friends' && 'alias' in row ? row.alias : undefined;
         const unread = kind === 'friends' && 'unread' in row ? row.unread ?? 0 : 0;
         const countId = unread > 0 ? id + '-unread-' + row.peerId : undefined;
@@ -424,8 +441,10 @@ export function FriendsDirectory({ kind, list, onClear, onChanged, onOpen, unrea
           {kind === 'requests' && onResolve && actionToken &&
             <div className="friends-request-actions">
               <Button type="button" disabled={resolving || loadingMore}
+                aria-label={t('Принять запрос от {0}', row.peerId)}
                 onClick={() => void resolve(row.peerId, actionToken, 'accept')}>{t('Принять запрос')}</Button>
               <Button type="button" disabled={resolving || loadingMore}
+                aria-label={t('Отклонить запрос от {0}', row.peerId)}
                 onClick={() => void resolve(row.peerId, actionToken, 'decline')}>{t('Отклонить запрос')}</Button>
             </div>}
           {kind === 'requests' && onCancelLocal && 'pendingLocal' in row && row.pendingLocal && row.cancelToken &&
@@ -437,7 +456,8 @@ export function FriendsDirectory({ kind, list, onClear, onChanged, onOpen, unrea
             }}>
               {confirmingLocal === row.cancelToken && <span>{t('Отмена удалит только этот локальный запрос до отправки.')}</span>}
               <Button type="button" disabled={resolving || loadingMore}
-                aria-label={t('Отменить локальный запрос для {0}', row.peerId)}
+                aria-label={t(confirmingLocal === row.cancelToken ? 'Подтвердить отмену локального запроса {0} для {1}' :
+                  'Отменить локальный запрос {0} для {1}', rowIndex + 1, row.peerId)}
                 onClick={() => void cancelLocal(row.peerId, row.cancelToken!)}>{t(confirmingLocal === row.cancelToken
                   ? 'Подтвердить локальную отмену' : 'Отменить запрос')}</Button>
               {confirmingLocal === row.cancelToken && <Button type="button" onClick={() => setConfirmingLocal(null)}>
