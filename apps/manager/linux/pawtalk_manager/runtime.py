@@ -464,6 +464,25 @@ def _relay_authority_mount_matches(info, run_directory):
             and mounts[0].get('RW') is False and mounts[0].get('Source') == str(run_directory))
 
 
+def _require_relay_launch_identity(info, run_directory, binding):
+    """Match the exact Host mount and runtime binding in Docker's own snapshot."""
+    if not _relay_binding_valid(binding) or not _relay_authority_mount_matches(info, run_directory):
+        raise ValueError('Relay Server does not match the read-only authority mount')
+    environment = (info.get('Config') or {}).get('Env')
+    if type(environment) is not list:
+        raise ValueError('Relay Server has no exact Host runtime binding')
+    prefix = 'PAWTALK_RELAY_HOST_BINDING='
+    values = [entry[len(prefix):] for entry in environment if isinstance(entry, str) and entry.startswith(prefix)]
+    if len(values) != 1:
+        raise ValueError('Relay Server has no exact Host runtime binding')
+    try:
+        observed = loads(values[0])
+    except (ValueError, TypeError):
+        raise ValueError('Relay Server has no exact Host runtime binding') from None
+    if observed != binding or type(observed) is not dict or not _relay_binding_valid(observed):
+        raise ValueError('Relay Server has no exact Host runtime binding')
+
+
 def _require_terminal_relay_container(info, volume, *, allow_automatic_restart=False):
     policy = (info.get('HostConfig') or {}).get('RestartPolicy') or {}
     mounts = [entry for entry in info.get('Mounts') or [] if isinstance(entry.get('Destination'), str)
@@ -520,7 +539,7 @@ class RetiredRelayWriter:
 
 
 def _relay_compose_epoch(info, image_id, run_directory, checkpoint_directory=None, checkpoint_state_binding=None,
-                         checkpoint_binding=None):
+                         checkpoint_binding=None, runtime_binding=None):
     state = info.get('State') or {}
     config = info.get('Config') or {}
     host = info.get('HostConfig') or {}
@@ -539,6 +558,8 @@ def _relay_compose_epoch(info, image_id, run_directory, checkpoint_directory=Non
             or not _relay_authority_mount_matches(info, run_directory)):
         raise ValueError('Relay Server does not match the managed Compose launch')
     _require_relay_checkpoint_mount(info, checkpoint_directory, checkpoint_state_binding, checkpoint_binding)
+    if runtime_binding is not None:
+        _require_relay_launch_identity(info, run_directory, runtime_binding)
     return (container_id, pid, started_at)
 
 
@@ -1014,13 +1035,27 @@ class Runtime:
 
     @contextmanager
     def relay_process(self, state, config, run_directory, *, checkpoint_directory=None, checkpoint_state_binding=None,
-                      checkpoint_binding=None, terminal_checkpoint=False, terminal_checkpoint_on_request=False):
+                      checkpoint_binding=None, runtime_binding=None, terminal_checkpoint=False, terminal_checkpoint_on_request=False):
         """Hold a qualified one-launch Compose process reference for Relay."""
         if sys.platform != 'linux' or os.geteuid() != 0 or self.control is None:
             raise ValueError('Relay process binding requires the local host Manager')
         run_directory = Path(run_directory)
         if not run_directory.is_absolute() or not require_compatible_relay_server(self.control, state, windows=False):
             raise ValueError('Missing verified Relay Compose launch')
+        floor = read_relay_recovery_floor(self.control)
+        if floor is None:
+            raise ValueError('Missing Relay recovery authority for process attachment')
+        if floor['minimumProtocol'] >= RELAY_DENY_POLICY_PROTOCOL and runtime_binding is None:
+            raise ValueError('Relay deny policy process requires the exact Host runtime binding')
+        if runtime_binding is not None and (not _relay_binding_valid(runtime_binding)
+                                            or runtime_binding['project'] != state['project']):
+            raise ValueError('Invalid Relay Compose runtime binding')
+        if floor['minimumProtocol'] >= RELAY_DENY_POLICY_PROTOCOL and (
+                floor['authority'].get('generation') != runtime_binding['generation']
+                or floor['authority'].get('relayId') != runtime_binding['relayId']):
+            raise ValueError('Relay process binding differs from the current Host authority')
+        if checkpoint_binding is not None and runtime_binding is not None and checkpoint_binding != runtime_binding:
+            raise ValueError('Relay checkpoint and runtime bindings differ')
         _require_relay_checkpoint_state_option(checkpoint_directory, checkpoint_state_binding)
         if (terminal_checkpoint or terminal_checkpoint_on_request) and checkpoint_directory is None:
             raise ValueError('Terminal Relay checkpoint requires pinned staging')
@@ -1043,7 +1078,7 @@ class Runtime:
             if terminal_checkpoint:
                 _require_terminal_relay_container(info, state['volume'])
             epoch = _relay_compose_epoch(info, image_id, run_directory, stage,
-                                        checkpoint_state_binding, checkpoint_binding)
+                                        checkpoint_state_binding, checkpoint_binding, runtime_binding)
             container_id, pid, _ = epoch
             process = RelayRuntimeProcess(pid)
             try:
@@ -1053,7 +1088,7 @@ class Runtime:
                 if terminal_checkpoint:
                     _require_terminal_relay_container(current, state['volume'])
                 if _relay_compose_epoch(current, image_id, run_directory, stage,
-                                        checkpoint_state_binding, checkpoint_binding) != epoch:
+                                        checkpoint_state_binding, checkpoint_binding, runtime_binding) != epoch:
                     raise ValueError('Relay Server process changed during attachment')
                 require_stage()
                 if stage_fd is not None:
@@ -1226,8 +1261,7 @@ class Runtime:
                          _override=json.dumps(override, separators=(',', ':')).encode('utf-8'))
             info = self.container(state, config)
             require_stage()
-            if stage is not None and not _relay_authority_mount_matches(info, path):
-                raise ValueError('Relay checkpoint launch requires the exact read-only authority mount')
+            _require_relay_launch_identity(info, path, binding)
             _require_relay_checkpoint_mount(info, stage, checkpoint_state_binding, binding)
             if terminal_checkpoint:
                 _require_terminal_relay_container(info, state['volume'])

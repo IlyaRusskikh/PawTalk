@@ -1930,6 +1930,7 @@ class Controller:
                 _invalidate_checkpoint_for_writer_launch_locked(self, monotonic() + 5)
                 self.runtime.start_relay(state, config, run_directory, binding, **bootstrap, **stage_options)
             attachment_options = dict(stage_options, checkpoint_binding=dict(binding)) if stage_options else {}
+            attachment_options['runtime_binding'] = dict(binding)
             if operator_checkpoint:
                 attachment_options['terminal_checkpoint_on_request'] = True
             with self.runtime.relay_process(state, config, run_directory, **attachment_options) as process:

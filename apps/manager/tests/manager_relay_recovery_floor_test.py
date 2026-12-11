@@ -507,6 +507,13 @@ class RecoveryFloorTests(unittest.TestCase):
             ])
             self.assertEqual(set(override['environment']), {'PAWTALK_RELAY_HOST_BINDING'})
             self.assertEqual({entry.name for entry in authority.iterdir()}, {'authority.sock', 'runtime.key'})
+            info['Config']['Env'] = ['PAWTALK_RELAY_HOST_BINDING=' + json.dumps(dict(binding, generation='f' * 64))]
+            with (patch.object(compose, 'relay_reset_daemon', side_effect=nullcontext),
+                  patch.object(compose, '_check_managed_start'), patch.object(compose, 'compose'),
+                  patch.object(compose, 'container', return_value=info)):
+                with self.assertRaisesRegex(ValueError, 'Host runtime binding'):
+                    compose.start_relay(self.state, {}, authority, binding, checkpoint_directory=stage)
+            info['Config']['Env'] = ['PAWTALK_RELAY_HOST_BINDING=' + json.dumps(binding)]
             info['Mounts'][0]['RW'] = True
             with (patch.object(compose, 'relay_reset_daemon', side_effect=nullcontext),
                   patch.object(compose, '_check_managed_start'), patch.object(compose, 'compose'),
@@ -704,7 +711,10 @@ class RecoveryFloorTests(unittest.TestCase):
                 return json.dumps([{'Labels': {'io.pawtalk.project': self.project}}]).encode()
             self.assertEqual(args[3], 'inspect')
             inspected.append(args[-1])
-            return json.dumps([{'Id': args[-1], 'Config': {'Labels': labels}}]).encode()
+            return json.dumps([{'Id': args[-1], 'Config': {'Labels': labels,
+                'Env': ['PAWTALK_RELAY_HOST_BINDING=' + json.dumps(binding)]},
+                'Mounts': [{'Type': 'bind', 'Source': str(run_directory),
+                            'Destination': runtime.RELAY_RUNTIME_MOUNT, 'RW': False}]}]).encode()
 
         def compose_run(args, **options):
             if 'up' in args:
@@ -736,6 +746,69 @@ class RecoveryFloorTests(unittest.TestCase):
         self.assertNotIn(secret, options['input'])
         self.assertNotIn(secret.hex().encode(), options['input'])
         self.assertEqual(config, {'PAWTALK_PUBLIC_IP': '203.0.113.10'})
+
+    @requires_linux_root
+    def test_relay_start_requires_exact_authority_mount_and_binding_without_checkpoint_stage(self):
+        with self.relay_launch_fixture() as (compose, directory, binding, _secret):
+            base = {'Config': {'Env': ['PAWTALK_RELAY_HOST_BINDING=' + json.dumps(binding)]},
+                    'Mounts': [{'Type': 'bind', 'Source': str(directory),
+                                'Destination': runtime.RELAY_RUNTIME_MOUNT, 'RW': False}]}
+            with (patch.object(compose, 'relay_reset_daemon', side_effect=nullcontext),
+                  patch.object(compose, '_check_managed_start'), patch.object(compose, 'compose'),
+                  patch.object(compose, 'container', return_value=base)):
+                self.assertIs(compose.start_relay(self.state, {}, directory, binding), base)
+            bad = []
+            for field, value in (('RW', True), ('Source', str(directory.parent)), ('Type', 'volume')):
+                changed = deepcopy(base)
+                changed['Mounts'][0][field] = value
+                bad.append(changed)
+            missing = deepcopy(base)
+            missing['Mounts'] = []
+            bad.append(missing)
+            for env in ([], base['Config']['Env'] * 2,
+                        ['PAWTALK_RELAY_HOST_BINDING=' + json.dumps(dict(binding, generation='f' * 64))],
+                        ['PAWTALK_RELAY_HOST_BINDING={"project":"pawtalk-' + 'f' * 12 + '",' + json.dumps(binding)[1:]]):
+                changed = deepcopy(base)
+                changed['Config']['Env'] = env
+                bad.append(changed)
+            for changed in bad:
+                with (self.subTest(changed=changed),
+                    patch.object(compose, 'relay_reset_daemon', side_effect=nullcontext),
+                    patch.object(compose, '_check_managed_start'), patch.object(compose, 'compose'),
+                    patch.object(compose, 'container', return_value=changed)):
+                    with self.assertRaisesRegex(ValueError, 'authority mount|Host runtime binding'):
+                        compose.start_relay(self.state, {}, directory, binding)
+
+    @requires_linux_root
+    def test_relay_process_rechecks_exact_binding_without_checkpoint_stage(self):
+        directory, image_id, snapshot = self.relay_process_fixture()
+        binding = {'project': self.project, 'relayId': '1' * 64, 'generation': '2' * 64, 'runtimeId': '3' * 32}
+        snapshot['Config']['Env'] = ['PAWTALK_RELAY_HOST_BINDING=' + json.dumps(binding)]
+        with self.mock_relay_process(image_id, [snapshot, deepcopy(snapshot)]) as (compose, _, _, proc, _):
+            with compose.relay_process(self.state, {}, directory, runtime_binding=binding) as pinned:
+                self.assertIs(pinned, proc.return_value)
+        changed = deepcopy(snapshot)
+        changed['Config']['Env'] = ['PAWTALK_RELAY_HOST_BINDING=' + json.dumps(dict(binding, runtimeId='f' * 32))]
+        with self.mock_relay_process(image_id, [changed]) as (compose, _, _, proc, _):
+            with self.assertRaisesRegex(ValueError, 'Host runtime binding'):
+                with compose.relay_process(self.state, {}, directory, runtime_binding=binding):
+                    self.fail('mismatched no-stage binding reached a pinned Relay process')
+            proc.assert_not_called()
+        with (self.mock_relay_process(image_id, [snapshot]) as (compose, _, _, proc, _),
+            patch.object(runtime, 'read_relay_recovery_floor', return_value={'minimumProtocol': 3}),
+            patch.object(runtime, 'require_compatible_relay_server', return_value=True)):
+            with self.assertRaisesRegex(ValueError, 'requires the exact Host runtime binding'):
+                with compose.relay_process(self.state, {}, directory):
+                    self.fail('v3 process accepted a missing runtime binding')
+            proc.assert_not_called()
+        with (self.mock_relay_process(image_id, [snapshot]) as (compose, _, _, proc, _),
+              patch.object(runtime, 'read_relay_recovery_floor', return_value={
+                  'minimumProtocol': 3, 'authority': {'generation': 'f' * 64, 'relayId': binding['relayId']}}),
+              patch.object(runtime, 'require_compatible_relay_server', return_value=True)):
+            with self.assertRaisesRegex(ValueError, 'differs from the current Host authority'):
+                with compose.relay_process(self.state, {}, directory, runtime_binding=binding):
+                    self.fail('v3 process accepted a stale generation')
+            proc.assert_not_called()
 
     @requires_linux_root
     def test_relay_start_denies_unqualified_floor_binding_directory_and_unowned_resources(self):
@@ -942,7 +1015,10 @@ class RecoveryFloorTests(unittest.TestCase):
             with (patch.object(compose, '_check_managed_start') as preflight,
                   patch.object(runtime, 'run', return_value=LOCAL_CONTEXT),
                   patch.object(compose, 'compose') as launch,
-                  patch.object(compose, 'container', return_value={})):
+                  patch.object(compose, 'container', return_value={
+                      'Config': {'Env': ['PAWTALK_RELAY_HOST_BINDING=' + json.dumps(binding)]},
+                      'Mounts': [{'Type': 'bind', 'Source': str(directory),
+                                  'Destination': runtime.RELAY_RUNTIME_MOUNT, 'RW': False}]})):
                 for authority in (dict(floor['authority']), dict(floor['authority'], genesisAvailable=False),
                                   dict(floor['authority'], genesisAvailable=True, committed=dict(initial, revision=2)),
                                   dict(floor['authority'], genesisAvailable=True, pending=dict(initial, revision=2)),

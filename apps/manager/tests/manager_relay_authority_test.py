@@ -474,7 +474,8 @@ class RelayRecoveryAuthorityTests(unittest.TestCase):
             launches.append((run_directory, dict(binding), (run_directory / 'runtime.key').read_bytes(), bootstrap))
 
         @contextmanager
-        def pin(state, config, run_directory):
+        def pin(state, config, run_directory, *, runtime_binding):
+            self.assertEqual(runtime_binding, launches[-1][1])
             self.assertEqual(launches[-1][0], run_directory)
             yield process
 
@@ -584,7 +585,8 @@ class RelayRecoveryAuthorityTests(unittest.TestCase):
                     launched['secret'] = (directory / 'runtime.key').read_bytes()
 
                 @contextmanager
-                def pin(_state, _config, directory, *, checkpoint_directory, checkpoint_state_binding, checkpoint_binding):
+                def pin(_state, _config, directory, *, checkpoint_directory, checkpoint_state_binding, checkpoint_binding, runtime_binding):
+                    self.assertEqual(runtime_binding, launched['binding'])
                     self.assertEqual(directory, launched['directory'])
                     self.assertEqual(checkpoint_directory, launched['stage'])
                     self.assertEqual(checkpoint_state_binding, state_binding)
@@ -742,7 +744,8 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
             lifetimes.append((directory, binding, (directory / 'runtime.key').read_bytes()))
 
         @contextmanager
-        def pin(_state, _config, directory):
+        def pin(_state, _config, directory, *, runtime_binding):
+            self.assertEqual(runtime_binding, lifetimes[-1][1])
             directory_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
             try:
                 child = subprocess.Popen([sys.executable, '-B', '-c', child_program, str(directory_fd)],
@@ -827,7 +830,8 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
             launched.append(directory)
 
         @contextmanager
-        def pin(_state, _config, _directory):
+        def pin(_state, _config, _directory, *, runtime_binding):
+            self.assertEqual(runtime_binding['relayId'], relay_id)
             yield object()
 
         def serve(listener, _binding, _secret, _process):
