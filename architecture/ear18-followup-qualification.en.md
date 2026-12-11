@@ -20,6 +20,8 @@ This is a protocol ambiguity requirement, not merely ciphertext padding. For the
 
 Options for owner review, none activated:
 
+The owner selected investigation of the third row first. This authorizes qualification experiments, not production activation. Pre-accept transport authority must be separate from permission to communicate: exact profiles and devices, current grant, expiry, quotas, block checks, and recipient-side E2EE kind validation are mandatory. It cannot authorize ordinary messages, attachments, typing, presence, personal data lookup, or bypass the established-pair checks. If this requires a large rewrite or cannot meet the privacy criterion, compare the dedicated episode lane before falling back to local-only cancellation. The actual request path, the existing friend-resolution reverse path, and retries provide no second legitimate sender event with the same observable position. The first qualification gate is therefore a product and protocol inventory of genuine pre-accept sender events; without one, neither candidate can pass privacy, regardless of transport implementation.
+
 | Direction | Strict privacy | Reuse, cost and new gates |
 | --- | --- | --- |
 | Use the general DM E2EE lane after a fully established pair | Kind mixing exists, but strict privacy is **unproven** without an outer transcript comparison. **Fail for EAR-18 first contact**, because the pending request has no established pair. | Lowest change cost for post-accept messages: reuse mailbox, Signal, durable retry and receipts. It cannot deliver a pending-request withdrawal; it does not meet the offline first-contact target. |
