@@ -154,7 +154,9 @@
 .friends-conversations-peers, .friends-conversations-messages { display: grid; gap: 8px; }
 .friends-conversations-peers { padding: 0; list-style: none; }
 .friends-conversations-peer, .friends-conversations-peers button { overflow-wrap: anywhere; font-family: monospace; }
-.friends-conversation-alias { overflow-wrap: anywhere; }
+.friends-conversation-heading { display: flex; align-items: center; gap: .6em; min-width: 0; }
+.friends-conversation-heading .avatar { width: 1.8em; height: 1.8em; flex: none; font-size: .75em; }
+.friends-conversation-alias { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .friends-conversations-peers button { max-width: 100%; white-space: normal; }
 .friends-conversations-messages li { white-space: pre-wrap; overflow-wrap: anywhere; }
 .friends-conversations-messages .friends-outgoing-message { display: grid; gap: 4px; }

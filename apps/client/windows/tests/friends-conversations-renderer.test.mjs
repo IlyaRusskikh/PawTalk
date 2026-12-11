@@ -286,7 +286,7 @@ async function run() {
   (await request(opens, 0, [peerId, null])).resolve({ status:'ready', peerId, nextCursor:null, items:[] });
   await until(() => shown('Сохранённых входящих сообщений пока нет.') && button('Друзья'),
     'Confirmed contact did not open empty protected history');
-  check(document.activeElement?.textContent === 'Входящие сообщения' && !button(labels.open),
+  check(document.activeElement?.querySelector('bdi')?.textContent === shortId(peerId) && !button(labels.open),
     'Conversation did not receive heading focus or left the archive button visible');
   await click('Друзья');
   (await request(contacts, 1, [null])).resolve(directoryPage(peerId));
@@ -825,6 +825,11 @@ async function run() {
   showPage('friends');
   (await request(resumes, 1, [])).resolve({ ...history('f','Synthetic resumed private message', historyCursor), peerId });
   await until(() => shown('Synthetic resumed private message'), 'New Friends entry did not restore the latest conversation');
+  const identityHeading = () => profile()?.querySelector('.friends-conversation-heading');
+  check(identityHeading()?.querySelector('bdi')?.textContent === shortId(peerId) &&
+    identityHeading().querySelector('.avatar') &&
+    document.getElementById(identityHeading().getAttribute('aria-describedby'))?.textContent === peerId,
+    'An unnamed conversation did not identify its exact peer in the heading');
   check(contacts.length === 2 && reads.length === 9, 'Resumed history started an independent directory or archive read');
   await click(labels.more);
   (await request(opens, 1, [peerId, historyCursor])).resolve({ ...history('e','Synthetic resumed older message'), peerId });
@@ -936,6 +941,9 @@ async function run() {
   enterAlias(field, updatedAlias);
   (await saveAlias(0, updatedAlias)).resolve({ status:'updated', alias:updatedAlias });
   await until(() => !dialog() && shown(updatedAlias) && shown(peerId), 'Successful alias edit did not refresh the conversation');
+  check(identityHeading()?.querySelector('bdi')?.textContent === updatedAlias &&
+    document.getElementById(identityHeading().getAttribute('aria-describedby'))?.textContent === peerId,
+    'The local alias replaced the authenticated peer ID in the conversation heading');
   await beginAliasEdit();
   (await until(() => editorButton(clearLabel), 'Missing clear action for an existing alias')).click();
   (await request(aliases, 1, [peerId, null])).resolve({ status:'updated', alias:null });
@@ -1993,7 +2001,9 @@ async function run() {
     draft:'Durable draft', draftToken:'replacement-draft-token',
   });
   await until(() => !removalDialog() && !shown(removable.text) && shown(remaining.text) &&
-    document.activeElement?.textContent === 'Входящие сообщения', 'Success did not refresh from page one or restore history focus');
+    document.activeElement?.matches('.friends-conversation-heading') &&
+    document.activeElement.querySelector('bdi')?.textContent === shortId(peerId),
+    'Success did not refresh from page one or restore history focus');
   check(draftEditor()?.value === unsavedDraft && draftSaves.length === draftBeforeRemove + 1,
     'History refresh discarded or automatically submitted the unsaved draft');
   await until(() => animationFrames.size && unreadBoundary()?.nextElementSibling?.textContent.includes(remaining.text),
@@ -2082,7 +2092,9 @@ async function run() {
   (await request(opens, clearOpen + 1, [peerId, null])).resolve(clearedPage(peerId, 'fixture-clear-draft-new-token'));
   await until(() => !clearingDialog() && shown('Сохранённых входящих сообщений пока нет.') &&
     !shown(firstHistory.items[0].text) && !shown(firstHistory.items[1].text) &&
-    document.activeElement?.textContent === 'Входящие сообщения', 'Whole clear did not refresh confirmed history from page one');
+    document.activeElement?.matches('.friends-conversation-heading') &&
+    document.activeElement.querySelector('bdi')?.textContent === shortId(peerId),
+    'Whole clear did not refresh confirmed history from page one');
   check(exactDraft(localDraft) && draftSaves.length === clearDraftSaves + 1 && !unreadBoundary() && !button(clearHistoryLabel),
     'Successful clear reset the draft, retained old unread state, or offered redundant clear');
   await click(labels.retry);
@@ -3578,7 +3590,9 @@ async function run() {
   await until(() => shown('Accepted friend') && shown('Durably accepted peer history') && shown('Ответ на запрос добавлен в очередь.') &&
     shown(noDeliveryRoute) && exactDraft('Draft for the accepted friend'),
     'Accept did not open the exact confirmed conversation with its queue state and local no-route information');
-  check(document.activeElement?.textContent === 'Accepted friend', 'Accepted conversation did not receive heading focus');
+  check(document.activeElement?.matches('.friends-conversation-heading') &&
+    document.activeElement.querySelector('bdi')?.textContent === 'Accepted friend',
+    'Accepted conversation did not receive heading focus');
 
   const localCancels = [];
   window.desktop.cancelFriendsUnstagedRequest = (...args) => deferred(localCancels, args);
@@ -4660,6 +4674,7 @@ async function runNavigationBadges() {
   const settingsNodesReads = [];
   const sidebarOpens = [];
   const sidebarDrafts = new Map();
+  const sidebarRtlAlias = 'صديق من جهة أخرى '.repeat(8);
   const windowActiveListeners = new Set();
   const noSubscription = () => () => {};
   const community = { serverId:'fixture-community', address:'https://fixture.invalid',
@@ -4678,7 +4693,7 @@ async function runNavigationBadges() {
     ...window.desktop,
     listFriendsContacts: async () => ({ status:'ready', rows:[
       { peerId, alias:'Sidebar first', unread:3, preview:{ text:'First protected preview', atMs:Date.now() } },
-      { peerId:secondPeer, alias:'Sidebar second', preview:{ text:'Second protected preview', atMs:Date.now() } },
+      { peerId:secondPeer, alias:sidebarRtlAlias, preview:{ text:'Second protected preview', atMs:Date.now() } },
     ], nextCursor:null }),
     listFriendsRequests: async () => ({ status:'ready', rows:[], nextCursor:null }),
     listFriendsRelaySelections: (...args) => deferred(settingsNodesReads, args),
@@ -4921,6 +4936,8 @@ async function runNavigationBadges() {
       draftToken:'sidebar-first-draft' });
     await until(() => profile()?.textContent.includes('First sidebar conversation') &&
       sidebarRows()[0]?.getAttribute('aria-current') === 'page', 'Opening a sidebar row did not select its conversation');
+    check(profile().querySelector('.friends-conversation-heading bdi')?.textContent === shortId(peerId),
+      'The first unnamed conversation had an ambiguous heading');
     check(sidebarRows().length === 2 && !profile().querySelector('.friends-directory'),
       'Opening a conversation removed or duplicated the sidebar list');
     const sidebarComposer = () => profile()?.querySelector('.friends-draft-editor textarea');
@@ -4933,9 +4950,35 @@ async function runNavigationBadges() {
     await until(() => sidebarDrafts.get(peerId) === 'First saved sidebar draft', 'The first sidebar draft was not saved');
     sidebarRows()[1].click();
     (await request(sidebarOpens, 1, [secondPeer, null])).resolve({ ...history('t', 'Second sidebar conversation'), peerId:secondPeer,
-      draftToken:'sidebar-second-draft' });
+      draftToken:'sidebar-second-draft', alias:sidebarRtlAlias });
     await until(() => profile()?.textContent.includes('Second sidebar conversation') &&
       sidebarRows()[1]?.getAttribute('aria-current') === 'page', 'Switching sidebar conversations failed');
+    const rtlHeading = profile().querySelector('.friends-conversation-heading');
+    const rtlName = rtlHeading?.querySelector('bdi');
+    check(rtlName?.textContent === sidebarRtlAlias && rtlName.getAttribute('dir') === 'auto' &&
+      document.getElementById(rtlHeading.getAttribute('aria-describedby'))?.textContent === secondPeer &&
+      rtlHeading.getBoundingClientRect().right <= profile().getBoundingClientRect().right + 1,
+    'A long RTL alias lost the exact peer ID or overflowed the conversation heading');
+    const savedProfileWidth = profile().style.width;
+    profile().style.width = '320px';
+    window.conversationHeadingGeometry = [];
+    for (const palette of [defaultTheme, themePresets[5]]) {
+      applyTheme({ ...palette, fontSize:18 });
+      const headingBox = rtlHeading.getBoundingClientRect();
+      const nameBox = rtlName.getBoundingClientRect();
+      const profileBox = profile().getBoundingClientRect();
+      check(headingBox.width > 0 && headingBox.right <= profileBox.right - 20 &&
+        nameBox.left >= headingBox.left && nameBox.right <= headingBox.right + 1 &&
+        rtlName.scrollWidth > rtlName.clientWidth && getComputedStyle(rtlName).textOverflow === 'ellipsis',
+      'A long RTL conversation name escaped the narrow heading or lost truncation');
+      window.conversationHeadingGeometry.push({ theme:palette === defaultTheme ? 'dark' : 'light',
+        profileWidth:Math.round(profileBox.width), headingWidth:Math.round(headingBox.width),
+        nameWidth:Math.round(nameBox.width), background:getComputedStyle(profile()).backgroundColor });
+    }
+    check(window.conversationHeadingGeometry[0].background !== window.conversationHeadingGeometry[1].background,
+      'The conversation header ignored the selected theme');
+    profile().style.width = savedProfileWidth;
+    applyTheme(defaultTheme);
     await until(sidebarComposer, 'The second sidebar conversation has no draft editor');
     typeSidebarDraft('Second saved sidebar draft');
     await until(() => sidebarDrafts.get(secondPeer) === 'Second saved sidebar draft', 'The second sidebar draft was not saved');
@@ -4946,13 +4989,16 @@ async function runNavigationBadges() {
       sidebarRows()[0]?.getAttribute('aria-current') === 'page', 'Switching back did not restore the first saved draft');
     communityButton.click();
     await until(() => selectedCommunity() && !document.querySelector('.friends-rail-dialogs') &&
-      !document.body.textContent.includes('First protected preview'),
+      !document.body.textContent.includes('First protected preview') &&
+      !document.body.textContent.includes(sidebarRtlAlias),
     'Leaving Paw for Community retained a private sidebar preview');
     paw().click();
     await until(() => sidebarRows().length === 2 && friendsTab()?.getAttribute('aria-current') === 'page',
       'Returning to Paw did not restore the protected conversation list');
     publishSystemAccess('locked');
-    await until(() => !document.querySelector('.friends-rail-dialogs') && !document.body.textContent.includes('Second protected preview'),
+    await until(() => !document.querySelector('.friends-rail-dialogs') &&
+      !document.body.textContent.includes('Second protected preview') &&
+      !document.body.textContent.includes(sidebarRtlAlias),
       'Windows lock left protected sidebar previews visible');
     publishSystemAccess('available');
     await until(() => sidebarRows().length === 2 && friendsTab()?.getAttribute('aria-current') === 'page',

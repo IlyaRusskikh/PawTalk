@@ -2,6 +2,7 @@ import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useSta
 import { createPortal, flushSync } from 'react-dom';
 import { messagePreview, messageQuotePreview } from '../../../../shared/chat-format.mjs';
 import { isFriendsGIFFile, maxLocalFriendsGIFBytes } from '../../../../shared/friends-local-gif.mjs';
+import { Avatar } from './Avatar';
 import { ContextMenu, type MenuItem } from './ContextMenu';
 import { ChecklistDialog } from './Checklist';
 import { Icon } from './Controls';
@@ -2665,11 +2666,15 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
         aria-haspopup="dialog" aria-disabled={writingConversation || searching || readingContacts || view?.status === 'loading' || undefined}
         onClick={event => openSearch(event.currentTarget, null)}>{t('Поиск по истории')}</Button>}
       {view && <section id={id} aria-labelledby={id + '-title'}>
-        <h3 id={id + '-title'} ref={heading} tabIndex={-1}>
-          {view.kind === 'conversation' && view.alias
-            ? <bdi className="friends-conversation-alias">{view.alias}</bdi>
-            : t(view.kind === 'list' ? (view.outgoingHistory ? 'Диалоги с сохранёнными сообщениями' : 'Диалоги с входящими сообщениями')
-              : view.outgoingHistory ? 'История сообщений' : 'Входящие сообщения')}
+        <h3 id={id + '-title'} ref={heading} tabIndex={-1}
+          className={view.kind === 'conversation' ? 'friends-conversation-heading' : undefined}
+          aria-describedby={view.kind === 'conversation' ? id + '-peer-id' : undefined}>
+          {view.kind === 'conversation' ? <>
+            <Avatar name={view.alias || shortFriendsId(view.peerId)}/>
+            <bdi dir={view.alias ? 'auto' : 'ltr'} title={view.alias ? undefined : view.peerId}
+              className="friends-conversation-alias">{view.alias || shortFriendsId(view.peerId)}</bdi>
+          </> : t(view.kind === 'list' ? (view.outgoingHistory ? 'Диалоги с сохранёнными сообщениями' : 'Диалоги с входящими сообщениями')
+            : view.outgoingHistory ? 'История сообщений' : 'Входящие сообщения')}
         </h3>
         {view.kind === 'conversation' && view.acceptanceQueued &&
           <p role="status">{t('Ответ на запрос добавлен в очередь.')}</p>}
@@ -2767,7 +2772,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
           </li>)}
         </ul>}
         {view.kind !== 'list' && <>
-          <p className="friends-conversations-peer" dir="ltr">{view.peerId}</p>
+          <p id={id + '-peer-id'} className="friends-conversations-peer" dir="ltr">{view.peerId}</p>
           {thumbnailPeerId && previewAttachment && thumbnailRows.length > 0 &&
             <Button type="button" aria-pressed={showThumbnails} onClick={() => {
               if (showThumbnails) clearThumbnails();
