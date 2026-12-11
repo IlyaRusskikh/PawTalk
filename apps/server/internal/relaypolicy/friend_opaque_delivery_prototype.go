@@ -44,6 +44,7 @@ func ListOpaqueFriendPrototypeEventsForDevice(ctx context.Context, tx *sql.Tx, s
 		AND c.recipient_grant_id=? AND (e.broker_sequence>? OR
 			(e.broker_sequence=? AND e.event_id>?)) AND e.broker_sequence>0
 		AND e.acknowledged=0 AND e.expires_at_ms>? AND c.expires_at_ms>?
+		AND c.revoked_at_ms=0
 		ORDER BY e.broker_sequence,e.event_id LIMIT ?`, scope.RelayID, scope.GenerationID, recipientID,
 		recipientDeviceID, recipientGrantID, after.Sequence, after.Sequence, after.EventID,
 		now.UnixMilli(), now.UnixMilli(),

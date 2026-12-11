@@ -183,3 +183,124 @@ func TestOpaqueFriendPrototypeRevocationDuringBrokerWriteKeepsJournalClosed(t *t
 		t.Fatalf("revoked publication must remain unacknowledged: sequence=%d err=%v", sequence, err)
 	}
 }
+
+func TestOpaqueFriendPrototypeCapabilityRetryAndExplicitRevocation(t *testing.T) {
+	db, now, scope, limits, env := opaquePrototypeFixture(t)
+	secret, err := base64.RawURLEncoding.DecodeString(env.Capability)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cap := OpaqueFriendCapability{SenderID: env.SenderID, SenderDeviceID: env.SenderDeviceID,
+		SenderGrantID: env.SenderGrantID, RecipientID: env.RecipientID,
+		RecipientDeviceID: env.RecipientDeviceID, RecipientGrantID: "recipient-grant",
+		SecretDigest: sha256.Sum256(secret), ExpiresAt: now.Add(30 * time.Minute)}
+	limits.MaxCapabilities = 1
+	for retry := 0; retry < 2; retry++ {
+		if err := grantTxn(t.Context(), db, func(tx *sql.Tx) error {
+			return RecordOpaqueFriendPrototypeCapability(t.Context(), tx, scope, now.Add(time.Second), limits, cap)
+		}); err != nil {
+			t.Fatalf("exact capability retry %d: %v", retry, err)
+		}
+	}
+	changed := cap
+	changed.RecipientDeviceID = opaqueDevice('c')
+	if err := grantTxn(t.Context(), db, func(tx *sql.Tx) error {
+		return RecordOpaqueFriendPrototypeCapability(t.Context(), tx, scope, now.Add(time.Second), limits, changed)
+	}); !errors.Is(err, ErrOpaqueFriendConflict) {
+		t.Fatalf("same bearer for changed pair=%v", err)
+	}
+	if _, _, err := reserveOpaqueFixture(t, db, scope, now, limits, env); err != nil {
+		t.Fatal(err)
+	}
+	broker := &opaquePrototypeBroker{}
+	if _, err := PublishOpaqueFriendPrototypeEvent(t.Context(), db, broker, scope, now,
+		env.EventID, env.Ciphertext); err != nil {
+		t.Fatal(err)
+	}
+	wrong := cap
+	wrong.RecipientDeviceID = opaqueDevice('c')
+	if err := grantTxn(t.Context(), db, func(tx *sql.Tx) error {
+		_, err := RevokeOpaqueFriendPrototypeCapability(t.Context(), tx, scope, now.Add(time.Second), wrong)
+		return err
+	}); !errors.Is(err, ErrOpaqueFriendDenied) {
+		t.Fatalf("wrong-pair revoke=%v", err)
+	}
+	for retry := 0; retry < 2; retry++ {
+		var changed bool
+		if err := grantTxn(t.Context(), db, func(tx *sql.Tx) error {
+			var err error
+			changed, err = RevokeOpaqueFriendPrototypeCapability(t.Context(), tx, scope,
+				now.Add(time.Second), cap)
+			return err
+		}); err != nil || changed != (retry == 0) {
+			t.Fatalf("revoke retry %d: changed=%v err=%v", retry, changed, err)
+		}
+	}
+	if _, _, err := reserveOpaqueFixture(t, db, scope, now.Add(2*time.Second), limits, env); !errors.Is(err, ErrOpaqueFriendDenied) {
+		t.Fatalf("reserve after revoke=%v", err)
+	}
+	if _, err := PublishOpaqueFriendPrototypeEvent(t.Context(), db, broker, scope, now.Add(2*time.Second),
+		env.EventID, env.Ciphertext); !errors.Is(err, ErrOpaqueFriendDenied) {
+		t.Fatalf("publish after revoke=%v", err)
+	}
+	if err := grantTxn(t.Context(), db, func(tx *sql.Tx) error {
+		items, _, err := ListOpaqueFriendPrototypeEventsForDevice(t.Context(), tx, scope,
+			now.Add(2*time.Second), env.RecipientID, env.RecipientDeviceID,
+			"recipient-grant", OpaqueFriendPrototypeCursor{})
+		if err != nil || len(items) != 0 {
+			t.Fatalf("revoked inbox: count=%d err=%v", len(items), err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	target := FriendRequestDeliveryTarget{RequesterID: env.SenderID, RequestID: env.EventID,
+		RecipientID: env.RecipientID, RecipientDeviceID: env.RecipientDeviceID, RequireAddress: true}
+	gate := &deliveryTestGate{scope: scope, device: env.RecipientDeviceID, holdFor: 5 * time.Second,
+		authority: FriendRequestRecipientAuthority{GrantID: "recipient-grant", ExpiresAt: now.Add(time.Hour)}}
+	if err := DispatchOpaqueFriendPrototypeEvent(t.Context(), db, broker, gate, scope,
+		func() time.Time { return now.Add(2 * time.Second) }, target,
+		func(context.Context, []byte, time.Time) error { t.Fatal("revoked event delivered"); return nil }); !errors.Is(err, ErrOpaqueFriendDenied) || broker.gets != 0 {
+		t.Fatalf("fetch after revoke: err=%v broker reads=%d", err, broker.gets)
+	}
+	if err := grantTxn(t.Context(), db, func(tx *sql.Tx) error {
+		return AcknowledgeOpaqueFriendPrototypeTransport(t.Context(), tx, scope,
+			now.Add(2*time.Second), target, "recipient-grant", sha256.Sum256(env.Ciphertext))
+	}); !errors.Is(err, ErrOpaqueFriendDenied) {
+		t.Fatalf("transport ack after revoke=%v", err)
+	}
+	var retained, revokedMS int64
+	if err := db.QueryRowContext(t.Context(), `SELECT COUNT(*),MAX(c.revoked_at_ms)
+		FROM relay_friend_opaque_events e JOIN relay_friend_opaque_capabilities c
+		USING (relay_id,generation_id,secret_digest) WHERE e.relay_id=? AND e.generation_id=?`,
+		scope.RelayID, scope.GenerationID).Scan(&retained, &revokedMS); err != nil ||
+		retained != 1 || revokedMS != now.Add(time.Second).UnixMilli() {
+		t.Fatalf("revocation must retain event evidence: count=%d at=%d err=%v", retained, revokedMS, err)
+	}
+	var databaseSeq int
+	var databaseName, databasePath string
+	if err := db.QueryRowContext(t.Context(), `PRAGMA database_list`).Scan(&databaseSeq,
+		&databaseName, &databasePath); err != nil || databasePath == "" {
+		t.Fatalf("database path: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db = openGrantTestDB(t, databasePath)
+	if err := grantTxn(t.Context(), db, func(tx *sql.Tx) error {
+		changed, err := RevokeOpaqueFriendPrototypeCapability(t.Context(), tx, scope,
+			now.Add(3*time.Second), cap)
+		if changed || err != nil {
+			t.Fatalf("reopened revoke changed=%v err=%v", changed, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := grantTxn(t.Context(), db, func(tx *sql.Tx) error {
+		return RecordOpaqueFriendPrototypeCapability(t.Context(), tx, scope,
+			now.Add(3*time.Second), limits, cap)
+	}); !errors.Is(err, ErrOpaqueFriendDenied) {
+		t.Fatalf("reissued revoked bearer after reopen=%v", err)
+	}
+}
