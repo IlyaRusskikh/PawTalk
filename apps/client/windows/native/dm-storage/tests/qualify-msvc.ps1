@@ -46,7 +46,8 @@ if (-not (Test-Path -LiteralPath (Join-Path $openssl 'Configure')) -or
 $install = Join-Path $work 'openssl-install'
 Push-Location $openssl
 try {
-  Invoke-Checked perl.exe @('Configure', 'VC-WIN64A', 'no-shared', 'no-tests', "--prefix=$install", "--openssldir=$install")
+  # Windows 2022 runners do not provide NASM. Keep both runner builds identical.
+  Invoke-Checked perl.exe @('Configure', 'VC-WIN64A', 'no-shared', 'no-asm', 'no-tests', "--prefix=$install", "--openssldir=$install")
   Invoke-Checked nmake.exe @('build_libs')
   Invoke-Checked nmake.exe @('install_dev')
 } finally { Pop-Location }
