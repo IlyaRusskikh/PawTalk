@@ -60,7 +60,8 @@ test('device signing requires the exact reviewed scope, current native approval 
   const signer = localSigner(0);
   const input = { terms, expected, reviewedDigest: approvalDigest, withCurrent: work => work(() => true), clock: () => nowMs };
   for (const diff of [
-    { category: 'history' }, { deviceIds: [...terms.deviceIds].reverse() }, { deviceIds: [expected.deviceId, expected.deviceId] },
+    { category: 'history' }, { category: 'own-preview' },
+    { deviceIds: [...terms.deviceIds].reverse() }, { deviceIds: [expected.deviceId, expected.deviceId] },
     { grantId: 'other-grant' }, { rosterHead: 'f'.repeat(64) }, { generationId: 'f'.repeat(64) }, { permissionRevisions: [3, 18] },
     { expiresAtMs: terms.expiresAtMs + 1 }, { confirmUntilMs: nowMs }, { unexpected: true },
   ]) {

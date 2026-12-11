@@ -927,6 +927,12 @@ async function exercise() {
       const devices = role === 'sender' ? writer.devices : replica.devices;
       return openOwnDeviceRelayMailbox({ capability: await acquire(authority, role), devices, openTLS, signal });
     }) : localMailbox(context, { reversePending: publisherBatch });
+    const previewCapability = await acquire(mainAuthority, 'sender');
+    assert.ok(previewCapability, 'the negative preview gate requires a qualified exact-device capability');
+    assert.throws(() => createDMOwnDeviceSync({ api, storage: writer.storage, capability: previewCapability,
+      clock, preview: { category: 'own-preview', peerId: id() } }),
+    /Invalid protected own-device sync record/);
+    console.log('PASS explicit own-preview option cannot borrow a qualified own-device capability or fall into nickname sync');
     const transport = role => mailbox.transport?.(role) ?? (role === 'sender' ? mailbox.forSender : mailbox.forRecipient);
     const exchangePreKey = input?.ownDevicePreKey ? async publication => {
       const sender = await transport('sender');

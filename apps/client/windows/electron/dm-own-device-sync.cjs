@@ -183,10 +183,14 @@ async function writeState(tx, namespace, key, value, limit = maxStoredBytes) {
 // transport belongs to the trusted owner and has already authenticated this
 // role, exact device, pinned route and scope revision. It must only start a
 // network request inside the provided synchronous handoff callback.
-function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, history, sharedPin, sharedUnpin, presenceChange, relationship }) {
+function createDMOwnDeviceSync({ api, storage, capability, clock = Date.now, history, sharedPin, sharedUnpin, presenceChange,
+  relationship, preview }) {
   const authority = readOwnDeviceSyncAuthority(capability);
   if (!authority || typeof storage?.transaction !== 'function' || typeof storage.delivery !== 'function' ||
       !Number.isInteger(api?.CiphertextMessageType?.Whisper) || typeof clock !== 'function' ||
+      // The separate EAR-10 preview category has no signed issuer or closure
+      // freshness source. An explicit request must never fall into nickname sync.
+      preview !== undefined ||
       [history, sharedPin, sharedUnpin, presenceChange, relationship].filter(value => value !== undefined).length > 1) throw invalid();
   const { context, role, deviceId } = capability;
   const { profileId, senderDeviceId, recipientDeviceId } = context;
