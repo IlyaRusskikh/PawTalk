@@ -149,14 +149,19 @@ test('Relay diagnostics time only the guarded lookup and withhold a result after
   assert.equal(await inspect(exactInput), null);
 });
 
-test('primary device check and exact standby pair match remain separate readiness facts', async () => {
+test('one primary device probe cannot prove the complete text audience matches standby', async () => {
   const setup = await fixture();
   await setup.select();
   const binding = await setup.recordConsent();
   const backup = { ...route, origin: 'https://backup.pawtalk.net', relayId: id('a'), generationId: id('b') };
   let standbyDeviceId = id('7');
+  let fullRosterChecks = 0;
   const inspect = diagnostics.createFriendsRelayDiagnostics({ ...setup.options,
-    consent: { async authorize(input) {
+    consent: { async withTextRoster(_input, work) {
+      fullRosterChecks++;
+      return work({ authority: { grantId: 'fixture', grantRevision: 1, localRosterHead: id('9'), peerRosterHead: id('8') },
+        deviceIds: [id('7'), id('8')] });
+    }, async authorize(input) {
       assert.equal(input.binding, binding);
       return { binding, requireCurrent: () => true, withCurrent: work => work(), mailbox: {
         async lookupDirectConsent(_request, guard) {
@@ -173,9 +178,12 @@ test('primary device check and exact standby pair match remain separate readines
   });
   assert.deepEqual((await inspect(setup.input)).newTextReadiness,
     { primary: 'verified', standby: 'locally-authorized', pairMatch: 'same-device', existing: 'clear' });
+  // The diagnostic's same-device value compares B with one probed A device.
+  // The ordinary text audience still includes another required device.
   standbyDeviceId = id('8');
   assert.deepEqual((await inspect(setup.input)).newTextReadiness,
     { primary: 'verified', standby: 'locally-authorized', pairMatch: 'different-device', existing: 'clear' });
+  assert.equal(fullRosterChecks, 2, 'both primary observations used the two-device roster');
 });
 
 test('Relay diagnostics show only the locally authorized standby text route for the current friend', async () => {
