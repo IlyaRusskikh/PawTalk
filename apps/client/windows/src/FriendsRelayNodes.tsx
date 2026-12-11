@@ -296,8 +296,9 @@ export function FriendsRelayNodes({ list, inspect, choices, probe, denylist, cop
   const enabled = measured.filter(item => !item.row.blocked);
   const selectedNodes = new Set(enabled.map(item => nodeKey(item.row.route))).size;
   const reachableNodes = new Set(enabled.filter(item => item.availability === 'reachable').map(item => nodeKey(item.row.route))).size;
+  const uncheckedRoutes = enabled.some(item => item.availability === 'unverified');
   const allUnavailable = enabled.length > 0 && enabled.every(item => item.availability === 'unavailable');
-  const countLabel = t('Подтверждена связь с {0} из {1} выбранных узлов', reachableNodes, selectedNodes);
+  const countLabel = t('{0} из {1} выбранных узлов доступны по последним проверкам маршрутов', reachableNodes, selectedNodes);
   return <div className="friends-relay-nodes" aria-busy={working || undefined}>
     <div ref={overview} className="friends-relay-overview" tabIndex={-1} role="group" aria-label={t('Узлы')}>
       <p>{t('Здесь показаны узлы, выбранные на этом устройстве для подтверждённых контактов.')}</p>
@@ -324,6 +325,10 @@ export function FriendsRelayNodes({ list, inspect, choices, probe, denylist, cop
     </div>
     {working && !page && <p role="status">{t('Загружаем список…')}</p>}
     {failed && <p role="alert" className="text-error">{t('Не удалось обновить список узлов. Проверьте его ещё раз.')}</p>}
+    {next === null && enabled.length > 0 && reachableNodes === 0 && uncheckedRoutes &&
+      <p role="status" className="friends-relay-unverified">
+        {t('Доступность выбранных маршрутов ещё не подтверждена. Проверьте их состояние и разрешения; переписка и черновики сохраняются.')}
+      </p>}
     {next === null && allUnavailable && <p role="status" className="friends-relay-warning">
       {t('Последние проверки не подтвердили ни одного выбранного маршрута. Проверьте связь ещё раз или добавьте узел из новой карточки.')}
     </p>}

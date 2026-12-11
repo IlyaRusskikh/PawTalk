@@ -3139,6 +3139,7 @@ async function run() {
     .find(row => [...row.cells].some(cell => cell.textContent === alias));
   const checkConnection = alias => [...nodeRow(alias).querySelectorAll('button')].find(control => control.textContent.trim() === 'Проверить связь');
   const nodeCount = () => profile().querySelector('.friends-relay-count');
+  const uncheckedRouteHint = () => profile().querySelector('.friends-relay-unverified');
   const suggestions = () => document.querySelector('dialog[open][aria-label="Предложения Relay"]');
   const suggestionButton = label => [...(suggestions()?.querySelectorAll('button') ?? [])].find(item => item.textContent.trim() === label);
   const suggestionRow = origin => [...(suggestions()?.querySelectorAll('tbody tr') ?? [])].find(row => row.cells[0].textContent === origin);
@@ -3262,6 +3263,9 @@ async function run() {
     'Opting out replaced the selection, exposed candidate actions or probed another Relay');
   check(relayProbes.length === 0 && nodeRow(node.alias).textContent.includes('Не проверен'), 'Listing Relay selections probed the network');
   check(nodeCount().textContent.trim() === '0/1', 'A shared node was counted twice or credited as reachable before a check');
+  check(uncheckedRouteHint()?.textContent.includes('ещё не подтверждена') &&
+    nodeCount().getAttribute('aria-label').includes('по последним проверкам маршрутов'),
+    'Unverified routes were presented as confirmed unavailable or the scoped count was inaccessible');
   const nodeCheck = checkConnection(node.alias);
   nodeCheck.focus();
   nodeCheck.click();
@@ -3272,6 +3276,7 @@ async function run() {
   await until(() => nodeRow(node.alias)?.textContent.includes('Доступен · 18 мс'), 'Node did not show measured reachability');
   check(nodeRow(otherNode.alias).textContent.includes('Не проверен'), 'Reachability leaked to a different contact on the same Relay');
   check(nodeCount().textContent.trim() === '1/1' && nodeCount().getAttribute('aria-label').includes('1 из 1'), 'Verified Relay count was missing or inaccessible');
+  check(!uncheckedRouteHint(), 'A reachable route still claimed no route was confirmed');
   checkConnection(otherNode.alias).click();
   (await request(relayProbes, 1, [secondPeer, route])).resolve({ status:'ready', availability:'unavailable', roundTripMs:null });
   await until(() => nodeRow(otherNode.alias).textContent.includes('Недоступен'), 'The second scoped check lost its result');
@@ -3281,6 +3286,7 @@ async function run() {
   (await request(relayProbes, 2, [peerId, route])).resolve({ status:'ready', availability:'unavailable', roundTripMs:null });
   await until(() => nodeCount().textContent.trim() === '0/1' && shown('Последние проверки не подтвердили ни одного выбранного маршрута.'),
     'All-unavailable state did not explain how to recover');
+  check(!uncheckedRouteHint(), 'Failed route checks were still described as unverified');
   await click('Добавить узел из карточки');
   await until(() => document.querySelector('dialog[open][aria-label="Проверить карточку контакта"]'), 'Node add bypassed the signed-card form');
   const cardDialog = document.querySelector('dialog[open][aria-label="Проверить карточку контакта"]');
@@ -3292,6 +3298,8 @@ async function run() {
     'Refreshing the same selected route discarded a fresh observation or started an unsolicited probe');
   check(nodeRow(otherNode.alias).textContent.includes('Не проверен') && nodeCount().textContent.trim() === '0/2',
     'A replaced Relay generation inherited a prior observation or was counted as the same node');
+  check(uncheckedRouteHint() && !shown('Последние проверки не подтвердили ни одного выбранного маршрута.'),
+    'An unchecked replacement route was misreported as a failed check');
   const staleRevokeAction = button('Отключить для контакта');
   staleRevokeAction.focus();
   staleRevokeAction.click();
