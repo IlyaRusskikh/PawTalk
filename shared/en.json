@@ -2444,5 +2444,14 @@
   "Сообщение доставлено. Подтверждение прочтения придёт отдельно, если оно включено.": "The message was delivered. A read receipt will arrive separately if enabled.",
   "Сообщение прочитано. Дополнительных действий не требуется.": "The message was read. No further action is needed.",
   "Автоматические повторы остановлены. Проверьте доступные действия для этого сообщения.": "Automatic retries have stopped. Check the available actions for this message.",
-  "Paw не отправит этот текст повторно: прежний пакет мог дойти.": "Paw will not resend this text: the previous packet may have arrived."
+  "Paw не отправит этот текст повторно: прежний пакет мог дойти.": "Paw will not resend this text: the previous packet may have arrived.",
+  "Локальный запрос отменён до подготовки пакета.": "The local request was cancelled before a packet was prepared.",
+  "Пакет уже подготовлен. Запрос мог быть доставлен; локальная отмена недоступна.": "A packet is already prepared. The request may have been delivered; local cancellation is unavailable.",
+  "Не удалось отменить локальный запрос.": "Could not cancel the local request.",
+  "Пакет ещё не подготовлен": "Packet not yet prepared",
+  "Отмена удалит только этот локальный запрос до отправки.": "Cancellation removes only this local request before sending.",
+  "Отменить локальный запрос для {0}": "Cancel local request for {0}",
+  "Подтвердить локальную отмену": "Confirm local cancellation",
+  "Отменить запрос": "Cancel request",
+  "Оставить запрос": "Keep request"
 }

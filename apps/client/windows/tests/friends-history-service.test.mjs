@@ -1074,6 +1074,55 @@ test('the first-contact outbox resumes the saved intent and aborts before closin
   assert.deepEqual(events, ['worker stopped', 'closed']);
 });
 
+test('Requests exposes only unprepared first-contact intents and exact local cancellation cannot withdraw a prepared packet', async t => {
+  const setup = conversationFixture(t);
+  const owner = setup.peer();
+  const peer = setup.peer();
+  setup.switchProfile(owner.id);
+  const route = { origin: 'https://relay.pawtalk.net', relayId: id('c'), generationId: id('d'), tlsFingerprint: id('e') };
+  const signature = Buffer.alloc(64, 1).toString('base64url');
+  const makeIntent = requestId => ({ localProfileId: owner.id, localDeviceId: id('1'), peerProfileId: peer.id,
+    peerDeviceId: id('2'), relayId: route.relayId, generationId: route.generationId,
+    friendCode: Buffer.alloc(32, 2).toString('base64url'),
+    proof: { requestId, senderProfileId: owner.id, senderRoot: owner.root, recipientProfileId: peer.id,
+      issuedAtMs: 99_999, expiresAtMs: 110_000, signature },
+    peerCard: { version: 1, profileId: peer.id, profileRoot: peer.root, purpose: 'friend-request',
+      issuedAtMs: 99_900, expiresAtMs: 110_000, routes: [route], signature },
+    expectedPairRevision: 0, admissionExpiresAtMs: 110_000, issuedNotBeforeMs: 99_900 });
+  const firstId = id('3');
+  const secondId = id('4');
+  await firstContactIntents.saveFirstContactIntent({ storage: setup.store, intent: makeIntent(firstId) });
+  const temporary = makeIntent(secondId);
+  temporary.peerCard.routes = [];
+  temporary.temporaryRoom = { serverId: 'c'.repeat(32), endpointId: id('5'), authorityId: id('6') };
+  await firstContactIntents.saveFirstContactIntent({ storage: setup.store, intent: temporary });
+  const service = setup.start();
+  assert.equal((await service.requests({ cursor: null, query: id('f') })).rows.length, 0);
+  const listed = await service.requests({ cursor: null, query: peer.id.slice(0, 8) });
+  assert.equal(listed.status, 'ready');
+  const locals = listed.rows.filter(row => row.pendingLocal);
+  assert.equal(locals.length, 2);
+  assert(locals.every(row => row.peerId === peer.id && row.direction === 'outgoing' &&
+    /^[a-f0-9]{32}$/.test(row.cancelToken) && !Object.hasOwn(row, 'requestId') && !Object.hasOwn(row, 'localDeviceId')));
+  assert.deepEqual(await service.cancelLocalRequest({ peerId: id('f'), token: locals[0].cancelToken }),
+    { status: 'invalid-request' });
+  assert.deepEqual(await service.cancelLocalRequest({ peerId: peer.id, token: locals[0].cancelToken, extra: true }),
+    { status: 'invalid-request' });
+  await setup.store.transaction(tx => tx.putState('friends-proof-outbox',
+    [owner.id, peer.id, 'request', firstId].join('.'), Buffer.from('prepared')));
+  const raced = await service.cancelLocalRequest({ peerId: peer.id, token: locals[0].cancelToken });
+  assert.equal(raced.status, 'already-prepared');
+  assert.equal((await firstContactIntents.listFirstContactIntents({ storage: setup.store, localProfileId: owner.id })).length, 2);
+  const refreshed = await service.requests({ cursor: null });
+  assert.equal(refreshed.rows.filter(row => row.pendingLocal).length, 1);
+  assert.deepEqual(await service.cancelLocalRequest({ peerId: peer.id, token: refreshed.rows.find(row => row.pendingLocal).cancelToken }),
+    { status: 'cancelled' });
+  assert.equal((await firstContactIntents.listFirstContactIntents({ storage: setup.store, localProfileId: owner.id })).length, 1);
+  setup.setForeground(false);
+  await service.invalidate();
+  assert.deepEqual(await service.cancelLocalRequest({ peerId: peer.id, token: locals[1].cancelToken }), { status: 'locked' });
+});
+
 test('first-contact polling keeps one foreground receiver and publishes only committed changes', { timeout: 5000 }, async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const badge = t.mock.fn();

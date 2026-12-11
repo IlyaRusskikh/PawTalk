@@ -194,6 +194,25 @@ async function listFirstContactIntents({ storage, localProfileId }) {
   })));
 }
 
+// The UI must not present a cancellable request once a durable packet exists.
+// Keep this projection separate from the worker list, which needs all intents.
+async function listUnstagedFirstContactIntents({ storage, localProfileId, nowMs }) {
+  if (!isId(localProfileId) || !isTime(nowMs)) throw invalidIntent();
+  return storage.transaction(async tx => {
+    const intents = [...await readProfile(tx, localProfileId), ...await readProfile(tx, localProfileId, true)];
+    const rows = [];
+    for (const intent of intents) {
+      const expiresAtMs = expiration(intent);
+      if (expiresAtMs <= nowMs || await hasPreparedFriendRequestFromTransaction(tx, {
+        localProfileId, peerProfileId: intent.peerProfileId, requestId: intent.proof.requestId,
+      })) continue;
+      rows.push(Object.freeze({ requestId: intent.proof.requestId, localDeviceId: intent.localDeviceId,
+        peerProfileId: intent.peerProfileId, issuedAtMs: intent.proof.issuedAtMs, expiresAtMs }));
+    }
+    return rows.sort((left, right) => left.requestId.localeCompare(right.requestId));
+  });
+}
+
 async function clearFirstContactIntent({ storage, intent: input }) {
   const temporary = Object.hasOwn(input ?? {}, 'temporaryRoom');
   const intent = readIntent(input, temporary);
@@ -235,5 +254,6 @@ async function cancelUnstagedFirstContactIntent({ storage, localProfileId, local
   });
 }
 
-module.exports = { saveFirstContactIntent, loadFirstContactIntent, listFirstContactIntents, clearFirstContactIntent,
+module.exports = { saveFirstContactIntent, loadFirstContactIntent, listFirstContactIntents, listUnstagedFirstContactIntents,
+  clearFirstContactIntent,
   cancelUnstagedFirstContactIntent, readFirstContactIntentFromTransaction };

@@ -210,6 +210,7 @@ contextBridge.exposeInMainWorld('desktop', {
   listFriendsRequests: (cursor = null, _hiddenOnly, query) => ipcRenderer.invoke('friends-requests-list',
     { cursor, ...(query === undefined ? {} : { query }) }),
   resolveFriendsRequest: (peerId, token, kind) => ipcRenderer.invoke('friends-request-resolve', { peerId, token, kind }),
+  cancelFriendsUnstagedRequest: (peerId, token) => ipcRenderer.invoke('friends-request-cancel-local', { peerId, token }),
   initializeFriendsStorage: () => ipcRenderer.invoke('friends-storage-initialize'),
   onFriendsHistoryCleared: callback => listen('friends-history-cleared', callback),
   onFriendsDirectoryChanged: callback => listen('friends-directory-changed', callback),

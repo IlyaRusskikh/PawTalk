@@ -18,7 +18,8 @@ const { acceptedFriendsEpisode } = require('./friends-accepted-episode.cjs');
 const { listTemporaryConsentsFromTransaction } = require('./friends-temporary-consent.cjs');
 const { listHistoricalTemporarySiblingRoutesFromTransaction } = require('./friends-temporary-sibling-route-store.cjs');
 const { drainFriendResolutions } = require('./friends-resolution-outbox-worker.cjs');
-const { listFirstContactIntents } = require('./friends-first-contact-intent.cjs');
+const { listFirstContactIntents, listUnstagedFirstContactIntents, cancelUnstagedFirstContactIntent } =
+  require('./friends-first-contact-intent.cjs');
 const { listPendingFriendsTextFromTransaction, consumePendingFriendsTextFromTransaction } = require('./friends-pending-text.cjs');
 
 const { createHash, randomBytes, randomInt } = require('node:crypto');
@@ -111,6 +112,14 @@ function readRequestAction(input) {
   if (typeof peerId !== 'string' || !profilePattern.test(peerId) ||
       typeof token !== 'string' || !cursorPattern.test(token) || (kind !== 'accept' && kind !== 'decline')) return null;
   return { peerId, token, kind, cursor: null };
+}
+
+function readLocalRequestCancellation(input) {
+  if (!input || typeof input !== 'object' || Reflect.ownKeys(input).length !== 2 ||
+      !['peerId', 'token'].every(field => Object.hasOwn(input, field))) return null;
+  if (typeof input.peerId !== 'string' || !profilePattern.test(input.peerId) ||
+      typeof input.token !== 'string' || !cursorPattern.test(input.token)) return null;
+  return { peerId: input.peerId, token: input.token, cursor: null };
 }
 
 function hasInteractiveFields(value, fields) {
@@ -709,6 +718,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
   let linkPreviewRequest;
   const relationshipTokens = new Map();
   const requestTokens = new Map();
+  const localRequestTokens = new Map();
   const sendIntents = new Map();
   const alternateDeviceTokens = new Map();
   const relayCandidateTokens = new Map();
@@ -1186,6 +1196,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     clearLinkPreviewDraft();
     relationshipTokens.clear();
     requestTokens.clear();
+    localRequestTokens.clear();
     discardPendingDraft();
     revokeSend();
     clearRelayDiagnostics();
@@ -2798,6 +2809,32 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     }
   }
 
+  async function cancelLocalRequest(lease, request, epoch) {
+    const binding = localRequestTokens.get(request.token);
+    if (!binding || binding.profileId !== lease.profileId || binding.peerId !== request.peerId) {
+      return { status: 'invalid-request' };
+    }
+    try {
+      const result = await runRequestJob(lease, epoch, scope => {
+        const currentAction = () => scope.requireCurrent() && localRequestTokens.get(request.token) === binding;
+        if (!currentAction()) throw new RequestActionRevoked('locked');
+        return cancelUnstagedFirstContactIntent({ storage: { transaction: work => scope.store.transaction(tx => {
+          if (!currentAction()) throw new RequestActionRevoked('locked');
+          return work(tx);
+        }) }, localProfileId: binding.profileId, localDeviceId: binding.localDeviceId,
+          peerProfileId: binding.peerId, requestId: binding.requestId });
+      });
+      localRequestTokens.delete(request.token);
+      if (result.status === 'cancelled') {
+        lease.firstContactOutbox?.wake?.();
+        if (onTimelineChanged) void Promise.resolve().then(() => { if (allowed(epoch)) return onTimelineChanged(); }).catch(() => {});
+      }
+      return result;
+    } catch (error) {
+      return { status: !allowed(epoch) ? 'locked' : error instanceof RequestActionRevoked ? error.status : 'unavailable' };
+    }
+  }
+
   function newSendIntent(peerId, friendSinceMs, pairRevision) {
     return { peerId, friendSinceMs, pairRevision, messageId: randomBytes(32).toString('hex') };
   }
@@ -3629,6 +3666,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         clearRelayCandidates();
         relationshipTokens.clear();
         requestTokens.clear();
+        localRequestTokens.clear();
         sendIntents.clear();
         discardPendingDraft();
         revokeSend();
@@ -3764,6 +3802,8 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
         }
       } else if (operation === 'request-resolve') {
         page = await resolveRequest(current, request, epoch);
+      } else if (operation === 'request-cancel-local') {
+        page = await cancelLocalRequest(current, request, epoch);
       } else if (operation === 'send') {
         page = await sendConversation(current.store, profileId, request, epoch);
       } else if (operation === 'delivery-status') {
@@ -3866,6 +3906,10 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
           query: request.query, includeRequestScope: operation === 'requests' && Boolean(messaging?.requestActions),
           projectPreview: operation === 'friends' ? projectDirectoryPreview : undefined,
         });
+        if (page && operation === 'requests' && request.cursor === null) {
+          const local = await listUnstagedFirstContactIntents({ storage: lease.store, localProfileId: profileId, nowMs: readAt });
+          page = { ...page, local: local.filter(row => !request.query || row.peerProfileId.includes(request.query)) };
+        }
         if (page && request.onlineOnly && canReadOnline && allowed(epoch)) {
           onlineLease = lease;
           page = { ...page, rows: await readOnlineContacts(lease, epoch, page.rows, readAt) };
@@ -3922,7 +3966,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       }
       if ((contactUpdate || mark || draft || removal || operation === 'bookmark' || notifications || readReceipts || conversation || relationship ||
           operation === 'send' || operation === 'delivery-status' || operation === 'conversation-updates' ||
-          operation === 'request-resolve') && page.status) {
+           operation === 'request-resolve' || operation === 'request-cancel-local') && page.status) {
         return page.status === 'locked' ? revokedStatus(epoch) : page;
       }
       const replyAt = directory ? now() : null;
@@ -3940,6 +3984,17 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
             if (requestTokens.size > maxRequestTokens) requestTokens.delete(requestTokens.keys().next().value);
             return { ...row, actionToken };
           }) : onlineLease ? await projectOnlineContacts(onlineLease, epoch, page.rows, replyAt) : page.rows;
+        if (operation === 'requests' && page.local) {
+          for (const local of page.local) {
+            if (local.expiresAtMs <= replyAt) continue;
+            const cancelToken = randomBytes(16).toString('hex');
+            localRequestTokens.set(cancelToken, { profileId, peerId: local.peerProfileId,
+              localDeviceId: local.localDeviceId, requestId: local.requestId });
+            if (localRequestTokens.size > maxRequestTokens) localRequestTokens.delete(localRequestTokens.keys().next().value);
+            rows.push({ peerId: local.peerProfileId, direction: 'outgoing', expiresAtMs: local.expiresAtMs,
+              pendingLocal: true, cancelToken });
+          }
+        }
         if (!allowed(epoch) || (onlineLease && current !== onlineLease)) return revokedStatus(epoch);
         projection = { payload: { rows }, cursor: page.nextCursor };
       } else if (bookmarkList) {
@@ -4047,6 +4102,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     else if (operation === 'delivery-status') request = readDeliveryStatusRequest(input);
     else if (operation === 'conversation-updates') request = readConversationUpdateRequest(input);
     else if (operation === 'request-resolve') request = readRequestAction(input);
+    else if (operation === 'request-cancel-local') request = readLocalRequestCancellation(input);
     else if (operation === 'send') {
       request = addressedDocumentCurrent ? readDraftRequest(input) : readSendRequest(input);
       if (!request?.text.trim()) return Promise.resolve({ status: 'invalid-request' });
@@ -4716,6 +4772,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
     readConversationUpdates: input => read(input, 'conversation-updates'),
     requests: input => read(input, 'requests'),
     resolveRequest: input => read(input, 'request-resolve'),
+    cancelLocalRequest: input => read(input, 'request-cancel-local'),
     blocked: input => read(input, 'blocked'),
     getRelationship: input => read(input, 'relationship-get'),
     changeRelationship: input => read(input, 'relationship-change'),
@@ -4805,6 +4862,7 @@ function registerFriendsHistoryIPC({ ipcMain, authorized, history, clipboard, ca
     ['friends-contact-hidden-set', 'setContactHidden', 1],
     ['friends-requests-list', 'requests', 1],
     ['friends-request-resolve', 'resolveRequest', 1],
+    ['friends-request-cancel-local', 'cancelLocalRequest', 1],
     ['friends-blocked-list', 'blocked', 1],
     ['friends-relationship-get', 'getRelationship', 1],
     ['friends-relationship-change', 'changeRelationship', 1],
@@ -4817,7 +4875,7 @@ function registerFriendsHistoryIPC({ ipcMain, authorized, history, clipboard, ca
       const result = await history[method](...args);
       authorized(event);
       if (['ready', 'initialized', 'none', 'updated', 'mismatch', 'marked', 'saved', 'superseded', 'removed', 'cleared', 'queued', 'recovered', 'retry-ready',
-        'temporary-devices-unavailable']
+        'temporary-devices-unavailable', 'cancelled', 'already-prepared']
         .includes(result.status) && !mayReply()) {
         return { status: 'locked' };
       }

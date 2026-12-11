@@ -33,6 +33,7 @@ const favoriteChannel = 'friends-contact-favorite-set';
 const hiddenChannel = 'friends-contact-hidden-set';
 const requestsChannel = 'friends-requests-list';
 const resolveRequestChannel = 'friends-request-resolve';
+const cancelLocalRequestChannel = 'friends-request-cancel-local';
 const blockedChannel = 'friends-blocked-list';
 const relationshipGetChannel = 'friends-relationship-get';
 const relationshipChangeChannel = 'friends-relationship-change';
@@ -211,6 +212,10 @@ function fixture(read = async () => page, mayReply = () => true,
         directories.push(['resolve-request', ...args]);
         return { status: 'queued' };
       },
+      async cancelLocalRequest(...args) {
+        directories.push(['cancel-local-request', ...args]);
+        return { status: 'cancelled' };
+      },
       async blocked(...args) {
         directories.push(['blocked', ...args]);
         return { status: 'ready', rows: [{ peerId: request.peerId }], nextCursor: null };
@@ -267,7 +272,7 @@ function fixture(read = async () => page, mayReply = () => true,
     notificationGetChannel, notificationSetChannel, receiptPreferencesGetChannel, receiptPreferencesSetChannel, listChannel, openChannel,
     resumeChannel, markChannel, draftChannel, sendChannel, interactiveChannel, createInteractiveChannel, deliveryChannel, updatesChannel,
     contactsChannel, aliasChannel, identityConfirmationChannel, favoriteChannel, hiddenChannel,
-    requestsChannel, resolveRequestChannel, blockedChannel, relationshipGetChannel, relationshipChangeChannel,
+    requestsChannel, resolveRequestChannel, cancelLocalRequestChannel, blockedChannel, relationshipGetChannel, relationshipChangeChannel,
     initializeChannel, 'friends-relay-candidates-list', 'friends-relay-candidate-check', 'friends-relay-candidate-offer', linkPreviewChannel,
     'friends-relay-candidate-confirm',
     'friends-conversation-retry-text', restoreDraftChannel, 'friends-conversation-mutate-text',
@@ -335,6 +340,7 @@ function fixture(read = async () => page, mayReply = () => true,
     contacts: (...args) => Promise.resolve().then(() => handlers.get(contactsChannel)(event, ...args)),
     requests: (...args) => Promise.resolve().then(() => handlers.get(requestsChannel)(event, ...args)),
     resolveRequest: (...args) => Promise.resolve().then(() => handlers.get(resolveRequestChannel)(event, ...args)),
+    cancelLocalRequest: (...args) => Promise.resolve().then(() => handlers.get(cancelLocalRequestChannel)(event, ...args)),
     blocked: (...args) => Promise.resolve().then(() => handlers.get(blockedChannel)(event, ...args)),
     getRelationship: (...args) => Promise.resolve().then(() => handlers.get(relationshipGetChannel)(event, ...args)),
     changeRelationship: (...args) => Promise.resolve().then(() => handlers.get(relationshipChangeChannel)(event, ...args)),
@@ -591,6 +597,19 @@ test('the history handler forwards only its single request after authorizing the
   assert.deepEqual(await invoke(request), page);
   assert.deepEqual(reads, [[request]]);
   assert.deepEqual(checks, [true, true]);
+});
+
+test('local first-contact cancellation IPC accepts one exact request and fences a lock race', async () => {
+  let allowed = true;
+  const setup = fixture(async () => page, () => allowed);
+  const action = { peerId: request.peerId, token: 'e'.repeat(32) };
+  assert.deepEqual(await setup.cancelLocalRequest(action, null), { status: 'invalid-request' });
+  assert.deepEqual(await setup.cancelLocalRequest(action), { status: 'cancelled' });
+  assert.deepEqual(setup.directories.filter(row => row[0] === 'cancel-local-request'), [['cancel-local-request', action]]);
+  allowed = false;
+  assert.deepEqual(await setup.cancelLocalRequest(action), { status: 'locked' });
+  setup.event.allowed = false;
+  await assert.rejects(setup.cancelLocalRequest(action), setup.denied);
 });
 
 test('gallery IPC only accepts action-specific handles and returns public selection metadata after authorization', async t => {

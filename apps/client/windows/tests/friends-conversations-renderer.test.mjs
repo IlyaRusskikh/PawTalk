@@ -3568,6 +3568,51 @@ async function run() {
     'Accept did not open the exact confirmed conversation with its queue state and local no-route information');
   check(document.activeElement?.textContent === 'Accepted friend', 'Accepted conversation did not receive heading focus');
 
+  const localCancels = [];
+  window.desktop.cancelFriendsUnstagedRequest = (...args) => deferred(localCancels, args);
+  const localToken = 'local-cancel-token';
+  const localRequest = { peerId:secondPeer, direction:'outgoing', expiresAtMs:Date.now() + 60_000,
+    pendingLocal:true, cancelToken:localToken };
+  showPage('requests');
+  const localPage = requests.length;
+  (await request(requests, localPage, [null])).resolve({ status:'ready', rows:[localRequest], nextCursor:'local-next' });
+  await until(() => shown('Пакет ещё не подготовлен') && button('Отменить запрос'),
+    'Only an unprepared local first-contact request may expose cancellation');
+  await click('Показать ещё');
+  (await request(requests, localPage + 1, ['local-next'])).resolve(favoritePage([outgoingRequest]));
+  await until(() => profile().querySelectorAll('.friends-directory-rows li').length === 2 && button('Отменить запрос'),
+    'Directory continuation replaced the local intent or collapsed two same-peer rows');
+  await click('Отменить запрос');
+  check(shown('Отмена удалит только этот локальный запрос до отправки.') && localCancels.length === 0,
+    'Local cancellation sent before explicit confirmation');
+  button('Подтвердить локальную отмену').focus();
+  button('Подтвердить локальную отмену').dispatchEvent(new KeyboardEvent('keydown', { key:'Escape', bubbles:true }));
+  await until(() => !shown('Отмена удалит только этот локальный запрос до отправки.') && localCancels.length === 0,
+    'Escape did not dismiss the local cancellation confirmation');
+  await click('Отменить запрос');
+  await click('Оставить запрос');
+  check(localCancels.length === 0 && !shown('Отмена удалит только этот локальный запрос до отправки.'),
+    'Keeping an intent still called the protected cancellation path');
+  await click('Отменить запрос');
+  await click('Подтвердить локальную отмену');
+  (await request(localCancels, 0, [secondPeer, localToken])).resolve({ status:'already-prepared' });
+  (await request(requests, localPage + 2, [null])).resolve(favoritePage([outgoingRequest]));
+  await until(() => shown('Пакет уже подготовлен. Запрос мог быть доставлен; локальная отмена недоступна.') &&
+    !button('Отменить запрос'), 'Preparation race was presented as a withdrawn remote request');
+
+  const nextLocalToken = 'next-local-cancel-token';
+  showPage('profile');
+  await until(() => !button('Отменить запрос') && !shown('Пакет уже подготовлен. Запрос мог быть доставлен; локальная отмена недоступна.'),
+    'Local request view did not close before reopening');
+  showPage('requests');
+  (await request(requests, localPage + 3, [null])).resolve(favoritePage([{ ...localRequest, cancelToken:nextLocalToken }]));
+  await click('Отменить запрос');
+  await click('Подтвердить локальную отмену');
+  (await request(localCancels, 1, [secondPeer, nextLocalToken])).resolve({ status:'cancelled' });
+  (await request(requests, localPage + 4, [null])).resolve(favoritePage([]));
+  await until(() => shown('Локальный запрос отменён до подготовки пакета.') && !button('Отменить запрос'),
+    'Successful local cancellation did not refresh the scoped request');
+
   const liveReads = [];
   window.desktop.readFriendsConversationUpdates = (...args) => deferred(liveReads, args);
   window.desktop.readFriendsDeliveryStatuses = undefined;

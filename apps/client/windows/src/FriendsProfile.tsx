@@ -40,6 +40,7 @@ type FriendsProfileAccess = {
     contacts: NonNullable<NonNullable<Window['desktop']>['listFriendsContacts']>;
     requests: NonNullable<NonNullable<Window['desktop']>['listFriendsRequests']>;
     resolveRequest?: NonNullable<NonNullable<Window['desktop']>['resolveFriendsRequest']>;
+    cancelLocalRequest?: NonNullable<NonNullable<Window['desktop']>['cancelFriendsUnstagedRequest']>;
     onClear(callback: () => void): () => void;
     onChanged?(callback: () => void): () => void;
   };
@@ -97,6 +98,7 @@ export function getFriendsProfileAccess(): FriendsProfileAccess | null {
     getFriendsReadReceiptPreferences, setFriendsReadReceiptPreferences,
     getFriendsRelationship, changeFriendsRelationship, listFriendsBlocked,
     listFriendsConversations, readFriendsHistory, listFriendsContacts, listFriendsRequests, resolveFriendsRequest,
+    cancelFriendsUnstagedRequest,
     initializeFriendsStorage, onFriendsHistoryCleared } = window.desktop ?? {};
   const relationship = getFriendsRelationship && changeFriendsRelationship
     ? { get: getFriendsRelationship, change: changeFriendsRelationship } : undefined;
@@ -145,7 +147,8 @@ export function getFriendsProfileAccess(): FriendsProfileAccess | null {
           offer: offerFriendsRelayCandidate } : undefined,
       onPrivacyClear: onFriendsHistoryCleared,
       directory: listFriendsContacts && listFriendsRequests && onFriendsHistoryCleared
-        ? { contacts: listFriendsContacts, requests: listFriendsRequests, resolveRequest: resolveFriendsRequest, onClear: onFriendsHistoryCleared,
+        ? { contacts: listFriendsContacts, requests: listFriendsRequests, resolveRequest: resolveFriendsRequest,
+          cancelLocalRequest: cancelFriendsUnstagedRequest, onClear: onFriendsHistoryCleared,
           onChanged: onFriendsDirectoryChanged } : undefined,
       blocked: relationship && listFriendsBlocked && onFriendsHistoryCleared
         ? { ...relationship, list: listFriendsBlocked, onClear: onFriendsHistoryCleared } : undefined,
@@ -528,6 +531,7 @@ export function FriendsProfile({ load, create, recovery, copy, copyContactCard, 
       list={page === 'friends' ? directory.contacts : directory.requests} onClear={directory.onClear}
       onChanged={page === 'friends' || directory.resolveRequest ? directory.onChanged : undefined}
       onResolve={page === 'requests' ? directory.resolveRequest : undefined}
+      onCancelLocal={page === 'requests' ? directory.cancelLocalRequest : undefined}
       onAccepted={page === 'requests' && history?.open && onOpenFriends ? peerId => {
         setAcceptedPeer(peerId);
         onOpenFriends();

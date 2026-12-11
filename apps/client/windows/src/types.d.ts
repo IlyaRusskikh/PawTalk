@@ -268,8 +268,11 @@ type FriendsGallerySelection = { status: 'selected'; draftToken: string; single?
   attachments: { attachmentId: string; name: string; bytes: number; mediaType: string }[] };
 type FriendsDirectoryRow = { peerId: string; alias?: string; unread?: number; favorite?: true; hidden?: true; onlineUntilMs?: number;
   preview?: { text: string; atMs?: number; deliveryStatus?: FriendsOutgoingMessage['deliveryStatus']; waitingForDevices?: true } }
-  | { peerId: string; direction: 'incoming' | 'outgoing'; expiresAtMs: number; actionToken?: string };
+  | { peerId: string; direction: 'incoming' | 'outgoing'; expiresAtMs: number; actionToken?: string;
+    pendingLocal?: true; cancelToken?: string };
 type FriendsRequestResolution = { status: 'queued' | 'none' } | Exclude<FriendsHistoryPage, { status: 'ready' }>;
+type FriendsLocalRequestCancellation = { status: 'cancelled' | 'already-prepared' | 'none' } |
+  Exclude<FriendsHistoryPage, { status: 'ready' }>;
 type FriendsDirectoryPage = { status: 'ready'; rows: FriendsDirectoryRow[]; nextCursor: string | null }
   | Exclude<FriendsHistoryPage, { status: 'ready' }>;
 type FriendsStorageInitialization = { status: 'initialized' } | Exclude<FriendsHistoryPage, { status: 'ready' }>;
@@ -453,6 +456,7 @@ interface Window {
     listFriendsContacts?(cursor?: string | null, hiddenOnly?: true, query?: string, onlineOnly?: true): Promise<FriendsDirectoryPage>;
     listFriendsRequests?(cursor?: string | null, hiddenOnly?: true, query?: string): Promise<FriendsDirectoryPage>;
     resolveFriendsRequest?(peerId: string, token: string, kind: 'accept' | 'decline'): Promise<FriendsRequestResolution>;
+    cancelFriendsUnstagedRequest?(peerId: string, token: string): Promise<FriendsLocalRequestCancellation>;
     initializeFriendsStorage?(): Promise<FriendsStorageInitialization>;
     onFriendsHistoryCleared?(callback: () => void): () => void;
     onFriendsDirectoryChanged?(callback: () => void): () => void;
