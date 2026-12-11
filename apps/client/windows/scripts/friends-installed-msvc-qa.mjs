@@ -171,8 +171,23 @@ if (probeResult.error) throw probeResult.error;
 assert.equal(probeResult.status, 0, `Installed QA Electron failed: ${probeResult.stderr}`);
 assert.deepEqual(JSON.parse(probeResult.stdout.trim()), { electron: '45.2.1', qa: true,
   libsignalJsLoaded: true });
+const integration = spawnSync('go', [
+  'test', '-run', '^TestRelayQualifiedAttachmentPreviewElectronNativeHTTPS$', '-count=1', '-v', '.',
+], {
+  cwd: path.join(root, 'apps/server'), windowsHide: true, timeout: 420000,
+  env: { ...process.env,
+    PAWTALK_TEST_SIGNAL_RELAY_ELECTRON: exe,
+    PAWTALK_TEST_LIBSIGNAL_PACKAGE: path.join(project, 'node_modules/@signalapp/libsignal-client'),
+    PAWTALK_TEST_DM_STORAGE_NATIVE: path.join(installedResources, 'pawtalk_dm_storage.node'),
+    PAWTALK_QUALIFY_PREVIEW_STOCK_WINDOWS: '1',
+  },
+  encoding: 'utf8', maxBuffer: 8 * 1024 * 1024,
+});
+if (integration.error) throw integration.error;
+assert.equal(integration.status, 0, `Installed QA two-window Relay test failed:\n${integration.stdout}\n${integration.stderr}`);
+assert.match(integration.stdout, /--- PASS: TestRelayQualifiedAttachmentPreviewElectronNativeHTTPS/);
 const report = { result: 'INSTALLED_QA_NATIVE_PASS', sourceHead, electron: '45.2.1',
   installerSha256: await digest(installer), nativeSha256: hashes,
-  work, installed, noProductionActivation: true };
+  work, installed, twoWindowGoRelay: true, noProductionActivation: true };
 await writeFile(path.join(work, 'manifest.json'), JSON.stringify(report, null, 2) + '\n');
 console.log(JSON.stringify(report));
