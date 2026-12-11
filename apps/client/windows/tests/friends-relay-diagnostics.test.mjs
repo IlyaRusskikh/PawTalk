@@ -16,6 +16,8 @@ const now = 1_800_000_000_000;
 const friendSinceMs = now - 100;
 const route = { origin: 'https://relay.pawtalk.net', relayId: id('3'), generationId: id('4'), tlsFingerprint: id('5') };
 const digest = id('6');
+const singletonRoster = { authority: { grantId: 'fixture', grantRevision: 1,
+  localRosterHead: id('9'), peerRosterHead: id('8') }, deviceIds: [id('7')] };
 
 async function fixture() {
   const state = new Map();
@@ -110,7 +112,7 @@ test('Relay diagnostics time only the guarded lookup and withhold a result after
   let invalidateSelection = false;
   let denied = false;
   let localAuthorityGone = false;
-  const consent = { async authorize(input) {
+  const consent = { async withTextRoster(_input, work) { return work(singletonRoster); }, async authorize(input) {
     assert.equal(input.operation, 'lookup');
     assert.equal(input.binding, binding);
     assert.equal(input.requireCurrent(), true);
@@ -163,7 +165,7 @@ test('a denied expired mailbox gets one fresh authenticated lookup without treat
   let closed = 0;
   const authenticated = [];
   const inspect = diagnostics.createFriendsRelayDiagnostics({ ...setup.options,
-    consent: { async authorize(input) {
+    consent: { async withTextRoster(_input, work) { return work(singletonRoster); }, async authorize(input) {
       assert.equal(input.binding, binding);
       if (input.localOnly) return { binding, requireCurrent: input.requireCurrent, withCurrent: work => work() };
       const session = ++handshakes;
@@ -255,11 +257,14 @@ test('one primary device probe cannot prove the complete text audience matches s
   const backup = { ...route, origin: 'https://backup.pawtalk.net', relayId: id('a'), generationId: id('b') };
   let standbyDeviceId = id('7');
   let fullRosterChecks = 0;
+  let rosterDeviceIds = [id('7'), id('8')];
+  const authenticated = [];
+  const observed = { ...setup.input, onAuthenticatedPrimary: proof => authenticated.push(proof) };
   const inspect = diagnostics.createFriendsRelayDiagnostics({ ...setup.options,
     consent: { async withTextRoster(_input, work) {
       fullRosterChecks++;
       return work({ authority: { grantId: 'fixture', grantRevision: 1, localRosterHead: id('9'), peerRosterHead: id('8') },
-        deviceIds: [id('7'), id('8')] });
+        deviceIds: rosterDeviceIds });
     }, async authorize(input) {
       assert.equal(input.binding, binding);
       return { binding, requireCurrent: () => true, withCurrent: work => work(), mailbox: {
@@ -275,14 +280,22 @@ test('one primary device probe cannot prove the complete text audience matches s
     },
     elapsedTime: (() => { let time = 0; return () => time += 1; })(),
   });
-  assert.deepEqual((await inspect(setup.input)).newTextReadiness,
-    { primary: 'verified', standby: 'locally-authorized', pairMatch: 'same-device', existing: 'clear' });
-  // The diagnostic's same-device value compares B with one probed A device.
-  // The ordinary text audience still includes another required device.
+  assert.deepEqual((await inspect(observed)).newTextReadiness,
+    { primary: 'unverified', standby: 'locally-authorized', pairMatch: 'unconfirmed', existing: 'clear' });
+  // Neither matching nor differing from the probed device proves the full audience.
   standbyDeviceId = id('8');
-  assert.deepEqual((await inspect(setup.input)).newTextReadiness,
+  assert.deepEqual((await inspect(observed)).newTextReadiness,
+    { primary: 'unverified', standby: 'locally-authorized', pairMatch: 'unconfirmed', existing: 'clear' });
+  assert.equal(authenticated.length, 0, 'a one-device probe cannot trigger full-audience return');
+  rosterDeviceIds = [id('7')];
+  standbyDeviceId = id('7');
+  assert.deepEqual((await inspect(observed)).newTextReadiness,
+    { primary: 'verified', standby: 'locally-authorized', pairMatch: 'same-device', existing: 'clear' });
+  standbyDeviceId = id('8');
+  assert.deepEqual((await inspect(observed)).newTextReadiness,
     { primary: 'verified', standby: 'locally-authorized', pairMatch: 'different-device', existing: 'clear' });
-  assert.equal(fullRosterChecks, 2, 'both primary observations used the two-device roster');
+  assert.equal(fullRosterChecks, 4, 'each primary observation used the current signed roster');
+  assert.equal(authenticated.length, 2, 'only singleton observations can trigger return');
 });
 
 test('Relay diagnostics show only the locally authorized standby text route for the current friend', async () => {

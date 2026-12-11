@@ -71,11 +71,12 @@ function createFriendsRelayDiagnostics({ devices, consent, listStandbyTarget, cl
     const view = { status: 'ready', currentRoute: selected.route?.origin ?? null, backupRoute: null,
       availability: selected.route ? 'unverified' : 'not-configured', roundTripMs: null, pendingTexts, preparedPackets };
     let probedPeerDeviceId = null;
+    let completeAudience = false;
     const readiness = (result, standbyDeviceId) => ({ ...result, newTextReadiness: {
-      primary: probedPeerDeviceId && result.availability === 'reachable' && !result.issue
+      primary: completeAudience && result.availability === 'reachable' && !result.issue
         ? 'verified' : 'unverified',
       standby: result.backupRoute ? 'locally-authorized' : 'unconfirmed',
-      pairMatch: result.backupRoute && probedPeerDeviceId
+      pairMatch: result.backupRoute && completeAudience
         ? probedPeerDeviceId === standbyDeviceId ? 'same-device' : 'different-device' : 'unconfirmed',
       existing: ambiguousIntent ? 'ambiguous' : pendingTexts || preparedPackets ? 'prepared' : 'clear',
     } });
@@ -121,8 +122,12 @@ function createFriendsRelayDiagnostics({ devices, consent, listStandbyTarget, cl
     if (!selected.route) return await storage.transaction(snapshotCurrent) ? readiness(view) : null;
     const record = candidates.length && typeof consent?.withTextRoster === 'function'
       ? await consent.withTextRoster({ storage, profileId, peerId, expectedPairRevision: pairRevision, friendSinceMs, signal, requireCurrent: live },
-        ({ authority, deviceIds }) => candidates.find(item => deviceIds.includes(item.peerDeviceId) &&
-          ['grantId', 'grantRevision', 'localRosterHead', 'peerRosterHead'].every(field => item.direct.authority[field] === authority[field])))
+        ({ authority, deviceIds }) => {
+          const chosen = candidates.find(item => deviceIds.includes(item.peerDeviceId) &&
+            ['grantId', 'grantRevision', 'localRosterHead', 'peerRosterHead'].every(field => item.direct.authority[field] === authority[field]));
+          completeAudience = Boolean(chosen && deviceIds.length === 1 && candidates.length === 1);
+          return chosen;
+        })
       : candidates[0];
     probedPeerDeviceId = record?.peerDeviceId ?? null;
     if (!record || typeof consent?.authorize !== 'function') {
@@ -190,7 +195,7 @@ function createFriendsRelayDiagnostics({ devices, consent, listStandbyTarget, cl
         result = { availability: 'reachable', roundTripMs, ...(!active && { issue: 'route-inactive' }) };
         if (!await authorized.withCurrent(() => storage.transaction(exactRoute))) return null;
         const shown = await present({ ...view, ...result }, exactRoute);
-        if (shown?.availability === 'reachable' && !shown.issue && typeof onAuthenticatedPrimary === 'function') {
+        if (completeAudience && shown?.availability === 'reachable' && !shown.issue && typeof onAuthenticatedPrimary === 'function') {
           onAuthenticatedPrimary({ route: selected.route, localDeviceId, peerDeviceId: record.peerDeviceId,
             binding, authority: expectedAuthority, recordDigest: record.digest });
         }
