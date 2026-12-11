@@ -1,0 +1,55 @@
+# EAR-16 Paw Lock qualification boundary
+
+This development tree contains an isolated Main-side controller prototype in
+`apps/client/windows/electron/paw-lock-controller.cjs`. Main does not import it,
+the renderer cannot call it, and no setting is exposed. Paw Lock is **not enabled**
+in production or installed clients. The prototype tests access generations,
+profile/window/session binding, idle revocation, late results, duplicate requests,
+and the system-dialog focus transition using a synthetic adapter.
+
+The approved product direction is optional Windows Hello verification on Windows
+build 22000 or newer, off by default, with no Paw PIN. Windows Hello returns a
+verification result, not a history encryption key. Existing SQLCipher, DPAPI,
+device identity, E2EE and Community permissions remain separate.
+
+## Native adapter contract
+
+The qualified adapter must be built with the supported MSVC and Windows SDK and
+packaged in the installed Client. It must bind the active Electron BrowserWindow's
+actual HWND to `IUserConsentVerifierInterop::RequestVerificationForWindowAsync`.
+It may receive only a neutral prompt and must return `verified` only for the
+completed `UserConsentVerificationResult.Verified` value. A successful HRESULT or
+`UserConsentVerifierAvailability.Available` is not a verified user. Cancellation,
+policy denial, no enrollment, busy device, API failure and missing native module
+must remain distinct failures. Main must reject unsupported Windows builds and
+must not load a test adapter in production.
+
+Main must own one active request per window and retain the request ID, profile,
+window, Windows session, purpose and access generation. An OS lock, suspend,
+session change, profile switch, window destruction or newer generation revokes
+the request. The system prompt may take focus; Main must wait for focus to return
+to the same window before granting access, without reviving an old grant.
+
+## Remaining integration gate
+
+Before exposing the option, implement a versioned atomic per-profile setting and
+an explicit migration marker. Missing or corrupt state after migration must close
+Paw; a profile that predates EAR-16 may be initialized off only through the
+verified migration path. Enabling, disabling and weakening the idle policy require
+fresh interactive verification. Bind the controller to the existing
+`friends-system-access` gate and its IPC generation checks, then audit every Paw
+IPC, protected history/outbox, Relay receiver, drafts, badges, notifications,
+clipboard, tray/taskbar and renderer cache. Community operations must continue.
+Do not treat a visual overlay as authorization.
+
+Acceptance requires a real interactive Windows x64 run with configured Windows
+Hello, the official MSVC/WinSDK build, a packaged installer and an installed
+production client. Exercise lock/suspend, idle, focus, late Verified, process
+termination during setting writes, profile migration/corruption and long-running
+Relay delivery. Synthetic tests and API availability alone do not close this gate.
+Older clients and manual local-file modifications are outside this user-interface
+lock's threat boundary.
+
+Microsoft API references: [desktop HWND interop](https://learn.microsoft.com/en-us/windows/apps/develop/ui-input/display-ui-objects),
+[interop method](https://learn.microsoft.com/en-us/windows/win32/api/userconsentverifierinterop/nf-userconsentverifierinterop-iuserconsentverifierinterop-requestverificationforwindowasync),
+[availability check](https://learn.microsoft.com/en-us/uwp/api/windows.security.credentials.ui.userconsentverifier.checkavailabilityasync).
