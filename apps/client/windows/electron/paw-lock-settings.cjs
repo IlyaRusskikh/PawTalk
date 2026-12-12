@@ -67,10 +67,24 @@ function createPawLockSettings({ directory, files = fs } = {}) {
       return serialize(async () => {
         if (verifiedInitialProfile !== true) throw invalid();
         const current = await inspect(profileId);
-        if (current.state !== 'uninitialized') return current;
         const { marker, setting } = locations(profileId);
-        await publish(marker, { version: 1, profileId });
+        if (current.state === 'unknown') {
+          // A first initialization writes `off` before its migration marker.
+          // Only that exact, complete record can be resumed by a caller that
+          // independently proved this is a genuine first migration. A missing
+          // setting after any marker remains closed.
+          const [markerBytes, settingBytes] = await Promise.all([optional(marker), optional(setting)]);
+          if (markerBytes !== null || settingBytes === null) return current;
+          try {
+            const record = readRecord(settingBytes, profileId, false);
+            if (record.setting !== 'off' || record.idleMinutes !== 5) return current;
+          } catch { return current; }
+          await publish(marker, { version: 1, profileId });
+          return { state: 'off', idleMinutes: 5 };
+        }
+        if (current.state !== 'uninitialized') return current;
         await publish(setting, { version: 1, profileId, setting: 'off', idleMinutes: 5 });
+        await publish(marker, { version: 1, profileId });
         return { state: 'off', idleMinutes: 5 };
       });
     },

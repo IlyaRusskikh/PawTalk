@@ -43,16 +43,20 @@ test('lost or corrupt post-migration state fails closed', async t => {
   assert.deepEqual(await ledger.read(profile), { state: 'unknown' });
 });
 
-test('crash between marker and setting write leaves a closed state', async t => {
+test('crash between first setting and marker resumes only after proven initial migration', async t => {
   const injected = { ...fs, async rename(from, to) {
-    if (to.endsWith('.json')) throw new Error('injected crash');
+    if (to.endsWith('.migrated')) throw new Error('injected crash');
     return fs.rename(from, to);
   } };
   const { directory, ledger } = await fixture(t, injected);
   await assert.rejects(ledger.initializeOff(profile, true), /injected crash/);
-  assert.deepEqual(await createPawLockSettings({ directory }).read(profile), { state: 'unknown' });
-  assert.equal((await readFile(path.join(directory, `${profile}.migrated`), 'utf8')).includes(profile), true);
-  await assert.rejects(readFile(path.join(directory, `${profile}.json`)), { code: 'ENOENT' });
+  const reopened = createPawLockSettings({ directory });
+  assert.deepEqual(await reopened.read(profile), { state: 'unknown' });
+  await assert.rejects(readFile(path.join(directory, `${profile}.migrated`)), { code: 'ENOENT' });
+  assert.equal((await readFile(path.join(directory, `${profile}.json`), 'utf8')).includes(profile), true);
+  await assert.rejects(reopened.initializeOff(profile, false), /PAW_LOCK_SETTINGS_INVALID/);
+  assert.deepEqual(await reopened.initializeOff(profile, true), { state: 'off', idleMinutes: 5 });
+  assert.deepEqual(await reopened.read(profile), { state: 'off', idleMinutes: 5 });
 });
 
 test('failed replacement retains previous on setting and another profile is independent', async t => {

@@ -44,16 +44,23 @@ invalid HWND. Once run, this checks packaging and native loading only; a configu
 user, real window prompt, lock transition and production Main wiring remain open.
 The ordinary PawTalk installer still does not activate Paw Lock.
 
+`paw-lock-native-adapter.cjs` now binds the controller-facing API to one Main-owned
+BrowserWindow. It obtains that window's actual native handle only after checking
+that the window is alive, visible, and focused. A foreign window ID, caller-supplied
+handle, personal prompt or missing addon fails closed. This binding has synthetic
+tests; it is not yet imported by Main or exercised with a real Hello prompt.
 
-The isolated `paw-lock-settings.cjs` store now provides an explicit profile-scoped
-migration marker and a separate versioned setting, written through flushed temp
-files and same-directory rename. A crash after the marker but before the first
-setting leaves `unknown`; missing or corrupt state after migration remains closed.
-Only a caller that has verified a genuine legacy/new profile may initialize
-`off`, and later writes cannot initialize or repair unknown state. Process-fault
-tests cover the marker/setting boundary and replacement of an existing `on`
-setting. This store is not yet wired to Main, and its files do not provide
-protection against manual local modification or a full filesystem rollback.
+
+The isolated `paw-lock-settings.cjs` store has a profile-scoped marker and a
+versioned setting, written through flushed temp files and same-directory rename.
+Initial `off` is written first; a crash before the marker leaves `unknown` to
+ordinary reads, while a caller that independently verified a genuine first
+migration can finish exactly that incomplete `off` record. A protected credential
+marker in `paw-lock-profile-migration.cjs` distinguishes later loss of the whole
+settings directory from a legacy profile. Missing or corrupt registered state
+remains closed. Fault tests cover both publication boundaries and replacement of
+an existing `on` setting. These modules are not yet wired to Main and do not
+protect against manual local modification or a full filesystem rollback.
 
 Before exposing the option, wire the settings store through a verified profile
 migration path. Enabling, disabling and weakening the idle policy require

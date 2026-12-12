@@ -1,0 +1,51 @@
+'use strict';
+
+const profilePattern = /^[a-f0-9]{64}$/;
+const markerOrigin = profileId => `pawtalk:friends:paw-lock-registered:v1:${profileId}`;
+
+// The credential marker is independent of the settings directory. Losing both
+// settings files after a profile has used Paw Lock therefore cannot be mistaken
+// for a legacy profile that has never been migrated.
+function createPawLockProfileMigration({ identity, settings, credentials }) {
+  if (typeof identity?.get !== 'function' || typeof settings?.read !== 'function' ||
+      typeof settings?.initializeOff !== 'function' ||
+      typeof credentials?.load !== 'function' || typeof credentials?.save !== 'function') {
+    throw new TypeError('Protected Paw profile migration dependencies are required');
+  }
+  let queue = Promise.resolve();
+  function serialize(operation) {
+    const result = queue.catch(() => {}).then(operation);
+    queue = result.catch(() => {});
+    return result;
+  }
+  return Object.freeze({
+    resolve() {
+      return serialize(async () => {
+        // Reading the protected root proves which local profile the policy must
+        // describe. A failed read is never equivalent to a new profile.
+        const profile = await identity.get();
+        if (profile === null) return { state: 'absent' };
+        const profileId = profile?.profileId;
+        if (typeof profileId !== 'string' || !profilePattern.test(profileId)) {
+          throw new Error('PAW_LOCK_PROFILE_INVALID');
+        }
+        const origin = markerOrigin(profileId);
+        const registered = await credentials.load(origin, { required: true });
+        if (registered !== null && registered !== profileId) return { state: 'unknown', profileId };
+        let current = await settings.read(profileId);
+        if (registered === profileId) {
+          return current.state === 'on' || current.state === 'off'
+            ? { ...current, profileId } : { state: 'unknown', profileId };
+        }
+        if (current.state === 'uninitialized' || current.state === 'unknown') {
+          current = await settings.initializeOff(profileId, true);
+        }
+        if (current.state !== 'off') return { state: 'unknown', profileId };
+        await credentials.save(origin, profileId);
+        return { ...current, profileId };
+      });
+    },
+  });
+}
+
+module.exports = { createPawLockProfileMigration };
