@@ -4969,11 +4969,9 @@ function registerFriendsHistoryIPC({ ipcMain, authorized, history, clipboard, ca
       const mayReply = history.guardReply();
       const result = await history[method](...args);
       authorized(event);
-      if (['ready', 'initialized', 'none', 'updated', 'mismatch', 'marked', 'saved', 'superseded', 'removed', 'cleared', 'queued', 'recovered', 'retry-ready',
-        'temporary-devices-unavailable', 'cancelled', 'already-prepared']
-        .includes(result.status) && !mayReply()) {
-        return { status: 'locked' };
-      }
+      // Future result kinds can contain protected data too. Check the original
+      // access generation for every reply instead of maintaining a status list.
+      if (!mayReply()) return { status: 'locked' };
       if (result.status === 'queued' && pawActivityMethods.has(method) && onPawActivity) {
         void Promise.resolve().then(() => { if (mayReply()) return onPawActivity(mayReply); }).catch(() => {});
       }

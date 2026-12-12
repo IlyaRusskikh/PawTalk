@@ -366,6 +366,24 @@ test('Friends message copy authorizes the sender, bounds UTF-8 and rechecks fore
   assert.deepEqual(clipboardWrites, [text]);
 });
 
+test('a late history result with an unrecognized status cannot disclose private fields after Paw Lock', async () => {
+  let allowed = true;
+  let reply = Promise.withResolvers();
+  const setup = fixture(() => reply.promise, () => allowed);
+  const privateResult = { status: 'needs-user', text: 'synthetic private history' };
+  const pending = setup.invoke(request);
+  await Promise.resolve();
+  allowed = false;
+  reply.resolve(privateResult);
+  assert.deepEqual(await pending, { status: 'locked' });
+
+  allowed = true;
+  reply = Promise.withResolvers();
+  const current = setup.invoke(request);
+  reply.resolve(privateResult);
+  assert.deepEqual(await current, privateResult, 'a current response keeps its original status shape');
+});
+
 test('attachment Save As IPC accepts only target IDs from the authorized document and returns status only', async () => {
   const target = { peerId: 'e'.repeat(64), messageId: 'd'.repeat(64) };
   const requests = [];

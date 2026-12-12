@@ -92,6 +92,14 @@ IPC, protected history/outbox, Relay receiver, drafts, badges, notifications,
 clipboard, tray/taskbar and renderer cache. Community operations must continue.
 Do not treat a visual overlay as authorization.
 
+The common protected history IPC now checks the original access generation
+for every asynchronous reply, including result kinds added later. A revoked
+request returns only `locked`; an unrecognized status cannot carry private
+fields into the renderer after Paw Lock. An adversarial test reproduced the
+previous unguarded reply path and passes with the fix. This check covers the
+common history IPC path; background, notification, system-surface and installed
+checks remain open.
+
 Acceptance requires a real interactive Windows x64 run with configured Windows
 Hello, the official MSVC/WinSDK build, a packaged installer and an installed
 production client. Exercise lock/suspend, idle, focus, late Verified, process
