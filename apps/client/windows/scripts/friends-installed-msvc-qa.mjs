@@ -117,7 +117,6 @@ const path = require('node:path');
 if (process.env.PAWTALK_INSTALLED_QA_FIXTURE === '1') {
   const allowed = new Set([
     'dm-qualified-attachment-preview-relay-native.cjs',
-    'paw-preview-stock-window.cjs',
     'qa-dispatch-smoke.cjs',
   ]);
   const matches = process.argv.slice(1).filter(arg =>
@@ -254,15 +253,18 @@ const integration = spawnSync('go', [
     PAWTALK_INSTALLED_QA_FIXTURE: '1',
     PAWTALK_TEST_LIBSIGNAL_PACKAGE: path.join(project, 'node_modules/@signalapp/libsignal-client'),
     PAWTALK_TEST_DM_STORAGE_NATIVE: path.join(installedResources, 'pawtalk_dm_storage.node'),
-    PAWTALK_QUALIFY_PREVIEW_STOCK_WINDOWS: '1',
+    // The stock Main deliberately refuses the development route provider in
+    // packaged apps. This tests installed native composition, not stock DM UI.
+    PAWTALK_QUALIFY_PREVIEW_STOCK_WINDOWS: '0',
   },
   encoding: 'utf8', maxBuffer: 8 * 1024 * 1024,
 });
 if (integration.error) throw integration.error;
-assert.equal(integration.status, 0, `Installed QA two-window Relay test failed:\n${integration.stdout}\n${integration.stderr}`);
+assert.equal(integration.status, 0, `Installed QA native Relay fixture failed:\n${integration.stdout}\n${integration.stderr}`);
 assert.match(integration.stdout, /--- PASS: TestRelayQualifiedAttachmentPreviewElectronNativeHTTPS/);
 const report = { result: 'INSTALLED_QA_NATIVE_PASS', sourceHead, electron: '45.2.1',
   installerSha256: await digest(installer), nativeSha256: hashes,
-  work, installed, twoWindowGoRelay: true, noProductionActivation: true };
+  work, installed, nativeRelayFixture: true, stockFriendsWindows: false,
+  noProductionActivation: true };
 await writeFile(path.join(work, 'manifest.json'), JSON.stringify(report, null, 2) + '\n');
 console.log(JSON.stringify(report));
