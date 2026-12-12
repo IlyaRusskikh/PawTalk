@@ -39,6 +39,8 @@ class InstalledCapacityIdentityTest(unittest.TestCase):
     def test_explicit_installed_creation_and_command_binding(self):
         identity = InstalledCapacityHostIdentity.initialize_fresh(self.control, self.verify_f)
         first = identity.current()
+        self.assertEqual(identity.current_scope(), {**first,
+            'relayID': RELAY, 'relayGeneration': GENERATION})
         self.assertEqual(InstalledCapacityHostIdentity(self.control).current(), first)
         journal = CapacityCommandJournal.initialize(self.control, PROJECT, identity)
         self.assertEqual(journal.read(), [])
@@ -96,6 +98,11 @@ class InstalledCapacityIdentityTest(unittest.TestCase):
         save(self.control / 'relay-recovery-floor.json', floor)
         with self.assertRaises(CapacityUnavailable):
             InstalledCapacityHostIdentity.initialize_fresh(self.control, self.verify_f)
+        # A retained identity may be inspected, but cannot supply an eligible
+        # observation scope while the Host recovery floor is quarantined.
+        # No identity was created in this test, so scope opening fails too.
+        with self.assertRaises(CapacityUnavailable):
+            InstalledCapacityHostIdentity(self.control)
         floor['authority'].pop('quarantined')
         save(self.control / 'relay-recovery-floor.json', floor)
         (self.control / 'relay-recovery-floor.json').unlink()
@@ -105,6 +112,13 @@ class InstalledCapacityIdentityTest(unittest.TestCase):
 
     def test_existing_identity_refuses_missing_recovery_floor(self):
         identity = InstalledCapacityHostIdentity.initialize_fresh(self.control, self.verify_f)
+        floor = release.read_relay_recovery_floor(self.control)
+        floor['authority']['quarantined'] = True
+        save(self.control / 'relay-recovery-floor.json', floor)
+        with self.assertRaises(CapacityUnavailable):
+            identity.current_scope()
+        floor['authority'].pop('quarantined')
+        save(self.control / 'relay-recovery-floor.json', floor)
         (self.control / 'relay-recovery-floor.json').unlink()
         with self.assertRaises(CapacityUnavailable):
             identity.current()

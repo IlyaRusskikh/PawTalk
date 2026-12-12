@@ -9,6 +9,7 @@ from collections import deque
 from contextlib import contextmanager
 import fcntl
 import hmac
+import json
 import os
 from pathlib import Path
 import secrets
@@ -19,12 +20,14 @@ from threading import Condition
 from time import monotonic
 
 from .relay_capacity_records import (CapacityRecordError, ZERO_DIGEST, canonical_bytes,
-                                     decode_canonical, decimal, digest, hex_id, mac)
+                                     decode_canonical, decimal, digest, hex_id, mac,
+                                     _object_pairs)
 
 
 COMMAND_DOMAIN = 'pawtalk/relay-capacity/command/v1'
 REQUEST_DOMAIN = 'pawtalk/relay-capacity/control-request/v1'
 RESPONSE_DOMAIN = 'pawtalk/relay-capacity/control-response/v1'
+OBSERVATION_REQUEST_DOMAIN = 'pawtalk/relay-capacity/observation-request/v1'
 SERVER_MOUNT = '/run/pawtalk/relay-capacity'
 MAX_FRAME = 4096
 MAX_COMMAND = 4096
@@ -39,6 +42,8 @@ _REQUEST_KEYS = frozenset({'wireVersion', 'kind', 'runtimeInstanceID', 'requestN
                            'state', 'mac'})
 _RESPONSE_KEYS = _REQUEST_KEYS | {'command'}
 _PROOF_RESPONSE_KEYS = _RESPONSE_KEYS | {'proof'}
+_OBSERVATION_REQUEST_KEYS = _REQUEST_KEYS | {'observationNonce', 'observation'}
+_CHALLENGE_RESPONSE_KEYS = _RESPONSE_KEYS | {'observationNonce', 'observationScope'}
 _EMPTY = {'commandRevision': '0', 'commandDigest': ZERO_DIGEST,
           'operationID': ZERO_DIGEST}
 
@@ -86,6 +91,36 @@ def _verify_signed(value, key, domain, fields):
         raise CapacityWireError('Capacity transport authentication failed')
 
 
+def _decode_nullable_observation(raw):
+    """Allow JSON null only at OBSERVE.observation.s/c for first S genesis.
+
+    The common Host record decoder remains string-only. This narrow exception
+    preserves exact canonical bytes and duplicate-key rejection before HMAC.
+    """
+    try:
+        value = json.loads(raw.decode('utf-8'), object_pairs_hook=_object_pairs,
+            parse_constant=lambda _: (_ for _ in ()).throw(
+                CapacityWireError('Invalid observation JSON constant')))
+    except (UnicodeError, json.JSONDecodeError, TypeError) as error:
+        raise CapacityWireError('Invalid observation JSON') from error
+    _check_exact(value, _OBSERVATION_REQUEST_KEYS)
+    if value['kind'] != 'OBSERVE':
+        raise CapacityWireError('Nullable values are restricted to OBSERVE')
+    observed = value['observation']
+    _check_exact(observed, {'scope', 'f', 's', 'c'})
+    if (observed['s'] is not None or observed['c'] is not None):
+        raise CapacityWireError('Only a wholly absent initial S/C may be null')
+
+    def strings_only(node):
+        return type(node) is str or type(node) is dict and all(
+            type(name) is str and strings_only(child) for name, child in node.items())
+
+    strict = dict(value, observation=dict(observed, s='__NULL_S__', c='__NULL_C__'))
+    if not strings_only(strict) or canonical_bytes(value) != raw:
+        raise CapacityWireError('Noncanonical nullable observation')
+    return value
+
+
 def _read_frame(connection, deadline):
     header = bytearray()
     while len(header) < 4:
@@ -112,7 +147,11 @@ def _read_frame(connection, deadline):
         if not part:
             raise CapacityWireError('Incomplete capacity frame body')
         parts.extend(part)
-    return decode_canonical(bytes(parts))
+    raw = bytes(parts)
+    try:
+        return decode_canonical(raw)
+    except CapacityRecordError:
+        return _decode_nullable_observation(raw)
 
 
 def _write_frame(connection, record, deadline):
@@ -135,7 +174,8 @@ class NeutralCapacityWire:
     mailbox condition; the caller must revalidate before a durable commit.
     """
 
-    def __init__(self, transport_key, current_runtime, authorize_open, proof_provider=None):
+    def __init__(self, transport_key, current_runtime, authorize_open, proof_provider=None,
+                 observation_cache=None):
         if (type(transport_key) is not bytes or len(transport_key) != 32
                 or not callable(current_runtime) or not callable(authorize_open)
                 or proof_provider is not None and not callable(proof_provider)):
@@ -144,6 +184,7 @@ class NeutralCapacityWire:
         self.current_runtime = current_runtime
         self.authorize_open = authorize_open
         self.proof_provider = proof_provider
+        self.observation_cache = observation_cache
         self._condition = Condition()
         self._command = None
         self._epoch = 0
@@ -214,7 +255,14 @@ class NeutralCapacityWire:
 
     def exchange(self, request, peer):
         """Process one authenticated exchange after SO_PEERCRED pinning."""
-        _verify_signed(request, self.key, REQUEST_DOMAIN, _REQUEST_KEYS)
+        if type(request) is not dict:
+            raise CapacityWireError('Invalid capacity request')
+        observation_kind = request.get('kind') in ('OBSERVE_CHALLENGE', 'OBSERVE')
+        _verify_signed(request, self.key,
+            OBSERVATION_REQUEST_DOMAIN if request.get('kind') == 'OBSERVE' else REQUEST_DOMAIN,
+            _OBSERVATION_REQUEST_KEYS if request.get('kind') == 'OBSERVE' else _REQUEST_KEYS)
+        if observation_kind:
+            return self._exchange_observation(request, peer)
         if request['wireVersion'] != '1' or request['kind'] not in ('POLL', 'DRAINED', 'GET_CAPACITY'):
             raise CapacityWireError('Invalid capacity request kind')
         runtime = hex_id(request['runtimeInstanceID'])
@@ -294,6 +342,42 @@ class NeutralCapacityWire:
                 fields['command'] = {}
                 fields['proof'] = proof
             return _signed(fields, self.key, RESPONSE_DOMAIN)
+
+    def _exchange_observation(self, request, peer):
+        if self.observation_cache is None or request['wireVersion'] != '1':
+            raise CapacityWireError('Server observation is unavailable')
+        runtime = hex_id(request['runtimeInstanceID'])
+        session = hex_id(request['sessionNonce'])
+        nonce = hex_id(request['requestNonce'])
+        if (request['kind'] not in ('OBSERVE_CHALLENGE', 'OBSERVE')
+                or any(request[name] != value for name, value in _EMPTY.items())
+                or request['state'] != 'NONE'
+                or self.current_runtime(runtime, session, peer) is not True):
+            raise CapacityWireError('Foreign or malformed Server observation')
+        with self._condition:
+            if nonce in self._seen:
+                raise CapacityWireError('Replayed Server observation request')
+            self._seen.add(nonce)
+            self._recent.append(nonce)
+            if len(self._recent) > 4096:
+                self._seen.remove(self._recent.popleft())
+        if request['kind'] == 'OBSERVE_CHALLENGE':
+            challenge = self.observation_cache.challenge(runtime, session, peer)
+            kind = 'CHALLENGE'
+        else:
+            self.observation_cache.observe(runtime, session, peer,
+                request['observationNonce'], request['observation'])
+            challenge = None
+            kind = 'OBSERVED'
+        if self.current_runtime(runtime, session, peer) is not True:
+            raise CapacityWireError('Server runtime changed during observation')
+        fields = {'wireVersion': '1', 'kind': kind, 'runtimeInstanceID': runtime,
+                  'requestNonce': nonce, **_EMPTY, 'sessionNonce': session,
+                  'state': 'NONE', 'command': {}}
+        if challenge is not None:
+            fields['observationNonce'] = challenge
+            fields['observationScope'] = self.observation_cache.scope()
+        return _signed(fields, self.key, RESPONSE_DOMAIN)
 
     def serve_connection(self, connection):
         with connection:

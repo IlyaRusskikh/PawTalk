@@ -23,17 +23,19 @@ import (
 // Isolated EAR-23 Server client. No startup path constructs this client yet.
 // Its ephemeral socket key is separate from the Host H/P/M record MAC key.
 const (
-	relayCapacityNeutralMount          = "/run/pawtalk/relay-capacity"
-	relayCapacityNeutralFrameLimit     = 4096
-	relayCapacityNeutralCallLimit      = 5 * time.Second
-	relayCapacityNeutralRequestDomain  = "pawtalk/relay-capacity/control-request/v1"
-	relayCapacityNeutralResponseDomain = "pawtalk/relay-capacity/control-response/v1"
+	relayCapacityNeutralMount             = "/run/pawtalk/relay-capacity"
+	relayCapacityNeutralFrameLimit        = 4096
+	relayCapacityNeutralCallLimit         = 5 * time.Second
+	relayCapacityNeutralRequestDomain     = "pawtalk/relay-capacity/control-request/v1"
+	relayCapacityNeutralResponseDomain    = "pawtalk/relay-capacity/control-response/v1"
+	relayCapacityNeutralObservationDomain = "pawtalk/relay-capacity/observation-request/v1"
 )
 
 var errRelayCapacityNeutral = errors.New("unqualified neutral Relay capacity channel")
 var relayCapacityNeutralRequestFields = []string{"wireVersion", "kind", "runtimeInstanceID", "requestNonce", "commandRevision", "commandDigest", "sessionNonce", "operationID", "state", "mac"}
 var relayCapacityNeutralResponseFields = []string{"wireVersion", "kind", "runtimeInstanceID", "requestNonce", "commandRevision", "commandDigest", "sessionNonce", "operationID", "state", "command", "mac"}
 var relayCapacityNeutralProofResponseFields = []string{"wireVersion", "kind", "runtimeInstanceID", "requestNonce", "commandRevision", "commandDigest", "sessionNonce", "operationID", "state", "command", "proof", "mac"}
+var relayCapacityNeutralChallengeResponseFields = []string{"wireVersion", "kind", "runtimeInstanceID", "requestNonce", "commandRevision", "commandDigest", "sessionNonce", "operationID", "state", "command", "observationNonce", "observationScope", "mac"}
 
 type relayCapacityNeutralClient struct {
 	socket  string
@@ -107,6 +109,8 @@ func relayCapacityNeutralVerify(record map[string]any, key [32]byte) error {
 	fields := relayCapacityNeutralResponseFields
 	if relayCapacityString(record, "kind") == "PROOF" {
 		fields = relayCapacityNeutralProofResponseFields
+	} else if relayCapacityString(record, "kind") == "CHALLENGE" {
+		fields = relayCapacityNeutralChallengeResponseFields
 	}
 	if !relayCapacityFields(record, fields) {
 		return errRelayCapacityNeutral
@@ -184,6 +188,10 @@ func (client *relayCapacityNeutralClient) getCapacity(ctx context.Context, comma
 }
 
 func (client *relayCapacityNeutralClient) exchange(ctx context.Context, payload map[string]any) (map[string]any, error) {
+	return client.exchangeDomain(ctx, payload, relayCapacityNeutralRequestDomain)
+}
+
+func (client *relayCapacityNeutralClient) exchangeDomain(ctx context.Context, payload map[string]any, domain string) (map[string]any, error) {
 	if client == nil || client.key == [32]byte{} || ctx == nil || ctx.Err() != nil {
 		return nil, errRelayCapacityNeutral
 	}
@@ -196,7 +204,7 @@ func (client *relayCapacityNeutralClient) exchange(ctx context.Context, payload 
 	payload["runtimeInstanceID"] = client.runtime
 	payload["sessionNonce"] = client.session
 	payload["requestNonce"] = nonce
-	request, err := relayCapacityNeutralSigned(payload, client.key, relayCapacityNeutralRequestDomain)
+	request, err := relayCapacityNeutralSigned(payload, client.key, domain)
 	if err != nil {
 		return nil, err
 	}

@@ -12,6 +12,7 @@ from .release import read_relay_installation, read_relay_recovery_floor
 from .relay_capacity_command_journal import canonical_command_root
 from .relay_capacity_identity import CapacityHostIdentity
 from .relay_capacity_store import CapacityUnavailable, _root
+from .relay_capacity_records import hex_id
 
 
 _PROJECT = re.compile(r'pawtalk-[a-f0-9]{12}\Z')
@@ -91,3 +92,24 @@ class InstalledCapacityHostIdentity(CapacityHostIdentity):
         if latest.record != self.record:
             raise CapacityUnavailable('Independent Host identity changed')
         return {name: self.record[name] for name in ('hostAuthorityID', 'authorityEpoch')}
+
+    def current_scope(self):
+        """Return the installed Host/Relay scope; never a Server observation."""
+        identity = self.current()
+        try:
+            floor = read_relay_recovery_floor(self.control_root)
+            if floor is None or floor['schema'] != 2:
+                raise ValueError('Missing registered Relay floor')
+            authority = floor['authority']
+            relay_id = hex_id(authority['relayId'])
+            generation = hex_id(authority['generation'])
+            recovery = RelayRecoveryAuthority(self.control_root)
+            checked = recovery._read(self.record['project'], generation,
+                                     require_artifact=True, relay_id=relay_id)
+            if (checked != floor or authority['pending'] is not None
+                    or authority.get('genesisAvailable') is True
+                    or not recovery._lineage_available()):
+                raise ValueError('Unclean installed Relay scope')
+        except (KeyError, OSError, TypeError, ValueError) as error:
+            raise CapacityUnavailable('Installed Relay scope is unavailable') from error
+        return {**identity, 'relayID': relay_id, 'relayGeneration': generation}
