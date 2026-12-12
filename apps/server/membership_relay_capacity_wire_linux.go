@@ -14,6 +14,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -32,6 +33,7 @@ const (
 var errRelayCapacityNeutral = errors.New("unqualified neutral Relay capacity channel")
 var relayCapacityNeutralRequestFields = []string{"wireVersion", "kind", "runtimeInstanceID", "requestNonce", "commandRevision", "commandDigest", "sessionNonce", "operationID", "state", "mac"}
 var relayCapacityNeutralResponseFields = []string{"wireVersion", "kind", "runtimeInstanceID", "requestNonce", "commandRevision", "commandDigest", "sessionNonce", "operationID", "state", "command", "mac"}
+var relayCapacityNeutralProofResponseFields = []string{"wireVersion", "kind", "runtimeInstanceID", "requestNonce", "commandRevision", "commandDigest", "sessionNonce", "operationID", "state", "command", "proof", "mac"}
 
 type relayCapacityNeutralClient struct {
 	socket  string
@@ -102,7 +104,11 @@ func relayCapacityNeutralSigned(payload map[string]any, key [32]byte, domain str
 }
 
 func relayCapacityNeutralVerify(record map[string]any, key [32]byte) error {
-	if !relayCapacityFields(record, relayCapacityNeutralResponseFields) {
+	fields := relayCapacityNeutralResponseFields
+	if relayCapacityString(record, "kind") == "PROOF" {
+		fields = relayCapacityNeutralProofResponseFields
+	}
+	if !relayCapacityFields(record, fields) {
 		return errRelayCapacityNeutral
 	}
 	provided, err := hex.DecodeString(relayCapacityString(record, "mac"))
@@ -114,6 +120,67 @@ func relayCapacityNeutralVerify(record map[string]any, key [32]byte) error {
 		return errRelayCapacityNeutral
 	}
 	return nil
+}
+
+// getCapacity fetches one Host-attested content snapshot for an exact OPEN C.
+// The transport authenticates the current Host response and fresh nonce first;
+// the proof codec then checks links and S continuity. This does not persist S,
+// authorize OPEN, or qualify the Host's independent P/H/M/F records by itself.
+func (client *relayCapacityNeutralClient) getCapacity(ctx context.Context, command *relayCapacityCommand,
+	localF relayHostAuthorityHead, priorProjection []byte, clock func() time.Time) (*relayCapacityProofContent, error) {
+	if client == nil || command == nil || clock == nil {
+		return nil, errRelayCapacityNeutral
+	}
+	commandRaw, err := json.Marshal(command.record)
+	checked, checkErr := decodeRelayCapacityCommand(commandRaw)
+	if checkErr != nil || checked.digest != command.digest || checked.revision != command.revision ||
+		!localF.valid() ||
+		relayCapacityString(command.record, "hostAuthorityHead") != localF.Digest ||
+		relayCapacityString(command.record, "desiredState") != "OPEN" ||
+		relayCapacityString(command.record, "runtimeInstanceID") != client.runtime ||
+		relayCapacityString(command.record, "sessionNonce") != client.session {
+		return nil, errRelayCapacityNeutral
+	}
+	response, err := client.exchange(ctx, map[string]any{
+		"kind": "GET_CAPACITY", "commandRevision": relayCapacityString(command.record, "commandRevision"),
+		"commandDigest": command.digest, "operationID": relayCapacityString(command.record, "operationID"),
+		"state": "OPEN",
+	})
+	if err != nil || relayCapacityString(response, "kind") != "PROOF" ||
+		relayCapacityString(response, "commandRevision") != relayCapacityString(command.record, "commandRevision") ||
+		relayCapacityString(response, "commandDigest") != command.digest ||
+		relayCapacityString(response, "sessionNonce") != client.session ||
+		relayCapacityString(response, "operationID") != relayCapacityString(command.record, "operationID") ||
+		relayCapacityString(response, "state") != "OPEN" {
+		return nil, errRelayCapacityNeutral
+	}
+	empty, ok := response["command"].(map[string]any)
+	if !ok || len(empty) != 0 {
+		return nil, errRelayCapacityNeutral
+	}
+	proof, ok := response["proof"].(map[string]any)
+	if !ok {
+		return nil, errRelayCapacityNeutral
+	}
+	raw, err := json.Marshal(proof)
+	if err != nil {
+		return nil, errRelayCapacityNeutral
+	}
+	now := clock().UnixMilli()
+	if now <= 0 {
+		return nil, errRelayCapacityNeutral
+	}
+	qualified, err := decodeRelayCapacityProofContent(raw, command,
+		relayCapacityString(response, "requestNonce"), priorProjection, uint64(now))
+	if err != nil {
+		return nil, errRelayCapacityNeutral
+	}
+	if relayCapacityString(qualified.record, "currentFRevision") != strconv.FormatInt(localF.Revision, 10) ||
+		relayCapacityString(qualified.record, "currentFOperation") != localF.Operation ||
+		relayCapacityString(qualified.record, "currentFHead") != localF.Digest {
+		return nil, errRelayCapacityNeutral
+	}
+	return qualified, nil
 }
 
 func (client *relayCapacityNeutralClient) exchange(ctx context.Context, payload map[string]any) (map[string]any, error) {

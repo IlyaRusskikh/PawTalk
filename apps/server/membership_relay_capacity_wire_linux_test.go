@@ -6,7 +6,10 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/binary"
+	"encoding/json"
 	"errors"
+	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -158,6 +161,206 @@ func TestRelayCapacityNeutralRejectsWrongSessionBeforeDial(t *testing.T) {
 	key[0] = 1
 	if _, err := newRelayCapacityNeutralClient("/tmp/capacity.sock", key, strings.Repeat("1", 64), relayCapacityZeroDigest); err == nil {
 		t.Fatal("zero Host session was accepted")
+	}
+}
+
+func TestRelayCapacityNeutralGetCapacityProofBinding(t *testing.T) {
+	for _, mode := range []string{"valid", "proof digest", "response digest", "proof nonce", "extra proof", "old proof", "unsigned proof"} {
+		t.Run(mode, func(t *testing.T) {
+			proof, command, _, prior := testRelayCapacityProofContent(t)
+			localF := relayHostAuthorityHead{Revision: 3,
+				Operation: proof["currentFOperation"].(string), Digest: proof["currentFHead"].(string)}
+			var key [32]byte
+			for index := range key {
+				key[index] = byte(index + 1)
+			}
+			path := filepath.Join(t.TempDir(), "capacity.sock")
+			listener, err := net.Listen("unix", path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer listener.Close()
+			client, err := newRelayCapacityNeutralClient(path, key,
+				relayCapacityString(command.record, "runtimeInstanceID"),
+				relayCapacityString(command.record, "sessionNonce"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			result := make(chan error, 1)
+			go func() {
+				connection, err := listener.Accept()
+				if err != nil {
+					result <- err
+					return
+				}
+				defer connection.Close()
+				var header [4]byte
+				if _, err = io.ReadFull(connection, header[:]); err != nil {
+					result <- err
+					return
+				}
+				body := make([]byte, binary.BigEndian.Uint32(header[:]))
+				if _, err = io.ReadFull(connection, body); err != nil {
+					result <- err
+					return
+				}
+				request, err := decodeRelayCapacityRecord(body)
+				if err != nil || relayCapacityString(request, "kind") != "GET_CAPACITY" ||
+					relayCapacityString(request, "commandDigest") != command.digest ||
+					relayCapacityString(request, "commandRevision") != relayCapacityString(command.record, "commandRevision") ||
+					relayCapacityString(request, "operationID") != relayCapacityString(command.record, "operationID") ||
+					relayCapacityString(request, "state") != "OPEN" {
+					result <- errRelayCapacityNeutral
+					return
+				}
+				proof["requestNonce"] = request["requestNonce"]
+				switch mode {
+				case "proof digest":
+					proof["commandDigest"] = strings.Repeat("d", 64)
+				case "proof nonce":
+					proof["requestNonce"] = strings.Repeat("d", 64)
+				case "extra proof":
+					proof["extra"] = "unexpected"
+				case "old proof":
+					proof["expiresAtMS"] = "12000"
+				}
+				response := map[string]any{
+					"wireVersion": "1", "kind": "PROOF", "runtimeInstanceID": client.runtime,
+					"requestNonce": request["requestNonce"], "sessionNonce": client.session,
+					"commandRevision": command.record["commandRevision"], "commandDigest": command.digest,
+					"operationID": command.record["operationID"], "state": "OPEN",
+					"command": map[string]any{}, "proof": proof,
+				}
+				if mode == "response digest" {
+					response["commandDigest"] = strings.Repeat("d", 64)
+				}
+				signed, err := relayCapacityNeutralSigned(response, key, relayCapacityNeutralResponseDomain)
+				if err != nil {
+					result <- err
+					return
+				}
+				if mode == "unsigned proof" {
+					proof["policyDigest"] = strings.Repeat("d", 64)
+				}
+				raw, err := json.Marshal(signed)
+				if err == nil {
+					frame := binary.BigEndian.AppendUint32(nil, uint32(len(raw)))
+					_, err = connection.Write(append(frame, raw...))
+				}
+				result <- err
+			}()
+			qualified, err := client.getCapacity(t.Context(), command, localF, prior,
+				func() time.Time { return time.UnixMilli(12000) })
+			if mode == "valid" {
+				if err != nil || qualified == nil {
+					t.Fatalf("valid proof rejected: %v", err)
+				}
+			} else if err == nil {
+				t.Fatal("tampered or expired proof accepted")
+			}
+			if sendErr := <-result; sendErr != nil {
+				t.Fatalf("fixture failed: %v", sendErr)
+			}
+		})
+	}
+}
+
+func TestRelayCapacityNeutralGetCapacityRequiresLocalFullF(t *testing.T) {
+	proof, command, _, _ := testRelayCapacityProofContent(t)
+	var key [32]byte
+	key[0] = 1
+	client, err := newRelayCapacityNeutralClient("/no/Host/socket", key,
+		relayCapacityString(command.record, "runtimeInstanceID"),
+		relayCapacityString(command.record, "sessionNonce"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	localF := relayHostAuthorityHead{Revision: 3,
+		Operation: proof["currentFOperation"].(string), Digest: proof["currentFHead"].(string)}
+	localF.Operation = strings.Repeat("d", 64)
+	if _, err := client.getCapacity(t.Context(), command, localF, nil, time.Now); err == nil {
+		t.Fatal("mismatched local F was accepted before Host exchange")
+	}
+}
+
+const pythonNeutralCapacityProofFixture = `
+import json, os, socket
+from time import monotonic
+from manager_relay_capacity_proof_test import CapacityProofTest, KEY, RUNTIME, SESSION, PROJECT
+from pawtalk_manager.relay_capacity_proof import make_capacity_proof
+from pawtalk_manager.relay_capacity_wire import NeutralCapacityWire, _read_frame, _write_frame
+fixture=CapacityProofTest()
+fixture.setUp()
+fixture.issue()
+channel=NeutralCapacityWire(KEY,
+ lambda runtime,session,peer: (runtime,session,peer)==(RUNTIME,SESSION,(1234,65532,65532)),
+ lambda command: True,
+ lambda command,nonce,peer: make_capacity_proof(
+  fixture.store,fixture.anchors,fixture.floor,PROJECT,command,nonce,peer,
+  lambda _c,_p: True,lambda _c,_f,_p: True,clock_ms=lambda:12000))
+channel.publish(fixture.command)
+listener=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)
+listener.bind(os.environ['CAPACITY_FIXTURE_SOCKET'])
+listener.listen(1)
+print(json.dumps(fixture.command,sort_keys=True,separators=(',',':')),flush=True)
+connection,_=listener.accept()
+with connection:
+ request=_read_frame(connection,monotonic()+5)
+ response=channel.exchange(request,(1234,65532,65532))
+ _write_frame(connection,response,monotonic()+5)
+listener.close()
+fixture.doCleanups()
+`
+
+func TestRelayCapacityNeutralPythonHostGetCapacity(t *testing.T) {
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("Python 3 unavailable for cross-process Linux Host fixture")
+	}
+	socketPath := filepath.Join(t.TempDir(), "capacity.sock")
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	process := exec.CommandContext(ctx, python, "-u", "-c", pythonNeutralCapacityProofFixture)
+	process.Env = append(os.Environ(),
+		"PYTHONPATH="+filepath.Join("..", "manager", "linux")+":"+filepath.Join("..", "manager", "tests"),
+		"CAPACITY_FIXTURE_SOCKET="+socketPath)
+	stdout, err := process.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stderr bytes.Buffer
+	process.Stderr = &stderr
+	if err := process.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { cancel(); _ = process.Wait() }()
+	ready := make(chan string, 1)
+	go func() { line, _ := bufio.NewReader(stdout).ReadString('\n'); ready <- line }()
+	var line string
+	select {
+	case line = <-ready:
+	case <-ctx.Done():
+		t.Fatalf("Python Host proof fixture timed out: %s", stderr.String())
+	}
+	command, err := decodeRelayCapacityCommand([]byte(strings.TrimSpace(line)))
+	if err != nil {
+		t.Fatalf("Python Host C differs from Go: %v; %s", err, stderr.String())
+	}
+	var key [32]byte
+	for index := range key {
+		key[index] = byte(index + 1)
+	}
+	client, err := newRelayCapacityNeutralClient(socketPath, key,
+		relayCapacityString(command.record, "runtimeInstanceID"),
+		relayCapacityString(command.record, "sessionNonce"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	localF := relayHostAuthorityHead{Revision: 7, Operation: strings.Repeat("6", 64), Digest: strings.Repeat("3", 64)}
+	proof, err := client.getCapacity(t.Context(), command, localF, nil,
+		func() time.Time { return time.UnixMilli(12000) })
+	if err != nil || proof == nil || proof.limits["maxProfiles"] != "50" {
+		t.Fatalf("Python Host proof failed Go verification: %v; %s", err, stderr.String())
 	}
 }
 

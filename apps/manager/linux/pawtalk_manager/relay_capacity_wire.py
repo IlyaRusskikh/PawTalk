@@ -38,6 +38,7 @@ _REQUEST_KEYS = frozenset({'wireVersion', 'kind', 'runtimeInstanceID', 'requestN
                            'commandRevision', 'commandDigest', 'sessionNonce', 'operationID',
                            'state', 'mac'})
 _RESPONSE_KEYS = _REQUEST_KEYS | {'command'}
+_PROOF_RESPONSE_KEYS = _RESPONSE_KEYS | {'proof'}
 _EMPTY = {'commandRevision': '0', 'commandDigest': ZERO_DIGEST,
           'operationID': ZERO_DIGEST}
 
@@ -134,15 +135,18 @@ class NeutralCapacityWire:
     mailbox condition; the caller must revalidate before a durable commit.
     """
 
-    def __init__(self, transport_key, current_runtime, authorize_open):
+    def __init__(self, transport_key, current_runtime, authorize_open, proof_provider=None):
         if (type(transport_key) is not bytes or len(transport_key) != 32
-                or not callable(current_runtime) or not callable(authorize_open)):
+                or not callable(current_runtime) or not callable(authorize_open)
+                or proof_provider is not None and not callable(proof_provider)):
             raise CapacityWireError('Invalid neutral capacity transport owner')
         self.key = transport_key
         self.current_runtime = current_runtime
         self.authorize_open = authorize_open
+        self.proof_provider = proof_provider
         self._condition = Condition()
         self._command = None
+        self._epoch = 0
         self._drained = False
         self._seen = set()
         self._recent = deque()
@@ -157,6 +161,7 @@ class NeutralCapacityWire:
                     raise CapacityWireError('Another capacity command is pending')
                 return
             self._command = dict(command)
+            self._epoch += 1
             self._drained = False
             self._condition.notify_all()
 
@@ -166,6 +171,7 @@ class NeutralCapacityWire:
             if self._command != command:
                 raise CapacityWireError('Capacity command changed before clearing')
             self._command = None
+            self._epoch += 1
             self._drained = False
             self._condition.notify_all()
 
@@ -176,17 +182,18 @@ class NeutralCapacityWire:
             raise CapacityWireError('Invalid capacity drain deadline')
         deadline = monotonic() + timeout
         with self._condition:
-            while self._command == command and not self._drained:
+            epoch = self._epoch
+            while self._epoch == epoch and self._command == command and not self._drained:
                 remaining = deadline - monotonic()
                 if remaining <= 0:
                     return False
                 self._condition.wait(remaining)
-            return self._command == command and self._drained
+            return self._epoch == epoch and self._command == command and self._drained
 
     def exchange(self, request, peer):
         """Process one authenticated exchange after SO_PEERCRED pinning."""
         _verify_signed(request, self.key, REQUEST_DOMAIN, _REQUEST_KEYS)
-        if request['wireVersion'] != '1' or request['kind'] not in ('POLL', 'DRAINED'):
+        if request['wireVersion'] != '1' or request['kind'] not in ('POLL', 'DRAINED', 'GET_CAPACITY'):
             raise CapacityWireError('Invalid capacity request kind')
         runtime = hex_id(request['runtimeInstanceID'])
         nonce = hex_id(request['requestNonce'])
@@ -195,25 +202,53 @@ class NeutralCapacityWire:
             raise CapacityWireError('Stale or foreign Community runtime')
         with self._condition:
             observed = self._command
-        if (request['kind'] == 'POLL' and observed is not None
+        if (request['kind'] in ('POLL', 'GET_CAPACITY') and observed is not None
                 and observed['runtimeInstanceID'] == runtime and observed['desiredState'] == 'OPEN'
                 and self.authorize_open(observed) is not True):
             raise CapacityWireError('Current Host capacity authority is unavailable')
+        proof = None
+        if request['kind'] == 'GET_CAPACITY':
+            if (self.proof_provider is None or observed is None or observed['desiredState'] != 'OPEN'
+                    or observed['runtimeInstanceID'] != runtime or request['state'] != 'OPEN'
+                    or request['commandRevision'] != observed['commandRevision']
+                    or request['commandDigest'] != command_digest(observed)
+                    or request['operationID'] != observed['operationID']
+                    or request['sessionNonce'] != observed['sessionNonce']):
+                raise CapacityWireError('Capacity proof does not match the current OPEN command')
+            with self._condition:
+                if self._command is not observed or nonce in self._seen:
+                    raise CapacityWireError('Replayed or changed capacity proof request')
+                self._seen.add(nonce)
+                self._recent.append(nonce)
+                if len(self._recent) > 4096:
+                    self._seen.remove(self._recent.popleft())
+            proof = self.proof_provider(observed, nonce, peer)
+            if (type(proof) is not dict or proof.get('requestNonce') != nonce
+                    or proof.get('commandDigest') != command_digest(observed)
+                    or proof.get('kind') != 'CAPACITY_PROOF'):
+                raise CapacityWireError('Host capacity proof is unavailable')
+            if not self.current_runtime(runtime, request['sessionNonce'], peer):
+                raise CapacityWireError('Community runtime changed during proof')
         with self._condition:
-            if self._command != observed:
+            if self._command is not observed:
                 raise CapacityWireError('Capacity command changed during authorization')
-            if nonce in self._seen:
-                raise CapacityWireError('Replayed capacity request')
-            self._seen.add(nonce)
-            self._recent.append(nonce)
-            if len(self._recent) > 4096:
-                self._seen.remove(self._recent.popleft())
+            if request['kind'] != 'GET_CAPACITY':
+                if nonce in self._seen:
+                    raise CapacityWireError('Replayed capacity request')
+                self._seen.add(nonce)
+                self._recent.append(nonce)
+                if len(self._recent) > 4096:
+                    self._seen.remove(self._recent.popleft())
             command = self._command
             if request['kind'] == 'POLL':
                 if (any(request[name] != value for name, value in _EMPTY.items())
                         or request['state'] != 'NONE'):
                     raise CapacityWireError('POLL carries an unauthorized command claim')
                 kind = 'COMMAND' if command is not None and command['runtimeInstanceID'] == runtime else 'IDLE'
+            elif request['kind'] == 'GET_CAPACITY':
+                if command is not observed:
+                    raise CapacityWireError('OPEN command changed during proof construction')
+                kind = 'PROOF'
             else:
                 if (command is None or command['desiredState'] != 'DRAIN'
                         or command['runtimeInstanceID'] != runtime or request['state'] != 'CLOSED'
@@ -233,6 +268,9 @@ class NeutralCapacityWire:
                       'operationID': active['operationID'] if active else request['operationID'],
                       'state': active['desiredState'] if active else request['state'],
                       'command': active or {}}
+            if kind == 'PROOF':
+                fields['command'] = {}
+                fields['proof'] = proof
             return _signed(fields, self.key, RESPONSE_DOMAIN)
 
     def serve_connection(self, connection):
