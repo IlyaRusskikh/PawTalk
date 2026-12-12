@@ -776,6 +776,8 @@ Only explicit Send asks for outgoing device authority and creates queue work. Th
 
 ### EAR-09 protected Relay bans (prototype)
 
+For standalone API 3 with an optional Relay owner, Community starts its shared HTTPS listener while Relay owner preparation runs separately. Relay routes remain absent until the owner completes the existing Host and SQL checks and publishes a qualified handler. An owner failure leaves Community and voice available. A launch that explicitly requires Relay still performs qualification before starting the listener and fails closed. This startup ordering does not select a production owner or relax protocol-3 policy evidence.
+
 The stopped Linux Server worker exports the complete ban projection only after recomputing the current full authority digest from a read-only SQLite snapshot. Linux Manager compares the signed export with its independent clean Host head, then records an authenticated deny-policy snapshot and key outside the Server volume. A partial publication keeps Relay closed. The private promotion method has no CLI or TUI entry point.
 
 The protocol-3 runtime bridge checks a signed policy digest against the current SQL projection before ordinary Relay effects. A moderation transition stages the Host policy before Host PREPARE, commits SQL, then advances the Host head before reconciling the protected policy. A lost final response is resolved only by a fresh signed capability at the successor and matching SQL head. Legacy Host observation and transition cannot authorize an activated protocol-3 Relay. Repeating an unchanged ban does not advance either state.

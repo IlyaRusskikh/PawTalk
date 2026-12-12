@@ -106,14 +106,11 @@ func serveStandaloneRuntime(ctx context.Context, runtime *protectedRuntime, stat
 		}
 		stopRelayCheck := startStandaloneRelayAuthorityCheck(ctx, runtime.store)
 		defer stopRelayCheck()
-	} else {
+	} else if options.requireRelay {
 		var err error
 		relay, releaseRelay, err = prepareStandaloneRelayForOwner(ctx, runtime.store, roomDir, relayOwner)
 		if err != nil {
-			if options.requireRelay {
-				return err
-			}
-			log.Print("DM Relay standalone authority is unavailable.")
+			return err
 		}
 	}
 	media, err := startStandaloneMediaInDirectory(ctx, state, options.mediaTempDirectory)
@@ -134,12 +131,6 @@ func serveStandaloneRuntime(ctx context.Context, runtime *protectedRuntime, stat
 	defer stopWorkers()
 	community := runtime.handlerWithVoice(cfg, target)
 	lifecycle := newRelayLifecycleHTTP(community)
-	if relay != nil {
-		if !lifecycle.installPrepared(protectedStandaloneHTTPHandlerWithCommunity(runtime, community, relay), releaseRelay) {
-			return errRelayHostObservationDenied
-		}
-		relayOwned = true
-	}
 	defer func() {
 		// Attachment handlers have their own bounded two-minute deadline. If
 		// one outlives that bound, keep its generation closed and unreleased.
@@ -149,6 +140,29 @@ func serveStandaloneRuntime(ctx context.Context, runtime *protectedRuntime, stat
 			log.Printf("DM Relay shutdown drain did not complete: %v", err)
 		}
 	}()
+	if relayOwner != nil && !options.requireRelay {
+		// A slow or unavailable Host must not delay Community readiness. The
+		// owner still performs the complete Host and SQL qualification before
+		// reopenQualified publishes any Relay route on this listener.
+		ownerCtx, cancelOwner := context.WithCancel(ctx)
+		ownerDone := make(chan struct{})
+		go func() {
+			defer close(ownerDone)
+			if err := lifecycle.reopenQualified(ownerCtx, runtime, roomDir, relayOwner); err != nil && ownerCtx.Err() == nil {
+				log.Print("DM Relay standalone authority is unavailable.")
+			}
+		}()
+		defer func() {
+			cancelOwner()
+			<-ownerDone
+		}()
+	}
+	if relay != nil {
+		if !lifecycle.installPrepared(protectedStandaloneHTTPHandlerWithCommunity(runtime, community, relay), releaseRelay) {
+			return errRelayHostObservationDenied
+		}
+		relayOwned = true
+	}
 	server := standaloneHTTPServer(lifecycle, certificate)
 	if listener != nil {
 		return serveStandaloneTLSListener(ctx, server, "PawTalk protected API 3 ready.", media.done, listener)
