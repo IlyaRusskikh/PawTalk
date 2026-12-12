@@ -156,6 +156,7 @@ class CapacityWireTest(unittest.TestCase):
             root = Path(directory) / 'run'
             root.mkdir(mode=0o700)
             with neutral_capacity_listener(root) as (mounted, listener, key):
+                original_inode = mounted.stat().st_ino
                 self.assertEqual(len(key), 32)
                 self.assertTrue((mounted / 'capacity.sock').exists())
                 self.assertEqual(stat.S_IMODE((mounted / 'runtime.key').stat().st_mode), 0o640)
@@ -176,7 +177,13 @@ class CapacityWireTest(unittest.TestCase):
                 self.assertEqual(fragment['services']['server']['volumes'][0]['target'], SERVER_MOUNT)
                 self.assertNotIn('command', fragment['services']['server'])
                 self.assertTrue(fragment['services']['server']['volumes'][0]['read_only'])
-            self.assertFalse(mounted.exists())
+            self.assertTrue(mounted.exists())
+            self.assertFalse((mounted / 'capacity.sock').exists())
+            self.assertFalse((mounted / 'runtime.key').exists())
+            with neutral_capacity_listener(root) as (remounted, _, rotated_key):
+                self.assertEqual(remounted.stat().st_ino, original_inode)
+                self.assertNotEqual(rotated_key, key)
+            self.assertEqual(mounted.stat().st_ino, original_inode)
 
 
 if __name__ == '__main__':

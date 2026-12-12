@@ -1,0 +1,188 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"errors"
+	"strconv"
+)
+
+// This isolated EAR-23 SQLite ledger has no startup or Relay-admission caller.
+// Its input must later come from authenticated Host attestation and a qualified
+// command. It never receives the Host record MAC key. SQLite cannot detect a
+// rollback of its own complete file; the independent Host witness is required.
+var errRelayCapacityProjection = errors.New("unqualified Relay capacity projection")
+var errRelayCapacityProjectionAlreadyCommitted = errors.New("Relay capacity command already committed; refresh Host qualification")
+
+const relayCapacityProjectionSchema = `CREATE TABLE main.relay_capacity_projection (
+	id INTEGER PRIMARY KEY CHECK(id=1),
+	schema_version INTEGER NOT NULL CHECK(schema_version=1),
+	projection BLOB NOT NULL,
+	command BLOB NOT NULL,
+	command_revision INTEGER NOT NULL CHECK(command_revision>0 AND command_revision<=9007199254740991),
+	command_digest TEXT NOT NULL
+) STRICT`
+
+type relayCapacityStoredProjection struct {
+	projection []byte
+	command    []byte
+	revision   uint64
+	digest     string
+}
+
+func relayCapacityProjectionSQLiteReady(ctx context.Context, db *sql.DB) bool {
+	if db == nil {
+		return false
+	}
+	var synchronous, version int
+	var journal string
+	if db.QueryRowContext(ctx, "PRAGMA synchronous").Scan(&synchronous) != nil ||
+		db.QueryRowContext(ctx, "PRAGMA journal_mode").Scan(&journal) != nil ||
+		!((journal == "wal" && synchronous >= 2) ||
+			(journal == "delete" || journal == "truncate" || journal == "persist") && synchronous >= 3) ||
+		db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version) != nil ||
+		(version != protectedDataSchemaVersion && version != protectedStandaloneSchemaVersion) {
+		return false
+	}
+	return true
+}
+
+// createRelayCapacityProjectionTable is an explicit genesis operation only.
+// A future Host startup gate must prove this database has never had S/C state;
+// it must not recreate this table after a missing or rolled-back projection.
+func (s *membershipStore) createRelayCapacityProjectionTable(ctx context.Context) error {
+	if s == nil || !relayCapacityProjectionSQLiteReady(ctx, s.db) {
+		return errRelayCapacityProjection
+	}
+	_, err := s.db.ExecContext(ctx, relayCapacityProjectionSchema)
+	if err != nil {
+		return errors.Join(errRelayCapacityProjection, err)
+	}
+	return nil
+}
+
+func readRelayCapacityProjectionTx(ctx context.Context, tx *sql.Tx) (relayCapacityStoredProjection, bool, error) {
+	var result relayCapacityStoredProjection
+	var revision int64
+	var count int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM main.relay_capacity_projection`).Scan(&count); err != nil || count > 1 {
+		return result, false, errRelayCapacityProjection
+	}
+	if count == 0 {
+		return result, false, nil
+	}
+	var schema int
+	if err := tx.QueryRowContext(ctx, `SELECT schema_version,projection,command,command_revision,command_digest
+		FROM main.relay_capacity_projection WHERE id=1`).Scan(&schema, &result.projection, &result.command, &revision, &result.digest); err != nil ||
+		schema != 1 || revision <= 0 || revision > relayHostSafeInteger {
+		return relayCapacityStoredProjection{}, false, errRelayCapacityProjection
+	}
+	command, err := decodeRelayCapacityCommand(result.command)
+	projection, projectionErr := decodeRelayCapacityProjection(result.projection)
+	if err != nil || projectionErr != nil || command.revision != uint64(revision) ||
+		command.digest != result.digest || !relayCapacityProjectionMatchesCommand(projection, command.record) {
+		return relayCapacityStoredProjection{}, false, errRelayCapacityProjection
+	}
+	result.revision = uint64(revision)
+	return result, true, nil
+}
+
+func relayCapacityProjectionMatchesCommand(projection, command map[string]any) bool {
+	for _, field := range []string{"hostAuthorityID", "authorityEpoch", "relayID", "relayGeneration", "capacityRevision", "policyDigest"} {
+		if relayCapacityString(projection, field) != relayCapacityString(command, field) {
+			return false
+		}
+	}
+	return true
+}
+
+// readRelayCapacityProjection rejects a missing table or row. It does not
+// infer genesis from absence; only a separate Host-controlled initializer may.
+func (s *membershipStore) readRelayCapacityProjection(ctx context.Context) (relayCapacityStoredProjection, error) {
+	if s == nil || s.db == nil {
+		return relayCapacityStoredProjection{}, errRelayCapacityProjection
+	}
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return relayCapacityStoredProjection{}, errors.Join(errRelayCapacityProjection, err)
+	}
+	defer tx.Rollback()
+	state, exists, err := readRelayCapacityProjectionTx(ctx, tx)
+	if err != nil || !exists {
+		return relayCapacityStoredProjection{}, errRelayCapacityProjection
+	}
+	if err := tx.Commit(); err != nil {
+		return relayCapacityStoredProjection{}, errors.Join(errRelayCapacityProjection, err)
+	}
+	return state, nil
+}
+
+// commitRelayCapacityProjection writes S and C high-water in one SQLite
+// transaction. expectedProjection is the exact S snapshot qualified against
+// Host before this call; a changed snapshot fails CAS. The empty expectation
+// is allowed only for a separately authorized genesis. This method does not
+// itself authenticate Host proof or open Relay. An exact duplicate returns a
+// distinct already-committed result after CAS, never a new OPEN permission.
+func (s *membershipStore) commitRelayCapacityProjection(ctx context.Context, rawProjection, rawCommand, expectedProjection []byte) error {
+	if s == nil || !relayCapacityProjectionSQLiteReady(ctx, s.db) {
+		return errRelayCapacityProjection
+	}
+	projection, err := decodeRelayCapacityProjection(rawProjection)
+	if err != nil {
+		return errRelayCapacityProjection
+	}
+	command, err := decodeRelayCapacityCommand(rawCommand)
+	if err != nil || !relayCapacityProjectionMatchesCommand(projection, command.record) {
+		return errRelayCapacityProjection
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return errors.Join(errRelayCapacityProjection, err)
+	}
+	defer tx.Rollback()
+	current, exists, err := readRelayCapacityProjectionTx(ctx, tx)
+	if err != nil {
+		return err
+	}
+	if exists != (len(expectedProjection) != 0) || exists && !bytes.Equal(current.projection, expectedProjection) {
+		return errRelayCapacityProjection
+	}
+	if exists && command.revision == current.revision && command.digest == current.digest &&
+		bytes.Equal(rawProjection, current.projection) && bytes.Equal(rawCommand, current.command) {
+		return errRelayCapacityProjectionAlreadyCommitted
+	}
+	if exists && command.revision <= current.revision {
+		return errRelayCapacityProjection
+	}
+	newRevision, _ := strconv.ParseUint(relayCapacityString(projection, "capacityRevision"), 10, 64)
+	if exists {
+		prior, _ := decodeRelayCapacityProjection(current.projection)
+		oldRevision, _ := strconv.ParseUint(relayCapacityString(prior, "capacityRevision"), 10, 64)
+		for _, field := range []string{"hostAuthorityID", "authorityEpoch", "relayID", "relayGeneration"} {
+			if relayCapacityString(projection, field) != relayCapacityString(prior, field) {
+				return errRelayCapacityProjection
+			}
+		}
+		if newRevision < oldRevision || newRevision > oldRevision+1 ||
+			newRevision == oldRevision && !bytes.Equal(rawProjection, current.projection) {
+			return errRelayCapacityProjection
+		}
+	} else if newRevision != 1 {
+		return errRelayCapacityProjection
+	}
+	if exists {
+		_, err = tx.ExecContext(ctx, `UPDATE main.relay_capacity_projection SET projection=?,command=?,command_revision=?,command_digest=? WHERE id=1`,
+			rawProjection, rawCommand, int64(command.revision), command.digest)
+	} else {
+		_, err = tx.ExecContext(ctx, `INSERT INTO main.relay_capacity_projection(id,schema_version,projection,command,command_revision,command_digest)
+			VALUES(1,1,?,?,?,?)`, rawProjection, rawCommand, int64(command.revision), command.digest)
+	}
+	if err != nil {
+		return errors.Join(errRelayCapacityProjection, err)
+	}
+	if err := tx.Commit(); err != nil {
+		return errors.Join(errRelayCapacityProjection, err)
+	}
+	return nil
+}

@@ -3,10 +3,13 @@ package main
 import (
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 	"unsafe"
@@ -15,6 +18,7 @@ import (
 )
 
 const communityHostPipeFixtureRoot = "PAWTALK_TEST_COMMUNITY_HOST_PIPE_ROOT"
+const communityHostDiscoveryFixturePath = "PAWTALK_TEST_COMMUNITY_HOST_DISCOVERY_PATH"
 
 func TestWindowsRelayCommunityHostPipePeerFixture(t *testing.T) {
 	root := os.Getenv(communityHostPipeFixtureRoot)
@@ -27,7 +31,30 @@ func TestWindowsRelayCommunityHostPipePeerFixture(t *testing.T) {
 	var name []byte
 	for i := 0; i < 500; i++ {
 		var err error
-		name, err = os.ReadFile(filepath.Join(root, "pipe"))
+		if discovery := os.Getenv(communityHostDiscoveryFixturePath); discovery != "" {
+			if _, ready := os.Stat(filepath.Join(root, "allow-discovery")); ready != nil {
+				time.Sleep(20 * time.Millisecond)
+				continue
+			}
+			var body []byte
+			body, err = os.ReadFile(discovery)
+			if err == nil {
+				var record struct {
+					SchemaVersion     string `json:"schemaVersion"`
+					ServerPID         string `json:"serverPID"`
+					PipeName          string `json:"pipeName"`
+					RuntimeInstanceID string `json:"runtimeInstanceID"`
+				}
+				if json.Unmarshal(body, &record) != nil || record.SchemaVersion != "1" ||
+					record.ServerPID != strconv.Itoa(os.Getpid()) ||
+					!windowsRelayLaunchHex(record.RuntimeInstanceID, 64) {
+					os.Exit(9)
+				}
+				name = []byte(record.PipeName)
+			}
+		} else {
+			name, err = os.ReadFile(filepath.Join(root, "pipe"))
+		}
 		if err == nil {
 			break
 		}
@@ -75,6 +102,10 @@ func TestWindowsRelayCommunityHostPipePeerFixture(t *testing.T) {
 
 func TestWindowsRelayCommunityHostPipeExactGrandchild(t *testing.T) {
 	root := t.TempDir()
+	discoveryPath := windowsRelayCommunityDiscoveryPath(root)
+	if err := os.MkdirAll(filepath.Dir(discoveryPath), 0700); err != nil {
+		t.Fatal(err)
+	}
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
 	job, err := windows.CreateJobObject(nil, nil)
@@ -89,7 +120,8 @@ func TestWindowsRelayCommunityHostPipeExactGrandchild(t *testing.T) {
 		t.Fatal(err)
 	}
 	command := exec.CommandContext(ctx, "cmd.exe", "/c", executable(), "-test.run=^TestWindowsRelayCommunityHostPipePeerFixture$")
-	command.Env = append(os.Environ(), communityHostPipeFixtureRoot+"="+root)
+	command.Env = append(os.Environ(), communityHostPipeFixtureRoot+"="+root,
+		communityHostDiscoveryFixturePath+"="+discoveryPath)
 	finished := make(chan error, 1)
 	go func() { finished <- runWindowsServerJobCommandObserved(ctx, command, job, nil) }()
 	for {
@@ -138,10 +170,35 @@ func TestWindowsRelayCommunityHostPipeExactGrandchild(t *testing.T) {
 	}
 	host := &windowsRelayCommunityHostPipe{transport: transport, process: pinned}
 	defer host.close()
+	reader, err := windows.CreateWellKnownSid(windows.WinBuiltinUsersSid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !pinned.live() || transport.pid != pinned.serverPID || !transport.matchesPinnedProcess() ||
+		!windowsRelayLaunchHex(strings.TrimPrefix(transport.name, windowsRelayPipePrefix), 32) {
+		t.Fatal("discovery preconditions were not met by the exact process fixture")
+	}
+	published, err := publishWindowsRelayCommunityDiscoveryForIdentity(discoveryPath, host, user.User.Sid, reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer published.close()
+	if published.runtimeID == "" {
+		t.Fatal("discovery omitted its runtime instance nonce")
+	}
+	if body, err := os.ReadFile(discoveryPath); err != nil {
+		t.Fatalf("fixture could not read published discovery: %v", err)
+	} else if !strings.Contains(string(body), published.runtimeID) {
+		t.Fatal("published discovery lost its runtime nonce")
+	}
+	if duplicate, err := publishWindowsRelayCommunityDiscoveryForIdentity(discoveryPath, host, user.User.Sid, reader); err == nil {
+		_ = duplicate.close()
+		t.Fatal("a second runtime replaced the fixed discovery path")
+	}
 	done := make(chan error, 1)
 	called := make(chan string, 1)
 	go func() {
-		done <- host.serve(ctx, func(_ context.Context, request []byte, live func() bool) ([]byte, error) {
+		done <- published.serve(ctx, func(_ context.Context, request []byte, live func() bool) ([]byte, error) {
 			if !live() {
 				return nil, errWindowsRelayCommunityHostPipe
 			}
@@ -150,7 +207,13 @@ func TestWindowsRelayCommunityHostPipeExactGrandchild(t *testing.T) {
 		})
 	}()
 	// The test process shares the pipe ACL, but its PID cannot invoke the handler.
-	wrong, err := openRelayFixturePipe(transport.name)
+	var wrong windows.Handle
+	for deadline := time.Now().Add(time.Second); ; time.Sleep(10 * time.Millisecond) {
+		wrong, err = openRelayFixturePipe(transport.name)
+		if !errors.Is(err, windows.ERROR_PIPE_BUSY) || time.Now().After(deadline) {
+			break
+		}
+	}
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -161,7 +224,7 @@ func TestWindowsRelayCommunityHostPipeExactGrandchild(t *testing.T) {
 	if !errors.Is(wrongRead, windows.ERROR_BROKEN_PIPE) && !errors.Is(wrongRead, windows.ERROR_PIPE_NOT_CONNECTED) {
 		t.Fatalf("foreign same-account peer was not disconnected: %v", wrongRead)
 	}
-	if err := os.WriteFile(filepath.Join(root, "pipe"), []byte(transport.name), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(root, "allow-discovery"), nil, 0600); err != nil {
 		t.Fatal(err)
 	}
 	for {
@@ -206,6 +269,9 @@ func TestWindowsRelayCommunityHostPipeExactGrandchild(t *testing.T) {
 			windows.CloseHandle(reopened)
 		}
 		t.Fatalf("invalidated process proof left an accessible endpoint: %v", err)
+	}
+	if _, err := os.Stat(discoveryPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("invalidated process proof left fixed discovery: %v", err)
 	}
 	if err := os.WriteFile(filepath.Join(root, "stop"), nil, 0600); err != nil {
 		t.Fatal(err)

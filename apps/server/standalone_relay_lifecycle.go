@@ -207,12 +207,15 @@ func (l *relayLifecycleHTTP) drainManaged(ctx context.Context, revision uint64, 
 
 // openManagedQualified requires a newer Host command after a completed drain.
 // The caller must verify the command's Host authority and capacity proof before
-// calling this method; the owner repeats live Host and SQL qualification.
+// calling this method. After owner preparation, persistProjection must commit
+// the exact qualified S row before the new Relay routes become visible.
 func (l *relayLifecycleHTTP) openManagedQualified(ctx context.Context, runtime *protectedRuntime, roomDir string,
-	owner standaloneRelayOwner, revision uint64, operation, commandDigest string) error {
+	owner standaloneRelayOwner, revision uint64, operation, commandDigest string,
+	persistProjection func(context.Context) error) error {
 	if l == nil || revision == 0 || revision > relayHostSafeInteger ||
 		!validHexID(operation, 64) || operation == relayCapacityZeroDigest ||
-		!validHexID(commandDigest, 64) || commandDigest == relayCapacityZeroDigest || ctx.Err() != nil {
+		!validHexID(commandDigest, 64) || commandDigest == relayCapacityZeroDigest ||
+		persistProjection == nil || ctx.Err() != nil {
 		return errRelayHostObservationDenied
 	}
 	l.mu.Lock()
@@ -259,6 +262,10 @@ func (l *relayLifecycleHTTP) openManagedQualified(ctx context.Context, runtime *
 	}()
 	relay, release, err := prepareStandaloneRelayForOwner(ctx, runtime.store, roomDir, owner)
 	if err != nil {
+		return err
+	}
+	if err := persistProjection(ctx); err != nil {
+		release()
 		return err
 	}
 	if ctx.Err() != nil || !l.publishPreparedAtEpoch(epoch,

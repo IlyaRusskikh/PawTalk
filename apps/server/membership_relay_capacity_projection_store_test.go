@@ -1,0 +1,180 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+)
+
+func testRelayCapacityProjectionStore(t *testing.T) (*membershipStore, string, []byte, []byte) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "standalone.sqlite")
+	if err := initializeProtectedStandalone(path); err != nil {
+		t.Fatal(err)
+	}
+	db, err := openMigrationImportDatabase(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := &membershipStore{db: db}
+	t.Cleanup(func() { _ = store.db.Close() })
+	if _, err := db.ExecContext(t.Context(), `PRAGMA journal_mode=WAL`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(t.Context(), `PRAGMA synchronous=FULL`); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.createRelayCapacityProjectionTable(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	key, policy, head, witness, command, expected := testRelayCapacityCommandFixture(t)
+	commandRaw, _ := json.Marshal(command)
+	_, projectionRaw, err := verifyRelayCapacityCommandOffline(commandRaw, policy, head, witness, key, expected)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return store, path, projectionRaw, commandRaw
+}
+
+func testNextRelayCapacityCommand(t *testing.T, raw []byte, revision string, operation string) []byte {
+	t.Helper()
+	command, err := decodeRelayCapacityCommand(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	command.record["commandRevision"] = revision
+	command.record["operationID"] = operation
+	command.record["desiredState"] = "DRAIN"
+	result, _ := json.Marshal(command.record)
+	return result
+}
+
+func TestRelayCapacityProjectionStoreReopenAndRollback(t *testing.T) {
+	store, path, projection, command := testRelayCapacityProjectionStore(t)
+	if _, err := store.readRelayCapacityProjection(t.Context()); !errors.Is(err, errRelayCapacityProjection) {
+		t.Fatalf("missing S/C did not fail closed: %v", err)
+	}
+	if err := store.commitRelayCapacityProjection(t.Context(), projection, command, nil); err != nil {
+		t.Fatalf("genesis S/C commit: %v", err)
+	}
+	if err := store.commitRelayCapacityProjection(t.Context(), projection, command, nil); !errors.Is(err, errRelayCapacityProjection) {
+		t.Fatalf("duplicate with stale genesis expectation was accepted: %v", err)
+	}
+	if err := store.commitRelayCapacityProjection(t.Context(), projection, command, projection); !errors.Is(err, errRelayCapacityProjectionAlreadyCommitted) {
+		t.Fatalf("exact duplicate did not require fresh qualification: %v", err)
+	}
+	if err := store.db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err := openMigrationImportDatabase(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.db = db
+	if _, err := db.ExecContext(t.Context(), `PRAGMA synchronous=FULL`); err != nil {
+		t.Fatal(err)
+	}
+	state, err := store.readRelayCapacityProjection(t.Context())
+	if err != nil || !bytes.Equal(state.projection, projection) || !bytes.Equal(state.command, command) {
+		t.Fatalf("reopened S/C changed: %v", err)
+	}
+	if err := store.createRelayCapacityProjectionTable(t.Context()); err == nil {
+		t.Fatal("existing S/C table was silently recreated")
+	}
+	next := testNextRelayCapacityCommand(t, command, "8", strings.Repeat("a", 64))
+	if err := store.commitRelayCapacityProjection(t.Context(), projection, next, projection); err != nil {
+		t.Fatalf("next command high-water: %v", err)
+	}
+	if err := store.commitRelayCapacityProjection(t.Context(), projection, command, projection); !errors.Is(err, errRelayCapacityProjection) {
+		t.Fatalf("older command replay accepted: %v", err)
+	}
+	changed := testNextRelayCapacityCommand(t, command, "8", strings.Repeat("b", 64))
+	if err := store.commitRelayCapacityProjection(t.Context(), projection, changed, projection); !errors.Is(err, errRelayCapacityProjection) {
+		t.Fatalf("same-revision different command accepted: %v", err)
+	}
+	foreign := append([]byte(nil), projection...)
+	foreign[0] = ' '
+	if err := store.commitRelayCapacityProjection(t.Context(), projection, testNextRelayCapacityCommand(t, next, "9", strings.Repeat("c", 64)), foreign); !errors.Is(err, errRelayCapacityProjection) {
+		t.Fatalf("stale qualification snapshot accepted: %v", err)
+	}
+	tx, err := store.db.BeginTx(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.ExecContext(t.Context(), `UPDATE main.relay_capacity_projection SET command_digest=? WHERE id=1`, strings.Repeat("d", 64)); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.readRelayCapacityProjection(t.Context()); err != nil {
+		t.Fatalf("rolled-back partial SQLite transaction changed S/C: %v", err)
+	}
+	if _, err := store.db.ExecContext(t.Context(), `UPDATE main.relay_capacity_projection SET command_digest=? WHERE id=1`, strings.Repeat("d", 64)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.readRelayCapacityProjection(t.Context()); !errors.Is(err, errRelayCapacityProjection) {
+		t.Fatalf("corrupt committed digest accepted: %v", err)
+	}
+}
+
+func TestRelayCapacityProjectionStoreConcurrentHighWater(t *testing.T) {
+	store, _, projection, command := testRelayCapacityProjectionStore(t)
+	if err := store.commitRelayCapacityProjection(t.Context(), projection, command, nil); err != nil {
+		t.Fatal(err)
+	}
+	first := testNextRelayCapacityCommand(t, command, "8", strings.Repeat("a", 64))
+	second := testNextRelayCapacityCommand(t, command, "8", strings.Repeat("b", 64))
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	results := make(chan error, 2)
+	for _, candidate := range [][]byte{first, second} {
+		wg.Add(1)
+		go func(raw []byte) {
+			defer wg.Done()
+			<-start
+			results <- store.commitRelayCapacityProjection(context.Background(), projection, raw, projection)
+		}(candidate)
+	}
+	close(start)
+	wg.Wait()
+	close(results)
+	successes, conflicts := 0, 0
+	for err := range results {
+		if err == nil {
+			successes++
+		} else if errors.Is(err, errRelayCapacityProjection) {
+			conflicts++
+		} else {
+			t.Fatalf("unexpected concurrent write error: %v", err)
+		}
+	}
+	if successes != 1 || conflicts != 1 {
+		t.Fatalf("concurrent same-revision commands: %d successes, %d conflicts", successes, conflicts)
+	}
+	state, err := store.readRelayCapacityProjection(t.Context())
+	if err != nil || state.revision != 8 || (!bytes.Equal(state.command, first) && !bytes.Equal(state.command, second)) {
+		t.Fatalf("concurrent high-water result: %v", err)
+	}
+}
+
+func TestRelayCapacityProjectionStoreRejectsWeakDurabilityMode(t *testing.T) {
+	store, _, projection, command := testRelayCapacityProjectionStore(t)
+	if _, err := store.db.ExecContext(t.Context(), `PRAGMA synchronous=NORMAL`); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.commitRelayCapacityProjection(t.Context(), projection, command, nil); !errors.Is(err, errRelayCapacityProjection) {
+		t.Fatalf("weak SQLite durability mode accepted: %v", err)
+	}
+	if _, err := store.db.ExecContext(t.Context(), `PRAGMA synchronous=FULL`); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.commitRelayCapacityProjection(t.Context(), projection, command, nil); err != nil {
+		t.Fatalf("restored WAL+FULL mode rejected: %v", err)
+	}
+}

@@ -7,6 +7,7 @@ The transport key is ephemeral and independent of the Host record MAC key.
 
 from collections import deque
 from contextlib import contextmanager
+import fcntl
 import hmac
 import os
 from pathlib import Path
@@ -265,46 +266,77 @@ def neutral_capacity_listener(runtime_root, server_gid=65532):
         info = os.fstat(root_fd)
         if info.st_uid != 0 or stat.S_IMODE(info.st_mode) != 0o700:
             raise CapacityWireError('Untrusted neutral runtime root')
-        os.mkdir('capacity', 0o700, dir_fd=root_fd)
-        directory = root / 'capacity'
-        directory_fd = os.open('capacity', flags, dir_fd=root_fd)
+        # A persistent directory inode keeps an existing Docker bind mount
+        # connected when this Host service restarts. Only the socket/key rotate.
+        owner_fd = os.open('capacity-owner.lock', os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW,
+                           0o600, dir_fd=root_fd)
         try:
-            key = secrets.token_bytes(32)
-            key_fd = os.open('runtime.key', os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-                             0o600, dir_fd=directory_fd)
+            owner = os.fstat(owner_fd)
+            if (not stat.S_ISREG(owner.st_mode) or owner.st_uid != 0 or owner.st_nlink != 1
+                    or stat.S_IMODE(owner.st_mode) != 0o600):
+                raise CapacityWireError('Untrusted neutral Host owner lock')
             try:
-                if os.write(key_fd, key) != 32:
-                    raise CapacityWireError('Short neutral runtime key write')
-                os.fchown(key_fd, 0, server_gid)
-                os.fchmod(key_fd, 0o640)
-            finally:
-                os.close(key_fd)
-            listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                fcntl.flock(owner_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as error:
+                raise CapacityWireError('Another neutral Host listener owns the mount') from error
             try:
-                listener.bind(f'/proc/self/fd/{directory_fd}/capacity.sock')
-                endpoint_fd = os.open('capacity.sock', os.O_PATH | os.O_NOFOLLOW, dir_fd=directory_fd)
-                try:
-                    if not stat.S_ISSOCK(os.fstat(endpoint_fd).st_mode):
-                        raise CapacityWireError('Invalid neutral runtime socket')
-                    endpoint = f'/proc/self/fd/{endpoint_fd}'
-                    os.chown(endpoint, 0, server_gid)
-                    os.chmod(endpoint, 0o660)
-                finally:
-                    os.close(endpoint_fd)
-                os.fchown(directory_fd, 0, server_gid)
-                os.fchmod(directory_fd, 0o750)
-                listener.listen(4)
-                yield directory, listener, key
-            finally:
-                listener.close()
-        finally:
-            for name in ('capacity.sock', 'runtime.key'):
-                try:
+                os.mkdir('capacity', 0o700, dir_fd=root_fd)
+                fresh = True
+            except FileExistsError:
+                fresh = False
+            directory = root / 'capacity'
+            directory_fd = os.open('capacity', flags, dir_fd=root_fd)
+            try:
+                run = os.fstat(directory_fd)
+                if fresh:
+                    os.fchown(directory_fd, 0, server_gid)
+                    os.fchmod(directory_fd, 0o750)
+                elif (run.st_uid != 0 or run.st_gid != server_gid
+                      or stat.S_IMODE(run.st_mode) != 0o750):
+                    raise CapacityWireError('Untrusted retained neutral mount')
+                for name, kind in (('capacity.sock', stat.S_ISSOCK), ('runtime.key', stat.S_ISREG)):
+                    try:
+                        old = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+                    except FileNotFoundError:
+                        continue
+                    if old.st_uid != 0 or old.st_nlink != 1 or not kind(old.st_mode):
+                        raise CapacityWireError('Untrusted retained neutral endpoint')
                     os.unlink(name, dir_fd=directory_fd)
-                except FileNotFoundError:
-                    pass
-            os.close(directory_fd)
-            os.rmdir('capacity', dir_fd=root_fd)
+                key = secrets.token_bytes(32)
+                key_fd = os.open('runtime.key', os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                                 0o600, dir_fd=directory_fd)
+                try:
+                    if os.write(key_fd, key) != 32:
+                        raise CapacityWireError('Short neutral runtime key write')
+                    os.fchown(key_fd, 0, server_gid)
+                    os.fchmod(key_fd, 0o640)
+                finally:
+                    os.close(key_fd)
+                listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                try:
+                    listener.bind(f'/proc/self/fd/{directory_fd}/capacity.sock')
+                    endpoint_fd = os.open('capacity.sock', os.O_PATH | os.O_NOFOLLOW, dir_fd=directory_fd)
+                    try:
+                        if not stat.S_ISSOCK(os.fstat(endpoint_fd).st_mode):
+                            raise CapacityWireError('Invalid neutral runtime socket')
+                        endpoint = f'/proc/self/fd/{endpoint_fd}'
+                        os.chown(endpoint, 0, server_gid)
+                        os.chmod(endpoint, 0o660)
+                    finally:
+                        os.close(endpoint_fd)
+                    listener.listen(4)
+                    yield directory, listener, key
+                finally:
+                    listener.close()
+            finally:
+                for name in ('capacity.sock', 'runtime.key'):
+                    try:
+                        os.unlink(name, dir_fd=directory_fd)
+                    except FileNotFoundError:
+                        pass
+                os.close(directory_fd)
+        finally:
+            os.close(owner_fd)
     finally:
         os.close(root_fd)
 

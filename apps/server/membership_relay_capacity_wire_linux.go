@@ -1,0 +1,247 @@
+//go:build linux
+
+package main
+
+import (
+	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"net"
+	"os"
+	"path/filepath"
+	"time"
+
+	"golang.org/x/sys/unix"
+)
+
+// Isolated EAR-23 Server client. No startup path constructs this client yet.
+// Its ephemeral socket key is separate from the Host H/P/M record MAC key.
+const (
+	relayCapacityNeutralMount          = "/run/pawtalk/relay-capacity"
+	relayCapacityNeutralFrameLimit     = 4096
+	relayCapacityNeutralCallLimit      = 5 * time.Second
+	relayCapacityNeutralRequestDomain  = "pawtalk/relay-capacity/control-request/v1"
+	relayCapacityNeutralResponseDomain = "pawtalk/relay-capacity/control-response/v1"
+)
+
+var errRelayCapacityNeutral = errors.New("unqualified neutral Relay capacity channel")
+var relayCapacityNeutralRequestFields = []string{"wireVersion", "kind", "runtimeInstanceID", "requestNonce", "commandRevision", "commandDigest", "sessionNonce", "operationID", "state", "mac"}
+var relayCapacityNeutralResponseFields = []string{"wireVersion", "kind", "runtimeInstanceID", "requestNonce", "commandRevision", "commandDigest", "sessionNonce", "operationID", "state", "command", "mac"}
+
+type relayCapacityNeutralClient struct {
+	socket  string
+	key     [32]byte
+	runtime string
+	session string
+}
+
+func newRelayCapacityNeutralClient(socketPath string, transportKey [32]byte, runtimeInstanceID, sessionNonce string) (*relayCapacityNeutralClient, error) {
+	if !filepath.IsAbs(socketPath) || transportKey == [32]byte{} ||
+		!relayCapacityHex(runtimeInstanceID, false) || !relayCapacityHex(sessionNonce, false) {
+		return nil, errRelayCapacityNeutral
+	}
+	return &relayCapacityNeutralClient{socket: socketPath, key: transportKey, runtime: runtimeInstanceID, session: sessionNonce}, nil
+}
+
+// loadRelayCapacityNeutralClient checks the opt-in read-only Host mount. This
+// loads only the short-lived transport secret, never a Host policy MAC key.
+func loadRelayCapacityNeutralClient(mount, runtimeInstanceID, sessionNonce string) (*relayCapacityNeutralClient, error) {
+	if !filepath.IsAbs(mount) || filepath.Clean(mount) != mount {
+		return nil, errRelayCapacityNeutral
+	}
+	fd, err := unix.Open(mount, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, errRelayCapacityNeutral
+	}
+	defer unix.Close(fd)
+	var directory unix.Stat_t
+	if unix.Fstat(fd, &directory) != nil || directory.Mode&unix.S_IFMT != unix.S_IFDIR ||
+		directory.Uid != 0 || directory.Gid != 65532 || directory.Mode&0777 != 0750 {
+		return nil, errRelayCapacityNeutral
+	}
+	keyFD, err := unix.Openat(fd, "runtime.key", unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, errRelayCapacityNeutral
+	}
+	file := os.NewFile(uintptr(keyFD), "runtime.key")
+	defer file.Close()
+	var keyInfo unix.Stat_t
+	if unix.Fstat(keyFD, &keyInfo) != nil || keyInfo.Mode&unix.S_IFMT != unix.S_IFREG ||
+		keyInfo.Uid != 0 || keyInfo.Gid != 65532 || keyInfo.Mode&0777 != 0640 || keyInfo.Nlink != 1 || keyInfo.Size != 32 {
+		return nil, errRelayCapacityNeutral
+	}
+	var key [32]byte
+	if _, err := io.ReadFull(file, key[:]); err != nil {
+		return nil, errRelayCapacityNeutral
+	}
+	var endpoint unix.Stat_t
+	if unix.Fstatat(fd, "capacity.sock", &endpoint, unix.AT_SYMLINK_NOFOLLOW) != nil ||
+		endpoint.Mode&unix.S_IFMT != unix.S_IFSOCK || endpoint.Uid != 0 ||
+		endpoint.Gid != 65532 || endpoint.Mode&0777 != 0660 {
+		return nil, errRelayCapacityNeutral
+	}
+	return newRelayCapacityNeutralClient(filepath.Join(mount, "capacity.sock"), key, runtimeInstanceID, sessionNonce)
+}
+
+func relayCapacityNeutralSigned(payload map[string]any, key [32]byte, domain string) (map[string]any, error) {
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return nil, errRelayCapacityNeutral
+	}
+	signed := make(map[string]any, len(payload)+1)
+	for name, value := range payload {
+		signed[name] = value
+	}
+	signed["mac"] = hex.EncodeToString(relayCapacityMAC(key, domain, raw))
+	return signed, nil
+}
+
+func relayCapacityNeutralVerify(record map[string]any, key [32]byte) error {
+	if !relayCapacityFields(record, relayCapacityNeutralResponseFields) {
+		return errRelayCapacityNeutral
+	}
+	provided, err := hex.DecodeString(relayCapacityString(record, "mac"))
+	if err != nil || len(provided) != 32 || !relayCapacityHex(relayCapacityString(record, "mac"), false) {
+		return errRelayCapacityNeutral
+	}
+	payload, err := relayCapacityPayload(record, "mac")
+	if err != nil || !hmac.Equal(provided, relayCapacityMAC(key, relayCapacityNeutralResponseDomain, payload)) {
+		return errRelayCapacityNeutral
+	}
+	return nil
+}
+
+func (client *relayCapacityNeutralClient) exchange(ctx context.Context, payload map[string]any) (map[string]any, error) {
+	if client == nil || client.key == [32]byte{} || ctx == nil || ctx.Err() != nil {
+		return nil, errRelayCapacityNeutral
+	}
+	var requestNonce [32]byte
+	if _, err := rand.Read(requestNonce[:]); err != nil {
+		return nil, errRelayCapacityNeutral
+	}
+	nonce := hex.EncodeToString(requestNonce[:])
+	payload["wireVersion"] = "1"
+	payload["runtimeInstanceID"] = client.runtime
+	payload["sessionNonce"] = client.session
+	payload["requestNonce"] = nonce
+	request, err := relayCapacityNeutralSigned(payload, client.key, relayCapacityNeutralRequestDomain)
+	if err != nil {
+		return nil, err
+	}
+	raw, err := json.Marshal(request)
+	if err != nil || len(raw) == 0 || len(raw) > relayCapacityNeutralFrameLimit {
+		return nil, errRelayCapacityNeutral
+	}
+	call, cancel := context.WithTimeout(ctx, relayCapacityNeutralCallLimit)
+	defer cancel()
+	connection, err := (&net.Dialer{}).DialContext(call, "unix", client.socket)
+	if err != nil {
+		return nil, errRelayCapacityNeutral
+	}
+	defer connection.Close()
+	stopCancellation := context.AfterFunc(call, func() { _ = connection.Close() })
+	defer stopCancellation()
+	deadline, ok := call.Deadline()
+	if !ok || connection.SetDeadline(deadline) != nil {
+		return nil, errRelayCapacityNeutral
+	}
+	frame := binary.BigEndian.AppendUint32(nil, uint32(len(raw)))
+	frame = append(frame, raw...)
+	if written, err := connection.Write(frame); err != nil || written != len(frame) {
+		return nil, errRelayCapacityNeutral
+	}
+	var header [4]byte
+	if _, err := io.ReadFull(connection, header[:]); err != nil {
+		return nil, errRelayCapacityNeutral
+	}
+	length := binary.BigEndian.Uint32(header[:])
+	if length == 0 || length > relayCapacityNeutralFrameLimit {
+		return nil, errRelayCapacityNeutral
+	}
+	responseRaw := make([]byte, length)
+	if _, err := io.ReadFull(connection, responseRaw); err != nil {
+		return nil, errRelayCapacityNeutral
+	}
+	response, err := decodeRelayCapacityRecord(responseRaw)
+	if err != nil || relayCapacityNeutralVerify(response, client.key) != nil ||
+		relayCapacityString(response, "wireVersion") != "1" ||
+		relayCapacityString(response, "runtimeInstanceID") != client.runtime ||
+		relayCapacityString(response, "requestNonce") != nonce {
+		return nil, errRelayCapacityNeutral
+	}
+	return response, nil
+}
+
+func (client *relayCapacityNeutralClient) poll(ctx context.Context) (*relayCapacityCommand, error) {
+	response, err := client.exchange(ctx, map[string]any{
+		"kind": "POLL", "commandRevision": "0", "commandDigest": relayCapacityZeroDigest,
+		"operationID": relayCapacityZeroDigest, "state": "NONE",
+	})
+	if err != nil {
+		return nil, err
+	}
+	kind := relayCapacityString(response, "kind")
+	if kind == "IDLE" {
+		command, ok := response["command"].(map[string]any)
+		if !ok || len(command) != 0 || relayCapacityString(response, "commandRevision") != "0" ||
+			relayCapacityString(response, "commandDigest") != relayCapacityZeroDigest ||
+			relayCapacityString(response, "sessionNonce") != client.session ||
+			relayCapacityString(response, "operationID") != relayCapacityZeroDigest ||
+			relayCapacityString(response, "state") != "NONE" {
+			return nil, errRelayCapacityNeutral
+		}
+		return nil, nil
+	}
+	if kind != "COMMAND" {
+		return nil, errRelayCapacityNeutral
+	}
+	commandRecord, ok := response["command"].(map[string]any)
+	if !ok || relayCapacityString(response, "sessionNonce") != client.session {
+		return nil, errRelayCapacityNeutral
+	}
+	commandRaw, err := json.Marshal(commandRecord)
+	if err != nil {
+		return nil, errRelayCapacityNeutral
+	}
+	command, err := decodeRelayCapacityCommand(commandRaw)
+	if err != nil || relayCapacityString(command.record, "runtimeInstanceID") != client.runtime ||
+		relayCapacityString(command.record, "sessionNonce") != client.session ||
+		relayCapacityString(response, "commandDigest") != command.digest ||
+		relayCapacityString(response, "commandRevision") != relayCapacityString(command.record, "commandRevision") ||
+		relayCapacityString(response, "operationID") != relayCapacityString(command.record, "operationID") ||
+		relayCapacityString(response, "state") != relayCapacityString(command.record, "desiredState") {
+		return nil, errRelayCapacityNeutral
+	}
+	return command, nil
+}
+
+func (client *relayCapacityNeutralClient) acknowledgeDrained(ctx context.Context, command *relayCapacityCommand) error {
+	if command == nil || relayCapacityString(command.record, "desiredState") != "DRAIN" ||
+		relayCapacityString(command.record, "runtimeInstanceID") != client.runtime ||
+		relayCapacityString(command.record, "sessionNonce") != client.session {
+		return errRelayCapacityNeutral
+	}
+	response, err := client.exchange(ctx, map[string]any{
+		"kind": "DRAINED", "commandRevision": relayCapacityString(command.record, "commandRevision"),
+		"commandDigest": command.digest, "operationID": relayCapacityString(command.record, "operationID"),
+		"state": "CLOSED",
+	})
+	if err != nil || relayCapacityString(response, "kind") != "ACCEPTED" ||
+		relayCapacityString(response, "commandRevision") != relayCapacityString(command.record, "commandRevision") ||
+		relayCapacityString(response, "commandDigest") != command.digest ||
+		relayCapacityString(response, "sessionNonce") != client.session ||
+		relayCapacityString(response, "operationID") != relayCapacityString(command.record, "operationID") ||
+		relayCapacityString(response, "state") != "CLOSED" {
+		return errRelayCapacityNeutral
+	}
+	result, ok := response["command"].(map[string]any)
+	if !ok || len(result) != 0 {
+		return errRelayCapacityNeutral
+	}
+	return nil
+}

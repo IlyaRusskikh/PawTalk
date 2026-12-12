@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -40,20 +41,21 @@ func TestManagedRelayLifecycleRetainsDrainUntilNewCommand(t *testing.T) {
 	}
 	first, drainOperation, second := strings.Repeat("1", 64), strings.Repeat("2", 64), strings.Repeat("3", 64)
 	commandDigest := strings.Repeat("f", 64)
+	persist := func(context.Context) error { return nil }
 	if lifecycle.installPrepared(http.NotFoundHandler(), func() {}) ||
 		lifecycle.reopenQualified(t.Context(), fixture.runtime, "", owner) == nil {
 		t.Fatal("managed Relay bypassed its Host OPEN gate")
 	}
-	if err := lifecycle.openManagedQualified(t.Context(), fixture.runtime, "", owner, 1, first, commandDigest); err != nil {
+	if err := lifecycle.openManagedQualified(t.Context(), fixture.runtime, "", owner, 1, first, commandDigest, persist); err != nil {
 		t.Fatalf("initial qualified OPEN: %v", err)
 	}
-	if err := lifecycle.openManagedQualified(t.Context(), fixture.runtime, "", owner, 1, first, commandDigest); err != nil || prepared.Load() != 1 {
+	if err := lifecycle.openManagedQualified(t.Context(), fixture.runtime, "", owner, 1, first, commandDigest, persist); err != nil || prepared.Load() != 1 {
 		t.Fatalf("duplicate OPEN changed owner: %v, preparations %d", err, prepared.Load())
 	}
-	if err := lifecycle.openManagedQualified(t.Context(), fixture.runtime, "", owner, 1, second, commandDigest); err == nil {
+	if err := lifecycle.openManagedQualified(t.Context(), fixture.runtime, "", owner, 1, second, commandDigest, persist); err == nil {
 		t.Fatal("same command revision accepted different operation")
 	}
-	if err := lifecycle.openManagedQualified(t.Context(), fixture.runtime, "", owner, 1, first, strings.Repeat("e", 64)); err == nil {
+	if err := lifecycle.openManagedQualified(t.Context(), fixture.runtime, "", owner, 1, first, strings.Repeat("e", 64), persist); err == nil {
 		t.Fatal("same operation accepted a changed Host command")
 	}
 	request := func(path string) int {
@@ -76,21 +78,21 @@ func TestManagedRelayLifecycleRetainsDrainUntilNewCommand(t *testing.T) {
 	if request("/healthz") != http.StatusNoContent || request(relayMailboxHTTPPath) != http.StatusServiceUnavailable {
 		t.Fatal("Community stopped or Relay admitted traffic during drain")
 	}
-	if err := lifecycle.openManagedQualified(t.Context(), fixture.runtime, "", owner, 3, second, commandDigest); err == nil {
+	if err := lifecycle.openManagedQualified(t.Context(), fixture.runtime, "", owner, 3, second, commandDigest, persist); err == nil {
 		t.Fatal("OPEN raced an unfinished DRAINED acknowledgment")
 	}
 	close(releaseResume)
 	if err := <-drained; err != nil || released.Load() != 1 {
 		t.Fatalf("managed drain = %v, releases %d", err, released.Load())
 	}
-	if err := lifecycle.openManagedQualified(t.Context(), fixture.runtime, "", owner, 1, first, commandDigest); err == nil ||
+	if err := lifecycle.openManagedQualified(t.Context(), fixture.runtime, "", owner, 1, first, commandDigest, persist); err == nil ||
 		lifecycle.publishPreparedAtEpoch(lifecycle.epoch, http.NotFoundHandler(), func() {}) {
 		t.Fatal("stale OPEN or direct publication bypassed DRAINED latch")
 	}
 	if err := lifecycle.drainManaged(t.Context(), 2, drainOperation, commandDigest); err != nil {
 		t.Fatalf("duplicate DRAIN: %v", err)
 	}
-	if err := lifecycle.openManagedQualified(t.Context(), fixture.runtime, "", owner, 3, second, commandDigest); err != nil || prepared.Load() != 2 {
+	if err := lifecycle.openManagedQualified(t.Context(), fixture.runtime, "", owner, 3, second, commandDigest, persist); err != nil || prepared.Load() != 2 {
 		t.Fatalf("new qualified OPEN = %v, preparations %d", err, prepared.Load())
 	}
 	if err := lifecycle.drainManaged(t.Context(), 4, strings.Repeat("4", 64), commandDigest); err != nil || released.Load() != 2 {
@@ -152,9 +154,10 @@ func TestManagedRelayLifecycleDuplicateOpenWaitsWithoutOpeningAdmission(t *testi
 		return newRelayMailboxHTTPHandler(relayDeviceMailbox{gate: fixture.gate}, 1).(*relayMailboxHTTPHandler), func() {}, nil
 	}
 	op := strings.Repeat("a", 64)
+	persist := func(context.Context) error { return nil }
 	first := make(chan error, 1)
 	go func() {
-		first <- lifecycle.openManagedQualified(t.Context(), fixture.runtime, "", owner, 1, op, strings.Repeat("f", 64))
+		first <- lifecycle.openManagedQualified(t.Context(), fixture.runtime, "", owner, 1, op, strings.Repeat("f", 64), persist)
 	}()
 	<-entered
 	response := httptest.NewRecorder()
@@ -164,14 +167,14 @@ func TestManagedRelayLifecycleDuplicateOpenWaitsWithoutOpeningAdmission(t *testi
 	}
 	duplicateCtx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
 	defer cancel()
-	if err := lifecycle.openManagedQualified(duplicateCtx, fixture.runtime, "", owner, 1, op, strings.Repeat("f", 64)); err != context.DeadlineExceeded {
+	if err := lifecycle.openManagedQualified(duplicateCtx, fixture.runtime, "", owner, 1, op, strings.Repeat("f", 64), persist); err != context.DeadlineExceeded {
 		t.Fatalf("duplicate OPEN did not wait for the in-flight command: %v", err)
 	}
 	close(resume)
 	if err := <-first; err != nil {
 		t.Fatalf("first OPEN: %v", err)
 	}
-	if err := lifecycle.openManagedQualified(t.Context(), fixture.runtime, "", owner, 1, op, strings.Repeat("f", 64)); err != nil || preparations.Load() != 1 {
+	if err := lifecycle.openManagedQualified(t.Context(), fixture.runtime, "", owner, 1, op, strings.Repeat("f", 64), persist); err != nil || preparations.Load() != 1 {
 		t.Fatalf("duplicate OPEN: %v, preparations %d", err, preparations.Load())
 	}
 	if err := lifecycle.drainManaged(t.Context(), 2, strings.Repeat("b", 64), strings.Repeat("f", 64)); err != nil {
@@ -192,5 +195,65 @@ func TestManagedRelayLifecycleClosedLatchFencesActiveHandler(t *testing.T) {
 	lifecycle.ServeHTTP(response, httptest.NewRequest(http.MethodGet, relayMailboxHTTPPath, nil))
 	if response.Code != http.StatusServiceUnavailable || admitted.Load() != 0 {
 		t.Fatal("closed Host latch admitted request before instance drain")
+	}
+}
+
+func TestManagedRelayLifecyclePersistsProjectionBeforeAdmission(t *testing.T) {
+	fixture := newProtectedRelayEnrollmentTestFixture(t)
+	lifecycle := newManagedRelayLifecycleHTTP(http.NotFoundHandler())
+	var released, committed atomic.Int32
+	owner := func(_ context.Context, _ *membershipStore, _ string) (*relayMailboxHTTPHandler, func(), error) {
+		return newRelayMailboxHTTPHandler(relayDeviceMailbox{gate: fixture.gate}, 1).(*relayMailboxHTTPHandler),
+			func() { released.Add(1) }, nil
+	}
+	op, commandDigest := strings.Repeat("a", 64), strings.Repeat("f", 64)
+	failed := errors.New("projection commit failed")
+	if err := lifecycle.openManagedQualified(t.Context(), fixture.runtime, "", owner, 1, op, commandDigest,
+		func(context.Context) error { return failed }); !errors.Is(err, failed) {
+		t.Fatalf("failed S commit returned %v", err)
+	}
+	response := httptest.NewRecorder()
+	lifecycle.ServeHTTP(response, httptest.NewRequest(http.MethodGet, relayMailboxHTTPPath, nil))
+	if response.Code != http.StatusServiceUnavailable || released.Load() != 1 || !lifecycle.managedClosed {
+		t.Fatal("failed S commit published Relay or leaked prepared owner")
+	}
+	if err := lifecycle.openManagedQualified(t.Context(), fixture.runtime, "", owner, 1, op, commandDigest,
+		func(context.Context) error {
+			if !lifecycle.managedClosed {
+				t.Error("Relay opened before S commit")
+			}
+			committed.Add(1)
+			return nil
+		}); err != nil || committed.Load() != 1 {
+		t.Fatalf("same-command retry after S failure: %v, commits %d", err, committed.Load())
+	}
+	if err := lifecycle.drainManaged(t.Context(), 2, strings.Repeat("b", 64), strings.Repeat("e", 64)); err != nil || released.Load() != 2 {
+		t.Fatalf("final drain: %v, releases %d", err, released.Load())
+	}
+}
+
+func TestManagedRelayLifecycleDirectCloseRequiresNewHostCommand(t *testing.T) {
+	fixture := newProtectedRelayEnrollmentTestFixture(t)
+	lifecycle := newManagedRelayLifecycleHTTP(http.NotFoundHandler())
+	owner := func(_ context.Context, _ *membershipStore, _ string) (*relayMailboxHTTPHandler, func(), error) {
+		return newRelayMailboxHTTPHandler(relayDeviceMailbox{gate: fixture.gate}, 1).(*relayMailboxHTTPHandler), func() {}, nil
+	}
+	persist := func(context.Context) error { return nil }
+	first, second := strings.Repeat("a", 64), strings.Repeat("b", 64)
+	if err := lifecycle.openManagedQualified(t.Context(), fixture.runtime, "", owner, 1, first, first, persist); err != nil {
+		t.Fatal(err)
+	}
+	// This models a local Host-loss close without a new authenticated command.
+	if err := lifecycle.drain(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := lifecycle.openManagedQualified(t.Context(), fixture.runtime, "", owner, 1, first, first, persist); err == nil {
+		t.Fatal("old OPEN replay bypassed the local Host-loss close")
+	}
+	if err := lifecycle.openManagedQualified(t.Context(), fixture.runtime, "", owner, 2, second, second, persist); err != nil {
+		t.Fatalf("fresh Host command could not reopen after local close: %v", err)
+	}
+	if err := lifecycle.drain(t.Context()); err != nil {
+		t.Fatal(err)
 	}
 }
