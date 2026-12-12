@@ -4,10 +4,15 @@ package relayreauth
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"regexp"
+	"strconv"
+
+	"pawtalk/server/internal/access"
 )
 
 var ErrDenied = errors.New("direct pair reauthorization denied")
@@ -54,6 +59,8 @@ CREATE UNIQUE INDEX main.relay_direct_pair_reauthorizations_pending
 
 var hex64 = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
+const maxSafeJSONInteger int64 = 9007199254740991
+
 // Terms are the immutable operation terms after the enclosing authority
 // transaction has derived and verified them. The digest commits to its full
 // canonical offer, including grants, roster heads, scope, policy and lease.
@@ -92,9 +99,12 @@ func (p Predecessor) valid() bool {
 		hex64.MatchString(p.ConsentDigest) && hex64.MatchString(p.OfferDigest) &&
 		hex64.MatchString(p.FirstGrant) && hex64.MatchString(p.SecondGrant) &&
 		hex64.MatchString(p.FirstRoster) && hex64.MatchString(p.SecondRoster) &&
-		p.FirstProfile != "" && p.FirstDevice != "" && p.SecondProfile != "" &&
-		p.SecondDevice != "" && p.FirstProfile < p.SecondProfile && p.ConsentFence >= 0 &&
-		p.FirstRevision >= 0 && p.SecondRevision >= 0 && p.ExpiresAtMS > 0
+		hex64.MatchString(p.FirstProfile) && hex64.MatchString(p.FirstDevice) &&
+		hex64.MatchString(p.SecondProfile) && hex64.MatchString(p.SecondDevice) &&
+		p.FirstProfile < p.SecondProfile && p.ConsentFence >= 0 && p.ConsentFence <= maxSafeJSONInteger &&
+		p.FirstRevision >= 0 && p.FirstRevision <= maxSafeJSONInteger &&
+		p.SecondRevision >= 0 && p.SecondRevision <= maxSafeJSONInteger &&
+		p.ExpiresAtMS > 0 && p.ExpiresAtMS <= maxSafeJSONInteger
 }
 
 // CapturePredecessor accepts only a live, fully confirmed non-revoked row.
@@ -150,16 +160,44 @@ func CapturePredecessor(ctx context.Context, tx *sql.Tx, p Predecessor, nowMS in
 }
 
 func (t Terms) valid() bool {
-	return hex64.MatchString(t.RelayID) && hex64.MatchString(t.GenerationID) &&
+	if !(hex64.MatchString(t.RelayID) && hex64.MatchString(t.GenerationID) &&
 		hex64.MatchString(t.OperationID) && hex64.MatchString(t.PredecessorDigest) &&
 		hex64.MatchString(t.FirstGrant) && hex64.MatchString(t.SecondGrant) &&
 		hex64.MatchString(t.FirstRoster) && hex64.MatchString(t.SecondRoster) &&
 		hex64.MatchString(t.PolicyDigest) && hex64.MatchString(t.Challenge) &&
-		hex64.MatchString(t.TermsDigest) && t.Scope != "" &&
-		t.FirstProfile != "" && t.FirstDevice != "" &&
-		t.SecondProfile != "" && t.SecondDevice != "" && t.FirstProfile < t.SecondProfile &&
-		t.PredecessorFence >= 0 && t.FirstRevision >= 0 && t.SecondRevision >= 0 &&
-		t.ChallengeExpiresAtMS > 0 && t.LeaseExpiresAtMS > t.ChallengeExpiresAtMS
+		hex64.MatchString(t.TermsDigest) && t.Scope == "direct-text" &&
+		hex64.MatchString(t.FirstProfile) && hex64.MatchString(t.FirstDevice) &&
+		hex64.MatchString(t.SecondProfile) && hex64.MatchString(t.SecondDevice) && t.FirstProfile < t.SecondProfile &&
+		t.PredecessorFence >= 0 && t.PredecessorFence <= maxSafeJSONInteger &&
+		t.FirstRevision >= 0 && t.FirstRevision <= maxSafeJSONInteger &&
+		t.SecondRevision >= 0 && t.SecondRevision <= maxSafeJSONInteger &&
+		t.ChallengeExpiresAtMS > 0 && t.ChallengeExpiresAtMS <= maxSafeJSONInteger &&
+		t.LeaseExpiresAtMS > t.ChallengeExpiresAtMS && t.LeaseExpiresAtMS <= maxSafeJSONInteger) {
+		return false
+	}
+	digest, err := OfferDigest(t)
+	return err == nil && digest == t.TermsDigest
+}
+
+// OfferDigest commits to every transport term in a domain separate from the
+// original consent. Clients verify the same frame before recording an offer.
+// It deliberately excludes local friendship and route preference metadata.
+func OfferDigest(t Terms) (string, error) {
+	frame, err := access.SignatureFrame(
+		"pawtalk-relay-direct-pair-reauthorization-v1", "1",
+		t.RelayID, t.GenerationID, t.OperationID,
+		t.FirstProfile, t.FirstDevice, t.SecondProfile, t.SecondDevice,
+		t.PredecessorDigest, strconv.FormatInt(t.PredecessorFence, 10),
+		strconv.FormatInt(t.FirstRevision, 10), strconv.FormatInt(t.SecondRevision, 10),
+		t.FirstGrant, t.SecondGrant, t.FirstRoster, t.SecondRoster,
+		t.Scope, t.PolicyDigest, t.Challenge,
+		strconv.FormatInt(t.ChallengeExpiresAtMS, 10), strconv.FormatInt(t.LeaseExpiresAtMS, 10),
+	)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(frame)
+	return hex.EncodeToString(sum[:]), nil
 }
 
 // State represents a durable ledger row. A committed result can be historical;

@@ -2,6 +2,7 @@
 
 const { readFriendsReauthPredecessorFromTransaction } = require('./friends-consent-revocations.cjs');
 const { acceptedFriendsEpisode } = require('./friends-accepted-episode.cjs');
+const { relayReauthOfferMatchesLocalTerms } = require('./friends-reauth-offer.cjs');
 
 // EAR-15 qualification state. Nothing in this module grants a route or sends a
 // packet. In particular, a local approval is not the other device's vote.
@@ -137,9 +138,10 @@ async function currentPredecessor(tx, terms, nowMs, pairStore) {
 
 // The caller must separately authenticate the canonical Relay offer, current
 // grants/rosters, selection and predecessor fence before using this evidence.
-async function stageFriendsReauthOperationFromTransaction(tx, { terms: input, nowMs, pairStore }) {
+async function stageFriendsReauthOperationFromTransaction(tx, { terms: input, relayOffer, nowMs, pairStore }) {
   const terms = normalizeTerms(input);
   if (!isTime(nowMs) || nowMs >= terms.challengeExpiresAtMs ||
+      !relayReauthOfferMatchesLocalTerms(relayOffer, terms) ||
       !await currentPredecessor(tx, terms, nowMs, pairStore)) return false;
   const records = await readAll(tx, terms.localProfileId);
   const existing = records.find(record => record.terms.operationId === terms.operationId);

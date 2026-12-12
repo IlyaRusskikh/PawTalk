@@ -10,14 +10,37 @@ import (
 )
 
 func testTerms(id string) Terms {
-	return Terms{
+	terms := Terms{
 		RelayID: h('a'), GenerationID: h('b'), OperationID: id,
-		FirstProfile: "alice", FirstDevice: "a1", SecondProfile: "bob", SecondDevice: "b1",
+		FirstProfile: h('7'), FirstDevice: h('9'), SecondProfile: h('8'), SecondDevice: h('a'),
 		PredecessorDigest: h('c'), PredecessorFence: 5,
 		FirstRevision: 7, SecondRevision: 9,
 		FirstGrant: h('1'), SecondGrant: h('2'), FirstRoster: h('3'), SecondRoster: h('4'),
 		Scope: "direct-text", PolicyDigest: h('5'), Challenge: h('6'),
-		TermsDigest: h('d'), ChallengeExpiresAtMS: 1000, LeaseExpiresAtMS: 2000,
+		ChallengeExpiresAtMS: 1000, LeaseExpiresAtMS: 2000,
+	}
+	terms.TermsDigest, _ = OfferDigest(terms)
+	return terms
+}
+
+func TestOfferDigestCrossLanguageVector(t *testing.T) {
+	terms := testTerms(h('1'))
+	const expected = "244ba371dc17d6b30437544a47e098efa1ecca8bca21b682012e81db2f53682d"
+	if terms.TermsDigest != expected || !terms.valid() {
+		t.Fatalf("canonical offer mismatch: %q", terms.TermsDigest)
+	}
+	for _, mutate := range []func(*Terms){
+		func(t *Terms) { t.Scope = "all-messages" },
+		func(t *Terms) { t.FirstDevice = "not-a-device-id" },
+		func(t *Terms) { t.FirstRevision = maxSafeJSONInteger + 1 },
+		func(t *Terms) { t.ChallengeExpiresAtMS = maxSafeJSONInteger + 1 },
+		func(t *Terms) { t.PolicyDigest = h('f') },
+	} {
+		changed := terms
+		mutate(&changed)
+		if changed.valid() {
+			t.Fatalf("changed offer retained authority: %+v", changed)
+		}
 	}
 }
 
@@ -104,7 +127,7 @@ func TestTwoVotesAndTransactionalRollback(t *testing.T) {
 	capture(t, db, terms)
 	inTx(t, db, func(tx *sql.Tx) error { _, err := Create(ctx, tx, terms, 900, 2, validate); return err })
 	inTx(t, db, func(tx *sql.Tx) error {
-		s, err := Vote(ctx, tx, terms, "bob", "b1", 900, validate, install)
+		s, err := Vote(ctx, tx, terms, terms.SecondProfile, terms.SecondDevice, 900, validate, install)
 		if err != nil {
 			return err
 		}
@@ -118,7 +141,7 @@ func TestTwoVotesAndTransactionalRollback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Vote(ctx, tx, terms, "alice", "a1", 900, validate, install); err != nil {
+	if _, err := Vote(ctx, tx, terms, terms.FirstProfile, terms.FirstDevice, 900, validate, install); err != nil {
 		t.Fatal(err)
 	}
 	if err := tx.Rollback(); err != nil {
@@ -142,7 +165,7 @@ func TestTwoVotesAndTransactionalRollback(t *testing.T) {
 		return nil
 	})
 	inTx(t, db, func(tx *sql.Tx) error {
-		s, err := Vote(ctx, tx, terms, "alice", "a1", 900, validate, install)
+		s, err := Vote(ctx, tx, terms, terms.FirstProfile, terms.FirstDevice, 900, validate, install)
 		if err != nil {
 			return err
 		}
@@ -174,7 +197,7 @@ func TestTwoVotesAndTransactionalRollback(t *testing.T) {
 		if _, err := Create(ctx, tx, changed, 1100, 2, validate); !errors.Is(err, ErrDenied) {
 			t.Fatalf("changed lease retry: %v", err)
 		}
-		if _, err := Vote(ctx, tx, terms, "alice", "a1", 900, validate, install); !errors.Is(err, ErrDenied) {
+		if _, err := Vote(ctx, tx, terms, terms.FirstProfile, terms.FirstDevice, 900, validate, install); !errors.Is(err, ErrDenied) {
 			t.Fatalf("committed vote: %v", err)
 		}
 		return nil
@@ -203,7 +226,7 @@ func TestCompetingPendingAndGenerationCap(t *testing.T) {
 		if _, err := Create(ctx, tx, b, 900, 2, validate); err != nil {
 			return err
 		}
-		if _, err := Vote(ctx, tx, a, "alice", "a1", 900, validate, install); !errors.Is(err, ErrDenied) {
+		if _, err := Vote(ctx, tx, a, a.FirstProfile, a.FirstDevice, 900, validate, install); !errors.Is(err, ErrDenied) {
 			t.Fatalf("invalidated vote: %v", err)
 		}
 		return nil
@@ -220,7 +243,7 @@ func TestExpiryAndInvalidAuthority(t *testing.T) {
 		if _, err := Vote(ctx, tx, a, "mallory", "x", 900, validate, install); !errors.Is(err, ErrDenied) {
 			t.Fatalf("foreign vote: %v", err)
 		}
-		if _, err := Vote(ctx, tx, a, "alice", "a1", 1000, validate, install); !errors.Is(err, ErrDenied) {
+		if _, err := Vote(ctx, tx, a, a.FirstProfile, a.FirstDevice, 1000, validate, install); !errors.Is(err, ErrDenied) {
 			t.Fatalf("expired vote: %v", err)
 		}
 		if err := Expire(ctx, tx, a, 999); !errors.Is(err, ErrDenied) {
