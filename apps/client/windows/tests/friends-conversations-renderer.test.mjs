@@ -7122,12 +7122,13 @@ async function runUnreadDirectoryPagination() {
   const host = document.body.appendChild(document.createElement('div'));
   const root = createRoot(host);
   const reads = [], clears = new Set(), changes = new Set();
+  const opened = [];
   let unreadOnly = false;
   const first = { peerId, alias:'First unread directory result', unread:3, favorite:true };
   const second = { peerId:secondPeer, alias:'Second unread directory result', unread:1 };
   const readFriend = { peerId:'d'.repeat(64), alias:'Already read directory result' };
   const invalid = { peerId:'e'.repeat(64), alias:'Invalid or retired page must stay hidden', unread:7 };
-  const props = { kind:'friends', list:(...args) => deferred(reads, args), onOpen() {},
+  const props = { kind:'friends', list:(...args) => deferred(reads, args), onOpen:peer => opened.push(peer),
     onClear:callback => { clears.add(callback); return () => clears.delete(callback); },
     onChanged:callback => { changes.add(callback); return () => changes.delete(callback); },
     onUnreadOnlyChange:value => { unreadOnly = value; render(); } };
@@ -7153,9 +7154,25 @@ async function runUnreadDirectoryPagination() {
     const refreshed = await request(reads, 3, [null]);
     await until(() => rows().length === 1 && rows()[0] === first.alias,
       'Frequent activity kept the later unread conversation from being published');
+    const refreshingRow = host.querySelector('button[data-friends-conversation]');
+    check(refreshingRow && !refreshingRow.disabled, 'Background refresh disabled the visible conversation');
+    refreshingRow.focus();
+    refreshingRow.click();
+    check(opened.at(-1) === peerId && document.activeElement === refreshingRow,
+      'Background refresh blocked opening the conversation or removed keyboard focus');
     refreshed.resolve(page([first], 'unread-c'));
     await clickControl('Показать ещё');
-    (await request(reads, 4, ['unread-c'])).resolve(page([first, readFriend], 'unread-d'));
+    const pendingPage = await request(reads, 4, ['unread-c']);
+    const firstButton = host.querySelector('button[data-friends-conversation]');
+    check(firstButton && !firstButton.disabled, 'Loading another directory page disabled the visible conversation');
+    firstButton.focus();
+    check(document.activeElement === firstButton, 'The visible conversation lost keyboard focus during page loading');
+    firstButton.click();
+    check(opened.at(-1) === peerId, 'Visible conversation could not open while another page was loading');
+    pendingPage.resolve(page([first, readFriend], 'unread-d'));
+    await delay(0);
+    check(document.activeElement === firstButton && host.querySelector('button[data-friends-conversation]') === firstButton,
+      'Directory continuation did not preserve the focused conversation');
     (await request(reads, 5, ['unread-d'])).resolve(page([invalid], 'unread-c'));
     await until(() => control('Повторить'), 'A cycle in unread continuation did not offer retry');
     check(rows().length === 1 && rows()[0] === first.alias && reads.length === 6,

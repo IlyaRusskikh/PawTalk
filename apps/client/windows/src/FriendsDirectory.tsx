@@ -402,6 +402,7 @@ export function FriendsDirectory({ kind, list, onClear, onChanged, onOpen, selec
         const unreadBadge = countId && <span id={countId} className="friends-directory-unread" role="img"
           aria-label={t('Непрочитанных сообщений: {0}', unread)}>{unread > 99 ? '99+' : unread}</span>;
         if (kind === 'friends' && onOpen) {
+          // Keep loaded conversations usable while a later page or background refresh is pending.
           const preview = 'preview' in row ? row.preview : undefined;
           const date = preview?.atMs === undefined ? undefined : new Date(preview.atMs);
           const timestamp = date && !Number.isNaN(date.getTime()) ? date : undefined;
@@ -409,7 +410,7 @@ export function FriendsDirectory({ kind, list, onClear, onChanged, onOpen, selec
           const bodyId = preview || alias ? id + '-body-' + row.peerId : undefined;
           const description = [bodyId, timeId, favoriteId, countId].filter(Boolean).join(' ') || undefined;
           return <li key={row.peerId}>
-            <Button type="button" className="friends-directory-conversation" disabled={loadingMore}
+            <Button type="button" className="friends-directory-conversation"
               aria-current={selectedPeerId === row.peerId ? 'page' : undefined}
               aria-label={alias ? alias + ', ' + row.peerId : row.peerId}
               aria-describedby={description} data-friends-conversation
