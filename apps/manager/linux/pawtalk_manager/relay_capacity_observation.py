@@ -98,6 +98,10 @@ class CapacityObservationCache:
             return nonce
 
     def observe(self, runtime, session, peer, nonce, value):
+        self.consume(runtime, session, peer, nonce, value)
+
+    def consume(self, runtime, session, peer, nonce, value):
+        """Consume one challenge and return exact request-local evidence and expiry."""
         hex_id(nonce)
         with self._lock:
             now = self.clock()
@@ -114,6 +118,7 @@ class CapacityObservationCache:
                 raise CapacityWireError('Older Server observation cannot replace a newer snapshot')
             self._accepted_seq = original[5]
             self._observed = (runtime, session, peer, now, checked)
+        return deepcopy(checked), original[3] + MAX_AGE
 
     def snapshot(self, runtime, session, peer):
         self.scope()
@@ -166,6 +171,40 @@ class CapacityObservationCache:
         def server_s(command, projection):
             observation = exact(command)
             return observation is not None and observation['s'] == projection
+
+        return live_f, server_c, server_s
+
+    def bound_predicates(self, runtime, session, peer, observation, expiry, current_runtime):
+        """Predicates for one authenticated GET; concurrent observations cannot replace them."""
+        if not callable(current_runtime) or type(expiry) not in (int, float):
+            raise CapacityWireError('Invalid bound Server observation')
+        checked = validate_observation(observation, scope=self.scope())
+
+        def exact(command):
+            now = self.clock()
+            if (command['runtimeInstanceID'] != runtime or command['sessionNonce'] != session
+                    or now < expiry - MAX_AGE or now > expiry
+                    or current_runtime(runtime, session, peer) is not True):
+                return None
+            return checked if current_runtime(runtime, session, peer) is True else None
+
+        def live_f(command, head, candidate_peer):
+            observed = exact(command) if candidate_peer == peer else None
+            return observed is not None and observed['f'] == {
+                'revision': str(head['revision']), 'operation': head['operation'],
+                'digest': head['digest']}
+
+        def server_c(command, revision, digest):
+            observed = exact(command)
+            if observed is None:
+                return False
+            c = observed['c']
+            return ((str(revision), digest) == ('0', ZERO_DIGEST) if c is None else
+                    (c['commandRevision'], c['commandDigest']) == (str(revision), digest))
+
+        def server_s(command, projection):
+            observed = exact(command)
+            return observed is not None and observed['s'] == projection
 
         return live_f, server_c, server_s
 

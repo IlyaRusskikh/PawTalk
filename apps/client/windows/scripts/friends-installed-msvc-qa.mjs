@@ -21,6 +21,7 @@ const sourceHead = run('git', ['rev-parse', 'HEAD']).trim();
 assert.match(sourceHead, /^[a-f0-9]{40}$/);
 const selected = ['apps/client/windows/src', 'apps/client/windows/electron',
   'apps/client/windows/tests',
+  'apps/client/windows/native', 'apps/client/windows/scripts/friends-installed-msvc-qa.mjs',
   'apps/client/windows/assets', 'apps/client/windows/public', 'apps/client/windows/vite.config.ts',
   'shared', 'vite.config.ts', 'package.json', 'THIRD_PARTY_NOTICES.md', 'licenses',
   'LICENSE', 'apps/server/internal/access/catalog.json'];
@@ -36,6 +37,13 @@ const native = {
 for (const file of Object.values(native)) assert.ok((await stat(file)).size > 0, `Missing ${file}`);
 const server = path.join(root, 'resources/server');
 assert.ok((await stat(path.join(server, 'bundled-server.json'))).size > 0);
+const ordinaryResources = path.join(root, 'release/win-unpacked/resources');
+assert.ok((await stat(path.join(root, 'release/win-unpacked/PawTalk.exe'))).size > 0,
+  'ordinary unpacked Client must be built before installed QA');
+assert.ok(!(await lstat(path.join(ordinaryResources, 'pawtalk_hello.node')).catch(error => {
+  if (error.code === 'ENOENT') return null;
+  throw error;
+})), 'ordinary installer unexpectedly includes unqualified Windows Hello');
 await mkdir(project, { recursive: true });
 const archive = path.join(work, 'source.tar');
 run('git', ['archive', '-o', archive, sourceHead, ...selected]);

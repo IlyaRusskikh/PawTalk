@@ -14,7 +14,7 @@ from pawtalk_manager.relay_capacity_observation import (CapacityObservationCache
 from pawtalk_manager.relay_capacity_records import ZERO_DIGEST
 from pawtalk_manager.relay_capacity_records import canonical_bytes, CapacityRecordError
 from pawtalk_manager.relay_capacity_wire import (CapacityWireError,
-    NeutralCapacityWire, OBSERVATION_REQUEST_DOMAIN, REQUEST_DOMAIN,
+    NeutralCapacityWire, OBSERVATION_REQUEST_DOMAIN, QUALIFIED_REQUEST_DOMAIN, REQUEST_DOMAIN,
     RESPONSE_DOMAIN, _read_frame, _signed, _verify_signed, _write_frame,
     command_digest, neutral_capacity_listener)
 
@@ -178,6 +178,13 @@ class CapacityObservationTest(unittest.TestCase):
                 right.close()
 
         self.assertEqual(decode(request), request)
+        qualified = _signed(dict(request, kind='GET_CAPACITY'), KEY,
+                            QUALIFIED_REQUEST_DOMAIN)
+        self.assertEqual(decode(qualified), qualified)
+        present = _signed(dict(qualified, observation=OBSERVATION), KEY,
+                          QUALIFIED_REQUEST_DOMAIN)
+        self.assertLessEqual(len(canonical_bytes(present)), 4096)
+        self.assertEqual(decode(present), present)
         with self.assertRaises((CapacityWireError, CapacityRecordError)):
             decode(dict(request, observation=dict(request['observation'], c={})))
         with self.assertRaises((CapacityWireError, CapacityRecordError)):
@@ -187,6 +194,27 @@ class CapacityObservationTest(unittest.TestCase):
             b'"kind":"OBSERVE","kind":"OBSERVE"', 1)
         with self.assertRaises((CapacityWireError, CapacityRecordError)):
             decode(duplicate)
+
+    def test_bound_get_predicates_ignore_later_cache_replacement_and_expire(self):
+        time = [10.0]
+        peer = (123, 65532, 65532)
+        cache = CapacityObservationCache(lambda: dict(SCOPE), clock=lambda: time[0])
+        stale = dict(OBSERVATION, f=dict(F, digest='f' * 64))
+        nonce = cache.challenge(RUNTIME, SESSION, peer)
+        checked, expiry = cache.consume(RUNTIME, SESSION, peer, nonce, stale)
+        live_f, server_c, server_s = cache.bound_predicates(RUNTIME, SESSION, peer,
+            checked, expiry, lambda r, s, p: (r, s, p) == (RUNTIME, SESSION, peer))
+        nonce = cache.challenge(RUNTIME, SESSION, peer)
+        cache.observe(RUNTIME, SESSION, peer, nonce, OBSERVATION)
+        self.assertEqual(cache.snapshot(RUNTIME, SESSION, peer), OBSERVATION)
+        self.assertFalse(live_f(COMMAND, {'revision': 7, 'operation': F['operation'],
+            'digest': F['digest']}, peer))
+        self.assertTrue(server_c(COMMAND, C['commandRevision'], C['commandDigest']))
+        self.assertTrue(server_s(COMMAND, S))
+        time[0] = 9.9
+        self.assertFalse(server_s(COMMAND, S))
+        time[0] = 15.1
+        self.assertFalse(server_s(COMMAND, S))
 
 
 if __name__ == '__main__':

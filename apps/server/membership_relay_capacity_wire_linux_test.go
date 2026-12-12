@@ -289,33 +289,40 @@ func TestRelayCapacityNeutralGetCapacityRequiresLocalFullF(t *testing.T) {
 const pythonNeutralCapacityProofFixture = `
 import json, os, socket
 from time import monotonic
-from manager_relay_capacity_proof_test import CapacityProofTest, KEY, RUNTIME, SESSION, PROJECT
+from manager_relay_capacity_proof_test import CapacityProofTest, KEY, RUNTIME, SESSION, PROJECT, F
+from pawtalk_manager.relay_capacity_observation import CapacityObservationCache
 from pawtalk_manager.relay_capacity_proof import make_capacity_proof
 from pawtalk_manager.relay_capacity_wire import NeutralCapacityWire, _read_frame, _write_frame
 fixture=CapacityProofTest()
 fixture.setUp()
 fixture.issue()
+scope={name:fixture.command[name] for name in ('hostAuthorityID','authorityEpoch','relayID','relayGeneration')}
+cache=CapacityObservationCache(lambda:scope)
 channel=NeutralCapacityWire(KEY,
  lambda runtime,session,peer: (runtime,session,peer)==(RUNTIME,SESSION,(1234,65532,65532)),
  lambda command: True,
- lambda command,nonce,peer: make_capacity_proof(
+ lambda command,nonce,peer,predicates: make_capacity_proof(
   fixture.store,fixture.anchors,fixture.floor,PROJECT,command,nonce,peer,
-  lambda _c,_p: True,lambda _c,_f,_p: True,
+  lambda _c,_p: True,predicates[0],
   lambda: {'hostAuthorityID':fixture.command['hostAuthorityID'],
            'authorityEpoch':fixture.command['authorityEpoch']},fixture.commands,
-  lambda _c,r,d: (str(r),d)==fixture.server_c,
-  lambda _c,projection: projection==fixture.server_s,
-  clock_ms=lambda:12000))
+  predicates[1],predicates[2],clock_ms=lambda:12000),
+ observation_cache=cache)
 channel.publish(fixture.command)
 listener=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)
 listener.bind(os.environ['CAPACITY_FIXTURE_SOCKET'])
-listener.listen(1)
+listener.listen(2)
 print(json.dumps(fixture.command,sort_keys=True,separators=(',',':')),flush=True)
-connection,_=listener.accept()
-with connection:
- request=_read_frame(connection,monotonic()+5)
- response=channel.exchange(request,(1234,65532,65532))
- _write_frame(connection,response,monotonic()+5)
+for _ in range(2):
+ connection,_=listener.accept()
+ with connection:
+  request=_read_frame(connection,monotonic()+5)
+  try:
+   response=channel.exchange(request,(1234,65532,65532))
+   _write_frame(connection,response,monotonic()+5)
+  except Exception as error:
+   if request['kind'] != 'GET_CAPACITY': raise
+   print('DENIED_NULL',type(error).__name__,str(error),flush=True)
 listener.close()
 fixture.doCleanups()
 `
@@ -343,7 +350,8 @@ func TestRelayCapacityNeutralPythonHostGetCapacity(t *testing.T) {
 	}
 	defer func() { cancel(); _ = process.Wait() }()
 	ready := make(chan string, 1)
-	go func() { line, _ := bufio.NewReader(stdout).ReadString('\n'); ready <- line }()
+	reader := bufio.NewReader(stdout)
+	go func() { line, _ := reader.ReadString('\n'); ready <- line }()
 	var line string
 	select {
 	case line = <-ready:
@@ -365,10 +373,33 @@ func TestRelayCapacityNeutralPythonHostGetCapacity(t *testing.T) {
 		t.Fatal(err)
 	}
 	localF := relayHostAuthorityHead{Revision: 7, Operation: strings.Repeat("6", 64), Digest: strings.Repeat("3", 64)}
-	proof, err := client.getCapacity(t.Context(), command, localF, nil,
-		func() time.Time { return time.UnixMilli(12000) })
-	if err != nil || proof == nil || proof.limits["maxProfiles"] != "50" {
-		t.Fatalf("Python Host proof failed Go verification: %v; %s", err, stderr.String())
+	challenge, err := client.exchange(t.Context(), map[string]any{
+		"kind": "OBSERVE_CHALLENGE", "commandRevision": "0", "commandDigest": relayCapacityZeroDigest,
+		"operationID": relayCapacityZeroDigest, "state": "NONE",
+	})
+	if err != nil || relayCapacityString(challenge, "kind") != "CHALLENGE" {
+		t.Fatalf("Python Host challenge failed: %v; %s", err, stderr.String())
+	}
+	observation := map[string]any{
+		"scope": challenge["observationScope"],
+		"f":     map[string]any{"revision": "7", "operation": localF.Operation, "digest": localF.Digest},
+		"s":     nil, "c": nil,
+	}
+	proof, err := client.getCapacityWithObservation(t.Context(), command, localF, nil,
+		func() time.Time { return time.UnixMilli(12000) },
+		relayCapacityString(challenge, "observationNonce"), observation)
+	if err == nil || proof != nil {
+		t.Fatal("GET accepted missing S/C before witnessed first genesis")
+	}
+	denied := make(chan string, 1)
+	go func() { line, _ := reader.ReadString('\n'); denied <- line }()
+	select {
+	case line = <-denied:
+		if !strings.HasPrefix(line, "DENIED_NULL CapacityWireError First Server projection is not witnessed") {
+			t.Fatalf("Python Host denied for an unexpected reason: %q; %s", line, stderr.String())
+		}
+	case <-ctx.Done():
+		t.Fatalf("Python Host did not acknowledge null S/C denial: %s", stderr.String())
 	}
 }
 

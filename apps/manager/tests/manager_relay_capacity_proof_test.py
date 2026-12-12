@@ -12,11 +12,12 @@ from pawtalk_manager.config import save
 from pawtalk_manager.relay_capacity_anchor import CapacityAnchorJournal
 from pawtalk_manager.relay_capacity_command_journal import CapacityCommandJournal
 from pawtalk_manager.relay_capacity_identity import CapacityHostIdentity
+from pawtalk_manager.relay_capacity_observation import CapacityObservationCache
 from pawtalk_manager.relay_capacity_proof import make_capacity_proof
 from pawtalk_manager.relay_capacity_records import ZERO_DIGEST, canonical_bytes, make_policy, head_digest
 from pawtalk_manager.relay_capacity_store import CapacityQuarantined, CapacityStore
 from pawtalk_manager.relay_capacity_wire import (CapacityWireError, NeutralCapacityWire,
-    REQUEST_DOMAIN, _signed, command_digest)
+    REQUEST_DOMAIN, QUALIFIED_REQUEST_DOMAIN, _signed, command_digest)
 from pawtalk_manager.relay_authority_lineage import AuthorityLineage
 from pawtalk_manager.config import lock
 
@@ -104,6 +105,37 @@ class CapacityProofTest(unittest.TestCase):
                                    lambda _c, projection: projection == self.server_s,
                                    clock_ms=lambda: 12000)
 
+    def confirm(self):
+        state = self.store.read()
+        policy, head = state['policy'], state['head']
+        self.server_s = {'schemaVersion': '1', 'hostAuthorityID': policy['hostAuthorityID'],
+            'authorityEpoch': policy['authorityEpoch'], 'relayID': policy['relayID'],
+            'relayGeneration': policy['relayGeneration'], 'capacityRevision': policy['capacityRevision'],
+            'policyDigest': policy['policyDigest'], 'capacityHeadDigest': head_digest(head)}
+        self.server_c = (self.command['commandRevision'], command_digest(self.command))
+        with lock(self.control / 'operation.lock', timeout=5):
+            self.commands.append_locked('OPEN_CONFIRMED', self.command,
+                self.server_c[0], self.server_c[1],
+                verified_server_c=lambda _c, r, d: (str(r), d) == self.server_c)
+
+    def observed_request(self, channel, nonce, peer=(1234, 65532, 65532)):
+        challenge = channel.exchange(_signed({'wireVersion': '1', 'kind': 'OBSERVE_CHALLENGE',
+            'runtimeInstanceID': RUNTIME, 'requestNonce': 'e' * 63 + nonce[:1],
+            'commandRevision': '0', 'commandDigest': ZERO_DIGEST,
+            'sessionNonce': SESSION, 'operationID': ZERO_DIGEST, 'state': 'NONE'},
+            KEY, REQUEST_DOMAIN), peer)
+        observation = {'scope': challenge['observationScope'],
+            'f': {'revision': str(F['revision']), 'operation': F['operation'], 'digest': F['digest']},
+            's': self.server_s, 'c': None}
+        if self.server_c != ('0', ZERO_DIGEST):
+            observation['c'] = {'commandRevision': self.server_c[0],
+                'commandDigest': self.server_c[1], 'command': self.command}
+        return _signed({'wireVersion': '1', 'kind': 'GET_CAPACITY', 'runtimeInstanceID': RUNTIME,
+            'requestNonce': nonce, 'commandRevision': '2', 'commandDigest': command_digest(self.command),
+            'sessionNonce': SESSION, 'operationID': OPERATION, 'state': 'OPEN',
+            'observationNonce': challenge['observationNonce'], 'observation': observation},
+            KEY, QUALIFIED_REQUEST_DOMAIN)
+
     def test_exact_proof_and_signed_wire(self):
         self.issue()
         proof = self.proof()
@@ -112,20 +144,26 @@ class CapacityProofTest(unittest.TestCase):
         self.assertEqual(proof['currentFHead'], F['digest'])
         self.assertEqual(proof['limits'], LIMITS)
         self.assertEqual(proof['commandDigest'], command_digest(self.command))
+        self.confirm()
+        cache = CapacityObservationCache(lambda: {name: CONTEXT[name] for name in
+            ('hostAuthorityID', 'authorityEpoch', 'relayID', 'relayGeneration')})
         channel = NeutralCapacityWire(KEY, lambda runtime, session, peer:
             (runtime, session, peer) == (RUNTIME, SESSION, (1234, 65532, 65532)),
-            lambda _: True, lambda command, nonce, peer: make_capacity_proof(
+            lambda _: True, lambda command, nonce, peer, predicates: make_capacity_proof(
                 self.store, self.anchors, self.floor, PROJECT, command, nonce, peer,
-                lambda _c, _p: True, lambda _c, _f, _p: True,
+                lambda _c, _p: True, predicates[0],
                 lambda: {'hostAuthorityID': CONTEXT['hostAuthorityID'],
                          'authorityEpoch': CONTEXT['authorityEpoch']}, self.commands,
-                lambda _c, r, d: (str(r), d) == self.server_c,
-                lambda _c, projection: projection == self.server_s,
-                clock_ms=lambda: 12000))
+                predicates[1], predicates[2], clock_ms=lambda: 12000),
+            observation_cache=cache)
         channel.publish(self.command)
-        request = _signed({'wireVersion': '1', 'kind': 'GET_CAPACITY', 'runtimeInstanceID': RUNTIME,
-            'requestNonce': 'b' * 64, 'commandRevision': '2', 'commandDigest': command_digest(self.command),
-            'sessionNonce': SESSION, 'operationID': OPERATION, 'state': 'OPEN'}, KEY, REQUEST_DOMAIN)
+        legacy = _signed({'wireVersion': '1', 'kind': 'GET_CAPACITY', 'runtimeInstanceID': RUNTIME,
+            'requestNonce': 'a' * 64, 'commandRevision': '2',
+            'commandDigest': command_digest(self.command), 'sessionNonce': SESSION,
+            'operationID': OPERATION, 'state': 'OPEN'}, KEY, REQUEST_DOMAIN)
+        with self.assertRaises(CapacityWireError):
+            channel.exchange(legacy, (1234, 65532, 65532))
+        request = self.observed_request(channel, 'b' * 64)
         response = channel.exchange(request, (1234, 65532, 65532))
         self.assertEqual(response['kind'], 'PROOF')
         self.assertEqual(response['command'], {})
@@ -133,6 +171,58 @@ class CapacityProofTest(unittest.TestCase):
         self.assertLessEqual(len(canonical_bytes(response)), 4096)
         with self.assertRaises(CapacityWireError):
             channel.exchange(request, (1234, 65532, 65532))
+        channel.authorize_open = lambda _: False
+        with self.assertRaises(CapacityWireError):
+            channel.exchange(self.observed_request(channel, 'c' * 64), (1234, 65532, 65532))
+
+    def test_first_genesis_observation_cannot_get_capacity_proof(self):
+        self.issue()
+        peer = (1234, 65532, 65532)
+        calls = []
+        cache = CapacityObservationCache(lambda: {name: CONTEXT[name] for name in
+            ('hostAuthorityID', 'authorityEpoch', 'relayID', 'relayGeneration')})
+        channel = NeutralCapacityWire(KEY,
+            lambda runtime, session, actual: (runtime, session, actual) == (RUNTIME, SESSION, peer),
+            lambda _: True, lambda *args: calls.append(args), observation_cache=cache)
+        channel.publish(self.command)
+        request = self.observed_request(channel, 'f' * 64, peer)
+        with self.assertRaisesRegex(CapacityWireError, 'projection is not witnessed'):
+            channel.exchange(request, peer)
+        self.assertEqual(calls, [])
+        self.assertIsNone(cache.snapshot(RUNTIME, SESSION, peer)['s'])
+        with self.assertRaises(CapacityWireError):
+            channel.exchange(request, peer)
+
+    def test_first_genesis_rejects_filled_unwitnessed_server_projection(self):
+        self.issue()
+        state = self.store.read()
+        policy = state['policy']
+        self.server_s = {'schemaVersion': '1', 'hostAuthorityID': policy['hostAuthorityID'],
+            'authorityEpoch': policy['authorityEpoch'], 'relayID': policy['relayID'],
+            'relayGeneration': policy['relayGeneration'], 'capacityRevision': policy['capacityRevision'],
+            'policyDigest': policy['policyDigest'], 'capacityHeadDigest': head_digest(state['head'])}
+        self.server_c = (self.command['commandRevision'], command_digest(self.command))
+        peer = (1234, 65532, 65532)
+        cache = CapacityObservationCache(lambda: {name: CONTEXT[name] for name in
+            ('hostAuthorityID', 'authorityEpoch', 'relayID', 'relayGeneration')})
+        reached_proof = []
+
+        def produce(command, nonce, actual, predicates):
+            reached_proof.append(True)
+            return make_capacity_proof(self.store, self.anchors, self.floor, PROJECT,
+                command, nonce, actual, lambda _c, _p: True, predicates[0],
+                lambda: {'hostAuthorityID': CONTEXT['hostAuthorityID'],
+                         'authorityEpoch': CONTEXT['authorityEpoch']}, self.commands,
+                predicates[1], predicates[2], clock_ms=lambda: 12000)
+
+        channel = NeutralCapacityWire(KEY,
+            lambda runtime, session, actual: (runtime, session, actual) == (RUNTIME, SESSION, peer),
+            lambda _: True, produce, observation_cache=cache)
+        channel.publish(self.command)
+        with self.assertRaises(CapacityQuarantined):
+            channel.exchange(self.observed_request(channel, 'd' * 64, peer), peer)
+        self.assertEqual(reached_proof, [True])
+        self.assertEqual(self.commands.read()[-1]['phase'], 'OPEN_INTENT')
 
     def test_fail_closed_on_host_server_and_journal_divergence(self):
         self.issue()
@@ -163,6 +253,7 @@ class CapacityProofTest(unittest.TestCase):
 
     def test_partial_host_commit_and_missing_anchor_rejected(self):
         self.issue()
+        self.confirm()
         self.anchors.path.write_bytes(b'')
         with self.assertRaises(CapacityQuarantined):
             self.proof()
@@ -287,14 +378,13 @@ class CapacityProofTest(unittest.TestCase):
         channel = None
         action = ['aba']
 
-        def produce(command, nonce, peer):
+        def produce(command, nonce, peer, predicates):
             proof = make_capacity_proof(self.store, self.anchors, self.floor, PROJECT,
                 command, nonce, peer, lambda _c, _p: True,
-                lambda _c, _f, _p: True,
+                predicates[0],
                 lambda: {'hostAuthorityID': CONTEXT['hostAuthorityID'],
                          'authorityEpoch': CONTEXT['authorityEpoch']}, self.commands,
-                lambda _c, r, d: (str(r), d) == self.server_c,
-                lambda _c, projection: projection == self.server_s,
+                predicates[1], predicates[2],
                 clock_ms=lambda: 12000)
             if action[0] == 'aba':
                 channel.clear(command)
@@ -303,14 +393,15 @@ class CapacityProofTest(unittest.TestCase):
                 live_runtime[0] = False
             return proof
 
+        cache = CapacityObservationCache(lambda: {name: CONTEXT[name] for name in
+            ('hostAuthorityID', 'authorityEpoch', 'relayID', 'relayGeneration')})
         channel = NeutralCapacityWire(KEY, lambda r, s, p: live_runtime[0] and
-            (r, s, p) == (RUNTIME, SESSION, (1234, 65532, 65532)), lambda _: True, produce)
+            (r, s, p) == (RUNTIME, SESSION, (1234, 65532, 65532)), lambda _: True, produce,
+            observation_cache=cache)
         channel.publish(self.command)
 
         def request(nonce):
-            return _signed({'wireVersion': '1', 'kind': 'GET_CAPACITY', 'runtimeInstanceID': RUNTIME,
-                'requestNonce': nonce, 'commandRevision': '2', 'commandDigest': command_digest(self.command),
-                'sessionNonce': SESSION, 'operationID': OPERATION, 'state': 'OPEN'}, KEY, REQUEST_DOMAIN)
+            return self.observed_request(channel, nonce)
 
         with self.assertRaises(CapacityWireError):
             channel.exchange(request('c' * 64), (1234, 65532, 65532))

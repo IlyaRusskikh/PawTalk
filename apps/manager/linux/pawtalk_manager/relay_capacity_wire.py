@@ -28,6 +28,7 @@ COMMAND_DOMAIN = 'pawtalk/relay-capacity/command/v1'
 REQUEST_DOMAIN = 'pawtalk/relay-capacity/control-request/v1'
 RESPONSE_DOMAIN = 'pawtalk/relay-capacity/control-response/v1'
 OBSERVATION_REQUEST_DOMAIN = 'pawtalk/relay-capacity/observation-request/v1'
+QUALIFIED_REQUEST_DOMAIN = 'pawtalk/relay-capacity/qualified-request/v1'
 SERVER_MOUNT = '/run/pawtalk/relay-capacity'
 MAX_FRAME = 4096
 MAX_COMMAND = 4096
@@ -43,6 +44,7 @@ _REQUEST_KEYS = frozenset({'wireVersion', 'kind', 'runtimeInstanceID', 'requestN
 _RESPONSE_KEYS = _REQUEST_KEYS | {'command'}
 _PROOF_RESPONSE_KEYS = _RESPONSE_KEYS | {'proof'}
 _OBSERVATION_REQUEST_KEYS = _REQUEST_KEYS | {'observationNonce', 'observation'}
+_QUALIFIED_REQUEST_KEYS = _OBSERVATION_REQUEST_KEYS
 _CHALLENGE_RESPONSE_KEYS = _RESPONSE_KEYS | {'observationNonce', 'observationScope'}
 _EMPTY = {'commandRevision': '0', 'commandDigest': ZERO_DIGEST,
           'operationID': ZERO_DIGEST}
@@ -92,7 +94,7 @@ def _verify_signed(value, key, domain, fields):
 
 
 def _decode_nullable_observation(raw):
-    """Allow JSON null only at OBSERVE.observation.s/c for first S genesis.
+    """Allow JSON null only at observed S/C for first S genesis.
 
     The common Host record decoder remains string-only. This narrow exception
     preserves exact canonical bytes and duplicate-key rejection before HMAC.
@@ -104,8 +106,8 @@ def _decode_nullable_observation(raw):
     except (UnicodeError, json.JSONDecodeError, TypeError) as error:
         raise CapacityWireError('Invalid observation JSON') from error
     _check_exact(value, _OBSERVATION_REQUEST_KEYS)
-    if value['kind'] != 'OBSERVE':
-        raise CapacityWireError('Nullable values are restricted to OBSERVE')
+    if value['kind'] not in ('OBSERVE', 'GET_CAPACITY'):
+        raise CapacityWireError('Nullable values are restricted to observed requests')
     observed = value['observation']
     _check_exact(observed, {'scope', 'f', 's', 'c'})
     if (observed['s'] is not None or observed['c'] is not None):
@@ -258,9 +260,12 @@ class NeutralCapacityWire:
         if type(request) is not dict:
             raise CapacityWireError('Invalid capacity request')
         observation_kind = request.get('kind') in ('OBSERVE_CHALLENGE', 'OBSERVE')
+        kind = request.get('kind')
         _verify_signed(request, self.key,
-            OBSERVATION_REQUEST_DOMAIN if request.get('kind') == 'OBSERVE' else REQUEST_DOMAIN,
-            _OBSERVATION_REQUEST_KEYS if request.get('kind') == 'OBSERVE' else _REQUEST_KEYS)
+            OBSERVATION_REQUEST_DOMAIN if kind == 'OBSERVE' else
+            QUALIFIED_REQUEST_DOMAIN if kind == 'GET_CAPACITY' else REQUEST_DOMAIN,
+            _OBSERVATION_REQUEST_KEYS if kind == 'OBSERVE' else
+            _QUALIFIED_REQUEST_KEYS if kind == 'GET_CAPACITY' else _REQUEST_KEYS)
         if observation_kind:
             return self._exchange_observation(request, peer)
         if request['wireVersion'] != '1' or request['kind'] not in ('POLL', 'DRAINED', 'GET_CAPACITY'):
@@ -272,13 +277,14 @@ class NeutralCapacityWire:
             raise CapacityWireError('Stale or foreign Community runtime')
         with self._condition:
             observed = self._command
-        if (request['kind'] in ('POLL', 'GET_CAPACITY') and observed is not None
+        if (request['kind'] == 'POLL' and observed is not None
                 and observed['runtimeInstanceID'] == runtime and observed['desiredState'] == 'OPEN'
                 and self.authorize_open(observed) is not True):
             raise CapacityWireError('Current Host capacity authority is unavailable')
         proof = None
         if request['kind'] == 'GET_CAPACITY':
-            if (self.proof_provider is None or observed is None or observed['desiredState'] != 'OPEN'
+            if (self.proof_provider is None or self.observation_cache is None
+                    or observed is None or observed['desiredState'] != 'OPEN'
                     or observed['runtimeInstanceID'] != runtime or request['state'] != 'OPEN'
                     or request['commandRevision'] != observed['commandRevision']
                     or request['commandDigest'] != command_digest(observed)
@@ -292,7 +298,21 @@ class NeutralCapacityWire:
                 self._recent.append(nonce)
                 if len(self._recent) > 4096:
                     self._seen.remove(self._recent.popleft())
-            proof = self.proof_provider(observed, nonce, peer)
+            checked, expiry = self.observation_cache.consume(runtime,
+                request['sessionNonce'], peer, request['observationNonce'],
+                request['observation'])
+            if checked['s'] is None or checked['c'] is None:
+                # First S genesis needs a separate durable Host witness. A
+                # diagnostic OBSERVE may report absence; GET cannot mint a
+                # capacity proof from that absence.
+                raise CapacityWireError('First Server projection is not witnessed')
+            # Keep the independent OPEN gate. Its cached view cannot replace
+            # the request-local F/S/C predicates used by the locked proof.
+            if self.authorize_open(observed) is not True:
+                raise CapacityWireError('Current Host capacity authority is unavailable')
+            predicates = self.observation_cache.bound_predicates(runtime,
+                request['sessionNonce'], peer, checked, expiry, self.current_runtime)
+            proof = self.proof_provider(observed, nonce, peer, predicates)
             if (type(proof) is not dict or proof.get('requestNonce') != nonce
                     or proof.get('commandDigest') != command_digest(observed)
                     or proof.get('kind') != 'CAPACITY_PROOF'):

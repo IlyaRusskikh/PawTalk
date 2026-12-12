@@ -232,10 +232,10 @@ class CapacityCoordinator:
         from .relay_capacity_wire import command_digest
         return command_digest(command)
 
-    def proof_provider(self, command, nonce, peer):
-        if peer != self.peer:
-            raise CapacityWireError('Foreign capacity proof peer')
+    def proof_provider(self, command, nonce, peer, predicates):
+        if (peer != self.peer or type(predicates) is not tuple or len(predicates) != 3
+                or not all(callable(predicate) for predicate in predicates)):
+            raise CapacityWireError('Unqualified capacity proof peer or observation')
         return make_capacity_proof(self.store, self.anchors, self.floor, self.project,
-            command, nonce, peer, self.current_runtime, self.verified_live_server_f,
-            self.host_identity, self.commands, self.verified_server_c,
-            self.verified_server_s)
+            command, nonce, peer, self.current_runtime, predicates[0],
+            self.host_identity, self.commands, predicates[1], predicates[2])

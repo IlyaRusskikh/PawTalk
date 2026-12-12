@@ -3,12 +3,73 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"strconv"
+	"time"
 
 	"pawtalk/server/internal/relaypolicy"
 )
+
+// relayCapacityObservedHost is the only neutral-client composition that sends
+// a fresh exact Server snapshot with each capacity proof request. Its store and
+// scope are fixed at construction; no ordinary startup caller constructs it.
+type relayCapacityObservedHost struct {
+	client *relayCapacityNeutralClient
+	store  *membershipStore
+	scope  relaypolicy.FriendCodeScope
+}
+
+func newRelayCapacityObservedHost(client *relayCapacityNeutralClient, store *membershipStore,
+	scope relaypolicy.FriendCodeScope) (*relayCapacityObservedHost, error) {
+	if client == nil || store == nil || store.db == nil ||
+		!validHexID(scope.RelayID, 64) || !validHexID(scope.GenerationID, 64) {
+		return nil, errRelayCapacityNeutral
+	}
+	return &relayCapacityObservedHost{client: client, store: store, scope: scope}, nil
+}
+
+func (host *relayCapacityObservedHost) poll(ctx context.Context) (*relayCapacityCommand, error) {
+	if host == nil {
+		return nil, errRelayCapacityNeutral
+	}
+	return host.client.poll(ctx)
+}
+
+func (host *relayCapacityObservedHost) acknowledgeDrained(ctx context.Context, command *relayCapacityCommand) error {
+	if host == nil {
+		return errRelayCapacityNeutral
+	}
+	return host.client.acknowledgeDrained(ctx, command)
+}
+
+func (host *relayCapacityObservedHost) getCapacity(ctx context.Context, command *relayCapacityCommand,
+	localF relayHostAuthorityHead, priorProjection []byte, clock func() time.Time) (*relayCapacityProofContent, error) {
+	if host == nil || host.client == nil || host.store == nil || len(priorProjection) == 0 {
+		// The first S genesis requires a separate Host-witnessed initializer.
+		return nil, errRelayCapacityNeutral
+	}
+	nonce, observation, err := host.client.currentObservation(ctx, host.store, host.scope)
+	if err != nil {
+		return nil, err
+	}
+	f := observation["f"].(map[string]any)
+	if f["revision"] != strconv.FormatInt(localF.Revision, 10) ||
+		f["operation"] != localF.Operation || f["digest"] != localF.Digest {
+		return nil, errRelayCapacityNeutral
+	}
+	observedS, ok := observation["s"].(map[string]any)
+	if !ok || observation["c"] == nil {
+		return nil, errRelayCapacityNeutral
+	}
+	rawS, err := json.Marshal(observedS)
+	if err != nil || !bytes.Equal(rawS, priorProjection) {
+		return nil, errRelayCapacityNeutral
+	}
+	return host.client.getCapacityWithObservation(ctx, command, localF, priorProjection, clock, nonce, observation)
+}
 
 // readRelayCapacityObservation reads exact F and S/C in one SQLite snapshot.
 // A missing S row is represented explicitly; the Host decides whether its
@@ -55,16 +116,16 @@ func readRelayCapacityObservation(ctx context.Context, store *membershipStore,
 		"operation": f.Operation, "digest": f.Digest}, "s": s, "c": c}, nil
 }
 
-// observeCurrent sends a read-only exact snapshot to a process-pinned Host.
+// currentObservation reads a fresh Server snapshot after a Host challenge.
 // The Host must issue one fresh challenge for this runtime/session and check
 // its own durable C phase. Before first S, Server has no independently stored
 // Host authority ID/epoch; the signed challenge is only a scope tag that Host
 // must compare to its current installed identity. This RAM observation cannot
 // authorize OPEN or prove that Server state remains frozen after this call.
-func (client *relayCapacityNeutralClient) observeCurrent(ctx context.Context, store *membershipStore,
-	scope relaypolicy.FriendCodeScope) error {
+func (client *relayCapacityNeutralClient) currentObservation(ctx context.Context, store *membershipStore,
+	scope relaypolicy.FriendCodeScope) (string, map[string]any, error) {
 	if client == nil || ctx == nil || ctx.Err() != nil {
-		return errRelayCapacityNeutral
+		return "", nil, errRelayCapacityNeutral
 	}
 	base := map[string]any{"commandRevision": "0", "commandDigest": relayCapacityZeroDigest,
 		"operationID": relayCapacityZeroDigest, "state": "NONE"}
@@ -80,10 +141,10 @@ func (client *relayCapacityNeutralClient) observeCurrent(ctx context.Context, st
 		relayCapacityString(challenge, "operationID") != relayCapacityZeroDigest ||
 		relayCapacityString(challenge, "state") != "NONE" ||
 		!relayCapacityHex(relayCapacityString(challenge, "observationNonce"), false) {
-		return errRelayCapacityNeutral
+		return "", nil, errRelayCapacityNeutral
 	}
 	if empty, ok := challenge["command"].(map[string]any); !ok || len(empty) != 0 {
-		return errRelayCapacityNeutral
+		return "", nil, errRelayCapacityNeutral
 	}
 	observedScope, ok := challenge["observationScope"].(map[string]any)
 	if !ok || !relayCapacityFields(observedScope, []string{"hostAuthorityID", "authorityEpoch", "relayID", "relayGeneration"}) ||
@@ -91,21 +152,32 @@ func (client *relayCapacityNeutralClient) observeCurrent(ctx context.Context, st
 		!relayCapacityHex(relayCapacityString(observedScope, "authorityEpoch"), false) ||
 		relayCapacityString(observedScope, "relayID") != scope.RelayID ||
 		relayCapacityString(observedScope, "relayGeneration") != scope.GenerationID {
-		return errRelayCapacityNeutral
+		return "", nil, errRelayCapacityNeutral
 	}
 	observation, err := readRelayCapacityObservation(ctx, store, scope)
 	if err != nil {
-		return err
+		return "", nil, err
 	}
 	if stored, ok := observation["s"].(map[string]any); ok {
 		for _, field := range []string{"hostAuthorityID", "authorityEpoch", "relayID", "relayGeneration"} {
 			if stored[field] != observedScope[field] {
-				return errRelayCapacityNeutral
+				return "", nil, errRelayCapacityNeutral
 			}
 		}
 	}
 	observation["scope"] = observedScope
-	request := map[string]any{"kind": "OBSERVE", "observationNonce": challenge["observationNonce"],
+	return relayCapacityString(challenge, "observationNonce"), observation, nil
+}
+
+func (client *relayCapacityNeutralClient) observeCurrent(ctx context.Context, store *membershipStore,
+	scope relaypolicy.FriendCodeScope) error {
+	nonce, observation, err := client.currentObservation(ctx, store, scope)
+	if err != nil {
+		return err
+	}
+	base := map[string]any{"commandRevision": "0", "commandDigest": relayCapacityZeroDigest,
+		"operationID": relayCapacityZeroDigest, "state": "NONE"}
+	request := map[string]any{"kind": "OBSERVE", "observationNonce": nonce,
 		"observation": observation}
 	for key, value := range base {
 		request[key] = value

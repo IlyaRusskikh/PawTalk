@@ -9,6 +9,8 @@ import tls from 'node:tls';
 import https from 'node:https';
 const profile = await mkdtemp(path.join(os.tmpdir(), 'pawtalk-packaged-'));
 const packagedServer = path.resolve(process.env.PAWTALK_PACKAGED_DIR || 'release/win-unpacked','resources/server');
+assert.ok(!(await readdir(path.dirname(packagedServer))).includes('pawtalk_hello.node'),
+  'ordinary installer must not activate unqualified Windows Hello');
 const receipt = JSON.parse(await readFile(path.join(packagedServer,'bundled-server.json'),'utf8'));
 const definition = await serverDefinition();
 for (const field of ['schema','source','version','livekitVersion','goVersion','sourceSha256']) assert.equal(receipt[field],definition[field],'packaged shared server source: '+field);

@@ -136,7 +136,9 @@ class CapacityCoordinatorTest(unittest.TestCase):
         # The proof callback is still gated by independent Host identity.
         self.host_identity.path.unlink()
         with self.assertRaises((ValueError, CapacityUnavailable)):
-            self.coordinator.proof_provider(opened, 'e' * 64, PEER)
+            self.coordinator.proof_provider(opened, 'e' * 64, PEER,
+                (self.coordinator.verified_live_server_f,
+                 self.coordinator.verified_server_c, self.coordinator.verified_server_s))
 
     def test_torn_policy_retry_and_ram_command_restart_stays_closed(self):
         original = self.store._append
