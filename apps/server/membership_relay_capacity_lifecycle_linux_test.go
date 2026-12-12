@@ -1,0 +1,216 @@
+//go:build linux
+
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+)
+
+type relayCapacityLifecycleTestHost struct {
+	commands []*relayCapacityCommand
+	index    int
+	proof    map[string]any
+	before   func(int)
+	acks     int
+}
+
+func (host *relayCapacityLifecycleTestHost) poll(context.Context) (*relayCapacityCommand, error) {
+	if host.before != nil {
+		host.before(host.index)
+	}
+	if host.index >= len(host.commands) {
+		return nil, errors.New("Host lost")
+	}
+	command := host.commands[host.index]
+	host.index++
+	return command, nil
+}
+
+func (host *relayCapacityLifecycleTestHost) getCapacity(_ context.Context, command *relayCapacityCommand,
+	localF relayHostAuthorityHead, _ []byte, _ func() time.Time) (*relayCapacityProofContent, error) {
+	proof := make(map[string]any, len(host.proof))
+	for key, value := range host.proof {
+		proof[key] = value
+	}
+	proof["commandRevision"] = command.record["commandRevision"]
+	proof["operationID"] = command.record["operationID"]
+	proof["commandDigest"] = command.digest
+	proof["currentFRevision"] = "1"
+	proof["currentFOperation"] = localF.Operation
+	proof["currentFHead"] = localF.Digest
+	return &relayCapacityProofContent{record: proof, limits: proof["limits"].(map[string]any)}, nil
+}
+
+func (host *relayCapacityLifecycleTestHost) acknowledgeDrained(_ context.Context, command *relayCapacityCommand) error {
+	if relayCapacityString(command.record, "desiredState") != "DRAIN" {
+		return errRelayCapacityLifecycle
+	}
+	host.acks++
+	return nil
+}
+
+func TestRelayCapacityManagedDriverCommunityContinuityAndHostLoss(t *testing.T) {
+	fixture := newProtectedRelayEnrollmentTestFixture(t)
+	store := fixture.runtime.store
+	if _, err := store.db.ExecContext(t.Context(), `PRAGMA journal_mode=WAL`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.ExecContext(t.Context(), `PRAGMA synchronous=FULL`); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.createRelayCapacityProjectionTable(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	project := fixture.scope
+	policyDigest, capacityHead := strings.Repeat("a", 64), strings.Repeat("b", 64)
+	base := map[string]any{
+		"wireVersion": "1", "commandRevision": "1", "operationID": strings.Repeat("c", 64),
+		"desiredState": "OPEN", "hostAuthorityID": strings.Repeat("d", 64),
+		"authorityEpoch": strings.Repeat("e", 64), "hostAuthorityHead": fixture.initial.Digest,
+		"relayID": project.RelayID, "relayGeneration": project.GenerationID,
+		"capacityRevision": "1", "policyDigest": policyDigest,
+		"runtimeInstanceID": strings.Repeat("f", 64), "sessionNonce": strings.Repeat("1", 64),
+	}
+	projection := map[string]any{"schemaVersion": "1", "hostAuthorityID": base["hostAuthorityID"],
+		"authorityEpoch": base["authorityEpoch"], "relayID": project.RelayID,
+		"relayGeneration": project.GenerationID, "capacityRevision": "1", "policyDigest": policyDigest,
+		"capacityHeadDigest": capacityHead}
+	projectionRaw, _ := json.Marshal(projection)
+	baseRaw, _ := json.Marshal(base)
+	if err := store.commitRelayCapacityProjection(t.Context(), projectionRaw, baseRaw, nil); err != nil {
+		t.Fatalf("seed independently authorized S genesis: %v", err)
+	}
+	makeCommand := func(revision, operation, action string) *relayCapacityCommand {
+		copy := make(map[string]any, len(base))
+		for key, value := range base {
+			copy[key] = value
+		}
+		copy["commandRevision"], copy["operationID"], copy["desiredState"] = revision, strings.Repeat(operation, 64), action
+		raw, _ := json.Marshal(copy)
+		command, err := decodeRelayCapacityCommand(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return command
+	}
+	community := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })
+	lifecycle := newManagedRelayLifecycleHTTP(community)
+	request := func(path string) int {
+		response := httptest.NewRecorder()
+		lifecycle.ServeHTTP(response, httptest.NewRequest(http.MethodGet, path, nil))
+		return response.Code
+	}
+	host := &relayCapacityLifecycleTestHost{commands: []*relayCapacityCommand{
+		makeCommand("2", "2", "OPEN"), makeCommand("2", "2", "OPEN"),
+		makeCommand("3", "3", "DRAIN"), makeCommand("3", "3", "DRAIN"), makeCommand("4", "4", "OPEN"),
+		makeCommand("4", "4", "OPEN"),
+	}, proof: map[string]any{
+		"hostAuthorityID": base["hostAuthorityID"], "authorityEpoch": base["authorityEpoch"],
+		"relayID": project.RelayID, "relayGeneration": project.GenerationID,
+		"capacityRevision": "1", "policyDigest": policyDigest, "capacityHeadDigest": capacityHead,
+		"limits": map[string]any{"maxProfiles": "50", "maxConnections": "25",
+			"maxAttachmentBytes": "2000000000", "maxQueuedBytes": "128000000", "messageTTLMs": "1209600000"},
+	}}
+	host.before = func(index int) {
+		if request("/healthz") != http.StatusNoContent {
+			t.Error("Community stopped during Relay lifecycle")
+		}
+		if index == 1 || index == 2 || index == 5 || index == 6 {
+			lifecycle.mu.Lock()
+			opened := lifecycle.active != nil && !lifecycle.managedClosed
+			lifecycle.mu.Unlock()
+			if !opened {
+				t.Error("exact repeated OPEN did not retain the qualified Relay")
+			}
+		}
+		if (index == 3 || index == 4) && (request(relayMailboxHTTPPath) != http.StatusServiceUnavailable || host.acks != index-2) {
+			t.Error("DRAIN did not close Relay before Host acknowledgment")
+		}
+	}
+	preparations := 0
+	driver := &relayCapacityManagedDriver{
+		host: host, lifecycle: lifecycle, runtime: fixture.runtime, store: store, scope: project,
+		clock: time.Now,
+		readF: func(context.Context) (relayHostAuthorityHead, error) { return fixture.initial, nil },
+		qualify: func(_ context.Context, _ *relayCapacityCommand, _ *relayCapacityProofContent,
+			_ relayHostAuthorityHead) error {
+			return nil
+		},
+		ownerForSnapshot: func(snapshot relayCapacitySnapshot) (standaloneRelayOwner, error) {
+			preparations++
+			if snapshot.relayID != project.RelayID || snapshot.generation != project.GenerationID {
+				return nil, errRelayCapacityLifecycle
+			}
+			return func(_ context.Context, writer *membershipStore, _ string) (*relayMailboxHTTPHandler, func(), error) {
+				if writer != store {
+					return nil, nil, errRelayCapacityLifecycle
+				}
+				handler := newRelayMailboxHTTPHandler(relayDeviceMailbox{gate: fixture.gate}, 1).(*relayMailboxHTTPHandler)
+				return handler, func() {}, nil
+			}, nil
+		},
+	}
+	if err := driver.run(t.Context(), time.Millisecond); err == nil || err.Error() != "Host lost" {
+		t.Fatalf("Host loss did not terminate managed driver: %v", err)
+	}
+	if request("/healthz") != http.StatusNoContent || request(relayMailboxHTTPPath) != http.StatusServiceUnavailable {
+		t.Fatal("Host loss did not preserve Community and close Relay")
+	}
+	stored, err := store.readRelayCapacityProjection(t.Context())
+	if err != nil || stored.revision != 4 || host.acks != 2 || preparations != 2 {
+		t.Fatalf("S/C and DRAIN order: revision=%d acks=%d preparations=%d error=%v",
+			stored.revision, host.acks, preparations, err)
+	}
+	changedF := fixture.initial
+	changedF.Digest = strings.Repeat("9", 64)
+	next := makeCommand("5", "5", "OPEN")
+	nextRaw, _ := json.Marshal(next.record)
+	if err := store.commitRelayCapacityProjectionWithFullF(t.Context(), stored.projection, nextRaw,
+		stored.projection, project, changedF); err == nil {
+		t.Fatal("S/C commit accepted a changed full F")
+	}
+	unchanged, err := store.readRelayCapacityProjection(t.Context())
+	if err != nil || unchanged.revision != 4 {
+		t.Fatalf("failed full F check changed durable C: %d, %v", unchanged.revision, err)
+	}
+}
+
+func TestRelayCapacityManagedDriverIdleClosesRelayOnly(t *testing.T) {
+	fixture := newProtectedRelayEnrollmentTestFixture(t)
+	community := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })
+	lifecycle := newManagedRelayLifecycleHTTP(community)
+	lifecycle.mu.Lock()
+	lifecycle.active = &relayLifecycleInstance{handler: http.NotFoundHandler(), release: func() {},
+		drained: make(chan struct{}), released: make(chan struct{})}
+	lifecycle.managedClosed = false
+	lifecycle.managedRevision = 2
+	lifecycle.managedAction = "OPEN"
+	lifecycle.mu.Unlock()
+	host := &relayCapacityLifecycleTestHost{commands: []*relayCapacityCommand{nil}}
+	driver := &relayCapacityManagedDriver{host: host, lifecycle: lifecycle, runtime: fixture.runtime,
+		store: fixture.runtime.store, scope: fixture.scope, clock: time.Now,
+		readF: func(context.Context) (relayHostAuthorityHead, error) { return fixture.initial, nil },
+		qualify: func(context.Context, *relayCapacityCommand, *relayCapacityProofContent, relayHostAuthorityHead) error {
+			return nil
+		},
+		ownerForSnapshot: func(relayCapacitySnapshot) (standaloneRelayOwner, error) { return nil, nil },
+	}
+	if err := driver.step(t.Context()); err != nil {
+		t.Fatalf("Host IDLE failed to close Relay: %v", err)
+	}
+	for path, expected := range map[string]int{"/healthz": http.StatusNoContent,
+		relayMailboxHTTPPath: http.StatusServiceUnavailable} {
+		response := httptest.NewRecorder()
+		lifecycle.ServeHTTP(response, httptest.NewRequest(http.MethodGet, path, nil))
+		if response.Code != expected {
+			t.Fatalf("%s after IDLE = %d, want %d", path, response.Code, expected)
+		}
+	}
+}

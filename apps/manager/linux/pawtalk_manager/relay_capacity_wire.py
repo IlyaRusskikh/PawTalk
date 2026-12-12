@@ -159,11 +159,12 @@ class NeutralCapacityWire:
             if self._command is not None:
                 if self._command != command:
                     raise CapacityWireError('Another capacity command is pending')
-                return
+                return self._epoch
             self._command = dict(command)
             self._epoch += 1
             self._drained = False
             self._condition.notify_all()
+            return self._epoch
 
     def clear(self, command):
         command_bytes(command)
@@ -175,20 +176,41 @@ class NeutralCapacityWire:
             self._drained = False
             self._condition.notify_all()
 
-    def wait_drained(self, command, timeout=MAX_DRAIN_SECONDS):
+    def wait_drained(self, command, timeout=MAX_DRAIN_SECONDS, *, ticket=None):
         """Wait outside Manager operation.lock; revalidate authority after return."""
         command_bytes(command)
         if type(timeout) not in (int, float) or not 0 < timeout <= MAX_DRAIN_SECONDS:
             raise CapacityWireError('Invalid capacity drain deadline')
         deadline = monotonic() + timeout
         with self._condition:
-            epoch = self._epoch
+            epoch = self._epoch if ticket is None else ticket
             while self._epoch == epoch and self._command == command and not self._drained:
                 remaining = deadline - monotonic()
                 if remaining <= 0:
                     return False
                 self._condition.wait(remaining)
             return self._epoch == epoch and self._command == command and self._drained
+
+    def is_drained(self, command, ticket):
+        """Nonblocking exact RAM ACK check for an outer Host operation fence."""
+        command_bytes(command)
+        with self._condition:
+            return self._epoch == ticket and self._command == command and self._drained
+
+    @contextmanager
+    def drained_lease(self, command, ticket):
+        """Pin one ACK occurrence while Host durably writes A→P→M→H.
+
+        The caller already owns operation.lock. `publish`, `clear` and ACK
+        cannot change this mailbox until the lease exits. Callbacks used by
+        the Host write must be nonblocking and must not enter this mailbox or
+        wait for Server IPC. The ACK wait itself occurs before this lease.
+        """
+        command_bytes(command)
+        with self._condition:
+            if self._epoch != ticket or self._command != command or not self._drained:
+                raise CapacityWireError('Exact drained command occurrence was lost')
+            yield lambda: self._epoch == ticket and self._command == command and self._drained
 
     def exchange(self, request, peer):
         """Process one authenticated exchange after SO_PEERCRED pinning."""

@@ -6,6 +6,8 @@ import (
 	"database/sql"
 	"errors"
 	"strconv"
+
+	"pawtalk/server/internal/relaypolicy"
 )
 
 // This isolated EAR-23 SQLite ledger has no startup or Relay-admission caller.
@@ -125,6 +127,28 @@ func (s *membershipStore) readRelayCapacityProjection(ctx context.Context) (rela
 // itself authenticate Host proof or open Relay. An exact duplicate returns a
 // distinct already-committed result after CAS, never a new OPEN permission.
 func (s *membershipStore) commitRelayCapacityProjection(ctx context.Context, rawProjection, rawCommand, expectedProjection []byte) error {
+	return s.commitRelayCapacityProjectionChecked(ctx, rawProjection, rawCommand, expectedProjection, nil, relayHostAuthorityHead{})
+}
+
+// The managed OPEN path compares the exact full local F and S/C inside one
+// SQLite writer transaction. A previous read of F before the Host exchange is
+// insufficient because another authority writer may commit before this CAS.
+func (s *membershipStore) commitRelayCapacityProjectionWithFullF(ctx context.Context,
+	rawProjection, rawCommand, expectedProjection []byte, scope relaypolicy.FriendCodeScope,
+	expectedF relayHostAuthorityHead) error {
+	if s == nil || s.db == nil || !expectedF.valid() {
+		return errRelayCapacityProjection
+	}
+	authority := relayAuthorityDatabase{db: s.db, scope: scope, maxRows: relayStartupMaxAuthorityRows}
+	if !authority.valid() {
+		return errRelayCapacityProjection
+	}
+	return s.commitRelayCapacityProjectionChecked(ctx, rawProjection, rawCommand, expectedProjection, &authority, expectedF)
+}
+
+func (s *membershipStore) commitRelayCapacityProjectionChecked(ctx context.Context,
+	rawProjection, rawCommand, expectedProjection []byte, authority *relayAuthorityDatabase,
+	expectedF relayHostAuthorityHead) error {
 	if s == nil || !relayCapacityProjectionSQLiteReady(ctx, s.db) {
 		return errRelayCapacityProjection
 	}
@@ -141,6 +165,12 @@ func (s *membershipStore) commitRelayCapacityProjection(ctx context.Context, raw
 		return errors.Join(errRelayCapacityProjection, err)
 	}
 	defer tx.Rollback()
+	if authority != nil {
+		currentF, err := authority.current(ctx, tx)
+		if err != nil || currentF != expectedF {
+			return errRelayCapacityProjection
+		}
+	}
 	current, exists, err := readRelayCapacityProjectionTx(ctx, tx)
 	if err != nil {
 		return err

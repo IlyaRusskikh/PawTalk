@@ -1,0 +1,165 @@
+"""Isolated EAR-23 Host capacity transition coordinator; no production caller.
+
+One Host operation lock covers A→P→M→H. The authenticated DRAINED wait is
+outside it. C commands are RAM-only in this prototype: a Host restart loses
+the command and leaves Relay closed; durable exact-C recovery is a production
+gate. The caller must supply independent, durable Host identity and pinned
+preobserved runtime/Server-F predicates. This module does not create them.
+"""
+
+from .config import lock
+from .controller import RelayRecoveryAuthority
+from .relay_capacity_anchor import CapacityAnchorJournal, verify_anchor
+from .relay_capacity_proof import make_capacity_proof
+from .relay_capacity_records import (ZERO_DIGEST, decimal, head_digest, hex_id,
+                                     make_policy, validate_limits)
+from .relay_capacity_store import CapacityQuarantined, CapacityStore, CapacityUnavailable
+from .relay_capacity_wire import (CapacityWireError, NeutralCapacityWire,
+                                  command_bytes)
+
+
+class CapacityCoordinator:
+    """Explicit, fail-closed prototype over a single live Manager process."""
+
+    def __init__(self, floor, store, anchors, wire, project, peer, host_identity,
+                 current_runtime, verified_live_server_f):
+        if (not isinstance(floor, RelayRecoveryAuthority) or not isinstance(store, CapacityStore)
+                or not isinstance(anchors, CapacityAnchorJournal)
+                or not isinstance(wire, NeutralCapacityWire) or floor.directory != store.control_root
+                or anchors.control_root != store.control_root
+                or store.witness_root != store.control_root.parent / 'pawtalk-relay-capacity-witness'
+                or not isinstance(project, str) or not project
+                or type(peer) is not tuple or len(peer) != 3
+                or not all(type(item) is int and item > 0 for item in peer)
+                or not all(callable(item) for item in
+                           (host_identity, current_runtime, verified_live_server_f))):
+            raise CapacityWireError('Unqualified Host capacity coordinator')
+        self.floor, self.store, self.anchors, self.wire = floor, store, anchors, wire
+        self.project, self.peer = project, peer
+        self.host_identity = host_identity
+        self.current_runtime = current_runtime
+        self.verified_live_server_f = verified_live_server_f
+
+    def _identity_locked(self):
+        identity = self.host_identity()
+        if (type(identity) is not dict or identity.keys() != {'hostAuthorityID', 'authorityEpoch'}):
+            raise CapacityUnavailable('Independent Host identity is unavailable')
+        for value in identity.values():
+            hex_id(value)
+        return identity
+
+    def _floor_locked(self, relay_id, generation):
+        record = self.floor._read(self.project, generation, require_artifact=True, relay_id=relay_id)
+        authority = record['authority']
+        if (authority['pending'] is not None or authority.get('genesisAvailable') is True
+                or authority.get('quarantined') or 'reset' in authority
+                or not self.floor._lineage_available()):
+            raise CapacityQuarantined('Core Host authority is not clean and witnessed')
+        return authority['committed']
+
+    def _planned_locked(self, relay_id, generation, limits, expected_revision, operation_id,
+                        command_revision, runtime, session):
+        identity = self._identity_locked()
+        current_f = self._floor_locked(relay_id, generation)
+        context = {**identity, 'authorityAnchor': current_f['digest'],
+                   'relayID': relay_id, 'relayGeneration': generation,
+                   'minimumRelayCapacityProtocol': '1'}
+        state = self.store._state_locked(context)
+        anchors = self.anchors._read_locked()
+        if state['status'] == 'ready' and state['revision'] == expected_revision + 1:
+            previous = state['policy']['previousHeadDigest']
+        elif state['revision'] == expected_revision:
+            previous = head_digest(state['head']) if state['head'] else ZERO_DIGEST
+        else:
+            raise CapacityQuarantined('Stale or incomplete capacity policy')
+        policy = make_policy(context, limits, str(expected_revision + 1), previous,
+                             operation_id, self.store.key)
+        if state['status'] not in ('ready', 'empty') and state['policy'] != policy:
+            raise CapacityQuarantined('Pending capacity intent differs from requested change')
+        if state['status'] == 'ready' and state['revision'] == expected_revision + 1 and state['policy'] != policy:
+            raise CapacityQuarantined('Committed capacity policy differs from retry')
+        if anchors:
+            last = anchors[-1]
+            if len(anchors) not in (expected_revision, expected_revision + 1):
+                raise CapacityQuarantined('Capacity F anchor revision diverged')
+            if len(anchors) == expected_revision + 1:
+                verify_anchor(last, self.store.key, policy)
+            else:
+                prior = state['head']
+                if prior is None or last['capacityRevision'] != str(expected_revision):
+                    raise CapacityQuarantined('Prior capacity F anchor is missing')
+                self.floor.lineage.prove_ancestor(
+                    {'revision': decimal(last['anchorFRevision'], positive=True),
+                     'operation': last['anchorFOperation'], 'digest': last['anchorFHead']},
+                    current_f, project=self.project, relay_id=relay_id, generation=generation)
+        elif expected_revision != 0:
+            raise CapacityQuarantined('Current capacity F anchor was lost')
+        command = {'wireVersion': '1', 'commandRevision': str(command_revision),
+                   'operationID': operation_id, 'desiredState': 'DRAIN',
+                   'hostAuthorityID': identity['hostAuthorityID'],
+                   'authorityEpoch': identity['authorityEpoch'],
+                   'hostAuthorityHead': current_f['digest'], 'relayID': relay_id,
+                   'relayGeneration': generation, 'capacityRevision': str(expected_revision + 1),
+                   'policyDigest': policy['policyDigest'], 'runtimeInstanceID': runtime,
+                   'sessionNonce': session}
+        command_bytes(command)
+        if (self.current_runtime(command, self.peer) is not True
+                or self.verified_live_server_f(command, current_f, self.peer) is not True):
+            raise CapacityUnavailable('Current Server runtime or F head is unverified')
+        return context, current_f, policy, command
+
+    def apply_after_drain(self, relay_id, generation, limits, expected_revision,
+                          operation_id, open_operation_id, command_revision,
+                          runtime, session, *, timeout=120):
+        """Return exact OPEN C, or leave Relay closed on every failure.
+
+        The caller must separately authenticate and persist command high-water
+        on Server. No OPEN is automatic after a Host process restart.
+        """
+        limits = validate_limits(limits)
+        for value in (relay_id, generation, operation_id, open_operation_id, runtime, session):
+            hex_id(value)
+        if (open_operation_id == operation_id or type(expected_revision) is not int
+                or not 0 <= expected_revision < 2**53 - 1 or type(command_revision) is not int
+                or not 1 <= command_revision < 2**53 - 1):
+            raise CapacityWireError('Invalid capacity operation revision')
+        with lock(self.store.control_root / 'operation.lock', timeout=5):
+            context, current_f, policy, drain = self._planned_locked(
+                relay_id, generation, limits, expected_revision, operation_id,
+                command_revision, runtime, session)
+        ticket = self.wire.publish(drain)
+        if not self.wire.wait_drained(drain, timeout=timeout, ticket=ticket):
+            raise CapacityUnavailable('Exact Relay DRAINED acknowledgement is unavailable')
+        with lock(self.store.control_root / 'operation.lock', timeout=5):
+            repeated_context, repeated_f, repeated_policy, repeated_drain = self._planned_locked(
+                relay_id, generation, limits, expected_revision, operation_id,
+                command_revision, runtime, session)
+            if (repeated_context != context or repeated_f != current_f
+                    or repeated_policy != policy or repeated_drain != drain
+                    or not self.wire.is_drained(drain, ticket)):
+                raise CapacityQuarantined('Host or Relay changed after DRAINED')
+            with self.wire.drained_lease(drain, ticket) as still_drained:
+                # The live-F predicate was checked immediately above. It must
+                # be a pure preobserved check; the lease forbids mailbox or
+                # Server IPC reentry during durable Host writes.
+                self.anchors.append_before_policy_locked(policy, current_f,
+                    lambda head: head == current_f and self.verified_live_server_f(drain, head, self.peer))
+                result = self.store.commit_after_drain_locked(context, limits, expected_revision,
+                    operation_id, still_drained)
+                if result['status'] != 'ready' or result['policy'] != policy:
+                    raise CapacityQuarantined('Capacity policy did not commit exactly')
+        self.wire.clear(drain)
+        opened = dict(drain, commandRevision=str(command_revision + 1),
+                      operationID=open_operation_id, desiredState='OPEN')
+        command_bytes(opened)
+        # Host authority may have changed since releasing operation.lock.
+        # The wire's OPEN predicate and GET proof must independently recheck.
+        self.wire.publish(opened)
+        return opened
+
+    def proof_provider(self, command, nonce, peer):
+        if peer != self.peer:
+            raise CapacityWireError('Foreign capacity proof peer')
+        return make_capacity_proof(self.store, self.anchors, self.floor, self.project,
+            command, nonce, peer, self.current_runtime, self.verified_live_server_f,
+            self.host_identity)

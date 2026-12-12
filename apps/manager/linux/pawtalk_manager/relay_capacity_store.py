@@ -275,39 +275,47 @@ class CapacityStore:
         if not callable(verify_drained):
             raise CapacityRecordError('Verified Relay drain is required')
         with lock(self.control_root / 'operation.lock', timeout=5):
-            state = self._state_locked(context)
-            current = state['revision']
-            if state['head'] is not None and any(state['head'][name] != context[name] for name in
-                                                 ('hostAuthorityID', 'authorityEpoch', 'relayID', 'relayGeneration')):
-                raise CapacityQuarantined('Candidate belongs to another Host authority lineage')
-            if state['status'] == 'ready' and current == expected_revision + 1:
-                predecessor = state['policy']['previousHeadDigest']
-            elif current == expected_revision:
-                predecessor = head_digest(state['head']) if state['head'] else ZERO_DIGEST
-            else:
-                raise CapacityQuarantined('Stale or conflicting capacity revision')
-            proposed = make_policy(context, limits, str(expected_revision + 1), predecessor, operation_id, self.key)
-            if state['status'] == 'ready' and current == expected_revision + 1:
-                if state['policy'] != proposed:
-                    raise CapacityQuarantined('Operation ID or candidate differs from committed policy')
-                return state
-            if state['status'] != 'ready' and state['status'] != 'empty':
-                if state['policy'] != proposed:
-                    raise CapacityQuarantined('Pending capacity intent differs from retry')
-            if verify_drained() is not True:
-                raise CapacityUnavailable('Current Relay drain is not verified')
-            if state['status'] in ('ready', 'empty'):
-                self._append('policy', proposed)
-            head = make_head(context, proposed, self.key)
-            if state['status'] != 'pending-head':
-                prior = state['witness']
-                witness = make_witness(proposed, head, witness_digest(prior) if prior else ZERO_DIGEST, self.key)
-                self._append('witness', witness)
-            else:
-                if state['witness']['capacityHeadDigest'] != head_digest(head):
-                    raise CapacityQuarantined('Pending witness pins another Host head')
-            self._append('head', head)
-            result = self._state_locked(context)
-            if result['status'] != 'ready':
-                raise CapacityQuarantined('Capacity commit did not reach a consistent head')
-            return result
+            return self.commit_after_drain_locked(context, limits, expected_revision, operation_id, verify_drained)
+
+    def commit_after_drain_locked(self, context, limits, expected_revision, operation_id, verify_drained):
+        """Private primitive; caller already owns the Host operation.lock."""
+        _require_linux()
+        context, limits = validate_context(context), validate_limits(limits)
+        hex_id(operation_id)
+        if (type(expected_revision) is not int or not 0 <= expected_revision < 2**53 - 1
+                or not callable(verify_drained)):
+            raise CapacityRecordError('Invalid locked capacity transition')
+        state = self._state_locked(context)
+        current = state['revision']
+        if state['head'] is not None and any(state['head'][name] != context[name] for name in
+                                             ('hostAuthorityID', 'authorityEpoch', 'relayID', 'relayGeneration')):
+            raise CapacityQuarantined('Candidate belongs to another Host authority lineage')
+        if state['status'] == 'ready' and current == expected_revision + 1:
+            predecessor = state['policy']['previousHeadDigest']
+        elif current == expected_revision:
+            predecessor = head_digest(state['head']) if state['head'] else ZERO_DIGEST
+        else:
+            raise CapacityQuarantined('Stale or conflicting capacity revision')
+        proposed = make_policy(context, limits, str(expected_revision + 1), predecessor, operation_id, self.key)
+        if state['status'] == 'ready' and current == expected_revision + 1:
+            if state['policy'] != proposed:
+                raise CapacityQuarantined('Operation ID or candidate differs from committed policy')
+            return state
+        if state['status'] not in ('ready', 'empty') and state['policy'] != proposed:
+            raise CapacityQuarantined('Pending capacity intent differs from retry')
+        if verify_drained() is not True:
+            raise CapacityUnavailable('Current Relay drain is not verified')
+        if state['status'] in ('ready', 'empty'):
+            self._append('policy', proposed)
+        head = make_head(context, proposed, self.key)
+        if state['status'] != 'pending-head':
+            prior = state['witness']
+            witness = make_witness(proposed, head, witness_digest(prior) if prior else ZERO_DIGEST, self.key)
+            self._append('witness', witness)
+        elif state['witness']['capacityHeadDigest'] != head_digest(head):
+            raise CapacityQuarantined('Pending witness pins another Host head')
+        self._append('head', head)
+        result = self._state_locked(context)
+        if result['status'] != 'ready':
+            raise CapacityQuarantined('Capacity commit did not reach a consistent head')
+        return result

@@ -17,16 +17,18 @@ from .relay_capacity_wire import CapacityWireError, command_bytes, command_diges
 
 
 def make_capacity_proof(store, anchors, floor, project, command, request_nonce, peer,
-                        current_runtime, verified_live_server_f, *, clock_ms=None):
+                        current_runtime, verified_live_server_f, host_identity, *, clock_ms=None):
     """Produce one bounded exact proof after checking current Host state.
 
-    Both predicates are nonblocking checks of preobserved, exact Compose
-    process/session and live Server F evidence. Neither may perform Server IPC
-    or wait for Server while operation.lock is held. Both receive the peer.
+    All predicates are nonblocking checks of independently sourced Host
+    identity, preobserved exact Compose process/session and live Server F.
+    None may perform Server IPC or wait while operation.lock is held.
     """
     if (not isinstance(store, CapacityStore) or not isinstance(anchors, CapacityAnchorJournal)
             or store.control_root != anchors.control_root or floor.directory != store.control_root
+            or store.witness_root != store.control_root.parent / 'pawtalk-relay-capacity-witness'
             or not callable(current_runtime) or not callable(verified_live_server_f)
+            or not callable(host_identity)
             or not isinstance(project, str) or not project):
         raise CapacityWireError('Unqualified capacity proof source')
     command_bytes(command)
@@ -34,6 +36,10 @@ def make_capacity_proof(store, anchors, floor, project, command, request_nonce, 
     if command['desiredState'] != 'OPEN':
         raise CapacityWireError('Capacity proof requires an OPEN command')
     with lock(store.control_root / 'operation.lock', timeout=5):
+        identity = host_identity()
+        if (type(identity) is not dict or identity.keys() != {'hostAuthorityID', 'authorityEpoch'}
+                or any(identity[name] != command[name] or not hex_id(identity[name]) for name in identity)):
+            raise CapacityWireError('Independent Host authority identity is unavailable')
         if current_runtime(command, peer) is not True:
             raise CapacityWireError('Stale Community runtime')
         floor_record = floor._read(project, command['relayGeneration'], require_artifact=True,
@@ -86,6 +92,7 @@ def make_capacity_proof(store, anchors, floor, project, command, request_nonce, 
         if len(canonical_bytes(proof)) > 4096:
             raise CapacityWireError('Capacity proof exceeds content limit')
         if (current_runtime(command, peer) is not True
-                or verified_live_server_f(command, current_f, peer) is not True):
+                or verified_live_server_f(command, current_f, peer) is not True
+                or host_identity() != identity):
             raise CapacityWireError('Community runtime or Server F changed during proof')
         return proof

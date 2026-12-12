@@ -297,7 +297,9 @@ channel=NeutralCapacityWire(KEY,
  lambda command: True,
  lambda command,nonce,peer: make_capacity_proof(
   fixture.store,fixture.anchors,fixture.floor,PROJECT,command,nonce,peer,
-  lambda _c,_p: True,lambda _c,_f,_p: True,clock_ms=lambda:12000))
+  lambda _c,_p: True,lambda _c,_f,_p: True,
+  lambda: {'hostAuthorityID':fixture.command['hostAuthorityID'],
+           'authorityEpoch':fixture.command['authorityEpoch']},clock_ms=lambda:12000))
 channel.publish(fixture.command)
 listener=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)
 listener.bind(os.environ['CAPACITY_FIXTURE_SOCKET'])

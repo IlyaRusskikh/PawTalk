@@ -57,7 +57,7 @@ class CapacityProofTest(unittest.TestCase):
         temporary = TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         root = Path(temporary.name)
-        self.control, witness = root / 'manager', root / 'witness'
+        self.control, witness = root / 'manager', root / 'pawtalk-relay-capacity-witness'
         self.control.mkdir(mode=0o700)
         witness.mkdir(mode=0o700)
         self.store = CapacityStore.initialize(self.control, witness)
@@ -82,6 +82,8 @@ class CapacityProofTest(unittest.TestCase):
         return make_capacity_proof(self.store, self.anchors, self.floor, PROJECT, self.command,
                                    'a' * 64, (1234, 65532, 65532), lambda _c, _p: self.current,
                                    lambda _c, _f, _p: self.live,
+                                   lambda: {'hostAuthorityID': CONTEXT['hostAuthorityID'],
+                                            'authorityEpoch': CONTEXT['authorityEpoch']},
                                    clock_ms=lambda: 12000)
 
     def test_exact_proof_and_signed_wire(self):
@@ -96,7 +98,9 @@ class CapacityProofTest(unittest.TestCase):
             (runtime, session, peer) == (RUNTIME, SESSION, (1234, 65532, 65532)),
             lambda _: True, lambda command, nonce, peer: make_capacity_proof(
                 self.store, self.anchors, self.floor, PROJECT, command, nonce, peer,
-                lambda _c, _p: True, lambda _c, _f, _p: True, clock_ms=lambda: 12000))
+                lambda _c, _p: True, lambda _c, _f, _p: True,
+                lambda: {'hostAuthorityID': CONTEXT['hostAuthorityID'],
+                         'authorityEpoch': CONTEXT['authorityEpoch']}, clock_ms=lambda: 12000))
         channel.publish(self.command)
         request = _signed({'wireVersion': '1', 'kind': 'GET_CAPACITY', 'runtimeInstanceID': RUNTIME,
             'requestNonce': 'b' * 64, 'commandRevision': '2', 'commandDigest': command_digest(self.command),
@@ -166,7 +170,7 @@ class CapacityProofTest(unittest.TestCase):
                                    {'compose': {image_digest: 2}, 'windows': {windows_digest: 2}}))
             floor = manager.relay_recovery
             floor.provision(CONTEXT['relayGeneration'], 2, F, relay_id=CONTEXT['relayID'])
-            witness = root / 'host-witness'
+            witness = manager.directory.parent / 'pawtalk-relay-capacity-witness'
             witness.mkdir(mode=0o700)
             store = CapacityStore.initialize(manager.directory, witness)
             anchors = CapacityAnchorJournal.initialize(manager.directory, store.key)
@@ -178,7 +182,9 @@ class CapacityProofTest(unittest.TestCase):
             def prove():
                 return make_capacity_proof(store, anchors, floor, PROJECT, command, 'a' * 64,
                     (1234, 65532, 65532), lambda _c, _p: True,
-                    lambda _c, _f, _p: True, clock_ms=lambda: 12000)
+                    lambda _c, _f, _p: True,
+                    lambda: {'hostAuthorityID': CONTEXT['hostAuthorityID'],
+                             'authorityEpoch': CONTEXT['authorityEpoch']}, clock_ms=lambda: 12000)
 
             self.assertEqual(prove()['anchorFHead'], F['digest'])
             changed = json.loads(floor.path.read_text())
@@ -199,7 +205,9 @@ class CapacityProofTest(unittest.TestCase):
         def produce(command, nonce, peer):
             proof = make_capacity_proof(self.store, self.anchors, self.floor, PROJECT,
                 command, nonce, peer, lambda _c, _p: True,
-                lambda _c, _f, _p: True, clock_ms=lambda: 12000)
+                lambda _c, _f, _p: True,
+                lambda: {'hostAuthorityID': CONTEXT['hostAuthorityID'],
+                         'authorityEpoch': CONTEXT['authorityEpoch']}, clock_ms=lambda: 12000)
             if action[0] == 'aba':
                 channel.clear(command)
                 channel.publish(command)

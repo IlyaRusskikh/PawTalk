@@ -158,25 +158,31 @@ class CapacityAnchorJournal:
         if not callable(verify_current_f):
             raise CapacityRecordError('Current core F verification is required')
         with lock(self.control_root / 'operation.lock', timeout=5):
-            records = self._read_locked()
-            revision = decimal(policy['capacityRevision'])
-            previous = (records[-2]['anchorDigest'] if len(records) > 1 else ZERO_DIGEST) if revision == len(records) else (
-                records[-1]['anchorDigest'] if records else ZERO_DIGEST)
-            proposed = make_anchor(policy, full_f_head, previous, self.key)
-            if verify_current_f(full_f_head) is not True:
-                raise CapacityUnavailable('Core F head is no longer exact')
-            if revision == len(records):
-                if records[-1] != proposed:
-                    raise CapacityQuarantined('Full F anchor retry changed exact intent')
-                return proposed
-            if revision != len(records) + 1:
-                raise CapacityQuarantined('Full F anchor revision is not adjacent')
-            frame = _frame('anchor', proposed, self.key)
-            descriptor = _open_file(self.path, os.O_WRONLY | os.O_APPEND)
-            try:
-                if os.write(descriptor, frame) != len(frame):
-                    raise CapacityUnavailable('Short full F anchor journal write')
-                os.fsync(descriptor)
-            finally:
-                os.close(descriptor)
+            return self.append_before_policy_locked(policy, full_f_head, verify_current_f)
+
+    def append_before_policy_locked(self, policy, full_f_head, verify_current_f):
+        """Private primitive; caller already owns the Host operation.lock."""
+        if not callable(verify_current_f):
+            raise CapacityRecordError('Current core F verification is required')
+        records = self._read_locked()
+        revision = decimal(policy['capacityRevision'])
+        previous = (records[-2]['anchorDigest'] if len(records) > 1 else ZERO_DIGEST) if revision == len(records) else (
+            records[-1]['anchorDigest'] if records else ZERO_DIGEST)
+        proposed = make_anchor(policy, full_f_head, previous, self.key)
+        if verify_current_f(full_f_head) is not True:
+            raise CapacityUnavailable('Core F head is no longer exact')
+        if revision == len(records):
+            if records[-1] != proposed:
+                raise CapacityQuarantined('Full F anchor retry changed exact intent')
             return proposed
+        if revision != len(records) + 1:
+            raise CapacityQuarantined('Full F anchor revision is not adjacent')
+        frame = _frame('anchor', proposed, self.key)
+        descriptor = _open_file(self.path, os.O_WRONLY | os.O_APPEND)
+        try:
+            if os.write(descriptor, frame) != len(frame):
+                raise CapacityUnavailable('Short full F anchor journal write')
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+        return proposed

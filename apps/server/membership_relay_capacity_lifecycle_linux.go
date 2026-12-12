@@ -1,0 +1,243 @@
+//go:build linux
+
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"reflect"
+	"time"
+
+	"pawtalk/server/internal/relaypolicy"
+)
+
+// This driver has no startup caller. A future installer must qualify the Host
+// runtime, P/H/M/F lineage, aggregate quotas, and initial S before supplying
+// these callbacks. Its neutral transport key is not the Host record MAC key.
+var errRelayCapacityLifecycle = errors.New("managed Relay capacity lifecycle is not qualified")
+
+type relayCapacityManagedHost interface {
+	poll(context.Context) (*relayCapacityCommand, error)
+	getCapacity(context.Context, *relayCapacityCommand, relayHostAuthorityHead, []byte, func() time.Time) (*relayCapacityProofContent, error)
+	acknowledgeDrained(context.Context, *relayCapacityCommand) error
+}
+
+type relayCapacityManagedDriver struct {
+	host             relayCapacityManagedHost
+	lifecycle        *relayLifecycleHTTP
+	runtime          *protectedRuntime
+	store            *membershipStore
+	scope            relaypolicy.FriendCodeScope
+	roomDir          string
+	clock            func() time.Time
+	readF            func(context.Context) (relayHostAuthorityHead, error)
+	qualify          func(context.Context, *relayCapacityCommand, *relayCapacityProofContent, relayHostAuthorityHead) error
+	ownerForSnapshot func(relayCapacitySnapshot) (standaloneRelayOwner, error)
+}
+
+func newRelayCapacityManagedDriver(host *relayCapacityNeutralClient, lifecycle *relayLifecycleHTTP,
+	runtime *protectedRuntime, scope relaypolicy.FriendCodeScope, roomDir string,
+	clock func() time.Time,
+	qualify func(context.Context, *relayCapacityCommand, *relayCapacityProofContent, relayHostAuthorityHead) error,
+	ownerForSnapshot func(relayCapacitySnapshot) (standaloneRelayOwner, error)) (*relayCapacityManagedDriver, error) {
+	if runtime == nil || runtime.store == nil || !validHexID(scope.RelayID, 64) ||
+		!validHexID(scope.GenerationID, 64) {
+		return nil, errRelayCapacityLifecycle
+	}
+	authority := relayAuthorityDatabase{db: runtime.store.db, scope: scope, maxRows: relayStartupMaxAuthorityRows}
+	driver := &relayCapacityManagedDriver{host: host, lifecycle: lifecycle, runtime: runtime,
+		store: runtime.store, scope: scope, roomDir: roomDir, clock: clock,
+		readF: authority.readStartupHead, qualify: qualify, ownerForSnapshot: ownerForSnapshot}
+	if !driver.ready() {
+		return nil, errRelayCapacityLifecycle
+	}
+	return driver, nil
+}
+
+func (driver *relayCapacityManagedDriver) ready() bool {
+	return driver != nil && driver.host != nil && driver.lifecycle != nil && driver.lifecycle.managed &&
+		driver.runtime != nil && driver.store != nil && driver.runtime.store == driver.store &&
+		validHexID(driver.scope.RelayID, 64) && validHexID(driver.scope.GenerationID, 64) &&
+		driver.clock != nil && driver.readF != nil && driver.qualify != nil && driver.ownerForSnapshot != nil
+}
+
+func relayCapacityProjectionFromProof(proof *relayCapacityProofContent) ([]byte, error) {
+	if proof == nil || proof.record == nil {
+		return nil, errRelayCapacityLifecycle
+	}
+	projection := map[string]any{"schemaVersion": "1"}
+	for _, field := range []string{"hostAuthorityID", "authorityEpoch", "relayID", "relayGeneration",
+		"capacityRevision", "policyDigest", "capacityHeadDigest"} {
+		projection[field] = proof.record[field]
+	}
+	raw, err := json.Marshal(projection)
+	if err != nil {
+		return nil, errRelayCapacityLifecycle
+	}
+	if _, err := decodeRelayCapacityProjection(raw); err != nil {
+		return nil, errRelayCapacityLifecycle
+	}
+	return raw, nil
+}
+
+func relayCapacitySameProofContent(before, after *relayCapacityProofContent) bool {
+	if before == nil || after == nil {
+		return false
+	}
+	for field, value := range before.record {
+		switch field {
+		case "requestNonce", "issuedAtMS", "expiresAtMS":
+			continue
+		}
+		if !reflect.DeepEqual(value, after.record[field]) {
+			return false
+		}
+	}
+	return len(before.record) == len(after.record)
+}
+
+func (driver *relayCapacityManagedDriver) step(ctx context.Context) error {
+	if !driver.ready() || ctx == nil || ctx.Err() != nil {
+		return errRelayCapacityLifecycle
+	}
+	command, err := driver.host.poll(ctx)
+	if err != nil {
+		return err
+	}
+	if command == nil {
+		// IDLE is not an implicit lease extension for an already open Relay.
+		return driver.lifecycle.drain(ctx)
+	}
+	localF, err := driver.readF(ctx)
+	if err != nil || !localF.valid() || relayCapacityString(command.record, "hostAuthorityHead") != localF.Digest {
+		return errRelayCapacityLifecycle
+	}
+	if err := driver.qualify(ctx, command, nil, localF); err != nil {
+		return err
+	}
+	prior, err := driver.store.readRelayCapacityProjection(ctx)
+	if err != nil || command.revision < prior.revision {
+		// Even DRAIN is ordered against the durable C high-water; a lost S is
+		// never interpreted as an invitation to accept an old Host command.
+		return errRelayCapacityLifecycle
+	}
+	if command.revision == prior.revision {
+		if relayCapacityString(command.record, "desiredState") != "OPEN" || command.digest != prior.digest {
+			return errRelayCapacityLifecycle
+		}
+		return driver.retainOpen(ctx, command, localF, prior)
+	}
+	operation := relayCapacityString(command.record, "operationID")
+	switch relayCapacityString(command.record, "desiredState") {
+	case "DRAIN":
+		if err := driver.lifecycle.drainManaged(ctx, command.revision, operation, command.digest); err != nil {
+			return err
+		}
+		return driver.host.acknowledgeDrained(ctx, command)
+	case "OPEN":
+		return driver.open(ctx, command, localF)
+	default:
+		return errRelayCapacityLifecycle
+	}
+}
+
+func (driver *relayCapacityManagedDriver) retainOpen(ctx context.Context, command *relayCapacityCommand,
+	localF relayHostAuthorityHead, prior relayCapacityStoredProjection) error {
+	proof, err := driver.host.getCapacity(ctx, command, localF, prior.projection, driver.clock)
+	if err != nil || driver.qualify(ctx, command, proof, localF) != nil {
+		return errRelayCapacityLifecycle
+	}
+	currentF, err := driver.readF(ctx)
+	if err != nil || currentF != localF {
+		return errRelayCapacityLifecycle
+	}
+	currentS, err := driver.store.readRelayCapacityProjection(ctx)
+	if err != nil || !bytes.Equal(currentS.projection, prior.projection) || currentS.digest != command.digest {
+		return errRelayCapacityLifecycle
+	}
+	driver.lifecycle.mu.Lock()
+	opened := driver.lifecycle.active != nil && !driver.lifecycle.managedClosed &&
+		driver.lifecycle.managedAction == "OPEN" && driver.lifecycle.managedRevision == command.revision &&
+		driver.lifecycle.managedOperation == relayCapacityString(command.record, "operationID") &&
+		driver.lifecycle.managedCommandDigest == command.digest
+	driver.lifecycle.mu.Unlock()
+	if !opened {
+		return errRelayCapacityLifecycle
+	}
+	return nil
+}
+
+func (driver *relayCapacityManagedDriver) open(ctx context.Context, command *relayCapacityCommand,
+	localF relayHostAuthorityHead) error {
+	prior, err := driver.store.readRelayCapacityProjection(ctx)
+	if err != nil || command.revision <= prior.revision {
+		// A missing S is never treated as fresh genesis or a valid retry.
+		return errRelayCapacityLifecycle
+	}
+	proof, err := driver.host.getCapacity(ctx, command, localF, prior.projection, driver.clock)
+	if err != nil || driver.qualify(ctx, command, proof, localF) != nil {
+		return errRelayCapacityLifecycle
+	}
+	projection, err := relayCapacityProjectionFromProof(proof)
+	if err != nil {
+		return err
+	}
+	snapshot, err := relayCapacitySnapshotFromPolicy(proof.record)
+	if err != nil || snapshot.relayID != driver.scope.RelayID || snapshot.generation != driver.scope.GenerationID {
+		return errRelayCapacityLifecycle
+	}
+	owner, err := driver.ownerForSnapshot(snapshot)
+	if err != nil || owner == nil {
+		return errRelayCapacityLifecycle
+	}
+	commandRaw, err := json.Marshal(command.record)
+	if err != nil {
+		return errRelayCapacityLifecycle
+	}
+	persist := func(commitCtx context.Context) error {
+		currentF, err := driver.readF(commitCtx)
+		if err != nil || currentF != localF {
+			return errRelayCapacityLifecycle
+		}
+		currentS, err := driver.store.readRelayCapacityProjection(commitCtx)
+		if err != nil || !bytes.Equal(currentS.projection, prior.projection) || currentS.digest != prior.digest {
+			return errRelayCapacityLifecycle
+		}
+		fresh, err := driver.host.getCapacity(commitCtx, command, currentF, prior.projection, driver.clock)
+		if err != nil || !relayCapacitySameProofContent(proof, fresh) ||
+			driver.qualify(commitCtx, command, fresh, currentF) != nil {
+			return errRelayCapacityLifecycle
+		}
+		return driver.store.commitRelayCapacityProjectionWithFullF(commitCtx, projection, commandRaw,
+			prior.projection, driver.scope, currentF)
+	}
+	return driver.lifecycle.openManagedQualified(ctx, driver.runtime, driver.roomDir, owner,
+		command.revision, relayCapacityString(command.record, "operationID"), command.digest, persist)
+}
+
+// Host loss closes Relay even if a request is still in flight. Community
+// routes stay on the same listener. A timed-out drain retains the closed latch.
+func (driver *relayCapacityManagedDriver) run(ctx context.Context, interval time.Duration) error {
+	if !driver.ready() || ctx == nil || interval <= 0 {
+		return errRelayCapacityLifecycle
+	}
+	defer func() {
+		closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = driver.lifecycle.drain(closeCtx)
+	}()
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		if err := driver.step(ctx); err != nil {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+		}
+	}
+}

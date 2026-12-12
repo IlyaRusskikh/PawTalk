@@ -1,0 +1,221 @@
+"""Isolated Host A→P→M→H coordinator and crash-boundary tests."""
+
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Event, Thread
+from time import monotonic, sleep
+import unittest
+from unittest.mock import patch
+
+from pawtalk_manager import controller, release
+from pawtalk_manager.config import lock, save
+from pawtalk_manager.relay_capacity_anchor import CapacityAnchorJournal
+from pawtalk_manager.relay_capacity_coordinator import CapacityCoordinator
+from pawtalk_manager.relay_capacity_records import ZERO_DIGEST
+from pawtalk_manager.relay_capacity_store import CapacityQuarantined, CapacityStore, CapacityUnavailable
+from pawtalk_manager.relay_capacity_wire import (NeutralCapacityWire, REQUEST_DOMAIN,
+    _signed, command_digest)
+
+
+PROJECT = 'pawtalk-' + '1' * 12
+RELAY, GENERATION = '4' * 64, '5' * 64
+HOST_ID, EPOCH = '1' * 64, '2' * 64
+F = {'revision': 7, 'operation': '6' * 64, 'digest': '3' * 64}
+RUNTIME, SESSION, OPERATION, OPEN_OPERATION = '7' * 64, '8' * 64, '9' * 64, 'a' * 64
+LIMITS = {'maxProfiles': '50', 'maxConnections': '25', 'maxAttachmentBytes': '2000000000',
+          'maxQueuedBytes': '128000000', 'messageTTLMs': '1209600000'}
+KEY = bytes(range(1, 33))
+PEER = (1234, 65532, 65532)
+
+
+@unittest.skipUnless(os.name == 'posix', 'Linux Host coordinator only')
+class CapacityCoordinatorTest(unittest.TestCase):
+    def setUp(self):
+        temporary = TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        self.manager = controller.Controller(root)
+        self.control = self.manager.directory
+        self.control.mkdir(parents=True)
+        self.control.chmod(0o700)
+        image_digest, windows_digest = 'sha256:' + 'b' * 64, 'c' * 64
+        save(self.manager.state_file, {'project': PROJECT,
+            'image': release.IMAGE + '@' + image_digest,
+            'windows': {'sha256': windows_digest}})
+        self.enterContext(patch.object(controller, 'admin', return_value=True))
+        self.enterContext(patch.object(release, 'RELAY_RECOVERY_ARTIFACTS',
+                          {'compose': {image_digest: 2}, 'windows': {windows_digest: 2}}))
+        self.floor = self.manager.relay_recovery
+        self.floor.provision(GENERATION, 2, F, relay_id=RELAY)
+        witness = self.control.parent / 'pawtalk-relay-capacity-witness'
+        witness.mkdir(mode=0o700)
+        self.store = CapacityStore.initialize(self.control, witness)
+        self.anchors = CapacityAnchorJournal.initialize(self.control, self.store.key)
+        self.runtime_ok = True
+        self.f_ok = True
+        self.identity = {'hostAuthorityID': HOST_ID, 'authorityEpoch': EPOCH}
+        self.wire = NeutralCapacityWire(KEY, lambda runtime, session, peer:
+            self.runtime_ok and (runtime, session, peer) == (RUNTIME, SESSION, PEER),
+            lambda command: self.runtime_ok)
+        self.coordinator = CapacityCoordinator(self.floor, self.store, self.anchors,
+            self.wire, PROJECT, PEER, lambda: dict(self.identity),
+            lambda command, peer: self.runtime_ok and peer == PEER and
+                (command['runtimeInstanceID'], command['sessionNonce']) == (RUNTIME, SESSION),
+            lambda command, head, peer: self.f_ok and peer == PEER and head == F)
+        self.wire.proof_provider = self.coordinator.proof_provider
+
+    def apply_async(self):
+        result = {}
+
+        def run():
+            try:
+                result['opened'] = self.coordinator.apply_after_drain(RELAY, GENERATION,
+                    LIMITS, 0, OPERATION, OPEN_OPERATION, 1, RUNTIME, SESSION, timeout=2)
+            except Exception as error:
+                result['error'] = error
+
+        worker = Thread(target=run)
+        worker.start()
+        deadline = monotonic() + 2
+        while monotonic() < deadline:
+            with self.wire._condition:
+                command = self.wire._command
+            if command is not None:
+                return worker, result, command
+            sleep(0.005)
+        worker.join(timeout=2)
+        self.fail(f'DRAIN command not published: {result!r}')
+
+    def ack(self, command, nonce='d' * 64):
+        body = {'wireVersion': '1', 'kind': 'DRAINED', 'runtimeInstanceID': RUNTIME,
+                'requestNonce': nonce, 'commandRevision': command['commandRevision'],
+                'commandDigest': command_digest(command), 'sessionNonce': SESSION,
+                'operationID': command['operationID'], 'state': 'CLOSED'}
+        return self.wire.exchange(_signed(body, KEY, REQUEST_DOMAIN), PEER)
+
+    def test_exact_drain_then_atomic_host_commit_and_open_command(self):
+        worker, result, drain = self.apply_async()
+        self.assertEqual(drain['desiredState'], 'DRAIN')
+        self.assertEqual(self.store.read()['status'], 'empty')
+        # If the coordinator held operation.lock while waiting for ACK, this
+        # nonblocking acquisition would fail before the worker can commit.
+        with lock(self.control / 'operation.lock', timeout=0):
+            self.assertEqual(self.ack(drain)['kind'], 'ACCEPTED')
+        worker.join(timeout=3)
+        self.assertFalse(worker.is_alive())
+        self.assertNotIn('error', result)
+        opened = result['opened']
+        self.assertEqual(opened['desiredState'], 'OPEN')
+        self.assertEqual(opened['commandRevision'], '2')
+        self.assertEqual(self.store.read()['status'], 'ready')
+        self.assertEqual(len(self.anchors.read()), 1)
+        self.assertEqual(self.wire._command, opened)
+        # The proof callback is still gated by independent Host identity.
+        self.identity['authorityEpoch'] = 'f' * 64
+        with self.assertRaises((ValueError, CapacityUnavailable)):
+            self.coordinator.proof_provider(opened, 'e' * 64, PEER)
+
+    def test_torn_policy_retry_and_ram_command_restart_stays_closed(self):
+        original = self.store._append
+
+        def fail_after_policy(kind, record):
+            if kind == 'witness':
+                raise CapacityUnavailable('simulated crash after durable P')
+            return original(kind, record)
+
+        self.store._append = fail_after_policy
+        worker, result, drain = self.apply_async()
+        self.ack(drain)
+        worker.join(timeout=3)
+        self.assertIsInstance(result.get('error'), CapacityUnavailable)
+        self.assertEqual(self.store.read()['status'], 'pending-policy')
+        self.assertEqual(len(self.anchors.read()), 1)
+        self.assertEqual(self.wire._command, drain)
+        self.store._append = original
+        # Host restart loses the RAM mailbox and never turns a retained P into OPEN.
+        replacement = NeutralCapacityWire(KEY, self.wire.current_runtime, lambda _: True)
+        self.assertIsNone(replacement._command)
+        self.assertEqual(self.store.read()['status'], 'pending-policy')
+        # An explicit exact retry with the authenticated current DRAIN ACK can finish.
+        opened = self.coordinator.apply_after_drain(RELAY, GENERATION, LIMITS, 0,
+            OPERATION, OPEN_OPERATION, 1, RUNTIME, SESSION, timeout=0.1)
+        self.assertEqual(opened['desiredState'], 'OPEN')
+        self.assertEqual(self.store.read()['status'], 'ready')
+
+    def test_stale_host_or_unverified_live_server_never_publishes_open(self):
+        self.identity['authorityEpoch'] = ZERO_DIGEST
+        with self.assertRaises((ValueError, CapacityUnavailable)):
+            self.coordinator.apply_after_drain(RELAY, GENERATION, LIMITS, 0,
+                OPERATION, OPEN_OPERATION, 1, RUNTIME, SESSION, timeout=0.01)
+        self.assertIsNone(self.wire._command)
+        self.identity['authorityEpoch'] = EPOCH
+        self.f_ok = False
+        with self.assertRaises(CapacityUnavailable):
+            self.coordinator.apply_after_drain(RELAY, GENERATION, LIMITS, 0,
+                OPERATION, OPEN_OPERATION, 1, RUNTIME, SESSION, timeout=0.01)
+        self.assertIsNone(self.wire._command)
+
+    def test_clear_republish_same_drain_cannot_reuse_old_ack_ticket(self):
+        original = self.coordinator.current_runtime
+        calls = [0]
+
+        def replay_during_commit(command, peer):
+            calls[0] += 1
+            if calls[0] == 2:
+                self.wire.clear(command)
+                self.wire.publish(command)
+                self.ack(command, nonce='e' * 64)
+            return original(command, peer)
+
+        self.coordinator.current_runtime = replay_during_commit
+        worker, result, drain = self.apply_async()
+        self.ack(drain)
+        worker.join(timeout=3)
+        self.assertFalse(worker.is_alive())
+        self.assertIsInstance(result.get('error'), CapacityQuarantined)
+        self.assertNotIn('opened', result)
+        self.assertEqual(self.store.read()['status'], 'empty')
+        self.assertEqual(self.anchors.read(), [])
+
+    def test_concurrent_clear_cannot_interrupt_durable_host_write(self):
+        entered, release, clear_done = Event(), Event(), Event()
+        original = self.store._append
+
+        def pause_policy_write(kind, record):
+            if kind == 'policy':
+                entered.set()
+                if not release.wait(2):
+                    raise TimeoutError('test did not release Host write')
+            return original(kind, record)
+
+        self.store._append = pause_policy_write
+        worker, result, drain = self.apply_async()
+        self.ack(drain)
+        self.assertTrue(entered.wait(2))
+
+        def try_clear():
+            try:
+                self.wire.clear(drain)
+            except ValueError:
+                pass  # The coordinator may have already published OPEN.
+            finally:
+                clear_done.set()
+
+        clearer = Thread(target=try_clear)
+        clearer.start()
+        self.assertFalse(clear_done.wait(0.05), 'clear interrupted A→P→M→H lease')
+        release.set()
+        worker.join(timeout=3)
+        clearer.join(timeout=3)
+        self.assertFalse(worker.is_alive())
+        self.assertFalse(clearer.is_alive())
+        self.assertEqual(self.store.read()['status'], 'ready')
+        self.assertEqual(len(self.anchors.read()), 1)
+        # A concurrent administrative clear may prevent OPEN, but cannot
+        # split the already authenticated and drained Host policy commit.
+        self.assertTrue('opened' in result or isinstance(result.get('error'), ValueError))
+
+
+if __name__ == '__main__':
+    unittest.main()
