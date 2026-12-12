@@ -27,6 +27,7 @@
     "test:e2ee": "node apps/client/windows/scripts/membership-app-smoke.mjs --audio",
     "test:e2ee:main": "node apps/client/windows/scripts/membership-app-smoke.mjs",
     "native:build": "node-gyp rebuild --directory apps/client/windows/native",
+    "test:ear16:hello:native": "node --test apps/client/windows/tests/paw-lock-hello-native.test.cjs",
     "dev:server": "node tooling/dev/dev-server.mjs",
     "package": "npm run server:prepare && npm run build && electron-builder --config apps/client/windows/electron-builder.cjs --win nsis --x64 --publish never",
     "package:dir": "npm run server:prepare && npm run build && electron-builder --config apps/client/windows/electron-builder.cjs --win dir --x64 --publish never",
