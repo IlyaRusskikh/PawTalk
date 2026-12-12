@@ -58,7 +58,15 @@ def control(action,target=None,**kwargs):
     if action in ('seal-credential','unseal-credential'):
         return real_host(action,**kwargs)
     if scm:
-        return real_host(action,target)
+        result = real_host(action,target)
+        if action in ('install-server','start-server') and result.returncode:
+            # The platform bridge captures host diagnostics. Preserve the
+            # bounded failure reason in disposable CI instead of reporting
+            # only the generic Python wrapper exception.
+            print(f'Windows SCM {action} failed ({result.returncode}): '
+                  f'out={result.stdout[:1024].decode("utf-8", errors="replace")!r} '
+                  f'err={result.stderr[:2048].decode("utf-8", errors="replace")!r}', file=sys.stderr)
+        return result
     if action in ('install-server','install-manager','start-manager','status-manager','uninstall-server','uninstall-manager','stop-manager'):
         return SimpleNamespace(returncode=0)
     if action == 'status-server':
