@@ -117,6 +117,7 @@ const path = require('node:path');
 if (process.env.PAWTALK_INSTALLED_QA_FIXTURE === '1') {
   const allowed = new Set([
     'dm-qualified-attachment-preview-relay-native.cjs',
+    'ear17-notification-activation-native.cjs',
     'qa-dispatch-smoke.cjs',
   ]);
   const matches = process.argv.slice(1).filter(arg =>
@@ -190,6 +191,32 @@ const dispatchResult = spawnSync(exe, [dispatchSmoke], {
 if (dispatchResult.error) throw dispatchResult.error;
 assert.equal(dispatchResult.status, 0, `Installed QA dispatch failed: ${dispatchResult.stderr}`);
 assert.equal(await readFile(dispatchMarker, 'utf8'), 'installed-qa-dispatch-ok');
+const ear17Reports = [];
+if (process.env.PAWTALK_EAR17_INSTALLED_QA === '1') {
+  const fixture = path.join(project, 'apps/client/windows/tests/ear17-notification-activation-native.cjs');
+  const modes = ['unsupported', 'live', 'cold'];
+  if (process.env.PAWTALK_EAR17_INTERACTIVE === '1') modes.push('os-live');
+  for (const mode of modes) {
+    const resultPath = path.join(work, `ear17-${mode}.json`);
+    if (mode === 'os-live') console.log('EAR-17: enter qa17 in the installed QA notification within 45 seconds. Use Action Center for its separate manual check.');
+    const result = spawnSync(exe, [fixture], {
+      cwd: installed, windowsHide: mode !== 'os-live', timeout: mode === 'os-live' ? 65_000 : 25_000,
+      encoding: 'utf8', maxBuffer: 1024 * 1024,
+      env: { ...process.env, PAWTALK_INSTALLED_QA_FIXTURE: '1',
+        PAWTALK_EAR17_INSTALLED_QA: '1', PAWTALK_EAR17_MODE: mode,
+        PAWTALK_EAR17_RESULT_PATH: resultPath },
+    });
+    if (result.error) throw result.error;
+    assert.equal(result.status, 0, `Installed EAR-17 ${mode} failed: ${result.stderr || result.stdout}`);
+    const report = JSON.parse(await readFile(resultPath, 'utf8'));
+    assert.equal(report.mode, mode);
+    assert.equal(report.installedQa, true);
+    assert.equal(report.result, 'PASS', `Installed EAR-17 ${mode}: ${JSON.stringify(report)}`);
+    if (mode === 'os-live') assert.ok(report.callbacks?.object > 0 || report.callbacks?.global > 0,
+      'No real Windows reply callback was observed');
+    ear17Reports.push(report);
+  }
+}
 const installedResources = path.join(installed, 'resources');
 const hashes = {
   ordinary: await digest(native.ordinary), dpapi: await digest(native.dpapi),
@@ -265,6 +292,8 @@ assert.match(integration.stdout, /--- PASS: TestRelayQualifiedAttachmentPreviewE
 const report = { result: 'INSTALLED_QA_NATIVE_PASS', sourceHead, electron: '45.2.1',
   installerSha256: await digest(installer), nativeSha256: hashes,
   work, installed, nativeRelayFixture: true, stockFriendsWindows: false,
-  noProductionActivation: true };
+  noProductionActivation: true,
+  ...(ear17Reports.length && { ear17: { cases: ear17Reports,
+    actionCenterOrigin: 'manual-observation-required', protectedSend: false } }) };
 await writeFile(path.join(work, 'manifest.json'), JSON.stringify(report, null, 2) + '\n');
 console.log(JSON.stringify(report));
