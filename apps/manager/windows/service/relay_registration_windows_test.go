@@ -32,20 +32,28 @@ func TestWindowsRelayRegistrationAnchorAcceptsOnlyReadOnlyACEExpansion(t *testin
 	const inheritedRead = "(A;OICIIO;GRGX;;;LS)"
 	for _, test := range []struct {
 		name, sddl string
-		want       bool
+		directory, want bool
 	}{
-		{"direct-read", ownerAndWriters + "(A;OICI;GRGX;;;LS)", true},
-		{"split-read", ownerAndWriters + effectiveRead + inheritedRead, true},
-		{"inherited-write", ownerAndWriters + effectiveRead + "(A;OICIIO;GW;;;LS)", false},
-		{"foreign-extra", ownerAndWriters + effectiveRead + "(A;OICIIO;GRGX;;;BU)", false},
-		{"extra-applicable", ownerAndWriters + effectiveRead + "(A;OICI;GRGX;;;LS)", false},
+		{"direct-read", ownerAndWriters + "(A;OICI;GRGX;;;LS)", false, true},
+		{"split-read", ownerAndWriters + effectiveRead + inheritedRead, false, true},
+		{"inherited-write", ownerAndWriters + effectiveRead + "(A;OICIIO;GW;;;LS)", false, false},
+		{"foreign-extra", ownerAndWriters + effectiveRead + "(A;OICIIO;GRGX;;;BU)", false, false},
+		{"extra-applicable", ownerAndWriters + effectiveRead + "(A;OICI;GRGX;;;LS)", false, false},
+		{"directory-direct-read", ownerAndWriters + "(A;OICI;GRGX;;;LS)", true, true},
+		{"directory-split-read", ownerAndWriters + effectiveRead + inheritedRead, true, true},
+		{"directory-noninheritable-admin", "O:BAD:P(A;;FA;;;SY)(A;OICI;FA;;;BA)" + effectiveRead + inheritedRead, true, false},
+		{"directory-inherited-write", ownerAndWriters + effectiveRead + "(A;OICIIO;GW;;;LS)", true, false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			descriptor, err := windows.SecurityDescriptorFromString(test.sddl)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if got := windowsRelayRegistrationDescriptorSecurity(descriptor); got != test.want {
+			got := windowsRelayRegistrationDescriptorSecurity(descriptor)
+			if test.directory {
+				got = windowsRelayReadOnlyDescriptorSecurity(descriptor, true)
+			}
+			if got != test.want {
 				t.Fatalf("qualified = %t, want %t", got, test.want)
 			}
 		})

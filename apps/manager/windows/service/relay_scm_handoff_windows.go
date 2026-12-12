@@ -259,34 +259,7 @@ func windowsRelayReadOnlyParkDirectory(path string) bool {
 	if err != nil {
 		return false
 	}
-	owner, _, err := descriptor.Owner()
-	if err != nil || owner == nil || (!owner.IsWellKnown(windows.WinBuiltinAdministratorsSid) &&
-		!owner.IsWellKnown(windows.WinLocalSystemSid)) {
-		return false
-	}
-	dacl := windowsRelayParkDACL(descriptor, 3)
-	if dacl == nil {
-		return false
-	}
-	var admin, system, local bool
-	for i := uint32(0); i < uint32(dacl.AceCount); i++ {
-		ace, sid := readWindowsRelayParkACE(dacl, i, windows.CONTAINER_INHERIT_ACE|windows.OBJECT_INHERIT_ACE)
-		if ace == nil {
-			return false
-		}
-		switch {
-		case sid.IsWellKnown(windows.WinBuiltinAdministratorsSid):
-			admin = ace.Mask == windowsRelayFileAllAccess || ace.Mask == windows.GENERIC_ALL
-		case sid.IsWellKnown(windows.WinLocalSystemSid):
-			system = ace.Mask == windowsRelayFileAllAccess || ace.Mask == windows.GENERIC_ALL
-		case sid.IsWellKnown(windows.WinLocalServiceSid):
-			local = ace.Mask == windows.FILE_GENERIC_READ|windows.FILE_GENERIC_EXECUTE ||
-				ace.Mask == windows.GENERIC_READ|windows.GENERIC_EXECUTE
-		default:
-			return false
-		}
-	}
-	return admin && system && local
+	return windowsRelayReadOnlyDescriptorSecurity(descriptor, true)
 }
 
 func windowsRelayParkDACL(descriptor *windows.SECURITY_DESCRIPTOR, count uint16) *windows.ACL {

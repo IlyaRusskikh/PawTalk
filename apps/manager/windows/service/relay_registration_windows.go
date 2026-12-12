@@ -58,6 +58,10 @@ func windowsRelayRegistrationAnchorSecurity(handle windows.Handle) bool {
 }
 
 func windowsRelayRegistrationDescriptorSecurity(descriptor *windows.SECURITY_DESCRIPTOR) bool {
+	return windowsRelayReadOnlyDescriptorSecurity(descriptor, false)
+}
+
+func windowsRelayReadOnlyDescriptorSecurity(descriptor *windows.SECURITY_DESCRIPTOR, directory bool) bool {
 	owner, _, err := descriptor.Owner()
 	if err != nil || owner == nil ||
 		(!owner.IsWellKnown(windows.WinBuiltinAdministratorsSid) && !owner.IsWellKnown(windows.WinLocalSystemSid)) {
@@ -95,11 +99,18 @@ func windowsRelayRegistrationDescriptorSecurity(descriptor *windows.SECURITY_DES
 		}
 		switch {
 		case sid.IsWellKnown(windows.WinBuiltinAdministratorsSid):
+			if directory && ace.Header.AceFlags != windows.CONTAINER_INHERIT_ACE|windows.OBJECT_INHERIT_ACE {
+				return false
+			}
 			admin = ace.Mask == windowsRelayFileAllAccess || ace.Mask == windows.GENERIC_ALL
 		case sid.IsWellKnown(windows.WinLocalSystemSid):
+			if directory && ace.Header.AceFlags != windows.CONTAINER_INHERIT_ACE|windows.OBJECT_INHERIT_ACE {
+				return false
+			}
 			system = ace.Mask == windowsRelayFileAllAccess || ace.Mask == windows.GENERIC_ALL
 		case sid.IsWellKnown(windows.WinLocalServiceSid):
-			if splitInheritedRead && ace.Header.AceFlags != 0 {
+			if splitInheritedRead && ace.Header.AceFlags != 0 ||
+				directory && !splitInheritedRead && ace.Header.AceFlags != windows.CONTAINER_INHERIT_ACE|windows.OBJECT_INHERIT_ACE {
 				return false
 			}
 			local = ace.Mask == windows.FILE_GENERIC_READ|windows.FILE_GENERIC_EXECUTE ||
