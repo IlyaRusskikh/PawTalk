@@ -8,6 +8,7 @@ import path from 'node:path';
 // Manual, unpublished Windows qualification. The stock installer and its
 // production dependency manifest are never modified by this script.
 assert.equal(process.platform, 'win32', 'Windows MSVC qualification only');
+assert.equal(process.arch, 'x64', 'Windows x64 qualification only');
 const root = path.resolve(import.meta.dirname, '../../../..');
 const work = path.join(os.tmpdir(), 'pawtalk-friends-installed-' + randomUUID().replaceAll('-', ''));
 const project = path.join(work, 'project');
@@ -30,11 +31,13 @@ assert.equal(run('git', ['diff', '--name-only', 'HEAD', '--', ...selected]).trim
 
 const native = {
   ordinary: path.join(root, 'apps/client/windows/native/build/Release/pawtalk.node'),
-  hello: path.join(root, 'apps/client/windows/native/build/Release/pawtalk_hello.node'),
+  hello: path.join(project, 'apps/client/windows/native/build/Release/pawtalk_hello.node'),
   dpapi: path.join(root, 'apps/client/windows/native/friends-protection/build/Release/pawtalk_friends_dpapi.node'),
   storage: path.join(root, 'apps/client/windows/native/dm-storage/build/Release/pawtalk_dm_storage.node'),
 };
-for (const file of Object.values(native)) assert.ok((await stat(file)).size > 0, `Missing ${file}`);
+for (const [name, file] of Object.entries(native)) {
+  if (name !== 'hello') assert.ok((await stat(file)).size > 0, `Missing ${file}`);
+}
 const server = path.join(root, 'resources/server');
 assert.ok((await stat(path.join(server, 'bundled-server.json'))).size > 0);
 const ordinaryResources = path.join(root, 'release/win-unpacked/resources');
@@ -54,6 +57,17 @@ assert.equal(run('git', ['diff', '--name-only', 'HEAD', '--', ...selected]).trim
 await cp(path.join(root, 'apps/client/windows/dist'), path.join(project, 'apps/client/windows/dist'),
   { recursive: true });
 await cp(path.join(root, 'node_modules'), path.join(project, 'node_modules'), { recursive: true });
+// Compile Hello from the archived HEAD sources in the isolated QA project.
+// Never copy a prebuilt Hello addon from the working checkout into the QA installer.
+const archivedNative = path.join(project, 'apps/client/windows/native');
+const nodeGyp = path.join(project, 'node_modules/node-gyp/bin/node-gyp.js');
+assert.ok((await stat(nodeGyp)).isFile(), 'Pinned QA node-gyp is unavailable');
+assert.ok((await stat(path.join(archivedNative, 'binding.gyp'))).isFile(),
+  'Archived native build definition is unavailable');
+run(process.execPath, [nodeGyp, 'rebuild', '--directory', archivedNative], project);
+const builtHello = await lstat(native.hello);
+assert.ok(builtHello.isFile() && !builtHello.isSymbolicLink() && builtHello.size > 0,
+  'Archived Windows Hello addon did not build');
 
 const signalPackages = [
   ['@signalapp/libsignal-client', '0.108.7',

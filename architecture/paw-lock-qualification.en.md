@@ -40,17 +40,19 @@ The synchronous access gate must also check idle time on every protected call.
 
 ## Remaining integration gate
 
-The unpublished installed Friends QA build recipe copies a prebuilt
-`pawtalk_hello.node` into a separate QA installer. Its installed Electron probe
-checks that the copied binary matches the prebuilt file, loads the module, calls
-availability and rejects an invalid HWND. The recipe checks tracked native
-source inputs against the selected Git commit and requires the ordinary unpacked
-installer to omit the Hello module. The ordinary package smoke also enforces
-that omission. These checks do not prove that the prebuilt module was compiled
-from the selected source: a controlled MSVC/WinSDK build from those bytes and
-binary provenance remain open, as do a configured Hello user, a real window
-prompt and installed Main behavior. The ordinary PawTalk installer still does
-not activate Paw Lock.
+The unpublished installed Friends QA recipe now compiles `pawtalk_hello.node`
+inside a separate project extracted from the selected Git commit. It uses the
+existing Node toolchain and node-gyp with the Windows MSVC/WinSDK build, then
+copies that result into the QA installer. It no longer accepts a prebuilt Hello
+module from the working checkout. The installed Electron probe checks the
+copied binary hash, loads the module, calls availability and rejects an invalid
+HWND. The recipe checks tracked native inputs against the selected commit and
+requires the ordinary unpacked installer to omit Hello; the ordinary package
+smoke enforces that omission too. The new build path has not yet been executed
+on an official Windows toolchain in this worktree, so its native build and
+installed-client result remain open. A configured Hello user, a real window
+prompt and installed Main behavior also remain open. The ordinary PawTalk
+installer still does not activate Paw Lock.
 
 `paw-lock-native-adapter.cjs` now binds the controller-facing API to one Main-owned
 BrowserWindow. It obtains that window's actual native handle only after checking
