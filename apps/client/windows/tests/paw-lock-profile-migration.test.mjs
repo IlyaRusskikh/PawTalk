@@ -74,3 +74,36 @@ test('legacy profile marker does not require the new Friends secret provider', a
   assert.deepEqual(await migration.resolve(), { state: 'off', idleMinutes: 5, profileId });
   assert.deepEqual(await migration.resolve(), { state: 'off', idleMinutes: 5, profileId });
 });
+
+test('repair binds the current root and recovers after a credential-marker write failure', async t => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'paw-lock-repair-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const settings = createPawLockSettings({ directory });
+  const records = new Map();
+  let fail = false;
+  const credentials = { load: async key => records.get(key) ?? null,
+    async save(key, value) { if (fail) throw new Error('injected marker failure'); records.set(key, value); } };
+  const identity = { get: async () => ({ profileId }) };
+  const migration = createPawLockProfileMigration({ identity, settings, credentials });
+  await migration.resolve();
+  await settings.save(profileId, 'on', 15);
+  await rm(directory, { recursive: true, force: true });
+  assert.deepEqual(await migration.resolve(), { state: 'unknown', profileId });
+  await assert.rejects(migration.repair('d'.repeat(64), () => {}), /PAW_LOCK_PROFILE_INVALID/);
+  await assert.rejects(migration.repair(profileId, () => { throw new Error('stale verification'); }),
+    /stale verification/);
+  assert.deepEqual(await migration.resolve(), { state: 'unknown', profileId });
+  assert.deepEqual(await migration.repair(profileId, () => {}), { state: 'on', idleMinutes: 5, profileId });
+  assert.deepEqual(await migration.resolve(), { state: 'on', idleMinutes: 5, profileId });
+  const origin = [...records.keys()][0];
+  records.delete(origin);
+  await rm(path.join(directory, `${profileId}.migrated`));
+  assert.deepEqual(await migration.resolve(), { state: 'unknown', profileId });
+  fail = true;
+  await assert.rejects(migration.repair(profileId, () => {}), /injected marker failure/);
+  assert.deepEqual(await migration.resolve(), { state: 'unknown', profileId },
+    'a repaired on setting without its protected marker still requires Hello');
+  fail = false;
+  assert.deepEqual(await migration.repair(profileId, () => {}), { state: 'on', idleMinutes: 5, profileId });
+  assert.deepEqual(await migration.resolve(), { state: 'on', idleMinutes: 5, profileId });
+});

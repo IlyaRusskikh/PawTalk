@@ -277,7 +277,7 @@ type FriendsDirectoryPage = { status: 'ready'; rows: FriendsDirectoryRow[]; next
   | Exclude<FriendsHistoryPage, { status: 'ready' }>;
 type FriendsStorageInitialization = { status: 'initialized' } | Exclude<FriendsHistoryPage, { status: 'ready' }>;
 type FriendsBadgeCounts = { unreadMessages: number; incomingRequests: number };
-type FriendsSystemAccess = 'available' | 'locked' | 'paw-locked' | 'unavailable';
+type FriendsSystemAccess = 'available' | 'locked' | 'paw-locked' | 'paw-recovery' | 'unavailable';
 interface HostCheckResult {
   state: 'internet' | 'unconfirmed' | 'error' | 'cancelled'; tcp: [boolean, boolean]; udp: boolean;
   reason?: 'no-interface' | 'no-public-ip' | 'ports-in-use' | 'check-failed' | 'checker-unavailable';
@@ -408,6 +408,7 @@ interface Window {
       Promise<FriendsNotificationPreferencesResult<'updated'>>;
     getFriendsSystemAccess?(): Promise<FriendsSystemAccess>;
     unlockPaw?(): Promise<'verified' | 'cancelled' | 'unavailable' | 'stale' | 'focus-required' | 'error'>;
+    repairPawLock?(): Promise<'repaired' | 'cancelled' | 'unavailable' | 'stale' | 'focus-required' | 'error'>;
     getPawLockSettings?(): Promise<{ state: 'on' | 'off'; idleMinutes: 1 | 5 | 15 | 30 | null;
       availability: 'available' | 'unavailable' }>;
     changePawLockSettings?(request: { enabled: boolean; idleMinutes: 1 | 5 | 15 | 30 | null }):

@@ -86,3 +86,35 @@ test('revoked Main authorization before atomic replacement leaves the prior on s
   assert.equal(checks, 1);
   assert.deepEqual(await createPawLockSettings({ directory }).read(profile), { state: 'on', idleMinutes: 5 });
 });
+
+test('verified repair restores only on and never initializes an absent policy', async t => {
+  const { directory, ledger } = await fixture(t);
+  await assert.rejects(ledger.repairOn(profile), /PAW_LOCK_SETTINGS_INVALID/);
+  await ledger.initializeOff(profile, true);
+  await ledger.save(profile, 'on', 15);
+  await rm(path.join(directory, `${profile}.json`));
+  assert.deepEqual(await ledger.read(profile), { state: 'unknown' });
+  await assert.rejects(ledger.repairOn(profile, () => false), /PAW_LOCK_SETTINGS_INVALID/);
+  assert.deepEqual(await ledger.read(profile), { state: 'unknown' });
+  assert.deepEqual(await ledger.repairOn(profile), { state: 'on', idleMinutes: 5 });
+  assert.deepEqual(await createPawLockSettings({ directory }).read(profile), { state: 'on', idleMinutes: 5 });
+  await assert.rejects(ledger.repairOn(profile), /PAW_LOCK_SETTINGS_INVALID/);
+});
+
+test('interrupted repair stays closed or retains a verified on state', async t => {
+  let failMarker = true;
+  const injected = { ...fs, async rename(from, to) {
+    if (failMarker && to.endsWith('.migrated')) throw new Error('injected marker crash');
+    return fs.rename(from, to);
+  } };
+  const { directory, ledger } = await fixture(t, injected);
+  failMarker = false;
+  await ledger.initializeOff(profile, true);
+  await rm(path.join(directory, `${profile}.migrated`));
+  failMarker = true;
+  await assert.rejects(ledger.repairOn(profile), /injected marker crash/);
+  assert.deepEqual(await ledger.read(profile), { state: 'unknown' });
+  failMarker = false;
+  assert.deepEqual(await ledger.repairOn(profile), { state: 'on', idleMinutes: 5 });
+  assert.deepEqual(await ledger.read(profile), { state: 'on', idleMinutes: 5 });
+});

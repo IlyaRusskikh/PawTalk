@@ -64,8 +64,15 @@ settings directory from a legacy profile. Missing or corrupt registered state
 remains closed. Fault tests cover both publication boundaries and replacement of
 an existing `on` setting. Main now resolves this policy before loading the
 renderer and refreshes it after profile creation, recovery and device linking.
-These modules do not
-protect against manual local modification or a full filesystem rollback.
+For a registered profile with a missing or damaged setting, Main offers an
+explicit repair. It verifies the current Friends root and a fresh Windows Hello
+result, then restores only `on` with a five-minute idle interval. The screen
+remains locked until a separate unlock. A crash between policy and credential
+marker publication remains closed and can be retried after another Hello
+verification. An unknown profile without a valid local root has no repair
+action. The repair flow has fault, Main-composition and Chromium coverage;
+installed interactive Hello remains unverified. These modules do not protect
+against manual local modification or a full filesystem rollback.
 
 Main closes protected access while confirming a setting change. Enabling,
 disabling and weakening the idle policy require fresh interactive verification;

@@ -8,7 +8,8 @@ const intervals = new Set([1, 5, 15, 30, null]);
 function createPawLockAccess({ systemAccess, lock, migration, settings, scope, focused, waitForFocus,
   onBlocked = () => {}, publish = () => {} }) {
   if (!systemAccess?.capture || !systemAccess?.status || !lock?.select || !lock?.capture ||
-      !lock?.verify || !lock?.availability || !settings?.save || !migration?.resolve || typeof focused !== 'function' ||
+      !lock?.verify || !lock?.availability || !settings?.save || !migration?.resolve ||
+      !migration?.repair || typeof focused !== 'function' ||
       typeof waitForFocus !== 'function') throw new TypeError('Invalid Paw access composition');
   let policy = { state: 'loading' };
   let revision = 0;
@@ -18,7 +19,8 @@ function createPawLockAccess({ systemAccess, lock, migration, settings, scope, f
   function status() {
     const system = systemAccess.status();
     if (system !== 'available') return system;
-    if (disposed || policy.state === 'loading' || policy.state === 'unknown') return 'unavailable';
+    if (disposed || policy.state === 'loading') return 'unavailable';
+    if (policy.state === 'unknown') return policy.profileId ? 'paw-recovery' : 'unavailable';
     if (policy.state === 'absent') return 'available';
     return lock.status().access ? 'available' : policy.state === 'on' ? 'paw-locked' : 'unavailable';
   }
@@ -131,13 +133,49 @@ function createPawLockAccess({ systemAccess, lock, migration, settings, scope, f
     }
   }
 
+  async function repair() {
+    if (disposed || changing || !focused() || policy.state !== 'unknown' ||
+        !policy.profileId || status() !== 'paw-recovery') return 'unavailable';
+    const previous = policy;
+    let confirmSystem;
+    try { confirmSystem = systemAccess.capture(); }
+    catch { return 'unavailable'; }
+    changing = true;
+    const request = ++revision;
+    policy = { state: 'loading' };
+    lock.revoke();
+    publishCurrent();
+    try {
+      const verified = await lock.verify({ purpose: 'repair', profile: previous.profileId,
+        window: scope.window, session: scope.session, focused, waitForFocus });
+      if (verified !== 'verified') return verified;
+      if (disposed || request !== revision || !focused()) return 'stale';
+      try { confirmSystem(); } catch { return 'stale'; }
+      await migration.repair(previous.profileId,
+        () => {
+          if (disposed || request !== revision || !focused() ||
+              systemAccess.status() !== 'available') throw new Error('PAW_ACCESS_CLOSED');
+          confirmSystem();
+        });
+      if (disposed || request !== revision) return 'stale';
+      return await reload() === 'paw-locked' ? 'repaired' : 'unavailable';
+    } catch { return 'unavailable'; }
+    finally {
+      changing = false;
+      if (!disposed && request === revision) {
+        policy = previous;
+        publishCurrent();
+      } else if (!disposed && policy.state === 'loading') void reload();
+    }
+  }
+
   function manualLock() {
     if (policy.state !== 'on' || disposed) return false;
     lock.revoke();
     return true;
   }
 
-  return Object.freeze({ status, capture, reload, unlock, configuration, change, manualLock, revokeTransition,
+  return Object.freeze({ status, capture, reload, unlock, configuration, change, repair, manualLock, revokeTransition,
     getStatus: () => policy.state === 'unknown' && systemAccess.status() === 'available' ? reload() : Promise.resolve(status()),
     refresh() { systemAccess.refresh(); publishCurrent(); },
     invalidate() { revision++; systemAccess.invalidate(); lock.onWindowClose(); },

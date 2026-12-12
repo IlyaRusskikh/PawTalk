@@ -564,6 +564,13 @@ function configureFriendsHistory(identity, documentUrl, messaging, pawMigration,
     authorized(event);
     return result;
   });
+  ipcMain.handle('paw-lock-repair', async (event, ...args) => {
+    authorized(event);
+    if (args.length) throw new Error('PAW_LOCK_INVALID_INPUT');
+    const result = await access.repair();
+    authorized(event);
+    return result;
+  });
   ipcMain.handle('paw-lock-settings-get', async (event, ...args) => {
     authorized(event);
     if (args.length) throw new Error('PAW_LOCK_INVALID_INPUT');

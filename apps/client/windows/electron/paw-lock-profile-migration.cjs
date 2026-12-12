@@ -11,7 +11,7 @@ const markerOrigin = profileId => `pawtalk:paw-lock-registered:v1:${profileId}`;
 // for a legacy profile that has never been migrated.
 function createPawLockProfileMigration({ identity, settings, credentials }) {
   if (typeof identity?.get !== 'function' || typeof settings?.read !== 'function' ||
-      typeof settings?.initializeOff !== 'function' ||
+      typeof settings?.initializeOff !== 'function' || typeof settings?.repairOn !== 'function' ||
       typeof credentials?.load !== 'function' || typeof credentials?.save !== 'function') {
     throw new TypeError('Protected Paw profile migration dependencies are required');
   }
@@ -46,6 +46,30 @@ function createPawLockProfileMigration({ identity, settings, credentials }) {
         if (current.state !== 'off') return { state: 'unknown', profileId };
         await credentials.save(origin, profileId);
         return { ...current, profileId };
+      });
+    },
+    repair(profileId, requireCurrent) {
+      return serialize(async () => {
+        if (typeof profileId !== 'string' || !profilePattern.test(profileId) ||
+            typeof requireCurrent !== 'function') throw new Error('PAW_LOCK_PROFILE_INVALID');
+        const profile = await identity.get();
+        if (profile?.profileId !== profileId) throw new Error('PAW_LOCK_PROFILE_INVALID');
+        const origin = markerOrigin(profileId);
+        const registered = await credentials.load(origin, { required: true });
+        if (registered !== null && registered !== profileId) throw new Error('PAW_LOCK_PROFILE_INVALID');
+        const current = await settings.read(profileId);
+        if (current.state !== 'unknown' && !(registered === null && current.state === 'on') &&
+            !(registered === profileId && current.state === 'uninitialized')) {
+          throw new Error('PAW_LOCK_PROFILE_INVALID');
+        }
+        const confirm = () => { requireCurrent(); return true; };
+        confirm();
+        if (current.state === 'unknown' || current.state === 'uninitialized') {
+          await settings.repairOn(profileId, confirm, registered === profileId);
+        }
+        confirm();
+        if (registered === null) await credentials.save(origin, profileId);
+        return { state: 'on', idleMinutes: current.state === 'on' ? current.idleMinutes : 5, profileId };
       });
     },
   });

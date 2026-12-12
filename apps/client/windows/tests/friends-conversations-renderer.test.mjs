@@ -4688,6 +4688,8 @@ async function runNavigationBadges() {
   let focused = true;
   let pawUnlockCalls = 0;
   let pawUnlockResult = 'unavailable';
+  let pawRepairCalls = 0;
+  let pawRepairResult = 'unavailable';
   let signInSettingsCalls = 0;
   const subscribe = (callbacks, callback) => {
     callbacks.add(callback);
@@ -4727,6 +4729,7 @@ async function runNavigationBadges() {
     onFriendsBadgesChanged: callback => subscribe(badgeListeners, callback),
     getFriendsSystemAccess: (...args) => deferred(systemAccessReads, args),
     unlockPaw: async () => { pawUnlockCalls++; if (pawUnlockResult === 'verified') publishSystemAccess('available'); return pawUnlockResult; },
+    repairPawLock: async () => { pawRepairCalls++; if (pawRepairResult === 'repaired') publishSystemAccess('paw-locked'); return pawRepairResult; },
     openPawWindowsSignInSettings: async () => { signInSettingsCalls++; return true; },
     onFriendsSystemAccessChanged: callback => subscribe(systemAccessListeners, callback),
   };
@@ -4850,6 +4853,19 @@ async function runNavigationBadges() {
     pawUnlockResult = 'verified';
     accessButton('Разблокировать Paw').click();
     await until(() => pawUnlockCalls === 2 && requestsTab(), 'Paw did not resume after explicit Hello verification');
+    publishSystemAccess('paw-recovery');
+    await until(() => accessButton('Восстановить блокировку Paw') && noBadges() && !requestsTab(),
+      'Damaged Paw Lock policy did not close personal content and offer verified repair');
+    accessButton('Восстановить блокировку Paw').click();
+    await until(() => pawRepairCalls === 1 && accessButton('Открыть параметры входа Windows'),
+      'Unavailable repair verification did not leave Paw closed');
+    pawRepairResult = 'repaired';
+    accessButton('Восстановить блокировку Paw').click();
+    await until(() => pawRepairCalls === 2 && accessButton('Разблокировать Paw'),
+      'Verified repair did not restore the restrictive locked state');
+    check(!requestsTab(), 'Repair bypassed the separate Paw unlock');
+    accessButton('Разблокировать Paw').click();
+    await until(() => pawUnlockCalls === 3 && requestsTab(), 'Repaired Paw did not unlock after a new verification');
     communityButton.click();
     await until(() => communityButton.getAttribute('aria-current') === 'page', 'Paw unlock interrupted Community navigation');
 

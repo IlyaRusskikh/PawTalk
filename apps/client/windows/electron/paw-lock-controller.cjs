@@ -98,13 +98,14 @@ function createPawLockController({ adapter, clock = Date.now, idleSeconds, syste
   }
 
   async function verify({ purpose, window, profile, session, focused, waitForFocus }) {
-    if (!['enable', 'unlock', 'disable', 'weaken'].includes(purpose) ||
+    if (!['enable', 'unlock', 'disable', 'weaken', 'repair'].includes(purpose) ||
         !current() || profile !== profileId || window !== windowId || session !== sessionId ||
         typeof focused !== 'function' || !focused() || pending || nativeInFlight) {
       return 'unavailable';
     }
     if ((purpose === 'unlock' || purpose === 'disable' || purpose === 'weaken') && setting !== 'on') return 'unavailable';
     if (purpose === 'enable' && setting !== 'off') return 'unavailable';
+    if (purpose === 'repair' && setting !== 'unknown') return 'unavailable';
     let confirmSystem;
     try { confirmSystem = systemAccess.capture(); } catch { return 'unavailable'; }
     const request = Object.freeze({ epoch, profileId, windowId, sessionId, purpose, startedAt: clock() });

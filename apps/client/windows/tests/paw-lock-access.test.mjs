@@ -31,7 +31,14 @@ function fixture() {
     idleSeconds: () => 0, systemAccess,
     onRevoke() { access?.revokeTransition(); },
   });
-  access = createPawLockAccess({ systemAccess, lock, migration: { resolve: async () => resolution },
+  access = createPawLockAccess({ systemAccess, lock, migration: { resolve: async () => resolution,
+    async repair(selected, confirm) {
+      assert.equal(selected, profileId);
+      confirm();
+      if (saveError) throw new Error('disk failure');
+      saves++;
+      resolution = { state: 'on', profileId: selected, idleMinutes: 5 };
+    } },
     settings: { async save(selected, state, idleMinutes, confirm) {
       assert.equal(selected, profileId);
       confirm();
@@ -80,7 +87,7 @@ test('system restriction and missing policy cannot revive an old grant', async (
   assert.throws(current);
   assert.equal(f.access.status(), 'paw-locked');
   f.setResolution({ state: 'unknown', profileId });
-  assert.equal(await f.access.reload(), 'unavailable');
+  assert.equal(await f.access.reload(), 'paw-recovery');
   assert.equal(await f.access.unlock(), 'unavailable');
   f.setResolution({ state: 'off', profileId, idleMinutes: 5 });
   assert.equal(await f.access.getStatus(), 'available', 'explicit status retry re-reads transiently unavailable policy');
@@ -151,4 +158,46 @@ test('cancel, storage failure, and late Verified after OS restriction cannot wea
   assert.equal(f.saves(), 0);
   f.setSystem('available');
   assert.equal(await f.access.reload(), 'paw-locked');
+});
+
+test('damaged policy repairs only after Hello and remains locked until a separate unlock', async () => {
+  const f = fixture();
+  f.setResolution({ state: 'unknown', profileId });
+  assert.equal(await f.access.reload(), 'paw-recovery');
+  assert.throws(() => f.access.capture(), /PAW_ACCESS_CLOSED/);
+  assert.equal(await f.access.unlock(), 'unavailable');
+  f.setNativeResult('cancelled');
+  assert.equal(await f.access.repair(), 'cancelled');
+  assert.equal(f.saves(), 0);
+  assert.equal(f.access.status(), 'paw-recovery');
+  f.setNativeResult('verified');
+  assert.equal(await f.access.repair(), 'repaired');
+  assert.equal(f.access.status(), 'paw-locked');
+  assert.equal(f.saves(), 1);
+  assert.throws(() => f.access.capture(), /PAW_ACCESS_CLOSED/);
+  assert.equal(await f.access.unlock(), 'verified');
+  assert.equal(f.access.status(), 'available');
+});
+
+test('late Hello result and failed repair cannot publish an unlocked profile', async () => {
+  const f = fixture();
+  f.setResolution({ state: 'unknown', profileId });
+  await f.access.reload();
+  f.setSaveError(true);
+  assert.equal(await f.access.repair(), 'unavailable');
+  assert.equal(f.access.status(), 'paw-recovery');
+  assert.equal(f.saves(), 0);
+  f.setSaveError(false);
+  let finish;
+  f.setNativeResult(new Promise(resolve => { finish = resolve; }));
+  const pending = f.access.repair();
+  await Promise.resolve();
+  await Promise.resolve();
+  f.setSystem('locked');
+  f.access.onSystemRestriction();
+  finish('verified');
+  assert.equal(await pending, 'stale');
+  f.setSystem('available');
+  assert.equal(f.access.status(), 'paw-recovery');
+  assert.equal(f.saves(), 0);
 });

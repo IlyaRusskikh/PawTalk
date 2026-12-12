@@ -138,6 +138,8 @@ client.then(async window => {
   const before = await credentialNames();
   assert.deepEqual(before, [], 'the fresh profile has no saved credentials');
   assert.equal(await run('window.desktop.getFriendsSystemAccess()'), 'available');
+  assert.equal(await run('window.desktop.repairPawLock()'), 'unavailable',
+    'a missing profile cannot enter the Paw Lock repair path');
   if (withQualifiedPreview) {
     assert.equal(consentOpenTLS, trustedOpenTLS, 'Main must pass only the trusted development TLS dialer to consent');
     assert.equal(qualifiedPreviewScope?.BrowserWindow, BrowserWindow);
@@ -154,7 +156,8 @@ client.then(async window => {
   });
   try {
     await other.loadURL(renderer);
-    for (const method of ['getFriendsSystemAccess', 'getFriendsIdentity', 'createFriendsIdentity', 'copyFriendsProfileId', 'copyFriendsMessageText',
+    for (const method of ['getFriendsSystemAccess', 'unlockPaw', 'repairPawLock', 'getPawLockSettings',
+      'changePawLockSettings', 'lockPaw', 'getFriendsIdentity', 'createFriendsIdentity', 'copyFriendsProfileId', 'copyFriendsMessageText',
       'copyFriendsContactCard', 'showFriendsContactCard', 'copyShownFriendsContactCard', 'inspectFriendsContactCard',
       'previewFriendsRelayChoices', 'previewFriendsRelayRevocation', 'applyFriendsRelayChoice',
       'listFriendsOwnDeviceRelays', 'applyFriendsOwnDeviceRelay', 'friendsPresenceAssignmentAvailable', 'assignFriendsPresencePublisher',
@@ -173,6 +176,13 @@ client.then(async window => {
     other.destroy();
   }
   assert.deepEqual(await credentialNames(), before, 'unauthorized creation must not write');
+
+  if (process.argv.includes('--paw-repair-only')) {
+    console.log('PASS Paw Lock repair IPC rejects a missing profile and unrelated renderer');
+    clearTimeout(watchdog);
+    app.exit(0);
+    return;
+  }
 
   const [created, concurrentlyCreated] = await run(
     'Promise.all([window.desktop.createFriendsIdentity(), window.desktop.createFriendsIdentity()])',

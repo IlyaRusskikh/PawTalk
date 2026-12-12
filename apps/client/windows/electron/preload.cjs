@@ -162,6 +162,7 @@ contextBridge.exposeInMainWorld('desktop', {
     ipcRenderer.invoke('friends-notification-preferences-set', { peerId, mode, preview, mute }),
   getFriendsSystemAccess: () => ipcRenderer.invoke('friends-system-access-get'),
   unlockPaw: () => ipcRenderer.invoke('paw-lock-unlock'),
+  repairPawLock: () => ipcRenderer.invoke('paw-lock-repair'),
   getPawLockSettings: () => ipcRenderer.invoke('paw-lock-settings-get'),
   changePawLockSettings: request => ipcRenderer.invoke('paw-lock-settings-change', request),
   lockPaw: () => ipcRenderer.invoke('paw-lock-manual'),

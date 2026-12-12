@@ -101,6 +101,19 @@ function createPawLockSettings({ directory, files = fs } = {}) {
         return { state: setting, idleMinutes: interval };
       });
     },
+    // A verified recovery restores the restrictive state. An absent policy is
+    // a first-use case and must go through the separate migration path.
+    repairOn(profileId, requireCurrent = () => true, registered = false) {
+      return serialize(async () => {
+        if (typeof requireCurrent !== 'function' || typeof registered !== 'boolean') throw invalid();
+        const current = await inspect(profileId);
+        if (current.state !== 'unknown' && !(registered && current.state === 'uninitialized')) throw invalid();
+        const { marker, setting } = locations(profileId);
+        await publish(setting, { version: 1, profileId, setting: 'on', idleMinutes: 5 }, requireCurrent);
+        await publish(marker, { version: 1, profileId }, requireCurrent);
+        return { state: 'on', idleMinutes: 5 };
+      });
+    },
   });
 }
 

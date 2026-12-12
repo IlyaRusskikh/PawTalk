@@ -138,11 +138,14 @@ export function ServerApp() {
   const returnFromRelayNodes = useRef<FriendsPage>('friends');
   const [friendsRailSearchHost, setFriendsRailSearchHost] = useState<HTMLDivElement | null>(null);
   const [friendsRailDirectoryHost, setFriendsRailDirectoryHost] = useState<HTMLDivElement | null>(null);
-  const { access: friendsSystemAccess, retry: retryFriendsAccess, unlock: unlockPaw } = useFriendsSystemAccess();
+  const { access: friendsSystemAccess, retry: retryFriendsAccess, unlock: unlockPaw,
+    repair: repairPawLock } = useFriendsSystemAccess();
   const [pawUnlockFailure, setPawUnlockFailure] = useState<'cancelled' | 'unavailable' | 'focus-required' | 'error'>();
   const [pawUnlockPending, setPawUnlockPending] = useState(false);
   useEffect(() => {
-    if (friendsSystemAccess !== 'paw-locked') { setPawUnlockFailure(undefined); setPawUnlockPending(false); }
+    if (friendsSystemAccess !== 'paw-locked' && friendsSystemAccess !== 'paw-recovery') {
+      setPawUnlockFailure(undefined); setPawUnlockPending(false);
+    }
   }, [friendsSystemAccess]);
   const friendsAvailable = friendsSystemAccess === 'available';
   const friendsBadges = useFriendsBadges(friendsAvailable);
@@ -164,7 +167,8 @@ export function ServerApp() {
       }
       return;
     }
-    if (friendsSystemAccess === 'locked' || friendsSystemAccess === 'paw-locked' || friendsSystemAccess === 'unavailable') {
+    if (friendsSystemAccess === 'locked' || friendsSystemAccess === 'paw-locked' ||
+        friendsSystemAccess === 'paw-recovery' || friendsSystemAccess === 'unavailable') {
       restoreFriendsHeading.current = true;
       if (document.activeElement === document.body) restrictedPawHeading.current?.focus();
       return;
@@ -1627,7 +1631,8 @@ export function ServerApp() {
         {showFriends.history && showFriends.directory && friendsPage === 'friends' &&
           <div ref={setFriendsRailDirectoryHost} className="friends-rail-dialogs-host"/>}
       </nav> : pawRestricted ? friendsSystemAccess !== 'loading' && <p className="member-empty">
-        {t(friendsSystemAccess === 'locked' || friendsSystemAccess === 'paw-locked' ? 'Хранилище заблокировано' : 'Хранилище недоступно')}
+        {t(friendsSystemAccess === 'locked' || friendsSystemAccess === 'paw-locked' ||
+          friendsSystemAccess === 'paw-recovery' ? 'Хранилище заблокировано' : 'Хранилище недоступно')}
       </p> : <div className="member-home-navigation">
         <button type="button" onClick={openJoinDialog}><Icon name="invite"/>{t('Присоединиться')}</button>
         <button type="button" onClick={openHostDialog}><Icon name="plus"/>{hostAction}</button>
@@ -1741,7 +1746,7 @@ export function ServerApp() {
         onOpenRelayNodes={() => openFriendsPage('relay-nodes')} onLeaveRelayNodes={() => openFriendsPage(returnFromRelayNodes.current)}/>
     </div> : pawRestricted ? <div className="member-welcome friends-access-gate">
       <Icon name="lock" size={48}/>
-      <h1 ref={restrictedPawHeading} tabIndex={-1} aria-live="polite">{t(friendsSystemAccess === 'locked' || friendsSystemAccess === 'paw-locked' ? 'Личное пространство заблокировано' :
+      <h1 ref={restrictedPawHeading} tabIndex={-1} aria-live="polite">{t(friendsSystemAccess === 'locked' || friendsSystemAccess === 'paw-locked' || friendsSystemAccess === 'paw-recovery' ? 'Личное пространство заблокировано' :
         friendsSystemAccess === 'loading' ? 'Проверяем доступ к личному пространству…' : 'Личное пространство недоступно')}</h1>
       {friendsSystemAccess === 'locked' && <p>{t('Разблокируйте сеанс Windows, чтобы вернуться к личному пространству.')}</p>}
       {friendsSystemAccess === 'paw-locked' && <>
@@ -1754,6 +1759,23 @@ export function ServerApp() {
             if (result !== 'verified' && result !== 'stale') setPawUnlockFailure(result);
           }, () => setPawUnlockFailure('error')).finally(() => setPawUnlockPending(false));
         }}>{t('Разблокировать Paw')}</Button>}
+        {pawUnlockFailure && <p role="alert">{t(pawUnlockFailure === 'cancelled'
+          ? 'Проверка отменена. Paw остаётся заблокированным.' : pawUnlockFailure === 'focus-required'
+            ? 'Вернитесь в окно PawTalk и повторите разблокирование.' :
+              'Windows Hello сейчас недоступен. Проверьте параметры входа Windows или восстановите клиент.')}</p>}
+        {(pawUnlockFailure === 'unavailable' || pawUnlockFailure === 'error') && window.desktop?.openPawWindowsSignInSettings &&
+          <Button type="button" onClick={() => void window.desktop?.openPawWindowsSignInSettings?.()}>{t('Открыть параметры входа Windows')}</Button>}
+      </>}
+      {friendsSystemAccess === 'paw-recovery' && <>
+        <p>{t('Настройка блокировки повреждена. Подтвердите личность средствами Windows, чтобы восстановить защищённое состояние.')}</p>
+        {repairPawLock && <Button type="button" disabled={pawUnlockPending} onClick={() => {
+          if (pawUnlockPending) return;
+          setPawUnlockFailure(undefined);
+          setPawUnlockPending(true);
+          void repairPawLock().then(result => {
+            if (result !== 'repaired' && result !== 'stale') setPawUnlockFailure(result);
+          }, () => setPawUnlockFailure('error')).finally(() => setPawUnlockPending(false));
+        }}>{t('Восстановить блокировку Paw')}</Button>}
         {pawUnlockFailure && <p role="alert">{t(pawUnlockFailure === 'cancelled'
           ? 'Проверка отменена. Paw остаётся заблокированным.' : pawUnlockFailure === 'focus-required'
             ? 'Вернитесь в окно PawTalk и повторите разблокирование.' :
