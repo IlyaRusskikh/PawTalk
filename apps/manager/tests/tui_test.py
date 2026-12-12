@@ -271,10 +271,11 @@ raise SystemExit(fullscreen_tui('en',execute))
             os.write(master,b'\x1b')
             wait_for(b'What to do')
             os.write(master,b'\x1bOB\r')
-            progress = wait_for(b'Recorded 2023-11-14 22:13 UTC')
-            for start in range(0,128,32):
+            progress = wait_for(b'The outcome of this operation is unconfirmed.')
+            self.assertIn(b'Selected operation',progress)
+            for start in range(0,64,32):
                 self.assertIn(bytes(range(start,start+32)).hex().encode(),progress)
-            self.assertIn(b'The outcome of this operation is unconfirmed.',progress)
+            self.assertNotIn(bytes(range(64,96)).hex().encode(),progress)
             os.write(master,b'\x1b')
             wait_for(b'What to do')
             os.write(master,b'\x1bOB'*2+b'\r')
@@ -875,7 +876,7 @@ raise SystemExit(fullscreen_tui('en',execute))
             self.assertEqual(command,('status',))
             return 0,'{"installed":false}'
 
-        with patch.object(cli,'WINDOWS',True), patch('builtins.input',side_effect=['7','3','','0','0']), contextlib.redirect_stdout(output):
+        with patch.object(cli,'WINDOWS',True), patch('builtins.input',side_effect=['7','3','0','0','0']), contextlib.redirect_stdout(output):
             self.assertEqual(cli.tui('en',execute),0)
         self.assertIn('DM Relay',output.getvalue())
         self.assertIn(cli.text('tui_relay_service_unsupported','en'),output.getvalue())
@@ -884,7 +885,7 @@ raise SystemExit(fullscreen_tui('en',execute))
         self.assertIn(cli.text('tui_relay_progress_unknown','en'),output.getvalue())
         self.assertIn(operation,output.getvalue())
         self.assertEqual([command for command in commands if command != ('status',)],
-                         [('tui-relay-overview',), ('tui-relay-reset-progress',)])
+                         [('tui-relay-overview',), ('tui-relay-reset-progress',), ('tui-relay-overview',)])
 
     def test_relay_overview_confirms_refreshes_and_rechecks_scoped_service_actions(self):
         def snapshot(host,service,allowed):
@@ -1194,6 +1195,34 @@ raise SystemExit(fullscreen_tui('en',execute))
                 self.assertEqual(list(drawn.values()).count(current['generation']),2)
                 self.assertEqual(drawn[23],cli.text('tui_back',lang))
 
+    def test_relay_progress_keeps_selected_id_across_new_operations_and_missing_evidence(self):
+        selected = {'id':'a'*64,'generation':'c'*64}
+        later = {'id':'b'*64,'generation':'d'*64}
+        for lang in ('ru','en'):
+            with self.subTest(lang=lang):
+                # Each language gets the same sequence of verified snapshots.
+                sequence = iter((
+                    {'available':True,'current':selected,'lastConfirmed':None},
+                    {'available':True,'current':later,'lastConfirmed':{**selected,'recordedAtMs':1700000000000}},
+                    {'available':True,'current':later,'lastConfirmed':{**later,'recordedAtMs':1700000001000}},
+                    {'available':False,'current':None,'lastConfirmed':None},
+                ))
+                bodies = []
+                def execute(*command):
+                    self.assertEqual(command,('tui-relay-reset-progress',))
+                    return 0,json.dumps(next(sequence))
+                def choose(_heading,_items,**kwargs):
+                    bodies.append('\n'.join(kwargs['status']))
+                    return (0,) if len(bodies) < 4 else None
+                ui = SimpleNamespace(lang=lang,choose_timed=choose)
+                cli.tui_relay_progress_screen(execute,ui)
+                self.assertEqual(len(bodies),4)
+                self.assertTrue(all(selected['id'] in body and later['id'] not in body for body in bodies))
+                self.assertIn(cli.text('tui_relay_progress_unknown',lang),bodies[0])
+                self.assertIn(cli.text('tui_relay_progress_historical',lang),bodies[1])
+                self.assertIn(cli.text('tui_relay_progress_not_retained',lang),bodies[2])
+                self.assertIn(cli.text('tui_relay_progress_unavailable',lang),bodies[3])
+
     def test_invalid_or_unavailable_recovery_snapshot_does_not_make_claims(self):
         current = {'id':'a'*64,'generation':'b'*64}
         cases = [(1,'private error'), (0,'not JSON'),
@@ -1212,7 +1241,7 @@ raise SystemExit(fullscreen_tui('en',execute))
         with tempfile.TemporaryDirectory() as root, contextlib.redirect_stdout(output), \
              patch.object(sys.stdin,'isatty',return_value=True), patch.object(output,'isatty',return_value=True), \
              patch.object(cli,'admin',return_value=True), patch.object(cli,'fullscreen_tui',cli.tui), \
-             patch('builtins.input',side_effect=['7','3','','0','0']):
+             patch('builtins.input',side_effect=['7','3','0','0','0']):
             args = ['--root',root,'--lang','en','--no-systemd']
             self.assertEqual(cli.main([*args,'tui']),0)
             directory = Path(root)/'var/lib/pawtalk-manager'

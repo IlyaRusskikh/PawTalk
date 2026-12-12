@@ -791,3 +791,7 @@ The outgoing status dialog keeps four fixed milestones: queued, Relay accepted, 
 ## Keyboard access to protected message actions
 
 An outgoing text row remains keyboard focusable when its only available actions are protected author edit and delete. Context Menu or Shift+F10 opens the existing menu; it offers those actions only when the current conversation and exact message both carry mutation capability. The menu does not infer a local removal right from remote mutation. A Chromium renderer test covers the capability-only path through the existing mutation callback and a refused result.
+
+## Relay recovery operation view
+
+The Manager TUI keeps the verified recovery operation ID selected when the operator opens its progress view. Manual or timed checks continue to inspect the same ID; a later current operation does not silently replace it. A matching durable result is shown as confirmed history, while an ID no longer present in the retained journal has an unknown outcome. The screen does not authorize reset, prove that Relay is running, or infer message delivery. The host journal currently exposes only the current operation and last confirmed result; a full per-operation outcome feed and durable stop latch require separate backend contracts.

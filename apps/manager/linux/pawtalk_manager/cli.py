@@ -300,6 +300,14 @@ MESSAGES = {
  'tui_relay_progress_operation':('ID операции','Operation ID'),
  'tui_relay_progress_generation':('Поколение','Generation'),
  'tui_relay_progress_recorded':('Записано {date}','Recorded {date}'),
+ 'tui_relay_progress_selected':('Выбранная операция','Selected operation'),
+ 'tui_relay_progress_historical':('Восстановление подтверждено, но эта запись уже не текущая.',
+                                  'Recovery is confirmed, but this record is no longer current.'),
+ 'tui_relay_progress_not_retained':('Выбранный ID отсутствует в доступных записях. Исход неизвестен.',
+                                    'The selected ID is absent from available records. Its outcome is unknown.'),
+ 'tui_relay_progress_other_current':('Сейчас проверяется другая операция; выбранный ID сохранён на этом экране.',
+                                     'A different operation is now current; this screen keeps the selected ID.'),
+ 'tui_relay_progress_refresh':('Проверить этот ID снова','Check this ID again'),
  'tui_logs':('Последние записи журнала','Recent logs'),
  'tui_doctor':('Проверить состояние','Check health'),
  'tui_start':('Запустить сервер','Start server'),
@@ -1222,36 +1230,63 @@ def tui_relay_reset_action(execute, snapshot):
     return None
 
 
-def tui_relay_reset_progress(lang,execute):
+def _tui_relay_progress_snapshot(execute):
     code, output = execute('tui-relay-reset-progress')
-    live = text('tui_relay_live',lang)
-    unavailable = '\n\n'.join((text('tui_relay_progress_unavailable',lang),live))
     if code:
-        return unavailable
+        return None
     try:
         result = json.loads(output)
         if (not isinstance(result,dict) or set(result) != {'available','current','lastConfirmed'}
                 or result['available'] is not True):
-            return unavailable
+            return None
         current, last = result['current'], result['lastConfirmed']
         for record, fields in ((current,{'id','generation'}), (last,{'id','generation','recordedAtMs'})):
             if record is not None and (not isinstance(record,dict) or set(record) != fields
                     or any(not isinstance(record[key],str) or not re.fullmatch(r'[a-f0-9]{64}',record[key])
                            for key in ('id','generation'))):
-                return unavailable
+                return None
         if last is not None:
             recorded = last['recordedAtMs']
             if type(recorded) is not int or not 1 <= recorded <= 2**53 - 1:
-                return unavailable
-            date = time.strftime('%Y-%m-%d %H:%M UTC',time.gmtime(recorded//1000))
+                return None
+            time.gmtime(recorded // 1000)
             if current is not None and current['id'] == last['id'] and current['generation'] != last['generation']:
-                return unavailable
-    except (ValueError,RecursionError,OverflowError,OSError):
-        return unavailable
+                return None
+    except (TypeError,ValueError,RecursionError,OverflowError,OSError):
+        return None
+    return current, last
+
+
+def _tui_relay_progress_body(lang, snapshot, operation_id=None):
+    live = text('tui_relay_live',lang)
+    if snapshot is None:
+        rows = ([text('tui_relay_progress_selected',lang), operation_id, ''] if operation_id else [])
+        return '\n'.join([*rows,text('tui_relay_progress_unavailable',lang),'',live])
+    current, last = snapshot
 
     def details(record):
         return [text('tui_relay_progress_operation',lang), record['id'],
                 text('tui_relay_progress_generation',lang), record['generation']]
+    def recorded(record):
+        date = time.strftime('%Y-%m-%d %H:%M UTC',time.gmtime(record['recordedAtMs']//1000))
+        return text('tui_relay_progress_recorded',lang).format(date=date)
+
+    if operation_id is not None:
+        rows = [text('tui_relay_progress_selected',lang), operation_id]
+        if current is not None and current['id'] == operation_id:
+            rows.extend([text('tui_relay_progress_generation',lang), current['generation']])
+            if last is not None and last['id'] == operation_id:
+                rows.extend([text('tui_relay_progress_matching',lang), recorded(last)])
+            else:
+                rows.append(text('tui_relay_progress_unknown',lang))
+        elif last is not None and last['id'] == operation_id:
+            rows.extend([text('tui_relay_progress_generation',lang), last['generation'],
+                         recorded(last), text('tui_relay_progress_historical',lang)])
+        else:
+            rows.append(text('tui_relay_progress_not_retained',lang))
+        if current is not None and current['id'] != operation_id:
+            rows.append(text('tui_relay_progress_other_current',lang))
+        return '\n'.join([*rows,'',live])
 
     rows = [text('tui_relay_progress_current',lang)]
     if current is None:
@@ -1263,8 +1298,33 @@ def tui_relay_reset_progress(lang,execute):
     if last is None:
         rows.append(text('tui_relay_progress_none_last',lang))
     else:
-        rows.extend([*details(last),text('tui_relay_progress_recorded',lang).format(date=date)])
+        rows.extend([*details(last),recorded(last)])
     return '\n'.join([*rows,'',live])
+
+
+def tui_relay_reset_progress(lang,execute):
+    return _tui_relay_progress_body(lang,_tui_relay_progress_snapshot(execute))
+
+
+def tui_relay_progress_screen(execute,ui):
+    """Keep one observed operation ID in view across later status refreshes."""
+    selected_id = None
+    title = text('tui_relay_progress',ui.lang)
+    refresh = text('tui_relay_progress_refresh',ui.lang)
+    while True:
+        snapshot = _tui_relay_progress_snapshot(execute)
+        if selected_id is None and snapshot is not None:
+            current,last = snapshot
+            record = current or last
+            selected_id = record['id'] if record is not None else None
+        body = _tui_relay_progress_body(ui.lang,snapshot,selected_id)
+        choose_timed = getattr(ui,'choose_timed',None)
+        if choose_timed is None:
+            action = ui.choose(title,[refresh],status=body.splitlines())
+        else:
+            action = choose_timed(title,[refresh],status=body.splitlines(),interval=10)
+        if action is None:
+            return
 
 
 def _tui_relay_intake_action(execute):
@@ -1436,7 +1496,8 @@ def tui_relay_overview(execute, ui, warning_preferences=None):
                     except (OSError, ValueError):
                         thresholds = None
         elif choice < base_items:
-            ui.show(progress,tui_relay_reset_progress(lang,execute))
+            tui_relay_progress_screen(execute,ui)
+            refresh = True
         else:
             action = available[choice-base_items]
             label = items[choice]
