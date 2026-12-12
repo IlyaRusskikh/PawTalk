@@ -103,35 +103,47 @@ function createFriendsSystemAccess({ platform, powerMonitor, isBound, onBlocked,
   });
 }
 
-function registerFriendsSystemAccessIPC({ ipcMain, authorized, access, identity, clipboard, captureForeground, canQueueFirstContact, ownInviteCodes }) {
+function registerFriendsSystemAccessIPC({ ipcMain, authorized, access, identity, clipboard, captureForeground, canQueueFirstContact, ownInviteCodes, onIdentityChanged }) {
   ipcMain.handle('friends-system-access-get', (event, ...args) => {
     authorized(event);
     if (args.length) throw new Error('FRIENDS_SYSTEM_ACCESS_INVALID_INPUT');
-    return access.status();
+    return Promise.resolve(access.getStatus?.() ?? access.status()).then(state => {
+      authorized(event);
+      return state;
+    });
   });
 
+  let pendingCreates = 0;
   for (const method of ['get', 'create']) {
     ipcMain.handle(`friends-identity-${method}`, async (event, ...args) => {
       authorized(event);
       if (args.length) throw new Error('FRIENDS_IDENTITY_INVALID_INPUT');
       const confirm = access.capture();
-      let profile;
+      if (method === 'create') pendingCreates++;
       try {
-        profile = await identity[method]();
-      } catch (error) {
+        let profile;
+        try {
+          profile = await identity[method]();
+        } catch (error) {
+          authorized(event);
+          confirm();
+          const code = error?.code;
+          if (code === 'SECURE_STORAGE_UNAVAILABLE' || code === 'FRIENDS_ROOT_INVALID' ||
+              code === 'FRIENDS_DPAPI_UNAVAILABLE' || code === 'FRIENDS_DPAPI_VERSION' ||
+              code === 'FRIENDS_DPAPI_CORRUPT' || code === 'FRIENDS_DPAPI_UNSEAL_FAILED' ||
+              code === 'FRIENDS_LEGACY_UNAVAILABLE') throw new Error(code);
+          throw new Error('FRIENDS_IDENTITY_UNAVAILABLE');
+        }
         authorized(event);
         confirm();
-        const code = error?.code;
-        if (code === 'SECURE_STORAGE_UNAVAILABLE' || code === 'FRIENDS_ROOT_INVALID' ||
-            code === 'FRIENDS_DPAPI_UNAVAILABLE' || code === 'FRIENDS_DPAPI_VERSION' ||
-            code === 'FRIENDS_DPAPI_CORRUPT' || code === 'FRIENDS_DPAPI_UNSEAL_FAILED' ||
-            code === 'FRIENDS_LEGACY_UNAVAILABLE') throw new Error(code);
-        throw new Error('FRIENDS_IDENTITY_UNAVAILABLE');
+        return profile === null ? null : { profileId: profile.profileId,
+          ...(profile.recoveryRequired === true && { recoveryRequired: true }) };
+      } finally {
+        // Both explicit creation callers share the same root publication.
+        // Refresh the profile policy after all of them have confirmed their
+        // original access generation, including a writer that lost its reply.
+        if (method === 'create' && --pendingCreates === 0) await onIdentityChanged?.();
       }
-      authorized(event);
-      confirm();
-      return profile === null ? null : { profileId: profile.profileId,
-        ...(profile.recoveryRequired === true && { recoveryRequired: true }) };
     });
   }
 

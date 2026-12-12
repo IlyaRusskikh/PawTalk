@@ -277,7 +277,7 @@ type FriendsDirectoryPage = { status: 'ready'; rows: FriendsDirectoryRow[]; next
   | Exclude<FriendsHistoryPage, { status: 'ready' }>;
 type FriendsStorageInitialization = { status: 'initialized' } | Exclude<FriendsHistoryPage, { status: 'ready' }>;
 type FriendsBadgeCounts = { unreadMessages: number; incomingRequests: number };
-type FriendsSystemAccess = 'available' | 'locked' | 'unavailable';
+type FriendsSystemAccess = 'available' | 'locked' | 'paw-locked' | 'unavailable';
 interface HostCheckResult {
   state: 'internet' | 'unconfirmed' | 'error' | 'cancelled'; tcp: [boolean, boolean]; udp: boolean;
   reason?: 'no-interface' | 'no-public-ip' | 'ports-in-use' | 'check-failed' | 'checker-unavailable';
@@ -407,6 +407,7 @@ interface Window {
       preview: FriendsNotificationPreferences['preview'], mute: FriendsNotificationMute):
       Promise<FriendsNotificationPreferencesResult<'updated'>>;
     getFriendsSystemAccess?(): Promise<FriendsSystemAccess>;
+    unlockPaw?(): Promise<'verified' | 'cancelled' | 'unavailable' | 'stale' | 'focus-required' | 'error'>;
     onFriendsSystemAccessChanged?(callback: (access: FriendsSystemAccess) => void): () => void;
     searchFriendsHistory?(peerId: string | null, query: string, cursor?: string | null,
       filters?: FriendsHistorySearchFilters): Promise<FriendsHistorySearchPage>;

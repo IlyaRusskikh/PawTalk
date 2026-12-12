@@ -84,7 +84,7 @@ function registerFriendsDeviceLinkIPC({ ipcMain, authorized, captureDocument, ca
           requireCurrent: fingerprint => fingerprint === pairing.pairingFingerprint && current() });
         if (!current()) return locked;
         if (linked?.status !== 'linked' || linked.profileId !== pairing.profileId) return unavailable;
-        onLinked?.();
+        await onLinked?.();
         return { status: 'linked', profileId: linked.profileId };
       }
       const result = await identity.cancelPreparedDeviceLink({ requireCurrent: current });

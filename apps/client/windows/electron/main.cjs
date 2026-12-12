@@ -9,7 +9,7 @@ const memberFetch=require('./membership-transport.cjs').membershipTransport(sess
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 const { localInvitation, verifyInvitation, serverCertificate, connectionError } = require('./connection.cjs');
-const { X509Certificate } = require('node:crypto');
+const { X509Certificate, randomUUID } = require('node:crypto');
 const { externalLinkHandler } = require('./external-links.cjs');
 const { serverURL, invitation } = require('./address.cjs');
 const { diagnosticCommand } = require('./diagnostic-command.cjs');
@@ -85,6 +85,11 @@ const { queueFriendsFileIntent, queueFriendsGalleryIntent, queueFriendsSelectedF
 const { createFriendsGalleryDraft } = require('./friends-gallery-draft.cjs');
 const { createFriendsLinkPreviewFetcher } = require('./friends-link-preview-fetch.cjs');
 const { createFriendsSystemAccess, registerFriendsSystemAccessIPC } = require('./friends-system-access.cjs');
+const { createPawLockController } = require('./paw-lock-controller.cjs');
+const { createPawLockSettings } = require('./paw-lock-settings.cjs');
+const { createPawLockProfileMigration } = require('./paw-lock-profile-migration.cjs');
+const { createPawLockNativeAdapter } = require('./paw-lock-native-adapter.cjs');
+const { createPawLockAccess } = require('./paw-lock-access.cjs');
 const { registerFriendsProfileDetailsIPC, loadFriendsProfileDetails } = require('./friends-profile-details.cjs');
 const { dmProfilePayloadCeiling } = require('./dm-profile-envelope.cjs');
 const { DMStorageKeyProvider, reauthorizedDMStorageId } = require('./dm-storage-keys.cjs');
@@ -152,6 +157,9 @@ try { native = require(app.isPackaged ? path.join(process.resourcesPath, 'pawtal
 let friendsDPAPI;
 try { friendsDPAPI = require(app.isPackaged ? path.join(process.resourcesPath, 'pawtalk_friends_dpapi.node')
   : '../native/friends-protection/build/Release/pawtalk_friends_dpapi.node'); } catch {}
+let pawHello;
+try { pawHello = require(app.isPackaged ? path.join(process.resourcesPath, 'pawtalk_hello.node')
+  : '../native/build/Release/pawtalk_hello.node'); } catch {}
 function friendsProtection(scope) {
   return createFriendsProtection({ native: friendsDPAPI, legacy: safeStorage, scope });
 }
@@ -166,7 +174,7 @@ function authorized(event) {
   if (event.sender !== win?.webContents || event.senderFrame !== win.webContents.mainFrame) throw new Error('Unauthorized IPC');
 }
 
-function configureFriendsHistory(identity, documentUrl, messaging) {
+function configureFriendsHistory(identity, documentUrl, messaging, pawMigration) {
   const messengerRoot = path.join(app.getPath('userData'), 'messenger');
   const reauthorizedDirectories = new Map();
   const nativePath = app.isPackaged
@@ -299,12 +307,8 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
   function isBound() {
     return !quitting && documentReady && win && !win.isDestroyed() && !contents.isDestroyed() && win.webContents === contents;
   }
-  const access = createFriendsSystemAccess({
-    platform: process.platform, powerMonitor, isBound, onBlocked() {
-      toasts.clear();
-      revokeHistory();
-    },
-    publish(state) {
+  let access;
+  function publishAccess(state) {
       try {
         if (isBound()) contents.send('friends-system-access-changed', state);
       } catch {
@@ -316,7 +320,37 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
         void history.resumeOutbox();
         ownDeviceRelay?.wake();
       });
-    },
+  }
+  const systemAccess = createFriendsSystemAccess({
+    platform: process.platform, powerMonitor, isBound,
+    onBlocked() { access?.onSystemRestriction(); },
+    publish(state) { publishAccess(access ? access.status() : state); },
+  });
+  const pawWindowId = randomUUID();
+  const pawSessionId = randomUUID();
+  const pawLock = createPawLockController({
+    adapter: createPawLockNativeAdapter({ native: pawHello, getWindow: () => win, windowId: pawWindowId }),
+    idleSeconds: () => powerMonitor.getSystemIdleTime(), systemAccess,
+    onRevoke() { access?.revokeTransition(); },
+  });
+  access = createPawLockAccess({ systemAccess, lock: pawLock, migration: pawMigration,
+    scope: { window: pawWindowId, session: pawSessionId },
+    focused: () => isBound() && win.isVisible() && !win.isMinimized() && win.isFocused(),
+    waitForFocus: () => new Promise(resolve => {
+      if (!isBound() || win.isFocused()) { resolve(); return; }
+      const target = win;
+      function settle() {
+        clearTimeout(timer);
+        target.removeListener('focus', settle);
+        target.removeListener('closed', settle);
+        resolve();
+      }
+      const timer = setTimeout(settle, 30_000);
+      target.once('focus', settle);
+      target.once('closed', settle);
+    }),
+    onBlocked() { toasts.clear(); revokeHistory(); },
+    publish: publishAccess,
   });
   const openStore = async (profileId, initialize) => {
     if (process.platform !== 'win32' || !fs.existsSync(nativePath)) return null;
@@ -521,7 +555,15 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
   });
   const ownInviteCodes = messaging?.enableOwnInvites === true;
   registerFriendsSystemAccessIPC({ ipcMain, authorized, access, identity, clipboard, captureForeground,
-    canQueueFirstContact: Boolean(firstContact), ownInviteCodes });
+    canQueueFirstContact: Boolean(firstContact), ownInviteCodes,
+    onIdentityChanged: () => access.reload() });
+  ipcMain.handle('paw-lock-unlock', async (event, ...args) => {
+    authorized(event);
+    if (args.length) throw new Error('PAW_LOCK_INVALID_INPUT');
+    const result = await access.unlock();
+    authorized(event);
+    return result;
+  });
   const withRelaySelection = work => history.withRelaySelectionAccess(profileId => relayDevice.get(profileId), work);
   const ownPresence = nativeSignal?.ownDeviceSync?.presence;
   const localPresenceIssuer = ownPresence?.assignmentTTL === undefined ? undefined : {
@@ -718,7 +760,8 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
       await new Promise(resolve => setImmediate(resolve));
       return result.response === 1;
     },
-    onLinked() {
+    async onLinked() {
+      await access.reload();
       void history.resumeOutbox();
       publishFriendsActivity();
       void ownDeviceRelay?.stop().then(() => ownDeviceRelay.wake());
@@ -747,7 +790,7 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
       await new Promise(resolve => setImmediate(resolve));
       return result.response === 1;
     },
-    onRecovered() { publishFriendsActivity(); },
+    async onRecovered() { await access.reload(); publishFriendsActivity(); },
   });
   registerFriendsBadgeIPC({ ipcMain, authorized, badges });
   let relayPromptForeground;
@@ -1014,7 +1057,7 @@ function configureFriendsHistory(identity, documentUrl, messaging) {
       } };
     },
   });
-  return history;
+  return Object.freeze({ ...history, initializePawLock: () => access.reload() });
 }
 
 function registerIPC() {
@@ -1545,9 +1588,12 @@ else {
     win.webContents.on('render-process-gone', restoreAudio);
     win.on('close', event => { if (!quitting) { event.preventDefault(); win.hide(); } });
     const friendsIdentity = new FriendsIdentity(credentials);
+    const pawSettings = createPawLockSettings({ directory: path.join(app.getPath('userData'), 'paw-lock') });
+    const pawMigration = createPawLockProfileMigration({ identity: friendsIdentity, settings: pawSettings, credentials });
     const appDocument = path.join(__dirname, '../dist/index.html');
     friendsHistory = configureFriendsHistory(friendsIdentity, devURL ? new URL(devURL).href : pathToFileURL(appDocument).href,
-      developmentFriendsMessaging ?? { acceptedConsent: createFriendsNativeConsentProvider({ credentials, friendsIdentity }) });
+      developmentFriendsMessaging ?? { acceptedConsent: createFriendsNativeConsentProvider({ credentials, friendsIdentity }) }, pawMigration);
+    await friendsHistory.initializePawLock();
     registerIPC();
     if (showOnLaunch) win.show();
     membershipIPC.start();

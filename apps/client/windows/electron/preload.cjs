@@ -161,6 +161,7 @@ contextBridge.exposeInMainWorld('desktop', {
   setFriendsNotificationPreferences: (peerId, mode, preview, mute) =>
     ipcRenderer.invoke('friends-notification-preferences-set', { peerId, mode, preview, mute }),
   getFriendsSystemAccess: () => ipcRenderer.invoke('friends-system-access-get'),
+  unlockPaw: () => ipcRenderer.invoke('paw-lock-unlock'),
   onFriendsSystemAccessChanged: callback => listen('friends-system-access-changed', callback),
   searchFriendsHistory: (peerId, query, cursor = null, filters) => ipcRenderer.invoke('friends-history-search',
     { peerId, query, cursor, ...(filters === undefined ? {} : { filters }) }),

@@ -1,9 +1,11 @@
 # EAR-16 Paw Lock qualification boundary
 
-This development tree contains an isolated Main-side controller prototype in
-`apps/client/windows/electron/paw-lock-controller.cjs`. Main does not import it,
-the renderer cannot call it, and no setting is exposed. Paw Lock is **not enabled**
-in production or installed clients. The prototype tests access generations,
+This development tree connects the Main-side controller in
+`apps/client/windows/electron/paw-lock-controller.cjs` to the existing Friends
+access gate. A stored `on` policy closes protected Main operations and displays
+an unlock action, but no setting to enable Paw Lock is exposed yet. The ordinary
+installer does not include the Hello addon; Paw Lock is **not enabled** in
+production clients. The controller tests access generations,
 profile/window/session binding, timer-driven idle revocation, late results,
 duplicate requests and the system-dialog focus transition using a synthetic adapter.
 
@@ -41,14 +43,14 @@ The unpublished installed Friends QA build recipe now includes the same MSVC-bui
 `pawtalk_hello.node` from the exact source checkout. Its installed Electron probe
 checks the copied binary hash, loads the module, calls availability and rejects an
 invalid HWND. Once run, this checks packaging and native loading only; a configured Hello
-user, real window prompt, lock transition and production Main wiring remain open.
+user, real window prompt and installed Main behavior remain open.
 The ordinary PawTalk installer still does not activate Paw Lock.
 
 `paw-lock-native-adapter.cjs` now binds the controller-facing API to one Main-owned
 BrowserWindow. It obtains that window's actual native handle only after checking
 that the window is alive, visible, and focused. A foreign window ID, caller-supplied
 handle, personal prompt or missing addon fails closed. This binding has synthetic
-tests; it is not yet imported by Main or exercised with a real Hello prompt.
+tests; Main imports it, but a real Hello prompt through Main is unverified.
 
 
 The isolated `paw-lock-settings.cjs` store has a profile-scoped marker and a
@@ -59,13 +61,13 @@ migration can finish exactly that incomplete `off` record. A protected credentia
 marker in `paw-lock-profile-migration.cjs` distinguishes later loss of the whole
 settings directory from a legacy profile. Missing or corrupt registered state
 remains closed. Fault tests cover both publication boundaries and replacement of
-an existing `on` setting. These modules are not yet wired to Main and do not
+an existing `on` setting. Main now resolves this policy before loading the
+renderer and refreshes it after profile creation, recovery and device linking.
+These modules do not
 protect against manual local modification or a full filesystem rollback.
 
-Before exposing the option, wire the settings store through a verified profile
-migration path. Enabling, disabling and weakening the idle policy require
-fresh interactive verification. Bind the controller to the existing
-`friends-system-access` gate and its IPC generation checks, then audit every Paw
+Before exposing the option, enabling, disabling and weakening the idle policy
+require fresh interactive verification and an atomic setting update. Audit every Paw
 IPC, protected history/outbox, Relay receiver, drafts, badges, notifications,
 clipboard, tray/taskbar and renderer cache. Community operations must continue.
 Do not treat a visual overlay as authorization.

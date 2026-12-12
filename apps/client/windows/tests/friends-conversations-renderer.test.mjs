@@ -4685,6 +4685,7 @@ async function runNavigationBadges() {
     self:{ effectiveProfileId:profileId, profileId, deviceId:'fixture-device', role:'member', permissions:[] },
     channels:[communityChannel], profiles:[], bindings:[], members:[], devices:[], voice:[] };
   let focused = true;
+  let pawUnlockCalls = 0;
   const subscribe = (callbacks, callback) => {
     callbacks.add(callback);
     return () => { callbacks.delete(callback); };
@@ -4722,6 +4723,7 @@ async function runNavigationBadges() {
     getFriendsBadges: (...args) => deferred(badgeReads, args),
     onFriendsBadgesChanged: callback => subscribe(badgeListeners, callback),
     getFriendsSystemAccess: (...args) => deferred(systemAccessReads, args),
+    unlockPaw: async () => { pawUnlockCalls++; publishSystemAccess('available'); return 'verified'; },
     onFriendsSystemAccessChanged: callback => subscribe(systemAccessListeners, callback),
   };
   const savedHasFocus = document.hasFocus;
@@ -4829,6 +4831,16 @@ async function runNavigationBadges() {
     publishSystemAccess('available');
     await delay(60);
     check(communityButton.getAttribute('aria-current') === 'page', 'Restored Windows access interrupted Community');
+
+    publishSystemAccess('paw-locked');
+    paw().click();
+    await until(() => accessButton('Разблокировать Paw') && noBadges(),
+      'Paw Lock did not hide private navigation and show its explicit Windows verification action');
+    check(pawUnlockCalls === 0 && !retryAccess(), 'Paw Lock auto-unlocked or offered a system-status retry');
+    accessButton('Разблокировать Paw').click();
+    await until(() => pawUnlockCalls === 1 && requestsTab(), 'Paw did not resume after explicit Hello verification');
+    communityButton.click();
+    await until(() => communityButton.getAttribute('aria-current') === 'page', 'Paw unlock interrupted Community navigation');
 
     const settingsDialog = () => document.querySelector('dialog.settings-modal[open]');
     const nodesDialog = () => document.querySelector('dialog[open][aria-label="Узлы"]');

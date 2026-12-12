@@ -2,8 +2,8 @@ import { useCallback, useLayoutEffect, useRef, useState } from 'react';
 
 type Access = FriendsSystemAccess | 'loading';
 
-export function useFriendsSystemAccess(): { access: Access; retry?: () => void } {
-  const { getFriendsSystemAccess, onFriendsSystemAccessChanged } = window.desktop ?? {};
+export function useFriendsSystemAccess(): { access: Access; retry?: () => void; unlock?: () => Promise<void> } {
+  const { getFriendsSystemAccess, onFriendsSystemAccessChanged, unlockPaw } = window.desktop ?? {};
   const [access, setAccess] = useState<Access>(() => {
     if (!getFriendsSystemAccess && !onFriendsSystemAccessChanged) return 'available';
     return getFriendsSystemAccess && onFriendsSystemAccessChanged ? 'loading' : 'unavailable';
@@ -30,7 +30,7 @@ export function useFriendsSystemAccess(): { access: Access; retry?: () => void }
       if (!active) return;
       waitingForFocus = next === 'available' && !foreground();
       if (waitingForFocus) setAccess('loading');
-      else setAccess(next === 'available' || next === 'locked' ? next : 'unavailable');
+      else setAccess(next === 'available' || next === 'locked' || next === 'paw-locked' ? next : 'unavailable');
     }
 
     function onForeground() {
@@ -81,5 +81,8 @@ export function useFriendsSystemAccess(): { access: Access; retry?: () => void }
     };
   }, [getFriendsSystemAccess, onFriendsSystemAccessChanged]);
 
-  return { access, retry: canRetry ? retry : undefined };
+  return { access, retry: canRetry ? retry : undefined,
+    // Main publishes the new access generation after a verified Hello result.
+    // A renderer-side success response must never grant access by itself.
+    unlock: unlockPaw ? async () => { await unlockPaw(); } : undefined };
 }

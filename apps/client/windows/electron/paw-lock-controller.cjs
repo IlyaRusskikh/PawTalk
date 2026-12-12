@@ -1,7 +1,7 @@
 'use strict';
 
-// EAR-16 contract prototype. This module is deliberately not loaded by Main until
-// an installed, qualified Windows Hello adapter and persistence migration exist.
+// EAR-16 controller. Main loads it behind the stored policy and protected access
+// gate; ordinary installers still leave Paw Lock unavailable until native qualification.
 const intervals = new Set([1, 5, 15, 30, null]);
 const profilePattern = /^[a-f0-9]{64}$/;
 

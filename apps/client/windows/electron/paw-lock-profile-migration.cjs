@@ -1,7 +1,10 @@
 'use strict';
 
 const profilePattern = /^[a-f0-9]{64}$/;
-const markerOrigin = profileId => `pawtalk:friends:paw-lock-registered:v1:${profileId}`;
+// This non-secret safety marker uses the existing OS-protected credential slot.
+// A legacy Friends root must remain readable on clients without the new DPAPI
+// addon; using a Friends-secret origin here would accidentally require it.
+const markerOrigin = profileId => `pawtalk:paw-lock-registered:v1:${profileId}`;
 
 // The credential marker is independent of the settings directory. Losing both
 // settings files after a profile has used Paw Lock therefore cannot be mistaken

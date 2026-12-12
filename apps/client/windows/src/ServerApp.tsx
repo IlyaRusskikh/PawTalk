@@ -138,7 +138,7 @@ export function ServerApp() {
   const returnFromRelayNodes = useRef<FriendsPage>('friends');
   const [friendsRailSearchHost, setFriendsRailSearchHost] = useState<HTMLDivElement | null>(null);
   const [friendsRailDirectoryHost, setFriendsRailDirectoryHost] = useState<HTMLDivElement | null>(null);
-  const { access: friendsSystemAccess, retry: retryFriendsAccess } = useFriendsSystemAccess();
+  const { access: friendsSystemAccess, retry: retryFriendsAccess, unlock: unlockPaw } = useFriendsSystemAccess();
   const friendsAvailable = friendsSystemAccess === 'available';
   const friendsBadges = useFriendsBadges(friendsAvailable);
   const friendsBadgeId = useId();
@@ -159,7 +159,7 @@ export function ServerApp() {
       }
       return;
     }
-    if (friendsSystemAccess === 'locked' || friendsSystemAccess === 'unavailable') {
+    if (friendsSystemAccess === 'locked' || friendsSystemAccess === 'paw-locked' || friendsSystemAccess === 'unavailable') {
       restoreFriendsHeading.current = true;
       if (document.activeElement === document.body) restrictedPawHeading.current?.focus();
       return;
@@ -1622,7 +1622,7 @@ export function ServerApp() {
         {showFriends.history && showFriends.directory && friendsPage === 'friends' &&
           <div ref={setFriendsRailDirectoryHost} className="friends-rail-dialogs-host"/>}
       </nav> : pawRestricted ? friendsSystemAccess !== 'loading' && <p className="member-empty">
-        {t(friendsSystemAccess === 'locked' ? 'Хранилище заблокировано' : 'Хранилище недоступно')}
+        {t(friendsSystemAccess === 'locked' || friendsSystemAccess === 'paw-locked' ? 'Хранилище заблокировано' : 'Хранилище недоступно')}
       </p> : <div className="member-home-navigation">
         <button type="button" onClick={openJoinDialog}><Icon name="invite"/>{t('Присоединиться')}</button>
         <button type="button" onClick={openHostDialog}><Icon name="plus"/>{hostAction}</button>
@@ -1736,9 +1736,13 @@ export function ServerApp() {
         onOpenRelayNodes={() => openFriendsPage('relay-nodes')} onLeaveRelayNodes={() => openFriendsPage(returnFromRelayNodes.current)}/>
     </div> : pawRestricted ? <div className="member-welcome friends-access-gate">
       <Icon name="lock" size={48}/>
-      <h1 ref={restrictedPawHeading} tabIndex={-1} aria-live="polite">{t(friendsSystemAccess === 'locked' ? 'Личное пространство заблокировано' :
+      <h1 ref={restrictedPawHeading} tabIndex={-1} aria-live="polite">{t(friendsSystemAccess === 'locked' || friendsSystemAccess === 'paw-locked' ? 'Личное пространство заблокировано' :
         friendsSystemAccess === 'loading' ? 'Проверяем доступ к личному пространству…' : 'Личное пространство недоступно')}</h1>
       {friendsSystemAccess === 'locked' && <p>{t('Разблокируйте сеанс Windows, чтобы вернуться к личному пространству.')}</p>}
+      {friendsSystemAccess === 'paw-locked' && <>
+        <p>{t('Подтвердите личность средствами Windows, чтобы открыть Paw.')}</p>
+        {unlockPaw && <Button type="button" onClick={() => void unlockPaw()}>{t('Разблокировать Paw')}</Button>}
+      </>}
       {friendsSystemAccess === 'unavailable' && <p>{t('Не удалось подтвердить доступ к личному пространству.')}</p>}
       {friendsSystemAccess === 'unavailable' && retryFriendsAccess &&
         <Button type="button" onClick={retryFriendsAccess}>{t('Проверить доступ ещё раз')}</Button>}

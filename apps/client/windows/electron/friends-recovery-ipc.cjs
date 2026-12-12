@@ -45,7 +45,7 @@ function registerFriendsRecoveryIPC({ ipcMain, authorized, captureDocument, capt
       const restored = await identity.recoverIdentity({ code, expectedProfileId: profile.profileId, requireCurrent });
       if (!requireCurrent()) return { status: 'locked' };
       if (!restored) return { status: 'unavailable' };
-      onRecovered?.();
+      await onRecovered?.();
       return { status: 'recovered', profileId: restored.profileId };
     } catch {
       authorized(event);

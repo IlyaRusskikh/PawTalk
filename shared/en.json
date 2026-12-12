@@ -1363,6 +1363,8 @@
   "Проверить доступ ещё раз": "Check access again",
   "Вернуться на сервер": "Return to server",
   "Разблокируйте сеанс Windows, чтобы вернуться к личному пространству.": "Unlock your Windows session to return to your personal space.",
+  "Подтвердите личность средствами Windows, чтобы открыть Paw.": "Verify your identity with Windows to open Paw.",
+  "Разблокировать Paw": "Unlock Paw",
   "Не удалось подтвердить доступ к личному пространству.": "Could not verify access to your personal space.",
   "Заблокированные": "Blocked contacts",
   "Нет заблокированных контактов.": "There are no blocked contacts.",

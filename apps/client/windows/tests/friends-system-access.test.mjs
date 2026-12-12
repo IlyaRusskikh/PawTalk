@@ -10,7 +10,7 @@ const { FriendsIdentity } = account;
 const { serializeContactCard } = contactExchange;
 const profileId = 'a'.repeat(64);
 
-function fixture(t, { platform = 'win32', identity = {} } = {}) {
+function fixture(t, { platform = 'win32', identity = {}, onIdentityChanged } = {}) {
   let idleState = 'active';
   let isBound = true;
   let foreground = true;
@@ -35,7 +35,7 @@ function fixture(t, { platform = 'win32', identity = {} } = {}) {
   registerFriendsSystemAccessIPC({
     ipcMain: { handle: (channel, handler) => handlers.set(channel, handler) },
     authorized(event) { if (event !== invoker) throw new Error('Unauthorized IPC'); },
-    access, identity, clipboard: { writeText: text => copies.push(text) },
+    access, identity, onIdentityChanged, clipboard: { writeText: text => copies.push(text) },
     captureForeground() {
       const revision = foregroundRevision;
       const confirm = () => {
@@ -53,6 +53,21 @@ function fixture(t, { platform = 'win32', identity = {} } = {}) {
     invoke: (channel, ...args) => Promise.resolve().then(() => handlers.get(channel)(invoker, ...args)),
   };
 }
+
+test('concurrent explicit root creation refreshes Paw policy after both callers confirm', async t => {
+  let release;
+  const pending = new Promise(resolve => { release = resolve; });
+  let changes = 0;
+  let setup;
+  setup = fixture(t, { identity: { create: () => pending },
+    onIdentityChanged() { changes++; setup.access.invalidate(); } });
+  const first = setup.invoke('friends-identity-create');
+  const second = setup.invoke('friends-identity-create');
+  await Promise.resolve();
+  release({ profileId });
+  assert.deepEqual(await Promise.all([first, second]), [{ profileId }, { profileId }]);
+  assert.equal(changes, 1);
+});
 
 test('Windows lock and suspend events enforce the idle-state probe and publish transport-only status', async t => {
   const setup = fixture(t);
