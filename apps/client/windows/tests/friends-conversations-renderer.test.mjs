@@ -24,6 +24,7 @@ import { FriendsContactCardVerifier } from '/src/FriendsContactCardDialog.tsx';
 import { PollDialog } from '/src/PollDialog.tsx';
 import { ChecklistDialog } from '/src/Checklist.tsx';
 import { FriendsProfile, getFriendsProfileAccess } from '/src/FriendsProfile.tsx';
+import { PawLockSettings } from '/src/PawLockSettings.tsx';
 import { FriendsConversations } from '/src/FriendsConversations.tsx';
 import { FriendsDirectory } from '/src/FriendsDirectory.tsx';
 import { FriendsDeviceLinkDialog } from '/src/FriendsDeviceLinkDialog.tsx';
@@ -4686,6 +4687,8 @@ async function runNavigationBadges() {
     channels:[communityChannel], profiles:[], bindings:[], members:[], devices:[], voice:[] };
   let focused = true;
   let pawUnlockCalls = 0;
+  let pawUnlockResult = 'unavailable';
+  let signInSettingsCalls = 0;
   const subscribe = (callbacks, callback) => {
     callbacks.add(callback);
     return () => { callbacks.delete(callback); };
@@ -4723,7 +4726,8 @@ async function runNavigationBadges() {
     getFriendsBadges: (...args) => deferred(badgeReads, args),
     onFriendsBadgesChanged: callback => subscribe(badgeListeners, callback),
     getFriendsSystemAccess: (...args) => deferred(systemAccessReads, args),
-    unlockPaw: async () => { pawUnlockCalls++; publishSystemAccess('available'); return 'verified'; },
+    unlockPaw: async () => { pawUnlockCalls++; if (pawUnlockResult === 'verified') publishSystemAccess('available'); return pawUnlockResult; },
+    openPawWindowsSignInSettings: async () => { signInSettingsCalls++; return true; },
     onFriendsSystemAccessChanged: callback => subscribe(systemAccessListeners, callback),
   };
   const savedHasFocus = document.hasFocus;
@@ -4838,7 +4842,14 @@ async function runNavigationBadges() {
       'Paw Lock did not hide private navigation and show its explicit Windows verification action');
     check(pawUnlockCalls === 0 && !retryAccess(), 'Paw Lock auto-unlocked or offered a system-status retry');
     accessButton('Разблокировать Paw').click();
-    await until(() => pawUnlockCalls === 1 && requestsTab(), 'Paw did not resume after explicit Hello verification');
+    await until(() => pawUnlockCalls === 1 && accessButton('Открыть параметры входа Windows'),
+      'Unavailable Hello did not keep Paw closed with a recovery action');
+    check(!requestsTab(), 'Unavailable Hello opened private navigation');
+    accessButton('Открыть параметры входа Windows').click();
+    await until(() => signInSettingsCalls === 1, 'Windows sign-in recovery action was not forwarded');
+    pawUnlockResult = 'verified';
+    accessButton('Разблокировать Paw').click();
+    await until(() => pawUnlockCalls === 2 && requestsTab(), 'Paw did not resume after explicit Hello verification');
     communityButton.click();
     await until(() => communityButton.getAttribute('aria-current') === 'page', 'Paw unlock interrupted Community navigation');
 
@@ -7238,8 +7249,55 @@ async function runUnreadDirectoryPagination() {
   }
 }
 
+async function runPawLockSettings() {
+  const host = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(host);
+  let configuration = { state:'off', idleMinutes:5, availability:'unavailable' };
+  const changes = [];
+  let opened = 0;
+  let locked = 0;
+  const control = label => [...host.querySelectorAll('button')].find(item => item.textContent.trim() === label);
+  const render = () => root.render(createElement(PawLockSettings, {
+    get: async () => configuration,
+    change: request => deferred(changes, [request]),
+    lock: async () => { locked++; return true; },
+    openSignIn: async () => { opened++; return true; },
+  }));
+  try {
+    render();
+    await until(() => control('Открыть параметры входа Windows'), 'Missing Hello recovery action');
+    check(!control('Включить блокировку Paw'), 'Paw offered enable without a native verifier');
+    control('Открыть параметры входа Windows').click();
+    await until(() => opened === 1, 'Sign-in settings action was not forwarded');
+    flushSync(() => root.unmount());
+    configuration = { ...configuration, availability:'available' };
+    const activeRoot = createRoot(host);
+    activeRoot.render(createElement(PawLockSettings, {
+      get: async () => configuration,
+      change: request => deferred(changes, [request]),
+      lock: async () => { locked++; return true; },
+      openSignIn: async () => { opened++; return true; },
+    }));
+    await until(() => control('Включить блокировку Paw'), 'Available Hello did not offer enable');
+    const select = host.querySelector('select');
+    select.value = '1';
+    select.dispatchEvent(new Event('change', { bubbles:true }));
+    control('Включить блокировку Paw').click();
+    const cancelled = await request(changes, 0, [{ enabled:true, idleMinutes:1 }]);
+    check(control('Включить блокировку Paw')?.disabled, 'Enable remained interactive during Hello verification');
+    cancelled.resolve('cancelled');
+    await until(() => host.textContent.includes('Настройка не изменена.'), 'Cancelled Hello did not preserve the off state');
+    control('Включить блокировку Paw').click();
+    (await request(changes, 1, [{ enabled:true, idleMinutes:1 }])).resolve('saved');
+    await until(() => control('Заблокировать Paw сейчас'), 'Verified enable did not show lock control');
+    control('Заблокировать Paw сейчас').click();
+    await until(() => locked === 1, 'Manual Paw lock was not forwarded');
+    activeRoot.unmount();
+  } finally { host.remove(); }
+}
+
 const result = document.getElementById('test-result');
-run().then(runUnreadDirectoryPagination).then(runInteractiveCardActions).then(runInteractiveCreationForms).then(runFirstContactActions).then(runOwnInvitationActions).then(runPeerProfileActions).then(runFirstDeviceUnavailable).then(runIdentityRecovery).then(runNotificationTargetNavigation).then(runWindowsNotificationAvailability).then(runAuthenticatedTextMutationActions).then(runMutationOnlyMessageMenu).then(runFriendsTypingLifecycle).then(runSharedPinsActions).then(runFriendsVoiceActions).then(runFriendsVideoActions).then(runFriendsAttachmentGroupHistory).then(runFriendsAttachmentGroupUnreadBoundary).then(runFriendsTransientSending).then(runFriendsTextRetryReadiness).then(runFriendsGalleryDeliveryStatus).then(runFriendsGalleryComposer).then(runFriendsLinkPreviewActions).then(() => {
+run().then(runUnreadDirectoryPagination).then(runInteractiveCardActions).then(runInteractiveCreationForms).then(runFirstContactActions).then(runOwnInvitationActions).then(runPeerProfileActions).then(runFirstDeviceUnavailable).then(runIdentityRecovery).then(runNotificationTargetNavigation).then(runWindowsNotificationAvailability).then(runAuthenticatedTextMutationActions).then(runMutationOnlyMessageMenu).then(runFriendsTypingLifecycle).then(runSharedPinsActions).then(runFriendsVoiceActions).then(runFriendsVideoActions).then(runFriendsAttachmentGroupHistory).then(runFriendsAttachmentGroupUnreadBoundary).then(runFriendsTransientSending).then(runFriendsTextRetryReadiness).then(runFriendsGalleryDeliveryStatus).then(runFriendsGalleryComposer).then(runFriendsLinkPreviewActions).then(runPawLockSettings).then(() => {
   result.textContent = 'FRIENDS_RENDERER_PASS';
 }, error => {
   result.textContent = 'FRIENDS_RENDERER_FAIL: ' + error.message;

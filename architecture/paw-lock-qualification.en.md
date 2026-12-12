@@ -3,9 +3,10 @@
 This development tree connects the Main-side controller in
 `apps/client/windows/electron/paw-lock-controller.cjs` to the existing Friends
 access gate. A stored `on` policy closes protected Main operations and displays
-an unlock action, but no setting to enable Paw Lock is exposed yet. The ordinary
-installer does not include the Hello addon; Paw Lock is **not enabled** in
-production clients. The controller tests access generations,
+an unlock action. The profile page now displays local lock controls; an actual
+enable requires an interactive verified Hello result and a current Main access
+generation. The ordinary installer does not include the Hello addon, so enabling
+remains unavailable in production clients. The controller tests access generations,
 profile/window/session binding, timer-driven idle revocation, late results,
 duplicate requests and the system-dialog focus transition using a synthetic adapter.
 
@@ -66,8 +67,13 @@ renderer and refreshes it after profile creation, recovery and device linking.
 These modules do not
 protect against manual local modification or a full filesystem rollback.
 
-Before exposing the option, enabling, disabling and weakening the idle policy
-require fresh interactive verification and an atomic setting update. Audit every Paw
+Main closes protected access while confirming a setting change. Enabling,
+disabling and weakening the idle policy require fresh interactive verification;
+the setting file is replaced only while the same access generation is current.
+Cancellation or a late result leaves the previous setting. The profile UI shows
+manual lock, the idle interval and a fixed Windows sign-in settings action when
+Hello is unavailable. These paths have synthetic and Chromium coverage, not an
+installed interactive Hello result. Audit every Paw
 IPC, protected history/outbox, Relay receiver, drafts, badges, notifications,
 clipboard, tray/taskbar and renderer cache. Community operations must continue.
 Do not treat a visual overlay as authorization.

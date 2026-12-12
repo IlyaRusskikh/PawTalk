@@ -174,7 +174,7 @@ function authorized(event) {
   if (event.sender !== win?.webContents || event.senderFrame !== win.webContents.mainFrame) throw new Error('Unauthorized IPC');
 }
 
-function configureFriendsHistory(identity, documentUrl, messaging, pawMigration) {
+function configureFriendsHistory(identity, documentUrl, messaging, pawMigration, pawSettings) {
   const messengerRoot = path.join(app.getPath('userData'), 'messenger');
   const reauthorizedDirectories = new Map();
   const nativePath = app.isPackaged
@@ -333,7 +333,7 @@ function configureFriendsHistory(identity, documentUrl, messaging, pawMigration)
     idleSeconds: () => powerMonitor.getSystemIdleTime(), systemAccess,
     onRevoke() { access?.revokeTransition(); },
   });
-  access = createPawLockAccess({ systemAccess, lock: pawLock, migration: pawMigration,
+  access = createPawLockAccess({ systemAccess, lock: pawLock, migration: pawMigration, settings: pawSettings,
     scope: { window: pawWindowId, session: pawSessionId },
     focused: () => isBound() && win.isVisible() && !win.isMinimized() && win.isFocused(),
     waitForFocus: () => new Promise(resolve => {
@@ -563,6 +563,39 @@ function configureFriendsHistory(identity, documentUrl, messaging, pawMigration)
     const result = await access.unlock();
     authorized(event);
     return result;
+  });
+  ipcMain.handle('paw-lock-settings-get', async (event, ...args) => {
+    authorized(event);
+    if (args.length) throw new Error('PAW_LOCK_INVALID_INPUT');
+    const result = await access.configuration();
+    authorized(event);
+    return result;
+  });
+  ipcMain.handle('paw-lock-settings-change', async (event, ...args) => {
+    authorized(event);
+    const request = args.length === 1 ? args[0] : null;
+    if (!request || typeof request !== 'object' || Array.isArray(request) ||
+        Reflect.ownKeys(request).sort().join(',') !== 'enabled,idleMinutes' ||
+        typeof request.enabled !== 'boolean' || ![1, 5, 15, 30, null].includes(request.idleMinutes)) {
+      throw new Error('PAW_LOCK_INVALID_INPUT');
+    }
+    const result = await access.change({ enabled: request.enabled, idleMinutes: request.idleMinutes });
+    authorized(event);
+    return result;
+  });
+  ipcMain.handle('paw-lock-manual', (event, ...args) => {
+    authorized(event);
+    if (args.length) throw new Error('PAW_LOCK_INVALID_INPUT');
+    const confirm = access.capture();
+    confirm();
+    return access.manualLock();
+  });
+  ipcMain.handle('paw-lock-signin-settings', async (event, ...args) => {
+    authorized(event);
+    if (args.length || process.platform !== 'win32') return false;
+    await shell.openExternal('ms-settings:signinoptions');
+    authorized(event);
+    return true;
   });
   const withRelaySelection = work => history.withRelaySelectionAccess(profileId => relayDevice.get(profileId), work);
   const ownPresence = nativeSignal?.ownDeviceSync?.presence;
@@ -1592,7 +1625,7 @@ else {
     const pawMigration = createPawLockProfileMigration({ identity: friendsIdentity, settings: pawSettings, credentials });
     const appDocument = path.join(__dirname, '../dist/index.html');
     friendsHistory = configureFriendsHistory(friendsIdentity, devURL ? new URL(devURL).href : pathToFileURL(appDocument).href,
-      developmentFriendsMessaging ?? { acceptedConsent: createFriendsNativeConsentProvider({ credentials, friendsIdentity }) }, pawMigration);
+      developmentFriendsMessaging ?? { acceptedConsent: createFriendsNativeConsentProvider({ credentials, friendsIdentity }) }, pawMigration, pawSettings);
     await friendsHistory.initializePawLock();
     registerIPC();
     if (showOnLaunch) win.show();

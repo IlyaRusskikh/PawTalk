@@ -49,11 +49,12 @@ function createPawLockSettings({ directory, files = fs } = {}) {
       return { state: record.setting, idleMinutes: record.idleMinutes };
     } catch { return { state: 'unknown' }; }
   }
-  async function publish(location, value) {
+  async function publish(location, value, requireCurrent = () => true) {
     await files.mkdir(directory, { recursive: true });
     const temporary = `${location}.tmp`;
     try {
       await files.writeFile(temporary, JSON.stringify(value), { mode: 0o600, flush: true });
+      if (!requireCurrent()) throw invalid();
       await files.rename(temporary, location);
     } catch (error) {
       if (files.rm) await files.rm(temporary, { force: true }).catch(() => {});
@@ -89,13 +90,14 @@ function createPawLockSettings({ directory, files = fs } = {}) {
       });
     },
     // Main must require fresh interactive verification before calling this method.
-    save(profileId, setting, interval) {
+    save(profileId, setting, interval, requireCurrent = () => true) {
       return serialize(async () => {
-        if ((setting !== 'on' && setting !== 'off') || !idleMinutes.has(interval)) throw invalid();
+        if ((setting !== 'on' && setting !== 'off') || !idleMinutes.has(interval) ||
+            typeof requireCurrent !== 'function') throw invalid();
         const current = await inspect(profileId);
         if (current.state === 'uninitialized' || current.state === 'unknown') throw invalid();
         await publish(locations(profileId).setting,
-          { version: 1, profileId, setting, idleMinutes: interval });
+          { version: 1, profileId, setting, idleMinutes: interval }, requireCurrent);
         return { state: setting, idleMinutes: interval };
       });
     },

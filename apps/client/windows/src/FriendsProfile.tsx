@@ -6,6 +6,7 @@ import { FriendsContactCardVerifier, FriendsOwnContactCard, type FriendsFirstCon
 import { FriendsRailHistorySearch } from './FriendsHistorySearch';
 import { FriendsNotificationDialog } from './FriendsNotificationDialog';
 import { FriendsProfileDetails, type FriendsProfileDetailsAccess } from './FriendsProfileDetails';
+import { PawLockSettings, type PawLockSettingsAccess } from './PawLockSettings';
 import { FriendsDeviceRoster, type FriendsDeviceRosterAccess } from './FriendsDeviceRoster';
 import { FriendsDeviceLinkDialog, type FriendsDeviceLinkAccess } from './FriendsDeviceLinkDialog';
 import { FriendsRelayNodes, type FriendsRelayDenylistAccess } from './FriendsRelayNodes';
@@ -34,6 +35,7 @@ function protectionIssue(error: unknown): 'unavailable' | 'format' | 'recovery' 
 type FriendsProfileAccess = {
   load(): Promise<PublicFriendsIdentity | null>;
   details?: FriendsProfileDetailsAccess;
+  pawLock?: PawLockSettingsAccess;
   deviceRoster?: FriendsDeviceRosterAccess;
   linkDevice?: FriendsDeviceLinkAccess;
   recovery?: NonNullable<NonNullable<Window['desktop']>['friendsIdentityRecovery']>;
@@ -90,7 +92,8 @@ export function getFriendsProfileAccess(): FriendsProfileAccess | null {
     copyFriendsMessageText, saveFriendsAttachment, previewFriendsAttachment, queueFriendsAttachment, retryFriendsAttachment,
     requestFriendsAttachmentDownload,
     actOnFriendsInteractiveMessage, createFriendsInteractiveMessage,
-    getFriendsSystemAccess, onFriendsSystemAccessChanged,
+    getFriendsSystemAccess, onFriendsSystemAccessChanged, getPawLockSettings, changePawLockSettings,
+    lockPaw, openPawWindowsSignInSettings,
     openFriendsConversation, resumeFriendsConversation, markFriendsConversationRead, setFriendsContactAlias, setFriendsContactIdentityConfirmation,
     setFriendsContactFavorite, setFriendsContactHidden, saveFriendsDraft, sendFriendsConversation, readFriendsDeliveryStatuses, retryFriendsText, restoreFriendsPendingTextDraft, mutateFriendsText,
     setFriendsSharedPin, readFriendsSharedPins, listFriendsSharedPins,
@@ -111,6 +114,9 @@ export function getFriendsProfileAccess(): FriendsProfileAccess | null {
   return typeof getFriendsIdentity === 'function' && typeof createFriendsIdentity === 'function'
     ? {
       load: getFriendsIdentity, create: createFriendsIdentity,
+      pawLock: getPawLockSettings && changePawLockSettings && lockPaw && openPawWindowsSignInSettings
+        ? { get: getPawLockSettings, change: changePawLockSettings, lock: lockPaw,
+          openSignIn: openPawWindowsSignInSettings } : undefined,
       details: getFriendsProfileDetails && setFriendsProfileDetails && onFriendsHistoryCleared
         ? { get: getFriendsProfileDetails, set: setFriendsProfileDetails, onClear: onFriendsHistoryCleared } : undefined,
       firstDevice: friendsFirstDeviceSetupPreview && friendsFirstDeviceSetupApply
@@ -205,7 +211,7 @@ type CopyStatus = { status: 'idle' | 'copied' } | { status: 'copying' | 'error';
 export type FriendsPage = 'friends' | 'requests' | 'add-contact' | 'blocked' | 'profile' | 'relay-nodes';
 
 export function FriendsProfile({ load, create, recovery, copy, copyContactCard, inspectContactCard, showContactCard, copyShownContactCard, ownInvites, onPrivacyClear, relayChoices, relayNodes, firstContact, firstDevice,
-  probeRelayNode, relayDenylist, copyRelayReport, relayInvitation, relayCandidates, details, deviceRoster, linkDevice, history, directory, blocked, page, headingRef, onCreated, onOpenFriends,
+  probeRelayNode, relayDenylist, copyRelayReport, relayInvitation, relayCandidates, details, pawLock, deviceRoster, linkDevice, history, directory, blocked, page, headingRef, onCreated, onOpenFriends,
   onOpenRelayNodes, onLeaveRelayNodes, railSearchHost, railDirectoryHost, notificationTarget, onNotificationHandled }: FriendsProfileAccess & {
   page: FriendsPage;
   headingRef?: Ref<HTMLHeadingElement>;
@@ -456,6 +462,7 @@ export function FriendsProfile({ load, create, recovery, copy, copyContactCard, 
         {firstDevice && <FriendsFirstDeviceControl key={state.profileId} profileId={state.profileId}
           {...firstDevice} onClear={onPrivacyClear}/>}
         {deviceRoster && <FriendsDeviceRoster key={state.profileId} profileId={state.profileId} {...deviceRoster}/>}
+        {pawLock && <PawLockSettings key={state.profileId} {...pawLock}/>}
         {linkDevice && <Button type="button" aria-haspopup="dialog" onClick={event => openDeviceLink(event.currentTarget)}>
           {t('Добавить устройство Paw')}
         </Button>}

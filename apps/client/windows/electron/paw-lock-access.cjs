@@ -3,14 +3,17 @@
 // Composes the established Windows session gate with optional Paw Lock. The
 // renderer sees only a status; every protected Main operation captures both
 // generations and verifies them again before publishing its result.
-function createPawLockAccess({ systemAccess, lock, migration, scope, focused, waitForFocus,
+const intervals = new Set([1, 5, 15, 30, null]);
+
+function createPawLockAccess({ systemAccess, lock, migration, settings, scope, focused, waitForFocus,
   onBlocked = () => {}, publish = () => {} }) {
   if (!systemAccess?.capture || !systemAccess?.status || !lock?.select || !lock?.capture ||
-      !lock?.verify || !migration?.resolve || typeof focused !== 'function' ||
+      !lock?.verify || !lock?.availability || !settings?.save || !migration?.resolve || typeof focused !== 'function' ||
       typeof waitForFocus !== 'function') throw new TypeError('Invalid Paw access composition');
   let policy = { state: 'loading' };
   let revision = 0;
   let disposed = false;
+  let changing = false;
 
   function status() {
     const system = systemAccess.status();
@@ -74,17 +77,74 @@ function createPawLockAccess({ systemAccess, lock, migration, scope, focused, wa
     return status() === 'available' ? 'verified' : 'stale';
   }
 
+  async function configuration() {
+    const confirm = capture();
+    const selected = policy;
+    if (!['on', 'off'].includes(selected.state) || !selected.profileId) throw new Error('PAW_LOCK_PROFILE_UNAVAILABLE');
+    let availability = 'unavailable';
+    try { availability = await lock.availability() === 'available' ? 'available' : 'unavailable'; }
+    catch { /* Missing Hello remains unavailable. */ }
+    confirm();
+    return Object.freeze({ state: selected.state, idleMinutes: selected.idleMinutes, availability });
+  }
+
+  async function change(input) {
+    const { enabled, idleMinutes } = input ?? {};
+    if (typeof enabled !== 'boolean' || !intervals.has(idleMinutes) || disposed || changing || !focused() ||
+        !['on', 'off'].includes(policy.state) || !policy.profileId || status() !== 'available') return 'unavailable';
+    const previous = policy;
+    const desired = enabled ? 'on' : 'off';
+    if (previous.state === desired && previous.idleMinutes === idleMinutes) return 'saved';
+    const currentInterval = previous.idleMinutes;
+    const weakened = previous.state === 'on' && desired === 'on' &&
+      (idleMinutes === null || currentInterval !== null && idleMinutes > currentInterval);
+    const purpose = previous.state === 'off' && desired === 'on' ? 'enable' :
+      previous.state === 'on' && desired === 'off' ? 'disable' : weakened ? 'weaken' : null;
+    let confirmSystem;
+    try { confirmSystem = systemAccess.capture(); }
+    catch { return 'unavailable'; }
+    changing = true;
+    const request = ++revision;
+    policy = { state: 'loading' };
+    lock.revoke();
+    publishCurrent();
+    try {
+      if (purpose) {
+        const verified = await lock.verify({ purpose, profile: previous.profileId,
+          window: scope.window, session: scope.session, focused, waitForFocus });
+        if (verified !== 'verified') return verified;
+      }
+      if (disposed || request !== revision || !focused()) return 'stale';
+      try { confirmSystem(); } catch { return 'stale'; }
+      await settings.save(previous.profileId, desired, idleMinutes,
+        () => !disposed && request === revision && focused() && systemAccess.status() === 'available' &&
+          (confirmSystem(), true));
+      if (disposed || request !== revision) return 'stale';
+      return await reload() === (desired === 'off' ? 'available' : 'paw-locked') ? 'saved' : 'unavailable';
+    } catch { return 'unavailable'; }
+    finally {
+      changing = false;
+      if (!disposed && request === revision) {
+        policy = previous;
+        publishCurrent();
+      } else if (!disposed && policy.state === 'loading') void reload();
+    }
+  }
+
   function manualLock() {
     if (policy.state !== 'on' || disposed) return false;
     lock.revoke();
     return true;
   }
 
-  return Object.freeze({ status, capture, reload, unlock, manualLock, revokeTransition,
+  return Object.freeze({ status, capture, reload, unlock, configuration, change, manualLock, revokeTransition,
     getStatus: () => policy.state === 'unknown' && systemAccess.status() === 'available' ? reload() : Promise.resolve(status()),
     refresh() { systemAccess.refresh(); publishCurrent(); },
     invalidate() { revision++; systemAccess.invalidate(); lock.onWindowClose(); },
-    onSystemRestriction() { lock.onSystemRestriction(); },
+    onSystemRestriction() {
+      if (changing) revision++;
+      lock.onSystemRestriction();
+    },
     dispose() { disposed = true; revision++; lock.dispose(); systemAccess.dispose(); },
   });
 }

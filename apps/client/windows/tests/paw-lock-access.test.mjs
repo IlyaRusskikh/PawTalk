@@ -13,6 +13,9 @@ function fixture() {
   let resolution = { state: 'absent' };
   let access;
   let blocked = 0;
+  let nativeResult = 'verified';
+  let saveError = false;
+  let saves = 0;
   const published = [];
   const systemAccess = {
     status: () => system,
@@ -24,16 +27,25 @@ function fixture() {
     refresh() {}, invalidate() { generation++; }, dispose() { generation++; },
   };
   const lock = createPawLockController({
-    adapter: { availability: async () => 'available', verify: async () => 'verified' },
+    adapter: { availability: async () => 'available', verify: async () => nativeResult },
     idleSeconds: () => 0, systemAccess,
     onRevoke() { access?.revokeTransition(); },
   });
   access = createPawLockAccess({ systemAccess, lock, migration: { resolve: async () => resolution },
+    settings: { async save(selected, state, idleMinutes, confirm) {
+      assert.equal(selected, profileId);
+      confirm();
+      if (saveError) throw new Error('disk failure');
+      saves++;
+      resolution = { state, profileId: selected, idleMinutes };
+    } },
     scope: { window: 'bound-window', session: 'bound-session' }, focused: () => true,
     waitForFocus: async () => {}, onBlocked: () => blocked++, publish: state => published.push(state) });
   return { access, published, blocked: () => blocked,
     setResolution: value => { resolution = value; },
-    setSystem: value => { system = value; generation++; } };
+    setSystem: value => { system = value; generation++; },
+    setNativeResult: value => { nativeResult = value; },
+    setSaveError: value => { saveError = value; }, saves: () => saves };
 }
 
 test('Main composition closes loading and protected states while allowing a genuine first profile', async () => {
@@ -41,6 +53,7 @@ test('Main composition closes loading and protected states while allowing a genu
   assert.equal(f.access.status(), 'unavailable');
   assert.throws(() => f.access.capture(), /PAW_ACCESS_CLOSED/);
   assert.equal(await f.access.reload(), 'available');
+  await assert.rejects(f.access.configuration(), /PAW_LOCK_PROFILE_UNAVAILABLE/);
   const before = f.access.capture();
   f.setResolution({ state: 'on', profileId, idleMinutes: 5 });
   assert.equal(await f.access.reload(), 'paw-locked');
@@ -84,4 +97,58 @@ test('a stale asynchronous migration result cannot reopen a newer policy', async
   finish({ state: 'absent' });
   assert.equal(await old, 'paw-locked');
   assert.equal(f.access.status(), 'paw-locked');
+});
+
+test('Main change closes personal access during Hello, persists only after verification, and requires a new unlock', async () => {
+  const f = fixture();
+  f.setResolution({ state: 'off', profileId, idleMinutes: 5 });
+  await f.access.reload();
+  const before = f.access.capture();
+  let finish;
+  f.setNativeResult(new Promise(resolve => { finish = resolve; }));
+  const enabling = f.access.change({ enabled: true, idleMinutes: 5 });
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(f.access.status(), 'unavailable');
+  assert.throws(before, /PAW_ACCESS_CLOSED/);
+  assert.equal(f.saves(), 0);
+  finish('verified');
+  assert.equal(await enabling, 'saved');
+  assert.equal(f.access.status(), 'paw-locked');
+  f.setNativeResult('verified');
+  assert.equal(await f.access.unlock(), 'verified');
+  assert.equal(await f.access.change({ enabled: false, idleMinutes: 5 }), 'saved');
+  assert.equal(f.access.status(), 'available');
+  assert.equal(f.saves(), 2);
+});
+
+test('cancel, storage failure, and late Verified after OS restriction cannot weaken a saved policy', async () => {
+  const f = fixture();
+  f.setResolution({ state: 'on', profileId, idleMinutes: 1 });
+  await f.access.reload();
+  await f.access.unlock();
+  f.setNativeResult('cancelled');
+  assert.equal(await f.access.change({ enabled: false, idleMinutes: 1 }), 'cancelled');
+  assert.equal(f.saves(), 0);
+  assert.equal(f.access.status(), 'paw-locked');
+  f.setNativeResult('verified');
+  await f.access.unlock();
+  f.setSaveError(true);
+  assert.equal(await f.access.change({ enabled: false, idleMinutes: 1 }), 'unavailable');
+  assert.equal(f.saves(), 0);
+  assert.equal(f.access.status(), 'paw-locked');
+  f.setSaveError(false);
+  await f.access.unlock();
+  let finish;
+  f.setNativeResult(new Promise(resolve => { finish = resolve; }));
+  const changing = f.access.change({ enabled: false, idleMinutes: 1 });
+  await Promise.resolve();
+  await Promise.resolve();
+  f.setSystem('locked');
+  f.access.onSystemRestriction();
+  finish('verified');
+  assert.equal(await changing, 'stale');
+  assert.equal(f.saves(), 0);
+  f.setSystem('available');
+  assert.equal(await f.access.reload(), 'paw-locked');
 });

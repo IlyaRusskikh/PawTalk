@@ -2,7 +2,8 @@ import { useCallback, useLayoutEffect, useRef, useState } from 'react';
 
 type Access = FriendsSystemAccess | 'loading';
 
-export function useFriendsSystemAccess(): { access: Access; retry?: () => void; unlock?: () => Promise<void> } {
+export function useFriendsSystemAccess(): { access: Access; retry?: () => void;
+  unlock?: () => Promise<'verified' | 'cancelled' | 'unavailable' | 'stale' | 'focus-required' | 'error'> } {
   const { getFriendsSystemAccess, onFriendsSystemAccessChanged, unlockPaw } = window.desktop ?? {};
   const [access, setAccess] = useState<Access>(() => {
     if (!getFriendsSystemAccess && !onFriendsSystemAccessChanged) return 'available';
@@ -84,5 +85,5 @@ export function useFriendsSystemAccess(): { access: Access; retry?: () => void; 
   return { access, retry: canRetry ? retry : undefined,
     // Main publishes the new access generation after a verified Hello result.
     // A renderer-side success response must never grant access by itself.
-    unlock: unlockPaw ? async () => { await unlockPaw(); } : undefined };
+    unlock: unlockPaw };
 }

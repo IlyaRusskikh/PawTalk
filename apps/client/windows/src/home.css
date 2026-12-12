@@ -81,6 +81,8 @@
 .home-friends-profile .ui-button { align-self: flex-start; }
 .home-friends-profile .ui-button[aria-disabled=true] { opacity: .55; cursor: wait; }
 .home-friends-profile input { min-width: 0; font-family: monospace; }
+.paw-lock-settings { border-top: 1px solid var(--line); padding-top: 20px; }
+.paw-lock-settings h2 { margin: 0; font-size: calc(var(--ui-font-size, 13px) + 3px); }
 .friends-device-roster code { overflow-wrap: anywhere; }
 .friends-device-roster-body { display: contents; }
 .friends-device-roster-body[hidden] { display: none; }

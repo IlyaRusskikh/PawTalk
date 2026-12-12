@@ -139,6 +139,11 @@ export function ServerApp() {
   const [friendsRailSearchHost, setFriendsRailSearchHost] = useState<HTMLDivElement | null>(null);
   const [friendsRailDirectoryHost, setFriendsRailDirectoryHost] = useState<HTMLDivElement | null>(null);
   const { access: friendsSystemAccess, retry: retryFriendsAccess, unlock: unlockPaw } = useFriendsSystemAccess();
+  const [pawUnlockFailure, setPawUnlockFailure] = useState<'cancelled' | 'unavailable' | 'focus-required' | 'error'>();
+  const [pawUnlockPending, setPawUnlockPending] = useState(false);
+  useEffect(() => {
+    if (friendsSystemAccess !== 'paw-locked') { setPawUnlockFailure(undefined); setPawUnlockPending(false); }
+  }, [friendsSystemAccess]);
   const friendsAvailable = friendsSystemAccess === 'available';
   const friendsBadges = useFriendsBadges(friendsAvailable);
   const friendsBadgeId = useId();
@@ -1741,7 +1746,20 @@ export function ServerApp() {
       {friendsSystemAccess === 'locked' && <p>{t('Разблокируйте сеанс Windows, чтобы вернуться к личному пространству.')}</p>}
       {friendsSystemAccess === 'paw-locked' && <>
         <p>{t('Подтвердите личность средствами Windows, чтобы открыть Paw.')}</p>
-        {unlockPaw && <Button type="button" onClick={() => void unlockPaw()}>{t('Разблокировать Paw')}</Button>}
+        {unlockPaw && <Button type="button" disabled={pawUnlockPending} onClick={() => {
+          if (pawUnlockPending) return;
+          setPawUnlockFailure(undefined);
+          setPawUnlockPending(true);
+          void unlockPaw().then(result => {
+            if (result !== 'verified' && result !== 'stale') setPawUnlockFailure(result);
+          }, () => setPawUnlockFailure('error')).finally(() => setPawUnlockPending(false));
+        }}>{t('Разблокировать Paw')}</Button>}
+        {pawUnlockFailure && <p role="alert">{t(pawUnlockFailure === 'cancelled'
+          ? 'Проверка отменена. Paw остаётся заблокированным.' : pawUnlockFailure === 'focus-required'
+            ? 'Вернитесь в окно PawTalk и повторите разблокирование.' :
+              'Windows Hello сейчас недоступен. Проверьте параметры входа Windows или восстановите клиент.')}</p>}
+        {(pawUnlockFailure === 'unavailable' || pawUnlockFailure === 'error') && window.desktop?.openPawWindowsSignInSettings &&
+          <Button type="button" onClick={() => void window.desktop?.openPawWindowsSignInSettings?.()}>{t('Открыть параметры входа Windows')}</Button>}
       </>}
       {friendsSystemAccess === 'unavailable' && <p>{t('Не удалось подтвердить доступ к личному пространству.')}</p>}
       {friendsSystemAccess === 'unavailable' && retryFriendsAccess &&

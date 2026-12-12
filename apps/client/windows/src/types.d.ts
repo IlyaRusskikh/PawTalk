@@ -408,6 +408,12 @@ interface Window {
       Promise<FriendsNotificationPreferencesResult<'updated'>>;
     getFriendsSystemAccess?(): Promise<FriendsSystemAccess>;
     unlockPaw?(): Promise<'verified' | 'cancelled' | 'unavailable' | 'stale' | 'focus-required' | 'error'>;
+    getPawLockSettings?(): Promise<{ state: 'on' | 'off'; idleMinutes: 1 | 5 | 15 | 30 | null;
+      availability: 'available' | 'unavailable' }>;
+    changePawLockSettings?(request: { enabled: boolean; idleMinutes: 1 | 5 | 15 | 30 | null }):
+      Promise<'saved' | 'cancelled' | 'unavailable' | 'stale' | 'focus-required' | 'error'>;
+    lockPaw?(): Promise<boolean>;
+    openPawWindowsSignInSettings?(): Promise<boolean>;
     onFriendsSystemAccessChanged?(callback: (access: FriendsSystemAccess) => void): () => void;
     searchFriendsHistory?(peerId: string | null, query: string, cursor?: string | null,
       filters?: FriendsHistorySearchFilters): Promise<FriendsHistorySearchPage>;

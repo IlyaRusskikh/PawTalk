@@ -75,3 +75,14 @@ test('failed replacement retains previous on setting and another profile is inde
   assert.deepEqual(await reopened.read(profile), { state: 'on', idleMinutes: 15 });
   assert.deepEqual(await reopened.read(other), { state: 'off', idleMinutes: 5 });
 });
+
+test('revoked Main authorization before atomic replacement leaves the prior on setting intact', async t => {
+  const { directory, ledger } = await fixture(t);
+  await ledger.initializeOff(profile, true);
+  await ledger.save(profile, 'on', 5);
+  let checks = 0;
+  await assert.rejects(ledger.save(profile, 'off', null, () => { checks++; return false; }),
+    /PAW_LOCK_SETTINGS_INVALID/);
+  assert.equal(checks, 1);
+  assert.deepEqual(await createPawLockSettings({ directory }).read(profile), { state: 'on', idleMinutes: 5 });
+});

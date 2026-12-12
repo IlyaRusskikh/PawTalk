@@ -143,6 +143,7 @@ function createPawLockController({ adapter, clock = Date.now, idleSeconds, syste
   }
 
   return Object.freeze({ select, status, capture, verify, revoke,
+    availability: () => adapter.availability(),
     onSystemRestriction: revoke,
     onSessionChange: revoke,
     onWindowClose: revoke,
