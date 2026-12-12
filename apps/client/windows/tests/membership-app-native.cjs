@@ -64,6 +64,11 @@ async function test(window) {
   assert.equal(window.isVisible(),true,'manual relaunch restores the existing hidden window');
   assert.equal(require('electron').BrowserWindow.getAllWindows().length,1,'manual relaunch does not create another window');window.hide();
   console.log('PASS actual second Electron process exits and restores the original hidden Client window');
+  // The relaunch check intentionally hides the window again. Restore real
+  // foreground access before testing Paw, whose protected view now waits for
+  // document focus instead of showing an identity in a hidden renderer.
+  window.show(); window.focus(); window.webContents.focus();
+  await until('document.hasFocus()', 'native Paw smoke regains foreground access');
   if(await run("!!document.querySelector('.onboarding-progress')")){
     assert.equal(await run("getComputedStyle(document.querySelector('dialog .form-fields')).gap"),'20px');
     await set('dialog input[maxlength="32"]','QA first run');
