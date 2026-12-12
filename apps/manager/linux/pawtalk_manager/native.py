@@ -500,12 +500,18 @@ class NativeRuntime:
             _verify_candidate_creation(self.control, directory, state, restore_operation, identity)
 
     def prepare(self,state,config):
-        require_compatible_relay_server(self.control, state, windows=True)
+        from .release import community_start_mode
+        community_start_mode(self.control, state, windows=True)
         self.check_volume(state)
         self.verify_image(state)
         save(self.control/'runtime.json',dict(state=state,config=config))
 
     def start(self,state,config):
+        from .release import community_start_mode
+        if (community_start_mode(self.control, state, windows=True) == 'community-only'
+                and host('status-server', self.root).returncode == 0
+                and host('stop-server', self.root).returncode):
+            raise RuntimeError('Unable to stop previous Relay owner for Community-only bridge')
         self.prepare(state,config)
         for action in ['install-server','start-server']:
             if host(action,self.root).returncode:
@@ -713,7 +719,8 @@ class NativeRuntime:
 
     def compose(self,state,config,*args):
         if args == ('restart','server'):
-            require_compatible_relay_server(self.control, state, windows=True)
+            from .release import community_start_mode
+            community_start_mode(self.control, state, windows=True)
             self.stop(state,config)
             self.start(state,config)
             return b''
@@ -727,11 +734,16 @@ def _ordinary_community_start_plan(root):
     control = runtime.control
     selected = json.loads((control/'runtime.json').read_text())
     state,config = selected['state'],selected['config']
-    require_compatible_relay_server(control, state, windows=True)
+    from .release import community_start_mode
+    mode = community_start_mode(control, state, windows=True)
     if 'relayRoomRestoreOperation' in state or 'volume' in state and state['volume'] != state.get('project'):
         runtime.check_relay_candidate_selection(state)
     runtime.verify_image(state)
-    return runtime, state, runtime.env(state, config)
+    environment = runtime.env(state, config)
+    if mode == 'community-only':
+        environment = {key: value for key, value in environment.items()
+                       if not key.upper().startswith(('PAWTALK_RELAY_', 'PAWTALK_TEST_RELAY_'))}
+    return runtime, state, environment, mode
 
 
 def check_windows_community_start(root):
@@ -741,8 +753,12 @@ def check_windows_community_start(root):
 
 def serve(root):
     """Service child; the stable SCM host owns a kill-on-close process job."""
-    runtime, state, environment = _ordinary_community_start_plan(root)
-    return _serve_native(runtime, nullcontext((state, environment, {})))
+    runtime, state, environment, mode = _ordinary_community_start_plan(root)
+    if mode == 'community-only':
+        from .release import record_community_only_bridge
+        record_community_only_bridge(runtime.control, state, windows=True)
+    return _serve_native(runtime, nullcontext((state, environment, {})),
+                         community_only=mode == 'community-only')
 
 
 @contextmanager
@@ -802,7 +818,7 @@ def serve_recovered_community(root, expected_operation, decimal_fence):
     return _serve_native(runtime, _qualified_recovered_community(runtime, expected_operation, decimal_fence))
 
 
-def _serve_native(runtime, launch):
+def _serve_native(runtime, launch, *, community_only=False):
     with ExitStack() as outputs:
         with launch as (state, environment, process_options):
             logs = Path(runtime.root)/'var/log/pawtalk'
@@ -811,7 +827,10 @@ def _serve_native(runtime, launch):
             if log.exists() and log.stat().st_size>8*1024*1024:
                 os.replace(log,logs/'server.previous.log')
             output = outputs.enter_context(open(log,'ab',buffering=0))
-            child = subprocess.Popen([str(runtime.binary(state)),'serve'],env=environment,stdin=subprocess.PIPE,
+            args = [str(runtime.binary(state)), 'serve']
+            if community_only:
+                args.append('community-only-v1')
+            child = subprocess.Popen(args, env=environment,stdin=subprocess.PIPE,
                                      stdout=output,stderr=output,**process_options)
         while child.poll() is None:
             if (logs/'stop-server').exists():

@@ -1844,6 +1844,8 @@ class Controller:
         if self._read_relay_reset_operation() is not None:
             raise ValueError('Complete the pending Relay generation reset before starting')
         state = read_relay_installation(self.directory)
+        if state is not None:
+            require_compatible_relay_server(self.directory, state, windows=WINDOWS)
         floor = read_relay_recovery_floor(self.directory)
         if state is None or floor is None or floor['schema'] != 2:
             raise ValueError('Relay recovery authority is not provisioned')

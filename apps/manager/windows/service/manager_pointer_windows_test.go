@@ -53,6 +53,7 @@ func TestWindowsManagerPointerRejectsRetainedRelayEvidenceBeforeProbing(t *testi
 		"relay-deny-policy-activated-v1.json",
 		"relay-deny-policy-v1.json",
 		"relay-recovery-floor.json",
+		"relay-community-only-bridge-v1.json",
 		"relay-recovery-provisioned.json",
 		"relay-final-checkpoint.sqlite",
 		"relay-reset-operation.json",

@@ -120,7 +120,7 @@ class WindowsRelayCandidateTests(unittest.TestCase):
         selected = {**self.candidate, 'relayRoomRestoreOperation': 'b' * 64}
         data = json.dumps({'state': selected, 'config': {}})
         self.selection.write_text(data)
-        with (patch.object(native, 'require_compatible_relay_server'),
+        with (patch.object(release, 'community_start_mode', return_value='relay-eligible'),
               patch.object(native.subprocess, 'Popen') as spawn,
               self.assertRaisesRegex(ValueError, 'does not match the selected volume')):
             native.serve(self.root)

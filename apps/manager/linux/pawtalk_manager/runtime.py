@@ -14,7 +14,8 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from .config import lock, lock_held_by_current_thread
-from .release import (DIGEST, IMAGE, RELAY_DENY_POLICY_PROTOCOL, loads, read_relay_installation,
+from .release import (DIGEST, IMAGE, RELAY_DENY_POLICY_PROTOCOL, community_start_mode, record_community_only_bridge,
+                      loads, read_relay_installation,
                       read_relay_recovery_floor, require_compatible_relay_server, require_legacy_relay_authority,
                       require_relay_recovery_artifact)
 
@@ -51,6 +52,7 @@ _RELAY_RESET_TIMEOUT = 45
 _RELAY_RESET_DOCKER_TIMEOUT = 15
 _RELAY_LOCAL_HOST = 'unix:///var/run/docker.sock'
 _RELAY_DOCKER_SCOPE = ContextVar('pawtalk_relay_local_docker', default=False)
+_COMMUNITY_ONLY_COMPOSE_OVERRIDE = b'services:\n  server:\n    command: ["community-only-v1"]\n'
 _RELAY_RESET_OPERATION_LABEL = 'io.pawtalk.relay-reset-operation'
 _RELAY_RESTORE_CREATION_LABEL = 'io.pawtalk.restore-creation'
 
@@ -955,8 +957,22 @@ class Runtime:
     def compose(self, state, config, *args, _override=None):
         image = self.pinned_image(state)
         launch_guard = nullcontext()
+        community_only = False
         if self.control is not None and args[0] in ('up', 'start', 'restart'):
-            fenced = require_compatible_relay_server(self.control, state, windows=False)
+            mode = community_start_mode(self.control, state, windows=False)
+            fenced = mode == 'relay-eligible' and require_compatible_relay_server(self.control, state, windows=False)
+            if mode == 'community-only':
+                community_only = True
+                if _override is not None or _RELAY_DOCKER_SCOPE.get():
+                    raise ValueError('Community-only bridge cannot inherit Relay launch authority')
+                # Stop the previous owner before publishing the durable fence.
+                # A failed stop never permits a new Community process here.
+                self.compose(state, config, 'stop', 'server')
+                record_community_only_bridge(self.control, state, windows=False)
+                # Always replace the previous container. Compose start/restart
+                # would reuse its command, environment and private Relay mounts.
+                args = ('up', '-d', '--no-deps', '--force-recreate', 'server')
+                _override = _COMMUNITY_ONLY_COMPOSE_OVERRIDE
             if fenced:
                 floor = read_relay_recovery_floor(self.control)
                 if floor is not None and floor['schema'] == 2 and 'wipe' in floor['authority']:
@@ -986,6 +1002,9 @@ class Runtime:
         # Config travels only through the child environment; never execute/source it.
         env = {'PATH':os.environ.get('PATH','/usr/bin:/bin'), 'HOME':os.environ.get('HOME','/root'),
                **config,'PAWTALK_IMAGE':image,'PAWTALK_DATA_VOLUME':state['volume']}
+        if community_only:
+            env = {key: value for key, value in env.items()
+                   if not key.upper().startswith(('PAWTALK_RELAY_', 'PAWTALK_TEST_RELAY_'))}
         if _RELAY_DOCKER_SCOPE.get():
             env = {key: value for key, value in env.items() if not key.startswith('DOCKER_')}
             env.update(_docker_cli_env())
@@ -1188,7 +1207,9 @@ class Runtime:
             self.container(state,config) # Refuse replacing an unowned service.
 
     def start(self,state,config):
-        if not _RELAY_DOCKER_SCOPE.get() and self.control is not None and require_compatible_relay_server(self.control, state, windows=False):
+        if (not _RELAY_DOCKER_SCOPE.get() and self.control is not None
+                and community_start_mode(self.control, state, windows=False) == 'relay-eligible'
+                and require_compatible_relay_server(self.control, state, windows=False)):
             with self.relay_reset_daemon():
                 return self.start(state, config)
         self._check_managed_start(state, config)
@@ -1205,6 +1226,7 @@ class Runtime:
         self.pinned_image(state)
         if not _relay_binding_valid(binding) or binding['project'] != state['project']:
             raise ValueError('Invalid Relay Compose binding')
+        require_compatible_relay_server(self.control, state, windows=False)
         floor = read_relay_recovery_floor(self.control)
         if floor is None or floor['schema'] != 2 or floor['authority'].get('generation') != binding['generation']:
             raise ValueError('Missing matching Relay recovery authority')

@@ -68,7 +68,7 @@ func TestWindowsCommunityStartPreflightOnlyRunsForRetainedEvidence(t *testing.T)
 	if checked, err := prepareWindowsOrdinaryServerStart(root, preflight); checked || err != nil || calls != 0 {
 		t.Fatalf("legacy start unexpectedly required preflight: %v, %v, calls=%d", checked, err, calls)
 	}
-	for _, file := range []string{"relay-recovery-floor.json", "relay-deny-policy-v1.json"} {
+	for _, file := range []string{"relay-recovery-floor.json", "relay-deny-policy-v1.json", "relay-community-only-bridge-v1.json"} {
 		t.Run(file, func(t *testing.T) {
 			marker := filepath.Join(control, file)
 			if err := os.WriteFile(marker, []byte("retained evidence"), 0600); err != nil {

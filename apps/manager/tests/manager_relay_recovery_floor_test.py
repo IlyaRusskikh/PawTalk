@@ -60,6 +60,88 @@ class RecoveryFloorTests(unittest.TestCase):
                 self.check(dict(self.state, relayRecoveryActivated=True), windows=windows)
         self.assertFalse(self.floor.exists())
 
+    def test_community_bridge_requires_exact_separately_qualified_artifact(self):
+        self.write_floor(protocol=99)
+        for windows in (False, True):
+            with self.assertRaisesRegex(ValueError, 'protocol floor'):
+                recovery.community_start_mode(self.control, self.state, windows=windows)
+        qualified = {'compose': {self.digest}, 'windows': {self.archive}}
+        with patch.object(recovery, 'COMMUNITY_ONLY_BRIDGE_ARTIFACTS', qualified):
+            for windows in (False, True):
+                self.assertEqual(recovery.community_start_mode(self.control, self.state, windows=windows),
+                                 'community-only')
+            with self.assertRaises(ValueError):
+                recovery.community_start_mode(self.control, dict(self.state, localPackage=True), windows=True)
+            with self.assertRaises(ValueError):
+                recovery.community_start_mode(self.control, dict(self.state, image=IMAGE + '@sha256:' + 'c' * 64),
+                                              windows=False)
+            self.floor.write_text('{bad json', encoding='utf-8')
+            self.assertEqual(recovery.community_start_mode(self.control, self.state, windows=False),
+                             'community-only')
+            self.assertEqual(recovery.community_start_mode(self.control, self.state, windows=True),
+                             'community-only')
+
+    def test_exact_bridge_launches_community_without_relay_authority(self):
+        self.write_floor(protocol=99)
+        selected = dict(self.state, version='1.2.3')
+        (self.control / 'runtime.json').write_text(json.dumps({'state': selected, 'config': {}}), encoding='utf-8')
+        qualified = {'compose': {self.digest}, 'windows': {self.archive}}
+        with patch.object(recovery, 'COMMUNITY_ONLY_BRIDGE_ARTIFACTS', qualified):
+            compose = runtime.Runtime(self.root / 'compose.server.yaml', self.control)
+            with patch.object(runtime.subprocess, 'run') as command:
+                command.return_value.returncode = 1
+                with self.assertRaisesRegex(RuntimeError, 'Compose command failed: stop'):
+                    compose.compose(self.state, {}, 'restart', 'server')
+                self.assertFalse((self.control / recovery.COMMUNITY_ONLY_BRIDGE_FILE).exists())
+                command.reset_mock()
+                command.return_value.returncode = 0
+                command.return_value.stdout = b''
+                compose.compose(self.state, {'PAWTALK_RELAY_INHERITED': 'private'}, 'restart', 'server')
+                arguments = command.call_args.args[0]
+                self.assertEqual(command.call_args_list[0].args[0][-2:], ['stop', 'server'])
+                self.assertIn('--force-recreate', arguments)
+                self.assertEqual(command.call_args.kwargs['input'], runtime._COMMUNITY_ONLY_COMPOSE_OVERRIDE)
+                self.assertNotIn('PAWTALK_RELAY_INHERITED', command.call_args.kwargs['env'])
+            with patch.object(native.NativeRuntime, 'verify_image'), patch.object(native.subprocess, 'Popen') as spawn:
+                spawn.return_value.poll.return_value = 0
+                spawn.return_value.wait.return_value = 0
+                with patch.dict(os.environ, {'PAWTALK_RELAY_INHERITED': 'private'}):
+                    native.check_windows_community_start(self.root)
+                    self.assertEqual(native.serve(self.root), 0)
+                self.assertEqual(spawn.call_args.args[0][-1], 'community-only-v1')
+                self.assertNotIn('PAWTALK_RELAY_INHERITED', spawn.call_args.kwargs['env'])
+            with self.assertRaisesRegex(ValueError, 'Community-only bridge requires Relay requalification'):
+                self.check()
+            self.assertTrue((self.control / recovery.COMMUNITY_ONLY_BRIDGE_FILE).exists())
+            self.write_floor(protocol=2)
+            with patch.object(recovery, 'RELAY_RECOVERY_ARTIFACTS',
+                              {'compose': {self.digest: 3}, 'windows': {self.archive: 3}}):
+                for windows in (False, True):
+                    with self.assertRaisesRegex(ValueError, 'Community-only bridge requires Relay requalification'):
+                        self.check(windows=windows)
+            (self.control / 'installed.json').write_text(json.dumps(self.state), encoding='utf-8')
+            with self.assertRaisesRegex(ValueError, 'Community-only bridge requires Relay requalification'):
+                controller.Controller(self.root)._qualified_relay_authority_locked()
+
+    def test_windows_bridge_stops_previous_owner_before_start(self):
+        self.write_floor(protocol=99)
+        qualified = {'compose': set(), 'windows': {self.archive}}
+        windows = native.NativeRuntime(self.root)
+        with (patch.object(recovery, 'COMMUNITY_ONLY_BRIDGE_ARTIFACTS', qualified),
+              patch.object(windows, 'prepare') as prepare, patch.object(native, 'host') as host_call):
+            host_call.side_effect = [SimpleNamespace(returncode=0), SimpleNamespace(returncode=1)]
+            with self.assertRaisesRegex(RuntimeError, 'Unable to stop previous Relay owner'):
+                windows.start(self.state, {})
+            prepare.assert_not_called()
+            self.assertEqual([call.args[0] for call in host_call.call_args_list],
+                             ['status-server', 'stop-server'])
+            host_call.reset_mock(side_effect=True)
+            host_call.side_effect = [SimpleNamespace(returncode=0)] * 4
+            windows.start(self.state, {})
+            prepare.assert_called_once()
+            self.assertEqual([call.args[0] for call in host_call.call_args_list],
+                             ['status-server', 'stop-server', 'install-server', 'start-server'])
+
     def test_floor_requires_an_exact_qualified_artifact_and_protocol(self):
         self.write_floor()
         for platform in (False, True):

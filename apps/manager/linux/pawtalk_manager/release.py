@@ -64,6 +64,7 @@ RELAY_PROVISIONED_FILE = 'relay-recovery-provisioned.json'
 RELAY_DENY_POLICY_FILE = 'relay-deny-policy-v1.json'
 RELAY_DENY_POLICY_MARKER = 'relay-deny-policy-activated-v1.json'
 RELAY_DENY_POLICY_KEY = 'relay-deny-policy-key-v1'
+COMMUNITY_ONLY_BRIDGE_FILE = 'relay-community-only-bridge-v1.json'
 RELAY_DENY_POLICY_PROTOCOL = 3
 _FLOOR_LIMIT = 4096
 
@@ -72,6 +73,14 @@ _FLOOR_LIMIT = 4096
 RELAY_RECOVERY_ARTIFACTS = {
     'compose': {},
     'windows': {},
+}
+
+# Qualified separately from Relay recovery. An exact bridge artifact may run
+# Community with Relay authority absent when the Relay gate is unavailable.
+# No artifact is admitted until its installed startup path is verified.
+COMMUNITY_ONLY_BRIDGE_ARTIFACTS = {
+    'compose': set(),
+    'windows': set(),
 }
 
 
@@ -147,7 +156,7 @@ def has_relay_deny_policy_evidence(directory):
 def has_relay_recovery_evidence(directory):
     if has_relay_deny_policy_evidence(directory):
         return True
-    for name in (FLOOR_FILE, RELAY_PROVISIONED_FILE, 'relay-final-checkpoint.sqlite',
+    for name in (FLOOR_FILE, RELAY_PROVISIONED_FILE, COMMUNITY_ONLY_BRIDGE_FILE, 'relay-final-checkpoint.sqlite',
                  'relay-reset-operation.json', 'relay-restore-receipt.json'):
         try:
             (directory / name).lstat()
@@ -181,6 +190,12 @@ def read_relay_installation(directory):
 
 def require_compatible_relay_server(directory, state, *, windows):
     """Fence managed launches after Relay provisioning, without opening Relay."""
+    try:
+        (directory / COMMUNITY_ONLY_BRIDGE_FILE).lstat()
+    except FileNotFoundError:
+        pass
+    else:
+        raise ValueError('Community-only bridge requires Relay requalification')
     floor = read_relay_recovery_floor(directory)
     if floor is None:
         # A stale backup can neither authorize startup nor clear an existing floor.
@@ -194,6 +209,48 @@ def require_compatible_relay_server(directory, state, *, windows):
         return False
     require_relay_community_artifact(directory, floor, state, windows=windows)
     return True
+
+
+def community_start_mode(directory, state, *, windows):
+    """Select an exact, authority-free Community launch or keep Relay fenced."""
+    try:
+        require_compatible_relay_server(directory, state, windows=windows)
+    except ValueError:
+        if not has_relay_recovery_evidence(directory):
+            raise
+        if windows:
+            artifact = state.get('windows')
+            checksum = artifact.get('sha256') if isinstance(artifact, dict) else None
+            qualified = (not state.get('localPackage') and isinstance(checksum, str)
+                         and re.fullmatch(r'[a-f0-9]{64}', checksum)
+                         and checksum in COMMUNITY_ONLY_BRIDGE_ARTIFACTS['windows'])
+        else:
+            image = state.get('image')
+            prefix = IMAGE + '@'
+            qualified = (isinstance(image, str) and image.startswith(prefix)
+                         and DIGEST.fullmatch(image[len(prefix):])
+                         and image[len(prefix):] in COMMUNITY_ONLY_BRIDGE_ARTIFACTS['compose'])
+        if not qualified:
+            raise
+        return 'community-only'
+    return 'relay-eligible'
+
+
+def record_community_only_bridge(directory, state, *, windows):
+    """Persist a Relay-closing barrier before starting Community without Relay."""
+    if community_start_mode(directory, state, windows=windows) != 'community-only':
+        raise ValueError('Community-only bridge is not qualified for this launch')
+    try:
+        (directory / COMMUNITY_ONLY_BRIDGE_FILE).lstat()
+    except FileNotFoundError:
+        pass
+    else:
+        return
+    from .config import save
+    save(directory / COMMUNITY_ONLY_BRIDGE_FILE, {
+        'schema': 1, 'project': state['project'], 'image': state.get('image'),
+        'windows': windows,
+    })
 
 
 def require_relay_community_artifact(directory, floor, state, *, windows):
