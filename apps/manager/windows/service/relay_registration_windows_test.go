@@ -26,6 +26,32 @@ func lockFixtureWindowsRelayRegistration(ctx context.Context, root string) (*win
 	return lockWindowsRelayRegistrationFile(ctx, root, func(windows.Handle) bool { return true })
 }
 
+func TestWindowsRelayRegistrationAnchorAcceptsOnlyReadOnlyACEExpansion(t *testing.T) {
+	const ownerAndWriters = "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
+	const effectiveRead = "(A;;0x1200a9;;;LS)"
+	const inheritedRead = "(A;OICIIO;GRGX;;;LS)"
+	for _, test := range []struct {
+		name, sddl string
+		want       bool
+	}{
+		{"direct-read", ownerAndWriters + "(A;OICI;GRGX;;;LS)", true},
+		{"split-read", ownerAndWriters + effectiveRead + inheritedRead, true},
+		{"inherited-write", ownerAndWriters + effectiveRead + "(A;OICIIO;GW;;;LS)", false},
+		{"foreign-extra", ownerAndWriters + effectiveRead + "(A;OICIIO;GRGX;;;BU)", false},
+		{"extra-applicable", ownerAndWriters + effectiveRead + "(A;OICI;GRGX;;;LS)", false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			descriptor, err := windows.SecurityDescriptorFromString(test.sddl)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := windowsRelayRegistrationDescriptorSecurity(descriptor); got != test.want {
+				t.Fatalf("qualified = %t, want %t", got, test.want)
+			}
+		})
+	}
+}
+
 func TestWindowsRelayRegistrationLocksExactInstallationAndBoundsWait(t *testing.T) {
 	root := fixtureWindowsRelayRegistrationRoot(t)
 	held, err := lockFixtureWindowsRelayRegistration(t.Context(), root)

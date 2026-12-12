@@ -54,17 +54,38 @@ func windowsRelayRegistrationAnchorSecurity(handle windows.Handle) bool {
 	if err != nil {
 		return false
 	}
+	return windowsRelayRegistrationDescriptorSecurity(descriptor)
+}
+
+func windowsRelayRegistrationDescriptorSecurity(descriptor *windows.SECURITY_DESCRIPTOR) bool {
 	owner, _, err := descriptor.Owner()
 	if err != nil || owner == nil ||
 		(!owner.IsWellKnown(windows.WinBuiltinAdministratorsSid) && !owner.IsWellKnown(windows.WinLocalSystemSid)) {
 		return false
 	}
 	dacl := windowsRelayParkDACL(descriptor, 3)
+	splitInheritedRead := false
+	if dacl == nil {
+		// NTFS can split the inheritable GRGX ACE installed by applySecurity
+		// into an effective mapped read ACE and an inherit-only generic ACE.
+		// Accept only that exact read-only expansion, never an extra grant.
+		dacl = windowsRelayParkDACL(descriptor, 4)
+		splitInheritedRead = dacl != nil
+	}
 	if dacl == nil {
 		return false
 	}
 	var admin, system, local bool
 	for i := uint32(0); i < uint32(dacl.AceCount); i++ {
+		if splitInheritedRead && i == 3 {
+			ace, sid := readWindowsRelayParkACE(dacl, i,
+				windows.OBJECT_INHERIT_ACE|windows.CONTAINER_INHERIT_ACE|windows.INHERIT_ONLY_ACE)
+			if ace == nil || !sid.IsWellKnown(windows.WinLocalServiceSid) ||
+				ace.Mask != windows.GENERIC_READ|windows.GENERIC_EXECUTE {
+				return false
+			}
+			continue
+		}
 		ace, sid := readWindowsRelayParkACE(dacl, i, 0)
 		if ace == nil {
 			ace, sid = readWindowsRelayParkACE(dacl, i, windows.CONTAINER_INHERIT_ACE|windows.OBJECT_INHERIT_ACE)
@@ -78,6 +99,9 @@ func windowsRelayRegistrationAnchorSecurity(handle windows.Handle) bool {
 		case sid.IsWellKnown(windows.WinLocalSystemSid):
 			system = ace.Mask == windowsRelayFileAllAccess || ace.Mask == windows.GENERIC_ALL
 		case sid.IsWellKnown(windows.WinLocalServiceSid):
+			if splitInheritedRead && ace.Header.AceFlags != 0 {
+				return false
+			}
 			local = ace.Mask == windows.FILE_GENERIC_READ|windows.FILE_GENERIC_EXECUTE ||
 				ace.Mask == windows.GENERIC_READ|windows.GENERIC_EXECUTE
 		default:

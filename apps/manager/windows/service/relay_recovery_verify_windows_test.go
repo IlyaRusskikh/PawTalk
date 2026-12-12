@@ -15,7 +15,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
@@ -212,38 +211,9 @@ func TestWindowsRelayRestoreMarkerPinsExactCreatedCandidate(t *testing.T) {
 				t.Fatalf("open managed control ACL %s: %v", target, err)
 			}
 			qualified := windowsRelayRegistrationAnchorSecurity(handle)
-			details := ""
-			if !qualified {
-				descriptor, descriptorErr := windows.GetSecurityInfo(handle, windows.SE_FILE_OBJECT,
-					windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
-				if descriptorErr != nil {
-					details = fmt.Sprintf("security descriptor: %v", descriptorErr)
-				} else {
-					owner, _, ownerErr := descriptor.Owner()
-					controlBits, _, controlErr := descriptor.Control()
-					dacl, _, daclErr := descriptor.DACL()
-					details = fmt.Sprintf("ownerAdmin=%t ownerSystem=%t ownerErr=%v protected=%t controlErr=%v daclErr=%v",
-						owner != nil && owner.IsWellKnown(windows.WinBuiltinAdministratorsSid),
-						owner != nil && owner.IsWellKnown(windows.WinLocalSystemSid), ownerErr,
-						controlBits&windows.SE_DACL_PROTECTED != 0, controlErr, daclErr)
-					if dacl != nil {
-						details += fmt.Sprintf(" aceCount=%d", dacl.AceCount)
-						for index := uint32(0); index < uint32(dacl.AceCount); index++ {
-							var ace *windows.ACCESS_ALLOWED_ACE
-							if err := windows.GetAce(dacl, index, &ace); err == nil && ace != nil {
-								sid := (*windows.SID)(unsafe.Pointer(&ace.SidStart))
-								details += fmt.Sprintf(" ace%d=(type=%d flags=%#x mask=%#x admin=%t system=%t local=%t)",
-									index, ace.Header.AceType, ace.Header.AceFlags, ace.Mask,
-									sid.IsWellKnown(windows.WinBuiltinAdministratorsSid), sid.IsWellKnown(windows.WinLocalSystemSid),
-									sid.IsWellKnown(windows.WinLocalServiceSid))
-							}
-						}
-					}
-				}
-			}
 			windows.CloseHandle(handle)
 			if !qualified {
-				t.Fatalf("managed control ACL is not qualified: %s (%s)", target, details)
+				t.Fatalf("managed control ACL is not qualified: %s", target)
 			}
 		}
 		marker, parents, err := pinWindowsRelayRestoreMarker(control, candidate, room, project, operation, windowsRelayRegistrationAnchorSecurity)
