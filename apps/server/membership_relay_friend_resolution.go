@@ -98,9 +98,10 @@ func (mailbox relayDeviceMailbox) submitFriendResolution(ctx context.Context, bi
 			return err
 		}
 		var duplicate bool
+		checkNew := relayCapacityCheckNewQueued(ctx, tx, gate.authority.scope, mailbox.qualifiedCapacity,
+			int64(len(ciphertext)), relaypolicy.ErrFriendRequestQueueFull, gate.checkNewGrantWork(ctx, tx, started))
 		accepted, duplicate, err = relaypolicy.ReserveFriendResolutionChecked(ctx, tx, gate.authority.scope, gate.clock(), key,
-			mailbox.friendRequests.limits, earlierRelayDeadline(expiresAt, admission.requestExpires), ciphertext,
-			gate.checkNewGrantWork(ctx, tx, started))
+			mailbox.friendRequests.limits, earlierRelayDeadline(expiresAt, admission.requestExpires), ciphertext, checkNew)
 		if err != nil {
 			return err
 		}

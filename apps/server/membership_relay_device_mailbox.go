@@ -35,6 +35,7 @@ type relayDeviceBroker interface {
 
 type relayDeviceMailbox struct {
 	gate              *relayAuthorityGate
+	qualifiedCapacity *relayCapacitySnapshot
 	broker            relayDeviceBroker
 	limits            relaypolicy.FriendRequestQueueLimits
 	admissionCapacity *relaypolicy.Capacity // qualified limits for admission, nil when enrollment is unavailable
@@ -190,6 +191,8 @@ func (mailbox relayDeviceMailbox) submit(ctx context.Context, binding [32]byte, 
 			}
 		}
 		checkNew := gate.checkNewGrantWork(ctx, tx, now)
+		checkNew = relayCapacityCheckNewQueued(ctx, tx, gate.authority.scope, mailbox.qualifiedCapacity,
+			int64(len(input.Ciphertext)), relaypolicy.ErrDeviceMailboxFull, checkNew)
 		if checkNew != nil {
 			checkBasis := checkNew
 			checkNew = func(sender, recipient string) error {

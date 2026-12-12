@@ -11,8 +11,10 @@ from unittest.mock import patch
 from pawtalk_manager import controller, release
 from pawtalk_manager.config import lock, save
 from pawtalk_manager.relay_capacity_anchor import CapacityAnchorJournal
+from pawtalk_manager.relay_capacity_command_journal import CapacityCommandJournal
 from pawtalk_manager.relay_capacity_coordinator import CapacityCoordinator
-from pawtalk_manager.relay_capacity_records import ZERO_DIGEST
+from pawtalk_manager.relay_capacity_identity import CapacityHostIdentity
+from pawtalk_manager.relay_capacity_records import ZERO_DIGEST, head_digest
 from pawtalk_manager.relay_capacity_store import CapacityQuarantined, CapacityStore, CapacityUnavailable
 from pawtalk_manager.relay_capacity_wire import (NeutralCapacityWire, REQUEST_DOMAIN,
     _signed, command_digest)
@@ -48,21 +50,26 @@ class CapacityCoordinatorTest(unittest.TestCase):
                           {'compose': {image_digest: 2}, 'windows': {windows_digest: 2}}))
         self.floor = self.manager.relay_recovery
         self.floor.provision(GENERATION, 2, F, relay_id=RELAY)
+        self.host_identity = CapacityHostIdentity.initialize(self.control, PROJECT)
+        self.commands = CapacityCommandJournal.initialize(self.control, PROJECT, self.host_identity)
         witness = self.control.parent / 'pawtalk-relay-capacity-witness'
         witness.mkdir(mode=0o700)
         self.store = CapacityStore.initialize(self.control, witness)
         self.anchors = CapacityAnchorJournal.initialize(self.control, self.store.key)
         self.runtime_ok = True
         self.f_ok = True
-        self.identity = {'hostAuthorityID': HOST_ID, 'authorityEpoch': EPOCH}
+        self.server_c = ('0', ZERO_DIGEST)
+        self.server_s = None
         self.wire = NeutralCapacityWire(KEY, lambda runtime, session, peer:
             self.runtime_ok and (runtime, session, peer) == (RUNTIME, SESSION, PEER),
             lambda command: self.runtime_ok)
         self.coordinator = CapacityCoordinator(self.floor, self.store, self.anchors,
-            self.wire, PROJECT, PEER, lambda: dict(self.identity),
+            self.wire, PROJECT, PEER, self.host_identity, self.commands,
             lambda command, peer: self.runtime_ok and peer == PEER and
                 (command['runtimeInstanceID'], command['sessionNonce']) == (RUNTIME, SESSION),
-            lambda command, head, peer: self.f_ok and peer == PEER and head == F)
+            lambda command, head, peer: self.f_ok and peer == PEER and head == F,
+            lambda command, revision, digest: (str(revision), digest) == self.server_c,
+            lambda command, projection: projection == self.server_s)
         self.wire.proof_provider = self.coordinator.proof_provider
 
     def apply_async(self):
@@ -111,8 +118,23 @@ class CapacityCoordinatorTest(unittest.TestCase):
         self.assertEqual(self.store.read()['status'], 'ready')
         self.assertEqual(len(self.anchors.read()), 1)
         self.assertEqual(self.wire._command, opened)
+        self.assertEqual(self.commands.read()[-1]['phase'], 'OPEN_INTENT')
+        with self.assertRaises(CapacityQuarantined):
+            self.coordinator.apply_after_drain(RELAY, GENERATION, LIMITS, 1,
+                'b' * 64, 'c' * 64, 3, RUNTIME, SESSION, timeout=0.01)
+        self.server_c = (opened['commandRevision'], command_digest(opened))
+        with self.assertRaises(CapacityUnavailable):
+            self.coordinator.confirm_open(opened)
+        self.assertEqual(self.commands.read()[-1]['phase'], 'OPEN_INTENT')
+        state = self.store.read()
+        self.server_s = {'schemaVersion': '1', 'hostAuthorityID': state['policy']['hostAuthorityID'],
+            'authorityEpoch': state['policy']['authorityEpoch'], 'relayID': RELAY,
+            'relayGeneration': GENERATION, 'capacityRevision': '1',
+            'policyDigest': state['policy']['policyDigest'],
+            'capacityHeadDigest': head_digest(state['head'])}
+        self.assertEqual(self.coordinator.confirm_open(opened)['phase'], 'OPEN_CONFIRMED')
         # The proof callback is still gated by independent Host identity.
-        self.identity['authorityEpoch'] = 'f' * 64
+        self.host_identity.path.unlink()
         with self.assertRaises((ValueError, CapacityUnavailable)):
             self.coordinator.proof_provider(opened, 'e' * 64, PEER)
 
@@ -137,19 +159,19 @@ class CapacityCoordinatorTest(unittest.TestCase):
         replacement = NeutralCapacityWire(KEY, self.wire.current_runtime, lambda _: True)
         self.assertIsNone(replacement._command)
         self.assertEqual(self.store.read()['status'], 'pending-policy')
-        # An explicit exact retry with the authenticated current DRAIN ACK can finish.
-        opened = self.coordinator.apply_after_drain(RELAY, GENERATION, LIMITS, 0,
-            OPERATION, OPEN_OPERATION, 1, RUNTIME, SESSION, timeout=0.1)
-        self.assertEqual(opened['desiredState'], 'OPEN')
-        self.assertEqual(self.store.read()['status'], 'ready')
+        # A previous RAM ACK cannot be converted into a new OPEN after restart.
+        with self.assertRaises(CapacityQuarantined):
+            self.coordinator.apply_after_drain(RELAY, GENERATION, LIMITS, 0,
+                OPERATION, OPEN_OPERATION, 1, RUNTIME, SESSION, timeout=0.1)
+        self.assertEqual(self.commands.read()[-1]['phase'], 'DRAINED')
 
     def test_stale_host_or_unverified_live_server_never_publishes_open(self):
-        self.identity['authorityEpoch'] = ZERO_DIGEST
+        self.coordinator.host_identity = lambda: {'hostAuthorityID': HOST_ID, 'authorityEpoch': ZERO_DIGEST}
         with self.assertRaises((ValueError, CapacityUnavailable)):
             self.coordinator.apply_after_drain(RELAY, GENERATION, LIMITS, 0,
                 OPERATION, OPEN_OPERATION, 1, RUNTIME, SESSION, timeout=0.01)
         self.assertIsNone(self.wire._command)
-        self.identity['authorityEpoch'] = EPOCH
+        self.coordinator.host_identity = self.host_identity.current
         self.f_ok = False
         with self.assertRaises(CapacityUnavailable):
             self.coordinator.apply_after_drain(RELAY, GENERATION, LIMITS, 0,

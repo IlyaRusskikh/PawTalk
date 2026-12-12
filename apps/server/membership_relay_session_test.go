@@ -407,3 +407,23 @@ func TestRelayDeviceSessionCapacityExpiryAndStop(t *testing.T) {
 		t.Fatalf("begin on stopped Relay = %v", err)
 	}
 }
+
+func TestQualifiedRelayCombinedActiveAndPendingCapacity(t *testing.T) {
+	fixture := newRelaySessionTestFixture(t)
+	runtime := fixture.runtime(t, nil)
+	runtime.maxCombinedConnections = 1
+	first := beginRelaySessionTestChallenge(t, runtime, fixture)
+	otherBinding := sha256.Sum256([]byte("other connection"))
+	if _, err := runtime.begin(fixture.claim, otherBinding); !errors.Is(err, errRelaySessionCapacity) {
+		t.Fatalf("pending plus new connection = %v", err)
+	}
+	finishRelaySessionTestChallenge(t, runtime, fixture, first,
+		signRelaySessionTestChallenge(t, first, fixture.key), fixture.binding, nil)
+	if _, err := runtime.begin(fixture.claim, otherBinding); !errors.Is(err, errRelaySessionCapacity) {
+		t.Fatalf("active plus new connection = %v", err)
+	}
+	fixture.now = fixture.now.Add(fixture.limits.SessionTTL)
+	if _, err := runtime.begin(fixture.claim, otherBinding); err != nil {
+		t.Fatalf("expired active connection did not release capacity: %v", err)
+	}
+}

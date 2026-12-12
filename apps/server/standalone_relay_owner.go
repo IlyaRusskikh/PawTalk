@@ -14,6 +14,7 @@ import (
 // The verified launcher supplies the qualified policies and broker. Proving
 // the current host authority does not grant mailbox use.
 type standaloneRelayPolicy struct {
+	qualifiedCapacity   *relayCapacitySnapshot // opt-in; never set by temporary room policy
 	sessions            relaySessionLimits
 	authorize           authorizeRelaySession
 	directRoute         authorizeRelayDirectRoute
@@ -179,6 +180,14 @@ func prepareStandaloneRelay(ctx context.Context, store *membershipStore, binding
 
 func prepareStandaloneRelayWithStartup(runtimeCtx, ctx context.Context, store *membershipStore, binding relayHostBinding, genesis string,
 	secret [32]byte, transport standaloneRelayHostTransport, policy standaloneRelayPolicy) (*relayMailboxHTTPHandler, func(), error) {
+	if policy.qualifiedCapacity != nil {
+		capacity := policy.qualifiedCapacity
+		if policy.volatileBroker || capacity.relayID != binding.RelayID || capacity.generation != binding.Generation ||
+			capacity.maxProfiles <= 0 || capacity.maxConnections <= 0 || capacity.maxQueuedBytes <= 0 ||
+			capacity.maxAttachmentBytes <= 0 || capacity.messageTTL <= 0 {
+			return nil, nil, errRelayCapacityApplication
+		}
+	}
 	if transport == nil || !policy.validRetention() || policy.maxInFlight <= 0 ||
 		policy.queue.MaxEnvelopeBytes <= 0 || policy.queue.MaxReservedBytes <= 0 || policy.queue.MaxReservations <= 0 {
 		return nil, nil, errRelayHostObservationDenied
@@ -274,6 +283,9 @@ func prepareStandaloneRelayWithStartup(runtimeCtx, ctx context.Context, store *m
 	if err != nil {
 		return nil, nil, err
 	}
+	if policy.qualifiedCapacity != nil {
+		sessions.maxCombinedConnections = policy.qualifiedCapacity.maxConnections
+	}
 	var closePayload func()
 	stopPressure := func() {}
 	stop := func() {
@@ -297,6 +309,7 @@ func prepareStandaloneRelayWithStartup(runtimeCtx, ctx context.Context, store *m
 	mailbox := relayDeviceMailbox{
 		gate: gate, broker: policy.broker, limits: policy.queue, maxTTL: policy.maxTTL, authorize: directRoute,
 		friendRequests: policy.friendRequest, signalPreKeys: policy.signalPreKeys, directConsent: consent,
+		qualifiedCapacity: policy.qualifiedCapacity,
 	}
 	if policy.enrollment != nil {
 		mailbox.admissionCapacity = &policy.enrollment.admission.Capacity
@@ -380,6 +393,7 @@ func prepareStandaloneRelayWithStartup(runtimeCtx, ctx context.Context, store *m
 		if err != nil {
 			return nil, nil, fmt.Errorf("open Relay attachment storage: %w", err)
 		}
+		mailbox.attachments.qualifiedCapacity = policy.qualifiedCapacity
 	}
 	if consent != nil && consent.fileGalleryCapability {
 		if !mailbox.fileGalleryCapabilityHTTPEnabled() {

@@ -1,6 +1,8 @@
 package main
 
 import (
+	"context"
+	"database/sql"
 	"errors"
 	"strconv"
 	"time"
@@ -103,4 +105,79 @@ func (s relayCapacitySnapshot) retentionForNewMessage(base time.Duration) (time.
 		return 0, errRelayCapacityApplication
 	}
 	return min(base, s.messageTTL), nil
+}
+
+// withQualifiedCapacity returns an independent policy for a previously
+// authenticated Host snapshot. The caller still owns proof and lineage checks.
+// Existing broker budgets are physical ceilings and are never repinned here.
+func (policy standaloneRelayPolicy) withQualifiedCapacity(s relayCapacitySnapshot) (standaloneRelayPolicy, error) {
+	if policy.volatileBroker || s.maxQueuedBytes <= 0 || s.maxAttachmentBytes <= 0 ||
+		s.relayID == "" || s.generation == "" {
+		return standaloneRelayPolicy{}, errRelayCapacityApplication
+	}
+	var err error
+	policy.sessions, err = s.activeSessionLimit(policy.sessions)
+	if err != nil {
+		return standaloneRelayPolicy{}, err
+	}
+	policy.maxTTL, err = s.retentionForNewMessage(policy.maxTTL)
+	if err != nil {
+		return standaloneRelayPolicy{}, err
+	}
+	if policy.operatorAccess != nil {
+		copy := *policy.operatorAccess
+		copy.Capacity, err = s.admissionCapacity(copy.Capacity)
+		if err != nil {
+			return standaloneRelayPolicy{}, err
+		}
+		policy.operatorAccess = &copy
+	}
+	if policy.enrollment != nil {
+		copy := *policy.enrollment
+		copy.admission.Capacity, err = s.admissionCapacity(copy.admission.Capacity)
+		if err != nil {
+			return standaloneRelayPolicy{}, err
+		}
+		policy.enrollment = &copy
+	}
+	if policy.friendRequest != nil {
+		copy := *policy.friendRequest
+		copy.maxTTL = min(copy.maxTTL, s.messageTTL)
+		policy.friendRequest = &copy
+	}
+	if policy.attachments != nil {
+		copy := *policy.attachments
+		copy.limits.MaxTTL = min(copy.limits.MaxTTL, s.messageTTL)
+		policy.attachments = &copy
+	}
+	copy := s
+	policy.qualifiedCapacity = &copy
+	return policy, nil
+}
+
+func (s relayCapacitySnapshot) checkAdditionalQueuedBytes(ctx context.Context, tx *sql.Tx,
+	scope relaypolicy.FriendCodeScope, additional int64, full error) error {
+	used, err := relaypolicy.ChargedRelayQueuedBytes(ctx, tx, scope)
+	if err != nil {
+		return err
+	}
+	if !s.allowsQueuedBytes(used, additional) {
+		return full
+	}
+	return nil
+}
+
+func relayCapacityCheckNewQueued(ctx context.Context, tx *sql.Tx, scope relaypolicy.FriendCodeScope,
+	s *relayCapacitySnapshot, additional int64, full error, base relaypolicy.CheckNewGrantWork) relaypolicy.CheckNewGrantWork {
+	if s == nil {
+		return base
+	}
+	return func(sender, recipient string) error {
+		if base != nil {
+			if err := base(sender, recipient); err != nil {
+				return err
+			}
+		}
+		return s.checkAdditionalQueuedBytes(ctx, tx, scope, additional, full)
+	}
 }

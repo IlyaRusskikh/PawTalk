@@ -60,7 +60,7 @@ func (mailbox relayDeviceMailbox) submitFriendRequest(ctx context.Context, bindi
 	var admitted relaypolicy.FriendRequestAdmission
 	var publishUntil time.Time
 	started := gate.clock()
-	if input.ExpiresAt.After(policy.requestDeadline(started)) {
+	if mailbox.qualifiedCapacity == nil && input.ExpiresAt.After(policy.requestDeadline(started)) {
 		return relayFriendRequestAccepted{}, relaypolicy.ErrFriendCodeUnavailable
 	}
 	operation, err := randomHex(32)
@@ -130,13 +130,18 @@ func (mailbox relayDeviceMailbox) submitFriendRequest(ctx context.Context, bindi
 			envelope.SenderRoster = senderRoster
 			envelope.SenderRosterVerifiedAtMS = started.UnixMilli()
 		}
+		checkNew := relayCapacityCheckNewQueued(ctx, tx, gate.authority.scope, mailbox.qualifiedCapacity,
+			int64(len(input.Ciphertext)), relaypolicy.ErrFriendRequestQueueFull, gate.checkNewGrantWork(ctx, tx, started))
 		admitted, err = relaypolicy.ReserveFriendRequestChecked(ctx, tx, gate.authority.scope, now,
-			input.FriendCode, policy.limits, envelope, gate.checkNewGrantWork(ctx, tx, started))
+			input.FriendCode, policy.limits, envelope, checkNew)
 		if gate.pausedIngress != nil && (err != nil || !admitted.Duplicate) {
 			return errRelayIngressPaused
 		}
 		if err != nil {
 			return err
+		}
+		if !admitted.Duplicate && input.ExpiresAt.After(policy.requestDeadline(started)) {
+			return relaypolicy.ErrFriendCodeUnavailable
 		}
 		if admitted.ExpiresAt.After(input.ExpiresAt) {
 			return relaypolicy.ErrFriendRequestConflict

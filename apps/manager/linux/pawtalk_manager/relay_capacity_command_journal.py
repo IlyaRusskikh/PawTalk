@@ -1,0 +1,194 @@
+"""Isolated append-only Host C high-water; never an OPEN authority by itself."""
+
+import os
+from pathlib import Path
+import secrets
+
+from .platforms import sync_directory
+from .relay_capacity_identity import CapacityHostIdentity
+from .relay_capacity_records import (CapacityRecordError, ZERO_DIGEST, canonical_bytes,
+                                     decimal, digest, hex_id, key_bytes)
+from .relay_capacity_store import (CapacityQuarantined, CapacityUnavailable, _create_file,
+                                   _frame, _open_file, _read_file, _require_linux, _root, _scan)
+from .relay_capacity_wire import command_bytes, command_digest
+
+
+COMMAND_ROOT_NAME = 'pawtalk-relay-capacity-command'
+COMMAND_FILE = 'relay-capacity-command.journal'
+COMMAND_KEY = 'relay-capacity-command.key'
+COMMAND_RECORD_DOMAIN = 'pawtalk/relay-capacity/command-record/v1'
+COMMAND_FIELDS = {'schemaVersion', 'project', 'hostAuthorityID', 'authorityEpoch',
+                  'phase', 'command', 'commandDigest', 'previousRecordDigest',
+                  'recordDigest', 'observedServerRevision', 'observedServerDigest'}
+PHASES = ('DRAIN_INTENT', 'DRAINED', 'POLICY_COMMITTED', 'OPEN_INTENT', 'OPEN_CONFIRMED')
+
+
+def canonical_command_root(control_root):
+    return Path(control_root).absolute().parent / COMMAND_ROOT_NAME
+
+
+def record_digest(record):
+    return digest(COMMAND_RECORD_DOMAIN, canonical_bytes({name: record[name] for name in record
+                                                           if name != 'recordDigest'}))
+
+
+def _validate_record(record, project, identity, previous):
+    if (type(record) is not dict or record.keys() != COMMAND_FIELDS or record['schemaVersion'] != '1'
+            or record['project'] != project or record['phase'] not in PHASES
+            or record['previousRecordDigest'] != previous):
+        raise CapacityQuarantined('Invalid Host command journal record')
+    for field in ('hostAuthorityID', 'authorityEpoch'):
+        if record[field] != identity[field]:
+            raise CapacityQuarantined('Host command identity changed')
+    for field in ('recordDigest', 'commandDigest'):
+        hex_id(record[field])
+    hex_id(record['previousRecordDigest'], allow_zero=True)
+    decimal(record['observedServerRevision'])
+    hex_id(record['observedServerDigest'], allow_zero=True)
+    command_bytes(record['command'])
+    if record['commandDigest'] != command_digest(record['command']) or record['recordDigest'] != record_digest(record):
+        raise CapacityQuarantined('Host command journal digest changed')
+
+
+class CapacityCommandJournal:
+    def __init__(self, control_root, project, identity):
+        _require_linux()
+        self.control_root = _root(control_root)
+        if (not isinstance(identity, CapacityHostIdentity) or identity.control_root != self.control_root
+                or identity.record['project'] != project):
+            raise CapacityUnavailable('Foreign Host identity for command journal')
+        self.root = _root(canonical_command_root(self.control_root))
+        self.project = project
+        self.identity = identity.current()
+        self.key = key_bytes(_read_file(self.root / COMMAND_KEY, 32))
+        self.path = self.root / COMMAND_FILE
+        descriptor = _open_file(self.path, os.O_RDONLY)
+        os.close(descriptor)
+        self.read()
+
+    @classmethod
+    def initialize(cls, control_root, project, identity, *, verified_migration=None):
+        _require_linux()
+        control = _root(control_root)
+        if identity.control_root != control or identity.record['project'] != project:
+            raise CapacityUnavailable('Foreign Host identity for command journal')
+        capacity_names = ('relay-capacity-policy.journal', 'relay-capacity-head.journal')
+        if any((control / name).exists() or (control / name).is_symlink() for name in capacity_names):
+            if not callable(verified_migration) or verified_migration() is not True:
+                raise CapacityUnavailable('Existing capacity state needs explicit command migration')
+        root = canonical_command_root(control)
+        if root.exists() or root.is_symlink():
+            raise CapacityUnavailable('Command journal already exists or initialization was interrupted')
+        root.mkdir(mode=0o700)
+        sync_directory(root.parent)
+        _root(root)
+        _create_file(root / COMMAND_KEY, secrets.token_bytes(32))
+        _create_file(root / COMMAND_FILE, b'')
+        return cls(control, project, identity)
+
+    def _records_locked(self):
+        if self.identity != self._identity_current():
+            raise CapacityQuarantined('Independent Host identity changed')
+        records, torn = _scan('command', _read_file(self.path, 64 * 1024 * 1024), self.key)
+        if torn:
+            raise CapacityQuarantined('Incomplete Host command journal tail')
+        previous = ZERO_DIGEST
+        seen = []
+        for record in records:
+            _validate_record(record, self.project, self.identity, previous)
+            self._validate_candidate(seen, record)
+            previous = record['recordDigest']
+            seen.append(record)
+        return records
+
+    def _identity_current(self):
+        return CapacityHostIdentity(self.control_root, self.project).current()
+
+    def read(self):
+        from .config import lock
+        with lock(self.control_root / 'operation.lock', timeout=5):
+            return self._records_locked()
+
+    def append_locked(self, phase, command, observed_server_revision, observed_server_digest,
+                      *, verified_server_c=None):
+        """Append exact transition while caller holds operation.lock.
+
+        A fresh pinned Server S/C observation is mandatory for DRAIN_INTENT
+        and OPEN_CONFIRMED; journals cannot testify to their own freshness.
+        """
+        command_bytes(command)
+        if phase not in PHASES:
+            raise CapacityRecordError('Unknown Host command phase')
+        decimal(str(observed_server_revision))
+        hex_id(observed_server_digest, allow_zero=True)
+        records = self._records_locked()
+        if phase in ('DRAIN_INTENT', 'OPEN_CONFIRMED') and (
+                not callable(verified_server_c) or verified_server_c(command, observed_server_revision,
+                                                                     observed_server_digest) is not True):
+            raise CapacityUnavailable('Fresh pinned Server C observation is required')
+        previous = records[-1]['recordDigest'] if records else ZERO_DIGEST
+        record = {'schemaVersion': '1', 'project': self.project,
+                  'hostAuthorityID': self.identity['hostAuthorityID'],
+                  'authorityEpoch': self.identity['authorityEpoch'], 'phase': phase,
+                  'command': dict(command), 'commandDigest': command_digest(command),
+                  'previousRecordDigest': previous,
+                  'observedServerRevision': str(observed_server_revision),
+                  'observedServerDigest': observed_server_digest}
+        record['recordDigest'] = record_digest(record)
+        # Validate the complete candidate chain before any durable append.
+        _validate_record(record, self.project, self.identity, previous)
+        self._validate_candidate(records, record)
+        frame = _frame('command', record, self.key)
+        descriptor = _open_file(self.path, os.O_WRONLY | os.O_APPEND)
+        try:
+            if os.write(descriptor, frame) != len(frame):
+                raise CapacityUnavailable('Short Host command journal write')
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+        return record
+
+    def _validate_candidate(self, records, record):
+        # Reuse the same chain validator on the exact candidate without writing.
+        # A compact in-memory check avoids accepting a phase that a later read
+        # would quarantine. This does not read a second, possibly changed file.
+        last = records[-1] if records else None
+        phase, command = record['phase'], record['command']
+        if (command['hostAuthorityID'] != self.identity['hostAuthorityID']
+                or command['authorityEpoch'] != self.identity['authorityEpoch']
+                or last is not None and any(command[name] != last['command'][name]
+                                            for name in ('hostAuthorityID', 'authorityEpoch',
+                                                         'relayID', 'relayGeneration'))):
+            raise CapacityQuarantined('Command belongs to another Host or Relay generation')
+        if last is None:
+            if (phase != 'DRAIN_INTENT' or command['desiredState'] != 'DRAIN'
+                    or command['commandRevision'] != '1'
+                    or record['observedServerRevision'] != '0' or record['observedServerDigest'] != ZERO_DIGEST):
+                raise CapacityQuarantined('First command requires verified empty Server C')
+            return
+        if phase == 'DRAIN_INTENT':
+            if (last['phase'] != 'OPEN_CONFIRMED' or command['desiredState'] != 'DRAIN'
+                    or decimal(command['commandRevision']) != decimal(last['command']['commandRevision']) + 1
+                    or record['observedServerRevision'] != last['command']['commandRevision']
+                    or record['observedServerDigest'] != last['commandDigest']):
+                raise CapacityQuarantined('New DRAIN does not extend confirmed Server C')
+        elif phase == 'OPEN_INTENT':
+            if (last['phase'] != 'POLICY_COMMITTED' or command['desiredState'] != 'OPEN'
+                    or decimal(command['commandRevision']) != decimal(last['command']['commandRevision']) + 1
+                    or any(command[name] != last['command'][name] for name in
+                           ('hostAuthorityID', 'authorityEpoch', 'hostAuthorityHead', 'relayID',
+                            'relayGeneration', 'capacityRevision', 'policyDigest',
+                            'runtimeInstanceID', 'sessionNonce'))):
+                raise CapacityQuarantined('OPEN does not follow exact policy')
+        else:
+            expected = {'DRAINED': 'DRAIN_INTENT', 'POLICY_COMMITTED': 'DRAINED',
+                        'OPEN_CONFIRMED': 'OPEN_INTENT'}.get(phase)
+            if last['phase'] != expected or command != last['command']:
+                raise CapacityQuarantined('Command phase changed')
+        if phase == 'OPEN_CONFIRMED':
+            if (record['observedServerRevision'] != command['commandRevision']
+                    or record['observedServerDigest'] != record['commandDigest']):
+                raise CapacityQuarantined('OPEN lacks exact Server C')
+        elif phase != 'DRAIN_INTENT' and (record['observedServerRevision'] != last['observedServerRevision'] or
+                                          record['observedServerDigest'] != last['observedServerDigest']):
+            raise CapacityQuarantined('Server C predecessor changed')

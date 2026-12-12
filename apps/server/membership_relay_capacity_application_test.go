@@ -93,3 +93,29 @@ func TestRelayCapacitySnapshotBlocksNewReservationsAboveLimit(t *testing.T) {
 		t.Fatal("attachment reservation arithmetic failed")
 	}
 }
+
+func TestQualifiedCapacityCopiesPolicyWithoutChangingCaller(t *testing.T) {
+	snapshot, err := relayCapacitySnapshotFromPolicy(capacityApplicationPolicy())
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot.maxProfiles, snapshot.maxConnections, snapshot.messageTTL = 3, 2, time.Hour
+	base := standaloneRelayPolicy{
+		sessions: relaySessionLimits{MaxActive: 8, MaxPending: 8}, maxTTL: 2 * time.Hour,
+		operatorAccess: &relaypolicy.AdmissionPolicy{Capacity: relaypolicy.Capacity{TotalProfiles: 10}},
+	}
+	qualified, err := base.withQualifiedCapacity(snapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot.maxProfiles, snapshot.maxConnections, snapshot.messageTTL = 99, 99, 3*time.Hour
+	if qualified.qualifiedCapacity.maxProfiles != 3 || qualified.sessions.MaxActive != 2 ||
+		qualified.operatorAccess.Capacity.TotalProfiles != 3 || qualified.maxTTL != time.Hour ||
+		base.operatorAccess.Capacity.TotalProfiles != 10 || base.qualifiedCapacity != nil {
+		t.Fatalf("qualified policy changed with caller or base: %+v / %+v", qualified, base)
+	}
+	base.volatileBroker = true
+	if _, err := base.withQualifiedCapacity(snapshot); err == nil {
+		t.Fatal("temporary room accepted persistent Host capacity overlay")
+	}
+}

@@ -140,21 +140,22 @@ type relayResolvedSession struct {
 }
 
 type relaySessionRuntime struct {
-	store              *membershipStore
-	authorityUncertain bool // guarded by the store effect fence
-	mu                 sync.Mutex
-	scope              relaypolicy.FriendCodeScope
-	id                 string
-	hostProject        string
-	limits             relaySessionLimits
-	clock              func() time.Time
-	authorize          authorizeRelaySession
-	authorizeSelected  authorizeSelectedRelaySession // Optional verified owner policy, set before serving.
-	ownDeviceSync      bool                          // qualified owner sets before serving; disabled by default
-	closed             bool
-	lastMS             int64
-	pending            map[string]relaySessionChallenge
-	active             map[[sha256.Size]byte]relaySessionEntry
+	store                  *membershipStore
+	authorityUncertain     bool // guarded by the store effect fence
+	mu                     sync.Mutex
+	scope                  relaypolicy.FriendCodeScope
+	id                     string
+	hostProject            string
+	limits                 relaySessionLimits
+	maxCombinedConnections int64 // qualified Host cap; zero for existing owners
+	clock                  func() time.Time
+	authorize              authorizeRelaySession
+	authorizeSelected      authorizeSelectedRelaySession // Optional verified owner policy, set before serving.
+	ownDeviceSync          bool                          // qualified owner sets before serving; disabled by default
+	closed                 bool
+	lastMS                 int64
+	pending                map[string]relaySessionChallenge
+	active                 map[[sha256.Size]byte]relaySessionEntry
 }
 
 func newRelaySessionRuntime(store *membershipStore, scope relaypolicy.FriendCodeScope, limits relaySessionLimits, clock func() time.Time,
@@ -251,6 +252,16 @@ func (runtime *relaySessionRuntime) beginWithGrant(claim relaySessionClaim, bind
 	}
 	if _, exists := runtime.pending[nonce]; exists || len(runtime.pending) >= runtime.limits.MaxPending {
 		return relaySessionChallenge{}, errRelaySessionCapacity
+	}
+	if runtime.maxCombinedConnections > 0 {
+		for key, session := range runtime.active {
+			if session.ExpiresMS <= nowMS {
+				delete(runtime.active, key)
+			}
+		}
+		if int64(len(runtime.pending))+int64(len(runtime.active)) >= runtime.maxCombinedConnections {
+			return relaySessionChallenge{}, errRelaySessionCapacity
+		}
 	}
 	challenge := relaySessionChallenge{Scope: runtime.scope, RuntimeID: runtime.id, Claim: claim,
 		Nonce: nonce, IssuedMS: nowMS, ExpiresMS: now.Add(runtime.limits.ChallengeTTL).UnixMilli(),

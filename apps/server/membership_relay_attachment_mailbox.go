@@ -34,11 +34,12 @@ type relayAttachmentUploadReader func(context.Context, func(io.Reader) error) er
 // One owner is shared by the attachment runtime of a single managed generation.
 // Transfer callers enforce the supplied context on the underlying socket.
 type relayAttachmentMailbox struct {
-	gate      *relayAuthorityGate
-	files     relayAttachmentStore
-	authorize authorizeRelayDirectRoute
-	limits    relaypolicy.AttachmentLimits
-	effects   [64]chan struct{}
+	gate              *relayAuthorityGate
+	qualifiedCapacity *relayCapacitySnapshot
+	files             relayAttachmentStore
+	authorize         authorizeRelayDirectRoute
+	limits            relaypolicy.AttachmentLimits
+	effects           [64]chan struct{}
 }
 
 type relayAttachmentSubmission struct {
@@ -130,6 +131,28 @@ func (mailbox *relayAttachmentMailbox) reserve(ctx context.Context, binding [32]
 			return errRelayIngressPaused
 		}
 		checkNew := mailbox.gate.checkNewGrantWork(ctx, tx, now)
+		if capacity := mailbox.qualifiedCapacity; capacity != nil {
+			basis := checkNew
+			checkNew = func(sender, recipient string) error {
+				if basis != nil {
+					if err := basis(sender, recipient); err != nil {
+						return err
+					}
+				}
+				var used int64
+				err := tx.QueryRowContext(ctx, `SELECT COALESCE(SUM(ciphertext_bytes),0) FROM main.relay_attachments
+					WHERE relay_id=? AND generation_id=? AND state != ?`,
+					mailbox.gate.authority.scope.RelayID, mailbox.gate.authority.scope.GenerationID,
+					relaypolicy.AttachmentReleased).Scan(&used)
+				if err != nil {
+					return err
+				}
+				if !capacity.allowsAttachmentBytes(used, input.CiphertextBytes) {
+					return relaypolicy.ErrAttachmentFull
+				}
+				return nil
+			}
+		}
 		if mailbox.gate.resourcePressure.constrained(now) {
 			// Preserve an exact retry of a prior reservation. Only a new
 			// allocation would increase the Relay's load while constrained.
