@@ -217,10 +217,27 @@ func standalone(args []string) error {
 }
 
 const standaloneWindowsInstalledRelayCommand = "relay-installed-windows-v1"
+const standaloneCommunityOnlyCommand = "community-only-v1"
 
 // Only a qualified executable launch owner supplies an already selected Relay
 // policy and transport. Ordinary command-line and environment input select none.
 func standaloneWithRelayOwner(args []string, relayOwner standaloneRelayOwner) error {
+	if len(args) > 0 && args[0] == standaloneCommunityOnlyCommand {
+		// The compatibility bridge must select this command explicitly and
+		// launch without any Relay authority. It is never a way to turn an
+		// inherited owner or Host binding into a Community permission.
+		if len(args) != 1 || relayOwner != nil {
+			return errRelayHostObservationDenied
+		}
+		for _, entry := range os.Environ() {
+			name, _, _ := strings.Cut(entry, "=")
+			name = strings.ToUpper(name)
+			if strings.HasPrefix(name, "PAWTALK_RELAY_") || strings.HasPrefix(name, "PAWTALK_TEST_RELAY_") {
+				return errRelayHostObservationDenied
+			}
+		}
+		args = nil
+	}
 	if len(args) == 1 && args[0] == "relay-reset-worker" {
 		return runStandaloneRelayResetWorker()
 	}
