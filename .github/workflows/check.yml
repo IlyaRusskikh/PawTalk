@@ -239,6 +239,14 @@ jobs:
       - name: Build Client renderer for host integration
         if: steps.scope.outputs.host == 'true'
         run: npm run build
+      - name: Build and verify Friends DPAPI for native Manager to Client integration
+        if: steps.scope.outputs.host == 'true'
+        run: |
+          $version = (Get-Content package.json -Raw | ConvertFrom-Json).devDependencies.electron
+          node node_modules/node-gyp/bin/node-gyp.js rebuild --directory apps/client/windows/native/friends-protection --target=$version --arch=x64 --dist-url=https://electronjs.org/headers
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node apps/client/windows/scripts/friends-dpapi-msvc-smoke.cjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Build Windows Manager installer
         if: steps.scope.outputs.manager == 'true'
         run: node apps/manager/windows/scripts/build-manager-windows.mjs

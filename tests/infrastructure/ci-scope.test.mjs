@@ -113,6 +113,9 @@ for (const component of ['all', 'client', 'server', 'manager']) {
       }
       if(scope.host){
         assert.ok(renderer >= 0 && renderer < lifecycle, `${component}: renderer exists before native host UI checks`);
+        const dpapi = hostSteps.findIndex(step => step.name === 'Build and verify Friends DPAPI for native Manager to Client integration');
+        assert.ok(dpapi > renderer && dpapi < lifecycle, `${component}: native Friends protection exists before Client UI smoke`);
+        assert.match(hostSteps[dpapi].run, /friends-dpapi-msvc-smoke\.cjs/);
         const media=steps.findIndex(step=>step.run==='npm run server:prepare'||step.run==='node tooling/build/prepare-server.mjs --livekit-only');
         const serverBuild=steps.findIndex(step=>step.run?.includes('apps/server/scripts/build-windows-server.mjs'));
         assert.ok(media>=0&&media<serverBuild,`${component}: LiveKit exists before the actual or fixture Server is built`);
