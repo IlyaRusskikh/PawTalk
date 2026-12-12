@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { cp, mkdir, readFile, stat, writeFile } from 'node:fs/promises';
+import { cp, lstat, mkdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -46,22 +46,54 @@ await cp(path.join(root, 'apps/client/windows/dist'), path.join(project, 'apps/c
 await cp(path.join(root, 'node_modules'), path.join(project, 'node_modules'), { recursive: true });
 
 const signalPackages = [
-  ['@signalapp/libsignal-client',
+  ['@signalapp/libsignal-client', '0.108.7',
     'sha512-MMpZQi0shs7xEdMOgFjyJDDJZKxilE5S27RdRbT0QCxstbgScLj3l4k4bTFB+u3JKwLH/MI949DV7MyWP2TiYQ=='],
-  ['@signalapp/libsignal-client-win32',
+  ['@signalapp/libsignal-client-win32', '0.108.7',
     'sha512-NiT+b41kBb7D8V/mRWaoKD+KZk8MSdE7Lt16ovWs16//Xmv2C8kJbRig3yaCfj2qar/PzE+UEnYUpBzHCu+Saw=='],
+  ['@signalapp/types', '0.3.0',
+    'sha512-76xr2s0aNbcGOUY9ciy1Qc7t8alGkNYQrpgGmtoBbFl2YGoww+ZW48J8joQit4VmvDV5oLvWk1DGddWwdEAxzQ=='],
+  ['node-gyp-build', '4.8.4',
+    'sha512-LA4ZjwlnUblHVgq0oBF3Jl/6h/Nvs5fzBLwdEF4nuxnFdsfajde4WfxtJr3CaiH+F6ewcIB/q4jQ4UzPyid+CQ=='],
+  ['type-fest', '5.5.0',
+    'sha512-PlBfpQwiUvGViBNX84Yxwjsdhd1TUlXr6zjX7eoirtCPIr08NAmxwa+fcYBTeRQxHo9YC9wwF3m9i700sHma8g=='],
+  ['zod', '4.3.6',
+    'sha512-rftlrkhHZOcjDwkGlnUtZZkvaPHCsDATp4pGpuOOMDaTdDDXF91wuVDJoWoPsKX/3YPQ5fHuF3STjcYyKr+Qhg=='],
+  ['buffer', '6.0.3',
+    'sha512-FTiCpNxtwiZZHEZbcbTIcZjERVICn9yq/pDFkTl95/AxzD1naBctN7YO68riM/gLSDY7sdrMby8hofADYuuqOA=='],
+  ['semver', '7.7.4',
+    'sha512-vFKC2IEtQnVhpT78h1Yp8wzwrf8CM+MzKMHGJZfBtzhZNycRFnXsHk6E5TxIkkMsgNS7mdX3AGB7x2QM2di4lA=='],
+  ['uuid', '13.0.0',
+    'sha512-XQegIaBTVUjSHliKqcnFqYypAd4S+WCYt5NIeRs6w/UAry7z8Y9j5ZwRRL4kzq9U3sD6v+85er9FvkEaBpji2w=='],
+  ['tagged-tag', '1.0.0',
+    'sha512-yEFYrVhod+hdNyx7g5Bnkkb0G6si8HJurOoOEgC8B/O0uXLHlaey/65KRv6cuWBNhBgHKAROVpc7QyYqE5gFng=='],
+  ['base64-js', '1.5.1',
+    'sha512-AKpaYlHn8t4SVbOHCy+b5+KKgvR4vrsD8vbvrbiQJps7fKDTkjkDry6ji0rUJjC0kzbNePLwzxq8iypo41qeWA=='],
+  ['ieee754', '1.2.1',
+    'sha512-dcyqhDvX1C46lXZcVqCpK+FtMRQVdIMN6/Df5js2zouUsqG7I6sFxitIC+7KYK29KdXOLHdu9zL4sFnoVQnqaA=='],
 ];
-for (const [name, integrity] of signalPackages) {
+const packageRoot = path.join(project, 'node_modules');
+for (const [name, version, integrity] of signalPackages) {
   const [pack] = JSON.parse(run('cmd.exe', ['/d', '/s', '/c',
-    `npm pack ${name}@0.108.7 --json --pack-destination .`], work));
+    `npm pack ${name}@${version} --json --pack-destination .`], work));
   assert.equal(pack.integrity, integrity, `${name} tarball changed`);
-  const destination = path.join(project, 'node_modules', ...name.split('/'));
-  await assert.rejects(stat(destination), { code: 'ENOENT' },
-    `${name} must not be inherited from the stock dependency tree`);
+  const destination = path.join(packageRoot, ...name.split('/'));
+  const relative = path.relative(packageRoot, destination);
+  assert.ok(relative && !relative.startsWith('..') && !path.isAbsolute(relative));
+  const inherited = await lstat(destination).catch(error => {
+    if (error.code === 'ENOENT') return null;
+    throw error;
+  });
+  if (inherited) {
+    assert.ok(inherited.isDirectory() && !inherited.isSymbolicLink(), `${name} is not a QA-local directory`);
+    const canonicalRelative = path.relative(await realpath(packageRoot), await realpath(destination));
+    assert.ok(canonicalRelative && !canonicalRelative.startsWith('..') &&
+      !path.isAbsolute(canonicalRelative), `${name} escapes the QA project`);
+    await rm(destination, { recursive: true });
+  }
   await mkdir(destination, { recursive: true });
   run('tar.exe', ['-xzf', path.join(work, pack.filename), '-C', destination,
     '--strip-components=1']);
-  assert.equal(JSON.parse(await readFile(path.join(destination, 'package.json'), 'utf8')).version, '0.108.7');
+  assert.equal(JSON.parse(await readFile(path.join(destination, 'package.json'), 'utf8')).version, version);
 }
 const signal = path.join(project, 'node_modules/@signalapp/libsignal-client-win32/prebuilds/win32-x64',
   '@signalapp+libsignal-client.node');
@@ -73,7 +105,7 @@ await writeFile(path.join(project, 'package.json'), JSON.stringify({
   version: '0.0.1', private: true, type: 'module', license: 'AGPL-3.0-only',
   main: 'apps/client/windows/electron/main.cjs',
   dependencies: { ...currentManifest.dependencies,
-    '@signalapp/libsignal-client': '0.108.7', '@signalapp/libsignal-client-win32': '0.108.7' },
+    ...Object.fromEntries(signalPackages.map(([name, version]) => [name, version])) },
 }, null, 2));
 const resources = path.join(project, 'qa-resources');
 await mkdir(resources);
