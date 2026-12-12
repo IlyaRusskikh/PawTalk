@@ -36,7 +36,10 @@ if (process.versions.electron) {
   app.disableHardwareAcceleration();
   app.commandLine.appendSwitch('disable-background-networking');
   app.whenReady().then(() => {
-    try { verify(); app.exit(0); }
+    // Let Electron finish the ready tick and close its native services through
+    // the normal quit path. Immediate app.exit() coincided with intermittent
+    // Windows 2022 shutdown crashes after the PASS marker.
+    try { verify(); setTimeout(() => app.quit(), 100); }
     catch (error) { console.error(error); app.exit(1); }
   }).catch(error => { console.error(error); app.exit(1); });
 } else {
@@ -44,16 +47,18 @@ if (process.versions.electron) {
   const electron = require('electron');
   const childEnv = { ...process.env };
   delete childEnv.ELECTRON_RUN_AS_NODE;
-  const result = spawnSync(electron, [__filename], {
-    cwd: root,
-    encoding: 'utf8',
-    timeout: 30000,
-    env: childEnv,
-    windowsHide: true,
-  });
-  if (result.stdout) process.stdout.write(result.stdout);
-  if (result.stderr) process.stderr.write(result.stderr);
-  if (result.error) throw result.error;
-  assert.equal(result.status, 0, `Electron DPAPI smoke exited ${result.status}`);
-  assert.match(result.stdout, /PASS official MSVC Friends DPAPI in Electron/);
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    const result = spawnSync(electron, [__filename], {
+      cwd: root,
+      encoding: 'utf8',
+      timeout: 30000,
+      env: childEnv,
+      windowsHide: true,
+    });
+    if (result.stdout) process.stdout.write(result.stdout);
+    if (result.stderr) process.stderr.write(result.stderr);
+    if (result.error) throw result.error;
+    assert.equal(result.status, 0, `Electron DPAPI smoke attempt ${attempt} exited ${result.status}`);
+    assert.match(result.stdout, /PASS official MSVC Friends DPAPI in Electron/);
+  }
 }
