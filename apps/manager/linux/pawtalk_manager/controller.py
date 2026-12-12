@@ -687,6 +687,72 @@ class RelayRecoveryAuthority:
         self.path = self.directory / FLOOR_FILE
         self.lock_file = self.directory / 'operation.lock'
         self.reset_lock_file = self.directory / 'relay-reset-runtime.lock'
+        self.lineage = None
+        if not WINDOWS:
+            try:
+                from .relay_authority_lineage import AuthorityLineage
+            except ModuleNotFoundError as error:
+                if error.name != f'{__package__}.relay_authority_lineage':
+                    raise
+                # The exact legacy Manager layout has no EAR-23 modules. It
+                # may serve Community, but cannot interpret a retained witness.
+                pass
+            else:
+                self.lineage = AuthorityLineage(self.directory)
+
+    def _lineage_available(self):
+        if WINDOWS:
+            return False
+        if self.lineage is None:
+            marker = self.directory / 'relay-authority-witness-required'
+            witness = self.directory.parent / 'pawtalk-relay-authority-witness'
+            if marker.exists() or marker.is_symlink() or witness.exists() or witness.is_symlink():
+                raise ValueError('Relay authority witness requires the qualified Manager package')
+            return False
+        return self.lineage.required()
+
+    def _lineage_check(self, record, *, allow_edge_ahead=False):
+        if self._lineage_available():
+            return self.lineage.check_floor(record, allow_edge_ahead=allow_edge_ahead)
+        return 'legacy-unqualified'
+
+    def _lineage_commit(self, before, after, kind):
+        if self._lineage_available():
+            self.lineage.append_transition(before, after, kind)
+
+    def initialize_lineage_existing(self, project, generation, verify_live_exact, *, capacity_witness_root):
+        """Explicit legacy migration, with a preobserved nonblocking live-head predicate.
+
+        This is not a capacity activation command. The caller must acquire its
+        live Server observation before entering the Host operation lock.
+        """
+        self._require_admin()
+        if WINDOWS:
+            raise ValueError('Windows authority witness is not qualified')
+        if self.lineage is None:
+            raise ValueError('Qualified Linux authority witness module is required')
+        if not callable(verify_live_exact):
+            raise ValueError('Exact live Relay head verifier is required')
+        witness_root = Path(capacity_witness_root)
+        if (not witness_root.is_absolute() or witness_root.is_symlink()
+                or witness_root == self.directory or self.directory in witness_root.parents):
+            raise ValueError('Independent capacity witness root is required')
+        with lock(self.lock_file, timeout=5):
+            record = self._read(project, generation, require_artifact=True)
+            authority = record['authority']
+            if (authority['pending'] is not None or authority.get('genesisAvailable') is True
+                    or _relay_authority_quarantined(authority) or 'reset' in authority):
+                raise ValueError('Only a clean Relay authority can acquire a witness')
+            capacity_files = ('relay-capacity.key', 'relay-capacity-policy.journal',
+                              'relay-capacity-head.journal', 'relay-capacity-authority-anchor.journal')
+            if any((self.directory / name).exists() or (self.directory / name).is_symlink()
+                   for name in capacity_files):
+                raise ValueError('Capacity evidence forbids legacy authority witness initialization')
+            witness = witness_root / 'relay-capacity-witness.journal'
+            if witness.exists() or witness.is_symlink():
+                raise ValueError('Surviving capacity witness forbids legacy authority witness initialization')
+            self.lineage.initialize_existing(record, verify_live_exact)
+            return record['authority']['committed']
 
     @contextmanager
     def reset_runtime_lease(self):
@@ -695,15 +761,17 @@ class RelayRecoveryAuthority:
         with lock(self.reset_lock_file, timeout=0):
             yield
 
-    def provision(self, generation, minimum_protocol, initial_head):
+    def provision(self, generation, minimum_protocol, initial_head, *, relay_id=None):
         """Set up an unused installation with an independently verified head."""
         self._require_admin()
         if not isinstance(generation, str) or not re.fullmatch(r'[a-f0-9]{64}', generation):
             raise ValueError('Invalid Relay generation')
+        if relay_id is not None and not _relay_observation_matches(relay_id, r'[a-f0-9]{64}'):
+            raise ValueError('Invalid Relay identity')
         initial = _relay_authority_head(initial_head)
         with lock(self.lock_file, timeout=5):
             installed = self._unused_installation_locked()
-            return self._provision_locked(installed, generation, minimum_protocol, initial)
+            return self._provision_locked(installed, generation, minimum_protocol, initial, relay_id=relay_id)
 
     def _unused_installation_locked(self):
         if read_relay_recovery_floor(self.directory) is not None:
@@ -739,6 +807,10 @@ class RelayRecoveryAuthority:
         # Persist the negative launch fence before creating the authority.
         # An interrupted provision requires explicit recovery.
         save(self.directory / RELAY_PROVISIONED_FILE, {'schema': 1, 'project': record['project']})
+        if self.lineage is not None:
+            self.lineage.initialize_new(record)
+        else:
+            self._lineage_available()
         save(self.path, record)
         return record['authority']
 
@@ -811,7 +883,7 @@ class RelayRecoveryAuthority:
         self._require_admin()
         observed = _relay_authority_head(observed_head)
         with lock(self.lock_file, timeout=5):
-            record = self._read(project, generation)
+            record = self._read(project, generation, allow_edge_ahead=True)
             return self._finalize_locked(record, observed)
 
     def _finalize_locked(self, record, observed, *, predecessor=None, require_live=None):
@@ -824,9 +896,11 @@ class RelayRecoveryAuthority:
         if (authority['pending'] != observed
                 or (predecessor is not None and authority['committed'] != predecessor)):
             raise ValueError('Observed Server checkpoint does not match the pending transition')
+        before = json.loads(json.dumps(record))
         authority.update(committed=observed, pending=None)
         if require_live is not None:
             require_live()
+        self._lineage_commit(before, record, 'ADVANCE')
         save(self.path, record)
         return authority
 
@@ -898,7 +972,8 @@ class RelayRecoveryAuthority:
             _remaining_relay_host_window(deadline, 'transition')
             if _require_live is not None:
                 _require_live()
-            record = self._read(project, generation, require_artifact=True, relay_id=relay_id)
+            record = self._read(project, generation, require_artifact=True, relay_id=relay_id,
+                                allow_edge_ahead=action == 'finalize')
             _remaining_relay_host_window(deadline, 'transition')
             if action == 'prepare':
                 self._prepare_locked(record, predecessor, successor, require_live=_require_live)
@@ -935,7 +1010,9 @@ class RelayRecoveryAuthority:
             if action == 'authorize':
                 authority['reset']['phase'] = 'issued'
             else:
+                before = json.loads(json.dumps(record))
                 record['authority'] = {'relayId': relay_id, 'generation': generation, 'committed': head, 'pending': None}
+                self._lineage_commit(before, record, 'RESET')
             save(self.path, record)
             mac = _relay_host_mac(secret, _RESET_RESPONSE_DOMAIN, fields)
             if _require_live is not None:
@@ -1108,7 +1185,8 @@ class RelayRecoveryAuthority:
         with lock(self.lock_file, timeout=_remaining_relay_host_window(deadline, 'deny policy transition')):
             if require_live is not None:
                 require_live()
-            record = self._read(project, generation, require_artifact=True, relay_id=relay_id)
+            record = self._read(project, generation, require_artifact=True, relay_id=relay_id,
+                                allow_edge_ahead=action == 'finalize')
             authority = record['authority']
             state = policy._read()
             expected = {'generation': generation, 'head': successor,
@@ -1135,9 +1213,11 @@ class RelayRecoveryAuthority:
                     # change. Discovery at the successor is the retry receipt.
                     raise ValueError('Relay deny policy FINALIZE evidence changed')
                 elif authority['committed'] == predecessor and authority['pending'] == successor:
+                    before = json.loads(json.dumps(record))
                     authority.update(committed=successor, pending=None)
                     if require_live is not None:
                         require_live()
+                    self._lineage_commit(before, record, 'ADVANCE')
                     save(self.path, record)
                 elif authority['committed'] != successor or authority['pending'] is not None:
                     raise ValueError('Relay deny policy Host successor is not committed')
@@ -1317,13 +1397,14 @@ class RelayRecoveryAuthority:
 
     def _read_reset_locked(self, project, previous_relay_id, previous_generation):
         record = self._read_scoped(project, previous_generation, require_artifact=True, relay_id=previous_relay_id)
+        self._lineage_check(record, allow_edge_ahead=True)
         require_legacy_relay_authority(self.directory, record)
         authority = record['authority']
         if not _relay_authority_quarantined(authority) or 'relayId' not in authority:
             raise ValueError('Relay reset requires a quarantined registered authority')
         return record
 
-    def _read(self, project, generation, *, require_artifact=False, relay_id=None):
+    def _read(self, project, generation, *, require_artifact=False, relay_id=None, allow_edge_ahead=False):
         record = self._read_scoped(project, generation, require_artifact=require_artifact, relay_id=relay_id)
         authority = record['authority']
         if _relay_authority_quarantined(authority):
@@ -1336,6 +1417,7 @@ class RelayRecoveryAuthority:
             raise ValueError('Invalid Relay genesis authorization state')
         if authority['pending'] is not None:
             _require_relay_successor(committed, _relay_authority_head(authority['pending']))
+        self._lineage_check(record, allow_edge_ahead=allow_edge_ahead)
         return record
 
     def require_deny_policy_startup(self, state, binding, floor):

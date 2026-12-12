@@ -82,7 +82,12 @@ class BundleTests(unittest.TestCase):
         bootstrap_extension = bundles.LINUX_RELAY_BOOTSTRAP_FILES - bundles.LINUX_RELAY_DENY_POLICY_FILES
         self.assertTrue(extension)
         self.assertEqual(len(deny_extension), 3)
-        self.assertEqual(bootstrap_extension, {'manager/pawtalk_manager/relay_deny_policy_bootstrap.py'})
+        self.assertEqual(bootstrap_extension, {
+            'manager/pawtalk_manager/relay_deny_policy_bootstrap.py',
+            'manager/pawtalk_manager/relay_authority_lineage.py',
+            'manager/pawtalk_manager/relay_capacity_records.py',
+            'manager/pawtalk_manager/relay_capacity_store.py',
+        })
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             for label, members in (
@@ -254,6 +259,19 @@ assert tui_relay_archive_actions(lambda *_: (1, ''), ('checkpoint', 'active', Fa
                 older_controller, installed/'manager/pawtalk_manager'))
             self.assertTrue(bundles.has_required_linux_relay_modules(
                 older_controller, bootstrap_installed/'manager/pawtalk_manager'))
+            lineage_marker = older_controller.directory/'relay-authority-witness-required'
+            lineage_marker.write_bytes(b'authority-lineage-v1\n')
+            self.assertFalse(bundles.has_required_linux_relay_modules(
+                older_controller, installed/'manager/pawtalk_manager'))
+            self.assertTrue(bundles.has_required_linux_relay_modules(
+                older_controller, bootstrap_installed/'manager/pawtalk_manager'))
+            self.assertIsInstance(older_controller.state(), dict)
+            lineage_marker.unlink()
+            witness_root = older_controller.directory.parent/'pawtalk-relay-authority-witness'
+            witness_root.mkdir()
+            self.assertFalse(bundles.has_required_linux_relay_modules(
+                older_controller, installed/'manager/pawtalk_manager'))
+            witness_root.rmdir()
             policy_module = installed/'manager/pawtalk_manager/relay_deny_policy_commit.py'
             policy_module.unlink()
             with self.assertRaisesRegex(ValueError, 'self-test failed'):

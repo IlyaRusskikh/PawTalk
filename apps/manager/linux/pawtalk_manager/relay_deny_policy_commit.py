@@ -85,6 +85,7 @@ def _drive_relay_deny_policy_reset(manager, policy, binding, plan, secret, read_
             _require_page_worker_live(commit_deadline, require_live, verify_isolation)
             committed = dict(floor, authority={'relayId': binding['relayId'], 'generation': binding['generation'],
                                                 'committed': plan.head, 'pending': None})
+            recovery._lineage_commit(floor, committed, 'RESET')
             save(recovery.path, committed)
         # A crash between publications leaves a clean Host head and a pending
         # policy, which reconcile_committed can finish using the exact head.

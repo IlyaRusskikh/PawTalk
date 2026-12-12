@@ -1542,7 +1542,7 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
                                           request['relayId'], request['generation'], request['head'], require_isolation)
 
     def quarantined_reset_fixture(self):
-        self.provision()
+        self.authority.provision(self.generation, 2, self.first, relay_id='a' * 64)
         record = json.loads(self.authority.path.read_text())
         # The old pending transition is independent of the isolated replacement head.
         record['authority'].update(relayId='a' * 64, quarantined=True, pending=self.next)
@@ -1692,7 +1692,9 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
             self.authority.observe_runtime(binding, request, secret, 1000)
         original['authority']['quarantined'] = True
         save(self.authority.path, original)
-        with self.assertRaisesRegex(ValueError, 'Invalid Relay reset intent'):
+        # A fabricated registration on a zero-ID genesis is rejected before
+        # the malformed reset intent is considered.
+        with self.assertRaisesRegex(ValueError, 'Host floor diverged from authority witness'):
             self.stage_fixture_reset()
 
     def test_later_restore_invalidates_ready_or_issued_isolation_before_candidate_import(self):

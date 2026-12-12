@@ -30,7 +30,10 @@ LINUX_RELAY_DENY_POLICY_MODULES = {'relay_deny_policy', 'relay_deny_policy_reset
 LINUX_RELAY_DENY_POLICY_FILES = LINUX_RELAY_FILES | {
     'manager/pawtalk_manager/'+name+'.py' for name in LINUX_RELAY_DENY_POLICY_MODULES
 }
-LINUX_RELAY_BOOTSTRAP_MODULES = LINUX_RELAY_DENY_POLICY_MODULES | {'relay_deny_policy_bootstrap'}
+LINUX_RELAY_BOOTSTRAP_LEGACY_MODULES = LINUX_RELAY_DENY_POLICY_MODULES | {'relay_deny_policy_bootstrap'}
+LINUX_RELAY_BOOTSTRAP_MODULES = LINUX_RELAY_BOOTSTRAP_LEGACY_MODULES | {
+    'relay_authority_lineage', 'relay_capacity_records', 'relay_capacity_store'
+}
 LINUX_RELAY_BOOTSTRAP_FILES = LINUX_RELAY_FILES | {
     'manager/pawtalk_manager/'+name+'.py' for name in LINUX_RELAY_BOOTSTRAP_MODULES
 }
@@ -50,10 +53,23 @@ def has_required_linux_relay_modules(controller, package=None):
     if not has_linux_relay_modules(package):
         return False
     floor = read_relay_recovery_floor(controller.directory)
+    # Legacy signed layouts remain usable before EAR-23 activation. Once a
+    # Host witness or capacity intent survives, an old package cannot regain
+    # Relay authority by omitting the new verifier modules.
+    lineage_evidence = any((controller.directory / name).exists() or
+                           (controller.directory / name).is_symlink() for name in (
+                               'relay-authority-witness-required', 'relay-capacity.key',
+                               'relay-capacity-policy.journal', 'relay-capacity-head.journal',
+                               'relay-capacity-authority-anchor.journal'))
+    witness_root = controller.directory.parent / 'pawtalk-relay-authority-witness'
+    lineage_evidence = lineage_evidence or witness_root.exists() or witness_root.is_symlink()
+    if lineage_evidence:
+        return floor is not None and all((package/f'{module}.py').is_file() for module in
+                                         {'relay_operations'} | LINUX_RELAY_BOOTSTRAP_MODULES)
     if (has_relay_deny_policy_evidence(controller.directory)
             or floor is not None and floor['minimumProtocol'] >= RELAY_DENY_POLICY_PROTOCOL):
         return all((package/f'{module}.py').is_file() for module in
-                   {'relay_operations'} | LINUX_RELAY_BOOTSTRAP_MODULES)
+                   {'relay_operations'} | LINUX_RELAY_BOOTSTRAP_LEGACY_MODULES)
     return True
 
 
@@ -142,7 +158,7 @@ def stage(root,manifest,keys,file=None,get=fetch):
                                for module in LINUX_RELAY_DENY_POLICY_MODULES):
             receipt['linuxRelayPolicy'] = True
         if not WINDOWS and all((content/'manager/pawtalk_manager'/f'{module}.py').is_file()
-                               for module in LINUX_RELAY_BOOTSTRAP_MODULES):
+                               for module in LINUX_RELAY_BOOTSTRAP_LEGACY_MODULES):
             receipt['linuxRelayDenyBootstrap'] = True
         save(content/'verified.json',receipt)
         if '_signed' not in manifest:

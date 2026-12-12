@@ -50,7 +50,7 @@ class RelayResetOperationTests(unittest.TestCase):
         self.new_generation = self.enterContext(patch.object(
             self.manager, '_new_relay_generation', side_effect=lambda: self.generation))
         old = dict(revision=1, operation='e' * 64, digest='f' * 64)
-        self.authority.provision(self.previous_generation, 2, old)
+        self.authority.provision(self.previous_generation, 2, old, relay_id=self.previous_relay_id)
         floor = self.read_floor()
         floor['authority'].update(relayId=self.previous_relay_id, quarantined=True)
         save(self.authority.path, floor)
@@ -444,11 +444,13 @@ class RelayResetOperationTests(unittest.TestCase):
             self.run_worker(state, bootstrap, drive)
             with controller.lock(self.authority.lock_file, timeout=0):
                 floor = self.read_floor()
-                floor['authority']['committed']['digest'] = '0' * 64
+                floor['authority']['committed']['digest'] = '8' * 64
                 save(self.authority.path, floor)
 
         self.runtime.run_relay_reset_worker.side_effect = settle_wrong_head
-        with self.assertRaisesRegex(ValueError, 'worker head is not committed and clean'):
+        # A conflicting Host head is now rejected by the independent witness
+        # before the older worker-head comparison can run.
+        with self.assertRaisesRegex(ValueError, 'Host floor diverged from authority witness'):
             self.manager.reset_relay_authority(*self.args)
         self.assertTrue(self.worker_exited)
         self.assertEqual(self.actions, ['authorize', 'finalize'])
@@ -707,7 +709,11 @@ class RelayResetOperationTests(unittest.TestCase):
         journal = {**self.interrupted_reset(), 'restoreOperation': receipt['restoreOperation']}
         save(self.journal, journal)
         floor = self.read_floor()
+        before = json.loads(json.dumps(floor))
         floor['authority'] = dict(relayId=self.relay_id, generation=self.generation, committed=journal['head'], pending=None)
+        # Model the exact durable Host transition that the real reset writer
+        # records before replacing F; a raw floor rewrite is a rollback attack.
+        self.authority._lineage_commit(before, floor, 'RESET')
         save(self.authority.path, floor)
         self.running = True
         self.runtime.verify_restored_volume.reset_mock()
@@ -838,7 +844,8 @@ class RelayResetOperationTests(unittest.TestCase):
         floor['authority'] = dict(relayId=self.relay_id, generation=self.generation,
                                   committed={**journal['head'], 'digest': '8' * 64}, pending=None)
         save(self.authority.path, floor)
-        with (self.subTest('foreign committed head'), self.assertRaisesRegex(ValueError, 'exact completed reset operation')):
+        with (self.subTest('foreign committed head'), self.assertRaisesRegex(ValueError,
+                'Host floor diverged from authority witness')):
             self.watchdog()
         self.assertEqual(json.loads(self.journal.read_bytes()), journal)
         self.assertEqual(self.read_floor(), floor)

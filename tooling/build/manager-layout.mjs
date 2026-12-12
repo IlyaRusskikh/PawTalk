@@ -40,7 +40,8 @@ const linuxRelayBundleFiles = {
 const linuxRelayBootstrapFiles = {
   ...linuxRelayBundleFiles,
   ...Object.fromEntries(['relay_deny_policy', 'relay_deny_policy_reset', 'relay_deny_policy_commit',
-    'relay_deny_policy_bootstrap'].map(name =>
+    'relay_deny_policy_bootstrap', 'relay_authority_lineage', 'relay_capacity_records',
+    'relay_capacity_store'].map(name =>
     ['manager/pawtalk_manager/' + name + '.py', 'apps/manager/linux/pawtalk_manager/' + name + '.py'])),
 };
 

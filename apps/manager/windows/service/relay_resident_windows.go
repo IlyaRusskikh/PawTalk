@@ -103,6 +103,7 @@ type windowsRelayResident struct {
 	done           chan struct{}
 	recoveryDone   chan struct{}
 	operationsDone chan struct{}
+	communityDone  chan struct{}
 }
 
 func openWindowsRelayResident(ctx context.Context, root string) *windowsRelayResident {
@@ -117,6 +118,11 @@ func openWindowsRelayResident(ctx context.Context, root string) *windowsRelayRes
 		operationsDone: make(chan struct{}),
 	}
 	resident.recoveryDone = resident.owner.openRecoveryPipe(ctx, system)
+	resident.communityDone = make(chan struct{})
+	go func() {
+		defer close(resident.communityDone)
+		runWindowsRelayCommunityHostLifecycle(ctx, resident.owner)
+	}()
 	go func() {
 		defer close(resident.operationsDone)
 		resident.owner.collectOperations(ctx, windowsRelayOperationsInterval, func(ctx context.Context, sample []byte) error {
@@ -154,6 +160,9 @@ func (resident *windowsRelayResident) close() {
 	}
 	if resident.operationsDone != nil {
 		<-resident.operationsDone
+	}
+	if resident.communityDone != nil {
+		<-resident.communityDone
 	}
 }
 
