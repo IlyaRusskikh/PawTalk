@@ -1,0 +1,216 @@
+package main
+
+import (
+	"context"
+	"encoding/binary"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"testing"
+	"time"
+	"unsafe"
+
+	"golang.org/x/sys/windows"
+)
+
+const communityHostPipeFixtureRoot = "PAWTALK_TEST_COMMUNITY_HOST_PIPE_ROOT"
+
+func TestWindowsRelayCommunityHostPipePeerFixture(t *testing.T) {
+	root := os.Getenv(communityHostPipeFixtureRoot)
+	if root == "" {
+		return
+	}
+	if err := os.WriteFile(filepath.Join(root, "ready"), nil, 0600); err != nil {
+		os.Exit(2)
+	}
+	var name []byte
+	for i := 0; i < 500; i++ {
+		var err error
+		name, err = os.ReadFile(filepath.Join(root, "pipe"))
+		if err == nil {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if len(name) == 0 {
+		os.Exit(3)
+	}
+	var peer windows.Handle
+	var err error
+	for i := 0; i < 100; i++ {
+		peer, err = openRelayFixturePipe(string(name))
+		if err == nil {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if err != nil {
+		os.Exit(4)
+	}
+	request := binary.BigEndian.AppendUint32(nil, 5)
+	request = append(request, "probe"...)
+	var written uint32
+	if err := windows.WriteFile(peer, request, &written, nil); err != nil || written != uint32(len(request)) {
+		os.Exit(5)
+	}
+	var reply [16]byte
+	var read uint32
+	if err := windows.ReadFile(peer, reply[:], &read, nil); err != nil || read != 7 ||
+		binary.BigEndian.Uint32(reply[:4]) != 3 || string(reply[4:read]) != "ack" {
+		os.Exit(6)
+	}
+	windows.CloseHandle(peer)
+	if err := os.WriteFile(filepath.Join(root, "reply"), reply[:read], 0600); err != nil {
+		os.Exit(7)
+	}
+	for i := 0; i < 500; i++ {
+		if _, err := os.Stat(filepath.Join(root, "stop")); err == nil {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	os.Exit(8)
+}
+
+func TestWindowsRelayCommunityHostPipeExactGrandchild(t *testing.T) {
+	root := t.TempDir()
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	job, err := windows.CreateJobObject(nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer windows.CloseHandle(job)
+	var info windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+	info.BasicLimitInformation.LimitFlags = windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+	if _, err := windows.SetInformationJobObject(job, windows.JobObjectExtendedLimitInformation,
+		uintptr(unsafe.Pointer(&info)), uint32(unsafe.Sizeof(info))); err != nil {
+		t.Fatal(err)
+	}
+	command := exec.CommandContext(ctx, "cmd.exe", "/c", executable(), "-test.run=^TestWindowsRelayCommunityHostPipePeerFixture$")
+	command.Env = append(os.Environ(), communityHostPipeFixtureRoot+"="+root)
+	finished := make(chan error, 1)
+	go func() { finished <- runWindowsServerJobCommandObserved(ctx, command, job, nil) }()
+	for {
+		if _, err := os.Stat(filepath.Join(root, "ready")); err == nil {
+			break
+		}
+		select {
+		case err := <-finished:
+			t.Fatalf("grandchild fixture exited: %v", err)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+	wrapper, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION|windows.SYNCHRONIZE, false,
+		windows.GetCurrentProcessId())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer windows.CloseHandle(wrapper)
+	previous := &windowsRelayObservedPreviousJob{root: root, wrapperPID: windows.GetCurrentProcessId(), wrapper: wrapper, job: job}
+	pinned, err := pinWindowsRelayCommunityProcessForImage(previous, executable())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pinned.close()
+	image, err := os.Create(filepath.Join(root, "pinned-image-fixture"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer image.Close()
+	pinned.image = &windowsRelayVerifiedImage{File: image}
+	user, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// This native fixture substitutes the test user for SYSTEM/service SID. The
+	// production constructor still requires both identities before binding.
+	descriptor, err := windows.SecurityDescriptorFromString("D:P(A;;GA;;;" + user.User.Sid.String() + ")")
+	if err != nil {
+		t.Fatal(err)
+	}
+	transport, err := bindWindowsRelayHostPipe(pinned.server, descriptor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	host := &windowsRelayCommunityHostPipe{transport: transport, process: pinned}
+	defer host.close()
+	done := make(chan error, 1)
+	called := make(chan string, 1)
+	go func() {
+		done <- host.serve(ctx, func(_ context.Context, request []byte, live func() bool) ([]byte, error) {
+			if !live() {
+				return nil, errWindowsRelayCommunityHostPipe
+			}
+			called <- string(request)
+			return []byte("ack"), nil
+		})
+	}()
+	// The test process shares the pipe ACL, but its PID cannot invoke the handler.
+	wrong, err := openRelayFixturePipe(transport.name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var discarded [1]byte
+	var read uint32
+	wrongRead := windows.ReadFile(wrong, discarded[:], &read, nil)
+	windows.CloseHandle(wrong)
+	if !errors.Is(wrongRead, windows.ERROR_BROKEN_PIPE) && !errors.Is(wrongRead, windows.ERROR_PIPE_NOT_CONNECTED) {
+		t.Fatalf("foreign same-account peer was not disconnected: %v", wrongRead)
+	}
+	if err := os.WriteFile(filepath.Join(root, "pipe"), []byte(transport.name), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		if _, err := os.Stat(filepath.Join(root, "reply")); err == nil {
+			break
+		}
+		select {
+		case err := <-finished:
+			t.Fatalf("fixture exited before reply: %v", err)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+	select {
+	case request := <-called:
+		if request != "probe" {
+			t.Fatalf("unexpected request: %q", request)
+		}
+	default:
+		t.Fatal("exact grandchild did not invoke Host callback")
+	}
+	// Releasing the verified image invalidates the process proof while the
+	// grandchild is still alive; the listener must withdraw without waiting for
+	// the process to exit.
+	if err := image.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		if err != nil && !errors.Is(err, context.Canceled) {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal("Host endpoint remained active after verified image was released")
+	}
+	if !windowsRelayProcessAlive(pinned.server) {
+		t.Fatal("grandchild exited before process-proof invalidation was tested")
+	}
+	if reopened, err := openRelayFixturePipe(transport.name); !errors.Is(err, windows.ERROR_FILE_NOT_FOUND) {
+		if err == nil {
+			windows.CloseHandle(reopened)
+		}
+		t.Fatalf("invalidated process proof left an accessible endpoint: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "stop"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-finished; err != nil {
+		t.Fatal(err)
+	}
+}

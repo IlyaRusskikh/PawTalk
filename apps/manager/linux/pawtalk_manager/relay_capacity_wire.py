@@ -1,0 +1,327 @@
+"""Isolated Linux Host capacity control lane; no Relay activation caller.
+
+The socket belongs to the Host service, rather than a particular Server process.
+Every exchange must still be pinned to the current Compose process by its caller.
+The transport key is ephemeral and independent of the Host record MAC key.
+"""
+
+from collections import deque
+from contextlib import contextmanager
+import hmac
+import os
+from pathlib import Path
+import secrets
+import socket
+import stat
+import struct
+from threading import Condition
+from time import monotonic
+
+from .relay_capacity_records import (CapacityRecordError, ZERO_DIGEST, canonical_bytes,
+                                     decode_canonical, decimal, digest, hex_id, mac)
+
+
+COMMAND_DOMAIN = 'pawtalk/relay-capacity/command/v1'
+REQUEST_DOMAIN = 'pawtalk/relay-capacity/control-request/v1'
+RESPONSE_DOMAIN = 'pawtalk/relay-capacity/control-response/v1'
+SERVER_MOUNT = '/run/pawtalk/relay-capacity'
+MAX_FRAME = 4096
+MAX_COMMAND = 4096
+MAX_EXCHANGE_SECONDS = 5
+MAX_DRAIN_SECONDS = 120
+_COMMAND_KEYS = frozenset({'wireVersion', 'commandRevision', 'operationID', 'desiredState',
+                           'hostAuthorityID', 'authorityEpoch', 'hostAuthorityHead',
+                           'relayID', 'relayGeneration', 'capacityRevision', 'policyDigest',
+                           'runtimeInstanceID', 'sessionNonce'})
+_REQUEST_KEYS = frozenset({'wireVersion', 'kind', 'runtimeInstanceID', 'requestNonce',
+                           'commandRevision', 'commandDigest', 'sessionNonce', 'operationID',
+                           'state', 'mac'})
+_RESPONSE_KEYS = _REQUEST_KEYS | {'command'}
+_EMPTY = {'commandRevision': '0', 'commandDigest': ZERO_DIGEST,
+          'operationID': ZERO_DIGEST}
+
+
+class CapacityWireError(ValueError):
+    """The neutral Host exchange cannot authorize a Relay state change."""
+
+
+def _check_exact(value, fields):
+    if type(value) is not dict or value.keys() != fields:
+        raise CapacityWireError('Invalid capacity wire fields')
+
+
+def command_bytes(command):
+    """Return the exact Go C bytes; no policy or Host authority is inferred."""
+    _check_exact(command, _COMMAND_KEYS)
+    if any(type(value) is not str for value in command.values()) or command['wireVersion'] != '1':
+        raise CapacityWireError('Invalid capacity command strings')
+    for name in ('commandRevision', 'capacityRevision'):
+        decimal(command[name], positive=True)
+    for name in _COMMAND_KEYS - {'wireVersion', 'commandRevision', 'capacityRevision', 'desiredState'}:
+        hex_id(command[name])
+    if command['desiredState'] not in ('DRAIN', 'OPEN'):
+        raise CapacityWireError('Invalid capacity command state')
+    raw = canonical_bytes(command)
+    if len(raw) > MAX_COMMAND:
+        raise CapacityWireError('Capacity command exceeds wire limit')
+    return raw
+
+
+def command_digest(command):
+    return digest(COMMAND_DOMAIN, command_bytes(command))
+
+
+def _signed(value, key, domain):
+    raw = canonical_bytes(value)
+    return {**value, 'mac': mac(key, domain, raw)}
+
+
+def _verify_signed(value, key, domain, fields):
+    _check_exact(value, fields)
+    given = hex_id(value['mac'])
+    payload = {name: item for name, item in value.items() if name != 'mac'}
+    if not hmac.compare_digest(given, mac(key, domain, canonical_bytes(payload))):
+        raise CapacityWireError('Capacity transport authentication failed')
+
+
+def _read_frame(connection, deadline):
+    header = bytearray()
+    while len(header) < 4:
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            raise CapacityWireError('Capacity Host exchange expired')
+        connection.settimeout(remaining)
+        part = connection.recv(4 - len(header))
+        if not part:
+            break
+        header.extend(part)
+    if len(header) != 4:
+        raise CapacityWireError('Incomplete capacity frame header')
+    length = int.from_bytes(header, 'big')
+    if not 0 < length <= MAX_FRAME:
+        raise CapacityWireError('Capacity frame exceeds limit')
+    parts = bytearray()
+    while len(parts) < length:
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            raise CapacityWireError('Capacity Host exchange expired')
+        connection.settimeout(remaining)
+        part = connection.recv(length - len(parts))
+        if not part:
+            raise CapacityWireError('Incomplete capacity frame body')
+        parts.extend(part)
+    return decode_canonical(bytes(parts))
+
+
+def _write_frame(connection, record, deadline):
+    body = canonical_bytes(record)
+    if len(body) > MAX_FRAME:
+        raise CapacityWireError('Capacity response exceeds frame limit')
+    if monotonic() >= deadline:
+        raise CapacityWireError('Capacity Host exchange expired')
+    connection.settimeout(deadline - monotonic())
+    connection.sendall(len(body).to_bytes(4, 'big') + body)
+
+
+class NeutralCapacityWire:
+    """RAM-only mailbox; integration owns durable P→M→H writes.
+
+    `current_runtime(runtime, session_nonce, peer)` pins a peer and the active
+    Host session to the live Compose process. `authorize_open`
+    must be an already-qualified, nonblocking Host snapshot predicate: it must
+    never wait for Host IPC or operation.lock. Both callbacks run outside the
+    mailbox condition; the caller must revalidate before a durable commit.
+    """
+
+    def __init__(self, transport_key, current_runtime, authorize_open):
+        if (type(transport_key) is not bytes or len(transport_key) != 32
+                or not callable(current_runtime) or not callable(authorize_open)):
+            raise CapacityWireError('Invalid neutral capacity transport owner')
+        self.key = transport_key
+        self.current_runtime = current_runtime
+        self.authorize_open = authorize_open
+        self._condition = Condition()
+        self._command = None
+        self._drained = False
+        self._seen = set()
+        self._recent = deque()
+
+    def publish(self, command):
+        command_bytes(command)
+        if command['desiredState'] == 'OPEN' and self.authorize_open(command) is not True:
+            raise CapacityWireError('Current Host capacity authority is unavailable')
+        with self._condition:
+            if self._command is not None:
+                if self._command != command:
+                    raise CapacityWireError('Another capacity command is pending')
+                return
+            self._command = dict(command)
+            self._drained = False
+            self._condition.notify_all()
+
+    def clear(self, command):
+        command_bytes(command)
+        with self._condition:
+            if self._command != command:
+                raise CapacityWireError('Capacity command changed before clearing')
+            self._command = None
+            self._drained = False
+            self._condition.notify_all()
+
+    def wait_drained(self, command, timeout=MAX_DRAIN_SECONDS):
+        """Wait outside Manager operation.lock; revalidate authority after return."""
+        command_bytes(command)
+        if type(timeout) not in (int, float) or not 0 < timeout <= MAX_DRAIN_SECONDS:
+            raise CapacityWireError('Invalid capacity drain deadline')
+        deadline = monotonic() + timeout
+        with self._condition:
+            while self._command == command and not self._drained:
+                remaining = deadline - monotonic()
+                if remaining <= 0:
+                    return False
+                self._condition.wait(remaining)
+            return self._command == command and self._drained
+
+    def exchange(self, request, peer):
+        """Process one authenticated exchange after SO_PEERCRED pinning."""
+        _verify_signed(request, self.key, REQUEST_DOMAIN, _REQUEST_KEYS)
+        if request['wireVersion'] != '1' or request['kind'] not in ('POLL', 'DRAINED'):
+            raise CapacityWireError('Invalid capacity request kind')
+        runtime = hex_id(request['runtimeInstanceID'])
+        nonce = hex_id(request['requestNonce'])
+        hex_id(request['sessionNonce'], allow_zero=True)
+        if not self.current_runtime(runtime, request['sessionNonce'], peer):
+            raise CapacityWireError('Stale or foreign Community runtime')
+        with self._condition:
+            observed = self._command
+        if (request['kind'] == 'POLL' and observed is not None
+                and observed['runtimeInstanceID'] == runtime and observed['desiredState'] == 'OPEN'
+                and self.authorize_open(observed) is not True):
+            raise CapacityWireError('Current Host capacity authority is unavailable')
+        with self._condition:
+            if self._command != observed:
+                raise CapacityWireError('Capacity command changed during authorization')
+            if nonce in self._seen:
+                raise CapacityWireError('Replayed capacity request')
+            self._seen.add(nonce)
+            self._recent.append(nonce)
+            if len(self._recent) > 4096:
+                self._seen.remove(self._recent.popleft())
+            command = self._command
+            if request['kind'] == 'POLL':
+                if (any(request[name] != value for name, value in _EMPTY.items())
+                        or request['state'] != 'NONE'):
+                    raise CapacityWireError('POLL carries an unauthorized command claim')
+                kind = 'COMMAND' if command is not None and command['runtimeInstanceID'] == runtime else 'IDLE'
+            else:
+                if (command is None or command['desiredState'] != 'DRAIN'
+                        or command['runtimeInstanceID'] != runtime or request['state'] != 'CLOSED'
+                        or request['commandRevision'] != command['commandRevision']
+                        or request['operationID'] != command['operationID']
+                        or request['sessionNonce'] != command['sessionNonce']
+                        or request['commandDigest'] != command_digest(command)):
+                    raise CapacityWireError('DRAINED does not match the current exact command')
+                self._drained = True
+                self._condition.notify_all()
+                kind = 'ACCEPTED'
+            active = command if kind == 'COMMAND' else None
+            fields = {'wireVersion': '1', 'kind': kind, 'runtimeInstanceID': runtime,
+                      'requestNonce': nonce, 'commandRevision': active['commandRevision'] if active else request['commandRevision'],
+                      'commandDigest': command_digest(active) if active else request['commandDigest'],
+                      'sessionNonce': active['sessionNonce'] if active else request['sessionNonce'],
+                      'operationID': active['operationID'] if active else request['operationID'],
+                      'state': active['desiredState'] if active else request['state'],
+                      'command': active or {}}
+            return _signed(fields, self.key, RESPONSE_DOMAIN)
+
+    def serve_connection(self, connection):
+        with connection:
+            deadline = monotonic() + MAX_EXCHANGE_SECONDS
+            try:
+                if not hasattr(socket, 'SO_PEERCRED'):
+                    raise CapacityWireError('Linux peer credentials unavailable')
+                pid, uid, gid = struct.unpack('3i', connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+                if uid != 65532 or gid != 65532 or pid <= 1:
+                    raise CapacityWireError('Foreign capacity socket peer')
+                _write_frame(connection, self.exchange(_read_frame(connection, deadline), (pid, uid, gid)), deadline)
+            except (OSError, ValueError, CapacityRecordError):
+                return
+
+
+@contextmanager
+def neutral_capacity_listener(runtime_root, server_gid=65532):
+    """Create a process-neutral socket in a dedicated mount directory.
+
+    The supervisor owns this context. It may attach multiple successive Server
+    process lifetimes; a lost listener never grants Relay access. The caller
+    must pin each SO_PEERCRED pid to its current Compose container.
+    """
+    if os.name != 'posix' or os.geteuid() != 0 or server_gid != 65532:
+        raise CapacityWireError('Linux root Host authority is required')
+    root = Path(runtime_root).absolute()
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    root_fd = os.open(root, flags)
+    try:
+        info = os.fstat(root_fd)
+        if info.st_uid != 0 or stat.S_IMODE(info.st_mode) != 0o700:
+            raise CapacityWireError('Untrusted neutral runtime root')
+        os.mkdir('capacity', 0o700, dir_fd=root_fd)
+        directory = root / 'capacity'
+        directory_fd = os.open('capacity', flags, dir_fd=root_fd)
+        try:
+            key = secrets.token_bytes(32)
+            key_fd = os.open('runtime.key', os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                             0o600, dir_fd=directory_fd)
+            try:
+                if os.write(key_fd, key) != 32:
+                    raise CapacityWireError('Short neutral runtime key write')
+                os.fchown(key_fd, 0, server_gid)
+                os.fchmod(key_fd, 0o640)
+            finally:
+                os.close(key_fd)
+            listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                listener.bind(f'/proc/self/fd/{directory_fd}/capacity.sock')
+                endpoint_fd = os.open('capacity.sock', os.O_PATH | os.O_NOFOLLOW, dir_fd=directory_fd)
+                try:
+                    if not stat.S_ISSOCK(os.fstat(endpoint_fd).st_mode):
+                        raise CapacityWireError('Invalid neutral runtime socket')
+                    endpoint = f'/proc/self/fd/{endpoint_fd}'
+                    os.chown(endpoint, 0, server_gid)
+                    os.chmod(endpoint, 0o660)
+                finally:
+                    os.close(endpoint_fd)
+                os.fchown(directory_fd, 0, server_gid)
+                os.fchmod(directory_fd, 0o750)
+                listener.listen(4)
+                yield directory, listener, key
+            finally:
+                listener.close()
+        finally:
+            for name in ('capacity.sock', 'runtime.key'):
+                try:
+                    os.unlink(name, dir_fd=directory_fd)
+                except FileNotFoundError:
+                    pass
+            os.close(directory_fd)
+            os.rmdir('capacity', dir_fd=root_fd)
+    finally:
+        os.close(root_fd)
+
+
+def neutral_compose_mount(directory):
+    """Opt-in Compose fragment only; callers must preserve Community command."""
+    directory = Path(directory)
+    if not directory.is_absolute() or directory.name != 'capacity' or directory.resolve(strict=True) != directory:
+        raise CapacityWireError('Invalid neutral capacity mount source')
+    run = directory.stat()
+    key = (directory / 'runtime.key').lstat()
+    endpoint = (directory / 'capacity.sock').lstat()
+    if (not stat.S_ISDIR(run.st_mode) or run.st_uid != 0 or run.st_gid != 65532
+            or stat.S_IMODE(run.st_mode) != 0o750 or not stat.S_ISREG(key.st_mode)
+            or key.st_uid != 0 or key.st_gid != 65532 or stat.S_IMODE(key.st_mode) != 0o640
+            or not stat.S_ISSOCK(endpoint.st_mode) or endpoint.st_uid != 0
+            or endpoint.st_gid != 65532 or stat.S_IMODE(endpoint.st_mode) != 0o660):
+        raise CapacityWireError('Untrusted neutral capacity mount source')
+    return {'services': {'server': {'volumes': [{'type': 'bind', 'source': str(directory),
+             'target': SERVER_MOUNT, 'read_only': True, 'bind': {'create_host_path': False}}]}}}
