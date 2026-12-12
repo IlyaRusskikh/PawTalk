@@ -204,6 +204,18 @@ func TestWindowsRelayRestoreMarkerPinsExactCreatedCandidate(t *testing.T) {
 		if err := applySecurity(path, "GRGX"); err != nil {
 			t.Fatal(err)
 		}
+		for _, target := range []string{control, path} {
+			handle, err := windows.CreateFile(wide(target), windows.READ_CONTROL, windows.FILE_SHARE_READ,
+				nil, windows.OPEN_EXISTING, windows.FILE_FLAG_OPEN_REPARSE_POINT|windows.FILE_FLAG_BACKUP_SEMANTICS, 0)
+			if err != nil {
+				t.Fatalf("open managed control ACL %s: %v", target, err)
+			}
+			qualified := windowsRelayRegistrationAnchorSecurity(handle)
+			windows.CloseHandle(handle)
+			if !qualified {
+				t.Fatalf("managed control ACL is not qualified: %s", target)
+			}
+		}
 		marker, parents, err := pinWindowsRelayRestoreMarker(control, candidate, room, project, operation, windowsRelayRegistrationAnchorSecurity)
 		if err != nil {
 			t.Fatalf("Manager-control marker should be readable by LocalService: %v", err)

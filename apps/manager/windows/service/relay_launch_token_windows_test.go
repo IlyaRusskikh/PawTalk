@@ -171,10 +171,24 @@ func TestWindowsRelayThreadDefaultsNativeChild(t *testing.T) {
 		t.Fatal("fixture refuses to modify a token shared with its parent")
 	}
 	setWindowsRelayFixtureDefaultDACL(t, primary, windowsRelayFixtureDefaultDACL)
+	// An elevated runner may use Administrators as its token's default owner.
+	// Create the fixture with the exact current user as owner; changing the
+	// owner afterward is correctly denied by the restricted thread DACL.
+	user, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		t.Fatal(err)
+	}
+	security, err := windows.SecurityDescriptorFromString("O:" + user.User.Sid.String() + windowsRelayFixtureDefaultDACL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	attributes := windows.SecurityAttributes{Length: uint32(unsafe.Sizeof(windows.SecurityAttributes{})), SecurityDescriptor: security}
 	createThread := windows.NewLazySystemDLL("kernel32.dll").NewProc("CreateThread")
 	entry := windows.NewCallback(func(uintptr) uintptr { return 0 })
 	var tid uint32
-	thread, _, err := createThread.Call(0, 0, entry, 0, windows.CREATE_SUSPENDED, uintptr(unsafe.Pointer(&tid)))
+	thread, _, err := createThread.Call(uintptr(unsafe.Pointer(&attributes)), 0, entry, 0,
+		windows.CREATE_SUSPENDED, uintptr(unsafe.Pointer(&tid)))
+	runtime.KeepAlive(security)
 	if thread == 0 {
 		t.Fatal(err)
 	}

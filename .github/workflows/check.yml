@@ -66,13 +66,21 @@ jobs:
         with:
           go-version: '1.27.4'
           cache: false
+      - name: Build current API 2 integration dependency
+        run: docker build -f apps/server/deploy/standalone.Dockerfile -t pawtalk-server:local .
+      - name: Prepare bundled LiveKit for native Server tests
+        if: steps.scope.outputs.server == 'true'
+        run: |
+          container=$(docker create pawtalk-server:local)
+          trap 'docker rm -f "$container" >/dev/null' EXIT
+          docker cp "$container:/livekit-server" "$RUNNER_TEMP/livekit-server"
+          chmod +x "$RUNNER_TEMP/livekit-server"
+          echo "PAWTALK_LIVEKIT_EXECUTABLE=$RUNNER_TEMP/livekit-server" >> "$GITHUB_ENV"
       # The full Server race suite now exceeds Go's ten-minute package default
       # on both hosted Linux architectures while individual tests still advance.
       - run: go test -race -timeout=20m ./... && go vet ./...
         if: steps.scope.outputs.server == 'true'
         working-directory: apps/server
-      - name: Build current API 2 integration dependency
-        run: docker build -f apps/server/deploy/standalone.Dockerfile -t pawtalk-server:local .
       - run: node tooling/ci/check-public.mjs
       - run: node tooling/ci/check-website.mjs
       - run: node --check tooling/dev/dev-server.mjs && node --check apps/server/scripts/docker-smoke.mjs
