@@ -239,15 +239,25 @@ func TestStandaloneRelayLifecycleDrainFencesPendingPreparation(t *testing.T) {
 	lifecycle.mu.Lock()
 	epoch := lifecycle.epoch
 	lifecycle.preparing = true // An owner is still verifying Host and SQL.
+	lifecycle.preparingDone = make(chan struct{})
 	lifecycle.mu.Unlock()
-	if err := lifecycle.drain(t.Context()); err != nil {
-		t.Fatal(err)
+	cancelled, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := lifecycle.drain(cancelled); err != context.Canceled {
+		t.Fatalf("unfinished preparation claimed a completed drain: %v", err)
 	}
 	if lifecycle.publishPreparedAtEpoch(epoch, http.NotFoundHandler(), func() {}) {
 		t.Fatal("pre-drain owner preparation published after drain")
 	}
 	lifecycle.mu.Lock()
 	lifecycle.preparing = false
+	close(lifecycle.preparingDone)
+	lifecycle.preparingDone = nil
+	lifecycle.mu.Unlock()
+	if err := lifecycle.drain(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	lifecycle.mu.Lock()
 	epoch = lifecycle.epoch
 	lifecycle.mu.Unlock()
 	if !lifecycle.publishPreparedAtEpoch(epoch, http.NotFoundHandler(), func() {}) {

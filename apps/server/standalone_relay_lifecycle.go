@@ -11,11 +11,12 @@ import (
 // A later Host-managed restart can drain the lease without stopping the shared
 // listener or the Community workers.
 type relayLifecycleHTTP struct {
-	mu        sync.Mutex
-	community http.Handler
-	active    *relayLifecycleInstance
-	preparing bool
-	epoch     uint64
+	mu            sync.Mutex
+	community     http.Handler
+	active        *relayLifecycleInstance
+	preparing     bool
+	preparingDone chan struct{}
+	epoch         uint64
 }
 
 type relayLifecycleInstance struct {
@@ -120,6 +121,7 @@ func (l *relayLifecycleHTTP) reopenQualified(ctx context.Context, runtime *prote
 	epoch := l.epoch
 	if !busy {
 		l.preparing = true
+		l.preparingDone = make(chan struct{})
 	}
 	l.mu.Unlock()
 	if busy {
@@ -128,6 +130,8 @@ func (l *relayLifecycleHTTP) reopenQualified(ctx context.Context, runtime *prote
 	defer func() {
 		l.mu.Lock()
 		l.preparing = false
+		close(l.preparingDone)
+		l.preparingDone = nil
 		l.mu.Unlock()
 	}()
 	relay, release, err := prepareStandaloneRelayForOwner(ctx, runtime.store, roomDir, owner)
@@ -150,9 +154,10 @@ func (l *relayLifecycleHTTP) drain(ctx context.Context) error {
 	// reached the HTTP router yet. It may finish, but cannot publish.
 	l.epoch++
 	instance := l.active
+	preparingDone := l.preparingDone
 	if instance == nil {
 		l.mu.Unlock()
-		return nil
+		return waitRelayPreparation(ctx, preparingDone)
 	}
 	if !instance.draining {
 		instance.draining = true
@@ -193,6 +198,18 @@ func (l *relayLifecycleHTTP) drain(ctx context.Context) error {
 	}()
 	select {
 	case <-instance.released:
+		return waitRelayPreparation(ctx, preparingDone)
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func waitRelayPreparation(ctx context.Context, done <-chan struct{}) error {
+	if done == nil {
+		return nil
+	}
+	select {
+	case <-done:
 		return nil
 	case <-ctx.Done():
 		return ctx.Err()
