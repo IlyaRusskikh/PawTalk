@@ -12,6 +12,7 @@ const { FriendsPairStore } = require('./friends-pair-store.cjs');
 const envelopes = 'dm-interactive-out-envelope';
 const targets = 'dm-interactive-out-target';
 const authored = 'dm-interactive-out-authored';
+const originals = 'dm-interactive-out-original';
 const writers = 'dm-interactive-out-writer';
 const queue = 'dm-interactive-out-queue';
 const creations = 'dm-interactive-out-creation';
@@ -196,7 +197,7 @@ function createDMInteractiveOutbox({ storage, profileId, deviceId, limits, requi
     await writeRecord(tx, queue, ownerKey, { entries: [...entries, entry].sort() });
   }
 
-  async function recordEvent(tx, scope, body, authorization, definitionDigest) {
+  async function recordEvent(tx, scope, body, authorization, definitionDigest, pairRevision, friendSinceMs) {
     const object = `${profileId}.${scope.peerId}.${scope.objectId}`;
     const writerKey = `${object}.${deviceId}.${authorization.originAuthorization}`;
     const eventKey = `${object}.${body.event.id}`;
@@ -226,9 +227,45 @@ function createDMInteractiveOutbox({ storage, profileId, deviceId, limits, requi
         result.projection.pendingIds?.includes(body.event.id)) throw new OutgoingUnavailable();
     if (!known) {
       await writeRecord(tx, authored, eventKey, author, true);
+      // Retain the exact locally authored body and writer chain with its
+      // protected author record. A later own-device category may read this
+      // source, but this record alone grants no transfer authority.
+      await writeRecord(tx, originals, eventKey, { scope, body, pairRevision, friendSinceMs, ...author }, true);
       await writeRecord(tx, writers, writerKey, { sequence: body.writerSequence, eventId: body.event.id });
     }
     return !known;
+  }
+
+  async function readLocalAuthoredSource(tx, { peerId, objectId, eventId } = {}) {
+    if (![peerId, objectId, eventId].every(isId) || peerId === profileId) throw invalid();
+    const check = clock();
+    check();
+    await tx.readInboxActivityHead({ profileId });
+    const pair = (await pairs.readPairFromTransaction(tx, profileId, peerId))?.pair;
+    if (!pair || pair.blocked || !positive(pair.friendSinceMs) || pair.changedAtMs > check()) return null;
+    const key = `${profileId}.${peerId}.${objectId}.${eventId}`;
+    const source = await readRecord(tx, originals, key);
+    if (source === null) return null; // Never manufacture provenance for older rows.
+    const author = await readRecord(tx, authored, key);
+    const expectedScope = source.scope;
+    const body = source.body;
+    if (!exact(source, ['version', 'scope', 'body', 'pairRevision', 'friendSinceMs', 'eventDigest', 'deviceId',
+      'originAuthorization', 'definitionDigest']) ||
+        !positive(source.pairRevision) || !positive(source.friendSinceMs) ||
+        pair.friendSinceMs !== source.friendSinceMs || pair.revision < source.pairRevision ||
+        !exact(expectedScope, ['profileId', 'peerId', 'objectId', 'rootMessageId', 'rootEventId', 'authorProfileId']) ||
+        expectedScope.profileId !== profileId || expectedScope.peerId !== peerId || expectedScope.objectId !== objectId ||
+        expectedScope.authorProfileId !== profileId || ![expectedScope.rootMessageId, expectedScope.rootEventId,
+          source.originAuthorization, source.definitionDigest].every(isId) || source.deviceId !== deviceId ||
+        body?.objectId !== objectId || body.rootMessageId !== expectedScope.rootMessageId ||
+        body.rootEventId !== expectedScope.rootEventId || body.authorProfileId !== profileId ||
+        body.event?.id !== eventId || body.event.actorProfileId !== profileId ||
+        digest(JSON.stringify(body)) !== source.eventDigest || !author ||
+        Object.entries(author).some(([field, value]) => source[field] !== value)) throw invalid();
+    check();
+    return { scope: expectedScope, body, pairRevision: source.pairRevision, friendSinceMs: source.friendSinceMs,
+      deviceId, originAuthorization: source.originAuthorization,
+      definitionDigest: source.definitionDigest, eventDigest: source.eventDigest };
   }
 
   async function stageInTransaction({ tx, address, bodyInput, expiresAtMs, revision, target, check, action = false }) {
@@ -241,6 +278,10 @@ function createDMInteractiveOutbox({ storage, profileId, deviceId, limits, requi
       const body = decodeDMInteractiveEnvelope(address, plaintext, bindings);
       const scope = { profileId, peerId: address.recipientProfileId, objectId: body.objectId,
         rootMessageId: body.rootMessageId, rootEventId: body.rootEventId, authorProfileId: body.authorProfileId };
+      const currentPair = (await pairs.readPairFromTransaction(tx, profileId, scope.peerId))?.pair;
+      if (currentPair?.revision !== revision || !positive(currentPair.friendSinceMs) || currentPair.blocked) {
+        throw new OutgoingUnavailable();
+      }
       await admitFriendsInteractiveDefinition(tx, scope, body, () => journal.read(tx, scope));
       const resolve = query => resolveAdmittedFriendsInteractiveObject(query, resolveObject, journal.read);
       const definitionDigest = await checkDMInteractiveObject({ tx, scope, event: body.event, resolveObject: resolve, check: () => check(expiresAtMs) });
@@ -258,7 +299,7 @@ function createDMInteractiveOutbox({ storage, profileId, deviceId, limits, requi
         return { status: 'already-staged' };
       }
       if (typeof tx.encryptMessage !== 'function') throw new OutgoingUnavailable();
-      const freshEvent = await recordEvent(tx, scope, body, authorization, definitionDigest);
+      const freshEvent = await recordEvent(tx, scope, body, authorization, definitionDigest, revision, currentPair.friendSinceMs);
       const sentAtMs = check(expiresAtMs);
       await queueEnvelope(tx, address, sentAtMs);
       const ciphertext = await tx.encryptMessage(address, plaintext, { requireWhisper: true });
@@ -450,7 +491,7 @@ function createDMInteractiveOutbox({ storage, profileId, deviceId, limits, requi
     });
   }
 
-  return Object.freeze({ stage, stageAction, stageCreate, readPrepared, list });
+  return Object.freeze({ stage, stageAction, stageCreate, readPrepared, readLocalAuthoredSource, list });
 }
 
 module.exports = { createDMInteractiveOutbox };

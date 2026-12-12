@@ -156,6 +156,7 @@ async function verifyAuthorizationRollback(t, native) {
   assert.equal(await f.raw(tx => tx.getOutgoing(address)), null);
   assert.equal(await f.raw(tx => tx.getState('test-ratchet', 'last')), null);
   assert.equal(await f.raw(tx => tx.getState('friends-interactive-journal', `${profileId}.${peerId}.${scope.objectId}`)), null);
+  assert.equal(await f.raw(tx => tx.getState('dm-interactive-out-original', `${profileId}.${peerId}.${scope.objectId}.${root.id}`)), null);
   assert.equal(f.stats().wiped, true);
   f.setCurrent(true);
   f.onEncrypt(undefined);
@@ -169,6 +170,54 @@ async function verifyAuthorizationRollback(t, native) {
 test('target authorization, durable packet and journal all roll back on late loss', t => verifyAuthorizationRollback(t));
 test('native SQLCipher rolls back interactive projection and ratchet after a late authorization loss', { skip: !nativePath },
   t => verifyAuthorizationRollback(t, createRequire(import.meta.url)(path.resolve(nativePath))));
+
+async function verifyAuthoredSource(t, native) {
+  const f = await fixture(t, { native });
+  const query = { peerId, objectId: scope.objectId, eventId: root.id };
+  const read = () => f.raw(tx => f.outbox.readLocalAuthoredSource(tx, query));
+  assert.equal(await read(), null);
+  assert.deepEqual(await f.stage(), { status: 'staged' });
+  const source = await read();
+  assert.deepEqual(source, { scope, body: body(), pairRevision: 1, friendSinceMs: 60, deviceId, originAuthorization,
+    definitionDigest: source.definitionDigest, eventDigest: createHash('sha256').update(JSON.stringify(body())).digest('hex') });
+  assert.match(source.definitionDigest, /^[a-f0-9]{64}$/);
+  await f.reopen();
+  assert.deepEqual(await read(), source);
+  const second = { ...address, recipientDeviceId: id(27), envelopeId: id(28) };
+  f.setDevice(second.recipientDeviceId, id(29));
+  assert.deepEqual(await f.stage(body(), second), { status: 'staged' });
+  assert.deepEqual(await read(), source);
+  const choice = vote(id(30), 'x', [root.id]);
+  assert.deepEqual(await f.stage(body(choice, 2, root.id), { ...address, envelopeId: id(31) }), { status: 'staged' });
+  const voteSource = await f.raw(tx => f.outbox.readLocalAuthoredSource(tx,
+    { peerId, objectId: scope.objectId, eventId: choice.id }));
+  assert.deepEqual(voteSource.body, body(choice, 2, root.id));
+  assert.equal(voteSource.originAuthorization, originAuthorization);
+  assert.equal(await f.raw(tx => f.outbox.readLocalAuthoredSource(tx,
+    { ...query, eventId: id(32) })), null);
+  await f.block();
+  assert.equal(await read(), null);
+}
+
+test('locally authored interactive source is atomic, exact and inert without current friendship',
+  t => verifyAuthoredSource(t));
+test('native SQLCipher retains the original authoring source across reopen', { skip: !nativePath },
+  t => verifyAuthoredSource(t, createRequire(import.meta.url)(path.resolve(nativePath))));
+
+test('damaged or missing original authoring source cannot be reconstructed from a projection', async t => {
+  const f = await fixture(t);
+  assert.deepEqual(await f.stage(), { status: 'staged' });
+  const query = { peerId, objectId: scope.objectId, eventId: root.id };
+  const key = `${profileId}.${peerId}.${scope.objectId}.${root.id}`;
+  const source = await f.raw(tx => f.outbox.readLocalAuthoredSource(tx, query));
+  await f.raw(tx => tx.removeState('dm-interactive-out-original', key));
+  assert.equal(await f.raw(tx => f.outbox.readLocalAuthoredSource(tx, query)), null);
+  await f.raw(tx => tx.putState('dm-interactive-out-original', key,
+    Buffer.from(JSON.stringify({ version: 1, scope, body: body(), pairRevision: 1, friendSinceMs: 61,
+      eventDigest: source.eventDigest, deviceId, originAuthorization, definitionDigest: source.definitionDigest }))));
+  await assert.rejects(f.raw(tx => f.outbox.readLocalAuthoredSource(tx, query)),
+    /Invalid protected Friends interactive outbox/);
+});
 
 test('one authenticated logical event may target separate authorized devices exactly once', async t => {
   const f = await fixture(t);
