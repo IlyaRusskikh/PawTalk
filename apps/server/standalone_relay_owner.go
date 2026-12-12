@@ -497,6 +497,9 @@ func prepareStandaloneEmbeddedBroker(ctx context.Context, gate *relayAuthorityGa
 	if err := gate.withCurrent(ctx, inspect); err != nil {
 		return nil, empty, fmt.Errorf("inspect pinned Relay broker budgets: %w", err)
 	}
+	if err := relayCapacityPinnedBrokerRequired(policy, pinned); err != nil {
+		return nil, empty, err
+	}
 	payload, err := policy.openEmbeddedPayload(scope)
 	if err != nil || payload.close == nil {
 		if payload.close != nil {

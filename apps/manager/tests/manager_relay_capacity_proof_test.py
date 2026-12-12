@@ -10,8 +10,10 @@ from unittest.mock import patch
 from pawtalk_manager import controller, release
 from pawtalk_manager.config import save
 from pawtalk_manager.relay_capacity_anchor import CapacityAnchorJournal
+from pawtalk_manager.relay_capacity_command_journal import CapacityCommandJournal
+from pawtalk_manager.relay_capacity_identity import CapacityHostIdentity
 from pawtalk_manager.relay_capacity_proof import make_capacity_proof
-from pawtalk_manager.relay_capacity_records import ZERO_DIGEST, canonical_bytes, make_policy
+from pawtalk_manager.relay_capacity_records import ZERO_DIGEST, canonical_bytes, make_policy, head_digest
 from pawtalk_manager.relay_capacity_store import CapacityQuarantined, CapacityStore
 from pawtalk_manager.relay_capacity_wire import (CapacityWireError, NeutralCapacityWire,
     REQUEST_DOMAIN, _signed, command_digest)
@@ -60,6 +62,10 @@ class CapacityProofTest(unittest.TestCase):
         self.control, witness = root / 'manager', root / 'pawtalk-relay-capacity-witness'
         self.control.mkdir(mode=0o700)
         witness.mkdir(mode=0o700)
+        with patch('pawtalk_manager.relay_capacity_identity.secrets.token_hex',
+                   side_effect=[CONTEXT['hostAuthorityID'], CONTEXT['authorityEpoch']]):
+            self.identity = CapacityHostIdentity.initialize(self.control, PROJECT)
+        self.commands = CapacityCommandJournal.initialize(self.control, PROJECT, self.identity)
         self.store = CapacityStore.initialize(self.control, witness)
         self.anchors = CapacityAnchorJournal.initialize(self.control, self.store.key)
         self.floor = FakeFloor(self.control)
@@ -71,12 +77,21 @@ class CapacityProofTest(unittest.TestCase):
                         'runtimeInstanceID': RUNTIME, 'sessionNonce': SESSION}
         self.current = True
         self.live = True
+        self.server_c = ('0', ZERO_DIGEST)
+        self.server_s = None
 
     def issue(self):
         policy = make_policy(CONTEXT, LIMITS, '1', ZERO_DIGEST, OPERATION, self.store.key)
         self.command['policyDigest'] = policy['policyDigest']
         self.anchors.append_before_policy(policy, F, lambda _: True)
         self.store.commit_after_drain(CONTEXT, LIMITS, 0, OPERATION, lambda: True)
+        drain = dict(self.command, desiredState='DRAIN', commandRevision='1')
+        with lock(self.control / 'operation.lock', timeout=5):
+            for phase, command in (('DRAIN_INTENT', drain), ('DRAINED', drain),
+                                   ('POLICY_COMMITTED', drain), ('OPEN_INTENT', self.command)):
+                self.commands.append_locked(phase, command, '0', ZERO_DIGEST,
+                    verified_server_c=(lambda _c, r, d: (str(r), d) == self.server_c)
+                    if phase == 'DRAIN_INTENT' else None)
 
     def proof(self):
         return make_capacity_proof(self.store, self.anchors, self.floor, PROJECT, self.command,
@@ -84,6 +99,9 @@ class CapacityProofTest(unittest.TestCase):
                                    lambda _c, _f, _p: self.live,
                                    lambda: {'hostAuthorityID': CONTEXT['hostAuthorityID'],
                                             'authorityEpoch': CONTEXT['authorityEpoch']},
+                                   self.commands,
+                                   lambda _c, r, d: (str(r), d) == self.server_c,
+                                   lambda _c, projection: projection == self.server_s,
                                    clock_ms=lambda: 12000)
 
     def test_exact_proof_and_signed_wire(self):
@@ -100,7 +118,10 @@ class CapacityProofTest(unittest.TestCase):
                 self.store, self.anchors, self.floor, PROJECT, command, nonce, peer,
                 lambda _c, _p: True, lambda _c, _f, _p: True,
                 lambda: {'hostAuthorityID': CONTEXT['hostAuthorityID'],
-                         'authorityEpoch': CONTEXT['authorityEpoch']}, clock_ms=lambda: 12000))
+                         'authorityEpoch': CONTEXT['authorityEpoch']}, self.commands,
+                lambda _c, r, d: (str(r), d) == self.server_c,
+                lambda _c, projection: projection == self.server_s,
+                clock_ms=lambda: 12000))
         channel.publish(self.command)
         request = _signed({'wireVersion': '1', 'kind': 'GET_CAPACITY', 'runtimeInstanceID': RUNTIME,
             'requestNonce': 'b' * 64, 'commandRevision': '2', 'commandDigest': command_digest(self.command),
@@ -154,6 +175,57 @@ class CapacityProofTest(unittest.TestCase):
         with self.assertRaises(CapacityQuarantined):
             self.proof()  # M-only survivor cannot recreate P or authorize OPEN.
 
+    def test_confirmed_open_rejects_restored_older_valid_server_s(self):
+        self.issue()
+        first_command = dict(self.command)
+        first = self.store.read()
+        first_s = {'schemaVersion': '1', 'hostAuthorityID': CONTEXT['hostAuthorityID'],
+                   'authorityEpoch': CONTEXT['authorityEpoch'], 'relayID': CONTEXT['relayID'],
+                   'relayGeneration': CONTEXT['relayGeneration'], 'capacityRevision': '1',
+                   'policyDigest': first['policy']['policyDigest'],
+                   'capacityHeadDigest': head_digest(first['head'])}
+        self.server_c = ('2', command_digest(self.command))
+        self.server_s = first_s
+        with lock(self.control / 'operation.lock', timeout=5):
+            self.commands.append_locked('OPEN_CONFIRMED', self.command, *self.server_c,
+                verified_server_c=lambda _c, r, d: (str(r), d) == self.server_c)
+        self.assertEqual(self.proof()['capacityRevision'], '1')
+
+        second_limits = dict(LIMITS, maxProfiles='49')
+        second_policy = make_policy(CONTEXT, second_limits, '2', head_digest(first['head']),
+                                    'e' * 64, self.store.key)
+        drain = dict(self.command, desiredState='DRAIN', commandRevision='3',
+                     operationID='e' * 64, capacityRevision='2',
+                     policyDigest=second_policy['policyDigest'])
+        opened = dict(drain, desiredState='OPEN', commandRevision='4', operationID='f' * 64)
+        with lock(self.control / 'operation.lock', timeout=5):
+            self.commands.append_locked('DRAIN_INTENT', drain, *self.server_c,
+                verified_server_c=lambda _c, r, d: (str(r), d) == self.server_c)
+            self.commands.append_locked('DRAINED', drain, *self.server_c)
+        self.anchors.append_before_policy(second_policy, F, lambda _: True)
+        self.store.commit_after_drain(CONTEXT, second_limits, 1, 'e' * 64, lambda: True)
+        with lock(self.control / 'operation.lock', timeout=5):
+            self.commands.append_locked('POLICY_COMMITTED', drain, *self.server_c)
+            self.commands.append_locked('OPEN_INTENT', opened, *self.server_c)
+        self.command = opened
+        self.assertEqual(self.proof()['capacityRevision'], '2')  # exact predecessor S/C
+        second = self.store.read()
+        second_s = dict(first_s, capacityRevision='2',
+                        policyDigest=second['policy']['policyDigest'],
+                        capacityHeadDigest=head_digest(second['head']))
+        self.server_c = ('4', command_digest(opened))
+        self.server_s = second_s
+        with lock(self.control / 'operation.lock', timeout=5):
+            self.commands.append_locked('OPEN_CONFIRMED', opened, *self.server_c,
+                verified_server_c=lambda _c, r, d: (str(r), d) == self.server_c)
+        self.assertEqual(self.proof()['capacityRevision'], '2')
+        self.server_s = first_s  # Valid old signed/persisted S from the prior cycle.
+        with self.assertRaises(CapacityQuarantined):
+            self.proof()
+        self.server_c = ('2', command_digest(first_command))
+        with self.assertRaises(CapacityQuarantined):
+            self.proof()
+
     def test_real_recovery_floor_and_f_witness(self):
         with TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -172,19 +244,32 @@ class CapacityProofTest(unittest.TestCase):
             floor.provision(CONTEXT['relayGeneration'], 2, F, relay_id=CONTEXT['relayID'])
             witness = manager.directory.parent / 'pawtalk-relay-capacity-witness'
             witness.mkdir(mode=0o700)
+            with patch('pawtalk_manager.relay_capacity_identity.secrets.token_hex',
+                       side_effect=[CONTEXT['hostAuthorityID'], CONTEXT['authorityEpoch']]):
+                identity = CapacityHostIdentity.initialize(manager.directory, PROJECT)
+            commands = CapacityCommandJournal.initialize(manager.directory, PROJECT, identity)
             store = CapacityStore.initialize(manager.directory, witness)
             anchors = CapacityAnchorJournal.initialize(manager.directory, store.key)
             policy = make_policy(CONTEXT, LIMITS, '1', ZERO_DIGEST, OPERATION, store.key)
             anchors.append_before_policy(policy, F, lambda _: True)
             store.commit_after_drain(CONTEXT, LIMITS, 0, OPERATION, lambda: True)
             command = dict(self.command, policyDigest=policy['policyDigest'])
+            drain = dict(command, desiredState='DRAIN', commandRevision='1')
+            with lock(manager.directory / 'operation.lock', timeout=5):
+                for phase, candidate in (('DRAIN_INTENT', drain), ('DRAINED', drain),
+                                         ('POLICY_COMMITTED', drain), ('OPEN_INTENT', command)):
+                    commands.append_locked(phase, candidate, '0', ZERO_DIGEST,
+                        verified_server_c=(lambda _c, r, d: (str(r), d) == ('0', ZERO_DIGEST))
+                        if phase == 'DRAIN_INTENT' else None)
 
             def prove():
                 return make_capacity_proof(store, anchors, floor, PROJECT, command, 'a' * 64,
                     (1234, 65532, 65532), lambda _c, _p: True,
                     lambda _c, _f, _p: True,
                     lambda: {'hostAuthorityID': CONTEXT['hostAuthorityID'],
-                             'authorityEpoch': CONTEXT['authorityEpoch']}, clock_ms=lambda: 12000)
+                             'authorityEpoch': CONTEXT['authorityEpoch']}, commands,
+                    lambda _c, r, d: (str(r), d) == ('0', ZERO_DIGEST),
+                    lambda _c, projection: projection is None, clock_ms=lambda: 12000)
 
             self.assertEqual(prove()['anchorFHead'], F['digest'])
             changed = json.loads(floor.path.read_text())
@@ -207,7 +292,10 @@ class CapacityProofTest(unittest.TestCase):
                 command, nonce, peer, lambda _c, _p: True,
                 lambda _c, _f, _p: True,
                 lambda: {'hostAuthorityID': CONTEXT['hostAuthorityID'],
-                         'authorityEpoch': CONTEXT['authorityEpoch']}, clock_ms=lambda: 12000)
+                         'authorityEpoch': CONTEXT['authorityEpoch']}, self.commands,
+                lambda _c, r, d: (str(r), d) == self.server_c,
+                lambda _c, projection: projection == self.server_s,
+                clock_ms=lambda: 12000)
             if action[0] == 'aba':
                 channel.clear(command)
                 channel.publish(command)

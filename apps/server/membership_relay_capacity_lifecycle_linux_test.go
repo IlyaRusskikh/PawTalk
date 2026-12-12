@@ -11,6 +11,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"pawtalk/server/internal/relaypolicy"
 )
 
 type relayCapacityLifecycleTestHost struct {
@@ -212,5 +214,98 @@ func TestRelayCapacityManagedDriverIdleClosesRelayOnly(t *testing.T) {
 		if response.Code != expected {
 			t.Fatalf("%s after IDLE = %d, want %d", path, response.Code, expected)
 		}
+	}
+}
+
+func TestRelayCapacityManagedDriverRejectsMissingRestoredProjection(t *testing.T) {
+	fixture := newProtectedRelayEnrollmentTestFixture(t)
+	store := fixture.runtime.store
+	if _, err := store.db.ExecContext(t.Context(), `PRAGMA journal_mode=WAL`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.ExecContext(t.Context(), `PRAGMA synchronous=FULL`); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.createRelayCapacityProjectionTable(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	commandRaw, _ := json.Marshal(map[string]any{
+		"wireVersion": "1", "commandRevision": "2", "operationID": strings.Repeat("3", 64),
+		"desiredState": "OPEN", "hostAuthorityID": strings.Repeat("4", 64),
+		"authorityEpoch": strings.Repeat("5", 64), "hostAuthorityHead": fixture.initial.Digest,
+		"relayID": fixture.scope.RelayID, "relayGeneration": fixture.scope.GenerationID,
+		"capacityRevision": "1", "policyDigest": strings.Repeat("6", 64),
+		"runtimeInstanceID": strings.Repeat("7", 64), "sessionNonce": strings.Repeat("8", 64),
+	})
+	command, err := decodeRelayCapacityCommand(commandRaw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedCommand := make(map[string]any, len(command.record))
+	for key, value := range command.record {
+		seedCommand[key] = value
+	}
+	seedCommand["commandRevision"], seedCommand["operationID"] = "1", strings.Repeat("9", 64)
+	seedRaw, _ := json.Marshal(seedCommand)
+	seedProjection, _ := json.Marshal(map[string]any{
+		"schemaVersion": "1", "hostAuthorityID": command.record["hostAuthorityID"],
+		"authorityEpoch": command.record["authorityEpoch"], "relayID": fixture.scope.RelayID,
+		"relayGeneration": fixture.scope.GenerationID, "capacityRevision": "1",
+		"policyDigest": command.record["policyDigest"], "capacityHeadDigest": strings.Repeat("a", 64),
+	})
+	if err := store.commitRelayCapacityProjection(t.Context(), seedProjection, seedRaw, nil); err != nil {
+		t.Fatalf("seed prior S before restore: %v", err)
+	}
+	// Simulate restoring only the Server SQLite payload after a prior S was
+	// committed. A valid newer Host command is not evidence that S is virgin.
+	if _, err := store.db.ExecContext(t.Context(), `DELETE FROM relay_capacity_projection`); err != nil {
+		t.Fatal(err)
+	}
+	preparations := 0
+	driver := &relayCapacityManagedDriver{
+		host:      &relayCapacityLifecycleTestHost{commands: []*relayCapacityCommand{command}},
+		lifecycle: newManagedRelayLifecycleHTTP(http.NotFoundHandler()), runtime: fixture.runtime,
+		store: store, scope: fixture.scope, clock: time.Now,
+		readF: func(context.Context) (relayHostAuthorityHead, error) { return fixture.initial, nil },
+		qualify: func(context.Context, *relayCapacityCommand, *relayCapacityProofContent, relayHostAuthorityHead) error {
+			return nil
+		},
+		ownerForSnapshot: func(relayCapacitySnapshot) (standaloneRelayOwner, error) {
+			preparations++
+			return nil, nil
+		},
+	}
+	if err := driver.step(t.Context()); err == nil || preparations != 0 {
+		t.Fatalf("missing restored S accepted: %v, owner preparations %d", err, preparations)
+	}
+}
+
+func TestQualifiedCapacityDriverConstructorRequiresExactOwnerInputs(t *testing.T) {
+	fixture := newProtectedRelayEnrollmentTestFixture(t)
+	binding := relayHostBinding{Project: "pawtalk-aaaaaaaaaaaa", RelayID: fixture.scope.RelayID,
+		Generation: fixture.scope.GenerationID, RuntimeID: strings.Repeat("3", 32)}
+	policy := standaloneRelayPolicy{embeddedBroker: true, sessions: relaySessionLimits{MaxActive: 2, MaxPending: 2},
+		maxTTL: time.Hour, queue: relaypolicy.FriendRequestQueueLimits{
+			DeviceBrokerBudget: &relaypolicy.DeviceMailboxBrokerBudget{MaxRecords: 2, MaxBytes: 4096}},
+		openEmbeddedPayload: func(relaypolicy.FriendCodeScope) (standaloneRelayEmbeddedPayload, error) {
+			return standaloneRelayEmbeddedPayload{}, errRelayCapacityLifecycle
+		}}
+	qualify := func(context.Context, *relayCapacityCommand, *relayCapacityProofContent, relayHostAuthorityHead) error {
+		return nil
+	}
+	args := func(scope relaypolicy.FriendCodeScope, transport standaloneRelayHostTransport) error {
+		_, err := newQualifiedRelayCapacityManagedDriver(&relayCapacityLifecycleTestHost{},
+			newManagedRelayLifecycleHTTP(http.NotFoundHandler()), fixture.runtime, scope, t.TempDir(), time.Now,
+			qualify, binding, "", [32]byte{1}, transport, policy)
+		return err
+	}
+	if err := args(relaypolicy.FriendCodeScope{RelayID: strings.Repeat("f", 64), GenerationID: binding.Generation}, relayDenyPolicyTestHost{}); err == nil {
+		t.Fatal("foreign capacity scope accepted")
+	}
+	if err := args(fixture.scope, nil); err == nil {
+		t.Fatal("missing Host observation transport accepted")
+	}
+	if err := args(fixture.scope, relayDenyPolicyTestHost{}); err != nil {
+		t.Fatalf("exact opt-in constructor rejected: %v", err)
 	}
 }

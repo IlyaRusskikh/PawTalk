@@ -37,7 +37,7 @@ type relayCapacityManagedDriver struct {
 	ownerForSnapshot func(relayCapacitySnapshot) (standaloneRelayOwner, error)
 }
 
-func newRelayCapacityManagedDriver(host *relayCapacityNeutralClient, lifecycle *relayLifecycleHTTP,
+func newRelayCapacityManagedDriver(host relayCapacityManagedHost, lifecycle *relayLifecycleHTTP,
 	runtime *protectedRuntime, scope relaypolicy.FriendCodeScope, roomDir string,
 	clock func() time.Time,
 	qualify func(context.Context, *relayCapacityCommand, *relayCapacityProofContent, relayHostAuthorityHead) error,
@@ -54,6 +54,25 @@ func newRelayCapacityManagedDriver(host *relayCapacityNeutralClient, lifecycle *
 		return nil, errRelayCapacityLifecycle
 	}
 	return driver, nil
+}
+
+// This opt-in constructor is the only capacity-managed owner composition for
+// an ordinary Community process. The trusted launcher must separately supply
+// the existing Host observation transport and its qualified policy. No
+// production startup path calls it until that process-lifetime bridge exists.
+func newQualifiedRelayCapacityManagedDriver(host relayCapacityManagedHost, lifecycle *relayLifecycleHTTP,
+	runtime *protectedRuntime, scope relaypolicy.FriendCodeScope, roomDir string, clock func() time.Time,
+	qualify func(context.Context, *relayCapacityCommand, *relayCapacityProofContent, relayHostAuthorityHead) error,
+	binding relayHostBinding, genesis string, secret [32]byte, transport standaloneRelayHostTransport,
+	policy standaloneRelayPolicy) (*relayCapacityManagedDriver, error) {
+	if runtime == nil || runtime.store == nil || scope.RelayID != binding.RelayID || scope.GenerationID != binding.Generation {
+		return nil, errRelayCapacityLifecycle
+	}
+	owner, err := newRelayCapacityQualifiedOwnerFactory(runtime.store, binding, genesis, secret, transport, policy)
+	if err != nil {
+		return nil, err
+	}
+	return newRelayCapacityManagedDriver(host, lifecycle, runtime, scope, roomDir, clock, qualify, owner)
 }
 
 func (driver *relayCapacityManagedDriver) ready() bool {

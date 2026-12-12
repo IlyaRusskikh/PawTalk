@@ -77,3 +77,26 @@ func TestWindowsRelayFloorRejectsWrongExpectedBytes(t *testing.T) {
 		t.Fatal("foreign F accepted")
 	}
 }
+
+func TestWindowsRelayFloorControlDescriptorExcludesServerWrites(t *testing.T) {
+	valid, err := descriptor("GRGX")
+	if err != nil || !windowsRelayFloorControlDescriptor(valid) {
+		t.Fatalf("protected Manager control ACL rejected: %v", err)
+	}
+	for name, sddl := range map[string]string{
+		"LocalService write":    "O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;LS)",
+		"public write":          "O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;GRGX;;;LS)(A;OICI;GW;;;BU)",
+		"unprotected":           "O:BAG:BAD:(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;GRGX;;;LS)",
+		"missing administrator": "O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;GRGX;;;LS)",
+	} {
+		t.Run(name, func(t *testing.T) {
+			security, err := windows.SecurityDescriptorFromString(sddl)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if windowsRelayFloorControlDescriptor(security) {
+				t.Fatal("unsafe control ACL accepted")
+			}
+		})
+	}
+}

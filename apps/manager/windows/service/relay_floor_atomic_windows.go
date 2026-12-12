@@ -88,6 +88,52 @@ func (dir *windowsRelayFloorDirectory) close() {
 	dir.parents.close()
 }
 
+// Matches the protected Manager control tree, where LocalService can inspect
+// recovery state but cannot alter it. The data-tree verifier is deliberately
+// unsuitable here because it grants LocalService write access.
+func windowsRelayFloorControlSecurity(handle windows.Handle) bool {
+	security, err := windows.GetSecurityInfo(handle, windows.SE_FILE_OBJECT,
+		windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
+	if err != nil {
+		return false
+	}
+	owner, _, err := security.Owner()
+	if err != nil || owner == nil || (!owner.IsWellKnown(windows.WinBuiltinAdministratorsSid) &&
+		!owner.IsWellKnown(windows.WinLocalSystemSid)) {
+		return false
+	}
+	return windowsRelayFloorControlDescriptor(security)
+}
+
+func windowsRelayFloorControlDescriptor(security *windows.SECURITY_DESCRIPTOR) bool {
+	dacl := windowsRelayParkDACL(security, 3)
+	if dacl == nil {
+		return false
+	}
+	var system, administrators, localService bool
+	for index := uint32(0); index < uint32(dacl.AceCount); index++ {
+		ace, sid := readWindowsRelayParkACE(dacl, index, 0)
+		if ace == nil {
+			ace, sid = readWindowsRelayParkACE(dacl, index, windows.CONTAINER_INHERIT_ACE|windows.OBJECT_INHERIT_ACE)
+		}
+		if ace == nil || sid == nil {
+			return false
+		}
+		switch {
+		case sid.IsWellKnown(windows.WinLocalSystemSid):
+			system = ace.Mask == windowsRelayFileAllAccess || ace.Mask == windows.GENERIC_ALL
+		case sid.IsWellKnown(windows.WinBuiltinAdministratorsSid):
+			administrators = ace.Mask == windowsRelayFileAllAccess || ace.Mask == windows.GENERIC_ALL
+		case sid.IsWellKnown(windows.WinLocalServiceSid):
+			localService = ace.Mask == windows.GENERIC_READ|windows.GENERIC_EXECUTE ||
+				ace.Mask == windows.FILE_GENERIC_READ|windows.FILE_GENERIC_EXECUTE
+		default:
+			return false
+		}
+	}
+	return system && administrators && localService
+}
+
 func (dir *windowsRelayFloorDirectory) readCurrent() ([]byte, error) {
 	path := filepath.Join(dir.path, windowsRelayFloorFilename)
 	handle, err := windows.CreateFile(wide(path), windows.GENERIC_READ|windows.READ_CONTROL,

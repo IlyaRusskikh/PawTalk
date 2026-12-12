@@ -1,0 +1,114 @@
+"""Installed Linux Manager binding for the inert EAR-23 Host identity."""
+
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+from pawtalk_manager import controller, release
+from pawtalk_manager.config import save
+from pawtalk_manager.relay_capacity_command_journal import CapacityCommandJournal
+from pawtalk_manager.relay_capacity_installed_identity import InstalledCapacityHostIdentity
+from pawtalk_manager.relay_capacity_store import CapacityUnavailable
+
+
+PROJECT = 'pawtalk-' + 'a' * 12
+OTHER = 'pawtalk-' + 'b' * 12
+RELAY, GENERATION = '4' * 64, '5' * 64
+F = {'revision': 7, 'operation': '6' * 64, 'digest': '3' * 64}
+
+
+@unittest.skipUnless(os.name == 'posix', 'Linux Host identity only')
+class InstalledCapacityIdentityTest(unittest.TestCase):
+    def setUp(self):
+        temporary = TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        manager = controller.Controller(Path(temporary.name))
+        self.control = manager.directory
+        self.control.mkdir(parents=True, mode=0o700)
+        image = 'sha256:' + 'b' * 64
+        save(self.control / 'installed.json', {'project': PROJECT,
+             'image': release.IMAGE + '@' + image})
+        self.enterContext(patch.object(controller, 'admin', return_value=True))
+        self.enterContext(patch.object(release, 'RELAY_RECOVERY_ARTIFACTS',
+                          {'compose': {image: 2}, 'windows': {}}))
+        manager.relay_recovery.provision(GENERATION, 2, F, relay_id=RELAY)
+        self.verify_f = lambda floor, head: floor['project'] == PROJECT and head == F
+
+    def test_explicit_installed_creation_and_command_binding(self):
+        identity = InstalledCapacityHostIdentity.initialize_fresh(self.control, self.verify_f)
+        first = identity.current()
+        self.assertEqual(InstalledCapacityHostIdentity(self.control).current(), first)
+        journal = CapacityCommandJournal.initialize(self.control, PROJECT, identity)
+        self.assertEqual(journal.read(), [])
+        with self.assertRaises(CapacityUnavailable):
+            InstalledCapacityHostIdentity.initialize_fresh(self.control, self.verify_f)
+        save(self.control / 'installed.json', {'project': OTHER})
+        with self.assertRaises(CapacityUnavailable):
+            identity.current()
+        with self.assertRaises(CapacityUnavailable):
+            InstalledCapacityHostIdentity(self.control)
+        with self.assertRaises(CapacityUnavailable):
+            journal.read()
+        save(self.control / 'installed.json', {'project': PROJECT})
+        self.assertEqual(InstalledCapacityHostIdentity(self.control).current(), first)
+
+    def test_missing_or_foreign_installed_state_never_creates_identity(self):
+        (self.control / 'installed.json').unlink()
+        with self.assertRaises(CapacityUnavailable):
+            InstalledCapacityHostIdentity.initialize_fresh(self.control, self.verify_f)
+        self.assertFalse((self.control.parent / 'pawtalk-host-identity').exists())
+        save(self.control / 'installed.json', {'project': 'unsafe'})
+        with self.assertRaises(CapacityUnavailable):
+            InstalledCapacityHostIdentity.initialize_fresh(self.control, self.verify_f)
+        save(self.control / 'installed.json', {'project': PROJECT,
+             'image': release.IMAGE + '@' + 'sha256:' + 'b' * 64})
+        # A retained recovery floor from a different installed room cannot
+        # become authority for a new identity, even with no capacity policy.
+        floor = release.read_relay_recovery_floor(self.control)
+        floor['project'] = OTHER
+        save(self.control / 'relay-recovery-floor.json', floor)
+        with self.assertRaises(CapacityUnavailable):
+            InstalledCapacityHostIdentity.initialize_fresh(self.control, self.verify_f)
+        self.assertFalse((self.control.parent / 'pawtalk-host-identity').exists())
+
+    def test_surviving_capacity_artifacts_block_new_identity(self):
+        cases = ((self.control, 'relay-capacity-policy.journal'),
+                 (self.control.parent / 'pawtalk-relay-capacity-witness', 'relay-capacity-witness.journal'),
+                 (self.control.parent, 'pawtalk-relay-capacity-command'))
+        for root, name in cases:
+            with self.subTest(name=name):
+                root.mkdir(mode=0o700, exist_ok=True)
+                (root / name).write_bytes(b'') if name.endswith('.journal') else (root / name).mkdir(mode=0o700)
+                with self.assertRaises(CapacityUnavailable):
+                    InstalledCapacityHostIdentity.initialize_fresh(self.control, self.verify_f)
+                self.assertFalse((self.control.parent / 'pawtalk-host-identity').exists())
+                (root / name).unlink() if name.endswith('.journal') else (root / name).rmdir()
+
+    def test_missing_dirty_or_unverified_f_cannot_seed_identity(self):
+        with self.assertRaises(CapacityUnavailable):
+            InstalledCapacityHostIdentity.initialize_fresh(self.control, None)
+        with self.assertRaises(CapacityUnavailable):
+            InstalledCapacityHostIdentity.initialize_fresh(self.control, lambda _floor, _head: False)
+        floor = release.read_relay_recovery_floor(self.control)
+        floor['authority']['quarantined'] = True
+        save(self.control / 'relay-recovery-floor.json', floor)
+        with self.assertRaises(CapacityUnavailable):
+            InstalledCapacityHostIdentity.initialize_fresh(self.control, self.verify_f)
+        floor['authority'].pop('quarantined')
+        save(self.control / 'relay-recovery-floor.json', floor)
+        (self.control / 'relay-recovery-floor.json').unlink()
+        with self.assertRaises(CapacityUnavailable):
+            InstalledCapacityHostIdentity.initialize_fresh(self.control, self.verify_f)
+        self.assertFalse((self.control.parent / 'pawtalk-host-identity').exists())
+
+    def test_existing_identity_refuses_missing_recovery_floor(self):
+        identity = InstalledCapacityHostIdentity.initialize_fresh(self.control, self.verify_f)
+        (self.control / 'relay-recovery-floor.json').unlink()
+        with self.assertRaises(CapacityUnavailable):
+            identity.current()
+
+
+if __name__ == '__main__':
+    unittest.main()

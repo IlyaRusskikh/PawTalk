@@ -283,6 +283,9 @@ func TestRelayCapacityNeutralGetCapacityRequiresLocalFullF(t *testing.T) {
 	}
 }
 
+// Synthetic cross-process interoperability fixture. The pinned Server C/S
+// predicates model exact durable observations; they do not prove installed
+// Host peer identity or an actual Community process lifetime.
 const pythonNeutralCapacityProofFixture = `
 import json, os, socket
 from time import monotonic
@@ -299,7 +302,10 @@ channel=NeutralCapacityWire(KEY,
   fixture.store,fixture.anchors,fixture.floor,PROJECT,command,nonce,peer,
   lambda _c,_p: True,lambda _c,_f,_p: True,
   lambda: {'hostAuthorityID':fixture.command['hostAuthorityID'],
-           'authorityEpoch':fixture.command['authorityEpoch']},clock_ms=lambda:12000))
+           'authorityEpoch':fixture.command['authorityEpoch']},fixture.commands,
+  lambda _c,r,d: (str(r),d)==fixture.server_c,
+  lambda _c,projection: projection==fixture.server_s,
+  clock_ms=lambda:12000))
 channel.publish(fixture.command)
 listener=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)
 listener.bind(os.environ['CAPACITY_FIXTURE_SOCKET'])

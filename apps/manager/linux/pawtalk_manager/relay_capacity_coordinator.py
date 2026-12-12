@@ -237,4 +237,5 @@ class CapacityCoordinator:
             raise CapacityWireError('Foreign capacity proof peer')
         return make_capacity_proof(self.store, self.anchors, self.floor, self.project,
             command, nonce, peer, self.current_runtime, self.verified_live_server_f,
-            self.host_identity)
+            self.host_identity, self.commands, self.verified_server_c,
+            self.verified_server_s)

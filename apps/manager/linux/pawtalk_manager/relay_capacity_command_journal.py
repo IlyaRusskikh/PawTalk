@@ -59,6 +59,7 @@ class CapacityCommandJournal:
             raise CapacityUnavailable('Foreign Host identity for command journal')
         self.root = _root(canonical_command_root(self.control_root))
         self.project = project
+        self.identity_source = identity
         self.identity = identity.current()
         self.key = key_bytes(_read_file(self.root / COMMAND_KEY, 32))
         self.path = self.root / COMMAND_FILE
@@ -102,7 +103,7 @@ class CapacityCommandJournal:
         return records
 
     def _identity_current(self):
-        return CapacityHostIdentity(self.control_root, self.project).current()
+        return self.identity_source.current()
 
     def read(self):
         from .config import lock
