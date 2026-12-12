@@ -100,6 +100,14 @@ previous unguarded reply path and passes with the fix. This check covers the
 common history IPC path; background, notification, system-surface and installed
 checks remain open.
 
+Temporary Relay enrollment now retains a foreground lease after native
+confirmation and checks it with both original document leases through the
+asynchronous operation and immediately before replying. This prevents a late
+`admitted` or first-contact capability after lock or focus loss in the tested
+IPC path. Recovery and device linking intentionally reload Paw access after
+committing identity changes; their late-result behavior still needs an exact
+post-transition access and focus contract before Paw Lock activation.
+
 Acceptance requires a real interactive Windows x64 run with configured Windows
 Hello, the official MSVC/WinSDK build, a packaged installer and an installed
 production client. Exercise lock/suspend, idle, focus, late Verified, process

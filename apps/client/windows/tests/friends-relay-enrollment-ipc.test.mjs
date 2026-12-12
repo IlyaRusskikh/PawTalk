@@ -49,6 +49,8 @@ async function setup(t, initial = true, enableLocal = false) {
   const lan = Object.freeze({ origin: 'https://192.168.10.2:7443', relayId: id('8'), generationId: id('9'), tlsFingerprint: id('3') });
   let address = `pawtalk://192.168.10.2:7443/${lan.tlsFingerprint}/v3`;
   let allowedTemporaryProof = true;
+  let localReturnBarrier;
+  let localReturnStarted;
   const operation = [];
   const event = { authorized: true };
   registerFriendsRelayEnrollmentIPC({
@@ -62,9 +64,16 @@ async function setup(t, initial = true, enableLocal = false) {
       const at = document;
       return () => { if (at !== document) throw new Error('Document changed'); };
     },
-    withSelectionAccess(work) {
+    async withSelectionAccess(work) {
       const at = focus;
-      return work({ storage, profileId, localDeviceId, requireCurrent: () => focus === at, signal: new AbortController().signal });
+      const result = await work({ storage, profileId, localDeviceId, requireCurrent: () => focus === at,
+        signal: new AbortController().signal });
+      if (localReturnBarrier && operation.includes('local-enroll')) {
+        localReturnStarted?.();
+        await localReturnBarrier;
+        return { status: 'admitted', canStartFirstContact: true };
+      }
+      return result;
     },
     identity: { async get() { return { profileId, profileKey: 'fixture-profile-key' }; } },
     devices: {},
@@ -171,6 +180,7 @@ async function setup(t, initial = true, enableLocal = false) {
     apply: (...args) => handlers.get('friends-relay-enrollment-apply')(event, ...args),
     confirmWith(value) { approve = value; },
     blur() { focus++; }, navigate() { document++; }, changeRoster() { rosterHead = id('7'); },
+    holdLocalReturn(barrier, started) { localReturnBarrier = barrier; localReturnStarted = started; },
     revoke: () => choices.revoke({ ...scope, expectedRevision: 1 }),
     setDenied: denied => relayPolicy.changeFriendsRelayDenylist({ storage, profileId, relayId: route.relayId,
       denied, requireCurrent: scope.requireCurrent }),
@@ -196,6 +206,25 @@ test('only the one-time native confirmation authorizes a selected route to enrol
   assert.deepEqual(await f.apply(preview.token), { status: 'admitted' });
   assert.deepEqual(f.operation, ['confirm', 'session', 'policy', 'enroll', 'publish', 'admitted']);
   assert.deepEqual(await f.apply(preview.token), { status: 'unavailable' });
+});
+
+test('temporary enrollment does not return a late first-contact capability after access or focus loss', async t => {
+  for (const [label, invalidate] of [
+    ['Paw Lock/navigation', f => f.navigate()],
+    ['blur and refocus', f => { f.blur(); f.blur(); }],
+  ]) await t.test(label, async t => {
+    const f = await setup(t, false, true);
+    const { token } = await f.previewLocal(serverId);
+    let release;
+    let started;
+    const reached = new Promise(resolve => { started = resolve; });
+    f.holdLocalReturn(new Promise(resolve => { release = resolve; }), started);
+    const response = f.applyLocal(token);
+    await reached;
+    invalidate(f);
+    release();
+    assert.deepEqual(await response, { status: 'unavailable' });
+  });
 });
 
 test('unselected routes, stale previews, revocation and closed documents cannot disclose Friends authority', async t => {

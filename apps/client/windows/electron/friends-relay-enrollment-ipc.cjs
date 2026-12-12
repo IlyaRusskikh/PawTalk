@@ -218,12 +218,13 @@ function registerFriendsRelayEnrollmentIPC({ ipcMain, authorized, captureForegro
       document();
       confirmDocument();
       if (approved !== true) return { status: 'cancelled' };
-      return await withSelectionAccess(async scope => {
+      const postConfirmForeground = captureForeground();
+      const result = await withSelectionAccess(async scope => {
         if (!sameLocalEnrollment(snapshot, await inspectLocal(scope, serverId))) return unavailable();
         const routePolicy = captureFriendsRelayPolicy(profileId);
         const signal = AbortSignal.any([AbortSignal.timeout(20000), routePolicy.signal, ...(scope.signal ? [scope.signal] : [])]);
         const requireCurrent = () => {
-          try { document(); confirmDocument(); } catch { return false; }
+          try { document(); confirmDocument(); postConfirmForeground(); } catch { return false; }
           return !signal.aborted && routePolicy.current() && scope.requireCurrent() === true;
         };
         const withCurrentCommunity = work => membership.withCurrentFriendsLocalRelayCommunity(community,
@@ -268,7 +269,12 @@ function registerFriendsRelayEnrollmentIPC({ ipcMain, authorized, captureForegro
         } catch {
           return requireCurrent() ? pendingRoster : unavailable();
         }
-      }) ?? unavailable();
+      });
+      authorized(event);
+      document();
+      confirmDocument();
+      postConfirmForeground();
+      return result ?? unavailable();
     } catch {
       authorized(event);
       return unavailable();
