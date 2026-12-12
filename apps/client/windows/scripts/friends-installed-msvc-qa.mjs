@@ -20,6 +20,7 @@ const digest = async file => createHash('sha256').update(await readFile(file)).d
 const sourceHead = run('git', ['rev-parse', 'HEAD']).trim();
 assert.match(sourceHead, /^[a-f0-9]{40}$/);
 const selected = ['apps/client/windows/src', 'apps/client/windows/electron',
+  'apps/client/windows/tests',
   'apps/client/windows/assets', 'apps/client/windows/public', 'apps/client/windows/vite.config.ts',
   'shared', 'vite.config.ts', 'package.json', 'THIRD_PARTY_NOTICES.md', 'licenses',
   'LICENSE', 'apps/server/internal/access/catalog.json'];
@@ -103,10 +104,40 @@ const currentManifest = JSON.parse(await readFile(path.join(root, 'package.json'
 await writeFile(path.join(project, 'package.json'), JSON.stringify({
   name: 'pawtalk-friends-installed-qa', productName: 'PawTalk Friends Installed QA',
   version: '0.0.1', private: true, type: 'module', license: 'AGPL-3.0-only',
-  main: 'apps/client/windows/electron/main.cjs',
+  main: 'qa-main.cjs',
   dependencies: { ...currentManifest.dependencies,
     ...Object.fromEntries(signalPackages.map(([name, version]) => [name, version])) },
 }, null, 2));
+// Packaged Electron ignores a script path passed to its executable. This
+// unpublished dispatcher runs only the two pinned qualification fixtures;
+// their child windows still load the ordinary packaged Paw Main/preload/UI.
+await writeFile(path.join(project, 'qa-main.cjs'), `
+'use strict';
+const path = require('node:path');
+if (process.env.PAWTALK_INSTALLED_QA_FIXTURE === '1') {
+  const allowed = new Set([
+    'dm-qualified-attachment-preview-relay-native.cjs',
+    'paw-preview-stock-window.cjs',
+    'qa-dispatch-smoke.cjs',
+  ]);
+  const matches = process.argv.slice(1).filter(arg =>
+    path.isAbsolute(arg) && allowed.has(path.basename(arg)));
+  if (matches.length !== 1) throw new Error('Invalid installed Friends QA fixture');
+  require(path.join(__dirname, 'apps/client/windows/tests', path.basename(matches[0])));
+} else {
+  require(path.join(__dirname, 'apps/client/windows/electron/main.cjs'));
+}
+`);
+const dispatchSmoke = path.join(project, 'apps/client/windows/tests/qa-dispatch-smoke.cjs');
+await writeFile(dispatchSmoke, `
+'use strict';
+const { app } = require('electron');
+app.whenReady().then(() => {
+  require('node:fs').writeFileSync(process.env.PAWTALK_QA_DISPATCH_MARKER, 'installed-qa-dispatch-ok');
+  app.quit();
+}).catch(error => { console.error(error); app.exit(1); });
+`);
+run(process.execPath, ['--check', path.join(project, 'qa-main.cjs')]);
 const resources = path.join(project, 'qa-resources');
 await mkdir(resources);
 await cp(server, path.join(resources, 'server'), { recursive: true });
@@ -123,6 +154,7 @@ const config = {
   electronVersion: '45.2.1', electronDist: path.join(root, 'node_modules/electron/dist'),
   directories: { output },
   files: ['apps/client/windows/dist/**/*', 'apps/client/windows/electron/**/*',
+    'apps/client/windows/tests/**/*', 'qa-main.cjs',
     'apps/server/internal/access/catalog.json', 'apps/client/windows/assets/**/*', 'shared/**/*',
     'package.json', 'LICENSE', 'THIRD_PARTY_NOTICES.md', 'licenses/**/*'],
   extraResources: [
@@ -150,6 +182,15 @@ if (installResult.error) throw installResult.error;
 assert.equal(installResult.status, 0, `QA NSIS install failed: ${installResult.stderr}`);
 const exe = path.join(installed, 'PawTalk Friends Installed QA.exe');
 assert.ok((await stat(exe)).size > 0, 'QA application was not installed');
+const dispatchMarker = path.join(work, 'dispatch-smoke.ok');
+const dispatchResult = spawnSync(exe, [dispatchSmoke], {
+  cwd: work, windowsHide: true, timeout: 30000, encoding: 'utf8',
+  env: { ...process.env, PAWTALK_INSTALLED_QA_FIXTURE: '1',
+    PAWTALK_QA_DISPATCH_MARKER: dispatchMarker },
+});
+if (dispatchResult.error) throw dispatchResult.error;
+assert.equal(dispatchResult.status, 0, `Installed QA dispatch failed: ${dispatchResult.stderr}`);
+assert.equal(await readFile(dispatchMarker, 'utf8'), 'installed-qa-dispatch-ok');
 const installedResources = path.join(installed, 'resources');
 const hashes = {
   ordinary: await digest(native.ordinary), dpapi: await digest(native.dpapi),
@@ -210,6 +251,7 @@ const integration = spawnSync('go', [
   cwd: path.join(root, 'apps/server'), windowsHide: true, timeout: 420000,
   env: { ...process.env,
     PAWTALK_TEST_SIGNAL_RELAY_ELECTRON: exe,
+    PAWTALK_INSTALLED_QA_FIXTURE: '1',
     PAWTALK_TEST_LIBSIGNAL_PACKAGE: path.join(project, 'node_modules/@signalapp/libsignal-client'),
     PAWTALK_TEST_DM_STORAGE_NATIVE: path.join(installedResources, 'pawtalk_dm_storage.node'),
     PAWTALK_QUALIFY_PREVIEW_STOCK_WINDOWS: '1',
