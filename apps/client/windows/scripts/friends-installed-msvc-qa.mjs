@@ -29,6 +29,7 @@ assert.equal(run('git', ['diff', '--name-only', 'HEAD', '--', ...selected]).trim
 
 const native = {
   ordinary: path.join(root, 'apps/client/windows/native/build/Release/pawtalk.node'),
+  hello: path.join(root, 'apps/client/windows/native/build/Release/pawtalk_hello.node'),
   dpapi: path.join(root, 'apps/client/windows/native/friends-protection/build/Release/pawtalk_friends_dpapi.node'),
   storage: path.join(root, 'apps/client/windows/native/dm-storage/build/Release/pawtalk_dm_storage.node'),
 };
@@ -142,6 +143,7 @@ const resources = path.join(project, 'qa-resources');
 await mkdir(resources);
 await cp(server, path.join(resources, 'server'), { recursive: true });
 await cp(native.ordinary, path.join(resources, 'pawtalk.node'));
+await cp(native.hello, path.join(resources, 'pawtalk_hello.node'));
 await cp(native.dpapi, path.join(resources, 'pawtalk_friends_dpapi.node'));
 await cp(native.storage, path.join(resources, 'pawtalk_dm_storage.node'));
 await cp(path.join(root, 'apps/client/windows/scripts/check-selfhost.ps1'),
@@ -158,7 +160,8 @@ const config = {
     'apps/server/internal/access/catalog.json', 'apps/client/windows/assets/**/*', 'shared/**/*',
     'package.json', 'LICENSE', 'THIRD_PARTY_NOTICES.md', 'licenses/**/*'],
   extraResources: [
-    ['pawtalk.node', 'pawtalk.node'], ['pawtalk_friends_dpapi.node', 'pawtalk_friends_dpapi.node'],
+    ['pawtalk.node', 'pawtalk.node'], ['pawtalk_hello.node', 'pawtalk_hello.node'],
+    ['pawtalk_friends_dpapi.node', 'pawtalk_friends_dpapi.node'],
     ['pawtalk_dm_storage.node', 'pawtalk_dm_storage.node'], ['server', 'server'],
     ['check-selfhost.ps1', 'diagnostics/check-selfhost.ps1'],
     ['install-update.ps1', 'updates/install-update.ps1'],
@@ -219,11 +222,11 @@ if (process.env.PAWTALK_EAR17_INSTALLED_QA === '1') {
 }
 const installedResources = path.join(installed, 'resources');
 const hashes = {
-  ordinary: await digest(native.ordinary), dpapi: await digest(native.dpapi),
+  ordinary: await digest(native.ordinary), hello: await digest(native.hello), dpapi: await digest(native.dpapi),
   storage: await digest(native.storage), signal: await digest(signal),
 };
 for (const [name, file] of [
-  ['ordinary', 'pawtalk.node'], ['dpapi', 'pawtalk_friends_dpapi.node'],
+  ['ordinary', 'pawtalk.node'], ['hello', 'pawtalk_hello.node'], ['dpapi', 'pawtalk_friends_dpapi.node'],
   ['storage', 'pawtalk_dm_storage.node'],
 ]) assert.equal(await digest(path.join(installedResources, file)), hashes[name]);
 const installedSignal = path.join(installedResources, 'app.asar.unpacked', 'node_modules', '@signalapp',
@@ -240,6 +243,7 @@ const probe = `
   const storage = require(process.argv[2]);
   const signal = require(process.argv[3]);
   const signalApi = require(process.argv[4]);
+  const hello = require(process.argv[5]);
   assert.ok(Object.keys(signal).length > 0);
   assert.ok(Object.keys(signalApi).length > 0);
   const scope = Buffer.alloc(32, 3);
@@ -257,20 +261,24 @@ const probe = `
     assert.throws(() => storage.open(db, Buffer.alloc(32, 6), 'verify'));
     key.fill(0);
   } finally { fs.rmSync(scratch, {recursive:true}); }
-  process.stdout.write(JSON.stringify({electron:process.versions.electron, qa:true,
-    libsignalJsLoaded:true})+'\\n');
+  (async () => {
+    assert.match(await hello.availability(), /^(available|unavailable)$/);
+    assert.equal(await hello.verify(Buffer.alloc(0)), 'unavailable');
+    process.stdout.write(JSON.stringify({electron:process.versions.electron, qa:true,
+      libsignalJsLoaded:true, helloLoaded:true})+'\\n');
+  })().catch(error => { console.error(error); process.exitCode = 1; });
 `;
 const probeResult = spawnSync(exe, ['-e', probe,
   path.join(installedResources, 'pawtalk_friends_dpapi.node'),
   path.join(installedResources, 'pawtalk_dm_storage.node'), installedSignal,
-  installedSignalPackage], {
+  installedSignalPackage, path.join(installedResources, 'pawtalk_hello.node')], {
   cwd: installed, env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
   windowsHide: true, timeout: 60000, encoding: 'utf8', maxBuffer: 1024 * 1024,
 });
 if (probeResult.error) throw probeResult.error;
 assert.equal(probeResult.status, 0, `Installed QA Electron failed: ${probeResult.stderr}`);
 assert.deepEqual(JSON.parse(probeResult.stdout.trim()), { electron: '45.2.1', qa: true,
-  libsignalJsLoaded: true });
+  libsignalJsLoaded: true, helloLoaded: true });
 const integration = spawnSync('go', [
   'test', '-run', '^TestRelayQualifiedAttachmentPreviewElectronNativeHTTPS$', '-count=1', '-v', '.',
 ], {

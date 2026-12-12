@@ -37,6 +37,14 @@ The synchronous access gate must also check idle time on every protected call.
 
 ## Remaining integration gate
 
+The unpublished installed Friends QA build recipe now includes the same MSVC-built
+`pawtalk_hello.node` from the exact source checkout. Its installed Electron probe
+checks the copied binary hash, loads the module, calls availability and rejects an
+invalid HWND. Once run, this checks packaging and native loading only; a configured Hello
+user, real window prompt, lock transition and production Main wiring remain open.
+The ordinary PawTalk installer still does not activate Paw Lock.
+
+
 The isolated `paw-lock-settings.cjs` store now provides an explicit profile-scoped
 migration marker and a separate versioned setting, written through flushed temp
 files and same-directory rename. A crash after the marker but before the first
