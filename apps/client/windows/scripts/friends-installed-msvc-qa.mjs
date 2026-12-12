@@ -185,7 +185,8 @@ const probe = `
     const db = path.join(scratch, 'test.db');
     const key = Buffer.alloc(32, 5);
     storage.open(db, key, 'initialize').close();
-    storage.open(db, key, 'verify').close();
+    assert.equal(storage.open(db, key, 'verify'), undefined);
+    storage.open(db, key, 'open').close();
     assert.throws(() => storage.open(db, Buffer.alloc(32, 6), 'verify'));
     key.fill(0);
   } finally { fs.rmSync(scratch, {recursive:true}); }
