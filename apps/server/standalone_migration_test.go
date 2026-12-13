@@ -231,9 +231,20 @@ func TestStandaloneAutomaticallyActivatesOnOwnerConfirmation(t *testing.T) {
 
 func reserveProtectedStartupPort(t *testing.T) int {
 	t.Helper()
+	var ephemeralLow, ephemeralHigh int
+	if raw, err := os.ReadFile("/proc/sys/net/ipv4/ip_local_port_range"); err == nil {
+		if _, err := fmt.Sscan(string(raw), &ephemeralLow, &ephemeralHigh); err != nil {
+			t.Fatal(err)
+		}
+	}
 	for range 64 {
-		// A TLS fixture can leave a run of adjacent ephemeral ports in TIME_WAIT.
-		port := 20_000 + rand.IntN(20_000)
+		// Keep the media listener outside the usual Linux/Windows outbound
+		// ephemeral range. A free port can otherwise be claimed by an outgoing
+		// connection between this probe and LiveKit's later bind.
+		port := 10_000 + rand.IntN(20_000)
+		if ephemeralLow <= port+3 && port <= ephemeralHigh {
+			continue
+		}
 		base, err := net.Listen("tcp4", fmt.Sprintf("127.0.0.1:%d", port))
 		if err != nil {
 			continue
