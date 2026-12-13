@@ -523,6 +523,10 @@ jobs:
           $published = 'node_modules/@signalapp/libsignal-client-win32/prebuilds/win32-x64/@signalapp+libsignal-client.node'
           $backup = "C:\psl-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT\published-signal-backup.node"
           if (Test-Path -LiteralPath $backup) {
+            $backupHash = (Get-FileHash -LiteralPath $backup -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($backupHash -cne '674b1d4c9b8c2b89d6fe4d0d59be520c37145e99421be10b7ada070b5fd728b3') {
+              throw 'Saved published npm Signal prebuild is damaged'
+            }
             Copy-Item -LiteralPath $backup -Destination $published -Force
             Remove-Item -LiteralPath $backup
           }

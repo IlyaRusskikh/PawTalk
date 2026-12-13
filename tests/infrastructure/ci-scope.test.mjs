@@ -115,6 +115,7 @@ test('Signal link experiment is an isolated manual Client step in the registered
   assert.ok(steps.indexOf(restore) > sourceIndex);
   assert.ok(steps.indexOf(restore) < steps.findIndex(step =>
     step.name === 'Qualify isolated installed Friends QA Client with MSVC modules'));
+  assert.match(restore.run, /Saved published npm Signal prebuild is damaged/u);
   assert.match(restore.run, /Published npm Signal prebuild was not restored/u);
 });
 
