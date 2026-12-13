@@ -9,10 +9,10 @@ if (-not $VerifySourcesOnly -and (-not (Get-Command cl.exe -ErrorAction Silently
   throw 'MSVC, nmake and Perl are required in the current x64 developer environment'
 }
 $root = (Resolve-Path (Join-Path $PSScriptRoot '../../../../../..')).Path
-$work = [IO.Path]::GetFullPath($WorkRoot)
-if (-not [IO.Path]::IsPathFullyQualified($work) -or $work -match '\s') {
+if (-not [IO.Path]::IsPathFullyQualified($WorkRoot) -or $WorkRoot -match '\s') {
   throw 'Use an absolute, whitespace-free disposable work directory'
 }
+$work = [IO.Path]::GetFullPath($WorkRoot)
 New-Item -ItemType Directory -Force -Path $work | Out-Null
 
 function Download-Checked([string]$Url, [string]$File, [string]$Digest) {
