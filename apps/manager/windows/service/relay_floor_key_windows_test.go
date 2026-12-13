@@ -17,8 +17,8 @@ import (
 func fixtureWindowsRelayHostKey(t *testing.T, folderExtra, fileExtra string) (*windowsRelayFloorDirectory, []byte, *windows.SID) {
 	t.Helper()
 	root := windowsRelayQualifiedTestDirectory(t)
-	control := filepath.Join(root, "control")
-	if err := os.Mkdir(control, 0700); err != nil {
+	control := filepath.Join(root, "var", "lib", "pawtalk-manager")
+	if err := os.MkdirAll(control, 0700); err != nil {
 		t.Fatal(err)
 	}
 	dir, err := openWindowsRelayFloorDirectory(control, testWindowsRelayFloorOwner)
@@ -95,6 +95,28 @@ func TestWindowsRelayHostKeyReadOnlyProtectedEnvelope(t *testing.T) {
 	}
 	if _, err := readWindowsRelayFloorHostKeyForOwner(dir, owner); err == nil {
 		t.Fatal("accepted hardlinked Host key")
+	}
+}
+
+func TestWindowsRelayHostKeyRejectsAlternateProtectedTree(t *testing.T) {
+	selectedDir, _, selectedOwner := fixtureWindowsRelayHostKey(t, "", "")
+	alternateDir, _, alternateOwner := fixtureWindowsRelayHostKey(t, "", "")
+	selected := filepath.Dir(filepath.Dir(filepath.Dir(selectedDir.path)))
+	alternate := filepath.Dir(filepath.Dir(filepath.Dir(alternateDir.path)))
+	if _, err := readWindowsRelayFloorHostKeyForOwner(selectedDir, selectedOwner); err != nil {
+		t.Fatalf("selected protected key is unreadable: %v", err)
+	}
+	if _, err := readWindowsRelayFloorHostKeyForOwner(alternateDir, alternateOwner); err != nil {
+		t.Fatalf("alternate protected key is unreadable: %v", err)
+	}
+	if !windowsRelayFloorMatchesSelectedRoot(selectedDir.path, selected) {
+		t.Fatal("rejected the exact selected Manager control path")
+	}
+	if windowsRelayFloorMatchesSelectedRoot(alternateDir.path, selected) ||
+		windowsRelayFloorMatchesSelectedRoot(selectedDir.path, alternate) ||
+		windowsRelayFloorMatchesSelectedRoot(filepath.Join(selected, "var", "lib", "other-manager"), selected) ||
+		windowsRelayFloorMatchesSelectedRoot(selectedDir.path, "") {
+		t.Fatal("accepted an alternate control tree or an unselected Manager root")
 	}
 }
 

@@ -26,11 +26,20 @@ var errWindowsRelayFloorKey = errors.New("Windows Relay Host lineage key is unav
 // The production reader is restricted to the installed protected control
 // tree and LocalSystem. Admin-run test fixtures use the private owner-scoped
 // primitive below; neither API creates a key, directory, or activation marker.
-func readWindowsRelayFloorHostKey(dir *windowsRelayFloorDirectory) ([32]byte, error) {
+func windowsRelayFloorMatchesSelectedRoot(controlPath, selectedRoot string) bool {
+	root, localRoot := windowsRelayLocalLaunchPath(selectedRoot)
+	control, localControl := windowsRelayLocalLaunchPath(controlPath)
+	return localRoot && localControl &&
+		strings.EqualFold(control, filepath.Join(root, "var", "lib", "pawtalk-manager"))
+}
+
+// selectedRoot must come from the already qualified installed Manager service
+// incarnation. The control tree's protected ACL alone is not an installation
+// identity: another LocalSystem-owned tree could otherwise supply a foreign key.
+func readWindowsRelayFloorHostKey(dir *windowsRelayFloorDirectory, selectedRoot string) ([32]byte, error) {
 	denied := [32]byte{}
-	if dir == nil || !strings.EqualFold(filepath.Base(dir.path), "pawtalk-manager") ||
-		!strings.EqualFold(filepath.Base(filepath.Dir(dir.path)), "lib") ||
-		!strings.EqualFold(filepath.Base(filepath.Dir(filepath.Dir(dir.path))), "var") ||
+	if dir == nil || !windowsRelayFloorMatchesSelectedRoot(dir.path, selectedRoot) ||
+		!windowsRelayExistingParkRoot(filepath.Clean(selectedRoot)) ||
 		!windowsRelayFloorControlSecurity(dir.handle) {
 		return denied, errWindowsRelayFloorKey
 	}
@@ -136,8 +145,8 @@ func readWindowsRelayFloorHostKeyForOwner(dir *windowsRelayFloorDirectory, owner
 // rule and writes INTENT, F CAS, then APPLIED; no arbitrary after-F is accepted.
 // No production command invokes either operation before first activation and
 // old-Manager compatibility have been independently qualified.
-func (dir *windowsRelayFloorDirectory) readHostVerifiedSnapshot() (windowsRelayFloorSnapshot, error) {
-	key, err := readWindowsRelayFloorHostKey(dir)
+func (dir *windowsRelayFloorDirectory) readHostVerifiedSnapshot(selectedRoot string) (windowsRelayFloorSnapshot, error) {
+	key, err := readWindowsRelayFloorHostKey(dir, selectedRoot)
 	if err != nil {
 		return windowsRelayFloorSnapshot{}, err
 	}
@@ -145,8 +154,8 @@ func (dir *windowsRelayFloorDirectory) readHostVerifiedSnapshot() (windowsRelayF
 	return dir.readVerifiedSnapshot(key)
 }
 
-func (dir *windowsRelayFloorDirectory) promoteHostProtocol(project, operation string, target int) error {
-	key, err := readWindowsRelayFloorHostKey(dir)
+func (dir *windowsRelayFloorDirectory) promoteHostProtocol(selectedRoot, project, operation string, target int) error {
+	key, err := readWindowsRelayFloorHostKey(dir, selectedRoot)
 	if err != nil {
 		return err
 	}
