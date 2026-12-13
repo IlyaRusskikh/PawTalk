@@ -45,7 +45,10 @@ function registerFriendsRecoveryIPC({ ipcMain, authorized, captureDocument, capt
       const restored = await identity.recoverIdentity({ code, expectedProfileId: profile.profileId, requireCurrent });
       if (!requireCurrent()) return { status: 'locked' };
       if (!restored) return { status: 'unavailable' };
-      await onRecovered?.();
+      const verifyTransition = await onRecovered?.(event, restored.profileId);
+      if (typeof verifyTransition !== 'function') return { status: 'locked' };
+      if ((await identity.get())?.profileId !== restored.profileId) return { status: 'locked' };
+      try { verifyTransition(); } catch { return { status: 'locked' }; }
       return { status: 'recovered', profileId: restored.profileId };
     } catch {
       authorized(event);

@@ -402,8 +402,10 @@ test('device linking IPC requires consent on the same document and publishes onl
     let invoke;
     let document = 0;
     let foreground = 0;
+    let windowEpoch = 0;
     let decision = true;
     let replaceDuringConsent = false;
+    let lateLinked = null;
     const event = {};
     registerFriendsDeviceLinkIPC({
       ipcMain: { handle(channel, callback) {
@@ -428,7 +430,14 @@ test('device linking IPC requires consent on the same document and publishes onl
       },
       identity: participant.identity, devices: participant.devices, rosters: participant.rosters,
       clock: () => start,
-      onLinked: () => notifications++,
+      onLinked: () => {
+        notifications++;
+        const selectedDocument = document;
+        const selectedWindow = windowEpoch;
+        if (lateLinked === 'renderer') document++;
+        if (lateLinked === 'focus') windowEpoch += 2;
+        return () => { assert.equal(document, selectedDocument); assert.equal(windowEpoch, selectedWindow); };
+      },
     });
     return {
       call: (...args) => invoke(event, ...args),
@@ -436,6 +445,7 @@ test('device linking IPC requires consent on the same document and publishes onl
         decision = approved;
         replaceDuringConsent = replace;
       },
+      lateLink: kind => { lateLinked = kind; },
     };
   }
 
@@ -461,4 +471,17 @@ test('device linking IPC requires consent on the same document and publishes onl
   assert.equal(notifications, 1);
   assert.deepEqual(await target.reopen().identity.get(), source.root);
   assert.ok(seen.every(context => context.profileId === profileId && context.fingerprint === response.fingerprint));
+
+  for (const kind of ['renderer', 'focus']) {
+    const lateTarget = party();
+    const lateJoining = bridge(lateTarget, 'joining');
+    const lateInvite = await writer.call('issue', profileId);
+    const lateResponse = await lateJoining.call('respond', lateInvite.code);
+    const lateResult = await writer.call('approve', profileId, lateInvite.code, lateResponse.code);
+    assert.equal(lateResult.status, 'approved');
+    lateJoining.lateLink(kind);
+    assert.deepEqual(await lateJoining.call('adopt', lateResult.code), { status: 'locked' }, kind);
+    assert.deepEqual(await lateTarget.identity.get(), source.root,
+      'completed native link cannot publish success after a late renderer or focus change');
+  }
 });

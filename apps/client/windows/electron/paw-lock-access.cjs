@@ -47,15 +47,15 @@ function createPawLockAccess({ systemAccess, lock, migration, settings, scope, f
     };
   }
 
-  async function reload() {
-    if (disposed) return status();
+  async function resolveReload() {
+    if (disposed) return { state: status(), completed: false };
     const request = ++revision;
     policy = { state: 'loading' };
     lock.revoke();
     let resolved;
     try { resolved = await migration.resolve(); }
     catch { resolved = { state: 'unknown' }; }
-    if (disposed || request !== revision) return status();
+    if (disposed || request !== revision) return { state: status(), completed: false };
     if (!resolved || !['absent', 'off', 'on', 'unknown'].includes(resolved.state)) {
       resolved = { state: 'unknown' };
     }
@@ -66,7 +66,24 @@ function createPawLockAccess({ systemAccess, lock, migration, settings, scope, f
         idleMinutes: resolved.idleMinutes });
     }
     publishCurrent();
-    return status();
+    return { state: status(), completed: !disposed && request === revision, request };
+  }
+
+  async function reload() { return (await resolveReload()).state; }
+
+  // Only the exact reload started by a completed identity transition may
+  // authorize its reply. A newer reload must never supply a fresh grant here.
+  async function reloadForTransition(expectedProfileId) {
+    let confirmSystem;
+    try { confirmSystem = systemAccess.capture(); } catch { /* Still refresh the new profile policy. */ }
+    const result = await resolveReload();
+    if (!confirmSystem || typeof expectedProfileId !== 'string' || expectedProfileId.length !== 64 ||
+        !result.completed || result.state !== 'available' || result.request !== revision ||
+        policy.profileId !== expectedProfileId) return null;
+    try {
+      confirmSystem();
+      return capture();
+    } catch { return null; }
   }
 
   async function unlock() {
@@ -175,7 +192,7 @@ function createPawLockAccess({ systemAccess, lock, migration, settings, scope, f
     return true;
   }
 
-  return Object.freeze({ status, capture, reload, unlock, configuration, change, repair, manualLock, revokeTransition,
+  return Object.freeze({ status, capture, reload, reloadForTransition, unlock, configuration, change, repair, manualLock, revokeTransition,
     getStatus: () => policy.state === 'unknown' && systemAccess.status() === 'available' ? reload() : Promise.resolve(status()),
     refresh() { systemAccess.refresh(); publishCurrent(); },
     invalidate() { revision++; systemAccess.invalidate(); lock.onWindowClose(); },

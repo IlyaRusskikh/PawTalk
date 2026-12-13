@@ -109,11 +109,12 @@ test('recovery IPC keeps the code in trusted native consumers and rejects a repl
   const source = new FriendsIdentity(credentialFixture());
   const { profileId } = await source.create();
   let displayed;
-  function bridge(identity, confirmRecovery) {
+  function bridge(identity, confirmRecovery, afterRecovery) {
     const event = {};
     let call;
     let document = 0;
     let focal = 0;
+    let windowEpoch = 0;
     const capture = read => {
       const saved = read();
       return () => assert.equal(read(), saved);
@@ -132,6 +133,14 @@ test('recovery IPC keeps the code in trusted native consumers and rejects a repl
       assert.equal(expected, profileId);
       focal++;
       return confirmRecovery(() => document++);
+    },
+    onRecovered() {
+      const selectedDocument = document;
+      const selectedFocus = focal;
+      const selectedWindow = windowEpoch;
+      afterRecovery?.({ replaceRenderer() { document++; }, blurAndRefocus() { windowEpoch += 2; } });
+      return () => { assert.equal(document, selectedDocument); assert.equal(focal, selectedFocus);
+        assert.equal(windowEpoch, selectedWindow); };
     } });
     return (...args) => call(event, ...args);
   }
@@ -145,6 +154,21 @@ test('recovery IPC keeps the code in trusted native consumers and rejects a repl
   assert.equal(await target.get(), null);
   assert.deepEqual(await bridge(target, () => false)('restore'), { status: 'cancelled' });
   assert.deepEqual(await bridge(target, () => true)('restore'), { status: 'recovered', profileId });
+  for (const lateChange of ['replaceRenderer', 'blurAndRefocus']) {
+    const lateTarget = new FriendsIdentity(credentialFixture());
+    const lateRestore = bridge(lateTarget, () => true, transition => transition[lateChange]());
+    assert.deepEqual(await lateRestore('restore'), { status: 'locked' }, lateChange);
+    assert.equal((await lateTarget.get())?.profileId, profileId, 'native mutation may finish, but no private success reply escapes');
+  }
+  const switchedTarget = new FriendsIdentity(credentialFixture());
+  const originalGet = switchedTarget.get.bind(switchedTarget);
+  let switched = false;
+  switchedTarget.get = (...args) => switched ? Promise.resolve({ profileId: 'a'.repeat(64) }) : originalGet(...args);
+  const switchedRestore = bridge(switchedTarget, () => true, () => { switched = true; });
+  assert.deepEqual(await switchedRestore('restore'), { status: 'locked' },
+    'the handoff rechecks the exact profile after its callback');
+  switched = false;
+  assert.equal((await switchedTarget.get())?.profileId, profileId);
 });
 
 test('missing protected storage never creates or replaces a root', async () => {

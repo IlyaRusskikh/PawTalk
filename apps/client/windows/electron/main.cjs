@@ -302,6 +302,7 @@ function configureFriendsHistory(identity, documentUrl, messaging, pawMigration,
   } : messaging;
   let documentReady = false;
   let foregroundRevision = 0;
+  let transitionWindowRevision = 0;
   let galleryPickerOpen = false;
   let ownDeviceRelay;
   function isBound() {
@@ -529,13 +530,14 @@ function configureFriendsHistory(identity, documentUrl, messaging, pawMigration,
     }
   }
   function revokeDocument() {
+    transitionWindowRevision++;
     documentReady = false;
     toasts.clear();
     access.invalidate();
     revokeHistory();
   }
-  win.on('blur', () => revokeHistory({ preserveGallery: galleryPickerOpen }));
-  for (const event of ['hide', 'minimize', 'close']) win.on(event, () => revokeHistory());
+  win.on('blur', () => { transitionWindowRevision++; revokeHistory({ preserveGallery: galleryPickerOpen }); });
+  for (const event of ['hide', 'minimize', 'close']) win.on(event, () => { transitionWindowRevision++; revokeHistory(); });
   win.on('focus', access.refresh);
   for (const event of ['show', 'restore']) win.on(event, () => {
     void history.resumeOutbox();
@@ -554,6 +556,16 @@ function configureFriendsHistory(identity, documentUrl, messaging, pawMigration,
     access.dispose();
   });
   const ownInviteCodes = messaging?.enableOwnInvites === true;
+  function captureTransitionWindow(event) {
+    authorized(event);
+    if (!mayRead()) throw new Error('PAW_ACCESS_CLOSED');
+    const revision = transitionWindowRevision;
+    return () => {
+      authorized(event);
+      if (revision !== transitionWindowRevision || !isBound() || !win.isVisible() ||
+          win.isMinimized() || !win.isFocused()) throw new Error('PAW_ACCESS_CLOSED');
+    };
+  }
   registerFriendsSystemAccessIPC({ ipcMain, authorized, access, identity, clipboard, captureForeground,
     canQueueFirstContact: Boolean(firstContact), ownInviteCodes,
     onIdentityChanged: () => access.reload() });
@@ -800,11 +812,17 @@ function configureFriendsHistory(identity, documentUrl, messaging, pawMigration,
       await new Promise(resolve => setImmediate(resolve));
       return result.response === 1;
     },
-    async onLinked() {
-      await access.reload();
-      void history.resumeOutbox();
+    async onLinked(event, profileId) {
+      let verifyWindow;
+      try { verifyWindow = captureTransitionWindow(event); } catch { /* Native link still requires a policy refresh. */ }
+      const verifyAccess = await access.reloadForTransition(profileId);
       publishFriendsActivity();
       void ownDeviceRelay?.stop().then(() => ownDeviceRelay.wake());
+      if (!verifyAccess || !verifyWindow || (await identity.get())?.profileId !== profileId) return null;
+      verifyWindow();
+      verifyAccess();
+      void history.resumeOutbox();
+      return () => { verifyWindow(); verifyAccess(); };
     },
   });
   registerFriendsRecoveryIPC({ ipcMain, authorized, captureDocument: captureCurrentDocument,
@@ -830,7 +848,16 @@ function configureFriendsHistory(identity, documentUrl, messaging, pawMigration,
       await new Promise(resolve => setImmediate(resolve));
       return result.response === 1;
     },
-    async onRecovered() { await access.reload(); publishFriendsActivity(); },
+    async onRecovered(event, profileId) {
+      let verifyWindow;
+      try { verifyWindow = captureTransitionWindow(event); } catch { /* Recovery still requires a policy refresh. */ }
+      const verifyAccess = await access.reloadForTransition(profileId);
+      publishFriendsActivity();
+      if (!verifyAccess || !verifyWindow || (await identity.get())?.profileId !== profileId) return null;
+      verifyWindow();
+      verifyAccess();
+      return () => { verifyWindow(); verifyAccess(); };
+    },
   });
   registerFriendsBadgeIPC({ ipcMain, authorized, badges });
   let relayPromptForeground;

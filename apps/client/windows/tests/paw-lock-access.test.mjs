@@ -106,6 +106,50 @@ test('a stale asynchronous migration result cannot reopen a newer policy', async
   assert.equal(f.access.status(), 'paw-locked');
 });
 
+test('identity transition proof belongs to its exact reload and prior OS generation', async () => {
+  const f = fixture();
+  f.setResolution({ state: 'off', profileId, idleMinutes: 5 });
+  assert.equal(await f.access.reload(), 'available');
+  const original = f.access.capture();
+  const transition = await f.access.reloadForTransition(profileId);
+  assert.equal(typeof transition, 'function', 'normal profile reload supplies a success verifier');
+  assert.throws(original, /PAW_ACCESS_CLOSED/);
+  assert.doesNotThrow(transition);
+  await f.access.reload();
+  assert.throws(transition, /PAW_ACCESS_CLOSED/, 'a separate reload revokes the success verifier');
+
+  f.setResolution({ state: 'on', profileId, idleMinutes: 5 });
+  await f.access.reload();
+  assert.equal(await f.access.unlock(), 'verified');
+  assert.throws(transition, /PAW_ACCESS_CLOSED/, 'a separate lock and unlock cannot revive the old reply');
+  f.setResolution({ state: 'absent' });
+  await f.access.reload();
+
+  f.setResolution({ state: 'off', profileId: 'a'.repeat(64), idleMinutes: 5 });
+  assert.equal(await f.access.reloadForTransition(profileId), null,
+    'a completed reload for another profile cannot authorize the old identity result');
+  f.setResolution({ state: 'absent' });
+  await f.access.reload();
+
+  let finish;
+  f.setResolution(new Promise(resolve => { finish = resolve; }));
+  const superseded = f.access.reloadForTransition(profileId);
+  await Promise.resolve();
+  f.setResolution({ state: 'absent' });
+  assert.equal(await f.access.reload(), 'available');
+  finish({ state: 'absent' });
+  assert.equal(await superseded, null, 'a newer available policy cannot authorize an older completion');
+
+  f.setResolution(new Promise(resolve => { finish = resolve; }));
+  const restricted = f.access.reloadForTransition(profileId);
+  await Promise.resolve();
+  f.setSystem('locked');
+  f.access.onSystemRestriction();
+  f.setSystem('available');
+  finish({ state: 'absent' });
+  assert.equal(await restricted, null, 'lock and unlock during the reload cannot mint a new proof');
+});
+
 test('Main change closes personal access during Hello, persists only after verification, and requires a new unlock', async () => {
   const f = fixture();
   f.setResolution({ state: 'off', profileId, idleMinutes: 5 });
