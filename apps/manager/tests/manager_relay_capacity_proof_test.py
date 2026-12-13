@@ -62,11 +62,11 @@ class CapacityProofTest(unittest.TestCase):
         root = Path(temporary.name)
         self.control, witness = root / 'manager', root / 'pawtalk-relay-capacity-witness'
         self.control.mkdir(mode=0o700)
-        witness.mkdir(mode=0o700)
         with patch('pawtalk_manager.relay_capacity_identity.secrets.token_hex',
                    side_effect=[CONTEXT['hostAuthorityID'], CONTEXT['authorityEpoch']]):
             self.identity = CapacityHostIdentity.initialize(self.control, PROJECT)
         self.commands = CapacityCommandJournal.initialize(self.control, PROJECT, self.identity)
+        witness.mkdir(mode=0o700)
         self.store = CapacityStore.initialize(self.control, witness)
         self.anchors = CapacityAnchorJournal.initialize(self.control, self.store.key)
         self.floor = FakeFloor(self.control)
@@ -334,11 +334,11 @@ class CapacityProofTest(unittest.TestCase):
             floor = manager.relay_recovery
             floor.provision(CONTEXT['relayGeneration'], 2, F, relay_id=CONTEXT['relayID'])
             witness = manager.directory.parent / 'pawtalk-relay-capacity-witness'
-            witness.mkdir(mode=0o700)
             with patch('pawtalk_manager.relay_capacity_identity.secrets.token_hex',
                        side_effect=[CONTEXT['hostAuthorityID'], CONTEXT['authorityEpoch']]):
                 identity = CapacityHostIdentity.initialize(manager.directory, PROJECT)
             commands = CapacityCommandJournal.initialize(manager.directory, PROJECT, identity)
+            witness.mkdir(mode=0o700)
             store = CapacityStore.initialize(manager.directory, witness)
             anchors = CapacityAnchorJournal.initialize(manager.directory, store.key)
             policy = make_policy(CONTEXT, LIMITS, '1', ZERO_DIGEST, OPERATION, store.key)

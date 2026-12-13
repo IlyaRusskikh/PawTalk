@@ -92,6 +92,22 @@ class CapacityCommandJournalTest(unittest.TestCase):
             with self.assertRaises(CapacityUnavailable):
                 CapacityHostIdentity(control, PROJECT)
 
+    def test_independent_capacity_root_requires_verified_identity_migration(self):
+        for name in ('pawtalk-relay-capacity-witness', 'pawtalk-relay-capacity-command'):
+            with self.subTest(root=name), TemporaryDirectory() as temporary:
+                control = Path(temporary) / 'pawtalk-manager'
+                control.mkdir(mode=0o700)
+                root = control.parent / name
+                root.mkdir(mode=0o700)
+                with self.assertRaises(CapacityUnavailable):
+                    CapacityHostIdentity.initialize(control, PROJECT)
+                self.assertFalse((control.parent / 'pawtalk-host-identity').exists())
+                root.rmdir()
+                root.symlink_to(control.parent / 'missing-target', target_is_directory=True)
+                with self.assertRaises(CapacityUnavailable):
+                    CapacityHostIdentity.initialize(control, PROJECT)
+                self.assertFalse((control.parent / 'pawtalk-host-identity').exists())
+
 
 if __name__ == '__main__':
     unittest.main()

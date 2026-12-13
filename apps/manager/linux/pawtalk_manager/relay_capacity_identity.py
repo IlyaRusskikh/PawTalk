@@ -53,7 +53,10 @@ class CapacityHostIdentity:
             raise CapacityUnavailable('Invalid installed Host project')
         capacity_names = ('relay-capacity.key', 'relay-capacity-policy.journal',
                           'relay-capacity-head.journal', 'relay-capacity-authority-anchor.journal')
-        if any((control / name).exists() or (control / name).is_symlink() for name in capacity_names):
+        independent_roots = (control.parent / 'pawtalk-relay-capacity-witness',
+                             control.parent / 'pawtalk-relay-capacity-command')
+        if (any((control / name).exists() or (control / name).is_symlink() for name in capacity_names)
+                or any(root.exists() or root.is_symlink() for root in independent_roots)):
             if not callable(verified_migration) or verified_migration() is not True:
                 raise CapacityUnavailable('Existing capacity state needs explicit verified Host identity migration')
         root = canonical_identity_root(control)

@@ -75,11 +75,14 @@ class InstalledCapacityHostIdentity(CapacityHostIdentity):
                 raise CapacityUnavailable('Current Relay F is unavailable') from error
             # A surviving witness or command root forbids inventing a new
             # identity even if the primary capacity files were lost.
-            witness = control.parent / 'pawtalk-relay-capacity-witness' / 'relay-capacity-witness.journal'
+            # Creating the independent directory is already a migration step.
+            # An empty or dangling-symlink root after a crash is not a fresh
+            # installation, even if no witness record was written yet.
+            witness_root = control.parent / 'pawtalk-relay-capacity-witness'
             command_root = canonical_command_root(control)
             if (any((control / name).exists() or (control / name).is_symlink()
                     for name in _CAPACITY_FILES)
-                    or witness.exists() or witness.is_symlink()
+                    or witness_root.exists() or witness_root.is_symlink()
                     or command_root.exists() or command_root.is_symlink()):
                 raise CapacityUnavailable('Existing capacity evidence forbids a new Host identity')
             CapacityHostIdentity.initialize(control, project)

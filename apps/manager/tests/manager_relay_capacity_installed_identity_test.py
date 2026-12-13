@@ -87,6 +87,27 @@ class InstalledCapacityIdentityTest(unittest.TestCase):
                     InstalledCapacityHostIdentity.initialize_fresh(self.control, self.verify_f)
                 self.assertFalse((self.control.parent / 'pawtalk-host-identity').exists())
                 (root / name).unlink() if name.endswith('.journal') else (root / name).rmdir()
+                if root != self.control and root != self.control.parent:
+                    root.rmdir()
+
+    def test_empty_or_dangling_independent_root_blocks_new_identity(self):
+        for name in ('pawtalk-relay-capacity-witness', 'pawtalk-relay-capacity-command'):
+            with self.subTest(root=name):
+                root = self.control.parent / name
+                root.mkdir(mode=0o700)
+                try:
+                    with self.assertRaises(CapacityUnavailable):
+                        InstalledCapacityHostIdentity.initialize_fresh(self.control, self.verify_f)
+                    self.assertFalse((self.control.parent / 'pawtalk-host-identity').exists())
+                finally:
+                    root.rmdir()
+                root.symlink_to(self.control.parent / 'missing-target', target_is_directory=True)
+                try:
+                    with self.assertRaises(CapacityUnavailable):
+                        InstalledCapacityHostIdentity.initialize_fresh(self.control, self.verify_f)
+                    self.assertFalse((self.control.parent / 'pawtalk-host-identity').exists())
+                finally:
+                    root.unlink()
 
     def test_missing_dirty_or_unverified_f_cannot_seed_identity(self):
         with self.assertRaises(CapacityUnavailable):
