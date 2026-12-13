@@ -49,6 +49,14 @@ commit `45e844fa2a14ec92d146bd8f5778ac130b6625fb`).
 The license files here are copied from those exact source archives without
 modification. SQLCipher's bundled SQLite is public domain; see the upstream
 `SQLITE_LICENSE.md` in the SQLCipher source archive.
+The opt-in Windows source audit verifies the pinned archive SHA-256 values and
+compares these license copies and libsignal acknowledgments byte for byte with
+the extracted sources and installed npm package. The exact libsignal
+[source archive](https://api.github.com/repos/signalapp/libsignal/tarball/68ba4f58a6c41553ac31c955d34d961b181e062b)
+at the linked commit has SHA-256
+`37fc8da102d0abee52692757fd6af7631c6837e5c22fc5e121aa88fe116ef8ec`.
+This verifies the reviewed source and notices, not the native link-time
+inventory or that a prebuilt `.node` was produced from those source bytes.
 
 Before distribution of a Friends binary, the release check must establish the
 native dependencies and applicable notices for the exact shipped prebuild and

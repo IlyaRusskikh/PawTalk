@@ -28,6 +28,15 @@ does not upload a production artifact or activate Friends in the normal Client.
 Its success does not replace installed NSIS, upgrade/downgrade, power-loss or
 two-client delivery qualification.
 
+For a source and notice audit without MSVC, run
+`pwsh -NoProfile -File apps/client/windows/native/dm-storage/tests/qualify-msvc.ps1 -WorkRoot <absolute-disposable-path> -VerifySourcesOnly`
+after `npm ci`. This checks the pinned OpenSSL, SQLCipher and libsignal source
+archives, byte-for-byte copies of their primary licenses, the installed
+libsignal acknowledgments and both npm package manifests against the lockfile.
+It does not establish which dependencies were linked into a particular native
+binary or qualify the installed Client. The normal MSVC qualification runs the
+same audit before compiling the storage addon.
+
 Call `open(absolutePath, key, mode)` with a 32-byte Node Buffer. Explicit
 `initialize` creates an absent database and writes schema version 1. `open`
 requires an existing keyed version-1 database. `verify` opens the existing

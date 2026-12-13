@@ -1,11 +1,11 @@
-param([Parameter(Mandatory = $true)][string]$WorkRoot)
+param([Parameter(Mandatory = $true)][string]$WorkRoot, [switch]$VerifySourcesOnly)
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
-if (-not (Get-Command cl.exe -ErrorAction SilentlyContinue) -or
+if (-not $VerifySourcesOnly -and (-not (Get-Command cl.exe -ErrorAction SilentlyContinue) -or
     -not (Get-Command nmake.exe -ErrorAction SilentlyContinue) -or
-    -not (Get-Command perl.exe -ErrorAction SilentlyContinue)) {
+    -not (Get-Command perl.exe -ErrorAction SilentlyContinue))) {
   throw 'MSVC, nmake and Perl are required in the current x64 developer environment'
 }
 $root = (Resolve-Path (Join-Path $PSScriptRoot '../../../../../..')).Path
@@ -26,22 +26,58 @@ function Invoke-Checked([string]$Program, [string[]]$Arguments) {
   & $Program @Arguments
   if ($LASTEXITCODE -ne 0) { throw "$Program failed with exit code $LASTEXITCODE" }
 }
+function Assert-SameBytes([string]$Upstream, [string]$Retained) {
+  if (-not (Test-Path -LiteralPath $Upstream) -or -not (Test-Path -LiteralPath $Retained)) {
+    throw "Missing Friends source or notice: $Upstream / $Retained"
+  }
+  $sourceHash = (Get-FileHash -LiteralPath $Upstream -Algorithm SHA256).Hash.ToLowerInvariant()
+  $noticeHash = (Get-FileHash -LiteralPath $Retained -Algorithm SHA256).Hash.ToLowerInvariant()
+  if ($sourceHash -ne $noticeHash) { throw "Friends upstream notice differs from retained bytes: $Retained" }
+  Write-Output "Verified Friends notice $([IO.Path]::GetFileName($Retained)): $sourceHash"
+}
 
 $opensslArchive = Join-Path $work 'openssl-3.5.9.tar.gz'
 $sqlcipherArchive = Join-Path $work 'sqlcipher-v4.20.0-api.tar.gz'
+$signalArchive = Join-Path $work 'libsignal-v0.108.7-api.tar.gz'
 Download-Checked 'https://www.openssl.org/source/openssl-3.5.9.tar.gz' $opensslArchive '603f5602e2eef00d77fbd429d34dcd5822bb301757a1bc9cdb24c670f1eb859a'
 Download-Checked 'https://api.github.com/repos/sqlcipher/sqlcipher/tarball/355d4db92d3404e71faa8088d071a71d767807f4' $sqlcipherArchive '5699e1c8660e275dd8b015f030e310ba9fcc9d00993f6b0c80535d91dfac629d'
+Download-Checked 'https://api.github.com/repos/signalapp/libsignal/tarball/68ba4f58a6c41553ac31c955d34d961b181e062b' $signalArchive '37fc8da102d0abee52692757fd6af7631c6837e5c22fc5e121aa88fe116ef8ec'
 
 $sources = Join-Path $work 'sources'
 New-Item -ItemType Directory -Force -Path $sources | Out-Null
 Invoke-Checked tar.exe @('-xzf', $opensslArchive, '-C', $sources)
 Invoke-Checked tar.exe @('-xzf', $sqlcipherArchive, '-C', $sources)
+Invoke-Checked tar.exe @('-xzf', $signalArchive, '-C', $sources, 'signalapp-libsignal-68ba4f5/LICENSE')
 $openssl = Join-Path $sources 'openssl-3.5.9'
 $sqlcipher = Join-Path $sources 'sqlcipher-sqlcipher-355d4db'
+$signal = Join-Path $sources 'signalapp-libsignal-68ba4f5'
 if (-not (Test-Path -LiteralPath (Join-Path $openssl 'Configure')) -or
     -not (Test-Path -LiteralPath (Join-Path $sqlcipher 'Makefile.msc'))) {
   throw 'Pinned source archive layout differs from the qualified tree'
 }
+Assert-SameBytes (Join-Path $openssl 'LICENSE.txt') (Join-Path $root 'licenses/OpenSSL.APACHE2.txt')
+Assert-SameBytes (Join-Path $sqlcipher 'LICENSE.txt') (Join-Path $root 'licenses/SQLCipher.BSD.txt')
+Assert-SameBytes (Join-Path $signal 'LICENSE') (Join-Path $root 'licenses/signalapp__libsignal-client.txt')
+Assert-SameBytes (Join-Path $root 'node_modules/@signalapp/libsignal-client/dist/acknowledgments.md') `
+  (Join-Path $root 'licenses/libsignal-client-acknowledgments.md')
+$lock = Get-Content (Join-Path $root 'package-lock.json') -Raw | ConvertFrom-Json -AsHashtable
+$signalIntegrity = @{
+  'libsignal-client' = 'sha512-MMpZQi0shs7xEdMOgFjyJDDJZKxilE5S27RdRbT0QCxstbgScLj3l4k4bTFB+u3JKwLH/MI949DV7MyWP2TiYQ=='
+  'libsignal-client-win32' = 'sha512-NiT+b41kBb7D8V/mRWaoKD+KZk8MSdE7Lt16ovWs16//Xmv2C8kJbRig3yaCfj2qar/PzE+UEnYUpBzHCu+Saw=='
+}
+foreach ($name in @('libsignal-client', 'libsignal-client-win32')) {
+  $record = $lock.packages["node_modules/@signalapp/$name"]
+  $manifest = Get-Content (Join-Path $root "node_modules/@signalapp/$name/package.json") -Raw | ConvertFrom-Json
+  if ($record.version -ne '0.108.7' -or $manifest.version -ne $record.version -or
+      $manifest.name -ne "@signalapp/$name" -or $manifest.license -ne 'AGPL-3.0-only' -or
+      $record.integrity -ne $signalIntegrity[$name] -or $record.dev -ne $true -or
+      $record.license -ne 'AGPL-3.0-only' -or
+      $record.resolved -ne "https://registry.npmjs.org/@signalapp/$name/-/$name-0.108.7.tgz") {
+    throw "Pinned libsignal npm package differs from reviewed source: $name"
+  }
+}
+Write-Output 'Verified pinned Friends source archives, npm manifests and retained notices'
+if ($VerifySourcesOnly) { return }
 
 $install = Join-Path $work 'openssl-install'
 Push-Location $openssl
