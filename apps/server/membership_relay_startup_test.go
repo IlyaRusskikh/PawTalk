@@ -49,28 +49,59 @@ func TestClosedOnlyV3DiagnosticUsesAuthenticatedCapability(t *testing.T) {
 			"mac": hex.EncodeToString(mac)})
 	}
 	if err := verifyStandaloneRelayAuthorityDiagnosticV3(t.Context(), fixture.store, binding, secret,
-		clock, exchange, observe); err != nil || legacyCalls != 0 {
-		t.Fatalf("v3 closed-only proof = %v; legacy calls = %d", err, legacyCalls)
+		clock, exchange, observe); err != nil || legacyCalls != 1 {
+		t.Fatalf("v3 closed-only proof = %v; v2 probes = %d", err, legacyCalls)
 	}
 	expectRelayAuthorityCurrent(t, fixture, authority, head, nil)
 	expectRelayAuthorityGrantCount(t, fixture, 0)
 	digest = strings.Repeat("f", 64)
 	if err := verifyStandaloneRelayAuthorityDiagnosticV3(t.Context(), fixture.store, binding, secret,
-		clock, exchange, observe); err == nil || legacyCalls != 0 {
+		clock, exchange, observe); err == nil || legacyCalls != 2 {
 		t.Fatal("accepted signed digest for another SQL policy or fell back to v2")
+	}
+	if err := verifyStandaloneRelayAuthorityDiagnosticV3(t.Context(), fixture.store, binding, secret,
+		clock, func(context.Context, []byte) ([]byte, error) {
+			return []byte(`{"version":1,"status":"available","policyDigest":"broken","mac":"bad"}`), nil
+		}, observe); err == nil || legacyCalls != 3 {
+		t.Fatal("accepted malformed v3 capability or retried v2 after v3 failure")
+	}
+	validDigest := strings.Repeat("a", 64)
+	for _, variant := range []struct {
+		name     string
+		exchange exchangeRelayDenyPolicy
+	}{
+		{"invalid MAC", func(context.Context, []byte) ([]byte, error) {
+			return json.Marshal(map[string]any{"version": 1, "status": "available", "policyDigest": validDigest,
+				"mac": strings.Repeat("0", 64)})
+		}},
+		{"timeout", func(context.Context, []byte) ([]byte, error) {
+			return nil, context.DeadlineExceeded
+		}},
+	} {
+		t.Run(variant.name, func(t *testing.T) {
+			before := legacyCalls
+			if err := verifyStandaloneRelayAuthorityDiagnosticV3(t.Context(), fixture.store, binding, secret,
+				clock, variant.exchange, observe); err == nil || legacyCalls != before+1 {
+				t.Fatalf("v3 %s accepted or retried v2: %v, v2 probes %d", variant.name, err, legacyCalls-before)
+			}
+		})
 	}
 }
 
-func TestClosedOnlyV2DiagnosticFallsBackAfterUnavailableDiscovery(t *testing.T) {
+func TestClosedOnlyV2DiagnosticUsesAuthenticatedLegacyObservation(t *testing.T) {
 	fixture := newRelayRosterTestFixture(t)
 	authority := relayAuthorityDatabase{db: fixture.store.db, scope: fixture.scope, maxRows: 16}
 	head := testRelayAuthorityGenesis(t, fixture, authority)
 	binding := testRelayStartupBinding(fixture)
 	secret := [32]byte{4, 5}
 	called := 0
+	v3Called := false
 	err := verifyStandaloneRelayAuthorityDiagnosticV3(t.Context(), fixture.store, binding, secret,
 		func() time.Time { return fixture.now },
-		func(context.Context, []byte) ([]byte, error) { return nil, errRelayDenyPolicyWire },
+		func(context.Context, []byte) ([]byte, error) {
+			v3Called = true
+			return nil, errRelayDenyPolicyWire
+		},
 		func(_ context.Context, request relayHostObservationRequest) (relayHostObservationResponse, error) {
 			called++
 			if request.Head != head {
@@ -78,8 +109,8 @@ func TestClosedOnlyV2DiagnosticFallsBackAfterUnavailableDiscovery(t *testing.T) 
 			}
 			return validRelayHostTestResponse(t, secret, request), nil
 		})
-	if err != nil || called != 1 {
-		t.Fatalf("v2 fallback = %v, calls %d", err, called)
+	if err != nil || called != 1 || v3Called {
+		t.Fatalf("v2 diagnostic = %v, v2 calls %d, v3 called %v", err, called, v3Called)
 	}
 }
 

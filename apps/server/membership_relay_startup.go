@@ -141,13 +141,17 @@ func verifyStandaloneRelayAuthorityDiagnostic(ctx context.Context, store *member
 // A closed-only installed Server can prove the live F head to a v3 Host
 // without acquiring a Relay owner. The capability is observational: even a
 // matching F and deny-policy digest never grants a mailbox or creates S/C.
-// Only an authenticated "available" reply selects v3. Older Hosts continue
-// through the existing v2 OBSERVE diagnostic.
+// An authenticated v2 OBSERVE is the only legacy discriminator. A v3 Host
+// rejects it, after which an authenticated "available" v3 response is
+// required; malformed or unauthenticated v3 replies never fall back to v2.
 func verifyStandaloneRelayAuthorityDiagnosticV3(ctx context.Context, store *membershipStore, binding relayHostBinding,
 	secret [32]byte, clock func() time.Time, exchange exchangeRelayDenyPolicy,
 	observe exchangeRelayHostObservation) error {
 	if store == nil || !binding.valid() || clock == nil {
 		return errRelayHostObservationDenied
+	}
+	if err := verifyStandaloneRelayAuthorityDiagnostic(ctx, store, binding, secret, clock, observe); err == nil {
+		return nil
 	}
 	authority := startupRelayAuthority(store, binding)
 	head, err := authority.readStartupHead(ctx)
@@ -156,7 +160,7 @@ func verifyStandaloneRelayAuthorityDiagnosticV3(ctx context.Context, store *memb
 	}
 	capability, err := queryRelayDenyPolicyCapability(ctx, binding, head, secret, clock, exchange)
 	if err != nil || !capability.Available {
-		return verifyStandaloneRelayAuthorityDiagnostic(ctx, store, binding, secret, clock, observe)
+		return errRelayHostObservationDenied
 	}
 	tx, err := authority.db.BeginTx(ctx, nil)
 	if err != nil {
