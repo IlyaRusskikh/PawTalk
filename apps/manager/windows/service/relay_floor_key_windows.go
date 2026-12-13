@@ -1,0 +1,155 @@
+//go:build windows
+
+package main
+
+import (
+	"encoding/binary"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"golang.org/x/sys/windows"
+)
+
+// Read-only EAR-25 prerequisite. Provisioning this key requires a separately
+// qualified first-activation witness and has no production entry point yet.
+// In particular, a missing key must never be replaced during normal startup.
+const windowsRelayFloorKeyDirectory = "relay-host-authority"
+const windowsRelayFloorKeyFilename = "lineage-key.v1"
+const windowsRelayFloorKeyMagic = "PTRLYHK1"
+const windowsRelayFloorKeyMaxBlob = 2048
+
+var errWindowsRelayFloorKey = errors.New("Windows Relay Host lineage key is unavailable")
+
+// The production reader is restricted to the installed protected control
+// tree and LocalSystem. Admin-run test fixtures use the private owner-scoped
+// primitive below; neither API creates a key, directory, or activation marker.
+func readWindowsRelayFloorHostKey(dir *windowsRelayFloorDirectory) ([32]byte, error) {
+	denied := [32]byte{}
+	if dir == nil || !strings.EqualFold(filepath.Base(dir.path), "pawtalk-manager") ||
+		!strings.EqualFold(filepath.Base(filepath.Dir(dir.path)), "lib") ||
+		!strings.EqualFold(filepath.Base(filepath.Dir(filepath.Dir(dir.path))), "var") ||
+		!windowsRelayFloorControlSecurity(dir.handle) {
+		return denied, errWindowsRelayFloorKey
+	}
+	system, err := windows.CreateWellKnownSid(windows.WinLocalSystemSid)
+	if err != nil {
+		return denied, errWindowsRelayFloorKey
+	}
+	return readWindowsRelayFloorHostKeyForOwner(dir, system)
+}
+
+func windowsRelayFloorKeySecurity(handle windows.Handle, owner *windows.SID, directory bool) bool {
+	if handle == 0 || owner == nil || !owner.IsValid() {
+		return false
+	}
+	security, err := windows.GetSecurityInfo(handle, windows.SE_FILE_OBJECT,
+		windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
+	if err != nil {
+		return false
+	}
+	actual, _, err := security.Owner()
+	if err != nil || actual == nil || !actual.Equals(owner) {
+		return false
+	}
+	dacl := windowsRelayParkDACL(security, 1)
+	if dacl == nil {
+		return false
+	}
+	flags := byte(0)
+	if directory {
+		flags = windows.CONTAINER_INHERIT_ACE | windows.OBJECT_INHERIT_ACE
+	}
+	ace, sid := readWindowsRelayParkACE(dacl, 0, flags)
+	return ace != nil && sid != nil && sid.Equals(owner) &&
+		(ace.Mask == windowsRelayFileAllAccess || ace.Mask == windows.GENERIC_ALL)
+}
+
+func readWindowsRelayFloorHostKeyForOwner(dir *windowsRelayFloorDirectory, owner *windows.SID) ([32]byte, error) {
+	denied := [32]byte{}
+	if dir == nil || dir.handle == 0 || dir.lock == 0 || dir.verify == nil || owner == nil || !owner.IsValid() ||
+		!dir.verify(dir.handle) {
+		return denied, errWindowsRelayFloorKey
+	}
+	current, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil || !current.User.Sid.Equals(owner) {
+		return denied, errWindowsRelayFloorKey
+	}
+	keyDirectory := filepath.Join(dir.path, windowsRelayFloorKeyDirectory)
+	folder, err := openWindowsRelayRetirementChild(dir.handle, windowsRelayFloorKeyDirectory, true,
+		windows.GENERIC_READ|windows.READ_CONTROL, windows.FILE_SHARE_READ, windows.FILE_OPEN, nil)
+	if err != nil {
+		return denied, errWindowsRelayFloorKey
+	}
+	defer windows.CloseHandle(folder)
+	if _, exact := windowsRelayFinalLaunchPath(folder, keyDirectory, true); !exact ||
+		!windowsRelayFloorKeySecurity(folder, owner, true) {
+		return denied, errWindowsRelayFloorKey
+	}
+	if _, err := windowsRelayRetirementObject(folder, true); err != nil {
+		return denied, errWindowsRelayFloorKey
+	}
+	keyPath := filepath.Join(keyDirectory, windowsRelayFloorKeyFilename)
+	handle, err := openWindowsRelayRetirementChild(folder, windowsRelayFloorKeyFilename, false,
+		windows.GENERIC_READ|windows.READ_CONTROL, windows.FILE_SHARE_READ, windows.FILE_OPEN, nil)
+	if err != nil {
+		return denied, errWindowsRelayFloorKey
+	}
+	if _, exact := windowsRelayFinalLaunchPath(handle, keyPath, false); !exact ||
+		!windowsRelayFloorKeySecurity(handle, owner, false) {
+		windows.CloseHandle(handle)
+		return denied, errWindowsRelayFloorKey
+	}
+	if _, err := windowsRelayRetirementObject(handle, false); err != nil {
+		windows.CloseHandle(handle)
+		return denied, errWindowsRelayFloorKey
+	}
+	file := os.NewFile(uintptr(handle), keyPath)
+	wire, readErr := io.ReadAll(io.LimitReader(file, int64(len(windowsRelayFloorKeyMagic)+2+windowsRelayFloorKeyMaxBlob+1)))
+	closeErr := file.Close()
+	if readErr != nil || closeErr != nil || len(wire) < len(windowsRelayFloorKeyMagic)+3 ||
+		len(wire) > len(windowsRelayFloorKeyMagic)+2+windowsRelayFloorKeyMaxBlob ||
+		string(wire[:len(windowsRelayFloorKeyMagic)]) != windowsRelayFloorKeyMagic {
+		return denied, errWindowsRelayFloorKey
+	}
+	length := int(binary.BigEndian.Uint16(wire[len(windowsRelayFloorKeyMagic):]))
+	if length == 0 || length != len(wire)-len(windowsRelayFloorKeyMagic)-2 {
+		return denied, errWindowsRelayFloorKey
+	}
+	key, err := credentialBytes(wire[len(windowsRelayFloorKeyMagic)+2:], true)
+	if err != nil || len(key) != len(denied) {
+		clear(key)
+		return denied, errWindowsRelayFloorKey
+	}
+	copy(denied[:], key)
+	clear(key)
+	if denied == [32]byte{} {
+		return [32]byte{}, errWindowsRelayFloorKey
+	}
+	return denied, nil
+}
+
+// These are the only native Host operations this read-only key adapter can
+// currently qualify. The transition still validates its own narrow business
+// rule and writes INTENT, F CAS, then APPLIED; no arbitrary after-F is accepted.
+// No production command invokes either operation before first activation and
+// old-Manager compatibility have been independently qualified.
+func (dir *windowsRelayFloorDirectory) readHostVerifiedSnapshot() (windowsRelayFloorSnapshot, error) {
+	key, err := readWindowsRelayFloorHostKey(dir)
+	if err != nil {
+		return windowsRelayFloorSnapshot{}, err
+	}
+	defer clear(key[:])
+	return dir.readVerifiedSnapshot(key)
+}
+
+func (dir *windowsRelayFloorDirectory) promoteHostProtocol(project, operation string, target int) error {
+	key, err := readWindowsRelayFloorHostKey(dir)
+	if err != nil {
+		return err
+	}
+	defer clear(key[:])
+	return dir.promoteProtocol(project, operation, target, key)
+}
