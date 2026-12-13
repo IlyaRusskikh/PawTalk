@@ -100,6 +100,24 @@ async function fetchBundle() {
   return records[0].bundle;
 }
 
+function assertVerifiedSignalAttestation(verified) {
+  assert.equal(verified?.length, 1, 'Signal attestation verification is ambiguous');
+  const result = verified[0].verificationResult;
+  const certificate = result?.signature?.certificate;
+  // The run in the workflow-controlled statement is not sufficient on its
+  // own. Pin the run encoded in the verified GitHub OIDC certificate too.
+  assert.equal(certificate?.runInvocationURI, sourceRun, 'Signal certificate run differs');
+  const statement = result?.statement;
+  assert.equal(statement?.predicateType, 'https://slsa.dev/provenance/v1');
+  assert.deepEqual(statement.subject, [{ name: '@signalapp+libsignal-client.node',
+    digest: { sha256: binarySha256 } }]);
+  assert.equal(statement.predicate?.runDetails?.metadata?.invocationId, sourceRun);
+  assert.deepEqual(statement.predicate?.buildDefinition?.resolvedDependencies, [{
+    uri: `git+https://github.com/signalapp/libsignal@${sourceRef}`,
+    digest: { gitCommit: sourceCommit },
+  }]);
+}
+
 async function verify(binary) {
   assert.ok(path.isAbsolute(binary), 'Use the absolute pinned Signal prebuild path');
   const bytes = await readFile(binary);
@@ -118,17 +136,7 @@ async function verify(binary) {
       env: { ...process.env, GH_CONFIG_DIR: directory, GH_HOST: 'github.com' } });
     if (result.error) throw result.error;
     assert.equal(result.status, 0, `Signal release attestation failed: ${result.stderr}`);
-    const verified = JSON.parse(result.stdout);
-    assert.equal(verified.length, 1, 'Signal attestation verification is ambiguous');
-    const statement = verified[0].verificationResult?.statement;
-    assert.equal(statement?.predicateType, 'https://slsa.dev/provenance/v1');
-    assert.deepEqual(statement.subject, [{ name: '@signalapp+libsignal-client.node',
-      digest: { sha256: binarySha256 } }]);
-    assert.equal(statement.predicate?.runDetails?.metadata?.invocationId, sourceRun);
-    assert.deepEqual(statement.predicate?.buildDefinition?.resolvedDependencies, [{
-      uri: `git+https://github.com/signalapp/libsignal@${sourceRef}`,
-      digest: { gitCommit: sourceCommit },
-    }]);
+    assertVerifiedSignalAttestation(JSON.parse(result.stdout));
     console.log(JSON.stringify({ result: 'FRIENDS_SIGNAL_ATTESTED_PREBUILD_PASS', binarySha256,
       signer, sourceCommit, sourceRun, ...inventory }));
   } finally {
@@ -142,4 +150,4 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   await verify(process.argv[2]);
 }
 
-export { inspectPEImports, verify };
+export { assertVerifiedSignalAttestation, inspectPEImports, verify };
