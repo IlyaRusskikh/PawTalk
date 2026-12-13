@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { friendsStockProbeEnv } from './friends-stock-probe-env.mjs';
+import { requireInstalledMainForeground } from './friends-stock-main-foreground.mjs';
 
 // Hosted, unpublished installer QA: exercise the installed Main/preload IPC,
 // not just isolated native imports. All profile data is synthetic and remains
@@ -77,9 +78,8 @@ try {
     else request.resolve(message.result);
   });
   await until('typeof window.desktop?.capabilities === "function"', 'Community preload');
-  await rpc('Page.bringToFront');
-  await evaluate('window.focus()');
-  await until('document.visibilityState === "visible" && document.hasFocus()', 'visible Friends foreground');
+  await evaluate('window.__friendsStockFocusEvents = []; window.desktop.onWindowActive(active => ' +
+    'window.__friendsStockFocusEvents.push(active)); true');
   const capabilities = await evaluate('window.desktop.capabilities()');
   assert.equal(capabilities.packaged, true);
   await until('window.desktop.getFriendsIdentity().then(()=>true,()=>false)', 'Friends staged IPC');
@@ -92,11 +92,35 @@ try {
     const state = await evaluate('window.desktop.getFriendsSystemAccess()').catch(() => 'unavailable');
     throw new Error(`${error.message}: ${state}`);
   }
+  try {
+    await requireInstalledMainForeground({
+      bringToFront: () => rpc('Page.bringToFront'),
+      focusDocument: () => evaluate('window.focus()'),
+      documentFocused: () => evaluate('document.visibilityState === "visible" && document.hasFocus()'),
+      windowActive: () => evaluate('window.desktop.windowActive()'),
+      activateWindow() {
+        // AppActivate targets the actual installed Main process. The renderer's
+        // document.hasFocus() alone cannot satisfy Main's foreground gate.
+        const command = `$shell = New-Object -ComObject WScript.Shell; if (-not $shell.AppActivate(${child.pid})) { exit 1 }`;
+        const result = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', command],
+          { windowsHide: true, encoding: 'utf8', timeout: 10_000 });
+        if (result.error) throw result.error;
+        assert.equal(result.status, 0, `Could not activate installed Client window: ${result.stderr}`);
+      },
+    });
+  } catch (error) {
+    const state = await evaluate('(async () => ({ nativeActive: await window.desktop.windowActive(), ' +
+      'documentVisible: document.visibilityState, documentFocused: document.hasFocus(), ' +
+      'focusEvents: window.__friendsStockFocusEvents }))()').catch(() => null);
+    throw new Error(`${error.message}: ${JSON.stringify(state)}`);
+  }
   const preview = await evaluate(`window.desktop.friendsFirstDeviceSetupPreview(${JSON.stringify(created.profileId)})`);
   const foreground = await evaluate('({ visible: document.visibilityState, focused: document.hasFocus() })');
+  const nativeActive = await evaluate('window.desktop.windowActive()');
+  const focusEvents = await evaluate('window.__friendsStockFocusEvents');
   const access = await evaluate('window.desktop.getFriendsSystemAccess()');
   assert.equal(preview.status, 'setup-required',
-    `installed Main first-device preview did not become ready: ${JSON.stringify({ access, foreground })}`);
+    `installed Main first-device preview did not become ready: ${JSON.stringify({ access, foreground, nativeActive, focusEvents })}`);
   assert.match(preview.token ?? '', /^[a-f0-9]{32}$/u);
   console.log(JSON.stringify({ result: 'FRIENDS_STOCK_INSTALLED_MAIN_PASS',
     communityPreload: true, friendsIdentity: true, stockPolicy: true }));
