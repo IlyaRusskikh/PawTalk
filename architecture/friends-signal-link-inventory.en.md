@@ -12,12 +12,24 @@ Rust 1.98.1, and the attested npm Windows x64 `.node` SHA-256
 `674b1d4c9b8c2b89d6fe4d0d59be520c37145e99421be10b7ada070b5fd728b3`.
 It fetches the source, verifies the published byte and upstream attestation,
 records the locked `libsignal-node` Windows feature tree, then independently
-builds the crate with the source build script's release profile and Windows
-flags plus MSVC `/MAP` and `/VERBOSE:LIB`. The downloaded source archive is
+builds the crate with the source build script's release profile and core Windows
+flags plus MSVC `/MAP` and `/VERBOSE:LIB`. It extracts and hashes the exact
+upstream `node/build_node_bridge.py` and `bin/build_helpers.py` but does not
+execute them: the upstream script prints its complete environment. This
+experiment omits the upstream path-remapping flags produced by
+`rust_paths_to_remap()` and uses Cargo's standard `CARGO_TARGET_DIR`; the
+Windows runner's MSVC, NASM and protoc versions are recorded, not pinned to
+Signal's original run. These differences prevent claiming an exact rebuild
+from matching source and flags alone. The downloaded source archive is
 extracted without three test-only symlinks unsupported by Windows tar; a build
 requiring them must fail. The evidence artifact contains the full linker log,
 final map, tool versions, PE dependencies, hashes, and an explicit byte-match
 result. Source and build output are not committed or included in the Client.
+The capture kills the command tree if a log exceeds its byte limit: 32 MiB for
+the link log, 8 MiB each for fetch and the two Cargo trees, and 1 MiB for each
+tool/version or PE report. A map over 32 MiB is rejected before upload. Thus
+the evidence artifact is bounded to about 94 MiB; overflow fails the job and
+preserves only the bounded diagnostic output.
 
 `Cargo.lock` contains 613 packages for the whole upstream workspace (571
 registry, four Git, 38 workspace/other), so listing it is not a linked-binary
