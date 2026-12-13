@@ -56,7 +56,7 @@ if (-not (Test-Path -LiteralPath (Join-Path $source 'rust/bridge/node/Cargo.toml
   throw 'Pinned libsignal source layout or toolchain differs'
 }
 $lockHash = (Get-FileHash -LiteralPath (Join-Path $source 'Cargo.lock') -Algorithm SHA256).Hash.ToLowerInvariant()
-if ($lockHash -ne '35f478680160a77797766dc60c1c277ab4b1e959014a6e3774503e936c4bff63') {
+if ($lockHash -ne 'd8ce6f809ccfb56129c53311284904eacf1d56ba391492c21db26e99428c8326') {
   throw 'Pinned libsignal Cargo.lock differs'
 }
 $buildScriptHash = (Get-FileHash -LiteralPath (Join-Path $source 'node/build_node_bridge.py') -Algorithm SHA256).Hash.ToLowerInvariant()

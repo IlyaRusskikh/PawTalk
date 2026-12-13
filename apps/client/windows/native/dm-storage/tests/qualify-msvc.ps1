@@ -47,7 +47,10 @@ $sources = Join-Path $work 'sources'
 New-Item -ItemType Directory -Force -Path $sources | Out-Null
 Invoke-Checked tar.exe @('-xzf', $opensslArchive, '-C', $sources)
 Invoke-Checked tar.exe @('-xzf', $sqlcipherArchive, '-C', $sources)
-Invoke-Checked tar.exe @('-xzf', $signalArchive, '-C', $sources, 'signalapp-libsignal-68ba4f5/LICENSE')
+Invoke-Checked tar.exe @('-xzf', $signalArchive, '-C', $sources,
+  'signalapp-libsignal-68ba4f5/LICENSE', 'signalapp-libsignal-68ba4f5/Cargo.lock',
+  'signalapp-libsignal-68ba4f5/node/build_node_bridge.py',
+  'signalapp-libsignal-68ba4f5/bin/build_helpers.py')
 $openssl = Join-Path $sources 'openssl-3.5.9'
 $sqlcipher = Join-Path $sources 'sqlcipher-sqlcipher-355d4db'
 $signal = Join-Path $sources 'signalapp-libsignal-68ba4f5'
@@ -58,6 +61,15 @@ if (-not (Test-Path -LiteralPath (Join-Path $openssl 'Configure')) -or
 Assert-SameBytes (Join-Path $openssl 'LICENSE.txt') (Join-Path $root 'licenses/OpenSSL.APACHE2.txt')
 Assert-SameBytes (Join-Path $sqlcipher 'LICENSE.txt') (Join-Path $root 'licenses/SQLCipher.BSD.txt')
 Assert-SameBytes (Join-Path $signal 'LICENSE') (Join-Path $root 'licenses/signalapp__libsignal-client.txt')
+$signalSourceDigests = @{
+  'Cargo.lock' = 'd8ce6f809ccfb56129c53311284904eacf1d56ba391492c21db26e99428c8326'
+  'node/build_node_bridge.py' = 'd27016ff838ed6e752cc1a7e4deea9b52d5efb837caa8ed399e1a5e7b50e706d'
+  'bin/build_helpers.py' = '0818b7121240dcc6b29178c43cbf4019670bfba322e1fdaf855287da1d24f334'
+}
+foreach ($entry in $signalSourceDigests.GetEnumerator()) {
+  $actual = (Get-FileHash -LiteralPath (Join-Path $signal $entry.Key) -Algorithm SHA256).Hash.ToLowerInvariant()
+  if ($actual -ne $entry.Value) { throw "Pinned libsignal source file differs: $($entry.Key)" }
+}
 Assert-SameBytes (Join-Path $root 'node_modules/@signalapp/libsignal-client/dist/acknowledgments.md') `
   (Join-Path $root 'licenses/libsignal-client-acknowledgments.md')
 $lock = Get-Content (Join-Path $root 'package-lock.json') -Raw | ConvertFrom-Json -AsHashtable
