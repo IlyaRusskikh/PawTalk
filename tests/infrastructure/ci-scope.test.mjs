@@ -67,6 +67,16 @@ test('EAR-17 installed quick-reply QA is an explicit noninteractive manual Clien
   assert.equal(step.env.PAWTALK_EAR17_INTERACTIVE, '0');
 });
 
+test('EAR-23 stock Linux Compose recovery is an explicit Manager manual opt-in', () => {
+  assert.equal(check.on.workflow_dispatch.inputs.ear23_compose_qa.type, 'boolean');
+  assert.equal(check.on.workflow_dispatch.inputs.ear23_compose_qa.default, false);
+  assert.equal(check.on.workflow_call.inputs.ear23_compose_qa, undefined);
+  const step = check.jobs.server.steps.find(step => step.name === 'Verify EAR-23 Community-only recovery with stock Linux Compose');
+  assert.ok(step);
+  assert.equal(step.if, "github.event_name == 'workflow_dispatch' && inputs.ear23_compose_qa && steps.scope.outputs.host == 'true' && matrix.runner == 'ubuntu-24.04'");
+  assert.match(step.run, /compose_integration\.py --ear23-community-only/);
+});
+
 test('Windows Client and Manager run independently after Server packaging and gate both required checks', () => {
   assert.equal(serverWindows.needs, undefined);
   for (const job of [clientWindows, managerWindows]) assert.equal(job.needs, 'windows-server');
