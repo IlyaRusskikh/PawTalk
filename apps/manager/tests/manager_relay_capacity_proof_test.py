@@ -17,7 +17,7 @@ from pawtalk_manager.relay_capacity_proof import make_capacity_proof
 from pawtalk_manager.relay_capacity_records import ZERO_DIGEST, canonical_bytes, make_policy, head_digest
 from pawtalk_manager.relay_capacity_store import CapacityQuarantined, CapacityStore
 from pawtalk_manager.relay_capacity_wire import (CapacityWireError, NeutralCapacityWire,
-    REQUEST_DOMAIN, QUALIFIED_REQUEST_DOMAIN, _signed, command_digest)
+    REQUEST_DOMAIN, QUALIFIED_REQUEST_DOMAIN, BOOTSTRAP_REQUEST_DOMAIN, _signed, command_digest)
 from pawtalk_manager.relay_authority_lineage import AuthorityLineage
 from pawtalk_manager.config import lock
 
@@ -192,6 +192,55 @@ class CapacityProofTest(unittest.TestCase):
         self.assertIsNone(cache.snapshot(RUNTIME, SESSION, peer)['s'])
         with self.assertRaises(CapacityWireError):
             channel.exchange(request, peer)
+
+    def test_separate_bootstrap_proof_stays_closed_until_fresh_confirmation(self):
+        self.issue()
+        peer = (1234, 65532, 65532)
+        cache = CapacityObservationCache(lambda: {name: CONTEXT[name] for name in
+            ('hostAuthorityID', 'authorityEpoch', 'relayID', 'relayGeneration')})
+        channel = NeutralCapacityWire(KEY,
+            lambda runtime, session, actual: (runtime, session, actual) == (RUNTIME, SESSION, peer),
+            lambda _: True, lambda command, nonce, actual, predicates: make_capacity_proof(
+                self.store, self.anchors, self.floor, PROJECT, command, nonce, actual,
+                lambda _c, _p: True, predicates[0],
+                lambda: {'hostAuthorityID': CONTEXT['hostAuthorityID'],
+                         'authorityEpoch': CONTEXT['authorityEpoch']}, self.commands,
+                predicates[1], predicates[2], clock_ms=lambda: 12000),
+            observation_cache=cache)
+        channel.publish(self.command)
+        ordinary = self.observed_request(channel, '1' * 64, peer)
+        with self.assertRaisesRegex(CapacityWireError, 'projection is not witnessed'):
+            channel.exchange(ordinary, peer)
+        request = self.observed_request(channel, '2' * 64, peer)
+        request = _signed(dict({name: value for name, value in request.items() if name != 'mac'},
+                               kind='BOOTSTRAP_CAPACITY'), KEY, BOOTSTRAP_REQUEST_DOMAIN)
+        wrong_domain = _signed({name: value for name, value in request.items() if name != 'mac'},
+                               KEY, QUALIFIED_REQUEST_DOMAIN)
+        with self.assertRaisesRegex(CapacityWireError, 'authentication failed'):
+            channel.exchange(wrong_domain, peer)
+        proof = channel.exchange(request, peer)
+        self.assertEqual(proof['kind'], 'PROOF')
+        self.assertEqual(self.commands.read()[-1]['phase'], 'OPEN_INTENT')
+        with self.assertRaises(CapacityWireError):
+            channel.exchange(request, peer)
+        # A committed first S/C is not itself an OPEN authorization. The Host
+        # must observe it and durably append OPEN_CONFIRMED first.
+        state = self.store.read()
+        policy, head = state['policy'], state['head']
+        self.server_s = {'schemaVersion': '1', 'hostAuthorityID': policy['hostAuthorityID'],
+            'authorityEpoch': policy['authorityEpoch'], 'relayID': policy['relayID'],
+            'relayGeneration': policy['relayGeneration'], 'capacityRevision': policy['capacityRevision'],
+            'policyDigest': policy['policyDigest'], 'capacityHeadDigest': head_digest(head)}
+        self.server_c = (self.command['commandRevision'], command_digest(self.command))
+        with self.assertRaises(CapacityQuarantined):
+            channel.exchange(self.observed_request(channel, '3' * 64, peer), peer)
+        filled = self.observed_request(channel, '4' * 64, peer)
+        filled = _signed(dict({name: value for name, value in filled.items() if name != 'mac'},
+                              kind='BOOTSTRAP_CAPACITY'), KEY, BOOTSTRAP_REQUEST_DOMAIN)
+        with self.assertRaisesRegex(CapacityWireError, 'first absent Server projection'):
+            channel.exchange(filled, peer)
+        self.confirm()
+        self.assertEqual(channel.exchange(self.observed_request(channel, '5' * 64, peer), peer)['kind'], 'PROOF')
 
     def test_first_genesis_rejects_filled_unwitnessed_server_projection(self):
         self.issue()

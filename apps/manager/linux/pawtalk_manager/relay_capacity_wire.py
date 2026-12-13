@@ -29,6 +29,7 @@ REQUEST_DOMAIN = 'pawtalk/relay-capacity/control-request/v1'
 RESPONSE_DOMAIN = 'pawtalk/relay-capacity/control-response/v1'
 OBSERVATION_REQUEST_DOMAIN = 'pawtalk/relay-capacity/observation-request/v1'
 QUALIFIED_REQUEST_DOMAIN = 'pawtalk/relay-capacity/qualified-request/v1'
+BOOTSTRAP_REQUEST_DOMAIN = 'pawtalk/relay-capacity/bootstrap-request/v1'
 SERVER_MOUNT = '/run/pawtalk/relay-capacity'
 MAX_FRAME = 4096
 MAX_COMMAND = 4096
@@ -106,7 +107,7 @@ def _decode_nullable_observation(raw):
     except (UnicodeError, json.JSONDecodeError, TypeError) as error:
         raise CapacityWireError('Invalid observation JSON') from error
     _check_exact(value, _OBSERVATION_REQUEST_KEYS)
-    if value['kind'] not in ('OBSERVE', 'GET_CAPACITY'):
+    if value['kind'] not in ('OBSERVE', 'GET_CAPACITY', 'BOOTSTRAP_CAPACITY'):
         raise CapacityWireError('Nullable values are restricted to observed requests')
     observed = value['observation']
     _check_exact(observed, {'scope', 'f', 's', 'c'})
@@ -263,12 +264,13 @@ class NeutralCapacityWire:
         kind = request.get('kind')
         _verify_signed(request, self.key,
             OBSERVATION_REQUEST_DOMAIN if kind == 'OBSERVE' else
+            BOOTSTRAP_REQUEST_DOMAIN if kind == 'BOOTSTRAP_CAPACITY' else
             QUALIFIED_REQUEST_DOMAIN if kind == 'GET_CAPACITY' else REQUEST_DOMAIN,
             _OBSERVATION_REQUEST_KEYS if kind == 'OBSERVE' else
-            _QUALIFIED_REQUEST_KEYS if kind == 'GET_CAPACITY' else _REQUEST_KEYS)
+            _QUALIFIED_REQUEST_KEYS if kind in ('GET_CAPACITY', 'BOOTSTRAP_CAPACITY') else _REQUEST_KEYS)
         if observation_kind:
             return self._exchange_observation(request, peer)
-        if request['wireVersion'] != '1' or request['kind'] not in ('POLL', 'DRAINED', 'GET_CAPACITY'):
+        if request['wireVersion'] != '1' or request['kind'] not in ('POLL', 'DRAINED', 'GET_CAPACITY', 'BOOTSTRAP_CAPACITY'):
             raise CapacityWireError('Invalid capacity request kind')
         runtime = hex_id(request['runtimeInstanceID'])
         nonce = hex_id(request['requestNonce'])
@@ -282,7 +284,7 @@ class NeutralCapacityWire:
                 and self.authorize_open(observed) is not True):
             raise CapacityWireError('Current Host capacity authority is unavailable')
         proof = None
-        if request['kind'] == 'GET_CAPACITY':
+        if request['kind'] in ('GET_CAPACITY', 'BOOTSTRAP_CAPACITY'):
             if (self.proof_provider is None or self.observation_cache is None
                     or observed is None or observed['desiredState'] != 'OPEN'
                     or observed['runtimeInstanceID'] != runtime or request['state'] != 'OPEN'
@@ -301,10 +303,14 @@ class NeutralCapacityWire:
             checked, expiry = self.observation_cache.consume(runtime,
                 request['sessionNonce'], peer, request['observationNonce'],
                 request['observation'])
-            if checked['s'] is None or checked['c'] is None:
-                # First S genesis needs a separate durable Host witness. A
-                # diagnostic OBSERVE may report absence; GET cannot mint a
-                # capacity proof from that absence.
+            if request['kind'] == 'BOOTSTRAP_CAPACITY':
+                # This distinct authenticated request can witness only the
+                # initial empty S/C. The durable OPEN_INTENT and F/P/M/H checks
+                # remain in proof_provider; this response never opens Relay.
+                if (checked['s'] is not None or checked['c'] is not None
+                        or observed['capacityRevision'] != '1'):
+                    raise CapacityWireError('Bootstrap requires the first absent Server projection')
+            elif checked['s'] is None or checked['c'] is None:
                 raise CapacityWireError('First Server projection is not witnessed')
             # Keep the independent OPEN gate. Its cached view cannot replace
             # the request-local F/S/C predicates used by the locked proof.
@@ -322,7 +328,7 @@ class NeutralCapacityWire:
         with self._condition:
             if self._command is not observed:
                 raise CapacityWireError('Capacity command changed during authorization')
-            if request['kind'] != 'GET_CAPACITY':
+            if request['kind'] not in ('GET_CAPACITY', 'BOOTSTRAP_CAPACITY'):
                 if nonce in self._seen:
                     raise CapacityWireError('Replayed capacity request')
                 self._seen.add(nonce)
@@ -335,7 +341,7 @@ class NeutralCapacityWire:
                         or request['state'] != 'NONE'):
                     raise CapacityWireError('POLL carries an unauthorized command claim')
                 kind = 'COMMAND' if command is not None and command['runtimeInstanceID'] == runtime else 'IDLE'
-            elif request['kind'] == 'GET_CAPACITY':
+            elif request['kind'] in ('GET_CAPACITY', 'BOOTSTRAP_CAPACITY'):
                 if command is not observed:
                     raise CapacityWireError('OPEN command changed during proof construction')
                 kind = 'PROOF'

@@ -71,6 +71,28 @@ func (host *relayCapacityObservedHost) getCapacity(ctx context.Context, command 
 	return host.client.getCapacityWithObservation(ctx, command, localF, priorProjection, clock, nonce, observation)
 }
 
+// bootstrapCapacity obtains an exact one-use Host proof for absent S/C. The
+// caller must still qualify policy and commit the first projection with F in
+// one SQLite transaction; this method never opens the Relay.
+func (host *relayCapacityObservedHost) bootstrapCapacity(ctx context.Context, command *relayCapacityCommand,
+	localF relayHostAuthorityHead, clock func() time.Time) (*relayCapacityProofContent, error) {
+	if host == nil || host.client == nil || host.store == nil || command == nil ||
+		relayCapacityString(command.record, "capacityRevision") != "1" {
+		return nil, errRelayCapacityNeutral
+	}
+	nonce, observation, err := host.client.currentObservation(ctx, host.store, host.scope)
+	if err != nil {
+		return nil, err
+	}
+	f := observation["f"].(map[string]any)
+	if f["revision"] != strconv.FormatInt(localF.Revision, 10) ||
+		f["operation"] != localF.Operation || f["digest"] != localF.Digest ||
+		observation["s"] != nil || observation["c"] != nil {
+		return nil, errRelayCapacityNeutral
+	}
+	return host.client.bootstrapCapacity(ctx, command, localF, clock, nonce, observation)
+}
+
 // readRelayCapacityObservation reads exact F and S/C in one SQLite snapshot.
 // A missing S row is represented explicitly; the Host decides whether its
 // independent journal permits first genesis or requires quarantine.

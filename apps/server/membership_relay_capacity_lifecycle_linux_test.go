@@ -50,6 +50,73 @@ func (host *relayCapacityLifecycleTestHost) getCapacity(_ context.Context, comma
 	return &relayCapacityProofContent{record: proof, limits: proof["limits"].(map[string]any)}, nil
 }
 
+func (host *relayCapacityLifecycleTestHost) bootstrapCapacity(ctx context.Context, command *relayCapacityCommand,
+	localF relayHostAuthorityHead, clock func() time.Time) (*relayCapacityProofContent, error) {
+	return host.getCapacity(ctx, command, localF, nil, clock)
+}
+
+func TestRelayCapacityFirstBootstrapCommitsClosedAndRejectsRetry(t *testing.T) {
+	fixture := newProtectedRelayEnrollmentTestFixture(t)
+	store := fixture.runtime.store
+	for _, setting := range []string{`PRAGMA journal_mode=WAL`, `PRAGMA synchronous=FULL`} {
+		if _, err := store.db.ExecContext(t.Context(), setting); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := store.createRelayCapacityProjectionTable(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	commandRaw, _ := json.Marshal(map[string]any{
+		"wireVersion": "1", "commandRevision": "2", "operationID": strings.Repeat("3", 64),
+		"desiredState": "OPEN", "hostAuthorityID": strings.Repeat("4", 64),
+		"authorityEpoch": strings.Repeat("5", 64), "hostAuthorityHead": fixture.initial.Digest,
+		"relayID": fixture.scope.RelayID, "relayGeneration": fixture.scope.GenerationID,
+		"capacityRevision": "1", "policyDigest": strings.Repeat("6", 64),
+		"runtimeInstanceID": strings.Repeat("7", 64), "sessionNonce": strings.Repeat("8", 64),
+	})
+	command, err := decodeRelayCapacityCommand(commandRaw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	host := &relayCapacityLifecycleTestHost{commands: []*relayCapacityCommand{command, command, command},
+		proof: map[string]any{
+			"hostAuthorityID": command.record["hostAuthorityID"], "authorityEpoch": command.record["authorityEpoch"],
+			"relayID": fixture.scope.RelayID, "relayGeneration": fixture.scope.GenerationID,
+			"capacityRevision": "1", "policyDigest": command.record["policyDigest"],
+			"capacityHeadDigest": strings.Repeat("a", 64),
+			"limits": map[string]any{"maxProfiles": "50", "maxConnections": "25",
+				"maxAttachmentBytes": "2000000000", "maxQueuedBytes": "128000000", "messageTTLMs": "1209600000"},
+		}}
+	lifecycle := newManagedRelayLifecycleHTTP(http.NotFoundHandler())
+	driver := &relayCapacityManagedDriver{host: host, lifecycle: lifecycle, runtime: fixture.runtime,
+		store: store, scope: fixture.scope, clock: time.Now,
+		readF: func(context.Context) (relayHostAuthorityHead, error) { return fixture.initial, nil },
+		qualify: func(context.Context, *relayCapacityCommand, *relayCapacityProofContent, relayHostAuthorityHead) error {
+			return nil
+		},
+		ownerForSnapshot: func(relayCapacitySnapshot) (standaloneRelayOwner, error) {
+			t.Fatal("bootstrap prepared an owner")
+			return nil, nil
+		},
+	}
+	if err := driver.bootstrapInitial(t.Context()); err != nil {
+		t.Fatalf("first bootstrap: %v", err)
+	}
+	stored, err := store.readRelayCapacityProjection(t.Context())
+	if err != nil || stored.revision != 2 || stored.digest != command.digest {
+		t.Fatalf("first S/C not committed exactly: %+v, %v", stored, err)
+	}
+	if lifecycle.active != nil || !lifecycle.managedClosed {
+		t.Fatal("bootstrap opened Relay before Host confirmation")
+	}
+	if err := driver.bootstrapInitial(t.Context()); err == nil {
+		t.Fatal("repeated bootstrap rewrote committed S/C")
+	}
+	if err := driver.step(t.Context()); err == nil || lifecycle.active != nil {
+		t.Fatal("ordinary step opened before separate Host confirmation")
+	}
+}
+
 func (host *relayCapacityLifecycleTestHost) acknowledgeDrained(_ context.Context, command *relayCapacityCommand) error {
 	if relayCapacityString(command.record, "desiredState") != "DRAIN" {
 		return errRelayCapacityLifecycle

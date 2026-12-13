@@ -30,6 +30,7 @@ const (
 	relayCapacityNeutralResponseDomain    = "pawtalk/relay-capacity/control-response/v1"
 	relayCapacityNeutralObservationDomain = "pawtalk/relay-capacity/observation-request/v1"
 	relayCapacityNeutralQualifiedDomain   = "pawtalk/relay-capacity/qualified-request/v1"
+	relayCapacityNeutralBootstrapDomain   = "pawtalk/relay-capacity/bootstrap-request/v1"
 )
 
 var errRelayCapacityNeutral = errors.New("unqualified neutral Relay capacity channel")
@@ -135,7 +136,7 @@ func (client *relayCapacityNeutralClient) getCapacity(ctx context.Context, comma
 	localF relayHostAuthorityHead, priorProjection []byte, clock func() time.Time) (*relayCapacityProofContent, error) {
 	// Kept for isolated proof-codec fixtures. A real Host rejects GET without
 	// one-use observation evidence; managed composition uses observedHost.
-	return client.getCapacityRequest(ctx, command, localF, priorProjection, clock, "", nil)
+	return client.getCapacityRequest(ctx, command, localF, priorProjection, clock, "", nil, false)
 }
 
 func (client *relayCapacityNeutralClient) getCapacityWithObservation(ctx context.Context,
@@ -145,12 +146,26 @@ func (client *relayCapacityNeutralClient) getCapacityWithObservation(ctx context
 		!relayCapacityFields(observation, []string{"scope", "f", "s", "c"}) {
 		return nil, errRelayCapacityNeutral
 	}
-	return client.getCapacityRequest(ctx, command, localF, priorProjection, clock, observationNonce, observation)
+	return client.getCapacityRequest(ctx, command, localF, priorProjection, clock, observationNonce, observation, false)
+}
+
+// bootstrapCapacity requests a Host proof for the single first S/C genesis.
+// It uses a separate MAC domain and cannot be substituted for ordinary GET.
+func (client *relayCapacityNeutralClient) bootstrapCapacity(ctx context.Context,
+	command *relayCapacityCommand, localF relayHostAuthorityHead, clock func() time.Time,
+	observationNonce string, observation map[string]any) (*relayCapacityProofContent, error) {
+	if command == nil || !relayCapacityHex(observationNonce, false) ||
+		!relayCapacityFields(observation, []string{"scope", "f", "s", "c"}) ||
+		observation["s"] != nil || observation["c"] != nil ||
+		relayCapacityString(command.record, "capacityRevision") != "1" {
+		return nil, errRelayCapacityNeutral
+	}
+	return client.getCapacityRequest(ctx, command, localF, nil, clock, observationNonce, observation, true)
 }
 
 func (client *relayCapacityNeutralClient) getCapacityRequest(ctx context.Context, command *relayCapacityCommand,
 	localF relayHostAuthorityHead, priorProjection []byte, clock func() time.Time,
-	observationNonce string, observation map[string]any) (*relayCapacityProofContent, error) {
+	observationNonce string, observation map[string]any, bootstrap bool) (*relayCapacityProofContent, error) {
 	if client == nil || command == nil || clock == nil {
 		return nil, errRelayCapacityNeutral
 	}
@@ -170,10 +185,16 @@ func (client *relayCapacityNeutralClient) getCapacityRequest(ctx context.Context
 		"state": "OPEN",
 	}
 	domain := relayCapacityNeutralRequestDomain
+	if bootstrap {
+		request["kind"] = "BOOTSTRAP_CAPACITY"
+		domain = relayCapacityNeutralBootstrapDomain
+	}
 	if observation != nil {
 		request["observationNonce"] = observationNonce
 		request["observation"] = observation
-		domain = relayCapacityNeutralQualifiedDomain
+		if !bootstrap {
+			domain = relayCapacityNeutralQualifiedDomain
+		}
 	}
 	response, err := client.exchangeDomain(ctx, request, domain)
 	if err != nil || relayCapacityString(response, "kind") != "PROOF" ||

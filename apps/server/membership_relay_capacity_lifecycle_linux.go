@@ -24,6 +24,10 @@ type relayCapacityManagedHost interface {
 	acknowledgeDrained(context.Context, *relayCapacityCommand) error
 }
 
+type relayCapacityBootstrapHost interface {
+	bootstrapCapacity(context.Context, *relayCapacityCommand, relayHostAuthorityHead, func() time.Time) (*relayCapacityProofContent, error)
+}
+
 type relayCapacityManagedDriver struct {
 	host             relayCapacityManagedHost
 	lifecycle        *relayLifecycleHTTP
@@ -115,6 +119,56 @@ func relayCapacitySameProofContent(before, after *relayCapacityProofContent) boo
 		}
 	}
 	return len(before.record) == len(after.record)
+}
+
+// bootstrapInitial is an explicit, closed-only initializer for the first S/C.
+// It is not called by run or step. A trusted process bridge must first publish
+// the Host's durable first OPEN_INTENT, then call this method. The Host can
+// append OPEN_CONFIRMED only after separately observing the committed S/C.
+func (driver *relayCapacityManagedDriver) bootstrapInitial(ctx context.Context) error {
+	if !driver.ready() || ctx == nil || ctx.Err() != nil {
+		return errRelayCapacityLifecycle
+	}
+	bootstrap, ok := driver.host.(relayCapacityBootstrapHost)
+	if !ok {
+		return errRelayCapacityLifecycle
+	}
+	driver.lifecycle.mu.Lock()
+	closed := driver.lifecycle.active == nil && driver.lifecycle.managedClosed
+	driver.lifecycle.mu.Unlock()
+	if !closed {
+		return errRelayCapacityLifecycle
+	}
+	command, err := driver.host.poll(ctx)
+	if err != nil || command == nil || command.revision != 2 ||
+		relayCapacityString(command.record, "desiredState") != "OPEN" ||
+		relayCapacityString(command.record, "capacityRevision") != "1" {
+		return errRelayCapacityLifecycle
+	}
+	localF, err := driver.readF(ctx)
+	if err != nil || !localF.valid() || relayCapacityString(command.record, "hostAuthorityHead") != localF.Digest ||
+		driver.qualify(ctx, command, nil, localF) != nil {
+		return errRelayCapacityLifecycle
+	}
+	proof, err := bootstrap.bootstrapCapacity(ctx, command, localF, driver.clock)
+	if err != nil || driver.qualify(ctx, command, proof, localF) != nil {
+		return errRelayCapacityLifecycle
+	}
+	projection, err := relayCapacityProjectionFromProof(proof)
+	if err != nil {
+		return errRelayCapacityLifecycle
+	}
+	commandRaw, err := json.Marshal(command.record)
+	if err != nil {
+		return errRelayCapacityLifecycle
+	}
+	// The writer CAS checks the exact absent S/C and full F in one transaction.
+	// A stale proof cannot create a second genesis or overwrite another row.
+	if err := driver.store.commitRelayCapacityProjectionWithFullF(ctx, projection, commandRaw,
+		nil, driver.scope, localF); err != nil {
+		return errRelayCapacityLifecycle
+	}
+	return nil
 }
 
 func (driver *relayCapacityManagedDriver) step(ctx context.Context) error {
