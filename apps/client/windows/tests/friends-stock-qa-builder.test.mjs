@@ -9,6 +9,8 @@ const stockPath = path.resolve(import.meta.dirname, '../electron-builder.cjs');
 const qaPath = path.resolve(import.meta.dirname, '../electron-builder.friends-qa.cjs');
 const profileBuilderPath = path.resolve(import.meta.dirname, '../scripts/friends-stock-build-profile.cjs');
 const stock = require(stockPath);
+const { assertOrdinaryFriendsDisabled, friendsNativeResources } =
+  require('../scripts/friends-native-packaging.cjs');
 const nativeNames = ['pawtalk_friends_dpapi.node', 'pawtalk_dm_storage.node'];
 const signalPackages = [
   '@signalapp/libsignal-client', '@signalapp/libsignal-client-win32',
@@ -26,6 +28,18 @@ test('ordinary Client package excludes unqualified Friends native resources', ()
   }
   assert.ok(!stock.extraResources.some(resource => resource.to.startsWith('friends-signal/')));
   assert.equal(require('../../../../package.json').dependencies?.['@signalapp/libsignal-client'], undefined);
+});
+
+test('ordinary Client packaging fails closed on a Friends profile or native resource', () => {
+  assert.equal(assertOrdinaryFriendsDisabled(stock), stock);
+  assert.throws(() => assertOrdinaryFriendsDisabled({ ...stock, extraMetadata: {
+    ...stock.extraMetadata, pawtalkFriendsNativeMessaging: { version: 1 },
+  } }), /separately qualified production policy/);
+  for (const resource of friendsNativeResources) {
+    assert.throws(() => assertOrdinaryFriendsDisabled({ ...stock,
+      extraResources: [...stock.extraResources, resource] }),
+    /separately qualified production policy/, resource.to);
+  }
 });
 
 test('Friends stock candidate requires an explicit hosted manual job', () => {

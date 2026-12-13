@@ -75,4 +75,4 @@ const config={
   }
 };
 config.extraMetadata.version=require('./package.json').version;
-module.exports=config;
+module.exports=require('./scripts/friends-native-packaging.cjs').assertOrdinaryFriendsDisabled(config);
