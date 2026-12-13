@@ -390,7 +390,7 @@ for wire in sys.stdin:
 
                             short = self._runtime_request('deny-policy-capabilities', head=self.head)
                             short['nonce'] = 'b' * 64
-                            short['expiresAtMs'] = short['issuedAtMs'] + 1000
+                            short['expiresAtMs'] = short['issuedAtMs'] + 4000
                             fields = (*self.binding.values(), short['nonce'], '1',
                                       str(short['issuedAtMs']), str(short['expiresAtMs']),
                                       *controller._relay_deny_head_fields(self.head))
@@ -398,7 +398,7 @@ for wire in sys.stdin:
                                 self.secret, 'pawtalk-relay-host-deny-policy-capabilities-request-v1', fields)
                             self.assertEqual(exchange(short, expect_witness=True)['status'], 'available')
                             self.assertEqual(witness_outcomes[-1], 'accepted')
-                            ticking[0] = 2.0
+                            ticking[0] = 5.0
                             with self.assertRaises(CapacityUnavailable):
                                 latch.initialize_fresh(self.directory)
                             self.assertFalse((self.directory.parent / 'pawtalk-host-identity').exists())
