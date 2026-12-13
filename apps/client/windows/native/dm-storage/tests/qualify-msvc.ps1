@@ -77,6 +77,8 @@ foreach ($name in @('libsignal-client', 'libsignal-client-win32')) {
   }
 }
 Write-Output 'Verified pinned Friends source archives, npm manifests and retained notices'
+$signalNative = Join-Path $root 'node_modules/@signalapp/libsignal-client-win32/prebuilds/win32-x64/@signalapp+libsignal-client.node'
+Invoke-Checked node.exe @((Join-Path $root 'apps/client/windows/scripts/verify-friends-signal-provenance.mjs'), $signalNative)
 if ($VerifySourcesOnly) { return }
 
 $install = Join-Path $work 'openssl-install'

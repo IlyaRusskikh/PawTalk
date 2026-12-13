@@ -55,8 +55,17 @@ the extracted sources and installed npm package. The exact libsignal
 [source archive](https://api.github.com/repos/signalapp/libsignal/tarball/68ba4f58a6c41553ac31c955d34d961b181e062b)
 at the linked commit has SHA-256
 `37fc8da102d0abee52692757fd6af7631c6837e5c22fc5e121aa88fe116ef8ec`.
-This verifies the reviewed source and notices, not the native link-time
-inventory or that a prebuilt `.node` was produced from those source bytes.
+That source-and-notice comparison alone does not establish native binary
+provenance or the link-time dependency inventory.
+The exact Win32 x64 prebuild in the pinned npm tarball has SHA-256
+`674b1d4c9b8c2b89d6fe4d0d59be520c37145e99421be10b7ada070b5fd728b3`.
+Signal's signed [release workflow attestation](https://github.com/signalapp/libsignal/actions/runs/45475493216/attempts/1)
+identifies that byte as built by `.github/workflows/npm.yml` from
+`v0.108.7` / `68ba4f58a6c41553ac31c955d34d961b181e062b`.
+PawTalk's opt-in audit verifies the signature and pins that source and workflow.
+Its PE table imports eight Windows system DLLs and has no delay imports.
+This establishes an upstream build provenance claim, but not independent
+reproducibility or the full set of statically linked native dependencies.
 
 Before distribution of a Friends binary, the release check must establish the
 native dependencies and applicable notices for the exact shipped prebuild and

@@ -33,9 +33,13 @@ For a source and notice audit without MSVC, run
 after `npm ci`. This checks the pinned OpenSSL, SQLCipher and libsignal source
 archives, byte-for-byte copies of their primary licenses, the installed
 libsignal acknowledgments and both npm package manifests against the lockfile.
-It does not establish which dependencies were linked into a particular native
-binary or qualify the installed Client. The normal MSVC qualification runs the
-same audit before compiling the storage addon.
+It also verifies the exact Win32 x64 libsignal prebuild against Signal's signed
+GitHub Actions provenance for `v0.108.7`, pins the source commit and release
+workflow, and checks its PE import table. `gh` and access to GitHub's public
+attestation API are required; no GitHub token is needed. The attestation is a
+signed build claim, not an independent reproducible build or a complete native
+dependency SBOM. The normal MSVC qualification runs the same audit before
+compiling the storage addon. Installed Client qualification remains separate.
 
 Call `open(absolutePath, key, mode)` with a 32-byte Node Buffer. Explicit
 `initialize` creates an absent database and writes schema version 1. `open`
