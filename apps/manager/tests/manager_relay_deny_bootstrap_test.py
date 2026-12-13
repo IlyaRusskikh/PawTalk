@@ -1,8 +1,13 @@
 """Stopped v2 Host proof is required before activating retained deny evidence."""
 
 from contextlib import nullcontext
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+import json
 import os
+import socket
+import struct
+import subprocess
 import time
 import sys
 from tempfile import TemporaryDirectory
@@ -10,7 +15,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'apps/manager/linux'))
-from pawtalk_manager import config, controller, relay_deny_policy, relay_deny_policy_bootstrap as bootstrap, release
+from pawtalk_manager import config, controller, relay_deny_policy, relay_deny_policy_bootstrap as bootstrap, release, runtime
 from pawtalk_manager import windows_relay_archive_handles
 from pawtalk_manager.relay_capacity_live_f import LiveRelayFObservation
 from pawtalk_manager.relay_capacity_store import CapacityUnavailable
@@ -293,6 +298,138 @@ class DenyBootstrapTests(unittest.TestCase):
         self.assertEqual(identity.current_scope()['relayGeneration'], self.generation)
         with self.assertRaises(CapacityUnavailable):
             latch.initialize_fresh(self.directory)
+
+    @unittest.skipUnless(sys.platform == 'linux' and hasattr(os, 'pidfd_open') and os.geteuid() == 0,
+                         'Linux root and pidfd are required for an exact Relay process')
+    def test_v3_live_capability_socket_requires_fresh_pinned_process_and_policy(self):
+        self.directory.chmod(0o700)
+        (self.directory / release.RELAY_PROVISIONED_FILE).unlink()
+        self.manager.relay_recovery.path.unlink()
+        self.manager.relay_recovery.provision(self.generation, 2, self.head, relay_id=self.relay_id)
+        self.manager.establish_relay_deny_policy()
+        runtime_root = self.root / 'run'
+        runtime_root.mkdir(mode=0o700)
+        program = '''
+import socket, struct, sys
+directory = '/proc/self/fd/' + sys.argv[1]
+for wire in sys.stdin:
+    if wire.strip() == 'stop':
+        break
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
+        peer.settimeout(3)
+        peer.connect(directory + '/authority.sock')
+        peer.sendall(bytes.fromhex(wire.strip()))
+        peer.shutdown(socket.SHUT_WR)
+        data = bytearray()
+        while chunk := peer.recv(4096):
+            data.extend(chunk)
+    print(data.hex(), flush=True)
+'''
+        authority = self.manager.relay_recovery
+        with authority.runtime_socket(runtime_root, 65532) as (directory, listener, secret):
+            self.secret = secret
+            directory_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                child = subprocess.Popen([sys.executable, '-B', '-c', program, str(directory_fd)],
+                                         user=65532, group=65532, pass_fds=(directory_fd,),
+                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
+                process = runtime.RelayRuntimeProcess(child.pid)
+                try:
+                    latch = LiveRelayFObservation(self.binding, self.secret, process)
+                    authority._live_f_observer = latch
+
+                    def exchange(request):
+                        wire = json.dumps({'operation': 'deny-policy-capabilities', 'request': request},
+                                          separators=(',', ':')).encode()
+                        child.stdin.write((struct.pack('>I', len(wire)) + wire).hex() + '\n')
+                        child.stdin.flush()
+                        result = bytes.fromhex(child.stdout.readline().strip())
+                        if not result:
+                            return None
+                        self.assertEqual(int.from_bytes(result[:4], 'big'), len(result) - 4)
+                        return json.loads(result[4:])
+
+                    with ThreadPoolExecutor(max_workers=1) as pool:
+                        serving = pool.submit(authority.serve_runtime_process, listener, self.binding,
+                                              self.secret, process)
+                        try:
+                            stale = self._runtime_request('deny-policy-capabilities', head=self.head)
+                            stale['issuedAtMs'] -= 5000
+                            stale['expiresAtMs'] -= 5000
+                            fields = (*self.binding.values(), stale['nonce'], '1',
+                                      str(stale['issuedAtMs']), str(stale['expiresAtMs']),
+                                      *controller._relay_deny_head_fields(self.head))
+                            stale['mac'] = controller._relay_host_mac(
+                                self.secret, 'pawtalk-relay-host-deny-policy-capabilities-request-v1', fields)
+                            self.assertIsNone(exchange(stale))
+                            with self.assertRaises(CapacityUnavailable):
+                                latch.initialize_fresh(self.directory)
+
+                            short = self._runtime_request('deny-policy-capabilities', head=self.head)
+                            short['nonce'] = 'b' * 64
+                            short['expiresAtMs'] = short['issuedAtMs'] + 100
+                            fields = (*self.binding.values(), short['nonce'], '1',
+                                      str(short['issuedAtMs']), str(short['expiresAtMs']),
+                                      *controller._relay_deny_head_fields(self.head))
+                            short['mac'] = controller._relay_host_mac(
+                                self.secret, 'pawtalk-relay-host-deny-policy-capabilities-request-v1', fields)
+                            self.assertEqual(exchange(short)['status'], 'available')
+                            time.sleep(0.15)
+                            with self.assertRaises(CapacityUnavailable):
+                                latch.initialize_fresh(self.directory)
+                            self.assertFalse((self.directory.parent / 'pawtalk-host-identity').exists())
+
+                            repeated = self._runtime_request('deny-policy-capabilities', head=self.head)
+                            repeated['nonce'] = 'd' * 64
+                            fields = (*self.binding.values(), repeated['nonce'], '1',
+                                      str(repeated['issuedAtMs']), str(repeated['expiresAtMs']),
+                                      *controller._relay_deny_head_fields(self.head))
+                            repeated['mac'] = controller._relay_host_mac(
+                                self.secret, 'pawtalk-relay-host-deny-policy-capabilities-request-v1', fields)
+                            self.assertEqual(exchange(repeated)['status'], 'available')
+                            policy_path = self.directory / release.RELAY_DENY_POLICY_FILE
+                            original_policy = policy_path.read_bytes()
+                            policy = relay_deny_policy.RelayDenyPolicy(
+                                self.directory, self.project, self.relay_id,
+                                bootstrap.read_key(self.directory), max_rows=100_000)
+                            changed = policy._read()
+                            changed['rows'] = [*changed['rows'], ['9' * 64, True, 1, 3000]]
+                            policy._save(changed)
+                            with self.assertRaises(CapacityUnavailable):
+                                latch.initialize_fresh(self.directory)
+                            policy_path.write_bytes(original_policy)
+                            # The authority may sign a second discovery, but its
+                            # nonce cannot re-arm a consumed identity witness.
+                            self.assertEqual(exchange(repeated)['status'], 'available')
+                            with self.assertRaises(CapacityUnavailable):
+                                latch.initialize_fresh(self.directory)
+
+                            fresh = self._runtime_request('deny-policy-capabilities', head=self.head)
+                            fresh['nonce'] = 'c' * 64
+                            fields = (*self.binding.values(), fresh['nonce'], '1',
+                                      str(fresh['issuedAtMs']), str(fresh['expiresAtMs']),
+                                      *controller._relay_deny_head_fields(self.head))
+                            fresh['mac'] = controller._relay_host_mac(
+                                self.secret, 'pawtalk-relay-host-deny-policy-capabilities-request-v1', fields)
+                            self.assertEqual(exchange(fresh)['status'], 'available')
+                            identity = latch.initialize_fresh(self.directory)
+                            self.assertEqual(identity.current_scope()['relayGeneration'], self.generation)
+                        finally:
+                            child.stdin.write('stop\n')
+                            child.stdin.flush()
+                            child.stdin.close()
+                            child.wait(timeout=3)
+                        serving.result(timeout=3)
+                finally:
+                    authority._live_f_observer = None
+                    process.close()
+                    if child.poll() is None:
+                        child.kill()
+                        child.wait(timeout=3)
+                    child.stdin.close()
+                    child.stdout.close()
+            finally:
+                os.close(directory_fd)
 
     @unittest.skipUnless(sys.platform == 'linux', 'Linux installed Host identity')
     def test_v3_capacity_identity_rejects_changed_or_missing_policy_after_witness(self):

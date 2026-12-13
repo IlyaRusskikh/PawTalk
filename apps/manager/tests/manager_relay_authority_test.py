@@ -938,6 +938,7 @@ class RelayRecoveryAuthorityTests(unittest.TestCase):
     @requires_linux_pidfd
     def test_supervisor_publishes_ready_after_pin_and_revokes_authority_on_exit_and_restart(self):
         self.explicit_genesis_fixture()
+        self.manager.directory.chmod(0o700)
         relay_id = self.manager.registered_relay_id()
         runtime_root = self.root / 'run'
         runtime_root.mkdir(mode=0o700)
@@ -946,13 +947,19 @@ class RelayRecoveryAuthorityTests(unittest.TestCase):
         child_program = """
 import socket, sys
 directory = '/proc/self/fd/' + sys.argv[1]
+size = int.from_bytes(sys.stdin.buffer.read(4), 'big')
+request = sys.stdin.buffer.read(size)
 with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
     client.settimeout(3)
     client.connect(directory + '/authority.sock')
-    client.sendall(sys.stdin.buffer.read())
+    client.sendall(size.to_bytes(4, 'big') + request)
     client.shutdown(socket.SHUT_WR)
     with client.makefile('rb') as response:
-        sys.stdout.buffer.write(response.read(int.from_bytes(response.read(4), 'big')))
+        size = int.from_bytes(response.read(4), 'big')
+        body = response.read(size)
+        sys.stdout.buffer.write(size.to_bytes(4, 'big') + body)
+        sys.stdout.buffer.flush()
+sys.stdin.buffer.read(1)
 """
 
         def start(_state, _config, directory, binding, **_options):
@@ -1004,10 +1011,21 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
                     request['mac'] = observation_mac(secret, 'request', request, protocol=protocol)
                     child = children[-1]
                     child.stdin.write(socket_frame(json.dumps({'operation': operation, 'request': request}).encode()))
-                    child.stdin.close()
-                    received = child.stdout.read()
-                    self.assertEqual(child.wait(timeout=3), 0)
+                    child.stdin.flush()
+                    received_size = int.from_bytes(child.stdout.read(4), 'big')
+                    received = child.stdout.read(received_size)
                     self.assertEqual(json.loads(received), {'mac': observation_mac(secret, 'response', request, protocol=protocol)})
+                    if operation == 'genesis':
+                        with self.assertRaises(CapacityUnavailable):
+                            self.manager.initialize_installed_capacity_identity_from_live_f()
+                    else:
+                        identity = self.manager.initialize_installed_capacity_identity_from_live_f()
+                        self.assertEqual(identity.current_scope()['relayGeneration'], self.generation)
+                        with self.assertRaises(CapacityUnavailable):
+                            self.manager.initialize_installed_capacity_identity_from_live_f()
+                    child.stdin.write(b'x')
+                    child.stdin.close()
+                    self.assertEqual(child.wait(timeout=3), 0)
                 finally:
                     if children:
                         children[-1].stdin.close()
@@ -1022,7 +1040,7 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
             self.assertNotEqual(lifetimes[0][1]['runtimeId'], lifetimes[1][1]['runtimeId'])
             self.assertNotEqual(lifetimes[0][2], lifetimes[1][2])
             missing_notify_path = str(self.root / 'missing-notify.sock')
-            with self.assertRaises(FileNotFoundError):
+            with self.assertRaisesRegex(ValueError, 'negotiated capacity policy bridge'):
                 self.manager.serve_relay_authority(runtime_root, relay_id, preserve_mount=True,
                                                   on_ready=lambda: cli._notify_relay_supervisor_ready(missing_notify_path))
             self.assertIsNotNone(children[-1].poll())
