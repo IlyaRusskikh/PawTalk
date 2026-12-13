@@ -3,6 +3,7 @@
 from contextlib import nullcontext
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Event
 import json
 import os
 import socket
@@ -337,16 +338,36 @@ for wire in sys.stdin:
                 try:
                     latch = LiveRelayFObservation(self.binding, self.secret, process)
                     authority._live_f_observer = latch
+                    witness_recorded = Event()
+                    witness_outcomes = []
+                    original_record = latch.record_authenticated_exchange
 
-                    def exchange(request):
+                    def record_witness(request, response):
+                        try:
+                            result = original_record(request, response)
+                            witness_outcomes.append('accepted')
+                            return result
+                        except (OSError, ValueError):
+                            witness_outcomes.append('refused')
+                            raise
+                        finally:
+                            witness_recorded.set()
+
+                    self.enterContext(patch.object(latch, 'record_authenticated_exchange',
+                                                   side_effect=record_witness))
+
+                    def exchange(request, *, expect_witness=False):
                         wire = json.dumps({'operation': 'deny-policy-capabilities', 'request': request},
                                           separators=(',', ':')).encode()
+                        witness_recorded.clear()
                         child.stdin.write((struct.pack('>I', len(wire)) + wire).hex() + '\n')
                         child.stdin.flush()
                         result = bytes.fromhex(child.stdout.readline().strip())
                         if not result:
                             return None
                         self.assertEqual(int.from_bytes(result[:4], 'big'), len(result) - 4)
+                        if expect_witness:
+                            self.assertTrue(witness_recorded.wait(2), 'Host did not finish live-F witness attempt')
                         return json.loads(result[4:])
 
                     with ThreadPoolExecutor(max_workers=1) as pool:
@@ -373,7 +394,8 @@ for wire in sys.stdin:
                                       *controller._relay_deny_head_fields(self.head))
                             short['mac'] = controller._relay_host_mac(
                                 self.secret, 'pawtalk-relay-host-deny-policy-capabilities-request-v1', fields)
-                            self.assertEqual(exchange(short)['status'], 'available')
+                            self.assertEqual(exchange(short, expect_witness=True)['status'], 'available')
+                            self.assertEqual(witness_outcomes[-1], 'accepted')
                             time.sleep(0.15)
                             with self.assertRaises(CapacityUnavailable):
                                 latch.initialize_fresh(self.directory)
@@ -386,7 +408,8 @@ for wire in sys.stdin:
                                       *controller._relay_deny_head_fields(self.head))
                             repeated['mac'] = controller._relay_host_mac(
                                 self.secret, 'pawtalk-relay-host-deny-policy-capabilities-request-v1', fields)
-                            self.assertEqual(exchange(repeated)['status'], 'available')
+                            self.assertEqual(exchange(repeated, expect_witness=True)['status'], 'available')
+                            self.assertEqual(witness_outcomes[-1], 'accepted')
                             policy_path = self.directory / release.RELAY_DENY_POLICY_FILE
                             original_policy = policy_path.read_bytes()
                             policy = relay_deny_policy.RelayDenyPolicy(
@@ -400,7 +423,8 @@ for wire in sys.stdin:
                             policy_path.write_bytes(original_policy)
                             # The authority may sign a second discovery, but its
                             # nonce cannot re-arm a consumed identity witness.
-                            self.assertEqual(exchange(repeated)['status'], 'available')
+                            self.assertEqual(exchange(repeated, expect_witness=True)['status'], 'available')
+                            self.assertEqual(witness_outcomes[-1], 'refused')
                             with self.assertRaises(CapacityUnavailable):
                                 latch.initialize_fresh(self.directory)
 
@@ -411,7 +435,8 @@ for wire in sys.stdin:
                                       *controller._relay_deny_head_fields(self.head))
                             fresh['mac'] = controller._relay_host_mac(
                                 self.secret, 'pawtalk-relay-host-deny-policy-capabilities-request-v1', fields)
-                            self.assertEqual(exchange(fresh)['status'], 'available')
+                            self.assertEqual(exchange(fresh, expect_witness=True)['status'], 'available')
+                            self.assertEqual(witness_outcomes[-1], 'accepted')
                             identity = latch.initialize_fresh(self.directory)
                             self.assertEqual(identity.current_scope()['relayGeneration'], self.generation)
                         finally:

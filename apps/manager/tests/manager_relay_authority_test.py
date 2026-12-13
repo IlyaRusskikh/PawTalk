@@ -944,6 +944,14 @@ class RelayRecoveryAuthorityTests(unittest.TestCase):
         runtime_root.mkdir(mode=0o700)
         lifetimes = []
         children = []
+        witness_recorded = Event()
+        original_record = LiveRelayFObservation.record_authenticated_exchange
+
+        def record_witness(observation, request, response):
+            result = original_record(observation, request, response)
+            witness_recorded.set()
+            return result
+
         child_program = """
 import socket, sys
 directory = '/proc/self/fd/' + sys.argv[1]
@@ -992,6 +1000,7 @@ sys.stdin.buffer.read(1)
         with (patch.object(self.manager, 'config', return_value={}),
               patch.object(self.manager.runtime, 'start_relay', side_effect=start),
               patch.object(self.manager.runtime, 'relay_process', side_effect=pin),
+              patch.object(LiveRelayFObservation, 'record_authenticated_exchange', record_witness),
               socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as notify,
               ThreadPoolExecutor(max_workers=1) as executor):
             notify_path = str(self.root / 'notify.sock')
@@ -1010,6 +1019,7 @@ sys.stdin.buffer.read(1)
                     request = dict(binding, head=self.first, nonce='9' * 64, issuedAtMs=now, expiresAtMs=now + 5000)
                     request['mac'] = observation_mac(secret, 'request', request, protocol=protocol)
                     child = children[-1]
+                    witness_recorded.clear()
                     child.stdin.write(socket_frame(json.dumps({'operation': operation, 'request': request}).encode()))
                     child.stdin.flush()
                     received_size = int.from_bytes(child.stdout.read(4), 'big')
@@ -1019,6 +1029,7 @@ sys.stdin.buffer.read(1)
                         with self.assertRaises(CapacityUnavailable):
                             self.manager.initialize_installed_capacity_identity_from_live_f()
                     else:
+                        self.assertTrue(witness_recorded.wait(2), 'Host did not finish latching live F')
                         identity = self.manager.initialize_installed_capacity_identity_from_live_f()
                         self.assertEqual(identity.current_scope()['relayGeneration'], self.generation)
                         with self.assertRaises(CapacityUnavailable):
