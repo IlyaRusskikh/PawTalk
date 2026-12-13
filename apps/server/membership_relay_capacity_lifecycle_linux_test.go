@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -21,6 +22,7 @@ type relayCapacityLifecycleTestHost struct {
 	proof    map[string]any
 	before   func(int)
 	acks     int
+	denyGet  bool
 }
 
 func (host *relayCapacityLifecycleTestHost) poll(context.Context) (*relayCapacityCommand, error) {
@@ -37,6 +39,9 @@ func (host *relayCapacityLifecycleTestHost) poll(context.Context) (*relayCapacit
 
 func (host *relayCapacityLifecycleTestHost) getCapacity(_ context.Context, command *relayCapacityCommand,
 	localF relayHostAuthorityHead, _ []byte, _ func() time.Time) (*relayCapacityProofContent, error) {
+	if host.denyGet {
+		return nil, errRelayCapacityLifecycle
+	}
 	proof := make(map[string]any, len(host.proof))
 	for key, value := range host.proof {
 		proof[key] = value
@@ -52,6 +57,9 @@ func (host *relayCapacityLifecycleTestHost) getCapacity(_ context.Context, comma
 
 func (host *relayCapacityLifecycleTestHost) bootstrapCapacity(ctx context.Context, command *relayCapacityCommand,
 	localF relayHostAuthorityHead, clock func() time.Time) (*relayCapacityProofContent, error) {
+	denied := host.denyGet
+	host.denyGet = false
+	defer func() { host.denyGet = denied }()
 	return host.getCapacity(ctx, command, localF, nil, clock)
 }
 
@@ -78,7 +86,7 @@ func TestRelayCapacityFirstBootstrapCommitsClosedAndRejectsRetry(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	host := &relayCapacityLifecycleTestHost{commands: []*relayCapacityCommand{command, command, command},
+	host := &relayCapacityLifecycleTestHost{commands: []*relayCapacityCommand{command, command, command, command},
 		proof: map[string]any{
 			"hostAuthorityID": command.record["hostAuthorityID"], "authorityEpoch": command.record["authorityEpoch"],
 			"relayID": fixture.scope.RelayID, "relayGeneration": fixture.scope.GenerationID,
@@ -88,6 +96,7 @@ func TestRelayCapacityFirstBootstrapCommitsClosedAndRejectsRetry(t *testing.T) {
 				"maxAttachmentBytes": "2000000000", "maxQueuedBytes": "128000000", "messageTTLMs": "1209600000"},
 		}}
 	lifecycle := newManagedRelayLifecycleHTTP(http.NotFoundHandler())
+	preparations := 0
 	driver := &relayCapacityManagedDriver{host: host, lifecycle: lifecycle, runtime: fixture.runtime,
 		store: store, scope: fixture.scope, clock: time.Now,
 		readF: func(context.Context) (relayHostAuthorityHead, error) { return fixture.initial, nil },
@@ -95,8 +104,14 @@ func TestRelayCapacityFirstBootstrapCommitsClosedAndRejectsRetry(t *testing.T) {
 			return nil
 		},
 		ownerForSnapshot: func(relayCapacitySnapshot) (standaloneRelayOwner, error) {
-			t.Fatal("bootstrap prepared an owner")
-			return nil, nil
+			preparations++
+			return func(_ context.Context, writer *membershipStore, _ string) (*relayMailboxHTTPHandler, func(), error) {
+				if writer != store {
+					return nil, nil, errRelayCapacityLifecycle
+				}
+				return newRelayMailboxHTTPHandler(relayDeviceMailbox{gate: fixture.gate}, 1).(*relayMailboxHTTPHandler),
+					func() {}, nil
+			}, nil
 		},
 	}
 	if err := driver.bootstrapInitial(t.Context()); err != nil {
@@ -109,11 +124,25 @@ func TestRelayCapacityFirstBootstrapCommitsClosedAndRejectsRetry(t *testing.T) {
 	if lifecycle.active != nil || !lifecycle.managedClosed {
 		t.Fatal("bootstrap opened Relay before Host confirmation")
 	}
+	if preparations != 0 {
+		t.Fatal("bootstrap prepared owner before Host confirmation")
+	}
 	if err := driver.bootstrapInitial(t.Context()); err == nil {
 		t.Fatal("repeated bootstrap rewrote committed S/C")
 	}
+	host.denyGet = true // Host remains at OPEN_INTENT until fresh S/C confirmation.
 	if err := driver.step(t.Context()); err == nil || lifecycle.active != nil {
 		t.Fatal("ordinary step opened before separate Host confirmation")
+	}
+	host.denyGet = false // Simulate Host's durable OPEN_CONFIRMED proof gate.
+	if err := driver.step(t.Context()); err != nil {
+		t.Fatalf("confirmed same-revision OPEN: %v", err)
+	}
+	after, err := store.readRelayCapacityProjection(t.Context())
+	if err != nil || !bytes.Equal(after.projection, stored.projection) ||
+		after.revision != stored.revision || after.digest != stored.digest ||
+		lifecycle.active == nil || lifecycle.managedClosed || preparations != 1 {
+		t.Fatalf("confirmed OPEN changed S/C or stayed closed: %+v, %v, owners %d", after, err, preparations)
 	}
 }
 

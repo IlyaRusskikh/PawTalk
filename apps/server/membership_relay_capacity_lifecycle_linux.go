@@ -237,9 +237,58 @@ func (driver *relayCapacityManagedDriver) retainOpen(ctx context.Context, comman
 		driver.lifecycle.managedCommandDigest == command.digest
 	driver.lifecycle.mu.Unlock()
 	if !opened {
-		return errRelayCapacityLifecycle
+		// A first S/C may have been committed while the Relay remained closed.
+		// Only a virgin lifecycle may consume the now confirmed exact command;
+		// an in-process Host loss or drain cannot reopen the same revision.
+		driver.lifecycle.mu.Lock()
+		virgin := driver.lifecycle.managedRevision == 0 && driver.lifecycle.active == nil &&
+			driver.lifecycle.managedClosed && !driver.lifecycle.managedDraining
+		driver.lifecycle.mu.Unlock()
+		if !virgin {
+			return errRelayCapacityLifecycle
+		}
+		return driver.openConfirmedProjection(ctx, command, localF, prior, proof)
 	}
 	return nil
+}
+
+// openConfirmedProjection publishes an already committed S/C only after an
+// ordinary fresh Host GET succeeds. Host serves that proof only after its
+// durable OPEN_CONFIRMED phase. The callback never writes S/C a second time.
+func (driver *relayCapacityManagedDriver) openConfirmedProjection(ctx context.Context,
+	command *relayCapacityCommand, localF relayHostAuthorityHead,
+	prior relayCapacityStoredProjection, proof *relayCapacityProofContent) error {
+	projection, err := relayCapacityProjectionFromProof(proof)
+	if err != nil || !bytes.Equal(projection, prior.projection) {
+		return errRelayCapacityLifecycle
+	}
+	snapshot, err := relayCapacitySnapshotFromPolicy(proof.record)
+	if err != nil || snapshot.relayID != driver.scope.RelayID || snapshot.generation != driver.scope.GenerationID {
+		return errRelayCapacityLifecycle
+	}
+	owner, err := driver.ownerForSnapshot(snapshot)
+	if err != nil || owner == nil {
+		return errRelayCapacityLifecycle
+	}
+	recheck := func(checkCtx context.Context) error {
+		currentF, err := driver.readF(checkCtx)
+		if err != nil || currentF != localF {
+			return errRelayCapacityLifecycle
+		}
+		currentS, err := driver.store.readRelayCapacityProjection(checkCtx)
+		if err != nil || !bytes.Equal(currentS.projection, prior.projection) ||
+			currentS.revision != command.revision || currentS.digest != command.digest {
+			return errRelayCapacityLifecycle
+		}
+		fresh, err := driver.host.getCapacity(checkCtx, command, currentF, prior.projection, driver.clock)
+		if err != nil || !relayCapacitySameProofContent(proof, fresh) ||
+			driver.qualify(checkCtx, command, fresh, currentF) != nil {
+			return errRelayCapacityLifecycle
+		}
+		return nil
+	}
+	return driver.lifecycle.openManagedQualified(ctx, driver.runtime, driver.roomDir, owner,
+		command.revision, relayCapacityString(command.record, "operationID"), command.digest, recheck)
 }
 
 func (driver *relayCapacityManagedDriver) open(ctx context.Context, command *relayCapacityCommand,
