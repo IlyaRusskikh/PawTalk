@@ -66,6 +66,17 @@ if ($buildScriptHash -ne 'd27016ff838ed6e752cc1a7e4deea9b52d5efb837caa8ed399e1a5
   throw 'Pinned libsignal build scripts differ'
 }
 
+# Chocolatey's native NASM installer may update the machine PATH without
+# updating this already-running GitHub Actions job. Keep Cargo's child PATH in
+# sync with the executable whose version is captured below.
+if (-not (Get-Command nasm.exe -ErrorAction SilentlyContinue)) {
+  $nasmInstall = Join-Path $env:ProgramFiles 'NASM/nasm.exe'
+  if (-not (Test-Path -LiteralPath $nasmInstall -PathType Leaf)) {
+    throw 'Installed NASM executable is unavailable'
+  }
+  $env:Path = "$(Split-Path -Parent $nasmInstall);$env:Path"
+}
+
 Invoke-Captured rustc.exe @('--version', '--verbose') (Join-Path $evidence 'rustc.txt') 1
 Invoke-Captured cargo.exe @('--version') (Join-Path $evidence 'cargo.txt') 1
 Invoke-Captured cl.exe @('/?') (Join-Path $evidence 'msvc.txt') 1
