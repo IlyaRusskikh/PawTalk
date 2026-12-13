@@ -58,6 +58,27 @@ test('asynchronous Friends lock initialization failure retires prepared resource
   assert.equal(window.listenerCount('blur'), 0);
 });
 
+test('asynchronous stock qualification cannot delay Community or publish Friends after shutdown', async () => {
+  const { ipcMain, handlers } = fixture();
+  let release;
+  const qualification = new Promise(resolve => { release = resolve; });
+  const startup = beginFriendsBesideCommunity({ ipcMain,
+    registerCommunity() { ipcMain.handle('community-connect', () => 'community'); },
+    async construct(stage) {
+      await qualification;
+      stage.ipcMain.handle('friends-history-read', () => 'private');
+      return { async initializePawLock() {} };
+    },
+    activate() { throw new Error('aborted qualification must not activate'); },
+  });
+  assert.deepEqual([...handlers.keys()], ['community-connect']);
+  assert.equal(handlers.get('community-connect')(), 'community');
+  await startup.abort();
+  release();
+  assert.equal(await startup.ready, null);
+  assert.deepEqual([...handlers.keys()], ['community-connect']);
+});
+
 test('commit either publishes every Friends route and listener or removes its own partial registration', async () => {
   const failed = fixture('friends-second');
   failed.ipcMain.handle('community-connect', () => 'community');

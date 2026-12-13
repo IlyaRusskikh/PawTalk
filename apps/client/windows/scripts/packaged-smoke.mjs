@@ -7,7 +7,7 @@ import path from 'node:path';
 import os from 'node:os';
 import tls from 'node:tls';
 import https from 'node:https';
-import { listPackage } from '@electron/asar';
+import { extractFile, listPackage } from '@electron/asar';
 import { hasUnqualifiedFriendsPackage } from './packaged-friends-inventory.mjs';
 const profile = await mkdtemp(path.join(os.tmpdir(), 'pawtalk-packaged-'));
 const packagedServer = path.resolve(process.env.PAWTALK_PACKAGED_DIR || 'release/win-unpacked','resources/server');
@@ -19,6 +19,8 @@ assert.ok(!resourceNames.includes('friends-signal') && !resourceNames.includes('
   !resourceNames.includes('pawtalk_dm_storage.node'), 'ordinary installer must not include QA-only Friends resources');
 assert.ok(!hasUnqualifiedFriendsPackage(listPackage(path.join(packagedResources, 'app.asar'))),
   'ordinary installer must not include the unqualified libsignal package');
+assert.equal(JSON.parse(extractFile(path.join(packagedResources, 'app.asar'), 'package.json').toString('utf8'))
+  .pawtalkFriendsNativeMessaging, undefined, 'ordinary installer must not select the Friends stock provider');
 const receipt = JSON.parse(await readFile(path.join(packagedServer,'bundled-server.json'),'utf8'));
 const definition = await serverDefinition();
 for (const field of ['schema','source','version','livekitVersion','goVersion','sourceSha256']) assert.equal(receipt[field],definition[field],'packaged shared server source: '+field);

@@ -37,6 +37,16 @@ for (const packageDir of [path.join(output, 'win-unpacked'), installed]) {
   assert.equal(check.status, 0, `Stock candidate verification failed: ${check.stderr}`);
   assert.equal(JSON.parse(check.stdout.trim()).result, 'FRIENDS_STOCK_CANDIDATE_NATIVE_PASS');
 }
+const mainCheck = spawnSync(process.execPath,
+  [path.join(root, 'apps/client/windows/scripts/verify-friends-stock-main.mjs'), installed,
+    path.join(work, 'profile')], {
+    cwd: root, encoding: 'utf8', windowsHide: true, timeout: 120000,
+    maxBuffer: 1024 * 1024,
+  });
+if (mainCheck.error) throw mainCheck.error;
+assert.equal(mainCheck.status, 0, `Installed Friends Main verification failed: ${mainCheck.stderr}`);
+assert.equal(JSON.parse(mainCheck.stdout.trim()).result, 'FRIENDS_STOCK_INSTALLED_MAIN_PASS');
 const installerSha256 = createHash('sha256').update(await readFile(installer)).digest('hex');
 console.log(JSON.stringify({ result: 'FRIENDS_STOCK_INSTALLED_NATIVE_PASS',
-  installerSha256, installed, updateDowngradeQualified: false, stockFriendsUIQualified: false }));
+  installerSha256, installed, updateDowngradeQualified: false, stockFriendsUIQualified: false,
+  stockFriendsMainQualified: true }));

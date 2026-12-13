@@ -1,0 +1,102 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { readFile } from 'node:fs/promises';
+import path from 'node:path';
+
+// Hosted, unpublished installer QA: exercise the installed Main/preload IPC,
+// not just isolated native imports. All profile data is synthetic and remains
+// under the runner's temporary directory.
+assert.equal(process.platform, 'win32');
+assert.equal(process.arch, 'x64');
+assert.equal(process.env.GITHUB_ACTIONS, 'true');
+assert.equal(process.env.CI, 'true');
+assert.equal(process.env.PAWTALK_FRIENDS_STOCK_QA, 'qualified-native-candidate');
+const packageDir = path.resolve(process.argv[2] ?? '');
+const profile = path.resolve(process.argv[3] ?? '');
+assert.ok(packageDir && profile && path.dirname(profile) !== profile);
+const env = { ...process.env };
+delete env.ELECTRON_RUN_AS_NODE;
+delete env.PAWTALK_DEV_URL;
+const child = spawn(path.join(packageDir, 'PawTalk.exe'), [
+  '--smoke', '--remote-debugging-address=127.0.0.1', '--remote-debugging-port=0',
+  `--user-data-dir=${profile}`,
+], { cwd: packageDir, windowsHide: true, env, stdio: ['ignore', 'ignore', 'pipe'] });
+let stderr = '';
+child.stderr.on('data', bytes => { stderr = (stderr + bytes.toString()).slice(-8192); });
+let socket;
+let sequence = 0;
+const requests = new Map();
+function rpc(method, params = {}) {
+  return new Promise((resolve, reject) => {
+    const id = ++sequence;
+    const timer = setTimeout(() => { requests.delete(id); reject(new Error(`CDP ${method} timed out`)); }, 30_000);
+    requests.set(id, { resolve: value => { clearTimeout(timer); resolve(value); },
+      reject: error => { clearTimeout(timer); reject(error); } });
+    socket.send(JSON.stringify({ id, method, params }));
+  });
+}
+async function evaluate(expression) {
+  const result = await rpc('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true });
+  if (result.exceptionDetails) throw new Error(JSON.stringify(result.exceptionDetails));
+  return result.result.value;
+}
+async function until(expression, description) {
+  for (let i = 0; i < 300; i++) {
+    try { if (await evaluate(expression)) return; } catch { /* Navigation or staged IPC may still be settling. */ }
+    await new Promise(resolve => setTimeout(resolve, 100));
+  }
+  throw new Error(`${description} did not become ready`);
+}
+try {
+  let target;
+  const deadline = Date.now() + 60_000;
+  while (Date.now() < deadline) {
+    if (child.exitCode !== null) throw new Error(`Installed Client exited (${child.exitCode}): ${stderr}`);
+    try {
+      const activePort = await readFile(path.join(profile, 'DevToolsActivePort'), 'utf8');
+      const port = Number(activePort.split(/\r?\n/, 1)[0]);
+      const response = await fetch(`http://127.0.0.1:${port}/json/list`, { signal: AbortSignal.timeout(1500) });
+      target = (await response.json()).find(item => item.type === 'page' && item.url.startsWith('file:'));
+      if (target) break;
+    } catch { /* Wait for the private profile to launch. */ }
+    await new Promise(resolve => setTimeout(resolve, 100));
+  }
+  assert.ok(target, `Installed Client window did not load: ${stderr}`);
+  socket = new WebSocket(target.webSocketDebuggerUrl);
+  await new Promise((resolve, reject) => {
+    socket.addEventListener('open', resolve, { once: true });
+    socket.addEventListener('error', reject, { once: true });
+  });
+  socket.addEventListener('message', event => {
+    const message = JSON.parse(event.data);
+    const request = requests.get(message.id);
+    if (!request) return;
+    requests.delete(message.id);
+    if (message.error) request.reject(new Error(JSON.stringify(message.error)));
+    else request.resolve(message.result);
+  });
+  await until('typeof window.desktop?.capabilities === "function"', 'Community preload');
+  await rpc('Page.bringToFront');
+  await evaluate('window.focus()');
+  await until('document.hasFocus()', 'Friends foreground');
+  const capabilities = await evaluate('window.desktop.capabilities()');
+  assert.equal(capabilities.packaged, true);
+  await until('window.desktop.getFriendsIdentity().then(()=>true,()=>false)', 'Friends staged IPC');
+  assert.equal(await evaluate('window.desktop.getFriendsIdentity()'), null);
+  const created = await evaluate('window.desktop.createFriendsIdentity()');
+  assert.match(created?.profileId ?? '', /^[a-f0-9]{64}$/u);
+  const preview = await evaluate(`window.desktop.friendsFirstDeviceSetupPreview(${JSON.stringify(created.profileId)})`);
+  assert.equal(preview.status, 'setup-required', 'installed Main did not select the stock policy');
+  assert.match(preview.token ?? '', /^[a-f0-9]{32}$/u);
+  console.log(JSON.stringify({ result: 'FRIENDS_STOCK_INSTALLED_MAIN_PASS',
+    communityPreload: true, friendsIdentity: true, stockPolicy: true }));
+} finally {
+  socket?.close();
+  if (child.exitCode === null && child.signalCode === null) {
+    await new Promise(resolve => {
+      const timer = setTimeout(resolve, 10_000);
+      child.once('exit', () => { clearTimeout(timer); resolve(); });
+      child.kill();
+    });
+  }
+}

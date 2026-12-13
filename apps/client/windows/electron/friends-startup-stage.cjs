@@ -54,6 +54,7 @@ function createFriendsStartupStage(ipcMain) {
   return Object.freeze({
     ipcMain: stagedIPC,
     active: () => state === 'active',
+    assertPreparing: preparing,
     listen(emitter, event, handler) {
       preparing();
       if (!emitter || typeof emitter.on !== 'function' || typeof emitter.removeListener !== 'function' ||
@@ -90,7 +91,7 @@ function createFriendsStartupStage(ipcMain) {
 
 async function prepareFriendsStartup(stage, construct) {
   try {
-    const candidate = construct();
+    const candidate = await construct();
     if (!candidate || typeof candidate.initializePawLock !== 'function') throw new Error('Friends startup is incomplete');
     await candidate.initializePawLock();
     return candidate;

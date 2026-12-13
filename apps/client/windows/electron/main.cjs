@@ -94,6 +94,7 @@ const { registerFriendsProfileDetailsIPC, loadFriendsProfileDetails } = require(
 const { dmProfilePayloadCeiling } = require('./dm-profile-envelope.cjs');
 const { DMStorageKeyProvider, reauthorizedDMStorageId } = require('./dm-storage-keys.cjs');
 const { createFriendsProtection, friendsContainerKind } = require('./friends-protection.cjs');
+const { selectFriendsMessaging } = require('./friends-stock-messaging.cjs');
 const { beginFriendsBesideCommunity } = require('./friends-startup-stage.cjs');
 const { runBoundedQuitCleanup } = require('./quit-cleanup.cjs');
 const { openDMTransactionalState } = require('./dm-transactional-state.cjs');
@@ -1675,14 +1676,18 @@ else {
     win.on('close', event => { if (!quitting) { event.preventDefault(); win.hide(); } });
     const appDocument = path.join(__dirname, '../dist/index.html');
     friendsStartup = beginFriendsBesideCommunity({ ipcMain, registerCommunity: registerIPC,
-      construct: friendsStage => {
+      construct: async friendsStage => {
         const friendsIdentity = new FriendsIdentity(credentials);
         const pawSettings = createPawLockSettings({ directory: path.join(app.getPath('userData'), 'paw-lock') });
         const pawMigration = createPawLockProfileMigration({ identity: friendsIdentity, settings: pawSettings, credentials });
+        const messaging = await selectFriendsMessaging({ packaged: app.isPackaged, platform: process.platform,
+          appPath: app.getAppPath(), resourcesPath: process.resourcesPath, friendsDPAPI,
+          development: developmentFriendsMessaging,
+          fallback: () => ({ acceptedConsent: createFriendsNativeConsentProvider({ credentials, friendsIdentity }) }) });
+        friendsStage.assertPreparing();
         return configureFriendsHistory(friendsIdentity,
           devURL ? new URL(devURL).href : pathToFileURL(appDocument).href,
-          developmentFriendsMessaging ?? { acceptedConsent: createFriendsNativeConsentProvider({ credentials, friendsIdentity }) },
-          pawMigration, pawSettings, friendsStage);
+          messaging, pawMigration, pawSettings, friendsStage);
       }, activate: candidate => candidate.activateFriends() });
     void friendsStartup.ready.then(history => {
       if (quitting) return;

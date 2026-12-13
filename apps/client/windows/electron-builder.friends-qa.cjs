@@ -8,6 +8,8 @@ if (process.env.GITHUB_ACTIONS !== 'true' || process.env.CI !== 'true' ||
 }
 
 const stock = require('./electron-builder.cjs');
+const path = require('node:path');
+const { createFriendsStockBuildProfile } = require('./scripts/friends-stock-build-profile.cjs');
 const signalPackages = [
   '@signalapp/libsignal-client', '@signalapp/libsignal-client-win32',
   '@signalapp/libsignal-client/node_modules/type-fest',
@@ -19,6 +21,16 @@ const signalPackages = [
 ];
 module.exports = {
   ...stock,
+  extraMetadata: {
+    ...stock.extraMetadata,
+    // Unpublished, hosted QA values. The ordinary installer has no profile.
+    pawtalkFriendsNativeMessaging: createFriendsStockBuildProfile({
+      root: path.resolve(__dirname, '../../..'),
+      policy: { policy: 'community-members', maximumRequests: 4, directTextTTL: 30_000,
+        rosterLifetimeMs: 120_000, writerLifetimeMs: 240_000,
+        ordinaryPreKeys: { lifetimeMs: 90_000, pairsPerRelay: 2 } },
+    }),
+  },
   directories: { ...stock.directories, output: 'release/friends-stock-qa' },
   extraResources: [
     ...stock.extraResources,

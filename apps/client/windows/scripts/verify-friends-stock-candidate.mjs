@@ -4,6 +4,7 @@ import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { lstat, readFile, readdir } from 'node:fs/promises';
 import path from 'node:path';
+import { createRequire } from 'node:module';
 
 // Read-only check of the exact output from electron-builder.friends-qa.cjs.
 // This does not certify update/downgrade behavior or enable the ordinary package.
@@ -15,6 +16,21 @@ const packageDir = path.resolve(process.argv[2] ??
 assert.ok(path.isAbsolute(packageDir));
 const resources = path.join(packageDir, 'resources');
 const archive = path.join(resources, 'app.asar');
+const require = createRequire(import.meta.url);
+const { parseStockProfile } = require('../electron/friends-stock-messaging.cjs');
+const { sourcePaths } = require('./friends-stock-build-profile.cjs');
+const metadata = JSON.parse(extractFile(archive, 'package.json').toString('utf8'));
+const profile = parseStockProfile(metadata.pawtalkFriendsNativeMessaging);
+assert.equal(profile.policy, 'community-members');
+for (const name of ['main.cjs', 'friends-startup-stage.cjs', 'friends-stock-messaging.cjs']) {
+  const relative = `apps/client/windows/electron/${name}`;
+  assert.deepEqual(extractFile(archive, relative), await readFile(path.join(root, relative)),
+    `${name} in installed QA Client differs from reviewed source`);
+}
+for (const [key, relative] of Object.entries(sourcePaths)) {
+  const expected = createHash('sha256').update(await readFile(path.join(root, relative))).digest('hex');
+  assert.equal(profile.nativeDigests[key], expected, `${key} build-authored digest differs from source`);
+}
 for (const name of [
   'THIRD_PARTY_NOTICES.md',
   'licenses/signalapp__libsignal-client.txt',
@@ -99,6 +115,7 @@ const { pathToFileURL } = require('node:url');
 const dpapi = require(process.argv[1]);
 const storage = require(process.argv[2]);
 const signal = require(process.argv[3]);
+const { selectFriendsMessaging } = require(process.argv[5]);
 assert.ok(Object.keys(signal).length > 0);
 const input = Buffer.from('synthetic Friends stock candidate');
 const entropy = Buffer.alloc(32, 13);
@@ -131,17 +148,23 @@ try {
     fs.realpathSync(os.tmpdir()).toLowerCase());
   fs.rmSync(scratch, { recursive: true });
 }
-import(pathToFileURL(process.argv[4]).href).then(api => {
+import(pathToFileURL(process.argv[4]).href).then(async api => {
   assert.equal(typeof api.PrivateKey?.generate, 'function');
   assert.equal(typeof api.signalEncrypt, 'function');
+  const selected = await selectFriendsMessaging({ packaged: true, platform: process.platform,
+    appPath: process.argv[6], resourcesPath: process.argv[7], friendsDPAPI: dpapi,
+    fallback() { throw new Error('Build-authored stock profile fell back to ordinary Friends'); } });
+  assert.equal(selected.firstContactRequests.nativeSignal.api, api);
+  assert.equal(selected.firstContactRequests.nativeSignal.requireCompleteTextRoster, true);
   process.stdout.write(JSON.stringify({ electron: process.versions.electron,
     arch: process.arch, platform: process.platform, dpapi: true, storage: true,
-    signal: true, signalJs: true }) + '\\n');
+    signal: true, signalJs: true, stockProvider: true }) + '\\n');
 }).catch(error => { console.error(error); process.exitCode = 1; });
 `;
 const signalJs = path.join(signalRoot, '@signalapp/libsignal-client/dist/index.js');
+const selector = path.join(archive, 'apps/client/windows/electron/friends-stock-messaging.cjs');
 const result = spawnSync(electron, ['-e', probe,
-  ...Object.values(native).map(file => path.join(resources, file)), signalJs], {
+  ...Object.values(native).map(file => path.join(resources, file)), signalJs, selector, archive, resources], {
   cwd: packageDir, env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
   encoding: 'utf8', windowsHide: true, timeout: 60000, maxBuffer: 1024 * 1024,
 });
@@ -149,7 +172,7 @@ if (result.error) throw result.error;
 assert.equal(result.status, 0, `Stock candidate native probe failed: ${result.stderr}`);
 assert.deepEqual(JSON.parse(result.stdout.trim()), {
   electron: '45.2.1', arch: 'x64', platform: 'win32',
-  dpapi: true, storage: true, signal: true, signalJs: true,
+  dpapi: true, storage: true, signal: true, signalJs: true, stockProvider: true,
 });
 console.log(JSON.stringify({ result: 'FRIENDS_STOCK_CANDIDATE_NATIVE_PASS',
   packageDir, hashes }));

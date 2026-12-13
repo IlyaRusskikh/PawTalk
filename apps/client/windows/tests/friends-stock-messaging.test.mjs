@@ -4,9 +4,9 @@ import test from 'node:test';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
-const { loadStockFriendsMessaging, parseStockProfile } = require('../electron/friends-stock-messaging.cjs');
+const { loadStockFriendsMessaging, parseStockProfile, selectFriendsMessaging } = require('../electron/friends-stock-messaging.cjs');
 
-const nativeDigests = Object.freeze({ storage: '1'.repeat(64), signalNative: '2'.repeat(64),
+const nativeDigests = Object.freeze({ dpapi: '0'.repeat(64), storage: '1'.repeat(64), signalNative: '2'.repeat(64),
   signalJavaScript: '3'.repeat(64), signalManifest: '4'.repeat(64), platformManifest: '5'.repeat(64) });
 const policy = Object.freeze({ version: 1, policy: 'community-members', maximumRequests: 4,
   directTextTTL: 30_000, rosterLifetimeMs: 120_000, writerLifetimeMs: 240_000,
@@ -23,6 +23,7 @@ function qualification(overrides = {}) {
     packageMetadata: { pawtalkFriendsNativeMessaging: policy },
     digestFile(file) {
       calls.push(['digest', file]);
+      if (file.endsWith('pawtalk_friends_dpapi.node')) return nativeDigests.dpapi;
       if (file.endsWith('pawtalk_dm_storage.node')) return nativeDigests.storage;
       if (file.endsWith('@signalapp+libsignal-client.node')) return nativeDigests.signalNative;
       if (file.endsWith(path.join('dist', 'index.js'))) return nativeDigests.signalJavaScript;
@@ -61,9 +62,34 @@ test('a build-authored candidate binds only the qualified native and Signal API 
   assert.equal(messaging.firstContactRequests.nativeSignal.requireCompleteTextRoster, true);
   assert.deepEqual(messaging.firstContactRequests.nativeSignal.ordinaryPreKeys, policy.ordinaryPreKeys);
   assert.deepEqual(calls.map(([kind]) => kind),
-    ['digest', 'digest', 'digest', 'digest', 'digest', 'package', 'package', 'storage', 'signal']);
-  assert.ok(calls[1][1].includes(path.join('friends-signal', 'node_modules', '@signalapp', 'libsignal-client')));
-  assert.ok(calls[7][1].endsWith('pawtalk_dm_storage.node'));
+    ['digest', 'digest', 'digest', 'digest', 'digest', 'digest', 'package', 'package', 'storage', 'signal']);
+  assert.ok(calls[2][1].includes(path.join('friends-signal', 'node_modules', '@signalapp', 'libsignal-client')));
+  assert.ok(calls[8][1].endsWith('pawtalk_dm_storage.node'));
+});
+
+test('Main selects only the build-authored stock profile and preserves the ordinary and development paths', async () => {
+  const seen = [];
+  const fallback = () => { seen.push('fallback'); return { acceptedConsent: true }; };
+  const stock = { firstContactRequests: true };
+  const options = { packaged: true, platform: 'win32', appPath: path.resolve('app.asar'),
+    resourcesPath, friendsDPAPI: dpapi, fallback,
+    readPackageMetadata(file) { seen.push(file); return { pawtalkFriendsNativeMessaging: policy }; },
+    async loadStock(input) { seen.push(input.packageMetadata); return stock; } };
+  assert.equal(await selectFriendsMessaging(options), stock);
+  assert.deepEqual(seen, [path.join(options.appPath, 'package.json'), { pawtalkFriendsNativeMessaging: policy }]);
+  seen.length = 0;
+  assert.deepEqual(await selectFriendsMessaging({ ...options, readPackageMetadata: () => ({}),
+    loadStock: async () => null }), { acceptedConsent: true });
+  assert.deepEqual(seen, ['fallback']);
+  seen.length = 0;
+  const development = { firstContactRequests: { openWorker() {} } };
+  assert.equal(await selectFriendsMessaging({ ...options, packaged: false, development }), development);
+  assert.deepEqual(seen, []);
+  await assert.rejects(selectFriendsMessaging({ ...options, development }), /development provider is forbidden/);
+  assert.deepEqual(seen, []);
+  await assert.rejects(selectFriendsMessaging({ ...options,
+    loadStock: async () => { throw new Error('native digest differs'); } }), /native digest differs/);
+  assert.equal(seen.includes('fallback'), false);
 });
 
 test('missing policy fields, excessive lifetimes and unsupported admission modes fail before native loading', async () => {
