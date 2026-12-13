@@ -217,6 +217,81 @@ def ear23_community_only(c, client_file, source):
         print('PASS EAR-23 exact stock API 3 Community after Docker restart; Relay closed')
 
 
+def ear24_test_only_host_genesis(c, installed, runtime_root, relay_id, generation, source):
+    """Commit SQL F through the real Host socket, with a pinned test process.
+
+    This helper is compiled from Go tests and is never part of the installed
+    Server image. Its one-shot container uses that exact image and volume, but
+    replaces PID 1 with the test binary; ordinary Server startup stays closed.
+    """
+    binary = Path(runtime_root) / 'pawtalk-genesis.test'
+    build = subprocess.run(['go', 'test', '-c', '-o', str(binary), '.'], cwd=source/'apps/server',
+                           env={**os.environ, 'CGO_ENABLED': '0', 'GOOS': 'linux', 'GOARCH': 'amd64'},
+                           capture_output=True, timeout=600)
+    if build.returncode:
+        raise RuntimeError('Test-only Go genesis helper failed to build:\n' +
+                           build.stderr.decode(errors='replace')[-2000:])
+    binary.chmod(0o755)
+    floor = release.read_relay_recovery_floor(c.directory)
+    assert floor['authority']['genesisAvailable'] is True
+    operation = floor['authority']['committed']['operation']
+    binding = {'project': installed['project'], 'relayId': relay_id,
+               'generation': generation, 'runtimeId': os.urandom(16).hex()}
+    encoded = json.dumps({field: binding[field] for field in runtime._RELAY_BINDING_PATTERNS},
+                         separators=(',', ':'))
+    image = installed['image']
+    image_id = docker('image', 'inspect', '--format', '{{.Id}}', image)
+    with c.relay_recovery.runtime_socket(runtime_root, 65532) as (directory, listener, secret):
+        container_id = docker('create', '--restart', 'no', '--network', 'none',
+                              '--tmpfs', '/tmp:rw,noexec,nosuid,size=16m',
+                              '--user', '65532:65532',
+                              '--mount', f'type=volume,source={installed["volume"]},target=/data',
+                              '--mount', f'type=bind,source={directory},target={runtime.RELAY_RUNTIME_MOUNT},readonly',
+                              '-e', 'PAWTALK_TEST_INSTALLED_RELAY_GENESIS=1',
+                              '-e', 'PAWTALK_RELAY_HOST_BINDING=' + encoded,
+                              '-e', 'PAWTALK_RELAY_GENESIS_OPERATION=' + operation,
+                              '--entrypoint', '/pawtalk-genesis.test', image,
+                              '-test.run=^TestInstalledRelayGenesisHostSocketHelper$', '-test.v')
+        try:
+            # /run can be noexec on real hosts. Copy the test executable into
+            # this disposable container layer before its exact PID 1 starts.
+            docker('cp', str(binary), container_id + ':/pawtalk-genesis.test')
+            docker('start', container_id)
+            info = json.loads(docker('inspect', container_id))[0]
+            mounts = {entry['Destination']: entry for entry in info['Mounts']}
+            qualified = (info['Image'] == image_id and info['Config']['User'] == '65532:65532'
+                         and info['State']['Running'] is True and info['State']['Pid'] > 1
+                         and mounts['/data']['Type'] == 'volume'
+                         and mounts['/data']['Name'] == installed['volume']
+                         and mounts[runtime.RELAY_RUNTIME_MOUNT]['Source'] == str(directory)
+                         and mounts[runtime.RELAY_RUNTIME_MOUNT]['RW'] is False)
+            if not qualified:
+                logs = subprocess.run(['docker', 'logs', container_id], capture_output=True, timeout=10)
+                raise AssertionError('Test genesis process did not match image, UID, volume and Host mount: ' +
+                                     json.dumps({'image': info['Image'], 'expectedImage': image_id,
+                                                 'user': info['Config']['User'], 'state': info['State'],
+                                                 'mounts': info['Mounts'],
+                                                 'logs': (logs.stdout + logs.stderr).decode(errors='replace')[-2000:]}))
+            process = runtime.RelayRuntimeProcess(info['State']['Pid'])
+            try:
+                with ThreadPoolExecutor(max_workers=1) as worker:
+                    serving = worker.submit(c.relay_recovery.serve_runtime_process,
+                                            listener, binding, secret, process)
+                    try:
+                        waited = subprocess.run(['docker', 'wait', container_id], capture_output=True, timeout=30)
+                        assert waited.returncode == 0 and waited.stdout.strip() == b'0', (
+                            waited.stdout, waited.stderr, subprocess.run(['docker', 'logs', container_id],
+                            capture_output=True).stdout)
+                    finally:
+                        subprocess.run(['docker', 'rm', '-f', container_id], capture_output=True, timeout=20)
+                    serving.result(timeout=15)
+            finally:
+                process.close()
+        finally:
+            subprocess.run(['docker', 'rm', '-f', container_id], capture_output=True, timeout=20)
+    assert release.read_relay_recovery_floor(c.directory)['authority'].get('genesisAvailable') is None
+
+
 def ear24_v3_closed(c, client_file, source):
     """Use the ordinary Supervisor path and a real sibling Compose Server.
 
@@ -269,7 +344,9 @@ def ear24_v3_closed(c, client_file, source):
     with patch.object(release, 'RELAY_RECOVERY_ARTIFACTS',
                       {'compose': {image_digest: 3}, 'windows': {}}):
         c.provision_relay_authority(relay_id, generation)
+        c.runtime.stop(installed, config)
         with tempfile.TemporaryDirectory(prefix='pawtalk-relay-ear24-', dir='/run') as runtime_root:
+            ear24_test_only_host_genesis(c, installed, Path(runtime_root), relay_id, generation, source)
             with ThreadPoolExecutor(max_workers=1) as worker:
                 ready = Event()
                 future = worker.submit(c.serve_relay_authority, Path(runtime_root), relay_id,
