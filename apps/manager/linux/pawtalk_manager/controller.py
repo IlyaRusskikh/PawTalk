@@ -1267,6 +1267,14 @@ class RelayRecoveryAuthority:
                 data = self.handle_runtime_request(request, binding, secret, deadline, require_live)
                 connection.settimeout(_remaining_relay_host_window(deadline, 'host exchange'))
                 connection.sendall(len(data).to_bytes(4, 'big') + data)
+                observer = getattr(self, '_live_f_observer', None)
+                if observer is not None and _process is not None:
+                    try:
+                        observer.record_authenticated_exchange(request, data)
+                    except (OSError, ValueError):
+                        # The authority reply remains valid even when this
+                        # optional, RAM-only identity witness is unavailable.
+                        pass
             except (OSError, ValueError, RecursionError):
                 return
 
@@ -1477,6 +1485,7 @@ class Controller:
         self.relay_reset_journal = self.directory/'relay-reset-operation.json'
         self.relay_restore_receipt = self.directory/'relay-restore-receipt.json'
         self.relay_recovery = RelayRecoveryAuthority(self.directory)
+        self._capacity_live_f_observation = None
         if runtime is None and WINDOWS:
             from .native import NativeRuntime
             runtime = NativeRuntime(self.root)
@@ -1484,6 +1493,15 @@ class Controller:
 
     def state(self):
         return json.loads(self.state_file.read_text())
+
+    def initialize_installed_capacity_identity_from_live_f(self):
+        """Explicit in-process Host operation; supervisor never invokes it automatically."""
+        self.relay_recovery._require_admin()
+        observer = self._capacity_live_f_observation
+        if observer is None:
+            from .relay_capacity_store import CapacityUnavailable
+            raise CapacityUnavailable('No current exact-process Relay F witness')
+        return observer.initialize_fresh(self.directory)
 
     def require_compatible_server(self, state):
         require_compatible_relay_server(self.directory, state, windows=WINDOWS)
@@ -2057,6 +2075,21 @@ class Controller:
                 attachment_options['terminal_checkpoint_on_request'] = True
             with (self.runtime.relay_process(state, config, run_directory, **attachment_options) as process,
                   ExitStack() as capacity_resources):
+                if callable(getattr(process, 'require_live', None)):
+                    from .relay_capacity_live_f import LiveRelayFObservation
+                    live_f = LiveRelayFObservation(binding, secret, process)
+                    if self._capacity_live_f_observation is not None:
+                        raise ValueError('Another live Relay F observer is active')
+                    self._capacity_live_f_observation = live_f
+                    self.relay_recovery._live_f_observer = live_f
+
+                    def clear_live_f():
+                        if self._capacity_live_f_observation is live_f:
+                            self._capacity_live_f_observation = None
+                        if getattr(self.relay_recovery, '_live_f_observer', None) is live_f:
+                            self.relay_recovery._live_f_observer = None
+
+                    capacity_resources.callback(clear_live_f)
                 if capacity_wire_factory is not None:
                     from .relay_capacity_wire import (NeutralCapacityWire, neutral_runtime_ids,
                                                       serve_neutral_capacity_process)

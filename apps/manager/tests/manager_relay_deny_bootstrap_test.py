@@ -12,6 +12,8 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'apps/manager/linux'))
 from pawtalk_manager import config, controller, relay_deny_policy, relay_deny_policy_bootstrap as bootstrap, release
 from pawtalk_manager import windows_relay_archive_handles
+from pawtalk_manager.relay_capacity_live_f import LiveRelayFObservation
+from pawtalk_manager.relay_capacity_store import CapacityUnavailable
 
 
 @unittest.skipUnless(sys.platform == 'win32', 'requires native NTFS handles')
@@ -262,6 +264,35 @@ class DenyBootstrapTests(unittest.TestCase):
     def _runtime_exchange(self, operation, request):
         return self.manager.relay_recovery.deny_policy_runtime(
             operation, self.binding, request, self.secret, time.monotonic() + 4)
+
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux installed Host identity')
+    def test_available_v3_capability_can_witness_explicit_capacity_identity(self):
+        self.directory.chmod(0o700)
+        (self.directory / release.RELAY_PROVISIONED_FILE).unlink()
+        self.manager.relay_recovery.path.unlink()
+        self.manager.relay_recovery.provision(self.generation, 2, self.head, relay_id=self.relay_id)
+        self.manager.establish_relay_deny_policy()
+        request = self._runtime_request('deny-policy-capabilities', head=self.head)
+        response = self._runtime_exchange('deny-policy-capabilities', request)
+        class Process:
+            live = True
+            def require_live(self):
+                if not self.live:
+                    raise ValueError('process exited')
+        process = Process()
+        latch = LiveRelayFObservation(self.binding, self.secret, process)
+        import json
+        frame = json.dumps({'operation': 'deny-policy-capabilities', 'request': request},
+                           separators=(',', ':')).encode()
+        with self.assertRaises(CapacityUnavailable):
+            latch.record_authenticated_exchange(frame, json.dumps(response | {'mac': '0' * 64}).encode())
+        with self.assertRaises(CapacityUnavailable):
+            latch.record_authenticated_exchange(frame, json.dumps(response | {'status': 'unavailable'}).encode())
+        latch.record_authenticated_exchange(frame, json.dumps(response).encode())
+        identity = latch.initialize_fresh(self.directory)
+        self.assertEqual(identity.current_scope()['relayGeneration'], self.generation)
+        with self.assertRaises(CapacityUnavailable):
+            latch.initialize_fresh(self.directory)
 
     def test_positive_discovery_transition_and_exact_crash_retry(self):
         self.manager.establish_relay_deny_policy()

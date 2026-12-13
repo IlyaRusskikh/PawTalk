@@ -4,7 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from threading import Event
+from threading import Event, Thread
 from unittest.mock import patch
 import base64
 import hashlib
@@ -23,6 +23,8 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'apps/manager/linux'))
 from pawtalk_manager import cli, controller, release, runtime
 from pawtalk_manager.config import save
+from pawtalk_manager.relay_capacity_live_f import LiveRelayFObservation
+from pawtalk_manager.relay_capacity_store import CapacityUnavailable
 
 
 requires_linux_peer = unittest.skipUnless(sys.platform == 'linux' and hasattr(socket, 'SO_PEERCRED'),
@@ -137,6 +139,104 @@ class RelayRecoveryAuthorityTests(unittest.TestCase):
         binding, request, secret = self.transition_request(action, **changes)
         self.assertEqual(self.authority.transition_runtime(binding, request, secret, 1000),
                          {'mac': transition_mac(secret, 'response', request)})
+
+    @requires_linux_peer
+    def test_exact_authority_socket_latches_f_for_explicit_capacity_identity(self):
+        relay_id = 'a' * 64
+        self.manager.directory.chmod(0o700)
+        self.authority.provision(self.generation, 2, self.first, relay_id=relay_id)
+        self.authority.prepare(self.project, self.generation, self.first, self.next)
+        self.authority.finalize(self.project, self.generation, self.next)
+        now = time.time_ns() // 1_000_000
+        binding, request, secret = self.observation_request(head=self.next,
+            issuedAtMs=now, expiresAtMs=now + 4000)
+        request['mac'] = observation_mac(secret, 'request', request)
+        process = FixtureRuntimeProcess()
+        latch = LiveRelayFObservation(binding, secret, process)
+        self.authority._live_f_observer = latch
+        with self.assertRaises(CapacityUnavailable):
+            latch.initialize_fresh(self.manager.directory)
+        server, host = socket.socketpair()
+        frame = json.dumps({'operation': 'observe', 'request': request},
+                           separators=(',', ':')).encode()
+        worker = Thread(target=self.authority.serve_runtime_connection,
+                        args=(host, binding, secret, process.peer), kwargs={'_process': process})
+        worker.start()
+        with server:
+            server.sendall(socket_frame(frame))
+            server.shutdown(socket.SHUT_WR)
+            size = int.from_bytes(server.recv(4), 'big')
+            response = server.recv(size)
+            self.assertEqual(json.loads(response), {'mac': observation_mac(secret, 'response', request)})
+        worker.join(timeout=3)
+        self.assertFalse(worker.is_alive())
+        identity = latch.initialize_fresh(self.manager.directory)
+        self.assertEqual(identity.current_scope()['relayID'], relay_id)
+        with self.assertRaises(CapacityUnavailable):
+            latch.initialize_fresh(self.manager.directory)
+
+    @requires_linux_peer
+    def test_capacity_identity_witness_expires_and_cannot_replay_or_override_f(self):
+        relay_id = 'a' * 64
+        self.manager.directory.chmod(0o700)
+        self.authority.provision(self.generation, 2, self.first, relay_id=relay_id)
+        self.authority.prepare(self.project, self.generation, self.first, self.next)
+        self.authority.finalize(self.project, self.generation, self.next)
+        now = time.time_ns() // 1_000_000
+        binding, request, secret = self.observation_request(head=self.next,
+            issuedAtMs=now, expiresAtMs=now + 4000)
+        request['mac'] = observation_mac(secret, 'request', request)
+        frame = json.dumps({'operation': 'observe', 'request': request}).encode()
+        response = json.dumps(self.authority.observe_runtime(binding, request, secret, now)).encode()
+        ticking = [0.0]
+        process = FixtureRuntimeProcess()
+        latch = LiveRelayFObservation(binding, secret, process, clock=lambda: ticking[0])
+        with self.assertRaises(CapacityUnavailable):
+            latch.record_authenticated_exchange(frame, json.dumps({'mac': '0' * 64}).encode())
+        latch.record_authenticated_exchange(frame, response)
+        with self.assertRaises(CapacityUnavailable):
+            latch.record_authenticated_exchange(frame, response)
+        ticking[0] = 5.0
+        with self.assertRaises(CapacityUnavailable):
+            latch.initialize_fresh(self.manager.directory)
+        self.assertFalse((self.manager.directory.parent / 'pawtalk-host-identity').exists())
+
+    @requires_linux_root
+    def test_supervisor_exposes_explicit_live_f_operation_only_during_pinned_lifetime(self):
+        relay_id = 'a' * 64
+        self.manager.directory.chmod(0o700)
+        self.authority.provision(self.generation, 2, self.first, relay_id=relay_id)
+        runtime_root = self.root / 'capacity-identity-runtime'
+        runtime_root.mkdir(mode=0o700)
+        process = FixtureRuntimeProcess()
+
+        @contextmanager
+        def pin(_state, _config, _directory, **_options):
+            yield process
+
+        def serve(_listener, binding, secret, attached):
+            self.assertIs(attached, process)
+            observer = self.manager._capacity_live_f_observation
+            self.assertIsNotNone(observer)
+            self.assertFalse((self.manager.directory.parent / 'pawtalk-host-identity').exists())
+            now = time.time_ns() // 1_000_000
+            request = dict(binding, head=dict(self.first), nonce='e' * 64,
+                           issuedAtMs=now, expiresAtMs=now + 4000)
+            request['mac'] = observation_mac(secret, 'request', request)
+            frame = json.dumps({'operation': 'observe', 'request': request}).encode()
+            response = json.dumps(self.authority.observe_runtime(binding, request, secret, now)).encode()
+            observer.record_authenticated_exchange(frame, response)
+            identity = self.manager.initialize_installed_capacity_identity_from_live_f()
+            self.assertEqual(identity.current_scope()['relayID'], relay_id)
+
+        with (patch.object(self.manager, 'config', return_value={}),
+              patch.object(self.manager.runtime, 'start_relay', return_value={}),
+              patch.object(self.manager.runtime, 'relay_process', side_effect=pin),
+              patch.object(self.authority, 'serve_runtime_process', side_effect=serve)):
+            self.manager.serve_relay_authority(runtime_root, relay_id)
+        self.assertIsNone(self.manager._capacity_live_f_observation)
+        with self.assertRaises(CapacityUnavailable):
+            self.manager.initialize_installed_capacity_identity_from_live_f()
 
     def test_runtime_transition_prepares_exact_heads_and_observes_clean_finalize_recovery(self):
         self.provision()
