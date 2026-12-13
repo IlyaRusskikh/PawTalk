@@ -23,3 +23,4 @@ The authoritative detailed shapes remain [the server implementation](../apps/ser
 - [Connection audit](connection-audit.en.md) — event delivery, retained polling and verification limits.
 
 - [Friends and DM Relay](friends-dm-spec.en.md) · [Implementation ledger](friends-dm-implementation.en.md) · [Threat model](friends-dm-threat-model.en.md) — development specification and verification gates.
+- [EAR-23 Host capacity migration](ear23-host-capacity.en.md) — accepted A+ architecture and remaining production gates.

@@ -153,8 +153,31 @@ def has_relay_deny_policy_evidence(directory):
     return False
 
 
+def has_relay_capacity_evidence(directory):
+    """A partial capacity publication must never reopen the legacy Relay path.
+
+    The witness and command roots survive Server backup/reset separately from
+    the control directory. Presence is a fence, never proof of a valid policy.
+    """
+    local = ('relay-capacity.key', 'relay-capacity-policy.journal',
+             'relay-capacity-head.journal', 'relay-capacity-authority-anchor.journal')
+    independent = ('pawtalk-relay-capacity-witness',
+                   'pawtalk-relay-capacity-command', 'pawtalk-host-identity')
+    paths = [directory / name for name in local]
+    # Initializing each independent root precedes its first file. A crash in
+    # that gap is already an incomplete migration, not a fresh installation.
+    paths.extend(directory.parent / root for root in independent)
+    for path in paths:
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            continue
+        return True
+    return False
+
+
 def has_relay_recovery_evidence(directory):
-    if has_relay_deny_policy_evidence(directory):
+    if has_relay_deny_policy_evidence(directory) or has_relay_capacity_evidence(directory):
         return True
     for name in (FLOOR_FILE, RELAY_PROVISIONED_FILE, COMMUNITY_ONLY_BRIDGE_FILE, 'relay-final-checkpoint.sqlite',
                  'relay-reset-operation.json', 'relay-restore-receipt.json'):
@@ -171,6 +194,8 @@ def require_legacy_relay_authority(directory, floor):
     if ((floor is not None and floor['minimumProtocol'] >= RELAY_DENY_POLICY_PROTOCOL)
             or has_relay_deny_policy_evidence(directory)):
         raise ValueError('This Relay requires the negotiated deny policy bridge')
+    if has_relay_capacity_evidence(directory):
+        raise ValueError('This Relay requires the negotiated capacity policy bridge')
 
 
 def read_relay_recovery_floor(directory):

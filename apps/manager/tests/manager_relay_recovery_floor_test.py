@@ -60,6 +60,51 @@ class RecoveryFloorTests(unittest.TestCase):
                 self.check(dict(self.state, relayRecoveryActivated=True), windows=windows)
         self.assertFalse(self.floor.exists())
 
+    def test_partial_capacity_publication_fences_legacy_relay_but_allows_qualified_community(self):
+        # These roots outlive different backup/reset scopes. Even one surviving
+        # file is evidence of a policy transition, never a new-install signal.
+        evidence = (
+            self.control / 'relay-capacity.key',
+            self.control / 'relay-capacity-policy.journal',
+            self.control / 'relay-capacity-head.journal',
+            self.control / 'relay-capacity-authority-anchor.journal',
+            self.control.parent / 'pawtalk-relay-capacity-witness' / 'relay-capacity-witness.journal',
+            self.control.parent / 'pawtalk-relay-capacity-command' / 'relay-capacity-command.journal',
+            self.control.parent / 'pawtalk-relay-capacity-command' / 'relay-capacity-command.key',
+            self.control.parent / 'pawtalk-host-identity' / 'relay-capacity-identity.json',
+        )
+        qualified = {'compose': {self.digest}, 'windows': {self.archive}}
+        for path in evidence:
+            with self.subTest(path=path):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b'partial or corrupt')
+                try:
+                    self.assertTrue(recovery.has_relay_recovery_evidence(self.control))
+                    with self.assertRaisesRegex(ValueError, 'negotiated capacity policy bridge'):
+                        recovery.require_legacy_relay_authority(self.control, None)
+                    with self.assertRaisesRegex(ValueError, 'Missing Relay recovery floor'):
+                        self.check()
+                    with patch.object(recovery, 'COMMUNITY_ONLY_BRIDGE_ARTIFACTS', qualified):
+                        for windows in (False, True):
+                            self.assertEqual(recovery.community_start_mode(self.control, self.state, windows=windows),
+                                             'community-only')
+                finally:
+                    path.unlink()
+                    if path.parent != self.control:
+                        path.parent.rmdir()
+            self.assertFalse(recovery.has_relay_capacity_evidence(self.control))
+        for name in ('pawtalk-relay-capacity-witness', 'pawtalk-relay-capacity-command',
+                     'pawtalk-host-identity'):
+            with self.subTest(empty_root=name):
+                root = self.control.parent / name
+                root.mkdir()
+                try:
+                    self.assertTrue(recovery.has_relay_capacity_evidence(self.control))
+                    with self.assertRaisesRegex(ValueError, 'negotiated capacity policy bridge'):
+                        recovery.require_legacy_relay_authority(self.control, None)
+                finally:
+                    root.rmdir()
+
     def test_community_bridge_requires_exact_separately_qualified_artifact(self):
         self.write_floor(protocol=99)
         for windows in (False, True):
