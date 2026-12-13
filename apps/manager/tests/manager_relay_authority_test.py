@@ -945,12 +945,19 @@ class RelayRecoveryAuthorityTests(unittest.TestCase):
         lifetimes = []
         children = []
         witness_recorded = Event()
+        witness_outcomes = []
         original_record = LiveRelayFObservation.record_authenticated_exchange
 
         def record_witness(observation, request, response):
-            result = original_record(observation, request, response)
-            witness_recorded.set()
-            return result
+            try:
+                result = original_record(observation, request, response)
+                witness_outcomes.append('accepted')
+                return result
+            except (OSError, ValueError):
+                witness_outcomes.append('refused')
+                raise
+            finally:
+                witness_recorded.set()
 
         child_program = """
 import socket, sys
@@ -1025,11 +1032,13 @@ sys.stdin.buffer.read(1)
                     received_size = int.from_bytes(child.stdout.read(4), 'big')
                     received = child.stdout.read(received_size)
                     self.assertEqual(json.loads(received), {'mac': observation_mac(secret, 'response', request, protocol=protocol)})
+                    self.assertTrue(witness_recorded.wait(2), 'Host did not finish live-F witness attempt')
                     if operation == 'genesis':
+                        self.assertEqual(witness_outcomes[-1], 'refused')
                         with self.assertRaises(CapacityUnavailable):
                             self.manager.initialize_installed_capacity_identity_from_live_f()
                     else:
-                        self.assertTrue(witness_recorded.wait(2), 'Host did not finish latching live F')
+                        self.assertEqual(witness_outcomes[-1], 'accepted')
                         identity = self.manager.initialize_installed_capacity_identity_from_live_f()
                         self.assertEqual(identity.current_scope()['relayGeneration'], self.generation)
                         with self.assertRaises(CapacityUnavailable):

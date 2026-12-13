@@ -336,7 +336,9 @@ for wire in sys.stdin:
                                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
                 process = runtime.RelayRuntimeProcess(child.pid)
                 try:
-                    latch = LiveRelayFObservation(self.binding, self.secret, process)
+                    ticking = [0.0]
+                    latch = LiveRelayFObservation(self.binding, self.secret, process,
+                                                  clock=lambda: ticking[0])
                     authority._live_f_observer = latch
                     witness_recorded = Event()
                     witness_outcomes = []
@@ -388,7 +390,7 @@ for wire in sys.stdin:
 
                             short = self._runtime_request('deny-policy-capabilities', head=self.head)
                             short['nonce'] = 'b' * 64
-                            short['expiresAtMs'] = short['issuedAtMs'] + 100
+                            short['expiresAtMs'] = short['issuedAtMs'] + 1000
                             fields = (*self.binding.values(), short['nonce'], '1',
                                       str(short['issuedAtMs']), str(short['expiresAtMs']),
                                       *controller._relay_deny_head_fields(self.head))
@@ -396,7 +398,7 @@ for wire in sys.stdin:
                                 self.secret, 'pawtalk-relay-host-deny-policy-capabilities-request-v1', fields)
                             self.assertEqual(exchange(short, expect_witness=True)['status'], 'available')
                             self.assertEqual(witness_outcomes[-1], 'accepted')
-                            time.sleep(0.15)
+                            ticking[0] = 2.0
                             with self.assertRaises(CapacityUnavailable):
                                 latch.initialize_fresh(self.directory)
                             self.assertFalse((self.directory.parent / 'pawtalk-host-identity').exists())
