@@ -41,3 +41,27 @@ test('native activation cannot force a false positive when Windows denies focus'
   }), /did not gain native window and document focus/);
   assert.equal(activations, 1);
 });
+
+test('external activation failure still allows Main to acquire native focus later', async () => {
+  let polls = 0;
+  await requireInstalledMainForeground({
+    bringToFront: async () => {},
+    focusDocument: async () => {},
+    documentFocused: async () => true,
+    windowActive: async () => ++polls >= 9,
+    activateWindow: async () => { throw new Error('Windows denied activation'); },
+    pause: async () => {},
+  });
+  assert.equal(polls, 9);
+});
+
+test('failed external activation remains diagnostic if Main never gains focus', async () => {
+  await assert.rejects(requireInstalledMainForeground({
+    bringToFront: async () => {},
+    focusDocument: async () => {},
+    documentFocused: async () => true,
+    windowActive: async () => false,
+    activateWindow: async () => { throw new Error('Windows denied activation'); },
+    pause: async () => {},
+  }), /activation failed: Windows denied activation/);
+});

@@ -5,15 +5,17 @@ export async function requireInstalledMainForeground({ bringToFront, focusDocume
   await bringToFront();
   await focusDocument();
   let activated = false;
+  let activationError;
   for (let attempt = 0; attempt < 60; attempt++) {
     const active = await windowActive();
     const focused = await documentFocused();
     if (active === true && focused === true) return;
     if (!activated && attempt >= 5 && active !== true) {
-      await activateWindow();
       activated = true;
+      try { await activateWindow(); } catch (error) { activationError = error; }
     }
     await pause(100);
   }
-  throw new Error('Installed Client did not gain native window and document focus');
+  throw new Error('Installed Client did not gain native window and document focus' +
+    (activationError ? ` (activation failed: ${activationError.message})` : ''));
 }

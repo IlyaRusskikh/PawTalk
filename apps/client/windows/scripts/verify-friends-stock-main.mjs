@@ -22,7 +22,7 @@ delete env.PAWTALK_DEV_URL;
 const child = spawn(path.join(packageDir, 'PawTalk.exe'), [
   '--smoke', '--friends-stock-qa-visible', '--remote-debugging-address=127.0.0.1', '--remote-debugging-port=0',
   `--user-data-dir=${profile}`,
-], { cwd: packageDir, windowsHide: true, env, stdio: ['ignore', 'ignore', 'pipe'] });
+], { cwd: packageDir, env, stdio: ['ignore', 'ignore', 'pipe'] });
 let stderr = '';
 child.stderr.on('data', bytes => { stderr = (stderr + bytes.toString()).slice(-8192); });
 let socket;
@@ -112,7 +112,7 @@ try {
     const state = await evaluate('(async () => ({ nativeActive: await window.desktop.windowActive(), ' +
       'documentVisible: document.visibilityState, documentFocused: document.hasFocus(), ' +
       'focusEvents: window.__friendsStockFocusEvents }))()').catch(() => null);
-    throw new Error(`${error.message}: ${JSON.stringify(state)}`);
+    throw new Error(`${error.message}: ${JSON.stringify({ state, mainStderr: stderr })}`);
   }
   const preview = await evaluate(`window.desktop.friendsFirstDeviceSetupPreview(${JSON.stringify(created.profileId)})`);
   const foreground = await evaluate('({ visible: document.visibilityState, focused: document.hasFocus() })');
@@ -120,7 +120,7 @@ try {
   const focusEvents = await evaluate('window.__friendsStockFocusEvents');
   const access = await evaluate('window.desktop.getFriendsSystemAccess()');
   assert.equal(preview.status, 'setup-required',
-    `installed Main first-device preview did not become ready: ${JSON.stringify({ access, foreground, nativeActive, focusEvents })}`);
+    `installed Main first-device preview did not become ready: ${JSON.stringify({ access, foreground, nativeActive, focusEvents, mainStderr: stderr })}`);
   assert.match(preview.token ?? '', /^[a-f0-9]{32}$/u);
   console.log(JSON.stringify({ result: 'FRIENDS_STOCK_INSTALLED_MAIN_PASS',
     communityPreload: true, friendsIdentity: true, stockPolicy: true }));

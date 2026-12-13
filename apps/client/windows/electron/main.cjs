@@ -1720,6 +1720,13 @@ else {
     powerMonitor.on('suspend', () => { restoreAudio(); membershipIPC?.suspend();send('suspend', true); void hostCheck.cancel(); if (hosting.starting) hosting.cancelled = true; else void hosting.stop(t("Комната закрыта: компьютер перешёл в сон")); });
     powerMonitor.on('lock-screen', () => { restoreAudio(); send('ptt', false); });
     if (devURL) await win.loadURL(devURL); else await win.loadFile(appDocument);
+    // The hosted installed QA runner may focus the Chromium page without
+    // activating its native window. Only its explicit visible smoke can
+    // request foreground; protected Friends IPC still verifies isFocused().
+    if (visibleFriendsSmoke) {
+      win.focus();
+      console.error(`FRIENDS_STOCK_QA_NATIVE_WINDOW visible=${win.isVisible()} focused=${win.isFocused()}`);
+    }
     await confirmUpdateStarted(path.join(app.getPath('userData'), 'updates'), app.getVersion(), app.getPath('exe'));
     if (updatePreferences.enabled && app.isPackaged) void updater?.check();
   });
