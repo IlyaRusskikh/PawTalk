@@ -179,7 +179,7 @@ func TestRelayDenyPolicyPlatformStoppedWorkerNegotiation(t *testing.T) {
 						return verifyStandaloneRelayAuthorityDiagnosticV3(ctx, verified, binding, secret, time.Now, exchange, observe)
 					}
 					if err := closedDiagnostic(transport.exchangeDenyPolicy, transport.observe); err != nil {
-						t.Fatalf("ordinary closed-only Server rejected live v3 Host socket: %v", err)
+						t.Fatalf("closed-only diagnostic core rejected live v3 Host socket: %v", err)
 					}
 					if err := closedDiagnostic(func(ctx context.Context, wire []byte) ([]byte, error) {
 						reply, err := transport.exchangeDenyPolicy(ctx, wire)
@@ -193,12 +193,12 @@ func TestRelayDenyPolicyPlatformStoppedWorkerNegotiation(t *testing.T) {
 						altered["mac"] = strings.Repeat("0", 64)
 						return json.Marshal(altered)
 					}, transport.observe); err == nil {
-						t.Fatal("closed-only Server accepted a modified v3 Host reply")
+						t.Fatal("closed-only diagnostic core accepted a modified v3 Host reply")
 					}
 					missing := transport
 					missing.path += ".missing"
 					if err := closedDiagnostic(missing.exchangeDenyPolicy, missing.observe); err == nil {
-						t.Fatal("closed-only Server accepted an unavailable Host")
+						t.Fatal("closed-only diagnostic core accepted an unavailable Host")
 					}
 					if _, err := verified.db.ExecContext(ctx,
 						"UPDATE relay_admission_profile_bans SET banned=0 WHERE profile_id=?", banned); err != nil {
@@ -210,7 +210,7 @@ func TestRelayDenyPolicyPlatformStoppedWorkerNegotiation(t *testing.T) {
 						t.Fatal(err)
 					}
 					if drift == nil {
-						t.Fatal("closed-only Server accepted a v3 Host digest for different SQL policy")
+						t.Fatal("closed-only diagnostic core accepted a v3 Host digest for different SQL policy")
 					}
 					limits := relaySessionLimits{MaxPending: 4, MaxActive: 4,
 						ChallengeTTL: 30 * time.Second, SessionTTL: 2 * time.Minute}
