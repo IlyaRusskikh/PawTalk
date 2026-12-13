@@ -106,10 +106,21 @@ try {
 $binary = Join-Path $env:CARGO_TARGET_DIR 'x86_64-pc-windows-msvc/release/signal_node.dll'
 if (-not (Test-Path -LiteralPath $binary)) { throw 'Rebuilt Signal DLL is missing' }
 $maps = @(Get-ChildItem -LiteralPath $env:CARGO_TARGET_DIR -Recurse -Filter '*signal_node*.map' -File)
-if ($maps.Count -ne 1 -or $maps[0].Length -eq 0 -or $maps[0].Length -gt 32 * 1024 * 1024) {
-  throw "Expected one nonempty final Signal linker map at most 32 MiB, found $($maps.Count)"
+if ($maps.Count -ne 1 -or $maps[0].Length -eq 0 -or $maps[0].Length -gt 256 * 1024 * 1024) {
+  throw "Expected one nonempty final Signal linker map at most 256 MiB; found $($maps.Count), sizes $(@($maps | ForEach-Object Length) -join ',')"
 }
-Copy-Item -LiteralPath $maps[0].FullName -Destination (Join-Path $evidence 'signal_node.map')
+$mapHash = (Get-FileHash -LiteralPath $maps[0].FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+$mapZip = Join-Path $evidence 'signal_node.map.zip'
+Compress-Archive -LiteralPath $maps[0].FullName -DestinationPath $mapZip -CompressionLevel Optimal
+if ((Get-Item -LiteralPath $mapZip).Length -gt 32 * 1024 * 1024) {
+  throw "Compressed Signal linker map exceeds 32 MiB; source size $($maps[0].Length)"
+}
+$zip = [IO.Compression.ZipFile]::OpenRead($mapZip)
+try {
+  if ($zip.Entries.Count -ne 1 -or $zip.Entries[0].Length -ne $maps[0].Length) {
+    throw 'Compressed Signal linker map does not match the source length'
+  }
+} finally { $zip.Dispose() }
 Invoke-Captured dumpbin.exe @('/dependents', $binary) (Join-Path $evidence 'rebuilt-pe-dependents.txt') 1
 
 $rebuiltHash = (Get-FileHash -LiteralPath $binary -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -122,6 +133,8 @@ $result = [ordered]@{
   upstreamBuildHelpersSha256 = $helperScriptHash
   publishedNpmNodeSha256 = $publishedHash
   rebuiltDllSha256 = $rebuiltHash
+  rebuiltLinkerMapBytes = $maps[0].Length
+  rebuiltLinkerMapSha256 = $mapHash
   exactByteMatch = ($rebuiltHash -eq $publishedHash)
   conclusion = $(if ($rebuiltHash -eq $publishedHash) {
     'EXACT_BYTE_MATCH_REQUIRES_INDEPENDENT_REVIEW'
