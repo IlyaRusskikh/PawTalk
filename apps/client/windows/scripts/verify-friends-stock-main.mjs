@@ -19,7 +19,7 @@ const env = friendsStockProbeEnv(process.env);
 delete env.ELECTRON_RUN_AS_NODE;
 delete env.PAWTALK_DEV_URL;
 const child = spawn(path.join(packageDir, 'PawTalk.exe'), [
-  '--smoke', '--remote-debugging-address=127.0.0.1', '--remote-debugging-port=0',
+  '--smoke', '--friends-stock-qa-visible', '--remote-debugging-address=127.0.0.1', '--remote-debugging-port=0',
   `--user-data-dir=${profile}`,
 ], { cwd: packageDir, windowsHide: true, env, stdio: ['ignore', 'ignore', 'pipe'] });
 let stderr = '';
@@ -79,15 +79,24 @@ try {
   await until('typeof window.desktop?.capabilities === "function"', 'Community preload');
   await rpc('Page.bringToFront');
   await evaluate('window.focus()');
-  await until('document.hasFocus()', 'Friends foreground');
+  await until('document.visibilityState === "visible" && document.hasFocus()', 'visible Friends foreground');
   const capabilities = await evaluate('window.desktop.capabilities()');
   assert.equal(capabilities.packaged, true);
   await until('window.desktop.getFriendsIdentity().then(()=>true,()=>false)', 'Friends staged IPC');
   assert.equal(await evaluate('window.desktop.getFriendsIdentity()'), null);
   const created = await evaluate('window.desktop.createFriendsIdentity()');
   assert.match(created?.profileId ?? '', /^[a-f0-9]{64}$/u);
+  try {
+    await until('window.desktop.getFriendsSystemAccess().then(state => state === "available")', 'Friends system access');
+  } catch (error) {
+    const state = await evaluate('window.desktop.getFriendsSystemAccess()').catch(() => 'unavailable');
+    throw new Error(`${error.message}: ${state}`);
+  }
   const preview = await evaluate(`window.desktop.friendsFirstDeviceSetupPreview(${JSON.stringify(created.profileId)})`);
-  assert.equal(preview.status, 'setup-required', 'installed Main did not select the stock policy');
+  const foreground = await evaluate('({ visible: document.visibilityState, focused: document.hasFocus() })');
+  const access = await evaluate('window.desktop.getFriendsSystemAccess()');
+  assert.equal(preview.status, 'setup-required',
+    `installed Main first-device preview did not become ready: ${JSON.stringify({ access, foreground })}`);
   assert.match(preview.token ?? '', /^[a-f0-9]{32}$/u);
   console.log(JSON.stringify({ result: 'FRIENDS_STOCK_INSTALLED_MAIN_PASS',
     communityPreload: true, friendsIdentity: true, stockPolicy: true }));

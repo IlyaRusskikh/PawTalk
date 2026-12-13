@@ -1659,7 +1659,14 @@ else {
       (permission === 'fullscreen' || permission === 'display-capture' && details.isMainFrame === true ||
         permission === 'media' && details.mediaType === 'audio'));
     const windowIcon = nativeImage.createFromPath(path.join(__dirname, '../assets/pawtalk.png'));
-    const showOnLaunch = !process.argv.includes('--smoke') && !(process.argv.includes('--start-in-tray') && !pendingInvitation);
+    // Installed Friends QA must exercise the same foreground gate as a user.
+    // Keep the ordinary smoke's no-protocol-registration behavior.
+    const visibleFriendsSmoke = app.isPackaged && process.platform === 'win32' &&
+      process.argv.includes('--smoke') && process.argv.includes('--friends-stock-qa-visible') &&
+      process.env.GITHUB_ACTIONS === 'true' && process.env.CI === 'true' &&
+      process.env.PAWTALK_FRIENDS_STOCK_QA === 'qualified-native-candidate';
+    const showOnLaunch = (!process.argv.includes('--smoke') || visibleFriendsSmoke) &&
+      !(process.argv.includes('--start-in-tray') && !pendingInvitation);
     win = new BrowserWindow({ show: false, width: 1240, height: 820, minWidth: 940, minHeight: 650, backgroundColor: '#191b22', title: 'PawTalk', icon: windowIcon,
       webPreferences: { preload: path.join(__dirname, 'preload.cjs'), contextIsolation: true, sandbox: true, nodeIntegration: false,
         backgroundThrottling: false, offscreen: process.argv.includes('--offscreen-smoke'),
