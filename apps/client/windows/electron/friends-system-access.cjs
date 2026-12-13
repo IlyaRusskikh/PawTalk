@@ -8,7 +8,9 @@ function unavailable(state) {
   return new Error(state === 'locked' ? 'FRIENDS_SYSTEM_LOCKED' : 'FRIENDS_SYSTEM_UNAVAILABLE');
 }
 
-function createFriendsSystemAccess({ platform, powerMonitor, isBound, onBlocked, publish }) {
+function createFriendsSystemAccess({ platform, powerMonitor, isBound, onBlocked, publish,
+  attachListener = (event, handler) => powerMonitor.on(event, handler),
+  detachListener = (event, handler) => powerMonitor.removeListener(event, handler) }) {
   let screenLocked = false;
   let suspended = false;
   let disposed = false;
@@ -87,7 +89,16 @@ function createFriendsSystemAccess({ platform, powerMonitor, isBound, onBlocked,
     suspend() { suspended = true; powerTransition(true); },
     resume() { suspended = false; powerTransition(false); },
   };
-  for (const [event, handler] of Object.entries(handlers)) powerMonitor.on(event, handler);
+  const attached = [];
+  try {
+    for (const [event, handler] of Object.entries(handlers)) {
+      attachListener(event, handler);
+      attached.push([event, handler]);
+    }
+  } catch (error) {
+    for (const [event, handler] of attached.reverse()) detachListener(event, handler);
+    throw error;
+  }
 
   return Object.freeze({
     status: () => observe(),
@@ -98,7 +109,7 @@ function createFriendsSystemAccess({ platform, powerMonitor, isBound, onBlocked,
       disposed = true;
       generation++;
       cancelRecovery();
-      for (const [event, handler] of Object.entries(handlers)) powerMonitor.removeListener(event, handler);
+      for (const [event, handler] of Object.entries(handlers)) detachListener(event, handler);
     },
   });
 }

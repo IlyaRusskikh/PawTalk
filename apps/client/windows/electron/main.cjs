@@ -94,6 +94,7 @@ const { registerFriendsProfileDetailsIPC, loadFriendsProfileDetails } = require(
 const { dmProfilePayloadCeiling } = require('./dm-profile-envelope.cjs');
 const { DMStorageKeyProvider, reauthorizedDMStorageId } = require('./dm-storage-keys.cjs');
 const { createFriendsProtection, friendsContainerKind } = require('./friends-protection.cjs');
+const { startFriendsBesideCommunity } = require('./friends-startup-stage.cjs');
 const { openDMTransactionalState } = require('./dm-transactional-state.cjs');
 const { Updater } = require('./updater.cjs');
 const { UpdatePreferences } = require('./update-settings.cjs');
@@ -174,7 +175,8 @@ function authorized(event) {
   if (event.sender !== win?.webContents || event.senderFrame !== win.webContents.mainFrame) throw new Error('Unauthorized IPC');
 }
 
-function configureFriendsHistory(identity, documentUrl, messaging, pawMigration, pawSettings) {
+function configureFriendsHistory(identity, documentUrl, messaging, pawMigration, pawSettings, stage) {
+  const ipcMain = stage.ipcMain;
   const messengerRoot = path.join(app.getPath('userData'), 'messenger');
   const reauthorizedDirectories = new Map();
   const nativePath = app.isPackaged
@@ -310,12 +312,14 @@ function configureFriendsHistory(identity, documentUrl, messaging, pawMigration,
   }
   let access;
   function publishAccess(state) {
+      if (!stage.active()) return;
       try {
         if (isBound()) contents.send('friends-system-access-changed', state);
       } catch {
         // Navigation and shutdown can replace the bound renderer.
       }
       if (state === 'available') queueMicrotask(() => {
+        if (!stage.active()) return;
         badges.refresh();
         void toasts.refresh();
         void history.resumeOutbox();
@@ -324,9 +328,12 @@ function configureFriendsHistory(identity, documentUrl, messaging, pawMigration,
   }
   const systemAccess = createFriendsSystemAccess({
     platform: process.platform, powerMonitor, isBound,
+    attachListener: (event, handler) => stage.listen(powerMonitor, event, handler),
+    detachListener() { /* The startup stage owns staged and published listeners. */ },
     onBlocked() { access?.onSystemRestriction(); },
     publish(state) { publishAccess(access ? access.status() : state); },
   });
+  stage.onAbort(() => systemAccess.dispose());
   const pawWindowId = randomUUID();
   const pawSessionId = randomUUID();
   const pawLock = createPawLockController({
@@ -334,6 +341,7 @@ function configureFriendsHistory(identity, documentUrl, messaging, pawMigration,
     idleSeconds: () => powerMonitor.getSystemIdleTime(), systemAccess,
     onRevoke() { access?.revokeTransition(); },
   });
+  stage.onAbort(() => pawLock.dispose());
   access = createPawLockAccess({ systemAccess, lock: pawLock, migration: pawMigration, settings: pawSettings,
     scope: { window: pawWindowId, session: pawSessionId },
     focused: () => isBound() && win.isVisible() && !win.isMinimized() && win.isFocused(),
@@ -353,6 +361,7 @@ function configureFriendsHistory(identity, documentUrl, messaging, pawMigration,
     onBlocked() { toasts.clear(); revokeHistory(); },
     publish: publishAccess,
   });
+  stage.onAbort(() => access.dispose());
   const openStore = async (profileId, initialize) => {
     if (process.platform !== 'win32' || !fs.existsSync(nativePath)) return null;
     const linkedDeviceId = await identity.readReauthorizedDevice(profileId);
@@ -438,6 +447,7 @@ function configureFriendsHistory(identity, documentUrl, messaging, pawMigration,
       if (mayRead()) contents.send('friends-notification-open', { peerId, messageId });
     },
   });
+  stage.onAbort(() => toasts.clear());
   ipcMain.handle('friends-windows-notification-capabilities', event => { authorized(event); return toasts.capabilities(); });
   const badges = createFriendsBadgeMonitor({
     mayRead,
@@ -451,6 +461,7 @@ function configureFriendsHistory(identity, documentUrl, messaging, pawMigration,
     },
     onActivityChanged: publishFriendsActivity,
   });
+  stage.onAbort(() => badges.clear());
   const history = createFriendsHistoryService({
     readIdentity: () => identity.getMessagingIdentity(),
     signLifecycleClosure: (entry, requireCurrent) => relayDevice.signLifecycleClosure(entry,
@@ -506,6 +517,7 @@ function configureFriendsHistory(identity, documentUrl, messaging, pawMigration,
       ...(galleryDraft && { galleryDraft, persistGalleryDraft: true, queueGallery: queueFriendsGalleryIntent, queueSelected: queueFriendsSelectedFileIntent }),
     },
   });
+  stage.onAbort(() => history.close());
   let clearFirstContactPreview;
   let clearOwnInvitePreview;
   let clearTemporaryOwnInvites;
@@ -536,22 +548,22 @@ function configureFriendsHistory(identity, documentUrl, messaging, pawMigration,
     access.invalidate();
     revokeHistory();
   }
-  win.on('blur', () => { transitionWindowRevision++; revokeHistory({ preserveGallery: galleryPickerOpen }); });
-  for (const event of ['hide', 'minimize', 'close']) win.on(event, () => { transitionWindowRevision++; revokeHistory(); });
-  win.on('focus', access.refresh);
-  for (const event of ['show', 'restore']) win.on(event, () => {
+  stage.listen(win, 'blur', () => { transitionWindowRevision++; revokeHistory({ preserveGallery: galleryPickerOpen }); });
+  for (const event of ['hide', 'minimize', 'close']) stage.listen(win, event, () => { transitionWindowRevision++; revokeHistory(); });
+  stage.listen(win, 'focus', access.refresh);
+  for (const event of ['show', 'restore']) stage.listen(win, event, () => {
     void history.resumeOutbox();
     ownDeviceRelay?.wake();
   });
-  contents.on('did-start-navigation', details => {
+  stage.listen(contents, 'did-start-navigation', details => {
     if (details.isMainFrame && !details.isSameDocument) revokeDocument();
   });
-  contents.on('did-finish-load', () => {
+  stage.listen(contents, 'did-finish-load', () => {
     documentReady = contents.getURL() === documentUrl;
     access.refresh();
   });
-  contents.on('render-process-gone', revokeDocument);
-  contents.on('destroyed', () => {
+  stage.listen(contents, 'render-process-gone', revokeDocument);
+  stage.listen(contents, 'destroyed', () => {
     revokeDocument();
     access.dispose();
   });
@@ -650,6 +662,7 @@ function configureFriendsHistory(identity, documentUrl, messaging, pawMigration,
     withAccess: work => history.withOwnDeviceRelayAccess(profileId => relayDevice.get(profileId), work),
     identity, devices: relayDevice, rosters: rosterReader, api: nativeSignal.api, policy: nativeSignal.ownDeviceSync, presence, mayRun: mayRead,
     temporaryOwnDevice: { membership: membershipClient, onRelationshipClosed: history.ownRelationshipClosed } });
+  if (ownDeviceRelay) stage.onAbort(() => ownDeviceRelay.stop());
   if (nativeSignal?.ownDeviceSync) registerTemporaryFriendsOwnDeviceSyncIPC({
     ipcMain, authorized, captureDocument: captureCurrentDocument, captureForeground, withSelectionAccess: withRelaySelection,
     identity, devices: relayDevice, rosters: rosterReader, membership: membershipClient, deviceNames: credentials,
@@ -1124,7 +1137,7 @@ function configureFriendsHistory(identity, documentUrl, messaging, pawMigration,
       } };
     },
   });
-  return Object.freeze({ ...history, initializePawLock: () => access.reload() });
+  return Object.freeze({ ...history, initializePawLock: () => access.reload(), activateFriends: () => access.refresh() });
 }
 
 function registerIPC() {
@@ -1654,14 +1667,18 @@ else {
     win.webContents.on('will-navigate', event => event.preventDefault());
     win.webContents.on('render-process-gone', restoreAudio);
     win.on('close', event => { if (!quitting) { event.preventDefault(); win.hide(); } });
-    const friendsIdentity = new FriendsIdentity(credentials);
-    const pawSettings = createPawLockSettings({ directory: path.join(app.getPath('userData'), 'paw-lock') });
-    const pawMigration = createPawLockProfileMigration({ identity: friendsIdentity, settings: pawSettings, credentials });
     const appDocument = path.join(__dirname, '../dist/index.html');
-    friendsHistory = configureFriendsHistory(friendsIdentity, devURL ? new URL(devURL).href : pathToFileURL(appDocument).href,
-      developmentFriendsMessaging ?? { acceptedConsent: createFriendsNativeConsentProvider({ credentials, friendsIdentity }) }, pawMigration, pawSettings);
-    await friendsHistory.initializePawLock();
-    registerIPC();
+    friendsHistory = await startFriendsBesideCommunity({ ipcMain, registerCommunity: registerIPC,
+      construct: friendsStage => {
+        const friendsIdentity = new FriendsIdentity(credentials);
+        const pawSettings = createPawLockSettings({ directory: path.join(app.getPath('userData'), 'paw-lock') });
+        const pawMigration = createPawLockProfileMigration({ identity: friendsIdentity, settings: pawSettings, credentials });
+        return configureFriendsHistory(friendsIdentity,
+          devURL ? new URL(devURL).href : pathToFileURL(appDocument).href,
+          developmentFriendsMessaging ?? { acceptedConsent: createFriendsNativeConsentProvider({ credentials, friendsIdentity }) },
+          pawMigration, pawSettings, friendsStage);
+      }, activate: candidate => candidate.activateFriends() });
+    if (!friendsHistory) console.error('Friends startup is unavailable');
     if (showOnLaunch) win.show();
     membershipIPC.start();
     if (native) {
