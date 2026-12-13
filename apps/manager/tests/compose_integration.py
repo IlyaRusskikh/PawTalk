@@ -7,6 +7,8 @@ The production allowlist/signature selection is separately tested without overri
 Pass --interactive-tui from a terminal to open the installed Manager with the test Server stopped.
 Pass --protected-migration to isolate the signed migration and post-cutover restart scenario.
 Pass --protected-migration-prepare to isolate maintenance restart and explicit rollback.
+Pass --ear23-community-only to check stock API 3 Community continuity after
+partial Relay capacity state, with a test-scoped exact image bridge.
 """
 import base64
 import contextlib
@@ -30,6 +32,7 @@ import tempfile
 import time
 import uuid
 from pathlib import Path
+from unittest.mock import patch
 sys.path.insert(0,str(Path(__file__).resolve().parents[3]/'apps/manager/linux'))
 from pawtalk_manager import bundles, cli, controller, release, runtime, preflight
 from pawtalk_manager.config import lock, save, write_config
@@ -148,6 +151,57 @@ def protected_migration(c, client_file, source, *, cutover=True):
 
     activate_and_verify(restarted,prepared,client)
     print('PASS protected cutover in real Compose, TLS and decrypted history after restart, original API 2 archive preserved')
+    return client, restarted.migration_status()['activation']['cutoverDigest']
+
+
+def ear23_community_only(c, client_file, source):
+    """A damaged Relay Host state cannot turn a stock Community room into Relay."""
+    client, cutover_digest = protected_migration(c,client_file,source)
+    # The baseline Compose fixture shortens only health waits and bypasses Host
+    # authority. This scenario must use the Manager-controlled runtime.
+    c.runtime = ShortRuntime(c.template,c.directory)
+    installed, config = c.state(), c.config()
+    assert installed['image'].startswith(release.IMAGE+'@')
+    image_digest = installed['image'].split('@',1)[1]
+    assert release.DIGEST.fullmatch(image_digest)
+    assert release.read_relay_recovery_floor(c.directory) is None
+    witness_root = c.directory.parent/'pawtalk-relay-capacity-witness'
+    witness_root.mkdir(mode=0o700)
+    (c.directory/'relay-capacity-policy.journal').write_bytes(b'corrupt incomplete policy')
+    # This is a crash boundary: the independent root survived, but no M record
+    # or core F can authorize Relay. An unaudited image is refused before stop.
+    assert release.has_relay_capacity_evidence(c.directory)
+    old_container = c.runtime.container(installed,config)['Id']
+    try:
+        c.runtime.start(installed,config)
+    except ValueError as error:
+        assert 'Missing Relay recovery floor' in str(error), str(error)
+    else:
+        raise AssertionError('Unqualified Community-only image was accepted')
+    assert c.runtime.container(installed,config)['Id'] == old_container
+    with patch.object(release,'COMMUNITY_ONLY_BRIDGE_ARTIFACTS',{'compose':{image_digest},'windows':set()}):
+        assert release.community_start_mode(c.directory,installed,windows=False) == 'community-only'
+        c.runtime.start(installed,config)
+        current = c.runtime.container(installed,config)
+        assert current['Id'] != old_container
+        assert current['Config']['Cmd'] == ['community-only-v1']
+        assert not any(key.upper().startswith(('PAWTALK_RELAY_','PAWTALK_TEST_RELAY_'))
+                       for key in current['Config']['Env'])
+        assert c.runtime.healthy(installed,config,installed['identity']) == installed['identity']
+        assert client('verify',cutoverDigest=cutover_digest) is True
+        certificate = ssl.get_server_certificate(('127.0.0.1',int(config['PAWTALK_PORT'])),timeout=10)
+        context = ssl.create_default_context(cadata=certificate)
+        with contextlib.closing(http.client.HTTPSConnection('127.0.0.1',int(config['PAWTALK_PORT']),context=context,timeout=10)) as connection:
+            connection.request('GET','/api/config')
+            response = connection.getresponse()
+            assert response.status == 200
+            assert json.loads(response.read())['apiProtocolVersion'] == 3
+            connection.request('GET','/api/dm/v1/capabilities')
+            response = connection.getresponse()
+            assert response.status == 404, response.status
+            response.read()
+        assert (c.directory/release.COMMUNITY_ONLY_BRIDGE_FILE).is_file()
+        print('PASS EAR-23 exact stock API 3 Community after partial capacity state; Relay closed')
 
 
 def choose_room_port(*,exclude=(),ephemeral_range=None,candidates=None):
@@ -194,8 +248,9 @@ def main():
         raise SystemExit('--interactive-tui needs a terminal (docker run -it)')
     source = Path(__file__).resolve().parents[3]
     prefix = 'pawtalk-ci-'+uuid.uuid4().hex[:12]
-    base = os.environ.get('PAWTALK_COMPOSE_TEST_IMAGE','pawtalk-server:local')
-    if not subprocess.run(['docker','image','inspect',base],capture_output=True).returncode == 0:
+    ear23 = '--ear23-community-only' in sys.argv[1:]
+    base = prefix+'-source:ear23' if ear23 else os.environ.get('PAWTALK_COMPOSE_TEST_IMAGE','pawtalk-server:local')
+    if ear23 or not subprocess.run(['docker','image','inspect',base],capture_output=True).returncode == 0:
         docker('build','-f',str(source/'apps/server/deploy/standalone.Dockerfile'),'-t',base,str(source))
     registry,project = prefix+'-registry',None
     fixture = ReleaseTests()
@@ -313,9 +368,12 @@ def main():
             assert once.returncode != 0
             print('PASS signed offline install, non-root Compose, one-time first-admin admission and no invitation in logs')
             prepare_migration = '--protected-migration-prepare' in sys.argv[1:]
-            if prepare_migration or '--protected-migration' in sys.argv[1:]:
+            if prepare_migration or '--protected-migration' in sys.argv[1:] or ear23:
                 with lock(c.directory/'operation.lock'):
-                    protected_migration(c,root/'client-keys.json',source,cutover=not prepare_migration)
+                    if ear23:
+                        ear23_community_only(c,root/'client-keys.json',source)
+                    else:
+                        protected_migration(c,root/'client-keys.json',source,cutover=not prepare_migration)
                 if prepare_migration:
                     native_client('verify')
                     print('PASS real Compose: reentered maintenance after restart, rolled back explicitly to API 2 and reopened encrypted history')
