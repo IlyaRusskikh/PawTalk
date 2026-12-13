@@ -49,15 +49,15 @@ copied binary hash, loads the module, calls availability and rejects an invalid
 HWND. The recipe checks tracked native inputs against the selected commit and
 requires the ordinary unpacked installer to omit Hello; the ordinary package
 smoke enforces that omission too. Manual Client CI run
-[`49039379155`](https://github.com/IlyaRusskikh/PawTalk/actions/runs/49039379155)
-completed successfully on exact source `aa2f274865e400dbe67b6e21649e2434ed55896d`
+[`49043259271`](https://github.com/IlyaRusskikh/PawTalk/actions/runs/49043259271)
+completed successfully on exact source `a459fac8e7706d6eed43f8898b6af0087dc254ca`
 with official Windows 2022 and 2025 MSVC/WinSDK toolchains. Both isolated
 installed QA probes reported `INSTALLED_QA_NATIVE_PASS`, with
 `stockFriendsWindows: false` and `noProductionActivation: true`. This qualifies
 the archived-source native build and installed QA probe on that commit. A
 configured Hello user, a real window prompt, stock Friends windows, and
-installed Main behavior remain open. Later IPC changes are outside that
-run's source coverage. The ordinary PawTalk
+installed Main behavior remain open. This run covers the recovery and device-link
+late-reply guards committed at that source revision. The ordinary PawTalk
 installer still does not activate Paw Lock.
 
 `paw-lock-native-adapter.cjs` now binds the controller-facing API to one Main-owned
