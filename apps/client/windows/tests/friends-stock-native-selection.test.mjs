@@ -10,6 +10,16 @@ const { assertPinnedSignalNativeSelection } = require('../electron/friends-stock
 
 test('real pinned node-gyp-build resolver cannot redirect Signal to an inherited prebuild or local build',
   { skip: process.platform !== 'win32' || process.arch !== 'x64' }, t => {
+    const selectors = ['@SIGNALAPP/LIBSIGNAL_CLIENT_WIN32_PREBUILD',
+      'PREBUILDS_ONLY', 'npm_config_arch', 'npm_config_platform', 'LIBC', 'ARM_VERSION'];
+    const inherited = new Map(selectors.map(key => [key, process.env[key]]));
+    for (const key of selectors) delete process.env[key];
+    t.after(() => {
+      for (const [key, value] of inherited) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    });
     const root = mkdtempSync(path.join(tmpdir(), 'pawtalk-signal-native-selection-'));
     t.after(() => {
       assert.ok(path.basename(root).startsWith('pawtalk-signal-native-selection-'));
@@ -40,13 +50,11 @@ test('real pinned node-gyp-build resolver cannot redirect Signal to an inherited
     mkdirSync(path.dirname(replacement), { recursive: true });
     writeFileSync(replacement, 'unapproved test prebuild');
     const override = '@SIGNALAPP/LIBSIGNAL_CLIENT_WIN32_PREBUILD';
-    const previous = process.env[override];
     try {
       process.env[override] = external;
       assert.throws(() => assertPinnedSignalNativeSelection(selection), /native selection differs/);
     } finally {
-      if (previous === undefined) delete process.env[override];
-      else process.env[override] = previous;
+      delete process.env[override];
     }
     const localBuild = path.join(platformPackage, 'build', 'Release', 'evil.node');
     mkdirSync(path.dirname(localBuild), { recursive: true });
