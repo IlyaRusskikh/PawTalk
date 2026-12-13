@@ -172,6 +172,46 @@ func TestRelayDenyPolicyPlatformStoppedWorkerNegotiation(t *testing.T) {
 					// Server's current SQL head and deny-policy digest.
 					transport := managerDenyPostResetTransport(t, host, binding, secret)
 					authority := startupRelayAuthority(verified, binding)
+					if _, err := queryRelayHostObservation(ctx, binding, plan.Head, secret, time.Now, transport.observe); err == nil {
+						t.Fatal("v3 Manager accepted a legacy v2 OBSERVE")
+					}
+					closedDiagnostic := func(exchange exchangeRelayDenyPolicy, observe exchangeRelayHostObservation) error {
+						return verifyStandaloneRelayAuthorityDiagnosticV3(ctx, verified, binding, secret, time.Now, exchange, observe)
+					}
+					if err := closedDiagnostic(transport.exchangeDenyPolicy, transport.observe); err != nil {
+						t.Fatalf("ordinary closed-only Server rejected live v3 Host socket: %v", err)
+					}
+					if err := closedDiagnostic(func(ctx context.Context, wire []byte) ([]byte, error) {
+						reply, err := transport.exchangeDenyPolicy(ctx, wire)
+						if err != nil {
+							return nil, err
+						}
+						var altered map[string]any
+						if json.Unmarshal(reply, &altered) != nil {
+							t.Fatal("Manager returned malformed v3 fixture reply")
+						}
+						altered["mac"] = strings.Repeat("0", 64)
+						return json.Marshal(altered)
+					}, transport.observe); err == nil {
+						t.Fatal("closed-only Server accepted a modified v3 Host reply")
+					}
+					missing := transport
+					missing.path += ".missing"
+					if err := closedDiagnostic(missing.exchangeDenyPolicy, missing.observe); err == nil {
+						t.Fatal("closed-only Server accepted an unavailable Host")
+					}
+					if _, err := verified.db.ExecContext(ctx,
+						"UPDATE relay_admission_profile_bans SET banned=0 WHERE profile_id=?", banned); err != nil {
+						t.Fatal(err)
+					}
+					drift := closedDiagnostic(transport.exchangeDenyPolicy, transport.observe)
+					if _, err := verified.db.ExecContext(ctx,
+						"UPDATE relay_admission_profile_bans SET banned=1 WHERE profile_id=?", banned); err != nil {
+						t.Fatal(err)
+					}
+					if drift == nil {
+						t.Fatal("closed-only Server accepted a v3 Host digest for different SQL policy")
+					}
 					limits := relaySessionLimits{MaxPending: 4, MaxActive: 4,
 						ChallengeTTL: 30 * time.Second, SessionTTL: 2 * time.Minute}
 					session, err := newManagedRelaySessionRuntime(verified, binding, limits, time.Now,
