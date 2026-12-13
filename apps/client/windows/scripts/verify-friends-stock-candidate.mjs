@@ -115,8 +115,7 @@ try {
     initialized.put('qa-marker', input, true);
     initialized.commit();
     initialized.close();
-    const verified = storage.open(db, key, 'verify');
-    verified.close();
+    assert.equal(storage.open(db, key, 'verify'), undefined);
     const reopened = storage.open(db, key, 'open');
     reopened.begin();
     assert.deepEqual(reopened.get('qa-marker'), input);
