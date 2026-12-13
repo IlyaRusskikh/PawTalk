@@ -308,25 +308,27 @@ def ear24_v3_closed(c, client_file, source):
         # A lost P cannot qualify another Host launch. The exact stock Server
         # can still be started without the Host binding and serves Community.
         policy_file = c.directory / 'relay-deny-policy-v1.json'
-        for damaged in (b'corrupt policy', None):
-            if damaged is None:
-                policy_file.unlink()
-            else:
-                policy_file.write_bytes(damaged)
-            try:
-                c.registered_relay_id(closed_launch=True)
-            except ValueError:
-                pass
-            else:
-                raise AssertionError('Damaged or missing deny policy qualified a Relay launch')
-            c.runtime.start(installed, config)
-            current = c.runtime.container(installed, config)
-            assert not any(value.startswith('PAWTALK_RELAY_HOST_BINDING=') for value in current['Config']['Env'])
-            assert all(item['Destination'] != runtime.RELAY_RUNTIME_MOUNT for item in current['Mounts'])
-            assert c.runtime.healthy(installed, config, installed['identity']) == installed['identity']
-            assert_community_http()
-            assert client('verify', cutoverDigest=cutover_digest) is True
-            c.runtime.stop(installed, config)
+        with patch.object(release, 'RELAY_RECOVERY_ARTIFACTS',
+                          {'compose': {image_digest: 3}, 'windows': {}}):
+            for damaged in (b'corrupt policy', None):
+                if damaged is None:
+                    policy_file.unlink()
+                else:
+                    policy_file.write_bytes(damaged)
+                try:
+                    c.registered_relay_id(closed_launch=True)
+                except ValueError as error:
+                    assert 'deny policy' in str(error).lower(), str(error)
+                else:
+                    raise AssertionError('Damaged or missing deny policy qualified a Relay launch')
+                c.runtime.start(installed, config)
+                current = c.runtime.container(installed, config)
+                assert not any(value.startswith('PAWTALK_RELAY_HOST_BINDING=') for value in current['Config']['Env'])
+                assert all(item['Destination'] != runtime.RELAY_RUNTIME_MOUNT for item in current['Mounts'])
+                assert c.runtime.healthy(installed, config, installed['identity']) == installed['identity']
+                assert_community_http()
+                assert client('verify', cutoverDigest=cutover_digest) is True
+                c.runtime.stop(installed, config)
         print('PASS EAR-24 v3 ordinary Host socket and mounted UID; damaged/missing P leaves Community healthy, Relay closed')
 
 
