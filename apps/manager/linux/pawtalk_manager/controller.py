@@ -1941,7 +1941,9 @@ class Controller:
                 raise ValueError('Cannot verify a pending Relay generation reset')
             self.runtime.assert_no_reset_worker(state)
 
-    def _qualified_relay_authority_locked(self, *, relay_id=None, legacy_launch=False):
+    def _qualified_relay_authority_locked(self, *, relay_id=None, legacy_launch=False, closed_launch=False):
+        if legacy_launch and closed_launch:
+            raise ValueError('Conflicting Relay launch qualification')
         if self._read_relay_reset_operation() is not None:
             raise ValueError('Complete the pending Relay generation reset before starting')
         state = read_relay_installation(self.directory)
@@ -1954,24 +1956,35 @@ class Controller:
         record = self.relay_recovery._read(state.get('project'), generation, require_artifact=True, relay_id=relay_id)
         if legacy_launch:
             require_legacy_relay_authority(self.directory, record)
+        if closed_launch:
+            if record['minimumProtocol'] >= RELAY_DENY_POLICY_PROTOCOL:
+                self.relay_recovery.require_deny_policy_startup(state, {
+                    'project': state['project'], 'relayId': record['authority']['relayId'],
+                    'generation': generation}, record)
+            else:
+                require_legacy_relay_authority(self.directory, record)
         authority = record['authority']
         if authority['pending'] is not None:
             raise ValueError('Resolve the pending Relay checkpoint before starting')
         return state, authority
 
-    def registered_relay_id(self, *, legacy_launch=False):
+    def registered_relay_id(self, *, legacy_launch=False, closed_launch=False):
         """Return the durable Relay identity of this qualified Linux installation."""
-        with self.qualified_relay_service(legacy_launch=legacy_launch) as relay_id:
+        with self.qualified_relay_service(legacy_launch=legacy_launch, closed_launch=closed_launch) as relay_id:
             return relay_id
 
     @contextmanager
-    def qualified_relay_service(self, *, legacy_launch=False):
-        """Keep authorization current through local unit publication."""
+    def qualified_relay_service(self, *, legacy_launch=False, closed_launch=False):
+        """Keep authorization current through local unit publication.
+
+        The closed-launch preflight never opens a mailbox. The supervisor
+        repeats the policy check under its launch lock before Compose.
+        """
         self.relay_recovery._require_admin()
         if sys.platform != 'linux':
             raise ValueError('Registered Relay service requires Linux')
         with lock(self.relay_recovery.lock_file, timeout=5):
-            _, authority = self._qualified_relay_authority_locked(legacy_launch=legacy_launch)
+            _, authority = self._qualified_relay_authority_locked(legacy_launch=legacy_launch, closed_launch=closed_launch)
             if 'relayId' not in authority:
                 raise ValueError('No registered Relay identity')
             yield authority['relayId']

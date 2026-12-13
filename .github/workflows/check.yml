@@ -27,6 +27,10 @@ on:
         description: Run isolated EAR-23 Community-only recovery on Linux Compose
         type: boolean
         default: false
+      ear24_compose_qa:
+        description: Run isolated EAR-24 v3 Host socket and Community fallback on Linux Compose
+        type: boolean
+        default: false
   workflow_call:
     inputs:
       component:
@@ -144,6 +148,10 @@ jobs:
       - name: Verify EAR-23 Community-only recovery with stock Linux Compose
         if: github.event_name == 'workflow_dispatch' && inputs.ear23_compose_qa && steps.scope.outputs.host == 'true' && matrix.runner == 'ubuntu-24.04'
         run: docker run --rm --network host --mount "type=bind,source=$GITHUB_WORKSPACE,target=/work,readonly" --mount type=bind,source=/var/run/docker.sock,target=/var/run/docker.sock -e PYTHONUNBUFFERED=1 pawtalk-vps-test:debian12 python3 apps/manager/tests/compose_integration.py --ear23-community-only
+        timeout-minutes: 25
+      - name: Verify EAR-24 ordinary v3 Host socket and stock Community fallback
+        if: github.event_name == 'workflow_dispatch' && inputs.ear24_compose_qa && steps.scope.outputs.host == 'true' && matrix.runner == 'ubuntu-24.04'
+        run: sudo python3 apps/manager/tests/compose_integration.py --ear24-v3-closed
         timeout-minutes: 25
       - name: Verify explicit rejection of frozen published Server 0.8.0
         if: steps.scope.outputs.client == 'true' || steps.scope.outputs.server == 'true'

@@ -16,6 +16,7 @@ class RelayDenyPolicyTest(unittest.TestCase):
         temporary = TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         manager = controller.Controller(Path(temporary.name))
+        self.manager = manager
         self.directory = manager.directory
         self.directory.mkdir(parents=True)
         self.anchor = manager.relay_recovery
@@ -95,6 +96,31 @@ class RelayDenyPolicyTest(unittest.TestCase):
         self.assertEqual(self.store.current(self.generation, self.first), {'policyDigest': self.empty_digest, 'rows': []})
         with self.assertRaisesRegex(ValueError, 'already activated'):
             self.establish()
+
+    def test_closed_supervisor_preflight_checks_current_v3_policy_and_anchor(self):
+        self.establish()
+        installed = json.loads((self.directory / 'installed.json').read_bytes())
+        release.RELAY_RECOVERY_ARTIFACTS['compose'][installed['image'].split('@', 1)[1]] = 3
+        config.atomic(self.directory / 'relay-deny-policy-key-v1', self.key.hex().encode('ascii'))
+        state = json.loads(self.anchor.path.read_bytes())
+        state['minimumProtocol'] = 3
+        config.save(self.anchor.path, state)
+
+        self.assertEqual(self.manager.registered_relay_id(closed_launch=True), self.relay_id)
+        with patch.object(controller, 'require_legacy_relay_authority', release.require_legacy_relay_authority):
+            with self.assertRaisesRegex(ValueError, 'negotiated deny policy bridge'):
+                self.manager.registered_relay_id(legacy_launch=True)
+
+        protected = self.policy_file.read_bytes()
+        for damaged in (b'corrupt', None):
+            with self.subTest(damaged=damaged):
+                if damaged is None:
+                    self.policy_file.unlink(missing_ok=True)
+                else:
+                    config.atomic(self.policy_file, damaged)
+                with self.assertRaises(ValueError):
+                    self.manager.registered_relay_id(closed_launch=True)
+                config.atomic(self.policy_file, protected)
 
     def test_exact_recovery_before_and_after_host_finalize(self):
         self.establish()

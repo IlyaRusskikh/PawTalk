@@ -9,8 +9,11 @@ Pass --protected-migration to isolate the signed migration and post-cutover rest
 Pass --protected-migration-prepare to isolate maintenance restart and explicit rollback.
 Pass --ear23-community-only to check stock API 3 Community continuity after
 partial Relay capacity state, with a test-scoped exact image bridge.
+Pass --ear24-v3-closed on a Linux host with Docker to check the ordinary
+supervisor's real v3 Host socket, Compose mount and Community-only refusal.
 """
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import errno
 import hashlib
@@ -29,6 +32,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+from threading import Event
 import time
 import uuid
 from pathlib import Path
@@ -213,6 +217,119 @@ def ear23_community_only(c, client_file, source):
         print('PASS EAR-23 exact stock API 3 Community after Docker restart; Relay closed')
 
 
+def ear24_v3_closed(c, client_file, source):
+    """Use the ordinary Supervisor path and a real sibling Compose Server.
+
+    This is a hosted Linux test: Docker must see the same /run mount source as
+    Manager. It does not provision capacity S/C or enable a mailbox owner.
+    """
+    if sys.platform != 'linux' or os.geteuid() != 0:
+        raise RuntimeError('EAR-24 Compose socket test requires a root Linux host')
+    with lock(c.directory/'operation.lock'):
+        client, cutover_digest = protected_migration(c, client_file, source)
+    c.runtime = ShortRuntime(c.template, c.directory)
+    installed, config = c.state(), c.config()
+    image_digest = installed['image'].split('@', 1)[1]
+    assert release.DIGEST.fullmatch(image_digest)
+    relay_id, generation = (hashlib.sha256(os.urandom(32)).hexdigest() for _ in range(2))
+
+    def assert_community_http():
+        certificate = ssl.get_server_certificate(('127.0.0.1', int(config['PAWTALK_PORT'])), timeout=10)
+        context = ssl.create_default_context(cadata=certificate)
+        with contextlib.closing(http.client.HTTPSConnection('127.0.0.1', int(config['PAWTALK_PORT']),
+                                                       context=context, timeout=10)) as connection:
+            connection.request('GET', '/api/config')
+            response = connection.getresponse()
+            assert response.status == 200
+            assert json.loads(response.read())['apiProtocolVersion'] == 3
+            connection.request('GET', '/api/dm/v1/capabilities')
+            response = connection.getresponse()
+            assert response.status == 404
+            response.read()
+
+    def wait_ready(ready, future):
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            if ready.wait(0.1):
+                return
+            if future.done():
+                future.result()
+        raise AssertionError('Managed Relay Supervisor did not pin the Server process')
+
+    def verified_log(container_id):
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            output = subprocess.run(['docker', 'logs', container_id], capture_output=True, timeout=10)
+            assert output.returncode == 0
+            if b'DM Relay Host authority head verified; Relay remains unavailable' in output.stdout + output.stderr:
+                return
+            time.sleep(0.2)
+        raise AssertionError('The ordinary Server did not authenticate the live Host authority')
+
+    with patch.object(release, 'RELAY_RECOVERY_ARTIFACTS',
+                      {'compose': {image_digest: 3}, 'windows': {}}):
+        c.provision_relay_authority(relay_id, generation)
+        with tempfile.TemporaryDirectory(prefix='pawtalk-relay-ear24-', dir='/run') as runtime_root:
+            with ThreadPoolExecutor(max_workers=1) as worker:
+                ready = Event()
+                future = worker.submit(c.serve_relay_authority, Path(runtime_root), relay_id,
+                                       on_ready=ready.set)
+                try:
+                    wait_ready(ready, future)
+                    assert c.runtime.healthy(installed, config, installed['identity']) == installed['identity']
+                    verified_log(c.runtime.container(installed, config)['Id'])
+                finally:
+                    c.runtime.stop(installed, config)
+                    future.result(timeout=30)
+            promotion = c.establish_relay_deny_policy()
+            assert promotion['status'] == 'activated'
+            assert c.registered_relay_id(closed_launch=True) == relay_id
+            with ThreadPoolExecutor(max_workers=1) as worker:
+                ready = Event()
+                future = worker.submit(c.serve_relay_authority, Path(runtime_root), relay_id,
+                                       on_ready=ready.set)
+                try:
+                    wait_ready(ready, future)
+                    current = c.runtime.container(installed, config)
+                    assert current['Config']['User'] == '65532:65532'
+                    authority = [item for item in current['Mounts']
+                                 if item['Destination'] == runtime.RELAY_RUNTIME_MOUNT]
+                    assert len(authority) == 1 and authority[0]['Source'].startswith(runtime_root + '/')
+                    assert authority[0]['RW'] is False
+                    assert any(value.startswith('PAWTALK_RELAY_HOST_BINDING=') for value in current['Config']['Env'])
+                    assert c.runtime.healthy(installed, config, installed['identity']) == installed['identity']
+                    verified_log(current['Id'])
+                    assert_community_http()
+                    assert client('verify', cutoverDigest=cutover_digest) is True
+                finally:
+                    c.runtime.stop(installed, config)
+                    future.result(timeout=30)
+
+        # A lost P cannot qualify another Host launch. The exact stock Server
+        # can still be started without the Host binding and serves Community.
+        policy_file = c.directory / 'relay-deny-policy-v1.json'
+        for damaged in (b'corrupt policy', None):
+            if damaged is None:
+                policy_file.unlink()
+            else:
+                policy_file.write_bytes(damaged)
+            try:
+                c.registered_relay_id(closed_launch=True)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError('Damaged or missing deny policy qualified a Relay launch')
+            c.runtime.start(installed, config)
+            current = c.runtime.container(installed, config)
+            assert not any(value.startswith('PAWTALK_RELAY_HOST_BINDING=') for value in current['Config']['Env'])
+            assert all(item['Destination'] != runtime.RELAY_RUNTIME_MOUNT for item in current['Mounts'])
+            assert c.runtime.healthy(installed, config, installed['identity']) == installed['identity']
+            assert_community_http()
+            assert client('verify', cutoverDigest=cutover_digest) is True
+            c.runtime.stop(installed, config)
+        print('PASS EAR-24 v3 ordinary Host socket and mounted UID; damaged/missing P leaves Community healthy, Relay closed')
+
+
 def choose_room_port(*,exclude=(),ephemeral_range=None,candidates=None):
     """Keep the fixture's listeners outside Linux's outgoing source-port pool."""
     if ephemeral_range is None:
@@ -258,8 +375,9 @@ def main():
     source = Path(__file__).resolve().parents[3]
     prefix = 'pawtalk-ci-'+uuid.uuid4().hex[:12]
     ear23 = '--ear23-community-only' in sys.argv[1:]
-    base = prefix+'-source:ear23' if ear23 else os.environ.get('PAWTALK_COMPOSE_TEST_IMAGE','pawtalk-server:local')
-    if ear23 or not subprocess.run(['docker','image','inspect',base],capture_output=True).returncode == 0:
+    ear24 = '--ear24-v3-closed' in sys.argv[1:]
+    base = prefix+'-source:relay' if ear23 or ear24 else os.environ.get('PAWTALK_COMPOSE_TEST_IMAGE','pawtalk-server:local')
+    if ear23 or ear24 or not subprocess.run(['docker','image','inspect',base],capture_output=True).returncode == 0:
         docker('build','-f',str(source/'apps/server/deploy/standalone.Dockerfile'),'-t',base,str(source))
     registry,project = prefix+'-registry',None
     fixture = ReleaseTests()
@@ -377,12 +495,15 @@ def main():
             assert once.returncode != 0
             print('PASS signed offline install, non-root Compose, one-time first-admin admission and no invitation in logs')
             prepare_migration = '--protected-migration-prepare' in sys.argv[1:]
-            if prepare_migration or '--protected-migration' in sys.argv[1:] or ear23:
-                with lock(c.directory/'operation.lock'):
-                    if ear23:
-                        ear23_community_only(c,root/'client-keys.json',source)
-                    else:
-                        protected_migration(c,root/'client-keys.json',source,cutover=not prepare_migration)
+            if prepare_migration or '--protected-migration' in sys.argv[1:] or ear23 or ear24:
+                if ear24:
+                    ear24_v3_closed(c, root/'client-keys.json', source)
+                else:
+                    with lock(c.directory/'operation.lock'):
+                        if ear23:
+                            ear23_community_only(c,root/'client-keys.json',source)
+                        else:
+                            protected_migration(c,root/'client-keys.json',source,cutover=not prepare_migration)
                 if prepare_migration:
                     native_client('verify')
                     print('PASS real Compose: reentered maintenance after restart, rolled back explicitly to API 2 and reopened encrypted history')
