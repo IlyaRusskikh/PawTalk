@@ -1,0 +1,62 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { createRequire } from 'node:module';
+import path from 'node:path';
+import test from 'node:test';
+
+const require = createRequire(import.meta.url);
+const stockPath = path.resolve(import.meta.dirname, '../electron-builder.cjs');
+const qaPath = path.resolve(import.meta.dirname, '../electron-builder.friends-qa.cjs');
+const stock = require(stockPath);
+const nativeNames = ['pawtalk_friends_dpapi.node', 'pawtalk_dm_storage.node'];
+const signalPackages = [
+  '@signalapp/libsignal-client', '@signalapp/libsignal-client-win32',
+  '@signalapp/types', 'node-gyp-build', 'type-fest', 'zod', 'buffer',
+  'semver', 'uuid', 'base64-js', 'ieee754',
+];
+
+test('ordinary Client package excludes unqualified Friends native resources', () => {
+  for (const name of nativeNames) {
+    assert.ok(!stock.extraResources.some(resource => resource.to === name), name);
+  }
+  assert.ok(!stock.extraResources.some(resource => resource.to.startsWith('friends-signal/')));
+  assert.equal(require('../../../../package.json').dependencies?.['@signalapp/libsignal-client'], undefined);
+});
+
+test('Friends stock candidate requires an explicit hosted manual job', () => {
+  const command = `require(${JSON.stringify(qaPath)})`;
+  for (const fields of [
+    {},
+    { GITHUB_ACTIONS: 'true', CI: 'true', GITHUB_EVENT_NAME: 'push' },
+    { GITHUB_ACTIONS: 'true', CI: 'true', GITHUB_EVENT_NAME: 'workflow_dispatch' },
+  ]) {
+    const result = spawnSync(process.execPath, ['-e', command], {
+      env: { ...process.env, GITHUB_ACTIONS: '', CI: '', GITHUB_EVENT_NAME: '',
+        PAWTALK_FRIENDS_STOCK_QA: '', ...fields }, encoding: 'utf8', windowsHide: true,
+    });
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /hosted manual qualification job/);
+  }
+});
+
+test('Friends stock candidate changes only output isolation and isolated native dependencies', () => {
+  const qa = spawnSync(process.execPath, ['-e', `process.stdout.write(JSON.stringify(require(${JSON.stringify(qaPath)})))`], {
+    env: { ...process.env, GITHUB_ACTIONS: 'true', CI: 'true',
+      GITHUB_EVENT_NAME: 'workflow_dispatch',
+      PAWTALK_FRIENDS_STOCK_QA: 'qualified-native-candidate' },
+    encoding: 'utf8', windowsHide: true,
+  });
+  assert.equal(qa.status, 0, qa.stderr);
+  const config = JSON.parse(qa.stdout);
+  assert.deepEqual({ ...config, directories: stock.directories,
+    extraResources: stock.extraResources }, stock);
+  assert.equal(config.directories.output, 'release/friends-stock-qa');
+  const added = config.extraResources.slice(stock.extraResources.length);
+  assert.deepEqual(added.slice(0, 2).map(resource => resource.to), nativeNames);
+  for (const resource of added.slice(0, 2)) {
+    assert.match(resource.from, /^apps\/client\/windows\/native\/[^/]+\/build\/Release\/[^/]+\.node$/);
+  }
+  assert.deepEqual(added.slice(2), signalPackages.map(name => ({
+    from: `node_modules/${name}`, to: `friends-signal/node_modules/${name}`,
+  })));
+});

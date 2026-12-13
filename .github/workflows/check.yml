@@ -11,6 +11,10 @@ on:
         description: Run isolated installed Friends quick-reply QA on manual Client verification
         type: boolean
         default: false
+      friends_stock_qa:
+        description: Build and install an unpublished stock-shaped Friends native Client candidate
+        type: boolean
+        default: false
       ear23_scm_qa:
         description: Run isolated Community-only Relay floor recovery on Windows SCM
         type: boolean
@@ -446,6 +450,18 @@ jobs:
       - name: Verify packaged Client, shared core and receipt
         if: steps.scope.outputs.client == 'true'
         run: node apps/client/windows/scripts/packaged-smoke.mjs
+      - name: Qualify unpublished Friends stock native installer
+        if: github.event_name == 'workflow_dispatch' && inputs.component == 'client' && inputs.friends_stock_qa && matrix.runner == 'windows-2025'
+        timeout-minutes: 25
+        env:
+          PAWTALK_FRIENDS_STOCK_QA: qualified-native-candidate
+          ELECTRON_BUILDER_CACHE: ${{ runner.temp }}\electron-builder-cache
+          ELECTRON_BUILDER_BINARIES_MIRROR: https://npmmirror.com/mirrors/electron-builder-binaries/
+        run: |
+          node node_modules/electron-builder/cli.js --config apps/client/windows/electron-builder.friends-qa.cjs --win nsis --x64 --publish never
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node apps/client/windows/scripts/qualify-friends-stock-installer.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Qualify isolated installed Friends QA Client with MSVC modules
         if: github.event_name == 'workflow_dispatch' && inputs.component == 'client'
         timeout-minutes: 35

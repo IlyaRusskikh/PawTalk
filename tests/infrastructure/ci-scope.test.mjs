@@ -67,6 +67,23 @@ test('EAR-17 installed quick-reply QA is an explicit noninteractive manual Clien
   assert.equal(step.env.PAWTALK_EAR17_INTERACTIVE, '0');
 });
 
+test('Friends stock native installer is built only by an unpublished manual Client QA job', () => {
+  assert.equal(check.on.workflow_dispatch.inputs.friends_stock_qa.type, 'boolean');
+  assert.equal(check.on.workflow_dispatch.inputs.friends_stock_qa.default, false);
+  assert.equal(check.on.workflow_call.inputs.friends_stock_qa, undefined);
+  const steps = clientWindows.steps;
+  const index = steps.findIndex(step => step.name === 'Qualify unpublished Friends stock native installer');
+  assert.ok(index > steps.findIndex(step => step.name === 'Qualify pinned Friends SQLCipher and OpenSSL with MSVC'));
+  assert.ok(index > steps.findIndex(step => step.name === 'Build and verify Friends DPAPI with MSVC and Electron headers'));
+  assert.ok(index > steps.findIndex(step => step.name === 'Verify packaged Client, shared core and receipt'));
+  const step = steps[index];
+  assert.equal(step.if, "github.event_name == 'workflow_dispatch' && inputs.component == 'client' && inputs.friends_stock_qa && matrix.runner == 'windows-2025'");
+  assert.equal(step.env.PAWTALK_FRIENDS_STOCK_QA, 'qualified-native-candidate');
+  assert.match(step.run, /electron-builder\.friends-qa\.cjs --win nsis --x64 --publish never/);
+  assert.match(step.run, /qualify-friends-stock-installer\.mjs/);
+  assert.ok(!step.run.includes('upload-artifact'));
+});
+
 test('EAR-23 stock Linux Compose recovery is an explicit Manager manual opt-in', () => {
   assert.equal(check.on.workflow_dispatch.inputs.ear23_compose_qa.type, 'boolean');
   assert.equal(check.on.workflow_dispatch.inputs.ear23_compose_qa.default, false);

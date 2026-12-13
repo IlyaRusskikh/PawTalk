@@ -1,0 +1,145 @@
+import assert from 'node:assert/strict';
+import { extractFile } from '@electron/asar';
+import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { lstat, readFile, readdir } from 'node:fs/promises';
+import path from 'node:path';
+
+// Read-only check of the exact output from electron-builder.friends-qa.cjs.
+// This does not certify update/downgrade behavior or enable the ordinary package.
+assert.equal(process.platform, 'win32');
+assert.equal(process.arch, 'x64');
+const root = path.resolve(import.meta.dirname, '../../../..');
+const packageDir = path.resolve(process.argv[2] ??
+  path.join(root, 'release/friends-stock-qa/win-unpacked'));
+assert.ok(path.isAbsolute(packageDir));
+const resources = path.join(packageDir, 'resources');
+const archive = path.join(resources, 'app.asar');
+for (const name of [
+  'THIRD_PARTY_NOTICES.md',
+  'licenses/signalapp__libsignal-client.txt',
+  'licenses/libsignal-client-acknowledgments.md',
+  'licenses/SQLCipher.BSD.txt',
+  'licenses/OpenSSL.APACHE2.txt',
+]) {
+  assert.deepEqual(extractFile(archive, name), await readFile(path.join(root, name)),
+    `${name} differs in the installed QA Client`);
+}
+const native = {
+  dpapi: 'pawtalk_friends_dpapi.node',
+  storage: 'pawtalk_dm_storage.node',
+  signal: path.join('friends-signal', 'node_modules', '@signalapp',
+    'libsignal-client-win32', 'prebuilds', 'win32-x64', '@signalapp+libsignal-client.node'),
+};
+const source = {
+  dpapi: path.join(root, 'apps/client/windows/native/friends-protection/build/Release', native.dpapi),
+  storage: path.join(root, 'apps/client/windows/native/dm-storage/build/Release', native.storage),
+  signal: path.join(root, 'node_modules', '@signalapp', 'libsignal-client-win32',
+    'prebuilds', 'win32-x64', '@signalapp+libsignal-client.node'),
+};
+const digest = async file => createHash('sha256').update(await readFile(file)).digest('hex');
+const signalPackages = [
+  '@signalapp/libsignal-client', '@signalapp/libsignal-client-win32',
+  '@signalapp/types', 'node-gyp-build', 'type-fest', 'zod', 'buffer',
+  'semver', 'uuid', 'base64-js', 'ieee754',
+];
+async function treeDigest(directory) {
+  const entries = [];
+  async function visit(relative) {
+    const children = (await readdir(path.join(directory, relative))).sort();
+    for (const child of children) {
+      const name = path.join(relative, child);
+      const file = path.join(directory, name);
+      const type = await lstat(file);
+      assert.equal(type.isSymbolicLink(), false, `${file} must not be a symlink`);
+      if (type.isDirectory()) await visit(name);
+      else {
+        assert.ok(type.isFile(), `${file} must be a regular file`);
+        entries.push([name.replaceAll('\\', '/'), await digest(file)]);
+      }
+    }
+  }
+  await visit('');
+  assert.ok(entries.length > 0);
+  return createHash('sha256').update(JSON.stringify(entries)).digest('hex');
+}
+const hashes = {};
+for (const name of Object.keys(native)) {
+  const expected = await digest(source[name]);
+  assert.equal(await digest(path.join(resources, native[name])), expected,
+    `${name} packaged bytes differ from the qualified source`);
+  hashes[name] = expected;
+}
+const signalRoot = path.join(resources, 'friends-signal/node_modules');
+for (const name of signalPackages) {
+  const original = path.join(root, 'node_modules', name);
+  const packaged = path.join(signalRoot, name);
+  assert.equal(await treeDigest(packaged), await treeDigest(original),
+    `${name} QA package differs from the installed development dependency`);
+}
+const electron = path.join(packageDir, 'PawTalk.exe');
+const probe = `
+const assert = require('node:assert/strict');
+const { randomUUID } = require('node:crypto');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { pathToFileURL } = require('node:url');
+const dpapi = require(process.argv[1]);
+const storage = require(process.argv[2]);
+const signal = require(process.argv[3]);
+assert.ok(Object.keys(signal).length > 0);
+const input = Buffer.from('synthetic Friends stock candidate');
+const entropy = Buffer.alloc(32, 13);
+const sealed = dpapi.protect(input, entropy);
+assert.deepEqual(dpapi.unprotect(sealed, entropy), input);
+assert.throws(() => dpapi.unprotect(sealed, Buffer.alloc(32, 14)));
+const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'pawtalk-friends-stock-'));
+try {
+  const db = path.join(scratch, randomUUID() + '.db');
+  const key = Buffer.alloc(32, 15);
+  try {
+    const initialized = storage.open(db, key, 'initialize');
+    initialized.begin();
+    initialized.put('qa-marker', input, true);
+    initialized.commit();
+    initialized.close();
+    const verified = storage.open(db, key, 'verify');
+    verified.close();
+    const reopened = storage.open(db, key, 'open');
+    reopened.begin();
+    assert.deepEqual(reopened.get('qa-marker'), input);
+    reopened.commit();
+    reopened.close();
+    assert.throws(() => storage.open(db, Buffer.alloc(32, 16), 'verify'));
+  } finally { key.fill(0); }
+  for (const name of fs.readdirSync(scratch)) {
+    assert.equal(fs.readFileSync(path.join(scratch, name)).includes(input), false);
+  }
+} finally {
+  assert.equal(path.dirname(fs.realpathSync(scratch)).toLowerCase(),
+    fs.realpathSync(os.tmpdir()).toLowerCase());
+  fs.rmSync(scratch, { recursive: true });
+}
+import(pathToFileURL(process.argv[4]).href).then(api => {
+  assert.equal(typeof api.PrivateKey?.generate, 'function');
+  assert.equal(typeof api.signalEncrypt, 'function');
+  process.stdout.write(JSON.stringify({ electron: process.versions.electron,
+    arch: process.arch, platform: process.platform, dpapi: true, storage: true,
+    signal: true, signalJs: true }) + '\\n');
+}).catch(error => { console.error(error); process.exitCode = 1; });
+`;
+const signalJs = path.join(signalRoot, '@signalapp/libsignal-client/dist/index.js');
+const result = spawnSync(electron, ['-e', probe,
+  ...Object.values(native).map(file => path.join(resources, file)), signalJs], {
+  cwd: packageDir, env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+  encoding: 'utf8', windowsHide: true, timeout: 60000, maxBuffer: 1024 * 1024,
+});
+if (result.error) throw result.error;
+assert.equal(result.status, 0, `Stock candidate native probe failed: ${result.stderr}`);
+assert.deepEqual(JSON.parse(result.stdout.trim()), {
+  electron: '45.2.1', arch: 'x64', platform: 'win32',
+  dpapi: true, storage: true, signal: true, signalJs: true,
+});
+console.log(JSON.stringify({ result: 'FRIENDS_STOCK_CANDIDATE_NATIVE_PASS',
+  packageDir, hashes }));

@@ -25,6 +25,36 @@ Go/LiveKit notices separately from the desktop Client.
 - Transitive JavaScript components retain their licenses and notices in the
   packaged dependency tree. The frontend notices are also in `licenses/npm-runtime.txt`.
 
+## Friends encrypted messaging candidates (QA only)
+
+Production inclusion of the Friends cryptographic components remains on HOLD
+pending exact native dependency, corresponding-source and installed-client
+qualification. The current root lock keeps `@signalapp/libsignal-client` 0.108.7
+in `devDependencies`, so ordinary Client builds do not ship its native prebuild.
+Its matching Windows QA package is `@signalapp/libsignal-client-win32` 0.108.7;
+both packages declare AGPL-3.0-only. The upstream license text from the exact
+[`v0.108.7` source commit](https://github.com/signalapp/libsignal/tree/68ba4f58a6c41553ac31c955d34d961b181e062b)
+is in `licenses/signalapp__libsignal-client.txt`. A byte-exact QA copy of its
+`dist/acknowledgments.md` is retained in
+`licenses/libsignal-client-acknowledgments.md`. As a dev-only dependency,
+libsignal does not appear in the generated production `licenses/npm-runtime.txt`.
+These acknowledgments cover more than the native components linked into one
+platform build and are not a link-time SBOM.
+
+The Friends encrypted store candidate is SQLCipher Community Edition 4.20.0
+(`licenses/SQLCipher.BSD.txt`, from the [exact upstream source](https://github.com/sqlcipher/sqlcipher/tree/355d4db92d3404e71faa8088d071a71d767807f4))
+with OpenSSL 3.5.9 (`licenses/OpenSSL.APACHE2.txt`, from the
+[upstream release](https://github.com/openssl/openssl/releases/tag/openssl-3.5.9),
+commit `45e844fa2a14ec92d146bd8f5778ac130b6625fb`).
+The license files here are copied from those exact source archives without
+modification. SQLCipher's bundled SQLite is public domain; see the upstream
+`SQLITE_LICENSE.md` in the SQLCipher source archive.
+
+Before distribution of a Friends binary, the release check must establish the
+native dependencies and applicable notices for the exact shipped prebuild and
+storage addon, and provide corresponding source and build instructions for
+those bytes. The source tags and npm lock alone do not prove that check.
+
 ## RNNoise audio processing
 
 PawTalk includes the default RNNoise neural model and WebAssembly code from

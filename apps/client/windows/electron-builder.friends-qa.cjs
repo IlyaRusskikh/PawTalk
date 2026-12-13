@@ -1,0 +1,34 @@
+// Explicit, unpublished stock Client candidate. This file is selected only by
+// the hosted manual qualification job; normal package/package:dir use the
+// unchanged electron-builder.cjs and do not activate Friends native storage.
+if (process.env.GITHUB_ACTIONS !== 'true' || process.env.CI !== 'true' ||
+    process.env.GITHUB_EVENT_NAME !== 'workflow_dispatch' ||
+    process.env.PAWTALK_FRIENDS_STOCK_QA !== 'qualified-native-candidate') {
+  throw new Error('Friends stock candidate requires the hosted manual qualification job');
+}
+
+const stock = require('./electron-builder.cjs');
+const signalPackages = [
+  '@signalapp/libsignal-client', '@signalapp/libsignal-client-win32',
+  '@signalapp/types', 'node-gyp-build', 'type-fest', 'zod', 'buffer',
+  'semver', 'uuid', 'base64-js', 'ieee754',
+];
+module.exports = {
+  ...stock,
+  directories: { ...stock.directories, output: 'release/friends-stock-qa' },
+  extraResources: [
+    ...stock.extraResources,
+    {
+      from: 'apps/client/windows/native/friends-protection/build/Release/pawtalk_friends_dpapi.node',
+      to: 'pawtalk_friends_dpapi.node',
+    },
+    {
+      from: 'apps/client/windows/native/dm-storage/build/Release/pawtalk_dm_storage.node',
+      to: 'pawtalk_dm_storage.node',
+    },
+    ...signalPackages.map(name => ({
+      from: `node_modules/${name}`,
+      to: `friends-signal/node_modules/${name}`,
+    })),
+  ],
+};
