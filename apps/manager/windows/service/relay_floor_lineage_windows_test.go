@@ -1,0 +1,224 @@
+//go:build windows
+
+package main
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+const testWindowsFloorProject = "pawtalk-123456789abc"
+const testWindowsFloorOperation = "123456789abcdef0123456789abcdef0"
+
+func testWindowsFloorRaw() []byte {
+	return []byte(`{"schema":2,"project":"pawtalk-123456789abc","minimumProtocol":2,"authority":{"relayId":"` + strings.Repeat("d", 64) + `","generation":"` + strings.Repeat("a", 64) + `","committed":{"revision":1,"operation":"` + strings.Repeat("b", 64) + `","digest":"` + strings.Repeat("c", 64) + `"},"pending":null}}`)
+}
+
+func TestWindowsRelayFloorPromotionPlannerRejectsAmbiguousInput(t *testing.T) {
+	raw := testWindowsFloorRaw()
+	after, err := planWindowsRelayFloorProtocolPromotion(raw, testWindowsFloorProject, testWindowsFloorOperation, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var before, promoted map[string]json.RawMessage
+	if json.Unmarshal(raw, &before) != nil || json.Unmarshal(after, &promoted) != nil {
+		t.Fatal("invalid fixture or output")
+	}
+	if !bytes.Equal(before["authority"], promoted["authority"]) {
+		t.Fatal("authority changed")
+	}
+	for name, data := range map[string][]byte{
+		"duplicate top-level":   []byte(`{"schema":2,"schema":2,"project":"pawtalk-123456789abc","minimumProtocol":2,"authority":{}}`),
+		"duplicate nested":      []byte(`{"schema":2,"project":"pawtalk-123456789abc","minimumProtocol":2,"authority":{"pending":null,"pending":null}}`),
+		"unknown field":         append(bytes.TrimSuffix(raw, []byte("}")), []byte(`,"unknown":true}`)...),
+		"unvalidated authority": []byte(`{"schema":2,"project":"pawtalk-123456789abc","minimumProtocol":2,"authority":{"pending":null}}`),
+		"trailing object":       append(append([]byte{}, raw...), []byte(`{}`)...),
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := planWindowsRelayFloorProtocolPromotion(data, testWindowsFloorProject, testWindowsFloorOperation, 3); err == nil {
+				t.Fatal("accepted ambiguous F")
+			}
+		})
+	}
+	if _, err := planWindowsRelayFloorProtocolPromotion(raw, testWindowsFloorProject, testWindowsFloorOperation, 4); err == nil {
+		t.Fatal("skipped protocol")
+	}
+	if _, err := planWindowsRelayFloorProtocolPromotion(raw, "pawtalk-aaaaaaaaaaaa", testWindowsFloorOperation, 3); err == nil {
+		t.Fatal("foreign project")
+	}
+}
+
+func TestWindowsRelayFloorLineageRejectsTamperAndFork(t *testing.T) {
+	key := sha256.Sum256([]byte("synthetic host key"))
+	raw := testWindowsFloorRaw()
+	before := windowsRelayFloorDigest(raw)
+	baseline, _ := windowsRelayFloorNextRecord(nil, "BASELINE", testWindowsFloorOperation, before, before, raw, raw, key)
+	records := []windowsRelayFloorLineageRecord{baseline}
+	if err := verifyWindowsRelayFloorLineage(records, key); err != nil {
+		t.Fatal(err)
+	}
+	invalidBase := []byte(`{"schema":2,"project":"pawtalk-123456789abc","minimumProtocol":2,"authority":{}}`)
+	invalidHash := windowsRelayFloorDigest(invalidBase)
+	invalidBaseline, _ := windowsRelayFloorNextRecord(nil, "BASELINE", testWindowsFloorOperation,
+		invalidHash, invalidHash, invalidBase, invalidBase, key)
+	if err := verifyWindowsRelayFloorLineage([]windowsRelayFloorLineageRecord{invalidBaseline}, key); err == nil {
+		t.Fatal("authenticated but invalid baseline was accepted")
+	}
+	wrongAfter := bytes.Replace(raw, []byte(`"minimumProtocol":2`), []byte(`"minimumProtocol":4`), 1)
+	wrongIntent, _ := windowsRelayFloorNextRecord(records, "INTENT", "abcdef0123456789abcdef0123456789",
+		before, windowsRelayFloorDigest(wrongAfter), raw, wrongAfter, key)
+	if err := verifyWindowsRelayFloorLineage(append(records, wrongIntent), key); err == nil {
+		t.Fatal("authenticated but invalid protocol transition was accepted")
+	}
+	after, _ := planWindowsRelayFloorProtocolPromotion(raw, testWindowsFloorProject, "abcdef0123456789abcdef0123456789", 3)
+	intent, _ := windowsRelayFloorNextRecord(records, "INTENT", "abcdef0123456789abcdef0123456789", before, windowsRelayFloorDigest(after), raw, after, key)
+	records = append(records, intent)
+	if err := verifyWindowsRelayFloorLineage(records, key); err != nil {
+		t.Fatal(err)
+	}
+	applied, _ := windowsRelayFloorNextRecord(records, "APPLIED", intent.Operation, intent.Before, intent.After, nil, nil, key)
+	records = append(records, applied)
+	if err := verifyWindowsRelayFloorLineage(records, key); err != nil {
+		t.Fatal(err)
+	}
+	for name, mutate := range map[string]func([]windowsRelayFloorLineageRecord){
+		"changed original F": func(v []windowsRelayFloorLineageRecord) { v[1].BeforeRaw = []byte("foreign") },
+		"changed F":          func(v []windowsRelayFloorLineageRecord) { v[1].AfterRaw = []byte("foreign") },
+		"changed operation":  func(v []windowsRelayFloorLineageRecord) { v[2].Operation = testWindowsFloorOperation },
+		"forked predecessor": func(v []windowsRelayFloorLineageRecord) { v[1].Prior = before },
+		"wrong key":          func(v []windowsRelayFloorLineageRecord) { v[0].MAC = "!" + v[0].MAC[1:] },
+	} {
+		t.Run(name, func(t *testing.T) {
+			clone := append([]windowsRelayFloorLineageRecord(nil), records...)
+			for i := range clone {
+				clone[i].BeforeRaw = append([]byte(nil), clone[i].BeforeRaw...)
+				clone[i].AfterRaw = append([]byte(nil), clone[i].AfterRaw...)
+			}
+			mutate(clone)
+			if err := verifyWindowsRelayFloorLineage(clone, key); err == nil {
+				t.Fatal("accepted invalid lineage")
+			}
+		})
+	}
+}
+
+func TestWindowsRelayFloorNativeIntentCASAppliedRestart(t *testing.T) {
+	root := windowsRelayQualifiedTestDirectory(t)
+	path := filepath.Join(root, "control")
+	if err := os.Mkdir(path, 0700); err != nil {
+		t.Fatal(err)
+	}
+	dir, err := openWindowsRelayFloorDirectory(path, testWindowsRelayFloorOwner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dir.close()
+	key := sha256.Sum256([]byte("synthetic host key"))
+	raw := testWindowsFloorRaw()
+	if err := dir.writeCAS([32]byte{}, raw); err != nil {
+		t.Fatal(err)
+	}
+	if err := dir.establishVerifiedLineage(testWindowsFloorOperation, key, func(observed []byte) bool { return bytes.Equal(observed, raw) }); err != nil {
+		t.Fatal(err)
+	}
+	op := "abcdef0123456789abcdef0123456789"
+	if err := dir.promoteProtocol(testWindowsFloorProject, op, 3, key); err != nil {
+		t.Fatal(err)
+	}
+	dir.close()
+	dir, err = openWindowsRelayFloorDirectory(path, testWindowsRelayFloorOwner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dir.close()
+	if err := dir.promoteProtocol(testWindowsFloorProject, op, 3, key); err != nil {
+		t.Fatalf("lost-response retry: %v", err)
+	}
+	records, err := dir.readLineage()
+	if err != nil || len(records) != 3 || records[1].Phase != "INTENT" || records[2].Phase != "APPLIED" {
+		t.Fatalf("records: %v, %v", records, err)
+	}
+	if err := dir.promoteProtocol(testWindowsFloorProject, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 4, key); err != nil {
+		t.Fatal(err)
+	}
+	if err := dir.promoteProtocol(testWindowsFloorProject, op, 3, key); err == nil {
+		t.Fatal("reused old operation")
+	}
+}
+
+func TestWindowsRelayFloorLineageResolvesExactInterruptedTransition(t *testing.T) {
+	for _, afterCAS := range []bool{false, true} {
+		name := "before CAS"
+		if afterCAS {
+			name = "after CAS"
+		}
+		t.Run(name, func(t *testing.T) {
+			root := windowsRelayQualifiedTestDirectory(t)
+			path := filepath.Join(root, "control")
+			if err := os.Mkdir(path, 0700); err != nil {
+				t.Fatal(err)
+			}
+			dir, err := openWindowsRelayFloorDirectory(path, testWindowsRelayFloorOwner)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer dir.close()
+			key := sha256.Sum256([]byte("synthetic host key"))
+			before := testWindowsFloorRaw()
+			if err := dir.writeCAS([32]byte{}, before); err != nil {
+				t.Fatal(err)
+			}
+			if err := dir.establishVerifiedLineage(testWindowsFloorOperation, key,
+				func(observed []byte) bool { return bytes.Equal(observed, before) }); err != nil {
+				t.Fatal(err)
+			}
+			op := "abcdef0123456789abcdef0123456789"
+			after, err := planWindowsRelayFloorProtocolPromotion(before, testWindowsFloorProject, op, 3)
+			if err != nil {
+				t.Fatal(err)
+			}
+			records, err := dir.readLineage()
+			if err != nil {
+				t.Fatal(err)
+			}
+			intent, err := windowsRelayFloorNextRecord(records, "INTENT", op,
+				windowsRelayFloorDigest(before), windowsRelayFloorDigest(after), before, after, key)
+			if err != nil || dir.appendLineage(intent) != nil {
+				t.Fatal("intent was not durable")
+			}
+			if afterCAS {
+				if err := dir.writeCAS(sha256.Sum256(before), after); err != nil {
+					t.Fatal(err)
+				}
+			}
+			dir.close()
+			dir, err = openWindowsRelayFloorDirectory(path, testWindowsRelayFloorOwner)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer dir.close()
+			if err := dir.promoteProtocol(testWindowsFloorProject, "11111111111111111111111111111111", 3, key); err == nil {
+				t.Fatal("a different operation completed the pending intent")
+			}
+			if err := dir.promoteProtocol(testWindowsFloorProject, op, 4, key); err == nil {
+				t.Fatal("a different target completed the pending intent")
+			}
+			if err := dir.promoteProtocol(testWindowsFloorProject, op, 3, key); err != nil {
+				t.Fatal(err)
+			}
+			committed, err := dir.readCurrent()
+			if err != nil || !bytes.Equal(committed, after) {
+				t.Fatal("F did not match the original intent")
+			}
+			records, err = dir.readLineage()
+			if err != nil || len(records) != 3 || records[2].Phase != "APPLIED" {
+				t.Fatal("intent did not finalize once")
+			}
+		})
+	}
+}
