@@ -56,6 +56,17 @@ test('component scope fails closed and PR default retains all components', () =>
   }
 });
 
+test('EAR-17 installed quick-reply QA is an explicit noninteractive manual Client opt-in', () => {
+  assert.equal(check.on.workflow_dispatch.inputs.ear17_qa.type, 'boolean');
+  assert.equal(check.on.workflow_dispatch.inputs.ear17_qa.default, false);
+  assert.equal(check.on.workflow_call.inputs.ear17_qa, undefined);
+  const step = clientWindows.steps.find(step => step.name === 'Qualify isolated installed Friends QA Client with MSVC modules');
+  assert.ok(step);
+  assert.equal(step.if, "github.event_name == 'workflow_dispatch' && inputs.component == 'client'");
+  assert.equal(step.env.PAWTALK_EAR17_INSTALLED_QA, "${{ inputs.ear17_qa && '1' || '0' }}");
+  assert.equal(step.env.PAWTALK_EAR17_INTERACTIVE, '0');
+});
+
 test('Windows Client and Manager run independently after Server packaging and gate both required checks', () => {
   assert.equal(serverWindows.needs, undefined);
   for (const job of [clientWindows, managerWindows]) assert.equal(job.needs, 'windows-server');

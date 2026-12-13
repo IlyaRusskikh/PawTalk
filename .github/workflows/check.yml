@@ -7,6 +7,10 @@ on:
         type: choice
         options: [all, client, server, manager]
         default: all
+      ear17_qa:
+        description: Run isolated installed Friends quick-reply QA on manual Client verification
+        type: boolean
+        default: false
   workflow_call:
     inputs:
       component:
@@ -433,6 +437,8 @@ jobs:
         env:
           ELECTRON_BUILDER_CACHE: ${{ runner.temp }}\electron-builder-cache
           ELECTRON_BUILDER_BINARIES_MIRROR: https://npmmirror.com/mirrors/electron-builder-binaries/
+          PAWTALK_EAR17_INSTALLED_QA: ${{ inputs.ear17_qa && '1' || '0' }}
+          PAWTALK_EAR17_INTERACTIVE: '0'
         run: node apps/client/windows/scripts/friends-installed-msvc-qa.mjs
       - name: Prepare release files
         if: steps.scope.outputs.client == 'true'
