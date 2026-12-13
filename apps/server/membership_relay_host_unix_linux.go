@@ -138,6 +138,15 @@ func (transport relayHostUnixTransport) matchesPeer(connection *net.UnixConn) bo
 	controlErr := raw.Control(func(fd uintptr) {
 		credentials, err = syscall.GetsockoptUcred(int(fd), syscall.SOL_SOCKET, syscall.SO_PEERCRED)
 	})
-	return controlErr == nil && err == nil && credentials != nil &&
-		transport.peer == (relayHostUnixPeer{pid: credentials.Pid, uid: credentials.Uid, gid: credentials.Gid})
+	if controlErr != nil || err != nil || credentials == nil {
+		return false
+	}
+	if transport.composeHost {
+		// A Host peer outside the container PID namespace can appear as PID 0,
+		// while a same-namespace root helper has its real positive PID. The
+		// read-only, Host-owned mount and per-runtime secret bind the endpoint;
+		// the Manager independently pins the exact Server peer and pidfd.
+		return credentials.Uid == 0 && credentials.Gid == 0
+	}
+	return transport.peer == (relayHostUnixPeer{pid: credentials.Pid, uid: credentials.Uid, gid: credentials.Gid})
 }

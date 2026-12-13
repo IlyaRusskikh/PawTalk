@@ -133,6 +133,22 @@ func TestRelayCapacityNeutralPythonHostPollAckAndLoss(t *testing.T) {
 	}
 }
 
+func TestRelayCapacityComposePeerAcceptsRootWithNonzeroPID(t *testing.T) {
+	if os.Geteuid() != 0 || os.Getegid() != 0 {
+		t.Skip("requires a root Host fixture")
+	}
+	client, stop := startPythonNeutralCapacityFixture(t, "normal")
+	defer stop()
+	client.composeHost = true
+	command, err := client.poll(t.Context())
+	if err != nil || command == nil {
+		t.Fatalf("real root Host peer was refused by capacity client: %v", err)
+	}
+	if err := client.acknowledgeDrained(t.Context(), command); err != nil {
+		t.Fatalf("root Host peer was refused during acknowledgment: %v", err)
+	}
+}
+
 func TestRelayCapacityNeutralRejectsPythonHostTampering(t *testing.T) {
 	for _, mode := range []string{"wrongmac", "wrongmacrequest", "stalesession", "stalesessionrequest", "replay"} {
 		t.Run(mode, func(t *testing.T) {

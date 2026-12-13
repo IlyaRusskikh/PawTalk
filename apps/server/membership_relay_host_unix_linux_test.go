@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -18,6 +19,36 @@ import (
 
 	"pawtalk/server/internal/relaypolicy"
 )
+
+func TestRelayComposePeerAcceptsRootWithNonzeroPID(t *testing.T) {
+	if os.Geteuid() != 0 || os.Getegid() != 0 {
+		t.Skip("requires a root Host fixture")
+	}
+	path := filepath.Join(t.TempDir(), "host.sock")
+	listener, err := net.Listen("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	transport := relayHostUnixTransport{path: path, composeHost: true}
+	connection, err := transport.open(ctx)
+	if err != nil {
+		t.Fatalf("root Host socket with real PID was refused: %v", err)
+	}
+	defer connection.Close()
+	raw, err := connection.SyscallConn()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var peer *syscall.Ucred
+	if err := raw.Control(func(fd uintptr) {
+		peer, _ = syscall.GetsockoptUcred(int(fd), syscall.SOL_SOCKET, syscall.SO_PEERCRED)
+	}); err != nil || peer == nil || peer.Pid <= 0 || peer.Uid != 0 || peer.Gid != 0 {
+		t.Fatalf("fixture lacked a nonzero root peer: %+v, %v", peer, err)
+	}
+}
 
 const relayManagerUnixFixture = `
 import json
