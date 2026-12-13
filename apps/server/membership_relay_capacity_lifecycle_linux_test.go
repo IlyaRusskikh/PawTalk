@@ -135,6 +135,19 @@ func TestRelayCapacityFirstBootstrapCommitsClosedAndRejectsRetry(t *testing.T) {
 	if preparations != 0 {
 		t.Fatal("bootstrap prepared owner before Host confirmation")
 	}
+	// An explicit drain before the first OPEN has revision zero. It must still
+	// fence the same confirmed S/C; a fresh proof cannot undo the closure.
+	preOpenClosed := newManagedRelayLifecycleHTTP(http.NotFoundHandler())
+	preOpenDriver := *driver
+	preOpenDriver.lifecycle = preOpenClosed
+	preOpenDriver.host = &relayCapacityLifecycleTestHost{
+		commands: []*relayCapacityCommand{command}, proof: host.proof}
+	if err := preOpenClosed.drain(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := preOpenDriver.step(t.Context()); err == nil || preOpenClosed.active != nil || preparations != 0 {
+		t.Fatal("pre-first-open drain was bypassed by the same confirmed command")
+	}
 	if err := driver.bootstrapInitial(t.Context()); err == nil {
 		t.Fatal("repeated bootstrap rewrote committed S/C")
 	}

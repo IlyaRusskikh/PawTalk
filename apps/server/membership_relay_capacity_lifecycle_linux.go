@@ -134,7 +134,9 @@ func (driver *relayCapacityManagedDriver) bootstrapInitial(ctx context.Context) 
 		return errRelayCapacityLifecycle
 	}
 	driver.lifecycle.mu.Lock()
-	closed := driver.lifecycle.active == nil && driver.lifecycle.managedClosed
+	closed := driver.lifecycle.active == nil && driver.lifecycle.managedClosed &&
+		driver.lifecycle.managedRevision == 0 && driver.lifecycle.managedAction == "" &&
+		!driver.lifecycle.managedDraining
 	driver.lifecycle.mu.Unlock()
 	if !closed {
 		return errRelayCapacityLifecycle
@@ -244,7 +246,7 @@ func (driver *relayCapacityManagedDriver) retainOpen(ctx context.Context, comman
 		driver.lifecycle.mu.Lock()
 		retryable := driver.lifecycle.active == nil && driver.lifecycle.managedClosed &&
 			!driver.lifecycle.managedDraining &&
-			(driver.lifecycle.managedRevision == 0 ||
+			(driver.lifecycle.managedRevision == 0 && driver.lifecycle.managedAction == "" ||
 				driver.lifecycle.managedRevision == command.revision &&
 					driver.lifecycle.managedAction == "OPEN" &&
 					driver.lifecycle.managedOperation == relayCapacityString(command.record, "operationID") &&
