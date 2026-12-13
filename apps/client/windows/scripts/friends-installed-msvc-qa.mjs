@@ -4,6 +4,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { cp, lstat, mkdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { friendsStockProbeEnv } from './friends-stock-probe-env.mjs';
 
 // Manual, unpublished Windows qualification. The stock installer and its
 // production dependency manifest are never modified by this script.
@@ -23,6 +24,7 @@ assert.match(sourceHead, /^[a-f0-9]{40}$/);
 const selected = ['apps/client/windows/src', 'apps/client/windows/electron',
   'apps/client/windows/tests',
   'apps/client/windows/native', 'apps/client/windows/scripts/friends-installed-msvc-qa.mjs',
+  'apps/client/windows/scripts/friends-stock-probe-env.mjs',
   'apps/client/windows/assets', 'apps/client/windows/public', 'apps/client/windows/vite.config.ts',
   'shared', 'vite.config.ts', 'package.json', 'THIRD_PARTY_NOTICES.md', 'licenses',
   'LICENSE', 'apps/server/internal/access/catalog.json'];
@@ -210,8 +212,8 @@ assert.ok((await stat(exe)).size > 0, 'QA application was not installed');
 const dispatchMarker = path.join(work, 'dispatch-smoke.ok');
 const dispatchResult = spawnSync(exe, [dispatchSmoke], {
   cwd: work, windowsHide: true, timeout: 30000, encoding: 'utf8',
-  env: { ...process.env, PAWTALK_INSTALLED_QA_FIXTURE: '1',
-    PAWTALK_QA_DISPATCH_MARKER: dispatchMarker },
+  env: friendsStockProbeEnv(process.env, { PAWTALK_INSTALLED_QA_FIXTURE: '1',
+    PAWTALK_QA_DISPATCH_MARKER: dispatchMarker }),
 });
 if (dispatchResult.error) throw dispatchResult.error;
 assert.equal(dispatchResult.status, 0, `Installed QA dispatch failed: ${dispatchResult.stderr}`);
@@ -227,9 +229,9 @@ if (process.env.PAWTALK_EAR17_INSTALLED_QA === '1') {
     const result = spawnSync(exe, [fixture], {
       cwd: installed, windowsHide: mode !== 'os-live', timeout: mode === 'os-live' ? 65_000 : 25_000,
       encoding: 'utf8', maxBuffer: 1024 * 1024,
-      env: { ...process.env, PAWTALK_INSTALLED_QA_FIXTURE: '1',
+      env: friendsStockProbeEnv(process.env, { PAWTALK_INSTALLED_QA_FIXTURE: '1',
         PAWTALK_EAR17_INSTALLED_QA: '1', PAWTALK_EAR17_MODE: mode,
-        PAWTALK_EAR17_RESULT_PATH: resultPath },
+        PAWTALK_EAR17_RESULT_PATH: resultPath }),
     });
     if (result.error) throw result.error;
     assert.equal(result.status, 0, `Installed EAR-17 ${mode} failed: ${result.stderr || result.stdout}`);
@@ -294,7 +296,7 @@ const probeResult = spawnSync(exe, ['-e', probe,
   path.join(installedResources, 'pawtalk_friends_dpapi.node'),
   path.join(installedResources, 'pawtalk_dm_storage.node'), installedSignal,
   installedSignalPackage, path.join(installedResources, 'pawtalk_hello.node')], {
-  cwd: installed, env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+  cwd: installed, env: friendsStockProbeEnv(process.env, { ELECTRON_RUN_AS_NODE: '1' }),
   windowsHide: true, timeout: 60000, encoding: 'utf8', maxBuffer: 1024 * 1024,
 });
 if (probeResult.error) throw probeResult.error;
@@ -305,7 +307,7 @@ const integration = spawnSync('go', [
   'test', '-run', '^TestRelayQualifiedAttachmentPreviewElectronNativeHTTPS$', '-count=1', '-v', '.',
 ], {
   cwd: path.join(root, 'apps/server'), windowsHide: true, timeout: 420000,
-  env: { ...process.env,
+  env: friendsStockProbeEnv(process.env, {
     PAWTALK_TEST_SIGNAL_RELAY_ELECTRON: exe,
     PAWTALK_INSTALLED_QA_FIXTURE: '1',
     PAWTALK_TEST_LIBSIGNAL_PACKAGE: path.join(project, 'node_modules/@signalapp/libsignal-client'),
@@ -313,7 +315,7 @@ const integration = spawnSync('go', [
     // The stock Main deliberately refuses the development route provider in
     // packaged apps. This tests installed native composition, not stock DM UI.
     PAWTALK_QUALIFY_PREVIEW_STOCK_WINDOWS: '0',
-  },
+  }),
   encoding: 'utf8', maxBuffer: 8 * 1024 * 1024,
 });
 if (integration.error) throw integration.error;

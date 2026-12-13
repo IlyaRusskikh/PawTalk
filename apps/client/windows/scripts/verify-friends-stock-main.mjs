@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
+import { friendsStockProbeEnv } from './friends-stock-probe-env.mjs';
 
 // Hosted, unpublished installer QA: exercise the installed Main/preload IPC,
 // not just isolated native imports. All profile data is synthetic and remains
@@ -14,7 +15,7 @@ assert.equal(process.env.PAWTALK_FRIENDS_STOCK_QA, 'qualified-native-candidate')
 const packageDir = path.resolve(process.argv[2] ?? '');
 const profile = path.resolve(process.argv[3] ?? '');
 assert.ok(packageDir && profile && path.dirname(profile) !== profile);
-const env = { ...process.env };
+const env = friendsStockProbeEnv(process.env);
 delete env.ELECTRON_RUN_AS_NODE;
 delete env.PAWTALK_DEV_URL;
 const child = spawn(path.join(packageDir, 'PawTalk.exe'), [

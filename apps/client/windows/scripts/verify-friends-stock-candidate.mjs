@@ -5,6 +5,7 @@ import { createHash } from 'node:crypto';
 import { lstat, readFile, readdir } from 'node:fs/promises';
 import path from 'node:path';
 import { createRequire } from 'node:module';
+import { friendsStockProbeEnv } from './friends-stock-probe-env.mjs';
 
 // Read-only check of the exact output from electron-builder.friends-qa.cjs.
 // This does not certify update/downgrade behavior or enable the ordinary package.
@@ -178,7 +179,7 @@ const signalJs = path.join(signalRoot, '@signalapp/libsignal-client/dist/index.j
 const selector = path.join(archive, 'apps/client/windows/electron/friends-stock-messaging.cjs');
 const result = spawnSync(electron, ['-e', probe,
   ...Object.values(native).map(file => path.join(resources, file)), signalJs, selector, archive, resources], {
-  cwd: packageDir, env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+  cwd: packageDir, env: friendsStockProbeEnv(process.env, { ELECTRON_RUN_AS_NODE: '1' }),
   encoding: 'utf8', windowsHide: true, timeout: 60000, maxBuffer: 1024 * 1024,
 });
 if (result.error) throw result.error;

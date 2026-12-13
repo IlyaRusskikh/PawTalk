@@ -35,6 +35,7 @@ function qualification(overrides = {}) {
       return nativeDigests.signalManifest;
     },
     digestRuntime(file) { calls.push(['runtime', file]); return policy.runtimeClosureSha256; },
+    verifySignalSelection(selection) { calls.push(['selection', selection.expectedFile]); },
     readPackage(file) {
       calls.push(['package', file]);
       return file.includes('libsignal-client-win32')
@@ -67,9 +68,10 @@ test('a build-authored candidate binds only the qualified native and Signal API 
   assert.equal(messaging.firstContactRequests.nativeSignal.requireCompleteTextRoster, true);
   assert.deepEqual(messaging.firstContactRequests.nativeSignal.ordinaryPreKeys, policy.ordinaryPreKeys);
   assert.deepEqual(calls.map(([kind]) => kind),
-    ['digest', 'digest', 'digest', 'digest', 'digest', 'digest', 'runtime', 'dpapi', 'package', 'package', 'storage', 'signal']);
+    ['digest', 'digest', 'digest', 'digest', 'digest', 'digest', 'runtime', 'selection',
+      'dpapi', 'package', 'package', 'storage', 'signal']);
   assert.ok(calls[2][1].includes(path.join('friends-signal', 'node_modules', '@signalapp', 'libsignal-client')));
-  assert.ok(calls[10][1].endsWith('pawtalk_dm_storage.node'));
+  assert.ok(calls[11][1].endsWith('pawtalk_dm_storage.node'));
 });
 
 test('Main selects only the build-authored stock profile and preserves the ordinary and development paths', async () => {
@@ -120,7 +122,7 @@ test('missing policy fields, excessive lifetimes and unsupported admission modes
 test('missing DPAPI, mismatched native package or incomplete Signal API never yields a messaging provider', async () => {
   const noDPAPI = qualification({ loadDPAPI: () => null });
   await assert.rejects(loadStockFriendsMessaging(noDPAPI.input), /native protection unavailable/);
-  assert.equal(noDPAPI.calls.length, 7);
+  assert.equal(noDPAPI.calls.length, 8);
 
   const wrongVersion = qualification({ readPackage: () => ({ name: '@signalapp/libsignal-client', version: '0.108.8' }) });
   await assert.rejects(loadStockFriendsMessaging(wrongVersion.input), /native dependency unavailable/);
@@ -138,6 +140,12 @@ test('missing DPAPI, mismatched native package or incomplete Signal API never yi
   const differentRuntime = qualification({ digestRuntime: () => 'f'.repeat(64) });
   await assert.rejects(loadStockFriendsMessaging(differentRuntime.input), /Signal runtime differs/);
   assert.deepEqual(differentRuntime.calls.map(([kind]) => kind), Array(6).fill('digest'));
+
+  const externalNative = qualification({ verifySignalSelection: () => {
+    throw new Error('Friends Signal native selection differs from pinned prebuild');
+  } });
+  await assert.rejects(loadStockFriendsMessaging(externalNative.input), /native selection differs/);
+  assert.deepEqual(externalNative.calls.map(([kind]) => kind), [...Array(6).fill('digest'), 'runtime']);
 });
 
 test('a tampered DPAPI binary is rejected before native require or ordinary fallback', async () => {
@@ -170,9 +178,11 @@ test('a changed nested Signal runtime file is rejected before any native load', 
   const { input, calls } = qualification({ resourcesPath: resources,
     packageMetadata: { pawtalkFriendsNativeMessaging: { ...policy, runtimeClosureSha256: approved } },
     digestRuntime: undefined,
+    verifySignalSelection: undefined,
     loadDPAPI() { throw new Error('native execution must not occur'); },
   });
   delete input.digestRuntime;
+  delete input.verifySignalSelection;
   await assert.rejects(loadStockFriendsMessaging(input), /Signal runtime differs/);
   assert.deepEqual(calls.map(([kind]) => kind), Array(6).fill('digest'));
 });

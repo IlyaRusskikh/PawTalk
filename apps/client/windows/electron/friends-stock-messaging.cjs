@@ -4,6 +4,7 @@ const fs = require('node:fs');
 const { createHash } = require('node:crypto');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
+const { createRequire } = require('node:module');
 const { friendsRuntimeClosureDigest } = require('./friends-runtime-closure.cjs');
 
 const signalVersion = '0.108.7';
@@ -15,6 +16,23 @@ const digestPattern = /^[a-f0-9]{64}$/;
 const validDuration = value => Number.isSafeInteger(value) && value > 0 && value <= maxDurationMs;
 const exactKeys = (value, keys) => value && typeof value === 'object' && !Array.isArray(value) &&
   Reflect.ownKeys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
+
+// libsignal-client-win32 v0.108.7 calls node-gyp-build. Its resolver can use
+// an inherited *_PREBUILD directory, build/Release, or an executable-nearby
+// fallback. Ask that exact loader which file it would select before importing
+// Signal, and accept only the already-hashed packaged prebuild.
+function assertPinnedSignalNativeSelection({ platformIndexFile, platformPackage, loaderFile, expectedFile,
+  requireFrom = createRequire, loadModule = require }) {
+  const resolvedLoader = requireFrom(platformIndexFile).resolve('node-gyp-build');
+  if (path.resolve(resolvedLoader) !== path.resolve(loaderFile)) {
+    throw new Error('Friends Signal native loader differs from packaged runtime');
+  }
+  const loader = loadModule(loaderFile);
+  if (typeof loader?.resolve !== 'function' ||
+      path.resolve(loader.resolve(platformPackage)) !== path.resolve(expectedFile)) {
+    throw new Error('Friends Signal native selection differs from pinned prebuild');
+  }
+}
 
 function parseStockProfile(profile) {
   if (!exactKeys(profile, profileKeys) || profile.version !== 2 ||
@@ -48,6 +66,7 @@ async function loadStockFriendsMessaging({ packaged, platform, resourcesPath, pa
   readPackage = file => JSON.parse(fs.readFileSync(file, 'utf8')),
   digestFile = file => createHash('sha256').update(fs.readFileSync(file)).digest('hex'),
   digestRuntime = friendsRuntimeClosureDigest,
+  verifySignalSelection = assertPinnedSignalNativeSelection,
   loadStorage = file => require(file),
   loadSignal = file => import(pathToFileURL(file).href) }) {
   const declared = packageMetadata?.pawtalkFriendsNativeMessaging;
@@ -72,6 +91,9 @@ async function loadStockFriendsMessaging({ packaged, platform, resourcesPath, pa
   if (digestRuntime(path.join(resourcesPath, 'friends-signal', 'node_modules')) !== profile.runtimeClosureSha256) {
     throw new Error('Friends stock Signal runtime differs from declared bytes');
   }
+  verifySignalSelection({ platformIndexFile: path.join(platformPackage, 'index.js'), platformPackage,
+    loaderFile: path.join(resourcesPath, 'friends-signal', 'node_modules', 'node-gyp-build', 'index.js'),
+    expectedFile: signalNativeFile });
   const friendsDPAPI = await loadDPAPI(dpapiFile);
   if (!friendsDPAPI || typeof friendsDPAPI.protect !== 'function' || typeof friendsDPAPI.unprotect !== 'function') {
     throw new Error('Friends stock native protection unavailable');
@@ -121,4 +143,4 @@ async function selectFriendsMessaging({ packaged, platform, appPath, resourcesPa
   return fallback();
 }
 
-module.exports = { loadStockFriendsMessaging, parseStockProfile, selectFriendsMessaging };
+module.exports = { assertPinnedSignalNativeSelection, loadStockFriendsMessaging, parseStockProfile, selectFriendsMessaging };
