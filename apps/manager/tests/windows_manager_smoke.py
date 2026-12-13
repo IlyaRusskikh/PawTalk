@@ -249,11 +249,17 @@ try:
         before=c.state()
         if '--ear23-community-scm' in sys.argv:
             assert scm and before.get('windows', {}).get('sha256') == archive_sha
+            assert not before.get('localPackage'), 'Community bridge fixture must use a signed Server package'
             with lock(c.directory/'operation.lock', timeout=10):
                 runtime.stop(before,c.config())
                 floor = c.directory/release.FLOOR_FILE
                 floor.write_bytes(b'{damaged Relay floor')
-                runtime.start(before,c.config())
+                # This Python process imported release before copying bootstrap.
+                # Match the exact disposable child allowlist during Manager start;
+                # the checked-in production allowlist stays empty.
+                with patch.object(release, 'COMMUNITY_ONLY_BRIDGE_ARTIFACTS',
+                                  {'compose': set(), 'windows': {archive_sha}}):
+                    runtime.start(before,c.config())
             marker = c.directory/release.COMMUNITY_ONLY_BRIDGE_FILE
             assert marker.is_file() and json.loads(marker.read_text())['windowsSha256'] == archive_sha
             assert floor.read_bytes() == b'{damaged Relay floor'
