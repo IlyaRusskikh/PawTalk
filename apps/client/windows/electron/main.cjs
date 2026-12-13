@@ -95,6 +95,7 @@ const { dmProfilePayloadCeiling } = require('./dm-profile-envelope.cjs');
 const { DMStorageKeyProvider, reauthorizedDMStorageId } = require('./dm-storage-keys.cjs');
 const { createFriendsProtection, friendsContainerKind } = require('./friends-protection.cjs');
 const { beginFriendsBesideCommunity } = require('./friends-startup-stage.cjs');
+const { runBoundedQuitCleanup } = require('./quit-cleanup.cjs');
 const { openDMTransactionalState } = require('./dm-transactional-state.cjs');
 const { Updater } = require('./updater.cjs');
 const { UpdatePreferences } = require('./update-settings.cjs');
@@ -1706,17 +1707,33 @@ else {
     await confirmUpdateStarted(path.join(app.getPath('userData'), 'updates'), app.getVersion(), app.getPath('exe'));
     if (updatePreferences.enabled && app.isPackaged) void updater?.check();
   });
-  let hostShutdown = false;
+  let quitCleanupStarted = false;
+  let quitCleanupFinished = false;
   app.on('before-quit', event => {
-    quitting = true; membershipIPC?.stop();restoreAudio(); native?.shutdown(); globalShortcut.unregisterAll();
-    const historyClosed = friendsStartup?.abort() ?? friendsHistory?.close();
-    if (hosting && !hostShutdown) {
-      event.preventDefault(); hostShutdown = true;
-      void (async () => { await hostCheck.cancel(); while (hosting.starting) await new Promise(resolve => setTimeout(resolve, 100)); await hosting.stop(); await membershipClient?.diagnostics?.close(); })().finally(async () => {
-        await historyClosed;
-        app.quit();
-      });
+    if (quitCleanupFinished) return;
+    event.preventDefault();
+    if (quitCleanupStarted) return;
+    quitCleanupStarted = true;
+    quitting = true;
+    for (const cleanup of [() => membershipIPC?.stop(), restoreAudio, () => native?.shutdown(),
+      () => globalShortcut.unregisterAll()]) {
+      try { cleanup(); } catch { console.error('PawTalk shutdown cleanup failed'); }
     }
+    void runBoundedQuitCleanup([
+      () => friendsStartup?.abort() ?? friendsHistory?.close(),
+      async () => {
+        if (!hosting) return;
+        try {
+          await hostCheck.cancel();
+          while (hosting.starting) await new Promise(resolve => setTimeout(resolve, 100));
+          await hosting.stop();
+        } finally { await membershipClient?.diagnostics?.close(); }
+      },
+    ], 15_000).then(result => {
+      if (result === 'timed-out') console.error('PawTalk shutdown cleanup timed out');
+      quitCleanupFinished = true;
+      app.quit();
+    });
   });
   app.on('window-all-closed', () => { if (quitting) app.quit(); });
 }
