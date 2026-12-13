@@ -12,5 +12,6 @@ func verifyConfiguredStandaloneRelayAuthority(ctx context.Context, store *member
 	if err != nil {
 		return err
 	}
-	return verifyStandaloneRelayAuthorityDiagnostic(ctx, store, binding, secret, time.Now, transport.observe)
+	return verifyStandaloneRelayAuthorityDiagnosticV3(ctx, store, binding, secret, time.Now,
+		transport.exchangeDenyPolicy, transport.observe)
 }

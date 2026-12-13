@@ -2,11 +2,86 @@ package main
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 	"time"
 )
+
+func TestClosedOnlyV3DiagnosticUsesAuthenticatedCapability(t *testing.T) {
+	fixture := newRelayRosterTestFixture(t)
+	authority := relayAuthorityDatabase{db: fixture.store.db, scope: fixture.scope, maxRows: 16}
+	head := testRelayAuthorityGenesis(t, fixture, authority)
+	binding := testRelayStartupBinding(fixture)
+	secret := [32]byte{4, 5}
+	clock := func() time.Time { return fixture.now }
+	tx := fixture.tx(t)
+	_, digest, err := readRelayDenyPolicyRows(t.Context(), tx, 16)
+	_ = tx.Rollback()
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyCalls := 0
+	observe := func(context.Context, relayHostObservationRequest) (relayHostObservationResponse, error) {
+		legacyCalls++
+		return relayHostObservationResponse{}, errors.New("v3 must not use legacy OBSERVE")
+	}
+	exchange := func(_ context.Context, wire []byte) ([]byte, error) {
+		var envelope struct {
+			Operation string `json:"operation"`
+			Request   struct {
+				relayDenyPolicyRequest
+				Head relayHostAuthorityHead `json:"head"`
+			} `json:"request"`
+		}
+		if json.Unmarshal(wire, &envelope) != nil || envelope.Operation != relayDenyPolicyDiscovery ||
+			envelope.Request.Head != head {
+			return nil, errRelayDenyPolicyWire
+		}
+		fields := appendRelayDenyHead(envelope.Request.relayDenyPolicyRequest.fields(), head)
+		mac, err := relayDenyPolicyMAC(secret, relayDenyPolicyDiscovery, "response", append(fields, "available", digest))
+		if err != nil {
+			return nil, err
+		}
+		return json.Marshal(map[string]any{"version": 1, "status": "available", "policyDigest": digest,
+			"mac": hex.EncodeToString(mac)})
+	}
+	if err := verifyStandaloneRelayAuthorityDiagnosticV3(t.Context(), fixture.store, binding, secret,
+		clock, exchange, observe); err != nil || legacyCalls != 0 {
+		t.Fatalf("v3 closed-only proof = %v; legacy calls = %d", err, legacyCalls)
+	}
+	expectRelayAuthorityCurrent(t, fixture, authority, head, nil)
+	expectRelayAuthorityGrantCount(t, fixture, 0)
+	digest = strings.Repeat("f", 64)
+	if err := verifyStandaloneRelayAuthorityDiagnosticV3(t.Context(), fixture.store, binding, secret,
+		clock, exchange, observe); err == nil || legacyCalls != 0 {
+		t.Fatal("accepted signed digest for another SQL policy or fell back to v2")
+	}
+}
+
+func TestClosedOnlyV2DiagnosticFallsBackAfterUnavailableDiscovery(t *testing.T) {
+	fixture := newRelayRosterTestFixture(t)
+	authority := relayAuthorityDatabase{db: fixture.store.db, scope: fixture.scope, maxRows: 16}
+	head := testRelayAuthorityGenesis(t, fixture, authority)
+	binding := testRelayStartupBinding(fixture)
+	secret := [32]byte{4, 5}
+	called := 0
+	err := verifyStandaloneRelayAuthorityDiagnosticV3(t.Context(), fixture.store, binding, secret,
+		func() time.Time { return fixture.now },
+		func(context.Context, []byte) ([]byte, error) { return nil, errRelayDenyPolicyWire },
+		func(_ context.Context, request relayHostObservationRequest) (relayHostObservationResponse, error) {
+			called++
+			if request.Head != head {
+				t.Fatal("v2 fallback changed F head")
+			}
+			return validRelayHostTestResponse(t, secret, request), nil
+		})
+	if err != nil || called != 1 {
+		t.Fatalf("v2 fallback = %v, calls %d", err, called)
+	}
+}
 
 func TestRelayStartupBindingRequiresCanonicalJSON(t *testing.T) {
 	binding, _, _, _ := relayHostObservationFixture()
