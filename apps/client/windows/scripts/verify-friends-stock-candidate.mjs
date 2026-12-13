@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { extractFile } from '@electron/asar';
+import { extractFile, listPackage } from '@electron/asar';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { lstat, readFile, readdir } from 'node:fs/promises';
@@ -16,15 +16,24 @@ const packageDir = path.resolve(process.argv[2] ??
 assert.ok(path.isAbsolute(packageDir));
 const resources = path.join(packageDir, 'resources');
 const archive = path.join(resources, 'app.asar');
+const archiveEntries = listPackage(archive);
+function packagedFile(relative) {
+  // electron-builder can write ASAR entries with either separator on Windows.
+  // Require one exact logical path before extracting the archive's actual name.
+  const matches = archiveEntries.filter(entry =>
+    entry.replace(/^[\\/]/, '').replaceAll('\\', '/') === relative);
+  assert.equal(matches.length, 1, `Expected one ${relative} in the QA ASAR`);
+  return extractFile(archive, matches[0].replace(/^[\\/]/, ''));
+}
 const require = createRequire(import.meta.url);
 const { parseStockProfile } = require('../electron/friends-stock-messaging.cjs');
 const { sourcePaths } = require('./friends-stock-build-profile.cjs');
-const metadata = JSON.parse(extractFile(archive, 'package.json').toString('utf8'));
+const metadata = JSON.parse(packagedFile('package.json').toString('utf8'));
 const profile = parseStockProfile(metadata.pawtalkFriendsNativeMessaging);
 assert.equal(profile.policy, 'community-members');
 for (const name of ['main.cjs', 'friends-startup-stage.cjs', 'friends-stock-messaging.cjs']) {
   const relative = `apps/client/windows/electron/${name}`;
-  assert.deepEqual(extractFile(archive, relative), await readFile(path.join(root, relative)),
+  assert.deepEqual(packagedFile(relative), await readFile(path.join(root, relative)),
     `${name} in installed QA Client differs from reviewed source`);
 }
 for (const [key, relative] of Object.entries(sourcePaths)) {
@@ -38,7 +47,7 @@ for (const name of [
   'licenses/SQLCipher.BSD.txt',
   'licenses/OpenSSL.APACHE2.txt',
 ]) {
-  assert.deepEqual(extractFile(archive, name), await readFile(path.join(root, name)),
+  assert.deepEqual(packagedFile(name), await readFile(path.join(root, name)),
     `${name} differs in the installed QA Client`);
 }
 const native = {
