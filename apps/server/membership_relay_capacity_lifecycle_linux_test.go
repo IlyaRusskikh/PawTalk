@@ -23,6 +23,8 @@ type relayCapacityLifecycleTestHost struct {
 	before   func(int)
 	acks     int
 	denyGet  bool
+	getCalls int
+	failGet  int
 }
 
 func (host *relayCapacityLifecycleTestHost) poll(context.Context) (*relayCapacityCommand, error) {
@@ -39,7 +41,8 @@ func (host *relayCapacityLifecycleTestHost) poll(context.Context) (*relayCapacit
 
 func (host *relayCapacityLifecycleTestHost) getCapacity(_ context.Context, command *relayCapacityCommand,
 	localF relayHostAuthorityHead, _ []byte, _ func() time.Time) (*relayCapacityProofContent, error) {
-	if host.denyGet {
+	host.getCalls++
+	if host.denyGet || host.getCalls == host.failGet {
 		return nil, errRelayCapacityLifecycle
 	}
 	proof := make(map[string]any, len(host.proof))
@@ -86,7 +89,7 @@ func TestRelayCapacityFirstBootstrapCommitsClosedAndRejectsRetry(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	host := &relayCapacityLifecycleTestHost{commands: []*relayCapacityCommand{command, command, command, command},
+	host := &relayCapacityLifecycleTestHost{commands: []*relayCapacityCommand{command, command, command, command, command, command, command},
 		proof: map[string]any{
 			"hostAuthorityID": command.record["hostAuthorityID"], "authorityEpoch": command.record["authorityEpoch"],
 			"relayID": fixture.scope.RelayID, "relayGeneration": fixture.scope.GenerationID,
@@ -97,6 +100,7 @@ func TestRelayCapacityFirstBootstrapCommitsClosedAndRejectsRetry(t *testing.T) {
 		}}
 	lifecycle := newManagedRelayLifecycleHTTP(http.NotFoundHandler())
 	preparations := 0
+	failPreparation := true
 	driver := &relayCapacityManagedDriver{host: host, lifecycle: lifecycle, runtime: fixture.runtime,
 		store: store, scope: fixture.scope, clock: time.Now,
 		readF: func(context.Context) (relayHostAuthorityHead, error) { return fixture.initial, nil },
@@ -106,6 +110,10 @@ func TestRelayCapacityFirstBootstrapCommitsClosedAndRejectsRetry(t *testing.T) {
 		ownerForSnapshot: func(relayCapacitySnapshot) (standaloneRelayOwner, error) {
 			preparations++
 			return func(_ context.Context, writer *membershipStore, _ string) (*relayMailboxHTTPHandler, func(), error) {
+				if failPreparation {
+					failPreparation = false
+					return nil, nil, errRelayCapacityLifecycle
+				}
 				if writer != store {
 					return nil, nil, errRelayCapacityLifecycle
 				}
@@ -135,14 +143,29 @@ func TestRelayCapacityFirstBootstrapCommitsClosedAndRejectsRetry(t *testing.T) {
 		t.Fatal("ordinary step opened before separate Host confirmation")
 	}
 	host.denyGet = false // Simulate Host's durable OPEN_CONFIRMED proof gate.
+	if err := driver.step(t.Context()); err == nil || lifecycle.active != nil ||
+		!lifecycle.managedClosed || lifecycle.managedRevision != command.revision {
+		t.Fatal("failed preparation did not retain closed retry state")
+	}
+	host.failGet = host.getCalls + 2 // Next second, post-preparation GET fails.
+	if err := driver.step(t.Context()); err == nil || lifecycle.active != nil || !lifecycle.managedClosed {
+		t.Fatal("failed final Host recheck published Relay")
+	}
+	host.failGet = 0
 	if err := driver.step(t.Context()); err != nil {
-		t.Fatalf("confirmed same-revision OPEN: %v", err)
+		t.Fatalf("confirmed same-revision OPEN retry: %v", err)
 	}
 	after, err := store.readRelayCapacityProjection(t.Context())
 	if err != nil || !bytes.Equal(after.projection, stored.projection) ||
 		after.revision != stored.revision || after.digest != stored.digest ||
-		lifecycle.active == nil || lifecycle.managedClosed || preparations != 1 {
+		lifecycle.active == nil || lifecycle.managedClosed || preparations != 3 {
 		t.Fatalf("confirmed OPEN changed S/C or stayed closed: %+v, %v, owners %d", after, err, preparations)
+	}
+	if err := lifecycle.drain(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := driver.step(t.Context()); err == nil || lifecycle.active != nil {
+		t.Fatal("explicit drain reopened the same confirmed revision")
 	}
 }
 

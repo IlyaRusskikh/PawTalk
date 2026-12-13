@@ -238,13 +238,19 @@ func (driver *relayCapacityManagedDriver) retainOpen(ctx context.Context, comman
 	driver.lifecycle.mu.Unlock()
 	if !opened {
 		// A first S/C may have been committed while the Relay remained closed.
-		// Only a virgin lifecycle may consume the now confirmed exact command;
-		// an in-process Host loss or drain cannot reopen the same revision.
+		// A virgin lifecycle or a failed preparation of this exact confirmed
+		// command may retry. An explicit drain or Host loss changes the action
+		// to CLOSED and cannot reopen the same revision.
 		driver.lifecycle.mu.Lock()
-		virgin := driver.lifecycle.managedRevision == 0 && driver.lifecycle.active == nil &&
-			driver.lifecycle.managedClosed && !driver.lifecycle.managedDraining
+		retryable := driver.lifecycle.active == nil && driver.lifecycle.managedClosed &&
+			!driver.lifecycle.managedDraining &&
+			(driver.lifecycle.managedRevision == 0 ||
+				driver.lifecycle.managedRevision == command.revision &&
+					driver.lifecycle.managedAction == "OPEN" &&
+					driver.lifecycle.managedOperation == relayCapacityString(command.record, "operationID") &&
+					driver.lifecycle.managedCommandDigest == command.digest)
 		driver.lifecycle.mu.Unlock()
-		if !virgin {
+		if !retryable {
 			return errRelayCapacityLifecycle
 		}
 		return driver.openConfirmedProjection(ctx, command, localF, prior, proof)
