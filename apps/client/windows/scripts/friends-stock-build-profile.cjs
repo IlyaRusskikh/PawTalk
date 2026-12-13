@@ -4,6 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { createHash } = require('node:crypto');
 const { parseStockProfile } = require('../electron/friends-stock-messaging.cjs');
+const { friendsRuntimeClosureDigest } = require('../electron/friends-runtime-closure.cjs');
 
 const signalVersion = '0.108.7';
 const sourcePaths = Object.freeze({
@@ -37,7 +38,8 @@ function createFriendsStockBuildProfile({ root, policy, readFile = fs.readFileSy
   }
   const nativeDigests = Object.fromEntries(Object.entries(sourcePaths).map(([key, file]) =>
     [key, createHash('sha256').update(readFile(path.join(root, file))).digest('hex')]));
-  const profile = { version: 1, ...policy, nativeDigests };
+  const runtimeClosureSha256 = friendsRuntimeClosureDigest(path.join(root, 'node_modules'));
+  const profile = { version: 2, ...policy, nativeDigests, runtimeClosureSha256 };
   parseStockProfile(profile);
   return profile;
 }

@@ -28,10 +28,12 @@ function packagedFile(relative) {
 const require = createRequire(import.meta.url);
 const { parseStockProfile } = require('../electron/friends-stock-messaging.cjs');
 const { sourcePaths } = require('./friends-stock-build-profile.cjs');
+const { friendsRuntimeClosureDigest, runtimePackages } = require('../electron/friends-runtime-closure.cjs');
 const metadata = JSON.parse(packagedFile('package.json').toString('utf8'));
 const profile = parseStockProfile(metadata.pawtalkFriendsNativeMessaging);
 assert.equal(profile.policy, 'community-members');
-for (const name of ['main.cjs', 'friends-startup-stage.cjs', 'friends-stock-messaging.cjs']) {
+for (const name of ['main.cjs', 'friends-startup-stage.cjs', 'friends-stock-messaging.cjs',
+  'friends-runtime-closure.cjs']) {
   const relative = `apps/client/windows/electron/${name}`;
   assert.deepEqual(packagedFile(relative), await readFile(path.join(root, relative)),
     `${name} in installed QA Client differs from reviewed source`);
@@ -63,11 +65,6 @@ const source = {
     'prebuilds', 'win32-x64', '@signalapp+libsignal-client.node'),
 };
 const digest = async file => createHash('sha256').update(await readFile(file)).digest('hex');
-const signalPackages = [
-  '@signalapp/libsignal-client', '@signalapp/libsignal-client-win32',
-  '@signalapp/types', 'node-gyp-build', 'type-fest', 'zod', 'buffer',
-  'semver', 'uuid', 'base64-js', 'ieee754',
-];
 async function treeManifest(directory) {
   const entries = new Map();
   async function visit(relative) {
@@ -96,7 +93,11 @@ for (const name of Object.keys(native)) {
   hashes[name] = expected;
 }
 const signalRoot = path.join(resources, 'friends-signal/node_modules');
-for (const name of signalPackages) {
+assert.equal(profile.runtimeClosureSha256, friendsRuntimeClosureDigest(path.join(root, 'node_modules')),
+  'Signal runtime commitment differs from build source');
+assert.equal(friendsRuntimeClosureDigest(signalRoot), profile.runtimeClosureSha256,
+  'installed Signal runtime differs from build commitment');
+for (const name of runtimePackages) {
   const original = path.join(root, 'node_modules', name);
   const packaged = path.join(signalRoot, name);
   const sourceFiles = await treeManifest(original);

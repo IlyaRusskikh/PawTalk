@@ -8,6 +8,7 @@ import test from 'node:test';
 
 const require = createRequire(import.meta.url);
 const { createFriendsStockBuildProfile, sourcePaths } = require('../scripts/friends-stock-build-profile.cjs');
+const { friendsRuntimeClosureDigest, runtimePackages } = require('../electron/friends-runtime-closure.cjs');
 const qaPolicy = { policy: 'community-members', maximumRequests: 4, directTextTTL: 30_000,
   rosterLifetimeMs: 120_000, writerLifetimeMs: 240_000,
   ordinaryPreKeys: { lifetimeMs: 90_000, pairsPerRelay: 2 } };
@@ -34,13 +35,15 @@ function fixture(t) {
       : key === 'platformManifest' ? { name: '@signalapp/libsignal-client-win32', version: '0.108.7' } : null;
     put(relative, value ? JSON.stringify(value) : `qualified-${key}`);
   }
+  for (const name of runtimePackages) put(`node_modules/${name}/runtime.js`, `runtime-${name}`);
   return { root, put };
 }
 
 test('QA metadata binds every native byte and pinned Signal manifest to its source tree', t => {
   const { root, put } = fixture(t);
   const profile = createFriendsStockBuildProfile({ root, policy: qaPolicy });
-  assert.equal(profile.version, 1);
+  assert.equal(profile.version, 2);
+  assert.equal(profile.runtimeClosureSha256, friendsRuntimeClosureDigest(path.join(root, 'node_modules')));
   assert.equal(Object.keys(profile.nativeDigests).length, 6);
   for (const [key, relative] of Object.entries(sourcePaths)) {
     assert.equal(profile.nativeDigests[key], digest(readFileSync(path.join(root, relative))));
@@ -49,6 +52,9 @@ test('QA metadata binds every native byte and pinned Signal manifest to its sour
   const replaced = createFriendsStockBuildProfile({ root, policy: qaPolicy });
   assert.notEqual(replaced.nativeDigests.dpapi, profile.nativeDigests.dpapi);
   assert.deepEqual({ ...replaced.nativeDigests, dpapi: profile.nativeDigests.dpapi }, profile.nativeDigests);
+  put('node_modules/@signalapp/types/node_modules/zod/runtime.js', 'changed-transitive-runtime');
+  const changedClosure = createFriendsStockBuildProfile({ root, policy: qaPolicy });
+  assert.notEqual(changedClosure.runtimeClosureSha256, profile.runtimeClosureSha256);
 });
 
 test('QA metadata rejects a different Signal lock or source version before packaging', t => {

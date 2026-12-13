@@ -4,10 +4,11 @@ const fs = require('node:fs');
 const { createHash } = require('node:crypto');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
+const { friendsRuntimeClosureDigest } = require('./friends-runtime-closure.cjs');
 
 const signalVersion = '0.108.7';
 const maxDurationMs = 366 * 24 * 60 * 60 * 1000;
-const profileKeys = ['directTextTTL', 'maximumRequests', 'nativeDigests', 'ordinaryPreKeys', 'policy', 'rosterLifetimeMs', 'version', 'writerLifetimeMs'];
+const profileKeys = ['directTextTTL', 'maximumRequests', 'nativeDigests', 'ordinaryPreKeys', 'policy', 'rosterLifetimeMs', 'runtimeClosureSha256', 'version', 'writerLifetimeMs'];
 const preKeyKeys = ['lifetimeMs', 'pairsPerRelay'];
 const digestKeys = ['dpapi', 'storage', 'signalNative', 'signalJavaScript', 'signalManifest', 'platformManifest'];
 const digestPattern = /^[a-f0-9]{64}$/;
@@ -16,13 +17,14 @@ const exactKeys = (value, keys) => value && typeof value === 'object' && !Array.
   Reflect.ownKeys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
 
 function parseStockProfile(profile) {
-  if (!exactKeys(profile, profileKeys) || profile.version !== 1 ||
+  if (!exactKeys(profile, profileKeys) || profile.version !== 2 ||
       !['community-members', 'codes-only'].includes(profile.policy) ||
       !Number.isSafeInteger(profile.maximumRequests) || profile.maximumRequests < 1 || profile.maximumRequests > 16 ||
       !validDuration(profile.directTextTTL) || !validDuration(profile.rosterLifetimeMs) ||
       !validDuration(profile.writerLifetimeMs) || profile.rosterLifetimeMs > profile.writerLifetimeMs ||
       !exactKeys(profile.nativeDigests, digestKeys) ||
       !digestKeys.every(key => digestPattern.test(profile.nativeDigests[key])) ||
+      !digestPattern.test(profile.runtimeClosureSha256) ||
       !exactKeys(profile.ordinaryPreKeys, preKeyKeys) ||
       !validDuration(profile.ordinaryPreKeys.lifetimeMs) ||
       !Number.isSafeInteger(profile.ordinaryPreKeys.pairsPerRelay) ||
@@ -33,16 +35,19 @@ function parseStockProfile(profile) {
     directTextTTL: profile.directTextTTL, rosterLifetimeMs: profile.rosterLifetimeMs,
     writerLifetimeMs: profile.writerLifetimeMs,
     nativeDigests: Object.freeze({ ...profile.nativeDigests }),
+    runtimeClosureSha256: profile.runtimeClosureSha256,
     ordinaryPreKeys: Object.freeze({ lifetimeMs: profile.ordinaryPreKeys.lifetimeMs,
       pairsPerRelay: profile.ordinaryPreKeys.pairsPerRelay }) });
 }
 
 // Only a build-authored app.asar profile may select this path. Digest comparison
-// catches mismatched local files; metadata alone is not provenance evidence.
+// catches mismatched local files, including transitive Signal runtime code;
+// metadata alone is not provenance evidence or an installer signature.
 // The ordinary Client omits the profile. The unpublished QA installer exercises it.
 async function loadStockFriendsMessaging({ packaged, platform, resourcesPath, packageMetadata, loadDPAPI,
   readPackage = file => JSON.parse(fs.readFileSync(file, 'utf8')),
   digestFile = file => createHash('sha256').update(fs.readFileSync(file)).digest('hex'),
+  digestRuntime = friendsRuntimeClosureDigest,
   loadStorage = file => require(file),
   loadSignal = file => import(pathToFileURL(file).href) }) {
   const declared = packageMetadata?.pawtalkFriendsNativeMessaging;
@@ -63,6 +68,9 @@ async function loadStockFriendsMessaging({ packaged, platform, resourcesPath, pa
   for (const [key, file] of Object.entries({ dpapi: dpapiFile, storage: storageFile, signalNative: signalNativeFile,
     signalJavaScript: signalFile, signalManifest: signalManifestFile, platformManifest: platformManifestFile })) {
     if (digestFile(file) !== profile.nativeDigests[key]) throw new Error('Friends stock native dependency differs from declared bytes');
+  }
+  if (digestRuntime(path.join(resourcesPath, 'friends-signal', 'node_modules')) !== profile.runtimeClosureSha256) {
+    throw new Error('Friends stock Signal runtime differs from declared bytes');
   }
   const friendsDPAPI = await loadDPAPI(dpapiFile);
   if (!friendsDPAPI || typeof friendsDPAPI.protect !== 'function' || typeof friendsDPAPI.unprotect !== 'function') {

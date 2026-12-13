@@ -1,16 +1,19 @@
 import assert from 'node:assert/strict';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
 const { loadStockFriendsMessaging, parseStockProfile, selectFriendsMessaging } = require('../electron/friends-stock-messaging.cjs');
+const { friendsRuntimeClosureDigest, runtimePackages } = require('../electron/friends-runtime-closure.cjs');
 
 const nativeDigests = Object.freeze({ dpapi: '0'.repeat(64), storage: '1'.repeat(64), signalNative: '2'.repeat(64),
   signalJavaScript: '3'.repeat(64), signalManifest: '4'.repeat(64), platformManifest: '5'.repeat(64) });
-const policy = Object.freeze({ version: 1, policy: 'community-members', maximumRequests: 4,
+const policy = Object.freeze({ version: 2, policy: 'community-members', maximumRequests: 4,
   directTextTTL: 30_000, rosterLifetimeMs: 120_000, writerLifetimeMs: 240_000,
-  nativeDigests,
+  nativeDigests, runtimeClosureSha256: '6'.repeat(64),
   ordinaryPreKeys: Object.freeze({ lifetimeMs: 90_000, pairsPerRelay: 2 }) });
 const api = Object.freeze({ PrivateKey: Object.freeze({ generate() {}, deserialize() {} }),
   signalEncrypt() {}, signalDecryptPreKey() {} });
@@ -31,6 +34,7 @@ function qualification(overrides = {}) {
       if (file.includes('libsignal-client-win32')) return nativeDigests.platformManifest;
       return nativeDigests.signalManifest;
     },
+    digestRuntime(file) { calls.push(['runtime', file]); return policy.runtimeClosureSha256; },
     readPackage(file) {
       calls.push(['package', file]);
       return file.includes('libsignal-client-win32')
@@ -63,9 +67,9 @@ test('a build-authored candidate binds only the qualified native and Signal API 
   assert.equal(messaging.firstContactRequests.nativeSignal.requireCompleteTextRoster, true);
   assert.deepEqual(messaging.firstContactRequests.nativeSignal.ordinaryPreKeys, policy.ordinaryPreKeys);
   assert.deepEqual(calls.map(([kind]) => kind),
-    ['digest', 'digest', 'digest', 'digest', 'digest', 'digest', 'dpapi', 'package', 'package', 'storage', 'signal']);
+    ['digest', 'digest', 'digest', 'digest', 'digest', 'digest', 'runtime', 'dpapi', 'package', 'package', 'storage', 'signal']);
   assert.ok(calls[2][1].includes(path.join('friends-signal', 'node_modules', '@signalapp', 'libsignal-client')));
-  assert.ok(calls[9][1].endsWith('pawtalk_dm_storage.node'));
+  assert.ok(calls[10][1].endsWith('pawtalk_dm_storage.node'));
 });
 
 test('Main selects only the build-authored stock profile and preserves the ordinary and development paths', async () => {
@@ -102,6 +106,8 @@ test('missing policy fields, excessive lifetimes and unsupported admission modes
     { ...policy, ordinaryPreKeys: { lifetimeMs: 90_000, pairsPerRelay: 17 } },
     { ...policy, nativeDigests: { ...nativeDigests, storage: 'not-a-digest' } },
     { ...policy, nativeDigests: { ...nativeDigests, extra: '6'.repeat(64) } },
+    { ...policy, runtimeClosureSha256: 'invalid' },
+    { ...policy, version: 1 },
     { ...policy, extra: true },
   ]) {
     const { input, calls } = qualification({ packageMetadata: { pawtalkFriendsNativeMessaging: bad } });
@@ -114,7 +120,7 @@ test('missing policy fields, excessive lifetimes and unsupported admission modes
 test('missing DPAPI, mismatched native package or incomplete Signal API never yields a messaging provider', async () => {
   const noDPAPI = qualification({ loadDPAPI: () => null });
   await assert.rejects(loadStockFriendsMessaging(noDPAPI.input), /native protection unavailable/);
-  assert.equal(noDPAPI.calls.length, 6);
+  assert.equal(noDPAPI.calls.length, 7);
 
   const wrongVersion = qualification({ readPackage: () => ({ name: '@signalapp/libsignal-client', version: '0.108.8' }) });
   await assert.rejects(loadStockFriendsMessaging(wrongVersion.input), /native dependency unavailable/);
@@ -128,6 +134,10 @@ test('missing DPAPI, mismatched native package or incomplete Signal API never yi
 
   const noSignal = qualification({ loadSignal: async () => ({ PrivateKey: api.PrivateKey }) });
   await assert.rejects(loadStockFriendsMessaging(noSignal.input), /Signal API unavailable/);
+
+  const differentRuntime = qualification({ digestRuntime: () => 'f'.repeat(64) });
+  await assert.rejects(loadStockFriendsMessaging(differentRuntime.input), /Signal runtime differs/);
+  assert.deepEqual(differentRuntime.calls.map(([kind]) => kind), Array(6).fill('digest'));
 });
 
 test('a tampered DPAPI binary is rejected before native require or ordinary fallback', async () => {
@@ -139,4 +149,30 @@ test('a tampered DPAPI binary is rejected before native require or ordinary fall
   });
   await assert.rejects(loadStockFriendsMessaging(input), /differs from declared bytes/);
   assert.deepEqual(sequence, ['digest']);
+});
+
+test('a changed nested Signal runtime file is rejected before any native load', async t => {
+  const resources = mkdtempSync(path.join(tmpdir(), 'pawtalk-stock-runtime-'));
+  t.after(() => {
+    assert.ok(path.basename(resources).startsWith('pawtalk-stock-runtime-'));
+    rmSync(resources, { recursive: true });
+  });
+  const modules = path.join(resources, 'friends-signal', 'node_modules');
+  for (const name of runtimePackages) {
+    const directory = path.join(modules, name);
+    mkdirSync(directory, { recursive: true });
+    writeFileSync(path.join(directory, 'package.json'), '{}');
+  }
+  const approved = friendsRuntimeClosureDigest(modules);
+  const nested = path.join(modules, '@signalapp', 'types', 'node_modules', 'zod', 'runtime.js');
+  mkdirSync(path.dirname(nested), { recursive: true });
+  writeFileSync(nested, 'modified after build');
+  const { input, calls } = qualification({ resourcesPath: resources,
+    packageMetadata: { pawtalkFriendsNativeMessaging: { ...policy, runtimeClosureSha256: approved } },
+    digestRuntime: undefined,
+    loadDPAPI() { throw new Error('native execution must not occur'); },
+  });
+  delete input.digestRuntime;
+  await assert.rejects(loadStockFriendsMessaging(input), /Signal runtime differs/);
+  assert.deepEqual(calls.map(([kind]) => kind), Array(6).fill('digest'));
 });
