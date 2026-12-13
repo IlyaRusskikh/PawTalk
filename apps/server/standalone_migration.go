@@ -106,6 +106,8 @@ func serveStandaloneRuntime(ctx context.Context, runtime *protectedRuntime, stat
 		}
 		stopRelayCheck := startStandaloneRelayAuthorityCheck(ctx, runtime.store)
 		defer stopRelayCheck()
+		stopCapacityObservation := startStandaloneRelayCapacityObservation(ctx, runtime.store)
+		defer stopCapacityObservation()
 	} else if options.requireRelay {
 		var err error
 		relay, releaseRelay, err = prepareStandaloneRelayForOwner(ctx, runtime.store, roomDir, relayOwner)

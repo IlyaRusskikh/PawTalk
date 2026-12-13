@@ -40,10 +40,11 @@ var relayCapacityNeutralProofResponseFields = []string{"wireVersion", "kind", "r
 var relayCapacityNeutralChallengeResponseFields = []string{"wireVersion", "kind", "runtimeInstanceID", "requestNonce", "commandRevision", "commandDigest", "sessionNonce", "operationID", "state", "command", "observationNonce", "observationScope", "mac"}
 
 type relayCapacityNeutralClient struct {
-	socket  string
-	key     [32]byte
-	runtime string
-	session string
+	socket      string
+	key         [32]byte
+	runtime     string
+	session     string
+	composeHost bool
 }
 
 func newRelayCapacityNeutralClient(socketPath string, transportKey [32]byte, runtimeInstanceID, sessionNonce string) (*relayCapacityNeutralClient, error) {
@@ -54,44 +55,56 @@ func newRelayCapacityNeutralClient(socketPath string, transportKey [32]byte, run
 	return &relayCapacityNeutralClient{socket: socketPath, key: transportKey, runtime: runtimeInstanceID, session: sessionNonce}, nil
 }
 
-// loadRelayCapacityNeutralClient checks the opt-in read-only Host mount. This
-// loads only the short-lived transport secret, never a Host policy MAC key.
+// loadRelayCapacityNeutralClient checks a Host-owned mount. Installed Compose
+// startup additionally requires a read-only mount and the exact root peer.
+// This loads only the short-lived transport secret, never a Host policy MAC key.
 func loadRelayCapacityNeutralClient(mount, runtimeInstanceID, sessionNonce string) (*relayCapacityNeutralClient, error) {
-	if !filepath.IsAbs(mount) || filepath.Clean(mount) != mount {
+	if !relayCapacityHex(runtimeInstanceID, false) || !relayCapacityHex(sessionNonce, false) {
 		return nil, errRelayCapacityNeutral
+	}
+	socket, key, err := readRelayCapacityNeutralMount(mount)
+	if err != nil {
+		return nil, err
+	}
+	return newRelayCapacityNeutralClient(socket, key, runtimeInstanceID, sessionNonce)
+}
+
+func readRelayCapacityNeutralMount(mount string) (string, [32]byte, error) {
+	if !filepath.IsAbs(mount) || filepath.Clean(mount) != mount {
+		return "", [32]byte{}, errRelayCapacityNeutral
 	}
 	fd, err := unix.Open(mount, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
-		return nil, errRelayCapacityNeutral
+		return "", [32]byte{}, errRelayCapacityNeutral
 	}
 	defer unix.Close(fd)
 	var directory unix.Stat_t
 	if unix.Fstat(fd, &directory) != nil || directory.Mode&unix.S_IFMT != unix.S_IFDIR ||
 		directory.Uid != 0 || directory.Gid != 65532 || directory.Mode&0777 != 0750 {
-		return nil, errRelayCapacityNeutral
+		return "", [32]byte{}, errRelayCapacityNeutral
 	}
 	keyFD, err := unix.Openat(fd, "runtime.key", unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
-		return nil, errRelayCapacityNeutral
+		return "", [32]byte{}, errRelayCapacityNeutral
 	}
 	file := os.NewFile(uintptr(keyFD), "runtime.key")
 	defer file.Close()
 	var keyInfo unix.Stat_t
 	if unix.Fstat(keyFD, &keyInfo) != nil || keyInfo.Mode&unix.S_IFMT != unix.S_IFREG ||
 		keyInfo.Uid != 0 || keyInfo.Gid != 65532 || keyInfo.Mode&0777 != 0640 || keyInfo.Nlink != 1 || keyInfo.Size != 32 {
-		return nil, errRelayCapacityNeutral
+		return "", [32]byte{}, errRelayCapacityNeutral
 	}
 	var key [32]byte
 	if _, err := io.ReadFull(file, key[:]); err != nil {
-		return nil, errRelayCapacityNeutral
+		return "", [32]byte{}, errRelayCapacityNeutral
 	}
 	var endpoint unix.Stat_t
 	if unix.Fstatat(fd, "capacity.sock", &endpoint, unix.AT_SYMLINK_NOFOLLOW) != nil ||
 		endpoint.Mode&unix.S_IFMT != unix.S_IFSOCK || endpoint.Uid != 0 ||
 		endpoint.Gid != 65532 || endpoint.Mode&0777 != 0660 {
-		return nil, errRelayCapacityNeutral
+		return "", [32]byte{}, errRelayCapacityNeutral
 	}
-	return newRelayCapacityNeutralClient(filepath.Join(mount, "capacity.sock"), key, runtimeInstanceID, sessionNonce)
+	return filepath.Join(mount, "capacity.sock"), key, nil
 }
 
 func relayCapacityNeutralSigned(payload map[string]any, key [32]byte, domain string) (map[string]any, error) {
@@ -266,6 +279,12 @@ func (client *relayCapacityNeutralClient) exchangeDomain(ctx context.Context, pa
 		return nil, errRelayCapacityNeutral
 	}
 	defer connection.Close()
+	if client.composeHost {
+		unixConnection, ok := connection.(*net.UnixConn)
+		if !ok || !(relayHostUnixTransport{composeHost: true}).matchesPeer(unixConnection) {
+			return nil, errRelayCapacityNeutral
+		}
+	}
 	stopCancellation := context.AfterFunc(call, func() { _ = connection.Close() })
 	defer stopCancellation()
 	deadline, ok := call.Deadline()
