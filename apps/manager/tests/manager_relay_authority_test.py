@@ -522,6 +522,46 @@ class RelayRecoveryAuthorityTests(unittest.TestCase):
         self.assertEqual(launches, [True])
 
     @requires_linux_root
+    def test_capacity_prelaunch_failure_retries_only_closed_observer_without_mount(self):
+        relay_id = 'c' * 64
+        with (patch.object(self.manager, 'config', return_value={}),
+              patch.object(controller.secrets, 'token_hex', return_value=self.first['operation']),
+              patch.object(self.manager.runtime, 'relay_genesis_plan', return_value=json.dumps(self.first).encode())):
+            self.manager.provision_relay_authority(relay_id, self.generation)
+        runtime_root = self.root / 'capacity-prelaunch'
+        runtime_root.mkdir(mode=0o700)
+        @contextmanager
+        def pin(_state, _config, _directory, **options):
+            self.assertNotIn('capacity_directory', options)
+            yield object()
+        with (patch.object(self.manager, 'config', return_value={}),
+              patch.object(self.manager.runtime, 'start_relay', side_effect=[
+                  runtime.RelayCapacityPrelaunchUnavailable('source lost'), {}]) as start,
+              patch.object(self.manager.runtime, 'relay_process', side_effect=pin),
+              patch.object(self.authority, 'serve_runtime_process', return_value=None)):
+            self.manager.serve_relay_authority(runtime_root, relay_id,
+                capacity_wire_factory=lambda *_: self.fail('capacity factory was used after fallback'),
+                capacity_observation_only=True)
+        self.assertEqual(start.call_count, 2)
+        self.assertIn('capacity_directory', start.call_args_list[0].kwargs)
+        self.assertNotIn('capacity_directory', start.call_args_list[1].kwargs)
+        with (patch.object(self.manager, 'config', return_value={}),
+              patch.object(self.manager.runtime, 'start_relay',
+                           return_value={runtime.RELAY_CAPACITY_FALLBACK_MARKER: True}) as start,
+              patch.object(self.manager.runtime, 'relay_process', side_effect=pin),
+              patch.object(self.authority, 'serve_runtime_process', return_value=None)):
+            self.manager.serve_relay_authority(runtime_root, relay_id,
+                capacity_wire_factory=lambda *_: self.fail('partial-launch fallback reused capacity'),
+                capacity_observation_only=True)
+        self.assertEqual(start.call_count, 1)
+        with (patch.object(self.manager, 'config', return_value={}),
+              patch.object(self.manager.runtime, 'start_relay', side_effect=ValueError('unrelated startup')) as start,
+              self.assertRaisesRegex(ValueError, 'unrelated startup')):
+            self.manager.serve_relay_authority(runtime_root, relay_id,
+                capacity_wire_factory=lambda *_: None, capacity_observation_only=True)
+        self.assertEqual(start.call_count, 1)
+
+    @requires_linux_root
     def test_supervised_relay_launch_releases_operation_lock_and_rotates_credentials(self):
         relay_id = 'c' * 64
         with (patch.object(self.manager, 'config', return_value={}),

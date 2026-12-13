@@ -27,7 +27,8 @@ from .release import (DIGEST, FLOOR_FILE, IMAGE, RELAY_DENY_POLICY_PROTOCOL, REL
                       _read_relay_file, _read_relay_record, loads, read_relay_installation,
                       read_relay_provisioning_marker, read_relay_recovery_floor, require_compatible_relay_server,
                       require_legacy_relay_authority, require_relay_recovery_artifact, semver, supports_protected_server)
-from .runtime import Runtime, run
+from .runtime import (RELAY_CAPACITY_FALLBACK_MARKER, RelayCapacityPrelaunchUnavailable,
+                      Runtime, run)
 from .platforms import WINDOWS, admin, secure, sync_directory
 
 
@@ -1959,7 +1960,8 @@ class Controller:
 
     def serve_relay_authority(self, runtime_root, relay_id, *, preserve_mount=False, on_ready=None,
                               checkpoint_stage=None, checkpoint_job=None, terminal_checkpoint=False,
-                              operator_checkpoint=False, launch_guard=None, capacity_wire_factory=None):
+                              operator_checkpoint=False, launch_guard=None, capacity_wire_factory=None,
+                              capacity_observation_only=False):
         """Run one supervised Relay launch and an optional trusted checkpoint job.
 
         The paired stage factory receives the fresh runtime binding and owns
@@ -1980,6 +1982,8 @@ class Controller:
             raise ValueError('Relay checkpoint retirement modes conflict')
         if capacity_wire_factory is not None and not callable(capacity_wire_factory):
             raise ValueError('Relay capacity owner must be a trusted callable')
+        if type(capacity_observation_only) is not bool or capacity_observation_only and capacity_wire_factory is None:
+            raise ValueError('Invalid neutral capacity fallback mode')
         from .relay_final_checkpoint import _LOCK_FILE, _invalidate_checkpoint_for_writer_launch_locked
 
         with lock(self.directory / 'relay-supervisor.lock', timeout=0), ExitStack() as resources:
@@ -2027,8 +2031,25 @@ class Controller:
                 if launch_guard is not None:
                     launch_guard()
                 _invalidate_checkpoint_for_writer_launch_locked(self, monotonic() + 5)
-                self.runtime.start_relay(state, config, run_directory, binding,
-                                         **bootstrap, **stage_options, **capacity_options)
+                launch_options = dict(capacity_options)
+                if launch_options:
+                    launch_options['capacity_observation_only'] = capacity_observation_only
+                try:
+                    launched = self.runtime.start_relay(state, config, run_directory, binding,
+                                                        **bootstrap, **stage_options, **launch_options)
+                except RelayCapacityPrelaunchUnavailable:
+                    if not capacity_observation_only or not capacity_options:
+                        raise
+                    # The typed exception certifies no Compose mutation.
+                    # Retry once with the same Host authority and no neutral
+                    # channel; unrelated launch failures are never retried.
+                    capacity_options = {}
+                    capacity_wire_factory = None
+                    launched = self.runtime.start_relay(state, config, run_directory, binding,
+                                                        **bootstrap, **stage_options)
+                if type(launched) is dict and launched.get(RELAY_CAPACITY_FALLBACK_MARKER) is True:
+                    capacity_options = {}
+                    capacity_wire_factory = None
             attachment_options = dict(stage_options, checkpoint_binding=dict(binding)) if stage_options else {}
             attachment_options['runtime_binding'] = dict(binding)
             attachment_options.update(capacity_options)

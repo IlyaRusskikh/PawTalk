@@ -758,6 +758,48 @@ class RecoveryFloorTests(unittest.TestCase):
                     compose.start_relay(self.state, {}, authority, binding, capacity_directory=capacity)
 
     @requires_linux_root
+    def test_closed_observation_only_recreates_verified_partial_launch_without_capacity(self):
+        from pawtalk_manager.relay_capacity_wire import neutral_capacity_listener
+        with (self.relay_launch_fixture() as (compose, authority, binding, _secret),
+              neutral_capacity_listener(self.root / 'ipc') as (capacity, _listener, _key)):
+            base = {'Config': {'Env': ['PAWTALK_RELAY_HOST_BINDING=' + json.dumps(binding)]},
+                    'Mounts': [{'Type': 'bind', 'Source': str(authority),
+                                'Destination': runtime.RELAY_RUNTIME_MOUNT, 'RW': False}]}
+            bad = deepcopy(base)
+            bad['Mounts'].append({'Type': 'bind', 'Source': str(capacity),
+                                  'Destination': runtime.RELAY_CAPACITY_MOUNT, 'RW': True})
+            with (patch.object(compose, 'relay_reset_daemon', side_effect=nullcontext),
+                  patch.object(compose, '_check_managed_start'), patch.object(compose, 'compose') as launch,
+                  patch.object(compose, 'container', side_effect=[bad, base])):
+                result = compose.start_relay(self.state, {}, authority, binding,
+                    capacity_directory=capacity, capacity_observation_only=True)
+            self.assertIs(result[runtime.RELAY_CAPACITY_FALLBACK_MARKER], True)
+            self.assertEqual(launch.call_count, 2)
+            second = json.loads(launch.call_args.kwargs['_override'])['services']['server']['volumes']
+            self.assertEqual(len(second), 1)
+            self.assertEqual(second[0]['target'], runtime.RELAY_RUNTIME_MOUNT)
+            unrelated = deepcopy(bad)
+            unrelated['Mounts'][0]['RW'] = True
+            with (patch.object(compose, 'relay_reset_daemon', side_effect=nullcontext),
+                  patch.object(compose, '_check_managed_start'), patch.object(compose, 'compose') as launch,
+                  patch.object(compose, 'container', return_value=unrelated)):
+                with self.assertRaisesRegex(ValueError, 'read-only authority mount'):
+                    compose.start_relay(self.state, {}, authority, binding,
+                        capacity_directory=capacity, capacity_observation_only=True)
+            self.assertEqual(launch.call_count, 1)
+
+    @requires_linux_root
+    def test_capacity_prelaunch_source_failure_never_mutates_compose(self):
+        with self.relay_launch_fixture() as (compose, authority, binding, _secret):
+            missing = self.root / 'missing-capacity' / 'capacity'
+            with (patch.object(compose, 'relay_reset_daemon', side_effect=nullcontext),
+                  patch.object(compose, '_check_managed_start'), patch.object(compose, 'compose') as launch):
+                with self.assertRaises(runtime.RelayCapacityPrelaunchUnavailable):
+                    compose.start_relay(self.state, {}, authority, binding,
+                        capacity_directory=missing, capacity_observation_only=True)
+            launch.assert_not_called()
+
+    @requires_linux_root
     def test_relay_checkpoint_launch_mounts_only_new_stage_writable(self):
         with self.relay_launch_fixture() as (compose, authority, binding, _secret):
             stage = self.checkpoint_stage_fixture(binding['runtimeId'])

@@ -2413,7 +2413,8 @@ def relay_authority_command(controller, args):
                                          checkpoint_stage=operator.prepare_stage, checkpoint_job=operator.serve,
                                          operator_checkpoint=True,
                                          launch_guard=lambda: _linux_require_no_stop_intent(controller),
-                                         capacity_wire_factory=capacity_factory)
+                                         capacity_wire_factory=capacity_factory,
+                                         capacity_observation_only=capacity_factory is not None)
     finally:
         signal.signal(signal.SIGTERM, previous)
         operator.close()

@@ -1,6 +1,7 @@
 """Compose adapter. Only the recorded PawTalk project/labelled volume is managed."""
 import hashlib
 import json
+import logging
 import os
 import re
 import select
@@ -40,6 +41,13 @@ def protected_host_identity(protected, command):
 
 RELAY_RUNTIME_MOUNT = '/run/pawtalk/relay-authority'
 RELAY_CAPACITY_MOUNT = '/run/pawtalk/relay-capacity'
+RELAY_CAPACITY_FALLBACK_MARKER = object()
+
+
+class RelayCapacityPrelaunchUnavailable(ValueError):
+    """The optional neutral source failed before any Compose mutation."""
+
+
 RELAY_CHECKPOINT_STAGE_MOUNT = '/run/pawtalk/relay-checkpoint-stage'
 _RELAY_CHECKPOINT_STAGE = 'checkpoint-stage-'
 _RELAY_CHECKPOINT_STATE_ENV = 'PAWTALK_RELAY_CHECKPOINT_STATE_BINDING'
@@ -487,9 +495,15 @@ def _pin_relay_capacity_directory(directory):
         return
     from .relay_capacity_wire import neutral_compose_mount
     path = Path(directory)
-    neutral_compose_mount(path)
-    descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    original = os.fstat(descriptor)
+    descriptor = None
+    try:
+        neutral_compose_mount(path)
+        descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        original = os.fstat(descriptor)
+    except (OSError, ValueError) as error:
+        if descriptor is not None:
+            os.close(descriptor)
+        raise RelayCapacityPrelaunchUnavailable('Neutral capacity source is unavailable before launch') from error
 
     def require_directory():
         neutral_compose_mount(path)
@@ -498,7 +512,10 @@ def _pin_relay_capacity_directory(directory):
             raise ValueError('Neutral capacity directory changed during Relay launch')
 
     try:
-        require_directory()
+        try:
+            require_directory()
+        except (OSError, ValueError) as error:
+            raise RelayCapacityPrelaunchUnavailable('Neutral capacity source changed before launch') from error
         yield path, require_directory
     finally:
         os.close(descriptor)
@@ -1258,11 +1275,13 @@ class Runtime:
         self.compose(state,config,'up','-d','--no-deps','server')
 
     def start_relay(self, state, config, run_directory, binding, *, genesis_operation=None, checkpoint_directory=None,
-                    capacity_directory=None,
+                    capacity_directory=None, capacity_observation_only=False,
                     checkpoint_state_binding=None, terminal_checkpoint=False):
         """Recreate the Server with read-only Relay authority and optional isolated staging."""
         if sys.platform != 'linux' or os.geteuid() != 0 or self.control is None:
             raise ValueError('Relay Compose launch requires the local host Manager')
+        if type(capacity_observation_only) is not bool or capacity_observation_only and capacity_directory is None:
+            raise ValueError('Invalid neutral capacity fallback mode')
         _require_relay_checkpoint_state_option(checkpoint_directory, checkpoint_state_binding)
         if terminal_checkpoint and checkpoint_directory is None:
             raise ValueError('Terminal Relay checkpoint requires pinned staging')
@@ -1327,15 +1346,37 @@ class Runtime:
                 override['services']['server']['restart'] = 'no'
             self._check_managed_start(state, config)
             require_stage()
-            require_capacity()
+            try:
+                require_capacity()
+            except (OSError, ValueError) as error:
+                raise RelayCapacityPrelaunchUnavailable('Neutral capacity source changed before launch') from error
             self.compose(state, config, 'up', '-d', '--no-deps', '--force-recreate', 'server',
                          _override=json.dumps(override, separators=(',', ':')).encode('utf-8'))
             info = self.container(state, config)
             require_stage()
-            require_capacity()
             _require_relay_launch_identity(info, path, binding)
             _require_relay_checkpoint_mount(info, stage, checkpoint_state_binding, binding)
-            _require_relay_capacity_mount(info, capacity)
+            try:
+                require_capacity()
+                _require_relay_capacity_mount(info, capacity)
+            except (OSError, ValueError):
+                if not capacity_observation_only:
+                    raise
+                # The closed-only observation lane has no OPEN proof provider.
+                # Compose returned and the first container's non-capacity
+                # identity was verified above. Recreate it explicitly without
+                # this optional source and verify the replacement snapshot.
+                logging.warning('Neutral Relay capacity mount failed after Compose launch; recreating Community without it')
+                override['services']['server']['volumes'] = mounts[:-1]
+                self.compose(state, config, 'up', '-d', '--no-deps', '--force-recreate', 'server',
+                             _override=json.dumps(override, separators=(',', ':')).encode('utf-8'))
+                info = self.container(state, config)
+                require_stage()
+                _require_relay_launch_identity(info, path, binding)
+                _require_relay_checkpoint_mount(info, stage, checkpoint_state_binding, binding)
+                _require_relay_capacity_mount(info, None)
+                info = dict(info)
+                info[RELAY_CAPACITY_FALLBACK_MARKER] = True
             if terminal_checkpoint:
                 _require_terminal_relay_container(info, state['volume'])
             return info

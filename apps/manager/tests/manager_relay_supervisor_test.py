@@ -397,13 +397,14 @@ class RelaySupervisorCommandTests(unittest.TestCase):
             operator = stack.enter_context(patch.object(relay_checkpoint_operator, 'RelayCheckpointOperator')).return_value
 
             def terminate_fixture(runtime_root, relay_id, *, preserve_mount, on_ready, checkpoint_stage, checkpoint_job,
-                                  operator_checkpoint, launch_guard, capacity_wire_factory):
+                                  operator_checkpoint, launch_guard, capacity_wire_factory, capacity_observation_only):
                 self.assertEqual((runtime_root, relay_id), (Path('/run/pawtalk-relay-authority'), self.relay_id))
                 self.assertIs(preserve_mount, True)
                 self.assertIs(operator_checkpoint, True)
                 self.assertEqual((checkpoint_stage, checkpoint_job), (operator.prepare_stage, operator.serve))
                 self.assertTrue(callable(launch_guard))
                 self.assertIsNone(capacity_wire_factory)
+                self.assertIs(capacity_observation_only, False)
                 on_ready()
                 sig, handler = signal.call_args.args
                 self.assertEqual(sig, cli.signal.SIGTERM)
