@@ -195,8 +195,7 @@ func TestRelayDenyPolicyPlatformStoppedWorkerNegotiation(t *testing.T) {
 					}, transport.observe); err == nil {
 						t.Fatal("closed-only diagnostic core accepted a modified v3 Host reply")
 					}
-					missing := transport
-					missing.path += ".missing"
+					missing := managerDenyPostResetMissingTransport(transport)
 					if err := closedDiagnostic(missing.exchangeDenyPolicy, missing.observe); err == nil {
 						t.Fatal("closed-only diagnostic core accepted an unavailable Host")
 					}

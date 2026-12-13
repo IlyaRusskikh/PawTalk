@@ -227,6 +227,11 @@ if reply:
 print('denied')
 `
 
+func managerDenyPostResetMissingTransport(transport relayHostUnixTransport) relayHostUnixTransport {
+	transport.path += ".missing"
+	return transport
+}
+
 func managerDenyPostResetTransport(t *testing.T, root string, binding relayHostBinding, secret [32]byte) relayHostUnixTransport {
 	t.Helper()
 	executable, source := relayManagerPython(t)
