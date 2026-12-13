@@ -221,15 +221,48 @@ func (dir *windowsRelayFloorDirectory) readLineage() ([]windowsRelayFloorLineage
 	return records, nil
 }
 
-func (dir *windowsRelayFloorDirectory) appendLineage(record windowsRelayFloorLineageRecord) error {
-	path := filepath.Join(dir.path, windowsRelayFloorLineageFilename)
-	line, err := json.Marshal(record)
-	if err != nil || len(line) > windowsRelayFloorLineageLineMaxBytes {
+func windowsRelayFloorLineageBytes(records []windowsRelayFloorLineageRecord) ([]byte, error) {
+	var output []byte
+	for _, record := range records {
+		line, err := json.Marshal(record)
+		if err != nil || len(line) > windowsRelayFloorLineageLineMaxBytes ||
+			len(output)+len(line)+1 > windowsRelayFloorLineageMaxBytes {
+			return nil, errWindowsRelayFloorAtomic
+		}
+		output = append(output, line...)
+		output = append(output, '\n')
+	}
+	return output, nil
+}
+
+// Recheck the entire previously authenticated prefix using the exclusive file
+// handle. OPEN_EXISTING forbids recreation after a lost journal; the baseline
+// is the only CREATE_NEW operation. A matching last record alone is insufficient.
+func (dir *windowsRelayFloorDirectory) appendLineage(record windowsRelayFloorLineageRecord,
+	expected []windowsRelayFloorLineageRecord, key [32]byte) error {
+	if dir == nil || key == [32]byte{} ||
+		(expected != nil && verifyWindowsRelayFloorLineage(expected, key) != nil) {
 		return errWindowsRelayFloorAtomic
 	}
-	line = append(line, '\n')
+	candidate := append(append([]windowsRelayFloorLineageRecord(nil), expected...), record)
+	if verifyWindowsRelayFloorLineage(candidate, key) != nil {
+		return errWindowsRelayFloorAtomic
+	}
+	expectedBytes, err := windowsRelayFloorLineageBytes(expected)
+	if err != nil {
+		return err
+	}
+	candidateBytes, err := windowsRelayFloorLineageBytes(candidate)
+	if err != nil {
+		return err
+	}
+	path := filepath.Join(dir.path, windowsRelayFloorLineageFilename)
+	mode := uint32(windows.OPEN_EXISTING)
+	if expected == nil {
+		mode = windows.CREATE_NEW
+	}
 	handle, err := windows.CreateFile(wide(path), windows.GENERIC_READ|windows.GENERIC_WRITE|windows.READ_CONTROL,
-		0, nil, windows.OPEN_ALWAYS, windows.FILE_FLAG_OPEN_REPARSE_POINT|windows.FILE_FLAG_WRITE_THROUGH, 0)
+		0, nil, mode, windows.FILE_FLAG_OPEN_REPARSE_POINT|windows.FILE_FLAG_WRITE_THROUGH, 0)
 	if err != nil {
 		return errors.Join(errWindowsRelayFloorAtomic, err)
 	}
@@ -242,8 +275,8 @@ func (dir *windowsRelayFloorDirectory) appendLineage(record windowsRelayFloorLin
 		return errWindowsRelayFloorAtomic
 	}
 	file := os.NewFile(uintptr(handle), path)
-	prior, err := file.Stat()
-	if err != nil || prior.Size()+int64(len(line)) > windowsRelayFloorLineageMaxBytes {
+	prior, err := io.ReadAll(io.LimitReader(file, windowsRelayFloorLineageMaxBytes+1))
+	if err != nil || !bytes.Equal(prior, expectedBytes) {
 		_ = file.Close()
 		return errWindowsRelayFloorAtomic
 	}
@@ -251,24 +284,25 @@ func (dir *windowsRelayFloorDirectory) appendLineage(record windowsRelayFloorLin
 		_ = file.Close()
 		return errors.Join(errWindowsRelayFloorAtomic, err)
 	}
-	n, writeErr := file.Write(line)
-	if writeErr == nil && n == len(line) {
+	addition := candidateBytes[len(expectedBytes):]
+	n, writeErr := file.Write(addition)
+	if writeErr == nil && n == len(addition) {
 		writeErr = file.Sync()
 	}
 	closeErr := file.Close()
-	if writeErr != nil || closeErr != nil || n != len(line) {
+	if writeErr != nil || closeErr != nil || n != len(addition) {
 		return errors.Join(errWindowsRelayFloorAtomic, writeErr, closeErr)
 	}
 	if err := windows.FlushFileBuffers(dir.handle); err != nil {
 		return err
 	}
 	confirmed, err := dir.readLineage()
-	if err != nil || len(confirmed) == 0 {
+	if err != nil || verifyWindowsRelayFloorLineage(confirmed, key) != nil {
 		// A failed post-write read is an ambiguous commit, never a success.
 		return errWindowsRelayFloorAtomic
 	}
-	lastRaw, _ := json.Marshal(confirmed[len(confirmed)-1])
-	if !bytes.Equal(lastRaw, line[:len(line)-1]) {
+	confirmedBytes, err := windowsRelayFloorLineageBytes(confirmed)
+	if err != nil || !bytes.Equal(confirmedBytes, candidateBytes) {
 		return errWindowsRelayFloorAtomic
 	}
 	return nil
@@ -399,7 +433,7 @@ func (dir *windowsRelayFloorDirectory) establishVerifiedLineage(operation string
 	if err != nil {
 		return err
 	}
-	return dir.appendLineage(record)
+	return dir.appendLineage(record, nil, key)
 }
 
 // The only executable transition in this prototype raises minimumProtocol by
@@ -450,6 +484,11 @@ func (dir *windowsRelayFloorDirectory) promoteProtocol(project, operation string
 		return errWindowsRelayFloorAtomic
 	}
 	if last.Phase == "APPLIED" && last.Operation == operation {
+		intent := records[len(records)-2]
+		planned, err := planWindowsRelayFloorProtocolPromotion(intent.BeforeRaw, project, operation, target)
+		if err != nil || !bytes.Equal(planned, intent.AfterRaw) || !bytes.Equal(current, intent.AfterRaw) {
+			return errWindowsRelayFloorAtomic
+		}
 		return nil
 	}
 	for _, record := range records {
@@ -466,7 +505,7 @@ func (dir *windowsRelayFloorDirectory) promoteProtocol(project, operation string
 	if err != nil {
 		return err
 	}
-	if err := dir.appendLineage(intent); err != nil {
+	if err := dir.appendLineage(intent, records, key); err != nil {
 		return err
 	}
 	records = append(records, intent)
@@ -488,7 +527,7 @@ func (dir *windowsRelayFloorDirectory) completeFloorIntent(records []windowsRela
 	if err != nil {
 		return err
 	}
-	if err := dir.appendLineage(applied); err != nil {
+	if err := dir.appendLineage(applied, records, key); err != nil {
 		return err
 	}
 	return nil

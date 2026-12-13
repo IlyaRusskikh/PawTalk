@@ -139,6 +139,12 @@ func TestWindowsRelayFloorNativeIntentCASAppliedRestart(t *testing.T) {
 	if err := dir.promoteProtocol(testWindowsFloorProject, op, 3, key); err != nil {
 		t.Fatalf("lost-response retry: %v", err)
 	}
+	if err := dir.promoteProtocol(testWindowsFloorProject, op, 4, key); err == nil {
+		t.Fatal("same operation with a changed target was accepted as an immediate retry")
+	}
+	if err := dir.promoteProtocol("pawtalk-aaaaaaaaaaaa", op, 3, key); err == nil {
+		t.Fatal("same operation with a changed project was accepted as an immediate retry")
+	}
 	records, err := dir.readLineage()
 	if err != nil || len(records) != 3 || records[1].Phase != "INTENT" || records[2].Phase != "APPLIED" {
 		t.Fatalf("records: %v, %v", records, err)
@@ -188,7 +194,7 @@ func TestWindowsRelayFloorLineageResolvesExactInterruptedTransition(t *testing.T
 			}
 			intent, err := windowsRelayFloorNextRecord(records, "INTENT", op,
 				windowsRelayFloorDigest(before), windowsRelayFloorDigest(after), before, after, key)
-			if err != nil || dir.appendLineage(intent) != nil {
+			if err != nil || dir.appendLineage(intent, records, key) != nil {
 				t.Fatal("intent was not durable")
 			}
 			if afterCAS {
@@ -218,6 +224,74 @@ func TestWindowsRelayFloorLineageResolvesExactInterruptedTransition(t *testing.T
 			records, err = dir.readLineage()
 			if err != nil || len(records) != 3 || records[2].Phase != "APPLIED" {
 				t.Fatal("intent did not finalize once")
+			}
+		})
+	}
+}
+
+func TestWindowsRelayFloorAppendRejectsMissingOrReplacedJournal(t *testing.T) {
+	for _, mutation := range []string{"deleted", "replaced with valid foreign baseline"} {
+		t.Run(mutation, func(t *testing.T) {
+			root := windowsRelayQualifiedTestDirectory(t)
+			path := filepath.Join(root, "control")
+			if err := os.Mkdir(path, 0700); err != nil {
+				t.Fatal(err)
+			}
+			dir, err := openWindowsRelayFloorDirectory(path, testWindowsRelayFloorOwner)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer dir.close()
+			key := sha256.Sum256([]byte("synthetic host key"))
+			before := testWindowsFloorRaw()
+			if err := dir.writeCAS([32]byte{}, before); err != nil {
+				t.Fatal(err)
+			}
+			if err := dir.establishVerifiedLineage(testWindowsFloorOperation, key,
+				func(observed []byte) bool { return bytes.Equal(observed, before) }); err != nil {
+				t.Fatal(err)
+			}
+			records, err := dir.readLineage()
+			if err != nil || len(records) != 1 {
+				t.Fatalf("baseline: %v, %v", records, err)
+			}
+			op := "abcdef0123456789abcdef0123456789"
+			after, err := planWindowsRelayFloorProtocolPromotion(before, testWindowsFloorProject, op, 3)
+			if err != nil {
+				t.Fatal(err)
+			}
+			intent, err := windowsRelayFloorNextRecord(records, "INTENT", op,
+				windowsRelayFloorDigest(before), windowsRelayFloorDigest(after), before, after, key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			journal := filepath.Join(path, windowsRelayFloorLineageFilename)
+			switch mutation {
+			case "deleted":
+				if err := os.Remove(journal); err != nil {
+					t.Fatal(err)
+				}
+			case "replaced with valid foreign baseline":
+				foreignOp := "11111111111111111111111111111111"
+				foreign, err := windowsRelayFloorNextRecord(nil, "BASELINE", foreignOp,
+					windowsRelayFloorDigest(before), windowsRelayFloorDigest(before), before, before, key)
+				if err != nil || verifyWindowsRelayFloorLineage([]windowsRelayFloorLineageRecord{foreign}, key) != nil {
+					t.Fatal("foreign baseline fixture is invalid")
+				}
+				replacement, err := windowsRelayFloorLineageBytes([]windowsRelayFloorLineageRecord{foreign})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(journal, replacement, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := dir.appendLineage(intent, records, key); err == nil {
+				t.Fatal("append accepted a missing or replaced authenticated prefix")
+			}
+			current, err := dir.readCurrent()
+			if err != nil || !bytes.Equal(current, before) {
+				t.Fatal("F changed after rejected append")
 			}
 		})
 	}
