@@ -708,6 +708,56 @@ class RecoveryFloorTests(unittest.TestCase):
         return snapshot
 
     @requires_linux_root
+    def test_relay_capacity_mount_binds_exact_neutral_listener(self):
+        from pawtalk_manager.relay_capacity_wire import neutral_capacity_listener
+        with (self.relay_launch_fixture() as (compose, authority, binding, _secret),
+              neutral_capacity_listener(self.root / 'ipc') as (capacity, _listener, _key)):
+            info = {'Config': {'Env': ['PAWTALK_RELAY_HOST_BINDING=' + json.dumps(binding)]}, 'Mounts': [
+                {'Type': 'bind', 'Source': str(authority), 'Destination': runtime.RELAY_RUNTIME_MOUNT, 'RW': False},
+                {'Type': 'bind', 'Source': str(capacity), 'Destination': runtime.RELAY_CAPACITY_MOUNT, 'RW': False},
+            ]}
+            with (patch.object(compose, 'relay_reset_daemon', side_effect=nullcontext),
+                  patch.object(compose, '_check_managed_start'), patch.object(compose, 'compose') as launch,
+                  patch.object(compose, 'container', return_value=info)):
+                self.assertIs(compose.start_relay(self.state, {}, authority, binding,
+                                                 capacity_directory=capacity), info)
+            mounted = json.loads(launch.call_args.kwargs['_override'])['services']['server']['volumes'][-1]
+            self.assertEqual(mounted, {'type': 'bind', 'source': str(capacity),
+                                      'target': runtime.RELAY_CAPACITY_MOUNT, 'read_only': True,
+                                      'bind': {'create_host_path': False}})
+            for change in ({'RW': True}, {'Source': str(authority)},
+                           {'Destination': runtime.RELAY_CAPACITY_MOUNT + '/child'}):
+                altered = deepcopy(info)
+                altered['Mounts'][-1].update(change)
+                with (patch.object(compose, 'relay_reset_daemon', side_effect=nullcontext),
+                      patch.object(compose, '_check_managed_start'), patch.object(compose, 'compose'),
+                      patch.object(compose, 'container', return_value=altered)):
+                    with self.assertRaisesRegex(ValueError, 'neutral capacity mount'):
+                        compose.start_relay(self.state, {}, authority, binding, capacity_directory=capacity)
+            with self.assertRaisesRegex(ValueError, 'Unexpected Relay capacity mount'):
+                runtime._require_relay_capacity_mount(info, None)
+
+    @requires_linux_root
+    def test_relay_capacity_source_replaced_during_launch_is_rejected(self):
+        from pawtalk_manager.relay_capacity_wire import neutral_capacity_listener
+        with (self.relay_launch_fixture() as (compose, authority, binding, _secret),
+              neutral_capacity_listener(self.root / 'ipc') as (capacity, _listener, _key)):
+            replaced = False
+            def replace_source(*_args, **_options):
+                nonlocal replaced
+                if not replaced:
+                    capacity.rename(capacity.with_name('capacity-old'))
+                    capacity.mkdir(mode=0o750)
+                    os.chown(capacity, 0, 65532)
+                    replaced = True
+                return b''
+            with (patch.object(compose, 'relay_reset_daemon', side_effect=nullcontext),
+                  patch.object(compose, '_check_managed_start'),
+                  patch.object(compose, 'compose', side_effect=replace_source)):
+                with self.assertRaises((ValueError, FileNotFoundError)):
+                    compose.start_relay(self.state, {}, authority, binding, capacity_directory=capacity)
+
+    @requires_linux_root
     def test_relay_checkpoint_launch_mounts_only_new_stage_writable(self):
         with self.relay_launch_fixture() as (compose, authority, binding, _secret):
             stage = self.checkpoint_stage_fixture(binding['runtimeId'])
@@ -1740,6 +1790,30 @@ print('{"operation":"complete","mac":"fixture"}', flush=True)
             verify_proc = stack.enter_context(patch.object(runtime, '_require_relay_compose_process'))
             proc.return_value.peer = (4242, 65532, 65532)
             yield compose, container, inspect, proc, verify_proc
+
+    @requires_linux_root
+    def test_relay_process_requires_exact_capacity_mount_on_both_snapshots(self):
+        from pawtalk_manager.relay_capacity_wire import neutral_capacity_listener
+        directory, image_id, snapshot = self.relay_process_fixture()
+        runtime_root = self.root / 'capacity-ipc'
+        runtime_root.mkdir(mode=0o700)
+        with neutral_capacity_listener(runtime_root) as (capacity, _listener, _key):
+            snapshot['Mounts'].append({'Type': 'bind', 'Source': str(capacity),
+                                       'Destination': runtime.RELAY_CAPACITY_MOUNT, 'RW': False})
+            with self.mock_relay_process(image_id, [snapshot, deepcopy(snapshot)]) as (compose, _, _, proc, _):
+                with compose.relay_process(self.state, {}, directory, capacity_directory=capacity) as process:
+                    self.assertIs(process, proc.return_value)
+            changed = deepcopy(snapshot)
+            changed['Mounts'][-1]['RW'] = True
+            with self.mock_relay_process(image_id, [snapshot, changed]) as (compose, _, _, proc, _):
+                with self.assertRaisesRegex(ValueError, 'neutral capacity mount'):
+                    with compose.relay_process(self.state, {}, directory, capacity_directory=capacity):
+                        self.fail('Tampered capacity mount was accepted')
+                proc.return_value.close.assert_called_once()
+            with self.mock_relay_process(image_id, [snapshot]) as (compose, _, _, _, _):
+                with self.assertRaisesRegex(ValueError, 'Unexpected Relay capacity mount'):
+                    with compose.relay_process(self.state, {}, directory):
+                        self.fail('Unqualified capacity mount was accepted')
 
     @requires_linux_root
     def test_relay_checkpoint_process_requires_opt_in_and_exact_staging_epoch(self):

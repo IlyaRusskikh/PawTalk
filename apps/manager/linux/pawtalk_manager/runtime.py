@@ -39,6 +39,7 @@ def protected_host_identity(protected, command):
 
 
 RELAY_RUNTIME_MOUNT = '/run/pawtalk/relay-authority'
+RELAY_CAPACITY_MOUNT = '/run/pawtalk/relay-capacity'
 RELAY_CHECKPOINT_STAGE_MOUNT = '/run/pawtalk/relay-checkpoint-stage'
 _RELAY_CHECKPOINT_STAGE = 'checkpoint-stage-'
 _RELAY_CHECKPOINT_STATE_ENV = 'PAWTALK_RELAY_CHECKPOINT_STATE_BINDING'
@@ -466,6 +467,43 @@ def _relay_authority_mount_matches(info, run_directory):
             and mounts[0].get('RW') is False and mounts[0].get('Source') == str(run_directory))
 
 
+def _require_relay_capacity_mount(info, directory):
+    target = RELAY_CAPACITY_MOUNT
+    mounts = [entry for entry in info.get('Mounts') or [] if isinstance(entry.get('Destination'), str)
+              and (entry['Destination'] == target or entry['Destination'].startswith(target + '/'))]
+    if directory is None:
+        if mounts:
+            raise ValueError('Unexpected Relay capacity mount')
+        return
+    if (len(mounts) != 1 or mounts[0].get('Destination') != target or mounts[0].get('Type') != 'bind'
+            or mounts[0].get('RW') is not False or mounts[0].get('Source') != str(directory)):
+        raise ValueError('Relay Server does not match the neutral capacity mount')
+
+
+@contextmanager
+def _pin_relay_capacity_directory(directory):
+    if directory is None:
+        yield None, lambda: None
+        return
+    from .relay_capacity_wire import neutral_compose_mount
+    path = Path(directory)
+    neutral_compose_mount(path)
+    descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    original = os.fstat(descriptor)
+
+    def require_directory():
+        neutral_compose_mount(path)
+        current = path.stat()
+        if (current.st_dev, current.st_ino) != (original.st_dev, original.st_ino):
+            raise ValueError('Neutral capacity directory changed during Relay launch')
+
+    try:
+        require_directory()
+        yield path, require_directory
+    finally:
+        os.close(descriptor)
+
+
 def _require_relay_launch_identity(info, run_directory, binding):
     """Match the exact Host mount and runtime binding in Docker's own snapshot."""
     if not _relay_binding_valid(binding) or not _relay_authority_mount_matches(info, run_directory):
@@ -541,7 +579,7 @@ class RetiredRelayWriter:
 
 
 def _relay_compose_epoch(info, image_id, run_directory, checkpoint_directory=None, checkpoint_state_binding=None,
-                         checkpoint_binding=None, runtime_binding=None):
+                         checkpoint_binding=None, runtime_binding=None, capacity_directory=None):
     state = info.get('State') or {}
     config = info.get('Config') or {}
     host = info.get('HostConfig') or {}
@@ -560,6 +598,7 @@ def _relay_compose_epoch(info, image_id, run_directory, checkpoint_directory=Non
             or not _relay_authority_mount_matches(info, run_directory)):
         raise ValueError('Relay Server does not match the managed Compose launch')
     _require_relay_checkpoint_mount(info, checkpoint_directory, checkpoint_state_binding, checkpoint_binding)
+    _require_relay_capacity_mount(info, capacity_directory)
     if runtime_binding is not None:
         _require_relay_launch_identity(info, run_directory, runtime_binding)
     return (container_id, pid, started_at)
@@ -1054,7 +1093,8 @@ class Runtime:
 
     @contextmanager
     def relay_process(self, state, config, run_directory, *, checkpoint_directory=None, checkpoint_state_binding=None,
-                      checkpoint_binding=None, runtime_binding=None, terminal_checkpoint=False, terminal_checkpoint_on_request=False):
+                      checkpoint_binding=None, runtime_binding=None, capacity_directory=None,
+                      terminal_checkpoint=False, terminal_checkpoint_on_request=False):
         """Hold a qualified one-launch Compose process reference for Relay."""
         if sys.platform != 'linux' or os.geteuid() != 0 or self.control is None:
             raise ValueError('Relay process binding requires the local host Manager')
@@ -1088,6 +1128,7 @@ class Runtime:
             runtime_id = checkpoint_binding['runtimeId']
         with (_pin_relay_checkpoint_directory(checkpoint_directory, run_directory,
                                               runtime_id=runtime_id) as (stage, stage_fd, require_stage),
+              _pin_relay_capacity_directory(capacity_directory) as (capacity, require_capacity),
               self.relay_reset_daemon()):
             image = self.pinned_image(state)
             image_id = _docker_run('image', 'inspect', '--format', '{{.Id}}', image).decode().strip()
@@ -1097,7 +1138,7 @@ class Runtime:
             if terminal_checkpoint:
                 _require_terminal_relay_container(info, state['volume'])
             epoch = _relay_compose_epoch(info, image_id, run_directory, stage,
-                                        checkpoint_state_binding, checkpoint_binding, runtime_binding)
+                                        checkpoint_state_binding, checkpoint_binding, runtime_binding, capacity)
             container_id, pid, _ = epoch
             process = RelayRuntimeProcess(pid)
             try:
@@ -1107,9 +1148,10 @@ class Runtime:
                 if terminal_checkpoint:
                     _require_terminal_relay_container(current, state['volume'])
                 if _relay_compose_epoch(current, image_id, run_directory, stage,
-                                        checkpoint_state_binding, checkpoint_binding, runtime_binding) != epoch:
+                                        checkpoint_state_binding, checkpoint_binding, runtime_binding, capacity) != epoch:
                     raise ValueError('Relay Server process changed during attachment')
                 require_stage()
+                require_capacity()
                 if stage_fd is not None:
                     process._bind_checkpoint_staging(stage_fd, require_stage)
                 if terminal_checkpoint or terminal_checkpoint_on_request:
@@ -1216,6 +1258,7 @@ class Runtime:
         self.compose(state,config,'up','-d','--no-deps','server')
 
     def start_relay(self, state, config, run_directory, binding, *, genesis_operation=None, checkpoint_directory=None,
+                    capacity_directory=None,
                     checkpoint_state_binding=None, terminal_checkpoint=False):
         """Recreate the Server with read-only Relay authority and optional isolated staging."""
         if sys.platform != 'linux' or os.geteuid() != 0 or self.control is None:
@@ -1270,21 +1313,29 @@ class Runtime:
         mounts = [{'type': 'bind', 'source': str(path), 'target': RELAY_RUNTIME_MOUNT,
                    'read_only': True, 'bind': {'create_host_path': True}}]
         with (_pin_relay_checkpoint_directory(checkpoint_directory, path, runtime_id=binding['runtimeId'],
-                                              fresh=True) as (stage, _, require_stage), self.relay_reset_daemon()):
+                                              fresh=True) as (stage, _, require_stage),
+              _pin_relay_capacity_directory(capacity_directory) as (capacity, require_capacity),
+              self.relay_reset_daemon()):
             if stage is not None:
                 mounts.append({'type': 'bind', 'source': str(stage), 'target': RELAY_CHECKPOINT_STAGE_MOUNT,
                                'read_only': False, 'bind': {'create_host_path': False}})
+            if capacity is not None:
+                mounts.append({'type': 'bind', 'source': str(capacity), 'target': RELAY_CAPACITY_MOUNT,
+                               'read_only': True, 'bind': {'create_host_path': False}})
             override = {'services': {'server': {'environment': environment, 'volumes': mounts}}}
             if terminal_checkpoint:
                 override['services']['server']['restart'] = 'no'
             self._check_managed_start(state, config)
             require_stage()
+            require_capacity()
             self.compose(state, config, 'up', '-d', '--no-deps', '--force-recreate', 'server',
                          _override=json.dumps(override, separators=(',', ':')).encode('utf-8'))
             info = self.container(state, config)
             require_stage()
+            require_capacity()
             _require_relay_launch_identity(info, path, binding)
             _require_relay_checkpoint_mount(info, stage, checkpoint_state_binding, binding)
+            _require_relay_capacity_mount(info, capacity)
             if terminal_checkpoint:
                 _require_terminal_relay_container(info, state['volume'])
             return info
