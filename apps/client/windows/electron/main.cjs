@@ -159,8 +159,12 @@ let win, tray, native, quitting = false, duckTimer;
 let keyConfig = { ptt: 0x05, mute: '', deafen: '' };
 try { native = require(app.isPackaged ? path.join(process.resourcesPath, 'pawtalk.node') : '../native/build/Release/pawtalk.node'); } catch {}
 let friendsDPAPI;
-try { friendsDPAPI = require(app.isPackaged ? path.join(process.resourcesPath, 'pawtalk_friends_dpapi.node')
-  : '../native/friends-protection/build/Release/pawtalk_friends_dpapi.node'); } catch {}
+function loadFriendsDPAPI() {
+  if (friendsDPAPI) return friendsDPAPI;
+  try { friendsDPAPI = require(app.isPackaged ? path.join(process.resourcesPath, 'pawtalk_friends_dpapi.node')
+    : '../native/friends-protection/build/Release/pawtalk_friends_dpapi.node'); } catch {}
+  return friendsDPAPI;
+}
 let pawHello;
 try { pawHello = require(app.isPackaged ? path.join(process.resourcesPath, 'pawtalk_hello.node')
   : '../native/build/Release/pawtalk_hello.node'); } catch {}
@@ -1681,7 +1685,7 @@ else {
         const pawSettings = createPawLockSettings({ directory: path.join(app.getPath('userData'), 'paw-lock') });
         const pawMigration = createPawLockProfileMigration({ identity: friendsIdentity, settings: pawSettings, credentials });
         const messaging = await selectFriendsMessaging({ packaged: app.isPackaged, platform: process.platform,
-          appPath: app.getAppPath(), resourcesPath: process.resourcesPath, friendsDPAPI,
+          appPath: app.getAppPath(), resourcesPath: process.resourcesPath, loadDPAPI: loadFriendsDPAPI,
           development: developmentFriendsMessaging,
           fallback: () => ({ acceptedConsent: createFriendsNativeConsentProvider({ credentials, friendsIdentity }) }) });
         friendsStage.assertPreparing();

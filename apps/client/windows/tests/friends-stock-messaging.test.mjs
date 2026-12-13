@@ -19,8 +19,9 @@ const resourcesPath = path.resolve('test-friends-stock-resources');
 
 function qualification(overrides = {}) {
   const calls = [];
-  return { calls, input: { packaged: true, platform: 'win32', resourcesPath, friendsDPAPI: dpapi,
+  return { calls, input: { packaged: true, platform: 'win32', resourcesPath,
     packageMetadata: { pawtalkFriendsNativeMessaging: policy },
+    loadDPAPI(file) { calls.push(['dpapi', file]); return dpapi; },
     digestFile(file) {
       calls.push(['digest', file]);
       if (file.endsWith('pawtalk_friends_dpapi.node')) return nativeDigests.dpapi;
@@ -62,9 +63,9 @@ test('a build-authored candidate binds only the qualified native and Signal API 
   assert.equal(messaging.firstContactRequests.nativeSignal.requireCompleteTextRoster, true);
   assert.deepEqual(messaging.firstContactRequests.nativeSignal.ordinaryPreKeys, policy.ordinaryPreKeys);
   assert.deepEqual(calls.map(([kind]) => kind),
-    ['digest', 'digest', 'digest', 'digest', 'digest', 'digest', 'package', 'package', 'storage', 'signal']);
+    ['digest', 'digest', 'digest', 'digest', 'digest', 'digest', 'dpapi', 'package', 'package', 'storage', 'signal']);
   assert.ok(calls[2][1].includes(path.join('friends-signal', 'node_modules', '@signalapp', 'libsignal-client')));
-  assert.ok(calls[8][1].endsWith('pawtalk_dm_storage.node'));
+  assert.ok(calls[9][1].endsWith('pawtalk_dm_storage.node'));
 });
 
 test('Main selects only the build-authored stock profile and preserves the ordinary and development paths', async () => {
@@ -72,7 +73,7 @@ test('Main selects only the build-authored stock profile and preserves the ordin
   const fallback = () => { seen.push('fallback'); return { acceptedConsent: true }; };
   const stock = { firstContactRequests: true };
   const options = { packaged: true, platform: 'win32', appPath: path.resolve('app.asar'),
-    resourcesPath, friendsDPAPI: dpapi, fallback,
+    resourcesPath, loadDPAPI: () => dpapi, fallback,
     readPackageMetadata(file) { seen.push(file); return { pawtalkFriendsNativeMessaging: policy }; },
     async loadStock(input) { seen.push(input.packageMetadata); return stock; } };
   assert.equal(await selectFriendsMessaging(options), stock);
@@ -111,9 +112,9 @@ test('missing policy fields, excessive lifetimes and unsupported admission modes
 });
 
 test('missing DPAPI, mismatched native package or incomplete Signal API never yields a messaging provider', async () => {
-  const noDPAPI = qualification({ friendsDPAPI: null });
+  const noDPAPI = qualification({ loadDPAPI: () => null });
   await assert.rejects(loadStockFriendsMessaging(noDPAPI.input), /native protection unavailable/);
-  assert.deepEqual(noDPAPI.calls, []);
+  assert.equal(noDPAPI.calls.length, 6);
 
   const wrongVersion = qualification({ readPackage: () => ({ name: '@signalapp/libsignal-client', version: '0.108.8' }) });
   await assert.rejects(loadStockFriendsMessaging(wrongVersion.input), /native dependency unavailable/);
@@ -127,4 +128,15 @@ test('missing DPAPI, mismatched native package or incomplete Signal API never yi
 
   const noSignal = qualification({ loadSignal: async () => ({ PrivateKey: api.PrivateKey }) });
   await assert.rejects(loadStockFriendsMessaging(noSignal.input), /Signal API unavailable/);
+});
+
+test('a tampered DPAPI binary is rejected before native require or ordinary fallback', async () => {
+  const sequence = [];
+  const { input } = qualification({
+    digestFile(file) { sequence.push('digest');
+      return file.endsWith('pawtalk_friends_dpapi.node') ? 'a'.repeat(64) : nativeDigests.storage; },
+    loadDPAPI() { sequence.push('require-native'); throw new Error('tampered addon executed'); },
+  });
+  await assert.rejects(loadStockFriendsMessaging(input), /differs from declared bytes/);
+  assert.deepEqual(sequence, ['digest']);
 });

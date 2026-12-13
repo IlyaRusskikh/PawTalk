@@ -40,7 +40,7 @@ function parseStockProfile(profile) {
 // Only a build-authored app.asar profile may select this path. Digest comparison
 // catches mismatched local files; metadata alone is not provenance evidence.
 // The ordinary Client omits the profile. The unpublished QA installer exercises it.
-async function loadStockFriendsMessaging({ packaged, platform, resourcesPath, packageMetadata, friendsDPAPI,
+async function loadStockFriendsMessaging({ packaged, platform, resourcesPath, packageMetadata, loadDPAPI,
   readPackage = file => JSON.parse(fs.readFileSync(file, 'utf8')),
   digestFile = file => createHash('sha256').update(fs.readFileSync(file)).digest('hex'),
   loadStorage = file => require(file),
@@ -48,8 +48,7 @@ async function loadStockFriendsMessaging({ packaged, platform, resourcesPath, pa
   const declared = packageMetadata?.pawtalkFriendsNativeMessaging;
   if (!packaged || platform !== 'win32' || declared === undefined) return null;
   const profile = parseStockProfile(declared);
-  if (!friendsDPAPI || typeof friendsDPAPI.protect !== 'function' || typeof friendsDPAPI.unprotect !== 'function' ||
-      typeof resourcesPath !== 'string' || !path.isAbsolute(resourcesPath)) {
+  if (typeof loadDPAPI !== 'function' || typeof resourcesPath !== 'string' || !path.isAbsolute(resourcesPath)) {
     throw new Error('Friends stock native protection unavailable');
   }
   const dpapiFile = path.join(resourcesPath, 'pawtalk_friends_dpapi.node');
@@ -64,6 +63,10 @@ async function loadStockFriendsMessaging({ packaged, platform, resourcesPath, pa
   for (const [key, file] of Object.entries({ dpapi: dpapiFile, storage: storageFile, signalNative: signalNativeFile,
     signalJavaScript: signalFile, signalManifest: signalManifestFile, platformManifest: platformManifestFile })) {
     if (digestFile(file) !== profile.nativeDigests[key]) throw new Error('Friends stock native dependency differs from declared bytes');
+  }
+  const friendsDPAPI = await loadDPAPI(dpapiFile);
+  if (!friendsDPAPI || typeof friendsDPAPI.protect !== 'function' || typeof friendsDPAPI.unprotect !== 'function') {
+    throw new Error('Friends stock native protection unavailable');
   }
   const [signalManifest, platformManifest] = [readPackage(signalManifestFile), readPackage(platformManifestFile)];
   if (signalManifest.name !== '@signalapp/libsignal-client' || signalManifest.version !== signalVersion ||
@@ -89,12 +92,13 @@ async function loadStockFriendsMessaging({ packaged, platform, resourcesPath, pa
 // native loading may await without delaying Community startup or publishing a
 // partial Friends IPC surface. Development injection is never accepted in a
 // packaged Client.
-async function selectFriendsMessaging({ packaged, platform, appPath, resourcesPath, friendsDPAPI,
+async function selectFriendsMessaging({ packaged, platform, appPath, resourcesPath, loadDPAPI,
   development, fallback, readPackageMetadata = file => JSON.parse(fs.readFileSync(file, 'utf8')),
   loadStock = loadStockFriendsMessaging }) {
   if (typeof fallback !== 'function') throw new Error('Friends fallback provider is unavailable');
   if (development !== undefined) {
     if (packaged) throw new Error('Packaged Friends development provider is forbidden');
+    loadDPAPI?.();
     return development;
   }
   if (packaged && platform === 'win32') {
@@ -102,9 +106,10 @@ async function selectFriendsMessaging({ packaged, platform, appPath, resourcesPa
       throw new Error('Friends package path is unavailable');
     }
     const packageMetadata = readPackageMetadata(path.join(appPath, 'package.json'));
-    const stock = await loadStock({ packaged, platform, resourcesPath, packageMetadata, friendsDPAPI });
+    const stock = await loadStock({ packaged, platform, resourcesPath, packageMetadata, loadDPAPI });
     if (stock) return stock;
   }
+  loadDPAPI?.();
   return fallback();
 }
 

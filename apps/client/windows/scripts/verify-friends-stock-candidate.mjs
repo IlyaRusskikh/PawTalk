@@ -112,10 +112,16 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
+const { selectFriendsMessaging } = require(process.argv[5]);
+// Exercise the same byte gate as packaged Main before any native module runs.
+(async () => {
+const selected = await selectFriendsMessaging({ packaged: true, platform: process.platform,
+  appPath: process.argv[6], resourcesPath: process.argv[7],
+  loadDPAPI: () => require(process.argv[1]),
+  fallback() { throw new Error('Build-authored stock profile fell back to ordinary Friends'); } });
 const dpapi = require(process.argv[1]);
 const storage = require(process.argv[2]);
 const signal = require(process.argv[3]);
-const { selectFriendsMessaging } = require(process.argv[5]);
 assert.ok(Object.keys(signal).length > 0);
 const input = Buffer.from('synthetic Friends stock candidate');
 const entropy = Buffer.alloc(32, 13);
@@ -148,18 +154,15 @@ try {
     fs.realpathSync(os.tmpdir()).toLowerCase());
   fs.rmSync(scratch, { recursive: true });
 }
-import(pathToFileURL(process.argv[4]).href).then(async api => {
-  assert.equal(typeof api.PrivateKey?.generate, 'function');
-  assert.equal(typeof api.signalEncrypt, 'function');
-  const selected = await selectFriendsMessaging({ packaged: true, platform: process.platform,
-    appPath: process.argv[6], resourcesPath: process.argv[7], friendsDPAPI: dpapi,
-    fallback() { throw new Error('Build-authored stock profile fell back to ordinary Friends'); } });
-  assert.equal(selected.firstContactRequests.nativeSignal.api, api);
-  assert.equal(selected.firstContactRequests.nativeSignal.requireCompleteTextRoster, true);
-  process.stdout.write(JSON.stringify({ electron: process.versions.electron,
-    arch: process.arch, platform: process.platform, dpapi: true, storage: true,
-    signal: true, signalJs: true, stockProvider: true }) + '\\n');
-}).catch(error => { console.error(error); process.exitCode = 1; });
+const api = await import(pathToFileURL(process.argv[4]).href);
+assert.equal(typeof api.PrivateKey?.generate, 'function');
+assert.equal(typeof api.signalEncrypt, 'function');
+assert.equal(selected.firstContactRequests.nativeSignal.api, api);
+assert.equal(selected.firstContactRequests.nativeSignal.requireCompleteTextRoster, true);
+process.stdout.write(JSON.stringify({ electron: process.versions.electron,
+  arch: process.arch, platform: process.platform, dpapi: true, storage: true,
+  signal: true, signalJs: true, stockProvider: true }) + '\\n');
+})().catch(error => { console.error(error); process.exitCode = 1; });
 `;
 const signalJs = path.join(signalRoot, '@signalapp/libsignal-client/dist/index.js');
 const selector = path.join(archive, 'apps/client/windows/electron/friends-stock-messaging.cjs');
