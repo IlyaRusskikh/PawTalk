@@ -7,6 +7,7 @@ import test from 'node:test';
 const require = createRequire(import.meta.url);
 const stockPath = path.resolve(import.meta.dirname, '../electron-builder.cjs');
 const qaPath = path.resolve(import.meta.dirname, '../electron-builder.friends-qa.cjs');
+const profileBuilderPath = path.resolve(import.meta.dirname, '../scripts/friends-stock-build-profile.cjs');
 const stock = require(stockPath);
 const nativeNames = ['pawtalk_friends_dpapi.node', 'pawtalk_dm_storage.node'];
 const signalPackages = [
@@ -43,8 +44,15 @@ test('Friends stock candidate requires an explicit hosted manual job', () => {
   }
 });
 
-test('Friends stock candidate changes only output isolation and isolated native dependencies', () => {
-  const qa = spawnSync(process.execPath, ['-e', `process.stdout.write(JSON.stringify(require(${JSON.stringify(qaPath)})))`], {
+test('Friends stock candidate changes only output isolation, isolated dependencies and its build profile', () => {
+  // This config test supplies build artifacts to the profile builder. Its real
+  // source/lock validation is exercised separately with temporary fixtures.
+  const command = `const helper = require(${JSON.stringify(profileBuilderPath)});
+helper.createFriendsStockBuildProfile = ({ policy }) => ({ version: 1, ...policy,
+  nativeDigests: Object.fromEntries(['dpapi', 'storage', 'signalNative', 'signalJavaScript',
+    'signalManifest', 'platformManifest'].map(key => [key, 'a'.repeat(64)])) });
+process.stdout.write(JSON.stringify(require(${JSON.stringify(qaPath)})));`;
+  const qa = spawnSync(process.execPath, ['-e', command], {
     env: { ...process.env, GITHUB_ACTIONS: 'true', CI: 'true',
       GITHUB_EVENT_NAME: 'workflow_dispatch',
       PAWTALK_FRIENDS_STOCK_QA: 'qualified-native-candidate' },
@@ -52,8 +60,14 @@ test('Friends stock candidate changes only output isolation and isolated native 
   });
   assert.equal(qa.status, 0, qa.stderr);
   const config = JSON.parse(qa.stdout);
-  assert.deepEqual({ ...config, directories: stock.directories,
+  assert.deepEqual({ ...config, extraMetadata: stock.extraMetadata, directories: stock.directories,
     extraResources: stock.extraResources }, stock);
+  assert.deepEqual(Object.keys(config.extraMetadata ?? {}).sort(),
+    [...Object.keys(stock.extraMetadata ?? {}), 'pawtalkFriendsNativeMessaging'].sort());
+  const profile = config.extraMetadata.pawtalkFriendsNativeMessaging;
+  assert.equal(profile.version, 1);
+  assert.deepEqual(Object.keys(profile.nativeDigests).sort(),
+    ['dpapi', 'storage', 'signalNative', 'signalJavaScript', 'signalManifest', 'platformManifest'].sort());
   assert.equal(config.directories.output, 'release/friends-stock-qa');
   const added = config.extraResources.slice(stock.extraResources.length);
   assert.deepEqual(added.slice(0, 2).map(resource => resource.to), nativeNames);
