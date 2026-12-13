@@ -83,13 +83,6 @@ for (const name of signalPackages) {
     assert.equal(hash, sourceFiles.get(file), `${name}/${file} is not the pinned source byte`);
   }
   for (const [file, hash] of sourceFiles) {
-    // This nested type-fest copy has declarations only. electron-builder
-    // prunes it; the separately copied top-level package is checked below.
-    if (name === '@signalapp/libsignal-client' && file.startsWith('node_modules/type-fest/')) {
-      assert.equal(/\.(?:[cm]?js|node|wasm|bin)$/i.test(file), false,
-        `Unexpected executable file in omitted nested type-fest: ${file}`);
-      continue;
-    }
     if (/\.(?:[cm]?js|json|node|wasm|bin)$/i.test(file)) {
       assert.equal(copiedFiles.get(file), hash, `${name}/${file} is missing from QA runtime`);
     }

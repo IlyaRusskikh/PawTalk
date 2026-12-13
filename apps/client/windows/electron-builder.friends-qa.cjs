@@ -10,7 +10,11 @@ if (process.env.GITHUB_ACTIONS !== 'true' || process.env.CI !== 'true' ||
 const stock = require('./electron-builder.cjs');
 const signalPackages = [
   '@signalapp/libsignal-client', '@signalapp/libsignal-client-win32',
-  '@signalapp/types', 'node-gyp-build', 'type-fest', 'zod', 'buffer',
+  '@signalapp/libsignal-client/node_modules/type-fest',
+  '@signalapp/types', '@signalapp/types/node_modules/semver',
+  '@signalapp/types/node_modules/type-fest',
+  '@signalapp/types/node_modules/zod',
+  'node-gyp-build', 'type-fest', 'zod', 'buffer',
   'semver', 'uuid', 'base64-js', 'ieee754',
 ];
 module.exports = {
