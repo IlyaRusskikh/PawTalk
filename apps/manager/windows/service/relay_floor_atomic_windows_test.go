@@ -20,6 +20,12 @@ func testWindowsRelayFloorOwner(handle windows.Handle) bool {
 	if err != nil || owner == nil {
 		return false
 	}
+	// An elevated hosted runner may assign its temporary files to the
+	// Administrators group instead of the current user's SID. Production
+	// verification separately requires a protected control-tree descriptor.
+	if owner.IsWellKnown(windows.WinBuiltinAdministratorsSid) || owner.IsWellKnown(windows.WinLocalSystemSid) {
+		return true
+	}
 	user, err := windows.GetCurrentProcessToken().GetTokenUser()
 	return err == nil && owner.Equals(user.User.Sid)
 }
