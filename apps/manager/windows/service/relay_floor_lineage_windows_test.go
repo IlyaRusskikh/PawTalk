@@ -107,6 +107,88 @@ func TestWindowsRelayFloorLineageRejectsTamperAndFork(t *testing.T) {
 	}
 }
 
+func TestWindowsRelayFloorVerifiedSnapshotClassifiesIntentAndRejectsRollback(t *testing.T) {
+	root := windowsRelayQualifiedTestDirectory(t)
+	path := filepath.Join(root, "control")
+	if err := os.Mkdir(path, 0700); err != nil {
+		t.Fatal(err)
+	}
+	dir, err := openWindowsRelayFloorDirectory(path, testWindowsRelayFloorOwner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dir.close()
+	key := sha256.Sum256([]byte("synthetic host key"))
+	before := testWindowsFloorRaw()
+	if err := dir.writeCAS([32]byte{}, before); err != nil {
+		t.Fatal(err)
+	}
+	if err := dir.establishVerifiedLineage(testWindowsFloorOperation, key,
+		func(raw []byte) bool { return bytes.Equal(raw, before) }); err != nil {
+		t.Fatal(err)
+	}
+	check := func(want windowsRelayFloorSnapshotState, raw []byte) {
+		t.Helper()
+		seen, err := dir.readVerifiedSnapshot(key)
+		if err != nil || seen.state != want || !bytes.Equal(seen.raw, raw) {
+			t.Fatalf("verified snapshot state=%v raw=%q err=%v", seen.state, seen.raw, err)
+		}
+	}
+	check(windowsRelayFloorClean, before)
+	op := "abcdef0123456789abcdef0123456789"
+	after, err := planWindowsRelayFloorProtocolPromotion(before, testWindowsFloorProject, op, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	records, err := dir.readLineage()
+	if err != nil {
+		t.Fatal(err)
+	}
+	intent, err := windowsRelayFloorNextRecord(records, "INTENT", op,
+		windowsRelayFloorDigest(before), windowsRelayFloorDigest(after), before, after, key)
+	if err != nil || dir.appendLineage(intent, records, key) != nil {
+		t.Fatal("intent was not durably appended")
+	}
+	records = append(records, intent)
+	check(windowsRelayFloorIntentBefore, before)
+	if err := dir.writeCAS(sha256.Sum256(before), after); err != nil {
+		t.Fatal(err)
+	}
+	check(windowsRelayFloorIntentAfter, after)
+	if err := dir.completeFloorIntent(records, key); err != nil {
+		t.Fatal(err)
+	}
+	check(windowsRelayFloorClean, after)
+	if _, err := dir.readVerifiedSnapshot(sha256.Sum256([]byte("foreign host key"))); err == nil {
+		t.Fatal("accepted foreign Host lineage key")
+	}
+	// Raw CAS alone must not make an older valid F current after APPLIED.
+	if err := dir.writeCAS(sha256.Sum256(after), before); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := dir.readVerifiedSnapshot(key); err == nil {
+		t.Fatal("accepted old F after authenticated APPLIED")
+	}
+	if err := dir.promoteProtocol(testWindowsFloorProject, "11111111111111111111111111111111", 4, key); err == nil {
+		t.Fatal("promotion bypassed rollback readback")
+	}
+	if err := os.Remove(filepath.Join(path, windowsRelayFloorFilename)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := dir.readVerifiedSnapshot(key); err == nil {
+		t.Fatal("accepted missing F with retained lineage")
+	}
+	if err := dir.writeCAS([32]byte{}, after); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(path, windowsRelayFloorLineageFilename)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := dir.readVerifiedSnapshot(key); err == nil {
+		t.Fatal("accepted F without its Host lineage")
+	}
+}
+
 func TestWindowsRelayFloorNativeIntentCASAppliedRestart(t *testing.T) {
 	root := windowsRelayQualifiedTestDirectory(t)
 	path := filepath.Join(root, "control")

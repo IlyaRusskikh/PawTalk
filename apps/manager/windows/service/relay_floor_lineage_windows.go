@@ -436,6 +436,63 @@ func (dir *windowsRelayFloorDirectory) establishVerifiedLineage(operation string
 	return dir.appendLineage(record, nil, key)
 }
 
+type windowsRelayFloorSnapshotState uint8
+
+const (
+	windowsRelayFloorClean windowsRelayFloorSnapshotState = iota + 1
+	windowsRelayFloorIntentBefore
+	windowsRelayFloorIntentAfter
+)
+
+type windowsRelayFloorSnapshot struct {
+	raw     []byte
+	records []windowsRelayFloorLineageRecord
+	state   windowsRelayFloorSnapshotState
+}
+
+// Read F and its complete authenticated lineage under the already-held native
+// directory lock. A valid journal by itself cannot establish the current F:
+// after APPLIED, an older but otherwise valid F is a rollback violation.
+func (dir *windowsRelayFloorDirectory) readVerifiedSnapshot(key [32]byte) (windowsRelayFloorSnapshot, error) {
+	denied := windowsRelayFloorSnapshot{}
+	if dir == nil || key == [32]byte{} {
+		return denied, errWindowsRelayFloorAtomic
+	}
+	records, err := dir.readLineage()
+	if err != nil || verifyWindowsRelayFloorLineage(records, key) != nil {
+		return denied, errWindowsRelayFloorAtomic
+	}
+	raw, err := dir.readCurrent()
+	if err != nil || len(raw) == 0 {
+		return denied, errWindowsRelayFloorAtomic
+	}
+	last := records[len(records)-1]
+	snapshot := windowsRelayFloorSnapshot{raw: raw, records: records}
+	switch last.Phase {
+	case "BASELINE":
+		if !bytes.Equal(raw, last.AfterRaw) {
+			return denied, errWindowsRelayFloorAtomic
+		}
+		snapshot.state = windowsRelayFloorClean
+	case "APPLIED":
+		if len(records) < 3 || !bytes.Equal(raw, records[len(records)-2].AfterRaw) {
+			return denied, errWindowsRelayFloorAtomic
+		}
+		snapshot.state = windowsRelayFloorClean
+	case "INTENT":
+		if bytes.Equal(raw, last.BeforeRaw) {
+			snapshot.state = windowsRelayFloorIntentBefore
+		} else if bytes.Equal(raw, last.AfterRaw) {
+			snapshot.state = windowsRelayFloorIntentAfter
+		} else {
+			return denied, errWindowsRelayFloorAtomic
+		}
+	default:
+		return denied, errWindowsRelayFloorAtomic
+	}
+	return snapshot, nil
+}
+
 // The only executable transition in this prototype raises minimumProtocol by
 // exactly one. It generates F from the verified current bytes itself. A future
 // helper must add independent validation for other lifecycle operations.
@@ -443,17 +500,14 @@ func (dir *windowsRelayFloorDirectory) promoteProtocol(project, operation string
 	if dir == nil || key == [32]byte{} {
 		return errWindowsRelayFloorAtomic
 	}
-	records, err := dir.readLineage()
-	if err != nil || verifyWindowsRelayFloorLineage(records, key) != nil {
-		return errWindowsRelayFloorAtomic
+	snapshot, err := dir.readVerifiedSnapshot(key)
+	if err != nil {
+		return err
 	}
-	current, err := dir.readCurrent()
-	if err != nil || len(current) == 0 {
-		return errWindowsRelayFloorAtomic
-	}
+	records, current := snapshot.records, snapshot.raw
 	last := records[len(records)-1]
 	if last.Phase == "INTENT" {
-		if last.Operation != operation || last.Before != windowsRelayFloorDigest(current) && last.After != windowsRelayFloorDigest(current) {
+		if last.Operation != operation {
 			return errWindowsRelayFloorAtomic
 		}
 		// Revalidate the original business transition even if F already matches
@@ -462,17 +516,14 @@ func (dir *windowsRelayFloorDirectory) promoteProtocol(project, operation string
 		if err != nil || !bytes.Equal(planned, last.AfterRaw) {
 			return errWindowsRelayFloorAtomic
 		}
-		if last.Before == windowsRelayFloorDigest(current) {
-			if !bytes.Equal(current, last.BeforeRaw) {
-				return errWindowsRelayFloorAtomic
-			}
+		if snapshot.state == windowsRelayFloorIntentBefore {
 			var expected [32]byte
 			decoded, _ := hex.DecodeString(last.Before)
 			copy(expected[:], decoded)
 			if err := dir.writeCAS(expected, last.AfterRaw); err != nil {
 				return err
 			}
-		} else if !bytes.Equal(current, last.AfterRaw) {
+		} else if snapshot.state != windowsRelayFloorIntentAfter {
 			return errWindowsRelayFloorAtomic
 		}
 		return dir.completeFloorIntent(records, key)
