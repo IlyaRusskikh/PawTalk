@@ -1,9 +1,11 @@
 # Эксперимент по составу Windows-сборки libsignal
 
-Статус: **подготовлен, на hosted Windows runner ещё не запускался**. Ручной
-workflow `Friends Signal link inventory experiment` следует запускать после
-завершения текущей проверки Client. Он отделён от штатной проверки Client,
-не меняет упаковку и не включает Friends.
+Статус: **подготовлен, на hosted Windows runner ещё не запускался**. Уже
+зарегистрированный workflow `Verify and package` следует запустить на рабочей
+ветке с `component=client` и `friends_signal_link_qa=true` после завершения
+параллельного Client run: этот workflow отменяет более старые ручные запуски
+той же ветки. Эксперимент вынесен в отдельный opt-in шаг Windows Client, не меняет обычную
+проверку Client, упаковку и включение Friends.
 
 Эксперимент закрепляет коммит исходников libsignal
 `68ba4f58a6c41553ac31c955d34d961b181e062b`, SHA-256 архива

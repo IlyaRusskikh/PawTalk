@@ -15,6 +15,10 @@ on:
         description: Build and install an unpublished stock-shaped Friends native Client candidate
         type: boolean
         default: false
+      friends_signal_link_qa:
+        description: Capture an independent Windows libsignal static link inventory experiment
+        type: boolean
+        default: false
       ear23_scm_qa:
         description: Run isolated Community-only Relay floor recovery on Windows SCM
         type: boolean
@@ -376,6 +380,32 @@ jobs:
           call "%PAWTALK_VS%\Common7\Tools\VsDevCmd.bat" -no_logo -arch=amd64
           if errorlevel 1 exit /b 1
           pwsh -NoProfile -File apps/client/windows/native/dm-storage/tests/qualify-msvc.ps1 -WorkRoot "%RUNNER_TEMP%\pawtalk-friends-native"
+      - name: Install tools for optional Signal link inventory
+        if: github.event_name == 'workflow_dispatch' && inputs.component == 'client' && inputs.friends_signal_link_qa && matrix.runner == 'windows-2022'
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.98.1 --profile minimal --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          choco install nasm protoc --yes --no-progress
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Capture optional Signal Windows link evidence
+        if: github.event_name == 'workflow_dispatch' && inputs.component == 'client' && inputs.friends_signal_link_qa && matrix.runner == 'windows-2022'
+        shell: cmd
+        timeout-minutes: 100
+        run: |
+          for /f "delims=" %%i in ('"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath') do set "PAWTALK_VS=%%i"
+          if not defined PAWTALK_VS exit /b 1
+          call "%PAWTALK_VS%\Common7\Tools\VsDevCmd.bat" -no_logo -arch=amd64
+          if errorlevel 1 exit /b 1
+          pwsh -NoProfile -File apps/client/windows/native/dm-storage/tests/inspect-signal-link-msvc.ps1 -EvidenceDir "%RUNNER_TEMP%\signal-link-evidence"
+      - name: Preserve optional Signal link evidence, including failed builds
+        if: always() && github.event_name == 'workflow_dispatch' && inputs.component == 'client' && inputs.friends_signal_link_qa && matrix.runner == 'windows-2022'
+        uses: actions/upload-artifact@v7
+        with:
+          name: friends-signal-link-evidence
+          path: ${{ runner.temp }}\signal-link-evidence\
+          if-no-files-found: warn
+          retention-days: 7
       - name: Build Client renderer
         if: steps.scope.outputs.client == 'true'
         run: npm run build

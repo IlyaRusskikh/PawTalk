@@ -1,9 +1,11 @@
 # Windows libsignal link inventory experiment
 
 Status: **prepared, not executed on a hosted Windows runner**. Dispatch the
-manual `Friends Signal link inventory experiment` workflow only after the
-current Client CI run finishes. It is separate from ordinary Client verification
-and does not change packaging or activate Friends.
+registered `Verify and package` workflow on the working branch with
+`component=client` and `friends_signal_link_qa=true` only after a concurrent
+Client run finishes; that workflow cancels older manual runs on the same branch.
+The experiment is a separate opt-in step in the Windows Client job and does not change ordinary Client
+verification, packaging or Friends activation.
 
 The experiment pins libsignal source commit
 `68ba4f58a6c41553ac31c955d34d961b181e062b`, source archive SHA-256

@@ -27,11 +27,11 @@ test('LiveKit API download entry points receive the scoped CI token', () => {
 function evaluate(value, component, runner = 'windows-2025') {
   const expression = value.replace(/^\s*\$\{\{/, '').replace(/\}\}\s*$/, '');
   const outputs = Object.fromEntries(Object.entries(ciScope(component)).map(([k, v]) => [k, String(v)]));
-  return Function('steps', 'matrix', 'github', 'inputs', 'startsWith', 'format', `return (${expression});`)(
+  return Function('steps', 'matrix', 'github', 'inputs', 'startsWith', 'format', 'always', `return (${expression});`)(
     { scope: { outputs } }, { runner },
     { event_name: 'push', ref: component === 'all' ? 'refs/heads/test' : `refs/tags/${component}-v1.2.3` },
     { component }, (value, prefix) => value.startsWith(prefix),
-    (pattern, value) => pattern.replace('{0}', value));
+    (pattern, value) => pattern.replace('{0}', value), () => true);
 }
 
 function enabled(step, component, runner) {
@@ -82,6 +82,22 @@ test('Friends stock native installer is built only by an unpublished manual Clie
   assert.match(step.run, /electron-builder\.friends-qa\.cjs --win nsis --x64 --publish never/);
   assert.match(step.run, /qualify-friends-stock-installer\.mjs/);
   assert.ok(!step.run.includes('upload-artifact'));
+});
+
+test('Signal link experiment is an isolated manual Client step in the registered workflow', () => {
+  assert.equal(check.on.workflow_dispatch.inputs.friends_signal_link_qa.type, 'boolean');
+  assert.equal(check.on.workflow_dispatch.inputs.friends_signal_link_qa.default, false);
+  assert.equal(check.on.workflow_call.inputs.friends_signal_link_qa, undefined);
+  assert.equal(check.jobs['friends-signal-link-inventory'], undefined);
+  const guard = "github.event_name == 'workflow_dispatch' && inputs.component == 'client' && inputs.friends_signal_link_qa && matrix.runner == 'windows-2022'";
+  for (const name of ['Install tools for optional Signal link inventory',
+    'Capture optional Signal Windows link evidence']) {
+    assert.equal(clientWindows.steps.find(step => step.name === name).if, guard);
+  }
+  const capture = clientWindows.steps.find(step => step.name === 'Capture optional Signal Windows link evidence');
+  assert.match(capture.run, /inspect-signal-link-msvc\.ps1/u);
+  assert.equal(clientWindows.steps.find(step => step.name === 'Preserve optional Signal link evidence, including failed builds').if,
+    `always() && ${guard}`);
 });
 
 test('EAR-23 stock Linux Compose recovery is an explicit Manager manual opt-in', () => {
