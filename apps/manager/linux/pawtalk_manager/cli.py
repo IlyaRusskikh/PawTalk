@@ -2426,6 +2426,8 @@ def arguments(argv):
     for name in ['status','doctor','logs','periodic','health','run-server','setup','tui','start']:
         sub.add_parser(name)
     sub.add_parser('check-windows-community-start')
+    sub.add_parser('check-windows-community-start-ready')
+    sub.add_parser('prepare-windows-community-start')
     recovered = sub.add_parser('run-recovered-community')
     recovered.add_argument('operation')
     recovered.add_argument('fence_handle')
@@ -2862,13 +2864,22 @@ def main(argv=None):
         print('PawTalk manager protocol 1 OK')
         return 0
     try:
-        if args.command == 'check-windows-community-start':
+        if args.command in ('check-windows-community-start', 'check-windows-community-start-ready'):
             if not WINDOWS:
                 raise ValueError('Windows service operation')
             # The Go host holds registration; the caller can hold the
             # operation lock. This child only reads the current launch plan.
-            from .native import check_windows_community_start
-            check_windows_community_start(args.root)
+            from .native import check_windows_community_start, check_windows_community_start_ready
+            if args.command == 'check-windows-community-start-ready':
+                check_windows_community_start_ready(args.root)
+            else:
+                check_windows_community_start(args.root)
+            return 0
+        if args.command == 'prepare-windows-community-start':
+            if not WINDOWS or not admin():
+                raise ValueError('Privileged Windows service operation')
+            from .native import prepare_windows_community_start
+            prepare_windows_community_start(args.root)
             return 0
         if args.command in ('run-server', 'run-recovered-community'):
             if not WINDOWS:

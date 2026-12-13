@@ -1,10 +1,10 @@
 """Isolated EAR-23 Host capacity transition coordinator; no production caller.
 
-One Host operation lock covers A→P→M→H. The authenticated DRAINED wait is
-outside it. C commands are RAM-only in this prototype: a Host restart loses
-the command and leaves Relay closed; durable exact-C recovery is a production
-gate. The caller must supply independent, durable Host identity and pinned
-preobserved runtime/Server-F predicates. This module does not create them.
+One Host operation lock covers A→P→M→H and the durable C command journal. The
+authenticated DRAINED wait is outside it. An incomplete command after Host
+restart leaves Relay closed until its exact state is reconciled. The caller
+must supply independent, durable Host identity and pinned preobserved
+runtime/Server-F/S/C predicates. This module has no production caller.
 """
 
 from .config import lock

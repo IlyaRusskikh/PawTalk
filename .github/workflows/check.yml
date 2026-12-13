@@ -11,6 +11,10 @@ on:
         description: Run isolated installed Friends quick-reply QA on manual Client verification
         type: boolean
         default: false
+      ear23_scm_qa:
+        description: Run isolated Community-only Relay floor recovery on Windows SCM
+        type: boolean
+        default: false
   workflow_call:
     inputs:
       component:
@@ -276,6 +280,9 @@ jobs:
       - name: Verify native Windows lifecycle with actual SCM services
         if: steps.scope.outputs.host == 'true'
         run: node apps/manager/windows/scripts/windows-manager-smoke.mjs --scm ${{ steps.scope.outputs.manager == 'true' && '--installer' || '' }}
+      - name: Verify EAR-23 Community-only recovery with isolated Windows SCM
+        if: inputs.ear23_scm_qa && steps.scope.outputs.host == 'true' && matrix.runner == 'windows-2025'
+        run: node apps/manager/windows/scripts/windows-manager-smoke.mjs --scm --ear23-community-scm
       - name: Verify protected migration and rollback with Windows SCM
         if: steps.scope.outputs.host == 'true'
         run: |

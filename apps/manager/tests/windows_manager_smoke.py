@@ -32,6 +32,8 @@ assert subprocess.run([str(stage/'pawtalk-server-tray.exe'),'--self-test'],captu
 scm = '--scm' in sys.argv
 if '--installer' in sys.argv and not scm:
     raise RuntimeError('--installer requires --scm and Administrator')
+if '--ear23-community-scm' in sys.argv and not scm:
+    raise RuntimeError('--ear23-community-scm requires isolated real SCM')
 root = (Path(os.environ['ProgramData'])/('PawTalk-CI-'+fixtures.name.removeprefix('pawtalk-windows-manager-'))) if scm else fixtures/'host'
 roots = [root]
 if scm and not ctypes.windll.shell32.IsUserAnAdmin():
@@ -44,6 +46,13 @@ if scm:
     bootstrap=root.with_name(root.name+'-bootstrap')
     if bootstrap.exists():raise RuntimeError('Disposable bootstrap already exists')
     shutil.copytree(stage,bootstrap)
+    if '--ear23-community-scm' in sys.argv:
+        # Admit only the exact current-source fixture archive in this disposable
+        # bootstrap. The repository and installed production Manager stay closed.
+        archive_sha = hashlib.sha256((fixtures/'PawTalk.Server.0.9.0.windows-x64.zip').read_bytes()).hexdigest()
+        module = bootstrap/'bootstrap/manager/pawtalk_manager/release.py'
+        with module.open('a', encoding='utf-8') as output:
+            output.write("\nCOMMUNITY_ONLY_BRIDGE_ARTIFACTS['windows'].add('" + archive_sha + "')\n")
     result=subprocess.run([str(bootstrap/'pawtalkctl.exe'),'protect-install',str(bootstrap)],capture_output=True,timeout=180)
     if result.returncode:raise RuntimeError('Unable to protect the disposable service bootstrap')
     stage=bootstrap
@@ -238,6 +247,28 @@ try:
             assert subprocess.run([sys.executable,'-X','utf8','-I','-c',check],capture_output=True).returncode==0
         c.install(config,manifest('server','0.9.0'),directory/'manager/compose.server.yaml','0.1.0')
         before=c.state()
+        if '--ear23-community-scm' in sys.argv:
+            assert scm and before.get('windows', {}).get('sha256') == archive_sha
+            with lock(c.directory/'operation.lock', timeout=10):
+                runtime.stop(before,c.config())
+                floor = c.directory/release.FLOOR_FILE
+                floor.write_bytes(b'{damaged Relay floor')
+                runtime.start(before,c.config())
+            marker = c.directory/release.COMMUNITY_ONLY_BRIDGE_FILE
+            assert marker.is_file() and json.loads(marker.read_text())['windowsSha256'] == archive_sha
+            assert floor.read_bytes() == b'{damaged Relay floor'
+            context=ssl._create_unverified_context()
+            def community_status(path):
+                with closing(http.client.HTTPSConnection('127.0.0.1',port,context=context,timeout=10)) as connection:
+                    connection.request('GET',path)
+                    response=connection.getresponse();response.read();return response.status
+            assert community_status('/api/config') == 200
+            assert community_status('/healthz') == 200
+            assert community_status('/rtc/') == 200
+            assert community_status('/api/dm/v1/capabilities') == 426
+            runtime.stop(before,c.config())
+            print('PASS EAR-23 isolated LocalService SCM: exact current Server Community routes work; Relay stays closed')
+            raise SystemExit(0)
         if scm:
             snapshot=cli.desktop_execute(c,'snapshot',{})
             public_file=stage/('status-'+hashlib.sha256(str(root).lower().encode()).hexdigest()[:16]+'.json')

@@ -102,12 +102,21 @@ class RecoveryFloorTests(unittest.TestCase):
                 self.assertIn('--force-recreate', arguments)
                 self.assertEqual(command.call_args.kwargs['input'], runtime._COMMUNITY_ONLY_COMPOSE_OVERRIDE)
                 self.assertNotIn('PAWTALK_RELAY_INHERITED', command.call_args.kwargs['env'])
+            # The two platform launches share this synthetic directory only.
+            # A real installation cannot reuse a Compose barrier on Windows.
+            (self.control / recovery.COMMUNITY_ONLY_BRIDGE_FILE).unlink()
             with patch.object(native.NativeRuntime, 'verify_image'), patch.object(native.subprocess, 'Popen') as spawn:
                 spawn.return_value.poll.return_value = 0
                 spawn.return_value.wait.return_value = 0
                 with patch.dict(os.environ, {'PAWTALK_RELAY_INHERITED': 'private'}):
                     native.check_windows_community_start(self.root)
-                    self.assertEqual(native.serve(self.root), 0)
+                    with self.assertRaisesRegex(ValueError, 'bridge is missing'):
+                        native.serve(self.root)
+                    spawn.assert_not_called()
+                    recovery.record_community_only_bridge(self.control, selected, windows=True)
+                    with patch('pawtalk_manager.config.save', side_effect=PermissionError('LocalService cannot write')):
+                        native.check_windows_community_start_ready(self.root)
+                        self.assertEqual(native.serve(self.root), 0)
                 self.assertEqual(spawn.call_args.args[0][-1], 'community-only-v1')
                 self.assertNotIn('PAWTALK_RELAY_INHERITED', spawn.call_args.kwargs['env'])
             with self.assertRaisesRegex(ValueError, 'Community-only bridge requires Relay requalification'):
@@ -122,6 +131,90 @@ class RecoveryFloorTests(unittest.TestCase):
             (self.control / 'installed.json').write_text(json.dumps(self.state), encoding='utf-8')
             with self.assertRaisesRegex(ValueError, 'Community-only bridge requires Relay requalification'):
                 controller.Controller(self.root)._qualified_relay_authority_locked()
+
+    def test_windows_community_barrier_is_exact_and_monotonic(self):
+        self.floor.write_bytes(b'{damaged floor')
+        state = dict(self.state, version='1.2.3')
+        (self.control / 'runtime.json').write_text(json.dumps({'state': state, 'config': {}}))
+        marker = self.control / recovery.COMMUNITY_ONLY_BRIDGE_FILE
+        with (patch.object(recovery, 'COMMUNITY_ONLY_BRIDGE_ARTIFACTS',
+                           {'compose': set(), 'windows': {self.archive, 'c' * 64}}),
+              patch.object(native.NativeRuntime, 'verify_image')):
+            with self.assertRaisesRegex(ValueError, 'bridge is missing'):
+                native.check_windows_community_start_ready(self.root)
+            recovery.record_community_only_bridge(self.control, state, windows=True)
+            original = marker.read_bytes()
+            recovery.record_community_only_bridge(self.control, state, windows=True)
+            self.assertEqual(marker.read_bytes(), original)
+            native.check_windows_community_start_ready(self.root)
+            for corrupted in (original + b'garbage',
+                              json.dumps(json.loads(original) | {'unexpected': True}).encode(),
+                              json.dumps(json.loads(original) | {'windowsSha256': 1}).encode(),
+                              json.dumps(json.loads(original) | {'image': 'foreign'}).encode()):
+                marker.write_bytes(corrupted)
+                with self.assertRaises(ValueError):
+                    native.check_windows_community_start_ready(self.root)
+            marker.write_bytes(original)
+            changed = dict(state, windows={'sha256': 'c' * 64})
+            (self.control / 'runtime.json').write_text(json.dumps({'state': changed, 'config': {}}))
+            with self.assertRaisesRegex(ValueError, 'does not match the selected Server'):
+                native.check_windows_community_start_ready(self.root)
+            with patch.object(native.subprocess, 'Popen') as spawn:
+                with self.assertRaisesRegex(ValueError, 'does not match the selected Server'):
+                    native.serve(self.root)
+                spawn.assert_not_called()
+
+    def test_direct_windows_host_preflight_publishes_only_under_free_host_lock(self):
+        self.floor.write_bytes(b'{damaged floor')
+        state = dict(self.state, version='1.2.3')
+        (self.control / 'runtime.json').write_text(json.dumps({'state': state, 'config': {}}))
+        marker = self.control / recovery.COMMUNITY_ONLY_BRIDGE_FILE
+        with (patch.object(recovery, 'COMMUNITY_ONLY_BRIDGE_ARTIFACTS',
+                           {'compose': set(), 'windows': {self.archive}}),
+              patch.object(native.NativeRuntime, 'verify_image')):
+            with config.lock(self.control / 'operation.lock'):
+                with self.assertRaisesRegex(ValueError, 'Another PawTalk operation is running'):
+                    native.prepare_windows_community_start(self.root)
+            self.assertFalse(marker.exists())
+            native.prepare_windows_community_start(self.root)
+            first = marker.read_bytes()
+            with config.lock(self.control / 'operation.lock'):
+                native.prepare_windows_community_start(self.root)
+            self.assertEqual(marker.read_bytes(), first)
+
+    def test_windows_automatic_scm_restart_without_host_barrier_fails_closed(self):
+        self.floor.write_bytes(b'{damaged floor')
+        state = dict(self.state, version='1.2.3')
+        (self.control / 'runtime.json').write_text(json.dumps({'state': state, 'config': {}}))
+        marker = self.control / recovery.COMMUNITY_ONLY_BRIDGE_FILE
+        with (patch.object(recovery, 'COMMUNITY_ONLY_BRIDGE_ARTIFACTS',
+                           {'compose': set(), 'windows': {self.archive}}),
+              patch.object(native.NativeRuntime, 'verify_image'),
+              patch.object(native.subprocess, 'Popen') as spawn,
+              patch('pawtalk_manager.config.save', side_effect=PermissionError('LocalService cannot write'))):
+            # SCM recovery runs the service child directly, without calling
+            # the privileged start-server preflight.
+            with self.assertRaisesRegex(ValueError, 'bridge is missing'):
+                native.serve(self.root)
+            self.assertFalse(marker.exists())
+            spawn.assert_not_called()
+
+    def test_windows_community_barrier_write_failure_prevents_scm_start(self):
+        self.floor.write_bytes(b'{damaged floor')
+        state = dict(self.state, version='1.2.3')
+        manager = native.NativeRuntime(self.root)
+        marker = self.control / recovery.COMMUNITY_ONLY_BRIDGE_FILE
+        with (patch.object(recovery, 'COMMUNITY_ONLY_BRIDGE_ARTIFACTS',
+                           {'compose': set(), 'windows': {self.archive}}),
+              patch.object(manager, 'check_volume'),
+              patch.object(manager, 'verify_image'),
+              patch.object(native, 'host') as host,
+              patch('pawtalk_manager.config.save', side_effect=PermissionError('protected control ACL'))):
+            host.return_value.returncode = 1
+            with self.assertRaisesRegex(PermissionError, 'protected control ACL'):
+                manager.start(state, {})
+            self.assertFalse(marker.exists())
+            self.assertEqual([call.args[0] for call in host.call_args_list], ['status-server'])
 
     def test_windows_bridge_stops_previous_owner_before_start(self):
         self.write_floor(protocol=99)

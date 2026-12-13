@@ -507,12 +507,16 @@ class NativeRuntime:
         save(self.control/'runtime.json',dict(state=state,config=config))
 
     def start(self,state,config):
-        from .release import community_start_mode
+        from .release import community_start_mode, record_community_only_bridge
         if (community_start_mode(self.control, state, windows=True) == 'community-only'
                 and host('status-server', self.root).returncode == 0
                 and host('stop-server', self.root).returncode):
             raise RuntimeError('Unable to stop previous Relay owner for Community-only bridge')
         self.prepare(state,config)
+        if community_start_mode(self.control, state, windows=True) == 'community-only':
+            # The privileged Manager owns operation.lock here. Publish the
+            # one-way Relay barrier before asking SCM to start LocalService.
+            record_community_only_bridge(self.control, state, windows=True)
         for action in ['install-server','start-server']:
             if host(action,self.root).returncode:
                 raise RuntimeError('Unable to start PawTalk Windows service')
@@ -751,12 +755,38 @@ def check_windows_community_start(root):
     _ordinary_community_start_plan(root)
 
 
+def check_windows_community_start_ready(root):
+    """Privileged SCM preflight; confirm the barrier is already durable."""
+    runtime, state, _, mode = _ordinary_community_start_plan(root)
+    if mode == 'community-only':
+        from .release import require_windows_community_only_bridge
+        require_windows_community_only_bridge(runtime.control, state)
+
+
+def prepare_windows_community_start(root):
+    """Publish an exact one-way barrier before a direct privileged SCM start."""
+    from .config import lock
+    from .release import record_community_only_bridge
+    runtime, state, _, mode = _ordinary_community_start_plan(root)
+    if mode == 'community-only':
+        marker = runtime.control / 'relay-community-only-bridge-v1.json'
+        if not marker.exists():
+            # An ordinary Manager start already holds this lock and published
+            # the barrier before calling Host. A direct Host start must acquire
+            # it itself; it may never write during another operation.
+            with lock(runtime.control / 'operation.lock', timeout=0):
+                runtime, state, _, mode = _ordinary_community_start_plan(root)
+                if mode == 'community-only':
+                    record_community_only_bridge(runtime.control, state, windows=True)
+    check_windows_community_start_ready(root)
+
+
 def serve(root):
     """Service child; the stable SCM host owns a kill-on-close process job."""
     runtime, state, environment, mode = _ordinary_community_start_plan(root)
     if mode == 'community-only':
-        from .release import record_community_only_bridge
-        record_community_only_bridge(runtime.control, state, windows=True)
+        from .release import require_windows_community_only_bridge
+        require_windows_community_only_bridge(runtime.control, state)
     return _serve_native(runtime, nullcontext((state, environment, {})),
                          community_only=mode == 'community-only')
 

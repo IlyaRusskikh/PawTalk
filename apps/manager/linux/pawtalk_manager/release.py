@@ -247,10 +247,32 @@ def record_community_only_bridge(directory, state, *, windows):
     else:
         return
     from .config import save
-    save(directory / COMMUNITY_ONLY_BRIDGE_FILE, {
-        'schema': 1, 'project': state['project'], 'image': state.get('image'),
+    marker = {
+        'schema': 1, 'project': state['project'], 'image': None if windows else state.get('image'),
         'windows': windows,
-    })
+    }
+    if windows:
+        marker['windowsSha256'] = state['windows']['sha256']
+    save(directory / COMMUNITY_ONLY_BRIDGE_FILE, marker)
+
+
+def require_windows_community_only_bridge(directory, state):
+    """The LocalService child may read this barrier, never create it."""
+    marker = _read_relay_record(directory / COMMUNITY_ONLY_BRIDGE_FILE,
+                                _FLOOR_LIMIT, 'Community-only bridge')
+    artifact = state.get('windows')
+    checksum = artifact.get('sha256') if isinstance(artifact, dict) else None
+    if (marker is None or set(marker) != {'schema', 'project', 'image', 'windows', 'windowsSha256'}
+            or type(marker['schema']) is not int or marker['schema'] != 1
+            or not isinstance(marker['project'], str)
+            or not re.fullmatch(r'pawtalk-[a-f0-9]{12}', marker['project'])
+            or marker.get('project') != state.get('project')
+            or marker.get('image') is not None
+            or marker.get('windows') is not True
+            or not isinstance(marker.get('windowsSha256'), str)
+            or not re.fullmatch(r'[a-f0-9]{64}', marker['windowsSha256'])
+            or marker.get('windowsSha256') != checksum):
+        raise ValueError('Windows Community-only bridge is missing or does not match the selected Server')
 
 
 def require_relay_community_artifact(directory, floor, state, *, windows):

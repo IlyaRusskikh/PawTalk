@@ -78,6 +78,8 @@ class InstalledCommunityBridgeSmoke(unittest.TestCase):
                               {'compose': set(), 'windows': {archive_sha}}):
                 self.assertEqual(release.community_start_mode(control, state, windows=True), 'community-only')
                 native.check_windows_community_start(root)
+                release.record_community_only_bridge(control, state, windows=True)
+                native.check_windows_community_start_ready(root)
                 worker = threading.Thread(target=serve, name='ear23-community-only', daemon=True)
                 worker.start()
                 try:

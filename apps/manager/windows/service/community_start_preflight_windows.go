@@ -84,7 +84,7 @@ func windowsCommunityStartPreflight(root string) error {
 	defer cancel()
 	// The service's run-server child uses this same installed bootstrap.
 	// Never fall back to a controller selected by historical pointers.
-	err := python(ctx, windowsManagerBootstrapScript(), "--root", root, "check-windows-community-start").Run()
+	err := python(ctx, windowsManagerBootstrapScript(), "--root", root, "prepare-windows-community-start").Run()
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
