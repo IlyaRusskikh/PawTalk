@@ -272,8 +272,19 @@ try:
             assert community_status('/healthz') == 200
             assert community_status('/rtc/') == 200
             assert community_status('/api/dm/v1/capabilities') == 426
+            # Exercise the service's own startup preflight after the Manager
+            # has exited the launch path. The damaged Relay floor must neither
+            # reopen Relay nor prevent the exact Community-only artifact from
+            # starting again under LocalService.
+            assert control('stop-server', root).returncode == 0
+            assert control('status-server', root).returncode != 0
+            assert control('start-server', root).returncode == 0
+            runtime.healthy(before, c.config(), before['identity'])
+            assert community_status('/rtc/') == 200
+            assert community_status('/api/dm/v1/capabilities') == 426
+            assert floor.read_bytes() == b'{damaged Relay floor'
             runtime.stop(before,c.config())
-            print('PASS EAR-23 isolated LocalService SCM: exact current Server Community routes work; Relay stays closed')
+            print('PASS EAR-23 isolated LocalService SCM: Community survives direct SCM restart; Relay stays closed')
             raise SystemExit(0)
         if scm:
             snapshot=cli.desktop_execute(c,'snapshot',{})

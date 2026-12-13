@@ -201,7 +201,16 @@ def ear23_community_only(c, client_file, source):
             assert response.status == 404, response.status
             response.read()
         assert (c.directory/release.COMMUNITY_ONLY_BRIDGE_FILE).is_file()
-        print('PASS EAR-23 exact stock API 3 Community after partial capacity state; Relay closed')
+        # Docker's own restart path must retain the restricted command without
+        # reentering Manager or acquiring Relay authority from the damaged Host.
+        restarted = subprocess.run(['docker', 'restart', current['Id']],
+                                   capture_output=True, timeout=60)
+        assert restarted.returncode == 0, restarted.stderr.decode(errors='replace')
+        assert c.runtime.healthy(installed, config, installed['identity']) == installed['identity']
+        assert client('verify', cutoverDigest=cutover_digest) is True
+        assert (c.directory/'relay-capacity-policy.journal').read_bytes() == b'corrupt incomplete policy'
+        assert c.runtime.container(installed, config)['Config']['Cmd'] == ['community-only-v1']
+        print('PASS EAR-23 exact stock API 3 Community after Docker restart; Relay closed')
 
 
 def choose_room_port(*,exclude=(),ephemeral_range=None,candidates=None):
