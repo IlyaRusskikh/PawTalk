@@ -41,6 +41,7 @@ class LiveRelayFObservation:
                     not controller._relay_observation_matches(response['mac'], r'[a-f0-9]{64}') or
                     not hmac.compare_digest(response['mac'], expected)):
                 raise CapacityUnavailable('Unverified Relay F observation response')
+            policy_digest = None
         elif operation == 'deny-policy-capabilities':
             _, fields, remaining_ms = controller._verify_relay_deny_policy_request(
                 operation, self.binding, request, self.secret, now_ms)
@@ -57,6 +58,7 @@ class LiveRelayFObservation:
                 (*fields, 'available', response['policyDigest']))
             if not hmac.compare_digest(response['mac'], expected):
                 raise CapacityUnavailable('Unverified Relay deny policy capability response')
+            policy_digest = response['policyDigest']
         else:
             raise CapacityUnavailable('Relay exchange cannot witness live F')
         if remaining_ms <= 0 or remaining_ms > 5000:
@@ -72,7 +74,7 @@ class LiveRelayFObservation:
                 raise CapacityUnavailable('Relay F observation capacity is exhausted')
             expires = now + remaining_ms / 1000
             self._used_nonces[request['nonce']] = expires
-            self._observed = (dict(head), expires, operation)
+            self._observed = (dict(head), expires, operation, policy_digest)
 
     def initialize_fresh(self, control_root):
         """Explicit Host operation; never called by the supervisor startup path."""
@@ -81,7 +83,7 @@ class LiveRelayFObservation:
             self._observed = None
         if observed is None:
             raise CapacityUnavailable('No unspent live Server F observation')
-        head, expires, operation = observed
+        head, expires, operation, policy_digest = observed
 
         def verified_live_f(floor, candidate):
             if self.clock() >= expires or candidate != head or floor['project'] != self.binding['project']:
@@ -93,6 +95,25 @@ class LiveRelayFObservation:
                     (floor['minimumProtocol'] >= controller.RELAY_DENY_POLICY_PROTOCOL) !=
                     (operation == 'deny-policy-capabilities')):
                 return False
+            if operation == 'deny-policy-capabilities':
+                # This callback runs under Host operation.lock. Re-read only
+                # local protected Host evidence: no Server IPC or fresh wire
+                # exchange can occur inside the identity transaction.
+                from .relay_deny_policy import RelayDenyPolicy, _MAX_ROWS, deny_policy_digest
+                from .relay_deny_policy_bootstrap import read_key
+                try:
+                    key = read_key(control_root)
+                    if key is None:
+                        return False
+                    policy = RelayDenyPolicy(control_root, self.binding['project'],
+                                             self.binding['relayId'], key, max_rows=_MAX_ROWS)
+                    state = policy._read()
+                    policy._require_confirmed_anchor(self.binding['generation'], head)
+                    if (state['generation'] != self.binding['generation'] or state['head'] != head or
+                            state['pending'] is not None or deny_policy_digest(state['rows']) != policy_digest):
+                        return False
+                except (OSError, ValueError, KeyError, TypeError):
+                    return False
             try:
                 self.process.require_live()
             except (OSError, ValueError):

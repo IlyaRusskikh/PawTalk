@@ -294,6 +294,53 @@ class DenyBootstrapTests(unittest.TestCase):
         with self.assertRaises(CapacityUnavailable):
             latch.initialize_fresh(self.directory)
 
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux installed Host identity')
+    def test_v3_capacity_identity_rejects_changed_or_missing_policy_after_witness(self):
+        import json
+        self.directory.chmod(0o700)
+        (self.directory / release.RELAY_PROVISIONED_FILE).unlink()
+        self.manager.relay_recovery.path.unlink()
+        self.manager.relay_recovery.provision(self.generation, 2, self.head, relay_id=self.relay_id)
+        self.manager.establish_relay_deny_policy()
+        key = bootstrap.read_key(self.directory)
+        policy = relay_deny_policy.RelayDenyPolicy(self.directory, self.project, self.relay_id,
+                                                   key, max_rows=100_000)
+        path = self.directory / release.RELAY_DENY_POLICY_FILE
+        marker = self.directory / release.RELAY_DENY_POLICY_MARKER
+        anchor = self.manager.relay_recovery.path
+        originals = {item: item.read_bytes() for item in (path, marker, anchor)}
+
+        def witness():
+            request = self._runtime_request('deny-policy-capabilities', head=self.head)
+            response = self._runtime_exchange('deny-policy-capabilities', request)
+            class Process:
+                def require_live(self):
+                    return None
+            latch = LiveRelayFObservation(self.binding, self.secret, Process())
+            frame = json.dumps({'operation': 'deny-policy-capabilities', 'request': request}).encode()
+            latch.record_authenticated_exchange(frame, json.dumps(response).encode())
+            return latch
+
+        latch = witness()
+        changed = policy._read()
+        changed['rows'] = [*changed['rows'], ['9' * 64, True, 1, 3000]]
+        policy._save(changed)  # Valid Host MAC, but a different policy digest.
+        with self.assertRaises(CapacityUnavailable):
+            latch.initialize_fresh(self.directory)
+        self.assertFalse((self.directory.parent / 'pawtalk-host-identity').exists())
+        path.write_bytes(originals[path])
+
+        for missing in (path, marker, anchor):
+            with self.subTest(missing=missing.name):
+                latch = witness()
+                missing.unlink()
+                try:
+                    with self.assertRaises(CapacityUnavailable):
+                        latch.initialize_fresh(self.directory)
+                    self.assertFalse((self.directory.parent / 'pawtalk-host-identity').exists())
+                finally:
+                    missing.write_bytes(originals[missing])
+
     def test_positive_discovery_transition_and_exact_crash_retry(self):
         self.manager.establish_relay_deny_policy()
         first = self._runtime_request('deny-policy-capabilities', head=self.head)
