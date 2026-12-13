@@ -98,6 +98,24 @@ test('Signal link experiment is an isolated manual Client step in the registered
   assert.match(capture.run, /inspect-signal-link-msvc\.ps1/u);
   assert.equal(clientWindows.steps.find(step => step.name === 'Preserve optional Signal link evidence, including failed builds').if,
     `always() && ${guard}`);
+  const steps = clientWindows.steps;
+  const sourceIndex = steps.findIndex(step => step.name === 'Qualify source-built Signal in unpublished installed Friends QA');
+  assert.ok(sourceIndex > steps.findIndex(step => step.name === 'Verify packaged Client, shared core and receipt'));
+  assert.ok(sourceIndex > steps.findIndex(step => step.name === 'Capture optional Signal Windows link evidence'));
+  assert.ok(sourceIndex < steps.findIndex(step => step.name === 'Qualify isolated installed Friends QA Client with MSVC modules'));
+  assert.equal(steps[sourceIndex].if, guard);
+  assert.equal(steps[sourceIndex].env.PAWTALK_SIGNAL_SOURCE_INSTALLED_QA, '1');
+  assert.match(steps[sourceIndex].run, /qualify-signal-source-installed\.ps1/u);
+  const evidence = steps.find(step => step.name === 'Preserve source-built Signal installed QA evidence');
+  assert.equal(evidence.if, `always() && ${guard}`);
+  assert.equal(evidence.with.name, 'friends-signal-source-installed-evidence');
+  assert.match(evidence.with.path, /signal-link-evidence\\source-\*/u);
+  const restore = steps.find(step => step.name === 'Restore npm Signal prebuild after source-installed QA');
+  assert.equal(restore.if, `always() && ${guard}`);
+  assert.ok(steps.indexOf(restore) > sourceIndex);
+  assert.ok(steps.indexOf(restore) < steps.findIndex(step =>
+    step.name === 'Qualify isolated installed Friends QA Client with MSVC modules'));
+  assert.match(restore.run, /Published npm Signal prebuild was not restored/u);
 });
 
 test('EAR-23 stock Linux Compose recovery is an explicit Manager manual opt-in', () => {
