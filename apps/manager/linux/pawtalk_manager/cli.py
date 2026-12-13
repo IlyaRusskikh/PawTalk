@@ -2400,10 +2400,20 @@ def relay_authority_command(controller, args):
 
     previous = signal.signal(signal.SIGTERM, terminate)
     try:
+        # An existing independently witnessed capacity identity may receive
+        # fresh Server observations. Missing or damaged capacity state leaves
+        # the neutral lane absent; Community and the legacy authority run on.
+        from .relay_capacity_installed_observer import installed_closed_observer_factory
+        from .relay_capacity_records import CapacityRecordError
+        try:
+            capacity_factory = installed_closed_observer_factory(controller.directory)
+        except (OSError, ValueError, CapacityRecordError):
+            capacity_factory = None
         controller.serve_relay_authority(_RELAY_SUPERVISOR_RUNTIME, relay_id, preserve_mount=True, on_ready=ready,
                                          checkpoint_stage=operator.prepare_stage, checkpoint_job=operator.serve,
                                          operator_checkpoint=True,
-                                         launch_guard=lambda: _linux_require_no_stop_intent(controller))
+                                         launch_guard=lambda: _linux_require_no_stop_intent(controller),
+                                         capacity_wire_factory=capacity_factory)
     finally:
         signal.signal(signal.SIGTERM, previous)
         operator.close()

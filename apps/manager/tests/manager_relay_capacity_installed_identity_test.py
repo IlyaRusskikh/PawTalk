@@ -10,7 +10,9 @@ from pawtalk_manager import controller, release
 from pawtalk_manager.config import save
 from pawtalk_manager.relay_capacity_command_journal import CapacityCommandJournal
 from pawtalk_manager.relay_capacity_installed_identity import InstalledCapacityHostIdentity
+from pawtalk_manager.relay_capacity_installed_observer import installed_closed_observer_factory
 from pawtalk_manager.relay_capacity_store import CapacityUnavailable
+from pawtalk_manager.relay_capacity_wire import neutral_runtime_ids
 
 
 PROJECT = 'pawtalk-' + 'a' * 12
@@ -55,6 +57,31 @@ class InstalledCapacityIdentityTest(unittest.TestCase):
             journal.read()
         save(self.control / 'installed.json', {'project': PROJECT})
         self.assertEqual(InstalledCapacityHostIdentity(self.control).current(), first)
+
+    def test_existing_identity_can_observe_but_never_authorize_open(self):
+        with self.assertRaises(CapacityUnavailable):
+            installed_closed_observer_factory(self.control)
+        InstalledCapacityHostIdentity.initialize_fresh(self.control, self.verify_f)
+        factory = installed_closed_observer_factory(self.control)
+        binding = {'project': PROJECT, 'relayId': RELAY, 'generation': GENERATION,
+                   'runtimeId': '7' * 32}
+        key = bytes(range(32))
+        runtime_id, session = neutral_runtime_ids(binding, key)
+        live = [True]
+        class Process:
+            peer = (1234, 65532, 65532)
+            def require_live(self):
+                if not live[0]:
+                    raise ValueError('process exited')
+        wire = factory(Process(), binding, key, runtime_id, session)
+        self.assertTrue(wire.current_runtime(runtime_id, session, Process.peer))
+        self.assertFalse(wire.current_runtime('0' * 64, session, Process.peer))
+        self.assertFalse(wire.authorize_open({}))
+        self.assertIsNotNone(wire.observation_cache)
+        live[0] = False
+        self.assertFalse(wire.current_runtime(runtime_id, session, Process.peer))
+        with self.assertRaises(CapacityUnavailable):
+            factory(Process(), dict(binding, generation='9' * 64), key, runtime_id, session)
 
     def test_missing_or_foreign_installed_state_never_creates_identity(self):
         (self.control / 'installed.json').unlink()

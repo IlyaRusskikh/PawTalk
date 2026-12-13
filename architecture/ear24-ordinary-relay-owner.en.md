@@ -12,6 +12,8 @@ The normal lifecycle opens Community first, then optionally qualifies and opens 
 
 ## Current qualification boundary
 
+The Linux Manager can now mount a neutral observation socket into an exact, pinned Compose Server when an independently installed Host capacity identity already exists. The socket admits fresh F/S/C observations for that process and deliberately cannot issue OPEN commands. An absent or damaged identity/socket leaves the neutral lane closed while Community launches. First identity creation still needs a separately authenticated live-F witness; the existing identity-bound observation challenge cannot bootstrap itself.
+
 The tree contains isolated capacity journals, a Server S/C model, and a managed Relay lifecycle, but the ordinary Community process has no qualified production owner transport or first witnessed F/S/C handoff. The current Manager Community-only bridge admits no production image or executable hash. Its test-scoped exact-artifact admission is evidence for a narrower recovery path, not a production allowlist. Production Relay remains disabled until installed Linux/Windows integration, live Community continuity, fault recovery, downgrade and power-loss gates pass.
 
 The full owner decision is EAR-24 in the Friends engineering handoff. Proposed structure names are conceptual; reuse existing contracts where they satisfy these boundaries.

@@ -447,6 +447,81 @@ class RelayRecoveryAuthorityTests(unittest.TestCase):
                 child.stdin.close()
 
     @requires_linux_root
+    def test_supervised_capacity_listener_binds_only_the_attached_process(self):
+        from pawtalk_manager.relay_capacity_wire import NeutralCapacityWire, neutral_runtime_ids
+        relay_id = 'c' * 64
+        with (patch.object(self.manager, 'config', return_value={}),
+              patch.object(controller.secrets, 'token_hex', return_value=self.first['operation']),
+              patch.object(self.manager.runtime, 'relay_genesis_plan', return_value=json.dumps(self.first).encode())):
+            self.manager.provision_relay_authority(relay_id, self.generation)
+        runtime_root = self.root / 'capacity-run'
+        runtime_root.mkdir(mode=0o700)
+        attached = object()
+        observed = []
+
+        def start(_state, _config, _directory, _binding, **options):
+            capacity = options['capacity_directory']
+            self.assertTrue((capacity / 'capacity.sock').is_socket())
+            self.assertEqual(len((capacity / 'runtime.key').read_bytes()), 32)
+            observed.append(('launch', capacity))
+
+        @contextmanager
+        def pin(_state, _config, _directory, **options):
+            self.assertEqual(options['capacity_directory'], observed[0][1])
+            observed.append(('attached', options['runtime_binding']))
+            yield attached
+
+        def factory(process, binding, key, runtime_id, session):
+            self.assertIs(process, attached)
+            self.assertEqual((runtime_id, session), neutral_runtime_ids(binding, key))
+            observed.append(('factory', runtime_id))
+            return NeutralCapacityWire(key, lambda *_: False, lambda *_: False)
+
+        def serve_capacity(listener, wire, process, cancellation):
+            self.assertIs(process, attached)
+            self.assertEqual(wire.key, (observed[0][1] / 'runtime.key').read_bytes())
+            self.assertTrue(listener.fileno() >= 0)
+            observed.append(('capacity', cancellation.is_set()))
+
+        with (patch.object(self.manager, 'config', return_value={}),
+              patch.object(self.manager.runtime, 'start_relay', side_effect=start),
+              patch.object(self.manager.runtime, 'relay_process', side_effect=pin),
+              patch.object(self.authority, 'serve_runtime_process', return_value=None),
+              patch('pawtalk_manager.relay_capacity_wire.serve_neutral_capacity_process',
+                    side_effect=serve_capacity)):
+            self.manager.serve_relay_authority(runtime_root, relay_id, capacity_wire_factory=factory)
+        self.assertEqual([kind for kind, _ in observed], ['launch', 'attached', 'factory', 'capacity'])
+        self.assertEqual({entry.name for entry in runtime_root.iterdir()},
+                         {'capacity', 'capacity-owner.lock'})
+
+    @requires_linux_root
+    def test_unavailable_neutral_listener_preserves_community_launch(self):
+        relay_id = 'c' * 64
+        with (patch.object(self.manager, 'config', return_value={}),
+              patch.object(controller.secrets, 'token_hex', return_value=self.first['operation']),
+              patch.object(self.manager.runtime, 'relay_genesis_plan', return_value=json.dumps(self.first).encode())):
+            self.manager.provision_relay_authority(relay_id, self.generation)
+        runtime_root = self.root / 'capacity-unavailable'
+        runtime_root.mkdir(mode=0o700)
+        launches = []
+        def start(_state, _config, _directory, _binding, **options):
+            self.assertNotIn('capacity_directory', options)
+            launches.append(True)
+        @contextmanager
+        def pin(_state, _config, _directory, **options):
+            self.assertNotIn('capacity_directory', options)
+            yield object()
+        with (patch.object(self.manager, 'config', return_value={}),
+              patch.object(self.manager.runtime, 'start_relay', side_effect=start),
+              patch.object(self.manager.runtime, 'relay_process', side_effect=pin),
+              patch.object(self.authority, 'serve_runtime_process', return_value=None),
+              patch('pawtalk_manager.relay_capacity_wire.neutral_capacity_listener',
+                    side_effect=ValueError('bad capacity endpoint'))):
+            self.manager.serve_relay_authority(runtime_root, relay_id,
+                capacity_wire_factory=lambda *_: self.fail('unavailable capacity lane was used'))
+        self.assertEqual(launches, [True])
+
+    @requires_linux_root
     def test_supervised_relay_launch_releases_operation_lock_and_rotates_credentials(self):
         relay_id = 'c' * 64
         with (patch.object(self.manager, 'config', return_value={}),

@@ -5,14 +5,17 @@ from pathlib import Path
 import socket
 import stat
 import tempfile
-from threading import Thread
+from threading import Event, Thread
 from time import monotonic, sleep
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 from pawtalk_manager.relay_capacity_records import ZERO_DIGEST
 from pawtalk_manager.relay_capacity_wire import (
     CapacityWireError, NeutralCapacityWire, REQUEST_DOMAIN, SERVER_MOUNT,
     _read_frame, _signed, command_digest, neutral_capacity_listener, neutral_compose_mount,
+    neutral_runtime_ids, serve_neutral_capacity_process,
 )
 
 
@@ -27,6 +30,62 @@ COMMAND = {'wireVersion': '1', 'commandRevision': '1', 'operationID': OPERATION,
            'runtimeInstanceID': RUNTIME, 'sessionNonce': SESSION}
 KEY = bytes(range(1, 33))
 PEER = (1234, 65532, 65532)
+
+
+class NeutralRuntimeBindingTest(unittest.TestCase):
+    def test_exact_cross_language_derivation_and_rejection(self):
+        binding = {'project': 'pawtalk-' + '1' * 12, 'relayId': '2' * 64,
+                   'generation': '3' * 64, 'runtimeId': '4' * 32}
+        self.assertEqual(neutral_runtime_ids(binding, bytes(range(32))), (
+            '829eaf5677e1cacd4feb16bc0a1df35dd7426e44eb05c48d9b83f7be9cb59415',
+            '09fd5542ef0337276c2b7e600e86f41c74d1826781e1673ddcf7cf2139bc0c69'))
+        self.assertNotEqual(neutral_runtime_ids(binding, bytes(range(32))),
+                            neutral_runtime_ids(binding, bytes(range(1, 33))))
+        for invalid in (dict(binding, runtimeId='bad'), dict(binding, project='foreign'),
+                        {**binding, 'extra': '1'}):
+            with self.assertRaises(CapacityWireError):
+                neutral_runtime_ids(invalid, bytes(range(32)))
+
+    @unittest.skipUnless(os.name == 'posix' and hasattr(os, 'pidfd_open'), 'Linux pidfd required')
+    def test_listener_rejects_foreign_peer_and_stops_with_owner(self):
+        with tempfile.TemporaryDirectory() as root:
+            endpoint = str(Path(root) / 'capacity.sock')
+            listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            descriptor = os.pidfd_open(os.getpid())
+            try:
+                listener.bind(endpoint)
+                listener.listen(2)
+                process = SimpleNamespace(peer=(os.getpid() + 1, os.getuid(), os.getgid()),
+                                          fileno=lambda: descriptor, require_live=lambda: None)
+                wire = NeutralCapacityWire(KEY, lambda *_: True, lambda *_: False)
+                stop = Event()
+                errors = []
+                def serve():
+                    try:
+                        serve_neutral_capacity_process(listener, wire, process, stop)
+                    except Exception as error:
+                        errors.append(error)
+                with patch.object(wire, 'serve_connection') as exchange:
+                    worker = Thread(target=serve)
+                    worker.start()
+                    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+                        client.connect(endpoint)
+                    sleep(0.1)
+                    exchange.assert_not_called()
+                    process.peer = (os.getpid(), os.getuid(), os.getgid())
+                    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+                        client.connect(endpoint)
+                    deadline = monotonic() + 2
+                    while exchange.call_count == 0 and monotonic() < deadline:
+                        sleep(0.01)
+                    self.assertEqual(exchange.call_count, 1)
+                    stop.set()
+                    worker.join(timeout=2)
+                    self.assertFalse(worker.is_alive())
+                    self.assertEqual(errors, [])
+            finally:
+                listener.close()
+                os.close(descriptor)
 
 
 def request(kind, nonce, **fields):

@@ -8,10 +8,13 @@ The transport key is ephemeral and independent of the Host record MAC key.
 from collections import deque
 from contextlib import contextmanager
 import fcntl
+import hashlib
 import hmac
 import json
 import os
 from pathlib import Path
+import re
+import select
 import secrets
 import socket
 import stat
@@ -31,6 +34,8 @@ OBSERVATION_REQUEST_DOMAIN = 'pawtalk/relay-capacity/observation-request/v1'
 QUALIFIED_REQUEST_DOMAIN = 'pawtalk/relay-capacity/qualified-request/v1'
 BOOTSTRAP_REQUEST_DOMAIN = 'pawtalk/relay-capacity/bootstrap-request/v1'
 SERVER_MOUNT = '/run/pawtalk/relay-capacity'
+RUNTIME_ID_DOMAIN = b'pawtalk/relay-capacity/runtime-instance/v1\n'
+SESSION_NONCE_DOMAIN = b'pawtalk/relay-capacity/session-nonce/v1\n'
 MAX_FRAME = 4096
 MAX_COMMAND = 4096
 MAX_EXCHANGE_SECONDS = 5
@@ -53,6 +58,21 @@ _EMPTY = {'commandRevision': '0', 'commandDigest': ZERO_DIGEST,
 
 class CapacityWireError(ValueError):
     """The neutral Host exchange cannot authorize a Relay state change."""
+
+
+def neutral_runtime_ids(binding, transport_key):
+    """Derive scoped opaque IDs from the exact mounted Compose launch binding."""
+    patterns = {'project': r'pawtalk-[a-f0-9]{12}', 'relayId': r'[a-f0-9]{64}',
+                'generation': r'[a-f0-9]{64}', 'runtimeId': r'[a-f0-9]{32}'}
+    if (type(binding) is not dict or binding.keys() != patterns.keys()
+            or type(transport_key) is not bytes or len(transport_key) != 32
+            or any(type(binding[name]) is not str or re.fullmatch(pattern, binding[name]) is None
+                   for name, pattern in patterns.items())):
+        raise CapacityWireError('Invalid neutral capacity runtime binding')
+    raw = json.dumps({name: binding[name] for name in patterns},
+                     separators=(',', ':'), ensure_ascii=True).encode('ascii')
+    return (hashlib.sha256(RUNTIME_ID_DOMAIN + raw).hexdigest(),
+            hmac.digest(transport_key, SESSION_NONCE_DOMAIN + raw, 'sha256').hex())
 
 
 def _check_exact(value, fields):
@@ -527,3 +547,44 @@ def neutral_compose_mount(directory):
         raise CapacityWireError('Untrusted neutral capacity mount source')
     return {'services': {'server': {'volumes': [{'type': 'bind', 'source': str(directory),
              'target': SERVER_MOUNT, 'read_only': True, 'bind': {'create_host_path': False}}]}}}
+
+
+def serve_neutral_capacity_process(listener, wire, process, cancellation):
+    """Serve only the pidfd-pinned Compose process; caller owns all lifetimes.
+
+    A matching UID/GID is insufficient because another unprivileged process
+    could connect to the socket. The Host compares the kernel peer PID to the
+    exact process attached through Docker and keeps its pidfd live throughout
+    each exchange. Closing the service or losing the process cannot grant OPEN.
+    """
+    if not isinstance(wire, NeutralCapacityWire) or not callable(getattr(cancellation, 'is_set', None)):
+        raise CapacityWireError('Unqualified neutral capacity process service')
+    process.require_live()
+    process_fd, listener_fd = process.fileno(), listener.fileno()
+    if process_fd < 0 or listener_fd < 0 or process_fd == listener_fd:
+        raise CapacityWireError('Invalid neutral capacity process descriptors')
+    listener.setblocking(False)
+    watcher = select.poll()
+    watcher.register(process_fd, select.POLLIN)
+    watcher.register(listener_fd, select.POLLIN)
+    while not cancellation.is_set():
+        events = dict(watcher.poll(200))
+        if process_fd in events or events.get(listener_fd, 0) & (select.POLLERR | select.POLLHUP | select.POLLNVAL):
+            return
+        if not events.get(listener_fd, 0) & select.POLLIN:
+            continue
+        process.require_live()
+        try:
+            connection, _ = listener.accept()
+        except BlockingIOError:
+            continue
+        with connection:
+            try:
+                peer = struct.unpack('3i', connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+                if peer != process.peer:
+                    continue
+                process.require_live()
+                wire.serve_connection(connection)
+                process.require_live()
+            except (OSError, ValueError):
+                continue

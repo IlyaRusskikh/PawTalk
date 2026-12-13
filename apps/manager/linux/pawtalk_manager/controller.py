@@ -1959,7 +1959,7 @@ class Controller:
 
     def serve_relay_authority(self, runtime_root, relay_id, *, preserve_mount=False, on_ready=None,
                               checkpoint_stage=None, checkpoint_job=None, terminal_checkpoint=False,
-                              operator_checkpoint=False, launch_guard=None):
+                              operator_checkpoint=False, launch_guard=None, capacity_wire_factory=None):
         """Run one supervised Relay launch and an optional trusted checkpoint job.
 
         The paired stage factory receives the fresh runtime binding and owns
@@ -1978,6 +1978,8 @@ class Controller:
             raise ValueError('Terminal Relay checkpoint requires a checkpoint job')
         if terminal_checkpoint and operator_checkpoint:
             raise ValueError('Relay checkpoint retirement modes conflict')
+        if capacity_wire_factory is not None and not callable(capacity_wire_factory):
+            raise ValueError('Relay capacity owner must be a trusted callable')
         from .relay_final_checkpoint import _LOCK_FILE, _invalidate_checkpoint_for_writer_launch_locked
 
         with lock(self.directory / 'relay-supervisor.lock', timeout=0), ExitStack() as resources:
@@ -2009,15 +2011,52 @@ class Controller:
                         stage_options['terminal_checkpoint'] = True
                 run_directory, listener, secret = resources.enter_context(
                     self.relay_recovery.runtime_socket(runtime_root, 65532, preserve_mount=preserve_mount))
+                capacity_options = {}
+                if capacity_wire_factory is not None:
+                    from .relay_capacity_wire import neutral_capacity_listener
+                    try:
+                        capacity_directory, capacity_listener, capacity_key = resources.enter_context(
+                            neutral_capacity_listener(runtime_root))
+                    except (OSError, ValueError):
+                        # The neutral lane is optional until a qualified Host
+                        # capacity policy exists. A damaged endpoint must not
+                        # prevent the ordinary Community launch.
+                        capacity_wire_factory = None
+                    else:
+                        capacity_options['capacity_directory'] = capacity_directory
                 if launch_guard is not None:
                     launch_guard()
                 _invalidate_checkpoint_for_writer_launch_locked(self, monotonic() + 5)
-                self.runtime.start_relay(state, config, run_directory, binding, **bootstrap, **stage_options)
+                self.runtime.start_relay(state, config, run_directory, binding,
+                                         **bootstrap, **stage_options, **capacity_options)
             attachment_options = dict(stage_options, checkpoint_binding=dict(binding)) if stage_options else {}
             attachment_options['runtime_binding'] = dict(binding)
+            attachment_options.update(capacity_options)
             if operator_checkpoint:
                 attachment_options['terminal_checkpoint_on_request'] = True
-            with self.runtime.relay_process(state, config, run_directory, **attachment_options) as process:
+            with (self.runtime.relay_process(state, config, run_directory, **attachment_options) as process,
+                  ExitStack() as capacity_resources):
+                if capacity_wire_factory is not None:
+                    from .relay_capacity_wire import (NeutralCapacityWire, neutral_runtime_ids,
+                                                      serve_neutral_capacity_process)
+                    try:
+                        capacity_runtime, capacity_session = neutral_runtime_ids(binding, capacity_key)
+                        capacity_wire = capacity_wire_factory(process, dict(binding), capacity_key,
+                                                              capacity_runtime, capacity_session)
+                        if not isinstance(capacity_wire, NeutralCapacityWire) or capacity_wire.key != capacity_key:
+                            raise ValueError('Relay capacity owner did not bind the neutral transport key')
+                    except (OSError, ValueError):
+                        # The exact process still serves Community; no
+                        # capacity commands can be authenticated or answered.
+                        capacity_wire = None
+                    if capacity_wire is not None:
+                        capacity_worker = capacity_resources.enter_context(
+                            ThreadPoolExecutor(max_workers=1, thread_name_prefix='pawtalk-relay-capacity'))
+                        capacity_cancel = Event()
+                        capacity_job = capacity_worker.submit(serve_neutral_capacity_process,
+                            capacity_listener, capacity_wire, process, capacity_cancel)
+                        capacity_resources.callback(capacity_job.result)
+                        capacity_resources.callback(capacity_cancel.set)
                 def serve_authority():
                     if on_ready is not None:
                         process.require_live()
