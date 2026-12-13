@@ -4,7 +4,8 @@ import { createRequire } from 'node:module';
 import test from 'node:test';
 
 const require = createRequire(import.meta.url);
-const { createFriendsStartupStage, prepareFriendsStartup, startFriendsBesideCommunity } = require('../electron/friends-startup-stage.cjs');
+const { createFriendsStartupStage, prepareFriendsStartup, beginFriendsBesideCommunity,
+  startFriendsBesideCommunity } = require('../electron/friends-startup-stage.cjs');
 const { createFriendsSystemAccess } = require('../electron/friends-system-access.cjs');
 
 function fixture(failChannel) {
@@ -180,4 +181,46 @@ test('Community IPC is registered while Friends protected initialization is pend
   release();
   assert.ok(await startup);
   assert.equal(handlers.get('friends-history-read')(), 'private');
+});
+
+test('a permanently pending Friends initialization returns control for Community launch without live Friends routes', async () => {
+  const { ipcMain, handlers, window } = fixture();
+  let closed = 0;
+  const startup = beginFriendsBesideCommunity({ ipcMain,
+    construct(stage) {
+      stage.ipcMain.handle('friends-history-read', () => 'private');
+      stage.listen(window, 'focus', () => {});
+      stage.onAbort(() => { closed++; });
+      return { initializePawLock: () => new Promise(() => {}) };
+    },
+    registerCommunity() { ipcMain.handle('community-connect', () => 'community'); },
+    activate() { throw new Error('Pending Friends must never activate'); },
+  });
+  assert.ok(startup.ready instanceof Promise);
+  assert.equal(handlers.get('community-connect')(), 'community');
+  assert.equal(handlers.has('friends-history-read'), false);
+  assert.equal(window.listenerCount('focus'), 0);
+  await startup.abort();
+  assert.equal(closed, 1);
+  assert.equal(handlers.get('community-connect')(), 'community');
+});
+
+test('a Friends initialization completing after shutdown cannot publish stale routes', async () => {
+  const { ipcMain, handlers } = fixture();
+  let release;
+  const pending = new Promise(resolve => { release = resolve; });
+  let activated = false;
+  const startup = beginFriendsBesideCommunity({ ipcMain,
+    construct(stage) {
+      stage.ipcMain.handle('friends-history-read', () => 'private');
+      return { initializePawLock: () => pending };
+    },
+    registerCommunity() { ipcMain.handle('community-connect', () => 'community'); },
+    activate() { activated = true; },
+  });
+  await startup.abort();
+  release();
+  assert.equal(await startup.ready, null);
+  assert.equal(activated, false);
+  assert.deepEqual([...handlers.keys()], ['community-connect']);
 });

@@ -94,7 +94,7 @@ const { registerFriendsProfileDetailsIPC, loadFriendsProfileDetails } = require(
 const { dmProfilePayloadCeiling } = require('./dm-profile-envelope.cjs');
 const { DMStorageKeyProvider, reauthorizedDMStorageId } = require('./dm-storage-keys.cjs');
 const { createFriendsProtection, friendsContainerKind } = require('./friends-protection.cjs');
-const { startFriendsBesideCommunity } = require('./friends-startup-stage.cjs');
+const { beginFriendsBesideCommunity } = require('./friends-startup-stage.cjs');
 const { openDMTransactionalState } = require('./dm-transactional-state.cjs');
 const { Updater } = require('./updater.cjs');
 const { UpdatePreferences } = require('./update-settings.cjs');
@@ -121,6 +121,7 @@ let startup;
 let language = 'ru';
 let credentials;
 let friendsHistory;
+let friendsStartup;
 let membershipClient,membershipLinks,membershipIPC;
 const voiceSignal=new (require('./voice-signal.cjs').VoiceSignal)();
 let pendingInvitation = '';
@@ -1137,7 +1138,11 @@ function configureFriendsHistory(identity, documentUrl, messaging, pawMigration,
       } };
     },
   });
-  return Object.freeze({ ...history, initializePawLock: () => access.reload(), activateFriends: () => access.refresh() });
+  return Object.freeze({ ...history, initializePawLock: () => access.reload(), activateFriends() {
+    // The Community document may have finished loading while OS storage was still pending.
+    documentReady = !contents.isDestroyed() && !contents.isLoadingMainFrame() && contents.getURL() === documentUrl;
+    access.refresh();
+  } });
 }
 
 function registerIPC() {
@@ -1668,7 +1673,7 @@ else {
     win.webContents.on('render-process-gone', restoreAudio);
     win.on('close', event => { if (!quitting) { event.preventDefault(); win.hide(); } });
     const appDocument = path.join(__dirname, '../dist/index.html');
-    friendsHistory = await startFriendsBesideCommunity({ ipcMain, registerCommunity: registerIPC,
+    friendsStartup = beginFriendsBesideCommunity({ ipcMain, registerCommunity: registerIPC,
       construct: friendsStage => {
         const friendsIdentity = new FriendsIdentity(credentials);
         const pawSettings = createPawLockSettings({ directory: path.join(app.getPath('userData'), 'paw-lock') });
@@ -1678,7 +1683,11 @@ else {
           developmentFriendsMessaging ?? { acceptedConsent: createFriendsNativeConsentProvider({ credentials, friendsIdentity }) },
           pawMigration, pawSettings, friendsStage);
       }, activate: candidate => candidate.activateFriends() });
-    if (!friendsHistory) console.error('Friends startup is unavailable');
+    void friendsStartup.ready.then(history => {
+      if (quitting) return;
+      friendsHistory = history;
+      if (!history) console.error('Friends startup is unavailable');
+    });
     if (showOnLaunch) win.show();
     membershipIPC.start();
     if (native) {
@@ -1700,7 +1709,7 @@ else {
   let hostShutdown = false;
   app.on('before-quit', event => {
     quitting = true; membershipIPC?.stop();restoreAudio(); native?.shutdown(); globalShortcut.unregisterAll();
-    const historyClosed = friendsHistory?.close();
+    const historyClosed = friendsStartup?.abort() ?? friendsHistory?.close();
     if (hosting && !hostShutdown) {
       event.preventDefault(); hostShutdown = true;
       void (async () => { await hostCheck.cancel(); while (hosting.starting) await new Promise(resolve => setTimeout(resolve, 100)); await hosting.stop(); await membershipClient?.diagnostics?.close(); })().finally(async () => {

@@ -100,26 +100,27 @@ async function prepareFriendsStartup(stage, construct) {
   }
 }
 
-async function startFriendsBesideCommunity({ ipcMain, construct, registerCommunity, activate }) {
+function beginFriendsBesideCommunity({ ipcMain, construct, registerCommunity, activate }) {
   // Community must be available even while protected Friends initialization awaits OS storage.
   registerCommunity();
   let stage;
-  let candidate;
-  try {
-    stage = createFriendsStartupStage(ipcMain);
-    candidate = await prepareFriendsStartup(stage, () => construct(stage));
-  } catch {
-    await stage?.abort();
-  }
-  if (!candidate) return null;
-  try {
-    stage.commit();
-    activate(candidate);
-    return candidate;
-  } catch {
-    await stage.abort();
-    return null;
-  }
+  const ready = (async () => {
+    let candidate;
+    try {
+      stage = createFriendsStartupStage(ipcMain);
+      candidate = await prepareFriendsStartup(stage, () => construct(stage));
+      if (!candidate) return null;
+      stage.commit();
+      activate(candidate);
+      return candidate;
+    } catch {
+      await stage?.abort();
+      return null;
+    }
+  })();
+  return Object.freeze({ ready, abort: () => stage?.abort() });
 }
 
-module.exports = { createFriendsStartupStage, prepareFriendsStartup, startFriendsBesideCommunity };
+async function startFriendsBesideCommunity(options) { return beginFriendsBesideCommunity(options).ready; }
+
+module.exports = { createFriendsStartupStage, prepareFriendsStartup, beginFriendsBesideCommunity, startFriendsBesideCommunity };
