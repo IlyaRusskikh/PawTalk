@@ -43,8 +43,8 @@ const signalPackages = [
   '@signalapp/types', 'node-gyp-build', 'type-fest', 'zod', 'buffer',
   'semver', 'uuid', 'base64-js', 'ieee754',
 ];
-async function treeDigest(directory) {
-  const entries = [];
+async function treeManifest(directory) {
+  const entries = new Map();
   async function visit(relative) {
     const children = (await readdir(path.join(directory, relative))).sort();
     for (const child of children) {
@@ -55,13 +55,13 @@ async function treeDigest(directory) {
       if (type.isDirectory()) await visit(name);
       else {
         assert.ok(type.isFile(), `${file} must be a regular file`);
-        entries.push([name.replaceAll('\\', '/'), await digest(file)]);
+        entries.set(name.replaceAll('\\', '/'), await digest(file));
       }
     }
   }
   await visit('');
-  assert.ok(entries.length > 0);
-  return createHash('sha256').update(JSON.stringify(entries)).digest('hex');
+  assert.ok(entries.size > 0);
+  return entries;
 }
 const hashes = {};
 for (const name of Object.keys(native)) {
@@ -74,8 +74,19 @@ const signalRoot = path.join(resources, 'friends-signal/node_modules');
 for (const name of signalPackages) {
   const original = path.join(root, 'node_modules', name);
   const packaged = path.join(signalRoot, name);
-  assert.equal(await treeDigest(packaged), await treeDigest(original),
-    `${name} QA package differs from the installed development dependency`);
+  const sourceFiles = await treeManifest(original);
+  const copiedFiles = await treeManifest(packaged);
+  // electron-builder excludes development-only declarations and documentation
+  // while copying extraResources. Verify every copied byte, plus the complete
+  // executable/runtime subset of the pinned development dependency.
+  for (const [file, hash] of copiedFiles) {
+    assert.equal(hash, sourceFiles.get(file), `${name}/${file} is not the pinned source byte`);
+  }
+  for (const [file, hash] of sourceFiles) {
+    if (/\.(?:[cm]?js|json|node|wasm|bin)$/i.test(file)) {
+      assert.equal(copiedFiles.get(file), hash, `${name}/${file} is missing from QA runtime`);
+    }
+  }
 }
 const electron = path.join(packageDir, 'PawTalk.exe');
 const probe = `

@@ -142,7 +142,10 @@ func TestWindowsRecoveredCommunityFenceOutlivesItsController(t *testing.T) {
 			}
 			break
 		}
-		if !os.IsNotExist(err) {
+		// The writer publishes the marker with Rename. On NTFS, a reader
+		// racing that rename may briefly get a sharing violation rather than
+		// ENOENT. Keep the existing deadline and verify the PID after reading.
+		if !os.IsNotExist(err) && !errors.Is(err, windows.ERROR_SHARING_VIOLATION) {
 			t.Fatal(err)
 		}
 		select {
