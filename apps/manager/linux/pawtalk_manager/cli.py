@@ -1504,16 +1504,27 @@ def tui_relay_overview(execute, ui, warning_preferences=None):
             if wipe is not None and action == wipe[0]:
                 _, proposal, generation = wipe
                 if ui.approve(label, text(f'tui_relay_{action}_confirm', lang).format(generation=generation[:12])):
-                    ui.run(label, ('relay-authority', 'wipe-confirmed', '--proposal', proposal, '--yes'))
+                    current, _, current_review = _tui_relay_supervisor_read(execute)
+                    if _tui_relay_wipe_action(current_review, current[0], current[1]) == wipe:
+                        ui.run(label, ('relay-authority', 'wipe-confirmed', '--proposal', proposal, '--yes'))
+                    else:
+                        ui.show(label, text('tui_relay_action_changed', lang))
                     selected = 0
                     refresh = True
                 continue
             if intake is not None and action == 'intake_' + intake[0]:
                 if ui.approve(label, text(f'tui_relay_{action}_confirm', lang)):
-                    direction, runtime, head_token = intake
-                    code, _ = execute('relay-intake', direction, '--runtime', runtime, '--head', head_token)
-                    message = f'tui_relay_{action}_applied' if code == 0 else 'tui_relay_intake_unconfirmed'
-                    ui.show(label, text(message, lang))
+                    current, current_observation, _ = _tui_relay_supervisor_read(execute)
+                    still_observed = (_tui_relay_observation_fresh(current_observation) and
+                                      current_observation.get('state', {}).get('appliedMode') in ('running', 'paused-ingress'))
+                    if (current != snapshot or not still_observed or
+                            _tui_relay_intake_action(execute) != intake):
+                        ui.show(label, text('tui_relay_action_changed', lang))
+                    else:
+                        direction, runtime, head_token = intake
+                        code, _ = execute('relay-intake', direction, '--runtime', runtime, '--head', head_token)
+                        message = f'tui_relay_{action}_applied' if code == 0 else 'tui_relay_intake_unconfirmed'
+                        ui.show(label, text(message, lang))
                     selected = 0
                     refresh = True
                 continue

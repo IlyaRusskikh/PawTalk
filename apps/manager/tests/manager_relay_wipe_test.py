@@ -120,3 +120,44 @@ class RelayWipeTests(TestCase):
                     cli.tui_relay_overview(execute, ui)
                     expected = [('relay-authority', 'wipe-confirmed', '--proposal', proposal, '--yes')] if confirm else []
                     self.assertEqual(called, expected)
+
+    def test_tui_refuses_wipe_when_review_changes_after_confirmation(self):
+        proposal = 'a' * 64
+        generation = 'b' * 64
+        for lang in ('ru', 'en'):
+            for change in ('proposal', 'host', 'service'):
+                with (self.subTest(lang=lang, change=change), patch.object(cli, 'WINDOWS', False),
+                      patch.object(cli.sys, 'platform', 'linux')):
+                    status = dict(hostState='checkpoint', supervisorState='inactive', startAllowed=False,
+                                  registerAllowed=False, mailboxReadiness='unverified',
+                                  wipeReview=dict(proposal=proposal, mode='new', generation=generation))
+                    commands, messages, picked = [], [], []
+                    reads = 0
+                    def execute(*command):
+                        nonlocal reads
+                        if command == ('relay-authority', 'status'):
+                            reads += 1
+                            current = dict(status)
+                            if reads == 2:
+                                if change == 'proposal':
+                                    current['wipeReview'] = dict(status['wipeReview'], proposal='c' * 64)
+                                elif change == 'host':
+                                    current['hostState'] = 'unavailable'
+                                else:
+                                    current['supervisorState'] = 'active'
+                            return 0, json.dumps(current)
+                        if command == ('status',):
+                            return 0, '{"installed":false}'
+                        return 1, ''
+                    def choose(_title, items, **_options):
+                        if picked:
+                            return None
+                        picked.append(True)
+                        return items.index(cli.text('tui_relay_wipe', lang))
+                    ui = SimpleNamespace(lang=lang, choose=choose, approve=lambda *_: True,
+                                         run=lambda _, command: commands.append(command),
+                                         show=lambda label, body: messages.append((label, body)))
+                    cli.tui_relay_overview(execute, ui)
+                    self.assertEqual(commands, [])
+                    self.assertEqual(messages, [(cli.text('tui_relay_wipe', lang),
+                                                 cli.text('tui_relay_action_changed', lang))])

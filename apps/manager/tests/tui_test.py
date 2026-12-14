@@ -102,6 +102,44 @@ class TerminalMenuTests(unittest.TestCase):
             self.assertIn(('relay-intake', 'pause', '--runtime', runtime, '--head', head), calls)
             self.assertEqual(messages, [(label, cli.text('tui_relay_intake_pause_applied', lang))])
 
+    def test_relay_intake_rechecks_runtime_and_head_after_confirmation(self):
+        runtime, head = 'd' * 32, 'b' * 64
+        observation = {'observedAtMs': time.time_ns() // 1_000_000, 'metrics': {},
+                       'state': {'desiredMode': 'running', 'appliedMode': 'running',
+                                 'health': 'unknown', 'pressure': 'unknown'}}
+        snapshot = ('checkpoint', 'active', False, False)
+        for lang in ('ru', 'en'):
+            for change in ('host', 'observation', 'head'):
+                with self.subTest(lang=lang, change=change):
+                    selected, messages, commands = [], [], []
+                    reads = 0
+                    def read(_execute):
+                        nonlocal reads
+                        reads += 1
+                        if reads == 2 and change == 'host':
+                            return ('quarantined', 'inactive', False, False), None, None
+                        if reads == 2 and change == 'observation':
+                            return snapshot, None, None
+                        return snapshot, observation, None
+                    def intake(_execute):
+                        return ('pause', runtime, ('c' if change == 'head' and reads == 2 else 'b') * 64)
+                    label = cli.text('tui_relay_intake_pause', lang)
+                    def choose(_title, items, **_options):
+                        if selected:
+                            return None
+                        selected.append(True)
+                        return items.index(label)
+                    ui = SimpleNamespace(lang=lang, choose=choose, approve=lambda *_: True,
+                                         show=lambda title, body: messages.append((title, body)))
+                    with (patch.object(cli, '_tui_relay_supervisor_read', side_effect=read),
+                          patch.object(cli, '_tui_relay_intake_action', side_effect=intake),
+                          patch.object(cli, 'tui_status', return_value='community'),
+                          patch.object(cli, 'tui_relay_archive_actions', return_value={}),
+                          patch.object(cli, 'tui_relay_reset_action', return_value=None)):
+                        cli.tui_relay_overview(lambda *args: commands.append(args) or (0, ''), ui)
+                    self.assertEqual(commands, [])
+                    self.assertEqual(messages, [(label, cli.text('tui_relay_action_changed', lang))])
+
     def test_restore_confirmation_shows_the_rollback_detection_limit(self):
         for lang in ('ru', 'en'):
             with self.subTest(lang=lang):
