@@ -3,9 +3,13 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestWindowsRelayCommunityAuthoritySessionRequiresExactRuntimeAndLivePeer(t *testing.T) {
@@ -67,5 +71,99 @@ func TestWindowsRelayCommunityAuthoritySessionRequiresExactRuntimeAndLivePeer(t 
 	session.clear()
 	if _, err := session.handle(t.Context(), request, func() bool { return true }); err == nil {
 		t.Fatal("cleared session key was reused")
+	}
+}
+
+func TestWindowsRelayCapacityObservationValidatesSCCommandLink(t *testing.T) {
+	binding := windowsRelayWorkerBinding{RelayID: strings.Repeat("a", 64), Generation: strings.Repeat("b", 64)}
+	command := map[string]string{"wireVersion": "1", "commandRevision": "1", "operationID": strings.Repeat("1", 64),
+		"desiredState": "DRAIN", "hostAuthorityID": strings.Repeat("2", 64), "authorityEpoch": strings.Repeat("3", 64),
+		"hostAuthorityHead": strings.Repeat("4", 64), "relayID": binding.RelayID, "relayGeneration": binding.Generation,
+		"capacityRevision": "1", "policyDigest": strings.Repeat("5", 64), "runtimeInstanceID": strings.Repeat("6", 64), "sessionNonce": strings.Repeat("7", 64)}
+	rawCommand, _ := json.Marshal(command)
+	const domain = "pawtalk/relay-capacity/command/v1"
+	frame := binary.BigEndian.AppendUint32(nil, uint32(len(domain)))
+	frame = append(frame, domain...)
+	frame = binary.BigEndian.AppendUint32(frame, uint32(len(rawCommand)))
+	frame = append(frame, rawCommand...)
+	digest := sha256.Sum256(frame)
+	s := map[string]string{"schemaVersion": "1", "hostAuthorityID": command["hostAuthorityID"], "authorityEpoch": command["authorityEpoch"],
+		"relayID": binding.RelayID, "relayGeneration": binding.Generation, "capacityRevision": "1", "policyDigest": command["policyDigest"],
+		"capacityHeadDigest": strings.Repeat("8", 64)}
+	c := map[string]any{"commandRevision": "1", "commandDigest": hex.EncodeToString(digest[:]), "command": command}
+	build := func() []byte {
+		raw, _ := json.Marshal(map[string]any{"f": map[string]string{"revision": "1", "operation": strings.Repeat("9", 64), "digest": strings.Repeat("f", 64)}, "s": s, "c": c})
+		return raw
+	}
+	if !validWindowsRelayCapacityObservation(build(), binding) {
+		t.Fatal("valid S/C observation denied")
+	}
+	s["policyDigest"] = strings.Repeat("0", 64)
+	if validWindowsRelayCapacityObservation(build(), binding) {
+		t.Fatal("divergent S/C accepted")
+	}
+	s["policyDigest"] = command["policyDigest"]
+	c["commandDigest"] = strings.Repeat("0", 64)
+	if validWindowsRelayCapacityObservation(build(), binding) {
+		t.Fatal("false command digest accepted")
+	}
+}
+
+func TestWindowsRelayCapacityObservationMACMatchesServerVector(t *testing.T) {
+	var key [32]byte
+	for i := range key { key[i] = byte(i) }
+	if got := windowsRelayCapacityObservationMAC(key, strings.Repeat("ab",32), []byte("test"));
+		got != "f09dbbe91d1d49f934f9726dc8609ac7f5388b61c5ed1a4b4ed636ac00b5e301" { t.Fatalf("wire MAC %s",got) }
+}
+
+func TestWindowsRelayCommunityCapacityObservationChallengeIsOneUse(t *testing.T) {
+	binding := windowsRelayWorkerBinding{Project: "pawtalk-123456789abc", RelayID: strings.Repeat("a", 64), Generation: strings.Repeat("b", 64), RuntimeID: strings.Repeat("c", 32)}
+	runtimeID := strings.Repeat("d", 64)
+	forwarded := 0
+	session, err := newWindowsRelayCommunityAuthoritySession(runtimeID, binding, "", func(_ context.Context, _ []byte, _ func() bool) ([]byte, error) {
+		forwarded++
+		return nil, errWindowsRelayCommunityAuthority
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.clear()
+	if _, err := session.handle(t.Context(), []byte(`{"operation":"bootstrap","runtimeInstanceID":"`+runtimeID+`"}`), func() bool { return true }); err != nil {
+		t.Fatal(err)
+	}
+	challenge, err := session.handle(t.Context(), []byte(`{"operation":"capacity-challenge"}`), func() bool { return true })
+	var ticket struct {
+		Operation string `json:"operation"`
+		Nonce     string `json:"nonce"`
+		RuntimeID string `json:"runtimeID"`
+	}
+	if err != nil || json.Unmarshal(challenge, &ticket) != nil || ticket.RuntimeID != runtimeID || !windowsRelayLaunchHex(ticket.Nonce, 64) {
+		t.Fatal("no exact challenge")
+	}
+	observation := []byte(`{"f":{"revision":"1","operation":"` + strings.Repeat("e", 64) + `","digest":"` + strings.Repeat("f", 64) + `"},"s":null,"c":null}`)
+	frame := windowsRelayCapacityObservationFrame{Operation: "capacity-observe", Nonce: ticket.Nonce, Observation: observation, MAC: windowsRelayCapacityObservationMAC(session.secret, ticket.Nonce, observation)}
+	request, _ := json.Marshal(frame)
+	if reply, err := session.handle(t.Context(), request, func() bool { return true }); err != nil || !bytes.Contains(reply, []byte("capacity-observed")) {
+		t.Fatalf("valid observation: %q, %v", reply, err)
+	}
+	if !bytes.Equal(session.capacityObserved, observation) || forwarded != 0 {
+		t.Fatal("observation was forwarded or changed")
+	}
+	if _, err := session.handle(t.Context(), request, func() bool { return true }); err == nil {
+		t.Fatal("replayed observation")
+	}
+	newChallenge, err := session.handle(t.Context(), []byte(`{"operation":"capacity-challenge"}`), func() bool { return true })
+	if err != nil || json.Unmarshal(newChallenge, &ticket) != nil {
+		t.Fatal(err)
+	}
+	frame.Nonce = ticket.Nonce
+	frame.MAC = windowsRelayCapacityObservationMAC(session.secret, ticket.Nonce, observation)
+	request, _ = json.Marshal(frame)
+	session.capacityIssued = time.Now().Add(-6 * time.Second)
+	if _, err := session.handle(t.Context(), request, func() bool { return true }); err == nil {
+		t.Fatal("stale challenge")
+	}
+	if _, err := session.handle(t.Context(), []byte(`{"operation":"capacity-challenge","extra":true}`), func() bool { return true }); err == nil || forwarded != 0 {
+		t.Fatal("malformed capacity request reached worker")
 	}
 }

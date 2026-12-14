@@ -3,12 +3,17 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 var errWindowsRelayCommunityAuthority = errors.New("ordinary Community Relay authority session is unavailable")
@@ -16,13 +21,145 @@ var errWindowsRelayCommunityAuthority = errors.New("ordinary Community Relay aut
 // The session key belongs to this exact pinned SCM child and worker lifetime.
 // It is the existing authority transport secret, never the Host witness key.
 type windowsRelayCommunityAuthoritySession struct {
-	mu        sync.Mutex
-	runtimeID string
-	binding   windowsRelayWorkerBinding
-	genesis   string
-	secret    [32]byte
-	issued    bool
-	exchange  func(context.Context, []byte, func() bool) ([]byte, error)
+	mu               sync.Mutex
+	runtimeID        string
+	binding          windowsRelayWorkerBinding
+	genesis          string
+	secret           [32]byte
+	issued           bool
+	capacityNonce    string
+	capacityIssued   time.Time
+	capacityObserved []byte // RAM only; never authorizes OPEN or reset.
+	exchange         func(context.Context, []byte, func() bool) ([]byte, error)
+}
+
+const windowsRelayCapacityObservationDomain = "pawtalk/windows/ordinary-capacity-observation/v1\x00"
+
+func windowsRelayCapacityObservationMAC(secret [32]byte, nonce string, observation []byte) string {
+	mac := hmac.New(sha256.New, secret[:])
+	_, _ = mac.Write([]byte(windowsRelayCapacityObservationDomain))
+	_, _ = mac.Write([]byte(nonce))
+	_, _ = mac.Write([]byte{0})
+	_, _ = mac.Write(observation)
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+type windowsRelayCapacityObservationFrame struct {
+	Operation   string          `json:"operation"`
+	Nonce       string          `json:"nonce"`
+	Observation json.RawMessage `json:"observation"`
+	MAC         string          `json:"mac"`
+}
+
+func validWindowsRelayCapacityObservation(raw []byte, binding windowsRelayWorkerBinding) bool {
+	if len(raw) == 0 || len(raw) > windowsRelayFrameLimit || rejectDuplicateJSON(raw) != nil {
+		return false
+	}
+	fields, err := windowsRelayPlanJSONObject(raw)
+	if err != nil || len(fields) != 3 {
+		return false
+	}
+	for _, key := range []string{"f", "s", "c"} {
+		if len(fields[key]) == 0 {
+			return false
+		}
+	}
+	var f struct {
+		Revision  string `json:"revision"`
+		Operation string `json:"operation"`
+		Digest    string `json:"digest"`
+	}
+	fFields, err := windowsRelayPlanJSONObject(fields["f"])
+	if err != nil || len(fFields) != 3 || json.Unmarshal(fields["f"], &f) != nil ||
+		!windowsRelayLaunchHex(f.Operation, 64) || !windowsRelayLaunchHex(f.Digest, 64) || !validWindowsRelayCapacityDecimal(f.Revision) {
+		return false
+	}
+	sMissing, cMissing := bytes.Equal(fields["s"], []byte("null")), bytes.Equal(fields["c"], []byte("null"))
+	if sMissing != cMissing {
+		return false
+	}
+	if !sMissing {
+		sFields, sErr := windowsRelayPlanJSONObject(fields["s"])
+		cFields, cErr := windowsRelayPlanJSONObject(fields["c"])
+		if sErr != nil || cErr != nil || len(sFields) != 8 || len(cFields) != 3 {
+			return false
+		}
+		var s struct {
+			RelayID         string `json:"relayID"`
+			RelayGeneration string `json:"relayGeneration"`
+		}
+		if json.Unmarshal(fields["s"], &s) != nil || s.RelayID != binding.RelayID || s.RelayGeneration != binding.Generation {
+			return false
+		}
+		for _, key := range []string{"schemaVersion", "hostAuthorityID", "authorityEpoch", "relayID", "relayGeneration", "capacityRevision", "policyDigest", "capacityHeadDigest"} {
+			if len(sFields[key]) == 0 {
+				return false
+			}
+		}
+		for _, key := range []string{"commandRevision", "commandDigest", "command"} {
+			if len(cFields[key]) == 0 {
+				return false
+			}
+		}
+		var projection map[string]string
+		var highWater struct {
+			CommandRevision string          `json:"commandRevision"`
+			CommandDigest   string          `json:"commandDigest"`
+			Command         json.RawMessage `json:"command"`
+		}
+		if json.Unmarshal(fields["s"], &projection) != nil || json.Unmarshal(fields["c"], &highWater) != nil ||
+			projection["schemaVersion"] != "1" || !windowsRelayLaunchHex(highWater.CommandDigest, 64) ||
+			!windowsRelayLaunchHex(projection["hostAuthorityID"], 64) || !windowsRelayLaunchHex(projection["authorityEpoch"], 64) ||
+			!windowsRelayLaunchHex(projection["policyDigest"], 64) || !windowsRelayLaunchHex(projection["capacityHeadDigest"], 64) ||
+			!validWindowsRelayCapacityDecimal(projection["capacityRevision"]) || !validWindowsRelayCapacityDecimal(highWater.CommandRevision) {
+			return false
+		}
+		commandFields, err := windowsRelayPlanJSONObject(highWater.Command)
+		if err != nil || len(commandFields) != 13 {
+			return false
+		}
+		var command map[string]string
+		if json.Unmarshal(highWater.Command, &command) != nil || command["commandRevision"] != highWater.CommandRevision ||
+			command["wireVersion"] != "1" || (command["desiredState"] != "OPEN" && command["desiredState"] != "DRAIN") {
+			return false
+		}
+		for _, key := range []string{"hostAuthorityID", "authorityEpoch", "relayID", "relayGeneration", "capacityRevision", "policyDigest"} {
+			if command[key] != projection[key] {
+				return false
+			}
+		}
+		for _, key := range []string{"operationID", "hostAuthorityHead", "runtimeInstanceID", "sessionNonce"} {
+			if !windowsRelayLaunchHex(command[key], 64) {
+				return false
+			}
+		}
+		if !validWindowsRelayCapacityDecimal(command["capacityRevision"]) {
+			return false
+		}
+		const domain = "pawtalk/relay-capacity/command/v1"
+		frame := binary.BigEndian.AppendUint32(nil, uint32(len(domain)))
+		frame = append(frame, domain...)
+		frame = binary.BigEndian.AppendUint32(frame, uint32(len(highWater.Command)))
+		frame = append(frame, highWater.Command...)
+		digest := sha256.Sum256(frame)
+		if highWater.CommandDigest != hex.EncodeToString(digest[:]) {
+			return false
+		}
+	}
+	return true
+}
+
+func validWindowsRelayCapacityDecimal(value string) bool {
+	if value == "" || value[0] == '0' || len(value) > 16 {
+		return false
+	}
+	for _, char := range value {
+		if char < '0' || char > '9' {
+			return false
+		}
+	}
+	parsed, err := strconv.ParseUint(value, 10, 64)
+	return err == nil && parsed > 0 && parsed <= 1<<53-1
 }
 
 func newWindowsRelayCommunityAuthoritySession(runtimeID string, binding windowsRelayWorkerBinding, genesis string,
@@ -46,6 +183,9 @@ func (session *windowsRelayCommunityAuthoritySession) clear() {
 		session.mu.Lock()
 		defer session.mu.Unlock()
 		clear(session.secret[:])
+		clear(session.capacityObserved)
+		session.capacityObserved = nil
+		session.capacityNonce = ""
 	}
 }
 
@@ -85,6 +225,52 @@ func (session *windowsRelayCommunityAuthoritySession) handle(ctx context.Context
 		return nil, errWindowsRelayCommunityAuthority
 	}
 	if !session.issued {
+		return nil, errWindowsRelayCommunityAuthority
+	}
+	if bytes.Equal(request, []byte(`{"operation":"capacity-challenge"}`)) {
+		var nonce [32]byte
+		if _, err := rand.Read(nonce[:]); err != nil || nonce == [32]byte{} {
+			return nil, errWindowsRelayCommunityAuthority
+		}
+		session.capacityNonce = hex.EncodeToString(nonce[:])
+		session.capacityIssued = time.Now()
+		clear(session.capacityObserved)
+		session.capacityObserved = nil
+		if !live() || ctx.Err() != nil {
+			session.capacityNonce = ""
+			return nil, errWindowsRelayCommunityAuthority
+		}
+		return json.Marshal(struct {
+			Operation string `json:"operation"`
+			Nonce     string `json:"nonce"`
+			RuntimeID string `json:"runtimeID"`
+		}{"capacity-challenge", session.capacityNonce, session.runtimeID})
+	}
+	var frame windowsRelayCapacityObservationFrame
+	if len(request) <= windowsRelayFrameLimit && rejectDuplicateJSON(request) == nil && json.Unmarshal(request, &frame) == nil && frame.Operation == "capacity-observe" {
+		canonical, _ := json.Marshal(frame)
+		if !bytes.Equal(canonical, request) || session.capacityNonce == "" || frame.Nonce != session.capacityNonce ||
+			time.Since(session.capacityIssued) < 0 || time.Since(session.capacityIssued) > 5*time.Second ||
+			!live() {
+			return nil, errWindowsRelayCommunityAuthority
+		}
+		// Consume before checking the payload: no second candidate may use the
+		// same challenge after a malformed or foreign observation.
+		session.capacityNonce = ""
+		if !validWindowsRelayCapacityObservation(frame.Observation, session.binding) ||
+			!hmac.Equal([]byte(frame.MAC), []byte(windowsRelayCapacityObservationMAC(session.secret, frame.Nonce, frame.Observation))) {
+			return nil, errWindowsRelayCommunityAuthority
+		}
+		if !live() {
+			return nil, errWindowsRelayCommunityAuthority
+		}
+		session.capacityObserved = bytes.Clone(frame.Observation)
+		return json.Marshal(struct {
+			Operation string `json:"operation"`
+			Nonce     string `json:"nonce"`
+		}{"capacity-observed", frame.Nonce})
+	}
+	if bytes.Contains(request, []byte("capacity-")) {
 		return nil, errWindowsRelayCommunityAuthority
 	}
 	return session.exchange(ctx, request, live)

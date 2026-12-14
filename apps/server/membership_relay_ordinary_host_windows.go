@@ -3,13 +3,19 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"log"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
+
+	"pawtalk/server/internal/relaypolicy"
 )
 
 type relayWindowsOrdinaryAuthoritySession struct {
@@ -96,6 +102,114 @@ func (session *relayWindowsOrdinaryAuthoritySession) observe(ctx context.Context
 	return session.exchange(ctx, "observe", request)
 }
 
+const relayWindowsCapacityObservationDomain = "pawtalk/windows/ordinary-capacity-observation/v1\x00"
+
+func relayWindowsCapacityObservationMAC(secret [32]byte, nonce string, observation []byte) string {
+	mac := hmac.New(sha256.New, secret[:])
+	_, _ = mac.Write([]byte(relayWindowsCapacityObservationDomain))
+	_, _ = mac.Write([]byte(nonce))
+	_, _ = mac.Write([]byte{0})
+	_, _ = mac.Write(observation)
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+// readRelayWindowsCapacityObservation reads F and S/C in one read-only SQLite
+// transaction. Missing S/C remains explicit and never authorizes genesis.
+func readRelayWindowsCapacityObservation(ctx context.Context, store *membershipStore, binding relayHostBinding) ([]byte, error) {
+	if ctx == nil || ctx.Err() != nil || store == nil || store.db == nil || !binding.valid() {
+		return nil, errRelayHostObservationDenied
+	}
+	scope := relaypolicy.FriendCodeScope{RelayID: binding.RelayID, GenerationID: binding.Generation}
+	tx, err := store.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, errRelayHostObservationDenied
+	}
+	defer tx.Rollback()
+	authority := relayAuthorityDatabase{db: store.db, scope: scope, maxRows: relayStartupMaxAuthorityRows}
+	f, err := authority.current(ctx, tx)
+	if err != nil || !f.valid() {
+		return nil, errRelayHostObservationDenied
+	}
+	stored, exists, err := readRelayCapacityProjectionTx(ctx, tx)
+	if err != nil {
+		return nil, errRelayHostObservationDenied
+	}
+	var s, c any
+	if exists {
+		projection, err := decodeRelayCapacityProjection(stored.projection)
+		command, commandErr := decodeRelayCapacityCommand(stored.command)
+		if err != nil || commandErr != nil || command.digest != stored.digest || command.revision != stored.revision ||
+			relayCapacityString(projection, "relayID") != binding.RelayID ||
+			relayCapacityString(projection, "relayGeneration") != binding.Generation {
+			return nil, errRelayHostObservationDenied
+		}
+		s = projection
+		c = map[string]any{"commandRevision": strconv.FormatUint(stored.revision, 10), "commandDigest": stored.digest, "command": command.record}
+	}
+	if tx.Commit() != nil {
+		return nil, errRelayHostObservationDenied
+	}
+	observation, err := json.Marshal(struct {
+		F any `json:"f"`
+		S any `json:"s"`
+		C any `json:"c"`
+	}{
+		map[string]any{"revision": strconv.FormatInt(f.Revision, 10), "operation": f.Operation, "digest": f.Digest}, s, c})
+	if err != nil || len(observation) > relayWindowsFrameLimit-512 {
+		return nil, errRelayHostObservationDenied
+	}
+	return observation, nil
+}
+
+// observeCapacity submits a one-use Host challenge and the exact database
+// snapshot. Its receipt is diagnostic only; it cannot be used for OPEN/reset.
+func (session *relayWindowsOrdinaryAuthoritySession) observeCapacity(ctx context.Context, store *membershipStore) error {
+	if session == nil || session.client == nil || session.secret == [32]byte{} || !session.binding.valid() {
+		return errRelayHostObservationDenied
+	}
+	challenge, err := session.client.exchangeFrame(ctx, []byte(`{"operation":"capacity-challenge"}`))
+	var ticket struct {
+		Operation string `json:"operation"`
+		Nonce     string `json:"nonce"`
+		RuntimeID string `json:"runtimeID"`
+	}
+	if err != nil || json.Unmarshal(challenge, &ticket) != nil || ticket.Operation != "capacity-challenge" ||
+		ticket.RuntimeID != session.client.discovery.runtimeID || !validHexID(ticket.Nonce, 64) {
+		return errRelayHostObservationDenied
+	}
+	canonical, _ := json.Marshal(ticket)
+	if !bytes.Equal(canonical, challenge) {
+		return errRelayHostObservationDenied
+	}
+	observation, err := readRelayWindowsCapacityObservation(ctx, store, session.binding)
+	if err != nil {
+		return err
+	}
+	request, err := json.Marshal(struct {
+		Operation   string          `json:"operation"`
+		Nonce       string          `json:"nonce"`
+		Observation json.RawMessage `json:"observation"`
+		MAC         string          `json:"mac"`
+	}{
+		"capacity-observe", ticket.Nonce, observation, relayWindowsCapacityObservationMAC(session.secret, ticket.Nonce, observation)})
+	if err != nil || len(request) > relayWindowsFrameLimit {
+		return errRelayHostObservationDenied
+	}
+	reply, err := session.client.exchangeFrame(ctx, request)
+	var receipt struct {
+		Operation string `json:"operation"`
+		Nonce     string `json:"nonce"`
+	}
+	if err != nil || json.Unmarshal(reply, &receipt) != nil || receipt.Operation != "capacity-observed" || receipt.Nonce != ticket.Nonce {
+		return errRelayHostObservationDenied
+	}
+	canonical, _ = json.Marshal(receipt)
+	if !bytes.Equal(canonical, reply) {
+		return errRelayHostObservationDenied
+	}
+	return nil
+}
+
 func (session *relayWindowsOrdinaryAuthoritySession) exchange(ctx context.Context, operation string, request any) (relayHostObservationResponse, error) {
 	if session == nil || session.client == nil || !session.binding.valid() || session.secret == [32]byte{} {
 		return relayHostObservationResponse{}, errRelayHostObservationDenied
@@ -143,6 +257,9 @@ func startWindowsOrdinaryRelayAuthorityObservation(ctx context.Context, store *m
 			if err == nil {
 				err = verifyRelayStartupAuthority(checkCtx, store, session.binding, session.secret,
 					time.Now, session.observe)
+				if err == nil {
+					err = session.observeCapacity(checkCtx, store)
+				}
 				session.close()
 			}
 			if err == nil {
