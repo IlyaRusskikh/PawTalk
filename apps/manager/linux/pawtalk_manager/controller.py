@@ -703,6 +703,7 @@ class RelayRecoveryAuthority:
 
     def _lineage_available(self):
         if WINDOWS:
+            self._require_legacy_windows_floor_writer()
             return False
         if self.lineage is None:
             marker = self.directory / 'relay-authority-witness-required'
@@ -711,6 +712,23 @@ class RelayRecoveryAuthority:
                 raise ValueError('Relay authority witness requires the qualified Manager package')
             return False
         return self.lineage.required()
+
+    def _require_legacy_windows_floor_writer(self):
+        # A native floor witness is an irreversible writer boundary for this
+        # installation. The Python writer cannot validate or advance it. This
+        # guard protects the current Manager; the installed compatibility
+        # fence must separately exclude older Manager binaries.
+        if WINDOWS:
+            witness = self.directory / 'relay-floor-lineage.journal'
+            try:
+                witness.lstat()
+            except FileNotFoundError:
+                return
+            raise ValueError('Windows Relay floor requires native Host authority')
+
+    def _save_floor(self, record):
+        self._require_legacy_windows_floor_writer()
+        save(self.path, record)
 
     def _lineage_check(self, record, *, allow_edge_ahead=False):
         if self._lineage_available():
@@ -795,6 +813,7 @@ class RelayRecoveryAuthority:
         return installed
 
     def _provision_locked(self, installed, generation, minimum_protocol, initial, *, allow_genesis=False, relay_id=None):
+        self._require_legacy_windows_floor_writer()
         record = {
             'schema': 2, 'project': installed['project'], 'minimumProtocol': minimum_protocol,
             'authority': {'generation': generation, 'committed': initial, 'pending': None},
@@ -812,7 +831,7 @@ class RelayRecoveryAuthority:
             self.lineage.initialize_new(record)
         else:
             self._lineage_available()
-        save(self.path, record)
+        self._save_floor(record)
         return record['authority']
 
     def snapshot(self, project, generation):
@@ -829,7 +848,7 @@ class RelayRecoveryAuthority:
         authority['quarantined'] = True
         # A new restore makes any earlier payload-isolation evidence stale.
         authority.pop('reset', None)
-        save(self.path, record)
+        self._save_floor(record)
 
     def stage_reset(self, project, previous_relay_id, previous_generation, relay_id, generation, head, require_isolation):
         """Stage a new scope if the trusted verifier returns None; any exception denies."""
@@ -850,7 +869,7 @@ class RelayRecoveryAuthority:
             if require_isolation() is not None:
                 raise ValueError('Relay reset isolation verifier did not explicitly succeed')
             authority['reset'] = intent
-            save(self.path, record)
+            self._save_floor(record)
             return intent
 
     def prepare(self, project, generation, current_head, proposed_head):
@@ -876,7 +895,7 @@ class RelayRecoveryAuthority:
         authority['pending'] = proposed
         if require_live is not None:
             require_live()
-        save(self.path, record)
+        self._save_floor(record)
         return authority
 
     def finalize(self, project, generation, observed_head):
@@ -902,7 +921,7 @@ class RelayRecoveryAuthority:
         if require_live is not None:
             require_live()
         self._lineage_commit(before, record, 'ADVANCE')
-        save(self.path, record)
+        self._save_floor(record)
         return authority
 
     def observe_runtime(self, binding, request, secret, now_ms, *, _connection_deadline=None, _require_live=None):
@@ -952,7 +971,7 @@ class RelayRecoveryAuthority:
             if _require_live is not None:
                 _require_live()
             del authority['genesisAvailable']
-            save(self.path, record)
+            self._save_floor(record)
             mac = _relay_host_mac(secret, _GENESIS_RESPONSE_DOMAIN, fields)
             if _require_live is not None:
                 _require_live()
@@ -1014,7 +1033,7 @@ class RelayRecoveryAuthority:
                 before = json.loads(json.dumps(record))
                 record['authority'] = {'relayId': relay_id, 'generation': generation, 'committed': head, 'pending': None}
                 self._lineage_commit(before, record, 'RESET')
-            save(self.path, record)
+            self._save_floor(record)
             mac = _relay_host_mac(secret, _RESET_RESPONSE_DOMAIN, fields)
             if _require_live is not None:
                 _require_live()
@@ -1205,7 +1224,7 @@ class RelayRecoveryAuthority:
                     authority['pending'] = successor
                     if require_live is not None:
                         require_live()
-                    save(self.path, record)
+                    self._save_floor(record)
                 status = 'prepared'
             else:
                 if (state['generation'] != generation or state['head'] != predecessor
@@ -1219,7 +1238,7 @@ class RelayRecoveryAuthority:
                     if require_live is not None:
                         require_live()
                     self._lineage_commit(before, record, 'ADVANCE')
-                    save(self.path, record)
+                    self._save_floor(record)
                 elif authority['committed'] != successor or authority['pending'] is not None:
                     raise ValueError('Relay deny policy Host successor is not committed')
                 status = 'finalized'

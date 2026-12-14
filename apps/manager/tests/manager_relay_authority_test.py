@@ -114,6 +114,31 @@ class RelayRecoveryAuthorityTests(unittest.TestCase):
     def provision(self):
         return self.authority.provision(self.generation, 2, self.first)
 
+    def test_windows_native_floor_witness_blocks_python_writer(self):
+        # A current Manager must not bypass a retained native lineage. Older
+        # installed Managers still require a separate compatibility fence.
+        self.authority.lineage = None
+        with patch.object(controller, 'WINDOWS', True):
+            self.provision()
+            before = self.authority.path.read_bytes()
+            witness = self.manager.directory / 'relay-floor-lineage.journal'
+            witness.write_bytes(b'partial or complete native lineage')
+            with self.assertRaisesRegex(ValueError, 'native Host authority'):
+                self.authority.prepare(self.project, self.generation, self.first, self.next)
+            with self.assertRaisesRegex(ValueError, 'native Host authority'):
+                self.authority._quarantine_restore_locked()
+            self.assertEqual(self.authority.path.read_bytes(), before)
+
+    def test_windows_native_floor_witness_blocks_legacy_provision_before_marker(self):
+        self.authority.lineage = None
+        witness = self.manager.directory / 'relay-floor-lineage.journal'
+        witness.write_bytes(b'partial or complete native lineage')
+        with patch.object(controller, 'WINDOWS', True):
+            with self.assertRaisesRegex(ValueError, 'native Host authority'):
+                self.provision()
+        self.assertFalse(self.authority.path.exists())
+        self.assertFalse((self.manager.directory / release.RELAY_PROVISIONED_FILE).exists())
+
     def snapshot(self):
         return self.authority.snapshot(self.project, self.generation)
 
