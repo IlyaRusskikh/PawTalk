@@ -123,12 +123,27 @@ async function verifyInstalled(packageDir, expected) {
   }
   verifiedAsarDigests.add(asarDigest);
 }
-function install(expected, packageDir, work) {
-  const result = spawnSync(expected.installer, ['/S', `/D=${packageDir}`], {
-    cwd: work, windowsHide: true, encoding: 'utf8', timeout: 120_000, maxBuffer: 1024 * 1024,
+async function install(expected, packageDir, work) {
+  // NSIS can start a previous uninstaller during an in-place transition.
+  // Do not let a synchronous captured pipe consume unbounded parent memory.
+  const child = spawn(expected.installer, ['/S', `/D=${packageDir}`], {
+    cwd: work, windowsHide: true, stdio: 'ignore',
   });
-  if (result.error) throw result.error;
-  assert.equal(result.status, 0, `NSIS installation failed: ${result.stderr}`);
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    child.kill();
+  }, 120_000);
+  try {
+    const exitCode = await new Promise((resolve, reject) => {
+      child.once('error', reject);
+      child.once('close', resolve);
+    });
+    assert.equal(timedOut, false, 'NSIS installation timed out during an installed transition');
+    assert.equal(exitCode, 0, `NSIS installation failed with exit code ${exitCode}`);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 const rootFile = profile => path.join(profile, 'credentials', sha(Buffer.from('pawtalk:friends:root:v1')) + '.secret');
 const markerFile = (profile, id) => path.join(profile, 'credentials',
@@ -311,7 +326,7 @@ const directProfile = path.join(work, 'direct-profile');
 try {
   // Both cycles use one actual NSIS target, exercising install over install.
   stage('legacy-install');
-  install(old, installation, work); await verifyInstalled(installation, old);
+  await install(old, installation, work); stage('legacy-installed'); await verifyInstalled(installation, old);
   stage('legacy-create');
   const legacy = await launch(installation, legacyProfile, 'create', null, false);
   assert.equal(legacy.identity.ok, true); assert.deepEqual(legacy.operations, { community: true, storage: true });
@@ -320,7 +335,7 @@ try {
   const legacyStorage = await readFile(storageFile(legacyProfile, legacy.identity.id));
   assert.equal(kind(legacyRoot), 'legacy'); assert.equal(kind(legacyStorage), 'legacy');
   stage('direct-upgrade');
-  install(current, installation, work); await verifyInstalled(installation, current);
+  await install(current, installation, work); stage('direct-installed'); await verifyInstalled(installation, current);
   stage('legacy-read-on-direct');
   const upgraded = await launch(installation, legacyProfile, 'read', legacy.identity.id, true);
   assert.equal(upgraded.identity.ok, true); assert.deepEqual(upgraded.operations, { community: true, storage: true });
@@ -338,7 +353,7 @@ try {
   const directMarker = await readFile(markerFile(directProfile, direct.identity.id));
   assert.equal(kind(directMarker), 'direct');
   stage('legacy-downgrade');
-  install(old, installation, work); await verifyInstalled(installation, old);
+  await install(old, installation, work); stage('legacy-reinstalled'); await verifyInstalled(installation, old);
   stage('legacy-read-on-legacy');
   const oldLegacy = await launch(installation, legacyProfile, 'read', legacy.identity.id, false);
   assert.equal(oldLegacy.identity.ok, true); assert.deepEqual(oldLegacy.operations, { community: true, storage: true });
@@ -358,7 +373,7 @@ try {
   assert.deepEqual(await readFile(communityFile(directProfile)), directCommunity);
   assert.equal(await shaFile(databaseFile(directProfile, direct.identity.id)), directDb);
   stage('direct-reinstall');
-  install(current, installation, work); await verifyInstalled(installation, current);
+  await install(current, installation, work); stage('direct-reinstalled'); await verifyInstalled(installation, current);
   stage('direct-reopen');
   const reopened = await launch(installation, directProfile, 'read', direct.identity.id, true);
   assert.equal(reopened.identity.ok, true); assert.deepEqual(reopened.operations, { community: true, storage: true });
