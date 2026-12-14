@@ -4,7 +4,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
 import path from 'node:path';
-import { extractFile, listPackage } from '@electron/asar';
+import { extractFile, listPackage, statFile } from '@electron/asar';
 import { requireInstalledMainForeground } from './friends-stock-main-foreground.mjs';
 
 // EAR-14 installed NSIS acceptance. Deliberately opt-in: the two fixture
@@ -100,6 +100,7 @@ const stage = name => {
 };
 async function verifyInstalled(packageDir, expected) {
   for (const [relative, digest] of Object.entries(expected.installedFiles)) {
+    stage(`hash-${expected.direct ? 'direct' : 'legacy'}-${relative.replaceAll('/', '-')}`);
     assert.equal(await shaFile(safeInstallFile(packageDir, relative)), digest,
       `Installed ${relative} differs from pinned ${expected.direct ? 'new' : 'old'} fixture`);
   }
@@ -110,15 +111,20 @@ async function verifyInstalled(packageDir, expected) {
   const asarDigest = expected.installedFiles['resources/app.asar'];
   if (verifiedAsarDigests.has(asarDigest)) return;
   const archive = path.join(packageDir, 'resources/app.asar');
+  stage(`asar-list-${expected.direct ? 'direct' : 'legacy'}`);
   const entries = listPackage(archive);
   for (const name of [...sourceFiles, ...(expected.direct
     ? ['friends-protection.cjs', 'paw-lock-profile-migration.cjs'] : [])]) {
+    stage(`asar-source-${expected.direct ? 'direct' : 'legacy'}-${name}`);
     const relative = `apps/client/windows/electron/${name}`;
     const matches = entries.filter(entry => entry.replace(/^[\\/]/, '').replaceAll('\\', '/') === relative);
     assert.equal(matches.length, 1, `Missing/duplicate ${relative} in installed ASAR`);
+    const entry = matches[0].replace(/^[\\/]/, '');
+    const info = statFile(archive, entry);
+    assert.ok(info.size > 0 && info.size <= 1024 * 1024, `Oversized installed ASAR source ${relative}`);
     const source = execFileSync('git', ['show', `${expected.sourceHead}:${relative}`],
       { cwd: root, maxBuffer: 2 * 1024 * 1024 });
-    assert.deepEqual(extractFile(archive, matches[0].replace(/^[\\/]/, '')), source,
+    assert.deepEqual(extractFile(archive, entry), source,
       `Installed ${relative} differs from source revision`);
   }
   verifiedAsarDigests.add(asarDigest);
