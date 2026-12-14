@@ -38,6 +38,7 @@
     "review:server": "node tooling/dev/review-server.mjs"
   },
   "dependencies": {
+    "@signalapp/libsignal-client": "0.108.7",
     "@shiguredo/rnnoise-wasm": "2025.1.5",
     "@silentbot1/nat-api": "0.4.9",
     "livekit-client": "2.23.0",
@@ -45,7 +46,6 @@
     "react-dom": "19.3.1"
   },
   "devDependencies": {
-    "@signalapp/libsignal-client": "0.108.7",
     "@types/node": "26.6.6",
     "@types/react": "19.3.0",
     "@types/react-dom": "19.3.0",

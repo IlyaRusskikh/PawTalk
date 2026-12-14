@@ -52,7 +52,21 @@ test('external activation failure still allows Main to acquire native focus late
     activateWindow: async () => { throw new Error('Windows denied activation'); },
     pause: async () => {},
   });
-  assert.equal(polls, 9);
+  assert.equal(polls, 11);
+});
+
+test('a transient foreground observation after a native modal is not accepted', async () => {
+  const observations = [true, false, true, true, true];
+  let polls = 0;
+  await requireInstalledMainForeground({
+    bringToFront: async () => {},
+    focusDocument: async () => {},
+    documentFocused: async () => true,
+    windowActive: async () => { polls++; return observations.shift() ?? false; },
+    activateWindow: async () => {},
+    pause: async () => {},
+  });
+  assert.equal(polls, 5);
 });
 
 test('failed external activation remains diagnostic if Main never gains focus', async () => {

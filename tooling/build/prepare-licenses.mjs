@@ -35,6 +35,22 @@ export async function prepareRuntimeLicenses(projectRoot) {
   }
   for (const [dir, entry] of Object.entries(lock.packages).sort(([a], [b]) => a.localeCompare(b, 'en'))) {
     if (!dir || entry.link || !dir.startsWith('node_modules/') || entry.dev || entry.devOptional) continue;
+    // The pinned libsignal platform packages are mutually exclusive npm
+    // optionals. Emit the same reviewed grant on every build host so the
+    // checked-in license archive does not depend on Windows/Linux/macOS.
+    if (/^node_modules\/@signalapp\/libsignal-client-(?:darwin|linux|win32)$/u.test(dir)) {
+      const name = dir.slice('node_modules/'.length);
+      const basename = name.slice('@signalapp/'.length);
+      if (!entry.optional || entry.version !== '0.108.7' || entry.license !== 'AGPL-3.0-only' ||
+          entry.resolved !== `https://registry.npmjs.org/@signalapp/${basename}/-/${basename}-0.108.7.tgz`) {
+        throw new Error(`Review optional libsignal platform package: ${dir}`);
+      }
+      const supplement = await readFile(path.join(projectRoot, 'licenses/signalapp__libsignal-client.txt'), 'utf8');
+      if (!supplement.length) throw new Error('Empty libsignal license supplement');
+      const supplementHash = createHash('sha256').update(supplement).digest('hex');
+      parts.push(`\n${'='.repeat(72)}\n${name} ${entry.version}\nLicense: ${entry.license}\nSource: https://github.com/signalapp/libsignal\nOptional platform package; installed only on its matching OS.\nLicense text: licenses/signalapp__libsignal-client.txt (SHA-256 ${supplementHash})`);
+      continue;
+    }
     const folder = path.join(projectRoot, dir);
     const pkg = JSON.parse(await readFile(path.join(folder, 'package.json'), 'utf8'));
     if (pkg.version !== entry.version) throw new Error(`Run npm ci: ${dir} differs from lockfile`);

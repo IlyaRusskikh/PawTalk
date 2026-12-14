@@ -126,6 +126,9 @@ Invoke-Captured dumpbin.exe @('/dependents', $binary) (Join-Path $evidence 'rebu
 $rebuiltHash = (Get-FileHash -LiteralPath $binary -Algorithm SHA256).Hash.ToLowerInvariant()
 $result = [ordered]@{
   scope = 'independent Windows libsignal-node source/link experiment'
+  githubRunId = $env:GITHUB_RUN_ID
+  githubRunAttempt = $env:GITHUB_RUN_ATTEMPT
+  githubHeadSha = $env:GITHUB_SHA
   sourceCommit = '68ba4f58a6c41553ac31c955d34d961b181e062b'
   sourceArchiveSha256 = $archiveHash
   cargoLockSha256 = $lockHash

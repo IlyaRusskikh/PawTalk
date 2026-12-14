@@ -16,6 +16,8 @@ const config={
   "files": [
     "apps/client/windows/dist/**/*",
     "apps/client/windows/electron/**/*",
+    "!node_modules/@signalapp/**/*",
+    "!**/node_modules/@signalapp/**/*",
     "apps/server/internal/access/catalog.json",
     "shared/**/*",
     "package.json",
@@ -75,4 +77,6 @@ const config={
   }
 };
 config.extraMetadata.version=require('./package.json').version;
-module.exports=require('./scripts/friends-native-packaging.cjs').assertOrdinaryFriendsDisabled(config);
+module.exports=require('./scripts/friends-native-packaging.cjs').withPreparedFriendsNative(config, {
+  root: require('node:path').resolve(__dirname, '../../..'),
+});

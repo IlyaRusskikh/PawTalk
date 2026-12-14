@@ -67,6 +67,31 @@ test('dev-only package and its platform-only dependencies do not enter runtime n
   assert.doesNotMatch(output, /libsignal|signalapp/i);
 });
 
+test('runtime libsignal platform notices are deterministic across build hosts', async t => {
+  const { root } = await fixture(t);
+  const lockPath = path.join(root, 'package-lock.json');
+  const lock = JSON.parse(await readFile(lockPath, 'utf8'));
+  for (const platform of ['darwin', 'linux', 'win32']) {
+    const name = `libsignal-client-${platform}`;
+    lock.packages[`node_modules/@signalapp/${name}`] = {
+      version: '0.108.7', license: 'AGPL-3.0-only', optional: true, os: [platform],
+      resolved: `https://registry.npmjs.org/@signalapp/${name}/-/${name}-0.108.7.tgz`,
+    };
+  }
+  await writeFile(lockPath, JSON.stringify(lock));
+  const withoutOptionalInstall = await prepareRuntimeLicenses(root);
+  for (const platform of ['darwin', 'linux', 'win32']) {
+    assert.match(withoutOptionalInstall, new RegExp(`@signalapp/libsignal-client-${platform} 0\\.108\\.7`));
+  }
+  const installed = path.join(root, 'node_modules/@signalapp/libsignal-client-win32');
+  await mkdir(installed, { recursive: true });
+  await writeFile(path.join(installed, 'package.json'), '{}');
+  assert.equal(await prepareRuntimeLicenses(root), withoutOptionalInstall);
+  lock.packages['node_modules/@signalapp/libsignal-client-win32'].version = '0.108.8';
+  await writeFile(lockPath, JSON.stringify(lock));
+  await assert.rejects(prepareRuntimeLicenses(root), /Review optional libsignal platform package/);
+});
+
 test('rejects a stale dev-only QA acknowledgment copy or mismatched installed version', async t => {
   const { root } = await fixture(t, { dev: true });
   await writeFile(path.join(root, 'licenses/libsignal-client-acknowledgments.md'), 'stale notice');

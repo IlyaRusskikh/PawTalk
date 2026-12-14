@@ -117,6 +117,23 @@ test('Signal link experiment is an isolated manual Client step in the registered
     step.name === 'Qualify isolated installed Friends QA Client with MSVC modules'));
   assert.match(restore.run, /Saved published npm Signal prebuild is damaged/u);
   assert.match(restore.run, /Published npm Signal prebuild was not restored/u);
+  const ordinaryIndex = steps.findIndex(step =>
+    step.name === 'Qualify source-built Friends natives in the ordinary installer');
+  assert.ok(ordinaryIndex > steps.findIndex(step =>
+    step.name === 'Qualify isolated installed Friends QA Client with MSVC modules'));
+  assert.ok(ordinaryIndex < steps.findIndex(step => step.name === 'Prepare release files'));
+  const ordinary = steps[ordinaryIndex];
+  assert.equal(ordinary.if, guard);
+  assert.equal(ordinary.env.PAWTALK_FRIENDS_PRODUCTION_STAGE, 'prepared-source-native');
+  assert.match(ordinary.run, /prepare-friends-production-stage\.mjs/u);
+  assert.match(ordinary.run, /electron-builder\.cjs --win nsis --x64 --publish never/u);
+  assert.match(ordinary.run, /packaged-smoke\.mjs/u);
+  assert.match(ordinary.run, /verify-friends-production-installer\.mjs/u);
+  const ordinaryEvidence = steps.find(step =>
+    step.name === 'Preserve source-built ordinary installer composition evidence');
+  assert.equal(ordinaryEvidence.if, `always() && ${guard}`);
+  assert.equal(ordinaryEvidence.with.name, 'friends-ordinary-native-composition-evidence');
+  assert.match(ordinaryEvidence.with.path, /friends-native-receipt\.json/u);
 });
 
 test('EAR-23 stock Linux Compose recovery is an explicit Manager manual opt-in', () => {

@@ -25,19 +25,20 @@ Go/LiveKit notices separately from the desktop Client.
 - Transitive JavaScript components retain their licenses and notices in the
   packaged dependency tree. The frontend notices are also in `licenses/npm-runtime.txt`.
 
-## Friends encrypted messaging candidates (QA only)
+## Friends encrypted messaging candidates
 
-Production inclusion of the Friends cryptographic components remains on HOLD
-pending exact native dependency, corresponding-source and installed-client
-qualification. The current root lock keeps `@signalapp/libsignal-client` 0.108.7
-in `devDependencies`, so ordinary Client builds do not ship its native prebuild.
-Its matching Windows QA package is `@signalapp/libsignal-client-win32` 0.108.7;
+Friends activation remains on HOLD pending exact native dependency,
+corresponding-source and installed-client qualification. The root lock now
+classifies `@signalapp/libsignal-client` 0.108.7 as a runtime dependency so its
+notices enter `licenses/npm-runtime.txt`. The default Client package still omits
+Friends native resources unless a same-run source-qualified stage is selected;
+it never activates Friends merely because those assets are present.
+Its matching Windows package is `@signalapp/libsignal-client-win32` 0.108.7;
 both packages declare AGPL-3.0-only. The upstream license text from the exact
 [`v0.108.7` source commit](https://github.com/signalapp/libsignal/tree/68ba4f58a6c41553ac31c955d34d961b181e062b)
-is in `licenses/signalapp__libsignal-client.txt`. A byte-exact QA copy of its
+is in `licenses/signalapp__libsignal-client.txt`. A byte-exact copy of its
 `dist/acknowledgments.md` is retained in
-`licenses/libsignal-client-acknowledgments.md`. As a dev-only dependency,
-libsignal does not appear in the generated production `licenses/npm-runtime.txt`.
+`licenses/libsignal-client-acknowledgments.md`.
 These acknowledgments cover more than the native components linked into one
 platform build and are not a link-time SBOM.
 
@@ -67,10 +68,11 @@ Its PE table imports eight Windows system DLLs and has no delay imports.
 This establishes an upstream build provenance claim, but not independent
 reproducibility or the full set of statically linked native dependencies.
 
-Before distribution of a Friends binary, the release check must establish the
-native dependencies and applicable notices for the exact shipped prebuild and
-storage addon, and provide corresponding source and build instructions for
-those bytes. The source tags and npm lock alone do not prove that check.
+Before distribution of any Friends native binary, the release check must establish
+the native dependencies and applicable notices for the exact shipped Signal and
+storage addons, and provide corresponding source and build instructions for
+those bytes. The source tags, npm lock and dormant staging receipt alone do not
+prove that check.
 
 ## RNNoise audio processing
 

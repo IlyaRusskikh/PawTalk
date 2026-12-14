@@ -3,7 +3,8 @@
 // unchanged electron-builder.cjs and do not activate Friends native storage.
 if (process.env.GITHUB_ACTIONS !== 'true' || process.env.CI !== 'true' ||
     process.env.GITHUB_EVENT_NAME !== 'workflow_dispatch' ||
-    process.env.PAWTALK_FRIENDS_STOCK_QA !== 'qualified-native-candidate') {
+    process.env.PAWTALK_FRIENDS_STOCK_QA !== 'qualified-native-candidate' ||
+    process.env.PAWTALK_FRIENDS_PRODUCTION_STAGE !== undefined) {
   throw new Error('Friends stock candidate requires the hosted manual qualification job');
 }
 

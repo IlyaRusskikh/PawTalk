@@ -27,7 +27,7 @@ test('ordinary Client package excludes unqualified Friends native resources', ()
     assert.ok(!stock.extraResources.some(resource => resource.to === name), name);
   }
   assert.ok(!stock.extraResources.some(resource => resource.to.startsWith('friends-signal/')));
-  assert.equal(require('../../../../package.json').dependencies?.['@signalapp/libsignal-client'], undefined);
+  assert.equal(require('../../../../package.json').dependencies?.['@signalapp/libsignal-client'], '0.108.7');
 });
 
 test('ordinary Client packaging fails closed on a Friends profile or native resource', () => {

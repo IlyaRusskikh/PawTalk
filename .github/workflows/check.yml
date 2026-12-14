@@ -543,6 +543,33 @@ jobs:
           PAWTALK_EAR17_INSTALLED_QA: ${{ inputs.ear17_qa && '1' || '0' }}
           PAWTALK_EAR17_INTERACTIVE: '0'
         run: node apps/client/windows/scripts/friends-installed-msvc-qa.mjs
+      - name: Qualify source-built Friends natives in the ordinary installer
+        if: github.event_name == 'workflow_dispatch' && inputs.component == 'client' && inputs.friends_signal_link_qa && matrix.runner == 'windows-2022'
+        timeout-minutes: 45
+        env:
+          PAWTALK_FRIENDS_PRODUCTION_STAGE: prepared-source-native
+          ELECTRON_BUILDER_CACHE: ${{ runner.temp }}\electron-builder-cache
+          ELECTRON_BUILDER_BINARIES_MIRROR: https://npmmirror.com/mirrors/electron-builder-binaries/
+        run: |
+          node apps/client/windows/scripts/prepare-friends-production-stage.mjs "${{ runner.temp }}\signal-link-evidence" "${{ runner.temp }}\pawtalk-friends-native"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node node_modules/electron-builder/cli.js --config apps/client/windows/electron-builder.cjs --win nsis --x64 --publish never
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node apps/client/windows/scripts/packaged-smoke.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node apps/client/windows/scripts/verify-friends-production-installer.mjs | Tee-Object -FilePath "${{ runner.temp }}\signal-link-evidence\ordinary-installed-result.json"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Preserve source-built ordinary installer composition evidence
+        if: always() && github.event_name == 'workflow_dispatch' && inputs.component == 'client' && inputs.friends_signal_link_qa && matrix.runner == 'windows-2022'
+        uses: actions/upload-artifact@v7
+        with:
+          name: friends-ordinary-native-composition-evidence
+          path: |
+            ${{ runner.temp }}\signal-link-evidence\ordinary-installed-result.json
+            ${{ runner.temp }}\pawtalk-friends-native\qualification-result.json
+            release/friends-production-stage/friends-native-receipt.json
+          if-no-files-found: warn
+          retention-days: 7
       - name: Prepare release files
         if: steps.scope.outputs.client == 'true'
         shell: pwsh

@@ -1,11 +1,13 @@
 # Windows libsignal link inventory experiment
 
-Status: **prepared, not executed on a hosted Windows runner**. Dispatch the
-registered `Verify and package` workflow on the working branch with
-`component=client` and `friends_signal_link_qa=true` only after a concurrent
-Client run finishes; that workflow cancels older manual runs on the same branch.
-The experiment is a separate opt-in step in the Windows Client job and does not change ordinary Client
-verification, packaging or Friends activation.
+Status: the source-built installed QA candidate passed on exact commit
+`5ee3063f18115de081742e82acd6f67d0fc9c4d9` in
+[run 49176269060](https://github.com/IlyaRusskikh/PawTalk/actions/runs/49176269060).
+The newer ordinary-installer native composition step remains unverified on a
+hosted runner. Dispatch the registered `Verify and package` workflow with
+`component=client` and `friends_signal_link_qa=true` after any concurrent Client
+run finishes; that workflow cancels older manual runs on the same branch.
+These are opt-in Windows Client steps and do not activate Friends.
 
 The experiment pins libsignal source commit
 `68ba4f58a6c41553ac31c955d34d961b181e062b`, source archive SHA-256
@@ -47,7 +49,14 @@ differs from the npm prebuild, the map and `/VERBOSE:LIB` log describe **only th
 rebuild**, not the exact published `.node`. Even a byte match requires independent
 review of archive members, native C objects, generated code and applicable
 notices before the production dependency gate can close. The workflow never
-prints a production PASS claim. No hosted result is recorded here yet.
+prints a production PASS claim. The successful hosted source-built QA result
+does not prove an ordinary installer or an active Friends release. The current
+ordinary-builder path can include dormant native assets only from a fresh
+same-run stage: it validates the source-built Signal binary and linker-map
+receipt, the official MSVC SQLCipher/OpenSSL addon receipt, the pinned npm
+runtime and exact copied bytes. The manual opt-in workflow then installs the
+ordinary NSIS candidate and checks its byte inventory and native loading.
+That new installed check is pending; no staged candidate is a release asset.
 
 Separately, `qualify-msvc.ps1` currently runs `dumpbin /dependents` on the
 SQLCipher/OpenSSL addon and rejects external crypto/SQLite DLLs. It does not

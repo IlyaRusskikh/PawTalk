@@ -1,5 +1,8 @@
 'use strict';
 
+const path = require('node:path');
+const { assertFriendsProductionStage } = require('./friends-production-stage.cjs');
+
 // The same runtime files are used by the unpublished native candidate and by
 // its installed-byte verifier. Listing them here keeps the qualification
 // inventory separate from the ordinary Client's packaging policy.
@@ -35,4 +38,30 @@ function assertOrdinaryFriendsDisabled(config) {
   return config;
 }
 
-module.exports = { assertOrdinaryFriendsDisabled, friendsNativeResources, signalPackages };
+// The ordinary builder may include dormant native assets only after the
+// source-built Signal and MSVC storage receipts have been checked in this
+// exact hosted run. The profile that activates Friends remains a separate
+// product/security gate and is deliberately absent from this package.
+function withPreparedFriendsNative(config, { root, env = process.env } = {}) {
+  assertOrdinaryFriendsDisabled(config);
+  if (env.PAWTALK_FRIENDS_PRODUCTION_STAGE === undefined) return config;
+  if (env.PAWTALK_FRIENDS_PRODUCTION_STAGE !== 'prepared-source-native' ||
+      typeof root !== 'string' || !path.isAbsolute(root)) {
+    throw new Error('Unqualified Friends production staging request');
+  }
+  const stage = path.join(root, 'release', 'friends-production-stage');
+  assertFriendsProductionStage(stage, env);
+  return {
+    ...config,
+    extraResources: [
+      ...config.extraResources,
+      { from: path.join(stage, 'pawtalk_friends_dpapi.node'), to: 'pawtalk_friends_dpapi.node' },
+      { from: path.join(stage, 'pawtalk_dm_storage.node'), to: 'pawtalk_dm_storage.node' },
+      { from: path.join(stage, 'friends-signal'), to: 'friends-signal' },
+      { from: path.join(stage, 'friends-native-receipt.json'), to: 'friends-native-receipt.json' },
+    ],
+  };
+}
+
+module.exports = { assertOrdinaryFriendsDisabled, friendsNativeResources, signalPackages,
+  withPreparedFriendsNative };

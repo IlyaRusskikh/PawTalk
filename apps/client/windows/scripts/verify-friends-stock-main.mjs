@@ -180,8 +180,13 @@ $shell.SendKeys('{TAB}{ENTER}')
   // The PowerShell helper was foreground while it approved the native modal.
   // Reacquire Main focus before a new protected IPC request.
   await focusInstalledClient();
-  assert.equal((await evaluate(`window.desktop.friendsFirstDeviceSetupPreview(${JSON.stringify(created.profileId)})`)).status,
-    'ready', 'Installed first-device roster and Signal identity did not reopen');
+  const reopened = await evaluate(`window.desktop.friendsFirstDeviceSetupPreview(${JSON.stringify(created.profileId)})`);
+  if (reopened?.status !== 'ready') {
+    const state = await evaluate('(async () => ({ nativeActive: await window.desktop.windowActive(), ' +
+      'access: await window.desktop.getFriendsSystemAccess(), documentVisible: document.visibilityState, ' +
+      'documentFocused: document.hasFocus(), focusEvents: window.__friendsStockFocusEvents }))()').catch(() => null);
+    assert.fail(`Installed first-device roster and Signal identity did not reopen: ${JSON.stringify({ reopened, state, mainStderr: stderr })}`);
+  }
   console.log(JSON.stringify({ result: 'FRIENDS_STOCK_INSTALLED_MAIN_PASS',
     communityPreload: true, friendsIdentity: true, stockPolicy: true, firstDeviceReady: true }));
 } finally {

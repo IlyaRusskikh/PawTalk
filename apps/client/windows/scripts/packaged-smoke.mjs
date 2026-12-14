@@ -3,6 +3,7 @@ import { spawn } from 'node:child_process';
 import assert from 'node:assert/strict';
 import { mkdtemp, writeFile, mkdir, readFile, readdir } from 'node:fs/promises';
 import { createHash, randomBytes } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import tls from 'node:tls';
@@ -15,10 +16,23 @@ const packagedResources = path.dirname(packagedServer);
 const resourceNames = await readdir(packagedResources);
 assert.ok(!resourceNames.includes('pawtalk_hello.node'),
   'ordinary installer must not activate unqualified Windows Hello');
-assert.ok(!resourceNames.includes('friends-signal') && !resourceNames.includes('pawtalk_friends_dpapi.node') &&
-  !resourceNames.includes('pawtalk_dm_storage.node'), 'ordinary installer must not include QA-only Friends resources');
+const stagedFriends = process.env.PAWTALK_FRIENDS_PRODUCTION_STAGE === 'prepared-source-native';
+if (stagedFriends) {
+  for (const name of ['friends-signal', 'pawtalk_friends_dpapi.node', 'pawtalk_dm_storage.node',
+    'friends-native-receipt.json']) {
+    assert.ok(resourceNames.includes(name), `Qualified ordinary installer is missing ${name}`);
+  }
+} else {
+  assert.ok(!resourceNames.includes('friends-signal') && !resourceNames.includes('pawtalk_friends_dpapi.node') &&
+    !resourceNames.includes('pawtalk_dm_storage.node') && !resourceNames.includes('friends-native-receipt.json'),
+  'ordinary installer must not include unqualified Friends resources');
+}
 assert.ok(!hasUnqualifiedFriendsPackage(listPackage(path.join(packagedResources, 'app.asar'))),
   'ordinary installer must not include the unqualified libsignal package');
+for (const name of ['libsignal-client', 'libsignal-client-win32']) {
+  assert.ok(!existsSync(path.join(packagedResources, 'app.asar.unpacked/node_modules/@signalapp', name)),
+    `ordinary installer must not include an unpacked npm ${name}`);
+}
 assert.equal(JSON.parse(extractFile(path.join(packagedResources, 'app.asar'), 'package.json').toString('utf8'))
   .pawtalkFriendsNativeMessaging, undefined, 'ordinary installer must not select the Friends stock provider');
 const receipt = JSON.parse(await readFile(path.join(packagedServer,'bundled-server.json'),'utf8'));

@@ -82,7 +82,7 @@ foreach ($name in @('libsignal-client', 'libsignal-client-win32')) {
   $manifest = Get-Content (Join-Path $root "node_modules/@signalapp/$name/package.json") -Raw | ConvertFrom-Json
   if ($record.version -ne '0.108.7' -or $manifest.version -ne $record.version -or
       $manifest.name -ne "@signalapp/$name" -or $manifest.license -ne 'AGPL-3.0-only' -or
-      $record.integrity -ne $signalIntegrity[$name] -or $record.dev -ne $true -or
+      $record.integrity -ne $signalIntegrity[$name] -or $record.dev -eq $true -or
       $record.license -ne 'AGPL-3.0-only' -or
       $record.resolved -ne "https://registry.npmjs.org/@signalapp/$name/-/$name-0.108.7.tgz") {
     throw "Pinned libsignal npm package differs from reviewed source: $name"
@@ -142,4 +142,19 @@ $dependencies | Write-Output
 if (($dependencies -join "`n") -match '(?im)^\s*(?:sqlite3|libcrypto(?:-3-x64)?|libssl(?:-3-x64)?)\.dll\s*$') {
   throw 'Storage addon unexpectedly depends on an external SQLCipher/OpenSSL DLL'
 }
-Write-Output "PASS official MSVC SQLCipher/OpenSSL Electron addon: $(Get-FileHash $binary -Algorithm SHA256 | Select-Object -ExpandProperty Hash)"
+$binaryHash = (Get-FileHash -LiteralPath $binary -Algorithm SHA256).Hash.ToLowerInvariant()
+$receipt = [ordered]@{
+  scope = 'official MSVC SQLCipher/OpenSSL Electron addon'
+  githubRunId = $env:GITHUB_RUN_ID
+  githubRunAttempt = $env:GITHUB_RUN_ATTEMPT
+  githubHeadSha = $env:GITHUB_SHA
+  sqlcipherVersion = '4.20.0'
+  opensslVersion = '3.5.9'
+  electronVersion = $version
+  sqlcipherArchiveSha256 = '5699e1c8660e275dd8b015f030e310ba9fcc9d00993f6b0c80535d91dfac629d'
+  opensslArchiveSha256 = '603f5602e2eef00d77fbd429d34dcd5822bb301757a1bc9cdb24c670f1eb859a'
+  addonSha256 = $binaryHash
+  result = 'SQLCIPHER_OPENSSL_ADDON_QUALIFIED'
+}
+$receipt | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath (Join-Path $work 'qualification-result.json') -Encoding utf8
+Write-Output "PASS official MSVC SQLCipher/OpenSSL Electron addon: $binaryHash"
