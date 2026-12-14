@@ -234,6 +234,19 @@ async function launch(packageDir, profile, action, id, direct) {
     try { return await evaluate(socket, expression); }
     finally { socket.close(); }
   }
+  async function requestNormalQuit() {
+    const endpoint = stderr.match(/Debugger listening on (ws:\/\/127\.0\.0\.1:\d+\/[a-f0-9-]+)/)?.[1];
+    assert.ok(endpoint, 'Main inspector unavailable for normal shutdown');
+    const socket = await connect(endpoint);
+    try {
+      socket.send(JSON.stringify({ id: ++nextId, method: 'Runtime.evaluate', params: {
+        expression: "process.mainModule.require('electron').app.quit()",
+        awaitPromise: false, returnByValue: true,
+      } }));
+      // Electron may wait for an attached inspector to disconnect before exit.
+      await new Promise(resolve => setTimeout(resolve, 1000));
+    } finally { socket.close(); }
+  }
   try {
     const deadline = Date.now() + 45000;
     while (Date.now() < deadline) {
@@ -352,8 +365,8 @@ async function launch(packageDir, profile, action, id, direct) {
       // The legacy v10 fixture must finish its first normal shutdown. An
       // immediate app.exit() can discard Chromium's newly generated Local
       // State key after the encrypted credential file has already been saved.
-      try { await main("process.mainModule.require('electron').app.quit()"); }
-      catch { /* The inspector closes during normal quit. */ }
+      try { await requestNormalQuit(); }
+      catch { /* Forced cleanup below still fails this installed transition. */ }
       await Promise.race([closed, new Promise(resolve => setTimeout(resolve, 5000))]);
       let forced = false;
       if (child.exitCode === null) {
