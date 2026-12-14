@@ -2,7 +2,6 @@
 
 const path = require('node:path');
 const { assertFriendsProductionStage } = require('./friends-production-stage.cjs');
-const { runtimePackages } = require('../electron/friends-runtime-closure.cjs');
 
 // The same runtime files are used by the unpublished native candidate and by
 // its installed-byte verifier. Listing them here keeps the qualification
@@ -60,7 +59,10 @@ function withPreparedFriendsNative(config, { root, env = process.env } = {}) {
       { from: path.join(stage, 'pawtalk_dm_storage.node'), to: 'pawtalk_dm_storage.node' },
       // electron-builder excludes a root node_modules directory when copying
       // a whole extraResources tree. Copy the pinned package roots directly.
-      ...runtimePackages.map(name => ({
+      // electron-builder also excludes nested node_modules inside each copied
+      // package. List those pinned package roots explicitly from the same
+      // qualified stage, so the installed tree matches its byte commitment.
+      ...signalPackages.map(name => ({
         from: path.join(stage, 'friends-signal', 'node_modules', name),
         to: `friends-signal/node_modules/${name}`,
       })),

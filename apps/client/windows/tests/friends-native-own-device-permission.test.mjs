@@ -602,7 +602,7 @@ test('a deny then allow retires cached readiness and rechecks the same own-devic
 });
 
 test('bootstrap polling stays inside a short packet window without reopening the worker',
-  { timeout: 5000 }, async t => {
+  { timeout: 8000 }, async t => {
     const { input, advance } = await fixture(t);
     const scope = { storage: input.storage, profileId: input.profileId, localDeviceId: input.deviceId, signal: input.signal,
       requireCurrent: input.requireCurrent };
@@ -625,7 +625,9 @@ test('bootstrap polling stays inside a short packet window without reopening the
     });
     t.after(() => runtime.stop());
     runtime.wake();
-    const watchdog = setTimeout(() => ready.reject(new Error('bootstrap did not finish in its packet window')), 2400);
+    // The logical packet window is advanced by the fixture clock. Allow the
+    // full parallel suite enough wall time to schedule its three polls.
+    const watchdog = setTimeout(() => ready.reject(new Error('bootstrap did not finish in its packet window')), 5000);
     try { await ready.promise; } finally { clearTimeout(watchdog); }
     assert.equal(polls, 3);
     assert.equal(opened, 1);

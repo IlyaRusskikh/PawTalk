@@ -52,12 +52,18 @@ func TestWindowsManagerPointerRejectsRetainedRelayEvidenceBeforeProbing(t *testi
 	for _, file := range []string{
 		"relay-deny-policy-activated-v1.json",
 		"relay-deny-policy-v1.json",
+		"relay-deny-policy-key-v1",
 		"relay-recovery-floor.json",
+		windowsRelayFloorLineageFilename,
 		"relay-community-only-bridge-v1.json",
 		"relay-recovery-provisioned.json",
 		"relay-final-checkpoint.sqlite",
 		"relay-reset-operation.json",
 		"relay-restore-receipt.json",
+		"relay-capacity.key",
+		"relay-capacity-policy.journal",
+		"relay-capacity-head.journal",
+		"relay-capacity-authority-anchor.journal",
 	} {
 		t.Run(file, func(t *testing.T) {
 			root, control, agent := windowsManagerPointerFixture(t)
@@ -70,6 +76,25 @@ func TestWindowsManagerPointerRejectsRetainedRelayEvidenceBeforeProbing(t *testi
 			})
 			if script != "" || !errors.Is(err, errWindowsManagerPointerFenced) {
 				t.Fatalf("unexpected historical Manager selection: %q, %v", script, err)
+			}
+			assertWindowsManagerPointers(t, agent, testCurrentManagerPointer)
+		})
+	}
+}
+
+func TestWindowsManagerPointerRejectsIndependentHostRoots(t *testing.T) {
+	for _, name := range []string{"pawtalk-relay-capacity-witness", "pawtalk-relay-capacity-command", "pawtalk-host-identity"} {
+		t.Run(name, func(t *testing.T) {
+			root, control, agent := windowsManagerPointerFixture(t)
+			if err := os.Mkdir(filepath.Join(filepath.Dir(control), name), 0700); err != nil {
+				t.Fatal(err)
+			}
+			script, err := selectWindowsManagerRuntime(root, func(string) bool {
+				t.Fatal("partial Host migration allowed a historical Manager self-test")
+				return false
+			})
+			if script != "" || !errors.Is(err, errWindowsManagerPointerFenced) {
+				t.Fatalf("historical Manager selected with independent Host root: %q, %v", script, err)
 			}
 			assertWindowsManagerPointers(t, agent, testCurrentManagerPointer)
 		})

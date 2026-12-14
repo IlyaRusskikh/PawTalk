@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdtemp, readFile, stat } from 'node:fs/promises';
+import { mkdtemp, readFile, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 
 // Installs the unmodified stock-shaped candidate on an ephemeral hosted runner.
@@ -158,8 +158,62 @@ for (const [phase, marker] of [
       'Second installed Friends marker container changed on reopen');
   }
 }
+// Reuse the two independently initialized installed profiles for the full
+// stock Main/preload ↔ protected Go Relay ↔ embedded JetStream path. The alias
+// exists only on this disposable hosted Windows runner; it is not evidence of
+// reachability over the public Internet.
+assert.equal(process.env.GITHUB_EVENT_NAME, 'workflow_dispatch');
+const alias = '11.254.255.254';
+const interfaceResult = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
+  "(Get-NetIPInterface -AddressFamily IPv4 | Where-Object { $_.InterfaceAlias -eq 'Loopback Pseudo-Interface 1' } | Select-Object -First 1).InterfaceIndex"],
+{ windowsHide: true, encoding: 'utf8', timeout: 10000 });
+if (interfaceResult.error) throw interfaceResult.error;
+assert.equal(interfaceResult.status, 0, `Disposable route interface unavailable: ${interfaceResult.stderr}`);
+const interfaceIndex = Number(interfaceResult.stdout.trim());
+assert.ok(Number.isInteger(interfaceIndex) && interfaceIndex > 0, 'Disposable route interface is invalid');
+const aliasCommand = (verb, extra = '') => spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
+  `${verb} -InterfaceIndex ${interfaceIndex} -IPAddress ${alias} ${extra} -ErrorAction Stop | Out-Null`],
+{ windowsHide: true, encoding: 'utf8', timeout: 15000 });
+const added = aliasCommand('New-NetIPAddress', '-PrefixLength 32 -SkipAsSource $true');
+if (added.error) throw added.error;
+assert.equal(added.status, 0, `Could not establish disposable stock Relay route: ${added.stderr}`);
+try {
+  const hostsFile = path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'drivers', 'etc', 'hosts');
+  const originalHosts = await readFile(hostsFile);
+  const syntheticName = 'relay.pawtalk.net';
+  try {
+    await writeFile(hostsFile, Buffer.concat([originalHosts,
+      Buffer.from(`\r\n${alias} ${syntheticName} ${syntheticName}. # pawtalk-stock-qa\r\n`, 'ascii')]));
+    // The production transport uses the OS resolver on the absolute DNS name.
+    // Confirm that the runner, not an injected Client resolver, reaches alias.
+    const lookup = spawnSync(process.execPath, ['-e',
+      `require('node:dns').lookup('${syntheticName}.', { all: true }, (error, answers) => { if (error) throw error; console.log(JSON.stringify(answers)); })`],
+    { cwd: root, encoding: 'utf8', windowsHide: true, timeout: 10000 });
+    if (lookup.error) throw lookup.error;
+    assert.equal(lookup.status, 0, `Disposable DNS mapping failed: ${lookup.stderr}`);
+    assert.ok(JSON.parse(lookup.stdout.trim()).some(answer => answer.address === alias && answer.family === 4),
+      `The ordinary absolute-name resolver did not return the disposable alias: ${lookup.stdout}`);
+    const relayCheck = spawnSync('go', ['test', '.', '-run', '^TestStockInstalledFriendsRelayWindows$', '-count=1', '-v', '-timeout=7m'], {
+      cwd: path.join(root, 'apps/server'), encoding: 'utf8', windowsHide: true, timeout: 540000, maxBuffer: 8 * 1024 * 1024,
+      env: { ...process.env, PAWTALK_FRIENDS_STOCK_RELAY_E2E: '1', PAWTALK_FRIENDS_STOCK_INSTALLED: installed,
+        PAWTALK_FRIENDS_STOCK_PROFILE_ONE: path.join(work, 'profile'), PAWTALK_FRIENDS_STOCK_PROFILE_TWO: secondProfileDir },
+    });
+    if (relayCheck.error) throw relayCheck.error;
+    assert.equal(relayCheck.status, 0, `Installed stock Relay Go qualification failed:\n${relayCheck.stdout}\n${relayCheck.stderr}`);
+    assert.match(relayCheck.stdout, /FRIENDS_STOCK_INSTALLED_RELAY_E2E_PASS/u,
+      `Installed stock Relay qualification did not produce its exact success marker:\n${relayCheck.stdout}`);
+    assert.match(relayCheck.stdout, /--- PASS: TestStockInstalledFriendsRelayWindows/u,
+      'Installed stock Relay Go test did not pass');
+  } finally {
+    await writeFile(hostsFile, originalHosts);
+  }
+} finally {
+  const removed = aliasCommand('Remove-NetIPAddress', '-Confirm:$false');
+  if (removed.error) throw removed.error;
+  assert.equal(removed.status, 0, `Could not remove disposable stock Relay route: ${removed.stderr}`);
+}
 const installerSha256 = createHash('sha256').update(await readFile(installer)).digest('hex');
 console.log(JSON.stringify({ result: 'FRIENDS_STOCK_INSTALLED_NATIVE_PASS',
   installerSha256, installed, updateDowngradeQualified: false, stockFriendsUIQualified: false,
   stockFriendsMainQualified: true, installedProfilesQualified: 2, renderedProfileUIQualified: true,
-  relayE2EQualified: false }));
+  relayE2EQualified: true, relaySyntheticPublicAliasOnly: true, relayInternetReachabilityQualified: false }));

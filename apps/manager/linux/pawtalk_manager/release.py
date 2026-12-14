@@ -179,7 +179,8 @@ def has_relay_capacity_evidence(directory):
 def has_relay_recovery_evidence(directory):
     if has_relay_deny_policy_evidence(directory) or has_relay_capacity_evidence(directory):
         return True
-    for name in (FLOOR_FILE, RELAY_PROVISIONED_FILE, COMMUNITY_ONLY_BRIDGE_FILE, 'relay-final-checkpoint.sqlite',
+    for name in (FLOOR_FILE, 'relay-floor-lineage.journal', RELAY_PROVISIONED_FILE, COMMUNITY_ONLY_BRIDGE_FILE,
+                 'relay-final-checkpoint.sqlite',
                  'relay-reset-operation.json', 'relay-restore-receipt.json'):
         try:
             (directory / name).lstat()
@@ -191,6 +192,12 @@ def has_relay_recovery_evidence(directory):
 
 def require_legacy_relay_authority(directory, floor):
     """Keep legacy commands closed even when activated policy evidence is lost."""
+    try:
+        (directory / 'relay-floor-lineage.journal').lstat()
+    except FileNotFoundError:
+        pass
+    else:
+        raise ValueError('This Relay requires native Host authority')
     if ((floor is not None and floor['minimumProtocol'] >= RELAY_DENY_POLICY_PROTOCOL)
             or has_relay_deny_policy_evidence(directory)):
         raise ValueError('This Relay requires the negotiated deny policy bridge')
@@ -215,6 +222,14 @@ def read_relay_installation(directory):
 
 def require_compatible_relay_server(directory, state, *, windows):
     """Fence managed launches after Relay provisioning, without opening Relay."""
+    # A retained native Windows lineage cannot be checked by the Python
+    # launcher. The exact qualified Community-only bridge remains available.
+    try:
+        (directory / 'relay-floor-lineage.journal').lstat()
+    except FileNotFoundError:
+        pass
+    else:
+        raise ValueError('Native Relay Host authority requires requalification')
     try:
         (directory / COMMUNITY_ONLY_BRIDGE_FILE).lstat()
     except FileNotFoundError:

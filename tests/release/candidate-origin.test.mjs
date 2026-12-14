@@ -16,7 +16,8 @@ const clone = value=>structuredClone(value);
 const require=createRequire(import.meta.url),yaml=createRequire(require.resolve('app-builder-lib/package.json'))('js-yaml');
 const load=async name=>yaml.load(await readFile(new URL('../../.github/workflows/'+name+'.yml',import.meta.url),'utf8'));
 const checkJobs=(await load('check')).jobs;
-const verificationNames=Object.entries(checkJobs).flatMap(([id,job])=>{
+assert.match(checkJobs['ear14-installed'].if,/workflow_dispatch.*inputs\.ear14_qa/);
+const verificationNames=Object.entries(checkJobs).filter(([id])=>id!=='ear14-installed').flatMap(([id,job])=>{
   const runners=job.strategy?.matrix?.runner;
   return runners ? runners.map(runner=>job.name.replace('${{ matrix.runner }}',runner)) : [job.name || id];
 });

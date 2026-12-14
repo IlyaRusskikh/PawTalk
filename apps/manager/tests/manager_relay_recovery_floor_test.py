@@ -60,6 +60,19 @@ class RecoveryFloorTests(unittest.TestCase):
                 self.check(dict(self.state, relayRecoveryActivated=True), windows=windows)
         self.assertFalse(self.floor.exists())
 
+    def test_native_windows_lineage_fences_relay_but_preserves_qualified_community(self):
+        witness = self.control / 'relay-floor-lineage.journal'
+        witness.write_bytes(b'partial native witness')
+        self.assertTrue(recovery.has_relay_recovery_evidence(self.control))
+        with self.assertRaisesRegex(ValueError, 'native Host authority'):
+            recovery.require_legacy_relay_authority(self.control, None)
+        with self.assertRaisesRegex(ValueError, 'Native Relay Host authority'):
+            self.check(windows=True)
+        with patch.object(recovery, 'COMMUNITY_ONLY_BRIDGE_ARTIFACTS',
+                          {'compose': set(), 'windows': {self.archive}}):
+            self.assertEqual(recovery.community_start_mode(self.control, self.state, windows=True),
+                             'community-only')
+
     def test_partial_capacity_publication_fences_legacy_relay_but_allows_qualified_community(self):
         # These roots outlive different backup/reset scopes. Even one surviving
         # file is evidence of a policy transition, never a new-install signal.

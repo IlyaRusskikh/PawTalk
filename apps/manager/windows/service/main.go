@@ -120,14 +120,34 @@ func windowsRetainedRelayRecoveryEvidence(root string) (bool, error) {
 	for _, name := range []string{
 		"relay-deny-policy-activated-v1.json",
 		"relay-deny-policy-v1.json",
+		"relay-deny-policy-key-v1",
 		"relay-recovery-floor.json",
+		windowsRelayFloorLineageFilename,
 		"relay-community-only-bridge-v1.json",
 		"relay-recovery-provisioned.json",
 		"relay-final-checkpoint.sqlite",
 		"relay-reset-operation.json",
 		"relay-restore-receipt.json",
+		"relay-capacity.key",
+		"relay-capacity-policy.journal",
+		"relay-capacity-head.journal",
+		"relay-capacity-authority-anchor.journal",
 	} {
 		if _, err := os.Lstat(filepath.Join(control, name)); err == nil {
+			return true, nil
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return false, fmt.Errorf("check retained Relay recovery evidence: %w", err)
+		}
+	}
+	// Capacity witness, command and Host identity roots live beside the
+	// control directory so a Server backup cannot restore them. Even an empty
+	// root is a partial migration and must fence historical Manager selection.
+	for _, name := range []string{
+		"pawtalk-relay-capacity-witness",
+		"pawtalk-relay-capacity-command",
+		"pawtalk-host-identity",
+	} {
+		if _, err := os.Lstat(filepath.Join(filepath.Dir(control), name)); err == nil {
 			return true, nil
 		} else if !errors.Is(err, os.ErrNotExist) {
 			return false, fmt.Errorf("check retained Relay recovery evidence: %w", err)

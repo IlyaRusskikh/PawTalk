@@ -99,6 +99,17 @@ Invoke-Checked npm.cmd @('ci') $oldRoot
 Invoke-Checked node.exe @('apps/client/windows/scripts/install-electron.mjs') $oldRoot
 Invoke-Checked npm.cmd @('run', 'native:build') $oldRoot
 $oldAddon = Join-Path $oldRoot 'apps/client/windows/native/dm-storage'
+# The archived 2026 binding.gyp sets /std:c11. Current Electron node-gyp also
+# supplies /std:c++20 to MSVC, and cl rejects the conflicting options before
+# compiling the byte-exact old C source. Remove only that obsolete build flag
+# in this disposable QA copy; keep the C source and all linked libraries pinned.
+$oldBindingFile = Join-Path $oldAddon 'binding.gyp'
+$oldBinding = Get-Content -LiteralPath $oldBindingFile -Raw
+$obsoleteFlag = '"msvs_settings"\s*:\s*\{\s*"VCCLCompilerTool"\s*:\s*\{\s*"AdditionalOptions"\s*:\s*\[\s*"/std:c11"\s*\]\s*\}\s*\}\s*,'
+if ([regex]::Matches($oldBinding, $obsoleteFlag).Count -ne 1) {
+  throw 'Archived legacy storage build rule differs from the reviewed /std:c11 conflict'
+}
+[IO.File]::WriteAllText($oldBindingFile, [regex]::Replace($oldBinding, $obsoleteFlag, '', 1))
 Invoke-Checked node.exe @('node_modules/node-gyp/bin/node-gyp.js', 'rebuild',
   "--directory=$oldAddon", "--target=$oldElectronVersion", '--arch=x64',
   '--dist-url=https://electronjs.org/headers', "--sqlcipher_include_dir=$sqlcipher",

@@ -1,0 +1,152 @@
+//go:build windows
+
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"encoding/pem"
+	"math/big"
+	"net"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"pawtalk/server/internal/relaypolicy"
+)
+
+// The alias is installed only on a disposable hosted runner. It makes the
+// ordinary public-address route locally reachable; it does not test Internet
+// routing. The Client still validates a public DNS origin, every resolved
+// address, and the TLS pin.
+const stockInstalledRelayAlias = "11.254.255.254"
+const stockInstalledRelayName = "relay.pawtalk.net"
+
+func stockInstalledRelayCertificate(t *testing.T) tls.Certificate {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
+	if err != nil {
+		t.Fatal(err)
+	}
+	certificate := &x509.Certificate{SerialNumber: serial, Subject: pkix.Name{CommonName: stockInstalledRelayName},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
+		KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		DNSNames: []string{stockInstalledRelayName}}
+	der, err := x509.CreateCertificate(rand.Reader, certificate, certificate, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaf, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key, Leaf: leaf}
+}
+
+func TestStockInstalledFriendsRelayWindows(t *testing.T) {
+	if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("CI") != "true" ||
+		os.Getenv("PAWTALK_FRIENDS_STOCK_QA") != "qualified-native-candidate" ||
+		os.Getenv("PAWTALK_FRIENDS_STOCK_RELAY_E2E") != "1" {
+		t.Skip("explicit hosted stock Friends Relay qualification required")
+	}
+	installed := os.Getenv("PAWTALK_FRIENDS_STOCK_INSTALLED")
+	first := os.Getenv("PAWTALK_FRIENDS_STOCK_PROFILE_ONE")
+	second := os.Getenv("PAWTALK_FRIENDS_STOCK_PROFILE_TWO")
+	for _, candidate := range []string{installed, first, second} {
+		if !filepath.IsAbs(candidate) {
+			t.Fatal("installed package and both independent profiles require absolute paths")
+		}
+	}
+	if first == second {
+		t.Fatal("stock Relay qualification requires independent Client profiles")
+	}
+	listener, err := net.Listen("tcp4", net.JoinHostPort(stockInstalledRelayAlias, "0"))
+	if err != nil {
+		t.Fatalf("disposable public-address alias is unavailable: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Minute)
+	defer cancel()
+	fixture := newProtectedRelayEnrollmentTestFixture(t)
+	fixture.advance = 0
+	gate, community := fixture.gate, fixture.runtime
+	const ordinaryScopes = relayRequestSubmit | relayRequestReceive | relayDirectSend | relayDirectReceive
+	gate.runtime.authorizeSelected = relayLedgerSessionAuthority(ordinaryScopes)
+	policy := testRelayAdmissionPolicy(relaypolicy.Capacity{TotalProfiles: 4, ReservedMembers: 2})
+	gate.operatorAccess = &policy
+	gate.invitePolicy = &relayInvitationPolicy{maxStored: 4, maxOutstandingPerIssuer: 2, maxLifetime: time.Hour,
+		maxRosterWindow: time.Hour, rates: relayRequestRateLimits{authTotal: 100, authIP: 100, contactTotal: 60, newProfile: 30, newDevice: 30}}
+	if _, err := gate.change(ctx, strings.Repeat("2", 64), func(ctx context.Context, tx *sql.Tx) error {
+		if err := relaypolicy.EnsureRelayOperatorSchema(ctx, tx); err != nil {
+			return err
+		}
+		binding, err := community.store.relayOperatorBinding(ctx, tx, fixture.scope, fixture.member.DeviceID)
+		if err != nil {
+			return err
+		}
+		_, _, err = relaypolicy.SetRelayOperatorScopes(ctx, tx, binding, 0, relayInvitationScopes)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	limits := relaypolicy.FriendRequestQueueLimits{MaxEnvelopeBytes: 64 << 10, MaxReservedBytes: 1 << 20,
+		MaxReservations: 32, MaxRetainedReservations: 64}
+	mailbox := relayDeviceMailbox{gate: gate, maxTTL: 2 * time.Minute, limits: limits,
+		authorize: authorizeStoredRelayDirectRoute, ownRosterRead: true,
+		rosterPublisher: &relayRosterPublisher{gate: gate, policy: relayRosterPublicationPolicy{maxWindow: time.Hour, maxStoredProfiles: 4}},
+		signalPreKeys:   &relaySignalPreKeyPolicy{maxTotal: 64, maxPerDevice: 16},
+		friendRequests: &relayFriendRequestPolicy{limits: limits, maxTTL: 2 * time.Minute, resolutions: true,
+			issuance: &relaypolicy.FriendCodeLimits{MaxStoredCodes: 8, MaxUsesPerCode: 1, MaxLifetime: 10 * time.Minute}},
+		directConsent: &relayDirectConsentHTTPPolicy{maxOffers: 8, limits: relayDirectConsentLimits{
+			maxPairs: 8, challengeTTL: 15 * time.Second, maxLease: 2 * time.Minute, policy: strings.Repeat("a", 64)}},
+	}
+	prepareNativeCombinedFirstContactBroker(t, ctx, &mailbox)
+	server := httptest.NewUnstartedServer(protectedStandaloneHTTPHandler(community, config{}, nil,
+		newRelayMailboxHTTPHandler(mailbox, 8).(*relayMailboxHTTPHandler)))
+	_ = server.Listener.Close()
+	server.Listener = listener
+	certificate := stockInstalledRelayCertificate(t)
+	server.TLS = &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{certificate},
+		NextProtos: []string{"http/1.1"}, SessionTicketsDisabled: true}
+	server.StartTLS()
+	defer server.Close()
+	origin := "https://" + net.JoinHostPort(stockInstalledRelayName, strconv.Itoa(listener.Addr().(*net.TCPAddr).Port))
+	pin := sha256.Sum256(certificate.Certificate[0])
+	input, err := json.Marshal(map[string]any{
+		"origin": origin, "certPem": string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certificate.Certificate[0]})),
+		"fingerprint": hex.EncodeToString(pin[:]), "serverId": community.serverID, "cutoverDigest": community.cutoverDigest,
+		"relayId": fixture.scope.RelayID, "generationId": fixture.scope.GenerationID,
+		"credentials": map[string]string{"root": hex.EncodeToString(fixture.communityKey.root.Seed()),
+			"device": hex.EncodeToString(fixture.communityKey.device.Seed())},
+		"installed":  installed, "profiles": []string{first, second},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := filepath.Join("..", "client", "windows", "scripts", "verify-friends-stock-relay-e2e.mjs")
+	command := exec.CommandContext(ctx, "node", script)
+	command.Stdin = bytes.NewReader(input)
+	output, err := command.CombinedOutput()
+	if err != nil || !bytes.Contains(output, []byte("FRIENDS_STOCK_INSTALLED_RELAY_E2E_PASS")) {
+		t.Fatalf("installed stock Friends Relay E2E failed: %v\n%s", err, output)
+	}
+	t.Log(strings.TrimSpace(string(output)))
+}

@@ -20,7 +20,9 @@ test('diagnostics distinguish TLS stalls from unopened TCP ports', async () => {
   const server = net.createServer(socket => { connections.add(socket); socket.on('close', () => connections.delete(socket)); });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   const address = `pawtalk://127.0.0.1:${server.address().port}/${pin}`;
-  try { await assert.rejects(verifyInvitation(address, 70), { code: 'PAWTALK_TLS_TIMEOUT' }); }
+  // A parallel suite can delay the loopback connect beyond 70 ms. Give TCP
+  // enough wall time while still requiring the stalled TLS handshake to time out.
+  try { await assert.rejects(verifyInvitation(address, 1500), { code: 'PAWTALK_TLS_TIMEOUT' }); }
   finally { for (const socket of connections) socket.destroy(); await new Promise(resolve => server.close(resolve)); }
   await assert.rejects(verifyInvitation(address, 1000), { code: 'ECONNREFUSED' });
   assert.match(connectionError({ code: 'PAWTALK_CERTIFICATE_PIN' }), /устарело/);

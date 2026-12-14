@@ -1,0 +1,270 @@
+import assert from 'node:assert/strict';
+import { spawn, spawnSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
+import { createRequire } from 'node:module';
+import { friendsStockProbeEnv } from './friends-stock-probe-env.mjs';
+import { requireInstalledMainForeground } from './friends-stock-main-foreground.mjs';
+
+// Go owns the authenticated Relay and its operator. Only invitation strings
+// cross into the installed Client; neither Friends private root nor storage
+// key is exported from, or injected into, either installed profile.
+assert.equal(process.platform, 'win32');
+assert.equal(process.arch, 'x64');
+assert.equal(process.env.GITHUB_ACTIONS, 'true');
+assert.equal(process.env.CI, 'true');
+assert.equal(process.env.PAWTALK_FRIENDS_STOCK_QA, 'qualified-native-candidate');
+assert.equal(process.env.PAWTALK_FRIENDS_STOCK_RELAY_E2E, '1');
+const input = JSON.parse(readFileSync(0, 'utf8'));
+assert.equal(input.profiles.length, 2);
+assert.notEqual(input.profiles[0], input.profiles[1]);
+assert.ok(input.installed && input.profiles.every(path.isAbsolute));
+const require = createRequire(import.meta.url);
+const { MembershipClient } = require('../electron/membership-client.cjs');
+const { createProtectedRelayOperatorActions } = require('../electron/protected-relay-operator-ipc.cjs');
+const { createPinnedFixtureFetch } = require('./protected-fixture-fetch.cjs');
+const { decodeRelayInvitation } = require('../electron/relay-admission-invitation-wire.cjs');
+
+const operator = new MembershipClient({
+  credentials: { async load(key) { return key === 'pawtalk:identity:v2' ? JSON.stringify(input.credentials) : null; } },
+  fetcher: createPinnedFixtureFetch(input.origin, input.certPem),
+});
+operator.pinnedMembershipTransport = async () => ({ base: input.origin, fingerprint: input.fingerprint });
+const operatorConnection = await operator.openProtectedRuntimeSession(input.serverId, input.cutoverDigest);
+let copiedInvite;
+const operatorActions = createProtectedRelayOperatorActions({ client: operator, getConnection: () => operatorConnection,
+  authorize() {}, copyInvite(code) { copiedInvite = code; } });
+const operatorCall = (action, fields = {}) => operatorActions['relay.operator.' + action]({ serverId: input.serverId, ...fields }, {});
+
+async function eventually(work, ready, description, timeout = 60_000) {
+  const end = Date.now() + timeout;
+  let last;
+  while (Date.now() < end) {
+    try { last = await work(); if (ready(last)) return last; } catch (error) { last = error; }
+    await new Promise(resolve => setTimeout(resolve, 200));
+  }
+  throw new Error(`${description} timed out: ${last instanceof Error ? last.message : JSON.stringify(last)}`);
+}
+
+function approveModal(pid) {
+  const command = `
+Add-Type @'
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class PawInstalledDialog {
+  delegate bool EnumWindow(IntPtr window, IntPtr state);
+  [DllImport("user32.dll")] static extern bool EnumWindows(EnumWindow callback, IntPtr state);
+  [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window, out uint process);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr window, StringBuilder name, int capacity);
+  [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr window);
+  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr window);
+  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+  public static IntPtr Find(int target) {
+    IntPtr result = IntPtr.Zero;
+    EnumWindows((window, state) => {
+      GetWindowThreadProcessId(window, out uint process);
+      var name = new StringBuilder(32);
+      GetClassName(window, name, name.Capacity);
+      if (process == (uint)target && name.ToString() == "#32770" && IsWindowVisible(window)) {
+        result = window; return false;
+      }
+      return true;
+    }, IntPtr.Zero);
+    return result;
+  }
+}
+'@
+$deadline = [DateTime]::UtcNow.AddSeconds(15)
+do {
+  $dialog = [PawInstalledDialog]::Find(${pid})
+  if ($dialog -ne [IntPtr]::Zero) { break }
+  Start-Sleep -Milliseconds 100
+} while ([DateTime]::UtcNow -lt $deadline)
+if ($dialog -eq [IntPtr]::Zero) { throw 'Installed confirmation dialog not found' }
+$shell = New-Object -ComObject WScript.Shell
+[void]$shell.AppActivate(${pid})
+[void][PawInstalledDialog]::SetForegroundWindow($dialog)
+if ([PawInstalledDialog]::GetForegroundWindow() -ne $dialog) { throw 'Installed confirmation dialog did not gain focus' }
+Start-Sleep -Milliseconds 100
+$shell.SendKeys('{TAB}{ENTER}')
+`;
+  const result = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', command],
+    { windowsHide: true, encoding: 'utf8', timeout: 20_000 });
+  if (result.error) throw result.error;
+  assert.equal(result.status, 0, `Installed confirmation failed: ${result.stderr}`);
+}
+
+class InstalledClient {
+  constructor(profile) { this.profile = profile; this.id = 0; this.pending = new Map(); this.stderr = ''; }
+  async start() {
+    const env = friendsStockProbeEnv(process.env);
+    delete env.ELECTRON_RUN_AS_NODE;
+    delete env.PAWTALK_DEV_URL;
+    this.child = spawn(path.join(input.installed, 'PawTalk.exe'), [
+      '--smoke', '--friends-stock-qa-visible', '--remote-debugging-address=127.0.0.1', '--remote-debugging-port=0',
+      `--user-data-dir=${this.profile}`,
+    ], { cwd: input.installed, env, stdio: ['ignore', 'ignore', 'pipe'] });
+    this.child.stderr.on('data', bytes => {
+      this.stderr = (this.stderr + bytes.toString()).slice(-16384);
+      const match = this.stderr.match(/DevTools listening on ws:\/\/127\.0\.0\.1:(\d+)\/devtools\/browser\//u);
+      if (match) this.port = Number(match[1]);
+    });
+    const target = await eventually(async () => {
+      if (this.child.exitCode !== null) throw new Error(`installed Client exited: ${this.stderr}`);
+      if (!this.port) return null;
+      const response = await fetch(`http://127.0.0.1:${this.port}/json/list`, { signal: AbortSignal.timeout(1500) });
+      return (await response.json()).find(item => item.type === 'page' && item.url.startsWith('file:'));
+    }, Boolean, 'installed Client page');
+    this.socket = new WebSocket(target.webSocketDebuggerUrl);
+    await new Promise((resolve, reject) => {
+      this.socket.addEventListener('open', resolve, { once: true });
+      this.socket.addEventListener('error', reject, { once: true });
+    });
+    this.socket.addEventListener('message', event => {
+      const reply = JSON.parse(event.data), task = this.pending.get(reply.id);
+      if (!task) return;
+      this.pending.delete(reply.id);
+      clearTimeout(task.timer);
+      if (reply.error) task.reject(new Error(JSON.stringify(reply.error)));
+      else task.resolve(reply.result);
+    });
+    await eventually(() => this.evaluate('typeof window.desktop?.getFriendsIdentity === "function"'), Boolean, 'Friends preload');
+    await eventually(() => this.evaluate('window.desktop.getFriendsSystemAccess()'), value => value === 'available', 'Friends access');
+    this.identity = await this.evaluate('window.desktop.getFriendsIdentity()');
+    assert.match(this.identity?.profileId ?? '', /^[a-f0-9]{64}$/u);
+  }
+  rpc(method, params = {}) {
+    return new Promise((resolve, reject) => {
+      const id = ++this.id;
+      const timer = setTimeout(() => { this.pending.delete(id); reject(new Error(`${method} timed out`)); }, 30_000);
+      this.pending.set(id, { resolve, reject, timer });
+      this.socket.send(JSON.stringify({ id, method, params }));
+    });
+  }
+  async evaluate(expression) {
+    const result = await this.rpc('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true });
+    if (result.exceptionDetails) throw new Error(JSON.stringify(result.exceptionDetails));
+    return result.result.value;
+  }
+  async focus() {
+    await requireInstalledMainForeground({
+      bringToFront: () => this.rpc('Page.bringToFront'),
+      focusDocument: () => this.evaluate('window.focus()'),
+      documentFocused: () => this.evaluate('document.visibilityState === "visible" && document.hasFocus()'),
+      windowActive: () => this.evaluate('window.desktop.windowActive()'),
+      activateWindow: () => {
+        const command = `$shell = New-Object -ComObject WScript.Shell; if (-not $shell.AppActivate(${this.child.pid})) { exit 1 }`;
+        const result = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', command],
+          { windowsHide: true, encoding: 'utf8', timeout: 10_000 });
+        if (result.error) throw result.error;
+        assert.equal(result.status, 0, `Could not activate installed Client: ${result.stderr}`);
+      },
+    });
+  }
+  async call(name, ...args) {
+    await this.focus();
+    return this.evaluate(`window.desktop[${JSON.stringify(name)}](...${JSON.stringify(args)})`);
+  }
+  async callWithConfirmation(name, ...args) {
+    await this.focus();
+    await this.evaluate(`window.__stockRelayConfirmation = window.desktop[${JSON.stringify(name)}](...${JSON.stringify(args)}); true`);
+    approveModal(this.child.pid);
+    return this.evaluate('window.__stockRelayConfirmation');
+  }
+  async close() {
+    this.socket?.close();
+    if (this.child && this.child.exitCode === null && this.child.signalCode === null) {
+      const result = spawnSync('taskkill.exe', ['/PID', String(this.child.pid), '/T', '/F'],
+        { windowsHide: true, encoding: 'utf8', timeout: 10_000 });
+      if (result.error) throw result.error;
+      await new Promise(resolve => {
+        if (this.child.exitCode !== null || this.child.signalCode !== null) return resolve();
+        const timer = setTimeout(() => { this.child.kill(); resolve(); }, 10_000);
+        this.child.once('exit', () => { clearTimeout(timer); resolve(); });
+      });
+      assert.ok(this.child.exitCode !== null || this.child.signalCode !== null,
+        `Installed Client did not exit before profile reopen: ${result.stderr}`);
+    }
+  }
+}
+
+async function issueAdmission(profileId) {
+  copiedInvite = undefined;
+  const current = await operatorCall('invites.list');
+  const review = await operatorCall('invites.preview', { pageId: current.pageId, kind: 'create', profileId,
+    expiresAtMs: Date.now() + 5 * 60_000, grantExpiresAtMs: Date.now() + 30 * 60_000 });
+  assert.equal((await operatorCall('invites.commit', { previewId: review.previewId })).kind, 'create');
+  const carrier = decodeRelayInvitation(copiedInvite);
+  assert.equal(carrier?.profileId, profileId);
+  assert.equal(carrier?.origin, input.origin);
+  assert.equal(carrier?.tlsFingerprint, input.fingerprint);
+  return copiedInvite;
+}
+
+const clients = input.profiles.map(profile => new InstalledClient(profile));
+try {
+  await clients[0].start();
+  await clients[1].start();
+  assert.notEqual(clients[0].identity.profileId, clients[1].identity.profileId);
+  for (const client of clients) {
+    const invitation = await issueAdmission(client.identity.profileId);
+    const preview = await client.call('friendsRelayInvitationPreview', invitation);
+    assert.equal(preview.status, 'ready', `installed invitation preview: ${JSON.stringify(preview)}`);
+    const applied = await client.callWithConfirmation('friendsRelayInvitationApply', preview.token);
+    assert.equal(applied.status, 'admitted', `installed invitation apply: ${JSON.stringify(applied)}`);
+  }
+  const receiver = clients[1], sender = clients[0];
+  const routes = await receiver.call('listFriendsOwnInviteRoutes', receiver.identity.profileId, null);
+  assert.equal(routes.status, 'ready', `own invite routes: ${JSON.stringify(routes)}`);
+  const selected = routes.routes.find(item => item.route?.relayId === input.relayId);
+  assert.ok(selected, `new Relay route absent from installed own invites: ${JSON.stringify(routes)}`);
+  const listed = await receiver.call('listFriendsOwnInvites', selected.token, null);
+  assert.equal(listed.status, 'ready');
+  const ownInvite = await receiver.call('issueFriendsOwnInvite', selected.token);
+  assert.equal(ownInvite.status, 'issued', `own invite issue: ${JSON.stringify(ownInvite)}`);
+  assert.ok(ownInvite.cardText && ownInvite.friendCode);
+  const choices = await sender.call('previewFriendsRelayChoices', ownInvite.cardText);
+  assert.equal(choices.status, 'ready', `first-contact Relay choices: ${JSON.stringify(choices)}`);
+  const choice = choices.choices.find(item => item.route?.relayId === input.relayId);
+  assert.ok(choice, `installed Client did not offer the admitted Relay: ${JSON.stringify(choices)}`);
+  const selectedRoute = await sender.callWithConfirmation('applyFriendsRelayChoice', choice.token);
+  assert.equal(selectedRoute.status, 'selected', `first-contact Relay selection: ${JSON.stringify(selectedRoute)}`);
+  const request = await sender.call('previewFriendsFirstContact', ownInvite.cardText, ownInvite.friendCode);
+  assert.equal(request.status, 'ready', `first contact preview: ${JSON.stringify(request)}`);
+  const queued = await sender.callWithConfirmation('queueFriendsFirstContact', request.token);
+  assert.equal(queued.status, 'queued', `first contact queue: ${JSON.stringify(queued)}`);
+  const incoming = await eventually(() => receiver.call('listFriendsRequests', null), page =>
+    page?.status === 'ready' && page.rows?.some(row => row.peerId === sender.identity.profileId && row.direction === 'incoming'),
+  'installed incoming friend request', 90_000);
+  const row = incoming.rows.find(item => item.peerId === sender.identity.profileId && item.direction === 'incoming');
+  assert.match(row.actionToken ?? '', /^[a-f0-9]{32}$/u);
+  const accepted = await receiver.call('resolveFriendsRequest', sender.identity.profileId, row.actionToken, 'accept');
+  assert.equal(accepted.status, 'queued', `friendship acceptance: ${JSON.stringify(accepted)}`);
+  await eventually(() => sender.call('getFriendsRelationship', receiver.identity.profileId),
+    item => item?.status === 'ready' && item.relationship === 'friends',
+    'sender accepted friendship', 90_000);
+  const open = await eventually(() => sender.call('openFriendsConversation', receiver.identity.profileId),
+    page => page?.status === 'ready' && Boolean(page.sendToken) && Boolean(page.deliveryToken),
+  'sendable installed conversation', 60_000);
+  const message = 'Stock installed Relay E2E ' + Date.now().toString(36);
+  const sent = await sender.call('sendFriendsConversation', receiver.identity.profileId, message, open.sendToken);
+  assert.ok(['queued', 'recovered'].includes(sent.status), `installed send: ${JSON.stringify(sent)}`);
+  await eventually(() => receiver.call('openFriendsConversation', sender.identity.profileId), page =>
+    page?.status === 'ready' && page.items?.some(item => item.text === message), 'received authenticated text', 90_000);
+  await eventually(() => sender.call('readFriendsDeliveryStatuses', receiver.identity.profileId, open.deliveryToken, [sent.messageId]),
+    reply => reply?.status === 'ready' && reply.items?.some(item => item.messageId === sent.messageId &&
+      ['device-delivered', 'read'].includes(item.deliveryStatus)),
+  'authenticated device receipt', 90_000);
+  await Promise.all(clients.map(client => client.close()));
+  for (const client of clients) await client.start();
+  const reopened = await sender.call('openFriendsConversation', receiver.identity.profileId);
+  assert.equal(reopened.status, 'ready');
+  assert.ok(reopened.items?.some(item => item.messageId === sent.messageId && item.text === message),
+    'SQLCipher reopen lost the authenticated outgoing message');
+  console.log(JSON.stringify({ result: 'FRIENDS_STOCK_INSTALLED_RELAY_E2E_PASS',
+    profiles: clients.map(client => client.identity.profileId), relayId: input.relayId, syntheticPublicAlias: true,
+    internetReachabilityQualified: false, messageId: sent.messageId, receiptQualified: true }));
+} finally {
+  for (const client of clients) await client.close();
+}

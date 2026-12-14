@@ -109,3 +109,36 @@ func TestWindowsCommunityStartPreflightDeniesUncertainEvidence(t *testing.T) {
 		t.Fatalf("invalid evidence path did not block start: %v, %v", checked, err)
 	}
 }
+
+func TestWindowsCommunityStartPreflightSeparatesPartialHostEvidenceFromRelay(t *testing.T) {
+	for _, name := range []string{"relay-floor-lineage.journal", "relay-capacity-policy.journal",
+		"pawtalk-relay-capacity-witness", "pawtalk-relay-capacity-command", "pawtalk-host-identity"} {
+		t.Run(name, func(t *testing.T) {
+			root, control, _ := windowsManagerPointerFixture(t)
+			path := filepath.Join(control, name)
+			if name == "pawtalk-relay-capacity-witness" || name == "pawtalk-relay-capacity-command" || name == "pawtalk-host-identity" {
+				path = filepath.Join(filepath.Dir(control), name)
+				if err := os.Mkdir(path, 0700); err != nil {
+					t.Fatal(err)
+				}
+			} else if err := os.WriteFile(path, []byte("partial"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			calls := 0
+			checked, err := prepareWindowsOrdinaryServerStart(root, func(string) error {
+				calls++
+				return nil // Qualified Community-only launch may proceed.
+			})
+			if !checked || err != nil || calls != 1 {
+				t.Fatalf("Community-only preflight skipped for partial Host evidence: %v, %v, calls=%d", checked, err, calls)
+			}
+			checked, err = prepareWindowsOrdinaryServerStart(root, func(string) error {
+				calls++
+				return errWindowsCommunityStartUnverified
+			})
+			if checked || !errors.Is(err, errWindowsCommunityStartUnverified) || calls != 2 {
+				t.Fatalf("unverified Community launch accepted: %v, %v, calls=%d", checked, err, calls)
+			}
+		})
+	}
+}

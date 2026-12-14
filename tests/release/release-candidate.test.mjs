@@ -200,7 +200,7 @@ test('actual workflow enforces preflight before tags and separate publication ap
   assert.match(w.jobs.plan.if,/IlyaRusskikh\/PawTalk/);
   assert.equal(w.jobs.verify.with.component,'${{ matrix.component }}');
   assert.equal(w.jobs.verify.with['skip-infrastructure'],true);
-  assert.equal(check.jobs.infrastructure.if,'${{ !inputs.skip-infrastructure }}');
+  assert.equal(check.jobs.infrastructure.if,'${{ !inputs.skip-infrastructure && !inputs.ear14_qa }}');
   for (const infra of [check.jobs.infrastructure,w.jobs.infrastructure]) {
     assert.ok(infra.steps.some(step=>step.run === 'node tooling/ci/check-release-notes.mjs'));
     assert.ok(infra.steps.some(step=>step.run?.includes('tests/release/release-notes.test.mjs')));
