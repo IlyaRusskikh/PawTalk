@@ -180,8 +180,10 @@ async function launch(packageDir, profile, action, id, direct) {
   delete env.PAWTALK_FRIENDS_STOCK_QA;
   delete env.PAWTALK_FRIENDS_PRODUCTION_STAGE;
   delete env.PAWTALK_EAR14_INSTALLED_QA;
+  env.PAWTALK_EAR14_POLICY_QA = '1';
   const child = spawn(path.join(packageDir, 'PawTalk.exe'), ['--smoke', '--inspect=127.0.0.1:0',
-    '--remote-debugging-address=127.0.0.1', '--remote-debugging-port=0', `--user-data-dir=${profile}`],
+    '--ear14-qa-policy', '--remote-debugging-address=127.0.0.1', '--remote-debugging-port=0',
+    `--user-data-dir=${profile}`],
   { cwd: packageDir, env, windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] });
   let stderr = '';
   child.stderr.on('data', bytes => { stderr = (stderr + bytes.toString()).slice(-4096); });
@@ -280,7 +282,8 @@ async function launch(packageDir, profile, action, id, direct) {
     } while (Date.now() < accessDeadline);
     // Older builds predate Paw Lock and may report system access available even
     // though their safeStorage provider correctly rejects a direct-DPAPI root.
-    if (action !== 'denied') assert.equal(access, 'available', `Friends system access unavailable: ${access}`);
+    if (action !== 'denied') assert.equal(access, 'available', `Friends system access unavailable: ${access}; ` +
+      JSON.stringify(stderr.split(/\r?\n/).filter(line => line.includes('EAR14_POLICY ')).slice(-4)));
     const identity = await evaluate(pageSocket, action === 'create'
       ? 'window.desktop.createFriendsIdentity().then(v=>({ok:true,id:v?.profileId}),e=>({ok:false,error:String(e)}))'
       : 'window.desktop.getFriendsIdentity().then(v=>({ok:true,id:v?.profileId}),e=>({ok:false,error:String(e)}))');

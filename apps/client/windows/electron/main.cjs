@@ -346,6 +346,9 @@ function configureFriendsHistory(identity, documentUrl, messaging, pawMigration,
   const stockQADiagnostics = app.isPackaged && process.argv.includes('--friends-stock-qa-visible') &&
     process.env.GITHUB_ACTIONS === 'true' && process.env.CI === 'true' &&
     process.env.PAWTALK_FRIENDS_STOCK_QA === 'qualified-native-candidate';
+  const ear14PolicyDiagnostics = app.isPackaged && process.argv.includes('--ear14-qa-policy') &&
+    process.env.GITHUB_ACTIONS === 'true' && process.env.CI === 'true' &&
+    process.env.PAWTALK_EAR14_POLICY_QA === '1';
   const loggedStockQAPolicies = new Set();
   function logStockQAPolicy(state) {
     const report = JSON.stringify(state);
@@ -377,7 +380,8 @@ function configureFriendsHistory(identity, documentUrl, messaging, pawMigration,
     }),
     onBlocked() { toasts.clear(); revokeHistory(); },
     publish: publishAccess,
-    onPolicyLoad: stockQADiagnostics ? logStockQAPolicy : undefined,
+    onPolicyLoad: stockQADiagnostics ? logStockQAPolicy : ear14PolicyDiagnostics
+      ? state => console.error('EAR14_POLICY', JSON.stringify(state)) : undefined,
   });
   stage.onAbort(() => access.dispose());
   const openStore = async (profileId, initialize) => {
