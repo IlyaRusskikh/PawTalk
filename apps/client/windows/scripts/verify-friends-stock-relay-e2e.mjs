@@ -48,6 +48,7 @@ async function eventually(work, ready, description, timeout = 60_000) {
 
 function approveModal(pid) {
   const command = `
+$ErrorActionPreference = 'Stop'
 Add-Type @'
 using System;
 using System.Runtime.InteropServices;
@@ -63,7 +64,8 @@ public static class PawInstalledDialog {
   public static IntPtr Find(int target) {
     IntPtr result = IntPtr.Zero;
     EnumWindows((window, state) => {
-      GetWindowThreadProcessId(window, out uint process);
+      uint process;
+      GetWindowThreadProcessId(window, out process);
       var name = new StringBuilder(32);
       GetClassName(window, name, name.Capacity);
       if (process == (uint)target && name.ToString() == "#32770" && IsWindowVisible(window)) {
