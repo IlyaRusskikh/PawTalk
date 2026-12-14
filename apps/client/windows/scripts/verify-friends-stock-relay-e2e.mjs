@@ -88,6 +88,12 @@ $shell = New-Object -ComObject WScript.Shell
 if ([PawInstalledDialog]::GetForegroundWindow() -ne $dialog) { throw 'Installed confirmation dialog did not gain focus' }
 Start-Sleep -Milliseconds 100
 $shell.SendKeys('{TAB}{ENTER}')
+$deadline = [DateTime]::UtcNow.AddSeconds(3)
+do {
+  if ([PawInstalledDialog]::Find(${pid}) -eq [IntPtr]::Zero) { exit 0 }
+  Start-Sleep -Milliseconds 100
+} while ([DateTime]::UtcNow -lt $deadline)
+throw 'Installed confirmation dialog remained open after native keyboard approval'
 `;
   const result = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', command],
     { windowsHide: true, encoding: 'utf8', timeout: 20_000 });
@@ -191,10 +197,11 @@ class InstalledClient {
     }
     const installedWindow = await this.mainEvaluate(`(()=>{const window=process.mainModule.require('electron').BrowserWindow.getAllWindows()[0];
       window.restore();window.show();window.focus();return {pid:process.pid,visible:window.isVisible(),
-        minimized:window.isMinimized()}})()`);
+        minimized:window.isMinimized(),handle:window.getNativeWindowHandle().readBigUInt64LE(0).toString()}})()`);
     assert.equal(installedWindow.visible, true, 'Installed Client window remained hidden');
     assert.equal(installedWindow.minimized, false, 'Installed Client window remained minimized');
     assert.ok(Number.isInteger(installedWindow.pid) && installedWindow.pid > 0);
+    assert.match(installedWindow.handle, /^[1-9][0-9]*$/u);
     this.mainPid = installedWindow.pid;
     try { await requireInstalledMainForeground({
       bringToFront: () => this.rpc('Page.bringToFront'),
@@ -202,12 +209,29 @@ class InstalledClient {
       documentFocused: () => this.evaluate('document.visibilityState === "visible" && document.hasFocus()'),
       windowActive: () => this.evaluate('window.desktop.windowActive()'),
       activateWindow: () => {
-        const command = `$shell = New-Object -ComObject WScript.Shell;
+        const command = `
+          Add-Type @'
+using System;
+using System.Runtime.InteropServices;
+public static class PawInstalledForeground {
+  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr window);
+  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr window, out uint process);
+}
+'@
+          $target = [IntPtr]::new([Int64]::Parse('${installedWindow.handle}'));
+          $shell = New-Object -ComObject WScript.Shell;
           $deadline = [DateTime]::UtcNow.AddSeconds(3);
           do {
-            if ($shell.AppActivate(${installedWindow.pid}) -or $shell.AppActivate('PawTalk')) { exit 0 }
+            [void]$shell.AppActivate(${installedWindow.pid});
+            [void][PawInstalledForeground]::SetForegroundWindow($target);
+            if ([PawInstalledForeground]::GetForegroundWindow() -eq $target) { exit 0 }
             Start-Sleep -Milliseconds 100
           } while ([DateTime]::UtcNow -lt $deadline)
+          $foreground = [PawInstalledForeground]::GetForegroundWindow();
+          [uint32]$foregroundPid = 0;
+          [void][PawInstalledForeground]::GetWindowThreadProcessId($foreground, [ref]$foregroundPid);
+          Write-Error "Target handle ${installedWindow.handle} did not gain foreground; current process $foregroundPid";
           exit 1`;
         const result = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', command],
           { windowsHide: true, encoding: 'utf8', timeout: 10_000 });

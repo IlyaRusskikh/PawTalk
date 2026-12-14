@@ -170,6 +170,7 @@ const communityOrigin = 'https://ear14-community.invalid';
 const communityFile = profile => path.join(profile, 'credentials', sha(Buffer.from(communityOrigin)) + '.secret');
 const storageFile = (profile, id) => path.join(profile, 'messenger', id, 'storage.key');
 const databaseFile = (profile, id) => path.join(profile, 'messenger', id, 'messenger.db');
+const localStateFile = profile => path.join(profile, 'Local State');
 const kind = bytes => bytes.subarray(0, 21).toString('ascii') === 'PAWTALK-FRIENDS-DPAPI' ? 'direct' :
   bytes.subarray(0, 3).toString('ascii') === 'v10' ? 'legacy' : 'unknown';
 
@@ -297,7 +298,10 @@ async function launch(packageDir, profile, action, id, direct) {
           localStatePresent:fs.existsSync(path.join(app.getPath('userData'),'Local State')),
           friends:await readable(${JSON.stringify(rootFile(profile))}),
           community:await readable(${JSON.stringify(communityFile(profile))})};
-      })()`).catch(() => ({ probe: 'unavailable' }));
+      })()`).catch(error => ({ probe: error?.message === 'Inspector timed out' ? 'inspector-timeout'
+        : error?.message === 'Inspector closed' ? 'inspector-closed'
+          : error?.message?.startsWith('Main inspector unavailable:') ? 'main-endpoint-unavailable'
+            : 'runtime-exception' }));
     }
     if (action !== 'denied') assert.equal(access, 'available', `Friends system access unavailable: ${access}; ` +
       JSON.stringify({ policy: stderr.split(/\r?\n/).filter(line => line.includes('EAR14_POLICY ')).slice(-4),
@@ -372,6 +376,10 @@ try {
   const legacyRoot = await readFile(rootFile(legacyProfile));
   const legacyCommunity = await readFile(communityFile(legacyProfile));
   const legacyStorage = await readFile(storageFile(legacyProfile, legacy.identity.id));
+  const legacyLocalState = await readFile(localStateFile(legacyProfile)).catch(error => {
+    if (error.code === 'ENOENT') return null;
+    throw error;
+  });
   assert.equal(kind(legacyRoot), 'legacy'); assert.equal(kind(legacyStorage), 'legacy');
   stage('direct-upgrade');
   await install(current, installation, work); stage('direct-installed'); await verifyInstalled(installation, current);
@@ -379,6 +387,13 @@ try {
   assert.equal(sha(await readFile(communityFile(legacyProfile))), sha(legacyCommunity), 'Installer changed Community credential');
   assert.equal(sha(await readFile(storageFile(legacyProfile, legacy.identity.id))), sha(legacyStorage),
     'Installer changed legacy storage key');
+  const upgradedLocalState = await readFile(localStateFile(legacyProfile)).catch(error => {
+    if (error.code === 'ENOENT') return null;
+    throw error;
+  });
+  assert.equal(upgradedLocalState === null, legacyLocalState === null, 'Installer changed Local State presence');
+  if (legacyLocalState !== null) assert.equal(sha(upgradedLocalState), sha(legacyLocalState),
+    'Installer changed legacy Local State');
   stage('legacy-read-on-direct');
   const upgraded = await launch(installation, legacyProfile, 'read', legacy.identity.id, true);
   assert.equal(upgraded.identity.ok, true); assert.deepEqual(upgraded.operations, { community: true, storage: true });
