@@ -124,7 +124,8 @@ async function verifyInstalled(packageDir, expected) {
     assert.ok(info.size > 0 && info.size <= 1024 * 1024, `Oversized installed ASAR source ${relative}`);
     const source = execFileSync('git', ['show', `${expected.sourceHead}:${relative}`],
       { cwd: root, maxBuffer: 2 * 1024 * 1024 });
-    assert.deepEqual(extractFile(archive, entry), source,
+    const installed = extractFile(archive, entry);
+    assert.equal(sha(installed), sha(source),
       `Installed ${relative} differs from source revision`);
   }
   verifiedAsarDigests.add(asarDigest);
