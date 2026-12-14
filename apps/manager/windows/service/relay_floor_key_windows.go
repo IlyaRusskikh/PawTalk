@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"strings"
 
+	"pawtalk/manager-host/relayfloor"
+
 	"golang.org/x/sys/windows"
 )
 
@@ -140,11 +142,9 @@ func readWindowsRelayFloorHostKeyForOwner(dir *windowsRelayFloorDirectory, owner
 	return denied, nil
 }
 
-// These are the only native Host operations this read-only key adapter can
-// currently qualify. The transition still validates its own narrow business
-// rule and writes INTENT, F CAS, then APPLIED; no arbitrary after-F is accepted.
-// No production command invokes either operation before first activation and
-// old-Manager compatibility have been independently qualified.
+// These isolated native operations read an existing protected key and never
+// provision one. No production command invokes them before first activation,
+// live lifecycle evidence, and old-Manager compatibility are qualified.
 func (dir *windowsRelayFloorDirectory) readHostVerifiedSnapshot(selectedRoot string) (windowsRelayFloorSnapshot, error) {
 	key, err := readWindowsRelayFloorHostKey(dir, selectedRoot)
 	if err != nil {
@@ -161,4 +161,13 @@ func (dir *windowsRelayFloorDirectory) promoteHostProtocol(selectedRoot, project
 	}
 	defer clear(key[:])
 	return dir.promoteProtocol(project, operation, target, key)
+}
+
+func (dir *windowsRelayFloorDirectory) applyHostLifecycle(selectedRoot, operation string, command relayfloor.Command) error {
+	key, err := readWindowsRelayFloorHostKey(dir, selectedRoot)
+	if err != nil {
+		return err
+	}
+	defer clear(key[:])
+	return dir.applyLifecycle(operation, command, key)
 }

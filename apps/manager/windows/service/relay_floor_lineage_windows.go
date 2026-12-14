@@ -15,6 +15,8 @@ import (
 	"regexp"
 	"strconv"
 
+	"pawtalk/manager-host/relayfloor"
+
 	"golang.org/x/sys/windows"
 )
 
@@ -30,16 +32,17 @@ var windowsRelayFloorProject = regexp.MustCompile(`^pawtalk-[0-9a-f]{12}$`)
 var windowsRelayFloorOperation = regexp.MustCompile(`^[0-9a-f]{32}$`)
 
 type windowsRelayFloorLineageRecord struct {
-	Schema    int    `json:"schema"`
-	Phase     string `json:"phase"`
-	Sequence  uint64 `json:"sequence"`
-	Operation string `json:"operation"`
-	Prior     string `json:"prior"`
-	Before    string `json:"before"`
-	After     string `json:"after"`
-	BeforeRaw []byte `json:"beforeRaw,omitempty"`
-	AfterRaw  []byte `json:"afterRaw,omitempty"`
-	MAC       string `json:"mac"`
+	Schema    int                 `json:"schema"`
+	Phase     string              `json:"phase"`
+	Sequence  uint64              `json:"sequence"`
+	Operation string              `json:"operation"`
+	Prior     string              `json:"prior"`
+	Before    string              `json:"before"`
+	After     string              `json:"after"`
+	BeforeRaw []byte              `json:"beforeRaw,omitempty"`
+	AfterRaw  []byte              `json:"afterRaw,omitempty"`
+	Command   *relayfloor.Command `json:"command,omitempty"`
+	MAC       string              `json:"mac"`
 }
 
 func windowsRelayFloorRecordMAC(key [32]byte, record windowsRelayFloorLineageRecord) (string, error) {
@@ -337,6 +340,7 @@ func verifyWindowsRelayFloorLineage(records []windowsRelayFloorLineageRecord, ke
 		switch record.Phase {
 		case "BASELINE":
 			if index != 0 || record.Before != record.After ||
+				record.Command != nil ||
 				!validWindowsRelayFloorRaw(record.BeforeRaw, record.Before) ||
 				!bytes.Equal(record.BeforeRaw, record.AfterRaw) ||
 				!validWindowsRelayFloorPromotionBase(record.BeforeRaw, record.Operation) {
@@ -352,21 +356,28 @@ func verifyWindowsRelayFloorLineage(records []windowsRelayFloorLineageRecord, ke
 				!bytes.Equal(record.BeforeRaw, currentRaw) {
 				return errWindowsRelayFloorAtomic
 			}
-			var successor struct {
-				Project         string `json:"project"`
-				MinimumProtocol int    `json:"minimumProtocol"`
+			var planned []byte
+			var err error
+			if record.Command == nil {
+				var successor struct {
+					Project         string `json:"project"`
+					MinimumProtocol int    `json:"minimumProtocol"`
+				}
+				if json.Unmarshal(record.AfterRaw, &successor) != nil {
+					return errWindowsRelayFloorAtomic
+				}
+				planned, err = planWindowsRelayFloorProtocolPromotion(record.BeforeRaw,
+					successor.Project, record.Operation, successor.MinimumProtocol)
+			} else {
+				planned, err = relayfloor.Plan(record.BeforeRaw, *record.Command)
 			}
-			if json.Unmarshal(record.AfterRaw, &successor) != nil {
-				return errWindowsRelayFloorAtomic
-			}
-			planned, err := planWindowsRelayFloorProtocolPromotion(record.BeforeRaw,
-				successor.Project, record.Operation, successor.MinimumProtocol)
 			if err != nil || !bytes.Equal(planned, record.AfterRaw) {
 				return errWindowsRelayFloorAtomic
 			}
 			operations[record.Operation] = true
 		case "APPLIED":
 			if index == 0 || records[index-1].Phase != "INTENT" ||
+				record.Command != nil ||
 				record.Operation != records[index-1].Operation ||
 				record.Before != records[index-1].Before || record.After != records[index-1].After ||
 				len(record.BeforeRaw) != 0 || len(record.AfterRaw) != 0 {
@@ -566,6 +577,87 @@ func (dir *windowsRelayFloorDirectory) promoteProtocol(project, operation string
 		return err
 	}
 	return dir.completeFloorIntent(records, key)
+}
+
+// applyLifecycle is an isolated native transition primitive. A future Host
+// entry point must establish the exact live Server/payload predicate and the
+// single-writer cutover before calling it. It never accepts raw successor F.
+func (dir *windowsRelayFloorDirectory) applyLifecycle(operation string, command relayfloor.Command, key [32]byte) error {
+	if dir == nil || key == [32]byte{} || !windowsRelayFloorOperation.MatchString(operation) {
+		return errWindowsRelayFloorAtomic
+	}
+	snapshot, err := dir.readVerifiedSnapshot(key)
+	if err != nil {
+		return err
+	}
+	records, current := snapshot.records, snapshot.raw
+	last := records[len(records)-1]
+	if last.Phase == "INTENT" {
+		if last.Operation != operation || last.Command == nil || *last.Command != command {
+			return errWindowsRelayFloorAtomic
+		}
+		planned, err := relayfloor.Plan(last.BeforeRaw, command)
+		if err != nil || !bytes.Equal(planned, last.AfterRaw) {
+			return errWindowsRelayFloorAtomic
+		}
+		if snapshot.state == windowsRelayFloorIntentBefore {
+			var expected [32]byte
+			decoded, _ := hex.DecodeString(last.Before)
+			copy(expected[:], decoded)
+			if err := dir.writeCAS(expected, last.AfterRaw); err != nil {
+				return err
+			}
+		} else if snapshot.state != windowsRelayFloorIntentAfter {
+			return errWindowsRelayFloorAtomic
+		}
+		return dir.completeFloorIntent(records, key)
+	}
+	if last.Phase != "BASELINE" && last.Phase != "APPLIED" {
+		return errWindowsRelayFloorAtomic
+	}
+	if last.After != windowsRelayFloorDigest(current) {
+		return errWindowsRelayFloorAtomic
+	}
+	if last.Phase == "APPLIED" && last.Operation == operation {
+		intent := records[len(records)-2]
+		if intent.Command == nil || *intent.Command != command {
+			return errWindowsRelayFloorAtomic
+		}
+		planned, err := relayfloor.Plan(intent.BeforeRaw, command)
+		if err != nil || !bytes.Equal(planned, intent.AfterRaw) || !bytes.Equal(current, intent.AfterRaw) {
+			return errWindowsRelayFloorAtomic
+		}
+		return nil
+	}
+	for _, record := range records {
+		if record.Operation == operation {
+			return errWindowsRelayFloorAtomic
+		}
+	}
+	after, err := relayfloor.Plan(current, command)
+	if err != nil {
+		return errWindowsRelayFloorAtomic
+	}
+	beforeHash, afterHash := windowsRelayFloorDigest(current), windowsRelayFloorDigest(after)
+	intent, err := windowsRelayFloorNextRecord(records, "INTENT", operation, beforeHash, afterHash, current, after, key)
+	if err != nil {
+		return err
+	}
+	intent.Command = &command
+	intent.MAC, err = windowsRelayFloorRecordMAC(key, intent)
+	if err != nil {
+		return err
+	}
+	if err := dir.appendLineage(intent, records, key); err != nil {
+		return err
+	}
+	var expected [32]byte
+	decoded, _ := hex.DecodeString(beforeHash)
+	copy(expected[:], decoded)
+	if err := dir.writeCAS(expected, after); err != nil {
+		return err
+	}
+	return dir.completeFloorIntent(append(records, intent), key)
 }
 
 func (dir *windowsRelayFloorDirectory) completeFloorIntent(records []windowsRelayFloorLineageRecord, key [32]byte) error {

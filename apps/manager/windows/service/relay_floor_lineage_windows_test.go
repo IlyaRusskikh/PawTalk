@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"pawtalk/manager-host/relayfloor"
 )
 
 const testWindowsFloorProject = "pawtalk-123456789abc"
@@ -17,6 +19,88 @@ const testWindowsFloorOperation = "123456789abcdef0123456789abcdef0"
 
 func testWindowsFloorRaw() []byte {
 	return []byte(`{"schema":2,"project":"pawtalk-123456789abc","minimumProtocol":2,"authority":{"relayId":"` + strings.Repeat("d", 64) + `","generation":"` + strings.Repeat("a", 64) + `","committed":{"revision":1,"operation":"` + strings.Repeat("b", 64) + `","digest":"` + strings.Repeat("c", 64) + `"},"pending":null}}`)
+}
+
+func TestWindowsRelayFloorLifecycleIntentCASAppliedRestart(t *testing.T) {
+	for _, afterCAS := range []bool{false, true} {
+		t.Run(map[bool]string{false: "before CAS", true: "after CAS"}[afterCAS], func(t *testing.T) {
+			root := windowsRelayQualifiedTestDirectory(t)
+			path := filepath.Join(root, "control")
+			if err := os.Mkdir(path, 0700); err != nil {
+				t.Fatal(err)
+			}
+			dir, err := openWindowsRelayFloorDirectory(path, testWindowsRelayFloorOwner)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer dir.close()
+			key := sha256.Sum256([]byte("synthetic host key"))
+			before := testWindowsFloorRaw()
+			if err := dir.writeCAS([32]byte{}, before); err != nil {
+				t.Fatal(err)
+			}
+			if err := dir.establishVerifiedLineage(testWindowsFloorOperation, key,
+				func(raw []byte) bool { return bytes.Equal(raw, before) }); err != nil {
+				t.Fatal(err)
+			}
+			command := relayfloor.Command{Kind: relayfloor.Prepare, Project: testWindowsFloorProject,
+				RelayID: strings.Repeat("d", 64), Generation: strings.Repeat("a", 64),
+				Head:      relayfloor.Head{Revision: 1, Operation: strings.Repeat("b", 64), Digest: strings.Repeat("c", 64)},
+				Successor: relayfloor.Head{Revision: 2, Operation: strings.Repeat("e", 64), Digest: strings.Repeat("f", 64)}}
+			operation := "abcdef0123456789abcdef0123456789"
+			after, err := relayfloor.Plan(before, command)
+			if err != nil {
+				t.Fatal(err)
+			}
+			records, err := dir.readLineage()
+			if err != nil {
+				t.Fatal(err)
+			}
+			intent, err := windowsRelayFloorNextRecord(records, "INTENT", operation,
+				windowsRelayFloorDigest(before), windowsRelayFloorDigest(after), before, after, key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			intent.Command = &command
+			intent.MAC, err = windowsRelayFloorRecordMAC(key, intent)
+			if err != nil || dir.appendLineage(intent, records, key) != nil {
+				t.Fatal("intent was not durable")
+			}
+			if afterCAS {
+				if err := dir.writeCAS(sha256.Sum256(before), after); err != nil {
+					t.Fatal(err)
+				}
+			}
+			dir.close()
+			dir, err = openWindowsRelayFloorDirectory(path, testWindowsRelayFloorOwner)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer dir.close()
+			wrong := command
+			wrong.Successor.Digest = strings.Repeat("0", 64)
+			if err := dir.applyLifecycle(operation, wrong, key); err == nil {
+				t.Fatal("changed retry accepted")
+			}
+			if err := dir.applyLifecycle("11111111111111111111111111111111", command, key); err == nil {
+				t.Fatal("foreign operation completed intent")
+			}
+			if err := dir.applyLifecycle(operation, command, key); err != nil {
+				t.Fatal(err)
+			}
+			if err := dir.applyLifecycle(operation, command, key); err != nil {
+				t.Fatalf("lost reply retry: %v", err)
+			}
+			confirmed, err := dir.readCurrent()
+			if err != nil || !bytes.Equal(confirmed, after) {
+				t.Fatal("incorrect F after restart")
+			}
+			records, err = dir.readLineage()
+			if err != nil || len(records) != 3 || records[2].Phase != "APPLIED" {
+				t.Fatal("intent was not applied exactly once")
+			}
+		})
+	}
 }
 
 func TestWindowsRelayFloorPromotionPlannerRejectsAmbiguousInput(t *testing.T) {
