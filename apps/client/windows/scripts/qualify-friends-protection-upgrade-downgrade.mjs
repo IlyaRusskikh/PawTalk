@@ -6,6 +6,7 @@ import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { extractFile, listPackage } from '@electron/asar';
+import { requireInstalledMainForeground } from './friends-stock-main-foreground.mjs';
 
 // Opt-in native QA for two unpublished, source-identified Electron packages.
 // This qualifies their exact identity containers, not a released updater.
@@ -131,7 +132,7 @@ async function launch(packageInfo, profile, expression, mainExpression = null) {
   delete env.PAWTALK_DEV_URL;
   const child = spawn(packageInfo.exe, ['--smoke', '--inspect=127.0.0.1:0', '--remote-debugging-address=127.0.0.1',
     '--remote-debugging-port=0', `--user-data-dir=${profile}`], {
-    cwd: path.dirname(packageInfo.exe), env, windowsHide: true,
+    cwd: path.dirname(packageInfo.exe), env, windowsHide: process.env.PAWTALK_EAR14_STORAGE_PROBE !== '1',
     stdio: ['ignore', 'ignore', 'pipe'],
   });
   let stderr = '';
@@ -183,6 +184,30 @@ async function launch(packageInfo, profile, expression, mainExpression = null) {
       if (response.exceptionDetails) throw new Error(JSON.stringify(response.exceptionDetails));
       return response.result.value;
     } finally { inspector.close(); }
+  }
+  async function qualifyHistoryIPC() {
+    await evaluateMain(`(()=>{const window=process.mainModule.require('electron').BrowserWindow.getAllWindows()[0];
+      window.show();window.focus();return true})()`);
+    await requireInstalledMainForeground({
+      bringToFront: () => rpc('Page.bringToFront'),
+      focusDocument: () => evaluate('window.focus()'),
+      documentFocused: () => evaluate('document.visibilityState === "visible" && document.hasFocus()'),
+      windowActive: () => evaluate('window.desktop.windowActive()'),
+      activateWindow() {
+        const command = `$shell = New-Object -ComObject WScript.Shell; if (-not $shell.AppActivate(${child.pid})) { exit 1 }`;
+        const result = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', command],
+          { windowsHide: true, encoding: 'utf8', timeout: 10_000 });
+        if (result.error) throw result.error;
+        assert.equal(result.status, 0, `Could not activate QA Client window: ${result.stderr}`);
+      },
+    });
+    let history;
+    for (let attempt = 0; attempt < 50; attempt++) {
+      history = await evaluate('window.desktop.initializeFriendsStorage().then(value => value?.status ?? null, error => String(error))');
+      if (history !== 'busy') break;
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    assert.equal(history, 'initialized', `Packaged Friends history IPC failed: ${history}`);
   }
   async function quitMain() {
     // The old Electron v10 key must reach Chromium Local State before moving
@@ -247,12 +272,17 @@ async function launch(packageInfo, profile, expression, mainExpression = null) {
     }
     assert.equal(accessState, 'available', 'Friends system access remained unavailable');
     const rendered = await evaluate(expression);
+    let main = mainExpression === null ? null : await evaluateMain(mainExpression);
     if (process.env.PAWTALK_EAR14_STORAGE_PROBE === '1' && expression === create) {
       assert.match(rendered.profileId, /^[a-f0-9]{64}$/);
-      const result = await evaluateMain(storageProbe(rendered.profileId, packageInfo.direct, 'initialize'));
-      assert.deepEqual(result, { ok: true }, JSON.stringify(result));
+      if (packageInfo.direct) await qualifyHistoryIPC();
+      main = await evaluateMain(storageProbe(rendered.profileId, packageInfo.direct,
+        packageInfo.direct ? 'open' : 'initialize'));
+      assert.deepEqual(main, { ok: true }, JSON.stringify(main));
     }
-    return mainExpression === null ? rendered : { rendered, main: await evaluateMain(mainExpression) };
+    if (process.env.PAWTALK_EAR14_STORAGE_PROBE === '1' && main?.ok === true &&
+        (expression !== create || !packageInfo.direct)) await qualifyHistoryIPC();
+    return mainExpression === null ? rendered : { rendered, main };
   } finally {
     socket?.close();
     if (child.exitCode === null && child.signalCode === null) {
@@ -383,7 +413,8 @@ try {
     oldAsarSha256: oldPackage.asarSha256, newAsarSha256: newPackage.asarSha256,
     legacyRootPreserved: true, directRootPreserved: true, separateProfiles: true,
     productionInstallerQualified: false, storageKeyContainerQualified: Boolean(oldStorage && directStorage),
-    storageKeyMainIPCQualified: false }));
+    storageKeyMainIPCOpenQualified: Boolean(oldStorage && directStorage),
+    directStorageFirstCreateIPCQualified: Boolean(directStorage) }));
 } finally {
   for (const profile of profiles) {
     assert.equal(path.dirname(profile), os.tmpdir());
