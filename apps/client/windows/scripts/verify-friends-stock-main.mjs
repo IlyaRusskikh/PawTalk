@@ -114,7 +114,15 @@ try {
       'focusEvents: window.__friendsStockFocusEvents }))()').catch(() => null);
     throw new Error(`${error.message}: ${JSON.stringify({ state, mainStderr: stderr })}`);
   }
-  await until('window.desktop.getFriendsIdentity().then(()=>true,()=>false)', 'Friends staged IPC');
+  try {
+    await until('window.desktop.getFriendsSystemAccess().then(state => state === "available")', 'Friends staged access');
+    await until('window.desktop.getFriendsIdentity().then(()=>true,()=>false)', 'Friends staged IPC');
+  } catch (error) {
+    const state = await evaluate('(async () => ({ access: await window.desktop.getFriendsSystemAccess(), ' +
+      'nativeActive: await window.desktop.windowActive(), documentVisible: document.visibilityState, ' +
+      'documentFocused: document.hasFocus(), focusEvents: window.__friendsStockFocusEvents }))()').catch(() => null);
+    throw new Error(`${error.message}: ${JSON.stringify({ phase, processId: child.pid, devtoolsPort, state })}`);
+  }
   if (phase === 'reopen') {
     assert.match(process.argv[5] ?? '', /^[a-f0-9]{64}$/u);
     await until(`window.desktop.getFriendsIdentity().then(identity => identity?.profileId === ${JSON.stringify(process.argv[5])})`,
@@ -207,12 +215,17 @@ $shell.SendKeys('{TAB}{ENTER}')
 } finally {
   socket?.close();
   if (child.exitCode === null && child.signalCode === null) {
+    // Terminate Chromium helpers with Main before reopening the same profile.
+    // Killing only Main can leave the profile and its DevTools endpoint in use.
+    const stopped = spawnSync('taskkill.exe', ['/PID', String(child.pid), '/T', '/F'],
+      { windowsHide: true, encoding: 'utf8', timeout: 10_000 });
+    if (stopped.error) throw stopped.error;
     await new Promise(resolve => {
-      const timer = setTimeout(resolve, 10_000);
+      if (child.exitCode !== null || child.signalCode !== null) return resolve();
+      const timer = setTimeout(() => { child.kill(); resolve(); }, 10_000);
       child.once('exit', () => { clearTimeout(timer); resolve(); });
-      child.kill();
     });
     assert.ok(child.exitCode !== null || child.signalCode !== null,
-      'Installed Client did not exit before the next verification phase');
+      `Installed Client did not exit before the next verification phase: ${stopped.stderr}`);
   }
 }

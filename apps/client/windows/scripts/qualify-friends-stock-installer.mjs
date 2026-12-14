@@ -56,8 +56,16 @@ for (const [phase, marker] of [
   const observation = JSON.parse(mainCheck.stdout.trim());
   assert.equal(observation.result, marker);
   assert.match(observation.profileId ?? '', /^[a-f0-9]{64}$/u);
-  if (phase === 'initialize') initialProfileId = observation.profileId;
-  else assert.equal(observation.profileId, initialProfileId);
+  if (phase === 'initialize') {
+    initialProfileId = observation.profileId;
+    const policyDirectory = path.join(work, 'profile', 'paw-lock');
+    const setting = JSON.parse(await readFile(path.join(policyDirectory, `${initialProfileId}.json`), 'utf8'));
+    const policyMarker = JSON.parse(await readFile(path.join(policyDirectory, `${initialProfileId}.migrated`), 'utf8'));
+    assert.deepEqual(setting, { version: 1, profileId: initialProfileId, setting: 'off', idleMinutes: 5 },
+      'Fresh installed Friends profile did not persist its Paw access setting');
+    assert.deepEqual(policyMarker, { version: 1, profileId: initialProfileId },
+      'Fresh installed Friends profile did not persist its Paw access marker');
+  } else assert.equal(observation.profileId, initialProfileId);
 }
 const installerSha256 = createHash('sha256').update(await readFile(installer)).digest('hex');
 console.log(JSON.stringify({ result: 'FRIENDS_STOCK_INSTALLED_NATIVE_PASS',
