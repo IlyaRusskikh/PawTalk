@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { friendsStockProbeEnv } from './friends-stock-probe-env.mjs';
 import { requireInstalledMainForeground } from './friends-stock-main-foreground.mjs';
@@ -26,7 +25,12 @@ const child = spawn(path.join(packageDir, 'PawTalk.exe'), [
   `--user-data-dir=${profile}`,
 ], { cwd: packageDir, env, stdio: ['ignore', 'ignore', 'pipe'] });
 let stderr = '';
-child.stderr.on('data', bytes => { stderr = (stderr + bytes.toString()).slice(-8192); });
+let devtoolsPort;
+child.stderr.on('data', bytes => {
+  stderr = (stderr + bytes.toString()).slice(-8192);
+  const listening = stderr.match(/DevTools listening on ws:\/\/127\.0\.0\.1:(\d+)\/devtools\/browser\//u);
+  if (listening) devtoolsPort = Number(listening[1]);
+});
 let socket;
 let sequence = 0;
 const requests = new Map();
@@ -57,9 +61,10 @@ try {
   while (Date.now() < deadline) {
     if (child.exitCode !== null) throw new Error(`Installed Client exited (${child.exitCode}): ${stderr}`);
     try {
-      const activePort = await readFile(path.join(profile, 'DevToolsActivePort'), 'utf8');
-      const port = Number(activePort.split(/\r?\n/, 1)[0]);
-      const response = await fetch(`http://127.0.0.1:${port}/json/list`, { signal: AbortSignal.timeout(1500) });
+      // Reusing the profile after a process exit may leave DevToolsActivePort
+      // locked by Chromium helpers. The new Main reports its own ephemeral port.
+      if (!devtoolsPort) throw new Error('Waiting for installed Main DevTools listener');
+      const response = await fetch(`http://127.0.0.1:${devtoolsPort}/json/list`, { signal: AbortSignal.timeout(1500) });
       target = (await response.json()).find(item => item.type === 'page' && item.url.startsWith('file:'));
       if (target) break;
     } catch { /* Wait for the private profile to launch. */ }
