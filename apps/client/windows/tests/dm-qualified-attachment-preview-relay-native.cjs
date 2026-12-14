@@ -232,6 +232,7 @@ async function assertNoPlaintextInFixture(root, markers) {
   } finally { await fs.unlink(control); }
   let scanned = 0;
   const unreadable = [];
+  const vanishedChromiumTemps = [];
   async function visit(directory) {
     for (const entry of await fs.readdir(directory, { withFileTypes: true })) {
       const file = path.join(directory, entry.name);
@@ -240,6 +241,16 @@ async function assertNoPlaintextInFixture(root, markers) {
       let found;
       try { found = await containsMarker(file); }
       catch (error) {
+        // Chromium atomically replaces Local State through a short-lived temp
+        // file. It can disappear between readdir and readFile while this
+        // running-Electron fixture is being inspected. The committed Local
+        // State remains part of the scan below.
+        if (error.code === 'ENOENT' && path.basename(directory) === 'electron' &&
+            /^Local State[0-9a-f-]{36}\.tmp$/i.test(entry.name) &&
+            await fs.lstat(file).then(() => false, missing => missing.code === 'ENOENT')) {
+          vanishedChromiumTemps.push(path.relative(root, file));
+          continue;
+        }
         if (error.code !== 'EBUSY') throw error;
         const held = await fs.lstat(file);
         assert.ok(entry.name === 'LOCK' && held.isFile() && held.size === 0,
@@ -254,7 +265,8 @@ async function assertNoPlaintextInFixture(root, markers) {
   await visit(root);
   assert.ok(scanned >= 3, 'Physical scan did not cover the expected fixture files');
   assert.ok(unreadable.length <= 3, 'Unexpected number of empty live browser locks');
-  return { scanned, unreadable };
+  assert.ok(vanishedChromiumTemps.length <= 3, 'Unexpected number of vanished Chromium state writes');
+  return { scanned, unreadable, vanishedChromiumTemps };
 }
 
 function rosterDevice(party) {
@@ -1118,6 +1130,7 @@ contextBridge.exposeInMainWorld('previewFixture', {
     const metrics = JSON.parse(await fs.readFile(metricsPath, 'utf8'));
     metrics.scannedFixtureFiles = physicalScan?.scanned ?? 0;
     metrics.unreadableFixtureFiles = physicalScan?.unreadable ?? [];
+    metrics.vanishedChromiumTemps = physicalScan?.vanishedChromiumTemps ?? [];
     await fs.writeFile(metricsPath, JSON.stringify(metrics, null, 2) + '\n');
   }
 }).then(() => app.exit(0), error => {
