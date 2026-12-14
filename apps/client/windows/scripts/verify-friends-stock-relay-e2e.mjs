@@ -174,6 +174,15 @@ class InstalledClient {
     } finally { socket.close(); }
   }
   async focus() {
+    // Both installed profiles stay running for delivery. Only the target may
+    // own the native foreground while Main authorizes a protected operation.
+    for (const other of clients) {
+      if (other === this || !other.mainEndpoint || other.child?.exitCode !== null ||
+          other.child?.signalCode !== null) continue;
+      const minimized = await other.mainEvaluate(`(()=>{const window=process.mainModule.require('electron').BrowserWindow.getAllWindows()[0];
+        window.minimize();return window.isMinimized()})()`);
+      assert.equal(minimized, true, 'Competing installed Client window remained visible');
+    }
     const installedWindow = await this.mainEvaluate(`(()=>{const window=process.mainModule.require('electron').BrowserWindow.getAllWindows()[0];
       window.restore();window.show();window.focus();return {pid:process.pid,visible:window.isVisible(),
         minimized:window.isMinimized()}})()`);

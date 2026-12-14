@@ -16,6 +16,12 @@ func TestWindowsOrdinaryCapacityObservationReadsOneSnapshotWithoutGenesis(t *tes
 	if _, err := readRelayWindowsCapacityObservation(t.Context(), store, binding); err == nil {
 		t.Fatal("missing schema was treated as virgin S/C")
 	}
+	if _, err := store.db.ExecContext(t.Context(), `PRAGMA journal_mode=WAL`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.ExecContext(t.Context(), `PRAGMA synchronous=FULL`); err != nil {
+		t.Fatal(err)
+	}
 	if err := store.createRelayCapacityProjectionTable(t.Context()); err != nil {
 		t.Fatal(err)
 	}

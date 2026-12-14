@@ -125,8 +125,16 @@ async function verifyInstalled(packageDir, expected) {
     const source = execFileSync('git', ['show', `${expected.sourceHead}:${relative}`],
       { cwd: root, maxBuffer: 2 * 1024 * 1024 });
     const installed = extractFile(archive, entry);
-    assert.equal(sha(installed), sha(source),
-      `Installed ${relative} differs from source revision`);
+    if (sha(installed) !== sha(source)) {
+      let first = 0;
+      while (first < Math.min(installed.length, source.length) && installed[first] === source[first]) first++;
+      const start = Math.max(0, first - 16);
+      const end = first + 32;
+      throw new Error(`Installed ${relative} differs from source revision: ` +
+        `installedBytes=${installed.length} sourceBytes=${source.length} firstDiff=${first} ` +
+        `installedHex=${installed.subarray(start, end).toString('hex')} ` +
+        `sourceHex=${source.subarray(start, end).toString('hex')}`);
+    }
   }
   verifiedAsarDigests.add(asarDigest);
 }
