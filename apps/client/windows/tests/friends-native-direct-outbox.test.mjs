@@ -746,6 +746,66 @@ test('permanent WAIT commits queue and timeline together and promotes the same r
   assert.equal(f.acquireRoute.mock.callCount(), 0, 'staging the promoted queue does not submit its packets');
 });
 
+test('a permanent waiting text returns to draft only while its exact intent remains unstaged', async t => {
+  const { f, port, queue, ready, process } = await pendingPermanentFixture(t);
+  assert.deepEqual(await port.stage(f.input), { status: 'waiting-for-devices' });
+  await f.reopen();
+  let deviceId = localDeviceId;
+  const service = history.createFriendsHistoryService({
+    readIdentity: async () => ({ profileId }), openStore: async () => ({ ...f.store, close() {} }),
+    mayRead: () => true, now: () => f.state.time,
+    readRelaySelectionMissing: async () => true,
+    messaging: { stage: async () => ({ status: 'unavailable' }), outbox: { getDeviceId: async () => deviceId } },
+  });
+  t.after(() => service.close());
+  const open = await service.conversation({ peerId });
+  const pending = open.items.find(item => item.messageId === messageId);
+  assert.deepEqual([pending.deliveryStatus, pending.waitingForDevices, pending.canRestoreDraft], ['queued', true, true]);
+  const request = { peerId, messageId, token: open.deliveryToken, draftToken: open.draftToken };
+  assert.equal((await service.deliveryStatuses({ peerId, token: open.deliveryToken, messageIds: [messageId] }))
+    .items[0].canRestoreDraft, true);
+  deviceId = id('a');
+  assert.equal((await service.deliveryStatuses({ peerId, token: open.deliveryToken, messageIds: [messageId] }))
+    .items[0].canRestoreDraft, undefined);
+  assert.deepEqual(await service.restorePendingTextDraft(request, () => true), { status: 'unavailable' });
+  deviceId = localDeviceId;
+  assert.equal((await service.restorePendingTextDraft(request, () => true)).status, 'restored');
+  await f.reopen();
+  assert.deepEqual(await queue(), []);
+  await f.db.transaction(async tx => {
+    assert.equal(await f.pairs.readDraftFromTransaction(tx, profileId, peerId, friendSinceMs), f.input.text);
+    assert.equal(await tx.readOutgoingHistoryDelivery({ profileId, peerId, messageId, nowMs: f.state.time }), null);
+    assert.equal(await tx.hasRetiredUnstagedText({ profileId, peerId, messageId }), true);
+  });
+  ready();
+  assert.deepEqual(await process(), { committed: 0, after: undefined });
+  assert.equal(f.encryptions(), 0);
+});
+
+test('a packet prepared after the status was read cannot be returned as an unstaged draft', async t => {
+  const { f, port, ready, process } = await pendingPermanentFixture(t);
+  assert.deepEqual(await port.stage(f.input), { status: 'waiting-for-devices' });
+  const service = history.createFriendsHistoryService({
+    readIdentity: async () => ({ profileId }), openStore: async () => ({ ...f.store, close() {} }),
+    mayRead: () => true, now: () => f.state.time,
+    readRelaySelectionMissing: async () => true,
+    messaging: { stage: async () => ({ status: 'unavailable' }), outbox: { getDeviceId: async () => localDeviceId } },
+  });
+  t.after(() => service.close());
+  const open = await service.conversation({ peerId });
+  assert.equal(open.items.find(item => item.messageId === messageId).canRestoreDraft, true);
+  ready();
+  assert.deepEqual(await process(), { committed: 1, after: messageId });
+  const result = await service.restorePendingTextDraft({ peerId, messageId, token: open.deliveryToken,
+    draftToken: open.draftToken }, () => true);
+  assert.deepEqual(result, { status: 'unavailable' });
+  await f.db.transaction(async tx => {
+    assert.equal(await f.pairs.readDraftFromTransaction(tx, profileId, peerId, friendSinceMs), null);
+    assert.equal(await tx.hasRetiredUnstagedText({ profileId, peerId, messageId }), false);
+  });
+  assert.equal((await listCopies(f)).items.length, 2);
+});
+
 test('the permanent worker projects only exact current legacy intents and keeps the original time on expiry', async t => {
   const { f, seed, queue, read, process, expiresAtMs } = await pendingPermanentFixture(t);
   const older = await seed({ createdAtMs: baseTime - 50 });

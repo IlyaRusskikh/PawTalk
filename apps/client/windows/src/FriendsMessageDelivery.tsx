@@ -1,3 +1,4 @@
+import { useEffect, useState } from 'react';
 import { Icon } from './Controls';
 import { t, useLanguage } from './i18n';
 import { Modal } from './Modal';
@@ -123,12 +124,15 @@ export function FriendsDeliveryIcon({ status, waitingForDevices }: { status: Fri
   </span>;
 }
 
-export function FriendsDeliveryDialog({ message, peer, openRelayNodes, onClose }: {
+export function FriendsDeliveryDialog({ message, peer, openRelayNodes, onRestoreDraft, onClose }: {
   message: FriendsOutgoingMessage;
   peer: string;
   openRelayNodes?(): void;
+  onRestoreDraft?(): void;
   onClose(): void;
 }) {
+  const [confirmRestore, setConfirmRestore] = useState(false);
+  useEffect(() => { if (!onRestoreDraft) setConfirmRestore(false); }, [onRestoreDraft]);
   const language = useLanguage();
   const status = displayStage(message.deliveryStatus, message.sending);
   const exceptional = status === 'sending' || status === 'authorization-required' || status === 'expired' || status === 'delivery-uncertain';
@@ -139,6 +143,10 @@ export function FriendsDeliveryDialog({ message, peer, openRelayNodes, onClose }
   return <Modal title={t('Статус сообщения')} onClose={onClose}
     footer={<div className="modal-actions">
       <Button type="button" onClick={onClose}>{t('Закрыть')}</Button>
+      {onRestoreDraft && <Button type="button" onClick={() => {
+        if (confirmRestore) onRestoreDraft();
+        else setConfirmRestore(true);
+      }}>{t(confirmRestore ? 'Подтвердить возврат' : 'Вернуть в черновик')}</Button>}
       {openRelayNodes && <Button type="button" variant="primary" onClick={openRelayNodes}>{t('Открыть узлы')}</Button>}
     </div>}>
     <p className="friends-delivery-meta"><bdi>{peer}</bdi>{!Number.isNaN(sentAt.getTime()) && <>
@@ -164,6 +172,7 @@ export function FriendsDeliveryDialog({ message, peer, openRelayNodes, onClose }
       <p>{t(deliveryMessage(status)[2])}</p>
     </div>}
     <p className="friends-delivery-next"><strong>{t('Что дальше')}</strong>{' '}{t(nextAction[status])}</p>
+    {confirmRestore && onRestoreDraft && <p role="status">{t('Если сообщение ещё не подготовлено для устройств, оно будет удалено из очереди, а текст сохранён в черновике. Если отправка уже началась, действие не выполнится.')}</p>}
     {openRelayNodes && <p>{t('Для этого контакта не выбран узел доставки.')}</p>}
   </Modal>;
 }

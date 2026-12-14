@@ -354,7 +354,7 @@ function mergeConfirmedDelivery(previous?: DeliveryStatus, next?: DeliveryStatus
 
 function canRestoreOutgoingTextDraft(message: Pick<FriendsOutgoingMessage | FriendsArchivedOutgoingMessage, 'attachment' | 'interactive' | 'deliveryStatus' | 'canRestoreDraft'>) {
   return !message.attachment && !message.interactive && (message.deliveryStatus === 'authorization-required' ||
-    (message.deliveryStatus === 'expired' && message.canRestoreDraft === true));
+    ((message.deliveryStatus === 'expired' || message.deliveryStatus === 'queued') && message.canRestoreDraft === true));
 }
 
 type DeliveryDetails = Pick<FriendsOutgoingMessage,
@@ -366,7 +366,8 @@ function mergeDeliveryDetails(deliveryStatus: DeliveryStatus, previous: Delivery
   const relayWasAccepted = deliveryStatus === 'delivery-uncertain' &&
     (previous.deliveryStatus === 'relay-accepted' || previous.relayWasAccepted || next?.relayWasAccepted) ? true : undefined;
   const relayStorage = relayWasAccepted ? next?.relayStorage ?? previous.relayStorage : (next ?? previous).relayStorage;
-  const canRestoreDraft = deliveryStatus === 'expired' ? (next ?? previous).canRestoreDraft : undefined;
+  const canRestoreDraft = deliveryStatus === 'expired' || (deliveryStatus === 'queued' && waitingForDevices)
+    ? (next ?? previous).canRestoreDraft : undefined;
   const sending = deliveryStatus === 'queued' && !waitingForDevices ? (next ?? previous).sending : undefined;
   return { waitingForDevices, relayWasAccepted, relayStorage, canRestoreDraft, sending,
     canRetryText: deliveryStatus === 'expired' && !canRestoreDraft ? (next ?? previous).canRetryText : undefined };
@@ -2939,7 +2940,7 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
                       </Button>
                       {view.retryRoutesReady !== true && <small>{t('Повтор будет доступен после подтверждения маршрутов.')}</small>}
                     </>}
-                  {canRestoreOutgoingTextDraft(item) && view.status === 'ready' &&
+                  {canRestoreOutgoingTextDraft(item) && item.deliveryStatus !== 'queued' && view.status === 'ready' &&
                     view.deliveryToken && view.draftToken && restorePendingTextDraft && saveDraft && open && <Button type="button"
                       aria-disabled={writingConversation || searching || undefined}
                       onClick={() => void restoreCurrentTextDraft(item.messageId)}>
@@ -3059,8 +3060,11 @@ export function FriendsConversations({ list, read, open, resume, markRead, setAl
           onPosted={async () => {}} onClose={() => setInteractiveEditor(current => current === editor ? undefined : current)}/>}
         {editor?.kind === 'checklist' && <ChecklistDialog key={editor.token} friends={{ commit: commitInteractiveCreation }}
           onPosted={() => {}} onClose={() => setInteractiveEditor(current => current === editor ? undefined : current)}/>}
-        {deliveryMessage && view.kind === 'conversation' && <FriendsDeliveryDialog message={deliveryMessage}
+        {deliveryMessage && view.kind === 'conversation' && <FriendsDeliveryDialog key={deliveryMessage.messageId} message={deliveryMessage}
           peer={view.alias ?? view.peerId} onClose={() => setDeliveryId(null)}
+          onRestoreDraft={deliveryMessage.deliveryStatus === 'queued' && deliveryMessage.waitingForDevices &&
+            canRestoreOutgoingTextDraft(deliveryMessage) && view.status === 'ready' && restorePendingTextDraft && saveDraft && open
+            ? () => { setDeliveryId(null); void restoreCurrentTextDraft(deliveryMessage.messageId); } : undefined}
           openRelayNodes={deliveryMessage.deliveryStatus === 'queued' && deliveryMessage.waitingForDevices
             ? openMissingRelaySelection : undefined}/>}
         {view.kind === 'conversation' && view.status === 'ready' && identityReview?.peerId === view.peerId && <Modal title={t('Сверка отпечатка друга')}

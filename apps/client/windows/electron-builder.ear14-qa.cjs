@@ -12,6 +12,7 @@ const base = require('./electron-builder.cjs');
 module.exports = {
   ...base,
   directories: { ...base.directories, output: 'release/ear14-direct-qa' },
+  publish: { provider: 'generic', url: 'https://example.invalid/pawtalk-ear14-qa/' },
   extraMetadata: { ...base.extraMetadata, pawtalkEar14Fixture: 'direct-dpapi' },
   extraResources: [
     ...base.extraResources,

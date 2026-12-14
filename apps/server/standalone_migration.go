@@ -106,6 +106,8 @@ func serveStandaloneRuntime(ctx context.Context, runtime *protectedRuntime, stat
 		}
 		stopRelayCheck := startStandaloneRelayAuthorityCheck(ctx, runtime.store)
 		defer stopRelayCheck()
+		stopWindowsHost := startWindowsOrdinaryRelayAuthorityObservation(ctx, runtime.store, roomDir)
+		defer stopWindowsHost()
 		stopCapacityObservation := startStandaloneRelayCapacityObservation(ctx, runtime.store)
 		defer stopCapacityObservation()
 	} else if options.requireRelay {

@@ -1832,7 +1832,8 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
               typeof tx.retirePendingOutgoingTextForDraft !== 'function') return { status: 'unavailable' };
           const intent = (await listPendingFriendsTextFromTransaction(tx, { localProfileId: profileId, localDeviceId }))
             .find(item => item.messageId === messageId && item.peerProfileId === peerId);
-          if (intent && (!intent.temporaryRoom || intent.friendSinceMs !== friendSinceMs || intent.pairRevision !== pairRevision)) {
+          if (intent && (intent.friendSinceMs !== friendSinceMs || intent.pairRevision !== pairRevision ||
+              (temporaryTextOnly && !intent.temporaryRoom))) {
             return { status: 'unavailable' };
           }
           const expiredOrigin = intent ? undefined : { localDeviceId, friendSinceMs, pairRevision };
@@ -1844,7 +1845,8 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
           if (!await pairs.writeDraftFromTransaction(tx, profileId, peerId, friendSinceMs, text, { onlyIfEmpty: true })) {
             return { status: 'draft-exists' };
           }
-          if (!await tx.retirePendingOutgoingTextForDraft({ ...origin, text, sentAtMs, expiredOrigin }) ||
+          if (!await tx.retirePendingOutgoingTextForDraft({ ...origin, text, sentAtMs, expiredOrigin,
+              temporaryRoom: Boolean(intent?.temporaryRoom) }) ||
               (intent && !await consumePendingFriendsTextFromTransaction(tx, { localProfileId: profileId, intent }))) {
             throw new RequestActionRevoked('unavailable');
           }
@@ -3215,6 +3217,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
       const currentPair = { friendSinceMs: pair.friendSinceMs, pairRevision: pair.revision };
       const items = [];
       const nowMs = now();
+      const pendingText = await listPendingFriendsTextFromTransaction(tx, { localProfileId: profileId });
       for (const messageId of request.messageIds) {
         if (!allowed(epoch)) return { status: 'locked' };
         const item = await tx.readOutgoingHistoryDelivery({ profileId, peerId: scope.peerId, messageId, nowMs,
@@ -3226,8 +3229,13 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
           [lease.outbox?.transmissions, lease.fileOutbox?.transmissions].some(transmissions => transmissions &&
             [...transmissions].some(attempt => attempt.peerId === scope.peerId && attempt.messageId === messageId &&
               attempt.pairRevision === scope.pairRevision && attempt.requireCurrent() === true));
-        items.push({ messageId, ...projectDeliveryFacts(item), ...(galleryDelivery && { galleryDelivery }),
-          ...(sending && { sending: true }) });
+        const projected = { messageId, ...projectDeliveryFacts(item), ...(galleryDelivery && { galleryDelivery }),
+          ...(sending && { sending: true }) };
+        const pending = item.deliveryStatus === 'queued' && item.waitingForDevices && pendingText.find(intent =>
+          intent.messageId === messageId && intent.peerProfileId === scope.peerId &&
+          intent.friendSinceMs === scope.friendSinceMs && intent.pairRevision === scope.pairRevision && !intent.temporaryRoom);
+        if (pending) projected[draftRestoreCandidate] = pending.localDeviceId;
+        items.push(projected);
       }
       return allowed(epoch) ? { status: 'ready', items } : { status: 'locked' };
     });
@@ -3672,10 +3680,20 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
 
   async function includeProtectedHistory(tx, { profileId, peerId, epoch, deviceId }, page) {
     if (typeof tx.getState !== 'function') return page;
+    const pendingText = page.payload.items.some(row => row.direction === 'outgoing' && row.waitingForDevices)
+      ? await listPendingFriendsTextFromTransaction(tx, { localProfileId: profileId }) : [];
+    const pendingPair = pendingText.length ? await readCurrentFriend(tx,
+      new FriendsPairStore({ storage: current.store, localProfileId: profileId }), profileId, peerId) : null;
     const includeInteractive = interactiveHistoryLimits && typeof tx.readInboxActivityHead === 'function';
     const requireCurrent = () => allowed(epoch);
     for (const row of page.payload.items) {
       if (!requireCurrent()) break;
+      if (row.direction === 'outgoing' && row.deliveryStatus === 'queued' && row.waitingForDevices && !row.attachment) {
+        const pending = pendingText.find(intent => intent.messageId === row.messageId && intent.peerProfileId === peerId &&
+          intent.friendSinceMs === pendingPair?.friendSinceMs && intent.pairRevision === pendingPair?.revision && !intent.temporaryRoom &&
+          intent.createdAtMs === row.sentAtMs && intent.text === row.text);
+        if (pending) row[draftRestoreCandidate] = pending.localDeviceId;
+      }
       if (row.attachment?.kind === 'image' || row.attachment?.kind === 'video') {
         const { group: attachmentGroup, hasThumbnail } = await readHistoryAttachmentPresentation(tx, { profileId, peerId, deviceId }, row);
         if (hasThumbnail && requireCurrent()) row.attachmentThumbnailAvailable = true;

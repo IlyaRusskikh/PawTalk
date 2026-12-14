@@ -29,6 +29,7 @@ func TestWindowsRelayCommunityHostPipePeerFixture(t *testing.T) {
 		os.Exit(2)
 	}
 	var name []byte
+	var runtimeID string
 	for i := 0; i < 500; i++ {
 		var err error
 		if discovery := os.Getenv(communityHostDiscoveryFixturePath); discovery != "" {
@@ -51,6 +52,7 @@ func TestWindowsRelayCommunityHostPipePeerFixture(t *testing.T) {
 					os.Exit(9)
 				}
 				name = []byte(record.PipeName)
+				runtimeID = record.RuntimeInstanceID
 			}
 		} else {
 			name, err = os.ReadFile(filepath.Join(root, "pipe"))
@@ -75,16 +77,32 @@ func TestWindowsRelayCommunityHostPipePeerFixture(t *testing.T) {
 	if err != nil {
 		os.Exit(4)
 	}
-	request := binary.BigEndian.AppendUint32(nil, 5)
-	request = append(request, "probe"...)
+	body := []byte("probe")
+	if runtimeID != "" {
+		body = []byte(`{"operation":"bootstrap","runtimeInstanceID":"` + runtimeID + `"}`)
+	}
+	request := binary.BigEndian.AppendUint32(nil, uint32(len(body)))
+	request = append(request, body...)
 	var written uint32
 	if err := windows.WriteFile(peer, request, &written, nil); err != nil || written != uint32(len(request)) {
 		os.Exit(5)
 	}
-	var reply [16]byte
+	var reply [1024]byte
 	var read uint32
-	if err := windows.ReadFile(peer, reply[:], &read, nil); err != nil || read != 7 ||
-		binary.BigEndian.Uint32(reply[:4]) != 3 || string(reply[4:read]) != "ack" {
+	if err := windows.ReadFile(peer, reply[:], &read, nil); err != nil || read <= 4 ||
+		binary.BigEndian.Uint32(reply[:4]) != read-4 {
+		os.Exit(6)
+	}
+	if runtimeID != "" {
+		var bootstrap struct {
+			RuntimeInstanceID string `json:"runtimeInstanceID"`
+			Secret            string `json:"secret"`
+		}
+		if json.Unmarshal(reply[4:read], &bootstrap) != nil || bootstrap.RuntimeInstanceID != runtimeID ||
+			!windowsRelayLaunchHex(bootstrap.Secret, 64) {
+			os.Exit(6)
+		}
+	} else if string(reply[4:read]) != "ack" {
 		os.Exit(6)
 	}
 	windows.CloseHandle(peer)
@@ -197,13 +215,21 @@ func TestWindowsRelayCommunityHostPipeExactGrandchild(t *testing.T) {
 	}
 	done := make(chan error, 1)
 	called := make(chan string, 1)
+	binding := windowsRelayWorkerBinding{Project: "pawtalk-123456789abc", RelayID: strings.Repeat("a", 64),
+		Generation: strings.Repeat("b", 64), RuntimeID: strings.Repeat("c", 32)}
+	session, err := newWindowsRelayCommunityAuthoritySession(published.runtimeID, binding, "",
+		func(context.Context, []byte, func() bool) ([]byte, error) { return []byte("ack"), nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.clear()
 	go func() {
 		done <- published.serve(ctx, func(_ context.Context, request []byte, live func() bool) ([]byte, error) {
 			if !live() {
 				return nil, errWindowsRelayCommunityHostPipe
 			}
 			called <- string(request)
-			return []byte("ack"), nil
+			return session.handle(ctx, request, live)
 		})
 	}()
 	// The test process shares the pipe ACL, but its PID cannot invoke the handler.
@@ -241,7 +267,7 @@ func TestWindowsRelayCommunityHostPipeExactGrandchild(t *testing.T) {
 	}
 	select {
 	case request := <-called:
-		if request != "probe" {
+		if request != `{"operation":"bootstrap","runtimeInstanceID":"`+published.runtimeID+`"}` {
 			t.Fatalf("unexpected request: %q", request)
 		}
 	default:

@@ -2334,14 +2334,18 @@ function openTransaction(connection, profileId) {
         return { text: outgoing.text, sentAtMs: outgoing.sentAtMs };
       });
     },
-    retirePendingOutgoingTextForDraft({ profileId: owner, peerId, messageId, text, sentAtMs, expiredOrigin }) {
+    retirePendingOutgoingTextForDraft({ profileId: owner, peerId, messageId, text, sentAtMs, expiredOrigin, temporaryRoom }) {
       const timeline = timelineKeys(owner, peerId);
       const key = timeline.outgoing + identifier(messageId);
-      const expected = expiredOrigin ? createRetryTextHistoryRecord({ text, sentAtMs })
-        : createPendingTextHistoryRecord({ text, sentAtMs, authorizationRequired: true });
+      const expected = expiredOrigin ? createRetryTextHistoryRecord({ text, sentAtMs }) : null;
       return run(async () => {
-        if (!(await read(key, maxOutgoingHistoryRecordBytes))?.equals(expected)) return false;
-        if (expiredOrigin && !await matchesExpiredDraftProof(timeline, messageId, expiredOrigin, expected)) return false;
+        const history = await read(key, maxOutgoingHistoryRecordBytes);
+        if (expiredOrigin) {
+          if (!history?.equals(expected) || !await matchesExpiredDraftProof(timeline, messageId, expiredOrigin, expected)) return false;
+        } else if (!history?.equals(createPendingTextHistoryRecord({ text, sentAtMs,
+          ...(temporaryRoom && { authorizationRequired: true }) }))) return false;
+        // A pending index alone is not evidence that no device packet was prepared.
+        if (!expiredOrigin && await read(stateKey('dm-native-text-recipients', [owner, peerId, messageId].join('.')), 40, 40) !== null) return false;
         await connection.put(timeline.outgoingUnstagedRetired + messageId, bookmarkMarker, true);
         await removeOutgoingHistoryBody(timeline, owner, peerId, messageId);
         await advanceActivity(timeline.incoming);

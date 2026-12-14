@@ -132,6 +132,9 @@ const base = require('./electron-builder.cjs');
 module.exports = {
   ...base,
   directories: { ...base.directories, output: 'release/ear14-legacy-qa' },
+  // The archived source has no .git metadata. Keep update-info generation
+  // deterministic without inferring a live publisher from the runner token.
+  publish: { provider: 'generic', url: 'https://example.invalid/pawtalk-ear14-qa/' },
   extraMetadata: { ...base.extraMetadata, pawtalkEar14Fixture: 'legacy-safe-storage' },
   extraResources: [...base.extraResources,
     { from: 'apps/client/windows/native/dm-storage/build/Release/pawtalk_dm_storage.node',

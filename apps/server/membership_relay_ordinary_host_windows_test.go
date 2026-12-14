@@ -1,0 +1,54 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestRelayWindowsOrdinaryBootstrapRejectsReplayAndAmbiguousFields(t *testing.T) {
+	runtimeID := strings.Repeat("d", 64)
+	binding := relayHostBinding{Project: "pawtalk-123456789abc", RelayID: strings.Repeat("a", 64),
+		Generation: strings.Repeat("b", 64), RuntimeID: strings.Repeat("c", 32)}
+	record := relayWindowsOrdinaryBootstrap{SchemaVersion: "1", RuntimeInstanceID: runtimeID,
+		Binding: binding, Secret: strings.Repeat("e", 64)}
+	valid, err := json.Marshal(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsed, key, err := decodeRelayWindowsOrdinaryBootstrap(valid, runtimeID)
+	if err != nil || parsed.Binding != binding || key == [32]byte{} {
+		t.Fatalf("valid exact-process bootstrap failed: %v", err)
+	}
+	for name, raw := range map[string][]byte{
+		"foreign runtime": valid,
+		"duplicate field": append(bytes.Clone(valid[:len(valid)-1]), []byte(`,"secret":"`+strings.Repeat("f", 64)+`"}`)...),
+		"unknown field":   append(bytes.Clone(valid[:len(valid)-1]), []byte(`,"extra":true}`)...),
+		"trailing object": append(bytes.Clone(valid), []byte(`{}`)...),
+		"zero secret":     bytes.Replace(valid, []byte(strings.Repeat("e", 64)), []byte(strings.Repeat("0", 64)), 1),
+	} {
+		t.Run(name, func(t *testing.T) {
+			claimed := runtimeID
+			if name == "foreign runtime" {
+				claimed = strings.Repeat("f", 64)
+			}
+			if _, _, err := decodeRelayWindowsOrdinaryBootstrap(raw, claimed); err == nil {
+				t.Fatal("accepted stale or ambiguous bootstrap")
+			}
+		})
+	}
+}
+
+func TestRelayWindowsOrdinaryRootRequiresManagedRoomLayout(t *testing.T) {
+	root := filepath.Join(`C:\`, "ProgramData", "PawTalk")
+	room := filepath.Join(root, "var", "lib", "pawtalk-data", "pawtalk-123456789abc")
+	actual, ok := relayWindowsOrdinaryRoot(room)
+	if !ok || !strings.EqualFold(actual, root) {
+		t.Fatalf("managed room root = %q, %v", actual, ok)
+	}
+	if _, ok := relayWindowsOrdinaryRoot(filepath.Join(root, "other", "pawtalk-123456789abc")); ok {
+		t.Fatal("unmanaged room supplied a Host root")
+	}
+}

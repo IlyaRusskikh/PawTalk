@@ -2493,5 +2493,7 @@
   "Отклонить запрос от {0}": "Decline request from {0}",
   "Подтвердить локальную отмену": "Confirm local cancellation",
   "Отменить запрос": "Cancel request",
-  "Оставить запрос": "Keep request"
+  "Оставить запрос": "Keep request",
+  "Подтвердить возврат": "Confirm moving to draft",
+  "Если сообщение ещё не подготовлено для устройств, оно будет удалено из очереди, а текст сохранён в черновике. Если отправка уже началась, действие не выполнится.": "If the message has not been prepared for any device, it will leave the queue and its text will be saved as a draft. If sending has already started, the action will not run."
 }

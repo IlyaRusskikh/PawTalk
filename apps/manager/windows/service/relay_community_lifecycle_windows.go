@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"os/exec"
 	"time"
 )
 
@@ -73,7 +74,33 @@ func serveWindowsRelayCommunityHostSession(ctx context.Context, owner *windowsRe
 		host.close()
 		return err
 	}
-	return discovery.serve(ctx, func(context.Context, []byte, func() bool) ([]byte, error) {
-		return nil, errWindowsRelayCommunityCommandsUnavailable
-	})
+	var worker *windowsRelayAuthorityWorker
+	session, err := newWindowsRelayCommunityAuthoritySession(discovery.runtimeID,
+		windowsRelayWorkerBinding(plan.binding), plan.genesis,
+		func(call context.Context, request []byte, live func() bool) ([]byte, error) {
+			if worker == nil {
+				return nil, errWindowsRelayCommunityCommandsUnavailable
+			}
+			return worker.exchange(call, request, live)
+		})
+	if err != nil {
+		_ = discovery.close()
+		return err
+	}
+	defer session.clear()
+	script, err := shippedWindowsRelayWorker(base())
+	if err != nil {
+		_ = discovery.close()
+		return err
+	}
+	worker, err = startWindowsRelayAuthorityWorker(ctx, process.server, session.binding, session.secret,
+		func(call context.Context, handles []string) *exec.Cmd {
+			return python(call, script, append([]string{owner.root}, handles...)...)
+		})
+	if err != nil {
+		_ = discovery.close()
+		return err
+	}
+	defer worker.stop()
+	return discovery.serve(worker.context, session.handle)
 }

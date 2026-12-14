@@ -26,6 +26,7 @@ import { ChecklistDialog } from '/src/Checklist.tsx';
 import { FriendsProfile, getFriendsProfileAccess } from '/src/FriendsProfile.tsx';
 import { PawLockSettings } from '/src/PawLockSettings.tsx';
 import { FriendsConversations } from '/src/FriendsConversations.tsx';
+import { FriendsDeliveryDialog } from '/src/FriendsMessageDelivery.tsx';
 import { FriendsDirectory } from '/src/FriendsDirectory.tsx';
 import { FriendsDeviceLinkDialog } from '/src/FriendsDeviceLinkDialog.tsx';
 import { FriendsNotificationDialog } from '/src/FriendsNotificationDialog.tsx';
@@ -6723,6 +6724,44 @@ async function runFriendsAttachmentGroupHistory() {
   }
 }
 
+async function runFriendsQueuedDraftConfirmation() {
+  const host = document.body.appendChild(document.createElement('div'));
+  const renderer = createRoot(host);
+  const restored = [];
+  const message = messageId => ({ messageId, direction:'outgoing', sequence:null, text:'Waiting text',
+    sentAtMs:10, deliveryStatus:'queued', waitingForDevices:true, canRestoreDraft:true });
+  const show = (messageId, available = true) => flushSync(() => renderer.render(createElement(FriendsDeliveryDialog, {
+    key:messageId, message:message(messageId), peer:'Friend', onClose:() => {},
+    onRestoreDraft:available ? () => restored.push(messageId) : undefined,
+  })));
+  const action = label => [...document.querySelectorAll('dialog[open] button')]
+    .find(button => button.textContent.trim() === label);
+  try {
+    show('a'.repeat(64));
+    action('Вернуть в черновик').click();
+    await until(() => action('Подтвердить возврат'), 'Waiting text did not request confirmation');
+    check(restored.length === 0, 'Waiting text returned without confirmation');
+    show('b'.repeat(64));
+    check(action('Вернуть в черновик') && !action('Подтвердить возврат'),
+      'A pending confirmation carried over to a different message');
+    action('Вернуть в черновик').click();
+    await until(() => action('Подтвердить возврат'), 'A different message did not request its own confirmation');
+    check(restored.length === 0, 'A different message reused the earlier confirmation');
+    show('b'.repeat(64), false);
+    await until(() => !action('Подтвердить возврат'), 'Unavailable action kept its confirmation');
+    show('b'.repeat(64));
+    check(action('Вернуть в черновик') && !action('Подтвердить возврат'),
+      'A lost and restored capability reused the earlier confirmation');
+    action('Вернуть в черновик').click();
+    await until(() => action('Подтвердить возврат'), 'Restored capability did not request fresh confirmation');
+    action('Подтвердить возврат').click();
+    check(restored.length === 1 && restored[0] === 'b'.repeat(64), 'Only the newly confirmed message may be restored');
+  } finally {
+    flushSync(() => renderer.unmount());
+    host.remove();
+  }
+}
+
 async function runFriendsTransientSending() {
   const host = document.body.appendChild(document.createElement('div'));
   const renderer = createRoot(host);
@@ -7313,7 +7352,7 @@ async function runPawLockSettings() {
 }
 
 const result = document.getElementById('test-result');
-run().then(runUnreadDirectoryPagination).then(runInteractiveCardActions).then(runInteractiveCreationForms).then(runFirstContactActions).then(runOwnInvitationActions).then(runPeerProfileActions).then(runFirstDeviceUnavailable).then(runIdentityRecovery).then(runNotificationTargetNavigation).then(runWindowsNotificationAvailability).then(runAuthenticatedTextMutationActions).then(runMutationOnlyMessageMenu).then(runFriendsTypingLifecycle).then(runSharedPinsActions).then(runFriendsVoiceActions).then(runFriendsVideoActions).then(runFriendsAttachmentGroupHistory).then(runFriendsAttachmentGroupUnreadBoundary).then(runFriendsTransientSending).then(runFriendsTextRetryReadiness).then(runFriendsGalleryDeliveryStatus).then(runFriendsGalleryComposer).then(runFriendsLinkPreviewActions).then(runPawLockSettings).then(() => {
+run().then(runUnreadDirectoryPagination).then(runInteractiveCardActions).then(runInteractiveCreationForms).then(runFirstContactActions).then(runOwnInvitationActions).then(runPeerProfileActions).then(runFirstDeviceUnavailable).then(runIdentityRecovery).then(runNotificationTargetNavigation).then(runWindowsNotificationAvailability).then(runAuthenticatedTextMutationActions).then(runMutationOnlyMessageMenu).then(runFriendsTypingLifecycle).then(runSharedPinsActions).then(runFriendsVoiceActions).then(runFriendsVideoActions).then(runFriendsAttachmentGroupHistory).then(runFriendsAttachmentGroupUnreadBoundary).then(runFriendsQueuedDraftConfirmation).then(runFriendsTransientSending).then(runFriendsTextRetryReadiness).then(runFriendsGalleryDeliveryStatus).then(runFriendsGalleryComposer).then(runFriendsLinkPreviewActions).then(runPawLockSettings).then(() => {
   result.textContent = 'FRIENDS_RENDERER_PASS';
 }, error => {
   result.textContent = 'FRIENDS_RENDERER_FAIL: ' + error.message;
