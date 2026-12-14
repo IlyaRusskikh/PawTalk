@@ -282,8 +282,26 @@ async function launch(packageDir, profile, action, id, direct) {
     } while (Date.now() < accessDeadline);
     // Older builds predate Paw Lock and may report system access available even
     // though their safeStorage provider correctly rejects a direct-DPAPI root.
+    let legacyProbe = null;
+    if (access !== 'available' && action === 'read') {
+      legacyProbe = await main(`(async()=>{
+        const req=process.mainModule.require.bind(process.mainModule);
+        const fs=req('node:fs');const path=req('node:path');const {app,safeStorage}=req('electron');
+        async function readable(file){try{
+          const value=await safeStorage.decryptStringAsync(fs.readFileSync(file));
+          return typeof value?.result==='string'?'yes':'invalid-result';
+        }catch(error){return typeof error?.code==='string'&&/^[A-Z0-9_]{1,64}$/.test(error.code)
+          ? error.code:'failed';}}
+        return {available:await safeStorage.isAsyncEncryptionAvailable(),
+          profilePathMatches:app.getPath('userData')===${JSON.stringify(profile)},
+          localStatePresent:fs.existsSync(path.join(app.getPath('userData'),'Local State')),
+          friends:await readable(${JSON.stringify(rootFile(profile))}),
+          community:await readable(${JSON.stringify(communityFile(profile))})};
+      })()`).catch(() => ({ probe: 'unavailable' }));
+    }
     if (action !== 'denied') assert.equal(access, 'available', `Friends system access unavailable: ${access}; ` +
-      JSON.stringify(stderr.split(/\r?\n/).filter(line => line.includes('EAR14_POLICY ')).slice(-4)));
+      JSON.stringify({ policy: stderr.split(/\r?\n/).filter(line => line.includes('EAR14_POLICY ')).slice(-4),
+        legacyProbe }));
     const identity = await evaluate(pageSocket, action === 'create'
       ? 'window.desktop.createFriendsIdentity().then(v=>({ok:true,id:v?.profileId}),e=>({ok:false,error:String(e)}))'
       : 'window.desktop.getFriendsIdentity().then(v=>({ok:true,id:v?.profileId}),e=>({ok:false,error:String(e)}))');
@@ -357,6 +375,10 @@ try {
   assert.equal(kind(legacyRoot), 'legacy'); assert.equal(kind(legacyStorage), 'legacy');
   stage('direct-upgrade');
   await install(current, installation, work); stage('direct-installed'); await verifyInstalled(installation, current);
+  assert.equal(sha(await readFile(rootFile(legacyProfile))), sha(legacyRoot), 'Installer changed legacy Friends root');
+  assert.equal(sha(await readFile(communityFile(legacyProfile))), sha(legacyCommunity), 'Installer changed Community credential');
+  assert.equal(sha(await readFile(storageFile(legacyProfile, legacy.identity.id))), sha(legacyStorage),
+    'Installer changed legacy storage key');
   stage('legacy-read-on-direct');
   const upgraded = await launch(installation, legacyProfile, 'read', legacy.identity.id, true);
   assert.equal(upgraded.identity.ok, true); assert.deepEqual(upgraded.operations, { community: true, storage: true });
