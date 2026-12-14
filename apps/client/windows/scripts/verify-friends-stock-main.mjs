@@ -15,7 +15,9 @@ assert.equal(process.env.CI, 'true');
 assert.equal(process.env.PAWTALK_FRIENDS_STOCK_QA, 'qualified-native-candidate');
 const packageDir = path.resolve(process.argv[2] ?? '');
 const profile = path.resolve(process.argv[3] ?? '');
+const phase = process.argv[4] ?? 'initialize';
 assert.ok(packageDir && profile && path.dirname(profile) !== profile);
+assert.ok(['initialize', 'reopen'].includes(phase), 'Unknown installed Friends verification phase');
 const env = friendsStockProbeEnv(process.env);
 delete env.ELECTRON_RUN_AS_NODE;
 delete env.PAWTALK_DEV_URL;
@@ -108,6 +110,23 @@ try {
     throw new Error(`${error.message}: ${JSON.stringify({ state, mainStderr: stderr })}`);
   }
   await until('window.desktop.getFriendsIdentity().then(()=>true,()=>false)', 'Friends staged IPC');
+  if (phase === 'reopen') {
+    assert.match(process.argv[5] ?? '', /^[a-f0-9]{64}$/u);
+    await until(`window.desktop.getFriendsIdentity().then(identity => identity?.profileId === ${JSON.stringify(process.argv[5])})`,
+      'Friends root after restart');
+    const identity = await evaluate('window.desktop.getFriendsIdentity()');
+    assert.equal(identity?.profileId, process.argv[5], 'Installed Friends root changed after restart');
+    await until('window.desktop.getFriendsSystemAccess().then(state => state === "available")', 'Friends system access after restart');
+    const reopened = await evaluate(`window.desktop.friendsFirstDeviceSetupPreview(${JSON.stringify(identity.profileId)})`);
+    if (reopened?.status !== 'ready') {
+      const state = await evaluate('(async () => ({ nativeActive: await window.desktop.windowActive(), ' +
+        'access: await window.desktop.getFriendsSystemAccess(), documentVisible: document.visibilityState, ' +
+        'documentFocused: document.hasFocus(), focusEvents: window.__friendsStockFocusEvents }))()').catch(() => null);
+      assert.fail(`Installed first-device roster and Signal identity did not reopen after restart: ${JSON.stringify({ reopened, state, mainStderr: stderr })}`);
+    }
+    console.log(JSON.stringify({ result: 'FRIENDS_STOCK_INSTALLED_MAIN_REOPEN_PASS',
+      communityPreload: true, profileId: identity.profileId, firstDeviceReady: true }));
+  } else {
   assert.equal(await evaluate('window.desktop.getFriendsIdentity()'), null);
   const created = await evaluate('window.desktop.createFriendsIdentity()');
   assert.match(created?.profileId ?? '', /^[a-f0-9]{64}$/u);
@@ -177,18 +196,9 @@ $shell.SendKeys('{TAB}{ENTER}')
   assert.equal(approval.status, 0, `Installed first-device confirmation failed: ${approval.stderr}`);
   const applied = await evaluate('window.__friendsStockSetup');
   assert.equal(applied?.status, 'ready', `Installed first-device setup failed: ${JSON.stringify({ applied, stderr })}`);
-  // The PowerShell helper was foreground while it approved the native modal.
-  // Reacquire Main focus before a new protected IPC request.
-  await focusInstalledClient();
-  const reopened = await evaluate(`window.desktop.friendsFirstDeviceSetupPreview(${JSON.stringify(created.profileId)})`);
-  if (reopened?.status !== 'ready') {
-    const state = await evaluate('(async () => ({ nativeActive: await window.desktop.windowActive(), ' +
-      'access: await window.desktop.getFriendsSystemAccess(), documentVisible: document.visibilityState, ' +
-      'documentFocused: document.hasFocus(), focusEvents: window.__friendsStockFocusEvents }))()').catch(() => null);
-    assert.fail(`Installed first-device roster and Signal identity did not reopen: ${JSON.stringify({ reopened, state, mainStderr: stderr })}`);
+  console.log(JSON.stringify({ result: 'FRIENDS_STOCK_INSTALLED_MAIN_APPLY_PASS',
+    communityPreload: true, profileId: created.profileId, stockPolicy: true, firstDeviceReady: true }));
   }
-  console.log(JSON.stringify({ result: 'FRIENDS_STOCK_INSTALLED_MAIN_PASS',
-    communityPreload: true, friendsIdentity: true, stockPolicy: true, firstDeviceReady: true }));
 } finally {
   socket?.close();
   if (child.exitCode === null && child.signalCode === null) {
@@ -197,5 +207,7 @@ $shell.SendKeys('{TAB}{ENTER}')
       child.once('exit', () => { clearTimeout(timer); resolve(); });
       child.kill();
     });
+    assert.ok(child.exitCode !== null || child.signalCode !== null,
+      'Installed Client did not exit before the next verification phase');
   }
 }
