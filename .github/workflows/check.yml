@@ -488,6 +488,47 @@ jobs:
       - name: Verify packaged Client, shared core and receipt
         if: steps.scope.outputs.client == 'true'
         run: node apps/client/windows/scripts/packaged-smoke.mjs
+      - name: Probe disposable public-address route for stock Friends QA
+        if: github.event_name == 'workflow_dispatch' && inputs.component == 'client' && inputs.friends_stock_qa && matrix.runner == 'windows-2025'
+        continue-on-error: true
+        timeout-minutes: 2
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # A synthetic route on this disposable runner tests feasibility only;
+          # it does not qualify Internet reachability or a real Relay host.
+          $address = '11.254.255.254'
+          $interface = Get-NetIPInterface -AddressFamily IPv4 |
+            Where-Object { $_.InterfaceAlias -eq 'Loopback Pseudo-Interface 1' } |
+            Select-Object -First 1
+          if (-not $interface) { throw 'Windows loopback interface unavailable' }
+          $added = $false
+          $listener = $null
+          $client = $null
+          $accepted = $null
+          try {
+            New-NetIPAddress -InterfaceIndex $interface.InterfaceIndex -IPAddress $address -PrefixLength 32 -SkipAsSource $true -ErrorAction Stop | Out-Null
+            $added = $true
+            $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Parse($address), 0)
+            $listener.Start()
+            $port = ([System.Net.IPEndPoint]$listener.LocalEndpoint).Port
+            $accept = $listener.AcceptTcpClientAsync()
+            $client = [System.Net.Sockets.TcpClient]::new()
+            $connect = $client.ConnectAsync($address, $port)
+            if (-not $connect.Wait(3000)) { throw 'Local TCP connect timed out' }
+            if (-not $accept.Wait(3000)) { throw 'Local TCP accept timed out' }
+            $accepted = $accept.Result
+            $actual = ([System.Net.IPEndPoint]$client.Client.RemoteEndPoint).Address.ToString()
+            if ($actual -ne $address) { throw "Remote endpoint $actual did not match alias $address" }
+            "Disposable route probe: TCP remote endpoint $actual matched the assigned alias." >> $env:GITHUB_STEP_SUMMARY
+          } finally {
+            if ($accepted) { $accepted.Dispose() }
+            if ($client) { $client.Dispose() }
+            if ($listener) { $listener.Stop() }
+            if ($added) {
+              Remove-NetIPAddress -InterfaceIndex $interface.InterfaceIndex -IPAddress $address -Confirm:$false -ErrorAction Stop
+            }
+          }
       - name: Qualify unpublished Friends stock native installer
         if: github.event_name == 'workflow_dispatch' && inputs.component == 'client' && inputs.friends_stock_qa && matrix.runner == 'windows-2025'
         timeout-minutes: 25
