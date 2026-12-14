@@ -346,6 +346,13 @@ function configureFriendsHistory(identity, documentUrl, messaging, pawMigration,
   const stockQADiagnostics = app.isPackaged && process.argv.includes('--friends-stock-qa-visible') &&
     process.env.GITHUB_ACTIONS === 'true' && process.env.CI === 'true' &&
     process.env.PAWTALK_FRIENDS_STOCK_QA === 'qualified-native-candidate';
+  const loggedStockQAPolicies = new Set();
+  function logStockQAPolicy(state) {
+    const report = JSON.stringify(state);
+    if (loggedStockQAPolicies.has(report) || loggedStockQAPolicies.size >= 16) return;
+    loggedStockQAPolicies.add(report);
+    console.error('FRIENDS_STOCK_QA_POLICY', report);
+  }
   const pawLock = createPawLockController({
     adapter: createPawLockNativeAdapter({ native: pawHello, getWindow: () => win, windowId: pawWindowId }),
     idleSeconds: () => powerMonitor.getSystemIdleTime(), systemAccess,
@@ -370,7 +377,7 @@ function configureFriendsHistory(identity, documentUrl, messaging, pawMigration,
     }),
     onBlocked() { toasts.clear(); revokeHistory(); },
     publish: publishAccess,
-    onPolicyLoad: stockQADiagnostics ? state => console.error('FRIENDS_STOCK_QA_POLICY', JSON.stringify(state)) : undefined,
+    onPolicyLoad: stockQADiagnostics ? logStockQAPolicy : undefined,
   });
   stage.onAbort(() => access.dispose());
   const openStore = async (profileId, initialize) => {

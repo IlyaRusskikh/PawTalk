@@ -41,6 +41,19 @@ for (const packageDir of [path.join(output, 'win-unpacked'), installed]) {
 // reactivate that same window. Reopen the installed app with the same profile
 // to verify durable identity and Signal state under a fresh foreground lease.
 let initialProfileId;
+let initialRootContainer;
+const rootCredentialFile = path.join(work, 'profile', 'credentials',
+  `${createHash('sha256').update('pawtalk:friends:root:v1').digest('hex')}.secret`);
+async function rootContainer() {
+  try {
+    const bytes = await readFile(rootCredentialFile);
+    return { length: bytes.length, digest: createHash('sha256').update(bytes).digest('hex'),
+      direct: bytes.subarray(0, 21).toString('ascii') === 'PAWTALK-FRIENDS-DPAPI' };
+  } catch (error) {
+    if (error?.code === 'ENOENT') return null;
+    throw error;
+  }
+}
 for (const [phase, marker] of [
   ['initialize', 'FRIENDS_STOCK_INSTALLED_MAIN_APPLY_PASS'],
   ['reopen', 'FRIENDS_STOCK_INSTALLED_MAIN_REOPEN_PASS'],
@@ -52,12 +65,22 @@ for (const [phase, marker] of [
       maxBuffer: 1024 * 1024,
     });
   if (mainCheck.error) throw mainCheck.error;
-  assert.equal(mainCheck.status, 0, `Installed Friends Main ${phase} verification failed: ${mainCheck.stderr}`);
+  const currentRootContainer = await rootContainer();
+  const rootEvidence = phase === 'reopen' ? {
+    rootContainerPresent: currentRootContainer !== null,
+    rootContainerUnchanged: initialRootContainer !== null && currentRootContainer?.digest === initialRootContainer.digest,
+    rootContainerSize: currentRootContainer?.length,
+    directProtection: currentRootContainer?.direct,
+  } : null;
+  assert.equal(mainCheck.status, 0,
+    `Installed Friends Main ${phase} verification failed: ${JSON.stringify(rootEvidence)} ${mainCheck.stderr}`);
   const observation = JSON.parse(mainCheck.stdout.trim());
   assert.equal(observation.result, marker);
   assert.match(observation.profileId ?? '', /^[a-f0-9]{64}$/u);
   if (phase === 'initialize') {
     initialProfileId = observation.profileId;
+    initialRootContainer = currentRootContainer;
+    assert.ok(initialRootContainer?.direct, 'Fresh installed Friends root did not use direct DPAPI');
     const policyDirectory = path.join(work, 'profile', 'paw-lock');
     const setting = JSON.parse(await readFile(path.join(policyDirectory, `${initialProfileId}.json`), 'utf8'));
     const policyMarker = JSON.parse(await readFile(path.join(policyDirectory, `${initialProfileId}.migrated`), 'utf8'));

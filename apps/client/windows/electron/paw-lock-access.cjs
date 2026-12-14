@@ -54,9 +54,11 @@ function createPawLockAccess({ systemAccess, lock, migration, settings, scope, f
     lock.revoke();
     let resolved;
     let failureCode = null;
+    let failureReason = null;
     try { resolved = await migration.resolve(); }
     catch (error) {
       failureCode = typeof error?.code === 'string' ? error.code : 'UNCLASSIFIED';
+      failureReason = typeof error?.reason === 'string' ? error.reason : null;
       resolved = { state: 'unknown' };
     }
     if (disposed || request !== revision) return { state: status(), completed: false };
@@ -69,7 +71,7 @@ function createPawLockAccess({ systemAccess, lock, migration, settings, scope, f
         session: scope.session, savedSetting: resolved.state,
         idleMinutes: resolved.idleMinutes });
     }
-    try { onPolicyLoad({ policy: resolved.state, system: systemAccess.status(), access: status(), failureCode }); }
+    try { onPolicyLoad({ policy: resolved.state, system: systemAccess.status(), access: status(), failureCode, failureReason }); }
     catch { /* Diagnostics never grant access or interrupt loading. */ }
     publishCurrent();
     return { state: status(), completed: !disposed && request === revision, request };

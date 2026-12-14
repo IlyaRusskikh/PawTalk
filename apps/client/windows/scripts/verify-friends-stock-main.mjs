@@ -209,6 +209,11 @@ $shell.SendKeys('{TAB}{ENTER}')
   assert.equal(approval.status, 0, `Installed first-device confirmation failed: ${approval.stderr}`);
   const applied = await evaluate('window.__friendsStockSetup');
   assert.equal(applied?.status, 'ready', `Installed first-device setup failed: ${JSON.stringify({ applied, stderr })}`);
+  await focusInstalledClient();
+  const savedRoot = await evaluate('window.desktop.getFriendsIdentity().then(identity => identity?.profileId)');
+  assert.equal(savedRoot, created.profileId, `Installed Friends root did not reopen immediately after setup: ${stderr}`);
+  const savedRoster = await evaluate(`window.desktop.friendsFirstDeviceSetupPreview(${JSON.stringify(created.profileId)})`);
+  assert.equal(savedRoster?.status, 'ready', `Installed first-device roster did not reopen immediately after setup: ${JSON.stringify({ savedRoster, stderr })}`);
   console.log(JSON.stringify({ result: 'FRIENDS_STOCK_INSTALLED_MAIN_APPLY_PASS',
     communityPreload: true, profileId: created.profileId, stockPolicy: true, firstDeviceReady: true }));
   }
