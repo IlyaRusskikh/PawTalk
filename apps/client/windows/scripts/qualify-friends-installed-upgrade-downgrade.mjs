@@ -90,6 +90,14 @@ if (priorInstall.error) throw priorInstall.error;
 assert.equal(priorInstall.status, 0,
   `Use a fresh disposable runner with no PawTalk process or registered installation: ${priorInstall.stderr}`);
 
+// Every installation is hashed. The immutable, pinned ASAR bytes only need the
+// expensive source-content walk once per fixture, even across downgrade cycles.
+const verifiedAsarDigests = new Set();
+const stage = name => {
+  const { rss, heapUsed, external } = process.memoryUsage();
+  console.log(`EAR14_STAGE ${name} rssMiB=${Math.round(rss / 1048576)} ` +
+    `heapMiB=${Math.round(heapUsed / 1048576)} externalMiB=${Math.round(external / 1048576)}`);
+};
 async function verifyInstalled(packageDir, expected) {
   for (const [relative, digest] of Object.entries(expected.installedFiles)) {
     assert.equal(await shaFile(safeInstallFile(packageDir, relative)), digest,
@@ -99,6 +107,8 @@ async function verifyInstalled(packageDir, expected) {
     assert.equal(await stat(path.join(packageDir, 'resources/pawtalk_friends_dpapi.node')).catch(() => null),
       null, 'Downgrade left a direct-DPAPI addon in the old installation');
   }
+  const asarDigest = expected.installedFiles['resources/app.asar'];
+  if (verifiedAsarDigests.has(asarDigest)) return;
   const archive = path.join(packageDir, 'resources/app.asar');
   const entries = listPackage(archive);
   for (const name of [...sourceFiles, ...(expected.direct
@@ -111,6 +121,7 @@ async function verifyInstalled(packageDir, expected) {
     assert.deepEqual(extractFile(archive, matches[0].replace(/^[\\/]/, '')), source,
       `Installed ${relative} differs from source revision`);
   }
+  verifiedAsarDigests.add(asarDigest);
 }
 function install(expected, packageDir, work) {
   const result = spawnSync(expected.installer, ['/S', `/D=${packageDir}`], {
@@ -299,19 +310,24 @@ const legacyProfile = path.join(work, 'legacy-profile');
 const directProfile = path.join(work, 'direct-profile');
 try {
   // Both cycles use one actual NSIS target, exercising install over install.
+  stage('legacy-install');
   install(old, installation, work); await verifyInstalled(installation, old);
+  stage('legacy-create');
   const legacy = await launch(installation, legacyProfile, 'create', null, false);
   assert.equal(legacy.identity.ok, true); assert.deepEqual(legacy.operations, { community: true, storage: true });
   const legacyRoot = await readFile(rootFile(legacyProfile));
   const legacyCommunity = await readFile(communityFile(legacyProfile));
   const legacyStorage = await readFile(storageFile(legacyProfile, legacy.identity.id));
   assert.equal(kind(legacyRoot), 'legacy'); assert.equal(kind(legacyStorage), 'legacy');
+  stage('direct-upgrade');
   install(current, installation, work); await verifyInstalled(installation, current);
+  stage('legacy-read-on-direct');
   const upgraded = await launch(installation, legacyProfile, 'read', legacy.identity.id, true);
   assert.equal(upgraded.identity.ok, true); assert.deepEqual(upgraded.operations, { community: true, storage: true });
   assert.deepEqual(await readFile(rootFile(legacyProfile)), legacyRoot);
   assert.deepEqual(await readFile(storageFile(legacyProfile, legacy.identity.id)), legacyStorage);
   assert.deepEqual(await readFile(communityFile(legacyProfile)), legacyCommunity);
+  stage('direct-create');
   const direct = await launch(installation, directProfile, 'create', null, true);
   assert.equal(direct.identity.ok, true); assert.deepEqual(direct.operations, { community: true, storage: true });
   const directRoot = await readFile(rootFile(directProfile));
@@ -321,12 +337,15 @@ try {
   assert.equal(kind(directRoot), 'direct'); assert.equal(kind(directStorage), 'direct');
   const directMarker = await readFile(markerFile(directProfile, direct.identity.id));
   assert.equal(kind(directMarker), 'direct');
+  stage('legacy-downgrade');
   install(old, installation, work); await verifyInstalled(installation, old);
+  stage('legacy-read-on-legacy');
   const oldLegacy = await launch(installation, legacyProfile, 'read', legacy.identity.id, false);
   assert.equal(oldLegacy.identity.ok, true); assert.deepEqual(oldLegacy.operations, { community: true, storage: true });
   assert.deepEqual(await readFile(rootFile(legacyProfile)), legacyRoot);
   assert.deepEqual(await readFile(storageFile(legacyProfile, legacy.identity.id)), legacyStorage);
   assert.deepEqual(await readFile(communityFile(legacyProfile)), legacyCommunity);
+  stage('direct-denied-on-legacy');
   const denied = await launch(installation, directProfile, 'denied', direct.identity.id, false);
   assert.equal(denied.identity.ok, false, 'Old installed Client opened direct-DPAPI Friends root');
   assert.match(denied.identity.error ?? '', /FRIENDS_IDENTITY_UNAVAILABLE|PAW_ACCESS_CLOSED/);
@@ -338,13 +357,16 @@ try {
   assert.deepEqual(await readFile(storageFile(directProfile, direct.identity.id)), directStorage);
   assert.deepEqual(await readFile(communityFile(directProfile)), directCommunity);
   assert.equal(await shaFile(databaseFile(directProfile, direct.identity.id)), directDb);
+  stage('direct-reinstall');
   install(current, installation, work); await verifyInstalled(installation, current);
+  stage('direct-reopen');
   const reopened = await launch(installation, directProfile, 'read', direct.identity.id, true);
   assert.equal(reopened.identity.ok, true); assert.deepEqual(reopened.operations, { community: true, storage: true });
   assert.deepEqual(await readFile(rootFile(directProfile)), directRoot);
   assert.deepEqual(await readFile(markerFile(directProfile, direct.identity.id)), directMarker);
   assert.deepEqual(await readFile(storageFile(directProfile, direct.identity.id)), directStorage);
   assert.deepEqual(await readFile(communityFile(directProfile)), directCommunity);
+  stage('complete');
   console.log(JSON.stringify({ result: 'EAR14_INSTALLED_NSIS_UPGRADE_DOWNGRADE_PASS',
     oldInstallerSha256: old.installerSha256, newInstallerSha256: current.installerSha256,
     oldSource: old.sourceHead, newSource: current.sourceHead,
