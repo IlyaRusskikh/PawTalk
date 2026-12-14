@@ -202,19 +202,29 @@ async function launch(packageDir, profile, action, id, direct) {
     }
     assert.ok(page, `Installed Client window did not load: ${stderr}`);
     pageSocket = await connect(page.webSocketDebuggerUrl);
-    await main(`(()=>{const window=process.mainModule.require('electron').BrowserWindow.getAllWindows()[0];
-      window.show();window.focus();return true})()`);
+    const installedWindow = await main(`(()=>{const window=process.mainModule.require('electron').BrowserWindow.getAllWindows()[0];
+      window.restore();window.show();window.focus();return {pid:process.pid,visible:window.isVisible(),
+        minimized:window.isMinimized(),focused:window.isFocused()}})()`);
+    assert.equal(installedWindow.visible, true, `Installed Client window remained hidden: ${JSON.stringify(installedWindow)}`);
+    assert.equal(installedWindow.minimized, false, `Installed Client window remained minimized: ${JSON.stringify(installedWindow)}`);
+    assert.ok(Number.isInteger(installedWindow.pid) && installedWindow.pid > 0);
     await requireInstalledMainForeground({
       bringToFront: () => rpc(pageSocket, 'Page.bringToFront'),
       focusDocument: () => evaluate(pageSocket, 'window.focus()'),
       documentFocused: () => evaluate(pageSocket, 'document.visibilityState === "visible" && document.hasFocus()'),
       windowActive: () => evaluate(pageSocket, 'window.desktop.windowActive()'),
       activateWindow() {
-        const command = `$shell = New-Object -ComObject WScript.Shell; if (-not $shell.AppActivate(${child.pid})) { exit 1 }`;
+        const command = `$shell = New-Object -ComObject WScript.Shell;
+          $deadline = [DateTime]::UtcNow.AddSeconds(3);
+          do {
+            if ($shell.AppActivate(${installedWindow.pid}) -or $shell.AppActivate('PawTalk')) { exit 0 }
+            Start-Sleep -Milliseconds 100
+          } while ([DateTime]::UtcNow -lt $deadline)
+          exit 1`;
         const result = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', command],
           { windowsHide: true, encoding: 'utf8', timeout: 10000 });
         if (result.error) throw result.error;
-        assert.equal(result.status, 0, `Could not activate installed Client: ${result.stderr}`);
+        assert.equal(result.status, 0, `Could not activate installed Client: ${JSON.stringify(installedWindow)} ${result.stderr}`);
       },
     });
     let access;
