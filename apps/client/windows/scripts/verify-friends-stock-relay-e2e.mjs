@@ -96,7 +96,7 @@ $shell.SendKeys('{TAB}{ENTER}')
 }
 
 class InstalledClient {
-  constructor(profile) { this.profile = profile; this.id = 0; this.pending = new Map(); this.stderr = ''; }
+  constructor(profile) { this.profile = profile; this.id = 0; this.pending = new Map(); this.stderr = ''; this.phase = 'startup'; }
   async start() {
     const env = friendsStockProbeEnv(process.env);
     delete env.ELECTRON_RUN_AS_NODE;
@@ -133,15 +133,18 @@ class InstalledClient {
     this.mainEndpoint = await eventually(() =>
       Promise.resolve(this.stderr.match(/Debugger listening on (ws:\/\/127\.0\.0\.1:\d+\/[a-f0-9-]+)/u)?.[1]),
     Boolean, 'installed Main inspector');
+    this.phase = 'friends-preload';
     await eventually(() => this.evaluate('typeof window.desktop?.getFriendsIdentity === "function"'), Boolean, 'Friends preload');
+    this.phase = 'friends-access';
     await eventually(() => this.evaluate('window.desktop.getFriendsSystemAccess()'), value => value === 'available', 'Friends access');
+    this.phase = 'friends-identity';
     this.identity = await this.evaluate('window.desktop.getFriendsIdentity()');
     assert.match(this.identity?.profileId ?? '', /^[a-f0-9]{64}$/u);
   }
   rpc(method, params = {}) {
     return new Promise((resolve, reject) => {
       const id = ++this.id;
-      const timer = setTimeout(() => { this.pending.delete(id); reject(new Error(`${method} timed out`)); }, 30_000);
+      const timer = setTimeout(() => { this.pending.delete(id); reject(new Error(`${method} timed out during ${this.phase}`)); }, 30_000);
       this.pending.set(id, { resolve, reject, timer });
       this.socket.send(JSON.stringify({ id, method, params }));
     });
@@ -174,14 +177,17 @@ class InstalledClient {
     } finally { socket.close(); }
   }
   async focus() {
+    this.phase = 'foreground';
     // Both installed profiles stay running for delivery. Only the target may
     // own the native foreground while Main authorizes a protected operation.
     for (const other of clients) {
       if (other === this || !other.mainEndpoint || other.child?.exitCode !== null ||
           other.child?.signalCode !== null) continue;
-      const minimized = await other.mainEvaluate(`(()=>{const window=process.mainModule.require('electron').BrowserWindow.getAllWindows()[0];
-        window.minimize();return window.isMinimized()})()`);
-      assert.equal(minimized, true, 'Competing installed Client window remained visible');
+      await other.mainEvaluate(`(()=>{const window=process.mainModule.require('electron').BrowserWindow.getAllWindows()[0];
+        window.minimize();return true})()`);
+      await eventually(() => other.mainEvaluate(`(()=>{const window=process.mainModule.require('electron').BrowserWindow.getAllWindows()[0];
+        return {minimized:window.isMinimized(),focused:window.isFocused()}})()`),
+      state => state.minimized || !state.focused, 'competing installed Client released foreground', 3_000);
     }
     const installedWindow = await this.mainEvaluate(`(()=>{const window=process.mainModule.require('electron').BrowserWindow.getAllWindows()[0];
       window.restore();window.show();window.focus();return {pid:process.pid,visible:window.isVisible(),
@@ -216,12 +222,15 @@ class InstalledClient {
   }
   async call(name, ...args) {
     await this.focus();
+    this.phase = `call:${name}`;
     return this.evaluate(`window.desktop[${JSON.stringify(name)}](...${JSON.stringify(args)})`);
   }
   async callWithConfirmation(name, ...args) {
     await this.focus();
+    this.phase = `confirmation-start:${name}`;
     await this.evaluate(`window.__stockRelayConfirmation = window.desktop[${JSON.stringify(name)}](...${JSON.stringify(args)}); true`);
     approveModal(this.mainPid);
+    this.phase = `confirmation-result:${name}`;
     return this.evaluate('window.__stockRelayConfirmation');
   }
   async close() {
