@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
+import { spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { ciScope } from '../../tooling/ci/ci-scope.mjs';
 const require = createRequire(import.meta.url);
@@ -162,6 +163,20 @@ test('EAR-14 installed transition runs alone on an explicit disposable Windows m
   assert.match(job.steps.at(-1).run, /qualify-friends-ear14-installers\.ps1/u);
   assert.equal(job.steps.some(step => String(step.uses ?? '').startsWith('actions/upload-artifact@')), false);
 });
+
+test('EAR-14 installed preflight command parses in Windows PowerShell',
+  { skip: process.platform !== 'win32' }, async () => {
+    const source = await readFile(new URL('../../apps/client/windows/scripts/qualify-friends-installed-upgrade-downgrade.mjs', import.meta.url), 'utf8');
+    const script = source.match(/const priorInstall = spawnSync\('powershell\.exe', \['-NoProfile', '-NonInteractive', '-Command',\s*String\.raw`([\s\S]*?)`\],/u)?.[1];
+    assert.ok(script, 'Installed preflight PowerShell command is missing');
+    const parser = '$source = [Console]::In.ReadToEnd(); $tokens = $null; $errors = $null; '
+      + '[System.Management.Automation.Language.Parser]::ParseInput($source, [ref]$tokens, [ref]$errors) | Out-Null; '
+      + 'if ($errors.Count -gt 0) { $errors | ForEach-Object { Write-Error $_.Message }; exit 1 }';
+    const result = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', parser],
+      { input: script, encoding: 'utf8', timeout: 10_000 });
+    if (result.error) throw result.error;
+    assert.equal(result.status, 0, `PowerShell syntax error: ${result.stderr}`);
+  });
 
 test('Windows Client and Manager run independently after Server packaging and gate both required checks', () => {
   assert.equal(serverWindows.needs, undefined);

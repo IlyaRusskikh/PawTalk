@@ -78,12 +78,12 @@ const current = await fixture(newManifest, newDigest, true);
 assert.notEqual(old.installerSha256, current.installerSha256);
 assert.notEqual(old.sourceHead, current.sourceHead);
 const priorInstall = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
-  `$ErrorActionPreference='Stop';
+  String.raw`$ErrorActionPreference='Stop';
    if (Get-Process -Name PawTalk -ErrorAction SilentlyContinue) { exit 2 }
-   $items = @(Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*',
+   $items = @(Get-ItemProperty -Path @('HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*',
      'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*',
-     'HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*'
-     -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -eq 'PawTalk' });
+     'HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*') -ErrorAction SilentlyContinue |
+     Where-Object { $_.DisplayName -eq 'PawTalk' });
    if ($items.Count -ne 0) { exit 3 }`],
 { windowsHide: true, encoding: 'utf8', timeout: 10000, maxBuffer: 1024 * 1024 });
 if (priorInstall.error) throw priorInstall.error;
