@@ -19,6 +19,10 @@ on:
         description: Capture an independent Windows libsignal static link inventory experiment
         type: boolean
         default: false
+      ear14_qa:
+        description: Build two unpublished NSIS fixtures and qualify installed safeStorage/DPAPI upgrade and downgrade
+        type: boolean
+        default: false
       ear23_scm_qa:
         description: Run isolated Community-only Relay floor recovery on Windows SCM
         type: boolean
@@ -50,7 +54,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   infrastructure:
-    if: ${{ !inputs.skip-infrastructure }}
+    if: ${{ !inputs.skip-infrastructure && !inputs.ear14_qa }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
@@ -70,6 +74,7 @@ jobs:
         run: docker run --rm -v "$GITHUB_WORKSPACE:/repo" -w /repo rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667 -color
   server:
     name: Server + Manager / Linux (${{ matrix.runner }})
+    if: ${{ !inputs.ear14_qa }}
     strategy:
       fail-fast: false
       matrix:
@@ -160,6 +165,7 @@ jobs:
         run: node apps/server/scripts/server-smoke.mjs --legacy-rejection
   windows-server:
     name: Windows Server package (${{ matrix.runner }})
+    if: ${{ !inputs.ear14_qa }}
     defaults: &windows-defaults
       run:
         shell: pwsh
@@ -203,6 +209,7 @@ jobs:
   windows-manager:
     name: Windows Manager and SCM (${{ matrix.runner }})
     needs: windows-server
+    if: ${{ !inputs.ear14_qa }}
     defaults: *windows-defaults
     strategy: *windows-strategy
     runs-on: ${{ matrix.runner }}
@@ -326,6 +333,7 @@ jobs:
   windows-client:
     name: Windows Client and core (${{ matrix.runner }})
     needs: windows-server
+    if: ${{ !inputs.ear14_qa }}
     defaults: *windows-defaults
     strategy: *windows-strategy
     runs-on: ${{ matrix.runner }}
@@ -657,7 +665,7 @@ jobs:
   windows:
     name: Client + Server + Manager / Windows (${{ matrix.runner }})
     needs: [windows-server, windows-client, windows-manager]
-    if: ${{ always() }}
+    if: ${{ always() && !inputs.ear14_qa }}
     strategy: *windows-strategy
     runs-on: ubuntu-latest
     steps:
@@ -670,3 +678,39 @@ jobs:
           test "$SERVER_RESULT" = success
           test "$CLIENT_RESULT" = success
           test "$MANAGER_RESULT" = success
+  ear14-installed:
+    name: EAR-14 installed NSIS transition (unpublished QA fixtures)
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.ear14_qa }}
+    runs-on: windows-2022
+    timeout-minutes: 180
+    defaults: *windows-defaults
+    env:
+      CI: 'true'
+      PAWTALK_EAR14_INSTALLED_QA: '1'
+      ELECTRON_BUILDER_BINARIES_MIRROR: https://npmmirror.com/mirrors/electron-builder-binaries/
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24.22.1'
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.27.4'
+          cache: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - name: Build exact-source legacy and direct-DPAPI fixtures, then verify installed transitions
+        shell: cmd
+        env:
+          ELECTRON_BUILDER_CACHE: ${{ runner.temp }}\electron-builder-cache
+        run: |
+          for /f "delims=" %%i in ('"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath') do set "PAWTALK_VS=%%i"
+          if not defined PAWTALK_VS exit /b 1
+          call "%PAWTALK_VS%\Common7\Tools\VsDevCmd.bat" -no_logo -arch=amd64
+          if errorlevel 1 exit /b 1
+          pwsh -NoProfile -File apps/client/windows/scripts/qualify-friends-ear14-installers.ps1
+          if errorlevel 1 exit /b 1

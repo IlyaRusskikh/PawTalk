@@ -1649,6 +1649,10 @@ else {
       if (_contents===win?.webContents && pin && certificateFingerprint(certificate) === pin) { event.preventDefault(); callback(true); }
       else callback(false);
     });
+    // Friends secret protection is independent of the DM messaging profile.
+    // A package can carry the qualified addon while DM remains disabled; new
+    // Friends roots must still use it, and legacy containers remain readable.
+    loadFriendsDPAPI();
     credentials = new CredentialStore(path.join(app.getPath('userData'), 'credentials'), {
       isEncryptionAvailable: () => safeStorage.isAsyncEncryptionAvailable(),
       encryptString: value => safeStorage.encryptStringAsync(value),

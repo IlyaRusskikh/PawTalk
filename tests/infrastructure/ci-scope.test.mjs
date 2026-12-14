@@ -146,13 +146,30 @@ test('EAR-23 stock Linux Compose recovery is an explicit Manager manual opt-in',
   assert.match(step.run, /compose_integration\.py --ear23-community-only/);
 });
 
+test('EAR-14 installed transition runs alone on an explicit disposable Windows manual job', () => {
+  assert.equal(check.on.workflow_dispatch.inputs.ear14_qa.type, 'boolean');
+  assert.equal(check.on.workflow_dispatch.inputs.ear14_qa.default, false);
+  assert.equal(check.on.workflow_call.inputs.ear14_qa, undefined);
+  for (const name of ['infrastructure', 'server', 'windows-server', 'windows-manager', 'windows-client', 'windows']) {
+    assert.match(check.jobs[name].if, /!inputs\.ear14_qa/u, name);
+  }
+  const job = check.jobs['ear14-installed'];
+  assert.equal(job.if, "${{ github.event_name == 'workflow_dispatch' && inputs.ear14_qa }}");
+  assert.equal(job['runs-on'], 'windows-2022');
+  assert.equal(job.env.PAWTALK_EAR14_INSTALLED_QA, '1');
+  assert.equal(job.steps[0].uses, 'actions/checkout@v6');
+  assert.equal(job.steps[0].with['fetch-depth'], 0);
+  assert.match(job.steps.at(-1).run, /qualify-friends-ear14-installers\.ps1/u);
+  assert.equal(job.steps.some(step => String(step.uses ?? '').startsWith('actions/upload-artifact@')), false);
+});
+
 test('Windows Client and Manager run independently after Server packaging and gate both required checks', () => {
   assert.equal(serverWindows.needs, undefined);
   for (const job of [clientWindows, managerWindows]) assert.equal(job.needs, 'windows-server');
   const gate = check.jobs.windows;
   assert.deepEqual(gate.needs, ['windows-server', 'windows-client', 'windows-manager']);
   assert.deepEqual(gate.strategy.matrix.runner, ['windows-2022', 'windows-2025']);
-  assert.equal(gate.if, '${{ always() }}');
+  assert.equal(gate.if, '${{ always() && !inputs.ear14_qa }}');
   for (const job of windowsJobs) assert.deepEqual(job.strategy.matrix.runner, gate.strategy.matrix.runner);
 });
 

@@ -1,0 +1,349 @@
+import assert from 'node:assert/strict';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
+import { createReadStream } from 'node:fs';
+import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
+import path from 'node:path';
+import { extractFile, listPackage } from '@electron/asar';
+import { requireInstalledMainForeground } from './friends-stock-main-foreground.mjs';
+
+// EAR-14 installed NSIS acceptance. Deliberately opt-in: the two fixture
+// manifests are pinned by SHA-256 on the command line, not trusted by location.
+// JSON schema: {schema:1,direct:boolean,sourceHead:<40 hex>,installer:<absolute>,
+// installerSha256:<64 hex>,installedFiles:{"PawTalk.exe":<sha256>,
+// "resources/app.asar":<sha256>,"resources/pawtalk.node":<sha256>,
+// "resources/pawtalk_dm_storage.node":<sha256>,
+// ["resources/pawtalk_friends_dpapi.node":<sha256>]}}.
+// Only run this in a fresh, disposable workflow_dispatch Windows job: NSIS also
+// writes uninstall/protocol registration outside the disposable install folder.
+assert.equal(process.platform, 'win32');
+assert.equal(process.arch, 'x64');
+assert.equal(process.env.PAWTALK_EAR14_INSTALLED_QA, '1');
+assert.equal(process.env.GITHUB_ACTIONS, 'true', 'Run NSIS transitions only on a disposable hosted runner');
+assert.equal(process.env.CI, 'true');
+assert.equal(process.env.GITHUB_EVENT_NAME, 'workflow_dispatch');
+assert.ok(path.isAbsolute(process.env.RUNNER_TEMP ?? ''));
+const root = path.resolve(import.meta.dirname, '../../../..');
+const [oldManifest, oldDigest, newManifest, newDigest] = process.argv.slice(2);
+assert.ok(oldManifest && newManifest && /^[a-f0-9]{64}$/.test(oldDigest ?? '') &&
+  /^[a-f0-9]{64}$/.test(newDigest ?? ''),
+  'Usage: node qualify-friends-installed-upgrade-downgrade.mjs OLD.json OLD_SHA256 NEW.json NEW_SHA256');
+
+const sha = bytes => createHash('sha256').update(bytes).digest('hex');
+const shaFile = file => new Promise((resolve, reject) => {
+  const hash = createHash('sha256');
+  const stream = createReadStream(file);
+  stream.on('data', chunk => hash.update(chunk));
+  stream.once('error', reject);
+  stream.once('end', () => resolve(hash.digest('hex')));
+});
+const sourceFiles = ['main.cjs', 'preload.cjs', 'credentials.cjs', 'friends-identity.cjs',
+  'dm-storage-keys.cjs'];
+const transition = '74193e15';
+const ancestor = (earlier, later) => {
+  try { execFileSync('git', ['merge-base', '--is-ancestor', earlier, later], { cwd: root }); return true; }
+  catch { return false; }
+};
+function safeInstallFile(directory, relative) {
+  assert.equal(typeof relative, 'string');
+  assert.match(relative, /^(?![./\\])[A-Za-z0-9_. +/@-]+(?:[\\/][A-Za-z0-9_. +@-]+)*$/);
+  assert.ok(!relative.split(/[\\/]/).includes('..'));
+  const file = path.resolve(directory, relative);
+  assert.ok(file.startsWith(path.resolve(directory) + path.sep));
+  return file;
+}
+async function fixture(file, pinnedDigest, direct) {
+  assert.ok(path.isAbsolute(file), 'Fixture manifest path must be absolute');
+  assert.equal(await shaFile(file), pinnedDigest, 'Fixture manifest changed');
+  const value = JSON.parse(await readFile(file, 'utf8'));
+  assert.equal(value.schema, 1);
+  assert.equal(value.direct, direct);
+  assert.match(value.sourceHead, /^[a-f0-9]{40}$/);
+  assert.ok(path.isAbsolute(value.installer), 'Installer path must be absolute');
+  assert.match(value.installerSha256, /^[a-f0-9]{64}$/);
+  assert.equal(await shaFile(value.installer), value.installerSha256, 'Installer bytes changed');
+  assert.equal(ancestor(value.sourceHead, transition), !direct,
+    'Old fixture must predate direct-DPAPI transition');
+  assert.equal(ancestor(transition, value.sourceHead), direct,
+    'New fixture must contain direct-DPAPI transition');
+  assert.deepEqual(Object.keys(value.installedFiles).sort(),
+    ['PawTalk.exe', 'resources/app.asar', 'resources/pawtalk.node', 'resources/pawtalk_dm_storage.node',
+      ...(direct ? ['resources/pawtalk_friends_dpapi.node'] : [])].sort(),
+    'Fixture must pin all executable and relevant native files');
+  for (const digest of Object.values(value.installedFiles)) assert.match(digest, /^[a-f0-9]{64}$/);
+  return value;
+}
+const old = await fixture(oldManifest, oldDigest, false);
+const current = await fixture(newManifest, newDigest, true);
+assert.notEqual(old.installerSha256, current.installerSha256);
+assert.notEqual(old.sourceHead, current.sourceHead);
+const priorInstall = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
+  `$ErrorActionPreference='Stop';
+   if (Get-Process -Name PawTalk -ErrorAction SilentlyContinue) { exit 2 }
+   $items = @(Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*',
+     'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*',
+     'HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*'
+     -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -eq 'PawTalk' });
+   if ($items.Count -ne 0) { exit 3 }`],
+{ windowsHide: true, encoding: 'utf8', timeout: 10000, maxBuffer: 1024 * 1024 });
+if (priorInstall.error) throw priorInstall.error;
+assert.equal(priorInstall.status, 0,
+  `Use a fresh disposable runner with no PawTalk process or registered installation: ${priorInstall.stderr}`);
+
+async function verifyInstalled(packageDir, expected) {
+  for (const [relative, digest] of Object.entries(expected.installedFiles)) {
+    assert.equal(await shaFile(safeInstallFile(packageDir, relative)), digest,
+      `Installed ${relative} differs from pinned ${expected.direct ? 'new' : 'old'} fixture`);
+  }
+  if (!expected.direct) {
+    assert.equal(await stat(path.join(packageDir, 'resources/pawtalk_friends_dpapi.node')).catch(() => null),
+      null, 'Downgrade left a direct-DPAPI addon in the old installation');
+  }
+  const archive = path.join(packageDir, 'resources/app.asar');
+  const entries = listPackage(archive);
+  for (const name of [...sourceFiles, ...(expected.direct
+    ? ['friends-protection.cjs', 'paw-lock-profile-migration.cjs'] : [])]) {
+    const relative = `apps/client/windows/electron/${name}`;
+    const matches = entries.filter(entry => entry.replace(/^[\\/]/, '').replaceAll('\\', '/') === relative);
+    assert.equal(matches.length, 1, `Missing/duplicate ${relative} in installed ASAR`);
+    const source = execFileSync('git', ['show', `${expected.sourceHead}:${relative}`],
+      { cwd: root, maxBuffer: 2 * 1024 * 1024 });
+    assert.deepEqual(extractFile(archive, matches[0].replace(/^[\\/]/, '')), source,
+      `Installed ${relative} differs from source revision`);
+  }
+}
+function install(expected, packageDir, work) {
+  const result = spawnSync(expected.installer, ['/S', `/D=${packageDir}`], {
+    cwd: work, windowsHide: true, encoding: 'utf8', timeout: 120_000, maxBuffer: 1024 * 1024,
+  });
+  if (result.error) throw result.error;
+  assert.equal(result.status, 0, `NSIS installation failed: ${result.stderr}`);
+}
+const rootFile = profile => path.join(profile, 'credentials', sha(Buffer.from('pawtalk:friends:root:v1')) + '.secret');
+const markerFile = (profile, id) => path.join(profile, 'credentials',
+  sha(Buffer.from(`pawtalk:paw-lock-registered:v1:${id}`)) + '.secret');
+const communityOrigin = 'https://ear14-community.invalid';
+const communityFile = profile => path.join(profile, 'credentials', sha(Buffer.from(communityOrigin)) + '.secret');
+const storageFile = (profile, id) => path.join(profile, 'messenger', id, 'storage.key');
+const databaseFile = (profile, id) => path.join(profile, 'messenger', id, 'messenger.db');
+const kind = bytes => bytes.subarray(0, 21).toString('ascii') === 'PAWTALK-FRIENDS-DPAPI' ? 'direct' :
+  bytes.subarray(0, 3).toString('ascii') === 'v10' ? 'legacy' : 'unknown';
+
+async function launch(packageDir, profile, action, id, direct) {
+  const env = { ...process.env };
+  delete env.ELECTRON_RUN_AS_NODE;
+  delete env.PAWTALK_DEV_URL;
+  delete env.PAWTALK_FRIENDS_STOCK_QA;
+  delete env.PAWTALK_FRIENDS_PRODUCTION_STAGE;
+  delete env.PAWTALK_EAR14_INSTALLED_QA;
+  const child = spawn(path.join(packageDir, 'PawTalk.exe'), ['--smoke', '--inspect=127.0.0.1:0',
+    '--remote-debugging-address=127.0.0.1', '--remote-debugging-port=0', `--user-data-dir=${profile}`],
+  { cwd: packageDir, env, windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] });
+  let stderr = '';
+  child.stderr.on('data', bytes => { stderr = (stderr + bytes.toString()).slice(-4096); });
+  let page;
+  let pageSocket;
+  let nextId = 0;
+  async function connect(url) {
+    const socket = new WebSocket(url);
+    await new Promise((resolve, reject) => {
+      socket.addEventListener('open', resolve, { once: true });
+      socket.addEventListener('error', reject, { once: true });
+    });
+    return socket;
+  }
+  async function rpc(socket, method, params = {}) {
+    const id = ++nextId;
+    const reply = await new Promise((resolve, reject) => {
+      const finish = (error, value) => {
+        clearTimeout(timer); socket.removeEventListener('message', onMessage);
+        socket.removeEventListener('close', onClose);
+        if (error) reject(error); else resolve(value);
+      };
+      const onClose = () => finish(new Error('Inspector closed'));
+      const onMessage = event => {
+        const message = JSON.parse(event.data);
+        if (message.id !== id) return;
+        finish(message.error ? new Error(JSON.stringify(message.error)) : null, message.result);
+      };
+      const timer = setTimeout(() => finish(new Error('Inspector timed out')), 20000);
+      socket.addEventListener('message', onMessage);
+      socket.addEventListener('close', onClose, { once: true });
+      socket.send(JSON.stringify({ id, method, params }));
+    });
+    if (reply.exceptionDetails) throw new Error(JSON.stringify(reply.exceptionDetails));
+    return reply;
+  }
+  async function evaluate(socket, expression) {
+    const reply = await rpc(socket, 'Runtime.evaluate', {
+      expression, awaitPromise: true, returnByValue: true,
+    });
+    return reply.result.value;
+  }
+  async function main(expression) {
+    const endpoint = stderr.match(/Debugger listening on (ws:\/\/127\.0\.0\.1:\d+\/[a-f0-9-]+)/)?.[1];
+    assert.ok(endpoint, `Main inspector unavailable: ${stderr}`);
+    const socket = await connect(endpoint);
+    try { return await evaluate(socket, expression); }
+    finally { socket.close(); }
+  }
+  try {
+    const deadline = Date.now() + 45000;
+    while (Date.now() < deadline) {
+      if (child.exitCode !== null) throw new Error(`Installed client exited: ${stderr}`);
+      try {
+        const [port] = (await readFile(path.join(profile, 'DevToolsActivePort'), 'utf8')).split(/\r?\n/);
+        const response = await fetch(`http://127.0.0.1:${Number(port)}/json/list`,
+          { signal: AbortSignal.timeout(1500) });
+        page = (await response.json()).find(item => item.type === 'page' && item.url.startsWith('file:'));
+        if (page) break;
+      } catch { /* Wait for the disposable profile. */ }
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    assert.ok(page, `Installed Client window did not load: ${stderr}`);
+    pageSocket = await connect(page.webSocketDebuggerUrl);
+    await main(`(()=>{const window=process.mainModule.require('electron').BrowserWindow.getAllWindows()[0];
+      window.show();window.focus();return true})()`);
+    await requireInstalledMainForeground({
+      bringToFront: () => rpc(pageSocket, 'Page.bringToFront'),
+      focusDocument: () => evaluate(pageSocket, 'window.focus()'),
+      documentFocused: () => evaluate(pageSocket, 'document.visibilityState === "visible" && document.hasFocus()'),
+      windowActive: () => evaluate(pageSocket, 'window.desktop.windowActive()'),
+      activateWindow() {
+        const command = `$shell = New-Object -ComObject WScript.Shell; if (-not $shell.AppActivate(${child.pid})) { exit 1 }`;
+        const result = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', command],
+          { windowsHide: true, encoding: 'utf8', timeout: 10000 });
+        if (result.error) throw result.error;
+        assert.equal(result.status, 0, `Could not activate installed Client: ${result.stderr}`);
+      },
+    });
+    let access;
+    const accessDeadline = Date.now() + 30000;
+    do {
+      access = await evaluate(pageSocket, 'window.desktop?.getFriendsSystemAccess?.().catch(e => String(e))');
+      if (access === 'available') break;
+      await new Promise(resolve => setTimeout(resolve, 100));
+    } while (Date.now() < accessDeadline);
+    // Older builds predate Paw Lock and may report system access available even
+    // though their safeStorage provider correctly rejects a direct-DPAPI root.
+    if (action !== 'denied') assert.equal(access, 'available', `Friends system access unavailable: ${access}`);
+    const identity = await evaluate(pageSocket, action === 'create'
+      ? 'window.desktop.createFriendsIdentity().then(v=>({ok:true,id:v?.profileId}),e=>({ok:false,error:String(e)}))'
+      : 'window.desktop.getFriendsIdentity().then(v=>({ok:true,id:v?.profileId}),e=>({ok:false,error:String(e)}))');
+    if (action === 'create') assert.match(identity.id ?? '', /^[a-f0-9]{64}$/);
+    else if (action === 'read') assert.deepEqual(identity, { ok: true, id });
+    if (action === 'create') {
+      const afterCreate = await evaluate(pageSocket,
+        'window.desktop.getFriendsSystemAccess().catch(e => String(e))');
+      assert.equal(afterCreate, 'available', 'Fresh profile Paw Lock setup did not complete');
+    }
+    const operations = await main(`(async()=>{
+      const req=process.mainModule.require.bind(process.mainModule);
+      const path=req('node:path'); const {app,safeStorage}=req('electron');
+      const {CredentialStore}=req(path.join(app.getAppPath(),'apps/client/windows/electron/credentials.cjs'));
+      const community=new CredentialStore(path.join(app.getPath('userData'),'credentials'),{
+        isEncryptionAvailable:()=>safeStorage.isAsyncEncryptionAvailable(),
+        encryptString:value=>safeStorage.encryptStringAsync(value),
+        decryptString:async bytes=>(await safeStorage.decryptStringAsync(bytes)).result});
+      try {
+        if (${JSON.stringify(action)}==='create') await community.save(${JSON.stringify(communityOrigin)},'ear14 synthetic Community credential');
+        const saved=await community.load(${JSON.stringify(communityOrigin)},{required:true});
+        if (saved!=='ear14 synthetic Community credential') return {community:false};
+        if (!${JSON.stringify(id || '')} && ${JSON.stringify(action)}!=='create') return {community:true};
+        const profileId=${JSON.stringify(id || '')} || ${JSON.stringify(identity.id || '')};
+        const {DMStorageKeyProvider}=req(path.join(app.getAppPath(),'apps/client/windows/electron/dm-storage-keys.cjs'));
+        const protection=${direct ? `req(path.join(app.getAppPath(),'apps/client/windows/electron/friends-protection.cjs')).createFriendsProtection({native:req(path.join(process.resourcesPath,'pawtalk_friends_dpapi.node')),legacy:safeStorage,scope:'storage:'+profileId})` : 'safeStorage'};
+        const provider=new DMStorageKeyProvider({root:path.join(app.getPath('userData'),'messenger'),safeStorage:protection,newProtection:${direct}});
+        const storage=req(path.join(process.resourcesPath,'pawtalk_dm_storage.node'));
+        let connection;
+        try {
+          await provider.${action === 'create' ? 'initialize' : 'open'}(profileId,async ({databasePath,key})=>{
+            connection=await storage.open(databasePath,key,${JSON.stringify(action === 'create' ? 'initialize' : 'open')});
+          });
+          return {community:true,storage:true};
+        } catch(e) {return {community:true,storage:false,code:e?.code??null};}
+        finally {await connection?.close();}
+      } catch(e) {return {community:false,code:e?.code??null};}
+    })()`);
+    return { identity, operations };
+  } finally {
+    pageSocket?.close();
+    if (child.exitCode === null && child.signalCode === null) {
+      const closed = new Promise(resolve => child.once('exit', resolve));
+      try { await main("require('electron').app.exit(0)"); } catch { /* Kill only this disposable QA process tree. */ }
+      await Promise.race([closed, new Promise(resolve => setTimeout(resolve, 1500))]);
+      if (child.exitCode === null) {
+        const killed = spawnSync('taskkill.exe', ['/PID', String(child.pid), '/T', '/F'],
+          { windowsHide: true, encoding: 'utf8', timeout: 10000 });
+        if (killed.error) throw killed.error;
+        await Promise.race([closed, new Promise(resolve => setTimeout(resolve, 5000))]);
+        assert.notEqual(child.exitCode, null, `Disposable Client process remained active: ${stderr}`);
+      }
+    }
+  }
+}
+
+const work = await mkdtemp(path.join(process.env.RUNNER_TEMP, `pawtalk-ear14-installed-${randomUUID().slice(0, 8)}-`));
+const installation = path.join(work, 'installed');
+const legacyProfile = path.join(work, 'legacy-profile');
+const directProfile = path.join(work, 'direct-profile');
+try {
+  // Both cycles use one actual NSIS target, exercising install over install.
+  install(old, installation, work); await verifyInstalled(installation, old);
+  const legacy = await launch(installation, legacyProfile, 'create', null, false);
+  assert.equal(legacy.identity.ok, true); assert.deepEqual(legacy.operations, { community: true, storage: true });
+  const legacyRoot = await readFile(rootFile(legacyProfile));
+  const legacyCommunity = await readFile(communityFile(legacyProfile));
+  const legacyStorage = await readFile(storageFile(legacyProfile, legacy.identity.id));
+  assert.equal(kind(legacyRoot), 'legacy'); assert.equal(kind(legacyStorage), 'legacy');
+  assert.ok((await stat(path.join(legacyProfile, 'Local State'))).size > 0,
+    'Old installed Client did not persist its Chromium safeStorage key');
+  install(current, installation, work); await verifyInstalled(installation, current);
+  const upgraded = await launch(installation, legacyProfile, 'read', legacy.identity.id, true);
+  assert.equal(upgraded.identity.ok, true); assert.deepEqual(upgraded.operations, { community: true, storage: true });
+  assert.deepEqual(await readFile(rootFile(legacyProfile)), legacyRoot);
+  assert.deepEqual(await readFile(storageFile(legacyProfile, legacy.identity.id)), legacyStorage);
+  assert.deepEqual(await readFile(communityFile(legacyProfile)), legacyCommunity);
+  const direct = await launch(installation, directProfile, 'create', null, true);
+  assert.equal(direct.identity.ok, true); assert.deepEqual(direct.operations, { community: true, storage: true });
+  const directRoot = await readFile(rootFile(directProfile));
+  const directCommunity = await readFile(communityFile(directProfile));
+  const directStorage = await readFile(storageFile(directProfile, direct.identity.id));
+  const directDb = await shaFile(databaseFile(directProfile, direct.identity.id));
+  assert.equal(kind(directRoot), 'direct'); assert.equal(kind(directStorage), 'direct');
+  const directMarker = await readFile(markerFile(directProfile, direct.identity.id));
+  assert.equal(kind(directMarker), 'direct');
+  install(old, installation, work); await verifyInstalled(installation, old);
+  const oldLegacy = await launch(installation, legacyProfile, 'read', legacy.identity.id, false);
+  assert.equal(oldLegacy.identity.ok, true); assert.deepEqual(oldLegacy.operations, { community: true, storage: true });
+  assert.deepEqual(await readFile(rootFile(legacyProfile)), legacyRoot);
+  assert.deepEqual(await readFile(storageFile(legacyProfile, legacy.identity.id)), legacyStorage);
+  assert.deepEqual(await readFile(communityFile(legacyProfile)), legacyCommunity);
+  const denied = await launch(installation, directProfile, 'denied', direct.identity.id, false);
+  assert.equal(denied.identity.ok, false, 'Old installed Client opened direct-DPAPI Friends root');
+  assert.match(denied.identity.error ?? '', /FRIENDS_IDENTITY_UNAVAILABLE|PAW_ACCESS_CLOSED/);
+  assert.equal(denied.operations.community, true);
+  assert.equal(denied.operations.storage, false, 'Old installed Client opened direct-DPAPI storage key');
+  assert.ok(['DM_STORAGE_RECOVERY_REQUIRED', 'DM_STORAGE_UNAVAILABLE'].includes(denied.operations.code));
+  assert.deepEqual(await readFile(rootFile(directProfile)), directRoot);
+  assert.deepEqual(await readFile(markerFile(directProfile, direct.identity.id)), directMarker);
+  assert.deepEqual(await readFile(storageFile(directProfile, direct.identity.id)), directStorage);
+  assert.deepEqual(await readFile(communityFile(directProfile)), directCommunity);
+  assert.equal(await shaFile(databaseFile(directProfile, direct.identity.id)), directDb);
+  install(current, installation, work); await verifyInstalled(installation, current);
+  const reopened = await launch(installation, directProfile, 'read', direct.identity.id, true);
+  assert.equal(reopened.identity.ok, true); assert.deepEqual(reopened.operations, { community: true, storage: true });
+  assert.deepEqual(await readFile(rootFile(directProfile)), directRoot);
+  assert.deepEqual(await readFile(markerFile(directProfile, direct.identity.id)), directMarker);
+  assert.deepEqual(await readFile(storageFile(directProfile, direct.identity.id)), directStorage);
+  assert.deepEqual(await readFile(communityFile(directProfile)), directCommunity);
+  console.log(JSON.stringify({ result: 'EAR14_INSTALLED_NSIS_UPGRADE_DOWNGRADE_PASS',
+    oldInstallerSha256: old.installerSha256, newInstallerSha256: current.installerSha256,
+    oldSource: old.sourceHead, newSource: current.sourceHead,
+    installed: true, legacyPreserved: true, directDeniedOnDowngrade: true,
+    directReopened: true, communityPreserved: true, storageKeyQualified: true }));
+} finally {
+  assert.equal(path.dirname(work), process.env.RUNNER_TEMP);
+  assert.match(path.basename(work), /^pawtalk-ear14-installed-[a-f0-9]{8}-/);
+  await rm(work, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+}
