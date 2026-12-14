@@ -16,4 +16,6 @@ The current Manager now treats either a retained native lineage journal or a cut
 
 An isolated native planner now validates the complete v2 F shape and builds exact prepare, finalize, genesis spend, quarantine, reset stage, reset authorization and reset commit successors. The native lineage can authenticate and recover these planned operations through INTENT, F CAS and APPLIED, including same-operation retry after an interrupted write. There is still no production caller: live Server and isolation predicates, first-key issuance, supported old-Manager fencing and installed Windows crash/power-loss tests remain open. The planner and its tests do not authorize a Relay launch.
 
+Hosted Manager verification [49381171099](https://github.com/IlyaRusskikh/PawTalk/actions/runs/49381171099) completed successfully on exact source `4085b365062540d89dd1b302cf6d097d84b940bb`, including native Windows Manager tests on Windows 2022 and 2025 and existing SCM integration. This verifies the isolated primitive and ordinary regressions; it does not exercise a live Relay cutover or VM power loss.
+
 Production Relay remains closed until transition, crash, rollback, ACL, old Manager, SCM restart, installed Windows 2022/2025 and VM power-cut gates pass. The full owner decision is EAR-25 in the Friends engineering handoff.
