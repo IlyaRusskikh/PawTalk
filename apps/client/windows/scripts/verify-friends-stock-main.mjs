@@ -82,8 +82,8 @@ try {
     'window.__friendsStockFocusEvents.push(active)); true');
   const capabilities = await evaluate('window.desktop.capabilities()');
   assert.equal(capabilities.packaged, true);
-  try {
-    await requireInstalledMainForeground({
+  async function focusInstalledClient() {
+    return requireInstalledMainForeground({
       bringToFront: () => rpc('Page.bringToFront'),
       focusDocument: () => evaluate('window.focus()'),
       documentFocused: () => evaluate('document.visibilityState === "visible" && document.hasFocus()'),
@@ -98,6 +98,9 @@ try {
         assert.equal(result.status, 0, `Could not activate installed Client window: ${result.stderr}`);
       },
     });
+  }
+  try {
+    await focusInstalledClient();
   } catch (error) {
     const state = await evaluate('(async () => ({ nativeActive: await window.desktop.windowActive(), ' +
       'documentVisible: document.visibilityState, documentFocused: document.hasFocus(), ' +
@@ -174,6 +177,9 @@ $shell.SendKeys('{TAB}{ENTER}')
   assert.equal(approval.status, 0, `Installed first-device confirmation failed: ${approval.stderr}`);
   const applied = await evaluate('window.__friendsStockSetup');
   assert.equal(applied?.status, 'ready', `Installed first-device setup failed: ${JSON.stringify({ applied, stderr })}`);
+  // The PowerShell helper was foreground while it approved the native modal.
+  // Reacquire Main focus before a new protected IPC request.
+  await focusInstalledClient();
   assert.equal((await evaluate(`window.desktop.friendsFirstDeviceSetupPreview(${JSON.stringify(created.profileId)})`)).status,
     'ready', 'Installed first-device roster and Signal identity did not reopen');
   console.log(JSON.stringify({ result: 'FRIENDS_STOCK_INSTALLED_MAIN_PASS',
