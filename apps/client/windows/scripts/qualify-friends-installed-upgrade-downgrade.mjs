@@ -349,15 +349,22 @@ async function launch(packageDir, profile, action, id, direct) {
     pageSocket?.close();
     if (child.exitCode === null && child.signalCode === null) {
       const closed = new Promise(resolve => child.once('exit', resolve));
-      try { await main("require('electron').app.exit(0)"); } catch { /* Kill only this disposable QA process tree. */ }
-      await Promise.race([closed, new Promise(resolve => setTimeout(resolve, 1500))]);
+      // The legacy v10 fixture must finish its first normal shutdown. An
+      // immediate app.exit() can discard Chromium's newly generated Local
+      // State key after the encrypted credential file has already been saved.
+      try { await main("process.mainModule.require('electron').app.quit()"); }
+      catch { /* The inspector closes during normal quit. */ }
+      await Promise.race([closed, new Promise(resolve => setTimeout(resolve, 5000))]);
+      let forced = false;
       if (child.exitCode === null) {
+        forced = true;
         const killed = spawnSync('taskkill.exe', ['/PID', String(child.pid), '/T', '/F'],
           { windowsHide: true, encoding: 'utf8', timeout: 10000 });
         if (killed.error) throw killed.error;
         await Promise.race([closed, new Promise(resolve => setTimeout(resolve, 5000))]);
         assert.notEqual(child.exitCode, null, `Disposable Client process remained active: ${stderr}`);
       }
+      assert.equal(forced, false, `Installed Client did not finish its normal shutdown: ${stderr}`);
     }
   }
 }
