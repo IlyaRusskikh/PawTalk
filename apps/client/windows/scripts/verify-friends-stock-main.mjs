@@ -47,7 +47,7 @@ async function until(expression, description) {
     try { if (await evaluate(expression)) return; } catch { /* Navigation or staged IPC may still be settling. */ }
     await new Promise(resolve => setTimeout(resolve, 100));
   }
-  throw new Error(`${description} did not become ready`);
+  throw new Error(`${description} did not become ready: ${stderr}`);
 }
 try {
   let target;
@@ -82,16 +82,6 @@ try {
     'window.__friendsStockFocusEvents.push(active)); true');
   const capabilities = await evaluate('window.desktop.capabilities()');
   assert.equal(capabilities.packaged, true);
-  await until('window.desktop.getFriendsIdentity().then(()=>true,()=>false)', 'Friends staged IPC');
-  assert.equal(await evaluate('window.desktop.getFriendsIdentity()'), null);
-  const created = await evaluate('window.desktop.createFriendsIdentity()');
-  assert.match(created?.profileId ?? '', /^[a-f0-9]{64}$/u);
-  try {
-    await until('window.desktop.getFriendsSystemAccess().then(state => state === "available")', 'Friends system access');
-  } catch (error) {
-    const state = await evaluate('window.desktop.getFriendsSystemAccess()').catch(() => 'unavailable');
-    throw new Error(`${error.message}: ${state}`);
-  }
   try {
     await requireInstalledMainForeground({
       bringToFront: () => rpc('Page.bringToFront'),
@@ -114,6 +104,16 @@ try {
       'focusEvents: window.__friendsStockFocusEvents }))()').catch(() => null);
     throw new Error(`${error.message}: ${JSON.stringify({ state, mainStderr: stderr })}`);
   }
+  await until('window.desktop.getFriendsIdentity().then(()=>true,()=>false)', 'Friends staged IPC');
+  assert.equal(await evaluate('window.desktop.getFriendsIdentity()'), null);
+  const created = await evaluate('window.desktop.createFriendsIdentity()');
+  assert.match(created?.profileId ?? '', /^[a-f0-9]{64}$/u);
+  try {
+    await until('window.desktop.getFriendsSystemAccess().then(state => state === "available")', 'Friends system access');
+  } catch (error) {
+    const state = await evaluate('window.desktop.getFriendsSystemAccess()').catch(() => 'unavailable');
+    throw new Error(`${error.message}: ${state}`);
+  }
   const preview = await evaluate(`window.desktop.friendsFirstDeviceSetupPreview(${JSON.stringify(created.profileId)})`);
   const foreground = await evaluate('({ visible: document.visibilityState, focused: document.hasFocus() })');
   const nativeActive = await evaluate('window.desktop.windowActive()');
@@ -122,8 +122,62 @@ try {
   assert.equal(preview.status, 'setup-required',
     `installed Main first-device preview did not become ready: ${JSON.stringify({ access, foreground, nativeActive, focusEvents, mainStderr: stderr })}`);
   assert.match(preview.token ?? '', /^[a-f0-9]{32}$/u);
+  // The actual Main confirmation is modal. Locate the native dialog for this
+  // exact installed process before sending one user-equivalent approval.
+  assert.equal(await evaluate(`window.__friendsStockSetup = window.desktop.friendsFirstDeviceSetupApply(${JSON.stringify(preview.token)}); true`),
+    true);
+  const approval = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', `
+Add-Type @'
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class PawSetupDialog {
+  delegate bool EnumWindow(IntPtr window, IntPtr state);
+  [DllImport("user32.dll")] static extern bool EnumWindows(EnumWindow callback, IntPtr state);
+  [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window, out uint process);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr window, StringBuilder name, int capacity);
+  [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr window);
+  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr window);
+  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+  public static IntPtr Find(int target) {
+    IntPtr result = IntPtr.Zero;
+    EnumWindows((window, state) => {
+      GetWindowThreadProcessId(window, out uint process);
+      var name = new StringBuilder(32);
+      GetClassName(window, name, name.Capacity);
+      if (process == (uint)target && name.ToString() == "#32770" && IsWindowVisible(window)) {
+        result = window;
+        return false;
+      }
+      return true;
+    }, IntPtr.Zero);
+    return result;
+  }
+}
+'@
+$targetPid = ${child.pid}
+$deadline = [DateTime]::UtcNow.AddSeconds(15)
+do {
+  $dialog = [PawSetupDialog]::Find($targetPid)
+  if ($dialog -ne [IntPtr]::Zero) { break }
+  Start-Sleep -Milliseconds 100
+} while ([DateTime]::UtcNow -lt $deadline)
+if ($dialog -eq [IntPtr]::Zero) { throw 'Installed first-device confirmation dialog not found' }
+$shell = New-Object -ComObject WScript.Shell
+[void]$shell.AppActivate($targetPid)
+[void][PawSetupDialog]::SetForegroundWindow($dialog)
+if ([PawSetupDialog]::GetForegroundWindow() -ne $dialog) { throw 'Installed first-device dialog did not gain focus' }
+Start-Sleep -Milliseconds 100
+$shell.SendKeys('{TAB}{ENTER}')
+`], { windowsHide: true, encoding: 'utf8', timeout: 20_000 });
+  if (approval.error) throw approval.error;
+  assert.equal(approval.status, 0, `Installed first-device confirmation failed: ${approval.stderr}`);
+  const applied = await evaluate('window.__friendsStockSetup');
+  assert.equal(applied?.status, 'ready', `Installed first-device setup failed: ${JSON.stringify({ applied, stderr })}`);
+  assert.equal((await evaluate(`window.desktop.friendsFirstDeviceSetupPreview(${JSON.stringify(created.profileId)})`)).status,
+    'ready', 'Installed first-device roster and Signal identity did not reopen');
   console.log(JSON.stringify({ result: 'FRIENDS_STOCK_INSTALLED_MAIN_PASS',
-    communityPreload: true, friendsIdentity: true, stockPolicy: true }));
+    communityPreload: true, friendsIdentity: true, stockPolicy: true, firstDeviceReady: true }));
 } finally {
   socket?.close();
   if (child.exitCode === null && child.signalCode === null) {
