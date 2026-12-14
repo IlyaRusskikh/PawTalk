@@ -4,7 +4,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
 import path from 'node:path';
-import { extractFile, listPackage, statFile } from '@electron/asar';
+import { extractFile, listPackage, statFile, uncache } from '@electron/asar';
 import { requireInstalledMainForeground } from './friends-stock-main-foreground.mjs';
 
 // EAR-14 installed NSIS acceptance. Deliberately opt-in: the two fixture
@@ -111,6 +111,9 @@ async function verifyInstalled(packageDir, expected) {
   const asarDigest = expected.installedFiles['resources/app.asar'];
   if (verifiedAsarDigests.has(asarDigest)) return;
   const archive = path.join(packageDir, 'resources/app.asar');
+  // NSIS replaces this path in place. @electron/asar caches its header by path;
+  // an old header would read new bytes at old offsets after an upgrade.
+  uncache(archive);
   stage(`asar-list-${expected.direct ? 'direct' : 'legacy'}`);
   const entries = listPackage(archive);
   for (const name of [...sourceFiles, ...(expected.direct
