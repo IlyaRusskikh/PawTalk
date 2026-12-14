@@ -82,7 +82,8 @@ foreach ($name in @('libsignal-client', 'libsignal-client-win32')) {
   $manifest = Get-Content (Join-Path $root "node_modules/@signalapp/$name/package.json") -Raw | ConvertFrom-Json
   if ($record.version -ne '0.108.7' -or $manifest.version -ne $record.version -or
       $manifest.name -ne "@signalapp/$name" -or $manifest.license -ne 'AGPL-3.0-only' -or
-      $record.integrity -ne $signalIntegrity[$name] -or $record.dev -eq $true -or
+      $record.integrity -ne $signalIntegrity[$name] -or
+      ($record.ContainsKey('dev') -and $record['dev'] -eq $true) -or
       $record.license -ne 'AGPL-3.0-only' -or
       $record.resolved -ne "https://registry.npmjs.org/@signalapp/$name/-/$name-0.108.7.tgz") {
     throw "Pinned libsignal npm package differs from reviewed source: $name"
