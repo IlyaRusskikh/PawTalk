@@ -163,7 +163,7 @@ for (const [phase, marker] of [
 // exists only on this disposable hosted Windows runner; it is not evidence of
 // reachability over the public Internet.
 assert.equal(process.env.GITHUB_EVENT_NAME, 'workflow_dispatch');
-const alias = '11.254.255.254';
+const alias = '11.254.255.253';
 const interfaceResult = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
   "(Get-NetIPInterface -AddressFamily IPv4 | Where-Object { $_.InterfaceAlias -eq 'Loopback Pseudo-Interface 1' } | Select-Object -First 1).InterfaceIndex"],
 { windowsHide: true, encoding: 'utf8', timeout: 10000 });

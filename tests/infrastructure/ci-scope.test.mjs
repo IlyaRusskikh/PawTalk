@@ -178,6 +178,18 @@ test('EAR-14 installed preflight command parses in Windows PowerShell',
     assert.equal(result.status, 0, `PowerShell syntax error: ${result.stderr}`);
   });
 
+test('stock Relay installed test uses a separate synthetic address from the route feasibility probe', async () => {
+  const probe = clientWindows.steps.find(step => step.name === 'Probe disposable public-address route for stock Friends QA');
+  assert.ok(probe);
+  const probeAddress = probe.run.match(/\$address = '([^']+)'/u)?.[1];
+  const stockSource = await readFile(new URL('../../apps/client/windows/scripts/qualify-friends-stock-installer.mjs', import.meta.url), 'utf8');
+  const serverSource = await readFile(new URL('../../apps/server/membership_relay_stock_installed_windows_test.go', import.meta.url), 'utf8');
+  const stockAddress = stockSource.match(/const alias = '([^']+)'/u)?.[1];
+  assert.ok(probeAddress && stockAddress);
+  assert.notEqual(stockAddress, probeAddress);
+  assert.equal(serverSource.match(/const stockInstalledRelayAlias = "([^"]+)"/u)?.[1], stockAddress);
+});
+
 test('Windows Client and Manager run independently after Server packaging and gate both required checks', () => {
   assert.equal(serverWindows.needs, undefined);
   for (const job of [clientWindows, managerWindows]) assert.equal(job.needs, 'windows-server');

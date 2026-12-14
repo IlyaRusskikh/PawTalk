@@ -34,7 +34,7 @@ import (
 // ordinary public-address route locally reachable; it does not test Internet
 // routing. The Client still validates a public DNS origin, every resolved
 // address, and the TLS pin.
-const stockInstalledRelayAlias = "11.254.255.254"
+const stockInstalledRelayAlias = "11.254.255.253"
 const stockInstalledRelayName = "relay.pawtalk.net"
 
 func stockInstalledRelayCertificate(t *testing.T) tls.Certificate {
