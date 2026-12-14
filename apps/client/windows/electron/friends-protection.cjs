@@ -7,7 +7,7 @@ const legacyMarker = Buffer.from('v10', 'ascii');
 const version = 1;
 const maximum = 128 * 1024;
 // Some existing Friends credential slots end in a canonical base64url root.
-const scopePattern = /^(?:credential:pawtalk:friends:[A-Za-z0-9_:-]{1,160}|storage:[0-9a-f]{64}(?::[0-9a-f]{64})?)$/;
+const scopePattern = /^(?:credential:pawtalk:friends:[A-Za-z0-9_:-]{1,160}|credential:pawtalk:paw-lock-registered:v1:[0-9a-f]{64}|storage:[0-9a-f]{64}(?::[0-9a-f]{64})?)$/;
 
 function failure(code) { return Object.assign(new Error(code), { code }); }
 

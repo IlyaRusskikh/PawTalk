@@ -1654,8 +1654,14 @@ else {
       encryptString: value => safeStorage.encryptStringAsync(value),
       decryptString: async value => (await safeStorage.decryptStringAsync(value)).result,
     }, { encryptionFor(origin, existing) {
-      if (typeof origin !== 'string' || !origin.startsWith('pawtalk:friends:')) return null;
+      if (typeof origin !== 'string') return null;
+      const friendsSecret = origin.startsWith('pawtalk:friends:');
+      const pawMarker = /^pawtalk:paw-lock-registered:v1:[0-9a-f]{64}$/.test(origin);
+      if (!friendsSecret && !pawMarker) return null;
       if (existing !== undefined && friendsContainerKind(existing) === 'legacy') return null;
+      // Old profiles and Clients without the Friends addon keep their legacy
+      // marker. New profiles use the same direct user-bound DPAPI as the root.
+      if (pawMarker && !friendsDPAPI) return null;
       const selected = friendsProtection(`credential:${origin}`);
       return { isEncryptionAvailable: () => selected.isAsyncEncryptionAvailable(),
         encryptString: value => selected.encryptStringAsync(value),

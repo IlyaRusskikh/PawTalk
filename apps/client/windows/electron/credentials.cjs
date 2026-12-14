@@ -2,6 +2,8 @@ const { t } = require('../../../../shared/i18n.cjs');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const { createHash } = require('node:crypto');
+const protectedFriendsOrigin = origin => origin.startsWith('pawtalk:friends:') ||
+  origin.startsWith('pawtalk:paw-lock-registered:v1:');
 // One OS-encrypted secret per normalized server origin. Never put passwords in renderer storage.
 class CredentialStore {
   constructor(directory, encryption, { encryptionFor } = {}) {
@@ -59,12 +61,12 @@ class CredentialStore {
       // this queue, so preview/login cannot observe a password without its key.
       for (const [origin,password] of entries) {
         let existing;
-        if (password !== null && this.encryptionFor && origin.startsWith('pawtalk:friends:')) {
+        if (password !== null && this.encryptionFor && protectedFriendsOrigin(origin)) {
           try { existing = await fs.readFile(this.file(origin)); }
           catch (error) { if (error.code !== 'ENOENT') throw error; existing = null; }
         }
         const provider = this.provider(origin, existing);
-        if (existing && origin.startsWith('pawtalk:friends:')) await provider.decryptString(existing);
+        if (existing && protectedFriendsOrigin(origin)) await provider.decryptString(existing);
         if (password !== null && !await provider.isEncryptionAvailable()) throw new Error(t("Защищённое сохранение пароля недоступно"));
         prepared.push([this.file(origin), password === null ? null : await provider.encryptString(password)]);
       }

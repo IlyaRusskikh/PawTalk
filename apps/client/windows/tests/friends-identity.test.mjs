@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
-import { generateKeyPairSync } from 'node:crypto';
+import { createPrivateKey, generateKeyPairSync } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import test from 'node:test';
+import vm from 'node:vm';
 
 const { FriendsIdentity } = createRequire(import.meta.url)('../electron/friends-identity.cjs');
 const { registerFriendsRecoveryIPC } = createRequire(import.meta.url)('../electron/friends-recovery-ipc.cjs');
@@ -47,6 +49,33 @@ test('the Friends root is created explicitly in its own credential slot', async 
   assert.notEqual((await new FriendsIdentity(credentialFixture()).create()).profileId, created.profileId);
   assert.deepEqual(credentials.writes, [slot]);
   assert.equal(credentials.records.get(community), 'synthetic Community credential');
+});
+
+test('a valid persisted Ed25519 root reopens through raw-private when Windows DER import rejects it', async () => {
+  const credentials = credentialFixture();
+  const expected = await new FriendsIdentity(credentials).create();
+  const source = await readFile(new URL('../electron/friends-identity.cjs', import.meta.url), 'utf8');
+  const localRequire = createRequire(new URL('../electron/friends-identity.cjs', import.meta.url));
+  const crypto = localRequire('node:crypto');
+  let rawImports = 0;
+  const module = { exports: {} };
+  vm.runInNewContext(source, { module, exports: module.exports, Buffer,
+    require(name) {
+      if (name !== 'node:crypto') return localRequire(name);
+      return { ...crypto, createPrivateKey(options) {
+        if (options.format === 'der') throw Object.assign(new Error('Windows DER import failed'),
+          { code: 'ERR_OSSL_BAD_DECRYPT' });
+        if (options.format === 'raw-private') rawImports++;
+        return createPrivateKey(options);
+      } };
+    } }, { filename: 'friends-identity.cjs' });
+  const reopened = new module.exports.FriendsIdentity(credentials);
+  assert.deepEqual({ ...await reopened.get() }, expected);
+  assert.equal(rawImports, 1);
+  const invalid = JSON.stringify({ version: 2, privateKey: Buffer.alloc(48).toString('base64url'), genesis: null });
+  credentials.records.set(slot, invalid);
+  await assert.rejects(reopened.get(), { code: 'FRIENDS_ROOT_INVALID', reason: 'root-v2-key-der-shape' });
+  assert.equal(rawImports, 1, 'non-Ed25519 DER never reaches raw-private import');
 });
 
 test('concurrent onboarding shares one durable root', async () => {

@@ -10,6 +10,7 @@ const { createFriendsProtection, friendsContainerKind } = require('../electron/f
 const { CredentialStore } = require('../electron/credentials.cjs');
 const rootSlot = 'pawtalk:friends:root:v1';
 const deviceSlot = `pawtalk:friends:device:v1:${'a'.repeat(64)}`;
+const pawMarkerSlot = `pawtalk:paw-lock-registered:v1:${'b'.repeat(64)}`;
 const marker = 'PAWTALK-FRIENDS-DPAPI';
 
 function fixture() {
@@ -82,6 +83,33 @@ test('missing native addon reads legacy Friends only and never creates a new Fri
   assert.equal(counts().legacyWrites, 0);
   await assert.rejects(protection.decryptStringAsync(Buffer.from('v11unknown')),
     { code: 'FRIENDS_DPAPI_CORRUPT' });
+});
+
+test('a fresh Paw access marker uses direct DPAPI while an existing legacy marker keeps its original provider', async t => {
+  const home = await fs.mkdtemp(path.join(os.tmpdir(), 'pawtalk-marker-protection-test-'));
+  t.after(() => fs.rm(home, { recursive: true, force: true }));
+  const { native, legacy } = fixture();
+  const oldProvider = { isEncryptionAvailable: () => legacy.isAsyncEncryptionAvailable(),
+    encryptString: value => legacy.encryptStringAsync(value),
+    decryptString: async bytes => (await legacy.decryptStringAsync(bytes)).result };
+  const store = new CredentialStore(home, oldProvider, { encryptionFor(origin, existing) {
+    if (origin !== pawMarkerSlot) return null;
+    if (existing !== undefined && friendsContainerKind(existing) === 'legacy') return null;
+    const protection = createFriendsProtection({ native, legacy, scope: `credential:${origin}` });
+    return { isEncryptionAvailable: () => protection.isAsyncEncryptionAvailable(),
+      encryptString: value => protection.encryptStringAsync(value),
+      decryptString: async bytes => (await protection.decryptStringAsync(bytes)).result };
+  } });
+  await store.save(pawMarkerSlot, 'new profile marker');
+  assert.equal((await fs.readFile(store.file(pawMarkerSlot))).subarray(0, marker.length).toString(), marker);
+  assert.equal(await store.load(pawMarkerSlot, { required: true }), 'new profile marker');
+  await fs.writeFile(store.file(pawMarkerSlot), Buffer.from('v10old profile marker'));
+  assert.equal(await store.load(pawMarkerSlot, { required: true }), 'old profile marker');
+  await store.save(pawMarkerSlot, 'updated old marker');
+  assert.equal((await fs.readFile(store.file(pawMarkerSlot))).toString(), 'v10updated old marker');
+  await fs.writeFile(store.file(pawMarkerSlot), Buffer.from('damaged'));
+  await assert.rejects(store.save(pawMarkerSlot, 'must not overwrite'), { code: 'FRIENDS_DPAPI_CORRUPT' });
+  assert.equal((await fs.readFile(store.file(pawMarkerSlot))).toString(), 'damaged');
 });
 
 test('one credential queue selects Friends per exact slot while Community keeps its old bytes', async t => {

@@ -17,10 +17,22 @@ function storedRootKey(encoded, canonical = false, context = 'root-key') {
   if (typeof encoded !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(encoded)) throw invalid('format');
 
   const der = Buffer.from(encoded, 'base64url');
+  const ed25519Header = Buffer.from('302e020100300506032b657004220420', 'hex');
   let canonicalDER;
   try {
     if (der.toString('base64url') !== encoded) throw invalid('encoding');
-    const key = createPrivateKey({ format: 'der', type: 'pkcs8', key: der });
+    let key;
+    try { key = createPrivateKey({ format: 'der', type: 'pkcs8', key: der }); }
+    catch (error) {
+      // Some installed Electron/Windows runs reject an unencrypted Ed25519
+      // PKCS#8 envelope with ERR_OSSL_BAD_DECRYPT. Accept the identical seed
+      // through Node's supported raw-private import only for the exact
+      // 48-byte Ed25519 envelope; all other DER failures stay closed.
+      if (der.length !== 48 || !der.subarray(0, ed25519Header.length).equals(ed25519Header)) throw error;
+      try { key = createPrivateKey({ key: der.subarray(ed25519Header.length),
+        format: 'raw-private', asymmetricKeyType: 'ed25519' }); }
+      catch { throw error; }
+    }
     if (key.asymmetricKeyType !== 'ed25519') throw invalid('type');
     if (canonical) {
       canonicalDER = key.export({ format: 'der', type: 'pkcs8' });
@@ -29,10 +41,7 @@ function storedRootKey(encoded, canonical = false, context = 'root-key') {
     return key;
   } catch (error) {
     if (error?.code === 'FRIENDS_ROOT_INVALID') throw error;
-    // The usual Ed25519 PKCS#8 encoding is a fixed header plus a 32-byte seed.
-    // Classify its public ASN.1 shape without exposing the seed. A valid shape
-    // that OpenSSL cannot import points to the runtime rather than storage.
-    const ed25519Header = Buffer.from('302e020100300506032b657004220420', 'hex');
+    // Classify only the public ASN.1 shape and the runtime error code.
     const cryptoCode = typeof error?.code === 'string' && /^ERR_[A-Z0-9_]{1,60}$/.test(error.code)
       ? error.code.toLowerCase().replaceAll('_', '-') : 'unknown';
     throw invalid(der.length === 48 && der.subarray(0, ed25519Header.length).equals(ed25519Header)
