@@ -526,7 +526,7 @@ jobs:
             if (-not $connect.Wait(3000)) { throw 'Local TCP connect timed out' }
             if (-not $accept.Wait(3000)) { throw 'Local TCP accept timed out' }
             $accepted = $accept.Result
-            $actual = ([System.Net.IPEndPoint]$client.Client.RemoteEndPoint).Address.ToString()
+            $actual = ([System.Net.IPEndPoint]$client.Client.RemoteEndPoint).Address.MapToIPv4().ToString()
             if ($actual -ne $address) { throw "Remote endpoint $actual did not match alias $address" }
             "Disposable route probe: TCP remote endpoint $actual matched the assigned alias." >> $env:GITHUB_STEP_SUMMARY
           } finally {

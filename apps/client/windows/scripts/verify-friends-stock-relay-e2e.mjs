@@ -102,7 +102,8 @@ class InstalledClient {
     delete env.ELECTRON_RUN_AS_NODE;
     delete env.PAWTALK_DEV_URL;
     this.child = spawn(path.join(input.installed, 'PawTalk.exe'), [
-      '--smoke', '--friends-stock-qa-visible', '--remote-debugging-address=127.0.0.1', '--remote-debugging-port=0',
+      '--smoke', '--friends-stock-qa-visible', '--inspect=127.0.0.1:0',
+      '--remote-debugging-address=127.0.0.1', '--remote-debugging-port=0',
       `--user-data-dir=${this.profile}`,
     ], { cwd: input.installed, env, stdio: ['ignore', 'ignore', 'pipe'] });
     this.child.stderr.on('data', bytes => {
@@ -129,6 +130,9 @@ class InstalledClient {
       if (reply.error) task.reject(new Error(JSON.stringify(reply.error)));
       else task.resolve(reply.result);
     });
+    this.mainEndpoint = await eventually(() =>
+      Promise.resolve(this.stderr.match(/Debugger listening on (ws:\/\/127\.0\.0\.1:\d+\/[a-f0-9-]+)/u)?.[1]),
+    Boolean, 'installed Main inspector');
     await eventually(() => this.evaluate('typeof window.desktop?.getFriendsIdentity === "function"'), Boolean, 'Friends preload');
     await eventually(() => this.evaluate('window.desktop.getFriendsSystemAccess()'), value => value === 'available', 'Friends access');
     this.identity = await this.evaluate('window.desktop.getFriendsIdentity()');
@@ -147,20 +151,59 @@ class InstalledClient {
     if (result.exceptionDetails) throw new Error(JSON.stringify(result.exceptionDetails));
     return result.result.value;
   }
+  async mainEvaluate(expression) {
+    const socket = new WebSocket(this.mainEndpoint);
+    await new Promise((resolve, reject) => {
+      socket.addEventListener('open', resolve, { once: true });
+      socket.addEventListener('error', reject, { once: true });
+    });
+    try {
+      const reply = await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('Installed Main inspector timed out')), 20_000);
+        socket.addEventListener('message', event => {
+          const value = JSON.parse(event.data);
+          if (value.id !== 1) return;
+          clearTimeout(timer);
+          if (value.error || value.result?.exceptionDetails) reject(new Error(JSON.stringify(value.error ?? value.result.exceptionDetails)));
+          else resolve(value.result.result.value);
+        });
+        socket.send(JSON.stringify({ id: 1, method: 'Runtime.evaluate',
+          params: { expression, awaitPromise: true, returnByValue: true } }));
+      });
+      return reply;
+    } finally { socket.close(); }
+  }
   async focus() {
-    await requireInstalledMainForeground({
+    const installedWindow = await this.mainEvaluate(`(()=>{const window=process.mainModule.require('electron').BrowserWindow.getAllWindows()[0];
+      window.restore();window.show();window.focus();return {pid:process.pid,visible:window.isVisible(),
+        minimized:window.isMinimized()}})()`);
+    assert.equal(installedWindow.visible, true, 'Installed Client window remained hidden');
+    assert.equal(installedWindow.minimized, false, 'Installed Client window remained minimized');
+    assert.ok(Number.isInteger(installedWindow.pid) && installedWindow.pid > 0);
+    this.mainPid = installedWindow.pid;
+    try { await requireInstalledMainForeground({
       bringToFront: () => this.rpc('Page.bringToFront'),
       focusDocument: () => this.evaluate('window.focus()'),
       documentFocused: () => this.evaluate('document.visibilityState === "visible" && document.hasFocus()'),
       windowActive: () => this.evaluate('window.desktop.windowActive()'),
       activateWindow: () => {
-        const command = `$shell = New-Object -ComObject WScript.Shell; if (-not $shell.AppActivate(${this.child.pid})) { exit 1 }`;
+        const command = `$shell = New-Object -ComObject WScript.Shell;
+          $deadline = [DateTime]::UtcNow.AddSeconds(3);
+          do {
+            if ($shell.AppActivate(${installedWindow.pid}) -or $shell.AppActivate('PawTalk')) { exit 0 }
+            Start-Sleep -Milliseconds 100
+          } while ([DateTime]::UtcNow -lt $deadline)
+          exit 1`;
         const result = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', command],
           { windowsHide: true, encoding: 'utf8', timeout: 10_000 });
         if (result.error) throw result.error;
         assert.equal(result.status, 0, `Could not activate installed Client: ${result.stderr}`);
       },
-    });
+    }); } catch (error) {
+      const state = await this.evaluate('(async () => ({ nativeActive: await window.desktop.windowActive(), ' +
+        'documentVisible: document.visibilityState, documentFocused: document.hasFocus() }))()').catch(() => null);
+      throw new Error(`${error.message}: ${JSON.stringify({ state, mainPid: this.mainPid, stderr: this.stderr })}`);
+    }
   }
   async call(name, ...args) {
     await this.focus();
@@ -169,7 +212,7 @@ class InstalledClient {
   async callWithConfirmation(name, ...args) {
     await this.focus();
     await this.evaluate(`window.__stockRelayConfirmation = window.desktop[${JSON.stringify(name)}](...${JSON.stringify(args)}); true`);
-    approveModal(this.child.pid);
+    approveModal(this.mainPid);
     return this.evaluate('window.__stockRelayConfirmation');
   }
   async close() {
