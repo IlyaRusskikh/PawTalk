@@ -187,7 +187,12 @@ async function launch(packageDir, profile, action, id, direct) {
     `--user-data-dir=${profile}`],
   { cwd: packageDir, env, windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] });
   let stderr = '';
-  child.stderr.on('data', bytes => { stderr = (stderr + bytes.toString()).slice(-4096); });
+  let mainEndpoint;
+  child.stderr.on('data', bytes => {
+    const combined = stderr + bytes.toString();
+    mainEndpoint ??= combined.match(/Debugger listening on (ws:\/\/127\.0\.0\.1:\d+\/[a-f0-9-]+)/)?.[1];
+    stderr = combined.slice(-4096);
+  });
   let page;
   let pageSocket;
   let nextId = 0;
@@ -228,16 +233,14 @@ async function launch(packageDir, profile, action, id, direct) {
     return reply.result.value;
   }
   async function main(expression) {
-    const endpoint = stderr.match(/Debugger listening on (ws:\/\/127\.0\.0\.1:\d+\/[a-f0-9-]+)/)?.[1];
-    assert.ok(endpoint, `Main inspector unavailable: ${stderr}`);
-    const socket = await connect(endpoint);
+    assert.ok(mainEndpoint, `Main inspector unavailable: ${stderr}`);
+    const socket = await connect(mainEndpoint);
     try { return await evaluate(socket, expression); }
     finally { socket.close(); }
   }
   async function requestNormalQuit() {
-    const endpoint = stderr.match(/Debugger listening on (ws:\/\/127\.0\.0\.1:\d+\/[a-f0-9-]+)/)?.[1];
-    assert.ok(endpoint, 'Main inspector unavailable for normal shutdown');
-    const socket = await connect(endpoint);
+    assert.ok(mainEndpoint, 'Main inspector unavailable for normal shutdown');
+    const socket = await connect(mainEndpoint);
     try {
       socket.send(JSON.stringify({ id: ++nextId, method: 'Runtime.evaluate', params: {
         expression: "process.mainModule.require('electron').app.quit()",
@@ -367,7 +370,8 @@ async function launch(packageDir, profile, action, id, direct) {
       // State key after the encrypted credential file has already been saved.
       try { await requestNormalQuit(); }
       catch { /* Forced cleanup below still fails this installed transition. */ }
-      await Promise.race([closed, new Promise(resolve => setTimeout(resolve, 5000))]);
+      // Packaged Main permits up to 15 seconds for bounded shutdown cleanup.
+      await Promise.race([closed, new Promise(resolve => setTimeout(resolve, 20_000))]);
       let forced = false;
       if (child.exitCode === null) {
         forced = true;
@@ -400,6 +404,7 @@ try {
     if (error.code === 'ENOENT') return null;
     throw error;
   });
+  assert.ok(legacyLocalState?.length, 'Legacy safeStorage Local State was not persisted before upgrade');
   assert.equal(kind(legacyRoot), 'legacy'); assert.equal(kind(legacyStorage), 'legacy');
   stage('direct-upgrade');
   await install(current, installation, work); stage('direct-installed'); await verifyInstalled(installation, current);
