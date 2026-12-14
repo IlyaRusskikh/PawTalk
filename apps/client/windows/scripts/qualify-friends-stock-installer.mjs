@@ -85,6 +85,9 @@ for (const [phase, marker] of [
   const observation = JSON.parse(mainCheck.stdout.trim());
   assert.equal(observation.result, marker);
   assert.match(observation.profileId ?? '', /^[a-f0-9]{64}$/u);
+  assert.equal(observation.renderedUI?.profileIdVisible, true,
+    'Installed Friends profile did not render its own identity');
+  assert.ok(observation.renderedUI?.heading, 'Installed Friends profile heading did not render');
   if (phase === 'initialize') {
     initialProfileId = observation.profileId;
     initialRootContainer = currentRootContainer;
@@ -101,9 +104,62 @@ for (const [phase, marker] of [
       'Fresh installed Friends profile did not persist its Paw access setting');
     assert.deepEqual(policyMarker, { version: 1, profileId: initialProfileId },
       'Fresh installed Friends profile did not persist its Paw access marker');
-  } else assert.equal(observation.profileId, initialProfileId);
+  } else {
+    assert.equal(observation.profileId, initialProfileId);
+    assert.equal(rootEvidence.rootContainerUnchanged, true,
+      'Installed Friends root container changed on reopen');
+    assert.equal(rootEvidence.markerContainerUnchanged, true,
+      'Installed Friends access marker changed on reopen');
+    assert.equal(rootEvidence.directProtection, true);
+    assert.equal(rootEvidence.markerDirectProtection, true);
+  }
+}
+// A second independent Windows userData root must produce a distinct Friends
+// identity and pass the same installed Main/renderer reopen path. This tests
+// profile isolation without injecting test-only credentials into Main.
+const secondProfileDir = path.join(work, 'profile-two');
+let secondProfileId;
+let secondRootContainer;
+let secondMarkerContainer;
+for (const [phase, marker] of [
+  ['initialize', 'FRIENDS_STOCK_INSTALLED_MAIN_APPLY_PASS'],
+  ['reopen', 'FRIENDS_STOCK_INSTALLED_MAIN_REOPEN_PASS'],
+]) {
+  const secondCheck = spawnSync(process.execPath,
+    [path.join(root, 'apps/client/windows/scripts/verify-friends-stock-main.mjs'), installed,
+      secondProfileDir, phase, ...(secondProfileId ? [secondProfileId] : [])], {
+      cwd: root, encoding: 'utf8', windowsHide: true, timeout: 120000,
+      maxBuffer: 1024 * 1024,
+    });
+  if (secondCheck.error) throw secondCheck.error;
+  assert.equal(secondCheck.status, 0, `Second installed Friends profile ${phase} failed: ${secondCheck.stderr}`);
+  const observation = JSON.parse(secondCheck.stdout.trim());
+  assert.equal(observation.result, marker);
+  assert.equal(observation.renderedUI?.profileIdVisible, true);
+  if (phase === 'initialize') {
+    secondProfileId = observation.profileId;
+    assert.match(secondProfileId ?? '', /^[a-f0-9]{64}$/u);
+    assert.notEqual(secondProfileId, initialProfileId, 'Independent installed profiles share a Friends identity');
+    secondRootContainer = await protectedContainer(path.join(secondProfileDir, 'credentials',
+      `${createHash('sha256').update('pawtalk:friends:root:v1').digest('hex')}.secret`));
+    secondMarkerContainer = await protectedContainer(path.join(secondProfileDir, 'credentials',
+      `${createHash('sha256').update(`pawtalk:paw-lock-registered:v1:${secondProfileId}`).digest('hex')}.secret`));
+    assert.equal(secondRootContainer?.direct, true, 'Second installed Friends root did not use direct DPAPI');
+    assert.equal(secondMarkerContainer?.direct, true, 'Second installed Friends marker did not use direct DPAPI');
+  } else {
+    assert.equal(observation.profileId, secondProfileId);
+    const rootAfterReopen = await protectedContainer(path.join(secondProfileDir, 'credentials',
+      `${createHash('sha256').update('pawtalk:friends:root:v1').digest('hex')}.secret`));
+    const markerAfterReopen = await protectedContainer(path.join(secondProfileDir, 'credentials',
+      `${createHash('sha256').update(`pawtalk:paw-lock-registered:v1:${secondProfileId}`).digest('hex')}.secret`));
+    assert.equal(rootAfterReopen?.digest, secondRootContainer?.digest,
+      'Second installed Friends root container changed on reopen');
+    assert.equal(markerAfterReopen?.digest, secondMarkerContainer?.digest,
+      'Second installed Friends marker container changed on reopen');
+  }
 }
 const installerSha256 = createHash('sha256').update(await readFile(installer)).digest('hex');
 console.log(JSON.stringify({ result: 'FRIENDS_STOCK_INSTALLED_NATIVE_PASS',
   installerSha256, installed, updateDowngradeQualified: false, stockFriendsUIQualified: false,
-  stockFriendsMainQualified: true }));
+  stockFriendsMainQualified: true, installedProfilesQualified: 2, renderedProfileUIQualified: true,
+  relayE2EQualified: false }));

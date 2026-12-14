@@ -125,6 +125,24 @@ try {
       'documentFocused: document.hasFocus(), focusEvents: window.__friendsStockFocusEvents }))()').catch(() => null);
     throw new Error(`${error.message}: ${JSON.stringify({ phase, processId: child.pid, devtoolsPort, state })}`);
   }
+  async function inspectRenderedFriendsProfile(profileId) {
+    await until('Boolean(document.querySelector(".friends-workspace .home-friends-profile"))',
+      'rendered Friends workspace');
+    await until('Boolean(document.querySelector(".friends-nav-profile"))', 'Friends profile navigation');
+    await evaluate('document.querySelector(".friends-nav-profile")?.click(); true');
+    await until(`Array.from(document.querySelectorAll('.home-friends-profile input[readonly]'))` +
+      `.some(input => input.value === ${JSON.stringify(profileId)})`, 'rendered Friends profile identity');
+    const observed = await evaluate(`(() => {
+      const section = document.querySelector('.friends-workspace .home-friends-profile');
+      return { heading: section?.querySelector('h1')?.textContent?.trim() || '',
+        profileIdVisible: Array.from(section?.querySelectorAll('input[readonly]') || [])
+          .some(input => input.value === ${JSON.stringify(profileId)}),
+        statusCount: section?.querySelectorAll('[role="status"]').length || 0 };
+    })()`);
+    assert.ok(observed.heading, 'Installed Friends profile heading is empty');
+    assert.equal(observed.profileIdVisible, true);
+    return observed;
+  }
   if (phase === 'reopen') {
     assert.match(process.argv[5] ?? '', /^[a-f0-9]{64}$/u);
     await until(`window.desktop.getFriendsIdentity().then(identity => identity?.profileId === ${JSON.stringify(process.argv[5])})`,
@@ -139,8 +157,9 @@ try {
         'documentFocused: document.hasFocus(), focusEvents: window.__friendsStockFocusEvents }))()').catch(() => null);
       assert.fail(`Installed first-device roster and Signal identity did not reopen after restart: ${JSON.stringify({ reopened, state, mainStderr: stderr })}`);
     }
+    const renderedUI = await inspectRenderedFriendsProfile(identity.profileId);
     console.log(JSON.stringify({ result: 'FRIENDS_STOCK_INSTALLED_MAIN_REOPEN_PASS',
-      communityPreload: true, profileId: identity.profileId, firstDeviceReady: true }));
+      communityPreload: true, profileId: identity.profileId, firstDeviceReady: true, renderedUI }));
   } else {
   assert.equal(await evaluate('window.desktop.getFriendsIdentity()'), null);
   const created = await evaluate('window.desktop.createFriendsIdentity()');
@@ -220,9 +239,10 @@ $shell.SendKeys('{TAB}{ENTER}')
   const markerFile = path.join(profile, 'credentials',
     `${createHash('sha256').update(`pawtalk:paw-lock-registered:v1:${created.profileId}`).digest('hex')}.secret`);
   const markerContainerDigestBeforeExit = createHash('sha256').update(await readFile(markerFile)).digest('hex');
+  const renderedUI = await inspectRenderedFriendsProfile(created.profileId);
   console.log(JSON.stringify({ result: 'FRIENDS_STOCK_INSTALLED_MAIN_APPLY_PASS',
     communityPreload: true, profileId: created.profileId, stockPolicy: true, firstDeviceReady: true,
-    rootContainerDigestBeforeExit, markerContainerDigestBeforeExit }));
+    rootContainerDigestBeforeExit, markerContainerDigestBeforeExit, renderedUI }));
   }
 } finally {
   socket?.close();
