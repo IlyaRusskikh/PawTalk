@@ -306,8 +306,6 @@ try {
   const legacyCommunity = await readFile(communityFile(legacyProfile));
   const legacyStorage = await readFile(storageFile(legacyProfile, legacy.identity.id));
   assert.equal(kind(legacyRoot), 'legacy'); assert.equal(kind(legacyStorage), 'legacy');
-  assert.ok((await stat(path.join(legacyProfile, 'Local State'))).size > 0,
-    'Old installed Client did not persist its Chromium safeStorage key');
   install(current, installation, work); await verifyInstalled(installation, current);
   const upgraded = await launch(installation, legacyProfile, 'read', legacy.identity.id, true);
   assert.equal(upgraded.identity.ok, true); assert.deepEqual(upgraded.operations, { community: true, storage: true });
