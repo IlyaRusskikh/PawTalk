@@ -112,7 +112,7 @@ async function packageFromManifest(file, expected) {
   const exe = path.join(record.packageDir, 'PawTalk Current Friends QA.exe');
   assert.ok((await stat(exe)).size > 0);
   assert.equal(await digestFile(exe), expected.exe);
-  return { exe, exeSha256: expected.exe,
+  return { exe, exeSha256: expected.exe, direct: expected.direct,
     sourceHead: expected.sourceHead, asarSha256: expected.asar };
 }
 const [oldPackage, newPackage] = await Promise.all([
@@ -125,7 +125,7 @@ function credentialFile(profile) {
   return path.join(profile, 'credentials', digest(Buffer.from(slot)) + '.secret');
 }
 
-async function launch(packageInfo, profile, expression) {
+async function launch(packageInfo, profile, expression, mainExpression = null) {
   const env = { ...process.env };
   delete env.ELECTRON_RUN_AS_NODE;
   delete env.PAWTALK_DEV_URL;
@@ -150,6 +150,39 @@ async function launch(packageInfo, profile, expression) {
     const response = await rpc('Runtime.evaluate', { expression: code, awaitPromise: true, returnByValue: true });
     if (response.exceptionDetails) throw new Error(JSON.stringify(response.exceptionDetails));
     return response.result.value;
+  }
+  async function evaluateMain(code) {
+    const url = stderr.match(/Debugger listening on (ws:\/\/127\.0\.0\.1:\d+\/[a-f0-9-]+)/)?.[1];
+    if (!url) throw new Error('QA Main inspector endpoint is unavailable');
+    const inspector = new WebSocket(url);
+    try {
+      await new Promise((resolve, reject) => {
+        inspector.addEventListener('open', resolve, { once: true });
+        inspector.addEventListener('error', reject, { once: true });
+      });
+      const response = await new Promise((resolve, reject) => {
+        const finish = (error, value) => {
+          clearTimeout(timer);
+          inspector.removeEventListener('message', onMessage);
+          inspector.removeEventListener('close', onClose);
+          if (error) reject(error);
+          else resolve(value);
+        };
+        const timer = setTimeout(() => finish(new Error('QA Main evaluation timed out')), 20_000);
+        const onClose = () => finish(new Error('QA Main inspector closed before its reply'));
+        const onMessage = event => {
+          const message = JSON.parse(event.data);
+          if (message.id !== 1) return;
+          finish(message.error ? new Error(JSON.stringify(message.error)) : null, message.result);
+        };
+        inspector.addEventListener('message', onMessage);
+        inspector.addEventListener('close', onClose, { once: true });
+        inspector.send(JSON.stringify({ id: 1, method: 'Runtime.evaluate',
+          params: { expression: code, awaitPromise: true, returnByValue: true } }));
+      });
+      if (response.exceptionDetails) throw new Error(JSON.stringify(response.exceptionDetails));
+      return response.result.value;
+    } finally { inspector.close(); }
   }
   async function quitMain() {
     // The old Electron v10 key must reach Chromium Local State before moving
@@ -213,7 +246,13 @@ async function launch(packageInfo, profile, expression) {
       await new Promise(resolve => setTimeout(resolve, 100));
     }
     assert.equal(accessState, 'available', 'Friends system access remained unavailable');
-    return await evaluate(expression);
+    const rendered = await evaluate(expression);
+    if (process.env.PAWTALK_EAR14_STORAGE_PROBE === '1' && expression === create) {
+      assert.match(rendered.profileId, /^[a-f0-9]{64}$/);
+      const result = await evaluateMain(storageProbe(rendered.profileId, packageInfo.direct, 'initialize'));
+      assert.deepEqual(result, { ok: true }, JSON.stringify(result));
+    }
+    return mainExpression === null ? rendered : { rendered, main: await evaluateMain(mainExpression) };
   } finally {
     socket?.close();
     if (child.exitCode === null && child.signalCode === null) {
@@ -250,6 +289,32 @@ const profiles = await Promise.all([
 ]);
 const identity = 'window.desktop.getFriendsIdentity().then(v => ({ ok: true, profileId: v?.profileId ?? null }), e => ({ ok: false, code: String(e) }))';
 const create = 'window.desktop.createFriendsIdentity().then(v => ({ ok: true, profileId: v?.profileId ?? null }), e => ({ ok: false, code: String(e) }))';
+function storageProbe(profileId, direct, operation) {
+  assert.match(profileId, /^[a-f0-9]{64}$/);
+  assert.ok(['initialize', 'open'].includes(operation));
+  return `(async()=>{
+    const req=process.mainModule.require.bind(process.mainModule);
+    const path=req('node:path');
+    const {app,safeStorage}=req('electron');
+    const {DMStorageKeyProvider}=req(path.join(app.getAppPath(),'apps/client/windows/electron/dm-storage-keys.cjs'));
+    const native=req(path.join(process.resourcesPath,'pawtalk_dm_storage.node'));
+    const protection=${direct ? `req(path.join(app.getAppPath(),'apps/client/windows/electron/friends-protection.cjs')).createFriendsProtection({native:req(path.join(process.resourcesPath,'pawtalk_friends_dpapi.node')),legacy:safeStorage,scope:'storage:${profileId}'})` : 'safeStorage'};
+    const provider=new DMStorageKeyProvider({root:path.join(app.getPath('userData'),'messenger'),safeStorage:protection,
+      newProtection:${direct}});
+    let connection;
+    try {
+      await provider.${operation}(${JSON.stringify(profileId)}, async ({databasePath,key})=>{
+        connection=await native.open(databasePath,key,'${operation}');
+      });
+      return {ok:true};
+    } catch(error) {
+      return {ok:false,code:error?.code ?? null,message:error?.message ?? null,causeCode:error?.cause?.code ?? null};
+    } finally {await connection?.close();}
+  })()`;
+}
+function storageKeyFile(profile, profileId) {
+  return path.join(profile, 'messenger', profileId, 'storage.key');
+}
 try {
   const [legacyProfile, directProfile] = profiles;
   const oldCreated = await launch(oldPackage, legacyProfile, create);
@@ -259,11 +324,26 @@ try {
   assert.equal(legacyBytes.subarray(0, 3).toString('ascii'), 'v10');
   assert.ok((await stat(path.join(legacyProfile, 'Local State'))).size > 0,
     'Legacy profile has no durable Chromium key state');
-  const updated = await launch(newPackage, legacyProfile, identity);
+  const oldStorage = process.env.PAWTALK_EAR14_STORAGE_PROBE === '1'
+    ? await readFile(storageKeyFile(legacyProfile, oldCreated.profileId)) : null;
+  if (oldStorage) assert.equal(oldStorage.subarray(0, 3).toString('ascii'), 'v10');
+  const updatedResult = await launch(newPackage, legacyProfile, identity,
+    oldStorage && storageProbe(oldCreated.profileId, true, 'open'));
+  const updated = oldStorage ? updatedResult.rendered : updatedResult;
   assert.deepEqual(updated, oldCreated);
+  if (oldStorage) {
+    assert.deepEqual(updatedResult.main, { ok: true });
+    assert.deepEqual(await readFile(storageKeyFile(legacyProfile, oldCreated.profileId)), oldStorage);
+  }
   assert.deepEqual(await readFile(credentialFile(legacyProfile)), legacyBytes);
-  const rolledBack = await launch(oldPackage, legacyProfile, identity);
+  const rolledBackResult = await launch(oldPackage, legacyProfile, identity,
+    oldStorage && storageProbe(oldCreated.profileId, false, 'open'));
+  const rolledBack = oldStorage ? rolledBackResult.rendered : rolledBackResult;
   assert.deepEqual(rolledBack, oldCreated);
+  if (oldStorage) {
+    assert.deepEqual(rolledBackResult.main, { ok: true });
+    assert.deepEqual(await readFile(storageKeyFile(legacyProfile, oldCreated.profileId)), oldStorage);
+  }
   assert.deepEqual(await readFile(credentialFile(legacyProfile)), legacyBytes);
 
   const newCreated = await launch(newPackage, directProfile, create);
@@ -271,11 +351,30 @@ try {
   assert.match(newCreated.profileId, /^[a-f0-9]{64}$/);
   const directBytes = await readFile(credentialFile(directProfile));
   assert.equal(directBytes.subarray(0, 21).toString('ascii'), 'PAWTALK-FRIENDS-DPAPI');
-  const downgraded = await launch(oldPackage, directProfile, identity);
+  const directStorage = process.env.PAWTALK_EAR14_STORAGE_PROBE === '1'
+    ? await readFile(storageKeyFile(directProfile, newCreated.profileId)) : null;
+  if (directStorage) assert.equal(directStorage.subarray(0, 21).toString('ascii'), 'PAWTALK-FRIENDS-DPAPI');
+  const directDatabase = path.join(directProfile, 'messenger', newCreated.profileId, 'messenger.db');
+  const directDatabaseSha256 = directStorage ? await digestFile(directDatabase) : null;
+  const downgradedResult = await launch(oldPackage, directProfile, identity,
+    directStorage && storageProbe(newCreated.profileId, false, 'open'));
+  const downgraded = directStorage ? downgradedResult.rendered : downgradedResult;
   assert.equal(downgraded.ok, false, 'Old safeStorage client unexpectedly read a direct-DPAPI identity');
   assert.match(downgraded.code, /FRIENDS_IDENTITY_UNAVAILABLE/);
+  if (directStorage) {
+    assert.equal(downgradedResult.main.ok, false, 'Old client unexpectedly read direct-DPAPI storage key');
+    assert.ok(['DM_STORAGE_RECOVERY_REQUIRED', 'DM_STORAGE_UNAVAILABLE'].includes(downgradedResult.main.code));
+    assert.deepEqual(await readFile(storageKeyFile(directProfile, newCreated.profileId)), directStorage);
+    assert.equal(await digestFile(directDatabase), directDatabaseSha256);
+  }
   assert.deepEqual(await readFile(credentialFile(directProfile)), directBytes);
-  assert.deepEqual(await launch(newPackage, directProfile, identity), newCreated);
+  const restoredResult = await launch(newPackage, directProfile, identity,
+    directStorage && storageProbe(newCreated.profileId, true, 'open'));
+  assert.deepEqual(directStorage ? restoredResult.rendered : restoredResult, newCreated);
+  if (directStorage) {
+    assert.deepEqual(restoredResult.main, { ok: true });
+    assert.deepEqual(await readFile(storageKeyFile(directProfile, newCreated.profileId)), directStorage);
+  }
   assert.deepEqual(await readFile(credentialFile(directProfile)), directBytes);
 
   console.log(JSON.stringify({ result: 'EAR14_QA_UPGRADE_DOWNGRADE_PASS',
@@ -283,7 +382,8 @@ try {
     oldExeSha256: oldPackage.exeSha256, newExeSha256: newPackage.exeSha256,
     oldAsarSha256: oldPackage.asarSha256, newAsarSha256: newPackage.asarSha256,
     legacyRootPreserved: true, directRootPreserved: true, separateProfiles: true,
-    productionInstallerQualified: false, storageKeyQualified: false }));
+    productionInstallerQualified: false, storageKeyContainerQualified: Boolean(oldStorage && directStorage),
+    storageKeyMainIPCQualified: false }));
 } finally {
   for (const profile of profiles) {
     assert.equal(path.dirname(profile), os.tmpdir());
