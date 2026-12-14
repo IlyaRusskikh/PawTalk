@@ -27,7 +27,7 @@ const child = spawn(path.join(packageDir, 'PawTalk.exe'), [
 let stderr = '';
 let devtoolsPort;
 child.stderr.on('data', bytes => {
-  stderr = (stderr + bytes.toString()).slice(-8192);
+  stderr = (stderr + bytes.toString()).slice(-16384);
   const listening = stderr.match(/DevTools listening on ws:\/\/127\.0\.0\.1:(\d+)\/devtools\/browser\//u);
   if (listening) devtoolsPort = Number(listening[1]);
 });

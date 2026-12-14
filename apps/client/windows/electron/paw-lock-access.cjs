@@ -6,11 +6,11 @@
 const intervals = new Set([1, 5, 15, 30, null]);
 
 function createPawLockAccess({ systemAccess, lock, migration, settings, scope, focused, waitForFocus,
-  onBlocked = () => {}, publish = () => {} }) {
+  onBlocked = () => {}, publish = () => {}, onPolicyLoad = () => {} }) {
   if (!systemAccess?.capture || !systemAccess?.status || !lock?.select || !lock?.capture ||
       !lock?.verify || !lock?.availability || !settings?.save || !migration?.resolve ||
       !migration?.repair || typeof focused !== 'function' ||
-      typeof waitForFocus !== 'function') throw new TypeError('Invalid Paw access composition');
+      typeof waitForFocus !== 'function' || typeof onPolicyLoad !== 'function') throw new TypeError('Invalid Paw access composition');
   let policy = { state: 'loading' };
   let revision = 0;
   let disposed = false;
@@ -53,8 +53,12 @@ function createPawLockAccess({ systemAccess, lock, migration, settings, scope, f
     policy = { state: 'loading' };
     lock.revoke();
     let resolved;
+    let failureCode = null;
     try { resolved = await migration.resolve(); }
-    catch { resolved = { state: 'unknown' }; }
+    catch (error) {
+      failureCode = typeof error?.code === 'string' ? error.code : 'UNCLASSIFIED';
+      resolved = { state: 'unknown' };
+    }
     if (disposed || request !== revision) return { state: status(), completed: false };
     if (!resolved || !['absent', 'off', 'on', 'unknown'].includes(resolved.state)) {
       resolved = { state: 'unknown' };
@@ -65,6 +69,8 @@ function createPawLockAccess({ systemAccess, lock, migration, settings, scope, f
         session: scope.session, savedSetting: resolved.state,
         idleMinutes: resolved.idleMinutes });
     }
+    try { onPolicyLoad({ policy: resolved.state, system: systemAccess.status(), access: status(), failureCode }); }
+    catch { /* Diagnostics never grant access or interrupt loading. */ }
     publishCurrent();
     return { state: status(), completed: !disposed && request === revision, request };
   }

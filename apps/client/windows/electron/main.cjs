@@ -343,6 +343,9 @@ function configureFriendsHistory(identity, documentUrl, messaging, pawMigration,
   stage.onAbort(() => systemAccess.dispose());
   const pawWindowId = randomUUID();
   const pawSessionId = randomUUID();
+  const stockQADiagnostics = app.isPackaged && process.argv.includes('--friends-stock-qa-visible') &&
+    process.env.GITHUB_ACTIONS === 'true' && process.env.CI === 'true' &&
+    process.env.PAWTALK_FRIENDS_STOCK_QA === 'qualified-native-candidate';
   const pawLock = createPawLockController({
     adapter: createPawLockNativeAdapter({ native: pawHello, getWindow: () => win, windowId: pawWindowId }),
     idleSeconds: () => powerMonitor.getSystemIdleTime(), systemAccess,
@@ -367,6 +370,7 @@ function configureFriendsHistory(identity, documentUrl, messaging, pawMigration,
     }),
     onBlocked() { toasts.clear(); revokeHistory(); },
     publish: publishAccess,
+    onPolicyLoad: stockQADiagnostics ? state => console.error('FRIENDS_STOCK_QA_POLICY', JSON.stringify(state)) : undefined,
   });
   stage.onAbort(() => access.dispose());
   const openStore = async (profileId, initialize) => {
@@ -568,6 +572,8 @@ function configureFriendsHistory(identity, documentUrl, messaging, pawMigration,
   stage.listen(contents, 'did-finish-load', () => {
     documentReady = contents.getURL() === documentUrl;
     access.refresh();
+    if (stockQADiagnostics) console.error('FRIENDS_STOCK_QA_DOCUMENT', JSON.stringify({
+      event: 'did-finish-load', documentReady, bound: isBound(), access: access.status() }));
   });
   stage.listen(contents, 'render-process-gone', revokeDocument);
   stage.listen(contents, 'destroyed', () => {
@@ -1148,6 +1154,8 @@ function configureFriendsHistory(identity, documentUrl, messaging, pawMigration,
     // The Community document may have finished loading while OS storage was still pending.
     documentReady = !contents.isDestroyed() && !contents.isLoadingMainFrame() && contents.getURL() === documentUrl;
     access.refresh();
+    if (stockQADiagnostics) console.error('FRIENDS_STOCK_QA_DOCUMENT', JSON.stringify({
+      event: 'activate', documentReady, bound: isBound(), access: access.status() }));
   } });
 }
 
