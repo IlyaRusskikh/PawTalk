@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { friendsStockProbeEnv } from './friends-stock-probe-env.mjs';
 import { requireInstalledMainForeground } from './friends-stock-main-foreground.mjs';
@@ -209,8 +211,12 @@ $shell.SendKeys('{TAB}{ENTER}')
   assert.equal(approval.status, 0, `Installed first-device confirmation failed: ${approval.stderr}`);
   const applied = await evaluate('window.__friendsStockSetup');
   assert.equal(applied?.status, 'ready', `Installed first-device setup failed: ${JSON.stringify({ applied, stderr })}`);
+  const rootFile = path.join(profile, 'credentials',
+    `${createHash('sha256').update('pawtalk:friends:root:v1').digest('hex')}.secret`);
+  const rootContainerDigestBeforeExit = createHash('sha256').update(await readFile(rootFile)).digest('hex');
   console.log(JSON.stringify({ result: 'FRIENDS_STOCK_INSTALLED_MAIN_APPLY_PASS',
-    communityPreload: true, profileId: created.profileId, stockPolicy: true, firstDeviceReady: true }));
+    communityPreload: true, profileId: created.profileId, stockPolicy: true, firstDeviceReady: true,
+    rootContainerDigestBeforeExit }));
   }
 } finally {
   socket?.close();

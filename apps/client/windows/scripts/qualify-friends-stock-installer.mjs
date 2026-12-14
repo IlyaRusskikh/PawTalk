@@ -81,6 +81,8 @@ for (const [phase, marker] of [
     initialProfileId = observation.profileId;
     initialRootContainer = currentRootContainer;
     assert.ok(initialRootContainer?.direct, 'Fresh installed Friends root did not use direct DPAPI');
+    assert.equal(initialRootContainer.digest, observation.rootContainerDigestBeforeExit,
+      'Installed Friends root container changed between successful setup and Main process exit');
     const policyDirectory = path.join(work, 'profile', 'paw-lock');
     const setting = JSON.parse(await readFile(path.join(policyDirectory, `${initialProfileId}.json`), 'utf8'));
     const policyMarker = JSON.parse(await readFile(path.join(policyDirectory, `${initialProfileId}.migrated`), 'utf8'));

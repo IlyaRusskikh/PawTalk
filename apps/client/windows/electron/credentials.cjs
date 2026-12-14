@@ -27,7 +27,9 @@ class CredentialStore {
           if (error.code === 'ENOENT') return null;
           if (origin.startsWith('pawtalk:friends:') &&
               (error.code?.startsWith('FRIENDS_DPAPI_') || error.code === 'FRIENDS_LEGACY_UNAVAILABLE')) throw error;
-          throw new Error(t("Не удалось прочитать сохранённый пароль"));
+          const failure = new Error(t("Не удалось прочитать сохранённый пароль"));
+          if (origin.startsWith('pawtalk:paw-lock-registered:v1:')) failure.code = 'PAW_LOCK_MARKER_UNAVAILABLE';
+          throw failure;
         }
       }));
     });

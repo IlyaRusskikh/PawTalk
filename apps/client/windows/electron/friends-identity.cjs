@@ -11,23 +11,25 @@ const { preparePrivateFriendRequest, preparePrivateFriendResolution } = require(
 const rootCredential = 'pawtalk:friends:root:v1';
 const initializingByCredentials = new WeakMap();
 
-function storedRootKey(encoded, canonical = false) {
-  const invalid = () => Object.assign(new Error('Invalid stored Friends root'), { code: 'FRIENDS_ROOT_INVALID', reason: 'root-key' });
-  if (typeof encoded !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(encoded)) throw invalid();
+function storedRootKey(encoded, canonical = false, context = 'root-key') {
+  const invalid = detail => Object.assign(new Error('Invalid stored Friends root'),
+    { code: 'FRIENDS_ROOT_INVALID', reason: `${context}-${detail}` });
+  if (typeof encoded !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(encoded)) throw invalid('format');
 
   const der = Buffer.from(encoded, 'base64url');
   let canonicalDER;
   try {
-    if (der.toString('base64url') !== encoded) throw invalid();
+    if (der.toString('base64url') !== encoded) throw invalid('encoding');
     const key = createPrivateKey({ format: 'der', type: 'pkcs8', key: der });
-    if (key.asymmetricKeyType !== 'ed25519') throw invalid();
+    if (key.asymmetricKeyType !== 'ed25519') throw invalid('type');
     if (canonical) {
       canonicalDER = key.export({ format: 'der', type: 'pkcs8' });
-      if (!canonicalDER.equals(der)) throw invalid();
+      if (!canonicalDER.equals(der)) throw invalid('canonical');
     }
     return key;
-  } catch {
-    throw invalid();
+  } catch (error) {
+    if (error?.code === 'FRIENDS_ROOT_INVALID') throw error;
+    throw invalid('der');
   } finally {
     der.fill(0);
     canonicalDER?.fill(0);
@@ -84,7 +86,7 @@ function publicRootCredential({ linked, privateKey, recovered }) {
 }
 
 function readRootCredential(saved) {
-  if (typeof saved !== 'string' || !saved.startsWith('{')) return { privateKey: storedRootKey(saved), legacy: true };
+  if (typeof saved !== 'string' || !saved.startsWith('{')) return { privateKey: storedRootKey(saved, false, 'legacy-key'), legacy: true };
   const invalid = reason => Object.assign(new Error('Invalid stored Friends root'), { code: 'FRIENDS_ROOT_INVALID', reason });
   if (Buffer.byteLength(saved) > 4096) throw invalid('size');
   let parsed;
@@ -96,11 +98,11 @@ function readRootCredential(saved) {
   }
   if (parsed?.version === 4) {
     if (encodeRecoveredCredential(parsed.privateKey) !== saved) throw invalid('recovered-v4');
-    const privateKey = storedRootKey(parsed.privateKey, true);
+    const privateKey = storedRootKey(parsed.privateKey, true, 'recovered-key');
     return { privateKey, encoded: parsed.privateKey, recovered: true, recoveryIdentity: rootPublicIdentity(privateKey), legacy: true };
   }
   if (parsed?.version === 5) {
-    const privateKey = storedRootKey(parsed.privateKey, true);
+    const privateKey = storedRootKey(parsed.privateKey, true, 'linked-key');
     const { profileKey } = rootPublicIdentity(privateKey);
     const linked = readLinkedFriendsAnchor({ ...parsed, profileKey });
     if (!linked || encodeReauthorizedRoot(parsed.privateKey, linked.device, linked.rosterHead, linked.pairingFingerprint) !== saved) {
@@ -110,7 +112,7 @@ function readRootCredential(saved) {
   }
   if (parsed?.version !== 2 || encodeRootCredential(parsed.privateKey, parsed.genesis) !== saved ||
       (parsed.genesis !== null && (!parsed.genesis || parsed.genesis.record?.revision !== 1))) throw invalid('root-v2-shape');
-  const privateKey = storedRootKey(parsed.privateKey);
+  const privateKey = storedRootKey(parsed.privateKey, false, 'root-v2-key');
   if (parsed.genesis) {
     const { profileKey } = rootPublicIdentity(privateKey);
     const { root, approval, record } = parsed.genesis;
