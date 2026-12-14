@@ -565,7 +565,7 @@ test('the foreground runtime joins the cleared pair before opening another retai
   assert.equal(runtime.status({ ...scope, peerDeviceId: first, revision: 1 }), 'unavailable');
 });
 
-test('a deny then allow retires cached readiness and rechecks the same own-device choice', { timeout: 5000 }, async t => {
+test('a deny then allow retires cached readiness and rechecks the same own-device choice', { timeout: 15000 }, async t => {
   const { input } = await fixture(t);
   const controller = new AbortController();
   const scope = { storage: input.storage, profileId: input.profileId, localDeviceId: input.deviceId, signal: controller.signal,
@@ -593,7 +593,10 @@ test('a deny then allow retires cached readiness and rechecks the same own-devic
   assert.equal(await changeFriendsRelayDenylist({ ...policy, denied: false }), 'updated');
   assert.equal(runtime.status(key), 'unavailable');
   runtime.wake();
-  await checked[1].promise;
+  // Measure the recheck from the wake itself. The whole-test timeout also
+  // includes native fixture setup, which can consume most of five seconds on CI.
+  const recheckWatchdog = setTimeout(() => checked[1].reject(new Error('allowed choice was not rechecked after wake')), 5000);
+  try { await checked[1].promise; } finally { clearTimeout(recheckWatchdog); }
   assert.equal(runtime.status(key), 'ready');
   assert.deepEqual(await readOwnDeviceRelayChoice(scope, peerDeviceId), { route: input.route, revision: 1 });
 });
