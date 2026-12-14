@@ -24,7 +24,7 @@ from threading import Event
 from time import monotonic
 from .config import atomic, lock, read_config, remove, save, validate, write_config
 from .release import (DIGEST, FLOOR_FILE, IMAGE, RELAY_DENY_POLICY_PROTOCOL, RELAY_PROVISIONED_FILE,
-                      _read_relay_file, _read_relay_record, loads, read_relay_installation,
+                      _read_relay_file, _read_relay_record, has_relay_native_host_evidence, loads, read_relay_installation,
                       read_relay_provisioning_marker, read_relay_recovery_floor, require_compatible_relay_server,
                       require_legacy_relay_authority, require_relay_recovery_artifact, semver, supports_protected_server)
 from .runtime import (RELAY_CAPACITY_FALLBACK_MARKER, RelayCapacityPrelaunchUnavailable,
@@ -718,12 +718,7 @@ class RelayRecoveryAuthority:
         # installation. The Python writer cannot validate or advance it. This
         # guard protects the current Manager; the installed compatibility
         # fence must separately exclude older Manager binaries.
-        if WINDOWS:
-            witness = self.directory / 'relay-floor-lineage.journal'
-            try:
-                witness.lstat()
-            except FileNotFoundError:
-                return
+        if WINDOWS and has_relay_native_host_evidence(self.directory):
             raise ValueError('Windows Relay floor requires native Host authority')
 
     def _save_floor(self, record):
@@ -1575,7 +1570,7 @@ class Controller:
                     if (read_relay_installation(self.directory) != state or current != floor or self.config() != config):
                         raise ValueError('Relay Host evidence changed before deny policy reconciliation')
                     current['minimumProtocol'] = RELAY_DENY_POLICY_PROTOCOL
-                    save(recovery.path, current)
+                    recovery._save_floor(current)
                 return {'status': 'resumed', 'generation': registered['generation'], 'head': head,
                         'policyDigest': projection['policyDigest']}
             binding = {'project': state['project'], 'relayId': registered['relayId'], 'generation': registered['generation'],
@@ -1602,7 +1597,7 @@ class Controller:
                         or current['authority']['pending'] is not None):
                     raise ValueError('Relay Host evidence changed before deny policy activation')
                 current['minimumProtocol'] = RELAY_DENY_POLICY_PROTOCOL
-                save(recovery.path, current)
+                recovery._save_floor(current)
             return {'status': 'activated', 'generation': registered['generation'], 'head': head,
                     'policyDigest': projection['policyDigest']}
 

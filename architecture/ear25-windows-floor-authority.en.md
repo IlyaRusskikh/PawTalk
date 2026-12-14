@@ -12,4 +12,6 @@ Witness, key, activation marker and confirmation records stay outside Server bac
 
 Relay integrity failure must not stop ordinary Community startup or a running Server. The Community-only path needs an exact qualified Server artifact and installed Windows Service checks; an empty artifact allowlist means no qualified fallback. It must not advertise or accept Relay, rewrite F, or erase Relay evidence. Current Windows Python preflight can still stop startup before SCM when Relay evidence is damaged. The native CAS primitive and synthetic Community-only fixture are narrower evidence, not the required single-writer lineage or installed power-loss qualification.
 
+The current Manager now treats either a retained native lineage journal or a cutover-intent file as a negative Relay gate. Its Python F writers, including deny-policy bootstrap and reset finalization, refuse to write after that evidence appears; a qualified Community-only launch remains available. No production path creates the cutover intent yet. This guard cannot exclude an older privileged Manager binary, provision the native key, validate every F transition, or open Relay.
+
 Production Relay remains closed until transition, crash, rollback, ACL, old Manager, SCM restart, installed Windows 2022/2025 and VM power-cut gates pass. The full owner decision is EAR-25 in the Friends engineering handoff.

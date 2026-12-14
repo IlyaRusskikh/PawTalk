@@ -1,7 +1,7 @@
 """Qualified stopped-worker issue and finalize exchange for Relay deny policy."""
 import time
 
-from .config import lock, save
+from .config import lock
 from .controller import (_HOST_REQUEST_FIELDS, _relay_authority_head, _relay_deny_head_fields, _relay_host_mac,
                          _relay_host_request_context, _relay_reset_head, _remaining_relay_host_window,
                          _require_relay_host_mac, _require_reset_worker_receipt)
@@ -66,7 +66,7 @@ def _drive_relay_deny_policy_reset(manager, policy, binding, plan, secret, read_
             # consume the same ready operation or switch to legacy recovery.
             floor = permit[0]
             floor['authority']['reset']['phase'] = 'issued'
-            save(recovery.path, floor)
+            recovery._save_floor(floor)
             _require_page_worker_live(deadline, require_live, verify_isolation)
             write_frame({'ready': True})
 
@@ -86,7 +86,7 @@ def _drive_relay_deny_policy_reset(manager, policy, binding, plan, secret, read_
             committed = dict(floor, authority={'relayId': binding['relayId'], 'generation': binding['generation'],
                                                 'committed': plan.head, 'pending': None})
             recovery._lineage_commit(floor, committed, 'RESET')
-            save(recovery.path, committed)
+            recovery._save_floor(committed)
         # A crash between publications leaves a clean Host head and a pending
         # policy, which reconcile_committed can finish using the exact head.
         policy.reconcile_committed(binding['generation'], plan.head)

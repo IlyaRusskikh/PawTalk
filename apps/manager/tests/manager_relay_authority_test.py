@@ -121,21 +121,29 @@ class RelayRecoveryAuthorityTests(unittest.TestCase):
         with patch.object(controller, 'WINDOWS', True):
             self.provision()
             before = self.authority.path.read_bytes()
-            witness = self.manager.directory / 'relay-floor-lineage.journal'
-            witness.write_bytes(b'partial or complete native lineage')
-            with self.assertRaisesRegex(ValueError, 'native Host authority'):
-                self.authority.prepare(self.project, self.generation, self.first, self.next)
-            with self.assertRaisesRegex(ValueError, 'native Host authority'):
-                self.authority._quarantine_restore_locked()
-            self.assertEqual(self.authority.path.read_bytes(), before)
+            for name in (release.RELAY_HOST_CUTOVER_FILE, release.RELAY_HOST_LINEAGE_FILE):
+                with self.subTest(name=name):
+                    witness = self.manager.directory / name
+                    witness.write_bytes(b'partial or complete native migration')
+                    try:
+                        with self.assertRaisesRegex(ValueError, 'native Host authority'):
+                            self.authority.prepare(self.project, self.generation, self.first, self.next)
+                        with self.assertRaisesRegex(ValueError, 'native Host authority'):
+                            self.authority._quarantine_restore_locked()
+                        self.assertEqual(self.authority.path.read_bytes(), before)
+                    finally:
+                        witness.unlink()
 
     def test_windows_native_floor_witness_blocks_legacy_provision_before_marker(self):
         self.authority.lineage = None
-        witness = self.manager.directory / 'relay-floor-lineage.journal'
-        witness.write_bytes(b'partial or complete native lineage')
-        with patch.object(controller, 'WINDOWS', True):
-            with self.assertRaisesRegex(ValueError, 'native Host authority'):
-                self.provision()
+        for name in (release.RELAY_HOST_CUTOVER_FILE, release.RELAY_HOST_LINEAGE_FILE):
+            with self.subTest(name=name):
+                witness = self.manager.directory / name
+                witness.write_bytes(b'partial or complete native migration')
+                with patch.object(controller, 'WINDOWS', True):
+                    with self.assertRaisesRegex(ValueError, 'native Host authority'):
+                        self.provision()
+                witness.unlink()
         self.assertFalse(self.authority.path.exists())
         self.assertFalse((self.manager.directory / release.RELAY_PROVISIONED_FILE).exists())
 

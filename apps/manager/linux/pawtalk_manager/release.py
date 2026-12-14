@@ -60,6 +60,8 @@ def loads(raw):
 
 
 FLOOR_FILE = 'relay-recovery-floor.json'
+RELAY_HOST_CUTOVER_FILE = 'relay-host-authority-cutover-v1.json'
+RELAY_HOST_LINEAGE_FILE = 'relay-floor-lineage.journal'
 RELAY_PROVISIONED_FILE = 'relay-recovery-provisioned.json'
 RELAY_DENY_POLICY_FILE = 'relay-deny-policy-v1.json'
 RELAY_DENY_POLICY_MARKER = 'relay-deny-policy-activated-v1.json'
@@ -176,10 +178,23 @@ def has_relay_capacity_evidence(directory):
     return False
 
 
+def has_relay_native_host_evidence(directory):
+    # A migration intent is already a negative Relay launch fence. A missing
+    # or corrupt witness after cutover must never restore the Python writer.
+    for name in (RELAY_HOST_CUTOVER_FILE, RELAY_HOST_LINEAGE_FILE):
+        try:
+            (directory / name).lstat()
+        except FileNotFoundError:
+            continue
+        return True
+    return False
+
+
 def has_relay_recovery_evidence(directory):
     if has_relay_deny_policy_evidence(directory) or has_relay_capacity_evidence(directory):
         return True
-    for name in (FLOOR_FILE, 'relay-floor-lineage.journal', RELAY_PROVISIONED_FILE, COMMUNITY_ONLY_BRIDGE_FILE,
+    for name in (FLOOR_FILE, RELAY_HOST_CUTOVER_FILE, RELAY_HOST_LINEAGE_FILE,
+                 RELAY_PROVISIONED_FILE, COMMUNITY_ONLY_BRIDGE_FILE,
                  'relay-final-checkpoint.sqlite',
                  'relay-reset-operation.json', 'relay-restore-receipt.json'):
         try:
@@ -192,11 +207,7 @@ def has_relay_recovery_evidence(directory):
 
 def require_legacy_relay_authority(directory, floor):
     """Keep legacy commands closed even when activated policy evidence is lost."""
-    try:
-        (directory / 'relay-floor-lineage.journal').lstat()
-    except FileNotFoundError:
-        pass
-    else:
+    if has_relay_native_host_evidence(directory):
         raise ValueError('This Relay requires native Host authority')
     if ((floor is not None and floor['minimumProtocol'] >= RELAY_DENY_POLICY_PROTOCOL)
             or has_relay_deny_policy_evidence(directory)):
@@ -224,11 +235,7 @@ def require_compatible_relay_server(directory, state, *, windows):
     """Fence managed launches after Relay provisioning, without opening Relay."""
     # A retained native Windows lineage cannot be checked by the Python
     # launcher. The exact qualified Community-only bridge remains available.
-    try:
-        (directory / 'relay-floor-lineage.journal').lstat()
-    except FileNotFoundError:
-        pass
-    else:
+    if has_relay_native_host_evidence(directory):
         raise ValueError('Native Relay Host authority requires requalification')
     try:
         (directory / COMMUNITY_ONLY_BRIDGE_FILE).lstat()

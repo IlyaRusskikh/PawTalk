@@ -234,6 +234,19 @@ class DenyBootstrapTests(unittest.TestCase):
         self.assertEqual(self.calls, 1)
         self.assertEqual(release.read_relay_recovery_floor(self.directory)['minimumProtocol'], 3)
 
+    def test_native_cutover_evidence_blocks_deny_policy_resume_writer(self):
+        self.manager.establish_relay_deny_policy()
+        record = release.read_relay_recovery_floor(self.directory)
+        record['minimumProtocol'] = 2
+        config.save(self.manager.relay_recovery.path, record)
+        before = self.manager.relay_recovery.path.read_bytes()
+        (self.directory / release.RELAY_HOST_CUTOVER_FILE).write_bytes(b'partial cutover')
+        with patch.object(controller, 'WINDOWS', True):
+            with self.assertRaisesRegex(ValueError, 'native Host authority'):
+                self.manager.establish_relay_deny_policy()
+        self.assertEqual(self.manager.relay_recovery.path.read_bytes(), before)
+        self.assertEqual(self.calls, 1)
+
     def test_partial_activation_marker_without_key_fails_closed(self):
         (self.directory / release.RELAY_DENY_POLICY_MARKER).write_text('partial')
         with self.assertRaisesRegex(ValueError, 'key is missing'):
