@@ -188,6 +188,9 @@ test('stock Relay installed test uses a separate synthetic address from the rout
   assert.ok(probeAddress && stockAddress);
   assert.notEqual(stockAddress, probeAddress);
   assert.equal(serverSource.match(/const stockInstalledRelayAlias = "([^"]+)"/u)?.[1], stockAddress);
+  assert.match(probe.run, /New-NetIPAddress[^\n]*-PolicyStore ActiveStore/u);
+  assert.match(probe.run, /Remove-NetIPAddress[^\n]*-PolicyStore ActiveStore/u);
+  assert.match(stockSource, /\$\{verb\} -InterfaceIndex[^\n]*-PolicyStore ActiveStore/u);
 });
 
 test('Windows Client and Manager run independently after Server packaging and gate both required checks', () => {

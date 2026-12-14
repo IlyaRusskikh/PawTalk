@@ -172,7 +172,7 @@ assert.equal(interfaceResult.status, 0, `Disposable route interface unavailable:
 const interfaceIndex = Number(interfaceResult.stdout.trim());
 assert.ok(Number.isInteger(interfaceIndex) && interfaceIndex > 0, 'Disposable route interface is invalid');
 const aliasCommand = (verb, extra = '') => spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
-  `${verb} -InterfaceIndex ${interfaceIndex} -IPAddress ${alias} ${extra} -ErrorAction Stop | Out-Null`],
+  `${verb} -InterfaceIndex ${interfaceIndex} -IPAddress ${alias} -PolicyStore ActiveStore ${extra} -ErrorAction Stop | Out-Null`],
 { windowsHide: true, encoding: 'utf8', timeout: 15000 });
 const added = aliasCommand('New-NetIPAddress', '-PrefixLength 32 -SkipAsSource $true');
 if (added.error) throw added.error;

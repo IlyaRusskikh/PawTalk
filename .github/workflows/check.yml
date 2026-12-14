@@ -515,7 +515,7 @@ jobs:
           $client = $null
           $accepted = $null
           try {
-            New-NetIPAddress -InterfaceIndex $interface.InterfaceIndex -IPAddress $address -PrefixLength 32 -SkipAsSource $true -ErrorAction Stop | Out-Null
+            New-NetIPAddress -InterfaceIndex $interface.InterfaceIndex -IPAddress $address -PrefixLength 32 -SkipAsSource $true -PolicyStore ActiveStore -ErrorAction Stop | Out-Null
             $added = $true
             $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Parse($address), 0)
             $listener.Start()
@@ -534,7 +534,7 @@ jobs:
             if ($client) { $client.Dispose() }
             if ($listener) { $listener.Stop() }
             if ($added) {
-              Remove-NetIPAddress -InterfaceIndex $interface.InterfaceIndex -IPAddress $address -Confirm:$false -ErrorAction Stop
+              Remove-NetIPAddress -InterfaceIndex $interface.InterfaceIndex -IPAddress $address -PolicyStore ActiveStore -Confirm:$false -ErrorAction Stop
             }
           }
       - name: Qualify unpublished Friends stock native installer
