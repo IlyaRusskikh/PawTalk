@@ -42,11 +42,14 @@ for (const packageDir of [path.join(output, 'win-unpacked'), installed]) {
 // to verify durable identity and Signal state under a fresh foreground lease.
 let initialProfileId;
 let initialRootContainer;
+let initialMarkerContainer;
 const rootCredentialFile = path.join(work, 'profile', 'credentials',
   `${createHash('sha256').update('pawtalk:friends:root:v1').digest('hex')}.secret`);
-async function rootContainer() {
+const markerCredentialFile = profileId => path.join(work, 'profile', 'credentials',
+  `${createHash('sha256').update(`pawtalk:paw-lock-registered:v1:${profileId}`).digest('hex')}.secret`);
+async function protectedContainer(file) {
   try {
-    const bytes = await readFile(rootCredentialFile);
+    const bytes = await readFile(file);
     return { length: bytes.length, digest: createHash('sha256').update(bytes).digest('hex'),
       direct: bytes.subarray(0, 21).toString('ascii') === 'PAWTALK-FRIENDS-DPAPI' };
   } catch (error) {
@@ -65,12 +68,17 @@ for (const [phase, marker] of [
       maxBuffer: 1024 * 1024,
     });
   if (mainCheck.error) throw mainCheck.error;
-  const currentRootContainer = await rootContainer();
+  const currentRootContainer = await protectedContainer(rootCredentialFile);
+  const currentMarkerContainer = initialProfileId ? await protectedContainer(markerCredentialFile(initialProfileId)) : null;
   const rootEvidence = phase === 'reopen' ? {
     rootContainerPresent: currentRootContainer !== null,
     rootContainerUnchanged: initialRootContainer !== null && currentRootContainer?.digest === initialRootContainer.digest,
     rootContainerSize: currentRootContainer?.length,
     directProtection: currentRootContainer?.direct,
+    markerContainerPresent: currentMarkerContainer !== null,
+    markerContainerUnchanged: initialMarkerContainer !== null && currentMarkerContainer?.digest === initialMarkerContainer.digest,
+    markerContainerSize: currentMarkerContainer?.length,
+    markerDirectProtection: currentMarkerContainer?.direct,
   } : null;
   assert.equal(mainCheck.status, 0,
     `Installed Friends Main ${phase} verification failed: ${JSON.stringify(rootEvidence)} ${mainCheck.stderr}`);
@@ -80,9 +88,12 @@ for (const [phase, marker] of [
   if (phase === 'initialize') {
     initialProfileId = observation.profileId;
     initialRootContainer = currentRootContainer;
+    initialMarkerContainer = await protectedContainer(markerCredentialFile(initialProfileId));
     assert.ok(initialRootContainer?.direct, 'Fresh installed Friends root did not use direct DPAPI');
     assert.equal(initialRootContainer.digest, observation.rootContainerDigestBeforeExit,
       'Installed Friends root container changed between successful setup and Main process exit');
+    assert.equal(initialMarkerContainer?.digest, observation.markerContainerDigestBeforeExit,
+      'Installed Friends access marker changed between successful setup and Main process exit');
     const policyDirectory = path.join(work, 'profile', 'paw-lock');
     const setting = JSON.parse(await readFile(path.join(policyDirectory, `${initialProfileId}.json`), 'utf8'));
     const policyMarker = JSON.parse(await readFile(path.join(policyDirectory, `${initialProfileId}.migrated`), 'utf8'));

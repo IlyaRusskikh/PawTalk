@@ -29,7 +29,14 @@ function storedRootKey(encoded, canonical = false, context = 'root-key') {
     return key;
   } catch (error) {
     if (error?.code === 'FRIENDS_ROOT_INVALID') throw error;
-    throw invalid('der');
+    // The usual Ed25519 PKCS#8 encoding is a fixed header plus a 32-byte seed.
+    // Classify its public ASN.1 shape without exposing the seed. A valid shape
+    // that OpenSSL cannot import points to the runtime rather than storage.
+    const ed25519Header = Buffer.from('302e020100300506032b657004220420', 'hex');
+    const cryptoCode = typeof error?.code === 'string' && /^ERR_[A-Z0-9_]{1,60}$/.test(error.code)
+      ? error.code.toLowerCase().replaceAll('_', '-') : 'unknown';
+    throw invalid(der.length === 48 && der.subarray(0, ed25519Header.length).equals(ed25519Header)
+      ? `der-import-${cryptoCode}` : 'der-shape');
   } finally {
     der.fill(0);
     canonicalDER?.fill(0);

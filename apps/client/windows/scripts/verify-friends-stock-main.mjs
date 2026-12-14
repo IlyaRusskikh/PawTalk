@@ -211,12 +211,18 @@ $shell.SendKeys('{TAB}{ENTER}')
   assert.equal(approval.status, 0, `Installed first-device confirmation failed: ${approval.stderr}`);
   const applied = await evaluate('window.__friendsStockSetup');
   assert.equal(applied?.status, 'ready', `Installed first-device setup failed: ${JSON.stringify({ applied, stderr })}`);
+  const readyIdentity = await evaluate('window.desktop.getFriendsIdentity()');
+  assert.equal(readyIdentity?.profileId, created.profileId,
+    `Installed first-device setup did not leave its root readable: ${JSON.stringify({ applied, readyIdentity, stderr })}`);
   const rootFile = path.join(profile, 'credentials',
     `${createHash('sha256').update('pawtalk:friends:root:v1').digest('hex')}.secret`);
   const rootContainerDigestBeforeExit = createHash('sha256').update(await readFile(rootFile)).digest('hex');
+  const markerFile = path.join(profile, 'credentials',
+    `${createHash('sha256').update(`pawtalk:paw-lock-registered:v1:${created.profileId}`).digest('hex')}.secret`);
+  const markerContainerDigestBeforeExit = createHash('sha256').update(await readFile(markerFile)).digest('hex');
   console.log(JSON.stringify({ result: 'FRIENDS_STOCK_INSTALLED_MAIN_APPLY_PASS',
     communityPreload: true, profileId: created.profileId, stockPolicy: true, firstDeviceReady: true,
-    rootContainerDigestBeforeExit }));
+    rootContainerDigestBeforeExit, markerContainerDigestBeforeExit }));
   }
 } finally {
   socket?.close();

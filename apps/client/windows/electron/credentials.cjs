@@ -28,7 +28,11 @@ class CredentialStore {
           if (origin.startsWith('pawtalk:friends:') &&
               (error.code?.startsWith('FRIENDS_DPAPI_') || error.code === 'FRIENDS_LEGACY_UNAVAILABLE')) throw error;
           const failure = new Error(t("Не удалось прочитать сохранённый пароль"));
-          if (origin.startsWith('pawtalk:paw-lock-registered:v1:')) failure.code = 'PAW_LOCK_MARKER_UNAVAILABLE';
+          if (origin.startsWith('pawtalk:paw-lock-registered:v1:')) {
+            failure.code = 'PAW_LOCK_MARKER_UNAVAILABLE';
+            failure.reason = typeof error?.code === 'string' && /^[A-Z0-9_]{1,64}$/.test(error.code)
+              ? error.code : 'PROVIDER_DECRYPT_FAILED';
+          }
           throw failure;
         }
       }));
