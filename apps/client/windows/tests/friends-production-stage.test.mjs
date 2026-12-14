@@ -13,6 +13,7 @@ const { assertFriendsProductionStage, assertSourceQualification, assertStorageQu
   prepareFriendsProductionStage } =
   require('../scripts/friends-production-stage.cjs');
 const { runtimePackages } = require('../electron/friends-runtime-closure.cjs');
+const { withPreparedFriendsNative } = require('../scripts/friends-native-packaging.cjs');
 const builder = path.resolve(import.meta.dirname, '../electron-builder.cjs');
 const repositoryRoot = path.resolve(import.meta.dirname, '../../../..');
 const publishedSignal = path.join(repositoryRoot,
@@ -145,6 +146,16 @@ test('source-qualified stage copies complete runtime and rejects a later byte ch
     assert.equal(manifest.productionActivation, false);
     assert.equal(manifest.signalNativeSha256, binaryDigest);
     assert.deepEqual(assertFriendsProductionStage(output, env), manifest);
+    const packageConfig = withPreparedFriendsNative({ extraMetadata: {}, extraResources: [] }, {
+      root, env: { ...env, PAWTALK_FRIENDS_PRODUCTION_STAGE: 'prepared-source-native' },
+    });
+    assert.deepEqual(packageConfig.extraResources.slice(2, -1), runtimePackages.map(name => ({
+      from: path.join(output, 'friends-signal', 'node_modules', name),
+      to: `friends-signal/node_modules/${name}`,
+    })));
+    assert.ok(packageConfig.extraResources.every(resource =>
+      resource.from !== path.join(output, 'friends-signal')),
+    'Do not copy a root node_modules tree through electron-builder');
     const copiedManifest = path.join(output, 'friends-signal/node_modules/@signalapp/libsignal-client/package.json');
     await writeFile(copiedManifest, `${await readFile(copiedManifest, 'utf8')}\n`);
     assert.throws(() => assertFriendsProductionStage(output, env), /runtime closure differs/);
