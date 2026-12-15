@@ -60,12 +60,14 @@ public static class PawInstalledDialog {
   [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr window, StringBuilder name, int capacity);
   [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr window, StringBuilder name, int capacity);
   [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr window);
+  [DllImport("user32.dll")] static extern bool IsWindow(IntPtr window);
   [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr window, uint message, IntPtr wparam, IntPtr lparam);
   public static string Title(IntPtr window) {
     var title = new StringBuilder(256);
     GetWindowText(window, title, title.Capacity);
     return title.ToString();
   }
+  public static bool StillVisible(IntPtr window) { return IsWindow(window) && IsWindowVisible(window); }
   public static void ClickSecondCustomButton(IntPtr window) {
     // Electron 45.2.1 uses TaskDialogIndirect with custom IDs 100 and 101.
     // The exact two controls and title are checked by the caller first.
@@ -120,16 +122,103 @@ if ($buttons.Count -ne 2 -or $cancel.Count -ne 1 -or $approve.Count -ne 1 -or
 [PawInstalledDialog]::ClickSecondCustomButton($dialog)
 $deadline = [DateTime]::UtcNow.AddSeconds(3)
 do {
-  if ([PawInstalledDialog]::Find(${pid}) -eq [IntPtr]::Zero) { exit 0 }
+  if (-not [PawInstalledDialog]::StillVisible($dialog)) { exit 0 }
   Start-Sleep -Milliseconds 100
 } while ([DateTime]::UtcNow -lt $deadline)
-throw 'Installed confirmation dialog remained open after native button click'
+throw ('Installed confirmation dialog remained open after native button click: ' +
+  [PawInstalledDialog]::Title($dialog))
 `;
   const result = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', command],
     { windowsHide: true, encoding: 'utf8', timeout: 20_000 });
   if (result.error) throw result.error;
   assert.equal(result.status, 0, `Installed confirmation failed: ${result.stderr}`);
 }
+
+function dismissOutcomeNotice(pid, message) {
+  if (!message) return;
+  const command = `
+$ErrorActionPreference = 'Stop'
+Add-Type @'
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class PawInstalledNotice {
+  delegate bool EnumWindow(IntPtr window, IntPtr state);
+  [DllImport("user32.dll")] static extern bool EnumWindows(EnumWindow callback, IntPtr state);
+  [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window, out uint process);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr window, StringBuilder name, int capacity);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr window, StringBuilder name, int capacity);
+  [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr window);
+  [DllImport("user32.dll")] static extern bool IsWindow(IntPtr window);
+  [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr window, uint message, IntPtr wparam, IntPtr lparam);
+  public static string Title(IntPtr window) {
+    var title = new StringBuilder(256);
+    GetWindowText(window, title, title.Capacity);
+    return title.ToString();
+  }
+  public static bool StillVisible(IntPtr window) { return IsWindow(window) && IsWindowVisible(window); }
+  public static void Dismiss(IntPtr window) { SendMessage(window, 0x466, new IntPtr(1), IntPtr.Zero); }
+  public static IntPtr Find(int target) {
+    IntPtr result = IntPtr.Zero;
+    EnumWindows((window, state) => {
+      uint process;
+      GetWindowThreadProcessId(window, out process);
+      var name = new StringBuilder(32);
+      GetClassName(window, name, name.Capacity);
+      if (process == (uint)target && name.ToString() == "#32770" && IsWindowVisible(window)) {
+        result = window; return false;
+      }
+      return true;
+    }, IntPtr.Zero);
+    return result;
+  }
+}
+'@
+Add-Type -AssemblyName UIAutomationClient
+Add-Type -AssemblyName UIAutomationTypes
+$expected = @(${JSON.stringify(message.ru)}, ${JSON.stringify(message.en)})
+$deadline = [DateTime]::UtcNow.AddSeconds(2)
+do {
+  $notice = [PawInstalledNotice]::Find(${pid})
+  if ($notice -ne [IntPtr]::Zero) { break }
+  Start-Sleep -Milliseconds 100
+} while ([DateTime]::UtcNow -lt $deadline)
+if ($notice -eq [IntPtr]::Zero) { exit 0 }
+$root = [System.Windows.Automation.AutomationElement]::FromHandle($notice)
+$found = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants,
+  [System.Windows.Automation.Condition]::TrueCondition)
+$names = @()
+$buttons = @()
+for ($i = 0; $i -lt $found.Count; $i++) {
+  $item = $found[$i]
+  if (-not [string]::IsNullOrWhiteSpace($item.Current.Name)) { $names += $item.Current.Name }
+  if ($item.Current.ClassName -eq 'CCPushButton' -and
+      $item.Current.ControlType -eq [System.Windows.Automation.ControlType]::Pane) { $buttons += $item }
+}
+if ($buttons.Count -ne 1 -or $buttons[0].Current.Name -notin @('OK', 'ОК') -or
+    -not ($names | Where-Object { $_ -cin $expected })) {
+  throw ('Unexpected installed notice: ' + [PawInstalledNotice]::Title($notice) +
+    '; controls: ' + ($names -join ', '))
+}
+[PawInstalledNotice]::Dismiss($notice)
+$deadline = [DateTime]::UtcNow.AddSeconds(3)
+do {
+  if (-not [PawInstalledNotice]::StillVisible($notice)) { exit 0 }
+  Start-Sleep -Milliseconds 100
+} while ([DateTime]::UtcNow -lt $deadline)
+throw 'Installed success notice remained open after native OK click'
+`;
+  const result = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', command],
+    { windowsHide: true, encoding: 'utf8', timeout: 10_000 });
+  if (result.error) throw result.error;
+  assert.equal(result.status, 0, `Installed success notice failed: ${result.stderr}`);
+}
+
+const outcomeNotices = {
+  friendsRelayInvitationApply: { admitted: { ru: 'Допуск к Relay получен.', en: 'Relay access granted.' } },
+  applyFriendsRelayChoice: { selected: { ru: 'Выбор Relay сохранён.', en: 'Relay choice saved.' } },
+  queueFriendsFirstContact: { queued: { ru: 'Запрос в друзья добавлен в очередь.', en: 'Friend request queued.' } },
+};
 
 class InstalledClient {
   constructor(profile) { this.profile = profile; this.id = 0; this.pending = new Map(); this.stderr = ''; this.phase = 'startup'; }
@@ -288,7 +377,9 @@ public static class PawInstalledForeground {
     await this.evaluate(`window.__stockRelayConfirmation = window.desktop[${JSON.stringify(name)}](...${JSON.stringify(args)}); true`);
     approveModal(this.mainPid);
     this.phase = `confirmation-result:${name}`;
-    return this.evaluate('window.__stockRelayConfirmation');
+    const outcome = await this.evaluate('window.__stockRelayConfirmation');
+    dismissOutcomeNotice(this.mainPid, outcomeNotices[name]?.[outcome?.status]);
+    return outcome;
   }
   async close() {
     this.socket?.close();
