@@ -332,16 +332,43 @@ func TestRelayMailboxSessionCapacityIsRetryable(t *testing.T) {
 	fixture := newManagedAttachmentTestFixture(t, ctx)
 	fixture.gate.operations = newRelayOperations(fixture.gate.clock())
 	fixture.gate.runtime.limits.MaxPending = 1
+	fixture.gate.runtime.limits.MaxActive = 2
 	dial := startRelayAttachmentHTTPTestServer(t, newRelayMailboxHTTPHandler(relayDeviceMailbox{gate: fixture.gate}, 2))
 	first, second := dial(ctx), dial(ctx)
 	claim := fixture.claim
 	begin := map[string]any{"op": "begin", "profileId": claim.ProfileID, "deviceId": claim.DeviceID,
 		"rosterHead": claim.RosterHead, "scopes": claim.Scopes}
-	readRelayAttachmentHTTPTestResponse(t, first.post(t, ctx, begin), http.StatusOK, nil)
+	var started struct {
+		Challenge relayDeviceChallenge `json:"challenge"`
+	}
+	readRelayAttachmentHTTPTestResponse(t, first.post(t, ctx, begin), http.StatusOK, &started)
+	binding, err := relayConnectionBinding(first.connection)
+	if err != nil {
+		t.Fatal(err)
+	}
+	challenge := started.Challenge
+	proof := signRelaySessionTestChallenge(t, relaySessionChallenge{
+		Scope: fixture.scope, RuntimeID: challenge.RuntimeID, Claim: claim, Nonce: challenge.Nonce,
+		IssuedMS: challenge.IssuedMS, ExpiresMS: challenge.ExpiresMS, binding: binding,
+	}, newTestMemberSigner(71).device)
+	finish := map[string]any{"op": "finish", "nonce": challenge.Nonce, "signature": proof}
+	var full map[string]string
+	readRelayAttachmentHTTPTestResponse(t, first.post(t, ctx, finish), http.StatusServiceUnavailable, &full)
+	if full["error"] != "unavailable" {
+		t.Fatalf("active session capacity response = %v, want retryable unavailable", full)
+	}
 	var busy map[string]string
 	readRelayAttachmentHTTPTestResponse(t, second.post(t, ctx, begin), http.StatusServiceUnavailable, &busy)
 	if busy["error"] != "unavailable" {
 		t.Fatalf("session capacity response = %v, want retryable unavailable", busy)
+	}
+	fixture.gate.runtime.discardCredential(fixture.senderToken)
+	var admitted struct {
+		Credential string `json:"credential"`
+	}
+	readRelayAttachmentHTTPTestResponse(t, first.post(t, ctx, finish), http.StatusOK, &admitted)
+	if admitted.Credential == "" {
+		t.Fatal("retry after capacity cleared did not authorize the original signed challenge")
 	}
 	begin["profileId"] = "not-an-authorized-profile"
 	var denied map[string]string
@@ -353,8 +380,8 @@ func TestRelayMailboxSessionCapacityIsRetryable(t *testing.T) {
 	busyCount := fixture.gate.operations.windows[1].counts[relayOperationBusy]
 	authDeniedCount := fixture.gate.operations.windows[1].counts[relayOperationAuthDenied]
 	fixture.gate.operations.mu.Unlock()
-	if busyCount != 1 || authDeniedCount != 1 {
-		t.Fatalf("operation counts busy=%d authDenied=%d, want one of each", busyCount, authDeniedCount)
+	if busyCount != 2 || authDeniedCount != 1 {
+		t.Fatalf("operation counts busy=%d authDenied=%d, want two busy and one auth denial", busyCount, authDeniedCount)
 	}
 }
 
