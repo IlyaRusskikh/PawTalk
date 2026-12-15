@@ -9,7 +9,56 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"pawtalk/server/internal/relaypolicy"
 )
+
+// Test fixtures may initialize an isolated S/C table without a Host permit.
+// The production binary only exposes the full-F transactional genesis path.
+func (s *membershipStore) createRelayCapacityProjectionTable(ctx context.Context) error {
+	if s == nil || !relayCapacityProjectionSQLiteReady(ctx, s.db) {
+		return errRelayCapacityProjection
+	}
+	_, err := s.db.ExecContext(ctx, relayCapacityProjectionSchema)
+	if err != nil {
+		return errors.Join(errRelayCapacityProjection, err)
+	}
+	return nil
+}
+
+func TestRelayCapacitySchemaGenesisRequiresExactCurrentF(t *testing.T) {
+	fixture := newProtectedRelayEnrollmentTestFixture(t)
+	store := fixture.runtime.store
+	for _, setting := range []string{`PRAGMA journal_mode=WAL`, `PRAGMA synchronous=FULL`} {
+		if _, err := store.db.ExecContext(t.Context(), setting); err != nil {
+			t.Fatal(err)
+		}
+	}
+	foreign := fixture.initial
+	foreign.Digest = strings.Repeat("f", 64)
+	if err := store.createRelayCapacityProjectionTableWithFullF(t.Context(), fixture.scope, foreign); err == nil {
+		t.Fatal("created capacity schema from a stale F head")
+	}
+	if err := store.createRelayCapacityProjectionTableWithFullF(t.Context(), relaypolicy.FriendCodeScope{
+		RelayID: strings.Repeat("e", 64), GenerationID: fixture.scope.GenerationID,
+	}, fixture.initial); err == nil {
+		t.Fatal("created capacity schema for a foreign Relay")
+	}
+	var count int
+	if err := store.db.QueryRowContext(t.Context(), `SELECT COUNT(*) FROM sqlite_master
+		WHERE type='table' AND name='relay_capacity_projection'`).Scan(&count); err != nil || count != 0 {
+		t.Fatalf("denied schema genesis left a table: %v, count %d", err, count)
+	}
+	if err := store.createRelayCapacityProjectionTableWithFullF(t.Context(), fixture.scope, fixture.initial); err != nil {
+		t.Fatalf("exact F schema genesis failed: %v", err)
+	}
+	if err := store.createRelayCapacityProjectionTableWithFullF(t.Context(), fixture.scope, fixture.initial); err == nil {
+		t.Fatal("recreated an existing capacity schema")
+	}
+	if err := store.db.QueryRowContext(t.Context(), `SELECT COUNT(*) FROM relay_capacity_projection`).Scan(&count); err != nil || count != 0 {
+		t.Fatalf("schema-only genesis wrote capacity authority: %v, count %d", err, count)
+	}
+}
 
 func testRelayCapacityProjectionStore(t *testing.T) (*membershipStore, string, []byte, []byte) {
 	t.Helper()

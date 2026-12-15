@@ -50,15 +50,34 @@ func relayCapacityProjectionSQLiteReady(ctx context.Context, db *sql.DB) bool {
 	return true
 }
 
-// createRelayCapacityProjectionTable is an explicit genesis operation only.
-// A future Host startup gate must prove this database has never had S/C state;
-// it must not recreate this table after a missing or rolled-back projection.
-func (s *membershipStore) createRelayCapacityProjectionTable(ctx context.Context) error {
-	if s == nil || !relayCapacityProjectionSQLiteReady(ctx, s.db) {
+// createRelayCapacityProjectionTableWithFullF is the Server half of an explicit
+// schema-only genesis. Its caller must first obtain a one-use Host permit that
+// proves this installation never had S/C. Checking F in the same writer
+// transaction prevents a stale permit from creating a table after an authority
+// transition. This method neither verifies the Host permit nor opens Relay.
+func (s *membershipStore) createRelayCapacityProjectionTableWithFullF(ctx context.Context,
+	scope relaypolicy.FriendCodeScope, expectedF relayHostAuthorityHead) error {
+	if s == nil || s.db == nil || !expectedF.valid() ||
+		!relayCapacityProjectionSQLiteReady(ctx, s.db) {
 		return errRelayCapacityProjection
 	}
-	_, err := s.db.ExecContext(ctx, relayCapacityProjectionSchema)
+	authority := relayAuthorityDatabase{db: s.db, scope: scope, maxRows: relayStartupMaxAuthorityRows}
+	if !authority.valid() {
+		return errRelayCapacityProjection
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
+		return errors.Join(errRelayCapacityProjection, err)
+	}
+	defer tx.Rollback()
+	currentF, err := authority.current(ctx, tx)
+	if err != nil || currentF != expectedF {
+		return errRelayCapacityProjection
+	}
+	if _, err := tx.ExecContext(ctx, relayCapacityProjectionSchema); err != nil {
+		return errors.Join(errRelayCapacityProjection, err)
+	}
+	if err := tx.Commit(); err != nil {
 		return errors.Join(errRelayCapacityProjection, err)
 	}
 	return nil
