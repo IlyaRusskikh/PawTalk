@@ -152,6 +152,26 @@ func TestStockInstalledFriendsRelayWindows(t *testing.T) {
 			table = "relay_friend_request_publications"
 		case "/resolution":
 			table = "relay_friend_resolutions"
+		case "/ack-count":
+			sender := r.URL.Query().Get("sender")
+			if len(sender) != 64 {
+				http.Error(w, "invalid sender", http.StatusBadRequest)
+				return
+			}
+			if _, err := hex.DecodeString(sender); err != nil {
+				http.Error(w, "invalid sender", http.StatusBadRequest)
+				return
+			}
+			var count int
+			err := community.store.db.QueryRowContext(r.Context(),
+				"SELECT COUNT(*) FROM main.relay_device_mailbox_ack WHERE relay_id=? AND generation_id=? AND sender_id=?",
+				fixture.scope.RelayID, fixture.scope.GenerationID, sender).Scan(&count)
+			if err != nil {
+				http.Error(w, "acknowledgement check unavailable", http.StatusServiceUnavailable)
+				return
+			}
+			_, _ = w.Write([]byte(strconv.Itoa(count)))
+			return
 		default:
 			http.NotFound(w, r)
 			return

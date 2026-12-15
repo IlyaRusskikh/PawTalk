@@ -57,6 +57,16 @@ async function waitForRelayPublication(kind) {
   }, result => result === 'published', `installed ${kind} Relay publication`);
 }
 
+async function readRelayAckCount(senderProfileId) {
+  const url = new URL('/ack-count', publicationProbe);
+  url.searchParams.set('sender', senderProfileId);
+  const response = await fetch(url, { signal: AbortSignal.timeout(1500) });
+  if (!response.ok) throw new Error(`Relay acknowledgement probe returned ${response.status}`);
+  const count = Number(await response.text());
+  if (!Number.isSafeInteger(count) || count < 0) throw new Error('Invalid Relay acknowledgement count');
+  return count;
+}
+
 function approveModal(pid) {
   const command = `
 $ErrorActionPreference = 'Stop'
@@ -314,6 +324,17 @@ class InstalledClient {
   }
   async focus() {
     this.phase = 'foreground';
+    // Repeated read-only polling must not restore the already active window:
+    // restore/show can revoke and restart protected workers on every sample.
+    let stable = 0;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const current = await this.evaluate('(async () => ({ nativeActive: await window.desktop.windowActive(), ' +
+        'documentFocused: document.visibilityState === "visible" && document.hasFocus() }))()').catch(() => null);
+      if (current?.nativeActive !== true || current.documentFocused !== true) break;
+      stable++;
+      if (attempt < 2) await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    if (stable === 3) return;
     // Both installed profiles stay running for delivery. Only the target may
     // own the native foreground while Main authorizes a protected operation.
     for (const other of clients) {
@@ -472,11 +493,18 @@ try {
   const open = await eventually(() => sender.call('openFriendsConversation', receiver.identity.profileId),
     page => page?.status === 'ready' && Boolean(page.sendToken) && Boolean(page.deliveryToken),
   'sendable installed conversation', 60_000);
+  const acknowledgedBeforeText = await readRelayAckCount(sender.identity.profileId);
   const message = 'Stock installed Relay E2E ' + Date.now().toString(36);
   const sent = await sender.call('sendFriendsConversation', receiver.identity.profileId, message, open.sendToken);
   assert.ok(['queued', 'recovered'].includes(sent.status), `installed send: ${JSON.stringify(sent)}`);
+  await eventually(() => sender.call('readFriendsDeliveryStatuses', receiver.identity.profileId, open.deliveryToken, [sent.messageId]),
+    reply => reply?.status === 'ready' && reply.items?.some(item => item.messageId === sent.messageId &&
+      ['relay-accepted', 'device-delivered', 'read'].includes(item.deliveryStatus)),
+  'installed text Relay publication', 60_000);
   await eventually(() => receiver.call('openFriendsConversation', sender.identity.profileId), page =>
     page?.status === 'ready' && page.items?.some(item => item.text === message), 'received authenticated text', 90_000);
+  await eventually(() => readRelayAckCount(sender.identity.profileId), count => count > acknowledgedBeforeText,
+    'installed text transport acknowledgement', 60_000);
   await eventually(() => sender.call('readFriendsDeliveryStatuses', receiver.identity.profileId, open.deliveryToken, [sent.messageId]),
     reply => reply?.status === 'ready' && reply.items?.some(item => item.messageId === sent.messageId &&
       ['device-delivered', 'read'].includes(item.deliveryStatus)),
