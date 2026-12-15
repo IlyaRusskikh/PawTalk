@@ -37,6 +37,15 @@ def installed_closed_observer_factory(control_root):
         cache = CapacityObservationCache(identity.current_scope)
         journal = CapacitySchemaJournal(control_root, identity.record['project'], identity)
 
+        def schema_confirmed():
+            # A Server table may exist after a lost Host confirmation reply.
+            # Never make that ambiguous transition usable as Host evidence.
+            process.require_live()
+            records = journal.read()
+            return (len(records) == 2 and records[-1]['phase'] == 'SCHEMA_CONFIRMED' and
+                    records[-1]['relayID'] == binding['relayId'] and
+                    records[-1]['relayGeneration'] == binding['generation'])
+
         def schema_provider(request, candidate_peer):
             # The request is authenticated by the neutral wire and bound to
             # this exact pidfd. The schema claim comes from Server; F must
@@ -102,6 +111,7 @@ def installed_closed_observer_factory(control_root):
                 return result
 
         return NeutralCapacityWire(transport_key, current_runtime, lambda _command: False,
-                                   observation_cache=cache, schema_provider=schema_provider)
+                                   observation_cache=cache, schema_provider=schema_provider,
+                                   observation_guard=schema_confirmed)
 
     return factory

@@ -202,11 +202,12 @@ class NeutralCapacityWire:
     """
 
     def __init__(self, transport_key, current_runtime, authorize_open, proof_provider=None,
-                 observation_cache=None, schema_provider=None):
+                 observation_cache=None, schema_provider=None, observation_guard=None):
         if (type(transport_key) is not bytes or len(transport_key) != 32
                 or not callable(current_runtime) or not callable(authorize_open)
                 or proof_provider is not None and not callable(proof_provider)
-                or schema_provider is not None and not callable(schema_provider)):
+                or schema_provider is not None and not callable(schema_provider)
+                or observation_guard is not None and not callable(observation_guard)):
             raise CapacityWireError('Invalid neutral capacity transport owner')
         self.key = transport_key
         self.current_runtime = current_runtime
@@ -214,6 +215,7 @@ class NeutralCapacityWire:
         self.proof_provider = proof_provider
         self.observation_cache = observation_cache
         self.schema_provider = schema_provider
+        self.observation_guard = observation_guard
         self._condition = Condition()
         self._command = None
         self._epoch = 0
@@ -453,6 +455,8 @@ class NeutralCapacityWire:
                 or request['state'] != 'NONE'
                 or self.current_runtime(runtime, session, peer) is not True):
             raise CapacityWireError('Foreign or malformed Server observation')
+        if self.observation_guard is not None and self.observation_guard() is not True:
+            raise CapacityWireError('Host schema confirmation is unavailable')
         with self._condition:
             if nonce in self._seen:
                 raise CapacityWireError('Replayed Server observation request')

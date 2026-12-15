@@ -13,8 +13,8 @@ from pawtalk_manager.relay_capacity_installed_identity import InstalledCapacityH
 from pawtalk_manager.relay_capacity_installed_observer import installed_closed_observer_factory
 from pawtalk_manager.relay_capacity_schema_journal import CapacitySchemaJournal, SCHEMA_DDL_DIGEST
 from pawtalk_manager.relay_capacity_store import CapacityQuarantined, CapacityUnavailable
-from pawtalk_manager.relay_capacity_wire import (CapacityWireError, SCHEMA_REQUEST_DOMAIN,
-                                                 _signed, neutral_runtime_ids)
+from pawtalk_manager.relay_capacity_wire import (CapacityWireError, REQUEST_DOMAIN, SCHEMA_REQUEST_DOMAIN,
+                                                 _EMPTY, _signed, neutral_runtime_ids)
 
 
 PROJECT = 'pawtalk-' + 'a' * 12
@@ -105,12 +105,20 @@ class InstalledCapacityIdentityTest(unittest.TestCase):
         def signed(kind, state, nonce, **changes):
             return _signed(dict(base, kind=kind, state=state,
                                 requestNonce=nonce, **changes), key, SCHEMA_REQUEST_DOMAIN)
+        def challenge(nonce):
+            return wire.exchange(_signed({'wireVersion': '1', 'kind': 'OBSERVE_CHALLENGE',
+                'runtimeInstanceID': runtime_id, 'requestNonce': nonce,
+                'sessionNonce': session, 'state': 'NONE', **_EMPTY}, key, REQUEST_DOMAIN), Process.peer)
+        with self.assertRaises(CapacityWireError):
+            challenge('a' * 64)
         with self.assertRaises(CapacityUnavailable):
             wire.exchange(signed('SCHEMA_PREPARE', 'ABSENT', '9' * 64,
                                  fDigest='a' * 64), Process.peer)
         prepared = wire.exchange(signed('SCHEMA_PREPARE', 'ABSENT', 'b' * 64), Process.peer)
         self.assertEqual(prepared['kind'], 'SCHEMA_PREPARED')
         self.assertEqual(len(CapacitySchemaJournal(self.control, PROJECT, identity).read()), 1)
+        with self.assertRaises(CapacityWireError):
+            challenge('c' * 64)
         with self.assertRaises(CapacityWireError):
             wire.exchange(signed('SCHEMA_PREPARE', 'ABSENT', 'b' * 64), Process.peer)
         with self.assertRaises(CapacityQuarantined):
@@ -119,6 +127,7 @@ class InstalledCapacityIdentityTest(unittest.TestCase):
                                          preparedDigest=prepared['recordDigest']), Process.peer)
         self.assertEqual(confirmed['kind'], 'SCHEMA_CONFIRMED')
         self.assertEqual(len(CapacitySchemaJournal(self.control, PROJECT, identity).read()), 2)
+        self.assertEqual(challenge('e' * 64)['kind'], 'CHALLENGE')
         self.assertFalse(wire.authorize_open({}))
 
     def test_missing_or_foreign_installed_state_never_creates_identity(self):
