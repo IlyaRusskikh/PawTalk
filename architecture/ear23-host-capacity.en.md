@@ -20,6 +20,8 @@ Recovery must preserve or advance the highest confirmed revision. A previous set
 
 The Linux Host wire uses the existing local Unix request/response transport. Windows uses its protected local pipe and a Host authorization path; ordinary pause/resume alone is not a complete drain/reopen protocol. Both platforms must enforce the same command ordering, runtime identity and acknowledgment semantics.
 
+The Linux neutral wire now delivers a pending command only to the exact runtime session nonce, including when a second session presents the same runtime ID. The capacity-managed Server owner rejects a legacy genesis argument; first-generation broker storage still needs its separate witnessed provisioner. These guards do not create a Host policy or authorize production OPEN.
+
 ## Compatibility and qualification
 
 Migration has two stages: first install and qualify the bridge with independent startup gates and a Community-only mode; then create the first production capacity revision. Arbitrary old Manager/Server pairs cannot be assumed to recognize a future marker. An incompatible binary may run Community-only only if its launcher demonstrably isolates all Relay authority and prevents legacy bootstrap. Otherwise that downgrade is refused.
