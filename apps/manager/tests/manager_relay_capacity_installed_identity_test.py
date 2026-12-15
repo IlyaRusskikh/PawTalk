@@ -105,7 +105,8 @@ class InstalledCapacityIdentityTest(unittest.TestCase):
     def test_surviving_capacity_artifacts_block_new_identity(self):
         cases = ((self.control, 'relay-capacity-policy.journal'),
                  (self.control.parent / 'pawtalk-relay-capacity-witness', 'relay-capacity-witness.journal'),
-                 (self.control.parent, 'pawtalk-relay-capacity-command'))
+                 (self.control.parent, 'pawtalk-relay-capacity-command'),
+                 (self.control.parent, 'pawtalk-relay-capacity-schema'))
         for root, name in cases:
             with self.subTest(name=name):
                 root.mkdir(mode=0o700, exist_ok=True)
@@ -118,7 +119,8 @@ class InstalledCapacityIdentityTest(unittest.TestCase):
                     root.rmdir()
 
     def test_empty_or_dangling_independent_root_blocks_new_identity(self):
-        for name in ('pawtalk-relay-capacity-witness', 'pawtalk-relay-capacity-command'):
+        for name in ('pawtalk-relay-capacity-witness', 'pawtalk-relay-capacity-command',
+                     'pawtalk-relay-capacity-schema'):
             with self.subTest(root=name):
                 root = self.control.parent / name
                 root.mkdir(mode=0o700)

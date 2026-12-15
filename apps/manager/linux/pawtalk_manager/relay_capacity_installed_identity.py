@@ -10,7 +10,7 @@ from .config import lock
 from .controller import RelayRecoveryAuthority
 from .release import read_relay_installation, read_relay_recovery_floor
 from .relay_capacity_command_journal import canonical_command_root
-from .relay_capacity_identity import CapacityHostIdentity
+from .relay_capacity_identity import CapacityHostIdentity, canonical_schema_root
 from .relay_capacity_store import CapacityUnavailable, _root
 from .relay_capacity_records import hex_id
 
@@ -80,10 +80,12 @@ class InstalledCapacityHostIdentity(CapacityHostIdentity):
             # installation, even if no witness record was written yet.
             witness_root = control.parent / 'pawtalk-relay-capacity-witness'
             command_root = canonical_command_root(control)
+            schema_root = canonical_schema_root(control)
             if (any((control / name).exists() or (control / name).is_symlink()
                     for name in _CAPACITY_FILES)
                     or witness_root.exists() or witness_root.is_symlink()
-                    or command_root.exists() or command_root.is_symlink()):
+                    or command_root.exists() or command_root.is_symlink()
+                    or schema_root.exists() or schema_root.is_symlink()):
                 raise CapacityUnavailable('Existing capacity evidence forbids a new Host identity')
             CapacityHostIdentity.initialize(control, project)
             return cls(control)

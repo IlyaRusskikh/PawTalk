@@ -164,7 +164,8 @@ def has_relay_capacity_evidence(directory):
     local = ('relay-capacity.key', 'relay-capacity-policy.journal',
              'relay-capacity-head.journal', 'relay-capacity-authority-anchor.journal')
     independent = ('pawtalk-relay-capacity-witness',
-                   'pawtalk-relay-capacity-command', 'pawtalk-host-identity')
+                   'pawtalk-relay-capacity-command', 'pawtalk-relay-capacity-schema',
+                   'pawtalk-host-identity')
     paths = [directory / name for name in local]
     # Initializing each independent root precedes its first file. A crash in
     # that gap is already an incomplete migration, not a fresh installation.

@@ -126,7 +126,7 @@ class RecoveryFloorTests(unittest.TestCase):
                         path.parent.rmdir()
             self.assertFalse(recovery.has_relay_capacity_evidence(self.control))
         for name in ('pawtalk-relay-capacity-witness', 'pawtalk-relay-capacity-command',
-                     'pawtalk-host-identity'):
+                     'pawtalk-relay-capacity-schema', 'pawtalk-host-identity'):
             with self.subTest(empty_root=name):
                 root = self.control.parent / name
                 root.mkdir()

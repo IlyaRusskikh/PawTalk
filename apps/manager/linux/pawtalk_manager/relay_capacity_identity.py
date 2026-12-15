@@ -6,24 +6,32 @@ or key rotation is permitted when the record is missing or damaged.
 """
 
 from pathlib import Path
+import os
 import re
 import secrets
 
 from .platforms import sync_directory
 from .relay_capacity_records import (CapacityRecordError, canonical_bytes,
-                                     decode_canonical, digest, hex_id)
-from .relay_capacity_store import CapacityUnavailable, _create_file, _read_file, _require_linux, _root
+                                     decode_canonical, digest, hex_id, key_bytes)
+from .relay_capacity_store import CapacityUnavailable, _create_file, _open_file, _read_file, _require_linux, _root
 
 
 IDENTITY_DOMAIN = 'pawtalk/relay-capacity/host-identity/v1'
 IDENTITY_FIELDS = {'schemaVersion', 'project', 'hostAuthorityID', 'authorityEpoch', 'recordDigest'}
 IDENTITY_ROOT_NAME = 'pawtalk-host-identity'
 IDENTITY_FILE = 'relay-capacity-identity.json'
+SCHEMA_ROOT_NAME = 'pawtalk-relay-capacity-schema'
+SCHEMA_KEY = 'relay-capacity-schema.key'
+SCHEMA_JOURNAL = 'relay-capacity-schema.journal'
 
 
 def canonical_identity_root(control_root):
     control = Path(control_root).absolute()
     return control.parent / IDENTITY_ROOT_NAME
+
+
+def canonical_schema_root(control_root):
+    return Path(control_root).absolute().parent / SCHEMA_ROOT_NAME
 
 
 class CapacityHostIdentity:
@@ -42,6 +50,13 @@ class CapacityHostIdentity:
         payload = canonical_bytes({name: record[name] for name in record if name != 'recordDigest'})
         if record['recordDigest'] != digest(IDENTITY_DOMAIN, payload):
             raise CapacityUnavailable('Host identity record is corrupt')
+        # This root is created with the identity, before it can ever authorize
+        # a schema transition. Its later absence is a partial wipe, not a
+        # fresh chance to create S/C after restoring an older Server volume.
+        schema_root = _root(canonical_schema_root(self.control_root))
+        key_bytes(_read_file(schema_root / SCHEMA_KEY, 32))
+        descriptor = _open_file(schema_root / SCHEMA_JOURNAL, os.O_RDONLY)
+        os.close(descriptor)
         self.record = record
 
     @classmethod
@@ -54,7 +69,8 @@ class CapacityHostIdentity:
         capacity_names = ('relay-capacity.key', 'relay-capacity-policy.journal',
                           'relay-capacity-head.journal', 'relay-capacity-authority-anchor.journal')
         independent_roots = (control.parent / 'pawtalk-relay-capacity-witness',
-                             control.parent / 'pawtalk-relay-capacity-command')
+                             control.parent / 'pawtalk-relay-capacity-command',
+                             canonical_schema_root(control))
         if (any((control / name).exists() or (control / name).is_symlink() for name in capacity_names)
                 or any(root.exists() or root.is_symlink() for root in independent_roots)):
             if not callable(verified_migration) or verified_migration() is not True:
@@ -70,6 +86,12 @@ class CapacityHostIdentity:
         payload = canonical_bytes(record)
         record['recordDigest'] = digest(IDENTITY_DOMAIN, payload)
         _create_file(root / IDENTITY_FILE, canonical_bytes(record))
+        schema_root = canonical_schema_root(control)
+        schema_root.mkdir(mode=0o700)
+        sync_directory(schema_root.parent)
+        _root(schema_root)
+        _create_file(schema_root / SCHEMA_KEY, secrets.token_bytes(32))
+        _create_file(schema_root / SCHEMA_JOURNAL, b'')
         return cls(control, project)
 
     def current(self):

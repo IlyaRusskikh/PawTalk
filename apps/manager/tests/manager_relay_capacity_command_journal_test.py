@@ -92,8 +92,18 @@ class CapacityCommandJournalTest(unittest.TestCase):
             with self.assertRaises(CapacityUnavailable):
                 CapacityHostIdentity(control, PROJECT)
 
+    def test_missing_schema_witness_never_recreates_identity(self):
+        schema_root = self.control.parent / 'pawtalk-relay-capacity-schema'
+        self.assertTrue((schema_root / 'relay-capacity-schema.journal').exists())
+        (schema_root / 'relay-capacity-schema.journal').unlink()
+        with self.assertRaises(CapacityUnavailable):
+            self.identity.current()
+        with self.assertRaises(CapacityUnavailable):
+            CapacityHostIdentity.initialize(self.control, PROJECT)
+
     def test_independent_capacity_root_requires_verified_identity_migration(self):
-        for name in ('pawtalk-relay-capacity-witness', 'pawtalk-relay-capacity-command'):
+        for name in ('pawtalk-relay-capacity-witness', 'pawtalk-relay-capacity-command',
+                     'pawtalk-relay-capacity-schema'):
             with self.subTest(root=name), TemporaryDirectory() as temporary:
                 control = Path(temporary) / 'pawtalk-manager'
                 control.mkdir(mode=0o700)
