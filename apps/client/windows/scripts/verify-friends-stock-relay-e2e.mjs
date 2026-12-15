@@ -59,8 +59,6 @@ public static class PawInstalledDialog {
   [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window, out uint process);
   [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr window, StringBuilder name, int capacity);
   [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr window);
-  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr window);
-  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
   public static IntPtr Find(int target) {
     IntPtr result = IntPtr.Zero;
     EnumWindows((window, state) => {
@@ -84,16 +82,29 @@ do {
   Start-Sleep -Milliseconds 100
 } while ([DateTime]::UtcNow -lt $deadline)
 if ($dialog -eq [IntPtr]::Zero) { throw 'Installed confirmation dialog not found' }
-$shell = New-Object -ComObject WScript.Shell
-$focusDeadline = [DateTime]::UtcNow.AddSeconds(3)
-do {
-  [void]$shell.AppActivate(${pid})
-  [void][PawInstalledDialog]::SetForegroundWindow($dialog)
-  if ([PawInstalledDialog]::GetForegroundWindow() -eq $dialog) { break }
-  Start-Sleep -Milliseconds 100
-} while ([DateTime]::UtcNow -lt $focusDeadline)
-if ([PawInstalledDialog]::GetForegroundWindow() -ne $dialog) { throw 'Installed confirmation dialog did not gain focus' }
-$shell.SendKeys('{TAB}{ENTER}')
+# Invoke only the affirmative control on the exact native dialog owned by this
+# installed Client. Foreground activation is restricted by Windows and is not
+# required for a UI Automation invocation; the app still validates its own
+# protected operation before and after the native confirmation.
+Add-Type -AssemblyName UIAutomationClient
+Add-Type -AssemblyName UIAutomationTypes
+$root = [System.Windows.Automation.AutomationElement]::FromHandle($dialog)
+$condition = [System.Windows.Automation.PropertyCondition]::new(
+  [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+  [System.Windows.Automation.ControlType]::Button)
+$found = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $condition)
+$buttons = @()
+for ($i = 0; $i -lt $found.Count; $i++) {
+  $button = $found[$i]
+  if ($button.Current.ClassName -eq 'Button' -and $button.Current.IsEnabled) { $buttons += $button }
+}
+$cancel = @($buttons | Where-Object { $_.Current.Name -in @('Отмена', 'Cancel') })
+$approve = @($buttons | Where-Object { $_.Current.Name -notin @('Отмена', 'Cancel') })
+if ($buttons.Count -ne 2 -or $cancel.Count -ne 1 -or $approve.Count -ne 1) {
+  throw ('Installed confirmation controls ambiguous: ' + (($buttons | ForEach-Object { $_.Current.Name }) -join ', '))
+}
+$pattern = $approve[0].GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
+$pattern.Invoke()
 $deadline = [DateTime]::UtcNow.AddSeconds(3)
 do {
   if ([PawInstalledDialog]::Find(${pid}) -eq [IntPtr]::Zero) { exit 0 }
