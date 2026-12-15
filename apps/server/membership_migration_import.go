@@ -59,8 +59,11 @@ type migrationImportReceipt struct {
 }
 
 func openMigrationImportDatabase(path string) (*sql.DB, error) {
+	// This connection also serves the protected API 3 runtime. Rollback
+	// journaling with EXTRA preserves the durability floor needed by Relay
+	// authority writes without changing the existing journal format.
 	return openExistingMembershipDatabase(path, url.Values{
-		"mode": {"rw"}, "_pragma": {"foreign_keys(1)", "busy_timeout(5000)"}, "_txlock": {"immediate"},
+		"mode": {"rw"}, "_pragma": {"foreign_keys(1)", "busy_timeout(5000)", "synchronous(3)"}, "_txlock": {"immediate"},
 	})
 }
 

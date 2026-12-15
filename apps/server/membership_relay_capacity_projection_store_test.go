@@ -26,6 +26,29 @@ func (s *membershipStore) createRelayCapacityProjectionTable(ctx context.Context
 	return nil
 }
 
+func TestProtectedRuntimeWriterOpensWithDurableSQLiteMode(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "standalone.sqlite")
+	if err := initializeProtectedStandalone(path); err != nil {
+		t.Fatal(err)
+	}
+	db, err := openMigrationImportDatabase(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var mode string
+	var synchronous int
+	if err := db.QueryRowContext(t.Context(), "PRAGMA journal_mode").Scan(&mode); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRowContext(t.Context(), "PRAGMA synchronous").Scan(&synchronous); err != nil {
+		t.Fatal(err)
+	}
+	if mode != "delete" || synchronous != 3 || !relayCapacityProjectionSQLiteReady(t.Context(), db) {
+		t.Fatalf("protected runtime writer opened without durable SQLite mode: %s/%d", mode, synchronous)
+	}
+}
+
 func TestRelayCapacitySchemaGenesisRequiresExactCurrentF(t *testing.T) {
 	fixture := newProtectedRelayEnrollmentTestFixture(t)
 	store := fixture.runtime.store

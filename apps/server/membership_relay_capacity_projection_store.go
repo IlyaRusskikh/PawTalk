@@ -11,9 +11,10 @@ import (
 	"pawtalk/server/internal/relaypolicy"
 )
 
-// This isolated EAR-23 SQLite ledger has no startup or Relay-admission caller.
-// Its input must later come from authenticated Host attestation and a qualified
-// command. It never receives the Host record MAC key. SQLite cannot detect a
+// This Relay capacity SQLite ledger has no Relay-admission caller yet.
+// First schema creation requires an authenticated Host intent and exact F;
+// S/C input still requires a qualified command. It never receives the Host
+// record MAC key. SQLite cannot detect a
 // rollback of its own complete file; the independent Host witness is required.
 var errRelayCapacityProjection = errors.New("unqualified Relay capacity projection")
 var errRelayCapacityProjectionAlreadyCommitted = errors.New("Relay capacity command already committed; refresh Host qualification")

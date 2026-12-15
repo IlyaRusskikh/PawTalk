@@ -124,3 +124,23 @@ func (client *relayCapacityNeutralClient) confirmSchema(ctx context.Context,
 	_, err = client.exchangeSchema(ctx, "SCHEMA_CONFIRM", f, permit.operation, permit.prepared)
 	return err
 }
+
+// ensureInitialSchema is used only after the installed Host has pinned this
+// Server process. A missing table is not treated as virgin: the independent
+// Host journal must grant one exact first intent before the writer may create
+// the empty table. Existing tables are left untouched for normal observation.
+func (client *relayCapacityNeutralClient) ensureInitialSchema(ctx context.Context,
+	store *membershipStore, scope relaypolicy.FriendCodeScope) error {
+	_, state, err := store.readRelayCapacitySchemaStateWithFullF(ctx, scope)
+	if err != nil || state != relayCapacitySchemaAbsent {
+		return err
+	}
+	permit, err := client.prepareSchema(ctx, store, scope)
+	if err != nil {
+		return err
+	}
+	if err := store.consumeSchemaPermit(ctx, permit); err != nil {
+		return err
+	}
+	return client.confirmSchema(ctx, store, permit)
+}

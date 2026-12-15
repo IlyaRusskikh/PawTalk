@@ -71,9 +71,9 @@ const (
 // Ordinary Community startup reports a fresh F/S/C to the pinned Host process
 // while the Relay remains closed. This is a prerequisite for Host decisions,
 // never a substitute for the independently qualified owner/policy/broker.
-// First installation requires a separate Host-witnessed schema-only migration:
-// the Host must attest the exact live F and virgin/legacy lineage before the
-// empty projection table may be created. Absence of the table proves nothing.
+// First installation uses a separate Host-witnessed schema-only migration:
+// the Host attests exact live F and virgin/legacy lineage before the empty
+// projection table is created. Absence of the table proves nothing.
 func startStandaloneRelayCapacityObservation(ctx context.Context, store *membershipStore) func() {
 	binding, _, present, err := configuredStandaloneRelayIdentity()
 	if !present {
@@ -95,7 +95,10 @@ func startStandaloneRelayCapacityObservation(ctx context.Context, store *members
 			}
 			client, err := loadComposeRelayCapacityNeutralClient(binding)
 			if err == nil {
-				err = client.observeCurrent(watchCtx, store, scope)
+				err = client.ensureInitialSchema(watchCtx, store, scope)
+				if err == nil {
+					err = client.observeCurrent(watchCtx, store, scope)
+				}
 				clear(client.key[:])
 			}
 			if err != nil && available && watchCtx.Err() == nil {
