@@ -60,6 +60,27 @@ class RelaySupervisorCommandTests(unittest.TestCase):
             with self.subTest(invalid=invalid), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 cli.arguments(invalid)
 
+    def test_capacity_identity_uses_one_pinned_active_supervisor_without_restarting_community(self):
+        stack, atomic, run = self.host_operations()
+        runtime = 'd' * 32
+        output = io.StringIO()
+        with (stack, redirect_stdout(output),
+              patch.object(cli, '_registered_relay_unit'),
+              patch.object(cli, '_relay_supervisor_state', return_value='active'),
+              patch.object(cli, '_relay_supervisor_main_pid', return_value=1234),
+              patch.object(relay_checkpoint_operator, 'observe_relay_checkpoint_operator', return_value=runtime) as observe,
+              patch.object(relay_checkpoint_operator, 'request_relay_capacity_identity',
+                           return_value={'status': 'created'}) as create):
+            self.assertEqual(cli.relay_authority_command(self.controller,
+                             self.arguments('capacity-identity', '--yes')), 0)
+        self.assertEqual(json.loads(output.getvalue()), {'status': 'created'})
+        observe.assert_called_once_with(cli._RELAY_SUPERVISOR_RUNTIME, 1234)
+        create.assert_called_once_with(cli._RELAY_SUPERVISOR_RUNTIME, 1234, runtime)
+        atomic.assert_not_called()
+        run.assert_not_called()
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            self.arguments('capacity-identity')
+
     def host_operations(self, *, platform='linux', admin=True):
         stack = ExitStack()
         self.addCleanup(stack.close)

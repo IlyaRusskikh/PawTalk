@@ -32,6 +32,7 @@ _OPERATIONS = b'pawtalk-relay-operations-v1'
 _GRANT_INVENTORY = b'pawtalk-relay-grant-inventory-v1:'
 _INTAKE_CONTROL = b'pawtalk-relay-intake-v1:'
 _OPERATOR_ASSIGNMENT = b'pawtalk-relay-operator-assignment-v1:'
+_CAPACITY_IDENTITY = b'pawtalk-relay-capacity-identity-v1:'
 _OPERATOR_INTENT_LIMIT = 512
 _MAX_RESPONSE = 256
 _MAX_RUNTIME_STATUS = 4096
@@ -279,6 +280,23 @@ def request_relay_checkpoint(runtime_root, supervisor_pid, *, expected_runtime=N
     return response
 
 
+def request_relay_capacity_identity(runtime_root, supervisor_pid, expected_runtime):
+    """Ask the pinned root supervisor for one explicit, live-F identity creation."""
+    if not valid_checkpoint_id(expected_runtime):
+        raise ValueError('Exact Relay runtime is required')
+    with _operator_channel(runtime_root, supervisor_pid) as channel:
+        channel.sendall(_CAPACITY_IDENTITY + expected_runtime.encode('ascii'))
+        channel.settimeout(5)
+        data, _, flags, _ = channel.recvmsg(_MAX_RESPONSE)
+    if not data or flags & socket.MSG_TRUNC:
+        raise ValueError('Capacity identity outcome was not confirmed')
+    response = json.loads(data)
+    if type(response) is not dict or response.keys() != {'status'} or response['status'] not in (
+            'created', 'unavailable', 'runtime-changed'):
+        raise ValueError('Invalid capacity identity outcome')
+    return response
+
+
 class RelayCheckpointOperator:
     def __init__(self, controller, runtime_root):
         self.controller = controller
@@ -420,6 +438,24 @@ class RelayCheckpointOperator:
                                     result = self._observe(status_listener, process, binding, secret, state_binding,
                                                            cancellation, operator_intent=intent)
                                 channel.sendall(json.dumps(result, separators=(',', ':')).encode('ascii'))
+                                continue
+                            if request.startswith(_CAPACITY_IDENTITY):
+                                runtime_id = request[len(_CAPACITY_IDENTITY):]
+                                if not valid_checkpoint_id(runtime_id.decode('ascii')):
+                                    continue
+                                if runtime_id != current:
+                                    result = 'runtime-changed'
+                                elif cancellation.is_set():
+                                    result = 'unavailable'
+                                else:
+                                    try:
+                                        process.require_live()
+                                        self.controller.initialize_installed_capacity_identity_from_live_f()
+                                        process.require_live()
+                                        result = 'created'
+                                    except (OSError, ValueError):
+                                        result = 'unavailable'
+                                channel.sendall(json.dumps({'status': result}, separators=(',', ':')).encode('ascii'))
                                 continue
                             if request != _REQUEST:
                                 action, _, runtime_id = request.partition(b':')

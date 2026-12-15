@@ -2391,6 +2391,17 @@ def relay_authority_command(controller, args):
         result = request_relay_checkpoint(_RELAY_SUPERVISOR_RUNTIME, _relay_supervisor_main_pid(), **expected)
         print(json.dumps(result))
         return 0 if result['status'] == 'published' else 1
+    if args.action == 'capacity-identity':
+        from .relay_checkpoint_operator import observe_relay_checkpoint_operator, request_relay_capacity_identity
+        if not args.yes or _relay_supervisor_state() != 'active':
+            raise ValueError('First capacity identity requires confirmation and an active supervisor')
+        pid = _relay_supervisor_main_pid()
+        runtime = args.runtime_id or observe_relay_checkpoint_operator(_RELAY_SUPERVISOR_RUNTIME, pid)
+        result = request_relay_capacity_identity(_RELAY_SUPERVISOR_RUNTIME, pid, runtime)
+        if _relay_supervisor_main_pid() != pid:
+            result = {'status': 'runtime-changed'}
+        print(json.dumps(result))
+        return 0 if result['status'] == 'created' else 1
     if args.action == 'stop':
         run(['systemctl', 'stop', _RELAY_SUPERVISOR_SERVICE])
         return 0
@@ -2511,6 +2522,10 @@ def arguments(argv):
     checkpoint = relay_action.add_parser('checkpoint-room', help='Stop the current Server and publish a paired recovery archive')
     checkpoint.add_argument('--yes', action='store_true', required=True, help='confirm stopping Community and Relay')
     checkpoint.add_argument('--runtime-id', help='require this exact observed supervisor runtime')
+    capacity_identity = relay_action.add_parser('capacity-identity',
+                                                help='Create first Host capacity identity from a live Server F witness')
+    capacity_identity.add_argument('--runtime-id', help='optionally require this exact observed supervisor runtime')
+    capacity_identity.add_argument('--yes', action='store_true', required=True)
     relay_action.add_parser('archive-status', help='Read current checkpoint and recovery publication options')
     publish_checkpoint = relay_action.add_parser('publish-room-checkpoint', help='Finish publication for an already retired writer')
     publish_checkpoint.add_argument('--checkpoint', required=True)

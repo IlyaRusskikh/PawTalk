@@ -20,12 +20,51 @@ from pawtalk_manager.config import lock
 from pawtalk_manager.relay_operations import read_relay_operations, record_relay_operations
 from pawtalk_manager.relay_checkpoint_operator import (
     RelayCheckpointOperator, observe_relay_checkpoint_operator, observe_relay_grant_inventory, request_relay_checkpoint,
+    request_relay_capacity_identity,
 )
 
 
 @unittest.skipUnless(sys.platform == 'linux' and os.geteuid() == 0 and os.getegid() == 0,
                      'Requires a private Linux root fixture')
 class LinuxRelayCheckpointOperatorTest(unittest.TestCase):
+    def test_capacity_identity_requires_exact_root_supervisor_runtime_and_one_live_operation(self):
+        with tempfile.TemporaryDirectory() as runtime:
+            root = Path(runtime)
+            created = []
+
+            def create_identity():
+                if created:
+                    raise ValueError('First identity already exists')
+                created.append(True)
+
+            controller = SimpleNamespace(directory=root,
+                                         initialize_installed_capacity_identity_from_live_f=create_identity)
+            operator = RelayCheckpointOperator(controller, root)
+            cancellation = Event()
+            binding = {'runtimeId': 'b' * 32}
+            process = SimpleNamespace(require_live=lambda: None)
+            with (patch.object(operator, '_capture') as capture,
+                  ThreadPoolExecutor(max_workers=1) as worker):
+                running = worker.submit(operator.serve, object(), process, binding, b'', '', cancellation)
+                try:
+                    operator.require_ready()
+                    with self.assertRaisesRegex(ValueError, 'registered supervisor'):
+                        request_relay_capacity_identity(root, os.getpid() + 1, binding['runtimeId'])
+                    with self.assertRaisesRegex(ValueError, 'Exact Relay runtime'):
+                        request_relay_capacity_identity(root, os.getpid(), 'invalid')
+                    self.assertEqual(request_relay_capacity_identity(root, os.getpid(), 'c' * 32),
+                                     {'status': 'runtime-changed'})
+                    self.assertEqual(created, [])
+                    self.assertEqual(request_relay_capacity_identity(root, os.getpid(), binding['runtimeId']),
+                                     {'status': 'created'})
+                    self.assertEqual(request_relay_capacity_identity(root, os.getpid(), binding['runtimeId']),
+                                     {'status': 'unavailable'})
+                    self.assertEqual(created, [True])
+                    capture.assert_not_called()
+                finally:
+                    cancellation.set()
+                    running.result(timeout=3)
+
     def test_inventory_uses_only_the_pinned_root_operator_and_forwards_cursor(self):
         with tempfile.TemporaryDirectory() as runtime:
             root = Path(runtime)
