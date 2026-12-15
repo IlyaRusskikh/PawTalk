@@ -88,6 +88,14 @@ func TestStockInstalledFriendsRelayWindows(t *testing.T) {
 	fixture := newProtectedRelayEnrollmentTestFixture(t)
 	fixture.advance = 0
 	gate, community := fixture.gate, fixture.runtime
+	// This two-client installed run opens several short-lived mailbox sessions.
+	// Use the ordinary owner budget and a running clock; the enrollment unit
+	// fixture's two active slots and frozen clock would retain every session.
+	gate.runtime.limits = relaySessionLimits{MaxPending: 16, MaxActive: 64,
+		ChallengeTTL: 10 * time.Second, SessionTTL: 30 * time.Second}
+	gate.runtime.clock = time.Now
+	gate.clock = time.Now
+	community.store.now = time.Now
 	const ordinaryScopes = relayRequestSubmit | relayRequestReceive | relayDirectSend | relayDirectReceive
 	gate.runtime.authorizeSelected = relayLedgerSessionAuthority(ordinaryScopes)
 	policy := testRelayAdmissionPolicy(relaypolicy.Capacity{TotalProfiles: 4, ReservedMembers: 2})
@@ -136,7 +144,7 @@ func TestStockInstalledFriendsRelayWindows(t *testing.T) {
 		"relayId": fixture.scope.RelayID, "generationId": fixture.scope.GenerationID,
 		"credentials": map[string]string{"root": hex.EncodeToString(fixture.communityKey.root.Seed()),
 			"device": hex.EncodeToString(fixture.communityKey.device.Seed())},
-		"installed":  installed, "profiles": []string{first, second},
+		"installed": installed, "profiles": []string{first, second},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -146,7 +154,11 @@ func TestStockInstalledFriendsRelayWindows(t *testing.T) {
 	command.Stdin = bytes.NewReader(input)
 	output, err := command.CombinedOutput()
 	if err != nil || !bytes.Contains(output, []byte("FRIENDS_STOCK_INSTALLED_RELAY_E2E_PASS")) {
-		t.Fatalf("installed stock Friends Relay E2E failed: %v\n%s", err, output)
+		gate.runtime.mu.Lock()
+		active, pending := len(gate.runtime.active), len(gate.runtime.pending)
+		gate.runtime.mu.Unlock()
+		t.Fatalf("installed stock Friends Relay E2E failed: %v (active sessions %d/%d, pending %d/%d)\n%s",
+			err, active, gate.runtime.limits.MaxActive, pending, gate.runtime.limits.MaxPending, output)
 	}
 	t.Log(strings.TrimSpace(string(output)))
 }
