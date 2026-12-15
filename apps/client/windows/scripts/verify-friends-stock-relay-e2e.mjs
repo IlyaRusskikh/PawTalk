@@ -252,6 +252,8 @@ class InstalledClient {
       '--remote-debugging-address=127.0.0.1', '--remote-debugging-port=0',
       `--user-data-dir=${this.profile}`,
     ], { cwd: input.installed, env, stdio: ['ignore', 'ignore', 'pipe'] });
+    assert.ok(Number.isInteger(this.child.pid) && this.child.pid > 0, 'Installed Client Main PID is unavailable');
+    this.mainPid = this.child.pid;
     this.child.stderr.on('data', bytes => {
       this.stderr = (this.stderr + bytes.toString()).slice(-16384);
       const match = this.stderr.match(/DevTools listening on ws:\/\/127\.0\.0\.1:(\d+)\/devtools\/browser\//u);
@@ -308,10 +310,22 @@ class InstalledClient {
     });
     try {
       const reply = await new Promise((resolve, reject) => {
-        const timer = setTimeout(() => reject(new Error('Installed Main inspector timed out')), 20_000);
+        let settled = false;
+        const fail = reason => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          reject(new Error(`Installed Main inspector ${reason} during ${this.phase}; ` +
+            `client exited=${this.child?.exitCode !== null}; signal=${this.child?.signalCode ?? 'none'}`));
+        };
+        const timer = setTimeout(() => fail('timed out'), 20_000);
+        socket.addEventListener('error', () => fail('socket error'), { once: true });
+        socket.addEventListener('close', () => fail('socket closed'), { once: true });
         socket.addEventListener('message', event => {
           const value = JSON.parse(event.data);
           if (value.id !== 1) return;
+          if (settled) return;
+          settled = true;
           clearTimeout(timer);
           if (value.error || value.result?.exceptionDetails) reject(new Error(JSON.stringify(value.error ?? value.result.exceptionDetails)));
           else resolve(value.result.result.value);
@@ -322,8 +336,8 @@ class InstalledClient {
       return reply;
     } finally { socket.close(); }
   }
-  async focus() {
-    this.phase = 'foreground';
+  async focus(operation = 'unknown') {
+    this.phase = `foreground:${operation}`;
     // Repeated read-only polling must not restore the already active window:
     // restore/show can revoke and restart protected workers on every sample.
     let stable = 0;
@@ -351,8 +365,8 @@ class InstalledClient {
     assert.equal(installedWindow.visible, true, 'Installed Client window remained hidden');
     assert.equal(installedWindow.minimized, false, 'Installed Client window remained minimized');
     assert.ok(Number.isInteger(installedWindow.pid) && installedWindow.pid > 0);
+    assert.equal(installedWindow.pid, this.mainPid, 'Installed Client Main PID changed');
     assert.match(installedWindow.handle, /^[1-9][0-9]*$/u);
-    this.mainPid = installedWindow.pid;
     try { await requireInstalledMainForeground({
       bringToFront: () => this.rpc('Page.bringToFront'),
       focusDocument: () => this.evaluate('window.focus()'),
@@ -399,12 +413,12 @@ public static class PawInstalledForeground {
     }
   }
   async call(name, ...args) {
-    await this.focus();
+    await this.focus(name);
     this.phase = `call:${name}`;
     return this.evaluate(`window.desktop[${JSON.stringify(name)}](...${JSON.stringify(args)})`);
   }
   async callWithConfirmation(name, ...args) {
-    await this.focus();
+    await this.focus(name);
     this.phase = `confirmation-start:${name}`;
     await this.evaluate(`window.__stockRelayConfirmation = window.desktop[${JSON.stringify(name)}](...${JSON.stringify(args)}); true`);
     approveModal(this.mainPid);
