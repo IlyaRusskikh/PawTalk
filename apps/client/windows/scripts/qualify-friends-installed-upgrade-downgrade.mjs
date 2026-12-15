@@ -188,9 +188,11 @@ async function launch(packageDir, profile, action, id, direct) {
   { cwd: packageDir, env, windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] });
   let stderr = '';
   let mainEndpoint;
+  let browserEndpoint;
   child.stderr.on('data', bytes => {
     const combined = stderr + bytes.toString();
     mainEndpoint ??= combined.match(/Debugger listening on (ws:\/\/127\.0\.0\.1:\d+\/[a-f0-9-]+)/)?.[1];
+    browserEndpoint ??= combined.match(/DevTools listening on (ws:\/\/127\.0\.0\.1:\d+\/devtools\/browser\/[a-f0-9-]+)\r?\n/)?.[1];
     stderr = combined.slice(-4096);
   });
   let page;
@@ -255,7 +257,12 @@ async function launch(packageDir, profile, action, id, direct) {
     while (Date.now() < deadline) {
       if (child.exitCode !== null) throw new Error(`Installed client exited: ${stderr}`);
       try {
-        const [port] = (await readFile(path.join(profile, 'DevToolsActivePort'), 'utf8')).split(/\r?\n/);
+        // Chromium can start its debugging listener even when Windows denies
+        // writing DevToolsActivePort in a profile reused after reinstall.
+        // Use only the endpoint printed by this exact process, never a stale
+        // profile file left by the preceding installed version.
+        if (!browserEndpoint) throw new Error('Waiting for this browser endpoint');
+        const port = new URL(browserEndpoint).port;
         const response = await fetch(`http://127.0.0.1:${Number(port)}/json/list`,
           { signal: AbortSignal.timeout(1500) });
         page = (await response.json()).find(item => item.type === 'page' && item.url.startsWith('file:'));
