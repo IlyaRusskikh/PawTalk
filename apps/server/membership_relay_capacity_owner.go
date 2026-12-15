@@ -15,6 +15,7 @@ func copyRelayCapacityOwnerPolicy(base standaloneRelayPolicy) standaloneRelayPol
 	base.friendRequest = copyRelayCapacityOwnerOption(base.friendRequest)
 	if base.friendRequest != nil {
 		base.friendRequest.issuance = copyRelayCapacityOwnerOption(base.friendRequest.issuance)
+		base.friendRequest.limits.DeviceBrokerBudget = copyRelayCapacityOwnerOption(base.friendRequest.limits.DeviceBrokerBudget)
 	}
 	base.attachments = copyRelayCapacityOwnerOption(base.attachments)
 	base.checkpoint = copyRelayCapacityOwnerOption(base.checkpoint)

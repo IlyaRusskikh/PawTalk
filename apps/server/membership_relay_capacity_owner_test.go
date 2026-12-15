@@ -57,9 +57,16 @@ func TestQualifiedCapacityOwnerRequiresIndependentHostBindingAndPinnedBroker(t *
 		t.Fatalf("foreign Server writer accepted: %v", err)
 	}
 	base.queue.DeviceBrokerBudget.MaxBytes = 1
+	base.friendRequest = &relayFriendRequestPolicy{limits: relaypolicy.FriendRequestQueueLimits{
+		DeviceBrokerBudget: &relaypolicy.DeviceMailboxBrokerBudget{MaxRecords: 3, MaxBytes: 96},
+	}}
 	copy := copyRelayCapacityOwnerPolicy(base)
 	base.queue.DeviceBrokerBudget.MaxBytes = 2
+	base.friendRequest.limits.DeviceBrokerBudget.MaxBytes = 192
 	if copy.queue.DeviceBrokerBudget.MaxBytes != 1 {
 		t.Fatal("physical broker budget still aliases caller policy")
+	}
+	if copy.friendRequest.limits.DeviceBrokerBudget.MaxBytes != 96 {
+		t.Fatal("friend request broker budget still aliases caller policy")
 	}
 }
