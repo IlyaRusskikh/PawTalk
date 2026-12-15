@@ -58,7 +58,19 @@ public static class PawInstalledDialog {
   [DllImport("user32.dll")] static extern bool EnumWindows(EnumWindow callback, IntPtr state);
   [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window, out uint process);
   [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr window, StringBuilder name, int capacity);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr window, StringBuilder name, int capacity);
   [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr window);
+  [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr window, uint message, IntPtr wparam, IntPtr lparam);
+  public static string Title(IntPtr window) {
+    var title = new StringBuilder(256);
+    GetWindowText(window, title, title.Capacity);
+    return title.ToString();
+  }
+  public static void ClickSecondCustomButton(IntPtr window) {
+    // Electron 45.2.1 uses TaskDialogIndirect with custom IDs 100 and 101.
+    // The exact two controls and title are checked by the caller first.
+    SendMessage(window, 0x466, new IntPtr(101), IntPtr.Zero);
+  }
   public static IntPtr Find(int target) {
     IntPtr result = IntPtr.Zero;
     EnumWindows((window, state) => {
@@ -82,35 +94,36 @@ do {
   Start-Sleep -Milliseconds 100
 } while ([DateTime]::UtcNow -lt $deadline)
 if ($dialog -eq [IntPtr]::Zero) { throw 'Installed confirmation dialog not found' }
-# Invoke only the affirmative control on the exact native dialog owned by this
-# installed Client. Foreground activation is restricted by Windows and is not
-# required for a UI Automation invocation; the app still validates its own
-# protected operation before and after the native confirmation.
+# Electron's TaskDialogIndirect exposes its custom buttons as DirectUI panes,
+# with no InvokePattern. Identify the exact two controls before sending its
+# documented TDM_CLICK_BUTTON message to the second custom button. The app
+# still validates the protected operation before and after confirmation.
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
 $root = [System.Windows.Automation.AutomationElement]::FromHandle($dialog)
-$condition = [System.Windows.Automation.PropertyCondition]::new(
-  [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
-  [System.Windows.Automation.ControlType]::Button)
-$found = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $condition)
+$found = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants,
+  [System.Windows.Automation.Condition]::TrueCondition)
 $buttons = @()
 for ($i = 0; $i -lt $found.Count; $i++) {
   $button = $found[$i]
-  if ($button.Current.ClassName -eq 'Button' -and $button.Current.IsEnabled) { $buttons += $button }
+  if ($button.Current.ClassName -eq 'CCPushButton' -and
+      $button.Current.ControlType -eq [System.Windows.Automation.ControlType]::Pane -and
+      $button.Current.IsEnabled) { $buttons += $button }
 }
 $cancel = @($buttons | Where-Object { $_.Current.Name -in @('Отмена', 'Cancel') })
 $approve = @($buttons | Where-Object { $_.Current.Name -notin @('Отмена', 'Cancel') })
-if ($buttons.Count -ne 2 -or $cancel.Count -ne 1 -or $approve.Count -ne 1) {
+if ($buttons.Count -ne 2 -or $cancel.Count -ne 1 -or $approve.Count -ne 1 -or
+    [string]::IsNullOrWhiteSpace($approve[0].Current.Name) -or
+    [PawInstalledDialog]::Title($dialog) -cne $approve[0].Current.Name) {
   throw ('Installed confirmation controls ambiguous: ' + (($buttons | ForEach-Object { $_.Current.Name }) -join ', '))
 }
-$pattern = $approve[0].GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
-$pattern.Invoke()
+[PawInstalledDialog]::ClickSecondCustomButton($dialog)
 $deadline = [DateTime]::UtcNow.AddSeconds(3)
 do {
   if ([PawInstalledDialog]::Find(${pid}) -eq [IntPtr]::Zero) { exit 0 }
   Start-Sleep -Milliseconds 100
 } while ([DateTime]::UtcNow -lt $deadline)
-throw 'Installed confirmation dialog remained open after native keyboard approval'
+throw 'Installed confirmation dialog remained open after native button click'
 `;
   const result = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', command],
     { windowsHide: true, encoding: 'utf8', timeout: 20_000 });
