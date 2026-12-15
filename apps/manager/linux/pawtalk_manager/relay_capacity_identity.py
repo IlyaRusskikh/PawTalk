@@ -23,6 +23,7 @@ IDENTITY_FILE = 'relay-capacity-identity.json'
 SCHEMA_ROOT_NAME = 'pawtalk-relay-capacity-schema'
 SCHEMA_KEY = 'relay-capacity-schema.key'
 SCHEMA_JOURNAL = 'relay-capacity-schema.journal'
+SCHEMA_VIRGIN = 'relay-capacity-schema.virgin'
 
 
 def canonical_identity_root(control_root):
@@ -56,7 +57,20 @@ class CapacityHostIdentity:
         schema_root = _root(canonical_schema_root(self.control_root))
         key_bytes(_read_file(schema_root / SCHEMA_KEY, 32))
         descriptor = _open_file(schema_root / SCHEMA_JOURNAL, os.O_RDONLY)
-        os.close(descriptor)
+        try:
+            journal_size = os.fstat(descriptor).st_size
+        finally:
+            os.close(descriptor)
+        virgin = schema_root / SCHEMA_VIRGIN
+        if journal_size == 0:
+            marker = _read_file(virgin, 32)
+            if len(marker) != 32:
+                raise CapacityUnavailable('First schema witness was lost')
+        elif virgin.exists() or virgin.is_symlink():
+            # PREPARED may have committed before the marker was removed.
+            # The journal validator must reconcile that exact operation.
+            if len(_read_file(virgin, 32)) != 32:
+                raise CapacityUnavailable('Invalid first schema witness marker')
         self.record = record
 
     @classmethod
@@ -92,6 +106,7 @@ class CapacityHostIdentity:
         _root(schema_root)
         _create_file(schema_root / SCHEMA_KEY, secrets.token_bytes(32))
         _create_file(schema_root / SCHEMA_JOURNAL, b'')
+        _create_file(schema_root / SCHEMA_VIRGIN, secrets.token_bytes(32))
         return cls(control, project)
 
     def current(self):

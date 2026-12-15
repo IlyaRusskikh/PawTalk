@@ -95,6 +95,11 @@ class CapacityCommandJournalTest(unittest.TestCase):
     def test_missing_schema_witness_never_recreates_identity(self):
         schema_root = self.control.parent / 'pawtalk-relay-capacity-schema'
         self.assertTrue((schema_root / 'relay-capacity-schema.journal').exists())
+        (schema_root / 'relay-capacity-schema.virgin').unlink()
+        with self.assertRaises(CapacityUnavailable):
+            self.identity.current()
+        (schema_root / 'relay-capacity-schema.virgin').write_bytes(b'v' * 32)
+        (schema_root / 'relay-capacity-schema.virgin').chmod(0o600)
         (schema_root / 'relay-capacity-schema.journal').unlink()
         with self.assertRaises(CapacityUnavailable):
             self.identity.current()
