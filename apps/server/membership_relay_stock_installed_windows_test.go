@@ -18,6 +18,7 @@ import (
 	"encoding/pem"
 	"math/big"
 	"net"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
@@ -136,12 +137,47 @@ func TestStockInstalledFriendsRelayWindows(t *testing.T) {
 		NextProtos: []string{"http/1.1"}, SessionTicketsDisabled: true}
 	server.StartTLS()
 	defer server.Close()
+	// The two installed windows cannot both hold foreground access. Let the
+	// sender finish each protected outbox handoff before focusing the receiver.
+	// This local QA probe reports only whether the Relay durably published the
+	// request or resolution; it is not part of the production Relay handler.
+	publicationProbe := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		var table string
+		switch r.URL.Path {
+		case "/request":
+			table = "relay_friend_request_publications"
+		case "/resolution":
+			table = "relay_friend_resolutions"
+		default:
+			http.NotFound(w, r)
+			return
+		}
+		var count int
+		err := community.store.db.QueryRowContext(r.Context(),
+			"SELECT COUNT(*) FROM main."+table+" WHERE relay_id=? AND generation_id=? AND broker_sequence>0",
+			fixture.scope.RelayID, fixture.scope.GenerationID).Scan(&count)
+		if err != nil {
+			http.Error(w, "publication check unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		if count > 0 {
+			_, _ = w.Write([]byte("published"))
+		} else {
+			_, _ = w.Write([]byte("pending"))
+		}
+	}))
+	defer publicationProbe.Close()
 	origin := "https://" + net.JoinHostPort(stockInstalledRelayName, strconv.Itoa(listener.Addr().(*net.TCPAddr).Port))
 	pin := sha256.Sum256(certificate.Certificate[0])
 	input, err := json.Marshal(map[string]any{
 		"origin": origin, "certPem": string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certificate.Certificate[0]})),
 		"fingerprint": hex.EncodeToString(pin[:]), "serverId": community.serverID, "cutoverDigest": community.cutoverDigest,
 		"relayId": fixture.scope.RelayID, "generationId": fixture.scope.GenerationID,
+		"publicationProbe": publicationProbe.URL,
 		"credentials": map[string]string{"root": hex.EncodeToString(fixture.communityKey.root.Seed()),
 			"device": hex.EncodeToString(fixture.communityKey.device.Seed())},
 		"installed": installed, "profiles": []string{first, second},

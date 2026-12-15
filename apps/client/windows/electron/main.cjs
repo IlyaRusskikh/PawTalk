@@ -572,7 +572,10 @@ function configureFriendsHistory(identity, documentUrl, messaging, pawMigration,
   }
   stage.listen(win, 'blur', () => { transitionWindowRevision++; revokeHistory({ preserveGallery: galleryPickerOpen }); });
   for (const event of ['hide', 'minimize', 'close']) stage.listen(win, event, () => { transitionWindowRevision++; revokeHistory(); });
-  stage.listen(win, 'focus', access.refresh);
+  stage.listen(win, 'focus', () => {
+    access.refresh();
+    if (mayRead()) void history.resumeOutbox();
+  });
   for (const event of ['show', 'restore']) stage.listen(win, event, () => {
     void history.resumeOutbox();
     ownDeviceRelay?.wake();

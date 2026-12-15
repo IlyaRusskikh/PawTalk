@@ -19,6 +19,9 @@ const input = JSON.parse(readFileSync(0, 'utf8'));
 assert.equal(input.profiles.length, 2);
 assert.notEqual(input.profiles[0], input.profiles[1]);
 assert.ok(input.installed && input.profiles.every(path.isAbsolute));
+const publicationProbe = new URL(input.publicationProbe);
+assert.equal(publicationProbe.protocol, 'http:');
+assert.equal(publicationProbe.hostname, '127.0.0.1');
 const require = createRequire(import.meta.url);
 const { MembershipClient } = require('../electron/membership-client.cjs');
 const { createProtectedRelayOperatorActions } = require('../electron/protected-relay-operator-ipc.cjs');
@@ -44,6 +47,14 @@ async function eventually(work, ready, description, timeout = 60_000) {
     await new Promise(resolve => setTimeout(resolve, 200));
   }
   throw new Error(`${description} timed out: ${last instanceof Error ? last.message : JSON.stringify(last)}`);
+}
+
+async function waitForRelayPublication(kind) {
+  await eventually(async () => {
+    const response = await fetch(new URL(`/${kind}`, publicationProbe), { signal: AbortSignal.timeout(1500) });
+    if (!response.ok) throw new Error(`Relay publication probe returned ${response.status}`);
+    return response.text();
+  }, result => result === 'published', `installed ${kind} Relay publication`);
 }
 
 function approveModal(pid) {
@@ -444,6 +455,8 @@ try {
   assert.equal(request.status, 'ready', `first contact preview: ${JSON.stringify(request)}`);
   const queued = await sender.callWithConfirmation('queueFriendsFirstContact', request.token);
   assert.equal(queued.status, 'queued', `first contact queue: ${JSON.stringify(queued)}`);
+  assert.ok(!['locked', 'unavailable'].includes((await sender.call('resumeFriendsConversation')).status));
+  await waitForRelayPublication('request');
   const incoming = await eventually(() => receiver.call('listFriendsRequests', null), page =>
     page?.status === 'ready' && page.rows?.some(row => row.peerId === sender.identity.profileId && row.direction === 'incoming'),
   'installed incoming friend request', 90_000);
@@ -451,6 +464,8 @@ try {
   assert.match(row.actionToken ?? '', /^[a-f0-9]{32}$/u);
   const accepted = await receiver.call('resolveFriendsRequest', sender.identity.profileId, row.actionToken, 'accept');
   assert.equal(accepted.status, 'queued', `friendship acceptance: ${JSON.stringify(accepted)}`);
+  assert.ok(!['locked', 'unavailable'].includes((await receiver.call('resumeFriendsConversation')).status));
+  await waitForRelayPublication('resolution');
   await eventually(() => sender.call('getFriendsRelationship', receiver.identity.profileId),
     item => item?.status === 'ready' && item.relationship === 'friends',
     'sender accepted friendship', 90_000);
