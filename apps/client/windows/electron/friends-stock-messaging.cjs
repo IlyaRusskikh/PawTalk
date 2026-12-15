@@ -110,6 +110,7 @@ async function loadStockFriendsMessaging({ packaged, platform, resourcesPath, pa
     throw new Error('Friends stock Signal API unavailable');
   }
   return Object.freeze({
+    enableOwnInvites: true,
     readFirstDeviceRosterPolicy: () => Object.freeze({ rosterLifetimeMs: profile.rosterLifetimeMs,
       writerLifetimeMs: profile.writerLifetimeMs }),
     firstContactRequests: Object.freeze({ nativeSignal: Object.freeze({ api, policy: profile.policy,

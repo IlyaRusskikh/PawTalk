@@ -63,7 +63,8 @@ test('a build-authored candidate binds only the qualified native and Signal API 
   const messaging = await loadStockFriendsMessaging(input);
   assert.deepEqual(messaging.readFirstDeviceRosterPolicy(),
     { rosterLifetimeMs: policy.rosterLifetimeMs, writerLifetimeMs: policy.writerLifetimeMs });
-  assert.deepEqual(Object.keys(messaging), ['readFirstDeviceRosterPolicy', 'firstContactRequests']);
+  assert.equal(messaging.enableOwnInvites, true);
+  assert.deepEqual(Object.keys(messaging), ['enableOwnInvites', 'readFirstDeviceRosterPolicy', 'firstContactRequests']);
   assert.equal(messaging.firstContactRequests.nativeSignal.api, api);
   assert.equal(messaging.firstContactRequests.nativeSignal.requireCompleteTextRoster, true);
   assert.deepEqual(messaging.firstContactRequests.nativeSignal.ordinaryPreKeys, policy.ordinaryPreKeys);
