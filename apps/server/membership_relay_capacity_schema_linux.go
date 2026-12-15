@@ -16,6 +16,7 @@ import (
 // A schema permit can create one empty table in this process only. It has no
 // capacity policy, broker budget, OPEN command or mailbox authority.
 type relayCapacitySchemaPermit struct {
+	store     *membershipStore
 	scope     relaypolicy.FriendCodeScope
 	f         relayHostAuthorityHead
 	operation string
@@ -89,7 +90,7 @@ func (client *relayCapacityNeutralClient) prepareSchema(ctx context.Context,
 	if err != nil {
 		return nil, err
 	}
-	return &relayCapacitySchemaPermit{scope: scope, f: f, operation: operation,
+	return &relayCapacitySchemaPermit{store: store, scope: scope, f: f, operation: operation,
 		prepared: relayCapacityString(response, "recordDigest"), runtime: client.runtime,
 		session: client.session, deadline: time.Now().Add(relayCapacityNeutralCallLimit)}, nil
 }
@@ -98,7 +99,7 @@ func (client *relayCapacityNeutralClient) prepareSchema(ctx context.Context,
 // checks F again and CREATE fails if any table already occupies that name.
 func (store *membershipStore) consumeSchemaPermit(ctx context.Context,
 	permit *relayCapacitySchemaPermit) error {
-	if permit == nil || permit.used.Swap(true) || !time.Now().Before(permit.deadline) ||
+	if permit == nil || permit.store != store || permit.used.Swap(true) || !time.Now().Before(permit.deadline) ||
 		!relayCapacityHex(permit.prepared, false) || !relayCapacityHex(permit.operation, false) {
 		return errRelayCapacityProjection
 	}
@@ -111,7 +112,7 @@ func (store *membershipStore) consumeSchemaPermit(ctx context.Context,
 
 func (client *relayCapacityNeutralClient) confirmSchema(ctx context.Context,
 	store *membershipStore, permit *relayCapacitySchemaPermit) error {
-	if client == nil || store == nil || permit == nil || !permit.created.Load() ||
+	if client == nil || store == nil || permit == nil || permit.store != store || !permit.created.Load() ||
 		client.runtime != permit.runtime || client.session != permit.session ||
 		!time.Now().Before(permit.deadline) {
 		return errRelayCapacityNeutral

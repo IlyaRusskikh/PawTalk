@@ -122,11 +122,18 @@ func TestRelayCapacitySchemaActualGoPythonIntentAndOneUse(t *testing.T) {
 	if err := client.confirmSchema(ctx, store, permit); !errors.Is(err, errRelayCapacityNeutral) {
 		t.Fatalf("confirmed schema before writer commit: %v", err)
 	}
+	foreignStore := &membershipStore{db: store.db, now: store.now}
+	if err := foreignStore.consumeSchemaPermit(ctx, permit); !errors.Is(err, errRelayCapacityProjection) {
+		t.Fatalf("foreign store consumed schema permit: %v", err)
+	}
 	if err := store.consumeSchemaPermit(ctx, permit); err != nil {
 		t.Fatalf("empty table creation failed: %v", err)
 	}
 	if err := store.consumeSchemaPermit(ctx, permit); !errors.Is(err, errRelayCapacityProjection) {
 		t.Fatalf("reused schema permit: %v", err)
+	}
+	if err := client.confirmSchema(ctx, foreignStore, permit); !errors.Is(err, errRelayCapacityNeutral) {
+		t.Fatalf("foreign store confirmed schema permit: %v", err)
 	}
 	if err := client.confirmSchema(ctx, store, permit); err != nil {
 		t.Fatalf("Host schema confirmation failed: %v; %s", err, stderr.String())
