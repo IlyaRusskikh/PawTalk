@@ -27,8 +27,9 @@ type windowsRelayHostCutoverIntent struct {
 
 // The marker is a negative legacy-writer fence, not authority to open Relay.
 // A future installed coordinator must durably create it before key creation.
-func (dir *windowsRelayFloorDirectory) requireHostCutoverIntent(operation string, floor []byte) error {
-	if dir == nil || dir.handle == 0 || !windowsRelayFloorOperation.MatchString(operation) || len(floor) == 0 {
+func (dir *windowsRelayFloorDirectory) requireHostCutoverIntent(owner *windows.SID, operation string, floor []byte) error {
+	if dir == nil || dir.handle == 0 || owner == nil || !owner.IsValid() ||
+		!windowsRelayFloorOperation.MatchString(operation) || len(floor) == 0 {
 		return errWindowsRelayFloorKey
 	}
 	path := filepath.Join(dir.path, windowsRelayHostCutoverFilename)
@@ -37,7 +38,8 @@ func (dir *windowsRelayFloorDirectory) requireHostCutoverIntent(operation string
 	if err != nil {
 		return errWindowsRelayFloorKey
 	}
-	if _, exact := windowsRelayFinalLaunchPath(handle, path, false); !exact || !dir.verify(handle) {
+	if _, exact := windowsRelayFinalLaunchPath(handle, path, false); !exact ||
+		!windowsRelayFloorKeySecurity(handle, owner, false) {
 		windows.CloseHandle(handle)
 		return errWindowsRelayFloorKey
 	}
@@ -63,6 +65,86 @@ func (dir *windowsRelayFloorDirectory) requireHostCutoverIntent(operation string
 	return nil
 }
 
+// prepareHostCutoverIntentForOwner durably installs the negative legacy-writer
+// fence before first key creation. The installed coordinator must stop every
+// historical writer and qualify the live F before calling this primitive.
+// An existing or partial marker is never overwritten with a new operation.
+func (dir *windowsRelayFloorDirectory) prepareHostCutoverIntentForOwner(owner *windows.SID,
+	operation string, verifyLive func([]byte) bool) error {
+	if dir == nil || dir.handle == 0 || dir.lock == 0 || dir.verify == nil ||
+		owner == nil || !owner.IsValid() || !windowsRelayFloorOperation.MatchString(operation) ||
+		verifyLive == nil || !dir.verify(dir.handle) {
+		return errWindowsRelayFloorKey
+	}
+	current, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil || !current.User.Sid.Equals(owner) {
+		return errWindowsRelayFloorKey
+	}
+	prior, err := dir.readCurrent()
+	if err != nil || !validWindowsRelayFloorPromotionBase(prior, operation) || !verifyLive(prior) {
+		return errWindowsRelayFloorKey
+	}
+	records, err := dir.readLineage()
+	if err != nil || records != nil {
+		return errWindowsRelayFloorKey
+	}
+	// A key directory is itself evidence of a prior cutover attempt. It cannot
+	// be treated as an empty installation if the intent went missing.
+	if _, err := os.Lstat(filepath.Join(dir.path, windowsRelayFloorKeyDirectory)); !errors.Is(err, os.ErrNotExist) {
+		return errWindowsRelayFloorKey
+	}
+	path := filepath.Join(dir.path, windowsRelayHostCutoverFilename)
+	if _, err := os.Lstat(path); err == nil {
+		return dir.requireHostCutoverIntent(owner, operation, prior)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return errWindowsRelayFloorKey
+	}
+	security, err := windows.SecurityDescriptorFromString("O:" + owner.String() +
+		"D:P(A;;GA;;;" + owner.String() + ")")
+	if err != nil {
+		return errWindowsRelayFloorKey
+	}
+	attributes := windows.SecurityAttributes{Length: uint32(unsafe.Sizeof(windows.SecurityAttributes{})),
+		SecurityDescriptor: security}
+	handle, err := windows.CreateFile(wide(path), windows.GENERIC_READ|windows.GENERIC_WRITE|windows.READ_CONTROL,
+		0, &attributes, windows.CREATE_NEW, windows.FILE_FLAG_OPEN_REPARSE_POINT|windows.FILE_FLAG_WRITE_THROUGH, 0)
+	if err != nil {
+		return errors.Join(errWindowsRelayFloorKey, err)
+	}
+	// Any failure after CREATE_NEW leaves a visible fence for manual recovery.
+	if _, exact := windowsRelayFinalLaunchPath(handle, path, false); !exact ||
+		!windowsRelayFloorKeySecurity(handle, owner, false) {
+		windows.CloseHandle(handle)
+		return errWindowsRelayFloorKey
+	}
+	if _, err := windowsRelayRetirementObject(handle, false); err != nil {
+		windows.CloseHandle(handle)
+		return errors.Join(errWindowsRelayFloorKey, err)
+	}
+	encoded, err := json.Marshal(windowsRelayHostCutoverIntent{Schema: 1, Phase: "PREPARED",
+		Operation: operation, Floor: windowsRelayFloorDigest(prior)})
+	if err != nil || len(encoded) > 512 {
+		windows.CloseHandle(handle)
+		return errWindowsRelayFloorKey
+	}
+	file := os.NewFile(uintptr(handle), path)
+	count, writeErr := file.Write(encoded)
+	if writeErr == nil && count == len(encoded) {
+		writeErr = file.Sync()
+	}
+	closeErr := file.Close()
+	if writeErr != nil || closeErr != nil || count != len(encoded) {
+		return errors.Join(errWindowsRelayFloorKey, writeErr, closeErr)
+	}
+	if err := windows.FlushFileBuffers(dir.handle); err != nil {
+		return errors.Join(errWindowsRelayFloorKey, err)
+	}
+	if !verifyLive(prior) || dir.requireHostCutoverIntent(owner, operation, prior) != nil {
+		return errWindowsRelayFloorKey
+	}
+	return nil
+}
+
 // This isolated cutover primitive has no production caller. The caller must
 // first persist a negative launch fence, stop historical writers, and supply
 // an independently verified live installation predicate. Once the directory
@@ -80,7 +162,7 @@ func (dir *windowsRelayFloorDirectory) provisionHostKeyForOwner(owner *windows.S
 	}
 	prior, err := dir.readCurrent()
 	if err != nil || len(prior) == 0 || !validWindowsRelayFloorPromotionBase(prior, operation) ||
-		!verifyLive(prior) || dir.requireHostCutoverIntent(operation, prior) != nil {
+		!verifyLive(prior) || dir.requireHostCutoverIntent(owner, operation, prior) != nil {
 		return errWindowsRelayFloorKey
 	}
 	records, err := dir.readLineage()
@@ -182,7 +264,7 @@ func (dir *windowsRelayFloorDirectory) provisionHostKeyForOwner(owner *windows.S
 		return errWindowsRelayFloorKey
 	}
 	clear(readback[:])
-	if !verifyLive(prior) || dir.requireHostCutoverIntent(operation, prior) != nil {
+	if !verifyLive(prior) || dir.requireHostCutoverIntent(owner, operation, prior) != nil {
 		return errWindowsRelayFloorKey
 	}
 	return dir.completeHostKeyProvisionForOwner(owner, operation, verifyLive)
@@ -202,7 +284,7 @@ func (dir *windowsRelayFloorDirectory) completeHostKeyProvisionForOwner(owner *w
 	}
 	defer clear(key[:])
 	prior, err := dir.readCurrent()
-	if err != nil || !verifyLive(prior) || dir.requireHostCutoverIntent(operation, prior) != nil {
+	if err != nil || !verifyLive(prior) || dir.requireHostCutoverIntent(owner, operation, prior) != nil {
 		return errWindowsRelayFloorKey
 	}
 	records, err := dir.readLineage()

@@ -36,15 +36,47 @@ func fixtureWindowsRelayUnprovisionedHostKey(t *testing.T) (*windowsRelayFloorDi
 	return dir, owner.User.Sid, raw
 }
 
-func fixtureWindowsRelayCutoverIntent(t *testing.T, dir *windowsRelayFloorDirectory, raw []byte) {
+func fixtureWindowsRelayCutoverIntent(t *testing.T, dir *windowsRelayFloorDirectory, owner *windows.SID, raw []byte) {
 	t.Helper()
-	intent, err := json.Marshal(windowsRelayHostCutoverIntent{Schema: 1, Phase: "PREPARED",
-		Operation: testWindowsFloorOperation, Floor: windowsRelayFloorDigest(raw)})
+	if err := dir.prepareHostCutoverIntentForOwner(owner, testWindowsFloorOperation,
+		func(observed []byte) bool { return bytes.Equal(observed, raw) }); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestWindowsRelayHostCutoverIntentRequiresCurrentProofAndPreservesFence(t *testing.T) {
+	dir, owner, raw := fixtureWindowsRelayUnprovisionedHostKey(t)
+	marker := filepath.Join(dir.path, windowsRelayHostCutoverFilename)
+	if err := dir.prepareHostCutoverIntentForOwner(owner, testWindowsFloorOperation,
+		func([]byte) bool { return false }); err == nil {
+		t.Fatal("created a cutover fence without current Host proof")
+	}
+	if _, err := os.Lstat(marker); !os.IsNotExist(err) {
+		t.Fatalf("denied cutover created a marker: %v", err)
+	}
+	fixtureWindowsRelayCutoverIntent(t, dir, owner, raw)
+	original, err := os.ReadFile(marker)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir.path, windowsRelayHostCutoverFilename), intent, 0600); err != nil {
+	fixtureWindowsRelayCutoverIntent(t, dir, owner, raw)
+	if err := dir.prepareHostCutoverIntentForOwner(owner, strings.Repeat("e", 32),
+		func(observed []byte) bool { return bytes.Equal(observed, raw) }); err == nil {
+		t.Fatal("reused a cutover fence for a different operation")
+	}
+	after, err := os.ReadFile(marker)
+	if err != nil || !bytes.Equal(after, original) {
+		t.Fatalf("cutover retry changed the durable marker: %v", err)
+	}
+	if err := os.WriteFile(marker, []byte("partial"), 0600); err != nil {
 		t.Fatal(err)
+	}
+	if err := dir.prepareHostCutoverIntentForOwner(owner, testWindowsFloorOperation,
+		func(observed []byte) bool { return bytes.Equal(observed, raw) }); err == nil {
+		t.Fatal("replaced a partial cutover marker")
+	}
+	if after, err := os.ReadFile(marker); err != nil || !bytes.Equal(after, []byte("partial")) {
+		t.Fatalf("partial marker was replaced: %v", err)
 	}
 }
 
@@ -61,7 +93,7 @@ func TestWindowsRelayHostKeyProvisionRequiresVerifiedLiveFloor(t *testing.T) {
 		func(observed []byte) bool { return bytes.Equal(observed, raw) }); err == nil {
 		t.Fatal("created a Host key without a cutover intent")
 	}
-	fixtureWindowsRelayCutoverIntent(t, dir, raw)
+	fixtureWindowsRelayCutoverIntent(t, dir, owner, raw)
 	if err := dir.provisionHostKeyForOwner(owner, testWindowsFloorOperation,
 		func(observed []byte) bool { return bytes.Equal(observed, raw) }); err != nil {
 		t.Fatalf("verified Host key provision failed: %v", err)
@@ -83,7 +115,7 @@ func TestWindowsRelayHostKeyProvisionRequiresVerifiedLiveFloor(t *testing.T) {
 
 func TestWindowsRelayHostKeyProvisionRejectsPartialDirectory(t *testing.T) {
 	dir, owner, raw := fixtureWindowsRelayUnprovisionedHostKey(t)
-	fixtureWindowsRelayCutoverIntent(t, dir, raw)
+	fixtureWindowsRelayCutoverIntent(t, dir, owner, raw)
 	keyDirectory := filepath.Join(dir.path, windowsRelayFloorKeyDirectory)
 	if err := os.Mkdir(keyDirectory, 0700); err != nil {
 		t.Fatal(err)
@@ -105,6 +137,7 @@ func TestWindowsRelayHostKeyProvisionRejectsForeignIntent(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			dir, owner, raw := fixtureWindowsRelayUnprovisionedHostKey(t)
+			fixtureWindowsRelayCutoverIntent(t, dir, owner, raw)
 			intent := windowsRelayHostCutoverIntent{Schema: 1, Phase: "PREPARED",
 				Operation: testWindowsFloorOperation, Floor: windowsRelayFloorDigest(raw)}
 			mutate(&intent)
@@ -127,13 +160,12 @@ func TestWindowsRelayHostKeyProvisionRejectsForeignIntent(t *testing.T) {
 }
 
 func TestWindowsRelayHostKeyProvisionResumesOnlyTheSameVerifiedOperation(t *testing.T) {
-	dir, _, owner := fixtureWindowsRelayHostKey(t, "", "")
-	raw := testWindowsFloorRaw()
-	if err := dir.writeCAS([32]byte{}, raw); err != nil {
+	dir, owner, raw := fixtureWindowsRelayUnprovisionedHostKey(t)
+	fixtureWindowsRelayCutoverIntent(t, dir, owner, raw)
+	live := func(observed []byte) bool { return bytes.Equal(observed, raw) }
+	if err := dir.provisionHostKeyForOwner(owner, testWindowsFloorOperation, live); err != nil {
 		t.Fatal(err)
 	}
-	fixtureWindowsRelayCutoverIntent(t, dir, raw)
-	live := func(observed []byte) bool { return bytes.Equal(observed, raw) }
 	for attempt := 0; attempt < 2; attempt++ {
 		if err := dir.completeHostKeyProvisionForOwner(owner, testWindowsFloorOperation, live); err != nil {
 			t.Fatalf("same-operation completion %d failed: %v", attempt, err)
@@ -157,7 +189,7 @@ func TestWindowsRelayHostKeyProvisionResumesOnlyTheSameVerifiedOperation(t *test
 
 func TestWindowsRelayHostKeyProvisionClosesOnChangedCutoverIntent(t *testing.T) {
 	dir, owner, raw := fixtureWindowsRelayUnprovisionedHostKey(t)
-	fixtureWindowsRelayCutoverIntent(t, dir, raw)
+	fixtureWindowsRelayCutoverIntent(t, dir, owner, raw)
 	marker := filepath.Join(dir.path, windowsRelayHostCutoverFilename)
 	original, err := os.ReadFile(marker)
 	if err != nil {
