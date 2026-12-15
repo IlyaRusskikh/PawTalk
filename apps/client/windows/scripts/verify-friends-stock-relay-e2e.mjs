@@ -341,7 +341,8 @@ try {
   const listed = await receiver.call('listFriendsOwnInvites', selected.token, null);
   assert.equal(listed.status, 'ready');
   const ownInvite = await receiver.call('issueFriendsOwnInvite', selected.token);
-  assert.equal(ownInvite.status, 'issued', `own invite issue: ${JSON.stringify(ownInvite)}`);
+  assert.equal(ownInvite.status, 'issued', `own invite issue: ${JSON.stringify(ownInvite)}; ` +
+    `QA phase: ${receiver.stderr.match(/FRIENDS_STOCK_QA_OWN_INVITE[^\r\n]*/gu)?.at(-1) ?? 'not recorded'}`);
   assert.ok(ownInvite.cardText && ownInvite.friendCode);
   const choices = await sender.call('previewFriendsRelayChoices', ownInvite.cardText);
   assert.equal(choices.status, 'ready', `first-contact Relay choices: ${JSON.stringify(choices)}`);

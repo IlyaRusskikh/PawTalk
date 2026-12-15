@@ -6,7 +6,7 @@ const { changeCurrentFriendsCode } = require('./friends-native-friend-code.cjs')
 const { createFriendsOwnInviteStore } = require('./friends-own-invite-store.cjs');
 const { FriendsRelayAdmissions } = require('./friends-relay-admissions.cjs');
 
-function createFriendsOwnInvites({ identity, devices, rosters, clock = Date.now, openTLS }) {
+function createFriendsOwnInvites({ identity, devices, rosters, clock = Date.now, openTLS, diagnose }) {
   function context(scope, current) {
     const { storage, profileId, localDeviceId: deviceId, signal } = scope;
     const requireCurrent = () => !signal?.aborted && scope.requireCurrent() === true && current() === true;
@@ -28,9 +28,19 @@ function createFriendsOwnInvites({ identity, devices, rosters, clock = Date.now,
       const { profileId, admissions, journal, requireCurrent, signal } = context(scope, current);
       const codeId = randomBytes(32).toString('hex');
       const createdAtMs = clock();
-      if (!await journal.reserve({ route, codeId, createdAtMs, requireCurrent })) return { status: 'unavailable' };
+      let reserved;
+      try { reserved = await journal.reserve({ route, codeId, createdAtMs, requireCurrent }); }
+      catch (error) {
+        try { diagnose?.('journal-error', typeof error?.code === 'string' ? error.code : error?.name ?? 'error'); }
+        catch { /* QA observation cannot affect the operation. */ }
+        throw error;
+      }
+      if (!reserved) {
+        try { diagnose?.('journal-reserve', 'none'); } catch { /* QA observation cannot affect the operation. */ }
+        return { status: 'unavailable' };
+      }
       const result = await changeCurrentFriendsCode({ identity, devices, rosters, admissions, profileId, route,
-        codeId, operation: 'issue', requireCurrent, clock, signal, openTLS,
+        codeId, operation: 'issue', requireCurrent, clock, signal, openTLS, diagnose,
         async finalizeIssue(issued, grant) {
           const expiresAtMs = Math.min(grant.validUntilMs, createdAtMs + contactCardLifetimeMs);
           const handoffCurrent = () => requireCurrent() && grant.requireCurrent();

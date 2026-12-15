@@ -966,7 +966,8 @@ function configureFriendsHistory(identity, documentUrl, messaging, pawMigration,
   });
   clearOwnInvitePreview = registerFriendsOwnInviteIPC({ ipcMain, authorized, captureForeground, captureDocument: captureCurrentDocument,
     withSelectionAccess: withRelaySelection,
-    service: ownInviteCodes ? createFriendsOwnInvites({ identity, devices: relayDevice, rosters: rosterReader }) : null });
+    service: ownInviteCodes ? createFriendsOwnInvites({ identity, devices: relayDevice, rosters: rosterReader,
+      ...(stockQADiagnostics && { diagnose: (stage, code) => console.error('FRIENDS_STOCK_QA_OWN_INVITE', stage, code) }) }) : null });
   clearTemporaryOwnInvites = registerFriendsTemporaryOwnInviteIPC({ ipcMain, authorized, captureForeground,
     captureDocument: captureCurrentDocument, withSelectionAccess: withRelaySelection, activateReception: activateTemporaryFriendsReception,
     service: enableTemporaryFirstContact ? createFriendsTemporaryOwnInvites({ ...nativeContext, membership: membershipClient }) : null,
