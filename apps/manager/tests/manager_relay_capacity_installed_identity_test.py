@@ -8,7 +8,8 @@ from unittest.mock import patch
 
 from pawtalk_manager import controller, release
 from pawtalk_manager.config import save
-from pawtalk_manager.relay_capacity_command_journal import CapacityCommandJournal
+from pawtalk_manager.relay_capacity_command_journal import CapacityCommandJournal, canonical_command_root
+from pawtalk_manager.relay_capacity_identity import COMMAND_VIRGIN, canonical_schema_root
 from pawtalk_manager.relay_capacity_installed_identity import InstalledCapacityHostIdentity
 from pawtalk_manager.relay_capacity_installed_observer import installed_closed_observer_factory
 from pawtalk_manager.relay_capacity_schema_journal import CapacitySchemaJournal, SCHEMA_DDL_DIGEST
@@ -59,6 +60,19 @@ class InstalledCapacityIdentityTest(unittest.TestCase):
             journal.read()
         save(self.control / 'installed.json', {'project': PROJECT})
         self.assertEqual(InstalledCapacityHostIdentity(self.control).current(), first)
+
+    def test_command_witness_rejects_partial_creation(self):
+        identity = InstalledCapacityHostIdentity.initialize_fresh(self.control, self.verify_f)
+        marker = canonical_schema_root(self.control) / COMMAND_VIRGIN
+        self.assertEqual(len(marker.read_bytes()), 32)
+        command_root = canonical_command_root(self.control)
+        command_root.mkdir(mode=0o700)
+        with self.assertRaises(CapacityQuarantined):
+            identity.current()
+        command_root.rmdir()
+        journal = CapacityCommandJournal.initialize(self.control, PROJECT, identity)
+        self.assertEqual(journal.read(), [])
+        self.assertEqual(len(marker.read_bytes()), 32)
 
     def test_existing_identity_can_observe_but_never_authorize_open(self):
         with self.assertRaises(CapacityUnavailable):

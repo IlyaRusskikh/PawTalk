@@ -13,7 +13,8 @@ import secrets
 from .platforms import sync_directory
 from .relay_capacity_records import (CapacityRecordError, canonical_bytes,
                                      decode_canonical, digest, hex_id, key_bytes)
-from .relay_capacity_store import CapacityUnavailable, _create_file, _open_file, _read_file, _require_linux, _root
+from .relay_capacity_store import (CapacityQuarantined, CapacityUnavailable, _create_file,
+                                   _open_file, _read_file, _require_linux, _root)
 
 
 IDENTITY_DOMAIN = 'pawtalk/relay-capacity/host-identity/v1'
@@ -24,6 +25,10 @@ SCHEMA_ROOT_NAME = 'pawtalk-relay-capacity-schema'
 SCHEMA_KEY = 'relay-capacity-schema.key'
 SCHEMA_JOURNAL = 'relay-capacity-schema.journal'
 SCHEMA_VIRGIN = 'relay-capacity-schema.virgin'
+COMMAND_VIRGIN = 'relay-capacity-command.virgin'
+COMMAND_ROOT_NAME = 'pawtalk-relay-capacity-command'
+COMMAND_KEY = 'relay-capacity-command.key'
+COMMAND_JOURNAL = 'relay-capacity-command.journal'
 
 
 def canonical_identity_root(control_root):
@@ -71,6 +76,31 @@ class CapacityHostIdentity:
             # The journal validator must reconcile that exact operation.
             if len(_read_file(virgin, 32)) != 32:
                 raise CapacityUnavailable('Invalid first schema witness marker')
+        # A first command consumes its independent one-use witness only after
+        # the journal append is durable. Empty journal + missing witness means
+        # the first command was lost; nonempty journal + retained witness means
+        # the append or witness retirement ended ambiguously.
+        command = self.control_root.parent / COMMAND_ROOT_NAME
+        command_virgin = schema_root / COMMAND_VIRGIN
+        if command.exists() or command.is_symlink():
+            try:
+                command = _root(command)
+                key_bytes(_read_file(command / COMMAND_KEY, 32))
+                descriptor = _open_file(command / COMMAND_JOURNAL, os.O_RDONLY)
+                try:
+                    command_size = os.fstat(descriptor).st_size
+                finally:
+                    os.close(descriptor)
+            except (OSError, CapacityRecordError) as err:
+                raise CapacityQuarantined('First capacity command journal is incomplete') from err
+            witness_exists = command_virgin.exists() or command_virgin.is_symlink()
+            if witness_exists:
+                if len(_read_file(command_virgin, 32)) != 32 or command_size != 0:
+                    raise CapacityQuarantined('First capacity command is ambiguous')
+            elif command_size == 0:
+                raise CapacityQuarantined('First capacity command was lost')
+        elif len(_read_file(command_virgin, 32)) != 32:
+            raise CapacityUnavailable('First capacity command witness was lost')
         self.record = record
 
     @classmethod
@@ -107,6 +137,7 @@ class CapacityHostIdentity:
         _create_file(schema_root / SCHEMA_KEY, secrets.token_bytes(32))
         _create_file(schema_root / SCHEMA_JOURNAL, b'')
         _create_file(schema_root / SCHEMA_VIRGIN, secrets.token_bytes(32))
+        _create_file(schema_root / COMMAND_VIRGIN, secrets.token_bytes(32))
         return cls(control, project)
 
     def current(self):

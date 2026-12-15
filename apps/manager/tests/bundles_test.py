@@ -85,8 +85,19 @@ class BundleTests(unittest.TestCase):
         self.assertEqual(bootstrap_extension, {
             'manager/pawtalk_manager/relay_deny_policy_bootstrap.py',
             'manager/pawtalk_manager/relay_authority_lineage.py',
+            'manager/pawtalk_manager/relay_capacity_anchor.py',
+            'manager/pawtalk_manager/relay_capacity_command_journal.py',
+            'manager/pawtalk_manager/relay_capacity_coordinator.py',
+            'manager/pawtalk_manager/relay_capacity_identity.py',
+            'manager/pawtalk_manager/relay_capacity_installed_identity.py',
+            'manager/pawtalk_manager/relay_capacity_installed_observer.py',
+            'manager/pawtalk_manager/relay_capacity_live_f.py',
+            'manager/pawtalk_manager/relay_capacity_observation.py',
+            'manager/pawtalk_manager/relay_capacity_proof.py',
             'manager/pawtalk_manager/relay_capacity_records.py',
+            'manager/pawtalk_manager/relay_capacity_schema_journal.py',
             'manager/pawtalk_manager/relay_capacity_store.py',
+            'manager/pawtalk_manager/relay_capacity_wire.py',
         })
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -272,6 +283,15 @@ assert tui_relay_archive_actions(lambda *_: (1, ''), ('checkpoint', 'active', Fa
             self.assertFalse(bundles.has_required_linux_relay_modules(
                 older_controller, installed/'manager/pawtalk_manager'))
             witness_root.rmdir()
+            for name in ('pawtalk-host-identity', 'pawtalk-relay-capacity-schema',
+                         'pawtalk-relay-capacity-command', 'pawtalk-relay-capacity-witness'):
+                capacity_root = older_controller.directory.parent/name
+                capacity_root.mkdir()
+                self.assertFalse(bundles.has_required_linux_relay_modules(
+                    older_controller, installed/'manager/pawtalk_manager'))
+                self.assertTrue(bundles.has_required_linux_relay_modules(
+                    older_controller, bootstrap_installed/'manager/pawtalk_manager'))
+                capacity_root.rmdir()
             policy_module = installed/'manager/pawtalk_manager/relay_deny_policy_commit.py'
             policy_module.unlink()
             with self.assertRaisesRegex(ValueError, 'self-test failed'):

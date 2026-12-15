@@ -7,7 +7,7 @@ import unittest
 
 from pawtalk_manager.config import lock
 from pawtalk_manager.relay_capacity_command_journal import CapacityCommandJournal
-from pawtalk_manager.relay_capacity_identity import CapacityHostIdentity
+from pawtalk_manager.relay_capacity_identity import CapacityHostIdentity, COMMAND_VIRGIN, canonical_schema_root
 from pawtalk_manager.relay_capacity_records import ZERO_DIGEST
 from pawtalk_manager.relay_capacity_store import CapacityQuarantined, CapacityUnavailable
 from pawtalk_manager.relay_capacity_wire import command_digest
@@ -62,20 +62,40 @@ class CapacityCommandJournalTest(unittest.TestCase):
                         verified=lambda c, r, d: True)
 
     def test_unverified_server_c_and_corrupt_or_missing_identity_fail_closed(self):
+        marker = canonical_schema_root(self.control) / COMMAND_VIRGIN
+        self.assertEqual(len(marker.read_bytes()), 32)
         with self.assertRaises(CapacityUnavailable):
             self.append('DRAIN_INTENT', verified=lambda c, r, d: False)
         self.assertEqual(self.journal.read(), [])
+        self.assertTrue(marker.exists())
         self.append('DRAIN_INTENT', verified=lambda c, r, d: True)
+        self.assertFalse(marker.exists())
         original = self.journal.path.read_bytes()
         self.journal.path.write_bytes(original[:-1])
         with self.assertRaises(CapacityQuarantined):
             self.journal.read()
+        self.journal.path.write_bytes(b'')
+        with self.assertRaises(CapacityQuarantined):
+            self.identity.current()
         self.journal.path.write_bytes(original)
+        marker.write_bytes(b'v' * 32)
+        marker.chmod(0o600)
+        with self.assertRaises(CapacityQuarantined):
+            self.identity.current()
+        marker.unlink()
         self.identity.path.unlink()
         with self.assertRaises(CapacityUnavailable):
             self.journal.read()
         with self.assertRaises(CapacityUnavailable):
             CapacityHostIdentity(self.control, PROJECT)
+
+    def test_removed_command_root_after_first_intent_cannot_be_reinitialized(self):
+        self.append('DRAIN_INTENT', verified=lambda c, r, d: True)
+        self.journal.root.rename(self.journal.root.with_name(self.journal.root.name + '-removed'))
+        with self.assertRaises(CapacityUnavailable):
+            self.identity.current()
+        with self.assertRaises(CapacityUnavailable):
+            CapacityCommandJournal.initialize(self.control, PROJECT, self.identity)
 
     def test_preexisting_capacity_or_partial_identity_never_generates_new_id(self):
         with TemporaryDirectory() as temporary:

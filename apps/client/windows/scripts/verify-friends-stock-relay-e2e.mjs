@@ -221,9 +221,8 @@ class InstalledClient {
           other.child?.signalCode !== null) continue;
       await other.mainEvaluate(`(()=>{const window=process.mainModule.require('electron').BrowserWindow.getAllWindows()[0];
         window.minimize();return true})()`);
-      await eventually(() => other.mainEvaluate(`(()=>{const window=process.mainModule.require('electron').BrowserWindow.getAllWindows()[0];
-        return {minimized:window.isMinimized(),focused:window.isFocused()}})()`),
-      state => state.minimized || !state.focused, 'competing installed Client released foreground', 3_000);
+      // Another live Client can restore its window before the observation.
+      // Only the target's native foreground, checked below, authorizes the call.
     }
     const installedWindow = await this.mainEvaluate(`(()=>{const window=process.mainModule.require('electron').BrowserWindow.getAllWindows()[0];
       window.restore();window.show();window.focus();return {pid:process.pid,visible:window.isVisible(),

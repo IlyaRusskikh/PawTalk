@@ -5,7 +5,8 @@ from pathlib import Path
 import secrets
 
 from .platforms import sync_directory
-from .relay_capacity_identity import CapacityHostIdentity
+from .relay_capacity_identity import (CapacityHostIdentity, COMMAND_JOURNAL, COMMAND_KEY,
+                                      COMMAND_ROOT_NAME, COMMAND_VIRGIN, canonical_schema_root)
 from .relay_capacity_records import (CapacityRecordError, ZERO_DIGEST, canonical_bytes,
                                      decimal, digest, hex_id, key_bytes)
 from .relay_capacity_store import (CapacityQuarantined, CapacityUnavailable, _create_file,
@@ -13,9 +14,7 @@ from .relay_capacity_store import (CapacityQuarantined, CapacityUnavailable, _cr
 from .relay_capacity_wire import command_bytes, command_digest
 
 
-COMMAND_ROOT_NAME = 'pawtalk-relay-capacity-command'
-COMMAND_FILE = 'relay-capacity-command.journal'
-COMMAND_KEY = 'relay-capacity-command.key'
+COMMAND_FILE = COMMAND_JOURNAL
 COMMAND_RECORD_DOMAIN = 'pawtalk/relay-capacity/command-record/v1'
 COMMAND_FIELDS = {'schemaVersion', 'project', 'hostAuthorityID', 'authorityEpoch',
                   'phase', 'command', 'commandDigest', 'previousRecordDigest',
@@ -80,6 +79,9 @@ class CapacityCommandJournal:
         root = canonical_command_root(control)
         if root.exists() or root.is_symlink():
             raise CapacityUnavailable('Command journal already exists or initialization was interrupted')
+        marker = _root(canonical_schema_root(control)) / COMMAND_VIRGIN
+        if len(_read_file(marker, 32)) != 32:
+            raise CapacityUnavailable('First capacity command witness is unavailable')
         root.mkdir(mode=0o700)
         sync_directory(root.parent)
         _root(root)
@@ -147,6 +149,12 @@ class CapacityCommandJournal:
             os.fsync(descriptor)
         finally:
             os.close(descriptor)
+        if phase == 'DRAIN_INTENT' and not records:
+            marker = _root(canonical_schema_root(self.control_root)) / COMMAND_VIRGIN
+            if len(_read_file(marker, 32)) != 32:
+                raise CapacityQuarantined('First capacity command witness was lost')
+            marker.unlink()
+            sync_directory(marker.parent)
         return record
 
     def _validate_candidate(self, records, record):

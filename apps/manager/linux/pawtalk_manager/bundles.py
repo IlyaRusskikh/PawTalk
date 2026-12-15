@@ -32,7 +32,11 @@ LINUX_RELAY_DENY_POLICY_FILES = LINUX_RELAY_FILES | {
 }
 LINUX_RELAY_BOOTSTRAP_LEGACY_MODULES = LINUX_RELAY_DENY_POLICY_MODULES | {'relay_deny_policy_bootstrap'}
 LINUX_RELAY_BOOTSTRAP_MODULES = LINUX_RELAY_BOOTSTRAP_LEGACY_MODULES | {
-    'relay_authority_lineage', 'relay_capacity_records', 'relay_capacity_store'
+    'relay_authority_lineage', 'relay_capacity_anchor', 'relay_capacity_command_journal',
+    'relay_capacity_coordinator', 'relay_capacity_identity', 'relay_capacity_installed_identity',
+    'relay_capacity_installed_observer', 'relay_capacity_live_f', 'relay_capacity_observation',
+    'relay_capacity_proof', 'relay_capacity_records', 'relay_capacity_schema_journal',
+    'relay_capacity_store', 'relay_capacity_wire'
 }
 LINUX_RELAY_BOOTSTRAP_FILES = LINUX_RELAY_FILES | {
     'manager/pawtalk_manager/'+name+'.py' for name in LINUX_RELAY_BOOTSTRAP_MODULES
@@ -63,6 +67,11 @@ def has_required_linux_relay_modules(controller, package=None):
                                'relay-capacity-authority-anchor.journal'))
     witness_root = controller.directory.parent / 'pawtalk-relay-authority-witness'
     lineage_evidence = lineage_evidence or witness_root.exists() or witness_root.is_symlink()
+    capacity_roots = ('pawtalk-host-identity', 'pawtalk-relay-capacity-schema',
+                      'pawtalk-relay-capacity-command', 'pawtalk-relay-capacity-witness')
+    lineage_evidence = lineage_evidence or any((controller.directory.parent / name).exists() or
+                                               (controller.directory.parent / name).is_symlink()
+                                               for name in capacity_roots)
     if lineage_evidence:
         return floor is not None and all((package/f'{module}.py').is_file() for module in
                                          {'relay_operations'} | LINUX_RELAY_BOOTSTRAP_MODULES)
