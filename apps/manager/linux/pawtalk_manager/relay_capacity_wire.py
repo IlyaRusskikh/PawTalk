@@ -310,7 +310,9 @@ class NeutralCapacityWire:
         with self._condition:
             observed = self._command
         if (request['kind'] == 'POLL' and observed is not None
-                and observed['runtimeInstanceID'] == runtime and observed['desiredState'] == 'OPEN'
+                and observed['runtimeInstanceID'] == runtime
+                and observed['sessionNonce'] == request['sessionNonce']
+                and observed['desiredState'] == 'OPEN'
                 and self.authorize_open(observed) is not True):
             raise CapacityWireError('Current Host capacity authority is unavailable')
         proof = None
@@ -370,7 +372,9 @@ class NeutralCapacityWire:
                 if (any(request[name] != value for name, value in _EMPTY.items())
                         or request['state'] != 'NONE'):
                     raise CapacityWireError('POLL carries an unauthorized command claim')
-                kind = 'COMMAND' if command is not None and command['runtimeInstanceID'] == runtime else 'IDLE'
+                kind = ('COMMAND' if command is not None and
+                        command['runtimeInstanceID'] == runtime and
+                        command['sessionNonce'] == request['sessionNonce'] else 'IDLE')
             elif request['kind'] in ('GET_CAPACITY', 'BOOTSTRAP_CAPACITY'):
                 if command is not observed:
                     raise CapacityWireError('OPEN command changed during proof construction')

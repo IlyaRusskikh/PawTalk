@@ -123,6 +123,15 @@ class CapacityWireTest(unittest.TestCase):
         self.channel.publish(COMMAND)
         self.assertTrue(self.channel.wait_drained(COMMAND, timeout=0.01))
 
+    def test_command_is_not_delivered_to_another_session_of_same_runtime(self):
+        self.channel.publish(COMMAND)
+        self.session = 'a' * 64
+        response = self.channel.exchange(request('POLL', 'b' * 64,
+            sessionNonce=self.session), PEER)
+        self.assertEqual(response['kind'], 'IDLE')
+        self.assertEqual(response['command'], {})
+        self.assertFalse(self.channel.wait_drained(COMMAND, timeout=0.01))
+
     def test_stale_runtime_tamper_and_replay_rejected(self):
         self.channel.publish(COMMAND)
         poll = request('POLL', 'c' * 64)

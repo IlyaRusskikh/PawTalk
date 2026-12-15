@@ -44,7 +44,7 @@ func newRelayCapacityQualifiedOwnerFactory(store *membershipStore, binding relay
 	secret [32]byte, transport standaloneRelayHostTransport, base standaloneRelayPolicy,
 ) (func(relayCapacitySnapshot) (standaloneRelayOwner, error), error) {
 	if store == nil || store.db == nil || !binding.valid() ||
-		(genesis != "" && !validHexID(genesis, 64)) || secret == ([32]byte{}) || transport == nil ||
+		genesis != "" || secret == ([32]byte{}) || transport == nil ||
 		!base.embeddedBroker || base.volatileBroker || base.qualifiedCapacity != nil || base.queue.DeviceBrokerBudget == nil ||
 		base.openEmbeddedPayload == nil {
 		return nil, errRelayCapacityApplication

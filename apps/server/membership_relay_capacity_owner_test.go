@@ -31,6 +31,10 @@ func TestQualifiedCapacityOwnerRequiresIndependentHostBindingAndPinnedBroker(t *
 	if _, err := newRelayCapacityQualifiedOwnerFactory(fixture.store, binding, "", [32]byte{}, host, base); err == nil {
 		t.Fatal("missing Host observation secret accepted")
 	}
+	if _, err := newRelayCapacityQualifiedOwnerFactory(fixture.store, binding,
+		strings.Repeat("a", 64), secret, host, base); err == nil {
+		t.Fatal("legacy genesis accepted by capacity-managed owner")
+	}
 	if err := relayCapacityPinnedBrokerRequired(standaloneRelayPolicy{qualifiedCapacity: &relayCapacitySnapshot{}}, false); err == nil {
 		t.Fatal("unpinned physical broker budget accepted")
 	}
