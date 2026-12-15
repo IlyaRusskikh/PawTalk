@@ -78,6 +78,20 @@ class RecoveryFloorTests(unittest.TestCase):
                 finally:
                     witness.unlink()
 
+    def test_partial_native_host_key_directory_is_not_a_fresh_installation(self):
+        key_directory = self.control / 'relay-host-authority'
+        key_directory.mkdir()
+        self.assertTrue(recovery.has_relay_native_host_evidence(self.control))
+        self.assertTrue(recovery.has_relay_recovery_evidence(self.control))
+        with self.assertRaisesRegex(ValueError, 'native Host authority'):
+            recovery.require_legacy_relay_authority(self.control, None)
+        with self.assertRaisesRegex(ValueError, 'Native Relay Host authority'):
+            self.check(windows=True)
+        with patch.object(recovery, 'COMMUNITY_ONLY_BRIDGE_ARTIFACTS',
+                          {'compose': set(), 'windows': {self.archive}}):
+            self.assertEqual(recovery.community_start_mode(self.control, self.state, windows=True),
+                             'community-only')
+
     def test_partial_capacity_publication_fences_legacy_relay_but_allows_qualified_community(self):
         # These roots outlive different backup/reset scopes. Even one surviving
         # file is evidence of a policy transition, never a new-install signal.

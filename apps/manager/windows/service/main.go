@@ -123,6 +123,7 @@ func windowsRetainedRelayRecoveryEvidence(root string) (bool, error) {
 		"relay-deny-policy-key-v1",
 		"relay-recovery-floor.json",
 		"relay-host-authority-cutover-v1.json",
+		windowsRelayFloorKeyDirectory,
 		windowsRelayFloorLineageFilename,
 		"relay-community-only-bridge-v1.json",
 		"relay-recovery-provisioned.json",

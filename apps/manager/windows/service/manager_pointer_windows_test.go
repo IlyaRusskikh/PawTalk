@@ -102,6 +102,21 @@ func TestWindowsManagerPointerRejectsIndependentHostRoots(t *testing.T) {
 	}
 }
 
+func TestWindowsManagerPointerRejectsPartialHostKeyDirectory(t *testing.T) {
+	root, control, agent := windowsManagerPointerFixture(t)
+	if err := os.Mkdir(filepath.Join(control, windowsRelayFloorKeyDirectory), 0700); err != nil {
+		t.Fatal(err)
+	}
+	script, err := selectWindowsManagerRuntime(root, func(string) bool {
+		t.Fatal("partial Host key creation allowed a historical Manager self-test")
+		return false
+	})
+	if script != "" || !errors.Is(err, errWindowsManagerPointerFenced) {
+		t.Fatalf("historical Manager selected after partial key creation: %q, %v", script, err)
+	}
+	assertWindowsManagerPointers(t, agent, testCurrentManagerPointer)
+}
+
 func TestWindowsManagerPointerRejectsUncertainRelayEvidence(t *testing.T) {
 	script, err := selectWindowsManagerRuntime(t.TempDir()+"\x00", func(string) bool {
 		t.Fatal("uncertain evidence allowed a historical Manager self-test")

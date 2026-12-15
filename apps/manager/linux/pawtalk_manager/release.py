@@ -181,7 +181,11 @@ def has_relay_capacity_evidence(directory):
 def has_relay_native_host_evidence(directory):
     # A migration intent is already a negative Relay launch fence. A missing
     # or corrupt witness after cutover must never restore the Python writer.
-    for name in (RELAY_HOST_CUTOVER_FILE, RELAY_HOST_LINEAGE_FILE):
+    # Creating the protected key directory is itself an irreversible attempt
+    # at first activation. A crash before the key file or marker must not look
+    # like a fresh installation and silently mint a replacement identity.
+    for name in (RELAY_HOST_CUTOVER_FILE, RELAY_HOST_LINEAGE_FILE,
+                 'relay-host-authority'):
         try:
             (directory / name).lstat()
         except FileNotFoundError:
@@ -191,7 +195,8 @@ def has_relay_native_host_evidence(directory):
 
 
 def has_relay_recovery_evidence(directory):
-    if has_relay_deny_policy_evidence(directory) or has_relay_capacity_evidence(directory):
+    if (has_relay_deny_policy_evidence(directory) or has_relay_capacity_evidence(directory)
+            or has_relay_native_host_evidence(directory)):
         return True
     for name in (FLOOR_FILE, RELAY_HOST_CUTOVER_FILE, RELAY_HOST_LINEAGE_FILE,
                  RELAY_PROVISIONED_FILE, COMMUNITY_ONLY_BRIDGE_FILE,

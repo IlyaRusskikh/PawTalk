@@ -111,12 +111,17 @@ func TestWindowsCommunityStartPreflightDeniesUncertainEvidence(t *testing.T) {
 }
 
 func TestWindowsCommunityStartPreflightSeparatesPartialHostEvidenceFromRelay(t *testing.T) {
-	for _, name := range []string{"relay-host-authority-cutover-v1.json", "relay-floor-lineage.journal", "relay-capacity-policy.journal",
+	for _, name := range []string{"relay-host-authority-cutover-v1.json", windowsRelayFloorKeyDirectory,
+		"relay-floor-lineage.journal", "relay-capacity-policy.journal",
 		"pawtalk-relay-capacity-witness", "pawtalk-relay-capacity-command", "pawtalk-host-identity"} {
 		t.Run(name, func(t *testing.T) {
 			root, control, _ := windowsManagerPointerFixture(t)
 			path := filepath.Join(control, name)
-			if name == "pawtalk-relay-capacity-witness" || name == "pawtalk-relay-capacity-command" || name == "pawtalk-host-identity" {
+			if name == windowsRelayFloorKeyDirectory {
+				if err := os.Mkdir(path, 0700); err != nil {
+					t.Fatal(err)
+				}
+			} else if name == "pawtalk-relay-capacity-witness" || name == "pawtalk-relay-capacity-command" || name == "pawtalk-host-identity" {
 				path = filepath.Join(filepath.Dir(control), name)
 				if err := os.Mkdir(path, 0700); err != nil {
 					t.Fatal(err)
