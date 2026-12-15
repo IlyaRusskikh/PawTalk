@@ -39,7 +39,25 @@ test('native activation cannot force a false positive when Windows denies focus'
     activateWindow: async () => { activations++; },
     pause: async () => {},
   }), /did not gain native window and document focus/);
-  assert.equal(activations, 1);
+  assert.equal(activations, 4);
+});
+
+test('native focus lost after a short activation is retried and must become stable', async () => {
+  let polls = 0;
+  let activations = 0;
+  await requireInstalledMainForeground({
+    bringToFront: async () => {},
+    focusDocument: async () => {},
+    documentFocused: async () => true,
+    windowActive: async () => {
+      polls++;
+      return polls === 7 || polls >= 22;
+    },
+    activateWindow: async () => { activations++; },
+    pause: async () => {},
+  });
+  assert.equal(activations, 2);
+  assert.equal(polls, 24);
 });
 
 test('external activation failure still allows Main to acquire native focus later', async () => {

@@ -85,10 +85,14 @@ do {
 } while ([DateTime]::UtcNow -lt $deadline)
 if ($dialog -eq [IntPtr]::Zero) { throw 'Installed confirmation dialog not found' }
 $shell = New-Object -ComObject WScript.Shell
-[void]$shell.AppActivate(${pid})
-[void][PawInstalledDialog]::SetForegroundWindow($dialog)
+$focusDeadline = [DateTime]::UtcNow.AddSeconds(3)
+do {
+  [void]$shell.AppActivate(${pid})
+  [void][PawInstalledDialog]::SetForegroundWindow($dialog)
+  if ([PawInstalledDialog]::GetForegroundWindow() -eq $dialog) { break }
+  Start-Sleep -Milliseconds 100
+} while ([DateTime]::UtcNow -lt $focusDeadline)
 if ([PawInstalledDialog]::GetForegroundWindow() -ne $dialog) { throw 'Installed confirmation dialog did not gain focus' }
-Start-Sleep -Milliseconds 100
 $shell.SendKeys('{TAB}{ENTER}')
 $deadline = [DateTime]::UtcNow.AddSeconds(3)
 do {
@@ -210,7 +214,7 @@ class InstalledClient {
       focusDocument: () => this.evaluate('window.focus()'),
       documentFocused: () => this.evaluate('document.visibilityState === "visible" && document.hasFocus()'),
       windowActive: () => this.evaluate('window.desktop.windowActive()'),
-      activateWindow: () => {
+      activateWindow: async () => {
         const command = `
           Add-Type @'
 using System;
@@ -239,6 +243,10 @@ public static class PawInstalledForeground {
           { windowsHide: true, encoding: 'utf8', timeout: 10_000 });
         if (result.error) throw result.error;
         assert.equal(result.status, 0, `Could not activate installed Client: ${result.stderr}`);
+        // Reassert focus from the installed Main after the short-lived PowerShell
+        // helper exits. The protected call still requires stable native focus.
+        await this.mainEvaluate(`(()=>{const window=process.mainModule.require('electron').BrowserWindow.getAllWindows()[0];
+          window.focus();return window.isFocused()})()`);
       },
     }); } catch (error) {
       const state = await this.evaluate('(async () => ({ nativeActive: await window.desktop.windowActive(), ' +

@@ -4,7 +4,7 @@ export async function requireInstalledMainForeground({ bringToFront, focusDocume
   windowActive, activateWindow, pause = ms => new Promise(resolve => setTimeout(resolve, ms)) }) {
   await bringToFront();
   await focusDocument();
-  let activated = false;
+  let activations = 0;
   let activationError;
   let stableFocus = 0;
   for (let attempt = 0; attempt < 60; attempt++) {
@@ -12,8 +12,8 @@ export async function requireInstalledMainForeground({ bringToFront, focusDocume
     const focused = await documentFocused();
     stableFocus = active === true && focused === true ? stableFocus + 1 : 0;
     if (stableFocus >= 3) return;
-    if (!activated && attempt >= 5 && active !== true) {
-      activated = true;
+    if (attempt >= 5 && (attempt - 5) % 15 === 0 && active !== true && activations < 4) {
+      activations++;
       try { await activateWindow(); } catch (error) { activationError = error; }
     }
     await pause(100);
