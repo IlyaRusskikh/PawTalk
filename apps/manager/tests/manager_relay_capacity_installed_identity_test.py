@@ -11,8 +11,10 @@ from pawtalk_manager.config import save
 from pawtalk_manager.relay_capacity_command_journal import CapacityCommandJournal
 from pawtalk_manager.relay_capacity_installed_identity import InstalledCapacityHostIdentity
 from pawtalk_manager.relay_capacity_installed_observer import installed_closed_observer_factory
-from pawtalk_manager.relay_capacity_store import CapacityUnavailable
-from pawtalk_manager.relay_capacity_wire import neutral_runtime_ids
+from pawtalk_manager.relay_capacity_schema_journal import CapacitySchemaJournal, SCHEMA_DDL_DIGEST
+from pawtalk_manager.relay_capacity_store import CapacityQuarantined, CapacityUnavailable
+from pawtalk_manager.relay_capacity_wire import (CapacityWireError, SCHEMA_REQUEST_DOMAIN,
+                                                 _signed, neutral_runtime_ids)
 
 
 PROJECT = 'pawtalk-' + 'a' * 12
@@ -82,6 +84,42 @@ class InstalledCapacityIdentityTest(unittest.TestCase):
         self.assertFalse(wire.current_runtime(runtime_id, session, Process.peer))
         with self.assertRaises(CapacityUnavailable):
             factory(Process(), dict(binding, generation='9' * 64), key, runtime_id, session)
+
+    def test_pinned_schema_only_exchange_consumes_first_intent(self):
+        identity = InstalledCapacityHostIdentity.initialize_fresh(self.control, self.verify_f)
+        factory = installed_closed_observer_factory(self.control)
+        binding = {'project': PROJECT, 'relayId': RELAY, 'generation': GENERATION,
+                   'runtimeId': '7' * 32}
+        key = bytes(range(32))
+        runtime_id, session = neutral_runtime_ids(binding, key)
+        class Process:
+            peer = (1234, 65532, 65532)
+            def require_live(self):
+                return None
+        wire = factory(Process(), binding, key, runtime_id, session)
+        base = {'wireVersion': '1', 'runtimeInstanceID': runtime_id,
+                'sessionNonce': session, 'operationID': '8' * 64,
+                'fRevision': str(F['revision']), 'fOperation': F['operation'],
+                'fDigest': F['digest'], 'ddlDigest': SCHEMA_DDL_DIGEST,
+                'preparedDigest': '0' * 64}
+        def signed(kind, state, nonce, **changes):
+            return _signed(dict(base, kind=kind, state=state,
+                                requestNonce=nonce, **changes), key, SCHEMA_REQUEST_DOMAIN)
+        with self.assertRaises(CapacityUnavailable):
+            wire.exchange(signed('SCHEMA_PREPARE', 'ABSENT', '9' * 64,
+                                 fDigest='a' * 64), Process.peer)
+        prepared = wire.exchange(signed('SCHEMA_PREPARE', 'ABSENT', 'b' * 64), Process.peer)
+        self.assertEqual(prepared['kind'], 'SCHEMA_PREPARED')
+        self.assertEqual(len(CapacitySchemaJournal(self.control, PROJECT, identity).read()), 1)
+        with self.assertRaises(CapacityWireError):
+            wire.exchange(signed('SCHEMA_PREPARE', 'ABSENT', 'b' * 64), Process.peer)
+        with self.assertRaises(CapacityQuarantined):
+            wire.exchange(signed('SCHEMA_PREPARE', 'ABSENT', 'c' * 64), Process.peer)
+        confirmed = wire.exchange(signed('SCHEMA_CONFIRM', 'EMPTY', 'd' * 64,
+                                         preparedDigest=prepared['recordDigest']), Process.peer)
+        self.assertEqual(confirmed['kind'], 'SCHEMA_CONFIRMED')
+        self.assertEqual(len(CapacitySchemaJournal(self.control, PROJECT, identity).read()), 2)
+        self.assertFalse(wire.authorize_open({}))
 
     def test_missing_or_foreign_installed_state_never_creates_identity(self):
         (self.control / 'installed.json').unlink()

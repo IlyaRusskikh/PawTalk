@@ -33,6 +33,7 @@ RESPONSE_DOMAIN = 'pawtalk/relay-capacity/control-response/v1'
 OBSERVATION_REQUEST_DOMAIN = 'pawtalk/relay-capacity/observation-request/v1'
 QUALIFIED_REQUEST_DOMAIN = 'pawtalk/relay-capacity/qualified-request/v1'
 BOOTSTRAP_REQUEST_DOMAIN = 'pawtalk/relay-capacity/bootstrap-request/v1'
+SCHEMA_REQUEST_DOMAIN = 'pawtalk/relay-capacity/schema-request/v1'
 SERVER_MOUNT = '/run/pawtalk/relay-capacity'
 RUNTIME_ID_DOMAIN = b'pawtalk/relay-capacity/runtime-instance/v1\n'
 SESSION_NONCE_DOMAIN = b'pawtalk/relay-capacity/session-nonce/v1\n'
@@ -52,6 +53,9 @@ _PROOF_RESPONSE_KEYS = _RESPONSE_KEYS | {'proof'}
 _OBSERVATION_REQUEST_KEYS = _REQUEST_KEYS | {'observationNonce', 'observation'}
 _QUALIFIED_REQUEST_KEYS = _OBSERVATION_REQUEST_KEYS
 _CHALLENGE_RESPONSE_KEYS = _RESPONSE_KEYS | {'observationNonce', 'observationScope'}
+_SCHEMA_REQUEST_KEYS = frozenset({'wireVersion', 'kind', 'runtimeInstanceID', 'sessionNonce',
+                                  'requestNonce', 'operationID', 'state', 'fRevision',
+                                  'fOperation', 'fDigest', 'ddlDigest', 'preparedDigest', 'mac'})
 _EMPTY = {'commandRevision': '0', 'commandDigest': ZERO_DIGEST,
           'operationID': ZERO_DIGEST}
 
@@ -198,16 +202,18 @@ class NeutralCapacityWire:
     """
 
     def __init__(self, transport_key, current_runtime, authorize_open, proof_provider=None,
-                 observation_cache=None):
+                 observation_cache=None, schema_provider=None):
         if (type(transport_key) is not bytes or len(transport_key) != 32
                 or not callable(current_runtime) or not callable(authorize_open)
-                or proof_provider is not None and not callable(proof_provider)):
+                or proof_provider is not None and not callable(proof_provider)
+                or schema_provider is not None and not callable(schema_provider)):
             raise CapacityWireError('Invalid neutral capacity transport owner')
         self.key = transport_key
         self.current_runtime = current_runtime
         self.authorize_open = authorize_open
         self.proof_provider = proof_provider
         self.observation_cache = observation_cache
+        self.schema_provider = schema_provider
         self._condition = Condition()
         self._command = None
         self._epoch = 0
@@ -280,6 +286,8 @@ class NeutralCapacityWire:
         """Process one authenticated exchange after SO_PEERCRED pinning."""
         if type(request) is not dict:
             raise CapacityWireError('Invalid capacity request')
+        if request.get('kind') in ('SCHEMA_PREPARE', 'SCHEMA_CONFIRM'):
+            return self._exchange_schema(request, peer)
         observation_kind = request.get('kind') in ('OBSERVE_CHALLENGE', 'OBSERVE')
         kind = request.get('kind')
         _verify_signed(request, self.key,
@@ -388,6 +396,51 @@ class NeutralCapacityWire:
                 fields['command'] = {}
                 fields['proof'] = proof
             return _signed(fields, self.key, RESPONSE_DOMAIN)
+
+    def _exchange_schema(self, request, peer):
+        """A distinct closed-only lane; the installed owner supplies durable intent."""
+        if self.schema_provider is None:
+            raise CapacityWireError('Host schema transition is unavailable')
+        _verify_signed(request, self.key, SCHEMA_REQUEST_DOMAIN, _SCHEMA_REQUEST_KEYS)
+        if request['wireVersion'] != '1' or request['kind'] not in ('SCHEMA_PREPARE', 'SCHEMA_CONFIRM'):
+            raise CapacityWireError('Invalid schema transition request')
+        for field in ('runtimeInstanceID', 'sessionNonce', 'requestNonce', 'operationID',
+                      'fOperation', 'fDigest', 'ddlDigest'):
+            hex_id(request[field])
+        decimal(request['fRevision'], positive=True)
+        hex_id(request['preparedDigest'], allow_zero=True)
+        preparing = request['kind'] == 'SCHEMA_PREPARE'
+        expected_state = 'ABSENT' if preparing else 'EMPTY'
+        if (request['state'] != expected_state or
+                (request['preparedDigest'] == ZERO_DIGEST) != preparing or
+                not self.current_runtime(request['runtimeInstanceID'], request['sessionNonce'], peer)):
+            raise CapacityWireError('Foreign or stale schema transition')
+        with self._condition:
+            nonce = request['requestNonce']
+            if nonce in self._seen:
+                raise CapacityWireError('Replayed schema transition')
+            self._seen.add(nonce)
+            self._recent.append(nonce)
+            if len(self._recent) > 4096:
+                self._seen.remove(self._recent.popleft())
+        result = self.schema_provider(dict(request), peer)
+        expected_phase = 'SCHEMA_PREPARED' if preparing else 'SCHEMA_CONFIRMED'
+        if (type(result) is not dict or result.get('phase') != expected_phase or
+                result.get('operationID') != request['operationID'] or
+                result.get('runtimeInstanceID') != request['runtimeInstanceID'] or
+                result.get('sessionNonce') != request['sessionNonce'] or
+                result.get('fRevision') != request['fRevision'] or
+                result.get('fOperation') != request['fOperation'] or
+                result.get('fDigest') != request['fDigest'] or
+                result.get('ddlDigest') != request['ddlDigest']):
+            raise CapacityWireError('Host schema journal did not commit exact operation')
+        record_digest = hex_id(result.get('recordDigest'))
+        if not self.current_runtime(request['runtimeInstanceID'], request['sessionNonce'], peer):
+            raise CapacityWireError('Server changed during schema transition')
+        fields = {name: value for name, value in request.items() if name != 'mac'}
+        fields['kind'] = result['phase']
+        fields['recordDigest'] = record_digest
+        return _signed(fields, self.key, RESPONSE_DOMAIN)
 
     def _exchange_observation(self, request, peer):
         if self.observation_cache is None or request['wireVersion'] != '1':

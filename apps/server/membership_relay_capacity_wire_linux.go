@@ -31,6 +31,7 @@ const (
 	relayCapacityNeutralObservationDomain = "pawtalk/relay-capacity/observation-request/v1"
 	relayCapacityNeutralQualifiedDomain   = "pawtalk/relay-capacity/qualified-request/v1"
 	relayCapacityNeutralBootstrapDomain   = "pawtalk/relay-capacity/bootstrap-request/v1"
+	relayCapacityNeutralSchemaDomain      = "pawtalk/relay-capacity/schema-request/v1"
 )
 
 var errRelayCapacityNeutral = errors.New("unqualified neutral Relay capacity channel")
@@ -38,6 +39,7 @@ var relayCapacityNeutralRequestFields = []string{"wireVersion", "kind", "runtime
 var relayCapacityNeutralResponseFields = []string{"wireVersion", "kind", "runtimeInstanceID", "requestNonce", "commandRevision", "commandDigest", "sessionNonce", "operationID", "state", "command", "mac"}
 var relayCapacityNeutralProofResponseFields = []string{"wireVersion", "kind", "runtimeInstanceID", "requestNonce", "commandRevision", "commandDigest", "sessionNonce", "operationID", "state", "command", "proof", "mac"}
 var relayCapacityNeutralChallengeResponseFields = []string{"wireVersion", "kind", "runtimeInstanceID", "requestNonce", "commandRevision", "commandDigest", "sessionNonce", "operationID", "state", "command", "observationNonce", "observationScope", "mac"}
+var relayCapacityNeutralSchemaResponseFields = []string{"wireVersion", "kind", "runtimeInstanceID", "sessionNonce", "requestNonce", "operationID", "state", "fRevision", "fOperation", "fDigest", "ddlDigest", "preparedDigest", "recordDigest", "mac"}
 
 type relayCapacityNeutralClient struct {
 	socket      string
@@ -126,6 +128,9 @@ func relayCapacityNeutralVerify(record map[string]any, key [32]byte) error {
 		fields = relayCapacityNeutralProofResponseFields
 	} else if relayCapacityString(record, "kind") == "CHALLENGE" {
 		fields = relayCapacityNeutralChallengeResponseFields
+	} else if relayCapacityString(record, "kind") == "SCHEMA_PREPARED" ||
+		relayCapacityString(record, "kind") == "SCHEMA_CONFIRMED" {
+		fields = relayCapacityNeutralSchemaResponseFields
 	}
 	if !relayCapacityFields(record, fields) {
 		return errRelayCapacityNeutral
