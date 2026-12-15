@@ -60,6 +60,38 @@ func TestRelayCapacitySchemaGenesisRequiresExactCurrentF(t *testing.T) {
 	}
 }
 
+func TestRelayCapacitySchemaSnapshotDistinguishesAbsenceFromEmptyTable(t *testing.T) {
+	fixture := newProtectedRelayEnrollmentTestFixture(t)
+	store := fixture.runtime.store
+	for _, setting := range []string{`PRAGMA journal_mode=WAL`, `PRAGMA synchronous=FULL`} {
+		if _, err := store.db.ExecContext(t.Context(), setting); err != nil {
+			t.Fatal(err)
+		}
+	}
+	read := func(want relayCapacitySchemaState) {
+		t.Helper()
+		f, state, err := store.readRelayCapacitySchemaStateWithFullF(t.Context(), fixture.scope)
+		if err != nil || f != fixture.initial || state != want {
+			t.Fatalf("schema snapshot: F=%+v state=%q error=%v, want F=%+v state=%q",
+				f, state, err, fixture.initial, want)
+		}
+	}
+	read(relayCapacitySchemaAbsent)
+	if err := store.createRelayCapacityProjectionTableWithFullF(t.Context(), fixture.scope, fixture.initial); err != nil {
+		t.Fatal(err)
+	}
+	read(relayCapacitySchemaEmpty)
+	if _, err := store.db.ExecContext(t.Context(), `DROP TABLE relay_capacity_projection`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.ExecContext(t.Context(), `CREATE TABLE relay_capacity_projection (id INTEGER PRIMARY KEY)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := store.readRelayCapacitySchemaStateWithFullF(t.Context(), fixture.scope); !errors.Is(err, errRelayCapacityProjection) {
+		t.Fatalf("accepted foreign empty capacity schema: %v", err)
+	}
+}
+
 func testRelayCapacityProjectionStore(t *testing.T) (*membershipStore, string, []byte, []byte) {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "standalone.sqlite")

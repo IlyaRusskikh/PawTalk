@@ -389,6 +389,10 @@ func TestRelayCapacityObservationReadsExactFSCInOneSnapshot(t *testing.T) {
 	if err := store.commitRelayCapacityProjection(t.Context(), projectionRaw, commandRaw, nil); err != nil {
 		t.Fatal(err)
 	}
+	if f, state, err := store.readRelayCapacitySchemaStateWithFullF(t.Context(), fixture.scope); err != nil ||
+		f != fixture.initial || state != relayCapacitySchemaPopulated {
+		t.Fatalf("populated schema snapshot: F=%+v state=%q error=%v", f, state, err)
+	}
 	observation := read()
 	if observation["s"].(map[string]any)["capacityHeadDigest"] != strings.Repeat("a", 64) ||
 		observation["c"].(map[string]any)["commandRevision"] != "1" {
