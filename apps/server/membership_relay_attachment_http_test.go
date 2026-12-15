@@ -326,6 +326,38 @@ func signInRelayAttachmentHTTPTestPeer(t *testing.T, ctx context.Context, peer *
 	return headers
 }
 
+func TestRelayMailboxSessionCapacityIsRetryable(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	fixture := newManagedAttachmentTestFixture(t, ctx)
+	fixture.gate.operations = newRelayOperations(fixture.gate.clock())
+	fixture.gate.runtime.limits.MaxPending = 1
+	dial := startRelayAttachmentHTTPTestServer(t, newRelayMailboxHTTPHandler(relayDeviceMailbox{gate: fixture.gate}, 2))
+	first, second := dial(ctx), dial(ctx)
+	claim := fixture.claim
+	begin := map[string]any{"op": "begin", "profileId": claim.ProfileID, "deviceId": claim.DeviceID,
+		"rosterHead": claim.RosterHead, "scopes": claim.Scopes}
+	readRelayAttachmentHTTPTestResponse(t, first.post(t, ctx, begin), http.StatusOK, nil)
+	var busy map[string]string
+	readRelayAttachmentHTTPTestResponse(t, second.post(t, ctx, begin), http.StatusServiceUnavailable, &busy)
+	if busy["error"] != "unavailable" {
+		t.Fatalf("session capacity response = %v, want retryable unavailable", busy)
+	}
+	begin["profileId"] = "not-an-authorized-profile"
+	var denied map[string]string
+	readRelayAttachmentHTTPTestResponse(t, second.post(t, ctx, begin), http.StatusForbidden, &denied)
+	if denied["error"] != "denied" {
+		t.Fatalf("unauthorized session response = %v, want denied", denied)
+	}
+	fixture.gate.operations.mu.Lock()
+	busyCount := fixture.gate.operations.windows[1].counts[relayOperationBusy]
+	authDeniedCount := fixture.gate.operations.windows[1].counts[relayOperationAuthDenied]
+	fixture.gate.operations.mu.Unlock()
+	if busyCount != 1 || authDeniedCount != 1 {
+		t.Fatalf("operation counts busy=%d authDenied=%d, want one of each", busyCount, authDeniedCount)
+	}
+}
+
 func TestRelayAttachmentHTTPResumesFromCommittedUploadPrefix(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
 	defer cancel()

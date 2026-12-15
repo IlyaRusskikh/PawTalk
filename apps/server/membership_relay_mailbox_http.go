@@ -545,7 +545,8 @@ func (handler *relayMailboxHTTPHandler) ServeHTTP(w http.ResponseWriter, r *http
 			return
 		}
 		handler.mailbox.gate.recordOperationError(err, request.op == "begin" || request.op == "finish")
-		if (errors.Is(err, errRelayIngressPaused) || errors.Is(err, errRelayRequestRate) || errors.Is(err, errRelayResourcePressure)) &&
+		if (errors.Is(err, errRelayIngressPaused) || errors.Is(err, errRelayRequestRate) ||
+			errors.Is(err, errRelayResourcePressure) || errors.Is(err, errRelaySessionCapacity)) &&
 			!written && ctx.Err() == nil {
 			if err := writeRelayMailboxHTTP(w, http.StatusServiceUnavailable, map[string]string{"error": "unavailable"}); err != nil {
 				panic(http.ErrAbortHandler)

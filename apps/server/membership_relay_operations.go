@@ -163,6 +163,8 @@ func (gate *relayAuthorityGate) recordOperationError(err error, authenticating b
 		} else {
 			gate.recordOperation(relayOperationRequestRateDenied, 1)
 		}
+	case errors.Is(err, errRelaySessionCapacity):
+		gate.recordOperation(relayOperationBusy, 1)
 	case errors.Is(err, errRelayEnrollmentCapacity), errors.Is(err, relaypolicy.ErrProfileLimit),
 		errors.Is(err, relaypolicy.ErrExternalLimit), errors.Is(err, relaypolicy.ErrProfileGrantLimit),
 		errors.Is(err, relaypolicy.ErrIssuerGrantLimit), errors.Is(err, relaypolicy.ErrStoredGrantLimit),
