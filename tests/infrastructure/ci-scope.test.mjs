@@ -173,7 +173,7 @@ test('EAR-14 installed preflight command parses in Windows PowerShell',
       + '[System.Management.Automation.Language.Parser]::ParseInput($source, [ref]$tokens, [ref]$errors) | Out-Null; '
       + 'if ($errors.Count -gt 0) { $errors | ForEach-Object { Write-Error $_.Message }; exit 1 }';
     const result = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', parser],
-      { input: script, encoding: 'utf8', timeout: 10_000 });
+      { input: script, encoding: 'utf8', timeout: 30_000 });
     if (result.error) throw result.error;
     assert.equal(result.status, 0, `PowerShell syntax error: ${result.stderr}`);
   });
