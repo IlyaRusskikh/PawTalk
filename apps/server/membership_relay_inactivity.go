@@ -120,6 +120,15 @@ func (gate *relayAuthorityGate) reuseOpenGrantInactivity(ctx context.Context,
 // An open marker is durable before accepting sessions. A crash, uncertain
 // Host transition or launch without tracking cannot certify legacy silence.
 func (gate *relayAuthorityGate) openGrantInactivity(ctx context.Context, policy *relayGrantInactivityPolicy) error {
+	return gate.openGrantInactivityExact(ctx, policy, "", nil, nil)
+}
+
+// openGrantInactivityExact is used only after an independent Host permit has
+// pinned the predecessor and operation. The caller's verifier runs inside the
+// F writer transaction, so S/C and broker state cannot change underneath it.
+func (gate *relayAuthorityGate) openGrantInactivityExact(ctx context.Context,
+	policy *relayGrantInactivityPolicy, exactOperation string,
+	expectedF *relayHostAuthorityHead, verify relayAuthorityMutation) error {
 	if policy == nil {
 		present, err := relayTablePresent(ctx, gate.authority.db, relayInactivityCoverageTable)
 		if err != nil || !present {
@@ -133,12 +142,27 @@ func (gate *relayAuthorityGate) openGrantInactivity(ctx context.Context, policy 
 	defer release()
 	now := gate.clock().UnixMilli()
 	scope := gate.authority.scope
-	operation, err := randomHex(32)
-	if err != nil {
-		return err
+	operation := exactOperation
+	if operation == "" {
+		var err error
+		operation, err = randomHex(32)
+		if err != nil {
+			return err
+		}
+	} else if !validHexID(operation, 64) || expectedF == nil || !expectedF.valid() ||
+		policy == nil || verify == nil || operation == expectedF.Operation {
+		return errRelayHostObservationDenied
+	}
+	if expectedF != nil && observation.head != *expectedF {
+		return errRelayHostObservationDenied
 	}
 	var next relayInactivityCoverage
 	_, err = gate.changeObserved(held, observation, operation, func(ctx context.Context, tx *sql.Tx) error {
+		if verify != nil {
+			if err := verify(ctx, tx); err != nil {
+				return err
+			}
+		}
 		previous, err := readRelayInactivityCoverage(ctx, tx, scope)
 		if err != nil {
 			return err

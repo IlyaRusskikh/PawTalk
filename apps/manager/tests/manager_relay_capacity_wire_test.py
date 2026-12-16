@@ -12,9 +12,11 @@ import unittest
 from unittest.mock import patch
 
 from pawtalk_manager.relay_capacity_records import ZERO_DIGEST
+from pawtalk_manager.relay_capacity_observation import CapacityObservationCache
 from pawtalk_manager.relay_capacity_wire import (
     CapacityWireError, NeutralCapacityWire, REQUEST_DOMAIN, SERVER_MOUNT,
-    INTAKE_PAUSE_REQUEST_DOMAIN,
+    INTAKE_PAUSE_REQUEST_DOMAIN, RESTART_F_REQUEST_DOMAIN, RESPONSE_DOMAIN,
+    _RESTART_F_RESPONSE_KEYS, _verify_signed,
     _read_frame, _signed, command_digest, neutral_capacity_listener, neutral_compose_mount,
     neutral_runtime_ids, serve_neutral_capacity_process,
 )
@@ -119,6 +121,50 @@ class CapacityWireTest(unittest.TestCase):
             self.channel.exchange(_signed(body, KEY, REQUEST_DOMAIN), PEER)
         with self.assertRaises(CapacityWireError):
             self.channel.exchange(_signed(body, KEY, INTAKE_PAUSE_REQUEST_DOMAIN), PEER)
+
+    def test_restart_f_requires_one_use_observation_and_exact_closed_response(self):
+        scope = {'hostAuthorityID': COMMAND['hostAuthorityID'],
+                 'authorityEpoch': COMMAND['authorityEpoch'],
+                 'relayID': COMMAND['relayID'],
+                 'relayGeneration': COMMAND['relayGeneration']}
+        cache = CapacityObservationCache(lambda: scope)
+        opened = dict(COMMAND, desiredState='OPEN')
+        observation = {'scope': scope,
+            'f': {'revision': '1', 'operation': 'a' * 64, 'digest': 'b' * 64},
+            's': {'schemaVersion': '1', **scope, 'capacityRevision': '1',
+                  'policyDigest': COMMAND['policyDigest'], 'capacityHeadDigest': 'c' * 64},
+            'c': {'commandRevision': '1', 'commandDigest': command_digest(opened),
+                  'command': opened}}
+        result = {'phase': 'INTENT', 'sourceFRevision': '1',
+                  'sourceFOperation': 'a' * 64, 'sourceFHead': 'b' * 64,
+                  'sourceCRevision': '1', 'sourceCDigest': command_digest(opened),
+                  'serverSDigest': 'd' * 64, 'renewOperationID': 'e' * 64,
+                  'intentDigest': 'f' * 64}
+        calls = []
+        channel = NeutralCapacityWire(KEY, self.channel.current_runtime,
+            lambda _: False, observation_cache=cache,
+            restart_f_provider=lambda runtime, session, peer, checked, expiry:
+                calls.append((runtime, session, peer, checked)) or result)
+        body = {'wireVersion': '1', 'kind': 'GET_RESTART_F', 'runtimeInstanceID': RUNTIME,
+                'requestNonce': 'a' * 64, 'commandRevision': '0',
+                'commandDigest': ZERO_DIGEST, 'sessionNonce': SESSION,
+                'operationID': ZERO_DIGEST, 'state': 'CLOSED',
+                'observationNonce': cache.challenge(RUNTIME, SESSION, PEER),
+                'observation': observation}
+        with self.assertRaises(CapacityWireError):
+            channel.exchange(_signed(body, KEY, REQUEST_DOMAIN), PEER)
+        response = channel.exchange(_signed(body, KEY, RESTART_F_REQUEST_DOMAIN), PEER)
+        _verify_signed(response, KEY, RESPONSE_DOMAIN, _RESTART_F_RESPONSE_KEYS)
+        self.assertEqual(response['kind'], 'RESTART_F')
+        self.assertEqual(response['restart'], result)
+        self.assertEqual(calls[0][:3], (RUNTIME, SESSION, PEER))
+        with self.assertRaises(CapacityWireError):
+            channel.exchange(_signed(body, KEY, RESTART_F_REQUEST_DOMAIN), PEER)
+        channel.publish(COMMAND)
+        body['requestNonce'] = 'b' * 64
+        body['observationNonce'] = cache.challenge(RUNTIME, SESSION, PEER)
+        with self.assertRaises(CapacityWireError):
+            channel.exchange(_signed(body, KEY, RESTART_F_REQUEST_DOMAIN), PEER)
 
     def test_exact_command_and_drain_ack(self):
         self.assertEqual(command_digest(COMMAND),

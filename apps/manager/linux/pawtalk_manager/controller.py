@@ -2188,11 +2188,16 @@ class Controller:
                         capacity_wire = None
                     if capacity_wire is not None:
                         capacity_worker = capacity_resources.enter_context(
-                            ThreadPoolExecutor(max_workers=1, thread_name_prefix='pawtalk-relay-capacity'))
+                            ThreadPoolExecutor(max_workers=2 if hasattr(capacity_wire, 'restart_driver')
+                                               else 1, thread_name_prefix='pawtalk-relay-capacity'))
                         capacity_cancel = Event()
                         capacity_job = capacity_worker.submit(serve_neutral_capacity_process,
                             capacity_listener, capacity_wire, process, capacity_cancel)
                         capacity_resources.callback(capacity_job.result)
+                        restart_driver = getattr(capacity_wire, 'restart_driver', None)
+                        if restart_driver is not None:
+                            restart_job = capacity_worker.submit(restart_driver, capacity_cancel)
+                            capacity_resources.callback(restart_job.result)
                         capacity_resources.callback(capacity_cancel.set)
                 def serve_authority():
                     if on_ready is not None:

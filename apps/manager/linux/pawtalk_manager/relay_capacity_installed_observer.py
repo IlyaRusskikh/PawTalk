@@ -2,9 +2,13 @@
 
 An existing exact Host identity always permits only qualified observation.
 Complete, reconciled Host journals can additionally attach the isolated
-capacity coordinator; ordinary Community startup still has no qualified
-Server owner/OPEN path. First identity creation is separately witnessed.
+capacity coordinator. An exact retired generation can renew its Server owner
+through the closed restart lane. First identity creation is separately witnessed.
 """
+
+import logging
+import secrets
+from time import monotonic
 
 from .relay_capacity_installed_identity import InstalledCapacityHostIdentity
 from .relay_capacity_observation import CapacityObservationCache
@@ -187,6 +191,116 @@ def installed_closed_observer_factory(control_root):
             store, anchors, commands, recovery, coordinator_type = qualified
             live_f, server_c, server_s = cache.predicates(peer, current_runtime)
 
+            def restart_f_provider(runtime, session, candidate_peer, checked, expiry):
+                """Bind one closed successor F to retained P and exact old S/C."""
+                from .config import lock
+                from .relay_capacity_anchor import verify_anchor
+                from .relay_capacity_command_journal import restart_server_s_digest
+                from .relay_capacity_operator_plan import broker_budget_digest
+                from .relay_capacity_records import decimal, head_digest
+                from .relay_capacity_store import CapacityQuarantined
+                if (candidate_peer != peer or current_runtime(runtime, session, peer) is not True
+                        or monotonic() >= expiry or checked.get('brokerBudgets', {}).get('state') != 'PINNED'):
+                    raise CapacityUnavailable('Closed successor runtime is unverified')
+                with lock(identity.control_root / 'operation.lock', timeout=5):
+                    process.require_live()
+                    if monotonic() >= expiry:
+                        raise CapacityUnavailable('Restart observation expired')
+                    journal_records = commands._records_locked()
+                    if not journal_records or journal_records[-1]['phase'] not in (
+                            'RETIRED', 'RESTART_F_INTENT'):
+                        if journal_records and journal_records[-1]['phase'] == 'RESTART_CLOSED':
+                            return None
+                        return None
+                    last = journal_records[-1]
+                    retired = journal_records[-2] if last['phase'] == 'RESTART_F_INTENT' else last
+                    old = journal_records[-4] if last['phase'] == 'RESTART_F_INTENT' else journal_records[-3]
+                    command = old['command']
+                    state = store._state_locked()
+                    anchor_records = anchors._read_locked()
+                    floor = recovery._read(identity.record['project'], binding['generation'],
+                        require_artifact=True, relay_id=binding['relayId'])
+                    authority = floor['authority']
+                    current_f = authority['committed']
+                    if (authority['pending'] is not None or authority.get('quarantined') or
+                            authority.get('genesisAvailable') is True or
+                            not recovery._lineage_available() or
+                            checked['f'] != {'revision': str(current_f['revision']),
+                                'operation': current_f['operation'], 'digest': current_f['digest']} or
+                            checked['c'] != {'commandRevision': command['commandRevision'],
+                                'commandDigest': old['commandDigest'], 'command': command} or
+                            state['status'] != 'ready' or state['policy'] is None or
+                            state['policy']['schemaVersion'] != '2' or
+                            broker_budget_digest(checked['brokerBudgets']) !=
+                            state['policy']['operatorPlan']['brokerBudgetDigest'] or
+                            state['policy']['policyDigest'] != command['policyDigest'] or
+                            state['policy']['capacityRevision'] != command['capacityRevision'] or
+                            checked['s'] != {'schemaVersion': '1',
+                                'hostAuthorityID': state['policy']['hostAuthorityID'],
+                                'authorityEpoch': state['policy']['authorityEpoch'],
+                                'relayID': state['policy']['relayID'],
+                                'relayGeneration': state['policy']['relayGeneration'],
+                                'capacityRevision': state['policy']['capacityRevision'],
+                                'policyDigest': state['policy']['policyDigest'],
+                                'capacityHeadDigest': head_digest(state['head'])} or
+                            not anchor_records or len(anchor_records) != state['revision'] or
+                            not current_runtime(runtime, session, peer)):
+                        raise CapacityQuarantined('Restart F lacks retained Host P or Server S/C')
+                    verify_anchor(anchor_records[-1], store.key, state['policy'])
+                    recovery.lineage.prove_ancestor(
+                        {'revision': decimal(anchor_records[-1]['anchorFRevision'], positive=True),
+                         'operation': anchor_records[-1]['anchorFOperation'],
+                         'digest': anchor_records[-1]['anchorFHead']}, current_f,
+                        project=identity.record['project'], relay_id=binding['relayId'],
+                        generation=binding['generation'])
+                    s_digest = restart_server_s_digest(checked['s'])
+                    if last['phase'] == 'RETIRED':
+                        source = dict(checked['f'])
+                        last = commands.append_restart_f_intent_locked(runtime, session,
+                            source, s_digest, secrets.token_hex(32),
+                            verified_new_runtime=lambda r, s: (r, s) == (runtime, session) and
+                                current_runtime(r, s, peer),
+                            verified_host_policy=lambda c, f: c == command and f == source,
+                            verified_server_fsc=lambda r, s, f, sd, cr, cd:
+                                (r, s, f, sd, cr, cd) == (runtime, session, source,
+                                    s_digest, retired['observedServerRevision'],
+                                    retired['observedServerDigest']))
+                    else:
+                        if (last['restartRuntimeInstanceID'] != runtime or
+                                last['restartSessionNonce'] != session or
+                                last['restartServerSDigest'] != s_digest):
+                            raise CapacityQuarantined('Restart F intent belongs to another process')
+                    source = {'revision': last['restartSourceFRevision'],
+                              'operation': last['restartSourceFOperation'],
+                              'digest': last['restartSourceFHead']}
+                    phase = 'INTENT'
+                    if checked['f'] != source:
+                        if (decimal(checked['f']['revision']) != decimal(source['revision']) + 1 or
+                                checked['f']['operation'] != last['renewOperationID'] or
+                                checked['f']['digest'] == source['digest']):
+                            raise CapacityQuarantined('Restart F advanced outside the pinned operation')
+                        f_head = {'revision': checked['f']['revision'],
+                                  'operation': checked['f']['operation'], 'digest': checked['f']['digest']}
+                        commands.append_restart_closed_locked(runtime, session, f_head,
+                            s_digest, retired['observedServerRevision'],
+                            retired['observedServerDigest'],
+                            verified_old_runtime_closed=lambda record: record == retired,
+                            verified_new_runtime=lambda r, s: (r, s) == (runtime, session) and
+                                current_runtime(r, s, peer),
+                            verified_host_policy=lambda c, f: c == command and f == f_head,
+                            verified_server_fsc=lambda r, s, f, sd, cr, cd:
+                                (r, s, f, sd, cr, cd) == (runtime, session, f_head,
+                                    s_digest, retired['observedServerRevision'],
+                                    retired['observedServerDigest']))
+                        phase = 'CLOSED'
+                    return {'phase': phase, 'sourceFRevision': source['revision'],
+                            'sourceFOperation': source['operation'], 'sourceFHead': source['digest'],
+                            'serverSDigest': s_digest,
+                            'sourceCRevision': retired['observedServerRevision'],
+                            'sourceCDigest': retired['observedServerDigest'],
+                            'renewOperationID': last['renewOperationID'],
+                            'intentDigest': last['recordDigest']}
+
             def pinned_budgets(command, head, candidate_peer):
                 if candidate_peer != peer:
                     return None
@@ -208,6 +322,65 @@ def installed_closed_observer_factory(control_root):
                 pinned_budgets, runtime_epoch=runtime_epoch)
             wire.proof_provider = wire.installed_coordinator.proof_provider
             wire.operator_plan_provider = wire.installed_coordinator.operator_plan_provider
+            wire.restart_f_provider = restart_f_provider
+
+            def restart_driver(cancellation):
+                """Issue P2/C only after the exact successor F barrier is durable."""
+                from .config import lock
+                from .relay_capacity_records import decimal
+                while not cancellation.wait(0.2):
+                    try:
+                        process.require_live()
+                        with lock(identity.control_root / 'operation.lock', timeout=5):
+                            records = commands._records_locked()
+                            if not records:
+                                return
+                            if records[-1]['phase'] in ('RETIRED', 'RESTART_F_INTENT'):
+                                continue
+                            if records[-1]['phase'] != 'RESTART_CLOSED':
+                                return
+                            barrier = records[-1]
+                            if ((barrier['restartRuntimeInstanceID'],
+                                    barrier['restartSessionNonce']) != (runtime_id, session_nonce)):
+                                return
+                            state = store._state_locked()
+                            if (state['status'] != 'ready' or
+                                    state['policy']['schemaVersion'] != '2' or
+                                    state['policy']['capacityRevision'] !=
+                                    barrier['command']['capacityRevision'] or
+                                    state['policy']['policyDigest'] !=
+                                    barrier['command']['policyDigest']):
+                                return
+                            policy = state['policy']
+                            revision = decimal(policy['capacityRevision'], positive=True)
+                            command_revision = decimal(
+                                barrier['command']['commandRevision'], positive=True) + 1
+                        wire.installed_coordinator.apply_after_drain(
+                            binding['relayId'], binding['generation'], policy['limits'],
+                            revision, secrets.token_hex(32), secrets.token_hex(32),
+                            command_revision, runtime_id, session_nonce, timeout=120,
+                            operator_plan=policy['operatorPlan'])
+                        return
+                    except (OSError, ValueError) as error:
+                        # A failure before DRAIN_INTENT may be retried with a
+                        # fresh operation. Once C advances, its exact durable
+                        # operation needs explicit reconciliation.
+                        try:
+                            records = commands.read()
+                            retryable = (records and records[-1]['phase'] == 'RESTART_CLOSED' and
+                                records[-1]['restartRuntimeInstanceID'] == runtime_id and
+                                records[-1]['restartSessionNonce'] == session_nonce)
+                        except (OSError, ValueError):
+                            retryable = False
+                        if retryable and not cancellation.wait(2):
+                            continue
+                        logging.warning('DM Relay restart policy remains closed: %s',
+                                        type(error).__name__)
+                        return
+
+            if command_records and command_records[-1]['phase'] in (
+                    'RETIRED', 'RESTART_F_INTENT', 'RESTART_CLOSED'):
+                wire.restart_driver = restart_driver
         return wire
 
     return factory

@@ -35,6 +35,7 @@ QUALIFIED_REQUEST_DOMAIN = 'pawtalk/relay-capacity/qualified-request/v1'
 BOOTSTRAP_REQUEST_DOMAIN = 'pawtalk/relay-capacity/bootstrap-request/v1'
 OPERATOR_PLAN_REQUEST_DOMAIN = 'pawtalk/relay-capacity/operator-plan-request/v1'
 INTAKE_PAUSE_REQUEST_DOMAIN = 'pawtalk/relay-capacity/intake-pause-request/v1'
+RESTART_F_REQUEST_DOMAIN = 'pawtalk/relay-capacity/restart-f-request/v1'
 SCHEMA_REQUEST_DOMAIN = 'pawtalk/relay-capacity/schema-request/v1'
 SERVER_MOUNT = '/run/pawtalk/relay-capacity'
 RUNTIME_ID_DOMAIN = b'pawtalk/relay-capacity/runtime-instance/v1\n'
@@ -54,6 +55,10 @@ _RESPONSE_KEYS = _REQUEST_KEYS | {'command'}
 _PROOF_RESPONSE_KEYS = _RESPONSE_KEYS | {'proof'}
 _OPERATOR_PLAN_RESPONSE_KEYS = _RESPONSE_KEYS | {'operatorPlan', 'operatorPlanDigest', 'policyDigest'}
 _INTAKE_PAUSE_RESPONSE_KEYS = _RESPONSE_KEYS | {'pausedIngress', 'fDigest', 'sDigest', 'cDigest', 'policyDigest'}
+_RESTART_F_RESPONSE_KEYS = _RESPONSE_KEYS | {'restart'}
+_RESTART_F_FIELDS = {'phase', 'sourceFRevision', 'sourceFOperation', 'sourceFHead',
+                     'serverSDigest', 'sourceCRevision', 'sourceCDigest',
+                     'renewOperationID', 'intentDigest'}
 _OBSERVATION_REQUEST_KEYS = _REQUEST_KEYS | {'observationNonce', 'observation'}
 _QUALIFIED_REQUEST_KEYS = _OBSERVATION_REQUEST_KEYS
 _CHALLENGE_RESPONSE_KEYS = _RESPONSE_KEYS | {'observationNonce', 'observationScope'}
@@ -209,12 +214,14 @@ class NeutralCapacityWire:
 
     def __init__(self, transport_key, current_runtime, authorize_open, proof_provider=None,
                  observation_cache=None, schema_provider=None, observation_guard=None,
-                 operator_plan_provider=None, intake_pause_provider=None):
+                 operator_plan_provider=None, intake_pause_provider=None,
+                 restart_f_provider=None):
         if (type(transport_key) is not bytes or len(transport_key) != 32
                 or not callable(current_runtime) or not callable(authorize_open)
                 or proof_provider is not None and not callable(proof_provider)
                 or operator_plan_provider is not None and not callable(operator_plan_provider)
                 or intake_pause_provider is not None and not callable(intake_pause_provider)
+                or restart_f_provider is not None and not callable(restart_f_provider)
                 or schema_provider is not None and not callable(schema_provider)
                 or observation_guard is not None and not callable(observation_guard)):
             raise CapacityWireError('Invalid neutral capacity transport owner')
@@ -224,6 +231,7 @@ class NeutralCapacityWire:
         self.proof_provider = proof_provider
         self.operator_plan_provider = operator_plan_provider
         self.intake_pause_provider = intake_pause_provider
+        self.restart_f_provider = restart_f_provider
         self.observation_cache = observation_cache
         self.schema_provider = schema_provider
         self.observation_guard = observation_guard
@@ -301,6 +309,8 @@ class NeutralCapacityWire:
             raise CapacityWireError('Invalid capacity request')
         if request.get('kind') in ('SCHEMA_PREPARE', 'SCHEMA_CONFIRM'):
             return self._exchange_schema(request, peer)
+        if request.get('kind') == 'GET_RESTART_F':
+            return self._exchange_restart_f(request, peer)
         observation_kind = request.get('kind') in ('OBSERVE_CHALLENGE', 'OBSERVE')
         kind = request.get('kind')
         _verify_signed(request, self.key,
@@ -441,6 +451,51 @@ class NeutralCapacityWire:
                 fields['command'] = {}
                 fields.update(pause)
             return _signed(fields, self.key, RESPONSE_DOMAIN)
+
+    def _exchange_restart_f(self, request, peer):
+        """Issue one Host-journaled F operation to an exact closed runtime."""
+        if self.restart_f_provider is None or self.observation_cache is None:
+            raise CapacityWireError('Host restart F authority is unavailable')
+        _verify_signed(request, self.key, RESTART_F_REQUEST_DOMAIN,
+                       _QUALIFIED_REQUEST_KEYS)
+        runtime = hex_id(request['runtimeInstanceID'])
+        session = hex_id(request['sessionNonce'])
+        nonce = hex_id(request['requestNonce'])
+        if (request['wireVersion'] != '1' or request['state'] != 'CLOSED' or
+                any(request[name] != value for name, value in _EMPTY.items()) or
+                self.current_runtime(runtime, session, peer) is not True):
+            raise CapacityWireError('Foreign or malformed restart F request')
+        with self._condition:
+            if self._command is not None or nonce in self._seen:
+                raise CapacityWireError('Restart F requires an idle exact process')
+            self._seen.add(nonce)
+            self._recent.append(nonce)
+            if len(self._recent) > 4096:
+                self._seen.remove(self._recent.popleft())
+        checked, expiry = self.observation_cache.consume(runtime, session, peer,
+            request['observationNonce'], request['observation'])
+        if checked['s'] is None or checked['c'] is None:
+            raise CapacityWireError('Restart F requires existing Server S/C')
+        restart = self.restart_f_provider(runtime, session, peer, checked, expiry)
+        if restart is not None:
+            _check_exact(restart, _RESTART_F_FIELDS)
+            if restart['phase'] not in ('INTENT', 'CLOSED'):
+                raise CapacityWireError('Invalid Host restart F phase')
+            decimal(restart['sourceFRevision'], positive=True)
+            decimal(restart['sourceCRevision'], positive=True)
+            for name in _RESTART_F_FIELDS - {'phase', 'sourceFRevision', 'sourceCRevision'}:
+                hex_id(restart[name])
+        if self.current_runtime(runtime, session, peer) is not True:
+            raise CapacityWireError('Restart F runtime changed')
+        with self._condition:
+            if self._command is not None:
+                raise CapacityWireError('Capacity command appeared during F renewal')
+        fields = {'wireVersion': '1', 'kind': 'RESTART_F' if restart else 'RESTART_NONE',
+                  'runtimeInstanceID': runtime, 'requestNonce': nonce,
+                  **_EMPTY, 'sessionNonce': session, 'state': 'CLOSED', 'command': {}}
+        if restart:
+            fields['restart'] = restart
+        return _signed(fields, self.key, RESPONSE_DOMAIN)
 
     def _exchange_schema(self, request, peer):
         """A distinct closed-only lane; the installed owner supplies durable intent."""

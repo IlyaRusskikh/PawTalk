@@ -188,7 +188,22 @@ func startStandaloneRelayCapacityObservationWithPolicy(ctx context.Context, stor
 			client, err := loadComposeRelayCapacityNeutralClient(binding)
 			if err == nil {
 				err = client.ensureInitialSchema(watchCtx, store, scope)
+				renewed := false
 				if err == nil && base != nil && !budgetsPinned {
+					var permit *relayCapacityRestartPermit
+					permit, err = client.getRestartF(watchCtx, store, scope)
+					if err == nil && permit != nil && permit.phase == "INTENT" {
+						transport, secret, hostErr := newRelayComposeHostTransport(relayComposeAuthorityDirectory)
+						if hostErr == nil {
+							hostErr = renewInstalledRelayCoverage(watchCtx, store, binding,
+								secret, transport, *base, permit)
+						}
+						clear(secret[:])
+						err = hostErr
+						renewed = err == nil
+					}
+				}
+				if err == nil && base != nil && !budgetsPinned && !renewed {
 					transport, secret, hostErr := newRelayComposeHostTransport(relayComposeAuthorityDirectory)
 					if hostErr == nil && base.openEmbeddedPayload != nil {
 						hostErr = errRelayCapacityLifecycle

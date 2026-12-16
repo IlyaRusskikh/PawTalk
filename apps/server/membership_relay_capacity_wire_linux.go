@@ -20,7 +20,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// Isolated EAR-23 Server client. No startup path constructs this client yet.
+// Host capacity wire client used by the installed Relay startup path.
 // Its ephemeral socket key is separate from the Host H/P/M record MAC key.
 const (
 	relayCapacityNeutralMount              = "/run/pawtalk/relay-capacity"
@@ -34,6 +34,7 @@ const (
 	relayCapacityNeutralSchemaDomain       = "pawtalk/relay-capacity/schema-request/v1"
 	relayCapacityNeutralOperatorPlanDomain = "pawtalk/relay-capacity/operator-plan-request/v1"
 	relayCapacityNeutralIntakePauseDomain  = "pawtalk/relay-capacity/intake-pause-request/v1"
+	relayCapacityNeutralRestartFDomain     = "pawtalk/relay-capacity/restart-f-request/v1"
 )
 
 var errRelayCapacityNeutral = errors.New("unqualified neutral Relay capacity channel")
@@ -42,6 +43,7 @@ var relayCapacityNeutralResponseFields = []string{"wireVersion", "kind", "runtim
 var relayCapacityNeutralProofResponseFields = []string{"wireVersion", "kind", "runtimeInstanceID", "requestNonce", "commandRevision", "commandDigest", "sessionNonce", "operationID", "state", "command", "proof", "mac"}
 var relayCapacityNeutralOperatorPlanResponseFields = []string{"wireVersion", "kind", "runtimeInstanceID", "requestNonce", "commandRevision", "commandDigest", "sessionNonce", "operationID", "state", "command", "operatorPlan", "operatorPlanDigest", "policyDigest", "mac"}
 var relayCapacityNeutralIntakePauseResponseFields = []string{"wireVersion", "kind", "runtimeInstanceID", "requestNonce", "commandRevision", "commandDigest", "sessionNonce", "operationID", "state", "command", "pausedIngress", "fDigest", "sDigest", "cDigest", "policyDigest", "mac"}
+var relayCapacityNeutralRestartFResponseFields = []string{"wireVersion", "kind", "runtimeInstanceID", "requestNonce", "commandRevision", "commandDigest", "sessionNonce", "operationID", "state", "command", "restart", "mac"}
 var relayCapacityNeutralChallengeResponseFields = []string{"wireVersion", "kind", "runtimeInstanceID", "requestNonce", "commandRevision", "commandDigest", "sessionNonce", "operationID", "state", "command", "observationNonce", "observationScope", "mac"}
 var relayCapacityNeutralSchemaResponseFields = []string{"wireVersion", "kind", "runtimeInstanceID", "sessionNonce", "requestNonce", "operationID", "state", "fRevision", "fOperation", "fDigest", "ddlDigest", "preparedDigest", "recordDigest", "mac"}
 
@@ -134,6 +136,8 @@ func relayCapacityNeutralVerify(record map[string]any, key [32]byte) error {
 		fields = relayCapacityNeutralOperatorPlanResponseFields
 	} else if relayCapacityString(record, "kind") == "INTAKE_PAUSE" {
 		fields = relayCapacityNeutralIntakePauseResponseFields
+	} else if relayCapacityString(record, "kind") == "RESTART_F" {
+		fields = relayCapacityNeutralRestartFResponseFields
 	} else if relayCapacityString(record, "kind") == "CHALLENGE" {
 		fields = relayCapacityNeutralChallengeResponseFields
 	} else if relayCapacityString(record, "kind") == "SCHEMA_PREPARED" ||

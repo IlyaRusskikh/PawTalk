@@ -25,6 +25,45 @@ func installTestRelayInactivity(t *testing.T, gate *relayAuthorityGate, policy r
 	}
 }
 
+func TestExactRestartInactivityOperationChecksPredecessorAndWriter(t *testing.T) {
+	fixture := newProtectedRelayEnrollmentTestFixture(t)
+	gate := fixture.gate
+	policy := relayGrantInactivityPolicy{idle: 2 * time.Hour, drain: time.Hour}
+	if err := gate.ensureGrantActivitySchema(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	gate.grantActivity = &relayGrantActivityBuffer{limit: gate.authority.maxRows,
+		pending: make(map[relayGrantActivityKey]relaypolicy.GrantActivity)}
+	head, _, err := gate.observeCurrent(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	operation := strings.Repeat("d", 64)
+	wrong := head
+	wrong.Digest = strings.Repeat("e", 64)
+	if err := gate.openGrantInactivityExact(t.Context(), &policy, operation, &wrong,
+		func(context.Context, *sql.Tx) error { return nil }); !errors.Is(err, errRelayHostObservationDenied) {
+		t.Fatalf("foreign F predecessor accepted: %v", err)
+	}
+	if err := gate.openGrantInactivityExact(t.Context(), &policy, operation, &head,
+		func(context.Context, *sql.Tx) error { return errRelayHostObservationDenied }); !errors.Is(err, errRelayHostObservationDenied) {
+		t.Fatalf("writer rejection did not abort F: %v", err)
+	}
+	current, _, err := gate.observeCurrent(t.Context())
+	if err != nil || current != head {
+		t.Fatalf("rejected F operation changed authority: %+v %v", current, err)
+	}
+	if err := gate.openGrantInactivityExact(t.Context(), &policy, operation, &head,
+		func(context.Context, *sql.Tx) error { return nil }); err != nil {
+		t.Fatalf("exact F operation failed: %v", err)
+	}
+	current, _, err = gate.observeCurrent(t.Context())
+	if err != nil || current.Revision != head.Revision+1 || current.Operation != operation ||
+		gate.grantInactivity == nil {
+		t.Fatalf("exact F operation or coverage missing: %+v %v", current, err)
+	}
+}
+
 func TestQualifiedRelayInactivityRetiresExactLineageAfterDrainWithoutFalseAck(t *testing.T) {
 	fixture := newProtectedRelayEnrollmentTestFixture(t)
 	ctx, gate := t.Context(), fixture.gate

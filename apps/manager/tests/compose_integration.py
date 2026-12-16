@@ -13,8 +13,9 @@ Pass --ear24-v3-closed on a Linux host with Docker to check the ordinary
 supervisor's real v3 Host socket, Compose mount and Community-only refusal.
 Pass --ear24-exact-archive PATH with that mode to use the prepared OCI index
 for the installed Server instead of building a source-derived test image.
-Pass --ear24-v2-open to extend the installed scenario through exact Host P v2
-first-policy bootstrap and ordinary Relay OPEN (test-scoped image admission).
+Pass --ear24-v2-open to verify first and second exact OPEN through retained
+Host P v2 and retired-runtime F renewal (test-scoped image admission).
+--ear24-v2-reopen is an alias for the same acceptance path.
 """
 import base64
 from concurrent.futures import ThreadPoolExecutor
@@ -296,7 +297,7 @@ def ear24_test_only_host_genesis(c, installed, runtime_root, relay_id, generatio
     assert release.read_relay_recovery_floor(c.directory)['authority'].get('genesisAvailable') is None
 
 
-def ear24_v3_closed(c, client_file, source, *, open_v2=False):
+def ear24_v3_closed(c, client_file, source, *, open_v2=False, reopen_v2=False):
     """Use the ordinary Supervisor path and a real sibling Compose Server.
 
     This is a hosted Linux test: Docker must see the same /run mount source as
@@ -572,10 +573,16 @@ def ear24_v3_closed(c, client_file, source, *, open_v2=False):
                             'cRevision': None if snapshot['c'] is None else snapshot['c']['commandRevision'],
                             'brokerState': snapshot['brokerBudgets']['state'],
                         }
+                        relay_logs = subprocess.run(['docker', 'logs', current['Id']],
+                            capture_output=True, timeout=10)
+                        relay_lines = [line for line in
+                            (relay_logs.stdout + relay_logs.stderr).decode(errors='replace').splitlines()
+                            if 'DM Relay' in line]
                         raise AssertionError('Ordinary installed Relay did not reach verified OPEN: '
                             f'Host={store.read()["status"]!r}, phases={phases!r}, '
                             f'observation={refreshed!r}, snapshot={summary!r}, '
-                            f'command={None if wire._command is None else wire._command["desiredState"]!r}')
+                            f'command={None if wire._command is None else wire._command["desiredState"]!r}, '
+                            f'Relay lines={relay_lines[-15:]!r}')
                     assert current['Config']['User'] == '65532:65532'
 
                 capacity_supervisor(first_policy, capture_installed_owner,
@@ -585,17 +592,40 @@ def ear24_v3_closed(c, client_file, source, *, open_v2=False):
                 print('PASS EAR-24 exact staged Host P v2 and ordinary installed Relay OPEN; Community healthy')
 
                 def retired_restart(_operator, current):
-                    records = CapacityCommandJournal(c.directory, installed['project'], identity).read()
-                    assert [record['phase'] for record in records[-3:]] == [
-                        'OPEN_CONFIRMED', 'RETIRE_INTENT', 'RETIRED']
-                    assert records[-1]['containerID'] == records[-3]['containerID']
-                    assert current['Id'] != records[-1]['containerID']
-                    assert_community_http(503)
+                    journal = CapacityCommandJournal(c.directory, installed['project'], identity)
+                    deadline = time.monotonic() + (120 if reopen_v2 else 1)
+                    while True:
+                        records = journal.read()
+                        phases = [record['phase'] for record in records]
+                        assert ['RETIRE_INTENT', 'RETIRED'] == phases[5:7], phases
+                        assert records[6]['containerID'] == records[4]['containerID']
+                        assert current['Id'] != records[6]['containerID']
+                        if not reopen_v2:
+                            assert_community_http(503)
+                            break
+                        if (phases[-1] == 'OPEN_CONFIRMED' and len(records) > 7 and
+                                records[-1]['command']['capacityRevision'] == '2'):
+                            assert phases[-10:] == ['OPEN_CONFIRMED', 'RETIRE_INTENT', 'RETIRED',
+                                'RESTART_F_INTENT', 'RESTART_CLOSED', 'DRAIN_INTENT', 'DRAINED',
+                                'POLICY_COMMITTED', 'OPEN_INTENT', 'OPEN_CONFIRMED'], phases
+                            assert store.read()['revision'] == 2
+                            assert_community_http(200)
+                            break
+                        if time.monotonic() >= deadline:
+                            relay_logs = subprocess.run(['docker', 'logs', current['Id']],
+                                capture_output=True, timeout=10)
+                            relay_lines = [line for line in
+                                (relay_logs.stdout + relay_logs.stderr).decode(errors='replace').splitlines()
+                                if 'DM Relay' in line]
+                            raise AssertionError('Second installed OPEN was not confirmed: '
+                                f'phases={phases!r}, Host={store.read()["status"]!r}, '
+                                f'Relay lines={relay_lines[-15:]!r}')
+                        time.sleep(0.25)
 
                 capacity_supervisor(retired_restart, installed_closed_observer_factory(c.directory),
-                                    expected_relay=503)
-                assert CapacityCommandJournal(c.directory, installed['project'], identity).read()[-1]['phase'] == 'RETIRED'
-                print('PASS EAR-24 prior installed OPEN retired before replacement; new Relay closed')
+                                    expected_relay=200 if reopen_v2 else 503)
+                print('PASS EAR-24 exact retired runtime and second OPEN' if reopen_v2 else
+                      'PASS EAR-24 prior installed OPEN retired before replacement; new Relay closed')
 
         # A lost P cannot qualify another Host launch. The exact stock Server
         # can still be started without the Host binding and serves Community.
@@ -669,7 +699,9 @@ def main():
     source = Path(__file__).resolve().parents[3]
     prefix = 'pawtalk-ci-'+uuid.uuid4().hex[:12]
     ear23 = '--ear23-community-only' in sys.argv[1:]
-    ear24_open = '--ear24-v2-open' in sys.argv[1:]
+    ear24_open = ('--ear24-v2-open' in sys.argv[1:] or
+                  '--ear24-v2-reopen' in sys.argv[1:])
+    reopen_v2 = ear24_open
     ear24 = '--ear24-v3-closed' in sys.argv[1:] or ear24_open
     exact_archive = None
     if '--ear24-exact-archive' in sys.argv[1:]:
@@ -815,7 +847,8 @@ def main():
             prepare_migration = '--protected-migration-prepare' in sys.argv[1:]
             if prepare_migration or '--protected-migration' in sys.argv[1:] or ear23 or ear24:
                 if ear24:
-                    ear24_v3_closed(c, root/'client-keys.json', source, open_v2=ear24_open)
+                    ear24_v3_closed(c, root/'client-keys.json', source, open_v2=ear24_open,
+                                    reopen_v2=reopen_v2)
                 else:
                     with lock(c.directory/'operation.lock'):
                         if ear23:
