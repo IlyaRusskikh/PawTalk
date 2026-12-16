@@ -167,9 +167,14 @@ class CapacityCoordinatorTest(unittest.TestCase):
         with self.assertRaises(CapacityQuarantined):
             self.coordinator.apply_after_drain(RELAY, GENERATION, LIMITS, 1,
                 'b' * 64, 'c' * 64, 3, RUNTIME, SESSION, timeout=0.01)
+        callbacks = (self.coordinator.verified_live_server_f,
+                     self.coordinator.verified_server_c, self.coordinator.verified_server_s)
+        bootstrap = self.coordinator.proof_provider(opened, 'd' * 64, PEER, callbacks)
+        self.assertEqual(bootstrap['commandDigest'], command_digest(opened))
+        self.assertEqual(self.commands.read()[-1]['phase'], 'OPEN_INTENT')
         self.server_c = (opened['commandRevision'], command_digest(opened))
         with self.assertRaises(CapacityUnavailable):
-            self.coordinator.confirm_open(opened)
+            self.coordinator.proof_provider(opened, 'f' * 64, PEER, callbacks)
         self.assertEqual(self.commands.read()[-1]['phase'], 'OPEN_INTENT')
         state = self.store.read()
         self.server_s = {'schemaVersion': '1', 'hostAuthorityID': state['policy']['hostAuthorityID'],
@@ -177,7 +182,12 @@ class CapacityCoordinatorTest(unittest.TestCase):
             'relayGeneration': GENERATION, 'capacityRevision': '1',
             'policyDigest': state['policy']['policyDigest'],
             'capacityHeadDigest': head_digest(state['head'])}
-        self.assertEqual(self.coordinator.confirm_open(opened)['phase'], 'OPEN_CONFIRMED')
+        proof = self.coordinator.proof_provider(opened, 'e' * 64, PEER, callbacks)
+        self.assertEqual(self.commands.read()[-1]['phase'], 'OPEN_CONFIRMED')
+        self.assertEqual(proof['commandDigest'], command_digest(opened))
+        repeated = self.coordinator.proof_provider(opened, '1' * 64, PEER, callbacks)
+        self.assertEqual(repeated['commandDigest'], command_digest(opened))
+        self.assertEqual(self.commands.read()[-1]['phase'], 'OPEN_CONFIRMED')
         # The proof callback is still gated by independent Host identity.
         self.host_identity.path.unlink()
         with self.assertRaises((ValueError, CapacityUnavailable)):

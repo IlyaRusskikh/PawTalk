@@ -236,6 +236,20 @@ class CapacityCoordinator:
         if (peer != self.peer or type(predicates) is not tuple or len(predicates) != 3
                 or not all(callable(predicate) for predicate in predicates)):
             raise CapacityWireError('Unqualified capacity proof peer or observation')
+        command_bytes(command)
+        # The first Server S/C is committed while Relay is closed. Once its
+        # exact C is freshly observed, finish the Host OPEN_INTENT before an
+        # ordinary proof can authorize opening. A bootstrap request still sees
+        # predecessor C=0 and cannot take this path.
+        if (command['capacityRevision'] == '1' and
+                self.verified_server_c(command, command['commandRevision'],
+                                       self.commands_digest(command)) is True):
+            try:
+                self.confirm_open(command)
+            except CapacityQuarantined:
+                # Another exact request may already have confirmed it. The
+                # proof below independently checks the current Host journal.
+                pass
         return make_capacity_proof(self.store, self.anchors, self.floor, self.project,
             command, nonce, peer, self.current_runtime, predicates[0],
             self.host_identity, self.commands, predicates[1], predicates[2])
