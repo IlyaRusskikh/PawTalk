@@ -516,10 +516,22 @@ try {
   const sent = await sender.call('sendFriendsConversation', receiver.identity.profileId, message, open.sendToken);
   assert.ok(['queued', 'recovered'].includes(sent.status), `installed send: ${JSON.stringify(sent)}`);
   try {
-    await eventually(() => sender.call('readFriendsDeliveryStatuses', receiver.identity.profileId, open.deliveryToken, [sent.messageId]),
+    let nextReceiverWake = 0;
+    await eventually(async () => {
+      // Both installed profiles share one Windows desktop. Foreground loss
+      // suspends protected work, so let the receiver process consent before
+      // returning the foreground to the sender's pending text worker.
+      if (Date.now() >= nextReceiverWake) {
+        const resumed = await receiver.call('resumeFriendsConversation');
+        assert.ok(!['locked', 'unavailable'].includes(resumed.status));
+        await new Promise(resolve => setTimeout(resolve, 5_000));
+        nextReceiverWake = Date.now() + 12_000;
+      }
+      return sender.call('readFriendsDeliveryStatuses', receiver.identity.profileId, open.deliveryToken, [sent.messageId]);
+    },
       reply => reply?.status === 'ready' && reply.items?.some(item => item.messageId === sent.messageId &&
         ['relay-accepted', 'device-delivered', 'read'].includes(item.deliveryStatus)),
-    'installed text Relay publication', 60_000);
+    'installed text Relay publication', 120_000);
   } catch (error) {
     const currentOpen = await sender.call('openFriendsConversation', receiver.identity.profileId).catch(() => null);
     const diagnostics = currentOpen?.draftToken
