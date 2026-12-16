@@ -145,6 +145,8 @@ test('source-qualified stage copies complete runtime and rejects a later byte ch
       dpapiAddon: dpapi, env });
     assert.equal(manifest.productionActivation, false);
     assert.equal(manifest.signalNativeSha256, binaryDigest);
+    assert.equal(existsSync(path.join(output, 'friends-signal/node_modules/@signalapp/types/node_modules/.bin')), false,
+      'Install-time npm command shims are outside the installed Signal runtime');
     assert.deepEqual(assertFriendsProductionStage(output, env), manifest);
     const packageConfig = withPreparedFriendsNative({ extraMetadata: {}, extraResources: [] }, {
       root, env: { ...env, PAWTALK_FRIENDS_PRODUCTION_STAGE: 'prepared-source-native' },

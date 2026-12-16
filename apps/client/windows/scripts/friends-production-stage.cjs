@@ -173,7 +173,14 @@ function prepareFriendsProductionStage({ root, output, sourceReceipt, sourceBina
     const source = path.join(root, 'node_modules', name);
     const destination = path.join(modules, name);
     fs.mkdirSync(path.dirname(destination), { recursive: true });
-    fs.cpSync(source, destination, { recursive: true, dereference: false });
+    // npm's nested .bin command shims are install-time tools, and
+    // electron-builder excludes them from extraResources. Commit only the
+    // runtime tree that can be compared byte-for-byte with installed bytes.
+    fs.cpSync(source, destination, { recursive: true, dereference: false,
+      filter: file => {
+        const parts = path.relative(source, file).split(path.sep);
+        return !parts.some((part, index) => part === '.bin' && parts[index - 1] === 'node_modules');
+      } });
   }
   const stagedSignal = path.join(modules, '@signalapp/libsignal-client-win32/prebuilds/win32-x64',
     '@signalapp+libsignal-client.node');
