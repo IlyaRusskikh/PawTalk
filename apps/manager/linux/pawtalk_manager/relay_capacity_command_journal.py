@@ -26,7 +26,7 @@ RESTART_FIELDS = COMMAND_FIELDS | {'restartRuntimeInstanceID', 'restartSessionNo
                                    'restartServerSDigest'}
 OPEN_EPOCH_FIELDS = COMMAND_FIELDS | {'containerID', 'containerPID', 'containerStartedAt'}
 PHASES = ('DRAIN_INTENT', 'DRAINED', 'POLICY_COMMITTED', 'OPEN_INTENT', 'OPEN_CONFIRMED',
-          'RESTART_CLOSED')
+          'RETIRE_INTENT', 'RETIRED', 'RESTART_CLOSED')
 
 
 def canonical_command_root(control_root):
@@ -56,15 +56,17 @@ def _validate_record(record, project, identity, previous):
     if type(record) is not dict:
         raise CapacityQuarantined('Invalid Host command journal record')
     fields = (RESTART_FIELDS if record.get('phase') == 'RESTART_CLOSED' else
-              OPEN_EPOCH_FIELDS if record.get('phase') == 'OPEN_CONFIRMED' and
+              OPEN_EPOCH_FIELDS if record.get('phase') in ('RETIRE_INTENT', 'RETIRED') or
+              record.get('phase') == 'OPEN_CONFIRMED' and
               record.get('schemaVersion') == '2' else COMMAND_FIELDS)
     schemas = (('2',) if record.get('phase') == 'RESTART_CLOSED' else
+               ('2',) if record.get('phase') in ('RETIRE_INTENT', 'RETIRED') else
                ('1', '2') if record.get('phase') == 'OPEN_CONFIRMED' else ('1',))
     if (record.keys() != fields or record.get('schemaVersion') not in schemas
             or record['project'] != project or record['phase'] not in PHASES
             or record['previousRecordDigest'] != previous):
         raise CapacityQuarantined('Invalid Host command journal record')
-    if record['phase'] == 'OPEN_CONFIRMED' and record['schemaVersion'] == '2':
+    if record['phase'] in ('OPEN_CONFIRMED', 'RETIRE_INTENT', 'RETIRED') and record['schemaVersion'] == '2':
         hex_id(record['containerID'])
         decimal(record['containerPID'], positive=True)
         if (type(record['containerStartedAt']) is not str or
@@ -161,7 +163,7 @@ class CapacityCommandJournal:
         and OPEN_CONFIRMED; journals cannot testify to their own freshness.
         """
         command_bytes(command)
-        if phase not in PHASES or phase == 'RESTART_CLOSED':
+        if phase not in PHASES or phase in ('RETIRE_INTENT', 'RETIRED', 'RESTART_CLOSED'):
             raise CapacityRecordError('Unknown Host command phase')
         if runtime_epoch is not None and phase != 'OPEN_CONFIRMED':
             raise CapacityRecordError('Container epoch belongs to confirmed OPEN only')
@@ -206,6 +208,68 @@ class CapacityCommandJournal:
             sync_directory(marker.parent)
         return record
 
+    def append_retire_intent_locked(self):
+        """Record intent to stop one exact OPEN before replacing its process.
+
+        This only closes authority. An old schema-v1 OPEN has no container
+        epoch and cannot be retired through the automatic restart path.
+        """
+        records = self._records_locked()
+        if records and records[-1]['phase'] == 'RETIRE_INTENT':
+            return records[-1]
+        if (not records or records[-1]['phase'] != 'OPEN_CONFIRMED' or
+                records[-1]['schemaVersion'] != '2'):
+            raise CapacityUnavailable('No exact installed OPEN to retire')
+        old = records[-1]
+        record = {'schemaVersion': '2', 'project': self.project,
+                  'hostAuthorityID': self.identity['hostAuthorityID'],
+                  'authorityEpoch': self.identity['authorityEpoch'],
+                  'phase': 'RETIRE_INTENT', 'command': dict(old['command']),
+                  'commandDigest': old['commandDigest'],
+                  'previousRecordDigest': old['recordDigest'],
+                  'observedServerRevision': old['observedServerRevision'],
+                  'observedServerDigest': old['observedServerDigest'],
+                  'containerID': old['containerID'],
+                  'containerPID': old['containerPID'],
+                  'containerStartedAt': old['containerStartedAt']}
+        record['recordDigest'] = record_digest(record)
+        _validate_record(record, self.project, self.identity, old['recordDigest'])
+        self._validate_candidate(records, record)
+        frame = _frame('command', record, self.key)
+        descriptor = _open_file(self.path, os.O_WRONLY | os.O_APPEND)
+        try:
+            if os.write(descriptor, frame) != len(frame):
+                raise CapacityUnavailable('Short Host retirement intent write')
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+        return record
+
+    def append_retired_locked(self, verified_old_runtime_closed):
+        """Confirm the intent's exact process is stopped with restart disabled."""
+        records = self._records_locked()
+        if records and records[-1]['phase'] == 'RETIRED':
+            return records[-1]
+        if not records or records[-1]['phase'] != 'RETIRE_INTENT':
+            raise CapacityUnavailable('No exact retirement intent to confirm')
+        intent = records[-1]
+        epoch = (intent['containerID'], int(intent['containerPID']), intent['containerStartedAt'])
+        if not callable(verified_old_runtime_closed) or verified_old_runtime_closed(epoch) is not True:
+            raise CapacityUnavailable('Prior Relay process exit is unconfirmed')
+        record = dict(intent, phase='RETIRED', previousRecordDigest=intent['recordDigest'])
+        record['recordDigest'] = record_digest(record)
+        _validate_record(record, self.project, self.identity, intent['recordDigest'])
+        self._validate_candidate(records, record)
+        frame = _frame('command', record, self.key)
+        descriptor = _open_file(self.path, os.O_WRONLY | os.O_APPEND)
+        try:
+            if os.write(descriptor, frame) != len(frame):
+                raise CapacityUnavailable('Short Host retired process write')
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+        return record
+
     def append_restart_closed_locked(self, runtime, session, f_head, s_digest,
                                      observed_server_revision, observed_server_digest,
                                      *, verified_old_runtime_closed, verified_new_runtime,
@@ -229,16 +293,17 @@ class CapacityCommandJournal:
         decimal(observed_server_revision)
         hex_id(observed_server_digest, allow_zero=True)
         records = self._records_locked()
-        if not records or records[-1]['phase'] not in ('OPEN_INTENT', 'OPEN_CONFIRMED', 'RESTART_CLOSED'):
+        if not records or records[-1]['phase'] not in ('RETIRED', 'RESTART_CLOSED'):
             raise CapacityQuarantined('No restartable Host OPEN')
         last = records[-1]
-        old = records[-2] if last['phase'] == 'RESTART_CLOSED' else last
+        retired = records[-2] if last['phase'] == 'RESTART_CLOSED' else last
+        old = records[-4] if last['phase'] == 'RESTART_CLOSED' else records[-3]
         command = old['command']
         if (runtime == command['runtimeInstanceID'] or session == command['sessionNonce']
                 or not all(callable(predicate) for predicate in
                            (verified_old_runtime_closed, verified_new_runtime,
                             verified_host_policy, verified_server_fsc))
-                or verified_old_runtime_closed(command) is not True
+                or verified_old_runtime_closed(retired) is not True
                 or verified_new_runtime(runtime, session) is not True
                 or verified_host_policy(command, f_head) is not True
                 or verified_server_fsc(runtime, session, f_head, s_digest,
@@ -248,7 +313,7 @@ class CapacityCommandJournal:
                   'hostAuthorityID': self.identity['hostAuthorityID'],
                   'authorityEpoch': self.identity['authorityEpoch'], 'phase': 'RESTART_CLOSED',
                   'command': dict(command), 'commandDigest': command_digest(command),
-                  'previousRecordDigest': old['recordDigest'],
+                  'previousRecordDigest': retired['recordDigest'],
                   'observedServerRevision': observed_server_revision,
                   'observedServerDigest': observed_server_digest,
                   'restartRuntimeInstanceID': runtime, 'restartSessionNonce': session,
@@ -259,7 +324,7 @@ class CapacityCommandJournal:
             if record != last:
                 raise CapacityQuarantined('Restart barrier differs from durable intent')
             return last
-        _validate_record(record, self.project, self.identity, old['recordDigest'])
+        _validate_record(record, self.project, self.identity, retired['recordDigest'])
         self._validate_candidate(records, record)
         frame = _frame('command', record, self.key)
         descriptor = _open_file(self.path, os.O_WRONLY | os.O_APPEND)
@@ -293,9 +358,8 @@ class CapacityCommandJournal:
             old_revision, old_digest = (last['command']['commandRevision'], last['commandDigest'])
             predecessor = (last['observedServerRevision'], last['observedServerDigest'])
             observed = (record['observedServerRevision'], record['observedServerDigest'])
-            allowed = ({(old_revision, old_digest)} if last['phase'] == 'OPEN_CONFIRMED'
-                       else {predecessor, (old_revision, old_digest)})
-            if (last['phase'] not in ('OPEN_INTENT', 'OPEN_CONFIRMED') or
+            allowed = {(old_revision, old_digest)}
+            if (last['phase'] != 'RETIRED' or
                     command != last['command'] or
                     record['restartRuntimeInstanceID'] == command['runtimeInstanceID'] or
                     record['restartSessionNonce'] == command['sessionNonce'] or
@@ -303,6 +367,21 @@ class CapacityCommandJournal:
                     (record['restartServerSDigest'] == ZERO_DIGEST) !=
                     (observed == ('0', ZERO_DIGEST))):
                 raise CapacityQuarantined('Restart barrier lacks exact closed predecessor')
+            return
+        if phase == 'RETIRE_INTENT':
+            if (last['phase'] != 'OPEN_CONFIRMED' or last['schemaVersion'] != '2' or
+                    command != last['command'] or
+                    any(record[name] != last[name] for name in
+                        ('containerID', 'containerPID', 'containerStartedAt',
+                         'observedServerRevision', 'observedServerDigest'))):
+                raise CapacityQuarantined('Retirement lacks exact confirmed container epoch')
+            return
+        if phase == 'RETIRED':
+            if (last['phase'] != 'RETIRE_INTENT' or command != last['command'] or
+                    any(record[name] != last[name] for name in
+                        ('containerID', 'containerPID', 'containerStartedAt',
+                         'observedServerRevision', 'observedServerDigest'))):
+                raise CapacityQuarantined('Retirement confirmation changed exact process')
             return
         if phase == 'DRAIN_INTENT':
             if (last['phase'] != 'OPEN_CONFIRMED' or command['desiredState'] != 'DRAIN'

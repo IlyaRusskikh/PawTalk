@@ -584,6 +584,19 @@ def ear24_v3_closed(c, client_file, source, *, open_v2=False):
                 assert CapacityCommandJournal(c.directory, installed['project'], identity).read()[-1]['phase'] == 'OPEN_CONFIRMED'
                 print('PASS EAR-24 exact staged Host P v2 and ordinary installed Relay OPEN; Community healthy')
 
+                def retired_restart(_operator, current):
+                    records = CapacityCommandJournal(c.directory, installed['project'], identity).read()
+                    assert [record['phase'] for record in records[-3:]] == [
+                        'OPEN_CONFIRMED', 'RETIRE_INTENT', 'RETIRED']
+                    assert records[-1]['containerID'] == records[-3]['containerID']
+                    assert current['Id'] != records[-1]['containerID']
+                    assert_community_http(503)
+
+                capacity_supervisor(retired_restart, installed_closed_observer_factory(c.directory),
+                                    expected_relay=503)
+                assert CapacityCommandJournal(c.directory, installed['project'], identity).read()[-1]['phase'] == 'RETIRED'
+                print('PASS EAR-24 prior installed OPEN retired before replacement; new Relay closed')
+
         # A lost P cannot qualify another Host launch. The exact stock Server
         # can still be started without the Host binding and serves Community.
         policy_file = c.directory / 'relay-deny-policy-v1.json'

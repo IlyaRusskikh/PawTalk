@@ -2041,6 +2041,23 @@ class Controller:
         from .relay_final_checkpoint import _LOCK_FILE, _invalidate_checkpoint_for_writer_launch_locked
 
         with lock(self.directory / 'relay-supervisor.lock', timeout=0), ExitStack() as resources:
+            # Opening the journal takes operation.lock internally. Obtain the
+            # handle before the launch transaction, then re-read its tail
+            # under that transaction's lock before any Docker mutation.
+            retirement_journal = None
+            from .relay_capacity_command_journal import CapacityCommandJournal, canonical_command_root
+            command_root = canonical_command_root(self.directory)
+            if command_root.exists() or command_root.is_symlink():
+                try:
+                    from .relay_capacity_installed_identity import InstalledCapacityHostIdentity
+                    identity = InstalledCapacityHostIdentity(self.directory)
+                    retirement_journal = CapacityCommandJournal(
+                        self.directory, identity.record['project'], identity)
+                except (OSError, ValueError):
+                    # Corrupt capacity state cannot become a Relay launch
+                    # authority; the existing Community startup remains usable.
+                    capacity_wire_factory = None
+                    capacity_observation_only = False
             with lock(self.directory / _LOCK_FILE, timeout=5), lock(self.relay_recovery.lock_file, timeout=5):
                 state, authority = self._qualified_relay_authority_locked(relay_id=relay_id)
                 floor = read_relay_recovery_floor(self.directory)
@@ -2098,6 +2115,21 @@ class Controller:
                             capacity_wire_factory = None
                 if launch_guard is not None:
                     launch_guard()
+                if retirement_journal is not None:
+                    tail = retirement_journal._records_locked()
+                    if tail and tail[-1]['phase'] in ('OPEN_CONFIRMED', 'RETIRE_INTENT'):
+                        if tail[-1]['phase'] == 'OPEN_CONFIRMED' and tail[-1]['schemaVersion'] != '2':
+                            # The legacy receipt has no pinned process epoch;
+                            # replacement may serve Community but cannot
+                            # qualify an automatic Relay restart.
+                            capacity_wire_factory = None
+                            capacity_options = {}
+                        else:
+                            intent = retirement_journal.append_retire_intent_locked()
+                            epoch = (intent['containerID'], int(intent['containerPID']),
+                                     intent['containerStartedAt'])
+                            stopped = self.runtime.retire_relay_open_epoch(state, config, epoch)
+                            retirement_journal.append_retired_locked(lambda candidate: candidate == stopped)
                 _invalidate_checkpoint_for_writer_launch_locked(self, monotonic() + 5)
                 launch_options = dict(capacity_options)
                 if launch_options:

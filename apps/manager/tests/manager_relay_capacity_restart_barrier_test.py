@@ -70,6 +70,15 @@ class RestartClosedBarrierTest(unittest.TestCase):
 
     def test_confirmed_open_closes_with_exact_sc_and_retry_is_idempotent(self):
         self.old_open(True)
+        with lock(self.control / 'operation.lock', timeout=5):
+            intent = self.journal.append_retire_intent_locked()
+            self.assertEqual(self.journal.append_retire_intent_locked(), intent)
+            with self.assertRaises(CapacityUnavailable):
+                self.journal.append_retired_locked(lambda _epoch: False)
+            retired = self.journal.append_retired_locked(
+                lambda epoch: epoch == ('1' * 64, 1234, '2026-12-17T12:34:56.123456789Z'))
+            self.assertEqual(self.journal.append_retired_locked(lambda _epoch: True), retired)
+        self.assertEqual(intent['containerID'], '1' * 64)
         c_digest = command_digest(self.open)
         barrier = self.barrier('2', c_digest, self.s_digest)
         self.assertEqual(barrier['phase'], 'RESTART_CLOSED')
@@ -78,7 +87,7 @@ class RestartClosedBarrierTest(unittest.TestCase):
         self.assertEqual(self.journal.read()[-2]['containerPID'], '1234')
         self.assertEqual(self.barrier('2', c_digest, self.s_digest), barrier)
         reopened = CapacityCommandJournal(self.control, self.journal.project, self.identity)
-        self.assertEqual(len(reopened.read()), 6)
+        self.assertEqual(len(reopened.read()), 8)
         # A stale proof requires OPEN_INTENT/OPEN_CONFIRMED at the journal tail.
         self.assertNotIn(reopened.read()[-1]['phase'], ('OPEN_INTENT', 'OPEN_CONFIRMED'))
         with self.assertRaises(CapacityQuarantined):
@@ -86,21 +95,20 @@ class RestartClosedBarrierTest(unittest.TestCase):
         with self.assertRaises(CapacityQuarantined):
             self.barrier('2', c_digest, '1' * 64)
 
-    def test_unconfirmed_first_open_with_absent_server_sc(self):
+    def test_unconfirmed_first_open_cannot_retire_without_container_epoch(self):
         self.old_open(False)
-        record = self.barrier('0', ZERO_DIGEST, ZERO_DIGEST)
-        self.assertEqual(record['observedServerRevision'], '0')
-        self.assertEqual(self.journal.read()[-1], record)
-
-    def test_unconfirmed_first_open_with_committed_server_sc(self):
-        self.old_open(False)
-        digest = command_digest(self.open)
-        record = self.barrier('2', digest, self.s_digest)
-        self.assertEqual(record['observedServerDigest'], digest)
-        self.assertEqual(self.journal.read()[-1], record)
+        with lock(self.control / 'operation.lock', timeout=5), self.assertRaises(CapacityUnavailable):
+            self.journal.append_retire_intent_locked()
+        with self.assertRaises(CapacityQuarantined):
+            self.barrier('0', ZERO_DIGEST, ZERO_DIGEST)
 
     def test_rollback_foreign_runtime_and_missing_evidence_are_rejected(self):
         self.old_open(True)
+        with self.assertRaises(CapacityQuarantined):
+            self.barrier('2', command_digest(self.open), self.s_digest)
+        with lock(self.control / 'operation.lock', timeout=5):
+            self.journal.append_retire_intent_locked()
+            self.journal.append_retired_locked(lambda _epoch: True)
         c_digest = command_digest(self.open)
         original = self.journal.path.read_bytes()
         for revision, digest, s_digest in (('0', ZERO_DIGEST, ZERO_DIGEST),

@@ -1275,6 +1275,84 @@ class Runtime:
         self._check_managed_start(state, config)
         self.compose(state,config,'up','-d','--no-deps','server')
 
+    def retire_relay_open_epoch(self, state, config, epoch):
+        """Stop the journal-pinned old Server before any replacement launch.
+
+        The Host retirement intent must already be durable. This method never
+        selects a process by PID alone and never regards a Docker stop request
+        as proof of exit.
+        """
+        if (sys.platform != 'linux' or os.geteuid() != 0 or self.control is None or
+                not lock_held_by_current_thread(self.control / 'relay-supervisor.lock') or
+                not lock_held_by_current_thread(self.control / 'operation.lock') or
+                type(epoch) is not tuple or len(epoch) != 3):
+            raise ValueError('Relay retirement requires pinned Host authority')
+        container_id, pid, started_at = epoch
+        if (not isinstance(container_id, str) or not re.fullmatch(r'[a-f0-9]{64}', container_id) or
+                type(pid) is not int or not 1 < pid < 2**31 or
+                not isinstance(started_at, str) or not started_at):
+            raise ValueError('Invalid prior Relay container epoch')
+        with self.relay_reset_daemon():
+            image = self.pinned_image(state)
+            image_id = _docker_run('image', 'inspect', '--format', '{{.Id}}', image).decode().strip()
+            if not DIGEST.fullmatch(image_id):
+                raise ValueError('Unverified prior Relay image')
+
+            def observed():
+                info = self.container(state, config)
+                if (info.get('Id') != container_id or info.get('Image') != image_id or
+                        (info.get('State') or {}).get('StartedAt') != started_at):
+                    raise ValueError('Prior Relay container epoch changed')
+                _require_terminal_relay_container(info, state['volume'], allow_automatic_restart=True)
+                return info
+
+            info = observed()
+            status = info['State']
+            if (status.get('Restarting') is not False or status.get('Paused') is not False or
+                    type(status.get('Pid')) is not int):
+                raise ValueError('Prior Relay process state is ambiguous')
+            running = status.get('Running') is True and status.get('Status') == 'running'
+            stopped = status.get('Running') is False and status.get('Status') == 'exited' and status['Pid'] == 0
+            if not running and not stopped:
+                raise ValueError('Prior Relay process state is ambiguous')
+            process = None
+            if running:
+                if status['Pid'] != pid:
+                    raise ValueError('Prior Relay PID changed')
+                process = RelayRuntimeProcess(pid)
+                try:
+                    process.require_live()
+                    _require_relay_compose_process(pid, container_id)
+                    if (observed()['State'].get('Pid') != pid):
+                        raise ValueError('Prior Relay process changed during pinning')
+                except BaseException:
+                    process.close()
+                    raise
+            try:
+                _docker_run('update', '--restart=no', container_id, timeout=15)
+                updated = observed()
+                _require_terminal_relay_container(updated, state['volume'])
+                if running:
+                    if (updated['State'].get('Running') is not True or
+                            updated['State'].get('Pid') != pid):
+                        raise ValueError('Prior Relay process changed before stop')
+                    _docker_run('stop', '-t', '20', container_id, timeout=30)
+                    poller = select.poll()
+                    poller.register(process.fileno(), select.POLLIN)
+                    events = dict(poller.poll(5000))
+                    if not events.get(process.fileno(), 0) & select.POLLIN:
+                        raise ValueError('Prior Relay pidfd did not confirm exit')
+                final = observed()
+                _require_terminal_relay_container(final, state['volume'])
+                final_state = final['State']
+                if (final_state.get('Running') is not False or final_state.get('Status') != 'exited' or
+                        final_state.get('Pid') != 0):
+                    raise ValueError('Prior Relay did not remain stopped')
+                return epoch
+            finally:
+                if process is not None:
+                    process.close()
+
     def start_relay(self, state, config, run_directory, binding, *, genesis_operation=None, checkpoint_directory=None,
                     capacity_directory=None, capacity_observation_only=False,
                     capacity_plan_bytes=None, checkpoint_state_binding=None, terminal_checkpoint=False):
