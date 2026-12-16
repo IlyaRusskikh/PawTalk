@@ -18,6 +18,8 @@ Host P v2 and retired-runtime F renewal (test-scoped image admission).
 --ear24-v2-reopen is an alias for the same acceptance path.
 Pass --ear24-v2-reconcile to interrupt the second Host OPEN intent once and
 verify the installed coordinator resumes the exact retained transition.
+Pass --ear24-v2-host-kill to kill the installed Host supervisor immediately
+after its durable restart F intent and verify the restarted owner remains closed.
 """
 import base64
 from concurrent.futures import ThreadPoolExecutor
@@ -300,10 +302,10 @@ def ear24_test_only_host_genesis(c, installed, runtime_root, relay_id, generatio
 
 
 def ear24_v3_closed(c, client_file, source, *, open_v2=False, reopen_v2=False,
-                    reconcile_v2=False):
+                    reconcile_v2=False, kill_f_v2=False):
     """Use the ordinary Supervisor path and a real sibling Compose Server.
 
-    This is a hosted Linux test: Docker must see the same /run mount source as
+    This is a Linux test: Docker must see the same runtime mount source as
     Manager. It does not provision capacity S/C or enable a mailbox owner.
     """
     if sys.platform != 'linux' or os.geteuid() != 0:
@@ -357,7 +359,10 @@ def ear24_v3_closed(c, client_file, source, *, open_v2=False, reopen_v2=False,
                       {'compose': {image_digest: 3}, 'windows': {}}):
         c.provision_relay_authority(relay_id, generation)
         c.runtime.stop(installed, config)
-        with tempfile.TemporaryDirectory(prefix='pawtalk-relay-ear24-', dir='/run') as runtime_root:
+        # A local Docker-in-Docker runner shares /tmp with its daemon; CI's
+        # native Linux runner keeps the default /run runtime path.
+        runtime_parent = os.environ.get('PAWTALK_COMPOSE_RUNTIME_ROOT', '/run')
+        with tempfile.TemporaryDirectory(prefix='pawtalk-relay-ear24-', dir=runtime_parent) as runtime_root:
             ear24_test_only_host_genesis(c, installed, Path(runtime_root), relay_id, generation, source)
             with ThreadPoolExecutor(max_workers=1) as worker:
                 ready = Event()
@@ -625,7 +630,36 @@ def ear24_v3_closed(c, client_file, source, *, open_v2=False, reopen_v2=False,
                                 f'Relay lines={relay_lines[-15:]!r}')
                         time.sleep(0.25)
 
-                if reconcile_v2:
+                if kill_f_v2:
+                    original_intent = CapacityCommandJournal.append_restart_f_intent_locked
+                    child = os.fork()
+                    if child == 0:
+                        def kill_after_restart_intent(journal, *args, **kwargs):
+                            original_intent(journal, *args, **kwargs)
+                            os.kill(os.getpid(), signal.SIGKILL)
+                        with patch.object(CapacityCommandJournal,
+                                'append_restart_f_intent_locked', kill_after_restart_intent):
+                            capacity_supervisor(retired_restart,
+                                installed_closed_observer_factory(c.directory), expected_relay=200)
+                        os._exit(97)
+                    _, status = os.waitpid(child, 0)
+                    assert os.WIFSIGNALED(status) and os.WTERMSIG(status) == signal.SIGKILL, status
+                    journal = CapacityCommandJournal(c.directory, installed['project'], identity)
+                    assert journal.read()[-1]['phase'] == 'RESTART_F_INTENT'
+                    # The old Host died with its exact successor Server alive.
+                    # A new supervisor currently relaunches that Server, so
+                    # it cannot reuse the old process-bound F permission.
+                    survivor = c.runtime.container(installed, config)
+                    assert survivor['State']['Running'], survivor['State']
+                    def killed_host_keeps_relay_closed(_operator, current):
+                        assert current['Id'] != survivor['Id']
+                        phases = [record['phase'] for record in journal.read()]
+                        assert phases[-1] == 'RESTART_F_INTENT', phases
+                        assert_community_http(503)
+                    capacity_supervisor(killed_host_keeps_relay_closed,
+                        installed_closed_observer_factory(c.directory), expected_relay=503)
+                    print('PASS EAR-24 installed Host SIGKILL after restart F intent stays closed')
+                elif reconcile_v2:
                     from pawtalk_manager.relay_capacity_store import CapacityUnavailable
                     original_append = CapacityCommandJournal.append_locked
                     interrupted = {'once': False}
@@ -643,8 +677,9 @@ def ear24_v3_closed(c, client_file, source, *, open_v2=False, reopen_v2=False,
                 else:
                     capacity_supervisor(retired_restart, installed_closed_observer_factory(c.directory),
                                         expected_relay=200 if reopen_v2 else 503)
-                print('PASS EAR-24 exact retired runtime and second OPEN' if reopen_v2 else
-                      'PASS EAR-24 prior installed OPEN retired before replacement; new Relay closed')
+                if not kill_f_v2:
+                    print('PASS EAR-24 exact retired runtime and second OPEN' if reopen_v2 else
+                          'PASS EAR-24 prior installed OPEN retired before replacement; new Relay closed')
 
         # A lost P cannot qualify another Host launch. The exact stock Server
         # can still be started without the Host binding and serves Community.
@@ -719,8 +754,9 @@ def main():
     prefix = 'pawtalk-ci-'+uuid.uuid4().hex[:12]
     ear23 = '--ear23-community-only' in sys.argv[1:]
     reconcile_v2 = '--ear24-v2-reconcile' in sys.argv[1:]
+    kill_f_v2 = '--ear24-v2-host-kill' in sys.argv[1:]
     ear24_open = ('--ear24-v2-open' in sys.argv[1:] or
-                  '--ear24-v2-reopen' in sys.argv[1:] or reconcile_v2)
+                  '--ear24-v2-reopen' in sys.argv[1:] or reconcile_v2 or kill_f_v2)
     reopen_v2 = ear24_open
     ear24 = '--ear24-v3-closed' in sys.argv[1:] or ear24_open
     exact_archive = None
@@ -868,7 +904,8 @@ def main():
             if prepare_migration or '--protected-migration' in sys.argv[1:] or ear23 or ear24:
                 if ear24:
                     ear24_v3_closed(c, root/'client-keys.json', source, open_v2=ear24_open,
-                                    reopen_v2=reopen_v2, reconcile_v2=reconcile_v2)
+                    reopen_v2=reopen_v2, reconcile_v2=reconcile_v2,
+                    kill_f_v2=kill_f_v2)
                 else:
                     with lock(c.directory/'operation.lock'):
                         if ear23:
