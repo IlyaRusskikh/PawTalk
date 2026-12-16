@@ -634,22 +634,42 @@ func bootstrapInstalledRelayBrokerBudgets(ctx context.Context, store *membership
 	}); err != nil {
 		return err
 	}
-	if existingPolicy {
-		budget, firstContact, err := relayBrokerBudgetPlan(gate.authority.scope, policy)
-		if err != nil || firstContact == nil {
+	budget, firstContact, err := relayBrokerBudgetPlan(gate.authority.scope, policy)
+	if err != nil || firstContact == nil {
+		return errRelayHostObservationDenied
+	}
+	var pinned bool
+	if err := gate.withCurrent(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		devicePinned, err := relaypolicy.InspectDeviceMailboxBrokerBudget(ctx, tx, gate.authority.scope, budget)
+		if err != nil {
+			return err
+		}
+		firstPinned, err := relaypolicy.InspectFirstContactBrokerBudget(ctx, tx, gate.authority.scope, *firstContact)
+		if err != nil || firstPinned != devicePinned {
 			return errRelayHostObservationDenied
 		}
-		return gate.withCurrent(ctx, func(ctx context.Context, tx *sql.Tx) error {
-			devicePinned, err := relaypolicy.InspectDeviceMailboxBrokerBudget(ctx, tx, gate.authority.scope, budget)
-			if err != nil || !devicePinned {
-				return errRelayHostObservationDenied
-			}
-			firstPinned, err := relaypolicy.InspectFirstContactBrokerBudget(ctx, tx, gate.authority.scope, *firstContact)
-			if err != nil || !firstPinned {
-				return errRelayHostObservationDenied
-			}
+		pinned = devicePinned
+		return nil
+	}); err != nil {
+		return err
+	}
+	if pinned {
+		if existingPolicy || !policy.trackGrantActivity || policy.grantInactivity == nil {
 			return nil
-		})
+		}
+		if err := gate.ensureGrantActivitySchema(ctx); err != nil {
+			return err
+		}
+		gate.grantActivity = &relayGrantActivityBuffer{limit: gate.authority.maxRows,
+			pending: make(map[relayGrantActivityKey]relaypolicy.GrantActivity)}
+		reused, err := gate.reuseOpenGrantInactivity(ctx, policy.grantInactivity)
+		if err != nil || !reused {
+			return errors.Join(errRelayHostObservationDenied, err)
+		}
+		return nil
+	}
+	if existingPolicy {
+		return errRelayHostObservationDenied
 	}
 	broker, payload, err := prepareStandaloneEmbeddedBroker(ctx, gate, policy)
 	if err != nil {
@@ -660,7 +680,8 @@ func bootstrapInstalledRelayBrokerBudgets(ctx context.Context, store *membership
 	// The first operator policy can observe PINNED budgets only after this
 	// function returns. Establish the exact-runtime inactivity marker while
 	// the Relay is still closed, so its Host F transition is included in P.
-	// An existing policy must never be silently rebound to a new runtime.
+	// An already pinned budget cannot establish a new runtime marker: Host P
+	// may have committed even if the corresponding local S/C is still empty.
 	if policy.trackGrantActivity && policy.grantInactivity != nil {
 		var populated bool
 		if err := gate.withCurrent(ctx, func(ctx context.Context, tx *sql.Tx) error {

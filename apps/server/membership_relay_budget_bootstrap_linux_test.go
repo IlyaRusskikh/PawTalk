@@ -147,6 +147,14 @@ func TestClosedInstalledBrokerBootstrapPinsBothBudgetsThroughHostV3(t *testing.T
 	if err := check.Commit(); err != nil {
 		t.Fatal(err)
 	}
+	newRuntime := binding
+	newRuntime.RuntimeID = strings.Repeat("9", 32)
+	if err := bootstrapInstalledRelayBrokerBudgets(ctx, store, newRuntime, secret, transport, base); err == nil {
+		t.Fatal("empty local S/C after a crash was treated as proof of absent Host policy")
+	}
+	if transitions != 4 {
+		t.Fatal("restart advanced F after budgets had already been pinned")
+	}
 	commandRaw, _ := json.Marshal(map[string]any{
 		"wireVersion": "1", "commandRevision": "1", "operationID": strings.Repeat("3", 64),
 		"desiredState": "DRAIN", "hostAuthorityID": strings.Repeat("4", 64),
@@ -164,8 +172,6 @@ func TestClosedInstalledBrokerBootstrapPinsBothBudgetsThroughHostV3(t *testing.T
 	if err := store.commitRelayCapacityProjection(ctx, projectionRaw, commandRaw, nil); err != nil {
 		t.Fatal(err)
 	}
-	newRuntime := binding
-	newRuntime.RuntimeID = strings.Repeat("9", 32)
 	if err := bootstrapInstalledRelayBrokerBudgets(ctx, store, newRuntime, secret, transport, base); err != nil {
 		t.Fatalf("closed restart could not inspect pinned budgets: %v", err)
 	}
