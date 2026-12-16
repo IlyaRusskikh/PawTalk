@@ -27,6 +27,11 @@ PROJECT = 'pawtalk-' + 'a' * 12
 OTHER = 'pawtalk-' + 'b' * 12
 RELAY, GENERATION = '4' * 64, '5' * 64
 F = {'revision': 7, 'operation': '6' * 64, 'digest': '3' * 64}
+PINNED_BUDGETS = {'state': 'PINNED', 'device': {
+    'streamID': 'PAWTALK_MAILBOX_' + 'a' * 64, 'maxRecords': '1000', 'maxBytes': '160000000',
+    'payloadOverheadBytes': '512', 'markerBytes': '512'}, 'firstContact': {
+    'maxEnvelopeBytes': '4096', 'maxReservedBytes': '4000000', 'maxReservations': '100',
+    'maxRetainedReservations': '100', 'resolutions': '1'}}
 
 
 @unittest.skipUnless(os.name == 'posix', 'Linux Host identity only')
@@ -53,6 +58,12 @@ class InstalledCapacityIdentityTest(unittest.TestCase):
         wire = installed_closed_observer_factory(self.control)(process, binding, key, runtime_id, session)
         wire.observation_cache.snapshot = lambda *_: {'f': {'revision': str(F['revision']),
             'operation': F['operation'], 'digest': F['digest']}, 's': None, 'c': None}
+        with self.assertRaises(CapacityUnavailable):
+            initialize_installed_empty_capacity(self.control, process, binding, wire)
+        self.assertFalse(canonical_command_root(self.control).exists())
+        wire.observation_cache.snapshot = lambda *_: {'f': {'revision': str(F['revision']),
+            'operation': F['operation'], 'digest': F['digest']}, 's': None, 'c': None,
+            'brokerBudgets': PINNED_BUDGETS}
         # The first call creates every empty phase; the next call resumes it.
         self.assertFalse(canonical_command_root(self.control).exists())
         self.assertEqual(initialize_installed_empty_capacity(self.control, process, binding, wire),
@@ -88,7 +99,8 @@ class InstalledCapacityIdentityTest(unittest.TestCase):
         process = Process()
         wire = installed_closed_observer_factory(self.control)(process, binding, key, runtime_id, session)
         wire.observation_cache.snapshot = lambda *_: {'f': {'revision': str(F['revision']),
-            'operation': F['operation'], 'digest': F['digest']}, 's': None, 'c': None}
+            'operation': F['operation'], 'digest': F['digest']}, 's': None, 'c': None,
+            'brokerBudgets': PINNED_BUDGETS}
         command = CapacityCommandJournal.initialize(self.control, PROJECT, identity)
         witness = self.control.parent / 'pawtalk-relay-capacity-witness'
         witness.mkdir(mode=0o700)
@@ -223,6 +235,19 @@ class InstalledCapacityIdentityTest(unittest.TestCase):
         limits = {'maxProfiles': '50', 'maxConnections': '25',
                   'maxAttachmentBytes': '2000000000', 'maxQueuedBytes': '128000000',
                   'messageTTLMs': '1209600000'}
+        with self.assertRaises(CapacityUnavailable):
+            wire.installed_coordinator.apply_after_drain(
+                RELAY, GENERATION, limits, 0, '9' * 64, 'a' * 64, 1,
+                runtime_id, session, timeout=0.01)
+        self.assertEqual(commands.read(), [])
+        wire.observation_cache.snapshot = lambda *_: {
+            'f': {'revision': str(F['revision']), 'operation': F['operation'], 'digest': F['digest']},
+            's': None, 'c': None, 'brokerBudgets': PINNED_BUDGETS}
+        with self.assertRaises(CapacityUnavailable):
+            wire.installed_coordinator.apply_after_drain(
+                RELAY, GENERATION, dict(limits, maxQueuedBytes='1000000000'), 0,
+                '9' * 64, 'a' * 64, 1, runtime_id, session, timeout=0.01)
+        self.assertEqual(commands.read(), [])
         outcome = {}
         def transition():
             try:

@@ -1,8 +1,9 @@
-"""Short-lived, process-pinned Server F/S/C observations for EAR-23.
+"""Short-lived, process-pinned Server F/budget/S/C observations for EAR-23.
 
 An observation is a prerequisite to Host decisions, not a lease on Server
 state. The Server must recheck F and S/C in its writer transaction before OPEN.
-No production caller currently supplies this cache to the Host coordinator.
+The first Host capacity policy requires both pinned broker budgets in this
+same verified snapshot.
 """
 
 from collections import OrderedDict
@@ -20,13 +21,58 @@ _S_FIELDS = {'schemaVersion', 'hostAuthorityID', 'authorityEpoch', 'relayID',
              'relayGeneration', 'capacityRevision', 'policyDigest', 'capacityHeadDigest'}
 _C_FIELDS = {'commandRevision', 'commandDigest', 'command'}
 _SCOPE_FIELDS = {'hostAuthorityID', 'authorityEpoch', 'relayID', 'relayGeneration'}
+_DEVICE_BUDGET_FIELDS = {'streamID', 'maxRecords', 'maxBytes', 'payloadOverheadBytes', 'markerBytes'}
+_FIRST_BUDGET_FIELDS = {'maxEnvelopeBytes', 'maxReservedBytes', 'maxReservations',
+                        'maxRetainedReservations', 'resolutions'}
 MAX_AGE = 5
 MAX_CHALLENGES = 256
 
 
 def validate_observation(value, *, scope=None):
-    if type(value) is not dict or value.keys() != {'scope', 'f', 's', 'c'}:
+    if (type(value) is not dict or value.keys() not in
+            ({'scope', 'f', 's', 'c'}, {'scope', 'f', 's', 'c', 'brokerBudgets'})):
         raise CapacityWireError('Invalid Server observation fields')
+    broker_budgets = value.get('brokerBudgets')
+    if 'brokerBudgets' in value:
+        if type(broker_budgets) is not dict or broker_budgets.keys() not in (
+                {'state'}, {'state', 'device', 'firstContact'}):
+            raise CapacityWireError('Invalid broker budget observation')
+        state = broker_budgets['state']
+        if state == 'ABSENT':
+            if broker_budgets.keys() != {'state'}:
+                raise CapacityWireError('Absent broker budget has unexpected fields')
+        elif state == 'PINNED':
+            if broker_budgets.keys() != {'state', 'device', 'firstContact'}:
+                raise CapacityWireError('Pinned broker budget is incomplete')
+            device, first = broker_budgets['device'], broker_budgets['firstContact']
+            if (type(device) is not dict or device.keys() != _DEVICE_BUDGET_FIELDS or
+                    type(first) is not dict or first.keys() != _FIRST_BUDGET_FIELDS):
+                raise CapacityWireError('Invalid broker budget fields')
+            if (type(device['streamID']) is not str or
+                    not device['streamID'].startswith('PAWTALK_MAILBOX_') or
+                    len(device['streamID']) != len('PAWTALK_MAILBOX_') + 64):
+                raise CapacityWireError('Invalid broker stream')
+            hex_id(device['streamID'][len('PAWTALK_MAILBOX_'):])
+            numbers = {name: decimal(device[name], positive=True) for name in
+                       _DEVICE_BUDGET_FIELDS - {'streamID'}}
+            first_numbers = {name: decimal(first[name], positive=name != 'maxRetainedReservations')
+                             for name in _FIRST_BUDGET_FIELDS - {'resolutions'}}
+            if (first['resolutions'] not in ('0', '1') or
+                    numbers['payloadOverheadBytes'] >= numbers['maxBytes'] or
+                    numbers['markerBytes'] > numbers['maxBytes'] or
+                    first_numbers['maxReservedBytes'] < first_numbers['maxEnvelopeBytes'] or
+                    first_numbers['maxEnvelopeBytes'] >
+                    numbers['maxBytes'] - numbers['payloadOverheadBytes']):
+                raise CapacityWireError('Invalid broker budget bounds')
+            retained = max(first_numbers['maxReservations'], first_numbers['maxRetainedReservations'])
+            records = retained * (2 if first['resolutions'] == '1' else 1)
+            capacity = (first_numbers['maxReservedBytes'] +
+                        first_numbers['maxReservations'] * numbers['payloadOverheadBytes'] +
+                        records * numbers['markerBytes'])
+            if records > 2**63 - 1 or capacity > 2**63 - 1:
+                raise CapacityWireError('Broker budget overflows Server capacity')
+        else:
+            raise CapacityWireError('Invalid broker budget state')
     observed_scope = value['scope']
     if type(observed_scope) is not dict or observed_scope.keys() != _SCOPE_FIELDS:
         raise CapacityWireError('Invalid observed Server scope')
@@ -62,10 +108,13 @@ def validate_observation(value, *, scope=None):
             raise CapacityWireError('Observed Server S/C diverged')
         if scope is not None and any(s[field] != scope[field] for field in _SCOPE_FIELDS):
             raise CapacityWireError('Observed Server S/C belongs to another Host scope')
-    return {'scope': dict(observed_scope), 'f': dict(f), 's': None if s is None else dict(s),
-            'c': None if c is None else {'commandRevision': c['commandRevision'],
-                                        'commandDigest': c['commandDigest'],
-                                        'command': dict(c['command'])}}
+    checked = {'scope': dict(observed_scope), 'f': dict(f), 's': None if s is None else dict(s),
+               'c': None if c is None else {'commandRevision': c['commandRevision'],
+                                           'commandDigest': c['commandDigest'],
+                                           'command': dict(c['command'])}}
+    if 'brokerBudgets' in value:
+        checked['brokerBudgets'] = deepcopy(broker_budgets)
+    return checked
 
 
 class CapacityObservationCache:

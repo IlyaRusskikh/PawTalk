@@ -7,6 +7,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"strconv"
 	"time"
 
@@ -94,7 +95,57 @@ func (host *relayCapacityObservedHost) bootstrapCapacity(ctx context.Context, co
 	return host.client.bootstrapCapacity(ctx, command, localF, clock, nonce, observation)
 }
 
-// readRelayCapacityObservation reads exact F and S/C in one SQLite snapshot.
+// readRelayCapacityBrokerBudgetObservation verifies both physical budgets in
+// the same SQLite snapshot as F. Partial rows cannot authorize a first policy.
+func readRelayCapacityBrokerBudgetObservation(ctx context.Context, tx *sql.Tx,
+	scope relaypolicy.FriendCodeScope) (map[string]any, error) {
+	var device relaypolicy.DeviceMailboxBrokerBudget
+	deviceErr := tx.QueryRowContext(ctx, `SELECT stream_id,max_records,max_bytes,payload_overhead_bytes,marker_bytes
+		FROM main.relay_device_mailbox_broker_budget WHERE relay_id=? AND generation_id=?`,
+		scope.RelayID, scope.GenerationID).Scan(&device.StreamID, &device.MaxRecords, &device.MaxBytes,
+		&device.PayloadOverheadBytes, &device.MarkerBytes)
+	var first relaypolicy.FirstContactBrokerBudget
+	firstErr := tx.QueryRowContext(ctx, `SELECT max_envelope_bytes,max_reserved_bytes,max_reservations,
+		max_retained_reservations,resolutions FROM main.relay_first_contact_broker_budget
+		WHERE relay_id=? AND generation_id=?`, scope.RelayID, scope.GenerationID).
+		Scan(&first.MaxEnvelopeBytes, &first.MaxReservedBytes, &first.MaxReservations,
+			&first.MaxRetainedReservations, &first.Resolutions)
+	if (deviceErr != nil && !errors.Is(deviceErr, sql.ErrNoRows)) ||
+		(firstErr != nil && !errors.Is(firstErr, sql.ErrNoRows)) ||
+		(deviceErr == nil) != (firstErr == nil) {
+		return nil, errRelayCapacityNeutral
+	}
+	if deviceErr != nil {
+		return map[string]any{"state": "ABSENT"}, nil
+	}
+	devicePinned, deviceErr := relaypolicy.InspectDeviceMailboxBrokerBudget(ctx, tx, scope, device)
+	firstPinned, firstErr := relaypolicy.InspectFirstContactBrokerBudget(ctx, tx, scope, first)
+	if deviceErr != nil || firstErr != nil || !devicePinned || !firstPinned ||
+		first.MaxEnvelopeBytes > relayBrokerEnvelopeCeiling ||
+		first.MaxEnvelopeBytes > device.MaxBytes-device.PayloadOverheadBytes {
+		return nil, errRelayCapacityNeutral
+	}
+	if _, _, err := first.Capacity(device.PayloadOverheadBytes, device.MarkerBytes); err != nil {
+		return nil, errRelayCapacityNeutral
+	}
+	resolutions := "0"
+	if first.Resolutions {
+		resolutions = "1"
+	}
+	return map[string]any{"state": "PINNED", "device": map[string]any{
+		"streamID": device.StreamID, "maxRecords": strconv.FormatInt(device.MaxRecords, 10),
+		"maxBytes":             strconv.FormatInt(device.MaxBytes, 10),
+		"payloadOverheadBytes": strconv.FormatInt(device.PayloadOverheadBytes, 10),
+		"markerBytes":          strconv.FormatInt(device.MarkerBytes, 10)},
+		"firstContact": map[string]any{
+			"maxEnvelopeBytes":        strconv.FormatInt(first.MaxEnvelopeBytes, 10),
+			"maxReservedBytes":        strconv.FormatInt(first.MaxReservedBytes, 10),
+			"maxReservations":         strconv.FormatInt(first.MaxReservations, 10),
+			"maxRetainedReservations": strconv.FormatInt(first.MaxRetainedReservations, 10),
+			"resolutions":             resolutions}}, nil
+}
+
+// readRelayCapacityObservation reads exact F, budgets and S/C in one SQLite snapshot.
 // A missing S row is represented explicitly; the Host decides whether its
 // independent journal permits first genesis or requires quarantine.
 func readRelayCapacityObservation(ctx context.Context, store *membershipStore,
@@ -111,6 +162,10 @@ func readRelayCapacityObservation(ctx context.Context, store *membershipStore,
 	authority := relayAuthorityDatabase{db: store.db, scope: scope, maxRows: relayStartupMaxAuthorityRows}
 	f, err := authority.current(ctx, transaction)
 	if err != nil || !f.valid() {
+		return nil, errRelayCapacityNeutral
+	}
+	brokerBudgets, err := readRelayCapacityBrokerBudgetObservation(ctx, transaction, scope)
+	if err != nil {
 		return nil, errRelayCapacityNeutral
 	}
 	stored, exists, err := readRelayCapacityProjectionTx(ctx, transaction)
@@ -136,7 +191,8 @@ func readRelayCapacityObservation(ctx context.Context, store *membershipStore,
 		return nil, errRelayCapacityNeutral
 	}
 	return map[string]any{"f": map[string]any{"revision": strconv.FormatInt(f.Revision, 10),
-		"operation": f.Operation, "digest": f.Digest}, "s": s, "c": c}, nil
+		"operation": f.Operation, "digest": f.Digest}, "s": s, "c": c,
+		"brokerBudgets": brokerBudgets}, nil
 }
 
 // currentObservation reads a fresh Server snapshot after a Host challenge.

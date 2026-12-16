@@ -18,7 +18,7 @@ from .release import RELAY_DENY_POLICY_PROTOCOL
 
 
 def initialize_installed_empty_capacity(control_root, process, binding, wire):
-    """Create C, P/M/H, A in phases after fresh exact F and empty Server S/C.
+    """Create C, P/M/H, A after exact F, pinned budgets and empty Server S/C.
 
     An empty authenticated C journal and surviving one-use witness prove that
     no first DRAIN_INTENT was issued. Missing or torn members of a started
@@ -46,8 +46,9 @@ def initialize_installed_empty_capacity(control_root, process, binding, wire):
                 records[-1]['relayGeneration'] != binding['generation']):
             raise CapacityUnavailable('First Server schema is unconfirmed')
         observed = wire.observation_cache.snapshot(runtime, session, peer)
-        if observed is None or observed['s'] is not None or observed['c'] is not None:
-            raise CapacityUnavailable('Fresh empty Server S/C is unavailable')
+        if (observed is None or observed['s'] is not None or observed['c'] is not None or
+                observed.get('brokerBudgets', {}).get('state') != 'PINNED'):
+            raise CapacityUnavailable('Fresh pinned Server broker budgets and empty S/C are unavailable')
         recovery = RelayRecoveryAuthority(identity.control_root)
         floor = recovery._read(identity.record['project'], binding['generation'],
                                require_artifact=True, relay_id=binding['relayId'])

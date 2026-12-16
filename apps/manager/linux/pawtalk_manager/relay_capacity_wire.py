@@ -134,7 +134,9 @@ def _decode_nullable_observation(raw):
     if value['kind'] not in ('OBSERVE', 'GET_CAPACITY', 'BOOTSTRAP_CAPACITY'):
         raise CapacityWireError('Nullable values are restricted to observed requests')
     observed = value['observation']
-    _check_exact(observed, {'scope', 'f', 's', 'c'})
+    if observed.keys() not in ({'scope', 'f', 's', 'c'},
+                               {'scope', 'f', 's', 'c', 'brokerBudgets'}):
+        raise CapacityWireError('Invalid observed Server fields')
     if (observed['s'] is not None or observed['c'] is not None):
         raise CapacityWireError('Only a wholly absent initial S/C may be null')
 

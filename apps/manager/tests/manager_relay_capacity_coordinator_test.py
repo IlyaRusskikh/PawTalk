@@ -32,6 +32,11 @@ LIMITS = {'maxProfiles': '50', 'maxConnections': '25', 'maxAttachmentBytes': '20
           'maxQueuedBytes': '128000000', 'messageTTLMs': '1209600000'}
 KEY = bytes(range(1, 33))
 PEER = (1234, 65532, 65532)
+PINNED_BUDGETS = {'state': 'PINNED', 'device': {
+    'streamID': 'PAWTALK_MAILBOX_' + 'a' * 64, 'maxRecords': '1000', 'maxBytes': '160000000',
+    'payloadOverheadBytes': '512', 'markerBytes': '512'}, 'firstContact': {
+    'maxEnvelopeBytes': '4096', 'maxReservedBytes': '4000000', 'maxReservations': '100',
+    'maxRetainedReservations': '100', 'resolutions': '1'}}
 
 
 @unittest.skipUnless(os.name == 'posix', 'Linux Host coordinator only')
@@ -72,7 +77,8 @@ class CapacityCoordinatorTest(unittest.TestCase):
                 (command['runtimeInstanceID'], command['sessionNonce']) == (RUNTIME, SESSION),
             lambda command, head, peer: self.f_ok and peer == PEER and head == F,
             lambda command, revision, digest: (str(revision), digest) == self.server_c,
-            lambda command, projection: projection == self.server_s)
+            lambda command, projection: projection == self.server_s,
+            lambda command, head, peer: PINNED_BUDGETS if self.f_ok and peer == PEER and head == F else None)
         self.wire.proof_provider = self.coordinator.proof_provider
 
     def apply_async(self):

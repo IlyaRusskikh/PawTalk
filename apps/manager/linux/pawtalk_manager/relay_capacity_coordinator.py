@@ -1,10 +1,10 @@
-"""Isolated EAR-23 Host capacity transition coordinator; no production caller.
+"""EAR-23 Host capacity transition coordinator for a pinned installed Server.
 
 One Host operation lock covers A→P→M→H and the durable C command journal. The
 authenticated DRAINED wait is outside it. An incomplete command after Host
 restart leaves Relay closed until its exact state is reconciled. The caller
 must supply independent, durable Host identity and pinned preobserved
-runtime/Server-F/S/C predicates. This module has no production caller.
+runtime/Server-F/budget/S/C predicates.
 """
 
 from .config import lock
@@ -24,7 +24,8 @@ class CapacityCoordinator:
     """Explicit, fail-closed prototype over a single live Manager process."""
 
     def __init__(self, floor, store, anchors, wire, project, peer, identity, commands,
-                 current_runtime, verified_live_server_f, verified_server_c, verified_server_s):
+                 current_runtime, verified_live_server_f, verified_server_c, verified_server_s,
+                 observed_broker_budgets):
         if (not isinstance(floor, RelayRecoveryAuthority) or not isinstance(store, CapacityStore)
                 or not isinstance(anchors, CapacityAnchorJournal)
                 or not isinstance(wire, NeutralCapacityWire) or floor.directory != store.control_root
@@ -38,7 +39,7 @@ class CapacityCoordinator:
                 or not all(type(item) is int and item > 0 for item in peer)
                 or not all(callable(item) for item in
                            (current_runtime, verified_live_server_f, verified_server_c,
-                            verified_server_s))):
+                            verified_server_s, observed_broker_budgets))):
             raise CapacityWireError('Unqualified Host capacity coordinator')
         self.floor, self.store, self.anchors, self.wire = floor, store, anchors, wire
         self.project, self.peer = project, peer
@@ -48,6 +49,7 @@ class CapacityCoordinator:
         self.verified_live_server_f = verified_live_server_f
         self.verified_server_c = verified_server_c
         self.verified_server_s = verified_server_s
+        self.observed_broker_budgets = observed_broker_budgets
 
     def _identity_locked(self):
         identity = self.host_identity()
@@ -115,6 +117,21 @@ class CapacityCoordinator:
         if (self.current_runtime(command, self.peer) is not True
                 or self.verified_live_server_f(command, current_f, self.peer) is not True):
             raise CapacityUnavailable('Current Server runtime or F head is unverified')
+        if expected_revision == 0:
+            budgets = self.observed_broker_budgets(command, current_f, self.peer)
+            if type(budgets) is not dict or budgets.get('state') != 'PINNED':
+                raise CapacityUnavailable('First capacity policy requires pinned broker budgets')
+            device, first = budgets['device'], budgets['firstContact']
+            overhead = decimal(device['payloadOverheadBytes'], positive=True)
+            marker = decimal(device['markerBytes'], positive=True)
+            max_bytes = decimal(device['maxBytes'], positive=True)
+            reserved = decimal(first['maxReservedBytes'], positive=True)
+            reservations = decimal(first['maxReservations'], positive=True)
+            retained = max(reservations, decimal(first['maxRetainedReservations']))
+            records = retained * (2 if first['resolutions'] == '1' else 1)
+            physical_bytes = max_bytes + reserved + reservations * overhead + records * marker
+            if decimal(limits['maxQueuedBytes'], positive=True) > physical_bytes:
+                raise CapacityUnavailable('First capacity policy exceeds pinned broker byte capacity')
         return context, current_f, policy, command
 
     def apply_after_drain(self, relay_id, generation, limits, expected_revision,

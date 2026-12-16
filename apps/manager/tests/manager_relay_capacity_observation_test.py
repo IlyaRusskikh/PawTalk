@@ -36,6 +36,11 @@ C = {'commandRevision': '2', 'commandDigest': command_digest(COMMAND), 'command'
 SCOPE = {name: COMMAND[name] for name in
          ('hostAuthorityID', 'authorityEpoch', 'relayID', 'relayGeneration')}
 OBSERVATION = {'scope': SCOPE, 'f': F, 's': S, 'c': C}
+PINNED_BUDGETS = {'state': 'PINNED', 'device': {
+    'streamID': 'PAWTALK_MAILBOX_' + 'a' * 64, 'maxRecords': '1000', 'maxBytes': '160000000',
+    'payloadOverheadBytes': '512', 'markerBytes': '512'}, 'firstContact': {
+    'maxEnvelopeBytes': '4096', 'maxReservedBytes': '4000000', 'maxReservations': '100',
+    'maxRetainedReservations': '100', 'resolutions': '1'}}
 _EMPTY = {'commandRevision': '0', 'commandDigest': ZERO_DIGEST,
           'operationID': ZERO_DIGEST, 'state': 'NONE'}
 
@@ -80,6 +85,21 @@ def _client_process(directory_fd, ready, release):
 @unittest.skipUnless(os.name == 'posix' and os.geteuid() == 0,
                      'Actual Linux neutral socket requires root and uid 65532')
 class CapacityObservationTest(unittest.TestCase):
+    def test_exact_pinned_budgets_are_validated_and_copied(self):
+        observed = validate_observation(dict(OBSERVATION, brokerBudgets=PINNED_BUDGETS), scope=SCOPE)
+        self.assertEqual(observed['brokerBudgets'], PINNED_BUDGETS)
+        observed['brokerBudgets']['device']['maxBytes'] = '1'
+        self.assertEqual(PINNED_BUDGETS['device']['maxBytes'], '160000000')
+        for budgets in ({'state': 'PINNED'}, {'state': 'ABSENT', 'device': {}},
+                        dict(PINNED_BUDGETS, device=dict(PINNED_BUDGETS['device'], maxBytes='1')),
+                        dict(PINNED_BUDGETS, firstContact=dict(PINNED_BUDGETS['firstContact'],
+                                                               maxEnvelopeBytes='160000000',
+                                                               maxReservedBytes='160000000')),
+                        dict(PINNED_BUDGETS, firstContact=dict(PINNED_BUDGETS['firstContact'],
+                                                               resolutions='2'))):
+            with self.assertRaises(CapacityWireError):
+                validate_observation(dict(OBSERVATION, brokerBudgets=budgets), scope=SCOPE)
+
     def test_two_process_peer_pin_rollback_and_old_runtime(self):
         with TemporaryDirectory() as temporary:
             root = Path(temporary)

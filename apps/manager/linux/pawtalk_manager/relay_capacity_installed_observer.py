@@ -182,10 +182,26 @@ def installed_closed_observer_factory(control_root):
         if qualified is not None:
             store, anchors, commands, recovery, coordinator_type = qualified
             live_f, server_c, server_s = cache.predicates(peer, current_runtime)
+
+            def pinned_budgets(command, head, candidate_peer):
+                if candidate_peer != peer:
+                    return None
+                runtime, session = command['runtimeInstanceID'], command['sessionNonce']
+                if current_runtime(runtime, session, peer) is not True:
+                    return None
+                observed = cache.snapshot(runtime, session, peer)
+                if (observed is None or observed['f'] != {
+                        'revision': str(head['revision']), 'operation': head['operation'],
+                        'digest': head['digest']} or
+                        current_runtime(runtime, session, peer) is not True):
+                    return None
+                return observed.get('brokerBudgets')
+
             wire.installed_coordinator = coordinator_type(recovery, store, anchors, wire,
                 identity.record['project'], peer, identity, commands,
                 lambda command, candidate_peer: current_runtime(command['runtimeInstanceID'],
-                    command['sessionNonce'], candidate_peer), live_f, server_c, server_s)
+                    command['sessionNonce'], candidate_peer), live_f, server_c, server_s,
+                pinned_budgets)
             wire.proof_provider = wire.installed_coordinator.proof_provider
         return wire
 

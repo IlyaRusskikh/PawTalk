@@ -399,7 +399,7 @@ func TestRelayCapacityNeutralPythonHostGetCapacity(t *testing.T) {
 	observation := map[string]any{
 		"scope": challenge["observationScope"],
 		"f":     map[string]any{"revision": "7", "operation": localF.Operation, "digest": localF.Digest},
-		"s":     nil, "c": nil,
+		"s":     nil, "c": nil, "brokerBudgets": map[string]any{"state": "ABSENT"},
 	}
 	proof, err := client.getCapacityWithObservation(t.Context(), command, localF, nil,
 		func() time.Time { return time.UnixMilli(12000) },

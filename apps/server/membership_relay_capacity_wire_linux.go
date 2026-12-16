@@ -161,7 +161,7 @@ func (client *relayCapacityNeutralClient) getCapacityWithObservation(ctx context
 	command *relayCapacityCommand, localF relayHostAuthorityHead, priorProjection []byte,
 	clock func() time.Time, observationNonce string, observation map[string]any) (*relayCapacityProofContent, error) {
 	if !relayCapacityHex(observationNonce, false) ||
-		!relayCapacityFields(observation, []string{"scope", "f", "s", "c"}) {
+		!relayCapacityFields(observation, []string{"scope", "f", "s", "c", "brokerBudgets"}) {
 		return nil, errRelayCapacityNeutral
 	}
 	return client.getCapacityRequest(ctx, command, localF, priorProjection, clock, observationNonce, observation, false)
@@ -173,7 +173,7 @@ func (client *relayCapacityNeutralClient) bootstrapCapacity(ctx context.Context,
 	command *relayCapacityCommand, localF relayHostAuthorityHead, clock func() time.Time,
 	observationNonce string, observation map[string]any) (*relayCapacityProofContent, error) {
 	if command == nil || !relayCapacityHex(observationNonce, false) ||
-		!relayCapacityFields(observation, []string{"scope", "f", "s", "c"}) ||
+		!relayCapacityFields(observation, []string{"scope", "f", "s", "c", "brokerBudgets"}) ||
 		observation["s"] != nil || observation["c"] != nil ||
 		relayCapacityString(command.record, "capacityRevision") != "1" {
 		return nil, errRelayCapacityNeutral
