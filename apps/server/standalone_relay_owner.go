@@ -584,6 +584,45 @@ func prepareStandaloneEmbeddedBroker(ctx context.Context, gate *relayAuthorityGa
 	return broker, payload, nil
 }
 
+// bootstrapInstalledRelayBrokerBudgets is the closed-only first-generation
+// step. It opens an empty generation stream, commits both immutable physical
+// budgets through the current Host v3 F transition, then releases every
+// resource without publishing a Relay handler or issuing a user session.
+// The caller still has to qualify capacity S/C before starting the owner.
+func bootstrapInstalledRelayBrokerBudgets(ctx context.Context, store *membershipStore,
+	binding relayHostBinding, secret [32]byte, transport standaloneRelayHostTransport,
+	policy standaloneRelayPolicy) error {
+	if store == nil || store.db == nil || !binding.valid() || secret == [32]byte{} ||
+		transport == nil || !policy.embeddedBroker || policy.volatileBroker ||
+		policy.qualifiedCapacity != nil || policy.openEmbeddedPayload == nil ||
+		policy.queue.DeviceBrokerBudget == nil || policy.friendRequest == nil {
+		return errRelayHostObservationDenied
+	}
+	sessions, err := newManagedRelaySessionRuntime(store, binding, policy.sessions, time.Now,
+		func(context.Context, membershipIdentityQuery, relaypolicy.FriendCodeScope,
+			relaySessionClaim, relayRequestScope, time.Time) (relaySessionAuthority, error) {
+			return relaySessionAuthority{}, errRelaySessionDenied
+		})
+	if err != nil {
+		return errRelayHostObservationDenied
+	}
+	defer sessions.stop()
+	gate := &relayAuthorityGate{authority: startupRelayAuthority(store, binding), runtime: sessions,
+		project: binding.Project, secret: secret, clock: time.Now,
+		observe: transport.observe, transition: transport.transition}
+	v3, err := qualifyRelayDenyPolicyStartup(ctx, gate, transport, "")
+	if err != nil || !v3 {
+		return errRelayHostObservationDenied
+	}
+	broker, payload, err := prepareStandaloneEmbeddedBroker(ctx, gate, policy)
+	if err != nil {
+		return err
+	}
+	defer payload.close()
+	broker.Close()
+	return nil
+}
+
 func requireStandaloneSiblingBootstrapSchema(ctx context.Context, tx *sql.Tx) error {
 	for _, table := range [...]string{relaySignalIdentityTable, relaypolicy.SignalPreKeyPublicationTable, relaypolicy.SignalPreKeyClaimTable,
 		relaypolicy.ConsentSignalPreKeyClaimTable, relaypolicy.ConsentSignalReceiptTable} {
