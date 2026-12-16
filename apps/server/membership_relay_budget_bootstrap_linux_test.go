@@ -6,7 +6,9 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"strings"
 	"testing"
+	"time"
 
 	"pawtalk/server/internal/relaypolicy"
 )
@@ -15,6 +17,9 @@ func TestClosedInstalledBrokerBootstrapPinsBothBudgetsThroughHostV3(t *testing.T
 	fixture := newProtectedRelayEnrollmentTestFixture(t)
 	ctx := t.Context()
 	store := fixture.runtime.store
+	if err := store.createRelayCapacityProjectionTable(ctx); err != nil {
+		t.Fatal(err)
+	}
 	tx, err := store.db.BeginTx(ctx, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -98,6 +103,8 @@ func TestClosedInstalledBrokerBootstrapPinsBothBudgetsThroughHostV3(t *testing.T
 	transport := relayDenyPolicyTestHost{exchange: exchange}
 	base := standaloneConsentFixturePolicy()
 	base.embeddedBroker = true
+	base.trackGrantActivity = true
+	base.grantInactivity = &relayGrantInactivityPolicy{idle: time.Hour, drain: time.Hour}
 	base.queue.DeviceBrokerBudget = &relaypolicy.DeviceMailboxBrokerBudget{MaxRecords: 32,
 		MaxBytes: 1 << 20, PayloadOverheadBytes: relayBrokerMinPayloadCharge,
 		MarkerBytes: relayBrokerMinMarkerCharge}
@@ -115,13 +122,13 @@ func TestClosedInstalledBrokerBootstrapPinsBothBudgetsThroughHostV3(t *testing.T
 	if err := bootstrapInstalledRelayBrokerBudgets(ctx, store, binding, secret, transport, base); err != nil {
 		t.Fatal(err)
 	}
-	if head.Revision != fixture.initial.Revision+1 || transitions != 2 {
-		t.Fatalf("broker budgets did not commit through Host v3: %+v, %d", head, transitions)
+	if head.Revision != fixture.initial.Revision+2 || transitions != 4 {
+		t.Fatalf("broker budgets and inactivity coverage did not commit through Host v3: %+v, %d", head, transitions)
 	}
 	if err := bootstrapInstalledRelayBrokerBudgets(ctx, store, binding, secret, transport, base); err != nil {
 		t.Fatalf("exact pinned bootstrap was not idempotent: %v", err)
 	}
-	if transitions != 2 {
+	if transitions != 4 {
 		t.Fatal("repeat bootstrap advanced F")
 	}
 	check, err := store.db.BeginTx(ctx, nil)
@@ -132,5 +139,37 @@ func TestClosedInstalledBrokerBootstrapPinsBothBudgetsThroughHostV3(t *testing.T
 	observed, err := readRelayCapacityBrokerBudgetObservation(ctx, check, fixture.scope)
 	if err != nil || observed["state"] != "PINNED" {
 		t.Fatalf("closed bootstrap did not persist both budgets: %v, %v", observed, err)
+	}
+	coverage, err := readRelayInactivityCoverage(ctx, check, fixture.scope)
+	if err != nil || coverage.runtime != binding.RuntimeID || coverage.clean {
+		t.Fatalf("closed bootstrap did not retain the exact runtime coverage: %+v, %v", coverage, err)
+	}
+	if err := check.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	commandRaw, _ := json.Marshal(map[string]any{
+		"wireVersion": "1", "commandRevision": "1", "operationID": strings.Repeat("3", 64),
+		"desiredState": "DRAIN", "hostAuthorityID": strings.Repeat("4", 64),
+		"authorityEpoch": strings.Repeat("5", 64), "hostAuthorityHead": head.Digest,
+		"relayID": fixture.scope.RelayID, "relayGeneration": fixture.scope.GenerationID,
+		"capacityRevision": "1", "policyDigest": strings.Repeat("6", 64),
+		"runtimeInstanceID": strings.Repeat("7", 64), "sessionNonce": strings.Repeat("8", 64),
+	})
+	projectionRaw, _ := json.Marshal(map[string]any{
+		"schemaVersion": "1", "hostAuthorityID": strings.Repeat("4", 64),
+		"authorityEpoch": strings.Repeat("5", 64), "relayID": fixture.scope.RelayID,
+		"relayGeneration": fixture.scope.GenerationID, "capacityRevision": "1",
+		"policyDigest": strings.Repeat("6", 64), "capacityHeadDigest": strings.Repeat("a", 64),
+	})
+	if err := store.commitRelayCapacityProjection(ctx, projectionRaw, commandRaw, nil); err != nil {
+		t.Fatal(err)
+	}
+	newRuntime := binding
+	newRuntime.RuntimeID = strings.Repeat("9", 32)
+	if err := bootstrapInstalledRelayBrokerBudgets(ctx, store, newRuntime, secret, transport, base); err != nil {
+		t.Fatalf("closed restart could not inspect pinned budgets: %v", err)
+	}
+	if transitions != 4 {
+		t.Fatal("existing policy was silently rebound to a new runtime")
 	}
 }

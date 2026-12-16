@@ -90,6 +90,33 @@ func writeRelayInactivityCoverage(ctx context.Context, tx *sql.Tx, scope relaypo
 
 var errRelayInactivityUnchanged = errors.New("Relay inactivity authority did not change")
 
+// The installed capacity owner must not advance F while preparing an OPEN
+// whose Host command is bound to the previously observed F head. The closed
+// bootstrap established this marker before the first policy was issued.
+func (gate *relayAuthorityGate) reuseOpenGrantInactivity(ctx context.Context,
+	policy *relayGrantInactivityPolicy) (bool, error) {
+	if gate == nil || gate.runtime == nil || policy == nil || policy.retirementAge() == 0 ||
+		gate.grantActivity == nil || !validHexID(gate.runtime.id, 32) {
+		return false, errRelayHostObservationDenied
+	}
+	var coverage relayInactivityCoverage
+	if err := gate.withCurrent(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		var err error
+		coverage, err = readRelayInactivityCoverage(ctx, tx, gate.authority.scope)
+		return err
+	}); err != nil {
+		return false, err
+	}
+	if coverage.runtime != gate.runtime.id {
+		return false, nil
+	}
+	if coverage.clean {
+		return false, errRelayHostObservationDenied
+	}
+	gate.grantInactivity = &relayGrantInactivity{policy: *policy, coverage: coverage}
+	return true, nil
+}
+
 // An open marker is durable before accepting sessions. A crash, uncertain
 // Host transition or launch without tracking cannot certify legacy silence.
 func (gate *relayAuthorityGate) openGrantInactivity(ctx context.Context, policy *relayGrantInactivityPolicy) error {

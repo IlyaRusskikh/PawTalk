@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"log"
 	"path/filepath"
@@ -350,7 +351,12 @@ func prepareStandaloneRelayWithStartup(runtimeCtx, ctx context.Context, store *m
 		gate.grantActivity = &relayGrantActivityBuffer{limit: gate.authority.maxRows,
 			pending: make(map[relayGrantActivityKey]relaypolicy.GrantActivity)}
 	}
-	if err := gate.openGrantInactivity(ctx, policy.grantInactivity); err != nil {
+	if policy.qualifiedCapacity != nil {
+		reused, err := gate.reuseOpenGrantInactivity(ctx, policy.grantInactivity)
+		if err != nil || !reused {
+			return nil, nil, fmt.Errorf("reuse closed Relay inactivity coverage: %w", errors.Join(errRelayHostObservationDenied, err))
+		}
+	} else if err := gate.openGrantInactivity(ctx, policy.grantInactivity); err != nil {
 		return nil, nil, fmt.Errorf("open Relay inactivity coverage: %w", err)
 	}
 	if consent != nil && consent.sibling != nil {
@@ -614,12 +620,76 @@ func bootstrapInstalledRelayBrokerBudgets(ctx context.Context, store *membership
 	if err != nil || !v3 {
 		return errRelayHostObservationDenied
 	}
+	// This bootstrap may run again on a later Server process. Once S/C exists,
+	// it may only inspect the immutable budgets; even a missing broker cannot
+	// authorize another F write under the old capacity policy.
+	var existingPolicy bool
+	if err := gate.withCurrent(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		present, err := relayResetTableExists(ctx, tx, "relay_capacity_projection")
+		if err != nil || !present {
+			return err
+		}
+		_, existingPolicy, err = readRelayCapacityProjectionTx(ctx, tx)
+		return err
+	}); err != nil {
+		return err
+	}
+	if existingPolicy {
+		budget, firstContact, err := relayBrokerBudgetPlan(gate.authority.scope, policy)
+		if err != nil || firstContact == nil {
+			return errRelayHostObservationDenied
+		}
+		return gate.withCurrent(ctx, func(ctx context.Context, tx *sql.Tx) error {
+			devicePinned, err := relaypolicy.InspectDeviceMailboxBrokerBudget(ctx, tx, gate.authority.scope, budget)
+			if err != nil || !devicePinned {
+				return errRelayHostObservationDenied
+			}
+			firstPinned, err := relaypolicy.InspectFirstContactBrokerBudget(ctx, tx, gate.authority.scope, *firstContact)
+			if err != nil || !firstPinned {
+				return errRelayHostObservationDenied
+			}
+			return nil
+		})
+	}
 	broker, payload, err := prepareStandaloneEmbeddedBroker(ctx, gate, policy)
 	if err != nil {
 		return err
 	}
 	defer payload.close()
 	broker.Close()
+	// The first operator policy can observe PINNED budgets only after this
+	// function returns. Establish the exact-runtime inactivity marker while
+	// the Relay is still closed, so its Host F transition is included in P.
+	// An existing policy must never be silently rebound to a new runtime.
+	if policy.trackGrantActivity && policy.grantInactivity != nil {
+		var populated bool
+		if err := gate.withCurrent(ctx, func(ctx context.Context, tx *sql.Tx) error {
+			present, err := relayResetTableExists(ctx, tx, "relay_capacity_projection")
+			if err != nil || !present {
+				return err
+			}
+			_, populated, err = readRelayCapacityProjectionTx(ctx, tx)
+			return err
+		}); err != nil {
+			return err
+		}
+		if !populated {
+			if err := gate.ensureGrantActivitySchema(ctx); err != nil {
+				return err
+			}
+			gate.grantActivity = &relayGrantActivityBuffer{limit: gate.authority.maxRows,
+				pending: make(map[relayGrantActivityKey]relaypolicy.GrantActivity)}
+			reused, err := gate.reuseOpenGrantInactivity(ctx, policy.grantInactivity)
+			if err != nil {
+				return err
+			}
+			if !reused {
+				if err := gate.openGrantInactivity(ctx, policy.grantInactivity); err != nil {
+					return err
+				}
+			}
+		}
+	}
 	return nil
 }
 
