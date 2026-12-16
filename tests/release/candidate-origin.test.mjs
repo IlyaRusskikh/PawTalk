@@ -29,7 +29,10 @@ function fixture(components=['client','server','manager'], attempt=1) {
   add('tag','skipped');
   for (const c of ['client','server','manager']) {
     add('prepare-'+c,components.includes(c)?'success':'skipped');add('publish-'+c,'skipped');
-    if (components.includes(c)) for (const name of verificationNames) add(`verify (${c}) / ${name}`,name==='infrastructure'?'skipped':'success');
+    if (components.includes(c)) for (const name of verificationNames) {
+      const skipped = name === 'infrastructure' || (c !== 'client' && name.startsWith('Windows Client and core ('));
+      add(`verify (${c}) / ${name}`,skipped?'skipped':'success');
+    }
   }
   const index={schema:1,workflow:workflow.path,repository:source.repository.full_name,sha,run:'123',attempt:String(attempt),components,
     plans:Object.fromEntries(components.map(c=>[c,{repository:source.repository.full_name,sha,run:'123',attempt:String(attempt),component:c,version:'1.2.3',channel:'preview',tag:c+'-v1.2.3'}])),receipts:Object.fromEntries(components.map(c=>[c,'b'.repeat(64)]))};
@@ -77,6 +80,18 @@ test('successful run cannot hide failed, missing, skipped or mixed-attempt manda
   }
   for (const change of [f=>f.jobs.pop(),f=>f.jobs[0].run_attempt=2,f=>f.jobs.push(clone(f.jobs[0])),f=>f.jobs.find(j=>j.name==='tag').conclusion='success',f=>f.jobs.find(j=>j.name==='publish-client').conclusion='failure']) {
     const f=fixture();change(f);await assert.rejects(f.load());
+  }
+});
+
+test('Server and Manager preflight require the selected Client skip and a successful Windows gate', async()=>{
+  for (const component of ['server','manager']) {
+    const f=fixture([component]);
+    await f.load();
+    f.jobs.find(job=>job.name===`verify (${component}) / Windows Client and core (windows-2025)`).conclusion='success';
+    await assert.rejects(f.load());
+    const gate=fixture([component]);
+    gate.jobs.find(job=>job.name===`verify (${component}) / Client + Server + Manager / Windows (windows-2025)`).conclusion='skipped';
+    await assert.rejects(gate.load());
   }
 });
 

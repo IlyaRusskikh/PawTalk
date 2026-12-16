@@ -73,7 +73,10 @@ export function verifyJobs(jobs, source, components) {
     const children = jobs.filter(job=>job.name.startsWith(prefix));
     if (!selected || reused) { if (children.length) throw Error('Unexpected verification component'); continue; }
     if (children.length !== verificationJobs.length) throw Error('Incomplete component verification matrix');
-    for (const suffix of verificationJobs) jobFor(jobs,prefix+suffix,source,suffix === 'infrastructure' ? 'skipped' : 'success');
+    for (const suffix of verificationJobs) {
+      const skipped = suffix === 'infrastructure' || (c !== 'client' && suffix.startsWith('Windows Client and core ('));
+      jobFor(jobs,prefix+suffix,source,skipped ? 'skipped' : 'success');
+    }
   }
 }
 export function verifyArtifact(artifact, source, job, now = Date.now()) {
