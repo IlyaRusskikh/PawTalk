@@ -64,6 +64,10 @@ func TestRelayCapacitySnapshotNarrowsExistingSafetyPolicy(t *testing.T) {
 	if _, err := snapshot.admissionCapacity(relaypolicy.Capacity{TotalProfiles: 100, ReservedMembers: 51}); err == nil {
 		t.Fatal("reserved member quota larger than configured total accepted")
 	}
+	membersOnly, err := snapshot.admissionCapacity(relaypolicy.Capacity{TotalProfiles: 100, ReservedMembers: 100})
+	if err != nil || membersOnly.TotalProfiles != 50 || membersOnly.ReservedMembers != 50 {
+		t.Fatalf("member-only capacity reduction changed admission mode: %+v, %v", membersOnly, err)
+	}
 	sessions := relaySessionLimits{MaxActive: 64, MaxPending: 40}
 	narrowed, err := snapshot.activeSessionLimit(sessions)
 	if err != nil || narrowed.MaxActive != 25 || narrowed.MaxPending != 25 || sessions.MaxActive != 64 {

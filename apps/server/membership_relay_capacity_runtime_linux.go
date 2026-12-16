@@ -69,27 +69,39 @@ const (
 	relayCapacityObservationRetry    = time.Second
 )
 
-// Ordinary Community startup reports a fresh F/S/C to the pinned Host process
-// while the Relay remains closed. This is a prerequisite for Host decisions,
-// never a substitute for the independently qualified owner/policy/broker.
+// Ordinary Community startup reports fresh F/budget/S/C to the pinned Host
+// process while the Relay remains closed. An explicitly supplied installed
+// policy first pins the broker budgets through Host v3. This is a prerequisite
+// for Host decisions, never a substitute for the qualified owner and S/C.
 // First installation uses a separate Host-witnessed schema-only migration:
 // the Host attests exact live F and virgin/legacy lineage before the empty
 // projection table is created. Absence of the table proves nothing.
 func startStandaloneRelayCapacityObservation(ctx context.Context, store *membershipStore) func() {
-	binding, _, present, err := configuredStandaloneRelayIdentity()
+	return startStandaloneRelayCapacityObservationWithPolicy(ctx, store, "", nil)
+}
+
+func startStandaloneRelayCapacityObservationWithPolicy(ctx context.Context, store *membershipStore,
+	roomDir string, configured *standaloneRelayPolicy) func() {
+	binding, genesis, present, err := configuredStandaloneRelayIdentity()
 	if !present {
 		return func() {}
 	}
-	if err != nil || store == nil || store.db == nil {
+	if err != nil || store == nil || store.db == nil || configured != nil && genesis != "" {
 		log.Print("DM Relay capacity observation unavailable; Community remains active.")
 		return func() {}
 	}
 	watchCtx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
+	var base *standaloneRelayPolicy
+	if configured != nil {
+		copy := copyRelayCapacityOwnerPolicy(*configured)
+		base = &copy
+	}
 	go func() {
 		defer close(done)
 		scope := relaypolicy.FriendCodeScope{RelayID: binding.RelayID, GenerationID: binding.Generation}
 		available := false
+		budgetsPinned := false
 		for {
 			if watchCtx.Err() != nil {
 				return
@@ -97,6 +109,24 @@ func startStandaloneRelayCapacityObservation(ctx context.Context, store *members
 			client, err := loadComposeRelayCapacityNeutralClient(binding)
 			if err == nil {
 				err = client.ensureInitialSchema(watchCtx, store, scope)
+				if err == nil && base != nil && !budgetsPinned {
+					transport, secret, hostErr := newRelayComposeHostTransport(relayComposeAuthorityDirectory)
+					if hostErr == nil && base.openEmbeddedPayload != nil {
+						hostErr = errRelayCapacityLifecycle
+					}
+					if hostErr == nil {
+						plan := copyRelayCapacityOwnerPolicy(*base)
+						plan.openEmbeddedPayload = func(scope relaypolicy.FriendCodeScope) (standaloneRelayEmbeddedPayload, error) {
+							return openLinuxStandaloneRelayPayload(roomDir, scope)
+						}
+						hostErr = bootstrapInstalledRelayBrokerBudgets(watchCtx, store, binding, secret, transport, plan)
+						if hostErr == nil {
+							budgetsPinned = true
+						}
+					}
+					clear(secret[:])
+					err = hostErr
+				}
 				if err == nil {
 					err = client.observeCurrent(watchCtx, store, scope)
 				}

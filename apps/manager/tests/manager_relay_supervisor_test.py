@@ -119,6 +119,46 @@ class RelaySupervisorCommandTests(unittest.TestCase):
         with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             self.arguments('capacity-init')
 
+    def test_first_capacity_policy_uses_retained_exact_request(self):
+        stack, atomic, run = self.host_operations()
+        request = {'runtimeId': 'd' * 32, 'relayId': self.relay_id,
+                   'generation': self.generation, 'operationId': 'c' * 64,
+                   'openOperationId': 'e' * 64, 'expectedRevision': 0,
+                   'commandRevision': 1, 'limits': {'maxProfiles': '50',
+                   'maxConnections': '25', 'maxAttachmentBytes': '1073741824',
+                   'maxQueuedBytes': '134217728', 'messageTTLMs': '1209600000'}}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'first-policy.json'
+            path.write_text(json.dumps(request), encoding='ascii')
+            output = io.StringIO()
+            with (stack, redirect_stdout(output), patch.object(cli, '_registered_relay_unit'),
+                  patch.object(cli, '_relay_supervisor_state', return_value='active'),
+                  patch.object(cli, '_relay_supervisor_main_pid', return_value=1234),
+                  patch.object(relay_checkpoint_operator, 'request_relay_capacity_first_policy',
+                               return_value={'status': 'intent-published'}) as publish):
+                self.assertEqual(cli.relay_authority_command(self.controller,
+                    self.arguments('capacity-first-policy', '--request', str(path), '--yes')), 0)
+            self.assertEqual(json.loads(output.getvalue()), {'status': 'intent-published'})
+            publish.assert_called_once_with(cli._RELAY_SUPERVISOR_RUNTIME, 1234, request)
+            atomic.assert_not_called()
+            run.assert_not_called()
+            stack, _, _ = self.host_operations()
+            path.write_text('{"runtimeId":"a","runtimeId":"b"}', encoding='ascii')
+            with (stack, patch.object(cli, '_registered_relay_unit'),
+                  patch.object(cli, '_relay_supervisor_state', return_value='active')):
+                with self.assertRaisesRegex(ValueError, 'Duplicate capacity policy field'):
+                    cli.relay_authority_command(self.controller,
+                        self.arguments('capacity-first-policy', '--request', str(path), '--yes'))
+            stack, _, _ = self.host_operations()
+            path.write_bytes(b' ' * 4097)
+            with (stack, patch.object(cli, '_registered_relay_unit'),
+                  patch.object(cli, '_relay_supervisor_state', return_value='active')):
+                with self.assertRaisesRegex(ValueError, 'exceeds limit'):
+                    cli.relay_authority_command(self.controller,
+                        self.arguments('capacity-first-policy', '--request', str(path), '--yes'))
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            self.arguments('capacity-first-policy', '--request', 'missing.json')
+
     def host_operations(self, *, platform='linux', admin=True):
         stack = ExitStack()
         self.addCleanup(stack.close)

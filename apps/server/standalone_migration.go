@@ -85,6 +85,9 @@ func serveStandaloneRuntimeForOwner(ctx context.Context, runtime *protectedRunti
 type standaloneRuntimeOptions struct {
 	requireRelay       bool
 	mediaTempDirectory string
+	// This immutable installed plan is consumed while the Relay is closed,
+	// before the Host can issue its first capacity policy.
+	bootstrapBrokerPolicy *standaloneRelayPolicy
 	// An installed Host qualifier may attach the managed Relay only after
 	// Community is ready. Ordinary launches leave this nil and stay closed.
 	startManagedCapacity func(context.Context, *protectedRuntime, *relayLifecycleHTTP, string) (func(), error)
@@ -111,7 +114,8 @@ func serveStandaloneRuntime(ctx context.Context, runtime *protectedRuntime, stat
 		defer stopRelayCheck()
 		stopWindowsHost := startWindowsOrdinaryRelayAuthorityObservation(ctx, runtime.store, roomDir)
 		defer stopWindowsHost()
-		stopCapacityObservation := startStandaloneRelayCapacityObservation(ctx, runtime.store)
+		stopCapacityObservation := startStandaloneRelayCapacityObservationWithPolicy(
+			ctx, runtime.store, roomDir, options.bootstrapBrokerPolicy)
 		defer stopCapacityObservation()
 	} else if options.requireRelay {
 		var err error

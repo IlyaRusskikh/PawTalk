@@ -2424,6 +2424,35 @@ def relay_authority_command(controller, args):
             result = {'status': 'runtime-changed'}
         print(json.dumps(result))
         return 0 if result['status'] == 'ready' else 1
+    if args.action == 'capacity-first-policy':
+        from .relay_checkpoint_operator import request_relay_capacity_first_policy
+
+        if not args.yes or _relay_supervisor_state() != 'active':
+            raise ValueError('First Relay capacity policy requires confirmation and an active supervisor')
+        # An operator must retain this exact request, including both operation
+        # IDs, so an uncertain result can be reconciled without a new intent.
+        descriptor = os.open(args.request, os.O_RDONLY | getattr(os, 'O_CLOEXEC', 0) |
+                             getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0))
+        with os.fdopen(descriptor, 'rb') as source:
+            if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+                raise ValueError('Capacity policy request must be a regular file')
+            raw = source.read(4097)
+        if len(raw) > 4096:
+            raise ValueError('Capacity policy request exceeds limit')
+        def unique_fields(pairs):
+            record = {}
+            for name, value in pairs:
+                if name in record:
+                    raise ValueError('Duplicate capacity policy field')
+                record[name] = value
+            return record
+        request = json.loads(raw, object_pairs_hook=unique_fields)
+        pid = _relay_supervisor_main_pid()
+        result = request_relay_capacity_first_policy(_RELAY_SUPERVISOR_RUNTIME, pid, request)
+        if _relay_supervisor_main_pid() != pid:
+            result = {'status': 'runtime-changed'}
+        print(json.dumps(result))
+        return 0 if result['status'] == 'intent-published' else 1
     if args.action == 'stop':
         run(['systemctl', 'stop', _RELAY_SUPERVISOR_SERVICE])
         return 0
@@ -2555,6 +2584,10 @@ def arguments(argv):
         help='Explicitly create empty Host capacity journals after exact F/S/C observation; no policy or OPEN')
     capacity_init.add_argument('--runtime-id', help='optionally require this exact supervisor runtime')
     capacity_init.add_argument('--yes', action='store_true', required=True)
+    capacity_first = relay_action.add_parser('capacity-first-policy',
+        help='Publish one exact first Relay capacity intent from a retained JSON request; no implicit retry')
+    capacity_first.add_argument('--request', required=True, help='path to the exact retained JSON request')
+    capacity_first.add_argument('--yes', action='store_true', required=True)
     relay_action.add_parser('archive-status', help='Read current checkpoint and recovery publication options')
     publish_checkpoint = relay_action.add_parser('publish-room-checkpoint', help='Finish publication for an already retired writer')
     publish_checkpoint.add_argument('--checkpoint', required=True)

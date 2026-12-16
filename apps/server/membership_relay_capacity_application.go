@@ -60,10 +60,19 @@ func relayCapacitySnapshotFromPolicy(policy map[string]any) (relayCapacitySnapsh
 
 func (s relayCapacitySnapshot) admissionCapacity(base relaypolicy.Capacity) (relaypolicy.Capacity, error) {
 	if s.maxProfiles <= 0 || base.TotalProfiles <= 0 || base.ReservedMembers < 0 ||
-		base.ReservedMembers > base.TotalProfiles || int64(base.ReservedMembers) > s.maxProfiles {
+		base.ReservedMembers > base.TotalProfiles {
 		return relaypolicy.Capacity{}, errRelayCapacityApplication
 	}
+	membersOnly := base.ReservedMembers == base.TotalProfiles
 	base.TotalProfiles = min(base.TotalProfiles, int(s.maxProfiles))
+	if membersOnly {
+		// A member-only policy remains member-only when the Host lowers its
+		// total capacity. Retaining the old reservation would reject a safe
+		// reduction and prevent the Relay from reopening.
+		base.ReservedMembers = base.TotalProfiles
+	} else if base.ReservedMembers > base.TotalProfiles {
+		return relaypolicy.Capacity{}, errRelayCapacityApplication
+	}
 	return base, nil
 }
 

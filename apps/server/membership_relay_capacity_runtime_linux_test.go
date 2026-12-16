@@ -85,3 +85,31 @@ func TestOrdinaryCapacityObservationDoesNotCreateFirstProjection(t *testing.T) {
 		t.Fatalf("ordinary observation created unqualified capacity schema: count %d, %v", count, err)
 	}
 }
+
+func TestInstalledCapacityObservationPolicyWithoutHostMountStaysClosed(t *testing.T) {
+	fixture := newProtectedRelayEnrollmentTestFixture(t)
+	binding := relayHostBinding{Project: "pawtalk-111111111111", RelayID: fixture.scope.RelayID,
+		Generation: fixture.scope.GenerationID, RuntimeID: strings.Repeat("4", 32)}
+	raw, err := json.Marshal(binding)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(relayStartupBindingEnv, string(raw))
+	room := t.TempDir()
+	policy := standaloneConsentFixturePolicy()
+	policy.embeddedBroker = true
+	policy.queue.DeviceBrokerBudget = &relaypolicy.DeviceMailboxBrokerBudget{MaxRecords: 8,
+		MaxBytes: 4096, PayloadOverheadBytes: relayBrokerMinPayloadCharge,
+		MarkerBytes: relayBrokerMinMarkerCharge}
+	stop := startStandaloneRelayCapacityObservationWithPolicy(t.Context(), fixture.runtime.store, room, &policy)
+	stop()
+	if _, err := os.Stat(filepath.Join(room, relayPayloadDirectory)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unqualified observation opened broker storage: %v", err)
+	}
+	var count int
+	if err := fixture.runtime.store.db.QueryRowContext(t.Context(),
+		`SELECT count(*) FROM relay_device_mailbox_broker_budget WHERE relay_id=? AND generation_id=?`,
+		fixture.scope.RelayID, fixture.scope.GenerationID).Scan(&count); err != nil || count != 0 {
+		t.Fatalf("unqualified observation pinned broker budgets: %d, %v", count, err)
+	}
+}
