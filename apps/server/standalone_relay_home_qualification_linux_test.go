@@ -30,7 +30,7 @@ import (
 // Home candidate integration: fifty current SQLite grants, twenty-five pinned
 // TLS Relay sessions, a persistent JetStream queue, and Community requests on
 // the same listener before and after Relay drains. This is diagnostic only:
-// two profiles own the TLS sessions. The fast mode writes 128 KiB of a
+// twenty-five distinct profiles own the TLS sessions. The fast mode writes 128 KiB of a
 // configured 128 MB queue; the full mode writes 128 MiB and checks reopen.
 // By default attachments use 128 KiB. The optional full-attachments mode
 // writes sixteen 128 MiB objects against a configured 2 GiB aggregate ceiling.
@@ -61,6 +61,20 @@ func TestProtectedRelayHomeCandidateIntegratedLoad(t *testing.T) {
 		SenderGrantID: "combined-sender", RecipientID: recipientRoster.profileID,
 		RecipientDeviceID: recipientProof.Approval.WriterDevice, RecipientGrantID: "combined-recipient",
 		Revision: 1, ExpiresAtMS: now.Add(2 * time.Minute).UnixMilli()}
+	type participant struct {
+		signer testMemberSigner
+		proof  relayRosterProof
+		roster verifiedRelayRoster
+		grant  string
+	}
+	participants := make([]participant, 25)
+	participants[0] = participant{recipient, recipientProof, recipientRoster, permission.RecipientGrantID}
+	participants[1] = participant{sender, senderProof, senderRoster, permission.SenderGrantID}
+	for i := 2; i < len(participants); i++ {
+		signer := newTestMemberSigner(byte(71 + i))
+		proof := signTestRelayRoster(t, signer.root, signer.device, verifiedRelayRoster{}, now)
+		participants[i] = participant{signer, proof, verifiedTestRelayRoster(t, proof), fmt.Sprintf("home-active-grant-%d", i)}
+	}
 	envelopeBytes, reserved := 32<<10, 4
 	if fullQueue {
 		envelopeBytes, reserved = 256<<10, 512
@@ -80,19 +94,13 @@ func TestProtectedRelayHomeCandidateIntegratedLoad(t *testing.T) {
 	}
 	policy := testRelayAdmissionPolicy(relaypolicy.Capacity{TotalProfiles: 50})
 	if _, err := gate.change(ctx, strings.Repeat("d", 64), func(ctx context.Context, tx *sql.Tx) error {
-		for _, entry := range []struct {
-			profile, grant string
-			proof          relayRosterProof
-		}{
-			{permission.SenderID, permission.SenderGrantID, senderProof},
-			{permission.RecipientID, permission.RecipientGrantID, recipientProof},
-		} {
+		for _, entry := range participants {
 			if err := relaypolicy.IssueGrant(ctx, tx, now, policy, relaypolicy.GrantRequest{
-				ID: entry.grant, ProfileID: entry.profile, Source: relaypolicy.OperatorGrant, ExpiresAt: now.Add(time.Hour),
+				ID: entry.grant, ProfileID: entry.roster.profileID, Source: relaypolicy.OperatorGrant, ExpiresAt: now.Add(time.Hour),
 			}); err != nil {
 				return err
 			}
-			decision, err := observeRelayRoster(ctx, tx, scope, entry.profile, now, 15*time.Minute, 4, entry.proof,
+			decision, err := observeRelayRoster(ctx, tx, scope, entry.roster.profileID, now, 15*time.Minute, 50, entry.proof,
 				func(context.Context, membershipIdentityQuery, relaypolicy.FriendCodeScope, string, time.Time) error {
 					return nil
 				})
@@ -103,9 +111,8 @@ func TestProtectedRelayHomeCandidateIntegratedLoad(t *testing.T) {
 				return errRelayRosterDenied
 			}
 		}
-		// Fill the real SQLite grant ledger with 48 independent profiles.
-		// They do not authenticate TLS sessions in this workload.
-		for i := 0; i < 48; i++ {
+		// Fill the remaining half of the 50-profile admission limit.
+		for i := 0; i < 25; i++ {
 			profile := sha256.Sum256([]byte(fmt.Sprintf("home-profile-%d", i)))
 			if err := relaypolicy.IssueGrant(ctx, tx, now, policy, relaypolicy.GrantRequest{
 				ID: fmt.Sprintf("home-grant-%d", i), ProfileID: hex.EncodeToString(profile[:]),
@@ -134,15 +141,17 @@ func TestProtectedRelayHomeCandidateIntegratedLoad(t *testing.T) {
 		relayRosterSessionAuthority(func(_ context.Context, _ membershipIdentityQuery, sessionScope relaypolicy.FriendCodeScope,
 			claim relaySessionClaim, _ relayRequestScope, at time.Time) (relayRosterSessionWindow, error) {
 			window := relayRosterSessionWindow{Scope: sessionScope, Head: claim.RosterHead, ExpiresMS: at.Add(time.Minute).UnixMilli()}
-			switch claim.ProfileID {
-			case permission.SenderID:
-				window.GrantID, window.Allowed = permission.SenderGrantID, relayDirectSend
-			case permission.RecipientID:
-				window.GrantID, window.Allowed = permission.RecipientGrantID, relayDirectReceive
-			default:
-				return relayRosterSessionWindow{}, errRelayRosterDenied
+			for i, entry := range participants {
+				if claim.ProfileID != entry.roster.profileID || claim.DeviceID != entry.proof.Approval.WriterDevice {
+					continue
+				}
+				window.GrantID, window.Allowed = entry.grant, relayDirectSend
+				if i == 0 {
+					window.Allowed = relayDirectReceive
+				}
+				return window, nil
 			}
-			return window, nil
+			return relayRosterSessionWindow{}, errRelayRosterDenied
 		}))
 	if err != nil {
 		t.Fatal(err)
@@ -241,13 +250,14 @@ func TestProtectedRelayHomeCandidateIntegratedLoad(t *testing.T) {
 	for i := 0; i < 25; i++ {
 		attempt := time.Now()
 		peer := dial(ctx)
+		entry := participants[i]
 		if i == 0 {
-			signInRelayAttachmentHTTPTestPeer(t, ctx, peer, lookup, permission.RecipientID,
-				permission.RecipientDeviceID, relayDirectReceive, recipient.device, "1")
+			signInRelayAttachmentHTTPTestPeer(t, ctx, peer, lookup, entry.roster.profileID,
+				entry.proof.Approval.WriterDevice, relayDirectReceive, entry.signer.device, "1")
 			recipientPeer = peer
 		} else {
-			signInRelayAttachmentHTTPTestPeer(t, ctx, peer, lookup, permission.SenderID,
-				permission.SenderDeviceID, relayDirectSend, sender.device, "1")
+			signInRelayAttachmentHTTPTestPeer(t, ctx, peer, lookup, entry.roster.profileID,
+				entry.proof.Approval.WriterDevice, relayDirectSend, entry.signer.device, "1")
 			if senderPeer == nil {
 				senderPeer = peer
 			}
