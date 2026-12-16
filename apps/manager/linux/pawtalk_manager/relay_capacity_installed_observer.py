@@ -137,9 +137,17 @@ def installed_closed_observer_factory(control_root):
             state = store.read()
             anchor_records = anchors.read()
             command_records = commands.read()
+            recovering_drain = (len(command_records) >= 3 and
+                command_records[-1]['phase'] == 'DRAINED' and
+                command_records[-3]['phase'] == 'RESTART_CLOSED' and
+                len(anchor_records) == state['revision'] + 1)
+            recovering_policy = (state['status'] in ('pending-policy', 'pending-head') and
+                recovering_drain)
+            recovering_anchor = state['status'] == 'ready' and recovering_drain
             if (state['status'] == 'empty' and (anchor_records or command_records)) or (
-                    state['status'] == 'ready' and len(anchor_records) != state['revision']) or (
-                    state['status'] not in ('empty', 'ready')):
+                    state['status'] == 'ready' and len(anchor_records) != state['revision'] and
+                    not recovering_anchor) or (
+                    state['status'] not in ('empty', 'ready') and not recovering_policy):
                 raise CapacityUnavailable('Installed capacity journals are not reconciled')
             runtime_epoch = getattr(process, 'compose_epoch', None)
             if (type(runtime_epoch) is not tuple or len(runtime_epoch) != 3 or
@@ -336,41 +344,74 @@ def installed_closed_observer_factory(control_root):
                             records = commands._records_locked()
                             if not records:
                                 return
-                            if records[-1]['phase'] in ('RETIRED', 'RESTART_F_INTENT'):
+                            phase = records[-1]['phase']
+                            if phase in ('RETIRED', 'RESTART_F_INTENT'):
                                 continue
-                            if records[-1]['phase'] != 'RESTART_CLOSED':
+                            offsets = {'DRAIN_INTENT': 2, 'DRAINED': 3,
+                                       'POLICY_COMMITTED': 4, 'OPEN_INTENT': 5}
+                            if phase != 'RESTART_CLOSED' and phase not in offsets:
                                 return
-                            barrier = records[-1]
+                            barrier = records[-1] if phase == 'RESTART_CLOSED' else records[-offsets[phase]]
+                            if barrier['phase'] != 'RESTART_CLOSED':
+                                return
                             if ((barrier['restartRuntimeInstanceID'],
                                     barrier['restartSessionNonce']) != (runtime_id, session_nonce)):
                                 return
                             state = store._state_locked()
-                            if (state['status'] != 'ready' or
-                                    state['policy']['schemaVersion'] != '2' or
-                                    state['policy']['capacityRevision'] !=
-                                    barrier['command']['capacityRevision'] or
-                                    state['policy']['policyDigest'] !=
-                                    barrier['command']['policyDigest']):
+                            if (state['status'] not in ('ready', 'pending-policy', 'pending-head') or
+                                    state['policy'] is None or
+                                    state['policy']['schemaVersion'] != '2'):
                                 return
                             policy = state['policy']
-                            revision = decimal(policy['capacityRevision'], positive=True)
-                            command_revision = decimal(
-                                barrier['command']['commandRevision'], positive=True) + 1
+                            if phase == 'RESTART_CLOSED':
+                                if (state['status'] != 'ready' or
+                                        policy['capacityRevision'] != barrier['command']['capacityRevision'] or
+                                        policy['policyDigest'] != barrier['command']['policyDigest']):
+                                    return
+                                revision = decimal(policy['capacityRevision'], positive=True)
+                                command_revision = decimal(
+                                    barrier['command']['commandRevision'], positive=True) + 1
+                                operation_id, open_operation_id = secrets.token_hex(32), secrets.token_hex(32)
+                                resume = False
+                            else:
+                                drain = records[-(offsets[phase] - 1)]['command']
+                                if ((drain['runtimeInstanceID'], drain['sessionNonce']) !=
+                                        (runtime_id, session_nonce)):
+                                    return
+                                revision = decimal(drain['capacityRevision'], positive=True) - 1
+                                command_revision = decimal(drain['commandRevision'], positive=True)
+                                if (decimal(policy['capacityRevision'], positive=True) not in
+                                        (revision, revision + 1) or
+                                        decimal(policy['capacityRevision'], positive=True) == revision + 1 and
+                                        policy['policyDigest'] != drain['policyDigest']):
+                                    return
+                                operation_id = drain['operationID']
+                                open_operation_id = (records[-1]['command']['operationID']
+                                    if phase == 'OPEN_INTENT' else secrets.token_hex(32))
+                                resume = True
                         wire.installed_coordinator.apply_after_drain(
                             binding['relayId'], binding['generation'], policy['limits'],
-                            revision, secrets.token_hex(32), secrets.token_hex(32),
+                            revision, operation_id, open_operation_id,
                             command_revision, runtime_id, session_nonce, timeout=120,
-                            operator_plan=policy['operatorPlan'])
+                            operator_plan=policy['operatorPlan'], resume=resume)
                         return
                     except (OSError, ValueError) as error:
-                        # A failure before DRAIN_INTENT may be retried with a
-                        # fresh operation. Once C advances, its exact durable
-                        # operation needs explicit reconciliation.
+                        # Reinspect the durable tail and reuse its exact DRAIN
+                        # operation after any interrupted stage.
                         try:
                             records = commands.read()
-                            retryable = (records and records[-1]['phase'] == 'RESTART_CLOSED' and
-                                records[-1]['restartRuntimeInstanceID'] == runtime_id and
-                                records[-1]['restartSessionNonce'] == session_nonce)
+                            tail = records[-1] if records else None
+                            if tail is None:
+                                retryable = False
+                            elif tail['phase'] == 'RESTART_CLOSED':
+                                retryable = ((tail['restartRuntimeInstanceID'],
+                                    tail['restartSessionNonce']) == (runtime_id, session_nonce))
+                            elif tail['phase'] in ('DRAIN_INTENT', 'DRAINED',
+                                    'POLICY_COMMITTED', 'OPEN_INTENT'):
+                                retryable = ((tail['command']['runtimeInstanceID'],
+                                    tail['command']['sessionNonce']) == (runtime_id, session_nonce))
+                            else:
+                                retryable = False
                         except (OSError, ValueError):
                             retryable = False
                         if retryable and not cancellation.wait(2):
@@ -380,7 +421,8 @@ def installed_closed_observer_factory(control_root):
                         return
 
             if command_records and command_records[-1]['phase'] in (
-                    'RETIRED', 'RESTART_F_INTENT', 'RESTART_CLOSED'):
+                    'RETIRED', 'RESTART_F_INTENT', 'RESTART_CLOSED', 'DRAIN_INTENT',
+                    'DRAINED', 'POLICY_COMMITTED', 'OPEN_INTENT'):
                 wire.restart_driver = restart_driver
         return wire
 

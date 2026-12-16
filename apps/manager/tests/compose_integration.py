@@ -16,6 +16,8 @@ for the installed Server instead of building a source-derived test image.
 Pass --ear24-v2-open to verify first and second exact OPEN through retained
 Host P v2 and retired-runtime F renewal (test-scoped image admission).
 --ear24-v2-reopen is an alias for the same acceptance path.
+Pass --ear24-v2-reconcile to interrupt the second Host OPEN intent once and
+verify the installed coordinator resumes the exact retained transition.
 """
 import base64
 from concurrent.futures import ThreadPoolExecutor
@@ -297,7 +299,8 @@ def ear24_test_only_host_genesis(c, installed, runtime_root, relay_id, generatio
     assert release.read_relay_recovery_floor(c.directory)['authority'].get('genesisAvailable') is None
 
 
-def ear24_v3_closed(c, client_file, source, *, open_v2=False, reopen_v2=False):
+def ear24_v3_closed(c, client_file, source, *, open_v2=False, reopen_v2=False,
+                    reconcile_v2=False):
     """Use the ordinary Supervisor path and a real sibling Compose Server.
 
     This is a hosted Linux test: Docker must see the same /run mount source as
@@ -622,8 +625,24 @@ def ear24_v3_closed(c, client_file, source, *, open_v2=False, reopen_v2=False):
                                 f'Relay lines={relay_lines[-15:]!r}')
                         time.sleep(0.25)
 
-                capacity_supervisor(retired_restart, installed_closed_observer_factory(c.directory),
-                                    expected_relay=200 if reopen_v2 else 503)
+                if reconcile_v2:
+                    from pawtalk_manager.relay_capacity_store import CapacityUnavailable
+                    original_append = CapacityCommandJournal.append_locked
+                    interrupted = {'once': False}
+                    def interrupt_open_intent(journal, phase, command, *args, **kwargs):
+                        if (not interrupted['once'] and phase == 'OPEN_INTENT' and
+                                command['capacityRevision'] == '2'):
+                            interrupted['once'] = True
+                            raise CapacityUnavailable('test-only interruption after committed P2')
+                        return original_append(journal, phase, command, *args, **kwargs)
+                    with patch.object(CapacityCommandJournal, 'append_locked', interrupt_open_intent):
+                        capacity_supervisor(retired_restart,
+                            installed_closed_observer_factory(c.directory), expected_relay=200)
+                    assert interrupted['once'], 'Installed Host reconciliation fault did not fire'
+                    print('PASS EAR-24 interrupted P2 reused retained DRAIN and completed OPEN')
+                else:
+                    capacity_supervisor(retired_restart, installed_closed_observer_factory(c.directory),
+                                        expected_relay=200 if reopen_v2 else 503)
                 print('PASS EAR-24 exact retired runtime and second OPEN' if reopen_v2 else
                       'PASS EAR-24 prior installed OPEN retired before replacement; new Relay closed')
 
@@ -699,8 +718,9 @@ def main():
     source = Path(__file__).resolve().parents[3]
     prefix = 'pawtalk-ci-'+uuid.uuid4().hex[:12]
     ear23 = '--ear23-community-only' in sys.argv[1:]
+    reconcile_v2 = '--ear24-v2-reconcile' in sys.argv[1:]
     ear24_open = ('--ear24-v2-open' in sys.argv[1:] or
-                  '--ear24-v2-reopen' in sys.argv[1:])
+                  '--ear24-v2-reopen' in sys.argv[1:] or reconcile_v2)
     reopen_v2 = ear24_open
     ear24 = '--ear24-v3-closed' in sys.argv[1:] or ear24_open
     exact_archive = None
@@ -848,7 +868,7 @@ def main():
             if prepare_migration or '--protected-migration' in sys.argv[1:] or ear23 or ear24:
                 if ear24:
                     ear24_v3_closed(c, root/'client-keys.json', source, open_v2=ear24_open,
-                                    reopen_v2=reopen_v2)
+                                    reopen_v2=reopen_v2, reconcile_v2=reconcile_v2)
                 else:
                     with lock(c.directory/'operation.lock'):
                         if ear23:

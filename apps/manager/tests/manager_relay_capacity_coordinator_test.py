@@ -17,6 +17,7 @@ from pawtalk_manager.relay_capacity_anchor import CapacityAnchorJournal
 from pawtalk_manager.relay_capacity_command_journal import CapacityCommandJournal, restart_server_s_digest
 from pawtalk_manager.relay_capacity_coordinator import CapacityCoordinator
 from pawtalk_manager.relay_capacity_identity import CapacityHostIdentity
+from pawtalk_manager.relay_capacity_installed_observer import installed_closed_observer_factory
 from pawtalk_manager.relay_capacity_operator_plan import broker_budget_digest
 from pawtalk_manager.relay_capacity_records import ZERO_DIGEST, canonical_bytes, head_digest
 from pawtalk_manager.relay_capacity_store import CapacityQuarantined, CapacityStore, CapacityUnavailable
@@ -222,7 +223,7 @@ class CapacityCoordinatorTest(unittest.TestCase):
                 (self.coordinator.verified_live_server_f,
                  self.coordinator.verified_server_c, self.coordinator.verified_server_s))
 
-    def test_retired_restart_extends_policy_and_confirms_exact_new_open(self):
+    def prepare_closed_restart(self):
         worker, result, drain = self.apply_async()
         self.ack(drain)
         worker.join(timeout=3)
@@ -277,6 +278,10 @@ class CapacityCoordinatorTest(unittest.TestCase):
             lambda _command, projection: projection == self.server_s,
             lambda _command, head, peer: PINNED_BUDGETS if head == next_f and peer == PEER else None,
             runtime_epoch=('2' * 64, 2345, '2026-12-17T13:34:56Z'))
+        return next_coordinator, new_wire, new_runtime, new_session
+
+    def test_retired_restart_extends_policy_and_confirms_exact_new_open(self):
+        next_coordinator, new_wire, new_runtime, new_session = self.prepare_closed_restart()
         result = {}
 
         def renew():
@@ -320,6 +325,189 @@ class CapacityCoordinatorTest(unittest.TestCase):
         self.assertEqual(proof['commandDigest'], command_digest(new_open))
         self.assertEqual(self.commands.read()[-1]['phase'], 'OPEN_CONFIRMED')
         self.assertEqual(self.commands.read()[-1]['containerID'], '2' * 64)
+
+    def restart_attempt(self, coordinator, wire, runtime, session, *, resume=False,
+                        acknowledge=True, nonce='4' * 64, timeout=0.15):
+        result = {}
+        def run():
+            try:
+                result['opened'] = coordinator.apply_after_drain(RELAY, GENERATION,
+                    LIMITS, 1, 'f' * 64, '1' * 64, 3, runtime, session,
+                    timeout=timeout, resume=resume)
+            except Exception as error:
+                result['error'] = error
+        thread = Thread(target=run)
+        thread.start()
+        if acknowledge:
+            deadline = monotonic() + 2
+            while monotonic() < deadline:
+                with wire._condition:
+                    pending = wire._command
+                if pending is not None and pending['desiredState'] == 'DRAIN':
+                    break
+                if result:
+                    break
+                sleep(0.005)
+            else:
+                self.fail(f'Restart DRAIN not published: {result!r}')
+            if pending is not None and pending['desiredState'] == 'DRAIN':
+                wire.exchange(_signed({'wireVersion': '1', 'kind': 'DRAINED',
+                    'runtimeInstanceID': runtime, 'requestNonce': nonce,
+                    'commandRevision': pending['commandRevision'],
+                    'commandDigest': command_digest(pending), 'sessionNonce': session,
+                    'operationID': pending['operationID'], 'state': 'CLOSED'}, KEY, REQUEST_DOMAIN), PEER)
+        thread.join(timeout=3)
+        self.assertFalse(thread.is_alive(), 'Restart coordinator did not terminate')
+        return result
+
+    def test_restart_reconciles_exact_drain_after_ack_timeout(self):
+        coordinator, wire, runtime, session = self.prepare_closed_restart()
+        first = self.restart_attempt(coordinator, wire, runtime, session, acknowledge=False)
+        self.assertIsInstance(first.get('error'), CapacityUnavailable)
+        drain = self.commands.read()[-1]['command']
+        self.assertEqual(self.commands.read()[-1]['phase'], 'DRAIN_INTENT')
+        original_bytes = self.commands.path.read_bytes()
+        with self.assertRaises(CapacityQuarantined):
+            coordinator.apply_after_drain(RELAY, GENERATION, LIMITS, 1,
+                'e' * 64, '1' * 64, 3, runtime, session, timeout=0.1, resume=True)
+        self.assertEqual(self.commands.path.read_bytes(), original_bytes)
+        second = self.restart_attempt(coordinator, wire, runtime, session,
+            resume=True, nonce='5' * 64)
+        self.assertNotIn('error', second)
+        self.assertEqual(self.commands.read()[-1]['phase'], 'OPEN_INTENT')
+        self.assertEqual(self.commands.read()[-4]['command'], drain)
+        self.assertEqual(self.store.read()['revision'], 2)
+
+    def test_restart_reconciles_torn_policy_with_same_operation(self):
+        coordinator, wire, runtime, session = self.prepare_closed_restart()
+        original = self.store._append
+        def fail_once(kind, record):
+            if kind == 'witness':
+                raise CapacityUnavailable('simulated crash after durable P')
+            return original(kind, record)
+        self.store._append = fail_once
+        first = self.restart_attempt(coordinator, wire, runtime, session)
+        self.assertIsInstance(first.get('error'), CapacityUnavailable)
+        self.assertEqual(self.commands.read()[-1]['phase'], 'DRAINED')
+        self.assertEqual(self.store.read()['status'], 'pending-policy')
+        self.store._append = original
+        second = self.restart_attempt(coordinator, wire, runtime, session,
+            resume=True, nonce='5' * 64)
+        self.assertNotIn('error', second)
+        self.assertEqual(self.store.read()['revision'], 2)
+        self.assertEqual(self.commands.read()[-1]['phase'], 'OPEN_INTENT')
+
+    def test_fresh_installed_host_wire_reconciles_torn_policy(self):
+        coordinator, wire, runtime, session = self.prepare_closed_restart()
+        original = self.store._append
+        def fail_witness(kind, record):
+            if kind == 'witness':
+                raise CapacityUnavailable('simulated crash after durable P')
+            return original(kind, record)
+        self.store._append = fail_witness
+        first = self.restart_attempt(coordinator, wire, runtime, session)
+        self.assertIsInstance(first.get('error'), CapacityUnavailable)
+        self.assertEqual(self.commands.read()[-1]['phase'], 'DRAINED')
+        self.assertEqual(self.store.read()['status'], 'pending-policy')
+        self.store._append = original
+
+        scope = {**self.host_identity.current(), 'relayID': RELAY,
+                 'relayGeneration': GENERATION}
+        class ConfirmedSchema:
+            def __init__(self, *_args):
+                pass
+            def read(self):
+                return [{'phase': 'SCHEMA_PREPARED'},
+                        {'phase': 'SCHEMA_CONFIRMED', 'relayID': RELAY,
+                         'relayGeneration': GENERATION}]
+            _records_locked = read
+        class Process:
+            peer = PEER
+            compose_epoch = ('2' * 64, PEER[0], '2026-12-17T13:34:56Z')
+            def require_live(self):
+                return None
+        binding = {'project': PROJECT, 'relayId': RELAY,
+                   'generation': GENERATION, 'runtimeId': 'd' * 32}
+        transport_key = KEY
+        with (patch('pawtalk_manager.relay_capacity_installed_observer.InstalledCapacityHostIdentity',
+                    return_value=self.host_identity),
+              patch.object(self.host_identity, 'current_scope', lambda: scope, create=True),
+              patch('pawtalk_manager.relay_capacity_installed_observer.CapacitySchemaJournal',
+                    ConfirmedSchema),
+              patch('pawtalk_manager.relay_capacity_installed_observer.neutral_runtime_ids',
+                    return_value=(runtime, session))):
+            fresh = installed_closed_observer_factory(self.control)(
+                Process(), binding, transport_key, runtime, session)
+        self.assertIsNot(fresh, wire)
+        self.assertIsNone(fresh._command)
+        self.assertIsNotNone(fresh.installed_coordinator)
+        self.assertTrue(callable(fresh.restart_driver))
+        successor = {'revision': str(F['revision'] + 1), 'operation': 'b' * 64,
+                     'digest': 'c' * 64}
+        old_open = self.commands.read()[4]['command']
+        fresh.observation_cache.snapshot = lambda *_: {'f': successor,
+            's': self.server_s,
+            'c': {'commandRevision': '2', 'commandDigest': command_digest(old_open),
+                  'command': old_open}, 'brokerBudgets': PINNED_BUDGETS}
+        second = self.restart_attempt(fresh.installed_coordinator, fresh,
+            runtime, session, resume=True, nonce='5' * 64)
+        self.assertNotIn('error', second)
+        self.assertEqual(self.store.read()['revision'], 2)
+        self.assertEqual(self.commands.read()[-1]['phase'], 'OPEN_INTENT')
+
+    def test_restart_reconciles_anchor_before_policy_without_new_intent(self):
+        coordinator, wire, runtime, session = self.prepare_closed_restart()
+        original = self.store._append
+        def fail_policy(kind, record):
+            if kind == 'policy':
+                raise CapacityUnavailable('simulated crash after durable F anchor')
+            return original(kind, record)
+        self.store._append = fail_policy
+        first = self.restart_attempt(coordinator, wire, runtime, session)
+        self.assertIsInstance(first.get('error'), CapacityUnavailable)
+        self.assertEqual(self.commands.read()[-1]['phase'], 'DRAINED')
+        self.assertEqual(self.store.read()['revision'], 1)
+        self.assertEqual(len(self.anchors.read()), 2)
+        self.store._append = original
+        second = self.restart_attempt(coordinator, wire, runtime, session,
+            resume=True, nonce='5' * 64)
+        self.assertNotIn('error', second)
+        self.assertEqual(self.store.read()['revision'], 2)
+        self.assertEqual(self.commands.read()[-1]['phase'], 'OPEN_INTENT')
+
+    def test_restart_reconciles_committed_policy_and_unpublished_open(self):
+        coordinator, wire, runtime, session = self.prepare_closed_restart()
+        original = self.commands.append_locked
+        def fail_open(phase, *args, **kwargs):
+            if phase == 'OPEN_INTENT':
+                raise CapacityUnavailable('simulated crash after policy commit')
+            return original(phase, *args, **kwargs)
+        self.commands.append_locked = fail_open
+        first = self.restart_attempt(coordinator, wire, runtime, session)
+        self.assertIsInstance(first.get('error'), CapacityUnavailable)
+        self.assertEqual(self.commands.read()[-1]['phase'], 'POLICY_COMMITTED')
+        self.commands.append_locked = original
+        second = self.restart_attempt(coordinator, wire, runtime, session,
+            resume=True, nonce='5' * 64)
+        self.assertNotIn('error', second)
+        self.assertEqual(self.commands.read()[-1]['phase'], 'OPEN_INTENT')
+
+    def test_restart_republishes_exact_open_after_lost_handoff(self):
+        coordinator, wire, runtime, session = self.prepare_closed_restart()
+        original = wire.clear
+        def fail_clear(_command):
+            raise CapacityUnavailable('simulated crash before OPEN publication')
+        wire.clear = fail_clear
+        first = self.restart_attempt(coordinator, wire, runtime, session)
+        self.assertIsInstance(first.get('error'), CapacityUnavailable)
+        self.assertEqual(self.commands.read()[-1]['phase'], 'OPEN_INTENT')
+        opened = self.commands.read()[-1]['command']
+        wire.clear = original
+        second = self.restart_attempt(coordinator, wire, runtime, session,
+            resume=True, acknowledge=False)
+        self.assertNotIn('error', second)
+        self.assertEqual(second['opened'], opened)
+        self.assertEqual(wire._command, opened)
 
     def test_torn_policy_retry_and_ram_command_restart_stays_closed(self):
         original = self.store._append

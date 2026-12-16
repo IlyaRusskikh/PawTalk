@@ -149,11 +149,13 @@ class CapacityCoordinator:
 
     def apply_after_drain(self, relay_id, generation, limits, expected_revision,
                           operation_id, open_operation_id, command_revision,
-                          runtime, session, *, timeout=120, operator_plan=None):
+                          runtime, session, *, timeout=120, operator_plan=None,
+                          resume=False):
         """Return exact OPEN C, or leave Relay closed on every failure.
 
         The caller must separately authenticate and persist command high-water
-        on Server. No OPEN is automatic after a Host process restart.
+        on Server. A resume reuses only the exact durable restart command and
+        still requires the live runtime, F and a current DRAIN acknowledgement.
         """
         limits = validate_limits(limits)
         if operator_plan is not None:
@@ -161,7 +163,8 @@ class CapacityCoordinator:
             validate_operator_plan(operator_plan, limits)
         for value in (relay_id, generation, operation_id, open_operation_id, runtime, session):
             hex_id(value)
-        if (open_operation_id == operation_id or type(expected_revision) is not int
+        if (open_operation_id == operation_id or type(resume) is not bool or
+                type(expected_revision) is not int
                 or not 0 <= expected_revision < 2**53 - 1 or type(command_revision) is not int
                 or not 1 <= command_revision < 2**53 - 1):
             raise CapacityWireError('Invalid capacity operation revision')
@@ -170,10 +173,45 @@ class CapacityCoordinator:
                 relay_id, generation, limits, expected_revision, operation_id,
                 command_revision, runtime, session, operator_plan)
             journal = self.commands._records_locked()
-            if journal and journal[-1]['phase'] not in ('OPEN_CONFIRMED', 'RESTART_CLOSED'):
-                raise CapacityQuarantined('Unreconciled durable Host command cannot be reissued')
             prior_host = self.store._state_locked()
-            if journal:
+            if resume:
+                phase = journal[-1]['phase'] if journal else None
+                offset = {'DRAIN_INTENT': 2, 'DRAINED': 3,
+                          'POLICY_COMMITTED': 4, 'OPEN_INTENT': 5}.get(phase)
+                if (offset is None or len(journal) < offset or
+                        journal[-offset]['phase'] != 'RESTART_CLOSED'):
+                    raise CapacityQuarantined('No exact restart command to reconcile')
+                barrier = journal[-offset]
+                pending = journal[-1]
+                if (barrier['restartRuntimeInstanceID'] != runtime or
+                        barrier['restartSessionNonce'] != session or
+                        barrier['restartFHead'] != current_f['digest'] or
+                        barrier['restartFRevision'] != str(current_f['revision']) or
+                        barrier['restartFOperation'] != current_f['operation'] or
+                        pending['observedServerRevision'] !=
+                            barrier['command']['commandRevision'] or
+                        pending['observedServerDigest'] != barrier['commandDigest']):
+                    raise CapacityQuarantined('Restart command changed its closed predecessor')
+                recorded_drain = journal[-(offset - 1)]['command']
+                if recorded_drain != drain:
+                    raise CapacityQuarantined('Restart command differs from retained policy')
+                if phase == 'OPEN_INTENT':
+                    opened = dict(drain, commandRevision=str(command_revision + 1),
+                                  operationID=open_operation_id, desiredState='OPEN')
+                    if (pending['command'] != opened or prior_host['status'] != 'ready' or
+                            prior_host['policy'] != policy or
+                            len(self.anchors._read_locked()) != prior_host['revision']):
+                        raise CapacityQuarantined('Pending OPEN differs from committed policy')
+                elif (pending['command'] != drain or
+                        self.verified_server_c(drain,
+                            pending['observedServerRevision'],
+                            pending['observedServerDigest']) is not True):
+                    raise CapacityUnavailable('Restart Server C predecessor is unverified')
+            else:
+                if journal and journal[-1]['phase'] not in ('OPEN_CONFIRMED', 'RESTART_CLOSED'):
+                    raise CapacityQuarantined('Unreconciled durable Host command cannot be reissued')
+                phase = None
+            if journal and not resume:
                 previous_command = journal[-1]['command']
                 if (prior_host['status'] != 'ready' or prior_host['policy'] is None
                         or previous_command['capacityRevision'] != prior_host['policy']['capacityRevision']
@@ -186,13 +224,26 @@ class CapacityCoordinator:
                         runtime != journal[-1]['restartRuntimeInstanceID'] or
                         session != journal[-1]['restartSessionNonce']):
                     raise CapacityQuarantined('Restart F or exact runtime changed before policy')
-            elif prior_host['status'] != 'empty':
+            elif not journal and prior_host['status'] != 'empty':
                 raise CapacityQuarantined('Existing Host policy has no command high-water')
-            predecessor = journal[-1]['command'] if journal else None
-            observed_revision = predecessor['commandRevision'] if predecessor else '0'
-            observed_digest = journal[-1]['commandDigest'] if predecessor else ZERO_DIGEST
-            self.commands.append_locked('DRAIN_INTENT', drain, observed_revision, observed_digest,
-                verified_server_c=self.verified_server_c)
+            if resume:
+                observed_revision = barrier['command']['commandRevision']
+                observed_digest = barrier['commandDigest']
+            else:
+                predecessor = journal[-1]['command'] if journal else None
+                observed_revision = predecessor['commandRevision'] if predecessor else '0'
+                observed_digest = journal[-1]['commandDigest'] if predecessor else ZERO_DIGEST
+                self.commands.append_locked('DRAIN_INTENT', drain, observed_revision, observed_digest,
+                    verified_server_c=self.verified_server_c)
+        if phase == 'OPEN_INTENT':
+            with self.wire._condition:
+                pending_wire = self.wire._command
+            if pending_wire == drain:
+                self.wire.clear(drain)
+            elif pending_wire not in (None, opened):
+                raise CapacityQuarantined('Another Relay command replaced pending OPEN')
+            self.wire.publish(opened)
+            return opened
         ticket = self.wire.publish(drain)
         if not self.wire.wait_drained(drain, timeout=timeout, ticket=ticket):
             raise CapacityUnavailable('Exact Relay DRAINED acknowledgement is unavailable')
@@ -202,20 +253,28 @@ class CapacityCoordinator:
                 command_revision, runtime, session, operator_plan)
             if (repeated_context != context or repeated_f != current_f
                     or repeated_policy != policy or repeated_drain != drain
-                    or not self.wire.is_drained(drain, ticket)):
+                    or not self.wire.is_drained(drain, ticket) or
+                    resume and self.commands._records_locked()[-1]['phase'] != phase):
                 raise CapacityQuarantined('Host or Relay changed after DRAINED')
             with self.wire.drained_lease(drain, ticket) as still_drained:
-                self.commands.append_locked('DRAINED', drain, observed_revision, observed_digest)
+                if phase in (None, 'DRAIN_INTENT'):
+                    self.commands.append_locked('DRAINED', drain, observed_revision, observed_digest)
                 # The live-F predicate was checked immediately above. It must
                 # be a pure preobserved check; the lease forbids mailbox or
                 # Server IPC reentry during durable Host writes.
-                self.anchors.append_before_policy_locked(policy, current_f,
-                    lambda head: head == current_f and self.verified_live_server_f(drain, head, self.peer))
-                result = self.store.commit_after_drain_locked(context, limits, expected_revision,
-                    operation_id, still_drained, operator_plan=operator_plan)
-                if result['status'] != 'ready' or result['policy'] != policy:
-                    raise CapacityQuarantined('Capacity policy did not commit exactly')
-                self.commands.append_locked('POLICY_COMMITTED', drain, observed_revision, observed_digest)
+                if phase in (None, 'DRAIN_INTENT', 'DRAINED'):
+                    self.anchors.append_before_policy_locked(policy, current_f,
+                        lambda head: head == current_f and self.verified_live_server_f(drain, head, self.peer))
+                    result = self.store.commit_after_drain_locked(context, limits, expected_revision,
+                        operation_id, still_drained, operator_plan=operator_plan)
+                    if result['status'] != 'ready' or result['policy'] != policy:
+                        raise CapacityQuarantined('Capacity policy did not commit exactly')
+                    self.commands.append_locked('POLICY_COMMITTED', drain, observed_revision, observed_digest)
+                else:
+                    committed = self.store._state_locked()
+                    if (committed['status'] != 'ready' or committed['policy'] != policy or
+                        len(self.anchors._read_locked()) != expected_revision + 1):
+                        raise CapacityQuarantined('Committed restart policy is unavailable')
                 opened = dict(drain, commandRevision=str(command_revision + 1),
                               operationID=open_operation_id, desiredState='OPEN')
                 command_bytes(opened)
