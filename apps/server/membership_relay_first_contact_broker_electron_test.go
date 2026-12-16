@@ -14,6 +14,20 @@ type relayNativeCombinedFirstContactBroker struct {
 	*embeddedRelayBroker
 }
 
+func TestNativeCombinedFirstContactFixtureUsesResolvedStream(t *testing.T) {
+	fixture := newProtectedRelayEnrollmentTestFixture(t)
+	limits := relaypolicy.FriendRequestQueueLimits{MaxEnvelopeBytes: 128,
+		MaxReservedBytes: 512, MaxReservations: 4, MaxRetainedReservations: 8}
+	mailbox := relayDeviceMailbox{gate: fixture.gate, limits: limits,
+		friendRequests: &relayFriendRequestPolicy{limits: limits}}
+	prepareNativeCombinedFirstContactBroker(t, t.Context(), &mailbox)
+	want, err := relaypolicy.DeviceMailboxBrokerStreamID(fixture.scope)
+	if err != nil || mailbox.limits.DeviceBrokerBudget == nil ||
+		mailbox.limits.DeviceBrokerBudget.StreamID != want {
+		t.Fatalf("fixture mailbox did not receive the broker stream: %v", err)
+	}
+}
+
 func prepareNativeCombinedFirstContactBroker(t *testing.T, ctx context.Context, mailbox *relayDeviceMailbox) relaySignalQualificationBroker {
 	t.Helper()
 	limits := mailbox.limits
@@ -32,6 +46,11 @@ func prepareNativeCombinedFirstContactBroker(t *testing.T, ctx context.Context, 
 			return standaloneRelayEmbeddedPayload{brokerDir: t.TempDir(), close: func() {}}, nil
 		},
 	}
+	resolved, _, err := relayBrokerBudgetPlan(mailbox.gate.authority.scope, policy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	limits.DeviceBrokerBudget = &resolved
 	broker, payload, err := prepareStandaloneEmbeddedBroker(ctx, mailbox.gate, policy)
 	if err != nil {
 		t.Fatal(err)

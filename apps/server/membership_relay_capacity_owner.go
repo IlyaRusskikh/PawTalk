@@ -1,6 +1,10 @@
 package main
 
-import "context"
+import (
+	"context"
+
+	"pawtalk/server/internal/relaypolicy"
+)
 
 func copyRelayCapacityOwnerOption[T any](option *T) *T {
 	if option == nil {
@@ -47,6 +51,10 @@ func newRelayCapacityQualifiedOwnerFactory(store *membershipStore, binding relay
 		genesis != "" || secret == ([32]byte{}) || transport == nil ||
 		!base.embeddedBroker || base.volatileBroker || base.qualifiedCapacity != nil || base.queue.DeviceBrokerBudget == nil ||
 		base.openEmbeddedPayload == nil {
+		return nil, errRelayCapacityApplication
+	}
+	scope := relaypolicy.FriendCodeScope{RelayID: binding.RelayID, GenerationID: binding.Generation}
+	if _, _, err := relayBrokerBudgetPlan(scope, base); err != nil {
 		return nil, errRelayCapacityApplication
 	}
 	// Freeze the trusted launch policy before the Host may deliver a later

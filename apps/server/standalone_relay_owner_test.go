@@ -68,6 +68,39 @@ func standaloneConsentFixturePolicy() standaloneRelayPolicy {
 	}
 }
 
+func TestRelayBrokerBudgetPlanHasStableStreamAndRejectsChangedPolicy(t *testing.T) {
+	scope := relaypolicy.FriendCodeScope{RelayID: strings.Repeat("a", 64), GenerationID: strings.Repeat("b", 64)}
+	policy := standaloneRelayPolicy{
+		queue: relaypolicy.FriendRequestQueueLimits{MaxEnvelopeBytes: 128, DeviceBrokerBudget: &relaypolicy.DeviceMailboxBrokerBudget{
+			MaxRecords: 8, MaxBytes: 4096, PayloadOverheadBytes: relayBrokerMinPayloadCharge,
+			MarkerBytes: relayBrokerMinMarkerCharge}},
+		friendRequest: &relayFriendRequestPolicy{resolutions: true, limits: relaypolicy.FriendRequestQueueLimits{
+			MaxEnvelopeBytes: 128, MaxReservedBytes: 256, MaxReservations: 2, MaxRetainedReservations: 4}},
+	}
+	first, contact, err := relayBrokerBudgetPlan(scope, policy)
+	if err != nil || contact == nil || first.StreamID == "" || policy.queue.DeviceBrokerBudget.StreamID != "" {
+		t.Fatalf("first budget plan changed launch policy or lost the stream: %+v, %+v, %v", first, contact, err)
+	}
+	second, repeatContact, err := relayBrokerBudgetPlan(scope, policy)
+	if err != nil || second != first || *repeatContact != *contact {
+		t.Fatalf("same scope and launch policy changed budget plan: %+v, %+v, %v", second, repeatContact, err)
+	}
+	policy.queue.DeviceBrokerBudget.StreamID = strings.Repeat("f", 64)
+	if _, _, err := relayBrokerBudgetPlan(scope, policy); err == nil {
+		t.Fatal("foreign broker stream accepted")
+	}
+	policy.queue.DeviceBrokerBudget.StreamID = ""
+	policy.queue.DeviceBrokerBudget.PayloadOverheadBytes = 1
+	if _, _, err := relayBrokerBudgetPlan(scope, policy); err == nil {
+		t.Fatal("undersized physical overhead accepted")
+	}
+	policy.queue.DeviceBrokerBudget.PayloadOverheadBytes = relayBrokerMinPayloadCharge
+	policy.friendRequest.limits.MaxReservedBytes = 1
+	if _, _, err := relayBrokerBudgetPlan(scope, policy); err == nil {
+		t.Fatal("invalid first-contact budget accepted")
+	}
+}
+
 func TestStandaloneRelayRetentionIsBoundedBeforeHostStartup(t *testing.T) {
 	for _, tc := range []struct {
 		name   string

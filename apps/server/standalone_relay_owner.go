@@ -229,6 +229,14 @@ func prepareStandaloneRelayWithStartup(runtimeCtx, ctx context.Context, store *m
 			friend := *policy.friendRequest
 			policy.friendRequest = &friend
 		}
+		// Resolve the generation stream on this local policy copy. The mailbox
+		// and the embedded broker must enforce the same pinned stream identity.
+		resolved, _, err := relayBrokerBudgetPlan(relaypolicy.FriendCodeScope{
+			RelayID: binding.RelayID, GenerationID: binding.Generation}, policy)
+		if err != nil {
+			return nil, nil, err
+		}
+		*policy.queue.DeviceBrokerBudget = resolved
 	} else if policy.broker == nil || policy.openEmbeddedPayload != nil || policy.trackGrantActivity {
 		return nil, nil, errRelayHostObservationDenied
 	}
@@ -463,23 +471,49 @@ func prepareStandaloneRelayWithStartup(runtimeCtx, ctx context.Context, store *m
 	}, nil
 }
 
-func prepareStandaloneEmbeddedBroker(ctx context.Context, gate *relayAuthorityGate,
-	policy standaloneRelayPolicy) (*embeddedRelayBroker, standaloneRelayEmbeddedPayload, error) {
-	var empty standaloneRelayEmbeddedPayload
-	scope, budget := gate.authority.scope, *policy.queue.DeviceBrokerBudget
-	if budget.StreamID == "" {
-		name, err := relaypolicy.DeviceMailboxBrokerStreamID(scope)
-		if err != nil {
-			return nil, empty, err
-		}
-		budget.StreamID = name
-		*policy.queue.DeviceBrokerBudget = budget
+// Resolve the exact stream and both broker budgets without changing the launch
+// policy. Managed owner composition and broker opening use the same plan.
+func relayBrokerBudgetPlan(scope relaypolicy.FriendCodeScope,
+	policy standaloneRelayPolicy) (relaypolicy.DeviceMailboxBrokerBudget, *relaypolicy.FirstContactBrokerBudget, error) {
+	var budget relaypolicy.DeviceMailboxBrokerBudget
+	if policy.queue.DeviceBrokerBudget == nil {
+		return budget, nil, errRelayHostObservationDenied
+	}
+	budget = *policy.queue.DeviceBrokerBudget
+	name, err := relaypolicy.DeviceMailboxBrokerStreamID(scope)
+	if err != nil || budget.StreamID != "" && budget.StreamID != name {
+		return relaypolicy.DeviceMailboxBrokerBudget{}, nil, errRelayHostObservationDenied
+	}
+	budget.StreamID = name
+	if budget.MaxRecords <= 0 || budget.MaxBytes < relayBrokerMinMarkerCharge ||
+		budget.PayloadOverheadBytes < relayBrokerMinPayloadCharge ||
+		budget.MarkerBytes < relayBrokerMinMarkerCharge || budget.MarkerBytes > budget.MaxBytes ||
+		policy.queue.MaxEnvelopeBytes <= 0 || policy.queue.MaxEnvelopeBytes > relayBrokerEnvelopeCeiling ||
+		policy.queue.MaxEnvelopeBytes > budget.MaxBytes-budget.PayloadOverheadBytes {
+		return relaypolicy.DeviceMailboxBrokerBudget{}, nil, errRelayHostObservationDenied
 	}
 	var firstContact *relaypolicy.FirstContactBrokerBudget
 	if friend := policy.friendRequest; friend != nil {
 		firstContact = &relaypolicy.FirstContactBrokerBudget{MaxEnvelopeBytes: friend.limits.MaxEnvelopeBytes,
 			MaxReservedBytes: friend.limits.MaxReservedBytes, MaxReservations: friend.limits.MaxReservations,
 			MaxRetainedReservations: friend.limits.MaxRetainedReservations, Resolutions: friend.resolutions}
+		if _, _, err := firstContact.Capacity(budget.PayloadOverheadBytes, budget.MarkerBytes); err != nil {
+			return relaypolicy.DeviceMailboxBrokerBudget{}, nil, errRelayHostObservationDenied
+		}
+	}
+	return budget, firstContact, nil
+}
+
+func prepareStandaloneEmbeddedBroker(ctx context.Context, gate *relayAuthorityGate,
+	policy standaloneRelayPolicy) (*embeddedRelayBroker, standaloneRelayEmbeddedPayload, error) {
+	var empty standaloneRelayEmbeddedPayload
+	if gate == nil {
+		return nil, empty, errRelayHostObservationDenied
+	}
+	scope := gate.authority.scope
+	budget, firstContact, err := relayBrokerBudgetPlan(scope, policy)
+	if err != nil {
+		return nil, empty, err
 	}
 	var pinned bool
 	inspect := func(ctx context.Context, tx *sql.Tx) error {

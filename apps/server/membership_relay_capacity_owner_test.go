@@ -14,7 +14,8 @@ func TestQualifiedCapacityOwnerRequiresIndependentHostBindingAndPinnedBroker(t *
 	fixture := newRelaySessionTestFixture(t)
 	binding := relayHostBinding{Project: "pawtalk-aaaaaaaaaaaa", RelayID: fixture.scope.RelayID,
 		Generation: fixture.scope.GenerationID, RuntimeID: strings.Repeat("3", 32)}
-	budget := &relaypolicy.DeviceMailboxBrokerBudget{MaxRecords: 8, MaxBytes: 4096}
+	budget := &relaypolicy.DeviceMailboxBrokerBudget{MaxRecords: 8, MaxBytes: 4096,
+		PayloadOverheadBytes: relayBrokerMinPayloadCharge, MarkerBytes: relayBrokerMinMarkerCharge}
 	base := standaloneRelayPolicy{
 		embeddedBroker: true, sessions: fixture.limits, maxTTL: 2 * time.Hour,
 		queue: relaypolicy.FriendRequestQueueLimits{MaxEnvelopeBytes: 128, MaxReservedBytes: 512,
@@ -35,6 +36,11 @@ func TestQualifiedCapacityOwnerRequiresIndependentHostBindingAndPinnedBroker(t *
 		strings.Repeat("a", 64), secret, host, base); err == nil {
 		t.Fatal("legacy genesis accepted by capacity-managed owner")
 	}
+	base.queue.DeviceBrokerBudget.StreamID = strings.Repeat("f", 64)
+	if _, err := newRelayCapacityQualifiedOwnerFactory(fixture.store, binding, "", secret, host, base); err == nil {
+		t.Fatal("foreign physical stream accepted by capacity-managed owner")
+	}
+	base.queue.DeviceBrokerBudget.StreamID = ""
 	if err := relayCapacityPinnedBrokerRequired(standaloneRelayPolicy{qualifiedCapacity: &relayCapacitySnapshot{}}, false); err == nil {
 		t.Fatal("unpinned physical broker budget accepted")
 	}

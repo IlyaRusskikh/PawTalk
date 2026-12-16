@@ -509,8 +509,9 @@ func TestQualifiedCapacityDriverConstructorRequiresExactOwnerInputs(t *testing.T
 	binding := relayHostBinding{Project: "pawtalk-aaaaaaaaaaaa", RelayID: fixture.scope.RelayID,
 		Generation: fixture.scope.GenerationID, RuntimeID: strings.Repeat("3", 32)}
 	policy := standaloneRelayPolicy{embeddedBroker: true, sessions: relaySessionLimits{MaxActive: 2, MaxPending: 2},
-		maxTTL: time.Hour, queue: relaypolicy.FriendRequestQueueLimits{
-			DeviceBrokerBudget: &relaypolicy.DeviceMailboxBrokerBudget{MaxRecords: 2, MaxBytes: 4096}},
+		maxTTL: time.Hour, queue: relaypolicy.FriendRequestQueueLimits{MaxEnvelopeBytes: 128,
+			DeviceBrokerBudget: &relaypolicy.DeviceMailboxBrokerBudget{MaxRecords: 2, MaxBytes: 4096,
+				PayloadOverheadBytes: relayBrokerMinPayloadCharge, MarkerBytes: relayBrokerMinMarkerCharge}},
 		openEmbeddedPayload: func(relaypolicy.FriendCodeScope) (standaloneRelayEmbeddedPayload, error) {
 			return standaloneRelayEmbeddedPayload{}, errRelayCapacityLifecycle
 		}}
