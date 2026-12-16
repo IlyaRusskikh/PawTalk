@@ -70,7 +70,8 @@ test('agent index and native adapters resolve without duplicated knowledge files
 test('verification routes docs narrowly and cross-component dependencies conservatively', () => {
   for (const file of ['architecture/overview.en.md', 'changelog/client/CHANGELOG.ru.md', 'releases/client-v1.0.0-rc.1.md',
     'tooling/ci/check-docs.mjs', 'tests/infrastructure/documentation.test.mjs', 'AGENTS.ru.md', 'CONTRIBUTING.ru.md', 'SECURITY.ru.md', 'CHANGELOG.ru.md',
-    '.agents/skills/pawtalk-verify/SKILL.md', '.codex/agents/architect.toml', 'apps/website/ru/index.html', '.github/workflows/release.yml', 'tests/release/release-catalog.test.mjs']) {
+    '.agents/skills/pawtalk-verify/SKILL.md', '.codex/agents/architect.toml', 'apps/website/ru/index.html', '.github/workflows/release.yml', 'tests/release/release-catalog.test.mjs',
+    'tooling/release/relay-image-probe.mjs', 'tests/release/relay-image-probe.test.mjs']) {
     assert.deepEqual(testPlan([file]), ['infrastructure'], file);
   }
   assert.deepEqual(testPlan(['apps/client/windows/src/App.tsx']), ['infrastructure', 'client']);

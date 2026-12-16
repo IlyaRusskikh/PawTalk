@@ -63,13 +63,22 @@ class InstalledCapacityIdentityTest(unittest.TestCase):
         self.assertFalse(canonical_command_root(self.control).exists())
         wire.observation_cache.snapshot = lambda *_: {'f': {'revision': str(F['revision']),
             'operation': F['operation'], 'digest': F['digest']}, 's': None, 'c': None,
-            'brokerBudgets': PINNED_BUDGETS}
+            'brokerBudgets': {'state': 'ABSENT', 'device': {}}}
+        with self.assertRaises(CapacityUnavailable):
+            initialize_installed_empty_capacity(self.control, process, binding, wire)
+        self.assertFalse(canonical_command_root(self.control).exists())
+        wire.observation_cache.snapshot = lambda *_: {'f': {'revision': str(F['revision']),
+            'operation': F['operation'], 'digest': F['digest']}, 's': None, 'c': None,
+            'brokerBudgets': {'state': 'ABSENT'}}
         # The first call creates every empty phase; the next call resumes it.
         self.assertFalse(canonical_command_root(self.control).exists())
         self.assertEqual(initialize_installed_empty_capacity(self.control, process, binding, wire),
                          {'status': 'ready'})
         command = CapacityCommandJournal(self.control, PROJECT, identity)
         self.assertEqual(command.read(), [])
+        wire.observation_cache.snapshot = lambda *_: {'f': {'revision': str(F['revision']),
+            'operation': F['operation'], 'digest': F['digest']}, 's': None, 'c': None,
+            'brokerBudgets': PINNED_BUDGETS}
         self.assertEqual(initialize_installed_empty_capacity(self.control, process, binding, wire),
                          {'status': 'ready'})
         store = CapacityStore.open(self.control, self.control.parent / 'pawtalk-relay-capacity-witness')

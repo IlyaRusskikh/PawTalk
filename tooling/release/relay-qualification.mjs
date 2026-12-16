@@ -8,6 +8,7 @@ const resultValues = new Set(['pass', 'fail']);
 // These are minimum admission gates. A future evidence producer must authenticate
 // each result against the same immutable image before a positive claim is possible.
 export const requiredRelayChecks = Object.freeze([
+  'linux-exact-image-wipe-protocol',
   'linux-installed-host-recovery',
   'windows-installed-host-recovery',
   'process-crash-recovery',

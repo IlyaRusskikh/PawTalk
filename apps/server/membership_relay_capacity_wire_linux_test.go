@@ -281,6 +281,93 @@ func TestRelayCapacityNeutralGetCapacityProofBinding(t *testing.T) {
 	}
 }
 
+func TestRelayCapacityNeutralOperatorPlanRejectsTampering(t *testing.T) {
+	for _, mode := range []string{"valid", "plan digest", "budget", "policy digest", "extra field"} {
+		t.Run(mode, func(t *testing.T) {
+			record, command, _, _ := testRelayCapacityProofContent(t)
+			record["minimumRelayCapacityProtocol"] = "2"
+			proof := &relayCapacityProofContent{record: record, limits: record["limits"].(map[string]any)}
+			plan, _ := testRelayCapacityOperatorPlan()
+			budgets := map[string]any{"state": "PINNED", "device": map[string]any{"streamID": "PAWTALK_MAILBOX_" + strings.Repeat("a", 64), "maxRecords": "1", "maxBytes": "2", "payloadOverheadBytes": "1", "markerBytes": "1"}, "firstContact": map[string]any{"maxEnvelopeBytes": "1", "maxReservedBytes": "2", "maxReservations": "1", "maxRetainedReservations": "0", "resolutions": "1"}}
+			budgetRaw, _ := json.Marshal(budgets)
+			plan["brokerBudgetDigest"] = relayCapacityDigest("pawtalk/relay-capacity/broker-budget/v1", budgetRaw)
+			observation := map[string]any{"scope": map[string]any{}, "f": map[string]any{}, "s": map[string]any{}, "c": map[string]any{}, "brokerBudgets": budgets}
+			if mode == "budget" {
+				budgets["state"] = "ABSENT"
+			}
+			if mode == "extra field" {
+				plan["unapproved"] = "1"
+			}
+			var key [32]byte
+			key[0] = 7
+			path := filepath.Join(t.TempDir(), "capacity.sock")
+			listener, err := net.Listen("unix", path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer listener.Close()
+			client, err := newRelayCapacityNeutralClient(path, key, relayCapacityString(command.record, "runtimeInstanceID"), relayCapacityString(command.record, "sessionNonce"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			result := make(chan error, 1)
+			go func() {
+				connection, e := listener.Accept()
+				if e != nil {
+					result <- e
+					return
+				}
+				defer connection.Close()
+				var header [4]byte
+				if _, e = io.ReadFull(connection, header[:]); e != nil {
+					result <- e
+					return
+				}
+				body := make([]byte, binary.BigEndian.Uint32(header[:]))
+				if _, e = io.ReadFull(connection, body); e != nil {
+					result <- e
+					return
+				}
+				request, e := decodeRelayCapacityRecord(body)
+				if e != nil || relayCapacityString(request, "kind") != "GET_OPERATOR_PLAN" {
+					result <- errRelayCapacityNeutral
+					return
+				}
+				planRaw, _ := json.Marshal(plan)
+				planDigest := relayCapacityDigest("pawtalk/relay-capacity/operator-plan/v1", planRaw)
+				policyDigest := relayCapacityString(proof.record, "policyDigest")
+				if mode == "plan digest" {
+					planDigest = strings.Repeat("c", 64)
+				}
+				if mode == "policy digest" {
+					policyDigest = strings.Repeat("d", 64)
+				}
+				response := map[string]any{"wireVersion": "1", "kind": "OPERATOR_PLAN", "runtimeInstanceID": client.runtime, "requestNonce": request["requestNonce"], "commandRevision": command.record["commandRevision"], "commandDigest": command.digest, "sessionNonce": client.session, "operationID": command.record["operationID"], "state": "OPEN", "command": map[string]any{}, "operatorPlan": plan, "operatorPlanDigest": planDigest, "policyDigest": policyDigest}
+				signed, e := relayCapacityNeutralSigned(response, key, relayCapacityNeutralResponseDomain)
+				if e == nil {
+					var raw []byte
+					raw, e = json.Marshal(signed)
+					if e == nil {
+						frame := binary.BigEndian.AppendUint32(nil, uint32(len(raw)))
+						_, e = connection.Write(append(frame, raw...))
+					}
+				}
+				result <- e
+			}()
+			_, err = client.getOperatorPlan(t.Context(), command, proof, strings.Repeat("e", 64), observation)
+			if mode == "valid" && err != nil {
+				t.Fatalf("valid plan rejected: %v", err)
+			}
+			if mode != "valid" && err == nil {
+				t.Fatal("tampered plan accepted")
+			}
+			if e := <-result; e != nil {
+				t.Fatalf("fixture: %v", e)
+			}
+		})
+	}
+}
+
 func TestRelayCapacityNeutralGetCapacityRequiresLocalFullF(t *testing.T) {
 	proof, command, _, _ := testRelayCapacityProofContent(t)
 	var key [32]byte

@@ -258,6 +258,9 @@ jobs:
         run: |-
           unzip -t "release/server/PawTalk.Server.$VERSION.windows-x64.zip"
           skopeo copy --all --preserve-digests oci-archive:release/server/server-image.tar "oci:$RUNNER_TEMP/verified-server:checked"
+      - name: Record exact prepared image Relay probe (diagnostic only)
+        continue-on-error: true
+        run: node tooling/release/relay-image-probe.mjs
       - id: seal
         name: Verify signatures, completeness and seal source-bound receipt
         run: node tooling/release/release-candidate.mjs seal
@@ -267,6 +270,13 @@ jobs:
           if-no-files-found: error
           retention-days: 7
           path: release/server/*
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: pawtalk-server-relay-qualification-pending
+          if-no-files-found: ignore
+          retention-days: 7
+          path: release/relay-qualification/*
     env:
       COMPONENTS: server
       PAWTALK_RELEASE_TAG: ${{ needs.plan.outputs.server_tag }}

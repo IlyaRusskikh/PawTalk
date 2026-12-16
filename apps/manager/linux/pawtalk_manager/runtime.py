@@ -1276,12 +1276,15 @@ class Runtime:
 
     def start_relay(self, state, config, run_directory, binding, *, genesis_operation=None, checkpoint_directory=None,
                     capacity_directory=None, capacity_observation_only=False,
-                    checkpoint_state_binding=None, terminal_checkpoint=False):
+                    capacity_plan_bytes=None, checkpoint_state_binding=None, terminal_checkpoint=False):
         """Recreate the Server with read-only Relay authority and optional isolated staging."""
         if sys.platform != 'linux' or os.geteuid() != 0 or self.control is None:
             raise ValueError('Relay Compose launch requires the local host Manager')
         if type(capacity_observation_only) is not bool or capacity_observation_only and capacity_directory is None:
             raise ValueError('Invalid neutral capacity fallback mode')
+        if capacity_plan_bytes is not None and (capacity_directory is None or type(capacity_plan_bytes) is not bytes
+                                                or not capacity_plan_bytes or len(capacity_plan_bytes) > 4096):
+            raise ValueError('Invalid Relay capacity launch plan')
         _require_relay_checkpoint_state_option(checkpoint_directory, checkpoint_state_binding)
         if terminal_checkpoint and checkpoint_directory is None:
             raise ValueError('Terminal Relay checkpoint requires pinned staging')
@@ -1335,6 +1338,11 @@ class Runtime:
                                               fresh=True) as (stage, _, require_stage),
               _pin_relay_capacity_directory(capacity_directory) as (capacity, require_capacity),
               self.relay_reset_daemon()):
+            def require_exact_capacity():
+                require_capacity()
+                if capacity_plan_bytes is not None:
+                    from .relay_operator_launch_plan import require_launch_plan
+                    require_launch_plan(capacity, capacity_plan_bytes)
             if stage is not None:
                 mounts.append({'type': 'bind', 'source': str(stage), 'target': RELAY_CHECKPOINT_STAGE_MOUNT,
                                'read_only': False, 'bind': {'create_host_path': False}})
@@ -1347,7 +1355,7 @@ class Runtime:
             self._check_managed_start(state, config)
             require_stage()
             try:
-                require_capacity()
+                require_exact_capacity()
             except (OSError, ValueError) as error:
                 raise RelayCapacityPrelaunchUnavailable('Neutral capacity source changed before launch') from error
             self.compose(state, config, 'up', '-d', '--no-deps', '--force-recreate', 'server',
@@ -1357,7 +1365,7 @@ class Runtime:
             _require_relay_launch_identity(info, path, binding)
             _require_relay_checkpoint_mount(info, stage, checkpoint_state_binding, binding)
             try:
-                require_capacity()
+                require_exact_capacity()
                 _require_relay_capacity_mount(info, capacity)
             except (OSError, ValueError):
                 if not capacity_observation_only:

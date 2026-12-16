@@ -16,8 +16,10 @@ func linuxCandidateTestInputs() linuxStandaloneCapacityCandidateInputs {
 		admission: relaypolicy.AdmissionPolicy{Capacity: relaypolicy.Capacity{TotalProfiles: 50, ReservedMembers: 50},
 			Grants: relaypolicy.GrantLimits{ActivePerProfile: 1, ActivePerIssuer: 50,
 				StoredRecords: 500, MaxLifetime: 30 * 24 * time.Hour}},
-		maxConnections: 25, maxInFlight: 8, maxFileBytes: 100_000_000,
+		maxConnections: 25, maxInFlight: 8, maxPausedResponseBytes: 32 << 10,
+		maxFileBytes:       100_000_000,
 		maxAttachmentBytes: 2_000_000_000,
+		grantInactivity:    relayGrantInactivityPolicy{idle: 90 * 24 * time.Hour, drain: 24 * time.Hour},
 		checkpoint: relayCheckpointWirePolicy{stateBinding: strings.Repeat("c", 64),
 			maxAttachments: 8, maxBrokerBytes: 256 << 20, retainUntilRelease: true,
 			requirePaused: func(relayHostBinding) error { return nil }},
@@ -52,7 +54,10 @@ func TestLinuxStandaloneCapacityCandidateKeepsPhysicalBudgetSeparate(t *testing.
 		policy.operatorAccess == nil || policy.directRoute != nil || policy.authorize == nil ||
 		policy.friendRequest == nil || policy.signalPreKeys == nil || policy.directConsent == nil ||
 		policy.rosterPublication == nil || policy.enrollment == nil ||
-		policy.queue.DeviceBrokerBudget == nil || policy.attachments == nil || !policy.validRetention() {
+		policy.queue.DeviceBrokerBudget == nil || policy.attachments == nil ||
+		policy.intakeControl == nil || policy.intakeControl.maxResponseBytes != in.maxPausedResponseBytes ||
+		!policy.trackGrantActivity || policy.grantInactivity == nil ||
+		policy.grantInactivity.retirementAge() != in.grantInactivity.retirementAge() || !policy.validRetention() {
 		t.Fatal("candidate lost a required permanent owner prerequisite")
 	}
 	if policy.operatorAccess.Capacity.ReservedMembers != policy.operatorAccess.Capacity.TotalProfiles {
@@ -100,11 +105,13 @@ func TestLinuxStandaloneCapacityCandidateRejectsMissingInstalledPrerequisites(t 
 		{"no pressure sample", func(in *linuxStandaloneCapacityCandidateInputs) { in.pressure.sample = nil }},
 		{"external admission", func(in *linuxStandaloneCapacityCandidateInputs) { in.admission.Capacity.ReservedMembers = 49 }},
 		{"no connection bound", func(in *linuxStandaloneCapacityCandidateInputs) { in.maxConnections = 0 }},
+		{"no paused response bound", func(in *linuxStandaloneCapacityCandidateInputs) { in.maxPausedResponseBytes = 0 }},
 		{"no attachment bound", func(in *linuxStandaloneCapacityCandidateInputs) { in.maxAttachmentBytes = 0 }},
 		{"file exceeds aggregate", func(in *linuxStandaloneCapacityCandidateInputs) { in.maxFileBytes = in.maxAttachmentBytes + 1 }},
 		{"checkpoint may resume early", func(in *linuxStandaloneCapacityCandidateInputs) { in.checkpoint.retainUntilRelease = false }},
 		{"no friend requests", func(in *linuxStandaloneCapacityCandidateInputs) { in.friendRequest = nil }},
 		{"no consent", func(in *linuxStandaloneCapacityCandidateInputs) { in.directConsent = nil }},
+		{"no inactivity drain", func(in *linuxStandaloneCapacityCandidateInputs) { in.grantInactivity.drain = 0 }},
 		{"no enrollment", func(in *linuxStandaloneCapacityCandidateInputs) { in.enrollment = nil }},
 	}
 	for _, check := range checks {
@@ -115,5 +122,29 @@ func TestLinuxStandaloneCapacityCandidateRejectsMissingInstalledPrerequisites(t 
 				t.Fatal("unqualified permanent candidate accepted")
 			}
 		})
+	}
+}
+
+func TestLinuxStandaloneCapacityOptionsPairOneClosedCandidate(t *testing.T) {
+	in := linuxCandidateTestInputs()
+	binding := relayHostBinding{Project: "pawtalk-111111111111", RelayID: in.scope.RelayID,
+		Generation: in.scope.GenerationID, RuntimeID: strings.Repeat("f", 32)}
+	options, err := linuxStandaloneCapacityOptions(binding, in)
+	if err != nil || options.bootstrapBrokerPolicy == nil || options.startManagedCapacity == nil ||
+		options.requireRelay || options.bootstrapBrokerPolicy.openEmbeddedPayload != nil {
+		t.Fatalf("closed ordinary capacity plan was not paired: %v", err)
+	}
+	in.admission.Capacity.TotalProfiles = 1
+	in.friendRequest.limits.MaxReservations = 1
+	if options.bootstrapBrokerPolicy.operatorAccess.Capacity.TotalProfiles != 50 ||
+		options.bootstrapBrokerPolicy.friendRequest.limits.MaxReservations != 32 {
+		t.Fatal("caller mutation changed pinned bootstrap policy")
+	}
+	if _, err := linuxStandaloneCapacityOptions(binding, in); err == nil {
+		t.Fatal("changed admission accepted for managed ordinary startup")
+	}
+	binding.Generation = strings.Repeat("e", 64)
+	if _, err := linuxStandaloneCapacityOptions(binding, linuxCandidateTestInputs()); err == nil {
+		t.Fatal("another generation reused the candidate physical budget")
 	}
 }

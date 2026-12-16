@@ -69,12 +69,13 @@ class CapacityCoordinator:
         return authority['committed']
 
     def _planned_locked(self, relay_id, generation, limits, expected_revision, operation_id,
-                        command_revision, runtime, session):
+                        command_revision, runtime, session, operator_plan=None):
+        from .relay_capacity_operator_plan import broker_budget_digest
         identity = self._identity_locked()
         current_f = self._floor_locked(relay_id, generation)
         context = {**identity, 'authorityAnchor': current_f['digest'],
                    'relayID': relay_id, 'relayGeneration': generation,
-                   'minimumRelayCapacityProtocol': '1'}
+                   'minimumRelayCapacityProtocol': '2' if operator_plan is not None else '1'}
         state = self.store._state_locked(context)
         anchors = self.anchors._read_locked()
         if state['status'] == 'ready' and state['revision'] == expected_revision + 1:
@@ -84,7 +85,7 @@ class CapacityCoordinator:
         else:
             raise CapacityQuarantined('Stale or incomplete capacity policy')
         policy = make_policy(context, limits, str(expected_revision + 1), previous,
-                             operation_id, self.store.key)
+                             operation_id, self.store.key, operator_plan=operator_plan)
         if state['status'] not in ('ready', 'empty') and state['policy'] != policy:
             raise CapacityQuarantined('Pending capacity intent differs from requested change')
         if state['status'] == 'ready' and state['revision'] == expected_revision + 1 and state['policy'] != policy:
@@ -121,7 +122,18 @@ class CapacityCoordinator:
             budgets = self.observed_broker_budgets(command, current_f, self.peer)
             if type(budgets) is not dict or budgets.get('state') != 'PINNED':
                 raise CapacityUnavailable('First capacity policy requires pinned broker budgets')
+            if (operator_plan is not None and
+                    broker_budget_digest(budgets) != operator_plan['brokerBudgetDigest']):
+                raise CapacityUnavailable('Operator plan pins another broker budget')
             device, first = budgets['device'], budgets['firstContact']
+            if operator_plan is not None:
+                selected = operator_plan['friendRequest']
+                for name in ('maxEnvelopeBytes', 'maxReservedBytes', 'maxReservations',
+                             'maxRetainedReservations'):
+                    if decimal(selected[name]) > decimal(first[name]):
+                        raise CapacityUnavailable('First-contact choice exceeds pinned broker budget')
+                if selected['resolutions'] == '1' and first['resolutions'] != '1':
+                    raise CapacityUnavailable('First-contact resolutions exceed pinned broker budget')
             overhead = decimal(device['payloadOverheadBytes'], positive=True)
             marker = decimal(device['markerBytes'], positive=True)
             max_bytes = decimal(device['maxBytes'], positive=True)
@@ -136,13 +148,16 @@ class CapacityCoordinator:
 
     def apply_after_drain(self, relay_id, generation, limits, expected_revision,
                           operation_id, open_operation_id, command_revision,
-                          runtime, session, *, timeout=120):
+                          runtime, session, *, timeout=120, operator_plan=None):
         """Return exact OPEN C, or leave Relay closed on every failure.
 
         The caller must separately authenticate and persist command high-water
         on Server. No OPEN is automatic after a Host process restart.
         """
         limits = validate_limits(limits)
+        if operator_plan is not None:
+            from .relay_capacity_operator_plan import validate_operator_plan
+            validate_operator_plan(operator_plan, limits)
         for value in (relay_id, generation, operation_id, open_operation_id, runtime, session):
             hex_id(value)
         if (open_operation_id == operation_id or type(expected_revision) is not int
@@ -152,7 +167,7 @@ class CapacityCoordinator:
         with lock(self.store.control_root / 'operation.lock', timeout=5):
             context, current_f, policy, drain = self._planned_locked(
                 relay_id, generation, limits, expected_revision, operation_id,
-                command_revision, runtime, session)
+                command_revision, runtime, session, operator_plan)
             journal = self.commands._records_locked()
             if journal and journal[-1]['phase'] != 'OPEN_CONFIRMED':
                 raise CapacityQuarantined('Unreconciled durable Host command cannot be reissued')
@@ -176,7 +191,7 @@ class CapacityCoordinator:
         with lock(self.store.control_root / 'operation.lock', timeout=5):
             repeated_context, repeated_f, repeated_policy, repeated_drain = self._planned_locked(
                 relay_id, generation, limits, expected_revision, operation_id,
-                command_revision, runtime, session)
+                command_revision, runtime, session, operator_plan)
             if (repeated_context != context or repeated_f != current_f
                     or repeated_policy != policy or repeated_drain != drain
                     or not self.wire.is_drained(drain, ticket)):
@@ -189,7 +204,7 @@ class CapacityCoordinator:
                 self.anchors.append_before_policy_locked(policy, current_f,
                     lambda head: head == current_f and self.verified_live_server_f(drain, head, self.peer))
                 result = self.store.commit_after_drain_locked(context, limits, expected_revision,
-                    operation_id, still_drained)
+                    operation_id, still_drained, operator_plan=operator_plan)
                 if result['status'] != 'ready' or result['policy'] != policy:
                     raise CapacityQuarantined('Capacity policy did not commit exactly')
                 self.commands.append_locked('POLICY_COMMITTED', drain, observed_revision, observed_digest)
@@ -270,3 +285,24 @@ class CapacityCoordinator:
         return make_capacity_proof(self.store, self.anchors, self.floor, self.project,
             command, nonce, peer, self.current_runtime, predicates[0],
             self.host_identity, self.commands, predicates[1], predicates[2])
+
+    def operator_plan_provider(self, command, proof, peer, checked):
+        """Release only the plan pinned by a fresh exact Host proof."""
+        from .relay_capacity_operator_plan import broker_budget_digest
+        if (peer != self.peer or self.current_runtime(command, peer) is not True
+                or type(checked) is not dict or 'brokerBudgets' not in checked):
+            raise CapacityWireError('Foreign operator plan session')
+        with lock(self.store.control_root / 'operation.lock', timeout=5):
+            state = self.store._state_locked()
+            journal = self.commands._records_locked()
+            if (state['status'] != 'ready' or state['policy']['schemaVersion'] != '2'
+                    or not journal or journal[-1]['phase'] not in ('OPEN_INTENT', 'OPEN_CONFIRMED')
+                    or journal[-1]['command'] != command
+                    or state['policy']['policyDigest'] != proof['policyDigest']
+                    or state['policy']['capacityRevision'] != proof['capacityRevision']
+                    or broker_budget_digest(checked['brokerBudgets']) !=
+                       state['policy']['operatorPlan']['brokerBudgetDigest']
+                    or self.current_runtime(command, peer) is not True):
+                raise CapacityWireError('Current v2 operator plan is unavailable')
+            return {name: state['policy'][name] for name in
+                    ('operatorPlan', 'operatorPlanDigest', 'policyDigest')}

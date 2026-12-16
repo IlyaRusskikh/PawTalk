@@ -33,6 +33,7 @@ RESPONSE_DOMAIN = 'pawtalk/relay-capacity/control-response/v1'
 OBSERVATION_REQUEST_DOMAIN = 'pawtalk/relay-capacity/observation-request/v1'
 QUALIFIED_REQUEST_DOMAIN = 'pawtalk/relay-capacity/qualified-request/v1'
 BOOTSTRAP_REQUEST_DOMAIN = 'pawtalk/relay-capacity/bootstrap-request/v1'
+OPERATOR_PLAN_REQUEST_DOMAIN = 'pawtalk/relay-capacity/operator-plan-request/v1'
 SCHEMA_REQUEST_DOMAIN = 'pawtalk/relay-capacity/schema-request/v1'
 SERVER_MOUNT = '/run/pawtalk/relay-capacity'
 RUNTIME_ID_DOMAIN = b'pawtalk/relay-capacity/runtime-instance/v1\n'
@@ -50,6 +51,7 @@ _REQUEST_KEYS = frozenset({'wireVersion', 'kind', 'runtimeInstanceID', 'requestN
                            'state', 'mac'})
 _RESPONSE_KEYS = _REQUEST_KEYS | {'command'}
 _PROOF_RESPONSE_KEYS = _RESPONSE_KEYS | {'proof'}
+_OPERATOR_PLAN_RESPONSE_KEYS = _RESPONSE_KEYS | {'operatorPlan', 'operatorPlanDigest', 'policyDigest'}
 _OBSERVATION_REQUEST_KEYS = _REQUEST_KEYS | {'observationNonce', 'observation'}
 _QUALIFIED_REQUEST_KEYS = _OBSERVATION_REQUEST_KEYS
 _CHALLENGE_RESPONSE_KEYS = _RESPONSE_KEYS | {'observationNonce', 'observationScope'}
@@ -131,7 +133,7 @@ def _decode_nullable_observation(raw):
     except (UnicodeError, json.JSONDecodeError, TypeError) as error:
         raise CapacityWireError('Invalid observation JSON') from error
     _check_exact(value, _OBSERVATION_REQUEST_KEYS)
-    if value['kind'] not in ('OBSERVE', 'GET_CAPACITY', 'BOOTSTRAP_CAPACITY'):
+    if value['kind'] not in ('OBSERVE', 'GET_CAPACITY', 'BOOTSTRAP_CAPACITY', 'GET_OPERATOR_PLAN'):
         raise CapacityWireError('Nullable values are restricted to observed requests')
     observed = value['observation']
     if observed.keys() not in ({'scope', 'f', 's', 'c'},
@@ -204,10 +206,12 @@ class NeutralCapacityWire:
     """
 
     def __init__(self, transport_key, current_runtime, authorize_open, proof_provider=None,
-                 observation_cache=None, schema_provider=None, observation_guard=None):
+                 observation_cache=None, schema_provider=None, observation_guard=None,
+                 operator_plan_provider=None):
         if (type(transport_key) is not bytes or len(transport_key) != 32
                 or not callable(current_runtime) or not callable(authorize_open)
                 or proof_provider is not None and not callable(proof_provider)
+                or operator_plan_provider is not None and not callable(operator_plan_provider)
                 or schema_provider is not None and not callable(schema_provider)
                 or observation_guard is not None and not callable(observation_guard)):
             raise CapacityWireError('Invalid neutral capacity transport owner')
@@ -215,6 +219,7 @@ class NeutralCapacityWire:
         self.current_runtime = current_runtime
         self.authorize_open = authorize_open
         self.proof_provider = proof_provider
+        self.operator_plan_provider = operator_plan_provider
         self.observation_cache = observation_cache
         self.schema_provider = schema_provider
         self.observation_guard = observation_guard
@@ -297,12 +302,13 @@ class NeutralCapacityWire:
         _verify_signed(request, self.key,
             OBSERVATION_REQUEST_DOMAIN if kind == 'OBSERVE' else
             BOOTSTRAP_REQUEST_DOMAIN if kind == 'BOOTSTRAP_CAPACITY' else
+            OPERATOR_PLAN_REQUEST_DOMAIN if kind == 'GET_OPERATOR_PLAN' else
             QUALIFIED_REQUEST_DOMAIN if kind == 'GET_CAPACITY' else REQUEST_DOMAIN,
             _OBSERVATION_REQUEST_KEYS if kind == 'OBSERVE' else
-            _QUALIFIED_REQUEST_KEYS if kind in ('GET_CAPACITY', 'BOOTSTRAP_CAPACITY') else _REQUEST_KEYS)
+            _QUALIFIED_REQUEST_KEYS if kind in ('GET_CAPACITY', 'BOOTSTRAP_CAPACITY', 'GET_OPERATOR_PLAN') else _REQUEST_KEYS)
         if observation_kind:
             return self._exchange_observation(request, peer)
-        if request['wireVersion'] != '1' or request['kind'] not in ('POLL', 'DRAINED', 'GET_CAPACITY', 'BOOTSTRAP_CAPACITY'):
+        if request['wireVersion'] != '1' or request['kind'] not in ('POLL', 'DRAINED', 'GET_CAPACITY', 'BOOTSTRAP_CAPACITY', 'GET_OPERATOR_PLAN'):
             raise CapacityWireError('Invalid capacity request kind')
         runtime = hex_id(request['runtimeInstanceID'])
         nonce = hex_id(request['requestNonce'])
@@ -318,8 +324,9 @@ class NeutralCapacityWire:
                 and self.authorize_open(observed) is not True):
             raise CapacityWireError('Current Host capacity authority is unavailable')
         proof = None
-        if request['kind'] in ('GET_CAPACITY', 'BOOTSTRAP_CAPACITY'):
+        if request['kind'] in ('GET_CAPACITY', 'BOOTSTRAP_CAPACITY', 'GET_OPERATOR_PLAN'):
             if (self.proof_provider is None or self.observation_cache is None
+                    or request['kind'] == 'GET_OPERATOR_PLAN' and self.operator_plan_provider is None
                     or observed is None or observed['desiredState'] != 'OPEN'
                     or observed['runtimeInstanceID'] != runtime or request['state'] != 'OPEN'
                     or request['commandRevision'] != observed['commandRevision']
@@ -337,7 +344,8 @@ class NeutralCapacityWire:
             checked, expiry = self.observation_cache.consume(runtime,
                 request['sessionNonce'], peer, request['observationNonce'],
                 request['observation'])
-            if request['kind'] == 'BOOTSTRAP_CAPACITY':
+            if (request['kind'] == 'BOOTSTRAP_CAPACITY' or
+                    request['kind'] == 'GET_OPERATOR_PLAN' and checked['s'] is None):
                 # This distinct authenticated request can witness only the
                 # initial empty S/C. The durable OPEN_INTENT and F/P/M/H checks
                 # remain in proof_provider; this response never opens Relay.
@@ -359,10 +367,16 @@ class NeutralCapacityWire:
                 raise CapacityWireError('Host capacity proof is unavailable')
             if not self.current_runtime(runtime, request['sessionNonce'], peer):
                 raise CapacityWireError('Community runtime changed during proof')
+            if request['kind'] == 'GET_OPERATOR_PLAN':
+                plan = self.operator_plan_provider(observed, proof, peer, checked)
+                if (type(plan) is not dict or plan.keys() !=
+                        {'operatorPlan', 'operatorPlanDigest', 'policyDigest'} or
+                        plan['policyDigest'] != proof['policyDigest']):
+                    raise CapacityWireError('Current v2 operator plan is unavailable')
         with self._condition:
             if self._command is not observed:
                 raise CapacityWireError('Capacity command changed during authorization')
-            if request['kind'] not in ('GET_CAPACITY', 'BOOTSTRAP_CAPACITY'):
+            if request['kind'] not in ('GET_CAPACITY', 'BOOTSTRAP_CAPACITY', 'GET_OPERATOR_PLAN'):
                 if nonce in self._seen:
                     raise CapacityWireError('Replayed capacity request')
                 self._seen.add(nonce)
@@ -377,10 +391,10 @@ class NeutralCapacityWire:
                 kind = ('COMMAND' if command is not None and
                         command['runtimeInstanceID'] == runtime and
                         command['sessionNonce'] == request['sessionNonce'] else 'IDLE')
-            elif request['kind'] in ('GET_CAPACITY', 'BOOTSTRAP_CAPACITY'):
+            elif request['kind'] in ('GET_CAPACITY', 'BOOTSTRAP_CAPACITY', 'GET_OPERATOR_PLAN'):
                 if command is not observed:
                     raise CapacityWireError('OPEN command changed during proof construction')
-                kind = 'PROOF'
+                kind = 'OPERATOR_PLAN' if request['kind'] == 'GET_OPERATOR_PLAN' else 'PROOF'
             else:
                 if (command is None or command['desiredState'] != 'DRAIN'
                         or command['runtimeInstanceID'] != runtime or request['state'] != 'CLOSED'
@@ -403,6 +417,9 @@ class NeutralCapacityWire:
             if kind == 'PROOF':
                 fields['command'] = {}
                 fields['proof'] = proof
+            elif kind == 'OPERATOR_PLAN':
+                fields['command'] = {}
+                fields.update(plan)
             return _signed(fields, self.key, RESPONSE_DOMAIN)
 
     def _exchange_schema(self, request, peer):

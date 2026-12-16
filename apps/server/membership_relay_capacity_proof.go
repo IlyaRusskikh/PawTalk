@@ -40,7 +40,8 @@ func decodeRelayCapacityProofContent(raw []byte, command *relayCapacityCommand,
 		relayCapacityString(proof, "wireVersion") != "1" ||
 		relayCapacityString(proof, "kind") != "CAPACITY_PROOF" ||
 		relayCapacityString(proof, "requestNonce") != requestNonce ||
-		relayCapacityString(proof, "minimumRelayCapacityProtocol") != "1" {
+		(relayCapacityString(proof, "minimumRelayCapacityProtocol") != "1" &&
+			relayCapacityString(proof, "minimumRelayCapacityProtocol") != "2") {
 		return nil, errRelayCapacityProofContent
 	}
 	for _, field := range []string{"runtimeInstanceID", "sessionNonce", "operationID",

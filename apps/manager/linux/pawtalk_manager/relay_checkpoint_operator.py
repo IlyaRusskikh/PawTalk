@@ -37,7 +37,7 @@ _CAPACITY_OBSERVATION = b'pawtalk-relay-capacity-observation-v1:'
 _CAPACITY_FIRST_POLICY = b'pawtalk-relay-capacity-first-policy-v1:'
 _CAPACITY_EMPTY_INIT = b'pawtalk-relay-capacity-empty-init-v1:'
 _OPERATOR_INTENT_LIMIT = 512
-_CAPACITY_POLICY_LIMIT = 1024
+_CAPACITY_POLICY_LIMIT = 4096
 _MAX_RESPONSE = 256
 _MAX_RUNTIME_STATUS = 4096
 _RUNTIME_STATUS_TIMEOUT = 2
@@ -328,13 +328,18 @@ def request_relay_capacity_first_policy(runtime_root, supervisor_pid, request):
     must be reconciled from Host journals before any retry.
     """
     from .relay_capacity_records import hex_id, validate_limits
+    from .relay_capacity_operator_plan import validate_operator_plan
     fields = {'runtimeId', 'relayId', 'generation', 'limits', 'operationId',
-              'openOperationId', 'expectedRevision', 'commandRevision'}
+              'openOperationId', 'expectedRevision', 'commandRevision',
+              'schemaVersion', 'operatorPlan'}
     if type(request) is not dict or request.keys() != fields or not valid_checkpoint_id(request['runtimeId']):
         raise ValueError('Invalid exact capacity policy request')
     for name in ('relayId', 'generation', 'operationId', 'openOperationId'):
         hex_id(request[name])
     validate_limits(request['limits'])
+    if request['schemaVersion'] != '2':
+        raise ValueError('Installed capacity requires v2 operator plan')
+    validate_operator_plan(request['operatorPlan'], request['limits'])
     if (type(request['expectedRevision']) is not int or request['expectedRevision'] != 0 or
             type(request['commandRevision']) is not int or request['commandRevision'] != 1 or
             request['operationId'] == request['openOperationId']):
@@ -577,20 +582,27 @@ class RelayCheckpointOperator:
                                 continue
                             if request.startswith(_CAPACITY_FIRST_POLICY):
                                 from .relay_capacity_coordinator import CapacityCoordinator
-                                from .relay_capacity_records import hex_id, validate_limits
+                                from .relay_capacity_records import _object_pairs, hex_id, validate_limits
+                                from .relay_capacity_operator_plan import validate_operator_plan
                                 payload = request[len(_CAPACITY_FIRST_POLICY):]
                                 try:
                                     if len(payload) > _CAPACITY_POLICY_LIMIT:
                                         continue
-                                    intent = json.loads(payload)
+                                    intent = json.loads(payload, object_pairs_hook=_object_pairs)
+                                    if json.dumps(intent, separators=(',', ':'), sort_keys=True).encode('ascii') != payload:
+                                        continue
                                     fields = {'runtimeId', 'relayId', 'generation', 'limits', 'operationId',
-                                              'openOperationId', 'expectedRevision', 'commandRevision'}
+                                              'openOperationId', 'expectedRevision', 'commandRevision',
+                                              'schemaVersion', 'operatorPlan'}
                                     if (type(intent) is not dict or intent.keys() != fields or
                                             not valid_checkpoint_id(intent['runtimeId'])):
                                         continue
                                     for name in ('relayId', 'generation', 'operationId', 'openOperationId'):
                                         hex_id(intent[name])
                                     validate_limits(intent['limits'])
+                                    if intent['schemaVersion'] != '2':
+                                        continue
+                                    validate_operator_plan(intent['operatorPlan'], intent['limits'])
                                     if (type(intent['expectedRevision']) is not int or intent['expectedRevision'] != 0 or
                                             type(intent['commandRevision']) is not int or intent['commandRevision'] != 1 or
                                             intent['operationId'] == intent['openOperationId']):
@@ -616,7 +628,8 @@ class RelayCheckpointOperator:
                                             capacity_coordinator.apply_after_drain(
                                                 intent['relayId'], intent['generation'], intent['limits'],
                                                 0, intent['operationId'], intent['openOperationId'], 1,
-                                                runtime, session, timeout=120)
+                                                runtime, session, timeout=120,
+                                                operator_plan=intent['operatorPlan'])
                                             process.require_live()
                                             # OPEN_INTENT is durable, but Server S/C and Host
                                             # OPEN_CONFIRMED remain separate witnessed steps.

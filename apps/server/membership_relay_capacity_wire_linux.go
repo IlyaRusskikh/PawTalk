@@ -23,21 +23,23 @@ import (
 // Isolated EAR-23 Server client. No startup path constructs this client yet.
 // Its ephemeral socket key is separate from the Host H/P/M record MAC key.
 const (
-	relayCapacityNeutralMount             = "/run/pawtalk/relay-capacity"
-	relayCapacityNeutralFrameLimit        = 4096
-	relayCapacityNeutralCallLimit         = 5 * time.Second
-	relayCapacityNeutralRequestDomain     = "pawtalk/relay-capacity/control-request/v1"
-	relayCapacityNeutralResponseDomain    = "pawtalk/relay-capacity/control-response/v1"
-	relayCapacityNeutralObservationDomain = "pawtalk/relay-capacity/observation-request/v1"
-	relayCapacityNeutralQualifiedDomain   = "pawtalk/relay-capacity/qualified-request/v1"
-	relayCapacityNeutralBootstrapDomain   = "pawtalk/relay-capacity/bootstrap-request/v1"
-	relayCapacityNeutralSchemaDomain      = "pawtalk/relay-capacity/schema-request/v1"
+	relayCapacityNeutralMount              = "/run/pawtalk/relay-capacity"
+	relayCapacityNeutralFrameLimit         = 4096
+	relayCapacityNeutralCallLimit          = 5 * time.Second
+	relayCapacityNeutralRequestDomain      = "pawtalk/relay-capacity/control-request/v1"
+	relayCapacityNeutralResponseDomain     = "pawtalk/relay-capacity/control-response/v1"
+	relayCapacityNeutralObservationDomain  = "pawtalk/relay-capacity/observation-request/v1"
+	relayCapacityNeutralQualifiedDomain    = "pawtalk/relay-capacity/qualified-request/v1"
+	relayCapacityNeutralBootstrapDomain    = "pawtalk/relay-capacity/bootstrap-request/v1"
+	relayCapacityNeutralSchemaDomain       = "pawtalk/relay-capacity/schema-request/v1"
+	relayCapacityNeutralOperatorPlanDomain = "pawtalk/relay-capacity/operator-plan-request/v1"
 )
 
 var errRelayCapacityNeutral = errors.New("unqualified neutral Relay capacity channel")
 var relayCapacityNeutralRequestFields = []string{"wireVersion", "kind", "runtimeInstanceID", "requestNonce", "commandRevision", "commandDigest", "sessionNonce", "operationID", "state", "mac"}
 var relayCapacityNeutralResponseFields = []string{"wireVersion", "kind", "runtimeInstanceID", "requestNonce", "commandRevision", "commandDigest", "sessionNonce", "operationID", "state", "command", "mac"}
 var relayCapacityNeutralProofResponseFields = []string{"wireVersion", "kind", "runtimeInstanceID", "requestNonce", "commandRevision", "commandDigest", "sessionNonce", "operationID", "state", "command", "proof", "mac"}
+var relayCapacityNeutralOperatorPlanResponseFields = []string{"wireVersion", "kind", "runtimeInstanceID", "requestNonce", "commandRevision", "commandDigest", "sessionNonce", "operationID", "state", "command", "operatorPlan", "operatorPlanDigest", "policyDigest", "mac"}
 var relayCapacityNeutralChallengeResponseFields = []string{"wireVersion", "kind", "runtimeInstanceID", "requestNonce", "commandRevision", "commandDigest", "sessionNonce", "operationID", "state", "command", "observationNonce", "observationScope", "mac"}
 var relayCapacityNeutralSchemaResponseFields = []string{"wireVersion", "kind", "runtimeInstanceID", "sessionNonce", "requestNonce", "operationID", "state", "fRevision", "fOperation", "fDigest", "ddlDigest", "preparedDigest", "recordDigest", "mac"}
 
@@ -126,6 +128,8 @@ func relayCapacityNeutralVerify(record map[string]any, key [32]byte) error {
 	fields := relayCapacityNeutralResponseFields
 	if relayCapacityString(record, "kind") == "PROOF" {
 		fields = relayCapacityNeutralProofResponseFields
+	} else if relayCapacityString(record, "kind") == "OPERATOR_PLAN" {
+		fields = relayCapacityNeutralOperatorPlanResponseFields
 	} else if relayCapacityString(record, "kind") == "CHALLENGE" {
 		fields = relayCapacityNeutralChallengeResponseFields
 	} else if relayCapacityString(record, "kind") == "SCHEMA_PREPARED" ||
@@ -179,6 +183,65 @@ func (client *relayCapacityNeutralClient) bootstrapCapacity(ctx context.Context,
 		return nil, errRelayCapacityNeutral
 	}
 	return client.getCapacityRequest(ctx, command, localF, nil, clock, observationNonce, observation, true)
+}
+
+// getOperatorPlan returns a Host-scoped v2 operator choice. The transport MAC
+// authenticates the exact response; the caller must also hold a qualified
+// GET_CAPACITY proof for the same current OPEN command and policy digest.
+func (client *relayCapacityNeutralClient) getOperatorPlan(ctx context.Context,
+	command *relayCapacityCommand, proof *relayCapacityProofContent,
+	observationNonce string, observation map[string]any) (map[string]any, error) {
+	if client == nil || command == nil || proof == nil || ctx == nil || ctx.Err() != nil ||
+		!relayCapacityHex(observationNonce, false) ||
+		!relayCapacityFields(observation, []string{"scope", "f", "s", "c", "brokerBudgets"}) ||
+		relayCapacityString(proof.record, "minimumRelayCapacityProtocol") != "2" ||
+		relayCapacityString(proof.record, "policyDigest") != relayCapacityString(command.record, "policyDigest") ||
+		relayCapacityString(command.record, "desiredState") != "OPEN" ||
+		relayCapacityString(command.record, "runtimeInstanceID") != client.runtime ||
+		relayCapacityString(command.record, "sessionNonce") != client.session {
+		return nil, errRelayCapacityNeutral
+	}
+	response, err := client.exchangeDomain(ctx, map[string]any{
+		"kind": "GET_OPERATOR_PLAN", "commandRevision": relayCapacityString(command.record, "commandRevision"),
+		"commandDigest": command.digest, "operationID": relayCapacityString(command.record, "operationID"),
+		"state": "OPEN", "observationNonce": observationNonce, "observation": observation,
+	}, relayCapacityNeutralOperatorPlanDomain)
+	if err != nil || relayCapacityString(response, "kind") != "OPERATOR_PLAN" ||
+		relayCapacityString(response, "commandRevision") != relayCapacityString(command.record, "commandRevision") ||
+		relayCapacityString(response, "commandDigest") != command.digest ||
+		relayCapacityString(response, "operationID") != relayCapacityString(command.record, "operationID") ||
+		relayCapacityString(response, "sessionNonce") != client.session ||
+		relayCapacityString(response, "state") != "OPEN" ||
+		relayCapacityString(response, "policyDigest") != relayCapacityString(proof.record, "policyDigest") {
+		return nil, errRelayCapacityNeutral
+	}
+	empty, ok := response["command"].(map[string]any)
+	if !ok || len(empty) != 0 {
+		return nil, errRelayCapacityNeutral
+	}
+	plan, ok := response["operatorPlan"].(map[string]any)
+	if !ok {
+		return nil, errRelayCapacityNeutral
+	}
+	limits := proof.limits
+	if err := validateRelayCapacityOperatorPlan(plan, limits); err != nil {
+		return nil, errRelayCapacityNeutral
+	}
+	budgets, ok := observation["brokerBudgets"].(map[string]any)
+	if !ok || relayCapacityString(budgets, "state") != "PINNED" {
+		return nil, errRelayCapacityNeutral
+	}
+	budgetRaw, err := json.Marshal(budgets)
+	if err != nil || relayCapacityString(plan, "brokerBudgetDigest") !=
+		relayCapacityDigest("pawtalk/relay-capacity/broker-budget/v1", budgetRaw) {
+		return nil, errRelayCapacityNeutral
+	}
+	raw, err := json.Marshal(plan)
+	if err != nil || relayCapacityString(response, "operatorPlanDigest") !=
+		relayCapacityDigest("pawtalk/relay-capacity/operator-plan/v1", raw) {
+		return nil, errRelayCapacityNeutral
+	}
+	return plan, nil
 }
 
 func (client *relayCapacityNeutralClient) getCapacityRequest(ctx context.Context, command *relayCapacityCommand,

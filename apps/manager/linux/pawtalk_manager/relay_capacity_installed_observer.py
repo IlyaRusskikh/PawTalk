@@ -203,6 +203,7 @@ def installed_closed_observer_factory(control_root):
                     command['sessionNonce'], candidate_peer), live_f, server_c, server_s,
                 pinned_budgets)
             wire.proof_provider = wire.installed_coordinator.proof_provider
+            wire.operator_plan_provider = wire.installed_coordinator.operator_plan_provider
         return wire
 
     return factory

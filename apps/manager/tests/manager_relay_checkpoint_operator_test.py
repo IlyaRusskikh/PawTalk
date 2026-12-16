@@ -26,6 +26,7 @@ from pawtalk_manager.relay_checkpoint_operator import (
     request_relay_capacity_first_policy,
     request_relay_capacity_empty_init,
 )
+from manager_relay_capacity_operator_plan_test import plan as exact_operator_plan
 
 
 @unittest.skipUnless(sys.platform == 'linux' and os.geteuid() == 0 and os.getegid() == 0,
@@ -108,6 +109,7 @@ class LinuxRelayCheckpointOperatorTest(unittest.TestCase):
                        'generation': '5' * 64, 'limits': {'maxProfiles': '50',
                        'maxConnections': '25', 'maxAttachmentBytes': '2000000000',
                        'maxQueuedBytes': '128000000', 'messageTTLMs': '1209600000'},
+                       'schemaVersion': '2', 'operatorPlan': exact_operator_plan(),
                        'operationId': '9' * 64, 'openOperationId': 'a' * 64,
                        'expectedRevision': 0, 'commandRevision': 1}
             with (patch.object(operator, '_capture') as capture,

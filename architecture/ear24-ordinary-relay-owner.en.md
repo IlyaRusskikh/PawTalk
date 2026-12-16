@@ -26,6 +26,8 @@ On Windows, the ordinary pinned SCM Server now has a read-only F/S/C observation
 
 The exact OCI-image qualification record currently accepts only `pending` or `denied`. It binds the image digest and the minimum recovery checks, but no authenticated runner has produced evidence from a finished installed image. A list of reported passes cannot admit that image or enable Relay.
 
+The prepare-only Server workflow can now record a diagnostic `relay-wipe-protocol` result against the exact prepared OCI index: it preserves the index bytes through a disposable loopback registry, runs the image by digest without network access, and emits a hashed evidence file. A two-platform synthetic image passed this pipeline check. This single result leaves the qualification record `pending`; installed recovery, Windows behavior, crash recovery and power-loss checks remain unverified for the prepared Server image.
+
 The full owner decision is EAR-24 in the Friends engineering handoff. Proposed structure names are conceptual; reuse existing contracts where they satisfy these boundaries.
 
 For the first policy, a qualified Host proof request now finalizes `OPEN_INTENT` only after a fresh observation of the exact committed Server S/C. The bootstrap proof against empty S/C leaves the intent unconfirmed; mismatched C or S cannot advance it. The qualified opt-in Server driver commits that first S/C while closed, then retries a fresh Host proof until confirmation before opening. These halves have a local contract test, but ordinary startup still does not select the callback or provide its trusted production policy.

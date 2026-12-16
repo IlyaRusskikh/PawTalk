@@ -16,11 +16,13 @@ from pawtalk_manager.relay_capacity_anchor import CapacityAnchorJournal
 from pawtalk_manager.relay_capacity_command_journal import CapacityCommandJournal
 from pawtalk_manager.relay_capacity_coordinator import CapacityCoordinator
 from pawtalk_manager.relay_capacity_identity import CapacityHostIdentity
+from pawtalk_manager.relay_capacity_operator_plan import broker_budget_digest
 from pawtalk_manager.relay_capacity_records import ZERO_DIGEST, head_digest
 from pawtalk_manager.relay_capacity_store import CapacityQuarantined, CapacityStore, CapacityUnavailable
-from pawtalk_manager.relay_capacity_wire import (NeutralCapacityWire, REQUEST_DOMAIN,
+from pawtalk_manager.relay_capacity_wire import (CapacityWireError, NeutralCapacityWire, REQUEST_DOMAIN,
     _signed, command_digest)
 from pawtalk_manager.relay_checkpoint_operator import RelayCheckpointOperator, request_relay_capacity_first_policy
+from apps.manager.tests.manager_relay_capacity_operator_plan_test import plan as operator_plan
 
 
 PROJECT = 'pawtalk-' + '1' * 12
@@ -122,7 +124,8 @@ class CapacityCoordinatorTest(unittest.TestCase):
             request = {'runtimeId': binding['runtimeId'], 'relayId': RELAY,
                        'generation': GENERATION, 'limits': LIMITS, 'operationId': OPERATION,
                        'openOperationId': OPEN_OPERATION, 'expectedRevision': 0,
-                       'commandRevision': 1}
+                       'commandRevision': 1, 'schemaVersion': '2',
+                       'operatorPlan': operator_plan(PINNED_BUDGETS)}
 
             def acknowledge_first_drain():
                 deadline = monotonic() + 5
@@ -148,6 +151,17 @@ class CapacityCoordinatorTest(unittest.TestCase):
                     drained.result(timeout=5)
                     self.assertEqual(self.store.read()['status'], 'ready')
                     self.assertEqual(self.commands.read()[-1]['phase'], 'OPEN_INTENT')
+                    state = self.store.read()
+                    opened = self.commands.read()[-1]['command']
+                    proof = {'policyDigest': state['policy']['policyDigest'],
+                             'capacityRevision': state['policy']['capacityRevision']}
+                    supplied = self.coordinator.operator_plan_provider(opened, proof, PEER,
+                        {'brokerBudgets': PINNED_BUDGETS})
+                    self.assertEqual(supplied['operatorPlan'], request['operatorPlan'])
+                    with self.assertRaises(CapacityWireError):
+                        self.coordinator.operator_plan_provider(opened, proof, PEER,
+                            {'brokerBudgets': {**PINNED_BUDGETS, 'device':
+                                {**PINNED_BUDGETS['device'], 'maxBytes': '160000001'}}})
                 finally:
                     cancellation.set()
                     serving.result(timeout=3)

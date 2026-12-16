@@ -2453,6 +2453,20 @@ def relay_authority_command(controller, args):
             result = {'status': 'runtime-changed'}
         print(json.dumps(result))
         return 0 if result['status'] == 'intent-published' else 1
+    if args.action == 'capacity-stage-plan':
+        from .relay_operator_launch_plan import stage_plan, MAX_BYTES
+        if not args.yes:
+            raise ValueError('Operator confirmation required for staged Relay plan')
+        descriptor = os.open(args.request, os.O_RDONLY | getattr(os, 'O_CLOEXEC', 0) |
+                             getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0))
+        with os.fdopen(descriptor, 'rb') as source:
+            if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+                raise ValueError('Relay plan request must be a regular file')
+            raw = source.read(MAX_BYTES + 1)
+        selected = stage_plan(controller.directory, raw)
+        print(json.dumps({'status': 'staged', 'relayID': selected['relayID'],
+                          'relayGeneration': selected['relayGeneration']}))
+        return 0
     if args.action == 'stop':
         run(['systemctl', 'stop', _RELAY_SUPERVISOR_SERVICE])
         return 0
@@ -2588,6 +2602,10 @@ def arguments(argv):
         help='Publish one exact first Relay capacity intent from a retained JSON request; no implicit retry')
     capacity_first.add_argument('--request', required=True, help='path to the exact retained JSON request')
     capacity_first.add_argument('--yes', action='store_true', required=True)
+    capacity_stage = relay_action.add_parser('capacity-stage-plan',
+        help='Stage exact operator limits for the next closed Linux Relay launch')
+    capacity_stage.add_argument('--request', required=True, help='path to canonical v2 operator plan JSON')
+    capacity_stage.add_argument('--yes', action='store_true', required=True)
     relay_action.add_parser('archive-status', help='Read current checkpoint and recovery publication options')
     publish_checkpoint = relay_action.add_parser('publish-room-checkpoint', help='Finish publication for an already retired writer')
     publish_checkpoint.add_argument('--checkpoint', required=True)
@@ -2948,14 +2966,16 @@ def main(argv=None):
                 modules = modules | bundles.LINUX_RELAY_DENY_POLICY_MODULES | {'relay_operations'}
             if installed.get('linuxRelayDenyBootstrap') is True:
                 modules = modules | bundles.LINUX_RELAY_BOOTSTRAP_MODULES
+            if installed.get('linuxRelayOperatorPlan') is True:
+                modules = modules | bundles.LINUX_RELAY_OPERATOR_MODULES
             # During staging there is no receipt yet. Compile every optional
             # module present in the exact archive before it becomes executable.
-            modules = modules | {name for name in ({'relay_operations'} | bundles.LINUX_RELAY_BOOTSTRAP_MODULES)
+            modules = modules | {name for name in ({'relay_operations'} | bundles.LINUX_RELAY_OPERATOR_MODULES)
                                  if (package/f'{name}.py').exists()}
         for module in modules:
             compile((package/f'{module}.py').read_text(encoding='utf-8'),module,'exec')
         if not WINDOWS:
-            for module in sorted(modules & ({'relay_operations'} | bundles.LINUX_RELAY_BOOTSTRAP_MODULES)):
+            for module in sorted(modules & ({'relay_operations'} | bundles.LINUX_RELAY_OPERATOR_MODULES)):
                 importlib.import_module('.'+module, __package__)
         release.semver((source_file(source, 'VERSION')).read_text().strip())
         if not (source_file(source, 'compose.server.yaml')).is_file():

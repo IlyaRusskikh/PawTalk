@@ -21,6 +21,7 @@ POLICY_FIELDS = frozenset({'schemaVersion', 'hostAuthorityID', 'authorityEpoch',
                            'relayGeneration', 'capacityRevision', 'previousHeadDigest',
                            'operationID', 'minimumRelayCapacityProtocol', 'limits',
                            'policyDigest', 'policyMAC'})
+POLICY_FIELDS_V2 = POLICY_FIELDS | {'operatorPlan', 'operatorPlanDigest'}
 HEAD_FIELDS = frozenset({'schemaVersion', 'hostAuthorityID', 'authorityEpoch', 'authorityAnchor',
                          'relayID', 'relayGeneration', 'capacityRevision', 'policyDigest',
                          'previousHeadDigest', 'operationID', 'minimumRelayCapacityProtocol',
@@ -134,37 +135,61 @@ def _payload(record, *excluded):
     return canonical_bytes({name: value for name, value in record.items() if name not in excluded})
 
 
-def make_policy(context, limits, revision, previous_head, operation_id, key):
+def _domain(kind, version):
+    if version == '1':
+        return DOMAINS[kind]
+    if version == '2':
+        return f'pawtalk/relay-capacity/{kind}/v2'
+    raise CapacityRecordError('Unsupported capacity record schema')
+
+
+def make_policy(context, limits, revision, previous_head, operation_id, key, *, operator_plan=None):
     context = validate_context(context)
     limits = validate_limits(limits)
     decimal(revision, positive=True)
     hex_id(previous_head, allow_zero=True)
     hex_id(operation_id)
-    record = {'schemaVersion': '1', 'hostAuthorityID': context['hostAuthorityID'],
+    version = '2' if operator_plan is not None else '1'
+    _require(context['minimumRelayCapacityProtocol'] == version,
+             'Capacity policy protocol and schema differ')
+    record = {'schemaVersion': version, 'hostAuthorityID': context['hostAuthorityID'],
               'authorityAnchor': context['authorityAnchor'],
               'authorityEpoch': context['authorityEpoch'], 'relayID': context['relayID'],
               'relayGeneration': context['relayGeneration'], 'capacityRevision': revision,
               'previousHeadDigest': previous_head, 'operationID': operation_id,
               'minimumRelayCapacityProtocol': context['minimumRelayCapacityProtocol'],
               'limits': limits}
+    if operator_plan is not None:
+        from .relay_capacity_operator_plan import operator_plan_digest
+        record['operatorPlan'] = operator_plan
+        record['operatorPlanDigest'] = operator_plan_digest(operator_plan, limits)
     payload = canonical_bytes(record)
-    record['policyDigest'] = digest(DOMAINS['policy'], payload)
-    record['policyMAC'] = mac(key, DOMAINS['policy'], payload)
+    record['policyDigest'] = digest(_domain('policy', version), payload)
+    record['policyMAC'] = mac(key, _domain('policy', version), payload)
     return record
 
 
 def verify_policy(record, key):
-    _require(type(record) is dict and record.keys() == POLICY_FIELDS and
-             record['schemaVersion'] == '1', 'Invalid capacity policy fields')
+    _require(type(record) is dict and record.get('schemaVersion') in ('1', '2') and
+             record.keys() == (POLICY_FIELDS_V2 if record['schemaVersion'] == '2' else POLICY_FIELDS),
+             'Invalid capacity policy fields')
+    version = record['schemaVersion']
     for name in ('hostAuthorityID', 'authorityEpoch', 'authorityAnchor', 'relayID', 'relayGeneration', 'operationID'):
         hex_id(record[name])
     hex_id(record['previousHeadDigest'], allow_zero=True)
     for name in ('capacityRevision', 'minimumRelayCapacityProtocol'):
         decimal(record[name], positive=True)
     validate_limits(record['limits'])
+    _require(record['minimumRelayCapacityProtocol'] == version,
+             'Capacity policy protocol and schema differ')
+    if version == '2':
+        from .relay_capacity_operator_plan import operator_plan_digest
+        _require(hmac.compare_digest(hex_id(record['operatorPlanDigest']),
+                    operator_plan_digest(record['operatorPlan'], record['limits'])),
+                 'Operator plan digest changed')
     payload = _payload(record, 'policyDigest', 'policyMAC')
-    _require(hmac.compare_digest(hex_id(record['policyDigest']), digest(DOMAINS['policy'], payload)) and
-             hmac.compare_digest(hex_id(record['policyMAC']), mac(key, DOMAINS['policy'], payload)),
+    _require(hmac.compare_digest(hex_id(record['policyDigest']), digest(_domain('policy', version), payload)) and
+             hmac.compare_digest(hex_id(record['policyMAC']), mac(key, _domain('policy', version), payload)),
              'Capacity policy authentication failed')
     return record
 
@@ -177,19 +202,19 @@ def make_head(context, policy, key):
                   'minimumRelayCapacityProtocol')), 'Policy belongs to another Host context')
     record = {name: policy[name] for name in POLICY_FIELDS - {'limits', 'policyMAC'}}
     record.pop('schemaVersion', None)
-    record['schemaVersion'] = '1'
-    return {**record, 'headMAC': mac(key, DOMAINS['head'], canonical_bytes(record))}
+    record['schemaVersion'] = policy['schemaVersion']
+    return {**record, 'headMAC': mac(key, _domain('head', record['schemaVersion']), canonical_bytes(record))}
 
 
 def head_digest(head):
     _require(type(head) is dict and head.keys() == HEAD_FIELDS,
              'Invalid capacity head fields')
-    return digest(DOMAINS['head'], _payload(head, 'headMAC'))
+    return digest(_domain('head', head['schemaVersion']), _payload(head, 'headMAC'))
 
 
 def verify_head(head, policy, key):
     verify_policy(policy, key)
-    _require(type(head) is dict and head.keys() == HEAD_FIELDS and head['schemaVersion'] == '1',
+    _require(type(head) is dict and head.keys() == HEAD_FIELDS and head['schemaVersion'] == policy['schemaVersion'],
              'Invalid capacity head fields')
     for name in ('hostAuthorityID', 'authorityEpoch', 'authorityAnchor', 'relayID',
                  'relayGeneration', 'operationID', 'policyDigest'):
@@ -199,7 +224,7 @@ def verify_head(head, policy, key):
         decimal(head[name], positive=True)
     _require(all(head[name] == policy[name] for name in POLICY_FIELDS - {'limits', 'policyMAC'}),
              'Capacity head differs from its policy')
-    _require(hmac.compare_digest(hex_id(head['headMAC']), mac(key, DOMAINS['head'],
+    _require(hmac.compare_digest(hex_id(head['headMAC']), mac(key, _domain('head', head['schemaVersion']),
                             _payload(head, 'headMAC'))), 'Capacity head authentication failed')
     return head
 
@@ -212,18 +237,18 @@ def make_witness(policy, head, previous_witness, key):
               'minimumRelayCapacityProtocol')}
     record.update(highestCapacityRevision=policy['capacityRevision'],
                   capacityHeadDigest=head_digest(head), previousWitnessDigest=previous_witness)
-    return {**record, 'witnessMAC': mac(key, DOMAINS['witness'], canonical_bytes(record))}
+    return {**record, 'witnessMAC': mac(key, _domain('witness', record['schemaVersion']), canonical_bytes(record))}
 
 
 def witness_digest(witness):
     _require(type(witness) is dict and witness.keys() == WITNESS_FIELDS,
              'Invalid capacity witness fields')
-    return digest(DOMAINS['witness'], _payload(witness, 'witnessMAC'))
+    return digest(_domain('witness', witness['schemaVersion']), _payload(witness, 'witnessMAC'))
 
 
 def verify_witness(witness, policy, head, key):
     verify_head(head, policy, key)
-    _require(type(witness) is dict and witness.keys() == WITNESS_FIELDS and witness['schemaVersion'] == '1',
+    _require(type(witness) is dict and witness.keys() == WITNESS_FIELDS and witness['schemaVersion'] == policy['schemaVersion'],
              'Invalid capacity witness fields')
     for name in ('hostAuthorityID', 'authorityEpoch', 'relayID', 'relayGeneration',
                  'policyDigest', 'capacityHeadDigest', 'operationID'):
@@ -237,6 +262,6 @@ def verify_witness(witness, policy, head, key):
                  ('hostAuthorityID', 'authorityEpoch', 'relayID', 'relayGeneration',
                   'policyDigest', 'operationID', 'minimumRelayCapacityProtocol')),
              'Capacity witness differs from its policy or head')
-    _require(hmac.compare_digest(hex_id(witness['witnessMAC']), mac(key, DOMAINS['witness'],
+    _require(hmac.compare_digest(hex_id(witness['witnessMAC']), mac(key, _domain('witness', witness['schemaVersion']),
                             _payload(witness, 'witnessMAC'))), 'Capacity witness authentication failed')
     return witness

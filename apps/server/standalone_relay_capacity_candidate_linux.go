@@ -32,19 +32,21 @@ func linuxStandaloneCandidateBrokerBudget(scope relaypolicy.FriendCodeScope) (re
 }
 
 type linuxStandaloneCapacityCandidateInputs struct {
-	scope              relaypolicy.FriendCodeScope
-	admission          relaypolicy.AdmissionPolicy
-	maxConnections     int
-	maxInFlight        int
-	maxFileBytes       int64
-	maxAttachmentBytes int64
-	friendRequest      *relayFriendRequestPolicy
-	signalPreKeys      *relaySignalPreKeyPolicy
-	directConsent      *standaloneRelayDirectConsentPolicy
-	rosterPublication  *relayRosterPublicationPolicy
-	enrollment         *relayEnrollmentHTTPPolicy
-	checkpoint         relayCheckpointWirePolicy
-	pressure           relayPressurePolicy
+	scope                  relaypolicy.FriendCodeScope
+	admission              relaypolicy.AdmissionPolicy
+	maxConnections         int
+	maxInFlight            int
+	maxPausedResponseBytes int64
+	maxFileBytes           int64
+	maxAttachmentBytes     int64
+	friendRequest          *relayFriendRequestPolicy
+	signalPreKeys          *relaySignalPreKeyPolicy
+	directConsent          *standaloneRelayDirectConsentPolicy
+	rosterPublication      *relayRosterPublicationPolicy
+	enrollment             *relayEnrollmentHTTPPolicy
+	checkpoint             relayCheckpointWirePolicy
+	pressure               relayPressurePolicy
+	grantInactivity        relayGrantInactivityPolicy
 }
 
 // The ordinary startup path injects its restricted payload opener only after
@@ -62,6 +64,7 @@ func newLinuxStandaloneCapacityCandidate(in linuxStandaloneCapacityCandidateInpu
 		in.admission.Capacity.TotalProfiles > relayStartupMaxAuthorityRows ||
 		in.maxConnections <= 0 || in.maxConnections > relayStartupMaxAuthorityRows ||
 		in.maxInFlight <= 0 || in.maxInFlight > 4096 ||
+		in.maxPausedResponseBytes <= 0 || in.maxPausedResponseBytes > linuxCandidateEnvelopeBytes ||
 		in.maxFileBytes <= 0 || in.maxFileBytes > in.maxAttachmentBytes ||
 		in.maxAttachmentBytes <= 0 || in.maxAttachmentBytes > 2<<30 ||
 		in.checkpoint.requirePaused == nil ||
@@ -72,7 +75,9 @@ func newLinuxStandaloneCapacityCandidate(in linuxStandaloneCapacityCandidateInpu
 		in.signalPreKeys == nil || in.directConsent == nil || in.rosterPublication == nil ||
 		in.enrollment == nil || !in.enrollment.valid(relayStartupMaxAuthorityRows) ||
 		in.enrollment.admission != in.admission || in.pressure.sample == nil ||
-		!in.pressure.valid() {
+		!in.pressure.valid() || in.grantInactivity.idle < time.Millisecond ||
+		in.grantInactivity.drain < time.Millisecond || in.grantInactivity.drain > relayMaximumRetention ||
+		in.grantInactivity.retirementAge() == 0 {
 		return standaloneRelayPolicy{}, errRelayCapacityApplication
 	}
 	selected := relayLedgerSessionAuthority(relayRequestSubmit | relayRequestReceive | relayDirectSend | relayDirectReceive)
@@ -90,8 +95,10 @@ func newLinuxStandaloneCapacityCandidate(in linuxStandaloneCapacityCandidateInpu
 		},
 		friendRequest: in.friendRequest, signalPreKeys: in.signalPreKeys,
 		directConsent: in.directConsent, rosterPublication: in.rosterPublication,
-		enrollment:     in.enrollment,
-		operatorAccess: &in.admission,
+		enrollment:         in.enrollment,
+		operatorAccess:     &in.admission,
+		intakeControl:      &relayIngressPausePolicy{maxResponseBytes: in.maxPausedResponseBytes},
+		trackGrantActivity: true, grantInactivity: &in.grantInactivity,
 		attachments: &standaloneRelayAttachmentPolicy{limits: relaypolicy.AttachmentLimits{
 			MaxAttachmentBytes: in.maxFileBytes, MaxReservedBytes: in.maxAttachmentBytes,
 			MaxReservations: in.checkpoint.maxAttachments, MaxRetainedReservations: in.checkpoint.maxAttachments,
@@ -116,4 +123,28 @@ func newLinuxStandaloneCapacityCandidate(in linuxStandaloneCapacityCandidateInpu
 		return standaloneRelayPolicy{}, errRelayCapacityApplication
 	}
 	return policy, nil
+}
+
+// linuxStandaloneCapacityOptions ties the closed broker bootstrap and managed
+// owner to one copied candidate. It is not a policy source: the installed Host
+// must still authenticate the process and every F/H/P/M/S/C prerequisite.
+// No ordinary entry point calls this until an exact installed artifact and
+// operator configuration are qualified.
+func linuxStandaloneCapacityOptions(binding relayHostBinding, in linuxStandaloneCapacityCandidateInputs) (standaloneRuntimeOptions, error) {
+	if !binding.valid() || in.scope.RelayID != binding.RelayID ||
+		in.scope.GenerationID != binding.Generation {
+		return standaloneRuntimeOptions{}, errRelayCapacityApplication
+	}
+	candidate, err := newLinuxStandaloneCapacityCandidate(in)
+	if err != nil {
+		return standaloneRuntimeOptions{}, errRelayCapacityApplication
+	}
+	scope := relaypolicy.FriendCodeScope{RelayID: binding.RelayID, GenerationID: binding.Generation}
+	expected, err := linuxStandaloneCandidateBrokerBudget(scope)
+	if err != nil || candidate.queue.DeviceBrokerBudget == nil || *candidate.queue.DeviceBrokerBudget != expected {
+		return standaloneRuntimeOptions{}, errRelayCapacityApplication
+	}
+	copy := copyRelayCapacityOwnerPolicy(candidate)
+	return standaloneRuntimeOptions{bootstrapBrokerPolicy: &copy,
+		startManagedCapacity: installedRelayCapacityStarter(copyRelayCapacityOwnerPolicy(copy))}, nil
 }

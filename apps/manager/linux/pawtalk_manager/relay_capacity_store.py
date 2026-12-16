@@ -259,7 +259,8 @@ class CapacityStore:
         finally:
             os.close(descriptor)
 
-    def commit_after_drain(self, context, limits, expected_revision, operation_id, verify_drained):
+    def commit_after_drain(self, context, limits, expected_revision, operation_id, verify_drained,
+                           *, operator_plan=None):
         """Persist P, then M, then H after a nonblocking exact DRAINED check.
 
         Waiting for Server ACK must happen before this call. The predicate runs
@@ -275,9 +276,11 @@ class CapacityStore:
         if not callable(verify_drained):
             raise CapacityRecordError('Verified Relay drain is required')
         with lock(self.control_root / 'operation.lock', timeout=5):
-            return self.commit_after_drain_locked(context, limits, expected_revision, operation_id, verify_drained)
+            return self.commit_after_drain_locked(context, limits, expected_revision, operation_id,
+                                                  verify_drained, operator_plan=operator_plan)
 
-    def commit_after_drain_locked(self, context, limits, expected_revision, operation_id, verify_drained):
+    def commit_after_drain_locked(self, context, limits, expected_revision, operation_id, verify_drained,
+                                  *, operator_plan=None):
         """Private primitive; caller already owns the Host operation.lock."""
         _require_linux()
         context, limits = validate_context(context), validate_limits(limits)
@@ -296,7 +299,8 @@ class CapacityStore:
             predecessor = head_digest(state['head']) if state['head'] else ZERO_DIGEST
         else:
             raise CapacityQuarantined('Stale or conflicting capacity revision')
-        proposed = make_policy(context, limits, str(expected_revision + 1), predecessor, operation_id, self.key)
+        proposed = make_policy(context, limits, str(expected_revision + 1), predecessor, operation_id,
+                               self.key, operator_plan=operator_plan)
         if state['status'] == 'ready' and current == expected_revision + 1:
             if state['policy'] != proposed:
                 raise CapacityQuarantined('Operation ID or candidate differs from committed policy')

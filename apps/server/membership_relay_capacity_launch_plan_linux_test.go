@@ -1,0 +1,58 @@
+//go:build linux
+
+package main
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"golang.org/x/sys/unix"
+)
+
+func TestRelayCapacityLaunchPlanExactBindingAndFile(t *testing.T) {
+	mount := filepath.Join(t.TempDir(), "capacity")
+	if err := os.Mkdir(mount, 0750); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Chown(mount, 0, 65532); err != nil {
+		t.Fatal(err)
+	}
+	plan, limits := testRelayCapacityOperatorPlan()
+	budgets := map[string]any{"state": "PINNED", "device": map[string]any{"streamID": "PAWTALK_MAILBOX_" + strings.Repeat("a", 64), "maxRecords": "1", "maxBytes": "4096", "payloadOverheadBytes": "1", "markerBytes": "1"}, "firstContact": map[string]any{"maxEnvelopeBytes": "1024", "maxReservedBytes": "2048", "maxReservations": "1", "maxRetainedReservations": "1", "resolutions": "1"}}
+	budgetRaw, _ := json.Marshal(budgets)
+	plan["brokerBudgetDigest"] = relayCapacityDigest("pawtalk/relay-capacity/broker-budget/v1", budgetRaw)
+	relay, generation, runtime, session := strings.Repeat("a", 64), strings.Repeat("b", 64), strings.Repeat("c", 64), strings.Repeat("d", 64)
+	record := map[string]any{"schemaVersion": "2", "binding": map[string]any{"relayID": relay, "relayGeneration": generation, "runtimeInstanceID": runtime, "sessionNonce": session}, "limits": limits, "operatorPlan": plan, "brokerBudgets": budgets}
+	raw, _ := json.Marshal(record)
+	path := filepath.Join(mount, "plan.json")
+	if err := os.WriteFile(path, raw, 0640); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Chown(path, 0, 65532); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readRelayCapacityLaunchPlan(mount, relay, generation, runtime, session); err != nil {
+		t.Fatalf("valid plan rejected: %v", err)
+	}
+	if _, err := readRelayCapacityLaunchPlan(mount, relay, generation, runtime, strings.Repeat("e", 64)); err == nil {
+		t.Fatal("foreign session accepted")
+	}
+	if err := os.Chmod(path, 0666); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readRelayCapacityLaunchPlan(mount, relay, generation, runtime, session); err == nil {
+		t.Fatal("writable plan accepted")
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(mount, "foreign"), path); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readRelayCapacityLaunchPlan(mount, relay, generation, runtime, session); err == nil {
+		t.Fatal("symlink plan accepted")
+	}
+}

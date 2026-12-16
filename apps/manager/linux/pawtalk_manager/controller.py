@@ -2074,6 +2074,19 @@ class Controller:
                         capacity_wire_factory = None
                     else:
                         capacity_options['capacity_directory'] = capacity_directory
+                        from .relay_operator_launch_plan import (clear_launch_plan,
+                            launch_plan_file, read_staged_plan)
+                        try:
+                            clear_launch_plan(capacity_directory)
+                            selected = read_staged_plan(self.directory, relay_id, binding['generation'])
+                            if selected is not None:
+                                capacity_options['capacity_plan_bytes'] = resources.enter_context(
+                                    launch_plan_file(capacity_directory, selected, binding, capacity_key))
+                        except (OSError, ValueError):
+                            # A damaged local plan or mount disables only this
+                            # optional Relay lane; Community still launches.
+                            capacity_options = {}
+                            capacity_wire_factory = None
                 if launch_guard is not None:
                     launch_guard()
                 _invalidate_checkpoint_for_writer_launch_locked(self, monotonic() + 5)
@@ -2098,7 +2111,8 @@ class Controller:
                     capacity_wire_factory = None
             attachment_options = dict(stage_options, checkpoint_binding=dict(binding)) if stage_options else {}
             attachment_options['runtime_binding'] = dict(binding)
-            attachment_options.update(capacity_options)
+            attachment_options.update({name: value for name, value in capacity_options.items()
+                                       if name != 'capacity_plan_bytes'})
             if operator_checkpoint:
                 attachment_options['terminal_checkpoint_on_request'] = True
             with (self.runtime.relay_process(state, config, run_directory, **attachment_options) as process,

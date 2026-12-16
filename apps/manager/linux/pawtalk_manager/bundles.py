@@ -41,6 +41,12 @@ LINUX_RELAY_BOOTSTRAP_MODULES = LINUX_RELAY_BOOTSTRAP_LEGACY_MODULES | {
 LINUX_RELAY_BOOTSTRAP_FILES = LINUX_RELAY_FILES | {
     'manager/pawtalk_manager/'+name+'.py' for name in LINUX_RELAY_BOOTSTRAP_MODULES
 }
+LINUX_RELAY_OPERATOR_MODULES = LINUX_RELAY_BOOTSTRAP_MODULES | {
+    'relay_capacity_operator_plan', 'relay_operator_launch_plan'
+}
+LINUX_RELAY_OPERATOR_FILES = LINUX_RELAY_FILES | {
+    'manager/pawtalk_manager/'+name+'.py' for name in LINUX_RELAY_OPERATOR_MODULES
+}
 
 
 def has_linux_relay_modules(package=None):
@@ -73,8 +79,12 @@ def has_required_linux_relay_modules(controller, package=None):
                                                (controller.directory.parent / name).is_symlink()
                                                for name in capacity_roots)
     if lineage_evidence:
+        plan = controller.directory / 'relay-operator-plan.json'
+        required = (LINUX_RELAY_OPERATOR_MODULES if
+                    (plan.exists() or plan.is_symlink()) else
+                    LINUX_RELAY_BOOTSTRAP_MODULES)
         return floor is not None and all((package/f'{module}.py').is_file() for module in
-                                         {'relay_operations'} | LINUX_RELAY_BOOTSTRAP_MODULES)
+                                         {'relay_operations'} | required)
     if (has_relay_deny_policy_evidence(controller.directory)
             or floor is not None and floor['minimumProtocol'] >= RELAY_DENY_POLICY_PROTOCOL):
         return all((package/f'{module}.py').is_file() for module in
@@ -96,7 +106,7 @@ def linux_relay_state_present(controller):
 
 def unpack(file,destination):
     seen,total = set(),0
-    allowed = FILES if WINDOWS else LINUX_RELAY_BOOTSTRAP_FILES
+    allowed = FILES if WINDOWS else LINUX_RELAY_OPERATOR_FILES
     with tarfile.open(file,'r:gz') as contents:
         for item in contents:
             if item.name not in allowed or item.name in seen or not item.isfile() or not 0 <= item.size <= 4*1024*1024:
@@ -112,7 +122,8 @@ def unpack(file,destination):
                 atomic(output,source.read(),0o700 if item.name in ('manager/launcher','manager/pawtalkctl') else 0o600)
     layouts = (FILES,) if WINDOWS else (
         FILES, LINUX_RELAY_LEGACY_FILES, LINUX_RELAY_FILES,
-        LINUX_RELAY_DENY_POLICY_FILES, LINUX_RELAY_BOOTSTRAP_FILES)
+        LINUX_RELAY_DENY_POLICY_FILES, LINUX_RELAY_BOOTSTRAP_FILES,
+        LINUX_RELAY_OPERATOR_FILES)
     if seen not in layouts:
         raise ValueError('Incomplete Manager bundle')
 
@@ -169,6 +180,9 @@ def stage(root,manifest,keys,file=None,get=fetch):
         if not WINDOWS and all((content/'manager/pawtalk_manager'/f'{module}.py').is_file()
                                for module in LINUX_RELAY_BOOTSTRAP_LEGACY_MODULES):
             receipt['linuxRelayDenyBootstrap'] = True
+        if not WINDOWS and all((content/'manager/pawtalk_manager'/f'{module}.py').is_file()
+                               for module in LINUX_RELAY_OPERATOR_MODULES):
+            receipt['linuxRelayOperatorPlan'] = True
         save(content/'verified.json',receipt)
         if '_signed' not in manifest:
             raise ValueError('Verified Manager signature receipt required')
