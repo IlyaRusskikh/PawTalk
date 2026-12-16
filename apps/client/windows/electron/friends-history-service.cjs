@@ -2710,6 +2710,7 @@ function createFriendsHistoryService({ readIdentity, openStore, initializeStore,
             try {
               const installed = await provider.onActiveSnapshot({ snapshot, signal: passSignal, requireCurrent,
                 storage: store, leaseSignal: controller.signal });
+              if (installed === true && requireCurrent()) lease.pendingTextReceiver?.wake();
               if (installed === true && (provider.sendReadReceipts === true || provider.publishProposalCapability === true ||
                   provider.publishGalleryCapability === true) && requireCurrent()) {
                 pending = true;

@@ -3080,6 +3080,42 @@ test('installing a new active route wakes gallery proof publication without read
   await service.close();
 });
 
+test('installing a new active route wakes text waiting for exact device consent', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const setup = conversationFixture(t);
+  const peer = setup.peer();
+  await setup.setFriend(peer, 10);
+  observeConsentReads(setup.store);
+  const firstScan = Promise.withResolvers();
+  const releaseSnapshot = Promise.withResolvers();
+  const snapshot = { status: 'active-snapshot', expiresAtMs: 200_000 };
+  const processPendingText = t.mock.fn(async () => {
+    firstScan.resolve();
+    return { committed: 0 };
+  });
+  const refreshActiveRoutes = t.mock.fn(async () => {
+    await firstScan.promise;
+    await releaseSnapshot.promise;
+    return { activeSnapshots: [snapshot] };
+  });
+  const service = setup.start({ processPendingText, acceptedConsent: {
+    authorize: async () => null, refreshActiveRoutes,
+    onActiveSnapshot: async value => value.snapshot === snapshot,
+  } });
+  await service.conversation({ peerId: peer.id });
+  t.mock.timers.tick(0);
+  await firstScan.promise;
+  for (let i = 0; i < 4; i++) await nextTurn();
+  assert.equal(processPendingText.mock.callCount(), 1);
+  releaseSnapshot.resolve();
+  for (let i = 0; i < 4; i++) await nextTurn();
+  t.mock.timers.tick(0);
+  for (let i = 0; i < 4; i++) await nextTurn();
+  assert.equal(processPendingText.mock.callCount(), 2,
+    'a newly active exact route must immediately retry the durable text intent');
+  await service.close();
+});
+
 test('a committed read wakes the capability worker, and locking aborts its native delivery lease', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const setup = conversationFixture(t);

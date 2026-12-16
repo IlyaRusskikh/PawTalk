@@ -244,6 +244,10 @@ const outcomeNotices = {
 class InstalledClient {
   constructor(profile) { this.profile = profile; this.id = 0; this.pending = new Map(); this.stderr = ''; this.phase = 'startup'; }
   async start() {
+    this.port = undefined;
+    this.mainEndpoint = undefined;
+    this.stderr = '';
+    this.phase = 'startup';
     const env = friendsStockProbeEnv(process.env);
     delete env.ELECTRON_RUN_AS_NODE;
     delete env.PAWTALK_DEV_URL;
@@ -511,10 +515,18 @@ try {
   const message = 'Stock installed Relay E2E ' + Date.now().toString(36);
   const sent = await sender.call('sendFriendsConversation', receiver.identity.profileId, message, open.sendToken);
   assert.ok(['queued', 'recovered'].includes(sent.status), `installed send: ${JSON.stringify(sent)}`);
-  await eventually(() => sender.call('readFriendsDeliveryStatuses', receiver.identity.profileId, open.deliveryToken, [sent.messageId]),
-    reply => reply?.status === 'ready' && reply.items?.some(item => item.messageId === sent.messageId &&
-      ['relay-accepted', 'device-delivered', 'read'].includes(item.deliveryStatus)),
-  'installed text Relay publication', 60_000);
+  try {
+    await eventually(() => sender.call('readFriendsDeliveryStatuses', receiver.identity.profileId, open.deliveryToken, [sent.messageId]),
+      reply => reply?.status === 'ready' && reply.items?.some(item => item.messageId === sent.messageId &&
+        ['relay-accepted', 'device-delivered', 'read'].includes(item.deliveryStatus)),
+    'installed text Relay publication', 60_000);
+  } catch (error) {
+    const currentOpen = await sender.call('openFriendsConversation', receiver.identity.profileId).catch(() => null);
+    const diagnostics = currentOpen?.draftToken
+      ? await sender.call('readFriendsRelayDiagnostics', receiver.identity.profileId, currentOpen.draftToken)
+        .catch(diagnosticError => ({ status: 'unavailable', reason: diagnosticError.message })) : null;
+    throw new Error(`${error.message}; ${JSON.stringify({ diagnostics, senderPhase: sender.phase, receiverPhase: receiver.phase })}`);
+  }
   await eventually(() => receiver.call('openFriendsConversation', sender.identity.profileId), page =>
     page?.status === 'ready' && page.items?.some(item => item.text === message), 'received authenticated text', 90_000);
   await eventually(() => readRelayAckCount(sender.identity.profileId), count => count > acknowledgedBeforeText,
