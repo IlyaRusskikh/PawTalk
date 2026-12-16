@@ -333,7 +333,7 @@ jobs:
   windows-client:
     name: Windows Client and core (${{ matrix.runner }})
     needs: windows-server
-    if: ${{ !inputs.ear14_qa }}
+    if: ${{ !inputs.ear14_qa && (!inputs.component || inputs.component == 'all' || inputs.component == 'client') }}
     defaults: *windows-defaults
     strategy: *windows-strategy
     runs-on: ${{ matrix.runner }}
@@ -674,9 +674,14 @@ jobs:
           SERVER_RESULT: ${{ needs.windows-server.result }}
           CLIENT_RESULT: ${{ needs.windows-client.result }}
           MANAGER_RESULT: ${{ needs.windows-manager.result }}
+          CLIENT_REQUIRED: ${{ !inputs.component || inputs.component == 'all' || inputs.component == 'client' }}
         run: |
           test "$SERVER_RESULT" = success
-          test "$CLIENT_RESULT" = success
+          if [ "$CLIENT_REQUIRED" = true ]; then
+            test "$CLIENT_RESULT" = success
+          else
+            test "$CLIENT_RESULT" = skipped
+          fi
           test "$MANAGER_RESULT" = success
   ear14-installed:
     name: EAR-14 installed NSIS transition (unpublished QA fixtures)

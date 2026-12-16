@@ -193,7 +193,7 @@ test('stock Relay installed test uses a separate synthetic address from the rout
   assert.match(stockSource, /\$\{verb\} -InterfaceIndex[^\n]*-PolicyStore ActiveStore/u);
 });
 
-test('Windows Client and Manager run independently after Server packaging and gate both required checks', () => {
+test('Windows Client runs only when selected, while the Windows gate accepts its expected skip', () => {
   assert.equal(serverWindows.needs, undefined);
   for (const job of [clientWindows, managerWindows]) assert.equal(job.needs, 'windows-server');
   const gate = check.jobs.windows;
@@ -201,6 +201,15 @@ test('Windows Client and Manager run independently after Server packaging and ga
   assert.deepEqual(gate.strategy.matrix.runner, ['windows-2022', 'windows-2025']);
   assert.equal(gate.if, '${{ always() && !inputs.ear14_qa }}');
   for (const job of windowsJobs) assert.deepEqual(job.strategy.matrix.runner, gate.strategy.matrix.runner);
+  const requireChecks = gate.steps.find(step => step.name === 'Require all Windows jobs to pass');
+  for (const component of ['all', 'client', 'server', 'manager']) {
+    const required = component === 'all' || component === 'client';
+    assert.equal(Boolean(evaluate(clientWindows.if, component)), required, component);
+    assert.equal(Boolean(evaluate(requireChecks.env.CLIENT_REQUIRED, component)), required, component);
+  }
+  assert.match(clientWindows.if, /!inputs\.component/u); // PR and default dispatch verify all components.
+  assert.match(requireChecks.run, /test "\$CLIENT_RESULT" = success/u);
+  assert.match(requireChecks.run, /test "\$CLIENT_RESULT" = skipped/u);
 });
 
 for (const component of ['all', 'client', 'server', 'manager']) {
