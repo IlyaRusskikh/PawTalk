@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"sync/atomic"
 	"time"
 )
 
@@ -97,6 +98,22 @@ func (mailbox relayDeviceMailbox) produceAggregateRelayCheckpoint(ctx context.Co
 // The callback must honor its context and must not reenter the fenced writer.
 type confirmRelayCheckpointRelease func(context.Context, relayAggregateCheckpoint, func() error) error
 
+// Created only after the room effect fence and frozen broker are held. A
+// retained checkpoint callback may use this token while waiting for the
+// authenticated Host release; it cannot outlive that capture or cross runtimes.
+type relayCheckpointPauseToken struct {
+	binding relayHostBinding
+	active  atomic.Bool
+	current func() error
+}
+
+func (token *relayCheckpointPauseToken) require(binding relayHostBinding) error {
+	if token == nil || !token.active.Load() || binding != token.binding || token.current == nil {
+		return errRelayHostObservationDenied
+	}
+	return token.current()
+}
+
 // These results are internal to the qualified native checkpoint exchange.
 // Ambiguous errors still retire the broker, without producing a witness.
 var (
@@ -131,6 +148,13 @@ func (mailbox relayDeviceMailbox) captureAggregateRelayCheckpoint(ctx context.Co
 	}
 	defer release()
 	if observed.binding != request.Binding || observed.head != request.Head {
+		return zero, errRelayAggregateCheckpointInvalid
+	}
+	// The outer wire check can race a resume before this effect fence is held.
+	// Recheck the actual intake mode under the same fence that blocks resume
+	// throughout a retained checkpoint. The installed Compose path requires
+	// intake control; legacy direct capture fixtures have no such control.
+	if confirmRelease != nil && gate.intakeControl != nil && gate.pausedIngress != gate.intakeControl {
 		return zero, errRelayAggregateCheckpointInvalid
 	}
 	var frozen relayFrozenBrokerCheckpoint
@@ -221,7 +245,8 @@ func (mailbox relayDeviceMailbox) captureAggregateRelayCheckpoint(ctx context.Co
 	}
 	checkpoint.MAC = hex.EncodeToString(proof)
 	if confirmRelease != nil {
-		requireCurrent := func() error {
+		pause := &relayCheckpointPauseToken{binding: observed.binding}
+		pause.current = func() error {
 			if held.Err() != nil || !gate.runtime.matchesHostObservation(gate.project, observed.head, observed) {
 				return errRelayHostObservationDenied
 			}
@@ -230,6 +255,9 @@ func (mailbox relayDeviceMailbox) captureAggregateRelayCheckpoint(ctx context.Co
 			}
 			return held.Err()
 		}
+		pause.active.Store(true)
+		defer pause.active.Store(false)
+		requireCurrent := func() error { return pause.require(request.Binding) }
 		if err := requireCurrent(); err != nil {
 			return zero, err
 		}

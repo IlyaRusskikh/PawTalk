@@ -16,9 +16,10 @@ func linuxCandidateTestInputs() linuxStandaloneCapacityCandidateInputs {
 		admission: relaypolicy.AdmissionPolicy{Capacity: relaypolicy.Capacity{TotalProfiles: 50, ReservedMembers: 50},
 			Grants: relaypolicy.GrantLimits{ActivePerProfile: 1, ActivePerIssuer: 50,
 				StoredRecords: 500, MaxLifetime: 30 * 24 * time.Hour}},
-		maxConnections: 25, maxInFlight: 8, maxAttachmentBytes: 2_000_000_000,
+		maxConnections: 25, maxInFlight: 8, maxFileBytes: 100_000_000,
+		maxAttachmentBytes: 2_000_000_000,
 		checkpoint: relayCheckpointWirePolicy{stateBinding: strings.Repeat("c", 64),
-			maxAttachments: 8, maxBrokerBytes: 256 << 20,
+			maxAttachments: 8, maxBrokerBytes: 256 << 20, retainUntilRelease: true,
 			requirePaused: func(relayHostBinding) error { return nil }},
 		pressure: relayPressurePolicy{cpuHigh: 80, cpuLow: 60, memoryHigh: 80, memoryLow: 60,
 			diskLow: 64 << 20, diskHigh: 128 << 20, interval: time.Second,
@@ -59,7 +60,8 @@ func TestLinuxStandaloneCapacityCandidateKeepsPhysicalBudgetSeparate(t *testing.
 	}
 	if policy.attachments.limits.MaxReservations != in.checkpoint.maxAttachments ||
 		policy.attachments.limits.MaxRetainedReservations != in.checkpoint.maxAttachments ||
-		policy.attachments.limits.MaxReservedBytes != in.maxAttachmentBytes {
+		policy.attachments.limits.MaxReservedBytes != in.maxAttachmentBytes ||
+		policy.attachments.limits.MaxAttachmentBytes != in.maxFileBytes {
 		t.Fatal("attachment item count and byte ceiling diverged from checkpoint")
 	}
 	budget, err := linuxStandaloneCandidateBrokerBudget(in.scope)
@@ -99,6 +101,8 @@ func TestLinuxStandaloneCapacityCandidateRejectsMissingInstalledPrerequisites(t 
 		{"external admission", func(in *linuxStandaloneCapacityCandidateInputs) { in.admission.Capacity.ReservedMembers = 49 }},
 		{"no connection bound", func(in *linuxStandaloneCapacityCandidateInputs) { in.maxConnections = 0 }},
 		{"no attachment bound", func(in *linuxStandaloneCapacityCandidateInputs) { in.maxAttachmentBytes = 0 }},
+		{"file exceeds aggregate", func(in *linuxStandaloneCapacityCandidateInputs) { in.maxFileBytes = in.maxAttachmentBytes + 1 }},
+		{"checkpoint may resume early", func(in *linuxStandaloneCapacityCandidateInputs) { in.checkpoint.retainUntilRelease = false }},
 		{"no friend requests", func(in *linuxStandaloneCapacityCandidateInputs) { in.friendRequest = nil }},
 		{"no consent", func(in *linuxStandaloneCapacityCandidateInputs) { in.directConsent = nil }},
 		{"no enrollment", func(in *linuxStandaloneCapacityCandidateInputs) { in.enrollment = nil }},

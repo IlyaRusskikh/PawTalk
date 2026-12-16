@@ -10,6 +10,7 @@ import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
+from contextlib import nullcontext
 from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
@@ -30,6 +31,44 @@ from pawtalk_manager.relay_checkpoint_operator import (
 @unittest.skipUnless(sys.platform == 'linux' and os.geteuid() == 0 and os.getegid() == 0,
                      'Requires a private Linux root fixture')
 class LinuxRelayCheckpointOperatorTest(unittest.TestCase):
+    def test_capture_requires_authenticated_pause_and_current_head(self):
+        with tempfile.TemporaryDirectory() as runtime:
+            root = Path(runtime)
+            controller = SimpleNamespace(relay_recovery=SimpleNamespace(lock_file=root / 'host.lock'))
+            operator = RelayCheckpointOperator(controller, root)
+            binding = {'project': 'pawtalk-012345abcdef', 'relayId': 'a' * 64,
+                       'generation': 'b' * 64, 'runtimeId': 'c' * 32}
+            head = {'revision': 7, 'operation': 'd' * 64, 'digest': 'e' * 64}
+            process = SimpleNamespace(require_live=lambda: None)
+            cancelled = Event()
+            listener = lambda: nullcontext(object())
+            with patch.object(operator, '_observe', return_value=None) as pause, patch(
+                    'pawtalk_manager.relay_checkpoint_operator.export_relay_process_recovery_pair') as export:
+                self.assertEqual(operator._capture(listener, listener, process, binding, b'key', 'f' * 64,
+                                                   cancelled), {'status': 'not-ready'})
+                pause.assert_called_once()
+                export.assert_not_called()
+            with (patch.object(operator, '_observe', return_value={'mode': 'paused-ingress'}),
+                  patch.object(operator, '_current_observation_head_locked', side_effect=[head, head]),
+                  patch('pawtalk_manager.relay_checkpoint_operator.export_relay_process_recovery_pair') as export):
+                def capture(*args, **kwargs):
+                    request = SimpleNamespace(binding=tuple(binding[key] for key in (
+                        'project', 'relayId', 'generation', 'runtimeId')),
+                        head=(head['revision'], head['operation'], head['digest']), state_binding='f' * 64)
+                    kwargs['require_paused'](request)
+                    return root / ('relay-room-' + '1' * 32) / 'checkpoint'
+                export.side_effect = capture
+                self.assertEqual(operator._capture(listener, listener, process, binding, b'key', 'f' * 64,
+                                                   cancelled)['status'], 'published')
+                export.assert_called_once()
+            changed = head | {'revision': head['revision'] + 1}
+            with (patch.object(operator, '_observe', return_value={'mode': 'paused-ingress'}),
+                  patch.object(operator, '_current_observation_head_locked', side_effect=[head, changed]),
+                  patch('pawtalk_manager.relay_checkpoint_operator.export_relay_process_recovery_pair') as export):
+                export.side_effect = capture
+                self.assertEqual(operator._capture(listener, listener, process, binding, b'key', 'f' * 64,
+                                                   cancelled), {'status': 'unconfirmed'})
+
     def test_empty_capacity_init_uses_only_exact_root_supervisor(self):
         with tempfile.TemporaryDirectory() as runtime:
             root = Path(runtime)

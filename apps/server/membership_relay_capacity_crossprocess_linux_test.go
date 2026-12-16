@@ -168,17 +168,20 @@ func TestRelayCapacityFirstBootstrapAcrossHostProcess(t *testing.T) {
 	if err := driver.bootstrapInitial(ctx); err == nil {
 		t.Fatal("same Host bootstrap rewrote first S/C")
 	}
-	if err := driver.step(ctx); err == nil || lifecycle.active != nil {
-		t.Fatal("OPEN_INTENT proof opened Relay before independent Host confirmation")
-	}
-	if _, err := fmt.Fprintln(stdin, "CONFIRM"); err != nil {
+	if _, err := fmt.Fprintln(stdin, "PHASE"); err != nil {
 		t.Fatal(err)
 	}
-	if line := readHostLine(); line != "CONFIRMED" {
-		t.Fatalf("Host did not confirm real Go SQLite S/C: %q; %s", line, stderr.String())
+	if line := readHostLine(); line != "OPEN_INTENT" {
+		t.Fatalf("first S/C unexpectedly confirmed Host OPEN: %q; %s", line, stderr.String())
 	}
 	if err := driver.step(ctx); err != nil {
-		t.Fatalf("confirmed Host proof did not open Relay: %v; %s", err, stderr.String())
+		t.Fatalf("fresh Host proof did not confirm and open Relay: %v; %s", err, stderr.String())
+	}
+	if _, err := fmt.Fprintln(stdin, "PHASE"); err != nil {
+		t.Fatal(err)
+	}
+	if line := readHostLine(); line != "OPEN_CONFIRMED" {
+		t.Fatalf("Relay opened without durable Host confirmation: %q; %s", line, stderr.String())
 	}
 	after, err := store.readRelayCapacityProjection(ctx)
 	if err != nil || !bytes.Equal(committed.projection, after.projection) ||

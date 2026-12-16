@@ -66,7 +66,7 @@ jobs:
       - run: node tooling/ci/check-website.mjs
       - run: >-
           node --test tests/infrastructure/agent-infrastructure.test.mjs tests/release/release-catalog.test.mjs tests/infrastructure/ci-scope.test.mjs
-          tests/release/release-routing.test.mjs tests/release/release-metadata.test.mjs tests/release/release-candidate.test.mjs tests/release/release-notes.test.mjs tests/release/candidate-origin.test.mjs
+          tests/release/release-routing.test.mjs tests/release/release-metadata.test.mjs tests/release/release-candidate.test.mjs tests/release/release-notes.test.mjs tests/release/candidate-origin.test.mjs tests/release/relay-qualification.test.mjs
       - name: Verify prepared OCI digest through isolated local registry
         run: node tooling/ci/release-image-smoke.mjs
       - name: Lint all GitHub Actions workflows

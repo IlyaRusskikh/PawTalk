@@ -636,7 +636,8 @@ class RelayCheckpointOperator:
                             continue
                         if cancellation.is_set():
                             return
-                        result = self._capture(checkpoint_listener, process, binding, secret, state_binding, cancellation)
+                        result = self._capture(checkpoint_listener, status_listener, process, binding, secret,
+                                               state_binding, cancellation)
                         try:
                             channel.sendall(json.dumps(result).encode('ascii'))
                         except OSError:
@@ -718,15 +719,21 @@ class RelayCheckpointOperator:
             return False
         return True
 
-    def _capture(self, checkpoint_listener, process, binding, secret, state_binding, cancellation):
+    def _capture(self, checkpoint_listener, status_listener, process, binding, secret, state_binding, cancellation):
         controller = self.controller
         deadline = time.monotonic() + _TIMEOUT
+        # A checkpoint is offered only after the authenticated current runtime
+        # has durably entered paused ingress. This supervisor serializes intake
+        # commands with capture until the retained Server effect fence releases.
+        if status_listener is None or cancellation.is_set():
+            return {'status': 'not-ready'}
+        pause = self._observe(status_listener, process, binding, secret, state_binding, cancellation,
+                              intake_action='pause')
+        if pause is None or pause.get('mode') != 'paused-ingress' or cancellation.is_set():
+            return {'status': 'not-ready'}
         try:
             with lock(controller.relay_recovery.lock_file, timeout=5):
-                _, authority = controller._qualified_relay_authority_locked(relay_id=binding['relayId'])
-                if authority['generation'] != binding['generation'] or authority.get('genesisAvailable') is True:
-                    raise ValueError('Relay checkpoint authority is not current')
-                head = authority['committed']
+                head = self._current_observation_head_locked(process, binding, state_binding)
             process.require_live()
         except (OSError, ValueError):
             return {'status': 'not-ready'}
@@ -738,6 +745,9 @@ class RelayCheckpointOperator:
                     or request.state_binding != state_binding):
                 raise ValueError('Relay checkpoint lost its exact supervised launch')
             process.require_live()
+            with lock(controller.relay_recovery.lock_file, timeout=5):
+                if self._current_observation_head_locked(process, binding, state_binding) != head:
+                    raise ValueError('Relay checkpoint authority changed after intake pause')
 
         try:
             with checkpoint_listener() as listener:

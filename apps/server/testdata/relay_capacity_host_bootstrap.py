@@ -99,9 +99,8 @@ def main():
         opened = result['opened']
         print(json.dumps(opened, sort_keys=True, separators=(',', ':')), flush=True)
         for line in sys.stdin:
-            if line.strip() == 'CONFIRM':
-                fixture.coordinator.confirm_open(opened)  # Reads actual committed Go S/C.
-                print('CONFIRMED', flush=True)
+            if line.strip() == 'PHASE':
+                print(fixture.commands.read()[-1]['phase'], flush=True)
             elif line.strip() == 'STOP':
                 break
             else:

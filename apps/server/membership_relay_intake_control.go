@@ -33,6 +33,9 @@ func (gate *relayAuthorityGate) loadRelayIntakeMode(ctx context.Context) error {
 		if err != nil || gate.intakeControl == nil || (mode != relayIntakeRunning && mode != relayIntakePaused) {
 			return errRelayHostObservationDenied
 		}
+		// Called once during standalone startup, before the gate is exposed.
+		// Keep the fence-owned policy pointer consistent with the durable mode.
+		gate.pausedIngress = nil
 		if mode == relayIntakePaused {
 			gate.pausedIngress = gate.intakeControl
 		}

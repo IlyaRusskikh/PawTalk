@@ -36,6 +36,7 @@ type linuxStandaloneCapacityCandidateInputs struct {
 	admission          relaypolicy.AdmissionPolicy
 	maxConnections     int
 	maxInFlight        int
+	maxFileBytes       int64
 	maxAttachmentBytes int64
 	friendRequest      *relayFriendRequestPolicy
 	signalPreKeys      *relaySignalPreKeyPolicy
@@ -61,9 +62,11 @@ func newLinuxStandaloneCapacityCandidate(in linuxStandaloneCapacityCandidateInpu
 		in.admission.Capacity.TotalProfiles > relayStartupMaxAuthorityRows ||
 		in.maxConnections <= 0 || in.maxConnections > relayStartupMaxAuthorityRows ||
 		in.maxInFlight <= 0 || in.maxInFlight > 4096 ||
+		in.maxFileBytes <= 0 || in.maxFileBytes > in.maxAttachmentBytes ||
 		in.maxAttachmentBytes <= 0 || in.maxAttachmentBytes > 2<<30 ||
 		in.checkpoint.requirePaused == nil ||
 		!validHexID(in.checkpoint.stateBinding, 64) || in.checkpoint.maxAttachments < 2 ||
+		!in.checkpoint.retainUntilRelease || in.checkpoint.terminalOnly ||
 		in.checkpoint.maxBrokerBytes < budget.MaxBytes || in.checkpoint.maxBrokerBytes > relayHostSafeInteger ||
 		in.friendRequest == nil || in.friendRequest.issuance == nil || !in.friendRequest.resolutions ||
 		in.signalPreKeys == nil || in.directConsent == nil || in.rosterPublication == nil ||
@@ -90,7 +93,7 @@ func newLinuxStandaloneCapacityCandidate(in linuxStandaloneCapacityCandidateInpu
 		enrollment:     in.enrollment,
 		operatorAccess: &in.admission,
 		attachments: &standaloneRelayAttachmentPolicy{limits: relaypolicy.AttachmentLimits{
-			MaxAttachmentBytes: in.maxAttachmentBytes, MaxReservedBytes: in.maxAttachmentBytes,
+			MaxAttachmentBytes: in.maxFileBytes, MaxReservedBytes: in.maxAttachmentBytes,
 			MaxReservations: in.checkpoint.maxAttachments, MaxRetainedReservations: in.checkpoint.maxAttachments,
 			MaxSenderReservedBytes: in.maxAttachmentBytes, MaxSenderReservations: in.checkpoint.maxAttachments,
 			MaxSenderRetained: in.checkpoint.maxAttachments, MaxTTL: relayMaximumRetention}},

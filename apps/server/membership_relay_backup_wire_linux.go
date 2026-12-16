@@ -54,6 +54,27 @@ func startStandaloneRelayCheckpoint(ctx context.Context, mailbox relayDeviceMail
 	if err != nil {
 		return nil, err
 	}
+	// The configured callback qualifies the Host pause token. Check live intake
+	// under its effect fence before offering a checkpoint. Capture checks it
+	// again after acquiring the same fence, closing the resume race.
+	qualifiedPause := policy.requirePaused
+	policy.requirePaused = func(binding relayHostBinding) error {
+		gate := mailbox.gate
+		if gate.intakeControl == nil || binding != gate.runtime.hostBinding(gate.project) ||
+			qualifiedPause(binding) != nil {
+			return errRelayCheckpointWireDenied
+		}
+		fence := gate.runtime.store.relayEffectFence()
+		if !fence.TryLock() {
+			return errRelayCheckpointWireDenied
+		}
+		paused := gate.pausedIngress == gate.intakeControl
+		fence.Unlock()
+		if !paused {
+			return errRelayCheckpointWireDenied
+		}
+		return nil
+	}
 	dir, err := openRelayComposeHostDirectory(relayComposeAuthorityDirectory)
 	if err != nil {
 		return nil, errRelayCheckpointWireDenied
