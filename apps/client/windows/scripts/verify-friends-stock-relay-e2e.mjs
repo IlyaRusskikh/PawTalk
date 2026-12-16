@@ -515,6 +515,19 @@ try {
   const message = 'Stock installed Relay E2E ' + Date.now().toString(36);
   const sent = await sender.call('sendFriendsConversation', receiver.identity.profileId, message, open.sendToken);
   assert.ok(['queued', 'recovered'].includes(sent.status), `installed send: ${JSON.stringify(sent)}`);
+  let deliveryToken = open.deliveryToken;
+  async function readCurrentDeliveryStatus() {
+    let reply = await sender.call('readFriendsDeliveryStatuses', receiver.identity.profileId, deliveryToken, [sent.messageId]);
+    if (reply?.status !== 'invalid-request') return reply;
+    // Bringing the other installed window forward can make the renderer
+    // resume its conversation and replace this short-lived read token.
+    const current = await sender.call('openFriendsConversation', receiver.identity.profileId);
+    assert.equal(current.status, 'ready', `reopen installed delivery scope: ${JSON.stringify(current)}`);
+    assert.ok(current.deliveryToken, 'reopened installed conversation has no delivery token');
+    deliveryToken = current.deliveryToken;
+    reply = await sender.call('readFriendsDeliveryStatuses', receiver.identity.profileId, deliveryToken, [sent.messageId]);
+    return reply;
+  }
   try {
     let nextReceiverWake = 0;
     await eventually(async () => {
@@ -527,23 +540,28 @@ try {
         await new Promise(resolve => setTimeout(resolve, 5_000));
         nextReceiverWake = Date.now() + 12_000;
       }
-      return sender.call('readFriendsDeliveryStatuses', receiver.identity.profileId, open.deliveryToken, [sent.messageId]);
+      return readCurrentDeliveryStatus();
     },
       reply => reply?.status === 'ready' && reply.items?.some(item => item.messageId === sent.messageId &&
         ['relay-accepted', 'device-delivered', 'read'].includes(item.deliveryStatus)),
     'installed text Relay publication', 120_000);
   } catch (error) {
     const currentOpen = await sender.call('openFriendsConversation', receiver.identity.profileId).catch(() => null);
+    const latestStatus = currentOpen?.deliveryToken
+      ? await sender.call('readFriendsDeliveryStatuses', receiver.identity.profileId,
+        currentOpen.deliveryToken, [sent.messageId]).catch(() => null) : null;
+    const relayAckCount = await readRelayAckCount(sender.identity.profileId).catch(() => null);
     const diagnostics = currentOpen?.draftToken
       ? await sender.call('readFriendsRelayDiagnostics', receiver.identity.profileId, currentOpen.draftToken)
         .catch(diagnosticError => ({ status: 'unavailable', reason: diagnosticError.message })) : null;
-    throw new Error(`${error.message}; ${JSON.stringify({ diagnostics, senderPhase: sender.phase, receiverPhase: receiver.phase })}`);
+    throw new Error(`${error.message}; ${JSON.stringify({ latestStatus, relayAckCount, diagnostics,
+      senderPhase: sender.phase, receiverPhase: receiver.phase })}`);
   }
   await eventually(() => receiver.call('openFriendsConversation', sender.identity.profileId), page =>
     page?.status === 'ready' && page.items?.some(item => item.text === message), 'received authenticated text', 90_000);
   await eventually(() => readRelayAckCount(sender.identity.profileId), count => count > acknowledgedBeforeText,
     'installed text transport acknowledgement', 60_000);
-  await eventually(() => sender.call('readFriendsDeliveryStatuses', receiver.identity.profileId, open.deliveryToken, [sent.messageId]),
+  await eventually(readCurrentDeliveryStatus,
     reply => reply?.status === 'ready' && reply.items?.some(item => item.messageId === sent.messageId &&
       ['device-delivered', 'read'].includes(item.deliveryStatus)),
   'authenticated device receipt', 90_000);
