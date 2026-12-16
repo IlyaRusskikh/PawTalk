@@ -1158,6 +1158,7 @@ class Runtime:
                                         checkpoint_state_binding, checkpoint_binding, runtime_binding, capacity)
             container_id, pid, _ = epoch
             process = RelayRuntimeProcess(pid)
+            process.compose_epoch = epoch
             try:
                 process.require_live()
                 _require_relay_compose_process(pid, container_id)

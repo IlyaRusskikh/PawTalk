@@ -40,10 +40,10 @@ class RestartClosedBarrierTest(unittest.TestCase):
             'relayGeneration': self.open['relayGeneration'], 'capacityRevision': '1',
             'policyDigest': self.open['policyDigest'], 'capacityHeadDigest': 'f' * 64})
 
-    def append(self, phase, command, revision='0', digest=ZERO_DIGEST):
+    def append(self, phase, command, revision='0', digest=ZERO_DIGEST, epoch=None):
         with lock(self.control / 'operation.lock', timeout=5):
             return self.journal.append_locked(phase, command, revision, digest,
-                verified_server_c=lambda *_: True)
+                verified_server_c=lambda *_: True, runtime_epoch=epoch)
 
     def old_open(self, confirmed):
         self.append('DRAIN_INTENT', self.drain)
@@ -51,7 +51,8 @@ class RestartClosedBarrierTest(unittest.TestCase):
         self.append('POLICY_COMMITTED', self.drain)
         self.append('OPEN_INTENT', self.open)
         if confirmed:
-            self.append('OPEN_CONFIRMED', self.open, '2', command_digest(self.open))
+            self.append('OPEN_CONFIRMED', self.open, '2', command_digest(self.open),
+                        epoch=('1' * 64, 1234, '2026-12-17T12:34:56.123456789Z'))
 
     def barrier(self, revision, digest, s_digest, **predicates):
         callbacks = {'verified_old_runtime_closed': lambda _: True,
@@ -74,6 +75,7 @@ class RestartClosedBarrierTest(unittest.TestCase):
         self.assertEqual(barrier['phase'], 'RESTART_CLOSED')
         self.assertEqual(barrier['restartFHead'], self.f['digest'])
         self.assertEqual(barrier['restartRuntimeInstanceID'], self.new_runtime)
+        self.assertEqual(self.journal.read()[-2]['containerPID'], '1234')
         self.assertEqual(self.barrier('2', c_digest, self.s_digest), barrier)
         reopened = CapacityCommandJournal(self.control, self.journal.project, self.identity)
         self.assertEqual(len(reopened.read()), 6)
@@ -121,6 +123,16 @@ class RestartClosedBarrierTest(unittest.TestCase):
         with self.assertRaises(CapacityUnavailable):
             self.barrier('2', c_digest, self.s_digest)
         self.assertEqual(self.journal.path.read_bytes(), original)
+
+    def test_confirmed_open_rejects_malformed_container_epoch(self):
+        self.old_open(False)
+        original = self.journal.path.read_bytes()
+        for epoch in (('1' * 64, 1234, 'not-a-time'),
+                      ('1' * 64, 0, '2026-12-17T12:34:56Z'),
+                      ('x' * 64, 1234, '2026-12-17T12:34:56Z')):
+            with self.subTest(epoch=epoch), self.assertRaises((CapacityQuarantined, ValueError)):
+                self.append('OPEN_CONFIRMED', self.open, '2', command_digest(self.open), epoch=epoch)
+            self.assertEqual(self.journal.path.read_bytes(), original)
 
 
 if __name__ == '__main__':

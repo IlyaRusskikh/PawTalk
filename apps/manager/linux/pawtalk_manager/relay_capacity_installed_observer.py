@@ -137,6 +137,10 @@ def installed_closed_observer_factory(control_root):
                     state['status'] == 'ready' and len(anchor_records) != state['revision']) or (
                     state['status'] not in ('empty', 'ready')):
                 raise CapacityUnavailable('Installed capacity journals are not reconciled')
+            runtime_epoch = getattr(process, 'compose_epoch', None)
+            if (type(runtime_epoch) is not tuple or len(runtime_epoch) != 3 or
+                    runtime_epoch[1] != peer[0]):
+                raise CapacityUnavailable('Exact installed Server process epoch is unavailable')
 
             def authorize_open(command):
                 if (command.get('relayID') != binding['relayId'] or
@@ -201,7 +205,7 @@ def installed_closed_observer_factory(control_root):
                 identity.record['project'], peer, identity, commands,
                 lambda command, candidate_peer: current_runtime(command['runtimeInstanceID'],
                     command['sessionNonce'], candidate_peer), live_f, server_c, server_s,
-                pinned_budgets)
+                pinned_budgets, runtime_epoch=runtime_epoch)
             wire.proof_provider = wire.installed_coordinator.proof_provider
             wire.operator_plan_provider = wire.installed_coordinator.operator_plan_provider
         return wire

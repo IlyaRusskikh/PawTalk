@@ -472,6 +472,8 @@ def ear24_v3_closed(c, client_file, source, *, open_v2=False):
                 from manager_relay_capacity_operator_plan_test import (LIMITS as SAMPLE_LIMITS,
                     BUDGETS as SAMPLE_BUDGETS, plan as sample_plan)
                 from pawtalk_manager.relay_capacity_records import canonical_bytes
+                from pawtalk_manager.relay_capacity_store import CapacityUnavailable
+                from pawtalk_manager.relay_capacity_wire import neutral_runtime_ids
                 from pawtalk_manager.relay_operator_launch_plan import stage_plan
                 from pawtalk_manager.relay_checkpoint_operator import (
                     observe_relay_checkpoint_operator, request_relay_capacity_first_policy)
@@ -498,6 +500,22 @@ def ear24_v3_closed(c, client_file, source, *, open_v2=False):
 
                 def first_policy(_operator, current):
                     exact = observe_relay_checkpoint_operator(Path(runtime_root), os.getpid())
+                    # The ordinary Server reports its first pinned F/S/C
+                    # asynchronously. Wait for this exact process observation
+                    # before asking the Host to commit the operator policy.
+                    runtime_id, session_id = neutral_runtime_ids(
+                        observed_owner['binding'], observed_owner['key'])
+                    deadline = time.monotonic() + 30
+                    while time.monotonic() < deadline:
+                        try:
+                            if observed_owner['wire'].observation_cache.snapshot(
+                                    runtime_id, session_id, observed_owner['peer']) is not None:
+                                break
+                        except CapacityUnavailable:
+                            # The independent Host witness may be one commit
+                            # ahead of its floor during an in-flight F change.
+                            pass
+                        time.sleep(0.2)
                     request = {'runtimeId': exact, 'relayId': relay_id, 'generation': generation,
                         'limits': selection['limits'], 'operatorPlan': selection['operatorPlan'],
                         'schemaVersion': '2', 'operationId': os.urandom(32).hex(),
@@ -511,9 +529,26 @@ def ear24_v3_closed(c, client_file, source, *, open_v2=False):
                     if result != {'status': 'intent-published'}:
                         phases = [entry['phase'] for entry in CapacityCommandJournal(
                             c.directory, installed['project'], identity).read()]
+                        wire = observed_owner.get('wire')
+                        owner_state = None
+                        if wire is not None:
+                            runtime_id, session_id = neutral_runtime_ids(
+                                observed_owner['binding'], observed_owner['key'])
+                            try:
+                                observed = wire.observation_cache.snapshot(
+                                    runtime_id, session_id, observed_owner['peer']) is not None
+                            except CapacityUnavailable:
+                                observed = False
+                            owner_state = {'coordinator': hasattr(wire, 'installed_coordinator'),
+                                           'observation': observed}
+                        relay_logs = subprocess.run(['docker', 'logs', current['Id']],
+                            capture_output=True, timeout=10)
+                        relay_output = (relay_logs.stdout + relay_logs.stderr).decode(errors='replace')
+                        relay_lines = [line for line in relay_output.splitlines() if 'DM Relay' in line]
                         raise AssertionError('First capacity intent was not published: '
                             f'result={result!r}, Host status={store.read()["status"]!r}, '
-                            f'command phases={phases!r}')
+                            f'command phases={phases!r}, owner={owner_state!r}, '
+                            f'Relay lines={relay_lines[-15:]!r}')
                     deadline = time.monotonic() + 90
                     while time.monotonic() < deadline:
                         try:
@@ -522,7 +557,6 @@ def ear24_v3_closed(c, client_file, source, *, open_v2=False):
                         except (AssertionError, OSError, TimeoutError):
                             time.sleep(0.25)
                     else:
-                        from pawtalk_manager.relay_capacity_wire import neutral_runtime_ids
                         wire = observed_owner['wire']
                         runtime_id, session_id = neutral_runtime_ids(
                             observed_owner['binding'], observed_owner['key'])

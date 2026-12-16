@@ -2,6 +2,7 @@
 
 import os
 from pathlib import Path
+import re
 import secrets
 
 from .platforms import sync_directory
@@ -23,6 +24,7 @@ COMMAND_FIELDS = {'schemaVersion', 'project', 'hostAuthorityID', 'authorityEpoch
 RESTART_FIELDS = COMMAND_FIELDS | {'restartRuntimeInstanceID', 'restartSessionNonce',
                                    'restartFRevision', 'restartFOperation', 'restartFHead',
                                    'restartServerSDigest'}
+OPEN_EPOCH_FIELDS = COMMAND_FIELDS | {'containerID', 'containerPID', 'containerStartedAt'}
 PHASES = ('DRAIN_INTENT', 'DRAINED', 'POLICY_COMMITTED', 'OPEN_INTENT', 'OPEN_CONFIRMED',
           'RESTART_CLOSED')
 
@@ -53,12 +55,22 @@ def restart_server_s_digest(projection):
 def _validate_record(record, project, identity, previous):
     if type(record) is not dict:
         raise CapacityQuarantined('Invalid Host command journal record')
-    if (record.keys() !=
-            (RESTART_FIELDS if record.get('phase') == 'RESTART_CLOSED' else COMMAND_FIELDS)
-            or record['schemaVersion'] != ('2' if record['phase'] == 'RESTART_CLOSED' else '1')
+    fields = (RESTART_FIELDS if record.get('phase') == 'RESTART_CLOSED' else
+              OPEN_EPOCH_FIELDS if record.get('phase') == 'OPEN_CONFIRMED' and
+              record.get('schemaVersion') == '2' else COMMAND_FIELDS)
+    schemas = (('2',) if record.get('phase') == 'RESTART_CLOSED' else
+               ('1', '2') if record.get('phase') == 'OPEN_CONFIRMED' else ('1',))
+    if (record.keys() != fields or record.get('schemaVersion') not in schemas
             or record['project'] != project or record['phase'] not in PHASES
             or record['previousRecordDigest'] != previous):
         raise CapacityQuarantined('Invalid Host command journal record')
+    if record['phase'] == 'OPEN_CONFIRMED' and record['schemaVersion'] == '2':
+        hex_id(record['containerID'])
+        decimal(record['containerPID'], positive=True)
+        if (type(record['containerStartedAt']) is not str or
+                re.fullmatch(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z',
+                             record['containerStartedAt']) is None):
+            raise CapacityQuarantined('Invalid confirmed Server container epoch')
     for field in ('hostAuthorityID', 'authorityEpoch'):
         if record[field] != identity[field]:
             raise CapacityQuarantined('Host command identity changed')
@@ -142,7 +154,7 @@ class CapacityCommandJournal:
             return self._records_locked()
 
     def append_locked(self, phase, command, observed_server_revision, observed_server_digest,
-                      *, verified_server_c=None):
+                      *, verified_server_c=None, runtime_epoch=None):
         """Append exact transition while caller holds operation.lock.
 
         A fresh pinned Server S/C observation is mandatory for DRAIN_INTENT
@@ -151,6 +163,8 @@ class CapacityCommandJournal:
         command_bytes(command)
         if phase not in PHASES or phase == 'RESTART_CLOSED':
             raise CapacityRecordError('Unknown Host command phase')
+        if runtime_epoch is not None and phase != 'OPEN_CONFIRMED':
+            raise CapacityRecordError('Container epoch belongs to confirmed OPEN only')
         decimal(str(observed_server_revision))
         hex_id(observed_server_digest, allow_zero=True)
         records = self._records_locked()
@@ -166,6 +180,12 @@ class CapacityCommandJournal:
                   'previousRecordDigest': previous,
                   'observedServerRevision': str(observed_server_revision),
                   'observedServerDigest': observed_server_digest}
+        if runtime_epoch is not None:
+            if type(runtime_epoch) is not tuple or len(runtime_epoch) != 3:
+                raise CapacityRecordError('Invalid confirmed Server container epoch')
+            container_id, pid, started_at = runtime_epoch
+            record.update(schemaVersion='2', containerID=container_id,
+                          containerPID=str(pid), containerStartedAt=started_at)
         record['recordDigest'] = record_digest(record)
         # Validate the complete candidate chain before any durable append.
         _validate_record(record, self.project, self.identity, previous)

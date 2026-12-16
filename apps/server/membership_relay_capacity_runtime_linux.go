@@ -180,6 +180,7 @@ func startStandaloneRelayCapacityObservationWithPolicy(ctx context.Context, stor
 		scope := relaypolicy.FriendCodeScope{RelayID: binding.RelayID, GenerationID: binding.Generation}
 		available := false
 		budgetsPinned := false
+		reportedUnavailable := false
 		for {
 			if watchCtx.Err() != nil {
 				return
@@ -212,6 +213,12 @@ func startStandaloneRelayCapacityObservationWithPolicy(ctx context.Context, stor
 			}
 			if err != nil && available && watchCtx.Err() == nil {
 				log.Print("DM Relay capacity observation lost; Relay remains closed.")
+			}
+			if err != nil && !reportedUnavailable && watchCtx.Err() == nil {
+				log.Printf("DM Relay capacity observation unavailable: %v; Community remains active.", err)
+				reportedUnavailable = true
+			} else if err == nil {
+				reportedUnavailable = false
 			}
 			available = err == nil
 			interval := relayCapacityObservationInterval

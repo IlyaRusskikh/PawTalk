@@ -226,6 +226,7 @@ class InstalledCapacityIdentityTest(unittest.TestCase):
 
         class Process:
             peer = (1234, 65532, 65532)
+            compose_epoch = ('1' * 64, 1234, '2026-12-17T12:34:56.123456789Z')
             def require_live(self):
                 return None
 
@@ -233,6 +234,18 @@ class InstalledCapacityIdentityTest(unittest.TestCase):
         self.assertIsNotNone(wire.installed_coordinator)
         self.assertIs(wire.installed_coordinator.wire, wire)
         self.assertIsNotNone(wire.proof_provider)
+        class NoEpochProcess:
+            peer = Process.peer
+            def require_live(self):
+                return None
+        no_epoch = installed_closed_observer_factory(self.control)(
+            NoEpochProcess(), binding, key, runtime_id, session)
+        self.assertFalse(hasattr(no_epoch, 'installed_coordinator'))
+        class ForeignEpochProcess(NoEpochProcess):
+            compose_epoch = ('1' * 64, 4321, '2026-12-17T12:34:56.123456789Z')
+        foreign_epoch = installed_closed_observer_factory(self.control)(
+            ForeignEpochProcess(), binding, key, runtime_id, session)
+        self.assertFalse(hasattr(foreign_epoch, 'installed_coordinator'))
         self.assertFalse(wire.authorize_open({
             'runtimeInstanceID': runtime_id, 'sessionNonce': session,
             'hostAuthorityHead': F['digest'], 'policyDigest': '9' * 64,

@@ -25,7 +25,7 @@ class CapacityCoordinator:
 
     def __init__(self, floor, store, anchors, wire, project, peer, identity, commands,
                  current_runtime, verified_live_server_f, verified_server_c, verified_server_s,
-                 observed_broker_budgets):
+                 observed_broker_budgets, runtime_epoch=None):
         if (not isinstance(floor, RelayRecoveryAuthority) or not isinstance(store, CapacityStore)
                 or not isinstance(anchors, CapacityAnchorJournal)
                 or not isinstance(wire, NeutralCapacityWire) or floor.directory != store.control_root
@@ -50,6 +50,7 @@ class CapacityCoordinator:
         self.verified_server_c = verified_server_c
         self.verified_server_s = verified_server_s
         self.observed_broker_budgets = observed_broker_budgets
+        self.runtime_epoch = runtime_epoch
 
     def _identity_locked(self):
         identity = self.host_identity()
@@ -257,7 +258,7 @@ class CapacityCoordinator:
                 raise CapacityUnavailable('Exact committed Server S observation is unavailable')
             return self.commands.append_locked('OPEN_CONFIRMED', command,
                 command['commandRevision'], self.commands_digest(command),
-                verified_server_c=self.verified_server_c)
+                verified_server_c=self.verified_server_c, runtime_epoch=self.runtime_epoch)
 
     @staticmethod
     def commands_digest(command):

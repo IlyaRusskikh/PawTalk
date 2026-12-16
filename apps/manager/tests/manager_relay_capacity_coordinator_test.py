@@ -81,7 +81,8 @@ class CapacityCoordinatorTest(unittest.TestCase):
             lambda command, head, peer: self.f_ok and peer == PEER and head == F,
             lambda command, revision, digest: (str(revision), digest) == self.server_c,
             lambda command, projection: projection == self.server_s,
-            lambda command, head, peer: PINNED_BUDGETS if self.f_ok and peer == PEER and head == F else None)
+            lambda command, head, peer: PINNED_BUDGETS if self.f_ok and peer == PEER and head == F else None,
+            runtime_epoch=('1' * 64, 1234, '2026-12-17T12:34:56.123456789Z'))
         self.wire.proof_provider = self.coordinator.proof_provider
 
     def apply_async(self):
@@ -208,6 +209,7 @@ class CapacityCoordinatorTest(unittest.TestCase):
             'capacityHeadDigest': head_digest(state['head'])}
         proof = self.coordinator.proof_provider(opened, 'e' * 64, PEER, callbacks)
         self.assertEqual(self.commands.read()[-1]['phase'], 'OPEN_CONFIRMED')
+        self.assertEqual(self.commands.read()[-1]['containerID'], '1' * 64)
         self.assertEqual(proof['commandDigest'], command_digest(opened))
         repeated = self.coordinator.proof_provider(opened, '1' * 64, PEER, callbacks)
         self.assertEqual(repeated['commandDigest'], command_digest(opened))
