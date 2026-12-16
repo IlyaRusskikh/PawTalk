@@ -180,7 +180,19 @@ func (dir *windowsRelayFloorDirectory) applyHostLifecycle(selectedRoot, operatio
 func (dir *windowsRelayFloorDirectory) applyHostLifecycleHeld(selectedRoot, operation string,
 	command relayfloor.Command, expectedRawHash [32]byte,
 	holdLive func() (func(), error)) error {
-	if dir == nil || expectedRawHash == [32]byte{} || holdLive == nil {
+	return dir.applyLifecycleHeldWithAccess(operation, command, expectedRawHash, holdLive,
+		func() (windowsRelayFloorSnapshot, error) { return dir.readHostVerifiedSnapshot(selectedRoot) },
+		func() error { return dir.applyHostLifecycle(selectedRoot, operation, command) })
+}
+
+// Keep the fence and exact-F checks identical for the installed LocalSystem
+// reader and owner-scoped native test fixtures. Only the wrapper above supplies
+// the production key and selected-root checks.
+func (dir *windowsRelayFloorDirectory) applyLifecycleHeldWithAccess(operation string,
+	command relayfloor.Command, expectedRawHash [32]byte,
+	holdLive func() (func(), error),
+	read func() (windowsRelayFloorSnapshot, error), apply func() error) error {
+	if dir == nil || expectedRawHash == [32]byte{} || holdLive == nil || read == nil || apply == nil {
 		return errWindowsRelayFloorAtomic
 	}
 	release, err := holdLive()
@@ -188,7 +200,7 @@ func (dir *windowsRelayFloorDirectory) applyHostLifecycleHeld(selectedRoot, oper
 		return errWindowsRelayFloorAtomic
 	}
 	defer release()
-	snapshot, err := dir.readHostVerifiedSnapshot(selectedRoot)
+	snapshot, err := read()
 	if err != nil {
 		return errWindowsRelayFloorAtomic
 	}
@@ -216,5 +228,5 @@ func (dir *windowsRelayFloorDirectory) applyHostLifecycleHeld(selectedRoot, oper
 			return errWindowsRelayFloorAtomic
 		}
 	}
-	return dir.applyHostLifecycle(selectedRoot, operation, command)
+	return apply()
 }

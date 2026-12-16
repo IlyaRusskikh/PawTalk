@@ -18,6 +18,130 @@ from pawtalk_manager import cli
 
 
 class TerminalMenuTests(unittest.TestCase):
+    @unittest.skipIf(os.name == 'nt', 'Linux operator plan uses fcntl')
+    def test_guided_plan_collects_explicit_values_and_server_stream_vector(self):
+        from apps.manager.tests.manager_relay_capacity_operator_plan_test import LIMITS, plan
+        from pawtalk_manager.relay_operator_launch_plan import _decode
+        selected = plan()
+        def answer(label, *_):
+            if label.startswith('Relay '):
+                return LIMITS[label.split(' ')[1]]
+            if label.startswith('broker.'):
+                values = {'maxRecords': '1000', 'maxBytes': '64000000',
+                          'payloadOverheadBytes': '512', 'markerBytes': '512'}
+                return values[label.split(' ')[0][7:]]
+            section = label.split('[')[1].split(']')[0]
+            field = label.split(' · ')[1].split(' ')[0]
+            return selected[section][field]
+        ui = SimpleNamespace(prompt=answer)
+        raw = cli._tui_relay_collect_plan(ui, '4' * 64, '5' * 64)
+        self.assertEqual(_decode(raw)['limits'], LIMITS)
+        self.assertEqual(_decode(raw)['brokerBudgets']['device']['maxBytes'], '64000000')
+        self.assertEqual(cli._tui_relay_stream_id('4' * 64, '5' * 64),
+            'PAWTALK_MAILBOX_' + '0ea952f931ece0b9f5d9fdb275d1160f4c0d5289539ba8ca85ef90c0a3745a08')
+        self.assertIsNone(cli._tui_relay_collect_plan(SimpleNamespace(prompt=lambda *_: None), '4' * 64, '5' * 64))
+
+    @unittest.skipIf(os.name == 'nt', 'Linux operator plan uses fcntl')
+    def test_first_request_builder_uses_exact_selected_plan_and_runtime(self):
+        from apps.manager.tests.manager_relay_capacity_operator_plan_test import BUDGETS, LIMITS, plan
+        selection = {'schemaVersion': '2', 'relayID': '4' * 64,
+            'relayGeneration': '5' * 64, 'limits': LIMITS,
+            'operatorPlan': plan(), 'brokerBudgets': BUDGETS}
+        raw = cli._tui_relay_first_request(selection, '1' * 32, '6' * 64, '7' * 64)
+        request = json.loads(raw)
+        self.assertEqual(request['runtimeId'], '1' * 32)
+        self.assertEqual(request['operatorPlan'], selection['operatorPlan'])
+        self.assertEqual(request['expectedRevision'], 0)
+        with self.assertRaises(ValueError):
+            cli._tui_relay_first_request(selection, '1' * 32, '6' * 64, '6' * 64)
+
+    @unittest.skipIf(os.name == 'nt', 'Linux Host journals use fcntl')
+    def test_retained_first_request_never_regenerates_or_auto_retries_after_host_effect(self):
+        from apps.manager.tests.manager_relay_capacity_operator_plan_test import BUDGETS, LIMITS, plan
+        from pawtalk_manager import relay_capacity_anchor, relay_capacity_command_journal
+        from pawtalk_manager import relay_capacity_installed_identity, relay_capacity_store
+        from pawtalk_manager import relay_capacity_identity
+        from pawtalk_manager import relay_operator_launch_plan
+        selection = {'schemaVersion': '2', 'relayID': '4' * 64,
+            'relayGeneration': '5' * 64, 'limits': LIMITS,
+            'operatorPlan': plan(), 'brokerBudgets': BUDGETS}
+        scope = {'relayID': selection['relayID'], 'relayGeneration': selection['relayGeneration']}
+        identity = SimpleNamespace(record={'project': 'test'}, current_scope=lambda: scope)
+        store = SimpleNamespace(key=b'key', _state_locked=lambda: {'status': 'empty', 'revision': 0})
+        commands = SimpleNamespace(_records_locked=lambda: ())
+        anchors = SimpleNamespace(_read_locked=lambda: ())
+        with tempfile.TemporaryDirectory() as temp:
+            controller = SimpleNamespace(directory=Path(temp), qualified_relay_scope=lambda: {
+                'relayId': scope['relayID'], 'generation': scope['relayGeneration']})
+            with (patch.object(relay_capacity_installed_identity, 'InstalledCapacityHostIdentity', return_value=identity),
+                  patch.object(relay_operator_launch_plan, 'read_staged_plan', return_value=selection),
+                  patch.object(relay_capacity_store.CapacityStore, 'open', return_value=store),
+                  patch.object(relay_capacity_store, '_root', side_effect=lambda path: path),
+                  patch.object(relay_capacity_store, '_read_file', return_value=b'w' * 32) as marker_read,
+                  patch.object(relay_capacity_identity, 'canonical_schema_root', return_value=Path(temp)),
+                  patch.object(relay_capacity_command_journal, 'CapacityCommandJournal', return_value=commands),
+                  patch.object(relay_capacity_anchor, 'CapacityAnchorJournal', return_value=anchors),
+                  patch.object(relay_operator_launch_plan, '_read_regular', side_effect=lambda path: path.read_bytes())):
+                path, raw, safe = cli._prepare_relay_first_request(controller, '1' * 32)
+                self.assertTrue(safe)
+                self.assertEqual(path.read_bytes(), raw)
+                path2, raw2, safe2 = cli._prepare_relay_first_request(controller, '1' * 32)
+                self.assertEqual((path2, raw2, safe2), (path, raw, True))
+                with patch.object(relay_capacity_command_journal, 'CapacityCommandJournal',
+                        return_value=SimpleNamespace(_records_locked=lambda: ({'effect': 'DRAIN_INTENT'},))):
+                    self.assertEqual(cli._prepare_relay_first_request(controller, '1' * 32),
+                        (path, raw, False))
+                path.write_bytes(b'{}')
+                with self.assertRaisesRegex(ValueError, 'Retained first request is invalid'):
+                    cli._prepare_relay_first_request(controller, '1' * 32)
+                marker_read.return_value = b''
+                with self.assertRaisesRegex(ValueError, 'command witness is unavailable'):
+                    cli._prepare_relay_first_request(controller, '1' * 32)
+
+    def test_guided_first_stops_when_host_state_is_ambiguous(self):
+        shown = []
+        ui = SimpleNamespace(lang='en', approve=lambda *_: True,
+            show=lambda title, body: shown.append(body), run=lambda *_: self.fail('unexpected send'))
+        prepared = {'status': 'prepared', 'request': '/retained/request.json',
+            'sha256': 'a' * 64, 'safeRetry': False}
+        def execute(*_):
+            return 0, json.dumps(prepared)
+        with patch.object(cli, '_tui_relay_plan_file', return_value=(b'bytes', {})):
+            prepared['sha256'] = hashlib.sha256(b'bytes').hexdigest()
+            cli._tui_relay_guided_first(execute, ui)
+        self.assertIn('Automatic retry stopped', shown[0])
+
+    @unittest.skipIf(os.name == 'nt', 'Linux operator plan uses fcntl')
+    def test_guided_stage_rechecks_scope_and_passes_exact_bytes(self):
+        from apps.manager.tests.manager_relay_capacity_operator_plan_test import LIMITS, plan
+        from pawtalk_manager.relay_operator_launch_plan import _decode
+        source = plan()
+        scope = {'relayId': '4' * 64, 'generation': '5' * 64}
+        calls, reviews = [], []
+        def prompt(label, *_):
+            if label.startswith('Relay '):
+                return LIMITS[label.split(' ')[1]]
+            if label.startswith('broker.'):
+                return {'maxRecords': '1000', 'maxBytes': '64000000',
+                    'payloadOverheadBytes': '512', 'markerBytes': '512'}[label.split(' ')[0][7:]]
+            section = label.split('[')[1].split(']')[0]
+            field = label.split(' · ')[1].split(' ')[0]
+            return source[section][field]
+        def run(_title, command):
+            calls.append((command, Path(command[3]).read_bytes()))
+        ui = SimpleNamespace(lang='en', prompt=prompt, approve=lambda title, body: reviews.append(body) or True,
+            show=lambda *_: self.fail('valid guided plan was refused'), run=run)
+        execute = lambda *_: (0, json.dumps(scope))
+        with patch.object(cli, 'tui_relay_supervisor_snapshot', return_value=('checkpoint', 'inactive', False, False)):
+            cli._tui_relay_guided_stage(execute, ui)
+        self.assertEqual(len(calls), 1)
+        command, raw = calls[0]
+        self.assertEqual(_decode(raw)['relayID'], scope['relayId'])
+        self.assertEqual(command[4], '--expected-sha256')
+        self.assertEqual(command[5], hashlib.sha256(raw).hexdigest())
+        self.assertIn('maxQueuedBytes', reviews[0])
+        self.assertIn(hashlib.sha256(raw).hexdigest(), reviews[0])
+
     def test_relay_resources_offer_only_action_for_verified_service_state(self):
         for service, expected in (('active', 'first'), ('inactive', 'stage'),
                                   ('failed', None), ('unavailable', None)):

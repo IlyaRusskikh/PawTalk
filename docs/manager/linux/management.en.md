@@ -31,6 +31,18 @@ does not enable Relay delivery.
 The menu offers plan selection only when the service is confirmed stopped and
 initial-plan confirmation only when it is confirmed running. An unknown service
 state shows diagnostics without a plan-changing action.
+Instead of authoring JSON, choose Build capacity plan. The guided flow asks
+for every variable limit and physical broker budget without defaults, then
+shows the full plan and its SHA-256 before confirmation. Esc cancels without
+writing. Importing retained JSON remains an advanced operator option.
+When the supervisor is running, Prepare and confirm initial plan builds a
+request from the selected plan and verified current runtime. Manager saves its
+exact bytes before sending. If Host state has changed or the outcome is
+uncertain, the guided flow stops and displays the saved path and hash for
+diagnosis; it does not generate another operation ID or retry automatically.
+The saved request is not proof that Relay delivery is open.
+The advanced file action also requires byte for byte agreement with that
+retained Host request. A different request cannot replace its operation IDs.
 
 The menu shows the server status, address, versions, recent logs and diagnostics.
 It can start or stop the server, show the first administrator link until setup is

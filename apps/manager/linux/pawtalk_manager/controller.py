@@ -1987,6 +1987,15 @@ class Controller:
         with self.qualified_relay_service(legacy_launch=legacy_launch, closed_launch=closed_launch) as relay_id:
             return relay_id
 
+    def qualified_relay_scope(self):
+        """Return only the current installed Relay scope after Host preflight."""
+        self.relay_recovery._require_admin()
+        if sys.platform != 'linux':
+            raise ValueError('Registered Relay scope requires Linux')
+        with lock(self.relay_recovery.lock_file, timeout=5):
+            _, authority = self._qualified_relay_authority_locked(closed_launch=True)
+            return {'relayId': authority['relayId'], 'generation': authority['generation']}
+
     @contextmanager
     def qualified_relay_service(self, *, legacy_launch=False, closed_launch=False):
         """Keep authorization current through local unit publication.

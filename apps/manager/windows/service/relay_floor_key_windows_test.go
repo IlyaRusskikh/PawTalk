@@ -126,14 +126,17 @@ func TestWindowsRelayLifecycleRequiresHeldLiveFenceAndExactF(t *testing.T) {
 	if current, err := dir.readCurrent(); err != nil || !bytes.Equal(current, before) {
 		t.Fatal("denied transition changed F")
 	}
-	root := filepath.Dir(filepath.Dir(filepath.Dir(dir.path)))
 	released := false
 	hold := func() (func(), error) { return func() { released = true }, nil }
-	if err := dir.applyHostLifecycleHeld(root, operation, command, sha256.Sum256([]byte("old F")), hold); err == nil || !released {
+	read := func() (windowsRelayFloorSnapshot, error) { return dir.readVerifiedSnapshot(key) }
+	apply := func() error { return dir.applyLifecycle(operation, command, key) }
+	if err := dir.applyLifecycleHeldWithAccess(operation, command, sha256.Sum256([]byte("old F")),
+		hold, read, apply); err == nil || !released {
 		t.Fatal("accepted foreign expected F or failed to release fence")
 	}
 	released = false
-	if err := dir.applyHostLifecycleHeld(root, operation, command, sha256.Sum256(before), hold); err != nil || !released {
+	if err := dir.applyLifecycleHeldWithAccess(operation, command, sha256.Sum256(before),
+		hold, read, apply); err != nil || !released {
 		t.Fatalf("exact held transition failed: %v", err)
 	}
 	after, err := relayfloor.Plan(before, command)
@@ -143,7 +146,8 @@ func TestWindowsRelayLifecycleRequiresHeldLiveFenceAndExactF(t *testing.T) {
 	if current, err := dir.readCurrent(); err != nil || !bytes.Equal(current, after) {
 		t.Fatal("exact held transition did not commit F")
 	}
-	if err := dir.applyHostLifecycleHeld(root, operation, command, sha256.Sum256(before), hold); err != nil {
+	if err := dir.applyLifecycleHeldWithAccess(operation, command, sha256.Sum256(before),
+		hold, read, apply); err != nil {
 		t.Fatalf("lost-response retry of the exact transition failed: %v", err)
 	}
 	if current, err := dir.readCurrent(); err != nil || !bytes.Equal(current, after) {

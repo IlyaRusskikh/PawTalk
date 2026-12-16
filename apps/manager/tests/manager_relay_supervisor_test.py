@@ -130,10 +130,12 @@ class RelaySupervisorCommandTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'first-policy.json'
             path.write_text(json.dumps(request), encoding='ascii')
+            retained_bytes = path.read_bytes()
             output = io.StringIO()
             with (stack, redirect_stdout(output), patch.object(cli, '_registered_relay_unit'),
                   patch.object(cli, '_relay_supervisor_state', return_value='active'),
                   patch.object(cli, '_relay_supervisor_main_pid', return_value=1234),
+                  patch.object(relay_operator_launch_plan, '_read_regular', return_value=retained_bytes),
                   patch.object(relay_operator_launch_plan, 'require_first_policy_selection',
                                return_value={}) as selected,
                   patch.object(relay_checkpoint_operator, 'request_relay_capacity_first_policy',
@@ -143,6 +145,24 @@ class RelaySupervisorCommandTests(unittest.TestCase):
             self.assertEqual(json.loads(output.getvalue()), {'status': 'intent-published'})
             selected.assert_called_once_with(self.controller.directory, request)
             publish.assert_called_once_with(cli._RELAY_SUPERVISOR_RUNTIME, 1234, request)
+            path.write_text(json.dumps({**request, 'operationId': 'f' * 64}), encoding='ascii')
+            stack, _, _ = self.host_operations()
+            with (stack, patch.object(cli, '_registered_relay_unit'),
+                  patch.object(cli, '_relay_supervisor_state', return_value='active'),
+                  patch.object(relay_operator_launch_plan, '_read_regular', return_value=retained_bytes),
+                  patch.object(relay_operator_launch_plan, 'require_first_policy_selection', return_value={})):
+                with self.assertRaisesRegex(ValueError, 'must match the one retained Host request'):
+                    cli.relay_authority_command(self.controller,
+                        self.arguments('capacity-first-policy', '--request', str(path), '--yes'))
+            path.write_bytes(retained_bytes)
+            stack, _, _ = self.host_operations()
+            with (stack, patch.object(cli, '_registered_relay_unit'),
+                  patch.object(cli, '_relay_supervisor_state', return_value='active'),
+                  patch.object(relay_operator_launch_plan, 'require_first_policy_selection', return_value={}),
+                  patch.object(relay_operator_launch_plan, '_read_regular', side_effect=FileNotFoundError)):
+                with self.assertRaises(FileNotFoundError):
+                    cli.relay_authority_command(self.controller,
+                        self.arguments('capacity-first-policy', '--request', str(path), '--yes'))
             atomic.assert_not_called()
             run.assert_not_called()
             stack, _, _ = self.host_operations()
