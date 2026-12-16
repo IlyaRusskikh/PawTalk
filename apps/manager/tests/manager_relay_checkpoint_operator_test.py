@@ -23,12 +23,41 @@ from pawtalk_manager.relay_checkpoint_operator import (
     request_relay_capacity_identity,
     request_relay_capacity_observation,
     request_relay_capacity_first_policy,
+    request_relay_capacity_empty_init,
 )
 
 
 @unittest.skipUnless(sys.platform == 'linux' and os.geteuid() == 0 and os.getegid() == 0,
                      'Requires a private Linux root fixture')
 class LinuxRelayCheckpointOperatorTest(unittest.TestCase):
+    def test_empty_capacity_init_uses_only_exact_root_supervisor(self):
+        with tempfile.TemporaryDirectory() as runtime:
+            root = Path(runtime)
+            operator = RelayCheckpointOperator(SimpleNamespace(directory=root), root)
+            cancellation = Event()
+            binding = {'runtimeId': 'b' * 32}
+            process = SimpleNamespace(require_live=lambda: None)
+            with (patch('pawtalk_manager.relay_capacity_installed_bootstrap.initialize_installed_empty_capacity',
+                        return_value={'status': 'ready'}) as initialize,
+                  patch.object(operator, '_capture') as capture,
+                  ThreadPoolExecutor(max_workers=1) as worker):
+                running = worker.submit(operator.serve, object(), process, binding, b'', '', cancellation,
+                                        capacity_wire=object())
+                try:
+                    operator.require_ready()
+                    with self.assertRaisesRegex(ValueError, 'registered supervisor'):
+                        request_relay_capacity_empty_init(root, os.getpid() + 1, binding['runtimeId'])
+                    self.assertEqual(request_relay_capacity_empty_init(root, os.getpid(), 'c' * 32),
+                                     {'status': 'runtime-changed'})
+                    initialize.assert_not_called()
+                    self.assertEqual(request_relay_capacity_empty_init(root, os.getpid(), binding['runtimeId']),
+                                     {'status': 'ready'})
+                    initialize.assert_called_once_with(root, process, binding, unittest.mock.ANY)
+                    capture.assert_not_called()
+                finally:
+                    cancellation.set()
+                    running.result(timeout=3)
+
     def test_first_capacity_policy_refuses_unqualified_installed_coordinator(self):
         with tempfile.TemporaryDirectory() as runtime:
             root = Path(runtime)

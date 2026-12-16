@@ -14,6 +14,7 @@ from pawtalk_manager.relay_capacity_anchor import CapacityAnchorJournal
 from pawtalk_manager.relay_capacity_command_journal import CapacityCommandJournal, canonical_command_root
 from pawtalk_manager.relay_capacity_identity import COMMAND_VIRGIN, canonical_schema_root
 from pawtalk_manager.relay_capacity_installed_identity import InstalledCapacityHostIdentity
+from pawtalk_manager.relay_capacity_installed_bootstrap import initialize_installed_empty_capacity
 from pawtalk_manager.relay_capacity_installed_observer import installed_closed_observer_factory
 from pawtalk_manager.relay_capacity_schema_journal import CapacitySchemaJournal, SCHEMA_DDL_DIGEST
 from pawtalk_manager.relay_capacity_store import CapacityQuarantined, CapacityUnavailable
@@ -30,6 +31,158 @@ F = {'revision': 7, 'operation': '6' * 64, 'digest': '3' * 64}
 
 @unittest.skipUnless(os.name == 'posix', 'Linux Host identity only')
 class InstalledCapacityIdentityTest(unittest.TestCase):
+    def test_explicit_empty_capacity_init_resumes_clean_phases_but_not_partial_store(self):
+        identity = InstalledCapacityHostIdentity.initialize_fresh(self.control, self.verify_f)
+        binding = {'project': PROJECT, 'relayId': RELAY, 'generation': GENERATION,
+                   'runtimeId': '7' * 32}
+        key = bytes(range(32))
+        runtime_id, session = neutral_runtime_ids(binding, key)
+        journal = CapacitySchemaJournal(self.control, PROJECT, identity)
+        with lock(self.control / 'operation.lock', timeout=5):
+            prepared = journal.prepare_locked(RELAY, GENERATION, '8' * 64,
+                runtime_id, session, {'revision': str(F['revision']),
+                'operation': F['operation'], 'digest': F['digest']},
+                verified_current_f=lambda _: True, verified_schema_absent=lambda _: True)
+            journal.confirm_locked(prepared, verified_current_f=lambda _: True,
+                                   verified_schema_empty=lambda _: True)
+        class Process:
+            peer = (1234, 65532, 65532)
+            def require_live(self):
+                return None
+        process = Process()
+        wire = installed_closed_observer_factory(self.control)(process, binding, key, runtime_id, session)
+        wire.observation_cache.snapshot = lambda *_: {'f': {'revision': str(F['revision']),
+            'operation': F['operation'], 'digest': F['digest']}, 's': None, 'c': None}
+        # The first call creates every empty phase; the next call resumes it.
+        self.assertFalse(canonical_command_root(self.control).exists())
+        self.assertEqual(initialize_installed_empty_capacity(self.control, process, binding, wire),
+                         {'status': 'ready'})
+        command = CapacityCommandJournal(self.control, PROJECT, identity)
+        self.assertEqual(command.read(), [])
+        self.assertEqual(initialize_installed_empty_capacity(self.control, process, binding, wire),
+                         {'status': 'ready'})
+        store = CapacityStore.open(self.control, self.control.parent / 'pawtalk-relay-capacity-witness')
+        self.assertEqual(store.read()['status'], 'empty')
+        self.assertEqual(CapacityAnchorJournal(self.control, store.key).read(), [])
+        self.assertEqual(command.read(), [])
+        self.assertFalse(wire.authorize_open({}))
+
+    def test_empty_capacity_init_resumes_complete_store_and_anchor_phases(self):
+        identity = InstalledCapacityHostIdentity.initialize_fresh(self.control, self.verify_f)
+        binding = {'project': PROJECT, 'relayId': RELAY, 'generation': GENERATION,
+                   'runtimeId': '7' * 32}
+        key = bytes(range(32))
+        runtime_id, session = neutral_runtime_ids(binding, key)
+        journal = CapacitySchemaJournal(self.control, PROJECT, identity)
+        with lock(self.control / 'operation.lock', timeout=5):
+            prepared = journal.prepare_locked(RELAY, GENERATION, '8' * 64,
+                runtime_id, session, {'revision': str(F['revision']),
+                'operation': F['operation'], 'digest': F['digest']},
+                verified_current_f=lambda _: True, verified_schema_absent=lambda _: True)
+            journal.confirm_locked(prepared, verified_current_f=lambda _: True,
+                                   verified_schema_empty=lambda _: True)
+        class Process:
+            peer = (1234, 65532, 65532)
+            def require_live(self):
+                return None
+        process = Process()
+        wire = installed_closed_observer_factory(self.control)(process, binding, key, runtime_id, session)
+        wire.observation_cache.snapshot = lambda *_: {'f': {'revision': str(F['revision']),
+            'operation': F['operation'], 'digest': F['digest']}, 's': None, 'c': None}
+        command = CapacityCommandJournal.initialize(self.control, PROJECT, identity)
+        witness = self.control.parent / 'pawtalk-relay-capacity-witness'
+        witness.mkdir(mode=0o700)
+        store = CapacityStore.initialize(self.control, witness)
+        self.assertEqual(initialize_installed_empty_capacity(self.control, process, binding, wire),
+                         {'status': 'ready'})
+        anchor = CapacityAnchorJournal(self.control, store.key)
+        self.assertEqual(anchor.read(), [])
+        self.assertEqual(initialize_installed_empty_capacity(self.control, process, binding, wire),
+                         {'status': 'ready'})
+        self.assertEqual(command.read(), [])
+        self.assertEqual(store.read()['status'], 'empty')
+
+    def test_empty_capacity_init_rejects_torn_store_and_stale_server_f(self):
+        identity = InstalledCapacityHostIdentity.initialize_fresh(self.control, self.verify_f)
+        binding = {'project': PROJECT, 'relayId': RELAY, 'generation': GENERATION,
+                   'runtimeId': '7' * 32}
+        key = bytes(range(32))
+        runtime_id, session = neutral_runtime_ids(binding, key)
+        journal = CapacitySchemaJournal(self.control, PROJECT, identity)
+        with lock(self.control / 'operation.lock', timeout=5):
+            prepared = journal.prepare_locked(RELAY, GENERATION, '8' * 64,
+                runtime_id, session, {'revision': str(F['revision']),
+                'operation': F['operation'], 'digest': F['digest']},
+                verified_current_f=lambda _: True, verified_schema_absent=lambda _: True)
+            journal.confirm_locked(prepared, verified_current_f=lambda _: True,
+                                   verified_schema_empty=lambda _: True)
+        class Process:
+            peer = (1234, 65532, 65532)
+            def require_live(self):
+                return None
+        process = Process()
+        wire = installed_closed_observer_factory(self.control)(process, binding, key, runtime_id, session)
+        wire.observation_cache.snapshot = lambda *_: {'f': {'revision': '6',
+            'operation': F['operation'], 'digest': F['digest']}, 's': None, 'c': None}
+        with self.assertRaises(CapacityUnavailable):
+            initialize_installed_empty_capacity(self.control, process, binding, wire)
+        self.assertFalse(canonical_command_root(self.control).exists())
+        wire.observation_cache.snapshot = lambda *_: {'f': {'revision': str(F['revision']),
+            'operation': F['operation'], 'digest': F['digest']}, 's': {'foreign': True}, 'c': {'foreign': True}}
+        with self.assertRaises(CapacityUnavailable):
+            initialize_installed_empty_capacity(self.control, process, binding, wire)
+        self.assertFalse(canonical_command_root(self.control).exists())
+        wire.observation_cache.snapshot = lambda *_: {'f': {'revision': str(F['revision']),
+            'operation': F['operation'], 'digest': F['digest']}, 's': None, 'c': None}
+        partial_command = canonical_command_root(self.control)
+        partial_command.mkdir(mode=0o700)
+        with self.assertRaises((CapacityUnavailable, CapacityQuarantined)):
+            initialize_installed_empty_capacity(self.control, process, binding, wire)
+        partial_command.rmdir()
+        CapacityCommandJournal.initialize(self.control, PROJECT, identity)
+        witness = self.control.parent / 'pawtalk-relay-capacity-witness'
+        witness.mkdir(mode=0o700)
+        (self.control / 'relay-capacity.key').write_bytes(b'x' * 32)
+        (self.control / 'relay-capacity.key').chmod(0o600)
+        with self.assertRaises(CapacityUnavailable):
+            initialize_installed_empty_capacity(self.control, process, binding, wire)
+        self.assertFalse((self.control / 'relay-capacity-policy.journal').exists())
+
+    def test_empty_capacity_init_refuses_used_or_ambiguous_first_command_witness(self):
+        identity = InstalledCapacityHostIdentity.initialize_fresh(self.control, self.verify_f)
+        binding = {'project': PROJECT, 'relayId': RELAY, 'generation': GENERATION,
+                   'runtimeId': '7' * 32}
+        key = bytes(range(32))
+        runtime_id, session = neutral_runtime_ids(binding, key)
+        journal = CapacitySchemaJournal(self.control, PROJECT, identity)
+        with lock(self.control / 'operation.lock', timeout=5):
+            prepared = journal.prepare_locked(RELAY, GENERATION, '8' * 64,
+                runtime_id, session, {'revision': str(F['revision']),
+                'operation': F['operation'], 'digest': F['digest']},
+                verified_current_f=lambda _: True, verified_schema_absent=lambda _: True)
+            journal.confirm_locked(prepared, verified_current_f=lambda _: True,
+                                   verified_schema_empty=lambda _: True)
+        class Process:
+            peer = (1234, 65532, 65532)
+            def require_live(self):
+                return None
+        process = Process()
+        wire = installed_closed_observer_factory(self.control)(process, binding, key, runtime_id, session)
+        wire.observation_cache.snapshot = lambda *_: {'f': {'revision': str(F['revision']),
+            'operation': F['operation'], 'digest': F['digest']}, 's': None, 'c': None}
+        command = CapacityCommandJournal.initialize(self.control, PROJECT, identity)
+        marker = canonical_schema_root(self.control) / COMMAND_VIRGIN
+        marker.unlink()
+        with self.assertRaises((CapacityUnavailable, CapacityQuarantined)):
+            initialize_installed_empty_capacity(self.control, process, binding, wire)
+        self.assertFalse((self.control / 'relay-capacity.key').exists())
+        marker.write_bytes(b'm' * 32)
+        marker.chmod(0o600)
+        command.path.write_bytes(b'nonempty ambiguous command')
+        with self.assertRaises((CapacityUnavailable, CapacityQuarantined)):
+            initialize_installed_empty_capacity(self.control, process, binding, wire)
+        self.assertFalse((self.control / 'relay-capacity.key').exists())
+
     def test_confirmed_schema_and_complete_empty_host_journals_attach_exact_coordinator(self):
         identity = InstalledCapacityHostIdentity.initialize_fresh(self.control, self.verify_f)
         binding = {'project': PROJECT, 'relayId': RELAY, 'generation': GENERATION,

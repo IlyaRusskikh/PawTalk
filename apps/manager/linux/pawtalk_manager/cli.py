@@ -2413,6 +2413,17 @@ def relay_authority_command(controller, args):
             result = {'status': 'runtime-changed'}
         print(json.dumps(result))
         return 0 if result['status'] == 'observed' else 1
+    if args.action == 'capacity-init':
+        from .relay_checkpoint_operator import observe_relay_checkpoint_operator, request_relay_capacity_empty_init
+        if not args.yes or _relay_supervisor_state() != 'active':
+            raise ValueError('Initial Host capacity requires confirmation and an active supervisor')
+        pid = _relay_supervisor_main_pid()
+        runtime = args.runtime_id or observe_relay_checkpoint_operator(_RELAY_SUPERVISOR_RUNTIME, pid)
+        result = request_relay_capacity_empty_init(_RELAY_SUPERVISOR_RUNTIME, pid, runtime)
+        if _relay_supervisor_main_pid() != pid:
+            result = {'status': 'runtime-changed'}
+        print(json.dumps(result))
+        return 0 if result['status'] == 'ready' else 1
     if args.action == 'stop':
         run(['systemctl', 'stop', _RELAY_SUPERVISOR_SERVICE])
         return 0
@@ -2540,6 +2551,10 @@ def arguments(argv):
     capacity_observation = relay_action.add_parser('capacity-observation',
         help='Check a fresh exact-process F/S/C observation; this does not authorize Relay')
     capacity_observation.add_argument('--runtime-id', help='optionally require this exact supervisor runtime')
+    capacity_init = relay_action.add_parser('capacity-init',
+        help='Explicitly create empty Host capacity journals after exact F/S/C observation; no policy or OPEN')
+    capacity_init.add_argument('--runtime-id', help='optionally require this exact supervisor runtime')
+    capacity_init.add_argument('--yes', action='store_true', required=True)
     relay_action.add_parser('archive-status', help='Read current checkpoint and recovery publication options')
     publish_checkpoint = relay_action.add_parser('publish-room-checkpoint', help='Finish publication for an already retired writer')
     publish_checkpoint.add_argument('--checkpoint', required=True)

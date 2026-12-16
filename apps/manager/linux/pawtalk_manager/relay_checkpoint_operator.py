@@ -35,6 +35,7 @@ _OPERATOR_ASSIGNMENT = b'pawtalk-relay-operator-assignment-v1:'
 _CAPACITY_IDENTITY = b'pawtalk-relay-capacity-identity-v1:'
 _CAPACITY_OBSERVATION = b'pawtalk-relay-capacity-observation-v1:'
 _CAPACITY_FIRST_POLICY = b'pawtalk-relay-capacity-first-policy-v1:'
+_CAPACITY_EMPTY_INIT = b'pawtalk-relay-capacity-empty-init-v1:'
 _OPERATOR_INTENT_LIMIT = 512
 _CAPACITY_POLICY_LIMIT = 1024
 _MAX_RESPONSE = 256
@@ -354,6 +355,23 @@ def request_relay_capacity_first_policy(runtime_root, supervisor_pid, request):
     return response
 
 
+def request_relay_capacity_empty_init(runtime_root, supervisor_pid, expected_runtime):
+    """Request only empty Host capacity journals from the exact supervisor."""
+    if not valid_checkpoint_id(expected_runtime):
+        raise ValueError('Exact Relay runtime is required')
+    with _operator_channel(runtime_root, supervisor_pid) as channel:
+        channel.sendall(_CAPACITY_EMPTY_INIT + expected_runtime.encode('ascii'))
+        channel.settimeout(15)
+        data, _, flags, _ = channel.recvmsg(_MAX_RESPONSE)
+    if not data or flags & socket.MSG_TRUNC:
+        raise ValueError('Initial capacity outcome is unconfirmed; inspect Host journals')
+    response = json.loads(data)
+    if (type(response) is not dict or response.keys() != {'status'} or
+            response['status'] not in ('ready', 'unavailable', 'runtime-changed')):
+        raise ValueError('Invalid initial capacity outcome')
+    return response
+
+
 class RelayCheckpointOperator:
     def __init__(self, controller, runtime_root):
         self.controller = controller
@@ -535,6 +553,26 @@ class RelayCheckpointOperator:
                                         result = 'observed' if observed is not None else 'unavailable'
                                     except (AttributeError, OSError, ValueError):
                                         result = 'unavailable'
+                                channel.sendall(json.dumps({'status': result}, separators=(',', ':')).encode('ascii'))
+                                continue
+                            if request.startswith(_CAPACITY_EMPTY_INIT):
+                                runtime_id = request[len(_CAPACITY_EMPTY_INIT):]
+                                if not valid_checkpoint_id(runtime_id.decode('ascii')):
+                                    continue
+                                if runtime_id != current:
+                                    result = 'runtime-changed'
+                                elif cancellation.is_set() or capacity_wire is None:
+                                    result = 'unavailable'
+                                else:
+                                    result = 'unavailable'
+                                    try:
+                                        from .relay_capacity_installed_bootstrap import initialize_installed_empty_capacity
+                                        initialize_installed_empty_capacity(
+                                            self.controller.directory, process, binding, capacity_wire)
+                                        process.require_live()
+                                        result = 'ready'
+                                    except (OSError, ValueError):
+                                        pass
                                 channel.sendall(json.dumps({'status': result}, separators=(',', ':')).encode('ascii'))
                                 continue
                             if request.startswith(_CAPACITY_FIRST_POLICY):
