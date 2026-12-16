@@ -21,12 +21,76 @@ from pawtalk_manager.relay_operations import read_relay_operations, record_relay
 from pawtalk_manager.relay_checkpoint_operator import (
     RelayCheckpointOperator, observe_relay_checkpoint_operator, observe_relay_grant_inventory, request_relay_checkpoint,
     request_relay_capacity_identity,
+    request_relay_capacity_observation,
+    request_relay_capacity_first_policy,
 )
 
 
 @unittest.skipUnless(sys.platform == 'linux' and os.geteuid() == 0 and os.getegid() == 0,
                      'Requires a private Linux root fixture')
 class LinuxRelayCheckpointOperatorTest(unittest.TestCase):
+    def test_first_capacity_policy_refuses_unqualified_installed_coordinator(self):
+        with tempfile.TemporaryDirectory() as runtime:
+            root = Path(runtime)
+            operator = RelayCheckpointOperator(SimpleNamespace(directory=root), root)
+            cancellation = Event()
+            binding = {'runtimeId': 'b' * 32}
+            process = SimpleNamespace(require_live=lambda: None, peer=(123, 65532, 65532))
+            request = {'runtimeId': binding['runtimeId'], 'relayId': '4' * 64,
+                       'generation': '5' * 64, 'limits': {'maxProfiles': '50',
+                       'maxConnections': '25', 'maxAttachmentBytes': '2000000000',
+                       'maxQueuedBytes': '128000000', 'messageTTLMs': '1209600000'},
+                       'operationId': '9' * 64, 'openOperationId': 'a' * 64,
+                       'expectedRevision': 0, 'commandRevision': 1}
+            with (patch.object(operator, '_capture') as capture,
+                  ThreadPoolExecutor(max_workers=1) as worker):
+                running = worker.submit(operator.serve, object(), process, binding, b'', '', cancellation)
+                try:
+                    operator.require_ready()
+                    with self.assertRaisesRegex(ValueError, 'registered supervisor'):
+                        request_relay_capacity_first_policy(root, os.getpid() + 1, request)
+                    self.assertEqual(request_relay_capacity_first_policy(root, os.getpid(), request),
+                                     {'status': 'unavailable'})
+                    capture.assert_not_called()
+                finally:
+                    cancellation.set()
+                    running.result(timeout=3)
+
+    def test_capacity_observation_is_exact_process_diagnostic_only(self):
+        with tempfile.TemporaryDirectory() as runtime:
+            root = Path(runtime)
+            operator = RelayCheckpointOperator(SimpleNamespace(directory=root), root)
+            cancellation = Event()
+            binding = {'runtimeId': 'b' * 32}
+            process = SimpleNamespace(require_live=lambda: None, peer=(123, 65532, 65532))
+            snapshots = []
+            fresh = [True]
+            cache = SimpleNamespace(snapshot=lambda *args: snapshots.append(args) or
+                                    ({'f': 'seen'} if fresh[0] else None))
+            wire = SimpleNamespace(key=b'k' * 32, observation_cache=cache)
+            with (patch('pawtalk_manager.relay_capacity_wire.neutral_runtime_ids',
+                        return_value=('1' * 64, '2' * 64)),
+                  patch.object(operator, '_capture') as capture,
+                  ThreadPoolExecutor(max_workers=1) as worker):
+                running = worker.submit(operator.serve, object(), process, binding, b'', '', cancellation,
+                                        capacity_wire=wire)
+                try:
+                    operator.require_ready()
+                    with self.assertRaisesRegex(ValueError, 'registered supervisor'):
+                        request_relay_capacity_observation(root, os.getpid() + 1, binding['runtimeId'])
+                    self.assertEqual(request_relay_capacity_observation(root, os.getpid(), 'c' * 32),
+                                     {'status': 'runtime-changed'})
+                    self.assertEqual(request_relay_capacity_observation(root, os.getpid(), binding['runtimeId']),
+                                     {'status': 'observed'})
+                    fresh[0] = False
+                    self.assertEqual(request_relay_capacity_observation(root, os.getpid(), binding['runtimeId']),
+                                     {'status': 'unavailable'})
+                    self.assertEqual(snapshots, [('1' * 64, '2' * 64, process.peer)] * 2)
+                    capture.assert_not_called()
+                finally:
+                    cancellation.set()
+                    running.result(timeout=3)
+
     def test_capacity_identity_requires_exact_root_supervisor_runtime_and_one_live_operation(self):
         with tempfile.TemporaryDirectory() as runtime:
             root = Path(runtime)

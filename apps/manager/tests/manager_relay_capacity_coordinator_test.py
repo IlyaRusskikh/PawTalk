@@ -1,10 +1,12 @@
 """Isolated Host A→P→M→H coordinator and crash-boundary tests."""
 
 import os
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
 from time import monotonic, sleep
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -18,6 +20,7 @@ from pawtalk_manager.relay_capacity_records import ZERO_DIGEST, head_digest
 from pawtalk_manager.relay_capacity_store import CapacityQuarantined, CapacityStore, CapacityUnavailable
 from pawtalk_manager.relay_capacity_wire import (NeutralCapacityWire, REQUEST_DOMAIN,
     _signed, command_digest)
+from pawtalk_manager.relay_checkpoint_operator import RelayCheckpointOperator, request_relay_capacity_first_policy
 
 
 PROJECT = 'pawtalk-' + '1' * 12
@@ -100,6 +103,48 @@ class CapacityCoordinatorTest(unittest.TestCase):
                 'commandDigest': command_digest(command), 'sessionNonce': SESSION,
                 'operationID': command['operationID'], 'state': 'CLOSED'}
         return self.wire.exchange(_signed(body, KEY, REQUEST_DOMAIN), PEER)
+
+    def test_root_operator_forwards_exact_first_policy_to_real_coordinator(self):
+        if os.geteuid() != 0 or os.getegid() != 0:
+            self.skipTest('Root-only supervisor operator fixture')
+        with TemporaryDirectory() as runtime:
+            operator = RelayCheckpointOperator(SimpleNamespace(directory=self.control), Path(runtime))
+            cancellation = Event()
+            binding = {'runtimeId': 'b' * 32}
+            process = SimpleNamespace(require_live=lambda: None, peer=PEER)
+            self.wire.observation_cache = SimpleNamespace(snapshot=lambda *_: {'f': F})
+            request = {'runtimeId': binding['runtimeId'], 'relayId': RELAY,
+                       'generation': GENERATION, 'limits': LIMITS, 'operationId': OPERATION,
+                       'openOperationId': OPEN_OPERATION, 'expectedRevision': 0,
+                       'commandRevision': 1}
+
+            def acknowledge_first_drain():
+                deadline = monotonic() + 5
+                while monotonic() < deadline:
+                    with self.wire._condition:
+                        command = self.wire._command
+                    if command is not None and command['desiredState'] == 'DRAIN':
+                        self.ack(command)
+                        return
+                    sleep(0.005)
+                raise AssertionError('First capacity DRAIN was not published')
+
+            with (patch('pawtalk_manager.relay_capacity_wire.neutral_runtime_ids',
+                        return_value=(RUNTIME, SESSION)),
+                  ThreadPoolExecutor(max_workers=2) as worker):
+                serving = worker.submit(operator.serve, object(), process, binding, b'', '', cancellation,
+                                        capacity_wire=self.wire, capacity_coordinator=self.coordinator)
+                try:
+                    operator.require_ready()
+                    drained = worker.submit(acknowledge_first_drain)
+                    self.assertEqual(request_relay_capacity_first_policy(Path(runtime), os.getpid(), request),
+                                     {'status': 'intent-published'})
+                    drained.result(timeout=5)
+                    self.assertEqual(self.store.read()['status'], 'ready')
+                    self.assertEqual(self.commands.read()[-1]['phase'], 'OPEN_INTENT')
+                finally:
+                    cancellation.set()
+                    serving.result(timeout=3)
 
     def test_exact_drain_then_atomic_host_commit_and_open_command(self):
         worker, result, drain = self.apply_async()

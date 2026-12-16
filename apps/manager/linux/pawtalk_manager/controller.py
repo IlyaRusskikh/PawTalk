@@ -2061,6 +2061,7 @@ class Controller:
                 run_directory, listener, secret = resources.enter_context(
                     self.relay_recovery.runtime_socket(runtime_root, 65532, preserve_mount=preserve_mount))
                 capacity_options = {}
+                capacity_wire = None
                 if capacity_wire_factory is not None:
                     from .relay_capacity_wire import neutral_capacity_listener
                     try:
@@ -2163,9 +2164,13 @@ class Controller:
                                 return
                             if operator_checkpoint:
                                 listener_ready.set()
+                                capacity_argument = ({'capacity_wire': capacity_wire,
+                                    'capacity_coordinator': getattr(capacity_wire, 'installed_coordinator', None)}
+                                    if capacity_wire is not None else {})
                                 checkpoint_job(lambda: relay_compose_checkpoint_listener(run_directory),
                                                process, dict(binding), secret, state_binding, cancellation,
-                                               status_listener=lambda: relay_compose_runtime_status_listener(run_directory))
+                                               status_listener=lambda: relay_compose_runtime_status_listener(run_directory),
+                                               **capacity_argument)
                                 return
                             with relay_compose_checkpoint_listener(run_directory) as checkpoint_listener:
                                 listener_ready.set()

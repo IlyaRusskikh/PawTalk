@@ -33,7 +33,10 @@ _GRANT_INVENTORY = b'pawtalk-relay-grant-inventory-v1:'
 _INTAKE_CONTROL = b'pawtalk-relay-intake-v1:'
 _OPERATOR_ASSIGNMENT = b'pawtalk-relay-operator-assignment-v1:'
 _CAPACITY_IDENTITY = b'pawtalk-relay-capacity-identity-v1:'
+_CAPACITY_OBSERVATION = b'pawtalk-relay-capacity-observation-v1:'
+_CAPACITY_FIRST_POLICY = b'pawtalk-relay-capacity-first-policy-v1:'
 _OPERATOR_INTENT_LIMIT = 512
+_CAPACITY_POLICY_LIMIT = 1024
 _MAX_RESPONSE = 256
 _MAX_RUNTIME_STATUS = 4096
 _RUNTIME_STATUS_TIMEOUT = 2
@@ -297,6 +300,60 @@ def request_relay_capacity_identity(runtime_root, supervisor_pid, expected_runti
     return response
 
 
+def request_relay_capacity_observation(runtime_root, supervisor_pid, expected_runtime):
+    """Ask the exact supervisor whether its pinned Server supplied fresh F/S/C.
+
+    This is diagnostic evidence only. It never grants capacity or Relay OPEN.
+    """
+    if not valid_checkpoint_id(expected_runtime):
+        raise ValueError('Exact Relay runtime is required')
+    with _operator_channel(runtime_root, supervisor_pid) as channel:
+        channel.sendall(_CAPACITY_OBSERVATION + expected_runtime.encode('ascii'))
+        channel.settimeout(5)
+        data, _, flags, _ = channel.recvmsg(_MAX_RESPONSE)
+    if not data or flags & socket.MSG_TRUNC:
+        raise ValueError('Capacity observation outcome was not confirmed')
+    response = json.loads(data)
+    if (type(response) is not dict or response.keys() != {'status'} or
+            response['status'] not in ('observed', 'unavailable', 'runtime-changed')):
+        raise ValueError('Invalid capacity observation outcome')
+    return response
+
+
+def request_relay_capacity_first_policy(runtime_root, supervisor_pid, request):
+    """Submit one exact first policy to a separately qualified live coordinator.
+
+    A missing installed coordinator refuses the operation. An uncertain reply
+    must be reconciled from Host journals before any retry.
+    """
+    from .relay_capacity_records import hex_id, validate_limits
+    fields = {'runtimeId', 'relayId', 'generation', 'limits', 'operationId',
+              'openOperationId', 'expectedRevision', 'commandRevision'}
+    if type(request) is not dict or request.keys() != fields or not valid_checkpoint_id(request['runtimeId']):
+        raise ValueError('Invalid exact capacity policy request')
+    for name in ('relayId', 'generation', 'operationId', 'openOperationId'):
+        hex_id(request[name])
+    validate_limits(request['limits'])
+    if (type(request['expectedRevision']) is not int or request['expectedRevision'] != 0 or
+            type(request['commandRevision']) is not int or request['commandRevision'] != 1 or
+            request['operationId'] == request['openOperationId']):
+        raise ValueError('Only the first exact capacity transition is supported')
+    body = json.dumps(request, separators=(',', ':'), sort_keys=True).encode('ascii')
+    if len(body) > _CAPACITY_POLICY_LIMIT:
+        raise ValueError('Capacity policy request exceeds limit')
+    with _operator_channel(runtime_root, supervisor_pid) as channel:
+        channel.sendall(_CAPACITY_FIRST_POLICY + body)
+        channel.settimeout(125)
+        data, _, flags, _ = channel.recvmsg(_MAX_RESPONSE)
+    if not data or flags & socket.MSG_TRUNC:
+        raise ValueError('Capacity policy outcome is unconfirmed; inspect Host journals')
+    response = json.loads(data)
+    if (type(response) is not dict or response.keys() != {'status'} or
+            response['status'] not in ('unavailable', 'runtime-changed', 'unconfirmed', 'intent-published')):
+        raise ValueError('Invalid capacity policy outcome')
+    return response
+
+
 class RelayCheckpointOperator:
     def __init__(self, controller, runtime_root):
         self.controller = controller
@@ -343,7 +400,8 @@ class RelayCheckpointOperator:
         if self.retired and self.stage is not None:
             shutil.rmtree(self.stage)
 
-    def serve(self, checkpoint_listener, process, binding, secret, state_binding, cancellation, *, status_listener=None):
+    def serve(self, checkpoint_listener, process, binding, secret, state_binding, cancellation, *,
+              status_listener=None, capacity_wire=None, capacity_coordinator=None):
         # Only this supervisor can bind while it holds relay-supervisor.lock.
         with (_private_runtime(self.runtime_root) as (descriptor, path),
               socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as listener):
@@ -380,7 +438,9 @@ class RelayCheckpointOperator:
                             _, uid, gid = _peer(channel)
                             if (uid, gid) != (0, 0):
                                 continue
-                            request, _, flags, _ = channel.recvmsg(len(_OPERATOR_ASSIGNMENT) + _OPERATOR_INTENT_LIMIT)
+                            request, _, flags, _ = channel.recvmsg(max(
+                                len(_OPERATOR_ASSIGNMENT) + _OPERATOR_INTENT_LIMIT,
+                                len(_CAPACITY_FIRST_POLICY) + _CAPACITY_POLICY_LIMIT))
                             if flags & socket.MSG_TRUNC:
                                 continue
                             if request == _STATUS:
@@ -455,6 +515,76 @@ class RelayCheckpointOperator:
                                         result = 'created'
                                     except (OSError, ValueError):
                                         result = 'unavailable'
+                                channel.sendall(json.dumps({'status': result}, separators=(',', ':')).encode('ascii'))
+                                continue
+                            if request.startswith(_CAPACITY_OBSERVATION):
+                                runtime_id = request[len(_CAPACITY_OBSERVATION):]
+                                if not valid_checkpoint_id(runtime_id.decode('ascii')):
+                                    continue
+                                if runtime_id != current:
+                                    result = 'runtime-changed'
+                                elif cancellation.is_set() or capacity_wire is None:
+                                    result = 'unavailable'
+                                else:
+                                    try:
+                                        from .relay_capacity_wire import neutral_runtime_ids
+                                        process.require_live()
+                                        runtime, session = neutral_runtime_ids(binding, capacity_wire.key)
+                                        observed = capacity_wire.observation_cache.snapshot(runtime, session, process.peer)
+                                        process.require_live()
+                                        result = 'observed' if observed is not None else 'unavailable'
+                                    except (AttributeError, OSError, ValueError):
+                                        result = 'unavailable'
+                                channel.sendall(json.dumps({'status': result}, separators=(',', ':')).encode('ascii'))
+                                continue
+                            if request.startswith(_CAPACITY_FIRST_POLICY):
+                                from .relay_capacity_coordinator import CapacityCoordinator
+                                from .relay_capacity_records import hex_id, validate_limits
+                                payload = request[len(_CAPACITY_FIRST_POLICY):]
+                                try:
+                                    if len(payload) > _CAPACITY_POLICY_LIMIT:
+                                        continue
+                                    intent = json.loads(payload)
+                                    fields = {'runtimeId', 'relayId', 'generation', 'limits', 'operationId',
+                                              'openOperationId', 'expectedRevision', 'commandRevision'}
+                                    if (type(intent) is not dict or intent.keys() != fields or
+                                            not valid_checkpoint_id(intent['runtimeId'])):
+                                        continue
+                                    for name in ('relayId', 'generation', 'operationId', 'openOperationId'):
+                                        hex_id(intent[name])
+                                    validate_limits(intent['limits'])
+                                    if (type(intent['expectedRevision']) is not int or intent['expectedRevision'] != 0 or
+                                            type(intent['commandRevision']) is not int or intent['commandRevision'] != 1 or
+                                            intent['operationId'] == intent['openOperationId']):
+                                        continue
+                                except (TypeError, ValueError):
+                                    continue
+                                if intent['runtimeId'].encode('ascii') != current:
+                                    result = 'runtime-changed'
+                                elif (cancellation.is_set() or capacity_wire is None or
+                                      type(capacity_coordinator) is not CapacityCoordinator or
+                                      capacity_coordinator.wire is not capacity_wire or
+                                      capacity_coordinator.peer != process.peer):
+                                    result = 'unavailable'
+                                else:
+                                    result = 'unconfirmed'
+                                    try:
+                                        from .relay_capacity_wire import neutral_runtime_ids
+                                        runtime, session = neutral_runtime_ids(binding, capacity_wire.key)
+                                        process.require_live()
+                                        if capacity_wire.observation_cache.snapshot(runtime, session, process.peer) is None:
+                                            result = 'unavailable'
+                                        else:
+                                            capacity_coordinator.apply_after_drain(
+                                                intent['relayId'], intent['generation'], intent['limits'],
+                                                0, intent['operationId'], intent['openOperationId'], 1,
+                                                runtime, session, timeout=120)
+                                            process.require_live()
+                                            # OPEN_INTENT is durable, but Server S/C and Host
+                                            # OPEN_CONFIRMED remain separate witnessed steps.
+                                            result = 'intent-published'
+                                    except (OSError, ValueError):
+                                        pass
                                 channel.sendall(json.dumps({'status': result}, separators=(',', ':')).encode('ascii'))
                                 continue
                             if request != _REQUEST:
