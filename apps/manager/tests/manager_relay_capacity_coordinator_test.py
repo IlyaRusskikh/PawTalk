@@ -1,6 +1,7 @@
 """Isolated Host A→P→M→H coordinator and crash-boundary tests."""
 
 import os
+import signal
 from copy import deepcopy
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -397,20 +398,7 @@ class CapacityCoordinatorTest(unittest.TestCase):
         self.assertEqual(self.store.read()['revision'], 2)
         self.assertEqual(self.commands.read()[-1]['phase'], 'OPEN_INTENT')
 
-    def test_fresh_installed_host_wire_reconciles_torn_policy(self):
-        coordinator, wire, runtime, session = self.prepare_closed_restart()
-        original = self.store._append
-        def fail_witness(kind, record):
-            if kind == 'witness':
-                raise CapacityUnavailable('simulated crash after durable P')
-            return original(kind, record)
-        self.store._append = fail_witness
-        first = self.restart_attempt(coordinator, wire, runtime, session)
-        self.assertIsInstance(first.get('error'), CapacityUnavailable)
-        self.assertEqual(self.commands.read()[-1]['phase'], 'DRAINED')
-        self.assertEqual(self.store.read()['status'], 'pending-policy')
-        self.store._append = original
-
+    def fresh_installed_wire(self, runtime, session):
         scope = {**self.host_identity.current(), 'relayID': RELAY,
                  'relayGeneration': GENERATION}
         class ConfirmedSchema:
@@ -438,7 +426,6 @@ class CapacityCoordinatorTest(unittest.TestCase):
                     return_value=(runtime, session))):
             fresh = installed_closed_observer_factory(self.control)(
                 Process(), binding, transport_key, runtime, session)
-        self.assertIsNot(fresh, wire)
         self.assertIsNone(fresh._command)
         self.assertIsNotNone(fresh.installed_coordinator)
         self.assertTrue(callable(fresh.restart_driver))
@@ -449,11 +436,100 @@ class CapacityCoordinatorTest(unittest.TestCase):
             's': self.server_s,
             'c': {'commandRevision': '2', 'commandDigest': command_digest(old_open),
                   'command': old_open}, 'brokerBudgets': PINNED_BUDGETS}
+        return fresh
+
+    def test_fresh_installed_host_wire_reconciles_torn_policy(self):
+        coordinator, wire, runtime, session = self.prepare_closed_restart()
+        original = self.store._append
+        def fail_witness(kind, record):
+            if kind == 'witness':
+                raise CapacityUnavailable('simulated crash after durable P')
+            return original(kind, record)
+        self.store._append = fail_witness
+        first = self.restart_attempt(coordinator, wire, runtime, session)
+        self.assertIsInstance(first.get('error'), CapacityUnavailable)
+        self.assertEqual(self.commands.read()[-1]['phase'], 'DRAINED')
+        self.assertEqual(self.store.read()['status'], 'pending-policy')
+        self.store._append = original
+        fresh = self.fresh_installed_wire(runtime, session)
         second = self.restart_attempt(fresh.installed_coordinator, fresh,
             runtime, session, resume=True, nonce='5' * 64)
         self.assertNotIn('error', second)
         self.assertEqual(self.store.read()['revision'], 2)
         self.assertEqual(self.commands.read()[-1]['phase'], 'OPEN_INTENT')
+
+    def kill_host_and_resume_restart(self, stage):
+        coordinator, wire, runtime, session = self.prepare_closed_restart()
+        pid = os.fork()
+        if pid == 0:
+            if stage in ('policy', 'witness', 'head'):
+                original = self.store._append
+                def kill_after_store(kind, record):
+                    original(kind, record)
+                    if kind == stage:
+                        os.kill(os.getpid(), signal.SIGKILL)
+                self.store._append = kill_after_store
+            elif stage == 'anchor':
+                original = self.anchors.append_before_policy_locked
+                def kill_after_anchor(*args, **kwargs):
+                    original(*args, **kwargs)
+                    os.kill(os.getpid(), signal.SIGKILL)
+                self.anchors.append_before_policy_locked = kill_after_anchor
+            else:
+                original = self.commands.append_locked
+                def kill_after_command(phase, *args, **kwargs):
+                    result = original(phase, *args, **kwargs)
+                    if phase == stage:
+                        os.kill(os.getpid(), signal.SIGKILL)
+                    return result
+                self.commands.append_locked = kill_after_command
+            self.restart_attempt(coordinator, wire, runtime, session)
+            os._exit(97)
+        _, status = os.waitpid(pid, 0)
+        self.assertTrue(os.WIFSIGNALED(status), f'Host child exited without signal: {status}')
+        self.assertEqual(os.WTERMSIG(status), signal.SIGKILL)
+        expected_phase = {'anchor': 'DRAINED', 'policy': 'DRAINED',
+            'witness': 'DRAINED', 'head': 'DRAINED'}.get(stage, stage)
+        self.assertEqual(self.commands.read()[-1]['phase'], expected_phase)
+        expected_status = {'policy': 'pending-policy', 'witness': 'pending-head',
+            'head': 'ready'}.get(stage)
+        if expected_status is not None:
+            self.assertEqual(self.store.read()['status'], expected_status)
+        fresh = self.fresh_installed_wire(runtime, session)
+        second = self.restart_attempt(fresh.installed_coordinator, fresh,
+            runtime, session, resume=True, nonce='5' * 64,
+            acknowledge=stage != 'OPEN_INTENT')
+        self.assertNotIn('error', second)
+        self.assertEqual(self.store.read()['revision'], 2)
+        self.assertEqual(self.commands.read()[-1]['phase'], 'OPEN_INTENT')
+
+    @unittest.skipUnless(hasattr(os, 'fork'), 'requires process fork')
+    def test_host_process_kill_after_drain_intent(self):
+        self.kill_host_and_resume_restart('DRAIN_INTENT')
+
+    @unittest.skipUnless(hasattr(os, 'fork'), 'requires process fork')
+    def test_host_process_kill_after_anchor(self):
+        self.kill_host_and_resume_restart('anchor')
+
+    @unittest.skipUnless(hasattr(os, 'fork'), 'requires process fork')
+    def test_host_process_kill_after_policy(self):
+        self.kill_host_and_resume_restart('policy')
+
+    @unittest.skipUnless(hasattr(os, 'fork'), 'requires process fork')
+    def test_host_process_kill_after_witness(self):
+        self.kill_host_and_resume_restart('witness')
+
+    @unittest.skipUnless(hasattr(os, 'fork'), 'requires process fork')
+    def test_host_process_kill_after_head(self):
+        self.kill_host_and_resume_restart('head')
+
+    @unittest.skipUnless(hasattr(os, 'fork'), 'requires process fork')
+    def test_host_process_kill_after_policy_committed(self):
+        self.kill_host_and_resume_restart('POLICY_COMMITTED')
+
+    @unittest.skipUnless(hasattr(os, 'fork'), 'requires process fork')
+    def test_host_process_kill_after_open_intent(self):
+        self.kill_host_and_resume_restart('OPEN_INTENT')
 
     def test_restart_reconciles_anchor_before_policy_without_new_intent(self):
         coordinator, wire, runtime, session = self.prepare_closed_restart()
