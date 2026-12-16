@@ -449,7 +449,14 @@ def ear24_v3_closed(c, client_file, source):
             assert store.read()['status'] == 'empty'
             assert CapacityAnchorJournal(c.directory, store.key).read() == []
             assert CapacityCommandJournal(c.directory, installed['project'], identity).read() == []
-            print('PASS EAR-24 exact installed Server F/S/C and empty Host capacity; Relay closed')
+            # The same completed empty phases must survive a new Server PID and
+            # Supervisor runtime. Repeating capacity-init must neither create
+            # a policy nor consume the first command witness.
+            capacity_supervisor(first_empty_capacity, installed_closed_observer_factory(c.directory))
+            assert store.read()['status'] == 'empty'
+            assert CapacityAnchorJournal(c.directory, store.key).read() == []
+            assert CapacityCommandJournal(c.directory, installed['project'], identity).read() == []
+            print('PASS EAR-24 installed F/S/C and restart-safe empty Host capacity; Relay closed')
 
         # A lost P cannot qualify another Host launch. The exact stock Server
         # can still be started without the Host binding and serves Community.
