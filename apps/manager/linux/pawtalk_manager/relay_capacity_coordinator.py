@@ -170,7 +170,7 @@ class CapacityCoordinator:
                 relay_id, generation, limits, expected_revision, operation_id,
                 command_revision, runtime, session, operator_plan)
             journal = self.commands._records_locked()
-            if journal and journal[-1]['phase'] != 'OPEN_CONFIRMED':
+            if journal and journal[-1]['phase'] not in ('OPEN_CONFIRMED', 'RESTART_CLOSED'):
                 raise CapacityQuarantined('Unreconciled durable Host command cannot be reissued')
             prior_host = self.store._state_locked()
             if journal:
@@ -179,6 +179,13 @@ class CapacityCoordinator:
                         or previous_command['capacityRevision'] != prior_host['policy']['capacityRevision']
                         or previous_command['policyDigest'] != prior_host['policy']['policyDigest']):
                     raise CapacityQuarantined('Host command high-water trails capacity policy')
+                if journal[-1]['phase'] == 'RESTART_CLOSED' and (
+                        current_f['digest'] != journal[-1]['restartFHead'] or
+                        str(current_f['revision']) != journal[-1]['restartFRevision'] or
+                        current_f['operation'] != journal[-1]['restartFOperation'] or
+                        runtime != journal[-1]['restartRuntimeInstanceID'] or
+                        session != journal[-1]['restartSessionNonce']):
+                    raise CapacityQuarantined('Restart F or exact runtime changed before policy')
             elif prior_host['status'] != 'empty':
                 raise CapacityQuarantined('Existing Host policy has no command high-water')
             predecessor = journal[-1]['command'] if journal else None
@@ -270,13 +277,10 @@ class CapacityCoordinator:
                 or not all(callable(predicate) for predicate in predicates)):
             raise CapacityWireError('Unqualified capacity proof peer or observation')
         command_bytes(command)
-        # The first Server S/C is committed while Relay is closed. Once its
-        # exact C is freshly observed, finish the Host OPEN_INTENT before an
-        # ordinary proof can authorize opening. A bootstrap request still sees
-        # predecessor C=0 and cannot take this path.
-        if (command['capacityRevision'] == '1' and
-                self.verified_server_c(command, command['commandRevision'],
-                                       self.commands_digest(command)) is True):
+        # A first or renewed Server S/C is committed while Relay is closed.
+        # Only its freshly observed exact C may finish the Host OPEN_INTENT.
+        if self.verified_server_c(command, command['commandRevision'],
+                                  self.commands_digest(command)) is True:
             try:
                 self.confirm_open(command)
             except CapacityQuarantined:

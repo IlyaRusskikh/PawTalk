@@ -1,6 +1,7 @@
 """Isolated Host A→P→M→H coordinator and crash-boundary tests."""
 
 import os
+from copy import deepcopy
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -13,7 +14,7 @@ from unittest.mock import patch
 from pawtalk_manager import controller, release
 from pawtalk_manager.config import lock, save
 from pawtalk_manager.relay_capacity_anchor import CapacityAnchorJournal
-from pawtalk_manager.relay_capacity_command_journal import CapacityCommandJournal
+from pawtalk_manager.relay_capacity_command_journal import CapacityCommandJournal, restart_server_s_digest
 from pawtalk_manager.relay_capacity_coordinator import CapacityCoordinator
 from pawtalk_manager.relay_capacity_identity import CapacityHostIdentity
 from pawtalk_manager.relay_capacity_operator_plan import broker_budget_digest
@@ -220,6 +221,98 @@ class CapacityCoordinatorTest(unittest.TestCase):
             self.coordinator.proof_provider(opened, 'e' * 64, PEER,
                 (self.coordinator.verified_live_server_f,
                  self.coordinator.verified_server_c, self.coordinator.verified_server_s))
+
+    def test_retired_restart_extends_policy_and_confirms_exact_new_open(self):
+        worker, result, drain = self.apply_async()
+        self.ack(drain)
+        worker.join(timeout=3)
+        self.assertNotIn('error', result)
+        old_open = result['opened']
+        old_digest = command_digest(old_open)
+        self.server_c = ('2', old_digest)
+        state = self.store.read()
+        self.server_s = {'schemaVersion': '1', 'hostAuthorityID': state['policy']['hostAuthorityID'],
+            'authorityEpoch': state['policy']['authorityEpoch'], 'relayID': RELAY,
+            'relayGeneration': GENERATION, 'capacityRevision': '1',
+            'policyDigest': state['policy']['policyDigest'],
+            'capacityHeadDigest': head_digest(state['head'])}
+        self.coordinator.confirm_open(old_open)
+        with lock(self.control / 'operation.lock', timeout=5):
+            self.commands.append_retire_intent_locked()
+            self.commands.append_retired_locked(lambda _epoch: True)
+        next_f = {'revision': F['revision'] + 1, 'operation': 'b' * 64, 'digest': 'c' * 64}
+        # Model the already qualified Server F transition; this test targets
+        # only Host capacity continuation from its durable successor.
+        with lock(self.floor.lock_file, timeout=5):
+            record = self.floor._read(PROJECT, GENERATION)
+            before = deepcopy(record)
+            record['authority']['committed'] = next_f
+            self.floor._lineage_commit(before, record, 'ADVANCE')
+            self.floor._save_floor(record)
+        new_runtime, new_session = 'd' * 64, 'e' * 64
+        with lock(self.control / 'operation.lock', timeout=5):
+            self.commands.append_restart_closed_locked(new_runtime, new_session,
+                next_f, restart_server_s_digest(self.server_s), '2', old_digest,
+                verified_old_runtime_closed=lambda retired: retired['phase'] == 'RETIRED',
+                verified_new_runtime=lambda runtime, session: (runtime, session) ==
+                    (new_runtime, new_session),
+                verified_host_policy=lambda _command, f: f == next_f,
+                verified_server_fsc=lambda *_: True)
+        new_wire = NeutralCapacityWire(KEY, lambda runtime, session, peer:
+            (runtime, session, peer) == (new_runtime, new_session, PEER),
+            lambda _command: True)
+        next_coordinator = CapacityCoordinator(self.floor, self.store, self.anchors,
+            new_wire, PROJECT, PEER, self.host_identity, self.commands,
+            lambda command, peer: peer == PEER and
+                (command['runtimeInstanceID'], command['sessionNonce']) == (new_runtime, new_session),
+            lambda _command, head, peer: peer == PEER and head == next_f,
+            lambda _command, revision, digest: (str(revision), digest) == self.server_c,
+            lambda _command, projection: projection == self.server_s,
+            lambda _command, head, peer: PINNED_BUDGETS if head == next_f and peer == PEER else None,
+            runtime_epoch=('2' * 64, 2345, '2026-12-17T13:34:56Z'))
+        result = {}
+
+        def renew():
+            try:
+                result['opened'] = next_coordinator.apply_after_drain(RELAY, GENERATION,
+                    LIMITS, 1, 'f' * 64, '1' * 64, 3, new_runtime, new_session, timeout=2)
+            except Exception as error:
+                result['error'] = error
+
+        thread = Thread(target=renew)
+        thread.start()
+        deadline = monotonic() + 2
+        while monotonic() < deadline:
+            with new_wire._condition:
+                pending = new_wire._command
+            if pending is not None:
+                break
+            sleep(0.005)
+        else:
+            thread.join(timeout=3)
+            self.fail(f'Restart DRAIN not published: {result!r}')
+        body = {'wireVersion': '1', 'kind': 'DRAINED', 'runtimeInstanceID': new_runtime,
+                'requestNonce': '2' * 64, 'commandRevision': pending['commandRevision'],
+                'commandDigest': command_digest(pending), 'sessionNonce': new_session,
+                'operationID': pending['operationID'], 'state': 'CLOSED'}
+        new_wire.exchange(_signed(body, KEY, REQUEST_DOMAIN), PEER)
+        thread.join(timeout=3)
+        self.assertNotIn('error', result)
+        new_open = result['opened']
+        self.assertEqual(new_open['commandRevision'], '4')
+        self.assertEqual(self.store.read()['revision'], 2)
+        self.assertEqual(self.commands.read()[-1]['phase'], 'OPEN_INTENT')
+        self.server_c = ('4', command_digest(new_open))
+        state = self.store.read()
+        self.server_s = {**self.server_s, 'capacityRevision': '2',
+            'policyDigest': state['policy']['policyDigest'],
+            'capacityHeadDigest': head_digest(state['head'])}
+        callbacks = (next_coordinator.verified_live_server_f,
+                     next_coordinator.verified_server_c, next_coordinator.verified_server_s)
+        proof = next_coordinator.proof_provider(new_open, '3' * 64, PEER, callbacks)
+        self.assertEqual(proof['commandDigest'], command_digest(new_open))
+        self.assertEqual(self.commands.read()[-1]['phase'], 'OPEN_CONFIRMED')
+        self.assertEqual(self.commands.read()[-1]['containerID'], '2' * 64)
 
     def test_torn_policy_retry_and_ram_command_restart_stays_closed(self):
         original = self.store._append

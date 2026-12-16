@@ -142,6 +142,26 @@ class RestartClosedBarrierTest(unittest.TestCase):
                 self.append('OPEN_CONFIRMED', self.open, '2', command_digest(self.open), epoch=epoch)
             self.assertEqual(self.journal.path.read_bytes(), original)
 
+    def test_restart_drain_requires_exact_closed_runtime_and_new_policy_revision(self):
+        self.old_open(True)
+        with lock(self.control / 'operation.lock', timeout=5):
+            self.journal.append_retire_intent_locked()
+            self.journal.append_retired_locked(lambda _epoch: True)
+        self.barrier('2', command_digest(self.open), self.s_digest)
+        drain = dict(self.open, desiredState='DRAIN', commandRevision='3',
+                     operationID='f' * 64, capacityRevision='2',
+                     policyDigest='a' * 64, hostAuthorityHead=self.f['digest'],
+                     runtimeInstanceID=self.new_runtime, sessionNonce=self.new_session)
+        original = self.journal.path.read_bytes()
+        for changed in ({'runtimeInstanceID': 'd' * 64}, {'sessionNonce': 'd' * 64},
+                        {'hostAuthorityHead': 'd' * 64}, {'capacityRevision': '3'}):
+            with self.subTest(changed=changed), self.assertRaises(CapacityQuarantined):
+                self.append('DRAIN_INTENT', {**drain, **changed}, '2', command_digest(self.open))
+            self.assertEqual(self.journal.path.read_bytes(), original)
+        accepted = self.append('DRAIN_INTENT', drain, '2', command_digest(self.open))
+        self.assertEqual(accepted['phase'], 'DRAIN_INTENT')
+        self.assertEqual(self.journal.read()[-1], accepted)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -384,11 +384,18 @@ class CapacityCommandJournal:
                 raise CapacityQuarantined('Retirement confirmation changed exact process')
             return
         if phase == 'DRAIN_INTENT':
-            if (last['phase'] != 'OPEN_CONFIRMED' or command['desiredState'] != 'DRAIN'
+            if (last['phase'] not in ('OPEN_CONFIRMED', 'RESTART_CLOSED') or command['desiredState'] != 'DRAIN'
                     or decimal(command['commandRevision']) != decimal(last['command']['commandRevision']) + 1
                     or record['observedServerRevision'] != last['command']['commandRevision']
                     or record['observedServerDigest'] != last['commandDigest']):
                 raise CapacityQuarantined('New DRAIN does not extend confirmed Server C')
+            if last['phase'] == 'RESTART_CLOSED' and (
+                    command['runtimeInstanceID'] != last['restartRuntimeInstanceID'] or
+                    command['sessionNonce'] != last['restartSessionNonce'] or
+                    command['hostAuthorityHead'] != last['restartFHead'] or
+                    decimal(command['capacityRevision']) !=
+                    decimal(last['command']['capacityRevision']) + 1):
+                raise CapacityQuarantined('Restart DRAIN does not bind the closed successor')
         elif phase == 'OPEN_INTENT':
             if (last['phase'] != 'POLICY_COMMITTED' or command['desiredState'] != 'OPEN'
                     or decimal(command['commandRevision']) != decimal(last['command']['commandRevision']) + 1
