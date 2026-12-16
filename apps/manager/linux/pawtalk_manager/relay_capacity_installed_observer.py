@@ -298,6 +298,7 @@ def installed_closed_observer_factory(control_root):
                             'serverSDigest': s_digest,
                             'sourceCRevision': retired['observedServerRevision'],
                             'sourceCDigest': retired['observedServerDigest'],
+                            'brokerBudgetDigest': state['policy']['operatorPlan']['brokerBudgetDigest'],
                             'renewOperationID': last['renewOperationID'],
                             'intentDigest': last['recordDigest']}
 

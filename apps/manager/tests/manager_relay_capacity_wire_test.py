@@ -138,7 +138,8 @@ class CapacityWireTest(unittest.TestCase):
         result = {'phase': 'INTENT', 'sourceFRevision': '1',
                   'sourceFOperation': 'a' * 64, 'sourceFHead': 'b' * 64,
                   'sourceCRevision': '1', 'sourceCDigest': command_digest(opened),
-                  'serverSDigest': 'd' * 64, 'renewOperationID': 'e' * 64,
+                  'serverSDigest': 'd' * 64, 'brokerBudgetDigest': '1' * 64,
+                  'renewOperationID': 'e' * 64,
                   'intentDigest': 'f' * 64}
         calls = []
         channel = NeutralCapacityWire(KEY, self.channel.current_runtime,

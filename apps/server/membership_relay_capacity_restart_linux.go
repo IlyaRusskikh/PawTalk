@@ -15,13 +15,22 @@ import (
 const relayCapacityRestartServerSDomain = "pawtalk/relay-capacity/restart-server-s/v1"
 
 type relayCapacityRestartPermit struct {
-	phase           string
-	sourceF         relayHostAuthorityHead
-	sourceCRevision uint64
-	sourceCDigest   string
-	serverSDigest   string
-	operation       string
-	intentDigest    string
+	phase              string
+	sourceF            relayHostAuthorityHead
+	sourceCRevision    uint64
+	sourceCDigest      string
+	serverSDigest      string
+	brokerBudgetDigest string
+	operation          string
+	intentDigest       string
+}
+
+func relayCapacityRestartBudgetsMatch(budgets map[string]any, expected string) bool {
+	if relayCapacityString(budgets, "state") != "PINNED" || !relayCapacityHex(expected, false) {
+		return false
+	}
+	raw, err := json.Marshal(budgets)
+	return err == nil && relayCapacityDigest("pawtalk/relay-capacity/broker-budget/v1", raw) == expected
 }
 
 // renewInstalledRelayCoverage performs the one Host-permitted F change while
@@ -70,7 +79,7 @@ func renewInstalledRelayCoverage(ctx context.Context, store *membershipStore,
 			return errRelayHostObservationDenied
 		}
 		budgets, err := readRelayCapacityBrokerBudgetObservation(ctx, tx, gate.authority.scope)
-		if err != nil || relayCapacityString(budgets, "state") != "PINNED" {
+		if err != nil || !relayCapacityRestartBudgetsMatch(budgets, permit.brokerBudgetDigest) {
 			return errRelayHostObservationDenied
 		}
 		previous, err := readRelayInactivityCoverage(ctx, tx, gate.authority.scope)
@@ -121,7 +130,7 @@ func (client *relayCapacityNeutralClient) getRestartF(ctx context.Context,
 	if !ok || !relayCapacityFields(restart, []string{
 		"phase", "sourceFRevision", "sourceFOperation", "sourceFHead",
 		"sourceCRevision", "sourceCDigest", "serverSDigest",
-		"renewOperationID", "intentDigest"}) {
+		"brokerBudgetDigest", "renewOperationID", "intentDigest"}) {
 		return nil, errRelayCapacityNeutral
 	}
 	phase := relayCapacityString(restart, "phase")
@@ -139,7 +148,7 @@ func (client *relayCapacityNeutralClient) getRestartF(ctx context.Context,
 		return nil, errRelayCapacityNeutral
 	}
 	for _, field := range []string{"sourceFOperation", "sourceFHead", "sourceCDigest",
-		"serverSDigest", "renewOperationID", "intentDigest"} {
+		"serverSDigest", "brokerBudgetDigest", "renewOperationID", "intentDigest"} {
 		if !relayCapacityHex(relayCapacityString(restart, field), false) {
 			return nil, errRelayCapacityNeutral
 		}
@@ -147,8 +156,11 @@ func (client *relayCapacityNeutralClient) getRestartF(ctx context.Context,
 	s, ok := observation["s"].(map[string]any)
 	c, cOK := observation["c"].(map[string]any)
 	f, fOK := observation["f"].(map[string]any)
+	budgets, budgetOK := observation["brokerBudgets"].(map[string]any)
+	budgetDigest := relayCapacityString(restart, "brokerBudgetDigest")
 	rawS, err := json.Marshal(s)
-	if !ok || !cOK || !fOK || err != nil ||
+	if !ok || !cOK || !fOK || !budgetOK || err != nil ||
+		!relayCapacityRestartBudgetsMatch(budgets, budgetDigest) ||
 		relayCapacityDigest(relayCapacityRestartServerSDomain, rawS) !=
 			relayCapacityString(restart, "serverSDigest") ||
 		relayCapacityString(c, "commandRevision") !=
@@ -172,7 +184,8 @@ func (client *relayCapacityNeutralClient) getRestartF(ctx context.Context,
 	}
 	return &relayCapacityRestartPermit{phase: phase, sourceF: source,
 		sourceCRevision: cRevision, sourceCDigest: relayCapacityString(restart, "sourceCDigest"),
-		serverSDigest: relayCapacityString(restart, "serverSDigest"),
-		operation:     relayCapacityString(restart, "renewOperationID"),
-		intentDigest:  relayCapacityString(restart, "intentDigest")}, nil
+		serverSDigest:      relayCapacityString(restart, "serverSDigest"),
+		brokerBudgetDigest: budgetDigest,
+		operation:          relayCapacityString(restart, "renewOperationID"),
+		intentDigest:       relayCapacityString(restart, "intentDigest")}, nil
 }

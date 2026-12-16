@@ -58,7 +58,7 @@ _INTAKE_PAUSE_RESPONSE_KEYS = _RESPONSE_KEYS | {'pausedIngress', 'fDigest', 'sDi
 _RESTART_F_RESPONSE_KEYS = _RESPONSE_KEYS | {'restart'}
 _RESTART_F_FIELDS = {'phase', 'sourceFRevision', 'sourceFOperation', 'sourceFHead',
                      'serverSDigest', 'sourceCRevision', 'sourceCDigest',
-                     'renewOperationID', 'intentDigest'}
+                     'brokerBudgetDigest', 'renewOperationID', 'intentDigest'}
 _OBSERVATION_REQUEST_KEYS = _REQUEST_KEYS | {'observationNonce', 'observation'}
 _QUALIFIED_REQUEST_KEYS = _OBSERVATION_REQUEST_KEYS
 _CHALLENGE_RESPONSE_KEYS = _RESPONSE_KEYS | {'observationNonce', 'observationScope'}
