@@ -487,6 +487,15 @@ def ear24_v3_closed(c, client_file, source, *, open_v2=False):
                     'operatorPlan': sample_plan(budgets), 'brokerBudgets': budgets}
                 stage_plan(c.directory, canonical_bytes(selection))
 
+                observed_owner = {}
+                installed_factory = installed_closed_observer_factory(c.directory)
+
+                def capture_installed_owner(*args):
+                    wire = installed_factory(*args)
+                    observed_owner.update(wire=wire, peer=args[0].peer,
+                        binding=args[1], key=args[2])
+                    return wire
+
                 def first_policy(_operator, current):
                     exact = observe_relay_checkpoint_operator(Path(runtime_root), os.getpid())
                     request = {'runtimeId': exact, 'relayId': relay_id, 'generation': generation,
@@ -513,10 +522,29 @@ def ear24_v3_closed(c, client_file, source, *, open_v2=False):
                         except (AssertionError, OSError, TimeoutError):
                             time.sleep(0.25)
                     else:
-                        raise AssertionError('Ordinary installed Relay did not reach verified OPEN')
+                        from pawtalk_manager.relay_capacity_wire import neutral_runtime_ids
+                        wire = observed_owner['wire']
+                        runtime_id, session_id = neutral_runtime_ids(
+                            observed_owner['binding'], observed_owner['key'])
+                        refreshed = request_relay_capacity_observation(
+                            Path(runtime_root), os.getpid(), exact)
+                        snapshot = wire.observation_cache.snapshot(
+                            runtime_id, session_id, observed_owner['peer'])
+                        phases = [entry['phase'] for entry in CapacityCommandJournal(
+                            c.directory, installed['project'], identity).read()]
+                        summary = None if snapshot is None else {
+                            'fRevision': snapshot['f']['revision'],
+                            'sRevision': None if snapshot['s'] is None else snapshot['s']['capacityRevision'],
+                            'cRevision': None if snapshot['c'] is None else snapshot['c']['commandRevision'],
+                            'brokerState': snapshot['brokerBudgets']['state'],
+                        }
+                        raise AssertionError('Ordinary installed Relay did not reach verified OPEN: '
+                            f'Host={store.read()["status"]!r}, phases={phases!r}, '
+                            f'observation={refreshed!r}, snapshot={summary!r}, '
+                            f'command={None if wire._command is None else wire._command["desiredState"]!r}')
                     assert current['Config']['User'] == '65532:65532'
 
-                capacity_supervisor(first_policy, installed_closed_observer_factory(c.directory),
+                capacity_supervisor(first_policy, capture_installed_owner,
                                     expected_relay=200)
                 assert store.read()['status'] == 'ready'
                 assert CapacityCommandJournal(c.directory, installed['project'], identity).read()[-1]['phase'] == 'OPEN_CONFIRMED'
