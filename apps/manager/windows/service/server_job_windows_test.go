@@ -245,7 +245,7 @@ func TestWindowsServerJobDrainsControllerAndDescendant(t *testing.T) {
 				t.Fatal(err)
 			}
 			break
-		} else if !os.IsNotExist(err) {
+		} else if !os.IsNotExist(err) && !errors.Is(err, windows.ERROR_SHARING_VIOLATION) {
 			t.Fatal(err)
 		}
 		select {
