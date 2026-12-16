@@ -182,6 +182,98 @@ func TestRelayCapacityFirstBootstrapCommitsClosedAndRejectsRetry(t *testing.T) {
 	}
 }
 
+func TestQualifiedCapacityDriverRunsFirstDrainBootstrapAndConfirmedOpen(t *testing.T) {
+	fixture := newProtectedRelayEnrollmentTestFixture(t)
+	store := fixture.runtime.store
+	for _, setting := range []string{`PRAGMA journal_mode=WAL`, `PRAGMA synchronous=FULL`} {
+		if _, err := store.db.ExecContext(t.Context(), setting); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := store.createRelayCapacityProjectionTable(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	base := map[string]any{
+		"wireVersion": "1", "commandRevision": "1", "operationID": strings.Repeat("3", 64),
+		"desiredState": "DRAIN", "hostAuthorityID": strings.Repeat("4", 64),
+		"authorityEpoch": strings.Repeat("5", 64), "hostAuthorityHead": fixture.initial.Digest,
+		"relayID": fixture.scope.RelayID, "relayGeneration": fixture.scope.GenerationID,
+		"capacityRevision": "1", "policyDigest": strings.Repeat("6", 64),
+		"runtimeInstanceID": strings.Repeat("7", 64), "sessionNonce": strings.Repeat("8", 64),
+	}
+	decode := func(record map[string]any) *relayCapacityCommand {
+		raw, err := json.Marshal(record)
+		if err != nil {
+			t.Fatal(err)
+		}
+		command, err := decodeRelayCapacityCommand(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return command
+	}
+	drain := decode(base)
+	opened := make(map[string]any, len(base))
+	for name, value := range base {
+		opened[name] = value
+	}
+	opened["commandRevision"], opened["operationID"], opened["desiredState"] = "2", strings.Repeat("9", 64), "OPEN"
+	open := decode(opened)
+	host := &relayCapacityLifecycleTestHost{commands: []*relayCapacityCommand{drain, open, open, open},
+		proof: map[string]any{
+			"hostAuthorityID": opened["hostAuthorityID"], "authorityEpoch": opened["authorityEpoch"],
+			"relayID": fixture.scope.RelayID, "relayGeneration": fixture.scope.GenerationID,
+			"capacityRevision": "1", "policyDigest": opened["policyDigest"],
+			"capacityHeadDigest": strings.Repeat("a", 64),
+			"limits": map[string]any{"maxProfiles": "50", "maxConnections": "25",
+				"maxAttachmentBytes": "2000000000", "maxQueuedBytes": "128000000", "messageTTLMs": "1209600000"},
+		}}
+	lifecycle := newManagedRelayLifecycleHTTP(http.NotFoundHandler())
+	preparations := 0
+	driver := &relayCapacityManagedDriver{host: host, lifecycle: lifecycle, runtime: fixture.runtime,
+		store: store, scope: fixture.scope, clock: time.Now, allowFirstBootstrap: true,
+		readF: func(context.Context) (relayHostAuthorityHead, error) { return fixture.initial, nil },
+		qualify: func(context.Context, *relayCapacityCommand, *relayCapacityProofContent, relayHostAuthorityHead) error {
+			return nil
+		},
+		ownerForSnapshot: func(relayCapacitySnapshot) (standaloneRelayOwner, error) {
+			preparations++
+			return func(_ context.Context, writer *membershipStore, _ string) (*relayMailboxHTTPHandler, func(), error) {
+				if writer != store {
+					return nil, nil, errRelayCapacityLifecycle
+				}
+				return newRelayMailboxHTTPHandler(relayDeviceMailbox{gate: fixture.gate}, 1).(*relayMailboxHTTPHandler),
+					func() {}, nil
+			}, nil
+		}}
+	host.before = func(index int) {
+		switch index {
+		case 1:
+			if lifecycle.active != nil || host.acks != 1 {
+				t.Error("first DRAIN did not leave Relay closed and acknowledged")
+			}
+		case 2:
+			stored, err := store.readRelayCapacityProjection(t.Context())
+			if err != nil || stored.revision != 2 || lifecycle.active != nil || preparations != 0 {
+				t.Errorf("first S/C was not committed closed: revision %d, error %v", stored.revision, err)
+			}
+			host.denyGet = true // Host confirmation is temporarily unavailable.
+		case 3:
+			host.denyGet = false
+		case 4:
+			if lifecycle.active == nil || preparations != 1 {
+				t.Error("first confirmed OPEN was not installed before Host loss")
+			}
+		}
+	}
+	if err := driver.run(t.Context(), time.Millisecond); err == nil || err.Error() != "Host lost" {
+		t.Fatalf("first-policy driver did not reach confirmed OPEN and Host loss: %v; poll=%d ACKs=%d owners=%d GETs=%d", err, host.index, host.acks, preparations, host.getCalls)
+	}
+	if host.acks != 1 || preparations != 1 || lifecycle.active != nil {
+		t.Fatalf("first-policy lifecycle leaked after Host loss: ACKs %d, owners %d", host.acks, preparations)
+	}
+}
+
 func (host *relayCapacityLifecycleTestHost) acknowledgeDrained(_ context.Context, command *relayCapacityCommand) error {
 	if relayCapacityString(command.record, "desiredState") != "DRAIN" {
 		return errRelayCapacityLifecycle

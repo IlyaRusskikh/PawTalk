@@ -14,10 +14,11 @@ import (
 )
 
 // The opt-in installed starter can construct this driver from an exact Host
-// transport and trusted launch policy. Ordinary startup supplies neither that
-// policy nor a first-S bootstrap; production OPEN remains closed until the
-// installer qualifies P/H/M/F, aggregate quotas and S/C.
+// transport and trusted launch policy. Ordinary startup does not select it or
+// supply that policy; production OPEN remains closed until the installer
+// qualifies P/H/M/F, aggregate quotas and S/C.
 var errRelayCapacityLifecycle = errors.New("managed Relay capacity lifecycle is not qualified")
+var errRelayCapacityFirstConfirmationPending = errors.New("first Relay capacity confirmation is pending")
 
 type relayCapacityManagedHost interface {
 	poll(context.Context) (*relayCapacityCommand, error)
@@ -30,16 +31,17 @@ type relayCapacityBootstrapHost interface {
 }
 
 type relayCapacityManagedDriver struct {
-	host             relayCapacityManagedHost
-	lifecycle        *relayLifecycleHTTP
-	runtime          *protectedRuntime
-	store            *membershipStore
-	scope            relaypolicy.FriendCodeScope
-	roomDir          string
-	clock            func() time.Time
-	readF            func(context.Context) (relayHostAuthorityHead, error)
-	qualify          func(context.Context, *relayCapacityCommand, *relayCapacityProofContent, relayHostAuthorityHead) error
-	ownerForSnapshot func(relayCapacitySnapshot) (standaloneRelayOwner, error)
+	host                relayCapacityManagedHost
+	lifecycle           *relayLifecycleHTTP
+	runtime             *protectedRuntime
+	store               *membershipStore
+	scope               relaypolicy.FriendCodeScope
+	roomDir             string
+	clock               func() time.Time
+	readF               func(context.Context) (relayHostAuthorityHead, error)
+	qualify             func(context.Context, *relayCapacityCommand, *relayCapacityProofContent, relayHostAuthorityHead) error
+	ownerForSnapshot    func(relayCapacitySnapshot) (standaloneRelayOwner, error)
+	allowFirstBootstrap bool // only the exact installed Host composition may select this path
 }
 
 func newRelayCapacityManagedDriver(host relayCapacityManagedHost, lifecycle *relayLifecycleHTTP,
@@ -77,7 +79,12 @@ func newQualifiedRelayCapacityManagedDriver(host relayCapacityManagedHost, lifec
 	if err != nil {
 		return nil, err
 	}
-	return newRelayCapacityManagedDriver(host, lifecycle, runtime, scope, roomDir, clock, qualify, owner)
+	driver, err := newRelayCapacityManagedDriver(host, lifecycle, runtime, scope, roomDir, clock, qualify, owner)
+	if err != nil {
+		return nil, err
+	}
+	driver.allowFirstBootstrap = true
+	return driver, nil
 }
 
 func (driver *relayCapacityManagedDriver) ready() bool {
@@ -130,20 +137,32 @@ func (driver *relayCapacityManagedDriver) bootstrapInitial(ctx context.Context) 
 	if !driver.ready() || ctx == nil || ctx.Err() != nil {
 		return errRelayCapacityLifecycle
 	}
+	command, err := driver.host.poll(ctx)
+	if err != nil {
+		return errRelayCapacityLifecycle
+	}
+	return driver.bootstrapInitialCommand(ctx, command, false)
+}
+
+func (driver *relayCapacityManagedDriver) bootstrapInitialCommand(ctx context.Context,
+	command *relayCapacityCommand, afterDrain bool) error {
+	if !driver.ready() || ctx == nil || ctx.Err() != nil {
+		return errRelayCapacityLifecycle
+	}
 	bootstrap, ok := driver.host.(relayCapacityBootstrapHost)
 	if !ok {
 		return errRelayCapacityLifecycle
 	}
 	driver.lifecycle.mu.Lock()
 	closed := driver.lifecycle.active == nil && driver.lifecycle.managedClosed &&
-		driver.lifecycle.managedRevision == 0 && driver.lifecycle.managedAction == "" &&
-		!driver.lifecycle.managedDraining
+		!driver.lifecycle.managedDraining &&
+		((!afterDrain && driver.lifecycle.managedRevision == 0 && driver.lifecycle.managedAction == "") ||
+			(afterDrain && driver.lifecycle.managedRevision == 1 && driver.lifecycle.managedAction == "DRAIN"))
 	driver.lifecycle.mu.Unlock()
 	if !closed {
 		return errRelayCapacityLifecycle
 	}
-	command, err := driver.host.poll(ctx)
-	if err != nil || command == nil || command.revision != 2 ||
+	if command == nil || command.revision != 2 ||
 		relayCapacityString(command.record, "desiredState") != "OPEN" ||
 		relayCapacityString(command.record, "capacityRevision") != "1" {
 		return errRelayCapacityLifecycle
@@ -194,7 +213,31 @@ func (driver *relayCapacityManagedDriver) step(ctx context.Context) error {
 		return err
 	}
 	prior, err := driver.store.readRelayCapacityProjection(ctx)
-	if err != nil || command.revision < prior.revision {
+	if err != nil {
+		if !driver.allowFirstBootstrap || relayCapacityString(command.record, "capacityRevision") != "1" {
+			return errRelayCapacityLifecycle
+		}
+		observedF, state, stateErr := driver.store.readRelayCapacitySchemaStateWithFullF(ctx, driver.scope)
+		if stateErr != nil || observedF != localF || state != relayCapacitySchemaEmpty {
+			return errRelayCapacityLifecycle
+		}
+		operation := relayCapacityString(command.record, "operationID")
+		switch relayCapacityString(command.record, "desiredState") {
+		case "DRAIN":
+			if command.revision != 1 {
+				return errRelayCapacityLifecycle
+			}
+			if err := driver.lifecycle.drainManaged(ctx, command.revision, operation, command.digest); err != nil {
+				return err
+			}
+			return driver.host.acknowledgeDrained(ctx, command)
+		case "OPEN":
+			return driver.bootstrapInitialCommand(ctx, command, true)
+		default:
+			return errRelayCapacityLifecycle
+		}
+	}
+	if command.revision < prior.revision {
 		// Even DRAIN is ordered against the durable C high-water; a lost S is
 		// never interpreted as an invitation to accept an old Host command.
 		return errRelayCapacityLifecycle
@@ -222,6 +265,18 @@ func (driver *relayCapacityManagedDriver) step(ctx context.Context) error {
 func (driver *relayCapacityManagedDriver) retainOpen(ctx context.Context, command *relayCapacityCommand,
 	localF relayHostAuthorityHead, prior relayCapacityStoredProjection) error {
 	proof, err := driver.host.getCapacity(ctx, command, localF, prior.projection, driver.clock)
+	if err != nil && driver.allowFirstBootstrap && command.revision == 2 && prior.revision == 2 &&
+		relayCapacityString(command.record, "capacityRevision") == "1" {
+		driver.lifecycle.mu.Lock()
+		closed := driver.lifecycle.active == nil && driver.lifecycle.managedClosed &&
+			!driver.lifecycle.managedDraining &&
+			(driver.lifecycle.managedRevision == 1 && driver.lifecycle.managedAction == "DRAIN" ||
+				driver.lifecycle.managedRevision == 2 && driver.lifecycle.managedAction == "OPEN")
+		driver.lifecycle.mu.Unlock()
+		if closed {
+			return errRelayCapacityFirstConfirmationPending
+		}
+	}
 	if err != nil || driver.qualify(ctx, command, proof, localF) != nil {
 		return errRelayCapacityLifecycle
 	}
@@ -241,13 +296,16 @@ func (driver *relayCapacityManagedDriver) retainOpen(ctx context.Context, comman
 	driver.lifecycle.mu.Unlock()
 	if !opened {
 		// A first S/C may have been committed while the Relay remained closed.
-		// A virgin lifecycle or a failed preparation of this exact confirmed
-		// command may retry. An explicit drain or Host loss changes the action
-		// to CLOSED and cannot reopen the same revision.
+		// A virgin lifecycle, the first Host DRAIN followed by committed S/C,
+		// or a failed preparation of this exact confirmed command may retry.
+		// An explicit drain or Host loss closes the lifecycle and fences replay.
 		driver.lifecycle.mu.Lock()
 		retryable := driver.lifecycle.active == nil && driver.lifecycle.managedClosed &&
 			!driver.lifecycle.managedDraining &&
 			(driver.lifecycle.managedRevision == 0 && driver.lifecycle.managedAction == "" ||
+				driver.allowFirstBootstrap && command.revision == 2 && prior.revision == 2 &&
+					relayCapacityString(command.record, "capacityRevision") == "1" &&
+					driver.lifecycle.managedRevision == 1 && driver.lifecycle.managedAction == "DRAIN" ||
 				driver.lifecycle.managedRevision == command.revision &&
 					driver.lifecycle.managedAction == "OPEN" &&
 					driver.lifecycle.managedOperation == relayCapacityString(command.record, "operationID") &&
@@ -362,7 +420,7 @@ func (driver *relayCapacityManagedDriver) run(ctx context.Context, interval time
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
-		if err := driver.step(ctx); err != nil {
+		if err := driver.step(ctx); err != nil && !errors.Is(err, errRelayCapacityFirstConfirmationPending) {
 			return err
 		}
 		select {
