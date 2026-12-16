@@ -9,6 +9,7 @@ import unittest
 from unittest.mock import patch
 
 from manager_relay_capacity_operator_plan_test import BUDGETS, LIMITS, plan
+from pawtalk_manager.relay_capacity_operator_plan import broker_budget_digest
 from pawtalk_manager.relay_capacity_records import canonical_bytes
 from pawtalk_manager.relay_operator_launch_plan import (_decode, clear_launch_plan,
     launch_plan_file, read_staged_plan, require_first_policy_selection,
@@ -33,6 +34,14 @@ class OperatorLaunchPlanTest(unittest.TestCase):
         changed['brokerBudgets']['device']['maxBytes'] = '160000001'
         with self.assertRaises(ValueError):
             _decode(canonical_bytes(changed))
+        for max_bytes in ('64000000', '160000000'):
+            changed = copy.deepcopy(selection)
+            changed['brokerBudgets']['device']['maxBytes'] = max_bytes
+            changed['operatorPlan']['brokerBudgetDigest'] = broker_budget_digest(
+                changed['brokerBudgets'])
+            with self.subTest(max_bytes=max_bytes), self.assertRaisesRegex(
+                    ValueError, 'Logical queue and physical broker capacity differ'):
+                _decode(canonical_bytes(changed))
         changed = copy.deepcopy(selection)
         changed['operatorPlan']['friendRequest']['maxReservations'] = '99'
         with self.assertRaises(ValueError):

@@ -26,7 +26,7 @@ CONTEXT = {'hostAuthorityID': '1' * 64, 'authorityEpoch': '2' * 64,
 LIMITS = {'maxProfiles': '50', 'maxConnections': '25', 'maxAttachmentBytes': '2000000000',
           'maxQueuedBytes': '128000000', 'messageTTLMs': '1209600000'}
 BUDGETS = {'state': 'PINNED', 'device': {
-    'streamID': 'PAWTALK_MAILBOX_' + 'a' * 64, 'maxRecords': '1000', 'maxBytes': '160000000',
+    'streamID': 'PAWTALK_MAILBOX_' + 'a' * 64, 'maxRecords': '1000', 'maxBytes': '123846400',
     'payloadOverheadBytes': '512', 'markerBytes': '512'}, 'firstContact': {
     'maxEnvelopeBytes': '4096', 'maxReservedBytes': '4000000', 'maxReservations': '100',
     'maxRetainedReservations': '100', 'resolutions': '1'}}

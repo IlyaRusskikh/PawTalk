@@ -27,7 +27,7 @@ class TerminalMenuTests(unittest.TestCase):
             if label.startswith('Relay '):
                 return LIMITS[label.split(' ')[1]]
             if label.startswith('broker.'):
-                values = {'maxRecords': '1000', 'maxBytes': '64000000',
+                values = {'maxRecords': '1000', 'maxBytes': '123846400',
                           'payloadOverheadBytes': '512', 'markerBytes': '512'}
                 return values[label.split(' ')[0][7:]]
             section = label.split('[')[1].split(']')[0]
@@ -36,7 +36,7 @@ class TerminalMenuTests(unittest.TestCase):
         ui = SimpleNamespace(prompt=answer)
         raw = cli._tui_relay_collect_plan(ui, '4' * 64, '5' * 64)
         self.assertEqual(_decode(raw)['limits'], LIMITS)
-        self.assertEqual(_decode(raw)['brokerBudgets']['device']['maxBytes'], '64000000')
+        self.assertEqual(_decode(raw)['brokerBudgets']['device']['maxBytes'], '123846400')
         self.assertEqual(cli._tui_relay_stream_id('4' * 64, '5' * 64),
             'PAWTALK_MAILBOX_' + '0ea952f931ece0b9f5d9fdb275d1160f4c0d5289539ba8ca85ef90c0a3745a08')
         self.assertIsNone(cli._tui_relay_collect_plan(SimpleNamespace(prompt=lambda *_: None), '4' * 64, '5' * 64))
@@ -122,7 +122,7 @@ class TerminalMenuTests(unittest.TestCase):
             if label.startswith('Relay '):
                 return LIMITS[label.split(' ')[1]]
             if label.startswith('broker.'):
-                return {'maxRecords': '1000', 'maxBytes': '64000000',
+                return {'maxRecords': '1000', 'maxBytes': '123846400',
                     'payloadOverheadBytes': '512', 'markerBytes': '512'}[label.split(' ')[0][7:]]
             section = label.split('[')[1].split(']')[0]
             field = label.split(' · ')[1].split(' ')[0]

@@ -1409,6 +1409,7 @@ def _tui_relay_collect_plan(ui, relay_id, generation):
     first_bytes = (int(first['maxReservedBytes']) + int(first['maxReservations']) *
                    int(device['payloadOverheadBytes']) + first_records * int(device['markerBytes']))
     if (queue_bytes <= 0 or first_records > signed_max or first_bytes > signed_max or
+            int(values['maxQueuedBytes']) > int(device['maxBytes']) + first_bytes or
             int(device['maxBytes']) > int(plan['checkpoint']['maxBrokerBytes']) or
             first_bytes > int(plan['checkpoint']['maxBrokerBytes']) - int(device['maxBytes']) or
             int(first['maxEnvelopeBytes']) > 256 * 1024 or

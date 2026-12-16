@@ -36,7 +36,7 @@ LIMITS = {'maxProfiles': '50', 'maxConnections': '25', 'maxAttachmentBytes': '20
 KEY = bytes(range(1, 33))
 PEER = (1234, 65532, 65532)
 PINNED_BUDGETS = {'state': 'PINNED', 'device': {
-    'streamID': 'PAWTALK_MAILBOX_' + 'a' * 64, 'maxRecords': '1000', 'maxBytes': '160000000',
+    'streamID': 'PAWTALK_MAILBOX_' + 'a' * 64, 'maxRecords': '1000', 'maxBytes': '123846400',
     'payloadOverheadBytes': '512', 'markerBytes': '512'}, 'firstContact': {
     'maxEnvelopeBytes': '4096', 'maxReservedBytes': '4000000', 'maxReservations': '100',
     'maxRetainedReservations': '100', 'resolutions': '1'}}

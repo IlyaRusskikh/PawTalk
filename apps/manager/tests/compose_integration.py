@@ -478,7 +478,10 @@ def ear24_v3_closed(c, client_file, source, *, open_v2=False):
                 budgets = json.loads(json.dumps(SAMPLE_BUDGETS))
                 budgets['device']['streamID'] = 'PAWTALK_MAILBOX_' + hashlib.sha256(
                     ('pawtalk-mailbox-stream\x00' + relay_id + '\x00' + generation).encode('ascii')).hexdigest()
-                budgets['device']['maxBytes'] = '64000000'
+                # The physical budget must cover the logical 128 MB queue
+                # while staying inside the same 128 MB Host checkpoint. The
+                # pinned first-contact reserve is 4,153,600 bytes.
+                budgets['device']['maxBytes'] = '123846400'
                 selection = {'schemaVersion': '2', 'relayID': relay_id,
                     'relayGeneration': generation, 'limits': SAMPLE_LIMITS,
                     'operatorPlan': sample_plan(budgets), 'brokerBudgets': budgets}
@@ -494,8 +497,14 @@ def ear24_v3_closed(c, client_file, source, *, open_v2=False):
                     retained = Path(runtime_root) / 'first-capacity-policy.json'
                     retained.write_bytes(canonical_bytes(request))
                     retained.chmod(0o600)
-                    assert request_relay_capacity_first_policy(Path(runtime_root), os.getpid(),
-                        json.loads(retained.read_bytes())) == {'status': 'intent-published'}
+                    result = request_relay_capacity_first_policy(Path(runtime_root), os.getpid(),
+                        json.loads(retained.read_bytes()))
+                    if result != {'status': 'intent-published'}:
+                        phases = [entry['phase'] for entry in CapacityCommandJournal(
+                            c.directory, installed['project'], identity).read()]
+                        raise AssertionError('First capacity intent was not published: '
+                            f'result={result!r}, Host status={store.read()["status"]!r}, '
+                            f'command phases={phases!r}')
                     deadline = time.monotonic() + 90
                     while time.monotonic() < deadline:
                         try:

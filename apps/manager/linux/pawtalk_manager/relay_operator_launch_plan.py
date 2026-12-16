@@ -57,6 +57,18 @@ def _decode(raw):
                                      ('resolutions', 'resolutions')):
         if friend[plan_field] != first[budget_field]:
             raise ValueError('First-contact broker budget differs from operator plan')
+    # The Coordinator requires the logical queue bound to fit the exact
+    # physical broker reservation. The Server also requires the reservation
+    # to fit the checkpoint. Reject an impossible choice before staging it.
+    device = value['brokerBudgets']['device']
+    retained = max(int(first['maxReservations']), int(first['maxRetainedReservations']))
+    records = retained * (2 if first['resolutions'] == '1' else 1)
+    physical = (int(device['maxBytes']) + int(first['maxReservedBytes']) +
+                int(first['maxReservations']) * int(device['payloadOverheadBytes']) +
+                records * int(device['markerBytes']))
+    if not (int(value['limits']['maxQueuedBytes']) <= physical <=
+            int(value['operatorPlan']['checkpoint']['maxBrokerBytes'])):
+        raise ValueError('Logical queue and physical broker capacity differ')
     return value
 
 
