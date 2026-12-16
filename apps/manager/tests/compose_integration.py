@@ -382,6 +382,75 @@ def ear24_v3_closed(c, client_file, source):
                     c.runtime.stop(installed, config)
                     future.result(timeout=30)
 
+            # Exercise the installed two-process capacity bootstrap on the exact
+            # ordinary Server image. The first live F creates Host identity; the
+            # next pinned launch creates and confirms only the empty Server schema,
+            # then initializes empty Host journals. No owner or OPEN is supplied.
+            from pawtalk_manager.relay_checkpoint_operator import (
+                RelayCheckpointOperator, request_relay_capacity_identity,
+                request_relay_capacity_observation, request_relay_capacity_empty_init,
+            )
+            from pawtalk_manager.relay_capacity_installed_observer import installed_closed_observer_factory
+            from pawtalk_manager.relay_capacity_installed_identity import InstalledCapacityHostIdentity
+            from pawtalk_manager.relay_capacity_store import CapacityStore
+            from pawtalk_manager.relay_capacity_anchor import CapacityAnchorJournal
+            from pawtalk_manager.relay_capacity_command_journal import CapacityCommandJournal
+
+            def capacity_supervisor(action, factory=None):
+                operator = RelayCheckpointOperator(c, Path(runtime_root))
+                with ThreadPoolExecutor(max_workers=1) as worker:
+                    ready = Event()
+                    future = worker.submit(
+                        c.serve_relay_authority, Path(runtime_root), relay_id,
+                        on_ready=ready.set, checkpoint_stage=operator.prepare_stage,
+                        checkpoint_job=operator.serve, operator_checkpoint=True,
+                        capacity_wire_factory=factory,
+                        capacity_observation_only=factory is not None,
+                    )
+                    try:
+                        wait_ready(ready, future)
+                        operator.require_ready()
+                        current = c.runtime.container(installed, config)
+                        assert current['Config']['User'] == '65532:65532'
+                        action(operator, current)
+                        assert_community_http()
+                    finally:
+                        c.runtime.stop(installed, config)
+                        future.result(timeout=30)
+                        operator.close()
+
+            def first_identity(operator, _current):
+                from pawtalk_manager.relay_checkpoint_operator import observe_relay_checkpoint_operator
+                exact = observe_relay_checkpoint_operator(Path(runtime_root), os.getpid())
+                assert request_relay_capacity_identity(Path(runtime_root), os.getpid(), exact) == {'status': 'created'}
+
+            capacity_supervisor(first_identity)
+
+            def first_empty_capacity(operator, current):
+                from pawtalk_manager.relay_checkpoint_operator import observe_relay_checkpoint_operator
+                exact = observe_relay_checkpoint_operator(Path(runtime_root), os.getpid())
+                mounts = {item['Destination']: item for item in current['Mounts']}
+                assert runtime.RELAY_CAPACITY_MOUNT in mounts
+                assert mounts[runtime.RELAY_CAPACITY_MOUNT]['RW'] is False
+                deadline = time.monotonic() + 30
+                while time.monotonic() < deadline:
+                    if request_relay_capacity_observation(Path(runtime_root), os.getpid(), exact) == {'status': 'observed'}:
+                        break
+                    time.sleep(0.2)
+                else:
+                    raise AssertionError('Ordinary Server did not publish fresh empty capacity F/S/C')
+                assert request_relay_capacity_empty_init(Path(runtime_root), os.getpid(), exact) == {'status': 'ready'}
+
+            capacity_supervisor(first_empty_capacity, installed_closed_observer_factory(c.directory))
+            identity = InstalledCapacityHostIdentity(c.directory)
+            assert identity.current_scope()['relayID'] == relay_id
+            witness = c.directory.parent / 'pawtalk-relay-capacity-witness'
+            store = CapacityStore.open(c.directory, witness)
+            assert store.read()['status'] == 'empty'
+            assert CapacityAnchorJournal(c.directory, store.key).read() == []
+            assert CapacityCommandJournal(c.directory, installed['project'], identity).read() == []
+            print('PASS EAR-24 exact installed Server F/S/C and empty Host capacity; Relay closed')
+
         # A lost P cannot qualify another Host launch. The exact stock Server
         # can still be started without the Host binding and serves Community.
         policy_file = c.directory / 'relay-deny-policy-v1.json'
