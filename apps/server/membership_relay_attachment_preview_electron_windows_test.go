@@ -41,6 +41,7 @@ type previewFixtureObserver struct {
 	published         map[string]bool
 	submissions       map[string][]previewFixtureAttempt
 	counts            map[string]int
+	denials           []string
 	early             int
 	droppedWithdrawal bool
 }
@@ -65,7 +66,8 @@ func (observer *previewFixtureObserver) ServeHTTP(w http.ResponseWriter, r *http
 	}
 	switch request.op {
 	case "reserveAttachmentV2", "finishAttachmentUpload", "submitWithAttachments", "submit", "fetch", "fetchAttachmentReference", "fetchAttachment",
-		"getFileGalleryCapability", "publishFilePreviewCapability", "getFilePreviewCapability", "lookupDirectConsent":
+		"publishSignalIdentity", "publishFileGalleryCapability", "getFileGalleryCapability", "publishFilePreviewCapability",
+		"getFilePreviewCapability", "lookupDirectConsent":
 	default:
 		observer.next.ServeHTTP(w, r)
 		return
@@ -106,6 +108,10 @@ func (observer *previewFixtureObserver) ServeHTTP(w http.ResponseWriter, r *http
 		case "finishAttachmentUpload":
 			observer.published[request.objectID] = true
 		}
+	} else if reply.status != 0 && len(observer.denials) < 16 {
+		// Report only the operation and status. Payloads, credentials and proofs
+		// remain outside CI logs when an installed native fixture fails.
+		observer.denials = append(observer.denials, request.op+"="+http.StatusText(reply.status))
 	}
 	if request.op == "submitWithAttachments" {
 		observer.submissions[request.envelopeID] = append(observer.submissions[request.envelopeID],
@@ -281,6 +287,7 @@ func TestRelayQualifiedAttachmentPreviewElectronNativeHTTPS(t *testing.T) {
 		observedA.mu.Lock()
 		observedB.mu.Lock()
 		t.Logf("Relay HTTP counts on failure: A=%v B=%v", observedA.counts, observedB.counts)
+		t.Logf("Relay HTTP denials on failure: A=%v B=%v", observedA.denials, observedB.denials)
 		observedB.mu.Unlock()
 		observedA.mu.Unlock()
 		t.Fatalf("qualified attachment preview failed: %v\n%s\n%s", err, stdout, diagnostics.String())
