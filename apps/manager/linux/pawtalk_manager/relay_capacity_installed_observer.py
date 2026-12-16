@@ -1,8 +1,9 @@
-"""Closed-only capacity observation lane for an existing installed Host identity.
+"""Installed Host capacity observation and conditional coordinator lane.
 
-This never publishes OPEN or installs capacity policy. It lets the exact
-Compose Server present fresh F/S/C evidence while Community remains available.
-First identity creation requires a separate witnessed bootstrap protocol.
+An existing exact Host identity always permits only qualified observation.
+Complete, reconciled Host journals can additionally attach the isolated
+capacity coordinator; ordinary Community startup still has no qualified
+Server owner/OPEN path. First identity creation is separately witnessed.
 """
 
 from .relay_capacity_installed_identity import InstalledCapacityHostIdentity
@@ -110,8 +111,82 @@ def installed_closed_observer_factory(control_root):
                 process.require_live()
                 return result
 
-        return NeutralCapacityWire(transport_key, current_runtime, lambda _command: False,
+        # A separately initialized P/M/H/A/C set may qualify this exact
+        # process for a first Host transition. Missing or partial files keep
+        # the ordinary Community process on its observation-only lane.
+        qualified = None
+        try:
+            from .config import lock
+            from .controller import RelayRecoveryAuthority
+            from .relay_capacity_anchor import CapacityAnchorJournal
+            from .relay_capacity_command_journal import CapacityCommandJournal
+            from .relay_capacity_coordinator import CapacityCoordinator
+            from .relay_capacity_store import CapacityStore
+            from .relay_capacity_records import head_digest
+            witness = identity.control_root.parent / 'pawtalk-relay-capacity-witness'
+            store = CapacityStore.open(identity.control_root, witness)
+            anchors = CapacityAnchorJournal(identity.control_root, store.key)
+            commands = CapacityCommandJournal(identity.control_root, identity.record['project'], identity)
+            recovery = RelayRecoveryAuthority(identity.control_root)
+            if not schema_confirmed():
+                raise CapacityUnavailable('First Server schema is unconfirmed')
+            state = store.read()
+            anchor_records = anchors.read()
+            command_records = commands.read()
+            if (state['status'] == 'empty' and (anchor_records or command_records)) or (
+                    state['status'] == 'ready' and len(anchor_records) != state['revision']) or (
+                    state['status'] not in ('empty', 'ready')):
+                raise CapacityUnavailable('Installed capacity journals are not reconciled')
+
+            def authorize_open(command):
+                if (command.get('relayID') != binding['relayId'] or
+                        command.get('relayGeneration') != binding['generation'] or
+                        command.get('hostAuthorityID') != scope['hostAuthorityID'] or
+                        command.get('authorityEpoch') != scope['authorityEpoch'] or
+                        not current_runtime(command['runtimeInstanceID'], command['sessionNonce'], peer)):
+                    return False
+                try:
+                    with lock(identity.control_root / 'operation.lock', timeout=0):
+                        if not schema_confirmed_locked():
+                            return False
+                        record = recovery._read(identity.record['project'], binding['generation'],
+                            require_artifact=True, relay_id=binding['relayId'])
+                        authority = record['authority']
+                        state = store._state_locked()
+                        journal_records = commands._records_locked()
+                        return (authority['pending'] is None and not authority.get('quarantined') and
+                            authority.get('genesisAvailable') is not True and recovery._lineage_available() and
+                            authority['committed']['digest'] == command['hostAuthorityHead'] and
+                            state['status'] == 'ready' and state['policy']['policyDigest'] == command['policyDigest'] and
+                            state['policy']['capacityRevision'] == command['capacityRevision'] and
+                            head_digest(state['head']) == state['witness']['capacityHeadDigest'] and
+                            bool(journal_records) and journal_records[-1]['phase'] in ('OPEN_INTENT', 'OPEN_CONFIRMED') and
+                            journal_records[-1]['command'] == command)
+                except (OSError, ValueError):
+                    return False
+
+            def schema_confirmed_locked():
+                records = journal._records_locked()
+                return (len(records) == 2 and records[-1]['phase'] == 'SCHEMA_CONFIRMED' and
+                        records[-1]['relayID'] == binding['relayId'] and
+                        records[-1]['relayGeneration'] == binding['generation'])
+
+            qualified = (store, anchors, commands, recovery, CapacityCoordinator)
+        except (OSError, ValueError):
+            pass
+
+        wire = NeutralCapacityWire(transport_key, current_runtime,
+                                   authorize_open if qualified is not None else lambda _command: False,
                                    observation_cache=cache, schema_provider=schema_provider,
                                    observation_guard=schema_confirmed)
+        if qualified is not None:
+            store, anchors, commands, recovery, coordinator_type = qualified
+            live_f, server_c, server_s = cache.predicates(peer, current_runtime)
+            wire.installed_coordinator = coordinator_type(recovery, store, anchors, wire,
+                identity.record['project'], peer, identity, commands,
+                lambda command, candidate_peer: current_runtime(command['runtimeInstanceID'],
+                    command['sessionNonce'], candidate_peer), live_f, server_c, server_s)
+            wire.proof_provider = wire.installed_coordinator.proof_provider
+        return wire
 
     return factory

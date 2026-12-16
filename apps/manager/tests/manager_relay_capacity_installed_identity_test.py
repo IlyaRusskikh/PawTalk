@@ -3,19 +3,23 @@
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Thread
+from time import monotonic, sleep
 import unittest
 from unittest.mock import patch
 
 from pawtalk_manager import controller, release
-from pawtalk_manager.config import save
+from pawtalk_manager.config import lock, save
+from pawtalk_manager.relay_capacity_anchor import CapacityAnchorJournal
 from pawtalk_manager.relay_capacity_command_journal import CapacityCommandJournal, canonical_command_root
 from pawtalk_manager.relay_capacity_identity import COMMAND_VIRGIN, canonical_schema_root
 from pawtalk_manager.relay_capacity_installed_identity import InstalledCapacityHostIdentity
 from pawtalk_manager.relay_capacity_installed_observer import installed_closed_observer_factory
 from pawtalk_manager.relay_capacity_schema_journal import CapacitySchemaJournal, SCHEMA_DDL_DIGEST
 from pawtalk_manager.relay_capacity_store import CapacityQuarantined, CapacityUnavailable
+from pawtalk_manager.relay_capacity_store import CapacityStore
 from pawtalk_manager.relay_capacity_wire import (CapacityWireError, REQUEST_DOMAIN, SCHEMA_REQUEST_DOMAIN,
-                                                 _EMPTY, _signed, neutral_runtime_ids)
+                                                 _EMPTY, _signed, command_digest, neutral_runtime_ids)
 
 
 PROJECT = 'pawtalk-' + 'a' * 12
@@ -26,6 +30,85 @@ F = {'revision': 7, 'operation': '6' * 64, 'digest': '3' * 64}
 
 @unittest.skipUnless(os.name == 'posix', 'Linux Host identity only')
 class InstalledCapacityIdentityTest(unittest.TestCase):
+    def test_confirmed_schema_and_complete_empty_host_journals_attach_exact_coordinator(self):
+        identity = InstalledCapacityHostIdentity.initialize_fresh(self.control, self.verify_f)
+        binding = {'project': PROJECT, 'relayId': RELAY, 'generation': GENERATION,
+                   'runtimeId': '7' * 32}
+        key = bytes(range(32))
+        runtime_id, session = neutral_runtime_ids(binding, key)
+        journal = CapacitySchemaJournal(self.control, PROJECT, identity)
+        with lock(self.control / 'operation.lock', timeout=5):
+            prepared = journal.prepare_locked(RELAY, GENERATION, '8' * 64,
+                runtime_id, session, {'revision': str(F['revision']),
+                'operation': F['operation'], 'digest': F['digest']},
+                verified_current_f=lambda _: True, verified_schema_absent=lambda _: True)
+            journal.confirm_locked(prepared, verified_current_f=lambda _: True,
+                                   verified_schema_empty=lambda _: True)
+        commands = CapacityCommandJournal.initialize(self.control, PROJECT, identity)
+        witness = self.control.parent / 'pawtalk-relay-capacity-witness'
+        witness.mkdir(mode=0o700)
+        store = CapacityStore.initialize(self.control, witness)
+        CapacityAnchorJournal.initialize(self.control, store.key)
+
+        class Process:
+            peer = (1234, 65532, 65532)
+            def require_live(self):
+                return None
+
+        wire = installed_closed_observer_factory(self.control)(Process(), binding, key, runtime_id, session)
+        self.assertIsNotNone(wire.installed_coordinator)
+        self.assertIs(wire.installed_coordinator.wire, wire)
+        self.assertIsNotNone(wire.proof_provider)
+        self.assertFalse(wire.authorize_open({
+            'runtimeInstanceID': runtime_id, 'sessionNonce': session,
+            'hostAuthorityHead': F['digest'], 'policyDigest': '9' * 64,
+            'capacityRevision': '1'}))
+        self.assertEqual(commands.read(), [])
+        wire.observation_cache.snapshot = lambda *_: {
+            'f': {'revision': str(F['revision']), 'operation': F['operation'], 'digest': F['digest']},
+            's': None, 'c': None}
+        limits = {'maxProfiles': '50', 'maxConnections': '25',
+                  'maxAttachmentBytes': '2000000000', 'maxQueuedBytes': '128000000',
+                  'messageTTLMs': '1209600000'}
+        outcome = {}
+        def transition():
+            try:
+                outcome['command'] = wire.installed_coordinator.apply_after_drain(
+                    RELAY, GENERATION, limits, 0, '9' * 64, 'a' * 64, 1, runtime_id, session, timeout=3)
+            except Exception as error:
+                outcome['error'] = error
+        worker = Thread(target=transition)
+        worker.start()
+        deadline = monotonic() + 3
+        drain = None
+        while monotonic() < deadline:
+            with wire._condition:
+                drain = wire._command
+            if drain is not None:
+                break
+            sleep(0.005)
+        self.assertIsNotNone(drain, outcome)
+        receipt = {'wireVersion': '1', 'kind': 'DRAINED', 'runtimeInstanceID': runtime_id,
+                   'requestNonce': 'c' * 64, 'commandRevision': drain['commandRevision'],
+                   'commandDigest': command_digest(drain), 'sessionNonce': session,
+                   'operationID': drain['operationID'], 'state': 'CLOSED'}
+        wire.exchange(_signed(receipt, key, REQUEST_DOMAIN), Process.peer)
+        worker.join(timeout=5)
+        self.assertFalse(worker.is_alive())
+        self.assertNotIn('error', outcome)
+        opened = outcome['command']
+        self.assertEqual(commands.read()[-1]['phase'], 'OPEN_INTENT')
+        self.assertTrue(wire.authorize_open(opened))
+        self.assertFalse(wire.authorize_open(dict(opened, operationID='f' * 64)))
+        restarted = installed_closed_observer_factory(self.control)(Process(), binding, key, runtime_id, session)
+        self.assertIsNotNone(restarted.installed_coordinator)
+        self.assertTrue(restarted.authorize_open(opened))
+        self.assertFalse(restarted.authorize_open(dict(opened, hostAuthorityHead='e' * 64)))
+        (self.control / 'relay-capacity-authority-anchor.journal').unlink()
+        degraded = installed_closed_observer_factory(self.control)(Process(), binding, key, runtime_id, session)
+        self.assertFalse(hasattr(degraded, 'installed_coordinator'))
+        self.assertFalse(degraded.authorize_open({}))
+
     def setUp(self):
         temporary = TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
