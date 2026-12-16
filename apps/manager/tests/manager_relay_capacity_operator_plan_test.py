@@ -14,7 +14,8 @@ from pawtalk_manager.relay_capacity_records import (CapacityRecordError, ZERO_DI
     canonical_bytes, make_head, make_policy, make_witness, verify_head, verify_policy,
     verify_witness)
 from pawtalk_manager.relay_capacity_wire import (CapacityWireError, NeutralCapacityWire,
-    OPERATOR_PLAN_REQUEST_DOMAIN, _signed, _write_frame, command_digest)
+    INTAKE_PAUSE_REQUEST_DOMAIN, OPERATOR_PLAN_REQUEST_DOMAIN,
+    _signed, _write_frame, command_digest)
 from pawtalk_manager.relay_capacity_store import CapacityQuarantined, CapacityStore
 
 
@@ -197,6 +198,55 @@ class OperatorPlanTest(unittest.TestCase):
             wire.exchange(_signed(dict(body, requestNonce='e' * 64,
                                        commandRevision='1'), KEY,
                                   OPERATOR_PLAN_REQUEST_DOMAIN), peer)
+
+    def test_intake_pause_proof_rechecks_sc_and_current_open(self):
+        runtime, session, peer = '7' * 64, '8' * 64, (1234, 65532, 65532)
+        command = {'wireVersion': '1', 'commandRevision': '2', 'operationID': '9' * 64,
+            'desiredState': 'OPEN', 'hostAuthorityID': '1' * 64,
+            'authorityEpoch': '2' * 64, 'hostAuthorityHead': '3' * 64,
+            'relayID': '4' * 64, 'relayGeneration': '5' * 64,
+            'capacityRevision': '1', 'policyDigest': '6' * 64,
+            'runtimeInstanceID': runtime, 'sessionNonce': session}
+        checked = {'f': {'digest': '3' * 64},
+                   's': {'capacityHeadDigest': 'a' * 64},
+                   'c': {'commandDigest': 'b' * 64}}
+        class Cache:
+            def consume(self, *args):
+                if args[:3] != (runtime, session, peer):
+                    raise CapacityWireError('Foreign observation')
+                return checked, 999999999
+            def bound_predicates(self, *args):
+                return (lambda *_: True,) * 3
+        expected = {'pausedIngress': '1', 'fDigest': '3' * 64,
+                    'sDigest': 'a' * 64, 'cDigest': 'b' * 64,
+                    'policyDigest': '6' * 64}
+        state = {'paused': True, 'race': False}
+        def pause_provider(*_):
+            if state['race']:
+                wire.clear(command)
+            return dict(expected, pausedIngress='1' if state['paused'] else '0')
+        wire = NeutralCapacityWire(KEY, lambda r, s, p: (r, s, p) == (runtime, session, peer),
+            lambda _: True, lambda c, n, p, predicates: {'kind': 'CAPACITY_PROOF',
+                'requestNonce': n, 'commandDigest': command_digest(c),
+                'policyDigest': c['policyDigest']}, observation_cache=Cache(),
+            intake_pause_provider=pause_provider)
+        wire.publish(command)
+        body = {'wireVersion': '1', 'kind': 'GET_INTAKE_PAUSE', 'runtimeInstanceID': runtime,
+            'requestNonce': 'c' * 64, 'commandRevision': '2',
+            'commandDigest': command_digest(command), 'sessionNonce': session,
+            'operationID': command['operationID'], 'state': 'OPEN',
+            'observationNonce': 'd' * 64, 'observation': {}}
+        self.assertEqual(wire.exchange(_signed(body, KEY, INTAKE_PAUSE_REQUEST_DOMAIN), peer)['pausedIngress'], '1')
+        checked['c']['commandDigest'] = 'e' * 64
+        with self.assertRaisesRegex(CapacityWireError, 'intake pause'):
+            wire.exchange(_signed(dict(body, requestNonce='e' * 64), KEY, INTAKE_PAUSE_REQUEST_DOMAIN), peer)
+        checked['c']['commandDigest'] = 'b' * 64
+        state['paused'] = False
+        with self.assertRaisesRegex(CapacityWireError, 'intake pause'):
+            wire.exchange(_signed(dict(body, requestNonce='f' * 64), KEY, INTAKE_PAUSE_REQUEST_DOMAIN), peer)
+        state['paused'], state['race'] = True, True
+        with self.assertRaisesRegex(CapacityWireError, 'changed during authorization'):
+            wire.exchange(_signed(dict(body, requestNonce='1' * 64), KEY, INTAKE_PAUSE_REQUEST_DOMAIN), peer)
 
 
 if __name__ == '__main__':

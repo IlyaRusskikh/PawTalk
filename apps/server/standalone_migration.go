@@ -79,7 +79,8 @@ func serveStandaloneProtectedRuntime(ctx context.Context, dir, path, archive str
 
 func serveStandaloneRuntimeForOwner(ctx context.Context, runtime *protectedRuntime, state serverState, certificate tls.Certificate,
 	roomDir string, relayOwner standaloneRelayOwner, listener net.Listener) error {
-	return serveStandaloneRuntime(ctx, runtime, state, certificate, roomDir, relayOwner, listener, standaloneRuntimeOptions{})
+	return serveStandaloneRuntime(ctx, runtime, state, certificate, roomDir, relayOwner, listener,
+		ordinaryStandaloneRuntimeOptions(runtime, roomDir, relayOwner))
 }
 
 type standaloneRuntimeOptions struct {

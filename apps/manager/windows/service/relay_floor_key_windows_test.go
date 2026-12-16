@@ -8,8 +8,11 @@ import (
 	"encoding/binary"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"unsafe"
+
+	"pawtalk/manager-host/relayfloor"
 
 	"golang.org/x/sys/windows"
 )
@@ -95,6 +98,56 @@ func TestWindowsRelayHostKeyReadOnlyProtectedEnvelope(t *testing.T) {
 	}
 	if _, err := readWindowsRelayFloorHostKeyForOwner(dir, owner); err == nil {
 		t.Fatal("accepted hardlinked Host key")
+	}
+}
+
+func TestWindowsRelayLifecycleRequiresHeldLiveFenceAndExactF(t *testing.T) {
+	dir, plaintext, _ := fixtureWindowsRelayHostKey(t, "", "")
+	before := testWindowsFloorRaw()
+	if err := dir.writeCAS([32]byte{}, before); err != nil {
+		t.Fatal(err)
+	}
+	var key [32]byte
+	copy(key[:], plaintext)
+	if err := dir.establishVerifiedLineage(testWindowsFloorOperation, key,
+		func(raw []byte) bool { return bytes.Equal(raw, before) }); err != nil {
+		t.Fatal(err)
+	}
+	command := relayfloor.Command{Kind: relayfloor.Prepare, Project: testWindowsFloorProject,
+		RelayID: strings.Repeat("d", 64), Generation: strings.Repeat("a", 64),
+		Head:      relayfloor.Head{Revision: 1, Operation: strings.Repeat("b", 64), Digest: strings.Repeat("c", 64)},
+		Successor: relayfloor.Head{Revision: 2, Operation: strings.Repeat("e", 64), Digest: strings.Repeat("f", 64)}}
+	operation := "abcdef0123456789abcdef0123456789"
+	denied := func() (func(), error) { return nil, errWindowsRelayFloorAtomic }
+	if err := dir.applyHostLifecycleHeld(filepath.Dir(filepath.Dir(filepath.Dir(dir.path))), operation,
+		command, sha256.Sum256(before), denied); err == nil {
+		t.Fatal("accepted absent live lifecycle fence")
+	}
+	if current, err := dir.readCurrent(); err != nil || !bytes.Equal(current, before) {
+		t.Fatal("denied transition changed F")
+	}
+	root := filepath.Dir(filepath.Dir(filepath.Dir(dir.path)))
+	released := false
+	hold := func() (func(), error) { return func() { released = true }, nil }
+	if err := dir.applyHostLifecycleHeld(root, operation, command, sha256.Sum256([]byte("old F")), hold); err == nil || !released {
+		t.Fatal("accepted foreign expected F or failed to release fence")
+	}
+	released = false
+	if err := dir.applyHostLifecycleHeld(root, operation, command, sha256.Sum256(before), hold); err != nil || !released {
+		t.Fatalf("exact held transition failed: %v", err)
+	}
+	after, err := relayfloor.Plan(before, command)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if current, err := dir.readCurrent(); err != nil || !bytes.Equal(current, after) {
+		t.Fatal("exact held transition did not commit F")
+	}
+	if err := dir.applyHostLifecycleHeld(root, operation, command, sha256.Sum256(before), hold); err != nil {
+		t.Fatalf("lost-response retry of the exact transition failed: %v", err)
+	}
+	if current, err := dir.readCurrent(); err != nil || !bytes.Equal(current, after) {
+		t.Fatal("lost-response retry changed F")
 	}
 }
 

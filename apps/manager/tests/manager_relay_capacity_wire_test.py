@@ -14,6 +14,7 @@ from unittest.mock import patch
 from pawtalk_manager.relay_capacity_records import ZERO_DIGEST
 from pawtalk_manager.relay_capacity_wire import (
     CapacityWireError, NeutralCapacityWire, REQUEST_DOMAIN, SERVER_MOUNT,
+    INTAKE_PAUSE_REQUEST_DOMAIN,
     _read_frame, _signed, command_digest, neutral_capacity_listener, neutral_compose_mount,
     neutral_runtime_ids, serve_neutral_capacity_process,
 )
@@ -105,6 +106,19 @@ class CapacityWireTest(unittest.TestCase):
         self.channel = NeutralCapacityWire(KEY, lambda runtime, session, peer:
                                            runtime == self.active and session == self.session and peer == PEER,
                                            lambda command: self.authorized)
+
+    def test_intake_pause_requires_distinct_mac_and_live_provider(self):
+        opened = dict(COMMAND, desiredState='OPEN')
+        self.channel.publish(opened)
+        body = {'wireVersion': '1', 'kind': 'GET_INTAKE_PAUSE', 'runtimeInstanceID': RUNTIME,
+                'requestNonce': 'd' * 64, 'commandRevision': '1',
+                'commandDigest': command_digest(opened), 'sessionNonce': SESSION,
+                'operationID': OPERATION, 'state': 'OPEN',
+                'observationNonce': 'e' * 64, 'observation': {}}
+        with self.assertRaises(CapacityWireError):
+            self.channel.exchange(_signed(body, KEY, REQUEST_DOMAIN), PEER)
+        with self.assertRaises(CapacityWireError):
+            self.channel.exchange(_signed(body, KEY, INTAKE_PAUSE_REQUEST_DOMAIN), PEER)
 
     def test_exact_command_and_drain_ack(self):
         self.assertEqual(command_digest(COMMAND),

@@ -396,6 +396,13 @@ func TestRelayCheckpointWireRetainsAllWritersUntilAuthenticatedRelease(t *testin
 				if binding != expected.Binding {
 					return errRelayCheckpointWireDenied
 				}
+				// A Host pause observation re-enters the Server. It is valid
+				// before capture but cannot run while capture holds this fence.
+				fence := fixture.gate.runtime.store.relayEffectFence()
+				if !fence.TryLock() {
+					return errRelayCheckpointWireDenied
+				}
+				fence.Unlock()
 				return nil
 			},
 			retainUntilRelease: true,

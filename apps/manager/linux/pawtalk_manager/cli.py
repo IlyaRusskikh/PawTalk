@@ -202,8 +202,23 @@ MESSAGES = {
  'tui_relay_metric_queueBytes':('байты в брокере','broker bytes'),
  'tui_relay_metric_attachmentBytes':('байты резервов вложений','reserved attachment bytes'),
  'tui_relay_capacity_reference':('Ресурсы и проверенные лимиты','Resources and verified limits'),
- 'tui_relay_capacity_planning':('Показаны только свежие измерения и лимиты, подтверждённые работающим Relay. Настройка лимитов через Manager недоступна.',
-                                 'Only fresh measurements and limits reported by the running Relay are shown. Limit configuration is unavailable in Manager.'),
+ 'tui_relay_capacity_planning':('Ниже показаны только свежие измерения и лимиты работающего Relay. План лимитов выбирается отдельно и применяется после проверки Host.',
+                                 'Only fresh measurements and limits from the running Relay appear below. A capacity plan is selected separately and applied after Host verification.'),
+ 'tui_relay_plan_stage':('Выбрать план лимитов из файла…','Select capacity plan from file…'),
+ 'tui_relay_plan_first':('Подтвердить первый план Relay…','Confirm initial Relay plan…'),
+ 'tui_relay_plan_path':('Путь к сохранённому JSON-файлу плана','Path to retained plan JSON file'),
+ 'tui_relay_first_path':('Путь к сохранённому JSON-запросу','Path to retained request JSON file'),
+ 'tui_relay_plan_invalid':('Файл недоступен или его формат не прошёл проверку. План не менялся.','File is unavailable or its format failed validation. The plan was not changed.'),
+ 'tui_relay_plan_changed':('Файл или состояние Relay изменились до подтверждения. Откройте действие заново.','The file or Relay state changed before confirmation. Open the action again.'),
+ 'tui_relay_plan_confirm':('Выбрать план для Relay {relay}?\nПрофилей: {profiles}; сеансов: {sessions}; очередь: {queue} байт; вложения: {attachments} байт.\nПлан ещё не даёт доступа к Relay. Текущий экземпляр должен быть остановлен.',
+                            'Select the plan for Relay {relay}?\nProfiles: {profiles}; sessions: {sessions}; queue: {queue} bytes; attachments: {attachments} bytes.\nThis does not authorize Relay. Its current instance must be stopped.'),
+ 'tui_relay_first_confirm':('Опубликовать первый план Relay {relay} (операция {operation})?\nИспользуется точный ранее выбранный план и сохранённый запрос. Не создавайте новый запрос при неизвестном результате: сначала проверьте состояние Host.',
+                             'Publish the initial plan for Relay {relay} (operation {operation})?\nThe exact selected plan and retained request are used. Do not create a new request after an uncertain result: check Host state first.'),
+ 'tui_relay_plan_staged':('План сохранён для следующего запуска. Доставка Relay пока не включена.','Plan staged for the next startup. Relay delivery is still closed.'),
+ 'tui_relay_first_intent':('Host сохранил намерение первого плана. Дождитесь отдельного подтверждения состояния Server; доставка Relay пока не подтверждена.','Host saved the initial plan intent. Wait for separate Server-state confirmation; Relay delivery is not yet confirmed.'),
+ 'tui_relay_plan_unconfirmed':('Результат не подтверждён. Проверьте Host и сохранённый запрос перед повтором.','Result is unconfirmed. Check Host and the retained request before retrying.'),
+ 'tui_relay_plan_unavailable':('Изменение плана сейчас недоступно: требуется подтверждённое состояние службы Relay. Для выбора плана остановите службу; первый план подтверждается при работающей службе.',
+                                'Plan changes are unavailable until Relay service state is confirmed. Stop the service to select a plan; confirm the initial plan while the service runs.'),
  'tui_relay_connections_unavailable':('Текущее число сеансов Relay недоступно.','Current Relay session count is unavailable.'),
  'tui_relay_disk_unavailable':('Свободное место на диске и его порог недоступны.','Free disk space and its threshold are unavailable.'),
  'tui_relay_disk_free':('Диск на {time}: {free} байт · порог {minimum} · восстановление {recovery}',
@@ -567,6 +582,18 @@ def tui_prompt(label,default=None):
 
 
 def tui_result(lang,code,output,command=()):
+    if command[:2] in (('relay-authority', 'capacity-stage-plan'),
+                       ('relay-authority', 'capacity-first-policy')):
+        try:
+            result = json.loads(output)
+            if not code and type(result) is dict:
+                if command[1] == 'capacity-stage-plan' and result.get('status') == 'staged':
+                    return text('tui_relay_plan_staged', lang)
+                if command[1] == 'capacity-first-policy' and result.get('status') == 'intent-published':
+                    return text('tui_relay_first_intent', lang)
+        except (ValueError, RecursionError):
+            pass
+        return text('tui_relay_plan_unconfirmed', lang)
     if not code and command in (('update','check','--details'),('manager','check','--details')):
         checked = json.loads(output)
         return text('tui_available',lang).format(version=checked['version']) if checked['available'] else text('tui_current',lang)
@@ -1165,6 +1192,77 @@ def _tui_relay_capacity_reference(observation, lang):
     return '\n\n'.join(details)
 
 
+def _tui_relay_plan_file(path, first=False):
+    from .relay_operator_launch_plan import MAX_BYTES, _decode
+    descriptor = os.open(path, os.O_RDONLY | getattr(os, 'O_CLOEXEC', 0) |
+                         getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0))
+    with os.fdopen(descriptor, 'rb') as source:
+        if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+            raise ValueError('Relay plan must be a regular file')
+        raw = source.read(MAX_BYTES + 1)
+    if not raw or len(raw) > MAX_BYTES:
+        raise ValueError('Relay plan exceeds limit')
+    if not first:
+        return raw, _decode(raw)
+    def unique(pairs):
+        value = {}
+        for key, item in pairs:
+            if key in value:
+                raise ValueError('Duplicate first policy field')
+            value[key] = item
+        return value
+    request = json.loads(raw, object_pairs_hook=unique)
+    from .relay_capacity_records import hex_id, validate_limits
+    from .relay_capacity_operator_plan import validate_operator_plan
+    if (type(request) is not dict or
+            json.dumps(request, separators=(',', ':'), sort_keys=True).encode('ascii') != raw or
+            request.keys() != {'runtimeId', 'relayId', 'generation', 'limits',
+            'operationId', 'openOperationId', 'expectedRevision', 'commandRevision',
+            'schemaVersion', 'operatorPlan'} or request['schemaVersion'] != '2' or
+            not valid_checkpoint_id(request['runtimeId']) or
+            type(request['expectedRevision']) is not int or request['expectedRevision'] != 0 or
+            type(request['commandRevision']) is not int or request['commandRevision'] != 1):
+        raise ValueError('Invalid first policy request')
+    for field in ('relayId', 'generation', 'operationId', 'openOperationId'):
+        hex_id(request[field])
+    validate_limits(request['limits'])
+    validate_operator_plan(request['operatorPlan'], request['limits'])
+    return raw, request
+
+
+def _tui_relay_plan_action(execute, ui, first):
+    lang = ui.lang
+    title = text('tui_relay_plan_first' if first else 'tui_relay_plan_stage', lang)
+    path = ui.prompt(text('tui_relay_first_path' if first else 'tui_relay_plan_path', lang))
+    if not path:
+        return
+    try:
+        raw, record = _tui_relay_plan_file(path, first)
+    except (OSError, ValueError, TypeError, RecursionError):
+        ui.show(title, text('tui_relay_plan_invalid', lang))
+        return
+    if first:
+        summary = text('tui_relay_first_confirm', lang).format(
+            relay=record['relayId'][:12], operation=record['operationId'][:12])
+    else:
+        limits = record['limits']
+        summary = text('tui_relay_plan_confirm', lang).format(relay=record['relayID'][:12],
+            profiles=limits['maxProfiles'], sessions=limits['maxConnections'],
+            queue=limits['maxQueuedBytes'], attachments=limits['maxAttachmentBytes'])
+    if not ui.approve(title, summary):
+        return
+    try:
+        current, _ = _tui_relay_plan_file(path, first)
+        snapshot = tui_relay_supervisor_snapshot(execute)
+        if current != raw or (snapshot[1] == 'active') == (not first):
+            raise ValueError('Relay plan or supervisor changed')
+    except (OSError, ValueError, TypeError, RecursionError):
+        ui.show(title, text('tui_relay_plan_changed', lang))
+        return
+    ui.run(title, ('relay-authority', 'capacity-first-policy' if first else 'capacity-stage-plan',
+                   '--request', path, '--expected-sha256', hashlib.sha256(raw).hexdigest(), '--yes'))
+
+
 def tui_relay_supervisor_actions(snapshot):
     host, service, start_allowed, register_allowed = snapshot
     qualified_record = host in ('checkpoint', 'transition')
@@ -1484,17 +1582,27 @@ def tui_relay_overview(execute, ui, warning_preferences=None):
                 current = observation if _tui_relay_observation_fresh(observation) else None
                 ui.show(capacity, _tui_relay_capacity_reference(current, lang))
                 continue
-            resources = (text('tui_relay_resource_reference', lang), text('tui_relay_warning_settings', lang))
-            while (action := ui.choose(capacity, resources, status=(text('tui_relay_warning_settings_scope', lang),))) is not None:
+            resources = [text('tui_relay_resource_reference', lang), text('tui_relay_warning_settings', lang)]
+            plan_action = ('stage' if service == 'inactive' else 'first' if service == 'active' else None) if not WINDOWS else None
+            if plan_action is not None:
+                resources.append(text('tui_relay_plan_' + plan_action, lang))
+            resource_status = [text('tui_relay_warning_settings_scope', lang)]
+            if not WINDOWS and plan_action is None:
+                resource_status.append(text('tui_relay_plan_unavailable', lang))
+            while (action := ui.choose(capacity, resources, status=tuple(resource_status))) is not None:
                 if action == 0:
                     current = observation if _tui_relay_observation_fresh(observation) else None
                     ui.show(resources[0], _tui_relay_capacity_reference(current, lang))
-                else:
+                elif action == 1:
                     _tui_relay_edit_warnings(ui, warning_preferences, thresholds)
                     try:
                         thresholds = warning_preferences()
                     except (OSError, ValueError):
                         thresholds = None
+                elif action == 2 and plan_action is not None:
+                    _tui_relay_plan_action(execute, ui, plan_action == 'first')
+                    refresh = True
+                    break
         elif choice < base_items:
             tui_relay_progress_screen(execute,ui)
             refresh = True
@@ -1903,8 +2011,16 @@ def tui_main(args,lang,controller):
             result = subprocess.run(entry,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,encoding='utf-8',errors='replace')
             return result.returncode,result.stdout
         output = io.StringIO()
-        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
-            code = main([*options,*command])
+        if command[:2] in (('relay-authority', 'capacity-stage-plan'),
+                           ('relay-authority', 'capacity-first-policy')):
+            try:
+                with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+                    code = main([*options,*command])
+            except (OSError, ValueError):
+                return 1, ''
+        else:
+            with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+                code = main([*options,*command])
         if code == 0 and command[0] == 'configure':
             for value in command[1:]:
                 if value.startswith('PAWTALK_LANGUAGE='):
@@ -2426,6 +2542,7 @@ def relay_authority_command(controller, args):
         return 0 if result['status'] == 'ready' else 1
     if args.action == 'capacity-first-policy':
         from .relay_checkpoint_operator import request_relay_capacity_first_policy
+        from .relay_operator_launch_plan import require_first_policy_selection
 
         if not args.yes or _relay_supervisor_state() != 'active':
             raise ValueError('First Relay capacity policy requires confirmation and an active supervisor')
@@ -2439,6 +2556,8 @@ def relay_authority_command(controller, args):
             raw = source.read(4097)
         if len(raw) > 4096:
             raise ValueError('Capacity policy request exceeds limit')
+        if args.expected_sha256 is not None and hashlib.sha256(raw).hexdigest() != args.expected_sha256:
+            raise ValueError('First capacity policy file changed after confirmation')
         def unique_fields(pairs):
             record = {}
             for name, value in pairs:
@@ -2447,6 +2566,7 @@ def relay_authority_command(controller, args):
                 record[name] = value
             return record
         request = json.loads(raw, object_pairs_hook=unique_fields)
+        require_first_policy_selection(controller.directory, request)
         pid = _relay_supervisor_main_pid()
         result = request_relay_capacity_first_policy(_RELAY_SUPERVISOR_RUNTIME, pid, request)
         if _relay_supervisor_main_pid() != pid:
@@ -2457,12 +2577,16 @@ def relay_authority_command(controller, args):
         from .relay_operator_launch_plan import stage_plan, MAX_BYTES
         if not args.yes:
             raise ValueError('Operator confirmation required for staged Relay plan')
+        if _relay_supervisor_state() == 'active':
+            raise ValueError('Stop Relay supervisor before changing its staged plan')
         descriptor = os.open(args.request, os.O_RDONLY | getattr(os, 'O_CLOEXEC', 0) |
                              getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0))
         with os.fdopen(descriptor, 'rb') as source:
             if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
                 raise ValueError('Relay plan request must be a regular file')
             raw = source.read(MAX_BYTES + 1)
+        if args.expected_sha256 is not None and hashlib.sha256(raw).hexdigest() != args.expected_sha256:
+            raise ValueError('Relay plan file changed after confirmation')
         selected = stage_plan(controller.directory, raw)
         print(json.dumps({'status': 'staged', 'relayID': selected['relayID'],
                           'relayGeneration': selected['relayGeneration']}))
@@ -2601,10 +2725,12 @@ def arguments(argv):
     capacity_first = relay_action.add_parser('capacity-first-policy',
         help='Publish one exact first Relay capacity intent from a retained JSON request; no implicit retry')
     capacity_first.add_argument('--request', required=True, help='path to the exact retained JSON request')
+    capacity_first.add_argument('--expected-sha256', help='require these exact confirmed request bytes')
     capacity_first.add_argument('--yes', action='store_true', required=True)
     capacity_stage = relay_action.add_parser('capacity-stage-plan',
         help='Stage exact operator limits for the next closed Linux Relay launch')
     capacity_stage.add_argument('--request', required=True, help='path to canonical v2 operator plan JSON')
+    capacity_stage.add_argument('--expected-sha256', help='require these exact confirmed plan bytes')
     capacity_stage.add_argument('--yes', action='store_true', required=True)
     relay_action.add_parser('archive-status', help='Read current checkpoint and recovery publication options')
     publish_checkpoint = relay_action.add_parser('publish-room-checkpoint', help='Finish publication for an already retired writer')

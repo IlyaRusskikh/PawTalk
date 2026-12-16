@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -61,6 +62,29 @@ func TestInstalledCapacityStarterKeepsOrdinaryRelayClosedWithoutExactHostMount(t
 	}
 	if _, err := os.Stat(filepath.Join(room, relayPayloadDirectory)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("unqualified Host touched Relay payload: %v", err)
+	}
+}
+
+func TestOrdinaryLinuxCapacityOptionsFailClosedWithoutHostPlan(t *testing.T) {
+	fixture := newProtectedRelayEnrollmentTestFixture(t)
+	binding := relayHostBinding{Project: "pawtalk-111111111111", RelayID: fixture.scope.RelayID,
+		Generation: fixture.scope.GenerationID, RuntimeID: strings.Repeat("4", 32)}
+	raw, err := json.Marshal(binding)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(relayStartupBindingEnv, string(raw))
+	t.Setenv(relayStartupGenesisEnv, "")
+	options := ordinaryStandaloneRuntimeOptions(fixture.runtime, t.TempDir(), nil)
+	if options.bootstrapBrokerPolicy != nil || options.startManagedCapacity != nil || options.requireRelay {
+		t.Fatal("ordinary startup selected a Relay from a binding without the exact Host plan")
+	}
+	owner := standaloneRelayOwner(func(context.Context, *membershipStore, string) (*relayMailboxHTTPHandler, func(), error) {
+		return nil, nil, errRelayHostObservationDenied
+	})
+	options = ordinaryStandaloneRuntimeOptions(fixture.runtime, t.TempDir(), owner)
+	if options.bootstrapBrokerPolicy != nil || options.startManagedCapacity != nil {
+		t.Fatal("temporary or explicit owner was replaced by installed capacity")
 	}
 }
 

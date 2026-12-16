@@ -438,6 +438,24 @@ class RelayCheckpointOperator:
                 os.unlink(_SOCKET, dir_fd=descriptor)
             listener.bind(path)
             current = binding['runtimeId'].encode('ascii')
+            from .relay_capacity_wire import NeutralCapacityWire
+            if isinstance(capacity_wire, NeutralCapacityWire):
+                def qualified_intake_pause(command, proof, peer, checked):
+                    if (status_listener is None or cancellation.is_set() or peer != process.peer or
+                            command['desiredState'] != 'OPEN' or
+                            proof['currentFHead'] != checked['f']['digest']):
+                        raise ValueError('Current exact intake pause is unavailable')
+                    process.require_live()
+                    result = self._observe(status_listener, process, binding, secret,
+                                           state_binding, cancellation, intake_action='status')
+                    process.require_live()
+                    if result is None or result.get('mode') != 'paused-ingress' or result.get('changed') is not False:
+                        raise ValueError('Current Server intake is not paused')
+                    return {'pausedIngress': '1', 'fDigest': checked['f']['digest'],
+                            'sDigest': checked['s']['capacityHeadDigest'],
+                            'cDigest': checked['c']['commandDigest'],
+                            'policyDigest': proof['policyDigest']}
+                capacity_wire.intake_pause_provider = qualified_intake_pause
             try:
                 os.chmod(_SOCKET, 0o600, dir_fd=descriptor)
                 listener.listen(1)
@@ -620,6 +638,8 @@ class RelayCheckpointOperator:
                                     result = 'unconfirmed'
                                     try:
                                         from .relay_capacity_wire import neutral_runtime_ids
+                                        from .relay_operator_launch_plan import require_first_policy_selection
+                                        require_first_policy_selection(self.controller.directory, intent)
                                         runtime, session = neutral_runtime_ids(binding, capacity_wire.key)
                                         process.require_live()
                                         if capacity_wire.observation_cache.snapshot(runtime, session, process.peer) is None:

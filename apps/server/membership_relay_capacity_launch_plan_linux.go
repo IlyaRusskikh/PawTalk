@@ -17,6 +17,8 @@ type relayCapacityLaunchPlan struct {
 	limits        map[string]any
 	plan          map[string]any
 	brokerBudgets map[string]any
+	runtime       string
+	session       string
 }
 
 // Matches only the same Host-confirmed policy. A successful comparison still
@@ -122,5 +124,5 @@ func readRelayCapacityLaunchPlan(mount, relayID, generation, runtime, session st
 			return nil, errRelayCapacityNeutral
 		}
 	}
-	return &relayCapacityLaunchPlan{limits: limits, plan: plan, brokerBudgets: budgets}, nil
+	return &relayCapacityLaunchPlan{limits: limits, plan: plan, brokerBudgets: budgets, runtime: runtime, session: session}, nil
 }

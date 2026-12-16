@@ -15,7 +15,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'apps/manager/linux'))
-from pawtalk_manager import cli, config, relay_checkpoint_operator
+from pawtalk_manager import cli, config, relay_checkpoint_operator, relay_operator_launch_plan
 from pawtalk_manager.controller import Controller
 
 
@@ -120,13 +120,13 @@ class RelaySupervisorCommandTests(unittest.TestCase):
             self.arguments('capacity-init')
 
     def test_first_capacity_policy_uses_retained_exact_request(self):
+        from apps.manager.tests.manager_relay_capacity_operator_plan_test import LIMITS, plan
         stack, atomic, run = self.host_operations()
         request = {'runtimeId': 'd' * 32, 'relayId': self.relay_id,
                    'generation': self.generation, 'operationId': 'c' * 64,
                    'openOperationId': 'e' * 64, 'expectedRevision': 0,
-                   'commandRevision': 1, 'limits': {'maxProfiles': '50',
-                   'maxConnections': '25', 'maxAttachmentBytes': '1073741824',
-                   'maxQueuedBytes': '134217728', 'messageTTLMs': '1209600000'}}
+                   'commandRevision': 1, 'schemaVersion': '2',
+                   'limits': LIMITS, 'operatorPlan': plan()}
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'first-policy.json'
             path.write_text(json.dumps(request), encoding='ascii')
@@ -134,11 +134,14 @@ class RelaySupervisorCommandTests(unittest.TestCase):
             with (stack, redirect_stdout(output), patch.object(cli, '_registered_relay_unit'),
                   patch.object(cli, '_relay_supervisor_state', return_value='active'),
                   patch.object(cli, '_relay_supervisor_main_pid', return_value=1234),
+                  patch.object(relay_operator_launch_plan, 'require_first_policy_selection',
+                               return_value={}) as selected,
                   patch.object(relay_checkpoint_operator, 'request_relay_capacity_first_policy',
                                return_value={'status': 'intent-published'}) as publish):
                 self.assertEqual(cli.relay_authority_command(self.controller,
                     self.arguments('capacity-first-policy', '--request', str(path), '--yes')), 0)
             self.assertEqual(json.loads(output.getvalue()), {'status': 'intent-published'})
+            selected.assert_called_once_with(self.controller.directory, request)
             publish.assert_called_once_with(cli._RELAY_SUPERVISOR_RUNTIME, 1234, request)
             atomic.assert_not_called()
             run.assert_not_called()

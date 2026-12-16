@@ -261,6 +261,19 @@ jobs:
       - name: Record exact prepared image Relay probe (diagnostic only)
         continue-on-error: true
         run: node tooling/release/relay-image-probe.mjs
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: apps/server/go.mod
+      - name: Exercise installed Host recovery with exact prepared image (diagnostic only)
+        continue-on-error: true
+        timeout-minutes: 30
+        run: |
+          mkdir -p release/relay-qualification
+          set +e
+          sudo env PATH="$PATH" PYTHONUNBUFFERED=1 python3 apps/manager/tests/compose_integration.py \
+            --ear24-v3-closed --ear24-exact-archive release/server/server-image.tar \
+            2>&1 | tee release/relay-qualification/linux-installed-host-recovery.log
+          exit "${PIPESTATUS[0]}"
       - id: seal
         name: Verify signatures, completeness and seal source-bound receipt
         run: node tooling/release/release-candidate.mjs seal

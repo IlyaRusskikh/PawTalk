@@ -57,6 +57,9 @@ type relayCheckpointWirePolicy struct {
 	// continuity is sticky. The pause must outlive the wire exchange and any
 	// Manager publication. The wire never opens or resumes this pause.
 	requirePaused func(relayHostBinding) error
+	// Called once per exact Compose checkpoint offer before acquiring the
+	// Server effect fence. It may query the Host and must never run under it.
+	requireHostPaused func(relayHostBinding) error
 	// A qualified supervisor enables this mode on its pinned private channel.
 	// The exchange keeps all writers fenced until the authenticated release.
 	retainUntilRelease bool
@@ -249,10 +252,10 @@ func serveRelayCheckpointCapture(ctx context.Context, stream relayCheckpointDupl
 	if err := stream.SetDeadline(heldDeadline); err != nil {
 		return err
 	}
-	send := func(active context.Context, checkpoint relayAggregateCheckpoint) (string, error) {
+	send := func(active context.Context, checkpoint relayAggregateCheckpoint, check func() error) (string, error) {
 		receipt, err := json.Marshal(checkpoint)
 		if err != nil || uint64(len(receipt))+relayCheckpointReplyMACSize > uint64(limit) ||
-			active.Err() != nil || policy.requirePaused(binding) != nil {
+			active.Err() != nil || check() != nil {
 			return "", errRelayCheckpointWireDenied
 		}
 		mac, err := relayCheckpointReplyMAC(gate.secret, nonce, request.MAC, receipt)
@@ -277,15 +280,12 @@ func serveRelayCheckpointCapture(ctx context.Context, stream relayCheckpointDupl
 				stopCapture := context.AfterFunc(capture, func() { _ = stream.SetDeadline(time.Now()) })
 				defer stopCapture()
 				requirePause := func() error {
-					if policy.requirePaused(binding) != nil {
-						return errRelayCheckpointWireDenied
-					}
 					return requireCurrent()
 				}
 				if err := requirePause(); err != nil {
 					return err
 				}
-				sentMAC, err := send(capture, checkpoint)
+				sentMAC, err := send(capture, checkpoint, requireCurrent)
 				if err != nil {
 					return err
 				}
@@ -340,6 +340,6 @@ func serveRelayCheckpointCapture(ctx context.Context, stream relayCheckpointDupl
 	if err != nil {
 		return err
 	}
-	_, err = send(held, checkpoint)
+	_, err = send(held, checkpoint, func() error { return policy.requirePaused(binding) })
 	return err
 }

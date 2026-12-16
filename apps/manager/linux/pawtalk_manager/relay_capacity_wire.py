@@ -34,6 +34,7 @@ OBSERVATION_REQUEST_DOMAIN = 'pawtalk/relay-capacity/observation-request/v1'
 QUALIFIED_REQUEST_DOMAIN = 'pawtalk/relay-capacity/qualified-request/v1'
 BOOTSTRAP_REQUEST_DOMAIN = 'pawtalk/relay-capacity/bootstrap-request/v1'
 OPERATOR_PLAN_REQUEST_DOMAIN = 'pawtalk/relay-capacity/operator-plan-request/v1'
+INTAKE_PAUSE_REQUEST_DOMAIN = 'pawtalk/relay-capacity/intake-pause-request/v1'
 SCHEMA_REQUEST_DOMAIN = 'pawtalk/relay-capacity/schema-request/v1'
 SERVER_MOUNT = '/run/pawtalk/relay-capacity'
 RUNTIME_ID_DOMAIN = b'pawtalk/relay-capacity/runtime-instance/v1\n'
@@ -52,6 +53,7 @@ _REQUEST_KEYS = frozenset({'wireVersion', 'kind', 'runtimeInstanceID', 'requestN
 _RESPONSE_KEYS = _REQUEST_KEYS | {'command'}
 _PROOF_RESPONSE_KEYS = _RESPONSE_KEYS | {'proof'}
 _OPERATOR_PLAN_RESPONSE_KEYS = _RESPONSE_KEYS | {'operatorPlan', 'operatorPlanDigest', 'policyDigest'}
+_INTAKE_PAUSE_RESPONSE_KEYS = _RESPONSE_KEYS | {'pausedIngress', 'fDigest', 'sDigest', 'cDigest', 'policyDigest'}
 _OBSERVATION_REQUEST_KEYS = _REQUEST_KEYS | {'observationNonce', 'observation'}
 _QUALIFIED_REQUEST_KEYS = _OBSERVATION_REQUEST_KEYS
 _CHALLENGE_RESPONSE_KEYS = _RESPONSE_KEYS | {'observationNonce', 'observationScope'}
@@ -207,11 +209,12 @@ class NeutralCapacityWire:
 
     def __init__(self, transport_key, current_runtime, authorize_open, proof_provider=None,
                  observation_cache=None, schema_provider=None, observation_guard=None,
-                 operator_plan_provider=None):
+                 operator_plan_provider=None, intake_pause_provider=None):
         if (type(transport_key) is not bytes or len(transport_key) != 32
                 or not callable(current_runtime) or not callable(authorize_open)
                 or proof_provider is not None and not callable(proof_provider)
                 or operator_plan_provider is not None and not callable(operator_plan_provider)
+                or intake_pause_provider is not None and not callable(intake_pause_provider)
                 or schema_provider is not None and not callable(schema_provider)
                 or observation_guard is not None and not callable(observation_guard)):
             raise CapacityWireError('Invalid neutral capacity transport owner')
@@ -220,6 +223,7 @@ class NeutralCapacityWire:
         self.authorize_open = authorize_open
         self.proof_provider = proof_provider
         self.operator_plan_provider = operator_plan_provider
+        self.intake_pause_provider = intake_pause_provider
         self.observation_cache = observation_cache
         self.schema_provider = schema_provider
         self.observation_guard = observation_guard
@@ -303,12 +307,13 @@ class NeutralCapacityWire:
             OBSERVATION_REQUEST_DOMAIN if kind == 'OBSERVE' else
             BOOTSTRAP_REQUEST_DOMAIN if kind == 'BOOTSTRAP_CAPACITY' else
             OPERATOR_PLAN_REQUEST_DOMAIN if kind == 'GET_OPERATOR_PLAN' else
+            INTAKE_PAUSE_REQUEST_DOMAIN if kind == 'GET_INTAKE_PAUSE' else
             QUALIFIED_REQUEST_DOMAIN if kind == 'GET_CAPACITY' else REQUEST_DOMAIN,
             _OBSERVATION_REQUEST_KEYS if kind == 'OBSERVE' else
-            _QUALIFIED_REQUEST_KEYS if kind in ('GET_CAPACITY', 'BOOTSTRAP_CAPACITY', 'GET_OPERATOR_PLAN') else _REQUEST_KEYS)
+            _QUALIFIED_REQUEST_KEYS if kind in ('GET_CAPACITY', 'BOOTSTRAP_CAPACITY', 'GET_OPERATOR_PLAN', 'GET_INTAKE_PAUSE') else _REQUEST_KEYS)
         if observation_kind:
             return self._exchange_observation(request, peer)
-        if request['wireVersion'] != '1' or request['kind'] not in ('POLL', 'DRAINED', 'GET_CAPACITY', 'BOOTSTRAP_CAPACITY', 'GET_OPERATOR_PLAN'):
+        if request['wireVersion'] != '1' or request['kind'] not in ('POLL', 'DRAINED', 'GET_CAPACITY', 'BOOTSTRAP_CAPACITY', 'GET_OPERATOR_PLAN', 'GET_INTAKE_PAUSE'):
             raise CapacityWireError('Invalid capacity request kind')
         runtime = hex_id(request['runtimeInstanceID'])
         nonce = hex_id(request['requestNonce'])
@@ -324,9 +329,10 @@ class NeutralCapacityWire:
                 and self.authorize_open(observed) is not True):
             raise CapacityWireError('Current Host capacity authority is unavailable')
         proof = None
-        if request['kind'] in ('GET_CAPACITY', 'BOOTSTRAP_CAPACITY', 'GET_OPERATOR_PLAN'):
+        if request['kind'] in ('GET_CAPACITY', 'BOOTSTRAP_CAPACITY', 'GET_OPERATOR_PLAN', 'GET_INTAKE_PAUSE'):
             if (self.proof_provider is None or self.observation_cache is None
                     or request['kind'] == 'GET_OPERATOR_PLAN' and self.operator_plan_provider is None
+                    or request['kind'] == 'GET_INTAKE_PAUSE' and self.intake_pause_provider is None
                     or observed is None or observed['desiredState'] != 'OPEN'
                     or observed['runtimeInstanceID'] != runtime or request['state'] != 'OPEN'
                     or request['commandRevision'] != observed['commandRevision']
@@ -373,10 +379,20 @@ class NeutralCapacityWire:
                         {'operatorPlan', 'operatorPlanDigest', 'policyDigest'} or
                         plan['policyDigest'] != proof['policyDigest']):
                     raise CapacityWireError('Current v2 operator plan is unavailable')
+            if request['kind'] == 'GET_INTAKE_PAUSE':
+                if checked['s'] is None or checked['c'] is None:
+                    raise CapacityWireError('Intake pause requires current Server S/C')
+                pause = self.intake_pause_provider(observed, proof, peer, checked)
+                expected = {'pausedIngress': '1', 'fDigest': checked['f']['digest'],
+                            'sDigest': checked['s']['capacityHeadDigest'],
+                            'cDigest': checked['c']['commandDigest'],
+                            'policyDigest': proof['policyDigest']}
+                if pause != expected:
+                    raise CapacityWireError('Current exact intake pause is unavailable')
         with self._condition:
             if self._command is not observed:
                 raise CapacityWireError('Capacity command changed during authorization')
-            if request['kind'] not in ('GET_CAPACITY', 'BOOTSTRAP_CAPACITY', 'GET_OPERATOR_PLAN'):
+            if request['kind'] not in ('GET_CAPACITY', 'BOOTSTRAP_CAPACITY', 'GET_OPERATOR_PLAN', 'GET_INTAKE_PAUSE'):
                 if nonce in self._seen:
                     raise CapacityWireError('Replayed capacity request')
                 self._seen.add(nonce)
@@ -391,10 +407,11 @@ class NeutralCapacityWire:
                 kind = ('COMMAND' if command is not None and
                         command['runtimeInstanceID'] == runtime and
                         command['sessionNonce'] == request['sessionNonce'] else 'IDLE')
-            elif request['kind'] in ('GET_CAPACITY', 'BOOTSTRAP_CAPACITY', 'GET_OPERATOR_PLAN'):
+            elif request['kind'] in ('GET_CAPACITY', 'BOOTSTRAP_CAPACITY', 'GET_OPERATOR_PLAN', 'GET_INTAKE_PAUSE'):
                 if command is not observed:
                     raise CapacityWireError('OPEN command changed during proof construction')
-                kind = 'OPERATOR_PLAN' if request['kind'] == 'GET_OPERATOR_PLAN' else 'PROOF'
+                kind = ('OPERATOR_PLAN' if request['kind'] == 'GET_OPERATOR_PLAN' else
+                        'INTAKE_PAUSE' if request['kind'] == 'GET_INTAKE_PAUSE' else 'PROOF')
             else:
                 if (command is None or command['desiredState'] != 'DRAIN'
                         or command['runtimeInstanceID'] != runtime or request['state'] != 'CLOSED'
@@ -420,6 +437,9 @@ class NeutralCapacityWire:
             elif kind == 'OPERATOR_PLAN':
                 fields['command'] = {}
                 fields.update(plan)
+            elif kind == 'INTAKE_PAUSE':
+                fields['command'] = {}
+                fields.update(pause)
             return _signed(fields, self.key, RESPONSE_DOMAIN)
 
     def _exchange_schema(self, request, peer):

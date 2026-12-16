@@ -33,6 +33,7 @@ const (
 	relayCapacityNeutralBootstrapDomain    = "pawtalk/relay-capacity/bootstrap-request/v1"
 	relayCapacityNeutralSchemaDomain       = "pawtalk/relay-capacity/schema-request/v1"
 	relayCapacityNeutralOperatorPlanDomain = "pawtalk/relay-capacity/operator-plan-request/v1"
+	relayCapacityNeutralIntakePauseDomain  = "pawtalk/relay-capacity/intake-pause-request/v1"
 )
 
 var errRelayCapacityNeutral = errors.New("unqualified neutral Relay capacity channel")
@@ -40,6 +41,7 @@ var relayCapacityNeutralRequestFields = []string{"wireVersion", "kind", "runtime
 var relayCapacityNeutralResponseFields = []string{"wireVersion", "kind", "runtimeInstanceID", "requestNonce", "commandRevision", "commandDigest", "sessionNonce", "operationID", "state", "command", "mac"}
 var relayCapacityNeutralProofResponseFields = []string{"wireVersion", "kind", "runtimeInstanceID", "requestNonce", "commandRevision", "commandDigest", "sessionNonce", "operationID", "state", "command", "proof", "mac"}
 var relayCapacityNeutralOperatorPlanResponseFields = []string{"wireVersion", "kind", "runtimeInstanceID", "requestNonce", "commandRevision", "commandDigest", "sessionNonce", "operationID", "state", "command", "operatorPlan", "operatorPlanDigest", "policyDigest", "mac"}
+var relayCapacityNeutralIntakePauseResponseFields = []string{"wireVersion", "kind", "runtimeInstanceID", "requestNonce", "commandRevision", "commandDigest", "sessionNonce", "operationID", "state", "command", "pausedIngress", "fDigest", "sDigest", "cDigest", "policyDigest", "mac"}
 var relayCapacityNeutralChallengeResponseFields = []string{"wireVersion", "kind", "runtimeInstanceID", "requestNonce", "commandRevision", "commandDigest", "sessionNonce", "operationID", "state", "command", "observationNonce", "observationScope", "mac"}
 var relayCapacityNeutralSchemaResponseFields = []string{"wireVersion", "kind", "runtimeInstanceID", "sessionNonce", "requestNonce", "operationID", "state", "fRevision", "fOperation", "fDigest", "ddlDigest", "preparedDigest", "recordDigest", "mac"}
 
@@ -130,6 +132,8 @@ func relayCapacityNeutralVerify(record map[string]any, key [32]byte) error {
 		fields = relayCapacityNeutralProofResponseFields
 	} else if relayCapacityString(record, "kind") == "OPERATOR_PLAN" {
 		fields = relayCapacityNeutralOperatorPlanResponseFields
+	} else if relayCapacityString(record, "kind") == "INTAKE_PAUSE" {
+		fields = relayCapacityNeutralIntakePauseResponseFields
 	} else if relayCapacityString(record, "kind") == "CHALLENGE" {
 		fields = relayCapacityNeutralChallengeResponseFields
 	} else if relayCapacityString(record, "kind") == "SCHEMA_PREPARED" ||
@@ -242,6 +246,53 @@ func (client *relayCapacityNeutralClient) getOperatorPlan(ctx context.Context,
 		return nil, errRelayCapacityNeutral
 	}
 	return plan, nil
+}
+
+// getIntakePause asks the exact Host to attest the current supervised intake
+// state. Its response is never cached: checkpoint capture also checks the
+// Server's own paused ingress under the local effect fence.
+func (client *relayCapacityNeutralClient) getIntakePause(ctx context.Context,
+	command *relayCapacityCommand, observationNonce string, observation map[string]any) error {
+	if client == nil || command == nil || ctx == nil || ctx.Err() != nil ||
+		!relayCapacityHex(observationNonce, false) ||
+		!relayCapacityFields(observation, []string{"scope", "f", "s", "c", "brokerBudgets"}) ||
+		relayCapacityString(command.record, "desiredState") != "OPEN" ||
+		relayCapacityString(command.record, "runtimeInstanceID") != client.runtime ||
+		relayCapacityString(command.record, "sessionNonce") != client.session {
+		return errRelayCapacityNeutral
+	}
+	f, fok := observation["f"].(map[string]any)
+	s, sok := observation["s"].(map[string]any)
+	c, cok := observation["c"].(map[string]any)
+	if !fok || !sok || !cok ||
+		relayCapacityString(f, "digest") != relayCapacityString(command.record, "hostAuthorityHead") ||
+		relayCapacityString(c, "commandDigest") != command.digest ||
+		relayCapacityString(s, "policyDigest") != relayCapacityString(command.record, "policyDigest") {
+		return errRelayCapacityNeutral
+	}
+	response, err := client.exchangeDomain(ctx, map[string]any{
+		"kind": "GET_INTAKE_PAUSE", "commandRevision": relayCapacityString(command.record, "commandRevision"),
+		"commandDigest": command.digest, "operationID": relayCapacityString(command.record, "operationID"),
+		"state": "OPEN", "observationNonce": observationNonce, "observation": observation,
+	}, relayCapacityNeutralIntakePauseDomain)
+	if err != nil || relayCapacityString(response, "kind") != "INTAKE_PAUSE" ||
+		relayCapacityString(response, "commandRevision") != relayCapacityString(command.record, "commandRevision") ||
+		relayCapacityString(response, "commandDigest") != command.digest ||
+		relayCapacityString(response, "operationID") != relayCapacityString(command.record, "operationID") ||
+		relayCapacityString(response, "sessionNonce") != client.session ||
+		relayCapacityString(response, "state") != "OPEN" ||
+		relayCapacityString(response, "pausedIngress") != "1" ||
+		relayCapacityString(response, "fDigest") != relayCapacityString(f, "digest") ||
+		relayCapacityString(response, "sDigest") != relayCapacityString(s, "capacityHeadDigest") ||
+		relayCapacityString(response, "cDigest") != relayCapacityString(c, "commandDigest") ||
+		relayCapacityString(response, "policyDigest") != relayCapacityString(s, "policyDigest") {
+		return errRelayCapacityNeutral
+	}
+	empty, ok := response["command"].(map[string]any)
+	if !ok || len(empty) != 0 {
+		return errRelayCapacityNeutral
+	}
+	return nil
 }
 
 func (client *relayCapacityNeutralClient) getCapacityRequest(ctx context.Context, command *relayCapacityCommand,

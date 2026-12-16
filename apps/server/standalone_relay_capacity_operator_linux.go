@@ -90,7 +90,13 @@ func linuxCapacityOperatorPolicy(scope relaypolicy.FriendCodeScope, launch *rela
 			MaxSenderReservations: n("attachments", "maxSenderReservations"), MaxSenderRetained: n("attachments", "maxSenderRetained"),
 			MaxTTL: time.Duration(ln("messageTTLMs")) * time.Millisecond}},
 		checkpoint: &relayCheckpointWirePolicy{stateBinding: cap.checkpointBinding, maxAttachments: n("checkpoint", "maxAttachments"),
-			maxBrokerBytes: n("checkpoint", "maxBrokerBytes"), retainUntilRelease: true, requirePaused: cap.requirePaused},
+			maxBrokerBytes: n("checkpoint", "maxBrokerBytes"), retainUntilRelease: true, requireHostPaused: cap.requirePaused,
+			requirePaused: func(binding relayHostBinding) error {
+				if !binding.valid() || binding.RelayID != scope.RelayID || binding.Generation != scope.GenerationID {
+					return errRelayCheckpointWireDenied
+				}
+				return nil
+			}},
 		resourcePressure: &relayPressurePolicy{cpuHigh: uint8(n("pressure", "cpuHigh")), cpuLow: uint8(n("pressure", "cpuLow")),
 			memoryHigh: uint8(n("pressure", "memoryHigh")), memoryLow: uint8(n("pressure", "memoryLow")),
 			diskLow: uint64(n("pressure", "diskLowBytes")), diskHigh: uint64(n("pressure", "diskHighBytes")),

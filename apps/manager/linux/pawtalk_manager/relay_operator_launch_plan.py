@@ -78,6 +78,16 @@ def read_staged_plan(control_root, relay_id, generation):
     return plan
 
 
+def require_first_policy_selection(control_root, request):
+    """A first Host policy must use the exact selection staged for this Relay."""
+    selected = read_staged_plan(control_root, request['relayId'], request['generation'])
+    if (selected is None or request['schemaVersion'] != selected['schemaVersion'] or
+            request['limits'] != selected['limits'] or
+            request['operatorPlan'] != selected['operatorPlan']):
+        raise ValueError('First capacity policy differs from staged operator selection')
+    return selected
+
+
 @contextmanager
 def launch_plan_file(directory, plan, binding, key):
     """Expose exact launch bytes in the already read-only neutral Compose mount."""

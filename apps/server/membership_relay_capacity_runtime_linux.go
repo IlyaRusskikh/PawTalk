@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"log"
+	"os"
 	"strconv"
 	"syscall"
 	"time"
@@ -62,6 +63,83 @@ func loadComposeRelayCapacityNeutralClient(binding relayHostBinding) (*relayCapa
 	}
 	client.composeHost = true
 	return client, nil
+}
+
+// A checkpoint must see a fresh Host attestation for the exact live process.
+// The checkpoint worker separately checks local paused ingress under its
+// effect fence; neither observation can substitute for the other.
+func installedRelayCapacityRequirePaused(client *relayCapacityNeutralClient, store *membershipStore,
+	scope relaypolicy.FriendCodeScope, expected relayHostBinding) func(relayHostBinding) error {
+	return func(binding relayHostBinding) error {
+		if binding != expected || client == nil || store == nil {
+			return errRelayCapacityLifecycle
+		}
+		fresh, err := loadComposeRelayCapacityNeutralClient(binding)
+		if err != nil || fresh.runtime != client.runtime || fresh.session != client.session {
+			if fresh != nil {
+				clear(fresh.key[:])
+			}
+			return errRelayCapacityLifecycle
+		}
+		defer clear(fresh.key[:])
+		ctx, cancel := context.WithTimeout(context.Background(), relayCapacityNeutralCallLimit)
+		defer cancel()
+		command, err := fresh.poll(ctx)
+		if err != nil || command == nil || relayCapacityString(command.record, "desiredState") != "OPEN" {
+			return errRelayCapacityLifecycle
+		}
+		nonce, observation, err := fresh.currentObservation(ctx, store, scope)
+		if err != nil || fresh.getIntakePause(ctx, command, nonce, observation) != nil {
+			return errRelayCapacityLifecycle
+		}
+		return nil
+	}
+}
+
+// Select the managed owner only for a complete, process-bound Host launch.
+// Invalid or absent Relay configuration leaves the existing Community server
+// running with its Relay closed; no default budget or policy is synthesized.
+func ordinaryStandaloneRuntimeOptions(runtime *protectedRuntime, _ string, relayOwner standaloneRelayOwner) standaloneRuntimeOptions {
+	if relayOwner != nil || runtime == nil || runtime.store == nil {
+		return standaloneRuntimeOptions{}
+	}
+	binding, genesis, present, err := configuredStandaloneRelayIdentity()
+	if !present {
+		return standaloneRuntimeOptions{}
+	}
+	if err != nil || genesis != "" {
+		log.Print("DM Relay installed binding unavailable; Community remains active.")
+		return standaloneRuntimeOptions{}
+	}
+	client, err := loadComposeRelayCapacityNeutralClient(binding)
+	if err != nil {
+		log.Print("DM Relay Host capacity endpoint unavailable; Community remains active.")
+		return standaloneRuntimeOptions{}
+	}
+	defer clear(client.key[:])
+	launch, err := readRelayCapacityLaunchPlan(relayCapacityNeutralMount, binding.RelayID, binding.Generation,
+		client.runtime, client.session)
+	checkpointBinding := os.Getenv(relayComposeCheckpointBinding)
+	if err != nil || !relayCapacityHex(checkpointBinding, false) {
+		log.Print("DM Relay exact operator plan unavailable; Community remains active.")
+		return standaloneRuntimeOptions{}
+	}
+	scope := relaypolicy.FriendCodeScope{RelayID: binding.RelayID, GenerationID: binding.Generation}
+	policy, err := linuxCapacityOperatorPolicy(scope, launch, linuxCapacityOperatorCapabilities{
+		checkpointBinding: checkpointBinding,
+		requirePaused:     installedRelayCapacityRequirePaused(client, runtime.store, scope, binding),
+	})
+	if err != nil {
+		log.Print("DM Relay exact operator plan rejected; Community remains active.")
+		return standaloneRuntimeOptions{}
+	}
+	starter, err := installedRelayCapacityPlanStarter(launch, checkpointBinding)
+	if err != nil {
+		log.Print("DM Relay managed owner unavailable; Community remains active.")
+		return standaloneRuntimeOptions{}
+	}
+	return standaloneRuntimeOptions{bootstrapBrokerPolicy: &policy,
+		startManagedCapacity: starter}
 }
 
 const (
@@ -157,11 +235,26 @@ func startStandaloneRelayCapacityObservationWithPolicy(ctx context.Context, stor
 // such policy. Its first S/C transition requires the Host's witnessed intent;
 // a missing file cannot create a broker budget or Host capacity authority.
 func installedRelayCapacityStarter(base standaloneRelayPolicy) func(context.Context, *protectedRuntime, *relayLifecycleHTTP, string) (func(), error) {
+	return installedRelayCapacityStarterWithPlan(base, nil, "")
+}
+
+// The installed composition derives every policy number from the process-bound
+// operator plan and verifies the same choice against a fresh Host response at
+// each OPEN/retain transition. The legacy constructor above is test-only.
+
+func installedRelayCapacityPlanStarter(launch *relayCapacityLaunchPlan, checkpointBinding string) (func(context.Context, *protectedRuntime, *relayLifecycleHTTP, string) (func(), error), error) {
+	if launch == nil || !relayCapacityHex(checkpointBinding, false) ||
+		validateRelayCapacityOperatorPlan(launch.plan, launch.limits) != nil {
+		return nil, errRelayCapacityLifecycle
+	}
+	return installedRelayCapacityStarterWithPlan(standaloneRelayPolicy{}, launch, checkpointBinding), nil
+}
+
+func installedRelayCapacityStarterWithPlan(base standaloneRelayPolicy, launch *relayCapacityLaunchPlan, checkpointBinding string) func(context.Context, *protectedRuntime, *relayLifecycleHTTP, string) (func(), error) {
 	return func(ctx context.Context, runtime *protectedRuntime, lifecycle *relayLifecycleHTTP, roomDir string) (func(), error) {
 		binding, genesis, present, err := configuredStandaloneRelayIdentity()
 		if err != nil || !present || genesis != "" || runtime == nil || runtime.store == nil ||
-			lifecycle == nil || !lifecycle.managed || base.openEmbeddedPayload != nil ||
-			base.queue.DeviceBrokerBudget == nil || !base.embeddedBroker || base.volatileBroker {
+			lifecycle == nil || !lifecycle.managed {
 			return nil, errRelayCapacityLifecycle
 		}
 		transport, secret, err := newRelayComposeHostTransport(relayComposeAuthorityDirectory)
@@ -171,6 +264,24 @@ func installedRelayCapacityStarter(base standaloneRelayPolicy) func(context.Cont
 		neutral, err := loadComposeRelayCapacityNeutralClient(binding)
 		if err != nil {
 			clear(secret[:])
+			return nil, errRelayCapacityLifecycle
+		}
+		if launch != nil && (neutral.runtime != launch.runtime || neutral.session != launch.session) {
+			clear(secret[:])
+			clear(neutral.key[:])
+			return nil, errRelayCapacityLifecycle
+		}
+		if launch != nil {
+			scope := relaypolicy.FriendCodeScope{RelayID: binding.RelayID, GenerationID: binding.Generation}
+			base, err = linuxCapacityOperatorPolicy(scope, launch, linuxCapacityOperatorCapabilities{
+				checkpointBinding: checkpointBinding,
+				requirePaused:     installedRelayCapacityRequirePaused(neutral, runtime.store, scope, binding),
+			})
+		}
+		if err != nil || base.openEmbeddedPayload != nil || base.queue.DeviceBrokerBudget == nil ||
+			!base.embeddedBroker || base.volatileBroker {
+			clear(secret[:])
+			clear(neutral.key[:])
 			return nil, errRelayCapacityLifecycle
 		}
 		scope := relaypolicy.FriendCodeScope{RelayID: binding.RelayID, GenerationID: binding.Generation}
@@ -184,7 +295,7 @@ func installedRelayCapacityStarter(base standaloneRelayPolicy) func(context.Cont
 		policy.openEmbeddedPayload = func(scope relaypolicy.FriendCodeScope) (standaloneRelayEmbeddedPayload, error) {
 			return openLinuxStandaloneRelayPayload(roomDir, scope)
 		}
-		qualify := func(_ context.Context, command *relayCapacityCommand, proof *relayCapacityProofContent, f relayHostAuthorityHead) error {
+		qualify := func(queryCtx context.Context, command *relayCapacityCommand, proof *relayCapacityProofContent, f relayHostAuthorityHead) error {
 			if command == nil || !f.valid() || relayCapacityString(command.record, "relayID") != scope.RelayID ||
 				relayCapacityString(command.record, "relayGeneration") != scope.GenerationID ||
 				relayCapacityString(command.record, "hostAuthorityHead") != f.Digest {
@@ -198,6 +309,22 @@ func installedRelayCapacityStarter(base standaloneRelayPolicy) func(context.Cont
 				}
 				if _, err := relayCapacitySnapshotFromPolicy(proof.record); err != nil {
 					return errRelayCapacityLifecycle
+				}
+				if launch != nil {
+					nonce, observation, err := neutral.currentObservation(queryCtx, runtime.store, scope)
+					if err != nil {
+						return errRelayCapacityLifecycle
+					}
+					observedF, ok := observation["f"].(map[string]any)
+					if !ok || relayCapacityString(observedF, "digest") != f.Digest ||
+						relayCapacityString(observedF, "operation") != f.Operation ||
+						relayCapacityString(observedF, "revision") != strconv.FormatInt(f.Revision, 10) {
+						return errRelayCapacityLifecycle
+					}
+					hostPlan, err := neutral.getOperatorPlan(queryCtx, command, proof, nonce, observation)
+					if err != nil || !launch.matchesHost(proof, hostPlan) {
+						return errRelayCapacityLifecycle
+					}
 				}
 			}
 			return nil

@@ -3,6 +3,7 @@
 package main
 
 import (
+	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"io"
@@ -170,4 +171,50 @@ func (dir *windowsRelayFloorDirectory) applyHostLifecycle(selectedRoot, operatio
 	}
 	defer clear(key[:])
 	return dir.applyLifecycle(operation, command, key)
+}
+
+// applyHostLifecycleHeld binds a native F transition to a caller-held live
+// lifecycle fence. The fence must cover the whole verified read and durable
+// transition; a failed acquisition cannot mutate F. This is an internal Host
+// primitive, not an operator command or a source of Relay authorization.
+func (dir *windowsRelayFloorDirectory) applyHostLifecycleHeld(selectedRoot, operation string,
+	command relayfloor.Command, expectedRawHash [32]byte,
+	holdLive func() (func(), error)) error {
+	if dir == nil || expectedRawHash == [32]byte{} || holdLive == nil {
+		return errWindowsRelayFloorAtomic
+	}
+	release, err := holdLive()
+	if err != nil || release == nil {
+		return errWindowsRelayFloorAtomic
+	}
+	defer release()
+	snapshot, err := dir.readHostVerifiedSnapshot(selectedRoot)
+	if err != nil {
+		return errWindowsRelayFloorAtomic
+	}
+	if snapshot.state == windowsRelayFloorClean {
+		if sha256.Sum256(snapshot.raw) != expectedRawHash {
+			// A lost acknowledgement after APPLIED may retry the same exact
+			// operation; the authenticated predecessor is retained in INTENT.
+			if len(snapshot.records) < 3 {
+				return errWindowsRelayFloorAtomic
+			}
+			last := snapshot.records[len(snapshot.records)-1]
+			intent := snapshot.records[len(snapshot.records)-2]
+			if last.Phase != "APPLIED" || last.Operation != operation ||
+				intent.Phase != "INTENT" || intent.Operation != operation ||
+				intent.Command == nil || *intent.Command != command ||
+				sha256.Sum256(intent.BeforeRaw) != expectedRawHash {
+				return errWindowsRelayFloorAtomic
+			}
+		}
+	} else {
+		last := snapshot.records[len(snapshot.records)-1]
+		if last.Phase != "INTENT" || last.Operation != operation || last.Command == nil ||
+			*last.Command != command || sha256.Sum256(last.BeforeRaw) != expectedRawHash ||
+			(snapshot.state != windowsRelayFloorIntentBefore && snapshot.state != windowsRelayFloorIntentAfter) {
+			return errWindowsRelayFloorAtomic
+		}
+	}
+	return dir.applyHostLifecycle(selectedRoot, operation, command)
 }

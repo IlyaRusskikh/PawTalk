@@ -368,6 +368,81 @@ func TestRelayCapacityNeutralOperatorPlanRejectsTampering(t *testing.T) {
 	}
 }
 
+func TestRelayCapacityNeutralIntakePauseRequiresCurrentExactHeads(t *testing.T) {
+	for _, foreign := range []bool{false, true} {
+		t.Run(map[bool]string{false: "current", true: "foreign C"}[foreign], func(t *testing.T) {
+			_, command, _, _ := testRelayCapacityProofContent(t)
+			observation := map[string]any{"scope": map[string]any{},
+				"f":             map[string]any{"digest": command.record["hostAuthorityHead"]},
+				"s":             map[string]any{"capacityHeadDigest": strings.Repeat("a", 64), "policyDigest": command.record["policyDigest"]},
+				"c":             map[string]any{"commandDigest": command.digest},
+				"brokerBudgets": map[string]any{"state": "PINNED"}}
+			var key [32]byte
+			key[0] = 7
+			listener, err := net.Listen("unix", filepath.Join(t.TempDir(), "capacity.sock"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer listener.Close()
+			client, err := newRelayCapacityNeutralClient(listener.Addr().String(), key,
+				relayCapacityString(command.record, "runtimeInstanceID"), relayCapacityString(command.record, "sessionNonce"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			serverDone := make(chan error, 1)
+			go func() {
+				connection, e := listener.Accept()
+				if e != nil {
+					serverDone <- e
+					return
+				}
+				defer connection.Close()
+				var header [4]byte
+				if _, e = io.ReadFull(connection, header[:]); e != nil {
+					serverDone <- e
+					return
+				}
+				body := make([]byte, binary.BigEndian.Uint32(header[:]))
+				if _, e = io.ReadFull(connection, body); e != nil {
+					serverDone <- e
+					return
+				}
+				request, e := decodeRelayCapacityRecord(body)
+				if e != nil || relayCapacityString(request, "kind") != "GET_INTAKE_PAUSE" {
+					serverDone <- errRelayCapacityNeutral
+					return
+				}
+				cDigest := command.digest
+				if foreign {
+					cDigest = strings.Repeat("b", 64)
+				}
+				response := map[string]any{"wireVersion": "1", "kind": "INTAKE_PAUSE", "runtimeInstanceID": client.runtime,
+					"requestNonce": request["requestNonce"], "commandRevision": command.record["commandRevision"],
+					"commandDigest": command.digest, "sessionNonce": client.session, "operationID": command.record["operationID"],
+					"state": "OPEN", "command": map[string]any{}, "pausedIngress": "1",
+					"fDigest": command.record["hostAuthorityHead"], "sDigest": strings.Repeat("a", 64),
+					"cDigest": cDigest, "policyDigest": command.record["policyDigest"]}
+				signed, e := relayCapacityNeutralSigned(response, key, relayCapacityNeutralResponseDomain)
+				if e == nil {
+					var raw []byte
+					raw, e = json.Marshal(signed)
+					if e == nil {
+						_, e = connection.Write(append(binary.BigEndian.AppendUint32(nil, uint32(len(raw))), raw...))
+					}
+				}
+				serverDone <- e
+			}()
+			err = client.getIntakePause(t.Context(), command, strings.Repeat("e", 64), observation)
+			if (err != nil) != foreign {
+				t.Fatalf("pause attestation result: %v, foreign %v", err, foreign)
+			}
+			if e := <-serverDone; e != nil {
+				t.Fatal(e)
+			}
+		})
+	}
+}
+
 func TestRelayCapacityNeutralGetCapacityRequiresLocalFullF(t *testing.T) {
 	proof, command, _, _ := testRelayCapacityProofContent(t)
 	var key [32]byte

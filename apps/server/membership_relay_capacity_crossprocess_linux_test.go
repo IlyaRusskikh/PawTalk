@@ -14,9 +14,27 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
+
+type synchronizedCapacityLog struct {
+	mu   sync.Mutex
+	data bytes.Buffer
+}
+
+func (log *synchronizedCapacityLog) Write(p []byte) (int, error) {
+	log.mu.Lock()
+	defer log.mu.Unlock()
+	return log.data.Write(p)
+}
+
+func (log *synchronizedCapacityLog) String() string {
+	log.mu.Lock()
+	defer log.mu.Unlock()
+	return log.data.String()
+}
 
 // This runs the actual Python Host journal and neutral socket in a separate
 // process against a Go SQLite writer and managed Relay lifecycle. The synthetic
@@ -61,7 +79,7 @@ func TestRelayCapacityFirstBootstrapAcrossHostProcess(t *testing.T) {
 	defer cancel()
 	process := exec.CommandContext(ctx, python, "-u", filepath.Join("testdata", "relay_capacity_host_bootstrap.py"))
 	process.Env = append(os.Environ(),
-		"PYTHONPATH="+filepath.Join("..", "manager", "linux")+":"+filepath.Join("..", "manager", "tests"),
+		"PYTHONPATH="+filepath.Join("..", "manager", "linux")+":"+filepath.Join("..", "manager", "tests")+":"+filepath.Join("..", ".."),
 		"CAPACITY_FIXTURE_DATABASE="+databasePath,
 		"CAPACITY_FIXTURE_SOCKET="+endpoint,
 		"CAPACITY_FIXTURE_CONTEXT="+string(contextBytes))
@@ -73,7 +91,7 @@ func TestRelayCapacityFirstBootstrapAcrossHostProcess(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var stderr bytes.Buffer
+	var stderr synchronizedCapacityLog
 	process.Stderr = &stderr
 	if err := process.Start(); err != nil {
 		t.Fatal(err)

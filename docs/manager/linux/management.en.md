@@ -21,6 +21,17 @@ observation expires or is unavailable, the menu does not infer a live Relay mode
 from the service status. Viewing or refreshing these screens does not start
 recovery or confirm message delivery.
 
+Under Relay → Resources and verified limits, the operator can select a retained
+exact JSON capacity plan while the Relay instance is stopped. After startup,
+the operator can separately confirm the first retained JSON request for that
+same plan. Manager rechecks the file and service state before acting; Host
+checks the plan and authority again. If the first result is uncertain, inspect
+Host state before creating another request with new IDs. Selecting a plan alone
+does not enable Relay delivery.
+The menu offers plan selection only when the service is confirmed stopped and
+initial-plan confirmation only when it is confirmed running. An unknown service
+state shows diagnostics without a plan-changing action.
+
 The menu shows the server status, address, versions, recent logs and diagnostics.
 It can start or stop the server, show the first administrator link until setup is
 complete, change the address and base port, adjust the chat history limit, and

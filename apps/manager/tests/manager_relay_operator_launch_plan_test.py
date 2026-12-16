@@ -11,7 +11,8 @@ from unittest.mock import patch
 from manager_relay_capacity_operator_plan_test import BUDGETS, LIMITS, plan
 from pawtalk_manager.relay_capacity_records import canonical_bytes
 from pawtalk_manager.relay_operator_launch_plan import (_decode, clear_launch_plan,
-    launch_plan_file, read_staged_plan, require_launch_plan, stage_plan)
+    launch_plan_file, read_staged_plan, require_first_policy_selection,
+    require_launch_plan, stage_plan)
 
 
 class OperatorLaunchPlanTest(unittest.TestCase):
@@ -41,6 +42,17 @@ class OperatorLaunchPlanTest(unittest.TestCase):
             self.assertEqual(read_staged_plan(root, '4' * 64, '5' * 64), selection)
             with self.assertRaises(ValueError):
                 read_staged_plan(root, '6' * 64, '5' * 64)
+            request = {'schemaVersion': '2', 'relayId': '4' * 64,
+                       'generation': '5' * 64, 'limits': LIMITS,
+                       'operatorPlan': plan()}
+            self.assertEqual(require_first_policy_selection(root, request), selection)
+            altered = copy.deepcopy(request)
+            altered['operatorPlan']['sessions']['maxPending'] = '2'
+            with self.assertRaises(ValueError):
+                require_first_policy_selection(root, altered)
+            altered = dict(request, generation='6' * 64)
+            with self.assertRaises(ValueError):
+                require_first_policy_selection(root, altered)
 
     @unittest.skipUnless(hasattr(os, 'geteuid') and os.geteuid() == 0, 'requires root-owned mount')
     def test_exact_launch_binding_file_and_tamper(self):

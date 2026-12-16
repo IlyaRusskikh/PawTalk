@@ -1,4 +1,5 @@
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -17,6 +18,93 @@ from pawtalk_manager import cli
 
 
 class TerminalMenuTests(unittest.TestCase):
+    def test_relay_resources_offer_only_action_for_verified_service_state(self):
+        for service, expected in (('active', 'first'), ('inactive', 'stage'),
+                                  ('failed', None), ('unavailable', None)):
+            with self.subTest(service=service):
+                seen = []
+                def choose(title, items, *, status, **_):
+                    if title == cli.text('tui_relay_capacity_reference', 'en'):
+                        seen.append((items, status))
+                        return None
+                    return items.index(cli.text('tui_relay_capacity_reference', 'en')) if not seen else None
+                ui = SimpleNamespace(lang='en', choose=choose)
+                with (patch.object(cli, 'WINDOWS', False),
+                      patch.object(cli, '_tui_relay_supervisor_read', return_value=(
+                          ('checkpoint', service, False, False), None, None)),
+                      patch.object(cli, 'tui_relay_archive_actions', return_value={}),
+                      patch.object(cli, 'tui_relay_reset_action', return_value=None),
+                      patch.object(cli, '_tui_relay_intake_action', return_value=None),
+                      patch.object(cli, 'tui_status', return_value='ready')):
+                    cli.tui_relay_overview(lambda *_: (1, ''), ui, lambda: None)
+                items, status = seen[0]
+                for action in ('first', 'stage'):
+                    self.assertEqual(cli.text('tui_relay_plan_' + action, 'en') in items, action == expected)
+                self.assertEqual(cli.text('tui_relay_plan_unavailable', 'en') in status, expected is None)
+
+    def test_relay_plan_result_does_not_claim_delivery(self):
+        self.assertIn('still closed', cli.tui_result('en', 0, '{"status":"staged"}',
+            ('relay-authority', 'capacity-stage-plan', '--request', 'plan.json', '--yes')))
+        self.assertIn('not yet confirmed', cli.tui_result('en', 0, '{"status":"intent-published"}',
+            ('relay-authority', 'capacity-first-policy', '--request', 'first.json', '--yes')))
+        self.assertIn('unconfirmed', cli.tui_result('en', 1, '',
+            ('relay-authority', 'capacity-first-policy', '--request', 'first.json', '--yes')))
+
+    @unittest.skipIf(os.name == 'nt', 'Linux operator plan uses fcntl')
+    def test_relay_plan_tui_uses_exact_retained_file_and_rechecks_it(self):
+        from apps.manager.tests.manager_relay_capacity_operator_plan_test import BUDGETS, LIMITS, plan
+        from pawtalk_manager.relay_capacity_records import canonical_bytes
+        selection = {'schemaVersion': '2', 'relayID': '4' * 64,
+                     'relayGeneration': '5' * 64, 'limits': LIMITS,
+                     'operatorPlan': plan(), 'brokerBudgets': BUDGETS}
+        commands = []
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / 'plan.json'
+            path.write_bytes(canonical_bytes(selection))
+            ui = SimpleNamespace(lang='en', prompt=lambda *_: str(path),
+                approve=lambda *_: True, show=lambda *_: self.fail('valid plan was refused'),
+                run=lambda title, command: commands.append(command))
+            with patch.object(cli, 'tui_relay_supervisor_snapshot', return_value=('checkpoint', 'inactive', False, False)):
+                cli._tui_relay_plan_action(lambda *_: (0, ''), ui, False)
+            self.assertEqual(commands, [('relay-authority', 'capacity-stage-plan', '--request', str(path),
+                '--expected-sha256', hashlib.sha256(canonical_bytes(selection)).hexdigest(), '--yes')])
+            commands.clear()
+            shown = []
+            def mutate(*_):
+                path.write_bytes(b'{}')
+                return True
+            ui.approve = mutate
+            ui.show = lambda title, body: shown.append(body)
+            with patch.object(cli, 'tui_relay_supervisor_snapshot', return_value=('checkpoint', 'inactive', False, False)):
+                cli._tui_relay_plan_action(lambda *_: (0, ''), ui, False)
+            self.assertEqual(commands, [])
+            self.assertEqual(shown, [cli.text('tui_relay_plan_changed', 'en')])
+
+    @unittest.skipIf(os.name == 'nt', 'Linux operator plan uses fcntl')
+    def test_relay_first_policy_tui_requires_active_supervisor(self):
+        from apps.manager.tests.manager_relay_capacity_operator_plan_test import LIMITS, plan
+        request = {'schemaVersion': '2', 'runtimeId': '1' * 32,
+                   'relayId': '4' * 64, 'generation': '5' * 64, 'limits': LIMITS,
+                   'operatorPlan': plan(), 'operationId': '6' * 64,
+                   'openOperationId': '7' * 64, 'expectedRevision': 0,
+                   'commandRevision': 1}
+        commands, shown = [], []
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / 'first.json'
+            path.write_text(json.dumps(request, separators=(',', ':'), sort_keys=True))
+            ui = SimpleNamespace(lang='en', prompt=lambda *_: str(path),
+                approve=lambda *_: True, show=lambda title, body: shown.append(body),
+                run=lambda title, command: commands.append(command))
+            with patch.object(cli, 'tui_relay_supervisor_snapshot', return_value=('checkpoint', 'inactive', False, False)):
+                cli._tui_relay_plan_action(lambda *_: (0, ''), ui, True)
+            self.assertEqual(commands, [])
+            self.assertEqual(shown, [cli.text('tui_relay_plan_changed', 'en')])
+            shown.clear()
+            with patch.object(cli, 'tui_relay_supervisor_snapshot', return_value=('checkpoint', 'active', False, False)):
+                cli._tui_relay_plan_action(lambda *_: (0, ''), ui, True)
+            self.assertEqual(commands, [('relay-authority', 'capacity-first-policy', '--request', str(path),
+                '--expected-sha256', hashlib.sha256(path.read_bytes()).hexdigest(), '--yes')])
+
     def test_idle_relay_overview_rechecks_status_and_keeps_safe_focus(self):
         lang = 'en'
         age = time.time_ns() // 1_000_000
@@ -318,7 +406,7 @@ raise SystemExit(fullscreen_tui('en',execute))
             wait_for(b'What to do')
             os.write(master,b'\x1bOB'*2+b'\r')
             resources = wait_for(b'Free disk space and its threshold are unavailable.')
-            self.assertIn(b'Only fresh measurements and limits reported by the running Relay are shown.', resources)
+            self.assertIn(b'Only fresh measurements and limits from the running Relay appear below.', resources)
             self.assertIn(b'Current Relay counters are unavailable', resources)
             self.assertIn(b'Current Relay session count is unavailable.', resources)
             self.assertNotIn(b'Profiles 1000', resources)

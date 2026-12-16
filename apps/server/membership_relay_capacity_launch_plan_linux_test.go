@@ -13,6 +13,9 @@ import (
 )
 
 func TestRelayCapacityLaunchPlanExactBindingAndFile(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("root ownership fixture requires root; unowned denial is checked separately")
+	}
 	mount := filepath.Join(t.TempDir(), "capacity")
 	if err := os.Mkdir(mount, 0750); err != nil {
 		t.Fatal(err)
@@ -54,5 +57,19 @@ func TestRelayCapacityLaunchPlanExactBindingAndFile(t *testing.T) {
 	}
 	if _, err := readRelayCapacityLaunchPlan(mount, relay, generation, runtime, session); err == nil {
 		t.Fatal("symlink plan accepted")
+	}
+}
+
+func TestRelayCapacityLaunchPlanRejectsUnownedMount(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can create the owned positive fixture")
+	}
+	mount := filepath.Join(t.TempDir(), "capacity")
+	if err := os.Mkdir(mount, 0750); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readRelayCapacityLaunchPlan(mount, strings.Repeat("a", 64), strings.Repeat("b", 64),
+		strings.Repeat("c", 64), strings.Repeat("d", 64)); err == nil {
+		t.Fatal("unowned launch mount accepted")
 	}
 }

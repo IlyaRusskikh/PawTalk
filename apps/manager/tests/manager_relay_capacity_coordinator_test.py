@@ -17,11 +17,12 @@ from pawtalk_manager.relay_capacity_command_journal import CapacityCommandJourna
 from pawtalk_manager.relay_capacity_coordinator import CapacityCoordinator
 from pawtalk_manager.relay_capacity_identity import CapacityHostIdentity
 from pawtalk_manager.relay_capacity_operator_plan import broker_budget_digest
-from pawtalk_manager.relay_capacity_records import ZERO_DIGEST, head_digest
+from pawtalk_manager.relay_capacity_records import ZERO_DIGEST, canonical_bytes, head_digest
 from pawtalk_manager.relay_capacity_store import CapacityQuarantined, CapacityStore, CapacityUnavailable
 from pawtalk_manager.relay_capacity_wire import (CapacityWireError, NeutralCapacityWire, REQUEST_DOMAIN,
     _signed, command_digest)
 from pawtalk_manager.relay_checkpoint_operator import RelayCheckpointOperator, request_relay_capacity_first_policy
+from pawtalk_manager.relay_operator_launch_plan import stage_plan
 from apps.manager.tests.manager_relay_capacity_operator_plan_test import plan as operator_plan
 
 
@@ -126,6 +127,9 @@ class CapacityCoordinatorTest(unittest.TestCase):
                        'openOperationId': OPEN_OPERATION, 'expectedRevision': 0,
                        'commandRevision': 1, 'schemaVersion': '2',
                        'operatorPlan': operator_plan(PINNED_BUDGETS)}
+            stage_plan(self.control, canonical_bytes({'schemaVersion': '2', 'relayID': RELAY,
+                'relayGeneration': GENERATION, 'limits': LIMITS,
+                'operatorPlan': request['operatorPlan'], 'brokerBudgets': PINNED_BUDGETS}))
 
             def acknowledge_first_drain():
                 deadline = monotonic() + 5

@@ -11,6 +11,10 @@ Pass --ear23-community-only to check stock API 3 Community continuity after
 partial Relay capacity state, with a test-scoped exact image bridge.
 Pass --ear24-v3-closed on a Linux host with Docker to check the ordinary
 supervisor's real v3 Host socket, Compose mount and Community-only refusal.
+Pass --ear24-exact-archive PATH with that mode to use the prepared OCI index
+for the installed Server instead of building a source-derived test image.
+Pass --ear24-v2-open to extend the installed scenario through exact Host P v2
+first-policy bootstrap and ordinary Relay OPEN (test-scoped image admission).
 """
 import base64
 from concurrent.futures import ThreadPoolExecutor
@@ -292,7 +296,7 @@ def ear24_test_only_host_genesis(c, installed, runtime_root, relay_id, generatio
     assert release.read_relay_recovery_floor(c.directory)['authority'].get('genesisAvailable') is None
 
 
-def ear24_v3_closed(c, client_file, source):
+def ear24_v3_closed(c, client_file, source, *, open_v2=False):
     """Use the ordinary Supervisor path and a real sibling Compose Server.
 
     This is a hosted Linux test: Docker must see the same /run mount source as
@@ -308,7 +312,7 @@ def ear24_v3_closed(c, client_file, source):
     assert release.DIGEST.fullmatch(image_digest)
     relay_id, generation = (hashlib.sha256(os.urandom(32)).hexdigest() for _ in range(2))
 
-    def assert_community_http():
+    def assert_community_http(expected_relay=404):
         certificate = ssl.get_server_certificate(('127.0.0.1', int(config['PAWTALK_PORT'])), timeout=10)
         context = ssl.create_default_context(cadata=certificate)
         with contextlib.closing(http.client.HTTPSConnection('127.0.0.1', int(config['PAWTALK_PORT']),
@@ -319,8 +323,12 @@ def ear24_v3_closed(c, client_file, source):
             assert json.loads(response.read())['apiProtocolVersion'] == 3
             connection.request('GET', '/api/dm/v1/capabilities')
             response = connection.getresponse()
-            assert response.status == 404
-            response.read()
+            assert response.status == expected_relay, response.status
+            if expected_relay == 200:
+                capability = json.loads(response.read())
+                assert (capability['relayId'], capability['generationId']) == (relay_id, generation)
+            else:
+                response.read()
 
     def wait_ready(ready, future):
         deadline = time.monotonic() + 30
@@ -396,7 +404,7 @@ def ear24_v3_closed(c, client_file, source):
             from pawtalk_manager.relay_capacity_anchor import CapacityAnchorJournal
             from pawtalk_manager.relay_capacity_command_journal import CapacityCommandJournal
 
-            def capacity_supervisor(action, factory=None):
+            def capacity_supervisor(action, factory=None, expected_relay=404):
                 operator = RelayCheckpointOperator(c, Path(runtime_root))
                 with ThreadPoolExecutor(max_workers=1) as worker:
                     ready = Event()
@@ -413,7 +421,7 @@ def ear24_v3_closed(c, client_file, source):
                         current = c.runtime.container(installed, config)
                         assert current['Config']['User'] == '65532:65532'
                         action(operator, current)
-                        assert_community_http()
+                        assert_community_http(expected_relay)
                     finally:
                         c.runtime.stop(installed, config)
                         future.result(timeout=30)
@@ -457,6 +465,53 @@ def ear24_v3_closed(c, client_file, source):
             assert CapacityAnchorJournal(c.directory, store.key).read() == []
             assert CapacityCommandJournal(c.directory, installed['project'], identity).read() == []
             print('PASS EAR-24 installed F/S/C and restart-safe empty Host capacity; Relay closed')
+            if open_v2:
+                # Test-only operator choice. The stream ID is derived from this
+                # exact Relay generation; physical budgets are explicit and
+                # must fit the Host checkpoint as well as the logical queue.
+                from manager_relay_capacity_operator_plan_test import (LIMITS as SAMPLE_LIMITS,
+                    BUDGETS as SAMPLE_BUDGETS, plan as sample_plan)
+                from pawtalk_manager.relay_capacity_records import canonical_bytes
+                from pawtalk_manager.relay_operator_launch_plan import stage_plan
+                from pawtalk_manager.relay_checkpoint_operator import (
+                    observe_relay_checkpoint_operator, request_relay_capacity_first_policy)
+                budgets = json.loads(json.dumps(SAMPLE_BUDGETS))
+                budgets['device']['streamID'] = 'PAWTALK_MAILBOX_' + hashlib.sha256(
+                    ('pawtalk-mailbox-stream\x00' + relay_id + '\x00' + generation).encode('ascii')).hexdigest()
+                budgets['device']['maxBytes'] = '64000000'
+                selection = {'schemaVersion': '2', 'relayID': relay_id,
+                    'relayGeneration': generation, 'limits': SAMPLE_LIMITS,
+                    'operatorPlan': sample_plan(budgets), 'brokerBudgets': budgets}
+                stage_plan(c.directory, canonical_bytes(selection))
+
+                def first_policy(_operator, current):
+                    exact = observe_relay_checkpoint_operator(Path(runtime_root), os.getpid())
+                    request = {'runtimeId': exact, 'relayId': relay_id, 'generation': generation,
+                        'limits': selection['limits'], 'operatorPlan': selection['operatorPlan'],
+                        'schemaVersion': '2', 'operationId': os.urandom(32).hex(),
+                        'openOperationId': os.urandom(32).hex(), 'expectedRevision': 0,
+                        'commandRevision': 1}
+                    retained = Path(runtime_root) / 'first-capacity-policy.json'
+                    retained.write_bytes(canonical_bytes(request))
+                    retained.chmod(0o600)
+                    assert request_relay_capacity_first_policy(Path(runtime_root), os.getpid(),
+                        json.loads(retained.read_bytes())) == {'status': 'intent-published'}
+                    deadline = time.monotonic() + 90
+                    while time.monotonic() < deadline:
+                        try:
+                            assert_community_http(200)
+                            break
+                        except (AssertionError, OSError, TimeoutError):
+                            time.sleep(0.25)
+                    else:
+                        raise AssertionError('Ordinary installed Relay did not reach verified OPEN')
+                    assert current['Config']['User'] == '65532:65532'
+
+                capacity_supervisor(first_policy, installed_closed_observer_factory(c.directory),
+                                    expected_relay=200)
+                assert store.read()['status'] == 'ready'
+                assert CapacityCommandJournal(c.directory, installed['project'], identity).read()[-1]['phase'] == 'OPEN_CONFIRMED'
+                print('PASS EAR-24 exact staged Host P v2 and ordinary installed Relay OPEN; Community healthy')
 
         # A lost P cannot qualify another Host launch. The exact stock Server
         # can still be started without the Host binding and serves Community.
@@ -530,9 +585,18 @@ def main():
     source = Path(__file__).resolve().parents[3]
     prefix = 'pawtalk-ci-'+uuid.uuid4().hex[:12]
     ear23 = '--ear23-community-only' in sys.argv[1:]
-    ear24 = '--ear24-v3-closed' in sys.argv[1:]
+    ear24_open = '--ear24-v2-open' in sys.argv[1:]
+    ear24 = '--ear24-v3-closed' in sys.argv[1:] or ear24_open
+    exact_archive = None
+    if '--ear24-exact-archive' in sys.argv[1:]:
+        position = sys.argv.index('--ear24-exact-archive')
+        if not ear24 or position + 1 >= len(sys.argv):
+            raise SystemExit('--ear24-exact-archive requires --ear24-v3-closed and a path')
+        exact_archive = Path(sys.argv[position + 1]).resolve(strict=True)
+        if not exact_archive.is_file():
+            raise SystemExit('Prepared OCI archive is not a file')
     base = prefix+'-source:relay' if ear23 or ear24 else os.environ.get('PAWTALK_COMPOSE_TEST_IMAGE','pawtalk-server:local')
-    if ear23 or ear24 or not subprocess.run(['docker','image','inspect',base],capture_output=True).returncode == 0:
+    if exact_archive is None and (ear23 or ear24 or not subprocess.run(['docker','image','inspect',base],capture_output=True).returncode == 0):
         docker('build','-f',str(source/'apps/server/deploy/standalone.Dockerfile'),'-t',base,str(source))
     registry,project = prefix+'-registry',None
     fixture = ReleaseTests()
@@ -564,8 +628,23 @@ def main():
             repository = f'127.0.0.1:{port}/pawtalk-server'
             origin(repository)
             digests = []
-            for version in ['0.9.0','0.9.1','0.9.2','0.9.3']:
+            for version in (['0.9.0'] if exact_archive is not None else ['0.9.0','0.9.1','0.9.2','0.9.3']):
                 tag = repository+':'+version
+                if exact_archive is not None:
+                    raw = subprocess.run(['skopeo', 'inspect', '--raw', 'oci-archive:'+str(exact_archive)],
+                                         capture_output=True, check=True).stdout
+                    expected = 'sha256:' + hashlib.sha256(raw).hexdigest()
+                    subprocess.run(['skopeo', 'copy', '--all', '--preserve-digests',
+                                    '--dest-tls-verify=false', 'oci-archive:'+str(exact_archive),
+                                    'docker://'+tag], check=True, capture_output=True)
+                    observed = subprocess.run(['skopeo', 'inspect', '--tls-verify=false', '--raw',
+                                               'docker://'+tag], capture_output=True, check=True).stdout
+                    if raw != observed:
+                        raise AssertionError('Disposable registry changed prepared OCI index bytes')
+                    docker('pull', repository+'@'+expected)
+                    digests.append(expected)
+                    print('PASS exact prepared OCI index installed by immutable digest', expected)
+                    continue
                 # A published multiarch index can reference platforms not pulled
                 # locally. Materialize this runner's test image, reusing binaries
                 # unchanged instead of retagging the remote index into our registry.
@@ -652,7 +731,7 @@ def main():
             prepare_migration = '--protected-migration-prepare' in sys.argv[1:]
             if prepare_migration or '--protected-migration' in sys.argv[1:] or ear23 or ear24:
                 if ear24:
-                    ear24_v3_closed(c, root/'client-keys.json', source)
+                    ear24_v3_closed(c, root/'client-keys.json', source, open_v2=ear24_open)
                 else:
                     with lock(c.directory/'operation.lock'):
                         if ear23:

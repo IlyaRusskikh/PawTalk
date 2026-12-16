@@ -160,6 +160,15 @@ func serveRelayComposeCheckpointOffer(ctx context.Context, transport relayHostUn
 	if err := checkRelaySQLiteCheckpointDirectory(staging); err != nil {
 		return err
 	}
+	if policy.requireHostPaused != nil {
+		gate := mailbox.gate
+		if gate == nil || gate.runtime == nil ||
+			policy.requireHostPaused(gate.runtime.hostBinding(gate.project)) != nil {
+			return errRelayCheckpointWireDenied
+		}
+		// Never call the Host again while capture may hold relayEffectFence.
+		policy.requireHostPaused = nil
+	}
 	requirePaused := policy.requirePaused
 	invalidated := false
 	policy.requirePaused = func(binding relayHostBinding) error {
