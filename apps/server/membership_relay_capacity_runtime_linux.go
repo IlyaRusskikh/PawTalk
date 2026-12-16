@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"log"
+	"strconv"
 	"syscall"
 	"time"
 
@@ -119,4 +120,73 @@ func startStandaloneRelayCapacityObservation(ctx context.Context, store *members
 		}
 	}()
 	return func() { cancel(); <-done }
+}
+
+// installedRelayCapacityStarter is an opt-in composition for a separately
+// qualified installed launch policy. The ordinary entry point supplies no
+// such policy. It never creates the first S/C, physical broker budget or Host
+// capacity authority from a missing file.
+func installedRelayCapacityStarter(base standaloneRelayPolicy) func(context.Context, *protectedRuntime, *relayLifecycleHTTP, string) (func(), error) {
+	return func(ctx context.Context, runtime *protectedRuntime, lifecycle *relayLifecycleHTTP, roomDir string) (func(), error) {
+		binding, genesis, present, err := configuredStandaloneRelayIdentity()
+		if err != nil || !present || genesis != "" || runtime == nil || runtime.store == nil ||
+			lifecycle == nil || !lifecycle.managed || base.openEmbeddedPayload != nil ||
+			base.queue.DeviceBrokerBudget == nil || !base.embeddedBroker || base.volatileBroker {
+			return nil, errRelayCapacityLifecycle
+		}
+		transport, secret, err := newRelayComposeHostTransport(relayComposeAuthorityDirectory)
+		if err != nil {
+			return nil, errRelayCapacityLifecycle
+		}
+		neutral, err := loadComposeRelayCapacityNeutralClient(binding)
+		if err != nil {
+			clear(secret[:])
+			return nil, errRelayCapacityLifecycle
+		}
+		scope := relaypolicy.FriendCodeScope{RelayID: binding.RelayID, GenerationID: binding.Generation}
+		host, err := newRelayCapacityObservedHost(neutral, runtime.store, scope)
+		if err != nil {
+			clear(secret[:])
+			clear(neutral.key[:])
+			return nil, errRelayCapacityLifecycle
+		}
+		policy := copyRelayCapacityOwnerPolicy(base)
+		policy.openEmbeddedPayload = func(scope relaypolicy.FriendCodeScope) (standaloneRelayEmbeddedPayload, error) {
+			return openLinuxStandaloneRelayPayload(roomDir, scope)
+		}
+		qualify := func(_ context.Context, command *relayCapacityCommand, proof *relayCapacityProofContent, f relayHostAuthorityHead) error {
+			if command == nil || !f.valid() || relayCapacityString(command.record, "relayID") != scope.RelayID ||
+				relayCapacityString(command.record, "relayGeneration") != scope.GenerationID ||
+				relayCapacityString(command.record, "hostAuthorityHead") != f.Digest {
+				return errRelayCapacityLifecycle
+			}
+			if proof != nil {
+				if relayCapacityString(proof.record, "currentFHead") != f.Digest ||
+					relayCapacityString(proof.record, "currentFOperation") != f.Operation ||
+					relayCapacityString(proof.record, "currentFRevision") != strconv.FormatInt(f.Revision, 10) {
+					return errRelayCapacityLifecycle
+				}
+				if _, err := relayCapacitySnapshotFromPolicy(proof.record); err != nil {
+					return errRelayCapacityLifecycle
+				}
+			}
+			return nil
+		}
+		driver, err := newQualifiedRelayCapacityManagedDriver(host, lifecycle, runtime, scope, roomDir,
+			time.Now, qualify, binding, genesis, secret, transport, policy)
+		if err != nil {
+			clear(secret[:])
+			clear(neutral.key[:])
+			return nil, errRelayCapacityLifecycle
+		}
+		workerCtx, cancel := context.WithCancel(ctx)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			if err := driver.run(workerCtx, relayCapacityObservationInterval); err != nil && workerCtx.Err() == nil {
+				log.Print("DM Relay managed Host capacity lost; Relay is closed.")
+			}
+		}()
+		return func() { cancel(); <-done; clear(secret[:]); clear(neutral.key[:]) }, nil
+	}
 }

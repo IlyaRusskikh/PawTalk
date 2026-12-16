@@ -15,7 +15,8 @@ import (
 
 // relayCapacityObservedHost is the only neutral-client composition that sends
 // a fresh exact Server snapshot with each capacity proof request. Its store and
-// scope are fixed at construction; no ordinary startup caller constructs it.
+// scope are fixed at construction. Only the opt-in installed managed starter
+// constructs it; the ordinary production entry point still selects no owner.
 type relayCapacityObservedHost struct {
 	client *relayCapacityNeutralClient
 	store  *membershipStore

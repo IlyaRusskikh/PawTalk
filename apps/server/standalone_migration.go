@@ -85,6 +85,9 @@ func serveStandaloneRuntimeForOwner(ctx context.Context, runtime *protectedRunti
 type standaloneRuntimeOptions struct {
 	requireRelay       bool
 	mediaTempDirectory string
+	// An installed Host qualifier may attach the managed Relay only after
+	// Community is ready. Ordinary launches leave this nil and stay closed.
+	startManagedCapacity func(context.Context, *protectedRuntime, *relayLifecycleHTTP, string) (func(), error)
 }
 
 func serveStandaloneRuntime(ctx context.Context, runtime *protectedRuntime, state serverState, certificate tls.Certificate,
@@ -135,6 +138,12 @@ func serveStandaloneRuntime(ctx context.Context, runtime *protectedRuntime, stat
 	defer stopWorkers()
 	community := runtime.handlerWithVoice(cfg, target)
 	lifecycle := newRelayLifecycleHTTP(community)
+	if options.startManagedCapacity != nil {
+		if relayOwner != nil || options.requireRelay {
+			return errRelayHostObservationDenied
+		}
+		lifecycle = newManagedRelayLifecycleHTTP(community)
+	}
 	defer func() {
 		// Attachment handlers have their own bounded two-minute deadline. If
 		// one outlives that bound, keep its generation closed and unreleased.
@@ -166,6 +175,20 @@ func serveStandaloneRuntime(ctx context.Context, runtime *protectedRuntime, stat
 			return errRelayHostObservationDenied
 		}
 		relayOwned = true
+	}
+	if options.startManagedCapacity != nil {
+		stopManaged, err := options.startManagedCapacity(ctx, runtime, lifecycle, roomDir)
+		if err != nil {
+			if stopManaged != nil {
+				stopManaged()
+			}
+			closing, cancel := context.WithTimeout(context.Background(), relayAttachmentHTTPTimeout+5*time.Second)
+			_ = lifecycle.drain(closing)
+			cancel()
+			log.Print("DM Relay managed capacity is unavailable; Community remains active.")
+		} else if stopManaged != nil {
+			defer stopManaged()
+		}
 	}
 	server := standaloneHTTPServer(lifecycle, certificate)
 	if listener != nil {

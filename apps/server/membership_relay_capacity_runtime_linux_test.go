@@ -4,6 +4,10 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
+	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -34,6 +38,29 @@ func TestRelayCapacityRuntimeIDsMatchHostVector(t *testing.T) {
 	}
 	if _, _, err := relayCapacityRuntimeIDs(binding, [32]byte{}); err == nil {
 		t.Fatal("missing Host transport key accepted")
+	}
+}
+
+func TestInstalledCapacityStarterKeepsOrdinaryRelayClosedWithoutExactHostMount(t *testing.T) {
+	fixture := newProtectedRelayEnrollmentTestFixture(t)
+	binding := relayHostBinding{Project: "pawtalk-111111111111", RelayID: fixture.scope.RelayID,
+		Generation: fixture.scope.GenerationID, RuntimeID: strings.Repeat("4", 32)}
+	raw, err := json.Marshal(binding)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(relayStartupBindingEnv, string(raw))
+	t.Setenv(relayStartupGenesisEnv, "")
+	room := t.TempDir()
+	policy := standaloneRelayPolicy{embeddedBroker: true, queue: relaypolicy.FriendRequestQueueLimits{
+		DeviceBrokerBudget: &relaypolicy.DeviceMailboxBrokerBudget{MaxRecords: 2, MaxBytes: 4096}}}
+	lifecycle := newManagedRelayLifecycleHTTP(http.NotFoundHandler())
+	stop, err := installedRelayCapacityStarter(policy)(t.Context(), fixture.runtime, lifecycle, room)
+	if stop != nil || err == nil || lifecycle.active != nil {
+		t.Fatalf("unqualified installed Host opened Relay: stop %v, error %v", stop != nil, err)
+	}
+	if _, err := os.Stat(filepath.Join(room, relayPayloadDirectory)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unqualified Host touched Relay payload: %v", err)
 	}
 }
 

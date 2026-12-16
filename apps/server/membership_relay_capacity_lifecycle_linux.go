@@ -13,9 +13,10 @@ import (
 	"pawtalk/server/internal/relaypolicy"
 )
 
-// This driver has no startup caller. A future installer must qualify the Host
-// runtime, P/H/M/F lineage, aggregate quotas, and initial S before supplying
-// these callbacks. Its neutral transport key is not the Host record MAC key.
+// The opt-in installed starter can construct this driver from an exact Host
+// transport and trusted launch policy. Ordinary startup supplies neither that
+// policy nor a first-S bootstrap; production OPEN remains closed until the
+// installer qualifies P/H/M/F, aggregate quotas and S/C.
 var errRelayCapacityLifecycle = errors.New("managed Relay capacity lifecycle is not qualified")
 
 type relayCapacityManagedHost interface {
@@ -63,7 +64,7 @@ func newRelayCapacityManagedDriver(host relayCapacityManagedHost, lifecycle *rel
 // This opt-in constructor is the only capacity-managed owner composition for
 // an ordinary Community process. The trusted launcher must separately supply
 // the existing Host observation transport and its qualified policy. No
-// production startup path calls it until that process-lifetime bridge exists.
+// ordinary production startup does not select it without a qualified policy.
 func newQualifiedRelayCapacityManagedDriver(host relayCapacityManagedHost, lifecycle *relayLifecycleHTTP,
 	runtime *protectedRuntime, scope relaypolicy.FriendCodeScope, roomDir string, clock func() time.Time,
 	qualify func(context.Context, *relayCapacityCommand, *relayCapacityProofContent, relayHostAuthorityHead) error,
