@@ -4,8 +4,8 @@ app.setPath('userData',path.join(os.tmpdir(),'pawtalk-video-ui-'+process.pid));a
 app.whenReady().then(async()=>{
  const win=new BrowserWindow({show:false,width:1100,height:850,webPreferences:{offscreen:true,sandbox:true,contextIsolation:true,backgroundThrottling:false}});
  const run=code=>win.webContents.executeJavaScript(code,true),wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
- const until=async(code)=>{for(let i=0;i<240;i++){if(await run(code))return;await wait(50);}throw Error(code+': '+await run('document.body.innerText.slice(-1800)'));};
- const timer=setTimeout(()=>app.exit(1),90000);
+ const until=async(code, attempts=240)=>{for(let i=0;i<attempts;i++){if(await run(code))return;await wait(50);}throw Error(code+': '+await run('document.body.innerText.slice(-1800)'));};
+ const timer=setTimeout(()=>app.exit(1),150000);
  try{for(const lang of ['ru','en']){
   await win.loadURL(process.env.PAWTALK_UI_TEST_URL+'/tests/server-chat.html?compose=1&lang='+lang);
   await until("document.querySelectorAll('[data-message-row]').length===25");
@@ -66,7 +66,10 @@ app.whenReady().then(async()=>{
     assert.ok(result.size > 0 && result.size <= 128 * 1024);
     assert.deepEqual({ name: result.name, video: result.video, audio: result.audio }, { name: 'Oversized.webm', video: 1, audio: 1 });
   }
-  await until("document.querySelectorAll('.attachment-thumbnail img').length===4&&!document.querySelector('.attachment-preparing')");
+  // Four media decodes can exceed the default 12-second UI wait on a busy
+  // hosted Windows runner. Keep the exact settled-state assertion and bound
+  // only this media preparation wait.
+  await until("document.querySelectorAll('.attachment-thumbnail img').length===4&&!document.querySelector('.attachment-preparing')",600);
   assert.equal(await run("document.querySelectorAll('.chat-attachment-card').length"),4);
   assert.equal(await run("document.querySelectorAll('.attachment-card-actions button').length"),12);
   assert.ok(await run("(()=>{const card=document.querySelector('.chat-attachment-card'),thumb=card.querySelector('.attachment-thumbnail').getBoundingClientRect(),image=card.querySelector('img').getBoundingClientRect(),buttons=[...card.querySelectorAll('.attachment-card-actions button')].map(e=>e.getBoundingClientRect());return thumb.width>150&&thumb.height>=140&&image.width>150&&image.height>100&&buttons.every(b=>Math.abs(b.top-buttons[0].top)<1)})()"),'large thumbnail and horizontal tools override legacy attachment styles');
