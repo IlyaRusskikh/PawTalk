@@ -1,0 +1,127 @@
+"""Closed Host command barrier before any installed Relay restart continuation."""
+
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+
+from pawtalk_manager.config import lock
+from pawtalk_manager.relay_capacity_command_journal import (CapacityCommandJournal,
+    restart_server_s_digest)
+from pawtalk_manager.relay_capacity_identity import CapacityHostIdentity
+from pawtalk_manager.relay_capacity_records import ZERO_DIGEST
+from pawtalk_manager.relay_capacity_store import CapacityQuarantined, CapacityUnavailable
+from pawtalk_manager.relay_capacity_wire import command_digest
+
+
+@unittest.skipUnless(os.name == 'posix', 'Linux Host journal only')
+class RestartClosedBarrierTest(unittest.TestCase):
+    def setUp(self):
+        temporary = TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.control = Path(temporary.name) / 'pawtalk-manager'
+        self.control.mkdir(mode=0o700)
+        self.identity = CapacityHostIdentity.initialize(self.control, 'pawtalk-' + 'a' * 12)
+        self.journal = CapacityCommandJournal.initialize(self.control, 'pawtalk-' + 'a' * 12,
+                                                         self.identity)
+        host = self.identity.current()
+        self.drain = {'wireVersion': '1', 'commandRevision': '1', 'operationID': '3' * 64,
+                      'desiredState': 'DRAIN', **host, 'hostAuthorityHead': '4' * 64,
+                      'relayID': '5' * 64, 'relayGeneration': '6' * 64,
+                      'capacityRevision': '1', 'policyDigest': '7' * 64,
+                      'runtimeInstanceID': '8' * 64, 'sessionNonce': '9' * 64}
+        self.open = dict(self.drain, commandRevision='2', operationID='a' * 64,
+                         desiredState='OPEN')
+        self.new_runtime, self.new_session = 'b' * 64, 'c' * 64
+        self.f = {'revision': '4', 'operation': 'd' * 64, 'digest': 'e' * 64}
+        self.s_digest = restart_server_s_digest({'schemaVersion': '1',
+            'hostAuthorityID': host['hostAuthorityID'],
+            'authorityEpoch': host['authorityEpoch'], 'relayID': self.open['relayID'],
+            'relayGeneration': self.open['relayGeneration'], 'capacityRevision': '1',
+            'policyDigest': self.open['policyDigest'], 'capacityHeadDigest': 'f' * 64})
+
+    def append(self, phase, command, revision='0', digest=ZERO_DIGEST):
+        with lock(self.control / 'operation.lock', timeout=5):
+            return self.journal.append_locked(phase, command, revision, digest,
+                verified_server_c=lambda *_: True)
+
+    def old_open(self, confirmed):
+        self.append('DRAIN_INTENT', self.drain)
+        self.append('DRAINED', self.drain)
+        self.append('POLICY_COMMITTED', self.drain)
+        self.append('OPEN_INTENT', self.open)
+        if confirmed:
+            self.append('OPEN_CONFIRMED', self.open, '2', command_digest(self.open))
+
+    def barrier(self, revision, digest, s_digest, **predicates):
+        callbacks = {'verified_old_runtime_closed': lambda _: True,
+                     'verified_new_runtime': lambda r, s: (r, s) ==
+                         (self.new_runtime, self.new_session),
+                     'verified_host_policy': lambda _command, f: f == self.f,
+                     'verified_server_fsc': lambda r, s, f, sd, cr, cd:
+                         (r, s, f, sd, cr, cd) ==
+                         (self.new_runtime, self.new_session, self.f, s_digest, revision, digest)}
+        callbacks.update(predicates)
+        with lock(self.control / 'operation.lock', timeout=5):
+            return self.journal.append_restart_closed_locked(
+                self.new_runtime, self.new_session, self.f, s_digest, revision, digest,
+                **callbacks)
+
+    def test_confirmed_open_closes_with_exact_sc_and_retry_is_idempotent(self):
+        self.old_open(True)
+        c_digest = command_digest(self.open)
+        barrier = self.barrier('2', c_digest, self.s_digest)
+        self.assertEqual(barrier['phase'], 'RESTART_CLOSED')
+        self.assertEqual(barrier['restartFHead'], self.f['digest'])
+        self.assertEqual(barrier['restartRuntimeInstanceID'], self.new_runtime)
+        self.assertEqual(self.barrier('2', c_digest, self.s_digest), barrier)
+        reopened = CapacityCommandJournal(self.control, self.journal.project, self.identity)
+        self.assertEqual(len(reopened.read()), 6)
+        # A stale proof requires OPEN_INTENT/OPEN_CONFIRMED at the journal tail.
+        self.assertNotIn(reopened.read()[-1]['phase'], ('OPEN_INTENT', 'OPEN_CONFIRMED'))
+        with self.assertRaises(CapacityQuarantined):
+            self.append('OPEN_CONFIRMED', self.open, '2', c_digest)
+        with self.assertRaises(CapacityQuarantined):
+            self.barrier('2', c_digest, '1' * 64)
+
+    def test_unconfirmed_first_open_with_absent_server_sc(self):
+        self.old_open(False)
+        record = self.barrier('0', ZERO_DIGEST, ZERO_DIGEST)
+        self.assertEqual(record['observedServerRevision'], '0')
+        self.assertEqual(self.journal.read()[-1], record)
+
+    def test_unconfirmed_first_open_with_committed_server_sc(self):
+        self.old_open(False)
+        digest = command_digest(self.open)
+        record = self.barrier('2', digest, self.s_digest)
+        self.assertEqual(record['observedServerDigest'], digest)
+        self.assertEqual(self.journal.read()[-1], record)
+
+    def test_rollback_foreign_runtime_and_missing_evidence_are_rejected(self):
+        self.old_open(True)
+        c_digest = command_digest(self.open)
+        original = self.journal.path.read_bytes()
+        for revision, digest, s_digest in (('0', ZERO_DIGEST, ZERO_DIGEST),
+                                            ('2', '1' * 64, self.s_digest),
+                                            ('2', c_digest, ZERO_DIGEST)):
+            with self.subTest(revision=revision, digest=digest, s=s_digest):
+                with self.assertRaises(CapacityQuarantined):
+                    self.barrier(revision, digest, s_digest)
+                self.assertEqual(self.journal.path.read_bytes(), original)
+        with self.assertRaises(CapacityUnavailable):
+            self.barrier('2', c_digest, self.s_digest,
+                         verified_old_runtime_closed=lambda _: False)
+        with self.assertRaises(CapacityUnavailable):
+            self.barrier('2', c_digest, self.s_digest,
+                         verified_server_fsc=lambda *_: False)
+        with self.assertRaises(CapacityUnavailable):
+            self.barrier('2', c_digest, self.s_digest,
+                         verified_host_policy=lambda *_: False)
+        self.new_runtime = self.open['runtimeInstanceID']
+        with self.assertRaises(CapacityUnavailable):
+            self.barrier('2', c_digest, self.s_digest)
+        self.assertEqual(self.journal.path.read_bytes(), original)
+
+
+if __name__ == '__main__':
+    unittest.main()
