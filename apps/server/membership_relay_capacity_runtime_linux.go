@@ -124,8 +124,8 @@ func startStandaloneRelayCapacityObservation(ctx context.Context, store *members
 
 // installedRelayCapacityStarter is an opt-in composition for a separately
 // qualified installed launch policy. The ordinary entry point supplies no
-// such policy. It never creates the first S/C, physical broker budget or Host
-// capacity authority from a missing file.
+// such policy. Its first S/C transition requires the Host's witnessed intent;
+// a missing file cannot create a broker budget or Host capacity authority.
 func installedRelayCapacityStarter(base standaloneRelayPolicy) func(context.Context, *protectedRuntime, *relayLifecycleHTTP, string) (func(), error) {
 	return func(ctx context.Context, runtime *protectedRuntime, lifecycle *relayLifecycleHTTP, roomDir string) (func(), error) {
 		binding, genesis, present, err := configuredStandaloneRelayIdentity()

@@ -65,8 +65,8 @@ func newRelayCapacityManagedDriver(host relayCapacityManagedHost, lifecycle *rel
 
 // This opt-in constructor is the only capacity-managed owner composition for
 // an ordinary Community process. The trusted launcher must separately supply
-// the existing Host observation transport and its qualified policy. No
-// ordinary production startup does not select it without a qualified policy.
+// the existing Host observation transport and its qualified policy. Ordinary
+// production startup does not select it without that policy.
 func newQualifiedRelayCapacityManagedDriver(host relayCapacityManagedHost, lifecycle *relayLifecycleHTTP,
 	runtime *protectedRuntime, scope relaypolicy.FriendCodeScope, roomDir string, clock func() time.Time,
 	qualify func(context.Context, *relayCapacityCommand, *relayCapacityProofContent, relayHostAuthorityHead) error,
