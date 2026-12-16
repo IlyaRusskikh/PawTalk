@@ -34,6 +34,7 @@ class RestartClosedBarrierTest(unittest.TestCase):
                          desiredState='OPEN')
         self.new_runtime, self.new_session = 'b' * 64, 'c' * 64
         self.f = {'revision': '4', 'operation': 'd' * 64, 'digest': 'e' * 64}
+        self.source_f = {'revision': '3', 'operation': 'f' * 64, 'digest': 'a' * 64}
         self.s_digest = restart_server_s_digest({'schemaVersion': '1',
             'hostAuthorityID': host['hostAuthorityID'],
             'authorityEpoch': host['authorityEpoch'], 'relayID': self.open['relayID'],
@@ -68,6 +69,17 @@ class RestartClosedBarrierTest(unittest.TestCase):
                 self.new_runtime, self.new_session, self.f, s_digest, revision, digest,
                 **callbacks)
 
+    def f_intent(self, **predicates):
+        callbacks = {'verified_new_runtime': lambda r, s: (r, s) ==
+                         (self.new_runtime, self.new_session),
+                     'verified_host_policy': lambda _command, f: f == self.source_f,
+                     'verified_server_fsc': lambda *_: True}
+        callbacks.update(predicates)
+        with lock(self.control / 'operation.lock', timeout=5):
+            return self.journal.append_restart_f_intent_locked(
+                self.new_runtime, self.new_session, self.source_f, self.s_digest,
+                self.f['operation'], **callbacks)
+
     def test_confirmed_open_closes_with_exact_sc_and_retry_is_idempotent(self):
         self.old_open(True)
         with lock(self.control / 'operation.lock', timeout=5):
@@ -79,15 +91,19 @@ class RestartClosedBarrierTest(unittest.TestCase):
                 lambda epoch: epoch == ('1' * 64, 1234, '2026-12-17T12:34:56.123456789Z'))
             self.assertEqual(self.journal.append_retired_locked(lambda _epoch: True), retired)
         self.assertEqual(intent['containerID'], '1' * 64)
+        with self.assertRaises(CapacityQuarantined):
+            self.barrier('2', command_digest(self.open), self.s_digest)
+        self.f_intent()
+        self.assertEqual(self.f_intent(), self.journal.read()[-1])
         c_digest = command_digest(self.open)
         barrier = self.barrier('2', c_digest, self.s_digest)
         self.assertEqual(barrier['phase'], 'RESTART_CLOSED')
         self.assertEqual(barrier['restartFHead'], self.f['digest'])
         self.assertEqual(barrier['restartRuntimeInstanceID'], self.new_runtime)
-        self.assertEqual(self.journal.read()[-2]['containerPID'], '1234')
+        self.assertEqual(self.journal.read()[-3]['containerPID'], '1234')
         self.assertEqual(self.barrier('2', c_digest, self.s_digest), barrier)
         reopened = CapacityCommandJournal(self.control, self.journal.project, self.identity)
-        self.assertEqual(len(reopened.read()), 8)
+        self.assertEqual(len(reopened.read()), 9)
         # A stale proof requires OPEN_INTENT/OPEN_CONFIRMED at the journal tail.
         self.assertNotIn(reopened.read()[-1]['phase'], ('OPEN_INTENT', 'OPEN_CONFIRMED'))
         with self.assertRaises(CapacityQuarantined):
@@ -109,6 +125,7 @@ class RestartClosedBarrierTest(unittest.TestCase):
         with lock(self.control / 'operation.lock', timeout=5):
             self.journal.append_retire_intent_locked()
             self.journal.append_retired_locked(lambda _epoch: True)
+        self.f_intent()
         c_digest = command_digest(self.open)
         original = self.journal.path.read_bytes()
         for revision, digest, s_digest in (('0', ZERO_DIGEST, ZERO_DIGEST),
@@ -132,6 +149,32 @@ class RestartClosedBarrierTest(unittest.TestCase):
             self.barrier('2', c_digest, self.s_digest)
         self.assertEqual(self.journal.path.read_bytes(), original)
 
+    def test_restart_f_intent_is_single_use_and_binds_successor(self):
+        self.old_open(True)
+        with lock(self.control / 'operation.lock', timeout=5):
+            self.journal.append_retire_intent_locked()
+            self.journal.append_retired_locked(lambda _epoch: True)
+        with self.assertRaises(CapacityUnavailable):
+            self.f_intent(verified_server_fsc=lambda *_: False)
+        self.f_intent()
+        original = self.journal.path.read_bytes()
+        with lock(self.control / 'operation.lock', timeout=5), self.assertRaises(CapacityQuarantined):
+            self.journal.append_restart_f_intent_locked(
+                self.new_runtime, self.new_session, self.source_f, self.s_digest,
+                '1' * 64, verified_new_runtime=lambda *_: True,
+                verified_host_policy=lambda *_: True,
+                verified_server_fsc=lambda *_: True)
+        self.assertEqual(self.journal.path.read_bytes(), original)
+        changed_f = dict(self.f, operation='1' * 64)
+        with lock(self.control / 'operation.lock', timeout=5), self.assertRaises(CapacityQuarantined):
+            self.journal.append_restart_closed_locked(self.new_runtime, self.new_session,
+                changed_f, self.s_digest, '2', command_digest(self.open),
+                verified_old_runtime_closed=lambda *_: True,
+                verified_new_runtime=lambda *_: True,
+                verified_host_policy=lambda *_: True,
+                verified_server_fsc=lambda *_: True)
+        self.assertEqual(self.journal.path.read_bytes(), original)
+
     def test_confirmed_open_rejects_malformed_container_epoch(self):
         self.old_open(False)
         original = self.journal.path.read_bytes()
@@ -147,6 +190,7 @@ class RestartClosedBarrierTest(unittest.TestCase):
         with lock(self.control / 'operation.lock', timeout=5):
             self.journal.append_retire_intent_locked()
             self.journal.append_retired_locked(lambda _epoch: True)
+        self.f_intent()
         self.barrier('2', command_digest(self.open), self.s_digest)
         drain = dict(self.open, desiredState='DRAIN', commandRevision='3',
                      operationID='f' * 64, capacityRevision='2',

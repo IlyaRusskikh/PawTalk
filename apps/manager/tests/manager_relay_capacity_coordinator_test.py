@@ -241,6 +241,14 @@ class CapacityCoordinatorTest(unittest.TestCase):
             self.commands.append_retire_intent_locked()
             self.commands.append_retired_locked(lambda _epoch: True)
         next_f = {'revision': F['revision'] + 1, 'operation': 'b' * 64, 'digest': 'c' * 64}
+        new_runtime, new_session = 'd' * 64, 'e' * 64
+        with lock(self.control / 'operation.lock', timeout=5):
+            self.commands.append_restart_f_intent_locked(new_runtime, new_session,
+                F, restart_server_s_digest(self.server_s), next_f['operation'],
+                verified_new_runtime=lambda runtime, session: (runtime, session) ==
+                    (new_runtime, new_session),
+                verified_host_policy=lambda _command, f: f == F,
+                verified_server_fsc=lambda *_: True)
         # Model the already qualified Server F transition; this test targets
         # only Host capacity continuation from its durable successor.
         with lock(self.floor.lock_file, timeout=5):
@@ -249,7 +257,6 @@ class CapacityCoordinatorTest(unittest.TestCase):
             record['authority']['committed'] = next_f
             self.floor._lineage_commit(before, record, 'ADVANCE')
             self.floor._save_floor(record)
-        new_runtime, new_session = 'd' * 64, 'e' * 64
         with lock(self.control / 'operation.lock', timeout=5):
             self.commands.append_restart_closed_locked(new_runtime, new_session,
                 next_f, restart_server_s_digest(self.server_s), '2', old_digest,
