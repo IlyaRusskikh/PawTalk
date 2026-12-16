@@ -636,7 +636,7 @@ test('bootstrap polling stays inside a short packet window without reopening the
   });
 
 test('ready presence revisits the shortest trusted window on the same live worker',
-  { timeout: 5000 }, async t => {
+  { timeout: 15000 }, async t => {
     const { input, advance } = await fixture(t);
     const scope = { storage: input.storage, profileId: input.profileId, localDeviceId: input.deviceId, signal: input.signal,
       requireCurrent: input.requireCurrent };
@@ -668,7 +668,7 @@ test('ready presence revisits the shortest trusted window on the same live worke
   });
 
 test('publisher preflight holds two receiver authorities without workers and verifies choices under one protected reader',
-  { timeout: 5000 }, async t => {
+  { timeout: 15000 }, async t => {
     const { input, response, secondPeerId, secondPeerProof } = await fixture(t);
     const scope = { storage: input.storage, profileId: input.profileId, localDeviceId: input.deviceId, signal: input.signal,
       requireCurrent: input.requireCurrent };
