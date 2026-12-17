@@ -110,6 +110,7 @@ class RecoveryFloorTests(unittest.TestCase):
         # file is evidence of a policy transition, never a new-install signal.
         evidence = (
             self.control / 'relay-capacity-operator-intent.v1.json',
+            self.control / 'relay-capacity-runtime-rebound.v1.json',
             self.control / 'relay-capacity-first-intent.v1.json',
             self.control / 'relay-capacity.key',
             self.control / 'relay-capacity-policy.journal',

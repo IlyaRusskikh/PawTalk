@@ -132,6 +132,7 @@ func windowsRetainedRelayRecoveryEvidence(root string) (bool, error) {
 		"relay-restore-receipt.json",
 		"relay-capacity.key",
 		windowsRelayCapacityOperatorIntentFile,
+		windowsRelayCapacityRuntimeReboundFile,
 		windowsRelayCapacityFirstIntentFile,
 		"relay-capacity-policy.journal",
 		"relay-capacity-head.journal",

@@ -22,10 +22,11 @@ var errWindowsRelayCapacityOperatorIntent = errors.New("Windows Relay capacity o
 const windowsRelayCapacityOperatorIntentFile = "relay-capacity-operator-intent.v1.json"
 
 type windowsRelayCapacityOperatorIntent struct {
-	SchemaVersion string                          `json:"schemaVersion"`
-	Phase         string                          `json:"phase"`
-	Activation    windowsRelayCapacityFirstIntent `json:"activation"`
-	RecordDigest  string                          `json:"recordDigest"`
+	SchemaVersion        string                          `json:"schemaVersion"`
+	Phase                string                          `json:"phase"`
+	ServerArtifactSHA256 string                          `json:"serverArtifactSHA256"`
+	Activation           windowsRelayCapacityFirstIntent `json:"activation"`
+	RecordDigest         string                          `json:"recordDigest"`
 }
 
 type windowsRelayCapacityOperatorPermit struct {
@@ -49,7 +50,8 @@ func windowsRelayCapacityCanonicalActivation(activation windowsRelayCapacityFirs
 		!windowsRelayLaunchHex(activation.RelayID, 64) || !windowsRelayLaunchHex(activation.Generation, 64) ||
 		!windowsRelayLaunchHex(activation.RuntimeID, 64) || !validWindowsRelayCapacityDecimal(activation.FRevision) ||
 		!windowsRelayLaunchHex(activation.FOperation, 64) || !windowsRelayLaunchHex(activation.FDigest, 64) ||
-		!windowsRelayLaunchHex(activation.OperationID, 64) {
+		!windowsRelayLaunchHex(activation.OperationID, 64) ||
+		(activation.PreviousIntentDigest != "" && !windowsRelayLaunchHex(activation.PreviousIntentDigest, 64)) {
 		return windowsRelayCapacityFirstIntent{}, false
 	}
 	activation.RecordDigest = windowsRelayCapacityFirstIntentDigest(activation)
@@ -65,11 +67,13 @@ func readWindowsRelayCapacityOperatorIntent(control string, owner *windows.SID) 
 		return windowsRelayCapacityOperatorIntent{}, errWindowsRelayCapacityOperatorIntent
 	}
 	var record windowsRelayCapacityOperatorIntent
-	if json.Unmarshal(raw, &record) != nil || record.SchemaVersion != "1" || record.Phase != "OPERATOR_REQUESTED" {
+	if json.Unmarshal(raw, &record) != nil || record.SchemaVersion != "1" || record.Phase != "OPERATOR_REQUESTED" ||
+		!windowsRelayLaunchHex(record.ServerArtifactSHA256, 64) {
 		return windowsRelayCapacityOperatorIntent{}, errWindowsRelayCapacityOperatorIntent
 	}
 	activation, valid := windowsRelayCapacityCanonicalActivation(record.Activation)
-	if !valid || activation != record.Activation || record.RecordDigest != windowsRelayCapacityOperatorDigest(record) {
+	if !valid || activation != record.Activation || activation.PreviousIntentDigest != "" ||
+		record.RecordDigest != windowsRelayCapacityOperatorDigest(record) {
 		return windowsRelayCapacityOperatorIntent{}, errWindowsRelayCapacityOperatorIntent
 	}
 	canonical, _ := json.Marshal(record)
@@ -82,6 +86,7 @@ func readWindowsRelayCapacityOperatorIntent(control string, owner *windows.SID) 
 func windowsRelayCapacityOperatorFreshArtifacts(control string) bool {
 	paths := []string{
 		windowsRelayCapacityFirstIntentFile,
+		windowsRelayCapacityRuntimeReboundFile,
 		windowsRelayHostCutoverFilename,
 		windowsRelayFloorLineageFilename,
 		windowsRelayFloorKeyDirectory,
@@ -108,14 +113,16 @@ func windowsRelayCapacityOperatorFreshArtifacts(control string) bool {
 // elevated-operator and exact pinned live-Server predicates. Existing intent
 // is reusable only after a fresh explicit authorization of the same request.
 func prepareWindowsRelayCapacityOperatorIntentForOwner(lease *windowsRelayHostOperationLease,
-	owner *windows.SID, requested windowsRelayCapacityFirstIntent,
-	authorizedOperator, verifiedLive func(windowsRelayCapacityFirstIntent) bool) (*windowsRelayCapacityOperatorPermit, error) {
+	owner *windows.SID, requested windowsRelayCapacityFirstIntent, serverArtifactSHA256 string,
+	authorizedOperator func(windowsRelayCapacityFirstIntent) bool,
+	verifiedLive func(windowsRelayCapacityFirstIntent, string) bool) (*windowsRelayCapacityOperatorPermit, error) {
 	if lease == nil || lease.file == 0 || owner == nil || !owner.IsValid() ||
 		authorizedOperator == nil || verifiedLive == nil {
 		return nil, errWindowsRelayCapacityOperatorIntent
 	}
 	activation, valid := windowsRelayCapacityCanonicalActivation(requested)
-	if !valid || !authorizedOperator(activation) || !verifiedLive(activation) {
+	if !valid || activation.PreviousIntentDigest != "" || !windowsRelayLaunchHex(serverArtifactSHA256, 64) ||
+		!authorizedOperator(activation) || !verifiedLive(activation, serverArtifactSHA256) {
 		return nil, errWindowsRelayCapacityOperatorIntent
 	}
 	current, err := windows.GetCurrentProcessToken().GetTokenUser()
@@ -131,7 +138,8 @@ func prepareWindowsRelayCapacityOperatorIntentForOwner(lease *windowsRelayHostOp
 	if !windowsRelayCapacityOperatorFreshArtifacts(lease.control) {
 		return nil, errWindowsRelayCapacityOperatorIntent
 	}
-	record := windowsRelayCapacityOperatorIntent{SchemaVersion: "1", Phase: "OPERATOR_REQUESTED", Activation: activation}
+	record := windowsRelayCapacityOperatorIntent{SchemaVersion: "1", Phase: "OPERATOR_REQUESTED",
+		ServerArtifactSHA256: serverArtifactSHA256, Activation: activation}
 	record.RecordDigest = windowsRelayCapacityOperatorDigest(record)
 	path := filepath.Join(lease.control, windowsRelayCapacityOperatorIntentFile)
 	if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
@@ -143,7 +151,7 @@ func prepareWindowsRelayCapacityOperatorIntentForOwner(lease *windowsRelayHostOp
 		return nil, errWindowsRelayCapacityOperatorIntent
 	}
 	stored, err := readWindowsRelayCapacityOperatorIntent(lease.control, owner)
-	if err != nil || stored != record || !authorizedOperator(activation) || !verifiedLive(activation) {
+	if err != nil || stored != record || !authorizedOperator(activation) || !verifiedLive(activation, serverArtifactSHA256) {
 		return nil, errWindowsRelayCapacityOperatorIntent
 	}
 	// An earlier attempt may have left a readable file after its directory

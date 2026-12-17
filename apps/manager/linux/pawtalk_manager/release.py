@@ -162,6 +162,7 @@ def has_relay_capacity_evidence(directory):
     the control directory. Presence is a fence, never proof of a valid policy.
     """
     local = ('relay-capacity-operator-intent.v1.json',
+             'relay-capacity-runtime-rebound.v1.json',
              'relay-capacity-first-intent.v1.json',
              'relay-capacity.key', 'relay-capacity-policy.journal',
              'relay-capacity-head.journal', 'relay-capacity-authority-anchor.journal')

@@ -252,6 +252,12 @@ try:
             assert not before.get('localPackage'), 'Community bridge fixture must use a signed Server package'
             with lock(c.directory/'operation.lock', timeout=10):
                 runtime.stop(before,c.config())
+                # Synthetic negative clue only: this exercises installed
+                # startup compatibility after partial native Host evidence.
+                # It does not claim a completed first Host cutover.
+                native_clue = c.directory/'relay-host-authority'
+                native_clue.mkdir()
+                assert release.has_relay_native_host_evidence(c.directory)
                 floor = c.directory/release.FLOOR_FILE
                 floor.write_bytes(b'{damaged Relay floor')
                 # This Python process imported release before copying bootstrap.
@@ -283,8 +289,23 @@ try:
             assert community_status('/rtc/') == 200
             assert community_status('/api/dm/v1/capabilities') == 426
             assert floor.read_bytes() == b'{damaged Relay floor'
+            assert native_clue.is_dir() and release.has_relay_native_host_evidence(c.directory)
+            # A different Server selection cannot inherit this temporary
+            # bridge or silently reopen Relay after Manager returns.
+            changed = dict(before)
+            changed['windows'] = dict(before['windows'], sha256='f'*64)
+            with patch.object(release, 'COMMUNITY_ONLY_BRIDGE_ARTIFACTS',
+                              {'compose': set(), 'windows': {archive_sha}}):
+                try:
+                    release.community_start_mode(c.directory, changed, windows=True)
+                except ValueError:
+                    pass
+                else:
+                    raise AssertionError('Changed Server bypassed Relay requalification')
+            assert marker.is_file() and native_clue.is_dir()
             runtime.stop(before,c.config())
-            print('PASS EAR-23 isolated LocalService SCM: Community survives direct SCM restart; Relay stays closed')
+            print('PASS EAR-23 isolated LocalService SCM: synthetic negative native Host clue; '
+                  'Community survives direct SCM restart and changed Server cannot inherit Relay authority')
             raise SystemExit(0)
         if scm:
             snapshot=cli.desktop_execute(c,'snapshot',{})

@@ -19,12 +19,31 @@ func testWindowsRelayCapacityActivation(project string) windowsRelayCapacityFirs
 		FDigest: strings.Repeat("0", 64)}
 }
 
-func testWindowsRelayCapacityOperatorPermit(t *testing.T, lease *windowsRelayHostOperationLease,
-	owner *windows.SID, activation windowsRelayCapacityFirstIntent) *windowsRelayCapacityOperatorPermit {
+const testWindowsRelayCapacityServerArtifact = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+func testWindowsRelayCapacityReboundPermit(t *testing.T, lease *windowsRelayHostOperationLease,
+	owner *windows.SID, activation windowsRelayCapacityFirstIntent) *windowsRelayCapacityReboundPermit {
 	t.Helper()
-	permit, err := prepareWindowsRelayCapacityOperatorIntentForOwner(lease, owner, activation,
+	_, err := prepareWindowsRelayCapacityOperatorIntentForOwner(lease, owner, activation,
+		testWindowsRelayCapacityServerArtifact,
 		func(windowsRelayCapacityFirstIntent) bool { return true },
-		func(windowsRelayCapacityFirstIntent) bool { return true })
+		func(windowsRelayCapacityFirstIntent, string) bool { return true })
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{windowsRelayHostCutoverFilename, windowsRelayFloorLineageFilename} {
+		if err := os.WriteFile(filepath.Join(lease.control, name), []byte("native evidence fixture"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Mkdir(filepath.Join(lease.control, windowsRelayFloorKeyDirectory), 0700); err != nil {
+		t.Fatal(err)
+	}
+	activation.RuntimeID = strings.Repeat("e", 64)
+	permit, err := prepareWindowsRelayCapacityRuntimeReboundForOwner(lease, owner, activation,
+		testWindowsRelayCapacityServerArtifact,
+		func(windowsRelayCapacityRuntimeRebound) bool { return true },
+		func(windowsRelayCapacityRuntimeRebound) bool { return true })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -50,7 +69,7 @@ func testWindowsRelayCapacityFirstSchema(t *testing.T) (string, *windows.SID,
 	if _, err := openWindowsRelayCapacityHostIdentity(control, project, owner); err == nil {
 		t.Fatal("ordinary open initialized absent Host identity")
 	}
-	permit := testWindowsRelayCapacityOperatorPermit(t, lease, owner, activation)
+	permit := testWindowsRelayCapacityReboundPermit(t, lease, owner, activation)
 	identity, err := initializeWindowsRelayCapacityHostIdentity(lease, permit, owner,
 		func(windowsRelayCapacityFirstIntent) bool { return true })
 	if err != nil {
@@ -71,7 +90,7 @@ func TestWindowsRelayCapacityFirstSchemaIntentIsOneUse(t *testing.T) {
 	control, owner, lease, identity, journal := testWindowsRelayCapacityFirstSchema(t)
 	record := windowsRelayCapacitySchemaRecord{RelayID: strings.Repeat("a", 64),
 		Generation: strings.Repeat("b", 64), Operation: strings.Repeat("c", 64),
-		Runtime: strings.Repeat("d", 64), Session: strings.Repeat("e", 64),
+		Runtime: strings.Repeat("e", 64), Session: strings.Repeat("d", 64),
 		FRevision: "1", FOperation: strings.Repeat("f", 64), FDigest: strings.Repeat("0", 64)}
 	invalid := record
 	invalid.FRevision = "0"
@@ -154,8 +173,9 @@ func TestWindowsRelayCapacityLostSchemaKeyIsNotRecreated(t *testing.T) {
 	if _, err := prepareWindowsRelayCapacityOperatorIntentForOwner(&windowsRelayHostOperationLease{
 		file: windows.CurrentProcess(), control: identity.control}, owner,
 		testWindowsRelayCapacityActivation(identity.record.Project),
+		testWindowsRelayCapacityServerArtifact,
 		func(windowsRelayCapacityFirstIntent) bool { return true },
-		func(windowsRelayCapacityFirstIntent) bool { return true }); err == nil {
+		func(windowsRelayCapacityFirstIntent, string) bool { return true }); err == nil {
 		t.Fatal("a new operator permit replaced lost schema key")
 	}
 }
@@ -178,8 +198,9 @@ func TestWindowsRelayCapacityFirstIntentSurvivesBothRootLosses(t *testing.T) {
 	}
 	if _, err := prepareWindowsRelayCapacityOperatorIntentForOwner(lease, owner,
 		testWindowsRelayCapacityActivation(identity.record.Project),
+		testWindowsRelayCapacityServerArtifact,
 		func(windowsRelayCapacityFirstIntent) bool { return true },
-		func(windowsRelayCapacityFirstIntent) bool { return true }); err == nil {
+		func(windowsRelayCapacityFirstIntent, string) bool { return true }); err == nil {
 		t.Fatal("lost Host identity and schema roots were treated as first activation")
 	}
 	if _, err := openWindowsRelayCapacityHostIdentity(control, identity.record.Project, owner); err == nil {
