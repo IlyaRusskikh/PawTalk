@@ -185,7 +185,7 @@ func (dir *windowsRelayFloorDirectory) applyLifecycleHeldWithAccess(operation st
 	command relayfloor.Command, expectedRawHash [32]byte,
 	holdLive func() (func(), error),
 	read func() (windowsRelayFloorSnapshot, error), apply func() error) error {
-	if dir == nil || expectedRawHash == [32]byte{} || holdLive == nil || read == nil || apply == nil {
+	if dir == nil || !dir.writable || expectedRawHash == [32]byte{} || holdLive == nil || read == nil || apply == nil {
 		return errWindowsRelayFloorAtomic
 	}
 	release, err := holdLive()

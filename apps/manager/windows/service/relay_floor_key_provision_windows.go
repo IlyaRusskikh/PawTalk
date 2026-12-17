@@ -71,7 +71,7 @@ func (dir *windowsRelayFloorDirectory) requireHostCutoverIntent(owner *windows.S
 // An existing or partial marker is never overwritten with a new operation.
 func (dir *windowsRelayFloorDirectory) prepareHostCutoverIntentForOwner(owner *windows.SID,
 	operation string, verifyLive func([]byte) bool) error {
-	if dir == nil || dir.handle == 0 || dir.lock == 0 || dir.verify == nil ||
+	if dir == nil || !dir.writable || dir.handle == 0 || dir.lock == 0 || dir.verify == nil ||
 		owner == nil || !owner.IsValid() || !windowsRelayFloorOperation.MatchString(operation) ||
 		verifyLive == nil || !dir.verify(dir.handle) {
 		return errWindowsRelayFloorKey
@@ -151,7 +151,7 @@ func (dir *windowsRelayFloorDirectory) prepareHostCutoverIntentForOwner(owner *w
 // exists, any failure is recovery, never permission to generate another key.
 func (dir *windowsRelayFloorDirectory) provisionHostKeyForOwner(owner *windows.SID,
 	operation string, verifyLive func([]byte) bool) error {
-	if dir == nil || dir.handle == 0 || dir.lock == 0 || dir.verify == nil ||
+	if dir == nil || !dir.writable || dir.handle == 0 || dir.lock == 0 || dir.verify == nil ||
 		owner == nil || !owner.IsValid() || !windowsRelayFloorOperation.MatchString(operation) || verifyLive == nil ||
 		!dir.verify(dir.handle) {
 		return errWindowsRelayFloorKey
@@ -275,7 +275,7 @@ func (dir *windowsRelayFloorDirectory) provisionHostKeyForOwner(owner *windows.S
 // key file, foreign lineage or changed F remains closed for operator recovery.
 func (dir *windowsRelayFloorDirectory) completeHostKeyProvisionForOwner(owner *windows.SID,
 	operation string, verifyLive func([]byte) bool) error {
-	if dir == nil || !windowsRelayFloorOperation.MatchString(operation) || verifyLive == nil {
+	if dir == nil || !dir.writable || !windowsRelayFloorOperation.MatchString(operation) || verifyLive == nil {
 		return errWindowsRelayFloorKey
 	}
 	key, err := readWindowsRelayFloorHostKeyForOwner(dir, owner)

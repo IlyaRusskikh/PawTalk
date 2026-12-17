@@ -243,7 +243,7 @@ func windowsRelayFloorLineageBytes(records []windowsRelayFloorLineageRecord) ([]
 // is the only CREATE_NEW operation. A matching last record alone is insufficient.
 func (dir *windowsRelayFloorDirectory) appendLineage(record windowsRelayFloorLineageRecord,
 	expected []windowsRelayFloorLineageRecord, key [32]byte) error {
-	if dir == nil || key == [32]byte{} ||
+	if dir == nil || !dir.writable || key == [32]byte{} ||
 		(expected != nil && verifyWindowsRelayFloorLineage(expected, key) != nil) {
 		return errWindowsRelayFloorAtomic
 	}
@@ -427,7 +427,7 @@ func windowsRelayFloorNextRecord(records []windowsRelayFloorLineageRecord, phase
 // recovery. The caller must independently verify a live Host installation.
 // No production caller supplies that verification yet.
 func (dir *windowsRelayFloorDirectory) establishVerifiedLineage(operation string, key [32]byte, verifyLive func([]byte) bool) error {
-	if dir == nil || key == [32]byte{} || !windowsRelayFloorOperation.MatchString(operation) || verifyLive == nil {
+	if dir == nil || !dir.writable || key == [32]byte{} || !windowsRelayFloorOperation.MatchString(operation) || verifyLive == nil {
 		return errWindowsRelayFloorAtomic
 	}
 	records, err := dir.readLineage()
@@ -508,7 +508,7 @@ func (dir *windowsRelayFloorDirectory) readVerifiedSnapshot(key [32]byte) (windo
 // exactly one. It generates F from the verified current bytes itself. A future
 // helper must add independent validation for other lifecycle operations.
 func (dir *windowsRelayFloorDirectory) promoteProtocol(project, operation string, target int, key [32]byte) error {
-	if dir == nil || key == [32]byte{} {
+	if dir == nil || !dir.writable || key == [32]byte{} {
 		return errWindowsRelayFloorAtomic
 	}
 	snapshot, err := dir.readVerifiedSnapshot(key)
@@ -583,7 +583,7 @@ func (dir *windowsRelayFloorDirectory) promoteProtocol(project, operation string
 // entry point must establish the exact live Server/payload predicate and the
 // single-writer cutover before calling it. It never accepts raw successor F.
 func (dir *windowsRelayFloorDirectory) applyLifecycle(operation string, command relayfloor.Command, key [32]byte) error {
-	if dir == nil || key == [32]byte{} || !windowsRelayFloorOperation.MatchString(operation) {
+	if dir == nil || !dir.writable || key == [32]byte{} || !windowsRelayFloorOperation.MatchString(operation) {
 		return errWindowsRelayFloorAtomic
 	}
 	snapshot, err := dir.readVerifiedSnapshot(key)
@@ -661,6 +661,9 @@ func (dir *windowsRelayFloorDirectory) applyLifecycle(operation string, command 
 }
 
 func (dir *windowsRelayFloorDirectory) completeFloorIntent(records []windowsRelayFloorLineageRecord, key [32]byte) error {
+	if dir == nil || !dir.writable || len(records) == 0 {
+		return errWindowsRelayFloorAtomic
+	}
 	intent := records[len(records)-1]
 	committed, err := dir.readCurrent()
 	if err != nil || !bytes.Equal(committed, intent.AfterRaw) {

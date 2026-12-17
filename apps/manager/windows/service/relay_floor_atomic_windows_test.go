@@ -30,6 +30,46 @@ func testWindowsRelayFloorOwner(handle windows.Handle) bool {
 	return err == nil && owner.Equals(user.User.Sid)
 }
 
+func TestWindowsRelayFloorReadOnlyDoesNotProvisionOrWrite(t *testing.T) {
+	root := windowsRelayQualifiedTestDirectory(t)
+	path := filepath.Join(root, "control")
+	if err := os.Mkdir(path, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if reader, err := openWindowsRelayFloorDirectoryReadOnly(path, testWindowsRelayFloorOwner); err == nil {
+		reader.close()
+		t.Fatal("read-only inspection created the absent floor lock")
+	}
+	lockPath := filepath.Join(path, "relay-floor-write.lock")
+	if _, err := os.Stat(lockPath); !os.IsNotExist(err) {
+		t.Fatalf("read-only inspection changed floor directory: %v", err)
+	}
+	writer, err := openWindowsRelayFloorDirectory(path, testWindowsRelayFloorOwner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	original := []byte("verified floor")
+	if err := writer.writeCAS([32]byte{}, original); err != nil {
+		t.Fatal(err)
+	}
+	writer.close()
+	reader, err := openWindowsRelayFloorDirectoryReadOnly(path, testWindowsRelayFloorOwner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.close()
+	if actual, err := reader.readCurrent(); err != nil || string(actual) != string(original) {
+		t.Fatalf("read-only F: %q, %v", actual, err)
+	}
+	if err := reader.writeCAS(sha256.Sum256(original), []byte("changed")); err == nil {
+		t.Fatal("read-only handle changed F")
+	}
+	if next, err := openWindowsRelayFloorDirectory(path, testWindowsRelayFloorOwner); err == nil {
+		next.close()
+		t.Fatal("writer opened during read-only snapshot")
+	}
+}
+
 func TestWindowsRelayFloorNativeCASAndRestart(t *testing.T) {
 	root := windowsRelayQualifiedTestDirectory(t)
 	path := filepath.Join(root, "control")

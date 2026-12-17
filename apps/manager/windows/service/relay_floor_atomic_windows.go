@@ -22,14 +22,25 @@ const windowsRelayFloorFilename = "relay-recovery-floor.json"
 const windowsRelayFloorMaxBytes = 64 << 10
 
 type windowsRelayFloorDirectory struct {
-	path    string
-	parents windowsRelayLaunchDirectories
-	handle  windows.Handle
-	lock    windows.Handle
-	verify  func(windows.Handle) bool
+	path     string
+	parents  windowsRelayLaunchDirectories
+	handle   windows.Handle
+	lock     windows.Handle
+	verify   func(windows.Handle) bool
+	writable bool
 }
 
 func openWindowsRelayFloorDirectory(path string, verify func(windows.Handle) bool) (_ *windowsRelayFloorDirectory, result error) {
+	return openWindowsRelayFloorDirectoryMode(path, verify, true)
+}
+
+// Inspection must not create recovery evidence or open a write-capable handle.
+// The existing exclusive lock file serializes this snapshot with native writes.
+func openWindowsRelayFloorDirectoryReadOnly(path string, verify func(windows.Handle) bool) (_ *windowsRelayFloorDirectory, result error) {
+	return openWindowsRelayFloorDirectoryMode(path, verify, false)
+}
+
+func openWindowsRelayFloorDirectoryMode(path string, verify func(windows.Handle) bool, writable bool) (_ *windowsRelayFloorDirectory, result error) {
 	path, local := windowsRelayLocalLaunchPath(path)
 	if !local || verify == nil {
 		return nil, errWindowsRelayFloorAtomic
@@ -38,13 +49,17 @@ func openWindowsRelayFloorDirectory(path string, verify func(windows.Handle) boo
 	if err != nil {
 		return nil, errors.Join(errWindowsRelayFloorAtomic, err)
 	}
-	dir := &windowsRelayFloorDirectory{path: path, parents: parents, verify: verify}
+	dir := &windowsRelayFloorDirectory{path: path, parents: parents, verify: verify, writable: writable}
 	defer func() {
 		if result != nil {
 			dir.close()
 		}
 	}()
-	dir.handle, err = windows.CreateFile(wide(path), windows.GENERIC_READ|windows.GENERIC_WRITE,
+	access := uint32(windows.GENERIC_READ | windows.READ_CONTROL)
+	if writable {
+		access |= windows.GENERIC_WRITE
+	}
+	dir.handle, err = windows.CreateFile(wide(path), access,
 		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE, nil, windows.OPEN_EXISTING,
 		windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT|windows.FILE_FLAG_WRITE_THROUGH, 0)
 	if err != nil {
@@ -56,20 +71,31 @@ func openWindowsRelayFloorDirectory(path string, verify func(windows.Handle) boo
 	if _, err := windowsRelayRetirementObject(dir.handle, true); err != nil || !verify(dir.handle) {
 		return nil, errors.Join(errWindowsRelayFloorAtomic, err)
 	}
-	dir.lock, err = windows.CreateFile(wide(filepath.Join(path, "relay-floor-write.lock")),
-		windows.GENERIC_READ|windows.GENERIC_WRITE, 0, nil, windows.OPEN_ALWAYS,
+	lockPath := filepath.Join(path, "relay-floor-write.lock")
+	lockAccess := uint32(windows.GENERIC_READ | windows.READ_CONTROL)
+	creation := uint32(windows.OPEN_EXISTING)
+	if writable {
+		lockAccess |= windows.GENERIC_WRITE
+		creation = windows.OPEN_ALWAYS
+	}
+	dir.lock, err = windows.CreateFile(wide(lockPath), lockAccess, 0, nil, creation,
 		windows.FILE_FLAG_OPEN_REPARSE_POINT|windows.FILE_FLAG_WRITE_THROUGH, 0)
 	if err != nil {
 		return nil, errors.Join(errWindowsRelayFloorAtomic, err)
 	}
+	if _, exact := windowsRelayFinalLaunchPath(dir.lock, lockPath, false); !exact {
+		return nil, errWindowsRelayFloorAtomic
+	}
 	if _, err := windowsRelayRetirementObject(dir.lock, false); err != nil || !verify(dir.lock) {
 		return nil, errors.Join(errWindowsRelayFloorAtomic, err)
 	}
-	if err := windows.FlushFileBuffers(dir.lock); err != nil {
-		return nil, errors.Join(errWindowsRelayFloorAtomic, err)
-	}
-	if err := windows.FlushFileBuffers(dir.handle); err != nil {
-		return nil, errors.Join(errWindowsRelayFloorAtomic, err)
+	if writable {
+		if err := windows.FlushFileBuffers(dir.lock); err != nil {
+			return nil, errors.Join(errWindowsRelayFloorAtomic, err)
+		}
+		if err := windows.FlushFileBuffers(dir.handle); err != nil {
+			return nil, errors.Join(errWindowsRelayFloorAtomic, err)
+		}
 	}
 	return dir, nil
 }
@@ -164,7 +190,7 @@ func (dir *windowsRelayFloorDirectory) readCurrent() ([]byte, error) {
 // A zero expected hash means the F file must be absent. All failures leave
 // the caller in quarantine; an ambiguous replacement is never acknowledged.
 func (dir *windowsRelayFloorDirectory) writeCAS(expected [32]byte, replacement []byte) error {
-	if dir == nil || dir.handle == 0 || dir.lock == 0 || len(replacement) == 0 || len(replacement) > windowsRelayFloorMaxBytes {
+	if dir == nil || !dir.writable || dir.handle == 0 || dir.lock == 0 || len(replacement) == 0 || len(replacement) > windowsRelayFloorMaxBytes {
 		return errWindowsRelayFloorAtomic
 	}
 	prior, err := dir.readCurrent()

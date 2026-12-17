@@ -21,6 +21,40 @@ func testWindowsFloorRaw() []byte {
 	return []byte(`{"schema":2,"project":"pawtalk-123456789abc","minimumProtocol":2,"authority":{"relayId":"` + strings.Repeat("d", 64) + `","generation":"` + strings.Repeat("a", 64) + `","committed":{"revision":1,"operation":"` + strings.Repeat("b", 64) + `","digest":"` + strings.Repeat("c", 64) + `"},"pending":null}}`)
 }
 
+func TestWindowsRelayFloorReadOnlyVerifiedLineage(t *testing.T) {
+	root := windowsRelayQualifiedTestDirectory(t)
+	path := filepath.Join(root, "control")
+	if err := os.Mkdir(path, 0700); err != nil {
+		t.Fatal(err)
+	}
+	writer, err := openWindowsRelayFloorDirectory(path, testWindowsRelayFloorOwner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := sha256.Sum256([]byte("read-only lineage key"))
+	before := testWindowsFloorRaw()
+	if err := writer.writeCAS([32]byte{}, before); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.establishVerifiedLineage(testWindowsFloorOperation, key,
+		func(raw []byte) bool { return bytes.Equal(raw, before) }); err != nil {
+		t.Fatal(err)
+	}
+	writer.close()
+	reader, err := openWindowsRelayFloorDirectoryReadOnly(path, testWindowsRelayFloorOwner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.close()
+	snapshot, err := reader.readVerifiedSnapshot(key)
+	if err != nil || snapshot.state != windowsRelayFloorClean || !bytes.Equal(snapshot.raw, before) {
+		t.Fatalf("read-only verified snapshot: %v", err)
+	}
+	if err := reader.promoteProtocol(testWindowsFloorProject, "abcdef0123456789abcdef0123456789", 3, key); err == nil {
+		t.Fatal("read-only snapshot promoted F")
+	}
+}
+
 func TestWindowsRelayFloorLifecycleIntentCASAppliedRestart(t *testing.T) {
 	for _, afterCAS := range []bool{false, true} {
 		t.Run(map[bool]string{false: "before CAS", true: "after CAS"}[afterCAS], func(t *testing.T) {
