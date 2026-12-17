@@ -278,8 +278,8 @@ def native_capacity_cutover_qa(controller, archive_sha):
                                 str(stage/'bootstrap/manager/pawtalkctl'), '--root', str(root),
                                 'check-windows-community-bridge-candidate'],
                                capture_output=True, timeout=20)
-        control = root/'var/lib/pawtalk-manager'
-        present = {name: (control/name).exists() for name in (
+        control_root = root/'var/lib/pawtalk-manager'
+        present = {name: (control_root/name).exists() for name in (
             'relay-capacity-operator-intent.v1.json', 'relay-floor-lineage.journal',
             'relay-host-authority', 'relay-capacity.key')}
         raise AssertionError('Installed operator prepare was rejected: '
