@@ -89,6 +89,43 @@ func TestWindowsRelayInstalledPlanBindsExactPrivateChallenge(t *testing.T) {
 	}
 }
 
+func TestWindowsRelayObservationPlanRequiresExactAuthorityModeAndFloor(t *testing.T) {
+	request, err := newWindowsRelayInstalledPlanRequest(windowsRelayQualifiedTestDirectory(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Schema = windowsRelayObservationPlanSchema
+	for _, variant := range []string{"native", "legacy", "missing-mode", "foreign-mode", "missing-floor", "wrong-floor", "old-schema"} {
+		t.Run(variant, func(t *testing.T) {
+			fields := fixtureWindowsRelayInstalledPlanFields(request)
+			fields["authorityMode"] = "native"
+			fields["floorSHA256"] = strings.Repeat("a", 64)
+			switch variant {
+			case "legacy":
+				fields["authorityMode"] = "legacy"
+			case "missing-mode":
+				delete(fields, "authorityMode")
+			case "foreign-mode":
+				fields["authorityMode"] = "unknown"
+			case "missing-floor":
+				delete(fields, "floorSHA256")
+			case "wrong-floor":
+				fields["floorSHA256"] = strings.Repeat("0", 63)
+			case "old-schema":
+				fields["schema"] = windowsRelayInstalledPlanSchema
+			}
+			decoded, err := decodeWindowsRelayInstalledPlan(request, fixtureWindowsRelayPlanJSON(t, fields))
+			if variant == "native" || variant == "legacy" {
+				if err != nil || decoded.AuthorityMode != variant {
+					t.Fatalf("valid observation plan rejected: %v", err)
+				}
+			} else if !errors.Is(err, errWindowsRelayInstalledPlan) {
+				t.Fatalf("invalid observation plan accepted: %v", err)
+			}
+		})
+	}
+}
+
 func TestWindowsRelayInstalledPlanWorkerFixture(t *testing.T) {
 	if len(os.Args) != 4 || os.Args[2] != "--" {
 		return

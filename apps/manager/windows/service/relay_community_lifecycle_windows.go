@@ -88,6 +88,12 @@ func serveWindowsRelayCommunityHostSession(ctx context.Context, owner *windowsRe
 		return err
 	}
 	defer session.clear()
+	if plan.native {
+		// Native F has been independently inspected, but no service-owned
+		// transition handler is qualified yet. The ordinary SCM endpoint may
+		// exchange observations; every Relay authority command stays closed.
+		return discovery.serve(ctx, session.handle)
+	}
 	script, err := shippedWindowsRelayWorker(base())
 	if err != nil {
 		_ = discovery.close()

@@ -20,6 +20,7 @@ import (
 )
 
 const windowsRelayInstalledPlanSchema = "pawtalk-windows-relay-plan-v1"
+const windowsRelayObservationPlanSchema = "pawtalk-windows-relay-plan-v2"
 
 var errWindowsRelayInstalledPlan = errors.New("qualified Windows Relay installed plan was rejected")
 
@@ -34,6 +35,7 @@ type windowsRelayInstalledPlanResponse struct {
 	windowsRelayInstalledPlanRequest
 	Project, RelayID, Generation, Genesis, Version, Volume      string
 	ArchiveSHA256, ServerSHA256, LiveKitSHA256, InstalledSHA256 string
+	AuthorityMode, FloorSHA256                                  string
 }
 
 // Qualification describes a checked snapshot. A future launcher must verify
@@ -43,6 +45,7 @@ type windowsRelayQualifiedInstalledPlan struct {
 	imageSHA256, liveKitSHA256                        [sha256.Size]byte
 	binding                                           windowsRelayWorkerBinding
 	genesis, stateBinding, archiveSHA256              string
+	native                                            bool
 }
 
 func (owner *windowsRelayResidentOwner) inspectInstalledPlan(ctx context.Context) (windowsRelayQualifiedInstalledPlan, error) {
@@ -58,6 +61,7 @@ func (owner *windowsRelayResidentOwner) inspectInstalledPlan(ctx context.Context
 	if err != nil {
 		return denied, err
 	}
+	request.Schema = windowsRelayObservationPlanSchema
 	limit, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	deactivate := context.AfterFunc(owner.life, cancel)
@@ -70,7 +74,23 @@ func (owner *windowsRelayResidentOwner) inspectInstalledPlan(ctx context.Context
 	if err != nil || limit.Err() != nil || owner.life.Err() != nil {
 		return denied, errors.Join(errWindowsRelayInstalledPlan, err, limit.Err(), owner.life.Err())
 	}
+	if snapshot.AuthorityMode == "native" {
+		view, err := inspectWindowsRelayNativeHostFloor(limit, root)
+		if err != nil || !windowsRelayNativeFloorMatchesInstalledPlan(qualified, snapshot, view) {
+			return denied, errors.Join(errWindowsRelayInstalledPlan, err)
+		}
+		qualified.native = true
+	}
 	return qualified, nil
+}
+
+func windowsRelayNativeFloorMatchesInstalledPlan(plan windowsRelayQualifiedInstalledPlan,
+	reply windowsRelayInstalledPlanResponse, view windowsRelayNativeFloorView) bool {
+	return reply.AuthorityMode == "native" && view.floor.Project == plan.binding.Project &&
+		view.floor.Authority.RelayID == plan.binding.RelayID &&
+		view.floor.Authority.Generation == plan.binding.Generation &&
+		view.floor.Authority.Pending == nil && view.floor.Authority.Quarantined == nil &&
+		view.floor.Authority.Reset == nil && hex.EncodeToString(view.rawHash[:]) == reply.FloorSHA256
 }
 
 func newWindowsRelayInstalledPlanRequest(root string) (windowsRelayInstalledPlanRequest, error) {
@@ -189,6 +209,15 @@ func decodeWindowsRelayInstalledPlan(request windowsRelayInstalledPlanRequest, e
 		{"version", &reply.Version}, {"volume", &reply.Volume}, {"archiveSHA256", &reply.ArchiveSHA256},
 		{"serverSHA256", &reply.ServerSHA256}, {"livekitSHA256", &reply.LiveKitSHA256}, {"installedSHA256", &reply.InstalledSHA256},
 	}
+	if request.Schema == windowsRelayObservationPlanSchema {
+		shape = append(shape, struct {
+			key string
+			to  *string
+		}{"authorityMode", &reply.AuthorityMode}, struct {
+			key string
+			to  *string
+		}{"floorSHA256", &reply.FloorSHA256})
+	}
 	if len(fields) != len(shape) {
 		return denied, errWindowsRelayInstalledPlan
 	}
@@ -197,7 +226,8 @@ func decodeWindowsRelayInstalledPlan(request windowsRelayInstalledPlanRequest, e
 			return denied, errWindowsRelayInstalledPlan
 		}
 	}
-	if reply.Schema != windowsRelayInstalledPlanSchema || reply.Nonce != request.Nonce || reply.RuntimeID != request.RuntimeID ||
+	if (request.Schema != windowsRelayInstalledPlanSchema && request.Schema != windowsRelayObservationPlanSchema) ||
+		reply.Schema != request.Schema || reply.Nonce != request.Nonce || reply.RuntimeID != request.RuntimeID ||
 		!windowsRelayLaunchHex(reply.Nonce, 32) || !windowsRelayLaunchHex(reply.RuntimeID, 32) ||
 		!filepath.IsAbs(reply.Root) || !strings.EqualFold(reply.Root, filepath.Clean(reply.Root)) ||
 		!strings.EqualFold(reply.Root, request.Root) ||
@@ -211,6 +241,10 @@ func decodeWindowsRelayInstalledPlan(request windowsRelayInstalledPlanRequest, e
 		}
 	}
 	if reply.Genesis != "" && !windowsRelayLaunchHex(reply.Genesis, 64) {
+		return denied, errWindowsRelayInstalledPlan
+	}
+	if request.Schema == windowsRelayObservationPlanSchema &&
+		((reply.AuthorityMode != "native" && reply.AuthorityMode != "legacy") || !windowsRelayLaunchHex(reply.FloorSHA256, 64)) {
 		return denied, errWindowsRelayInstalledPlan
 	}
 	return reply, nil
