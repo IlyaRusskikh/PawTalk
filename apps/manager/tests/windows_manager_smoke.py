@@ -809,11 +809,16 @@ try:
                         publish_probe='not-run'
                         if action=='setup-server' and setup_stage=='snapshot-publish':
                             # The setup journal is already gone here. Probe the independent
-                            # public-status publisher with a bounded, nonsecret document.
+                            # public-status publisher with the same bounded, nonsecret
+                            # document that failed in the completed setup path.
+                            manager_update=install_root/'var/lib/pawtalk-manager/manager-update.json'
+                            update=json.loads(manager_update.read_text()) if manager_update.exists() else {'status':'idle'}
+                            installed_state=json.loads((install_root/'var/lib/pawtalk-manager/installed.json').read_text())
                             probe=subprocess.run([str(installed),'publish-desktop-status',str(install_root)],
-                                                 input=json.dumps(dict(update=dict(status='idle'),language='en',
-                                                                      autoManager=False,serverVersion='0.0.0',
-                                                                      managerVersion=version)).encode(),
+                                                 input=json.dumps(dict(update=update,language=values['PAWTALK_LANGUAGE'],
+                                                                      autoManager=values['PAWTALK_MANAGER_AUTO_UPDATE']=='true',
+                                                                      serverVersion=installed_state['version'],
+                                                                      managerVersion=version,setupRequired=False)).encode(),
                                                  capture_output=True,timeout=20)
                             publish_probe=f'exit={probe.returncode}, stderr={probe.stderr[:256]!r}'
                         assert False,(f'Desktop {action} failed: code={result.returncode}, reason={reason!r}, '

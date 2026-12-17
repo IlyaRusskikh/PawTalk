@@ -162,8 +162,17 @@ func TestWindowsRelayFloorControlDescriptorExcludesServerWrites(t *testing.T) {
 	if err != nil || !windowsRelayFloorControlDescriptor(valid) {
 		t.Fatalf("protected Manager control ACL rejected: %v", err)
 	}
+	// NTFS can split the inherited read ACE into an effective mapped ACE and
+	// an inherit-only generic ACE. The installed Host must accept that exact
+	// expansion while still rejecting any LocalService write permission.
+	split, err := windows.SecurityDescriptorFromString("O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)" +
+		"(A;;0x1200a9;;;LS)(A;OICIIO;GRGX;;;LS)")
+	if err != nil || !windowsRelayFloorControlDescriptor(split) {
+		t.Fatalf("read-only NTFS ACL expansion rejected: %v", err)
+	}
 	for name, sddl := range map[string]string{
 		"LocalService write":    "O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;LS)",
+		"split inherited write": "O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200a9;;;LS)(A;OICIIO;GW;;;LS)",
 		"public write":          "O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;GRGX;;;LS)(A;OICI;GW;;;BU)",
 		"unprotected":           "O:BAG:BAD:(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;GRGX;;;LS)",
 		"missing administrator": "O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;GRGX;;;LS)",
