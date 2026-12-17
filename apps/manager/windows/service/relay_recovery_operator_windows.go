@@ -17,6 +17,7 @@ import (
 )
 
 const windowsRelayRecoveryOperatorAccess = 0x00120183
+const windowsRelayCapacityOperatorTimeout = 45 * time.Second
 
 type windowsRelayRecoveryAction byte
 
@@ -178,7 +179,7 @@ func exchangeWindowsRelayRecoveryActions(ctx context.Context, transport *windows
 		if action == windowsRelayReadResetProposal {
 			timeout = windowsRelayResetProposalTimeout
 		} else if action == windowsRelayPrepareCapacity || action == windowsRelayContinueCapacity {
-			timeout = 25 * time.Second
+			timeout = windowsRelayCapacityOperatorTimeout
 		}
 		if [windowsRelayResidentID]byte(end) != ([windowsRelayResidentID]byte{}) {
 			return
@@ -317,7 +318,7 @@ func requestWindowsRelayRecoveryAction(root string, action windowsRelayRecoveryA
 	} else if action.returnsPayload() {
 		timeout = windowsRelayRuntimeStatusTimeout + time.Second
 		if action == windowsRelayPrepareCapacity || action == windowsRelayContinueCapacity {
-			timeout = 26 * time.Second
+			timeout = windowsRelayCapacityOperatorTimeout + time.Second
 		}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)

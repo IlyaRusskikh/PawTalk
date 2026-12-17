@@ -8,6 +8,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"time"
 )
 
 const (
@@ -39,9 +40,18 @@ func (owner *windowsRelayResidentOwner) capacityCutoverObservation(ctx context.C
 		status = "RELAY_CUTOVER_STATE_UNVERIFIED"
 	}
 	if status == "NO_CUTOVER_ATTEMPT" {
-		if active := owner.communityCurrent.Load(); active != nil && !active.plan.native &&
+		active := owner.communityCurrent.Load()
+		var snapshot *windowsRelayCapacitySignedSnapshot
+		if active != nil && active.session != nil {
+			snapshot = active.session.capacitySnapshot.Load()
+		}
+		if active != nil && !active.plan.native &&
 			active.plan.genesis != "" && active.live() {
 			status = "COMMUNITY_GENESIS_REPIN_PENDING"
+		} else if active != nil && !active.plan.native && active.live() &&
+			(snapshot == nil || snapshot.f.state != "ABSENT" ||
+				time.Since(snapshot.seenAt) < 0 || time.Since(snapshot.seenAt) > 5*time.Second) {
+			status = "COMMUNITY_OBSERVATION_PENDING"
 		} else if active != nil && !active.plan.native && active.live() {
 			// Readiness is only informational. The operator path still rechecks
 			// the exact image, F and policy before creating any durable intent.
