@@ -320,6 +320,11 @@ func openRelayWindowsCapacityClient(root string) (*relayWindowsCapacityClient, e
 }
 
 func relayWindowsCapacityCurrentManager(root string) (windows.Handle, error) {
+	programData, err := windows.KnownFolderPath(windows.FOLDERID_ProgramData, 0)
+	if err != nil {
+		return 0, errRelayWindowsCapacityWire
+	}
+	managerImage := filepath.Join(programData, "PawTalk Server Manager", "pawtalkctl.exe")
 	manager, err := mgr.Connect()
 	if err != nil {
 		return 0, errRelayWindowsCapacityWire
@@ -337,7 +342,7 @@ func relayWindowsCapacityCurrentManager(root string) (windows.Handle, error) {
 		return 0, errRelayWindowsCapacityWire
 	}
 	args, err := windows.DecomposeCommandLine(config.BinaryPathName)
-	if err != nil || len(args) != 4 || !strings.EqualFold(filepath.Clean(args[0]), filepath.Join(root, "pawtalkctl.exe")) ||
+	if err != nil || len(args) != 4 || !strings.EqualFold(filepath.Clean(args[0]), managerImage) ||
 		args[1] != "--service" || args[2] != "manager" || !strings.EqualFold(filepath.Clean(args[3]), filepath.Clean(root)) ||
 		config.ServiceType != windows.SERVICE_WIN32_OWN_PROCESS {
 		return 0, errRelayWindowsCapacityWire
@@ -354,7 +359,7 @@ func relayWindowsCapacityCurrentManager(root string) (windows.Handle, error) {
 	n := uint32(len(path))
 	user := windows.Token(0)
 	if windows.QueryFullProcessImageName(process, 0, &path[0], &n) != nil || n == 0 || n >= uint32(len(path)) ||
-		!strings.EqualFold(windows.UTF16ToString(path[:n]), filepath.Join(root, "pawtalkctl.exe")) ||
+		!strings.EqualFold(windows.UTF16ToString(path[:n]), managerImage) ||
 		windows.OpenProcessToken(process, windows.TOKEN_QUERY, &user) != nil {
 		windows.CloseHandle(process)
 		return 0, errRelayWindowsCapacityWire
