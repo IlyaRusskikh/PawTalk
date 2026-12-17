@@ -16,6 +16,14 @@ func TestWindowsRelayCapacityCutoverStatusRetainedMarker(t *testing.T) {
 	if got := string(owner.capacityCutoverObservation(context.Background())); !strings.Contains(got, "NO_CUTOVER_ATTEMPT") {
 		t.Fatal(got)
 	}
+	owner.communityPinStage.Store(1)
+	if got := string(owner.capacityCutoverObservation(context.Background())); !strings.Contains(got, "COMMUNITY_JOB_UNVERIFIED") {
+		t.Fatal(got)
+	}
+	owner.communityPinStage.Store(16)
+	if got := string(owner.capacityCutoverObservation(context.Background())); !strings.Contains(got, "COMMUNITY_JOB_SNAPSHOT_UNVERIFIED") {
+		t.Fatal(got)
+	}
 	control := filepath.Join(root, "var", "lib", "pawtalk-manager")
 	if err := os.MkdirAll(control, 0700); err != nil {
 		t.Fatal(err)

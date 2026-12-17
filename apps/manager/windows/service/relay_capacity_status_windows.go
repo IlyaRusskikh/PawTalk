@@ -43,6 +43,20 @@ func (owner *windowsRelayResidentOwner) capacityCutoverObservation(ctx context.C
 			// Readiness is only informational. The operator path still rechecks
 			// the exact image, F and policy before creating any durable intent.
 			status = "COMMUNITY_PINNED_RELAY_CLOSED"
+		} else {
+			// These stages expose no process ID, path or authority value.
+			stages := [...]string{"NO_CUTOVER_ATTEMPT", "COMMUNITY_JOB_UNVERIFIED",
+				"COMMUNITY_PLAN_UNVERIFIED", "COMMUNITY_IMAGE_UNVERIFIED",
+				"COMMUNITY_PROCESS_UNVERIFIED", "COMMUNITY_PIPE_UNVERIFIED",
+				"COMMUNITY_DISCOVERY_UNVERIFIED", "COMMUNITY_SESSION_UNVERIFIED",
+				"COMMUNITY_PUBLISH_UNVERIFIED", "COMMUNITY_WRAPPER_UNVERIFIED",
+				"COMMUNITY_WORKER_UNVERIFIED", "COMMUNITY_JOB_ROOT_UNVERIFIED",
+				"COMMUNITY_JOB_LAUNCHER_UNVERIFIED", "COMMUNITY_JOB_REGISTRATION_UNVERIFIED",
+				"COMMUNITY_JOB_PROCESS_UNVERIFIED", "COMMUNITY_JOB_TOKEN_UNVERIFIED",
+				"COMMUNITY_JOB_SNAPSHOT_UNVERIFIED", "COMMUNITY_JOB_RECHECK_UNVERIFIED"}
+			if stage := owner.communityPinStage.Load(); stage < uint32(len(stages)) {
+				status = stages[stage]
+			}
 		}
 	}
 	switch owner.capacityCutoverStatus.Load() {

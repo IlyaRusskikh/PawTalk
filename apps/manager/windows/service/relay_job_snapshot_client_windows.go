@@ -22,6 +22,16 @@ const windowsRelayJobQueryAccess = 0x0004
 // publishing the enrollment fence. The result must be closed when that
 // enrollment attempt ends, including on a failed or unverified stop.
 func observeRegisteredWindowsRelayJob(ctx context.Context, root string) (*windowsRelayObservedPreviousJob, error) {
+	return observeRegisteredWindowsRelayJobWithStage(ctx, root, nil)
+}
+
+func observeRegisteredWindowsRelayJobWithStage(ctx context.Context, root string, report func(uint32)) (*windowsRelayObservedPreviousJob, error) {
+	mark := func(stage uint32) {
+		if report != nil {
+			report(stage)
+		}
+	}
+	mark(11)
 	root = filepath.Clean(root)
 	if !filepath.IsAbs(root) || !windowsRelayExistingParkRoot(root) || ctx.Err() != nil {
 		return nil, errWindowsRelayEnrollmentDrain
@@ -35,6 +45,7 @@ func observeRegisteredWindowsRelayJob(ctx context.Context, root string) (*window
 		return nil, err
 	}
 	launcher := executable()
+	mark(12)
 	paths, err := pinWindowsRelayLaunchDirectories(filepath.Dir(launcher))
 	if err != nil {
 		return nil, err
@@ -52,10 +63,12 @@ func observeRegisteredWindowsRelayJob(ctx context.Context, root string) (*window
 	}
 	registered := &mgr.Service{Name: name, Handle: handle}
 	defer registered.Close()
+	mark(13)
 	config, err := registered.Config()
 	if err != nil || verifyWindowsServerSCMRegistration(config, launcher, root) != nil {
 		return nil, errWindowsRelayEnrollmentDrain
 	}
+	mark(14)
 	status, err := registered.Query()
 	if err != nil || status.State != svc.Running || status.ProcessId == 0 {
 		return nil, errWindowsRelayEnrollmentDrain
@@ -69,6 +82,7 @@ func observeRegisteredWindowsRelayJob(ctx context.Context, root string) (*window
 	if !windowsRelayMatchesImage(wrapper, launcher) || !windowsRelayProcessAlive(wrapper) {
 		return nil, errWindowsRelayEnrollmentDrain
 	}
+	mark(15)
 	var token windows.Token
 	if err := windows.OpenProcessToken(wrapper, windows.TOKEN_QUERY, &token); err != nil {
 		return nil, err
@@ -89,10 +103,12 @@ func observeRegisteredWindowsRelayJob(ctx context.Context, root string) (*window
 	default:
 		return nil, errWindowsRelayEnrollmentDrain
 	}
+	mark(16)
 	observation, err := readWindowsRelayJobSnapshot(ctx, root, wrapper, owner, system)
 	if err != nil {
 		return nil, err
 	}
+	mark(17)
 	latest, err := registered.Query()
 	currentConfig, configErr := registered.Config()
 	if err != nil || latest.State != svc.Running || latest.ProcessId != status.ProcessId ||

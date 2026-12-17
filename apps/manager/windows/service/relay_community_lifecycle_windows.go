@@ -52,12 +52,14 @@ func serveWindowsRelayCommunityHostSession(ctx context.Context, owner *windowsRe
 		return errWindowsRelayCommunityProcess
 	}
 	observationCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	previous, err := observeRegisteredWindowsRelayJob(observationCtx, owner.root)
+	owner.communityPinStage.Store(1)
+	previous, err := observeRegisteredWindowsRelayJobWithStage(observationCtx, owner.root, owner.communityPinStage.Store)
 	cancel()
 	if err != nil {
 		return err
 	}
 	defer previous.close()
+	owner.communityPinStage.Store(2)
 	plan, err := owner.inspectInstalledPlan(ctx)
 	if err != nil {
 		return err
@@ -67,11 +69,13 @@ func serveWindowsRelayCommunityHostSession(ctx context.Context, owner *windowsRe
 		// Community continues independently; no Host endpoint is published.
 		return errWindowsRelayCommunityCommandsUnavailable
 	}
+	owner.communityPinStage.Store(3)
 	image, err := openWindowsRelayVerifiedImage(plan.serverImage, plan.imageSHA256)
 	if err != nil {
 		return err
 	}
 	defer image.Close()
+	owner.communityPinStage.Store(4)
 	process, err := pinWindowsRelayCommunityProcess(previous, image)
 	if err != nil {
 		return err
@@ -84,10 +88,12 @@ func serveWindowsRelayCommunityHostSession(ctx context.Context, owner *windowsRe
 		}
 		process.close()
 	}()
+	owner.communityPinStage.Store(5)
 	host, err := newWindowsRelayCommunityHostPipe(process)
 	if err != nil {
 		return err
 	}
+	owner.communityPinStage.Store(6)
 	discovery, err := publishWindowsRelayCommunityDiscovery(host)
 	if err != nil {
 		host.close()
@@ -95,6 +101,7 @@ func serveWindowsRelayCommunityHostSession(ctx context.Context, owner *windowsRe
 	}
 	var worker *windowsRelayAuthorityWorker
 	var session *windowsRelayCommunityAuthoritySession
+	owner.communityPinStage.Store(7)
 	session, err = newWindowsRelayCommunityAuthoritySession(discovery.runtimeID,
 		windowsRelayWorkerBinding(plan.binding), plan.genesis,
 		func(call context.Context, request []byte, live func() bool) ([]byte, error) {
@@ -120,12 +127,14 @@ func serveWindowsRelayCommunityHostSession(ctx context.Context, owner *windowsRe
 		cutoverExchangeDone: make(chan struct{}), sessionEnded: make(chan struct{})}
 	pinned = active
 	defer close(active.sessionEnded)
+	owner.communityPinStage.Store(8)
 	if !owner.publishPinnedCommunitySession(active) {
 		_ = discovery.close()
 		return errWindowsRelayCommunityCommandsUnavailable
 	}
 	defer owner.clearPinnedCommunitySession(active)
 	if !plan.native {
+		owner.communityPinStage.Store(9)
 		if err := active.pinCutoverWrapper(); err != nil {
 			_ = discovery.close()
 			return err
@@ -146,6 +155,7 @@ func serveWindowsRelayCommunityHostSession(ctx context.Context, owner *windowsRe
 				user.User.Sid, windowsRelayInstalledArtifactDigest(plan.imageSHA256))
 		})
 	}
+	owner.communityPinStage.Store(10)
 	script, err := shippedWindowsRelayWorker(base())
 	if err != nil {
 		_ = discovery.close()
