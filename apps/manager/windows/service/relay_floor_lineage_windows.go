@@ -166,7 +166,18 @@ func planWindowsRelayFloorProtocolPromotion(raw []byte, project, operation strin
 	return append(output, '\n'), nil
 }
 
-func validWindowsRelayFloorPromotionBase(raw []byte, operation string) bool {
+func validWindowsRelayFloorBaseline(raw []byte, operation string) bool {
+	if !windowsRelayFloorOperation.MatchString(operation) {
+		return false
+	}
+	// First native activation may start from the exact unspent genesis F.
+	// It still requires the separate live-Host predicate at baseline creation.
+	floor, err := relayfloor.Decode(raw)
+	if err == nil && floor.Authority.GenesisAvailable != nil && *floor.Authority.GenesisAvailable &&
+		floor.Authority.Pending == nil && floor.Authority.Quarantined == nil && floor.Authority.Reset == nil &&
+		floor.Authority.Committed.Revision == 1 {
+		return true
+	}
 	var header struct {
 		Project         string `json:"project"`
 		MinimumProtocol int    `json:"minimumProtocol"`
@@ -174,7 +185,7 @@ func validWindowsRelayFloorPromotionBase(raw []byte, operation string) bool {
 	if json.Unmarshal(raw, &header) != nil || header.MinimumProtocol >= 65535 {
 		return false
 	}
-	_, err := planWindowsRelayFloorProtocolPromotion(raw, header.Project, operation, header.MinimumProtocol+1)
+	_, err = planWindowsRelayFloorProtocolPromotion(raw, header.Project, operation, header.MinimumProtocol+1)
 	return err == nil
 }
 
@@ -343,7 +354,7 @@ func verifyWindowsRelayFloorLineage(records []windowsRelayFloorLineageRecord, ke
 				record.Command != nil ||
 				!validWindowsRelayFloorRaw(record.BeforeRaw, record.Before) ||
 				!bytes.Equal(record.BeforeRaw, record.AfterRaw) ||
-				!validWindowsRelayFloorPromotionBase(record.BeforeRaw, record.Operation) {
+				!validWindowsRelayFloorBaseline(record.BeforeRaw, record.Operation) {
 				return errWindowsRelayFloorAtomic
 			}
 			currentRaw = record.AfterRaw
@@ -436,7 +447,7 @@ func (dir *windowsRelayFloorDirectory) establishVerifiedLineage(operation string
 	}
 	raw, err := dir.readCurrent()
 	if err != nil || len(raw) == 0 || len(raw) > windowsRelayFloorLineageRawMaxBytes ||
-		!validWindowsRelayFloorPromotionBase(raw, operation) || verifyLive(raw) != true {
+		!validWindowsRelayFloorBaseline(raw, operation) || verifyLive(raw) != true {
 		return errWindowsRelayFloorAtomic
 	}
 	digest := windowsRelayFloorDigest(raw)

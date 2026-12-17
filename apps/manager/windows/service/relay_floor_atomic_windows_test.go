@@ -70,6 +70,39 @@ func TestWindowsRelayFloorReadOnlyDoesNotProvisionOrWrite(t *testing.T) {
 	}
 }
 
+func TestWindowsRelayExistingFloorWriterDoesNotRecreateLostLock(t *testing.T) {
+	root := windowsRelayQualifiedTestDirectory(t)
+	path := filepath.Join(root, "control")
+	if err := os.Mkdir(path, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if writer, err := openWindowsRelayFloorDirectoryExisting(path, testWindowsRelayFloorOwner); err == nil {
+		writer.close()
+		t.Fatal("existing writer created absent floor lock")
+	}
+	lockPath := filepath.Join(path, "relay-floor-write.lock")
+	if _, err := os.Stat(lockPath); !os.IsNotExist(err) {
+		t.Fatalf("failed existing open changed control directory: %v", err)
+	}
+	initializer, err := openWindowsRelayFloorDirectory(path, testWindowsRelayFloorOwner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	initializer.close()
+	writer, err := openWindowsRelayFloorDirectoryExisting(path, testWindowsRelayFloorOwner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writer.close()
+	if err := os.Remove(lockPath); err != nil {
+		t.Fatal(err)
+	}
+	if writer, err := openWindowsRelayFloorDirectoryExisting(path, testWindowsRelayFloorOwner); err == nil {
+		writer.close()
+		t.Fatal("existing writer silently repaired lost floor lock")
+	}
+}
+
 func TestWindowsRelayFloorNativeCASAndRestart(t *testing.T) {
 	root := windowsRelayQualifiedTestDirectory(t)
 	path := filepath.Join(root, "control")

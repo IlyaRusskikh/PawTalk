@@ -81,7 +81,7 @@ func (dir *windowsRelayFloorDirectory) prepareHostCutoverIntentForOwner(owner *w
 		return errWindowsRelayFloorKey
 	}
 	prior, err := dir.readCurrent()
-	if err != nil || !validWindowsRelayFloorPromotionBase(prior, operation) || !verifyLive(prior) {
+	if err != nil || !validWindowsRelayFloorBaseline(prior, operation) || !verifyLive(prior) {
 		return errWindowsRelayFloorKey
 	}
 	records, err := dir.readLineage()
@@ -161,7 +161,7 @@ func (dir *windowsRelayFloorDirectory) provisionHostKeyForOwner(owner *windows.S
 		return errWindowsRelayFloorKey
 	}
 	prior, err := dir.readCurrent()
-	if err != nil || len(prior) == 0 || !validWindowsRelayFloorPromotionBase(prior, operation) ||
+	if err != nil || len(prior) == 0 || !validWindowsRelayFloorBaseline(prior, operation) ||
 		!verifyLive(prior) || dir.requireHostCutoverIntent(owner, operation, prior) != nil {
 		return errWindowsRelayFloorKey
 	}

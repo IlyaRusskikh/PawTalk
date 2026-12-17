@@ -31,16 +31,22 @@ type windowsRelayFloorDirectory struct {
 }
 
 func openWindowsRelayFloorDirectory(path string, verify func(windows.Handle) bool) (_ *windowsRelayFloorDirectory, result error) {
-	return openWindowsRelayFloorDirectoryMode(path, verify, true)
+	return openWindowsRelayFloorDirectoryMode(path, verify, true, true)
+}
+
+// After activation a missing lock is recovery evidence. The ordinary Host
+// writer must never recreate it while opening an existing F authority.
+func openWindowsRelayFloorDirectoryExisting(path string, verify func(windows.Handle) bool) (_ *windowsRelayFloorDirectory, result error) {
+	return openWindowsRelayFloorDirectoryMode(path, verify, true, false)
 }
 
 // Inspection must not create recovery evidence or open a write-capable handle.
 // The existing exclusive lock file serializes this snapshot with native writes.
 func openWindowsRelayFloorDirectoryReadOnly(path string, verify func(windows.Handle) bool) (_ *windowsRelayFloorDirectory, result error) {
-	return openWindowsRelayFloorDirectoryMode(path, verify, false)
+	return openWindowsRelayFloorDirectoryMode(path, verify, false, false)
 }
 
-func openWindowsRelayFloorDirectoryMode(path string, verify func(windows.Handle) bool, writable bool) (_ *windowsRelayFloorDirectory, result error) {
+func openWindowsRelayFloorDirectoryMode(path string, verify func(windows.Handle) bool, writable, createLock bool) (_ *windowsRelayFloorDirectory, result error) {
 	path, local := windowsRelayLocalLaunchPath(path)
 	if !local || verify == nil {
 		return nil, errWindowsRelayFloorAtomic
@@ -76,7 +82,9 @@ func openWindowsRelayFloorDirectoryMode(path string, verify func(windows.Handle)
 	creation := uint32(windows.OPEN_EXISTING)
 	if writable {
 		lockAccess |= windows.GENERIC_WRITE
-		creation = windows.OPEN_ALWAYS
+		if createLock {
+			creation = windows.OPEN_ALWAYS
+		}
 	}
 	dir.lock, err = windows.CreateFile(wide(lockPath), lockAccess, 0, nil, creation,
 		windows.FILE_FLAG_OPEN_REPARSE_POINT|windows.FILE_FLAG_WRITE_THROUGH, 0)
