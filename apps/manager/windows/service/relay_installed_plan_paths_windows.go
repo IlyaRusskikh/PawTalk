@@ -142,43 +142,107 @@ func windowsRelayPlanFileSecurity(handle windows.Handle, public bool) bool {
 	if err != nil {
 		return false
 	}
+	return windowsRelayPlanDescriptorSecurity(descriptor, public)
+}
+
+type windowsRelayPlanReadState struct{ direct, effective, inherited bool }
+
+func windowsRelayPlanDescriptorSecurity(descriptor *windows.SECURITY_DESCRIPTOR, public bool) bool {
 	owner, _, err := descriptor.Owner()
 	if err != nil || owner == nil ||
 		(!owner.IsWellKnown(windows.WinBuiltinAdministratorsSid) && !owner.IsWellKnown(windows.WinLocalSystemSid)) {
 		return false
 	}
-	count := uint16(3)
+	minimum, maximum := uint16(3), uint16(3)
 	if public {
-		count = 4
+		minimum, maximum = 4, 6
 	}
-	dacl := windowsRelayParkDACL(descriptor, count)
+	var dacl *windows.ACL
+	for count := minimum; count <= maximum && dacl == nil; count++ {
+		dacl = windowsRelayParkDACL(descriptor, count)
+	}
 	if dacl == nil {
 		return false
 	}
 	const localDataAccess = 0x001301bf
 	const readExecute = windows.FILE_GENERIC_READ | windows.FILE_GENERIC_EXECUTE
 	const genericReadExecute = windows.GENERIC_READ | windows.GENERIC_EXECUTE
-	var system, admin, local, users bool
+	var system, admin bool
+	var local, users windowsRelayPlanReadState
 	for i := uint32(0); i < uint32(dacl.AceCount); i++ {
 		ace, sid := readWindowsRelayParkACE(dacl, i, 0)
 		if ace == nil {
 			ace, sid = readWindowsRelayParkACE(dacl, i, windows.CONTAINER_INHERIT_ACE|windows.OBJECT_INHERIT_ACE)
 		}
+		if ace == nil && public {
+			ace, sid = readWindowsRelayParkACE(dacl, i,
+				windows.CONTAINER_INHERIT_ACE|windows.OBJECT_INHERIT_ACE|windows.INHERIT_ONLY_ACE)
+		}
 		if ace == nil {
 			return false
 		}
+		flags := ace.Header.AceFlags
 		switch {
 		case sid.IsWellKnown(windows.WinLocalSystemSid):
-			system = ace.Mask == windowsRelayFileAllAccess || ace.Mask == windows.GENERIC_ALL
+			if system || flags == windows.CONTAINER_INHERIT_ACE|windows.OBJECT_INHERIT_ACE|windows.INHERIT_ONLY_ACE ||
+				ace.Mask != windowsRelayFileAllAccess && ace.Mask != windows.GENERIC_ALL {
+				return false
+			}
+			system = true
 		case sid.IsWellKnown(windows.WinBuiltinAdministratorsSid):
-			admin = ace.Mask == windowsRelayFileAllAccess || ace.Mask == windows.GENERIC_ALL
+			if admin || flags == windows.CONTAINER_INHERIT_ACE|windows.OBJECT_INHERIT_ACE|windows.INHERIT_ONLY_ACE ||
+				ace.Mask != windowsRelayFileAllAccess && ace.Mask != windows.GENERIC_ALL {
+				return false
+			}
+			admin = true
 		case sid.IsWellKnown(windows.WinLocalServiceSid):
-			local = public && (ace.Mask == readExecute || ace.Mask == genericReadExecute) || !public && ace.Mask == localDataAccess
+			if !public {
+				if local.direct || flags == windows.CONTAINER_INHERIT_ACE|windows.OBJECT_INHERIT_ACE|windows.INHERIT_ONLY_ACE ||
+					ace.Mask != localDataAccess {
+					return false
+				}
+				local.direct = true
+				break
+			}
+			if !windowsRelayPlanReadACE(&local, flags, ace.Mask, readExecute, genericReadExecute) {
+				return false
+			}
 		case public && sid.IsWellKnown(windows.WinBuiltinUsersSid):
-			users = ace.Mask == readExecute || ace.Mask == genericReadExecute
+			if !windowsRelayPlanReadACE(&users, flags, ace.Mask, readExecute, genericReadExecute) {
+				return false
+			}
 		default:
 			return false
 		}
 	}
-	return system && admin && local && (!public || users)
+	readValid := func(state windowsRelayPlanReadState) bool {
+		return state.direct && !state.effective && !state.inherited ||
+			!state.direct && state.effective && state.inherited
+	}
+	return system && admin && (public && readValid(local) && readValid(users) ||
+		!public && local.direct)
+}
+
+func windowsRelayPlanReadACE(state *windowsRelayPlanReadState, flags byte, mask, effective, generic windows.ACCESS_MASK) bool {
+	inherit := byte(windows.CONTAINER_INHERIT_ACE | windows.OBJECT_INHERIT_ACE)
+	switch {
+	case flags == inherit && (mask == effective || mask == generic), flags == 0 && mask == generic:
+		if state.direct || state.effective || state.inherited {
+			return false
+		}
+		state.direct = true
+	case flags == 0 && mask == effective:
+		if state.direct || state.effective {
+			return false
+		}
+		state.effective = true
+	case flags == inherit|windows.INHERIT_ONLY_ACE && mask == generic:
+		if state.direct || state.inherited {
+			return false
+		}
+		state.inherited = true
+	default:
+		return false
+	}
+	return true
 }

@@ -267,6 +267,20 @@ def native_capacity_cutover_qa(controller, archive_sha):
             evidence[label] = (observed.returncode,
                                observed.stdout.decode('utf-8', errors='replace')[:1024],
                                observed.stderr.decode('utf-8', errors='replace')[:256])
+        for label, path in (('install-acl', stage),
+                            ('worker-acl', stage/'bootstrap/manager/pawtalk_manager/relay_host_worker.py')):
+            observed = subprocess.run(['icacls.exe', str(path)], capture_output=True, timeout=15)
+            evidence[label] = (observed.returncode,
+                               observed.stdout.decode('utf-8', errors='replace')[:1024],
+                               observed.stderr.decode('utf-8', errors='replace')[:256])
+        with patch.object(release, 'RELAY_RECOVERY_ARTIFACTS',
+                          {'compose': {}, 'windows': {archive_sha: 3}}):
+            try:
+                with lock(controller.relay_recovery.lock_file, timeout=5):
+                    controller._qualified_relay_authority_locked(legacy_launch=True)
+                evidence['legacy-plan-source'] = 'qualified'
+            except (OSError, ValueError, RuntimeError) as error:
+                evidence['legacy-plan-source'] = (type(error).__name__, str(error)[:160])
         return evidence
     while True:
         readiness = subprocess.run(command+['relay-capacity-cutover-status', str(root)],

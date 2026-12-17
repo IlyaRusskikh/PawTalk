@@ -27,6 +27,37 @@ func fixtureWindowsRelayInstalledPlanFields(request windowsRelayInstalledPlanReq
 	}
 }
 
+func TestWindowsRelayPlanInstallerACLAcceptsOnlyExactReadExpansion(t *testing.T) {
+	const writers = "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
+	const localDirect = "(A;OICI;GRGX;;;LS)"
+	const usersDirect = "(A;OICI;GRGX;;;BU)"
+	const localSplit = "(A;;0x1200a9;;;LS)(A;OICIIO;GRGX;;;LS)"
+	const usersSplit = "(A;;0x1200a9;;;BU)(A;OICIIO;GRGX;;;BU)"
+	for _, test := range []struct {
+		name, acl string
+		want      bool
+	}{
+		{"direct", writers + localDirect + usersDirect, true},
+		{"both-split", writers + localSplit + usersSplit, true},
+		{"local-split", writers + localSplit + usersDirect, true},
+		{"users-split", writers + localDirect + usersSplit, true},
+		{"missing-inherited-read", writers + "(A;;0x1200a9;;;LS)" + usersDirect, false},
+		{"inherited-write", writers + "(A;;0x1200a9;;;LS)(A;OICIIO;GW;;;LS)" + usersDirect, false},
+		{"foreign-extra", writers + localSplit + usersSplit + "(A;;GR;;;AU)", false},
+		{"extra-applicable", writers + localSplit + localDirect + usersDirect, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			descriptor, err := windows.SecurityDescriptorFromString(test.acl)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := windowsRelayPlanDescriptorSecurity(descriptor, true); got != test.want {
+				t.Fatalf("qualified = %t, want %t", got, test.want)
+			}
+		})
+	}
+}
+
 func fixtureWindowsRelayPlanJSON(t *testing.T, value any) []byte {
 	t.Helper()
 	data, err := json.Marshal(value)
