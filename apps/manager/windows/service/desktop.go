@@ -104,7 +104,21 @@ func publishDesktopStatus(root string, input io.Reader) error {
 		return closeErr
 	}
 	name := "status-" + strings.TrimPrefix(serverTrayClass(root), "PawTalk.Server.Tray.") + ".json"
-	return os.Rename(file.Name(), filepath.Join(base(), name))
+	return replaceDesktopStatus(file.Name(), filepath.Join(base(), name), 5*time.Second)
+}
+
+func replaceDesktopStatus(source, destination string, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	for {
+		err := os.Rename(source, destination)
+		locked := errors.Is(err, windows.ERROR_SHARING_VIOLATION) || errors.Is(err, windows.ERROR_ACCESS_DENIED)
+		if err == nil || !locked || !time.Now().Before(deadline) {
+			return err
+		}
+		// A status reader or scanner may briefly omit FILE_SHARE_DELETE. Keep
+		// the old complete document visible until the atomic rename succeeds.
+		time.Sleep(50 * time.Millisecond)
+	}
 }
 
 func desktopBroker(pipe, token, root string) error {

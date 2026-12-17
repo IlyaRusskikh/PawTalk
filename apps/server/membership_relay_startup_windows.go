@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"golang.org/x/sys/windows"
+	"golang.org/x/sys/windows/svc"
+	"golang.org/x/sys/windows/svc/mgr"
 )
 
 const (
@@ -19,10 +21,11 @@ const (
 )
 
 type relayWindowsHostTransport struct {
-	name  string
-	host  windows.Handle
-	pid   uint32
-	owner *windows.SID
+	name    string
+	host    windows.Handle
+	service windows.Handle
+	pid     uint32
+	owner   *windows.SID
 }
 
 // The launch-time capability is supplied by a qualified local service. The
@@ -67,6 +70,23 @@ func relayWindowsTransportForProcess(pipe string, process windows.Handle, owner 
 	return transport, nil
 }
 
+// Ordinary LocalService cannot inspect the LocalSystem Manager process DACL.
+// SCM identifies the installed service and its live PID; the pipe peer must be
+// that PID and retain the exact SYSTEM-owned ACL throughout each exchange.
+func relayWindowsTransportForService(pipe string, service windows.Handle, pid uint32, owner *windows.SID) (relayWindowsHostTransport, error) {
+	denied := relayWindowsHostTransport{}
+	if !strings.HasPrefix(pipe, relayWindowsPipePrefix) ||
+		!validHexID(strings.TrimPrefix(pipe, relayWindowsPipePrefix), 32) ||
+		owner == nil || !owner.IsValid() || service == 0 || pid <= 1 {
+		return denied, errRelayHostObservationDenied
+	}
+	transport := relayWindowsHostTransport{name: pipe, service: service, pid: pid, owner: owner}
+	if !transport.alive() {
+		return denied, errRelayHostObservationDenied
+	}
+	return transport, nil
+}
+
 func (transport relayWindowsHostTransport) observe(ctx context.Context, request relayHostObservationRequest) (relayHostObservationResponse, error) {
 	return transport.exchange(ctx, "observe", request)
 }
@@ -84,6 +104,13 @@ func (transport relayWindowsHostTransport) reset(ctx context.Context, request re
 }
 
 func (transport relayWindowsHostTransport) alive() bool {
+	if transport.service != 0 {
+		status, err := (&mgr.Service{Handle: transport.service}).Query()
+		return err == nil && status.State == svc.Running && status.ProcessId == transport.pid
+	}
+	if transport.host == 0 {
+		return false
+	}
 	state, err := windows.WaitForSingleObject(transport.host, 0)
 	return err == nil && state == uint32(windows.WAIT_TIMEOUT)
 }

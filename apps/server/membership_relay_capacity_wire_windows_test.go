@@ -67,10 +67,11 @@ func TestRelayWindowsCapacityClientFixture(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer windows.CloseHandle(manager)
-	client, err := openRelayWindowsCapacityClientForProcess(discovery, manager, owner.User.Sid, service)
+	transport, err := relayWindowsTransportForProcess(discovery.pipeName, manager, owner.User.Sid)
 	if err != nil {
 		t.Fatal(err)
 	}
+	client := &relayWindowsCapacityClient{discovery: discovery, transport: transport, service: service}
 	defer client.close()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()

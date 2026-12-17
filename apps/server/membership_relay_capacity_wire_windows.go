@@ -310,6 +310,10 @@ func (client *relayWindowsCapacityClient) close() {
 		_ = windows.CloseHandle(client.transport.host)
 		client.transport.host = 0
 	}
+	if client.transport.service != 0 {
+		_ = windows.CloseServiceHandle(client.transport.service)
+		client.transport.service = 0
+	}
 	client.discovery.close()
 }
 
@@ -318,33 +322,33 @@ func openRelayWindowsCapacityClient(root string) (*relayWindowsCapacityClient, e
 	if err != nil {
 		return nil, err
 	}
-	manager, err := relayWindowsCapacityCurrentManager(root)
+	manager, pid, err := relayWindowsCapacityCurrentManager(root)
 	if err != nil {
 		discovery.close()
 		return nil, err
 	}
-	defer windows.CloseHandle(manager)
 	owner, _ := windows.CreateWellKnownSid(windows.WinLocalSystemSid)
 	service, _ := relayWindowsCapacityServiceSID(root)
-	client, err := openRelayWindowsCapacityClientForProcess(discovery, manager, owner, service)
+	client, err := openRelayWindowsCapacityClientForService(discovery, manager, pid, owner, service)
 	if err != nil {
+		windows.CloseServiceHandle(manager)
 		discovery.close()
 		return nil, errRelayWindowsCapacityPipe
 	}
 	return client, nil
 }
 
-func relayWindowsCapacityCurrentManager(root string) (windows.Handle, error) {
+func relayWindowsCapacityCurrentManager(root string) (windows.Handle, uint32, error) {
 	programData, err := windows.KnownFolderPath(windows.FOLDERID_ProgramData, 0)
 	if err != nil {
-		return 0, relayWindowsCapacityStage("CAPACITY_MANAGER_PROGRAMDATA_UNVERIFIED")
+		return 0, 0, relayWindowsCapacityStage("CAPACITY_MANAGER_PROGRAMDATA_UNVERIFIED")
 	}
 	managerImage := filepath.Join(programData, "PawTalk Server Manager", "pawtalkctl.exe")
 	// mgr.Connect and Mgr.OpenService request ALL_ACCESS. The ordinary Server
 	// runs as LocalService and only needs the exact service's config and PID.
 	manager, err := windows.OpenSCManager(nil, nil, windows.SC_MANAGER_CONNECT)
 	if err != nil {
-		return 0, relayWindowsCapacityStage("CAPACITY_MANAGER_SCM_UNVERIFIED")
+		return 0, 0, relayWindowsCapacityStage("CAPACITY_MANAGER_SCM_UNVERIFIED")
 	}
 	defer windows.CloseServiceHandle(manager)
 	hash := sha256.Sum256([]byte(strings.ToLower(filepath.Clean(root))))
@@ -352,76 +356,44 @@ func relayWindowsCapacityCurrentManager(root string) (windows.Handle, error) {
 	service, err := windows.OpenService(manager, windows.StringToUTF16Ptr(name),
 		windows.SERVICE_QUERY_CONFIG|windows.SERVICE_QUERY_STATUS)
 	if err != nil {
-		return 0, relayWindowsCapacityStage("CAPACITY_MANAGER_SERVICE_UNVERIFIED")
+		return 0, 0, relayWindowsCapacityStage("CAPACITY_MANAGER_SERVICE_UNVERIFIED")
 	}
 	registered := &mgr.Service{Name: name, Handle: service}
-	defer registered.Close()
+	keep := false
+	defer func() {
+		if !keep {
+			_ = registered.Close()
+		}
+	}()
 	config, err := registered.Config()
 	if err != nil {
-		return 0, relayWindowsCapacityStage("CAPACITY_MANAGER_CONFIG_UNVERIFIED")
+		return 0, 0, relayWindowsCapacityStage("CAPACITY_MANAGER_CONFIG_UNVERIFIED")
 	}
 	args, err := windows.DecomposeCommandLine(config.BinaryPathName)
 	if err != nil || len(args) != 4 || !strings.EqualFold(filepath.Clean(args[0]), managerImage) ||
 		args[1] != "--service" || args[2] != "manager" || !strings.EqualFold(filepath.Clean(args[3]), filepath.Clean(root)) ||
-		config.ServiceType != windows.SERVICE_WIN32_OWN_PROCESS {
-		return 0, relayWindowsCapacityStage("CAPACITY_MANAGER_REGISTRATION_UNVERIFIED")
+		config.ServiceType != windows.SERVICE_WIN32_OWN_PROCESS || config.ServiceStartName != "LocalSystem" {
+		return 0, 0, relayWindowsCapacityStage("CAPACITY_MANAGER_REGISTRATION_UNVERIFIED")
 	}
 	status, err := registered.Query()
 	if err != nil || status.State != svc.Running || status.ProcessId <= 1 {
-		return 0, relayWindowsCapacityStage("CAPACITY_MANAGER_RUNNING_UNVERIFIED")
+		return 0, 0, relayWindowsCapacityStage("CAPACITY_MANAGER_RUNNING_UNVERIFIED")
 	}
-	// The Server only inspects the installed Manager. Waiting on its process
-	// requires SYNCHRONIZE, which the ordinary LocalService need not possess.
-	// Image, token and exit status all use the limited query right.
-	process, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, status.ProcessId)
-	if err != nil {
-		return 0, relayWindowsCapacityStage("CAPACITY_MANAGER_PROCESS_UNVERIFIED")
-	}
-	var path [32768]uint16
-	n := uint32(len(path))
-	if windows.QueryFullProcessImageName(process, 0, &path[0], &n) != nil || n == 0 || n >= uint32(len(path)) ||
-		!strings.EqualFold(windows.UTF16ToString(path[:n]), managerImage) {
-		windows.CloseHandle(process)
-		return 0, relayWindowsCapacityStage("CAPACITY_MANAGER_IMAGE_UNVERIFIED")
-	}
-	user := windows.Token(0)
-	if windows.OpenProcessToken(process, windows.TOKEN_QUERY, &user) != nil {
-		windows.CloseHandle(process)
-		return 0, relayWindowsCapacityStage("CAPACITY_MANAGER_TOKEN_UNVERIFIED")
-	}
-	identity, identityErr := user.GetTokenUser()
-	user.Close()
-	system, _ := windows.CreateWellKnownSid(windows.WinLocalSystemSid)
 	latest, latestErr := registered.Query()
-	if identityErr != nil || system == nil || !identity.User.Sid.Equals(system) || latestErr != nil ||
-		latest.State != svc.Running || latest.ProcessId != status.ProcessId || !relayWindowsCapacityProcessAlive(process) {
-		windows.CloseHandle(process)
-		return 0, relayWindowsCapacityStage("CAPACITY_MANAGER_LIVE_UNVERIFIED")
+	if latestErr != nil || latest.State != svc.Running || latest.ProcessId != status.ProcessId {
+		return 0, 0, relayWindowsCapacityStage("CAPACITY_MANAGER_LIVE_UNVERIFIED")
 	}
-	return process, nil
+	keep = true
+	return service, status.ProcessId, nil
 }
 
-func relayWindowsCapacityProcessAlive(process windows.Handle) bool {
-	var status uint32
-	return windows.GetExitCodeProcess(process, &status) == nil && status == 259 // STILL_ACTIVE
-}
-
-func openRelayWindowsCapacityClientForProcess(discovery *relayWindowsCapacityDiscovery,
-	manager windows.Handle, owner, service *windows.SID) (*relayWindowsCapacityClient, error) {
+func openRelayWindowsCapacityClientForService(discovery *relayWindowsCapacityDiscovery,
+	manager windows.Handle, pid uint32, owner, service *windows.SID) (*relayWindowsCapacityClient, error) {
 	if discovery == nil || owner == nil || service == nil || !owner.Equals(discovery.owner) ||
-		!service.Equals(discovery.service) || !discovery.current() || !relayWindowsCapacityProcessAlive(manager) {
+		!service.Equals(discovery.service) || !discovery.current() {
 		return nil, errRelayWindowsCapacityWire
 	}
-	var token windows.Token
-	if windows.OpenProcessToken(manager, windows.TOKEN_QUERY, &token) != nil {
-		return nil, errRelayWindowsCapacityWire
-	}
-	user, err := token.GetTokenUser()
-	token.Close()
-	if err != nil || !user.User.Sid.Equals(owner) {
-		return nil, errRelayWindowsCapacityWire
-	}
-	transport, err := relayWindowsTransportForProcess(discovery.pipeName, manager, owner)
+	transport, err := relayWindowsTransportForService(discovery.pipeName, manager, pid, owner)
 	if err != nil {
 		return nil, errRelayWindowsCapacityWire
 	}

@@ -4,6 +4,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,6 +13,45 @@ import (
 
 	"golang.org/x/sys/windows"
 )
+
+func TestDesktopStatusReplacementWaitsOnlyForSharingViolation(t *testing.T) {
+	root := t.TempDir()
+	old := filepath.Join(root, "status.json")
+	fresh := filepath.Join(root, "status-new.json")
+	if err := os.WriteFile(old, []byte("old"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(fresh, []byte("new"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	hold, err := windows.CreateFile(wide(old), windows.GENERIC_READ, windows.FILE_SHARE_READ,
+		nil, windows.OPEN_EXISTING, windows.FILE_ATTRIBUTE_NORMAL, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = replaceDesktopStatus(fresh, old, 100*time.Millisecond); !errors.Is(err, windows.ERROR_SHARING_VIOLATION) && !errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+		windows.CloseHandle(hold)
+		t.Fatalf("persistent reader lock = %v", err)
+	}
+	if data, err := os.ReadFile(old); err != nil || string(data) != "old" {
+		windows.CloseHandle(hold)
+		t.Fatalf("original status changed during lock: %q, %v", data, err)
+	}
+	released := make(chan error, 1)
+	go func() {
+		time.Sleep(150 * time.Millisecond)
+		released <- windows.CloseHandle(hold)
+	}()
+	if err := replaceDesktopStatus(fresh, old, time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-released; err != nil {
+		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(old); err != nil || string(data) != "new" {
+		t.Fatalf("status was not replaced: %q, %v", data, err)
+	}
+}
 
 func TestDesktopLaunchStartupInfoHelper(t *testing.T) {
 	report := os.Getenv("PAWTALK_DESKTOP_STARTUPINFO_REPORT")
