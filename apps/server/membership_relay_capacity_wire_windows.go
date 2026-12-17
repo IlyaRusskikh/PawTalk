@@ -370,7 +370,10 @@ func relayWindowsCapacityCurrentManager(root string) (windows.Handle, error) {
 	if err != nil || status.State != svc.Running || status.ProcessId <= 1 {
 		return 0, relayWindowsCapacityStage("CAPACITY_MANAGER_RUNNING_UNVERIFIED")
 	}
-	process, err := windows.OpenProcess(windows.SYNCHRONIZE|windows.PROCESS_QUERY_LIMITED_INFORMATION, false, status.ProcessId)
+	// The Server only inspects the installed Manager. Waiting on its process
+	// requires SYNCHRONIZE, which the ordinary LocalService need not possess.
+	// Image, token and exit status all use the limited query right.
+	process, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, status.ProcessId)
 	if err != nil {
 		return 0, relayWindowsCapacityStage("CAPACITY_MANAGER_PROCESS_UNVERIFIED")
 	}
@@ -399,8 +402,8 @@ func relayWindowsCapacityCurrentManager(root string) (windows.Handle, error) {
 }
 
 func relayWindowsCapacityProcessAlive(process windows.Handle) bool {
-	status, err := windows.WaitForSingleObject(process, 0)
-	return err == nil && status == uint32(windows.WAIT_TIMEOUT)
+	var status uint32
+	return windows.GetExitCodeProcess(process, &status) == nil && status == 259 // STILL_ACTIVE
 }
 
 func openRelayWindowsCapacityClientForProcess(discovery *relayWindowsCapacityDiscovery,

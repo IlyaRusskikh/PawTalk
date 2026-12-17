@@ -806,10 +806,20 @@ try:
                             reason='invalid-response'
                             setup_stage='unavailable'
                         free_mib=shutil.disk_usage(os.environ['ProgramData']).free//(1024*1024)
+                        publish_probe='not-run'
+                        if action=='setup-server' and setup_stage=='snapshot-publish':
+                            # The setup journal is already gone here. Probe the independent
+                            # public-status publisher with a bounded, nonsecret document.
+                            probe=subprocess.run([str(installed),'publish-desktop-status',str(install_root)],
+                                                 input=json.dumps(dict(update=dict(status='idle'),language='en',
+                                                                      autoManager=False,serverVersion='0.0.0',
+                                                                      managerVersion=version)).encode(),
+                                                 capture_output=True,timeout=20)
+                            publish_probe=f'exit={probe.returncode}, stderr={probe.stderr[:256]!r}'
                         assert False,(f'Desktop {action} failed: code={result.returncode}, reason={reason!r}, '
                                       f'setup_stage={setup_stage!r}, '
                                       f'setup_journal={(install_root/"var/lib/pawtalk-manager/setup.json").exists()}, '
-                                      f'free_mib={free_mib}')
+                                      f'free_mib={free_mib}, publish_probe={publish_probe}')
                     return json.loads(result.stdout)['value']
                 snapshot=desktop('snapshot',{})
                 assert snapshot['setupRequired'] is True

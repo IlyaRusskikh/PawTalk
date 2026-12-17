@@ -61,7 +61,7 @@ func TestRelayWindowsCapacityClientFixture(t *testing.T) {
 		t.Fatalf("read exact discovery: %v", err)
 	}
 	defer discovery.close()
-	manager, err := windows.OpenProcess(windows.SYNCHRONIZE|windows.PROCESS_QUERY_LIMITED_INFORMATION,
+	manager, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION,
 		false, uint32(parentPID))
 	if err != nil {
 		t.Fatal(err)
