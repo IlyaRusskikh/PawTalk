@@ -80,24 +80,34 @@ func TestWindowsRelayCapacityObservationValidatesSCCommandLink(t *testing.T) {
 		"desiredState": "DRAIN", "hostAuthorityID": strings.Repeat("2", 64), "authorityEpoch": strings.Repeat("3", 64),
 		"hostAuthorityHead": strings.Repeat("4", 64), "relayID": binding.RelayID, "relayGeneration": binding.Generation,
 		"capacityRevision": "1", "policyDigest": strings.Repeat("5", 64), "runtimeInstanceID": strings.Repeat("6", 64), "sessionNonce": strings.Repeat("7", 64)}
-	rawCommand, _ := json.Marshal(command)
 	const domain = "pawtalk/relay-capacity/command/v1"
-	frame := binary.BigEndian.AppendUint32(nil, uint32(len(domain)))
-	frame = append(frame, domain...)
-	frame = binary.BigEndian.AppendUint32(frame, uint32(len(rawCommand)))
-	frame = append(frame, rawCommand...)
-	digest := sha256.Sum256(frame)
+	commandDigest := func() string {
+		rawCommand, _ := json.Marshal(command)
+		frame := binary.BigEndian.AppendUint32(nil, uint32(len(domain)))
+		frame = append(frame, domain...)
+		frame = binary.BigEndian.AppendUint32(frame, uint32(len(rawCommand)))
+		frame = append(frame, rawCommand...)
+		digest := sha256.Sum256(frame)
+		return hex.EncodeToString(digest[:])
+	}
 	s := map[string]string{"schemaVersion": "1", "hostAuthorityID": command["hostAuthorityID"], "authorityEpoch": command["authorityEpoch"],
 		"relayID": binding.RelayID, "relayGeneration": binding.Generation, "capacityRevision": "1", "policyDigest": command["policyDigest"],
 		"capacityHeadDigest": strings.Repeat("8", 64)}
-	c := map[string]any{"commandRevision": "1", "commandDigest": hex.EncodeToString(digest[:]), "command": command}
+	c := map[string]any{"commandRevision": "1", "commandDigest": commandDigest(), "command": command}
 	build := func() []byte {
-		raw, _ := json.Marshal(map[string]any{"f": map[string]string{"revision": "1", "operation": strings.Repeat("9", 64), "digest": strings.Repeat("f", 64)}, "s": s, "c": c})
+		raw, _ := json.Marshal(map[string]any{"f": map[string]string{"revision": "1", "operation": strings.Repeat("9", 64), "digest": strings.Repeat("4", 64)}, "s": s, "c": c})
 		return raw
 	}
 	if !validWindowsRelayCapacityObservation(build(), binding) {
 		t.Fatal("valid S/C observation denied")
 	}
+	command["hostAuthorityHead"] = strings.Repeat("f", 64)
+	c["commandDigest"] = commandDigest()
+	if validWindowsRelayCapacityObservation(build(), binding) {
+		t.Fatal("command with stale F digest accepted")
+	}
+	command["hostAuthorityHead"] = strings.Repeat("4", 64)
+	c["commandDigest"] = commandDigest()
 	s["policyDigest"] = strings.Repeat("0", 64)
 	if validWindowsRelayCapacityObservation(build(), binding) {
 		t.Fatal("divergent S/C accepted")

@@ -133,6 +133,11 @@ func validWindowsRelayCapacityObservation(raw []byte, binding windowsRelayWorker
 				return false
 			}
 		}
+		// The Server's F and S/C must describe one observed authority state.
+		// A well-formed C for an older or foreign F is not a current snapshot.
+		if command["hostAuthorityHead"] != f.Digest {
+			return false
+		}
 		if !validWindowsRelayCapacityDecimal(command["capacityRevision"]) {
 			return false
 		}
