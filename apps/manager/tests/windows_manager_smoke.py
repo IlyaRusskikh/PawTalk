@@ -53,7 +53,10 @@ bootstrap = None
 if scm:
     # SCM runs under different accounts; do not assume the runner workspace
     # grants LocalService access to its binaries/runtime.
-    bootstrap=root.with_name(root.name+'-bootstrap')
+    # Native cutover qualifies the same canonical protected install path that
+    # the production Host accepts. Refuse an existing installation outright.
+    bootstrap=(Path(os.environ['ProgramData'])/'PawTalk Server Manager'
+               if native_cutover_qa else root.with_name(root.name+'-bootstrap'))
     if bootstrap.exists():raise RuntimeError('Disposable bootstrap already exists')
     shutil.copytree(stage,bootstrap)
     if '--ear23-community-scm' in sys.argv or native_cutover_qa:
@@ -875,12 +878,26 @@ finally:
                 if control(action,target).returncode: clean = False
             except Exception: clean = False
     if scm and clean:
-        for target in roots+([bootstrap] if bootstrap else []):
+        for target in roots:
             if target.parent.resolve()!=Path(os.environ['ProgramData']).resolve() or not target.name.startswith('PawTalk-CI-'):
                 raise RuntimeError('Unsafe SCM test cleanup path')
             try:remove_owned_tree(target,Path(os.environ['ProgramData']),'PawTalk-CI-')
             except OSError as error:
                 cleanup_errors.append(f'{type(error).__name__}: {target.name}; operation={error.filename}; winerror={getattr(error,"winerror",None)}')
+        if bootstrap is not None:
+            try:
+                if native_cutover_qa:
+                    canonical=Path(os.environ['ProgramData'])/'PawTalk Server Manager'
+                    if (bootstrap!=canonical or not (bootstrap/'pawtalkctl.exe').is_file()
+                            or (bootstrap/'pawtalkctl.exe').read_bytes()!=(build_stage/'pawtalkctl.exe').read_bytes()):
+                        raise RuntimeError('Native QA install ownership could not be verified')
+                    remove_owned_tree(bootstrap,canonical.parent,'PawTalk Server Manager')
+                else:
+                    if bootstrap.parent.resolve()!=Path(os.environ['ProgramData']).resolve() or not bootstrap.name.startswith('PawTalk-CI-'):
+                        raise RuntimeError('Unsafe SCM test bootstrap path')
+                    remove_owned_tree(bootstrap,Path(os.environ['ProgramData']),'PawTalk-CI-')
+            except (OSError,ValueError,RuntimeError) as error:
+                cleanup_errors.append(f'{type(error).__name__}: {bootstrap.name}; native bootstrap cleanup')
     if not clean:
         cleanup_errors.append('service cleanup failed; test root retained')
     if cleanup_errors:
