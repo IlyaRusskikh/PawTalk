@@ -24,7 +24,7 @@ from threading import Event
 from time import monotonic
 from .config import atomic, lock, read_config, remove, save, validate, write_config
 from .release import (DIGEST, FLOOR_FILE, IMAGE, RELAY_DENY_POLICY_PROTOCOL, RELAY_PROVISIONED_FILE,
-                      _read_relay_file, _read_relay_record, has_relay_native_host_evidence, loads, read_relay_installation,
+                      _read_relay_file, _read_relay_record, has_relay_capacity_evidence, has_relay_native_host_evidence, loads, read_relay_installation,
                       read_relay_provisioning_marker, read_relay_recovery_floor, require_compatible_relay_server,
                       require_legacy_relay_authority, require_relay_recovery_artifact, semver, supports_protected_server)
 from .runtime import (RELAY_CAPACITY_FALLBACK_MARKER, RelayCapacityPrelaunchUnavailable,
@@ -720,6 +720,8 @@ class RelayRecoveryAuthority:
         # fence must separately exclude older Manager binaries.
         if WINDOWS and has_relay_native_host_evidence(self.directory):
             raise ValueError('Windows Relay floor requires native Host authority')
+        if WINDOWS and has_relay_capacity_evidence(self.directory):
+            raise ValueError('Windows Relay floor requires qualified Host capacity authority')
 
     def _save_floor(self, record):
         self._require_legacy_windows_floor_writer()

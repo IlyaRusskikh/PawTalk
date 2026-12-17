@@ -92,6 +92,19 @@ class RecoveryFloorTests(unittest.TestCase):
             self.assertEqual(recovery.community_start_mode(self.control, self.state, windows=True),
                              'community-only')
 
+    def test_windows_legacy_floor_writer_rejects_first_capacity_identity_or_schema_intent(self):
+        authority = controller.RelayRecoveryAuthority(self.control)
+        for name in ('pawtalk-host-identity', 'pawtalk-relay-capacity-schema'):
+            with self.subTest(name=name):
+                root = self.control.parent / name
+                root.mkdir()
+                try:
+                    with patch.object(controller, 'WINDOWS', True):
+                        with self.assertRaisesRegex(ValueError, 'qualified Host capacity authority'):
+                            authority._require_legacy_windows_floor_writer()
+                finally:
+                    root.rmdir()
+
     def test_partial_capacity_publication_fences_legacy_relay_but_allows_qualified_community(self):
         # These roots outlive different backup/reset scopes. Even one surviving
         # file is evidence of a policy transition, never a new-install signal.
