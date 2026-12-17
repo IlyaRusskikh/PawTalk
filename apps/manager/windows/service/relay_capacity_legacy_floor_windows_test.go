@@ -42,7 +42,7 @@ func TestWindowsRelayLegacyFloorSnapshotAgreesWithPythonReader(t *testing.T) {
 		t.Skip("Python Manager fixture runner is unavailable")
 	}
 	plan, expected, installed, floor, marker := testWindowsRelayLegacyFloorSnapshot(t)
-	if err := verifyWindowsRelayCapacityLegacyFloorSnapshot(plan, expected, installed, floor, marker); err != nil {
+	if err := verifyWindowsRelayCapacityLegacyFloorSnapshot(plan, expected, installed, floor, marker, ""); err != nil {
 		t.Fatal(err)
 	}
 	root := t.TempDir()
@@ -75,7 +75,7 @@ assert head['operation']==sys.argv[4] and head['digest']==sys.argv[5]
 
 func TestWindowsRelayLegacyFloorSnapshotMatchesPythonShapeAndRejectsChange(t *testing.T) {
 	plan, expected, installed, floor, marker := testWindowsRelayLegacyFloorSnapshot(t)
-	if err := verifyWindowsRelayCapacityLegacyFloorSnapshot(plan, expected, installed, floor, marker); err != nil {
+	if err := verifyWindowsRelayCapacityLegacyFloorSnapshot(plan, expected, installed, floor, marker, ""); err != nil {
 		t.Fatal(err)
 	}
 	for _, variant := range []struct {
@@ -94,7 +94,7 @@ func TestWindowsRelayLegacyFloorSnapshotMatchesPythonShapeAndRejectsChange(t *te
 	} {
 		t.Run(variant.name, func(t *testing.T) {
 			if err := verifyWindowsRelayCapacityLegacyFloorSnapshot(variant.plan, expected,
-				variant.installed, variant.floor, variant.marker); err == nil {
+				variant.installed, variant.floor, variant.marker, ""); err == nil {
 				t.Fatal("foreign or rolled-back legacy Host floor accepted")
 			}
 		})
@@ -103,7 +103,7 @@ func TestWindowsRelayLegacyFloorSnapshotMatchesPythonShapeAndRejectsChange(t *te
 	hash := sha256.Sum256(protocol3)
 	plan.floorSHA256 = hex.EncodeToString(hash[:])
 	if err := verifyWindowsRelayCapacityLegacyFloorSnapshot(plan, expected,
-		installed, protocol3, marker); !errors.Is(err, errWindowsRelayCapacityLegacyProtocol3) {
+		installed, protocol3, marker, ""); !errors.Is(err, errWindowsRelayCapacityLegacyPolicyProtocol) {
 		t.Fatalf("protocol 3 did not report explicit blocker: %v", err)
 	}
 }

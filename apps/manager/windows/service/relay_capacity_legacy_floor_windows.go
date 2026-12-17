@@ -13,7 +13,7 @@ import (
 )
 
 var errWindowsRelayCapacityLegacyFloor = errors.New("Windows Relay legacy F changed before operator intent")
-var errWindowsRelayCapacityLegacyProtocol3 = errors.New("UNSUPPORTED_PROTOCOL_3: Windows Relay deny-policy proof is not qualified for capacity activation")
+var errWindowsRelayCapacityLegacyPolicyProtocol = errors.New("Windows Relay deny-policy proof does not match the Host protocol")
 
 // The caller holds operation.lock. The installed plan was qualified by the
 // shipped Python Manager, including its exact artifact allowlist; both file
@@ -21,7 +21,7 @@ var errWindowsRelayCapacityLegacyProtocol3 = errors.New("UNSUPPORTED_PROTOCOL_3:
 // performs no Server or Python IPC while the lock is held.
 func verifyWindowsRelayCapacityLegacyFloorHeld(lease *windowsRelayHostOperationLease,
 	selectedRoot string, plan windowsRelayQualifiedInstalledPlan,
-	expected windowsRelaySchemaObservation) error {
+	expected windowsRelaySchemaObservation, policyDigest string) error {
 	if lease == nil || lease.file == 0 || !windowsRelayFloorMatchesSelectedRoot(lease.control, selectedRoot) ||
 		plan.native || plan.root != selectedRoot || !windowsRelayLaunchHex(plan.stateBinding, 64) ||
 		!windowsRelayLaunchHex(plan.floorSHA256, 64) || !windowsRelayLaunchHex(expected.operation, 64) ||
@@ -44,11 +44,18 @@ func verifyWindowsRelayCapacityLegacyFloorHeld(lease *windowsRelayHostOperationL
 	if err != nil {
 		return errWindowsRelayCapacityLegacyFloor
 	}
-	return verifyWindowsRelayCapacityLegacyFloorSnapshot(plan, expected, installed, floor, marker)
+	if err := verifyWindowsRelayCapacityLegacyFloorSnapshot(plan, expected, installed, floor, marker, policyDigest); err != nil {
+		return err
+	}
+	if policyDigest != "" {
+		return verifyWindowsRelayCapacityDenyPolicyHeld(lease, plan.binding.Project,
+			plan.binding.RelayID, plan.binding.Generation, expected, policyDigest)
+	}
+	return nil
 }
 
 func verifyWindowsRelayCapacityLegacyFloorSnapshot(plan windowsRelayQualifiedInstalledPlan,
-	expected windowsRelaySchemaObservation, installed, floor, marker []byte) error {
+	expected windowsRelaySchemaObservation, installed, floor, marker []byte, policyDigest string) error {
 	installedHash := sha256.Sum256(installed)
 	if hex.EncodeToString(installedHash[:]) != plan.stateBinding || rejectDuplicateJSON(installed) != nil {
 		return errWindowsRelayCapacityLegacyFloor
@@ -87,8 +94,9 @@ func verifyWindowsRelayCapacityLegacyFloorSnapshot(plan windowsRelayQualifiedIns
 	if json.Unmarshal(fields["minimumProtocol"], &minimum) != nil || minimum == 0 {
 		return errWindowsRelayCapacityLegacyFloor
 	}
-	if minimum >= 3 {
-		return errWindowsRelayCapacityLegacyProtocol3
+	if minimum > 3 || (minimum == 3 && !windowsRelayLaunchHex(policyDigest, 64)) ||
+		(minimum < 3 && policyDigest != "") {
+		return errWindowsRelayCapacityLegacyPolicyProtocol
 	}
 	authority, err := windowsRelayPlanJSONObject(fields["authority"])
 	if err != nil || len(authority) != 4 || !bytes.Equal(authority["pending"], []byte("null")) ||

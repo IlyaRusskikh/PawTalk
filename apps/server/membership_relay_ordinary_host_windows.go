@@ -102,6 +102,63 @@ func (session *relayWindowsOrdinaryAuthoritySession) observe(ctx context.Context
 	return session.exchange(ctx, "observe", request)
 }
 
+func (session *relayWindowsOrdinaryAuthoritySession) exchangeDenyPolicy(ctx context.Context, request []byte) ([]byte, error) {
+	if session == nil || session.client == nil || session.secret == [32]byte{} {
+		return nil, errRelayDenyPolicyWire
+	}
+	return session.client.exchangeFrame(ctx, request)
+}
+
+// V2 observation identifies the established authority protocol. A Host that
+// refuses it must return a fresh authenticated v3 capability matching the
+// current SQL policy digest. Neither path opens DM or grants a Relay owner.
+func (session *relayWindowsOrdinaryAuthoritySession) verifyOrdinaryAuthority(ctx context.Context,
+	store *membershipStore) (bool, error) {
+	if session == nil || store == nil {
+		return false, errRelayHostObservationDenied
+	}
+	if err := verifyRelayStartupAuthority(ctx, store, session.binding, session.secret,
+		time.Now, session.observe); err == nil {
+		return false, nil
+	}
+	if err := session.verifyOrdinaryDenyPolicy(ctx, store); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func (session *relayWindowsOrdinaryAuthoritySession) verifyOrdinaryDenyPolicy(ctx context.Context,
+	store *membershipStore) error {
+	if session == nil || store == nil || session.secret == [32]byte{} || !session.binding.valid() {
+		return errRelayDenyPolicyWire
+	}
+	authority := startupRelayAuthority(store, session.binding)
+	head, err := authority.readStartupHead(ctx)
+	if err != nil {
+		return err
+	}
+	capability, err := queryRelayDenyPolicyCapability(ctx, session.binding, head, session.secret,
+		time.Now, session.exchangeDenyPolicy)
+	if err != nil || !capability.Available {
+		return errRelayDenyPolicyWire
+	}
+	tx, err := store.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	current, err := authority.current(ctx, tx)
+	if err != nil || current != head {
+		return errRelayDenyPolicyWire
+	}
+	_, digest, err := readRelayDenyPolicyRows(ctx, tx, authority.maxRows)
+	if err != nil || digest != capability.PolicyDigest ||
+		!capability.observation.matches(session.binding, authority.scope, current, time.Now()) {
+		return errRelayDenyPolicyWire
+	}
+	return tx.Commit()
+}
+
 const relayWindowsCapacityObservationDomain = "pawtalk/windows/ordinary-capacity-observation/v1\x00"
 
 func relayWindowsCapacityObservationMAC(secret [32]byte, nonce string, observation []byte) string {
@@ -258,8 +315,8 @@ func startWindowsOrdinaryRelayAuthorityObservation(ctx context.Context, store *m
 			session, err := openRelayWindowsOrdinaryAuthoritySession(checkCtx, root)
 			verified := false
 			if err == nil {
-				err = verifyRelayStartupAuthority(checkCtx, store, session.binding, session.secret,
-					time.Now, session.observe)
+				var protocol3 bool
+				protocol3, err = session.verifyOrdinaryAuthority(checkCtx, store)
 				if err == nil {
 					err = session.observeCapacity(checkCtx, store)
 				}
@@ -286,6 +343,12 @@ func startWindowsOrdinaryRelayAuthorityObservation(ctx context.Context, store *m
 							// furnishing fresh signed F+ABSENT observations after an
 							// operator action; idle itself carries no authority.
 							if checkCtx.Err() == nil {
+								if protocol3 {
+									err = session.verifyOrdinaryDenyPolicy(checkCtx, store)
+									if err != nil {
+										break
+									}
+								}
 								err = session.observeCapacity(checkCtx, store)
 								if err != nil {
 									break

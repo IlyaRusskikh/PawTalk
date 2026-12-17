@@ -158,6 +158,9 @@ func handleWindowsRelayNativeCommunityCall(ctx context.Context, session *windows
 	if session == nil {
 		return nil, errWindowsRelayCommunityCommandsUnavailable
 	}
+	if windowsRelayIsDenyCapability(request) {
+		return session.nativeDenyPolicyCapability(ctx, request, live, root)
+	}
 	if bytes.Equal(request, []byte(`{"operation":"schema-challenge"}`)) ||
 		bytes.Contains(request, []byte(`"SCHEMA_PREPARE"`)) ||
 		bytes.Contains(request, []byte(`"SCHEMA_CONFIRM"`)) {
