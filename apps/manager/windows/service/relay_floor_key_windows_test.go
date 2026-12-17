@@ -119,7 +119,7 @@ func TestWindowsRelayLifecycleRequiresHeldLiveFenceAndExactF(t *testing.T) {
 		Successor: relayfloor.Head{Revision: 2, Operation: strings.Repeat("e", 64), Digest: strings.Repeat("f", 64)}}
 	operation := "abcdef0123456789abcdef0123456789"
 	denied := func() (func(), error) { return nil, errWindowsRelayFloorAtomic }
-	if err := dir.applyHostLifecycleHeld(filepath.Dir(filepath.Dir(filepath.Dir(dir.path))), operation,
+	if err := dir.applyHostLifecycleHeld(nil, filepath.Dir(filepath.Dir(filepath.Dir(dir.path))), operation,
 		command, sha256.Sum256(before), denied); err == nil {
 		t.Fatal("accepted absent live lifecycle fence")
 	}

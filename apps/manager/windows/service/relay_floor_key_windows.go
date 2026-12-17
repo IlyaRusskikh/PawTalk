@@ -155,34 +155,27 @@ func (dir *windowsRelayFloorDirectory) readHostVerifiedSnapshot(selectedRoot str
 	return dir.readVerifiedSnapshot(key)
 }
 
-func (dir *windowsRelayFloorDirectory) promoteHostProtocol(selectedRoot, project, operation string, target int) error {
-	key, err := readWindowsRelayFloorHostKey(dir, selectedRoot)
-	if err != nil {
-		return err
-	}
-	defer clear(key[:])
-	return dir.promoteProtocol(project, operation, target, key)
-}
-
-func (dir *windowsRelayFloorDirectory) applyHostLifecycle(selectedRoot, operation string, command relayfloor.Command) error {
-	key, err := readWindowsRelayFloorHostKey(dir, selectedRoot)
-	if err != nil {
-		return err
-	}
-	defer clear(key[:])
-	return dir.applyLifecycle(operation, command, key)
-}
-
 // applyHostLifecycleHeld binds a native F transition to a caller-held live
 // lifecycle fence. The fence must cover the whole verified read and durable
 // transition; a failed acquisition cannot mutate F. This is an internal Host
 // primitive, not an operator command or a source of Relay authorization.
-func (dir *windowsRelayFloorDirectory) applyHostLifecycleHeld(selectedRoot, operation string,
+func (dir *windowsRelayFloorDirectory) applyHostLifecycleHeld(lease *windowsRelayHostOperationLease,
+	selectedRoot, operation string,
 	command relayfloor.Command, expectedRawHash [32]byte,
 	holdLive func() (func(), error)) error {
+	if dir == nil || lease == nil || lease.file == 0 || !strings.EqualFold(lease.control, dir.path) {
+		return errWindowsRelayFloorAtomic
+	}
 	return dir.applyLifecycleHeldWithAccess(operation, command, expectedRawHash, holdLive,
 		func() (windowsRelayFloorSnapshot, error) { return dir.readHostVerifiedSnapshot(selectedRoot) },
-		func() error { return dir.applyHostLifecycle(selectedRoot, operation, command) })
+		func() error {
+			key, err := readWindowsRelayFloorHostKey(dir, selectedRoot)
+			if err != nil {
+				return err
+			}
+			defer clear(key[:])
+			return dir.applyLifecycle(operation, command, key)
+		})
 }
 
 // Keep the fence and exact-F checks identical for the installed LocalSystem
