@@ -217,35 +217,47 @@ def _write_windows_plan(outgoing, response):
 
 
 def _inspect_plan(incoming, outgoing):
-    root, request = _read_windows_plan_request(incoming, terminal=True, observation=True)
-    controller = Controller(root)
-    with lock(controller.relay_recovery.lock_file, timeout=5):
-        if _read_relay_record(controller.journal, 256 * 1024, 'Windows Manager transaction') is not None:
-            raise ValueError('Complete the Windows Manager transaction before qualifying Relay')
-        native = has_relay_native_host_evidence(controller.directory)
-        if native:
-            if request['schema'] != _OBSERVATION_PLAN_SCHEMA:
-                raise ValueError('Native Host authority requires observation plan v2')
-            if controller._read_relay_reset_operation() is not None:
-                raise ValueError('Complete the pending Relay generation reset before inspection')
-            state = read_relay_installation(controller.directory)
-            floor = read_relay_recovery_floor(controller.directory)
-            if (not isinstance(state, dict) or floor is None or floor['schema'] != 2
-                    or floor['project'] != state.get('project')):
-                raise ValueError('Native Host authority does not match the installation')
-            require_relay_recovery_artifact(floor, state, windows=True)
-            authority = floor['authority']
-            if authority.get('pending') is not None or authority.get('quarantined') or authority.get('reset'):
-                raise ValueError('Native Host authority is not clean')
-        else:
-            state, authority = controller._qualified_relay_authority_locked(legacy_launch=True)
-        response = _windows_installed_plan_locked(controller, request, state, authority)
-        if request['schema'] == _OBSERVATION_PLAN_SCHEMA:
-            raw = _read_relay_file(controller.directory / FLOOR_FILE, 4096, 'Relay recovery floor')
-            if raw is None:
-                raise ValueError('Relay recovery floor disappeared during inspection')
-            response.update(authorityMode='native' if native else 'legacy', floorSHA256=hashlib.sha256(raw).hexdigest())
-        _write_windows_plan(outgoing, response)
+    # Only a fixed stage reaches the parent. Never expose the protected floor,
+    # installation paths, credentials or exception text on this pipe.
+    stage = 'REQUEST'
+    try:
+        root, request = _read_windows_plan_request(incoming, terminal=True, observation=True)
+        stage = 'LOCK'
+        controller = Controller(root)
+        with lock(controller.relay_recovery.lock_file, timeout=5):
+            stage = 'AUTHORITY'
+            if _read_relay_record(controller.journal, 256 * 1024, 'Windows Manager transaction') is not None:
+                raise ValueError('Complete the Windows Manager transaction before qualifying Relay')
+            native = has_relay_native_host_evidence(controller.directory)
+            if native:
+                if request['schema'] != _OBSERVATION_PLAN_SCHEMA:
+                    raise ValueError('Native Host authority requires observation plan v2')
+                if controller._read_relay_reset_operation() is not None:
+                    raise ValueError('Complete the pending Relay generation reset before inspection')
+                state = read_relay_installation(controller.directory)
+                floor = read_relay_recovery_floor(controller.directory)
+                if (not isinstance(state, dict) or floor is None or floor['schema'] != 2
+                        or floor['project'] != state.get('project')):
+                    raise ValueError('Native Host authority does not match the installation')
+                require_relay_recovery_artifact(floor, state, windows=True)
+                authority = floor['authority']
+                if authority.get('pending') is not None or authority.get('quarantined') or authority.get('reset'):
+                    raise ValueError('Native Host authority is not clean')
+            else:
+                state, authority = controller._qualified_relay_authority_locked(legacy_launch=True)
+            stage = 'FILES'
+            response = _windows_installed_plan_locked(controller, request, state, authority)
+            if request['schema'] == _OBSERVATION_PLAN_SCHEMA:
+                stage = 'FLOOR'
+                raw = _read_relay_file(controller.directory / FLOOR_FILE, 4096, 'Relay recovery floor')
+                if raw is None:
+                    raise ValueError('Relay recovery floor disappeared during inspection')
+                response.update(authorityMode='native' if native else 'legacy', floorSHA256=hashlib.sha256(raw).hexdigest())
+            stage = 'RESPONSE'
+            _write_windows_plan(outgoing, response)
+    except (OSError, KeyError, RuntimeError, TypeError, ValueError, RecursionError):
+        sys.stderr.write('PAWTALK_RELAY_PLAN_STAGE=' + stage + '\n')
+        raise
 
 
 def _inspect_reset_plan(root_arg, fence, incoming, outgoing):

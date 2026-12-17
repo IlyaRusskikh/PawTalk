@@ -24,6 +24,23 @@ const windowsRelayObservationPlanSchema = "pawtalk-windows-relay-plan-v2"
 
 var errWindowsRelayInstalledPlan = errors.New("qualified Windows Relay installed plan was rejected")
 
+type windowsRelayPlanWorkerStage string
+
+func (stage windowsRelayPlanWorkerStage) Error() string {
+	return "Windows Relay plan worker: " + string(stage)
+}
+
+type windowsRelayPlanStderr struct{ data bytes.Buffer }
+
+func (output *windowsRelayPlanStderr) Write(data []byte) (int, error) {
+	const limit = 128
+	remaining := limit - output.data.Len()
+	if remaining > 0 {
+		_, _ = output.data.Write(data[:min(len(data), remaining)])
+	}
+	return len(data), nil
+}
+
 type windowsRelayInstalledPlanRequest struct {
 	Schema    string `json:"schema"`
 	Nonce     string `json:"nonce"`
@@ -79,6 +96,25 @@ func (owner *windowsRelayResidentOwner) inspectInstalledPlanWithStage(ctx contex
 	mark(19)
 	snapshot, err := inspectWindowsRelayPlanWorker(limit, base(), request)
 	if err != nil {
+		var workerStage windowsRelayPlanWorkerStage
+		if errors.As(err, &workerStage) {
+			switch workerStage {
+			case "REQUEST":
+				mark(23)
+			case "LOCK":
+				mark(24)
+			case "AUTHORITY":
+				mark(25)
+			case "FILES":
+				mark(26)
+			case "FLOOR":
+				mark(27)
+			case "RESPONSE":
+				mark(28)
+			}
+		} else if errors.Is(limit.Err(), context.DeadlineExceeded) {
+			mark(22)
+		}
 		return denied, err
 	}
 	mark(20)
@@ -190,10 +226,19 @@ func exchangeWindowsRelayInstalledPlan(command *exec.Cmd, request windowsRelayIn
 		return denied, err
 	}
 	var output windowsRelayPlanOutput
+	var stderr windowsRelayPlanStderr
 	command.Stdin = &input
 	command.Stdout = &output
+	command.Stderr = &stderr
 	command.WaitDelay = time.Second
 	if err := command.Run(); err != nil {
+		if message := strings.TrimSpace(stderr.data.String()); strings.HasPrefix(message, "PAWTALK_RELAY_PLAN_STAGE=") {
+			stage := windowsRelayPlanWorkerStage(strings.TrimPrefix(message, "PAWTALK_RELAY_PLAN_STAGE="))
+			switch stage {
+			case "REQUEST", "LOCK", "AUTHORITY", "FILES", "FLOOR", "RESPONSE":
+				return denied, errors.Join(errWindowsRelayInstalledPlan, err, stage)
+			}
+		}
 		return denied, errors.Join(errWindowsRelayInstalledPlan, err)
 	}
 	response, err := readWindowsRelayWorkerFrame(&output.data)

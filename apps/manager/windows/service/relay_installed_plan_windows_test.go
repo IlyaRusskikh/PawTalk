@@ -178,6 +178,12 @@ func TestWindowsRelayInstalledPlanWorkerFixture(t *testing.T) {
 	}
 	response := fixtureWindowsRelayInstalledPlanFields(request)
 	switch os.Args[3] {
+	case "stage-authority":
+		_, _ = os.Stderr.WriteString("PAWTALK_RELAY_PLAN_STAGE=AUTHORITY\n")
+		os.Exit(1)
+	case "stage-noise":
+		_, _ = os.Stderr.WriteString("PAWTALK_RELAY_PLAN_STAGE=AUTHORITY secret=must-not-surface\n")
+		os.Exit(1)
 	case "wrong-challenge":
 		response["nonce"] = request.RuntimeID
 	case "over-limit":
@@ -198,7 +204,7 @@ func TestWindowsRelayInstalledPlanUsesOneBoundedWorkerReply(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, behavior := range []string{"ok", "wrong-challenge", "over-limit", "surplus"} {
+	for _, behavior := range []string{"ok", "wrong-challenge", "over-limit", "surplus", "stage-authority", "stage-noise"} {
 		t.Run(behavior, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
 			defer cancel()
@@ -210,6 +216,16 @@ func TestWindowsRelayInstalledPlanUsesOneBoundedWorkerReply(t *testing.T) {
 				}
 			} else if !errors.Is(err, errWindowsRelayInstalledPlan) {
 				t.Fatalf("unsafe fixture reply accepted: %v", err)
+			} else if behavior == "stage-authority" {
+				var stage windowsRelayPlanWorkerStage
+				if !errors.As(err, &stage) || stage != "AUTHORITY" {
+					t.Fatalf("fixed worker stage was lost: %v", err)
+				}
+			} else if behavior == "stage-noise" {
+				var stage windowsRelayPlanWorkerStage
+				if errors.As(err, &stage) || strings.Contains(err.Error(), "secret") {
+					t.Fatalf("unsafe worker diagnostic escaped: %v", err)
+				}
 			}
 		})
 	}
