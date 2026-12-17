@@ -66,9 +66,9 @@ func (session *relayWindowsOrdinaryAuthoritySession) close() {
 	}
 }
 
-// The same pinned SCM process and protected Host discovery carry the existing
-// signed authority contract. This is observation only: the installed launch
-// still has no qualified policy, storage lease or first Host-witnessed S/C.
+// The same pinned SCM service and protected Host discovery carry the existing
+// signed authority contract. An explicit one-use operator genesis can install
+// F before observation; this does not create S/C or qualify a Relay owner.
 func openRelayWindowsOrdinaryAuthoritySession(ctx context.Context, root string) (*relayWindowsOrdinaryAuthoritySession, error) {
 	client, err := openRelayWindowsCapacityClient(root)
 	if err != nil {
@@ -100,6 +100,16 @@ func openRelayWindowsOrdinaryAuthoritySession(ctx context.Context, root string) 
 
 func (session *relayWindowsOrdinaryAuthoritySession) observe(ctx context.Context, request relayHostObservationRequest) (relayHostObservationResponse, error) {
 	return session.exchange(ctx, "observe", request)
+}
+
+func (session *relayWindowsOrdinaryAuthoritySession) initializeGenesis(ctx context.Context, store *membershipStore) error {
+	if session == nil || session.genesis == "" {
+		return nil
+	}
+	return verifyOrInitializeRelayStartup(ctx, store, session.binding, session.genesis, session.secret,
+		time.Now, session.observe, func(ctx context.Context, request relayHostObservationRequest) (relayHostObservationResponse, error) {
+			return session.exchange(ctx, "genesis", request)
+		})
 }
 
 func (session *relayWindowsOrdinaryAuthoritySession) exchangeDenyPolicy(ctx context.Context, request []byte) ([]byte, error) {
@@ -319,8 +329,12 @@ func startWindowsOrdinaryRelayAuthorityObservation(ctx context.Context, store *m
 			pending := "CAPACITY_BOOTSTRAP_UNVERIFIED"
 			if err == nil {
 				var protocol3 bool
-				pending = "CAPACITY_AUTHORITY_UNVERIFIED"
-				protocol3, err = session.verifyOrdinaryAuthority(checkCtx, store)
+				pending = "CAPACITY_GENESIS_UNVERIFIED"
+				err = session.initializeGenesis(checkCtx, store)
+				if err == nil {
+					pending = "CAPACITY_AUTHORITY_UNVERIFIED"
+					protocol3, err = session.verifyOrdinaryAuthority(checkCtx, store)
+				}
 				if err == nil {
 					pending = "CAPACITY_OBSERVATION_UNVERIFIED"
 					err = session.observeCapacity(checkCtx, store)

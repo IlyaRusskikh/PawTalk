@@ -104,7 +104,7 @@ func publishDesktopStatus(root string, input io.Reader) error {
 		return closeErr
 	}
 	name := "status-" + strings.TrimPrefix(serverTrayClass(root), "PawTalk.Server.Tray.") + ".json"
-	return replaceDesktopStatus(file.Name(), filepath.Join(base(), name), 5*time.Second)
+	return replaceDesktopStatus(file.Name(), filepath.Join(base(), name), 30*time.Second)
 }
 
 func replaceDesktopStatus(source, destination string, timeout time.Duration) error {
