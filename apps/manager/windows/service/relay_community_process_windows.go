@@ -4,6 +4,7 @@ import (
 	"errors"
 	"path/filepath"
 	"strings"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -145,6 +146,24 @@ func windowsRelayCommunityJobPIDs(job windows.Handle) ([]uint32, error) {
 // Select only a grandchild of the authenticated SCM wrapper in its exact Job.
 // The raw image selector is kept private to this proof primitive and its tests.
 func pinWindowsRelayCommunityProcessForImage(previous *windowsRelayObservedPreviousJob, expectedImage string) (_ *windowsRelayCommunityProcess, result error) {
+	// Job membership and the process tree are separate Windows snapshots. A
+	// newly launched grandchild can be visible in one before the other. Admit
+	// only after a complete proof from one attempt; transient observations may
+	// be retried for a bounded interval without relaxing any predicate.
+	deadline := time.Now().Add(250 * time.Millisecond)
+	for {
+		pinned, err := pinWindowsRelayCommunityProcessForImageOnce(previous, expectedImage)
+		if err == nil {
+			return pinned, nil
+		}
+		if time.Now().After(deadline) {
+			return nil, err
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func pinWindowsRelayCommunityProcessForImageOnce(previous *windowsRelayObservedPreviousJob, expectedImage string) (_ *windowsRelayCommunityProcess, result error) {
 	if previous == nil || previous.wrapper == 0 || previous.job == 0 || previous.wrapperPID == 0 ||
 		!filepath.IsAbs(expectedImage) || !windowsRelayProcessAlive(previous.wrapper) {
 		return nil, errWindowsRelayCommunityProcess

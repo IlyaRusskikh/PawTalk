@@ -163,6 +163,28 @@ func TestWindowsRelayCommunityHostPipeExactGrandchild(t *testing.T) {
 	previous := &windowsRelayObservedPreviousJob{root: root, wrapperPID: windows.GetCurrentProcessId(), wrapper: wrapper, job: job}
 	pinned, err := pinWindowsRelayCommunityProcessForImage(previous, executable())
 	if err != nil {
+		pids, jobErr := windowsRelayCommunityJobPIDs(job)
+		t.Logf("pinning fixture job members: pids=%v queryErr=%v wrapperPID=%d", pids, jobErr, previous.wrapperPID)
+		if snapshot, snapshotErr := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0); snapshotErr == nil {
+			entry := windows.ProcessEntry32{Size: uint32(unsafe.Sizeof(windows.ProcessEntry32{}))}
+			for scanErr := windows.Process32First(snapshot, &entry); scanErr == nil; scanErr = windows.Process32Next(snapshot, &entry) {
+				for _, pid := range pids {
+					if entry.ProcessID == pid {
+						process, openErr := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION|windows.SYNCHRONIZE, false, pid)
+						if openErr == nil {
+							t.Logf("pinning fixture member: pid=%d parent=%d alive=%t inJob=%t imageMatches=%t", pid, entry.ParentProcessID,
+								windowsRelayProcessAlive(process), windowsRelayProcessInJob(process, job), windowsRelayMatchesImage(process, executable()))
+							_ = windows.CloseHandle(process)
+						} else {
+							t.Logf("pinning fixture member: pid=%d parent=%d openErr=%v", pid, entry.ParentProcessID, openErr)
+						}
+					}
+				}
+			}
+			_ = windows.CloseHandle(snapshot)
+		} else {
+			t.Logf("pinning fixture process snapshot failed: %v", snapshotErr)
+		}
 		t.Fatal(err)
 	}
 	defer pinned.close()

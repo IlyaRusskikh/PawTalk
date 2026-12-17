@@ -56,10 +56,10 @@ func validWindowsRelayCapacityObservation(raw []byte, binding windowsRelayWorker
 		return false
 	}
 	fields, err := windowsRelayPlanJSONObject(raw)
-	if err != nil || len(fields) != 3 {
+	if err != nil || len(fields) != 5 || string(fields["wireVersion"]) != `"2"` {
 		return false
 	}
-	for _, key := range []string{"f", "s", "c"} {
+	for _, key := range []string{"wireVersion", "f", "schema", "s", "c"} {
 		if len(fields[key]) == 0 {
 			return false
 		}
@@ -79,6 +79,9 @@ func validWindowsRelayCapacityObservation(raw []byte, binding windowsRelayWorker
 		return false
 	}
 	if !sMissing {
+		if string(fields["schema"]) != `"POPULATED"` {
+			return false
+		}
 		sFields, sErr := windowsRelayPlanJSONObject(fields["s"])
 		cFields, cErr := windowsRelayPlanJSONObject(fields["c"])
 		if sErr != nil || cErr != nil || len(sFields) != 8 || len(cFields) != 3 {
@@ -150,6 +153,9 @@ func validWindowsRelayCapacityObservation(raw []byte, binding windowsRelayWorker
 		if highWater.CommandDigest != hex.EncodeToString(digest[:]) {
 			return false
 		}
+	}
+	if sMissing && string(fields["schema"]) != `"ABSENT"` && string(fields["schema"]) != `"EMPTY"` {
+		return false
 	}
 	return true
 }

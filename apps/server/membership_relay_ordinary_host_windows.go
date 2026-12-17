@@ -130,12 +130,12 @@ func readRelayWindowsCapacityObservation(ctx context.Context, store *membershipS
 	if err != nil || !f.valid() {
 		return nil, errRelayHostObservationDenied
 	}
-	stored, exists, err := readRelayCapacityProjectionTx(ctx, tx)
+	schema, stored, err := readRelayCapacitySchemaSnapshotTx(ctx, tx)
 	if err != nil {
 		return nil, errRelayHostObservationDenied
 	}
 	var s, c any
-	if exists {
+	if schema == relayCapacitySchemaPopulated {
 		projection, err := decodeRelayCapacityProjection(stored.projection)
 		command, commandErr := decodeRelayCapacityCommand(stored.command)
 		if err != nil || commandErr != nil || command.digest != stored.digest || command.revision != stored.revision ||
@@ -150,11 +150,13 @@ func readRelayWindowsCapacityObservation(ctx context.Context, store *membershipS
 		return nil, errRelayHostObservationDenied
 	}
 	observation, err := json.Marshal(struct {
-		F any `json:"f"`
-		S any `json:"s"`
-		C any `json:"c"`
+		WireVersion string                   `json:"wireVersion"`
+		F           any                      `json:"f"`
+		Schema      relayCapacitySchemaState `json:"schema"`
+		S           any                      `json:"s"`
+		C           any                      `json:"c"`
 	}{
-		map[string]any{"revision": strconv.FormatInt(f.Revision, 10), "operation": f.Operation, "digest": f.Digest}, s, c})
+		"2", map[string]any{"revision": strconv.FormatInt(f.Revision, 10), "operation": f.Operation, "digest": f.Digest}, schema, s, c})
 	if err != nil || len(observation) > relayWindowsFrameLimit-512 {
 		return nil, errRelayHostObservationDenied
 	}

@@ -95,11 +95,28 @@ func TestWindowsRelayCapacityObservationValidatesSCCommandLink(t *testing.T) {
 		"capacityHeadDigest": strings.Repeat("8", 64)}
 	c := map[string]any{"commandRevision": "1", "commandDigest": commandDigest(), "command": command}
 	build := func() []byte {
-		raw, _ := json.Marshal(map[string]any{"f": map[string]string{"revision": "1", "operation": strings.Repeat("9", 64), "digest": strings.Repeat("4", 64)}, "s": s, "c": c})
+		raw, _ := json.Marshal(map[string]any{"wireVersion": "2", "f": map[string]string{"revision": "1", "operation": strings.Repeat("9", 64), "digest": strings.Repeat("4", 64)}, "schema": "POPULATED", "s": s, "c": c})
 		return raw
 	}
 	if !validWindowsRelayCapacityObservation(build(), binding) {
 		t.Fatal("valid S/C observation denied")
+	}
+	if validWindowsRelayCapacityObservation([]byte(strings.Replace(string(build()), `"wireVersion":"2"`, `"wireVersion":"1"`, 1)), binding) {
+		t.Fatal("obsolete observation version accepted")
+	}
+	for _, schema := range []string{"ABSENT", "EMPTY"} {
+		empty, _ := json.Marshal(map[string]any{"wireVersion": "2", "f": map[string]string{
+			"revision": "1", "operation": strings.Repeat("9", 64), "digest": strings.Repeat("4", 64)},
+			"schema": schema, "s": nil, "c": nil})
+		if !validWindowsRelayCapacityObservation(empty, binding) {
+			t.Fatalf("valid %s schema observation denied", schema)
+		}
+	}
+	for _, schema := range []string{"ABSENT", "EMPTY"} {
+		candidate := strings.Replace(string(build()), `"schema":"POPULATED"`, `"schema":"`+schema+`"`, 1)
+		if validWindowsRelayCapacityObservation([]byte(candidate), binding) {
+			t.Fatal("populated S/C accepted with empty schema state")
+		}
 	}
 	command["hostAuthorityHead"] = strings.Repeat("f", 64)
 	c["commandDigest"] = commandDigest()
@@ -121,9 +138,12 @@ func TestWindowsRelayCapacityObservationValidatesSCCommandLink(t *testing.T) {
 
 func TestWindowsRelayCapacityObservationMACMatchesServerVector(t *testing.T) {
 	var key [32]byte
-	for i := range key { key[i] = byte(i) }
-	if got := windowsRelayCapacityObservationMAC(key, strings.Repeat("ab",32), []byte("test"));
-		got != "f09dbbe91d1d49f934f9726dc8609ac7f5388b61c5ed1a4b4ed636ac00b5e301" { t.Fatalf("wire MAC %s",got) }
+	for i := range key {
+		key[i] = byte(i)
+	}
+	if got := windowsRelayCapacityObservationMAC(key, strings.Repeat("ab", 32), []byte("test")); got != "f09dbbe91d1d49f934f9726dc8609ac7f5388b61c5ed1a4b4ed636ac00b5e301" {
+		t.Fatalf("wire MAC %s", got)
+	}
 }
 
 func TestWindowsRelayCommunityCapacityObservationChallengeIsOneUse(t *testing.T) {
@@ -150,7 +170,7 @@ func TestWindowsRelayCommunityCapacityObservationChallengeIsOneUse(t *testing.T)
 	if err != nil || json.Unmarshal(challenge, &ticket) != nil || ticket.RuntimeID != runtimeID || !windowsRelayLaunchHex(ticket.Nonce, 64) {
 		t.Fatal("no exact challenge")
 	}
-	observation := []byte(`{"f":{"revision":"1","operation":"` + strings.Repeat("e", 64) + `","digest":"` + strings.Repeat("f", 64) + `"},"s":null,"c":null}`)
+	observation := []byte(`{"wireVersion":"2","f":{"revision":"1","operation":"` + strings.Repeat("e", 64) + `","digest":"` + strings.Repeat("f", 64) + `"},"schema":"ABSENT","s":null,"c":null}`)
 	frame := windowsRelayCapacityObservationFrame{Operation: "capacity-observe", Nonce: ticket.Nonce, Observation: observation, MAC: windowsRelayCapacityObservationMAC(session.secret, ticket.Nonce, observation)}
 	request, _ := json.Marshal(frame)
 	if reply, err := session.handle(t.Context(), request, func() bool { return true }); err != nil || !bytes.Contains(reply, []byte("capacity-observed")) {

@@ -66,30 +66,40 @@ func (s *membershipStore) readRelayCapacitySchemaStateWithFullF(ctx context.Cont
 	if err != nil || !f.valid() {
 		return relayHostAuthorityHead{}, "", errRelayCapacityProjection
 	}
-	var schemaType, schemaSQL string
-	err = tx.QueryRowContext(ctx, `SELECT type,sql FROM main.sqlite_schema WHERE name='relay_capacity_projection'`).Scan(&schemaType, &schemaSQL)
-	state := relayCapacitySchemaAbsent
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return relayHostAuthorityHead{}, "", errors.Join(errRelayCapacityProjection, err)
-	}
-	if err == nil {
-		// SQLite omits the main. qualifier when storing CREATE TABLE text.
-		if schemaType != "table" || schemaSQL != strings.Replace(relayCapacityProjectionSchema, "main.", "", 1) {
-			return relayHostAuthorityHead{}, "", errRelayCapacityProjection
-		}
-		_, populated, readErr := readRelayCapacityProjectionTx(ctx, tx)
-		if readErr != nil {
-			return relayHostAuthorityHead{}, "", readErr
-		}
-		state = relayCapacitySchemaEmpty
-		if populated {
-			state = relayCapacitySchemaPopulated
-		}
+	state, _, err := readRelayCapacitySchemaSnapshotTx(ctx, tx)
+	if err != nil {
+		return relayHostAuthorityHead{}, "", err
 	}
 	if err := tx.Commit(); err != nil {
 		return relayHostAuthorityHead{}, "", errors.Join(errRelayCapacityProjection, err)
 	}
 	return f, state, nil
+}
+
+// The table shape, row and current F must be observed in the caller's single
+// read transaction. An absent table is distinct from an empty qualified one.
+func readRelayCapacitySchemaSnapshotTx(ctx context.Context, tx *sql.Tx) (relayCapacitySchemaState,
+	relayCapacityStoredProjection, error) {
+	var schemaType, schemaSQL string
+	err := tx.QueryRowContext(ctx, `SELECT type,sql FROM main.sqlite_schema WHERE name='relay_capacity_projection'`).Scan(&schemaType, &schemaSQL)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return "", relayCapacityStoredProjection{}, errors.Join(errRelayCapacityProjection, err)
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		return relayCapacitySchemaAbsent, relayCapacityStoredProjection{}, nil
+	}
+	// SQLite omits the main. qualifier when storing CREATE TABLE text.
+	if schemaType != "table" || schemaSQL != strings.Replace(relayCapacityProjectionSchema, "main.", "", 1) {
+		return "", relayCapacityStoredProjection{}, errRelayCapacityProjection
+	}
+	stored, populated, err := readRelayCapacityProjectionTx(ctx, tx)
+	if err != nil {
+		return "", relayCapacityStoredProjection{}, err
+	}
+	if populated {
+		return relayCapacitySchemaPopulated, stored, nil
+	}
+	return relayCapacitySchemaEmpty, relayCapacityStoredProjection{}, nil
 }
 
 func relayCapacityProjectionSQLiteReady(ctx context.Context, db *sql.DB) bool {
