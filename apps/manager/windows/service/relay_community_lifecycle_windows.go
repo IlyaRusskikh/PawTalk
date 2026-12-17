@@ -17,7 +17,7 @@ const windowsRelayCommunityObservationInterval = 2 * time.Second
 
 // Enabled only with an installed, accepted Community-only bridge and the
 // corresponding Server fence/receipt path in the same release candidate.
-const windowsRelayCapacityCutoverLifecycleReady = false
+const windowsRelayCapacityCutoverLifecycleReady = true
 
 var errWindowsRelayCommunityCommandsUnavailable = errors.New("ordinary Community Host commands are not enabled")
 

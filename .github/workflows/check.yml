@@ -27,6 +27,10 @@ on:
         description: Run isolated Community-only Relay floor recovery on Windows SCM
         type: boolean
         default: false
+      ear23_native_cutover_scm_qa:
+        description: Run isolated installed Windows Relay operator cutover on exact current-source artifact
+        type: boolean
+        default: false
       ear23_compose_qa:
         description: Run isolated EAR-23 Community-only recovery on Linux Compose
         type: boolean
@@ -322,6 +326,10 @@ jobs:
       - name: Verify EAR-23 Community-only recovery with isolated Windows SCM
         if: inputs.ear23_scm_qa && steps.scope.outputs.host == 'true' && matrix.runner == 'windows-2025'
         run: node apps/manager/windows/scripts/windows-manager-smoke.mjs --scm --ear23-community-scm
+      - name: Verify native Relay capacity cutover with isolated Windows SCM
+        if: inputs.ear23_native_cutover_scm_qa && steps.scope.outputs.host == 'true' && matrix.runner == 'windows-2025'
+        run: node apps/manager/windows/scripts/windows-manager-smoke.mjs --scm --ear23-native-cutover-scm
+        timeout-minutes: 25
       - name: Verify protected migration and rollback with Windows SCM
         if: steps.scope.outputs.host == 'true'
         run: |

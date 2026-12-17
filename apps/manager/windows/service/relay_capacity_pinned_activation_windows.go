@@ -160,13 +160,18 @@ type windowsRelayFreshPinnedObservation struct {
 // resident. A prior RAM snapshot, even from the same process, is insufficient.
 func (owner *windowsRelayResidentOwner) awaitFreshLegacyCapacityObservation(ctx context.Context,
 	expected windowsRelayWorkerBinding) (windowsRelayFreshPinnedObservation, error) {
+	return owner.awaitFreshPinnedCapacityObservation(ctx, expected, false)
+}
+
+func (owner *windowsRelayResidentOwner) awaitFreshPinnedCapacityObservation(ctx context.Context,
+	expected windowsRelayWorkerBinding, native bool) (windowsRelayFreshPinnedObservation, error) {
 	denied := windowsRelayFreshPinnedObservation{}
 	if owner == nil || ctx == nil || ctx.Err() != nil {
 		return denied, errWindowsRelayCapacityPinnedActivation
 	}
 	owner.mu.Lock()
 	active := owner.community
-	available := !owner.closing && active != nil && !active.plan.native &&
+	available := !owner.closing && active != nil && active.plan.native == native &&
 		active.plan.binding == expected && active.live()
 	owner.mu.Unlock()
 	if !available {

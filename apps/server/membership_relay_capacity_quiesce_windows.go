@@ -22,10 +22,10 @@ const relayWindowsCapacityQuiesceLimit = 5 * time.Second
 
 // Enable only after Host dispatch, durable writer-stop semantics, and SCM
 // stop/verified-exit/relaunch have passed the installed Windows acceptance.
-const relayWindowsCapacityQuiesceDispatchReady = false
+const relayWindowsCapacityQuiesceDispatchReady = true
 
 // Created only after validating the signed legacy capacity-wait response.
-// No production caller is connected until the Host cutover route is qualified.
+// Host emits that response only for an exact operator-authorized artifact.
 type relayWindowsCapacityCutoverSignal struct {
 	intentDigest string
 	operationID  string

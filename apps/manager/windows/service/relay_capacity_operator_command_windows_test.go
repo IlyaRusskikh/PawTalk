@@ -62,6 +62,10 @@ func TestWindowsRelayCapacityOperatorPipePinsResidentAndAction(t *testing.T) {
 				func(_ context.Context, command string) []byte {
 					called <- command
 					return []byte(`{"phase":"OPERATOR_REQUESTED"}`)
+				}, func(context.Context, string) []byte { return []byte(`{"reason":"RELAY_CUTOVER_INCOMPLETE"}`) },
+				func(_ context.Context, command string) []byte {
+					called <- command
+					return []byte(`{"phase":"RUNTIME_REBOUND","schemaPhase":"VIRGIN"}`)
 				})
 		})
 	}()
@@ -76,6 +80,15 @@ func TestWindowsRelayCapacityOperatorPipePinsResidentAndAction(t *testing.T) {
 	}
 	if received := <-called; received != command {
 		t.Fatalf("operator scope changed: %q", received)
+	}
+	continueCommand := testWindowsRelayCapacityContinueCommand()
+	response, err = callWindowsRelayRecoveryAction(ctx, name, process, root, windowsRelayContinueCapacity,
+		continueCommand, func(handle windows.Handle) bool {
+			var pid uint32
+			return windows.GetNamedPipeServerProcessId(handle, &pid) == nil && pid == windows.GetCurrentProcessId()
+		})
+	if err != nil || response != `{"phase":"RUNTIME_REBOUND","schemaPhase":"VIRGIN"}` || <-called != continueCommand {
+		t.Fatalf("continuation pipe drifted: %q %v", response, err)
 	}
 	cancel()
 	<-done

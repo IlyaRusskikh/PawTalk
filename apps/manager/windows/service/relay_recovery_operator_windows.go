@@ -31,6 +31,7 @@ const (
 	windowsRelayAssignOperator
 	windowsRelayPrepareCapacity
 	windowsRelayObserveCapacityCutover
+	windowsRelayContinueCapacity
 )
 
 func (action windowsRelayRecoveryAction) readOnly() bool {
@@ -41,7 +42,7 @@ func (action windowsRelayRecoveryAction) readOnly() bool {
 
 func (action windowsRelayRecoveryAction) returnsPayload() bool {
 	return action.readOnly() || action == windowsRelayControlIntake || action == windowsRelayAssignOperator ||
-		action == windowsRelayPrepareCapacity
+		action == windowsRelayPrepareCapacity || action == windowsRelayContinueCapacity
 }
 
 var errWindowsRelayRecoveryOperator = errors.New("Windows Manager could not confirm the Relay recovery operation")
@@ -90,7 +91,13 @@ func (owner *windowsRelayResidentOwner) openRecoveryPipe(ctx context.Context, sy
 						return windowsRelayPipeTokenAllowed(pipe, windowsRelayRecoveryOperatorToken)
 					})
 					return result
-				}, func(ctx context.Context, _ string) []byte { return owner.capacityCutoverObservation(ctx) })
+				}, func(ctx context.Context, _ string) []byte { return owner.capacityCutoverObservation(ctx) },
+				func(ctx context.Context, command string) []byte {
+					result, _ := owner.continueCapacityNative(ctx, command, func() bool {
+						return windowsRelayPipeTokenAllowed(pipe, windowsRelayRecoveryOperatorToken)
+					})
+					return result
+				})
 		})
 	}()
 	return done
@@ -157,8 +164,8 @@ func exchangeWindowsRelayRecoveryActions(ctx context.Context, transport *windows
 	action := windowsRelayRecoveryAction(request[0])
 	if err != nil || count < windowsRelayResidentFrame || count > windowsRelayResidentFrame+windowsRelayOperatorCommandLimit ||
 		(action != windowsRelayObserveInventory && action != windowsRelayControlIntake && action != windowsRelayAssignOperator &&
-			action != windowsRelayPrepareCapacity && count != windowsRelayResidentFrame) ||
-		action < windowsRelaySelectRoom || action > windowsRelayObserveCapacityCutover ||
+			action != windowsRelayPrepareCapacity && action != windowsRelayContinueCapacity && count != windowsRelayResidentFrame) ||
+		action < windowsRelaySelectRoom || action > windowsRelayContinueCapacity ||
 		[windowsRelayResidentNonce]byte(request[1:windowsRelayResidentRoot]) == ([windowsRelayResidentNonce]byte{}) ||
 		[32]byte(request[windowsRelayResidentRoot:windowsRelayResidentRunID]) != windowsRelayResidentRootDigest(root) || !authorize() || ctx.Err() != nil {
 		return
@@ -169,7 +176,7 @@ func exchangeWindowsRelayRecoveryActions(ctx context.Context, transport *windows
 		timeout := windowsRelayRuntimeStatusTimeout
 		if action == windowsRelayReadResetProposal {
 			timeout = windowsRelayResetProposalTimeout
-		} else if action == windowsRelayPrepareCapacity {
+		} else if action == windowsRelayPrepareCapacity || action == windowsRelayContinueCapacity {
 			timeout = 25 * time.Second
 		}
 		if [windowsRelayResidentID]byte(end) != ([windowsRelayResidentID]byte{}) {
@@ -211,6 +218,12 @@ func exchangeWindowsRelayRecoveryActions(ctx context.Context, transport *windows
 			payload = controls[2](call, command)
 		case action == windowsRelayObserveCapacityCutover && len(controls) >= 4 && controls[3] != nil:
 			payload = controls[3](call, "")
+		case action == windowsRelayContinueCapacity && len(controls) >= 5 && controls[4] != nil:
+			command := string(request[windowsRelayResidentFrame:requestSize])
+			if _, ok := parseWindowsRelayCapacityContinueCommand(command); !ok {
+				return
+			}
+			payload = controls[4](call, command)
 		}
 		if len(payload) == 0 || len(payload) > windowsRelayRuntimeStatusLimit || call.Err() != nil {
 			return
@@ -297,7 +310,7 @@ func requestWindowsRelayRecoveryAction(root string, action windowsRelayRecoveryA
 		timeout = windowsRelayResetProposalTimeout + time.Second
 	} else if action.returnsPayload() {
 		timeout = windowsRelayRuntimeStatusTimeout + time.Second
-		if action == windowsRelayPrepareCapacity {
+		if action == windowsRelayPrepareCapacity || action == windowsRelayContinueCapacity {
 			timeout = 26 * time.Second
 		}
 	}
@@ -381,6 +394,11 @@ func callWindowsRelayRecoveryAction(ctx context.Context, name string, process wi
 		request = append(request, operation...)
 	case windowsRelayPrepareCapacity:
 		if _, ok := parseWindowsRelayCapacityOperatorCommand(operation); !ok {
+			return "", errWindowsRelayRecoveryOperator
+		}
+		request = append(request, operation...)
+	case windowsRelayContinueCapacity:
+		if _, ok := parseWindowsRelayCapacityContinueCommand(operation); !ok {
 			return "", errWindowsRelayRecoveryOperator
 		}
 		request = append(request, operation...)

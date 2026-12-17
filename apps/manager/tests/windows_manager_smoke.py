@@ -6,6 +6,8 @@ import http.client
 import json
 import os
 from pathlib import Path
+import re
+import secrets
 import shutil
 import socket
 import sqlite3
@@ -13,6 +15,7 @@ import ssl
 import subprocess
 import sys
 import tarfile
+import time
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -34,6 +37,9 @@ if '--installer' in sys.argv and not scm:
     raise RuntimeError('--installer requires --scm and Administrator')
 if '--ear23-community-scm' in sys.argv and not scm:
     raise RuntimeError('--ear23-community-scm requires isolated real SCM')
+native_cutover_qa = '--ear23-native-cutover-scm' in sys.argv
+if native_cutover_qa and not scm:
+    raise RuntimeError('Native Relay cutover QA requires isolated real SCM')
 if not scm:
     # Native registration requires a protected installation directly under
     # ProgramData; the TEMP-backed console fixture cannot launch Server.
@@ -50,13 +56,15 @@ if scm:
     bootstrap=root.with_name(root.name+'-bootstrap')
     if bootstrap.exists():raise RuntimeError('Disposable bootstrap already exists')
     shutil.copytree(stage,bootstrap)
-    if '--ear23-community-scm' in sys.argv:
+    if '--ear23-community-scm' in sys.argv or native_cutover_qa:
         # Admit only the exact current-source fixture archive in this disposable
         # bootstrap. The repository and installed production Manager stay closed.
         archive_sha = hashlib.sha256((fixtures/'PawTalk.Server.0.9.0.windows-x64.zip').read_bytes()).hexdigest()
         module = bootstrap/'bootstrap/manager/pawtalk_manager/release.py'
         with module.open('a', encoding='utf-8') as output:
             output.write("\nCOMMUNITY_ONLY_BRIDGE_ARTIFACTS['windows'].add('" + archive_sha + "')\n")
+            if native_cutover_qa:
+                output.write("RELAY_RECOVERY_ARTIFACTS['windows']['" + archive_sha + "'] = 3\n")
     result=subprocess.run([str(bootstrap/'pawtalkctl.exe'),'protect-install',str(bootstrap)],capture_output=True,timeout=180)
     if result.returncode:raise RuntimeError('Unable to protect the disposable service bootstrap')
     stage=bootstrap
@@ -213,6 +221,95 @@ def protected_migration(controller, expected_server, certificate, *, cutover):
         run_client('verify')
         print(f'PASS Windows {backend}: read-only migration check, backup and TLS checkpoint, prepare restart, explicit rollback')
 
+
+def native_capacity_cutover_qa(controller, archive_sha):
+    """Disposable installed path; the current-source archive is never production-admitted."""
+    assert scm and native_cutover_qa
+    installed = controller.state()
+    assert installed['windows']['sha256'] == archive_sha and not installed.get('localPackage')
+    relay_id, generation = secrets.token_hex(32), secrets.token_hex(32)
+    allowed = {'compose': {}, 'windows': {archive_sha: 3}}
+    with patch.object(release, 'RELAY_RECOVERY_ARTIFACTS', allowed):
+        controller.provision_relay_authority(relay_id, generation)
+        controller.runtime.stop(installed, controller.config())
+        controller.runtime.start(installed, controller.config())
+        controller.runtime.healthy(installed, controller.config(), installed['identity'])
+
+    command = [str(stage/'pawtalkctl.exe')]
+    service_name = 'PawTalkServer-' + hashlib.sha256(str(root).lower().encode()).hexdigest()[:8]
+    def service_pid():
+        observed = subprocess.run(['sc.exe', 'queryex', service_name], capture_output=True, timeout=15)
+        match = re.search(rb'\bPID\s*:\s*([0-9]+)', observed.stdout)
+        assert observed.returncode == 0 and match is not None, 'Installed Server SCM PID unavailable'
+        return int(match.group(1))
+    old_pid = service_pid()
+    assert old_pid > 0
+    foreign = json.dumps({'action': 'prepare-native', 'project': installed['project'],
+                          'relayId': relay_id, 'generation': secrets.token_hex(32)},
+                         separators=(',', ':')).encode()
+    rejected = subprocess.run(command+['relay-capacity-prepare-native', str(root)], input=foreign,
+                              capture_output=True, timeout=20)
+    assert rejected.returncode != 0, 'Foreign generation prepared a Host cutover'
+    request = json.dumps({'action': 'prepare-native', 'project': installed['project'],
+                          'relayId': relay_id, 'generation': generation}, separators=(',', ':')).encode()
+    prepared = subprocess.run(command+['relay-capacity-prepare-native', str(root)], input=request,
+                              capture_output=True, timeout=60)
+    assert prepared.returncode == 0, 'Installed operator prepare was rejected'
+    result = json.loads(prepared.stdout)
+    assert result['phase'] == 'OPERATOR_REQUESTED' and result['project'] == installed['project']
+    assert result['relayId'] == relay_id and result['generation'] == generation
+    installed_image = hashlib.sha256(controller.runtime.binary(installed).read_bytes()).hexdigest()
+    assert result['serverArtifactSHA256'] == installed_image
+    operation = result['operationID']
+
+    deadline = time.monotonic()+120
+    while True:
+        status = subprocess.run(command+['relay-capacity-cutover-status', str(root)],
+                                capture_output=True, timeout=20)
+        assert status.returncode == 0, 'Installed cutover status became unavailable'
+        reason = json.loads(status.stdout)['reason']
+        if reason == 'COMMUNITY_RUNNING_RELAY_QUARANTINED':
+            break
+        assert reason not in ('RELAY_OLD_SERVER_STOP_UNVERIFIED', 'COMMUNITY_RESTART_UNVERIFIED'), reason
+        assert time.monotonic() < deadline, 'Installed cutover did not restart Community'
+        time.sleep(2)
+
+    new_pid = service_pid()
+    assert new_pid > 0 and new_pid != old_pid, 'Old SCM Server process was not replaced'
+    controller.runtime.healthy(installed, controller.config(), installed['identity'])
+    context = ssl._create_unverified_context()
+    def community_status(path):
+        with closing(http.client.HTTPSConnection('127.0.0.1', int(controller.config()['PAWTALK_PORT']),
+                                                context=context, timeout=10)) as connection:
+            connection.request('GET', path)
+            response = connection.getresponse(); response.read()
+            return response.status
+    assert community_status('/api/config') == 200
+    assert community_status('/rtc/') == 200
+    assert community_status('/api/dm/v1/capabilities') == 426, 'DM opened during Community-only transition'
+
+    continuation = json.dumps({'action': 'continue-native', 'project': installed['project'],
+                               'relayId': relay_id, 'generation': generation,
+                               'operationID': operation}, separators=(',', ':')).encode()
+    continued = subprocess.run(command+['relay-capacity-continue-native', str(root)], input=continuation,
+                               capture_output=True, timeout=60)
+    assert continued.returncode == 0, 'Installed native rebound was rejected'
+    assert json.loads(continued.stdout)['phase'] == 'RUNTIME_REBOUND'
+    database = controller.runtime.data(controller.state())/'membership-v2.sqlite'
+    confirmed = controller.directory.parent/'pawtalk-relay-capacity-schema'/'relay-capacity-schema.confirmed'
+    deadline = time.monotonic()+60
+    while True:
+        with closing(sqlite3.connect(database.as_uri()+'?mode=ro', uri=True)) as connection:
+            table = connection.execute("SELECT 1 FROM sqlite_schema WHERE name='relay_capacity_projection'").fetchone()
+            empty = table is not None and connection.execute('SELECT COUNT(*) FROM relay_capacity_projection').fetchone() == (0,)
+        if empty and confirmed.is_file():
+            break
+        assert time.monotonic() < deadline, 'Server did not create an empty capacity schema'
+        time.sleep(1)
+    assert community_status('/api/config') == 200
+    assert community_status('/api/dm/v1/capabilities') == 426
+    print('PASS isolated SCM native cutover: operator, quiesce, Community-only restart, rebound, EMPTY S/C')
+
 try:
     with patch.object(native,'host',side_effect=control),patch.object(bundles,'host',side_effect=control),patch.object(native,'fetch',side_effect=fetch):
         fresh_root=root.with_name(root.name+'-first-ui');roots.append(fresh_root)
@@ -354,9 +451,14 @@ try:
         member=run_client('join',shared['url'])
         assert runtime.initialized(before,c.config()) is True
         assert runtime.invitation(before,c.config()) is None
-        if '--protected-migration' in sys.argv or '--protected-migration-prepare' in sys.argv:
+        if '--protected-migration' in sys.argv or '--protected-migration-prepare' in sys.argv or native_cutover_qa:
             saved = json.loads((runtime.data(before)/'state.json').read_text())
-            protected_migration(c,member['serverId'],saved['Certificate'],cutover='--protected-migration' in sys.argv)
+            protected_migration(c,member['serverId'],saved['Certificate'],
+                                cutover='--protected-migration' in sys.argv or native_cutover_qa)
+            if native_cutover_qa:
+                with patch.object(release, 'COMMUNITY_ONLY_BRIDGE_ARTIFACTS',
+                                  {'compose': set(), 'windows': {archive_sha}}):
+                    native_capacity_cutover_qa(c, archive_sha)
             raise SystemExit(0)
         assert shared['url'].encode() not in (root/'var/log/pawtalk/server.log').read_bytes()
         assert not (c.directory/'invitation.dpapi').exists()

@@ -49,7 +49,7 @@ try{
  }else{
   execFileSync('docker',['run','--rm','--mount',`type=bind,source=${path.join(root,'apps/manager/windows/service')},target=/src,readonly`,'--mount',`type=bind,source=${directory},target=/out`,'--mount','type=volume,source=pawtalk-go-mod,target=/go/pkg/mod','--mount','type=volume,source=pawtalk-go-build,target=/root/.cache/go-build','-w','/src','-e','GOOS=windows','-e','GOARCH=amd64','golang:1.27.4-alpine','go','test','-c','-o','/out/clipboard-test.exe'],{stdio:'inherit',windowsHide:true});
  }
- if(!['--protected-migration-prepare','--protected-migration'].some(flag=>process.argv.includes(flag))){
+ if(!['--protected-migration-prepare','--protected-migration','--ear23-native-cutover-scm'].some(flag=>process.argv.includes(flag))){
   await writeFile(path.join(directory,'clipboard.html'),'<!doctype html><meta charset="utf-8"><title>PawTalk clipboard fixture</title>');
   execFileSync(env.PAWTALK_ELECTRON,[path.join(root,'apps/client/windows/tests/windows-clipboard.cjs'),directory],{cwd:root,env,stdio:'inherit',windowsHide:true,timeout:30000});
  }

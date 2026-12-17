@@ -134,6 +134,7 @@ func (session *windowsRelayCommunityAuthoritySession) nativeDenyPolicyCapability
 	}
 	session.mu.Lock()
 	defer session.mu.Unlock()
+	session.policySnapshot.Store(nil)
 	if !session.issued || session.secret == [32]byte{} || !live() {
 		return nil, errWindowsRelayCapacityDenyPolicy
 	}
@@ -179,6 +180,8 @@ func (session *windowsRelayCommunityAuthoritySession) nativeDenyPolicyCapability
 	if err != nil || ctx.Err() != nil || !live() || time.Now().UnixMilli() >= request.ExpiresAtMS {
 		return nil, errWindowsRelayCapacityDenyPolicy
 	}
+	session.policySnapshot.Store(&windowsRelayCapacityPolicySnapshot{seenAt: time.Now(),
+		f: head, policyDigest: policyDigest})
 	return json.Marshal(struct {
 		Version      int    `json:"version"`
 		Status       string `json:"status"`
