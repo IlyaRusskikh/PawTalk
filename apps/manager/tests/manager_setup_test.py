@@ -113,8 +113,9 @@ class ManagerSetupTests(unittest.TestCase):
     def test_completed_setup_distinguishes_snapshot_publication_failure(self):
         self.install();package=self.package();request=self.request(package)
         with patch.object(cli,'WINDOWS',True),patch.object(cli,'publish_desktop_status',side_effect=ValueError('status unavailable')):
+            self.assertIsNone(cli.desktop_execute(self.c,'setup-server',request))
             with self.assertRaisesRegex(ValueError,'status unavailable'):
-                cli.desktop_execute(self.c,'setup-server',request)
+                cli.desktop_execute(self.c,'snapshot',{})
         self.assertEqual(self.c._setup_stage,'snapshot-publish')
         self.assertTrue(self.c.state_file.exists())
         self.assertFalse((self.c.directory/'setup.json').exists())

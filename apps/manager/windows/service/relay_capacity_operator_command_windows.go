@@ -153,6 +153,7 @@ func (owner *windowsRelayResidentOwner) prepareCapacityNative(ctx context.Contex
 		policyDigest = fresh.policy.policyDigest
 	}
 	verifiedLive := func(requested windowsRelayCapacityFirstIntent, artifact string) bool {
+		owner.capacityPrepareStage.Store(7)
 		if requested.Project != command.Project || requested.RelayID != command.RelayID ||
 			requested.Generation != command.Generation || requested.RuntimeID != active.session.runtimeID ||
 			requested.FRevision != fresh.snapshot.f.revision ||
@@ -167,8 +168,13 @@ func (owner *windowsRelayResidentOwner) prepareCapacityNative(ctx context.Contex
 			time.Since(fresh.policy.seenAt) < 0 || time.Since(fresh.policy.seenAt) > 5*time.Second) {
 			return false
 		}
-		return verifyWindowsRelayCapacityLegacyFloorHeld(lease, owner.root, current, fresh.snapshot.f,
-			policyDigest) == nil
+		owner.capacityPrepareStage.Store(8)
+		if verifyWindowsRelayCapacityLegacyFloorHeld(lease, owner.root, current, fresh.snapshot.f,
+			policyDigest) != nil {
+			return false
+		}
+		owner.capacityPrepareStage.Store(9)
+		return true
 	}
 	owner.capacityPrepareStage.Store(6)
 	permit, err := prepareWindowsRelayCapacityOperatorIntentForOwner(lease, user.User.Sid, activation,

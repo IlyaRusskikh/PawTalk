@@ -3286,8 +3286,7 @@ def desktop_execute(controller,action,request):
     if action == 'setup-server':
         from .native import setup_server
         setup_server(controller,request,Path(__file__).resolve().parent.parent)
-        controller._setup_stage = 'snapshot-publish'
-        return desktop_execute(controller,'snapshot',{})
+        return None
     if action == 'apply':
         if WINDOWS and (not controller.state_file.exists() or (controller.directory/'setup.json').exists()):
             from .native import manager_values
@@ -3378,6 +3377,12 @@ def desktop_main(root,action):
             if action == 'setup-server': controller._setup_stage = 'recover'
             controller.recover()
             value=desktop_execute(controller,action,request)
+        if action == 'setup-server':
+            # Installation is committed before the public UI status is
+            # published. Snapshot is read-only and must not keep the Manager
+            # operation lock across the separate native publisher process.
+            controller._setup_stage = 'snapshot-publish'
+            value=desktop_execute(controller,'snapshot',{})
         print(json.dumps(dict(value=value),ensure_ascii=False)); return 0
     except WindowsBackupCheckpointError as error:
         code = 'backupRelayCheckpointRequired' if error.status == 'checkpoint-required' else 'backupRelayEnrollmentUnverified'
