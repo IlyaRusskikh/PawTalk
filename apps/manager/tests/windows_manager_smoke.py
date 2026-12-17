@@ -783,7 +783,13 @@ try:
                 assert_manager_only_layout(install_root)
                 def desktop(action,payload):
                     result=subprocess.run([str(installed),'--root',str(install_root),'desktop',action],input=json.dumps(payload).encode(),capture_output=True,timeout=180)
-                    assert result.returncode==0,f'Desktop {action} failed'
+                    if result.returncode:
+                        try:
+                            reason=json.loads(result.stdout).get('error','missing')
+                        except (ValueError,TypeError):
+                            reason='invalid-response'
+                        assert False,(f'Desktop {action} failed: code={result.returncode}, reason={reason!r}, '
+                                      f'setup_journal={(install_root/"var/lib/pawtalk-manager/setup.json").exists()}')
                     return json.loads(result.stdout)['value']
                 snapshot=desktop('snapshot',{})
                 assert snapshot['setupRequired'] is True
