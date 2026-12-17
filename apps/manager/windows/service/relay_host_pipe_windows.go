@@ -194,6 +194,10 @@ func (host *windowsRelayHostPipe) serve(ctx context.Context, handle func(context
 }
 
 func (host *windowsRelayHostPipe) serveWithLoss(ctx context.Context, handle func(context.Context, []byte, func() bool) ([]byte, error), observeStop func()) error {
+	return host.serveWithExchangeComplete(ctx, handle, observeStop, nil)
+}
+
+func (host *windowsRelayHostPipe) serveWithExchangeComplete(ctx context.Context, handle func(context.Context, []byte, func() bool) ([]byte, error), observeStop, exchangeComplete func()) error {
 	defer func() {
 		if observeStop != nil {
 			observeStop()
@@ -221,8 +225,12 @@ func (host *windowsRelayHostPipe) serveWithLoss(ctx context.Context, handle func
 			host.exchange(call, handle)
 			cancel()
 		}
-		if err := windows.DisconnectNamedPipe(host.pipe); err != nil && !errors.Is(err, windows.ERROR_PIPE_NOT_CONNECTED) {
-			return err
+		disconnectErr := windows.DisconnectNamedPipe(host.pipe)
+		if exchangeComplete != nil {
+			exchangeComplete()
+		}
+		if disconnectErr != nil && !errors.Is(disconnectErr, windows.ERROR_PIPE_NOT_CONNECTED) {
+			return disconnectErr
 		}
 	}
 	return ctx.Err()

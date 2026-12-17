@@ -123,9 +123,10 @@ func (session *windowsRelayCommunityAuthoritySession) waitWindowsRelayCapacity(
 // Legacy F can continue to provide fresh signed observations while the
 // operator workflow is pending. A legacy wait never returns a ready signal.
 func (session *windowsRelayCommunityAuthoritySession) waitWindowsRelayLegacyCapacity(
-	ctx context.Context, request []byte, live func() bool) ([]byte, error) {
+	ctx context.Context, request []byte, live func() bool,
+	ready func() (windowsRelayCapacityReadyIntent, bool)) ([]byte, error) {
 	if session == nil || ctx == nil || ctx.Err() != nil || live == nil || !live() ||
-		!bytes.Equal(request, []byte(`{"operation":"capacity-wait"}`)) {
+		ready == nil || !bytes.Equal(request, []byte(`{"operation":"capacity-wait"}`)) {
 		return nil, errWindowsRelayCommunityCommandsUnavailable
 	}
 	session.mu.Lock()
@@ -134,17 +135,38 @@ func (session *windowsRelayCommunityAuthoritySession) waitWindowsRelayLegacyCapa
 	if !issued {
 		return nil, errWindowsRelayCommunityCommandsUnavailable
 	}
-	timer := time.NewTimer(windowsRelayCapacityWaitLimit)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return nil, errWindowsRelayCommunityCommandsUnavailable
-	case <-timer.C:
+	intent, ok := ready()
+	if !ok {
+		timer := time.NewTimer(windowsRelayCapacityWaitLimit)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return nil, errWindowsRelayCommunityCommandsUnavailable
+		case <-timer.C:
+		}
+		intent, ok = ready()
 	}
 	if !live() || ctx.Err() != nil {
 		return nil, errWindowsRelayCommunityCommandsUnavailable
 	}
-	return []byte(`{"operation":"capacity-idle"}`), nil
+	if !ok {
+		return []byte(`{"operation":"capacity-idle"}`), nil
+	}
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	if !session.issued || session.secret == [32]byte{} || !live() || ctx.Err() != nil ||
+		!windowsRelayLaunchHex(intent.digest, 64) || !windowsRelayLaunchHex(intent.operationID, 64) {
+		return nil, errWindowsRelayCommunityCommandsUnavailable
+	}
+	response := windowsRelayCapacityWaitResponse{Operation: "capacity-cutover-ready", Phase: "QUIESCE_REQUESTED",
+		IntentDigest: intent.digest, OperationID: intent.operationID, RuntimeInstanceID: session.runtimeID}
+	mac, err := windowsRelayHostFrameMAC(session.secret, windowsRelayCapacityWaitResponseDomain,
+		[]string{response.Phase, response.IntentDigest, response.OperationID, response.RuntimeInstanceID})
+	if err != nil || !live() || ctx.Err() != nil {
+		return nil, errWindowsRelayCommunityCommandsUnavailable
+	}
+	response.MAC = hex.EncodeToString(mac)
+	return json.Marshal(response)
 }
 
 func windowsRelayInstalledArtifactDigest(image [sha256.Size]byte) string {

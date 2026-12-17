@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -36,12 +37,14 @@ const (
 var errWindowsRelayResidentOccupied = errors.New("Windows Relay resident Manager already owns an unreconciled run")
 
 type windowsRelayResidentOwner struct {
-	root      string
-	life      context.Context
-	mu        sync.Mutex
-	closing   bool
-	run       *windowsRelayResidentRun
-	community *windowsRelayPinnedCommunitySession
+	root                  string
+	life                  context.Context
+	mu                    sync.Mutex
+	closing               bool
+	run                   *windowsRelayResidentRun
+	community             *windowsRelayPinnedCommunitySession
+	communityCurrent      atomic.Pointer[windowsRelayPinnedCommunitySession]
+	capacityCutoverStatus atomic.Uint32
 }
 
 type windowsRelayResidentRun struct {

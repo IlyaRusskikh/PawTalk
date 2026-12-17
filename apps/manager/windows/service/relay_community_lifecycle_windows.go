@@ -15,6 +15,10 @@ import (
 // capacity command handler is installed and qualified.
 const windowsRelayCommunityObservationInterval = 2 * time.Second
 
+// Enabled only with an installed, accepted Community-only bridge and the
+// corresponding Server fence/receipt path in the same release candidate.
+const windowsRelayCapacityCutoverLifecycleReady = false
+
 var errWindowsRelayCommunityCommandsUnavailable = errors.New("ordinary Community Host commands are not enabled")
 
 func runWindowsRelayCommunityHostLifecycle(ctx context.Context, owner *windowsRelayResidentOwner) {
@@ -72,7 +76,14 @@ func serveWindowsRelayCommunityHostSession(ctx context.Context, owner *windowsRe
 	if err != nil {
 		return err
 	}
-	defer process.close()
+	var pinned *windowsRelayPinnedCommunitySession
+	defer func() {
+		if pinned != nil {
+			pinned.mu.Lock()
+			defer pinned.mu.Unlock()
+		}
+		process.close()
+	}()
 	host, err := newWindowsRelayCommunityHostPipe(process)
 	if err != nil {
 		return err
@@ -103,12 +114,24 @@ func serveWindowsRelayCommunityHostSession(ctx context.Context, owner *windowsRe
 		return err
 	}
 	defer session.clear()
-	active := &windowsRelayPinnedCommunitySession{session: session, process: process, plan: plan}
+	active := &windowsRelayPinnedCommunitySession{session: session, process: process, plan: plan,
+		cutoverCommitted: make(chan struct{}), cutoverAttempt: make(chan struct{}),
+		cutoverReadySigned: make(chan struct{}), cutoverReadyDone: make(chan struct{}),
+		cutoverExchangeDone: make(chan struct{}), sessionEnded: make(chan struct{})}
+	pinned = active
+	defer close(active.sessionEnded)
 	if !owner.publishPinnedCommunitySession(active) {
 		_ = discovery.close()
 		return errWindowsRelayCommunityCommandsUnavailable
 	}
 	defer owner.clearPinnedCommunitySession(active)
+	if !plan.native {
+		if err := active.pinCutoverWrapper(); err != nil {
+			_ = discovery.close()
+			return err
+		}
+		go owner.awaitCapacityOrdinaryRestart(active)
+	}
 	if plan.native {
 		// The ordinary child can read one current native F through the exact
 		// pinned session. The bounded wait only signals an exact durable rebound;
@@ -137,10 +160,22 @@ func serveWindowsRelayCommunityHostSession(ctx context.Context, owner *windowsRe
 		return err
 	}
 	defer worker.stop()
-	return discovery.serve(worker.context, func(call context.Context, request []byte, live func() bool) ([]byte, error) {
+	return discovery.serveWithComplete(worker.context, func(call context.Context, request []byte, live func() bool) ([]byte, error) {
+		if bytes.HasPrefix(request, []byte(`{"operation":"capacity-quiesce",`)) {
+			if !windowsRelayCapacityCutoverLifecycleReady {
+				return nil, errWindowsRelayCommunityCommandsUnavailable
+			}
+			return owner.handleLegacyCapacityQuiesce(call, active, request, live)
+		}
 		if bytes.Equal(request, []byte(`{"operation":"capacity-wait"}`)) {
-			return session.waitWindowsRelayLegacyCapacity(call, request, live)
+			return session.waitWindowsRelayLegacyCapacity(call, request, live, func() (windowsRelayCapacityReadyIntent, bool) {
+				intent, ready := owner.legacyCapacityReady(active)
+				if ready {
+					active.markCutoverReadySigned()
+				}
+				return intent, ready
+			})
 		}
 		return session.handle(call, request, live)
-	})
+	}, active.markCutoverExchangeDone)
 }

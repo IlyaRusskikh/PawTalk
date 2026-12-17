@@ -327,9 +327,28 @@ func startWindowsOrdinaryRelayAuthorityObservation(ctx context.Context, store *m
 					// first schema transition starts with a new F+ABSENT observe
 					// and separate Host PREPARE/CONFIRM challenges. No startup DDL.
 					for checkCtx.Err() == nil {
-						operationID, waitErr := session.waitCapacitySchema(checkCtx)
+						operationID, cutover, waitErr := session.waitCapacityAction(checkCtx)
 						if waitErr != nil {
 							err = waitErr
+							break
+						}
+						if cutover != nil {
+							if !relayWindowsCapacityQuiesceDispatchReady {
+								err = errRelayHostObservationDenied
+								break
+							}
+							lease, quiesceErr := session.quiesceCapacityCutoverWithExchange(checkCtx, store,
+								cutover, protocol3, session.client.discovery.runtimeID, session.client.exchangeFrame)
+							if lease != nil {
+								// The Host may have durably retired the Python writer.
+								// Keep the room fence locked through SCM shutdown, even if
+								// the reply was lost. Process exit destroys this mutex.
+								log.Print("DM Relay Host cutover is waiting for old Community process shutdown; Relay remains closed.")
+								_ = quiesceErr
+								<-checkCtx.Done()
+								break
+							}
+							err = quiesceErr
 							break
 						}
 						if operationID == "" {

@@ -29,6 +29,59 @@ type windowsRelayDenyCapabilityRequest struct {
 	} `json:"head"`
 }
 
+type windowsRelayCapacityPolicySnapshot struct {
+	seenAt       time.Time
+	f            windowsRelaySchemaObservation
+	policyDigest string
+}
+
+// The legacy Python worker has already checked the Host floor. The resident
+// independently authenticates its response before using it as a fresh v3
+// witness for an explicit operator action.
+func verifyWindowsRelayCapacityLegacyPolicyReply(wire, reply []byte, binding windowsRelayWorkerBinding,
+	secret [32]byte, nowMS int64) (*windowsRelayCapacityPolicySnapshot, error) {
+	request, fields, err := verifyWindowsRelayDenyCapabilityRequest(wire, binding, secret, nowMS)
+	if err != nil || rejectDuplicateJSON(reply) != nil {
+		return nil, errWindowsRelayCapacityDenyPolicy
+	}
+	object, err := windowsRelayPlanJSONObject(reply)
+	if err != nil || !bytes.Equal(object["version"], []byte("1")) ||
+		(len(object) != 3 && len(object) != 4) {
+		return nil, errWindowsRelayCapacityDenyPolicy
+	}
+	var status, provided string
+	if !windowsRelayPlanString(object["status"], &status) ||
+		!windowsRelayPlanString(object["mac"], &provided) || !windowsRelayLaunchHex(provided, 64) {
+		return nil, errWindowsRelayCapacityDenyPolicy
+	}
+	var proof *windowsRelayCapacityPolicySnapshot
+	switch status {
+	case "available":
+		var digest string
+		if len(object) != 4 || !windowsRelayPlanString(object["policyDigest"], &digest) ||
+			!windowsRelayLaunchHex(digest, 64) {
+			return nil, errWindowsRelayCapacityDenyPolicy
+		}
+		fields = append(fields, status, digest)
+		proof = &windowsRelayCapacityPolicySnapshot{seenAt: time.Now(),
+			f: windowsRelaySchemaObservation{revision: strconv.FormatUint(request.Head.Revision, 10),
+				operation: request.Head.Operation, digest: request.Head.Digest}, policyDigest: digest}
+	case "unavailable":
+		if len(object) != 3 {
+			return nil, errWindowsRelayCapacityDenyPolicy
+		}
+		fields = append(fields, status)
+	default:
+		return nil, errWindowsRelayCapacityDenyPolicy
+	}
+	want, err := windowsRelayHostFrameMAC(secret, windowsRelayDenyCapabilityResponseDomain, fields)
+	actual, decodeErr := hex.DecodeString(provided)
+	if err != nil || decodeErr != nil || !hmac.Equal(want, actual) {
+		return nil, errWindowsRelayCapacityDenyPolicy
+	}
+	return proof, nil
+}
+
 func verifyWindowsRelayDenyCapabilityRequest(wire []byte, binding windowsRelayWorkerBinding,
 	secret [32]byte, nowMS int64) (windowsRelayDenyCapabilityRequest, []string, error) {
 	var denied windowsRelayDenyCapabilityRequest

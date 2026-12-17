@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"os"
 	"path/filepath"
 	"strconv"
 )
@@ -50,6 +51,12 @@ func verifyWindowsRelayCapacityLegacyFloorHeld(lease *windowsRelayHostOperationL
 	if policyDigest != "" {
 		return verifyWindowsRelayCapacityDenyPolicyHeld(lease, plan.binding.Project,
 			plan.binding.RelayID, plan.binding.Generation, expected, policyDigest)
+	}
+	for _, name := range []string{"relay-deny-policy-key-v1", "relay-deny-policy-activated-v1.json",
+		"relay-deny-policy-v1.json"} {
+		if _, err := os.Lstat(filepath.Join(lease.control, name)); !errors.Is(err, os.ErrNotExist) {
+			return errWindowsRelayCapacityLegacyFloor
+		}
 	}
 	return nil
 }

@@ -88,19 +88,31 @@ func (session *relayWindowsOrdinaryAuthoritySession) schemaHostSessionID() strin
 	return hex.EncodeToString(digest[:])
 }
 
-// waitCapacitySchema returns an authenticated operator-triggered operation ID,
-// never a schema permit. The caller must take a new F+ABSENT snapshot and
-// perform the full Host challenge/PREPARE exchange before any DDL.
-func (session *relayWindowsOrdinaryAuthoritySession) waitCapacitySchema(ctx context.Context) (string, error) {
+// waitCapacityAction distinguishes the signed native rebound from a signed
+// legacy cutover request. Neither answer is itself a schema or F permit.
+func (session *relayWindowsOrdinaryAuthoritySession) waitCapacityAction(ctx context.Context) (string,
+	*relayWindowsCapacityCutoverSignal, error) {
 	if session == nil || session.client == nil || session.secret == [32]byte{} || !session.binding.valid() {
-		return "", errRelayHostObservationDenied
+		return "", nil, errRelayHostObservationDenied
 	}
 	raw, err := session.client.exchangeFrame(ctx, []byte(`{"operation":"capacity-wait"}`))
 	if err != nil || len(raw) > relayWindowsFrameLimit {
-		return "", errRelayHostObservationDenied
+		return "", nil, errRelayHostObservationDenied
+	}
+	return decodeRelayWindowsCapacityAction(raw, session.secret, session.client.discovery.runtimeID)
+}
+
+func decodeRelayWindowsCapacityAction(raw []byte, secret [32]byte, runtimeInstanceID string) (string,
+	*relayWindowsCapacityCutoverSignal, error) {
+	if secret == [32]byte{} || !validHexID(runtimeInstanceID, 64) || len(raw) > relayWindowsFrameLimit {
+		return "", nil, errRelayHostObservationDenied
 	}
 	if bytes.Equal(raw, []byte(`{"operation":"capacity-idle"}`)) {
-		return "", nil
+		return "", nil, nil
+	}
+	if bytes.Contains(raw, []byte(`"capacity-cutover-ready"`)) {
+		signal, err := decodeRelayWindowsCapacityCutoverSignal(raw, secret, runtimeInstanceID)
+		return "", signal, err
 	}
 	var ready struct {
 		Operation         string `json:"operation"`
@@ -111,18 +123,18 @@ func (session *relayWindowsOrdinaryAuthoritySession) waitCapacitySchema(ctx cont
 		MAC               string `json:"mac"`
 	}
 	if json.Unmarshal(raw, &ready) != nil {
-		return "", errRelayHostObservationDenied
+		return "", nil, errRelayHostObservationDenied
 	}
 	canonical, _ := json.Marshal(ready)
 	if !bytes.Equal(raw, canonical) || ready.Operation != "capacity-ready" || ready.Phase != "RUNTIME_REBOUND" ||
 		!validHexID(ready.IntentDigest, 64) || !validHexID(ready.OperationID, 64) ||
 		ready.OperationID == relayCapacityZeroDigest ||
-		ready.RuntimeInstanceID != session.client.discovery.runtimeID || !validHexID(ready.MAC, 64) ||
-		!hmac.Equal([]byte(ready.MAC), []byte(relayWindowsSchemaMAC(session.secret, relayWindowsSchemaWaitDomain,
+		ready.RuntimeInstanceID != runtimeInstanceID || !validHexID(ready.MAC, 64) ||
+		!hmac.Equal([]byte(ready.MAC), []byte(relayWindowsSchemaMAC(secret, relayWindowsSchemaWaitDomain,
 			ready.Phase, ready.IntentDigest, ready.OperationID, ready.RuntimeInstanceID))) {
-		return "", errRelayHostObservationDenied
+		return "", nil, errRelayHostObservationDenied
 	}
-	return ready.OperationID, nil
+	return ready.OperationID, nil, nil
 }
 
 // exchangeSchema is deliberately internal. The native Host lane routes these

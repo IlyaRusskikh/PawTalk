@@ -5,19 +5,128 @@ package main
 import (
 	"context"
 	"errors"
+	"sync"
+	"sync/atomic"
 	"time"
+
+	"golang.org/x/sys/windows"
 )
 
 var errWindowsRelayCapacityPinnedActivation = errors.New("Windows Relay capacity operator activation is unavailable")
 
 type windowsRelayPinnedCommunitySession struct {
-	session *windowsRelayCommunityAuthoritySession
-	process *windowsRelayCommunityProcess
-	plan    windowsRelayQualifiedInstalledPlan
+	mu                   sync.RWMutex
+	session              *windowsRelayCommunityAuthoritySession
+	process              *windowsRelayCommunityProcess
+	plan                 windowsRelayQualifiedInstalledPlan
+	operatorProof        atomic.Pointer[windowsRelayCapacityOperatorProof]
+	cutoverCommitted     chan struct{}
+	cutoverOnce          sync.Once
+	cutoverAttempt       chan struct{}
+	cutoverAttemptOnce   sync.Once
+	cutoverReadySigned   chan struct{}
+	cutoverReadyDone     chan struct{}
+	cutoverReadyOnce     sync.Once
+	cutoverReadyDoneOnce sync.Once
+	cutoverExchangeDone  chan struct{}
+	cutoverExchangeOnce  sync.Once
+	sessionEnded         chan struct{}
+	cutoverWrapper       windows.Handle
+	cutoverPID           uint32
+}
+
+func (active *windowsRelayPinnedCommunitySession) markCutoverReadySigned() {
+	if active != nil && active.cutoverReadySigned != nil {
+		active.cutoverReadyOnce.Do(func() { close(active.cutoverReadySigned) })
+	}
+}
+
+func (active *windowsRelayPinnedCommunitySession) markCutoverAttempt() {
+	if active != nil && active.cutoverAttempt != nil {
+		active.cutoverAttemptOnce.Do(func() { close(active.cutoverAttempt) })
+	}
+}
+
+func (active *windowsRelayPinnedCommunitySession) pinCutoverWrapper() error {
+	if active == nil {
+		return errWindowsRelayCapacityPinnedActivation
+	}
+	active.mu.Lock()
+	defer active.mu.Unlock()
+	if active.process == nil || active.process.wrapper == 0 || active.process.wrapperPID == 0 ||
+		!active.process.live() {
+		return errWindowsRelayCapacityPinnedActivation
+	}
+	var pinned windows.Handle
+	if err := windows.DuplicateHandle(windows.CurrentProcess(), active.process.wrapper,
+		windows.CurrentProcess(), &pinned, 0, false, windows.DUPLICATE_SAME_ACCESS); err != nil {
+		return err
+	}
+	if actual, err := windows.GetProcessId(pinned); err != nil || actual != active.process.wrapperPID ||
+		!windowsRelayMatchesImage(pinned, executable()) {
+		_ = windows.CloseHandle(pinned)
+		return errWindowsRelayCapacityPinnedActivation
+	}
+	active.cutoverWrapper = pinned
+	active.cutoverPID = active.process.wrapperPID
+	return nil
+}
+
+func (active *windowsRelayPinnedCommunitySession) closeCutoverWrapper() {
+	if active == nil {
+		return
+	}
+	active.mu.Lock()
+	defer active.mu.Unlock()
+	if active.cutoverWrapper != 0 {
+		_ = windows.CloseHandle(active.cutoverWrapper)
+		active.cutoverWrapper = 0
+	}
+}
+
+func (active *windowsRelayPinnedCommunitySession) markCutoverCommitted() {
+	if active != nil && active.cutoverCommitted != nil {
+		active.cutoverOnce.Do(func() { close(active.cutoverCommitted) })
+	}
+}
+
+func (active *windowsRelayPinnedCommunitySession) markCutoverExchangeDone() {
+	if active != nil && active.cutoverReadyDone != nil {
+		select {
+		case <-active.cutoverReadySigned:
+			active.cutoverReadyDoneOnce.Do(func() { close(active.cutoverReadyDone) })
+		default:
+		}
+	}
+	if active != nil && active.cutoverExchangeDone != nil {
+		select {
+		case <-active.cutoverAttempt:
+		default:
+			return
+		}
+		active.cutoverExchangeOnce.Do(func() { close(active.cutoverExchangeDone) })
+	}
+}
+
+type windowsRelayCapacityOperatorProof struct {
+	plan         windowsRelayQualifiedInstalledPlan
+	intentDigest string
+	operationID  string
+	f            windowsRelaySchemaObservation
+	policyDigest string
+}
+
+func (active *windowsRelayPinnedCommunitySession) live() bool {
+	if active == nil {
+		return false
+	}
+	active.mu.RLock()
+	defer active.mu.RUnlock()
+	return active.process != nil && active.process.live()
 }
 
 func (owner *windowsRelayResidentOwner) publishPinnedCommunitySession(active *windowsRelayPinnedCommunitySession) bool {
-	if owner == nil || active == nil || active.session == nil || active.process == nil || !active.process.live() {
+	if owner == nil || active == nil || active.session == nil || !active.live() {
 		return false
 	}
 	owner.mu.Lock()
@@ -26,6 +135,7 @@ func (owner *windowsRelayResidentOwner) publishPinnedCommunitySession(active *wi
 		return false
 	}
 	owner.community = active
+	owner.communityCurrent.Store(active)
 	return true
 }
 
@@ -34,6 +144,7 @@ func (owner *windowsRelayResidentOwner) clearPinnedCommunitySession(active *wind
 		owner.mu.Lock()
 		if owner.community == active {
 			owner.community = nil
+			owner.communityCurrent.CompareAndSwap(active, nil)
 		}
 		owner.mu.Unlock()
 	}
@@ -42,6 +153,7 @@ func (owner *windowsRelayResidentOwner) clearPinnedCommunitySession(active *wind
 type windowsRelayFreshPinnedObservation struct {
 	active   *windowsRelayPinnedCommunitySession
 	snapshot *windowsRelayCapacitySignedSnapshot
+	policy   *windowsRelayCapacityPolicySnapshot
 }
 
 // The start sequence is captured after the administrator arrives at the
@@ -55,7 +167,7 @@ func (owner *windowsRelayResidentOwner) awaitFreshLegacyCapacityObservation(ctx 
 	owner.mu.Lock()
 	active := owner.community
 	available := !owner.closing && active != nil && !active.plan.native &&
-		active.plan.binding == expected && active.process.live()
+		active.plan.binding == expected && active.live()
 	owner.mu.Unlock()
 	if !available {
 		return denied, errWindowsRelayCapacityPinnedActivation
@@ -66,7 +178,7 @@ func (owner *windowsRelayResidentOwner) awaitFreshLegacyCapacityObservation(ctx 
 	startedAt := time.Now()
 	changed := session.capacityChanged
 	session.mu.Unlock()
-	for changed != nil && ctx.Err() == nil && active.process.live() {
+	for changed != nil && ctx.Err() == nil && active.live() {
 		select {
 		case <-ctx.Done():
 			return denied, errWindowsRelayCapacityPinnedActivation
@@ -76,6 +188,7 @@ func (owner *windowsRelayResidentOwner) awaitFreshLegacyCapacityObservation(ctx 
 		sequence, seenAt := session.capacitySequence, session.capacitySeenAt
 		changed = session.capacityChanged
 		snapshot := session.capacitySnapshot.Load()
+		policy := session.policySnapshot.Load()
 		session.mu.Unlock()
 		if sequence <= startSequence || seenAt.Before(startedAt) {
 			continue
@@ -84,11 +197,16 @@ func (owner *windowsRelayResidentOwner) awaitFreshLegacyCapacityObservation(ctx 
 		stillCurrent := !owner.closing && owner.community == active
 		owner.mu.Unlock()
 		if snapshot == nil || snapshot.sequence != sequence || snapshot.seenAt != seenAt ||
-			snapshot.f.state != "ABSENT" || !stillCurrent || !active.process.live() ||
+			snapshot.f.state != "ABSENT" || !stillCurrent || !active.live() ||
 			time.Since(seenAt) > 5*time.Second || ctx.Err() != nil {
 			return denied, errWindowsRelayCapacityPinnedActivation
 		}
-		return windowsRelayFreshPinnedObservation{active, snapshot}, nil
+		if policy != nil && (policy.seenAt.Before(startedAt) || policy.seenAt.After(seenAt) ||
+			time.Since(policy.seenAt) > 5*time.Second || policy.f.revision != snapshot.f.revision ||
+			policy.f.operation != snapshot.f.operation || policy.f.digest != snapshot.f.digest) {
+			return denied, errWindowsRelayCapacityPinnedActivation
+		}
+		return windowsRelayFreshPinnedObservation{active, snapshot, policy}, nil
 	}
 	return denied, errWindowsRelayCapacityPinnedActivation
 }

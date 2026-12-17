@@ -35,6 +35,7 @@ type windowsRelayCommunityAuthoritySession struct {
 	capacitySeenAt   time.Time
 	capacityChanged  chan struct{}
 	capacitySnapshot atomic.Pointer[windowsRelayCapacitySignedSnapshot]
+	policySnapshot   atomic.Pointer[windowsRelayCapacityPolicySnapshot]
 	schemaNonce      string
 	schemaDigest     string
 	schemaIssued     time.Time
@@ -213,6 +214,7 @@ func (session *windowsRelayCommunityAuthoritySession) clear() {
 		clear(session.capacityObserved)
 		session.capacityObserved = nil
 		session.capacitySnapshot.Store(nil)
+		session.policySnapshot.Store(nil)
 		if session.capacityChanged != nil {
 			close(session.capacityChanged)
 			session.capacityChanged = nil
@@ -313,9 +315,15 @@ func (session *windowsRelayCommunityAuthoritySession) handle(ctx context.Context
 		session.capacitySeenAt = time.Now()
 		observed, valid := windowsRelaySchemaObservationFromRaw(session.capacityObserved)
 		if valid {
+			if policy := session.policySnapshot.Load(); policy != nil &&
+				(policy.f.revision != observed.revision || policy.f.operation != observed.operation ||
+					policy.f.digest != observed.digest) {
+				session.policySnapshot.Store(nil)
+			}
 			session.capacitySnapshot.Store(&windowsRelayCapacitySignedSnapshot{
 				sequence: session.capacitySequence, seenAt: session.capacitySeenAt, f: observed})
 		} else {
+			session.policySnapshot.Store(nil)
 			session.capacitySnapshot.Store(nil)
 		}
 		close(session.capacityChanged)
@@ -328,5 +336,22 @@ func (session *windowsRelayCommunityAuthoritySession) handle(ctx context.Context
 	if bytes.Contains(request, []byte("capacity-")) {
 		return nil, errWindowsRelayCommunityAuthority
 	}
-	return session.exchange(ctx, request, live)
+	reply, err := session.exchange(ctx, request, live)
+	if err != nil {
+		return nil, err
+	}
+	if windowsRelayIsDenyCapability(request) {
+		proof, err := verifyWindowsRelayCapacityLegacyPolicyReply(request, reply, session.binding,
+			session.secret, time.Now().UnixMilli())
+		if err != nil {
+			session.policySnapshot.Store(nil)
+			return nil, errWindowsRelayCommunityAuthority
+		}
+		if proof != nil {
+			session.policySnapshot.Store(proof)
+		} else {
+			session.policySnapshot.Store(nil)
+		}
+	}
+	return reply, nil
 }

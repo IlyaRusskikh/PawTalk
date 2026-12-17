@@ -755,6 +755,19 @@ def check_windows_community_start(root):
     _ordinary_community_start_plan(root)
 
 
+def check_windows_community_bridge_candidate(root):
+    """Read-only exact-image qualification before persisting a capacity intent."""
+    import re
+    from .release import COMMUNITY_ONLY_BRIDGE_ARTIFACTS
+    _, state, _, _ = _ordinary_community_start_plan(root)
+    artifact = state.get('windows')
+    checksum = artifact.get('sha256') if isinstance(artifact, dict) else None
+    if (state.get('localPackage') or not isinstance(checksum, str)
+            or not re.fullmatch(r'[a-f0-9]{64}', checksum)
+            or checksum not in COMMUNITY_ONLY_BRIDGE_ARTIFACTS['windows']):
+        raise ValueError('Installed Community-only bridge is not qualified')
+
+
 def check_windows_community_start_ready(root):
     """Privileged SCM preflight; confirm the barrier is already durable."""
     runtime, state, _, mode = _ordinary_community_start_plan(root)

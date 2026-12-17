@@ -2992,6 +2992,7 @@ def arguments(argv):
         sub.add_parser(name)
     sub.add_parser('check-windows-community-start')
     sub.add_parser('check-windows-community-start-ready')
+    sub.add_parser('check-windows-community-bridge-candidate')
     sub.add_parser('prepare-windows-community-start')
     recovered = sub.add_parser('run-recovered-community')
     recovered.add_argument('operation')
@@ -3456,14 +3457,18 @@ def main(argv=None):
         print('PawTalk manager protocol 1 OK')
         return 0
     try:
-        if args.command in ('check-windows-community-start', 'check-windows-community-start-ready'):
+        if args.command in ('check-windows-community-start', 'check-windows-community-start-ready',
+                            'check-windows-community-bridge-candidate'):
             if not WINDOWS:
                 raise ValueError('Windows service operation')
             # The Go host holds registration; the caller can hold the
             # operation lock. This child only reads the current launch plan.
-            from .native import check_windows_community_start, check_windows_community_start_ready
+            from .native import (check_windows_community_start, check_windows_community_start_ready,
+                                 check_windows_community_bridge_candidate)
             if args.command == 'check-windows-community-start-ready':
                 check_windows_community_start_ready(args.root)
+            elif args.command == 'check-windows-community-bridge-candidate':
+                check_windows_community_bridge_candidate(args.root)
             else:
                 check_windows_community_start(args.root)
             return 0

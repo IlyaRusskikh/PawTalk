@@ -1,0 +1,39 @@
+//go:build windows
+
+package main
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestWindowsRelayCapacityCutoverStatusRetainedMarker(t *testing.T) {
+	root := t.TempDir()
+	owner := &windowsRelayResidentOwner{root: root}
+	if got := string(owner.capacityCutoverObservation(context.Background())); !strings.Contains(got, "NO_CUTOVER_ATTEMPT") {
+		t.Fatal(got)
+	}
+	control := filepath.Join(root, "var", "lib", "pawtalk-manager")
+	if err := os.MkdirAll(control, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(control, windowsRelayCapacityOperatorIntentFile), []byte("retained"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if got := string(owner.capacityCutoverObservation(context.Background())); !strings.Contains(got, "OPERATOR_REQUESTED_RELAY_CLOSED") {
+		t.Fatal(got)
+	}
+	if err := os.WriteFile(filepath.Join(control, windowsRelayHostCutoverFilename), []byte("partial"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if got := string(owner.capacityCutoverObservation(context.Background())); !strings.Contains(got, "RELAY_CUTOVER_INCOMPLETE") {
+		t.Fatal(got)
+	}
+	owner.capacityCutoverStatus.Store(windowsRelayCutoverStopUnverified)
+	if got := string(owner.capacityCutoverObservation(context.Background())); !strings.Contains(got, "RELAY_OLD_SERVER_STOP_UNVERIFIED") {
+		t.Fatal(got)
+	}
+}

@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -20,7 +21,8 @@ func testWindowsRelayDenyCapabilityWire(t *testing.T, binding windowsRelayWorker
 	request.Head.Operation = strings.Repeat("b", 64)
 	request.Head.Digest = strings.Repeat("c", 64)
 	fields := []string{binding.Project, binding.RelayID, binding.Generation, binding.RuntimeID,
-		request.Nonce, "1", "900", "5900", "2", request.Head.Operation, request.Head.Digest}
+		request.Nonce, "1", strconv.FormatInt(request.IssuedAtMS, 10),
+		strconv.FormatInt(request.ExpiresAtMS, 10), "2", request.Head.Operation, request.Head.Digest}
 	mac, err := windowsRelayHostFrameMAC(secret, windowsRelayDenyCapabilityRequestDomain, fields)
 	if err != nil {
 		t.Fatal(err)

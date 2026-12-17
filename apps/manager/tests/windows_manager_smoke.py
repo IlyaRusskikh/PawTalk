@@ -34,6 +34,10 @@ if '--installer' in sys.argv and not scm:
     raise RuntimeError('--installer requires --scm and Administrator')
 if '--ear23-community-scm' in sys.argv and not scm:
     raise RuntimeError('--ear23-community-scm requires isolated real SCM')
+if not scm:
+    # Native registration requires a protected installation directly under
+    # ProgramData; the TEMP-backed console fixture cannot launch Server.
+    raise RuntimeError('Windows Server smoke requires --scm with an elevated ProgramData installation')
 root = (Path(os.environ['ProgramData'])/('PawTalk-CI-'+fixtures.name.removeprefix('pawtalk-windows-manager-'))) if scm else fixtures/'host'
 roots = [root]
 if scm and not ctypes.windll.shell32.IsUserAnAdmin():

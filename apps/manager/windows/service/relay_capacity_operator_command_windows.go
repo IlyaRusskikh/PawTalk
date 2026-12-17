@@ -1,0 +1,182 @@
+//go:build windows
+
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"path/filepath"
+	"time"
+
+	"golang.org/x/sys/windows"
+)
+
+var errWindowsRelayCapacityOperatorCommand = errors.New("Windows Relay capacity preparation was rejected")
+
+type windowsRelayCapacityOperatorCommand struct {
+	Action     string `json:"action"`
+	Project    string `json:"project"`
+	RelayID    string `json:"relayId"`
+	Generation string `json:"generation"`
+}
+
+type windowsRelayCapacityOperatorResult struct {
+	Phase                string `json:"phase"`
+	Project              string `json:"project"`
+	RelayID              string `json:"relayId"`
+	Generation           string `json:"generation"`
+	RuntimeInstanceID    string `json:"runtimeInstanceID"`
+	ServerArtifactSHA256 string `json:"serverArtifactSHA256"`
+	OperationID          string `json:"operationID"`
+	IntentDigest         string `json:"intentDigest"`
+}
+
+func parseWindowsRelayCapacityOperatorCommand(raw string) (windowsRelayCapacityOperatorCommand, bool) {
+	var command windowsRelayCapacityOperatorCommand
+	if len(raw) == 0 || len(raw) > windowsRelayOperatorCommandLimit ||
+		rejectDuplicateJSON([]byte(raw)) != nil || json.Unmarshal([]byte(raw), &command) != nil ||
+		command.Action != "prepare-native" || !windowsRelayFloorProject.MatchString(command.Project) ||
+		!windowsRelayLaunchHex(command.RelayID, 64) || !windowsRelayLaunchHex(command.Generation, 64) {
+		return windowsRelayCapacityOperatorCommand{}, false
+	}
+	canonical, err := json.Marshal(command)
+	return command, err == nil && string(canonical) == raw
+}
+
+func windowsRelayCapacitySameInstalledPlan(previous, current windowsRelayQualifiedInstalledPlan) bool {
+	return !previous.native && !current.native && previous.root == current.root &&
+		previous.binding.Project == current.binding.Project &&
+		previous.binding.RelayID == current.binding.RelayID &&
+		previous.binding.Generation == current.binding.Generation &&
+		previous.serverImage == current.serverImage && previous.workDir == current.workDir &&
+		previous.dataDir == current.dataDir && previous.imageSHA256 == current.imageSHA256 &&
+		previous.liveKitSHA256 == current.liveKitSHA256 &&
+		previous.archiveSHA256 == current.archiveSHA256 &&
+		previous.stateBinding == current.stateBinding && previous.genesis == current.genesis
+}
+
+func (owner *windowsRelayResidentOwner) legacyCapacityReady(active *windowsRelayPinnedCommunitySession) (windowsRelayCapacityReadyIntent, bool) {
+	if !windowsRelayCapacityCutoverLifecycleReady || owner == nil || active == nil || owner.life.Err() != nil || owner.communityCurrent.Load() != active ||
+		!active.live() || active.plan.native {
+		return windowsRelayCapacityReadyIntent{}, false
+	}
+	proof := active.operatorProof.Load()
+	if proof == nil || !windowsRelayCapacitySameInstalledPlan(active.plan, proof.plan) {
+		return windowsRelayCapacityReadyIntent{}, false
+	}
+	user, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil || !user.User.Sid.IsValid() {
+		return windowsRelayCapacityReadyIntent{}, false
+	}
+	control := filepath.Join(owner.root, "var", "lib", "pawtalk-manager")
+	if !windowsRelayCapacityOperatorFreshArtifacts(control) {
+		return windowsRelayCapacityReadyIntent{}, false
+	}
+	record, err := readWindowsRelayCapacityOperatorIntent(control, user.User.Sid)
+	if err != nil || record.RecordDigest != proof.intentDigest ||
+		record.ServerArtifactSHA256 != windowsRelayInstalledArtifactDigest(proof.plan.imageSHA256) ||
+		record.Activation.Project != active.plan.binding.Project ||
+		record.Activation.RelayID != active.plan.binding.RelayID ||
+		record.Activation.Generation != active.plan.binding.Generation ||
+		record.Activation.RuntimeID != active.session.runtimeID ||
+		record.Activation.OperationID != proof.operationID ||
+		record.Activation.FRevision != proof.f.revision ||
+		record.Activation.FOperation != proof.f.operation || record.Activation.FDigest != proof.f.digest {
+		return windowsRelayCapacityReadyIntent{}, false
+	}
+	return windowsRelayCapacityReadyIntent{digest: record.RecordDigest, operationID: record.Activation.OperationID}, true
+}
+
+// Called only by the authenticated elevated recovery pipe. This persists an
+// operator request, not a cutover permit or authority to open Relay.
+func (owner *windowsRelayResidentOwner) prepareCapacityNative(ctx context.Context,
+	raw string, authorizedOperator func() bool) ([]byte, error) {
+	command, valid := parseWindowsRelayCapacityOperatorCommand(raw)
+	if !valid || owner == nil || ctx == nil || ctx.Err() != nil ||
+		authorizedOperator == nil || !authorizedOperator() || owner.life.Err() != nil {
+		return nil, errWindowsRelayCapacityOperatorCommand
+	}
+	active := owner.communityCurrent.Load()
+	if active == nil || active.plan.native || !active.live() ||
+		active.plan.binding.Project != command.Project ||
+		active.plan.binding.RelayID != command.RelayID ||
+		active.plan.binding.Generation != command.Generation {
+		return nil, errWindowsRelayCapacityOperatorCommand
+	}
+	// Requalify the installed artifact and the current Host floor after the
+	// operator action. The original launch plan's F hash may legitimately be
+	// old after membership changes; no admin-supplied hash is accepted.
+	current, err := owner.inspectInstalledPlan(ctx)
+	if err != nil || !windowsRelayCapacitySameInstalledPlan(active.plan, current) ||
+		owner.communityCurrent.Load() != active || !active.live() {
+		return nil, errWindowsRelayCapacityOperatorCommand
+	}
+	// The retained intent itself forces the next SCM start through the
+	// Community-only bridge. Verify the exact selected artifact is qualified
+	// before writing that irreversible evidence.
+	if python(ctx, windowsManagerBootstrapScript(), "--root", owner.root,
+		"check-windows-community-bridge-candidate").Run() != nil {
+		return nil, errWindowsRelayCapacityOperatorCommand
+	}
+	current.binding.RuntimeID = active.plan.binding.RuntimeID
+	fresh, err := owner.awaitFreshLegacyCapacityObservation(ctx, current.binding)
+	if err != nil || fresh.active != active || fresh.snapshot == nil {
+		return nil, errWindowsRelayCapacityOperatorCommand
+	}
+	var operation [32]byte
+	if _, err := rand.Read(operation[:]); err != nil || operation == [32]byte{} {
+		return nil, errWindowsRelayCapacityOperatorCommand
+	}
+	activation := windowsRelayCapacityFirstIntent{SchemaVersion: "1", Project: command.Project,
+		RelayID: command.RelayID, Generation: command.Generation, RuntimeID: active.session.runtimeID,
+		FRevision: fresh.snapshot.f.revision, FOperation: fresh.snapshot.f.operation,
+		FDigest: fresh.snapshot.f.digest, OperationID: hex.EncodeToString(operation[:])}
+	user, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil || !user.User.Sid.IsValid() {
+		return nil, errWindowsRelayCapacityOperatorCommand
+	}
+	lease, err := acquireWindowsRelayHostOperationLock(ctx, owner.root)
+	if err != nil {
+		return nil, errWindowsRelayCapacityOperatorCommand
+	}
+	defer lease.close()
+	policyDigest := ""
+	if fresh.policy != nil {
+		policyDigest = fresh.policy.policyDigest
+	}
+	verifiedLive := func(requested windowsRelayCapacityFirstIntent, artifact string) bool {
+		if requested.Project != command.Project || requested.RelayID != command.RelayID ||
+			requested.Generation != command.Generation || requested.RuntimeID != active.session.runtimeID ||
+			requested.FRevision != fresh.snapshot.f.revision ||
+			requested.FOperation != fresh.snapshot.f.operation || requested.FDigest != fresh.snapshot.f.digest ||
+			artifact != windowsRelayInstalledArtifactDigest(current.imageSHA256) ||
+			ctx.Err() != nil || owner.life.Err() != nil || owner.communityCurrent.Load() != active ||
+			!active.live() || active.session.capacitySnapshot.Load() != fresh.snapshot ||
+			time.Since(fresh.snapshot.seenAt) < 0 || time.Since(fresh.snapshot.seenAt) > 5*time.Second {
+			return false
+		}
+		if fresh.policy != nil && (active.session.policySnapshot.Load() != fresh.policy ||
+			time.Since(fresh.policy.seenAt) < 0 || time.Since(fresh.policy.seenAt) > 5*time.Second) {
+			return false
+		}
+		return verifyWindowsRelayCapacityLegacyFloorHeld(lease, owner.root, current, fresh.snapshot.f,
+			policyDigest) == nil
+	}
+	permit, err := prepareWindowsRelayCapacityOperatorIntentForOwner(lease, user.User.Sid, activation,
+		windowsRelayInstalledArtifactDigest(current.imageSHA256),
+		func(windowsRelayCapacityFirstIntent) bool { return authorizedOperator() }, verifiedLive)
+	if err != nil || permit == nil {
+		return nil, errWindowsRelayCapacityOperatorCommand
+	}
+	active.operatorProof.Store(&windowsRelayCapacityOperatorProof{plan: current,
+		intentDigest: permit.record.RecordDigest, operationID: activation.OperationID,
+		f: fresh.snapshot.f, policyDigest: policyDigest})
+	result := windowsRelayCapacityOperatorResult{Phase: "OPERATOR_REQUESTED", Project: command.Project,
+		RelayID: command.RelayID, Generation: command.Generation, RuntimeInstanceID: active.session.runtimeID,
+		ServerArtifactSHA256: windowsRelayInstalledArtifactDigest(current.imageSHA256),
+		OperationID:          activation.OperationID, IntentDigest: permit.record.RecordDigest}
+	return json.Marshal(result)
+}

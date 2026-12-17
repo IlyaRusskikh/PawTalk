@@ -238,9 +238,14 @@ func (published *windowsRelayCommunityDiscovery) close() error {
 
 func (published *windowsRelayCommunityDiscovery) serve(ctx context.Context,
 	handle func(context.Context, []byte, func() bool) ([]byte, error)) (result error) {
+	return published.serveWithComplete(ctx, handle, nil)
+}
+
+func (published *windowsRelayCommunityDiscovery) serveWithComplete(ctx context.Context,
+	handle func(context.Context, []byte, func() bool) ([]byte, error), exchangeComplete func()) (result error) {
 	if published == nil || published.file == 0 || published.host == nil {
 		return errWindowsRelayCommunityDiscovery
 	}
 	defer func() { result = errors.Join(result, published.close()) }()
-	return published.host.serve(ctx, handle)
+	return published.host.serveWithComplete(ctx, handle, exchangeComplete)
 }

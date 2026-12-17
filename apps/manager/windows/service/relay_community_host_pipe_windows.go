@@ -72,6 +72,11 @@ func (host *windowsRelayCommunityHostPipe) close() {
 // check live immediately before any durable state change or response.
 func (host *windowsRelayCommunityHostPipe) serve(ctx context.Context,
 	handle func(context.Context, []byte, func() bool) ([]byte, error)) error {
+	return host.serveWithComplete(ctx, handle, nil)
+}
+
+func (host *windowsRelayCommunityHostPipe) serveWithComplete(ctx context.Context,
+	handle func(context.Context, []byte, func() bool) ([]byte, error), exchangeComplete func()) error {
 	if host == nil || host.transport == nil || host.process == nil || handle == nil ||
 		host.transport.pid != host.process.serverPID || !host.transport.matchesPinnedProcess() || !host.process.live() {
 		return errWindowsRelayCommunityHostPipe
@@ -96,7 +101,7 @@ func (host *windowsRelayCommunityHostPipe) serve(ctx context.Context,
 			}
 		}
 	}()
-	err := transport.serve(active, func(call context.Context, request []byte, peerLive func() bool) ([]byte, error) {
+	err := transport.serveWithExchangeComplete(active, func(call context.Context, request []byte, peerLive func() bool) ([]byte, error) {
 		live := func() bool { return host.process.live() && peerLive() }
 		if !live() {
 			return nil, errWindowsRelayCommunityHostPipe
@@ -106,7 +111,7 @@ func (host *windowsRelayCommunityHostPipe) serve(ctx context.Context,
 			return nil, errWindowsRelayCommunityHostPipe
 		}
 		return reply, err
-	})
+	}, nil, exchangeComplete)
 	cancel()
 	<-watchDone
 	return err
