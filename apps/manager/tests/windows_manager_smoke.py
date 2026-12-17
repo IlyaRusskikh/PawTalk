@@ -788,8 +788,10 @@ try:
                             reason=json.loads(result.stdout).get('error','missing')
                         except (ValueError,TypeError):
                             reason='invalid-response'
+                        free_mib=shutil.disk_usage(os.environ['ProgramData']).free//(1024*1024)
                         assert False,(f'Desktop {action} failed: code={result.returncode}, reason={reason!r}, '
-                                      f'setup_journal={(install_root/"var/lib/pawtalk-manager/setup.json").exists()}')
+                                      f'setup_journal={(install_root/"var/lib/pawtalk-manager/setup.json").exists()}, '
+                                      f'free_mib={free_mib}')
                     return json.loads(result.stdout)['value']
                 snapshot=desktop('snapshot',{})
                 assert snapshot['setupRequired'] is True

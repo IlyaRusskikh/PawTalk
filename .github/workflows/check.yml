@@ -304,6 +304,10 @@ jobs:
       - name: Build Windows Manager TUI installer
         if: steps.scope.outputs.manager == 'true'
         run: node apps/manager/windows/scripts/build-manager-windows.mjs --tui-only
+      - name: Verify native Relay capacity cutover with isolated Windows SCM
+        if: inputs.ear23_native_cutover_scm_qa && steps.scope.outputs.host == 'true' && matrix.runner == 'windows-2025'
+        run: node apps/manager/windows/scripts/windows-manager-smoke.mjs --scm --ear23-native-cutover-scm
+        timeout-minutes: 25
       - name: Verify standalone Manager TUI bootstrap
         if: steps.scope.outputs.manager == 'true'
         run: |
@@ -326,10 +330,6 @@ jobs:
       - name: Verify EAR-23 Community-only recovery with isolated Windows SCM
         if: inputs.ear23_scm_qa && steps.scope.outputs.host == 'true' && matrix.runner == 'windows-2025'
         run: node apps/manager/windows/scripts/windows-manager-smoke.mjs --scm --ear23-community-scm
-      - name: Verify native Relay capacity cutover with isolated Windows SCM
-        if: inputs.ear23_native_cutover_scm_qa && steps.scope.outputs.host == 'true' && matrix.runner == 'windows-2025'
-        run: node apps/manager/windows/scripts/windows-manager-smoke.mjs --scm --ear23-native-cutover-scm
-        timeout-minutes: 25
       - name: Verify protected migration and rollback with Windows SCM
         if: steps.scope.outputs.host == 'true'
         run: |
