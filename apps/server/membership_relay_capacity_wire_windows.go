@@ -20,10 +20,15 @@ import (
 	"golang.org/x/sys/windows/svc/mgr"
 )
 
-// EAR-23 ordinary Windows capacity transport prerequisite. Nothing in normal
-// Server startup calls it yet. Discovery and this transport never authorize an
-// OPEN command: the later C/S verifier must check the Host authority itself.
+// EAR-23 ordinary Windows capacity transport prerequisite. The managed ordinary
+// Server uses it for observation; the discovery and transport never authorize
+// OPEN: the later C/S verifier must check the Host authority itself.
 var errRelayWindowsCapacityWire = errors.New("unqualified Windows Relay capacity Host channel")
+var errRelayWindowsCapacityRoot = errors.New("CAPACITY_ROOT_UNVERIFIED")
+var errRelayWindowsCapacityService = errors.New("CAPACITY_SERVICE_UNVERIFIED")
+var errRelayWindowsCapacityDiscovery = errors.New("CAPACITY_DISCOVERY_UNVERIFIED")
+var errRelayWindowsCapacityManager = errors.New("CAPACITY_MANAGER_UNVERIFIED")
+var errRelayWindowsCapacityPipe = errors.New("CAPACITY_PIPE_UNVERIFIED")
 
 const relayWindowsCapacityDiscoveryFile = "relay-host-discovery-v1.json"
 const relayWindowsCapacityDiscoveryLimit = 512
@@ -87,18 +92,22 @@ func relayWindowsCapacityCurrentService(service *windows.SID) bool {
 func openRelayWindowsCapacityDiscovery(root string) (*relayWindowsCapacityDiscovery, error) {
 	programData, err := windows.KnownFolderPath(windows.FOLDERID_ProgramData, 0)
 	if err != nil || !filepath.IsAbs(root) || !strings.EqualFold(filepath.Dir(filepath.Clean(root)), programData) {
-		return nil, errRelayWindowsCapacityWire
+		return nil, errRelayWindowsCapacityRoot
 	}
 	service, err := relayWindowsCapacityServiceSID(root)
 	if err != nil || !relayWindowsCapacityCurrentService(service) {
-		return nil, errRelayWindowsCapacityWire
+		return nil, errRelayWindowsCapacityService
 	}
 	owner, err := windows.CreateWellKnownSid(windows.WinLocalSystemSid)
 	if err != nil {
 		return nil, errRelayWindowsCapacityWire
 	}
-	return openRelayWindowsCapacityDiscoveryForIdentity(relayWindowsCapacityDiscoveryPath(root), owner, service,
-		uint32(os.Getpid()))
+	discovery, err := openRelayWindowsCapacityDiscoveryForIdentity(relayWindowsCapacityDiscoveryPath(root), owner,
+		service, uint32(os.Getpid()))
+	if err != nil {
+		return nil, errRelayWindowsCapacityDiscovery
+	}
+	return discovery, nil
 }
 
 // Test-injected identities allow native unprivileged fixtures. The production
@@ -306,7 +315,7 @@ func openRelayWindowsCapacityClient(root string) (*relayWindowsCapacityClient, e
 	manager, err := relayWindowsCapacityCurrentManager(root)
 	if err != nil {
 		discovery.close()
-		return nil, err
+		return nil, errRelayWindowsCapacityManager
 	}
 	defer windows.CloseHandle(manager)
 	owner, _ := windows.CreateWellKnownSid(windows.WinLocalSystemSid)
@@ -314,7 +323,7 @@ func openRelayWindowsCapacityClient(root string) (*relayWindowsCapacityClient, e
 	client, err := openRelayWindowsCapacityClientForProcess(discovery, manager, owner, service)
 	if err != nil {
 		discovery.close()
-		return nil, err
+		return nil, errRelayWindowsCapacityPipe
 	}
 	return client, nil
 }

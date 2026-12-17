@@ -72,7 +72,7 @@ func (session *relayWindowsOrdinaryAuthoritySession) close() {
 func openRelayWindowsOrdinaryAuthoritySession(ctx context.Context, root string) (*relayWindowsOrdinaryAuthoritySession, error) {
 	client, err := openRelayWindowsCapacityClient(root)
 	if err != nil {
-		return nil, errRelayHostObservationDenied
+		return nil, err
 	}
 	keep := false
 	defer func() {
@@ -305,19 +305,24 @@ func startWindowsOrdinaryRelayAuthorityObservation(ctx context.Context, store *m
 	}
 	root, ok := relayWindowsOrdinaryRoot(roomDir)
 	if !ok {
+		log.Print("DM Relay Host observation pending: CAPACITY_ROOM_ROOT_UNVERIFIED")
 		return func() {}
 	}
 	checkCtx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
+		lastPending := ""
 		for checkCtx.Err() == nil {
 			session, err := openRelayWindowsOrdinaryAuthoritySession(checkCtx, root)
 			verified := false
+			pending := "CAPACITY_BOOTSTRAP_UNVERIFIED"
 			if err == nil {
 				var protocol3 bool
+				pending = "CAPACITY_AUTHORITY_UNVERIFIED"
 				protocol3, err = session.verifyOrdinaryAuthority(checkCtx, store)
 				if err == nil {
+					pending = "CAPACITY_OBSERVATION_UNVERIFIED"
 					err = session.observeCapacity(checkCtx, store)
 				}
 				if err == nil {
@@ -398,6 +403,20 @@ func startWindowsOrdinaryRelayAuthorityObservation(ctx context.Context, store *m
 			if checkCtx.Err() == nil && verified {
 				log.Print("DM Relay Host schema transition stopped; Relay remains closed: ", err)
 				return
+			}
+			if checkCtx.Err() == nil {
+				if session == nil {
+					switch err {
+					case errRelayWindowsCapacityRoot, errRelayWindowsCapacityService,
+						errRelayWindowsCapacityDiscovery, errRelayWindowsCapacityManager,
+						errRelayWindowsCapacityPipe:
+						pending = err.Error()
+					}
+				}
+				if pending != lastPending {
+					log.Print("DM Relay Host observation pending: ", pending)
+					lastPending = pending
+				}
 			}
 			timer := time.NewTimer(2 * time.Second)
 			select {

@@ -333,6 +333,9 @@ def native_capacity_cutover_qa(controller, archive_sha):
         host_events = {marker: recent.count(marker) for marker in (
             'DM Relay Host authority verified', 'DM Relay Host schema transition stopped',
             'DM Relay Host cutover is waiting')}
+        host_events['pending_stages'] = list(dict.fromkeys(re.findall(
+            r'DM Relay Host observation pending: (CAPACITY_[A-Z_]+)', recent)))[-8:]
+        host_events['server_log_present'] = server_log.is_file()
         raise AssertionError('Installed operator prepare was rejected: '
                              f'code={prepared.returncode}, reason={reason!r}, stderr={prepared.stderr[:512]!r}, '
                              f'bridge={check.returncode}, bridge_stderr={check.stderr[:512]!r}, '

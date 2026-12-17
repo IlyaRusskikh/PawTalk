@@ -10,8 +10,8 @@ import (
 
 var errWindowsRelayCommunityHostPipe = errors.New("ordinary Community Server Host pipe could not be bound")
 
-// This endpoint is a transport prerequisite only. No caller creates it in the
-// production lifecycle yet, and it does not interpret or authorize commands.
+// This endpoint is a transport prerequisite only. The resident Manager creates
+// it for a pinned ordinary Community process; it cannot authorize commands.
 // The ordinary SCM Go grandchild must never be passed to newWindowsRelayHostPipe:
 // that constructor requires the separate Relay launch's SYSTEM-only process DACL.
 type windowsRelayCommunityHostPipe struct {
