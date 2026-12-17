@@ -3367,6 +3367,7 @@ def desktop_main(root,action):
             if (not controller.state_file.exists() or (controller.directory/'setup.json').exists()) and action not in ('apply','setup-server','inspect-server-package'): raise ValueError('No installed room')
             if action in ('backup-create', 'backup-restore'):
                 controller._require_backup_checkpoint()
+            if action == 'setup-server': controller._setup_stage = 'recover'
             controller.recover()
             value=desktop_execute(controller,action,request)
         print(json.dumps(dict(value=value),ensure_ascii=False)); return 0
@@ -3376,7 +3377,11 @@ def desktop_main(root,action):
     except (OSError,ValueError,RuntimeError,KeyError) as error:
         message=str(error)
         code='noCompatibleServer' if 'No compatible published Server' in message else 'alreadyConfigured' if 'already configured' in message else 'portsOccupied' if 'ports are occupied' in message else 'conflict' if 'changed elsewhere' in message else 'busy' if 'lock' in message.lower() or 'operation is' in message.lower() else 'failed'
-        print(json.dumps(dict(error=code))); return 1
+        response=dict(error=code)
+        stage=getattr(locals().get('controller'),'_setup_stage',None)
+        if action == 'setup-server' and stage in ('recover','request','candidate','preflight','package','journal','volume','start','manager-service'):
+            response['setupStage']=stage
+        print(json.dumps(response)); return 1
 
 
 def _linux_stop_intent_path(controller):

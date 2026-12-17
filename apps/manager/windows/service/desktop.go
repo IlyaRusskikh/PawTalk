@@ -185,6 +185,14 @@ func desktopBroker(pipe, token, root string) error {
 						result["error"] = "failed"
 					} else if response["error"] != nil {
 						result["error"] = response["error"]
+						if request.Action == "setup-server" {
+							if stage, ok := response["setupStage"].(string); ok {
+								switch stage {
+								case "recover", "request", "candidate", "preflight", "package", "journal", "volume", "start", "manager-service":
+									result["setupStage"] = stage
+								}
+							}
+						}
 					} else if runErr != nil {
 						result["error"] = "failed"
 					} else {

@@ -799,11 +799,15 @@ try:
                     result=subprocess.run([str(installed),'--root',str(install_root),'desktop',action],input=json.dumps(payload).encode(),capture_output=True,timeout=180)
                     if result.returncode:
                         try:
-                            reason=json.loads(result.stdout).get('error','missing')
+                            failure=json.loads(result.stdout)
+                            reason=failure.get('error','missing')
+                            setup_stage=failure.get('setupStage','unavailable')
                         except (ValueError,TypeError):
                             reason='invalid-response'
+                            setup_stage='unavailable'
                         free_mib=shutil.disk_usage(os.environ['ProgramData']).free//(1024*1024)
                         assert False,(f'Desktop {action} failed: code={result.returncode}, reason={reason!r}, '
+                                      f'setup_stage={setup_stage!r}, '
                                       f'setup_journal={(install_root/"var/lib/pawtalk-manager/setup.json").exists()}, '
                                       f'free_mib={free_mib}')
                     return json.loads(result.stdout)['value']

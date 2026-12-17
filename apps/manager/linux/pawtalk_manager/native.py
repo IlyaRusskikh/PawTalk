@@ -919,6 +919,7 @@ def install_manager_only(controller,source,language):
 
 def setup_server(controller,request,source):
     """Explicit first-run operation, serialized by the same lock as later updates."""
+    controller._setup_stage = 'request'
     import uuid
     from . import release,preflight
     from .config import validate,write_config,remove
@@ -935,6 +936,7 @@ def setup_server(controller,request,source):
     config=validate({**old,**values})
     keys=json.loads((controller.etc/'trust.json').read_text())
     archive=None
+    controller._setup_stage = 'candidate'
     if request['source']=='local':
         identifier=request['id']
         if not isinstance(identifier,str) or not re.fullmatch(r'[a-f0-9]{64}',identifier): raise ValueError('Invalid Server package identifier')
@@ -955,6 +957,7 @@ def setup_server(controller,request,source):
     if controller.state_file.exists():
         controller.runtime.stop(controller.state(),manager_values(controller))
         remove(controller.state_file)
+    controller._setup_stage = 'preflight'
     preflight.check(config)
     project=pending.get('project','pawtalk-'+uuid.uuid4().hex[:12])
     if not re.fullmatch(r'pawtalk-[a-f0-9]{12}',project): raise ValueError('Invalid setup journal')
@@ -964,17 +967,22 @@ def setup_server(controller,request,source):
     previous=getattr(controller.runtime,'server_bundle',None)
     controller.runtime.server_bundle=archive
     try:
+        controller._setup_stage = 'package'
         controller.runtime.pull(state)
+        controller._setup_stage = 'journal'
         save(journal,dict(project=project,config=config))
+        controller._setup_stage = 'volume'
         controller.runtime.create_volume(state)
         if pending.get('config',{}).get('PAWTALK_PUBLIC_IP',config['PAWTALK_PUBLIC_IP'])!=config['PAWTALK_PUBLIC_IP'] and (controller.runtime.data(state)/'state.json').exists():
             controller.runtime.command(state,config,'rebind')
         write_config(controller.etc/'config.env',config)
         atomic(controller.template,source_file(source,'compose.server.yaml').read_bytes())
         save(controller.state_file,state)
+        controller._setup_stage = 'start'
         controller.runtime.start(state,config)
         state['identity']=controller.runtime.healthy(state,config)
         save(controller.state_file,state)
+        controller._setup_stage = 'manager-service'
         for action in ['install-manager','start-manager']:
             if host(action,controller.root).returncode: raise RuntimeError('Windows service setup failed')
         remove(journal)

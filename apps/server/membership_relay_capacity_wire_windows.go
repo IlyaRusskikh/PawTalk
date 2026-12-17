@@ -24,11 +24,17 @@ import (
 // Server uses it for observation; the discovery and transport never authorize
 // OPEN: the later C/S verifier must check the Host authority itself.
 var errRelayWindowsCapacityWire = errors.New("unqualified Windows Relay capacity Host channel")
-var errRelayWindowsCapacityRoot = errors.New("CAPACITY_ROOT_UNVERIFIED")
-var errRelayWindowsCapacityService = errors.New("CAPACITY_SERVICE_UNVERIFIED")
-var errRelayWindowsCapacityDiscovery = errors.New("CAPACITY_DISCOVERY_UNVERIFIED")
-var errRelayWindowsCapacityManager = errors.New("CAPACITY_MANAGER_UNVERIFIED")
-var errRelayWindowsCapacityPipe = errors.New("CAPACITY_PIPE_UNVERIFIED")
+
+type relayWindowsCapacityStage string
+
+func (stage relayWindowsCapacityStage) Error() string { return string(stage) }
+
+const (
+	errRelayWindowsCapacityRoot      relayWindowsCapacityStage = "CAPACITY_ROOT_UNVERIFIED"
+	errRelayWindowsCapacityService   relayWindowsCapacityStage = "CAPACITY_SERVICE_UNVERIFIED"
+	errRelayWindowsCapacityDiscovery relayWindowsCapacityStage = "CAPACITY_DISCOVERY_UNVERIFIED"
+	errRelayWindowsCapacityPipe      relayWindowsCapacityStage = "CAPACITY_PIPE_UNVERIFIED"
+)
 
 const relayWindowsCapacityDiscoveryFile = "relay-host-discovery-v1.json"
 const relayWindowsCapacityDiscoveryLimit = 512
@@ -315,7 +321,7 @@ func openRelayWindowsCapacityClient(root string) (*relayWindowsCapacityClient, e
 	manager, err := relayWindowsCapacityCurrentManager(root)
 	if err != nil {
 		discovery.close()
-		return nil, errRelayWindowsCapacityManager
+		return nil, err
 	}
 	defer windows.CloseHandle(manager)
 	owner, _ := windows.CreateWellKnownSid(windows.WinLocalSystemSid)
@@ -331,47 +337,50 @@ func openRelayWindowsCapacityClient(root string) (*relayWindowsCapacityClient, e
 func relayWindowsCapacityCurrentManager(root string) (windows.Handle, error) {
 	programData, err := windows.KnownFolderPath(windows.FOLDERID_ProgramData, 0)
 	if err != nil {
-		return 0, errRelayWindowsCapacityWire
+		return 0, relayWindowsCapacityStage("CAPACITY_MANAGER_PROGRAMDATA_UNVERIFIED")
 	}
 	managerImage := filepath.Join(programData, "PawTalk Server Manager", "pawtalkctl.exe")
 	manager, err := mgr.Connect()
 	if err != nil {
-		return 0, errRelayWindowsCapacityWire
+		return 0, relayWindowsCapacityStage("CAPACITY_MANAGER_SCM_UNVERIFIED")
 	}
 	defer manager.Disconnect()
 	hash := sha256.Sum256([]byte(strings.ToLower(filepath.Clean(root))))
 	name := "PawTalkManager-" + hex.EncodeToString(hash[:4])
 	registered, err := manager.OpenService(name)
 	if err != nil {
-		return 0, errRelayWindowsCapacityWire
+		return 0, relayWindowsCapacityStage("CAPACITY_MANAGER_SERVICE_UNVERIFIED")
 	}
 	defer registered.Close()
 	config, err := registered.Config()
 	if err != nil {
-		return 0, errRelayWindowsCapacityWire
+		return 0, relayWindowsCapacityStage("CAPACITY_MANAGER_CONFIG_UNVERIFIED")
 	}
 	args, err := windows.DecomposeCommandLine(config.BinaryPathName)
 	if err != nil || len(args) != 4 || !strings.EqualFold(filepath.Clean(args[0]), managerImage) ||
 		args[1] != "--service" || args[2] != "manager" || !strings.EqualFold(filepath.Clean(args[3]), filepath.Clean(root)) ||
 		config.ServiceType != windows.SERVICE_WIN32_OWN_PROCESS {
-		return 0, errRelayWindowsCapacityWire
+		return 0, relayWindowsCapacityStage("CAPACITY_MANAGER_REGISTRATION_UNVERIFIED")
 	}
 	status, err := registered.Query()
 	if err != nil || status.State != svc.Running || status.ProcessId <= 1 {
-		return 0, errRelayWindowsCapacityWire
+		return 0, relayWindowsCapacityStage("CAPACITY_MANAGER_RUNNING_UNVERIFIED")
 	}
 	process, err := windows.OpenProcess(windows.SYNCHRONIZE|windows.PROCESS_QUERY_LIMITED_INFORMATION, false, status.ProcessId)
 	if err != nil {
-		return 0, errRelayWindowsCapacityWire
+		return 0, relayWindowsCapacityStage("CAPACITY_MANAGER_PROCESS_UNVERIFIED")
 	}
 	var path [32768]uint16
 	n := uint32(len(path))
-	user := windows.Token(0)
 	if windows.QueryFullProcessImageName(process, 0, &path[0], &n) != nil || n == 0 || n >= uint32(len(path)) ||
-		!strings.EqualFold(windows.UTF16ToString(path[:n]), managerImage) ||
-		windows.OpenProcessToken(process, windows.TOKEN_QUERY, &user) != nil {
+		!strings.EqualFold(windows.UTF16ToString(path[:n]), managerImage) {
 		windows.CloseHandle(process)
-		return 0, errRelayWindowsCapacityWire
+		return 0, relayWindowsCapacityStage("CAPACITY_MANAGER_IMAGE_UNVERIFIED")
+	}
+	user := windows.Token(0)
+	if windows.OpenProcessToken(process, windows.TOKEN_QUERY, &user) != nil {
+		windows.CloseHandle(process)
+		return 0, relayWindowsCapacityStage("CAPACITY_MANAGER_TOKEN_UNVERIFIED")
 	}
 	identity, identityErr := user.GetTokenUser()
 	user.Close()
@@ -380,7 +389,7 @@ func relayWindowsCapacityCurrentManager(root string) (windows.Handle, error) {
 	if identityErr != nil || system == nil || !identity.User.Sid.Equals(system) || latestErr != nil ||
 		latest.State != svc.Running || latest.ProcessId != status.ProcessId || !relayWindowsCapacityProcessAlive(process) {
 		windows.CloseHandle(process)
-		return 0, errRelayWindowsCapacityWire
+		return 0, relayWindowsCapacityStage("CAPACITY_MANAGER_LIVE_UNVERIFIED")
 	}
 	return process, nil
 }

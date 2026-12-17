@@ -406,11 +406,8 @@ func startWindowsOrdinaryRelayAuthorityObservation(ctx context.Context, store *m
 			}
 			if checkCtx.Err() == nil {
 				if session == nil {
-					switch err {
-					case errRelayWindowsCapacityRoot, errRelayWindowsCapacityService,
-						errRelayWindowsCapacityDiscovery, errRelayWindowsCapacityManager,
-						errRelayWindowsCapacityPipe:
-						pending = err.Error()
+					if stage, ok := err.(relayWindowsCapacityStage); ok {
+						pending = stage.Error()
 					}
 				}
 				if pending != lastPending {

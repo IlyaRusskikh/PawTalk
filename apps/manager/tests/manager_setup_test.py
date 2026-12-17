@@ -103,6 +103,7 @@ class ManagerSetupTests(unittest.TestCase):
         self.install();package=self.package();request=self.request(package);old=request['expected']
         self.room.fail=True
         with self.assertRaises(RuntimeError): native.setup_server(self.c,request,self.source)
+        self.assertEqual(self.c._setup_stage,'start')
         self.assertFalse(self.c.state_file.exists());self.assertFalse(self.room.running)
         self.assertEqual(native.manager_values(self.c),old)
         project=json.loads((self.c.directory/'setup.json').read_text())['project']
@@ -120,6 +121,7 @@ class ManagerSetupTests(unittest.TestCase):
         self.install();package=self.package()
         (self.c.directory/'packages'/(package['id']+'.zip')).write_bytes(b'modified')
         with self.assertRaisesRegex(ValueError,'changed'):native.setup_server(self.c,self.request(package),self.source)
+        self.assertEqual(self.c._setup_stage,'candidate')
         self.assertEqual(self.room.projects,[]);self.assertFalse(self.c.state_file.exists())
     def test_published_discovery_only_on_explicit_request_no_match_preserves_setup(self):
         self.install()
