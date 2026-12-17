@@ -340,17 +340,21 @@ func relayWindowsCapacityCurrentManager(root string) (windows.Handle, error) {
 		return 0, relayWindowsCapacityStage("CAPACITY_MANAGER_PROGRAMDATA_UNVERIFIED")
 	}
 	managerImage := filepath.Join(programData, "PawTalk Server Manager", "pawtalkctl.exe")
-	manager, err := mgr.Connect()
+	// mgr.Connect and Mgr.OpenService request ALL_ACCESS. The ordinary Server
+	// runs as LocalService and only needs the exact service's config and PID.
+	manager, err := windows.OpenSCManager(nil, nil, windows.SC_MANAGER_CONNECT)
 	if err != nil {
 		return 0, relayWindowsCapacityStage("CAPACITY_MANAGER_SCM_UNVERIFIED")
 	}
-	defer manager.Disconnect()
+	defer windows.CloseServiceHandle(manager)
 	hash := sha256.Sum256([]byte(strings.ToLower(filepath.Clean(root))))
 	name := "PawTalkManager-" + hex.EncodeToString(hash[:4])
-	registered, err := manager.OpenService(name)
+	service, err := windows.OpenService(manager, windows.StringToUTF16Ptr(name),
+		windows.SERVICE_QUERY_CONFIG|windows.SERVICE_QUERY_STATUS)
 	if err != nil {
 		return 0, relayWindowsCapacityStage("CAPACITY_MANAGER_SERVICE_UNVERIFIED")
 	}
+	registered := &mgr.Service{Name: name, Handle: service}
 	defer registered.Close()
 	config, err := registered.Config()
 	if err != nil {

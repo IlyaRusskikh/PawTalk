@@ -110,6 +110,14 @@ class ManagerSetupTests(unittest.TestCase):
         self.room.fail=False;native.setup_server(self.c,request,self.source)
         self.assertEqual(self.room.projects,[project,project])
         self.assertEqual(self.c.state()['identity'],'fixed-identity')
+    def test_completed_setup_distinguishes_snapshot_publication_failure(self):
+        self.install();package=self.package();request=self.request(package)
+        with patch.object(cli,'WINDOWS',True),patch.object(cli,'publish_desktop_status',side_effect=ValueError('status unavailable')):
+            with self.assertRaisesRegex(ValueError,'status unavailable'):
+                cli.desktop_execute(self.c,'setup-server',request)
+        self.assertEqual(self.c._setup_stage,'snapshot-publish')
+        self.assertTrue(self.c.state_file.exists())
+        self.assertFalse((self.c.directory/'setup.json').exists())
     def test_process_crash_is_not_reported_as_configured_and_can_retry(self):
         self.install();package=self.package();request=self.request(package);self.room.crash=True
         with self.assertRaises(fixtures.PowerLoss): native.setup_server(self.c,request,self.source)

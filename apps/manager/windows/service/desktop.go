@@ -188,7 +188,7 @@ func desktopBroker(pipe, token, root string) error {
 						if request.Action == "setup-server" {
 							if stage, ok := response["setupStage"].(string); ok {
 								switch stage {
-								case "recover", "request", "candidate", "preflight", "package", "journal", "volume", "start", "manager-service":
+								case "recover", "request", "candidate", "preflight", "package", "journal", "volume", "start", "manager-service", "snapshot-publish", "snapshot-state", "snapshot-runtime", "snapshot-backup":
 									result["setupStage"] = stage
 								}
 							}

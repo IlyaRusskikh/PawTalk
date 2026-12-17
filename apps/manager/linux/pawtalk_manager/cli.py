@@ -3261,17 +3261,24 @@ def desktop_execute(controller,action,request):
         values = _relay_warning_values(request['values'])
         return {'warningSettings': _relay_warning_preferences(controller.directory, values, expected)}
     if action == 'snapshot':
+        if hasattr(controller,'_setup_stage'): controller._setup_stage = 'snapshot-publish'
         publish_desktop_status(controller)
+        if hasattr(controller,'_setup_stage'): controller._setup_stage = 'snapshot-state'
         if WINDOWS and (not controller.state_file.exists() or (controller.directory/'setup.json').exists()):
             from .native import manager_values,installed_desktop_version
             return dict(setupRequired=True,values=manager_values(controller),serverVersion='0.0.0',managerVersion=installed_desktop_version(),initialized=None,serverLocal=False,backups=[],update=dict(status='idle'),serverUpdate=dict(status='idle'))
         updates=controller.directory/'manager-update.json'
         server_updates=controller.directory/'server-update.json'
         backup_status = getattr(controller.runtime, 'backup_archive_status', None) if WINDOWS else None
-        return dict(setupRequired=False,values=controller.config(),serverVersion=controller.state()['version'],
-                    initialized=controller.runtime.initialized(controller.state(),controller.config()),
-                    serverLocal=bool(controller.state().get('localPackage')),
-                    managerVersion=controller.state()['managerVersion'],
+        values=controller.config()
+        state=controller.state()
+        if hasattr(controller,'_setup_stage'): controller._setup_stage = 'snapshot-runtime'
+        initialized=controller.runtime.initialized(state,values)
+        if hasattr(controller,'_setup_stage'): controller._setup_stage = 'snapshot-backup'
+        return dict(setupRequired=False,values=values,serverVersion=state['version'],
+                    initialized=initialized,
+                    serverLocal=bool(state.get('localPackage')),
+                    managerVersion=state['managerVersion'],
                     update=json.loads(updates.read_text()) if updates.exists() else dict(status='idle'),
                     serverUpdate=json.loads(server_updates.read_text()) if server_updates.exists() else dict(status='idle'),
                     backups=[dict(name=p.name,created=int(p.stat().st_mtime)) for p in sorted(controller.backups.glob('backup-*'),reverse=True) if p.is_dir() and re.fullmatch(r'backup-[a-f0-9]{12}',p.name)],
@@ -3279,6 +3286,7 @@ def desktop_execute(controller,action,request):
     if action == 'setup-server':
         from .native import setup_server
         setup_server(controller,request,Path(__file__).resolve().parent.parent)
+        controller._setup_stage = 'snapshot-publish'
         return desktop_execute(controller,'snapshot',{})
     if action == 'apply':
         if WINDOWS and (not controller.state_file.exists() or (controller.directory/'setup.json').exists()):
@@ -3379,7 +3387,7 @@ def desktop_main(root,action):
         code='noCompatibleServer' if 'No compatible published Server' in message else 'alreadyConfigured' if 'already configured' in message else 'portsOccupied' if 'ports are occupied' in message else 'conflict' if 'changed elsewhere' in message else 'busy' if 'lock' in message.lower() or 'operation is' in message.lower() else 'failed'
         response=dict(error=code)
         stage=getattr(locals().get('controller'),'_setup_stage',None)
-        if action == 'setup-server' and stage in ('recover','request','candidate','preflight','package','journal','volume','start','manager-service'):
+        if action == 'setup-server' and stage in ('recover','request','candidate','preflight','package','journal','volume','start','manager-service','snapshot-publish','snapshot-state','snapshot-runtime','snapshot-backup'):
             response['setupStage']=stage
         print(json.dumps(response)); return 1
 
