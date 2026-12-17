@@ -12,6 +12,13 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+func testWindowsRelayCapacityActivation(project string) windowsRelayCapacityFirstIntent {
+	return windowsRelayCapacityFirstIntent{Project: project, RelayID: strings.Repeat("a", 64),
+		Generation: strings.Repeat("b", 64), OperationID: strings.Repeat("c", 64),
+		RuntimeID: strings.Repeat("d", 64), FRevision: "1", FOperation: strings.Repeat("f", 64),
+		FDigest: strings.Repeat("0", 64)}
+}
+
 func testWindowsRelayCapacityFirstSchema(t *testing.T) (string, *windows.SID,
 	*windowsRelayHostOperationLease, *windowsRelayCapacityHostIdentity, *windowsRelayCapacitySchemaJournal) {
 	t.Helper()
@@ -27,14 +34,17 @@ func testWindowsRelayCapacityFirstSchema(t *testing.T) (string, *windows.SID,
 	owner := user.User.Sid
 	lease := &windowsRelayHostOperationLease{file: windows.CurrentProcess(), control: control}
 	project := "pawtalk-123456789abc"
+	activation := testWindowsRelayCapacityActivation(project)
 	if _, err := openWindowsRelayCapacityHostIdentity(control, project, owner); err == nil {
 		t.Fatal("ordinary open initialized absent Host identity")
 	}
-	identity, err := initializeWindowsRelayCapacityHostIdentity(lease, project, owner, func() bool { return true })
+	identity, err := initializeWindowsRelayCapacityHostIdentity(lease, activation, owner,
+		func(windowsRelayCapacityFirstIntent) bool { return true })
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := initializeWindowsRelayCapacityHostIdentity(lease, project, owner, func() bool { return true }); err == nil {
+	if _, err := initializeWindowsRelayCapacityHostIdentity(lease, activation, owner,
+		func(windowsRelayCapacityFirstIntent) bool { return true }); err == nil {
 		t.Fatal("first identity reinitialized")
 	}
 	journal, err := openWindowsRelayCapacitySchemaJournal(identity, owner)
@@ -55,6 +65,12 @@ func TestWindowsRelayCapacityFirstSchemaIntentIsOneUse(t *testing.T) {
 	if err := journal.prepare(lease, invalid, func(windowsRelayCapacitySchemaRecord) bool { return true },
 		func(windowsRelayCapacitySchemaRecord) bool { return true }); err == nil {
 		t.Fatal("invalid first schema intent accepted")
+	}
+	foreign := record
+	foreign.Generation = strings.Repeat("9", 64)
+	if err := journal.prepare(lease, foreign, func(windowsRelayCapacitySchemaRecord) bool { return true },
+		func(windowsRelayCapacitySchemaRecord) bool { return true }); err == nil {
+		t.Fatal("foreign generation consumed first schema intent")
 	}
 	if err := journal.prepare(lease, record, func(windowsRelayCapacitySchemaRecord) bool { return false },
 		func(windowsRelayCapacitySchemaRecord) bool { return true }); err == nil {
@@ -123,8 +139,9 @@ func TestWindowsRelayCapacityLostSchemaKeyIsNotRecreated(t *testing.T) {
 		t.Fatal("lost protected schema key was recreated")
 	}
 	if _, err := initializeWindowsRelayCapacityHostIdentity(&windowsRelayHostOperationLease{
-		file: windows.CurrentProcess(), control: identity.control}, identity.record.Project, owner,
-		func() bool { return true }); err == nil {
+		file: windows.CurrentProcess(), control: identity.control},
+		testWindowsRelayCapacityActivation(identity.record.Project), owner,
+		func(windowsRelayCapacityFirstIntent) bool { return true }); err == nil {
 		t.Fatal("reinitialization replaced lost schema key")
 	}
 }
@@ -145,8 +162,9 @@ func TestWindowsRelayCapacityFirstIntentSurvivesBothRootLosses(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, err := initializeWindowsRelayCapacityHostIdentity(lease, identity.record.Project, owner,
-		func() bool { return true }); err == nil {
+	if _, err := initializeWindowsRelayCapacityHostIdentity(lease,
+		testWindowsRelayCapacityActivation(identity.record.Project), owner,
+		func(windowsRelayCapacityFirstIntent) bool { return true }); err == nil {
 		t.Fatal("lost Host identity and schema roots were treated as first activation")
 	}
 	if _, err := openWindowsRelayCapacityHostIdentity(control, identity.record.Project, owner); err == nil {
@@ -179,5 +197,25 @@ func TestWindowsRelayCapacityAlreadyOpenJournalRejectsReplacement(t *testing.T) 
 	}
 	if _, err := openWindowsRelayCapacitySchemaJournal(identity, owner); err == nil {
 		t.Fatal("stale identity handle accepted current replacement")
+	}
+}
+
+func TestWindowsRelayCapacityFirstIntentCannotBeRebound(t *testing.T) {
+	control, owner, _, identity, journal := testWindowsRelayCapacityFirstSchema(t)
+	intent, err := windowsRelayCapacityReadFirstIntent(control, identity.record.Project, owner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	intent.Generation = strings.Repeat("9", 64)
+	intent.RecordDigest = windowsRelayCapacityFirstIntentDigest(intent)
+	raw, _ := json.Marshal(intent)
+	if err := os.WriteFile(filepath.Join(control, windowsRelayCapacityFirstIntentFile), raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := openWindowsRelayCapacityHostIdentity(control, identity.record.Project, owner); err == nil {
+		t.Fatal("changed but valid first-intent digest rebound Host identity")
+	}
+	if _, _, err := journal.read(); err == nil {
+		t.Fatal("already-open journal retained a rebound first intent")
 	}
 }

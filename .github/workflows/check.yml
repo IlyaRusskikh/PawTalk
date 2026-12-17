@@ -27,6 +27,10 @@ on:
         description: Run isolated Community-only Relay floor recovery on Windows SCM
         type: boolean
         default: false
+      ear23_official_scm_qa:
+        description: Probe exact published Server v0.15.0 as a Community-only SCM bridge
+        type: boolean
+        default: false
       ear23_compose_qa:
         description: Run isolated EAR-23 Community-only recovery on Linux Compose
         type: boolean
@@ -322,6 +326,21 @@ jobs:
       - name: Verify EAR-23 Community-only recovery with isolated Windows SCM
         if: inputs.ear23_scm_qa && steps.scope.outputs.host == 'true' && matrix.runner == 'windows-2025'
         run: node apps/manager/windows/scripts/windows-manager-smoke.mjs --scm --ear23-community-scm
+      - name: Probe published Community-only Server with isolated Windows SCM
+        if: inputs.ear23_official_scm_qa && steps.scope.outputs.host == 'true' && matrix.runner == 'windows-2025'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $archiveDir = Join-Path $env:RUNNER_TEMP 'pawtalk-ear23-official'
+          New-Item -ItemType Directory -Path $archiveDir -ErrorAction Stop | Out-Null
+          gh release download server-v0.15.0 --repo IlyaRusskikh/PawTalk --pattern 'PawTalk.Server.0.15.0.windows-x64.zip' --dir $archiveDir
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:PAWTALK_EAR23_OFFICIAL_ZIP = Join-Path $archiveDir 'PawTalk.Server.0.15.0.windows-x64.zip'
+          if ((Get-FileHash -Algorithm SHA256 $env:PAWTALK_EAR23_OFFICIAL_ZIP).Hash.ToLowerInvariant() -cne '744c388a15dd574bb2b097f6b188a41dba1c3f36c0da7d0342400ae78c856aeb') {
+            throw 'Published Community bridge archive hash mismatch'
+          }
+          node apps/manager/windows/scripts/windows-manager-smoke.mjs --scm --ear23-official-scm
+        timeout-minutes: 25
       - name: Verify protected migration and rollback with Windows SCM
         if: steps.scope.outputs.host == 'true'
         run: |

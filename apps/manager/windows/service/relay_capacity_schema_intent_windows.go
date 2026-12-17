@@ -209,6 +209,13 @@ func (j *windowsRelayCapacitySchemaJournal) prepare(lease *windowsRelayHostOpera
 		!windowsRelayLaunchHex(record.FDigest, 64) || !validWindowsRelayCapacityDecimal(record.FRevision) {
 		return errWindowsRelayCapacitySchemaIntent
 	}
+	intent, err := windowsRelayCapacityReadFirstIntent(j.identity.control, j.identity.record.Project, j.owner)
+	if err != nil || intent.RecordDigest != j.identity.record.IntentDigest ||
+		record.RelayID != intent.RelayID || record.Generation != intent.Generation ||
+		record.Runtime != intent.RuntimeID || record.Operation != intent.OperationID ||
+		record.FRevision != intent.FRevision || record.FOperation != intent.FOperation || record.FDigest != intent.FDigest {
+		return errWindowsRelayCapacitySchemaIntent
+	}
 	j.seal(&record)
 	if !verifiedCurrentF(record) || !verifiedAbsent(record) {
 		return errWindowsRelayCapacitySchemaIntent
