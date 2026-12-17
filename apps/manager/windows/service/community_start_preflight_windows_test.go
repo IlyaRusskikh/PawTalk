@@ -112,7 +112,8 @@ func TestWindowsCommunityStartPreflightDeniesUncertainEvidence(t *testing.T) {
 
 func TestWindowsCommunityStartPreflightSeparatesPartialHostEvidenceFromRelay(t *testing.T) {
 	for _, name := range []string{"relay-host-authority-cutover-v1.json", windowsRelayFloorKeyDirectory,
-		"relay-floor-lineage.journal", "relay-capacity-policy.journal", windowsRelayCapacityFirstIntentFile,
+		"relay-floor-lineage.journal", "relay-capacity-policy.journal", windowsRelayCapacityOperatorIntentFile,
+		windowsRelayCapacityFirstIntentFile,
 		"pawtalk-relay-capacity-witness", "pawtalk-relay-capacity-command", "pawtalk-relay-capacity-schema", "pawtalk-host-identity"} {
 		t.Run(name, func(t *testing.T) {
 			root, control, _ := windowsManagerPointerFixture(t)

@@ -62,6 +62,7 @@ func TestWindowsManagerPointerRejectsRetainedRelayEvidenceBeforeProbing(t *testi
 		"relay-reset-operation.json",
 		"relay-restore-receipt.json",
 		"relay-capacity.key",
+		windowsRelayCapacityOperatorIntentFile,
 		windowsRelayCapacityFirstIntentFile,
 		"relay-capacity-policy.journal",
 		"relay-capacity-head.journal",

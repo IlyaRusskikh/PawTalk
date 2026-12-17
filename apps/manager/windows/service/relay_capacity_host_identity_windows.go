@@ -278,16 +278,23 @@ func openWindowsRelayCapacityHostIdentity(control, project string, owner *window
 // prove exact current F, installed project, and absence of every older
 // capacity authority artifact. This API never runs during ordinary startup.
 func initializeWindowsRelayCapacityHostIdentity(lease *windowsRelayHostOperationLease,
-	activation windowsRelayCapacityFirstIntent, owner *windows.SID,
+	permit *windowsRelayCapacityOperatorPermit, owner *windows.SID,
 	qualifiedFirstActivation func(windowsRelayCapacityFirstIntent) bool) (*windowsRelayCapacityHostIdentity, error) {
-	activation.SchemaVersion = "1"
-	activation.RecordDigest = ""
-	if lease == nil || lease.file == 0 || !windowsRelayFloorProject.MatchString(activation.Project) ||
+	if permit == nil || permit.spent.Swap(true) || lease == nil || lease.file == 0 ||
+		permit.control != lease.control || owner == nil || !owner.IsValid() || permit.owner != owner.String() {
+		return nil, errWindowsRelayCapacityHostIdentity
+	}
+	stored, err := readWindowsRelayCapacityOperatorIntent(lease.control, owner)
+	if err != nil || stored != permit.record {
+		return nil, errWindowsRelayCapacityHostIdentity
+	}
+	activation := permit.record.Activation
+	if !windowsRelayFloorProject.MatchString(activation.Project) ||
 		!windowsRelayLaunchHex(activation.RelayID, 64) || !windowsRelayLaunchHex(activation.Generation, 64) ||
 		!windowsRelayLaunchHex(activation.RuntimeID, 64) || !validWindowsRelayCapacityDecimal(activation.FRevision) ||
 		!windowsRelayLaunchHex(activation.FOperation, 64) || !windowsRelayLaunchHex(activation.FDigest, 64) ||
 		!windowsRelayLaunchHex(activation.OperationID, 64) ||
-		owner == nil || !owner.IsValid() || qualifiedFirstActivation == nil || !qualifiedFirstActivation(activation) {
+		qualifiedFirstActivation == nil || !qualifiedFirstActivation(activation) {
 		return nil, errWindowsRelayCapacityHostIdentity
 	}
 	root, valid := windowsRelayCapacityProtectedRoot(lease.control, windowsRelayCapacityIdentityRoot)

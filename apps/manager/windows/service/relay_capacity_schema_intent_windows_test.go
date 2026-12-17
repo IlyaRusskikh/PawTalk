@@ -19,6 +19,18 @@ func testWindowsRelayCapacityActivation(project string) windowsRelayCapacityFirs
 		FDigest: strings.Repeat("0", 64)}
 }
 
+func testWindowsRelayCapacityOperatorPermit(t *testing.T, lease *windowsRelayHostOperationLease,
+	owner *windows.SID, activation windowsRelayCapacityFirstIntent) *windowsRelayCapacityOperatorPermit {
+	t.Helper()
+	permit, err := prepareWindowsRelayCapacityOperatorIntentForOwner(lease, owner, activation,
+		func(windowsRelayCapacityFirstIntent) bool { return true },
+		func(windowsRelayCapacityFirstIntent) bool { return true })
+	if err != nil {
+		t.Fatal(err)
+	}
+	return permit
+}
+
 func testWindowsRelayCapacityFirstSchema(t *testing.T) (string, *windows.SID,
 	*windowsRelayHostOperationLease, *windowsRelayCapacityHostIdentity, *windowsRelayCapacitySchemaJournal) {
 	t.Helper()
@@ -38,12 +50,13 @@ func testWindowsRelayCapacityFirstSchema(t *testing.T) (string, *windows.SID,
 	if _, err := openWindowsRelayCapacityHostIdentity(control, project, owner); err == nil {
 		t.Fatal("ordinary open initialized absent Host identity")
 	}
-	identity, err := initializeWindowsRelayCapacityHostIdentity(lease, activation, owner,
+	permit := testWindowsRelayCapacityOperatorPermit(t, lease, owner, activation)
+	identity, err := initializeWindowsRelayCapacityHostIdentity(lease, permit, owner,
 		func(windowsRelayCapacityFirstIntent) bool { return true })
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := initializeWindowsRelayCapacityHostIdentity(lease, activation, owner,
+	if _, err := initializeWindowsRelayCapacityHostIdentity(lease, permit, owner,
 		func(windowsRelayCapacityFirstIntent) bool { return true }); err == nil {
 		t.Fatal("first identity reinitialized")
 	}
@@ -138,11 +151,12 @@ func TestWindowsRelayCapacityLostSchemaKeyIsNotRecreated(t *testing.T) {
 	if _, err := openWindowsRelayCapacitySchemaJournal(identity, owner); err == nil {
 		t.Fatal("lost protected schema key was recreated")
 	}
-	if _, err := initializeWindowsRelayCapacityHostIdentity(&windowsRelayHostOperationLease{
-		file: windows.CurrentProcess(), control: identity.control},
-		testWindowsRelayCapacityActivation(identity.record.Project), owner,
+	if _, err := prepareWindowsRelayCapacityOperatorIntentForOwner(&windowsRelayHostOperationLease{
+		file: windows.CurrentProcess(), control: identity.control}, owner,
+		testWindowsRelayCapacityActivation(identity.record.Project),
+		func(windowsRelayCapacityFirstIntent) bool { return true },
 		func(windowsRelayCapacityFirstIntent) bool { return true }); err == nil {
-		t.Fatal("reinitialization replaced lost schema key")
+		t.Fatal("a new operator permit replaced lost schema key")
 	}
 }
 
@@ -162,8 +176,9 @@ func TestWindowsRelayCapacityFirstIntentSurvivesBothRootLosses(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, err := initializeWindowsRelayCapacityHostIdentity(lease,
-		testWindowsRelayCapacityActivation(identity.record.Project), owner,
+	if _, err := prepareWindowsRelayCapacityOperatorIntentForOwner(lease, owner,
+		testWindowsRelayCapacityActivation(identity.record.Project),
+		func(windowsRelayCapacityFirstIntent) bool { return true },
 		func(windowsRelayCapacityFirstIntent) bool { return true }); err == nil {
 		t.Fatal("lost Host identity and schema roots were treated as first activation")
 	}

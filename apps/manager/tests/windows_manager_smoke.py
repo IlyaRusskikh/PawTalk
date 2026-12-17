@@ -277,7 +277,7 @@ try:
             assert community_status('/api/config') == 200
             assert community_status('/healthz') == 200
             assert community_status('/rtc/') == 200
-            assert community_status('/api/dm/v1/capabilities') == 426
+            assert community_status('/api/dm/v1/capabilities') == (404 if official_bridge else 426)
             # Exercise the service's own startup preflight after the Manager
             # has exited the launch path. The damaged Relay floor must neither
             # reopen Relay nor prevent the exact Community-only artifact from
@@ -287,7 +287,7 @@ try:
             assert control('start-server', root).returncode == 0
             runtime.healthy(before, c.config(), before['identity'])
             assert community_status('/rtc/') == 200
-            assert community_status('/api/dm/v1/capabilities') == 426
+            assert community_status('/api/dm/v1/capabilities') == (404 if official_bridge else 426)
             assert floor.read_bytes() == b'{damaged Relay floor'
             # Returning to a new Manager/Server artifact must retain the
             # Community-only barrier until Relay authority is requalified.
