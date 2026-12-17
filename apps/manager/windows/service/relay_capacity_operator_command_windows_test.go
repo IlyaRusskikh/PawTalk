@@ -81,6 +81,14 @@ func TestWindowsRelayCapacityOperatorPipePinsResidentAndAction(t *testing.T) {
 	if received := <-called; received != command {
 		t.Fatalf("operator scope changed: %q", received)
 	}
+	response, err = callWindowsRelayRecoveryAction(ctx, name, process, root, windowsRelayObserveCapacityCutover, "",
+		func(handle windows.Handle) bool {
+			var pid uint32
+			return windows.GetNamedPipeServerProcessId(handle, &pid) == nil && pid == windows.GetCurrentProcessId()
+		})
+	if err != nil || response != `{"reason":"RELAY_CUTOVER_INCOMPLETE"}` {
+		t.Fatalf("read-only cutover status drifted: %q %v", response, err)
+	}
 	continueCommand := testWindowsRelayCapacityContinueCommand()
 	response, err = callWindowsRelayRecoveryAction(ctx, name, process, root, windowsRelayContinueCapacity,
 		continueCommand, func(handle windows.Handle) bool {

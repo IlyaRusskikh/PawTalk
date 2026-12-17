@@ -379,7 +379,8 @@ func callWindowsRelayRecoveryAction(ctx context.Context, name string, process wi
 	digest := windowsRelayResidentRootDigest(root)
 	copy(request[windowsRelayResidentRoot:windowsRelayResidentRunID], digest[:])
 	switch action {
-	case windowsRelayCaptureRoom, windowsRelayObserveRuntime, windowsRelayReadResetProposal, windowsRelayObserveOperations:
+	case windowsRelayCaptureRoom, windowsRelayObserveRuntime, windowsRelayReadResetProposal,
+		windowsRelayObserveOperations, windowsRelayObserveCapacityCutover:
 		if operation != "" {
 			return "", errWindowsRelayRecoveryOperator
 		}
