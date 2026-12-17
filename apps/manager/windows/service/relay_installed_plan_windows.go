@@ -94,7 +94,7 @@ func (owner *windowsRelayResidentOwner) inspectInstalledPlanWithStage(ctx contex
 	deactivate := context.AfterFunc(owner.life, cancel)
 	defer deactivate()
 	mark(19)
-	snapshot, err := inspectWindowsRelayPlanWorker(limit, base(), request)
+	snapshot, err := inspectWindowsRelayPlanWorkerWithStage(limit, base(), request, mark)
 	if err != nil {
 		var workerStage windowsRelayPlanWorkerStage
 		if errors.As(err, &workerStage) {
@@ -160,34 +160,53 @@ func newWindowsRelayInstalledPlanRequest(root string) (windowsRelayInstalledPlan
 }
 
 func inspectWindowsRelayPlanWorker(ctx context.Context, install string, request windowsRelayInstalledPlanRequest) (windowsRelayInstalledPlanResponse, error) {
+	return inspectWindowsRelayPlanWorkerWithStage(ctx, install, request, nil)
+}
+
+func inspectWindowsRelayPlanWorkerWithStage(ctx context.Context, install string,
+	request windowsRelayInstalledPlanRequest, stage func(uint32)) (windowsRelayInstalledPlanResponse, error) {
 	var reply windowsRelayInstalledPlanResponse
-	err := withShippedWindowsRelayWorker(install, func(script string, env []string) error {
+	err := withShippedWindowsRelayWorkerWithStage(install, func(script string, env []string) error {
 		command := python(ctx, script, "--inspect-plan")
 		command.Dir, command.Env = install, env
 		var err error
-		reply, err = exchangeWindowsRelayInstalledPlan(command, request)
+		reply, err = exchangeWindowsRelayInstalledPlanWithStage(command, request, stage)
 		return err
-	})
+	}, stage)
 	return reply, err
 }
 
 func withShippedWindowsRelayWorker(install string, run func(string, []string) error) error {
+	return withShippedWindowsRelayWorkerWithStage(install, run, nil)
+}
+
+func withShippedWindowsRelayWorkerWithStage(install string, run func(string, []string) error,
+	stage func(uint32)) error {
+	mark := func(value uint32) {
+		if stage != nil {
+			stage(value)
+		}
+	}
+	mark(29)
 	programData, err := windows.KnownFolderPath(windows.FOLDERID_ProgramData, 0)
 	if err != nil || !strings.EqualFold(install, filepath.Join(programData, "PawTalk Server Manager")) {
 		return errors.Join(errWindowsRelayInstalledPlan, err)
 	}
+	mark(30)
 	script, err := shippedWindowsRelayWorker(install)
 	if err != nil {
 		return err
 	}
 	installMarker := filepath.Join(install, ".pawtalk-manager-install")
+	mark(31)
 	marker, err := readWindowsRelayPlanFile(installMarker, 64, windowsRelayPlanInstallerSecurity)
 	if err != nil || string(marker) != "pawtalk-manager-install-v1" {
 		return errors.Join(errWindowsRelayInstalledPlan, err)
 	}
 	// Hold the executable/script files and their local directories through the
 	// one-shot response. The installer protects both these trees recursively.
-	for _, path := range []string{script, filepath.Join(install, "runtime", "python.exe"), filepath.Join(install, "pawtalkctl.exe")} {
+	for index, path := range []string{script, filepath.Join(install, "runtime", "python.exe"), filepath.Join(install, "pawtalkctl.exe")} {
+		mark(uint32(32 + index))
 		file, parents, err := pinWindowsRelayPlanFile(path, windowsRelayPlanInstallerSecurity)
 		if err != nil {
 			return err
@@ -198,6 +217,7 @@ func withShippedWindowsRelayWorker(install string, run func(string, []string) er
 			return errWindowsRelayInstalledPlan
 		}
 	}
+	mark(35)
 	systemRoot, err := windows.GetWindowsDirectory()
 	if err != nil {
 		return err
@@ -216,6 +236,16 @@ func (output *windowsRelayPlanOutput) Write(data []byte) (int, error) {
 }
 
 func exchangeWindowsRelayInstalledPlan(command *exec.Cmd, request windowsRelayInstalledPlanRequest) (windowsRelayInstalledPlanResponse, error) {
+	return exchangeWindowsRelayInstalledPlanWithStage(command, request, nil)
+}
+
+func exchangeWindowsRelayInstalledPlanWithStage(command *exec.Cmd,
+	request windowsRelayInstalledPlanRequest, stage func(uint32)) (windowsRelayInstalledPlanResponse, error) {
+	mark := func(value uint32) {
+		if stage != nil {
+			stage(value)
+		}
+	}
 	denied := windowsRelayInstalledPlanResponse{}
 	body, err := json.Marshal(request)
 	if err != nil || len(body) > windowsRelayFrameLimit {
@@ -231,6 +261,7 @@ func exchangeWindowsRelayInstalledPlan(command *exec.Cmd, request windowsRelayIn
 	command.Stdout = &output
 	command.Stderr = &stderr
 	command.WaitDelay = time.Second
+	mark(36)
 	if err := command.Run(); err != nil {
 		if message := strings.TrimSpace(stderr.data.String()); strings.HasPrefix(message, "PAWTALK_RELAY_PLAN_STAGE=") {
 			stage := windowsRelayPlanWorkerStage(strings.TrimPrefix(message, "PAWTALK_RELAY_PLAN_STAGE="))
@@ -241,10 +272,12 @@ func exchangeWindowsRelayInstalledPlan(command *exec.Cmd, request windowsRelayIn
 		}
 		return denied, errors.Join(errWindowsRelayInstalledPlan, err)
 	}
+	mark(37)
 	response, err := readWindowsRelayWorkerFrame(&output.data)
 	if err != nil || output.data.Len() != 0 {
 		return denied, errors.Join(errWindowsRelayInstalledPlan, err)
 	}
+	mark(38)
 	return decodeWindowsRelayInstalledPlan(request, response)
 }
 

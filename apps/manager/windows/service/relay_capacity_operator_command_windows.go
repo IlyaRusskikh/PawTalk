@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"os"
 	"path/filepath"
 	"time"
 
@@ -32,6 +33,42 @@ type windowsRelayCapacityOperatorResult struct {
 	ServerArtifactSHA256 string `json:"serverArtifactSHA256"`
 	OperationID          string `json:"operationID"`
 	IntentDigest         string `json:"intentDigest"`
+}
+
+// Reuse a durable intent only for a new explicit operator action against the
+// same pinned runtime, artifact and F. A lost pipe reply must not mint a second
+// operation. A malformed retained record or later cutover evidence stays closed.
+func selectWindowsRelayCapacityOperatorActivation(control string, owner *windows.SID,
+	requested windowsRelayCapacityFirstIntent, artifact string) (windowsRelayCapacityFirstIntent, error) {
+	if owner == nil || !owner.IsValid() || !windowsRelayLaunchHex(artifact, 64) ||
+		!windowsRelayCapacityOperatorFreshArtifacts(control) {
+		return windowsRelayCapacityFirstIntent{}, errWindowsRelayCapacityOperatorCommand
+	}
+	path := filepath.Join(control, windowsRelayCapacityOperatorIntentFile)
+	if _, err := os.Lstat(path); err == nil {
+		stored, err := readWindowsRelayCapacityOperatorIntent(control, owner)
+		if err != nil || stored.ServerArtifactSHA256 != artifact {
+			return windowsRelayCapacityFirstIntent{}, errWindowsRelayCapacityOperatorCommand
+		}
+		requested.OperationID = stored.Activation.OperationID
+		canonical, valid := windowsRelayCapacityCanonicalActivation(requested)
+		if !valid || canonical != stored.Activation {
+			return windowsRelayCapacityFirstIntent{}, errWindowsRelayCapacityOperatorCommand
+		}
+		return stored.Activation, nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return windowsRelayCapacityFirstIntent{}, errWindowsRelayCapacityOperatorCommand
+	}
+	var operation [32]byte
+	if _, err := rand.Read(operation[:]); err != nil || operation == [32]byte{} {
+		return windowsRelayCapacityFirstIntent{}, errWindowsRelayCapacityOperatorCommand
+	}
+	requested.OperationID = hex.EncodeToString(operation[:])
+	activation, valid := windowsRelayCapacityCanonicalActivation(requested)
+	if !valid {
+		return windowsRelayCapacityFirstIntent{}, errWindowsRelayCapacityOperatorCommand
+	}
+	return activation, nil
 }
 
 func parseWindowsRelayCapacityOperatorCommand(raw string) (windowsRelayCapacityOperatorCommand, bool) {
@@ -142,14 +179,10 @@ func (owner *windowsRelayResidentOwner) prepareCapacityNative(ctx context.Contex
 		return nil, errWindowsRelayCapacityOperatorCommand
 	}
 	owner.capacityPrepareStage.Store(4)
-	var operation [32]byte
-	if _, err := rand.Read(operation[:]); err != nil || operation == [32]byte{} {
-		return nil, errWindowsRelayCapacityOperatorCommand
-	}
-	activation := windowsRelayCapacityFirstIntent{SchemaVersion: "1", Project: command.Project,
+	requested := windowsRelayCapacityFirstIntent{SchemaVersion: "1", Project: command.Project,
 		RelayID: command.RelayID, Generation: command.Generation, RuntimeID: active.session.runtimeID,
 		FRevision: fresh.snapshot.f.revision, FOperation: fresh.snapshot.f.operation,
-		FDigest: fresh.snapshot.f.digest, OperationID: hex.EncodeToString(operation[:])}
+		FDigest: fresh.snapshot.f.digest}
 	user, err := windows.GetCurrentProcessToken().GetTokenUser()
 	if err != nil || !user.User.Sid.IsValid() {
 		return nil, errWindowsRelayCapacityOperatorCommand
@@ -160,6 +193,11 @@ func (owner *windowsRelayResidentOwner) prepareCapacityNative(ctx context.Contex
 		return nil, errWindowsRelayCapacityOperatorCommand
 	}
 	defer lease.close()
+	activation, err := selectWindowsRelayCapacityOperatorActivation(lease.control, user.User.Sid, requested,
+		windowsRelayInstalledArtifactDigest(current.imageSHA256))
+	if err != nil {
+		return nil, errWindowsRelayCapacityOperatorCommand
+	}
 	policyDigest := ""
 	if fresh.policy != nil {
 		policyDigest = fresh.policy.policyDigest

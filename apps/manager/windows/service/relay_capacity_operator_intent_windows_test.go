@@ -41,6 +41,24 @@ func TestWindowsRelayCapacityOperatorIntentRequiresFreshExplicitAction(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
+	request := activation
+	request.OperationID = ""
+	selected, err := selectWindowsRelayCapacityOperatorActivation(control, owner, request,
+		testWindowsRelayCapacityServerArtifact)
+	stored, readErr := readWindowsRelayCapacityOperatorIntent(control, owner)
+	if err != nil || readErr != nil || selected != stored.Activation || selected.OperationID != activation.OperationID {
+		t.Fatal("an explicit retry did not reuse the exact durable intent:", err, readErr)
+	}
+	foreignRequest := request
+	foreignRequest.Generation = strings.Repeat("9", 64)
+	if _, err := selectWindowsRelayCapacityOperatorActivation(control, owner, foreignRequest,
+		testWindowsRelayCapacityServerArtifact); err == nil {
+		t.Fatal("foreign generation recovered a retained operator intent")
+	}
+	if _, err := selectWindowsRelayCapacityOperatorActivation(control, owner, request,
+		strings.Repeat("9", 64)); err == nil {
+		t.Fatal("foreign Server artifact recovered a retained operator intent")
+	}
 	if _, err := openWindowsRelayCapacityHostIdentity(control, activation.Project, owner); err == nil {
 		t.Fatal("operator intent alone activated Host identity")
 	}
