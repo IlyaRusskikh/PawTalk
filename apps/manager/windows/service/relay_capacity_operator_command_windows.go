@@ -181,8 +181,8 @@ func (owner *windowsRelayResidentOwner) prepareCapacityNative(ctx context.Contex
 			return false
 		}
 		owner.capacityPrepareStage.Store(8)
-		if verifyWindowsRelayCapacityLegacyFloorHeld(lease, owner.root, current, fresh.snapshot.f,
-			policyDigest) != nil {
+		if verifyWindowsRelayCapacityLegacyFloorHeldWithStage(lease, owner.root, current, fresh.snapshot.f,
+			policyDigest, owner.capacityPrepareStage.Store) != nil {
 			return false
 		}
 		owner.capacityPrepareStage.Store(9)

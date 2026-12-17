@@ -23,6 +23,18 @@ var errWindowsRelayCapacityLegacyPolicyProtocol = errors.New("Windows Relay deny
 func verifyWindowsRelayCapacityLegacyFloorHeld(lease *windowsRelayHostOperationLease,
 	selectedRoot string, plan windowsRelayQualifiedInstalledPlan,
 	expected windowsRelaySchemaObservation, policyDigest string) error {
+	return verifyWindowsRelayCapacityLegacyFloorHeldWithStage(lease, selectedRoot, plan,
+		expected, policyDigest, nil)
+}
+
+func verifyWindowsRelayCapacityLegacyFloorHeldWithStage(lease *windowsRelayHostOperationLease,
+	selectedRoot string, plan windowsRelayQualifiedInstalledPlan,
+	expected windowsRelaySchemaObservation, policyDigest string, stage func(uint32)) error {
+	mark := func(value uint32) {
+		if stage != nil {
+			stage(value)
+		}
+	}
 	if lease == nil || lease.file == 0 || !windowsRelayFloorMatchesSelectedRoot(lease.control, selectedRoot) ||
 		plan.native || plan.root != selectedRoot || !windowsRelayLaunchHex(plan.stateBinding, 64) ||
 		!windowsRelayLaunchHex(plan.floorSHA256, 64) || !windowsRelayLaunchHex(expected.operation, 64) ||
@@ -30,27 +42,35 @@ func verifyWindowsRelayCapacityLegacyFloorHeld(lease *windowsRelayHostOperationL
 		expected.state != "ABSENT" || !windowsRelayCapacityOperatorFreshArtifacts(lease.control) {
 		return errWindowsRelayCapacityLegacyFloor
 	}
+	mark(15)
 	installed, err := readWindowsRelayPlanFile(filepath.Join(lease.control, "installed.json"),
 		4*1024*1024, windowsRelayFloorControlSecurity)
 	if err != nil {
 		return errWindowsRelayCapacityLegacyFloor
 	}
+	mark(16)
 	floor, err := readWindowsRelayPlanFile(filepath.Join(lease.control, "relay-recovery-floor.json"),
 		4096, windowsRelayFloorControlSecurity)
 	if err != nil {
 		return errWindowsRelayCapacityLegacyFloor
 	}
+	mark(17)
 	marker, err := readWindowsRelayPlanFile(filepath.Join(lease.control, "relay-recovery-provisioned.json"),
 		4096, windowsRelayFloorControlSecurity)
 	if err != nil {
 		return errWindowsRelayCapacityLegacyFloor
 	}
-	if err := verifyWindowsRelayCapacityLegacyFloorSnapshot(plan, expected, installed, floor, marker, policyDigest); err != nil {
+	mark(18)
+	if err := verifyWindowsRelayCapacityLegacyFloorSnapshotWithStage(plan, expected,
+		installed, floor, marker, policyDigest, stage); err != nil {
 		return err
 	}
 	if policyDigest != "" {
-		return verifyWindowsRelayCapacityDenyPolicyHeld(lease, plan.binding.Project,
-			plan.binding.RelayID, plan.binding.Generation, expected, policyDigest)
+		if err := verifyWindowsRelayCapacityDenyPolicyHeld(lease, plan.binding.Project,
+			plan.binding.RelayID, plan.binding.Generation, expected, policyDigest); err != nil {
+			return err
+		}
+		return nil
 	}
 	for _, name := range []string{"relay-deny-policy-key-v1", "relay-deny-policy-activated-v1.json",
 		"relay-deny-policy-v1.json"} {
@@ -63,6 +83,18 @@ func verifyWindowsRelayCapacityLegacyFloorHeld(lease *windowsRelayHostOperationL
 
 func verifyWindowsRelayCapacityLegacyFloorSnapshot(plan windowsRelayQualifiedInstalledPlan,
 	expected windowsRelaySchemaObservation, installed, floor, marker []byte, policyDigest string) error {
+	return verifyWindowsRelayCapacityLegacyFloorSnapshotWithStage(plan, expected,
+		installed, floor, marker, policyDigest, nil)
+}
+
+func verifyWindowsRelayCapacityLegacyFloorSnapshotWithStage(plan windowsRelayQualifiedInstalledPlan,
+	expected windowsRelaySchemaObservation, installed, floor, marker []byte, policyDigest string,
+	stage func(uint32)) error {
+	mark := func(value uint32) {
+		if stage != nil {
+			stage(value)
+		}
+	}
 	installedHash := sha256.Sum256(installed)
 	if hex.EncodeToString(installedHash[:]) != plan.stateBinding || rejectDuplicateJSON(installed) != nil {
 		return errWindowsRelayCapacityLegacyFloor
@@ -85,6 +117,7 @@ func verifyWindowsRelayCapacityLegacyFloorSnapshot(plan windowsRelayQualifiedIns
 		installedArtifact != plan.archiveSHA256 {
 		return errWindowsRelayCapacityLegacyFloor
 	}
+	mark(19)
 	if len(floor) > 4096 || rejectDuplicateJSON(floor) != nil {
 		return errWindowsRelayCapacityLegacyFloor
 	}
@@ -97,6 +130,7 @@ func verifyWindowsRelayCapacityLegacyFloorSnapshot(plan windowsRelayQualifiedIns
 		!windowsRelayPlanString(fields["project"], &project) || project != plan.binding.Project {
 		return errWindowsRelayCapacityLegacyFloor
 	}
+	mark(20)
 	var minimum uint64
 	if json.Unmarshal(fields["minimumProtocol"], &minimum) != nil || minimum == 0 {
 		return errWindowsRelayCapacityLegacyFloor
@@ -105,12 +139,14 @@ func verifyWindowsRelayCapacityLegacyFloorSnapshot(plan windowsRelayQualifiedIns
 		(minimum < 3 && policyDigest != "") {
 		return errWindowsRelayCapacityLegacyPolicyProtocol
 	}
+	mark(21)
 	authority, err := windowsRelayPlanJSONObject(fields["authority"])
 	if err != nil || len(authority) != 4 || !bytes.Equal(authority["pending"], []byte("null")) ||
 		!windowsRelayPlanString(authority["relayId"], &project) || project != plan.binding.RelayID ||
 		!windowsRelayPlanString(authority["generation"], &project) || project != plan.binding.Generation {
 		return errWindowsRelayCapacityLegacyFloor
 	}
+	mark(22)
 	head, err := windowsRelayPlanJSONObject(authority["committed"])
 	if err != nil || len(head) != 3 || !bytes.Equal(head["revision"], []byte(expected.revision)) ||
 		!windowsRelayPlanString(head["operation"], &project) || project != expected.operation ||
@@ -120,6 +156,7 @@ func verifyWindowsRelayCapacityLegacyFloorSnapshot(plan windowsRelayQualifiedIns
 	if _, err := strconv.ParseUint(expected.revision, 10, 64); err != nil {
 		return errWindowsRelayCapacityLegacyFloor
 	}
+	mark(23)
 	if len(marker) > 4096 || rejectDuplicateJSON(marker) != nil {
 		return errWindowsRelayCapacityLegacyFloor
 	}
@@ -128,5 +165,6 @@ func verifyWindowsRelayCapacityLegacyFloorSnapshot(plan windowsRelayQualifiedIns
 		!windowsRelayPlanString(provision["project"], &project) || project != plan.binding.Project {
 		return errWindowsRelayCapacityLegacyFloor
 	}
+	mark(24)
 	return nil
 }
