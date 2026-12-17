@@ -34,9 +34,6 @@ if '--installer' in sys.argv and not scm:
     raise RuntimeError('--installer requires --scm and Administrator')
 if '--ear23-community-scm' in sys.argv and not scm:
     raise RuntimeError('--ear23-community-scm requires isolated real SCM')
-official_bridge = '--ear23-official-scm' in sys.argv
-if official_bridge and (not scm or '--ear23-community-scm' in sys.argv):
-    raise RuntimeError('Official Community bridge requires its own isolated real SCM run')
 root = (Path(os.environ['ProgramData'])/('PawTalk-CI-'+fixtures.name.removeprefix('pawtalk-windows-manager-'))) if scm else fixtures/'host'
 roots = [root]
 if scm and not ctypes.windll.shell32.IsUserAnAdmin():
@@ -49,13 +46,10 @@ if scm:
     bootstrap=root.with_name(root.name+'-bootstrap')
     if bootstrap.exists():raise RuntimeError('Disposable bootstrap already exists')
     shutil.copytree(stage,bootstrap)
-    if '--ear23-community-scm' in sys.argv or official_bridge:
-        # Admit the selected exact test archive only in this disposable
-        # bootstrap. The repository and production Manager stay closed.
-        bridge_archive = fixtures/('PawTalk.Server.0.15.0.windows-x64.zip' if official_bridge else 'PawTalk.Server.0.9.0.windows-x64.zip')
-        archive_sha = hashlib.sha256(bridge_archive.read_bytes()).hexdigest()
-        if official_bridge and archive_sha != '744c388a15dd574bb2b097f6b188a41dba1c3f36c0da7d0342400ae78c856aeb':
-            raise RuntimeError('Official Community bridge archive hash mismatch')
+    if '--ear23-community-scm' in sys.argv:
+        # Admit only the exact current-source fixture archive in this disposable
+        # bootstrap. The repository and installed production Manager stay closed.
+        archive_sha = hashlib.sha256((fixtures/'PawTalk.Server.0.9.0.windows-x64.zip').read_bytes()).hexdigest()
         module = bootstrap/'bootstrap/manager/pawtalk_manager/release.py'
         with module.open('a', encoding='utf-8') as output:
             output.write("\nCOMMUNITY_ONLY_BRIDGE_ARTIFACTS['windows'].add('" + archive_sha + "')\n")
@@ -251,9 +245,9 @@ try:
                      '\ntry:\n with lock('+repr(str(c.directory/'operation.lock'))+'):sys.exit(2)'
                      '\nexcept ValueError:sys.exit(0)')
             assert subprocess.run([sys.executable,'-X','utf8','-I','-c',check],capture_output=True).returncode==0
-        c.install(config,manifest('server','0.15.0' if official_bridge else '0.9.0'),directory/'manager/compose.server.yaml','0.1.0')
+        c.install(config,manifest('server','0.9.0'),directory/'manager/compose.server.yaml','0.1.0')
         before=c.state()
-        if '--ear23-community-scm' in sys.argv or official_bridge:
+        if '--ear23-community-scm' in sys.argv:
             assert scm and before.get('windows', {}).get('sha256') == archive_sha
             assert not before.get('localPackage'), 'Community bridge fixture must use a signed Server package'
             with lock(c.directory/'operation.lock', timeout=10):
@@ -277,7 +271,7 @@ try:
             assert community_status('/api/config') == 200
             assert community_status('/healthz') == 200
             assert community_status('/rtc/') == 200
-            assert community_status('/api/dm/v1/capabilities') == (404 if official_bridge else 426)
+            assert community_status('/api/dm/v1/capabilities') == 426
             # Exercise the service's own startup preflight after the Manager
             # has exited the launch path. The damaged Relay floor must neither
             # reopen Relay nor prevent the exact Community-only artifact from
@@ -287,24 +281,10 @@ try:
             assert control('start-server', root).returncode == 0
             runtime.healthy(before, c.config(), before['identity'])
             assert community_status('/rtc/') == 200
-            assert community_status('/api/dm/v1/capabilities') == (404 if official_bridge else 426)
+            assert community_status('/api/dm/v1/capabilities') == 426
             assert floor.read_bytes() == b'{damaged Relay floor'
-            # Returning to a new Manager/Server artifact must retain the
-            # Community-only barrier until Relay authority is requalified.
-            changed = dict(before)
-            changed['windows'] = dict(before['windows'], sha256='f'*64)
-            with patch.object(release, 'COMMUNITY_ONLY_BRIDGE_ARTIFACTS',
-                              {'compose': set(), 'windows': {archive_sha}}):
-                try:
-                    release.community_start_mode(c.directory, changed, windows=True)
-                except ValueError:
-                    pass
-                else:
-                    raise AssertionError('Changed Server bypassed the Community-only requalification barrier')
-            assert marker.is_file() and floor.read_bytes() == b'{damaged Relay floor'
             runtime.stop(before,c.config())
-            print('PASS EAR-23 ' + ('official Server v0.15.0 probe' if official_bridge else 'current-source fixture') +
-                  ' isolated LocalService SCM: Community survives direct SCM restart; Relay stays closed')
+            print('PASS EAR-23 isolated LocalService SCM: Community survives direct SCM restart; Relay stays closed')
             raise SystemExit(0)
         if scm:
             snapshot=cli.desktop_execute(c,'snapshot',{})

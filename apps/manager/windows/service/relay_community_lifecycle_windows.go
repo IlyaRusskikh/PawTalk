@@ -55,6 +55,11 @@ func serveWindowsRelayCommunityHostSession(ctx context.Context, owner *windowsRe
 	if err != nil {
 		return err
 	}
+	if plan.native && plan.genesis != "" {
+		// A native F with unspent genesis cannot certify ordinary startup.
+		// Community continues independently; no Host endpoint is published.
+		return errWindowsRelayCommunityCommandsUnavailable
+	}
 	image, err := openWindowsRelayVerifiedImage(plan.serverImage, plan.imageSHA256)
 	if err != nil {
 		return err
@@ -75,9 +80,16 @@ func serveWindowsRelayCommunityHostSession(ctx context.Context, owner *windowsRe
 		return err
 	}
 	var worker *windowsRelayAuthorityWorker
-	session, err := newWindowsRelayCommunityAuthoritySession(discovery.runtimeID,
+	var session *windowsRelayCommunityAuthoritySession
+	session, err = newWindowsRelayCommunityAuthoritySession(discovery.runtimeID,
 		windowsRelayWorkerBinding(plan.binding), plan.genesis,
 		func(call context.Context, request []byte, live func() bool) ([]byte, error) {
+			if plan.native {
+				return answerWindowsRelayNativeOrdinaryObservation(call, request, session.binding, session.secret, live,
+					func(ctx context.Context) (windowsRelayNativeFloorView, error) {
+						return inspectWindowsRelayNativeHostFloor(ctx, owner.root)
+					})
+			}
 			if worker == nil {
 				return nil, errWindowsRelayCommunityCommandsUnavailable
 			}
@@ -89,9 +101,8 @@ func serveWindowsRelayCommunityHostSession(ctx context.Context, owner *windowsRe
 	}
 	defer session.clear()
 	if plan.native {
-		// Native F has been independently inspected, but no service-owned
-		// transition handler is qualified yet. The ordinary SCM endpoint may
-		// exchange observations; every Relay authority command stays closed.
+		// The ordinary child can read one current native F through the exact
+		// pinned session. Mutations and Relay OPEN remain unavailable.
 		return discovery.serve(ctx, session.handle)
 	}
 	script, err := shippedWindowsRelayWorker(base())

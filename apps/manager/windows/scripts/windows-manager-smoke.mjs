@@ -12,8 +12,6 @@ if(process.platform!=='win32')throw Error('Windows smoke requires Windows');
 const directory=await mkdtemp(path.join(os.tmpdir(),'pawtalk-windows-manager-'));
 const stage=path.resolve(process.env.PAWTALK_WINDOWS_MANAGER_STAGE || path.join(root,'release/manager/windows'));
 const hash=b=>createHash('sha256').update(b).digest('hex');
-const officialBridge=process.argv.includes('--ear23-official-scm');
-const officialBridgeSHA='744c388a15dd574bb2b097f6b188a41dba1c3f36c0da7d0342400ae78c856aeb';
 let vite;
 try{
  const keys={},privateKeys={};
@@ -26,14 +24,6 @@ try{
  }
  const version=(await readFile(path.join(root,'apps/server/VERSION'),'utf8')).trim();
  const archive=await readFile(process.env.PAWTALK_WINDOWS_SERVER_ZIP || path.join(root,`release/server/PawTalk.Server.${version}.windows-x64.zip`));
- if(officialBridge){
-  if(!process.argv.includes('--scm')||!process.env.PAWTALK_EAR23_OFFICIAL_ZIP)throw Error('Official bridge requires SCM and an explicit archive');
-  const released=await readFile(process.env.PAWTALK_EAR23_OFFICIAL_ZIP);
-  if(hash(released)!==officialBridgeSHA)throw Error('Official bridge archive hash mismatch');
-  const name='PawTalk.Server.0.15.0.windows-x64.zip';
-  await writeFile(path.join(directory,name),released);
-  await manifest('server','0.15.0',{image:'ghcr.io/ilyarusskikh/pawtalk-server',digest:'sha256:'+hash(Buffer.from('0.15.0')),windows:{name,sha256:officialBridgeSHA,size:released.length}});
- }
  for(const v of ['0.9.0','0.9.1','0.9.2']){
   const name=`PawTalk.Server.${v}.windows-x64.zip`;
   await writeFile(path.join(directory,name),archive);
