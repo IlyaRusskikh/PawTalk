@@ -109,10 +109,22 @@ func (owner *windowsRelayResidentOwner) prepareCapacityNative(ctx context.Contex
 	// Requalify the installed artifact and the current Host floor after the
 	// operator action. The original launch plan's F hash may legitimately be
 	// old after membership changes; no admin-supplied hash is accepted.
-	owner.capacityPrepareStage.Store(1)
+	owner.capacityPrepareStage.Store(10)
 	current, err := owner.inspectInstalledPlan(ctx)
-	if err != nil || !windowsRelayCapacitySameInstalledPlan(active.plan, current) ||
-		owner.communityCurrent.Load() != active || !active.live() {
+	if err != nil {
+		return nil, errWindowsRelayCapacityOperatorCommand
+	}
+	owner.capacityPrepareStage.Store(11)
+	if !windowsRelayCapacitySameInstalledPlan(active.plan, current) {
+		if active.plan.stateBinding != current.stateBinding || active.plan.floorSHA256 != current.floorSHA256 {
+			owner.capacityPrepareStage.Store(13)
+		} else if active.plan.genesis != current.genesis {
+			owner.capacityPrepareStage.Store(14)
+		}
+		return nil, errWindowsRelayCapacityOperatorCommand
+	}
+	owner.capacityPrepareStage.Store(12)
+	if owner.communityCurrent.Load() != active || !active.live() {
 		return nil, errWindowsRelayCapacityOperatorCommand
 	}
 	// The retained intent itself forces the next SCM start through the
