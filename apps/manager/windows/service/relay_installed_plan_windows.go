@@ -44,7 +44,7 @@ type windowsRelayQualifiedInstalledPlan struct {
 	root, serverImage, workDir, liveKitImage, dataDir string
 	imageSHA256, liveKitSHA256                        [sha256.Size]byte
 	binding                                           windowsRelayWorkerBinding
-	genesis, stateBinding, archiveSHA256              string
+	genesis, stateBinding, archiveSHA256, floorSHA256 string
 	native                                            bool
 }
 

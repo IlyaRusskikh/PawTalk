@@ -1,0 +1,172 @@
+//go:build windows
+
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"path/filepath"
+	"time"
+
+	"golang.org/x/sys/windows"
+)
+
+const windowsRelayCapacityWaitResponseDomain = "pawtalk/relay-capacity/wait-response/v1"
+const windowsRelayCapacityWaitLimit = 3 * time.Second
+
+type windowsRelayCapacityWaitResponse struct {
+	Operation         string `json:"operation"`
+	Phase             string `json:"phase"`
+	IntentDigest      string `json:"intentDigest"`
+	OperationID       string `json:"operationID"`
+	RuntimeInstanceID string `json:"runtimeInstanceID"`
+	MAC               string `json:"mac"`
+}
+
+type windowsRelayCapacityReadyIntent struct {
+	digest, operationID string
+}
+
+// Ready is only a wake-up hint. It never grants DDL and only the rebound phase
+// can be announced. Every later schema operation needs a new signed snapshot.
+func windowsRelayCapacityReboundReady(root string, owner *windows.SID,
+	binding windowsRelayWorkerBinding, runtimeID, artifactSHA string) (windowsRelayCapacityReadyIntent, bool) {
+	_, rebound, phase, ok := openWindowsRelayCapacitySchemaScope(root, owner, binding, runtimeID, artifactSHA)
+	if !ok || phase != "VIRGIN" {
+		return windowsRelayCapacityReadyIntent{}, false
+	}
+	return windowsRelayCapacityReadyIntent{rebound.RecordDigest, rebound.Activation.OperationID}, true
+}
+
+func openWindowsRelayCapacitySchemaScope(root string, owner *windows.SID,
+	binding windowsRelayWorkerBinding, runtimeID, artifactSHA string) (*windowsRelayCapacitySchemaJournal,
+	windowsRelayCapacityRuntimeRebound, string, bool) {
+	control := filepath.Join(root, "var", "lib", "pawtalk-manager")
+	rebound, err := readWindowsRelayCapacityRuntimeRebound(control, owner)
+	if err != nil || rebound.ServerArtifactSHA256 != artifactSHA ||
+		rebound.Activation.Project != binding.Project ||
+		rebound.Activation.RelayID != binding.RelayID ||
+		rebound.Activation.Generation != binding.Generation ||
+		rebound.Activation.RuntimeID != runtimeID {
+		return nil, windowsRelayCapacityRuntimeRebound{}, "", false
+	}
+	identity, err := openWindowsRelayCapacityHostIdentity(control, binding.Project, owner)
+	if err != nil {
+		return nil, windowsRelayCapacityRuntimeRebound{}, "", false
+	}
+	journal, err := openWindowsRelayCapacitySchemaJournal(identity, owner)
+	if err != nil {
+		return nil, windowsRelayCapacityRuntimeRebound{}, "", false
+	}
+	phase, _, err := journal.read()
+	// Crash after PREPARE needs a separate recovery proof and must never be
+	// advertised as a fresh first-schema activation.
+	if err != nil || (phase != "VIRGIN" && phase != "SCHEMA_PREPARED") {
+		return nil, windowsRelayCapacityRuntimeRebound{}, "", false
+	}
+	return journal, rebound, phase, true
+}
+
+// This method owns session.mu. It must be dispatched outside session.handle,
+// which owns that mutex already. The three-second bounded idle wait avoids a
+// tight Server poll while allowing the next call to see a new protected intent.
+func (session *windowsRelayCommunityAuthoritySession) waitWindowsRelayCapacity(
+	ctx context.Context, request []byte, live func() bool, ready func() (windowsRelayCapacityReadyIntent, bool)) ([]byte, error) {
+	if session == nil || ctx == nil || ctx.Err() != nil || live == nil || !live() || ready == nil ||
+		!bytes.Equal(request, []byte(`{"operation":"capacity-wait"}`)) {
+		return nil, errWindowsRelayCommunityCommandsUnavailable
+	}
+	read := func() (windowsRelayCapacityReadyIntent, bool) {
+		session.mu.Lock()
+		defer session.mu.Unlock()
+		if !session.issued || session.genesis != "" || session.secret == [32]byte{} ||
+			session.schemaInFlight || !live() || ctx.Err() != nil {
+			return windowsRelayCapacityReadyIntent{}, false
+		}
+		intent, ok := ready()
+		return intent, ok && windowsRelayLaunchHex(intent.digest, 64) &&
+			windowsRelayLaunchHex(intent.operationID, 64)
+	}
+	intent, ok := read()
+	if !ok {
+		timer := time.NewTimer(windowsRelayCapacityWaitLimit)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return nil, errWindowsRelayCommunityCommandsUnavailable
+		case <-timer.C:
+		}
+		intent, ok = read()
+	}
+	if !ok {
+		return []byte(`{"operation":"capacity-idle"}`), nil
+	}
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	if !session.issued || session.secret == [32]byte{} || !live() || ctx.Err() != nil {
+		return nil, errWindowsRelayCommunityCommandsUnavailable
+	}
+	response := windowsRelayCapacityWaitResponse{Operation: "capacity-ready", Phase: "RUNTIME_REBOUND",
+		IntentDigest: intent.digest, OperationID: intent.operationID, RuntimeInstanceID: session.runtimeID}
+	mac, err := windowsRelayHostFrameMAC(session.secret, windowsRelayCapacityWaitResponseDomain,
+		[]string{response.Phase, response.IntentDigest, response.OperationID, response.RuntimeInstanceID})
+	if err != nil || !live() || ctx.Err() != nil {
+		return nil, errWindowsRelayCommunityCommandsUnavailable
+	}
+	response.MAC = hex.EncodeToString(mac)
+	return json.Marshal(response)
+}
+
+// Legacy F can continue to provide fresh signed observations while the
+// operator workflow is pending. A legacy wait never returns a ready signal.
+func (session *windowsRelayCommunityAuthoritySession) waitWindowsRelayLegacyCapacity(
+	ctx context.Context, request []byte, live func() bool) ([]byte, error) {
+	if session == nil || ctx == nil || ctx.Err() != nil || live == nil || !live() ||
+		!bytes.Equal(request, []byte(`{"operation":"capacity-wait"}`)) {
+		return nil, errWindowsRelayCommunityCommandsUnavailable
+	}
+	session.mu.Lock()
+	issued := session.issued && session.secret != [32]byte{}
+	session.mu.Unlock()
+	if !issued {
+		return nil, errWindowsRelayCommunityCommandsUnavailable
+	}
+	timer := time.NewTimer(windowsRelayCapacityWaitLimit)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return nil, errWindowsRelayCommunityCommandsUnavailable
+	case <-timer.C:
+	}
+	if !live() || ctx.Err() != nil {
+		return nil, errWindowsRelayCommunityCommandsUnavailable
+	}
+	return []byte(`{"operation":"capacity-idle"}`), nil
+}
+
+func windowsRelayInstalledArtifactDigest(image [sha256.Size]byte) string {
+	return hex.EncodeToString(image[:])
+}
+
+// The installed native-only lane delegates ordinary calls to the existing
+// session handler. Neither this dispatch nor capacity-ready routes DDL.
+func handleWindowsRelayNativeCommunityCall(ctx context.Context, session *windowsRelayCommunityAuthoritySession,
+	request []byte, live func() bool, root string, owner *windows.SID, artifactSHA string) ([]byte, error) {
+	if session == nil {
+		return nil, errWindowsRelayCommunityCommandsUnavailable
+	}
+	if bytes.Equal(request, []byte(`{"operation":"schema-challenge"}`)) ||
+		bytes.Contains(request, []byte(`"SCHEMA_PREPARE"`)) ||
+		bytes.Contains(request, []byte(`"SCHEMA_CONFIRM"`)) {
+		return handleWindowsRelayNativeSchemaCall(ctx, session, request, live, root, owner, artifactSHA)
+	}
+	if !bytes.Equal(request, []byte(`{"operation":"capacity-wait"}`)) {
+		return session.handle(ctx, request, live)
+	}
+	return session.waitWindowsRelayCapacity(ctx, request, live, func() (windowsRelayCapacityReadyIntent, bool) {
+		return windowsRelayCapacityReboundReady(root, owner, session.binding, session.runtimeID, artifactSHA)
+	})
+}

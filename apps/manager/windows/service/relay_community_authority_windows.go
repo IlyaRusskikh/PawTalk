@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -30,6 +31,14 @@ type windowsRelayCommunityAuthoritySession struct {
 	capacityNonce    string
 	capacityIssued   time.Time
 	capacityObserved []byte // RAM only; never authorizes OPEN or reset.
+	capacitySequence uint64
+	capacitySeenAt   time.Time
+	capacityChanged  chan struct{}
+	capacitySnapshot atomic.Pointer[windowsRelayCapacitySignedSnapshot]
+	schemaNonce      string
+	schemaDigest     string
+	schemaIssued     time.Time
+	schemaInFlight   bool
 	exchange         func(context.Context, []byte, func() bool) ([]byte, error)
 }
 
@@ -49,6 +58,12 @@ type windowsRelayCapacityObservationFrame struct {
 	Nonce       string          `json:"nonce"`
 	Observation json.RawMessage `json:"observation"`
 	MAC         string          `json:"mac"`
+}
+
+type windowsRelayCapacitySignedSnapshot struct {
+	sequence uint64
+	seenAt   time.Time
+	f        windowsRelaySchemaObservation
 }
 
 func validWindowsRelayCapacityObservation(raw []byte, binding windowsRelayWorkerBinding) bool {
@@ -182,7 +197,8 @@ func newWindowsRelayCommunityAuthoritySession(runtimeID string, binding windowsR
 		(genesis != "" && !windowsRelayLaunchHex(genesis, 64)) || exchange == nil {
 		return nil, errWindowsRelayCommunityAuthority
 	}
-	session := &windowsRelayCommunityAuthoritySession{runtimeID: runtimeID, binding: binding, genesis: genesis, exchange: exchange}
+	session := &windowsRelayCommunityAuthoritySession{runtimeID: runtimeID, binding: binding, genesis: genesis,
+		capacityChanged: make(chan struct{}), exchange: exchange}
 	if _, err := rand.Read(session.secret[:]); err != nil || session.secret == [32]byte{} {
 		return nil, errWindowsRelayCommunityAuthority
 	}
@@ -196,7 +212,15 @@ func (session *windowsRelayCommunityAuthoritySession) clear() {
 		clear(session.secret[:])
 		clear(session.capacityObserved)
 		session.capacityObserved = nil
+		session.capacitySnapshot.Store(nil)
+		if session.capacityChanged != nil {
+			close(session.capacityChanged)
+			session.capacityChanged = nil
+		}
 		session.capacityNonce = ""
+		session.schemaNonce = ""
+		session.schemaDigest = ""
+		session.schemaInFlight = false
 	}
 }
 
@@ -239,6 +263,11 @@ func (session *windowsRelayCommunityAuthoritySession) handle(ctx context.Context
 		return nil, errWindowsRelayCommunityAuthority
 	}
 	if bytes.Equal(request, []byte(`{"operation":"capacity-challenge"}`)) {
+		// A schema claim may be performing a durable Host write after releasing
+		// session.mu. A new observation must not replace its session binding.
+		if session.schemaInFlight {
+			return nil, errWindowsRelayCommunityAuthority
+		}
 		var nonce [32]byte
 		if _, err := rand.Read(nonce[:]); err != nil || nonce == [32]byte{} {
 			return nil, errWindowsRelayCommunityAuthority
@@ -247,6 +276,10 @@ func (session *windowsRelayCommunityAuthoritySession) handle(ctx context.Context
 		session.capacityIssued = time.Now()
 		clear(session.capacityObserved)
 		session.capacityObserved = nil
+		session.capacitySnapshot.Store(nil)
+		session.schemaNonce = ""
+		session.schemaDigest = ""
+		session.schemaInFlight = false
 		if !live() || ctx.Err() != nil {
 			session.capacityNonce = ""
 			return nil, errWindowsRelayCommunityAuthority
@@ -276,6 +309,17 @@ func (session *windowsRelayCommunityAuthoritySession) handle(ctx context.Context
 			return nil, errWindowsRelayCommunityAuthority
 		}
 		session.capacityObserved = bytes.Clone(frame.Observation)
+		session.capacitySequence++
+		session.capacitySeenAt = time.Now()
+		observed, valid := windowsRelaySchemaObservationFromRaw(session.capacityObserved)
+		if valid {
+			session.capacitySnapshot.Store(&windowsRelayCapacitySignedSnapshot{
+				sequence: session.capacitySequence, seenAt: session.capacitySeenAt, f: observed})
+		} else {
+			session.capacitySnapshot.Store(nil)
+		}
+		close(session.capacityChanged)
+		session.capacityChanged = make(chan struct{})
 		return json.Marshal(struct {
 			Operation string `json:"operation"`
 			Nonce     string `json:"nonce"`

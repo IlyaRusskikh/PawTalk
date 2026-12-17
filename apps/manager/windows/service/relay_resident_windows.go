@@ -36,11 +36,12 @@ const (
 var errWindowsRelayResidentOccupied = errors.New("Windows Relay resident Manager already owns an unreconciled run")
 
 type windowsRelayResidentOwner struct {
-	root    string
-	life    context.Context
-	mu      sync.Mutex
-	closing bool
-	run     *windowsRelayResidentRun
+	root      string
+	life      context.Context
+	mu        sync.Mutex
+	closing   bool
+	run       *windowsRelayResidentRun
+	community *windowsRelayPinnedCommunitySession
 }
 
 type windowsRelayResidentRun struct {

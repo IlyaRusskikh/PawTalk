@@ -256,16 +256,65 @@ func startWindowsOrdinaryRelayAuthorityObservation(ctx context.Context, store *m
 		defer close(done)
 		for checkCtx.Err() == nil {
 			session, err := openRelayWindowsOrdinaryAuthoritySession(checkCtx, root)
+			verified := false
 			if err == nil {
 				err = verifyRelayStartupAuthority(checkCtx, store, session.binding, session.secret,
 					time.Now, session.observe)
 				if err == nil {
 					err = session.observeCapacity(checkCtx, store)
 				}
+				if err == nil {
+					verified = true
+					log.Print("DM Relay Host authority verified for ordinary Community; Relay remains closed without capacity and storage qualification.")
+					// The signed wait is only an operator-triggered signal. Each
+					// first schema transition starts with a new F+ABSENT observe
+					// and separate Host PREPARE/CONFIRM challenges. No startup DDL.
+					for checkCtx.Err() == nil {
+						operationID, waitErr := session.waitCapacitySchema(checkCtx)
+						if waitErr != nil {
+							err = waitErr
+							break
+						}
+						if operationID == "" {
+							timer := time.NewTimer(500 * time.Millisecond)
+							select {
+							case <-checkCtx.Done():
+								timer.Stop()
+							case <-timer.C:
+							}
+							// Legacy Community uses the same pinned runtime. Keep
+							// furnishing fresh signed F+ABSENT observations after an
+							// operator action; idle itself carries no authority.
+							if checkCtx.Err() == nil {
+								err = session.observeCapacity(checkCtx, store)
+								if err != nil {
+									break
+								}
+							}
+							continue
+						}
+						permit, prepareErr := session.prepareCapacitySchema(checkCtx, store, operationID)
+						if prepareErr != nil {
+							err = prepareErr
+							break
+						}
+						if err = store.consumeRelayWindowsCapacitySchemaPermit(checkCtx, permit); err != nil {
+							break
+						}
+						if err = session.confirmCapacitySchema(checkCtx, store, permit); err != nil {
+							break
+						}
+						log.Print("DM Relay capacity schema confirmed by Host; Relay remains closed without capacity and storage qualification.")
+						break
+					}
+				}
 				session.close()
 			}
 			if err == nil {
-				log.Print("DM Relay Host authority verified for ordinary Community; Relay remains closed without capacity and storage qualification.")
+				return
+			}
+			if checkCtx.Err() == nil && verified {
+				log.Print("DM Relay Host schema transition stopped; Relay remains closed: ", err)
 				return
 			}
 			timer := time.NewTimer(2 * time.Second)

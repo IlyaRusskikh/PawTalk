@@ -1,10 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"os/exec"
 	"time"
+
+	"golang.org/x/sys/windows"
 )
 
 // The ordinary SCM Community process is observed without changing its launch
@@ -100,10 +103,25 @@ func serveWindowsRelayCommunityHostSession(ctx context.Context, owner *windowsRe
 		return err
 	}
 	defer session.clear()
+	active := &windowsRelayPinnedCommunitySession{session: session, process: process, plan: plan}
+	if !owner.publishPinnedCommunitySession(active) {
+		_ = discovery.close()
+		return errWindowsRelayCommunityCommandsUnavailable
+	}
+	defer owner.clearPinnedCommunitySession(active)
 	if plan.native {
 		// The ordinary child can read one current native F through the exact
-		// pinned session. Mutations and Relay OPEN remain unavailable.
-		return discovery.serve(ctx, session.handle)
+		// pinned session. The bounded wait only signals an exact durable rebound;
+		// it grants no schema write and never opens Relay.
+		user, err := windows.GetCurrentProcessToken().GetTokenUser()
+		if err != nil {
+			_ = discovery.close()
+			return errWindowsRelayCommunityCommandsUnavailable
+		}
+		return discovery.serve(ctx, func(call context.Context, request []byte, live func() bool) ([]byte, error) {
+			return handleWindowsRelayNativeCommunityCall(call, session, request, live, owner.root,
+				user.User.Sid, windowsRelayInstalledArtifactDigest(plan.imageSHA256))
+		})
 	}
 	script, err := shippedWindowsRelayWorker(base())
 	if err != nil {
@@ -119,5 +137,10 @@ func serveWindowsRelayCommunityHostSession(ctx context.Context, owner *windowsRe
 		return err
 	}
 	defer worker.stop()
-	return discovery.serve(worker.context, session.handle)
+	return discovery.serve(worker.context, func(call context.Context, request []byte, live func() bool) ([]byte, error) {
+		if bytes.Equal(request, []byte(`{"operation":"capacity-wait"}`)) {
+			return session.waitWindowsRelayLegacyCapacity(call, request, live)
+		}
+		return session.handle(call, request, live)
+	})
 }
