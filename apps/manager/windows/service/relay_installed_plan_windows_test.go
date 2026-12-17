@@ -29,29 +29,36 @@ func fixtureWindowsRelayInstalledPlanFields(request windowsRelayInstalledPlanReq
 
 func TestWindowsRelayPlanInstallerACLAcceptsOnlyExactReadExpansion(t *testing.T) {
 	const writers = "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
+	const fileWriters = "O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)"
 	const localDirect = "(A;OICI;GRGX;;;LS)"
 	const usersDirect = "(A;OICI;GRGX;;;BU)"
 	const localSplit = "(A;;0x1200a9;;;LS)(A;OICIIO;GRGX;;;LS)"
 	const usersSplit = "(A;;0x1200a9;;;BU)(A;OICIIO;GRGX;;;BU)"
+	const localFile = "(A;;0x1200a9;;;LS)"
+	const usersFile = "(A;;0x1200a9;;;BU)"
 	for _, test := range []struct {
 		name, acl string
+		directory bool
 		want      bool
 	}{
-		{"direct", writers + localDirect + usersDirect, true},
-		{"both-split", writers + localSplit + usersSplit, true},
-		{"local-split", writers + localSplit + usersDirect, true},
-		{"users-split", writers + localDirect + usersSplit, true},
-		{"missing-inherited-read", writers + "(A;;0x1200a9;;;LS)" + usersDirect, false},
-		{"inherited-write", writers + "(A;;0x1200a9;;;LS)(A;OICIIO;GW;;;LS)" + usersDirect, false},
-		{"foreign-extra", writers + localSplit + usersSplit + "(A;;GR;;;AU)", false},
-		{"extra-applicable", writers + localSplit + localDirect + usersDirect, false},
+		{"direct-directory", writers + localDirect + usersDirect, true, true},
+		{"both-split-directory", writers + localSplit + usersSplit, true, true},
+		{"local-split-directory", writers + localSplit + usersDirect, true, true},
+		{"users-split-directory", writers + localDirect + usersSplit, true, true},
+		{"effective-file", fileWriters + localFile + usersFile, false, true},
+		{"effective-directory-without-inheritance", writers + localFile + usersFile, true, false},
+		{"missing-file-read", writers + localFile, false, false},
+		{"missing-inherited-read", writers + localFile + usersDirect, true, false},
+		{"inherited-write", writers + localFile + "(A;OICIIO;GW;;;LS)" + usersDirect, true, false},
+		{"foreign-extra", writers + localSplit + usersSplit + "(A;;GR;;;AU)", true, false},
+		{"extra-applicable", writers + localSplit + localDirect + usersDirect, true, false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			descriptor, err := windows.SecurityDescriptorFromString(test.acl)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if got := windowsRelayPlanDescriptorSecurity(descriptor, true); got != test.want {
+			if got := windowsRelayPlanDescriptorSecurity(descriptor, true, test.directory); got != test.want {
 				t.Fatalf("qualified = %t, want %t", got, test.want)
 			}
 		})

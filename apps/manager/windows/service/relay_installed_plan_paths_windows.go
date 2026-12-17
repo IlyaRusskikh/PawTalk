@@ -137,17 +137,22 @@ func windowsRelayPlanDataOwnerSecurity(handle windows.Handle) bool {
 // allows LocalService's normal data access, with ownership/ACL writes reserved
 // to SYSTEM and Administrators in both trees.
 func windowsRelayPlanFileSecurity(handle windows.Handle, public bool) bool {
+	var info windows.ByHandleFileInformation
+	if windows.GetFileInformationByHandle(handle, &info) != nil || info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+		return false
+	}
 	descriptor, err := windows.GetSecurityInfo(handle, windows.SE_FILE_OBJECT,
 		windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
 	if err != nil {
 		return false
 	}
-	return windowsRelayPlanDescriptorSecurity(descriptor, public)
+	return windowsRelayPlanDescriptorSecurity(descriptor, public,
+		info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0)
 }
 
 type windowsRelayPlanReadState struct{ direct, effective, inherited bool }
 
-func windowsRelayPlanDescriptorSecurity(descriptor *windows.SECURITY_DESCRIPTOR, public bool) bool {
+func windowsRelayPlanDescriptorSecurity(descriptor *windows.SECURITY_DESCRIPTOR, public, directory bool) bool {
 	owner, _, err := descriptor.Owner()
 	if err != nil || owner == nil ||
 		(!owner.IsWellKnown(windows.WinBuiltinAdministratorsSid) && !owner.IsWellKnown(windows.WinLocalSystemSid)) {
@@ -217,7 +222,7 @@ func windowsRelayPlanDescriptorSecurity(descriptor *windows.SECURITY_DESCRIPTOR,
 	}
 	readValid := func(state windowsRelayPlanReadState) bool {
 		return state.direct && !state.effective && !state.inherited ||
-			!state.direct && state.effective && state.inherited
+			!state.direct && state.effective && (state.inherited || !directory)
 	}
 	return system && admin && (public && readValid(local) && readValid(users) ||
 		!public && local.direct)
