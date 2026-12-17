@@ -22,6 +22,9 @@ const broker=new Broker(path.join(install,'pawtalk-server-tray.exe'),root);
 let refreshing=false,showWindow;
 const checks=new Set();
 let language=option('--lang')==='ru'?'ru':'en',win,tray,quitting=false,busy=null,control,poll,publicState={},snapshot;
+// A maintenance reply may be flushed while the local pipe still has a live peer.
+// Close those peers on exit so they cannot keep the packaged main process alive.
+const controlSockets=new Set();
 let state={state:'unavailable'};
 const t=key=>strings[language][key]||strings[language].failed;
 const command=(file,args,timeout=5000)=>new Promise((resolve,reject)=>execFile(file,args,{windowsHide:true,timeout,maxBuffer:2*1024*1024},(error,stdout)=>error?reject(error):resolve(stdout)));
@@ -79,7 +82,7 @@ async function perform(action,payload={}){
   }finally{if(checking)checks.delete(action);else busy=null;publish();await refresh();}
 }
 async function exitManager(){if(snapshot?.setupRequired??publicState.setupRequired){await finish();return;}await stopAndExit(()=>perform('stop'),finish);}
-async function finish(){quitting=true;clearInterval(poll);tray?.destroy();tray=undefined;broker.close();control?.close();app.quit();}
+async function finish(){quitting=true;clearInterval(poll);tray?.destroy();tray=undefined;broker.close();for(const socket of controlSockets)socket.destroy();control?.close();app.quit();}
 // Local Node review launcher only; never exposed to renderer IPC or packaged apps.
 if(!app.isPackaged){module.exports.closeReview=finish;module.exports.reviewBusy=()=>Boolean(busy||checks.size);}
 function authorized(event){if(!win||event.sender!==win.webContents||event.senderFrame!==win.webContents.mainFrame)throw Error('Unauthorized Manager window');}
@@ -100,6 +103,7 @@ if(!app.requestSingleInstanceLock()){app.quit();}else{
     ipcMain.handle('manager:language',async(event,value)=>{authorized(event);if(!['ru','en'].includes(value))return;language=value;await fs.writeFile(path.join(app.getPath('userData'),'preferences.json'),JSON.stringify({language}));publish();});
     ipcMain.handle('manager:hide-window',event=>{authorized(event);win.hide();});
     control=net.createServer(socket=>{
+      controlSockets.add(socket);socket.once('close',()=>controlSockets.delete(socket));
       let buffer='',handled=false;socket.on('error',()=>{});socket.on('data',data=>{if(handled)return;buffer+=data;if(buffer.length>1024){socket.destroy();return;}if(!buffer.includes('\n'))return;handled=true;
         let message;try{message=JSON.parse(buffer.split('\n')[0]);}catch{socket.destroy();return;}
         if(message.action==='show'){show();socket.end('{"ok":true}\n');}

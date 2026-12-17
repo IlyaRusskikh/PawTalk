@@ -45,6 +45,7 @@ type windowsRelayResidentOwner struct {
 	community             *windowsRelayPinnedCommunitySession
 	communityCurrent      atomic.Pointer[windowsRelayPinnedCommunitySession]
 	communityPinStage     atomic.Uint32
+	capacityPrepareStage  atomic.Uint32
 	capacityCutoverStatus atomic.Uint32
 }
 

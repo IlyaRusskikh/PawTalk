@@ -59,6 +59,14 @@ func (owner *windowsRelayResidentOwner) capacityCutoverObservation(ctx context.C
 			}
 		}
 	}
+	if status == "COMMUNITY_PINNED_RELAY_CLOSED" {
+		stages := [...]string{"", "OPERATOR_PLAN_UNVERIFIED", "OPERATOR_BRIDGE_UNVERIFIED",
+			"OPERATOR_OBSERVATION_UNVERIFIED", "OPERATOR_OPERATION_ID_UNAVAILABLE",
+			"OPERATOR_HOST_LOCK_UNAVAILABLE", "OPERATOR_INTENT_UNVERIFIED"}
+		if stage := owner.capacityPrepareStage.Load(); stage > 0 && stage < uint32(len(stages)) {
+			status = stages[stage]
+		}
+	}
 	switch owner.capacityCutoverStatus.Load() {
 	case windowsRelayCutoverStopping:
 		status = "RELAY_OLD_SERVER_STOPPING"

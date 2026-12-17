@@ -317,6 +317,9 @@ def native_capacity_cutover_qa(controller, archive_sha):
     prepared = subprocess.run(command+['relay-capacity-prepare-native', str(root)], input=request,
                               capture_output=True, timeout=60)
     if prepared.returncode != 0:
+        observed = subprocess.run(command+['relay-capacity-cutover-status', str(root)],
+                                  capture_output=True, timeout=20)
+        reason = json.loads(observed.stdout).get('reason') if observed.returncode == 0 else 'status-unavailable'
         check = subprocess.run([str(stage/'runtime/python.exe'), '-B', '-X', 'utf8', '-I',
                                 str(stage/'bootstrap/manager/pawtalkctl'), '--root', str(root),
                                 'check-windows-community-bridge-candidate'],
@@ -325,10 +328,15 @@ def native_capacity_cutover_qa(controller, archive_sha):
         present = {name: (control_root/name).exists() for name in (
             'relay-capacity-operator-intent.v1.json', 'relay-floor-lineage.journal',
             'relay-host-authority', 'relay-capacity.key')}
+        server_log = root/'var/log/pawtalk/server.log'
+        recent = server_log.read_text(encoding='utf-8', errors='replace')[-65536:] if server_log.is_file() else ''
+        host_events = {marker: recent.count(marker) for marker in (
+            'DM Relay Host authority verified', 'DM Relay Host schema transition stopped',
+            'DM Relay Host cutover is waiting')}
         raise AssertionError('Installed operator prepare was rejected: '
-                             f'code={prepared.returncode}, stderr={prepared.stderr[:512]!r}, '
+                             f'code={prepared.returncode}, reason={reason!r}, stderr={prepared.stderr[:512]!r}, '
                              f'bridge={check.returncode}, bridge_stderr={check.stderr[:512]!r}, '
-                             f'protected_artifacts={present}')
+                             f'protected_artifacts={present}, host_events={host_events}')
     result = json.loads(prepared.stdout)
     assert result['phase'] == 'OPERATOR_REQUESTED' and result['project'] == installed['project']
     assert result['relayId'] == relay_id and result['generation'] == generation

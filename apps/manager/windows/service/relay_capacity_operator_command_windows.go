@@ -109,6 +109,7 @@ func (owner *windowsRelayResidentOwner) prepareCapacityNative(ctx context.Contex
 	// Requalify the installed artifact and the current Host floor after the
 	// operator action. The original launch plan's F hash may legitimately be
 	// old after membership changes; no admin-supplied hash is accepted.
+	owner.capacityPrepareStage.Store(1)
 	current, err := owner.inspectInstalledPlan(ctx)
 	if err != nil || !windowsRelayCapacitySameInstalledPlan(active.plan, current) ||
 		owner.communityCurrent.Load() != active || !active.live() {
@@ -117,15 +118,18 @@ func (owner *windowsRelayResidentOwner) prepareCapacityNative(ctx context.Contex
 	// The retained intent itself forces the next SCM start through the
 	// Community-only bridge. Verify the exact selected artifact is qualified
 	// before writing that irreversible evidence.
+	owner.capacityPrepareStage.Store(2)
 	if python(ctx, windowsManagerBootstrapScript(), "--root", owner.root,
 		"check-windows-community-bridge-candidate").Run() != nil {
 		return nil, errWindowsRelayCapacityOperatorCommand
 	}
 	current.binding.RuntimeID = active.plan.binding.RuntimeID
+	owner.capacityPrepareStage.Store(3)
 	fresh, err := owner.awaitFreshLegacyCapacityObservation(ctx, current.binding)
 	if err != nil || fresh.active != active || fresh.snapshot == nil {
 		return nil, errWindowsRelayCapacityOperatorCommand
 	}
+	owner.capacityPrepareStage.Store(4)
 	var operation [32]byte
 	if _, err := rand.Read(operation[:]); err != nil || operation == [32]byte{} {
 		return nil, errWindowsRelayCapacityOperatorCommand
@@ -138,6 +142,7 @@ func (owner *windowsRelayResidentOwner) prepareCapacityNative(ctx context.Contex
 	if err != nil || !user.User.Sid.IsValid() {
 		return nil, errWindowsRelayCapacityOperatorCommand
 	}
+	owner.capacityPrepareStage.Store(5)
 	lease, err := acquireWindowsRelayHostOperationLock(ctx, owner.root)
 	if err != nil {
 		return nil, errWindowsRelayCapacityOperatorCommand
@@ -165,6 +170,7 @@ func (owner *windowsRelayResidentOwner) prepareCapacityNative(ctx context.Contex
 		return verifyWindowsRelayCapacityLegacyFloorHeld(lease, owner.root, current, fresh.snapshot.f,
 			policyDigest) == nil
 	}
+	owner.capacityPrepareStage.Store(6)
 	permit, err := prepareWindowsRelayCapacityOperatorIntentForOwner(lease, user.User.Sid, activation,
 		windowsRelayInstalledArtifactDigest(current.imageSHA256),
 		func(windowsRelayCapacityFirstIntent) bool { return authorizedOperator() }, verifiedLive)
