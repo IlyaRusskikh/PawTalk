@@ -129,6 +129,31 @@ func TestWindowsRelayCapacityLostSchemaKeyIsNotRecreated(t *testing.T) {
 	}
 }
 
+func TestWindowsRelayCapacityFirstIntentSurvivesBothRootLosses(t *testing.T) {
+	control, owner, lease, identity, journal := testWindowsRelayCapacityFirstSchema(t)
+	if _, err := windowsRelayCapacityReadFirstIntent(control, identity.record.Project, owner); err != nil {
+		t.Fatal("first Host high-water is missing:", err)
+	}
+	for _, path := range []string{
+		filepath.Join(journal.root, windowsRelayCapacitySchemaVirgin),
+		filepath.Join(journal.root, windowsRelayCapacitySchemaKey),
+		journal.root,
+		filepath.Join(identity.root, windowsRelayCapacityIdentityFile),
+		identity.root,
+	} {
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := initializeWindowsRelayCapacityHostIdentity(lease, identity.record.Project, owner,
+		func() bool { return true }); err == nil {
+		t.Fatal("lost Host identity and schema roots were treated as first activation")
+	}
+	if _, err := openWindowsRelayCapacityHostIdentity(control, identity.record.Project, owner); err == nil {
+		t.Fatal("first intent alone was treated as a completed Host identity")
+	}
+}
+
 func TestWindowsRelayCapacityAlreadyOpenJournalRejectsReplacement(t *testing.T) {
 	_, owner, _, identity, journal := testWindowsRelayCapacityFirstSchema(t)
 	keyPath := filepath.Join(journal.root, windowsRelayCapacitySchemaKey)

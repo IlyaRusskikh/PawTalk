@@ -131,6 +131,7 @@ func windowsRetainedRelayRecoveryEvidence(root string) (bool, error) {
 		"relay-reset-operation.json",
 		"relay-restore-receipt.json",
 		"relay-capacity.key",
+		windowsRelayCapacityFirstIntentFile,
 		"relay-capacity-policy.journal",
 		"relay-capacity-head.journal",
 		"relay-capacity-authority-anchor.journal",
@@ -147,6 +148,7 @@ func windowsRetainedRelayRecoveryEvidence(root string) (bool, error) {
 	for _, name := range []string{
 		"pawtalk-relay-capacity-witness",
 		"pawtalk-relay-capacity-command",
+		"pawtalk-relay-capacity-schema",
 		"pawtalk-host-identity",
 	} {
 		if _, err := os.Lstat(filepath.Join(filepath.Dir(control), name)); err == nil {

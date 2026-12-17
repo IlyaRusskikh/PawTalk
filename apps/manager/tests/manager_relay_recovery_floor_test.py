@@ -109,6 +109,7 @@ class RecoveryFloorTests(unittest.TestCase):
         # These roots outlive different backup/reset scopes. Even one surviving
         # file is evidence of a policy transition, never a new-install signal.
         evidence = (
+            self.control / 'relay-capacity-first-intent.v1.json',
             self.control / 'relay-capacity.key',
             self.control / 'relay-capacity-policy.journal',
             self.control / 'relay-capacity-head.journal',

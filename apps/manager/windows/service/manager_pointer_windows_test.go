@@ -62,6 +62,7 @@ func TestWindowsManagerPointerRejectsRetainedRelayEvidenceBeforeProbing(t *testi
 		"relay-reset-operation.json",
 		"relay-restore-receipt.json",
 		"relay-capacity.key",
+		windowsRelayCapacityFirstIntentFile,
 		"relay-capacity-policy.journal",
 		"relay-capacity-head.journal",
 		"relay-capacity-authority-anchor.journal",
@@ -84,7 +85,7 @@ func TestWindowsManagerPointerRejectsRetainedRelayEvidenceBeforeProbing(t *testi
 }
 
 func TestWindowsManagerPointerRejectsIndependentHostRoots(t *testing.T) {
-	for _, name := range []string{"pawtalk-relay-capacity-witness", "pawtalk-relay-capacity-command", "pawtalk-host-identity"} {
+	for _, name := range []string{"pawtalk-relay-capacity-witness", "pawtalk-relay-capacity-command", "pawtalk-relay-capacity-schema", "pawtalk-host-identity"} {
 		t.Run(name, func(t *testing.T) {
 			root, control, agent := windowsManagerPointerFixture(t)
 			if err := os.Mkdir(filepath.Join(filepath.Dir(control), name), 0700); err != nil {

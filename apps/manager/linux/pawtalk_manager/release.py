@@ -161,7 +161,8 @@ def has_relay_capacity_evidence(directory):
     The witness and command roots survive Server backup/reset separately from
     the control directory. Presence is a fence, never proof of a valid policy.
     """
-    local = ('relay-capacity.key', 'relay-capacity-policy.journal',
+    local = ('relay-capacity-first-intent.v1.json',
+             'relay-capacity.key', 'relay-capacity-policy.journal',
              'relay-capacity-head.journal', 'relay-capacity-authority-anchor.journal')
     independent = ('pawtalk-relay-capacity-witness',
                    'pawtalk-relay-capacity-command', 'pawtalk-relay-capacity-schema',

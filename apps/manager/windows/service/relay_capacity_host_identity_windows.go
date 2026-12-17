@@ -25,12 +25,21 @@ var errWindowsRelayCapacityHostIdentity = errors.New("Windows Relay capacity Hos
 const windowsRelayCapacityIdentityRoot = "pawtalk-host-identity"
 const windowsRelayCapacitySchemaRoot = "pawtalk-relay-capacity-schema"
 const windowsRelayCapacityIdentityFile = "relay-capacity-identity.json"
+const windowsRelayCapacityFirstIntentFile = "relay-capacity-first-intent.v1.json"
+
+type windowsRelayCapacityFirstIntent struct {
+	SchemaVersion string `json:"schemaVersion"`
+	Project       string `json:"project"`
+	OperationID   string `json:"operationID"`
+	RecordDigest  string `json:"recordDigest"`
+}
 
 type windowsRelayCapacityIdentityRecord struct {
 	SchemaVersion   string `json:"schemaVersion"`
 	Project         string `json:"project"`
 	HostAuthorityID string `json:"hostAuthorityID"`
 	AuthorityEpoch  string `json:"authorityEpoch"`
+	IntentDigest    string `json:"intentDigest"`
 	RecordDigest    string `json:"recordDigest"`
 }
 
@@ -163,6 +172,26 @@ func windowsRelayCapacityFlushRoot(path string, owner *windows.SID) error {
 	return windows.FlushFileBuffers(handle)
 }
 
+func windowsRelayCapacityFlushControl(lease *windowsRelayHostOperationLease) error {
+	if lease == nil || lease.file == 0 || lease.control == "" {
+		return errWindowsRelayCapacityHostIdentity
+	}
+	handle, err := windows.CreateFile(wide(lease.control), windows.GENERIC_READ|windows.GENERIC_WRITE,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE, nil, windows.OPEN_EXISTING,
+		windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT|windows.FILE_FLAG_WRITE_THROUGH, 0)
+	if err != nil {
+		return errors.Join(errWindowsRelayCapacityHostIdentity, err)
+	}
+	defer windows.CloseHandle(handle)
+	if _, exact := windowsRelayFinalLaunchPath(handle, lease.control, true); !exact {
+		return errWindowsRelayCapacityHostIdentity
+	}
+	if _, err := windowsRelayRetirementObject(handle, true); err != nil {
+		return errors.Join(errWindowsRelayCapacityHostIdentity, err)
+	}
+	return windows.FlushFileBuffers(handle)
+}
+
 func windowsRelayCapacityIdentityDigest(record windowsRelayCapacityIdentityRecord) string {
 	record.RecordDigest = ""
 	raw, _ := json.Marshal(record)
@@ -170,9 +199,37 @@ func windowsRelayCapacityIdentityDigest(record windowsRelayCapacityIdentityRecor
 	return hex.EncodeToString(hash[:])
 }
 
+func windowsRelayCapacityFirstIntentDigest(record windowsRelayCapacityFirstIntent) string {
+	record.RecordDigest = ""
+	raw, _ := json.Marshal(record)
+	hash := sha256.Sum256(append([]byte("pawtalk/relay-capacity/first-intent/v1\x00"), raw...))
+	return hex.EncodeToString(hash[:])
+}
+
+func windowsRelayCapacityReadFirstIntent(control, project string, owner *windows.SID) (windowsRelayCapacityFirstIntent, error) {
+	raw, err := windowsRelayCapacityReadProtected(filepath.Join(control, windowsRelayCapacityFirstIntentFile), owner, 1024)
+	if err != nil {
+		return windowsRelayCapacityFirstIntent{}, errWindowsRelayCapacityHostIdentity
+	}
+	var record windowsRelayCapacityFirstIntent
+	if json.Unmarshal(raw, &record) != nil || record.SchemaVersion != "1" || record.Project != project ||
+		!windowsRelayLaunchHex(record.OperationID, 64) || record.RecordDigest != windowsRelayCapacityFirstIntentDigest(record) {
+		return windowsRelayCapacityFirstIntent{}, errWindowsRelayCapacityHostIdentity
+	}
+	canonical, _ := json.Marshal(record)
+	if !bytes.Equal(raw, canonical) {
+		return windowsRelayCapacityFirstIntent{}, errWindowsRelayCapacityHostIdentity
+	}
+	return record, nil
+}
+
 func openWindowsRelayCapacityHostIdentity(control, project string, owner *windows.SID) (*windowsRelayCapacityHostIdentity, error) {
 	root, valid := windowsRelayCapacityProtectedRoot(control, windowsRelayCapacityIdentityRoot)
 	if !valid || owner == nil || !owner.IsValid() || !windowsRelayFloorProject.MatchString(project) {
+		return nil, errWindowsRelayCapacityHostIdentity
+	}
+	intent, err := windowsRelayCapacityReadFirstIntent(control, project, owner)
+	if err != nil {
 		return nil, errWindowsRelayCapacityHostIdentity
 	}
 	handle, err := windowsRelayCapacityOpenProtected(root, owner, true, false)
@@ -196,6 +253,7 @@ func openWindowsRelayCapacityHostIdentity(control, project string, owner *window
 	var record windowsRelayCapacityIdentityRecord
 	if json.Unmarshal(raw, &record) != nil || record.SchemaVersion != "1" || record.Project != project ||
 		!windowsRelayLaunchHex(record.HostAuthorityID, 64) || !windowsRelayLaunchHex(record.AuthorityEpoch, 64) ||
+		record.IntentDigest != intent.RecordDigest ||
 		record.RecordDigest != windowsRelayCapacityIdentityDigest(record) {
 		return nil, errWindowsRelayCapacityHostIdentity
 	}
@@ -220,7 +278,8 @@ func initializeWindowsRelayCapacityHostIdentity(lease *windowsRelayHostOperation
 	if !valid || !schemaValid {
 		return nil, errWindowsRelayCapacityHostIdentity
 	}
-	for _, path := range []string{root, schema, filepath.Join(lease.control, "relay-capacity.key"),
+	for _, path := range []string{root, schema, filepath.Join(lease.control, windowsRelayCapacityFirstIntentFile),
+		filepath.Join(lease.control, "relay-capacity.key"),
 		filepath.Join(lease.control, "relay-capacity-policy.journal"),
 		filepath.Join(lease.control, "relay-capacity-head.journal"),
 		filepath.Join(lease.control, "relay-capacity-authority-anchor.journal"),
@@ -234,6 +293,22 @@ func initializeWindowsRelayCapacityHostIdentity(lease *windowsRelayHostOperation
 	if err != nil || !current.User.Sid.Equals(owner) {
 		return nil, errWindowsRelayCapacityHostIdentity
 	}
+	var operation [32]byte
+	if _, err := rand.Read(operation[:]); err != nil {
+		return nil, err
+	}
+	intent := windowsRelayCapacityFirstIntent{SchemaVersion: "1", Project: project,
+		OperationID: hex.EncodeToString(operation[:])}
+	intent.RecordDigest = windowsRelayCapacityFirstIntentDigest(intent)
+	intentRaw, _ := json.Marshal(intent)
+	if err := windowsRelayCapacityCreateProtected(filepath.Join(lease.control, windowsRelayCapacityFirstIntentFile), owner, intentRaw); err != nil {
+		return nil, errors.Join(errWindowsRelayCapacityHostIdentity, err)
+	}
+	// This independent file is the one-use high-water. A failure after its
+	// creation is quarantine; no restart may issue another first intent.
+	if err := windowsRelayCapacityFlushControl(lease); err != nil {
+		return nil, errors.Join(errWindowsRelayCapacityHostIdentity, err)
+	}
 	if err := windowsRelayCapacityCreateRoot(root, owner); err != nil {
 		return nil, errors.Join(errWindowsRelayCapacityHostIdentity, err)
 	}
@@ -245,7 +320,8 @@ func initializeWindowsRelayCapacityHostIdentity(lease *windowsRelayHostOperation
 		return nil, err
 	}
 	record := windowsRelayCapacityIdentityRecord{SchemaVersion: "1", Project: project,
-		HostAuthorityID: hex.EncodeToString(id[:]), AuthorityEpoch: hex.EncodeToString(epoch[:])}
+		HostAuthorityID: hex.EncodeToString(id[:]), AuthorityEpoch: hex.EncodeToString(epoch[:]),
+		IntentDigest: intent.RecordDigest}
 	record.RecordDigest = windowsRelayCapacityIdentityDigest(record)
 	raw, _ := json.Marshal(record)
 	if err := windowsRelayCapacityCreateProtected(filepath.Join(root, windowsRelayCapacityIdentityFile), owner, raw); err != nil {
