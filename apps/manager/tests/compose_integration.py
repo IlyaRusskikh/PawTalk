@@ -29,6 +29,8 @@ F intent and verify the third exact process can complete recovery.
 Pass --ear24-v2-changed-epoch to restart the pinned successor container
 after Host death and verify that its changed process epoch cannot be retired
 or used to reopen Relay.
+Pass --ear24-v2-foreign-f to inject a valid but foreign Server F head after
+Host death and verify that the new supervisor refuses another F renewal.
 """
 import base64
 from concurrent.futures import ThreadPoolExecutor
@@ -44,6 +46,7 @@ import random
 import re
 import select
 import signal
+import sqlite3
 import ssl
 import socket
 import subprocess
@@ -313,7 +316,7 @@ def ear24_test_only_host_genesis(c, installed, runtime_root, relay_id, generatio
 def ear24_v3_closed(c, client_file, source, *, open_v2=False, reopen_v2=False,
                     reconcile_v2=False, kill_f_v2=False, kill_after_f_v2=False,
                     kill_after_closed_v2=False, kill_twice_v2=False,
-                    changed_epoch_v2=False):
+                    changed_epoch_v2=False, foreign_f_v2=False):
     """Use the ordinary Supervisor path and a real sibling Compose Server.
 
     This is a Linux test: Docker must see the same runtime mount source as
@@ -642,7 +645,7 @@ def ear24_v3_closed(c, client_file, source, *, open_v2=False, reopen_v2=False,
                         time.sleep(0.25)
 
                 if (kill_f_v2 or kill_after_f_v2 or kill_after_closed_v2 or
-                        kill_twice_v2 or changed_epoch_v2):
+                        kill_twice_v2 or changed_epoch_v2 or foreign_f_v2):
                     target_method = ('append_restart_closed_locked' if
                                      kill_after_f_v2 or kill_after_closed_v2 else
                                      'append_restart_f_intent_locked')
@@ -668,6 +671,42 @@ def ear24_v3_closed(c, client_file, source, *, open_v2=False, reopen_v2=False,
                     # issue a fresh F operation, never reuse the old permit.
                     survivor = c.runtime.container(installed, config)
                     assert survivor['State']['Running'], survivor['State']
+                    if foreign_f_v2:
+                        foreign_operation = os.urandom(32).hex()
+                        mount = json.loads(docker('volume', 'inspect', installed['volume']))[0]['Mountpoint']
+                        database = Path(mount) / 'membership-v2.sqlite'
+                        assert database.is_file(), database
+                        with sqlite3.connect(database, timeout=30, isolation_level=None) as db:
+                            db.execute('BEGIN IMMEDIATE')
+                            original_f = db.execute('SELECT revision, operation, digest '
+                                'FROM relay_server_authority WHERE id=1').fetchone()
+                            assert original_f is not None and original_f[1] != foreign_operation
+                            updated = db.execute('UPDATE relay_server_authority SET revision=?, operation=? '
+                                'WHERE id=1 AND revision=? AND operation=?',
+                                (original_f[0] + 1, foreign_operation,
+                                 original_f[0], original_f[1]))
+                            assert updated.rowcount == 1
+                            db.execute('COMMIT')
+                            changed_f = db.execute('SELECT revision, operation, digest '
+                                'FROM relay_server_authority WHERE id=1').fetchone()
+                            assert changed_f == (original_f[0] + 1, foreign_operation,
+                                                 original_f[2])
+                        before = journal.path.read_bytes()
+                        def foreign_f_stays_closed(_operator, current):
+                            assert current['Id'] != survivor['Id']
+                            deadline = time.monotonic() + 30
+                            while time.monotonic() < deadline:
+                                phases = [entry['phase'] for entry in journal.read()]
+                                assert phases[-1] == 'RESTART_F_RETIRED', phases
+                                assert_community_http(503)
+                                time.sleep(0.25)
+                            assert journal.path.read_bytes() != before
+                        capacity_supervisor(foreign_f_stays_closed,
+                            installed_closed_observer_factory(c.directory), expected_relay=503)
+                        assert journal.read()[-1]['phase'] == 'RESTART_F_RETIRED'
+                        print('PASS EAR-24 foreign installed Server F refused; '
+                              'Relay closed and Community healthy')
+                        return
                     if changed_epoch_v2:
                         intent = journal.read()[-1]
                         expected_epoch = (intent['restartContainerID'],
@@ -872,10 +911,11 @@ def main():
     kill_after_closed_v2 = '--ear24-v2-host-kill-after-closed' in sys.argv[1:]
     kill_twice_v2 = '--ear24-v2-host-kill-twice' in sys.argv[1:]
     changed_epoch_v2 = '--ear24-v2-changed-epoch' in sys.argv[1:]
+    foreign_f_v2 = '--ear24-v2-foreign-f' in sys.argv[1:]
     ear24_open = ('--ear24-v2-open' in sys.argv[1:] or
                   '--ear24-v2-reopen' in sys.argv[1:] or reconcile_v2 or kill_f_v2 or
                   kill_after_f_v2 or kill_after_closed_v2 or kill_twice_v2 or
-                  changed_epoch_v2)
+                  changed_epoch_v2 or foreign_f_v2)
     reopen_v2 = ear24_open
     ear24 = '--ear24-v3-closed' in sys.argv[1:] or ear24_open
     exact_archive = None
@@ -1027,7 +1067,8 @@ def main():
                                     kill_f_v2=kill_f_v2, kill_after_f_v2=kill_after_f_v2,
                                     kill_after_closed_v2=kill_after_closed_v2,
                                     kill_twice_v2=kill_twice_v2,
-                                    changed_epoch_v2=changed_epoch_v2)
+                                    changed_epoch_v2=changed_epoch_v2,
+                                    foreign_f_v2=foreign_f_v2)
                 else:
                     with lock(c.directory/'operation.lock'):
                         if ear23:
