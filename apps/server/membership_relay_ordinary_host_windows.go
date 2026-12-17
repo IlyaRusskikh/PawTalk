@@ -326,6 +326,7 @@ func startWindowsOrdinaryRelayAuthorityObservation(ctx context.Context, store *m
 		for checkCtx.Err() == nil {
 			session, err := openRelayWindowsOrdinaryAuthoritySession(checkCtx, root)
 			verified := false
+			transitionStarted := false
 			pending := "CAPACITY_BOOTSTRAP_UNVERIFIED"
 			if err == nil {
 				var protocol3 bool
@@ -352,6 +353,7 @@ func startWindowsOrdinaryRelayAuthorityObservation(ctx context.Context, store *m
 							break
 						}
 						if cutover != nil {
+							transitionStarted = true
 							if !relayWindowsCapacityQuiesceDispatchReady {
 								err = errRelayHostObservationDenied
 								break
@@ -394,6 +396,7 @@ func startWindowsOrdinaryRelayAuthorityObservation(ctx context.Context, store *m
 							}
 							continue
 						}
+						transitionStarted = true
 						permit, prepareErr := session.prepareCapacitySchema(checkCtx, store, operationID)
 						if prepareErr != nil {
 							err = prepareErr
@@ -414,9 +417,16 @@ func startWindowsOrdinaryRelayAuthorityObservation(ctx context.Context, store *m
 			if err == nil {
 				return
 			}
-			if checkCtx.Err() == nil && verified {
+			if checkCtx.Err() == nil && verified && transitionStarted {
 				log.Print("DM Relay Host schema transition stopped; Relay remains closed: ", err)
 				return
+			}
+			// The Host may retire an idle pinned session after spending the
+			// one-use genesis floor. Reconnect and verify the replacement plan,
+			// authority and F from scratch. A started transition must never be
+			// retried as an idle observation.
+			if verified && !transitionStarted {
+				pending = "CAPACITY_SESSION_REQUALIFYING"
 			}
 			if checkCtx.Err() == nil {
 				if session == nil {
