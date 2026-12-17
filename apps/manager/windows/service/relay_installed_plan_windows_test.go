@@ -178,6 +178,11 @@ func TestWindowsRelayInstalledPlanWorkerFixture(t *testing.T) {
 	}
 	response := fixtureWindowsRelayInstalledPlanFields(request)
 	switch os.Args[3] {
+	case "stage-precheck":
+		_, _ = os.Stderr.WriteString("PAWTALK_RELAY_PLAN_STAGE=PRECHECK\n")
+		os.Exit(1)
+	case "exit-silent":
+		os.Exit(1)
 	case "stage-authority":
 		_, _ = os.Stderr.WriteString("PAWTALK_RELAY_PLAN_STAGE=AUTHORITY\n")
 		os.Exit(1)
@@ -204,7 +209,7 @@ func TestWindowsRelayInstalledPlanUsesOneBoundedWorkerReply(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, behavior := range []string{"ok", "wrong-challenge", "over-limit", "surplus", "stage-authority", "stage-noise"} {
+	for _, behavior := range []string{"ok", "wrong-challenge", "over-limit", "surplus", "stage-precheck", "stage-authority", "stage-noise", "exit-silent"} {
 		t.Run(behavior, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
 			defer cancel()
@@ -216,14 +221,15 @@ func TestWindowsRelayInstalledPlanUsesOneBoundedWorkerReply(t *testing.T) {
 				}
 			} else if !errors.Is(err, errWindowsRelayInstalledPlan) {
 				t.Fatalf("unsafe fixture reply accepted: %v", err)
-			} else if behavior == "stage-authority" {
+			} else if behavior == "stage-authority" || behavior == "stage-precheck" || behavior == "exit-silent" {
 				var stage windowsRelayPlanWorkerStage
-				if !errors.As(err, &stage) || stage != "AUTHORITY" {
+				want := map[string]windowsRelayPlanWorkerStage{"stage-authority": "AUTHORITY", "stage-precheck": "PRECHECK", "exit-silent": "EXIT"}[behavior]
+				if !errors.As(err, &stage) || stage != want {
 					t.Fatalf("fixed worker stage was lost: %v", err)
 				}
 			} else if behavior == "stage-noise" {
 				var stage windowsRelayPlanWorkerStage
-				if errors.As(err, &stage) || strings.Contains(err.Error(), "secret") {
+				if !errors.As(err, &stage) || stage != "EXIT" || strings.Contains(err.Error(), "secret") {
 					t.Fatalf("unsafe worker diagnostic escaped: %v", err)
 				}
 			}

@@ -99,6 +99,8 @@ func (owner *windowsRelayResidentOwner) inspectInstalledPlanWithStage(ctx contex
 		var workerStage windowsRelayPlanWorkerStage
 		if errors.As(err, &workerStage) {
 			switch workerStage {
+			case "PRECHECK":
+				mark(39)
 			case "REQUEST":
 				mark(23)
 			case "LOCK":
@@ -111,6 +113,12 @@ func (owner *windowsRelayResidentOwner) inspectInstalledPlanWithStage(ctx contex
 				mark(27)
 			case "RESPONSE":
 				mark(28)
+			case "START":
+				mark(40)
+			case "EXIT":
+				mark(41)
+			case "WAIT":
+				mark(42)
 			}
 		} else if errors.Is(limit.Err(), context.DeadlineExceeded) {
 			mark(22)
@@ -266,11 +274,18 @@ func exchangeWindowsRelayInstalledPlanWithStage(command *exec.Cmd,
 		if message := strings.TrimSpace(stderr.data.String()); strings.HasPrefix(message, "PAWTALK_RELAY_PLAN_STAGE=") {
 			stage := windowsRelayPlanWorkerStage(strings.TrimPrefix(message, "PAWTALK_RELAY_PLAN_STAGE="))
 			switch stage {
-			case "REQUEST", "LOCK", "AUTHORITY", "FILES", "FLOOR", "RESPONSE":
+			case "PRECHECK", "REQUEST", "LOCK", "AUTHORITY", "FILES", "FLOOR", "RESPONSE":
 				return denied, errors.Join(errWindowsRelayInstalledPlan, err, stage)
 			}
 		}
-		return denied, errors.Join(errWindowsRelayInstalledPlan, err)
+		if errors.Is(err, exec.ErrWaitDelay) {
+			return denied, errors.Join(errWindowsRelayInstalledPlan, err, windowsRelayPlanWorkerStage("WAIT"))
+		}
+		var exit *exec.ExitError
+		if errors.As(err, &exit) {
+			return denied, errors.Join(errWindowsRelayInstalledPlan, err, windowsRelayPlanWorkerStage("EXIT"))
+		}
+		return denied, errors.Join(errWindowsRelayInstalledPlan, err, windowsRelayPlanWorkerStage("START"))
 	}
 	mark(37)
 	response, err := readWindowsRelayWorkerFrame(&output.data)

@@ -255,7 +255,7 @@ def _inspect_plan(incoming, outgoing):
                 response.update(authorityMode='native' if native else 'legacy', floorSHA256=hashlib.sha256(raw).hexdigest())
             stage = 'RESPONSE'
             _write_windows_plan(outgoing, response)
-    except (OSError, KeyError, RuntimeError, TypeError, ValueError, RecursionError):
+    except Exception:
         sys.stderr.write('PAWTALK_RELAY_PLAN_STAGE=' + stage + '\n')
         raise
 
@@ -421,6 +421,7 @@ def _record_inherited_windows_operations(kernel, root, supervisor, source, expec
 
 def main(args):
     inspect_plan = args == ['--inspect-plan']
+    inspect_plan_started = False
     inspect_reset = len(args) == 3 and args[0] == '--inspect-reset-plan'
     drive_reset = len(args) == 4 and args[0] == '--drive-reset'
     select_room = len(args) == 4 and args[0] == '--select-recovered-room'
@@ -429,12 +430,17 @@ def main(args):
     record_operations = len(args) == 4 and args[0] == '--record-operations'
     if sys.platform != 'win32' or (not (inspect_plan or inspect_reset or drive_reset or select_room or publish_room or capture_room
                                        or record_operations) and len(args) != 3):
+        if inspect_plan:
+            sys.stderr.write('PAWTALK_RELAY_PLAN_STAGE=PRECHECK\n')
         return 1
     try:
         kernel = _windows_kernel()
         if not _local_system(kernel):
+            if inspect_plan:
+                sys.stderr.write('PAWTALK_RELAY_PLAN_STAGE=PRECHECK\n')
             return 1
         if inspect_plan:
+            inspect_plan_started = True
             _inspect_plan(sys.stdin.buffer, sys.stdout.buffer)
             return 0
         if inspect_reset:
@@ -467,7 +473,9 @@ def main(args):
         live = _process_liveness(kernel, manager, server)
         _serve(Controller(root), sys.stdin.buffer, sys.stdout.buffer, live)
         return 0
-    except (OSError, KeyError, RuntimeError, TypeError, ValueError, RecursionError):
+    except Exception:
+        if inspect_plan and not inspect_plan_started:
+            sys.stderr.write('PAWTALK_RELAY_PLAN_STAGE=PRECHECK\n')
         return 1
 
 
