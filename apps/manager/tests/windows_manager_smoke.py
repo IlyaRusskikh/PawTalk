@@ -236,6 +236,17 @@ def native_capacity_cutover_qa(controller, archive_sha):
         controller.runtime.healthy(installed, controller.config(), installed['identity'])
 
     command = [str(stage/'pawtalkctl.exe')]
+    deadline = time.monotonic()+30
+    last_readiness = 'unavailable'
+    while True:
+        readiness = subprocess.run(command+['relay-capacity-cutover-status', str(root)],
+                                   capture_output=True, timeout=20)
+        if readiness.returncode == 0:
+            last_readiness = json.loads(readiness.stdout)['reason']
+        if last_readiness == 'COMMUNITY_PINNED_RELAY_CLOSED':
+            break
+        assert time.monotonic() < deadline, 'Pinned Community Host did not become ready: '+last_readiness
+        time.sleep(1)
     service_name = 'PawTalkServer-' + hashlib.sha256(str(root).lower().encode()).hexdigest()[:8]
     def service_pid():
         observed = subprocess.run(['sc.exe', 'queryex', service_name], capture_output=True, timeout=15)
@@ -254,7 +265,19 @@ def native_capacity_cutover_qa(controller, archive_sha):
                           'relayId': relay_id, 'generation': generation}, separators=(',', ':')).encode()
     prepared = subprocess.run(command+['relay-capacity-prepare-native', str(root)], input=request,
                               capture_output=True, timeout=60)
-    assert prepared.returncode == 0, 'Installed operator prepare was rejected'
+    if prepared.returncode != 0:
+        check = subprocess.run([str(stage/'runtime/python.exe'), '-B', '-X', 'utf8', '-I',
+                                str(stage/'bootstrap/manager/pawtalkctl'), '--root', str(root),
+                                'check-windows-community-bridge-candidate'],
+                               capture_output=True, timeout=20)
+        control = root/'var/lib/pawtalk-manager'
+        present = {name: (control/name).exists() for name in (
+            'relay-capacity-operator-intent.v1.json', 'relay-floor-lineage.journal',
+            'relay-host-authority', 'relay-capacity.key')}
+        raise AssertionError('Installed operator prepare was rejected: '
+                             f'code={prepared.returncode}, stderr={prepared.stderr[:512]!r}, '
+                             f'bridge={check.returncode}, bridge_stderr={check.stderr[:512]!r}, '
+                             f'protected_artifacts={present}')
     result = json.loads(prepared.stdout)
     assert result['phase'] == 'OPERATOR_REQUESTED' and result['project'] == installed['project']
     assert result['relayId'] == relay_id and result['generation'] == generation

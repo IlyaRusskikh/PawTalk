@@ -38,6 +38,13 @@ func (owner *windowsRelayResidentOwner) capacityCutoverObservation(ctx context.C
 	} else if !errors.Is(err, os.ErrNotExist) {
 		status = "RELAY_CUTOVER_STATE_UNVERIFIED"
 	}
+	if status == "NO_CUTOVER_ATTEMPT" {
+		if active := owner.communityCurrent.Load(); active != nil && !active.plan.native && active.live() {
+			// Readiness is only informational. The operator path still rechecks
+			// the exact image, F and policy before creating any durable intent.
+			status = "COMMUNITY_PINNED_RELAY_CLOSED"
+		}
+	}
 	switch owner.capacityCutoverStatus.Load() {
 	case windowsRelayCutoverStopping:
 		status = "RELAY_OLD_SERVER_STOPPING"
