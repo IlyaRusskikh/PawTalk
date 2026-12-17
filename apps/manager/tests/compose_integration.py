@@ -24,6 +24,8 @@ Pass --ear24-v2-host-kill-after-f to kill Host after the Server committed F
 but before Host recorded the closed restart barrier.
 Pass --ear24-v2-host-kill-after-closed to kill Host after the closed barrier
 but before DRAIN, then verify a new process receives a fresh F operation.
+Pass --ear24-v2-host-kill-twice to repeat Host death after a replacement
+F intent and verify the third exact process can complete recovery.
 """
 import base64
 from concurrent.futures import ThreadPoolExecutor
@@ -307,7 +309,7 @@ def ear24_test_only_host_genesis(c, installed, runtime_root, relay_id, generatio
 
 def ear24_v3_closed(c, client_file, source, *, open_v2=False, reopen_v2=False,
                     reconcile_v2=False, kill_f_v2=False, kill_after_f_v2=False,
-                    kill_after_closed_v2=False):
+                    kill_after_closed_v2=False, kill_twice_v2=False):
     """Use the ordinary Supervisor path and a real sibling Compose Server.
 
     This is a Linux test: Docker must see the same runtime mount source as
@@ -635,7 +637,7 @@ def ear24_v3_closed(c, client_file, source, *, open_v2=False, reopen_v2=False,
                                 f'Relay lines={relay_lines[-15:]!r}')
                         time.sleep(0.25)
 
-                if kill_f_v2 or kill_after_f_v2 or kill_after_closed_v2:
+                if kill_f_v2 or kill_after_f_v2 or kill_after_closed_v2 or kill_twice_v2:
                     target_method = ('append_restart_closed_locked' if
                                      kill_after_f_v2 or kill_after_closed_v2 else
                                      'append_restart_f_intent_locked')
@@ -661,6 +663,25 @@ def ear24_v3_closed(c, client_file, source, *, open_v2=False, reopen_v2=False,
                     # issue a fresh F operation, never reuse the old permit.
                     survivor = c.runtime.container(installed, config)
                     assert survivor['State']['Running'], survivor['State']
+                    if kill_twice_v2:
+                        second = os.fork()
+                        if second == 0:
+                            original_second = CapacityCommandJournal.append_restart_f_intent_locked
+                            def kill_second_intent(journal, *args, **kwargs):
+                                original_second(journal, *args, **kwargs)
+                                os.kill(os.getpid(), signal.SIGKILL)
+                            with patch.object(CapacityCommandJournal,
+                                    'append_restart_f_intent_locked', kill_second_intent):
+                                capacity_supervisor(retired_restart,
+                                    installed_closed_observer_factory(c.directory), expected_relay=200)
+                            os._exit(97)
+                        _, second_status = os.waitpid(second, 0)
+                        assert (os.WIFSIGNALED(second_status) and
+                                os.WTERMSIG(second_status) == signal.SIGKILL), second_status
+                        assert [entry['phase'] for entry in journal.read()][-3:] == [
+                            'RESTART_F_INTENT', 'RESTART_F_RETIRED', 'RESTART_F_INTENT']
+                        survivor = c.runtime.container(installed, config)
+                        assert survivor['State']['Running'], survivor['State']
                     def killed_host_reopens(_operator, current):
                         assert current['Id'] != survivor['Id']
                         deadline = time.monotonic() + 120
@@ -673,6 +694,8 @@ def ear24_v3_closed(c, client_file, source, *, open_v2=False, reopen_v2=False,
                                 assert phases[-9:-7] == [
                                     'RESTART_CLOSED' if kill_after_closed_v2 else 'RESTART_F_INTENT',
                                     'RESTART_F_RETIRED'], phases
+                                if kill_twice_v2:
+                                    assert phases.count('RESTART_F_RETIRED') == 2, phases
                                 if kill_after_closed_v2:
                                     assert (records[-7]['restartSourceFOperation'] ==
                                         records[-10]['renewOperationID']), phases
@@ -710,7 +733,7 @@ def ear24_v3_closed(c, client_file, source, *, open_v2=False, reopen_v2=False,
                 else:
                     capacity_supervisor(retired_restart, installed_closed_observer_factory(c.directory),
                                         expected_relay=200 if reopen_v2 else 503)
-                if not (kill_f_v2 or kill_after_f_v2 or kill_after_closed_v2):
+                if not (kill_f_v2 or kill_after_f_v2 or kill_after_closed_v2 or kill_twice_v2):
                     print('PASS EAR-24 exact retired runtime and second OPEN' if reopen_v2 else
                           'PASS EAR-24 prior installed OPEN retired before replacement; new Relay closed')
 
@@ -790,9 +813,10 @@ def main():
     kill_f_v2 = '--ear24-v2-host-kill' in sys.argv[1:]
     kill_after_f_v2 = '--ear24-v2-host-kill-after-f' in sys.argv[1:]
     kill_after_closed_v2 = '--ear24-v2-host-kill-after-closed' in sys.argv[1:]
+    kill_twice_v2 = '--ear24-v2-host-kill-twice' in sys.argv[1:]
     ear24_open = ('--ear24-v2-open' in sys.argv[1:] or
                   '--ear24-v2-reopen' in sys.argv[1:] or reconcile_v2 or kill_f_v2 or
-                  kill_after_f_v2 or kill_after_closed_v2)
+                  kill_after_f_v2 or kill_after_closed_v2 or kill_twice_v2)
     reopen_v2 = ear24_open
     ear24 = '--ear24-v3-closed' in sys.argv[1:] or ear24_open
     exact_archive = None
@@ -942,7 +966,8 @@ def main():
                     ear24_v3_closed(c, root/'client-keys.json', source, open_v2=ear24_open,
                                     reopen_v2=reopen_v2, reconcile_v2=reconcile_v2,
                                     kill_f_v2=kill_f_v2, kill_after_f_v2=kill_after_f_v2,
-                                    kill_after_closed_v2=kill_after_closed_v2)
+                                    kill_after_closed_v2=kill_after_closed_v2,
+                                    kill_twice_v2=kill_twice_v2)
                 else:
                     with lock(c.directory/'operation.lock'):
                         if ear23:
