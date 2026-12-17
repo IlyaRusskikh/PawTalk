@@ -170,7 +170,9 @@ func serveWindowsRelayCommunityHostSession(ctx context.Context, owner *windowsRe
 		return err
 	}
 	defer worker.stop()
-	return discovery.serveWithComplete(worker.context, func(call context.Context, request []byte, live func() bool) ([]byte, error) {
+	serveCtx, finish := context.WithCancel(worker.context)
+	defer finish()
+	return discovery.serveWithComplete(serveCtx, func(call context.Context, request []byte, live func() bool) ([]byte, error) {
 		if bytes.HasPrefix(request, []byte(`{"operation":"capacity-quiesce",`)) {
 			if !windowsRelayCapacityCutoverLifecycleReady {
 				return nil, errWindowsRelayCommunityCommandsUnavailable
@@ -187,5 +189,14 @@ func serveWindowsRelayCommunityHostSession(ctx context.Context, owner *windowsRe
 			})
 		}
 		return session.handle(call, request, live)
-	}, active.markCutoverExchangeDone)
+	}, func() {
+		active.markCutoverExchangeDone()
+		// Genesis spends a one-use Manager floor authorization. The current
+		// session was pinned before that durable write, so retire it only
+		// after the Server has returned a signed F observation. The next
+		// lifecycle attempt qualifies and pins the updated floor and plan.
+		if plan.genesis != "" && session.capacitySnapshot.Load() != nil {
+			finish()
+		}
+	})
 }

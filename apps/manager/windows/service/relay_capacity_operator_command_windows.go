@@ -100,7 +100,7 @@ func (owner *windowsRelayResidentOwner) prepareCapacityNative(ctx context.Contex
 		return nil, errWindowsRelayCapacityOperatorCommand
 	}
 	active := owner.communityCurrent.Load()
-	if active == nil || active.plan.native || !active.live() ||
+	if active == nil || active.plan.native || active.plan.genesis != "" || !active.live() ||
 		active.plan.binding.Project != command.Project ||
 		active.plan.binding.RelayID != command.RelayID ||
 		active.plan.binding.Generation != command.Generation {
