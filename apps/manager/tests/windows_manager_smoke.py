@@ -236,16 +236,24 @@ def native_capacity_cutover_qa(controller, archive_sha):
         controller.runtime.healthy(installed, controller.config(), installed['identity'])
 
     command = [str(stage/'pawtalkctl.exe')]
+    # A running Server does not start the resident Host. Install and start the
+    # protected Manager service that owns the pinned Community session and pipe.
+    for action in ('install-manager', 'start-manager'):
+        started = control(action, root)
+        assert started.returncode == 0, f'{action} failed: {started.stderr[:512]!r}'
     deadline = time.monotonic()+30
     last_readiness = 'unavailable'
+    last_readiness_error = b''
     while True:
         readiness = subprocess.run(command+['relay-capacity-cutover-status', str(root)],
                                    capture_output=True, timeout=20)
         if readiness.returncode == 0:
             last_readiness = json.loads(readiness.stdout)['reason']
+        else:
+            last_readiness_error = readiness.stderr[:512]
         if last_readiness == 'COMMUNITY_PINNED_RELAY_CLOSED':
             break
-        assert time.monotonic() < deadline, 'Pinned Community Host did not become ready: '+last_readiness
+        assert time.monotonic() < deadline, f'Pinned Community Host did not become ready: {last_readiness}; {last_readiness_error!r}'
         time.sleep(1)
     service_name = 'PawTalkServer-' + hashlib.sha256(str(root).lower().encode()).hexdigest()[:8]
     def service_pid():
