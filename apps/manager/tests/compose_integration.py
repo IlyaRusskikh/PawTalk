@@ -26,6 +26,9 @@ Pass --ear24-v2-host-kill-after-closed to kill Host after the closed barrier
 but before DRAIN, then verify a new process receives a fresh F operation.
 Pass --ear24-v2-host-kill-twice to repeat Host death after a replacement
 F intent and verify the third exact process can complete recovery.
+Pass --ear24-v2-changed-epoch to restart the pinned successor container
+after Host death and verify that its changed process epoch cannot be retired
+or used to reopen Relay.
 """
 import base64
 from concurrent.futures import ThreadPoolExecutor
@@ -309,7 +312,8 @@ def ear24_test_only_host_genesis(c, installed, runtime_root, relay_id, generatio
 
 def ear24_v3_closed(c, client_file, source, *, open_v2=False, reopen_v2=False,
                     reconcile_v2=False, kill_f_v2=False, kill_after_f_v2=False,
-                    kill_after_closed_v2=False, kill_twice_v2=False):
+                    kill_after_closed_v2=False, kill_twice_v2=False,
+                    changed_epoch_v2=False):
     """Use the ordinary Supervisor path and a real sibling Compose Server.
 
     This is a Linux test: Docker must see the same runtime mount source as
@@ -637,7 +641,8 @@ def ear24_v3_closed(c, client_file, source, *, open_v2=False, reopen_v2=False,
                                 f'Relay lines={relay_lines[-15:]!r}')
                         time.sleep(0.25)
 
-                if kill_f_v2 or kill_after_f_v2 or kill_after_closed_v2 or kill_twice_v2:
+                if (kill_f_v2 or kill_after_f_v2 or kill_after_closed_v2 or
+                        kill_twice_v2 or changed_epoch_v2):
                     target_method = ('append_restart_closed_locked' if
                                      kill_after_f_v2 or kill_after_closed_v2 else
                                      'append_restart_f_intent_locked')
@@ -663,6 +668,58 @@ def ear24_v3_closed(c, client_file, source, *, open_v2=False, reopen_v2=False,
                     # issue a fresh F operation, never reuse the old permit.
                     survivor = c.runtime.container(installed, config)
                     assert survivor['State']['Running'], survivor['State']
+                    if changed_epoch_v2:
+                        intent = journal.read()[-1]
+                        expected_epoch = (intent['restartContainerID'],
+                            int(intent['restartContainerPID']),
+                            intent['restartContainerStartedAt'])
+                        assert survivor['Id'] == expected_epoch[0]
+                        assert survivor['State']['Pid'] == expected_epoch[1]
+                        assert survivor['State']['StartedAt'] == expected_epoch[2]
+                        docker('restart', survivor['Id'])
+                        changed = c.runtime.container(installed, config)
+                        assert changed['Id'] == survivor['Id']
+                        assert changed['State']['Running'] is True
+                        assert (changed['State']['Pid'], changed['State']['StartedAt']) != (
+                            expected_epoch[1], expected_epoch[2])
+                        before = journal.path.read_bytes()
+                        with (lock(c.directory / 'relay-supervisor.lock', timeout=5),
+                                lock(c.directory / 'operation.lock', timeout=5)):
+                            try:
+                                c.runtime.retire_relay_open_epoch(installed, config,
+                                                                  expected_epoch)
+                            except ValueError as error:
+                                assert 'epoch changed' in str(error), str(error)
+                            else:
+                                raise AssertionError('Changed process epoch was retired')
+                        assert journal.path.read_bytes() == before
+                        assert journal.read()[-1]['phase'] == 'RESTART_F_INTENT'
+                        operator = RelayCheckpointOperator(c, Path(runtime_root))
+                        try:
+                            try:
+                                c.serve_relay_authority(Path(runtime_root), relay_id,
+                                    checkpoint_stage=operator.prepare_stage,
+                                    checkpoint_job=operator.serve, operator_checkpoint=True,
+                                    capacity_wire_factory=installed_closed_observer_factory(c.directory),
+                                    capacity_observation_only=True)
+                            except ValueError as error:
+                                assert 'epoch changed' in str(error), str(error)
+                            else:
+                                raise AssertionError('Supervisor accepted changed process epoch')
+                        finally:
+                            operator.close()
+                        assert journal.path.read_bytes() == before
+                        for _ in range(120):
+                            try:
+                                assert_community_http(503)
+                                break
+                            except (AssertionError, OSError, TimeoutError):
+                                time.sleep(0.25)
+                        else:
+                            raise AssertionError('Community did not recover after changed process epoch')
+                        print('PASS EAR-24 changed installed Server process epoch refused; '
+                              'Relay closed and Community healthy')
+                        return
                     if kill_twice_v2:
                         second = os.fork()
                         if second == 0:
@@ -814,9 +871,11 @@ def main():
     kill_after_f_v2 = '--ear24-v2-host-kill-after-f' in sys.argv[1:]
     kill_after_closed_v2 = '--ear24-v2-host-kill-after-closed' in sys.argv[1:]
     kill_twice_v2 = '--ear24-v2-host-kill-twice' in sys.argv[1:]
+    changed_epoch_v2 = '--ear24-v2-changed-epoch' in sys.argv[1:]
     ear24_open = ('--ear24-v2-open' in sys.argv[1:] or
                   '--ear24-v2-reopen' in sys.argv[1:] or reconcile_v2 or kill_f_v2 or
-                  kill_after_f_v2 or kill_after_closed_v2 or kill_twice_v2)
+                  kill_after_f_v2 or kill_after_closed_v2 or kill_twice_v2 or
+                  changed_epoch_v2)
     reopen_v2 = ear24_open
     ear24 = '--ear24-v3-closed' in sys.argv[1:] or ear24_open
     exact_archive = None
@@ -967,7 +1026,8 @@ def main():
                                     reopen_v2=reopen_v2, reconcile_v2=reconcile_v2,
                                     kill_f_v2=kill_f_v2, kill_after_f_v2=kill_after_f_v2,
                                     kill_after_closed_v2=kill_after_closed_v2,
-                                    kill_twice_v2=kill_twice_v2)
+                                    kill_twice_v2=kill_twice_v2,
+                                    changed_epoch_v2=changed_epoch_v2)
                 else:
                     with lock(c.directory/'operation.lock'):
                         if ear23:
