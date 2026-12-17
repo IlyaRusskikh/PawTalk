@@ -2130,6 +2130,19 @@ class Controller:
                                      intent['containerStartedAt'])
                             stopped = self.runtime.retire_relay_open_epoch(state, config, epoch)
                             retirement_journal.append_retired_locked(lambda candidate: candidate == stopped)
+                    elif tail and tail[-1]['phase'] in ('RESTART_F_INTENT', 'RESTART_CLOSED'):
+                        # The Host may have died after granting F to this exact
+                        # successor. Stop and witness its container before the
+                        # next Compose launch can replace it. A legacy intent
+                        # without an epoch cannot be superseded automatically.
+                        intent = tail[-2] if tail[-1]['phase'] == 'RESTART_CLOSED' else tail[-1]
+                        if intent['schemaVersion'] == '3':
+                            epoch = (intent['restartContainerID'],
+                                     int(intent['restartContainerPID']),
+                                     intent['restartContainerStartedAt'])
+                            stopped = self.runtime.retire_relay_open_epoch(state, config, epoch)
+                            retirement_journal.append_restart_f_retired_locked(
+                                lambda candidate: candidate == stopped)
                 _invalidate_checkpoint_for_writer_launch_locked(self, monotonic() + 5)
                 launch_options = dict(capacity_options)
                 if launch_options:

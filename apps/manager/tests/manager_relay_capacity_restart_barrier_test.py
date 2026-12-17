@@ -7,7 +7,7 @@ import unittest
 
 from pawtalk_manager.config import lock
 from pawtalk_manager.relay_capacity_command_journal import (CapacityCommandJournal,
-    restart_server_s_digest)
+    _validate_record, record_digest, restart_server_s_digest)
 from pawtalk_manager.relay_capacity_identity import CapacityHostIdentity
 from pawtalk_manager.relay_capacity_records import ZERO_DIGEST
 from pawtalk_manager.relay_capacity_store import CapacityQuarantined, CapacityUnavailable
@@ -69,7 +69,7 @@ class RestartClosedBarrierTest(unittest.TestCase):
                 self.new_runtime, self.new_session, self.f, s_digest, revision, digest,
                 **callbacks)
 
-    def f_intent(self, **predicates):
+    def f_intent(self, *, epoch=('2' * 64, 2345, '2026-12-17T12:35:56Z'), **predicates):
         callbacks = {'verified_new_runtime': lambda r, s: (r, s) ==
                          (self.new_runtime, self.new_session),
                      'verified_host_policy': lambda _command, f: f == self.source_f,
@@ -78,7 +78,8 @@ class RestartClosedBarrierTest(unittest.TestCase):
         with lock(self.control / 'operation.lock', timeout=5):
             return self.journal.append_restart_f_intent_locked(
                 self.new_runtime, self.new_session, self.source_f, self.s_digest,
-                self.f['operation'], **callbacks)
+                self.f['operation'], epoch,
+                **callbacks)
 
     def test_confirmed_open_closes_with_exact_sc_and_retry_is_idempotent(self):
         self.old_open(True)
@@ -156,12 +157,26 @@ class RestartClosedBarrierTest(unittest.TestCase):
             self.journal.append_retired_locked(lambda _epoch: True)
         with self.assertRaises(CapacityUnavailable):
             self.f_intent(verified_server_fsc=lambda *_: False)
-        self.f_intent()
+        intent = self.f_intent()
+        self.assertEqual(intent['schemaVersion'], '3')
+        self.assertEqual((intent['restartContainerID'], intent['restartContainerPID'],
+                          intent['restartContainerStartedAt']),
+                         ('2' * 64, '2345', '2026-12-17T12:35:56Z'))
         original = self.journal.path.read_bytes()
+        with self.assertRaises(CapacityQuarantined):
+            self.f_intent(epoch=('3' * 64, 2345, '2026-12-17T12:35:56Z'))
+        legacy = {key: value for key, value in intent.items() if key not in
+                  ('restartContainerID', 'restartContainerPID', 'restartContainerStartedAt')}
+        legacy['schemaVersion'] = '2'
+        legacy['recordDigest'] = record_digest(legacy)
+        _validate_record(legacy, self.journal.project, self.journal.identity,
+                         intent['previousRecordDigest'])
+        self.journal._validate_candidate(self.journal.read()[:-1], legacy)
         with lock(self.control / 'operation.lock', timeout=5), self.assertRaises(CapacityQuarantined):
             self.journal.append_restart_f_intent_locked(
                 self.new_runtime, self.new_session, self.source_f, self.s_digest,
-                '1' * 64, verified_new_runtime=lambda *_: True,
+                '1' * 64, ('2' * 64, 2345, '2026-12-17T12:35:56Z'),
+                verified_new_runtime=lambda *_: True,
                 verified_host_policy=lambda *_: True,
                 verified_server_fsc=lambda *_: True)
         self.assertEqual(self.journal.path.read_bytes(), original)
@@ -174,6 +189,95 @@ class RestartClosedBarrierTest(unittest.TestCase):
                 verified_host_policy=lambda *_: True,
                 verified_server_fsc=lambda *_: True)
         self.assertEqual(self.journal.path.read_bytes(), original)
+
+    def test_interrupted_f_intent_requires_exact_successor_exit_before_relaunch(self):
+        self.old_open(True)
+        with lock(self.control / 'operation.lock', timeout=5):
+            self.journal.append_retire_intent_locked()
+            self.journal.append_retired_locked(lambda _epoch: True)
+        intent = self.f_intent()
+        original = self.journal.path.read_bytes()
+        with lock(self.control / 'operation.lock', timeout=5):
+            with self.assertRaises(CapacityUnavailable):
+                self.journal.append_restart_f_retired_locked(lambda _epoch: False)
+            self.assertEqual(self.journal.path.read_bytes(), original)
+            retired = self.journal.append_restart_f_retired_locked(
+                lambda epoch: epoch == ('2' * 64, 2345, '2026-12-17T12:35:56Z'))
+            self.assertEqual(retired['phase'], 'RESTART_F_RETIRED')
+            self.assertEqual(retired['previousRecordDigest'], intent['recordDigest'])
+            self.assertEqual(self.journal.append_restart_f_retired_locked(
+                lambda epoch: epoch == ('2' * 64, 2345, '2026-12-17T12:35:56Z')),
+                retired)
+        self.assertEqual(self.journal.read()[-1], retired)
+        with lock(self.control / 'operation.lock', timeout=5):
+            successor = self.journal.append_restart_f_intent_locked(
+                '6' * 64, '5' * 64, self.source_f, self.s_digest, '9' * 64,
+                ('3' * 64, 3456, '2026-12-17T12:36:56Z'),
+                verified_new_runtime=lambda *_: True,
+                verified_host_policy=lambda *_: True,
+                verified_server_fsc=lambda *_: True)
+        self.assertEqual(successor['previousRecordDigest'], retired['recordDigest'])
+        self.assertEqual(successor['restartSourceFOperation'], self.source_f['operation'])
+
+    def test_interrupted_f_commit_can_only_be_superseded_from_exact_successor(self):
+        self.old_open(True)
+        with lock(self.control / 'operation.lock', timeout=5):
+            self.journal.append_retire_intent_locked()
+            self.journal.append_retired_locked(lambda _epoch: True)
+        self.f_intent()
+        with lock(self.control / 'operation.lock', timeout=5):
+            self.journal.append_restart_f_retired_locked(lambda _epoch: True)
+            original = self.journal.path.read_bytes()
+            foreign = dict(self.f, operation='1' * 64)
+            with self.assertRaises(CapacityQuarantined):
+                self.journal.append_restart_f_intent_locked(
+                    '6' * 64, '5' * 64, foreign, self.s_digest, '9' * 64,
+                    ('3' * 64, 3456, '2026-12-17T12:36:56Z'),
+                    verified_new_runtime=lambda *_: True,
+                    verified_host_policy=lambda *_: True,
+                    verified_server_fsc=lambda *_: True)
+            self.assertEqual(self.journal.path.read_bytes(), original)
+            successor = self.journal.append_restart_f_intent_locked(
+                '6' * 64, '5' * 64, self.f, self.s_digest, '9' * 64,
+                ('3' * 64, 3456, '2026-12-17T12:36:56Z'),
+                verified_new_runtime=lambda *_: True,
+                verified_host_policy=lambda *_: True,
+                verified_server_fsc=lambda *_: True)
+            renewed = {'revision': '5', 'operation': '9' * 64, 'digest': '1' * 64}
+            barrier = self.journal.append_restart_closed_locked(
+                '6' * 64, '5' * 64, renewed, self.s_digest, '2', command_digest(self.open),
+                verified_old_runtime_closed=lambda record: record['phase'] == 'RESTART_F_RETIRED',
+                verified_new_runtime=lambda *_: True,
+                verified_host_policy=lambda *_: True,
+                verified_server_fsc=lambda *_: True)
+        self.assertEqual(barrier['previousRecordDigest'], successor['recordDigest'])
+        self.assertEqual(self.journal.read()[-1], barrier)
+
+    def test_closed_barrier_after_process_death_cannot_return_to_old_f(self):
+        self.old_open(True)
+        with lock(self.control / 'operation.lock', timeout=5):
+            self.journal.append_retire_intent_locked()
+            self.journal.append_retired_locked(lambda _epoch: True)
+        self.f_intent()
+        self.barrier('2', command_digest(self.open), self.s_digest)
+        with lock(self.control / 'operation.lock', timeout=5):
+            retired = self.journal.append_restart_f_retired_locked(lambda _epoch: True)
+            self.assertEqual(retired['previousRecordDigest'],
+                             self.journal._records_locked()[-2]['recordDigest'])
+            with self.assertRaises(CapacityQuarantined):
+                self.journal.append_restart_f_intent_locked(
+                    '6' * 64, '5' * 64, self.source_f, self.s_digest, '9' * 64,
+                    ('3' * 64, 3456, '2026-12-17T12:36:56Z'),
+                    verified_new_runtime=lambda *_: True,
+                    verified_host_policy=lambda *_: True,
+                    verified_server_fsc=lambda *_: True)
+            successor = self.journal.append_restart_f_intent_locked(
+                '6' * 64, '5' * 64, self.f, self.s_digest, '9' * 64,
+                ('3' * 64, 3456, '2026-12-17T12:36:56Z'),
+                verified_new_runtime=lambda *_: True,
+                verified_host_policy=lambda *_: True,
+                verified_server_fsc=lambda *_: True)
+        self.assertEqual(successor['previousRecordDigest'], retired['recordDigest'])
 
     def test_confirmed_open_rejects_malformed_container_epoch(self):
         self.old_open(False)

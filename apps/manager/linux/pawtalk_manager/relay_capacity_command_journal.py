@@ -27,9 +27,12 @@ RESTART_FIELDS = COMMAND_FIELDS | {'restartRuntimeInstanceID', 'restartSessionNo
 RESTART_F_INTENT_FIELDS = COMMAND_FIELDS | {'restartRuntimeInstanceID', 'restartSessionNonce',
     'restartSourceFRevision', 'restartSourceFOperation', 'restartSourceFHead',
     'restartServerSDigest', 'renewOperationID'}
+RESTART_F_INTENT_EPOCH_FIELDS = RESTART_F_INTENT_FIELDS | {
+    'restartContainerID', 'restartContainerPID', 'restartContainerStartedAt'}
 OPEN_EPOCH_FIELDS = COMMAND_FIELDS | {'containerID', 'containerPID', 'containerStartedAt'}
 PHASES = ('DRAIN_INTENT', 'DRAINED', 'POLICY_COMMITTED', 'OPEN_INTENT', 'OPEN_CONFIRMED',
-          'RETIRE_INTENT', 'RETIRED', 'RESTART_F_INTENT', 'RESTART_CLOSED')
+          'RETIRE_INTENT', 'RETIRED', 'RESTART_F_INTENT', 'RESTART_F_RETIRED',
+          'RESTART_CLOSED')
 
 
 def canonical_command_root(control_root):
@@ -59,11 +62,16 @@ def _validate_record(record, project, identity, previous):
     if type(record) is not dict:
         raise CapacityQuarantined('Invalid Host command journal record')
     fields = (RESTART_FIELDS if record.get('phase') == 'RESTART_CLOSED' else
+              RESTART_F_INTENT_EPOCH_FIELDS if record.get('phase') in
+              ('RESTART_F_INTENT', 'RESTART_F_RETIRED') and
+              record.get('schemaVersion') == '3' else
               RESTART_F_INTENT_FIELDS if record.get('phase') == 'RESTART_F_INTENT' else
               OPEN_EPOCH_FIELDS if record.get('phase') in ('RETIRE_INTENT', 'RETIRED') or
               record.get('phase') == 'OPEN_CONFIRMED' and
               record.get('schemaVersion') == '2' else COMMAND_FIELDS)
-    schemas = (('2',) if record.get('phase') in ('RESTART_F_INTENT', 'RESTART_CLOSED') else
+    schemas = (('2', '3') if record.get('phase') == 'RESTART_F_INTENT' else
+               ('3',) if record.get('phase') == 'RESTART_F_RETIRED' else
+               ('2',) if record.get('phase') == 'RESTART_CLOSED' else
                ('2',) if record.get('phase') in ('RETIRE_INTENT', 'RETIRED') else
                ('1', '2') if record.get('phase') == 'OPEN_CONFIRMED' else ('1',))
     if (record.keys() != fields or record.get('schemaVersion') not in schemas
@@ -91,12 +99,19 @@ def _validate_record(record, project, identity, previous):
             hex_id(record[field])
         decimal(record['restartFRevision'], positive=True)
         hex_id(record['restartServerSDigest'], allow_zero=True)
-    if record['phase'] == 'RESTART_F_INTENT':
+    if record['phase'] in ('RESTART_F_INTENT', 'RESTART_F_RETIRED'):
         for field in ('restartRuntimeInstanceID', 'restartSessionNonce',
                       'restartSourceFOperation', 'restartSourceFHead', 'renewOperationID'):
             hex_id(record[field])
         decimal(record['restartSourceFRevision'], positive=True)
         hex_id(record['restartServerSDigest'])
+        if record['schemaVersion'] == '3':
+            hex_id(record['restartContainerID'])
+            decimal(record['restartContainerPID'], positive=True)
+            if (type(record['restartContainerStartedAt']) is not str or
+                    re.fullmatch(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z',
+                                 record['restartContainerStartedAt']) is None):
+                raise CapacityQuarantined('Invalid restart Server container epoch')
     command_bytes(record['command'])
     if record['commandDigest'] != command_digest(record['command']) or record['recordDigest'] != record_digest(record):
         raise CapacityQuarantined('Host command journal digest changed')
@@ -219,7 +234,7 @@ class CapacityCommandJournal:
         return record
 
     def append_restart_f_intent_locked(self, runtime, session, source_f, s_digest,
-                                       renew_operation, *, verified_new_runtime,
+                                       renew_operation, successor_epoch, *, verified_new_runtime,
                                        verified_host_policy, verified_server_fsc):
         """Pin one successor F operation before the new closed Server writes it."""
         for value in (runtime, session, renew_operation):
@@ -231,15 +246,23 @@ class CapacityCommandJournal:
         hex_id(source_f['operation'])
         hex_id(source_f['digest'])
         hex_id(s_digest)
+        if (type(successor_epoch) is not tuple or len(successor_epoch) != 3 or
+                type(successor_epoch[1]) is not int or successor_epoch[1] <= 1):
+            raise CapacityRecordError('Invalid restart successor epoch')
+        hex_id(successor_epoch[0])
         records = self._records_locked()
-        if not records or records[-1]['phase'] not in ('RETIRED', 'RESTART_F_INTENT'):
+        if not records or records[-1]['phase'] not in (
+                'RETIRED', 'RESTART_F_RETIRED', 'RESTART_F_INTENT'):
             raise CapacityQuarantined('Prior Relay process is not retired')
         last = records[-1]
         retired = records[-2] if last['phase'] == 'RESTART_F_INTENT' else last
-        old = records[-4] if last['phase'] == 'RESTART_F_INTENT' else records[-3]
-        command = old['command']
+        command = retired['command']
         if (runtime == command['runtimeInstanceID'] or session == command['sessionNonce'] or
                 renew_operation == source_f['operation'] or
+                retired['phase'] == 'RESTART_F_RETIRED' and
+                (runtime == retired['restartRuntimeInstanceID'] or
+                 session == retired['restartSessionNonce'] or
+                 renew_operation == retired['renewOperationID']) or
                 not all(callable(predicate) for predicate in
                     (verified_new_runtime, verified_host_policy, verified_server_fsc)) or
                 verified_new_runtime(runtime, session) is not True or
@@ -247,7 +270,7 @@ class CapacityCommandJournal:
                 verified_server_fsc(runtime, session, source_f, s_digest,
                     retired['observedServerRevision'], retired['observedServerDigest']) is not True):
             raise CapacityUnavailable('Exact closed F renewal evidence is unavailable')
-        record = {'schemaVersion': '2', 'project': self.project,
+        record = {'schemaVersion': '3', 'project': self.project,
                   'hostAuthorityID': self.identity['hostAuthorityID'],
                   'authorityEpoch': self.identity['authorityEpoch'], 'phase': 'RESTART_F_INTENT',
                   'command': dict(command), 'commandDigest': command_digest(command),
@@ -258,7 +281,10 @@ class CapacityCommandJournal:
                   'restartSourceFRevision': revision,
                   'restartSourceFOperation': source_f['operation'],
                   'restartSourceFHead': source_f['digest'],
-                  'restartServerSDigest': s_digest, 'renewOperationID': renew_operation}
+                  'restartServerSDigest': s_digest, 'renewOperationID': renew_operation,
+                  'restartContainerID': successor_epoch[0],
+                  'restartContainerPID': str(successor_epoch[1]),
+                  'restartContainerStartedAt': successor_epoch[2]}
         record['recordDigest'] = record_digest(record)
         if last['phase'] == 'RESTART_F_INTENT':
             if record != last:
@@ -271,6 +297,41 @@ class CapacityCommandJournal:
         try:
             if os.write(descriptor, frame) != len(frame):
                 raise CapacityUnavailable('Short restart F intent write')
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+        return record
+
+    def append_restart_f_retired_locked(self, verified_stopped_epoch):
+        """Record exact process exit before replacing an interrupted F writer."""
+        records = self._records_locked()
+        if not records or records[-1]['phase'] not in (
+                'RESTART_F_INTENT', 'RESTART_CLOSED', 'RESTART_F_RETIRED'):
+            raise CapacityQuarantined('No interrupted restart F intent to retire')
+        last = records[-1]
+        if last['phase'] == 'RESTART_F_RETIRED':
+            predecessor = records[-2]
+            intent = records[-3] if predecessor['phase'] == 'RESTART_CLOSED' else predecessor
+        else:
+            intent = records[-2] if last['phase'] == 'RESTART_CLOSED' else last
+        if intent['schemaVersion'] != '3':
+            raise CapacityQuarantined('Legacy restart F intent has no exact process epoch')
+        epoch = (intent['restartContainerID'], int(intent['restartContainerPID']),
+                 intent['restartContainerStartedAt'])
+        if not callable(verified_stopped_epoch) or verified_stopped_epoch(epoch) is not True:
+            raise CapacityUnavailable('Exact restart F process exit is unverified')
+        if last['phase'] == 'RESTART_F_RETIRED':
+            return last
+        record = dict(intent, phase='RESTART_F_RETIRED',
+                      previousRecordDigest=last['recordDigest'])
+        record['recordDigest'] = record_digest(record)
+        _validate_record(record, self.project, self.identity, last['recordDigest'])
+        self._validate_candidate(records, record)
+        frame = _frame('command', record, self.key)
+        descriptor = _open_file(self.path, os.O_WRONLY | os.O_APPEND)
+        try:
+            if os.write(descriptor, frame) != len(frame):
+                raise CapacityUnavailable('Short restart F retirement write')
             os.fsync(descriptor)
         finally:
             os.close(descriptor)
@@ -367,8 +428,7 @@ class CapacityCommandJournal:
         last = records[-1]
         intent = records[-2] if last['phase'] == 'RESTART_CLOSED' else last
         retired = records[-3] if last['phase'] == 'RESTART_CLOSED' else records[-2]
-        old = records[-5] if last['phase'] == 'RESTART_CLOSED' else records[-4]
-        command = old['command']
+        command = intent['command']
         if (runtime == command['runtimeInstanceID'] or session == command['sessionNonce']
                 or not all(callable(predicate) for predicate in
                            (verified_old_runtime_closed, verified_new_runtime,
@@ -424,6 +484,14 @@ class CapacityCommandJournal:
                     or record['observedServerRevision'] != '0' or record['observedServerDigest'] != ZERO_DIGEST):
                 raise CapacityQuarantined('First command requires verified empty Server C')
             return
+        if phase == 'RESTART_F_RETIRED':
+            intent = records[-2] if last['phase'] == 'RESTART_CLOSED' else last
+            if (last['phase'] not in ('RESTART_F_INTENT', 'RESTART_CLOSED') or
+                    intent['phase'] != 'RESTART_F_INTENT' or intent['schemaVersion'] != '3' or
+                    any(record[name] != value for name, value in intent.items()
+                        if name not in ('phase', 'previousRecordDigest', 'recordDigest'))):
+                raise CapacityQuarantined('Restart F retirement changed exact intent')
+            return
         if phase == 'RESTART_CLOSED':
             old_revision, old_digest = (last['command']['commandRevision'], last['commandDigest'])
             predecessor = (last['observedServerRevision'], last['observedServerDigest'])
@@ -446,13 +514,33 @@ class CapacityCommandJournal:
                 raise CapacityQuarantined('Restart barrier lacks exact closed predecessor')
             return
         if phase == 'RESTART_F_INTENT':
-            if (last['phase'] != 'RETIRED' or command != last['command'] or
+            if (last['phase'] not in ('RETIRED', 'RESTART_F_RETIRED') or
+                    command != last['command'] or
                     record['observedServerRevision'] != last['observedServerRevision'] or
                     record['observedServerDigest'] != last['observedServerDigest'] or
                     record['restartRuntimeInstanceID'] == command['runtimeInstanceID'] or
                     record['restartSessionNonce'] == command['sessionNonce'] or
                     record['renewOperationID'] == record['restartSourceFOperation']):
                 raise CapacityQuarantined('Restart F intent lacks retired predecessor')
+            if last['phase'] == 'RESTART_F_RETIRED':
+                already_closed = len(records) >= 2 and records[-2]['phase'] == 'RESTART_CLOSED'
+                same_source = (record['restartSourceFRevision'] ==
+                    last['restartSourceFRevision'] and
+                    record['restartSourceFOperation'] == last['restartSourceFOperation'] and
+                    record['restartSourceFHead'] == last['restartSourceFHead'])
+                committed_successor = (
+                    decimal(record['restartSourceFRevision']) ==
+                    decimal(last['restartSourceFRevision']) + 1 and
+                    record['restartSourceFOperation'] == last['renewOperationID'] and
+                    record['restartSourceFHead'] != last['restartSourceFHead'])
+                if (not (committed_successor if already_closed else
+                         same_source or committed_successor) or
+                        record['restartRuntimeInstanceID'] == last['restartRuntimeInstanceID'] or
+                        record['restartSessionNonce'] == last['restartSessionNonce'] or
+                        record['restartContainerID'] == last['restartContainerID'] or
+                        record['renewOperationID'] == last['renewOperationID'] or
+                        record['restartServerSDigest'] != last['restartServerSDigest']):
+                    raise CapacityQuarantined('Restart F successor does not supersede retired process')
             return
         if phase == 'RETIRE_INTENT':
             if (last['phase'] != 'OPEN_CONFIRMED' or last['schemaVersion'] != '2' or

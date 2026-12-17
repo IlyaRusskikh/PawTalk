@@ -247,6 +247,7 @@ class CapacityCoordinatorTest(unittest.TestCase):
         with lock(self.control / 'operation.lock', timeout=5):
             self.commands.append_restart_f_intent_locked(new_runtime, new_session,
                 F, restart_server_s_digest(self.server_s), next_f['operation'],
+                ('2' * 64, 2345, '2026-12-17T12:35:56Z'),
                 verified_new_runtime=lambda runtime, session: (runtime, session) ==
                     (new_runtime, new_session),
                 verified_host_policy=lambda _command, f: f == F,

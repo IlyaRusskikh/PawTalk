@@ -216,14 +216,13 @@ def installed_closed_observer_factory(control_root):
                         raise CapacityUnavailable('Restart observation expired')
                     journal_records = commands._records_locked()
                     if not journal_records or journal_records[-1]['phase'] not in (
-                            'RETIRED', 'RESTART_F_INTENT'):
+                            'RETIRED', 'RESTART_F_RETIRED', 'RESTART_F_INTENT'):
                         if journal_records and journal_records[-1]['phase'] == 'RESTART_CLOSED':
                             return None
                         return None
                     last = journal_records[-1]
                     retired = journal_records[-2] if last['phase'] == 'RESTART_F_INTENT' else last
-                    old = journal_records[-4] if last['phase'] == 'RESTART_F_INTENT' else journal_records[-3]
-                    command = old['command']
+                    command = retired['command']
                     state = store._state_locked()
                     anchor_records = anchors._read_locked()
                     floor = recovery._read(identity.record['project'], binding['generation'],
@@ -236,7 +235,7 @@ def installed_closed_observer_factory(control_root):
                             checked['f'] != {'revision': str(current_f['revision']),
                                 'operation': current_f['operation'], 'digest': current_f['digest']} or
                             checked['c'] != {'commandRevision': command['commandRevision'],
-                                'commandDigest': old['commandDigest'], 'command': command} or
+                                'commandDigest': retired['commandDigest'], 'command': command} or
                             state['status'] != 'ready' or state['policy'] is None or
                             state['policy']['schemaVersion'] != '2' or
                             broker_budget_digest(checked['brokerBudgets']) !=
@@ -262,10 +261,22 @@ def installed_closed_observer_factory(control_root):
                         project=identity.record['project'], relay_id=binding['relayId'],
                         generation=binding['generation'])
                     s_digest = restart_server_s_digest(checked['s'])
-                    if last['phase'] == 'RETIRED':
+                    if last['phase'] == 'RESTART_F_RETIRED':
+                        already_closed = (journal_records[-2]['phase'] == 'RESTART_CLOSED')
+                        unchanged = (checked['f']['revision'] == last['restartSourceFRevision'] and
+                            checked['f']['operation'] == last['restartSourceFOperation'] and
+                            checked['f']['digest'] == last['restartSourceFHead'])
+                        exact_successor = (
+                            decimal(checked['f']['revision']) ==
+                                decimal(last['restartSourceFRevision']) + 1 and
+                            checked['f']['operation'] == last['renewOperationID'] and
+                            checked['f']['digest'] != last['restartSourceFHead'])
+                        if not (exact_successor if already_closed else unchanged or exact_successor):
+                            raise CapacityQuarantined('Retired restart F has another successor')
+                    if last['phase'] in ('RETIRED', 'RESTART_F_RETIRED'):
                         source = dict(checked['f'])
                         last = commands.append_restart_f_intent_locked(runtime, session,
-                            source, s_digest, secrets.token_hex(32),
+                            source, s_digest, secrets.token_hex(32), runtime_epoch,
                             verified_new_runtime=lambda r, s: (r, s) == (runtime, session) and
                                 current_runtime(r, s, peer),
                             verified_host_policy=lambda c, f: c == command and f == source,
@@ -345,7 +356,7 @@ def installed_closed_observer_factory(control_root):
                             if not records:
                                 return
                             phase = records[-1]['phase']
-                            if phase in ('RETIRED', 'RESTART_F_INTENT'):
+                            if phase in ('RETIRED', 'RESTART_F_RETIRED', 'RESTART_F_INTENT'):
                                 continue
                             offsets = {'DRAIN_INTENT': 2, 'DRAINED': 3,
                                        'POLICY_COMMITTED': 4, 'OPEN_INTENT': 5}
@@ -421,7 +432,8 @@ def installed_closed_observer_factory(control_root):
                         return
 
             if command_records and command_records[-1]['phase'] in (
-                    'RETIRED', 'RESTART_F_INTENT', 'RESTART_CLOSED', 'DRAIN_INTENT',
+                    'RETIRED', 'RESTART_F_RETIRED', 'RESTART_F_INTENT',
+                    'RESTART_CLOSED', 'DRAIN_INTENT',
                     'DRAINED', 'POLICY_COMMITTED', 'OPEN_INTENT'):
                 wire.restart_driver = restart_driver
         return wire
