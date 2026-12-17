@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 	"unsafe"
@@ -277,9 +278,11 @@ func requestWindowsRelayRecovery(root, operation string) error {
 
 func requestWindowsRelayRecoveryAction(root string, action windowsRelayRecoveryAction, operation string) (string, error) {
 	root, local := windowsRelayLocalLaunchPath(root)
-	if !local || !windowsRelayRecoveryOperatorToken(windows.GetCurrentProcessToken()) ||
-		!windowsRelayExistingParkRoot(root) {
+	if !windowsRelayRecoveryOperatorToken(windows.GetCurrentProcessToken()) {
 		return "", errWindowsRelayRecoveryOperator
+	}
+	if !local || !windowsRelayExistingParkRoot(root) {
+		return "", fmt.Errorf("%w: protected Manager root unavailable", errWindowsRelayRecoveryOperator)
 	}
 	scm, err := windows.OpenSCManager(nil, nil, windows.SC_MANAGER_CONNECT)
 	if err != nil {
@@ -294,8 +297,11 @@ func requestWindowsRelayRecoveryAction(root string, action windowsRelayRecoveryA
 	service := &mgr.Service{Name: name, Handle: serviceHandle}
 	defer service.Close()
 	status, err := service.Query()
-	if err != nil || status.State != svc.Running || status.ProcessId == 0 {
+	if err != nil {
 		return "", errors.Join(errWindowsRelayRecoveryOperator, err)
+	}
+	if status.State != svc.Running || status.ProcessId == 0 {
+		return "", fmt.Errorf("%w: Manager service is not running", errWindowsRelayRecoveryOperator)
 	}
 	process, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION|windows.SYNCHRONIZE, false, status.ProcessId)
 	if err != nil {
@@ -303,7 +309,7 @@ func requestWindowsRelayRecoveryAction(root string, action windowsRelayRecoveryA
 	}
 	defer windows.CloseHandle(process)
 	if !windowsRelayMatchesImage(process, executable()) || !windowsRelayProcessAlive(process) {
-		return "", errWindowsRelayRecoveryOperator
+		return "", fmt.Errorf("%w: Manager service image unavailable", errWindowsRelayRecoveryOperator)
 	}
 	timeout := 350 * time.Second
 	if action == windowsRelayReadResetProposal {
@@ -362,7 +368,7 @@ func callWindowsRelayRecoveryAction(ctx context.Context, name string, process wi
 	defer windows.CloseHandle(pipe)
 	mode := uint32(windows.PIPE_READMODE_MESSAGE)
 	if !qualify(pipe) || windows.SetNamedPipeHandleState(pipe, &mode, nil, nil) != nil {
-		return "", errWindowsRelayRecoveryOperator
+		return "", fmt.Errorf("%w: recovery pipe security or mode unavailable", errWindowsRelayRecoveryOperator)
 	}
 	var buffer [windowsRelayResidentFrame + windowsRelayOperatorCommandLimit]byte
 	request := buffer[:windowsRelayResidentFrame]
