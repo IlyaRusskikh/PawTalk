@@ -549,6 +549,21 @@ func control(action, root string) (result error) {
 			if !strings.HasPrefix(strings.ToLower(cfg.BinaryPathName), strings.ToLower(syscall.EscapeArg(executable())+" --service ")) {
 				return errors.New("service ownership mismatch")
 			}
+			if kind == "server" {
+				if cfg.SidType == windows.SERVICE_SID_TYPE_NONE {
+					status, err := s.Query()
+					if err != nil {
+						return err
+					}
+					if status.State == svc.Stopped {
+						absoluteRoot, err := filepath.Abs(root)
+						if err != nil || verifyWindowsServerSCMRegistration(cfg, executable(), absoluteRoot) != nil {
+							return errWindowsRelayServiceConfiguration
+						}
+						return enableWindowsServerServiceSID(s)
+					}
+				}
+			}
 			return nil
 		}
 		if !errors.Is(e, windows.ERROR_SERVICE_DOES_NOT_EXIST) {
@@ -563,6 +578,12 @@ func control(action, root string) (result error) {
 			return e
 		}
 		defer s.Close()
+		if kind == "server" {
+			if e = enableWindowsServerServiceSID(s); e != nil {
+				_ = s.Delete()
+				return e
+			}
+		}
 		if e = s.SetRecoveryActions([]mgr.RecoveryAction{{Type: mgr.ServiceRestart, Delay: 10 * time.Second}, {Type: mgr.ServiceRestart, Delay: 30 * time.Second}, {Type: mgr.ServiceRestart, Delay: time.Minute}}, 86400); e != nil {
 			return e
 		}
@@ -653,6 +674,22 @@ func control(action, root string) (result error) {
 		return process.wait(10 * time.Second)
 	}
 	return errors.New("unknown service action")
+}
+
+func enableWindowsServerServiceSID(service *mgr.Service) error {
+	if service == nil {
+		return errWindowsRelayServiceConfiguration
+	}
+	sidType := uint32(windows.SERVICE_SID_TYPE_UNRESTRICTED)
+	if err := windows.ChangeServiceConfig2(service.Handle, windows.SERVICE_CONFIG_SERVICE_SID_INFO,
+		(*byte)(unsafe.Pointer(&sidType))); err != nil {
+		return err
+	}
+	config, err := service.Config()
+	if err != nil || config.SidType != windows.SERVICE_SID_TYPE_UNRESTRICTED {
+		return errors.Join(errWindowsRelayServiceConfiguration, err)
+	}
+	return nil
 }
 
 func waitServiceStopped(query func() (svc.Status, error), stop func() error, timeout time.Duration) error {

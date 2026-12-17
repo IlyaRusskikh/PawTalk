@@ -237,6 +237,10 @@ def native_capacity_cutover_qa(controller, archive_sha):
         controller.runtime.stop(installed, controller.config())
         controller.runtime.start(installed, controller.config())
         controller.runtime.healthy(installed, controller.config(), installed['identity'])
+    server_name = 'PawTalkServer-' + hashlib.sha256(str(root).lower().encode()).hexdigest()[:8]
+    service_sid = subprocess.run(['sc.exe', 'qsidtype', server_name], capture_output=True, timeout=15)
+    assert service_sid.returncode == 0 and b'UNRESTRICTED' in service_sid.stdout, \
+        'Ordinary Server SCM service lacks its exact service SID'
 
     command = [str(stage/'pawtalkctl.exe')]
     # A running Server does not start the resident Host. Install and start the
@@ -295,9 +299,8 @@ def native_capacity_cutover_qa(controller, archive_sha):
                                                f'{last_readiness}; {last_readiness_error!r}; '
                                                f'evidence={manager_readiness_evidence()!r}')
         time.sleep(1)
-    service_name = 'PawTalkServer-' + hashlib.sha256(str(root).lower().encode()).hexdigest()[:8]
     def service_pid():
-        observed = subprocess.run(['sc.exe', 'queryex', service_name], capture_output=True, timeout=15)
+        observed = subprocess.run(['sc.exe', 'queryex', server_name], capture_output=True, timeout=15)
         match = re.search(rb'\bPID\s*:\s*([0-9]+)', observed.stdout)
         assert observed.returncode == 0 and match is not None, 'Installed Server SCM PID unavailable'
         return int(match.group(1))
