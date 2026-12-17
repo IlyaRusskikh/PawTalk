@@ -60,7 +60,7 @@ func serveWindowsRelayCommunityHostSession(ctx context.Context, owner *windowsRe
 	}
 	defer previous.close()
 	owner.communityPinStage.Store(2)
-	plan, err := owner.inspectInstalledPlan(ctx)
+	plan, err := owner.inspectInstalledPlanWithStage(ctx, owner.communityPinStage.Store)
 	if err != nil {
 		return err
 	}

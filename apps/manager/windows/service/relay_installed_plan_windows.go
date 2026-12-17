@@ -49,7 +49,17 @@ type windowsRelayQualifiedInstalledPlan struct {
 }
 
 func (owner *windowsRelayResidentOwner) inspectInstalledPlan(ctx context.Context) (windowsRelayQualifiedInstalledPlan, error) {
+	return owner.inspectInstalledPlanWithStage(ctx, nil)
+}
+
+func (owner *windowsRelayResidentOwner) inspectInstalledPlanWithStage(ctx context.Context, stage func(uint32)) (windowsRelayQualifiedInstalledPlan, error) {
+	mark := func(value uint32) {
+		if stage != nil {
+			stage(value)
+		}
+	}
 	denied := windowsRelayQualifiedInstalledPlan{}
+	mark(18)
 	root, local := windowsRelayLocalLaunchPath(owner.root)
 	if !local || !windowsRelayExistingParkRoot(root) || owner.life.Err() != nil || ctx.Err() != nil {
 		return denied, errWindowsRelayInstalledPlan
@@ -66,15 +76,18 @@ func (owner *windowsRelayResidentOwner) inspectInstalledPlan(ctx context.Context
 	defer cancel()
 	deactivate := context.AfterFunc(owner.life, cancel)
 	defer deactivate()
+	mark(19)
 	snapshot, err := inspectWindowsRelayPlanWorker(limit, base(), request)
 	if err != nil {
 		return denied, err
 	}
+	mark(20)
 	qualified, err := qualifyWindowsRelayInstalledPlan(root, snapshot, windowsRelayRegistrationAnchorSecurity, windowsRelayPlanDataOwnerSecurity)
 	if err != nil || limit.Err() != nil || owner.life.Err() != nil {
 		return denied, errors.Join(errWindowsRelayInstalledPlan, err, limit.Err(), owner.life.Err())
 	}
 	if snapshot.AuthorityMode == "native" {
+		mark(21)
 		view, err := inspectWindowsRelayNativeHostFloor(limit, root)
 		if err != nil || !windowsRelayNativeFloorMatchesInstalledPlan(qualified, snapshot, view) {
 			return denied, errors.Join(errWindowsRelayInstalledPlan, err)
