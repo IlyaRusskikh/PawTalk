@@ -452,7 +452,80 @@ def native_capacity_cutover_qa(controller, archive_sha):
         time.sleep(1)
     assert community_status('/api/config') == 200
     assert_relay_closed()
-    print('PASS isolated SCM native cutover: operator, quiesce, Community-only restart, rebound, EMPTY S/C')
+    # Continue on the same installed SCM process. This tests real Host handle
+    # duplication and Server budget pinning, not a synthetic wire fixture.
+    from pawtalk_manager.relay_capacity_records import canonical_bytes, validate_limits
+    from pawtalk_manager.relay_capacity_operator_plan import broker_budget_digest, validate_operator_plan
+    limits = {'maxProfiles': '50', 'maxConnections': '25', 'maxAttachmentBytes': '2000000000',
+              'maxQueuedBytes': '128000000', 'messageTTLMs': '1209600000'}
+    budgets = {'state': 'PINNED', 'device': {
+        'streamID': 'PAWTALK_MAILBOX_' + hashlib.sha256(
+            ('pawtalk-mailbox-stream\x00' + relay_id + '\x00' + generation).encode('ascii')).hexdigest(),
+        'maxRecords': '1000', 'maxBytes': '123846400',
+        'payloadOverheadBytes': '512', 'markerBytes': '512'}, 'firstContact': {
+        'maxEnvelopeBytes': '4096', 'maxReservedBytes': '4000000', 'maxReservations': '100',
+        'maxRetainedReservations': '100', 'resolutions': '1'}}
+    operator_plan = {'admission': {'reservedMembers': '50', 'activePerProfile': '2',
+        'activePerIssuer': '10', 'storedRecords': '100', 'grantMaxLifetimeMs': '1209600000'},
+        'sessions': {'maxPending': '25', 'maxInFlight': '25'},
+        'attachments': {'maxFileBytes': '2000000000', 'maxSenderReservedBytes': '200000000',
+            'maxReservations': '25', 'maxRetainedReservations': '25', 'maxSenderReservations': '5',
+            'maxSenderRetained': '5'},
+        'friendRequest': {'maxEnvelopeBytes': '4096', 'maxReservedBytes': '4000000',
+            'maxReservations': '100', 'maxRetainedReservations': '100', 'maxTTLms': '1209600000',
+            'resolutions': '1', 'maxStoredCodes': '100', 'maxUsesPerCode': '10',
+            'codeMaxLifetimeMs': '1209600000'},
+        'signalPreKeys': {'maxTotal': '100', 'maxPerDevice': '20'},
+        'directConsent': {'maxOffers': '100', 'maxPairs': '100', 'challengeTTLms': '60000',
+            'maxLeaseMs': '120000', 'policyDigest': 'b' * 64, 'siblingMaxCollections': '10',
+            'siblingCollectionTTLms': '60000', 'readReceiptCapability': '1',
+            'standbyCapability': '1', 'fileGalleryCapability': '1'},
+        'rosterPublication': {'maxWindowMs': '60000', 'maxStoredProfiles': '50'},
+        'enrollment': {'intentTTLms': '60000', 'grantTTLms': '120000',
+            'maxPending': '25', 'maxPerSession': '5'},
+        'checkpoint': {'maxAttachments': '25', 'maxBrokerBytes': '128000000',
+            'retainUntilRelease': '1'},
+        'pressure': {'cpuHigh': '90', 'cpuLow': '70', 'memoryHigh': '90',
+            'memoryLow': '70', 'diskLowBytes': '1000000', 'diskHighBytes': '2000000',
+            'intervalMs': '1000'},
+        'intakeControl': {'maxResponseBytes': '4096'},
+        'grantInactivity': {'idleMs': '60000', 'drainMs': '120000',
+            'trackGrantActivity': '1'},
+        'brokerBudgetDigest': broker_budget_digest(budgets)}
+    validate_limits(limits)
+    validate_operator_plan(operator_plan, limits)
+    selection = {'schemaVersion': '2', 'relayID': relay_id,
+                 'relayGeneration': generation, 'limits': limits,
+                 'operatorPlan': operator_plan, 'brokerBudgets': budgets}
+    selected_wire = canonical_bytes(selection)
+    select_wire = json.dumps({'action': 'select-capacity-plan-native',
+                              'project': installed['project'], 'plan': json.loads(selected_wire)},
+                             separators=(',', ':')).encode('ascii')
+    staged = subprocess.run(command+['relay-capacity-select-plan-native', str(root)],
+                            input=select_wire, capture_output=True, timeout=60)
+    assert staged.returncode == 0, f'Installed operator selection failed: {staged.stderr[:512]!r}'
+    assert json.loads(staged.stdout)['phase'] == 'PLAN_STAGED_RELAY_CLOSED'
+    deadline = time.monotonic()+90
+    counts = None
+    while time.monotonic() < deadline:
+        try:
+            with closing(sqlite3.connect(database.as_uri()+'?mode=ro', uri=True, timeout=2)) as connection:
+                counts = tuple(connection.execute(
+                    'SELECT COUNT(*) FROM ' + table + ' WHERE relay_id=? AND generation_id=?',
+                    (relay_id, generation)).fetchone()[0]
+                    for table in ('relay_device_mailbox_broker_budget',
+                                  'relay_first_contact_broker_budget'))
+        except sqlite3.OperationalError:
+            counts = None
+        if counts == (1, 1):
+            break
+        time.sleep(1)
+    assert counts == (1, 1), f'Installed Server did not pin both broker budgets: {counts!r}'
+    assert service_pid() == new_pid, 'Budget pin replaced the exact ordinary Server process'
+    assert community_status('/api/config') == 200
+    assert_relay_closed()
+    print('PASS isolated SCM native cutover: operator, quiesce, Community-only restart, '
+          'rebound, EMPTY S/C, exact-process Host resources, closed broker budgets')
 
 try:
     with patch.object(native,'host',side_effect=control),patch.object(bundles,'host',side_effect=control),patch.object(native,'fetch',side_effect=fetch):
