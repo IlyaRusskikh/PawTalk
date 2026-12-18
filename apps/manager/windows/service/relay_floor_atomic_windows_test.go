@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
@@ -145,14 +146,34 @@ func TestWindowsRelayFloorWriterReportsReadyStage(t *testing.T) {
 		t.Fatal(err)
 	}
 	var stage uint32
-	writer, err := openWindowsRelayFloorDirectoryWithStage(path, testWindowsRelayFloorOwner,
-		func(value uint32) { stage = value })
+	user, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sid := user.User.Sid.String()
+	securityDescriptor, err := windows.SecurityDescriptorFromString("O:" + sid + "D:P(A;;GA;;;" + sid + ")")
+	if err != nil {
+		t.Fatal(err)
+	}
+	security := &windows.SecurityAttributes{Length: uint32(unsafe.Sizeof(windows.SecurityAttributes{})),
+		SecurityDescriptor: securityDescriptor}
+	writer, err := openWindowsRelayFloorDirectoryMode(path, testWindowsRelayFloorOwner, true, true,
+		func(value uint32) { stage = value }, security)
 	if err != nil {
 		t.Fatalf("stage %d: %v", stage, err)
 	}
 	defer writer.close()
 	if stage != 39 {
 		t.Fatalf("verified writer stopped at stage %d", stage)
+	}
+	actual, err := windows.GetSecurityInfo(writer.lock, windows.SE_FILE_OBJECT,
+		windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
+	if err != nil {
+		t.Fatal(err)
+	}
+	flags, _, err := actual.Control()
+	if err != nil || flags&windows.SE_DACL_PROTECTED == 0 {
+		t.Fatal("new native lock did not receive its protected ACL")
 	}
 }
 

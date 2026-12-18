@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
@@ -31,28 +32,34 @@ type windowsRelayFloorDirectory struct {
 }
 
 func openWindowsRelayFloorDirectory(path string, verify func(windows.Handle) bool) (_ *windowsRelayFloorDirectory, result error) {
-	return openWindowsRelayFloorDirectoryMode(path, verify, true, true, nil)
+	return openWindowsRelayFloorDirectoryMode(path, verify, true, true, nil, nil)
 }
 
 func openWindowsRelayFloorDirectoryWithStage(path string, verify func(windows.Handle) bool,
 	stage func(uint32)) (_ *windowsRelayFloorDirectory, result error) {
-	return openWindowsRelayFloorDirectoryMode(path, verify, true, true, stage)
+	descriptor, err := descriptor("GRGX")
+	if err != nil {
+		return nil, errors.Join(errWindowsRelayFloorAtomic, err)
+	}
+	security := &windows.SecurityAttributes{Length: uint32(unsafe.Sizeof(windows.SecurityAttributes{})),
+		SecurityDescriptor: descriptor}
+	return openWindowsRelayFloorDirectoryMode(path, verify, true, true, stage, security)
 }
 
 // After activation a missing lock is recovery evidence. The ordinary Host
 // writer must never recreate it while opening an existing F authority.
 func openWindowsRelayFloorDirectoryExisting(path string, verify func(windows.Handle) bool) (_ *windowsRelayFloorDirectory, result error) {
-	return openWindowsRelayFloorDirectoryMode(path, verify, true, false, nil)
+	return openWindowsRelayFloorDirectoryMode(path, verify, true, false, nil, nil)
 }
 
 // Inspection must not create recovery evidence or open a write-capable handle.
 // The existing exclusive lock file serializes this snapshot with native writes.
 func openWindowsRelayFloorDirectoryReadOnly(path string, verify func(windows.Handle) bool) (_ *windowsRelayFloorDirectory, result error) {
-	return openWindowsRelayFloorDirectoryMode(path, verify, false, false, nil)
+	return openWindowsRelayFloorDirectoryMode(path, verify, false, false, nil, nil)
 }
 
 func openWindowsRelayFloorDirectoryMode(path string, verify func(windows.Handle) bool, writable, createLock bool,
-	stage func(uint32)) (_ *windowsRelayFloorDirectory, result error) {
+	stage func(uint32), security *windows.SecurityAttributes) (_ *windowsRelayFloorDirectory, result error) {
 	mark := func(value uint32) {
 		if stage != nil {
 			stage(value)
@@ -101,8 +108,11 @@ func openWindowsRelayFloorDirectoryMode(path string, verify func(windows.Handle)
 			creation = windows.OPEN_ALWAYS
 		}
 	}
+	// A newly created child does not inherit the parent's protected-DACL
+	// flag. The installed Host passes its final ACL at creation; an existing
+	// lock is still verified and never silently repaired.
 	mark(36)
-	dir.lock, err = windows.CreateFile(wide(lockPath), lockAccess, 0, nil, creation,
+	dir.lock, err = windows.CreateFile(wide(lockPath), lockAccess, 0, security, creation,
 		windows.FILE_FLAG_OPEN_REPARSE_POINT|windows.FILE_FLAG_WRITE_THROUGH, 0)
 	if err != nil {
 		return nil, errors.Join(errWindowsRelayFloorAtomic, err)
