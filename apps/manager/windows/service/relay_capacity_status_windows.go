@@ -80,7 +80,11 @@ func (owner *windowsRelayResidentOwner) capacityCutoverObservation(ctx context.C
 				"COMMUNITY_PLAN_DECODE_UNVERIFIED", "COMMUNITY_PLAN_PRECHECK_UNVERIFIED",
 				"COMMUNITY_PLAN_START_UNVERIFIED", "COMMUNITY_PLAN_EXIT_UNVERIFIED",
 				"COMMUNITY_PLAN_WAIT_UNVERIFIED"}
-			if stage := owner.communityPinStage.Load(); stage < uint32(len(stages)) {
+			stage := owner.communityPinLastFailed.Load()
+			if stage == 0 {
+				stage = owner.communityPinStage.Load()
+			}
+			if stage < uint32(len(stages)) {
 				status = stages[stage]
 			}
 		}

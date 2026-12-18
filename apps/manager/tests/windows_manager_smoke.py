@@ -250,6 +250,7 @@ def native_capacity_cutover_qa(controller, archive_sha):
         assert started.returncode == 0, f'{action} failed: {started.stderr[:512]!r}'
     deadline = time.monotonic()+30
     last_readiness = 'unavailable'
+    readiness_history = []
     last_readiness_error = b''
     manager_name = 'PawTalkManager-' + hashlib.sha256(str(root).lower().encode()).hexdigest()[:8]
     def manager_readiness_evidence():
@@ -293,10 +294,13 @@ def native_capacity_cutover_qa(controller, archive_sha):
             last_readiness = json.loads(readiness.stdout)['reason']
         else:
             last_readiness_error = readiness.stderr[:512]
+        if not readiness_history or readiness_history[-1] != last_readiness:
+            if len(readiness_history) < 32:
+                readiness_history.append(last_readiness)
         if last_readiness == 'COMMUNITY_PINNED_RELAY_CLOSED':
             break
         assert time.monotonic() < deadline, (f'Pinned Community Host did not become ready: '
-                                               f'{last_readiness}; {last_readiness_error!r}; '
+                                               f'{last_readiness}; stages={readiness_history!r}; {last_readiness_error!r}; '
                                                f'evidence={manager_readiness_evidence()!r}')
         time.sleep(1)
     def service_pid():

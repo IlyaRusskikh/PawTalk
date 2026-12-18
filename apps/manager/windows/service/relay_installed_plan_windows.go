@@ -97,7 +97,9 @@ func (owner *windowsRelayResidentOwner) inspectInstalledPlanWithStage(ctx contex
 	snapshot, err := inspectWindowsRelayPlanWorkerWithStage(limit, base(), request, mark)
 	if err != nil {
 		var workerStage windowsRelayPlanWorkerStage
-		if errors.As(err, &workerStage) {
+		if errors.Is(limit.Err(), context.DeadlineExceeded) {
+			mark(22)
+		} else if errors.As(err, &workerStage) {
 			switch workerStage {
 			case "PRECHECK":
 				mark(39)
@@ -120,8 +122,6 @@ func (owner *windowsRelayResidentOwner) inspectInstalledPlanWithStage(ctx contex
 			case "WAIT":
 				mark(42)
 			}
-		} else if errors.Is(limit.Err(), context.DeadlineExceeded) {
-			mark(22)
 		}
 		return denied, err
 	}

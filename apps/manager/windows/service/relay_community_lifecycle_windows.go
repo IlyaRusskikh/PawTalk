@@ -26,7 +26,13 @@ func runWindowsRelayCommunityHostLifecycle(ctx context.Context, owner *windowsRe
 		return
 	}
 	runWindowsRelayCommunityHostAttempts(ctx, windowsRelayCommunityObservationInterval,
-		func(ctx context.Context) { _ = serveWindowsRelayCommunityHostSession(ctx, owner) })
+		func(ctx context.Context) {
+			if err := serveWindowsRelayCommunityHostSession(ctx, owner); err != nil && ctx.Err() == nil {
+				// The current stage is overwritten at the start of the next retry.
+				// Keep the last completed refusal for the read-only status endpoint.
+				owner.communityPinLastFailed.Store(owner.communityPinStage.Load())
+			}
+		})
 }
 
 // Attempts are serialized. A dead or replaced SCM child has no published
@@ -132,6 +138,7 @@ func serveWindowsRelayCommunityHostSession(ctx context.Context, owner *windowsRe
 		_ = discovery.close()
 		return errWindowsRelayCommunityCommandsUnavailable
 	}
+	owner.communityPinLastFailed.Store(0)
 	defer owner.clearPinnedCommunitySession(active)
 	if !plan.native {
 		owner.communityPinStage.Store(9)

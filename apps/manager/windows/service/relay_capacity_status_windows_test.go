@@ -32,6 +32,11 @@ func TestWindowsRelayCapacityCutoverStatusRetainedMarker(t *testing.T) {
 	if got := string(owner.capacityCutoverObservation(context.Background())); !strings.Contains(got, "COMMUNITY_PLAN_EXEC_UNVERIFIED") {
 		t.Fatal(got)
 	}
+	owner.communityPinLastFailed.Store(41)
+	if got := string(owner.capacityCutoverObservation(context.Background())); !strings.Contains(got, "COMMUNITY_PLAN_EXIT_UNVERIFIED") {
+		t.Fatal(got)
+	}
+	owner.communityPinLastFailed.Store(0)
 	control := filepath.Join(root, "var", "lib", "pawtalk-manager")
 	if err := os.MkdirAll(control, 0700); err != nil {
 		t.Fatal(err)
