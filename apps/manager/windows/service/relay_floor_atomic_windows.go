@@ -28,6 +28,7 @@ type windowsRelayFloorDirectory struct {
 	handle   windows.Handle
 	lock     windows.Handle
 	verify   func(windows.Handle) bool
+	security *windows.SecurityAttributes
 	writable bool
 }
 
@@ -37,13 +38,29 @@ func openWindowsRelayFloorDirectory(path string, verify func(windows.Handle) boo
 
 func openWindowsRelayFloorDirectoryWithStage(path string, verify func(windows.Handle) bool,
 	stage func(uint32)) (_ *windowsRelayFloorDirectory, result error) {
-	descriptor, err := descriptor("GRGX")
+	security, err := windowsRelayFloorProtectedSecurity()
 	if err != nil {
 		return nil, errors.Join(errWindowsRelayFloorAtomic, err)
 	}
-	security := &windows.SecurityAttributes{Length: uint32(unsafe.Sizeof(windows.SecurityAttributes{})),
-		SecurityDescriptor: descriptor}
 	return openWindowsRelayFloorDirectoryMode(path, verify, true, true, stage, security)
+}
+
+func openWindowsRelayFloorDirectoryExistingProtected(path string,
+	verify func(windows.Handle) bool) (_ *windowsRelayFloorDirectory, result error) {
+	security, err := windowsRelayFloorProtectedSecurity()
+	if err != nil {
+		return nil, errors.Join(errWindowsRelayFloorAtomic, err)
+	}
+	return openWindowsRelayFloorDirectoryMode(path, verify, true, false, nil, security)
+}
+
+func windowsRelayFloorProtectedSecurity() (*windows.SecurityAttributes, error) {
+	descriptor, err := descriptor("GRGX")
+	if err != nil {
+		return nil, err
+	}
+	return &windows.SecurityAttributes{Length: uint32(unsafe.Sizeof(windows.SecurityAttributes{})),
+		SecurityDescriptor: descriptor}, nil
 }
 
 // After activation a missing lock is recovery evidence. The ordinary Host
@@ -75,7 +92,8 @@ func openWindowsRelayFloorDirectoryMode(path string, verify func(windows.Handle)
 	if err != nil {
 		return nil, errors.Join(errWindowsRelayFloorAtomic, err)
 	}
-	dir := &windowsRelayFloorDirectory{path: path, parents: parents, verify: verify, writable: writable}
+	dir := &windowsRelayFloorDirectory{path: path, parents: parents, verify: verify,
+		security: security, writable: writable}
 	defer func() {
 		if result != nil {
 			dir.close()
@@ -224,7 +242,7 @@ func (dir *windowsRelayFloorDirectory) writeCAS(expected [32]byte, replacement [
 	}
 	tempPath := filepath.Join(dir.path, ".relay-floor-"+hex.EncodeToString(random[:])+".tmp")
 	handle, err := windows.CreateFile(wide(tempPath), windows.GENERIC_READ|windows.GENERIC_WRITE|windows.READ_CONTROL,
-		0, nil, windows.CREATE_NEW, windows.FILE_FLAG_OPEN_REPARSE_POINT|windows.FILE_FLAG_WRITE_THROUGH, 0)
+		0, dir.security, windows.CREATE_NEW, windows.FILE_FLAG_OPEN_REPARSE_POINT|windows.FILE_FLAG_WRITE_THROUGH, 0)
 	if err != nil {
 		return errors.Join(errWindowsRelayFloorAtomic, err)
 	}

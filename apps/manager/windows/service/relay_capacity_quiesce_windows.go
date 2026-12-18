@@ -169,7 +169,7 @@ func (owner *windowsRelayResidentOwner) handleLegacyCapacityQuiesce(ctx context.
 		return nil, errWindowsRelayCapacityQuiesce
 	}
 	owner.capacityQuiesceStage.Store(11)
-	dir, err := openWindowsRelayFloorDirectoryExisting(lease.control, windowsRelayFloorControlSecurity)
+	dir, err := openWindowsRelayFloorDirectoryExistingProtected(lease.control, windowsRelayFloorControlSecurity)
 	if err != nil {
 		return nil, errWindowsRelayCapacityQuiesce
 	}

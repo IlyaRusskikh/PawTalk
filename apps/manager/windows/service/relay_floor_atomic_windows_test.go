@@ -175,6 +175,24 @@ func TestWindowsRelayFloorWriterReportsReadyStage(t *testing.T) {
 	if err != nil || flags&windows.SE_DACL_PROTECTED == 0 {
 		t.Fatal("new native lock did not receive its protected ACL")
 	}
+	if err := writer.writeCAS([32]byte{}, []byte("protected native floor")); err != nil {
+		t.Fatal(err)
+	}
+	floor, err := windows.CreateFile(wide(filepath.Join(path, windowsRelayFloorFilename)),
+		windows.READ_CONTROL, windows.FILE_SHARE_READ, nil, windows.OPEN_EXISTING, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer windows.CloseHandle(floor)
+	actual, err = windows.GetSecurityInfo(floor, windows.SE_FILE_OBJECT,
+		windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
+	if err != nil {
+		t.Fatal(err)
+	}
+	flags, _, err = actual.Control()
+	if err != nil || flags&windows.SE_DACL_PROTECTED == 0 {
+		t.Fatal("native floor content did not receive its protected ACL")
+	}
 }
 
 func TestWindowsRelayFloorRejectsWrongExpectedBytes(t *testing.T) {

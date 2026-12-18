@@ -276,7 +276,7 @@ func (dir *windowsRelayFloorDirectory) appendLineage(record windowsRelayFloorLin
 		mode = windows.CREATE_NEW
 	}
 	handle, err := windows.CreateFile(wide(path), windows.GENERIC_READ|windows.GENERIC_WRITE|windows.READ_CONTROL,
-		0, nil, mode, windows.FILE_FLAG_OPEN_REPARSE_POINT|windows.FILE_FLAG_WRITE_THROUGH, 0)
+		0, dir.security, mode, windows.FILE_FLAG_OPEN_REPARSE_POINT|windows.FILE_FLAG_WRITE_THROUGH, 0)
 	if err != nil {
 		return errors.Join(errWindowsRelayFloorAtomic, err)
 	}
