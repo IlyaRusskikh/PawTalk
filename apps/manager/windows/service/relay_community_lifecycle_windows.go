@@ -184,7 +184,14 @@ func serveWindowsRelayCommunityHostSession(ctx context.Context, owner *windowsRe
 			if !windowsRelayCapacityCutoverLifecycleReady {
 				return nil, errWindowsRelayCommunityCommandsUnavailable
 			}
-			return owner.handleLegacyCapacityQuiesce(call, active, request, live)
+			owner.capacityQuiesceStage.Store(0)
+			response, err := owner.handleLegacyCapacityQuiesce(call, active, request, live)
+			if err != nil {
+				owner.capacityQuiesceFailed.Store(owner.capacityQuiesceStage.Load())
+			} else {
+				owner.capacityQuiesceFailed.Store(0)
+			}
+			return response, err
 		}
 		if bytes.Equal(request, []byte(`{"operation":"capacity-wait"}`)) {
 			return session.waitWindowsRelayLegacyCapacity(call, request, live, func() (windowsRelayCapacityReadyIntent, bool) {

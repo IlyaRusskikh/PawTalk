@@ -54,6 +54,25 @@ func windowsRelayCapacityContinueReason(stage uint32) string {
 	return ""
 }
 
+func windowsRelayCapacityQuiesceReason(stage uint32) string {
+	stages := [...]string{"", "QUIESCE_PRECHECK_UNVERIFIED", "QUIESCE_SESSION_UNVERIFIED",
+		"QUIESCE_REQUEST_UNVERIFIED", "QUIESCE_OPERATOR_PROOF_UNVERIFIED",
+		"QUIESCE_HOST_LOCK_UNAVAILABLE", "QUIESCE_OPERATOR_UNVERIFIED",
+		"QUIESCE_INTENT_UNVERIFIED", "QUIESCE_FLOOR_UNVERIFIED",
+		"QUIESCE_REQUEST_EXPIRED", "QUIESCE_OPERATION_UNVERIFIED",
+		"QUIESCE_DIRECTORY_UNVERIFIED", "QUIESCE_MARKER_UNVERIFIED",
+		"QUIESCE_KEY_UNVERIFIED", "QUIESCE_REPLY_UNVERIFIED",
+		"QUIESCE_INSTALLED_READ_UNVERIFIED", "QUIESCE_FLOOR_READ_UNVERIFIED",
+		"QUIESCE_PROVISION_READ_UNVERIFIED", "QUIESCE_INSTALLED_CONTENT_UNVERIFIED",
+		"QUIESCE_FLOOR_CONTENT_UNVERIFIED", "QUIESCE_FLOOR_PROTOCOL_UNVERIFIED",
+		"QUIESCE_FLOOR_AUTHORITY_UNVERIFIED", "QUIESCE_FLOOR_HEAD_UNVERIFIED",
+		"QUIESCE_PROVISION_CONTENT_UNVERIFIED", "QUIESCE_POLICY_UNVERIFIED"}
+	if stage > 0 && stage < uint32(len(stages)) {
+		return stages[stage]
+	}
+	return ""
+}
+
 // This read-only result reports a stable reason code, never a process ID,
 // artifact path, key or protected authority value. A resident restart loses
 // RAM detail but the retained cutover marker still reports quarantine.
@@ -167,10 +186,12 @@ func (owner *windowsRelayResidentOwner) capacityCutoverObservation(ctx context.C
 	body, _ := json.Marshal(struct {
 		Reason                string `json:"reason"`
 		LastFailure           string `json:"lastFailure,omitempty"`
+		QuiesceFailure        string `json:"quiesceFailure,omitempty"`
 		NativeProcessPinned   bool   `json:"nativeProcessPinned"`
 		NativeBootstrapIssued bool   `json:"nativeBootstrapIssued"`
 		NativePinned          bool   `json:"nativePinned"`
 		PinStage              uint32 `json:"pinStage"`
-	}{status, lastFailure, nativeProcessPinned, nativeBootstrapIssued, nativePinned, pinStage})
+	}{status, lastFailure, windowsRelayCapacityQuiesceReason(owner.capacityQuiesceFailed.Load()),
+		nativeProcessPinned, nativeBootstrapIssued, nativePinned, pinStage})
 	return body
 }

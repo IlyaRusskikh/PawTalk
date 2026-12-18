@@ -96,16 +96,22 @@ func verifyWindowsRelayCapacityQuiesceRequest(wire []byte, binding windowsRelayW
 // response remains a durable cutover attempt and cannot be replayed as virgin.
 func (owner *windowsRelayResidentOwner) handleLegacyCapacityQuiesce(ctx context.Context,
 	active *windowsRelayPinnedCommunitySession, wire []byte, live func() bool) ([]byte, error) {
-	if owner == nil || active == nil || ctx == nil || ctx.Err() != nil || live == nil || !live() ||
+	if owner == nil {
+		return nil, errWindowsRelayCapacityQuiesce
+	}
+	owner.capacityQuiesceStage.Store(1)
+	if active == nil || ctx == nil || ctx.Err() != nil || live == nil || !live() ||
 		owner.communityCurrent.Load() != active || !active.live() || active.plan.native {
 		return nil, errWindowsRelayCapacityQuiesce
 	}
+	owner.capacityQuiesceStage.Store(2)
 	session := active.session
 	session.mu.Lock()
 	defer session.mu.Unlock()
 	if !session.issued || session.secret == [32]byte{} || ctx.Err() != nil || !live() {
 		return nil, errWindowsRelayCapacityQuiesce
 	}
+	owner.capacityQuiesceStage.Store(3)
 	request, err := verifyWindowsRelayCapacityQuiesceRequest(wire, session.binding,
 		session.runtimeID, session.secret, time.Now().UnixMilli())
 	if err != nil {
@@ -115,6 +121,7 @@ func (owner *windowsRelayResidentOwner) handleLegacyCapacityQuiesce(ctx context.
 	// retain its effect fence until exit. Retire that Server even if a later
 	// protected F or policy check rejects the requested cutover.
 	active.markCutoverAttempt()
+	owner.capacityQuiesceStage.Store(4)
 	proof := active.operatorProof.Load()
 	if proof == nil || request.IntentDigest != proof.intentDigest ||
 		request.OperationID != proof.operationID || request.FRevision != proof.f.revision ||
@@ -122,15 +129,18 @@ func (owner *windowsRelayResidentOwner) handleLegacyCapacityQuiesce(ctx context.
 		request.PolicyDigest != proof.policyDigest || !windowsRelayCapacitySameInstalledPlan(active.plan, proof.plan) {
 		return nil, errWindowsRelayCapacityQuiesce
 	}
+	owner.capacityQuiesceStage.Store(5)
 	lease, err := acquireWindowsRelayHostOperationLock(ctx, owner.root)
 	if err != nil {
 		return nil, errWindowsRelayCapacityQuiesce
 	}
 	defer lease.close()
+	owner.capacityQuiesceStage.Store(6)
 	user, err := windows.GetCurrentProcessToken().GetTokenUser()
 	if err != nil {
 		return nil, errWindowsRelayCapacityQuiesce
 	}
+	owner.capacityQuiesceStage.Store(7)
 	record, err := readWindowsRelayCapacityOperatorIntent(lease.control, user.User.Sid)
 	if err != nil || record.RecordDigest != request.IntentDigest ||
 		record.ServerArtifactSHA256 != windowsRelayInstalledArtifactDigest(proof.plan.imageSHA256) ||
@@ -142,24 +152,29 @@ func (owner *windowsRelayResidentOwner) handleLegacyCapacityQuiesce(ctx context.
 		record.Activation.FOperation != request.FOperation || record.Activation.FDigest != request.FDigest {
 		return nil, errWindowsRelayCapacityQuiesce
 	}
-	if err := verifyWindowsRelayCapacityLegacyFloorHeld(lease, owner.root, proof.plan,
-		proof.f, proof.policyDigest); err != nil {
+	owner.capacityQuiesceStage.Store(8)
+	if err := verifyWindowsRelayCapacityLegacyFloorHeldWithStage(lease, owner.root, proof.plan,
+		proof.f, proof.policyDigest, owner.capacityQuiesceStage.Store); err != nil {
 		return nil, errWindowsRelayCapacityQuiesce
 	}
+	owner.capacityQuiesceStage.Store(9)
 	if time.Now().UnixMilli() >= mustWindowsRelayCapacityExpires(request.ExpiresAtMS) ||
 		!live() || ctx.Err() != nil {
 		return nil, errWindowsRelayCapacityQuiesce
 	}
+	owner.capacityQuiesceStage.Store(10)
 	commitDeadline := time.Now().Add(30 * time.Second)
 	lineageOperation, ok := windowsRelayCapacityLineageOperation(record.Activation.OperationID)
 	if !ok {
 		return nil, errWindowsRelayCapacityQuiesce
 	}
+	owner.capacityQuiesceStage.Store(11)
 	dir, err := openWindowsRelayFloorDirectoryExisting(lease.control, windowsRelayFloorControlSecurity)
 	if err != nil {
 		return nil, errWindowsRelayCapacityQuiesce
 	}
 	defer dir.close()
+	owner.capacityQuiesceStage.Store(12)
 	verifiedLive := func(raw []byte) bool {
 		rawDigest := sha256.Sum256(raw)
 		if !active.live() ||
@@ -198,9 +213,11 @@ func (owner *windowsRelayResidentOwner) handleLegacyCapacityQuiesce(ctx context.
 	if err := dir.prepareHostCutoverIntentForOwner(user.User.Sid, lineageOperation, verifiedLive); err != nil {
 		return nil, errWindowsRelayCapacityQuiesce
 	}
+	owner.capacityQuiesceStage.Store(13)
 	if err := dir.provisionHostKeyForOwner(user.User.Sid, lineageOperation, verifiedLive); err != nil {
 		return nil, errWindowsRelayCapacityQuiesce
 	}
+	owner.capacityQuiesceStage.Store(14)
 	fields := append(request.fields(), "QUIESCED")
 	mac, err := windowsRelayHostFrameMAC(session.secret, windowsRelayCapacityQuiesceResponseDomain, fields)
 	if err != nil || !live() || ctx.Err() != nil {
