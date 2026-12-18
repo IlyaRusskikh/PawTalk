@@ -31,10 +31,13 @@ func validWindowsRelayCapacityBrokerBudgets(raw []byte) bool {
 			return false
 		}
 	}
-	for _, key := range []string{"maxEnvelopeBytes", "maxReservedBytes", "maxReservations", "maxRetainedReservations"} {
+	for _, key := range []string{"maxEnvelopeBytes", "maxReservedBytes", "maxReservations"} {
 		if !validWindowsRelayCapacityDecimal(first[key]) {
 			return false
 		}
+	}
+	if _, ok := windowsRelayCapacityRecordDecimal(first["maxRetainedReservations"], false); !ok {
+		return false
 	}
 	return first["resolutions"] == "0" || first["resolutions"] == "1"
 }
