@@ -18,6 +18,35 @@ func testWindowsRelayCapacityOperatorCommand() string {
 	return string(raw)
 }
 
+func TestWindowsRelayCapacityCurrentWitnessAcceptsOnlySameFreshSignedState(t *testing.T) {
+	now := time.Now()
+	f := windowsRelaySchemaObservation{state: "ABSENT", revision: "7", operation: strings.Repeat("a", 64), digest: strings.Repeat("b", 64)}
+	original := &windowsRelayCapacitySignedSnapshot{sequence: 10, seenAt: now.Add(-time.Second), f: f}
+	refreshed := &windowsRelayCapacitySignedSnapshot{sequence: 11, seenAt: now.Add(-100 * time.Millisecond), f: f}
+	expected := windowsRelayFreshPinnedObservation{snapshot: original}
+	if !windowsRelayCapacityCurrentWitnessMatches(expected, refreshed, nil, now) {
+		t.Fatal("same fresh signed F was rejected after ordinary observation refresh")
+	}
+	changed := *refreshed
+	changed.f.revision = "8"
+	if windowsRelayCapacityCurrentWitnessMatches(expected, &changed, nil, now) ||
+		windowsRelayCapacityCurrentWitnessMatches(expected, original, nil, now.Add(6*time.Second)) ||
+		windowsRelayCapacityCurrentWitnessMatches(expected, nil, nil, now) {
+		t.Fatal("changed, stale or absent signed F was accepted")
+	}
+	policy := &windowsRelayCapacityPolicySnapshot{seenAt: now.Add(-500 * time.Millisecond), f: f, policyDigest: strings.Repeat("c", 64)}
+	expected.policy = policy
+	updated := &windowsRelayCapacityPolicySnapshot{seenAt: now.Add(-200 * time.Millisecond), f: f, policyDigest: policy.policyDigest}
+	if !windowsRelayCapacityCurrentWitnessMatches(expected, refreshed, updated, now) {
+		t.Fatal("same fresh signed policy was rejected after ordinary refresh")
+	}
+	updated.policyDigest = strings.Repeat("d", 64)
+	if windowsRelayCapacityCurrentWitnessMatches(expected, refreshed, updated, now) ||
+		windowsRelayCapacityCurrentWitnessMatches(expected, refreshed, nil, now) {
+		t.Fatal("changed or absent policy proof was accepted")
+	}
+}
+
 func TestWindowsRelayCapacityOperatorPipePinsResidentAndAction(t *testing.T) {
 	user, err := windows.GetCurrentProcessToken().GetTokenUser()
 	if err != nil {

@@ -35,6 +35,26 @@ type windowsRelayCapacityOperatorResult struct {
 	IntentDigest         string `json:"intentDigest"`
 }
 
+// The ordinary Server may publish another authenticated observation while the
+// Host flushes the operator intent. Pointer identity would reject an unchanged
+// F after that normal refresh. Accept only the same exact signed F from this
+// session with a nondecreasing observation sequence and a fresh policy proof.
+func windowsRelayCapacityCurrentWitnessMatches(expected windowsRelayFreshPinnedObservation,
+	current *windowsRelayCapacitySignedSnapshot, policy *windowsRelayCapacityPolicySnapshot, now time.Time) bool {
+	if expected.snapshot == nil || current == nil || current.sequence < expected.snapshot.sequence ||
+		current.seenAt.Before(expected.snapshot.seenAt) || current.f != expected.snapshot.f ||
+		current.f.state != "ABSENT" || now.Before(current.seenAt) || now.Sub(current.seenAt) > 5*time.Second {
+		return false
+	}
+	if expected.policy == nil {
+		return policy == nil
+	}
+	return policy != nil && policy.f == expected.policy.f && policy.f == current.f &&
+		policy.policyDigest == expected.policy.policyDigest &&
+		!policy.seenAt.Before(expected.policy.seenAt) && !policy.seenAt.After(current.seenAt) &&
+		!now.Before(policy.seenAt) && now.Sub(policy.seenAt) <= 5*time.Second
+}
+
 // Reuse a durable intent only for a new explicit operator action against the
 // same pinned runtime, artifact and F. A lost pipe reply must not mint a second
 // operation. A malformed retained record or later cutover evidence stays closed.
@@ -210,12 +230,8 @@ func (owner *windowsRelayResidentOwner) prepareCapacityNative(ctx context.Contex
 			requested.FOperation != fresh.snapshot.f.operation || requested.FDigest != fresh.snapshot.f.digest ||
 			artifact != windowsRelayInstalledArtifactDigest(current.imageSHA256) ||
 			ctx.Err() != nil || owner.life.Err() != nil || owner.communityCurrent.Load() != active ||
-			!active.live() || active.session.capacitySnapshot.Load() != fresh.snapshot ||
-			time.Since(fresh.snapshot.seenAt) < 0 || time.Since(fresh.snapshot.seenAt) > 5*time.Second {
-			return false
-		}
-		if fresh.policy != nil && (active.session.policySnapshot.Load() != fresh.policy ||
-			time.Since(fresh.policy.seenAt) < 0 || time.Since(fresh.policy.seenAt) > 5*time.Second) {
+			!active.live() || !windowsRelayCapacityCurrentWitnessMatches(fresh,
+			active.session.capacitySnapshot.Load(), active.session.policySnapshot.Load(), time.Now()) {
 			return false
 		}
 		owner.capacityPrepareStage.Store(8)
