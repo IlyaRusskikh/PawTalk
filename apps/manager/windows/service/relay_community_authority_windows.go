@@ -6,7 +6,6 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
-	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -22,25 +21,26 @@ var errWindowsRelayCommunityAuthority = errors.New("ordinary Community Relay aut
 // The session key belongs to this exact pinned SCM child and worker lifetime.
 // It is the existing authority transport secret, never the Host witness key.
 type windowsRelayCommunityAuthoritySession struct {
-	mu               sync.Mutex
-	runtimeID        string
-	binding          windowsRelayWorkerBinding
-	genesis          string
-	secret           [32]byte
-	issued           bool
-	capacityNonce    string
-	capacityIssued   time.Time
-	capacityObserved []byte // RAM only; never authorizes OPEN or reset.
-	capacitySequence uint64
-	capacitySeenAt   time.Time
-	capacityChanged  chan struct{}
-	capacitySnapshot atomic.Pointer[windowsRelayCapacitySignedSnapshot]
-	policySnapshot   atomic.Pointer[windowsRelayCapacityPolicySnapshot]
-	schemaNonce      string
-	schemaDigest     string
-	schemaIssued     time.Time
-	schemaInFlight   bool
-	exchange         func(context.Context, []byte, func() bool) ([]byte, error)
+	mu                sync.Mutex
+	runtimeID         string
+	binding           windowsRelayWorkerBinding
+	genesis           string
+	secret            [32]byte
+	issued            bool
+	capacityNonce     string
+	capacityIssued    time.Time
+	capacityObserved  []byte // RAM only; never authorizes OPEN or reset.
+	capacitySequence  uint64
+	capacitySeenAt    time.Time
+	capacityChanged   chan struct{}
+	capacitySnapshot  atomic.Pointer[windowsRelayCapacitySignedSnapshot]
+	populatedSnapshot atomic.Pointer[windowsRelayCapacityPopulatedSnapshot]
+	policySnapshot    atomic.Pointer[windowsRelayCapacityPolicySnapshot]
+	schemaNonce       string
+	schemaDigest      string
+	schemaIssued      time.Time
+	schemaInFlight    bool
+	exchange          func(context.Context, []byte, func() bool) ([]byte, error)
 }
 
 const windowsRelayCapacityObservationDomain = "pawtalk/windows/ordinary-capacity-observation/v1\x00"
@@ -130,16 +130,22 @@ func validWindowsRelayCapacityObservation(raw []byte, binding windowsRelayWorker
 			projection["schemaVersion"] != "1" || !windowsRelayLaunchHex(highWater.CommandDigest, 64) ||
 			!windowsRelayLaunchHex(projection["hostAuthorityID"], 64) || !windowsRelayLaunchHex(projection["authorityEpoch"], 64) ||
 			!windowsRelayLaunchHex(projection["policyDigest"], 64) || !windowsRelayLaunchHex(projection["capacityHeadDigest"], 64) ||
+			projection["relayID"] != binding.RelayID || projection["relayGeneration"] != binding.Generation ||
 			!validWindowsRelayCapacityDecimal(projection["capacityRevision"]) || !validWindowsRelayCapacityDecimal(highWater.CommandRevision) {
 			return false
 		}
 		commandFields, err := windowsRelayPlanJSONObject(highWater.Command)
-		if err != nil || len(commandFields) != 13 {
+		if err != nil || len(commandFields) != len(windowsRelayCapacityCommandFields) {
 			return false
 		}
 		var command map[string]string
-		if json.Unmarshal(highWater.Command, &command) != nil || command["commandRevision"] != highWater.CommandRevision ||
-			command["wireVersion"] != "1" || (command["desiredState"] != "OPEN" && command["desiredState"] != "DRAIN") {
+		var exact map[string]any
+		if json.Unmarshal(highWater.Command, &command) != nil || json.Unmarshal(highWater.Command, &exact) != nil ||
+			command["commandRevision"] != highWater.CommandRevision {
+			return false
+		}
+		canonicalCommand, err := windowsRelayCapacityCommandBytes(exact)
+		if err != nil || !bytes.Equal(canonicalCommand, highWater.Command) {
 			return false
 		}
 		for _, key := range []string{"hostAuthorityID", "authorityEpoch", "relayID", "relayGeneration", "capacityRevision", "policyDigest"} {
@@ -160,13 +166,8 @@ func validWindowsRelayCapacityObservation(raw []byte, binding windowsRelayWorker
 		if !validWindowsRelayCapacityDecimal(command["capacityRevision"]) {
 			return false
 		}
-		const domain = "pawtalk/relay-capacity/command/v1"
-		frame := binary.BigEndian.AppendUint32(nil, uint32(len(domain)))
-		frame = append(frame, domain...)
-		frame = binary.BigEndian.AppendUint32(frame, uint32(len(highWater.Command)))
-		frame = append(frame, highWater.Command...)
-		digest := sha256.Sum256(frame)
-		if highWater.CommandDigest != hex.EncodeToString(digest[:]) {
+		digest, err := windowsRelayCapacityCommandDigest(exact)
+		if err != nil || highWater.CommandDigest != digest {
 			return false
 		}
 	}
@@ -214,6 +215,7 @@ func (session *windowsRelayCommunityAuthoritySession) clear() {
 		clear(session.capacityObserved)
 		session.capacityObserved = nil
 		session.capacitySnapshot.Store(nil)
+		session.populatedSnapshot.Store(nil)
 		session.policySnapshot.Store(nil)
 		if session.capacityChanged != nil {
 			close(session.capacityChanged)
@@ -279,6 +281,7 @@ func (session *windowsRelayCommunityAuthoritySession) handle(ctx context.Context
 		clear(session.capacityObserved)
 		session.capacityObserved = nil
 		session.capacitySnapshot.Store(nil)
+		session.populatedSnapshot.Store(nil)
 		session.schemaNonce = ""
 		session.schemaDigest = ""
 		session.schemaInFlight = false
@@ -322,9 +325,12 @@ func (session *windowsRelayCommunityAuthoritySession) handle(ctx context.Context
 			}
 			session.capacitySnapshot.Store(&windowsRelayCapacitySignedSnapshot{
 				sequence: session.capacitySequence, seenAt: session.capacitySeenAt, f: observed})
+			session.populatedSnapshot.Store(nil)
 		} else {
 			session.policySnapshot.Store(nil)
 			session.capacitySnapshot.Store(nil)
+			session.populatedSnapshot.Store(windowsRelayCapacityParsePopulatedSnapshot(
+				session.capacityObserved, session.binding, session.capacitySequence, session.capacitySeenAt))
 		}
 		close(session.capacityChanged)
 		session.capacityChanged = make(chan struct{})

@@ -134,6 +134,12 @@ func TestWindowsRelayCapacityObservationValidatesSCCommandLink(t *testing.T) {
 	if validWindowsRelayCapacityObservation(build(), binding) {
 		t.Fatal("false command digest accepted")
 	}
+	delete(command, "sessionNonce")
+	command["unrecognizedField"] = strings.Repeat("7", 64)
+	c["commandDigest"] = commandDigest()
+	if validWindowsRelayCapacityObservation(build(), binding) {
+		t.Fatal("command with a substituted field accepted")
+	}
 }
 
 func TestWindowsRelayCapacityObservationMACMatchesServerVector(t *testing.T) {
