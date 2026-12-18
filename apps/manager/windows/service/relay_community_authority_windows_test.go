@@ -182,7 +182,8 @@ func TestWindowsRelayCommunityCapacityObservationChallengeIsOneUse(t *testing.T)
 	if reply, err := session.handle(t.Context(), request, func() bool { return true }); err != nil || !bytes.Contains(reply, []byte("capacity-observed")) {
 		t.Fatalf("valid observation: %q, %v", reply, err)
 	}
-	if !bytes.Equal(session.capacityObserved, observation) || forwarded != 0 {
+	if !bytes.Equal(session.capacityObserved, observation) ||
+		session.capacityObservedNonce != ticket.Nonce || forwarded != 0 {
 		t.Fatal("observation was forwarded or changed")
 	}
 	if _, err := session.handle(t.Context(), request, func() bool { return true }); err == nil {
@@ -191,6 +192,9 @@ func TestWindowsRelayCommunityCapacityObservationChallengeIsOneUse(t *testing.T)
 	newChallenge, err := session.handle(t.Context(), []byte(`{"operation":"capacity-challenge"}`), func() bool { return true })
 	if err != nil || json.Unmarshal(newChallenge, &ticket) != nil {
 		t.Fatal(err)
+	}
+	if session.capacityObservedNonce != "" {
+		t.Fatal("new challenge retained the prior proof observation")
 	}
 	frame.Nonce = ticket.Nonce
 	frame.MAC = windowsRelayCapacityObservationMAC(session.secret, ticket.Nonce, observation)

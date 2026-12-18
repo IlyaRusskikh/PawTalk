@@ -7,7 +7,7 @@ import (
 
 // GET_CAPACITY is a separate bounded exchange because the full P/H/M/C bundle
 // nearly fills the 4096-byte Host frame. This codec checks the inner content
-// only. A future caller MUST first authenticate the exact live Host transport
+// only. Callers MUST first authenticate the exact live Host transport
 // and require Host verification of F lineage, A/P/M/H and C. Parsing this
 // content never authorizes OPEN or access to the Host record MAC key.
 var errRelayCapacityProofContent = errors.New("unqualified Relay capacity proof content")

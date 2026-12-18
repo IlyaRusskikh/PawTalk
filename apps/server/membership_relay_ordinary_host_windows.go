@@ -233,8 +233,16 @@ func readRelayWindowsCapacityObservation(ctx context.Context, store *membershipS
 // observeCapacity submits a one-use Host challenge and the exact database
 // snapshot. Its receipt is diagnostic only; it cannot be used for OPEN/reset.
 func (session *relayWindowsOrdinaryAuthoritySession) observeCapacity(ctx context.Context, store *membershipStore) error {
+	_, err := session.observeCapacityNonce(ctx, store)
+	return err
+}
+
+// The nonce identifies this one fresh, signed Server snapshot to a later
+// capacity proof request on the same exact-process Host session.
+func (session *relayWindowsOrdinaryAuthoritySession) observeCapacityNonce(ctx context.Context,
+	store *membershipStore) (string, error) {
 	if session == nil || session.client == nil || session.secret == [32]byte{} || !session.binding.valid() {
-		return errRelayHostObservationDenied
+		return "", errRelayHostObservationDenied
 	}
 	challenge, err := session.client.exchangeFrame(ctx, []byte(`{"operation":"capacity-challenge"}`))
 	var ticket struct {
@@ -244,15 +252,15 @@ func (session *relayWindowsOrdinaryAuthoritySession) observeCapacity(ctx context
 	}
 	if err != nil || json.Unmarshal(challenge, &ticket) != nil || ticket.Operation != "capacity-challenge" ||
 		ticket.RuntimeID != session.client.discovery.runtimeID || !validHexID(ticket.Nonce, 64) {
-		return errRelayHostObservationDenied
+		return "", errRelayHostObservationDenied
 	}
 	canonical, _ := json.Marshal(ticket)
 	if !bytes.Equal(canonical, challenge) {
-		return errRelayHostObservationDenied
+		return "", errRelayHostObservationDenied
 	}
 	observation, err := readRelayWindowsCapacityObservation(ctx, store, session.binding)
 	if err != nil {
-		return err
+		return "", err
 	}
 	request, err := json.Marshal(struct {
 		Operation   string          `json:"operation"`
@@ -262,7 +270,7 @@ func (session *relayWindowsOrdinaryAuthoritySession) observeCapacity(ctx context
 	}{
 		"capacity-observe", ticket.Nonce, observation, relayWindowsCapacityObservationMAC(session.secret, ticket.Nonce, observation)})
 	if err != nil || len(request) > relayWindowsFrameLimit {
-		return errRelayHostObservationDenied
+		return "", errRelayHostObservationDenied
 	}
 	reply, err := session.client.exchangeFrame(ctx, request)
 	var receipt struct {
@@ -270,13 +278,13 @@ func (session *relayWindowsOrdinaryAuthoritySession) observeCapacity(ctx context
 		Nonce     string `json:"nonce"`
 	}
 	if err != nil || json.Unmarshal(reply, &receipt) != nil || receipt.Operation != "capacity-observed" || receipt.Nonce != ticket.Nonce {
-		return errRelayHostObservationDenied
+		return "", errRelayHostObservationDenied
 	}
 	canonical, _ = json.Marshal(receipt)
 	if !bytes.Equal(canonical, reply) {
-		return errRelayHostObservationDenied
+		return "", errRelayHostObservationDenied
 	}
-	return nil
+	return ticket.Nonce, nil
 }
 
 func (session *relayWindowsOrdinaryAuthoritySession) exchange(ctx context.Context, operation string, request any) (relayHostObservationResponse, error) {

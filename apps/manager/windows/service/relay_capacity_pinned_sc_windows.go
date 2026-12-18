@@ -81,6 +81,14 @@ func windowsRelayCapacityParsePopulatedSnapshot(raw []byte, binding windowsRelay
 
 func (snapshot *windowsRelayCapacityPopulatedSnapshot) matchesCommand(command map[string]any,
 	revision, digest string) bool {
+	return snapshot.matchesStoredCommand(command, revision, digest) &&
+		snapshot.f.digest == windowsRelayCapacityRecordString(command, "hostAuthorityHead")
+}
+
+// A predecessor C can reference an earlier F. This comparison establishes
+// only the exact stored S/C, not that the earlier F is an authorized ancestor.
+func (snapshot *windowsRelayCapacityPopulatedSnapshot) matchesStoredCommand(command map[string]any,
+	revision, digest string) bool {
 	if snapshot == nil || snapshot.cRevision != revision || snapshot.cDigest != digest ||
 		!windowsRelayCapacitySameCommand(snapshot.cCommand, command) {
 		return false
@@ -90,8 +98,7 @@ func (snapshot *windowsRelayCapacityPopulatedSnapshot) matchesCommand(command ma
 		snapshot.s["relayID"] == windowsRelayCapacityRecordString(command, "relayID") &&
 		snapshot.s["relayGeneration"] == windowsRelayCapacityRecordString(command, "relayGeneration") &&
 		snapshot.s["policyDigest"] == windowsRelayCapacityRecordString(command, "policyDigest") &&
-		snapshot.s["capacityRevision"] == windowsRelayCapacityRecordString(command, "capacityRevision") &&
-		snapshot.f.digest == windowsRelayCapacityRecordString(command, "hostAuthorityHead")
+		snapshot.s["capacityRevision"] == windowsRelayCapacityRecordString(command, "capacityRevision")
 }
 
 type windowsRelayFreshPopulatedObservation struct {

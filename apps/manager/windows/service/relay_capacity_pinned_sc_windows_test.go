@@ -58,7 +58,8 @@ func TestWindowsRelayCapacityPopulatedSnapshotIsPinnedAndExact(t *testing.T) {
 	historical := strings.Replace(string(raw), `"digest":"`+strings.Repeat("3", 64)+`"`,
 		`"digest":"`+strings.Repeat("f", 64)+`"`, 1)
 	historicalSnapshot := windowsRelayCapacityParsePopulatedSnapshot([]byte(historical), binding, 5, seenAt)
-	if historicalSnapshot == nil || historicalSnapshot.matchesCommand(command, "1", digest) {
+	if historicalSnapshot == nil || historicalSnapshot.matchesCommand(command, "1", digest) ||
+		!historicalSnapshot.matchesStoredCommand(command, "1", digest) {
 		t.Fatal("historical C must be retained but cannot claim current F")
 	}
 	corrupt := strings.Replace(string(raw), `"capacityHeadDigest":"`+strings.Repeat("8", 64)+`"`,

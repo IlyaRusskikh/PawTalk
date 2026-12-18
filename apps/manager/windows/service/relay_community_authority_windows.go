@@ -21,26 +21,27 @@ var errWindowsRelayCommunityAuthority = errors.New("ordinary Community Relay aut
 // The session key belongs to this exact pinned SCM child and worker lifetime.
 // It is the existing authority transport secret, never the Host witness key.
 type windowsRelayCommunityAuthoritySession struct {
-	mu                sync.Mutex
-	runtimeID         string
-	binding           windowsRelayWorkerBinding
-	genesis           string
-	secret            [32]byte
-	issued            bool
-	capacityNonce     string
-	capacityIssued    time.Time
-	capacityObserved  []byte // RAM only; never authorizes OPEN or reset.
-	capacitySequence  uint64
-	capacitySeenAt    time.Time
-	capacityChanged   chan struct{}
-	capacitySnapshot  atomic.Pointer[windowsRelayCapacitySignedSnapshot]
-	populatedSnapshot atomic.Pointer[windowsRelayCapacityPopulatedSnapshot]
-	policySnapshot    atomic.Pointer[windowsRelayCapacityPolicySnapshot]
-	schemaNonce       string
-	schemaDigest      string
-	schemaIssued      time.Time
-	schemaInFlight    bool
-	exchange          func(context.Context, []byte, func() bool) ([]byte, error)
+	mu                    sync.Mutex
+	runtimeID             string
+	binding               windowsRelayWorkerBinding
+	genesis               string
+	secret                [32]byte
+	issued                bool
+	capacityNonce         string
+	capacityObservedNonce string
+	capacityIssued        time.Time
+	capacityObserved      []byte // RAM only; never authorizes OPEN or reset.
+	capacitySequence      uint64
+	capacitySeenAt        time.Time
+	capacityChanged       chan struct{}
+	capacitySnapshot      atomic.Pointer[windowsRelayCapacitySignedSnapshot]
+	populatedSnapshot     atomic.Pointer[windowsRelayCapacityPopulatedSnapshot]
+	policySnapshot        atomic.Pointer[windowsRelayCapacityPolicySnapshot]
+	schemaNonce           string
+	schemaDigest          string
+	schemaIssued          time.Time
+	schemaInFlight        bool
+	exchange              func(context.Context, []byte, func() bool) ([]byte, error)
 }
 
 const windowsRelayCapacityObservationDomain = "pawtalk/windows/ordinary-capacity-observation/v1\x00"
@@ -221,6 +222,7 @@ func (session *windowsRelayCommunityAuthoritySession) clear() {
 			session.capacityChanged = nil
 		}
 		session.capacityNonce = ""
+		session.capacityObservedNonce = ""
 		session.schemaNonce = ""
 		session.schemaDigest = ""
 		session.schemaInFlight = false
@@ -276,6 +278,7 @@ func (session *windowsRelayCommunityAuthoritySession) handle(ctx context.Context
 			return nil, errWindowsRelayCommunityAuthority
 		}
 		session.capacityNonce = hex.EncodeToString(nonce[:])
+		session.capacityObservedNonce = ""
 		session.capacityIssued = time.Now()
 		clear(session.capacityObserved)
 		session.capacityObserved = nil
@@ -313,6 +316,7 @@ func (session *windowsRelayCommunityAuthoritySession) handle(ctx context.Context
 			return nil, errWindowsRelayCommunityAuthority
 		}
 		session.capacityObserved = bytes.Clone(frame.Observation)
+		session.capacityObservedNonce = frame.Nonce
 		session.capacitySequence++
 		session.capacitySeenAt = time.Now()
 		observed, valid := windowsRelaySchemaObservationFromRaw(session.capacityObserved)
