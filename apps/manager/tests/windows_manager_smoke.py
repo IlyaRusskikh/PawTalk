@@ -426,7 +426,25 @@ def native_capacity_cutover_qa(controller, archive_sha):
             empty = table is not None and connection.execute('SELECT COUNT(*) FROM relay_capacity_projection').fetchone() == (0,)
         if empty and confirmed.is_file():
             break
-        assert time.monotonic() < deadline, 'Server did not create an empty capacity schema'
+        if time.monotonic() >= deadline:
+            observed = subprocess.run(command+['relay-capacity-cutover-status', str(root)],
+                                      capture_output=True, timeout=20)
+            state = json.loads(observed.stdout) if observed.returncode == 0 else {}
+            server_log = root/'var/log/pawtalk/server.log'
+            recent = server_log.read_text(encoding='utf-8', errors='replace')[-65536:] if server_log.is_file() else ''
+            events = {
+                'authority_verified': recent.count('DM Relay Host authority verified'),
+                'schema_confirmed': recent.count('DM Relay capacity schema confirmed by Host'),
+                'schema_stopped': recent.count('DM Relay Host schema transition stopped'),
+                'pending': list(dict.fromkeys(re.findall(
+                    r'DM Relay Host observation pending: (CAPACITY_[A-Z_]+)', recent)))[-8:],
+                'schema_failure_stages': list(dict.fromkeys(re.findall(
+                    r'DM Relay Host schema transition stopped at (CUTOVER_QUIESCE|SCHEMA_PREPARE|SCHEMA_COMMIT|SCHEMA_CONFIRM);',
+                    recent)))[-3:],
+            }
+            raise AssertionError('Server did not create an empty capacity schema: '
+                                 f'table={table is not None}, empty={empty}, confirmed={confirmed.is_file()}, '
+                                 f'host={state!r}, server_events={events!r}')
         time.sleep(1)
     assert community_status('/api/config') == 200
     assert_relay_closed()

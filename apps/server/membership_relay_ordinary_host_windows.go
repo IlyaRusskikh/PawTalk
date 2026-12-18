@@ -327,6 +327,7 @@ func startWindowsOrdinaryRelayAuthorityObservation(ctx context.Context, store *m
 			session, err := openRelayWindowsOrdinaryAuthoritySession(checkCtx, root)
 			verified := false
 			transitionStarted := false
+			schemaStage := "WAIT_CAPACITY"
 			pending := "CAPACITY_BOOTSTRAP_UNVERIFIED"
 			if err == nil {
 				var protocol3 bool
@@ -354,6 +355,7 @@ func startWindowsOrdinaryRelayAuthorityObservation(ctx context.Context, store *m
 						}
 						if cutover != nil {
 							transitionStarted = true
+							schemaStage = "CUTOVER_QUIESCE"
 							if !relayWindowsCapacityQuiesceDispatchReady {
 								err = errRelayHostObservationDenied
 								break
@@ -397,14 +399,17 @@ func startWindowsOrdinaryRelayAuthorityObservation(ctx context.Context, store *m
 							continue
 						}
 						transitionStarted = true
+						schemaStage = "SCHEMA_PREPARE"
 						permit, prepareErr := session.prepareCapacitySchema(checkCtx, store, operationID)
 						if prepareErr != nil {
 							err = prepareErr
 							break
 						}
+						schemaStage = "SCHEMA_COMMIT"
 						if err = store.consumeRelayWindowsCapacitySchemaPermit(checkCtx, permit); err != nil {
 							break
 						}
+						schemaStage = "SCHEMA_CONFIRM"
 						if err = session.confirmCapacitySchema(checkCtx, store, permit); err != nil {
 							break
 						}
@@ -418,7 +423,8 @@ func startWindowsOrdinaryRelayAuthorityObservation(ctx context.Context, store *m
 				return
 			}
 			if checkCtx.Err() == nil && verified && transitionStarted {
-				log.Print("DM Relay Host schema transition stopped; Relay remains closed: ", err)
+				log.Print("DM Relay Host schema transition stopped at ", schemaStage,
+					"; Relay remains closed: ", err)
 				return
 			}
 			// The Host may retire an idle pinned session after spending the
