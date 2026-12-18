@@ -17,6 +17,12 @@ func TestWindowsOrdinaryCapacityObservationReadsOneSnapshotWithoutGenesis(t *tes
 	binding := relayHostBinding{Project: "pawtalk-123456789abc", RelayID: fixture.scope.RelayID,
 		Generation: fixture.scope.GenerationID, RuntimeID: strings.Repeat("9", 32)}
 	store := fixture.runtime.store
+	if relayWindowsResourcesSchemaEmpty(t.Context(), store, binding) {
+		t.Fatal("resource offer accepted before schema confirmation")
+	}
+	if pinned, err := relayWindowsCapacityBudgetsPinned(t.Context(), store, binding); err != nil || pinned {
+		t.Fatalf("uninitialized broker budgets were treated as pinned: %v, %v", pinned, err)
+	}
 	initial, err := readRelayWindowsCapacityObservation(t.Context(), store, binding)
 	if err != nil {
 		t.Fatal(err)
@@ -38,6 +44,9 @@ func TestWindowsOrdinaryCapacityObservationReadsOneSnapshotWithoutGenesis(t *tes
 	}
 	if err := store.createRelayCapacityProjectionTable(t.Context()); err != nil {
 		t.Fatal(err)
+	}
+	if !relayWindowsResourcesSchemaEmpty(t.Context(), store, binding) {
+		t.Fatal("confirmed empty schema was not eligible for closed resource transfer")
 	}
 	raw, err := readRelayWindowsCapacityObservation(t.Context(), store, binding)
 	if err != nil {
@@ -76,6 +85,9 @@ func TestWindowsOrdinaryCapacityObservationReadsOneSnapshotWithoutGenesis(t *tes
 		projectionRaw, commandRaw, commandDigest); err != nil {
 		t.Fatal(err)
 	}
+	if relayWindowsResourcesSchemaEmpty(t.Context(), store, binding) {
+		t.Fatal("populated policy was treated as first-resource bootstrap")
+	}
 	raw, err = readRelayWindowsCapacityObservation(t.Context(), store, binding)
 	if err != nil {
 		t.Fatal(err)
@@ -99,6 +111,9 @@ func TestWindowsOrdinaryCapacityObservationReadsOneSnapshotWithoutGenesis(t *tes
 	if _, err := readRelayWindowsCapacityProofObservation(t.Context(), store, binding); err == nil {
 		t.Fatal("OPEN proof observed a partial broker budget")
 	}
+	if _, err := relayWindowsCapacityBudgetsPinned(t.Context(), store, binding); err == nil {
+		t.Fatal("partial broker budget did not stop automatic v3 observation")
+	}
 	if _, err := store.db.ExecContext(t.Context(), `DELETE FROM relay_device_mailbox_broker_budget
 		WHERE relay_id=? AND generation_id=?`, fixture.scope.RelayID, fixture.scope.GenerationID); err != nil {
 		t.Fatal(err)
@@ -115,6 +130,9 @@ func TestWindowsOrdinaryCapacityObservationReadsOneSnapshotWithoutGenesis(t *tes
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+	if pinned, err := relayWindowsCapacityBudgetsPinned(t.Context(), store, binding); err != nil || !pinned {
+		t.Fatalf("qualified broker budgets did not select v3 observation: %v, %v", pinned, err)
 	}
 	budgetTx, err := store.db.BeginTx(t.Context(), &sql.TxOptions{ReadOnly: true})
 	if err != nil {

@@ -158,6 +158,11 @@ func serveWindowsRelayCommunityHostSession(ctx context.Context, owner *windowsRe
 			return errWindowsRelayCommunityCommandsUnavailable
 		}
 		return discovery.serve(ctx, func(call context.Context, request []byte, live func() bool) ([]byte, error) {
+			if bytes.Contains(request, []byte(`"operation":"capacity-resources"`)) ||
+				bytes.Contains(request, []byte(`"operation":"capacity-resources-claim"`)) {
+				return owner.handleWindowsRelayNativeResources(call, session, request, live,
+					user.User.Sid, windowsRelayInstalledArtifactDigest(plan.imageSHA256))
+			}
 			return handleWindowsRelayNativeCommunityCall(call, session, request, live, owner.root,
 				user.User.Sid, windowsRelayInstalledArtifactDigest(plan.imageSHA256))
 		})

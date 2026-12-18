@@ -127,7 +127,11 @@ func stageWindowsRelayCapacitySelectedPlan(lease *windowsRelayHostOperationLease
 	if err != nil || !current.User.Sid.Equals(owner) {
 		return errWindowsRelayCapacitySelectedPlan
 	}
-	if _, err := decodeWindowsRelayCapacitySelectedPlan(raw, relayID, generation); err != nil {
+	selected, err := decodeWindowsRelayCapacitySelectedPlan(raw, relayID, generation)
+	if err != nil {
+		return errors.Join(errWindowsRelayCapacitySelectedPlan, err)
+	}
+	if _, err := windowsRelayResourcesCheckpointLimits(selected); err != nil {
 		return errors.Join(errWindowsRelayCapacitySelectedPlan, err)
 	}
 	state, _, err := policy.storageState()

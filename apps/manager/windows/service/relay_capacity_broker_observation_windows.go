@@ -7,8 +7,8 @@ import (
 	"strings"
 )
 
-// V3 is restricted to the OPEN proof path. All physical budget fields must
-// be present before Host compares their digest with its protected operator plan.
+// V3 carries pinned physical budgets for first policy qualification and later
+// OPEN proofs. Host compares every field with its protected operator plan.
 func validWindowsRelayCapacityBrokerBudgets(raw []byte) bool {
 	fields, err := windowsRelayPlanJSONObject(raw)
 	if err != nil || len(fields) != 3 || string(fields["state"]) != `"PINNED"` {

@@ -32,7 +32,10 @@ type windowsRelaySchemaObservation struct {
 
 func windowsRelaySchemaObservationFromRaw(raw []byte) (windowsRelaySchemaObservation, bool) {
 	fields, err := windowsRelayPlanJSONObject(raw)
-	if err != nil || len(fields) != 5 || string(fields["wireVersion"]) != `"2"` ||
+	version := string(fields["wireVersion"])
+	if err != nil || (version != `"2"` && version != `"3"`) ||
+		(version == `"2"` && len(fields) != 5) ||
+		(version == `"3"` && (len(fields) != 6 || !validWindowsRelayCapacityBrokerBudgets(fields["brokerBudgets"]))) ||
 		!bytes.Equal(fields["s"], []byte("null")) || !bytes.Equal(fields["c"], []byte("null")) {
 		return windowsRelaySchemaObservation{}, false
 	}

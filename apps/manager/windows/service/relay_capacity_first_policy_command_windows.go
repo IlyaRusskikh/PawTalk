@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/rand"
@@ -39,6 +40,24 @@ func parseWindowsRelayCapacityFirstPolicyCommand(raw string) (windowsRelayCapaci
 	return command, err == nil && string(canonical) == raw
 }
 
+func windowsRelayCapacityEmptyWitnessMatches(expected windowsRelayFreshPinnedObservation,
+	current *windowsRelayCapacitySignedSnapshot, policy *windowsRelayCapacityPolicySnapshot) bool {
+	now := time.Now()
+	if expected.snapshot == nil || current == nil ||
+		current.sequence < expected.snapshot.sequence || current.seenAt.Before(expected.snapshot.seenAt) ||
+		current.f != expected.snapshot.f || current.f.state != "EMPTY" ||
+		now.Before(current.seenAt) || now.Sub(current.seenAt) > 5*time.Second {
+		return false
+	}
+	if expected.policy == nil {
+		return policy == nil
+	}
+	return policy != nil && policy.f == expected.policy.f && policy.f == current.f &&
+		policy.policyDigest == expected.policy.policyDigest &&
+		!policy.seenAt.Before(expected.policy.seenAt) && !policy.seenAt.After(current.seenAt) &&
+		!now.Before(policy.seenAt) && now.Sub(policy.seenAt) <= 5*time.Second
+}
+
 // An elevated operator action has two durable phases. The first call writes
 // DRAIN_INTENT and returns while the pinned Server drains asynchronously. A
 // subsequent exact call observes its authenticated DRAINED receipt, commits
@@ -63,8 +82,8 @@ func (owner *windowsRelayResidentOwner) commitFirstCapacityPolicyNative(ctx cont
 	}
 	current.binding.RuntimeID = active.plan.binding.RuntimeID
 	// Never wait for Server IPC while the Host operation lock is held.
-	fresh, err := owner.awaitFreshPinnedCapacityObservationState(ctx, current.binding, true, "ABSENT")
-	if err != nil || fresh.active != active || fresh.snapshot == nil || fresh.policy != nil {
+	fresh, err := owner.awaitFreshPinnedCapacityObservationState(ctx, current.binding, true, "EMPTY")
+	if err != nil || fresh.active != active || fresh.snapshot == nil {
 		return nil, errWindowsRelayCapacityFirstPolicy
 	}
 	user, err := windows.GetCurrentProcessToken().GetTokenUser()
@@ -78,8 +97,8 @@ func (owner *windowsRelayResidentOwner) commitFirstCapacityPolicyNative(ctx cont
 	defer lease.close()
 	if !authorizedOperator() || ctx.Err() != nil || owner.life.Err() != nil ||
 		owner.communityCurrent.Load() != active || !active.live() ||
-		!windowsRelayCapacityCurrentWitnessMatches(fresh, active.session.capacitySnapshot.Load(),
-			active.session.policySnapshot.Load(), time.Now()) {
+		!windowsRelayCapacityEmptyWitnessMatches(fresh, active.session.capacitySnapshot.Load(),
+			active.session.policySnapshot.Load()) {
 		return nil, errWindowsRelayCapacityFirstPolicy
 	}
 	runtime := active.session.runtimeID
@@ -96,6 +115,47 @@ func (owner *windowsRelayResidentOwner) commitFirstCapacityPolicyNative(ctx cont
 	selected, err := readWindowsRelayCapacitySelectedPlan(lease.control, user.User.Sid,
 		command.RelayID, command.Generation)
 	if err != nil {
+		return nil, errWindowsRelayCapacityFirstPolicy
+	}
+	// Resource delivery precedes the first P. The Server must have used those
+	// scoped handles to pin exactly the selected physical broker budgets, and
+	// reported them in a newly authenticated v3 observation while still closed.
+	active.session.mu.Lock()
+	observedRaw := bytes.Clone(active.session.capacityObserved)
+	observedSequence := active.session.capacitySequence
+	active.session.mu.Unlock()
+	var observed struct {
+		WireVersion   string          `json:"wireVersion"`
+		BrokerBudgets json.RawMessage `json:"brokerBudgets"`
+	}
+	selectedBudgets, budgetErr := json.Marshal(selected["brokerBudgets"])
+	if observedSequence != fresh.snapshot.sequence ||
+		json.Unmarshal(observedRaw, &observed) != nil || observed.WireVersion != "3" ||
+		budgetErr != nil || !bytes.Equal(observed.BrokerBudgets, selectedBudgets) ||
+		!validWindowsRelayCapacityBrokerBudgets(observed.BrokerBudgets) {
+		return nil, errWindowsRelayCapacityFirstPolicy
+	}
+	active.session.mu.Lock()
+	resourceSecret := active.session.secret
+	resourceRuntime := active.session.runtimeID
+	active.session.mu.Unlock()
+	defer clear(resourceSecret[:])
+	if resourceSecret == [32]byte{} || active.process == nil || active.process.serverPID == 0 {
+		return nil, errWindowsRelayCapacityFirstPolicy
+	}
+	resourceMAC := hmac.New(sha256.New, resourceSecret[:])
+	_, _ = resourceMAC.Write([]byte(windowsRelayCapacityPlanSessionDomain))
+	_, _ = resourceMAC.Write([]byte(resourceRuntime))
+	resourceSessionNonce := hex.EncodeToString(resourceMAC.Sum(nil))
+	resourcePlan := map[string]any{"schemaVersion": "2", "binding": map[string]any{
+		"relayID": command.RelayID, "relayGeneration": command.Generation,
+		"runtimeInstanceID": resourceRuntime, "sessionNonce": resourceSessionNonce},
+		"limits": selected["limits"], "operatorPlan": selected["operatorPlan"],
+		"brokerBudgets": selected["brokerBudgets"]}
+	resourcePlanDigest, digestErr := windowsRelayResourcesPlanDigest(resourcePlan)
+	if digestErr != nil || !windowsRelayResourcesClaimedForProcess(lease, user.User.Sid,
+		resourceRuntime, active.plan.binding, active.plan.stateBinding,
+		resourceSessionNonce, resourcePlanDigest, fresh.snapshot.f, active.process.serverPID) {
 		return nil, errWindowsRelayCapacityFirstPolicy
 	}
 	policy, err := openWindowsRelayCapacityPolicyJournal(lease.control, user.User.Sid)
@@ -156,8 +216,8 @@ func (owner *windowsRelayResidentOwner) commitFirstCapacityPolicyNative(ctx cont
 		active.session.mu.Unlock()
 		return matched && owner.communityCurrent.Load() == active && active.live() &&
 			ctx.Err() == nil && owner.life.Err() == nil &&
-			windowsRelayCapacityCurrentWitnessMatches(fresh, active.session.capacitySnapshot.Load(),
-				active.session.policySnapshot.Load(), time.Now())
+			windowsRelayCapacityEmptyWitnessMatches(fresh, active.session.capacitySnapshot.Load(),
+				active.session.policySnapshot.Load())
 	}
 	var planned map[string]any
 	if len(records) == 0 {

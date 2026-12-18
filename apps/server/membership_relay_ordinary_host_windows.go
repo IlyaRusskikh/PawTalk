@@ -268,8 +268,44 @@ func readRelayWindowsCapacityObservationMode(ctx context.Context, store *members
 // observeCapacity submits a one-use Host challenge and the exact database
 // snapshot. Its receipt is diagnostic only; it cannot be used for OPEN/reset.
 func (session *relayWindowsOrdinaryAuthoritySession) observeCapacity(ctx context.Context, store *membershipStore) error {
-	_, err := session.observeCapacityNonce(ctx, store)
+	if session == nil {
+		return errRelayHostObservationDenied
+	}
+	pinned, err := relayWindowsCapacityBudgetsPinned(ctx, store, session.binding)
+	if err != nil {
+		return err
+	}
+	_, err = session.observeCapacityNonceMode(ctx, store, pinned)
 	return err
+}
+
+func relayWindowsCapacityBudgetsPinned(ctx context.Context, store *membershipStore,
+	binding relayHostBinding) (bool, error) {
+	if ctx == nil || ctx.Err() != nil || store == nil || store.db == nil || !binding.valid() {
+		return false, errRelayHostObservationDenied
+	}
+	tx, err := store.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return false, errRelayHostObservationDenied
+	}
+	defer tx.Rollback()
+	deviceTable, deviceErr := relayResetTableExists(ctx, tx, "relay_device_mailbox_broker_budget")
+	firstTable, firstErr := relayResetTableExists(ctx, tx, "relay_first_contact_broker_budget")
+	if deviceErr != nil || firstErr != nil || deviceTable != firstTable {
+		return false, errRelayHostObservationDenied
+	}
+	if !deviceTable {
+		if tx.Commit() != nil {
+			return false, errRelayHostObservationDenied
+		}
+		return false, nil
+	}
+	budgets, err := readRelayCapacityBrokerBudgetObservation(ctx, tx,
+		relaypolicy.FriendCodeScope{RelayID: binding.RelayID, GenerationID: binding.Generation})
+	if err != nil || tx.Commit() != nil {
+		return false, errRelayHostObservationDenied
+	}
+	return relayCapacityString(budgets, "state") == "PINNED", nil
 }
 
 // The nonce identifies this one fresh, signed Server snapshot to a later
@@ -380,9 +416,14 @@ func startWindowsOrdinaryRelayAuthorityObservation(ctx context.Context, store *m
 			session, err := openRelayWindowsOrdinaryAuthoritySession(checkCtx, root)
 			verified := false
 			transitionStarted := false
+			claimedResources := false
 			schemaStage := "WAIT_CAPACITY"
 			pending := "CAPACITY_BOOTSTRAP_UNVERIFIED"
 			if err == nil {
+				var resources relayWindowsTransferredResources
+				var selected *relayCapacityLaunchPlan
+				var stateBinding string
+				budgetPinned := false
 				var protocol3 bool
 				pending = "CAPACITY_GENESIS_UNVERIFIED"
 				err = session.initializeGenesis(checkCtx, store)
@@ -401,6 +442,42 @@ func startWindowsOrdinaryRelayAuthorityObservation(ctx context.Context, store *m
 					// first schema transition starts with a new F+ABSENT observe
 					// and separate Host PREPARE/CONFIRM challenges. No startup DDL.
 					for checkCtx.Err() == nil {
+						if selected == nil {
+							candidate, planErr := session.readCapacityLaunchPlan(checkCtx)
+							if planErr == nil {
+								selected = candidate
+								budgetPinned, err = relayWindowsCapacityBudgetsPinned(checkCtx, store, session.binding)
+								if err != nil {
+									schemaStage = "BROKER_BUDGET_UNVERIFIED"
+									break
+								}
+								if budgetPinned {
+									// A later process can report its pinned F/S/C to Host,
+									// but cannot reuse the first-generation resource offer.
+									// Restart owner recovery remains a separate gate.
+									log.Print("DM Relay broker budgets already pinned; managed owner recovery remains closed.")
+								} else {
+									resources, stateBinding, err = session.claimCapacityResources(checkCtx,
+										store, selected, root, roomDir)
+									if err != nil {
+										transitionStarted = true
+										schemaStage = "RESOURCE_CLAIM"
+										break
+									}
+									claimedResources = true
+								}
+							}
+						}
+						if claimedResources && !budgetPinned {
+							if bootstrapWindowsSelectedBrokerBudgets(checkCtx, store, session, selected,
+								resources, stateBinding, root, roomDir) == nil {
+								budgetPinned = true
+								log.Print("DM Relay broker budgets pinned under the exact Host plan; Relay remains closed pending owner qualification.")
+								if err = session.observeCapacity(checkCtx, store); err != nil {
+									break
+								}
+							}
+						}
 						operationID, cutover, waitErr := session.waitCapacityAction(checkCtx)
 						if waitErr != nil {
 							err = waitErr
@@ -476,12 +553,13 @@ func startWindowsOrdinaryRelayAuthorityObservation(ctx context.Context, store *m
 						continue
 					}
 				}
+				resources.close()
 				session.close()
 			}
 			if err == nil {
 				return
 			}
-			if checkCtx.Err() == nil && verified && transitionStarted {
+			if checkCtx.Err() == nil && verified && (transitionStarted || claimedResources) {
 				log.Print("DM Relay Host schema transition stopped at ", schemaStage,
 					"; Relay remains closed: ", err)
 				return

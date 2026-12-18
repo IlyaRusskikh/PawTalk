@@ -101,10 +101,14 @@ var relayWindowsGetNamedPipeHandleState = windows.NewLazySystemDLL("kernel32.dll
 
 func windowsRelayCheckpointPipeMatches(pipe, manager windows.Handle, owner *windows.SID) bool {
 	processID, err := windows.GetProcessId(manager)
+	return err == nil && windowsRelayCheckpointPipeMatchesPID(pipe, processID, owner)
+}
+
+func windowsRelayCheckpointPipeMatchesPID(pipe windows.Handle, processID uint32, owner *windows.SID) bool {
 	kind, kindErr := windows.GetFileType(pipe)
 	var serverID, pipeFlags uint32
 	const serverEnd, messageType = 1, 4
-	if err != nil || kindErr != nil || kind != windows.FILE_TYPE_PIPE ||
+	if processID <= 1 || owner == nil || !owner.IsValid() || kindErr != nil || kind != windows.FILE_TYPE_PIPE ||
 		windows.GetNamedPipeServerProcessId(pipe, &serverID) != nil || serverID != processID ||
 		windows.GetNamedPipeInfo(pipe, &pipeFlags, nil, nil, nil) != nil || pipeFlags&(serverEnd|messageType) != 0 {
 		return false

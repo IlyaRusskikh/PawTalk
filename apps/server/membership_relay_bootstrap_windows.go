@@ -137,6 +137,14 @@ func takeWindowsRelayPayload(payload windows.Handle, owner *windows.SID) bool {
 	if payload == 0 || payload == windows.InvalidHandle || !relayWindowsHandleInherited(payload) {
 		return false
 	}
+	return windowsRelayPayloadSecurity(payload, owner) &&
+		windows.SetHandleInformation(payload, windows.HANDLE_FLAG_INHERIT, 0) == nil
+}
+
+func windowsRelayPayloadSecurity(payload windows.Handle, owner *windows.SID) bool {
+	if payload == 0 || payload == windows.InvalidHandle || owner == nil || !owner.IsValid() {
+		return false
+	}
 	var info windows.ByHandleFileInformation
 	if err := windows.GetFileInformationByHandle(payload, &info); err != nil ||
 		info.FileAttributes&(windows.FILE_ATTRIBUTE_DIRECTORY|windows.FILE_ATTRIBUTE_REPARSE_POINT) != windows.FILE_ATTRIBUTE_DIRECTORY {
@@ -158,5 +166,5 @@ func takeWindowsRelayPayload(payload windows.Handle, owner *windows.SID) bool {
 		granted != relayWindowsPayloadAccess {
 		return false
 	}
-	return windows.SetHandleInformation(payload, windows.HANDLE_FLAG_INHERIT, 0) == nil
+	return true
 }
