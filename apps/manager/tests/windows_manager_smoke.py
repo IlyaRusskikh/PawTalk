@@ -368,7 +368,17 @@ def native_capacity_cutover_qa(controller, archive_sha):
         if reason == 'COMMUNITY_RUNNING_RELAY_QUARANTINED' and state.get('nativePinned') is True:
             break
         assert reason not in ('RELAY_OLD_SERVER_STOP_UNVERIFIED', 'COMMUNITY_RESTART_UNVERIFIED'), reason
-        assert time.monotonic() < deadline, f'Installed native Community pin did not become ready: {reason}'
+        if time.monotonic() >= deadline:
+            server_log = root/'var/log/pawtalk/server.log'
+            recent = server_log.read_text(encoding='utf-8', errors='replace')[-65536:] if server_log.is_file() else ''
+            host_events = {'verified': recent.count('DM Relay Host authority verified'),
+                           'pending': list(dict.fromkeys(re.findall(
+                               r'DM Relay Host observation pending: (CAPACITY_[A-Z_]+)', recent)))[-8:]}
+            control_root = root/'var/lib/pawtalk-manager'
+            artifacts = {name: (control_root/name).exists() for name in (
+                'relay-host-authority-cutover-v1.json', 'relay-floor-lineage.journal', 'relay-host-authority')}
+            raise AssertionError(f'Installed native Community pin did not become ready: '
+                                 f'state={state!r}, host_events={host_events!r}, artifacts={artifacts!r}')
         time.sleep(2)
 
     new_pid = service_pid()

@@ -147,18 +147,30 @@ func (owner *windowsRelayResidentOwner) capacityCutoverObservation(ctx context.C
 	} else if status == "COMMUNITY_RUNNING_RELAY_QUARANTINED" {
 		lastFailure = windowsRelayCapacityContinueReason(owner.capacityContinueFailed.Load())
 	}
-	nativePinned := false
+	nativeProcessPinned := false
+	nativeBootstrapIssued := false
+	var nativeActive *windowsRelayPinnedCommunitySession
 	if active := owner.communityCurrent.Load(); active != nil && active.plan.native &&
 		active.session != nil && active.live() {
+		nativeActive = active
+		nativeProcessPinned = true
 		active.session.mu.Lock()
-		issued := active.session.issued
+		nativeBootstrapIssued = active.session.issued
 		active.session.mu.Unlock()
-		nativePinned = issued && owner.communityCurrent.Load() == active && active.live()
+	}
+	nativePinned := nativeProcessPinned && nativeBootstrapIssued &&
+		owner.communityCurrent.Load() == nativeActive && nativeActive.live()
+	pinStage := owner.communityPinLastFailed.Load()
+	if pinStage == 0 {
+		pinStage = owner.communityPinStage.Load()
 	}
 	body, _ := json.Marshal(struct {
-		Reason       string `json:"reason"`
-		LastFailure  string `json:"lastFailure,omitempty"`
-		NativePinned bool   `json:"nativePinned"`
-	}{status, lastFailure, nativePinned})
+		Reason                string `json:"reason"`
+		LastFailure           string `json:"lastFailure,omitempty"`
+		NativeProcessPinned   bool   `json:"nativeProcessPinned"`
+		NativeBootstrapIssued bool   `json:"nativeBootstrapIssued"`
+		NativePinned          bool   `json:"nativePinned"`
+		PinStage              uint32 `json:"pinStage"`
+	}{status, lastFailure, nativeProcessPinned, nativeBootstrapIssued, nativePinned, pinStage})
 	return body
 }
