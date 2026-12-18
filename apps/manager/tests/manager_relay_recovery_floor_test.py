@@ -522,6 +522,11 @@ class RecoveryFloorTests(unittest.TestCase):
             legacy_observation = inspect(dict(request, schema=relay_host_worker._OBSERVATION_PLAN_SCHEMA))
             self.assertEqual(legacy_observation['authorityMode'], 'legacy')
             self.assertEqual(legacy_observation['floorSHA256'], hashlib.sha256(self.floor.read_bytes()).hexdigest())
+            config.write_config(manager.etc/'config.env', {'PAWTALK_PUBLIC_IP': '127.0.0.1'})
+            runtime_plan = inspect(dict(request, schema=relay_host_worker._RUNTIME_PLAN_SCHEMA))
+            self.assertEqual(runtime_plan['configSHA256'], hashlib.sha256((manager.etc/'config.env').read_bytes()).hexdigest())
+            self.assertEqual((runtime_plan['publicIP'], runtime_plan['port'], runtime_plan['chatMaxMB'], runtime_plan['updateProxy']),
+                             ('127.0.0.1', '18443', '128', 'true'))
             native_marker = self.control / recovery.RELAY_HOST_CUTOVER_FILE
             native_marker.write_text('pending native cutover', encoding='utf-8')
             with self.assertRaisesRegex(ValueError, 'requires observation plan v2'):
@@ -530,6 +535,9 @@ class RecoveryFloorTests(unittest.TestCase):
             self.assertEqual(observation['authorityMode'], 'native')
             self.assertEqual(observation['floorSHA256'], hashlib.sha256(self.floor.read_bytes()).hexdigest())
             self.assertEqual(observation['relayId'], relay_id)
+            native_runtime = inspect(dict(request, schema=relay_host_worker._RUNTIME_PLAN_SCHEMA))
+            self.assertEqual(native_runtime['authorityMode'], 'native')
+            self.assertEqual(native_runtime['configSHA256'], runtime_plan['configSHA256'])
             native_marker.unlink()
             with self.assertRaisesRegex(ValueError, 'request frame'):
                 inspect(suffix=b'extra')

@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"os"
 	"path/filepath"
@@ -10,6 +12,30 @@ import (
 
 	"golang.org/x/sys/windows"
 )
+
+func TestWindowsRelayInstalledLaunchPinsExactConfig(t *testing.T) {
+	owner, access := fixtureWindowsRelayInstalledStart(t, true, true)
+	plan, err := access.inspect(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	config := []byte("PAWTALK_PUBLIC_IP=127.0.0.1\nPAWTALK_PORT=18443\nPAWTALK_CHAT_MAX_MB=128\nPAWTALK_UPDATE_PROXY=true\n")
+	path := filepath.Join(owner.root, "etc", "config.env")
+	fixtureWindowsRelayPlanWrite(t, path, config)
+	digest := sha256.Sum256(config)
+	plan.configSHA256, plan.publicIP, plan.port, plan.chatMaxMB, plan.updateProxy =
+		hex.EncodeToString(digest[:]), "127.0.0.1", "18443", "128", "true"
+	pins, err := pinWindowsRelayInstalledStart(plan, access.readOnly, access.volumeOwner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pins.close()
+	fixtureWindowsRelayPlanWrite(t, path, []byte("PAWTALK_PUBLIC_IP=127.0.0.2\n"))
+	if pins, err = pinWindowsRelayInstalledStart(plan, access.readOnly, access.volumeOwner); err == nil {
+		pins.close()
+		t.Fatal("changed installed config accepted")
+	}
+}
 
 func fixtureWindowsRelayInstalledStart(t *testing.T, complete, marker bool, serverImage ...[]byte) (*windowsRelayResidentOwner, windowsRelayInstalledStartAccess) {
 	t.Helper()

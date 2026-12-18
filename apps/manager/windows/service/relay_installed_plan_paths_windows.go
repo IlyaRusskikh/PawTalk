@@ -4,7 +4,9 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"net/netip"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"golang.org/x/sys/windows"
@@ -43,6 +45,23 @@ func qualifyWindowsRelayInstalledPlan(root string, reply windowsRelayInstalledPl
 		},
 		genesis: reply.Genesis, stateBinding: reply.InstalledSHA256, archiveSHA256: reply.ArchiveSHA256,
 		floorSHA256: reply.FloorSHA256,
+	}
+	if reply.ConfigSHA256 != "" {
+		config, err := readWindowsRelayPlanFile(filepath.Join(root, "etc", "config.env"), 4096, readOnly)
+		if err != nil {
+			return denied, err
+		}
+		digest := sha256.Sum256(config)
+		ip, ipErr := netip.ParseAddr(reply.PublicIP)
+		port, portErr := strconv.Atoi(reply.Port)
+		chat, chatErr := strconv.Atoi(reply.ChatMaxMB)
+		if hex.EncodeToString(digest[:]) != reply.ConfigSHA256 || ipErr != nil || !ip.Is4() || ip.IsUnspecified() || ip.IsMulticast() ||
+			portErr != nil || port < 1024 || port > 65532 || chatErr != nil || chat < 0 || chat > 1048576 ||
+			(reply.UpdateProxy != "true" && reply.UpdateProxy != "false") {
+			return denied, errWindowsRelayInstalledPlan
+		}
+		result.configSHA256, result.publicIP, result.port, result.chatMaxMB, result.updateProxy =
+			reply.ConfigSHA256, reply.PublicIP, reply.Port, reply.ChatMaxMB, reply.UpdateProxy
 	}
 	if err := verifyWindowsRelayPlanImage(result.serverImage, reply.ServerSHA256, &result.imageSHA256, readOnly); err != nil {
 		return denied, err

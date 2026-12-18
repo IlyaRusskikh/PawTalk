@@ -21,6 +21,7 @@ import (
 
 const windowsRelayInstalledPlanSchema = "pawtalk-windows-relay-plan-v1"
 const windowsRelayObservationPlanSchema = "pawtalk-windows-relay-plan-v2"
+const windowsRelayRuntimePlanSchema = "pawtalk-windows-relay-plan-v3"
 
 var errWindowsRelayInstalledPlan = errors.New("qualified Windows Relay installed plan was rejected")
 
@@ -53,16 +54,18 @@ type windowsRelayInstalledPlanResponse struct {
 	Project, RelayID, Generation, Genesis, Version, Volume      string
 	ArchiveSHA256, ServerSHA256, LiveKitSHA256, InstalledSHA256 string
 	AuthorityMode, FloorSHA256                                  string
+	ConfigSHA256, PublicIP, Port, ChatMaxMB, UpdateProxy        string
 }
 
 // Qualification describes a checked snapshot. A future launcher must verify
 // the current authority again before starting the protected Server writer.
 type windowsRelayQualifiedInstalledPlan struct {
-	root, serverImage, workDir, liveKitImage, dataDir string
-	imageSHA256, liveKitSHA256                        [sha256.Size]byte
-	binding                                           windowsRelayWorkerBinding
-	genesis, stateBinding, archiveSHA256, floorSHA256 string
-	native                                            bool
+	root, serverImage, workDir, liveKitImage, dataDir    string
+	imageSHA256, liveKitSHA256                           [sha256.Size]byte
+	binding                                              windowsRelayWorkerBinding
+	genesis, stateBinding, archiveSHA256, floorSHA256    string
+	configSHA256, publicIP, port, chatMaxMB, updateProxy string
+	native                                               bool
 }
 
 func (owner *windowsRelayResidentOwner) inspectInstalledPlan(ctx context.Context) (windowsRelayQualifiedInstalledPlan, error) {
@@ -88,7 +91,7 @@ func (owner *windowsRelayResidentOwner) inspectInstalledPlanWithStage(ctx contex
 	if err != nil {
 		return denied, err
 	}
-	request.Schema = windowsRelayObservationPlanSchema
+	request.Schema = windowsRelayRuntimePlanSchema
 	limit, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	deactivate := context.AfterFunc(owner.life, cancel)
@@ -315,7 +318,7 @@ func decodeWindowsRelayInstalledPlan(request windowsRelayInstalledPlanRequest, e
 		{"version", &reply.Version}, {"volume", &reply.Volume}, {"archiveSHA256", &reply.ArchiveSHA256},
 		{"serverSHA256", &reply.ServerSHA256}, {"livekitSHA256", &reply.LiveKitSHA256}, {"installedSHA256", &reply.InstalledSHA256},
 	}
-	if request.Schema == windowsRelayObservationPlanSchema {
+	if request.Schema == windowsRelayObservationPlanSchema || request.Schema == windowsRelayRuntimePlanSchema {
 		shape = append(shape, struct {
 			key string
 			to  *string
@@ -323,6 +326,28 @@ func decodeWindowsRelayInstalledPlan(request windowsRelayInstalledPlanRequest, e
 			key string
 			to  *string
 		}{"floorSHA256", &reply.FloorSHA256})
+	}
+	if request.Schema == windowsRelayRuntimePlanSchema {
+		shape = append(shape, struct {
+			key string
+			to  *string
+		}{"configSHA256", &reply.ConfigSHA256},
+			struct {
+				key string
+				to  *string
+			}{"publicIP", &reply.PublicIP},
+			struct {
+				key string
+				to  *string
+			}{"port", &reply.Port},
+			struct {
+				key string
+				to  *string
+			}{"chatMaxMB", &reply.ChatMaxMB},
+			struct {
+				key string
+				to  *string
+			}{"updateProxy", &reply.UpdateProxy})
 	}
 	if len(fields) != len(shape) {
 		return denied, errWindowsRelayInstalledPlan
@@ -332,7 +357,7 @@ func decodeWindowsRelayInstalledPlan(request windowsRelayInstalledPlanRequest, e
 			return denied, errWindowsRelayInstalledPlan
 		}
 	}
-	if (request.Schema != windowsRelayInstalledPlanSchema && request.Schema != windowsRelayObservationPlanSchema) ||
+	if (request.Schema != windowsRelayInstalledPlanSchema && request.Schema != windowsRelayObservationPlanSchema && request.Schema != windowsRelayRuntimePlanSchema) ||
 		reply.Schema != request.Schema || reply.Nonce != request.Nonce || reply.RuntimeID != request.RuntimeID ||
 		!windowsRelayLaunchHex(reply.Nonce, 32) || !windowsRelayLaunchHex(reply.RuntimeID, 32) ||
 		!filepath.IsAbs(reply.Root) || !strings.EqualFold(reply.Root, filepath.Clean(reply.Root)) ||
@@ -349,8 +374,11 @@ func decodeWindowsRelayInstalledPlan(request windowsRelayInstalledPlanRequest, e
 	if reply.Genesis != "" && !windowsRelayLaunchHex(reply.Genesis, 64) {
 		return denied, errWindowsRelayInstalledPlan
 	}
-	if request.Schema == windowsRelayObservationPlanSchema &&
+	if (request.Schema == windowsRelayObservationPlanSchema || request.Schema == windowsRelayRuntimePlanSchema) &&
 		((reply.AuthorityMode != "native" && reply.AuthorityMode != "legacy") || !windowsRelayLaunchHex(reply.FloorSHA256, 64)) {
+		return denied, errWindowsRelayInstalledPlan
+	}
+	if request.Schema == windowsRelayRuntimePlanSchema && !windowsRelayLaunchHex(reply.ConfigSHA256, 64) {
 		return denied, errWindowsRelayInstalledPlan
 	}
 	return reply, nil

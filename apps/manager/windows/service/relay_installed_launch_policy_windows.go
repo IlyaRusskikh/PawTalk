@@ -36,6 +36,11 @@ func (policy *windowsRelayInstalledLaunchPolicy) qualify(installed windowsRelayQ
 		!policy.checkpointLimits.valid() {
 		return denied, errWindowsRelayInstalledLaunchPolicyUnavailable
 	}
+	if installed.configSHA256 != "" && (policy.publicIP.String() != installed.publicIP ||
+		strconv.Itoa(policy.port) != installed.port || strconv.Itoa(policy.chatMaxMB) != installed.chatMaxMB ||
+		strconv.FormatBool(policy.updateProxy) != installed.updateProxy) {
+		return denied, errWindowsRelayInstalledLaunchPolicyUnavailable
+	}
 	systemRoot, err := windows.GetWindowsDirectory()
 	if err != nil {
 		return denied, err

@@ -1,0 +1,85 @@
+//go:build windows
+
+package main
+
+import (
+	"context"
+	"time"
+)
+
+// The common managed lifecycle consumes only commands from the exact
+// authenticated Host session used for the selected launch plan. The Host's
+// command descriptor is never a substitute for its fresh capacity proof.
+type windowsRelayCapacityManagedHost struct {
+	session *relayWindowsOrdinaryAuthoritySession
+	store   *membershipStore
+}
+
+func relayWindowsCapacityCommandBound(command *relayCapacityCommand, binding relayHostBinding,
+	runtime, sessionNonce string) bool {
+	return command != nil && binding.valid() && relayCapacityHex(runtime, false) &&
+		relayCapacityHex(sessionNonce, false) &&
+		relayCapacityString(command.record, "runtimeInstanceID") == runtime &&
+		relayCapacityString(command.record, "sessionNonce") == sessionNonce &&
+		relayCapacityString(command.record, "relayID") == binding.RelayID &&
+		relayCapacityString(command.record, "relayGeneration") == binding.Generation
+}
+
+func (host *windowsRelayCapacityManagedHost) currentCommand(command *relayCapacityCommand) bool {
+	if host == nil || host.session == nil || host.session.client == nil || command == nil ||
+		host.session.secret == [32]byte{} || !host.session.client.discovery.current() {
+		return false
+	}
+	runtime := host.session.client.discovery.runtimeID
+	return relayWindowsCapacityCommandBound(command, host.session.binding, runtime,
+		relayWindowsCapacityPlanSessionNonce(host.session.secret, runtime))
+}
+
+func (host *windowsRelayCapacityManagedHost) poll(ctx context.Context) (*relayCapacityCommand, error) {
+	if host == nil || host.session == nil || ctx == nil || ctx.Err() != nil {
+		return nil, errRelayCapacityLifecycle
+	}
+	command, phase, err := host.session.pollCapacityCommand(ctx)
+	if err != nil {
+		return nil, errRelayCapacityLifecycle
+	}
+	if phase == "IDLE" && command == nil {
+		return nil, nil
+	}
+	if !host.currentCommand(command) {
+		return nil, errRelayCapacityLifecycle
+	}
+	if phase == "POLICY_COMMITTED" {
+		// The Host has durably advanced beyond DRAINED, but has not issued
+		// OPEN_INTENT. The common driver must stay closed and keep polling;
+		// re-acknowledging DRAINED is invalid in this phase.
+		return nil, nil
+	}
+	return command, nil
+}
+
+func (host *windowsRelayCapacityManagedHost) getCapacity(ctx context.Context, command *relayCapacityCommand,
+	localF relayHostAuthorityHead, priorProjection []byte, clock func() time.Time) (*relayCapacityProofContent, error) {
+	if !host.currentCommand(command) || host.store == nil || ctx == nil || ctx.Err() != nil {
+		return nil, errRelayCapacityLifecycle
+	}
+	return host.session.getCapacityProof(ctx, host.store, command, localF, priorProjection, clock)
+}
+
+func (host *windowsRelayCapacityManagedHost) bootstrapCapacity(ctx context.Context, command *relayCapacityCommand,
+	localF relayHostAuthorityHead, clock func() time.Time) (*relayCapacityProofContent, error) {
+	if !host.currentCommand(command) || host.store == nil || ctx == nil || ctx.Err() != nil ||
+		relayCapacityString(command.record, "capacityRevision") != "1" ||
+		relayCapacityString(command.record, "desiredState") != "OPEN" {
+		return nil, errRelayCapacityLifecycle
+	}
+	return host.session.getCapacityProof(ctx, host.store, command, localF, nil, clock)
+}
+
+func (host *windowsRelayCapacityManagedHost) acknowledgeDrained(ctx context.Context,
+	command *relayCapacityCommand) error {
+	if !host.currentCommand(command) || ctx == nil || ctx.Err() != nil {
+		return errRelayCapacityLifecycle
+	}
+	return host.session.acknowledgeCapacityDrained(ctx, command)
+}

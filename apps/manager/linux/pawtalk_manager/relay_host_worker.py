@@ -29,6 +29,7 @@ from pawtalk_manager.release import (FLOOR_FILE, _read_relay_file, _read_relay_r
 
 _PLAN_SCHEMA = 'pawtalk-windows-relay-plan-v1'
 _OBSERVATION_PLAN_SCHEMA = 'pawtalk-windows-relay-plan-v2'
+_RUNTIME_PLAN_SCHEMA = 'pawtalk-windows-relay-plan-v3'
 _PLAN_LIMIT = 4096
 _CALL_LIMIT_MS = 5000
 _WORKER_FRAME_LIMIT = _RELAY_HOST_SOCKET_LIMIT + 8
@@ -181,7 +182,7 @@ def _read_windows_plan_request(incoming, *, terminal=False, observation=False):
     fields = {'schema', 'nonce', 'root', 'runtimeId'}
     if (not isinstance(request, dict) or set(request) != fields
             or not all(isinstance(request[key], str) for key in fields)
-            or request['schema'] not in ((_PLAN_SCHEMA, _OBSERVATION_PLAN_SCHEMA) if observation else (_PLAN_SCHEMA,))
+            or request['schema'] not in ((_PLAN_SCHEMA, _OBSERVATION_PLAN_SCHEMA, _RUNTIME_PLAN_SCHEMA) if observation else (_PLAN_SCHEMA,))
             or any(not re.fullmatch(r'[a-f0-9]{32}', request[key]) or request[key] == '0'*32
                    for key in ('nonce', 'runtimeId')) or request['nonce'] == request['runtimeId']):
         raise ValueError('Invalid Windows Relay plan request')
@@ -230,7 +231,7 @@ def _inspect_plan(incoming, outgoing):
                 raise ValueError('Complete the Windows Manager transaction before qualifying Relay')
             native = has_relay_native_host_evidence(controller.directory)
             if native:
-                if request['schema'] != _OBSERVATION_PLAN_SCHEMA:
+                if request['schema'] not in (_OBSERVATION_PLAN_SCHEMA, _RUNTIME_PLAN_SCHEMA):
                     raise ValueError('Native Host authority requires observation plan v2')
                 if controller._read_relay_reset_operation() is not None:
                     raise ValueError('Complete the pending Relay generation reset before inspection')
@@ -247,12 +248,27 @@ def _inspect_plan(incoming, outgoing):
                 state, authority = controller._qualified_relay_authority_locked(legacy_launch=True)
             stage = 'FILES'
             response = _windows_installed_plan_locked(controller, request, state, authority)
-            if request['schema'] == _OBSERVATION_PLAN_SCHEMA:
+            if request['schema'] in (_OBSERVATION_PLAN_SCHEMA, _RUNTIME_PLAN_SCHEMA):
                 stage = 'FLOOR'
                 raw = _read_relay_file(controller.directory / FLOOR_FILE, 4096, 'Relay recovery floor')
                 if raw is None:
                     raise ValueError('Relay recovery floor disappeared during inspection')
                 response.update(authorityMode='native' if native else 'legacy', floorSHA256=hashlib.sha256(raw).hexdigest())
+            if request['schema'] == _RUNTIME_PLAN_SCHEMA:
+                # Bind the validated settings to the exact protected file. A
+                # concurrent replacement between parse and hash closes this
+                # response instead of mixing two configurations.
+                config_path = controller.etc / 'config.env'
+                before = _read_relay_file(config_path, 4096, 'Windows Manager configuration')
+                if before is None:
+                    raise ValueError('Windows Manager configuration is unavailable')
+                config = controller.config()
+                after = _read_relay_file(config_path, 4096, 'Windows Manager configuration')
+                if before != after:
+                    raise ValueError('Windows Manager configuration changed during inspection')
+                response.update(configSHA256=hashlib.sha256(before).hexdigest(),
+                                publicIP=config['PAWTALK_PUBLIC_IP'], port=config['PAWTALK_PORT'],
+                                chatMaxMB=config['PAWTALK_CHAT_MAX_MB'], updateProxy=config['PAWTALK_UPDATE_PROXY'])
             stage = 'RESPONSE'
             _write_windows_plan(outgoing, response)
     except Exception:

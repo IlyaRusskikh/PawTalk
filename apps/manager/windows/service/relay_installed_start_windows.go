@@ -204,9 +204,9 @@ func validWindowsRelayInstalledStartSnapshot(root string, plan windowsRelayQuali
 }
 
 type windowsRelayInstalledStartPins struct {
-	installed, ownerFile                   *os.File
-	installedParents, ownerParents, volume windowsRelayLaunchDirectories
-	server, liveKit                        *windowsRelayVerifiedImage
+	installed, ownerFile, configFile                      *os.File
+	installedParents, ownerParents, configParents, volume windowsRelayLaunchDirectories
+	server, liveKit                                       *windowsRelayVerifiedImage
 }
 
 func pinWindowsRelayInstalledStart(plan windowsRelayQualifiedInstalledPlan,
@@ -229,6 +229,17 @@ func pinWindowsRelayInstalledStart(plan windowsRelayQualifiedInstalledPlan,
 	digest := sha256.Sum256(body)
 	if err != nil || len(body) > installedLimit || hex.EncodeToString(digest[:]) != plan.stateBinding {
 		return nil, errors.Join(errWindowsRelayInstalledPlan, err)
+	}
+	if plan.configSHA256 != "" {
+		pins.configFile, pins.configParents, err = pinWindowsRelayPlanFile(filepath.Join(plan.root, "etc", "config.env"), readOnly)
+		if err != nil {
+			return nil, err
+		}
+		config, readErr := io.ReadAll(io.LimitReader(pins.configFile, 4097))
+		configDigest := sha256.Sum256(config)
+		if readErr != nil || len(config) > 4096 || hex.EncodeToString(configDigest[:]) != plan.configSHA256 {
+			return nil, errors.Join(errWindowsRelayInstalledPlan, readErr)
+		}
 	}
 	pins.server, err = openWindowsRelayVerifiedImage(plan.serverImage, plan.imageSHA256)
 	if err != nil || !readOnly(windows.Handle(pins.server.Fd())) {
@@ -255,6 +266,10 @@ func pinWindowsRelayInstalledStart(plan windowsRelayQualifiedInstalledPlan,
 }
 
 func (pins *windowsRelayInstalledStartPins) close() {
+	if pins.configFile != nil {
+		_ = pins.configFile.Close()
+	}
+	pins.configParents.close()
 	if pins.ownerFile != nil {
 		_ = pins.ownerFile.Close()
 	}

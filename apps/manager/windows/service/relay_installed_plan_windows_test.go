@@ -27,6 +27,31 @@ func fixtureWindowsRelayInstalledPlanFields(request windowsRelayInstalledPlanReq
 	}
 }
 
+func TestWindowsRelayRuntimePlanRequiresExactConfigFields(t *testing.T) {
+	request, err := newWindowsRelayInstalledPlanRequest(windowsRelayQualifiedTestDirectory(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Schema = windowsRelayRuntimePlanSchema
+	base := fixtureWindowsRelayInstalledPlanFields(request)
+	base["authorityMode"], base["floorSHA256"] = "native", strings.Repeat("a", 64)
+	base["configSHA256"], base["publicIP"], base["port"] = strings.Repeat("b", 64), "127.0.0.1", "18443"
+	base["chatMaxMB"], base["updateProxy"] = "128", "true"
+	if _, err := decodeWindowsRelayInstalledPlan(request, fixtureWindowsRelayPlanJSON(t, base)); err != nil {
+		t.Fatalf("exact runtime config rejected: %v", err)
+	}
+	for _, missing := range []string{"configSHA256", "publicIP", "port", "chatMaxMB", "updateProxy"} {
+		copy := make(map[string]string, len(base))
+		for key, value := range base {
+			copy[key] = value
+		}
+		delete(copy, missing)
+		if _, err := decodeWindowsRelayInstalledPlan(request, fixtureWindowsRelayPlanJSON(t, copy)); err == nil {
+			t.Fatalf("missing %s accepted", missing)
+		}
+	}
+}
+
 func TestWindowsRelayPlanInstallerACLAcceptsOnlyExactReadExpansion(t *testing.T) {
 	const writers = "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
 	const fileWriters = "O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)"
