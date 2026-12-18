@@ -182,6 +182,12 @@ func TestWindowsRelayCapacityCommandJournalFirstWitnessAndRecovery(t *testing.T)
 		t.Fatal("OPEN reused the DRAIN operation ID")
 	}
 	open["operationID"] = strings.Repeat("9", 64)
+	open["hostAuthorityHead"] = strings.Repeat("4", 64)
+	if _, err := j.appendLocked(lease, "OPEN_INTENT", open, "0", windowsRelayCapacityZeroDigest,
+		nil, approve); err == nil {
+		t.Fatal("advanced F without independently verified Host lineage accepted")
+	}
+	open["hostAuthorityHead"] = strings.Repeat("3", 64)
 	if _, err := j.appendLocked(lease, "OPEN_INTENT", open, "0", windowsRelayCapacityZeroDigest,
 		nil, approve); err != nil {
 		t.Fatal(err)

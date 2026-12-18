@@ -202,10 +202,46 @@ func (j *windowsRelayCapacityCommandJournal) policyMatches(command map[string]an
 	if err != nil {
 		return false
 	}
-	return windowsRelayCapacityRecordString(latest, "policyDigest") == windowsRelayCapacityRecordString(command, "policyDigest") &&
-		windowsRelayCapacityRecordString(latest, "authorityAnchor") == windowsRelayCapacityRecordString(command, "hostAuthorityHead") &&
-		windowsRelayCapacityRecordString(latest, "relayID") == windowsRelayCapacityRecordString(command, "relayID") &&
-		windowsRelayCapacityRecordString(latest, "relayGeneration") == windowsRelayCapacityRecordString(command, "relayGeneration")
+	if windowsRelayCapacityRecordString(latest, "policyDigest") != windowsRelayCapacityRecordString(command, "policyDigest") ||
+		windowsRelayCapacityRecordString(latest, "relayID") != windowsRelayCapacityRecordString(command, "relayID") ||
+		windowsRelayCapacityRecordString(latest, "relayGeneration") != windowsRelayCapacityRecordString(command, "relayGeneration") {
+		return false
+	}
+	if windowsRelayCapacityRecordString(latest, "authorityAnchor") == windowsRelayCapacityRecordString(command, "hostAuthorityHead") {
+		return true
+	}
+	// Later policy revisions can follow a legitimate F advance. This path
+	// requires the protected A anchor and the independently verified Host F
+	// lineage; a matching digest or Server observation alone is insufficient.
+	anchors, err := policy.read("anchor")
+	if err != nil || len(anchors) != int(revision) {
+		return false
+	}
+	anchor, err := windowsRelayCapacityDecodeRecord(anchors[len(anchors)-1])
+	if err != nil || windowsRelayCapacityVerifyAnchor(anchor, latest, policy.key) != nil ||
+		windowsRelayCapacityRecordString(anchor, "anchorFHead") != windowsRelayCapacityRecordString(latest, "authorityAnchor") {
+		return false
+	}
+	root := filepath.Dir(filepath.Dir(filepath.Dir(j.control)))
+	if filepath.Join(root, "var", "lib", "pawtalk-manager") != j.control {
+		return false
+	}
+	directory, err := openWindowsRelayFloorDirectoryReadOnly(j.control, windowsRelayFloorControlSecurity)
+	if err != nil {
+		return false
+	}
+	defer directory.close()
+	floor, err := directory.readHostVerifiedSnapshot(root)
+	if err != nil {
+		return false
+	}
+	current, err := windowsRelayCapacityProveFloorAncestor(floor, j.identity.Project,
+		windowsRelayCapacityRecordString(command, "relayID"),
+		windowsRelayCapacityRecordString(command, "relayGeneration"), anchor)
+	minimum, valid := windowsRelayCapacityRecordDecimal(
+		windowsRelayCapacityRecordString(latest, "minimumRelayCapacityProtocol"), true)
+	return err == nil && valid && uint64(current.MinimumProtocol) >= minimum &&
+		current.Authority.Committed.Digest == windowsRelayCapacityRecordString(command, "hostAuthorityHead")
 }
 
 func (j *windowsRelayCapacityCommandJournal) readLocked() ([]map[string]any, error) {
