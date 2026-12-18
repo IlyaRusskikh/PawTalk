@@ -31,26 +31,39 @@ type windowsRelayFloorDirectory struct {
 }
 
 func openWindowsRelayFloorDirectory(path string, verify func(windows.Handle) bool) (_ *windowsRelayFloorDirectory, result error) {
-	return openWindowsRelayFloorDirectoryMode(path, verify, true, true)
+	return openWindowsRelayFloorDirectoryMode(path, verify, true, true, nil)
+}
+
+func openWindowsRelayFloorDirectoryWithStage(path string, verify func(windows.Handle) bool,
+	stage func(uint32)) (_ *windowsRelayFloorDirectory, result error) {
+	return openWindowsRelayFloorDirectoryMode(path, verify, true, true, stage)
 }
 
 // After activation a missing lock is recovery evidence. The ordinary Host
 // writer must never recreate it while opening an existing F authority.
 func openWindowsRelayFloorDirectoryExisting(path string, verify func(windows.Handle) bool) (_ *windowsRelayFloorDirectory, result error) {
-	return openWindowsRelayFloorDirectoryMode(path, verify, true, false)
+	return openWindowsRelayFloorDirectoryMode(path, verify, true, false, nil)
 }
 
 // Inspection must not create recovery evidence or open a write-capable handle.
 // The existing exclusive lock file serializes this snapshot with native writes.
 func openWindowsRelayFloorDirectoryReadOnly(path string, verify func(windows.Handle) bool) (_ *windowsRelayFloorDirectory, result error) {
-	return openWindowsRelayFloorDirectoryMode(path, verify, false, false)
+	return openWindowsRelayFloorDirectoryMode(path, verify, false, false, nil)
 }
 
-func openWindowsRelayFloorDirectoryMode(path string, verify func(windows.Handle) bool, writable, createLock bool) (_ *windowsRelayFloorDirectory, result error) {
+func openWindowsRelayFloorDirectoryMode(path string, verify func(windows.Handle) bool, writable, createLock bool,
+	stage func(uint32)) (_ *windowsRelayFloorDirectory, result error) {
+	mark := func(value uint32) {
+		if stage != nil {
+			stage(value)
+		}
+	}
+	mark(32)
 	path, local := windowsRelayLocalLaunchPath(path)
 	if !local || verify == nil {
 		return nil, errWindowsRelayFloorAtomic
 	}
+	mark(33)
 	parents, err := pinWindowsRelayLaunchDirectories(filepath.Dir(path))
 	if err != nil {
 		return nil, errors.Join(errWindowsRelayFloorAtomic, err)
@@ -65,12 +78,14 @@ func openWindowsRelayFloorDirectoryMode(path string, verify func(windows.Handle)
 	if writable {
 		access |= windows.GENERIC_WRITE
 	}
+	mark(34)
 	dir.handle, err = windows.CreateFile(wide(path), access,
 		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE, nil, windows.OPEN_EXISTING,
 		windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT|windows.FILE_FLAG_WRITE_THROUGH, 0)
 	if err != nil {
 		return nil, errors.Join(errWindowsRelayFloorAtomic, err)
 	}
+	mark(35)
 	if _, exact := windowsRelayFinalLaunchPath(dir.handle, path, true); !exact {
 		return nil, errWindowsRelayFloorAtomic
 	}
@@ -86,11 +101,13 @@ func openWindowsRelayFloorDirectoryMode(path string, verify func(windows.Handle)
 			creation = windows.OPEN_ALWAYS
 		}
 	}
+	mark(36)
 	dir.lock, err = windows.CreateFile(wide(lockPath), lockAccess, 0, nil, creation,
 		windows.FILE_FLAG_OPEN_REPARSE_POINT|windows.FILE_FLAG_WRITE_THROUGH, 0)
 	if err != nil {
 		return nil, errors.Join(errWindowsRelayFloorAtomic, err)
 	}
+	mark(37)
 	if _, exact := windowsRelayFinalLaunchPath(dir.lock, lockPath, false); !exact {
 		return nil, errWindowsRelayFloorAtomic
 	}
@@ -98,6 +115,7 @@ func openWindowsRelayFloorDirectoryMode(path string, verify func(windows.Handle)
 		return nil, errors.Join(errWindowsRelayFloorAtomic, err)
 	}
 	if writable {
+		mark(38)
 		if err := windows.FlushFileBuffers(dir.lock); err != nil {
 			return nil, errors.Join(errWindowsRelayFloorAtomic, err)
 		}
@@ -105,6 +123,7 @@ func openWindowsRelayFloorDirectoryMode(path string, verify func(windows.Handle)
 			return nil, errors.Join(errWindowsRelayFloorAtomic, err)
 		}
 	}
+	mark(39)
 	return dir, nil
 }
 

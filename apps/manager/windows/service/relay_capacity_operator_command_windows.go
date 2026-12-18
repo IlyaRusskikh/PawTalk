@@ -250,7 +250,8 @@ func (owner *windowsRelayResidentOwner) prepareCapacityNative(ctx context.Contex
 		return nil, errWindowsRelayCapacityOperatorCommand
 	}
 	owner.capacityPrepareStage.Store(31)
-	writer, err := openWindowsRelayFloorDirectory(lease.control, windowsRelayFloorControlSecurity)
+	writer, err := openWindowsRelayFloorDirectoryWithStage(lease.control,
+		windowsRelayFloorControlSecurity, owner.capacityPrepareStage.Store)
 	if err != nil {
 		return nil, errWindowsRelayCapacityOperatorCommand
 	}

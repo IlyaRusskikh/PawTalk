@@ -138,6 +138,24 @@ func TestWindowsRelayFloorNativeCASAndRestart(t *testing.T) {
 	}
 }
 
+func TestWindowsRelayFloorWriterReportsReadyStage(t *testing.T) {
+	root := windowsRelayQualifiedTestDirectory(t)
+	path := filepath.Join(root, "control")
+	if err := os.Mkdir(path, 0700); err != nil {
+		t.Fatal(err)
+	}
+	var stage uint32
+	writer, err := openWindowsRelayFloorDirectoryWithStage(path, testWindowsRelayFloorOwner,
+		func(value uint32) { stage = value })
+	if err != nil {
+		t.Fatalf("stage %d: %v", stage, err)
+	}
+	defer writer.close()
+	if stage != 39 {
+		t.Fatalf("verified writer stopped at stage %d", stage)
+	}
+}
+
 func TestWindowsRelayFloorRejectsWrongExpectedBytes(t *testing.T) {
 	root := windowsRelayQualifiedTestDirectory(t)
 	path := filepath.Join(root, "control")
