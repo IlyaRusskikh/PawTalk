@@ -114,6 +114,12 @@ func (owner *windowsRelayResidentOwner) inspectInstalledPlanWithStage(ctx contex
 				mark(25)
 			case "FILES":
 				mark(26)
+			case "FILES_SCOPE":
+				mark(43)
+			case "FILES_TRUST":
+				mark(44)
+			case "FILES_LAUNCH":
+				mark(45)
 			case "FLOOR":
 				mark(27)
 			case "RESPONSE":
@@ -277,7 +283,7 @@ func exchangeWindowsRelayInstalledPlanWithStage(command *exec.Cmd,
 		if message := strings.TrimSpace(stderr.data.String()); strings.HasPrefix(message, "PAWTALK_RELAY_PLAN_STAGE=") {
 			stage := windowsRelayPlanWorkerStage(strings.TrimPrefix(message, "PAWTALK_RELAY_PLAN_STAGE="))
 			switch stage {
-			case "PRECHECK", "REQUEST", "LOCK", "AUTHORITY", "FILES", "FLOOR", "RESPONSE":
+			case "PRECHECK", "REQUEST", "LOCK", "AUTHORITY", "FILES", "FILES_SCOPE", "FILES_TRUST", "FILES_LAUNCH", "FLOOR", "RESPONSE":
 				return denied, errors.Join(errWindowsRelayInstalledPlan, err, stage)
 			}
 		}

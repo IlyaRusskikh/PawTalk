@@ -192,7 +192,9 @@ def _read_windows_plan_request(incoming, *, terminal=False, observation=False):
     return root, request
 
 
-def _windows_installed_plan_locked(controller, request, state, authority):
+def _windows_installed_plan_locked(controller, request, state, authority, *, mark=None):
+    if mark is not None:
+        mark('FILES_SCOPE')
     relay_id = authority.get('relayId')
     identity = state.get('identity')
     if relay_id is None or not isinstance(identity, str) or not re.fullmatch(r'[a-f0-9]{64}', identity):
@@ -200,7 +202,7 @@ def _windows_installed_plan_locked(controller, request, state, authority):
     installed = _read_relay_file(controller.state_file, 4 * 1024 * 1024, 'installed Windows Server state')
     if installed is None or loads(installed.decode('utf-8')) != state:
         raise ValueError('Windows Relay installed state changed')
-    hashes = _qualify_windows_relay_files(controller, state)
+    hashes = _qualify_windows_relay_files(controller, state, mark=mark)
     return {
         **request, 'root': str(controller.root), 'project': state['project'], 'relayId': relay_id, 'generation': authority['generation'],
         'genesis': authority['committed']['operation'] if authority.get('genesisAvailable') is True else '',
@@ -221,6 +223,9 @@ def _inspect_plan(incoming, outgoing):
     # Only a fixed stage reaches the parent. Never expose the protected floor,
     # installation paths, credentials or exception text on this pipe.
     stage = 'REQUEST'
+    def mark_files(value):
+        nonlocal stage
+        stage = value
     try:
         root, request = _read_windows_plan_request(incoming, terminal=True, observation=True)
         stage = 'LOCK'
@@ -247,7 +252,7 @@ def _inspect_plan(incoming, outgoing):
             else:
                 state, authority = controller._qualified_relay_authority_locked(legacy_launch=True)
             stage = 'FILES'
-            response = _windows_installed_plan_locked(controller, request, state, authority)
+            response = _windows_installed_plan_locked(controller, request, state, authority, mark=mark_files)
             if request['schema'] in (_OBSERVATION_PLAN_SCHEMA, _RUNTIME_PLAN_SCHEMA):
                 stage = 'FLOOR'
                 raw = _read_relay_file(controller.directory / FLOOR_FILE, 4096, 'Relay recovery floor')
@@ -495,13 +500,17 @@ def main(args):
         return 1
 
 
-def _qualify_windows_relay_files(controller, state):
+def _qualify_windows_relay_files(controller, state, *, mark=None):
+    if mark is not None:
+        mark('FILES_TRUST')
     for directory in (controller.root/'etc', controller.etc):
         info = directory.lstat()
         if not stat.S_ISDIR(info.st_mode) or getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
             raise ValueError('Unsafe Windows Relay release trust directory')
     keys = _read_relay_record(controller.etc/'trust.json', 64 * 1024, 'installed Windows release trust')
     verify_snapshot({'state': state}, keys)
+    if mark is not None:
+        mark('FILES_LAUNCH')
     return controller.runtime.relay_launch_files(state)
 
 

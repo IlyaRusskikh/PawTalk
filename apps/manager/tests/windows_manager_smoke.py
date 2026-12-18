@@ -286,10 +286,16 @@ def native_capacity_cutover_qa(controller, archive_sha):
                           {'compose': {}, 'windows': {archive_sha: 3}}):
             try:
                 with lock(controller.relay_recovery.lock_file, timeout=5):
-                    controller._qualified_relay_authority_locked(legacy_launch=True)
+                    state, authority = controller._qualified_relay_authority_locked(legacy_launch=True)
                 evidence['legacy-plan-source'] = 'qualified'
+                # Exercise the same combined FILES qualification as the
+                # installed worker, without reporting protected values.
+                from pawtalk_manager.relay_host_worker import _windows_installed_plan_locked
+                _windows_installed_plan_locked(controller, {}, state, authority)
+                evidence['combined-files'] = 'qualified'
             except (OSError, ValueError, RuntimeError) as error:
-                evidence['legacy-plan-source'] = (type(error).__name__, str(error)[:160])
+                evidence.setdefault('legacy-plan-source', (type(error).__name__, str(error)[:160]))
+                evidence['combined-files'] = (type(error).__name__, str(error)[:160])
         try:
             trust = json.loads((controller.etc/'trust.json').read_text(encoding='utf-8'))
             release.verify_snapshot({'state': controller.state()}, trust)
