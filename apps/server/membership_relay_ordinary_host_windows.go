@@ -399,6 +399,16 @@ func relayWindowsOrdinaryRoot(roomDir string) (string, bool) {
 }
 
 func startWindowsOrdinaryRelayAuthorityObservation(ctx context.Context, store *membershipStore, roomDir string) func() {
+	return startWindowsOrdinaryRelayAuthorityObservationWithLifecycle(ctx,
+		&protectedRuntime{store: store}, nil, roomDir)
+}
+
+func startWindowsOrdinaryRelayAuthorityObservationWithLifecycle(ctx context.Context,
+	runtime *protectedRuntime, lifecycle *relayLifecycleHTTP, roomDir string) func() {
+	if runtime == nil {
+		return func() {}
+	}
+	store := runtime.store
 	if os.Getenv("PAWTALK_MANAGED_STDIN") != "true" || store == nil || store.db == nil {
 		return func() {}
 	}
@@ -477,6 +487,13 @@ func startWindowsOrdinaryRelayAuthorityObservation(ctx context.Context, store *m
 									break
 								}
 							}
+						}
+						if claimedResources && budgetPinned && lifecycle != nil {
+							transitionStarted = true
+							schemaStage = "MANAGED_OWNER"
+							err = runWindowsRelayCapacityManaged(checkCtx, runtime, lifecycle,
+								session, selected, resources, stateBinding, root, roomDir)
+							break
 						}
 						operationID, cutover, waitErr := session.waitCapacityAction(checkCtx)
 						if waitErr != nil {

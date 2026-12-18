@@ -127,7 +127,7 @@ func serveWindowsRelayCommunityHostSession(ctx context.Context, owner *windowsRe
 		return err
 	}
 	defer session.clear()
-	active := &windowsRelayPinnedCommunitySession{session: session, process: process, plan: plan,
+	active := &windowsRelayPinnedCommunitySession{session: session, process: process, host: discovery.host.transport, plan: plan,
 		cutoverCommitted: make(chan struct{}), cutoverAttempt: make(chan struct{}),
 		cutoverReadySigned: make(chan struct{}), cutoverReadyDone: make(chan struct{}),
 		cutoverExchangeDone: make(chan struct{}), sessionEnded: make(chan struct{})}
@@ -158,6 +158,10 @@ func serveWindowsRelayCommunityHostSession(ctx context.Context, owner *windowsRe
 			return errWindowsRelayCommunityCommandsUnavailable
 		}
 		return discovery.serve(ctx, func(call context.Context, request []byte, live func() bool) ([]byte, error) {
+			if bytes.Contains(request, []byte(`"operation":"capacity-intake-pause"`)) {
+				return owner.handleWindowsRelayNativeIntakePause(call, active, request, live,
+					user.User.Sid, windowsRelayInstalledArtifactDigest(plan.imageSHA256))
+			}
 			if bytes.Contains(request, []byte(`"operation":"capacity-resources"`)) ||
 				bytes.Contains(request, []byte(`"operation":"capacity-resources-claim"`)) {
 				return owner.handleWindowsRelayNativeResources(call, session, request, live,

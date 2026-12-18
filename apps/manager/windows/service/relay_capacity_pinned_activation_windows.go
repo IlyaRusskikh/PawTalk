@@ -20,6 +20,7 @@ type windowsRelayPinnedCommunitySession struct {
 	resourceOffer        *windowsRelayScopedResourceOffer
 	session              *windowsRelayCommunityAuthoritySession
 	process              *windowsRelayCommunityProcess
+	host                 *windowsRelayHostPipe
 	plan                 windowsRelayQualifiedInstalledPlan
 	operatorProof        atomic.Pointer[windowsRelayCapacityOperatorProof]
 	cutoverCommitted     chan struct{}

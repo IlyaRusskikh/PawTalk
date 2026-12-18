@@ -290,6 +290,17 @@ def native_capacity_cutover_qa(controller, archive_sha):
                 evidence['legacy-plan-source'] = 'qualified'
             except (OSError, ValueError, RuntimeError) as error:
                 evidence['legacy-plan-source'] = (type(error).__name__, str(error)[:160])
+        try:
+            trust = json.loads((controller.etc/'trust.json').read_text(encoding='utf-8'))
+            release.verify_snapshot({'state': controller.state()}, trust)
+            evidence['signed-state'] = 'qualified'
+        except (OSError, ValueError, RuntimeError) as error:
+            evidence['signed-state'] = (type(error).__name__, str(error)[:160])
+        try:
+            controller.runtime.relay_launch_files(controller.state())
+            evidence['installed-files'] = 'qualified'
+        except (OSError, ValueError, RuntimeError) as error:
+            evidence['installed-files'] = (type(error).__name__, str(error)[:160])
         return evidence
     while True:
         readiness = subprocess.run(command+['relay-capacity-cutover-status', str(root)],
@@ -524,8 +535,52 @@ def native_capacity_cutover_qa(controller, archive_sha):
     assert service_pid() == new_pid, 'Budget pin replaced the exact ordinary Server process'
     assert community_status('/api/config') == 200
     assert_relay_closed()
+    policy_wire = json.dumps({'action': 'commit-first-policy-native',
+                              'project': installed['project'], 'relayId': relay_id,
+                              'generation': generation}, separators=(',', ':')).encode('ascii')
+    first = subprocess.run(command+['relay-capacity-commit-first-policy-native', str(root)],
+                           input=policy_wire, capture_output=True, timeout=60)
+    assert first.returncode == 0 and json.loads(first.stdout)['phase'] == 'WAIT_DRAINED', \
+        f'Installed first DRAIN intent failed: {first.stderr[:512]!r}'
+    assert_relay_closed()
+    deadline = time.monotonic()+90
+    while True:
+        committed = subprocess.run(command+['relay-capacity-commit-first-policy-native', str(root)],
+                                   input=policy_wire, capture_output=True, timeout=60)
+        assert committed.returncode == 0, f'Installed first policy failed: {committed.stderr[:512]!r}'
+        phase = json.loads(committed.stdout)['phase']
+        if phase == 'POLICY_COMMITTED_RELAY_CLOSED':
+            break
+        assert phase == 'WAIT_DRAINED' and time.monotonic() < deadline, \
+            f'Installed Server did not acknowledge first DRAIN: {phase!r}'
+        time.sleep(1)
+    assert_relay_closed()
+    open_wire = json.dumps({'action': 'begin-first-open-native',
+                            'project': installed['project'], 'relayId': relay_id,
+                            'generation': generation}, separators=(',', ':')).encode('ascii')
+    opened = subprocess.run(command+['relay-capacity-begin-first-open-native', str(root)],
+                            input=open_wire, capture_output=True, timeout=60)
+    assert opened.returncode == 0 and json.loads(opened.stdout)['phase'] == 'OPEN_INTENT_RELAY_CLOSED', \
+        f'Installed first OPEN intent failed: {opened.stderr[:512]!r}'
+    deadline = time.monotonic()+90
+    while time.monotonic() < deadline:
+        if community_status('/api/dm/v1/capabilities') == 200:
+            break
+        time.sleep(1)
+    else:
+        raise AssertionError('Installed Relay never reached first verified OPEN')
+    with closing(http.client.HTTPSConnection('127.0.0.1', int(controller.config()['PAWTALK_PORT']),
+                                             context=context, timeout=10)) as connection:
+        connection.request('GET', '/api/dm/v1/capabilities')
+        capability = connection.getresponse()
+        assert capability.status == 200
+        advertised = json.loads(capability.read())
+        assert (advertised['relayId'], advertised['generationId']) == (relay_id, generation)
+    assert service_pid() == new_pid, 'First Relay OPEN replaced the ordinary Server process'
+    assert community_status('/api/config') == 200
+    assert community_status('/rtc/') == 200
     print('PASS isolated SCM native cutover: operator, quiesce, Community-only restart, '
-          'rebound, EMPTY S/C, exact-process Host resources, closed broker budgets')
+          'rebound, EMPTY S/C, Host resources, broker budgets, first policy and verified OPEN')
 
 try:
     with patch.object(native,'host',side_effect=control),patch.object(bundles,'host',side_effect=control),patch.object(native,'fetch',side_effect=fetch):
