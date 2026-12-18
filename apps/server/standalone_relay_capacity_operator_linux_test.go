@@ -41,13 +41,13 @@ func TestLinuxCapacityOperatorPolicyUsesExactPlan(t *testing.T) {
 	if launch.matchesHost(proof, foreign) {
 		t.Fatal("different Host choice accepted")
 	}
-	cap := linuxCapacityOperatorCapabilities{checkpointBinding: strings.Repeat("c", 64),
+	cap := relayCapacityOperatorCapabilities{checkpointBinding: strings.Repeat("c", 64),
 		requirePaused: func(relayHostBinding) error { return nil }}
 	starter, err := installedRelayCapacityPlanStarter(launch, cap.checkpointBinding)
 	if err != nil || starter == nil {
 		t.Fatalf("exact installed plan did not construct a managed starter: %v", err)
 	}
-	policy, err := linuxCapacityOperatorPolicy(scope, launch, cap)
+	policy, err := relayCapacityOperatorPolicy(scope, launch, cap)
 	if err != nil {
 		t.Fatalf("valid plan rejected: %v", err)
 	}
@@ -63,7 +63,7 @@ func TestLinuxCapacityOperatorPolicyUsesExactPlan(t *testing.T) {
 		t.Fatal("source mutation changed copied owner")
 	}
 	launch.plan["friendRequest"].(map[string]any)["maxReservedBytes"] = "10000"
-	if _, err := linuxCapacityOperatorPolicy(scope, launch, cap); err == nil {
+	if _, err := relayCapacityOperatorPolicy(scope, launch, cap); err == nil {
 		t.Fatal("aggregate queue overcommit accepted")
 	}
 	if starter, err := installedRelayCapacityPlanStarter(launch, cap.checkpointBinding); err == nil || starter != nil {

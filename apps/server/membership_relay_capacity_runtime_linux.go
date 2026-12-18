@@ -125,7 +125,7 @@ func ordinaryStandaloneRuntimeOptions(runtime *protectedRuntime, _ string, relay
 		return standaloneRuntimeOptions{}
 	}
 	scope := relaypolicy.FriendCodeScope{RelayID: binding.RelayID, GenerationID: binding.Generation}
-	policy, err := linuxCapacityOperatorPolicy(scope, launch, linuxCapacityOperatorCapabilities{
+	policy, err := relayCapacityOperatorPolicy(scope, launch, relayCapacityOperatorCapabilities{
 		checkpointBinding: checkpointBinding,
 		requirePaused:     installedRelayCapacityRequirePaused(client, runtime.store, scope, binding),
 	})
@@ -295,7 +295,7 @@ func installedRelayCapacityStarterWithPlan(base standaloneRelayPolicy, launch *r
 		}
 		if launch != nil {
 			scope := relaypolicy.FriendCodeScope{RelayID: binding.RelayID, GenerationID: binding.Generation}
-			base, err = linuxCapacityOperatorPolicy(scope, launch, linuxCapacityOperatorCapabilities{
+			base, err = relayCapacityOperatorPolicy(scope, launch, relayCapacityOperatorCapabilities{
 				checkpointBinding: checkpointBinding,
 				requirePaused:     installedRelayCapacityRequirePaused(neutral, runtime.store, scope, binding),
 			})

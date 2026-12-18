@@ -1,5 +1,3 @@
-//go:build linux
-
 package main
 
 import (
@@ -12,13 +10,13 @@ import (
 
 // The checkpoint binding and pause predicate come from the verified launch.
 // Numeric policy values come solely from the exact process-bound operator plan.
-type linuxCapacityOperatorCapabilities struct {
+type relayCapacityOperatorCapabilities struct {
 	checkpointBinding string
 	requirePaused     func(relayHostBinding) error
 }
 
-func linuxCapacityOperatorPolicy(scope relaypolicy.FriendCodeScope, launch *relayCapacityLaunchPlan,
-	cap linuxCapacityOperatorCapabilities) (standaloneRelayPolicy, error) {
+func relayCapacityOperatorPolicy(scope relaypolicy.FriendCodeScope, launch *relayCapacityLaunchPlan,
+	cap relayCapacityOperatorCapabilities) (standaloneRelayPolicy, error) {
 	if launch == nil || !relayCapacityHex(scope.RelayID, false) || !relayCapacityHex(scope.GenerationID, false) ||
 		!relayCapacityHex(cap.checkpointBinding, false) || cap.requirePaused == nil ||
 		validateRelayCapacityOperatorPlan(launch.plan, launch.limits) != nil {
