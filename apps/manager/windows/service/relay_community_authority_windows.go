@@ -73,7 +73,10 @@ func validWindowsRelayCapacityObservation(raw []byte, binding windowsRelayWorker
 		return false
 	}
 	fields, err := windowsRelayPlanJSONObject(raw)
-	if err != nil || len(fields) != 5 || string(fields["wireVersion"]) != `"2"` {
+	version := string(fields["wireVersion"])
+	if err != nil || version != `"2"` && version != `"3"` ||
+		version == `"2"` && len(fields) != 5 || version == `"3"` &&
+		(len(fields) != 6 || !validWindowsRelayCapacityBrokerBudgets(fields["brokerBudgets"])) {
 		return false
 	}
 	for _, key := range []string{"wireVersion", "f", "schema", "s", "c"} {

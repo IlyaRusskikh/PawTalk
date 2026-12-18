@@ -183,6 +183,18 @@ func relayWindowsCapacityObservationMAC(secret [32]byte, nonce string, observati
 // readRelayWindowsCapacityObservation reads F and S/C in one read-only SQLite
 // transaction. Missing S/C remains explicit and never authorizes genesis.
 func readRelayWindowsCapacityObservation(ctx context.Context, store *membershipStore, binding relayHostBinding) ([]byte, error) {
+	return readRelayWindowsCapacityObservationMode(ctx, store, binding, false)
+}
+
+// The proof variant reads broker budgets in the same SQLite snapshot as F/S/C.
+// Ordinary schema observations retain the v2 format for the existing cutover.
+func readRelayWindowsCapacityProofObservation(ctx context.Context, store *membershipStore,
+	binding relayHostBinding) ([]byte, error) {
+	return readRelayWindowsCapacityObservationMode(ctx, store, binding, true)
+}
+
+func readRelayWindowsCapacityObservationMode(ctx context.Context, store *membershipStore,
+	binding relayHostBinding, withBudgets bool) ([]byte, error) {
 	if ctx == nil || ctx.Err() != nil || store == nil || store.db == nil || !binding.valid() {
 		return nil, errRelayHostObservationDenied
 	}
@@ -196,6 +208,13 @@ func readRelayWindowsCapacityObservation(ctx context.Context, store *membershipS
 	f, err := authority.current(ctx, tx)
 	if err != nil || !f.valid() {
 		return nil, errRelayHostObservationDenied
+	}
+	var budgets map[string]any
+	if withBudgets {
+		budgets, err = readRelayCapacityBrokerBudgetObservation(ctx, tx, scope)
+		if err != nil || relayCapacityString(budgets, "state") != "PINNED" {
+			return nil, errRelayHostObservationDenied
+		}
 	}
 	schema, stored, err := readRelayCapacitySchemaSnapshotTx(ctx, tx)
 	if err != nil {
@@ -216,14 +235,30 @@ func readRelayWindowsCapacityObservation(ctx context.Context, store *membershipS
 	if tx.Commit() != nil {
 		return nil, errRelayHostObservationDenied
 	}
-	observation, err := json.Marshal(struct {
-		WireVersion string                   `json:"wireVersion"`
-		F           any                      `json:"f"`
-		Schema      relayCapacitySchemaState `json:"schema"`
-		S           any                      `json:"s"`
-		C           any                      `json:"c"`
-	}{
-		"2", map[string]any{"revision": strconv.FormatInt(f.Revision, 10), "operation": f.Operation, "digest": f.Digest}, schema, s, c})
+	version := "2"
+	if withBudgets {
+		version = "3"
+	}
+	var observation []byte
+	if withBudgets {
+		observation, err = json.Marshal(struct {
+			WireVersion   string                   `json:"wireVersion"`
+			F             any                      `json:"f"`
+			Schema        relayCapacitySchemaState `json:"schema"`
+			S             any                      `json:"s"`
+			C             any                      `json:"c"`
+			BrokerBudgets map[string]any           `json:"brokerBudgets"`
+		}{version, map[string]any{"revision": strconv.FormatInt(f.Revision, 10), "operation": f.Operation, "digest": f.Digest},
+			schema, s, c, budgets})
+	} else {
+		observation, err = json.Marshal(struct {
+			WireVersion string                   `json:"wireVersion"`
+			F           any                      `json:"f"`
+			Schema      relayCapacitySchemaState `json:"schema"`
+			S           any                      `json:"s"`
+			C           any                      `json:"c"`
+		}{version, map[string]any{"revision": strconv.FormatInt(f.Revision, 10), "operation": f.Operation, "digest": f.Digest}, schema, s, c})
+	}
 	if err != nil || len(observation) > relayWindowsFrameLimit-512 {
 		return nil, errRelayHostObservationDenied
 	}
@@ -241,6 +276,11 @@ func (session *relayWindowsOrdinaryAuthoritySession) observeCapacity(ctx context
 // capacity proof request on the same exact-process Host session.
 func (session *relayWindowsOrdinaryAuthoritySession) observeCapacityNonce(ctx context.Context,
 	store *membershipStore) (string, error) {
+	return session.observeCapacityNonceMode(ctx, store, false)
+}
+
+func (session *relayWindowsOrdinaryAuthoritySession) observeCapacityNonceMode(ctx context.Context,
+	store *membershipStore, withBudgets bool) (string, error) {
 	if session == nil || session.client == nil || session.secret == [32]byte{} || !session.binding.valid() {
 		return "", errRelayHostObservationDenied
 	}
@@ -258,7 +298,12 @@ func (session *relayWindowsOrdinaryAuthoritySession) observeCapacityNonce(ctx co
 	if !bytes.Equal(canonical, challenge) {
 		return "", errRelayHostObservationDenied
 	}
-	observation, err := readRelayWindowsCapacityObservation(ctx, store, session.binding)
+	var observation []byte
+	if withBudgets {
+		observation, err = readRelayWindowsCapacityProofObservation(ctx, store, session.binding)
+	} else {
+		observation, err = readRelayWindowsCapacityObservation(ctx, store, session.binding)
+	}
 	if err != nil {
 		return "", err
 	}

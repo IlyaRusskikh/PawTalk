@@ -42,7 +42,8 @@ func windowsRelayCapacityParsePopulatedSnapshot(raw []byte, binding windowsRelay
 			Command         json.RawMessage `json:"command"`
 		} `json:"c"`
 	}
-	if json.Unmarshal(raw, &observation) != nil || observation.WireVersion != "2" ||
+	if json.Unmarshal(raw, &observation) != nil ||
+		(observation.WireVersion != "2" && observation.WireVersion != "3") ||
 		observation.Schema != "POPULATED" || len(observation.S) != 8 ||
 		!validWindowsRelayCapacityDecimal(observation.F.Revision) ||
 		!windowsRelayCapacityRecordHex(observation.F.Operation, false) ||

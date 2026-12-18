@@ -137,14 +137,20 @@ func windowsRelayCapacityProofLocked(lease *windowsRelayHostOperationLease,
 		return nil, errWindowsRelayCapacityProof
 	}
 	var observation struct {
-		Schema string `json:"schema"`
-		F      struct {
+		WireVersion   string          `json:"wireVersion"`
+		Schema        string          `json:"schema"`
+		BrokerBudgets json.RawMessage `json:"brokerBudgets"`
+		F             struct {
 			Revision  string `json:"revision"`
 			Operation string `json:"operation"`
 			Digest    string `json:"digest"`
 		} `json:"f"`
 	}
-	if json.Unmarshal(observed, &observation) != nil ||
+	plan, planOK := policy["operatorPlan"].(map[string]any)
+	if json.Unmarshal(observed, &observation) != nil || observation.WireVersion != "3" ||
+		!planOK || !validWindowsRelayCapacityBrokerBudgets(observation.BrokerBudgets) ||
+		windowsRelayCapacityRecordDigest("pawtalk/relay-capacity/broker-budget/v1",
+			observation.BrokerBudgets) != windowsRelayCapacityRecordString(plan, "brokerBudgetDigest") ||
 		observation.F.Revision != strconv.FormatUint(currentFloor.Authority.Committed.Revision, 10) ||
 		observation.F.Operation != currentFloor.Authority.Committed.Operation ||
 		observation.F.Digest != currentFloor.Authority.Committed.Digest {

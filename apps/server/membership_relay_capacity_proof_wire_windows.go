@@ -97,7 +97,7 @@ func (session *relayWindowsOrdinaryAuthoritySession) getCapacityProof(ctx contex
 		relayCapacityString(command.record, "hostAuthorityHead") != localF.Digest {
 		return nil, errRelayHostObservationDenied
 	}
-	observedNonce, err := session.observeCapacityNonce(ctx, store)
+	observedNonce, err := session.observeCapacityNonceMode(ctx, store, true)
 	if err != nil {
 		return nil, errRelayHostObservationDenied
 	}

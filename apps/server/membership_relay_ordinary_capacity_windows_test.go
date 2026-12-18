@@ -3,9 +3,13 @@
 package main
 
 import (
+	"context"
+	"database/sql"
 	"encoding/json"
 	"strings"
 	"testing"
+
+	"pawtalk/server/internal/relaypolicy"
 )
 
 func TestWindowsOrdinaryCapacityObservationReadsOneSnapshotWithoutGenesis(t *testing.T) {
@@ -79,6 +83,63 @@ func TestWindowsOrdinaryCapacityObservationReadsOneSnapshotWithoutGenesis(t *tes
 	if json.Unmarshal(raw, &observation) != nil || observation.Schema != "POPULATED" ||
 		observation.S == nil || observation.C == nil {
 		t.Fatalf("populated S/C was not observed: %s", raw)
+	}
+	if _, err := readRelayWindowsCapacityProofObservation(t.Context(), store, binding); err == nil {
+		t.Fatal("OPEN proof observed absent broker budgets")
+	}
+	stream, err := relaypolicy.DeviceMailboxBrokerStreamID(fixture.scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.ExecContext(t.Context(), `INSERT INTO relay_device_mailbox_broker_budget
+		(relay_id,generation_id,stream_id,max_records,max_bytes,payload_overhead_bytes,marker_bytes)
+		VALUES (?,?,?,?,?,?,?)`, fixture.scope.RelayID, fixture.scope.GenerationID, stream, 10, 8192, 512, 512); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readRelayWindowsCapacityProofObservation(t.Context(), store, binding); err == nil {
+		t.Fatal("OPEN proof observed a partial broker budget")
+	}
+	if _, err := store.db.ExecContext(t.Context(), `DELETE FROM relay_device_mailbox_broker_budget
+		WHERE relay_id=? AND generation_id=?`, fixture.scope.RelayID, fixture.scope.GenerationID); err != nil {
+		t.Fatal(err)
+	}
+	budgetHead, err := fixture.gate.change(t.Context(), strings.Repeat("b", 64), func(ctx context.Context, tx *sql.Tx) error {
+		if err := relaypolicy.ProvisionDeviceMailboxBrokerBudget(ctx, tx, fixture.scope,
+			relaypolicy.DeviceMailboxBrokerBudget{StreamID: stream, MaxRecords: 10, MaxBytes: 8192,
+				PayloadOverheadBytes: 512, MarkerBytes: 512}); err != nil {
+			return err
+		}
+		return relaypolicy.ProvisionFirstContactBrokerBudget(ctx, tx, fixture.scope,
+			relaypolicy.FirstContactBrokerBudget{MaxEnvelopeBytes: 32, MaxReservedBytes: 32,
+				MaxReservations: 1, MaxRetainedReservations: 1, Resolutions: true})
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	budgetTx, err := store.db.BeginTx(t.Context(), &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	observedBudgets, budgetErr := readRelayCapacityBrokerBudgetObservation(t.Context(), budgetTx, fixture.scope)
+	checkedF, fErr := (relayAuthorityDatabase{db: store.db, scope: fixture.scope,
+		maxRows: relayStartupMaxAuthorityRows}).current(t.Context(), budgetTx)
+	checkedSchema, _, schemaErr := readRelayCapacitySchemaSnapshotTx(t.Context(), budgetTx)
+	_ = budgetTx.Rollback()
+	if budgetErr != nil || observedBudgets["state"] != "PINNED" || fErr != nil ||
+		checkedF != budgetHead || schemaErr != nil || checkedSchema != relayCapacitySchemaPopulated {
+		t.Fatalf("test snapshot was not qualified: budgets=%v/%v F=%v/%v S=%v/%v",
+			observedBudgets, budgetErr, checkedF, fErr, checkedSchema, schemaErr)
+	}
+	proofRaw, err := readRelayWindowsCapacityProofObservation(t.Context(), store, binding)
+	var proofObservation struct {
+		WireVersion string         `json:"wireVersion"`
+		F           map[string]any `json:"f"`
+		Budgets     map[string]any `json:"brokerBudgets"`
+	}
+	if err != nil || json.Unmarshal(proofRaw, &proofObservation) != nil ||
+		proofObservation.WireVersion != "3" || proofObservation.F["digest"] != budgetHead.Digest ||
+		proofObservation.Budgets["state"] != "PINNED" {
+		t.Fatalf("OPEN proof did not bind F and both budgets: %v, %s", err, proofRaw)
 	}
 	if _, err := store.db.ExecContext(t.Context(), `DROP TABLE relay_capacity_projection`); err != nil {
 		t.Fatal(err)
