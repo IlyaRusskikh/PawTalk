@@ -105,6 +105,10 @@ func windowsRelayCapacityProofLocked(lease *windowsRelayHostOperationLease,
 	}
 	last := records[len(records)-1]
 	phase := windowsRelayCapacityRecordString(last, "phase")
+	if phase == "OPEN_CONFIRMED" && revision == 1 &&
+		windowsRelayCapacityRecordString(last, "schemaVersion") != "2" {
+		return nil, errWindowsRelayCapacityProof
+	}
 	command, ok := last["command"].(map[string]any)
 	if !ok || (phase != "OPEN_INTENT" && phase != "OPEN_CONFIRMED") ||
 		windowsRelayCapacityRecordString(command, "desiredState") != "OPEN" ||

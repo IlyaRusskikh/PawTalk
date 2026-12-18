@@ -33,6 +33,8 @@ var windowsRelayCapacityCommandFields = []string{"wireVersion", "commandRevision
 var windowsRelayCapacityCommandRecordFields = []string{"schemaVersion", "project", "hostAuthorityID",
 	"authorityEpoch", "phase", "command", "commandDigest", "previousRecordDigest",
 	"recordDigest", "observedServerRevision", "observedServerDigest"}
+var windowsRelayCapacityOpenEpochFields = append(append([]string(nil), windowsRelayCapacityCommandRecordFields...),
+	"serverPID", "serverCreatedFiletime", "serverServiceSID", "serverImageSHA256")
 
 type windowsRelayCapacityCommandJournal struct {
 	control  string
@@ -85,8 +87,15 @@ func windowsRelayCapacityCommandRecordDigest(record map[string]any) string {
 
 func windowsRelayCapacityCommandRecordValid(record map[string]any, identity windowsRelayCapacityIdentityRecord,
 	previous string) bool {
-	if !windowsRelayCapacityExactFields(record, windowsRelayCapacityCommandRecordFields) ||
-		windowsRelayCapacityRecordString(record, "schemaVersion") != "1" ||
+	phase := windowsRelayCapacityRecordString(record, "phase")
+	schema := windowsRelayCapacityRecordString(record, "schemaVersion")
+	fields := windowsRelayCapacityCommandRecordFields
+	if phase == "OPEN_CONFIRMED" && schema == "2" {
+		fields = windowsRelayCapacityOpenEpochFields
+	}
+	if !windowsRelayCapacityExactFields(record, fields) ||
+		(schema != "1" && schema != "2") ||
+		(phase == "OPEN_CONFIRMED") != (schema == "2") ||
 		windowsRelayCapacityRecordString(record, "project") != identity.Project ||
 		windowsRelayCapacityRecordString(record, "hostAuthorityID") != identity.HostAuthorityID ||
 		windowsRelayCapacityRecordString(record, "authorityEpoch") != identity.AuthorityEpoch ||
@@ -98,6 +107,16 @@ func windowsRelayCapacityCommandRecordValid(record map[string]any, identity wind
 	}
 	if _, ok := windowsRelayCapacityRecordDecimal(windowsRelayCapacityRecordString(record, "observedServerRevision"), false); !ok {
 		return false
+	}
+	if phase == "OPEN_CONFIRMED" && schema == "2" {
+		pid, pidOK := windowsRelayCapacityRecordDecimal(windowsRelayCapacityRecordString(record, "serverPID"), true)
+		created := windowsRelayCapacityRecordString(record, "serverCreatedFiletime")
+		if !pidOK || pid > 1<<32-1 || len(created) != 16 ||
+			!windowsRelayLaunchHex(created, 16) || created == "0000000000000000" ||
+			!windowsRelayCapacityRecordHex(windowsRelayCapacityRecordString(record, "serverImageSHA256"), false) ||
+			windowsRelayCapacityRecordString(record, "serverServiceSID") == "" {
+			return false
+		}
 	}
 	command, ok := record["command"].(map[string]any)
 	if !ok || windowsRelayCapacityRecordString(command, "hostAuthorityID") != identity.HostAuthorityID ||
@@ -375,8 +394,11 @@ func initializeWindowsRelayCapacityCommandJournal(lease *windowsRelayHostOperati
 func (j *windowsRelayCapacityCommandJournal) appendLocked(lease *windowsRelayHostOperationLease,
 	phase string, command map[string]any, observedRevision, observedDigest string,
 	verifiedServerC func(map[string]any, string, string) bool,
-	verifiedTransition func(string, map[string]any) bool) (map[string]any, error) {
+	verifiedTransition func(string, map[string]any) bool, epoch ...map[string]string) (map[string]any, error) {
 	if j == nil || lease == nil || lease.file == 0 || lease.control != j.control {
+		return nil, errWindowsRelayCapacityCommandJournal
+	}
+	if (phase == "OPEN_CONFIRMED") != (len(epoch) == 1) {
 		return nil, errWindowsRelayCapacityCommandJournal
 	}
 	current, err := openWindowsRelayCapacityHostIdentity(j.control, j.identity.Project, j.owner)
@@ -442,6 +464,15 @@ func (j *windowsRelayCapacityCommandJournal) appendLocked(lease *windowsRelayHos
 		"phase": phase, "command": command, "commandDigest": commandDigest,
 		"previousRecordDigest": previous, "observedServerRevision": observedRevision,
 		"observedServerDigest": observedDigest}
+	if len(epoch) != 0 {
+		if phase != "OPEN_CONFIRMED" || len(epoch) != 1 || len(epoch[0]) != 4 {
+			return nil, errWindowsRelayCapacityCommandJournal
+		}
+		record["schemaVersion"] = "2"
+		for _, field := range []string{"serverPID", "serverCreatedFiletime", "serverServiceSID", "serverImageSHA256"} {
+			record[field] = epoch[0][field]
+		}
+	}
 	record["recordDigest"] = windowsRelayCapacityCommandRecordDigest(record)
 	used := make(map[string]struct{}, len(records))
 	for _, prior := range records {

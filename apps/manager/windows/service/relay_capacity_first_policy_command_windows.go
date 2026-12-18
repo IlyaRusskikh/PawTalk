@@ -216,6 +216,7 @@ func (owner *windowsRelayResidentOwner) commitFirstCapacityPolicyNative(ctx cont
 		active.session.mu.Unlock()
 		return matched && owner.communityCurrent.Load() == active && active.live() &&
 			ctx.Err() == nil && owner.life.Err() == nil &&
+			windowsRelaySameSignedCapacityObservation(active.session, observedSequence, observedRaw) &&
 			windowsRelayCapacityEmptyWitnessMatches(fresh, active.session.capacitySnapshot.Load(),
 				active.session.policySnapshot.Load())
 	}

@@ -63,6 +63,11 @@ func (host *windowsRelayCapacityManagedHost) getCapacity(ctx context.Context, co
 	if !host.currentCommand(command) || host.store == nil || ctx == nil || ctx.Err() != nil {
 		return nil, errRelayCapacityLifecycle
 	}
+	if command.revision == 2 && relayCapacityString(command.record, "capacityRevision") == "1" {
+		if len(priorProjection) == 0 || host.session.confirmCapacityFirstOpen(ctx, host.store, command) != nil {
+			return nil, errRelayCapacityFirstConfirmationPending
+		}
+	}
 	return host.session.getCapacityProof(ctx, host.store, command, localF, priorProjection, clock)
 }
 

@@ -37,6 +37,16 @@ func parseWindowsRelayCapacityFirstOpenCommand(raw string) (windowsRelayCapacity
 	return c, string(canonical) == raw
 }
 
+func windowsRelaySameSignedCapacityObservation(session *windowsRelayCommunityAuthoritySession,
+	sequence uint64, raw []byte) bool {
+	if session == nil || sequence == 0 || len(raw) == 0 {
+		return false
+	}
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	return session.capacitySequence == sequence && bytes.Equal(session.capacityObserved, raw)
+}
+
 // The operator publishes only OPEN_INTENT. Server independently obtains a
 // request-local Host proof, commits S/C closed, and waits for Host confirmation.
 func (owner *windowsRelayResidentOwner) beginFirstCapacityOpenNative(ctx context.Context, raw string,
@@ -174,6 +184,7 @@ func (owner *windowsRelayResidentOwner) beginFirstCapacityOpenNative(ctx context
 	stillCurrent := func() bool {
 		return authorized() && ctx.Err() == nil && owner.life.Err() == nil &&
 			owner.communityCurrent.Load() == active && active.live() &&
+			windowsRelaySameSignedCapacityObservation(active.session, sequence, observed) &&
 			windowsRelayCapacityEmptyWitnessMatches(fresh, active.session.capacitySnapshot.Load(),
 				active.session.policySnapshot.Load()) &&
 			windowsRelayCapacityCommandCurrentF(owner.root, control, command.Project, next)

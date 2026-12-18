@@ -197,12 +197,23 @@ func TestWindowsRelayCapacityCommandJournalFirstWitnessAndRecovery(t *testing.T)
 		nil, approve); err == nil {
 		t.Fatal("unverified OPEN confirmation")
 	}
+	epoch := map[string]string{"serverPID": "1234", "serverCreatedFiletime": "01dafe11deadbeef",
+		"serverServiceSID": "S-1-5-80-1234", "serverImageSHA256": strings.Repeat("a", 64)}
+	invalidEpoch := map[string]string{"serverPID": "0", "serverCreatedFiletime": epoch["serverCreatedFiletime"],
+		"serverServiceSID": epoch["serverServiceSID"], "serverImageSHA256": epoch["serverImageSHA256"]}
 	if _, err := j.appendLocked(lease, "OPEN_CONFIRMED", open, "2", openDigest,
-		verifyC, approve); err != nil {
+		verifyC, approve, invalidEpoch); err == nil {
+		t.Fatal("OPEN confirmation accepted invalid process epoch")
+	}
+	if _, err := j.appendLocked(lease, "OPEN_CONFIRMED", open, "2", openDigest,
+		verifyC, approve, epoch); err != nil {
 		t.Fatal(err)
 	}
 	if records, err := j.readLocked(); err != nil || len(records) != 5 {
 		t.Fatalf("command chain: %v", err)
+	} else if last := records[len(records)-1]; windowsRelayCapacityRecordString(last, "schemaVersion") != "2" ||
+		windowsRelayCapacityRecordString(last, "serverCreatedFiletime") != epoch["serverCreatedFiletime"] {
+		t.Fatal("OPEN confirmation lost exact process epoch")
 	}
 	if reopened, err := openWindowsRelayCapacityCommandJournal(lease.control, identity, owner); err != nil {
 		t.Fatalf("protected reopen: %v", err)

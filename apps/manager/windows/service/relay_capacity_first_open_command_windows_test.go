@@ -30,3 +30,21 @@ func TestWindowsRelayFirstOpenRequiresSeparateCanonicalAction(t *testing.T) {
 		t.Fatal("missing pinned Community accepted")
 	}
 }
+
+func TestWindowsRelayFirstOpenRejectsReplacedSignedBudgetObservation(t *testing.T) {
+	session := &windowsRelayCommunityAuthoritySession{capacitySequence: 4,
+		capacityObserved: []byte(`{"wireVersion":"3","brokerBudgets":{"state":"PINNED"}}`)}
+	original := append([]byte(nil), session.capacityObserved...)
+	if !windowsRelaySameSignedCapacityObservation(session, 4, original) {
+		t.Fatal("original signed observation rejected")
+	}
+	session.capacitySequence = 5
+	if windowsRelaySameSignedCapacityObservation(session, 4, original) {
+		t.Fatal("newer same-F observation accepted")
+	}
+	session.capacitySequence = 4
+	session.capacityObserved = []byte(`{"wireVersion":"3","brokerBudgets":{"state":"CHANGED"}}`)
+	if windowsRelaySameSignedCapacityObservation(session, 4, original) {
+		t.Fatal("changed budget bytes accepted under old sequence")
+	}
+}
