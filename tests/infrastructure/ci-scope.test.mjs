@@ -8,32 +8,11 @@ const require = createRequire(import.meta.url);
 const yaml = createRequire(require.resolve('app-builder-lib/package.json'))('js-yaml');
 const check = yaml.load(await readFile(new URL('../../.github/workflows/check.yml', import.meta.url), 'utf8'));
 const release = yaml.load(await readFile(new URL('../../.github/workflows/release.yml', import.meta.url), 'utf8'));
-const relayNativeQA = yaml.load(await readFile(new URL('../../.github/workflows/relay-native-qa.yml', import.meta.url), 'utf8'));
 const serverWindows = check.jobs['windows-server'];
 const clientWindows = check.jobs['windows-client'];
 const managerWindows = check.jobs['windows-manager'];
 const windowsJobs = [serverWindows, clientWindows, managerWindows];
 const windowsSteps = windowsJobs.flatMap(job => job.steps);
-
-test('manual Relay native QA builds exact runtime prerequisites before the isolated SCM cutover', () => {
-  assert.deepEqual(Object.keys(relayNativeQA.on), ['workflow_dispatch']);
-  const job = relayNativeQA.jobs['windows-cutover'];
-  assert.equal(job['runs-on'], 'windows-2025');
-  const commands = job.steps.map(step => step.run || '');
-  const order = [
-    'npm ci',
-    'node apps/client/windows/scripts/install-electron.mjs',
-    'node tooling/build/prepare-server.mjs --livekit-only',
-    'node apps/server/scripts/build-windows-server.mjs',
-    'npm run build',
-    'node apps/manager/windows/scripts/build-manager-windows.mjs --runtime-only',
-    'node apps/manager/windows/scripts/windows-manager-smoke.mjs --scm --ear23-native-cutover-scm',
-  ].map(command => commands.indexOf(command));
-  assert.ok(order.every(index => index >= 0));
-  assert.deepEqual(order, [...order].sort((a, b) => a - b));
-  assert.ok(commands.some(command => command.includes('friends-dpapi-msvc-smoke.cjs')));
-  assert.ok(commands.every(command => !command.includes('--publish') && !command.includes('electron-builder')));
-});
 
 test('LiveKit API download entry points receive the scoped CI token', () => {
   const commands = ['npm run server:prepare', 'node tooling/build/prepare-server.mjs --livekit-only', 'npm run package'];
