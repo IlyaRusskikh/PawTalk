@@ -93,7 +93,7 @@ func windowsRelayCapacityCommandCurrentF(root, control, project string, command 
 func handleWindowsRelayNativeCommandPoll(ctx context.Context, session *windowsRelayCommunityAuthoritySession,
 	raw []byte, live func() bool, root string, owner *windows.SID, artifactSHA string) ([]byte, error) {
 	if ctx == nil || ctx.Err() != nil || session == nil || live == nil || !live() ||
-		owner == nil || !owner.IsValid() || rejectDuplicateJSON(raw) != nil {
+		owner == nil || !owner.IsValid() || len(raw) > windowsRelayFrameLimit || rejectDuplicateJSON(raw) != nil {
 		return nil, errWindowsRelayCapacityCommandWire
 	}
 	var request windowsRelayCapacityPollRequest
