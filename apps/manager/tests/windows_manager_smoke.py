@@ -380,9 +380,15 @@ def native_capacity_cutover_qa(controller, archive_sha):
             connection.request('GET', path)
             response = connection.getresponse(); response.read()
             return response.status
+    def assert_relay_closed():
+        status = community_status('/api/dm/v1/capabilities')
+        # A protected Community router can answer 404, the older API router
+        # answers 426, and a managed but closed Relay answers 503. None
+        # advertises capabilities or grants a Relay operation.
+        assert status in (404, 426, 503), f'DM capabilities exposed during Community-only transition: {status}'
     assert community_status('/api/config') == 200
     assert community_status('/rtc/') == 200
-    assert community_status('/api/dm/v1/capabilities') == 426, 'DM opened during Community-only transition'
+    assert_relay_closed()
 
     continuation = json.dumps({'action': 'continue-native', 'project': installed['project'],
                                'relayId': relay_id, 'generation': generation,
@@ -403,7 +409,7 @@ def native_capacity_cutover_qa(controller, archive_sha):
         assert time.monotonic() < deadline, 'Server did not create an empty capacity schema'
         time.sleep(1)
     assert community_status('/api/config') == 200
-    assert community_status('/api/dm/v1/capabilities') == 426
+    assert_relay_closed()
     print('PASS isolated SCM native cutover: operator, quiesce, Community-only restart, rebound, EMPTY S/C')
 
 try:
