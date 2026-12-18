@@ -196,6 +196,9 @@ func handleWindowsRelayNativeCommunityCall(ctx context.Context, session *windows
 		bytes.Contains(request, []byte(`"SCHEMA_CONFIRM"`)) {
 		return handleWindowsRelayNativeSchemaCall(ctx, session, request, live, root, owner, artifactSHA)
 	}
+	if bytes.Contains(request, []byte(`"operation":"capacity-poll"`)) {
+		return handleWindowsRelayNativeCommandPoll(ctx, session, request, live, root, owner, artifactSHA)
+	}
 	if !bytes.Equal(request, []byte(`{"operation":"capacity-wait"}`)) {
 		return session.handle(ctx, request, live)
 	}
