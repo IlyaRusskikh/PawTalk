@@ -87,6 +87,34 @@ func TestWindowsRelayHostOperationLeaseAllowsDurableControlFlush(t *testing.T) {
 	}
 }
 
+func TestWindowsRelayHostOperationPrimesNativeFloorLockBeforeCutover(t *testing.T) {
+	control, ordinaryPins := fixtureWindowsRelayHostOperation(t, []byte("0"))
+	ordinaryPins.close()
+	parents, err := pinWindowsRelayLaunchDirectoriesWithControlWriteShare(control, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lease, err := lockWindowsRelayHostOperationFile(t.Context(), control, parents, testWindowsRelayFloorOwner)
+	if err != nil {
+		parents.close()
+		t.Fatal(err)
+	}
+	defer lease.close()
+	writer, err := openWindowsRelayFloorDirectory(lease.control, testWindowsRelayFloorOwner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writer.close()
+	if _, err := os.Stat(filepath.Join(control, "relay-floor-write.lock")); err != nil {
+		t.Fatal(err)
+	}
+	existing, err := openWindowsRelayFloorDirectoryExisting(lease.control, testWindowsRelayFloorOwner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	existing.close()
+}
+
 func TestWindowsRelayHostOperationLockRejectsMissingOrChangedMarker(t *testing.T) {
 	for _, variant := range []struct {
 		name   string

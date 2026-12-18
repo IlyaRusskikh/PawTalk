@@ -242,6 +242,19 @@ func (owner *windowsRelayResidentOwner) prepareCapacityNative(ctx context.Contex
 		owner.capacityPrepareStage.Store(9)
 		return true
 	}
+	// Legacy Manager never created the native F writer lock. Establish it only
+	// during this explicit, still-virgin operator preparation. Quiesce and all
+	// recovery paths continue to require the existing verified lock.
+	owner.capacityPrepareStage.Store(31)
+	if !authorizedOperator() || !verifiedLive(activation, windowsRelayInstalledArtifactDigest(current.imageSHA256)) {
+		return nil, errWindowsRelayCapacityOperatorCommand
+	}
+	owner.capacityPrepareStage.Store(31)
+	writer, err := openWindowsRelayFloorDirectory(lease.control, windowsRelayFloorControlSecurity)
+	if err != nil {
+		return nil, errWindowsRelayCapacityOperatorCommand
+	}
+	writer.close()
 	owner.capacityPrepareStage.Store(6)
 	permit, err := prepareWindowsRelayCapacityOperatorIntentForOwner(lease, user.User.Sid, activation,
 		windowsRelayInstalledArtifactDigest(current.imageSHA256),
