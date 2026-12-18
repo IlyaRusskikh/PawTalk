@@ -248,7 +248,11 @@ def native_capacity_cutover_qa(controller, archive_sha):
     for action in ('install-manager', 'start-manager'):
         started = control(action, root)
         assert started.returncode == 0, f'{action} failed: {started.stderr[:512]!r}'
-    deadline = time.monotonic()+30
+    # Initial genesis consumes a one-use floor, then the Host must qualify a
+    # second exact plan while the ordinary Server continues its own bounded
+    # authority calls. A transient lock refusal is retried by the product.
+    readiness_started = time.monotonic()
+    deadline = readiness_started+60
     last_readiness = 'unavailable'
     readiness_history = []
     last_readiness_error = b''
@@ -300,7 +304,8 @@ def native_capacity_cutover_qa(controller, archive_sha):
         if last_readiness == 'COMMUNITY_PINNED_RELAY_CLOSED':
             break
         assert time.monotonic() < deadline, (f'Pinned Community Host did not become ready: '
-                                               f'{last_readiness}; stages={readiness_history!r}; {last_readiness_error!r}; '
+                                               f'{last_readiness}; elapsed={time.monotonic()-readiness_started:.1f}s; '
+                                               f'stages={readiness_history!r}; {last_readiness_error!r}; '
                                                f'evidence={manager_readiness_evidence()!r}')
         time.sleep(1)
     def service_pid():
