@@ -158,11 +158,10 @@ func validWindowsRelayCapacityObservation(raw []byte, binding windowsRelayWorker
 				return false
 			}
 		}
-		// The Server's F and S/C must describe one observed authority state.
-		// A well-formed C for an older or foreign F is not a current snapshot.
-		if command["hostAuthorityHead"] != f.Digest {
-			return false
-		}
+		// C can legitimately name a historical F while the current F has
+		// advanced for the next policy. Parsing retains that signed Server
+		// fact only; authorization must separately prove the old head is an
+		// ancestor and match the current Host F before using this snapshot.
 		if !validWindowsRelayCapacityDecimal(command["capacityRevision"]) {
 			return false
 		}

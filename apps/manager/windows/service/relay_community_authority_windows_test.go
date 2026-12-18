@@ -120,8 +120,8 @@ func TestWindowsRelayCapacityObservationValidatesSCCommandLink(t *testing.T) {
 	}
 	command["hostAuthorityHead"] = strings.Repeat("f", 64)
 	c["commandDigest"] = commandDigest()
-	if validWindowsRelayCapacityObservation(build(), binding) {
-		t.Fatal("command with stale F digest accepted")
+	if !validWindowsRelayCapacityObservation(build(), binding) {
+		t.Fatal("historical C was discarded before Host lineage verification")
 	}
 	command["hostAuthorityHead"] = strings.Repeat("4", 64)
 	c["commandDigest"] = commandDigest()

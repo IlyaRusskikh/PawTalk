@@ -59,8 +59,7 @@ func windowsRelayCapacityParsePopulatedSnapshot(raw []byte, binding windowsRelay
 	digest, digestErr := windowsRelayCapacityCommandDigest(command)
 	if err != nil || digestErr != nil || !bytes.Equal(canonical, observation.C.Command) ||
 		digest != observation.C.CommandDigest ||
-		windowsRelayCapacityRecordString(command, "commandRevision") != observation.C.CommandRevision ||
-		windowsRelayCapacityRecordString(command, "hostAuthorityHead") != observation.F.Digest {
+		windowsRelayCapacityRecordString(command, "commandRevision") != observation.C.CommandRevision {
 		return nil
 	}
 	for _, name := range []string{"hostAuthorityID", "authorityEpoch", "relayID", "relayGeneration",
