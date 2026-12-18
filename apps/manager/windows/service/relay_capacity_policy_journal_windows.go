@@ -59,7 +59,7 @@ func windowsRelayCapacityJournalPath(control, kind string) (string, error) {
 
 func windowsRelayCapacityJournalAuth(key [32]byte, kind string, payload []byte) ([]byte, error) {
 	if key == [32]byte{} || len(payload) == 0 || len(payload) > windowsRelayCapacityJournalMaxRecord ||
-		(kind != "policy" && kind != "head" && kind != "witness" && kind != "anchor") {
+		(kind != "policy" && kind != "head" && kind != "witness" && kind != "anchor" && kind != "command") {
 		return nil, errWindowsRelayCapacityPolicyJournal
 	}
 	domain := []byte("pawtalk/relay-capacity/" + kind + "/journal/v1")

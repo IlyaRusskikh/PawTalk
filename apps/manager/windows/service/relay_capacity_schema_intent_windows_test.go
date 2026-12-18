@@ -187,6 +187,7 @@ func TestWindowsRelayCapacityFirstIntentSurvivesBothRootLosses(t *testing.T) {
 	}
 	for _, path := range []string{
 		filepath.Join(journal.root, windowsRelayCapacitySchemaVirgin),
+		filepath.Join(journal.root, windowsRelayCapacityCommandVirgin),
 		filepath.Join(journal.root, windowsRelayCapacitySchemaKey),
 		journal.root,
 		filepath.Join(identity.root, windowsRelayCapacityIdentityFile),

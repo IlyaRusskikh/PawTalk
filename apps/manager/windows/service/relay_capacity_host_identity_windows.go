@@ -375,6 +375,12 @@ func initializeWindowsRelayCapacityHostIdentity(lease *windowsRelayHostOperation
 	if err := windowsRelayCapacityCreateProtected(filepath.Join(schema, windowsRelayCapacitySchemaVirgin), owner, virgin[:]); err != nil {
 		return nil, errors.Join(errWindowsRelayCapacityHostIdentity, err)
 	}
+	if _, err := rand.Read(virgin[:]); err != nil {
+		return nil, err
+	}
+	if err := windowsRelayCapacityCreateProtected(filepath.Join(schema, windowsRelayCapacityCommandVirgin), owner, virgin[:]); err != nil {
+		return nil, errors.Join(errWindowsRelayCapacityHostIdentity, err)
+	}
 	if err := windowsRelayCapacityFlushRoot(schema, owner); err != nil {
 		return nil, errors.Join(errWindowsRelayCapacityHostIdentity, err)
 	}
