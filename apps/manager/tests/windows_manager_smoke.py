@@ -418,14 +418,18 @@ def native_capacity_cutover_qa(controller, archive_sha):
                              f'native_pinned={state.get("nativePinned")!r}, stderr={continued.stderr[:256]!r}')
     assert json.loads(continued.stdout)['phase'] == 'RUNTIME_REBOUND'
     database = controller.runtime.data(controller.state())/'membership-v2.sqlite'
-    confirmed = controller.directory.parent/'pawtalk-relay-capacity-schema'/'relay-capacity-schema.confirmed'
     deadline = time.monotonic()+60
     while True:
         with closing(sqlite3.connect(database.as_uri()+'?mode=ro', uri=True)) as connection:
             table = connection.execute("SELECT 1 FROM sqlite_schema WHERE name='relay_capacity_projection'").fetchone()
             empty = table is not None and connection.execute('SELECT COUNT(*) FROM relay_capacity_projection').fetchone() == (0,)
-        if empty and confirmed.is_file():
-            break
+        if empty:
+            observed = subprocess.run(command+['relay-capacity-cutover-status', str(root)],
+                                      capture_output=True, timeout=20)
+            assert observed.returncode == 0, 'Installed Host schema status became unavailable'
+            state = json.loads(observed.stdout)
+            if state.get('schemaPhase') == 'SCHEMA_CONFIRMED':
+                break
         if time.monotonic() >= deadline:
             observed = subprocess.run(command+['relay-capacity-cutover-status', str(root)],
                                       capture_output=True, timeout=20)
@@ -443,7 +447,7 @@ def native_capacity_cutover_qa(controller, archive_sha):
                     recent)))[-3:],
             }
             raise AssertionError('Server did not create an empty capacity schema: '
-                                 f'table={table is not None}, empty={empty}, confirmed={confirmed.is_file()}, '
+                                 f'table={table is not None}, empty={empty}, '
                                  f'host={state!r}, server_events={events!r}')
         time.sleep(1)
     assert community_status('/api/config') == 200
@@ -991,9 +995,28 @@ finally:
         for target in roots:
             if target.parent.resolve()!=Path(os.environ['ProgramData']).resolve() or not target.name.startswith('PawTalk-CI-'):
                 raise RuntimeError('Unsafe SCM test cleanup path')
-            try:remove_owned_tree(target,Path(os.environ['ProgramData']),'PawTalk-CI-')
-            except OSError as error:
-                cleanup_errors.append(f'{type(error).__name__}: {target.name}; operation={error.filename}; winerror={getattr(error,"winerror",None)}')
+            try:
+                if native_cutover_qa:
+                    # The real Host deliberately leaves SYSTEM-owned recovery
+                    # evidence after uninstall. Reclaim only these exact
+                    # disposable CI trees after both services have stopped.
+                    for evidence in (target/'var/lib/pawtalk-manager/relay-host-authority',
+                                     target/'var/lib/pawtalk-host-identity',
+                                     target/'var/lib/pawtalk-relay-capacity-schema'):
+                        if not os.path.lexists(evidence):
+                            continue
+                        if evidence.is_symlink() or (hasattr(evidence,'is_junction') and evidence.is_junction()):
+                            raise ValueError('Linked Host evidence in disposable CI root')
+                        subprocess.run(['takeown.exe','/F',str(evidence),'/A','/R','/D','Y'],
+                                       check=True,capture_output=True,timeout=90)
+                        subprocess.run(['icacls.exe',str(evidence),'/grant:r',
+                                        '*S-1-5-32-544:(OI)(CI)F','/T'],
+                                       check=True,capture_output=True,timeout=90)
+                remove_owned_tree(target,Path(os.environ['ProgramData']),'PawTalk-CI-')
+            except (OSError,ValueError,subprocess.SubprocessError) as error:
+                cleanup_errors.append(f'{type(error).__name__}: {target.name}; '
+                                      f'operation={getattr(error,"filename",None)}; '
+                                      f'winerror={getattr(error,"winerror",None)}')
         if bootstrap is not None:
             try:
                 if native_cutover_qa:

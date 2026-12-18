@@ -79,6 +79,21 @@ func TestWindowsRelayNativeWaitOnlyExactVirginRebound(t *testing.T) {
 		testWindowsRelayCapacityServerArtifact); ok {
 		t.Fatal("prepared journal falsely advertised as fresh activation")
 	}
+	phase, prepared, err := journal.read()
+	if err != nil || phase != "SCHEMA_PREPARED" || prepared == nil {
+		t.Fatalf("prepared journal unavailable: %v", err)
+	}
+	if err := journal.confirm(lease, *prepared, allow, allow); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, phase, ok := readWindowsRelayCapacitySchemaScope(root, owner, session.binding,
+		session.runtimeID, testWindowsRelayCapacityServerArtifact); !ok || phase != "SCHEMA_CONFIRMED" {
+		t.Fatal("read-only status did not verify confirmed schema")
+	}
+	if _, _, _, ok := openWindowsRelayCapacitySchemaScope(root, owner, session.binding,
+		session.runtimeID, testWindowsRelayCapacityServerArtifact); ok {
+		t.Fatal("confirmed schema reopened the first activation lane")
+	}
 }
 
 func TestWindowsRelayNativeWaitDoesNotAcceptLegacySession(t *testing.T) {

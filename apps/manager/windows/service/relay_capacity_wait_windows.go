@@ -44,6 +44,16 @@ func windowsRelayCapacityReboundReady(root string, owner *windows.SID,
 func openWindowsRelayCapacitySchemaScope(root string, owner *windows.SID,
 	binding windowsRelayWorkerBinding, runtimeID, artifactSHA string) (*windowsRelayCapacitySchemaJournal,
 	windowsRelayCapacityRuntimeRebound, string, bool) {
+	journal, rebound, phase, ok := readWindowsRelayCapacitySchemaScope(root, owner, binding, runtimeID, artifactSHA)
+	// Crash after PREPARE needs a separate recovery proof and must never be
+	// advertised as a fresh first-schema activation. CONFIRMED is observable
+	// for diagnostics but does not permit another challenge.
+	return journal, rebound, phase, ok && (phase == "VIRGIN" || phase == "SCHEMA_PREPARED")
+}
+
+func readWindowsRelayCapacitySchemaScope(root string, owner *windows.SID,
+	binding windowsRelayWorkerBinding, runtimeID, artifactSHA string) (*windowsRelayCapacitySchemaJournal,
+	windowsRelayCapacityRuntimeRebound, string, bool) {
 	control := filepath.Join(root, "var", "lib", "pawtalk-manager")
 	rebound, err := readWindowsRelayCapacityRuntimeRebound(control, owner)
 	if err != nil || rebound.ServerArtifactSHA256 != artifactSHA ||
@@ -62,9 +72,7 @@ func openWindowsRelayCapacitySchemaScope(root string, owner *windows.SID,
 		return nil, windowsRelayCapacityRuntimeRebound{}, "", false
 	}
 	phase, _, err := journal.read()
-	// Crash after PREPARE needs a separate recovery proof and must never be
-	// advertised as a fresh first-schema activation.
-	if err != nil || (phase != "VIRGIN" && phase != "SCHEMA_PREPARED") {
+	if err != nil || (phase != "VIRGIN" && phase != "SCHEMA_PREPARED" && phase != "SCHEMA_CONFIRMED") {
 		return nil, windowsRelayCapacityRuntimeRebound{}, "", false
 	}
 	return journal, rebound, phase, true

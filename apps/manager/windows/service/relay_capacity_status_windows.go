@@ -9,6 +9,8 @@ import (
 	"os"
 	"path/filepath"
 	"time"
+
+	"golang.org/x/sys/windows"
 )
 
 const (
@@ -191,6 +193,18 @@ func (owner *windowsRelayResidentOwner) capacityCutoverObservation(ctx context.C
 	}
 	nativePinned := nativeProcessPinned && nativeBootstrapIssued &&
 		owner.communityCurrent.Load() == nativeActive && nativeActive.live()
+	schemaPhase := ""
+	if nativePinned {
+		user, err := windows.GetCurrentProcessToken().GetTokenUser()
+		if err == nil && user.User.Sid.IsValid() {
+			_, _, phase, ok := readWindowsRelayCapacitySchemaScope(owner.root, user.User.Sid,
+				nativeActive.session.binding, nativeActive.session.runtimeID,
+				windowsRelayInstalledArtifactDigest(nativeActive.plan.imageSHA256))
+			if ok && owner.communityCurrent.Load() == nativeActive && nativeActive.live() {
+				schemaPhase = phase
+			}
+		}
+	}
 	pinStage := owner.communityPinLastFailed.Load()
 	if pinStage == 0 {
 		pinStage = owner.communityPinStage.Load()
@@ -202,8 +216,9 @@ func (owner *windowsRelayResidentOwner) capacityCutoverObservation(ctx context.C
 		NativeProcessPinned   bool   `json:"nativeProcessPinned"`
 		NativeBootstrapIssued bool   `json:"nativeBootstrapIssued"`
 		NativePinned          bool   `json:"nativePinned"`
+		SchemaPhase           string `json:"schemaPhase,omitempty"`
 		PinStage              uint32 `json:"pinStage"`
 	}{status, lastFailure, windowsRelayCapacityQuiesceReason(owner.capacityQuiesceFailed.Load()),
-		nativeProcessPinned, nativeBootstrapIssued, nativePinned, pinStage})
+		nativeProcessPinned, nativeBootstrapIssued, nativePinned, schemaPhase, pinStage})
 	return body
 }
