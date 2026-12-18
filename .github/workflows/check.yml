@@ -299,34 +299,34 @@ jobs:
           node apps/client/windows/scripts/friends-dpapi-msvc-smoke.cjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Build Windows Manager installer
-        if: steps.scope.outputs.manager == 'true'
+        if: steps.scope.outputs.manager == 'true' && !(inputs.component == 'manager' && inputs.ear23_native_cutover_scm_qa)
         run: node apps/manager/windows/scripts/build-manager-windows.mjs
       - name: Build Windows Manager TUI installer
-        if: steps.scope.outputs.manager == 'true'
+        if: steps.scope.outputs.manager == 'true' && !(inputs.component == 'manager' && inputs.ear23_native_cutover_scm_qa)
         run: node apps/manager/windows/scripts/build-manager-windows.mjs --tui-only
       - name: Prepare Manager test host without an installer
-        if: steps.scope.outputs.host == 'true' && steps.scope.outputs.manager != 'true'
+        if: steps.scope.outputs.host == 'true' && (steps.scope.outputs.manager != 'true' || (inputs.component == 'manager' && inputs.ear23_native_cutover_scm_qa))
         run: node apps/manager/windows/scripts/build-manager-windows.mjs --runtime-only
       - name: Verify native Relay capacity cutover with isolated Windows SCM
         if: inputs.ear23_native_cutover_scm_qa && steps.scope.outputs.host == 'true' && matrix.runner == 'windows-2025'
         run: node apps/manager/windows/scripts/windows-manager-smoke.mjs --scm --ear23-native-cutover-scm
         timeout-minutes: 25
       - name: Verify standalone Manager TUI bootstrap
-        if: steps.scope.outputs.manager == 'true'
+        if: steps.scope.outputs.manager == 'true' && !(inputs.component == 'manager' && inputs.ear23_native_cutover_scm_qa)
         run: |
           $result = & ./release/manager/windows-tui/pawtalkctl.exe --self-test
           if ($LASTEXITCODE -ne 0 -or $result -cne 'PawTalk manager protocol 1 OK') {
             throw 'Standalone Manager controller self-test failed'
           }
       - name: Verify Manager desktop UI and native tray
-        if: steps.scope.outputs.manager == 'true'
+        if: steps.scope.outputs.manager == 'true' && !(inputs.component == 'manager' && inputs.ear23_native_cutover_scm_qa)
         run: node apps/manager/windows/scripts/manager-desktop-smoke.mjs
       - name: Packaged Manager hidden startup
-        if: steps.scope.outputs.manager == 'true'
+        if: steps.scope.outputs.manager == 'true' && !(inputs.component == 'manager' && inputs.ear23_native_cutover_scm_qa)
         run: node apps/manager/windows/scripts/manager-packaged-smoke.mjs
       - name: Verify native Windows lifecycle with actual SCM services
         if: steps.scope.outputs.host == 'true'
-        run: node apps/manager/windows/scripts/windows-manager-smoke.mjs --scm ${{ steps.scope.outputs.manager == 'true' && '--installer' || '' }}
+        run: node apps/manager/windows/scripts/windows-manager-smoke.mjs --scm ${{ steps.scope.outputs.manager == 'true' && !(inputs.component == 'manager' && inputs.ear23_native_cutover_scm_qa) && '--installer' || '' }}
       - name: Verify EAR-23 Community-only recovery with isolated Windows SCM
         if: inputs.ear23_scm_qa && steps.scope.outputs.host == 'true' && matrix.runner == 'windows-2025'
         run: node apps/manager/windows/scripts/windows-manager-smoke.mjs --scm --ear23-community-scm
@@ -338,7 +338,7 @@ jobs:
           node apps/manager/windows/scripts/windows-manager-smoke.mjs --scm --protected-migration
         timeout-minutes: 25
       - name: Upload Windows Manager installer
-        if: steps.scope.outputs.manager == 'true' && matrix.runner == 'windows-2025'
+        if: steps.scope.outputs.manager == 'true' && !(inputs.component == 'manager' && inputs.ear23_native_cutover_scm_qa) && matrix.runner == 'windows-2025'
         uses: actions/upload-artifact@v6
         with:
           name: pawtalk-manager-windows

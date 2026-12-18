@@ -33,24 +33,39 @@ test('LiveKit API download entry points receive the scoped CI token', () => {
 
 // Evaluate the restricted boolean syntax used by these workflow conditions.
 // This exercises the actual YAML guards, not a second copy of the routing table.
-function evaluate(value, component, runner = 'windows-2025') {
+function evaluate(value, component, runner = 'windows-2025', extraInputs = {}) {
   const expression = value.replace(/^\s*\$\{\{/, '').replace(/\}\}\s*$/, '');
   const outputs = Object.fromEntries(Object.entries(ciScope(component)).map(([k, v]) => [k, String(v)]));
   return Function('steps', 'matrix', 'github', 'inputs', 'startsWith', 'format', 'always', `return (${expression});`)(
     { scope: { outputs } }, { runner },
     { event_name: 'push', ref: component === 'all' ? 'refs/heads/test' : `refs/tags/${component}-v1.2.3` },
-    { component }, (value, prefix) => value.startsWith(prefix),
+    { component, ...extraInputs }, (value, prefix) => value.startsWith(prefix),
     (pattern, value) => pattern.replace('{0}', value), () => true);
 }
 
-function enabled(step, component, runner) {
-  return !step.if || Boolean(evaluate(step.if, component, runner));
+function enabled(step, component, runner, extraInputs = {}) {
+  return !step.if || Boolean(evaluate(step.if, component, runner, extraInputs));
 }
 
 function artifactName(step, component, runner) {
   const name = step.with.name;
   return name.startsWith('${{') ? evaluate(name, component, runner) : name;
 }
+
+test('manual native cutover mode skips installer work while retaining exact runtime and SCM QA', () => {
+  const steps = managerWindows.steps.filter(step => enabled(step, 'manager', 'windows-2025', { ear23_native_cutover_scm_qa: true }));
+  const names = steps.map(step => step.name);
+  assert.ok(names.includes('Prepare Manager test host without an installer'));
+  assert.ok(names.includes('Verify native Relay capacity cutover with isolated Windows SCM'));
+  for (const excluded of ['Build Windows Manager installer', 'Build Windows Manager TUI installer',
+    'Verify standalone Manager TUI bootstrap', 'Verify Manager desktop UI and native tray',
+    'Packaged Manager hidden startup', 'Upload Windows Manager installer']) {
+    assert.ok(!names.includes(excluded), excluded);
+  }
+  const full = managerWindows.steps.filter(step => enabled(step, 'all', 'windows-2025', { ear23_native_cutover_scm_qa: true }));
+  assert.ok(full.some(step => step.name === 'Build Windows Manager installer'));
+  assert.ok(full.some(step => step.name === 'Upload Windows Manager installer'));
+});
 
 test('component scope fails closed and PR default retains all components', () => {
   assert.deepEqual(ciScope(), { component: 'all', client: true, server: true, manager: true, host: true, publishedServer: false });
