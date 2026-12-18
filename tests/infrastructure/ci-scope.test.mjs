@@ -14,6 +14,14 @@ const managerWindows = check.jobs['windows-manager'];
 const windowsJobs = [serverWindows, clientWindows, managerWindows];
 const windowsSteps = windowsJobs.flatMap(job => job.steps);
 
+test('installer-free Manager runtime precedes optional native Relay cutover QA', () => {
+  const runtime = managerWindows.steps.findIndex(step => step.name === 'Prepare Manager test host without an installer');
+  const native = managerWindows.steps.findIndex(step => step.name === 'Verify native Relay capacity cutover with isolated Windows SCM');
+  assert.ok(runtime >= 0 && native > runtime);
+  assert.match(managerWindows.steps[runtime].if, /manager != 'true'/u);
+  assert.match(managerWindows.steps[native].if, /ear23_native_cutover_scm_qa/u);
+});
+
 test('LiveKit API download entry points receive the scoped CI token', () => {
   const commands = ['npm run server:prepare', 'node tooling/build/prepare-server.mjs --livekit-only', 'npm run package'];
   for (const command of commands) {
@@ -256,6 +264,10 @@ for (const component of ['all', 'client', 'server', 'manager']) {
         assert.match(hostSteps[lifecycle].run, /--installer/);
       } else {
         assert.equal(tuiBootstrap, -1);
+        if (scope.host) {
+          const runtime = hostSteps.findIndex(step => step.run === 'node apps/manager/windows/scripts/build-manager-windows.mjs --runtime-only');
+          assert.ok(runtime >= 0 && runtime < lifecycle, `${component}: Manager runtime exists before native SCM QA`);
+        }
       }
       if(scope.host){
         assert.ok(renderer >= 0 && renderer < lifecycle, `${component}: renderer exists before native host UI checks`);

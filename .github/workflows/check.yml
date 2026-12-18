@@ -304,6 +304,9 @@ jobs:
       - name: Build Windows Manager TUI installer
         if: steps.scope.outputs.manager == 'true'
         run: node apps/manager/windows/scripts/build-manager-windows.mjs --tui-only
+      - name: Prepare Manager test host without an installer
+        if: steps.scope.outputs.host == 'true' && steps.scope.outputs.manager != 'true'
+        run: node apps/manager/windows/scripts/build-manager-windows.mjs --runtime-only
       - name: Verify native Relay capacity cutover with isolated Windows SCM
         if: inputs.ear23_native_cutover_scm_qa && steps.scope.outputs.host == 'true' && matrix.runner == 'windows-2025'
         run: node apps/manager/windows/scripts/windows-manager-smoke.mjs --scm --ear23-native-cutover-scm
@@ -321,9 +324,6 @@ jobs:
       - name: Packaged Manager hidden startup
         if: steps.scope.outputs.manager == 'true'
         run: node apps/manager/windows/scripts/manager-packaged-smoke.mjs
-      - name: Prepare Manager test host without an installer
-        if: steps.scope.outputs.host == 'true' && steps.scope.outputs.manager != 'true'
-        run: node apps/manager/windows/scripts/build-manager-windows.mjs --runtime-only
       - name: Verify native Windows lifecycle with actual SCM services
         if: steps.scope.outputs.host == 'true'
         run: node apps/manager/windows/scripts/windows-manager-smoke.mjs --scm ${{ steps.scope.outputs.manager == 'true' && '--installer' || '' }}
