@@ -26,6 +26,7 @@ const (
 	windowsRelayCapacityPolicyFile       = "relay-capacity-policy.journal"
 	windowsRelayCapacityHeadFile         = "relay-capacity-head.journal"
 	windowsRelayCapacityWitnessFile      = "relay-capacity-witness.journal"
+	windowsRelayCapacityAnchorFile       = "relay-capacity-authority-anchor.journal"
 	windowsRelayCapacityPolicyKey        = "relay-capacity.key"
 	windowsRelayCapacityJournalMaxRecord = 8192
 	windowsRelayCapacityJournalMaxFile   = 64 << 20
@@ -50,13 +51,15 @@ func windowsRelayCapacityJournalPath(control, kind string) (string, error) {
 		if ok {
 			return filepath.Join(root, windowsRelayCapacityWitnessFile), nil
 		}
+	case "anchor":
+		return filepath.Join(control, windowsRelayCapacityAnchorFile), nil
 	}
 	return "", errWindowsRelayCapacityPolicyJournal
 }
 
 func windowsRelayCapacityJournalAuth(key [32]byte, kind string, payload []byte) ([]byte, error) {
 	if key == [32]byte{} || len(payload) == 0 || len(payload) > windowsRelayCapacityJournalMaxRecord ||
-		(kind != "policy" && kind != "head" && kind != "witness") {
+		(kind != "policy" && kind != "head" && kind != "witness" && kind != "anchor") {
 		return nil, errWindowsRelayCapacityPolicyJournal
 	}
 	domain := []byte("pawtalk/relay-capacity/" + kind + "/journal/v1")
@@ -204,7 +207,8 @@ func initializeWindowsRelayCapacityPolicyJournal(lease *windowsRelayHostOperatio
 	}
 	for _, path := range []string{root, filepath.Join(lease.control, windowsRelayCapacityPolicyKey),
 		filepath.Join(lease.control, windowsRelayCapacityPolicyFile),
-		filepath.Join(lease.control, windowsRelayCapacityHeadFile)} {
+		filepath.Join(lease.control, windowsRelayCapacityHeadFile),
+		filepath.Join(lease.control, windowsRelayCapacityAnchorFile)} {
 		if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
 			return nil, errWindowsRelayCapacityPolicyJournal
 		}
@@ -225,7 +229,7 @@ func initializeWindowsRelayCapacityPolicyJournal(lease *windowsRelayHostOperatio
 	if err := windowsRelayCapacityCreateProtected(filepath.Join(lease.control, windowsRelayCapacityPolicyKey), owner, key[:]); err != nil {
 		return nil, errWindowsRelayCapacityPolicyJournal
 	}
-	for _, kind := range []string{"policy", "witness", "head"} {
+	for _, kind := range []string{"anchor", "policy", "witness", "head"} {
 		path, _ := windowsRelayCapacityJournalPath(lease.control, kind)
 		if err := windowsRelayCapacityCreateProtected(path, owner, nil); err != nil {
 			return nil, errWindowsRelayCapacityPolicyJournal

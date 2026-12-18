@@ -131,7 +131,7 @@ func TestWindowsRelayCapacityPolicyJournalProtectedFiles(t *testing.T) {
 	if err := windowsRelayCapacityCreateProtected(filepath.Join(control, windowsRelayCapacityPolicyKey), user.User.Sid, key[:]); err != nil {
 		t.Fatal(err)
 	}
-	for _, kind := range []string{"policy", "head", "witness"} {
+	for _, kind := range []string{"anchor", "policy", "head", "witness"} {
 		path, err := windowsRelayCapacityJournalPath(control, kind)
 		if err != nil {
 			t.Fatal(err)

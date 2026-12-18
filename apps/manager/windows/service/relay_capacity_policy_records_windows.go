@@ -128,6 +128,39 @@ func windowsRelayCapacityVerifyLimits(record map[string]any) (map[string]uint64,
 	return result, nil
 }
 
+func windowsRelayCapacityMakePolicy(identity windowsRelayCapacityIdentityRecord, relayID, generation,
+	fHead, revision, predecessor, operation string, limits map[string]any, plan map[string]any,
+	key [32]byte) (map[string]any, error) {
+	version := "1"
+	if plan != nil {
+		version = "2"
+	}
+	policy := map[string]any{"schemaVersion": version, "hostAuthorityID": identity.HostAuthorityID,
+		"authorityEpoch": identity.AuthorityEpoch, "authorityAnchor": fHead,
+		"relayID": relayID, "relayGeneration": generation, "capacityRevision": revision,
+		"previousHeadDigest": predecessor, "operationID": operation,
+		"minimumRelayCapacityProtocol": version, "limits": limits}
+	if plan != nil {
+		planRaw, err := json.Marshal(plan)
+		if err != nil {
+			return nil, errWindowsRelayCapacityPolicyRecord
+		}
+		policy["operatorPlan"] = plan
+		policy["operatorPlanDigest"] = windowsRelayCapacityRecordDigest("pawtalk/relay-capacity/operator-plan/v1", planRaw)
+	}
+	payload, err := json.Marshal(policy)
+	if err != nil {
+		return nil, errWindowsRelayCapacityPolicyRecord
+	}
+	domain, _ := windowsRelayCapacityRecordDomain("policy", version)
+	policy["policyDigest"] = windowsRelayCapacityRecordDigest(domain, payload)
+	policy["policyMAC"] = windowsRelayCapacityRecordMAC(key, domain, payload)
+	if windowsRelayCapacityVerifyPolicy(policy, key) != nil {
+		return nil, errWindowsRelayCapacityPolicyRecord
+	}
+	return policy, nil
+}
+
 func windowsRelayCapacityVerifyPolicy(record map[string]any, key [32]byte) error {
 	version := windowsRelayCapacityRecordString(record, "schemaVersion")
 	domain, supported := windowsRelayCapacityRecordDomain("policy", version)
@@ -242,6 +275,29 @@ func windowsRelayCapacityMakeHead(policy map[string]any, key [32]byte) (map[stri
 	return head, nil
 }
 
+func windowsRelayCapacityMakeWitness(policy, head map[string]any, previous string,
+	key [32]byte) (map[string]any, error) {
+	headDigest, err := windowsRelayCapacityVerifyHead(head, policy, key)
+	if err != nil || !windowsRelayCapacityRecordHex(previous, true) {
+		return nil, errWindowsRelayCapacityPolicyRecord
+	}
+	witness := map[string]any{"schemaVersion": policy["schemaVersion"],
+		"hostAuthorityID": policy["hostAuthorityID"], "authorityEpoch": policy["authorityEpoch"],
+		"relayID": policy["relayID"], "relayGeneration": policy["relayGeneration"],
+		"highestCapacityRevision": policy["capacityRevision"], "policyDigest": policy["policyDigest"],
+		"capacityHeadDigest": headDigest, "previousWitnessDigest": previous,
+		"operationID":                  policy["operationID"],
+		"minimumRelayCapacityProtocol": policy["minimumRelayCapacityProtocol"]}
+	version := windowsRelayCapacityRecordString(policy, "schemaVersion")
+	domain, _ := windowsRelayCapacityRecordDomain("witness", version)
+	payload, _ := json.Marshal(witness)
+	witness["witnessMAC"] = windowsRelayCapacityRecordMAC(key, domain, payload)
+	if _, err := windowsRelayCapacityVerifyWitness(witness, head, policy, key); err != nil {
+		return nil, errWindowsRelayCapacityPolicyRecord
+	}
+	return witness, nil
+}
+
 func windowsRelayCapacitySameLineage(a, b map[string]any) bool {
 	for _, field := range []string{"hostAuthorityID", "authorityEpoch", "relayID", "relayGeneration"} {
 		if windowsRelayCapacityRecordString(a, field) != windowsRelayCapacityRecordString(b, field) {
@@ -316,6 +372,13 @@ func (j *windowsRelayCapacityPolicyJournal) storageState() (string, uint64, erro
 				return "", 0, errWindowsRelayCapacityPolicyRecord
 			}
 		}
+	}
+	anchorPending, err := j.anchorState(policies)
+	if err != nil {
+		return "", 0, errWindowsRelayCapacityPolicyRecord
+	}
+	if anchorPending {
+		return "ANCHOR_PENDING", uint64(len(heads)), nil
 	}
 	if len(policies) == 0 {
 		return "EMPTY", 0, nil

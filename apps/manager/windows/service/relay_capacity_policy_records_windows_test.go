@@ -81,6 +81,21 @@ func TestWindowsRelayCapacityV2RecordCrossLanguageVector(t *testing.T) {
 		key[i] = byte(i + 1)
 	}
 	policy, head, witness := testWindowsRelayCapacityV2Records(t, key, true)
+	anchor, err := windowsRelayCapacityMakeAnchor(policy, "1", strings.Repeat("7", 64),
+		strings.Repeat("3", 64), windowsRelayCapacityZeroDigest, key)
+	if err != nil || windowsRelayCapacityVerifyAnchor(anchor, policy, key) != nil ||
+		anchor["anchorDigest"] != "d2e9e0e84324c4ed4f30054b2dbd8d54c636ec949c9c019cebf2539b68882099" ||
+		anchor["anchorMAC"] != "2ef96cc06330c5d27d7f247f4c527bcea9f0e60e000fd0f86b3a659715d589be" {
+		t.Fatalf("v2 F anchor differs from Linux reference: %v", err)
+	}
+	badAnchor := make(map[string]any, len(anchor))
+	for k, v := range anchor {
+		badAnchor[k] = v
+	}
+	badAnchor["anchorFHead"] = strings.Repeat("8", 64)
+	if windowsRelayCapacityVerifyAnchor(badAnchor, policy, key) == nil {
+		t.Fatal("foreign F head retained anchor authority")
+	}
 	for name, mutate := range map[string]func(map[string]any){
 		"unknown field": func(p map[string]any) { p["extra"] = "1" },
 		"wrong limit":   func(p map[string]any) { p["limits"].(map[string]any)["maxProfiles"] = "51" },
@@ -206,6 +221,18 @@ func TestWindowsRelayCapacityV2StorageOrder(t *testing.T) {
 		t.Fatalf("new journal state: %s %d %v", state, revision, err)
 	}
 	policy, head, witness := testWindowsRelayCapacityV2Records(t, j.key, false)
+	anchor, err := windowsRelayCapacityMakeAnchor(policy, "1", strings.Repeat("7", 64),
+		strings.Repeat("3", 64), windowsRelayCapacityZeroDigest, j.key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	anchorRaw, _ := json.Marshal(anchor)
+	if err := j.appendFrame(lease, "anchor", anchorRaw); err != nil {
+		t.Fatal(err)
+	}
+	if state, _, err := j.storageState(); err != nil || state != "ANCHOR_PENDING" {
+		t.Fatalf("unmatched F anchor must remain pending: %s %v", state, err)
+	}
 	for _, item := range []struct {
 		kind, expected string
 		record         map[string]any
