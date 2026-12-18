@@ -328,7 +328,8 @@ def native_capacity_cutover_qa(controller, archive_sha):
     if prepared.returncode != 0:
         observed = subprocess.run(command+['relay-capacity-cutover-status', str(root)],
                                   capture_output=True, timeout=20)
-        reason = json.loads(observed.stdout).get('reason') if observed.returncode == 0 else 'status-unavailable'
+        status_data = json.loads(observed.stdout) if observed.returncode == 0 else {'reason': 'status-unavailable'}
+        reason = status_data.get('reason')
         check = subprocess.run([str(stage/'runtime/python.exe'), '-B', '-X', 'utf8', '-I',
                                 str(stage/'bootstrap/manager/pawtalkctl'), '--root', str(root),
                                 'check-windows-community-bridge-candidate'],
@@ -346,7 +347,8 @@ def native_capacity_cutover_qa(controller, archive_sha):
             r'DM Relay Host observation pending: (CAPACITY_[A-Z_]+)', recent)))[-8:]
         host_events['server_log_present'] = server_log.is_file()
         raise AssertionError('Installed operator prepare was rejected: '
-                             f'code={prepared.returncode}, reason={reason!r}, stderr={prepared.stderr[:512]!r}, '
+                             f'code={prepared.returncode}, reason={reason!r}, '
+                             f'last_failure={status_data.get("lastFailure")!r}, stderr={prepared.stderr[:512]!r}, '
                              f'bridge={check.returncode}, bridge_stderr={check.stderr[:512]!r}, '
                              f'protected_artifacts={present}, host_events={host_events}')
     result = json.loads(prepared.stdout)

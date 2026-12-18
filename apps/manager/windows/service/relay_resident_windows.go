@@ -47,6 +47,7 @@ type windowsRelayResidentOwner struct {
 	communityPinStage      atomic.Uint32
 	communityPinLastFailed atomic.Uint32
 	capacityPrepareStage   atomic.Uint32
+	capacityPrepareFailed  atomic.Uint32
 	capacityCutoverStatus  atomic.Uint32
 }
 

@@ -245,7 +245,8 @@ func (owner *windowsRelayResidentOwner) prepareCapacityNative(ctx context.Contex
 	owner.capacityPrepareStage.Store(6)
 	permit, err := prepareWindowsRelayCapacityOperatorIntentForOwner(lease, user.User.Sid, activation,
 		windowsRelayInstalledArtifactDigest(current.imageSHA256),
-		func(windowsRelayCapacityFirstIntent) bool { return authorizedOperator() }, verifiedLive)
+		func(windowsRelayCapacityFirstIntent) bool { return authorizedOperator() }, verifiedLive,
+		owner.capacityPrepareStage.Store)
 	if err != nil || permit == nil {
 		return nil, errWindowsRelayCapacityOperatorCommand
 	}

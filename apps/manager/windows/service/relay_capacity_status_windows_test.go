@@ -47,6 +47,10 @@ func TestWindowsRelayCapacityCutoverStatusRetainedMarker(t *testing.T) {
 	if got := string(owner.capacityCutoverObservation(context.Background())); !strings.Contains(got, "OPERATOR_REQUESTED_RELAY_CLOSED") {
 		t.Fatal(got)
 	}
+	owner.capacityPrepareFailed.Store(26)
+	if got := string(owner.capacityCutoverObservation(context.Background())); !strings.Contains(got, `"lastFailure":"OPERATOR_INTENT_FILE_WRITTEN"`) {
+		t.Fatal(got)
+	}
 	if err := os.WriteFile(filepath.Join(control, windowsRelayHostCutoverFilename), []byte("partial"), 0600); err != nil {
 		t.Fatal(err)
 	}

@@ -37,9 +37,15 @@ func TestWindowsRelayCapacityOperatorIntentRequiresFreshExplicitAction(t *testin
 	if _, err := os.Lstat(filepath.Join(control, windowsRelayCapacityOperatorIntentFile)); !os.IsNotExist(err) {
 		t.Fatal("failed authorization wrote an intent:", err)
 	}
-	_, err = prepareWindowsRelayCapacityOperatorIntentForOwner(lease, owner, activation, testWindowsRelayCapacityServerArtifact, allow, allowLive)
+	var stages []uint32
+	_, err = prepareWindowsRelayCapacityOperatorIntentForOwner(lease, owner, activation,
+		testWindowsRelayCapacityServerArtifact, allow, allowLive, func(stage uint32) { stages = append(stages, stage) })
 	if err != nil {
 		t.Fatal(err)
+	}
+	if len(stages) != 6 || stages[0] != 25 || stages[1] != 26 || stages[2] != 27 ||
+		stages[3] != 28 || stages[4] != 29 || stages[5] != 30 {
+		t.Fatal("operator intent did not report durable checkpoints:", stages)
 	}
 	request := activation
 	request.OperationID = ""

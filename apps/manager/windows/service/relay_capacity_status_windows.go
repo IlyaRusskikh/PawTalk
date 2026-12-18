@@ -19,6 +19,28 @@ const (
 	windowsRelayCutoverCommunityRunning
 )
 
+func windowsRelayCapacityPrepareReason(stage uint32) string {
+	stages := [...]string{"", "OPERATOR_PLAN_UNVERIFIED", "OPERATOR_BRIDGE_UNVERIFIED",
+		"OPERATOR_OBSERVATION_UNVERIFIED", "OPERATOR_OPERATION_ID_UNAVAILABLE",
+		"OPERATOR_HOST_LOCK_UNAVAILABLE", "OPERATOR_INTENT_UNVERIFIED",
+		"OPERATOR_LIVE_UNVERIFIED", "OPERATOR_FLOOR_UNVERIFIED",
+		"OPERATOR_PERSIST_UNVERIFIED", "OPERATOR_PLAN_INSPECTION_UNVERIFIED",
+		"OPERATOR_PLAN_CHANGED", "OPERATOR_SESSION_CHANGED",
+		"OPERATOR_AUTHORITY_PLAN_CHANGED", "OPERATOR_GENESIS_PLAN_CHANGED",
+		"OPERATOR_INSTALLED_RECORD_UNVERIFIED", "OPERATOR_FLOOR_RECORD_UNVERIFIED",
+		"OPERATOR_PROVISION_MARKER_UNVERIFIED", "OPERATOR_INSTALLED_CONTENT_UNVERIFIED",
+		"OPERATOR_FLOOR_CONTENT_UNVERIFIED", "OPERATOR_FLOOR_PROTOCOL_UNVERIFIED",
+		"OPERATOR_FLOOR_IDENTITY_UNVERIFIED", "OPERATOR_FLOOR_HEAD_UNVERIFIED",
+		"OPERATOR_PROVISION_CONTENT_UNVERIFIED", "OPERATOR_DENY_POLICY_UNVERIFIED",
+		"OPERATOR_FIRST_LIVE_VERIFIED", "OPERATOR_INTENT_FILE_WRITTEN",
+		"OPERATOR_INTENT_DIRECTORY_FLUSHED", "OPERATOR_INTENT_RECORD_READ",
+		"OPERATOR_SECOND_LIVE_VERIFIED", "OPERATOR_FINAL_FLUSH_VERIFIED"}
+	if stage > 0 && stage < uint32(len(stages)) {
+		return stages[stage]
+	}
+	return ""
+}
+
 // This read-only result reports a stable reason code, never a process ID,
 // artifact path, key or protected authority value. A resident restart loses
 // RAM detail but the retained cutover marker still reports quarantine.
@@ -90,20 +112,8 @@ func (owner *windowsRelayResidentOwner) capacityCutoverObservation(ctx context.C
 		}
 	}
 	if status == "COMMUNITY_PINNED_RELAY_CLOSED" {
-		stages := [...]string{"", "OPERATOR_PLAN_UNVERIFIED", "OPERATOR_BRIDGE_UNVERIFIED",
-			"OPERATOR_OBSERVATION_UNVERIFIED", "OPERATOR_OPERATION_ID_UNAVAILABLE",
-			"OPERATOR_HOST_LOCK_UNAVAILABLE", "OPERATOR_INTENT_UNVERIFIED",
-			"OPERATOR_LIVE_UNVERIFIED", "OPERATOR_FLOOR_UNVERIFIED",
-			"OPERATOR_PERSIST_UNVERIFIED", "OPERATOR_PLAN_INSPECTION_UNVERIFIED",
-			"OPERATOR_PLAN_CHANGED", "OPERATOR_SESSION_CHANGED",
-			"OPERATOR_AUTHORITY_PLAN_CHANGED", "OPERATOR_GENESIS_PLAN_CHANGED",
-			"OPERATOR_INSTALLED_RECORD_UNVERIFIED", "OPERATOR_FLOOR_RECORD_UNVERIFIED",
-			"OPERATOR_PROVISION_MARKER_UNVERIFIED", "OPERATOR_INSTALLED_CONTENT_UNVERIFIED",
-			"OPERATOR_FLOOR_CONTENT_UNVERIFIED", "OPERATOR_FLOOR_PROTOCOL_UNVERIFIED",
-			"OPERATOR_FLOOR_IDENTITY_UNVERIFIED", "OPERATOR_FLOOR_HEAD_UNVERIFIED",
-			"OPERATOR_PROVISION_CONTENT_UNVERIFIED", "OPERATOR_DENY_POLICY_UNVERIFIED"}
-		if stage := owner.capacityPrepareStage.Load(); stage > 0 && stage < uint32(len(stages)) {
-			status = stages[stage]
+		if reason := windowsRelayCapacityPrepareReason(owner.capacityPrepareStage.Load()); reason != "" {
+			status = reason
 		}
 	}
 	switch owner.capacityCutoverStatus.Load() {
@@ -118,8 +128,13 @@ func (owner *windowsRelayResidentOwner) capacityCutoverObservation(ctx context.C
 	case windowsRelayCutoverCommunityRunning:
 		status = "COMMUNITY_RUNNING_RELAY_QUARANTINED"
 	}
+	lastFailure := ""
+	if status == "OPERATOR_REQUESTED_RELAY_CLOSED" {
+		lastFailure = windowsRelayCapacityPrepareReason(owner.capacityPrepareFailed.Load())
+	}
 	body, _ := json.Marshal(struct {
-		Reason string `json:"reason"`
-	}{status})
+		Reason      string `json:"reason"`
+		LastFailure string `json:"lastFailure,omitempty"`
+	}{status, lastFailure})
 	return body
 }

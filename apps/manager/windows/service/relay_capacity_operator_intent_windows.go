@@ -115,7 +115,13 @@ func windowsRelayCapacityOperatorFreshArtifacts(control string) bool {
 func prepareWindowsRelayCapacityOperatorIntentForOwner(lease *windowsRelayHostOperationLease,
 	owner *windows.SID, requested windowsRelayCapacityFirstIntent, serverArtifactSHA256 string,
 	authorizedOperator func(windowsRelayCapacityFirstIntent) bool,
-	verifiedLive func(windowsRelayCapacityFirstIntent, string) bool) (*windowsRelayCapacityOperatorPermit, error) {
+	verifiedLive func(windowsRelayCapacityFirstIntent, string) bool,
+	progress ...func(uint32)) (*windowsRelayCapacityOperatorPermit, error) {
+	mark := func(stage uint32) {
+		if len(progress) == 1 && progress[0] != nil {
+			progress[0](stage)
+		}
+	}
 	if lease == nil || lease.file == 0 || owner == nil || !owner.IsValid() ||
 		authorizedOperator == nil || verifiedLive == nil {
 		return nil, errWindowsRelayCapacityOperatorIntent
@@ -138,26 +144,38 @@ func prepareWindowsRelayCapacityOperatorIntentForOwner(lease *windowsRelayHostOp
 	if !windowsRelayCapacityOperatorFreshArtifacts(lease.control) {
 		return nil, errWindowsRelayCapacityOperatorIntent
 	}
+	mark(25)
 	record := windowsRelayCapacityOperatorIntent{SchemaVersion: "1", Phase: "OPERATOR_REQUESTED",
 		ServerArtifactSHA256: serverArtifactSHA256, Activation: activation}
 	record.RecordDigest = windowsRelayCapacityOperatorDigest(record)
 	path := filepath.Join(lease.control, windowsRelayCapacityOperatorIntentFile)
 	if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
 		raw, _ := json.Marshal(record)
-		if err := windowsRelayCapacityCreateProtected(path, owner, raw); err != nil || windowsRelayCapacityFlushControl(lease) != nil {
+		if err := windowsRelayCapacityCreateProtected(path, owner, raw); err != nil {
 			return nil, errWindowsRelayCapacityOperatorIntent
 		}
+		mark(26)
+		if windowsRelayCapacityFlushControl(lease) != nil {
+			return nil, errWindowsRelayCapacityOperatorIntent
+		}
+		mark(27)
 	} else if err != nil {
 		return nil, errWindowsRelayCapacityOperatorIntent
 	}
 	stored, err := readWindowsRelayCapacityOperatorIntent(lease.control, owner)
-	if err != nil || stored != record || !authorizedOperator(activation) || !verifiedLive(activation, serverArtifactSHA256) {
+	if err != nil || stored != record {
 		return nil, errWindowsRelayCapacityOperatorIntent
 	}
+	mark(28)
+	if !authorizedOperator(activation) || !verifiedLive(activation, serverArtifactSHA256) {
+		return nil, errWindowsRelayCapacityOperatorIntent
+	}
+	mark(29)
 	// An earlier attempt may have left a readable file after its directory
 	// flush failed. A retry must prove durability before issuing a permit.
 	if err := windowsRelayCapacityFlushControl(lease); err != nil {
 		return nil, errWindowsRelayCapacityOperatorIntent
 	}
+	mark(30)
 	return &windowsRelayCapacityOperatorPermit{control: lease.control, owner: owner.String(), record: record}, nil
 }
