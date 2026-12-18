@@ -141,6 +141,7 @@ func (owner *windowsRelayResidentOwner) awaitFreshPopulatedCapacityObservation(c
 		stillCurrent := !owner.closing && owner.community == active
 		owner.mu.Unlock()
 		if snapshot == nil || snapshot.sequence != sequence || snapshot.seenAt != seenAt ||
+			windowsRelayCapacityRecordString(snapshot.cCommand, "runtimeInstanceID") != session.runtimeID ||
 			!stillCurrent || !active.live() || time.Since(seenAt) > 5*time.Second || ctx.Err() != nil {
 			return denied, errWindowsRelayCapacityPinnedActivation
 		}
@@ -154,7 +155,11 @@ func (owner *windowsRelayResidentOwner) awaitFreshPopulatedCapacityObservation(c
 func (owner *windowsRelayResidentOwner) currentPopulatedObservationMatches(
 	proof windowsRelayFreshPopulatedObservation, command map[string]any,
 	revision, digest string) bool {
-	if owner == nil || proof.active == nil || proof.active.session == nil || proof.snapshot == nil || !proof.active.live() ||
+	if owner == nil || proof.active == nil || proof.active.session == nil || proof.snapshot == nil ||
+		!proof.active.plan.native || !proof.active.live() ||
+		windowsRelayCapacityRecordString(command, "runtimeInstanceID") != proof.active.session.runtimeID ||
+		windowsRelayCapacityRecordString(command, "relayID") != proof.active.plan.binding.RelayID ||
+		windowsRelayCapacityRecordString(command, "relayGeneration") != proof.active.plan.binding.Generation ||
 		time.Since(proof.snapshot.seenAt) > 5*time.Second || time.Now().Before(proof.snapshot.seenAt) ||
 		owner.communityCurrent.Load() != proof.active ||
 		proof.active.session.populatedSnapshot.Load() != proof.snapshot {

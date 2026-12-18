@@ -414,7 +414,13 @@ func startWindowsOrdinaryRelayAuthorityObservation(ctx context.Context, store *m
 							break
 						}
 						log.Print("DM Relay capacity schema confirmed by Host; Relay remains closed without capacity and storage qualification.")
-						break
+						// Keep this exact authenticated process channel alive so
+						// subsequent S/C observations can be compared with Host C.
+						// A reconnect requalifies F; the confirmed schema cannot
+						// be advertised as a new first-schema activation.
+						transitionStarted = false
+						schemaStage = "WAIT_CAPACITY"
+						continue
 					}
 				}
 				session.close()
