@@ -932,8 +932,15 @@ try:
                 assert again.returncode==0,f'Reinstallation with existing config failed (exit={again.returncode}, stage={install_stage})'
                 assert not legacy.exists(),'Legacy Program Files directory was not retired'
                 assert (install_root/'etc/pawtalk/config.env').read_bytes()==saved_config
-                again_invitation=subprocess.run([str(installed),'--root',str(install_root),'initial-admin'],capture_output=True,timeout=30)
-                busy=b'Another PawTalk operation is running' in again_invitation.stderr
+                # A newly started Manager service may still own operation.lock
+                # after the silent installer returns. Wait only for that exact
+                # contention; every other failure remains immediate.
+                invitation_deadline=time.monotonic()+45
+                while True:
+                    again_invitation=subprocess.run([str(installed),'--root',str(install_root),'initial-admin'],capture_output=True,timeout=30)
+                    busy=b'Another PawTalk operation is running' in again_invitation.stderr
+                    if again_invitation.returncode==0 or not busy or time.monotonic()>=invitation_deadline:break
+                    time.sleep(0.5)
                 assert again_invitation.returncode==0,f'Invitation after migration failed (exit={again_invitation.returncode}, busy={busy})'
                 restored_invitation=json.loads(again_invitation.stdout)
                 assert restored_invitation['url'].split('#')[0]==saved_invitation['url'].split('#')[0],'Reinstall changed TLS identity'
