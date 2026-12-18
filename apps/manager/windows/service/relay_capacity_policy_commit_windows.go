@@ -8,6 +8,44 @@ import (
 	"strconv"
 )
 
+// The production first v2 transition must use the exact protected operator
+// selection. The isolated writer below remains available to exercise its
+// crash boundaries, but callers cannot substitute an unselected plan here.
+func (j *windowsRelayCapacityPolicyJournal) commitSelectedFirstPolicyAfterDrainedLocked(
+	lease *windowsRelayHostOperationLease, identity *windowsRelayCapacityHostIdentity,
+	schema *windowsRelayCapacitySchemaJournal, relayID, generation,
+	fRevision, fOperation, fHead, operation string, limits, plan map[string]any,
+	verifyCurrentF func(string, string, string) bool,
+	verifyDrained func(string) bool) (string, error) {
+	if j == nil || lease == nil || lease.file == 0 || lease.control != j.control ||
+		j.owner == nil || limits == nil || plan == nil {
+		return "", errWindowsRelayCapacityPolicyRecord
+	}
+	selected, err := readWindowsRelayCapacitySelectedPlan(lease.control, j.owner, relayID, generation)
+	if err != nil {
+		return "", errWindowsRelayCapacityPolicyRecord
+	}
+	selectedLimits, ok := selected["limits"].(map[string]any)
+	if !ok {
+		return "", errWindowsRelayCapacityPolicyRecord
+	}
+	selectedPlan, ok := selected["operatorPlan"].(map[string]any)
+	if !ok {
+		return "", errWindowsRelayCapacityPolicyRecord
+	}
+	wantLimits, limitsErr := json.Marshal(selectedLimits)
+	gotLimits, requestErr := json.Marshal(limits)
+	wantPlan, planErr := json.Marshal(selectedPlan)
+	gotPlan, proposedErr := json.Marshal(plan)
+	if limitsErr != nil || requestErr != nil || planErr != nil || proposedErr != nil ||
+		!bytes.Equal(wantLimits, gotLimits) || !bytes.Equal(wantPlan, gotPlan) {
+		return "", errWindowsRelayCapacityPolicyRecord
+	}
+	return j.commitAfterDrainedLocked(lease, identity, schema, relayID, generation,
+		fRevision, fOperation, fHead, operation, 0, selectedLimits, selectedPlan,
+		verifyCurrentF, verifyDrained)
+}
+
 // commitAfterDrainedLocked is the isolated A→P→M→H Host transition. Its
 // callbacks may only recheck already observed, exact live evidence; neither
 // callback may wait for Server IPC while operation.lock is held. This method

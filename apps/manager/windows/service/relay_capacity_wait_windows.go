@@ -205,6 +205,9 @@ func handleWindowsRelayNativeCommunityCall(ctx context.Context, session *windows
 	if bytes.Contains(request, []byte(`"operation":"capacity-proof"`)) {
 		return handleWindowsRelayNativeProof(ctx, session, request, live, root, owner, artifactSHA)
 	}
+	if bytes.Contains(request, []byte(`"operation":"capacity-launch-plan"`)) {
+		return handleWindowsRelayNativePlanCall(ctx, session, request, live, root, owner, artifactSHA)
+	}
 	if !bytes.Equal(request, []byte(`{"operation":"capacity-wait"}`)) {
 		return session.handle(ctx, request, live)
 	}
