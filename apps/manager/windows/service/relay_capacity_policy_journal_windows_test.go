@@ -158,16 +158,15 @@ func TestWindowsRelayCapacityPolicyJournalProtectedFiles(t *testing.T) {
 	if err := j.appendFrame(lease, "policy", payload); err != nil {
 		t.Fatal(err)
 	}
-	reopened, err := openWindowsRelayCapacityPolicyJournal(control, user.User.Sid)
-	if err != nil {
-		t.Fatal(err)
-	}
-	records, err := reopened.read("policy")
+	records, err := j.read("policy")
 	if err != nil || len(records) != 1 || !bytes.Equal(records[0], payload) {
 		t.Fatalf("protected journal did not reopen: records=%d err=%v", len(records), err)
 	}
-	if records, err := reopened.read("witness"); err != nil || len(records) != 0 {
+	if records, err := j.read("witness"); err != nil || len(records) != 0 {
 		t.Fatalf("new witness should be empty: records=%d err=%v", len(records), err)
+	}
+	if _, err := openWindowsRelayCapacityPolicyJournal(control, user.User.Sid); err == nil {
+		t.Fatal("ordinary reopen accepted a semantically invalid policy")
 	}
 	if err := j.appendFrame(&windowsRelayHostOperationLease{control: control}, "head", payload); err == nil {
 		t.Fatal("journal accepted a missing Host lease")
@@ -190,5 +189,4 @@ func TestWindowsRelayCapacityPolicyJournalProtectedFiles(t *testing.T) {
 		t.Fatal("ordinary reopen accepted a torn policy tail")
 	}
 	clear(j.key[:])
-	clear(reopened.key[:])
 }

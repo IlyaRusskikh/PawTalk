@@ -171,11 +171,9 @@ func openWindowsRelayCapacityPolicyJournal(control string, owner *windows.SID) (
 	if j.key == [32]byte{} {
 		return nil, errWindowsRelayCapacityPolicyJournal
 	}
-	for _, kind := range []string{"policy", "head", "witness"} {
-		if _, err := j.read(kind); err != nil {
-			clear(j.key[:])
-			return nil, errWindowsRelayCapacityPolicyJournal
-		}
+	if _, _, err := j.storageState(); err != nil {
+		clear(j.key[:])
+		return nil, errWindowsRelayCapacityPolicyJournal
 	}
 	return j, nil
 }
