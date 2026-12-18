@@ -214,7 +214,8 @@ func (owner *windowsRelayResidentOwner) handleLegacyCapacityQuiesce(ctx context.
 		return nil, errWindowsRelayCapacityQuiesce
 	}
 	owner.capacityQuiesceStage.Store(13)
-	if err := dir.provisionHostKeyForOwner(user.User.Sid, lineageOperation, verifiedLive); err != nil {
+	if err := dir.provisionHostKeyForOwnerWithStage(user.User.Sid, lineageOperation,
+		verifiedLive, owner.capacityQuiesceStage.Store); err != nil {
 		return nil, errWindowsRelayCapacityQuiesce
 	}
 	owner.capacityQuiesceStage.Store(14)

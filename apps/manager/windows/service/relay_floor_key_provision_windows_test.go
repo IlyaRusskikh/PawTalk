@@ -94,9 +94,14 @@ func TestWindowsRelayHostKeyProvisionRequiresVerifiedLiveFloor(t *testing.T) {
 		t.Fatal("created a Host key without a cutover intent")
 	}
 	fixtureWindowsRelayCutoverIntent(t, dir, owner, raw)
-	if err := dir.provisionHostKeyForOwner(owner, testWindowsFloorOperation,
-		func(observed []byte) bool { return bytes.Equal(observed, raw) }); err != nil {
+	var stage uint32
+	if err := dir.provisionHostKeyForOwnerWithStage(owner, testWindowsFloorOperation,
+		func(observed []byte) bool { return bytes.Equal(observed, raw) },
+		func(value uint32) { stage = value }); err != nil {
 		t.Fatalf("verified Host key provision failed: %v", err)
+	}
+	if stage != 38 {
+		t.Fatalf("verified Host key provision stopped at stage %d", stage)
 	}
 	key, err := readWindowsRelayFloorHostKeyForOwner(dir, owner)
 	if err != nil || key == [32]byte{} {

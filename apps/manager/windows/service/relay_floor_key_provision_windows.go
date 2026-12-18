@@ -151,6 +151,17 @@ func (dir *windowsRelayFloorDirectory) prepareHostCutoverIntentForOwner(owner *w
 // exists, any failure is recovery, never permission to generate another key.
 func (dir *windowsRelayFloorDirectory) provisionHostKeyForOwner(owner *windows.SID,
 	operation string, verifyLive func([]byte) bool) error {
+	return dir.provisionHostKeyForOwnerWithStage(owner, operation, verifyLive, nil)
+}
+
+func (dir *windowsRelayFloorDirectory) provisionHostKeyForOwnerWithStage(owner *windows.SID,
+	operation string, verifyLive func([]byte) bool, stage func(uint32)) error {
+	mark := func(value uint32) {
+		if stage != nil {
+			stage(value)
+		}
+	}
+	mark(26)
 	if dir == nil || !dir.writable || dir.handle == 0 || dir.lock == 0 || dir.verify == nil ||
 		owner == nil || !owner.IsValid() || !windowsRelayFloorOperation.MatchString(operation) || verifyLive == nil ||
 		!dir.verify(dir.handle) {
@@ -160,11 +171,13 @@ func (dir *windowsRelayFloorDirectory) provisionHostKeyForOwner(owner *windows.S
 	if err != nil || !current.User.Sid.Equals(owner) {
 		return errWindowsRelayFloorKey
 	}
+	mark(27)
 	prior, err := dir.readCurrent()
 	if err != nil || len(prior) == 0 || !validWindowsRelayFloorBaseline(prior, operation) ||
 		!verifyLive(prior) || dir.requireHostCutoverIntent(owner, operation, prior) != nil {
 		return errWindowsRelayFloorKey
 	}
+	mark(28)
 	records, err := dir.readLineage()
 	if err != nil || records != nil {
 		return errWindowsRelayFloorKey
@@ -177,11 +190,13 @@ func (dir *windowsRelayFloorDirectory) provisionHostKeyForOwner(owner *windows.S
 	}
 	attributes := windows.SecurityAttributes{Length: uint32(unsafe.Sizeof(windows.SecurityAttributes{})),
 		SecurityDescriptor: folderSecurity}
+	mark(29)
 	if err := windows.CreateDirectory(wide(keyPath), &attributes); err != nil {
 		return errors.Join(errWindowsRelayFloorKey, err)
 	}
 	// Do not remove the directory on any later error: it is the persistent
 	// evidence that first activation was attempted.
+	mark(30)
 	folder, err := openWindowsRelayRetirementChild(dir.handle, windowsRelayFloorKeyDirectory, true,
 		windows.GENERIC_READ|windows.GENERIC_WRITE|windows.READ_CONTROL, windows.FILE_SHARE_READ,
 		windows.FILE_OPEN, nil)
@@ -200,6 +215,7 @@ func (dir *windowsRelayFloorDirectory) provisionHostKeyForOwner(owner *windows.S
 	if _, err := windowsRelayRetirementObject(folder, true); err != nil {
 		return errors.Join(errWindowsRelayFloorKey, err)
 	}
+	mark(31)
 	if err := windows.FlushFileBuffers(dir.handle); err != nil {
 		return errors.Join(errWindowsRelayFloorKey, err)
 	}
@@ -208,6 +224,7 @@ func (dir *windowsRelayFloorDirectory) provisionHostKeyForOwner(owner *windows.S
 		return errors.Join(errWindowsRelayFloorKey, err)
 	}
 	defer clear(key[:])
+	mark(32)
 	blob, err := credentialBytes(key[:], false)
 	if err != nil || len(blob) == 0 || len(blob) > windowsRelayFloorKeyMaxBlob {
 		clear(blob)
@@ -226,11 +243,13 @@ func (dir *windowsRelayFloorDirectory) provisionHostKeyForOwner(owner *windows.S
 	}
 	attributes.SecurityDescriptor = fileSecurity
 	filePath := filepath.Join(keyPath, windowsRelayFloorKeyFilename)
+	mark(33)
 	handle, err := windows.CreateFile(wide(filePath), windows.GENERIC_READ|windows.GENERIC_WRITE|windows.READ_CONTROL,
 		0, &attributes, windows.CREATE_NEW, windows.FILE_FLAG_OPEN_REPARSE_POINT|windows.FILE_FLAG_WRITE_THROUGH, 0)
 	if err != nil {
 		return errors.Join(errWindowsRelayFloorKey, err)
 	}
+	mark(34)
 	if _, exact := windowsRelayFinalLaunchPath(handle, filePath, false); !exact ||
 		!windowsRelayFloorKeySecurity(handle, owner, false) {
 		windows.CloseHandle(handle)
@@ -240,6 +259,7 @@ func (dir *windowsRelayFloorDirectory) provisionHostKeyForOwner(owner *windows.S
 		windows.CloseHandle(handle)
 		return errors.Join(errWindowsRelayFloorKey, err)
 	}
+	mark(35)
 	file := os.NewFile(uintptr(handle), filePath)
 	count, writeErr := file.Write(wire)
 	if writeErr == nil && count == len(wire) {
@@ -249,6 +269,7 @@ func (dir *windowsRelayFloorDirectory) provisionHostKeyForOwner(owner *windows.S
 	if writeErr != nil || closeErr != nil || count != len(wire) {
 		return errors.Join(errWindowsRelayFloorKey, writeErr, closeErr)
 	}
+	mark(36)
 	if err := windows.FlushFileBuffers(folder); err != nil {
 		return errors.Join(errWindowsRelayFloorKey, err)
 	}
@@ -258,12 +279,14 @@ func (dir *windowsRelayFloorDirectory) provisionHostKeyForOwner(owner *windows.S
 		return errors.Join(errWindowsRelayFloorKey, err)
 	}
 	folder = 0
+	mark(37)
 	readback, err := readWindowsRelayFloorHostKeyForOwner(dir, owner)
 	if err != nil || readback != key {
 		clear(readback[:])
 		return errWindowsRelayFloorKey
 	}
 	clear(readback[:])
+	mark(38)
 	if !verifyLive(prior) || dir.requireHostCutoverIntent(owner, operation, prior) != nil {
 		return errWindowsRelayFloorKey
 	}
