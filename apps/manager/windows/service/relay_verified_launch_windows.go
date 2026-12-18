@@ -307,6 +307,13 @@ func windowsRelayFinalLaunchPath(handle windows.Handle, expected string, directo
 // Open each ordinary directory from the volume root down, without sharing
 // deletion or writes during path qualification and suspended process creation.
 func pinWindowsRelayLaunchDirectories(path string) (windowsRelayLaunchDirectories, error) {
+	return pinWindowsRelayLaunchDirectoriesWithControlWriteShare(path, false)
+}
+
+// Host operations must flush their final control directory while it remains
+// pinned. Share writes only there; ancestors and launch paths stay read-only,
+// and no pin permits deletion or replacement.
+func pinWindowsRelayLaunchDirectoriesWithControlWriteShare(path string, controlWriteShare bool) (windowsRelayLaunchDirectories, error) {
 	path, local := windowsRelayLocalLaunchPath(path)
 	if !local {
 		return nil, errWindowsRelayLaunchPlan
@@ -331,7 +338,11 @@ func pinWindowsRelayLaunchDirectories(path string) (windowsRelayLaunchDirectorie
 			return nil, errWindowsRelayLaunchPlan
 		}
 		// The Manager also uses these pins to verify directory owners and DACLs.
-		handle, err := windows.CreateFile(name, windows.FILE_LIST_DIRECTORY|windows.FILE_READ_ATTRIBUTES|windows.READ_CONTROL, windows.FILE_SHARE_READ, nil,
+		share := uint32(windows.FILE_SHARE_READ)
+		if controlWriteShare && index == 0 {
+			share |= windows.FILE_SHARE_WRITE
+		}
+		handle, err := windows.CreateFile(name, windows.FILE_LIST_DIRECTORY|windows.FILE_READ_ATTRIBUTES|windows.READ_CONTROL, share, nil,
 			windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
 		if err != nil {
 			return nil, err

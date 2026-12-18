@@ -45,7 +45,7 @@ func acquireWindowsRelayHostOperationLock(ctx context.Context, selectedRoot stri
 		return nil, errWindowsRelayHostOperationLock
 	}
 	control := filepath.Join(selectedRoot, "var", "lib", "pawtalk-manager")
-	parents, err := pinWindowsRelayLaunchDirectories(control)
+	parents, err := pinWindowsRelayLaunchDirectoriesWithControlWriteShare(control, true)
 	if err != nil {
 		return nil, errors.Join(errWindowsRelayHostOperationLock, err)
 	}
